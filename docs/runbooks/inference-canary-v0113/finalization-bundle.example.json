@@ -1,0 +1,34 @@
+{
+  "version": 2,
+  "purpose": "canary-finalization",
+  "image": null,
+  "entrypoint": ["node", "/bundle/docs/runbooks/inference-canary-v0113/owner-finalization-entry.cjs"],
+  "files": {
+    "docs/runbooks/inference-canary-v0113/owner-finalization-entry.cjs": null,
+    "docs/runbooks/inference-canary-v0113/owner-finalization.cjs": null,
+    "docs/runbooks/inference-canary-v0113/owner-finalization-cli.cjs": null,
+    "docs/runbooks/inference-canary-v0113/owner-finalization-automation.cjs": null,
+    "docs/runbooks/inference-canary-v0113/owner-phase-a.js": null,
+    "docs/runbooks/inference-canary-v0113/owner-phase-a-cli.cjs": null,
+    "docs/runbooks/inference-canary-v0113/owner-phase-a-automation.cjs": null,
+    "docs/runbooks/inference-canary-v0113/owner-phase-a-renewal.cjs": null,
+    "docs/runbooks/inference-canary-v0113/owner-phase-a-socket.cjs": null,
+    "docs/runbooks/inference-canary-v0113/owner-phase-a-deadline.cjs": null,
+    "docs/runbooks/inference-canary-v0113/owner-phase-b.js": null,
+    "docs/runbooks/inference-canary-v0113/owner-phase-b-fence.cjs": null,
+    "scripts/relay-finalization/client.cjs": null
+  },
+  "finalizationObserver": {
+    "config": "scripts/relay-finalization/config.json",
+    "files": {
+      "scripts/relay_finalization_observer.py": null,
+      "scripts/relay_phase_a_observer.py": null,
+      "scripts/relay-observer-gate.py": null,
+      "scripts/relay-finalization/hub.sql": null,
+      "scripts/relay-finalization/router.cjs": null,
+      "scripts/relay-finalization/host.py": null,
+      "scripts/relay-finalization/client.cjs": null,
+      "scripts/relay-finalization/config.json": null
+    }
+  }
+}
