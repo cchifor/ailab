@@ -31,14 +31,16 @@ images:
     newName: registry.chifor.me/specpulse/specpulse
     digest: sha256:ea0ec974f1c965f0729f893faae87058a5857d5112f2aad9dd628247dce51fbe # publish run 158252, main caf0eb6c (tag sha-caf0eb6ca902748f2b010cfb63f9aa91bb57de72)
 patches:
-  # TEMPORARY memory for the 2026-11 historical backfill (owner directive, specpulse controller bus 2452/2454): five
-  # complete as-of runs. Each executes as `specpulse run --once --as-of ...` via kubectl exec, a second process in the
-  # SAME container as the server. Building the code index from scratch OOM-killed it at the chart's 768Mi
-  # (2026-11-29 09:19:36Z). A strategic merge keyed on the container's name sets memory only, so the chart's CPU and
-  # any other resource fields stay as rendered. Sizing: 2Gi is provisional. The operator measures the container's
-  # peak working set during as-of run 1 (the smallest) and raises it before the larger runs if that peak passes 75%.
-  # REVERT (owner: the operator): remove this patch after the fifth as-of run completes and the controller reports
-  # the backfill done on the bus.
+  # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
+  # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
+  # from scratch OOM-killed it at the chart's 768Mi (2026-11-29 09:19:36Z). Measured over the 2026-11 backfill (five
+  # complete as-of runs): the anon (rss) peak grew 421 -> 487 -> 567 -> 650 Mi over runs 1-4 (working set 524 -> 589 ->
+  # 672 -> 761 Mi), and the largest run, as-of Nov 29 (1,086 calls, 41.7M input tokens), peaked at 1041Mi anon / 1140Mi
+  # working set (51% and 56% of the 2Gi limit), and the server idles near 120Mi. The 1Gi request is about one run's anon
+  # peak, so a run barely exceeds it, which matters under node memory pressure (eviction ranks usage above request). A
+  # strategic merge keyed on the container's name sets memory only, so the chart's CPU and any other resource fields
+  # stay as rendered. Revisit if a run's anon peak passes 75% of the limit (max_over_time of container_memory_rss for
+  # container="specpulse"); no alert watches it.
   - target: { kind: Deployment, name: specpulse }
     patch: |
       apiVersion: apps/v1
