@@ -191,6 +191,9 @@ registry_zot_config_allow_restart: false
 # Seconds the htpasswd proof (files/zot-htpasswd-proof.py) waits for the running zot's "loaded htpasswd file" line
 # after an htpasswd change. zot reloads within ~1 s (fsnotify, 150 ms debounce; a 1 s stat poll as backstop).
 registry_zot_htpasswd_proof_timeout: 30
+# How long the proof waits for zot's htpasswd watcher before it forces a config reload instead (issue #2101). A healthy
+# watcher reacts within ~1 s (150 ms debounce, 1 s stat poll).
+registry_zot_htpasswd_watcher_timeout: 10
 # The login checks after the proof (ci, pull, each scoped user): a bounded request timeout (seconds) and retries, 2 s
 # apart. Worst case per user: (retries + 1) x (timeout + 2) s = 42 s, which only a stalled zot would ever spend.
 registry_zot_htpasswd_login_timeout: 5
