@@ -17,8 +17,9 @@ images:
   # refuses an applied one it does not know): 0010 CREATEs profile_expansions, 0011 adds the nullable runs.as_of, and
   # 0012 CREATEs agent_call_members. The older images read runs by column name (row['manifest_json'] and the like; the
   # SELECT * reads in pipeline/diagnostics.py and pipeline/reassess.py index by name), so as_of is harmless to them.
-  # Previous pin: re-pin sha256:d5dbeaf36d843a3db7caae66f79a2890dcc60b3d2d60b97f9212c745cee749ff (main 0573e04d). It
-  # knows [router-chat], so the seats file stays.
+  # Previous pin: re-pin sha256:2df8ccb6b28299aac477f008fb7c05db6235daaa6b2e8d053a69adcda37cc718 (main a8fc911c, #57, the
+  # backfill image before the batch-size fix #58; same schema). Before it: d5dbeaf36d843a3db7caae66f79a2890dcc60b3d2d60b97f9212c745cee749ff
+  # (main 0573e04d). Both know [router-chat], so the seats file stays.
   # Older rollback: re-pin sha256:44b828bcb2bda6ac29d0bd4bfaae47c4dcc45de9ce6ac8adb6581b9c94d53a30 (main 63bcc4cf). Its
   # requirement_expansions reads and writes are as before. The older image
   # predates #54 and REFUSES an unknown seats table (agent/seatconfig.py: "is not a known table"), so a rollback MUST
@@ -28,7 +29,7 @@ images:
   # the same rule applies: drop [router-chat] and restore checksum/seats 16ee1c22... in the same commit.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:2df8ccb6b28299aac477f008fb7c05db6235daaa6b2e8d053a69adcda37cc718 # publish run 157646, main a8fc911c (tag sha-a8fc911c8139b16a6fd4ba6a82392f055dcda45f)
+    digest: sha256:ea0ec974f1c965f0729f893faae87058a5857d5112f2aad9dd628247dce51fbe # publish run 158252, main caf0eb6c (tag sha-caf0eb6ca902748f2b010cfb63f9aa91bb57de72)
 patches:
   # TEMPORARY memory for the 2026-11 historical backfill (owner directive, specpulse controller bus 2452/2454): five
   # complete as-of runs. Each executes as `specpulse run --once --as-of ...` via kubectl exec, a second process in the
