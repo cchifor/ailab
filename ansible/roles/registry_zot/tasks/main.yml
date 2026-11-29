@@ -40,6 +40,32 @@
     update_cache: true
     cache_valid_time: 3600
 
+# ---- journald: zot's log bursts must not drop the evidence the role's proofs read (issue #2101) ----
+# zot logs every request and every retention/GC action at info. After the 2026-11-29 10:26Z retention apply it logged
+# ~20k lines/min, journald's default limit (10000 per 30 s per service) suppressed ~130k zot messages in 2.5 min, and
+# with them the htpasswd proof's "loaded htpasswd file" lines: every apply in that window reported an unproven reload.
+# A journald restart keeps zot's stdout stream (journald recovers it from PID 1's fd store), so zot is never restarted.
+- name: Create the journald drop-in directory
+  ansible.builtin.file:
+    path: /etc/systemd/journald.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+- name: Raise journald's rate limit so zot's log bursts are not suppressed
+  ansible.builtin.copy:
+    dest: /etc/systemd/journald.conf.d/zot-rate-limit.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by Ansible (registry_zot, issue #2101): zot's retention/GC bursts exceeded the default 10000 per 30 s.
+      [Journal]
+      RateLimitIntervalSec={{ registry_zot_journald_rate_limit_interval }}
+      RateLimitBurst={{ registry_zot_journald_rate_limit_burst }}
+  notify: restart journald
+
 - name: Create zot system group
   ansible.builtin.group:
     name: "{{ registry_zot_group }}"

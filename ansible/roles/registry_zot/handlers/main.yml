@@ -3,6 +3,13 @@
   ansible.builtin.systemd:
     daemon_reload: true
 
+# journald re-reads journald.conf.d on a restart. zot's stdout stream survives it (PID 1's fd store), so this never
+# restarts zot.
+- name: restart journald
+  ansible.builtin.systemd:
+    name: systemd-journald.service
+    state: restarted
+
 # Handlers run in the order defined here. `restart zot` notifies both: zot restarts first, then THIS play's
 # unproven-apply marker (files/zot-config-apply.py) is cleared, under the helper's lock and only if it still holds
 # this play's token, because the restarted zot loaded the file this play wrote. Restarts for other reasons (binary,

@@ -158,6 +158,15 @@ has happened) runs `files/zot-htpasswd-proof.py prove`:
   identical content at every instant) so that zot reloads it, and proves that reload (`reloaded-forced`). This is
   what re-proves an earlier run's unproven write, including a removal, which no login can test.
 
+**journald's rate limit can hide the proof's evidence** (issue #2101). zot logs every request and every retention or
+GC action at info. After the 2026-11-29 10:26Z retention apply it logged ~20k lines/min, and journald's default limit
+(10000 per 30 s per service) suppressed ~130k zot messages in 2.5 min, the proof's `loaded htpasswd file` lines among
+them. Both applies in that window failed as "unproven" although zot had reloaded: the next apply, at 21:34Z, proved
+the same process's watcher reload at once. The role now raises the CT's limit
+(`/etc/systemd/journald.conf.d/zot-rate-limit.conf`, `registry_zot_journald_rate_limit_*`; a journald restart, never a
+zot restart), and an unproven result reports `journaldSuppressed` with a count. When it does, re-run after the burst.
+Check with `journalctl -t systemd-journald | grep 'Suppressed .* zot.service'`.
+
 Then ci, pull and each scoped user with a key log in on `/v2/` (5 s request timeout, 5 retries 2 s apart: at most
 42 s per user). A reload line shows zot read the file after its last write, not which bytes it read, so these logins
 are the ground truth for added and rotated users. Anything unproven FAILS the play and restarts nothing;
