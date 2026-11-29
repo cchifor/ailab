@@ -188,9 +188,12 @@ registry_zot_sync_credentials_file: "{{ registry_zot_config_dir }}/sync-credenti
 # and a first deploy restart regardless, as before. docs/runbooks/registry-cache.md "Reload or restart".
 registry_zot_config_allow_restart: false
 
-# Seconds the htpasswd proof (files/zot-htpasswd-proof.py) waits for the running zot's "loaded htpasswd file" line
-# after an htpasswd change. zot reloads within ~1 s (fsnotify, 150 ms debounce; a 1 s stat poll as backstop).
+# The htpasswd proof (files/zot-htpasswd-proof.py) waits in two phases for the running zot's "loaded htpasswd file"
+# line. First registry_zot_htpasswd_watcher_timeout seconds for zot's htpasswd watcher (a healthy one reacts within
+# ~1 s: fsnotify, 150 ms debounce, a 1 s stat poll). If the watcher is silent (issue #2101), the proof forces a config
+# reload, then waits registry_zot_htpasswd_proof_timeout more seconds for that reload's load.
 registry_zot_htpasswd_proof_timeout: 30
+registry_zot_htpasswd_watcher_timeout: 10
 # The login checks after the proof (ci, pull, each scoped user): a bounded request timeout (seconds) and retries, 2 s
 # apart. Worst case per user: (retries + 1) x (timeout + 2) s = 42 s, which only a stalled zot would ever spend.
 registry_zot_htpasswd_login_timeout: 5
