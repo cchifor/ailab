@@ -11,14 +11,18 @@ resources:
 images:
   # The publish workflow (cchifor/specpulse .gitea/workflows/publish.yml, workflow_dispatch from main) pushes
   # specpulse/specpulse:sha-<40 hex>; the digest of that tag is pinned here.
-  # Rollback: re-pin sha256:731eec81b7676f8b4f21df4b90595dea7e8567d486d7d9706ddbb5d9d00d0c5a (main 289d6243); no data
-  # restore is needed. The only migration since then, 0009_session_epoch, is additive (users.session_epoch INTEGER NOT
-  # NULL DEFAULT 0). The older image names every users column it reads or writes (web/auth.py), and its db.migrate()
-  # applies pending migrations only, never refusing an applied one it does not know. A rollback loses only 0009's
-  # behaviour: a password change no longer signs out the user's other sessions.
+  # Rollback: re-pin sha256:44b828bcb2bda6ac29d0bd4bfaae47c4dcc45de9ce6ac8adb6581b9c94d53a30 (main 63bcc4cf); no data
+  # restore is needed. The only migration since then, 0010_profile_expansions, CREATEs a new table and touches neither
+  # the schema nor the rows of requirement_expansions, which the older image keeps reading and writing as before; its
+  # db.migrate() applies pending migrations only, never refusing an applied one it does not know. The older image
+  # predates #54 and REFUSES an unknown seats table (agent/seatconfig.py: "is not a known table"), so a rollback MUST
+  # also drop the seats file's [router-chat] table below and restore checksum/seats
+  # 16ee1c22df089407f57c6e3bbe3e6288f6c128293bcf5eeca482054c4c2c8914, in the same commit.
+  # Further back: 731eec81 (main 289d6243) also works, because 0009_session_epoch is additive; it too predates #54, so
+  # the same rule applies: drop [router-chat] and restore checksum/seats 16ee1c22... in the same commit.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:44b828bcb2bda6ac29d0bd4bfaae47c4dcc45de9ce6ac8adb6581b9c94d53a30 # publish run 155646, main 63bcc4cf (tag sha-63bcc4cf32bb5d7959f9a58bf7e20af1d4010f38)
+    digest: sha256:d5dbeaf36d843a3db7caae66f79a2890dcc60b3d2d60b97f9212c745cee749ff # publish run 156785, main 0573e04d (tag sha-0573e04d39c24ce379f62fa53f3bdb95414a50fa)
 patches:
   # Block storage for the SQLite database: Trident iSCSI, ReadWriteOnce, Retain, honours fsGroup.
   - target: { kind: PersistentVolumeClaim, name: specpulse-data }
@@ -27,7 +31,10 @@ patches:
         path: /spec/storageClassName
         value: qnap-iscsi
   # The Router seat: the public origin (pods reach it over the NetworkPolicy's 443 egress; it resolves to Cloudflare
-  # public addresses, outside the policy's private-range exclusions) and the one route the app key may use.
+  # public addresses, outside the policy's private-range exclusions). [router] is the Messages seat on claude-sub-opus;
+  # [router-chat] (specpulse ADR 0012) is the Chat Completions seat on pool-codex, PROVISIONED for the astra profile
+  # but NOT the active judge: Opus stays the judge (owner decision 2026-11-28), and a switch is a settings import on
+  # specpulse's side, not a change here. The same specpulse-app key holds both routes.
   - target: { kind: ConfigMap, name: specpulse-seats }
     patch: |
       - op: replace
@@ -39,6 +46,13 @@ patches:
           target_model = "opus"
           key_file = "/run/specpulse/keys/router-key"
           billing = "included"
+
+          [router-chat]
+          url = "https://router.chifor.me"
+          route = "pool-codex"
+          target_model = "gpt-6-astra"
+          key_file = "/run/specpulse/keys/router-key"
+          billing = "included"
   # The chart rolls the pod when seats.toml changes through the checksum/seats annotation, which it computed from the
   # PLACEHOLDER content; the prepare init copies seats.toml only at pod start. So the annotation is set here to the
   # sha256 of the RENDERED seats.toml (kubectl kustomize, then sha256 of data["seats.toml"]): CHANGE IT TOGETHER
@@ -47,4 +61,4 @@ patches:
     patch: |
       - op: replace
         path: /spec/template/metadata/annotations/checksum~1seats
-        value: "16ee1c22df089407f57c6e3bbe3e6288f6c128293bcf5eeca482054c4c2c8914"
+        value: "075bd7db527050a26d748715ef4c5041a30220725cd96ced60b26466379273ee"
