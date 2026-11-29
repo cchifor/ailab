@@ -18,7 +18,9 @@ reload allowlist, see "Reload or restart" below).
 ### Applying a config change (pin the live binary)
 
 **Since 2026-11-21 (the zot move to ai-node3) nothing here needs `-e`.** `ansible/group_vars/registry.yml` holds
-the live state: the strive retention hold (100000 / 87600h) and `registry_zot_retention_dry_run: true`. The
+the live state: the strive retention hold (100000 / 87600h). The v2.1.23 retention dry run ended on 2026-11-29, by
+owner decision: the dry-run decisions were reviewed (6,254 would-delete items, none of the 4,842 digests in use by a pod,
+workload or ailab pin), so `registry_zot_retention_dry_run` is back to the role default `false`. The
 v2.1.18 binary pin is gone (#1927): CT 5005 runs v2.1.23, the role default. The role also refuses any binary
 change unless `-e registry_zot_allow_binary_change=true` (a binary change is a full-parse restart), and `get_url`
 verifies the release sha256 from `registry_zot_sha256`. `-e registry_zot_read_only=true` is the registry-side writer
