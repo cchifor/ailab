@@ -428,6 +428,47 @@ def retirement(stop='end_turn'):
 
 
 class JoinTests(unittest.TestCase):
+    def test_event_bounds_must_match_journal_range(self):
+        for first,last in ((9,15),(10,16),(1,6)):
+            value=retirement();value['journalRange']={'first':first,'last':last,'count':last-first+1}
+            with self.subTest(first=first,last=last),self.assertRaises(O.Unsupported):C.validate_retirement(value,1)
+
+    def test_other_session_journal_entries_do_not_require_scoped_events(self):
+        value=retirement()
+        for event in value['events']:event['sequence']*=2
+        value['journalRange']={'first':20,'last':30,'count':11}
+        C.validate_retirement(value,1)
+
+    def foreign_interval(self, start, end, *, omit=None, status='completed'):
+        value=retirement()
+        for event in value['events']:event['sequence']*=2
+        events=[]
+        if omit!='accepted':events.append({'sequence':start,'kind':'command-accepted','commandId':u(99)})
+        if omit!='result':events.append({'sequence':end,'kind':'command-result','commandId':u(99),'status':status})
+        value['events']=sorted(value['events']+events,key=lambda e:e['sequence'])
+        first,last=value['events'][0]['sequence'],value['events'][-1]['sequence']
+        value['journalRange']={'first':first,'last':last,'count':last-first+1}
+        return value
+
+    def test_earlier_accepted_command_finishing_inside_probe_refuses(self):
+        with self.assertRaises(O.Unsupported):C.validate_retirement(self.foreign_interval(10,29),1)
+
+    def test_earlier_accepted_command_without_result_refuses(self):
+        with self.assertRaises(O.Unsupported):C.validate_retirement(self.foreign_interval(10,29,omit='result'),1)
+
+    def test_unmatched_result_inside_probe_refuses(self):
+        with self.assertRaises(O.Unsupported):C.validate_retirement(self.foreign_interval(10,29,omit='accepted'),1)
+
+    def test_prior_completed_and_later_intervals_are_outside_probe(self):
+        C.validate_retirement(self.foreign_interval(10,19),1)
+        C.validate_retirement(self.foreign_interval(31,32),1)
+
+    def test_prior_unknown_completion_or_duplicate_endpoint_refuses(self):
+        with self.assertRaises(O.Unsupported):C.validate_retirement(self.foreign_interval(10,19,status='unknown'),1)
+        value=self.foreign_interval(10,19)
+        value['events'].insert(1,{'sequence':11,'kind':'command-accepted','commandId':u(99)})
+        with self.assertRaises(O.Unsupported):C.validate_retirement(value,1)
+
     def test_all_authoritative_join_rows_and_refusals(self):
         r = {'epoch': 'e', 'operation': 'turn-pending', 'state': 'uncertain', 'updatedAt': 1}
         self.assertTrue(C.branch_decision(NATIVE, r))
@@ -438,6 +479,20 @@ class JoinTests(unittest.TestCase):
         for record in ({**r, 'state': 'running'}, {**r, 'successor': 'new'}, {**r, 'operation': 'other'},
                        {**parent, 'state': 'uncertain'}, {**parent, 'epoch': None}):
             with self.assertRaises(O.Failed): C.branch_decision(n, record)
+
+    def test_refusal_end_turn_and_exact_interval(self):
+        for stop in ('end_turn', 'refusal'): C.validate_retirement(retirement(stop), 1)
+        changes = [lambda v:v['commands'][1].update(stopReason='cancelled'),
+                   lambda v:v['commands'][0].update(controlEpoch=1),
+                   lambda v:v['commands'][0].update(settingsApplied=False),
+                   lambda v:v['events'][1].update(generation=2),
+                   lambda v:v['events'][4].update(notice=False),
+                   lambda v:v['events'][4].update(truncated=True),
+                   lambda v:v['journalRange'].update(count=5),
+                   lambda v:v['events'].insert(4, {'sequence':14,'kind':'command-accepted','commandId':u(99)})]
+        for change in changes:
+            v=retirement(); change(v)
+            with self.assertRaises((O.Refuse, O.Failed, O.Unsupported)): C.validate_retirement(v,1)
 
 
 class ActualReaderRemote(T.FakeRemote):
@@ -549,6 +604,26 @@ class CollectorIntegration(unittest.TestCase):
         count=len(self.remote.calls)
         with self.assertRaises(O.Unsupported): C.c_reconcile_choice(self.f.h,{},self.context(),T.budget(),0,{})
         self.assertEqual(len(self.remote.calls),count)
+
+    def test_c11_retained_since_and_extra_attempt_refusal(self):
+        r=self.f.run
+        r.effort=True; r.run_id=self.f.h.cfg.effort_run
+        evidence=retirement()
+        self.remote.answers['sql:retirement-evidence.sql']=[evidence]
+        before={'version':1,'source':C.SUPPORT_ROUTER,'scope':{'namespace':'default','principal':'key:'+KEY,
+                'route':'canary-pi-codex','since':C.now_ms()-1000},'rows':[{'id':'one','attempts':1}],
+                'totalAttempts':1,'requestedAt':C.now_ms(),'observedAt':C.now_ms()}
+        r.effort_before=copy.deepcopy(before)
+        after=copy.deepcopy(before)
+        self.remote.answers['trajectory:retirement']={'envelope':after,'unsettled':0,
+                                                      'identity':self.remote.answers['branch-identity']}
+        for stop in ('end_turn','refusal'):
+            evidence['commands'][1]['stopReason']=stop
+            self.assertTrue(C.c_retire_branch(self.f.h,{},self.context(),T.budget(),C.now_ms(),{}))
+        after['rows'].append({'id':'unexpected','attempts':1}); after['totalAttempts']=2
+        with self.assertRaisesRegex(O.Failed,'added or changed attempts'):
+            C.c_retire_branch(self.f.h,{},self.context(),T.budget(),C.now_ms(),{})
+        self.assertEqual(r.effort_before,before)
 
     def test_actual_c9_retains_original_reader_provenance(self):
         self.assertTrue(C.c_recover_history(self.f.h,{},self.context(),T.budget(),C.now_ms(),{}))
@@ -763,7 +838,7 @@ if __name__ == '__main__':
     elif len(sys.argv)==3 and sys.argv[1]=='--sql-readbacks':
         root=Path(sys.argv[2])
         r=json.loads((root/'retirement.json').read_text())
-        C.supported_schema(r); assert r['session']['state']=='open' and r['pendingPermissions']==0
+        C.supported_schema(r); C.validate_retirement(r,1)
         p=json.loads((root/'predecessor.json').read_text())
         fresh=json.loads((root/'predecessor-fresh.json').read_text())
         for row in (p,fresh):
@@ -775,6 +850,12 @@ if __name__ == '__main__':
         assert {k:v for k,v in p.items() if k!='observedMs'} == {k:v for k,v in fresh.items() if k!='observedMs'}
         wrong=json.loads((root/'foreign.json').read_text())
         assert wrong['commands']==[]
-        print('actual PostgreSQL17 idle and predecessor readbacks PASS')
+        gap=json.loads((root/'gap.json').read_text())
+        try:
+            C.validate_retirement(gap,1)
+            raise AssertionError('retention gap accepted')
+        except O.Unsupported:
+            pass
+        print('actual PostgreSQL17 readbacks PASS')
     else:
         unittest.main()
