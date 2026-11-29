@@ -81,10 +81,20 @@ variable "data_gb" {
   # (ansible/group_vars/registry.yml) keeps every tag, strive/** was 279 GiB of the 358 GiB used,
   # and pushes failed with `blob upload unknown`. Grown live with `pct resize 5005 mp0 480G`
   # (ai-node3); 480 keeps the node3 thin pool's allocations (1740 GiB) inside its 1754 GiB.
+  # CEILING: this was the LAST grow that fits. Only 14 GiB of the node3 pool is unallocated, so do
+  # NOT pct resize mp0 again: a further grow needs a pool expansion or a guest moved off ai-node3
+  # first. The fix for a full registry is retention, not size: the global dryRun has been off since
+  # 2026-11-29 (#2100), and the strive/** keep-every-tag hold in ansible/group_vars/registry.yml is the
+  # owner's call (docs/runbooks/registry-cache.md).
   # Grow mp0 online with the documented pct resize path; preserve all retained images.
   # Once actual size and effective data_gb agree, the later plan should not resize it.
   # Stop on a shrink plan and inspect existing state and variable overrides.
   default = 480
+  validation {
+    # The disk is 480 GiB live; an override or a reverted default below that would plan a shrink.
+    condition     = var.data_gb >= 480
+    error_message = "data_gb must be >= 480: mp0 is 480 GiB live (2026-11-28), and a smaller value plans a shrink."
+  }
 }
 
 # ---- Debian 13 LXC template (matches ai-lxc). Distinct file_name so a destroy here never deletes
