@@ -59,6 +59,7 @@ MSG_LOADED = "loaded htpasswd file"
 MSG_FAILED = "failed to reload htpasswd"
 MSG_CONFIG_BEGIN = "config file changed, trying to reload config"
 MSG_CONFIG_DONE = "loaded new configuration settings"
+MSG_CONFIG_REJECTED = "failed to reload config, retry writing it."
 
 
 def _run(*cmd):
@@ -174,8 +175,10 @@ def verdict(records, users, mtime_ns):
 
 def config_reload_state(records, since_ns):
     """How far zot got with a config reload logged at or after `since_ns` (journal order): "done" when it logged the
-    end of one ('loaded new configuration settings'), "hung" when it began one ('config file changed, ...') and has
-    not finished it, "none" when it did not react at all."""
+    end of one ('loaded new configuration settings'); "rejected" when LoadConfiguration refused the file ('failed to
+    reload config, ...'), which config_reloader.go logs and returns on BEFORE StopBackgroundTasks, so nothing was
+    stopped; "hung" when it began one ('config file changed, ...') with neither outcome after it; "none" when it did
+    not react at all."""
     state = "none"
     for rec in records:
         t = parse_time_ns(rec.get("time"))
@@ -186,6 +189,8 @@ def config_reload_state(records, since_ns):
             state = "hung"
         elif msg == MSG_CONFIG_DONE:
             state = "done"
+        elif msg == MSG_CONFIG_REJECTED:
+            state = "rejected"
     return state
 
 
@@ -255,6 +260,10 @@ def prove(unit, path, pid_before, cursor, since_ns, before_sha256, timeout, slee
                                "zot began the forced config reload but never finished it: its background tasks (GC, "
                                "retention, the htpasswd watcher) may be stopped until a restart; check the journal, and "
                                "a restart (a ~19 min outage) is the owner's call"}
+                if reload_state == "rejected":
+                    return 2, {"mode": "unproven", "users": users, **detail, "waited": waited, "reason":
+                               "zot's config reloader rejected config.json as it is on disk (nothing was stopped; zot "
+                               "keeps its loaded config): see 'failed to reload config' in the journal"}
                 if reload_state == "none":
                     return 2, {"mode": "unproven", "users": users, **detail, "waited": waited, "reason":
                                "neither the htpasswd watcher nor zot's config reloader reacted to an in-place rewrite"}

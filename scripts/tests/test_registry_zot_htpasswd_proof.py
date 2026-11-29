@@ -107,6 +107,7 @@ class ConfigReloadStateTest(unittest.TestCase):
         self.assertEqual(zhp.config_reload_state([begin], T0_NS), "hung")
         self.assertEqual(zhp.config_reload_state([begin, done], T0_NS), "done")
         self.assertEqual(zhp.config_reload_state([begin, done, begin], T0_NS), "hung")  # the latest one is open
+        self.assertEqual(zhp.config_reload_state([begin, rec(zhp.MSG_CONFIG_REJECTED)], T0_NS), "rejected")
 
     def test_reloads_before_the_rewrite_do_not_count(self):
         self.assertEqual(zhp.config_reload_state([rec(zhp.MSG_CONFIG_DONE)], T0_NS + 1), "none")
@@ -289,6 +290,21 @@ class ProveTest(unittest.TestCase):
         self.assertEqual((rc, out["configReload"]), (2, "hung"))
         self.assertIn("never finished", out["reason"])
         self.assertIn("owner's call", out["reason"])
+
+    def test_a_rejected_config_is_not_reported_as_a_hung_reload(self):
+        # LoadConfiguration failed: config_reloader.go logs it and returns BEFORE stopping any background task
+        config = self._config()
+
+        def journal(unit, cursor, since):
+            if not self._rewritten(config):
+                return []
+            return [rec(zhp.MSG_CONFIG_BEGIN, time=FUTURE), rec(zhp.MSG_CONFIG_REJECTED, time=FUTURE)]
+
+        rc, out = self._prove(journal, [4242] * 30, timeout=3, before=self.digest, config_path=config,
+                              watcher_timeout=2)
+        self.assertEqual((rc, out["configReload"]), (2, "rejected"))
+        self.assertIn("nothing was stopped", out["reason"])
+        self.assertNotIn("restart", out["reason"])
 
     def test_a_finished_config_reload_without_the_count_is_unproven(self):
         config = self._config()
