@@ -161,10 +161,14 @@ has happened) runs `files/zot-htpasswd-proof.py prove`:
   the helper rewrites `config.json`'s own bytes in place, so zot's config reloader runs `LoadNewConfig`, which
   re-reads the htpasswd file (`HTPasswdWatcher.ChangeFile`), and proves that load (`reloaded-via-config`, with
   `watcherSilent: true`). The play prints a warning, and every htpasswd change still reaches zot this way, never by a
-  restart. Background, issue #2101: the zot of the 2026-11-27 cold boot never fired its htpasswd watcher (no inotify
-  and no stat-poll reload in its journal), while its predecessor's did. Upstream v2.1.23 reproduced healthy in Docker
-  (an in-place rewrite, after a hot retention reload, a new user), and its config reload stayed healthy. The watcher
-  comes back with the next zot start; do not restart just for it.
+  restart. It is zot's FULL hot reload: zot keeps serving, but `config_reloader.go` stops the background tasks first
+  (the scheduler's Shutdown waits for running GC, retention and scrub tasks to finish; the htpasswd watcher is closed),
+  loads the config, and starts them again. A reload that begins and never finishes is reported
+  (`configReload: hung`): the background tasks may then be stopped until a restart, which is the owner's call.
+  Background, issue #2101: the zot of the 2026-11-27 cold boot never fired its htpasswd watcher (no inotify and no
+  stat-poll reload in its journal), while its predecessor's did. That held even after the 10:26:26Z config reload,
+  which starts a new watcher generation. Upstream v2.1.23 reproduced healthy in Docker (an in-place rewrite, after a
+  hot retention reload, a new user). The cause is unknown without a goroutine dump; do not restart just for it.
 
 Then ci, pull and each scoped user with a key log in on `/v2/` (5 s request timeout, 5 retries 2 s apart: at most
 42 s per user). A reload line shows zot read the file after its last write, not which bytes it read, so these logins

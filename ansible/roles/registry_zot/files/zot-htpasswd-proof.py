@@ -15,8 +15,12 @@ Upstream v2.1.23 reproduced healthy in Docker in every case tried: an in-place s
 retention reload, and a real new user. So the cause is that process's state, not the watcher's code. zot's CONFIG
 reload stays healthy, and it re-reads htpasswd too: LoadNewConfig -> HTPasswdWatcher.ChangeFile -> HTPasswd.Reload,
 which logs the same "loaded htpasswd file" record with the user count. A same-bytes rewrite of config.json (or a bare
-mtime change) triggers that reload, measured on v2.1.23. That is the fallback below. It is zot's ordinary hot-reload
-path, the one the role already uses for reload-safe config changes, and it never restarts zot.
+mtime change) triggers that reload, measured on v2.1.23. That is the fallback below. It is zot's full hot reload, the
+one the role already uses for reload-safe config changes, and it never restarts zot or its HTTP server. But it is more
+than an htpasswd re-read: pkg/cli/server/config_reloader.go runs StopBackgroundTasks (the task scheduler's Shutdown
+WAITS for running GC, retention and scrub tasks to finish; the htpasswd watcher is closed), then LoadNewConfig, then
+StartBackgroundTasks (a new scheduler, a new watcher generation, GC and retention re-scheduled). A reload that starts
+but never finishes would leave those tasks stopped, so the helper reports that case explicitly ("configReload": "hung").
 
   snapshot --unit U --file F
       Prints {"pid": <MainPID or 0>, "cursor": <journal cursor or null>, "timeNs": <now>, "sha256": <F's digest or
@@ -53,6 +57,8 @@ import time
 
 MSG_LOADED = "loaded htpasswd file"
 MSG_FAILED = "failed to reload htpasswd"
+MSG_CONFIG_BEGIN = "config file changed, trying to reload config"
+MSG_CONFIG_DONE = "loaded new configuration settings"
 
 
 def _run(*cmd):
@@ -166,6 +172,23 @@ def verdict(records, users, mtime_ns):
     return "pending", {"lastLoadedUsers": latest.get("users")}
 
 
+def config_reload_state(records, since_ns):
+    """How far zot got with a config reload logged at or after `since_ns` (journal order): "done" when it logged the
+    end of one ('loaded new configuration settings'), "hung" when it began one ('config file changed, ...') and has
+    not finished it, "none" when it did not react at all."""
+    state = "none"
+    for rec in records:
+        t = parse_time_ns(rec.get("time"))
+        if t is None or t < since_ns:
+            continue
+        msg = rec.get("message", "")
+        if msg == MSG_CONFIG_BEGIN:
+            state = "hung"
+        elif msg == MSG_CONFIG_DONE:
+            state = "done"
+    return state
+
+
 def prove(unit, path, pid_before, cursor, since_ns, before_sha256, timeout, sleep=time.sleep, clock=time.time,
           config_path="", watcher_timeout=10):
     pid = main_pid(unit)
@@ -186,6 +209,7 @@ def prove(unit, path, pid_before, cursor, since_ns, before_sha256, timeout, slee
             return 2, {"mode": "unproven", "reason": f"cannot rewrite the htpasswd file to force a reload: {e.strerror}"}
         forced = True
     via_config = False
+    config_since_ns = 0
     deadline = clock() + (watcher_timeout if config_path else timeout)
     while True:
         try:
@@ -198,7 +222,8 @@ def prove(unit, path, pid_before, cursor, since_ns, before_sha256, timeout, slee
         now_pid = main_pid(unit)
         if now_pid != pid:
             return 2, {"mode": "unproven", "reason": f"zot MainPID changed during the check ({pid} -> {now_pid})"}
-        state, detail = verdict(journal_records(unit, cursor, since_ns), users, st.st_mtime_ns)
+        records = journal_records(unit, cursor, since_ns)
+        state, detail = verdict(records, users, st.st_mtime_ns)
         if state == "reloaded":
             if via_config:
                 return 0, {"mode": "reloaded-via-config", "watcherSilent": True, "pid": pid, "pidBefore": pid_before,
@@ -215,9 +240,24 @@ def prove(unit, path, pid_before, cursor, since_ns, before_sha256, timeout, slee
                                f"the htpasswd watcher proved nothing within {watcher_timeout}s and the config file "
                                f"cannot be rewritten to force a config reload: {e.strerror}"}
                 via_config = True
+                try:
+                    config_since_ns = os.stat(config_path).st_mtime_ns
+                except OSError:
+                    config_since_ns = 0
                 deadline = clock() + timeout
                 continue
             waited = f"{watcher_timeout}s, then {timeout}s after a forced config reload" if via_config else f"{timeout}s"
+            if via_config:
+                reload_state = config_reload_state(records, config_since_ns)
+                detail = {**detail, "configReload": reload_state}
+                if reload_state == "hung":
+                    return 2, {"mode": "unproven", "users": users, **detail, "waited": waited, "reason":
+                               "zot began the forced config reload but never finished it: its background tasks (GC, "
+                               "retention, the htpasswd watcher) may be stopped until a restart; check the journal, and "
+                               "a restart (a ~19 min outage) is the owner's call"}
+                if reload_state == "none":
+                    return 2, {"mode": "unproven", "users": users, **detail, "waited": waited, "reason":
+                               "neither the htpasswd watcher nor zot's config reloader reacted to an in-place rewrite"}
             if state == "failed":
                 return 2, {"mode": "unproven", "reason": "zot logged a failed htpasswd reload and no later success",
                            "waited": waited, **detail}

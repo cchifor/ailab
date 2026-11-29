@@ -100,6 +100,18 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(zhp.verdict([{"message": zhp.MSG_LOADED, "users": 7}], 7, 0)[0], "pending")
 
 
+class ConfigReloadStateTest(unittest.TestCase):
+    def test_states(self):
+        begin, done = rec(zhp.MSG_CONFIG_BEGIN), rec(zhp.MSG_CONFIG_DONE)
+        self.assertEqual(zhp.config_reload_state([], T0_NS), "none")
+        self.assertEqual(zhp.config_reload_state([begin], T0_NS), "hung")
+        self.assertEqual(zhp.config_reload_state([begin, done], T0_NS), "done")
+        self.assertEqual(zhp.config_reload_state([begin, done, begin], T0_NS), "hung")  # the latest one is open
+
+    def test_reloads_before_the_rewrite_do_not_count(self):
+        self.assertEqual(zhp.config_reload_state([rec(zhp.MSG_CONFIG_DONE)], T0_NS + 1), "none")
+
+
 class JournalTest(unittest.TestCase):
     def _argv(self, cursor, since_ns):
         with mock.patch.object(zhp, "_run") as run:
@@ -260,9 +272,37 @@ class ProveTest(unittest.TestCase):
     def test_silent_watcher_and_silent_config_reload_is_unproven(self):
         config = self._config()
         rc, out = self._prove([], [4242] * 30, timeout=3, before=self.digest, config_path=config, watcher_timeout=2)
-        self.assertEqual((rc, out["mode"]), (2, "unproven"))
-        self.assertIn("2s, then 3s after a forced config reload", out["reason"])
+        self.assertEqual((rc, out["mode"], out["configReload"]), (2, "unproven", "none"))
+        self.assertIn("neither the htpasswd watcher nor zot's config reloader reacted", out["reason"])
+        self.assertEqual(out["waited"], "2s, then 3s after a forced config reload")
         self.assertTrue(self._rewritten(config))
+
+    def test_a_config_reload_that_begins_and_never_finishes_is_reported_hung(self):
+        # StopBackgroundTasks waits for running tasks: a reload stuck there leaves GC/retention stopped
+        config = self._config()
+
+        def journal(unit, cursor, since):
+            return [rec(zhp.MSG_CONFIG_BEGIN, time=FUTURE)] if self._rewritten(config) else []
+
+        rc, out = self._prove(journal, [4242] * 30, timeout=3, before=self.digest, config_path=config,
+                              watcher_timeout=2)
+        self.assertEqual((rc, out["configReload"]), (2, "hung"))
+        self.assertIn("never finished", out["reason"])
+        self.assertIn("owner's call", out["reason"])
+
+    def test_a_finished_config_reload_without_the_count_is_unproven(self):
+        config = self._config()
+
+        def journal(unit, cursor, since):
+            if not self._rewritten(config):
+                return []
+            return [rec(zhp.MSG_CONFIG_BEGIN, time=FUTURE), rec(zhp.MSG_LOADED, 2, FUTURE),
+                    rec(zhp.MSG_CONFIG_DONE, time=FUTURE)]
+
+        rc, out = self._prove(journal, [4242] * 30, timeout=3, before=self.digest, config_path=config,
+                              watcher_timeout=2)
+        self.assertEqual((rc, out["configReload"], out["lastLoadedUsers"]), (2, "done", 2))
+        self.assertIn("with 3 users", out["reason"])
 
     def test_an_unwritable_config_is_unproven_with_its_reason(self):
         rc, out = self._prove([], [4242] * 10, timeout=3, before=self.digest,
