@@ -405,13 +405,7 @@
 #   it cannot hold stale credentials: "restarted", and no login checks (it is not serving yet);
 # - the same process as the snapshot: a changed file must show its reload ("reloaded"); an unchanged one is rewritten
 #   with its own bytes (same inode, length and content) so that zot reloads it, and that reload is proven
-#   ("reloaded-forced"), so a pending removal from an earlier run is applied and proven now;
-# - the same process, but its htpasswd watcher proves nothing within registry_zot_htpasswd_watcher_timeout (issue
-#   #2101: the zot of the 2026-11-27 cold boot never fired it): config.json is rewritten with its own bytes in place,
-#   so zot's config reloader runs LoadNewConfig, which re-reads the htpasswd file, and that load is proven
-#   ("reloaded-via-config", watcherSilent). This is zot's full hot reload, never a restart: zot keeps serving, but its
-#   background tasks stop (the scheduler waits for running GC/retention/scrub to finish) and start again; a reload
-#   that starts and never finishes is reported ("configReload": "hung").
+#   ("reloaded-forced"), so a pending removal from an earlier run is applied and proven now.
 # The logins are the ground truth for added and rotated users: a reload line shows zot read the file after its last
 # write, not which bytes it read. Anything unproven fails the play and restarts nothing unless
 # registry_zot_config_allow_restart is set.
@@ -438,22 +432,8 @@
           - "{{ (registry_zot_htpasswd_snapshot.stdout | from_json).sha256 | default('', true) }}"
           - --timeout
           - "{{ registry_zot_htpasswd_proof_timeout | string }}"
-          - --config
-          - "{{ registry_zot_config_dir }}/config.json"
-          - --watcher-timeout
-          - "{{ registry_zot_htpasswd_watcher_timeout | string }}"
       register: registry_zot_htpasswd_proof
-      changed_when: (registry_zot_htpasswd_proof.stdout | from_json).mode in ['reloaded-forced', 'reloaded-via-config']
-
-    - name: Warn that zot's htpasswd watcher is silent (reloaded through a config reload instead)
-      ansible.builtin.debug:
-        msg: >-
-          zot (PID {{ (registry_zot_htpasswd_proof.stdout | from_json).pid }}) logged no htpasswd watcher reload within
-          {{ registry_zot_htpasswd_watcher_timeout }}s, so the file was re-read through a forced config reload (issue
-          #2101). Every htpasswd change made by this role still reaches zot this way. Side effect, each apply while the
-          watcher is silent: zot's background tasks stop (after running GC, retention and scrub tasks finish) and start
-          again; zot keeps serving. Do not restart zot just for the watcher (a restart is a ~19 min registry outage).
-      when: (registry_zot_htpasswd_proof.stdout | from_json).watcherSilent | default(false)
+      changed_when: (registry_zot_htpasswd_proof.stdout | from_json).mode == 'reloaded-forced'
 
     - name: The ci and pull users log in on the running zot
       ansible.builtin.uri:
