@@ -18,7 +18,8 @@ images:
   # predates #54 and REFUSES an unknown seats table (agent/seatconfig.py: "is not a known table"), so a rollback MUST
   # also drop the seats file's [router-chat] table below and restore checksum/seats
   # 16ee1c22df089407f57c6e3bbe3e6288f6c128293bcf5eeca482054c4c2c8914, in the same commit.
-  # Further back: 731eec81 (main 289d6243) also works, because 0009_session_epoch is additive.
+  # Further back: 731eec81 (main 289d6243) also works, because 0009_session_epoch is additive; it too predates #54, so
+  # the same rule applies: drop [router-chat] and restore checksum/seats 16ee1c22... in the same commit.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
     digest: sha256:d5dbeaf36d843a3db7caae66f79a2890dcc60b3d2d60b97f9212c745cee749ff # publish run 156785, main 0573e04d (tag sha-0573e04d39c24ce379f62fa53f3bdb95414a50fa)
@@ -31,8 +32,9 @@ patches:
         value: qnap-iscsi
   # The Router seat: the public origin (pods reach it over the NetworkPolicy's 443 egress; it resolves to Cloudflare
   # public addresses, outside the policy's private-range exclusions). [router] is the Messages seat on claude-sub-opus;
-  # [router-chat] (specpulse ADR 0012) is the Chat Completions seat on pool-codex, the judge since the 2026-11-29 astra
-  # switch (owner decision 2026-11-28: codex astra, pool-codex). The same specpulse-app key holds both routes.
+  # [router-chat] (specpulse ADR 0012) is the Chat Completions seat on pool-codex, PROVISIONED for the astra profile
+  # but NOT the active judge: Opus stays the judge (owner decision 2026-11-28), and a switch is a settings import on
+  # specpulse's side, not a change here. The same specpulse-app key holds both routes.
   - target: { kind: ConfigMap, name: specpulse-seats }
     patch: |
       - op: replace
