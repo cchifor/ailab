@@ -91,9 +91,10 @@ variable "data_gb" {
   # Stop on a shrink plan and inspect existing state and variable overrides.
   default = 480
   validation {
-    # The disk is 480 GiB live; an override or a reverted default below that would plan a shrink.
-    condition     = var.data_gb >= 480
-    error_message = "data_gb must be >= 480: mp0 is 480 GiB live (2026-11-28), and a smaller value plans a shrink."
+    # Exactly the live 480 GiB until the ai-node3 pool changes: a smaller value plans a shrink, and a
+    # larger one overcommits the pool (the CEILING above). A future grow edits this block on purpose.
+    condition     = var.data_gb == 480
+    error_message = "data_gb must be 480: mp0 is 480 GiB live (2026-11-28). Smaller plans a shrink; larger overcommits the ai-node3 thin pool (expand the pool first, then change this validation)."
   }
 }
 
