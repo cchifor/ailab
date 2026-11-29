@@ -24,6 +24,30 @@ images:
     newName: registry.chifor.me/specpulse/specpulse
     digest: sha256:d5dbeaf36d843a3db7caae66f79a2890dcc60b3d2d60b97f9212c745cee749ff # publish run 156785, main 0573e04d (tag sha-0573e04d39c24ce379f62fa53f3bdb95414a50fa)
 patches:
+  # TEMPORARY memory for the 2026-11 historical backfill (owner directive, specpulse controller bus 2452/2454): five
+  # complete as-of runs. Each executes as `specpulse run --once --as-of ...` via kubectl exec, a second process in the
+  # SAME container as the server. Building the code index from scratch OOM-killed it at the chart's 768Mi
+  # (2026-11-29 09:19:36Z). A strategic merge keyed on the container's name sets memory only, so the chart's CPU and
+  # any other resource fields stay as rendered. Sizing: 2Gi is provisional. The operator measures the container's
+  # peak working set during as-of run 1 (the smallest) and raises it before the larger runs if that peak passes 75%.
+  # REVERT (owner: the operator): remove this patch after the fifth as-of run completes and the controller reports
+  # the backfill done on the bus.
+  - target: { kind: Deployment, name: specpulse }
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: specpulse
+      spec:
+        template:
+          spec:
+            containers:
+              - name: specpulse
+                resources:
+                  limits:
+                    memory: 2Gi
+                  requests:
+                    memory: 1Gi
   # Block storage for the SQLite database: Trident iSCSI, ReadWriteOnce, Retain, honours fsGroup.
   - target: { kind: PersistentVolumeClaim, name: specpulse-data }
     patch: |
