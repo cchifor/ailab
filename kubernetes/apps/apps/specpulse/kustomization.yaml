@@ -11,14 +11,16 @@ resources:
 images:
   # The publish workflow (cchifor/specpulse .gitea/workflows/publish.yml, workflow_dispatch from main) pushes
   # specpulse/specpulse:sha-<40 hex>; the digest of that tag is pinned here.
-  # Rollback to the previous pin: re-pin sha256:d5dbeaf36d843a3db7caae66f79a2890dcc60b3d2d60b97f9212c745cee749ff (main
-  # 0573e04d). The schema stays compatible: 0011 adds the nullable runs.as_of, and 0012 CREATEs agent_call_members.
-  # That image knows [router-chat], so the seats file stays. Once the 2026-11 backfill has CLEARED the data, a rollback
-  # restores the controller's pre-clear backup instead (the owner's call). Older targets follow.
-  # Older rollback: re-pin sha256:44b828bcb2bda6ac29d0bd4bfaae47c4dcc45de9ce6ac8adb6581b9c94d53a30 (main 63bcc4cf); no data
-  # restore is needed. The only migration since then, 0010_profile_expansions, CREATEs a new table and touches neither
-  # the schema nor the rows of requirement_expansions, which the older image keeps reading and writing as before; its
-  # db.migrate() applies pending migrations only, never refusing an applied one it does not know. The older image
+  # FIRST, for ANY rollback target: once the 2026-11 backfill has CLEARED the collected data, a rollback also restores
+  # the controller's pre-clear database backup (the owner's call). Re-pinning alone is enough only before the clear.
+  # Migrations since the older targets, all additive (an older db.migrate() applies pending migrations only and never
+  # refuses an applied one it does not know): 0010 CREATEs profile_expansions, 0011 adds the nullable runs.as_of, and
+  # 0012 CREATEs agent_call_members. The older images read runs by column name (row['manifest_json'] and the like; the
+  # SELECT * reads in pipeline/diagnostics.py and pipeline/reassess.py index by name), so as_of is harmless to them.
+  # Previous pin: re-pin sha256:d5dbeaf36d843a3db7caae66f79a2890dcc60b3d2d60b97f9212c745cee749ff (main 0573e04d). It
+  # knows [router-chat], so the seats file stays.
+  # Older rollback: re-pin sha256:44b828bcb2bda6ac29d0bd4bfaae47c4dcc45de9ce6ac8adb6581b9c94d53a30 (main 63bcc4cf). Its
+  # requirement_expansions reads and writes are as before. The older image
   # predates #54 and REFUSES an unknown seats table (agent/seatconfig.py: "is not a known table"), so a rollback MUST
   # also drop the seats file's [router-chat] table below and restore checksum/seats
   # 16ee1c22df089407f57c6e3bbe3e6288f6c128293bcf5eeca482054c4c2c8914, in the same commit.
