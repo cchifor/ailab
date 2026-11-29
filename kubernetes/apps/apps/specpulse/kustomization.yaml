@@ -11,7 +11,11 @@ resources:
 images:
   # The publish workflow (cchifor/specpulse .gitea/workflows/publish.yml, workflow_dispatch from main) pushes
   # specpulse/specpulse:sha-<40 hex>; the digest of that tag is pinned here.
-  # Rollback: re-pin sha256:44b828bcb2bda6ac29d0bd4bfaae47c4dcc45de9ce6ac8adb6581b9c94d53a30 (main 63bcc4cf); no data
+  # Rollback to the previous pin: re-pin sha256:d5dbeaf36d843a3db7caae66f79a2890dcc60b3d2d60b97f9212c745cee749ff (main
+  # 0573e04d). The schema stays compatible: 0011 adds the nullable runs.as_of, and 0012 CREATEs agent_call_members.
+  # That image knows [router-chat], so the seats file stays. Once the 2026-11 backfill has CLEARED the data, a rollback
+  # restores the controller's pre-clear backup instead (the owner's call). Older targets follow.
+  # Older rollback: re-pin sha256:44b828bcb2bda6ac29d0bd4bfaae47c4dcc45de9ce6ac8adb6581b9c94d53a30 (main 63bcc4cf); no data
   # restore is needed. The only migration since then, 0010_profile_expansions, CREATEs a new table and touches neither
   # the schema nor the rows of requirement_expansions, which the older image keeps reading and writing as before; its
   # db.migrate() applies pending migrations only, never refusing an applied one it does not know. The older image
@@ -22,7 +26,7 @@ images:
   # the same rule applies: drop [router-chat] and restore checksum/seats 16ee1c22... in the same commit.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:d5dbeaf36d843a3db7caae66f79a2890dcc60b3d2d60b97f9212c745cee749ff # publish run 156785, main 0573e04d (tag sha-0573e04d39c24ce379f62fa53f3bdb95414a50fa)
+    digest: sha256:2df8ccb6b28299aac477f008fb7c05db6235daaa6b2e8d053a69adcda37cc718 # publish run 157646, main a8fc911c (tag sha-a8fc911c8139b16a6fd4ba6a82392f055dcda45f)
 patches:
   # TEMPORARY memory for the 2026-11 historical backfill (owner directive, specpulse controller bus 2452/2454): five
   # complete as-of runs. Each executes as `specpulse run --once --as-of ...` via kubectl exec, a second process in the
