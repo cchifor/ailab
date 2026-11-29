@@ -365,17 +365,21 @@ class TaskWiringTest(unittest.TestCase):
         self.assertIn("[Journal]", copy["content"])
         self.assertIn("RateLimitIntervalSec={{ registry_zot_journald_rate_limit_interval }}", copy["content"])
         self.assertIn("RateLimitBurst={{ registry_zot_journald_rate_limit_burst }}", copy["content"])
-        self.assertEqual(dropin["notify"], "restart journald")
-        self.assertLess(self.names.index("Create the journald drop-in directory"),
-                        self.names.index("Raise journald's rate limit so zot's log bursts are not suppressed"))
-        self.assertLess(self.names.index("Raise journald's rate limit so zot's log bursts are not suppressed"),
-                        self.names.index(SNAPSHOT))
+        self.assertNotIn("notify", dropin)  # not a deferred handler: the flush comes after the htpasswd tasks
+        self.assertEqual(dropin["register"], "registry_zot_journald_dropin")
+        restart = self.tasks["Restart journald now so the raised limit applies before the htpasswd snapshot and changes"]
+        self.assertEqual(restart["ansible.builtin.systemd"], {"name": "systemd-journald.service", "state": "restarted"})
+        self.assertEqual(restart["when"], "registry_zot_journald_dropin.changed and not ansible_check_mode")
+        self.assertNotIn("notify", restart)  # it never restarts zot
+        # ACTIVATION, not just the file, precedes the snapshot and every htpasswd write
+        order = ["Create the journald drop-in directory",
+                 "Raise journald's rate limit so zot's log bursts are not suppressed",
+                 "Restart journald now so the raised limit applies before the htpasswd snapshot and changes",
+                 SNAPSHOT, *HTPASSWD_TASKS]
+        idx = [self.names.index(n) for n in order]
+        self.assertEqual(idx, sorted(idx))
         handlers = yaml.safe_load((ROLE_DIR / "handlers" / "main.yml").read_text(encoding="utf-8"))
-        journald = [h for h in handlers if h["name"] == "restart journald"]
-        self.assertEqual(len(journald), 1)
-        self.assertEqual(journald[0]["ansible.builtin.systemd"],
-                         {"name": "systemd-journald.service", "state": "restarted"})
-        self.assertNotIn("listen", journald[0])  # nothing else hangs off it, and it never restarts zot
+        self.assertNotIn("restart journald", [h["name"] for h in handlers])
 
     def test_defaults(self):
         defaults = yaml.safe_load((ROLE_DIR / "defaults" / "main.yml").read_text(encoding="utf-8"))
