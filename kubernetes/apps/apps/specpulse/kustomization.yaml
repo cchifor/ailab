@@ -36,6 +36,11 @@ images:
   # 16ee1c22df089407f57c6e3bbe3e6288f6c128293bcf5eeca482054c4c2c8914, in the same commit.
   # Further back: 731eec81 (main 289d6243) also works, because 0009_session_epoch is additive; it too predates #54, so
   # the same rule applies: drop [router-chat] and restore checksum/seats 16ee1c22... in the same commit.
+  # Schedule across a pin (#62 changes which spec files count): the schedule is PERSISTED in the database, not in this
+  # manifest or in process memory (settings class 'operational' schedule_cron and table scheduler_state; read on
+  # 2026-11-30: '0 3 * * 0' UTC since 2026-11-29T19:22Z, no pending schedule_fires). A pod restart re-reads it and starts
+  # nothing early: the next run is Sun 2026-12-06 03:00Z. The run-history rebuild (gate 0 `specs count`, backups,
+  # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
     digest: sha256:b2b8973af3125ec85a92d13fc3d571d74130aaed67da2cfbc96eb3e9859bf1d7 # publish run 159791, main 6092e626 (#62 version-aware specs; tag sha-6092e626efecfd19ef6b56737a67ace100806217)
