@@ -11,8 +11,10 @@ resources:
 images:
   # The publish workflow (cchifor/specpulse .gitea/workflows/publish.yml, workflow_dispatch from main) pushes
   # specpulse/specpulse:sha-<40 hex>; the digest of that tag is pinned here.
-  # FIRST, for ANY rollback target: once the 2026-11 backfill has CLEARED the collected data, a rollback also restores
-  # the controller's pre-clear database backup (the owner's call). Re-pinning alone is enough only before the clear.
+  # Data: the 2026-11 backfill cleared and rebuilt the collected data (five as-of runs, done 2026-11-29), and its
+  # pre-clear restore points were deleted the same day with the owner's approval, so no pre-backfill data exists to
+  # restore. Every migration below is additive, so a rollback is a RE-PIN that keeps the current data. A database restore
+  # is for a data problem only: Velero (specpulse-postbackfill-20261129, the daily and weekly backups) or /data/backups.
   # Migrations since the older targets, all additive (an older db.migrate() applies pending migrations only and never
   # refuses an applied one it does not know): 0010 CREATEs profile_expansions, 0011 adds the nullable runs.as_of,
   # 0012 CREATEs agent_call_members, and 0013 (#59) only CREATEs six indexes (agent_calls_run_usage,
@@ -21,7 +23,7 @@ images:
   # and the like; the SELECT * reads in pipeline/diagnostics.py and pipeline/reassess.py index by name), so as_of is
   # harmless to them.
   # Previous pin: re-pin sha256:ea0ec974f1c965f0729f893faae87058a5857d5112f2aad9dd628247dce51fbe (main caf0eb6c, #58,
-  # the batch-size guard; no restore needed). Before it: 2df8ccb6b28299aac477f008fb7c05db6235daaa6b2e8d053a69adcda37cc718
+  # the batch-size guard; 0013 is index-only, so its schema needs no restore). Before it: 2df8ccb6b28299aac477f008fb7c05db6235daaa6b2e8d053a69adcda37cc718
   # (main a8fc911c, #57) and d5dbeaf36d843a3db7caae66f79a2890dcc60b3d2d60b97f9212c745cee749ff (main 0573e04d). All three
   # know [router-chat], so the seats file stays.
   # Older rollback: re-pin sha256:44b828bcb2bda6ac29d0bd4bfaae47c4dcc45de9ce6ac8adb6581b9c94d53a30 (main 63bcc4cf). Its
