@@ -22,9 +22,10 @@ images:
   # an older image's queries simply may or may not use. The older images read runs by column name (row['manifest_json']
   # and the like; the SELECT * reads in pipeline/diagnostics.py and pipeline/reassess.py index by name), so as_of is
   # harmless to them.
-  # Previous pin: re-pin sha256:ea0ec974f1c965f0729f893faae87058a5857d5112f2aad9dd628247dce51fbe (main caf0eb6c, #58,
-  # the batch-size guard; 0013 is index-only, so its schema needs no restore). Before it: 2df8ccb6b28299aac477f008fb7c05db6235daaa6b2e8d053a69adcda37cc718
-  # (main a8fc911c, #57) and d5dbeaf36d843a3db7caae66f79a2890dcc60b3d2d60b97f9212c745cee749ff (main 0573e04d). All three
+  # Previous pin: re-pin sha256:938cbed3231ca1e42e3d03222d48b12074e38e2773c32b48249f1de56158f26d (main 345786c1, #59;
+  # #60 adds no migration). Before it: ea0ec974f1c965f0729f893faae87058a5857d5112f2aad9dd628247dce51fbe (main caf0eb6c,
+  # #58; 0013 is index-only, so its schema needs no restore), 2df8ccb6b28299aac477f008fb7c05db6235daaa6b2e8d053a69adcda37cc718
+  # (main a8fc911c, #57) and d5dbeaf36d843a3db7caae66f79a2890dcc60b3d2d60b97f9212c745cee749ff (main 0573e04d). All
   # know [router-chat], so the seats file stays.
   # Older rollback: re-pin sha256:44b828bcb2bda6ac29d0bd4bfaae47c4dcc45de9ce6ac8adb6581b9c94d53a30 (main 63bcc4cf). Its
   # requirement_expansions reads and writes are as before. The older image
@@ -35,7 +36,7 @@ images:
   # the same rule applies: drop [router-chat] and restore checksum/seats 16ee1c22... in the same commit.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:938cbed3231ca1e42e3d03222d48b12074e38e2773c32b48249f1de56158f26d # publish run 159205, main 345786c1 (#59 perf quick wins; tag sha-345786c1ce9ce304a75634a09f208a06bbbc684b)
+    digest: sha256:bbde01f8575195ce763ea4280ab107e9fea11568c603eadd59961ddf3bc4bb0c # publish run 159372, main f19172fe (#60 dashboard v3.4; tag sha-f19172fe144ab8360a1f959396e89588ac32f5b5)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
