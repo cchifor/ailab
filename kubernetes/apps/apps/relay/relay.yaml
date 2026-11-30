@@ -151,8 +151,9 @@ spec:
       #       WHERE p.tenant_id=r.tenant_id AND p.id=r.principal_id AND p.role='person';
       #   While the database is at 94, recovery and fence tooling must be v0.15.0 or later (v0.14.x expects exactly
       #   1..93 and refuses it).
-      # - FULL return to schema 93: restore THIS rollout's EARLIEST backup-database generation (pre-094; its ID is
-      #   pinned here by the follow-up PR after the roll reads it from /dumps), then
+      # - FULL return to schema 93: restore the v0.15.0 rollout's pre-094 backup-database generation
+      #   20261130T174558Z-464ea42a-44b0-4e52-bebc-e0f11186dc9d (COMPLETE 2026-11-30T17:45:58.948Z, written by the
+      #   rolled pod's backup-database init before migrate; its relay.toc holds none of 094's objects), then
       #   recovery:fence with a FRESH generation, then a reviewed PR re-pins v0.14.6; the H11 cost below applies and
       #   writes after the backup are lost.
       # FORWARD-ONLY: schema 94 (094 by v0.15.0: person principals; 093 by v0.13.0: native recovery versions 1/2 and explicit acknowledgement
