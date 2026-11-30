@@ -7,6 +7,7 @@ import importlib.util
 import io
 import json
 import os
+import select
 import shutil
 import socket
 import subprocess
@@ -159,6 +160,207 @@ class Gate(unittest.TestCase):
         self.frames.readline()
         self.assertEqual(self.client(self.req())["code"], "busy")
         s.close()
+
+    def delayed_refusal(self, terminal=None, terminal_during_read=None):
+        # Synchronize on the first server action, not a sleep or a lucky write/close race.
+        reached, first = threading.Event(), []
+        read, answer = self.gate.read_request, self.gate.answer
+        owner = object()
+        with self.gate.cond:
+            self.gate.busy = owner
+            self.gate.terminal = terminal
+
+        def observed_read(conn):
+            if not first:
+                first.append("read")
+                reached.set()
+            return read(conn)
+
+        def observed_answer(conn, obj):
+            if not first:
+                first.append("answer")
+                reached.set()
+            return answer(conn, obj)
+
+        self.gate.read_request, self.gate.answer = observed_read, observed_answer
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as client:
+            client.settimeout(5)
+            client.connect(self.sock)
+            self.assertTrue(reached.wait(5), "gate did not handle the connection")
+            self.assertEqual(first, ["read"], "refusal answered before consuming the bounded request")
+            if terminal_during_read:
+                with self.gate.cond:
+                    self.gate.terminal = terminal_during_read
+            client.sendall(self.req())
+            with client.makefile("rb") as reply:
+                result = json.loads(reply.readline())
+            self.assertEqual(result["code"], terminal_during_read or terminal or "busy")
+        self.assertEqual(self.gate.seq, 0)  # a refused connection never reaches the host
+        self.assertIsNone(self.gate.waiting)
+        self.assertIs(self.gate.busy, owner)  # it never releases the admitted handler's token
+
+    def test_busy_waits_for_a_delayed_client_request(self):
+        self.delayed_refusal()
+
+    def test_cancelled_waits_for_a_delayed_client_request(self):
+        self.delayed_refusal("cancelled")
+
+    def test_observer_down_waits_for_a_delayed_client_request(self):
+        self.delayed_refusal("observer-down")
+
+    def test_terminal_state_wins_if_it_arrives_while_a_busy_client_is_writing(self):
+        self.delayed_refusal(terminal_during_read="cancelled")
+
+    def test_busy_malformed_or_extra_frame_is_never_forwarded_or_admitted(self):
+        owner = object()
+        with self.gate.cond:
+            self.gate.busy = owner
+        for raw in (b"not json\n", self.req() + self.req()):
+            self.assertEqual(self.client(raw)["code"], "busy")
+            self.assertIs(self.gate.busy, owner)
+            self.assertEqual(self.gate.seq, 0)
+            self.assertIsNone(self.gate.waiting)
+
+    def slow_refusal_does_not_block(self, terminal=None, release_owner=False):
+        entered = threading.Event()
+        read = self.gate.read_request
+        owner = object()
+        with self.gate.cond:
+            self.gate.busy, self.gate.terminal = owner, terminal
+
+        def observed_read(conn):
+            entered.set()
+            return read(conn)
+
+        self.gate.read_request = observed_read
+        with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as slow:
+            slow.connect(self.sock)
+            self.assertTrue(entered.wait(1), "first refusal never started reading")
+            if release_owner:
+                self.gate.release(owner)
+            with self.client(self.req(), read=False) as fast:
+                if release_owner:
+                    readable, _, _ = select.select([self.frames], [], [], 1)
+                    self.assertTrue(readable, "slow refused writer blocked the next admitted request")
+                    f = self.reply_to_next({"v": 1, "ok": True, "value": "next"})
+                    self.assertEqual(f["seq"], 1)
+                readable, _, _ = select.select([fast], [], [], 1)
+                self.assertTrue(readable, "slow refused writer blocked another client's reply")
+                with fast.makefile("rb") as reply:
+                    value = json.loads(reply.readline())
+                if release_owner:
+                    self.assertEqual(value["value"], "next")
+                else:
+                    self.assertEqual(value["code"], terminal or "busy")
+                    self.assertIs(self.gate.busy, owner)
+                    self.assertEqual(self.gate.seq, 0)
+                    self.assertIsNone(self.gate.waiting)
+
+    def test_slow_busy_writer_does_not_block_another_refusal(self):
+        self.slow_refusal_does_not_block()
+
+    def test_slow_cancelled_writer_does_not_block_another_refusal(self):
+        self.slow_refusal_does_not_block("cancelled")
+
+    def test_slow_down_writer_does_not_block_another_refusal(self):
+        self.slow_refusal_does_not_block("observer-down")
+
+    def test_slow_busy_writer_does_not_block_a_new_admission(self):
+        self.slow_refusal_does_not_block(release_owner=True)
+
+    def test_completed_owner_can_be_followed_while_a_refused_writer_is_still_waiting(self):
+        with self.client(self.req(), read=False) as first:
+            f = json.loads(self.frames.readline())
+            entered = threading.Event()
+            read = self.gate.read_request
+
+            def observed_read(conn):
+                entered.set()
+                return read(conn)
+
+            self.gate.read_request = observed_read
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as slow:
+                slow.connect(self.sock)
+                self.assertTrue(entered.wait(1))
+                self.host_in.write((json.dumps({"seq": f["seq"], "v": 1, "ok": True, "value": "first"}) + "\n").encode())
+                self.host_in.flush()
+                with first.makefile("rb") as reply:
+                    self.assertEqual(json.loads(reply.readline())["value"], "first")
+                with self.client(self.req(), read=False) as second:
+                    readable, _, _ = select.select([self.frames], [], [], 1)
+                    self.assertTrue(readable, "completed owner's successor blocked behind a declined writer")
+                    f = self.reply_to_next({"v": 1, "ok": True, "value": "second"})
+                    self.assertEqual(f["seq"], 2)
+                    with second.makefile("rb") as reply:
+                        self.assertEqual(json.loads(reply.readline())["value"], "second")
+                self.assertIsNone(self.gate.terminal)
+
+    def test_refusal_capacity_is_bounded_and_shutdown_joins_pending_readers(self):
+        owner, clients = object(), []
+        diagnostics, overloaded = [], threading.Event()
+        original_diag = self.G.diag
+        def capture(word):
+            diagnostics.append(word)
+            if word == "refusal-overload": overloaded.set()
+            original_diag(word)
+        self.G.diag = capture
+        self.addCleanup(setattr, self.G, 'diag', original_diag)
+        with self.gate.cond:
+            self.gate.busy = owner
+        try:
+            for count in range(1, self.G.MAX_REFUSALS + 1):
+                slow = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                clients.append(slow)
+                slow.connect(self.sock)
+                with self.gate.cond:
+                    self.assertTrue(self.gate.cond.wait_for(lambda: len(self.gate.refusals) == count, 1))
+            for _ in range(2):
+                with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as excess:
+                    excess.settimeout(1)
+                    excess.connect(self.sock)
+                    self.assertEqual(excess.recv(1), b"")  # overload: close, never wait for a worker or frame
+            self.assertTrue(overloaded.wait(1))
+            self.assertEqual(diagnostics.count('refusal-overload'), 1)
+            with self.gate.cond:
+                workers = tuple(self.gate.refusals.values())
+                self.assertEqual(len(workers), self.G.MAX_REFUSALS)
+                self.assertIs(self.gate.busy, owner)
+                self.assertEqual(self.gate.seq, 0)
+                self.assertIsNone(self.gate.waiting)
+            self.gate.release(owner)
+            with self.client(self.req(), read=False) as admitted:
+                readable, _, _ = select.select([self.frames], [], [], 1)
+                self.assertTrue(readable, "full refusal capacity blocked the admitted slot")
+                self.reply_to_next({"v": 1, "ok": True, "value": "admitted"})
+                with admitted.makefile("rb") as reply:
+                    self.assertEqual(json.loads(reply.readline())["value"], "admitted")
+            self.gate.close_refusals()
+            self.assertTrue(all(not worker.is_alive() for worker in workers))
+            self.assertEqual(self.gate.refusals, {})
+            with self.gate.cond:
+                self.gate.terminal = "observer-down"
+            with socket.socket(socket.AF_UNIX, socket.SOCK_STREAM) as after:
+                after.settimeout(1)
+                after.connect(self.sock)
+                self.assertEqual(after.recv(1), b"")  # shutdown cannot start another refusal reader
+            self.assertEqual(self.gate.seq, 1)
+        finally:
+            for client in clients:
+                client.close()
+            self.gate.close_refusals()
+
+    def test_disconnected_refusal_peer_does_not_kill_the_gate(self):
+        dead, peer = socket.socketpair()
+        peer.close()
+        self.gate.start_refusal(dead, "busy")
+        with self.gate.cond:
+            self.assertTrue(self.gate.cond.wait_for(lambda: not self.gate.refusals, 1))
+            self.assertIsNone(self.gate.terminal)
+            self.assertEqual(self.gate.seq, 0)
+        with self.client(self.req(), read=False) as live:
+            self.reply_to_next({"v": 1, "ok": True, "value": "alive"})
+            with live.makefile("rb") as reply:
+                self.assertEqual(json.loads(reply.readline())["value"], "alive")
 
 
 # ------------------------------------------------------------------------------------------ the host protocol
@@ -515,6 +717,9 @@ class Recovery(unittest.TestCase):
         self.h = FakeHost(None)
         self.h.state.holder = {"incarnation": u(7), "journal": CFG["holder"]["newJournalId"], "mainPid": 42}
         self.r = bound_run(self.h)
+        self.r.native_id = u(11)
+        self.h.state.renewed = {'codex': {'key': 'key_' + 'a' * 32}}
+        self.h.state.router_pod = {'uid': POD['uid'], 'restarts': 0, 'capture': 'c'*64, 'store': 'd'*64}
         self.r.confirmed = [{"permission": u(21), "option": "rej", "kind": "reject_once", "step": "denied"},
                             {"permission": u(22), "option": "acc", "kind": "allow_once", "step": "effects"}]
         self.r.approved_marker_sha = "e" * 64
@@ -528,10 +733,24 @@ class Recovery(unittest.TestCase):
                                           "receipt_status": "accepted", "stop_reason": None}],
             "sql:permission-decisions.sql": [{"id": u(21), "state": "resolved", "option_id": "rej"},
                                              {"id": u(22), "state": "resolved", "option_id": "acc"}],
-            "transcript": {"state": "observed", "unsettled": [], "duplicateResults": [],
+            "native-checkpoint": {"state": "observed", "version": 1, "unsettled": [], "duplicateResults": [],
+                           "sessionId": self.r.session_id, "nativeSessionId": u(11), "profileId": CODEX['id'],
+                           "generation": 1, "holderId": u(7), "journalId": CFG['holder']['newJournalId'],
+                           "observedMs": C.now_ms(), "retainedReceiptSha256": 'a'*64, "currentSha256": 'b'*64,
+                           "sourceSha256": 'b'*64, "journalSha256": 'c'*64, "profileDigest": 'f'*64,
+                           "native": {'conversation':'c','branch':'b','nativeSession':u(11),'parent':'p'},
+                           "toolNames": ['bash'],
                            "shellCommands": [shell("denied", True), shell("effects", False)]},
             "marker:approved": {"state": "observed", "phaseChecksPass": True, "observedUtc": "x",
                                 "files": {"effects": {"sha256": "e" * 64}}}}
+        self.answers['branch-identity'] = {'captureLevel':'metadata','captureSha256':'c'*64,'storeSha256':'d'*64}
+        self.answers['branch-record'] = {'version':1,'namespace':'default','principal':'key:key_'+'a'*32,
+            'conversation':'c','branch':'b','kvNamespace':'inference-session-v1','storeSha256':'d'*64,
+            'key':O.sha256_bytes(json.dumps(['default','key:key_'+'a'*32,'c','b'],separators=(',',':')).encode()),
+            'querySha256':O.sha256_bytes(b'SELECT value FROM kv WHERE ns=? AND key=?'),
+            'rawRecordSha256':'e'*64,
+            'requestedAt':C.now_ms(),'observedAt':C.now_ms(),
+            'record':{'epoch':'e','operation':'p','state':'complete','updatedAt':C.now_ms()}}
         self.ctx = {"sessionId": self.r.session_id, "generation": 1, "holderId": u(7),
                     "journalId": CFG["holder"]["newJournalId"], "provider": "codex", "runId": self.r.run_id}
 
@@ -545,11 +764,11 @@ class Recovery(unittest.TestCase):
         self.assertTrue(self.c9())
 
     def test_missing_evidence_fails(self):
-        bad = dict(self.answers["transcript"])
+        bad = dict(self.answers["native-checkpoint"])
         bad["shellCommands"] = [dict(s) for s in bad["shellCommands"]]
         bad["shellCommands"][0]["results"] = [False]  # the denied command executed
         with self.assertRaises(O.Failed):
-            self.c9(transcript=bad)
+            self.c9(**{'native-checkpoint':bad})
         with self.assertRaises(O.Failed):  # resolved with another option than confirmed
             self.c9(**{"sql:permission-decisions.sql": [{"id": u(21), "state": "resolved", "option_id": "acc"},
                                                          {"id": u(22), "state": "resolved", "option_id": "acc"}]})
@@ -559,10 +778,10 @@ class Recovery(unittest.TestCase):
         with self.assertRaises(O.Failed):  # a control command in an unknown state
             self.c9(**{"sql:session-commands.sql": [{"table": "control", "kind": "prompt", "state": "unknown",
                                                      "receipt_status": "completed", "stop_reason": None}]})
-        unknown = dict(self.answers["transcript"])
+        unknown = dict(self.answers["native-checkpoint"])
         unknown["shellCommands"] = [dict(s, results=[]) for s in unknown["shellCommands"]]
         with self.assertRaises(O.Unsupported):  # the native outcome cannot be established
-            self.c9(transcript=unknown)
+            self.c9(**{'native-checkpoint':unknown})
 
 
 class Delivery(unittest.TestCase):
@@ -612,10 +831,10 @@ class RoundTwo(unittest.TestCase):
     def test_a_repeated_marker_call_is_never_merged_away(self):
         rec = Recovery()
         rec.setUp()
-        t = dict(rec.answers["transcript"])
+        t = dict(rec.answers["native-checkpoint"])
         t["shellCommands"] = t["shellCommands"] + [dict(t["shellCommands"][1])]  # effects twice
         with self.assertRaises(O.Failed):
-            rec.c9(transcript=t)
+            rec.c9(**{"native-checkpoint": t})
 
     def test_an_evidence_failure_after_an_earlier_fault_is_still_reported(self):
         seen = []
@@ -759,7 +978,7 @@ class RemoteContainment(unittest.TestCase):
 
 
 class Gates(unittest.TestCase):
-    def test_c10_c11_and_the_projection_stay_unsupported(self):
+    def test_c10_c11_and_projection_without_source_tuple_stay_unsupported(self):
         for fn in (C.c_reconcile_choice, C.c_retire_branch, C.c_predecessor):
             with self.assertRaises(O.Unsupported):
                 fn(None, {}, {}, budget(), 0, {})

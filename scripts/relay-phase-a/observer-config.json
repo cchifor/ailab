@@ -47,6 +47,26 @@
     "release": "v0.14.1",
     "imageDigest": "sha256:eb6a99bf99c0ed2e1a3db3ebe42e93aebf3e0ae3cabe3498ed2a19094e3227da",
     "source": "5f90d03a6ed291e6c62dfde75938ba07c20d8902"
+   },
+   {
+    "release": "v0.14.2",
+    "imageDigest": "sha256:662e32c7cb8584344e04101ae0557a8d0f0f34ef7ee47d4258ce415b2d0cd26f",
+    "source": "82cc8cb98dfb941256e341facdce4a7f9b453ed9"
+   },
+   {
+    "release": "v0.14.3",
+    "imageDigest": "sha256:a46a6c5c6eb3c946e0263f6e536fc73b61ede29b029d42d6d151b2c22a4a199a",
+    "source": "4c573990a60d2b09a96a7fff81d7f63809e3eef5"
+   },
+   {
+    "release": "v0.14.5",
+    "imageDigest": "sha256:b39a3615f03c209500190a8848ef0a5826683f267bfed77db48b2c82e42e290d",
+    "source": "891720dd5741bef0a02ec917180179901d77336a"
+   },
+   {
+    "release": "v0.14.6",
+    "imageDigest": "sha256:7ef1e0ae59f0544f939e80a0860691ac2fb2617360db3f18349faa0b230b6aec",
+    "source": "a3ab4289debe52cfde8e2ef63c7b085d32135b24"
    }
   ]
  },
