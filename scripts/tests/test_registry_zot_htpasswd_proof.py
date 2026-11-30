@@ -4,12 +4,14 @@ An htpasswd change (a new scoped push user, a rotated password, a removal) must 
 restart: a restart re-parses the whole store (2026-11-17: a 19 min registry outage). zot v2.1.23's HTPasswdWatcher
 reloads the file and logs "loaded htpasswd file" with the user count. At the end of every apply the helper proves the
 running zot loaded the file as it is now (forcing a reload of unchanged content, so an earlier unproven write is
-re-proven), and the role's logins check the credentials. These tests do not run zot; the live behaviour was measured
-on the v2.1.23 binary.
+re-proven), and the role's logins check the credentials. journald's rate limit can drop zot's lines (issue #2101), so
+the role raises it and an unproven result names any suppression. These tests do not run zot; the live behaviour was
+measured on the v2.1.23 binary.
 """
 import importlib.util
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -99,6 +101,26 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(zhp.verdict([{"message": zhp.MSG_LOADED, "users": 7}], 7, 0)[0], "pending")
 
 
+class JournaldSuppressedTest(unittest.TestCase):
+    def _run(self, stdout, rc=0):
+        return mock.patch.object(zhp, "_run", return_value=subprocess.CompletedProcess([], rc, stdout, ""))
+
+    def test_sums_the_units_suppression_lines_since_the_snapshot(self):
+        out = ("Suppressed 31583 messages from zot.service\nSuppressed 12 messages from cron.service\n"
+               "Journal started\nSuppressed 16920 messages from zot.service\n")
+        with self._run(out) as run:
+            self.assertEqual(zhp.journald_suppressed("zot.service", T0_NS), 31583 + 16920)
+        argv = run.call_args[0]
+        self.assertEqual(argv[:3], ("journalctl", "-t", "systemd-journald"))
+        self.assertIn(f"--since=@{T0_NS // 1_000_000_000}", argv)
+
+    def test_none_or_a_failing_journalctl_is_zero(self):
+        with self._run(""):
+            self.assertEqual(zhp.journald_suppressed("zot.service", T0_NS), 0)
+        with self._run("Suppressed 5 messages from zot.service\n", rc=1):
+            self.assertEqual(zhp.journald_suppressed("zot.service", T0_NS), 0)
+
+
 class JournalTest(unittest.TestCase):
     def _argv(self, cursor, since_ns):
         with mock.patch.object(zhp, "_run") as run:
@@ -130,11 +152,12 @@ class ProveTest(unittest.TestCase):
     def tearDown(self):
         os.unlink(self.path)
 
-    def _prove(self, records, pids, timeout=0, before="", cursor="c1", pid_before=4242):
+    def _prove(self, records, pids, timeout=0, before="", cursor="c1", pid_before=4242, suppressed=0):
         clock = iter(range(0, 1000))
         journal = records if callable(records) else (lambda unit, cur, since: records)
         with mock.patch.object(zhp, "journal_records", side_effect=journal), \
-             mock.patch.object(zhp, "main_pid", side_effect=pids):
+             mock.patch.object(zhp, "main_pid", side_effect=pids), \
+             mock.patch.object(zhp, "journald_suppressed", return_value=suppressed):
             return zhp.prove("zot.service", self.path, pid_before, cursor, 1, before, timeout,
                              sleep=lambda s: None, clock=lambda: next(clock))
 
@@ -209,6 +232,24 @@ class ProveTest(unittest.TestCase):
             _, out = self._prove(records, pids, timeout=1, before=before)
             for secret in ("specpulse-ci", "$2y$", self.digest):
                 self.assertNotIn(secret, json.dumps(out))
+
+    def test_an_unproven_reload_names_journald_suppression(self):
+        # issue #2101: the line can be dropped by journald, so "no line" is then not evidence of no reload
+        rc, out = self._prove([], [4242] * 10, timeout=2, before="0" * 64, suppressed=31583)
+        self.assertEqual((rc, out["journaldSuppressed"]), (2, 31583))
+        self.assertIn("journald suppressed 31583 zot.service messages", out["reason"])
+        self.assertIn("re-run once the burst is over", out["reason"])
+
+    def test_a_failed_reload_also_names_suppression(self):
+        rc, out = self._prove([rec(zhp.MSG_FAILED)], [4242] * 10, timeout=2, before="0" * 64, suppressed=7)
+        self.assertEqual((rc, out["journaldSuppressed"]), (2, 7))
+        self.assertIn("failed htpasswd reload", out["reason"])
+
+    def test_no_suppression_adds_nothing(self):
+        rc, out = self._prove([], [4242] * 10, timeout=2, before="0" * 64, suppressed=0)
+        self.assertEqual(rc, 2)
+        self.assertNotIn("journaldSuppressed", out)
+        self.assertNotIn("journald", out["reason"])
 
     def test_snapshot_cli_reports_pid_cursor_time_and_digest(self):
         with mock.patch.object(zhp, "main_pid", return_value=4242), \
@@ -317,9 +358,46 @@ class TaskWiringTest(unittest.TestCase):
         self.assertEqual(stop["when"], "not (registry_zot_config_allow_restart | bool)")
         self.assertNotIn("notify", stop)
 
+    def test_journald_limit_is_raised_with_a_journald_restart_never_a_zot_restart(self):
+        dropin = self.tasks["Raise journald's rate limit so zot's log bursts are not suppressed"]
+        copy = dropin["ansible.builtin.copy"]
+        self.assertEqual(copy["dest"], "/etc/systemd/journald.conf.d/zot-rate-limit.conf")
+        self.assertIn("[Journal]", copy["content"])
+        self.assertIn("RateLimitIntervalSec={{ registry_zot_journald_rate_limit_interval }}", copy["content"])
+        self.assertIn("RateLimitBurst={{ registry_zot_journald_rate_limit_burst }}", copy["content"])
+        self.assertNotIn("notify", dropin)  # not a deferred handler: the flush comes after the htpasswd tasks
+        self.assertEqual(dropin["register"], "registry_zot_journald_dropin")
+        restart = self.tasks["Restart journald now so the raised limit applies before the htpasswd snapshot and changes"]
+        self.assertEqual(restart["ansible.builtin.systemd"], {"name": "systemd-journald.service", "state": "restarted"})
+        when = " ".join(restart["when"].split())
+        self.assertIn("registry_zot_journald_dropin.changed", when)
+        self.assertIn("registry_zot_journald_state.stdout == 'stale'", when)  # a write whose restart never ran
+        self.assertIn("not ansible_check_mode", when)
+        state = self.tasks["Check whether the running journald started after its rate-limit drop-in was written"]
+        self.assertIs(state["changed_when"], False)
+        self.assertIs(state["check_mode"], False)
+        self.assertEqual(state["register"], "registry_zot_journald_state")
+        script = state["ansible.builtin.shell"]
+        self.assertIn("echo absent", script)
+        self.assertIn("ActiveEnterTimestamp", script)
+        self.assertIn('-ge "$written"', script)
+        self.assertNotIn("notify", restart)  # it never restarts zot
+        # ACTIVATION, not just the file, precedes the snapshot and every htpasswd write
+        order = ["Create the journald drop-in directory",
+                 "Raise journald's rate limit so zot's log bursts are not suppressed",
+                 "Check whether the running journald started after its rate-limit drop-in was written",
+                 "Restart journald now so the raised limit applies before the htpasswd snapshot and changes",
+                 SNAPSHOT, *HTPASSWD_TASKS]
+        idx = [self.names.index(n) for n in order]
+        self.assertEqual(idx, sorted(idx))
+        handlers = yaml.safe_load((ROLE_DIR / "handlers" / "main.yml").read_text(encoding="utf-8"))
+        self.assertNotIn("restart journald", [h["name"] for h in handlers])
+
     def test_defaults(self):
         defaults = yaml.safe_load((ROLE_DIR / "defaults" / "main.yml").read_text(encoding="utf-8"))
         self.assertEqual(defaults["registry_zot_htpasswd_proof_timeout"], 30)
+        self.assertEqual(defaults["registry_zot_journald_rate_limit_interval"], "30s")
+        self.assertEqual(defaults["registry_zot_journald_rate_limit_burst"], 100000)
         self.assertEqual(defaults["registry_zot_htpasswd_login_timeout"], 5)
         self.assertEqual(defaults["registry_zot_htpasswd_login_retries"], 5)
 

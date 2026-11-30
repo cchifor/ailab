@@ -249,6 +249,35 @@ not a person and is not admitted by these steps. `scripts/relay-operator.py prov
 its password lives only in OpenBao `af/relay/operator-oidc`. It holds no Relay membership at rest.
 Never delete it as junk; see docs/runbooks/relay.md, "Operator automation identity".
 
+**The viewer automation account `relay-viewer@ailab.invalid`** (id `73562ef1-140f-4121-9192-d0590ee25ccf`,
+created 2026-11-28) is not a person either. It is the read-only login that dev-worker-4's agents use for
+Playwright checks of production Relay. `scripts/relay-viewer-provision.py` created it: first and last
+name set, no required actions, email verified, no realm roles beyond `default-roles-relay`. It holds a
+Relay membership with role `viewer` at rest. The dev worker reads the login with
+`cred get dev-worker-4 relay_viewer_user` and `cred get dev-worker-4 relay_viewer_password`, which
+are SEEDED from `dev-worker-4.json` in `devworker-seeds.sops.yaml` (seed-wins;
+docs/runbooks/openbao-dev-workers.md). Never delete it as junk.
+- **Rotate:** run `sops edit` on the seeds with the script as `$EDITOR` (the `shim` mode; see the
+  script's docstring). The shim writes the new password into the seed first, then sets it in Keycloak
+  over stdin. If Keycloak refuses, the shim fails and sops discards the buffer, so nothing changes.
+  - **The one window left:** sops fails its own save after Keycloak accepted. Keycloak then holds a
+    password that no seed has. `verify` catches it (the login fails); recover by running the rotation
+    again, never by reverting.
+  - **The outage:** the old password stops working in Keycloak at once. dev-worker-4's checks get 401
+    until the PR merges, Flux applies the Secret and the `openbao-devworker-provision` Job runs. So
+    rotate when a failed production check is acceptable, and run the Job right after the merge.
+  - **The check:** `python scripts/relay-viewer-provision.py verify`. It exits 1 unless all of these
+    hold:
+    - the seeded username is `relay-viewer@ailab.invalid`, with a password of at least 12 characters;
+    - the user is enabled and verified, with no required actions;
+    - the only realm role is `default-roles-relay`;
+    - the Relay membership is exactly `viewer`;
+    - one password login answers 200.
+
+    It prints field names and lengths, never values.
+- **Remove:** disable the Keycloak user AND delete its Relay membership. A Relay session lasts up to
+  8 h. Then drop the two fields from the seed.
+
 **Password reset.** There is no SMTP, so this is operator-only:
 
 1. Write `{"type":"password","value":"<temporary>","temporary":true}` to a private file.
