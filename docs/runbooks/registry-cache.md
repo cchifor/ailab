@@ -18,7 +18,9 @@ reload allowlist, see "Reload or restart" below).
 ### Applying a config change (pin the live binary)
 
 **Since 2026-11-21 (the zot move to ai-node3) nothing here needs `-e`.** `ansible/group_vars/registry.yml` holds
-the live state: the strive retention hold (100000 / 87600h) and `registry_zot_retention_dry_run: true`. The
+the live state: the strive retention hold (100000 / 87600h). The v2.1.23 retention dry run ended on 2026-11-29, by
+owner decision: the dry-run decisions were reviewed (6,254 would-delete items, none of the 4,842 digests in use by a pod,
+workload or ailab pin), so `registry_zot_retention_dry_run` is back to the role default `false`. The
 v2.1.18 binary pin is gone (#1927): CT 5005 runs v2.1.23, the role default. The role also refuses any binary
 change unless `-e registry_zot_allow_binary_change=true` (a binary change is a full-parse restart), and `get_url`
 verifies the release sha256 from `registry_zot_sha256`. `-e registry_zot_read_only=true` is the registry-side writer
@@ -155,6 +157,15 @@ has happened) runs `files/zot-htpasswd-proof.py prove`:
 - the same process, file unchanged: the helper rewrites the file's own bytes in place (same inode, same length,
   identical content at every instant) so that zot reloads it, and proves that reload (`reloaded-forced`). This is
   what re-proves an earlier run's unproven write, including a removal, which no login can test.
+
+**journald's rate limit can hide the proof's evidence** (issue #2101). zot logs every request and every retention or
+GC action at info. After the 2026-11-29 10:26Z retention apply it logged ~20k lines/min, and journald's default limit
+(10000 per 30 s per service) suppressed ~130k zot messages in 2.5 min, the proof's `loaded htpasswd file` lines among
+them. Both applies in that window failed as "unproven" although zot had reloaded: the next apply, at 21:34Z, proved
+the same process's watcher reload at once. The role now raises the CT's limit
+(`/etc/systemd/journald.conf.d/zot-rate-limit.conf`, `registry_zot_journald_rate_limit_*`; a journald restart, never a
+zot restart), and an unproven result reports `journaldSuppressed` with a count. When it does, re-run after the burst.
+Check with `journalctl -t systemd-journald | grep 'Suppressed .* zot.service'`.
 
 Then ci, pull and each scoped user with a key log in on `/v2/` (5 s request timeout, 5 retries 2 s apart: at most
 42 s per user). A reload line shows zot read the file after its last write, not which bytes it read, so these logins

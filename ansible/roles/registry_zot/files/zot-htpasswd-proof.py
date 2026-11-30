@@ -25,6 +25,9 @@ same PID; `htpasswd -D` reloaded and the removed user got 401; rewriting the fil
         A "failed to reload htpasswd" line does not end the wait: a later success wins.
       Prints {"mode": "reloaded"|"reloaded-forced"|"restarted", ...} and exits 0, or {"mode": "unproven",
       "reason": ...} and exits 2.
+journald's rate limit can drop zot's lines (issue #2101: ~130k zot messages suppressed in 2.5 min of retention GC,
+the reload lines among them). The role raises the limit; an unproven result still reports how many zot messages
+journald suppressed since the snapshot ("journaldSuppressed"), because then "no line" is not evidence of no reload.
 A matching line shows that zot loaded the file after its last write, not which bytes it read (a reload that began
 before a same-count rotation can log after it): the role's login checks are the ground truth for added and rotated
 users. It prints counts, times and PIDs only, never a user name, hash or file digest.
@@ -34,6 +37,7 @@ import datetime as dt
 import hashlib
 import json
 import os
+import re
 import subprocess
 import sys
 import time
@@ -80,6 +84,21 @@ def journal_records(unit, cursor, since_ns):
         if isinstance(rec, dict):
             out.append(rec)
     return out
+
+
+def journald_suppressed(unit, since_ns):
+    """How many of `unit`'s messages journald suppressed (its rate limit) since `since_ns`: the sum of its
+    'Suppressed N messages from <unit>' lines. 0 when there were none or journalctl fails."""
+    proc = _run("journalctl", "-t", "systemd-journald", "-o", "cat", "--no-pager",
+                f"--since=@{max(since_ns, 0) // 1_000_000_000}")
+    if proc.returncode != 0:
+        return 0
+    total = 0
+    for line in proc.stdout.splitlines():
+        m = re.match(r"^Suppressed (\d+) messages from (\S+)$", line.strip())
+        if m and m.group(2) == unit:
+            total += int(m.group(1))
+    return total
 
 
 def file_sha256(path):
@@ -187,11 +206,18 @@ def prove(unit, path, pid_before, cursor, since_ns, before_sha256, timeout, slee
             mode = "reloaded-forced" if forced else "reloaded"
             return 0, {"mode": mode, "pid": pid, "pidBefore": pid_before, **detail}
         if clock() >= deadline:
+            suppressed = journald_suppressed(unit, since_ns)
+            note = ""
+            if suppressed:
+                detail = {**detail, "journaldSuppressed": suppressed}
+                note = (f"; journald suppressed {suppressed} {unit} messages since the snapshot (its rate limit), so the "
+                        "reload line may have been dropped rather than never logged: re-run once the burst is over")
             if state == "failed":
-                return 2, {"mode": "unproven", "reason": "zot logged a failed htpasswd reload and no later success",
+                return 2, {"mode": "unproven", "reason": "zot logged a failed htpasswd reload and no later success" + note,
                            **detail}
             return 2, {"mode": "unproven", "users": users, **detail,
-                       "reason": f"no 'loaded htpasswd file' line with {users} users after the last write within {timeout}s"}
+                       "reason": f"no 'loaded htpasswd file' line with {users} users after the last write within {timeout}s"
+                                 + note}
         sleep(1)
 
 
