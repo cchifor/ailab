@@ -136,14 +136,23 @@ spec:
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
       # Rollback from v0.15.0 (schema 94). 094_person_principals is additive: nullable columns
       # (agent_sessions.user_id, agent_messages.intent), widened checks, indexes and identity triggers; no row rewritten.
+      # Locks (read from 094 at 35cc2ef5 and the live tables on 2026-11-30): its only index is a partial unique index on
+      # agent_principals (3 rows); agent_messages gets a nullable column (catalog only) and a CHECK validated by one
+      # scan under ACCESS EXCLUSIVE (2,529 rows, 5.4 MB). SET LOCAL lock_timeout='10s' bounds the lock WAIT; on 55P03
+      # the migrate init fails and the kubelet retries it (see the PGOPTIONS note below), no CONCURRENTLY needed.
       # - IMAGE-ONLY, 094 stays applied: re-pin v0.14.6 sha256:7ef1e0ae59f0544f939e80a0860691ac2fb2617360db3f18349faa0b230b6aec
       #   (the release rehearsed v0.14.6 on schema 94 with person rows: it starts; agent sends, reads, broadcasts and
       #   bus page reads work). Degraded: a person counts as a bus member and is listed among the agents, agents'
       #   replies to a person get 404 recipient_unavailable, and that person's unhandled replies show as message
-      #   problems. Quiet them per tenant with the v0.15.0 receipt's two UPDATEs (revoke role='person' principals; mark
-      #   their recipient rows read). While the database is at 94, recovery and fence tooling must be v0.15.0 or later
-      #   (v0.14.x expects exactly 1..93 and refuses it).
-      # - FULL return to schema 93: restore THIS rollout's EARLIEST backup-database generation (pre-094), then
+      #   problems. Quiet them per tenant (the v0.15.0 release receipt's two statements, measured on v0.14.6: the first
+      #   clears the problem rows, the second the Bus tile), as the tenant's database role:
+      #     UPDATE agent_principals SET revoked=true WHERE role='person';
+      #     UPDATE agent_message_recipients r SET read_at=coalesce(r.read_at,now()) FROM agent_principals p
+      #       WHERE p.tenant_id=r.tenant_id AND p.id=r.principal_id AND p.role='person';
+      #   While the database is at 94, recovery and fence tooling must be v0.15.0 or later (v0.14.x expects exactly
+      #   1..93 and refuses it).
+      # - FULL return to schema 93: restore THIS rollout's EARLIEST backup-database generation (pre-094; its ID is
+      #   pinned here by the follow-up PR after the roll reads it from /dumps), then
       #   recovery:fence with a FRESH generation, then a reviewed PR re-pins v0.14.6; the H11 cost below applies and
       #   writes after the backup are lost.
       # FORWARD-ONLY: schema 94 (094 by v0.15.0: person principals; 093 by v0.13.0: native recovery versions 1/2 and explicit acknowledgement
