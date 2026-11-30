@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.14.5-release-158235
-        chifor.me/source-commit: 891720dd5741bef0a02ec917180179901d77336a
+        chifor.me/release: relay-0.14.6-release-158743
+        chifor.me/source-commit: a3ab4289debe52cfde8e2ef63c7b085d32135b24
         backup.velero.io/backup-volumes: data,dumps
     spec:
       automountServiceAccountToken: false
@@ -134,7 +134,7 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
-      # Same-schema 93 rollback target: v0.14.3, sha256:a46a6c5c6eb3c946e0263f6e536fc73b61ede29b029d42d6d151b2c22a4a199a
+      # Same-schema 93 rollback target: v0.14.5, sha256:b39a3615f03c209500190a8848ef0a5826683f267bfed77db48b2c82e42e290d
       # (a re-pin: v0.14.x adds no migration). Procedure: docs/runbooks/relay-expired-binding-renewal-20261126.md#rollback-within-schema-93.
       # FORWARD-ONLY: schema 93 (093 by v0.13.0: native recovery versions 1/2 and explicit acknowledgement
       # of unknown tool effects on a resume). Older images may start on unsupported newer schemas, and
@@ -151,10 +151,10 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.14.5, source 891720dd5741bef0a02ec917180179901d77336a.
-      # release v0.14.5 / run 158235 (includes v0.14.4); schema 93 unchanged; new-shell console layout: one spacing
-      # system, Activity, Fleet > Agents and Buses fill the window, Activity's detail in a split pane (#742-#749).
-      - image: registry.chifor.me/relay/control-plane@sha256:b39a3615f03c209500190a8848ef0a5826683f267bfed77db48b2c82e42e290d
+      # Relay v0.14.6, source a3ab4289debe52cfde8e2ef63c7b085d32135b24.
+      # release v0.14.6 / run 158743; schema 93 unchanged; the bus page: Fleet > Buses > a bus opens a live page with
+      # Messages and Lanes and an agent filter, metadata only (no message text), 3 s read budget (#753, #755).
+      - image: registry.chifor.me/relay/control-plane@sha256:7ef1e0ae59f0544f939e80a0860691ac2fb2617360db3f18349faa0b230b6aec
         workingDir: /app
         envFrom:
         - secretRef:
@@ -206,10 +206,10 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.14.5, source 891720dd5741bef0a02ec917180179901d77336a.
-      # release v0.14.5 / run 158235 (includes v0.14.4); schema 93 unchanged; new-shell console layout: one spacing
-      # system, Activity, Fleet > Agents and Buses fill the window, Activity's detail in a split pane (#742-#749).
-      - image: registry.chifor.me/relay/control-plane@sha256:b39a3615f03c209500190a8848ef0a5826683f267bfed77db48b2c82e42e290d
+      # Relay v0.14.6, source a3ab4289debe52cfde8e2ef63c7b085d32135b24.
+      # release v0.14.6 / run 158743; schema 93 unchanged; the bus page: Fleet > Buses > a bus opens a live page with
+      # Messages and Lanes and an agent filter, metadata only (no message text), 3 s read budget (#753, #755).
+      - image: registry.chifor.me/relay/control-plane@sha256:7ef1e0ae59f0544f939e80a0860691ac2fb2617360db3f18349faa0b230b6aec
         workingDir: /app
         envFrom:
         - secretRef:
