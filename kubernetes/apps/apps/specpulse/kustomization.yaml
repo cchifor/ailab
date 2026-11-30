@@ -11,10 +11,59 @@ resources:
 images:
   # The publish workflow (cchifor/specpulse .gitea/workflows/publish.yml, workflow_dispatch from main) pushes
   # specpulse/specpulse:sha-<40 hex>; the digest of that tag is pinned here.
+  # Data: the 2026-11 backfill cleared and rebuilt the collected data (five as-of runs, done 2026-11-29), and its
+  # pre-clear restore points were deleted the same day with the owner's approval, so no pre-backfill data exists to
+  # restore. Every migration below is additive, so a rollback is a RE-PIN that keeps the current data. A database restore
+  # is for a data problem only: Velero (specpulse-postbackfill-20261129, the daily and weekly backups) or /data/backups.
+  # Migrations since the older targets, all additive (an older db.migrate() applies pending migrations only and never
+  # refuses an applied one it does not know): 0010 CREATEs profile_expansions, 0011 adds the nullable runs.as_of,
+  # 0012 CREATEs agent_call_members, and 0013 (#59) only CREATEs six indexes (agent_calls_run_usage,
+  # agent_calls_run_failures, assessments_origin_run, jobs_created_run, jobs_dispatched_run, run_logs_run_time), which
+  # an older image's queries simply may or may not use. The older images read runs by column name (row['manifest_json']
+  # and the like; the SELECT * reads in pipeline/diagnostics.py and pipeline/reassess.py index by name), so as_of is
+  # harmless to them.
+  # Previous pin: re-pin sha256:938cbed3231ca1e42e3d03222d48b12074e38e2773c32b48249f1de56158f26d (main 345786c1, #59;
+  # #60 adds no migration). Before it: ea0ec974f1c965f0729f893faae87058a5857d5112f2aad9dd628247dce51fbe (main caf0eb6c,
+  # #58; 0013 is index-only, so its schema needs no restore), 2df8ccb6b28299aac477f008fb7c05db6235daaa6b2e8d053a69adcda37cc718
+  # (main a8fc911c, #57) and d5dbeaf36d843a3db7caae66f79a2890dcc60b3d2d60b97f9212c745cee749ff (main 0573e04d). All
+  # know [router-chat], so the seats file stays.
+  # Older rollback: re-pin sha256:44b828bcb2bda6ac29d0bd4bfaae47c4dcc45de9ce6ac8adb6581b9c94d53a30 (main 63bcc4cf). Its
+  # requirement_expansions reads and writes are as before. The older image
+  # predates #54 and REFUSES an unknown seats table (agent/seatconfig.py: "is not a known table"), so a rollback MUST
+  # also drop the seats file's [router-chat] table below and restore checksum/seats
+  # 16ee1c22df089407f57c6e3bbe3e6288f6c128293bcf5eeca482054c4c2c8914, in the same commit.
+  # Further back: 731eec81 (main 289d6243) also works, because 0009_session_epoch is additive; it too predates #54, so
+  # the same rule applies: drop [router-chat] and restore checksum/seats 16ee1c22... in the same commit.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:731eec81b7676f8b4f21df4b90595dea7e8567d486d7d9706ddbb5d9d00d0c5a # publish run 152525, main 289d6243 (tag sha-289d6243f7fae38520c79013a6fa9160f878b28e)
+    digest: sha256:bbde01f8575195ce763ea4280ab107e9fea11568c603eadd59961ddf3bc4bb0c # publish run 159372, main f19172fe (#60 dashboard v3.4; tag sha-f19172fe144ab8360a1f959396e89588ac32f5b5)
 patches:
+  # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
+  # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
+  # from scratch OOM-killed it at the chart's 768Mi (2026-11-29 09:19:36Z). Measured over the 2026-11 backfill (five
+  # complete as-of runs): the anon (rss) peak grew 421 -> 487 -> 567 -> 650 Mi over runs 1-4 (working set 524 -> 589 ->
+  # 672 -> 761 Mi), and the largest run, as-of Nov 29 (1,086 calls, 41.7M input tokens), peaked at 1041Mi anon / 1140Mi
+  # working set (51% and 56% of the 2Gi limit), and the server idles near 120Mi. The 1Gi request is about one run's anon
+  # peak, so a run barely exceeds it, which matters under node memory pressure (eviction ranks usage above request). A
+  # strategic merge keyed on the container's name sets memory only, so the chart's CPU and any other resource fields
+  # stay as rendered. Revisit if a run's anon peak passes 75% of the limit (max_over_time of container_memory_rss for
+  # container="specpulse"); no alert watches it.
+  - target: { kind: Deployment, name: specpulse }
+    patch: |
+      apiVersion: apps/v1
+      kind: Deployment
+      metadata:
+        name: specpulse
+      spec:
+        template:
+          spec:
+            containers:
+              - name: specpulse
+                resources:
+                  limits:
+                    memory: 2Gi
+                  requests:
+                    memory: 1Gi
   # Block storage for the SQLite database: Trident iSCSI, ReadWriteOnce, Retain, honours fsGroup.
   - target: { kind: PersistentVolumeClaim, name: specpulse-data }
     patch: |
@@ -22,7 +71,10 @@ patches:
         path: /spec/storageClassName
         value: qnap-iscsi
   # The Router seat: the public origin (pods reach it over the NetworkPolicy's 443 egress; it resolves to Cloudflare
-  # public addresses, outside the policy's private-range exclusions) and the one route the app key may use.
+  # public addresses, outside the policy's private-range exclusions). [router] is the Messages seat on claude-sub-opus;
+  # [router-chat] (specpulse ADR 0012) is the Chat Completions seat on pool-codex, PROVISIONED for the astra profile
+  # but NOT the active judge: Opus stays the judge (owner decision 2026-11-28), and a switch is a settings import on
+  # specpulse's side, not a change here. The same specpulse-app key holds both routes.
   - target: { kind: ConfigMap, name: specpulse-seats }
     patch: |
       - op: replace
@@ -34,6 +86,13 @@ patches:
           target_model = "opus"
           key_file = "/run/specpulse/keys/router-key"
           billing = "included"
+
+          [router-chat]
+          url = "https://router.chifor.me"
+          route = "pool-codex"
+          target_model = "gpt-6-astra"
+          key_file = "/run/specpulse/keys/router-key"
+          billing = "included"
   # The chart rolls the pod when seats.toml changes through the checksum/seats annotation, which it computed from the
   # PLACEHOLDER content; the prepare init copies seats.toml only at pod start. So the annotation is set here to the
   # sha256 of the RENDERED seats.toml (kubectl kustomize, then sha256 of data["seats.toml"]): CHANGE IT TOGETHER
@@ -42,4 +101,4 @@ patches:
     patch: |
       - op: replace
         path: /spec/template/metadata/annotations/checksum~1seats
-        value: "16ee1c22df089407f57c6e3bbe3e6288f6c128293bcf5eeca482054c4c2c8914"
+        value: "075bd7db527050a26d748715ef4c5041a30220725cd96ced60b26466379273ee"

@@ -10,6 +10,3 @@ registry_enabled: true
 # (docs/runbooks/registry-cache.md "Changing tag retention").
 registry_zot_strive_keep_recent: 100000
 registry_zot_strive_keep_within: "87600h"
-# Retention dryRun across the v2.1.18 -> v2.1.23 binary change: v2.1.23's GC semantics differ from what the safety
-# scanners model, so nothing may be pruned until the owner has reviewed v2.1.23's dry-run decisions.
-registry_zot_retention_dry_run: true
