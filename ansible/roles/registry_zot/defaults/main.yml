@@ -188,12 +188,15 @@ registry_zot_sync_credentials_file: "{{ registry_zot_config_dir }}/sync-credenti
 # and a first deploy restart regardless, as before. docs/runbooks/registry-cache.md "Reload or restart".
 registry_zot_config_allow_restart: false
 
-# The htpasswd proof (files/zot-htpasswd-proof.py) waits in two phases for the running zot's "loaded htpasswd file"
-# line. First registry_zot_htpasswd_watcher_timeout seconds for zot's htpasswd watcher (a healthy one reacts within
-# ~1 s: fsnotify, 150 ms debounce, a 1 s stat poll). If the watcher is silent (issue #2101), the proof forces a config
-# reload, then waits registry_zot_htpasswd_proof_timeout more seconds for that reload's load.
+# Seconds the htpasswd proof (files/zot-htpasswd-proof.py) waits for the running zot's "loaded htpasswd file" line
+# after an htpasswd change. zot reloads within ~1 s (fsnotify, 150 ms debounce; a 1 s stat poll as backstop).
 registry_zot_htpasswd_proof_timeout: 30
-registry_zot_htpasswd_watcher_timeout: 10
+# journald's per-service rate limit in the registry CT (issue #2101). After the 2026-11-29 retention apply journald
+# suppressed up to 31583 zot messages in one 30 s window on top of what it let through. journald scales the configured
+# burst up with free disk space, so the effective default was already above 10000; 100000 raises the base tenfold. The
+# journal's size cap (SystemMaxUse, 10% of the 16 GiB root) still bounds the disk; a burst only rotates old entries out.
+registry_zot_journald_rate_limit_interval: 30s
+registry_zot_journald_rate_limit_burst: 100000
 # The login checks after the proof (ci, pull, each scoped user): a bounded request timeout (seconds) and retries, 2 s
 # apart. Worst case per user: (retries + 1) x (timeout + 2) s = 42 s, which only a stalled zot would ever spend.
 registry_zot_htpasswd_login_timeout: 5

@@ -4,13 +4,14 @@ An htpasswd change (a new scoped push user, a rotated password, a removal) must 
 restart: a restart re-parses the whole store (2026-11-17: a 19 min registry outage). zot v2.1.23's HTPasswdWatcher
 reloads the file and logs "loaded htpasswd file" with the user count. At the end of every apply the helper proves the
 running zot loaded the file as it is now (forcing a reload of unchanged content, so an earlier unproven write is
-re-proven), and the role's logins check the credentials. When the watcher is silent (issue #2101), the helper forces
-zot's CONFIG reload instead, which re-reads the htpasswd file. These tests do not run zot; the live behaviour was
+re-proven), and the role's logins check the credentials. journald's rate limit can drop zot's lines (issue #2101), so
+the role raises it and an unproven result names any suppression. These tests do not run zot; the live behaviour was
 measured on the v2.1.23 binary.
 """
 import importlib.util
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 from pathlib import Path
@@ -100,17 +101,24 @@ class VerdictTest(unittest.TestCase):
         self.assertEqual(zhp.verdict([{"message": zhp.MSG_LOADED, "users": 7}], 7, 0)[0], "pending")
 
 
-class ConfigReloadStateTest(unittest.TestCase):
-    def test_states(self):
-        begin, done = rec(zhp.MSG_CONFIG_BEGIN), rec(zhp.MSG_CONFIG_DONE)
-        self.assertEqual(zhp.config_reload_state([], T0_NS), "none")
-        self.assertEqual(zhp.config_reload_state([begin], T0_NS), "hung")
-        self.assertEqual(zhp.config_reload_state([begin, done], T0_NS), "done")
-        self.assertEqual(zhp.config_reload_state([begin, done, begin], T0_NS), "hung")  # the latest one is open
-        self.assertEqual(zhp.config_reload_state([begin, rec(zhp.MSG_CONFIG_REJECTED)], T0_NS), "rejected")
+class JournaldSuppressedTest(unittest.TestCase):
+    def _run(self, stdout, rc=0):
+        return mock.patch.object(zhp, "_run", return_value=subprocess.CompletedProcess([], rc, stdout, ""))
 
-    def test_reloads_before_the_rewrite_do_not_count(self):
-        self.assertEqual(zhp.config_reload_state([rec(zhp.MSG_CONFIG_DONE)], T0_NS + 1), "none")
+    def test_sums_the_units_suppression_lines_since_the_snapshot(self):
+        out = ("Suppressed 31583 messages from zot.service\nSuppressed 12 messages from cron.service\n"
+               "Journal started\nSuppressed 16920 messages from zot.service\n")
+        with self._run(out) as run:
+            self.assertEqual(zhp.journald_suppressed("zot.service", T0_NS), 31583 + 16920)
+        argv = run.call_args[0]
+        self.assertEqual(argv[:3], ("journalctl", "-t", "systemd-journald"))
+        self.assertIn(f"--since=@{T0_NS // 1_000_000_000}", argv)
+
+    def test_none_or_a_failing_journalctl_is_zero(self):
+        with self._run(""):
+            self.assertEqual(zhp.journald_suppressed("zot.service", T0_NS), 0)
+        with self._run("Suppressed 5 messages from zot.service\n", rc=1):
+            self.assertEqual(zhp.journald_suppressed("zot.service", T0_NS), 0)
 
 
 class JournalTest(unittest.TestCase):
@@ -144,13 +152,14 @@ class ProveTest(unittest.TestCase):
     def tearDown(self):
         os.unlink(self.path)
 
-    def _prove(self, records, pids, timeout=0, before="", cursor="c1", pid_before=4242, **kw):
+    def _prove(self, records, pids, timeout=0, before="", cursor="c1", pid_before=4242, suppressed=0):
         clock = iter(range(0, 1000))
         journal = records if callable(records) else (lambda unit, cur, since: records)
         with mock.patch.object(zhp, "journal_records", side_effect=journal), \
-             mock.patch.object(zhp, "main_pid", side_effect=pids):
+             mock.patch.object(zhp, "main_pid", side_effect=pids), \
+             mock.patch.object(zhp, "journald_suppressed", return_value=suppressed):
             return zhp.prove("zot.service", self.path, pid_before, cursor, 1, before, timeout,
-                             sleep=lambda s: None, clock=lambda: next(clock), **kw)
+                             sleep=lambda s: None, clock=lambda: next(clock))
 
     def test_a_changed_file_needs_its_reload(self):
         rc, out = self._prove([rec(zhp.MSG_LOADED, 3)], [4242, 4242], before="0" * 64)
@@ -224,131 +233,23 @@ class ProveTest(unittest.TestCase):
             for secret in ("specpulse-ci", "$2y$", self.digest):
                 self.assertNotIn(secret, json.dumps(out))
 
-    # ---- issue #2101: a silent htpasswd watcher falls back to a forced CONFIG reload ----
-    CONFIG = b'{"http": {"auth": {"htpasswd": {"path": "/etc/zot/htpasswd"}}}}\n'
+    def test_an_unproven_reload_names_journald_suppression(self):
+        # issue #2101: the line can be dropped by journald, so "no line" is then not evidence of no reload
+        rc, out = self._prove([], [4242] * 10, timeout=2, before="0" * 64, suppressed=31583)
+        self.assertEqual((rc, out["journaldSuppressed"]), (2, 31583))
+        self.assertIn("journald suppressed 31583 zot.service messages", out["reason"])
+        self.assertIn("re-run once the burst is over", out["reason"])
 
-    def _config(self):
-        fd, path = tempfile.mkstemp(suffix=".json")
-        os.write(fd, self.CONFIG)
-        os.close(fd)
-        os.utime(path, ns=(T0_NS - 1000, T0_NS - 1000))
-        self.addCleanup(os.unlink, path)
-        return path
+    def test_a_failed_reload_also_names_suppression(self):
+        rc, out = self._prove([rec(zhp.MSG_FAILED)], [4242] * 10, timeout=2, before="0" * 64, suppressed=7)
+        self.assertEqual((rc, out["journaldSuppressed"]), (2, 7))
+        self.assertIn("failed htpasswd reload", out["reason"])
 
-    def _rewritten(self, path):
-        return os.stat(path).st_mtime_ns > T0_NS
-
-    def test_a_silent_watcher_is_proven_through_a_forced_config_reload(self):
-        config = self._config()
-
-        def journal(unit, cursor, since):  # zot answers only the config reload, as the 2026-11-27 process did
-            return [rec(zhp.MSG_LOADED, 3, FUTURE)] if self._rewritten(config) else []
-
-        rc, out = self._prove(journal, [4242] * 20, timeout=5, before=self.digest, config_path=config,
-                              watcher_timeout=2)
-        self.assertEqual((rc, out["mode"], out["watcherSilent"], out["users"]), (0, "reloaded-via-config", True, 3))
-        self.assertEqual(Path(config).read_bytes(), self.CONFIG)  # the same bytes,
-        self.assertTrue(self._rewritten(config))  # but a fresh write zot's config reloader sees
-        self.assertEqual(Path(self.path).read_bytes(), self.CONTENT)
-
-    def test_a_silent_watcher_also_proves_a_changed_file_through_the_config(self):
-        # a real change (a user added) that the dead watcher would never apply on its own
-        config = self._config()
-
-        def journal(unit, cursor, since):
-            return [rec(zhp.MSG_LOADED, 3, FUTURE)] if self._rewritten(config) else []
-
-        rc, out = self._prove(journal, [4242] * 20, timeout=5, before="0" * 64, config_path=config,
-                              watcher_timeout=2)
-        self.assertEqual((rc, out["mode"]), (0, "reloaded-via-config"))
-
-    def test_a_working_watcher_never_touches_the_config(self):
-        config = self._config()
-        rc, out = self._prove([rec(zhp.MSG_LOADED, 3, FUTURE)], [4242] * 5, timeout=5, before=self.digest,
-                              config_path=config, watcher_timeout=2)
-        self.assertEqual((rc, out["mode"]), (0, "reloaded-forced"))
-        self.assertNotIn("watcherSilent", out)
-        self.assertFalse(self._rewritten(config))
-
-    def test_silent_watcher_and_silent_config_reload_is_unproven(self):
-        config = self._config()
-        rc, out = self._prove([], [4242] * 30, timeout=3, before=self.digest, config_path=config, watcher_timeout=2)
-        self.assertEqual((rc, out["mode"], out["configReload"]), (2, "unproven", "none"))
-        self.assertIn("neither the htpasswd watcher nor zot's config reloader reacted", out["reason"])
-        self.assertEqual(out["waited"], "2s, then 3s after a forced config reload")
-        self.assertTrue(self._rewritten(config))
-
-    def test_a_config_reload_that_begins_and_never_finishes_is_reported_hung(self):
-        # StopBackgroundTasks waits for running tasks: a reload stuck there leaves GC/retention stopped
-        config = self._config()
-
-        def journal(unit, cursor, since):
-            return [rec(zhp.MSG_CONFIG_BEGIN, time=FUTURE)] if self._rewritten(config) else []
-
-        rc, out = self._prove(journal, [4242] * 30, timeout=3, before=self.digest, config_path=config,
-                              watcher_timeout=2)
-        self.assertEqual((rc, out["configReload"]), (2, "hung"))
-        self.assertIn("never finished", out["reason"])
-        self.assertIn("owner's call", out["reason"])
-
-    def test_a_rejected_config_is_not_reported_as_a_hung_reload(self):
-        # LoadConfiguration failed: config_reloader.go logs it and returns BEFORE stopping any background task
-        config = self._config()
-
-        def journal(unit, cursor, since):
-            if not self._rewritten(config):
-                return []
-            return [rec(zhp.MSG_CONFIG_BEGIN, time=FUTURE), rec(zhp.MSG_CONFIG_REJECTED, time=FUTURE)]
-
-        rc, out = self._prove(journal, [4242] * 30, timeout=3, before=self.digest, config_path=config,
-                              watcher_timeout=2)
-        self.assertEqual((rc, out["configReload"]), (2, "rejected"))
-        self.assertIn("nothing was stopped", out["reason"])
-        self.assertNotIn("restart", out["reason"])
-
-    def test_a_finished_config_reload_without_the_count_is_unproven(self):
-        config = self._config()
-
-        def journal(unit, cursor, since):
-            if not self._rewritten(config):
-                return []
-            return [rec(zhp.MSG_CONFIG_BEGIN, time=FUTURE), rec(zhp.MSG_LOADED, 2, FUTURE),
-                    rec(zhp.MSG_CONFIG_DONE, time=FUTURE)]
-
-        rc, out = self._prove(journal, [4242] * 30, timeout=3, before=self.digest, config_path=config,
-                              watcher_timeout=2)
-        self.assertEqual((rc, out["configReload"], out["lastLoadedUsers"]), (2, "done", 2))
-        self.assertIn("with 3 users", out["reason"])
-
-    def test_an_unwritable_config_is_unproven_with_its_reason(self):
-        rc, out = self._prove([], [4242] * 10, timeout=3, before=self.digest,
-                              config_path=self.path + ".absent", watcher_timeout=1)
+    def test_no_suppression_adds_nothing(self):
+        rc, out = self._prove([], [4242] * 10, timeout=2, before="0" * 64, suppressed=0)
         self.assertEqual(rc, 2)
-        self.assertIn("cannot be rewritten to force a config reload", out["reason"])
-
-    def test_a_late_failure_then_the_config_reload_succeeds(self):
-        config = self._config()
-
-        def journal(unit, cursor, since):
-            return [rec(zhp.MSG_FAILED, time=FUTURE)] + (
-                [rec(zhp.MSG_LOADED, 3, "2099-01-01T00:00:01.000000000Z")] if self._rewritten(config) else [])
-
-        rc, out = self._prove(journal, [4242] * 20, timeout=5, before="0" * 64, config_path=config,
-                              watcher_timeout=2)
-        self.assertEqual((rc, out["mode"]), (0, "reloaded-via-config"))
-
-    def test_without_a_config_the_wait_is_the_whole_timeout(self):
-        # the pre-#2101 behaviour, unchanged: no --config, no fallback
-        rc, out = self._prove([], [4242] * 10, timeout=3, before=self.digest)
-        self.assertEqual(rc, 2)
-        self.assertIn("within 3s", out["reason"])
-
-    def test_prove_cli_passes_the_config_and_the_watcher_timeout(self):
-        with mock.patch.object(zhp, "prove", return_value=(0, {"mode": "reloaded"})) as prove, \
-             mock.patch("builtins.print"):
-            zhp.main(["prove", "--unit", "zot.service", "--file", self.path, "--pid", "1", "--cursor", "c",
-                      "--config", "/etc/zot/config.json", "--watcher-timeout", "7"])
-        self.assertEqual(prove.call_args.kwargs, {"config_path": "/etc/zot/config.json", "watcher_timeout": 7})
+        self.assertNotIn("journaldSuppressed", out)
+        self.assertNotIn("journald", out["reason"])
 
     def test_snapshot_cli_reports_pid_cursor_time_and_digest(self):
         with mock.patch.object(zhp, "main_pid", return_value=4242), \
@@ -380,7 +281,6 @@ HTPASSWD_TASKS = (
 SNAPSHOT = "Snapshot zot before the htpasswd changes (MainPID and journal cursor)"
 VERIFY = "Verify the running zot serves the current htpasswd (reloaded in place, never restarted for it)"
 PROVE = "Prove the running zot loaded the current htpasswd file"
-WARN = "Warn that zot's htpasswd watcher is silent (reloaded through a config reload instead)"
 LOGIN_CI = "The ci and pull users log in on the running zot"
 LOGIN_SCOPED = "Every scoped push user with a SOPS password logs in on the running zot"
 RESTART = "Restart zot because its htpasswd state was not proven and a restart is allowed"
@@ -405,7 +305,7 @@ class TaskWiringTest(unittest.TestCase):
 
     def test_verify_comes_after_the_handler_flush_and_the_start(self):
         # so any restart another task queued (binary, certs, unit, sync credentials, config) has already happened
-        order = [SNAPSHOT, *HTPASSWD_TASKS, FLUSH, START, VERIFY, PROVE, WARN, LOGIN_CI, LOGIN_SCOPED, RESTART, STOP]
+        order = [SNAPSHOT, *HTPASSWD_TASKS, FLUSH, START, VERIFY, PROVE, LOGIN_CI, LOGIN_SCOPED, RESTART, STOP]
         idx = [self.names.index(n) for n in order]
         self.assertEqual(idx, sorted(idx))
         self.assertEqual(self.names.index(VERIFY), self.names.index(START) + 1)
@@ -421,7 +321,7 @@ class TaskWiringTest(unittest.TestCase):
     def test_verify_runs_on_every_real_apply(self):
         # never gated on "this run changed the file": an earlier unproven write (a removal) must still be caught
         self.assertEqual(self.verify["when"], "not ansible_check_mode")
-        self.assertEqual([t["name"] for t in self.verify["block"]], [PROVE, WARN, LOGIN_CI, LOGIN_SCOPED])
+        self.assertEqual([t["name"] for t in self.verify["block"]], [PROVE, LOGIN_CI, LOGIN_SCOPED])
         self.assertEqual([t["name"] for t in self.verify["rescue"]], [RESTART, STOP])
 
     def test_prove_passes_the_whole_snapshot(self):
@@ -429,10 +329,7 @@ class TaskWiringTest(unittest.TestCase):
         self.assertNotIn("failed_when", t)  # rc != 0 fails the task; the rescue decides
         self.assertNotIn("notify", t)
         self.assertIn("reloaded-forced", t["changed_when"])
-        self.assertIn("reloaded-via-config", t["changed_when"])
         argv = t["ansible.builtin.command"]["argv"]
-        self.assertEqual(argv[argv.index("--config") + 1], "{{ registry_zot_config_dir }}/config.json")
-        self.assertEqual(argv[argv.index("--watcher-timeout") + 1], "{{ registry_zot_htpasswd_watcher_timeout | string }}")
         for flag, key in (("--pid", ".pid"), ("--cursor", ".cursor"), ("--since-ns", ".timeNs"),
                           ("--before-sha256", ".sha256")):
             self.assertIn("registry_zot_htpasswd_snapshot.stdout | from_json", argv[argv.index(flag) + 1], flag)
@@ -453,13 +350,6 @@ class TaskWiringTest(unittest.TestCase):
         self.assertEqual(self.tasks[LOGIN_SCOPED]["loop"], "{{ registry_zot_scoped_push_users }}")
         self.assertIn("item.user in (registry_scoped_push_passwords | default({}))", self.tasks[LOGIN_SCOPED]["when"])
 
-    def test_the_silent_watcher_warning_only_reports(self):
-        t = self.tasks[WARN]
-        self.assertIn("ansible.builtin.debug", t)
-        self.assertNotIn("notify", t)
-        self.assertIn("watcherSilent", t["when"])
-        self.assertIn("#2101", t["ansible.builtin.debug"]["msg"])
-
     def test_rescue_restarts_only_when_allowed_and_otherwise_fails(self):
         restart, stop = self.tasks[RESTART], self.tasks[STOP]
         self.assertEqual(restart["notify"], "restart zot")
@@ -468,10 +358,46 @@ class TaskWiringTest(unittest.TestCase):
         self.assertEqual(stop["when"], "not (registry_zot_config_allow_restart | bool)")
         self.assertNotIn("notify", stop)
 
+    def test_journald_limit_is_raised_with_a_journald_restart_never_a_zot_restart(self):
+        dropin = self.tasks["Raise journald's rate limit so zot's log bursts are not suppressed"]
+        copy = dropin["ansible.builtin.copy"]
+        self.assertEqual(copy["dest"], "/etc/systemd/journald.conf.d/zot-rate-limit.conf")
+        self.assertIn("[Journal]", copy["content"])
+        self.assertIn("RateLimitIntervalSec={{ registry_zot_journald_rate_limit_interval }}", copy["content"])
+        self.assertIn("RateLimitBurst={{ registry_zot_journald_rate_limit_burst }}", copy["content"])
+        self.assertNotIn("notify", dropin)  # not a deferred handler: the flush comes after the htpasswd tasks
+        self.assertEqual(dropin["register"], "registry_zot_journald_dropin")
+        restart = self.tasks["Restart journald now so the raised limit applies before the htpasswd snapshot and changes"]
+        self.assertEqual(restart["ansible.builtin.systemd"], {"name": "systemd-journald.service", "state": "restarted"})
+        when = " ".join(restart["when"].split())
+        self.assertIn("registry_zot_journald_dropin.changed", when)
+        self.assertIn("registry_zot_journald_state.stdout == 'stale'", when)  # a write whose restart never ran
+        self.assertIn("not ansible_check_mode", when)
+        state = self.tasks["Check whether the running journald started after its rate-limit drop-in was written"]
+        self.assertIs(state["changed_when"], False)
+        self.assertIs(state["check_mode"], False)
+        self.assertEqual(state["register"], "registry_zot_journald_state")
+        script = state["ansible.builtin.shell"]
+        self.assertIn("echo absent", script)
+        self.assertIn("ActiveEnterTimestamp", script)
+        self.assertIn('-ge "$written"', script)
+        self.assertNotIn("notify", restart)  # it never restarts zot
+        # ACTIVATION, not just the file, precedes the snapshot and every htpasswd write
+        order = ["Create the journald drop-in directory",
+                 "Raise journald's rate limit so zot's log bursts are not suppressed",
+                 "Check whether the running journald started after its rate-limit drop-in was written",
+                 "Restart journald now so the raised limit applies before the htpasswd snapshot and changes",
+                 SNAPSHOT, *HTPASSWD_TASKS]
+        idx = [self.names.index(n) for n in order]
+        self.assertEqual(idx, sorted(idx))
+        handlers = yaml.safe_load((ROLE_DIR / "handlers" / "main.yml").read_text(encoding="utf-8"))
+        self.assertNotIn("restart journald", [h["name"] for h in handlers])
+
     def test_defaults(self):
         defaults = yaml.safe_load((ROLE_DIR / "defaults" / "main.yml").read_text(encoding="utf-8"))
         self.assertEqual(defaults["registry_zot_htpasswd_proof_timeout"], 30)
-        self.assertEqual(defaults["registry_zot_htpasswd_watcher_timeout"], 10)
+        self.assertEqual(defaults["registry_zot_journald_rate_limit_interval"], "30s")
+        self.assertEqual(defaults["registry_zot_journald_rate_limit_burst"], 100000)
         self.assertEqual(defaults["registry_zot_htpasswd_login_timeout"], 5)
         self.assertEqual(defaults["registry_zot_htpasswd_login_retries"], 5)
 

@@ -156,20 +156,16 @@ has happened) runs `files/zot-htpasswd-proof.py prove`:
   the file's user count (`reloaded`);
 - the same process, file unchanged: the helper rewrites the file's own bytes in place (same inode, same length,
   identical content at every instant) so that zot reloads it, and proves that reload (`reloaded-forced`). This is
-  what re-proves an earlier run's unproven write, including a removal, which no login can test;
-- the same process, but its htpasswd watcher proves nothing within `registry_zot_htpasswd_watcher_timeout` (10 s):
-  the helper rewrites `config.json`'s own bytes in place, so zot's config reloader runs `LoadNewConfig`, which
-  re-reads the htpasswd file (`HTPasswdWatcher.ChangeFile`), and proves that load (`reloaded-via-config`, with
-  `watcherSilent: true`). The play prints a warning, and every htpasswd change still reaches zot this way, never by a
-  restart. It is zot's FULL hot reload: zot keeps serving, but `config_reloader.go` stops the background tasks first
-  (the scheduler's Shutdown waits for running GC, retention and scrub tasks to finish; the htpasswd watcher is closed),
-  loads the config, and starts them again. A reload that begins and never finishes is reported
-  (`configReload: hung`): the background tasks may then be stopped until a restart, which is the owner's call. A
-  config file zot refuses to load is `rejected`: the reloader returns before stopping anything.
-  Background, issue #2101: the zot of the 2026-11-27 cold boot never fired its htpasswd watcher (no inotify and no
-  stat-poll reload in its journal), while its predecessor's did. That held even after the 10:26:26Z config reload,
-  which starts a new watcher generation. Upstream v2.1.23 reproduced healthy in Docker (an in-place rewrite, after a
-  hot retention reload, a new user). The cause is unknown without a goroutine dump; do not restart just for it.
+  what re-proves an earlier run's unproven write, including a removal, which no login can test.
+
+**journald's rate limit can hide the proof's evidence** (issue #2101). zot logs every request and every retention or
+GC action at info. After the 2026-11-29 10:26Z retention apply it logged ~20k lines/min, and journald's default limit
+(10000 per 30 s per service) suppressed ~130k zot messages in 2.5 min, the proof's `loaded htpasswd file` lines among
+them. Both applies in that window failed as "unproven" although zot had reloaded: the next apply, at 21:34Z, proved
+the same process's watcher reload at once. The role now raises the CT's limit
+(`/etc/systemd/journald.conf.d/zot-rate-limit.conf`, `registry_zot_journald_rate_limit_*`; a journald restart, never a
+zot restart), and an unproven result reports `journaldSuppressed` with a count. When it does, re-run after the burst.
+Check with `journalctl -t systemd-journald | grep 'Suppressed .* zot.service'`.
 
 Then ci, pull and each scoped user with a key log in on `/v2/` (5 s request timeout, 5 retries 2 s apart: at most
 42 s per user). A reload line shows zot read the file after its last write, not which bytes it read, so these logins
