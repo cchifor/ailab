@@ -68,11 +68,29 @@
       RateLimitBurst={{ registry_zot_journald_rate_limit_burst }}
   register: registry_zot_journald_dropin
 
+# Not only "the drop-in changed": a run that wrote it and stopped before the restart would leave the old limit in force
+# for good, since later runs see the file unchanged. So also restart when journald started before the file's last write.
+- name: Check whether the running journald started after its rate-limit drop-in was written
+  ansible.builtin.shell: |
+    set -eu
+    f=/etc/systemd/journald.conf.d/zot-rate-limit.conf
+    [ -e "$f" ] || { echo absent; exit 0; }
+    written=$(stat -c %Y "$f")
+    started=$(date -d "$(systemctl show systemd-journald.service -p ActiveEnterTimestamp --value)" +%s)
+    if [ "$started" -ge "$written" ]; then echo current; else echo stale; fi
+  args:
+    executable: /bin/bash
+  register: registry_zot_journald_state
+  changed_when: false
+  check_mode: false
+
 - name: Restart journald now so the raised limit applies before the htpasswd snapshot and changes
   ansible.builtin.systemd:
     name: systemd-journald.service
     state: restarted
-  when: registry_zot_journald_dropin.changed and not ansible_check_mode
+  when: >-
+    (registry_zot_journald_dropin.changed or registry_zot_journald_state.stdout == 'stale')
+    and not ansible_check_mode
 
 - name: Create zot system group
   ansible.builtin.group:

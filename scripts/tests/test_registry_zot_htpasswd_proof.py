@@ -369,11 +369,23 @@ class TaskWiringTest(unittest.TestCase):
         self.assertEqual(dropin["register"], "registry_zot_journald_dropin")
         restart = self.tasks["Restart journald now so the raised limit applies before the htpasswd snapshot and changes"]
         self.assertEqual(restart["ansible.builtin.systemd"], {"name": "systemd-journald.service", "state": "restarted"})
-        self.assertEqual(restart["when"], "registry_zot_journald_dropin.changed and not ansible_check_mode")
+        when = " ".join(restart["when"].split())
+        self.assertIn("registry_zot_journald_dropin.changed", when)
+        self.assertIn("registry_zot_journald_state.stdout == 'stale'", when)  # a write whose restart never ran
+        self.assertIn("not ansible_check_mode", when)
+        state = self.tasks["Check whether the running journald started after its rate-limit drop-in was written"]
+        self.assertIs(state["changed_when"], False)
+        self.assertIs(state["check_mode"], False)
+        self.assertEqual(state["register"], "registry_zot_journald_state")
+        script = state["ansible.builtin.shell"]
+        self.assertIn("echo absent", script)
+        self.assertIn("ActiveEnterTimestamp", script)
+        self.assertIn('-ge "$written"', script)
         self.assertNotIn("notify", restart)  # it never restarts zot
         # ACTIVATION, not just the file, precedes the snapshot and every htpasswd write
         order = ["Create the journald drop-in directory",
                  "Raise journald's rate limit so zot's log bursts are not suppressed",
+                 "Check whether the running journald started after its rate-limit drop-in was written",
                  "Restart journald now so the raised limit applies before the htpasswd snapshot and changes",
                  SNAPSHOT, *HTPASSWD_TASKS]
         idx = [self.names.index(n) for n in order]
