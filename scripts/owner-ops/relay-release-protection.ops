@@ -1,0 +1,12 @@
+# relay-release-protection: protect cchifor/relay's release branches (`release/*`) the way `main` is protected, so
+# a release tag can only sit on a bot-reviewed merge. Relay release image signing (docs/runbooks/relay-image-signing.md)
+# signs only a merge into a PROTECTED release/v<major>.<minor>, and its signer refuses an unprotected one.
+#   scripts/gitea-owner-op.sh scripts/owner-ops/relay-release-protection.ops             # dry run
+#   scripts/gitea-owner-op.sh scripts/owner-ops/relay-release-protection.ops --execute
+# The rule is main's bots-only rule (reviewer-onboard-protection.json) with release PRs' required context, plus two
+# PROTECTED FILES, Relay's pinned signing-key list and its cosign verifier: a release that changes either needs an
+# owner merge. No direct push, so every commit on a release branch comes through a reviewed PR. The release flow
+# (prepare/vX.Y.Z -> release/vX.Y, merged by a review bot, then the tag) is unchanged. The POST answers 403 if a
+# `release/*` rule already exists: read it and edit it deliberately instead.
+# scopes: write:repository
+POST /repos/cchifor/relay/branch_protections relay-release-protection.json 201
