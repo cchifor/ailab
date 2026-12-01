@@ -1911,7 +1911,12 @@ for (const kind of ["response-body", "observer"])
       fs.chmodSync(root, 0o700);
       t.after(() => fs.rmSync(root, { recursive: true, force: true }));
       const f = fixture({ live: true });
-      f.manifest.cleanupDeadline = Date.now() + 250;
+      // The deadline must outlast setup (real fsync'd evidence writes) so the run REACHES the never-resolving
+      // callback and the deadline ends that wait. At 250 ms a loaded CI runner spent the budget during setup and
+      // the run stopped at validation ('validation-refused'), failing the push run of ailab #2127 twice
+      // (2026-12-01); a 5 ms budget reproduces that every time. 1500 ms keeps each case near 1.5 s, well under
+      // its 5 s test timeout.
+      f.manifest.cleanupDeadline = Date.now() + 1500;
       const never = new Promise(() => {});
       const h = host.createFinalizationAutomation({
         directory: path.join(root, "evidence"),
