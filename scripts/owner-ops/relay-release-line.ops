@@ -1,0 +1,16 @@
+# relay-release-line: create a new cchifor/relay release line `release/${LINE}` at a reviewed `main` merge commit, for
+# the console owner. The `release/*` rule (relay-release-protection.ops) lets only the owner account push, and Gitea
+# counts branch creation as a push, so a release line is created with a one-shot owner token. Standing owner approval
+# (2026-12-01): the operator runs this when the console owner asks on the bus, after these checks, every one of them:
+#   - LINE matches ^v[0-9]+\.[0-9]+$ and SHA matches ^[0-9a-f]{40}$ (old_ref_name accepts ANY ref, so a branch name,
+#     a short SHA or a typo would otherwise create the line at an arbitrary point and still answer 201);
+#   - SHA is a reviewed PR merge INTO main: GET /repos/cchifor/relay/git/commits/SHA has two parents and its first
+#     line reads "Merge pull request '...' (#N) from <branch> into main"; GET /repos/cchifor/relay/pulls/N answers
+#     merged=true, base.ref=main and merge_commit_sha=SHA (the same check the image signer makes for release PRs; a
+#     compare/main...SHA read is not usable here: scripts/gitea-api.sh refuses any path containing "..");
+#   - the line is absent: GET /repos/cchifor/relay/branches/release%2F<LINE> answers 404.
+#   scripts/gitea-owner-op.sh scripts/owner-ops/relay-release-line.ops --var LINE=v0.17 --var SHA=<40 hex>             # dry run
+#   scripts/gitea-owner-op.sh scripts/owner-ops/relay-release-line.ops --var LINE=v0.17 --var SHA=<40 hex> --execute
+# The first use created release/v0.16 at 2d90e4dbb3ffe848c011f561eea855ca2e39e16e (the #770 merge).
+# scopes: write:repository
+POST /repos/cchifor/relay/branches relay-release-line.json 201

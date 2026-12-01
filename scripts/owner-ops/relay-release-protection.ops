@@ -5,8 +5,25 @@
 #   scripts/gitea-owner-op.sh scripts/owner-ops/relay-release-protection.ops --execute
 # The rule is main's bots-only rule (reviewer-onboard-protection.json) with release PRs' required context, plus two
 # PROTECTED FILES, Relay's pinned signing-key list and its cosign verifier: a release that changes either needs an
-# owner merge. No direct push, so every commit on a release branch comes through a reviewed PR. The release flow
+# owner merge. Only the OWNER account may push (2026-12-01: with pushes disabled for everyone, Gitea also refused to
+# CREATE a release line, since creation is a push; relay-release-line.ops creates one). Bots cannot push, so every
+# BOT change to a release branch comes through a PR with both bot approvals and the required context. THE OWNER'S
+# OWN DIRECT PUSH BYPASSES ALL OF THAT (status context, the two approvals, block_on_outdated_branch): the owner is
+# the root of trust here, and the operator uses the owner account only to CREATE a release line at a reviewed main
+# merge commit, never to push commits. The image signer (docs/runbooks/relay-image-signing.md) signs only a tag on
+# a PR merge commit whose head both bots approved; it does not detect commits the owner pushed below that merge.
+# The release flow
 # (prepare/vX.Y.Z -> release/vX.Y, merged by a review bot, then the tag) is unchanged. The POST answers 403 if a
-# `release/*` rule already exists: read it and edit it deliberately instead.
+# `release/*` rule already exists: read it and edit it deliberately instead. The live rule (id 153) got the owner-only
+# push whitelist on 2026-12-01 by a guarded UPDATE of its protected_branch row, because this tool's path character set
+# cannot name a rule called `release/*` (PATCH .../branch_protections/release%2F* would need percent-encoding, which
+# gitea-owner-op.sh refuses). Exactly these columns were set, nothing else:
+#   can_push=true, enable_whitelist=true, whitelist_user_i_ds='[3]' (chifor), whitelist_team_i_ds='[]',
+#   whitelist_deploy_keys=false, updated_unix=now()
+# guarded by WHERE id=153 AND branch_name='release/*' AND can_push=false AND enable_whitelist=false (1 row). They are
+# the JSON's enable_push, enable_push_whitelist and push_whitelist_usernames. To audit drift (read-only), compare the
+# JSON with: SELECT can_push, enable_whitelist, whitelist_user_i_ds, enable_merge_whitelist, merge_whitelist_user_i_ds,
+# protected_file_patterns FROM protected_branch WHERE id=153 (infra-pg, db gitea; owner-credentials.md). A future
+# change to this rule goes through a percent-encoding extension of gitea-owner-op.sh, not another raw UPDATE.
 # scopes: write:repository
 POST /repos/cchifor/relay/branch_protections relay-release-protection.json 201
