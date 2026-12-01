@@ -54,3 +54,12 @@ jobs:
           fi
           "$PY" --version
           "$PY" -m unittest discover -s scripts/tests -p "test_*.py" -v
+
+      # The registry's zot config rendered under the REAL Ansible (ansible-core pinned to the operator's) must be
+      # the same JSON as the plain-jinja2 render the unit tests above check (2026-12-01: a macro comparison that
+      # passed under jinja2 dropped ci's delete on every scoped entry under Ansible; only --check caught it).
+      - name: zot config renders the same under Ansible
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/tests/test-registry-zot-ansible-render.sh
