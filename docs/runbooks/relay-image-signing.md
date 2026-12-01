@@ -81,7 +81,8 @@ check holds:
    is used after that.
 2. **Release PR.** The commit is the merge of a PR into `release/v<major>.<minor>`. That branch must be
    protected (the `release/*` rule, `scripts/owner-ops/relay-release-protection.ops`, applied 2026-12-01). A
-   review bot merged the PR, and the PR's head is the merge commit's second parent. Each bot's last verdict
+   review bot or the owner merged the PR (a release PR that changes `keys.rs` or `cosign.rs`, protected files, can
+   only be owner-merged; the plan records who merged), and the PR's head is the merge commit's second parent. Each bot's last verdict
    (reviewer-claude id 47, reviewer-codex id 48, matched by account ID) is an approval of that exact head, neither
    dismissed nor stale.
 3. **Asset.** Exactly one `deployment-images-<run>.json` on the published release. It is downloaded once by its

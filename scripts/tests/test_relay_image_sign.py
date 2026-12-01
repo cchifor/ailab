@@ -191,9 +191,23 @@ class PlanTest(unittest.TestCase):
         self.f.api_map[f"/repos/{ris.RELAY}/pulls/800"]["head"]["sha"] = "e" * 40
         self.refused("second parent")
 
-    def test_merged_by_a_human_refused(self):
+    def test_merged_by_anyone_else_refused(self):
+        self.f.api_map[f"/repos/{ris.RELAY}/pulls/800"]["merged_by"] = {"id": 77, "login": "dev-worker-4-bot"}
+        self.refused("not merged by a review bot or the owner")
+
+    def test_owner_merge_accepted_with_both_bot_approvals_and_recorded(self):
+        # A release PR that changes keys.rs (a protected file) can only be owner-merged; the bots still approve it.
         self.f.api_map[f"/repos/{ris.RELAY}/pulls/800"]["merged_by"] = {"id": 3, "login": "chifor"}
-        self.refused("not merged by a review bot")
+        self.assertEqual(self.plan()["mergedBy"], "chifor")
+        self.f.api_map[f"/repos/{ris.RELAY}/pulls/800/reviews?limit=50&page=1"][2]["commit_id"] = BASE
+        self.refused("reviewer-codex approved")
+
+    def test_malformed_asset_refused_not_a_traceback(self):
+        for raw in (b"\xff\xfe not utf-8", b"not json", b"[1, 2]"):
+            self.f.asset = raw
+            self.f.api_map[f"/repos/{ris.RELAY}/releases/tags/{TAG}"]["assets"][1]["size"] = len(raw)
+            with self.assertRaises(ris.Refused):
+                self.plan()
 
     def test_unprotected_release_branch_refused(self):
         self.f.api_map[f"/repos/{ris.RELAY}/branches/release%2Fv0.16"]["protected"] = False

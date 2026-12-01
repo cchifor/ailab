@@ -10,7 +10,8 @@ tag-push CI run produced this digest. So the plan FREEZES each input exactly onc
 values:
   1. the tag: annotated; resolved once to its tag object and commit SHA;
   2. the release PR: that commit is the merge of a PR into release/v<major>.<minor>, a PROTECTED branch, merged by a
-     review bot, whose head (the commit's second parent) both bots approved, by account id, at that exact head;
+     review bot or the owner (a key-list change can only be owner-merged), whose head (the commit's second parent)
+     both bots approved, by account id, at that exact head;
   3. the asset: exactly one deployment-images-<run>.json on the release, downloaded once by its attachment uuid and
      hashed; version == tag, sourceCommit == SHA, runId == <run>; its `signedImages` lists exactly the three
      repositories in order, each {repo, digest sha256:<64>, image == registry.chifor.me/<repo>@<digest>} (from v0.17.0;
@@ -53,6 +54,10 @@ REGISTRY = "registry.chifor.me"
 SIGNED_REPOS = ("relay/worker-runtime", "relay/infrastructure-agent", "relay/egress-proxy")
 # Review bots by ACCOUNT ID (a re-created account with the same name is not the reviewer): GET /users/<login>.
 BOTS = {47: "reviewer-claude", 48: "reviewer-codex"}
+# Who may MERGE the release PR: a review bot, or the owner (chifor, id 3). The `release/*` rule makes keys.rs and
+# cosign.rs protected files, so a release PR that changes the key list can only be merged by the owner; both bots
+# must still approve its final head either way (bot_approved_head). The plan records who merged.
+MERGERS = {**BOTS, 3: "chifor"}
 WORKFLOW = "release.yaml"
 KEYS_PATH = "connector/src/cluster/keys.rs"
 PINNED_KEYS = {
@@ -282,7 +287,8 @@ def build_plan(forge: Forge, tag: str, pinned: dict, registry_check=manifest_dig
     require((pr.get("base") or {}).get("ref") == branch, f"PR #{pr_number} does not target {branch}")
     head = (pr.get("head") or {}).get("sha")
     require(head == parents[1], f"PR #{pr_number}'s head is not the merge commit's second parent")
-    require((pr.get("merged_by") or {}).get("id") in BOTS, f"PR #{pr_number} was not merged by a review bot")
+    merged_by = (pr.get("merged_by") or {}).get("id")
+    require(merged_by in MERGERS, f"PR #{pr_number} was not merged by a review bot or the owner")
     b = forge.api(f"/repos/{RELAY}/branches/{q(branch)}")
     require(b.get("protected") is True, f"{branch} is not a protected branch")
     reviews = []
@@ -305,7 +311,11 @@ def build_plan(forge: Forge, tag: str, pinned: dict, registry_check=manifest_dig
     data = forge.attachment(asset.get("uuid", ""))
     require(len(data) == asset.get("size"), "the downloaded asset's size differs from the release's record")
     asset_sha256 = hashlib.sha256(data).hexdigest()
-    doc = json.loads(data.decode("utf-8"))
+    try:
+        doc = json.loads(data.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        raise Refused("the asset is not a UTF-8 JSON document") from None
+    require(isinstance(doc, dict), "the asset is not a JSON object")
     require(doc.get("version") == tag, "the asset's version is not the tag")
     require(doc.get("sourceCommit") == sha, "the asset's sourceCommit is not the tagged commit")
     require(str(doc.get("runId")) == run_id, "the asset's runId is not its file name's")
@@ -341,7 +351,7 @@ def build_plan(forge: Forge, tag: str, pinned: dict, registry_check=manifest_dig
 
     return {
         "tag": tag, "tagObject": tag_object, "commit": sha, "branch": branch,
-        "releasePr": pr_number, "releasePrHead": head, "approvals": approvals,
+        "releasePr": pr_number, "releasePrHead": head, "approvals": approvals, "mergedBy": MERGERS[merged_by],
         "asset": {"name": asset["name"], "uuid": asset["uuid"], "sha256": asset_sha256},
         "run": int(run_id),
         "images": [{"repo": r, "digest": images[r]} for r in SIGNED_REPOS],

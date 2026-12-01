@@ -13,6 +13,10 @@
 #   3. a different version is NOT accepted by verify-first (the annotations bind it), so it signs again.
 #   4. a token without the signer policy cannot sign: sign-failed, ok=false, exit non-zero.
 #   5. a request naming another repository is refused before any cosign call.
+#   6. the HOST-side gates of a real --execute, run against this real OpenBao: relay-image-sign.py's own
+#      mint_signing_token() (mint through the role, lookup-accessor shape: signer policy only, orphan, non-renewable,
+#      <= 15 min) and vault_public_keys() with the MINTED token (both keys, ecdsa-p256, not exportable), then
+#      revoke-self; and a token that fails the shape check is revoked by accessor.
 # Requires docker. Exit non-zero on the first broken expectation.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -124,4 +128,46 @@ echo "4: a token without the policy: sign-failed, ok=false"
 sign "$(request "$(mint)" v0.16.0 relay/relay)"
 [ "$RC" != 0 ] && [ "$(field 'd["error"]')" = "images must name exactly the three signed repositories" ] || { echo "$OUT"; fail "another repository was accepted"; }
 echo "5: a request naming another repository is refused"
+# 6. the host-side gates against this OpenBao, with the script's own functions (only the transport is swapped:
+# plain HTTP to the dev server instead of the pinned-IP TLS connection).
+docker run --rm --network "$NET" --mount "type=bind,source=$(HOSTPATH "$REPO_ROOT/scripts"),target=/s,readonly" \
+  -e "BAO=http://$BAO:8200" "$SIGNER" python3 -I -c '
+import importlib.util, json, os, sys, urllib.request
+spec = importlib.util.spec_from_file_location("ris", "/s/relay-image-sign.py")
+ris = importlib.util.module_from_spec(spec); spec.loader.exec_module(ris)
+def call(method, path, token, body=None, ip=""):
+    req = urllib.request.Request(os.environ["BAO"] + "/v1/" + path, method=method,
+                                 data=json.dumps(body).encode() if body is not None else None,
+                                 headers={"X-Vault-Token": token, "Content-Type": "application/json"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r:
+            raw = r.read()
+            return json.loads(raw) if raw else {}
+    except urllib.error.HTTPError as e:
+        raise ris.Refused(f"OpenBao {method} {path} answered {e.code}")
+ris.openbao_call = call
+ris.breakglass_token = lambda: "root"
+token, accessor = ris.mint_signing_token("dev")
+keys = ris.vault_public_keys(token, "dev")
+assert set(keys) == {"active", "standby"} and keys["active"] != keys["standby"], keys
+call("POST", "auth/token/revoke-self", token)
+try:
+    call("POST", "auth/token/lookup-accessor", "root", {"accessor": accessor})
+    sys.exit("the token survived revoke-self")
+except ris.Refused:
+    pass
+# A role that hands out the default policy too must be refused AND the token revoked. Scenarios 1-5 left their own
+# tokens alive (they expire); only the accessors this attempt creates must be gone afterwards.
+before = set(call("LIST", "auth/token/accessors", "root")["data"]["keys"])
+call("POST", "auth/token/roles/relay-image-signer", "root", {"token_no_default_policy": False})
+try:
+    ris.mint_signing_token("dev")
+    sys.exit("a token carrying default was accepted")
+except ris.Refused:
+    pass
+new = set(call("LIST", "auth/token/accessors", "root")["data"]["keys"]) - before
+assert new == set(), f"the rejected token is still live: {sorted(new)}"
+print("host gates OK")
+' || fail "the host-side gates refused the real role/policy, or kept a rejected token"
+echo "6: host-side mint + shape check + public-key read with the minted token pass on the real OpenBao; a rejected token is revoked"
 echo "test-relay-image-sign-e2e: OK (real Transit policy + cosign v2.6.5 + registry: sign, verify, idempotence, annotation binding, denial, repository allowlist)"
