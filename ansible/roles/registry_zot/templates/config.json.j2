@@ -116,29 +116,32 @@
 {%- endmacro %}
 {#- A scoped user's `repositories` is one pattern or a list of them; each pattern gets its own entry. A
     pattern equal to, or below, a registry_zot_ci_no_delete_repositories `<prefix>/**` entry carries the
-    ci grant without delete, so a longer scoped pattern cannot hand delete back to ci. #}
-{%- macro under_ci_no_delete(pattern) -%}
-{%- for nd in registry_zot_ci_no_delete_repositories if pattern == nd or (nd.endswith('/**') and pattern.startswith(nd[:-2])) -%}x{%- endfor -%}
-{%- endmacro %}
-{%- set scoped_patterns = [] %}
+    ci grant without delete, so a longer scoped pattern cannot hand delete back to ci.
+    Booleans and lists are built with a `namespace`, never from a macro's OUTPUT or a list's .append(): under
+    Ansible's templating (core 2.21) a macro that renders nothing does not compare equal to '', which once
+    turned the ci grant into no-delete on EVERY scoped entry (caught by --check, 2026-12-01, never applied).
+    scripts/tests/test-registry-zot-ansible-render.sh renders this file under the real Ansible to catch that class. #}
+{%- set scoped = namespace(patterns=[]) %}
 {%- for p in registry_zot_scoped_push_users %}
-{%- for r in ([p.repositories] if p.repositories is string else p.repositories) %}
-{%- set _ = scoped_patterns.append(r) %}
-{%- endfor %}
+{%- set scoped.patterns = scoped.patterns + ([p.repositories] if p.repositories is string else (p.repositories | list)) %}
 {%- endfor %}
         "**": {
           "anonymousPolicy": ["read"],
           "policies": [{{ base_policies() }}
           ]
-        }{% for nd in registry_zot_ci_no_delete_repositories if nd not in scoped_patterns %},
+        }{% for nd in registry_zot_ci_no_delete_repositories if nd not in scoped.patterns %},
         {{ nd | to_json }}: {
           "anonymousPolicy": ["read"],
           "policies": [{{ base_policies(true) }}
           ]
-        }{% endfor %}{% for p in registry_zot_scoped_push_users %}{% for r in ([p.repositories] if p.repositories is string else p.repositories) %},
+        }{% endfor %}{% for p in registry_zot_scoped_push_users %}{% for r in ([p.repositories] if p.repositories is string else p.repositories) %}
+{%- set flag = namespace(no_delete=false) %}
+{%- for nd in registry_zot_ci_no_delete_repositories %}
+{%- if r == nd or (nd.endswith('/**') and r.startswith(nd[:-2])) %}{% set flag.no_delete = true %}{% endif %}
+{%- endfor %},
         {{ r | to_json }}: {
           "anonymousPolicy": ["read"],
-          "policies": [{{ base_policies(under_ci_no_delete(r) != '') }},
+          "policies": [{{ base_policies(flag.no_delete) }},
             {
               "users": [{{ p.user | to_json }}],
               "actions": {{ (["read"] if registry_zot_read_only | bool else ["read", "create", "update"]) | to_json }}
