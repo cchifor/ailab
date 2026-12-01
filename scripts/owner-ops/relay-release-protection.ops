@@ -5,8 +5,12 @@
 #   scripts/gitea-owner-op.sh scripts/owner-ops/relay-release-protection.ops --execute
 # The rule is main's bots-only rule (reviewer-onboard-protection.json) with release PRs' required context, plus two
 # PROTECTED FILES, Relay's pinned signing-key list and its cosign verifier: a release that changes either needs an
-# owner merge. No direct push, so every commit on a release branch comes through a reviewed PR. The release flow
+# owner merge. Only the OWNER account may push (2026-12-01: with pushes disabled for everyone, Gitea also refused to
+# CREATE a release line, since creation is a push; relay-release-line.ops creates one). Bots cannot push, so every
+# commit on a release branch still comes through a reviewed PR. The release flow
 # (prepare/vX.Y.Z -> release/vX.Y, merged by a review bot, then the tag) is unchanged. The POST answers 403 if a
-# `release/*` rule already exists: read it and edit it deliberately instead.
+# `release/*` rule already exists: read it and edit it deliberately instead. The live rule (id 153) got the owner-only
+# push whitelist on 2026-12-01 by a guarded UPDATE of its protected_branch row, because this tool's path character set
+# cannot name a rule called `release/*` (PATCH .../branch_protections/{name}).
 # scopes: write:repository
 POST /repos/cchifor/relay/branch_protections relay-release-protection.json 201

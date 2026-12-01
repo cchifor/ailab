@@ -1,0 +1,4 @@
+{
+  "new_branch_name": "release/${LINE}",
+  "old_ref_name": "${SHA}"
+}
