@@ -98,11 +98,12 @@
     "accessControl": {
       "repositories": {
 {#- zot authorizes a repo by its LONGEST matching pattern only (policies are NOT merged), so every
-    scoped entry below must repeat the base grants; the macro keeps them in one place. #}
-{%- macro base_policies() %}
+    scoped entry below must repeat the base grants; the macro keeps them in one place. `ci_no_delete`
+    drops `delete` from the shared ci user's grant only (registry_zot_ci_no_delete_repositories). #}
+{%- macro base_policies(ci_no_delete=false) %}
             {
               "users": ["{{ registry_zot_ci_user }}"],
-              "actions": {{ (["read"] if registry_zot_read_only | bool else ["read", "create", "update", "delete"]) | to_json }}
+              "actions": {{ (["read"] if registry_zot_read_only | bool else (["read", "create", "update"] if ci_no_delete else ["read", "create", "update", "delete"])) | to_json }}
             },
             {
               "users": ["{{ registry_zot_pull_user }}"],
@@ -113,20 +114,37 @@
               "actions": {{ (["read"] if registry_zot_read_only | bool else ["read", "create", "update", "delete"]) | to_json }}
             }{% endif %}
 {%- endmacro %}
+{#- A scoped user's `repositories` is one pattern or a list of them; each pattern gets its own entry. A
+    pattern equal to, or below, a registry_zot_ci_no_delete_repositories `<prefix>/**` entry carries the
+    ci grant without delete, so a longer scoped pattern cannot hand delete back to ci. #}
+{%- macro under_ci_no_delete(pattern) -%}
+{%- for nd in registry_zot_ci_no_delete_repositories if pattern == nd or (nd.endswith('/**') and pattern.startswith(nd[:-2])) -%}x{%- endfor -%}
+{%- endmacro %}
+{%- set scoped_patterns = [] %}
+{%- for p in registry_zot_scoped_push_users %}
+{%- for r in ([p.repositories] if p.repositories is string else p.repositories) %}
+{%- set _ = scoped_patterns.append(r) %}
+{%- endfor %}
+{%- endfor %}
         "**": {
           "anonymousPolicy": ["read"],
           "policies": [{{ base_policies() }}
           ]
-        }{% for p in registry_zot_scoped_push_users %},
-        {{ p.repositories | to_json }}: {
+        }{% for nd in registry_zot_ci_no_delete_repositories if nd not in scoped_patterns %},
+        {{ nd | to_json }}: {
           "anonymousPolicy": ["read"],
-          "policies": [{{ base_policies() }},
+          "policies": [{{ base_policies(true) }}
+          ]
+        }{% endfor %}{% for p in registry_zot_scoped_push_users %}{% for r in ([p.repositories] if p.repositories is string else p.repositories) %},
+        {{ r | to_json }}: {
+          "anonymousPolicy": ["read"],
+          "policies": [{{ base_policies(under_ci_no_delete(r) != '') }},
             {
               "users": [{{ p.user | to_json }}],
               "actions": {{ (["read"] if registry_zot_read_only | bool else ["read", "create", "update"]) | to_json }}
             }
           ]
-        }{% endfor %}
+        }{% endfor %}{% endfor %}
       }{% if registry_zot_admin_group %},
       "adminPolicy": {
         "groups": ["{{ registry_zot_admin_group }}"],
