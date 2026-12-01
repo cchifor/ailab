@@ -141,9 +141,11 @@ echo "$look" | grep -q '"policies":\["relay-image-signer"\]' || fail "minted tok
 ttl="$(echo "$look" | sed -n 's/.*"ttl":\([0-9]*\).*/\1/p')"
 [ -n "$ttl" ] && [ "$ttl" -le 1800 ] && [ "$ttl" -gt 1700 ] || fail "minted token TTL $ttl is not capped at 30m"
 as() { BAO_TOKEN="$T" "$@"; }
-denied() { # <description> <command...>
+denied() { # <description> <command...> -- must fail with OpenBao's 403 "permission denied", not any error
   d="$1"; shift
   if BAO_TOKEN="$T" "$@" >/tmp/denied.out 2>&1; then cat /tmp/denied.out >&2; fail "the signing token was allowed to $d"; fi
+  grep -q 'Code: 403' /tmp/denied.out && grep -q 'permission denied' /tmp/denied.out || {
+    cat /tmp/denied.out >&2; fail "$d failed, but not with a 403 permission denied (a typo or a missing path would pass otherwise)"; }
 }
 sig="$(as bao write -field=signature transit/sign/$ACTIVE/sha2-256 input=$DIGEST prehashed=true)" || fail "sign on the sha2-256 path"
 case "$sig" in vault:v1:*) ;; *) fail "unexpected signature form: $sig" ;; esac
@@ -160,7 +162,8 @@ denied "configure the key" bao write transit/keys/$ACTIVE/config deletion_allowe
 denied "trim the key" bao write transit/keys/$ACTIVE/trim min_available_version=1
 denied "create a key" bao write -f transit/keys/rogue type=ecdsa-p256
 denied "list keys" bao list transit/keys
-denied "read KV" bao kv get -mount=af estate/registry
+# A raw read: `bao kv get` answers a denied token with a preflight error, not the path's own 403.
+denied "read KV" bao read af/data/estate/registry
 denied "create a token" bao token create -policy=$POLICY
 denied "create an orphan token" bao write -f auth/token/create-orphan
 denied "mint from the role" bao write -f auth/token/create/$POLICY
