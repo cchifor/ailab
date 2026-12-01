@@ -1162,10 +1162,27 @@ for (const [name, options, reason] of [
           f.calls.filter((v) => v.path.endsWith("/decision")).length,
           0,
         );
+      if (options.completeDuringRead) {
+        // Refused before dispatch: no active-disable operation is on record, nothing is uncertain.
+        assert(
+          !f.runner.state.settingsOperations.some(
+            (o) => o.kind === "active-disable",
+          ),
+          "A refused active-disable left a settings operation on record",
+        );
+        assert(!f.runner.settingsUncertain, "A refused active-disable is marked uncertain");
+      }
     } finally {
       f.runner.stopped = true;
       await f.runner.cleanup();
     }
+    if (options.completeDuringRead)
+      assert(
+        !f.runner.state.evidence.some(
+          (e) => e.kind === "settings-reconciliation",
+        ),
+        "Cleanup reconciled a mutation that was never sent",
+      );
     if (options.postCasRead) {
       const decisions = f.calls.filter((v) => v.path.endsWith("/decision"));
       assert.equal(

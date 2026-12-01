@@ -914,6 +914,31 @@ class DrainRunner extends a.Runner {
       this.lastSettings = before;
       return { before, after: before, operation: null };
     }
+    if (kind === "active-disable") {
+      // The pre-dispatch recheck reads in-memory observations only, so it runs BEFORE the intent is persisted: a
+      // refusal here sends nothing, so it must record no settings operation, leave settingsUncertain unset and need
+      // no reconciliation read in cleanup. The durable history holds only mutations that may have left the controller.
+      const selected = this.state.activeAttempt;
+      const current = attempts(
+        [...this.events.values()],
+        this.rowBefore,
+        false,
+      ).find(
+        (r) =>
+          r.dispatch.requestId === selected?.dispatch.requestId &&
+          r.dispatch.attemptId === selected?.dispatch.attemptId,
+      );
+      need(
+        !this.promptResult &&
+          this.pending &&
+          !this.deciding &&
+          this.sample.openRequests > 0 &&
+          current?.fetch &&
+          !current.native &&
+          !current.terminal,
+        "Selected active generation completed before settings dispatch",
+      );
+    }
     const intentId = this.crypto.randomUUID();
     const operation = {
       intentId,
@@ -926,28 +951,6 @@ class DrainRunner extends a.Runner {
     this.state.settingsOperations.push(operation);
     this.save();
     try {
-      if (kind === "active-disable") {
-        const selected = this.state.activeAttempt;
-        const current = attempts(
-          [...this.events.values()],
-          this.rowBefore,
-          false,
-        ).find(
-          (r) =>
-            r.dispatch.requestId === selected?.dispatch.requestId &&
-            r.dispatch.attemptId === selected?.dispatch.attemptId,
-        );
-        need(
-          !this.promptResult &&
-            this.pending &&
-            !this.deciding &&
-            this.sample.openRequests > 0 &&
-            current?.fetch &&
-            !current.native &&
-            !current.terminal,
-          "Selected active generation completed before settings dispatch",
-        );
-      }
       const receipt = await this.call(
         "settings",
         "replace",
