@@ -1,0 +1,293 @@
+# Provisions the OpenBao side of Relay release image signing (operator design v2, owner-approved
+# 2026-12-01; docs/runbooks/relay-image-signing.md). Relay's environment tool refuses an image digest
+# unless it carries a cosign signature from a pinned public key; the operator signs each release's
+# three images from the workstation through this vault, so the private keys never leave it.
+# Four vault objects, owned declaratively the way workbricks-c1-provision-job.yaml owns its keys:
+#   * two transit keys, ecdsa-p256        relay-image-signing          (signs every release)
+#                                         relay-image-signing-standby  (never used: it exists so a
+#                                         compromise of the active key can be answered with a key
+#                                         every verifier ALREADY trusts; Relay pins both)
+#     each exportable=false, allow_plaintext_backup=false, deletion_allowed=false. Creating an
+#     existing key is a no-op, so the Job always creates, then READS BACK and refuses unless the key
+#     has exactly those settings (workbricks-c1-provision-job.yaml measured this on 2.6.4).
+#   * policy `relay-image-signer`         `update` on transit/sign/relay-image-signing/sha2-256 (the one
+#                                         path cosign's hashivault signer writes: sigstore
+#                                         pkg/signature/kms/hashivault, ES256), `read` on both keys
+#                                         (public keys only), and revoke-self so the signer revokes its
+#                                         own token when it finishes. Nothing on the standby key but
+#                                         read; no verify, export, backup, rotate, config, trim or
+#                                         delete; no KV; no token creation.
+#   * token role `relay-image-signer`     the ONLY way a signing token is minted: by the operator, with
+#                                         the breakglass token, for one signing run (the runbook).
+#                                         An orphan service token carrying exactly policy
+#                                         relay-image-signer (no `default`), not renewable, explicit
+#                                         max TTL 30 minutes. The signer asks for less and revokes it.
+#
+# The `transit/` MOUNT is workbricks-c1-provision-job.yaml's (it enables the engine if absent). This
+# Job refuses to run without it, or with another engine type there, rather than become a second
+# owner; on a fresh vault it fails until that Job has run, then succeeds on a retry.
+#
+# IT CREATES NO KV DOCUMENT AND NO TOKEN. Signing tokens are minted per run by the operator.
+#
+# AUTH: the openbao-breakglass-token Secret, as for the sibling provision Jobs -- the scoped
+# provisioner token cannot write keys, policies or token roles. `optional: false`.
+#
+# THE OWNERSHIP CONTRACT:
+#   * GIT OWNS THE POLICY AND THE TOKEN ROLE WHOLE. `bao policy write` replaces the policy; the role
+#     write spells out every field that decides what a minted token carries, empty ones included. A
+#     grant changed by hand is reverted on the next run, and a policy that matches neither reviewed
+#     form is REFUSED before anything is written.
+#   * THE KEYS ARE CREATED, NEVER CHANGED. Their key material exists only in the vault (and its raft
+#     snapshots). A rotation (`bao write -f transit/keys/<key>/rotate`) is an operator act and follows
+#     the runbook's rotation order: Relay must pin the new public key BEFORE anything is signed with it.
+#   * A WIPE REPLACES THE KEYS: openbao-recovery.md, the TRANSIT row, has the order.
+#   * REMOVING THIS FILE FROM GIT DOES NOT UNDO ITS WRITES, and does not revoke a minted token.
+#     Rollback addresses the OpenBao objects explicitly; the keys cannot be deleted at all until
+#     deletion_allowed is set on them.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-relay-image-signing-provision-script
+  namespace: openbao
+  labels:
+    app.kubernetes.io/name: openbao-relay-image-signing-provision
+    app.kubernetes.io/component: bootstrap
+    app.kubernetes.io/part-of: relay-image-signing
+data:
+  provision.sh: |
+    #!/bin/sh
+    # Idempotent and fail-closed: `set -eu`, no blanket `|| true`. Nothing here is credential
+    # material: the policy is printed before it is replaced (the audit trail), and the transit
+    # read-back prints PUBLIC key metadata only.
+    set -eu
+
+    TRANSIT=transit
+    ACTIVE=relay-image-signing
+    STANDBY=relay-image-signing-standby
+    POLICY=relay-image-signer
+
+    bao token lookup >/dev/null || {
+      echo "openbao unreachable/sealed or the breakglass token was rejected; aborting" >&2
+      exit 1
+    }
+
+    # ---- 1. The transit mount: present AND of type transit, before anything is written ----------
+    # workbricks-c1-provision-job.yaml owns it. Presence from the mount LIST, then the TYPE from the
+    # mount itself, so a kv (or any other) engine at transit/ is refused rather than written into.
+    MOUNTS="$(bao secrets list -format=json)" || {
+      echo "cannot list secrets engines; aborting rather than writing blind" >&2
+      exit 1
+    }
+    echo "$MOUNTS" | grep -q "\"${TRANSIT}/\"" || {
+      echo "the ${TRANSIT}/ engine is absent (workbricks-c1-provision-job.yaml enables it); aborting before any write" >&2
+      exit 1
+    }
+    mount_json="$(bao read -format=json "sys/mounts/${TRANSIT}")" || {
+      echo "${TRANSIT}/ is listed but its mount could not be read; aborting" >&2
+      exit 1
+    }
+    echo "$mount_json" | grep -q '"type": "transit"' || {
+      echo "REFUSING: ${TRANSIT}/ is mounted, but not as a transit engine; aborting before any write" >&2
+      exit 1
+    }
+    echo "transit engine at ${TRANSIT}/ present"
+
+    # ---- 2. Drift guard on the policy, BEFORE anything is written --------------------------------
+    # Whole-document comparison after stripping full-line comments and every whitespace character.
+    # Absence is established from the policy LIST; once the policy is known to exist its read must
+    # succeed or the Job stops.
+    #
+    # THE MAINTENANCE RULE (relay-budget-provision-job.yaml has the reasoning): on ANY policy change
+    # here, edit the heredoc, set POLICY_DESIRED to the new normalised form, and set POLICY_BASELINE
+    # to the OUTGOING POLICY_DESIRED. There is no pre-ownership form: nothing created it before this Job.
+    normalise() {
+      sed -e 's/^[[:space:]]*#.*$//' | tr -d '[:space:]'
+    }
+    POLICY_BASELINE='path"transit/sign/relay-image-signing/sha2-256"{capabilities=["update"]}path"transit/keys/relay-image-signing"{capabilities=["read"]}path"transit/keys/relay-image-signing-standby"{capabilities=["read"]}path"auth/token/revoke-self"{capabilities=["update"]}'
+    POLICY_DESIRED="$POLICY_BASELINE"
+    POLICY_LIST="$(bao policy list -format=json)" || {
+      echo "cannot list policies; aborting rather than writing blind" >&2
+      exit 1
+    }
+    if echo "$POLICY_LIST" | grep -q "\"${POLICY}\""; then
+      prev="$(bao policy read "$POLICY")" || {
+        echo "policy $POLICY exists but could not be read; aborting rather than writing blind" >&2
+        exit 1
+      }
+      echo "--- existing policy $POLICY (replaced below; kept here as the audit trail) ---"
+      echo "$prev"
+      echo "--- end existing policy ---"
+      prev_norm="$(printf '%s\n' "$prev" | normalise)"
+      if [ "$prev_norm" != "$POLICY_BASELINE" ] && [ "$prev_norm" != "$POLICY_DESIRED" ]; then
+        echo "REFUSING: policy $POLICY does not match the reviewed baseline or the desired" >&2
+        echo "document. Something changed it outside git. Reconcile relay-image-signing-provision-job.yaml" >&2
+        echo "with the policy printed above before letting this Job run again." >&2
+        exit 1
+      fi
+      echo "policy $POLICY matches a reviewed form; safe to replace"
+    else
+      echo "policy $POLICY absent (fresh vault, or first run); creating it"
+    fi
+
+    # ---- 3. The keys: created if absent, then verified, never changed ---------------------------
+    key_has() {
+      echo "$1" | grep -q "\"$2\": $3"
+    }
+    for key in "$ACTIVE" "$STANDBY"; do
+      bao write -f "${TRANSIT}/keys/${key}" type=ecdsa-p256 exportable=false allow_plaintext_backup=false >/dev/null
+      kj="$(bao read -format=json "${TRANSIT}/keys/${key}")" || {
+        echo "transit key $key could not be read back; aborting" >&2
+        exit 1
+      }
+      if key_has "$kj" type '"ecdsa-p256"' && key_has "$kj" exportable false &&
+        key_has "$kj" allow_plaintext_backup false && key_has "$kj" deletion_allowed false; then
+        echo "transit key $key: ecdsa-p256, not exportable, no plaintext backup, deletion not allowed"
+      else
+        echo "REFUSING: transit key $key exists with settings other than ecdsa-p256 /" >&2
+        echo "exportable=false / allow_plaintext_backup=false / deletion_allowed=false. A key's type" >&2
+        echo "cannot change and an exported key cannot be un-exported: an operator must decide." >&2
+        exit 1
+      fi
+    done
+
+    # ---- 4. The policy ---------------------------------------------------------------------------
+    # cosign's hashivault signer writes transit/sign/<key>/sha2-256 (prehashed ES256) and reads
+    # transit/keys/<key> for the public key; nothing else. The standby key is readable so the signer
+    # can check that both pinned public keys are the vault's, but it cannot sign with it: answering a
+    # compromise with the standby is a reviewed change to this policy. revoke-self lets the signer end
+    # its token when it is done (the token carries no `default` policy, which is where that grant
+    # usually comes from).
+    bao policy write "$POLICY" - <<'EOF'
+    path "transit/sign/relay-image-signing/sha2-256" { capabilities = ["update"] }
+    path "transit/keys/relay-image-signing" { capabilities = ["read"] }
+    path "transit/keys/relay-image-signing-standby" { capabilities = ["read"] }
+    path "auth/token/revoke-self" { capabilities = ["update"] }
+    EOF
+    [ "$(bao policy read "$POLICY" | normalise)" = "$POLICY_DESIRED" ] || {
+      echo "policy $POLICY is not the desired document after writing; aborting" >&2
+      exit 1
+    }
+    echo "policy $POLICY written and verified"
+
+    # ---- 5. The token role, WRITTEN and OWNED WHOLE ----------------------------------------------
+    # Every field that decides what a minted token carries or how long it lives is written, empty ones
+    # included, so a hand-widened role (another policy, a glob, a period, renewability, the default
+    # policy) is put back on the next run. Orphan: the token must not die with, or be revocable only
+    # through, the breakglass token that minted it. Not renewable, no period, explicit max TTL 30m: one
+    # signing run (three digests) takes a minute or two, and the signer revokes its token at the end.
+    trole="auth/token/roles/$POLICY"
+    bao write "$trole" \
+      allowed_policies="$POLICY" \
+      disallowed_policies="" \
+      allowed_policies_glob="" \
+      disallowed_policies_glob="" \
+      allowed_entity_aliases="" \
+      orphan=true \
+      renewable=false \
+      path_suffix="" \
+      token_bound_cidrs="" \
+      token_explicit_max_ttl=30m \
+      token_no_default_policy=true \
+      token_num_uses=0 \
+      token_period=0 \
+      token_type=service
+    # Read back as one whitespace-free JSON document. OpenBao omits token_num_uses and
+    # token_bound_cidrs while they are zero/empty, so those two are checked for ABSENCE of a value;
+    # the legacy `period` and `explicit_max_ttl` fields must stay zero too.
+    ROLE_JSON="$(bao read -format=json "$trole" | tr -d '[:space:]')" || {
+      echo "cannot read back $trole; aborting" >&2
+      exit 1
+    }
+    for want in '"allowed_policies":\["relay-image-signer"\]' '"allowed_policies_glob":\[\]' \
+                '"disallowed_policies":\[\]' '"disallowed_policies_glob":\[\]' '"allowed_entity_aliases":\[\]' \
+                '"orphan":true' '"renewable":false' '"token_no_default_policy":true' \
+                '"token_explicit_max_ttl":1800[,}]' '"token_period":0[,}]' '"period":0[,}]' \
+                '"explicit_max_ttl":0[,}]' '"token_type":"service"' '"path_suffix":""'; do
+      echo "$ROLE_JSON" | grep -q "$want" || {
+        echo "$trole does not read back $want after writing; aborting" >&2
+        exit 1
+      }
+    done
+    for unwanted in '"token_num_uses":[1-9]' '"token_bound_cidrs":\["'; do
+      if echo "$ROLE_JSON" | grep -q "$unwanted"; then
+        echo "$trole still carries $unwanted after writing; aborting" >&2
+        exit 1
+      fi
+    done
+    echo "$trole written: orphan, non-renewable, policy $POLICY only, explicit max TTL 30m"
+
+    # ---- 6. No KV document, no token -------------------------------------------------------------
+    echo "no KV document and no token written: signing tokens are minted per run by the operator"
+---
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: openbao-relay-image-signing-provision
+  namespace: openbao
+  annotations:
+    # WEDGE GUARD -- same rationale as the other provision Jobs (2026-07-28 immutable-Job outage).
+    kustomize.toolkit.fluxcd.io/force: "enabled"
+  labels:
+    app.kubernetes.io/name: openbao-relay-image-signing-provision
+    app.kubernetes.io/component: bootstrap
+    app.kubernetes.io/part-of: relay-image-signing
+spec:
+  backoffLimit: 6
+  # Reaped after a day, which is also how this re-runs: Flux re-applies the reaped Job, so a policy
+  # change in git converges within a day without anyone running `bao` by hand.
+  ttlSecondsAfterFinished: 86400
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: openbao-relay-image-signing-provision
+        app.kubernetes.io/component: bootstrap
+        app.kubernetes.io/part-of: relay-image-signing
+    spec:
+      restartPolicy: OnFailure
+      enableServiceLinks: false
+      automountServiceAccountToken: false # talks only to the OpenBao API, never to kube-apiserver
+      securityContext:
+        # uid 100 / gid 1000 is the `openbao` user baked into the image, NUMERIC because a NAMED
+        # image user cannot satisfy runAsNonRoot.
+        runAsNonRoot: true
+        runAsUser: 100
+        runAsGroup: 1000
+        seccompProfile: { type: RuntimeDefault }
+      containers:
+        - name: provision
+          # Official OpenBao image (bao CLI + busybox sh), the same pin as the sibling provision
+          # Jobs: the server's MINOR (renovate.json holds the CLI to 2.6.x).
+          image: quay.io/openbao/openbao:2.6.6
+          command: ["/bin/sh", "/scripts/provision.sh"]
+          env:
+            # The headless per-pod name, not the `openbao` Service: a pod that is up but sealed
+            # fails with a real error rather than a DNS miss.
+            - { name: BAO_ADDR, value: "https://openbao-0.openbao-internal.openbao.svc.cluster.local:8200" }
+            - { name: BAO_CACERT, value: "/tls/ca.crt" }
+            - name: BAO_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: openbao-breakglass-token
+                  key: root_token # the live Secret carries no `token` key
+                  optional: false
+          volumeMounts:
+            - { name: tls, mountPath: /tls, readOnly: true }
+            - { name: script, mountPath: /scripts, readOnly: true }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 250m, memory: 128Mi }
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities: { drop: ["ALL"] }
+            readOnlyRootFilesystem: true
+            seccompProfile: { type: RuntimeDefault }
+      volumes:
+        - name: tls
+          secret:
+            secretName: openbao-tls
+            items:
+              - { key: ca.crt, path: ca.crt }
+        - name: script
+          configMap:
+            name: openbao-relay-image-signing-provision-script
+            defaultMode: 0555

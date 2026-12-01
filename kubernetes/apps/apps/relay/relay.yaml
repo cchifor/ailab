@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.14.1-release-152924
-        chifor.me/source-commit: 5f90d03a6ed291e6c62dfde75938ba07c20d8902
+        chifor.me/release: relay-0.15.0-release-159775
+        chifor.me/source-commit: 35cc2ef58f0d810bdcb9d4db1b1904f13a748afd
         backup.velero.io/backup-volumes: data,dumps
     spec:
       automountServiceAccountToken: false
@@ -134,9 +134,35 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
-      # Same-schema 93 rollback target: v0.13.2, sha256:ce79dec456861f3d70cf9c27be42b6fffd31ddcaf762b83974f42299d99e3b83
-      # (a re-pin: v0.14.x adds no migration). Procedure: docs/runbooks/relay-expired-binding-renewal-20261126.md#rollback-within-schema-93.
-      # FORWARD-ONLY: schema 93 (093 by v0.13.0: native recovery versions 1/2 and explicit acknowledgement
+      # Rollback from v0.15.0 (schema 94). 094_person_principals is additive: nullable columns
+      # (agent_sessions.user_id, agent_messages.intent), widened checks, indexes and identity triggers; no row rewritten.
+      # Locks (read from 094 at 35cc2ef5 and the live tables on 2026-11-30): its only index is a partial unique index on
+      # agent_principals (3 rows); agent_messages gets a nullable column (catalog only) and a CHECK validated by one
+      # scan under ACCESS EXCLUSIVE (2,529 rows, 5.4 MB). SET LOCAL lock_timeout='10s' bounds the lock WAIT; on 55P03
+      # the migrate init fails and the kubelet retries it (see the PGOPTIONS note below), no CONCURRENTLY needed.
+      # - IMAGE-ONLY, 094 stays applied: re-pin v0.14.6 sha256:7ef1e0ae59f0544f939e80a0860691ac2fb2617360db3f18349faa0b230b6aec
+      #   (the release rehearsed v0.14.6 on schema 94 with person rows: it starts; agent sends, reads, broadcasts and
+      #   bus page reads work). Degraded: a person counts as a bus member and is listed among the agents, agents'
+      #   replies to a person get 404 recipient_unavailable, and that person's unhandled replies show as message
+      #   problems. Quiet them per tenant (the v0.15.0 release receipt's two statements, measured on v0.14.6: the first
+      #   clears the problem rows, the second the Bus tile), as the tenant's database role:
+      #     UPDATE agent_principals SET revoked=true WHERE role='person';
+      #     UPDATE agent_message_recipients r SET read_at=coalesce(r.read_at,now()) FROM agent_principals p
+      #       WHERE p.tenant_id=r.tenant_id AND p.id=r.principal_id AND p.role='person';
+      #   While the database is at 94, recovery and fence tooling must be v0.15.0 or later (v0.14.x expects exactly
+      #   1..93 and refuses it).
+      # - FULL return to schema 93: restore the v0.15.0 rollout's pre-094 backup-database generation
+      #   20261130T174558Z-464ea42a-44b0-4e52-bebc-e0f11186dc9d (COMPLETE 2026-11-30T17:45:58.948Z, written by the
+      #   rolled pod's backup-database init before migrate). Check it is schema 93 before using it:
+      #   `pg_restore --data-only --table=schema_migrations -f - /dumps/<generation>/relay.dump` lists versions up
+      #   to 93 and no 94. IT EXPIRES: backup.yaml's publisher keeps the 7 newest COMPLETE generations. The CronJob
+      #   adds one daily at 00:15Z, and every pod start adds another (the backup-database init), so this one is
+      #   pruned at about 2026-12-07 00:15Z AT THE LATEST, earlier after any restart or fence. Check that it is
+      #   still in /dumps first. Once it is gone, a full return to 93 has no restore point; only the image-only
+      #   re-pin above remains. Then
+      #   recovery:fence with a FRESH generation, then a reviewed PR re-pins v0.14.6; the H11 cost below applies and
+      #   writes after the backup are lost.
+      # FORWARD-ONLY: schema 94 (094 by v0.15.0: person principals; 093 by v0.13.0: native recovery versions 1/2 and explicit acknowledgement
       # of unknown tool effects on a resume). Older images may start on unsupported newer schemas, and
       # recovery:fence/initialize demand exactly 1..CURRENT_SCHEMA_VERSION, so a bare re-pin is never a
       # rollback across schemas. Rollback to v0.12.1 (177c1af2...) = restore v0.13.0's EARLIEST generation
@@ -151,10 +177,11 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.14.1, source 5f90d03a6ed291e6c62dfde75938ba07c20d8902.
-      # release v0.14.1 / run 152924; schema 93 unchanged; console design alignment (opt-in), holder Pi controls,
-      # acknowledgement metrics (#725). Owner decision 2026-11-27: roll now; phase A re-pins to this hub.
-      - image: registry.chifor.me/relay/control-plane@sha256:eb6a99bf99c0ed2e1a3db3ebe42e93aebf3e0ae3cabe3498ed2a19094e3227da
+      # Relay v0.15.0, source 35cc2ef58f0d810bdcb9d4db1b1904f13a748afd.
+      # release v0.15.0 / run 159775; SCHEMA 93 -> 94 (094_person_principals); bus message text and search with
+      # recorded per-view grants, writing on a bus as the owner (person principals), Dismiss for Needs you and the
+      # Assistant bar, Status session cards, a flat Fleet list, one toolbar and filter (#766).
+      - image: registry.chifor.me/relay/control-plane@sha256:2ebff42d72f3d748d9d97b3b82981e01fd6562c5d9dcd33d43160447bbe02687
         workingDir: /app
         envFrom:
         - secretRef:
@@ -206,10 +233,11 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.14.1, source 5f90d03a6ed291e6c62dfde75938ba07c20d8902.
-      # release v0.14.1 / run 152924; schema 93 unchanged; console design alignment (opt-in), holder Pi controls,
-      # acknowledgement metrics (#725). Owner decision 2026-11-27: roll now; phase A re-pins to this hub.
-      - image: registry.chifor.me/relay/control-plane@sha256:eb6a99bf99c0ed2e1a3db3ebe42e93aebf3e0ae3cabe3498ed2a19094e3227da
+      # Relay v0.15.0, source 35cc2ef58f0d810bdcb9d4db1b1904f13a748afd.
+      # release v0.15.0 / run 159775; SCHEMA 93 -> 94 (094_person_principals); bus message text and search with
+      # recorded per-view grants, writing on a bus as the owner (person principals), Dismiss for Needs you and the
+      # Assistant bar, Status session cards, a flat Fleet list, one toolbar and filter (#766).
+      - image: registry.chifor.me/relay/control-plane@sha256:2ebff42d72f3d748d9d97b3b82981e01fd6562c5d9dcd33d43160447bbe02687
         workingDir: /app
         envFrom:
         - secretRef:

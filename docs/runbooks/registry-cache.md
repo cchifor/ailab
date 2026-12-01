@@ -18,7 +18,9 @@ reload allowlist, see "Reload or restart" below).
 ### Applying a config change (pin the live binary)
 
 **Since 2026-11-21 (the zot move to ai-node3) nothing here needs `-e`.** `ansible/group_vars/registry.yml` holds
-the live state: the strive retention hold (100000 / 87600h) and `registry_zot_retention_dry_run: true`. The
+the live state: the strive retention hold (100000 / 87600h). The v2.1.23 retention dry run ended on 2026-11-29, by
+owner decision: the dry-run decisions were reviewed (6,254 would-delete items, none of the 4,842 digests in use by a pod,
+workload or ailab pin), so `registry_zot_retention_dry_run` is back to the role default `false`. The
 v2.1.18 binary pin is gone (#1927): CT 5005 runs v2.1.23, the role default. The role also refuses any binary
 change unless `-e registry_zot_allow_binary_change=true` (a binary change is a full-parse restart), and `get_url`
 verifies the release sha256 from `registry_zot_sha256`. `-e registry_zot_read_only=true` is the registry-side writer
@@ -156,6 +158,15 @@ has happened) runs `files/zot-htpasswd-proof.py prove`:
   identical content at every instant) so that zot reloads it, and proves that reload (`reloaded-forced`). This is
   what re-proves an earlier run's unproven write, including a removal, which no login can test.
 
+**journald's rate limit can hide the proof's evidence** (issue #2101). zot logs every request and every retention or
+GC action at info. After the 2026-11-29 10:26Z retention apply it logged ~20k lines/min, and journald's default limit
+(10000 per 30 s per service) suppressed ~130k zot messages in 2.5 min, the proof's `loaded htpasswd file` lines among
+them. Both applies in that window failed as "unproven" although zot had reloaded: the next apply, at 21:34Z, proved
+the same process's watcher reload at once. The role now raises the CT's limit
+(`/etc/systemd/journald.conf.d/zot-rate-limit.conf`, `registry_zot_journald_rate_limit_*`; a journald restart, never a
+zot restart), and an unproven result reports `journaldSuppressed` with a count. When it does, re-run after the burst.
+Check with `journalctl -t systemd-journald | grep 'Suppressed .* zot.service'`.
+
 Then ci, pull and each scoped user with a key log in on `/v2/` (5 s request timeout, 5 retries 2 s apart: at most
 42 s per user). A reload line shows zot read the file after its last write, not which bytes it read, so these logins
 are the ground truth for added and rotated users. Anything unproven FAILS the play and restarts nothing;
@@ -289,6 +300,11 @@ prefix (`read`/`create`/`update`, no `delete`), listed in `registry_zot_scoped_p
 | `workbricks-ci` | `workbricks/**` | `cchifor/workbricks` image-publish CI (Actions secrets `REGISTRY_USERNAME`/`REGISTRY_PASSWORD`; Workbricks OR-12). The cell pulls anonymously, like every other image; the registry is LAN-only. |
 | `strive-ci-push` | `strive/ci-build/**` | `cchifor/platform` e2e build-once (platform#2823): stack-smoke pushes `strive/ci-build/<image>:ci-<40-hex commit>` and the journey shards pull by digest. A `ci-` tag is kept while it is among the 10 most recently pushed in its repository OR was pushed within 24h (`registry_zot_strive_ci_build_keep_recent` / `_keep_within`); its retention policy precedes `strive/**`. NOT `strive/ci/**`: those 12 existing platform repos keep their `strive/**` rules. Entry carries `password_optional: true` until its SOPS key exists. |
 | `specpulse-ci` | `specpulse/**` | `cchifor/specpulse` `.gitea/workflows/publish.yml` (Actions secrets `REGISTRY_USERNAME`/`REGISTRY_PASSWORD`): pushes `specpulse/specpulse` from main; `kubernetes/apps/apps/specpulse` pins the digest. Added with its SOPS key in the same change (no `password_optional`). |
+| `relay-signer` | `relay/worker-runtime`, `relay/infrastructure-agent`, `relay/egress-proxy` (exact; a LIST) | NOT CI: the operator's Relay release image signer on the workstation (`docs/runbooks/relay-image-signing.md`). It pushes cosign `sha256-<digest>.sig` tags next to the three signed images and nothing else (not the hub image, no other Relay repository). The password stays in SOPS and reaches the signer container on stdin; it is never set as an Actions secret. On a suspected leak, rotate it: a new value for `registry_scoped_push_passwords.relay-signer` through `sops edit` (never typed into a terminal), then `just registry` (a reload, no zot restart). |
+
+`repositories` is one pattern or a list of patterns; each pattern becomes its own `accessControl` entry.
+
+**`ci` cannot delete under `relay/**`** (`registry_zot_ci_no_delete_repositories`, 2026-12-01). The shared `ci` user keeps `read`/`create`/`update` there, so Relay CI publishes as before (its publishers never delete), but stolen `ci` credentials cannot delete a release image or its signature. They can still overwrite a tag, which makes verification fail closed; they cannot forge a signature. Scoped entries below a listed prefix carry the same reduced `ci` grant, so a longer pattern cannot hand delete back. The admin group keeps delete. Retention keeps every `relay/**` tag (the `**` catch-all policy), signatures included.
 
 A logged-in scoped user has **no** rights outside its prefix, not even read: zot's `anonymousPolicy`
 applies only to unauthenticated requests. Use the credential for the push only (platform#2823 writes

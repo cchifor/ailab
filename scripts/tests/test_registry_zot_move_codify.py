@@ -4,8 +4,9 @@
 Subject: ansible/group_vars/registry.yml, ansible/roles/registry_zot/{defaults/main.yml,tasks/main.yml,
 templates/config.json.j2}.
 
-  1. the registry group's values ARE the live state: the strive retention hold (100000 / 87600h), retention
-     dryRun true, and the running binary pinned to v2.1.18 WITHOUT a renovate annotation;
+  1. the registry group's values ARE the live state: the strive retention hold (100000 / 87600h), and no binary
+     pin (the role default v2.1.23 is the installed binary). The retention dry run ended on 2026-11-29 by owner
+     decision, so the group no longer overrides registry_zot_retention_dry_run and the render prunes;
   2. the binary-change guard: an unpinned version fails, matching bytes pass, an upgrade or a downgrade fails
      without registry_zot_allow_binary_change and passes with it, a first install passes; get_url verifies the
      checksum from the same map. (The guard's input comes from `stat`, which also runs in --check mode.)
@@ -74,11 +75,12 @@ def _actions(cfg):
 
 
 class LiveStateCodified(unittest.TestCase):
-    def test_group_values_are_the_live_hold_dryrun_and_binary(self):
+    def test_group_values_are_the_live_hold_and_binary(self):
         g = yaml.safe_load(GROUP_VARS.read_text())
         self.assertEqual(g["registry_zot_strive_keep_recent"], 100000)
         self.assertEqual(g["registry_zot_strive_keep_within"], "87600h")
-        self.assertIs(g["registry_zot_retention_dry_run"], True)
+        # The v2.1.23 dry run ended on 2026-11-29 (owner decision): the role default (false) applies again.
+        self.assertNotIn("registry_zot_retention_dry_run", g)
         self.assertNotIn("registry_zot_version", g, "the v2.1.18 pin is removed after the cutover")
 
     def test_the_pin_is_invisible_to_renovate(self):
@@ -89,9 +91,9 @@ class LiveStateCodified(unittest.TestCase):
         d = yaml.safe_load((ROLE / "defaults" / "main.yml").read_text())
         self.assertEqual(d["registry_zot_version"], "v2.1.23")
 
-    def test_rendered_retention_holds_and_is_dry_run(self):
+    def test_rendered_retention_holds_and_prunes(self):
         ret = _render()["storage"]["retention"]
-        self.assertIs(ret["dryRun"], True)
+        self.assertIs(ret["dryRun"], False)  # the strive/** hold below still keeps every strive tag
         strive = next(p for p in ret["policies"] if p["repositories"] == ["strive/**"])
         sha = next(k for k in strive["keepTags"] if k["patterns"] == ["^sha-.*"])
         self.assertEqual((sha["mostRecentlyPushedCount"], sha["pushedWithin"]), (100000, "87600h"))

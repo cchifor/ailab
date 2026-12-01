@@ -1,0 +1,53 @@
+"""Push one minimal OCI image (an empty layer and a config) to a plain-HTTP test registry under the three signed
+Relay repository names, and print its manifest digest. Used only by test-relay-image-sign-e2e.sh, inside the signer
+container on the test network, so the test needs no docker push and no image from outside the pinned set."""
+import hashlib
+import io
+import json
+import sys
+import tarfile
+import urllib.request
+
+registry = sys.argv[1]
+
+
+def call(method, url, data=b"", headers=None):
+    req = urllib.request.Request(url, data=data if method in ("POST", "PUT") else None, method=method, headers=headers or {})
+    with urllib.request.urlopen(req, timeout=60) as r:
+        return r
+
+
+def blob(repo, data):
+    digest = "sha256:" + hashlib.sha256(data).hexdigest()
+    r = call("POST", f"http://{registry}/v2/{repo}/blobs/uploads/")
+    loc = r.headers["Location"]
+    loc = loc if loc.startswith("http") else f"http://{registry}{loc}"
+    sep = "&" if "?" in loc else "?"
+    call("PUT", f"{loc}{sep}digest={digest}", data, {"Content-Type": "application/octet-stream"})
+    return {"mediaType": "", "digest": digest, "size": len(data)}
+
+
+buf = io.BytesIO()
+with tarfile.open(fileobj=buf, mode="w") as tar:
+    info = tarfile.TarInfo("relay-image-sign-test")
+    payload = b"relay image signing end-to-end fixture\n"
+    info.size = len(payload)
+    tar.addfile(info, io.BytesIO(payload))
+layer = buf.getvalue()
+config = json.dumps({"architecture": "amd64", "os": "linux",
+                     "rootfs": {"type": "layers", "diff_ids": ["sha256:" + hashlib.sha256(layer).hexdigest()]}},
+                    separators=(",", ":")).encode()
+digests = set()
+for name in ("worker-runtime", "infrastructure-agent", "egress-proxy"):
+    repo = f"relay/{name}"
+    c = blob(repo, config)
+    c["mediaType"] = "application/vnd.oci.image.config.v1+json"
+    l = blob(repo, layer)
+    l["mediaType"] = "application/vnd.oci.image.layer.v1.tar"
+    manifest = json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json",
+                           "config": c, "layers": [l]}, separators=(",", ":")).encode()
+    call("PUT", f"http://{registry}/v2/{repo}/manifests/t", manifest,
+         {"Content-Type": "application/vnd.oci.image.manifest.v1+json"})
+    digests.add("sha256:" + hashlib.sha256(manifest).hexdigest())
+assert len(digests) == 1, digests
+print(digests.pop())

@@ -291,28 +291,139 @@ class RegistryZotScopedPushAccessTest(unittest.TestCase):
 
     def setUp(self):
         self.defaults = _load_defaults()
-        self.repos = json.loads(_render_config())["http"]["accessControl"]["repositories"]
+        self.access = json.loads(_render_config())["http"]["accessControl"]
+        self.repos = self.access["repositories"]
 
     def test_every_scoped_entry_repeats_the_base_grants(self):
         base = self.repos["**"]
         scoped = self.defaults["registry_zot_scoped_push_users"]
         self.assertTrue(scoped, "expected at least the trueswarm-ci entry")
+        ci = self.defaults["registry_zot_ci_user"]
         for p in scoped:
-            entry = self.repos[p["repositories"]]
-            self.assertEqual(entry["anonymousPolicy"], base["anonymousPolicy"])
-            for grant in base["policies"]:
-                self.assertIn(grant, entry["policies"], f"{p['repositories']} drops {grant}")
+            for pattern in _scoped_patterns(p):
+                entry = self.repos[pattern]
+                self.assertEqual(entry["anonymousPolicy"], base["anonymousPolicy"])
+                for grant in base["policies"]:
+                    if grant.get("users") == [ci] and _under_ci_no_delete(self.defaults, pattern):
+                        # The ci grant minus delete (RegistryZotCiNoDeleteTest); every other base grant verbatim.
+                        grant = {**grant, "actions": [a for a in grant["actions"] if a != "delete"]}
+                    self.assertIn(grant, entry["policies"], f"{pattern} drops {grant}")
 
     def test_scoped_user_can_push_only_its_prefix_and_never_delete(self):
         for p in self.defaults["registry_zot_scoped_push_users"]:
-            mine = [g for g in self.repos[p["repositories"]]["policies"] if g.get("users") == [p["user"]]]
-            self.assertEqual(mine, [{"users": [p["user"]], "actions": ["read", "create", "update"]}])
+            patterns = _scoped_patterns(p)
+            for pattern in patterns:
+                mine = [g for g in self.repos[pattern]["policies"] if g.get("users") == [p["user"]]]
+                self.assertEqual(mine, [{"users": [p["user"]], "actions": ["read", "create", "update"]}])
             for pattern, entry in self.repos.items():
-                if pattern != p["repositories"]:
+                if pattern not in patterns:
                     self.assertFalse(
                         any(p["user"] in g.get("users", []) for g in entry["policies"]),
                         f"{p['user']} leaks into {pattern}",
                     )
+
+    def test_access_control_has_no_duplicate_patterns(self):
+        # Two entries with the same pattern would render a JSON object with a repeated key, and zot
+        # (like json.loads) keeps only the LAST one: a scoped user or a no-delete rule would vanish.
+        def no_dupes(pairs):
+            keys = [k for k, _ in pairs]
+            self.assertEqual(len(keys), len(set(keys)), f"repeated keys: {keys}")
+            return dict(pairs)
+
+        json.loads(_render_config(), object_pairs_hook=no_dupes)
+
+    def test_relay_signer_reaches_exactly_the_three_signed_repositories(self):
+        # docs/runbooks/relay-image-signing.md: the signer pushes `.sig` tags next to the three images
+        # and nothing else -- not the hub image, not a future Relay repository, not other projects.
+        users = {p["user"]: p for p in self.defaults["registry_zot_scoped_push_users"]}
+        self.assertEqual(
+            users["relay-signer"]["repositories"],
+            ["relay/worker-runtime", "relay/infrastructure-agent", "relay/egress-proxy"],
+        )
+        self.assertNotIn("password_optional", users["relay-signer"])
+        for repo in ("relay/worker-runtime", "relay/infrastructure-agent", "relay/egress-proxy"):
+            self.assertEqual(_effective_actions(self.access, repo, "relay-signer"), {"read", "create", "update"}, repo)
+        for repo in ("relay/relay", "relay/router", "relay/worker-runtime-next", "relay/worker-runtime/sub",
+                     "strive/ci/x", "specpulse/specpulse", "library/alpine"):
+            self.assertEqual(_effective_actions(self.access, repo, "relay-signer"), set(), repo)
+
+
+def _scoped_patterns(p: dict) -> list:
+    """A scoped user's `repositories`: one pattern (a string) or a list of them."""
+    r = p["repositories"]
+    return [r] if isinstance(r, str) else list(r)
+
+
+def _under_ci_no_delete(defaults: dict, pattern: str) -> bool:
+    for nd in defaults["registry_zot_ci_no_delete_repositories"]:
+        if pattern == nd or (nd.endswith("/**") and pattern.startswith(nd[:-2])):
+            return True
+    return False
+
+
+class RegistryZotCiNoDeleteTest(unittest.TestCase):
+    """registry_zot_ci_no_delete_repositories: the shared ci user keeps read/create/update but cannot
+    delete under relay/** (docs/runbooks/relay-image-signing.md), so stolen ci credentials cannot delete a
+    signature or a signed image. Elsewhere ci keeps delete; humans in the admin group keep it everywhere."""
+
+    def setUp(self):
+        self.defaults = _load_defaults()
+        self.access = json.loads(_render_config())["http"]["accessControl"]
+
+    def test_the_rule_covers_relay(self):
+        self.assertEqual(self.defaults["registry_zot_ci_no_delete_repositories"], ["relay/**"])
+
+    def test_ci_cannot_delete_anywhere_under_relay(self):
+        for repo in ("relay/relay", "relay/router", "relay/worker-runtime", "relay/infrastructure-agent",
+                     "relay/egress-proxy", "relay/a/b"):
+            self.assertEqual(_effective_actions(self.access, repo, "ci"), {"read", "create", "update"}, repo)
+
+    def test_ci_keeps_delete_outside_relay(self):
+        for repo in ("strive/ci/x", "specpulse/specpulse", "trueswarm/app", "relayx/app", "agentforge/cp"):
+            self.assertIn("delete", _effective_actions(self.access, repo, "ci"), repo)
+
+    def test_admins_and_readers_are_unchanged_under_relay(self):
+        admin_group = self.defaults["registry_zot_admin_group"]
+        for repo in ("relay/relay", "relay/worker-runtime"):
+            self.assertEqual(_effective_actions(self.access, repo, groups=[admin_group]),
+                             {"read", "create", "update", "delete"}, repo)
+            self.assertEqual(_effective_actions(self.access, repo, "pull"), {"read"}, repo)
+            self.assertEqual(_effective_actions(self.access, repo), {"read"}, repo)
+
+    def test_a_scoped_pattern_under_the_rule_cannot_hand_delete_back(self):
+        # A longer pattern wins outright in zot, so a scoped entry below relay/** must carry the reduced
+        # ci grant itself; a synthetic user at a deeper pattern proves the template applies it.
+        extra = {"user": "x-ci", "repositories": "relay/x/**"}
+        users = self.defaults["registry_zot_scoped_push_users"] + [extra]
+        access = json.loads(_render_config({"registry_zot_scoped_push_users": users}))["http"]["accessControl"]
+        self.assertEqual(_effective_actions(access, "relay/x/y", "ci"), {"read", "create", "update"})
+        self.assertEqual(_effective_actions(access, "relay/x/y", "x-ci"), {"read", "create", "update"})
+
+    def test_a_rule_equal_to_a_scoped_pattern_renders_once(self):
+        users = self.defaults["registry_zot_scoped_push_users"] + [{"user": "r-ci", "repositories": "relay/**"}]
+        text = _render_config({"registry_zot_scoped_push_users": users})
+        access = json.loads(text)["http"]["accessControl"]
+        self.assertEqual(text.count('"relay/**": {'), 1)
+        self.assertEqual(_effective_actions(access, "relay/relay", "ci"), {"read", "create", "update"})
+        self.assertEqual(_effective_actions(access, "relay/relay", "r-ci"), {"read", "create", "update"})
+
+    def test_read_only_mode_still_wins(self):
+        access = json.loads(_render_config({"registry_zot_read_only": True}))["http"]["accessControl"]
+        self.assertEqual(_effective_actions(access, "relay/worker-runtime", "ci"), {"read"})
+        self.assertEqual(_effective_actions(access, "relay/worker-runtime", "relay-signer"), {"read"})
+
+    def test_signatures_are_kept_by_retention(self):
+        # cosign v2 stores a signature as the tag `sha256-<image digest hex>.sig` in the image's own
+        # repository. The first retention policy for each signed repository must keep every tag and never
+        # delete untagged manifests or referrers, or GC could drop signatures.
+        policies = json.loads(_render_config())["storage"]["retention"]["policies"]
+        sig = "sha256-" + "a" * 64 + ".sig"
+        for repo in ("relay/worker-runtime", "relay/infrastructure-agent", "relay/egress-proxy"):
+            policy, entry = _keep_entry(policies, repo, sig)
+            self.assertIsNotNone(entry, f"{repo}: {sig} matches no keepTags entry")
+            self.assertEqual(entry, {"patterns": [".*"]}, repo)
+            self.assertFalse(policy.get("deleteUntagged", False), repo)
+            self.assertFalse(policy.get("deleteReferrers", False), repo)
 
 
 # ---- strive/ci-build/** : cchifor/platform e2e build-once (platform#2823) ----
@@ -957,6 +1068,18 @@ class RegistryZotScopedPushPasswordTaskTest(unittest.TestCase):
         self.assertTrue(re.search(rule["encrypted_regex"], "registry_scoped_push_passwords"))
         meta = yaml.safe_load((REPO_ROOT / secrets_path).read_text())["sops"]
         self.assertTrue(re.search(meta["encrypted_regex"], "registry_scoped_push_passwords"))
+
+    def test_every_real_scoped_user_has_an_encrypted_password(self):
+        # SOPS keeps key NAMES in plaintext, so this decrypts nothing: a scoped user without
+        # password_optional must have its key in the encrypted map, and the value must be ENC[...].
+        # Without it the play's assert stops the run (or, in the lab, the user silently cannot log in).
+        doc = yaml.safe_load((REPO_ROOT / "ansible/secrets/registry.sops.yaml").read_text())
+        passwords = doc["registry_scoped_push_passwords"]
+        for p in _load_defaults()["registry_zot_scoped_push_users"]:
+            if p.get("password_optional"):
+                continue
+            self.assertIn(p["user"], passwords, f"{p['user']} has no key in registry.sops.yaml")
+            self.assertTrue(str(passwords[p["user"]]).startswith("ENC[AES256_GCM,"), f"{p['user']} is not encrypted")
 
 
 # The keepTags strive/** had until 2026-11-20 (the live config at that date): 100 sha- builds, every ailab-<digest>.

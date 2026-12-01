@@ -70,6 +70,24 @@ registry_zot_scoped_push_users:
   # kubernetes/apps/apps/specpulse (owner decision 2026-11-26: deploy specpulse on ailab by GitOps).
   - user: "specpulse-ci"
     repositories: "specpulse/**"
+  # The operator's Relay release image SIGNER (docs/runbooks/relay-image-signing.md): pushes cosign
+  # signatures (`sha256-<digest>.sig` tags) next to the three signed images, from the workstation, and
+  # nothing else. A LIST of exact repositories, not relay/**: the hub image and future Relay repos are
+  # out of its reach. Never handed to CI; the password stays in SOPS.
+  - user: "relay-signer"
+    repositories:
+      - "relay/worker-runtime"
+      - "relay/infrastructure-agent"
+      - "relay/egress-proxy"
+
+# Patterns where the shared `ci` user keeps read/create/update but LOSES delete. Relay release images
+# are signed (docs/runbooks/relay-image-signing.md), and the signature tags live next to them: with
+# stolen ci credentials an attacker could otherwise delete a signature or a signed image. ci can still
+# overwrite a tag (update), which breaks verification (fail closed) but cannot forge a signature.
+# Relay's publishers never delete (checked 2026-12-01: deploy/ci/publish*.py, deploy/worker-images/).
+# Each entry is `<prefix>/**` or an exact repository; a scoped pattern under one inherits the rule.
+registry_zot_ci_no_delete_repositories:
+  - "relay/**"
 
 # Web-UI SSO via Authelia (zot-native OIDC). Docker push (ci/htpasswd) + anonymous pull are
 # UNAFFECTED — only the browser UI gains a "Login with Authelia" button. The plaintext client
@@ -191,6 +209,12 @@ registry_zot_config_allow_restart: false
 # Seconds the htpasswd proof (files/zot-htpasswd-proof.py) waits for the running zot's "loaded htpasswd file" line
 # after an htpasswd change. zot reloads within ~1 s (fsnotify, 150 ms debounce; a 1 s stat poll as backstop).
 registry_zot_htpasswd_proof_timeout: 30
+# journald's per-service rate limit in the registry CT (issue #2101). After the 2026-11-29 retention apply journald
+# suppressed up to 31583 zot messages in one 30 s window on top of what it let through. journald scales the configured
+# burst up with free disk space, so the effective default was already above 10000; 100000 raises the base tenfold. The
+# journal's size cap (SystemMaxUse, 10% of the 16 GiB root) still bounds the disk; a burst only rotates old entries out.
+registry_zot_journald_rate_limit_interval: 30s
+registry_zot_journald_rate_limit_burst: 100000
 # The login checks after the proof (ci, pull, each scoped user): a bounded request timeout (seconds) and retries, 2 s
 # apart. Worst case per user: (retries + 1) x (timeout + 2) s = 42 s, which only a stalled zot would ever spend.
 registry_zot_htpasswd_login_timeout: 5
