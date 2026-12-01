@@ -240,6 +240,17 @@ jobs:
           bash scripts/tests/test-relay-router-provision.sh
           bash scripts/tests/test-relay-router-connection-render.sh
 
+      # Relay release image signing (docs/runbooks/relay-image-signing.md): its OpenBao provision script
+      # under the Job's image against a real `bao server -dev`: the transit-mount guard, an exportable
+      # key refused, the two keys, the sign-only policy and the token role, NO KV and NO token; a minted
+      # token signs ES256 on the active key's sha2-256 path (cosign's hashivault call) and does nothing
+      # else; token-role drift cleared, policy drift refused.
+      - name: Relay image signing OpenBao provision under its Job image
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/tests/test-relay-image-signing-provision.sh
+
       # The first Relay researcher installation (docs/runbooks/relay-researcher-installation.md): both
       # staged trees under kubernetes/apps/relay-researcher rendered under manifest-lint's pinned
       # kustomize and validated by its kubeconform (pins substituted, hashed config and trust
