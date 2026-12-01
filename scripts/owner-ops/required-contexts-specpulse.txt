@@ -1,0 +1,8 @@
+# Required status contexts on cchifor/specpulse `main`, one glob pattern per line; `#` starts a comment.
+# Read by scripts/gitea-owner-merge.sh, whose gate runs with NO owner credential.
+# From GET /repos/cchifor/specpulse/branches/main (readable by the non-admin workstation-bot) on 2026-12-01:
+# enable_status_check=true, status_check_contexts=["CI / verify (pull_request)", "CI / browser (pull_request)"],
+# required_approvals=2.
+# The gate also refuses if the live protection starts requiring a context that is not listed here.
+CI / verify (pull_request)
+CI / browser (pull_request)
