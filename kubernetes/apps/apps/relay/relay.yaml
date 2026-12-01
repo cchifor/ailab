@@ -155,9 +155,11 @@ spec:
       #   20261130T174558Z-464ea42a-44b0-4e52-bebc-e0f11186dc9d (COMPLETE 2026-11-30T17:45:58.948Z, written by the
       #   rolled pod's backup-database init before migrate). Check it is schema 93 before using it:
       #   `pg_restore --data-only --table=schema_migrations -f - /dumps/<generation>/relay.dump` lists versions up
-      #   to 93 and no 94. IT EXPIRES: backup.yaml's publisher keeps the 7 newest COMPLETE generations (the CronJob
-      #   adds one daily at 00:15Z), so this one is pruned at about 2026-12-07 00:15Z. After that a full return to
-      #   93 has no restore point; only the image-only re-pin above remains. Then
+      #   to 93 and no 94. IT EXPIRES: backup.yaml's publisher keeps the 7 newest COMPLETE generations. The CronJob
+      #   adds one daily at 00:15Z, and every pod start adds another (the backup-database init), so this one is
+      #   pruned at about 2026-12-07 00:15Z AT THE LATEST, earlier after any restart or fence. Check that it is
+      #   still in /dumps first. Once it is gone, a full return to 93 has no restore point; only the image-only
+      #   re-pin above remains. Then
       #   recovery:fence with a FRESH generation, then a reviewed PR re-pins v0.14.6; the H11 cost below applies and
       #   writes after the backup are lost.
       # FORWARD-ONLY: schema 94 (094 by v0.15.0: person principals; 093 by v0.13.0: native recovery versions 1/2 and explicit acknowledgement
