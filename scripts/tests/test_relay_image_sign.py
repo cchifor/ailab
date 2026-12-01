@@ -360,6 +360,71 @@ class FormatTest(unittest.TestCase):
                 self.assertNotIn("PRIVATE", path.read_text(encoding="utf-8"), slot)
 
 
+class TokenLifecycleTest(unittest.TestCase):
+    """The per-run token: a rejected token is revoked by accessor before the refusal propagates (review 32284), and
+    execute() revokes the accepted one whatever happens after the mint."""
+
+    def setUp(self):
+        self.calls = []
+        self.lookup = {"policies": [ris.TOKEN_ROLE], "orphan": True, "renewable": False, "ttl": 899}
+        self.saved = (ris.openbao_call, ris.breakglass_token)
+
+        def fake_call(method, path, token, body=None, ip=""):
+            self.calls.append((path, token))
+            if path.startswith("auth/token/create/"):
+                return {"auth": {"client_token": "s.signer", "accessor": "acc-1"}}
+            if path == "auth/token/lookup-accessor":
+                if self.lookup is None:
+                    raise ris.Refused("OpenBao POST auth/token/lookup-accessor answered 500")
+                return {"data": dict(self.lookup)}
+            if path in ("auth/token/revoke-accessor", "auth/token/revoke-self"):
+                return {}
+            raise AssertionError(path)
+
+        ris.openbao_call = fake_call
+        ris.breakglass_token = lambda: "s.admin"
+
+    def tearDown(self):
+        ris.openbao_call, ris.breakglass_token = self.saved
+
+    def revoked(self):
+        return [c for c in self.calls if c[0] == "auth/token/revoke-accessor"]
+
+    def test_an_accepted_token_is_returned_and_not_revoked(self):
+        self.assertEqual(ris.mint_signing_token("192.0.2.1"), ("s.signer", "acc-1"))
+        self.assertEqual(self.revoked(), [])
+
+    def test_a_token_with_the_wrong_shape_is_revoked_then_refused(self):
+        for bad in ({"policies": [ris.TOKEN_ROLE, "default"]}, {"orphan": False}, {"renewable": True}, {"ttl": 3600}):
+            self.calls.clear()
+            self.lookup = {"policies": [ris.TOKEN_ROLE], "orphan": True, "renewable": False, "ttl": 899, **bad}
+            with self.assertRaises(ris.Refused):
+                ris.mint_signing_token("192.0.2.1")
+            self.assertEqual(self.revoked(), [("auth/token/revoke-accessor", "s.admin")], bad)
+
+    def test_a_failed_lookup_still_revokes(self):
+        self.lookup = None
+        with self.assertRaises(ris.Refused):
+            ris.mint_signing_token("192.0.2.1")
+        self.assertEqual(self.revoked(), [("auth/token/revoke-accessor", "s.admin")])
+
+    def test_execute_revokes_the_token_when_a_later_step_fails(self):
+        saved = (ris.ensure_signer_image, ris.openbao_ip, ris.vault_public_keys)
+        ris.ensure_signer_image = lambda: None
+        ris.openbao_ip = lambda: "192.0.2.1"
+
+        def bad_keys(token, ip):
+            raise ris.Refused("transit key relay-image-signing has the wrong settings")
+
+        ris.vault_public_keys = bad_keys
+        try:
+            with self.assertRaises(ris.Refused):
+                ris.execute({"tag": TAG, "commit": SHA, "images": []}, {k: ris.normalise_pem(v) for k, v in PINNED.items()})
+        finally:
+            ris.ensure_signer_image, ris.openbao_ip, ris.vault_public_keys = saved
+        self.assertIn(("auth/token/revoke-self", "s.signer"), self.calls)
+
+
 class DriverRequestTest(unittest.TestCase):
     """The driver's own input checks (it runs them before any cosign call)."""
 

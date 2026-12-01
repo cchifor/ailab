@@ -402,17 +402,29 @@ def breakglass_token() -> str:
 
 
 def mint_signing_token(ip: str) -> tuple:
+    """Mint and CHECK the per-run token. Once a token exists, any failure before it is handed back (a lookup error, a
+    token that is not the expected orphan, non-renewable, signer-only, <=15 min token) revokes it by accessor with the
+    admin token before the refusal propagates, so no run leaves a live token behind."""
     admin = breakglass_token()
+    accessor = ""
     try:
         auth = openbao_call("POST", f"auth/token/create/{TOKEN_ROLE}", admin, {"ttl": TOKEN_TTL}, ip=ip)["auth"]
         token, accessor = auth["client_token"], auth["accessor"]
         info = openbao_call("POST", "auth/token/lookup-accessor", admin, {"accessor": accessor}, ip=ip)["data"]
+        require(info.get("policies") == [TOKEN_ROLE] and info.get("orphan") is True and info.get("renewable") is False,
+                "the minted token is not an orphan, non-renewable relay-image-signer token")
+        require(0 < int(info.get("ttl", 0)) <= 900, "the minted token lives longer than 15 minutes")
+        return token, accessor
+    except BaseException:
+        if accessor:
+            try:
+                openbao_call("POST", "auth/token/revoke-accessor", admin, {"accessor": accessor}, ip=ip)
+            except Refused as e:
+                print(f"WARNING: could not revoke the rejected token ({e}); revoke accessor {accessor} with the admin "
+                      "token", file=sys.stderr)
+        raise
     finally:
         del admin
-    require(info.get("policies") == [TOKEN_ROLE] and info.get("orphan") is True and info.get("renewable") is False,
-            "the minted token is not an orphan, non-renewable relay-image-signer token")
-    require(0 < int(info.get("ttl", 0)) <= 900, "the minted token lives longer than 15 minutes")
-    return token, accessor
 
 
 def vault_public_keys(token: str, ip: str) -> dict:
