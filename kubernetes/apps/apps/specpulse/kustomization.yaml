@@ -22,8 +22,9 @@ images:
   # an older image's queries simply may or may not use. The older images read runs by column name (row['manifest_json']
   # and the like; the SELECT * reads in pipeline/diagnostics.py and pipeline/reassess.py index by name), so as_of is
   # harmless to them.
-  # Previous pin: re-pin sha256:0edce69b47e5c58d460a15d5faa99e0b527b0d446c55e93f0bd0a0d70592afc4 (main 08f1f317, #70/#71;
-  # #72 adds no migration). Before it: 2cba6b0e18f85cd7da35abf8c6fdcd8b49119f261f95a023a5c9684c259aa660 (main 59394d49,
+  # Previous pin: re-pin sha256:08419add68c6499202c718c5cb502e34dc2047d5906b4eafca8bc515e4c4ccd8 (main 2eadbbae, #72;
+  # #73 adds no migration). Before it: 0edce69b47e5c58d460a15d5faa99e0b527b0d446c55e93f0bd0a0d70592afc4 (main 08f1f317,
+  # #70/#71), 2cba6b0e18f85cd7da35abf8c6fdcd8b49119f261f95a023a5c9684c259aa660 (main 59394d49,
   # #69), f7610e44c6d7d5fc72bbde00547b4b86285a6b277737e2dc4e67db6b01d7e329 (main 96aa93ec,
   # #66-#68), e0e0cf8e1e645ffa544e75b200db59b6854ba58f3b307cf3d7cf766595c7e78e (main fe40de49,
   # #65), b43dbb6c534f61d4f3520bd9743518a7db5fa60e64d143cc3920de0f21fb6c1a (main 93e1c818,
@@ -49,7 +50,7 @@ images:
   # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:08419add68c6499202c718c5cb502e34dc2047d5906b4eafca8bc515e4c4ccd8 # publish run 163949, main 2eadbbae (#72 Contributors page; tag sha-2eadbbaeef62cb5efd2c715cf043afbb28d8376a)
+    digest: sha256:b1e84de7a2b043ee8464bc86d279765b0cff9815319148cc745fa5729c1f6ecb # publish run 164140, main a03bd568 (#73 history before the first run, Contributors visibility; tag sha-a03bd568a3a90009770eb8b4d5459386f909e861)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
