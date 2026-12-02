@@ -233,6 +233,12 @@ pr_reviewer_chunk_review_max_parts: 128
 # where a regression hides.
 pr_reviewer_exclude_globs:
   - kubernetes/apps/infrastructure/monitoring/reporting-dashboard.yaml # generator output (scripts/gen-reporting-dashboard.py); review the generator
+  # relay #779: test fixtures (126 KB and 134 KB) written by relay's scripts/cluster-bundle-fixture.ts (review the
+  # generator); its --check runs in the required cluster-e2e job. Exact paths, not collect-v*.json: `*` crosses `/`
+  # and this list is global, so a new fixture version is a deliberate edit here. NOT the enforced admission contract
+  # connector/src/cluster/pod-contract-v1.json: that one stays read in full.
+  - tests/fixtures/cluster/collect-v1-runtime.json
+  - tests/fixtures/cluster/collect-v1-terminal.json
 pr_reviewer_doc_globs: []
 pr_reviewer_max_comments: 15
 pr_reviewer_max_attempts: 5
