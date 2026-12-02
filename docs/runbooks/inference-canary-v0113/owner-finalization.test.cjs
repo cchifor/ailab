@@ -771,7 +771,10 @@ function fixture({
     };
   }
   async function observe(context) {
-    if (live && now() < context.notBefore)
+    // Loop, not one timer: libuv schedules a timer from its cached loop time, which a busy runner leaves stale, so a
+    // single setTimeout(notBefore - now()) can fire before Date.now() reaches notBefore. The observation is then stamped
+    // early and the CLI rightly refuses it as "Stale observation" (a flake on loaded CI runners, 2026-12-02).
+    while (live && now() < context.notBefore)
       await new Promise((r) => setTimeout(r, context.notBefore - now()));
     if (!live) clock = Math.max(clock, context.notBefore);
     const v = {
