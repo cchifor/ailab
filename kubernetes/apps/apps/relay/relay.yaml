@@ -145,8 +145,9 @@ spec:
       #   update labels (check the labels after rolling forward again). While the database is at 95, recovery and
       #   fence tooling must be v0.16.0 or later (v0.15.x expects exactly 1..94 and refuses it).
       # - FULL return to schema 94: restore THIS rollout's EARLIEST backup-database generation (pre-095; its ID is
-      #   pinned here by the follow-up PR after the roll reads it from /dumps), then recovery:fence with a FRESH
-      #   generation, then a reviewed PR re-pins v0.15.0; the H11 cost below applies and writes after the backup are
+      #   pinned here by the follow-up PR after the roll reads it from /dumps), then run recovery:fence with a FRESH
+      #   generation using the v0.15.0 image above (v0.16.0's fence demands exactly 1..95 and refuses a schema-94
+      #   database), then a reviewed PR re-pins v0.15.0; the H11 cost below applies and writes after the backup are
       #   lost.
       # Below schema 95, the v0.15.0 rollback (schema 94) still applies:
       # Rollback from v0.15.0 (schema 94). 094_person_principals is additive: nullable columns
@@ -177,8 +178,8 @@ spec:
       #   re-pin above remains. Then
       #   recovery:fence with a FRESH generation, then a reviewed PR re-pins v0.14.6; the H11 cost below applies and
       #   writes after the backup are lost.
-      # FORWARD-ONLY: schema 95 (095 by v0.16.0: agent labels; 094 by v0.15.0: person principals; 093 by v0.13.0: native recovery versions 1/2 and explicit acknowledgement
-      # of unknown tool effects on a resume). Older images may start on unsupported newer schemas, and
+      # FORWARD-ONLY: schema 95 (095 by v0.16.0: agent labels; 094 by v0.15.0: person principals;
+      # 093 by v0.13.0: native recovery versions 1/2 and explicit acknowledgement of unknown tool effects on a resume). Older images may start on unsupported newer schemas, and
       # recovery:fence/initialize demand exactly 1..CURRENT_SCHEMA_VERSION, so a bare re-pin is never a
       # rollback across schemas. Rollback to v0.12.1 (177c1af2...) = restore v0.13.0's EARLIEST generation
       # (schema 92, the first backup-database log of the v0.13.0 rollout), then recovery:fence with a FRESH
