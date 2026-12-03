@@ -160,7 +160,8 @@ spec:
       #   pg_restore). Check that it is still in /dumps and still ends at 95 first: backup.yaml keeps the 7 newest
       #   COMPLETE generations (one daily at 00:15Z plus one per pod start), so it is pruned by about
       #   2026-12-10 00:15Z AT THE LATEST, earlier after any restart; once it is gone only the image-only re-pin
-      #   above remains. Then recovery:fence with a FRESH generation using the v0.16.0 image above (v0.17.0's fence demands
+      #   above remains, and the next relay.yaml change removes this bullet (the operator's follow-up). Then
+      #   recovery:fence with a FRESH generation using the v0.16.0 image above (v0.17.0's fence demands
       #   exactly 1..97), then a reviewed PR re-pins v0.16.0; the H11 cost below applies and writes after the backup
       #   are lost.
       # Below schema 97, the v0.16.0 rollback (schema 95) still applies:
