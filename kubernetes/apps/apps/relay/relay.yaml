@@ -154,9 +154,13 @@ spec:
       #   and uninstall or pause the cluster environments (v0.16.0 cannot manage them). While the database is at 97,
       #   recovery and fence tooling must be v0.17.0 or later: v0.16.0's fence, initialize and inventory demand
       #   exactly 1..95 and refused 97 before any write in the same run.
-      # - FULL return to schema 95: restore THIS rollout's EARLIEST backup-database generation (pre-096; its ID is
-      #   pinned here by the follow-up PR after the roll reads it from /dumps; check its schema_migrations ends at
-      #   95), then recovery:fence with a FRESH generation using the v0.16.0 image above (v0.17.0's fence demands
+      # - FULL return to schema 95: restore the v0.17.0 rollout's pre-096 backup-database generation
+      #   20261203T115551Z-81bf5f04-1b8a-4f3b-a253-0758c71f41b6 (COMPLETE 2026-12-03T11:55:51Z, written by the rolled
+      #   pod's backup-database init before migrate; its relay.dump's schema_migrations ends at 95, checked with
+      #   pg_restore). Check that it is still in /dumps and still ends at 95 first: backup.yaml keeps the 7 newest
+      #   COMPLETE generations (one daily at 00:15Z plus one per pod start), so it is pruned by about
+      #   2026-12-10 00:15Z AT THE LATEST, earlier after any restart; once it is gone only the image-only re-pin
+      #   above remains. Then recovery:fence with a FRESH generation using the v0.16.0 image above (v0.17.0's fence demands
       #   exactly 1..97), then a reviewed PR re-pins v0.16.0; the H11 cost below applies and writes after the backup
       #   are lost.
       # Below schema 97, the v0.16.0 rollback (schema 95) still applies:
