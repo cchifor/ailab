@@ -15,6 +15,22 @@ spec:
     - name: strive.workflow-durable-processing
       interval: 30s
       rules:
+        - alert: WorkflowSdkCapacityWait
+          expr: |
+            sum(increase(workflow_processing_capacity_waits_total{job="workflow-worker"}[15m])) > 0
+            or
+            count((workflow_processing_capacity_waits_total{job="workflow-worker"} > 0) unless (last_over_time(workflow_processing_capacity_waits_total{job="workflow-worker"}[1h] offset 15m))) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: a workflow worker made an SDK host operation wait for memory
+            description: >-
+              In the last 15 minutes workflow_processing_capacity_waits_total rose, or first appeared above 0:
+              a workflow worker's working set was above its host-operation RSS soft limit (75 % of its memory
+              limit), so an SDK host operation of a python step waited for memory before starting. The wait is
+              silent and can last until the step's deadline, holding a run slot. The worker logs
+              "waiting for memory below its soft limit" with the reading. Check the worker's memory and its
+              limit; see cchifor/platform#3331 (owner decision: alert first, bound the wait only if this fires).
         - alert: DurableProcessingQueueWaitHigh
           expr: |
             histogram_quantile(0.95, sum(rate(workflow_task_map_queue_wait_seconds_bucket[10m])) by (le)) > 300
