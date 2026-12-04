@@ -70,6 +70,11 @@ COPY --from=cosign /ko-app/cosign /usr/local/bin/cosign
 DIGEST="$(docker run --rm --network "$NET" --mount "type=bind,source=$(HOSTPATH "$REPO_ROOT/scripts/tests/relay_image_sign_push_fixture.py"),target=/f.py,readonly"   "$SIGNER" python3 -I /f.py "$REG:5000")"
 [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "no digest for the test image: $DIGEST"
 tags() { docker run --rm --network "$NET" "$SIGNER" python3 -I -c "import urllib.request,sys; print(urllib.request.urlopen('http://$REG:5000/v2/relay/$1/tags/list').read().decode())"; }
+nosig() { # <repo name> <failure message>: the repository's tag list was read AND holds no .sig tag
+  local listed
+  listed="$(tags "$1")" || fail "cannot list relay/$1's tags"
+  printf '%s' "$listed" | "$PY" -c 'import json, sys; d = json.load(sys.stdin); assert isinstance(d.get("tags"), list), d; sys.exit(1 if any(t.endswith(".sig") for t in d["tags"]) else 0)' || fail "$2"
+}
 
 pem() { bx bao read -format=json "transit/keys/$1" | "$PY" -c 'import json,sys; d=json.load(sys.stdin)["data"]; print(d["keys"][str(d["latest_version"])]["public_key"], end="")'; }
 ACTIVE_PEM="$(pem relay-image-signing)"; STANDBY_PEM="$(pem relay-image-signing-standby)"
@@ -114,7 +119,8 @@ sign "$(request "$(mint)" v0.17.0)"
 for r in worker-runtime infrastructure-agent egress-proxy; do
   tags "$r" | grep -q "\"sha256-${DIGEST#sha256:}.sig\"" || fail "no legacy .sig tag in relay/$r"
 done
-! tags worker-runtime-pi | grep -q '.sig"' || fail "a v0.17 run signed relay/worker-runtime-pi"
+nosig worker-runtime-pi "a v0.17 run signed relay/worker-runtime-pi"
+( nosig worker-runtime "expected" ) 2>/dev/null && fail "nosig did not see relay/worker-runtime's .sig tag"
 echo "1: signed v0.17's three through Transit with the sign-only token; active verifies, standby does not; .sig tags present; the Pi runtime untouched"
 
 # 2. idempotent
@@ -141,7 +147,7 @@ sign "$(request "$(mint)" v0.17.0 relay/relay)"
 [ "$RC" != 0 ] && [ "$(field 'd["error"]')" = "images must name exactly the signed repositories of v0.17.0's line, in order" ] || { echo "$OUT"; fail "another repository was accepted"; }
 sign "$(request "$(mint)" v0.17.0 +pi)"
 [ "$RC" != 0 ] && [ "$(field 'd["error"]')" = "images must name exactly the signed repositories of v0.17.0's line, in order" ] || { echo "$OUT"; fail "v0.18's image was accepted under v0.17"; }
-! tags worker-runtime-pi | grep -q '.sig"' || fail "a refused request signed relay/worker-runtime-pi"
+nosig worker-runtime-pi "a refused request signed relay/worker-runtime-pi"
 echo "5: a request naming another repository, or the Pi runtime under v0.17, is refused"
 
 # 6. the v0.18 line: four images, the Pi runtime last; without it, or on an unlisted line, refused

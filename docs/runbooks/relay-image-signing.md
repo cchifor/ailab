@@ -148,8 +148,9 @@ log, which Relay writers cannot edit) and on the Relay release PR. Then send
 Tests:
 
 - `scripts/tests/test_relay_image_sign.py`: every freeze check, each broken in turn against a fake forge, for a
-  v0.17 and a v0.18 release (the Pi image missing, misplaced, unlogged, logged twice or absent from the registry);
-  unlisted lines refused before any forge call or credential; the driver's input checks.
+  v0.17 release; for v0.18, the four-image plan and targeted refusals (the Pi image missing or misplaced in the
+  asset, missing, repeated or with another digest in the run's `IMAGE` lines, or absent from the registry); unlisted
+  lines refused before any forge call or credential; the driver's input checks for both lines.
 - `scripts/tests/test-relay-image-sign-e2e.sh`: runs real OpenBao, configured by the provision Job's own script,
   a throwaway registry and the pinned cosign. It checks that the sign-only token signs, that each signature
   verifies with the active key and not the standby, the `.sig` tags, idempotence, that the annotations bind the
