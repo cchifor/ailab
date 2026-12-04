@@ -162,8 +162,9 @@ spec:
       #   pod's backup-database init before migrate; its relay.dump's schema_migrations ends at 95, checked with
       #   pg_restore). Check that it is still in /dumps and still ends at 95 first: backup.yaml keeps the 7 newest
       #   COMPLETE generations (one daily at 00:15Z plus one per pod start), so it is pruned by about
-      #   2026-12-10 00:15Z AT THE LATEST, earlier after any restart; once it is gone only the image-only re-pin
-      #   above remains, and the next relay.yaml change removes this bullet (the operator's follow-up). Then
+      #   2026-12-09 00:15Z AT THE LATEST (the v0.17.1 roll writes one more generation), earlier after any
+      #   restart; once it is gone only the image-only re-pin above remains, and the next relay.yaml change
+      #   removes this bullet (the operator's follow-up). Then
       #   recovery:fence with a FRESH generation using the v0.16.0 image above (v0.17.0's fence demands
       #   exactly 1..97), then a reviewed PR re-pins v0.16.0; the H11 cost below applies and writes after the backup
       #   are lost.
@@ -236,7 +237,8 @@ spec:
       # release v0.17.1 / run 167089; schema 97 unchanged (no migration); patch on the v0.17 line: terminal agents
       # renew on adapter readiness (#793), only Kubernetes environment connectors record terminal readiness (#809, #811),
       # pod deadline rounding (#791). Kubernetes environments still off (no RELAY_CLUSTER_RELEASE_FILE).
-      # Images signed 2026-12-04 (#2124, comment 159220).
+      # Worker images (worker-runtime, infrastructure-agent, egress-proxy) signed 2026-12-04 (#2124, comment 159220);
+      # the control plane is not signed.
       - image: registry.chifor.me/relay/control-plane@sha256:392f90da5dabbdfc439c10186c7573e1cc122382130cb753938038c3c11d4cb8
         workingDir: /app
         envFrom:
@@ -293,7 +295,8 @@ spec:
       # release v0.17.1 / run 167089; schema 97 unchanged (no migration); patch on the v0.17 line: terminal agents
       # renew on adapter readiness (#793), only Kubernetes environment connectors record terminal readiness (#809, #811),
       # pod deadline rounding (#791). Kubernetes environments still off (no RELAY_CLUSTER_RELEASE_FILE).
-      # Images signed 2026-12-04 (#2124, comment 159220).
+      # Worker images (worker-runtime, infrastructure-agent, egress-proxy) signed 2026-12-04 (#2124, comment 159220);
+      # the control plane is not signed.
       - image: registry.chifor.me/relay/control-plane@sha256:392f90da5dabbdfc439c10186c7573e1cc122382130cb753938038c3c11d4cb8
         workingDir: /app
         envFrom:
