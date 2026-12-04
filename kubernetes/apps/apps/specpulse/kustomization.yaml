@@ -25,6 +25,11 @@ images:
   # 0014 (#80) rebuilds requirement_holds with the same rows, ids, columns and index (its CHECK also admits the
   # reason 'unclear_check') and CREATEs the one-row table unclear_restoration. Older images never read
   # unclear_restoration and only write the two older hold reasons, so they run on the migrated database.
+  # After the first run on #80, holds with reason 'unclear_check' exist. An older image reads one through
+  # agent/epochs.py active_hold() as an ordinary hold: the requirement is not re-queued until the hold's
+  # `until`, and its status row is marked stale, as for 'repeated_failure' (status.py treats only
+  # 'unconfirmed_flip' specially). No older code maps reason values, and run_requirement_status.held has
+  # no CHECK, so a re-pin neither fails nor writes a bad row; it only shows those rows as stale holds.
   # Previous pin: re-pin sha256:8d27e50f651b9ff773c5abf613443fec6e0d0e9d23115c4ef0febf3e4e5a6b5a (main 0d65e897, #79;
   # #80 adds 0014, safe for it as above). Before it: 7d93963281cad06deaf2c2ee50ace96574f132881c9df09c380fe790301365c2 (main 8a2c1465,
   # #77/#78), a317e28f19536dffb419bcde76e02b7f08e902d284a5382239e7d55c2bc09971 (main fc4ae0a1,
