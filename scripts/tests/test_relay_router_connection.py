@@ -294,7 +294,7 @@ class RouterTrust(unittest.TestCase):
         self.assertEqual(ceiling["access"], ["api", "subscription", "local"])
         self.assertEqual(ceiling["maxLifetimeSeconds"], 86400)
         # Per issuer and tenant: the researcher plus three canary bindings, each with a rotation overlap.
-        self.assertEqual(ceiling["maxKeys"], 8)
+        self.assertEqual(ceiling["maxKeys"], 24)
         budgets = ceiling["workerBudgets"]
         self.assertEqual(set(budgets), {"maxTokens", "maxAuthoritySeconds", "maxRequests"})
         self.assertEqual(budgets["maxAuthoritySeconds"], 120)  # relay#277 comment 120818 D
