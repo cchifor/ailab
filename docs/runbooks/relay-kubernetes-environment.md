@@ -343,13 +343,16 @@ compromise in this environment, follow this order:
    Kustomization, and confirm reconciliation has stopped so Flux cannot recreate old objects.
    Keep the old rendered directory available locally for teardown. With `spec.prune: false`,
    removing it from Git does not delete the live objects.
-3. Explicitly delete the environment: `relay-connector cluster uninstall --name ailab-k8s-1`
-   if the old local state is usable (recorded identities are deleted by UID;
-   `relay connector/src/cluster/ops.rs:704-750`). Otherwise use the original admin kubeconfig
-   context to run `kubectl --context <context> delete -k <old path> --ignore-not-found`, then
-   explicitly `kubectl --context <context> delete namespace relay-<inst8>-control
-   --ignore-not-found`. The latter also covers the connector-created control namespace if
-   the rendered set is incomplete or already partly removed.
+3. Explicitly delete the environment with kubectl, which does not depend on the hub:
+   `kubectl --context <context> delete -k <old path> --ignore-not-found`, then
+   `kubectl --context <context> delete namespace relay-<inst8>-control --ignore-not-found`.
+   The second command also covers the connector-created control namespace if the rendered set
+   is incomplete or already partly removed. Do not rely on `relay-connector cluster
+   uninstall` here: the installation is already revoked at the hub (step 1), tool-signed
+   calls then answer 409 `installation_revoked`, and whether uninstall completes in that
+   state on a GitOps environment is not established. Keep `cluster uninstall` for a planned
+   decommission, run while the installation is still valid (it revokes at the hub and deletes
+   the recorded objects by UID, `relay connector/src/cluster/ops.rs:704-750`).
 4. Confirm the old **cluster-scoped** ClusterRole and ClusterRoleBinding
    `relay-<inst8>-agent`, ValidatingAdmissionPolicy and ValidatingAdmissionPolicyBinding
    `relay-<inst8>-pod-contract`, control namespace, and all old slot namespaces (including s00
