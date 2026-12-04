@@ -148,8 +148,13 @@ What this protects:
 - A gVisor escape to host root on relay-worker-1 reaches the slot Pods on that node and their
   mounted bootstrap Secrets, but no longer the installation key Secret or the agent
   ServiceAccount's token, which live with the control Deployments on the agent pool.
-- So an escape on the worker node cannot take over the agent's control channel (section 5)
-  and cannot obtain credentials for agents launched afterwards.
+- So an escape on the worker node cannot take over the agent's control channel (section 5),
+  and cannot use that path to obtain credentials for agents launched anywhere afterwards.
+- It does not stop a persistent root compromise of relay-worker-1 from reading the bootstrap
+  Secrets of new slot Pods that are scheduled on that node, so agents launched there after the
+  compromise are still exposed. Treat a suspected escape as a compromise of the node: cordon
+  and drain relay-worker-1, revoke the affected agents (or the installation), and rebuild the
+  node before launching new agents on it.
 
 What it does not protect:
 
