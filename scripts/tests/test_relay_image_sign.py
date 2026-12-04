@@ -490,6 +490,8 @@ class DriverRequestTest(unittest.TestCase):
         self.refused(r, "has no signed image set")
         r = self.good(); r["version"] = "v0.16.3"
         self.refused(r, "has no signed image set")
+        r = self.good(); r["version"] = "v0.017.0"
+        self.refused(r, "malformed")
         r = self.good(); r["images"][0]["digest"] = "sha256:abc"
         self.refused(r, "bad digest")
         r = self.good(); r["version"] = "main"
@@ -533,6 +535,13 @@ class ReleaseLineTest(unittest.TestCase):
                 ris.signed_repos(tag)
             self.assertIn("has no signed image set", str(cm.exception), tag)
 
+    def test_leading_zeros_are_not_a_listed_line(self):
+        for tag in ("v0.017.0", "v00.17.0", "v0.17.01", "v0.018.0"):
+            with self.assertRaises(ris.Refused) as cm:
+                ris.signed_repos(tag)
+            self.assertIn("is not a release tag", str(cm.exception), tag)
+            self.assertIsNone(drv.TAG_RE.fullmatch(tag), tag)
+
     def test_build_plan_refuses_an_unlisted_line_before_any_forge_call(self):
         class NoForge(ris.Forge):
             def __init__(self):
@@ -564,6 +573,51 @@ class ReleaseLineTest(unittest.TestCase):
             ris.Forge.from_git_credentials, ris.load_pinned_keys = saved
         self.assertEqual(rc, 1)
         self.assertIn("REFUSED: release line v0.19 has no signed image set", err.getvalue())
+
+
+class HostToDriverTest(unittest.TestCase):
+    """execute(): the request the host hands the signer container is exactly the plan's images, in the plan's order,
+    and the driver's own load_request() accepts it, for each line. Every external call is stubbed; the container's
+    stdin is captured instead of run."""
+
+    def request_for(self, tag, digests):
+        f = FakeForge(tag, digests)
+        pinned = {k: ris.normalise_pem(v) for k, v in PINNED.items()}
+        plan = ris.build_plan(f, tag, pinned, registry_check=registry_ok)
+        captured = {}
+        names = ("ensure_signer_image", "openbao_ip", "mint_signing_token", "vault_public_keys", "registry_password",
+                 "run_signer", "openbao_call")
+        saved = {n: getattr(ris, n) for n in names}
+        ris.ensure_signer_image = lambda: None
+        ris.openbao_ip = lambda: "192.0.2.1"
+        ris.mint_signing_token = lambda ip: ("s.signer", "acc-1")
+        ris.vault_public_keys = lambda token, ip: dict(pinned)
+        ris.registry_password = lambda: "p"
+        ris.openbao_call = lambda *a, **k: {}
+
+        class Captured(Exception):
+            pass
+
+        def run_signer(request, ip):   # capture what would go to the container's stdin, then stop the run there
+            captured["request"] = json.loads(json.dumps(request))
+            raise Captured()
+        ris.run_signer = run_signer
+        try:
+            with self.assertRaises(Captured):
+                ris.execute(plan, pinned)
+        finally:
+            for n, v in saved.items():
+                setattr(ris, n, v)
+        return plan, captured["request"]
+
+    def test_each_line_s_request_is_the_plan_s_images_and_the_driver_accepts_it(self):
+        for tag, digests in ((TAG, DIGESTS), (TAG18, DIGESTS18)):
+            plan, req = self.request_for(tag, digests)
+            self.assertEqual(req["images"], plan["images"], tag)
+            self.assertEqual([i["repo"] for i in req["images"]], list(digests), tag)
+            self.assertEqual(req["version"], tag)
+            loaded = drv.load_request(json.dumps(req))
+            self.assertEqual([i["repo"] for i in loaded["images"]], list(ris.signed_repos(tag)), tag)
 
 
 class PlanV018Test(unittest.TestCase):

@@ -95,7 +95,8 @@ BASE_IMAGE = "python:3.12-slim@sha256:5b5fe805d367f8f5a359ded6ab2652b7f9a206453e
 SIGNER_IMAGE = "relay-image-signer:cosign-v2.6.5"
 DRIVER = REPO_ROOT / "scripts" / "relay-image-sign-driver.py"
 
-TAG_RE = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
+# No leading zeros: v0.017.0 is not a v0.17 tag (the driver's TAG_RE is the same).
+TAG_RE = re.compile(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 ASSET_RE = re.compile(r"deployment-images-(\d+)\.json")

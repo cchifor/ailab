@@ -86,6 +86,10 @@ agree the set and its order with the console owner, then change, in one PR:
    union of every line's set (the zot tests read it from the signer). Deploy it with `just registry` before
    signing: an access-control change reloads zot in place.
 
+Nothing else holds a copy: the e2e test (`request()` and its push fixture) and the zot tests read
+`SIGNED_REPOS_BY_LINE` from the planner, and `HostToDriverTest` checks that the request the host builds for each line
+passes the driver's own checks. Do add the new line's own cases to `scripts/tests/test_relay_image_sign.py`.
+
 ## Signing a release
 
 From an ailab checkout on a reviewed `main`, with docker running and `kubectl --context admin@ai` working:

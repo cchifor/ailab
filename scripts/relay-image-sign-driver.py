@@ -34,7 +34,7 @@ WORK = "/run/signer"
 ACTIVE_KMS = "hashivault://relay-image-signing"
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
-TAG_RE = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
+TAG_RE = re.compile(r"v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)")   # no leading zeros, as the planner
 # The images each release LINE signs, in order: a copy of scripts/relay-image-sign.py's SIGNED_REPOS_BY_LINE (this file
 # runs alone inside the signer container; test_driver_and_signer_agree_on_the_repositories keeps the two equal). A line
 # with no entry is refused.

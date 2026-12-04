@@ -65,9 +65,30 @@ FROM %s
 COPY --from=cosign /ko-app/cosign /usr/local/bin/cosign
 ' "$COSIGN_IMAGE" "$BASE_IMAGE"   | docker build -q -t "$SIGNER" - >/dev/null
 
+# The per-line sets come from the planner itself (SIGNED_REPOS_BY_LINE), so this test holds no copy of the table.
+lines() { "$PY" - "$(HOSTPATH "$SIGN")" "$@" <<'PYX'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("ris", sys.argv[1])
+ris = importlib.util.module_from_spec(spec); spec.loader.exec_module(ris)
+table = ris.SIGNED_REPOS_BY_LINE
+if sys.argv[2] == "union":
+    out = []
+    for line in sorted(table):
+        out += [r for r in table[line] if r not in out]
+    print(" ".join(out))
+else:  # <version>: that line's set, or (for a line with no entry) the newest line's, to prove the driver refuses it
+    m = ris.TAG_RE.fullmatch(sys.argv[2])
+    key = (int(m.group(1)), int(m.group(2)))
+    print(json.dumps(list(table.get(key, table[max(table)]))))
+PYX
+}
+SIGNED_UNION="$(lines union)"
+[ -n "$SIGNED_UNION" ] || fail "cannot read SIGNED_REPOS_BY_LINE from the planner"
+
 # One minimal OCI image under every signed name, pushed from inside the test network (no docker push, no
 # image outside the pinned set).
-DIGEST="$(docker run --rm --network "$NET" --mount "type=bind,source=$(HOSTPATH "$REPO_ROOT/scripts/tests/relay_image_sign_push_fixture.py"),target=/f.py,readonly"   "$SIGNER" python3 -I /f.py "$REG:5000")"
+# shellcheck disable=SC2086  # SIGNED_UNION is a space-separated list of repository names
+DIGEST="$(docker run --rm --network "$NET" --mount "type=bind,source=$(HOSTPATH "$REPO_ROOT/scripts/tests/relay_image_sign_push_fixture.py"),target=/f.py,readonly"   "$SIGNER" python3 -I /f.py "$REG:5000" $SIGNED_UNION)"
 [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "no digest for the test image: $DIGEST"
 tags() { docker run --rm --network "$NET" "$SIGNER" python3 -I -c "import urllib.request,sys; print(urllib.request.urlopen('http://$REG:5000/v2/relay/$1/tags/list').read().decode())"; }
 nosig() { # <repo name> <failure message>: the repository's tag list was read AND holds no .sig tag
@@ -81,11 +102,10 @@ ACTIVE_PEM="$(pem relay-image-signing)"; STANDBY_PEM="$(pem relay-image-signing-
 mint() { bx bao write -field=token auth/token/create/relay-image-signer ttl=15m; }
 COMMIT=0123456789abcdef0123456789abcdef01234567
 request() { # <token> <version> [another repo in place of the first | +pi to append v0.18's image | -pi to drop it]
-  TOKEN="$1" VERSION="$2" EXTRA="${3:-}" A="$ACTIVE_PEM" S="$STANDBY_PEM" D="$DIGEST" C="$COMMIT" R="$REG:5000" "$PY" -c '
+  TOKEN="$1" VERSION="$2" EXTRA="${3:-}" A="$ACTIVE_PEM" S="$STANDBY_PEM" D="$DIGEST" C="$COMMIT" R="$REG:5000" \
+    REPOS="$(lines "$2")" "$PY" -c '
 import json, os
-repos = ["relay/worker-runtime", "relay/infrastructure-agent", "relay/egress-proxy"]
-if os.environ["VERSION"].startswith("v0.18."):
-    repos.append("relay/worker-runtime-pi")
+repos = json.loads(os.environ["REPOS"])   # the set of the version line, read from the planner
 extra = os.environ["EXTRA"]
 if extra == "+pi":
     repos.append("relay/worker-runtime-pi")
