@@ -1,0 +1,422 @@
+# Runbook — Relay environment `ailab-k8s-1` (cluster render + Flux)
+
+## 1. Purpose and scope
+
+`ailab-k8s-1` is Relay's first production Kubernetes environment: a four-worker-slot agent
+environment (plus canary slot s00) in the ailab cluster, installed GitOps-style —
+`relay-connector cluster render` writes deterministic manifests that Flux reconciles, rather
+than an imperative `cluster install` (operator decision, 2026-12-04).
+All object names derive from the installation identity, not the environment name:
+`P = relay-<inst8>`, `C = P-control`, `S = P-s00…P-s04`, where `<inst8>` is the 8-hex-character
+form of the installation ID (relay server/workers/clusters/routes.ts:82).
+The rendered Kustomization lives under `kubernetes/apps/clusters/ai/`
+(operator decision, 2026-12-04). This runbook covers this environment only.
+
+## 2. Ownership
+
+Three ownership sets. The Flux `Kustomization` (`kustomize.toolkit.fluxcd.io/v1`) for
+`ailab-k8s-1` **must set `spec.prune: false`** (operator decision, 2026-12-04):
+
+```yaml
+spec:
+  prune: false
+```
+
+Flux must never delete objects in this environment. The control namespace and every slot
+namespace are in its rendered inventory (b); pruning a Namespace cascades into its children
+even when those children are absent from Flux's inventory. That would delete the installation
+key, enrollment Secret, install record, fence, Lease, and runtime Pods and Secrets in (a)/(c).
+Keeping those children out of Git is necessary but does not prevent namespace deletion.
+Intentional shrink uses `cluster verify --prune-slots` (section 7); teardown uses
+`cluster uninstall` or the explicit manual deletion in section 6. Neither relies on Flux
+pruning. Do not "fix" connector- or agent-owned objects into Git or delete them as drift.
+
+### (a) Created directly by the connector
+
+The connector creates `C = relay-<inst8>-control` before pairing approval; that Namespace is
+also rendered in (b). Its connector-owned contents are never in Git/Flux:
+
+- Secret `relay-<inst8>-installation-key` — the newly generated Ed25519 installation key.
+- Secret `relay-<inst8>-enrollment` — one-use enrollment token; deleted after enrollment.
+- ConfigMap `relay-<inst8>-install-record` — object UIDs, settings and approved-bundle baseline.
+
+Also created directly, pre-approval only: ephemeral namespace `relay-<inst8>-np-probe` with
+its NetworkPolicy probe children, deleted by UID and confirmed gone; never in Git/Flux.
+
+Neither Secret is written to the render output directory or to connector local state; do not
+export them to Git (relay connector/src/cluster/render.rs, relay skills/relay-cluster/SKILL.md:85-87).
+
+### (b) Rendered by `relay-connector cluster render`, reconciled by Flux
+
+The base bundle (41 objects with four slots, including the already-created control namespace),
+written as deterministic per-object JSON plus `kustomization.yaml`, `README.md` and
+`.relay-render-inventory.json`:
+
+| Kind | Name pattern | Namespace |
+|---|---|---|
+| Namespace ×6 | `P-control`, `P-s00…P-s04` | cluster-scoped |
+| ClusterRole + ClusterRoleBinding | `P-agent` | cluster-scoped |
+| ValidatingAdmissionPolicy + Binding | `P-pod-contract` (binding selects this installation's slot namespaces) | cluster-scoped |
+| Role + RoleBinding | `P-agent-control` | `C` |
+| Role + RoleBinding ×5 | `P-agent-slot` | each `S` |
+| ServiceAccount ×2 (token automount disabled) | `P-agent`, `P-egress-proxy` | `C` |
+| NetworkPolicy ×5 | `P-slot-egress` | each `S` |
+| NetworkPolicy ×2 | `P-egress-proxy-ingress`, `P-agent-egress` | `C` |
+| ResourceQuota ×5 (one Pod per slot, CPU/memory/ephemeral-storage) | `P-s00…P-s04` | corresponding `S` |
+| Deployment ×2 (one replica, `Recreate`) | `P-agent`, `P-egress-proxy` | `C` |
+| Service (ClusterIP, TCP 30000…30004, 30099) | `P-egress-proxy` | `C` |
+| ConfigMap | `P-egress-proxy`, `P-agent-config`; optional `P-hub-ca` when the definition supplies `hubCaPem` | `C` |
+
+Plus the GitOps pause state: ConfigMap `P-pause`, always included by the render. The bundle
+contains no Secrets and no LimitRanges. With `--pull-secret` the render adds pull-name
+references to the ServiceAccounts, and the named registry Secret must be provisioned
+independently in all six namespaces — the connector neither creates nor copies it.
+
+### (c) Owned at runtime by the infrastructure agent — never in Flux's inventory
+
+- Worker Pod `relay-<environmentUUID>-g<generation>` plus immutable Secret
+  `relay-bootstrap-<environmentUUID>-g<generation>` (allocated s01…s04).
+- Canary Pod `relay-canary-<checkUUID>` plus dummy Secret `relay-canary-<checkUUID>-bootstrap`
+  (s00).
+- Probe Pod `relay-probe-<operationUUID>` (s00 or a worker slot).
+- ConfigMap `relay-installation-fence` in `C`.
+- Lease `relay-infrastructure-agent` in `C`.
+
+The agent's RBAC and its client allowlist scope it to exactly these objects plus a `GET` of the
+`kube-system` namespace (relay packages/infrastructure-agent/control-client.ts:145-164), and
+the agent cannot apply the installation's RBAC, policies or Deployments. These runtime
+objects stay out of the rendered inventory; `spec.prune: false` also protects them from
+Flux deleting their rendered parent namespaces.
+
+## 3. Placement
+
+Use **relay-connector v0.18.0 or later (renderer v3)**: `--placement-runtime-class` and the
+local placement pin require it. An older connector either rejects the flag or renders without
+placement. Before reconciling, the approval card and `relay-connector cluster verify` must
+show `rendererVersion` 3 and the intended placement below (operator requirement, 2026-12-04).
+
+The RuntimeClass `relay-gvisor` is managed by OpenTofu
+(`kubernetes/infra/agent-nodes/relay-workers.tf`), not Flux: handler `runsc`, nodeSelector
+`ailab.io/relay-worker-pool=true` + `ailab.io/runtime-gvisor=true`, toleration
+`dedicated=relay-worker:NoSchedule`, and 80m CPU / 24Mi memory overhead per Pod. Only
+`relay-worker-1` matches it in this cluster (operator decision, 2026-12-04).
+
+The class is passed once, as `--placement-runtime-class relay-gvisor`, at render time
+(operator decision, 2026-12-04). The connector reads the RuntimeClass and resolves
+handler, `scheduling.nodeSelector`, `scheduling.tolerations` and `overhead.podFixed` in Rust
+only; the approved definition carries the resolved shape (operator decision, 2026-12-04).
+The connector keeps a local pin (including absence): pin present ⇒ rendererVersion 3 and
+`definition.placement` canonically equal; lost local state reads as absent and fails closed;
+the pin is never seeded from the hub (operator decision, 2026-12-04). `verify` re-reads
+the RuntimeClass (handler, scheduling, overhead) against the snapshot and fails on drift
+(operator decision, 2026-12-04). Placement belongs to the installation: the cluster
+admin sets it at render, it is reviewed in the Flux PR, recorded in the install record, and
+pinned by admission — neither the hub, a template nor a launch may choose or change it, so a
+change means a re-render and a reviewed diff (operator decision, 2026-12-04). The same
+placement applies to worker, canary, probe, gate-baseline and installer NetworkPolicy probe
+Pods; slot Pods are submitted with the resolved selector and tolerations, RuntimeClass
+admission adds the overhead, and the VAP pins the post-mutation shape (operator decision,
+2026-12-04).
+
+## 4. Accepted risk: control Deployments under runc on relay-worker-1
+
+Accepted by the operator on 2026-12-04. The control Deployments `P-agent` (infrastructure
+agent) and `P-egress-proxy` carry no `runtimeClassName` (runc) but inherit the
+RuntimeClass's scheduling (selector + toleration), so both land on relay-worker-1, the only
+matching node (operator decision, 2026-12-04). They are pinned by the connector's
+`validate.rs` object checks, not by the VAP, whose binding selects slot namespaces only
+(operator decision, 2026-12-04).
+
+Reasoning:
+
+- A gVisor escape to host root on relay-worker-1 already reaches every slot Pod's mounted
+  bootstrap Secrets, because all slot Pods (s00…s04) run on that node (operator decision,
+  2026-12-04).
+- The same escape additionally reaches the installation key Secret and the agent
+  ServiceAccount's projected token, both scoped to this environment: the key is a
+  control-namespace Secret and the agent's Kubernetes RBAC is limited to a `kube-system`
+  read, fence/Lease/ConfigMap operations in `C`, and Pod/Secret get/create/delete in the
+  slots.
+- The VAP still shapes every slot Pod (operator decision, 2026-12-04), and the hub holds
+  no Kubernetes credential — pairing and verification exchange only public definitions and
+  observations, and the hub deployment disables ServiceAccount token automount.
+- The alternative — letting the Deployments fall through to the untainted control-plane nodes
+  — would put hub-facing runc containers next to etcd (operator decision, 2026-12-04).
+
+The residual risk includes impersonating the infrastructure agent to the hub, false reports,
+denial of service, and obtaining credentials of workers launched while the attacker holds the
+control channel (section 5). It is managed by revocation and reinstall (operator decision,
+2026-12-04). A separate control pool is a deferred, later input (operator decision, 2026-12-04).
+
+## 5. What a stolen installation key can do at the hub
+
+The installation key is the stable Ed25519 keypair the connector generates at install/render;
+only the public key reaches the hub, stored bound to the cluster UID, control namespace and
+recovery generation (relay server/workers/installations/README.md:12,21-25). The installation
+ID is derived from the key (relay server/workers/clusters/pairing.ts:290-310).
+
+Calls the key signs directly (tool-signed requests, verified by
+`relay server/workers/clusters/routes.ts:115` — no other credentials, signedAt within
+±120 s, nonce fresh for 10 minutes; the key is matched against the installation named in the
+URL, `relay server/workers/clusters/routes.ts:178-199`):
+
+- `POST /infrastructure/v1/installation-requests/:requestId/collect`
+  (`relay server/workers/clusters/routes.ts:227-241`): while the request is
+  `pending`/`claimed` it only returns polling state; once `approved` it returns the approved
+  bundle (definition, digests, objects) and issues — and on every approved collect, rotates —
+  the one-use enrollment token (15-minute TTL)
+  (`relay server/workers/clusters/pairing.ts:793,873-884`). A stolen key can therefore
+  read the approved bundle and break a legitimate pending enrollment.
+- `POST /infrastructure/v1/clusters/:installationId/record`
+  (`relay server/workers/clusters/routes.ts:243-259`): records the tool's verification
+  data (object UIDs, settings, approved-bundle baseline — the hub-side counterpart of the
+  on-cluster install record). Handled by `recordToolRecord`
+  (`relay server/workers/clusters/readiness.ts:759`), for this installation only. It cannot
+  approve a definition or change the approved bundle: definitions are approved by an
+  administrator in the console. It does decide what the hub believes about the cluster, so a
+  stolen key can:
+  - report drift, which latches readiness `degraded` (`tool-drift`, `readiness.ts:804`) and
+    disables slots (`readiness.ts:813`): denial of service;
+  - report a changed digest, which sets readiness `needs-check` (`readiness.ts:820`);
+  - report no drift for the current definition, which marks it applied
+    (`readiness.ts:860`): false assurance that the cluster matches the approved bundle.
+
+  Treat a suspected key theft as compromise of this environment's reporting and control
+  channel, including credentials of new worker launches described below: revoke and reinstall.
+- `POST /infrastructure/v1/clusters/:installationId/bundle`
+  (`relay server/workers/clusters/routes.ts:261-277`): returns the current approved
+  bundle — the M2 endpoint `render --check` fetches, with signatures rechecked
+  (`relay skills/relay-cluster/SKILL.md:95-99`).
+- `POST /infrastructure/v1/clusters/:installationId/revoke`
+  (`relay server/workers/clusters/routes.ts:279-294`): the tool-side uninstall call (body
+  `{version: 1, reason: "uninstall"}`). The hub's `revokeClusterFromTool`
+  (`relay server/workers/clusters/lifecycle.ts:563`) runs, in one transaction under the
+  tenant's environments lock: marks the installation revoked and clears its enrollment
+  token, retires its incarnations, revokes every unrevoked worker grant of the installation
+  through the normal grant-revocation path (receipt, bus keys, authority-loss stop and
+  credential revocation of the current environment, audit), revokes any remaining worker bus
+  keys, cancels start jobs, marks the installation's cluster environments revoked, writes an
+  audit entry; afterwards the Router keys of those agents are revoked by the sweeper. So a
+  stolen installation key can also uninstall (revoke) this environment at the hub: a denial
+  of service, not an escalation.
+- (The request-creation endpoint `POST /infrastructure/v1/installation-requests`
+  (`relay server/workers/clusters/routes.ts:214-224`) is not key-signed; it only rejects
+  other credentials.)
+
+Calls the key co-authenticates on the agent's control channel. Agent registrations are
+dual-signed: the installation key signs the payload and a fresh in-process incarnation key
+signs it as well (`relay server/workers/installations/auth.ts:141-175`):
+
+- `POST /infrastructure/v1/enrollment` (`relay server/workers/installations/routes.ts:71`):
+  additionally requires the live one-use token
+  (`relay server/workers/installations/auth.ts:268-269`); once the token is consumed, any
+  other process is refused (`409 enrollment_consumed`,
+  `relay server/workers/installations/auth.ts:298-302`).
+- `POST /infrastructure/v1/incarnations` (`relay server/workers/installations/routes.ts:75`):
+  leadership takeover; requires state `ready`
+  (`relay server/workers/installations/auth.ts:340-346`). With a stolen installation key
+  (plus a freshly generated in-process key, which anyone can generate) an attacker can
+  register a new incarnation, advance the epoch, and retire the current incarnation
+  (`relay server/workers/installations/auth.ts:347-366`). After that, the attacker's
+  incarnation can sign all subsequent agent calls, and the legitimate agent becomes
+  `stale_incarnation`.
+- The ongoing agent calls — fence receipt `POST /infrastructure/v1/enrollment/fence`
+  (`relay server/workers/installations/routes.ts:79`), identity
+  `GET /infrastructure/v1/identity` (`relay server/workers/installations/routes.ts:82`),
+  and health `pending`/`receipts`/`preflight`
+  (`relay server/workers/clusters/routes.ts:299-332`) — are verified against the current
+  incarnation key only (`relay server/workers/installations/auth.ts:519-524`), which is
+  established solely through the installation-signed registrations above
+  (`relay server/workers/installations/README.md:155-160`). A stolen installation key
+  alone cannot sign them, but the takeover above transfers that authority.
+
+After takeover, health `pending` returns check challenges, slots, expiries and bundle digests
+(`relay server/workers/clusters/readiness.ts:380-411`), while the incarnation-signed
+`POST /infrastructure/v1/offers/poll` delivers lifecycle instructions (including create/start),
+typed launch intent, grant ID/revision/digest references and, for new launches, an initial
+execution lease (`relay server/workers/operations/service.ts:559-617`,
+`relay packages/infrastructure-agent/hub-operations.ts:18-24`,
+`relay packages/infrastructure-protocol/operations.ts:24-98`,
+`relay packages/infrastructure-protocol/kubernetes-intent.ts:68-98`).
+Approved egress destinations are readable through the installation-key-signed `/bundle`
+definition; they are not fields of health `pending` or launch intent
+(`relay server/workers/clusters/egress.ts:230-268`,
+`relay packages/infrastructure-agent/cluster-definition.ts:64`).
+The infrastructure agent generates a one-use bootstrap token locally, registers only its hash,
+and writes the token plus supervisor binding/lease into an immutable Secret; the hub does not
+send connector, bus or Router credentials as that Secret's contents
+(`relay packages/infrastructure-agent/bootstrap.ts:139-157,210-231,294-323`).
+An attacker holding the incarnation can register and redeem bootstraps for new authorized
+launches it receives, choose the connector credential whose hash the hub registers, and receive
+the grant-scoped bus key and Router material when configured — obtaining credentials of agents
+launched while it holds the channel and allowing it to run as those workers elsewhere
+(`relay server/workers/bootstrap/service.ts:124-208,388-402`,
+`relay server/workers/bootstrap/redeem.ts:24-30,66-154`,
+`relay server/environments/enrollment.ts:290-310`).
+It can withhold work and falsify receipts, but cannot independently approve new work/grants,
+change the approved placement or egress definition, or acquire Kubernetes access through this
+channel; hijacked launches remain subject to the hub's live grant, lease and revocation checks
+(`relay packages/infrastructure-agent/hub-operations.ts:73-84`,
+`relay server/workers/clusters/start-jobs.ts:272-278,493-506`,
+`relay server/workers/bootstrap/redemption-authority.ts:93-143`).
+
+What the key cannot do:
+
+- No Kubernetes access. The hub holds no Kubernetes credential — pairing and verification
+  exchange only public definitions and observations, and the hub deployment disables
+  ServiceAccount token automount. The key authenticates to Relay, not Kubernetes; the agent's
+  own Kubernetes traffic uses the projected ServiceAccount token under a strict allowlist
+  (relay packages/infrastructure-agent/control-client.ts:145-164).
+- No other installation. Tool calls verify against the public key of the installation named
+  in the URL (`relay server/workers/clusters/routes.ts:251,269,287`); registration
+  payloads must match the row's tenant, installation, cluster UID and control namespace
+  (`relay server/workers/installations/auth.ts:141-153`); the enrollment token encodes
+  tenant plus installation (`relay server/workers/installations/auth.ts:254-263`); one
+  live installation per placement (`relay server/workers/installations/README.md:12`); and
+  a revoked key cannot pair again (`relay server/workers/clusters/pairing.ts:271-310`).
+- No tenant admin actions. Every `/api/…` console route requires a browser session (viewer,
+  operator or admin) (`relay server/workers/clusters/routes.ts:363-395`,
+  `relay server/workers/installations/routes.ts:96-145`), and the machine/agent routes
+  treat any `Authorization` header or cookie as a 401
+  (`relay server/workers/clusters/routes.ts:118-121`,
+  `relay server/workers/installations/routes.ts:66-70`,
+  `relay server/workers/installations/README.md:63-66`). The key cannot approve or
+  reissue installations, call the admin `/api/infrastructure/installations/:id/revoke`,
+  resize slots, set egress destinations or use console agent-management actions. It **can
+  revoke its own installation** through the tool uninstall endpoint above (denial of service),
+  and a takeover can obtain credentials for new authorized worker launches as described above;
+  neither grants authority over other installations.
+
+## 6. Revoke and rotate
+
+The owner revokes at the hub as an admin: `POST /api/infrastructure/installations/:id/revoke`
+(`relay server/workers/installations/routes.ts:139-144`) → `revokeInstallation`
+(`relay server/workers/installations/management.ts:333-415`). The body is
+`RevokeInstallation {operationId, reason}` with `reason` one of `decommissioned`,
+`suspected-compromise`, `recovery` or `other`
+(`relay server/workers/installations/README.md:86`); admin membership is rechecked at
+commit (`relay server/workers/installations/README.md:75`). The operation is idempotent
+per (actor, operationId) (`relay server/workers/installations/management.ts:84-137`), and
+revoking an already-revoked installation is a 409
+(`relay server/workers/installations/management.ts:364-368`). There is no console
+wording: the installations code ships no UI
+(`relay server/workers/installations/README.md:191-194`); this is an admin API call.
+
+What happens to running agents:
+
+- The installation row is taken `FOR UPDATE`, so revocation waits for and then invalidates any
+  in-flight authentication; state becomes `revoked` and the enrollment token hash/expiry are
+  cleared (`relay server/workers/installations/management.ts:327-376`).
+- Every incarnation is retired
+  (`relay server/workers/installations/management.ts:377-380`), and every worker bus key
+  minted under this installation is revoked
+  (`relay server/workers/installations/management.ts:381-385`).
+- All further agent authentication — enrollment, takeover, and every incarnation-signed
+  control-channel call — fails 401 `installation_unauthenticated`
+  (`relay server/workers/installations/auth.ts:305,337,527`).
+- Tool-side `record` and `bundle` return 409 `installation_revoked`
+  (`relay server/workers/clusters/routes.ts:252-256,270-274`); an open pairing request
+  for that key is marked expired and the key can never pair again
+  (`relay server/workers/clusters/pairing.ts:271-310`).
+- What happens to running worker Pods after an administrator revoke
+  (`POST /api/infrastructure/installations/:id/revoke` with reason `suspected-compromise`):
+  agent authentication is blocked, so the infrastructure agent can no longer renew
+  execution leases; each agent's Router key is revoked by the hub's sweeper
+  (`relay server/workers/clusters/router-keys.ts:349-363`, authority withdrawn when the
+  installation is revoked); each agent's container guard stops its harness when the
+  lease expires (lease 300 s). The Pods themselves stay until the operator runs the
+  explicit on-cluster teardown below; hub revocation and teardown are both required.
+
+Rotation. There is no in-place key-rotation endpoint. The only credential reissue the code
+provides is the enrollment token: `POST /api/infrastructure/installations/:id/enrollment-token`
+(`relay server/workers/installations/routes.ts:126-135`,
+`relay server/workers/installations/management.ts:247-315`) replaces an unused
+(lost or expired) one-use token while the installation is still `approved`
+(`relay server/workers/installations/README.md:85`) — it does not rotate the key. The
+code's path to a new key is revoke + fresh approval: "Revoke the old installation
+(`reason: recovery`), reconcile external inventory, approve a new record, and enroll with a
+new installation key" (`relay server/workers/installations/README.md:169-185`). For suspected
+compromise in this environment, follow this order:
+
+1. Revoke at the hub through the admin API above with `reason: suspected-compromise`.
+2. Remove the environment's Kustomization path/reference from Git, or suspend its Flux
+   Kustomization, and confirm reconciliation has stopped so Flux cannot recreate old objects.
+   Keep the old rendered directory available locally for teardown. With `spec.prune: false`,
+   removing it from Git does not delete the live objects.
+3. Explicitly delete the environment with kubectl, which does not depend on the hub:
+   `kubectl --context <context> delete -k <old path> --ignore-not-found`, then
+   `kubectl --context <context> delete namespace relay-<inst8>-control --ignore-not-found`.
+   The second command also covers the connector-created control namespace if the rendered set
+   is incomplete or already partly removed. Do not rely on `relay-connector cluster
+   uninstall` here: the installation is already revoked at the hub (step 1), tool-signed
+   calls then answer 409 `installation_revoked`, and whether uninstall completes in that
+   state on a GitOps environment is not established. Keep `cluster uninstall` for a planned
+   decommission, run while the installation is still valid (it revokes at the hub and deletes
+   the recorded objects by UID, `relay connector/src/cluster/ops.rs:704-750`).
+4. Confirm the old **cluster-scoped** ClusterRole and ClusterRoleBinding
+   `relay-<inst8>-agent`, ValidatingAdmissionPolicy and ValidatingAdmissionPolicyBinding
+   `relay-<inst8>-pod-contract`, control namespace, and all old slot namespaces (including s00
+   and any retired slots) are gone; remove any survivors explicitly. Namespaced deletion does
+   not remove cluster-scoped RBAC/admission objects. Runtime objects in (c) do not all carry
+   the `relay-<inst8>-` prefix; deleting their namespaces removes them, including their Secrets,
+   fence and Lease.
+5. Run a fresh `cluster render` to a **new output/Kustomization path**. The connector generates
+   a new key and installation ID (`relay server/workers/clusters/pairing.ts:290-310`), with
+   fresh admin pairing approval and enrollment token
+   (`relay server/workers/clusters/pairing.ts:873-884`). Review the new Flux PR, retain
+   `spec.prune: false`, and check renderer v3 and placement before reconciling; then run
+   `verify --apply` (`relay skills/relay-cluster/SKILL.md:82-93`).
+
+## 7. Day-2 commands
+
+Use **relay-connector v0.18.0 or later (renderer v3)** for every command below; older connectors
+may reject `--placement-runtime-class` or render without placement. Before reconciling, confirm
+`rendererVersion` 3 and the intended placement in `cluster verify` and the approval card
+(section 3). Keep the same context and settings as the original render
+(`relay-connector cluster render --url … --name ailab-k8s-1 --context … --slots 4
+--output … --placement-runtime-class relay-gvisor`), except use the newly approved `--slots N`
+when resizing. The generated README supplies the general workflow
+(relay connector/src/cluster/render.rs); for this environment, `spec.prune: false` means
+"commit the additions and deletions, reconcile" updates Git and applies desired objects but
+does not delete retired live objects. The operator must remove those explicitly as below.
+
+- After each reconcile: `relay-connector cluster verify --apply --name ailab-k8s-1` — adopts
+  the reconciled object UIDs, deletes the enrollment Secret and reports to the hub. If the
+  enrollment token expired before reconciliation, rerun render with `--refresh-enrollment`
+  first (relay connector/src/cluster/render.rs).
+- Pause: rerun the same render command with `--paused`, commit and reconcile, then
+  `relay-connector cluster pause --name ailab-k8s-1 --delete-only`; Flux suspension alone
+  stops nothing (relay connector/src/cluster/render.rs).
+- Resume: rerun render without `--paused`, commit and reconcile, then
+  `relay-connector cluster verify --apply --name ailab-k8s-1`; this restores approved quotas
+  and `paused=false` by updating rendered objects, with no Flux deletion. Complete any pending
+  shrink's explicit removal first; removed agents do not restart, and imperative resume or
+  `--hard` is refused on a GitOps environment (relay connector/src/cluster/render.rs).
+- Shrink: first an admin requests `POST /api/clusters/:installationId/resize` with the new
+  slot count `N` and approves the resulting definition revision
+  (`relay server/workers/clusters/routes.ts:422-432`,
+  `relay server/workers/clusters/definitions.ts:179-210,252-285`). If the result is `draining`,
+  finish draining the retired slots and obtain the approved revision before proceeding.
+  Suspend Flux reconciliation, then run `relay-connector cluster verify --name ailab-k8s-1
+  --prune-slots`: the renderer refuses to rerender while retired namespaces still exist
+  (relay connector/src/cluster/revisions.rs). This command deletes only recorded Namespace
+  UIDs absent from the newly approved bundle, cascading into their remaining namespaced
+  contents (slot RBAC, NetworkPolicy, ResourceQuota, accepted system objects and runtime Secrets).
+  It refuses any Pod or PVC and any other object not accepted by its ownership inventory,
+  confirms zero creation quotas for PVCs and discovered resources except Events, rechecks
+  emptiness, then deletes and waits for the namespace to disappear; a changed UID or
+  unconfirmed fence leaves that namespace intact
+  (relay connector/src/cluster/revisions.rs). It does not delete cluster-scoped objects or the
+  still-approved control/slot namespaces. Then rerender with **`--slots N`**, commit additions
+  and deletions **and `.relay-render-inventory.json`**, resume reconciliation on that Git
+  revision, and run `verify --apply`. The explicit command already removed the retired slots;
+  Flux with `spec.prune: false` only applies the remaining desired set
+  (relay connector/src/cluster/render.rs, relay connector/src/cluster/revisions.rs).
+- Check: repeat the same render command and settings with `--check` — no writes; it fetches
+  the current approved revision from the authenticated M2 `/bundle` endpoint, rechecks every
+  image signature and compares every byte and directory entry
+  (relay connector/src/cluster/render.rs).
+- `verify` and `render --check` compare object content and recorded UIDs, not field managers:
+  Relay CI's GitOps smoke (`relay scripts/cluster-e2e-gitops.sh`) applies the rendered
+  objects with a separate field manager (`relay-gitops-smoke`) and then runs `verify --apply`.
+  Objects applied by `kustomize-controller` are accepted the same way.
