@@ -173,8 +173,13 @@ k8s-auth proof).
   config's `secretboxEncryptionSecret` (Talos generates and enables it; this note previously said otherwise).
   That protects a bare etcd snapshot. It does not protect a control-plane disk or machine-config read (the
   secretbox key is in the machine config, the Terraform state and the SOPS recovery bundle), and it does not
-  protect API-level backups: Velero's daily and weekly schedules include the `openbao` namespace, so
-  `openbao-keys` is in the same off-site backup as the vault's storage (raised with the owner 2026-12-04).
+  protect API-level backups (next item).
+- **Open, decision pending (raised with the owner 2026-12-04):** Velero's daily and weekly schedules include
+  the `openbao` namespace, so `openbao-keys` (cluster id and unseal key) is in the same off-site backup as the
+  vault's storage. Anyone with that backup can unseal the copy, so this is not an accepted state. Candidate fix
+  for the owner to accept or reject: keep `openbao-keys` out of those schedules (a label
+  `velero.io/exclude-from-backup=true` on that Secret, or an `excludedResources`/label-selector rule in the
+  schedules) and rely on the SOPS escrow copy `kubernetes/infra/openbao-unseal.sops.yaml` for recovery.
 
 ## Raft snapshot (before ANY server upgrade or risky change)
 
