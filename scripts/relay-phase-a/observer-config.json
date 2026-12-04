@@ -82,6 +82,11 @@
     "release": "v0.17.0",
     "imageDigest": "sha256:35a8c26fc0307ddf7ce6a70509ceea309130bb9d7a77b9bfcfe10b98c425daad",
     "source": "69250e2828adf7e09e3b2cf8d28f73a5001d7513"
+   },
+   {
+    "release": "v0.17.1",
+    "imageDigest": "sha256:392f90da5dabbdfc439c10186c7573e1cc122382130cb753938038c3c11d4cb8",
+    "source": "6b2bf426da7bdab816ba2d603a819500c849c5e2"
    }
   ]
  },
