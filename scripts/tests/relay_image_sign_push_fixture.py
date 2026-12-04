@@ -1,5 +1,5 @@
-"""Push one minimal OCI image (an empty layer and a config) to a plain-HTTP test registry under the three signed
-Relay repository names, and print its manifest digest. Used only by test-relay-image-sign-e2e.sh, inside the signer
+"""Push one minimal OCI image (an empty layer and a config) to a plain-HTTP test registry under every signed Relay
+repository name (v0.17's three and v0.18's relay/worker-runtime-pi), and print its manifest digest. Used only by test-relay-image-sign-e2e.sh, inside the signer
 container on the test network, so the test needs no docker push and no image from outside the pinned set."""
 import hashlib
 import io
@@ -38,7 +38,7 @@ config = json.dumps({"architecture": "amd64", "os": "linux",
                      "rootfs": {"type": "layers", "diff_ids": ["sha256:" + hashlib.sha256(layer).hexdigest()]}},
                     separators=(",", ":")).encode()
 digests = set()
-for name in ("worker-runtime", "infrastructure-agent", "egress-proxy"):
+for name in ("worker-runtime", "infrastructure-agent", "egress-proxy", "worker-runtime-pi"):
     repo = f"relay/{name}"
     c = blob(repo, config)
     c["mediaType"] = "application/vnd.oci.image.config.v1+json"

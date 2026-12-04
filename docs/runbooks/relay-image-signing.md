@@ -1,8 +1,8 @@
 # Relay release image signing
 
 Relay's environment tool (relay-connector) and the hub refuse an image digest unless it carries a
-cosign signature from a pinned public key. The operator signs each Relay release's three images
-(`registry.chifor.me/relay/{worker-runtime,infrastructure-agent,egress-proxy}`) from the workstation;
+cosign signature from a pinned public key. The operator signs each Relay release's images from the
+workstation (the release line's set; see [Signed images per release line](#signed-images-per-release-line));
 the private keys never leave OpenBao. Design v2 was cross-reviewed (codex and Fable) and approved by the
 owner on 2026-12-01.
 
@@ -65,20 +65,41 @@ Every signature is an audited Transit call (the OpenBao audit log records the to
 - **Loss (a vault wipe without a snapshot).** `openbao-recovery.md`, the TRANSIT row: the Job creates new
   keys, which verify nothing until Relay pins them. Do not sign until it does.
 
+## Signed images per release line
+
+Which images a release signs is decided per release line (`v<major>.<minor>`) in
+`SIGNED_REPOS_BY_LINE` (`scripts/relay-image-sign.py`), in the order the release asset's `signedImages` lists them:
+
+| Line | Signed images, in order |
+|---|---|
+| v0.17 | `relay/worker-runtime`, `relay/infrastructure-agent`, `relay/egress-proxy` |
+| v0.18 | the same three, then `relay/worker-runtime-pi` (last) |
+
+The control-plane (hub) image is never signed. A tag whose line is not in the table is **refused** before any
+credential or network call. Lines are never inherited, so each new minor line is a reviewed decision. To add one,
+agree the set and its order with the console owner, then change, in one PR:
+
+1. `SIGNED_REPOS_BY_LINE` in `scripts/relay-image-sign.py`;
+2. its copy `REPOS_BY_LINE` in `scripts/relay-image-sign-driver.py`
+   (`test_driver_and_signer_agree_on_the_repositories` keeps them equal);
+3. if it adds a repository, `relay-signer`'s list in `ansible/roles/registry_zot/defaults/main.yml`, which is the
+   union of every line's set (the zot tests read it from the signer). Deploy it with `just registry` before
+   signing: an access-control change reloads zot in place.
+
 ## Signing a release
 
 From an ailab checkout on a reviewed `main`, with docker running and `kubectl --context admin@ai` working:
 
 ```sh
-python scripts/relay-image-sign.py plan v0.16.0              # every check; prints the frozen plan
-python scripts/relay-image-sign.py sign v0.16.0 --execute    # the same, then sign and verify
+python scripts/relay-image-sign.py plan v0.18.0              # every check; prints the frozen plan
+python scripts/relay-image-sign.py sign v0.18.0 --execute    # the same, then sign and verify
 ```
 
 `plan` touches no secret. It FREEZES each input once and refuses (exit 1, `REFUSED: <reason>`) unless every
 check holds:
 
-1. **Tag.** `v<major>.<minor>.<patch>`, annotated, resolved once to its tag object and commit SHA. Only the SHA
-   is used after that.
+1. **Tag.** `v<major>.<minor>.<patch>` on a line in the table above, annotated, resolved once to its tag object
+   and commit SHA. Only the SHA is used after that.
 2. **Release PR.** The commit is the merge of a PR into `release/v<major>.<minor>`. That branch must be
    protected (the `release/*` rule, `scripts/owner-ops/relay-release-protection.ops`, applied 2026-12-01). A
    review bot or the owner merged the PR (a release PR that changes `keys.rs` or `cosign.rs`, protected files, can
@@ -87,12 +108,12 @@ check holds:
    dismissed nor stale.
 3. **Asset.** Exactly one `deployment-images-<run>.json` on the published release. It is downloaded once by its
    attachment UUID, size-checked and hashed. `version` must be the tag, `sourceCommit` the SHA and `runId`
-   `<run>`. Its `signedImages` must list exactly `relay/worker-runtime`, `relay/infrastructure-agent` and
-   `relay/egress-proxy`, in that order. Each entry is `{repo, digest, image}`: `digest` is `sha256:<64 hex>`, and
+   `<run>`. Its `signedImages` must list exactly the line's images, in the table's order. Each entry is
+   `{repo, digest, image}`: `digest` is `sha256:<64 hex>`, and
    `image` is exactly `registry.chifor.me/<repo>@<digest>`. The top-level `image`/`tag` belong to the
    control-plane image, which is not signed. A release without `signedImages` (anything before v0.17.0) is refused.
 4. **Provenance.** Run `<run>` is a successful `push` run of `release.yaml@refs/tags/<tag>` at the SHA, with every
-   job successful. From v0.17.0 that run builds all three images from the tag commit with `--no-cache`. Its job
+   job successful. From v0.17.0 that run builds every signed image from the tag commit with `--no-cache`. Its job
    logs carry exactly one `IMAGE <repo> <digest>` line per signed image, with the asset's digest, and no other
    `IMAGE` line.
 5. **Key list.** Relay's `connector/src/cluster/keys.rs` at the SHA has a `PRODUCTION_KEYS` array of exactly two
@@ -112,7 +133,8 @@ check holds:
 - starts the container with both secrets on STDIN: read-only root, a 16 MiB tmpfs, no capabilities, no core dumps,
   nothing secret in its environment, argv or a file outside the tmpfs.
 
-`scripts/relay-image-sign-driver.py`, inside the container, verifies FIRST (anonymously, with the active key and
+`scripts/relay-image-sign-driver.py`, inside the container, checks the request names exactly the line's images in
+order (its own copy of the table), then verifies FIRST (anonymously, with the active key and
 the annotations `repo`, `version` and `commit`) and skips an image that is already signed. It signs the rest with
 `cosign sign --key hashivault://relay-image-signing --tlog-upload=false` in the legacy `sha256-<digest>.sig` tag
 format, as `relay-signer`, then verifies each image again, anonymously. The token is revoked when the run ends,
@@ -121,21 +143,24 @@ whatever happened. A partial failure leaves the release partly signed, and a re-
 The run prints a JSON **receipt**: the frozen plan, each image's action and verify results, the token accessor,
 and the signer's images and ailab commit. Post it, unchanged, as a comment on ailab issue #2124 (the receipts
 log, which Relay writers cannot edit) and on the Relay release PR. Then send
-`SIGNED <tag>` with the three digests to the console owner on the bus; their release receipt waits for it.
+`SIGNED <tag>` with the signed digests to the console owner on the bus; their release receipt waits for it.
 
 Tests:
 
-- `scripts/tests/test_relay_image_sign.py`: every freeze check, each broken in turn against a fake forge, and the
-  driver's input checks.
+- `scripts/tests/test_relay_image_sign.py`: every freeze check, each broken in turn against a fake forge, for a
+  v0.17 and a v0.18 release (the Pi image missing, misplaced, unlogged, logged twice or absent from the registry);
+  unlisted lines refused before any forge call or credential; the driver's input checks.
 - `scripts/tests/test-relay-image-sign-e2e.sh`: runs real OpenBao, configured by the provision Job's own script,
   a throwaway registry and the pinned cosign. It checks that the sign-only token signs, that each signature
   verifies with the active key and not the standby, the `.sig` tags, idempotence, that the annotations bind the
-  version, and that a token without the policy cannot sign.
+  version, that a token without the policy cannot sign, and the per-line sets: v0.17 signs three and leaves the Pi
+  image alone, v0.18 signs four with the Pi image last, and other sets or lines are refused.
 
 ## Registry
 
-`relay-signer` (`registry_zot_scoped_push_users`) may read, create and update exactly `relay/worker-runtime`,
-`relay/infrastructure-agent` and `relay/egress-proxy`. The shared `ci` user cannot delete under `relay/**`
+`relay-signer` (`registry_zot_scoped_push_users`) may read, create and update exactly the union of every line's
+images: `relay/worker-runtime`, `relay/infrastructure-agent`, `relay/egress-proxy` and `relay/worker-runtime-pi`.
+The shared `ci` user cannot delete under `relay/**`
 (`registry_zot_ci_no_delete_repositories`). It can still overwrite a tag, which makes verification fail closed
 but cannot forge a signature. Retention keeps every `relay/**` tag, signatures included
 (`docs/runbooks/registry-cache.md`).
@@ -148,3 +173,6 @@ but cannot forge a signature. Retention keeps every `relay/**` tag, signatures i
 - Relay's side (pinned keys, owner-protected `keys.rs` and `cosign.rs`, annotation and minimum-version checks,
   no-cache builds, `IMAGE <repo> <digest>` lines in the tag-push run) lands with the Kubernetes-environments PRs.
   Until a release tag carries all of it, `plan` refuses, by design.
+- 2026-12-03/04: v0.17.0 and v0.17.1 signed (receipts on #2124).
+- 2026-12-04: per-line image sets; v0.18 adds `relay/worker-runtime-pi`, last. The planner, the driver and
+  `relay-signer`'s scope changed together; unlisted lines are refused.

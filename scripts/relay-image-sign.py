@@ -1,9 +1,12 @@
 #!/usr/bin/env python3
-"""relay-image-sign.py: sign one Relay release's three images. docs/runbooks/relay-image-signing.md.
+"""relay-image-sign.py: sign one Relay release's images. docs/runbooks/relay-image-signing.md.
 
-  python scripts/relay-image-sign.py plan v0.16.0               every check; prints the frozen plan; no secret touched
-  python scripts/relay-image-sign.py sign v0.16.0               the same, then says what --execute would do
-  python scripts/relay-image-sign.py sign v0.16.0 --execute     mint a token, sign, verify, print the receipt
+  python scripts/relay-image-sign.py plan v0.18.0               every check; prints the frozen plan; no secret touched
+  python scripts/relay-image-sign.py sign v0.18.0               the same, then says what --execute would do
+  python scripts/relay-image-sign.py sign v0.18.0 --execute     mint a token, sign, verify, print the receipt
+
+Which images a release signs is decided per release LINE (v<major>.<minor>), in SIGNED_REPOS_BY_LINE: v0.17 signs three,
+v0.18 adds relay/worker-runtime-pi as the fourth and last. A line that is not listed is refused before any network call.
 
 Design v2 (owner-approved 2026-12-01; cross-reviewed by codex and Fable). A signature means: the reviewed release's
 tag-push CI run produced this digest. So the plan FREEZES each input exactly once, and signing uses only the frozen
@@ -13,9 +16,9 @@ values:
      review bot or the owner (a key-list change can only be owner-merged), whose head (the commit's second parent)
      both bots approved, by account id, at that exact head;
   3. the asset: exactly one deployment-images-<run>.json on the release, downloaded once by its attachment uuid and
-     hashed; version == tag, sourceCommit == SHA, runId == <run>; its `signedImages` lists exactly the three
+     hashed; version == tag, sourceCommit == SHA, runId == <run>; its `signedImages` lists exactly the release line's
      repositories in order, each {repo, digest sha256:<64>, image == registry.chifor.me/<repo>@<digest>} (from v0.17.0;
-     earlier releases have no signedImages and are refused);
+     earlier releases have no signedImages and no line entry, and are refused);
   4. provenance: run <run> is a successful tag-PUSH run of release.yaml at that SHA, and its job logs carry exactly one
      `IMAGE <repo> <digest>` line per signed image and no other IMAGE line;
   5. the key list: connector/src/cluster/keys.rs at the SHA has a PRODUCTION_KEYS array of exactly the two Transit keys
@@ -51,7 +54,15 @@ FORGE = "https://git.chifor.me"
 API = FORGE + "/api/v1"
 EXPECTED_FORGE_USER = "workstation-bot"
 REGISTRY = "registry.chifor.me"
-SIGNED_REPOS = ("relay/worker-runtime", "relay/infrastructure-agent", "relay/egress-proxy")
+# The images each release LINE signs, in the order of the release asset's `signedImages` (bus 2614/2619/2629). v0.18.0
+# adds the Pi worker runtime, LAST. A line with no entry is REFUSED, never inherited: each new minor line is a reviewed
+# change here AND in the driver's copy (REPOS_BY_LINE; test_driver_and_signer_agree_on_the_repositories), and in the
+# relay-signer registry scope (ansible/roles/registry_zot/defaults/main.yml) when it adds a repository.
+_LINE_V017 = ("relay/worker-runtime", "relay/infrastructure-agent", "relay/egress-proxy")
+SIGNED_REPOS_BY_LINE = {
+    (0, 17): _LINE_V017,
+    (0, 18): _LINE_V017 + ("relay/worker-runtime-pi",),
+}
 # Review bots by ACCOUNT ID (a re-created account with the same name is not the reviewer): GET /users/<login>.
 BOTS = {47: "reviewer-claude", 48: "reviewer-codex"}
 # Who may MERGE the release PR: a review bot, or the owner (chifor, id 3). The `release/*` rule makes keys.rs and
@@ -152,14 +163,27 @@ def q(s: str) -> str:
 
 # ---- formats agreed with the console owner (bus 2614, 2619, 2629) -----------------------------------------------------
 
-def extract_images(doc: dict) -> dict:
-    """{repo: digest} from the asset's `signedImages`: exactly the three repositories, in SIGNED_REPOS order, each
+def signed_repos(tag: str) -> tuple:
+    """The repositories `tag`'s release line signs, in order (SIGNED_REPOS_BY_LINE). Refuses a malformed tag and a line
+    with no entry. Pure: no network, so main() calls it before any credential is fetched."""
+    m = TAG_RE.fullmatch(tag)
+    require(m is not None, f"{tag!r} is not a release tag vMAJOR.MINOR.PATCH")
+    line = (int(m.group(1)), int(m.group(2)))
+    known = ", ".join(f"v{a}.{b}" for a, b in sorted(SIGNED_REPOS_BY_LINE))
+    require(line in SIGNED_REPOS_BY_LINE,
+            f"release line v{line[0]}.{line[1]} has no signed image set (known: {known}); a new line needs an entry in "
+            "SIGNED_REPOS_BY_LINE and in the driver's REPOS_BY_LINE")
+    return SIGNED_REPOS_BY_LINE[line]
+
+
+def extract_images(doc: dict, repos: tuple) -> dict:
+    """{repo: digest} from the asset's `signedImages`: exactly `repos` (the release line's set), in that order, each
     {repo, digest, image} with image == "registry.chifor.me/" + repo + "@" + digest. The top-level image/tag belong to
     the control-plane image, which is not signed. Releases before v0.17.0 have no signedImages and are refused."""
     entries = doc.get("signedImages")
     require(isinstance(entries, list), "the asset has no signedImages list (a release before v0.17.0?)")
-    require([e.get("repo") if isinstance(e, dict) else None for e in entries] == list(SIGNED_REPOS),
-            f"signedImages does not list exactly {list(SIGNED_REPOS)} in that order")
+    require([e.get("repo") if isinstance(e, dict) else None for e in entries] == list(repos),
+            f"signedImages does not list exactly {list(repos)} in that order")
     out = {}
     for e in entries:
         require(set(e) == {"repo", "digest", "image"}, f"signedImages entry {e.get('repo')} is not {{repo, digest, image}}")
@@ -258,8 +282,8 @@ def manifest_digest(repo: str, digest: str, opener=None) -> str:
 
 
 def build_plan(forge: Forge, tag: str, pinned: dict, registry_check=manifest_digest) -> dict:
+    repos = signed_repos(tag)   # refuses a malformed tag or an unlisted line before any forge call
     m = TAG_RE.fullmatch(tag)
-    require(m is not None, f"{tag!r} is not a release tag vMAJOR.MINOR.PATCH")
     branch = f"release/v{m.group(1)}.{m.group(2)}"
 
     # 1. the tag, frozen to its tag object and commit
@@ -319,7 +343,7 @@ def build_plan(forge: Forge, tag: str, pinned: dict, registry_check=manifest_dig
     require(doc.get("version") == tag, "the asset's version is not the tag")
     require(doc.get("sourceCommit") == sha, "the asset's sourceCommit is not the tagged commit")
     require(str(doc.get("runId")) == run_id, "the asset's runId is not its file name's")
-    images = extract_images(doc)
+    images = extract_images(doc, repos)
 
     # 4. provenance: the reviewed workflow's tag-push run at that commit logged each digest
     run = forge.api(f"/repos/{RELAY}/actions/runs/{run_id}")
@@ -354,7 +378,7 @@ def build_plan(forge: Forge, tag: str, pinned: dict, registry_check=manifest_dig
         "releasePr": pr_number, "releasePrHead": head, "approvals": approvals, "mergedBy": MERGERS[merged_by],
         "asset": {"name": asset["name"], "uuid": asset["uuid"], "sha256": asset_sha256},
         "run": int(run_id),
-        "images": [{"repo": r, "digest": images[r]} for r in SIGNED_REPOS],
+        "images": [{"repo": r, "digest": images[r]} for r in repos],
         "keys": {slot: pem_fingerprint(pem) for slot, pem in pinned.items()},
     }
 
@@ -512,6 +536,7 @@ def main(argv: list) -> int:
         return 2
     mode, tag, do_it = argv[0], argv[1], "--execute" in argv[2:]
     try:
+        signed_repos(tag)   # an unlisted release line is refused before any credential or network call
         pinned = load_pinned_keys()
         plan = build_plan(Forge.from_git_credentials(), tag, pinned)
         print(json.dumps({"plan": plan}, indent=1))

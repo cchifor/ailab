@@ -9,8 +9,8 @@ document on stdin:
   {"vaultToken": "...",                  the per-run Transit token (policy relay-image-signer)
    "registry": "registry.chifor.me",
    "registryUser": "relay-signer", "registryPassword": "...",
-   "version": "v0.16.0", "commit": "<40 hex>",
-   "images": [{"repo": "relay/worker-runtime", "digest": "sha256:..."}, ...],
+   "version": "v0.18.0", "commit": "<40 hex>",
+   "images": [{"repo": "relay/worker-runtime", "digest": "sha256:..."}, ...],   exactly the version's line set, in order
    "keys": {"active": "<SPKI PEM>", "standby": "<SPKI PEM>"},
    "insecureRegistry": false}            true ONLY in the end-to-end test (a plain-HTTP throwaway registry)
 
@@ -34,8 +34,15 @@ WORK = "/run/signer"
 ACTIVE_KMS = "hashivault://relay-image-signing"
 DIGEST_RE = re.compile(r"sha256:[0-9a-f]{64}")
 SHA_RE = re.compile(r"[0-9a-f]{40}")
-TAG_RE = re.compile(r"v\d+\.\d+\.\d+")
-REPOS = ("relay/worker-runtime", "relay/infrastructure-agent", "relay/egress-proxy")
+TAG_RE = re.compile(r"v(\d+)\.(\d+)\.(\d+)")
+# The images each release LINE signs, in order: a copy of scripts/relay-image-sign.py's SIGNED_REPOS_BY_LINE (this file
+# runs alone inside the signer container; test_driver_and_signer_agree_on_the_repositories keeps the two equal). A line
+# with no entry is refused.
+_LINE_V017 = ("relay/worker-runtime", "relay/infrastructure-agent", "relay/egress-proxy")
+REPOS_BY_LINE = {
+    (0, 17): _LINE_V017,
+    (0, 18): _LINE_V017 + ("relay/worker-runtime-pi",),
+}
 # The format Relay's verifier reads (bus 2614/2619): cosign v2 defaults, spelled out so a default change cannot move it.
 FORMAT_FLAGS = ["--new-bundle-format=false", "--use-signing-config=false", "--tlog-upload=false"]
 TIMEOUT = 300
@@ -58,9 +65,14 @@ def load_request(raw: str) -> dict:
             fail(f"missing {key}")
     if not TAG_RE.fullmatch(req["version"]) or not SHA_RE.fullmatch(req["commit"]):
         fail("version or commit malformed")
+    m = TAG_RE.fullmatch(req["version"])
+    repos = REPOS_BY_LINE.get((int(m.group(1)), int(m.group(2))))
+    if repos is None:
+        fail(f"release line of {req['version']} has no signed image set")
     images = req.get("images")
-    if not isinstance(images, list) or sorted(i.get("repo") for i in images if isinstance(i, dict)) != sorted(REPOS):
-        fail("images must name exactly the three signed repositories")
+    if (not isinstance(images, list) or not all(isinstance(i, dict) for i in images)
+            or [i.get("repo") for i in images] != list(repos)):
+        fail(f"images must name exactly the signed repositories of {req['version']}'s line, in order")
     for i in images:
         if not isinstance(i.get("digest"), str) or not DIGEST_RE.fullmatch(i["digest"]):
             fail(f"bad digest for {i.get('repo')}")
@@ -149,7 +161,7 @@ def main() -> None:
     token = req.pop("vaultToken")
     results = []
     ok = True
-    for image in sorted(req["images"], key=lambda i: REPOS.index(i["repo"])):
+    for image in req["images"]:   # load_request: exactly the line's repositories, in the line's order
         repo, digest = image["repo"], image["digest"]
         ref = f"{req['registry']}/{repo}@{digest}"
         ann = {"repo": repo, "version": req["version"], "commit": req["commit"]}
