@@ -14,19 +14,34 @@ The rendered Kustomization lives under `kubernetes/apps/clusters/ai/`
 
 ## 2. Ownership
 
-Three ownership sets. **Flux must never prune (a) or (c); do not "fix" them into Git and do not
-delete them as drift** (operator decision, 2026-12-04).
+Three ownership sets. The Flux `Kustomization` (`kustomize.toolkit.fluxcd.io/v1`) for
+`ailab-k8s-1` **must set `spec.prune: false`** (operator decision, 2026-12-04):
 
-### (a) Created directly by the connector — never in Git/Flux
+```yaml
+spec:
+  prune: false
+```
 
-All in `C = relay-<inst8>-control`:
+Flux must never delete objects in this environment. The control namespace and every slot
+namespace are in its rendered inventory (b); pruning a Namespace cascades into its children
+even when those children are absent from Flux's inventory. That would delete the installation
+key, enrollment Secret, install record, fence, Lease, and runtime Pods and Secrets in (a)/(c).
+Keeping those children out of Git is necessary but does not prevent namespace deletion.
+Intentional shrink uses `cluster verify --prune-slots` (section 7); teardown uses
+`cluster uninstall` or the explicit manual deletion in section 6. Neither relies on Flux
+pruning. Do not "fix" connector- or agent-owned objects into Git or delete them as drift.
 
-- Namespace `relay-<inst8>-control` — persisted before pairing approval.
+### (a) Created directly by the connector
+
+The connector creates `C = relay-<inst8>-control` before pairing approval; that Namespace is
+also rendered in (b). Its connector-owned contents are never in Git/Flux:
+
 - Secret `relay-<inst8>-installation-key` — the newly generated Ed25519 installation key.
 - Secret `relay-<inst8>-enrollment` — one-use enrollment token; deleted after enrollment.
 - ConfigMap `relay-<inst8>-install-record` — object UIDs, settings and approved-bundle baseline.
-- Ephemeral, pre-approval only: namespace `relay-<inst8>-np-probe` with its NetworkPolicy probe
-  children, deleted by UID and confirmed gone.
+
+Also created directly, pre-approval only: ephemeral namespace `relay-<inst8>-np-probe` with
+its NetworkPolicy probe children, deleted by UID and confirmed gone; never in Git/Flux.
 
 Neither Secret is written to the render output directory or to connector local state; do not
 export them to Git (relay connector/src/cluster/render.rs, relay skills/relay-cluster/SKILL.md:85-87).
@@ -69,11 +84,16 @@ independently in all six namespaces — the connector neither creates nor copies
 
 The agent's RBAC and its client allowlist scope it to exactly these objects plus a `GET` of the
 `kube-system` namespace (relay packages/infrastructure-agent/control-client.ts:145-164), and
-the agent cannot apply the installation's RBAC, policies or Deployments. Flux namespace
-pruning would cascade into these runtime objects, which is why they must stay out of the
-rendered inventory.
+the agent cannot apply the installation's RBAC, policies or Deployments. These runtime
+objects stay out of the rendered inventory; `spec.prune: false` also protects them from
+Flux deleting their rendered parent namespaces.
 
 ## 3. Placement
+
+Use **relay-connector v0.18.0 or later (renderer v3)**: `--placement-runtime-class` and the
+local placement pin require it. An older connector either rejects the flag or renders without
+placement. Before reconciling, the approval card and `relay-connector cluster verify` must
+show `rendererVersion` 3 and the intended placement below (operator requirement, 2026-12-04).
 
 The RuntimeClass `relay-gvisor` is managed by OpenTofu
 (`kubernetes/infra/agent-nodes/relay-workers.tf`), not Flux: handler `runsc`, nodeSelector
@@ -123,9 +143,10 @@ Reasoning:
 - The alternative — letting the Deployments fall through to the untainted control-plane nodes
   — would put hub-facing runc containers next to etcd (operator decision, 2026-12-04).
 
-The residual risk (hub impersonation via the installation key; section 5) is managed by
-revocation (operator decision, 2026-12-04). A separate control pool is a deferred, later
-input (operator decision, 2026-12-04).
+The residual risk includes impersonating the infrastructure agent to the hub, false reports,
+denial of service, and obtaining credentials of workers launched while the attacker holds the
+control channel (section 5). It is managed by revocation and reinstall (operator decision,
+2026-12-04). A separate control pool is a deferred, later input (operator decision, 2026-12-04).
 
 ## 5. What a stolen installation key can do at the hub
 
@@ -160,8 +181,8 @@ URL, `relay server/workers/clusters/routes.ts:178-199`):
   - report no drift for the current definition, which marks it applied
     (`readiness.ts:860`): false assurance that the cluster matches the approved bundle.
 
-  Treat a suspected key theft as compromise of this environment's health reporting: revoke
-  (below) and reinstall.
+  Treat a suspected key theft as compromise of this environment's reporting and control
+  channel, including credentials of new worker launches described below: revoke and reinstall.
 - `POST /infrastructure/v1/clusters/:installationId/bundle`
   (`relay server/workers/clusters/routes.ts:261-277`): returns the current approved
   bundle — the M2 endpoint `render --check` fetches, with signatures rechecked
@@ -204,10 +225,40 @@ signs it as well (`relay server/workers/installations/auth.ts:141-175`):
   `GET /infrastructure/v1/identity` (`relay server/workers/installations/routes.ts:82`),
   and health `pending`/`receipts`/`preflight`
   (`relay server/workers/clusters/routes.ts:299-332`) — are verified against the current
-  incarnation key only (`relay server/workers/installations/auth.ts:513-517`), which is
+  incarnation key only (`relay server/workers/installations/auth.ts:519-524`), which is
   established solely through the installation-signed registrations above
   (`relay server/workers/installations/README.md:155-160`). A stolen installation key
   alone cannot sign them, but the takeover above transfers that authority.
+
+After takeover, health `pending` returns check challenges, slots, expiries and bundle digests
+(`relay server/workers/clusters/readiness.ts:380-411`), while the incarnation-signed
+`POST /infrastructure/v1/offers/poll` delivers lifecycle instructions (including create/start),
+typed launch intent, grant ID/revision/digest references and, for new launches, an initial
+execution lease (`relay server/workers/operations/service.ts:559-617`,
+`relay packages/infrastructure-agent/hub-operations.ts:18-24`,
+`relay packages/infrastructure-protocol/operations.ts:24-98`,
+`relay packages/infrastructure-protocol/kubernetes-intent.ts:68-98`).
+Approved egress destinations are readable through the installation-key-signed `/bundle`
+definition; they are not fields of health `pending` or launch intent
+(`relay server/workers/clusters/egress.ts:230-268`,
+`relay packages/infrastructure-agent/cluster-definition.ts:64`).
+The infrastructure agent generates a one-use bootstrap token locally, registers only its hash,
+and writes the token plus supervisor binding/lease into an immutable Secret; the hub does not
+send connector, bus or Router credentials as that Secret's contents
+(`relay packages/infrastructure-agent/bootstrap.ts:139-157,210-231,294-323`).
+An attacker holding the incarnation can register and redeem bootstraps for new authorized
+launches it receives, choose the connector credential whose hash the hub registers, and receive
+the grant-scoped bus key and Router material when configured — obtaining credentials of agents
+launched while it holds the channel and allowing it to run as those workers elsewhere
+(`relay server/workers/bootstrap/service.ts:124-208,388-402`,
+`relay server/workers/bootstrap/redeem.ts:24-30,66-154`,
+`relay server/environments/enrollment.ts:290-310`).
+It can withhold work and falsify receipts, but cannot independently approve new work/grants,
+change the approved placement or egress definition, or acquire Kubernetes access through this
+channel; hijacked launches remain subject to the hub's live grant, lease and revocation checks
+(`relay packages/infrastructure-agent/hub-operations.ts:73-84`,
+`relay server/workers/clusters/start-jobs.ts:272-278,493-506`,
+`relay server/workers/bootstrap/redemption-authority.ts:93-143`).
 
 What the key cannot do:
 
@@ -229,8 +280,12 @@ What the key cannot do:
   treat any `Authorization` header or cookie as a 401
   (`relay server/workers/clusters/routes.ts:118-121`,
   `relay server/workers/installations/routes.ts:66-70`,
-  `relay server/workers/installations/README.md:63-66`). The key cannot approve,
-  reissue or revoke installations, resize slots, set egress destinations or manage agents.
+  `relay server/workers/installations/README.md:63-66`). The key cannot approve or
+  reissue installations, call the admin `/api/infrastructure/installations/:id/revoke`,
+  resize slots, set egress destinations or use console agent-management actions. It **can
+  revoke its own installation** through the tool uninstall endpoint above (denial of service),
+  and a takeover can obtain credentials for new authorized worker launches as described above;
+  neither grants authority over other installations.
 
 ## 6. Revoke and rotate
 
@@ -270,8 +325,7 @@ What happens to running agents:
   (`relay server/workers/clusters/router-keys.ts:349-363`, authority withdrawn when the
   installation is revoked); each agent's container guard stops its harness when the
   lease expires (lease 300 s). The Pods themselves stay until the operator runs the
-  on-cluster teardown (suspend the Flux source, then delete the environment's
-  namespaces), so do both.
+  explicit on-cluster teardown below; hub revocation and teardown are both required.
 
 Rotation. There is no in-place key-rotation endpoint. The only credential reissue the code
 provides is the enrollment token: `POST /api/infrastructure/installations/:id/enrollment-token`
@@ -281,22 +335,47 @@ provides is the enrollment token: `POST /api/infrastructure/installations/:id/en
 (`relay server/workers/installations/README.md:85`) — it does not rotate the key. The
 code's path to a new key is revoke + fresh approval: "Revoke the old installation
 (`reason: recovery`), reconcile external inventory, approve a new record, and enroll with a
-new installation key" (`relay server/workers/installations/README.md:169-185`). For this
-environment that means: revoke at the hub, delete the old `relay-<inst8>-*` objects, then run a
-fresh `cluster render` — the connector generates a new key, which yields a new installation ID
-and new object names
-(`relay server/workers/clusters/pairing.ts:290-310`), a new pairing code for admin
-approval, a new enrollment token from `collect`
-(`relay server/workers/clusters/pairing.ts:873-884`), and a new Flux PR (new Kustomization
-path) that must reconcile before `verify --apply`
-(`relay skills/relay-cluster/SKILL.md:82-93`).
+new installation key" (`relay server/workers/installations/README.md:169-185`). For suspected
+compromise in this environment, follow this order:
+
+1. Revoke at the hub through the admin API above with `reason: suspected-compromise`.
+2. Remove the environment's Kustomization path/reference from Git, or suspend its Flux
+   Kustomization, and confirm reconciliation has stopped so Flux cannot recreate old objects.
+   Keep the old rendered directory available locally for teardown. With `spec.prune: false`,
+   removing it from Git does not delete the live objects.
+3. Explicitly delete the environment: `relay-connector cluster uninstall --name ailab-k8s-1`
+   if the old local state is usable (recorded identities are deleted by UID;
+   `relay connector/src/cluster/ops.rs:704-750`). Otherwise use the original admin kubeconfig
+   context to run `kubectl --context <context> delete -k <old path> --ignore-not-found`, then
+   explicitly `kubectl --context <context> delete namespace relay-<inst8>-control
+   --ignore-not-found`. The latter also covers the connector-created control namespace if
+   the rendered set is incomplete or already partly removed.
+4. Confirm the old **cluster-scoped** ClusterRole and ClusterRoleBinding
+   `relay-<inst8>-agent`, ValidatingAdmissionPolicy and ValidatingAdmissionPolicyBinding
+   `relay-<inst8>-pod-contract`, control namespace, and all old slot namespaces (including s00
+   and any retired slots) are gone; remove any survivors explicitly. Namespaced deletion does
+   not remove cluster-scoped RBAC/admission objects. Runtime objects in (c) do not all carry
+   the `relay-<inst8>-` prefix; deleting their namespaces removes them, including their Secrets,
+   fence and Lease.
+5. Run a fresh `cluster render` to a **new output/Kustomization path**. The connector generates
+   a new key and installation ID (`relay server/workers/clusters/pairing.ts:290-310`), with
+   fresh admin pairing approval and enrollment token
+   (`relay server/workers/clusters/pairing.ts:873-884`). Review the new Flux PR, retain
+   `spec.prune: false`, and check renderer v3 and placement before reconciling; then run
+   `verify --apply` (`relay skills/relay-cluster/SKILL.md:82-93`).
 
 ## 7. Day-2 commands
 
-All commands use the same context and settings as the original render
+Use **relay-connector v0.18.0 or later (renderer v3)** for every command below; older connectors
+may reject `--placement-runtime-class` or render without placement. Before reconciling, confirm
+`rendererVersion` 3 and the intended placement in `cluster verify` and the approval card
+(section 3). Keep the same context and settings as the original render
 (`relay-connector cluster render --url … --name ailab-k8s-1 --context … --slots 4
---output … --placement-runtime-class relay-gvisor`); the generated README carries the same
-text (relay connector/src/cluster/render.rs).
+--output … --placement-runtime-class relay-gvisor`), except use the newly approved `--slots N`
+when resizing. The generated README supplies the general workflow
+(relay connector/src/cluster/render.rs); for this environment, `spec.prune: false` means
+"commit the additions and deletions, reconcile" updates Git and applies desired objects but
+does not delete retired live objects. The operator must remove those explicitly as below.
 
 - After each reconcile: `relay-connector cluster verify --apply --name ailab-k8s-1` — adopts
   the reconciled object UIDs, deletes the enrollment Secret and reports to the hub. If the
@@ -307,11 +386,29 @@ text (relay connector/src/cluster/render.rs).
   stops nothing (relay connector/src/cluster/render.rs).
 - Resume: rerun render without `--paused`, commit and reconcile, then
   `relay-connector cluster verify --apply --name ailab-k8s-1`; this restores approved quotas
-  and `paused=false`, removed agents do not restart, and imperative resume or `--hard` is
-  refused on a GitOps environment (relay connector/src/cluster/render.rs).
-- Shrink: suspend reconciliation, then `relay-connector cluster verify --name ailab-k8s-1
-  --prune-slots`; rerender, commit the additions and deletions, reconcile, then verify, and
-  commit `.relay-render-inventory.json` too (relay connector/src/cluster/render.rs).
+  and `paused=false` by updating rendered objects, with no Flux deletion. Complete any pending
+  shrink's explicit removal first; removed agents do not restart, and imperative resume or
+  `--hard` is refused on a GitOps environment (relay connector/src/cluster/render.rs).
+- Shrink: first an admin requests `POST /api/clusters/:installationId/resize` with the new
+  slot count `N` and approves the resulting definition revision
+  (`relay server/workers/clusters/routes.ts:422-432`,
+  `relay server/workers/clusters/definitions.ts:179-210,252-285`). If the result is `draining`,
+  finish draining the retired slots and obtain the approved revision before proceeding.
+  Suspend Flux reconciliation, then run `relay-connector cluster verify --name ailab-k8s-1
+  --prune-slots`: the renderer refuses to rerender while retired namespaces still exist
+  (relay connector/src/cluster/revisions.rs). This command deletes only recorded Namespace
+  UIDs absent from the newly approved bundle, cascading into their remaining namespaced
+  contents (slot RBAC, NetworkPolicy, ResourceQuota, accepted system objects and runtime Secrets).
+  It refuses any Pod or PVC and any other object not accepted by its ownership inventory,
+  confirms zero creation quotas for PVCs and discovered resources except Events, rechecks
+  emptiness, then deletes and waits for the namespace to disappear; a changed UID or
+  unconfirmed fence leaves that namespace intact
+  (relay connector/src/cluster/revisions.rs). It does not delete cluster-scoped objects or the
+  still-approved control/slot namespaces. Then rerender with **`--slots N`**, commit additions
+  and deletions **and `.relay-render-inventory.json`**, resume reconciliation on that Git
+  revision, and run `verify --apply`. The explicit command already removed the retired slots;
+  Flux with `spec.prune: false` only applies the remaining desired set
+  (relay connector/src/cluster/render.rs, relay connector/src/cluster/revisions.rs).
 - Check: repeat the same render command and settings with `--check` — no writes; it fetches
   the current approved revision from the authenticated M2 `/bundle` endpoint, rechecks every
   image signature and compares every byte and directory entry
