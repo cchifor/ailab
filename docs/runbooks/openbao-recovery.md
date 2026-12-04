@@ -166,9 +166,20 @@ k8s-auth proof).
   it does to `generate-root`; see "When to use" at the top); otherwise it is the wipe ceremony below.
 - The unseal key and the root token (before its revocation) live only in the `openbao` namespace. The
   unsealer reads the unseal key only.
-- **Accepted residual:** `openbao-keys` is an ordinary Kubernetes Secret. The cluster runs without etcd
-  encryption at rest, so the unseal key is recoverable from a raw etcd or disk read. Encrypting Secrets at rest
-  (or Talos disk encryption) would be a separate control-plane rolling change, not done.
+- **Accepted residual:** `openbao-keys` is an ordinary Kubernetes Secret. Secrets ARE encrypted at rest in
+  etcd: checked read-only on talos-cp1 on 2026-12-04, kube-apiserver runs with
+  `--encryption-provider-config=/system/secrets/kubernetes/kube-apiserver/encryptionconfig.yaml`, whose
+  `secrets` providers are `secretbox` first and `identity` only as the read fallback, keyed by the machine
+  config's `secretboxEncryptionSecret` (Talos generates and enables it; this note previously said otherwise).
+  That protects a bare etcd snapshot. It does not protect a control-plane disk or machine-config read (the
+  secretbox key is in the machine config, the Terraform state and the SOPS recovery bundle), and it does not
+  protect API-level backups (next item).
+- **Open, decision pending (raised with the owner 2026-12-04):** Velero's daily and weekly schedules include
+  the `openbao` namespace, so `openbao-keys` (cluster id and unseal key) is in the same off-site backup as the
+  vault's storage. Anyone with that backup can unseal the copy, so this is not an accepted state. Candidate fix
+  for the owner to accept or reject: keep `openbao-keys` out of those schedules (a label
+  `velero.io/exclude-from-backup=true` on that Secret, or an `excludedResources`/label-selector rule in the
+  schedules) and rely on the SOPS escrow copy `kubernetes/infra/openbao-unseal.sops.yaml` for recovery.
 
 ## Raft snapshot (before ANY server upgrade or risky change)
 

@@ -101,8 +101,23 @@ The RuntimeClass `relay-gvisor` is managed by OpenTofu
 `dedicated=relay-worker:NoSchedule`, and 80m CPU / 24Mi memory overhead per Pod. Only
 `relay-worker-1` matches it in this cluster (operator decision, 2026-12-04).
 
-The class is passed once, as `--placement-runtime-class relay-gvisor`, at render time
-(operator decision, 2026-12-04). The connector reads the RuntimeClass and resolves
+Placement is passed once, at render time, together with an explicit control placement
+(owner decision, 2026-12-04):
+
+```
+relay-connector cluster render ... \
+  --placement-runtime-class relay-gvisor \
+  --placement-control-node-selector ailab.io/agent-pool=true \
+  --placement-control-node-selector ailab.io/relay-worker-pool=false \
+  --placement-control-toleration dedicated=agent:NoSchedule
+```
+
+The worker placement (`--placement-runtime-class`) applies to agent, canary, probe and
+gate-baseline Pods. The control placement applies to the two control Deployments
+(infrastructure agent and egress proxy): the same trusted agent pool the researcher
+installation's agent uses, under runc. The connector refuses a worker placement without a
+control placement, so the control Deployments cannot silently land on relay-worker-1
+(relay PR #817). The connector reads the RuntimeClass and resolves
 handler, `scheduling.nodeSelector`, `scheduling.tolerations` and `overhead.podFixed` in Rust
 only; the approved definition carries the resolved shape (operator decision, 2026-12-04).
 The connector keeps a local pin (including absence): pin present ⇒ rendererVersion 3 and
@@ -118,35 +133,36 @@ Pods; slot Pods are submitted with the resolved selector and tolerations, Runtim
 admission adds the overhead, and the VAP pins the post-mutation shape (operator decision,
 2026-12-04).
 
-## 4. Accepted risk: control Deployments under runc on relay-worker-1
+## 4. Control and worker separation
 
-Accepted by the operator on 2026-12-04. The control Deployments `P-agent` (infrastructure
-agent) and `P-egress-proxy` carry no `runtimeClassName` (runc) but inherit the
-RuntimeClass's scheduling (selector + toleration), so both land on relay-worker-1, the only
-matching node (operator decision, 2026-12-04). They are pinned by the connector's
-`validate.rs` object checks, not by the VAP, whose binding selects slot namespaces only
-(operator decision, 2026-12-04).
+Owner decision, 2026-12-04, superseding the earlier accepted co-placement on relay-worker-1:
+the control Deployments `P-agent` (infrastructure agent) and `P-egress-proxy` run on the
+trusted agent pool (`ailab.io/agent-pool=true`, `ailab.io/relay-worker-pool=false`,
+toleration `dedicated=agent:NoSchedule`) under runc. relay-worker-1 runs only the gVisor
+workloads: agent, canary, probe and gate-baseline Pods. The connector pins the control
+placement and checks both Deployment templates against it (`validate.rs` object checks; the
+VAP binding selects slot namespaces only).
 
-Reasoning:
+What this protects:
 
-- A gVisor escape to host root on relay-worker-1 already reaches every slot Pod's mounted
-  bootstrap Secrets, because all slot Pods (s00…s04) run on that node (operator decision,
-  2026-12-04).
-- The same escape additionally reaches the installation key Secret and the agent
-  ServiceAccount's projected token, both scoped to this environment: the key is a
-  control-namespace Secret and the agent's Kubernetes RBAC is limited to a `kube-system`
-  read, fence/Lease/ConfigMap operations in `C`, and Pod/Secret get/create/delete in the
-  slots.
-- The VAP still shapes every slot Pod (operator decision, 2026-12-04), and the hub holds
-  no Kubernetes credential — pairing and verification exchange only public definitions and
-  observations, and the hub deployment disables ServiceAccount token automount.
-- The alternative — letting the Deployments fall through to the untainted control-plane nodes
-  — would put hub-facing runc containers next to etcd (operator decision, 2026-12-04).
+- A gVisor escape to host root on relay-worker-1 reaches the slot Pods on that node and their
+  mounted bootstrap Secrets, but no longer the installation key Secret or the agent
+  ServiceAccount's token, which live with the control Deployments on the agent pool.
+- So an escape on the worker node cannot take over the agent's control channel (section 5),
+  and cannot use that path to obtain credentials for agents launched anywhere afterwards.
+- It does not stop a persistent root compromise of relay-worker-1 from reading the bootstrap
+  Secrets of new slot Pods that are scheduled on that node, so agents launched there after the
+  compromise are still exposed. Treat a suspected escape as a compromise of the node: cordon
+  and drain relay-worker-1, revoke the affected agents (or the installation), and rebuild the
+  node before launching new agents on it.
 
-The residual risk includes impersonating the infrastructure agent to the hub, false reports,
-denial of service, and obtaining credentials of workers launched while the attacker holds the
-control channel (section 5). It is managed by revocation and reinstall (operator decision,
-2026-12-04). A separate control pool is a deferred, later input (operator decision, 2026-12-04).
+What it does not protect:
+
+- A compromise of the agent-pool node running `P-agent` still yields the installation key,
+  with the consequences in section 5: control-channel takeover, false reports, denial of
+  service, and credentials of agents launched while the attacker holds the channel.
+- The response is the same either way: the legitimate agent halting with `stale_incarnation`
+  is the signal; revoke at the hub (`reason: suspected-compromise`) and reinstall (section 6).
 
 ## 5. What a stolen installation key can do at the hub
 
