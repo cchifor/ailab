@@ -2200,3 +2200,121 @@ tests:
       - eval_time: 30m
         alertname: GatekeeperApiKeyUsed
         exp_alerts: []
+
+  # ======================================================= GatekeeperFleetApplyTokenMinted
+  # The counter is unlabelled and every pod exports it at 0 from boot (live 2026-12-04), so these
+  # fixtures START AT 0 on purpose: that is the real shape, not the lazily created series the header
+  # warns about. The fourth case is that lazily created shape (a pod whose first scrape already reads 1).
+  - interval: 1m
+    name: "one svc-fleet-apply mint on a running pod pages GatekeeperFleetApplyTokenMinted, and resolves 15m later"
+    input_series:
+      - series: 'gatekeeper_fleet_apply_mints_total{job="gatekeeper",namespace="strive-gatekeeper",pod="gatekeeper-aaa"}'
+        values: "0x19 1x50"
+      - series: 'gatekeeper_fleet_apply_mints_total{job="gatekeeper",namespace="strive-gatekeeper",pod="gatekeeper-bbb"}'
+        values: "0x70"
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: GatekeeperFleetApplyTokenMinted
+        exp_alerts: []
+      - eval_time: 22m
+        alertname: GatekeeperFleetApplyTokenMinted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "gatekeeper minted a svc-fleet-apply token (fleet App upgrade write client)"
+              description: >-
+                In the last 15 minutes gatekeeper_fleet_apply_mints_total rose, or first appeared above 0,
+                on a gatekeeper pod: a token was minted for svc-fleet-apply, the client that writes fleet
+                App upgrades. Expected only while the owner runs `fleet-app-upgrade.py apply` for an
+                approved digest; its record on the tracking issue gives the time. Otherwise the apply
+                secret (af/estate/strive-fleet) is in use outside the owner path: set
+                APP__AIRLOCK__FLEET_CLIENTS_ENABLED=false (an Airlock roll, no Gatekeeper window), then
+                rotate the secret and its registry hash. gatekeeper's WARNING log line
+                `fleet_apply_token_minted` names the client and tenant.
+      - eval_time: 30m
+        alertname: GatekeeperFleetApplyTokenMinted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "gatekeeper minted a svc-fleet-apply token (fleet App upgrade write client)"
+              description: >-
+                In the last 15 minutes gatekeeper_fleet_apply_mints_total rose, or first appeared above 0,
+                on a gatekeeper pod: a token was minted for svc-fleet-apply, the client that writes fleet
+                App upgrades. Expected only while the owner runs `fleet-app-upgrade.py apply` for an
+                approved digest; its record on the tracking issue gives the time. Otherwise the apply
+                secret (af/estate/strive-fleet) is in use outside the owner path: set
+                APP__AIRLOCK__FLEET_CLIENTS_ENABLED=false (an Airlock roll, no Gatekeeper window), then
+                rotate the secret and its registry hash. gatekeeper's WARNING log line
+                `fleet_apply_token_minted` names the client and tenant.
+      - eval_time: 36m
+        alertname: GatekeeperFleetApplyTokenMinted
+        exp_alerts: []
+      - eval_time: 60m
+        alertname: GatekeeperFleetApplyTokenMinted
+        exp_alerts: []
+
+  - interval: 1m
+    name: "no svc-fleet-apply mint: both pods at 0 for an hour never page"
+    input_series:
+      - series: 'gatekeeper_fleet_apply_mints_total{job="gatekeeper",namespace="strive-gatekeeper",pod="gatekeeper-aaa"}'
+        values: "0x70"
+      - series: 'gatekeeper_fleet_apply_mints_total{job="gatekeeper",namespace="strive-gatekeeper",pod="gatekeeper-bbb"}'
+        values: "0x70"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: GatekeeperFleetApplyTokenMinted
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: GatekeeperFleetApplyTokenMinted
+        exp_alerts: []
+      - eval_time: 70m
+        alertname: GatekeeperFleetApplyTokenMinted
+        exp_alerts: []
+
+  - interval: 1m
+    name: "a gatekeeper roll (old pod ends, new pod starts at 0) is not a mint"
+    input_series:
+      - series: 'gatekeeper_fleet_apply_mints_total{job="gatekeeper",namespace="strive-gatekeeper",pod="gatekeeper-aaa"}'
+        values: "0x30"
+      - series: 'gatekeeper_fleet_apply_mints_total{job="gatekeeper",namespace="strive-gatekeeper",pod="gatekeeper-ccc"}'
+        values: "_x31 0x40"
+    alert_rule_test:
+      - eval_time: 33m
+        alertname: GatekeeperFleetApplyTokenMinted
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: GatekeeperFleetApplyTokenMinted
+        exp_alerts: []
+
+  - interval: 1m
+    name: "a mint before a new pod's first scrape (its series appears at 1) pages through the new-series branch"
+    input_series:
+      - series: 'gatekeeper_fleet_apply_mints_total{job="gatekeeper",namespace="strive-gatekeeper",pod="gatekeeper-aaa"}'
+        values: "0x70"
+      - series: 'gatekeeper_fleet_apply_mints_total{job="gatekeeper",namespace="strive-gatekeeper",pod="gatekeeper-ddd"}'
+        values: "_x30 1x40"
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: GatekeeperFleetApplyTokenMinted
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: GatekeeperFleetApplyTokenMinted
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "gatekeeper minted a svc-fleet-apply token (fleet App upgrade write client)"
+              description: >-
+                In the last 15 minutes gatekeeper_fleet_apply_mints_total rose, or first appeared above 0,
+                on a gatekeeper pod: a token was minted for svc-fleet-apply, the client that writes fleet
+                App upgrades. Expected only while the owner runs `fleet-app-upgrade.py apply` for an
+                approved digest; its record on the tracking issue gives the time. Otherwise the apply
+                secret (af/estate/strive-fleet) is in use outside the owner path: set
+                APP__AIRLOCK__FLEET_CLIENTS_ENABLED=false (an Airlock roll, no Gatekeeper window), then
+                rotate the secret and its registry hash. gatekeeper's WARNING log line
+                `fleet_apply_token_minted` names the client and tenant.
+      - eval_time: 50m
+        alertname: GatekeeperFleetApplyTokenMinted
+        exp_alerts: []

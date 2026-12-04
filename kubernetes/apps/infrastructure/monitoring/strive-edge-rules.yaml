@@ -453,3 +453,37 @@ spec:
               refused), so API_KEYS_ENABLED is not false on at least one pod. Check the gatekeeper env on
               every pod and that the AG1a pin is still live. The expected `disabled` status (a key sent
               and ignored) does not page.
+    # Fleet App upgrade (platform docs/specs/fleet-app-upgrade: FR-15, decision D1, task T09). gatekeeper counts
+    # every token it mints for svc-fleet-apply, the one client that may WRITE fleet App upgrades, and logs a
+    # WARNING line `fleet_apply_token_minted` naming the client and tenant. The apply runs only from the
+    # owner-op host after the owner's `approve-fleet <digest>`, and its secret lives only in the owner-only
+    # OpenBao path af/estate/strive-fleet. So every mint is either that owner run or the apply secret in use
+    # somewhere else, and both are worth a notification. The platform runbook fleet-app-upgrade.md requires
+    # this alert before the clients are registered.
+    #
+    # gatekeeper_fleet_apply_mints_total is an UNLABELLED counter: every pod exports it at 0 from boot (seen
+    # live on both replicas 2026-12-04, before any fleet client existed), so increase() sees the first mint
+    # on a running pod. The second branch is the one case it cannot see: a pod whose first scrape already
+    # reads above 0 (a mint in its first seconds, before Prometheus sampled the 0), the same new-series
+    # branch as StriveTestBypassFromEdge above. Summed over pods: one alert per mint burst, resolved 15
+    # minutes after the last mint.
+    - name: strive-gatekeeper-fleet
+      rules:
+        - alert: GatekeeperFleetApplyTokenMinted
+          expr: |
+            sum(increase(gatekeeper_fleet_apply_mints_total{job="gatekeeper"}[15m])) > 0
+            or
+            count((gatekeeper_fleet_apply_mints_total{job="gatekeeper"} > 0) unless (last_over_time(gatekeeper_fleet_apply_mints_total{job="gatekeeper"}[1h] offset 15m))) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: "gatekeeper minted a svc-fleet-apply token (fleet App upgrade write client)"
+            description: >-
+              In the last 15 minutes gatekeeper_fleet_apply_mints_total rose, or first appeared above 0,
+              on a gatekeeper pod: a token was minted for svc-fleet-apply, the client that writes fleet
+              App upgrades. Expected only while the owner runs `fleet-app-upgrade.py apply` for an
+              approved digest; its record on the tracking issue gives the time. Otherwise the apply
+              secret (af/estate/strive-fleet) is in use outside the owner path: set
+              APP__AIRLOCK__FLEET_CLIENTS_ENABLED=false (an Airlock roll, no Gatekeeper window), then
+              rotate the secret and its registry hash. gatekeeper's WARNING log line
+              `fleet_apply_token_minted` names the client and tenant.
