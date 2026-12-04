@@ -22,8 +22,9 @@ images:
   # an older image's queries simply may or may not use. The older images read runs by column name (row['manifest_json']
   # and the like; the SELECT * reads in pipeline/diagnostics.py and pipeline/reassess.py index by name), so as_of is
   # harmless to them.
-  # Previous pin: re-pin sha256:5352c2b5f6019e694464f914221cb69cd93a3ab15b83cfb8e6bd286152058142 (main c6f54d94, #74;
-  # #75 adds no migration). Before it: b1e84de7a2b043ee8464bc86d279765b0cff9815319148cc745fa5729c1f6ecb (main a03bd568,
+  # Previous pin: re-pin sha256:d63caa32839ab471c507c48ed22428bfb62d17f20325cc94b81686082a2a2ee7 (main dbb57d4e, #75;
+  # #76 adds no migration). Before it: 5352c2b5f6019e694464f914221cb69cd93a3ab15b83cfb8e6bd286152058142 (main c6f54d94,
+  # #74), b1e84de7a2b043ee8464bc86d279765b0cff9815319148cc745fa5729c1f6ecb (main a03bd568,
   # #73), 08419add68c6499202c718c5cb502e34dc2047d5906b4eafca8bc515e4c4ccd8 (main 2eadbbae,
   # #72), 0edce69b47e5c58d460a15d5faa99e0b527b0d446c55e93f0bd0a0d70592afc4 (main 08f1f317,
   # #70/#71), 2cba6b0e18f85cd7da35abf8c6fdcd8b49119f261f95a023a5c9684c259aa660 (main 59394d49,
@@ -52,7 +53,7 @@ images:
   # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:d63caa32839ab471c507c48ed22428bfb62d17f20325cc94b81686082a2a2ee7 # publish run 165752, main dbb57d4e (#75 drops two dashboard tile labels; tag sha-dbb57d4ed51874acc02750a1f0c197d388c1731b)
+    digest: sha256:a317e28f19536dffb419bcde76e02b7f08e902d284a5382239e7d55c2bc09971 # publish run 167658, main fc4ae0a1 (#76 adds an estimated finish per feature set; tag sha-fc4ae0a1fb6643a64d053f6250f3cd611b252113)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
