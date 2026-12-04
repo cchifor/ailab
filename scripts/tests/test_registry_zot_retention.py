@@ -332,20 +332,36 @@ class RegistryZotScopedPushAccessTest(unittest.TestCase):
 
         json.loads(_render_config(), object_pairs_hook=no_dupes)
 
-    def test_relay_signer_reaches_exactly_the_three_signed_repositories(self):
-        # docs/runbooks/relay-image-signing.md: the signer pushes `.sig` tags next to the three images
-        # and nothing else -- not the hub image, not a future Relay repository, not other projects.
+    def test_relay_signer_reaches_exactly_the_signed_repositories(self):
+        # docs/runbooks/relay-image-signing.md: the signer pushes `.sig` tags next to the signed images
+        # and nothing else -- not the hub image, not a future Relay repository, not other projects. Its
+        # list is the union of every release line's set (scripts/relay-image-sign.py SIGNED_REPOS_BY_LINE).
         users = {p["user"]: p for p in self.defaults["registry_zot_scoped_push_users"]}
-        self.assertEqual(
-            users["relay-signer"]["repositories"],
-            ["relay/worker-runtime", "relay/infrastructure-agent", "relay/egress-proxy"],
-        )
+        self.assertEqual(users["relay-signer"]["repositories"], list(_SIGNED_RELAY_REPOS))
         self.assertNotIn("password_optional", users["relay-signer"])
-        for repo in ("relay/worker-runtime", "relay/infrastructure-agent", "relay/egress-proxy"):
+        for repo in _SIGNED_RELAY_REPOS:
             self.assertEqual(_effective_actions(self.access, repo, "relay-signer"), {"read", "create", "update"}, repo)
         for repo in ("relay/relay", "relay/router", "relay/worker-runtime-next", "relay/worker-runtime/sub",
+                     "relay/worker-runtime-pi-next", "relay/worker-runtime-pi/sub", "relay/control-plane",
                      "strive/ci/x", "specpulse/specpulse", "library/alpine"):
             self.assertEqual(_effective_actions(self.access, repo, "relay-signer"), set(), repo)
+
+
+# Every repository any Relay release line signs, in first-seen order: v0.17's three, then v0.18's Pi
+# runtime. Read from the signer itself so the zot scope cannot drift from it.
+def _signed_relay_repos() -> tuple:
+    import importlib.util
+    spec = importlib.util.spec_from_file_location(
+        "relay_image_sign_for_zot", pathlib.Path(__file__).resolve().parent.parent / "relay-image-sign.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    out = []
+    for line in sorted(mod.SIGNED_REPOS_BY_LINE):
+        out += [r for r in mod.SIGNED_REPOS_BY_LINE[line] if r not in out]
+    return tuple(out)
+
+
+_SIGNED_RELAY_REPOS = _signed_relay_repos()
 
 
 def _scoped_patterns(p: dict) -> list:
@@ -374,8 +390,7 @@ class RegistryZotCiNoDeleteTest(unittest.TestCase):
         self.assertEqual(self.defaults["registry_zot_ci_no_delete_repositories"], ["relay/**"])
 
     def test_ci_cannot_delete_anywhere_under_relay(self):
-        for repo in ("relay/relay", "relay/router", "relay/worker-runtime", "relay/infrastructure-agent",
-                     "relay/egress-proxy", "relay/a/b"):
+        for repo in ("relay/relay", "relay/router", *_SIGNED_RELAY_REPOS, "relay/a/b"):
             self.assertEqual(_effective_actions(self.access, repo, "ci"), {"read", "create", "update"}, repo)
 
     def test_ci_keeps_delete_outside_relay(self):
@@ -384,7 +399,7 @@ class RegistryZotCiNoDeleteTest(unittest.TestCase):
 
     def test_admins_and_readers_are_unchanged_under_relay(self):
         admin_group = self.defaults["registry_zot_admin_group"]
-        for repo in ("relay/relay", "relay/worker-runtime"):
+        for repo in ("relay/relay", *_SIGNED_RELAY_REPOS):
             self.assertEqual(_effective_actions(self.access, repo, groups=[admin_group]),
                              {"read", "create", "update", "delete"}, repo)
             self.assertEqual(_effective_actions(self.access, repo, "pull"), {"read"}, repo)
@@ -409,8 +424,9 @@ class RegistryZotCiNoDeleteTest(unittest.TestCase):
 
     def test_read_only_mode_still_wins(self):
         access = json.loads(_render_config({"registry_zot_read_only": True}))["http"]["accessControl"]
-        self.assertEqual(_effective_actions(access, "relay/worker-runtime", "ci"), {"read"})
-        self.assertEqual(_effective_actions(access, "relay/worker-runtime", "relay-signer"), {"read"})
+        for repo in _SIGNED_RELAY_REPOS:
+            self.assertEqual(_effective_actions(access, repo, "ci"), {"read"}, repo)
+            self.assertEqual(_effective_actions(access, repo, "relay-signer"), {"read"}, repo)
 
     def test_signatures_are_kept_by_retention(self):
         # cosign v2 stores a signature as the tag `sha256-<image digest hex>.sig` in the image's own
@@ -418,7 +434,8 @@ class RegistryZotCiNoDeleteTest(unittest.TestCase):
         # delete untagged manifests or referrers, or GC could drop signatures.
         policies = json.loads(_render_config())["storage"]["retention"]["policies"]
         sig = "sha256-" + "a" * 64 + ".sig"
-        for repo in ("relay/worker-runtime", "relay/infrastructure-agent", "relay/egress-proxy"):
+        self.assertIn("relay/worker-runtime-pi", _SIGNED_RELAY_REPOS)
+        for repo in _SIGNED_RELAY_REPOS:
             policy, entry = _keep_entry(policies, repo, sig)
             self.assertIsNotNone(entry, f"{repo}: {sig} matches no keepTags entry")
             self.assertEqual(entry, {"patterns": [".*"]}, repo)

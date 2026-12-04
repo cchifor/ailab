@@ -3,17 +3,21 @@
 #   * a real `bao server -dev` under the OpenBao Job image, configured by the provision Job's OWN script
 #     (kubernetes/apps/infrastructure/security/openbao/relay-image-signing-provision-job.yaml): the two keys, the
 #     sign-only policy and the token role -- so this proves that policy is enough for real cosign, and no more;
-#   * a throwaway OCI registry holding one small image under the three signed repository names;
+#   * a throwaway OCI registry holding one small image under every signed repository name (v0.17's three and
+#     v0.18's relay/worker-runtime-pi);
 #   * the signer container exactly as scripts/relay-image-sign.py builds it (cosign pinned by digest on the pinned
 #     python base) running scripts/relay-image-sign-driver.py, with the request on stdin.
 # Scenarios:
-#   1. a fresh token from the role signs all three; each verifies anonymously with the active key and the three
-#      annotations, not with the standby key; the legacy `sha256-<digest>.sig` tag exists in each repository.
+#   1. a fresh token from the role signs v0.17's three; each verifies anonymously with the active key and the three
+#      annotations, not with the standby key; the legacy `sha256-<digest>.sig` tag exists in each repository, and
+#      relay/worker-runtime-pi (not in v0.17's set) is left unsigned.
 #   2. a re-run signs nothing (verify-first): every image is "already-signed".
 #   3. a different version is NOT accepted by verify-first (the annotations bind it), so it signs again.
 #   4. a token without the signer policy cannot sign: sign-failed, ok=false, exit non-zero.
-#   5. a request naming another repository is refused before any cosign call.
-#   6. the HOST-side gates of a real --execute, run against this real OpenBao: relay-image-sign.py's own
+#   5. a request naming another repository, or v0.18's image under a v0.17 version, is refused before any cosign call.
+#   6. a v0.18.0 request signs the four, relay/worker-runtime-pi last; a v0.18.0 request without it, and a line with
+#      no entry (v0.19.0), are refused.
+#   7. the HOST-side gates of a real --execute, run against this real OpenBao: relay-image-sign.py's own
 #      mint_signing_token() (mint through the role, lookup-accessor shape: signer policy only, orphan, non-renewable,
 #      <= 15 min) and vault_public_keys() with the MINTED token (both keys, ecdsa-p256, not exportable), then
 #      revoke-self; and a token that fails the shape check is revoked by accessor.
@@ -61,23 +65,55 @@ FROM %s
 COPY --from=cosign /ko-app/cosign /usr/local/bin/cosign
 ' "$COSIGN_IMAGE" "$BASE_IMAGE"   | docker build -q -t "$SIGNER" - >/dev/null
 
-# One minimal OCI image under the three signed names, pushed from inside the test network (no docker push, no
+# The per-line sets come from the planner itself (SIGNED_REPOS_BY_LINE), so this test holds no copy of the table.
+lines() { "$PY" - "$(HOSTPATH "$SIGN")" "$@" <<'PYX'
+import importlib.util, json, sys
+spec = importlib.util.spec_from_file_location("ris", sys.argv[1])
+ris = importlib.util.module_from_spec(spec); spec.loader.exec_module(ris)
+table = ris.SIGNED_REPOS_BY_LINE
+if sys.argv[2] == "union":
+    out = []
+    for line in sorted(table):
+        out += [r for r in table[line] if r not in out]
+    print(" ".join(out))
+else:  # <version>: that line's set, or (for a line with no entry) the newest line's, to prove the driver refuses it
+    m = ris.TAG_RE.fullmatch(sys.argv[2])
+    key = (int(m.group(1)), int(m.group(2)))
+    print(json.dumps(list(table.get(key, table[max(table)]))))
+PYX
+}
+SIGNED_UNION="$(lines union)"
+[ -n "$SIGNED_UNION" ] || fail "cannot read SIGNED_REPOS_BY_LINE from the planner"
+
+# One minimal OCI image under every signed name, pushed from inside the test network (no docker push, no
 # image outside the pinned set).
-DIGEST="$(docker run --rm --network "$NET" --mount "type=bind,source=$(HOSTPATH "$REPO_ROOT/scripts/tests/relay_image_sign_push_fixture.py"),target=/f.py,readonly"   "$SIGNER" python3 -I /f.py "$REG:5000")"
+# shellcheck disable=SC2086  # SIGNED_UNION is a space-separated list of repository names
+DIGEST="$(docker run --rm --network "$NET" --mount "type=bind,source=$(HOSTPATH "$REPO_ROOT/scripts/tests/relay_image_sign_push_fixture.py"),target=/f.py,readonly"   "$SIGNER" python3 -I /f.py "$REG:5000" $SIGNED_UNION)"
 [[ "$DIGEST" =~ ^sha256:[0-9a-f]{64}$ ]] || fail "no digest for the test image: $DIGEST"
 tags() { docker run --rm --network "$NET" "$SIGNER" python3 -I -c "import urllib.request,sys; print(urllib.request.urlopen('http://$REG:5000/v2/relay/$1/tags/list').read().decode())"; }
+nosig() { # <repo name> <failure message>: the repository's tag list was read AND holds no .sig tag
+  local listed
+  listed="$(tags "$1")" || fail "cannot list relay/$1's tags"
+  printf '%s' "$listed" | "$PY" -c 'import json, sys; d = json.load(sys.stdin); assert isinstance(d.get("tags"), list), d; sys.exit(1 if any(t.endswith(".sig") for t in d["tags"]) else 0)' || fail "$2"
+}
 
 pem() { bx bao read -format=json "transit/keys/$1" | "$PY" -c 'import json,sys; d=json.load(sys.stdin)["data"]; print(d["keys"][str(d["latest_version"])]["public_key"], end="")'; }
 ACTIVE_PEM="$(pem relay-image-signing)"; STANDBY_PEM="$(pem relay-image-signing-standby)"
 mint() { bx bao write -field=token auth/token/create/relay-image-signer ttl=15m; }
 COMMIT=0123456789abcdef0123456789abcdef01234567
-request() { # <token> <version> [extra repo]
-  TOKEN="$1" VERSION="$2" EXTRA="${3:-}" A="$ACTIVE_PEM" S="$STANDBY_PEM" D="$DIGEST" C="$COMMIT" R="$REG:5000" "$PY" -c '
+request() { # <token> <version> [another repo in place of the first | +pi to append v0.18's image | -pi to drop it]
+  TOKEN="$1" VERSION="$2" EXTRA="${3:-}" A="$ACTIVE_PEM" S="$STANDBY_PEM" D="$DIGEST" C="$COMMIT" R="$REG:5000" \
+    REPOS="$(lines "$2")" "$PY" -c '
 import json, os
-repos = ["relay/worker-runtime", "relay/infrastructure-agent", "relay/egress-proxy"]
+repos = json.loads(os.environ["REPOS"])   # the set of the version line, read from the planner
+extra = os.environ["EXTRA"]
+if extra == "+pi":
+    repos.append("relay/worker-runtime-pi")
+elif extra == "-pi":
+    repos.remove("relay/worker-runtime-pi")
 images = [{"repo": r, "digest": os.environ["D"]} for r in repos]
-if os.environ["EXTRA"]:
-    images[0]["repo"] = os.environ["EXTRA"]
+if extra and extra not in ("+pi", "-pi"):
+    images[0]["repo"] = extra
 print(json.dumps({"vaultToken": os.environ["TOKEN"], "registry": os.environ["R"], "registryUser": "relay-signer",
                   "registryPassword": "unused-by-the-test-registry", "version": os.environ["VERSION"],
                   "commit": os.environ["C"], "images": images,
@@ -94,8 +130,8 @@ sign() { # <request json> -> result line on stdout; exit code of the container i
 }
 field() { printf '%s' "$OUT" | "$PY" -c "import json,sys; d=json.loads(sys.stdin.read().strip().splitlines()[-1]); print($1)"; }
 
-# 1. sign all three
-sign "$(request "$(mint)" v0.16.0)"
+# 1. sign v0.17's three
+sign "$(request "$(mint)" v0.17.0)"
 [ "$RC" = 0 ] || { echo "$OUT"; cat "$WORK/err" >&2; fail "first signing run exited $RC"; }
 [ "$(field '[i["action"] for i in d["images"]]')" = "['signed', 'signed', 'signed']" ] || { echo "$OUT"; fail "not all signed"; }
 [ "$(field 'all(i["activeVerifies"] for i in d["images"])')" = True ] || fail "an image does not verify with the active key"
@@ -103,32 +139,49 @@ sign "$(request "$(mint)" v0.16.0)"
 for r in worker-runtime infrastructure-agent egress-proxy; do
   tags "$r" | grep -q "\"sha256-${DIGEST#sha256:}.sig\"" || fail "no legacy .sig tag in relay/$r"
 done
-echo "1: signed all three through Transit with the sign-only token; active verifies, standby does not; .sig tags present"
+nosig worker-runtime-pi "a v0.17 run signed relay/worker-runtime-pi"
+( nosig worker-runtime "expected" ) 2>/dev/null && fail "nosig did not see relay/worker-runtime's .sig tag"
+echo "1: signed v0.17's three through Transit with the sign-only token; active verifies, standby does not; .sig tags present; the Pi runtime untouched"
 
 # 2. idempotent
-sign "$(request "$(mint)" v0.16.0)"
+sign "$(request "$(mint)" v0.17.0)"
 [ "$RC" = 0 ] && [ "$(field '[i["action"] for i in d["images"]]')" = "['already-signed', 'already-signed', 'already-signed']" ] \
   || { echo "$OUT"; fail "a re-run signed again"; }
 echo "2: re-run: verify-first skips every image"
 
 # 3. the annotations bind the version
-sign "$(request "$(mint)" v0.16.1)"
+sign "$(request "$(mint)" v0.17.1)"
 [ "$RC" = 0 ] && [ "$(field '[i["action"] for i in d["images"]]')" = "['signed', 'signed', 'signed']" ] \
-  || { echo "$OUT"; fail "a signature for v0.16.0 was accepted for v0.16.1"; }
+  || { echo "$OUT"; fail "a signature for v0.17.0 was accepted for v0.17.1"; }
 echo "3: another version is not covered by the existing signatures"
 
 # 4. a token without the signer policy cannot sign
 NOPE="$(bx bao token create -policy=default -field=token)"
-sign "$(request "$NOPE" v0.16.2)"
+sign "$(request "$NOPE" v0.17.2)"
 [ "$RC" != 0 ] && [ "$(field 'd["ok"]')" = False ] && [ "$(field '[i["action"] for i in d["images"]]')" = "['sign-failed', 'sign-failed', 'sign-failed']" ] \
   || { echo "$OUT"; fail "a token without the signer policy signed"; }
 echo "4: a token without the policy: sign-failed, ok=false"
 
 # 5. another repository is refused before cosign runs
-sign "$(request "$(mint)" v0.16.0 relay/relay)"
-[ "$RC" != 0 ] && [ "$(field 'd["error"]')" = "images must name exactly the three signed repositories" ] || { echo "$OUT"; fail "another repository was accepted"; }
-echo "5: a request naming another repository is refused"
-# 6. the host-side gates against this OpenBao, with the script's own functions (only the transport is swapped:
+sign "$(request "$(mint)" v0.17.0 relay/relay)"
+[ "$RC" != 0 ] && [ "$(field 'd["error"]')" = "images must name exactly the signed repositories of v0.17.0's line, in order" ] || { echo "$OUT"; fail "another repository was accepted"; }
+sign "$(request "$(mint)" v0.17.0 +pi)"
+[ "$RC" != 0 ] && [ "$(field 'd["error"]')" = "images must name exactly the signed repositories of v0.17.0's line, in order" ] || { echo "$OUT"; fail "v0.18's image was accepted under v0.17"; }
+nosig worker-runtime-pi "a refused request signed relay/worker-runtime-pi"
+echo "5: a request naming another repository, or the Pi runtime under v0.17, is refused"
+
+# 6. the v0.18 line: four images, the Pi runtime last; without it, or on an unlisted line, refused
+sign "$(request "$(mint)" v0.18.0)"
+[ "$RC" = 0 ] && [ "$(field '[i["repo"] for i in d["images"]][-1]')" = relay/worker-runtime-pi ] \
+  && [ "$(field '[i["action"] for i in d["images"]]')" = "['signed', 'signed', 'signed', 'signed']" ] \
+  && [ "$(field 'all(i["activeVerifies"] for i in d["images"])')" = True ] || { echo "$OUT"; cat "$WORK/err" >&2; fail "v0.18.0 did not sign the four"; }
+tags worker-runtime-pi | grep -q "\"sha256-${DIGEST#sha256:}.sig\"" || fail "no legacy .sig tag in relay/worker-runtime-pi"
+sign "$(request "$(mint)" v0.18.1 -pi)"
+[ "$RC" != 0 ] && [ "$(field 'd["error"]')" = "images must name exactly the signed repositories of v0.18.1's line, in order" ] || { echo "$OUT"; fail "a v0.18 request without the Pi runtime was accepted"; }
+sign "$(request "$(mint)" v0.19.0)"
+[ "$RC" != 0 ] && [ "$(field 'd["error"]')" = "release line of v0.19.0 has no signed image set" ] || { echo "$OUT"; fail "an unlisted line was accepted"; }
+echo "6: v0.18.0 signs the four, the Pi runtime last; v0.18 without it and the unlisted v0.19 line are refused"
+# 7. the host-side gates against this OpenBao, with the script's own functions (only the transport is swapped:
 # plain HTTP to the dev server instead of the pinned-IP TLS connection).
 docker run --rm --network "$NET" --mount "type=bind,source=$(HOSTPATH "$REPO_ROOT/scripts"),target=/s,readonly" \
   -e "BAO=http://$BAO:8200" "$SIGNER" python3 -I -c '
@@ -169,5 +222,5 @@ new = set(call("LIST", "auth/token/accessors", "root")["data"]["keys"]) - before
 assert new == set(), f"the rejected token is still live: {sorted(new)}"
 print("host gates OK")
 ' || fail "the host-side gates refused the real role/policy, or kept a rejected token"
-echo "6: host-side mint + shape check + public-key read with the minted token pass on the real OpenBao; a rejected token is revoked"
-echo "test-relay-image-sign-e2e: OK (real Transit policy + cosign v2.6.5 + registry: sign, verify, idempotence, annotation binding, denial, repository allowlist)"
+echo "7: host-side mint + shape check + public-key read with the minted token pass on the real OpenBao; a rejected token is revoked"
+echo "test-relay-image-sign-e2e: OK (real Transit policy + cosign v2.6.5 + registry: sign, verify, idempotence, annotation binding, denial, per-line repository sets)"

@@ -21,7 +21,8 @@ dspec = importlib.util.spec_from_file_location("relay_image_sign_driver", ROOT /
 drv = importlib.util.module_from_spec(dspec)
 dspec.loader.exec_module(drv)
 
-TAG = "v0.16.0"
+TAG = "v0.17.0"
+LINE = "v0.17"
 SHA = "a" * 40
 HEAD = "b" * 40
 BASE = "c" * 40
@@ -32,6 +33,10 @@ DIGESTS = {
     "relay/infrastructure-agent": "sha256:" + "2" * 64,
     "relay/egress-proxy": "sha256:" + "3" * 64,
 }
+# A v0.18 release: the same three, then the Pi worker runtime LAST.
+TAG18 = "v0.18.0"
+PI = "relay/worker-runtime-pi"
+DIGESTS18 = {**DIGESTS, PI: "sha256:" + "5" * 64}
 ACTIVE_DER = bytes(range(91))
 STANDBY_DER = bytes(range(1, 92))
 TEST_DER = bytes(range(2, 93))
@@ -62,11 +67,12 @@ def keys_rs(entries=None) -> str:
             "pub const TEST_KEY: PinnedKey = " + entry("relay-cluster-ci-test-2026-12", "Active", TEST_DER).strip().rstrip(",") + ";\n")
 
 
-def asset_doc(**over) -> dict:
-    doc = {"version": TAG, "sourceCommit": SHA, "runId": RUN,
+def asset_doc(release=None, digests=None, **over) -> dict:
+    release, digests = release or TAG, digests or DIGESTS
+    doc = {"version": release, "sourceCommit": SHA, "runId": RUN,
            "image": "registry.chifor.me/relay/control-plane@sha256:" + "a" * 64,
-           "tag": f"registry.chifor.me/relay/control-plane:{TAG}-{RUN}",
-           "signedImages": [{"repo": r, "digest": d, "image": f"registry.chifor.me/{r}@{d}"} for r, d in DIGESTS.items()]}
+           "tag": f"registry.chifor.me/relay/control-plane:{release}-{RUN}",
+           "signedImages": [{"repo": r, "digest": d, "image": f"registry.chifor.me/{r}@{d}"} for r, d in digests.items()]}
     doc.update(over)
     return doc
 
@@ -81,43 +87,46 @@ def job_log(lines) -> bytes:
 
 
 class FakeForge(ris.Forge):
-    def __init__(self):  # no network, no identity check
+    def __init__(self, tag=TAG, digests=None):  # no network, no identity check
+        digests = digests or DIGESTS
+        line = tag.rsplit(".", 1)[0]
+        self.tag, self.digests = tag, digests
         self.api_map = {
-            f"/repos/{ris.RELAY}/git/refs/tags/{TAG}": [
-                {"ref": f"refs/tags/{TAG}", "object": {"type": "tag", "sha": TAG_OBJ}},
-                {"ref": f"refs/tags/{TAG}-rc1", "object": {"type": "tag", "sha": "e" * 40}}],
-            f"/repos/{ris.RELAY}/git/tags/{TAG_OBJ}": {"tag": TAG, "object": {"type": "commit", "sha": SHA}},
+            f"/repos/{ris.RELAY}/git/refs/tags/{tag}": [
+                {"ref": f"refs/tags/{tag}", "object": {"type": "tag", "sha": TAG_OBJ}},
+                {"ref": f"refs/tags/{tag}-rc1", "object": {"type": "tag", "sha": "e" * 40}}],
+            f"/repos/{ris.RELAY}/git/tags/{TAG_OBJ}": {"tag": tag, "object": {"type": "commit", "sha": SHA}},
             f"/repos/{ris.RELAY}/git/commits/{SHA}?stat=false&verification=false&files=false": {
                 "sha": SHA, "parents": [{"sha": BASE}, {"sha": HEAD}],
-                "commit": {"message": "Merge pull request 'release: v0.16.0' (#800) from prepare/v0.16.0 into release/v0.16\n\nbody"}},
+                "commit": {"message": f"Merge pull request 'release: {tag}' (#800) from prepare/{tag} into release/{line}\n\nbody"}},
             f"/repos/{ris.RELAY}/pulls/800": {"number": 800, "merged": True, "merge_commit_sha": SHA,
-                                              "base": {"ref": "release/v0.16"}, "head": {"sha": HEAD},
+                                              "base": {"ref": f"release/{line}"}, "head": {"sha": HEAD},
                                               "merged_by": {"id": 48, "login": "reviewer-codex"}},
-            f"/repos/{ris.RELAY}/branches/release%2Fv0.16": {"name": "release/v0.16", "protected": True},
+            f"/repos/{ris.RELAY}/branches/release%2F{line}": {"name": f"release/{line}", "protected": True},
             f"/repos/{ris.RELAY}/pulls/800/reviews?limit=50&page=1": [
                 review(1, 47, "REQUEST_CHANGES", BASE, "2026-12-05T09:00:00Z"),
                 review(2, 47, "APPROVED", HEAD, "2026-12-05T09:30:00Z"),
                 review(3, 48, "APPROVED", HEAD, "2026-12-05T09:31:00Z"),
                 review(4, 99, "APPROVED", "f" * 40, "2026-12-05T09:40:00Z")],
-            f"/repos/{ris.RELAY}/releases/tags/{TAG}": {"tag_name": TAG, "draft": False, "assets": [
+            f"/repos/{ris.RELAY}/releases/tags/{tag}": {"tag_name": tag, "draft": False, "assets": [
                 {"name": "SHA256SUMS", "uuid": "0" * 8 + "-0000-0000-0000-" + "0" * 12, "size": 10},
                 {"name": f"deployment-images-{RUN}.json", "uuid": "11111111-2222-3333-4444-555555555555", "size": None}]},
             f"/repos/{ris.RELAY}/actions/runs/{RUN}": {"event": "push", "status": "completed", "conclusion": "success",
-                                                      "head_sha": SHA, "path": f"release.yaml@refs/tags/{TAG}"},
+                                                      "head_sha": SHA, "path": f"release.yaml@refs/tags/{tag}"},
             f"/repos/{ris.RELAY}/actions/runs/{RUN}/jobs": {"jobs": [
                 {"id": 9001, "name": "release", "conclusion": "success"},
                 {"id": 9002, "name": "images", "conclusion": "success"}]},
         }
         self.get_map = {
             f"{ris.API}/repos/{ris.RELAY}/actions/jobs/9001/logs": job_log(["building the control-plane image"]),
-            f"{ris.API}/repos/{ris.RELAY}/actions/jobs/9002/logs": job_log([f"IMAGE {r} {d}" for r, d in DIGESTS.items()]),
+            f"{ris.API}/repos/{ris.RELAY}/actions/jobs/9002/logs": job_log([f"IMAGE {r} {d}" for r, d in digests.items()]),
             f"{ris.API}/repos/{ris.RELAY}/raw/{ris.KEYS_PATH}?ref={SHA}": keys_rs().encode(),
         }
-        self.set_asset(asset_doc())
+        self.set_asset(asset_doc(tag, digests))
 
     def set_asset(self, doc, size_delta=0):
         self.asset = json.dumps(doc).encode()
-        self.api_map[f"/repos/{ris.RELAY}/releases/tags/{TAG}"]["assets"][1]["size"] = len(self.asset) + size_delta
+        self.api_map[f"/repos/{ris.RELAY}/releases/tags/{self.tag}"]["assets"][1]["size"] = len(self.asset) + size_delta
 
     def api(self, path):
         if path not in self.api_map:
@@ -153,10 +162,11 @@ class PlanTest(unittest.TestCase):
 
     def test_a_consistent_release_freezes_into_a_plan(self):
         p = self.plan()
-        self.assertEqual((p["tag"], p["tagObject"], p["commit"], p["branch"]), (TAG, TAG_OBJ, SHA, "release/v0.16"))
+        self.assertEqual((p["tag"], p["tagObject"], p["commit"], p["branch"]), (TAG, TAG_OBJ, SHA, f"release/{LINE}"))
         self.assertEqual((p["releasePr"], p["releasePrHead"], p["run"]), (800, HEAD, int(RUN)))
         self.assertEqual(p["approvals"], {"reviewer-claude": 2, "reviewer-codex": 3})
-        self.assertEqual(p["images"], [{"repo": r, "digest": DIGESTS[r]} for r in ris.SIGNED_REPOS])
+        self.assertEqual(p["images"], [{"repo": r, "digest": DIGESTS[r]} for r in ris.SIGNED_REPOS_BY_LINE[(0, 17)]])
+        self.assertEqual([i["repo"] for i in p["images"]], list(DIGESTS))
         self.assertEqual(p["asset"]["sha256"], hashlib.sha256(self.f.asset).hexdigest())
         self.assertTrue(p["keys"]["active"].startswith("sha256:"))
 
@@ -180,8 +190,8 @@ class PlanTest(unittest.TestCase):
 
     def test_merge_into_another_branch_refused(self):
         c = self.f.api_map[f"/repos/{ris.RELAY}/git/commits/{SHA}?stat=false&verification=false&files=false"]
-        c["commit"]["message"] = "Merge pull request 'x' (#800) from prepare/v0.16.0 into main"
-        self.refused("is not a PR merge into release/v0.16")
+        c["commit"]["message"] = f"Merge pull request 'x' (#800) from prepare/{TAG} into main"
+        self.refused(f"is not a PR merge into release/{LINE}")
 
     def test_pr_merged_as_another_commit_refused(self):
         self.f.api_map[f"/repos/{ris.RELAY}/pulls/800"]["merge_commit_sha"] = "e" * 40
@@ -210,7 +220,7 @@ class PlanTest(unittest.TestCase):
                 self.plan()
 
     def test_unprotected_release_branch_refused(self):
-        self.f.api_map[f"/repos/{ris.RELAY}/branches/release%2Fv0.16"]["protected"] = False
+        self.f.api_map[f"/repos/{ris.RELAY}/branches/release%2F{LINE}"]["protected"] = False
         self.refused("is not a protected branch")
 
     def test_bot_approval_of_an_older_head_refused(self):
@@ -246,7 +256,7 @@ class PlanTest(unittest.TestCase):
         self.refused("size differs")
 
     def test_asset_for_another_version_or_commit_refused(self):
-        self.f.set_asset(asset_doc(version="v0.16.1"))
+        self.f.set_asset(asset_doc(version="v0.17.1"))
         self.refused("version is not the tag")
         self.f.set_asset(asset_doc(sourceCommit="e" * 40))
         self.refused("sourceCommit is not the tagged commit")
@@ -287,7 +297,12 @@ class PlanTest(unittest.TestCase):
 
     def test_top_level_control_plane_image_is_ignored(self):
         self.f.set_asset(asset_doc(image="anything", tag="anything"))
-        self.assertEqual(self.plan()["images"], [{"repo": r, "digest": DIGESTS[r]} for r in ris.SIGNED_REPOS])
+        self.assertEqual(self.plan()["images"], [{"repo": r, "digest": DIGESTS[r]} for r in ris.SIGNED_REPOS_BY_LINE[(0, 17)]])
+
+    def test_a_v017_asset_listing_the_pi_image_is_refused(self):
+        # v0.17's set is exactly three: the v0.18 addition must not be signable under a v0.17 tag.
+        self.f.set_asset(asset_doc(digests=DIGESTS18))
+        self.refused("in that order")
 
     # 4. provenance
     def test_dispatch_run_refused(self):
@@ -464,7 +479,19 @@ class DriverRequestTest(unittest.TestCase):
 
     def test_bad_requests_refused(self):
         r = self.good(); r["images"][0]["repo"] = "relay/relay"
-        self.refused(r, "exactly the three")
+        self.refused(r, "exactly the signed repositories")
+        r = self.good(); r["images"].append({"repo": PI, "digest": DIGESTS18[PI]})
+        self.refused(r, "exactly the signed repositories")         # v0.17 naming the v0.18 image
+        r = self.good(); r["images"].reverse()
+        self.refused(r, "in order")
+        r = self.good(); r["images"].append("relay/egress-proxy")
+        self.refused(r, "exactly the signed repositories")         # a malformed entry is not filtered out
+        r = self.good(); r["version"] = "v0.19.0"
+        self.refused(r, "has no signed image set")
+        r = self.good(); r["version"] = "v0.16.3"
+        self.refused(r, "has no signed image set")
+        r = self.good(); r["version"] = "v0.017.0"
+        self.refused(r, "malformed")
         r = self.good(); r["images"][0]["digest"] = "sha256:abc"
         self.refused(r, "bad digest")
         r = self.good(); r["version"] = "main"
@@ -478,8 +505,166 @@ class DriverRequestTest(unittest.TestCase):
         self.assertEqual(drv.FORMAT_FLAGS, ["--new-bundle-format=false", "--use-signing-config=false", "--tlog-upload=false"])
         self.assertEqual(drv.ACTIVE_KMS, "hashivault://relay-image-signing")
 
+    def test_a_v018_request_needs_all_four_with_pi_last(self):
+        r = self.good(); r["version"] = TAG18
+        r["images"] = [{"repo": k, "digest": d} for k, d in DIGESTS18.items()]
+        self.assertEqual([i["repo"] for i in drv.load_request(json.dumps(r))["images"]][-1], PI)
+        r = self.good(); r["version"] = TAG18                       # the three alone
+        self.refused(r, "exactly the signed repositories")
+        r = self.good(); r["version"] = TAG18
+        r["images"] = [{"repo": PI, "digest": DIGESTS18[PI]}] + [{"repo": k, "digest": d} for k, d in DIGESTS.items()]
+        self.refused(r, "in order")                                 # pi first
+
     def test_driver_and_signer_agree_on_the_repositories(self):
-        self.assertEqual(tuple(drv.REPOS), ris.SIGNED_REPOS)
+        self.assertEqual(drv.REPOS_BY_LINE, ris.SIGNED_REPOS_BY_LINE)
+
+
+class ReleaseLineTest(unittest.TestCase):
+    """SIGNED_REPOS_BY_LINE: each listed line's exact set; an unlisted line is refused, never inherited."""
+
+    def test_each_line_signs_its_own_set(self):
+        three = ("relay/worker-runtime", "relay/infrastructure-agent", "relay/egress-proxy")
+        for tag in ("v0.17.0", "v0.17.1", "v0.17.12"):
+            self.assertEqual(ris.signed_repos(tag), three, tag)
+        for tag in ("v0.18.0", "v0.18.7"):
+            self.assertEqual(ris.signed_repos(tag), three + (PI,), tag)
+
+    def test_unlisted_lines_are_refused(self):
+        for tag in ("v0.16.0", "v0.19.0", "v1.0.0", "v0.170.0"):
+            with self.assertRaises(ris.Refused) as cm:
+                ris.signed_repos(tag)
+            self.assertIn("has no signed image set", str(cm.exception), tag)
+
+    def test_leading_zeros_are_not_a_listed_line(self):
+        for tag in ("v0.017.0", "v00.17.0", "v0.17.01", "v0.018.0"):
+            with self.assertRaises(ris.Refused) as cm:
+                ris.signed_repos(tag)
+            self.assertIn("is not a release tag", str(cm.exception), tag)
+            self.assertIsNone(drv.TAG_RE.fullmatch(tag), tag)
+
+    def test_build_plan_refuses_an_unlisted_line_before_any_forge_call(self):
+        class NoForge(ris.Forge):
+            def __init__(self):
+                pass
+
+            def api(self, path):
+                raise AssertionError(f"forge called: {path}")
+
+            def get(self, url):
+                raise AssertionError(f"forge called: {url}")
+        with self.assertRaises(ris.Refused) as cm:
+            ris.build_plan(NoForge(), "v0.19.0", {}, registry_check=registry_ok)
+        self.assertIn("has no signed image set", str(cm.exception))
+
+    def test_the_cli_refuses_an_unlisted_line_before_any_credential(self):
+        import io
+        from contextlib import redirect_stderr, redirect_stdout
+        saved = (ris.Forge.from_git_credentials, ris.load_pinned_keys)
+
+        def boom(*a, **k):
+            raise AssertionError("a credential or key was read for an unlisted line")
+        ris.Forge.from_git_credentials = staticmethod(boom)
+        ris.load_pinned_keys = boom
+        err = io.StringIO()
+        try:
+            with redirect_stderr(err), redirect_stdout(io.StringIO()):
+                rc = ris.main(["sign", "v0.19.0", "--execute"])
+        finally:
+            ris.Forge.from_git_credentials, ris.load_pinned_keys = saved
+        self.assertEqual(rc, 1)
+        self.assertIn("REFUSED: release line v0.19 has no signed image set", err.getvalue())
+
+
+class HostToDriverTest(unittest.TestCase):
+    """execute(): the request the host hands the signer container is exactly the plan's images, in the plan's order,
+    and the driver's own load_request() accepts it, for each line. Every external call is stubbed; the container's
+    stdin is captured instead of run."""
+
+    def request_for(self, tag, digests):
+        f = FakeForge(tag, digests)
+        pinned = {k: ris.normalise_pem(v) for k, v in PINNED.items()}
+        plan = ris.build_plan(f, tag, pinned, registry_check=registry_ok)
+        captured = {}
+        names = ("ensure_signer_image", "openbao_ip", "mint_signing_token", "vault_public_keys", "registry_password",
+                 "run_signer", "openbao_call")
+        saved = {n: getattr(ris, n) for n in names}
+        ris.ensure_signer_image = lambda: None
+        ris.openbao_ip = lambda: "192.0.2.1"
+        ris.mint_signing_token = lambda ip: ("s.signer", "acc-1")
+        ris.vault_public_keys = lambda token, ip: dict(pinned)
+        ris.registry_password = lambda: "p"
+        ris.openbao_call = lambda *a, **k: {}
+
+        class Captured(Exception):
+            pass
+
+        def run_signer(request, ip):   # capture what would go to the container's stdin, then stop the run there
+            captured["request"] = json.loads(json.dumps(request))
+            raise Captured()
+        ris.run_signer = run_signer
+        try:
+            with self.assertRaises(Captured):
+                ris.execute(plan, pinned)
+        finally:
+            for n, v in saved.items():
+                setattr(ris, n, v)
+        return plan, captured["request"]
+
+    def test_each_line_s_request_is_the_plan_s_images_and_the_driver_accepts_it(self):
+        for tag, digests in ((TAG, DIGESTS), (TAG18, DIGESTS18)):
+            plan, req = self.request_for(tag, digests)
+            self.assertEqual(req["images"], plan["images"], tag)
+            self.assertEqual([i["repo"] for i in req["images"]], list(digests), tag)
+            self.assertEqual(req["version"], tag)
+            loaded = drv.load_request(json.dumps(req))
+            self.assertEqual([i["repo"] for i in loaded["images"]], list(ris.signed_repos(tag)), tag)
+
+
+class PlanV018Test(unittest.TestCase):
+    """A v0.18 release: four images, relay/worker-runtime-pi LAST; every per-image check covers the Pi image too."""
+
+    def setUp(self):
+        self.f = FakeForge(TAG18, DIGESTS18)
+        self.pinned = {k: ris.normalise_pem(v) for k, v in PINNED.items()}
+
+    def plan(self, registry=registry_ok):
+        return ris.build_plan(self.f, TAG18, self.pinned, registry_check=registry)
+
+    def refused(self, fragment, registry=registry_ok):
+        with self.assertRaises(ris.Refused) as cm:
+            self.plan(registry)
+        self.assertIn(fragment, str(cm.exception))
+
+    def test_a_v018_release_freezes_four_images_pi_last(self):
+        p = self.plan()
+        self.assertEqual(p["branch"], "release/v0.18")
+        self.assertEqual(p["images"], [{"repo": r, "digest": d} for r, d in DIGESTS18.items()])
+        self.assertEqual(p["images"][-1]["repo"], PI)
+
+    def test_a_v018_asset_without_pi_or_with_pi_elsewhere_is_refused(self):
+        self.f.set_asset(asset_doc(TAG18, DIGESTS))
+        self.refused("in that order")
+        doc = asset_doc(TAG18, DIGESTS18)
+        doc["signedImages"].insert(0, doc["signedImages"].pop())
+        self.f.set_asset(doc)
+        self.refused("in that order")
+
+    def test_pi_provenance_must_be_exactly_one_line_with_its_digest(self):
+        url = f"{ris.API}/repos/{ris.RELAY}/actions/jobs/9002/logs"
+        good = [f"IMAGE {r} {d}" for r, d in DIGESTS18.items()]
+        for lines in (good[:-1],                                    # pi missing
+                      good + [good[-1]],                            # pi twice
+                      good[:-1] + [f"IMAGE {PI} sha256:" + "6" * 64],   # pi with another digest
+                      good + [f"IMAGE {PI} sha256:" + "6" * 64]):   # a second pi digest
+            self.f.get_map[url] = job_log(lines)
+            self.refused("not exactly one per signed image")
+
+    def test_pi_missing_from_the_registry_is_refused(self):
+        def no_pi(repo, digest):
+            if repo == PI:
+                raise ris.Refused(f"{repo}@{digest} is not in the registry (404)")
+            return digest
+        self.refused(f"{PI}@", registry=no_pi)
 
 
 if __name__ == "__main__":
