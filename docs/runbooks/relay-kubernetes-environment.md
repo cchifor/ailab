@@ -164,6 +164,637 @@ What it does not protect:
 - The response is the same either way: the legitimate agent halting with `stale_incarnation`
   is the signal; revoke at the hub (`reason: suspected-compromise`) and reinstall (section 6).
 
+## Install procedure at v0.18.4
+
+This procedure uses the decisions in sections 2–4. All `relay path:line` citations in this
+section refer to tag **v0.18.4**, commit `c28349e758bea5fd65cf9f5354ad77ee6404f5e0`, not
+Relay's working tree. Read a cited file with `git -C /workspace/c4/relay-relfix show
+v0.18.4:<path>`. The commands below are for the operator; documenting them does not run
+an installation. Run the Bash blocks in order, in the same shell unless stated otherwise.
+
+### I1. Prerequisites and connector
+
+Run on the **operator's workstation**, as the operator account with kubeconfig context
+`admin@ai`. The connector has no Windows build and the workstation's kubectl is 1.30, so run
+every command in this section from a Linux container on that workstation with a kubectl that
+matches the server (1.35), the kubeconfig mounted read-only, and the connector state and output
+directory on a persistent mount. Do not run this through the worker's read-only `platform` credential. Keep this
+workstation's connector state for later operations. `status`, `verify` and `uninstall` load
+the saved URL and context; they have no `--context` or `--url` option
+(`relay connector/src/cluster/mod.rs:43-113`, `ops.rs:21-30`).
+
+The hub already has v0.18.4 and `RELAY_CLUSTER_RELEASE_FILE`, supplied by
+`kubernetes/components/relay-cluster-release`. Keep its Pi-only images, runtime binding,
+`canary-pi-qwen` route, renderer `3`, minimum tool `0.18.4` and internal endpoint pins.
+The hub reads these inputs when the owner claims the code
+(`relay server/workers/clusters/pairing.ts:408-443,152-187`).
+
+Verify before running:
+
+| Requirement | Check and source at v0.18.4 |
+|---|---|
+| Workstation tools | Bash 4.4+ for these snippets, curl, jq, SHA-256 utility, kubectl 1.35 and the Flux CLI. The cluster preflight checks kubectl on PATH; Docker/k3d are only for `--create-local`, which this procedure does not use (`relay connector/src/cluster/preflight.rs:22-66`). The documented installer additionally requires tmux 3.2+ on Linux (`relay connector/install.sh:40-63`). |
+| Cluster version and API access | Kubernetes **1.35**, not merely 1.35 or newer. The tool reads `kube-system`'s UID, Nodes and allocatable resources, `default/kubernetes` Service and its EndpointSlices (`relay connector/src/cluster/preflight.rs:118-232`). The account also needs create/apply/read/delete access to the objects in I4, including cluster RBAC and admission policies. |
+| Worker scheduling | `relay-gvisor` exists with handler `runsc`, the two worker selectors, `dedicated=relay-worker:NoSchedule`, and overhead 80m CPU/24Mi. `relay-worker-1` is Ready and is the only matching node. The tool reads and validates the RuntimeClass; it does not provision runsc or node labels/taints (`relay connector/src/cluster/placement.rs:87-121,314-378`). |
+| Control scheduling | Ready Linux/amd64 agent-pool nodes have `ailab.io/agent-pool=true`, `ailab.io/relay-worker-pool=false`, taint `dedicated=agent:NoSchedule`, and default runc. Check available capacity on those nodes and relay-worker-1; the preflight's allocatable total is cluster-wide, not free capacity on the selected pool (`relay connector/src/cluster/preflight.rs:137-157`, `placement.rs:44-48,97-103`). |
+| NetworkPolicy and DNS | The CNI must enforce NetworkPolicy. A temporary client/server probe must connect before, and fail after, a deny policy; no bypass exists (`relay connector/src/cluster/preflight.rs:371-414`, `install.rs:330-349`). Renderer v3 also requires the IPv4 ClusterIP of `kube-system/kube-dns`, exposing TCP 53 (`relay connector/src/cluster/egress_gate.rs:22-53`). |
+| Pulls and trust | Nodes can pull the four release images and the pinned agnhost preflight image. The workstation can anonymously read registry signature artifacts; the tool checks every release image against its compiled signing keys (`relay connector/src/cluster/mod.rs:38-39`, `install.rs:583-601`, `render.rs:78`). The four release images and their `.sig` tags read anonymously (operator, 2026-12-05), so no pull Secret is needed: `relay_pull=()`. |
+| GitOps and backup | Flux is working and the new child Kustomization will use `prune: false`. **Backups exclude the installation by Namespace name, not by label:** Velero v1.18.1 checks `velero.io/exclude-from-backup` only on each item's own labels (`itemInclusionChecks`, `pkg/backup/item_backupper.go`), so a labelled Namespace drops only the Namespace object while its Secrets, ConfigMaps and Pods are still backed up. The install PR (I5) adds the six `relay-<inst8>-*` names to `excludedNamespaces` in BOTH schedules of `kubernetes/apps/backup/velero/helmrelease.yaml` (daily `0 2 * * *`, weekly `0 3 * * 0`), as for `relay-budget-authority`. The Namespace labels stay as a marker. |
+
+Read-only checks on the workstation:
+
+```bash
+kubectl --context admin@ai version --output=json
+kubectl --context admin@ai get namespace kube-system
+kubectl --context admin@ai get runtimeclass relay-gvisor --output=yaml
+kubectl --context admin@ai get nodes \
+  --selector='ailab.io/relay-worker-pool=true,ailab.io/runtime-gvisor=true' --output=wide
+kubectl --context admin@ai get nodes \
+  --selector='ailab.io/agent-pool=true,ailab.io/relay-worker-pool=false' --output=wide
+kubectl --context admin@ai describe node relay-worker-1
+kubectl --context admin@ai describe nodes \
+  --selector='ailab.io/agent-pool=true,ailab.io/relay-worker-pool=false'
+kubectl --context admin@ai get service kube-dns --namespace kube-system --output=yaml
+```
+
+Download from `https://relay.chifor.me/downloads/connector/v0.18.4/`: the assets are
+`relay-connector-linux-amd64`, `relay-connector-linux-arm64`,
+`relay-connector-darwin-amd64`, `relay-connector-darwin-arm64`, `SHA256SUMS`,
+`manifest.json` and `install.sh`. They are also release assets at
+`https://git.chifor.me/cchifor/relay/releases/tag/v0.18.4`. Relay documents the hub download
+path and inspectable installer in `relay README.md:31`, `docs/connector-builds.md:3-19`
+and `skills/relay-cluster/SKILL.md:10-20`. macOS minimum is 11.7.1.
+
+Download and inspect the installer first. The blocks run under `set -euo pipefail`, so a failed check
+ends the shell on purpose (fail closed). Start a nested shell (`bash`) in the container first, so a
+failure returns to the outer prompt; then start a fresh nested shell and re-run from the block that sets
+the variables you need (`relay_bin` and `relay_state` here and in I1's last block, `relay_release`,
+`relay_root` and `relay_output` below, and the identity derivation in I3). All of them come from files,
+so nothing is lost but the shell.
+
+```bash
+set -euo pipefail
+relay_origin=https://relay.chifor.me
+relay_version=v0.18.4
+relay_downloads="$relay_origin/downloads/connector/$relay_version"
+relay_download_dir=$(mktemp -d)
+for relay_asset in install.sh manifest.json SHA256SUMS; do
+  curl --fail --show-error --silent --location --proto '=https' --proto-redir '=https' \
+    "$relay_downloads/$relay_asset" --output "$relay_download_dir/$relay_asset"
+done
+cat "$relay_download_dir/install.sh"
+```
+
+After inspecting it, verify and install. The `checksum`, unique checksum selection and
+exact version comparison below are the checks in `relay connector/install.sh:53-59,78-91`.
+The `sh ... --base-url ... --version ...` invocation is the documented skill command.
+The extra jq comparison checks the release manifest's version, source, OS/architecture,
+filename and hash (`relay scripts/package-connector.ts:36-78,104-118`). **The upstream
+installer checks SHA256SUMS, but does not itself read the manifest.** SHA256SUMS, the manifest and the
+binary come from one origin and none is signed, so the block also pins the Linux amd64 binary to the
+signed release record's `connectorHashes` (reviewed here, in Git): that detects a tampered download host,
+not only corruption. The container images are checked separately against compiled signing keys.
+
+```bash
+case "$(uname -s)" in Linux) relay_os=linux ;; Darwin) relay_os=darwin ;; *) exit 1 ;; esac
+case "$(uname -m)" in
+  x86_64|amd64) relay_arch=amd64 ;;
+  aarch64|arm64) relay_arch=arm64 ;;
+  *) exit 1 ;;
+esac
+if command -v sha256sum >/dev/null 2>&1; then
+  checksum() { sha256sum "$1" | awk '{print $1}'; }
+else
+  checksum() { shasum -a 256 "$1" | awk '{print $1}'; }
+fi
+relay_artifact="relay-connector-$relay_os-$relay_arch"
+relay_expected=$(awk -v name="$relay_artifact" \
+  '$2 == name && NF == 2 { value=$1; count++ } END { if (count == 1) print value; else exit 1 }' \
+  "$relay_download_dir/SHA256SUMS")
+[ "${#relay_expected}" = 64 ]
+case "$relay_expected" in *[!0-9a-f]*) exit 1 ;; esac
+jq --exit-status --arg file "$relay_artifact" --arg os "$relay_os" --arg arch "$relay_arch" \
+  --arg sha "$relay_expected" '
+  .version == "v0.18.4" and
+  .sourceCommit == "c28349e758bea5fd65cf9f5354ad77ee6404f5e0" and
+  ([.artifacts[] | select(.filename == $file and .os == $os and .arch == $arch and .sha256 == $sha)] | length == 1)
+  ' "$relay_download_dir/manifest.json"
+relay_installer_sha=$(awk -v name=install.sh \
+  '$2 == name && NF == 2 { value=$1; count++ } END { if (count == 1) print value; else exit 1 }' \
+  "$relay_download_dir/SHA256SUMS")
+[ "$(checksum "$relay_download_dir/install.sh")" = "$relay_installer_sha" ]
+sh "$relay_download_dir/install.sh" --base-url "$relay_origin" --version "$relay_version"
+relay_bin="$HOME/.local/bin/relay-connector"
+[ "$(checksum "$relay_bin")" = "$relay_expected" ]
+# Out-of-band pin: connectorHashes in deployment-images-169411.json, the record whose sha256
+# (2c474f4c2364620775fa2650c21c0032363316dbbb594c9769f22a15bb0eddbd) the operator verified when signing.
+[ "$relay_artifact" != relay-connector-linux-amd64 ] ||
+  [ "$relay_expected" = ee34aad7a5b1bedc4537962d2b737bfc1ad629135ac048c1c89fde47c307d6e2 ]
+[ "$("$relay_bin" --version)" = 'relay-connector 0.18.4' ]
+"$relay_bin" cluster --help
+"$relay_bin" cluster render --help
+"$relay_bin" cluster verify --help
+rm -rf -- "$relay_download_dir"
+```
+
+Set the operator's ailab checkout path and check the minimum explicitly:
+
+```bash
+read -r -p 'Absolute path to the ailab checkout on this workstation: ' relay_ailab
+test -d "$relay_ailab/kubernetes/components/relay-cluster-release"
+relay_release="$relay_ailab/kubernetes/components/relay-cluster-release/release.json"
+jq --exit-status '.hubRelease == "0.18.4" and .rendererVersion == "3" and .minClusterTool == "0.18.4"' \
+  "$relay_release"
+relay_root="$relay_ailab/kubernetes/apps/relay-k8s-1"
+relay_output="$relay_root/rendered"
+relay_state_dir="${RELAY_CLUSTER_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/relay-connector/clusters}"
+relay_state="$relay_state_dir/ailab-k8s-1.json"
+```
+
+Also compare `0.18.4` with `envelope.minClusterTool` in the pairing response/card.
+v0.18.4 puts the minimum in the envelope and UI, but its Rust binding validators do not
+compare that field to `TOOL_VERSION`; do not assume an automatic minimum-version gate
+(`relay server/workers/clusters/pairing.ts:178-187`, `web/src/clusters/ApprovalCard.tsx:223`,
+`connector/src/cluster/validate.rs:51-110,117-160`). State path rules are in
+`relay connector/src/cluster/mod.rs:154-167`. Preserve this state and its placement pin;
+the generic connector `--state` option is not the cluster state-directory setting.
+
+### I2. Render and start pairing
+
+The normal workstation path is the public `https://relay.chifor.me` with system trust.
+The **cluster's** hub/router pins remain `10.96.0.40:443` and `10.96.0.41:443`, from the
+release definition. They are not CLI arguments. `--hub-address` is a hidden, single
+`IP:port` override for this workstation's connection to the hub; it does not set either
+cluster endpoint. `--ca-file` replaces built-in roots for that connection; it does not
+populate `definition.hubCaPem` (`relay connector/src/cluster/mod.rs:43-53`,
+`hub.rs:48-70`, `server/workers/clusters/pairing.ts:152-162`).
+
+```bash
+relay_transport=()
+```
+
+The public path is the one to use: `relay.chifor.me` reaches the edge VIP from the workstation and
+the release downloads answer 200 (operator, 2026-12-05). The internal alternative below is kept only
+for a later operator-approved route.
+
+Only if the workstation has an operator-approved route to the internal hub, use this
+alternative before render. **Verify before running:** the route and internal-TLS ingress
+must admit the workstation. The later control-proxy peer does not grant workstation access.
+The file below is the public CA certificate from Git, not a Secret.
+
+```bash
+relay_hub_ca=$(mktemp)
+jq --raw-output --exit-status '.hubCaPem' "$relay_release" > "$relay_hub_ca"
+relay_transport=(--ca-file "$relay_hub_ca" --hub-address 10.96.0.40:443)
+```
+
+Use the chosen transport on every later tool call. Keep the CA file until those calls
+finish. There is no `--hub-ca`, plural hub-pin option, `--flux`, worker-selector flag or
+worker-toleration flag in v0.18.4. Workers inherit selectors and tolerations from
+`relay-gvisor`; only the control selectors/toleration are explicit CLI inputs
+(`relay connector/src/cluster/install.rs:49-100`, `placement.rs:314-378`).
+
+The following function spells out the entire render command so retries use the same inputs.
+`--url`, `--context`, `--slots`, `--placement-runtime-class`, control flags and
+`--approval-minutes` are defined in `relay connector/src/cluster/install.rs:49-100`;
+`--name` in `mod.rs:43-53`; `--output`, `--check`, `--paused` and `--refresh-enrollment`
+in `render.rs:11-24`. `--yes` belongs to imperative apply and is unnecessary for render
+(`relay connector/src/cluster/install.rs:478-514`).
+
+```bash
+relay_pull=()
+relay_render() {
+  "$relay_bin" cluster render \
+    --url https://relay.chifor.me \
+    --name ailab-k8s-1 \
+    --context admin@ai \
+    --slots 4 \
+    --placement-runtime-class relay-gvisor \
+    --placement-control-node-selector ailab.io/agent-pool=true \
+    --placement-control-node-selector ailab.io/relay-worker-pool=false \
+    --placement-control-toleration dedicated=agent:NoSchedule \
+    --approval-minutes 15 \
+    --output "$relay_output" \
+    "${relay_transport[@]}" "${relay_pull[@]}" "$@"
+}
+relay_render
+```
+
+If private image pulls require a Secret, set `relay_pull=(--pull-secret EXISTING_NAME)`
+**before** calling `relay_render`, replacing `EXISTING_NAME` with the agreed name. Provision
+that name separately in all six namespaces before workloads start. Do not copy its data
+into this checkout. The flag is in `relay connector/src/cluster/install.rs:79-81`; references
+and five slot default ServiceAccounts are added by `settings.rs:46-88`. Signature fetching
+still requires anonymous registry access (`relay skills/relay-cluster/SKILL.md:102-109`).
+
+The tool creates the control Namespace and installation-key Secret directly, saves public
+local state, runs and removes its temporary NetworkPolicy probe, then prints the pairing
+code and fingerprint and waits. Only the control Namespace and key persist before approval
+(`relay connector/src/cluster/install.rs:119-162,300-349,402-431`). This command does not
+apply the base Deployments, slot Namespaces, RBAC or policies. After approval it validates
+the bundle, writes the render, then directly creates the enrollment Secret
+(`relay connector/src/cluster/install.rs:478-484,667-704`).
+
+### I3. Owner review while the command waits
+
+In a second workstation terminal, set `relay_bin` and `relay_state` as in I1, then identify
+the pending control Namespace. Backups exclude it by name: the schedules' `excludedNamespaces`, added in
+the install PR (I5); a label would not keep its Secrets out (see I1). Until that PR merges, the
+control Namespace's installation-key Secret (and, after approval, the enrollment Secret) are in scope for
+Velero, so **schedule the run so that render-to-merge does not cross 02:00Z, or 03:00Z on a Sunday.**
+Never inspect the key Secret. The local state contains public identity and approval data
+(`relay connector/src/cluster/mod.rs:131-151`); namespace labels are in `install.rs:119-133`.
+
+```bash
+relay_installation_id=$(jq --raw-output --exit-status '.installationId' "$relay_state")
+relay_inst8=${relay_installation_id//-/}
+relay_prefix="relay-${relay_inst8:0:8}"
+relay_control="$relay_prefix-control"
+relay_live_id=$(kubectl --context admin@ai get namespace "$relay_control" \
+  --output=jsonpath='{.metadata.labels.relay\.chifor\.me/installation-id}')
+[ "$relay_live_id" = "$relay_installation_id" ]
+```
+
+The check requires the Namespace label to equal `relay_installation_id`. The owner opens
+**Connect host → Kubernetes environment** and enters the nine-character code as printed
+(`XXXX-XXXX-X`). Compare **all four groups of four lower-case hex characters** with the
+terminal fingerprint, then review the card. Deny a mismatch. Codes expire in 15 minutes
+(`relay connector/src/cluster/install.rs:402-420`, `identity.rs:135-149`,
+`server/workers/clusters/pairing.ts:53-56`, `web/src/clusters/KubernetesConnect.tsx:97-139`).
+
+| Owner comparison | Expected value / evidence |
+|---|---|
+| Identity | `ailab-k8s-1`, existing context `admin@ai`, `kube-system` UID from preflight, and the same control Namespace. Card: `relay web/src/clusters/ApprovalCard.tsx:76-99,164-183`. |
+| Placement | Worker `relay-gvisor`/`runsc`, both worker selectors and 80m/24Mi overhead; control runc, both agent-pool selectors and `dedicated=agent:NoSchedule`. Card: `relay web/src/clusters/ApprovalCard.tsx:105-126`. Also inspect `definition.placement.worker.tolerations` in the claim response for `dedicated=relay-worker:NoSchedule`; the card does not print worker tolerations. |
+| Renderer and minimum | Claim response `definition.rendererVersion` and `envelope.rendererVersion` both `"3"`, minimum `0.18.4`. The card prints the minimum but has no renderer-version row. Use the browser Network response to `/api/clusters/pairing/claim` (or GET `/api/clusters/pairing/:requestId`), not an assumed UI field (`relay server/workers/clusters/routes.ts:367-381`, `pairing.ts:156-187`, `web/src/clusters/ApprovalCard.tsx:101-225`). |
+| Slots/resources | Four agent slots plus s00. Seeded `researcher` revision 1: 1000m CPU, 2048Mi memory, 4096Mi scratch, cache 0. RuntimeClass overhead is additional; quota CPU limits need not equal requests (`relay server/workers/clusters/pairing.ts:80-151`, `packages/infrastructure-protocol/baselines.ts:43-58`, `packages/infrastructure-agent/cluster-bundle.ts:227-264`). |
+| Endpoints/CA | Relay `relay.chifor.me:443` pinned to `10.96.0.40`; Router `router.chifor.me:443` pinned to `10.96.0.41`. Compare against ailab `release.json`; compare its public `hubCaPem` in the claim definition as well. Card: `relay web/src/clusters/ApprovalCard.tsx:134-150`; definition: `server/workers/clusters/pairing.ts:152-162`. |
+| Images | In Details, compare all four **full** references with ailab `release.json` and published receipt `deployment-images-169411.json`, source `c28349e758bea5fd65cf9f5354ad77ee6404f5e0`. Runtime and canary must both be `registry.chifor.me/relay/worker-runtime-pi@sha256:a03bbc7580140954b23e711150f079b1cdfd10c7be39d9d764e444768dcde3ea`; agent/proxy must also match their full receipt references. Card: `relay web/src/clusters/ApprovalCard.tsx:185-193`. |
+| Runtime/template | Claim `definition.runtimeDigest` must equal `770487eb57480e79cfcb174b3ae2467abb21bf4bc755bdfb58447fca4dedf16a` from the Pi release; template digest/revision must match the generated definition, with the release's Pi harness and `canary-pi-qwen` policy (`relay server/workers/clusters/pairing.ts:80-103,144-155`). These are public claim fields, not separate card rows. |
+| Definition/bundle digests | Record full `inputDigest` and `outputDigest` from Details. Compare with the generated README after approval and the tool's `Bundle verified: outputDigest …`. They bind this installation's definition/objects; they are not the release image digest (`relay server/workers/clusters/pairing.ts:178-187,595-627`, `connector/src/cluster/install.rs:478-481`, `render.rs:73-82`). |
+
+The owner approves in the browser. The API echoes fingerprint, challenge and both digests;
+the server rejects a mismatch (`relay web/src/clusters/clusters-api.ts:274-293`,
+`server/workers/clusters/pairing.ts:595-627`). Leave render waiting until it finishes.
+The tool checks image signatures and placement before export (`relay connector/src/cluster/install.rs:543-601`).
+Enrollment tokens last 15 minutes after collection; approval itself does not expire
+(`relay server/workers/clusters/pairing.ts:56,191-197,875-883`).
+
+### I4. Objects and ownership at this version
+
+Here `P = relay-<inst8>`, `C = P-control`, `S = P-s00…P-s04`. All six Namespace names
+derive from the key, not the environment name (`relay packages/infrastructure-protocol/cluster-pairing.ts:19-48`).
+The following is the complete base-kind inventory. Sources in the last column are
+`relay packages/infrastructure-agent/cluster-bundle.ts` at v0.18.4.
+
+| Kind / count | Scope and names | Renderer lines |
+|---|---|---|
+| Namespace ×6 | Cluster; `C`, five `S`, installation and control/slot labels, restricted PSA v1.35 | 130-155 |
+| ClusterRole + ClusterRoleBinding | Cluster; `P-agent`. v3 permits GET of `kube-system` **and s00** Namespaces | 158-182 |
+| Role + RoleBinding ×6 | Namespaced; `P-agent-control` in `C`, `P-agent-slot` in each `S`. v3 also permits GET of the proxy Deployment | 183-250 |
+| ValidatingAdmissionPolicy + ValidatingAdmissionPolicyBinding | Cluster; `P-pod-contract`, Deny binding selects this installation's slot Namespaces | 471-502 |
+| ServiceAccount ×2 | `C`; `P-agent`, `P-egress-proxy`, automount off | 156-157,635-641 |
+| ResourceQuota ×5 | Each `S`; same name as Namespace, one Pod, CPU/memory/ephemeral-storage limits including runtime overhead | 227-266 |
+| NetworkPolicy ×7 | Each `S`: `P-slot-egress`; `C`: `P-egress-proxy-ingress`, `P-agent-egress` | 267-293,364-436 |
+| Service ×1 | `C`; `P-egress-proxy`, ClusterIP, TCP 30000–30004 and 30099 | 349-363 |
+| Deployment ×2 | `C`; `P-agent` and `P-egress-proxy`, one replica each, Recreate, explicit control placement | 504-543,665-734 |
+| ConfigMap ×3 here | `C`; `P-egress-proxy`, `P-agent-config`, `P-hub-ca`. The CA map is conditional in Relay and present for this release | 342-348,437-469 |
+
+There are **42 base objects here** (section 2's 41 without the optional CA map), then one
+GitOps `P-pause` ConfigMap in `C`: **43 rendered objects**, before optional pull-secret
+ServiceAccounts. `render` writes per-object JSON, a Kustomize root, README and
+`.relay-render-inventory.json`; it does not write a Flux custom resource
+(`relay connector/src/cluster/render.rs:34-95,104-120`, `settings.rs:80-95`).
+
+Other created objects are not part of that base inventory:
+
+| Creator / time | Kind, scope and ownership | Source at v0.18.4 |
+|---|---|---|
+| Connector, before approval | Cluster Namespace `C`; namespaced Secret `P-installation-key` in `C` | `relay connector/src/cluster/install.rs:119-162,300-328` |
+| Connector, preflight | Temporary cluster Namespace `P-np-probe`, namespaced Pods and deny NetworkPolicy; delete by UID and wait for removal | `relay connector/src/cluster/preflight.rs:311-329,371-414,424-506` |
+| Connector, after render | Namespaced Secret `P-enrollment` in `C`, passed via stdin; never rendered or saved in local state | `relay connector/src/cluster/install.rs:667-704`, `render.rs:27-31` |
+| Connector, first `verify --apply` | Namespaced ConfigMap `P-install-record` in `C`, containing the UID record and approved baseline. **Render does not create this journal** | `relay connector/src/cluster/revisions.rs:453-464`, `install.rs:1289-1300` |
+| Connector, v3 qualification | Temporary probe Pod and NetworkPolicy `P-sentinel-baseline` in s00, then qualification annotations on each slot Namespace; removes temporary objects. The Pod uses the fixed probe operation UUID ending `0053`, not the policy's name | `relay connector/src/cluster/egress_gate.rs:177-254`, `packages/infrastructure-agent/cluster-pods.ts:218-222` |
+| Infrastructure agent, runtime | Slot Pods and bootstrap Secrets, including canary/probe Pods; control fence ConfigMap and leader Lease. Keep all out of Flux inventory, as in section 2(c) | `relay packages/infrastructure-agent/pod-renderer.ts:510-516`, `cluster-pods.ts:185-327`, `bootstrap.ts:294-323`, `fence.ts:122`, `leadership.ts:879-915` |
+
+No Relay CRDs, Helm release, PVCs or LimitRanges are installed. The cluster-scoped objects
+are the six Namespaces, ClusterRole/Binding and admission Policy/Binding listed above;
+RuntimeClass is an existing prerequisite. The complete base is returned by
+`relay packages/infrastructure-agent/cluster-bundle.ts:153-630`; connector additions are in
+`connector/src/cluster/settings.rs:46-95`. Kubernetes controllers also create their ordinary
+children (Deployment ReplicaSets/Pods, Service EndpointSlices, default ServiceAccounts);
+those are not separate Relay render entries. The Flux Kustomization in I5 uses Flux's
+already-installed CRD.
+
+### I5. Review and reconcile through Flux
+
+Keep `rendered/` byte-for-byte generated. Stage the **Flux Kustomization** at
+`kubernetes/apps/relay-k8s-1/flux/relay-k8s-1.yaml`, like the other staged Relay trees
+(`STAGED_LOCAL_PATHS` in `scripts/tests/test_manifest_paths.py`): nothing applies it until an
+activation PR moves it into `kubernetes/apps/clusters/ai/`. This splits the change in two, so
+the enrollment token is checked right before anything can start (below). Its Kustomize root is `kubernetes/apps/relay-k8s-1/`; the generated
+subdirectory is `kubernetes/apps/relay-k8s-1/rendered/`. Do not place raw generated
+resources beneath the cluster's automatically discovered Flux-object directory.
+
+Create this wrapper at `kubernetes/apps/relay-k8s-1/kustomization.yaml`. The Namespace
+patch implements the M1-prod Velero decision. Its selector requires an installation label
+and namespace-role in `(control,slot)`, so it excludes the temporary probe namespace.
+Return to the original terminal after render has finished; derive the identity there too.
+
+```bash
+relay_installation_id=$(jq --raw-output --exit-status '.installationId' "$relay_state")
+relay_inst8=${relay_installation_id//-/}
+relay_prefix="relay-${relay_inst8:0:8}"
+relay_control="$relay_prefix-control"
+cat > "$relay_root/kustomization.yaml" <<'YAML'
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- rendered
+patches:
+- target:
+    version: v1
+    kind: Namespace
+    labelSelector: 'relay.chifor.me/installation-id,relay.chifor.me/namespace-role in (control,slot)'
+  patch: |-
+    - op: add
+      path: /metadata/labels/velero.io~1exclude-from-backup
+      value: "true"
+YAML
+mkdir -p "$relay_root/flux"
+cat > "$relay_root/flux/relay-k8s-1.yaml" <<'YAML'
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: relay-k8s-1
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 10m
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/relay-k8s-1
+  prune: false
+  wait: true
+YAML
+relay_render --check
+kubectl --context admin@ai kustomize "$relay_root"
+```
+
+Review the built output: six Namespace exclusions, 43 rendered objects, renderer v3,
+correct images and placement, and no Secret data. Compare the generated README's digests
+with the approval.
+
+The same install PR carries three more edits:
+
+- **Internal TLS:** add the control Namespace's egress proxy to the ingress of both `relay-hub-tls`
+  and `relay-router-tls` in `kubernetes/apps/relay-internal-tls/network-policy.yaml` (namespace AND
+  Pod in one peer: `kubernetes.io/metadata.name: $relay_control` plus the installation-id and
+  `namespace-role: control` labels, Pod `app: relay-egress-proxy`, TCP 443), and extend the expected
+  ingress in `scripts/tests/test_relay_internal_tls.py` accordingly. It must be live before activation:
+  the proxy and agent cannot reach the hub or the Router without it, and with `wait: true` the first
+  reconcile would otherwise time out.
+
+- **Backups:** add the six Namespace names to `excludedNamespaces` in BOTH schedules of
+  `kubernetes/apps/backup/velero/helmrelease.yaml` (the daily and the weekly), beside
+  `relay-budget-authority`, with a comment naming ailab-k8s-1. The names are
+  `$relay_control` and `$relay_prefix-s00` to `$relay_prefix-s04`. This is what keeps the
+  installation key, enrollment, install record and bootstrap Secrets out of the off-site backups;
+  the Namespace label alone does not (I1).
+- **Staged path:** add `"relay-k8s-1.yaml": ("kubernetes/apps/relay-k8s-1/flux",
+  "./kubernetes/apps/relay-k8s-1")` to `STAGED_LOCAL_PATHS` in `scripts/tests/test_manifest_paths.py`
+  with a dated comment. The path joins the expected set exactly when the activation PR moves the file
+  into `clusters/ai`, so that PR needs no test edit and the broker inventory drift job stays green.
+
+```bash
+printf '%s\n' "$relay_control" "$relay_prefix"-s0{0..4}
+```
+
+**Install PR:** commit the generated directory **including its hidden inventory**, the wrapper, the
+staged Flux file and those three edits through the normal ailab PR review. Merging it starts no
+workload: no Flux object references the path yet. It only makes Velero exclude the six Namespaces
+and lets the internal-TLS terminators admit the proxy. This is the
+operator's install PR; do not commit connector state or a CA
+temporary file. `--check` compares every generated byte and rejects extra files; the wrapper
+must stay outside its output directory (`relay connector/src/cluster/render.rs:123-190`).
+
+**Activation PR:** only `git mv kubernetes/apps/relay-k8s-1/flux/relay-k8s-1.yaml
+kubernetes/apps/clusters/ai/relay-k8s-1.yaml`. **Immediately before merging it, check the enrollment
+token's age.** The token lives 15 minutes from the render's approval (or from the last refresh). If
+that has passed, run `relay_render --refresh-enrollment` now, then merge and reconcile at once. It only replaces the short-lived enrollment Secret (created directly,
+never in Git), so the committed render is unchanged and needs no new review. It is refused after a
+successful enrollment; an ordinary re-render or `--check` uses `/bundle` without rotating the token
+(`relay connector/src/cluster/render.rs:22-24`, `install.rs:260-294`,
+`server/workers/clusters/pairing.ts:875-883`).
+
+```bash
+flux reconcile kustomization flux-system --namespace flux-system --context admin@ai --with-source
+flux reconcile kustomization relay-k8s-1 --namespace flux-system --context admin@ai --with-source
+kubectl --context admin@ai get kustomization relay-k8s-1 --namespace flux-system
+kubectl --context admin@ai get namespaces \
+  --selector="relay.chifor.me/installation-id=$relay_installation_id" \
+  --label-columns=relay.chifor.me/namespace-role,velero.io/exclude-from-backup
+```
+
+**If the workloads already started on an expired token** (the agent cannot enroll), run
+`relay_render --refresh-enrollment` to replace the enrollment Secret, then restart only the infrastructure
+agent's Deployment in the control Namespace so it reads the new Secret. **Verify before running:** that the
+agent re-reads the enrollment Secret at start and that a restart is all it needs; if not, abort per I7 and
+start over rather than editing objects by hand.
+
+### I6. Finish pairing and launch one Pi agent
+
+The internal-TLS peer merged with the install PR (I5), so it is live before activation. Confirm it
+before expecting pairing/enrollment to complete. It must admit TCP
+443 to both internal TLS terminators from `C` and Pod label `app=relay-egress-proxy`, in
+the same peer (namespace AND Pod). Review against
+`kubernetes/apps/relay-internal-tls/network-policy.yaml`. This peer is outside Relay's
+bundle; the rendered proxy sends to the release's pins, while the infrastructure agent
+uses the proxy's 30099 listener (`relay packages/infrastructure-agent/cluster-bundle.ts:312-317,391-433,534-539`).
+Owner approval and file export can finish earlier; the **cluster connection and Ready**
+cannot. Verify the prepared policy's actual name/revision before running; do not widen it
+to all namespaces.
+
+In the original terminal, derive the identity variables using I3's block if needed, then:
+
+```bash
+"$relay_bin" cluster status --name ailab-k8s-1 --json "${relay_transport[@]}"
+kubectl --context admin@ai rollout status "deployment/$relay_prefix-egress-proxy" \
+  --namespace "$relay_control" --timeout=300s
+kubectl --context admin@ai rollout status "deployment/$relay_prefix-agent" \
+  --namespace "$relay_control" --timeout=300s
+"$relay_bin" cluster verify --name ailab-k8s-1 --apply "${relay_transport[@]}"
+"$relay_bin" cluster status --name ailab-k8s-1 --json "${relay_transport[@]}"
+"$relay_bin" cluster verify --name ailab-k8s-1 "${relay_transport[@]}"
+```
+
+`--json` and `--apply` are defined in `relay connector/src/cluster/mod.rs:67-89`.
+`status` is a local/cluster view, not the hub's readiness result (`ops.rs:365-417`).
+`verify --apply` first requires reconciled objects, adopts UIDs and saves the install record,
+qualifies v3 egress, waits for enrollment and deletes the one-use enrollment Secret;
+then verify reports to the hub. It does not apply GitOps workloads
+(`relay connector/src/cluster/revisions.rs:453-464`, `install.rs:993-1045`, `mod.rs:220-228`).
+The wrapper's Velero marker label on the Namespaces is not drift: `verify` diffs each recorded object
+with `kubectl diff --server-side --force-conflicts` under the connector's own field manager
+(`relay connector/src/cluster/ops.rs:104-130`), and server-side apply removes only fields that manager
+owns; Flux's `kustomize-controller` owns the label. **Verify before running:** if the first plain
+`verify` nevertheless reports a Namespace label drift, drop the marker patch from the wrapper (backups
+are excluded by Namespace name either way) rather than accepting drift.
+Plain verify makes no cluster writes, but sends the hub a report; require zero drift and
+readiness `ready`, and investigate any pending qualification (`relay connector/src/cluster/ops.rs:217-249`).
+Do not treat Deployment availability alone as enrollment or readiness.
+
+The Connect host checklist must reach **Ready** after approval, collection, infrastructure
+agent enrollment, object verification and the environment health check
+(`relay web/src/clusters/clusters-api.ts:396-470`). Confirm all four worker slots are enabled.
+Check live control Pods are on the trusted agent pool, and canary/probe/worker Pods use
+`relay-gvisor` on relay-worker-1. Compare the saved public definition's renderer and placement
+with I3; `status` does not display those fields, though verify checks the placement pin.
+
+Then use **Fleet → Add agent**: choose `ailab-k8s-1`, its seeded **researcher** template
+(Pi harness from this release), **count 1**, an owner-approved bus/channel and a name; review
+and launch. The seed inherits the release's harness/image and has a 300-second lease and
+eight-hour maximum lifetime (`relay server/workers/clusters/pairing.ts:61-103`). The build
+request carries installation, template, count, channel and name prefix
+(`relay web/src/clusters/BuildFlow.tsx:326-334,476-523,611-617`).
+
+Acceptance is a real Pi model turn routed through **canary-pi-qwen**, a bus message from
+that agent visible on the chosen bus, and a successful worker execution-lease renewal.
+Record the agent/operation IDs and timestamps, Router route/model evidence and bus message
+ID, without credentials. A supervisor `event: "renewed"` with a new lease ID establishes
+renewal; the code checks its predecessor, worker/environment binding and expiry before
+logging it (`relay packages/worker-runtime/supervisor/supervisor.ts:742-771`). The control
+namespace's Kubernetes leader Lease is a different lease. **Verify before running:** choose
+the owner-approved prompt/channel and the available Router/worker observation view. A green
+install health check or a Running Pod alone does not establish these three acceptance facts.
+
+For renewal evidence, take the worker Pod and slot Namespace from the launched agent's
+details, then print only renewal events. The supervisor emits this JSON wrapper on stderr
+(`relay packages/worker-runtime/supervisor/main.ts:64-65,230`); the container is named
+`supervisor` (`relay packages/infrastructure-agent/pod-renderer.ts:572-575`). Repeat after
+the first renewal if no event is present yet.
+
+```bash
+read -r -p 'Launched worker slot Namespace: ' relay_worker_ns
+read -r -p 'Launched worker Pod name: ' relay_worker_pod
+kubectl --context admin@ai logs "$relay_worker_pod" --namespace "$relay_worker_ns" \
+  --container supervisor --since=10m |
+  jq --raw-input 'fromjson? | .relay_worker_supervisor | select(.event == "renewed") | {event, leaseId, replayed}'
+```
+
+### I7. Abort or roll back
+
+Use the identity derived in I3; compare the Namespace installation label before any delete.
+Do not reset local state while keeping a live installation. There is no pending-delete CLI
+or force-uninstall flag (`relay connector/src/cluster/mod.rs:56-113`).
+
+**Before render:** nothing exists; remove only unused download/CA temporary files.
+**While pending, or refused before a valid export:** interrupt the waiting render with
+Ctrl-C. The owner denies the code in the card (or lets the pending request expire).
+Then delete the pending install's control Namespace and any interrupted probe namespace:
+
+```bash
+kubectl --context admin@ai delete namespace "$relay_control" "$relay_prefix-np-probe" \
+  --ignore-not-found --wait=true --timeout=300s
+rm -f -- "$relay_state"
+```
+
+This deletes the key with its Namespace. Before approval there is no install record, so
+`uninstall` cannot perform this cleanup (`relay skills/relay-cluster/SKILL.md:42,61`,
+`connector/src/cluster/ops.rs:702-704`). A failed preflight may precede any pairing request.
+If the owner already approved, use the next branch; do not leave that approval live.
+
+**After approval/export, before an install record exists:** render has not created a
+journal. Check with `kubectl --context admin@ai get configmap "$relay_prefix-install-record"
+--namespace "$relay_control" --ignore-not-found --output=name`. A failed `verify --apply`
+may already have saved it; if so, use the uninstall branch below. If all desired objects
+exist but no record exists, first run I6's `verify --apply` to establish it, then
+use uninstall below. If reconciliation/adoption cannot complete, revoke through the admin
+API in section 6, stop Flux, then explicitly delete the reviewed render and control Namespace.
+For a planned abort, this browser-console command uses the owner's existing Relay session;
+enter the public installation UUID from I3, never a token (`relay web/src/api.ts:8-15`,
+`server/workers/installations/routes.ts:139-144`):
+
+```javascript
+const relayAbortId = prompt("Installation UUID from the operator's install output/state");
+if (!/^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$/.test(relayAbortId ?? "")) throw Error("Invalid UUID");
+const relayAbortOperation = crypto.randomUUID(); // Keep for a retry of this same request.
+const relayAbortResponse = await fetch(`/api/infrastructure/installations/${relayAbortId}/revoke`, {
+  method: "POST",
+  headers: { "content-type": "application/json" },
+  body: JSON.stringify({ operationId: relayAbortOperation, reason: "decommissioned" })
+});
+if (!relayAbortResponse.ok) throw Error(`Revoke failed: HTTP ${relayAbortResponse.status}`);
+```
+
+If the Flux child exists, suspend it in Git (or remove its source reference) and confirm the
+parent will not re-enable it; an imperative suspend alone can be reverted by the parent.
+The commands skip suspension when no child exists. Keep the local render for explicit deletion.
+
+```bash
+relay_flux_child=$(kubectl --context admin@ai get kustomization relay-k8s-1 \
+  --namespace flux-system --ignore-not-found --output=name)
+if test -n "$relay_flux_child"; then
+  flux suspend kustomization relay-k8s-1 --namespace flux-system --context admin@ai
+  kubectl --context admin@ai get kustomization relay-k8s-1 --namespace flux-system \
+    --output=jsonpath='{.spec.suspend}{"\n"}'
+fi
+if test -f "$relay_root/kustomization.yaml"; then
+  kubectl --context admin@ai delete --kustomize "$relay_root" --ignore-not-found --wait=true --timeout=300s
+elif test -f "$relay_output/kustomization.yaml"; then
+  kubectl --context admin@ai delete --kustomize "$relay_output" --ignore-not-found --wait=true --timeout=300s
+fi
+kubectl --context admin@ai delete namespace "$relay_control" "$relay_prefix-np-probe" \
+  --ignore-not-found --wait=true --timeout=300s
+rm -f -- "$relay_state"
+```
+
+If approval was followed by validation/export failure, there may be no render directory;
+the conditional then skips bundle deletion and removes only the directly created namespaces.
+
+**After an install record exists:** for planned decommission, stop reconciliation as above,
+stop/remove the test agent, remove externally owned pull Secrets after workloads stop, then
+run the exact uninstall command while its key still exists:
+
+```bash
+"$relay_bin" cluster uninstall --name ailab-k8s-1 "${relay_transport[@]}"
+kubectl --context admin@ai get namespaces,clusterroles,clusterrolebindings,validatingadmissionpolicies,validatingadmissionpolicybindings \
+  --selector="relay.chifor.me/installation-id=$relay_installation_id"
+```
+
+Uninstall refuses changed UIDs and unrecorded namespaced objects; it has no `--force`.
+It attempts hub revocation, then deletes recorded objects by UID, control Namespace last,
+waits for removal and removes local state. A hub failure prints that an admin must revoke;
+**cluster deletion still proceeds**, so separately confirm hub revocation. Unrecorded
+cluster-scoped survivors are listed, not deleted
+(`relay connector/src/cluster/ops.rs:702-833`; command flags: `mod.rs:43-53,109-113`).
+Do not silently remove foreign objects to make it pass. For suspected compromise, use
+section 6's revoke-first/manual teardown instead. Remove the Flux child and render from Git
+after teardown, and remove this installation's internal-TLS peer through its owning PR;
+`prune: false` is never the deletion mechanism. A fresh attempt needs a new key, pairing
+approval and reviewed output path. Delete the public CA temporary file after the last tool
+call (`rm -f -- "${relay_hub_ca:-}"`).
+
+Procedure summary: verify the exact tool, render with worker/control placement, compare and
+approve the pairing card, merge the install PR (render, wrapper, staged Flux file, Velero
+exclusions by Namespace name, internal-TLS peer), check or refresh the enrollment token, merge
+the activation PR and reconcile, adopt/verify, then prove one Pi launch with a model turn, bus
+message and renewal.
+
+v0.18.4 cannot set worker selectors/tolerations independently of RuntimeClass, emit a Flux
+Kustomization or Velero labels, automatically enforce `minClusterTool`, or uninstall a fresh
+render before a record exists. Placement changes also require reinstall: repeating render
+with a changed control placement or RuntimeClass snapshot is refused
+(`relay connector/src/cluster/placement.rs:401-427`); section 3's reviewed re-render alone
+does not provide an in-place placement migration.
+
+Open operator questions — verify before running: public hub path or a reachable internal
+path and CA; whether private image pulls need a Secret name/controller; backup exclusion
+during the pre-Flux control-Namespace window; the prepared internal-TLS peer's revision;
+and the acceptance prompt, bus/channel and Router/lease evidence view.
+
 ## 5. What a stolen installation key can do at the hub
 
 The installation key is the stable Ed25519 keypair the connector generates at install/render;
