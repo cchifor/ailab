@@ -7,7 +7,7 @@
 #     H4a: relay-worker-budget-client alone; H4b: relay-worker-profiles alone, after the release
 #     approval; H6: relay-agent-control-plane; H7: relay-worker-candidate) apply to the current Relay
 #     Deployment and change nothing but the relay container's env, mounts and added volumes plus their
-#     own generated ConfigMap, and for H7 its one init container (candidate-session-key, which alone
+#     own generated ConfigMap (M1-prod: relay-cluster-release likewise), and for H7 its one init container (candidate-session-key, which alone
 #     mounts the session-key Secret and copies it, as UID 1000, into the emptyDir the relay container
 #     mounts read-only);
 #   * the whole set together (H3, H4a, H6 and H4b: those five plus relay-router-connection,
@@ -29,7 +29,7 @@ WORK="$(mktemp -d)"
 trap 'rm -rf "$WORK"' EXIT
 
 OVERLAY=kubernetes/apps/apps/relay
-HUB_COMPONENTS="relay-restore-fencing relay-infrastructure-installations relay-worker-budget-client relay-worker-profiles relay-router-connection relay-agent-control-plane relay-control-monitoring relay-worker-monitoring relay-worker-candidate"
+HUB_COMPONENTS="relay-restore-fencing relay-infrastructure-installations relay-worker-budget-client relay-worker-profiles relay-router-connection relay-agent-control-plane relay-control-monitoring relay-worker-monitoring relay-worker-candidate relay-cluster-release"
 LIVE_HUB=()
 : > "$WORK/pre-kustomization.yaml"
 while IFS= read -r line || [ -n "$line" ]; do
@@ -49,7 +49,8 @@ declare -A CASES=(
   [profiles]="relay-worker-profiles"
   [controlplane]="relay-agent-control-plane"
   [candidate]="relay-worker-candidate"
-  [all]="relay-restore-fencing relay-infrastructure-installations relay-worker-budget-client relay-worker-profiles relay-router-connection relay-agent-control-plane relay-control-monitoring relay-worker-monitoring"
+  [cluster]="relay-cluster-release"
+  [all]="relay-restore-fencing relay-infrastructure-installations relay-worker-budget-client relay-worker-profiles relay-router-connection relay-agent-control-plane relay-control-monitoring relay-worker-monitoring relay-cluster-release"
   [h7]="relay-restore-fencing relay-infrastructure-installations relay-worker-budget-client relay-router-connection relay-agent-control-plane relay-control-monitoring relay-worker-monitoring relay-worker-candidate"
 )
 for case in "${!CASES[@]}"; do
@@ -112,6 +113,8 @@ CASES = {  # case -> (env names, volume names, added (kind, name prefix), relay-
                   {"worker-candidate-document", "worker-candidate-key-source", "worker-candidate-key"},
                   {("ConfigMap", "relay-worker-candidate-")}, {"worker-candidate-document", "worker-candidate-key"},
                   ["candidate-session-key"]),
+    # M1-prod: the cluster release file (Kubernetes environments, Pi), its hashed ConfigMap mounted read-only.
+    "cluster": ({"RELAY_CLUSTER_RELEASE_FILE"}, {"cluster-release"}, {("ConfigMap", "relay-cluster-release-")}, None, []),
 }
 key = ("Deployment", "relay", "relay")
 plain = load("relay-plain.yaml")
