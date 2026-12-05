@@ -1,0 +1,27 @@
+apiVersion: kustomize.config.k8s.io/v1alpha1
+kind: Component
+# M1-prod Pi-only hub input, validated with Relay v0.18.4's schema and loader.
+# scripts/cluster-e2e-config.ts has no Pi generator path at this version.
+# Filled from the published v0.18.4 assets (bytes verified against the receipt's hashes) and
+# validated with ClusterRelease.parse and fileClusterRelease.current at the tag.
+# Receipt: deployment-images-169411.json; source c28349e758bea5fd65cf9f5354ad77ee6404f5e0.
+# worker-runtime-pi-terminal-manifest-169411.json: sha256 0987e3ff7ccac3fdfdec810ecf27f2de04305667f5b62585548ac16af205fbdb.
+# Runtime and canary: registry.chifor.me/relay/worker-runtime-pi@sha256:a03bbc7580140954b23e711150f079b1cdfd10c7be39d9d764e444768dcde3ea;
+# runtime digest 770487eb57480e79cfcb174b3ae2467abb21bf4bc755bdfb58447fca4dedf16a; terminal harness pi.
+#
+# template.harness seeds Pi; optional harnesses.pi is unnecessary for that seed.
+# template.instructionsDigest is Relay's BUILT-IN researcher instructions
+# (packages/worker-roles/catalog.ts, sha256 6b9c9429..., 679 bytes): the hub resolves the
+# seeded template's text by that digest, so any other digest leaves it without instructions.
+# Route/model alias canary-pi-qwen, openai-chat, access local (owner's go, 2026-12-05).
+# Pi only: one release carries one runtime and one harness (Codex later, owner 2026-12-05).
+# Name, four worker slots (+ s00), relay-gvisor worker placement and agent-pool
+# control placement are operator install/render inputs, not release-file fields.
+# Hashed ConfigMap + read-only subPath: changing the file deliberately rolls the hub.
+configMapGenerator:
+- name: relay-cluster-release
+  namespace: relay
+  files:
+  - release.json
+patches:
+- path: deployment.yaml

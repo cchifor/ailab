@@ -34,3 +34,6 @@ components:
 - ../../../components/relay-agent-control-plane
 - ../../../components/relay-control-monitoring
 - ../../../components/relay-worker-monitoring
+# M1-prod: the published cluster release enables Kubernetes pairing/install. The
+# operator installs ailab-k8s-1 and the owner approves pairing before workloads run.
+- ../../../components/relay-cluster-release
