@@ -245,7 +245,10 @@ exact version comparison below are the checks in `relay connector/install.sh:53-
 The `sh ... --base-url ... --version ...` invocation is the documented skill command.
 The extra jq comparison checks the release manifest's version, source, OS/architecture,
 filename and hash (`relay scripts/package-connector.ts:36-78,104-118`). **The upstream
-installer checks SHA256SUMS, but does not itself read the manifest.**
+installer checks SHA256SUMS, but does not itself read the manifest.** SHA256SUMS, the manifest and the
+binary come from one origin and none is signed, so the block also pins the Linux amd64 binary to the
+signed release record's `connectorHashes` (reviewed here, in Git): that detects a tampered download host,
+not only corruption. The container images are checked separately against compiled signing keys.
 
 ```bash
 case "$(uname -s)" in Linux) relay_os=linux ;; Darwin) relay_os=darwin ;; *) exit 1 ;; esac
@@ -278,6 +281,10 @@ relay_installer_sha=$(awk -v name=install.sh \
 sh "$relay_download_dir/install.sh" --base-url "$relay_origin" --version "$relay_version"
 relay_bin="$HOME/.local/bin/relay-connector"
 [ "$(checksum "$relay_bin")" = "$relay_expected" ]
+# Out-of-band pin: connectorHashes in deployment-images-169411.json, the record whose sha256
+# (2c474f4c2364620775fa2650c21c0032363316dbbb594c9769f22a15bb0eddbd) the operator verified when signing.
+[ "$relay_artifact" != relay-connector-linux-amd64 ] ||
+  [ "$relay_expected" = ee34aad7a5b1bedc4537962d2b737bfc1ad629135ac048c1c89fde47c307d6e2 ]
 [ "$("$relay_bin" --version)" = 'relay-connector 0.18.4' ]
 "$relay_bin" cluster --help
 "$relay_bin" cluster render --help
@@ -386,8 +393,8 @@ the bundle, writes the render, then directly creates the enrollment Secret
 ### I3. Owner review while the command waits
 
 In a second workstation terminal, set `relay_bin` and `relay_state` as in I1, then identify
-and label the pending control Namespace as a marker. The label does not keep its Secrets out of backups
-(see I1); the schedules' `excludedNamespaces`, added in the install PR (I5), do. Until that PR merges, the
+the pending control Namespace. Backups exclude it by name: the schedules' `excludedNamespaces`, added in
+the install PR (I5); a label would not keep its Secrets out (see I1). Until that PR merges, the
 control Namespace's installation-key Secret (and, after approval, the enrollment Secret) are in scope for
 Velero, so **schedule the run so that render-to-merge does not cross 02:00Z, or 03:00Z on a Sunday.**
 Never inspect the key Secret. The local state contains public identity and approval data
@@ -401,8 +408,6 @@ relay_control="$relay_prefix-control"
 relay_live_id=$(kubectl --context admin@ai get namespace "$relay_control" \
   --output=jsonpath='{.metadata.labels.relay\.chifor\.me/installation-id}')
 [ "$relay_live_id" = "$relay_installation_id" ]
-kubectl --context admin@ai label namespace "$relay_control" \
-  velero.io/exclude-from-backup=true --overwrite
 ```
 
 The check requires the Namespace label to equal `relay_installation_id`. The owner opens
@@ -478,9 +483,11 @@ already-installed CRD.
 
 ### I5. Review and reconcile through Flux
 
-Keep `rendered/` byte-for-byte generated. Put the **Flux Kustomization** at
-`kubernetes/apps/clusters/ai/relay-k8s-1.yaml`, following the cluster's existing child
-Kustomization layout. Its Kustomize root is `kubernetes/apps/relay-k8s-1/`; the generated
+Keep `rendered/` byte-for-byte generated. Stage the **Flux Kustomization** at
+`kubernetes/apps/relay-k8s-1/flux/relay-k8s-1.yaml`, like the other staged Relay trees
+(`STAGED_LOCAL_PATHS` in `scripts/tests/test_manifest_paths.py`): nothing applies it until an
+activation PR moves it into `kubernetes/apps/clusters/ai/`. This splits the change in two, so
+the enrollment token is checked right before anything can start (below). Its Kustomize root is `kubernetes/apps/relay-k8s-1/`; the generated
 subdirectory is `kubernetes/apps/relay-k8s-1/rendered/`. Do not place raw generated
 resources beneath the cluster's automatically discovered Flux-object directory.
 
@@ -509,7 +516,8 @@ patches:
       path: /metadata/labels/velero.io~1exclude-from-backup
       value: "true"
 YAML
-cat > "$relay_ailab/kubernetes/apps/clusters/ai/relay-k8s-1.yaml" <<'YAML'
+mkdir -p "$relay_root/flux"
+cat > "$relay_root/flux/relay-k8s-1.yaml" <<'YAML'
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
 metadata:
@@ -542,23 +550,26 @@ The same install PR carries two more edits:
   `$relay_control` and `$relay_prefix-s00` to `$relay_prefix-s04`. This is what keeps the
   installation key, enrollment, install record and bootstrap Secrets out of the off-site backups;
   the Namespace label alone does not (I1).
-- **Path allowlist:** add `./kubernetes/apps/relay-k8s-1` to `EXPECTED_LOCAL_PATHS` in
-  `scripts/tests/test_manifest_paths.py` with a dated comment, or the broker inventory drift job
-  fails on the new locally buildable Kustomization path.
+- **Staged path:** add `"relay-k8s-1.yaml": ("kubernetes/apps/relay-k8s-1/flux",
+  "./kubernetes/apps/relay-k8s-1")` to `STAGED_LOCAL_PATHS` in `scripts/tests/test_manifest_paths.py`
+  with a dated comment. The path joins the expected set exactly when the activation PR moves the file
+  into `clusters/ai`, so that PR needs no test edit and the broker inventory drift job stays green.
 
 ```bash
 printf '%s\n' "$relay_control" "$relay_prefix"-s0{0..4}
 ```
 
-Commit the generated directory **including its hidden inventory**, the wrapper, the Flux
-Kustomization and those two edits through the normal ailab PR review, then reconcile that
-revision. This is the operator's later install PR; do not commit connector state or a CA
+**Install PR:** commit the generated directory **including its hidden inventory**, the wrapper, the
+staged Flux file and those two edits through the normal ailab PR review. Merging it applies nothing:
+no Flux object references the path yet, and Velero now excludes the six Namespaces. This is the
+operator's install PR; do not commit connector state or a CA
 temporary file. `--check` compares every generated byte and rejects extra files; the wrapper
 must stay outside its output directory (`relay connector/src/cluster/render.rs:123-190`).
 
-**Immediately before reconciling, check the enrollment token's age.** The token lives 15 minutes from the
-render's approval. If the install PR's review took longer, run `relay_render --refresh-enrollment` now,
-before Flux applies the workloads. It only replaces the short-lived enrollment Secret (created directly,
+**Activation PR:** only `git mv kubernetes/apps/relay-k8s-1/flux/relay-k8s-1.yaml
+kubernetes/apps/clusters/ai/relay-k8s-1.yaml`. **Immediately before merging it, check the enrollment
+token's age.** The token lives 15 minutes from the render's approval (or from the last refresh). If
+that has passed, run `relay_render --refresh-enrollment` now, then merge and reconcile at once. It only replaces the short-lived enrollment Secret (created directly,
 never in Git), so the committed render is unchanged and needs no new review. It is refused after a
 successful enrollment; an ordinary re-render or `--check` uses `/bundle` without rotating the token
 (`relay connector/src/cluster/render.rs:22-24`, `install.rs:260-294`,
@@ -611,6 +622,12 @@ kubectl --context admin@ai rollout status "deployment/$relay_prefix-agent" \
 qualifies v3 egress, waits for enrollment and deletes the one-use enrollment Secret;
 then verify reports to the hub. It does not apply GitOps workloads
 (`relay connector/src/cluster/revisions.rs:453-464`, `install.rs:993-1045`, `mod.rs:220-228`).
+The wrapper's Velero marker label on the Namespaces is not drift: `verify` diffs each recorded object
+with `kubectl diff --server-side --force-conflicts` under the connector's own field manager
+(`relay connector/src/cluster/ops.rs:104-130`), and server-side apply removes only fields that manager
+owns; Flux's `kustomize-controller` owns the label. **Verify before running:** if the first plain
+`verify` nevertheless reports a Namespace label drift, drop the marker patch from the wrapper (backups
+are excluded by Namespace name either way) rather than accepting drift.
 Plain verify makes no cluster writes, but sends the hub a report; require zero drift and
 readiness `ready`, and investigate any pending qualification (`relay connector/src/cluster/ops.rs:217-249`).
 Do not treat Deployment availability alone as enrollment or readiness.
