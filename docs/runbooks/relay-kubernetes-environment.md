@@ -175,7 +175,10 @@ an installation. Run the Bash blocks in order, in the same shell unless stated o
 ### I1. Prerequisites and connector
 
 Run on the **operator's workstation**, as the operator account with kubeconfig context
-`admin@ai`. Do not run this through the worker's read-only `platform` credential. Keep this
+`admin@ai`. The connector has no Windows build and the workstation's kubectl is 1.30, so run
+every command in this section from a Linux container on that workstation with a kubectl that
+matches the server (1.35), the kubeconfig mounted read-only, and the connector state and output
+directory on a persistent mount. Do not run this through the worker's read-only `platform` credential. Keep this
 workstation's connector state for later operations. `status`, `verify` and `uninstall` load
 the saved URL and context; they have no `--context` or `--url` option
 (`relay connector/src/cluster/mod.rs:43-113`, `ops.rs:21-30`).
@@ -195,8 +198,8 @@ Verify before running:
 | Worker scheduling | `relay-gvisor` exists with handler `runsc`, the two worker selectors, `dedicated=relay-worker:NoSchedule`, and overhead 80m CPU/24Mi. `relay-worker-1` is Ready and is the only matching node. The tool reads and validates the RuntimeClass; it does not provision runsc or node labels/taints (`relay connector/src/cluster/placement.rs:87-121,314-378`). |
 | Control scheduling | Ready Linux/amd64 agent-pool nodes have `ailab.io/agent-pool=true`, `ailab.io/relay-worker-pool=false`, taint `dedicated=agent:NoSchedule`, and default runc. Check available capacity on those nodes and relay-worker-1; the preflight's allocatable total is cluster-wide, not free capacity on the selected pool (`relay connector/src/cluster/preflight.rs:137-157`, `placement.rs:44-48,97-103`). |
 | NetworkPolicy and DNS | The CNI must enforce NetworkPolicy. A temporary client/server probe must connect before, and fail after, a deny policy; no bypass exists (`relay connector/src/cluster/preflight.rs:371-414`, `install.rs:330-349`). Renderer v3 also requires the IPv4 ClusterIP of `kube-system/kube-dns`, exposing TCP 53 (`relay connector/src/cluster/egress_gate.rs:22-53`). |
-| Pulls and trust | Nodes can pull the four release images and the pinned agnhost preflight image. The workstation can anonymously read registry signature artifacts; the tool checks every release image against its compiled signing keys (`relay connector/src/cluster/mod.rs:38-39`, `install.rs:583-601`, `render.rs:78`). Verify before running whether image pulls need an existing registry Secret; see I2. |
-| GitOps and backup | Flux is working, the new child Kustomization will use `prune: false`, and the Namespace exclusion patch in I5 is reviewed. v0.18.4 has no Velero-label flag; I3 covers the directly created control Namespace before Flux takes over. |
+| Pulls and trust | Nodes can pull the four release images and the pinned agnhost preflight image. The workstation can anonymously read registry signature artifacts; the tool checks every release image against its compiled signing keys (`relay connector/src/cluster/mod.rs:38-39`, `install.rs:583-601`, `render.rs:78`). The four release images and their `.sig` tags read anonymously (operator, 2026-12-05), so no pull Secret is needed: `relay_pull=()`. |
+| GitOps and backup | Flux is working and the new child Kustomization will use `prune: false`. **Backups exclude the installation by Namespace name, not by label:** Velero v1.18.1 checks `velero.io/exclude-from-backup` only on each item's own labels (`itemInclusionChecks`, `pkg/backup/item_backupper.go`), so a labelled Namespace drops only the Namespace object while its Secrets, ConfigMaps and Pods are still backed up. The install PR (I5) adds the six `relay-<inst8>-*` names to `excludedNamespaces` in BOTH schedules of `kubernetes/apps/backup/velero/helmrelease.yaml` (daily `0 2 * * *`, weekly `0 3 * * 0`), as for `relay-budget-authority`. The Namespace labels stay as a marker. |
 
 Read-only checks on the workstation:
 
@@ -318,6 +321,10 @@ populate `definition.hubCaPem` (`relay connector/src/cluster/mod.rs:43-53`,
 relay_transport=()
 ```
 
+The public path is the one to use: `relay.chifor.me` reaches the edge VIP from the workstation and
+the release downloads answer 200 (operator, 2026-12-05). The internal alternative below is kept only
+for a later operator-approved route.
+
 Only if the workstation has an operator-approved route to the internal hub, use this
 alternative before render. **Verify before running:** the route and internal-TLS ingress
 must admit the workstation. The later control-proxy peer does not grant workstation access.
@@ -379,9 +386,10 @@ the bundle, writes the render, then directly creates the enrollment Secret
 ### I3. Owner review while the command waits
 
 In a second workstation terminal, set `relay_bin` and `relay_state` as in I1, then identify
-and label the pending control Namespace. This closes the pre-Flux backup-label gap as soon
-as the tool creates it; v0.18.4 cannot attach the Velero label atomically at creation.
-**Verify before running:** arrange the backup window/exclusion so this gap is acceptable.
+and label the pending control Namespace as a marker. The label does not keep its Secrets out of backups
+(see I1); the schedules' `excludedNamespaces`, added in the install PR (I5), do. Until that PR merges, the
+control Namespace's installation-key Secret (and, after approval, the enrollment Secret) are in scope for
+Velero, so **schedule the run so that render-to-merge does not cross 02:00Z, or 03:00Z on a Sunday.**
 Never inspect the key Secret. The local state contains public identity and approval data
 (`relay connector/src/cluster/mod.rs:131-151`); namespace labels are in `install.rs:119-133`.
 
@@ -524,8 +532,26 @@ kubectl --context admin@ai kustomize "$relay_root"
 
 Review the built output: six Namespace exclusions, 43 rendered objects, renderer v3,
 correct images and placement, and no Secret data. Compare the generated README's digests
-with the approval. Commit the generated directory **including its hidden inventory**, the
-wrapper and the Flux Kustomization through the normal ailab PR review, then reconcile that
+with the approval.
+
+The same install PR carries two more edits:
+
+- **Backups:** add the six Namespace names to `excludedNamespaces` in BOTH schedules of
+  `kubernetes/apps/backup/velero/helmrelease.yaml` (the daily and the weekly), beside
+  `relay-budget-authority`, with a comment naming ailab-k8s-1. The names are
+  `$relay_control` and `$relay_prefix-s00` to `$relay_prefix-s04`. This is what keeps the
+  installation key, enrollment, install record and bootstrap Secrets out of the off-site backups;
+  the Namespace label alone does not (I1).
+- **Path allowlist:** add `./kubernetes/apps/relay-k8s-1` to `EXPECTED_LOCAL_PATHS` in
+  `scripts/tests/test_manifest_paths.py` with a dated comment, or the broker inventory drift job
+  fails on the new locally buildable Kustomization path.
+
+```bash
+printf '%s\n' "$relay_control" "$relay_prefix"-s0{0..4}
+```
+
+Commit the generated directory **including its hidden inventory**, the wrapper, the Flux
+Kustomization and those two edits through the normal ailab PR review, then reconcile that
 revision. This is the operator's later install PR; do not commit connector state or a CA
 temporary file. `--check` compares every generated byte and rejects extra files; the wrapper
 must stay outside its output directory (`relay connector/src/cluster/render.rs:123-190`).
