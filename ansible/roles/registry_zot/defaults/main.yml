@@ -70,6 +70,12 @@ registry_zot_scoped_push_users:
   # kubernetes/apps/apps/specpulse (owner decision 2026-11-26: deploy specpulse on ailab by GitOps).
   - user: "specpulse-ci"
     repositories: "specpulse/**"
+  # TEMPORARY (owner decision 2026-12-05): the kartra-ai workstation session's one-off SSE load test in
+  # namespace kartra-live-load pushes ~6 images under kartra-load/ for that run only. Retire it the same
+  # day ("Retiring a project" in docs/runbooks/registry-cache.md): remove this entry, `htpasswd -D` the
+  # user, drop its SOPS key; the operator deletes the kartra-load/ images (this user cannot delete).
+  - user: "kartra-load-ci"
+    repositories: "kartra-load/**"
   # The operator's Relay release image SIGNER (docs/runbooks/relay-image-signing.md): pushes cosign
   # signatures (`sha256-<digest>.sig` tags) next to the signed images, from the workstation, and
   # nothing else. A LIST of exact repositories, not relay/**: the hub image and future Relay repos are
