@@ -256,10 +256,10 @@ spec:
       # Relay v0.18.4, source c28349e758bea5fd65cf9f5354ad77ee6404f5e0.
       # release v0.18.4 / run 169411; SCHEMA 97 -> 100 (098_cluster_fleets, 099_cluster_capacity, 100_cluster_liveness,
       # each one transaction with SET LOCAL lock_timeout='10s'); Kubernetes environments M2/M3, renderer v3 (egress
-      # gate, placement) and the worker Pod's abstract-socket channels for gVisor (#829). Kubernetes environments
-      # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
-      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) signed 2026-12-05 (#2124, comment
-      # 161233); the control plane is not signed.
+      # gate, placement) and the worker Pod's abstract-socket channels for gVisor (#829). This migrate init
+      # container needs no cluster release; the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
+      # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
+      # egress-proxy, worker-runtime-pi) signed 2026-12-05 (#2124, comment 161233); the control plane is not signed.
       - image: registry.chifor.me/relay/control-plane@sha256:5d79c14bbd77e6306f3178b383db75f28cca263eb90875820aa0eca962f73359
         workingDir: /app
         envFrom:
