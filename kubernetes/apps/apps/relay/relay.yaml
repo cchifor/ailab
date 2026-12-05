@@ -155,10 +155,10 @@ spec:
       #   rolled pod's backup-artifacts init before migrate, 5 verified artifacts; its relay.dump's schema_migrations
       #   ends at 97, checked with pg_restore). Check that it is still in /dumps and still ends at 97 first:
       #   backup.yaml keeps the 7 newest COMPLETE generations (one daily at 00:15Z plus one per pod start), so it is
-      #   pruned by about 2026-12-12 00:15Z AT THE LATEST, earlier after any restart; once it is gone only the
-      #   image-only re-pin above remains. Then recovery:fence with a FRESH generation using the v0.17.1 image
-      #   above (v0.18.4's fence demands exactly 1..100), then a reviewed PR re-pins v0.17.1; writes after the
-      #   backup are lost.
+      #   pruned at about 2026-12-12 00:15Z if every daily completes (a failed daily is not counted, so it can
+      #   stay longer), earlier after any restart; once it is gone only the image-only re-pin above remains.
+      #   Then recovery:fence with a FRESH generation using the v0.17.1 image above (v0.18.4's fence demands
+      #   exactly 1..100), then a reviewed PR re-pins v0.17.1; writes after the backup are lost.
       # Below schema 100, the v0.17.1 rollback (schema 97) still applies:
       # Rollback from v0.17.1 (schema 97, no migration): IMAGE-ONLY re-pin of v0.17.0
       #   sha256:35a8c26fc0307ddf7ce6a70509ceea309130bb9d7a77b9bfcfe10b98c425daad (source 69250e28); same schema, nothing to
@@ -187,11 +187,11 @@ spec:
       #   20261203T115551Z-81bf5f04-1b8a-4f3b-a253-0758c71f41b6 (COMPLETE 2026-12-03T11:55:51Z, written by the rolled
       #   pod's backup-database init before migrate; its relay.dump's schema_migrations ends at 95, checked with
       #   pg_restore). Check that it is still in /dumps and still ends at 95 first: backup.yaml keeps the 7 newest
-      #   COMPLETE generations (one daily at 00:15Z plus one per pod start), so it is pruned by about
-      #   2026-12-08 00:15Z AT THE LATEST (the v0.17.1 and v0.18.4 rolls each write one more generation), earlier after any
-      #   restart; once it is gone only the image-only re-pin above remains, and the next relay.yaml change
-      #   removes this bullet (the operator's follow-up). Then
-      #   recovery:fence with a FRESH generation using the v0.16.0 image above (v0.17.0's fence demands
+      #   COMPLETE generations (one daily at 00:15Z plus one per pod start), so it is pruned at about
+      #   2026-12-08 00:15Z if every daily completes (the v0.17.1 and v0.18.4 rolls each write one more generation;
+      #   a failed daily is not counted, so it can stay longer), earlier after any restart; once it is gone only
+      #   the image-only re-pin above remains, and the next relay.yaml change removes this bullet (the operator's
+      #   follow-up). Then recovery:fence with a FRESH generation using the v0.16.0 image above (v0.17.0's fence demands
       #   exactly 1..97), then a reviewed PR re-pins v0.16.0; the H11 cost below applies and writes after the backup
       #   are lost.
       # Below schema 97, the v0.16.0 rollback (schema 95) still applies:
