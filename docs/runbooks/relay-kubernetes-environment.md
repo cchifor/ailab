@@ -778,9 +778,10 @@ approval and reviewed output path. Delete the public CA temporary file after the
 call (`rm -f -- "${relay_hub_ca:-}"`).
 
 Procedure summary: verify the exact tool, render with worker/control placement, compare and
-approve the pairing card, review the Flux wrapper and Namespace exclusions, reconcile, add
-the internal-TLS peer, adopt/verify, then prove one Pi launch with a model turn, bus message
-and renewal.
+approve the pairing card, merge the install PR (render, wrapper, staged Flux file, Velero
+exclusions by Namespace name, internal-TLS peer), check or refresh the enrollment token, merge
+the activation PR and reconcile, adopt/verify, then prove one Pi launch with a model turn, bus
+message and renewal.
 
 v0.18.4 cannot set worker selectors/tolerations independently of RuntimeClass, emit a Flux
 Kustomization or Velero labels, automatically enforce `minClusterTool`, or uninstall a fresh
