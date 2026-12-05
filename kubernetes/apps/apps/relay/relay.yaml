@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.17.1-release-167089
-        chifor.me/source-commit: 6b2bf426da7bdab816ba2d603a819500c849c5e2
+        chifor.me/release: relay-0.18.4-release-169411
+        chifor.me/source-commit: c28349e758bea5fd65cf9f5354ad77ee6404f5e0
         backup.velero.io/backup-volumes: data,dumps
     spec:
       automountServiceAccountToken: false
@@ -134,6 +134,24 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
+      # Rollback from v0.18.4 (schema 100). 098_cluster_fleets, 099_cluster_capacity and 100_cluster_liveness
+      # CREATE tables (templates, builds, definition revisions and operations, egress operations; RLS), ADD columns
+      # with constant defaults (NOT NULL DEFAULT 1 / false / now(), nullable bound_pool_revision), widen two CHECKs
+      # and add indexes, each in one transaction with SET LOCAL lock_timeout='10s' (read at c28349e7). The altered
+      # cluster tables are empty here (no RELAY_CLUSTER_RELEASE_FILE), so no row is rewritten or deleted.
+      # - IMAGE-ONLY, 098-100 stay applied: re-pin v0.17.1 sha256:392f90da5dabbdfc439c10186c7573e1cc122382130cb753938038c3c11d4cb8.
+      #   Qualified by relay tests/rollback-v0171.test.ts (#820; passed on main, run 168770): v0.17.1's code at
+      #   6b2bf426 against a database at 100. Startup, bus messaging, labels, console-key issue and revoke work;
+      #   worker keys answer 200 with a live lease and 401 after expiry or revocation. Degraded: cluster rendering
+      #   refuses v2/v3 definitions, health-check creation fails, templates/build/egress/capacity/resize/renderer
+      #   APIs answer 404. Before re-pinning, pause or uninstall any cluster environment with v0.18.4 and settle
+      #   pending jobs (none here while Kubernetes environments are off). While the database is at 100, recovery
+      #   and fence tooling must be v0.18.4 or later: v0.17.1's fence, initialize and inventory demand exactly
+      #   1..97 and refuse 100 before any write. Keep the existing recovery generation: a re-pin is not a restore.
+      # - FULL return to schema 97: restore the v0.18.4 rollout's pre-098 backup-database generation (its ID is
+      #   recorded here in a follow-up once the roll has written it), then recovery:fence with a FRESH generation
+      #   using the v0.17.1 image above, then a reviewed PR re-pins v0.17.1; writes after the backup are lost.
+      # Below schema 100, the v0.17.1 rollback (schema 97) still applies:
       # Rollback from v0.17.1 (schema 97, no migration): IMAGE-ONLY re-pin of v0.17.0
       #   sha256:35a8c26fc0307ddf7ce6a70509ceea309130bb9d7a77b9bfcfe10b98c425daad (source 69250e28); same schema, nothing to
       #   undo. Below v0.17.0, the v0.17.0 rollback still applies:
@@ -162,7 +180,7 @@ spec:
       #   pod's backup-database init before migrate; its relay.dump's schema_migrations ends at 95, checked with
       #   pg_restore). Check that it is still in /dumps and still ends at 95 first: backup.yaml keeps the 7 newest
       #   COMPLETE generations (one daily at 00:15Z plus one per pod start), so it is pruned by about
-      #   2026-12-09 00:15Z AT THE LATEST (the v0.17.1 roll writes one more generation), earlier after any
+      #   2026-12-08 00:15Z AT THE LATEST (the v0.17.1 and v0.18.4 rolls each write one more generation), earlier after any
       #   restart; once it is gone only the image-only re-pin above remains, and the next relay.yaml change
       #   removes this bullet (the operator's follow-up). Then
       #   recovery:fence with a FRESH generation using the v0.16.0 image above (v0.17.0's fence demands
@@ -233,13 +251,13 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.17.1, source 6b2bf426da7bdab816ba2d603a819500c849c5e2.
-      # release v0.17.1 / run 167089; schema 97 unchanged (no migration); patch on the v0.17 line: terminal agents
-      # renew on adapter readiness (#793), only Kubernetes environment connectors record terminal readiness (#809, #811),
-      # pod deadline rounding (#791). Kubernetes environments still off (no RELAY_CLUSTER_RELEASE_FILE).
-      # Worker images (worker-runtime, infrastructure-agent, egress-proxy) signed 2026-12-04 (#2124, comment 159220);
-      # the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:392f90da5dabbdfc439c10186c7573e1cc122382130cb753938038c3c11d4cb8
+      # Relay v0.18.4, source c28349e758bea5fd65cf9f5354ad77ee6404f5e0.
+      # release v0.18.4 / run 169411; SCHEMA 97 -> 100 (098_cluster_fleets, 099_cluster_capacity, 100_cluster_liveness,
+      # each one transaction with SET LOCAL lock_timeout='10s'); Kubernetes environments M2/M3, renderer v3 (egress
+      # gate, placement) and the worker Pod's abstract-socket channels for gVisor (#829). Kubernetes environments
+      # still off (no RELAY_CLUSTER_RELEASE_FILE). Worker images (worker-runtime, infrastructure-agent, egress-proxy,
+      # worker-runtime-pi) signed 2026-12-05 (#2124, comment 161233); the control plane is not signed.
+      - image: registry.chifor.me/relay/control-plane@sha256:5d79c14bbd77e6306f3178b383db75f28cca263eb90875820aa0eca962f73359
         workingDir: /app
         envFrom:
         - secretRef:
@@ -291,13 +309,13 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.17.1, source 6b2bf426da7bdab816ba2d603a819500c849c5e2.
-      # release v0.17.1 / run 167089; schema 97 unchanged (no migration); patch on the v0.17 line: terminal agents
-      # renew on adapter readiness (#793), only Kubernetes environment connectors record terminal readiness (#809, #811),
-      # pod deadline rounding (#791). Kubernetes environments still off (no RELAY_CLUSTER_RELEASE_FILE).
-      # Worker images (worker-runtime, infrastructure-agent, egress-proxy) signed 2026-12-04 (#2124, comment 159220);
-      # the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:392f90da5dabbdfc439c10186c7573e1cc122382130cb753938038c3c11d4cb8
+      # Relay v0.18.4, source c28349e758bea5fd65cf9f5354ad77ee6404f5e0.
+      # release v0.18.4 / run 169411; SCHEMA 97 -> 100 (098_cluster_fleets, 099_cluster_capacity, 100_cluster_liveness,
+      # each one transaction with SET LOCAL lock_timeout='10s'); Kubernetes environments M2/M3, renderer v3 (egress
+      # gate, placement) and the worker Pod's abstract-socket channels for gVisor (#829). Kubernetes environments
+      # still off (no RELAY_CLUSTER_RELEASE_FILE). Worker images (worker-runtime, infrastructure-agent, egress-proxy,
+      # worker-runtime-pi) signed 2026-12-05 (#2124, comment 161233); the control plane is not signed.
+      - image: registry.chifor.me/relay/control-plane@sha256:5d79c14bbd77e6306f3178b383db75f28cca263eb90875820aa0eca962f73359
         workingDir: /app
         envFrom:
         - secretRef:
