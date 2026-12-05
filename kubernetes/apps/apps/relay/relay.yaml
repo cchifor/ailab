@@ -138,7 +138,7 @@ spec:
       # CREATE tables (templates, builds, definition revisions and operations, egress operations; RLS), ADD columns
       # with constant defaults (NOT NULL DEFAULT 1 / false / now(), nullable bound_pool_revision), widen two CHECKs
       # and add indexes, each in one transaction with SET LOCAL lock_timeout='10s' (read at c28349e7). The altered
-      # cluster tables are empty here (no RELAY_CLUSTER_RELEASE_FILE), so no row is rewritten or deleted.
+      # cluster tables were empty when they ran (the roll, 2026-12-05), so no row was rewritten or deleted.
       # - IMAGE-ONLY, 098-100 stay applied: re-pin v0.17.1 sha256:392f90da5dabbdfc439c10186c7573e1cc122382130cb753938038c3c11d4cb8.
       #   Qualified by relay tests/rollback-v0171.test.ts (#820; passed on main 49c691cb, run 168770): v0.17.1's code
       #   at 6b2bf426 against a database at 100. That run's migrations are the ones this roll applies: migrations/
@@ -147,7 +147,7 @@ spec:
       #   worker keys answer 200 with a live lease and 401 after expiry or revocation. Degraded: cluster rendering
       #   refuses v2/v3 definitions, health-check creation fails, templates/build/egress/capacity/resize/renderer
       #   APIs answer 404. Before re-pinning, pause or uninstall any cluster environment with v0.18.4 and settle
-      #   pending jobs (none here while Kubernetes environments are off). While the database is at 100, recovery
+      #   pending jobs (ailab-k8s-1 once installed). While the database is at 100, recovery
       #   and fence tooling must be v0.18.4 or later: v0.17.1's fence, initialize and inventory demand exactly
       #   1..97 and refuse 100 before any write. Keep the existing recovery generation: a re-pin is not a restore.
       # - FULL return to schema 97: restore the v0.18.4 rollout's pre-098 backup-database generation (its ID is
@@ -257,8 +257,9 @@ spec:
       # release v0.18.4 / run 169411; SCHEMA 97 -> 100 (098_cluster_fleets, 099_cluster_capacity, 100_cluster_liveness,
       # each one transaction with SET LOCAL lock_timeout='10s'); Kubernetes environments M2/M3, renderer v3 (egress
       # gate, placement) and the worker Pod's abstract-socket channels for gVisor (#829). Kubernetes environments
-      # still off (no RELAY_CLUSTER_RELEASE_FILE). Worker images (worker-runtime, infrastructure-agent, egress-proxy,
-      # worker-runtime-pi) signed 2026-12-05 (#2124, comment 161233); the control plane is not signed.
+      # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
+      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) signed 2026-12-05 (#2124, comment
+      # 161233); the control plane is not signed.
       - image: registry.chifor.me/relay/control-plane@sha256:5d79c14bbd77e6306f3178b383db75f28cca263eb90875820aa0eca962f73359
         workingDir: /app
         envFrom:
@@ -315,8 +316,9 @@ spec:
       # release v0.18.4 / run 169411; SCHEMA 97 -> 100 (098_cluster_fleets, 099_cluster_capacity, 100_cluster_liveness,
       # each one transaction with SET LOCAL lock_timeout='10s'); Kubernetes environments M2/M3, renderer v3 (egress
       # gate, placement) and the worker Pod's abstract-socket channels for gVisor (#829). Kubernetes environments
-      # still off (no RELAY_CLUSTER_RELEASE_FILE). Worker images (worker-runtime, infrastructure-agent, egress-proxy,
-      # worker-runtime-pi) signed 2026-12-05 (#2124, comment 161233); the control plane is not signed.
+      # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
+      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) signed 2026-12-05 (#2124, comment
+      # 161233); the control plane is not signed.
       - image: registry.chifor.me/relay/control-plane@sha256:5d79c14bbd77e6306f3178b383db75f28cca263eb90875820aa0eca962f73359
         workingDir: /app
         envFrom:

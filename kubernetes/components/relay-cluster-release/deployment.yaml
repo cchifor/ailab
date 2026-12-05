@@ -1,0 +1,23 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: relay
+  namespace: relay
+spec:
+  template:
+    spec:
+      containers:
+      - name: relay
+        env:
+        - name: RELAY_CLUSTER_RELEASE_FILE
+          value: /run/relay-cluster/release.json
+        volumeMounts:
+        - name: cluster-release
+          mountPath: /run/relay-cluster/release.json
+          subPath: release.json
+          readOnly: true
+      volumes:
+      - name: cluster-release
+        configMap:
+          name: relay-cluster-release
+          defaultMode: 0444
