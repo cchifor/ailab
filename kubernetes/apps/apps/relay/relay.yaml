@@ -140,8 +140,10 @@ spec:
       # and add indexes, each in one transaction with SET LOCAL lock_timeout='10s' (read at c28349e7). The altered
       # cluster tables are empty here (no RELAY_CLUSTER_RELEASE_FILE), so no row is rewritten or deleted.
       # - IMAGE-ONLY, 098-100 stay applied: re-pin v0.17.1 sha256:392f90da5dabbdfc439c10186c7573e1cc122382130cb753938038c3c11d4cb8.
-      #   Qualified by relay tests/rollback-v0171.test.ts (#820; passed on main, run 168770): v0.17.1's code at
-      #   6b2bf426 against a database at 100. Startup, bus messaging, labels, console-key issue and revoke work;
+      #   Qualified by relay tests/rollback-v0171.test.ts (#820; passed on main 49c691cb, run 168770): v0.17.1's code
+      #   at 6b2bf426 against a database at 100. That run's migrations are the ones this roll applies: migrations/
+      #   is identical between 49c691cb and the tag c28349e7 (098/099/100 blobs dd3b16d1, e21e3449, e7f33704).
+      #   Startup, bus messaging, labels, console-key issue and revoke work;
       #   worker keys answer 200 with a live lease and 401 after expiry or revocation. Degraded: cluster rendering
       #   refuses v2/v3 definitions, health-check creation fails, templates/build/egress/capacity/resize/renderer
       #   APIs answer 404. Before re-pinning, pause or uninstall any cluster environment with v0.18.4 and settle
