@@ -34,8 +34,10 @@ images:
   # metrics stage after the roll replans every chain pair (no model calls, no Git), and a re-pin to #80 replans under 1.
   # #83 adds no migration, setting or dependency: `serve` repairs the missing chain pairs at start in a background
   # thread, under the run lease when it is free (chain_intervals and chain_transitions only; no model calls, no Git).
-  # Previous pin: re-pin sha256:60ef6c256d8257d907df6d6985d818b951c601c302ffdad5f547a28274944021 (main b85026ba,
-  # #81/#82; same schema, the chain stays at version 2). Before it:
+  # #84 is web only (no migration, setting or dependency); at start the chain repair finds the chain complete.
+  # Previous pin: re-pin sha256:0c8bca3b3fa8c18f9d21e8d35ff27d8e8b9abbcaad0f062c1d5b14e8edd386cd (main 8f5ca844, #83;
+  # same schema). Before it: 60ef6c256d8257d907df6d6985d818b951c601c302ffdad5f547a28274944021 (main b85026ba,
+  # #81/#82; same schema, the chain stays at version 2),
   # 0ab53158cc6a933b769a10d97b7f44ca0023a41cbcc76236b24d22508ee7d2fc (main fe33933d, #80; same schema),
   # 8d27e50f651b9ff773c5abf613443fec6e0d0e9d23115c4ef0febf3e4e5a6b5a (main 0d65e897, #79;
   # #80 adds 0014, safe for it as above), 7d93963281cad06deaf2c2ee50ace96574f132881c9df09c380fe790301365c2 (main 8a2c1465,
@@ -71,7 +73,7 @@ images:
   # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:0c8bca3b3fa8c18f9d21e8d35ff27d8e8b9abbcaad0f062c1d5b14e8edd386cd # publish run 169819, main 8f5ca844 (#83 the chain is repaired at start after a CHAIN_VERSION change; no migration; tag sha-8f5ca8447aeb3017c2b41bb196bdbfcd698aa8fb)
+    digest: sha256:de11838054c97f0255a343e3f66b4cd7ea08c244ecf6c12ae466a894b23e93e9 # publish run 170166, main 4d190c28 (#84 Iterations: a developer's expanded row lists every change; web only; tag sha-4d190c287336a616d4d95723f37017b9f3dd4cfa)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
