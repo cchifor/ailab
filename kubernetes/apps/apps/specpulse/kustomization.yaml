@@ -30,8 +30,11 @@ images:
   # `until`, and its status row is marked stale, as for 'repeated_failure' (status.py treats only
   # 'unconfirmed_flip' specially). No older code maps reason values, and run_requirement_status.held has
   # no CHECK, so a re-pin neither fails nor writes a bad row; it only shows those rows as stale holds.
-  # Previous pin: re-pin sha256:8d27e50f651b9ff773c5abf613443fec6e0d0e9d23115c4ef0febf3e4e5a6b5a (main 0d65e897, #79;
-  # #80 adds 0014, safe for it as above). Before it: 7d93963281cad06deaf2c2ee50ace96574f132881c9df09c380fe790301365c2 (main 8a2c1465,
+  # #81/#82 add no migration (latest stays 0014), no setting and no dependency; #81 sets CHAIN_VERSION 2, so the first
+  # metrics stage after the roll replans every chain pair (no model calls, no Git), and a re-pin to #80 replans under 1.
+  # Previous pin: re-pin sha256:0ab53158cc6a933b769a10d97b7f44ca0023a41cbcc76236b24d22508ee7d2fc (main fe33933d, #80;
+  # same schema). Before it: 8d27e50f651b9ff773c5abf613443fec6e0d0e9d23115c4ef0febf3e4e5a6b5a (main 0d65e897, #79;
+  # #80 adds 0014, safe for it as above), 7d93963281cad06deaf2c2ee50ace96574f132881c9df09c380fe790301365c2 (main 8a2c1465,
   # #77/#78), a317e28f19536dffb419bcde76e02b7f08e902d284a5382239e7d55c2bc09971 (main fc4ae0a1,
   # #76), d63caa32839ab471c507c48ed22428bfb62d17f20325cc94b81686082a2a2ee7 (main dbb57d4e,
   # #75), 5352c2b5f6019e694464f914221cb69cd93a3ab15b83cfb8e6bd286152058142 (main c6f54d94,
@@ -64,7 +67,7 @@ images:
   # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:0ab53158cc6a933b769a10d97b7f44ca0023a41cbcc76236b24d22508ee7d2fc # publish run 168535, main fe33933d (#80 an Unclear re-check on unchanged code keeps the known status, migration 0014; tag sha-fe33933dcc275492f69d9d81c5400907a3c1cfeb)
+    digest: sha256:60ef6c256d8257d907df6d6985d818b951c601c302ffdad5f547a28274944021 # publish run 169403, main b85026ba (#81 a cited code change wins over Unclear, "re-checked", CHAIN_VERSION 2; #82 Iterations UX; no migration; tag sha-b85026ba1a5929d21dba5daadd28194cd8009d1f)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
