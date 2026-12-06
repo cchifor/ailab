@@ -96,6 +96,19 @@ class VeleroRelayEnvironmentExclusion(unittest.TestCase):
                    "relay-0123abcde-control", "relay-0123abcd-s1", "relay-0123abcd-s100"):
             self.assertFalse(excluded(ns), ns)
 
+    def test_carve_out_accepts_relays_rendered_namespaces(self):
+        # Namespace metadata exactly as the Relay hub renders it (v0.18.x cluster-bundle.ts: the label is the dashed
+        # installation id; cluster-pairing.ts: inst8 is its first eight hex digits), from a rendered approved bundle.
+        iid = "00542667-fe22-45cc-b6c0-e75f92c3f61d"
+        rendered = [("relay-00542667-control", "control")] + [(f"relay-00542667-s{i:02d}", "slot") for i in range(5)]
+        for name, role in rendered:
+            doc = {"apiVersion": "v1", "kind": "Namespace", "metadata": {"name": name, "labels": {
+                INSTALLATION_LABEL: iid, "relay.chifor.me/namespace-role": role,
+                "pod-security.kubernetes.io/enforce": "restricted"}}}
+            labels = doc["metadata"]["labels"]
+            self.assertTrue(excluded(name), name)
+            self.assertTrue(environment_namespace(name, labels[INSTALLATION_LABEL]), name)
+
     def test_environment_namespace_carve_out(self):
         iid = "0123abcd-4567-489a-8bcd-ef0123456789"
         self.assertTrue(environment_namespace("relay-0123abcd-control", iid))
