@@ -112,7 +112,7 @@ public keys:
 - issuer `relay.chifor.me`; key `relay-admin-2026-11` with roles `[admin]`, key
   `relay-reconciler-2026-11` with roles `[reconciler]`;
 - tenant `00000000-0000-4000-8000-000000000001`, Router namespace `default` (every live route and key);
-- `routes: ["relay-researcher-luna", "canary-pi-codex", "canary-pi-qwen", "canary-pi-claude"]`, `access: ["api", "subscription", "local"]`, `maxLifetimeSeconds: 86400`, `maxKeys: 8`. The three `canary-pi-*` routes use one one-route binding each ([relay-pi-canary-holder.md](relay-pi-canary-holder.md)). The Router serves a target only when the account's access is in both the key's and the route's access (llm-router `usableTarget`), and each of the four routes has one access kind and one deployment. Ending the canary is ordered, because the Router reads trust once at startup and narrowing it under live keys strands them: (1) drain canary launches and revoke all issued canary bindings in Relay; (2) wait until each credential reports `revoked` with cleanup done; (3) revert the trust change and apply it with a deliberate Router restart; (4) delete the three routes through the Router config API. `maxKeys` remains 8;
+- `routes: ["relay-researcher-luna", "canary-pi-codex", "canary-pi-qwen", "canary-pi-claude"]`, `access: ["api", "subscription", "local"]`, `maxLifetimeSeconds: 86400`, `maxKeys: 24`. The three `canary-pi-*` routes use one one-route binding each ([relay-pi-canary-holder.md](relay-pi-canary-holder.md)). The Router serves a target only when the account's access is in both the key's and the route's access (llm-router `usableTarget`), and each of the four routes has one access kind and one deployment. Ending the canary is ordered, because the Router reads trust once at startup and narrowing it under live keys strands them: (1) drain canary launches and revoke all issued canary bindings in Relay; (2) wait until each credential reports `revoked` with cleanup done; (3) revert the trust change and apply it with a deliberate Router restart; (4) delete the three routes through the Router config API. Ending the canary does NOT revert `maxKeys`: it stays 24, because the Kubernetes agent slots depend on it;
 - `workerBudgets: {maxTokens: 8 × (I + 8192), maxAuthoritySeconds: 120, maxRequests: 8}` (comment
   120818 D), set to `maxTokens: 7441536`: I = 922,000, the gpt-6-luna input bound the owner accepted
   (comment 122095), so 8 × (922,000 + 8,192). It is per allocation; the Router schema allows up to
@@ -121,9 +121,13 @@ public keys:
   comment 124122). The activation test still refuses including the component with the old
   placeholder string.
 
-`maxLifetimeSeconds` 86400 and `maxKeys` 8 are conservative ceilings for one researcher worker and the
-three canary bindings, each with one rotation overlap. This fills the ceiling: inspect existing key occupancy
-before issuance or rotation; do not enlarge it implicitly. Review these bounds against the researcher pool's lifetime before step 6. The pool
+`maxLifetimeSeconds` 86400 and `maxKeys` 24 are conservative ceilings for one researcher worker, the
+three canary bindings and the first Kubernetes environment's four agent slots (owner, 2026-12-04), each with one
+rotation overlap (16), plus 8 headroom for launch retries. A Kubernetes agent's key is minted only at
+redemption, lives at most the agent's absolute expiry (8 h), and Relay's 30-second sweeper revokes it once its
+authority is gone (grant revoked, worker removed, stop or destroy, no live 300-second lease, superseded by a
+redemption retry, or still creating after 2 minutes), so a failed launch does not hold a slot for a day. Inspect
+existing key occupancy before issuance or rotation; do not enlarge it implicitly. Review these bounds against the researcher pool's lifetime before step 6. The pool
 inference policy's grant (`routes`, `access`, `lifetimeSeconds`) must be a subset of this ceiling.
 
 For this canary, first verify the running Router image is
