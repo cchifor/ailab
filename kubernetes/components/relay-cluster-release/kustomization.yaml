@@ -8,8 +8,8 @@ kind: Component
 # worker-runtime-pi-terminal-manifest-171751.json: sha256 68b46986f98147123c3417bc5312352bdeac35d2a1efb275fa7a5970640e0c82.
 # Runtime and canary: registry.chifor.me/relay/worker-runtime-pi@sha256:b909a4dcd1907ccb41b0bb57dab42bb7f621cd71ca243901be5f95aab2e0d9af;
 # runtime digest 59bd03b8bdf0d4aeb2293a473c65e4fab340e3e1b4697ee3d16c157751fecb56; terminal harness pi.
-# minClusterTool stays 0.18.4: v0.18.5's connector differs only in its version
-# (operator, 2026-12-06), so the verified v0.18.4 tool installs this release.
+# minClusterTool stays 0.18.4: `git diff v0.18.4 v0.18.5 -- connector/` (relay #834, cc756f1c) is the
+# Cargo.toml and Cargo.lock version lines only (2 files, 2+/2-), so the verified v0.18.4 tool installs this release.
 #
 # template.harness seeds Pi; optional harnesses.pi is unnecessary for that seed.
 # template.instructionsDigest is Relay's BUILT-IN researcher instructions
