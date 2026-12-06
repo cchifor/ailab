@@ -1,13 +1,15 @@
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
-# M1-prod Pi-only hub input, validated with Relay v0.18.4's schema and loader.
+# M1-prod Pi-only hub input, validated with Relay v0.18.5's schema and loader.
 # scripts/cluster-e2e-config.ts has no Pi generator path at this version.
-# Filled from the published v0.18.4 assets (bytes verified against the receipt's hashes) and
+# Filled from the published v0.18.5 assets (bytes verified against the receipt's hashes) and
 # validated with ClusterRelease.parse and fileClusterRelease.current at the tag.
-# Receipt: deployment-images-169411.json; source c28349e758bea5fd65cf9f5354ad77ee6404f5e0.
-# worker-runtime-pi-terminal-manifest-169411.json: sha256 0987e3ff7ccac3fdfdec810ecf27f2de04305667f5b62585548ac16af205fbdb.
-# Runtime and canary: registry.chifor.me/relay/worker-runtime-pi@sha256:a03bbc7580140954b23e711150f079b1cdfd10c7be39d9d764e444768dcde3ea;
-# runtime digest 770487eb57480e79cfcb174b3ae2467abb21bf4bc755bdfb58447fca4dedf16a; terminal harness pi.
+# Receipt: deployment-images-171751.json; source cc756f1c7308fbf9c1d948d5649f65b540521b8f.
+# worker-runtime-pi-terminal-manifest-171751.json: sha256 68b46986f98147123c3417bc5312352bdeac35d2a1efb275fa7a5970640e0c82.
+# Runtime and canary: registry.chifor.me/relay/worker-runtime-pi@sha256:b909a4dcd1907ccb41b0bb57dab42bb7f621cd71ca243901be5f95aab2e0d9af;
+# runtime digest 59bd03b8bdf0d4aeb2293a473c65e4fab340e3e1b4697ee3d16c157751fecb56; terminal harness pi.
+# minClusterTool stays 0.18.4: `git diff v0.18.4 v0.18.5 -- connector/` (relay #834, cc756f1c) is the
+# Cargo.toml and Cargo.lock version lines only (2 files, 2+/2-), so the verified v0.18.4 tool installs this release.
 #
 # template.harness seeds Pi; optional harnesses.pi is unnecessary for that seed.
 # template.instructionsDigest is Relay's BUILT-IN researcher instructions
