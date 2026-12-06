@@ -271,7 +271,7 @@ spec:
       # approvable (relay #833/#834: the installation policy allows the seeded template's harness, not only Codex). This migrate init
       # container needs no cluster release; the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
-      # egress-proxy, worker-runtime-pi) signed 2026-12-06 (#2124, comment SIGNING-PENDING); the control plane is not signed.
+      # egress-proxy, worker-runtime-pi) signed 2026-12-06 (#2124, comment 162777); the control plane is not signed.
       - image: registry.chifor.me/relay/control-plane@sha256:ee0d37f8852ca677cacf4cf22e69b3b29eda5d9e5f48df64d631e3a9511fa52f
         workingDir: /app
         envFrom:
@@ -328,7 +328,7 @@ spec:
       # release v0.18.5 / run 171751; schema 100 unchanged (no migration). v0.18.4 with Pi-only Kubernetes environments
       # approvable (relay #833/#834: the installation policy allows the seeded template's harness, not only Codex). Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
-      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) signed 2026-12-06 (#2124, comment SIGNING-PENDING);
+      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) signed 2026-12-06 (#2124, comment 162777);
       # the control plane is not signed.
       - image: registry.chifor.me/relay/control-plane@sha256:ee0d37f8852ca677cacf4cf22e69b3b29eda5d9e5f48df64d631e3a9511fa52f
         workingDir: /app
