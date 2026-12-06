@@ -135,9 +135,11 @@ spec:
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
       # Rollback from v0.18.5 (schema 100, no migration): IMAGE-ONLY re-pin of v0.18.4
-      #   sha256:5d79c14bbd77e6306f3178b383db75f28cca263eb90875820aa0eca962f73359 (same schema, no restore). v0.18.4 derives a Codex-only installation
-      #   policy, so a Pi environment approved on v0.18.5 (ailab-k8s-1) cannot launch agents on it: its rendered
-      #   policy digest no longer matches the stored pool. Pause ailab-k8s-1 first, and keep the release file.
+      #   sha256:5d79c14bbd77e6306f3178b383db75f28cca263eb90875820aa0eca962f73359 (same schema, no restore).
+      #   v0.18.4 derives a Codex-only installation policy, so a Pi environment approved on v0.18.5 (ailab-k8s-1)
+      #   cannot launch agents on it: its rendered policy digest no longer matches the stored pool. Pause
+      #   ailab-k8s-1 first, and keep the release file: v0.18.4's ClusterRelease.parse and
+      #   fileClusterRelease.current (c28349e7) accept it (hubRelease is descriptive only).
       # Below, the v0.18.4 rollback (schema 100) still applies:
       # Rollback from v0.18.4 (schema 100). 098_cluster_fleets, 099_cluster_capacity and 100_cluster_liveness
       # CREATE tables (templates, builds, definition revisions and operations, egress operations; RLS), ADD columns
