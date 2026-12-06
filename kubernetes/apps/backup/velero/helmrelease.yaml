@@ -222,7 +222,16 @@ spec:
           # relay-budget-authority: the independent worker budget ledger must stay out of every app/cluster
           # backup (docs/runbooks/relay-worker-budget-authority.md, activation step 1). Its Flux Kustomization
           # dependsOn `backup`, so this exclusion is applied before the ledger is installed.
-          excludedNamespaces: [kube-system, velero, trivy-system, relay-budget-authority] # trivy DB cache is rebuildable — keep it out of the off-site chain. testpool (retired 2026-10-10, ADR 0037) dropped with this change, as its old note asked
+          # relay-<inst8>-control and relay-<inst8>-sNN: every Relay Kubernetes environment (ailab-k8s-1 first). They
+          # hold the installation key, enrollment, install record and bootstrap Secrets, which must never reach the
+          # off-site chain. Velero v1.18 matches excluded namespaces as globs (gobwas/glob) against the live namespaces
+          # at backup time, so these patterns cover an installation from its render on, before its id is known. inst8 is
+          # lowercase hex (Relay clusterNames), and among namespace characters [0-f] matches exactly 0-9 and a-f, so a
+          # name such as relay-research-control stays backed up. Velero validates each entry as a namespace name with
+          # [, ], ? replaced (63 characters at most), which is why the class is a range, not a list. The Namespace label
+          # velero.io/exclude-from-backup is not enough: v1.18.1 checks it per item only.
+          # docs/runbooks/relay-kubernetes-environment.md, I1.
+          excludedNamespaces: [kube-system, velero, trivy-system, relay-budget-authority, "relay-[0-f][0-f][0-f][0-f][0-f][0-f][0-f][0-f]-control", "relay-[0-f][0-f][0-f][0-f][0-f][0-f][0-f][0-f]-s[0-9][0-9]"] # trivy DB cache is rebuildable — keep it out of the off-site chain. testpool (retired 2026-10-10, ADR 0037) dropped with this change, as its old note asked
       weekly:
         disabled: false
         schedule: "0 3 * * 0"
@@ -235,7 +244,16 @@ spec:
           # relay-budget-authority: the independent worker budget ledger must stay out of every app/cluster
           # backup (docs/runbooks/relay-worker-budget-authority.md, activation step 1). Its Flux Kustomization
           # dependsOn `backup`, so this exclusion is applied before the ledger is installed.
-          excludedNamespaces: [kube-system, velero, trivy-system, relay-budget-authority] # trivy DB cache is rebuildable — keep it out of the off-site chain. testpool (retired 2026-10-10, ADR 0037) dropped with this change, as its old note asked
+          # relay-<inst8>-control and relay-<inst8>-sNN: every Relay Kubernetes environment (ailab-k8s-1 first). They
+          # hold the installation key, enrollment, install record and bootstrap Secrets, which must never reach the
+          # off-site chain. Velero v1.18 matches excluded namespaces as globs (gobwas/glob) against the live namespaces
+          # at backup time, so these patterns cover an installation from its render on, before its id is known. inst8 is
+          # lowercase hex (Relay clusterNames), and among namespace characters [0-f] matches exactly 0-9 and a-f, so a
+          # name such as relay-research-control stays backed up. Velero validates each entry as a namespace name with
+          # [, ], ? replaced (63 characters at most), which is why the class is a range, not a list. The Namespace label
+          # velero.io/exclude-from-backup is not enough: v1.18.1 checks it per item only.
+          # docs/runbooks/relay-kubernetes-environment.md, I1.
+          excludedNamespaces: [kube-system, velero, trivy-system, relay-budget-authority, "relay-[0-f][0-f][0-f][0-f][0-f][0-f][0-f][0-f]-control", "relay-[0-f][0-f][0-f][0-f][0-f][0-f][0-f][0-f]-s[0-9][0-9]"] # trivy DB cache is rebuildable — keep it out of the off-site chain. testpool (retired 2026-10-10, ADR 0037) dropped with this change, as its old note asked
     resources:
       # ephemeral-storage request (2026-09-27): all 13 lingering velero-594c8b58fd-* pods were evicted
       # from talos-cp1 under DiskPressure (09-09 "Container velero was using 361712Ki, request is 0";
