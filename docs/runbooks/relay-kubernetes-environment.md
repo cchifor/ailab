@@ -199,7 +199,7 @@ Verify before running:
 | Control scheduling | Ready Linux/amd64 agent-pool nodes have `ailab.io/agent-pool=true`, `ailab.io/relay-worker-pool=false`, taint `dedicated=agent:NoSchedule`, and default runc. Check available capacity on those nodes and relay-worker-1; the preflight's allocatable total is cluster-wide, not free capacity on the selected pool (`relay connector/src/cluster/preflight.rs:137-157`, `placement.rs:44-48,97-103`). |
 | NetworkPolicy and DNS | The CNI must enforce NetworkPolicy. A temporary client/server probe must connect before, and fail after, a deny policy; no bypass exists (`relay connector/src/cluster/preflight.rs:371-414`, `install.rs:330-349`). Renderer v3 also requires the IPv4 ClusterIP of `kube-system/kube-dns`, exposing TCP 53 (`relay connector/src/cluster/egress_gate.rs:22-53`). |
 | Pulls and trust | Nodes can pull the four release images and the pinned agnhost preflight image. The workstation can anonymously read registry signature artifacts; the tool checks every release image against its compiled signing keys (`relay connector/src/cluster/mod.rs:38-39`, `install.rs:583-601`, `render.rs:78`). The four release images and their `.sig` tags read anonymously (operator, 2026-12-05), so no pull Secret is needed: `relay_pull=()`. |
-| GitOps and backup | Flux is working and the new child Kustomization will use `prune: false`. **Backups exclude the installation by Namespace name, not by label:** Velero v1.18.1 checks `velero.io/exclude-from-backup` only on each item's own labels (`itemInclusionChecks`, `pkg/backup/item_backupper.go`), so a labelled Namespace drops only the Namespace object while its Secrets, ConfigMaps and Pods are still backed up. The install PR (I5) adds the six `relay-<inst8>-*` names to `excludedNamespaces` in BOTH schedules of `kubernetes/apps/backup/velero/helmrelease.yaml` (daily `0 2 * * *`, weekly `0 3 * * 0`), as for `relay-budget-authority`. The Namespace labels stay as a marker. |
+| GitOps and backup | Flux is working and the new child Kustomization will use `prune: false`. **Backups exclude the installation by Namespace name, not by label:** Velero v1.18.1 checks `velero.io/exclude-from-backup` only on each item's own labels (`itemInclusionChecks`, `pkg/backup/item_backupper.go`), so a labelled Namespace drops only the Namespace object while its Secrets, ConfigMaps and Pods are still backed up. Both schedules of `kubernetes/apps/backup/velero/helmrelease.yaml` (daily `0 2 * * *`, weekly `0 3 * * 0`) exclude every environment by two patterns in `excludedNamespaces`, `relay-????????-control` and `relay-????????-s[0123456789][0123456789]`, beside `relay-budget-authority`. Velero v1.18 matches excluded namespaces as globs (gobwas/glob, `pkg/util/collections/includes_excludes.go`, `pkg/util/wildcard`) against the live namespaces at backup time, so the patterns cover an installation from its render on, before its id is known; `scripts/tests/test_velero_relay_environment_exclusion.py` checks they match no other declared Namespace. The Namespace labels stay as a marker. |
 
 Read-only checks on the workstation:
 
@@ -398,10 +398,10 @@ the bundle, writes the render, then directly creates the enrollment Secret
 ### I3. Owner review while the command waits
 
 In a second workstation terminal, set `relay_bin` and `relay_state` as in I1, then identify
-the pending control Namespace. Backups exclude it by name: the schedules' `excludedNamespaces`, added in
-the install PR (I5); a label would not keep its Secrets out (see I1). Until that PR merges, the
-control Namespace's installation-key Secret (and, after approval, the enrollment Secret) are in scope for
-Velero, so **schedule the run so that render-to-merge does not cross 02:00Z, or 03:00Z on a Sunday.**
+the pending control Namespace. Backups exclude it already: the schedules' `excludedNamespaces` patterns
+match every `relay-<inst8>-control` and `-sNN` Namespace (I1), so its installation-key and enrollment
+Secrets are never in scope and the run needs no timing around the backup schedules. A label alone would not
+keep its Secrets out (see I1).
 Never inspect the key Secret. The local state contains public identity and approval data
 (`relay connector/src/cluster/mod.rs:131-151`); namespace labels are in `install.rs:119-133`.
 
@@ -557,12 +557,9 @@ The same install PR carries three more edits:
   the proxy and agent cannot reach the hub or the Router without it, and with `wait: true` the first
   reconcile would otherwise time out.
 
-- **Backups:** add the six Namespace names to `excludedNamespaces` in BOTH schedules of
-  `kubernetes/apps/backup/velero/helmrelease.yaml` (the daily and the weekly), beside
-  `relay-budget-authority`, with a comment naming ailab-k8s-1. The names are
-  `$relay_control` and `$relay_prefix-s00` to `$relay_prefix-s04`. This is what keeps the
-  installation key, enrollment, install record and bootstrap Secrets out of the off-site backups;
-  the Namespace label alone does not (I1).
+- **Backups:** nothing to add. The schedules' patterns (I1) already match `$relay_control` and
+  `$relay_prefix-s00` to `$relay_prefix-s04`, which keeps the installation key, enrollment, install record
+  and bootstrap Secrets out of the off-site backups; the Namespace label alone does not.
 - **Staged path:** add `"relay-k8s-1.yaml": ("kubernetes/apps/relay-k8s-1/flux",
   "./kubernetes/apps/relay-k8s-1")` to `STAGED_LOCAL_PATHS` in `scripts/tests/test_manifest_paths.py`
   with a dated comment. The path joins the expected set exactly when the activation PR moves the file
@@ -641,7 +638,7 @@ with `kubectl diff --server-side --force-conflicts` under the connector's own fi
 (`relay connector/src/cluster/ops.rs:104-130`), and server-side apply removes only fields that manager
 owns; Flux's `kustomize-controller` owns the label. **Verify before running:** if the first plain
 `verify` nevertheless reports a Namespace label drift, drop the marker patch from the wrapper (backups
-are excluded by Namespace name either way) rather than accepting drift.
+are excluded by Namespace pattern either way) rather than accepting drift.
 Plain verify makes no cluster writes, but sends the hub a report; require zero drift and
 readiness `ready`, and investigate any pending qualification (`relay connector/src/cluster/ops.rs:217-249`).
 Do not treat Deployment availability alone as enrollment or readiness.
@@ -778,8 +775,8 @@ approval and reviewed output path. Delete the public CA temporary file after the
 call (`rm -f -- "${relay_hub_ca:-}"`).
 
 Procedure summary: verify the exact tool, render with worker/control placement, compare and
-approve the pairing card, merge the install PR (render, wrapper, staged Flux file, Velero
-exclusions by Namespace name, internal-TLS peer), check or refresh the enrollment token, merge
+approve the pairing card, merge the install PR (render, wrapper, staged Flux file,
+internal-TLS peer), check or refresh the enrollment token, merge
 the activation PR and reconcile, adopt/verify, then prove one Pi launch with a model turn, bus
 message and renewal.
 
