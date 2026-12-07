@@ -28,7 +28,7 @@ Manifests: `kubernetes/apps/apps/llm-router/` (wired into the apps Kustomization
 - Requests 100m CPU/384Mi memory; limits 2 CPU/1280Mi memory (Assistant image jobs: see the comment in router.yaml). May schedule on the existing `dedicated=agent` worker pool; no existing taints, cordons or workloads were changed.
 - `llm-router-data`: 5Gi RWO `qnap-iscsi`, mounted at `/data`, SQLite `/data/router.sqlite`. **Never move WAL onto NFS.**
 - `router-releases`: 2Gi RWX `nfs-csi`, retained for legacy release archives and rollback only. It is no longer mounted into the live router. The CI-built OCI image carries application code and frozen production dependencies; there is no dependency install at startup.
-- NetworkPolicy admits :8787 only from the `llm-router-edge` pods (cloudflared reaches the router through them). Egress permits cluster DNS, public HTTPS (RFC1918 excluded), seat hosts in the namespace on :8791, and the mgmt LAN `192.168.0.0/24` on the model-server ports only (8080, 8081, 8082, 18020, 11434, 1234, 8000).
+- NetworkPolicy admits :8787 only from the `llm-router-edge` pods (cloudflared reaches the router through them). Egress permits cluster DNS, public HTTPS (RFC1918 excluded), seat hosts in the namespace on :8791, and the mgmt LAN `192.168.0.0/24` on the model-server ports only (8080, 8081, 18020, 11434, 1234, 8000; 8082 was dropped with the retired ailab llama-swap LXCs, 2026-12-08, ADR 0044).
 
 ### Legacy staged-release procedure
 
@@ -2280,6 +2280,11 @@ key was added and one revoked. Outside the router, a vault field and a CI secret
   2027-01-20. dev-worker-1 requested it through the agent-skill access-request flow, and the
   administrator approved it on 2026-10-22. Do not run evals on `strive-platform-production`: that key
   shares production's quota and rate limits.
+  - **2026-12-07: route `claude-sub-opus` added**, so the platform evals can use Claude Opus through the router as their
+    LLM judge (the old judge key was returning 401). The key's routes are now `[gpt-6-luna, qwen3.8-27b,
+    claude-sub-opus]`. It was edited **in place via the router Assistant**: the token, its expiry and both homes below
+    are unchanged, so nothing is rotated. The subscription route rejects `tool_choice`, so the judge sends its tools
+    **without** it.
 - **Two homes, one value. Rotate both:**
   - OpenBao `af/dev-workers/common`, field `llm_router_eval_key`, SEEDED from `common.json` in
     `devworker-seeds.sops.yaml` (seed-wins, `openbao-dev-workers.md`). Every dev worker reaches it

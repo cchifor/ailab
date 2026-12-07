@@ -22,9 +22,9 @@ which workloads must survive a node loss (Tier A) and which singletons are *acce
 
 | Proxmox host | mgmt IP | Talos CP | CP IP | CP vmid | AI LXC ctid |
 |---|---|---|---|---|---|
-| ai-node1 | 192.168.0.2 | talos-cp1 | 192.168.0.41 | 4001 | 5001 |
-| ai-node2 | 192.168.0.3 | talos-cp2 | 192.168.0.42 | 4002 | 5002 |
-| ai-node3 | 192.168.0.4 | talos-cp3 | 192.168.0.43 | 4003 | 5003 |
+| ai-node1 | 192.168.0.2 | talos-cp1 | 192.168.0.41 | 4001 | none |
+| ai-node2 | 192.168.0.3 | talos-cp2 | 192.168.0.42 | 4002 | none (5002 retired 2026-12-08, ADR 0044) |
+| ai-node3 | 192.168.0.4 | talos-cp3 | 192.168.0.43 | 4003 | none (5003 retired 2026-12-08, ADR 0044; the registry CT 5005 runs here) |
 
 ## QNAP maintenance is control-plane maintenance (since 2026-11-20)
 
@@ -50,7 +50,7 @@ the scheduling and every lease go with them.
 - **Open item:** there is no rehearsed procedure yet for a planned NAS outage (stopping the CPs before, starting them
   after the share is mounted on every host). A first one is written, not yet run: steps 0-7 of
   `plans/2026-11-24-qnap-tbtbr0-static-ip-plan.md`. It cordons all seven nodes before the Talos shutdowns, so drained
-  pods go Pending instead of re-attaching iSCSI volumes elsewhere, and it stops the AI LXCs (hard NFS mount). It has
+  pods go Pending instead of re-attaching iSCSI volumes elsewhere, and it stops the LXCs with a hard NFS mount (the AI LXCs were retired 2026-12-08, ADR 0044). It has
   not been run yet. Rehearse it at the first planned NAS reboot (a firmware update, pool work), then promote it here.
 - **Afterwards, on every host:** `findmnt /mnt/pve/qnap-nfs`; `qm status <vmid>` running for each CP (`qm start` any
   that is not); etcd 3/3 in sync; then the post-maintenance checklist.
@@ -126,8 +126,9 @@ python scripts/node-ssh.py <host-ip> "for i in \$(seq 1 90); do qm status <vmid>
 
 # 4. host work (BIOS / kernel / Proxmox upgrade / hardware), then reboot the host.
 
-# 5. boot race: the AI LXC often fails its first autostart (amdgpu device appears ~6 s after LXC start).
-python scripts/node-ssh.py <host-ip> "pct start <ctid>"
+# 5. (RETIRED 2026-12-08, ADR 0044) The AI LXC boot race (amdgpu appeared ~6 s after LXC start, so its first
+#    autostart often failed) is gone with the LXCs. After the boot, check that the host's guests came up: `pct list`.
+python scripts/node-ssh.py <host-ip> "pct list; qm list"
 
 # 5b. the CP's disk is on qnap-nfs: the boot-order guard must have said "ready" (section "Boot-order guard").
 #     A WARNING instead means the CP was refused: pve-nfs-guest-autostart starts it once the share is back
@@ -138,6 +139,9 @@ python scripts/node-ssh.py <host-ip> "journalctl -b -u pve-guests --no-pager | g
 ```
 
 ### ⚠️ A wedged AI LXC turns step 4's reboot into a physical visit (2026-09-21)
+
+> **Historical since 2026-12-08 (ADR 0044):** the AI LXCs no longer exist, so this failure cannot recur from them. The
+> mechanism below still applies to any privileged container with a D-state process.
 
 If the node's AI LXC has a process stuck in **D state** (uninterruptible), `reboot` **hangs
 forever** and takes SSH with it. `pve-guests.service` has `TimeoutSec=infinity`, and its
@@ -421,7 +425,10 @@ just thinpool --limit ai-node1                              # changed=0
 Rollback: `pve_thin_pool_zero: true` in that host's host_vars (or `lvchange --zero y pve/data`).
 Re-enabling does NOT scrub chunks provisioned while zeroing was off.
 
-## LXC volume trim (nightly; `pve_lxc_fstrim`, all three ai-nodes)
+## LXC volume trim (nightly; `pve_lxc_fstrim`, ai-node3 and ai-node1)
+
+> **2026-12-08 (ADR 0044):** the LLM containers 5002 and 5003 were destroyed, and the sweep is off on ai-node2 (no
+> containers there). The figures below describe the 2026-11-20 state.
 
 The host's `fstrim.timer` never reaches a container's volumes, so what a container frees stays allocated
 in `pve/data`. On 2026-11-20 the LLM containers held 62 GiB (5002, ai-node2) and 134 GiB (5003, ai-node3)
@@ -450,8 +457,8 @@ installs a nightly sweep that trims them:
 
 | Host | Sweep | What it trims today |
 |---|---|---|
-| ai-node2 | 04:30-04:49 | 5002 (rootfs, `/models-local`) |
-| ai-node3 | 04:50-05:09 | 5003 (rootfs, `/models-local`) and 5005 (the registry since 2026-11-21; in this sweep since 2026-11-22, [registry-cache.md](registry-cache.md)) |
+| ai-node2 | 04:30-04:49 | off since 2026-12-08: no containers left (5002 retired, ADR 0044) |
+| ai-node3 | 04:50-05:09 | 5005 (the registry since 2026-11-21; in this sweep since 2026-11-22, [registry-cache.md](registry-cache.md)) |
 | ai-node1 | 05:10-05:29 | nothing today: no container runs here since CT 5004's decommission (2026-11-22) |
 
 `scripts/tests/test_pve_lxc_fstrim_schedule.py` (run by script-tests) fails if a slot leaves 00:30-05:30,
@@ -470,15 +477,15 @@ interlock that ci-runners.md requires on its triggers would cover this sweep too
 
 ```bash
 # 0. What is untrimmed now: a container's thin LV against its filesystem's use.
-python scripts/node-ssh.py 192.168.0.3 "lvs -o lv_name,lv_size,data_percent pve; pct df 5002"
+python scripts/node-ssh.py 192.168.0.4 "lvs -o lv_name,lv_size,data_percent pve; pct df 5005"
 # 1. Preview. On ai-node1 this also shows the diff against the hand-installed lxc-fstrim-chunked.sh.
-just lxc-fstrim --limit ai-node2 --check --diff
+just lxc-fstrim --limit ai-node3 --check --diff
 # 2. Apply; a second run changes nothing. The converge never starts a trim, only the timer.
-just lxc-fstrim --limit ai-node2
-just lxc-fstrim --limit ai-node2                       # changed=0
-python scripts/node-ssh.py 192.168.0.3 "systemctl list-timers pve-lxc-fstrim.timer; cat /etc/default/pve-lxc-fstrim"
+just lxc-fstrim --limit ai-node3
+just lxc-fstrim --limit ai-node3                       # changed=0
+python scripts/node-ssh.py 192.168.0.4 "systemctl list-timers pve-lxc-fstrim.timer; cat /etc/default/pve-lxc-fstrim"
 # 3. After its first night: the sweep's log, the beacon, the LV.
-python scripts/node-ssh.py 192.168.0.3 "journalctl -u pve-lxc-fstrim --since -1d --no-pager | tail -30; cat /var/lib/prometheus/node-exporter/pve_lxc_fstrim.prom; lvs pve/vm-5002-disk-1"
+python scripts/node-ssh.py 192.168.0.3 "journalctl -u pve-lxc-fstrim --since -1d --no-pager | tail -30; cat /var/lib/prometheus/node-exporter/pve_lxc_fstrim.prom; lvs pve/vm-5005-disk-1"
 ```
 
 Verify it did not hurt etcd the same way as the registry trim (registry-cache.md, "Verify a run"): WAL
@@ -836,19 +843,9 @@ that the freed space comes back out of the sparse backing files.
 _out/talosctl-1142.exe -n 192.168.0.41 etcd status                  # 3/3 in-sync
 kubectl --context admin@ai get nodes                                # all Ready, none SchedulingDisabled
                                                                     # (Talos uncordons on boot; `kubectl uncordon` if stuck)
-curl -s -m 10 http://<ai-lxc-ip>:8082/v1/models                     # AI LXC: llama-swap answering
-# CONTENT check -- a wedged backend serves /v1/models perfectly well, so a 200 there proves
-# nothing. This must print `OK stop` (allow a cold model load: ~24 s on node2, ~70 s on node3):
-curl -s -m 300 http://<ai-lxc-ip>:8082/v1/chat/completions \
-  -H 'Content-Type: application/json' \
-  -d '{"model":"<served-name>","messages":[{"role":"user","content":"Reply with exactly: OK"}],"max_tokens":8,"temperature":0,"chat_template_kwargs":{"enable_thinking":false}}' \
-  | python3 -c 'import json,sys; d=json.load(sys.stdin)["choices"][0]; print(d["message"]["content"], d["finish_reason"])'
-# Expect exactly `OK stop`. **`enable_thinking:false` is load-bearing**: qwen3.8-27b-ailab runs
-# --reasoning-format deepseek --reasoning-budget 16384, so WITHOUT it this same request spends
-# the budget thinking and returns EMPTY content with finish_reason=length on a perfectly
-# HEALTHY backend -- measured on node2 2026-09-21, direct to the backend, not through the proxy.
-# finish_reason is printed so an empty answer can never be read as a pass.
-python scripts/node-ssh.py <host-ip> "pct status <ctid>"           # AI LXC running (pct start if not)
+# (RETIRED 2026-12-08, ADR 0044) The AI LXC checks (llama-swap on :8082, the `OK stop` content check, `pct status`
+# of the AI LXC) are gone with the LXCs. A qwen content check now means the cloud route through the router, by day.
+python scripts/node-ssh.py <host-ip> "pct list"                    # the host's remaining containers (registry CT 5005 on ai-node3) running
 kubectl --context admin@ai get pods -A | grep -vE 'Running|Completed'   # nothing stuck
 kubectl --context admin@ai get pdb -A                               # ALLOWED DISRUPTIONS back >0 (except *-primary: 0 by design)
 kubectl --context admin@ai get cluster -A 2>/dev/null               # CNPG: "Cluster in healthy state"

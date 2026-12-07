@@ -1,5 +1,10 @@
 # Runbook: on-demand LLM loading (llama-swap)
 
+> **RETIRED 2026-12-08 (ADR 0044).** The ailab llama-swap hosts (`ai-llm-2` ctid 5002 `.45` and `ai-llm-3` ctid 5003
+> `.46`, `qwen3.8-27b-ailab` on `:8082`) were destroyed. No model is served from ailab any more; the only qwen is the
+> cloud `qwen3.8-27b` on cloudlab (`192.168.0.26/.27/.28`), which is off at night (about 20:00-06:00Z). This runbook
+> is HISTORY. The cloud hosts' llama-swap is operated from the `cloudlab` repo.
+
 > **RETIRED FROM ailab (2026-09-08).** qwen3.5-122b no longer runs on ai-node3. It moved to the
 > **cloudlab** estate — cloud3, llama-swap on `192.168.0.26:8080` — where the 72 GiB of Q4_K_M
 > weights fit ENTIRELY in 96 GiB of VRAM across four RTX 3090s. MEASURED 60.6-66.2 tok/s fully
