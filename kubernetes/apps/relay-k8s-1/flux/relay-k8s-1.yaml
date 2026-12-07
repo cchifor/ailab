@@ -7,6 +7,10 @@ spec:
   interval: 10m
   retryInterval: 2m
   timeout: 10m
+  # The egress proxy reaches the hub and Router only through the internal-TLS terminators, whose ingress
+  # admits it (relay-internal-tls network-policy.yaml); reconcile only once they are Ready.
+  dependsOn:
+  - name: relay-internal-tls
   sourceRef:
     kind: GitRepository
     name: flux-system
