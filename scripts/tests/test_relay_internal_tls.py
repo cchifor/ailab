@@ -14,6 +14,7 @@ scripts/tests/relay_internal_tls_runtime.py.
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import unittest
 from pathlib import Path
@@ -25,6 +26,13 @@ TREE = ROOT / "kubernetes/apps/relay-internal-tls"
 CLUSTER = ROOT / "kubernetes/apps/clusters/ai"
 NS = "relay-internal-tls"
 SLOT = "relay-researcher-1"
+# ailab-k8s-1 (docs/runbooks/relay-kubernetes-environment.md I5): its control Namespace's egress proxy.
+K8S1_CONTROL = {"kubernetes.io/metadata.name": "relay-16f1c5c8-control",
+                "relay.chifor.me/installation-id": "16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2",
+                "relay.chifor.me/namespace-role": "control"}
+# ailab-k8s-1's rendered egress-proxy config: it dials the hub and Router at the pinned ClusterIPs below.
+K8S1_PROXY_CONFIG = (ROOT / "kubernetes/apps/relay-k8s-1/rendered"
+                     / "20-configmap-relay-16f1c5c8-control-relay-16f1c5c8-egress-proxy.json")
 MANAGED = {"relay.infrastructure/managed": "true"}
 # name -> (public name, pinned ClusterIP, Caddyfile, upstream namespace, upstream Pod labels, port, Service)
 ENDPOINTS = {
@@ -174,6 +182,19 @@ class Terminators(unittest.TestCase):
             pdb = self.objs[("PodDisruptionBudget", NS, name)]["spec"]
             self.assertEqual(pdb, {"minAvailable": 1, "selector": {"matchLabels": {"app.kubernetes.io/name": name}}})
 
+    def test_ailab_k8s_1_proxy_pins_the_terminators_cluster_ips(self):
+        # The proxy dials relay.chifor.me and router.chifor.me only at its pinned addresses; they must be these
+        # terminators' ClusterIPs, or its ingress rule here admits a proxy that never reaches them.
+        config = json.loads(json.loads(K8S1_PROXY_CONFIG.read_text())["data"]["config.json"])
+        pinned = {e["host"]: e["pinnedAddresses"] for e in config["exceptions"]}
+        self.assertEqual(pinned, {public: [ip] for public, ip, *_ in ENDPOINTS.values()})
+        for name, (_, ip, *_rest) in ENDPOINTS.items():
+            self.assertEqual(self.objs[("Service", NS, name)]["spec"]["clusterIP"], ip)
+
+    def test_both_terminators_admit_the_same_peers(self):
+        ingress = [self.objs[("NetworkPolicy", NS, name)]["spec"]["ingress"] for name in ENDPOINTS]
+        self.assertEqual(ingress[0], ingress[1])
+
     def test_ingress_only_from_managed_workers_of_the_slot_and_exact_egress(self):
         for name, (_, _, _, up_ns, up_labels, up_port, _) in ENDPOINTS.items():
             spec = self.objs[("NetworkPolicy", NS, name)]["spec"]
@@ -182,6 +203,9 @@ class Terminators(unittest.TestCase):
             self.assertEqual(spec["ingress"], [{
                 "from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": SLOT}},
                           "podSelector": {"matchLabels": MANAGED}}],
+                "ports": [{"protocol": "TCP", "port": 443}]}, {
+                "from": [{"namespaceSelector": {"matchLabels": K8S1_CONTROL},
+                          "podSelector": {"matchLabels": {"app": "relay-egress-proxy"}}}],
                 "ports": [{"protocol": "TCP", "port": 443}]}])
             self.assertEqual(spec["egress"], [
                 {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": up_ns}},

@@ -1,0 +1,13 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+- rendered
+patches:
+- target:
+    version: v1
+    kind: Namespace
+    labelSelector: 'relay.chifor.me/installation-id,relay.chifor.me/namespace-role in (control,slot)'
+  patch: |-
+    - op: add
+      path: /metadata/labels/velero.io~1exclude-from-backup
+      value: "true"
