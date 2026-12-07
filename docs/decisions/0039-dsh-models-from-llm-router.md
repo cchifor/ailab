@@ -1,5 +1,8 @@
 # ADR 0039 — dsh takes every model from llm-router, on one all-routes key
 
+> **Note (ADR 0044, 2026-12-07):** the `qwen3.8-27b-ailab` route named below no longer exists; the on-prem LLM appliance
+> was retired 2026-12-08 and only the cloud `qwen3.8-27b` remains.
+
 **Status:** ACCEPTED (2026-10-19), owner-directed: *"update the dsh https://dsh.chifor.me/
 implementation, remove the existing models and generate a key on llm-router allowing all models
 supported there. Show the models in dsh models list so they can be selected."*

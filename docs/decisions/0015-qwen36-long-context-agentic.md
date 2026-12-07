@@ -1,5 +1,8 @@
 # ADR 0015 — Qwen3.6-35B-A3B extended to native 256K context for agentic flows
 
+> **Historical (ADR 0044, 2026-12-07).** The on-prem LLM appliance this ADR tuned, including `scripts/lxc-exec.py` and
+> `kubernetes/infra/ai-lxc/`, was retired 2026-12-08 and removed from the repository; no ailab-served qwen remains.
+
 **Status:** ACCEPTED (2026-07-01). Applied LIVE on node1 CT 5001 via `scripts/lxc-exec.py` (re-provision
 of the `qwen36` instance): `CTX=262144 PARALLEL=1 CACHE_TYPE_K=q8_0 CACHE_TYPE_V=q8_0`. Gemma-4 stopped
 (`systemctl disable --now llama-server-gemma4`) → on-demand. `provision.sh` gained first-class
