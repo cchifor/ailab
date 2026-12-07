@@ -17,6 +17,9 @@ controller:
   # pin, not skipped. If the Cloud Key regenerates its certificate, the reconciler refuses until this
   # is updated: read the new value with `python3 scripts/edge/gateway.py fingerprint` and compare it
   # with the UniFi OS console before trusting it.
+  # 2026-12-07 pin (the replacement unit): read by `gateway.py fingerprint` from the workstation and with
+  # openssl from ai-node1. A login with the console's own admin account answered /api/system with MAC
+  # 6c:63:f8:14:9c:b3, the MAC the switches see at 192.168.1.152 (USW Pro 24 PoE port 22).
   cert_sha256: 6911f85d6446aab15bca2d143339aeb6b4c6957b7619fc657d6bb402c36ebe66
 
 # The LAN the VIP lives on. The reconciler keeps the VIP (hostnames.yaml `vip`) out of the DHCP range,
