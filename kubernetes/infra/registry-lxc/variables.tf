@@ -1,4 +1,4 @@
-# ---- Proxmox connection (root@pam password; see .env NODE_ROOT_PASSWORD, same as ai-lxc) ----
+# ---- Proxmox connection (root@pam password; see .env NODE_ROOT_PASSWORD, same as retired ai-lxc) ----
 variable "pve_endpoint" { type = string }
 variable "pve_username" {
   type    = string
@@ -98,8 +98,8 @@ variable "data_gb" {
   }
 }
 
-# ---- Debian 13 LXC template (matches ai-lxc). Distinct file_name so a destroy here never deletes
-#      the ai-lxc module's shared template out from under it. ----
+# ---- Debian 13 LXC template (matches retired ai-lxc). Distinct file_name so a destroy here never deletes
+#      the retired ai-lxc module's shared template out from under it. ----
 variable "template_datastore" {
   description = "Datastore for the LXC template. qnap-nfs is shared + content-typed for vztmpl."
   type        = string
@@ -125,7 +125,7 @@ variable "ssh_public_key" {
   type        = string
 }
 
-# The registry CT on ai-node3 (since the zot move, 2026-11-21): vmid 5005 (5001-5003 are the ai-lxc module's range;
+# The registry CT on ai-node3 (since the zot move, 2026-11-21): vmid 5005 (5001-5003 are the retired ai-lxc module's range;
 # 5004, the old registry on ai-node1, was destroyed 2026-11-22). IP .36 (registry.chifor.me), IP/hostname as before.
 variable "registry_lxc_n3" {
   type = object({

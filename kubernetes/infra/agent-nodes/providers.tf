@@ -1,6 +1,6 @@
 # Authenticates with the tofu API token (same as the Talos infra/ + runners + dev-workers modules),
 # NOT root@pam. These are plain QEMU VMs (Talos guests) — no LXC device passthrough — so the
-# root@pam-only restriction that forces the ai-lxc module onto a password does NOT apply. The ssh{}
+# root@pam-only restriction that forces the retired ai-lxc module onto a password does NOT apply. The ssh{}
 # block is still required: bpg opens an SSH session to the target node to import the Talos nocloud
 # disk (qemu-img), exactly as the Talos VM + dev-workers modules do.
 provider "proxmox" {

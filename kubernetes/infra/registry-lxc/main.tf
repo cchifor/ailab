@@ -6,7 +6,7 @@
 ###############################################################################
 
 # Debian 13 LXC template, downloaded to the shared QNAP NFS datastore. Distinct file_name from
-# the ai-lxc module so a `tofu destroy` here can't delete that module's template.
+# the retired ai-lxc module so a `tofu destroy` here can't delete that module's template.
 resource "proxmox_virtual_environment_download_file" "debian_tmpl" {
   content_type = "vztmpl"
   datastore_id = var.template_datastore

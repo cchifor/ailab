@@ -3,7 +3,7 @@ terraform {
   required_providers {
     proxmox = {
       source  = "bpg/proxmox"
-      version = "~> 0.125" # same pin as the Talos (infra/), ai-lxc, and runners modules
+      version = "~> 0.125" # same pin as the Talos (infra/), retired ai-lxc, and runners modules
     }
   }
 }

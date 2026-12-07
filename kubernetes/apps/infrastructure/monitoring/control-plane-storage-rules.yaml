@@ -11,8 +11,8 @@
 # ProxmoxNvmeTemperatureHigh: the drives' controller sensor (hwmon temp2, "Sensor 1") reaches
 # 92-101 C at peak (24 h maxima on 2026-10-07; at rest 82-92). node2's drive logged thermal-throttle
 # transitions, and a light-load device freeze on node3 (5.03 s fdatasync) caused that morning's
-# election. `job="proxmox-node"` because the LLM LXCs (job ai-llm-node) re-export their host's hwmon
-# and would duplicate the alert; 95 C for 15m so it fires above the observed working range, not
+# election. `job="proxmox-node"` because the LLM LXCs (job ai-llm-node, retired 2026-12-08, ADR 0044) re-exported their
+# host's hwmon and would have duplicated the alert; 95 C for 15m so it fires above the observed working range, not
 # at rest.
 # Fixtures: control-plane-storage-rules.test.yaml.
 apiVersion: monitoring.coreos.com/v1
