@@ -1,0 +1,29 @@
+# Cilium-native allowance for the egress proxy to reach the hub and the Router through the internal TLS terminators.
+# The rendered relay-16f1c5c8-egress-proxy-ingress policy allows egress on 443 to ipBlock 0.0.0.0/0, which under Cilium
+# matches only the `world` identity, never a pod in this cluster. The proxy pins relay.chifor.me to the relay-hub-tls
+# ClusterIP 10.96.0.40 and router.chifor.me to relay-router-tls 10.96.0.41; Cilium translates the Service before policy,
+# so the backend pods' cluster identities were denied. Proven on activation (2026-12-07 09:28Z): hubble showed every proxy
+# SYN to relay-internal-tls/relay-hub-tls:443 "Policy denied DROPPED", and the proxy logged relay.chifor.me unreachable.
+# This admits exactly those two terminators on 443 (narrower than the rendered intent); their ingress side already admits
+# this proxy (relay-internal-tls/network-policy.yaml, #2184).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: relay-16f1c5c8-egress-proxy-terminators
+  namespace: relay-16f1c5c8-control
+spec:
+  endpointSelector:
+    matchLabels:
+      app: relay-egress-proxy
+      relay.chifor.me/installation-id: 16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: relay-internal-tls
+            app.kubernetes.io/name: relay-hub-tls
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: relay-internal-tls
+            app.kubernetes.io/name: relay-router-tls
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }

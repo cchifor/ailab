@@ -3,6 +3,7 @@ kind: Kustomization
 resources:
 - rendered
 - api-egress-cilium.yaml
+- proxy-egress-cilium.yaml
 patches:
 - target:
     version: v1
