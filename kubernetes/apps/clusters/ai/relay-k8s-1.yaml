@@ -4,6 +4,10 @@ metadata:
   name: relay-k8s-1
   namespace: flux-system
 spec:
+  # 2026-12-07: suspended for the planned decommission of installation 16f1c5c8 (owner decision: uninstall and pair
+  # fresh on Relay v0.18.6; v0.18.5's pods are refused under ailab's globalDefault PriorityClass). Runbook I7: stop
+  # reconciliation in Git, then `relay-connector cluster uninstall`, then remove the tree in the next install PR.
+  suspend: true
   interval: 10m
   retryInterval: 2m
   timeout: 10m
