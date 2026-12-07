@@ -1,0 +1,52 @@
+---
+name: qwen-subagent
+description: >-
+  Hand a self-contained, well-specified, low-risk task to the estate's local Qwen model (qwen3.8-27b on the LLM
+  router) through opencode, with an availability check and hard deadlines. Use ONLY when the user explicitly asks to
+  give a task to Qwen or "the local model" and the task is mechanical and fully described: write named files,
+  apply a known edit, produce a doc from given facts. Do NOT use for debugging, investigation, design, or any task
+  that needs broad repository context or judgment; do those yourself or with a Claude sub-agent.
+---
+
+# Qwen sub-agent (opencode on the router)
+
+Qwen is cheap and runs outside your subscription quota, but it is slower and weaker than Claude, and the machines
+behind it are powered off about 20:00-06:00Z. On 2026-12-05 a session spent 2.5 h on Qwen tasks that Haiku then did in
+5 minutes. So: probe first, brief precisely, enforce deadlines, hand over to Haiku early, verify everything.
+
+## Rules
+
+1. **Probe first.** `run-qwen-agent.sh` sends a 1-token chat request to `qwen3.8-27b`. On HTTP 503/429,
+   `CAPACITY_UNAVAILABLE`, a timeout or a connection error it exits 10 with `outcome=unavailable`. Then do NOT use
+   Qwen: give the task to Haiku (or another Claude sub-agent). Do not retry in a loop, and do not wait for the night to end.
+2. **Self-contained brief.** Qwen sees only the brief and the worktree. State the goal, the context it needs, the
+   exact files to WRITE FIRST (paths), what "done" means, and the commands that check it. Keep the task small;
+   prefer two small agents to one large one. No secrets in the brief.
+3. **At most 2 concurrent Qwen agents** per orchestrating session.
+4. **Deadlines (enforced by the script):** 45 min total; 15 min with no file created or modified in the worktree.
+   Either one kills the run (`outcome=deadline` / `no-progress`). Then hand the task to Haiku with the same brief,
+   and record the outcome (which task, outcome, minutes) in your report to the user.
+5. **Verify yourself.** Read the diff and run the checks. Qwen's own "done" is not evidence.
+
+## Run
+
+Use a separate worktree or directory per agent. Run with Git Bash on Windows.
+
+```bash
+bash ~/.claude/skills/qwen-subagent/run-qwen-agent.sh -C "$WORKTREE" -f brief.md -k "$QWEN_ROUTER_KEY_FILE" -o "$OUT"
+echo "exit $?"; cat "$OUT/outcome.txt"; tail -50 "$OUT/transcript.log"
+```
+
+Run it with `run_in_background: true` when you have other work; it can take up to 45 minutes. Exit codes:
+0 ok, 10 unavailable, 11 no-progress, 12 deadline, 13 opencode failed, 2 usage.
+
+What the script does for you, if you must run opencode by hand: render `opencode.json.template` (the key is
+referenced as `{file:<path>}`, never inline), then
+
+```bash
+OPENCODE_CONFIG=<rendered.json> OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX=49152 \
+  opencode run --model router/qwen3.8-27b "<brief>" < /dev/null
+```
+
+`< /dev/null` is required (opencode otherwise waits on stdin) and so is the env var (opencode caps output at 32000
+otherwise, below what Qwen's thinking can use in one turn). Never print or paste the router key.
