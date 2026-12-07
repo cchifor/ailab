@@ -20,6 +20,13 @@ zero (the other accounts were at 100 % of their windows) and every bot review an
 - Released source: `1a8090caf0877b5d5fa589d9ebfc1583f6a52343` on `release/router-20261207-credential-recovery`, which is the
   LIVE source `4e4bb34e2f968f9450aabe9cf228d3e70c8bab71` plus this change only (llm-router `main` carries unreleased commits
   that do not ship here). The change is identical to the PR's apart from main's `monotonicNs` context.
+- **How the released source was checked against the reviewed PR.** #215 merged into llm-router `main` as `79b6024` from
+  reviewed head `701f89e` (base `4a469c0`). Comparing the PR's change (`4a469c0..701f89e`) with the release change
+  (`4e4bb34..1a8090ca`): the same 19 files. 17 are byte-identical at `701f89e` and `1a8090ca` (`git rev-parse <commit>:<path>`
+  blob ids equal). `packages/plugins/router-engine/index.ts` differs only in unchanged context: its changed lines are identical
+  (SHA-256 of the `+`/`-` lines `0625fd5a22a11c03` on both). `packages/modules/inference/index.ts` differs in one changed line, the
+  `Options` interface, which on `main` also carries the unreleased `monotonicNs` field; the edit itself (adding
+  `attemptStartedAt?: number` to `observeFault`'s `used` type) and the call-site change are the same.
 - Tests (Docker, Node 26.10, pnpm 10.32.1) on the released source: typecheck OK, 49/49 and 3281 passed / 21 skipped (base
   3250/21), build OK, `check:architecture` (known #79 only), `test:production` passed.
 
@@ -53,5 +60,8 @@ about 20 s without routing), backup init successful, the new image and source, `
 After rollout: a Codex request through the router completes; the next 401 on a router-owned Codex login should audit
 `account.credential_recovered` (or `account.health_changed` if OpenAI refuses the renewal).
 
-Rollback: pin the previous image `registry.chifor.me/llm-router/router@sha256:f180cf7f1f960782a46dff6bb73cb955ce34dcb6e083daed0b1202f58753b457`
-(source 4e4bb34). It ignores `ROUTER_CREDENTIAL_RECOVERY`, and nothing was migrated.
+Rollback: revert this deployment commit. That restores all four pinned fields together (the router and backup-init images
+`registry.chifor.me/llm-router/router@sha256:f180cf7f1f960782a46dff6bb73cb955ce34dcb6e083daed0b1202f58753b457`, and the
+`chifor.me/source-commit` 4e4bb34 / `chifor.me/release` router-0.1.0-20261126-messages-native-output annotations), so the pod is
+not labelled with this release, and it removes `ROUTER_CREDENTIAL_RECOVERY` (the old image would ignore it anyway). Nothing was
+migrated.
