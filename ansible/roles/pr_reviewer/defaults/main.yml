@@ -239,6 +239,13 @@ pr_reviewer_exclude_globs:
   # connector/src/cluster/pod-contract-v1.json: that one stays read in full.
   - tests/fixtures/cluster/collect-v1-runtime.json
   - tests/fixtures/cluster/collect-v1-terminal.json
+  # relay #835/#836 (renderer v4, 2026-12-07): the same generator's v4 fixtures, 73-154 KB each (510 KB together, over
+  # the cap on their own); its --check runs in ci.yaml and its vitest check iterates every renderer version. The v4
+  # admission contract connector/src/cluster/pod-contract-v4.json is NOT listed: it stays read in full.
+  - tests/fixtures/cluster/v4/collect.json
+  - tests/fixtures/cluster/v4/collect-runtime.json
+  - tests/fixtures/cluster/v4/collect-terminal.json
+  - tests/fixtures/cluster/v4/collect-placement.json
 pr_reviewer_doc_globs: []
 pr_reviewer_max_comments: 15
 pr_reviewer_max_attempts: 5
