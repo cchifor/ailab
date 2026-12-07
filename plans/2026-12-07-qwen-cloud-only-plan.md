@@ -502,4 +502,4 @@ evidence.
     #54, #71).
   - The reviewer-bot rule applies to the ailab and platform PRs here.
 
-<!-- codex-review-status: complete -->
+<!-- codex-review-status: finalized -->
