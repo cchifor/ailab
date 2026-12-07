@@ -45,8 +45,10 @@ Evidence was gathered read-only on 2026-12-07 from these sources:
 | # | Claim | Evidence | Verdict |
 |---|---|---|---|
 | V1 | `/v1/models` hides the cloud qwen | `llm-router` `packages/modules/routing/index.ts:96-103`. `directModels` lists account models "minus names a configured route overrides". `qwen3.8-27b` is a policy alias, so it is excluded. It appears only at `/v1/routes`. A live `/v1/models` call gives `qwen3.8-27b-ailab`, `qwen-image-*` and no cloud qwen. | **REAL, by design.** After Part A, `/v1/models` lists **no** qwen text model at all. |
-| V2 | Eval calls cancelled at ~125 s | Journal: 2-5 per daily run. cloud2 metrics, 12-02 06:23-06:24: 1 request running, KV 17 %→31 %, 0 tokens generated, cancelled at 124.9 s. TTFT scales with uncached prompt size: ≥100k uncached gives 140-188 s. Several cancels end in the same second. | **REAL.** It is prefill-bound. The client deadline is TBD (agent finding below). |
-| V3 | Eval `400 BadRequestError`, about 1 a day | Journal; cloud1 llama-swap `status=400` at 07:01:30. vLLM logs nothing: the request is refused before scheduling. The router keeps only `upstreamCode` by invariant (`adapters/providers/errors.ts:21-22, 68-77`, "upstream bodies may echo prompts"). | **REAL, cause unknown.** There is an observability gap at both hops. |
+| V2 | Eval calls cancelled (21-250 s) | The journal shows 2-5 per daily run. The `cchifor/platform` `eval-nightly` job `qwen eval (homelab catalog)` logs for 12-02, 12-03, 12-04, 12-06 and 12-07 show the cancels sit inside its `autonomy/` step. That step ends at **304-305 s every day**: deepagent's CI default run budget `DEEPAGENT_RUN_TIMEOUT_SECONDS` = 300 (`services/deepagent/src/web/config.py:235`), with 5 cases in parallel (`tests/eval/autonomy/test_autonomy.py:89`). The cancels end within seconds of the step's end (12-07: three at 07:03:40, step end 07:03:41). The per-call limit is 60 s (`config.py:237`). The ailab helm values already set 180 s/900 s for qwen (`deploy/helm/values/providers/ailab.yaml:2579-2580`), but **CI never got them**. Prefill-bound waits make the deadlines bite: cloud2 on 12-02 had 1 running, KV 17→31 %, 0 tokens. | **REAL. The client-side deadline is CI's default, not a router or engine fault.** The exact 124.9-125.0 s value is not tied to a setting (inferred to come from the same step's deadlines). |
+| V3 | Eval `400 BadRequestError`, about 1 a day | Journal. cloud1 llama-swap logged `status=400` at 07:01:30. Every 400 falls inside the autonomy step (12-04 06:16:45, 12-06 06:17:59, 12-07 07:01:29). vLLM logs nothing: the request is refused before scheduling. The router keeps only `upstreamCode` by invariant (`adapters/providers/errors.ts:21-22, 68-77`). **Candidates, from reading the platform code, unverified:** (1) after compaction the history keeps no user message (`processor.py` ~395-415), and Qwen's template rejects it; (2) a tool call's non-JSON arguments are echoed back. | **REAL, cause unknown.** The existing router `capture.level: content` with `expiresAt` can recover the bodies (B7b). |
+| V13 | The eval's LLM judge is broken | 12-02..12-07 job logs: **32 × `401 Incorrect API key`** per run from the judge `gpt-4.1-mini` (`OPENAI_API_KEY`). `test_autonomy_dataset` FAILS every day on judge errors whatever qwen does. | **REAL, new, not qwen.** The eval signal is unusable until fixed. |
+| V14 | Eval prompts grow to 186k | deepagent's compactor falls back to a 200,000-token window when `genai-prices` has no entry for `qwen3.8-27b`, at a 0.9 threshold (`pydantic_ai_summarization` `capability.py:255-290`), while `models.yaml` sets `context_window: 81920` (used only for the tool budget). The journal shows 136k/186k-token eval prompts. | **REAL (code plus journal).** It drives the long prefills behind V2. |
 | V4 | cloud1 "engine stall" | cloud1 vLLM log, 06:55:41-06:57:41, for the 12-07 06:55:37 request: 1 running, steady **92-96 tok/s generated**, MTP per-position acceptance `1.000, 0.000, 0.000, 0.000` (mean 2.00). The router got **no bytes** for 120 s and raised `TIMEOUT/IDLE`. Its idle timer resets on any upstream byte, reasoning included (`inference/index.ts:103-125,595`; `sse.ts:161`). | **REAL, but not a stall.** It was a **silent runaway generation**: tokens were generated but not streamed. The router's idle timer was the only protection, and it worked. The 12-03 case had the same shape (no vLLM log survives for it). |
 | V5 | Prefill throughput is capped | All three engines run `--max-num-batched-tokens 2048` with MTP k=4. On boot, vLLM warns that `max_num_scheduled_tokens is set to 2048 based on the speculative decoding settings. This may lead to suboptimal performance`. Effective prefill measured from TTFT is about 1,000 tok/s. | **REAL lever, unmeasured.** |
 | V6 | Only cloud2's vLLM is scraped | Prometheus: `vllm:*` has only `192.168.0.28:18020`. cloud1 and cloud3 run vLLM behind llama-swap. | **REAL.** It is why V4 needed a live log buffer. |
@@ -81,8 +83,13 @@ Evidence was gathered read-only on 2026-12-07 from these sources:
     `lan-192.168.0.46-8082`.
   - Read OpenBao `af/dev-workers/common` field `litellm_diag_models` (its name only, never values).
   - Check `df` on the router's `/data` before its backup (the floor is 1 GiB).
+  - **Done read-only on 2026-12-07, config revision 2904.** Only the two account objects reference the ailab qwen.
+    No policy, key, pointer or fallback names them. The `qwen3.8-27b-ailab` "policy" seen in the journal is the
+    router's synthetic `direct:` route (`routing/index.ts:83`), not a stored policy.
 - **A1, router live config.** One `PUT /admin/v1/config` with `If-Match`:
   - It removes accounts `lan-192.168.0.45-8082` and `lan-192.168.0.46-8082`, plus any reference found in A0.
+  - Network discovery cannot bring them back: it scans only when asked (`intervalMinutes` default 0), and its
+    results are suggestions.
   - Save both account objects to the runbook record first, for rollback.
   - Verify the name now answers `404 MODEL_NOT_FOUND` and `/v1/models` lists no `-ailab`.
   - Record the revision in `docs/runbooks/llm-router.md`.
@@ -97,6 +104,9 @@ Evidence was gathered read-only on 2026-12-07 from these sources:
   - `dsh/settings.seed.yaml:155`: remove the row.
   - `llm-router/router.yaml:277`: remove the two discovery `servers` entries. Also remove port 8082 from discovery
     `ports` and from NetworkPolicy egress, since nothing else uses it.
+    - Editing `ROUTER_PLUGIN_CONFIG` rolls the router pod: a Recreate with a drain of up to about 50 s.
+    - It has no routing effect once A1 is done, so carry it in the same PR as B1's image pin, giving one router
+      restart, or merge it in a quiet window. It must not make PR 1 restart the router on its own.
   - `ai/llm-service.yaml`: remove the `llm-qwen38` Services and Endpoints (the whole file), and its
     `kustomization.yaml` line.
   - Update the OpenBao `litellm_diag_models` value through `devworker-seeds.sops.yaml` if it names `-ailab`.
@@ -169,11 +179,20 @@ module, a typed extension point, a config slice, default-off.
   - Fix the "cloud2 and cloud3" docs to the three backends.
   - Roll out with `-t codex`.
   - Test: one long `local-agent` session on one worker shows a compaction before 200k (journal `inputTokens` drops).
-- **B4. Platform eval deadlines (V2).** [TBD from the platform-repo investigation: which client timeout gives
-  125 s, and which suite sends 100k+ prompts.]
-  - The direction is a qwen per-call timeout of at least 240 s, or a cap on uncached prompt size per case.
-  - Fix the grouped cancel (one test abort kills siblings) so a timeout fails one case, not a batch.
-  - The change goes in the platform repo, as its own PR.
+- **B4. Platform evals (V2, V3, V13, V14).** These are changes in the `cchifor/platform` repo, each its own PR through
+  that repo's reviewers. This plan only records them.
+  - **(a)** The `qwen-eval` job in `eval-nightly.yml` gets `DEEPAGENT_LLM_TIMEOUT_SECONDS=180` and
+    `DEEPAGENT_RUN_TIMEOUT_SECONDS=900`, the values production ailab already runs. Check that the job's
+    `timeout-minutes: 30` still holds.
+  - **(b)** The deepagent compactor gets the real budget for qwen (`context_manager_max_tokens` from the catalog's
+    `context_window`), so history compacts well before 180k tokens and prefill stays under about 60 s.
+  - **(c) The judge (V13, owner credential).** Either rotate the `OPENAI_API_KEY` secret the judge uses, or move the
+    judge to a router route on the eval key. Without one of them, `test_autonomy_dataset` cannot pass.
+  - **(d) The 400s (V3)** are diagnosed through B7(b) step 1. The fix depends on the message: if it is a template
+    refusal, keep a user turn after compaction; if it is tool JSON, repair or validate tool-call arguments before
+    echoing them.
+  - **Acceptance:** 3 consecutive nightly runs with 0 router `cancelled` on the eval key, judge errors at 0, and
+    400s at 0, or explained.
 - **B5. Prefill throughput (V5).**
   - A short test on **cloud1** first, by day, with the owner's OK, because it is an engine-flag change. Compare
     `--max-num-batched-tokens` 2048 (current) against 4096 and 8192.
@@ -206,14 +225,21 @@ module, a typed extension point, a config slice, default-off.
   - Add them to job `cloud-vllm` with the same night-time handling as cloud2's alerts.
   - Test: `vllm:num_requests_running` for all three instances, no alert at 20:00Z power-off, and no swap triggered on
     cloud1 while Qwen-Image is loaded.
-- **B7(b). Make 400 causes recoverable (V3).** Two options, to be decided by review:
-  1. The router journals `upstreamDetail`: the upstream `error.message`, with control characters stripped,
-     redacted, and cut to 200 characters. It goes in `attempt.failed` only, never to the client or the logs. It is
-     opt-in per account and default-off.
-  2. vLLM-side logging of rejected requests' error strings on the cloud hosts.
-  - Option 1 bends the documented invariant "upstream bodies may echo prompts". Strict redaction and the
-    journal-only scope are the mitigation.
-  - Test: a synthetic oversized request journals the context-length message, and no prompt text.
+- **B7(b). Make 400 causes recoverable (V3).** Smallest first:
+  1. **No code. Use the router's existing diagnostic capture.** `RouterConfig.capture` = `{level: 'content',
+     expiresAt, maxBytes}` stores the redacted request (`modules/trajectory/index.ts:28-34`). Live it is
+     `baseline / 16384 / 7 d`.
+     - Set `level: content` with `expiresAt` = a dispatched `qwen-eval` run's end plus 30 min, and `maxBytes` large
+       enough for the eval prompts (a few MB; check `/data` free space first).
+     - Then replay each failing request straight to its vLLM (`/v1/chat/completions`) to read the 400 message.
+     - Then set `baseline` again and purge the captured rows.
+     - **Privacy:** the capture is router-wide for that window, so other principals' prompts are stored too. The
+       window is short and the owner is told first. If that is unacceptable, use option 2.
+  2. **Router code, only if 400s persist after B4.** Journal `upstreamDetail`: the upstream `error.message`, with
+     control characters stripped, redacted, and cut to 200 characters. It goes in `attempt.failed` only, is opt-in
+     per account, and is default-off.
+     - This bends the documented invariant "upstream bodies may echo prompts".
+     - Test: a synthetic oversized request journals the context-length message, and no prompt text.
 
 **P3**
 - **B8. Night refusals (V8).** The router's `CAPACITY_UNAVAILABLE` for local accounts that are offline on schedule
