@@ -21,10 +21,10 @@ WHAT IT CHECKS, per mirrored model_name:
 
 WHAT IT DOES NOT CHECK (stated so nobody over-reads a green run): the gateway-LEVEL settings.
 The main gateway runs `litellm_settings` (drop_params, request_timeout, the chatgpt provider map)
-and `router_settings` (least-busy, num_retries, allowed_fails/cooldown, and a FALLBACK from
-qwen3.8-27b-vllm-cloud to qwen3.8-27b-ailab); litellm-local runs neither. A repro that passes
-here while production fails should look there next — in particular the fallback, which can hand
-a llama.cpp response to a caller that asked for the vLLM route.
+and `router_settings` (least-busy, num_retries, allowed_fails/cooldown; its fallback to the on-prem
+qwen3.8-27b-ailab left with that route on 2026-12-07); litellm-local runs neither. A repro that
+passes here while production fails should look there next — in particular drop_params, which
+silently removes request fields the route rejects.
 
 FAIL-CLOSED, the same shape as check-vkey-models.py: a missing file, an unparseable document, a
 mirrored name absent from either side, or a deployment-count mismatch is a non-zero exit.
