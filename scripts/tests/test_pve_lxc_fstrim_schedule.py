@@ -172,10 +172,10 @@ class PveLxcFstrimSchedule(unittest.TestCase):
         return problems(v, self.registry)
 
     def test_two_hosts_in_one_slot_overlap(self):
-        self.assertTrue(any("overlap" in p for p in self.mutated("ai-node3", pve_lxc_fstrim_start="04:30")))
+        self.assertTrue(any("overlap" in p for p in self.mutated("ai-node3", pve_lxc_fstrim_start="05:10")))
 
     def test_a_longer_budget_runs_into_the_next_host(self):
-        self.assertTrue(any("overlap" in p for p in self.mutated("ai-node2", pve_lxc_fstrim_run_max_min=16)))
+        self.assertTrue(any("overlap" in p for p in self.mutated("ai-node3", pve_lxc_fstrim_run_max_min=16)))
 
     def test_a_late_slot_leaves_the_band(self):
         self.assertTrue(any("band" in p for p in self.mutated("ai-node1", pve_lxc_fstrim_start="05:20")))
@@ -185,7 +185,7 @@ class PveLxcFstrimSchedule(unittest.TestCase):
 
     def test_a_bigger_chunk_needs_a_longer_stop_and_start(self):
         # the timeouts follow chunk_gb in the template, so the span grows instead of the check failing
-        self.assertTrue(any("overlap" in p for p in self.mutated("ai-node2", pve_lxc_fstrim_chunk_gb=16)))
+        self.assertTrue(any("overlap" in p for p in self.mutated("ai-node3", pve_lxc_fstrim_chunk_gb=16)))
 
     def test_a_container_with_its_own_unit_must_be_excluded(self):
         # a dedicated unit (like CT 5004's weekly trim was) on a host whose sweep does not exclude the container

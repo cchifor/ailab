@@ -7,10 +7,10 @@
 pve_thin_pool_zero: false
 
 # Nightly trim of the running containers' local-lvm volumes (role pve_base, tag lxc_fstrim;
-# docs/runbooks/node-maintenance.md "LXC volume trim (nightly)"): the LLM container 5002's rootfs and
-# /models-local (62 GiB freed but untrimmed on 2026-11-20). The hosts take turns, 20 min each: this host
-# 04:30, ai-node3 04:50, ai-node1 05:10.
-pve_lxc_fstrim_enabled: true
+# docs/runbooks/node-maintenance.md "LXC volume trim (nightly)"). OFF here since 2026-12-08: no
+# containers are left on this host (the LLM container 5002 was retired, ADR 0044). The hosts take turns,
+# 20 min each: this host's slot 04:30 is unused, ai-node3 04:50, ai-node1 05:10.
+pve_lxc_fstrim_enabled: false
 pve_lxc_fstrim_start: "04:30"
 
 # EC fan driver + CPU-fan curve (role pve_ec_fan; docs/runbooks/node-maintenance.md "EC fan curve"), the
