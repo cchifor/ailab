@@ -52,7 +52,7 @@ session on 12-05 09:19-12:01Z. In it, a kartra-ai Claude session drove two openc
 | V12 | Docs drift | qwen-27b is described as "cloud2 and cloud3" (`defaults/main.yml:184,194`, `tasks/codex.yml:374,399`, `files/local-model-agent-skill.md:16`). The route has three backends. | **REAL**, minor. |
 | V13 | The eval's LLM judge is broken | Every run 12-02..12-07: **32 × `401 Incorrect API key`** from the judge `gpt-4.1-mini` (`OPENAI_API_KEY`). `test_autonomy_dataset` fails every day whatever qwen does. | **REAL, new, not qwen.** The eval signal is unusable. |
 | V14 | Eval prompts grow to 186k | deepagent's compactor uses a 200,000-token fallback when `genai-prices` lacks `qwen3.8-27b`, at a 0.9 threshold (`pydantic_ai_summarization` `capability.py:255-290`). `models.yaml` `context_window: 81920` feeds only the tool budget. The journal shows 136k/186k prompts. | **REAL.** It drives the long prefills behind V2. |
-| V15 | Runaways that stream are unbounded | The qwen policy has `timeoutMs 300000`, `idleTimeoutMs 120000` and **no `maxDurationMs`**. Live config rev 2904; the account `maxOutputTokens` is a capability flag, not a cap. | **REAL gap.** |
+| V15 | Bound on runaways that stream | The qwen policy has `timeoutMs 300000`, `idleTimeoutMs 120000` and no `maxDurationMs` (live rev 2904). That is **owner decision D1 (2026-11-02): no wall-clock cap on the local routes** (`docs/runbooks/llm-router.md:3125-3130, 3518-3525`). A streaming runaway ends at the adapter's 16 MiB / 200,000-event stream limit, about 70k tokens or roughly 12 min at 93 tok/s. | **Bounded by design, not a gap.** No change (see B6). |
 
 ## Part A — Retire the ailab qwen (owner decision)
 
@@ -98,8 +98,9 @@ at a dead backend. Every PR merges through the reviewer bots; tofu is applied by
   - `devworker-seeds.sops.yaml`: `litellm_diag_models` loses `-ailab` (`sops` editor, never a plaintext `sops set`).
   - Docstrings: `check-vkey-models.py:22,67`, `gen-litellm-consumers.py:63,236`, `check-litellm-mirrored-routes.py:25`.
   - `just af-gen-litellm` regenerates Open WebUI's `model_ids` and **litellm.yaml's** `checksum/config` only.
-    `litellm-local.yaml:201`'s checksum is set separately: take the expected value from
-    `scripts/check-inline-hashes.py`'s DRIFT output.
+    `litellm-local.yaml:201`'s 12-character checksum is set separately. The checker's DRIFT line truncates both
+    values to 8 characters (`scripts/check-inline-hashes.py:212`). So either compute it with the checker's own
+    derivation (import its function), or extend the checker to print the full computed value, in the same PR.
   - Before merging, run `af-verify-litellm`, `check-inline-hashes`, `check-vkey-models` and
     `check-litellm-mirrored-routes`.
   - `dsh/settings.seed.yaml:155`: remove the row. The provider block reconciles at pod boot
@@ -110,15 +111,14 @@ at a dead backend. Every PR merges through the reviewer bots; tofu is applied by
     - Re-run the vkeys seed Job, then read back the diag key's models.
     - Positive tests through **both gateways** and representative router keys (cloud qwen text, tool and stream) by
       day.
-    - The `llm-router.md` route-change gate (`:3827`) for the `qwen3.8-27b` route.
-  - **Rollback:** revert PR 1, re-run the seed Job, and revert the SOPS field.
 - **A2, router live config.** One `PUT /admin/v1/config` with `If-Match`:
   - It removes accounts `lan-192.168.0.45-8082` and `lan-192.168.0.46-8082`. Save both objects in the runbook record
     first.
+  - **The router-ab gate runs before and after** (`llm-router.md:3827`, "a config change that touches a route or an
+    account"). Finish it before about 19:30Z, when the cloud hosts power off.
   - Verify a request for `qwen3.8-27b-ailab` gets 404 and `/v1/models` lists no `-ailab`.
   - Network discovery cannot bring them back: it scans only when asked (`intervalMinutes` 0), and its results are
     suggestions.
-  - **Rollback:** re-add the two objects (`PUT` with `If-Match`).
 - **A3, PR 2: Services, monitoring and router egress.** It merges only after A1's rollout gate.
   - `ai/llm-service.yaml`: remove the `llm-qwen38` / `llm-qwen38-node3` Services and Endpoints and the
     `kustomization.yaml` line. This is the two-step precedent at `llm-service.yaml:24-32`.
@@ -131,24 +131,40 @@ at a dead backend. Every PR merges through the reviewer bots; tofu is applied by
     retired job.
   - Fixtures: `control-plane-storage-rules.test.yaml:32`, `pve-ec-fan-rules.test.yaml:101`,
     `test_local_drives_dashboard_promql.py`.
-  - `llm-router/router.yaml`: the NetworkPolicy egress `port: 8082` (`:439`), which needs no pod restart.
+  - `llm-router/router.yaml`: **the NetworkPolicy egress `port: 8082` (`:439`) stays until A6**, so the soak's
+    rollback (re-adding the accounts) can still reach `.45/.46`.
   - The discovery `servers` entries (`:282-283`), the `ports` list and the `:255` comment are in
-    `ROUTER_PLUGIN_CONFIG`. Changing them rolls the router (a drain of about 50 s), so carry them in the next router
-    image roll, or merge in a quiet window.
+    `ROUTER_PLUGIN_CONFIG`. Changing them rolls the router (a drain of about 50 s), so they go with A6 or the next
+    router image roll.
   - Confirm no Alertmanager silence or route names `AILlmGpuPageTableExhausted`.
 - **A4, soak for at least 7 days.** The backends are stopped, not destroyed.
-  - In `kubernetes/infra/ai-lxc`, give each node entry `started = false` and `start_on_boot = false`.
-    `start_on_boot = true` (`main.tf:28`) and the `pve_nfs_guest_autostart` role would otherwise restart them.
-  - Apply from the main checkout. Verify `pct status` shows stopped and nothing restarts it.
-  - During the soak, watch for any client error naming `-ailab` or `.45/.46:8082`: the router journal, LiteLLM logs
-    in Loki, dsh and Open WebUI.
-  - **Rollback:** set `started = true` and apply.
-- **A5, teardown (after the soak, at a time the owner approves).**
-  - **Preserve first:**
-    - a copy of `terraform.tfstate`;
-    - `pct config 5002/5003`;
+  - **Preserve the in-CT state first, while the CTs still run:**
     - each CT's `/etc/llama-swap-qwen38/config.yaml`;
     - the systemd units and timers `provision.sh` installed;
+    - `pct config 5002/5003`;
+    - into `docs/runbooks/evidence/ai-lxc-retirement-2026-12/` (no secrets).
+  - **A module change (PR, reviewed) before any apply.** `ai_llm_nodes` is
+    `map(object({node_name, vm_id, ip, hostname}))` (`variables.tf:123-129`), and `start_on_boot = true` is
+    hard-coded (`main.tf:28`).
+    - Add `started = optional(bool, true)` and `start_on_boot = optional(bool, true)` to the object.
+    - Wire both into the resource (`started = each.value.started`, `start_on_boot = each.value.start_on_boot`).
+    - Then set both to `false` for `ai-llm-2` and `ai-llm-3`.
+  - **Apply from the main checkout.** The `tofu plan` must show an **in-place update** of both CTs, never a replace.
+    If it shows a replace, or bpg `~> 0.125` cannot stop a container through `started`, stop and ask.
+    - Verify `pct status` shows stopped, `onboot` is 0, and nothing restarts them: `pve_nfs_guest_autostart`
+      honours `onboot`, so check it.
+  - During the soak, watch for any client error naming `-ailab` or `.45/.46:8082`: the router journal, LiteLLM logs
+    in Loki, dsh and Open WebUI.
+- **The rollback order during the soak (A1-A4), one sequence:**
+  1. Set `started` and `start_on_boot` back to `true` and apply. Verify running and `onboot=1`.
+  2. Revert PR 2, which restores the Services and monitoring.
+  3. Re-add the two router accounts (`PUT`, `If-Match`) and run the router-ab gate. The 8082 egress is still in
+     place.
+  4. Revert PR 1, revert the SOPS field, and re-run the seed Job.
+  - After A5 the rollback is a rebuild from the preserved record.
+- **A5, teardown (after the soak, at a time the owner approves).**
+  - **Preserve first** (the in-CT files were taken in A4):
+    - a copy of `terraform.tfstate`;
     - sha256 of the GGUF and mmproj under the QNAP `/models/qwen3.8-27b/`.
     - Store them under `docs/runbooks/evidence/ai-lxc-retirement-2026-12/` (no secrets).
   - **Rebuild note:** `provision.sh INSTANCE=qwen38` alone skips base packages and the service user on a fresh CT
@@ -164,6 +180,9 @@ at a dead backend. Every PR merges through the reviewer bots; tofu is applied by
     - Host-level leftovers stay as they are and are recorded: the iGPU kernel parameters and the models NFS path.
     - The QNAP `/models/qwen3.8-27b/` stays through the rollback window (30 days). The owner then decides.
 - **A6, PR 3: remove the module, then docs and the decision.**
+  - `llm-router/router.yaml`: remove the 8082 egress (`:439`), the discovery `servers` (`:282-283`), the `ports`
+    list entry and the `:255` comment. This one change rolls the router, so merge it in a quiet window or with a
+    router image roll.
   - Delete `kubernetes/infra/ai-lxc/` and `scripts/lxc-exec.py`, `scripts/fetch-models.sh`, `scripts/bench-llm.py`.
     `bench/README.md` and `bench/results` are kept as history, with a note. The justfile has no ai-lxc recipes.
   - `ansible/host_vars/ai-node2.yml`: `pve_lxc_fstrim_enabled: false` (no containers left).
@@ -244,13 +263,22 @@ reviewer bots).
 
 **P1**
 - **B6. Runaway generations (V4, V10, V15).**
-  - **(1) Bound the streaming case.** First read the 7-day duration distribution: the dev-worker maximum is 448 s.
-    Then set `maxDurationMs: 900000` on the `qwen3.8-27b` policy, a config-only, recorded, reversible change.
-  - **(2) Frequency:**
-    - count `TIMEOUT/IDLE` on the three qwen accounts per day from the journal;
-    - for each, read the serving host's vLLM log for the `1.000, 0.000, 0.000, 0.000` signature (cloud1's buffer
-      until B7(a) exists);
-    - also count retries and attempts per request.
+  - **(1) No wall-clock cap. Owner decision D1 stands.**
+    - Silent runaways end at the 120 s idle timer. Streaming runaways end at the adapter's stream limits (about
+      70k tokens).
+    - If (2) shows runaways are frequent, bring the owner a sized proposal that would revise D1: the cap must cover
+      queue wait plus the p100 completion, and the client retry behaviour is measured first.
+  - **(2) Frequency, with durable evidence:**
+    - count `TIMEOUT/IDLE` on the three qwen accounts per day from the journal, together with retries and attempts per
+      request;
+    - correlate them with the per-position MTP rates: vLLM exports
+      `vllm:spec_decode_num_accepted_tokens_per_pos_total{position}`, verified live on cloud2, and B7(a) makes it
+      durable for cloud1 and cloud3;
+    - make the vLLM stats lines persistent on the llama-swap hosts: llama-swap sends upstream output to stdout, so
+      the journal keeps it (check the v250 option on cloud1 first), instead of the in-memory buffer.
+  - **(2b) Cancellation on every path.** On cloud2 (vLLM direct), cloud3 and cloud1 (llama-swap), abort a streaming
+    request mid-generation through the router. Check that vLLM `Running` and KV usage drop within 5 s. This is proven
+    so far only for cloud1 (V4).
   - **(3) Root cause.**
     - Replay a captured runaway request non-streamed, by day, in the isolated reproduction of B7(b), to see what it
       generates.
@@ -285,8 +313,15 @@ reviewer bots).
     - Require an actual compaction event, retained task information and useful output afterwards.
   - Roll out with `-t codex`.
 - **B5. Prefill throughput (V5). Owner's OK required:** it restarts an engine that is a production route member.
-  1. **Isolate cloud1.** Disable its deployment in the `qwen3.8-27b` policy (recorded `PUT`). Wait until llama-swap
-     `/running` and vLLM `Running: 0` show no traffic.
+  1. **Isolate cloud1 on every serving path.**
+     - Disable its `qwen3.8-27b` deployment.
+     - Block image admissions too, because images would evict qwen:
+       - the router's `qwen-image` account;
+       - the main LiteLLM gateway's direct image routes (`litellm.yaml:460`), through a temporary reviewed change or
+         the LiteLLM admin model-disable, recorded.
+     - Use recorded router `PUT`s, with the router-ab gate before and after.
+     - Drain until llama-swap `/running` lists no image job, and vLLM shows `Running: 0`.
+     - Restore every path after the test.
   2. **Step 0, one 15-min test at `--max-num-batched-tokens 4096`.** Confirm in the boot log that the effective
      scheduled-token budget actually changed. If it did not, the flag is not the lever: stop.
   3. **Measure** at the admitted concurrency (4), on a mixed workload (one 100k uncached prefill while 3 streams
@@ -384,10 +419,14 @@ reviewer bots).
   - Both gateways rolled, with no old-checksum pod.
   - The diag key reads back cloud-only.
   - Positive cloud tests pass through both gateways and representative router keys.
-  - The route-change gate passes.
-- **A2:** `-ailab` returns 404, and `/v1/models` and `/v1/routes` do not list it.
+- **A2:**
+  - The router-ab gate passes before and after.
+  - `-ailab` returns 404, and `/v1/models` and `/v1/routes` do not list it.
 - **A3:** no `ai-llm-node` TargetDown, no stale panels, and the CI fixture tests pass.
-- **A4:** 7 days stopped with no client error naming `-ailab` or `.45/.46`.
+- **A4:**
+  - The plan showed an in-place update.
+  - The CTs are stopped with `onboot=0`, and the in-CT evidence was taken.
+  - 7 days with no client error naming `-ailab` or `.45/.46`.
 - **A5:**
   - `tofu state list` is empty.
   - No 5002/5003 and no `vm-500[23]` volumes.
@@ -426,7 +465,33 @@ reviewer bots).
   reassigned not freed) → A3/A6.
 - Fable 14 (the night mute exists; only cloud1 needs the swap gate; B8 docs-only) → B7(a)/B8.
 
-**Pushback:**
+**Round 2** (codex on `d491c5980`, files `plans/2026-12-07-qwen-cloud-only-review-r2-*.md`; Fable on the same):
+both reviewers **dropped both pushbacks**. Every new item was accepted and applied:
+- **Fable A1:**
+  - The duration cap contradicted owner decision D1 (`llm-router.md:3125-3130`), and V15 was overstated.
+  - → V15 corrected to "bounded by the adapter stream limits". B6(1) is now "no cap, D1 stands; a sized proposal only
+    if the frequency data justify it".
+- **Fable A2 and Codex A2:** the module could not carry `started` or `start_on_boot`. → A4 now has a reviewed module
+  change, plus an in-place-only plan gate.
+- **Fable A3:** the rollbacks would break after PR 2. → The 8082 egress stays until A6, and one ordered soak rollback
+  sequence is added.
+- **Fable C1:** the in-CT files could not be preserved after the stop. → That preservation moved into A4, before the
+  stop.
+- **Fable C2:** the router-ab gate was in the wrong place. → It moved to A2 and B5's router changes.
+- **Codex A1:** the checker prints 8-character truncations. → The checksum is computed with the checker's derivation,
+  or the checker is extended.
+- **Codex A3:** cloud1 still received image traffic during B5. → B5 now blocks and drains the router `qwen-image`
+  account and LiteLLM's image routes.
+- **Codex A4:** cancellation was proven only on cloud1, and the evidence was volatile. → B6(2b) tests every path.
+  vLLM's per-position MTP metric, verified on cloud2, plus persistent llama-swap upstream logs make the evidence
+  durable.
+- **Codex C1:** the rollback restored only `started`. → Both attributes are restored, and running plus `onboot=1`
+  are verified.
+
+**Converged after round 2.** There are no open disagreements; the round-2 items were omissions, accepted with
+evidence.
+
+**Pushback (round 1; both dropped by the reviewers in round 2):**
 - **Codex 5 (a dsh migration for a saved `-ailab` default).**
   - The live default is the cloud `llm-router-local/qwen3.8-27b`. dsh keeps one settings file for its one user, and
     `-ailab` appears there only as the provider row that A1 removes.
