@@ -36,7 +36,11 @@ images:
   # thread, under the run lease when it is free (chain_intervals and chain_transitions only; no model calls, no Git).
   # #86/#87 add migration 0015_validation (six new, empty tables; no change to existing tables), the `tests` run stage
   # (inactive until Settings > Validation names a workflow) and the Validation pages; no setting, dependency or manifest
-  # change. Rollback: re-pin the #85 digest below; it ignores the new tables.
+  # change. Rollback: re-pin the #85 digest below; verified in code at a8329eb5 that it starts against schema 0015:
+  # db.migrate() and history.pending_migrations() only look for #85's OWN unapplied files and never compare the recorded
+  # set, and web/app.py only counts schema_migrations rows; so the extra 0015 row and the six empty tables are ignored
+  # and no manual downgrade is needed. Activating Settings > Validation (the `tests` stage runs a workflow in THIS
+  # container) is an owner setting change that must revisit the memory/CPU patch and egress below first.
   # Previous pin: re-pin sha256:565af90a2504d80ff0c13f0577080dc795636be1c3e5171b1d342fef959290bb (main a8329eb5, #85;
   # schema 0014). Before it: de11838054c97f0255a343e3f66b4cd7ea08c244ecf6c12ae466a894b23e93e9 (main 4d190c28, #84),
   # 0c8bca3b3fa8c18f9d21e8d35ff27d8e8b9abbcaad0f062c1d5b14e8edd386cd (main 8f5ca844, #83),
