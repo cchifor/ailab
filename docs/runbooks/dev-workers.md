@@ -472,9 +472,10 @@ names (tested 2026-11-01), but it freezes the GPT models' metadata on every work
 **By hand, a whole session on a local model:** `codex -p qwen-27b`. The profile file
 `~/.codex/<name>.config.toml` sets the model, the context window one session may use and, optionally, Codex's
 compaction threshold (`model_auto_compact_token_limit`).
-- **qwen-27b** keeps 262,144, the vLLM `max_model_len` of both boxes, with no compaction limit (Codex compacts at
-  90 %). vLLM gives each sequence up to that length from a per-box paged KV pool and preempts rather than fails when
-  the pool runs short. (flash-next, retired, had 131,072 and a limit of 114,688, because llama.cpp's `--kv-unified`
+- **qwen-27b** keeps 262,144, the vLLM `max_model_len` of all three boxes, with a compaction limit of 196,608 since
+  2026-12-07 (Codex's default 90 %, ~235.9k, left too little room: one turn grew a session from 228,661 to 248,725
+  input tokens and it ended `finish: length` with no answer). vLLM gives each sequence up to that length from a
+  per-box paged KV pool and preempts rather than fails when the pool runs short. (flash-next, retired, had 131,072 and a limit of 114,688, because llama.cpp's `--kv-unified`
   pool was shared by its two slots; ailab #1605.)
 
 **From Claude Code.** Claude's own sub-agents (the Task tool) run on Claude models only: Claude Code sends them to

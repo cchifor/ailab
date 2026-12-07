@@ -13,7 +13,7 @@ This worker's router key reaches the estate's local model. It costs no subscript
 
 | model | where | speed | context | notes |
 |---|---|---|---|---|
-| `qwen-27b` | cloud2 and cloud3, vLLM (Qwen3.8-27B, the same checkpoint on both) | ~116 tok/s output, ~1,400 tok/s prompt | 262k | sees images; the router keeps each agent's conversation on one of the two machines |
+| `qwen-27b` | cloud1, cloud2 and cloud3, vLLM (Qwen3.8-27B, the same checkpoint on each) | ~116 tok/s output, ~1,400 tok/s prompt | 262k | sees images; the router keeps each agent's conversation on one of the two machines |
 
 `flash-next` was retired on 2026-11-05: use `qwen-27b`.
 
