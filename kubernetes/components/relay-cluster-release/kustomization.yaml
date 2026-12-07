@@ -11,6 +11,11 @@ kind: Component
 # rendererVersion 4: a placed environment pairs with an installation-owned PriorityClass
 # (relay #835/#836), for clusters with a globalDefault class such as platform-normal.
 # minClusterTool 0.18.6: the connector changed (contract v4, PriorityClass checks and uninstall).
+# Pi manifest vs v0.18.5: 2 of 297 artifacts differ, relay-connector and worker-supervisor.json (its
+# connectorSha256). Of the manifest's inputs, connector/Cargo.lock and tree:connector follow the connector;
+# tree:packages/worker-runtime is binding.ts's optional podPriority (read by the infrastructure agent);
+# package-lock.json is the version lines only; tree:all-inputs follows those. bundle:inputs and
+# bundle:node_modules are identical, so the supervisor bundle is unchanged.
 #
 # template.harness seeds Pi; optional harnesses.pi is unnecessary for that seed.
 # template.instructionsDigest is Relay's BUILT-IN researcher instructions

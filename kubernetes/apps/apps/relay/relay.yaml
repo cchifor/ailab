@@ -142,9 +142,10 @@ spec:
       # - BEFORE ailab-k8s-1 is paired on v0.18.6: IMAGE-ONLY re-pin of v0.18.5
       #   sha256:ee0d37f8852ca677cacf4cf22e69b3b29eda5d9e5f48df64d631e3a9511fa52f (same schema, no restore); the
       #   release file can stay or be reverted. Let any pending pairing code expire first.
-      # - AFTER pairing: roll FORWARD with a fix. A rollback to v0.18.5 first needs ailab-k8s-1 uninstalled or
-      #   revoked (docs/runbooks/relay-kubernetes-environment.md, I7 and section 6), or the hub fails to parse its
-      #   definition.
+      # - AFTER pairing: roll FORWARD with a fix. A rollback to v0.18.5 OR ANY OLDER IMAGE in the chain below first
+      #   needs ailab-k8s-1 uninstalled or revoked (docs/runbooks/relay-kubernetes-environment.md, I7 and section 6):
+      #   every image before v0.18.6 rejects its placed rendererVersion "4" definition (v0.18.4/v0.18.5: placement
+      #   requires rendererVersion 3; v0.17.x: a strict definition without placement), so the hub fails to parse it.
       # Below, the v0.18.5 rollback (schema 100) still applies:
       # Rollback from v0.18.5 (schema 100, no migration). The release file is fine either way: v0.18.4's
       #   ClusterRelease takes hubRelease as any string and never compares it (release.ts is identical at both tags;
@@ -178,10 +179,12 @@ spec:
       #   20261205T152044Z-f0d567b6-20fc-435d-826e-3b39628d56b8 (COMPLETE 2026-12-05T15:20:44.896Z, written by the
       #   rolled pod's backup-artifacts init before migrate, 5 verified artifacts; its relay.dump's schema_migrations
       #   ends at 97, checked with pg_restore). Check that it is still in /dumps and still ends at 97 first:
-      #   backup.yaml keeps the 7 newest COMPLETE generations (one daily at 00:15Z plus one per pod start), so it is
-      #   pruned at about 2026-12-09 00:15Z if every daily completes (the release-file roll #2169 and the v0.18.5
-      #   and v0.18.6 rolls each wrote one more generation; a failed daily is not counted, so it can stay longer), earlier
-      #   after any restart; once it is gone only the image-only re-pin above remains.
+      #   backup.yaml keeps the 7 newest COMPLETE generations (one daily at 00:15Z plus one per pod start). In the
+      #   operator's /dumps listing at 2026-12-07 17:37Z it was the 5th newest of 7 (20261001T185600Z, with no id
+      #   suffix, is outside the rotation). The v0.18.6 roll's backup init makes it 6th, the 2026-12-08 00:15Z daily
+      #   7th, and the 2026-12-09 00:15Z daily prunes it; any other pod start before then prunes it one daily
+      #   earlier, and a failed daily is not counted, so it can stay longer. Once it is gone only the image-only
+      #   re-pin above remains.
       #   Then recovery:fence with a FRESH generation using the v0.17.1 image above (v0.18.4's fence demands
       #   exactly 1..100), then a reviewed PR re-pins v0.17.1; writes after the backup are lost.
       # Below schema 100, the v0.17.1 rollback (schema 97) still applies:
