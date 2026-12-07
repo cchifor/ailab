@@ -232,6 +232,15 @@ the owner's `approve-pin` and the owner merge of a platform PR both run through 
     `SET-BY-RENDERER` or deleted. A pin moved to another file is not a removal.
 
   A deleted file is not read, so the pins in it are not counted.
+
+  A platform reference is `strive/<name>` after any registry host, or after none at all:
+  - the host can be a dotted name or IP, `localhost`, or a name with a port, in any case;
+  - with no host, the image comes from Docker Hub, so it never verifies;
+  - the reference is seen in quoted values, list items, flow mappings, JSON strings and scalar continuations;
+  - a `#` inside quotes is not a comment.
+
+  A tag next to a digest (`:latest@sha256:...`) is a digest pin: it needs its provenance and the label match
+  like any other.
 - A refusal exits 3 with nothing minted, and names each held line as `file:line`, its sha and the rule. The
   rule's own tests are in `scripts/tests/test_fleet_pin_hold.py`; they run offline against a fake forge and a
   fake content-addressed registry.

@@ -899,6 +899,18 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         self.assertIn("registry.chifor.me did not serve strive/workflow manifests/", r.stderr)
         self.assertIn("(HTTP 404)", r.stderr)
 
+    def test_hold_active_refuses_an_added_tag_plus_digest_without_provenance(self):
+        # reviewer-codex on #2193: `:latest@sha256:` used to read as "changes no fleet pin line"
+        kw = self.hold_kw(BEFORE, [ACTIVE])
+        digest = next(p.rsplit("/", 1)[1] for p in kw["registry"] if "/manifests/" in p)
+        kw["raw"][f"{HEAD}:{WORKER}"] = (kw["raw"][f"{MERGE_BASE}:{WORKER}"]
+                                         + f"          image: registry.chifor.me/strive/workflow:latest@{digest}\n")
+        self.scenario(statuses=[green(**{ACK: "failure", GATE: "failure"})], **kw)
+        r = self.run_script("platform", "7", HEAD, "--approve-pin", execute=False)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn(f"{WORKER}:3 has no `# platform main @ sha-<40 hex>` provenance", r.stderr)
+        self.assert_nothing_but_reads()
+
     def test_hold_active_refuses_a_digest_turned_into_a_tag(self):
         kw = self.hold_kw(BEFORE, [ACTIVE])
         kw["raw"][f"{HEAD}:{WORKER}"] = "spec:\n          image: registry.chifor.me/strive/workflow:latest\n"

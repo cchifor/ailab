@@ -66,6 +66,7 @@ class Registry:
 
 REG = Registry()
 I_BEFORE, I_AFTER, I_FROZEN = REG.add(BEFORE), REG.add(AFTER), REG.add(FROZEN)
+assert REG.add(BEFORE, repo="strive/web") == I_BEFORE  # content-addressed: the same image in a second repository
 
 
 def values_pin(digest, sha):
@@ -475,7 +476,9 @@ class HoldTest(unittest.TestCase):
             (bump(KEYCLOAK_BASE, "    # Current cohort.", '    tag: "26.0"', VALUES),
              f"{VALUES}:5 sets an image's tag to \"26.0\", not a digest"),
             (bump(KEYCLOAK_BASE, "repository: strive/keycloak", "repository: strive/keycloak-next", VALUES),
-             f"{VALUES}:4 sets an image's repository to strive/keycloak-next, not a digest"),
+             f"{VALUES}:4 names the platform image strive/keycloak-next without a digest"),
+            (bump(KEYCLOAK_BASE, "repository: strive/keycloak", "repository: other/keycloak", VALUES),
+             f"{VALUES}:4 sets an image's repository to other/keycloak, not a digest"),
             (bump(KEYCLOAK_BASE, f'"{D1}"', '""', VALUES), "sets an image's digest to \"\", not a digest"),
             (bump(VALUES_BASE, "  replicas: 1",
                   '  - { name: RUNNER, value: "registry.chifor.me/strive/app-runner:latest" }', VALUES),
@@ -505,6 +508,98 @@ class HoldTest(unittest.TestCase):
                                        (other, "added", None, doc(worker_pin(I_BEFORE, BEFORE)), "")])
         v = self.verdict(forge)
         self.assertTrue(v.startswith("OK "), v)
+
+    # -- every spelling of a platform image reference is seen (reviewer-codex on #2193) ------------------------
+    def added(self, line, path=WORKER, base=WORKER_BASE):
+        """The verdict on a PR that only ADDS LINE to the file at PATH (nothing removed, nothing else changed)."""
+        return self.verdict(Forge(hold(), changes=[(path, "changed", base, base + line + "\n", "")]))
+
+    def test_a_tag_next_to_a_digest_is_a_digest_pin(self):
+        ref = f"registry.chifor.me/strive/workflow:latest@{I_BEFORE}"
+        # without provenance: refused (it used to read as "changes no fleet pin line")
+        v = self.added(f"          image: {ref}")
+        self.assertTrue(v.startswith("REFUSE "), v)
+        self.assertIn(f"{WORKER}:5 has no `# platform main @ sha-<40 hex>` provenance", v)
+        # with its provenance and a matching revision label: held like any other digest pin, and it passes
+        v = self.added(f"          image: {ref} # platform main @ sha-{BEFORE}")
+        self.assertTrue(v.startswith("OK ") and "1 before the frozen point" in v, v)
+        # the tag does not vouch for anything: a digest of another build is refused
+        v = self.added(f"          image: registry.chifor.me/strive/workflow:sha-{BEFORE[:12]}@{I_AFTER} "
+                       f"# platform main @ sha-{BEFORE}")
+        self.assertTrue(v.startswith("REFUSE "), v)
+        self.assertIn(f"revision={AFTER}, not the provenance sha-{BEFORE}", v)
+
+    def test_every_spelling_of_a_platform_digest_without_provenance_is_refused(self):
+        d = I_BEFORE
+        shapes = [
+            f'          image: "registry.chifor.me/strive/workflow@{d}"',
+            f"          image: 'registry.chifor.me/strive/workflow:v1@{d}'",
+            f"        - image: registry.chifor.me/strive/workflow@{d}",
+            f"        - {{ name: w, image: registry.chifor.me/strive/workflow@{d} }}",
+            f"          image: &wf registry.chifor.me/strive/workflow@{d}",
+            f"          image: Registry.Chifor.Me/strive/workflow@{d}",
+            f"          image: registry.chifor.me:443/strive/workflow@{d}",
+            f"          image: 192.168.0.36:5000/strive/workflow@{d}",
+            f"          image: localhost:5000/strive/workflow@{d}",
+            f"          image: localhost/strive/workflow@{d}",
+            f"          image: strive/workflow@{d}",
+            f"          image: docker.io/strive/workflow@{d}",
+            f'          "image": "registry.chifor.me/strive/workflow@{d}"',
+            '          value: "{\\"image\\":\\"registry.chifor.me/strive/workflow@' + d + '\\"}"',
+            f"            registry.chifor.me/strive/workflow@{d}",  # the continuation of an `image: >-` scalar
+            f'          value: "x #y registry.chifor.me/strive/workflow@{d}"',  # a `#` inside quotes is not a comment
+        ]
+        for line in shapes:
+            v = self.added(line)
+            self.assertTrue(v.startswith("REFUSE "), (line, v))
+            self.assertIn(f"{WORKER}:5 has no `# platform main @ sha-<40 hex>` provenance", v)
+        for line in (f'web:\n  image:\n    "digest": "{d}"', f'web:\n  image: {{"digest": "{d}"}}',
+                     f"web:\n  image:\n    digest : {d}"):
+            v = self.added(line, VALUES, VALUES_BASE)
+            self.assertTrue(v.startswith("REFUSE ") and "provenance" in v, (line, v))
+
+    def test_every_spelling_of_a_platform_reference_without_a_digest_is_refused(self):
+        shapes = [
+            "          image: strive/workflow:latest",
+            "          image: localhost:5000/strive/workflow:latest",
+            '          image: "registry.chifor.me/strive/workflow"',
+            "          image: registry.chifor.me/strive/workflow@sha512:" + "1" * 128,
+            "          image: registry.chifor.me/strive/workflow@sha256:" + "A" * 64,
+            "          image: registry.chifor.me/strive/workflow@sha256:" + "1" * 65,
+            "          image: REGISTRY.CHIFOR.ME/strive/workflow:v2",
+            '          value: "x #y registry.chifor.me/strive/workflow:latest"',
+        ]
+        for line in shapes:
+            v = self.added(line)
+            self.assertTrue(v.startswith("REFUSE "), (line, v))
+            self.assertIn("without a digest", v)
+        v = self.added('web:\n  image: "registry.chifor.me/strive/web:latest"', VALUES, VALUES_BASE)
+        self.assertIn("without a digest", v)
+
+    def test_verified_spellings_pass_and_unverifiable_hosts_are_refused(self):
+        prov = f" # platform main @ sha-{BEFORE}"
+        for line in (f'          image: "registry.chifor.me/strive/workflow@{I_BEFORE}"' + prov,
+                     f"        - image: Registry.Chifor.Me/strive/workflow:v1@{I_BEFORE}" + prov,
+                     f'web:\n  image: {{"digest": "{I_BEFORE}"}}' + prov):  # read as strive/web
+            path, base = (VALUES, VALUES_BASE) if line.startswith("web:") else (WORKER, WORKER_BASE)
+            v = self.added(line, path, base)
+            self.assertTrue(v.startswith("OK "), (line, v))
+        for host in ("registry.chifor.me:443", "docker.io", "192.168.0.36:5000"):
+            v = self.added(f"          image: {host}/strive/workflow@{I_BEFORE}" + prov)
+            self.assertTrue(v.startswith("REFUSE "), (host, v))
+            self.assertIn(f"{host}/strive/workflow is not an image the hold can verify", v)
+        v = self.added(f"          image: strive/workflow@{I_BEFORE}" + prov)
+        self.assertIn("docker.io/strive/workflow is not an image the hold can verify", v)
+
+    def test_comments_are_stripped_outside_quotes_only(self):
+        cp = hold_mod.code_part
+        self.assertEqual(cp('  image: { digest: "x" } # platform main @ sha-1'), '  image: { digest: "x" } ')
+        self.assertEqual(cp('  value: "a #b" # c'), '  value: "a #b" ')
+        self.assertEqual(cp("  value: 'it''s #x' # c"), "  value: 'it''s #x' ")
+        self.assertEqual(cp('  value: "{\\"a\\": \\"#b\\"}" # c'), '  value: "{\\"a\\": \\"#b\\"}" ')
+        self.assertEqual(cp("  note: don't # stop"), "  note: don't ")
+        self.assertEqual(cp("# only a comment"), "")
+        self.assertEqual(cp("  url: http://x/#frag"), "  url: http://x/#frag")
 
     def test_is_pin_on_the_live_line_shapes(self):
         live = [

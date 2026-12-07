@@ -21,8 +21,11 @@ The state is scripts/owner-ops/w8-fleet-pin-hold.json as it is on ailab `main`, 
 Runbook: docs/runbooks/owner-credentials.md § "The W8 fleet-pin hold".
 
 A fleet pin line is an image digest (sha256:<64 hex>) outside a YAML comment that is a platform image: a
-`.../strive/<name>@sha256:` reference, a `digest:` value in ailab.yaml, or any digest on a line that carries the
-provenance marker. Third-party images (rclone, postgres, busybox, the hatchet chart) are not fleet pins. A line
+`strive/<name>[:tag]@sha256:` reference (after any registry host, or none), a `digest:` value in ailab.yaml, or any
+digest on a line that carries the provenance marker. A platform reference is `strive/<name>` after a registry host
+(a dotted name or IP, localhost, or a name with a port; any case) or after no host at all (Docker Hub's, which is
+not ours, so it never verifies). Third-party images (rclone, postgres, busybox, the hatchet chart) are not fleet
+pins. A tag next to a digest does not matter: the digest is what runs, so it is held like any other. A line
 whose text the merge base already has is unchanged, wherever it moved. A values digest's image is its image
 block's `registry`/`repository` when set, else registry.chifor.me/strive/<top-level key> (keycloakSync is
 keycloak-realm-sync, as in platform's pin_bump.py).
@@ -60,18 +63,22 @@ SHA40 = re.compile(r"[0-9a-f]{40}")
 API_PATH = re.compile(r"[A-Za-z0-9/_.,-]+")  # what scripts/gitea-api.sh accepts in a path
 REPOSITORY = re.compile(r"[a-z0-9][a-z0-9._-]*(?:/[a-z0-9][a-z0-9._-]*)*")
 DIGEST = re.compile(r"sha256:[0-9a-f]{64}")
-STRIVE_IMAGE = re.compile(r"/strive/[a-z0-9][a-z0-9._/-]*@sha256:[0-9a-f]{64}")
-VALUES_DIGEST = re.compile(r"""\bdigest:\s*["']?sha256:[0-9a-f]{64}""")
+# `digest: sha256:...`, the key bare or quoted (a JSON-style flow mapping is YAML too)
+VALUES_DIGEST = re.compile(r"""\bdigest["']?\s*:\s*["']?sha256:[0-9a-f]{64}""")
 DIGEST_VALUE = re.compile(r"""(?:"sha256:[0-9a-f]{64}"|'sha256:[0-9a-f]{64}'|sha256:[0-9a-f]{64})""")
-INLINE_DIGEST = re.compile(r"\{\s*digest:\s*" + DIGEST_VALUE.pattern + r"\s*\}")
-# A platform image reference: a dotted registry host, then strive/<name>, then an optional tag and digest.
-PLATFORM_REF = re.compile(r"(?P<host>[a-z0-9-]+(?:\.[a-z0-9-]+)+(?::[0-9]+)?)/(?P<path>strive/[a-z0-9][^\s\"'\\@,{}\[\]]*)"
-                          r"(?:@(?P<digest>sha256:[0-9a-f]{64})(?![0-9a-f]))?")
-KEY = re.compile(r"\s*(?:-\s+)?([A-Za-z0-9_.-]+):(?:\s+(.*))?$")
+INLINE_DIGEST = re.compile(r"""\{\s*["']?digest["']?\s*:\s*""" + DIGEST_VALUE.pattern + r"\s*\}")
+# A platform image reference: strive/<name>[:tag][@sha256:<64 hex>] after a registry host (a dotted name or an IP,
+# localhost, or a name with a port; any case), or after no host at all, where it starts a value (not a path
+# segment such as /etc/strive/...).
+PLATFORM_REF = re.compile(
+    r"(?:(?P<host>(?:[A-Za-z0-9-]+(?:\.[A-Za-z0-9-]+)+|localhost|[A-Za-z0-9-]+(?=:[0-9]+/))(?::[0-9]+)?)/"
+    r"|(?<![A-Za-z0-9_./@:-]))"
+    r"(?P<path>strive/[a-z0-9][^\s\"'\\@,{}\[\]]*)"
+    r"(?:@(?P<digest>sha256:[0-9a-f]{64})(?![0-9a-f]))?")
+KEY = re.compile(r"""\s*(?:-\s+)?["']?([A-Za-z0-9_.-]+)["']?\s*:(?:\s+(.*))?$""")
 TOP_KEY = re.compile(r"([A-Za-z][A-Za-z0-9_-]*):")
 # platform scripts/ci/report-ailab-pin-drift.py PROVENANCE_RE: the FIRST marker on the line is the provenance.
 PROVENANCE = re.compile(r"platform\s+main\s+@\s+sha-([0-9a-f]{7,40})")
-COMMENT = re.compile(r"(?:^|\s)#")
 RULE = ("while the hold is active, a changed fleet pin must be a digest whose image's revision label equals its "
         "provenance sha, and that commit must be frozen_main or an ancestor of it or be allow-listed (the "
         "designated W8 fleet-pin PR is exempt from this last part only)")
@@ -97,8 +104,22 @@ def in_scope(path):
 
 
 def code_part(line):
-    m = COMMENT.search(line)
-    return line[:m.start()] if m else line
+    """LINE without its YAML comment: a `#` at the start or after whitespace, outside a quoted scalar (a quote
+    opens one only where a scalar can start, so the apostrophe in `don't` does not)."""
+    quote, skip = None, False
+    for i, c in enumerate(line):
+        if skip:
+            skip = False
+        elif quote:
+            if (c == "\\" and quote == '"') or (c == "'" == quote and line[i + 1:i + 2] == "'"):
+                skip = True  # an escape: \x in double quotes, '' in single quotes
+            elif c == quote:
+                quote = None
+        elif c in "\"'" and (i == 0 or line[i - 1] in " \t:[{,-"):
+            quote = c
+        elif c == "#" and (i == 0 or line[i - 1] in " \t"):
+            return line[:i]
+    return line
 
 
 def is_pin(path, line):
@@ -106,7 +127,7 @@ def is_pin(path, line):
     code = code_part(line)
     if not DIGEST.search(code):
         return False
-    return bool(STRIVE_IMAGE.search(code) or PROVENANCE.search(line)
+    return bool(any(m["digest"] for m in PLATFORM_REF.finditer(code)) or PROVENANCE.search(line)
                 or (path == VALUES and VALUES_DIGEST.search(code)))
 
 
@@ -174,7 +195,7 @@ def values_image(lines, i):
             if key == "repository":
                 repo = value.strip("\"'")
             elif key == "registry":
-                host = value.strip("\"'")
+                host = value.strip("\"'").lower()
     if repo is not None and "/" in repo and "." in repo.split("/", 1)[0]:
         host, repo = repo.split("/", 1)
     if repo is None:
@@ -188,7 +209,8 @@ def values_image(lines, i):
 def pin_refs(path, lines, i):
     """[(host, repository, digest)] that the pin line LINES[i] pins, or None when its image cannot be told."""
     code = code_part(lines[i])
-    refs = [(m["host"], m["path"].split(":")[0], m["digest"]) for m in PLATFORM_REF.finditer(code) if m["digest"]]
+    refs = [((m["host"] or "docker.io").lower(), m["path"].split(":")[0], m["digest"])
+            for m in PLATFORM_REF.finditer(code) if m["digest"]]
     if refs:
         return refs
     m = VALUES_DIGEST.search(code) if path == VALUES else None
@@ -205,7 +227,8 @@ def non_digest_ref(path, lines, i):
     if path != VALUES:
         return None
     key, value = _key(lines[i])
-    if key == "image" and value and not INLINE_DIGEST.fullmatch(value):
+    ref = PLATFORM_REF.fullmatch(re.sub(r"^&\S+\s+", "", value).strip("\"'"))
+    if key == "image" and value and not INLINE_DIGEST.fullmatch(value) and not (ref and ref["digest"]):
         return f"sets an image to {value}, not to a digest"
     if key in ("tag", "repository", "registry", "digest") and not (key == "digest" and DIGEST_VALUE.fullmatch(value)):
         p = _parent(lines, i)
