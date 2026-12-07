@@ -153,7 +153,7 @@ Secret.
   of `litellm_diag_base`), org `dev-workers-diag` in `kubernetes/apps/apps/ai/litellm-vkeys.yaml`,
   whitelisted to exactly the models in `litellm_diag_models` (`qwen3.8-27b-vllm-cloud`, the route the
   production platform calls on the main gateway, mirrored verbatim onto litellm-local for this
-  purpose, and `qwen3.8-27b-ailab`), `max_budget` 5 synthetic credit units per 30 days — both
+  purpose; `qwen3.8-27b-ailab` was dropped 2026-12-07 when that route was retired, ADR 0044), `max_budget` 5 synthetic credit units per 30 days — both
   whitelisted routes on litellm-local carry the same synthetic `0.000001`/token cost, so that is
   ~5M tokens on either route (the estimate holds only while the two costs stay equal), 30 rpm.
   The mirror of the vLLM route is enforced by `scripts/check-litellm-mirrored-routes.py`; the

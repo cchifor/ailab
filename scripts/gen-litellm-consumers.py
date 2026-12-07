@@ -60,7 +60,7 @@ hold:
 carries one `dsh_only: false`, left in place because editing config.yaml rolls the shared LiteLLM
 pod, so the key is ignored whatever its value — it neither lists nor withdraws a route.
 Order is model_list order, de-duplicated on model_name (LiteLLM allows several deployments under
-one name — qwen3.8-27b-ailab on node2 and node3 — and the Local group lists the name once). A
+one name — e.g. a pool on two nodes — and the Local group lists the name once). A
 selected model_name must be a non-empty string without a single quote: it is written,
 JSON-escaped, inside a single-quoted YAML scalar in open-webui.yaml, and json.dumps does not
 escape `'`. An EMPTY selection is refused in both modes: a rule that matches nothing is a broken
@@ -233,8 +233,8 @@ def models_from_config(config_text: str) -> list[str]:
         name = entry["model_name"]
         check_model_name(name)
         # A model_name may legitimately appear more than once: that is how LiteLLM expresses several
-        # DEPLOYMENTS of one model for the router to balance across (qwen3.8-27b-ailab runs on node2
-        # and node3). The picker must still see exactly ONE row, so later entries fold into the
+        # DEPLOYMENTS of one model for the router to balance across (e.g. one model on two nodes, as
+        # qwen3.8-27b-ailab was until 2026-12-07). The picker must still see exactly ONE row, so later entries fold into the
         # first. A row is only the name, so there is nothing for two deployments to disagree on.
         if name not in out:
             out.append(name)

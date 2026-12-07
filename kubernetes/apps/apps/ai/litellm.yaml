@@ -723,136 +723,13 @@ data:
         litellm_params:
           model: chatgpt/gpt-6-astra
         model_info: { mode: responses, supports_vision: true }
-      # ------------------------------------------------- the ON-PREM Qwen3.8-27B (ailab, always on)
-      # Added 2026-09-12. Every other qwen3.8 route above lives on a cloudlab host (.26 / .28) and
-      # those POWER OFF NIGHTLY: measured `avg_over_time(up[7d])` = 0.34-0.38 per host, and all three
-      # were down at the time of writing. So the estate had no Qwen3.8 route at all roughly two-thirds
-      # of the time. This is the on-prem one, on ai-node1's iGPU, which is always up.
-      #
-      # `-ailab` rather than `-local`: `-local` was taken by qwen3.6-35b-a3b-local (removed 2026-09-16) and
-      # meant "the always-on terminal fallback". When this route was added it was a different thing --
-      # a quality tier on a different node, different engine build and different checkpoint -- so it
-      # got the estate name; it has since inherited the terminal-fallback role too (below), and the
-      # name stays because a rename strands every chat pinned to it (runbook model-registration.md).
-      # The suffix is carried end to end: llama-server is launched with `-a qwen3.8-27b-ailab`
-      # (models.yaml `alias`), so /v1/models on :8082 advertises exactly this id and the name here is
-      # not a rename that only LiteLLM knows about.
-      #
-      # THE TERMINAL FALLBACK for qwen3.8-27b-vllm-cloud since 2026-09-16 (router_settings.fallbacks
-      # below), and since 2026-09-21 the ONLY hop in that chain. When it was added (2026-09-12) it was
-      # deliberately kept out of every chain: it is ~14x slower (11.49 tok/s measured on-prem vs
-      # 158.6-200.4 on cloud2's 4x RTX 3090 -- a memory-bandwidth ratio, 256 GB/s against ~3,744 GB/s
-      # aggregate, not an engine defect), and a caller demoted from 200 tok/s to 11 mid-conversation
-      # notices. The 2026-09-16 rewiring took that demotion over an empty chain overnight, when this
-      # is the only Qwen3.8 route on this proxy whose backend is on. The cloud route's vLLM-only
-      # sampling (extra_body: chat_template_kwargs / reasoning_effort) is set on that DEPLOYMENT, not
-      # on the hop (the -fast route's comment below says why that matters); whatever the caller put
-      # in its own request still travels. What this hop CANNOT absorb is an over-length prompt: it
-      # serves 65536 per slot, so a request the cloud rejected at 131072 does not fit here either --
-      # see the fallbacks block.
-      #
-      # max_input_tokens 49152 = per-slot n_ctx 65536 (ctx 131072 / parallel 2) less 16K output and
-      # reasoning headroom. `ctx` is TOTAL KV shared across slots in llama.cpp, so changing either
-      # `ctx` or `parallel` in kubernetes/infra/ai-lxc/models.yaml without changing this number
-      # silently breaks the context limit -- that is exactly how qwen3.6-35b-a3b-local (removed 2026-09-16) ended up
-      # advertising 114688 against a host serving 8192.
-      #
-      # supports_vision: the unit DOES pass --mmproj (unlike node2's, which is why that route declares
-      # false). Not re-probed since the re-provision, so it is claimed on the launch flags rather than
-      # on a fresh measurement -- probe it before relying on images here.
-      #
-      # NODE2 WAS WITHDRAWN AND IS BACK (2026-09-21). For 2.7 days its llama-server (LXC 5002) sat in
-      # D state inside the amdgpu driver -- from 2026-09-18 ~20:38 UTC; dmesg carried 21x
-      # `WARNING: lib/list_debug.c:62 __list_del_entry_valid_or_report` from llama-server and then
-      # `task llama-server blocked for more than 1228 seconds`, and /proc/<pid>/stack ended in
-      # drm_suballoc_new <- amdgpu_cs_ioctl. THE ROUTER NEVER NOTICED: llama-swap health-checks only
-      # at start, so it kept forwarding to a port that never answered, and a HANG IS NOT A FAILED
-      # CALL -- allowed_fails/cooldown_time never fired, so roughly half of this route's traffic ran
-      # to request_timeout (900 s) for 2.7 days, 29 requests by the time it was found. The
-      # deployment was withdrawn from both proxies while the host was repaired.
-      #
-      # Two things that did NOT work, recorded so nobody repeats them: an amdgpu reset through
-      # debugfs (`cat /sys/kernel/debug/dri/<pci>/amdgpu_gpu_recover` -- a WRITE is refused under
-      # this kernel's `integrity` lockdown, a READ triggers it) reported `GPU reset(1) succeeded ...
-      # device wedged, but recovered through reset` on both nodes and released neither process, the
-      # wait being on the suballocator's list rather than on the GPU; and a plain host reboot HANGS
-      # FOREVER, because `pve-guests.service` (TimeoutSec=infinity) stops containers with
-      # `lxc-stop --kill`, which cannot reap a container whose init has a D-state child -- ai-node3
-      # sat mid-shutdown with sshd already gone and needed a physical power cycle. The procedure
-      # that works is in docs/runbooks/node-maintenance.md.
-      #
-      # RESTORED here after ai-node2's reboot, verified before this entry went back: `/v1/models`
-      # answers, a greedy `Reply with exactly: OK` returns `OK` (23.9 s cold, 0.3 s warm), an
-      # over-length prompt is rejected in 0.2 s, and dmesg has zero hung-task or list-corruption
-      # lines. Follow-up still open: background health checks in router_settings, so a wedged
-      # backend is parked instead of hanging callers for request_timeout.
-      #
-      # The two blocks below are ONE model_name on TWO nodes, since 2026-09-16 -> the router
-      # load-balances them with routing_strategy least-busy, retries the other on a failed call, and
-      # parks a bad one for cooldown_time after allowed_fails (failed calls only, per the incident
-      # above). Paid for by retiring ci-runner-7 from ai-node3.
-      #
-      # model_info MUST stay BYTE-IDENTICAL across the two entries.
-      # scripts/gen-litellm-consumers.py de-duplicates on model_name FIRST-WINS, so the FIRST entry's
-      # model_info alone decides what the consumers see. If the two disagreed on supports_vision, dsh
-      # would SILENTLY lose `input: [text, image]` on this route with nothing failing. There is a
-      # regression test for this in scripts/tests/test_gen_litellm_consumers.py -- do not "tidy" one
-      # of them and not the other.
-      #
-      # least-busy breaks TIES first-in-dict, so under purely SEQUENTIAL traffic (a dsh agent turn, a
-      # single OWUI chat) the second deployment is rarely selected. Treat the pair as HA + concurrency
-      # headroom, not as load-spreading: its value is that one node going down or going slow no longer
-      # takes the on-prem qwen3.8 route with it -- with the caveat the 2026-09-18 wedge proved, that
-      # "going slow" only covers a backend that still ERRORS; one that hangs is not parked.
-      # NODE2 WITHDRAWN 2026-10-01, RESTORED 2026-10-02. Same wedge signature as 2026-09-18 (record
-      # above): a reload at 07:27:43Z hit `amdgpu_gem_va_ioctl ... Couldn't update BO_VA (-12)` and
-      # llama-server sat in D state in drm_suballoc_new until ai-node2 was rebooted (the forced reboot
-      # hung as node-maintenance.md warns; it needed a manual reset). A real request ran llama-swap's
-      # then-900 s healthCheckTimeout to an empty 200.
-      # CORRECTED CAUSE: the withdrawal (#1004) blamed host RAM pressure, and that was WRONG. llama.cpp's
-      # Vulkan backend parked ~333 MiB of its own buffers in the 512 MiB UMA carve and left the driver
-      # no room for GPU page tables. Fixed on both nodes by GGML_VK_PREFER_HOST_MEMORY=1 (#1026: peak
-      # carve 482 -> 149 MiB, generation speed unchanged, prompt processing ~18% slower;
-      # kubernetes/infra/ai-lxc/models.yaml, CORRECTED 2026-10-02). A stuck load now fails at 180 s,
-      # and AILlmGpuPageTableExhausted pages (#1012). Restored after a verified load on .45:
-      # `Reply with exactly: OK` -> `OK stop`, carve 149/512 MiB, dmesg clean.
-      # IF IT RECURS (a hang is still not parked by the router): withdraw this block from BOTH files and
-      # re-stamp the checksums. Reboot the host with docs/runbooks/node-maintenance.md's wedged-LXC
-      # sequence. Restore only after a greedy `Reply with exactly: OK` on .45 returns `OK stop` with dmesg
-      # clean: the block goes back BYTE-IDENTICAL to node3's except api_base, ABOVE node3's, in both files.
-      - model_name: qwen3.8-27b-ailab
-        litellm_params:
-          model: openai/qwen3.8-27b-ailab
-          api_base: http://llm-qwen38.ai.svc.cluster.local:8082/v1   # ai-llm-2 / node2 / .45
-          api_key: "sk-noauth"
-          temperature: 1.0
-          top_p: 0.95
-        model_info: { supports_vision: true, max_input_tokens: 49152 }
-      - model_name: qwen3.8-27b-ailab
-        litellm_params:
-          model: openai/qwen3.8-27b-ailab
-          api_base: http://llm-qwen38-node3.ai.svc.cluster.local:8082/v1   # ai-llm-3 / node3 / .46
-          api_key: "sk-noauth"
-          temperature: 1.0
-          top_p: 0.95
-        model_info: { supports_vision: true, max_input_tokens: 49152 }
-      # --------------------------------------------------------------- always-on fallback route
-      # qwen3.6-35b-a3b-local REMOVED 2026-09-16. Its role -- the estate's only always-on on-prem
-      # terminal fallback -- is now served by qwen3.8-27b-ailab above, which from that change runs as
-      # TWO deployments (node2 + node3) instead of one (node3 alone for a few hours on 2026-09-21
-      # while node2 was repaired, see above).
-      #
-      # It had to go: it held a measured 22.38 GiB of iGPU GTT on node2, and node2 is the only node
-      # that could host a qwen3.8-27b instance (22.38 + 22.45 = 44.83 GiB will not fit). It was also
-      # lying about its capacity -- it declared max_input_tokens 114688 while the live process served
-      # `-c 32768 --parallel 4`, i.e. 8192 tokens per slot. A 14x over-declaration, on the one route
-      # every overnight failover landed on.
-      #
-      # NOTE that over-declaration was never ENFORCED: enable_pre_call_checks is not set in
-      # router_settings and defaults to False, so LiteLLM does not filter deployments on context
-      # length at all in this estate. An over-length failover simply reached llama.cpp and failed
-      # there. The comment near the top of this file claiming a "clean ContextWindowExceededError"
-      # describes a configuration we do not run.
+      # ------------------------------------------------- the ON-PREM Qwen3.8-27B (RETIRED 2026-12-07)
+      # qwen3.8-27b-ailab (llama.cpp on the Strix Halo iGPUs, ai-llm-2 .45 and ai-llm-3 .46) is RETIRED by
+      # owner decision 2026-12-07 (ADR 0044; plans/2026-12-07-qwen-cloud-only-plan.md): Qwen is served by
+      # the cloud hosts only. Measured before the retirement: 107 tok/s prefill and 8.2 tok/s decode per
+      # stream, against ~1,400 / ~120-150 on cloud; and since 2026-11-01 this proxy sent it no request at
+      # all (llama-swap logs on both LXCs: every POST came from llm-router or the workstation). The
+      # estate therefore has NO Qwen route while the cloud hosts are powered off (~20:00-06:00Z).
     litellm_settings:
       drop_params: true
       # chatgpt-chat: the estate's custom provider (chatgpt_chat.py, merged into this ConfigMap by
@@ -981,21 +858,11 @@ data:
       # monitoring of the model's OUTPUT.
       # REWIRED 2026-09-16 with the qwen3.6 removal, and again 2026-09-21 (the 122b hop, above).
       #
-      # qwen3.8-27b-vllm-cloud keeps a terminal on-prem hop, qwen3.8-27b-ailab. Both cloud routes
-      # live on cloudlab hosts that POWER OFF NIGHTLY (measured `up` over 7d: 0.34-0.38), so without an
-      # on-prem terminal this route has no backstop for roughly two-thirds of the day. That terminal is
-      # both on-prem nodes again since 2026-09-21 (the wedge note on that route).
-      #
-      # A CONTEXT error takes this same hop, and the hop is SMALLER (65536 per slot against the cloud
-      # window of 262144), so an over-length prompt fails twice and the caller reads both messages.
-      # That is deliberate, reviewed 2026-09-23 when the cloud window was raised: the pinned router
-      # sends ContextWindowExceededError to `context_window_fallbacks` when that key is set and to
-      # this list when it is not (router.py, read in the running pod), and the only route with a
-      # larger window was qwen3.8-flash-next-cloud (removed 2026-11-05) -- a DIFFERENT model. Answering a request for this
-      # model from that one, silently, is exactly the wrong-model-without-saying-so failure this
-      # file refuses elsewhere (the gpt-oss-120b retirement note above), so no context_window
-      # fallback is configured. The second failure is cosmetic; the fix for an over-length prompt
-      # is on the caller, and the raise to the native window removed every case seen in the logs.
+      # NO FALLBACKS since 2026-12-07. qwen3.8-27b-vllm-cloud's only hop was the on-prem terminal
+      # qwen3.8-27b-ailab, retired that day (ADR 0044): the owner accepted that the route has no
+      # backstop while the cloud hosts are powered off. The hop had not fired since at least 2026-11-01.
+      # Over-length prompts now fail once, with cloud's own ContextWindowExceededError, instead of
+      # failing twice. Everything above about the chain is the history of why it existed.
       #
       # qwen3.8-27b-vllm-fast-cloud deliberately gets NO fallbacks entry at all. It is Open WebUI's
       # TASK_MODEL_EXTERNAL (chat titles, tags), and its `max_tokens: 512` / `enable_thinking: false`
@@ -1005,8 +872,6 @@ data:
       # not a fallback. An absent entry is also strictly more honest than a dangling one: LiteLLM does
       # not validate that fallback targets exist, and run_async_fallback re-raises the LAST error, so a
       # dangling name would MASK the true upstream failure with "no healthy deployment".
-      fallbacks:
-        - qwen3.8-27b-vllm-cloud: ["qwen3.8-27b-ailab"]
       num_retries: 2
       allowed_fails: 2
       cooldown_time: 30
@@ -1117,7 +982,7 @@ spec:
         # config LiteLLM parses changes; one rolling restart.
         # BUMPED 2026-11-06: cloud3 rejoins qwen3.8-27b-vllm-cloud as its second deployment.
         # BUMPED 2026-11-07: the two image routes move to cloud1's llama-swap (192.168.0.27:8080).
-        checksum/config: "f1e0395d0f9e"
+        checksum/config: "fd2a7c7610cd"
         # Rolls the pod when chatgpt_chat.py changes. That file is merged into the litellm-config
         # ConfigMap by kustomization.yaml (kustomize configMapGenerator, behavior: merge, no name
         # hash), so like config.yaml it updates IN PLACE and nothing else rolls the Deployment on an

@@ -320,8 +320,8 @@ class ModelNames(unittest.TestCase):
 class DuplicateModelNames(unittest.TestCase):
     """Several DEPLOYMENTS of one model_name -> exactly ONE Local-group id.
 
-    This is how LiteLLM expresses a router-balanced pool (qwen3.8-27b-ailab runs on ai-node2 and
-    ai-node3). A Local-group id is only the name, so the fold has nothing to choose between; the
+    This is how LiteLLM expresses a router-balanced pool (qwen3.8-27b-ailab ran on ai-node2 and
+    ai-node3 until 2026-12-07). A Local-group id is only the name, so the fold has nothing to choose between; the
     supports_vision agreement check that guarded dsh's `input: [text, image]` rows left with dsh.
     """
 

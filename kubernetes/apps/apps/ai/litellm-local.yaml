@@ -15,78 +15,16 @@ metadata:
 data:
   config.yaml: |
     model_list:
-      # qwen3.6-35b-a3b — served on node2 (.45) ONLY. It was a PAIR (node1 + node2) with two
-      # deployments for health-aware load-balancing; node1's half was removed 2026-09-07 because
-      # ai-llm-1 no longer runs a llama-server at all (see the note on the route below).
-      # This proxy's model inventory intentionally DIFFERS from litellm.yaml: the main proxy retired
-      # qwen3.6 for interactive use, while the agentforge workers still consume it here. What must
-      # stay in sync is the set of models litellm-vkeys.yaml grants org keys against -- those must
-      # remain a subset of THIS file's model_list.
-      # max_input_tokens: host CTX=262144 across --parallel 2 slots => per-slot n_ctx = 131072;
-      # minus ~16K output headroom = 114688 — LiteLLM fails fast above that instead of forwarding
-      # a doomed request.
-      # input/output_cost_per_token are SYNTHETIC "credit" units, NOT real USD — local llama.cpp
-      # inference costs $0. They exist ONLY so LiteLLM's per-key spend counter increments and each
-      # per-tenant virtual key's max_budget enforces a TOKEN quota (1e-6/token => 1M tokens = 1 budget
-      # unit). Keep them equal across the local models so a budget maps cleanly to a token count.
-      # They live under litellm_params (NOT model_info): LiteLLM reads CUSTOM per-token pricing from
-      # litellm_params (per the 'Custom Pricing' proxy docs) — under model_info they are IGNORED and
-      # spend never increments, so budgets would never enforce. See litellm-vkeys.yaml for how per-org
-      # keys + budgets are issued against these.
-      # node1 deployment REMOVED 2026-09-07. ai-llm-1 (.44) has no llama-server.service at all --
-      # only llama-swap-qwen38 on :8082 -- so llm-node1:8080 is dead. Probed from inside the
-      # cluster: llm-node1 -> 000, llm-node2 -> 200. LiteLLM round-robins a model's deployments,
-      # so roughly half of every agentforge qwen3.6 request was being routed into a closed port.
-      # This is the same defect litellm.yaml fixed for the MAIN proxy on 2026-08-15 ("Connection
-      # error on roughly half of all qwen3.6 requests"); litellm-local never got that fix.
-      # REPOINTED 2026-09-16, qwen3.6-35b-a3b -> qwen3.8-27b-ailab.
+      # The on-prem qwen3.8-27b-ailab pair (llama.cpp on ai-llm-2 .45 and ai-llm-3 .46), this gateway's
+      # only local-only model, is RETIRED by owner decision 2026-12-07 (ADR 0044,
+      # plans/2026-12-07-qwen-cloud-only-plan.md). What remains is the diagnostic cloud route below.
+      # Whether this tenant gateway is retired too is a separate decision; it has no tenant today.
       #
-      # qwen3.6 was this gateway's ONLY model, so its removal would have left an EMPTY model_list and
-      # broken every agentforge worker that routes through here. The backend it pointed at
-      # (llm-node2 -> .45:8080) is gone: node2 now serves qwen3.8-27b on :8082 instead, because it
-      # cannot hold both (22.38 + 22.45 = 44.83 GiB). See kubernetes/infra/ai-lxc/models.yaml.
-      #
-      # TWO DEPLOYMENTS, mirroring the main proxy: node2 (.45) and node3 (.46). This gateway has its
-      # own router, so it needs both entries to fail over between them -- naming the main proxy's
-      # model_name would not help, fallbacks resolve against THIS proxy's model_list.
-      #
-      # supports_vision is now TRUE, and unlike the old entry that is not a copied claim: both
-      # instances pass --mmproj (models.yaml `mmproj:`), which is precisely what node2's old
-      # llama-server did NOT do and why the previous entry correctly declared false.
-      #
-      # max_input_tokens 49152, not 114688. The old value was a 14x over-declaration -- the live
-      # qwen3.6 process served `-c 32768 --parallel 4` = 8192 per slot. qwen3.8-27b runs
-      # `-c 131072 --parallel 2`, so per-slot is 65536 and 49152 leaves the same 16K output headroom
-      # the main proxy uses. Keep in sync with models.yaml `ctx`/`parallel`.
-      #
-      # Node2 was withdrawn from this pair on 2026-09-21 while its llama-server was wedged in the
-      # amdgpu driver (D state since 2026-09-18, every request running to the caller's timeout) and
-      # RESTORED the same day after the host reboot, verified with a smoke request on .45 before the
-      # entry went back. The full record, including why a GPU reset and a plain host reboot both
-      # fail to clear that state, is on the same route in litellm.yaml.
-      # NODE2 WITHDRAWN 2026-10-01, RESTORED 2026-10-02. The cause was llama.cpp buffers in the 512 MiB
-      # UMA carve, NOT host RAM as #1004 said; it is fixed by GGML_VK_PREFER_HOST_MEMORY=1 (#1026).
-      # The full record, and the withdraw/restore procedure, are on the same route in litellm.yaml.
-      - model_name: qwen3.8-27b-ailab
-        litellm_params:
-          model: openai/qwen3.8-27b-ailab
-          api_base: http://llm-qwen38.ai.svc.cluster.local:8082/v1   # ai-llm-2 / node2 / .45
-          api_key: "sk-noauth"
-          input_cost_per_token: 0.000001
-          output_cost_per_token: 0.000001
-        model_info:
-          supports_vision: true
-          max_input_tokens: 49152
-      - model_name: qwen3.8-27b-ailab
-        litellm_params:
-          model: openai/qwen3.8-27b-ailab
-          api_base: http://llm-qwen38-node3.ai.svc.cluster.local:8082/v1   # ai-llm-3 / node3 / .46
-          api_key: "sk-noauth"
-          input_cost_per_token: 0.000001
-          output_cost_per_token: 0.000001
-        model_info:
-          supports_vision: true
-          max_input_tokens: 49152
+      # input/output_cost_per_token are SYNTHETIC "credit" units, NOT real USD. They exist ONLY so
+      # LiteLLM's per-key spend counter increments and each virtual key's max_budget enforces a TOKEN
+      # quota (1e-6/token => 1M tokens = 1 budget unit). They live under litellm_params (NOT
+      # model_info): LiteLLM reads CUSTOM per-token pricing from litellm_params, and under model_info
+      # they are IGNORED, so budgets would never enforce. See litellm-vkeys.yaml.
       # qwen3.8-27b-vllm-cloud — ADDED 2026-09-22 as a DIAGNOSTIC route, not a tenant route. The
       # production platform (strive-ailab) calls this model_name on the MAIN `litellm` gateway
       # (deepagent DEEPAGENT_MODEL=openai:qwen3.8-27b-vllm-cloud), and a document-review run there
@@ -111,18 +49,17 @@ data:
       # WHAT IS NOT MIRRORED, and matters for reading a repro: the GATEWAY-LEVEL settings differ.
       # The main gateway runs litellm_settings (drop_params: true, request_timeout: 900, the
       # chatgpt-chat custom provider map, a global budget) and router_settings (least-busy,
-      # num_retries: 2, allowed_fails: 2 / cooldown_time: 30, and a FALLBACK
-      # qwen3.8-27b-vllm-cloud -> qwen3.8-27b-ailab). This gateway runs NEITHER block — it is
+      # num_retries: 2, allowed_fails: 2 / cooldown_time: 30; its fallback to the on-prem
+      # qwen3.8-27b-ailab was removed with that route on 2026-12-07). This gateway runs NEITHER block — it is
       # the tenants' gateway and keeps LiteLLM's defaults. So a request here goes to the vLLM
       # route and ONLY the vLLM route, with no param dropping and no retry/fallback. If a repro
-      # passes here while production keeps failing, look at those settings next — the fallback
-      # in particular can hand a llama.cpp (qwen3.8-27b-ailab) response to a caller that asked for
-      # the vLLM route, and drop_params silently removes request fields the route rejects.
+      # passes here while production keeps failing, look at those settings next — drop_params
+      # silently removes request fields the route rejects.
       #
       # This does NOT erode the local-only boundary this deployment exists for: cloudlab (cloud2 .28,
       # cloud3 .26) is the operator's own GPU estate, `sk-noauth`, zero cloud dollars — the boundary
-      # is "no PAID cloud, no cloud credentials", and both still hold. The tenant `example`
-      # whitelist is unchanged (qwen3.8-27b-ailab only); the 2026-09-08 decision not to route
+      # is "no PAID cloud, no cloud credentials", and both still hold. There is no tenant org since
+      # 2026-12-07 (the `example` template left with the ailab route); the 2026-09-08 decision not to route
       # TENANTS at cloudlab (nightly power-off) stands — this route is whitelisted to the
       # diagnostic key alone (scripts/check-vkey-models.py keeps the whitelist ⊆ this list).
       - model_name: qwen3.8-27b-vllm-cloud
@@ -198,7 +135,7 @@ spec:
         # startup; no Reloader in-cluster). Recompute on every model_list change with EXACTLY:
         #   yq -r 'select(.kind=="ConfigMap" and .metadata.name=="litellm-local-config") | .data."config.yaml"' \
         #     kubernetes/apps/apps/ai/litellm-local.yaml | sha256sum | cut -c1-12
-        checksum/config: "6b87b0d0fe00"
+        checksum/config: "85da35f8cc69"
     spec:
       # Gate the gateway on the litellm DB being reachable. The DB is created declaratively by the CNPG
       # Database resource (databases/infra-pg-litellm-database.yaml), but the `apps` and `databases` Flux

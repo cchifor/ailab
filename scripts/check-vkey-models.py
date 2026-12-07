@@ -64,7 +64,7 @@ def served_model_names() -> set[str]:
     """The model_names litellm-local actually serves.
 
     Folded to a SET on purpose: litellm-local carries one model_name per DEPLOYMENT,
-    and qwen3.8-27b-ailab is deliberately two (node2 + node3). A whitelist names the
+    and a model may deliberately be several (qwen3.8-27b-ailab was node2 + node3 until 2026-12-07). A whitelist names the
     model_name, never a deployment, so duplicates here are expected and not an error.
     """
     import yaml
