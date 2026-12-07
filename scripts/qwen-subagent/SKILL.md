@@ -38,7 +38,9 @@ echo "exit $?"; cat "$OUT/outcome.txt"; tail -50 "$OUT/transcript.log"
 ```
 
 Run it with `run_in_background: true` when you have other work; it can take up to 45 minutes. Exit codes:
-0 ok, 10 unavailable, 11 no-progress, 12 deadline, 13 opencode failed, 2 usage.
+0 ok, 10 unavailable (no capacity: use Haiku), 11 no-progress, 12 deadline, 13 opencode failed, 14 misconfigured
+(the probe got 400/401/403/404: a wrong key or setup, not a capacity problem; read `transcript.log`, fix it, do not just switch
+to Haiku silently and report it), 130 interrupted (the agent tree is killed), 2 usage.
 
 What the script does for you, if you must run opencode by hand: render `opencode.json.template` (the key is
 referenced as `{file:<path>}`, never inline), then
