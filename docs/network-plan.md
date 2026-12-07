@@ -42,10 +42,10 @@ lease cloud-ci-11's static `.50`; the edge work moved it to `.52` and took `.51`
 
 > **UniFi NVR: reserved `192.168.0.96`** (UniFi fixed-IP reservation on `Home`, set 2026-12-06). The
 > UNVR Gen 2 (MAC `1c:0b:8b:fe:83:c2`, hostname `UNVR-Gen-2`) runs UniFi Protect and Access, which
-> moved there from the Cloud Key on 2026-12-05. The G6 Pro Entry, the door hub and the Viewport connect to the NVR at this address. The
-> reservation sits inside the DHCP pool (the controller never leases a reserved address to another
-> client) and, like the smart-home reservations, is set on the controller by hand:
-> `kubernetes/edge/gateway.yaml` does not manage client reservations.
+> moved there from the Cloud Key on 2026-12-05. The G6 Pro Entry, the door hub and the Viewport
+> connect to the NVR at this address. The reservation sits inside the DHCP pool (the controller never
+> leases a reserved address to another client) and, like the smart-home reservations, is set on the
+> controller by hand: `kubernetes/edge/gateway.yaml` does not manage client reservations.
 
 > ⚠️ **This LAN is SHARED with the `cloudlab` GPU cluster** (separate Proxmox cluster, separate repo
 > `../cloudlab`). Its hosts and LXCs hold `.20`–`.22` and `.26`–`.28` and are **invisible to ailab's
