@@ -34,9 +34,12 @@ images:
   # metrics stage after the roll replans every chain pair (no model calls, no Git), and a re-pin to #80 replans under 1.
   # #83 adds no migration, setting or dependency: `serve` repairs the missing chain pairs at start in a background
   # thread, under the run lease when it is free (chain_intervals and chain_transitions only; no model calls, no Git).
-  # #84 and #85 are web only (no migration, setting or dependency); at start the chain repair finds the chain complete.
-  # Previous pin: re-pin sha256:de11838054c97f0255a343e3f66b4cd7ea08c244ecf6c12ae466a894b23e93e9 (main 4d190c28, #84;
-  # same schema). Before it: 0c8bca3b3fa8c18f9d21e8d35ff27d8e8b9abbcaad0f062c1d5b14e8edd386cd (main 8f5ca844, #83),
+  # #86/#87 add migration 0015_validation (six new, empty tables; no change to existing tables), the `tests` run stage
+  # (inactive until Settings > Validation names a workflow) and the Validation pages; no setting, dependency or manifest
+  # change. Rollback: re-pin the #85 digest below; it ignores the new tables.
+  # Previous pin: re-pin sha256:565af90a2504d80ff0c13f0577080dc795636be1c3e5171b1d342fef959290bb (main a8329eb5, #85;
+  # schema 0014). Before it: de11838054c97f0255a343e3f66b4cd7ea08c244ecf6c12ae466a894b23e93e9 (main 4d190c28, #84),
+  # 0c8bca3b3fa8c18f9d21e8d35ff27d8e8b9abbcaad0f062c1d5b14e8edd386cd (main 8f5ca844, #83),
   # 60ef6c256d8257d907df6d6985d818b951c601c302ffdad5f547a28274944021 (main b85026ba,
   # #81/#82; same schema, the chain stays at version 2),
   # 0ab53158cc6a933b769a10d97b7f44ca0023a41cbcc76236b24d22508ee7d2fc (main fe33933d, #80; same schema),
@@ -74,7 +77,7 @@ images:
   # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:565af90a2504d80ff0c13f0577080dc795636be1c3e5171b1d342fef959290bb # publish run 172075, main a8329eb5 (#85 Contributors ranking, Iterations card filters, kept scroll; web only; tag sha-a8329eb56b5239d810f59855ea9451b9ba88918d)
+    digest: sha256:ca1c076b68eb4a2bd7173cee19c31c493ce2dfa9c6727e889e754d28d3f785e1 # publish run 174909, main 8eed0b47 (#86 validation stage + migration 0015, #87 Validation pages; tag sha-8eed0b470ff393268dc1cc52e0b98e74f2442a2f)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
