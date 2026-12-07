@@ -23,9 +23,9 @@
 #    - platform only, in every mode: the W8 fleet-pin hold (scripts/fleet_pin_hold.py, ailab#2191), read from
 #      scripts/owner-ops/w8-fleet-pin-hold.json on ailab main. Armed or released, it logs one line and changes
 #      nothing. Active, it refuses a PR that moves a fleet pin to an image built after the frozen point unless the
-#      commit is allow-listed or the PR is the designated W8 fleet pin; each changed digest's image must carry the
-#      pin's provenance as its OCI revision label (registry.chifor.me, read anonymously), and a changed platform
-#      image reference that is not a digest is refused. It runs before the first gate pass (dry run included) and
+#      commit is allow-listed or the PR is the designated W8 fleet pin. In every PR, the W8 fleet pin included,
+#      each changed digest's image must carry the pin's provenance as its OCI revision label (registry.chifor.me,
+#      read anonymously), and a changed platform image reference that is not a digest is refused. It runs before the first gate pass (dry run included) and
 #      again right before each mint, so a hold activated during a wait still stops the run.
 # 2. THE OWNER OPERATION, only with --execute and only after the gate passes. The token lives in a shell variable, goes to the fixed
 #    origin only on curl's STDIN (`-q ... -H @-`), never in an argument, never printed. A trap on

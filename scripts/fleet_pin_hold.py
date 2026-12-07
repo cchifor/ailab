@@ -2,13 +2,14 @@
 """The W8 fleet-pin hold (platform PCO-07 / W8-A3, record ailab#2191), applied by scripts/gitea-owner-merge.sh.
 
 The state is scripts/owner-ops/w8-fleet-pin-hold.json as it is on ailab `main`, never a local checkout's copy.
-"armed" and "released" change nothing. While it is "active", a cchifor/platform PR is refused unless it is
-`fleet_pin_pr`, the designated W8 fleet pin, when its own diff (merge base against head) of
-deploy/helm/values/providers/ailab.yaml or of any file under deploy/components/
+"armed" and "released" change nothing. While it is "active", a cchifor/platform PR is refused when its own diff
+(merge base against head) of deploy/helm/values/providers/ailab.yaml or of any file under deploy/components/
   1. changes or adds a fleet pin line whose source commit, the `# platform main @ sha-<40 hex>` provenance that
      platform's scripts/ci/report-ailab-pin-drift.py reads, is missing, or is not
        (a) `frozen_main` (platform main when the hold was activated) or an ancestor of it, or
-       (b) in `allow`, an exception added by a reviewed ailab PR;
+       (b) in `allow`, an exception added by a reviewed ailab PR,
+     where `fleet_pin_pr`, the designated W8 fleet pin, is exempt from (a) and (b) only: its provenance is still
+     required, and 2 and 3 still apply to it;
   2. changes or adds a fleet pin line whose digest is not the image built from that commit: on registry.chifor.me
      (read anonymously), the linux/amd64 image's OCI config label `org.opencontainers.image.revision` must equal
      the provenance sha. Every answer is checked against the digest that names it (index, manifest, config);
@@ -72,8 +73,8 @@ TOP_KEY = re.compile(r"([A-Za-z][A-Za-z0-9_-]*):")
 PROVENANCE = re.compile(r"platform\s+main\s+@\s+sha-([0-9a-f]{7,40})")
 COMMENT = re.compile(r"(?:^|\s)#")
 RULE = ("while the hold is active, a changed fleet pin must be a digest whose image's revision label equals its "
-        "provenance sha, and that commit must be frozen_main or an ancestor of it or be allow-listed, unless the "
-        "PR is the designated W8 fleet-pin PR")
+        "provenance sha, and that commit must be frozen_main or an ancestor of it or be allow-listed (the "
+        "designated W8 fleet-pin PR is exempt from this last part only)")
 HOW = (f"to proceed: pin, by digest, an image built at or before the frozen point; or add the commit to `allow` "
        f"(sha, reason, approved) in {HOLD_FILE} through a reviewed ailab PR; or, for the W8 fleet pin itself, set "
        f"fleet_pin_pr to this PR the same way (docs/runbooks/owner-credentials.md)")
@@ -308,9 +309,9 @@ def evaluate(d, pr, head):
     if hold["state"] != "active":
         return [f"OFF {rec} is {hold['state']}: no hold on fleet pins ({HOLD_FILE} on ailab main)"]
     frozen = hold["frozen_main"]
-    tag = f"{rec} is ACTIVE (frozen at platform main {frozen})"
-    if hold.get("fleet_pin_pr") == pr:
-        return [f"OK {tag}: #{pr} is the designated W8 fleet-pin PR (fleet_pin_pr)"]
+    designated = hold.get("fleet_pin_pr") == pr  # exempt from the frozen point and the allow list, nothing else
+    tag = f"{rec} is ACTIVE (frozen at platform main {frozen})" + (
+        f"; #{pr} is the designated W8 fleet-pin PR (fleet_pin_pr)" if designated else "")
 
     prj, _ = read("GET", "pr.json", f"{PLATFORM}/pulls/{pr}")
     pages, _ = read("PAGES", "files.jsonl", f"{PLATFORM}/pulls/{pr}/files")
@@ -397,8 +398,10 @@ def evaluate(d, pr, head):
                 elif rev != sha:
                     problems.append(f"{repo}@{digest} has {REVISION}="
                                     + (rev if isinstance(rev, str) else "<missing>") + f", not the provenance sha-{sha}")
-        # 1. the commit is frozen_main or an ancestor of it, or allow-listed
-        if sha == frozen:
+        # 1. the commit is frozen_main or an ancestor of it, or allow-listed (not asked of the W8 fleet pin)
+        if designated:
+            kind = "in the W8 fleet pin"
+        elif sha == frozen:
             kind = "at the frozen point"
         elif sha in allow:
             kind = "allow-listed"

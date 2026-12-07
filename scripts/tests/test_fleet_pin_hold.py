@@ -245,12 +245,34 @@ class HoldTest(unittest.TestCase):
         self.assertIn("1 allow-listed", v)
         self.assertEqual(self.ancestry_reads(forge), [])
 
-    def test_active_designated_fleet_pin_pr_passes_without_reading_the_pr(self):
-        forge = Forge(hold(fleet_pin_pr=PR), changes=[bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(D2, AFTER))])
+    def test_the_designated_fleet_pin_pr_is_exempt_from_the_frozen_point_only(self):
+        # T29 moves the fleet past the frozen point: no ancestry rule, but every digest must still be verified.
+        forge = Forge(hold(fleet_pin_pr=PR), changes=[
+            bump(VALUES_BASE, values_pin(D1, OLD), values_pin(I_AFTER, AFTER), VALUES),
+            bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(I_AFTER, AFTER))])
         v = self.verdict(forge)
-        self.assertEqual(v, f"OK ailab#2191 is ACTIVE (frozen at platform main {FROZEN}): #{PR} is the designated "
-                            "W8 fleet-pin PR (fleet_pin_pr)")
-        self.assertEqual(forge.reads, [f"GET {hold_mod.HOLD_READ}"])
+        self.assertTrue(v.startswith(f"OK ailab#2191 is ACTIVE (frozen at platform main {FROZEN}); #{PR} is the "
+                                     "designated W8 fleet-pin PR (fleet_pin_pr): 2 changed fleet pin line(s), none "
+                                     "held (2 in the W8 fleet pin; every digest's org.opencontainers.image.revision "
+                                     "is its provenance)"), v)
+        self.assertEqual(self.ancestry_reads(forge), [])
+        self.assertEqual(len(self.registry_reads(forge)), 3, "its digests are read and verified")
+        tag = "          image: registry.chifor.me/strive/workflow:sha-" + AFTER[:12]
+        held = [
+            (worker_pin(I_AFTER, BEFORE), f"has org.opencontainers.image.revision={AFTER}, not the provenance "
+                                          f"sha-{BEFORE}"),
+            (worker_pin(D2, AFTER), f"registry.chifor.me did not serve strive/workflow manifests/{D2} (HTTP 404)"),
+            ("          image: registry.chifor.me/strive/workflow@" + I_AFTER, "provenance"),
+            (tag, "without a digest"),
+            ("          image: SET-BY-RENDERER", "removed with no digest pin to replace them"),
+        ]
+        for line, text in held:
+            forge = Forge(hold(fleet_pin_pr=PR), changes=[bump(WORKER_BASE, worker_pin(D1, OLD), line)])
+            v = self.verdict(forge)
+            self.assertTrue(v.startswith("REFUSE "), (line, v))
+            self.assertIn(f"#{PR} is the designated W8 fleet-pin PR", v)
+            self.assertIn(text, v)
+            self.assertEqual(self.ancestry_reads(forge), [])
 
     def test_another_pr_than_the_fleet_pin_pr_is_still_held(self):
         forge = Forge(hold(fleet_pin_pr=PR + 1),

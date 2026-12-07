@@ -211,7 +211,8 @@ the owner's `approve-pin` and the owner merge of a platform PR both run through 
   `# platform main @ sha-<40 hex>`. That covers `deploy/helm/values/providers/ailab.yaml` and every file under
   `deploy/components/`, diffed from the PR's merge base to its head. The commit must be `frozen_main` or an
   ancestor of it (`commits?sha=<sha>&not=<frozen_main>` answers an empty list), or be listed in `allow`. The PR
-  numbered `fleet_pin_pr` passes as a whole. A changed pin line without a full 40-hex provenance is refused.
+  numbered `fleet_pin_pr` is exempt from that commit rule only. A changed pin line without a full 40-hex
+  provenance is refused, in that PR too.
   A fleet pin line is a platform image digest outside a comment: a `registry.chifor.me/strive/...@sha256:`
   reference, a `digest:` value in `ailab.yaml`, or a digest on a line with the provenance marker. Third-party
   digests (rclone, postgres, busybox, the hatchet chart) and pin lines the merge base already has do not count.
@@ -220,7 +221,7 @@ the owner's `approve-pin` and the owner merge of a platform PR both run through 
   the manifest (the linux/amd64 child of an index), then its config blob. Each answer must hash to the digest
   that names it. The config label `org.opencontainers.image.revision` must equal the line's provenance sha. A
   mismatch, a missing label, or a registry that does not answer refuses (fail closed). This applies to
-  allow-listed commits too. A values digest's image is its `image:` block's `registry` and `repository` when
+  allow-listed commits and to the `fleet_pin_pr` PR too. A values digest's image is its `image:` block's `registry` and `repository` when
   set, else `registry.chifor.me/strive/<top-level key>` (`keycloakSync` is `keycloak-realm-sync`), as in
   platform's `pin_bump.py`.
 - **A changed platform image reference must be a digest.** The gate refuses any of these:
@@ -246,8 +247,10 @@ comment on ailab#2191.
 2. **Allow an exception**, such as a W7-compatible fix built after the frozen point: add
    `{"sha": "<40-hex platform commit>", "reason": "...", "approved": "<date> <who>"}` to `allow`. The PR's review
    is the approval.
-3. **Designate the W8 fleet pin:** set `"fleet_pin_pr"` to the T29 platform PR number. Every other gate (both
-   bots at the head, every required context) still applies to it.
+3. **Designate the W8 fleet pin:** set `"fleet_pin_pr"` to the T29 platform PR number. It may then pin images
+   built after the frozen point. Each changed digest in it must still carry its provenance and match its image's
+   revision label, and each changed reference must be a digest. Every other gate (both bots at the head, every
+   required context) still applies to it.
 4. **Release** at T29's merge: set `"state": "released"` and keep the other fields as the record. Record the
    evidence on ailab#2191 and close it.
 
