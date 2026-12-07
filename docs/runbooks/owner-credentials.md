@@ -134,7 +134,8 @@ when platform `owner-ack.md` requires one.
      pages unreliably past 250 entries), and no context at the head failed or is pending. `force_merge`
      bypasses every branch-protection check, so this gate is the only check left;
    - the live protection of `main` (`GET /repos/cchifor/<repo>/branches/main`, readable without admin)
-     requires no context the file lacks. A repo without a contexts file is refused.
+     requires no context the file lacks. A repo without a contexts file is refused;
+   - for `platform` only, the W8 fleet-pin hold (§ "The W8 fleet-pin hold" below).
 
    While contexts are pending or missing, it waits (default 120 polls of 30 s) and re-runs the whole gate on
    every poll, still with no credential. A failed read is retried on the next poll; three failures in a row
@@ -194,6 +195,51 @@ Rules:
 - A contexts file lists the required status contexts of `main`, one glob per line (`#` comments). Update it in
   an ailab PR when the protection changes; the drift check refuses until you do. `ailab` requires none today
   (`enable_status_check=false`), so its file holds only comments.
+
+### The W8 fleet-pin hold (ailab#2191)
+
+Platform program-cutover PCO-07 / W8-A3 (approved by the owner on 2026-12-07) requires an automatic fleet-pin
+hold. It is active from before T15 merges through T29, the single W8 fleet pin. The script enforces it, because
+the owner's `approve-pin` and the owner merge of a platform PR both run through it.
+
+- **State:** `scripts/owner-ops/w8-fleet-pin-hold.json`, read from ailab `main` through the API and never from
+  your checkout, so a stale checkout cannot miss an activation. It is read on every `platform` run, with or
+  without `--approve-pin`, dry runs included: before the first gate pass and again right before each mint, so
+  an activation that lands during a wait still stops the run. `armed` and `released` log one line
+  (`fleet-pin hold: ailab#2191 is armed: no hold on fleet pins`) and change nothing.
+- **While `active`:** every fleet pin line the PR changes or adds must carry its provenance,
+  `# platform main @ sha-<40 hex>`. That covers `deploy/helm/values/providers/ailab.yaml` and every file under
+  `deploy/components/`, diffed from the PR's merge base to its head. The commit must be `frozen_main` or an
+  ancestor of it (`commits?sha=<sha>&not=<frozen_main>` answers an empty list), or be listed in `allow`. The PR
+  numbered `fleet_pin_pr` passes as a whole. A changed pin line without a full 40-hex provenance is refused.
+  A fleet pin line is a platform image digest outside a comment: a `registry.chifor.me/strive/...@sha256:`
+  reference, a `digest:` value in `ailab.yaml`, or a digest on a line with the provenance marker. Third-party
+  digests (rclone, postgres, busybox, the hatchet chart) and pin lines the merge base already has do not count.
+  A refusal exits 3 with nothing minted, and names each held pin as `file:line`, its sha and the rule. The
+  rule's own tests are in `scripts/tests/test_fleet_pin_hold.py`.
+
+Each change below is an ailab PR to the JSON file, reviewed and merged like any other. Record each one as a
+comment on ailab#2191.
+
+1. **Activate** when dev-worker-3 reports T15 (platform#3434) approved and green, before T15 merges. If an
+   earlier W8 deletion PR would merge first, activate before that merge instead. Set `"state": "active"` and
+   `"frozen_main"` to the head of platform `main` at that moment
+   (`bash scripts/gitea-api.sh GET /repos/cchifor/platform/branches/main`, its `commit.id`). T15 merges only
+   after the activation is on ailab `main`. Then dry-run an open pin PR to see the verdict.
+2. **Allow an exception**, such as a W7-compatible fix built after the frozen point: add
+   `{"sha": "<40-hex platform commit>", "reason": "...", "approved": "<date> <who>"}` to `allow`. The PR's review
+   is the approval.
+3. **Designate the W8 fleet pin:** set `"fleet_pin_pr"` to the T29 platform PR number. Every other gate (both
+   bots at the head, every required context) still applies to it.
+4. **Release** at T29's merge: set `"state": "released"` and keep the other fields as the record. Record the
+   evidence on ailab#2191 and close it.
+
+What the hold does not cover: it binds only what runs through this script. Platform's `owner_ack.py` accepts
+`approve-pin` from any `OWNER_ACK_USERS` login, `dev-worker-bot` included (platform `owner-ack.md`). The pin files
+are not Gitea protected files, so a pin PR whose owner-ack is green can merge on the reviewers' approval without
+this script. `owner_ack.py` also protects only `providers/*.yaml`, `components/workers/*.yaml` and
+`components/keycloak-realm-seed/*.yaml`, one level deep. Pins under `deploy/components/workers/task-artifact-keyring/`
+or `deploy/components/e2e/` need no acknowledgement at all.
 
 ### Incident 2026-10-07: platform #2149 merged by a "read-only" check
 

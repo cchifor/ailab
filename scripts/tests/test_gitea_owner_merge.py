@@ -42,6 +42,18 @@ REQUIRED_PLATFORM = [
 ACK = "CI / owner-ack (pull_request)"
 GATE = "CI / ci-gate (pull_request)"
 RUN_URL = "/cchifor/platform/actions/runs/71276/jobs/471671"
+# the W8 fleet-pin hold (scripts/fleet_pin_hold.py): states, and a PR that moves one worker pin
+ARMED = {"record": "ailab#2191", "state": "armed", "frozen_main": None, "fleet_pin_pr": None, "allow": []}
+FROZEN = "f" * 40
+ACTIVE = dict(ARMED, state="active", frozen_main=FROZEN)
+MERGE_BASE = "7" * 40
+BEFORE = "b" * 40  # an ancestor of FROZEN
+AFTER = "a" * 40   # built after the frozen point
+WORKER = "deploy/components/workers/workflow-worker.yaml"
+
+
+def worker_pin(digit, sha):
+    return f"          image: registry.chifor.me/strive/workflow@sha256:{digit * 64} # platform main @ sha-{sha}"
 
 FAKE_GIT = textwrap.dedent(f"""\
     #!/usr/bin/env bash
@@ -148,6 +160,21 @@ RESPOND_PY = STATE_HELPERS + textwrap.dedent("""\
         reply(200, page(SC["reviews"]))
     if method == "GET" and path == f"{base}/branches/main":
         reply(200, SC["branch"])
+    # the W8 fleet-pin hold: its state on ailab main (one entry per read, the last repeats), the PR's file list,
+    # raw files at a commit ("<ref>:<path>"), and the commits API's sha=X&not=FROZEN ancestry answer
+    if method == "GET" and path == "/repos/cchifor/ailab/raw/scripts/owner-ops/w8-fleet-pin-hold.json":
+        i = ST.get("hold_reads", 0)
+        ST["hold_reads"] = i + 1
+        reply(200, SC["holds"][min(i, len(SC["holds"]) - 1)])
+    if method == "GET" and path == f"{base}/pulls/{n}/files":
+        reply(200, page(SC.get("pr_files", [])))
+    if method == "GET" and path.startswith(f"{base}/raw/"):
+        text = SC.get("raw", {}).get(q.get("ref", "") + ":" + path[len(base) + 5:])
+        if text is None:
+            reply(404, {"message": "not found"})
+        reply(200, text)
+    if method == "GET" and path == f"{base}/commits":
+        reply(200, [] if q.get("sha") in SC.get("ancestors", []) else [{"sha": q.get("sha")}])
     if method == "GET" and path.startswith(f"{base}/commits/") and path.endswith("/status"):
         if q.get("page", "1") == "1" and ST.get("status_fails", 0) < SC.get("status_fail_reads", 0):
             ST["status_fails"] = ST.get("status_fails", 0) + 1
@@ -288,6 +315,7 @@ class GiteaOwnerMergeTest(unittest.TestCase):
             "branch": {"name": "main", "protected": True, "enable_status_check": True,
                        "status_check_contexts": list(REQUIRED_PLATFORM)},
             "merge_responses": [[200, ""]],
+            "holds": [ARMED],
         }
         sc.update(kw)
         with open(os.path.join(self.dir, "scenario.json"), "w", encoding="utf-8") as f:
@@ -755,6 +783,81 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         self.scenario(statuses=[green(**{ACK: None})])
         r = self.run_script("platform", "7", HEAD, "--approve-pin")
         self.assert_refused_without_minting(r)
+
+    # -- the W8 fleet-pin hold (ailab#2191; scripts/fleet_pin_hold.py has the rule's own tests) ----------------
+    def hold_kw(self, to_sha, holds):
+        """Scenario parts for a platform PR that moves the workflow worker pin to an image built at TO_SHA."""
+        base = "spec:\n" + worker_pin("1", "0" * 40) + "\n"
+        return {
+            "holds": holds,
+            "pr": {"number": 7, "state": "open", "merged": False, "draft": False, "title": "deploy: pin",
+                   "head": {"sha": HEAD}, "base": {"ref": "main"}, "merge_base": MERGE_BASE, "changed_files": 1},
+            "pr_files": [{"filename": WORKER, "status": "changed",
+                          "raw_url": f"https://git.chifor.me/cchifor/platform/raw/commit/{HEAD}/{WORKER}"}],
+            "raw": {f"{MERGE_BASE}:{WORKER}": base,
+                    f"{HEAD}:{WORKER}": base.replace(worker_pin("1", "0" * 40), worker_pin("2", to_sha))},
+            "ancestors": [BEFORE],
+        }
+
+    def hold_reads(self):
+        return [e for e in self.events() if "w8-fleet-pin-hold.json" in e]
+
+    def test_hold_armed_logs_one_line_per_check_and_changes_nothing(self):
+        self.pin_scenario(**self.hold_kw(AFTER, [ARMED]))
+        r = self.run_script("platform", "7", HEAD, "--approve-pin", polls="6")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("fleet-pin hold: ailab#2191 is armed: no hold on fleet pins", r.stdout)
+        # read at the start, before the approve-pin and before the merge; nothing else is read for the hold
+        self.assertEqual(len(self.hold_reads()), 3)
+        self.assertFalse([e for e in self.events()
+                          if e.endswith(("/pulls/7/files", "/commits")) or "/platform/raw/" in e])
+        self.assertEqual(len(self.mints()), 2)
+        self.assertEqual(self.merge_bodies(), [{"Do": "merge", "head_commit_id": HEAD}])
+
+    def test_hold_active_refuses_a_pin_after_the_frozen_point_in_the_dry_run(self):
+        self.scenario(statuses=[green(**{ACK: "failure", GATE: "failure"})], **self.hold_kw(AFTER, [ACTIVE]))
+        r = self.run_script("platform", "7", HEAD, "--approve-pin", execute=False)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn(f"{WORKER}:2 sha-{AFTER} is not frozen_main or an ancestor of it", r.stderr)
+        self.assertIn("reviewed ailab PR", r.stderr)
+        self.assertNotIn("would mint", r.stdout)
+        self.assert_nothing_but_reads()
+
+    def test_hold_active_refuses_before_any_mint_in_every_mode(self):
+        for args, statuses in ((("--approve-pin",), [green(**{ACK: "failure", GATE: "failure"})]),
+                               ((), [green()])):  # owner-ack already green (acknowledged by someone else)
+            self.fresh()
+            self.scenario(statuses=statuses, **self.hold_kw(AFTER, [ACTIVE]))
+            r = self.run_script("platform", "7", HEAD, *args)
+            self.assert_refused_without_minting(r)
+            self.assertIn(f"sha-{AFTER}", r.stderr)
+
+    def test_hold_active_passes_a_pin_from_before_the_frozen_point(self):
+        self.pin_scenario(**self.hold_kw(BEFORE, [ACTIVE]))
+        r = self.run_script("platform", "7", HEAD, "--approve-pin", polls="6")
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("1 changed fleet pin line(s), none held (1 before the frozen point)", r.stdout)
+        self.assertEqual(len(self.mints()), 2)
+        self.assertEqual(self.merge_bodies(), [{"Do": "merge", "head_commit_id": HEAD}])
+        self.assert_no_secret_in_argv_or_output(r)
+
+    def test_hold_activated_during_the_wait_stops_before_the_merge(self):
+        # armed at the start and before the approve-pin, active by the time the merge is due
+        self.pin_scenario(**self.hold_kw(AFTER, [ARMED, ARMED, ACTIVE]))
+        r = self.run_script("platform", "7", HEAD, "--approve-pin", polls="6")
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("fleet-pin hold (again, before the merge)", r.stderr)
+        self.assertEqual(len(self.mints()), 1, "the pin token only; no merge token")
+        self.assertEqual(len(self.deletes()), 1)
+        self.assertEqual(self.merge_bodies(), [])
+
+    def test_hold_is_not_read_for_other_repositories(self):
+        self.scenario(repo="ailab", branch={"name": "main", "enable_status_check": False},
+                      holds=[ACTIVE])
+        r = self.run_script("ailab", "7", HEAD, execute=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.hold_reads(), [])
+        self.assertNotIn("fleet-pin hold", r.stdout + r.stderr)
 
 
 if __name__ == "__main__":
