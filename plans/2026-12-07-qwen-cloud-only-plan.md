@@ -2,258 +2,342 @@
 
 ## Context
 
-**The RCA (2026-12-07, this session).** Over 2026-11-30 17:03Z to 2026-12-07, the router journal holds 1,986 qwen
-requests. The failures the owner saw ("starts a task, outputs nothing for a long time, ends in an error or a
-timeout") came from one session on 12-05 09:19-12:01Z. In it, a kartra-ai Claude session drove two opencode
-"qwen subagents" on `qwen3.8-27b-ailab`, the on-prem Strix Halo backend (`.45`, llama.cpp Vulkan). There were four
-attempts over about 2.5 h, and none wrote a file. Haiku did the same work in 5 minutes. The causes chained:
+**The RCA (2026-12-07).** Over 2026-11-30 17:03Z to 2026-12-07, the router journal holds 1,986 qwen requests. The
+failures the owner saw ("starts a task, outputs nothing for a long time, ends in an error or a timeout") came from one
+session on 12-05 09:19-12:01Z. In it, a kartra-ai Claude session drove two opencode "qwen subagents" on
+`qwen3.8-27b-ailab`, the on-prem Strix Halo backend (`.45`, llama.cpp Vulkan). There were four attempts over about
+2.5 h, and none wrote a file. Haiku then did the same work in 5 minutes. The causes chained:
 
-1. **Wrong backend.**
-   - The router's `/v1/models` lists `qwen3.8-27b-ailab` but hides the cloud alias `qwen3.8-27b`, so the session
-     picked `-ailab`.
-   - Measured during the session: prefill 107 tok/s and decode 8.2 tok/s per stream. The cloud route was healthy
-     at the same time: 42 of 42 requests completed, p50 4.9 s.
-2. **Silence.**
-   - The `.45` account has none of the November hardening: no `forwardReasoning`, `replayReasoning`, guard or
-     `queue`, and concurrency 4 against 2 slots.
-   - Qwen thinks thousands of tokens per turn, so the client received zero bytes for up to 820 s.
-3. **The output cap was below the thinking budget.** opencode's output limit of 8192 is below
-   `--reasoning-budget 16384`. Three turns thought for 18-19 min and were cut with no text and no tool call.
+1. **Wrong backend.** `/v1/models` lists `-ailab` and hides the cloud alias `qwen3.8-27b`.
+   - `.45` measured 107 tok/s prefill and 8.2 tok/s decode per stream.
+   - The cloud route at the same time: 42 of 42 requests completed, p50 4.9 s.
+2. **Silence.** The `.45` account had no `forwardReasoning`, so the client got zero bytes for up to 820 s while qwen
+   thought.
+3. **The output cap was below the thinking budget.** opencode `limit.output 8192` against `--reasoning-budget 16384`.
+   Three turns thought for 18-19 min and returned nothing.
 4. **Context.**
-   - The slot is 65,536 tokens. opencode was first configured at 131072, which gave `exceed_context_size_error`
-     and a cut at 65,535 tokens.
-   - It was then set to 32000. opencode's fixed prompt is about 16.7k tokens, so one think pushed it past its
-     compaction threshold. It compacted after almost every turn: 10 times, at 5-15 min each.
+   - The slot is 65,536 tokens. opencode was configured first at 131072, which gave `exceed_context_size_error`.
+   - It was then set to 32000. opencode's fixed prompt is about 16.7k tokens, so it compacted 10 times, at 5-15 min
+     each.
    - 56 % of model time produced nothing usable.
 
 **Owner decisions, 2026-12-07:**
 - "Decommission the ailab qwen, we will keep only the cloud ones." That is Part A.
-- "Validate that the other issues are real and provide an improvement plan, cross validate the plan with fable
-  and codex." That is the validation table and Part B.
+- "Validate that the other issues are real and provide an improvement plan, cross validate the plan with fable and
+  codex." That is the validation table, Part B and the review record.
 
 ## Validation of the remaining issues
 
-Evidence was gathered read-only on 2026-12-07 from these sources:
-- the router journal (`/admin/v1/trajectories`);
-- Loki;
-- Prometheus;
-- cloud1's llama-swap upstream log buffer (06:02-08:09Z);
-- cloud2's journal;
+**Evidence (all read-only, 2026-12-07):**
+- the router journal (`/admin/v1/trajectories`), Loki and Prometheus;
+- cloud1's llama-swap upstream log buffer (06:02-08:09Z) and cloud2's journal;
 - the llama-swap journals on `.45` and `.46` since 11-01;
-- the llm-router source at `f422bf4`.
+- the llm-router source at `f422bf4`;
+- `cchifor/platform` `origin/main` (`bb18e30c`) and the Gitea Actions logs of `eval-nightly` → `qwen eval (homelab
+  catalog)` for 12-02, 12-03, 12-04, 12-06 and 12-07.
 
 | # | Claim | Evidence | Verdict |
 |---|---|---|---|
-| V1 | `/v1/models` hides the cloud qwen | `llm-router` `packages/modules/routing/index.ts:96-103`. `directModels` lists account models "minus names a configured route overrides". `qwen3.8-27b` is a policy alias, so it is excluded. It appears only at `/v1/routes`. A live `/v1/models` call gives `qwen3.8-27b-ailab`, `qwen-image-*` and no cloud qwen. | **REAL, by design.** After Part A, `/v1/models` lists **no** qwen text model at all. |
-| V2 | Eval calls cancelled (21-250 s) | The journal shows 2-5 per daily run. The `cchifor/platform` `eval-nightly` job `qwen eval (homelab catalog)` logs for 12-02, 12-03, 12-04, 12-06 and 12-07 show the cancels sit inside its `autonomy/` step. That step ends at **304-305 s every day**: deepagent's CI default run budget `DEEPAGENT_RUN_TIMEOUT_SECONDS` = 300 (`services/deepagent/src/web/config.py:235`), with 5 cases in parallel (`tests/eval/autonomy/test_autonomy.py:89`). The cancels end within seconds of the step's end (12-07: three at 07:03:40, step end 07:03:41). The per-call limit is 60 s (`config.py:237`). The ailab helm values already set 180 s/900 s for qwen (`deploy/helm/values/providers/ailab.yaml:2579-2580`), but **CI never got them**. Prefill-bound waits make the deadlines bite: cloud2 on 12-02 had 1 running, KV 17→31 %, 0 tokens. | **REAL. The client-side deadline is CI's default, not a router or engine fault.** The exact 124.9-125.0 s value is not tied to a setting (inferred to come from the same step's deadlines). |
-| V3 | Eval `400 BadRequestError`, about 1 a day | Journal. cloud1 llama-swap logged `status=400` at 07:01:30. Every 400 falls inside the autonomy step (12-04 06:16:45, 12-06 06:17:59, 12-07 07:01:29). vLLM logs nothing: the request is refused before scheduling. The router keeps only `upstreamCode` by invariant (`adapters/providers/errors.ts:21-22, 68-77`). **Candidates, from reading the platform code, unverified:** (1) after compaction the history keeps no user message (`processor.py` ~395-415), and Qwen's template rejects it; (2) a tool call's non-JSON arguments are echoed back. | **REAL, cause unknown.** The existing router `capture.level: content` with `expiresAt` can recover the bodies (B7b). |
-| V13 | The eval's LLM judge is broken | 12-02..12-07 job logs: **32 × `401 Incorrect API key`** per run from the judge `gpt-4.1-mini` (`OPENAI_API_KEY`). `test_autonomy_dataset` FAILS every day on judge errors whatever qwen does. | **REAL, new, not qwen.** The eval signal is unusable until fixed. |
-| V14 | Eval prompts grow to 186k | deepagent's compactor falls back to a 200,000-token window when `genai-prices` has no entry for `qwen3.8-27b`, at a 0.9 threshold (`pydantic_ai_summarization` `capability.py:255-290`), while `models.yaml` sets `context_window: 81920` (used only for the tool budget). The journal shows 136k/186k-token eval prompts. | **REAL (code plus journal).** It drives the long prefills behind V2. |
-| V4 | cloud1 "engine stall" | cloud1 vLLM log, 06:55:41-06:57:41, for the 12-07 06:55:37 request: 1 running, steady **92-96 tok/s generated**, MTP per-position acceptance `1.000, 0.000, 0.000, 0.000` (mean 2.00). The router got **no bytes** for 120 s and raised `TIMEOUT/IDLE`. Its idle timer resets on any upstream byte, reasoning included (`inference/index.ts:103-125,595`; `sse.ts:161`). | **REAL, but not a stall.** It was a **silent runaway generation**: tokens were generated but not streamed. The router's idle timer was the only protection, and it worked. The 12-03 case had the same shape (no vLLM log survives for it). |
-| V5 | Prefill throughput is capped | All three engines run `--max-num-batched-tokens 2048` with MTP k=4. On boot, vLLM warns that `max_num_scheduled_tokens is set to 2048 based on the speculative decoding settings. This may lead to suboptimal performance`. Effective prefill measured from TTFT is about 1,000 tok/s. | **REAL lever, unmeasured.** |
-| V6 | Only cloud2's vLLM is scraped | Prometheus: `vllm:*` has only `192.168.0.28:18020`. cloud1 and cloud3 run vLLM behind llama-swap. | **REAL.** It is why V4 needed a live log buffer. |
-| V7 | Dev-worker conversation hit the context window | Journal 12-02 18:04Z: 248,725 input, `finish: length`, 0 text. The previous turn had 228,661 input and +18k output, with no compaction between. `ansible/roles/dev_worker/defaults/main.yml:201`: `{ name: qwen-27b, model: qwen-27b, context_window: 262144 }` with **no `auto_compact_token_limit`**. | **REAL**, 1 in 7 days. |
-| V8 | Dev-worker requests refused at night | 4 `CAPACITY_UNAVAILABLE` (04:34Z, 21:42Z ×2, 23:05Z). The cloud hosts are off about 20:00-06:00Z. | **REAL, by design.** |
-| V9 | Long thinking turns on dev-workers | 10k-44k reasoning tokens per turn, 100-450 s. All completed; forwarding is on, so no client timeouts. | **REAL, benign.** No action. |
-| V10 | The `!` degeneration | `llm_router_stream_inspector_marks_total` increase over 7 days = 0. | **Not recurring.** No action. |
-| V11 | `.45` account lacks the hardening, and is over-admitted | Router config. | **Moot after Part A.** |
-| V12 | Docs drift | The skill and role docs say qwen-27b is "cloud2 and cloud3". The live route has three backends (`.26`, `.27`, `.28`). | **REAL**, minor. |
+| V1 | `/v1/models` hides the cloud qwen | `llm-router` `modules/routing/index.ts:96-103`: it lists account models minus names that are configured route aliases, so `qwen3.8-27b` appears only at `/v1/routes`. A live `/v1/models` shows only `-ailab` and `qwen-image-*`. | **REAL, by design.** After Part A, no qwen text model is listed at all. |
+| V2 | Eval calls cancelled (21-250 s) | The cancels sit inside the `autonomy/` step of the nightly `qwen eval` job. That step ends at **304-305 s every day**: deepagent's CI default run budget of 300 s (`services/deepagent/src/web/config.py:235`), with 5 cases in parallel (`tests/eval/autonomy/test_autonomy.py:89`). The cancels end within seconds of the step's end (12-07: three at 07:03:40, step end 07:03:41). The per-call default is 60 s (`config.py:237`). The router sends `: keepalive` every 15 s (`docs/runbooks/llm-router.md:570-572`), so read timeouts do not fire; these are total deadlines. The ailab helm values already set 180 s/900 s for qwen (`deploy/helm/values/providers/ailab.yaml:2579-2580`), but CI does not. cloud2 on 12-02 showed a single prefill (KV 17→31 %, 0 tokens) when a cancel landed. | **REAL. A client-side CI deadline, not a router or engine fault.** The exact 124.9-125.0 s value is not tied to a setting. |
+| V3 | Eval `400 BadRequestError`, about 1 a day | Every 400 falls inside the autonomy step (12-04 06:16:45, 12-06 06:17:59, 12-07 07:01:29; cloud1 llama-swap `status=400` 07:01:30). vLLM logs nothing: the request is refused before scheduling. The router keeps only `upstreamCode` by invariant (`adapters/providers/errors.ts:21-22, 68-77`). **Candidates, unverified:** the compacted history keeps no user turn (`processor.py` ~395-415) and Qwen's template rejects it; non-JSON tool-call arguments are echoed back; prompt + max_tokens exceeds 262144. | **REAL, cause unknown.** |
+| V4 | cloud1 "engine stall" | cloud1 vLLM log 06:55:41-06:57:41, the 12-07 06:55:37 request: 1 running, a steady **92-96 tok/s generated**, MTP per-position acceptance `1.000, 0.000, 0.000, 0.000` (a repetition signature). The router got **no bytes** for 120 s and raised `TIMEOUT/IDLE`. Its idle timer resets on any upstream byte (`inference/index.ts:103-125,595`; `sse.ts:161`). The abort propagated: `Running: 0` at 06:57:41, 2 s after the router's abort. | **REAL, but not a stall: a silent runaway generation.** The 12-03 case had the same shape (no vLLM log survives for it). |
+| V5 | Prefill throughput is capped | All three engines: `--max-num-batched-tokens 2048`, MTP k=4, `max-num-seqs 8`. vLLM's boot warning: `max_num_scheduled_tokens is set to 2048 based on the speculative decoding settings. This may lead to suboptimal performance`. Effective prefill is about 1,000 tok/s. | **REAL lever, unmeasured.** It is not yet known whether the flag is the binding limit. |
+| V6 | Only cloud2's vLLM is scraped | Prometheus has `vllm:*` for `192.168.0.28:18020` only. | **REAL.** |
+| V7 | Dev-worker conversation hit the window | 12-02 18:04Z: 248,725 input, `finish: length`, 0 text. Codex compacts at 90 % by default, about 235.9k (`ansible/roles/dev_worker/defaults/main.yml:194-196`). The turn before was at 228,661, and one turn then added about 20k. | **REAL**, 1 in 7 days. The 90 % threshold leaves too little room for one turn's growth. |
+| V8 | Dev-worker refusals at night | 4 `CAPACITY_UNAVAILABLE` (04:34Z, 21:42Z ×2, 23:05Z). The cloud hosts are off about 20:00-06:00Z. | **REAL, by design.** |
+| V9 | Long thinking turns on dev-workers | 10k-44k reasoning tokens per turn, 100-450 s. All completed; forwarding is on. | **REAL, benign.** |
+| V10 | The `!` degeneration | `llm_router_stream_inspector_marks_total` = 0 over 7 days. But the guard only sees streamed text, and V4 streamed nothing while showing a repetition signature. | **Not visible, NOT ruled out**: V4 may be the same fault, hidden. |
+| V11 | `.45` lacks the hardening and is over-admitted | Router config. | **Moot after Part A.** |
+| V12 | Docs drift | qwen-27b is described as "cloud2 and cloud3" (`defaults/main.yml:184,194`, `tasks/codex.yml:374,399`, `files/local-model-agent-skill.md:16`). The route has three backends. | **REAL**, minor. |
+| V13 | The eval's LLM judge is broken | Every run 12-02..12-07: **32 × `401 Incorrect API key`** from the judge `gpt-4.1-mini` (`OPENAI_API_KEY`). `test_autonomy_dataset` fails every day whatever qwen does. | **REAL, new, not qwen.** The eval signal is unusable. |
+| V14 | Eval prompts grow to 186k | deepagent's compactor uses a 200,000-token fallback when `genai-prices` lacks `qwen3.8-27b`, at a 0.9 threshold (`pydantic_ai_summarization` `capability.py:255-290`). `models.yaml` `context_window: 81920` feeds only the tool budget. The journal shows 136k/186k prompts. | **REAL.** It drives the long prefills behind V2. |
+| V15 | Runaways that stream are unbounded | The qwen policy has `timeoutMs 300000`, `idleTimeoutMs 120000` and **no `maxDurationMs`**. Live config rev 2904; the account `maxOutputTokens` is a capability flag, not a cap. | **REAL gap.** |
 
 ## Part A — Retire the ailab qwen (owner decision)
 
 **What the decision accepts. These are stated, not re-asked.**
 - **No qwen at night.** The cloud hosts power off about 20:00-06:00Z. The main LiteLLM gateway's only fallback,
-  `qwen3.8-27b-vllm-cloud → qwen3.8-27b-ailab` (`litellm.yaml:1008-1009`), disappears. Evidence that nobody
-  depends on it: since 11-01, `.45` received 76 POSTs and `.46` received 2, **all** from the router's nodes (UA
-  `node`) or a LAN client. None came from LiteLLM, so the fallback has not fired in 5+ weeks. The router saw only
-  the 12-05 opencode session.
-- **`litellm-local` keeps only its diagnostic cloud route.** Its tenant role is already unused: the vkeys file is
-  operator-run, never applied, and `example` is a placeholder. Whether to retire `litellm-local` entirely is a
-  separate follow-up, out of scope here.
+  `qwen3.8-27b-vllm-cloud → qwen3.8-27b-ailab` (`litellm.yaml:1008-1009`), disappears.
+  - Since 11-01, `.45` got 76 POSTs and `.46` got 2. All came from the router's nodes (UA `node`) or from
+    `192.168.0.86`, which is **this workstation** (earlier sessions' tests). LiteLLM sent **none**: it only polls
+    `/v1/models`.
+  - Open WebUI and dsh users (the owner) get no qwen at night. ADR 0044 states it.
+- **`litellm-local` keeps only its diagnostic cloud route.** Whether to retire `litellm-local` is a separate decision.
 - **Gains:**
-  - ai-node2 and ai-node3 each free a lazy 22.5 GiB GTT load, a 160 GiB local-lvm volume and the LXC baseline;
-  - the amdgpu page-table wedge risk (512 MiB carve) goes away;
-  - `.45` and `.46` return to the IPAM, which has no free statics.
+  - ai-node2 and ai-node3 free a lazy 22.5 GiB GTT load each, a 160 GiB local-lvm volume each, and the LXC
+    baselines. Reallocating that capacity is out of scope.
+  - The amdgpu page-table wedge risk goes away.
+  - `.45` and `.46` return to the IPAM once the rollback window ends.
 
-**Order: consumers → router → monitoring → serving → docs.** Nothing may route to a dead backend at any step.
+**Order: consumers → router → services and monitoring → soak → teardown → docs.** No step may leave a consumer pointing
+at a dead backend. Every PR merges through the reviewer bots; tofu is applied by hand from the **main checkout**
+(state and any local tfvars live only there).
 
-- **A0, pre-flight (read-only):**
-  - Re-run the 7-day journal and llama-swap POST tally, to confirm zero new consumers.
-  - List router keys and policies whose routes or fallbacks name `qwen3.8-27b-ailab`, `lan-192.168.0.45-8082` or
-    `lan-192.168.0.46-8082`.
-  - Read OpenBao `af/dev-workers/common` field `litellm_diag_models` (its name only, never values).
-  - Check `df` on the router's `/data` before its backup (the floor is 1 GiB).
-  - **Done read-only on 2026-12-07, config revision 2904.** Only the two account objects reference the ailab qwen.
-    No policy, key, pointer or fallback names them. The `qwen3.8-27b-ailab` "policy" seen in the journal is the
-    router's synthetic `direct:` route (`routing/index.ts:83`), not a stored policy.
-- **A1, router live config.** One `PUT /admin/v1/config` with `If-Match`:
-  - It removes accounts `lan-192.168.0.45-8082` and `lan-192.168.0.46-8082`, plus any reference found in A0.
-  - Network discovery cannot bring them back: it scans only when asked (`intervalMinutes` default 0), and its
-    results are suggestions.
-  - Save both account objects to the runbook record first, for rollback.
-  - Verify the name now answers `404 MODEL_NOT_FOUND` and `/v1/models` lists no `-ailab`.
-  - Record the revision in `docs/runbooks/llm-router.md`.
-- **A2, PR 1 (Flux, `kubernetes/apps`):**
-  - `litellm.yaml`: remove both model_list entries and the fallback. Rewrite the `router_settings` comments to
-    "no fallback: cloud-only by owner decision 2026-12-07".
-  - `litellm-local.yaml`: remove both entries.
-  - `litellm-vkeys.yaml`: delete the `example` template org, and set `dev-workers-diag` to the cloud route only.
-    `check-vkey-models.py` must pass.
-  - `open-webui.yaml` `model_ids` and both `checksum/config` stamps: regenerate with `just af-gen-litellm`.
-    Hand edits fail CI.
-  - `dsh/settings.seed.yaml:155`: remove the row.
-  - `llm-router/router.yaml:277`: remove the two discovery `servers` entries. Also remove port 8082 from discovery
-    `ports` and from NetworkPolicy egress, since nothing else uses it.
-    - Editing `ROUTER_PLUGIN_CONFIG` rolls the router pod: a Recreate with a drain of up to about 50 s.
-    - It has no routing effect once A1 is done, so carry it in the same PR as B1's image pin, giving one router
-      restart, or merge it in a quiet window. It must not make PR 1 restart the router on its own.
-  - `ai/llm-service.yaml`: remove the `llm-qwen38` Services and Endpoints (the whole file), and its
-    `kustomization.yaml` line.
-  - Update the OpenBao `litellm_diag_models` value through `devworker-seeds.sops.yaml` if it names `-ailab`.
-- **A3, PR 2 (monitoring). It merges and reconciles before A4.**
-  - `ai/monitoring.yaml`: remove the `ai-llm-node` Service, Endpoints and ServiceMonitor, and
-    `ai-llm-llamacpp`.
-  - Remove `ai-llm-gpu-rules.yaml` and its test, `ai-llm-dashboard.yaml` and its generator
-    `gen-ai-dashboard.py`, and the monitoring kustomization lines.
-  - Regenerate the reporting dashboard without the AI row (`gen-reporting-dashboard.py`). Update its tests.
-  - Check `thin-pool-rules.yaml:17`, which joins on `ai-llm-node`. Keep the rule if other guests still feed it, and
-    fix the fixtures.
-  - Alertmanager: confirm no silence or route names `AILlmGpuPageTableExhausted`.
-- **A4, the serving teardown, `tofu` by hand (owner's module).**
-  - Before destroying, list `/models-local` on both CTs to prove nothing unique is there. The copies of record are
-    on the QNAP at `/models/`, which stays.
-  - Set `ai_llm_nodes = {}`, then `tofu plan`, which should show exactly two containers to destroy, then
-    `tofu apply`.
-  - Then `pvesm list local-lvm | grep -E 'vm-500[23]'`. An orphaned `mp1` volume (it was added out-of-band with
-    `pct set`, so tofu never tracked it) is removed with `pvesm free`, and recorded.
-  - Then retire the module: `tofu destroy` removes the ai-lxc `debian_tmpl`. registry-lxc uses a distinct file
-    name (`registry-…`), so it is safe. Delete `kubernetes/infra/ai-lxc/`, its `just` recipes,
-    `scripts/lxc-exec.py`, `scripts/fetch-models.sh` and `scripts/bench-llm.py`.
-  - Keep ai-node3's fstrim host_vars: the registry CT 5005 shares that sweep.
-  - **No ai-node is rebooted or drained**, per the standing rule.
-- **A5, PR 3 (docs and decision):**
-  - ADR `0044-retire-the-on-prem-llm-appliance.md`, which supersedes the serving parts of 0008 and records the
-    night-time trade-off.
-  - `CLAUDE.md` and `README.md` inventory rows: remove ".45/.46 5002-5003" and the `lxc-exec.py` warning.
-  - `docs/network-plan.md`: free `.45/.46`, as was done for `.44`.
-  - Runbooks: `ai-host-setup`, `ai-model-swap`, `node-maintenance` (tables, trim slots, post-reboot check), `dsh`,
-    `model-registration`, `openbao-dev-workers`, `relay-worker-capacity`.
-  - RAM-budget comments in runner and dev-worker `variables.tf`.
-  - Plans and benchmark records are history and stay.
-
-**Rollback:**
-- Before A4, revert the PRs and re-add the two router accounts from the saved JSON.
-- After A4, rebuild from git history (`ai-lxc` at this plan's base sha, `provision.sh INSTANCE=qwen38`, the GGUF on
-  the QNAP). That takes about 1 h per node.
+- **A0, pre-flight (read-only).**
+  - **Done 2026-12-07** (config revision 2904):
+    - Only the two router account objects reference the ailab qwen. The journal's `qwen3.8-27b-ailab` "policy" is
+      the synthetic `direct:` route.
+    - dsh's live `agent-default-model` is `llm-router-local/qwen3.8-27b` (cloud). `-ailab` appears only as one
+      provider row in dsh's `settings.yaml`.
+    - The `litellm-vkeys` Secret **exists**, so the `dev-workers-diag` key is live. The "never applied" note in
+      `litellm-vkeys.yaml:49-53` predates it. `docs/runbooks/openbao-dev-workers.md:150-155` says
+      `litellm_diag_models` names `-ailab`.
+  - **Repeat at execution:**
+    - the journal and llama-swap POST tallies;
+    - dsh's default;
+    - Open WebUI saved defaults and pinned models (admin settings);
+    - the router config revision;
+    - `df` on the router's `/data`.
+- **A1, PR 1: consumers. The serving Services are kept.**
+  - `litellm.yaml`: remove both `-ailab` model_list entries and the fallback. Rewrite the `router_settings` and
+    route comments to "no fallback; cloud-only by owner decision 2026-12-07 (ADR 0044)".
+  - `litellm-local.yaml`: remove both entries. Rewrite the "local-only" comments (`:37-60`, `:115-125`).
+  - `litellm-vkeys.yaml`: delete the `example` template org; `dev-workers-diag` → `["qwen3.8-27b-vllm-cloud"]`.
+    Rewrite the header (`:42-58`).
+  - `devworker-seeds.sops.yaml`: `litellm_diag_models` loses `-ailab` (`sops` editor, never a plaintext `sops set`).
+  - Docstrings: `check-vkey-models.py:22,67`, `gen-litellm-consumers.py:63,236`, `check-litellm-mirrored-routes.py:25`.
+  - `just af-gen-litellm` regenerates Open WebUI's `model_ids` and **litellm.yaml's** `checksum/config` only.
+    `litellm-local.yaml:201`'s checksum is set separately: take the expected value from
+    `scripts/check-inline-hashes.py`'s DRIFT output.
+  - Before merging, run `af-verify-litellm`, `check-inline-hashes`, `check-vkey-models` and
+    `check-litellm-mirrored-routes`.
+  - `dsh/settings.seed.yaml:155`: remove the row. The provider block reconciles at pod boot
+    (`dsh/reconcile-provider.js`), so confirm the dsh pod restarts on the seed change, or restart it through its
+    rollout.
+  - **After the merge:**
+    - Both LiteLLM deployments fully rolled, with every pod on the new checksum.
+    - Re-run the vkeys seed Job, then read back the diag key's models.
+    - Positive tests through **both gateways** and representative router keys (cloud qwen text, tool and stream) by
+      day.
+    - The `llm-router.md` route-change gate (`:3827`) for the `qwen3.8-27b` route.
+  - **Rollback:** revert PR 1, re-run the seed Job, and revert the SOPS field.
+- **A2, router live config.** One `PUT /admin/v1/config` with `If-Match`:
+  - It removes accounts `lan-192.168.0.45-8082` and `lan-192.168.0.46-8082`. Save both objects in the runbook record
+    first.
+  - Verify a request for `qwen3.8-27b-ailab` gets 404 and `/v1/models` lists no `-ailab`.
+  - Network discovery cannot bring them back: it scans only when asked (`intervalMinutes` 0), and its results are
+    suggestions.
+  - **Rollback:** re-add the two objects (`PUT` with `If-Match`).
+- **A3, PR 2: Services, monitoring and router egress.** It merges only after A1's rollout gate.
+  - `ai/llm-service.yaml`: remove the `llm-qwen38` / `llm-qwen38-node3` Services and Endpoints and the
+    `kustomization.yaml` line. This is the two-step precedent at `llm-service.yaml:24-32`.
+  - `ai/monitoring.yaml`: remove the `ai-llm-node` Service, Endpoints and ServiceMonitor, and `ai-llm-llamacpp`.
+  - Remove `ai-llm-gpu-rules.yaml` and its test, `ai-llm-dashboard.yaml`, `gen-ai-dashboard.py`, and the monitoring
+    kustomization lines.
+  - Regenerate the reporting dashboard without the AI row (`gen-reporting-dashboard.py:45,561,731-738`) and update
+    its test fixtures.
+  - **Keep** the thin-pool rule (`thin-pool-rules.yaml:100-110` joins on `device`); fix only fixtures that name the
+    retired job.
+  - Fixtures: `control-plane-storage-rules.test.yaml:32`, `pve-ec-fan-rules.test.yaml:101`,
+    `test_local_drives_dashboard_promql.py`.
+  - `llm-router/router.yaml`: the NetworkPolicy egress `port: 8082` (`:439`), which needs no pod restart.
+  - The discovery `servers` entries (`:282-283`), the `ports` list and the `:255` comment are in
+    `ROUTER_PLUGIN_CONFIG`. Changing them rolls the router (a drain of about 50 s), so carry them in the next router
+    image roll, or merge in a quiet window.
+  - Confirm no Alertmanager silence or route names `AILlmGpuPageTableExhausted`.
+- **A4, soak for at least 7 days.** The backends are stopped, not destroyed.
+  - In `kubernetes/infra/ai-lxc`, give each node entry `started = false` and `start_on_boot = false`.
+    `start_on_boot = true` (`main.tf:28`) and the `pve_nfs_guest_autostart` role would otherwise restart them.
+  - Apply from the main checkout. Verify `pct status` shows stopped and nothing restarts it.
+  - During the soak, watch for any client error naming `-ailab` or `.45/.46:8082`: the router journal, LiteLLM logs
+    in Loki, dsh and Open WebUI.
+  - **Rollback:** set `started = true` and apply.
+- **A5, teardown (after the soak, at a time the owner approves).**
+  - **Preserve first:**
+    - a copy of `terraform.tfstate`;
+    - `pct config 5002/5003`;
+    - each CT's `/etc/llama-swap-qwen38/config.yaml`;
+    - the systemd units and timers `provision.sh` installed;
+    - sha256 of the GGUF and mmproj under the QNAP `/models/qwen3.8-27b/`.
+    - Store them under `docs/runbooks/evidence/ai-lxc-retirement-2026-12/` (no secrets).
+  - **Rebuild note:** `provision.sh INSTANCE=qwen38` alone skips base packages and the service user on a fresh CT
+    (`provision.sh:187`). The record states the base-then-instance order. The rebuild time is unverified.
+  - From the main checkout, run one `tofu destroy` of the `ai-lxc` module after reading its plan. It should show the
+    2 CTs and the `debian_tmpl` (registry-lxc uses a distinct file name, so that is safe).
+  - **Verify:**
+    - `tofu state list` is empty;
+    - `pct list` on node2 and node3 has no 5002/5003;
+    - `pvesm list local-lvm` has no `vm-500[23]`.
+    - The bpg provider stops a running CT before destroying it; the CTs are already stopped by A4.
+  - **No ai-node is rebooted, drained or reconfigured.**
+    - Host-level leftovers stay as they are and are recorded: the iGPU kernel parameters and the models NFS path.
+    - The QNAP `/models/qwen3.8-27b/` stays through the rollback window (30 days). The owner then decides.
+- **A6, PR 3: remove the module, then docs and the decision.**
+  - Delete `kubernetes/infra/ai-lxc/` and `scripts/lxc-exec.py`, `scripts/fetch-models.sh`, `scripts/bench-llm.py`.
+    `bench/README.md` and `bench/results` are kept as history, with a note. The justfile has no ai-lxc recipes.
+  - `ansible/host_vars/ai-node2.yml`: `pve_lxc_fstrim_enabled: false` (no containers left).
+  - ai-node3 keeps it: registry CT 5005.
+  - ADR `0044-retire-the-on-prem-llm-appliance.md`: it supersedes the serving parts of 0008, and records the
+    night-time trade-off and the rollback window.
+  - `CLAUDE.md`: the inventory row and the `lxc-exec.py` warning. Update "Free static space" only when the IPs are
+    freed.
+  - `README.md` and `docs/network-plan.md`: `.45/.46` are marked "released 2026-12-xx, reserved until <rollback
+    end>". They are freed after the window.
+  - Runbooks:
+    - `ai-host-setup`, `ai-model-swap`, `node-maintenance`, `dsh`, `model-registration`;
+    - `openbao-dev-workers`, `relay-worker-capacity`, `relay-worker-kubevirt-feasibility`;
+    - `llm-router`, `registry-cache`, `openbao-estate-credentials`.
+  - Comments:
+    - `inventory/hosts.yml:79,110`;
+    - runner and dev-worker `variables.tf`;
+    - `gatus/configmap.yaml:193`;
+    - `monitoring/ci-runners-node.yaml:43-47`;
+    - registry-lxc's "matches ai-lxc".
+  - ADR 0015 and 0039 get notes.
+  - Plans, `docs/superpowers` and benchmark records are history and stay.
 
 ## Part B — Improvements for the validated issues
 
-Each item is a separate change with its own test. Router items follow the standing "architected first" rule: a
-module, a typed extension point, a config slice, default-off.
+Each item is its own change, with its own test and a rollback. Router code follows the standing "architected first"
+rule: a module, a typed extension point, a config slice, default-off, and journal markers. Changes in the
+`cchifor/platform` repo go through that repo's reviewers. cloudlab PRs are merged by the owner (cloudlab has no
+reviewer bots).
 
-**P0: stop the 12-05 failure class from recurring**
-- **B1. Make the cloud qwen discoverable (V1), in llm-router.**
-  - Add a per-policy flag, `catalog: { listInModels: true }`, default off. It lists that route alias in
-    `/v1/models` as `{id, object:"model", owned_by:"route"}`, built from the same catalog module that serves
-    `/v1/routes`. Set it on `qwen3.8-27b` (the `qwen-27b` pointer too).
-  - Test: a direct-model listing test plus a route-listing test (`tests/direct-models.test.ts`).
-  - Release through the usual router release, then roll it.
-  - Until it ships, B2's recipe names the model explicitly.
-- **B2. A tested recipe for qwen sub-agents (V1-V4 of the RCA).** It goes into a workstation Claude Code skill,
-  `qwen-subagent`, alongside the dev-workers' `local-model-agent`, and `docs/runbooks/llm-router.md` points to it.
-  - **Model:** `qwen3.8-27b`, never an on-prem name. Hours 06:00-19:30Z only; at night, refuse and use Haiku.
-  - **opencode template** (no key in it; the key comes from `{file:…}`):
-    - `limit.context 262144`;
-    - `limit.output 65536`. The largest observed turn was 43,965 output tokens (43,477 reasoning), and opencode
-      reserves the output limit before compacting.
-    - One agent per task. No more than 2 concurrent agents per backend.
-  - **Give-up rule:** no file written and no tool call within 10 min, or two compactions → stop and hand the task
-    to Haiku. Record the outcome.
-  - **Acceptance:** run the 12-05 `polling2` and `runbook2` briefs on the cloud route. Both must write their files
-    and pass their guards. Report wall time and compactions.
+**P0**
+- **B4. Platform evals (V2, V3, V13, V14). Platform repo, separate PRs.**
+  - **(c) The judge first (V13, owner credential).** Either rotate the `OPENAI_API_KEY` the judge uses, or move the
+    judge to a router route on the eval key. Until then no autonomy result means anything.
+  - **(b) The compactor.** Set deepagent's `context_manager_max_tokens` from the catalog's `context_window` for qwen.
+    81,920 × 0.9 ≈ 74k tokens, which is about 75-100 s of uncached prefill at the measured rate. Keep the eval-quality
+    baseline while changing it, because shorter histories can change answers.
+  - **(a) The deadlines, derived from measurement and not guessed.** After (b), measure per-call TTFT plus
+    generation, and per-case run time, for 3 nights. Set the `qwen-eval` job's `DEEPAGENT_LLM_TIMEOUT_SECONDS` above
+    the measured p99 per call, and `DEEPAGENT_RUN_TIMEOUT_SECONDS` above the per-case p99.
+    - The starting values are production ailab's 180 s/900 s, except the per-call value. It starts at 300 s, because
+      188 s TTFT was observed before the compactor fix.
+    - Check the job's `timeout-minutes: 30`.
+    - Confirm one case's deadline cannot cancel sibling cases' calls (`autonomy/_harness.py`).
+  - **(d) The 400s (V3)** are diagnosed through B7(b) step 1. The fix follows the message (keep a user turn after
+    compaction, or validate tool-call JSON before echoing).
+  - **Acceptance, per cause, over 3 consecutive nightly runs:**
+    - judge errors 0;
+    - router `cancelled` on the eval key 0;
+    - 400s 0, or explained with a fix scheduled;
+    - autonomy case quality not below the recorded baseline.
+- **B2. A tested qwen sub-agent recipe (the 12-05 failure class).**
+  - The source is versioned in this repo (`scripts/qwen-subagent/`: a skill, an opencode template, an installer, as
+    `scripts/dw-paste` does). It installs into the workstation's `~/.claude/skills`. No key is ever in it: the key
+    comes from `{file:…}`.
+  - **Model:** `qwen3.8-27b`. Check availability first: a 1-token request, or `CAPACITY_UNAVAILABLE` → use Haiku.
+    This replaces the clock hours.
+  - **Limits:**
+    - opencode 1.18.30 caps output at `OUTPUT_TOKEN_MAX = 32000` unless `OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX`
+      is set (read from the binary on 2026-12-07).
+    - The recipe sets that env var to 49152, `limit.output 49152` (the estate's reserve, above the 43,965 worst
+      turn), and `limit.context 245760` (262144 − 16384 margin). Compaction then fires near 196,608, and a request
+      stays under 262,144 unless one turn adds more than about 16k.
+    - **These numbers are hypotheses until wire-verified:** a local logging proxy records the `max_tokens` sent and
+      the compaction point, and a boundary test with a large tool result.
+  - **Deadlines:**
+    - a total task deadline (45 min);
+    - a no-progress deadline: no file created or edited for 15 min;
+    - on either, stop and hand the task to Haiku, and record the outcome.
+  - **Concurrency:** at most 2 qwen agents per orchestrating session (client-side). Router placement and its
+    per-account queue bound the rest.
+  - **Acceptance:**
+    - rerun the 12-05 `polling2` and `runbook2` briefs on the cloud route, 3 runs each;
+    - all six write their files and pass their guards;
+    - report wall time, compactions and the sent `max_tokens`.
+  - Alternative noted (Fable): delegate to a dev-worker's proven `local-agent` (`codex exec -p qwen-27b`) when the
+    target repository is reachable there.
 
-**P1: evals and the engines**
+**P1**
+- **B6. Runaway generations (V4, V10, V15).**
+  - **(1) Bound the streaming case.** First read the 7-day duration distribution: the dev-worker maximum is 448 s.
+    Then set `maxDurationMs: 900000` on the `qwen3.8-27b` policy, a config-only, recorded, reversible change.
+  - **(2) Frequency:**
+    - count `TIMEOUT/IDLE` on the three qwen accounts per day from the journal;
+    - for each, read the serving host's vLLM log for the `1.000, 0.000, 0.000, 0.000` signature (cloud1's buffer
+      until B7(a) exists);
+    - also count retries and attempts per request.
+  - **(3) Root cause.**
+    - Replay a captured runaway request non-streamed, by day, in the isolated reproduction of B7(b), to see what it
+      generates.
+    - Hypotheses: a buffered tool argument (`qwen3_coder` parser with `--tool-strict-level parameter`), or tokens
+      that decode to empty text, i.e. the `!` fault hidden.
+    - V10 stays open until this is answered.
+  - **(4) Constraint, recorded in cloudlab's qwen entry:** upstream SSE keep-alives
+    (`--sse-keep-alive-interval`) stay **off**. They would hide runaways from the router's byte-idle detector.
+    - Optional router hardening (P2, architected): count only data events for the idle timer, as Codex's client
+      does. That removes the constraint.
+- **B7(b). Make 400 causes recoverable (V3), without breaking the privacy invariant.**
+  1. **Isolated reproduction first, no router capture.**
+     - Run the platform eval stack in Docker, with deepagent's LLM base URL pointed at a local logging proxy in front
+       of the router. It records request bodies, and the full upstream error body for non-2xx responses only.
+     - Only synthetic eval data is captured. The capture is deleted after diagnosis.
+     - Replay the failing bodies straight to a cloud vLLM by day to read the message.
+  2. **Durable telemetry, P2 router module.** A closed enum `upstreamReason`, parsed from known message shapes:
+     - `context_length_exceeded{requested,limit}`;
+     - `chat_template_rejected`;
+     - `invalid_tool_arguments`;
+     - `unsupported_parameter{name}`;
+     - `other`.
+     - Unknown text is discarded. The message is never journaled.
+     - Tests: prompt echoes, tool arguments, secrets and malformed bodies never reach the journal.
 - **B3. Dev-worker Codex compaction (V7, V12).**
-  - Add `auto_compact_token_limit: 196608` (262144 − 64k) to the `qwen-27b` profile in
-    `ansible/roles/dev_worker/defaults/main.yml`.
-  - Fix the "cloud2 and cloud3" docs to the three backends.
+  - Add `auto_compact_token_limit: 196608` to the `qwen-27b` profile, rendered by `tasks/codex.yml:327-328`.
+    Rewrite the 90 % rationale comment and the `docs/runbooks/dev-workers.md:474-476` paragraph.
+  - Fix the "cloud2 and cloud3" text (V12).
+  - **Test:**
+    - first a temporary low limit on one worker, which proves the installed CLI honours it on this route;
+    - then the real value, with a large tool result crossing the threshold.
+    - Require an actual compaction event, retained task information and useful output afterwards.
   - Roll out with `-t codex`.
-  - Test: one long `local-agent` session on one worker shows a compaction before 200k (journal `inputTokens` drops).
-- **B4. Platform evals (V2, V3, V13, V14).** These are changes in the `cchifor/platform` repo, each its own PR through
-  that repo's reviewers. This plan only records them.
-  - **(a)** The `qwen-eval` job in `eval-nightly.yml` gets `DEEPAGENT_LLM_TIMEOUT_SECONDS=180` and
-    `DEEPAGENT_RUN_TIMEOUT_SECONDS=900`, the values production ailab already runs. Check that the job's
-    `timeout-minutes: 30` still holds.
-  - **(b)** The deepagent compactor gets the real budget for qwen (`context_manager_max_tokens` from the catalog's
-    `context_window`), so history compacts well before 180k tokens and prefill stays under about 60 s.
-  - **(c) The judge (V13, owner credential).** Either rotate the `OPENAI_API_KEY` secret the judge uses, or move the
-    judge to a router route on the eval key. Without one of them, `test_autonomy_dataset` cannot pass.
-  - **(d) The 400s (V3)** are diagnosed through B7(b) step 1. The fix depends on the message: if it is a template
-    refusal, keep a user turn after compaction; if it is tool JSON, repair or validate tool-call arguments before
-    echoing them.
-  - **Acceptance:** 3 consecutive nightly runs with 0 router `cancelled` on the eval key, judge errors at 0, and
-    400s at 0, or explained.
-- **B5. Prefill throughput (V5).**
-  - A short test on **cloud1** first, by day, with the owner's OK, because it is an engine-flag change. Compare
-    `--max-num-batched-tokens` 2048 (current) against 4096 and 8192.
-  - **Measure:** TTFT for uncached 30k/100k/180k prompts; decode tok/s at N=1/4; the KV pool size on boot; and
-    `#121`-style output sanity (the `!` check).
-  - **Gate:** the KV pool stays ≥ 1.5× 262144, decode is at most 3 % worse, and TTFT at 100k improves ≥ 25 %.
-  - If it passes, a cloudlab PR (owner merges) rolls the flag to the shared `qwen3.8-27b.yaml`, cloud3's inline
-    entry and cloud2's unit.
-- **B6. Silent runaway generations (V4).**
-  - **Measure frequency:** count `attempt.failed` with `code TIMEOUT`, `cause IDLE` on the three qwen accounts over
-    the journal's retention, and correlate them with vLLM MTP stretches of `1.000, 0.000, 0.000, 0.000` once B7(a)
-    makes those visible.
-  - **Bound the cost:** each runaway holds a slot until the 120 s idle timer fires. That is acceptable. Do **not**
-    enable vLLM `--sse-keep-alive-interval`, because it would hide runaways from the idle timer. Record this as an
-    explicit constraint in the cloudlab entry.
-  - **Root cause, opportunistic:** two hypotheses.
-    - (a) The `qwen3_coder` tool parser with `--tool-strict-level parameter` holds back a runaway argument.
-    - (b) The tokens decode to empty text.
-    - Test (a) offline on cloud1 with a prompt that elicits a very long tool argument, and watch whether deltas
-      stop.
+- **B5. Prefill throughput (V5). Owner's OK required:** it restarts an engine that is a production route member.
+  1. **Isolate cloud1.** Disable its deployment in the `qwen3.8-27b` policy (recorded `PUT`). Wait until llama-swap
+     `/running` and vLLM `Running: 0` show no traffic.
+  2. **Step 0, one 15-min test at `--max-num-batched-tokens 4096`.** Confirm in the boot log that the effective
+     scheduled-token budget actually changed. If it did not, the flag is not the lever: stop.
+  3. **Measure** at the admitted concurrency (4), on a mixed workload (one 100k uncached prefill while 3 streams
+     decode):
+     - peak GPU memory, OOM and preemptions;
+     - inter-token latency p95 of the running streams;
+     - TTFT at 30k/100k/180k;
+     - MTP acceptance;
+     - output correctness (#121 `!` check).
+  4. **Gate:** no OOM, no new preemptions, decode ITL p95 at most 5 % worse, TTFT at 100k at least 25 % better.
+     **Rollback criteria:** any of these fail → revert the flag and re-enable cloud1.
+  5. If it passes, 8192 gets the same test. Then one host at a time through a cloudlab PR, each host qualified
+     before it rejoins the route.
 
-**P2: observability**
-- **B7(a). Scrape cloud1 and cloud3 vLLM metrics.**
-  - Use llama-swap's upstream passthrough. Verified on cloud1 on 2026-12-07:
-    `GET :8080/upstream/qwen3.8-27b/metrics` → 200, 442 `vllm:` series.
-  - **Constraint:** a request to `/upstream/<model>/…` can load that model. So cloud1, which swaps to Qwen-Image,
-    must not be scraped that way while another model is resident. Gate the scrape on llama-swap `/running`, for
-    example through a textfile collector in the LXC that copies the metrics only when qwen is running. Or prove
-    that v250's passthrough does not trigger a load.
-  - Add them to job `cloud-vllm` with the same night-time handling as cloud2's alerts.
-  - Test: `vllm:num_requests_running` for all three instances, no alert at 20:00Z power-off, and no swap triggered on
-    cloud1 while Qwen-Image is loaded.
-- **B7(b). Make 400 causes recoverable (V3).** Smallest first:
-  1. **No code. Use the router's existing diagnostic capture.** `RouterConfig.capture` = `{level: 'content',
-     expiresAt, maxBytes}` stores the redacted request (`modules/trajectory/index.ts:28-34`). Live it is
-     `baseline / 16384 / 7 d`.
-     - Set `level: content` with `expiresAt` = a dispatched `qwen-eval` run's end plus 30 min, and `maxBytes` large
-       enough for the eval prompts (a few MB; check `/data` free space first).
-     - Then replay each failing request straight to its vLLM (`/v1/chat/completions`) to read the 400 message.
-     - Then set `baseline` again and purge the captured rows.
-     - **Privacy:** the capture is router-wide for that window, so other principals' prompts are stored too. The
-       window is short and the owner is told first. If that is unacceptable, use option 2.
-  2. **Router code, only if 400s persist after B4.** Journal `upstreamDetail`: the upstream `error.message`, with
-     control characters stripped, redacted, and cut to 200 characters. It goes in `attempt.failed` only, is opt-in
-     per account, and is default-off.
-     - This bends the documented invariant "upstream bodies may echo prompts".
-     - Test: a synthetic oversized request journals the context-length message, and no prompt text.
+**P2**
+- **B7(a). vLLM metrics for cloud1 and cloud3 (V6).**
+  - **cloud3 preloads qwen** (`litellm.yaml:350`): scrape it through llama-swap's passthrough. Verified on cloud1:
+    `GET /upstream/qwen3.8-27b/metrics` → 200 with 442 `vllm:` series.
+  - **cloud1 swaps models,** so the passthrough could load qwen. Use the repo's proven pattern instead: discover the
+    child port and copy its metrics into a textfile, deleting stale files when the child is absent
+    (`kubernetes/infra/ai-lxc/provision.sh:454` before its removal; port it to cloudlab first).
+  - The existing `cloud-llama-swap` job and the `cloud-.+` night mute (`target-down-rules.yaml:10-17`) handle the
+    nightly power-off.
+  - **Test:**
+    - `vllm:num_requests_running` for all three instances;
+    - no swap triggered on cloud1 during an image request;
+    - stale-file cleanup works;
+    - no alert at 20:00Z.
+- **B1. Router `/v1/models` lists the routes a key may call (V1).** This is a router feature, not a decommission
+  dependency. The recipe names the model explicitly meanwhile.
+  - **Design first:**
+    - filter by the caller's allowed routes and pointers;
+    - name collisions with direct models;
+    - routes selected by header;
+    - precedence of native catalogs (Codex);
+    - an opt-in flag per policy, default off.
+  - **Tests:** listing **and** invoking with restricted keys; clients that decode `/v1/models` (Codex
+    `tasks/codex.yml:207`, dsh, Open WebUI) still parse it.
 
-**P3**
-- **B8. Night refusals (V8).** The router's `CAPACITY_UNAVAILABLE` for local accounts that are offline on schedule
-  gets a hint naming the next online time. Low priority; docs first.
+**Docs only**
+- **B8. Night refusals (V8):** document in the qwen recipe and the dev-worker skill. No router change.
 
 **Not doing:**
 - V9 (benign);
-- V10 (no recurrences; the guard stays at `enforce`);
 - V11 (moot);
-- retiring `litellm-local`, which is a separate decision.
+- retiring `litellm-local` (a separate decision);
+- reallocating the freed ai-node capacity (a separate decision).
 
 ## Critical files
 
-- **Router live config** (runtime; recorded in `docs/runbooks/llm-router.md`).
+- **Router live config** (recorded in `docs/runbooks/llm-router.md`).
 - **`kubernetes/apps/apps/ai/`:**
   - `litellm.yaml`
   - `litellm-local.yaml`
@@ -264,44 +348,93 @@ module, a typed extension point, a config slice, default-off.
   - `monitoring.yaml`
 - **Other `kubernetes/apps/apps/`:** `dsh/settings.seed.yaml` and `llm-router/router.yaml`.
 - **`kubernetes/apps/infrastructure/monitoring/`:**
-  - `ai-llm-gpu-rules*.yaml`
+  - `ai-llm-gpu-rules*`
   - `ai-llm-dashboard.yaml`
   - `kustomization.yaml`
-  - `thin-pool-rules*.yaml`
+  - the test fixtures
+- **Secrets:** `devworker-seeds.sops.yaml`.
 - **Scripts:**
-  - `scripts/gen-ai-dashboard.py`
-  - `scripts/gen-reporting-dashboard.py` and its tests
-  - `scripts/lxc-exec.py`
-  - `scripts/fetch-models.sh`
-  - `scripts/bench-llm.py`
+  - `gen-ai-dashboard.py`
+  - `gen-reporting-dashboard.py`
+  - `check-vkey-models.py`
+  - `gen-litellm-consumers.py`
+  - `check-litellm-mirrored-routes.py`
+  - `lxc-exec.py`
+  - `fetch-models.sh`
+  - `bench-llm.py`
 - **Infra and Ansible:**
-  - `kubernetes/infra/ai-lxc/` (the whole module)
-  - `ansible/roles/dev_worker/defaults/main.yml` and its docs
+  - `kubernetes/infra/ai-lxc/` (A4 edit, A5 destroy, A6 delete)
+  - `ansible/host_vars/ai-node2.yml`
+  - `ansible/roles/dev_worker/` (B3)
 - **Docs:**
   - `CLAUDE.md`
   - `README.md`
   - `docs/network-plan.md`
   - `docs/decisions/0044-*`
-  - the runbooks listed in A5
+  - the runbooks in A6
 - **Other repos:**
-  - `llm-router`: the routing module and its tests (B1, B7b)
-  - `cloudlab`: the engine flags (B5) and scrape targets (B7a)
-  - `platform`: the eval clients (B4)
-  - the workstation `~/.claude/skills/qwen-subagent` (B2)
+  - `cchifor/platform` (B4, B7b reproduction)
+  - `cloudlab` (B5, B6 constraint, B7a)
+  - `llm-router` (B1, B7b enum, B6 optional)
+- **New:** `scripts/qwen-subagent/` (B2).
 
 ## Verification
 
-- **A:**
-  - `/v1/models` and `/v1/routes` show no `-ailab`, and a request for it returns 404.
-  - LiteLLM `/v1/models` on both gateways lists no `-ailab`. Open WebUI's model list drops it. `check-vkey-models`
-    and `check-inline-hashes` pass in CI.
-  - No `ai-llm-node` TargetDown and no stale panels.
-  - `tofu plan` in `ai-lxc` is clean before the module is deleted. `pct list` on node2 and node3 shows no 5002 or
-    5003, and `pvesm list` shows no orphan volume.
+- **A1:**
+  - Both gateways rolled, with no old-checksum pod.
+  - The diag key reads back cloud-only.
+  - Positive cloud tests pass through both gateways and representative router keys.
+  - The route-change gate passes.
+- **A2:** `-ailab` returns 404, and `/v1/models` and `/v1/routes` do not list it.
+- **A3:** no `ai-llm-node` TargetDown, no stale panels, and the CI fixture tests pass.
+- **A4:** 7 days stopped with no client error naming `-ailab` or `.45/.46`.
+- **A5:**
+  - `tofu state list` is empty.
+  - No 5002/5003 and no `vm-500[23]` volumes.
+  - The evidence directory is complete.
   - ai-node2 and ai-node3 `MemAvailable` before and after is recorded.
-  - Router journal for 24 h after: zero requests naming `-ailab`.
-- **B:** each item's test is listed with it. Plus a 7-day re-run of this RCA's journal analysis after B1-B4 land:
-  - the eval failure rate drops from about 2.5 % to under 1 %;
-  - no `length` with 0 text on agent traffic.
+- **B:**
+  - Each item's own acceptance is listed with it.
+  - After B4 and B2, re-run this RCA's journal analysis for 7 days with per-cause counts: eval cancels, 400s,
+    `TIMEOUT/IDLE`, and agent `length` with 0 text.
 
-<!-- codex-review-status: pending -->
+## Review record (round 1: codex `gpt-6-astra` on `684f128ad`; Fable on `3a75e1c1e` → working tree)
+
+**Accepted, with the plan changed:**
+- Codex 1 (Services retained one reconcile) → A1/A3.
+- Codex 2 and Fable 2 (no router-wide capture, no free-text journaling) → B7(b).
+- Codex 3 and Fable 8 (soak, preservation, rebuild order, one destroy from the main checkout, IPs reserved) → A4/A5.
+- Codex 4 and Fable 5 (litellm-local checksum is separate, plus docstrings and comments) → A1.
+- Codex 6 (no `/running` race; child-port pattern) → B7(a).
+- Codex 7 and Fable 9 (isolate cloud1, verify the effective budget, mixed workload, rollback criteria, 4096 first) →
+  B5.
+- Codex 8 and Fable 11 (B1 semantics, invocation tests, demoted to P2) → B1.
+- Codex 9 and Fable 3:
+  - the opencode cap was verified: `OUTPUT_TOKEN_MAX = 32000` plus an env override;
+  - margins, deadlines, client-side concurrency, a versioned skill source, availability probing.
+  - → B2.
+- Codex 10 and Fable 12 (Codex already compacts at 90 %; verify the CLI and the compaction event) → V7/B3.
+- Codex 11 (cancel propagation) → partly answered in V4 (`Running: 0` 2 s after the abort). Retries are counted in
+  B6(2).
+- Codex 12 and Fable 10 (budget derived from measurement, per-cause targets, sibling isolation, quality baseline) →
+  B4 and Verification.
+- Codex 13 (pre-destroy soak and functional gates; `.86` resolved: it is this workstation) → A1/A4.
+- Fable 1 (V10 reopened; a duration cap; runaway root cause raised to P1) → V10/V15/B6.
+- Fable 4 (the diag key is live: SOPS plus seed re-run) → A0/A1, verified (the Secret exists).
+- Fable 6 (consumers before the router; discovery and egress after) → A1-A3.
+- Fable 13 and Codex 14 (line references, missed files, the thin-pool rule is kept, ai-node2 fstrim off, `.44` was
+  reassigned not freed) → A3/A6.
+- Fable 14 (the night mute exists; only cloud1 needs the swap gate; B8 docs-only) → B7(a)/B8.
+
+**Pushback:**
+- **Codex 5 (a dsh migration for a saved `-ailab` default).**
+  - The live default is the cloud `llm-router-local/qwen3.8-27b`. dsh keeps one settings file for its one user, and
+    `-ailab` appears there only as the provider row that A1 removes.
+  - A re-check at execution (A0) replaces a migration. If it ever shows `-ailab`, the default is repointed through
+    the picker.
+- **Codex 14 ("owner merges" vs the reviewer-bot rule, for B5).**
+  - cloudlab is not in the reviewer bots' repositories. Its PRs are merged by the owner (precedents: cloudlab #18,
+    #54, #71).
+  - The reviewer-bot rule applies to the ailab and platform PRs here.
+
+<!-- codex-review-status: complete -->
