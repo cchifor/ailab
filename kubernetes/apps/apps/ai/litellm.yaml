@@ -725,9 +725,9 @@ data:
         model_info: { mode: responses, supports_vision: true }
       # ------------------------------------------------- the ON-PREM Qwen3.8-27B (RETIRED 2026-12-07)
       # qwen3.8-27b-ailab (llama.cpp on the Strix Halo iGPUs, ai-llm-2 .45 and ai-llm-3 .46) is RETIRED by
-      # owner decision 2026-12-07 (ADR 0044; plans/2026-12-07-qwen-cloud-only-plan.md): Qwen is served by
+      # owner decision 2026-12-07 (plans/2026-12-07-qwen-cloud-only-plan.md): Qwen is served by
       # the cloud hosts only. Measured before the retirement: 107 tok/s prefill and 8.2 tok/s decode per
-      # stream, against ~1,400 / ~120-150 on cloud; and since 2026-11-01 this proxy sent it no request at
+      # stream, against ~1,000-1,400 (effective/peak) / ~120-150 on cloud; and since 2026-11-01 this proxy sent it no request at
       # all (llama-swap logs on both LXCs: every POST came from llm-router or the workstation). The
       # estate therefore has NO Qwen route while the cloud hosts are powered off (~20:00-06:00Z).
     litellm_settings:
@@ -859,7 +859,7 @@ data:
       # REWIRED 2026-09-16 with the qwen3.6 removal, and again 2026-09-21 (the 122b hop, above).
       #
       # NO FALLBACKS since 2026-12-07. qwen3.8-27b-vllm-cloud's only hop was the on-prem terminal
-      # qwen3.8-27b-ailab, retired that day (ADR 0044): the owner accepted that the route has no
+      # qwen3.8-27b-ailab, retired that day (plan above): the owner accepted that the route has no
       # backstop while the cloud hosts are powered off. The hop had not fired since at least 2026-11-01.
       # Over-length prompts now fail once, with cloud's own ContextWindowExceededError, instead of
       # failing twice. Everything above about the chain is the history of why it existed.
@@ -982,7 +982,7 @@ spec:
         # config LiteLLM parses changes; one rolling restart.
         # BUMPED 2026-11-06: cloud3 rejoins qwen3.8-27b-vllm-cloud as its second deployment.
         # BUMPED 2026-11-07: the two image routes move to cloud1's llama-swap (192.168.0.27:8080).
-        checksum/config: "fd2a7c7610cd"
+        checksum/config: "a8da7b97ce7a"
         # Rolls the pod when chatgpt_chat.py changes. That file is merged into the litellm-config
         # ConfigMap by kustomization.yaml (kustomize configMapGenerator, behavior: merge, no name
         # hash), so like config.yaml it updates IN PLACE and nothing else rolls the Deployment on an

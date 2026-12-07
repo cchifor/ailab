@@ -43,12 +43,13 @@ data:
   # (scripts/check-vkey-models.py). max_budget is in synthetic credit units (1 ~= 1M tokens; see
   # litellm-local.yaml). key_env names the VKEY_ var in the litellm-vkeys Secret.
   #
-  # 2026-12-07: the on-prem qwen3.8-27b-ailab route was RETIRED (ADR 0044), and with it the `example`
+  # 2026-12-07: the on-prem qwen3.8-27b-ailab route was RETIRED (plans/2026-12-07-qwen-cloud-only-plan.md), and with it the `example`
   # tenant template, whose whitelist named only that route. There is no tenant org today; copy the
   # dev-workers-diag entry's shape for a new one, and mind the 2026-09-08 decision not to route TENANTS
   # at cloudlab (nightly power-off). NOTE the earlier "never applied" remark is stale: the
   # `litellm-vkeys` Secret exists and the dev-workers-diag key is LIVE, so a change here needs the
-  # seeding Job re-run (below) and a read-back of the key's models.
+  # seeding Job re-run (below) and a read-back of the key's models. The re-run DOES shrink a live key's
+  # allowlist: seed.py reconciles an existing key with /key/update, sending this org's `models`.
   #
   # `dev-workers-diag` (2026-09-22) is NOT a tenant: it is the dev-worker fleet's DIAGNOSTIC key, the
   # "normal LiteLLM credential" an agent reaches with `cred get common litellm_diag_key` (projected from
