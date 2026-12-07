@@ -1,0 +1,27 @@
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "Role",
+  "metadata": {
+    "labels": {
+      "relay.chifor.me/installation-id": "16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2"
+    },
+    "name": "relay-16f1c5c8-agent-slot",
+    "namespace": "relay-16f1c5c8-s02"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resources": [
+        "pods",
+        "secrets"
+      ],
+      "verbs": [
+        "get",
+        "create",
+        "delete"
+      ]
+    }
+  ]
+}

@@ -1,0 +1,24 @@
+{
+  "apiVersion": "admissionregistration.k8s.io/v1",
+  "kind": "ValidatingAdmissionPolicyBinding",
+  "metadata": {
+    "labels": {
+      "relay.chifor.me/installation-id": "16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2"
+    },
+    "name": "relay-16f1c5c8-pod-contract"
+  },
+  "spec": {
+    "matchResources": {
+      "namespaceSelector": {
+        "matchLabels": {
+          "relay.chifor.me/installation-id": "16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2",
+          "relay.chifor.me/namespace-role": "slot"
+        }
+      }
+    },
+    "policyName": "relay-16f1c5c8-pod-contract",
+    "validationActions": [
+      "Deny"
+    ]
+  }
+}
