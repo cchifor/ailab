@@ -20,6 +20,13 @@
 #    - the live protection (GET /branches/main, readable without admin) requires nothing the file lacks.
 #    While contexts are pending or missing it waits, still without a credential, re-running the whole gate
 #    on every poll (OWNER_MERGE_MAX_POLLS x OWNER_MERGE_POLL_SECONDS, default 120 x 30 s).
+#    - platform only, in every mode: the W8 fleet-pin hold (scripts/fleet_pin_hold.py, ailab#2191), read from
+#      scripts/owner-ops/w8-fleet-pin-hold.json on ailab main. Armed or released, it logs one line and changes
+#      nothing. Active, it refuses a PR that moves a fleet pin to an image built after the frozen point unless the
+#      commit is allow-listed or the PR is the designated W8 fleet pin. In every PR, the W8 fleet pin included,
+#      each changed digest's image must carry the pin's provenance as its OCI revision label (registry.chifor.me,
+#      read anonymously), and a changed platform image reference that is not a digest is refused. It runs before the first gate pass (dry run included) and
+#      again right before each mint, so a hold activated during a wait still stops the run.
 # 2. THE OWNER OPERATION, only with --execute and only after the gate passes. The token lives in a shell variable, goes to the fixed
 #    origin only on curl's STDIN (`-q ... -H @-`), never in an argument, never printed. A trap on
 #    EXIT/INT/TERM/HUP deletes it by name; the script then proves it dead (gone from the database, and its next
@@ -43,6 +50,8 @@ ORG="cchifor"
 OWNER="chifor"
 KCTX="admin@ai"
 HERE=$(cd "$(dirname "$0")" && pwd)
+REGISTRY="https://registry.chifor.me" # read anonymously, by the fleet-pin hold only
+OCI_ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
 POLL_SECONDS=${OWNER_MERGE_POLL_SECONDS:-30}
 MAX_POLLS=${OWNER_MERGE_MAX_POLLS:-120}
 
@@ -98,11 +107,13 @@ trap 'exit 129' HUP
 
 kube() { kubectl --context "$KCTX" "$@"; }
 
-# get PATH OUT: a routine read as workstation-bot (gitea-api.sh refuses any other identity); the body -> OUT.
+# get PATH OUT: a routine read as workstation-bot (gitea-api.sh refuses any other identity); the body -> OUT. A failed
+# read leaves its first line (`HTTP 404`, ...) in READ_ERR.
 get() {
   local r
   if ! r=$(bash "$HERE/gitea-api.sh" GET "$1" 2>&1); then
-    log "read failed: GET $1: $(printf '%s\n' "$r" | head -1)"
+    READ_ERR=$(printf '%s\n' "$r" | head -1)
+    log "read failed: GET $1: $READ_ERR"
     return 1
   fi
   printf '%s\n' "$r" | sed 1d > "$2"
@@ -120,8 +131,56 @@ print(len(d if isinstance(d, list) else (d.get("statuses") or [])))' "$WORK/page
     [ "$n" -gt 0 ] || return 0
     { tr -d '\r\n' < "$WORK/page"; echo; } >> "$2"
   done
+  READ_ERR="more than 40 pages"
   log "more than 40 pages at $1"
   return 1
+}
+
+# reg_get PATH OUT: an anonymous read from the image registry for the fleet-pin hold. No credential of any kind is
+# sent; the body lands in OUT byte for byte (the hold checks it against its digest). -q FIRST, https only, no
+# redirects, as for the owner calls. A failed read leaves `HTTP <code>` in READ_ERR.
+reg_get() {
+  local code
+  code=$(curl -q --proto =https --max-redirs 0 -sS --max-time 60 -o "$2" -w '%{http_code}' -H "Accept: $OCI_ACCEPT" \
+    "$REGISTRY$1") || code=000
+  [ "$code" = 200 ] && return 0
+  READ_ERR="HTTP $code"
+  log "registry read failed: GET $1: $READ_ERR"
+  return 1
+}
+
+# hold_gate: one credential-free evaluation of the W8 fleet-pin hold for this platform PR. scripts/fleet_pin_hold.py
+# reads only files: it asks for reads (`GET|PAGES|REG NAME PATH`), which go through `get`, `get_pages` and `reg_get`,
+# and is run again until it prints its verdict into HOLD: OFF (armed or released) | OK | REFUSE <why> | READFAIL <why>.
+hold_gate() {
+  local out kind name path
+  HOLD="REFUSE the fleet-pin hold reached no verdict"
+  rm -rf "$WORK/hold" && mkdir "$WORK/hold" || { HOLD="READFAIL cannot create $WORK/hold"; return; }
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
+    out=$(py "$HERE/fleet_pin_hold.py" "$WORK/hold" "$PR" "$HEAD_SHA") \
+      || { HOLD="REFUSE the fleet-pin hold evaluation failed"; return; }
+    case $out in GET\ *|PAGES\ *|REG\ *) ;; *) HOLD=$out; return ;; esac
+    while read -r kind name path <&3; do
+      READ_ERR=""
+      case $kind in
+        PAGES) get_pages "$path" "$WORK/hold/$name" ;;
+        REG) reg_get "$path" "$WORK/hold/$name" ;;
+        *) get "$path" "$WORK/hold/$name" ;;
+      esac || { rm -f "$WORK/hold/$name"; printf '%s\n' "${READ_ERR:-read failed}" > "$WORK/hold/$name.failed"; }
+    done 3<<< "$out"
+  done
+}
+
+# hold_or_stop [NOTE]: a platform PR passes the fleet-pin hold before anything is minted for it, in every mode (owner-ack
+# can be green without --approve-pin). The verdict is logged; a refusal or a failed read stops with exit 3.
+hold_or_stop() {
+  [ "$REPO" = platform ] || return 0
+  hold_gate
+  case $HOLD in
+    OFF\ *|OK\ *) log "fleet-pin hold${1:-}: ${HOLD#* }" ;;
+    READFAIL\ *) stop 3 "fleet-pin hold${1:-}: a read failed: ${HOLD#READFAIL }; nothing (more) minted, run again" ;;
+    *) stop 3 "fleet-pin hold${1:-}: ${HOLD#REFUSE }" ;;
+  esac
 }
 
 # The gate's judgement, from the files the reads above saved. One verdict line:
@@ -353,6 +412,7 @@ log "$RUNKIND: gate for $ORG/$REPO#$PR at $HEAD_SHA${PIN:+ (--approve-pin)}, wit
 get "/repos/$ORG/$REPO/branches/main" "$WORK/branch.json" || stop 3 "cannot read the live protection of main"
 VERDICT=$(py "$WORK/gate.py" drift "$CONTEXTS" "$WORK/branch.json") || VERDICT="REFUSE the drift check failed"
 case $VERDICT in OK\ *) log "protection: ${VERDICT#OK }" ;; *) stop 3 "${VERDICT#REFUSE }" ;; esac
+hold_or_stop
 
 # The dry run: one gate pass and the plan. Nothing below this block runs without --execute.
 if [ -z "$EXECUTE" ]; then
@@ -383,6 +443,7 @@ if [ -n "$PIN" ]; then
   if [[ "$VERDICT" == PIN\ * ]]; then
     read -r _ RUN ACK_IDS _ <<< "$VERDICT"
     log "gate passed except owner-ack (run $RUN): ${VERDICT#PIN * * }"
+    hold_or_stop " (again, before the approve-pin)"
     mint pin || stop 4 "owner token mint failed"
     printf '{"body":"approve-pin %s"}' "$HEAD_SHA" > "$WORK/pin.json"
     code=$(owner_call POST "/repos/$ORG/$REPO/issues/$PR/comments" "$WORK/pin.json")
@@ -400,6 +461,7 @@ else
   wait_gate strict
 fi
 log "gate passed: ${VERDICT#OK }"
+hold_or_stop " (again, before the merge)"
 
 mint merge || stop 4 "owner token mint failed"
 printf '{"Do":"merge","head_commit_id":"%s"}' "$HEAD_SHA" > "$WORK/merge.json"
