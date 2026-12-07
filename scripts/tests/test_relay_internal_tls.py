@@ -25,6 +25,10 @@ TREE = ROOT / "kubernetes/apps/relay-internal-tls"
 CLUSTER = ROOT / "kubernetes/apps/clusters/ai"
 NS = "relay-internal-tls"
 SLOT = "relay-researcher-1"
+# ailab-k8s-1 (docs/runbooks/relay-kubernetes-environment.md I5): its control Namespace's egress proxy.
+K8S1_CONTROL = {"kubernetes.io/metadata.name": "relay-16f1c5c8-control",
+                "relay.chifor.me/installation-id": "16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2",
+                "relay.chifor.me/namespace-role": "control"}
 MANAGED = {"relay.infrastructure/managed": "true"}
 # name -> (public name, pinned ClusterIP, Caddyfile, upstream namespace, upstream Pod labels, port, Service)
 ENDPOINTS = {
@@ -182,6 +186,9 @@ class Terminators(unittest.TestCase):
             self.assertEqual(spec["ingress"], [{
                 "from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": SLOT}},
                           "podSelector": {"matchLabels": MANAGED}}],
+                "ports": [{"protocol": "TCP", "port": 443}]}, {
+                "from": [{"namespaceSelector": {"matchLabels": K8S1_CONTROL},
+                          "podSelector": {"matchLabels": {"app": "relay-egress-proxy"}}}],
                 "ports": [{"protocol": "TCP", "port": 443}]}])
             self.assertEqual(spec["egress"], [
                 {"to": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": up_ns}},
