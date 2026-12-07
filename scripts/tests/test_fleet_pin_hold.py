@@ -1,10 +1,12 @@
 """scripts/fleet_pin_hold.py: the W8 fleet-pin hold (platform PCO-07 / W8-A3, ailab#2191) in the owner merge gate.
 
-The module reads only files and asks the gate for every forge read, so these tests answer its requests from a
-fake forge (the hold file on ailab main, the platform PR, its file list, raw files at a commit, and the commits
-API's `sha=X&not=FROZEN` ancestry answer) until it prints a verdict. The gate's wiring is tested through the real
-script in test_gitea_owner_merge.py.
+The module reads only files and asks the gate for every read, so these tests answer its requests from a fake
+forge (the hold file on ailab main, the platform PR, its file list, raw files at a commit, the commits API's
+`sha=X&not=FROZEN` ancestry answer) and a fake registry.chifor.me (content-addressed: every digest is the sha256
+of the body served for it), until it prints a verdict. Nothing leaves the process. The gate's wiring is tested
+through the real script in test_gitea_owner_merge.py.
 """
+import hashlib
 import importlib.util
 import json
 import os
@@ -24,10 +26,46 @@ FROZEN = "f" * 40
 OLD = "0" * 40     # the pins' commit before the PR
 BEFORE = "b" * 40  # an ancestor of FROZEN (a W7-compatible fix)
 AFTER = "a" * 40   # not an ancestor of FROZEN (T15's merge or later)
-D1, D2, D3 = ("sha256:" + c * 64 for c in "123")
+D1, D2, D3 = ("sha256:" + c * 64 for c in "123")  # digests the registry does not have
 VALUES = "deploy/helm/values/providers/ailab.yaml"
 WORKER = "deploy/components/workers/workflow-worker.yaml"
 PR = 7
+OCI_INDEX = "application/vnd.oci.image.index.v1+json"
+OCI_MANIFEST = "application/vnd.oci.image.manifest.v1+json"
+
+
+def _digest(body):
+    return "sha256:" + hashlib.sha256(body).hexdigest()
+
+
+class Registry:
+    """registry.chifor.me's /v2 reads: path -> body."""
+
+    def __init__(self):
+        self.bodies = {}
+
+    def add(self, revision, repo="strive/workflow", index=True, label=True, arch="amd64"):
+        """An image whose config carries REVISION as its revision label; its (index) digest."""
+        cfg = json.dumps({"architecture": arch, "os": "linux",
+                          "config": {"Labels": {hold_mod.REVISION: revision} if label else {}}}).encode()
+        man = json.dumps({"schemaVersion": 2, "mediaType": OCI_MANIFEST, "layers": [],
+                          "config": {"mediaType": "application/vnd.oci.image.config.v1+json",
+                                     "digest": _digest(cfg), "size": len(cfg)}}).encode()
+        self.bodies[f"/v2/{repo}/blobs/{_digest(cfg)}"] = cfg
+        self.bodies[f"/v2/{repo}/manifests/{_digest(man)}"] = man
+        if not index:
+            return _digest(man)
+        idx = json.dumps({"schemaVersion": 2, "mediaType": OCI_INDEX, "manifests": [
+            {"mediaType": OCI_MANIFEST, "digest": _digest(man), "size": len(man),
+             "platform": {"architecture": arch, "os": "linux"}},
+            {"mediaType": OCI_MANIFEST, "digest": "sha256:" + "e" * 64, "size": 1,  # a build attestation
+             "platform": {"architecture": "unknown", "os": "unknown"}}]}).encode()
+        self.bodies[f"/v2/{repo}/manifests/{_digest(idx)}"] = idx
+        return _digest(idx)
+
+
+REG = Registry()
+I_BEFORE, I_AFTER, I_FROZEN = REG.add(BEFORE), REG.add(AFTER), REG.add(FROZEN)
 
 
 def values_pin(digest, sha):
@@ -44,6 +82,12 @@ def doc(*lines):
 
 VALUES_BASE = doc("workflow:", "  # Previous image: " + D3, values_pin(D1, OLD), "  replicas: 1")
 WORKER_BASE = doc("spec:", "  containers:", worker_pin(D1, OLD), "    - name: x")
+KEYCLOAK_BASE = doc("keycloak:", "  image:", "    registry: registry.chifor.me", "    repository: strive/keycloak",
+                    "    # Current cohort.", f'    digest: "{D1}" # platform main @ sha-{OLD}', "  replicas: 1")
+
+
+def bump(base, old_line, new_line, path=WORKER):
+    return (path, "changed", base, base.replace(old_line, new_line), "")
 
 
 def hold(state="active", frozen=FROZEN, fleet_pin_pr=None, allow=()):
@@ -52,16 +96,17 @@ def hold(state="active", frozen=FROZEN, fleet_pin_pr=None, allow=()):
 
 
 class Forge:
-    """The forge as the gate's `get` sees it. A body is saved as NAME; a failure as NAME.failed (`HTTP 404`)."""
+    """The forge and the registry as the gate's readers see them. A body is saved as NAME; a failure as
+    NAME.failed (`HTTP 404`)."""
 
     def __init__(self, hold_doc, changes=(), ancestors=(BEFORE,), unknown=(), fail=(), head=HEAD, files=None,
-                 changed_files=None, merge_base=MERGE_BASE):
+                 changed_files=None, merge_base=MERGE_BASE, registry=REG, tamper=()):
         self.hold = hold_doc  # a dict, or a raw string for a malformed file
         self.changes = list(changes)  # (path, status, base text or None, head text or None, previous path)
         self.ancestors, self.unknown, self.fail = set(ancestors), set(unknown), set(fail)
         self.head, self.merge_base = head, merge_base
-        self.files = files
-        self.changed_files = changed_files
+        self.files, self.changed_files = files, changed_files
+        self.registry, self.tamper = registry, set(tamper)
         self.reads = []
 
     def file_list(self):
@@ -81,6 +126,11 @@ class Forge:
         for frag in self.fail:
             if frag in path:
                 return None, "HTTP 502"
+        if kind == "REG":
+            body = self.registry.bodies.get(path) if self.registry else None
+            if body is None:
+                return None, "HTTP 404" if self.registry else "HTTP 000"
+            return (body + b" " if path in self.tamper else body), None
         if path == hold_mod.HOLD_READ:
             return (self.hold if isinstance(self.hold, str) else json.dumps(self.hold)), None
         pre = hold_mod.PLATFORM
@@ -110,27 +160,29 @@ class HoldTest(unittest.TestCase):
     def verdict(self, forge, pr=PR, head=HEAD):
         d = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, d, True)
-        for _ in range(8):
+        for _ in range(10):
             out = hold_mod.step(d, pr, head)
-            if not out[0].startswith(("GET ", "PAGES ")):
+            if not out[0].startswith(("GET ", "PAGES ", "REG ")):
                 self.assertEqual(len(out), 1, out)
                 return out[0]
             for line in out:
                 kind, name, path = line.split(" ", 2)
                 body, err = forge.answer(kind, path)
-                target = os.path.join(d, name + (".failed" if err else ""))
-                with open(target, "w", encoding="utf-8", newline="\n") as f:
-                    f.write(err if err else body)
-        self.fail("no verdict after 8 passes")
+                data = (err or body).encode() if isinstance(err or body, str) else body
+                with open(os.path.join(d, name + (".failed" if err else "")), "wb") as f:
+                    f.write(data)
+        self.fail("no verdict after 10 passes")
 
     def ancestry_reads(self, forge):
         return [r for r in forge.reads if "/commits?" in r]
 
+    def registry_reads(self, forge):
+        return [r for r in forge.reads if r.startswith("REG ")]
+
     # -- armed and released: no behaviour change ------------------------------------------------------------
     def test_armed_and_released_are_a_no_op(self):
         for state in ("armed", "released"):
-            forge = Forge(hold(state), changes=[(WORKER, "changed", WORKER_BASE,
-                                                 WORKER_BASE.replace(worker_pin(D1, OLD), worker_pin(D2, AFTER)), "")])
+            forge = Forge(hold(state), changes=[bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(D2, AFTER))])
             v = self.verdict(forge)
             self.assertTrue(v.startswith(f"OFF ailab#2191 is {state}"), v)
             self.assertEqual(forge.reads, [f"GET {hold_mod.HOLD_READ}"], "nothing but the hold file is read")
@@ -144,28 +196,29 @@ class HoldTest(unittest.TestCase):
                              "allow": []})
         self.assertEqual(hold_mod.parse_hold(raw.decode("utf-8"))["state"], "armed")
 
-    # -- active ---------------------------------------------------------------------------------------------
+    # -- active: provenance ---------------------------------------------------------------------------------
     def test_active_pin_from_an_ancestor_of_the_frozen_point_passes(self):
         forge = Forge(hold(), changes=[
-            (VALUES, "changed", VALUES_BASE, VALUES_BASE.replace(values_pin(D1, OLD), values_pin(D2, BEFORE)), ""),
-            (WORKER, "changed", WORKER_BASE, WORKER_BASE.replace(worker_pin(D1, OLD), worker_pin(D2, BEFORE)), "")])
+            bump(VALUES_BASE, values_pin(D1, OLD), values_pin(I_BEFORE, BEFORE), VALUES),
+            bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(I_BEFORE, BEFORE))])
         v = self.verdict(forge)
         self.assertTrue(v.startswith("OK ailab#2191 is ACTIVE"), v)
-        self.assertIn("2 changed fleet pin line(s), none held (2 before the frozen point)", v)
+        self.assertIn("2 changed fleet pin line(s), none held (2 before the frozen point; every digest's "
+                      "org.opencontainers.image.revision is its provenance)", v)
         self.assertEqual(len(self.ancestry_reads(forge)), 1, "one ancestry read per distinct commit")
         self.assertIn(f"sha={BEFORE}&not={FROZEN}", self.ancestry_reads(forge)[0])
+        # index, linux/amd64 manifest, config: once for the two lines that pin the same image
+        self.assertEqual(len(self.registry_reads(forge)), 3, self.registry_reads(forge))
 
     def test_active_pin_at_the_frozen_point_itself_passes_without_an_ancestry_read(self):
-        forge = Forge(hold(), changes=[
-            (WORKER, "changed", WORKER_BASE, WORKER_BASE.replace(worker_pin(D1, OLD), worker_pin(D2, FROZEN)), "")])
+        forge = Forge(hold(), changes=[bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(I_FROZEN, FROZEN))])
         v = self.verdict(forge)
         self.assertTrue(v.startswith("OK "), v)
         self.assertIn("1 at the frozen point", v)
         self.assertEqual(self.ancestry_reads(forge), [])
 
     def test_active_pin_after_the_frozen_point_is_refused_with_file_line_sha_and_rule(self):
-        head = VALUES_BASE.replace(values_pin(D1, OLD), values_pin(D2, AFTER))
-        forge = Forge(hold(), changes=[(VALUES, "changed", VALUES_BASE, head, "")])
+        forge = Forge(hold(), changes=[bump(VALUES_BASE, values_pin(D1, OLD), values_pin(I_AFTER, AFTER), VALUES)])
         v = self.verdict(forge)
         self.assertTrue(v.startswith("REFUSE ailab#2191 is ACTIVE"), v)
         self.assertIn(f"{VALUES}:3 sha-{AFTER} is not frozen_main or an ancestor of it", v)
@@ -177,61 +230,59 @@ class HoldTest(unittest.TestCase):
 
     def test_one_held_pin_refuses_the_pr_even_when_others_pass(self):
         forge = Forge(hold(), changes=[
-            (VALUES, "changed", VALUES_BASE, VALUES_BASE.replace(values_pin(D1, OLD), values_pin(D2, BEFORE)), ""),
-            (WORKER, "changed", WORKER_BASE, WORKER_BASE.replace(worker_pin(D1, OLD), worker_pin(D2, AFTER)), "")])
+            bump(VALUES_BASE, values_pin(D1, OLD), values_pin(I_BEFORE, BEFORE), VALUES),
+            bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(I_AFTER, AFTER))])
         v = self.verdict(forge)
         self.assertTrue(v.startswith("REFUSE "), v)
-        self.assertIn("1 of 2 changed fleet pin line(s) held", v)
+        self.assertIn("1 held:", v)
         self.assertIn(f"{WORKER}:3 sha-{AFTER}", v)
 
     def test_active_allow_listed_commit_passes(self):
         allow = [{"sha": AFTER, "reason": "W7-compatible MCP system-providers fix", "approved": "2026-12-08 owner"}]
-        forge = Forge(hold(allow=allow), changes=[
-            (WORKER, "changed", WORKER_BASE, WORKER_BASE.replace(worker_pin(D1, OLD), worker_pin(D2, AFTER)), "")])
+        forge = Forge(hold(allow=allow), changes=[bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(I_AFTER, AFTER))])
         v = self.verdict(forge)
         self.assertTrue(v.startswith("OK "), v)
         self.assertIn("1 allow-listed", v)
         self.assertEqual(self.ancestry_reads(forge), [])
 
     def test_active_designated_fleet_pin_pr_passes_without_reading_the_pr(self):
-        forge = Forge(hold(fleet_pin_pr=PR), changes=[
-            (WORKER, "changed", WORKER_BASE, WORKER_BASE.replace(worker_pin(D1, OLD), worker_pin(D2, AFTER)), "")])
+        forge = Forge(hold(fleet_pin_pr=PR), changes=[bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(D2, AFTER))])
         v = self.verdict(forge)
         self.assertEqual(v, f"OK ailab#2191 is ACTIVE (frozen at platform main {FROZEN}): #{PR} is the designated "
                             "W8 fleet-pin PR (fleet_pin_pr)")
         self.assertEqual(forge.reads, [f"GET {hold_mod.HOLD_READ}"])
 
     def test_another_pr_than_the_fleet_pin_pr_is_still_held(self):
-        forge = Forge(hold(fleet_pin_pr=PR + 1), changes=[
-            (WORKER, "changed", WORKER_BASE, WORKER_BASE.replace(worker_pin(D1, OLD), worker_pin(D2, AFTER)), "")])
+        forge = Forge(hold(fleet_pin_pr=PR + 1),
+                      changes=[bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(I_AFTER, AFTER))])
         self.assertTrue(self.verdict(forge).startswith("REFUSE "))
 
     def test_active_changed_pin_without_provenance_is_refused(self):
-        bare = "          image: registry.chifor.me/strive/workflow@" + D2
-        short = worker_pin(D2, AFTER[:8])
+        bare = "          image: registry.chifor.me/strive/workflow@" + I_BEFORE
+        short = worker_pin(I_BEFORE, BEFORE[:8])
         for line, why in ((bare, "has no `# platform main @ sha-<40 hex>` provenance"),
-                          (short, f"(sha-{AFTER[:8]} is not a full sha)")):
-            forge = Forge(hold(), changes=[(WORKER, "changed", WORKER_BASE,
-                                            WORKER_BASE.replace(worker_pin(D1, OLD), line), "")])
+                          (short, f"(sha-{BEFORE[:8]} is not a full sha)")):
+            forge = Forge(hold(), changes=[bump(WORKER_BASE, worker_pin(D1, OLD), line)])
             v = self.verdict(forge)
             self.assertTrue(v.startswith("REFUSE "), v)
             self.assertIn(f"{WORKER}:3 ", v)
             self.assertIn(why, v)
             self.assertEqual(self.ancestry_reads(forge), [])
+            self.assertEqual(self.registry_reads(forge), [])
 
     def test_active_unchanged_pins_are_ignored(self):
         # Both pins already descend from the frozen point (as after a release): a PR that leaves them alone, edits
         # another line and moves one of them, changes no fleet pin.
-        base = doc(values_pin(D1, AFTER), "  replicas: 1", "web:", values_pin(D2, AFTER))
-        head = doc("web:", values_pin(D2, AFTER), values_pin(D1, AFTER), "  replicas: 2")
+        base = doc("workflow:", values_pin(D1, AFTER), "  replicas: 1", "web:", values_pin(D2, AFTER))
+        head = doc("web:", values_pin(D2, AFTER), "workflow:", values_pin(D1, AFTER), "  replicas: 2")
         forge = Forge(hold(), changes=[(VALUES, "changed", base, head, "")])
         v = self.verdict(forge)
         self.assertTrue(v.startswith("OK ") and v.endswith("the PR changes no fleet pin line"), v)
-        self.assertEqual(self.ancestry_reads(forge), [])
+        self.assertEqual(self.ancestry_reads(forge) + self.registry_reads(forge), [])
 
     def test_a_new_copy_of_an_existing_pin_line_is_a_change(self):
-        base = doc(worker_pin(D1, AFTER))
-        forge = Forge(hold(), changes=[(WORKER, "changed", base, doc(worker_pin(D1, AFTER), worker_pin(D1, AFTER)),
+        base = doc(worker_pin(I_AFTER, AFTER))
+        forge = Forge(hold(), changes=[(WORKER, "changed", base, doc(worker_pin(I_AFTER, AFTER), worker_pin(I_AFTER, AFTER)),
                                         "")])
         v = self.verdict(forge)
         self.assertTrue(v.startswith("REFUSE "), v)
@@ -240,12 +291,13 @@ class HoldTest(unittest.TestCase):
     def test_third_party_images_comments_and_other_files_are_not_fleet_pins(self):
         rclone = "deploy/components/ci-objectstore/expiry-cronjob.yaml"
         forge = Forge(hold(), changes=[
-            (rclone, "changed", doc("  image: rclone/rclone:1.75.1@" + D1), doc("  image: rclone/rclone:1.75.1@" + D2),
-             ""),
+            (rclone, "changed", doc("  image: rclone/rclone:1.75.1@" + D1), doc("  image: rclone/rclone:1.76.0"), ""),
             (VALUES, "changed", VALUES_BASE, VALUES_BASE.replace("  # Previous image: " + D3,
                                                                  "  # Previous image: " + D2 + " sha-" + AFTER)
              + '    - { name: APP__AIRLOCK__WORKLOAD_IO_IMAGE, value: "registry.chifor.me/library/busybox@' + D2
-             + '" }\n', ""),
+             + '" }\n' + "    digest: " + "9" * 64 + "\n", ""),
+            ("deploy/components/workers/digest-worker.yaml", "changed", doc("    value: /etc/strive/a"),
+             doc("    value: /etc/strive/b", '    value: "https://auth.strive.place/realms/strive/x"'), ""),
             ("services/airlock/config/app_templates.yaml", "changed", None, None, "")])
         v = self.verdict(forge)
         self.assertTrue(v.endswith("the PR changes no fleet pin line"), v)
@@ -256,12 +308,13 @@ class HoldTest(unittest.TestCase):
         copied = "deploy/components/workers/copied-worker.yaml"
         moved = "deploy/components/workers/moved-worker.yaml"
         forge = Forge(hold(), changes=[
-            (added, "added", None, doc(worker_pin(D1, BEFORE)), ""),
-            (copied, "copied", None, doc(worker_pin(D1, BEFORE)), ""),
-            (moved, "renamed", doc(worker_pin(D2, AFTER)), doc(worker_pin(D2, AFTER)), "deploy/elsewhere/w.yaml")])
+            (added, "added", None, doc(worker_pin(I_BEFORE, BEFORE)), ""),
+            (copied, "copied", None, doc(worker_pin(I_BEFORE, BEFORE)), ""),
+            (moved, "renamed", doc(worker_pin(I_AFTER, AFTER)), doc(worker_pin(I_AFTER, AFTER)),
+             "deploy/elsewhere/w.yaml")])
         v = self.verdict(forge)
         self.assertTrue(v.startswith("REFUSE "), v)
-        self.assertIn("1 of 3 changed fleet pin line(s) held", v)
+        self.assertIn("1 held:", v)
         self.assertIn(f"{moved}:1 sha-{AFTER}", v)
         self.assertFalse([r for r in forge.reads if f"?ref={MERGE_BASE}" in r], "no base read for a new file")
 
@@ -274,14 +327,13 @@ class HoldTest(unittest.TestCase):
         self.assertFalse([r for r in forge.reads if "gone.yaml" in r])
 
     def test_a_commit_the_forge_does_not_know_is_refused(self):
-        forge = Forge(hold(), unknown={AFTER}, changes=[
-            (WORKER, "changed", WORKER_BASE, WORKER_BASE.replace(worker_pin(D1, OLD), worker_pin(D2, AFTER)), "")])
+        forge = Forge(hold(), unknown={AFTER}, changes=[bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(I_AFTER, AFTER))])
         v = self.verdict(forge)
         self.assertTrue(v.startswith("REFUSE "), v)
         self.assertIn(f"sha-{AFTER} is not a commit of cchifor/platform", v)
 
-    def test_a_failed_read_is_readfail(self):
-        change = (WORKER, "changed", WORKER_BASE, WORKER_BASE.replace(worker_pin(D1, OLD), worker_pin(D2, AFTER)), "")
+    def test_a_failed_forge_read_is_readfail(self):
+        change = bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(I_AFTER, AFTER))
         for frag in ("/commits?", "/raw/deploy", "/pulls/7/files", "w8-fleet-pin-hold.json"):
             forge = Forge(hold(), changes=[change], fail={frag})
             v = self.verdict(forge)
@@ -289,7 +341,7 @@ class HoldTest(unittest.TestCase):
             self.assertIn("HTTP 502", v)
 
     def test_a_file_list_of_another_head_or_an_incomplete_one_is_refused(self):
-        change = (WORKER, "changed", WORKER_BASE, WORKER_BASE.replace(worker_pin(D1, OLD), worker_pin(D2, BEFORE)), "")
+        change = bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(I_BEFORE, BEFORE))
         stale = Forge(hold(), changes=[change])
         stale.files = [dict(f, raw_url=f["raw_url"].replace(HEAD, OLD)) for f in stale.file_list()]
         self.assertIn("file list is not at", self.verdict(stale))
@@ -316,6 +368,121 @@ class HoldTest(unittest.TestCase):
         for text in bad:
             v = self.verdict(Forge(text))
             self.assertTrue(v.startswith(f"REFUSE {hold_mod.HOLD_FILE} on ailab main is malformed"), (text, v))
+
+    # -- active: the digest must be the image built from its provenance (OCI revision label) ----------------
+    def test_a_new_digest_that_keeps_an_old_provenance_comment_is_refused(self):
+        # Codex's finding on #2193: the digest moves to an image built after the frozen point, the comment still
+        # names an ancestor. The commit check alone would pass it.
+        forge = Forge(hold(), changes=[bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(I_AFTER, BEFORE))])
+        v = self.verdict(forge)
+        self.assertTrue(v.startswith("REFUSE "), v)
+        self.assertIn(f"{WORKER}:3 strive/workflow@{I_AFTER} has org.opencontainers.image.revision={AFTER}, "
+                      f"not the provenance sha-{BEFORE}", v)
+
+    def test_an_allow_listed_commit_still_needs_the_digest_to_match(self):
+        allow = [{"sha": AFTER, "reason": "fix", "approved": "2026-12-08 owner"}]
+        forge = Forge(hold(allow=allow), changes=[bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(I_BEFORE, AFTER))])
+        v = self.verdict(forge)
+        self.assertTrue(v.startswith("REFUSE "), v)
+        self.assertIn(f"revision={BEFORE}, not the provenance sha-{AFTER}", v)
+
+    def test_a_missing_label_a_wrong_platform_and_a_single_arch_image(self):
+        reg = Registry()
+        no_label, arm_only, single = (reg.add(BEFORE, label=False), reg.add(BEFORE, arch="arm64"),
+                                      reg.add(BEFORE, index=False))
+        cases = ((no_label, "REFUSE ", "revision=<missing>, not the provenance"),
+                 (arm_only, "REFUSE ", "has no single linux/amd64 image"),
+                 (single, "OK ", "1 before the frozen point"))
+        for digest, word, text in cases:
+            forge = Forge(hold(), registry=reg,
+                          changes=[bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(digest, BEFORE))])
+            v = self.verdict(forge)
+            self.assertTrue(v.startswith(word), (digest, v))
+            self.assertIn(text, v)
+
+    def test_an_unreachable_registry_or_an_unknown_digest_refuses(self):
+        for registry, digest, text in ((None, I_BEFORE, "(HTTP 000)"), (REG, D2, "(HTTP 404)")):
+            forge = Forge(hold(), registry=registry,
+                          changes=[bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(digest, BEFORE))])
+            v = self.verdict(forge)
+            self.assertTrue(v.startswith("REFUSE "), v)
+            self.assertIn(f"registry.chifor.me did not serve strive/workflow manifests/{digest} {text}", v)
+
+    def test_a_registry_answer_that_does_not_match_its_digest_refuses(self):
+        forge = Forge(hold(), tamper={f"/v2/strive/workflow/manifests/{I_BEFORE}"},
+                      changes=[bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(I_BEFORE, BEFORE))])
+        v = self.verdict(forge)
+        self.assertTrue(v.startswith("REFUSE "), v)
+        self.assertIn(f"answer for strive/workflow manifests/{I_BEFORE} does not match that digest", v)
+
+    def test_a_values_block_digest_is_read_from_its_blocks_repository_and_registry(self):
+        reg = Registry()
+        kc = reg.add(BEFORE, repo="strive/keycloak")
+        old = f'    digest: "{D1}" # platform main @ sha-{OLD}'
+        forge = Forge(hold(), registry=reg, changes=[bump(KEYCLOAK_BASE, old, f'    digest: "{kc}" # platform main '
+                                                                              f"@ sha-{BEFORE}", VALUES)])
+        v = self.verdict(forge)
+        self.assertTrue(v.startswith("OK "), v)
+        self.assertTrue(all("/v2/strive/keycloak/" in r for r in self.registry_reads(forge)), forge.reads)
+        elsewhere = KEYCLOAK_BASE.replace("registry: registry.chifor.me", "registry: ghcr.io")
+        forge = Forge(hold(), registry=reg, changes=[bump(elsewhere, old, f'    digest: "{kc}" # platform main '
+                                                                          f"@ sha-{BEFORE}", VALUES)])
+        v = self.verdict(forge)
+        self.assertTrue(v.startswith("REFUSE "), v)
+        self.assertIn("ghcr.io/strive/keycloak is not an image the hold can verify", v)
+
+    def test_pin_refs_name_each_lines_images(self):
+        lines = ["workflow:", values_pin(D1, OLD), "keycloakSync:", "  image:", f'    digest: "{D2}"',
+                 '    - { name: X, value: "{\\"image\\":\\"registry.chifor.me/strive/app-runner@' + D1
+                 + '\\"},{\\"image\\":\\"registry.chifor.me/strive/app-runner@' + D2 + '\\"}" }']
+        self.assertEqual(hold_mod.pin_refs(VALUES, lines, 1), [("registry.chifor.me", "strive/workflow", D1)])
+        self.assertEqual(hold_mod.pin_refs(VALUES, lines, 4), [("registry.chifor.me", "strive/keycloak-realm-sync", D2)])
+        self.assertEqual(hold_mod.pin_refs(VALUES, lines, 5), [("registry.chifor.me", "strive/app-runner", D1),
+                                                               ("registry.chifor.me", "strive/app-runner", D2)])
+        self.assertEqual(hold_mod.pin_refs(WORKER, [worker_pin(D1, OLD)], 0),
+                         [("registry.chifor.me", "strive/workflow", D1)])
+
+    # -- active: a changed platform image reference must be a digest -----------------------------------------
+    def test_a_digest_turned_into_a_tag_is_refused(self):
+        tag = "          image: registry.chifor.me/strive/workflow:sha-" + AFTER[:12]
+        cases = [
+            (bump(WORKER_BASE, worker_pin(D1, OLD), tag), f"{WORKER}:3 names the platform image "
+                                                          f"registry.chifor.me/strive/workflow:sha-{AFTER[:12]} without a digest"),
+            (bump(VALUES_BASE, values_pin(D1, OLD), '  image: { tag: "sha-abc" }', VALUES),
+             f'{VALUES}:3 sets an image to {{ tag: "sha-abc" }}, not to a digest'),
+            (bump(KEYCLOAK_BASE, "    # Current cohort.", '    tag: "26.0"', VALUES),
+             f"{VALUES}:5 sets an image's tag to \"26.0\", not a digest"),
+            (bump(KEYCLOAK_BASE, "repository: strive/keycloak", "repository: strive/keycloak-next", VALUES),
+             f"{VALUES}:4 sets an image's repository to strive/keycloak-next, not a digest"),
+            (bump(KEYCLOAK_BASE, f'"{D1}"', '""', VALUES), "sets an image's digest to \"\", not a digest"),
+            (bump(VALUES_BASE, "  replicas: 1",
+                  '  - { name: RUNNER, value: "registry.chifor.me/strive/app-runner:latest" }', VALUES),
+             "names the platform image registry.chifor.me/strive/app-runner:latest without a digest"),
+        ]
+        for change, text in cases:
+            v = self.verdict(Forge(hold(), changes=[change]))
+            self.assertTrue(v.startswith("REFUSE "), (text, v))
+            self.assertIn(text, v)
+
+    def test_a_digest_pin_removed_without_a_digest_replacement_is_refused(self):
+        cases = [
+            bump(WORKER_BASE, worker_pin(D1, OLD), "          image: SET-BY-RENDERER"),
+            bump(WORKER_BASE, worker_pin(D1, OLD) + "\n", ""),
+            bump(VALUES_BASE, values_pin(D1, OLD) + "\n", "", VALUES),
+            bump(KEYCLOAK_BASE, f'    digest: "{D1}" # platform main @ sha-{OLD}\n', "", VALUES),
+        ]
+        for change in cases:
+            v = self.verdict(Forge(hold(), changes=[change]))
+            self.assertTrue(v.startswith("REFUSE "), (change, v))
+            self.assertIn("digest pin(s) of strive/", v)
+            self.assertIn("removed with no digest pin to replace them (merge base", v)
+
+    def test_a_pin_moved_to_another_file_is_not_a_removal(self):
+        other = "deploy/components/workers/split-worker.yaml"
+        forge = Forge(hold(), changes=[bump(WORKER_BASE, worker_pin(D1, OLD) + "\n", ""),
+                                       (other, "added", None, doc(worker_pin(I_BEFORE, BEFORE)), "")])
+        v = self.verdict(forge)
+        self.assertTrue(v.startswith("OK "), v)
 
     def test_is_pin_on_the_live_line_shapes(self):
         live = [

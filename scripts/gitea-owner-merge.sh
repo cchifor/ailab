@@ -23,8 +23,10 @@
 #    - platform only, in every mode: the W8 fleet-pin hold (scripts/fleet_pin_hold.py, ailab#2191), read from
 #      scripts/owner-ops/w8-fleet-pin-hold.json on ailab main. Armed or released, it logs one line and changes
 #      nothing. Active, it refuses a PR that moves a fleet pin to an image built after the frozen point unless the
-#      commit is allow-listed or the PR is the designated W8 fleet pin. It runs before the first gate pass (dry run
-#      included) and again right before each mint, so a hold activated during a wait still stops the run.
+#      commit is allow-listed or the PR is the designated W8 fleet pin; each changed digest's image must carry the
+#      pin's provenance as its OCI revision label (registry.chifor.me, read anonymously), and a changed platform
+#      image reference that is not a digest is refused. It runs before the first gate pass (dry run included) and
+#      again right before each mint, so a hold activated during a wait still stops the run.
 # 2. THE OWNER OPERATION, only with --execute and only after the gate passes. The token lives in a shell variable, goes to the fixed
 #    origin only on curl's STDIN (`-q ... -H @-`), never in an argument, never printed. A trap on
 #    EXIT/INT/TERM/HUP deletes it by name; the script then proves it dead (gone from the database, and its next
@@ -48,6 +50,8 @@ ORG="cchifor"
 OWNER="chifor"
 KCTX="admin@ai"
 HERE=$(cd "$(dirname "$0")" && pwd)
+REGISTRY="https://registry.chifor.me" # read anonymously, by the fleet-pin hold only
+OCI_ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
 POLL_SECONDS=${OWNER_MERGE_POLL_SECONDS:-30}
 MAX_POLLS=${OWNER_MERGE_MAX_POLLS:-120}
 
@@ -132,21 +136,37 @@ print(len(d if isinstance(d, list) else (d.get("statuses") or [])))' "$WORK/page
   return 1
 }
 
+# reg_get PATH OUT: an anonymous read from the image registry for the fleet-pin hold. No credential of any kind is
+# sent; the body lands in OUT byte for byte (the hold checks it against its digest). -q FIRST, https only, no
+# redirects, as for the owner calls. A failed read leaves `HTTP <code>` in READ_ERR.
+reg_get() {
+  local code
+  code=$(curl -q --proto =https --max-redirs 0 -sS --max-time 60 -o "$2" -w '%{http_code}' -H "Accept: $OCI_ACCEPT" \
+    "$REGISTRY$1") || code=000
+  [ "$code" = 200 ] && return 0
+  READ_ERR="HTTP $code"
+  log "registry read failed: GET $1: $READ_ERR"
+  return 1
+}
+
 # hold_gate: one credential-free evaluation of the W8 fleet-pin hold for this platform PR. scripts/fleet_pin_hold.py
-# reads only files: it asks for reads (`GET|PAGES NAME PATH`), which go through `get` like the gate's own, and is
-# run again until it prints its verdict into HOLD: OFF (armed or released) | OK | REFUSE <why> | READFAIL <why>.
+# reads only files: it asks for reads (`GET|PAGES|REG NAME PATH`), which go through `get`, `get_pages` and `reg_get`,
+# and is run again until it prints its verdict into HOLD: OFF (armed or released) | OK | REFUSE <why> | READFAIL <why>.
 hold_gate() {
   local out kind name path
   HOLD="REFUSE the fleet-pin hold reached no verdict"
   rm -rf "$WORK/hold" && mkdir "$WORK/hold" || { HOLD="READFAIL cannot create $WORK/hold"; return; }
-  for _ in 1 2 3 4 5 6; do
+  for _ in 1 2 3 4 5 6 7 8 9 10; do
     out=$(py "$HERE/fleet_pin_hold.py" "$WORK/hold" "$PR" "$HEAD_SHA") \
       || { HOLD="REFUSE the fleet-pin hold evaluation failed"; return; }
-    case $out in GET\ *|PAGES\ *) ;; *) HOLD=$out; return ;; esac
+    case $out in GET\ *|PAGES\ *|REG\ *) ;; *) HOLD=$out; return ;; esac
     while read -r kind name path <&3; do
       READ_ERR=""
-      if [ "$kind" = PAGES ]; then get_pages "$path" "$WORK/hold/$name"; else get "$path" "$WORK/hold/$name"; fi \
-        || { rm -f "$WORK/hold/$name"; printf '%s\n' "${READ_ERR:-read failed}" > "$WORK/hold/$name.failed"; }
+      case $kind in
+        PAGES) get_pages "$path" "$WORK/hold/$name" ;;
+        REG) reg_get "$path" "$WORK/hold/$name" ;;
+        *) get "$path" "$WORK/hold/$name" ;;
+      esac || { rm -f "$WORK/hold/$name"; printf '%s\n' "${READ_ERR:-read failed}" > "$WORK/hold/$name.failed"; }
     done 3<<< "$out"
   done
 }

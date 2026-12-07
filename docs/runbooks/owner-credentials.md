@@ -215,8 +215,25 @@ the owner's `approve-pin` and the owner merge of a platform PR both run through 
   A fleet pin line is a platform image digest outside a comment: a `registry.chifor.me/strive/...@sha256:`
   reference, a `digest:` value in `ailab.yaml`, or a digest on a line with the provenance marker. Third-party
   digests (rclone, postgres, busybox, the hatchet chart) and pin lines the merge base already has do not count.
-  A refusal exits 3 with nothing minted, and names each held pin as `file:line`, its sha and the rule. The
-  rule's own tests are in `scripts/tests/test_fleet_pin_hold.py`.
+- **The digest must be the image its provenance names.** The comment alone is not trusted, because a new
+  digest could keep an old comment. For each changed digest, the gate reads `registry.chifor.me` anonymously:
+  the manifest (the linux/amd64 child of an index), then its config blob. Each answer must hash to the digest
+  that names it. The config label `org.opencontainers.image.revision` must equal the line's provenance sha. A
+  mismatch, a missing label, or a registry that does not answer refuses (fail closed). This applies to
+  allow-listed commits too. A values digest's image is its `image:` block's `registry` and `repository` when
+  set, else `registry.chifor.me/strive/<top-level key>` (`keycloakSync` is `keycloak-realm-sync`), as in
+  platform's `pin_bump.py`.
+- **A changed platform image reference must be a digest.** The gate refuses any of these:
+  - a `<host>/strive/...` reference without `@sha256:`, such as a tag;
+  - in `ailab.yaml`, an `image:` value other than `{ digest: "sha256:..." }`;
+  - in `ailab.yaml`, an `image:` block's `tag`, `repository` or `registry`, or a `digest` that is not a digest;
+  - digest pins of a repository removed without as many added, for example a pin replaced by
+    `SET-BY-RENDERER` or deleted. A pin moved to another file is not a removal.
+
+  A deleted file is not read, so the pins in it are not counted.
+- A refusal exits 3 with nothing minted, and names each held line as `file:line`, its sha and the rule. The
+  rule's own tests are in `scripts/tests/test_fleet_pin_hold.py`; they run offline against a fake forge and a
+  fake content-addressed registry.
 
 Each change below is an ailab PR to the JSON file, reviewed and merged like any other. Record each one as a
 comment on ailab#2191.
@@ -239,7 +256,11 @@ What the hold does not cover: it binds only what runs through this script. Platf
 are not Gitea protected files, so a pin PR whose owner-ack is green can merge on the reviewers' approval without
 this script. `owner_ack.py` also protects only `providers/*.yaml`, `components/workers/*.yaml` and
 `components/keycloak-realm-seed/*.yaml`, one level deep. Pins under `deploy/components/workers/task-artifact-keyring/`
-or `deploy/components/e2e/` need no acknowledgement at all.
+or `deploy/components/e2e/` need no acknowledgement at all. The operator's decision on ailab#2191 (2026-12-07)
+closes these on the platform side, and the state stays `armed` until those measures are in place:
+- `OWNER_ACK_USERS` is `chifor` alone during the hold;
+- the owner-ack check and its workflow become protected files;
+- owner-ack matches the pin directories recursively.
 
 ### Incident 2026-10-07: platform #2149 merged by a "read-only" check
 

@@ -15,6 +15,7 @@ every run first proves that bash resolves kubectl, curl and git to the fakes, an
 otherwise, before the script starts. The environment also breaks the real tools (no kubeconfig, a dead HTTPS
 proxy, no system or global git config), in case anything still reached one.
 """
+import hashlib
 import json
 import os
 import shutil
@@ -50,10 +51,22 @@ MERGE_BASE = "7" * 40
 BEFORE = "b" * 40  # an ancestor of FROZEN
 AFTER = "a" * 40   # built after the frozen point
 WORKER = "deploy/components/workers/workflow-worker.yaml"
+OLD_DIGEST = "sha256:" + "1" * 64
 
 
-def worker_pin(digit, sha):
-    return f"          image: registry.chifor.me/strive/workflow@sha256:{digit * 64} # platform main @ sha-{sha}"
+def worker_pin(digest, sha):
+    return f"          image: registry.chifor.me/strive/workflow@{digest} # platform main @ sha-{sha}"
+
+
+def oci_image(revision, repo="strive/workflow"):
+    """A single-arch image on the fake registry.chifor.me whose config carries REVISION as its
+    org.opencontainers.image.revision label: (digest, {registry path: body}), every digest the body's sha256."""
+    def sha(body):
+        return "sha256:" + hashlib.sha256(body.encode()).hexdigest()
+    cfg = json.dumps({"config": {"Labels": {"org.opencontainers.image.revision": revision}}})
+    man = json.dumps({"schemaVersion": 2, "mediaType": "application/vnd.oci.image.manifest.v1+json", "layers": [],
+                      "config": {"mediaType": "application/vnd.oci.image.config.v1+json", "digest": sha(cfg)}})
+    return sha(man), {f"/v2/{repo}/manifests/{sha(man)}": man, f"/v2/{repo}/blobs/{sha(cfg)}": cfg}
 
 FAKE_GIT = textwrap.dedent(f"""\
     #!/usr/bin/env bash
@@ -142,6 +155,14 @@ RESPOND_PY = STATE_HELPERS + textwrap.dedent("""\
         print(code)
         print(obj if isinstance(obj, str) else json.dumps(obj))
         sys.exit(0)
+    # registry.chifor.me, read by the fleet-pin hold: anonymous only (a credential or a body is a failure)
+    if url.startswith("https://registry.chifor.me/"):
+        if auth != "none" or body or method != "GET":
+            reply(400, {"message": "the registry read was not an anonymous GET"})
+        found = SC.get("registry", {}).get(path[len("https://registry.chifor.me"):])
+        if found is None:
+            reply(404, {"errors": [{"code": "MANIFEST_UNKNOWN"}]})
+        reply(200, found)
     if auth in ("none", "revoked"):
         reply(401, {"message": "invalid token"})
     if path == "/user":
@@ -429,7 +450,8 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         self.assertEqual(self.mints(), [])
         self.assertEqual(self.owner_calls(), [])
         calls = [e for e in self.events() if e.startswith("CALL ")]
-        self.assertTrue(calls and all(e.startswith("CALL ws GET ") for e in calls), calls)
+        self.assertTrue(calls and all(e.startswith(("CALL ws GET ", "CALL none GET https://registry.chifor.me/v2/"))
+                                      for e in calls), calls)
 
     def test_without_execute_it_is_a_dry_run(self):
         self.scenario(merge_responses=[[405, {"message": "Changed protected files"}], [200, ""]])
@@ -785,9 +807,11 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         self.assert_refused_without_minting(r)
 
     # -- the W8 fleet-pin hold (ailab#2191; scripts/fleet_pin_hold.py has the rule's own tests) ----------------
-    def hold_kw(self, to_sha, holds):
-        """Scenario parts for a platform PR that moves the workflow worker pin to an image built at TO_SHA."""
-        base = "spec:\n" + worker_pin("1", "0" * 40) + "\n"
+    def hold_kw(self, to_sha, holds, built_from=None):
+        """Scenario parts for a platform PR that moves the workflow worker pin to an image whose provenance comment
+        says TO_SHA and whose revision label is BUILT_FROM (default: the same commit)."""
+        digest, registry = oci_image(built_from or to_sha)
+        base = "spec:\n" + worker_pin(OLD_DIGEST, "0" * 40) + "\n"
         return {
             "holds": holds,
             "pr": {"number": 7, "state": "open", "merged": False, "draft": False, "title": "deploy: pin",
@@ -795,9 +819,13 @@ class GiteaOwnerMergeTest(unittest.TestCase):
             "pr_files": [{"filename": WORKER, "status": "changed",
                           "raw_url": f"https://git.chifor.me/cchifor/platform/raw/commit/{HEAD}/{WORKER}"}],
             "raw": {f"{MERGE_BASE}:{WORKER}": base,
-                    f"{HEAD}:{WORKER}": base.replace(worker_pin("1", "0" * 40), worker_pin("2", to_sha))},
+                    f"{HEAD}:{WORKER}": base.replace(worker_pin(OLD_DIGEST, "0" * 40), worker_pin(digest, to_sha))},
             "ancestors": [BEFORE],
+            "registry": registry,
         }
+
+    def registry_calls(self):
+        return [e for e in self.events() if "registry.chifor.me" in e]
 
     def hold_reads(self):
         return [e for e in self.events() if "w8-fleet-pin-hold.json" in e]
@@ -811,6 +839,7 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         self.assertEqual(len(self.hold_reads()), 3)
         self.assertFalse([e for e in self.events()
                           if e.endswith(("/pulls/7/files", "/commits")) or "/platform/raw/" in e])
+        self.assertEqual(self.registry_calls(), [])
         self.assertEqual(len(self.mints()), 2)
         self.assertEqual(self.merge_bodies(), [{"Do": "merge", "head_commit_id": HEAD}])
 
@@ -836,10 +865,49 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         self.pin_scenario(**self.hold_kw(BEFORE, [ACTIVE]))
         r = self.run_script("platform", "7", HEAD, "--approve-pin", polls="6")
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("1 changed fleet pin line(s), none held (1 before the frozen point)", r.stdout)
+        self.assertIn("1 changed fleet pin line(s), none held (1 before the frozen point; every digest's "
+                      "org.opencontainers.image.revision is its provenance)", r.stdout)
         self.assertEqual(len(self.mints()), 2)
         self.assertEqual(self.merge_bodies(), [{"Do": "merge", "head_commit_id": HEAD}])
         self.assert_no_secret_in_argv_or_output(r)
+
+    def test_hold_active_reads_the_registry_anonymously_and_refuses_a_digest_its_provenance_does_not_name(self):
+        # the comment names an ancestor of the frozen point, the image was built after it
+        self.scenario(statuses=[green(**{ACK: "failure", GATE: "failure"})],
+                      **self.hold_kw(BEFORE, [ACTIVE], built_from=AFTER))
+        r = self.run_script("platform", "7", HEAD, "--approve-pin", execute=False)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn(f"has org.opencontainers.image.revision={AFTER}, not the provenance sha-{BEFORE}", r.stderr)
+        calls = self.registry_calls()
+        self.assertEqual(len(calls), 2, calls)  # the manifest, then its config
+        self.assertTrue(all(e.startswith("CALL none GET https://registry.chifor.me/v2/strive/workflow/") for e in calls))
+        reg_argv = [a for a in self.read("argv.curl") if "registry.chifor.me" in a]
+        self.assertEqual(len(reg_argv), 2)
+        for argv in reg_argv:
+            self.assertTrue(argv.startswith("-q "), argv)
+            self.assertIn("--proto =https", argv)
+            self.assertIn("--max-redirs 0", argv)
+            self.assertNotIn("Authorization", argv)
+            self.assertNotIn("@-", argv, "no header is read from stdin: nothing to send")
+        self.assert_nothing_but_reads()
+
+    def test_hold_active_refuses_when_the_registry_cannot_confirm_the_digest(self):
+        self.scenario(statuses=[green(**{ACK: "failure", GATE: "failure"})],
+                      **dict(self.hold_kw(BEFORE, [ACTIVE]), registry={}))
+        r = self.run_script("platform", "7", HEAD, "--approve-pin", execute=False)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn("registry.chifor.me did not serve strive/workflow manifests/", r.stderr)
+        self.assertIn("(HTTP 404)", r.stderr)
+
+    def test_hold_active_refuses_a_digest_turned_into_a_tag(self):
+        kw = self.hold_kw(BEFORE, [ACTIVE])
+        kw["raw"][f"{HEAD}:{WORKER}"] = "spec:\n          image: registry.chifor.me/strive/workflow:latest\n"
+        self.scenario(statuses=[green(**{ACK: "failure", GATE: "failure"})], **kw)
+        r = self.run_script("platform", "7", HEAD, "--approve-pin", execute=False)
+        self.assertEqual(r.returncode, 3, r.stdout + r.stderr)
+        self.assertIn(f"{WORKER}:2 names the platform image registry.chifor.me/strive/workflow:latest without a "
+                      "digest", r.stderr)
+        self.assertEqual(self.registry_calls(), [])
 
     def test_hold_activated_during_the_wait_stops_before_the_merge(self):
         # armed at the start and before the approve-pin, active by the time the merge is due
