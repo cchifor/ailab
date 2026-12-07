@@ -1,7 +1,7 @@
 # Written by scripts/edge/gateway.py apply: the UniFi objects the edge reconciler owns.
 # Commit after every apply. Never edit IDs by hand: use --adopt / --forget.
 controller:
-  cert_sha256: 55ef62f960610952c987555690ac1c5493ae57c8a87911c6ec7130863e4c4b0b
+  cert_sha256: 6911f85d6446aab15bca2d143339aeb6b4c6957b7619fc657d6bb402c36ebe66
   site: default
   url: https://192.168.1.152
 dhcp_network:

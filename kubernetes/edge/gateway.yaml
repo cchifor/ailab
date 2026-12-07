@@ -11,13 +11,13 @@
 version: 1
 vendor: unifi
 controller:
-  url: https://192.168.1.152 # Cloud Key Gen2 Plus, UniFi Network 10.6.109 (2026-10-27)
+  url: https://192.168.1.152 # Cloud Key Gen2 Plus (SSD unit, restored 2026-12-07), UniFi Network 11.1.61
   site: default
   # SHA-256 of the controller's TLS certificate (self-signed by UniFi OS). TLS is checked against this
   # pin, not skipped. If the Cloud Key regenerates its certificate, the reconciler refuses until this
   # is updated: read the new value with `python3 scripts/edge/gateway.py fingerprint` and compare it
   # with the UniFi OS console before trusting it.
-  cert_sha256: 55ef62f960610952c987555690ac1c5493ae57c8a87911c6ec7130863e4c4b0b
+  cert_sha256: 6911f85d6446aab15bca2d143339aeb6b4c6957b7619fc657d6bb402c36ebe66
 
 # The LAN the VIP lives on. The reconciler keeps the VIP (hostnames.yaml `vip`) out of the DHCP range,
 # and refuses an apply that would put it back in.
