@@ -4,11 +4,9 @@ metadata:
   name: relay-k8s-1
   namespace: flux-system
 spec:
-  # 2026-12-07: suspended for the planned decommission of installation 16f1c5c8 (owner decision: uninstall and pair
-  # fresh on Relay v0.18.6; v0.18.5's pods are refused under ailab's globalDefault PriorityClass). Runbook I7: stop
-  # reconciliation in Git, then `relay-connector cluster uninstall`, then remove the tree in the next install PR.
-  # 2026-12-08: the uninstalled render is removed (the wrapper builds nothing); the install PR for installation
-  # be2f52b7 adds its render. Stays suspended until that installation's activation PR.
+  # Suspended while the fresh render of installation be2f52b7 (Relay v0.18.6, renderer v4, PriorityClass
+  # relay-be2f52b7-pods) is staged; the activation PR unsuspends it after the enrollment-token check (runbook I5).
+  # Installation 16f1c5c8 was uninstalled on 2026-12-07 (runbook I7).
   suspend: true
   interval: 10m
   retryInterval: 2m

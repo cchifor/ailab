@@ -1,0 +1,23 @@
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "RoleBinding",
+  "metadata": {
+    "labels": {
+      "relay.chifor.me/installation-id": "be2f52b7-b336-4aeb-b7ff-3cce49ecea96"
+    },
+    "name": "relay-be2f52b7-agent-slot",
+    "namespace": "relay-be2f52b7-s03"
+  },
+  "roleRef": {
+    "apiGroup": "rbac.authorization.k8s.io",
+    "kind": "Role",
+    "name": "relay-be2f52b7-agent-slot"
+  },
+  "subjects": [
+    {
+      "kind": "ServiceAccount",
+      "name": "relay-be2f52b7-agent",
+      "namespace": "relay-be2f52b7-control"
+    }
+  ]
+}

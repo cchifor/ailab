@@ -1,0 +1,47 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+resources:
+  - 00-namespace-cluster-relay-be2f52b7-control.json
+  - 00-namespace-cluster-relay-be2f52b7-s00.json
+  - 00-namespace-cluster-relay-be2f52b7-s01.json
+  - 00-namespace-cluster-relay-be2f52b7-s02.json
+  - 00-namespace-cluster-relay-be2f52b7-s03.json
+  - 00-namespace-cluster-relay-be2f52b7-s04.json
+  - 10-serviceaccount-relay-be2f52b7-control-relay-be2f52b7-agent.json
+  - 10-serviceaccount-relay-be2f52b7-control-relay-be2f52b7-egress-proxy.json
+  - 20-clusterrole-cluster-relay-be2f52b7-agent.json
+  - 20-clusterrolebinding-cluster-relay-be2f52b7-agent.json
+  - 20-configmap-relay-be2f52b7-control-relay-be2f52b7-agent-config.json
+  - 20-configmap-relay-be2f52b7-control-relay-be2f52b7-egress-proxy.json
+  - 20-configmap-relay-be2f52b7-control-relay-be2f52b7-hub-ca.json
+  - 20-configmap-relay-be2f52b7-control-relay-be2f52b7-pause.json
+  - 20-networkpolicy-relay-be2f52b7-control-relay-be2f52b7-agent-egress.json
+  - 20-networkpolicy-relay-be2f52b7-control-relay-be2f52b7-egress-proxy-ingress.json
+  - 20-networkpolicy-relay-be2f52b7-s00-relay-be2f52b7-slot-egress.json
+  - 20-networkpolicy-relay-be2f52b7-s01-relay-be2f52b7-slot-egress.json
+  - 20-networkpolicy-relay-be2f52b7-s02-relay-be2f52b7-slot-egress.json
+  - 20-networkpolicy-relay-be2f52b7-s03-relay-be2f52b7-slot-egress.json
+  - 20-networkpolicy-relay-be2f52b7-s04-relay-be2f52b7-slot-egress.json
+  - 20-priorityclass-cluster-relay-be2f52b7-pods.json
+  - 20-resourcequota-relay-be2f52b7-s00-relay-be2f52b7-s00.json
+  - 20-resourcequota-relay-be2f52b7-s01-relay-be2f52b7-s01.json
+  - 20-resourcequota-relay-be2f52b7-s02-relay-be2f52b7-s02.json
+  - 20-resourcequota-relay-be2f52b7-s03-relay-be2f52b7-s03.json
+  - 20-resourcequota-relay-be2f52b7-s04-relay-be2f52b7-s04.json
+  - 20-role-relay-be2f52b7-control-relay-be2f52b7-agent-control.json
+  - 20-role-relay-be2f52b7-s00-relay-be2f52b7-agent-slot.json
+  - 20-role-relay-be2f52b7-s01-relay-be2f52b7-agent-slot.json
+  - 20-role-relay-be2f52b7-s02-relay-be2f52b7-agent-slot.json
+  - 20-role-relay-be2f52b7-s03-relay-be2f52b7-agent-slot.json
+  - 20-role-relay-be2f52b7-s04-relay-be2f52b7-agent-slot.json
+  - 20-rolebinding-relay-be2f52b7-control-relay-be2f52b7-agent-control.json
+  - 20-rolebinding-relay-be2f52b7-s00-relay-be2f52b7-agent-slot.json
+  - 20-rolebinding-relay-be2f52b7-s01-relay-be2f52b7-agent-slot.json
+  - 20-rolebinding-relay-be2f52b7-s02-relay-be2f52b7-agent-slot.json
+  - 20-rolebinding-relay-be2f52b7-s03-relay-be2f52b7-agent-slot.json
+  - 20-rolebinding-relay-be2f52b7-s04-relay-be2f52b7-agent-slot.json
+  - 20-service-relay-be2f52b7-control-relay-be2f52b7-egress-proxy.json
+  - 20-validatingadmissionpolicy-cluster-relay-be2f52b7-pod-contract.json
+  - 20-validatingadmissionpolicybinding-cluster-relay-be2f52b7-pod-contract.json
+  - 90-deployment-relay-be2f52b7-control-relay-be2f52b7-agent.json
+  - 90-deployment-relay-be2f52b7-control-relay-be2f52b7-egress-proxy.json
