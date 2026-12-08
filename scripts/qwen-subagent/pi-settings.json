@@ -1,0 +1,7 @@
+{
+  "defaultProjectTrust": "never",
+  "compaction": {
+    "enabled": true,
+    "modelOverrides": { "router/qwen3.8-27b": { "reserveTokens": 77824, "keepRecentTokens": 20000 } }
+  }
+}

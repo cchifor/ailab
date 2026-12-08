@@ -673,4 +673,19 @@ The items that waited on calendar time were closed on evidence available now. Ea
   - The QNAP model files.
   - Releasing `.45`/`.46`. They stay reserved until 2027-01-07, as planned.
 
+### 12-08 Pi switch and decisions (owner: "switch the agent to pi now", "release the changes now", "on QNAP models, keep them")
+
+- **The qwen sub-agent recipe now runs Pi**, `@earendil-works/pi-coding-agent` 1.8.0, pinned. It replaces opencode in
+  `scripts/qwen-subagent/`:
+  - `pi-models.json.template` sets `maxTokens` 49152 and reads the key with `!cat '<path>'`.
+  - `pi-settings.json` sets `compaction.reserveTokens` 77824.
+  - The runner calls `pi -p --offline` with the brief on stdin.
+  - The probe, the deadlines, the watcher and the Haiku handoff are unchanged.
+- **Checks before release:**
+  - The suite passes under Git Bash and on Linux in Docker Compose.
+  - A live Windows run returned `outcome=ok` and wrote its file; the key was absent from every output.
+  - On the wire, 1.8.0 sends `max_tokens` 49152.
+  - Not yet run on 1.8.0: the polling2/runbook2 acceptance briefs.
+- **The QNAP model files are kept** (owner). `.45`/`.46` stay reserved until 2027-01-07.
+
 <!-- codex-review-status: finalized -->

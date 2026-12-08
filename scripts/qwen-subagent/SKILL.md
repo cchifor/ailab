@@ -2,13 +2,13 @@
 name: qwen-subagent
 description: >-
   Hand a self-contained, well-specified, low-risk task to the estate's local Qwen model (qwen3.8-27b on the LLM
-  router) through opencode, with an availability check and hard deadlines. Use ONLY when the user explicitly asks to
+  router) through the Pi coding agent, with an availability check and hard deadlines. Use ONLY when the user explicitly asks to
   give a task to Qwen or "the local model" and the task is mechanical and fully described: write named files,
   apply a known edit, produce a doc from given facts. Do NOT use for debugging, investigation, design, or any task
   that needs broad repository context or judgment; do those yourself or with a Claude sub-agent.
 ---
 
-# Qwen sub-agent (opencode on the router)
+# Qwen sub-agent (Pi on the router)
 
 Qwen is cheap and runs outside your subscription quota, but it is slower and weaker than Claude, and the machines
 behind it are powered off about 20:00-06:00Z. On 2026-12-05 a session spent 2.5 h on Qwen tasks that Haiku then did in
@@ -40,17 +40,17 @@ echo "exit $?"; cat "$OUT/outcome.txt"; tail -50 "$OUT/transcript.log"
 ```
 
 Run it with `run_in_background: true` when you have other work; it can take up to 45 minutes. Exit codes:
-0 ok, 10 unavailable (no capacity: use Haiku), 11 no-progress, 12 deadline, 13 opencode failed, 14 misconfigured
+0 ok, 10 unavailable (no capacity: use Haiku), 11 no-progress, 12 deadline, 13 pi failed (an error, or the final
+answer stopped at the output limit), 14 misconfigured
 (the probe got 400/401/403/404: a wrong key or setup, not a capacity problem; read `transcript.log`, fix it, do not just switch
 to Haiku silently and report it), 130 interrupted (the agent tree is killed), 2 usage.
 
-What the script does for you, if you must run opencode by hand: render `opencode.json.template` (the key is
-referenced as `{file:<path>}`, never inline), then
+What the script does for you, if you must run Pi by hand: put `pi-settings.json` and the rendered
+`pi-models.json.template` (as `models.json`; the key is `"!cat '<key file>'"`, never inline) in a private directory, then
 
 ```bash
-OPENCODE_CONFIG=<rendered.json> OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX=49152 \
-  opencode run --model router/qwen3.8-27b "<brief>" < /dev/null
+pi -p --offline --no-approve --no-extensions --no-skills --no-prompt-templates --no-mcp   --agent-dir <that dir> --session-dir <outdir>/session --provider router --model qwen3.8-27b < brief.md
 ```
 
-`< /dev/null` is required (opencode otherwise waits on stdin) and so is the env var (opencode caps output at 32000
-otherwise, below what Qwen's thinking can use in one turn). Never print or paste the router key.
+Pi must be `@earendil-works/pi-coding-agent` 1.8.0. The deprecated `@mariozechner/pi-coding-agent` caps output at
+32000 tokens whatever `maxTokens` says, below what Qwen's thinking can use in one turn. Never print or paste the router key.
