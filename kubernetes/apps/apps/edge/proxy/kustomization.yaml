@@ -7,6 +7,8 @@ resources:
   - daemonset.yaml
   - services.yaml
   - networkpolicy.yaml
+  # Egress grants for the in-cluster callers of the cluster_access hosts (ADR 0040 amendment 2026-12-08).
+  - cluster-egress.yaml
   - podmonitor.yaml
 configMapGenerator:
   # The hash suffix rolls the DaemonSet on every config change. The namespace is set here on

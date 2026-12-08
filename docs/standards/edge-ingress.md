@@ -46,6 +46,7 @@ it and fails CI on any violation. Every entry MUST declare:
 | `backend` | URL (+ TLS and Host options) or a fixed response | where requests go |
 | `routes` | ordered path rules | exceptions: path guards, splits, restricted paths |
 | `lan_dns` | bool | the gateway serves a local record for it |
+| `cluster_access` | bool, optional (default false) | admits the cluster tier (pods) besides the LAN on the direct listener (§5.3); `auth: native`, not `access_gated`, not admin-tier; also listed in `lan-hosts.json` as `cluster_hosts` |
 | `smoke` | expected anonymous outcome | what the smoke test asserts |
 
 Validation MUST reject:
@@ -56,6 +57,9 @@ Validation MUST reject:
 - an `access_gated` host with `auth: none`. In tunnel mode such a host is served to every trusted
   source on the direct listener with no Access in front, so it needs `authelia` or `native` auth
   whatever its mode;
+- `cluster_access: true` on an `access_gated` host, a private host, a host with `restricted_paths`
+  or a host that is not `auth: native`, and `cluster_sources` that are not CIDRs or that overlap the
+  LAN tier;
 - `auth: none` on a private host, unless its backend is a fixed `respond` (no upstream: the canary,
   which must be able to rehearse every mode).
 
@@ -113,7 +117,7 @@ and `cloudflared` in their NetworkPolicy.
 
 ### 5.3 Private access
 
-Source trust is decided by the **TCP peer only**, never by a header. There are two tiers.
+Source trust is decided by the **TCP peer only**, never by a header. There are three tiers.
 
 - **LAN**: 192.168.0.0/23, 192.168.50.0/24 (Trusted VLAN), 192.168.99.0/24 (Mgmt VLAN) and the VPN
   range, **minus** the gateway 192.168.0.1 (the NAT-loopback source) and the Talos node addresses.
@@ -125,8 +129,18 @@ Source trust is decided by the **TCP peer only**, never by a header. There are t
   even with the right Host. People's devices take DHCP addresses (.52 and up) or sit on the Trusted
   and Mgmt VLANs. **Private hosts, `access_gated` hosts in tunnel mode and restricted paths** are
   served only to this tier.
+- **Cluster**: the pod CIDR (`cluster_sources`, 10.244.0.0/16). Pods reach the VIP with their own pod
+  IP (no SNAT; measured 2026-12-08), so they are not in the LAN. A host with `cluster_access: true`
+  admits LAN **or** cluster sources on the **direct listener only** (`@not_lan_or_cluster`); every
+  other host refuses them. It exists so in-cluster callers of `router` and `relay` skip Cloudflare,
+  whose ~125 s origin timeout cuts long non-streaming calls (ADR 0040, amendment 2026-12-08). The tier
+  is disjoint from the LAN, never reaches the admin tier, and the tunnel listener and the HTTP redirect
+  never see it. `cluster_access` is allowed only on `auth: native`, non-`access_gated`, non-admin
+  hosts (not private, no `restricted_paths`): the host must authenticate every request itself.
+  The hosts are also listed as `cluster_hosts` in `kubernetes/edge/lan-hosts.json`, which the Talos
+  node host entries read to resolve them to the VIP.
 
-The registry (`trusted_sources`, `admin_sources`) holds both lists, and the renderer turns each tier
+The registry (`trusted_sources`, `admin_sources`, `cluster_sources`) holds the lists, and the renderer turns each tier
 into explicit CIDRs. Every new path into the LAN (a VLAN, a VPN, a loopback) MUST be measured before it
 is trusted, and a new lab static MUST land inside `.2`–`.51` (docs/network-plan.md), which keeps it out
 of the admin tier by construction.

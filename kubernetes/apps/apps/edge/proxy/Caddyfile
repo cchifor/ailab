@@ -92,6 +92,7 @@ https://:8443 {
 	import edge_log
 	@not_lan not remote_ip 192.168.0.0/32 192.168.0.2/31 192.168.0.4/30 192.168.0.8/29 192.168.0.16/28 192.168.0.32/29 192.168.0.40/32 192.168.0.44/31 192.168.0.46/32 192.168.0.50/31 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24
 	@not_admin not remote_ip 192.168.0.38/32 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24
+	@not_lan_or_cluster not remote_ip 192.168.0.0/32 192.168.0.2/31 192.168.0.4/30 192.168.0.8/29 192.168.0.16/28 192.168.0.32/29 192.168.0.40/32 192.168.0.44/31 192.168.0.46/32 192.168.0.50/31 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24 10.244.0.0/16
 	@uri_unsafe vars_regexp {http.request.orig_uri} `(?i)^[^?]*(\.\.|/\./|/\.$|;|%2e|%2f|%5c|%25|%3b|\\)`
 	@h_alertmanager host alertmanager.chifor.me
 	@h_api host api.chifor.me
@@ -361,7 +362,7 @@ https://:8443 {
 		}
 		handle @h_relay {
 			route {
-				respond @not_lan 403
+				respond @not_lan_or_cluster 403
 				reverse_proxy http://relay.relay.svc.cluster.local:80 {
 					import edge_upstream
 				}
@@ -369,7 +370,7 @@ https://:8443 {
 		}
 		handle @h_router {
 			route {
-				respond @not_lan 403
+				respond @not_lan_or_cluster 403
 				reverse_proxy http://llm-router-edge.llm-router.svc.cluster.local:80 {
 					import edge_upstream
 				}
