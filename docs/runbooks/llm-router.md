@@ -28,7 +28,7 @@ Manifests: `kubernetes/apps/apps/llm-router/` (wired into the apps Kustomization
 - Requests 100m CPU/384Mi memory; limits 2 CPU/1280Mi memory (Assistant image jobs: see the comment in router.yaml). May schedule on the existing `dedicated=agent` worker pool; no existing taints, cordons or workloads were changed.
 - `llm-router-data`: 5Gi RWO `qnap-iscsi`, mounted at `/data`, SQLite `/data/router.sqlite`. **Never move WAL onto NFS.**
 - `router-releases`: 2Gi RWX `nfs-csi`, retained for legacy release archives and rollback only. It is no longer mounted into the live router. The CI-built OCI image carries application code and frozen production dependencies; there is no dependency install at startup.
-- NetworkPolicy admits :8787 only from the `llm-router-edge` pods (cloudflared reaches the router through them). Egress permits cluster DNS, public HTTPS (RFC1918 excluded), seat hosts in the namespace on :8791, and the mgmt LAN `192.168.0.0/24` on the model-server ports only (8080, 8081, 18020, 11434, 1234, 8000; 8082 was dropped with the retired ailab llama-swap LXCs, 2026-12-08, ADR 0044).
+- NetworkPolicy admits :8787 only from the `llm-router-edge` pods (cloudflared reaches the router through them). Egress permits cluster DNS, public HTTPS (RFC1918 excluded), seat hosts in the namespace on :8791, and the mgmt LAN `192.168.0.0/24` on the model-server ports only (8080, 8081, 8082, 18020, 11434, 1234, 8000).
 
 ### Legacy staged-release procedure
 
@@ -5082,9 +5082,10 @@ router keeps only the cloud qwen route `qwen3.8-27b`.
   - `GET /admin/v1/health/upstreams` no longer probes `.45` or `.46`.
 - **Gate (router-ab, qwen providers).**
   - Before: `qwen` and `qwen-cloud1` PASS at 3 pairs. `qwen-cloud3` read RERUN at 3 pairs and PASSED at 6.
-  - After: see the A2 record in the plan's implementation notes (6 pairs, all three backends).
+  - After: PASS at 6 pairs on all three backends (`qwen`, `qwen-cloud1`, `qwen-cloud3`), 2026-12-08 07:44Z.
 - **Rollback.** `PUT` the two objects saved in `docs/runbooks/evidence/ai-lxc-retirement-2026-12/router-accounts-removed-rev2904.json`
   back into `accounts` (whole document, `If-Match` on the current revision). This only helps while the LXCs exist;
   after the destroy, the rollback is the rebuild in ADR 0044.
 - **Network discovery** cannot re-add them: it scans only when asked, and its results are suggestions. Its `servers`
-  entries for `:8082` are removed in the same change as this record.
+  entries for `:8082` and the router's 8082 egress go in a separate change, merged in a quiet window because editing
+  `ROUTER_PLUGIN_CONFIG` restarts the router. They have no effect now that the accounts are gone.

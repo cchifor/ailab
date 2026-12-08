@@ -27,3 +27,17 @@ There are no secrets in these files; they were grepped for password, api_key, to
    packages and the `llama` user on a fresh CT.
 3. Restore the router accounts, the LiteLLM, dsh and Open WebUI entries, and the router's 8082 egress and discovery.
 4. Run the router-ab gate.
+
+**The destroy (2026-12-08 ~07:45Z).**
+- Run from the main checkout, after `tofu init -upgrade` (bpg/proxmox 0.125.1). A saved `plan -destroy` showed exactly
+  3 resources: `ai_llm["ai-llm-2"]`, `ai_llm["ai-llm-3"]` and `debian_tmpl`. That plan was applied: 3 destroyed, and
+  `tofu state list` is now empty.
+- Checked on the hosts:
+  - ai-node2 runs no containers.
+  - ai-node3 runs only the registry CT 5005.
+  - `pvesm list local-lvm` shows no `vm-500[23]` volume.
+  - registry-lxc's own template (`registry-debian-13-…`) is still present.
+- MemAvailable (Prometheus): ai-node2 was 26.9 GiB at 06:15Z and 25.3 GiB at 07:45Z; ai-node3 was 30.8 and then
+  33.7 GiB. The model was lazy and not resident, so the destroy freed only the LXC baselines and the two 160 GiB
+  volumes. Normal workload movement explains node2's drop.
+- No ai-node was rebooted, drained or reconfigured.

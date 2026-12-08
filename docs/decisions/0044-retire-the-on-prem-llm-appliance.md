@@ -43,8 +43,10 @@ Retire the on-prem LLM appliance entirely; keep only the cloud qwen.
 4. The two LXCs were stopped, their in-container state preserved, then destroyed with `tofu destroy` of
    `kubernetes/infra/ai-lxc` from the main checkout (2026-12-08).
 5. This change removes the module, `scripts/lxc-exec.py` (the LXC provisioner), `scripts/fetch-models.sh` and
-   `scripts/bench-llm.py`, the router's port-8082 discovery and egress entries, and the docs that described the
+   `scripts/bench-llm.py`, and the docs that described the
    appliance as live. `bench/README.md` and `bench/results/` stay as history.
+   The router's port-8082 discovery and egress entries go in a separate change, merged in a quiet window because
+   editing `ROUTER_PLUGIN_CONFIG` restarts the router; they have no effect once the accounts are gone.
 6. `pve_lxc_fstrim_enabled` is `false` on ai-node2 (no containers left). ai-node3 keeps it: the registry CT 5005
    shares that sweep.
 
