@@ -289,3 +289,18 @@ reloads Caddy within 5 minutes of a valid new pair. Alerts:
   - 443 -> 192.168.0.51:443 (`ailab-edge-https`, from P3).
 - **Removed 2026-10-27**: the dead 443 -> .250 (`k8s`) and 22 -> .68 (`git`) forwards. The DHCP pool
   then started at .50 (cloud-ci-11's static address) and now starts at .52.
+
+## In-cluster callers of the cluster_access hosts (router, relay)
+
+Since 2026-12-08, pods resolve `router.chifor.me` and `relay.chifor.me` to the VIP: Talos static hosts, from
+`kubernetes/edge/lan-hosts.json` `cluster_hosts`. A pod in a namespace that restricts egress needs a grant to the
+edge-proxy pods on 8443, in `kubernetes/apps/apps/edge/proxy/cluster-egress.yaml`. Without one, its calls time out.
+That happened to the Strive Assistant on 2026-12-08, 20:03-20:10Z.
+
+- **Before adding a caller,** or after any deploy that adds one, run `just edge-callers-audit`. It is read-only and
+  uses the live cluster. It lists every caller and exits 1 on a BLOCKED one.
+- **Workloads that only name a host in config,** and never call it, go in `scripts/edge/cluster-callers-ignore.txt`,
+  with the reason.
+- **Pods with a `hostAliases` entry** do not use the VIP. A restricted pod whose containers set `HTTPS_PROXY` is OK only as an
+  assumption (Node fetch ignores the variable by default), so give real callers a direct grant. The audit also models
+  CiliumNetworkPolicy and CiliumClusterwideNetworkPolicy egress rules.

@@ -1,0 +1,7 @@
+# Workloads that NAME a cluster_access host (router.chifor.me, relay.chifor.me) in their config but never CALL it, so
+# they need no egress grant. Read by scripts/edge/audit-cluster-callers.py. One `namespace/name  # why` per line.
+keycloak/keycloak                        # realm redirect URIs / web origins for the router and relay clients
+llm-router/llm-router                    # its own public URL (issuer, links); trust.json holds static keys, no fetch
+relay-internal-tls/relay-hub-tls         # Caddy site address for the in-cluster TLS endpoint it serves
+relay-internal-tls/relay-router-tls      # Caddy site address for the in-cluster TLS endpoint it serves
+relay-*-control/relay-*-egress-proxy     # a Relay installation's egress proxy: pins relay/router to the in-cluster TLS endpoints (10.96.0.40/41), never the VIP
