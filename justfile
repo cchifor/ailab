@@ -298,6 +298,11 @@ edge-dns-apply *args:
     python scripts/edge/render.py --check
     tofu -chdir=kubernetes/infra/cloudflare apply {{args}}
 
+# Every in-cluster caller of a cluster_access host (router, relay) can reach the edge proxy (live cluster, read-only).
+# Exit 1 lists a BLOCKED caller: give it a grant in kubernetes/apps/apps/edge/proxy/cluster-egress.yaml.
+edge-callers-audit *args:
+    python scripts/edge/audit-cluster-callers.py {{args}}
+
 # Smoke every registry host through the VIP 192.168.0.51 with SNI/Host set, from a LAN host.
 # `just edge-smoke --as untrusted` from a pod or other non-trusted source expects 403 for every
 # host that is not direct.
@@ -306,7 +311,7 @@ edge-smoke *args:
 
 # The renderer's and the reconciler's unit tests, and the docker runtime fixture (the pinned Caddy).
 edge-test:
-    python -m unittest scripts.tests.test_edge_render scripts.tests.test_edge_gateway scripts.tests.test_estate_provision_matrix
+    python -m unittest scripts.tests.test_edge_render scripts.tests.test_edge_gateway scripts.tests.test_estate_provision_matrix scripts.tests.test_edge_audit_callers
     python scripts/tests/edge_runtime.py
 
 # The home gateway (UniFi) half: kubernetes/edge/gateway.yaml + the lan_dns hosts. `plan` prints the
