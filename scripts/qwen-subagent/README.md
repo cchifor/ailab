@@ -73,7 +73,7 @@ the no-progress deadline is off. `-k` is optional when `QWEN_KEY_CMD` is set.
 | `QWEN_PROBE_TIMEOUT_S` | 100 | above the router queue's 80 s |
 | `QWEN_OUTPUT_TOKEN_MAX` | 49152 | Pi `maxTokens`; the compaction reserve follows |
 | `QWEN_SKIP_PROBE` | 0 | skip the probe |
-| `QWEN_CONFINE` | `auto` | `bwrap` (read-only root; writable worktree, outdir, config dir, `$TMPDIR`; network shared), `none`, or `auto` (bwrap on Linux when it exists and starts, and not inside a sandboxed Codex parent). Pi only |
+| `QWEN_CONFINE` | `auto` | `bwrap` (read-only root; writable worktree, outdir, config dir, `$TMPDIR`; network shared), `required` (bwrap, except inside a sandboxed Codex parent, where that sandbox applies; exit 14 if bwrap cannot start), `none`, or `auto` (bwrap on Linux when it exists and starts, and not inside a sandboxed Codex parent). Pi only |
 | `QWEN_OUTCOME_TO` | `stdout` | where the outcome line is printed; `outcome.txt` is always written |
 | `QWEN_SLOTS` / `QWEN_SLOT_DIR` | 0 / `~/.local/state/qwen-agent/slots` | at most N concurrent runs (flock); a full house is `busy`, exit 10. Without `flock`: warned, unlimited |
 
