@@ -185,6 +185,12 @@ class Terminators(unittest.TestCase):
     def test_ailab_k8s_1_proxy_pins_the_terminators_cluster_ips(self):
         # The proxy dials relay.chifor.me and router.chifor.me only at its pinned addresses; they must be these
         # terminators' ClusterIPs, or its ingress rule here admits a proxy that never reaches them.
+        wrapper = yaml.safe_load((ROOT / "kubernetes/apps/relay-k8s-1/kustomization.yaml").read_text())
+        if wrapper["resources"] == []:
+            # Only while the wrapper declares the between-installations state (it builds nothing): the next
+            # install PR lists `rendered` again and makes this check unconditional. Any other state, including a
+            # missing rendered tree that the wrapper still lists, fails below.
+            self.skipTest("relay-k8s-1 builds nothing between installations")
         config = json.loads(json.loads(K8S1_PROXY_CONFIG.read_text())["data"]["config.json"])
         pinned = {e["host"]: e["pinnedAddresses"] for e in config["exceptions"]}
         self.assertEqual(pinned, {public: [ip] for public, ip, *_ in ENDPOINTS.values()})
