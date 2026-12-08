@@ -77,7 +77,7 @@
   when: lan_direct_dns_enabled | bool
 
 # Through systemd-resolved (not nss `files`): the daemon whose docker0 stub the containers query.
-- name: systemd-resolved answers the router with the VIP
+- name: The systemd-resolved daemon answers the router with the VIP
   ansible.builtin.command: resolvectl query -4 --legend=no router.chifor.me
   register: lan_direct_dns_check
   changed_when: false
