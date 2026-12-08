@@ -20,12 +20,19 @@ spec:
   groups:
     - name: edge-direct-callers
       rules:
-        # Any policy drop towards an edge-proxy pod. A caller that is cut off retries, so the counter keeps
-        # moving and this fires within a scrape or two. A single stray drop fires once and resolves.
+        # Any policy drop towards an edge-proxy pod. The per-pod series only appears with the first drop, and
+        # increase() ignores a series' first sample, so the second arm catches a series that is NEW in the last
+        # 10m (its first drops); the first arm catches drops on a series that already existed. Either way it
+        # fires within a scrape of the drop, and resolves 10m after the drops stop.
         - alert: EdgeDirectCallerDropped
           expr: |
             sum by (source) (
               increase(hubble_drop_total{reason="POLICY_DENIED", destination=~"edge/edge-proxy-.+"}[10m])
+            ) > 0
+            or
+            sum by (source) (
+              hubble_drop_total{reason="POLICY_DENIED", destination=~"edge/edge-proxy-.+"}
+                unless hubble_drop_total{reason="POLICY_DENIED", destination=~"edge/edge-proxy-.+"} offset 10m
             ) > 0
           labels: { severity: warning }
           annotations:

@@ -34,6 +34,34 @@ tests:
               runbook_url: "https://git.chifor.me/cchifor/ailab/src/branch/main/docs/runbooks/edge-ingress.md#in-cluster-callers-of-the-cluster_access-hosts-router-relay"
 
   - interval: 1m
+    name: a series that first appears already holding its only drop still fires, then resolves
+    input_series:
+      # absent for 5 minutes, then a single drop (the counter's first sample is 1) that never repeats
+      - series: 'hubble_drop_total{reason="POLICY_DENIED", protocol="TCP", source="relay-infra-control/agent-1", destination="edge/edge-proxy-8pqvd"}'
+        values: "_x5 1+0x25"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: EdgeDirectCallerDropped
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: EdgeDirectCallerDropped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              source: relay-infra-control/agent-1
+            exp_annotations:
+              summary: "relay-infra-control/agent-1: traffic to the edge proxy is dropped by network policy"
+              description: >-
+                relay-infra-control/agent-1 is being refused by its own egress policy when it connects to the edge
+                proxy (TCP 8443). It resolves router or relay .chifor.me to the edge VIP, and its calls time out.
+                Add a grant for it in kubernetes/apps/apps/edge/proxy/cluster-egress.yaml; `just edge-callers-audit`
+                lists every caller and the policies that select it.
+              runbook_url: "https://git.chifor.me/cchifor/ailab/src/branch/main/docs/runbooks/edge-ingress.md#in-cluster-callers-of-the-cluster_access-hosts-router-relay"
+      - eval_time: 20m
+        alertname: EdgeDirectCallerDropped
+        exp_alerts: []
+
+  - interval: 1m
     name: a scrape target down for 15m fires; a healthy one does not
     input_series:
       - series: 'up{job="hubble-metrics", instance="192.168.0.41:9965"}'
