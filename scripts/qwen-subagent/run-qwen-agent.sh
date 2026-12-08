@@ -79,7 +79,7 @@ kill_tree() { # the agent, its process group (when setsid made one) and every de
 cleanup() { rm -rf "$cfgdir"; }
 on_signal() { [ -n "$pid" ] && kill_tree; echo "outcome=interrupted exit=130" > "$out/outcome.txt"; exit 130; }
 trap cleanup EXIT
-trap on_signal INT TERM
+trap on_signal INT TERM HUP QUIT   # HUP: a backgrounded wrapper usually dies of it when its session goes
 
 finish() { # <outcome> <exit code>
   echo "outcome=$1 exit=$2 model=$MODEL worktree=$dir transcript=$out/transcript.log" | tee "$out/outcome.txt"
@@ -104,20 +104,22 @@ if [ "${QWEN_SKIP_PROBE:-0}" != 1 ]; then
   rm -f "$cfgdir/hdr" "$cfgdir/probe.json"
 fi
 
-# 2. config from the template; only the key file's PATH goes in (sed-escaped).
-esc=$(printf '%s' "$key" | sed 's/[\&|]/\&/g')
-sed "s|__ROUTER_KEY_FILE__|$esc|" "$TEMPLATE" > "$cfgdir/opencode.json" || exit 2
+# 2. config from the template; only the key file's PATH goes in, as a JSON-escaped string. Plain bash string
+#    surgery (no sed/awk replacement syntax, where & and backslash are special).
+tpl=$(cat "$TEMPLATE") || exit 2
+esc=${key//\\/\\\\}; esc=${esc//\"/\\\"}
+printf '%s\n' "${tpl%%__ROUTER_KEY_FILE__*}$esc${tpl#*__ROUTER_KEY_FILE__}" > "$cfgdir/opencode.json" || exit 2
 
 # 3. run opencode (stdin closed: it must not wait for input), in its own process group where setsid exists.
 marker="$cfgdir/marker"; : > "$marker"
 export OPENCODE_CONFIG="$cfgdir/opencode.json"
 export OPENCODE_EXPERIMENTAL_OUTPUT_TOKEN_MAX="${QWEN_OUTPUT_TOKEN_MAX:-49152}"
 cd "$dir" || exit 2
-if command -v setsid >/dev/null 2>&1; then
-  setsid "$OPENCODE" run --model "router/$MODEL" "$brief" < /dev/null > "$out/transcript.log" 2>&1 &
-else
-  "$OPENCODE" run --model "router/$MODEL" "$brief" < /dev/null > "$out/transcript.log" 2>&1 &
-fi
+# Backstop that outlives this script (SIGKILL): coreutils timeout ends the agent at the total deadline + 5 s
+# (the watcher below normally fires first). Without timeout (stock macOS) only the watcher enforces it.
+guard=(); command -v timeout >/dev/null 2>&1 && guard=(timeout -k 60 "$((TOTAL + 5))")
+launch=(); command -v setsid >/dev/null 2>&1 && launch=(setsid)
+${launch[@]+"${launch[@]}"} ${guard[@]+"${guard[@]}"} "$OPENCODE" run --model "router/$MODEL" "$brief" < /dev/null > "$out/transcript.log" 2>&1 &
 pid=$!
 
 # 4. watch: a file created or modified in the worktree (not .git, node_modules, our own output or config dirs) is progress.
@@ -131,5 +133,6 @@ while kill -0 "$pid" 2>/dev/null; do
   if [ $((SECONDS - last)) -ge "$NOPROG" ]; then kill_tree; wait "$pid" 2>/dev/null; finish no-progress 11; fi
 done
 wait "$pid"; rc=$?
+[ "$rc" -eq 124 ] && finish deadline 12
 [ "$rc" -eq 0 ] && finish ok 0
 finish failed 13

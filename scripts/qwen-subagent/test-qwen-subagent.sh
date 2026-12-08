@@ -85,6 +85,44 @@ for _ in $(seq 1 20); do [ -s "$O/child.pid" ] && break; sleep 0.5; done
 kill -TERM "$W"; wait "$W" 2>/dev/null; RC=$?
 if [ "$RC" = 130 ] && gone "$O/child.pid"; then ok "SIGTERM to the wrapper: exit 130, child gone"; else bad "SIGTERM rc=$RC"; fi
 
+sigtest() { # <signal> <expected exit>: send it to a running wrapper; its agent child must be gone
+  N=$((N + 1)); O="$T/out-$N"; mkdir -p "$O"
+  env FAKE_MODE=child FAKE_OUT="$O" OPENCODE_BIN="$T/fake-opencode" QWEN_SKIP_PROBE=1 QWEN_POLL_S=1 QWEN_NOPROGRESS_S=50 \
+    bash "$HERE/run-qwen-agent.sh" -C "$T/wt" -p x -k "$T/key" -o "$O/o" >/dev/null 2>&1 &
+  W=$!
+  for _ in $(seq 1 20); do [ -s "$O/child.pid" ] && break; sleep 0.5; done
+  kill -"$1" "$W"; wait "$W" 2>/dev/null; RC=$?
+  if [ "$RC" = "$2" ] && gone "$O/child.pid"; then ok "SIG$1 to the wrapper: exit $2, child gone"; else bad "SIG$1 rc=$RC"; fi
+}
+sigtest HUP 130
+# (no QUIT test: bash starts background jobs with SIGQUIT ignored, so a backgrounded wrapper never sees it)
+
+echo "SIGKILL of the wrapper: the timeout backstop still ends the agent at the total deadline"
+if command -v timeout >/dev/null 2>&1; then
+  N=$((N + 1)); O="$T/out-$N"; mkdir -p "$O"
+  env FAKE_MODE=child FAKE_OUT="$O" OPENCODE_BIN="$T/fake-opencode" QWEN_SKIP_PROBE=1 QWEN_POLL_S=1 QWEN_NOPROGRESS_S=50 QWEN_TOTAL_DEADLINE_S=3 \
+    bash "$HERE/run-qwen-agent.sh" -C "$T/wt" -p x -k "$T/key" -o "$O/o" >/dev/null 2>&1 &
+  W=$!
+  for _ in $(seq 1 20); do [ -s "$O/child.pid" ] && break; sleep 0.5; done
+  kill -KILL "$W"; wait "$W" 2>/dev/null
+  CP=$(cat "$O/child.pid"); sleep 1
+  kill -0 "$CP" 2>/dev/null && alive_at_1s=1 || alive_at_1s=0
+  sleep 10
+  if [ "$alive_at_1s" = 1 ] && ! kill -0 "$CP" 2>/dev/null; then ok "agent child outlived the wrapper, then ended by the deadline"; else bad "backstop (alive_at_1s=$alive_at_1s)"; fi
+else echo "  skip: no timeout command"; fi
+
+echo "key path with special characters"
+for name in 'we&ird | dir' 'q"uote\back'; do
+  KD="$T/$name"
+  if ! mkdir -p "$KD" 2>/dev/null || ! cp "$T/key" "$KD/key" 2>/dev/null; then echo "  skip: this filesystem cannot hold '$name'"; continue; fi
+  N=$((N + 1)); O="$T/out-$N"; mkdir -p "$O"
+  env FAKE_MODE=ok FAKE_OUT="$O" OPENCODE_BIN="$T/fake-opencode" QWEN_SKIP_PROBE=1 QWEN_POLL_S=1 \
+    bash "$HERE/run-qwen-agent.sh" -C "$T/wt" -p x -k "$KD/key" -o "$O/o" >/dev/null 2>&1; RC=$?
+  # jq takes the expected string from the environment: no quoting layer in the test itself
+  if [ "$RC" = 0 ] && EXPECT="{file:$(cd "$KD" && pwd)/key}" jq -e '.provider.router.options.apiKey == env.EXPECT' "$O/seen-config.json" >/dev/null
+  then ok "config apiKey intact for '$name'"; else bad "config for '$name' (rc=$RC)"; fi
+done
+
 echo "probe (fake HTTP server; it records only whether Authorization was sent)"
 cat > "$T/srv.js" <<'JS'
 const http = require('http'), fs = require('fs');

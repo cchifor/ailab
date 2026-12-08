@@ -34,7 +34,8 @@ bash ~/.claude/skills/qwen-subagent/run-qwen-agent.sh -C <worktree> -f brief.md 
 Writes `<outdir>/transcript.log` and `<outdir>/outcome.txt` (one line: `outcome=ok|unavailable|no-progress|deadline|failed`).
 Exit codes: 0 ok, 10 unavailable (503/429/CAPACITY_UNAVAILABLE/connection error), 11 no-progress, 12 deadline, 13 failed,
 14 misconfigured (probe got 400/401/403/404; the response body is appended to `transcript.log`, never the key), 130 interrupted, 2 usage.
-On a deadline or a signal the whole agent process tree is killed. `-k` and `-o` may be relative; a `-o` inside the
+On a deadline or a signal (INT, TERM, HUP) the whole agent process tree is killed. As a backstop that survives SIGKILL of
+the wrapper, opencode also runs under `timeout` (total deadline + 5 s) where `timeout` exists (not stock macOS). `-k` and `-o` may be relative; a `-o` inside the
 worktree is ignored by the progress check. Tunables (env):
 `QWEN_TOTAL_DEADLINE_S` (2700), `QWEN_NOPROGRESS_S` (900), `QWEN_POLL_S` (10), `QWEN_OUTPUT_TOKEN_MAX` (49152).
 
