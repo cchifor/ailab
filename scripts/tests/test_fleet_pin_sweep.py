@@ -50,6 +50,7 @@ class World:
         self.raw = {}          # (ref, path) -> text
         self.ancestors = {OLD, BEFORE}  # pin commits that are ancestors of FROZEN
         self.registry = dict(REG.bodies)  # registry.chifor.me: path -> body
+        self.own = {}          # commit -> its own changed files (GET /git/commits/<sha>?files=true)
         self.fail = set()      # path fragments whose read fails with HTTP 502
         self.reads = []
 
@@ -64,10 +65,16 @@ class World:
                 todo.extend(parents.get(c, []))
         return seen
 
-    def merge(self, number, changes, unmapped=False, title=None):
+    def merge(self, number, changes, unmapped=False, title=None, extra=()):
         """CHANGES: [(path, text before, text merged)], and the PR head's text when it differs (a branch merged
-        while behind main): (path, before, merged, at the PR head)."""
+        while behind main): (path, before, merged, at the PR head). EXTRA: changes the merge commit makes that its
+        PR does not list (a direct push marked as the PR's manual merge): (path, before, merged)."""
         first, prhead, m = self.main, sha_of(f"head-{number}"), sha_of(f"merge-{number}")
+        # the commit's own files, as Gitea lists them against its first parent
+        self.own[m] = [{"filename": c[0], "status": "added" if c[1] is None else "modified"}
+                       for c in list(changes) + list(extra) if c[1] != c[2]]
+        for path, before, merged in extra:
+            self.raw[(first, path)], self.raw[(m, path)] = before, merged
         self.commits[:0] = [{"sha": m, "parents": [{"sha": first}, {"sha": prhead}]},
                             {"sha": prhead, "parents": [{"sha": sha_of(f"branch-point-{number}")}]}]
         self.main = m
@@ -102,6 +109,10 @@ class World:
         if m:
             pr = self.pulls.get(m.group(1))
             return (json.dumps(pr), None) if pr else (None, "HTTP 404")
+        m = re.fullmatch(re.escape(API) + r"/git/commits/([0-9a-f]{40})\?stat=false&verification=false&files=true", path)
+        if m:
+            files = self.own.get(m.group(1))
+            return (json.dumps({"sha": m.group(1), "files": files}), None) if files is not None else (None, "HTTP 404")
         m = re.fullmatch(re.escape(API) + r"/pulls/(\d+)(/files)?", path)
         if m and int(m.group(1)) in self.prs:
             pr, files = self.prs[int(m.group(1))]
@@ -246,6 +257,49 @@ class SweepDriverTest(unittest.TestCase):
         self.assertEqual(lines[1], f"UNMAPPED {m}: the commit's PR #11 is not merged, so this main commit is not its "
                                    "merge; judge it by hand")
         self.assertFalse([r for r in w.reads if "/pulls/11" in r], "an unmerged PR is not judged")
+
+    def test_a_commit_that_changes_files_outside_its_pr_is_held(self):
+        # reviewer-claude on #2207: "mark as manually merged" can attach a directly pushed commit to a benign PR
+        # (merge_commit_sha matches). The commit's own files are judged, and any file its PR does not list holds it.
+        w = World(hold())
+        m = w.merge(11, [clean_change()], extra=[held_change()])
+        lines, code = self.run_sweep(w)
+        self.assertEqual(code, 1, lines)
+        self.assertTrue(lines[1].startswith(f"HELD #11 {m[:12]} deploy: change 11: rule: commit changes files outside "
+                                            f"its PR ({WORKER}), so it is not that PR's merge alone"), lines[1])
+        self.assertIn(f"{WORKER}:3 sha-{AFTER} is not frozen_main or an ancestor of it", lines[1])  # its pin, judged
+        self.assertEqual(lines[-1], "SUMMARY 0 OK, 1 not OK")
+        # an extra file with nothing held in it is still held: the commit is not the PR's merge alone
+        w = World(hold())
+        w.merge(11, [clean_change()], extra=[held_change(sha=BEFORE, digest=I_BEFORE)])
+        lines, code = self.run_sweep(w)
+        self.assertEqual(code, 1, lines)
+        self.assertIn("rule: commit changes files outside its PR", lines[1])
+        self.assertIn("1 before the frozen point", lines[1])
+
+    def test_a_merge_whose_files_are_its_prs_is_judged_over_its_own_files(self):
+        w = World(hold())
+        m = w.merge(11, [clean_change(), held_change(sha=BEFORE, digest=I_BEFORE)])
+        lines, code = self.run_sweep(w)
+        self.assertEqual(code, 0, lines)
+        self.assertTrue(lines[1].startswith(f"OK #11 {m[:12]} "), lines)
+        self.assertIn(f"GET {API}/git/commits/{m}?stat=false&verification=false&files=true", w.reads)
+        self.assertNotIn("outside its PR", lines[1])
+
+    def test_the_fleet_pin_pr_exemption_does_not_cover_files_outside_the_pr(self):
+        w = World(hold(fleet_pin_pr=11))
+        w.merge(11, [held_change()])  # the designated PR's own post-freeze pin: exempt
+        lines, code = self.run_sweep(w)
+        self.assertEqual(code, 0, lines)
+        self.assertIn("1 in the W8 fleet pin", lines[1])
+        w = World(hold(fleet_pin_pr=11))
+        w.merge(11, [held_change()],  # the same PR, but its merge commit also changes ailab.yaml
+                extra=[(VALUES, VALUES_BASE, VALUES_BASE.replace("  replicas: 1", "  replicas: 3"))])
+        lines, code = self.run_sweep(w)
+        self.assertEqual(code, 1, lines)
+        self.assertIn(f"rule: commit changes files outside its PR ({VALUES})", lines[1])
+        self.assertNotIn("#11 is the designated W8 fleet-pin PR", lines[1])  # the exemption is withheld
+        self.assertIn(f"{WORKER}:3 sha-{AFTER} is not frozen_main or an ancestor of it", lines[1])
 
     def test_each_merge_is_judged_in_its_own_place(self):
         w = World(hold())

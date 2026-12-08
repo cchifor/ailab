@@ -266,8 +266,11 @@ comment on ailab#2191.
 **The sweep (detective control).** `scripts/fleet-pin-sweep.sh [--since <sha>]` judges every platform PR merged
 into platform `main` after the record's `frozen_main` (or `<sha>`) by the gate's own rule. It honours `allow`
 and `fleet_pin_pr` the way the gate does, and prints one line per merge: `OK`, or `HELD` with `file:line`, the sha
-and the rule. It judges what each merge put on `main`, its first parent against the merge commit, over the PR's
-files. It reads the record from ailab `main` as the gate does. It makes only reads, as `workstation-bot` and
+and the rule. It judges what each merge put on `main`: its first parent against the merge commit, over the
+commit's own changed files. A commit counts only when the PR it maps to is merged with exactly that commit as its
+merge. A commit that changes a file its PR does not list is `HELD` (rule: commit changes files outside its PR),
+and `fleet_pin_pr` does not cover it: Gitea's "mark as manually merged" can attach a directly pushed commit to
+any PR. It reads the record from ailab `main` as the gate does. It makes only reads, as `workstation-bot` and
 anonymously from the registry, and holds no owner token. If the record is not `active`, it prints that and exits 0.
 Exit 1 means a merge is `HELD`, a `main` commit has no merged PR (`UNMAPPED`), or a read failed (fail closed).
 Run it at every bus-watch re-arm while the hold is active. A `HELD` line means a pin got past the gate: revert

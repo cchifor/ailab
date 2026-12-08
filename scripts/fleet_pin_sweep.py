@@ -6,9 +6,12 @@ active, this judges every commit on platform main's first-parent history after S
 frozen_main). Each one must be the merge of a platform PR. GET /commits/<sha>/pull finds the PR, but proves only
 an association: the PR is accepted only when it is merged with exactly this commit as its merge_commit_sha, and
 anything else is UNMAPPED. That PR is judged by the gate's own rule, fleet_pin_hold.evaluate(), with fleet_pin_pr
-and `allow` treated exactly as the gate treats them. What is judged is what the merge put on main: its first
-parent against the merge commit, over the PR's files. (Platform merges branches that are behind main, so the PR
-head alone would show main's newer lines as reversed changes.)
+and `allow` treated exactly as the gate treats them. What is judged is what the commit put on main: its first
+parent against the commit, over the commit's OWN changed files (GET /git/commits/<sha>?files=true, which Gitea
+computes against the first parent). (Platform merges branches that are behind main, so the PR head alone would
+show main's newer lines as reversed changes.) A commit that changes any file its PR's file list does not name is
+HELD (rule: commit changes files outside its PR), and fleet_pin_pr's exemption does not apply to it: Gitea's
+"mark as manually merged" can attach a directly pushed commit to any PR.
 
 Protocol, as for fleet_pin_hold.py: `fleet_pin_sweep.py DIR [--since SHA]` reads files in DIR (it also makes one
 directory per PR and merge commit there, with a copy of the record) and prints either read requests, one per line
@@ -16,7 +19,8 @@ directory per PR and merge commit there, with a copy of the record) and prints e
 scripts/fleet-pin-sweep.sh runs it again, or its report: one line per main commit, then `SUMMARY ...` and
 `EXIT <code>`. A line is
   OK #<pr> <merge> <title>: ...        nothing the merge changed is held
-  HELD #<pr> <merge> <title>: ...      a pin got past the gate: the gate's refusal, with file:line, sha and rule
+  HELD #<pr> <merge> <title>: ...      a pin got past the gate: the gate's refusal, with file:line, sha and rule;
+                                       or the commit changes files outside its PR
   READFAIL #<pr> | <merge>: ...        a read it needs failed
   UNMAPPED <merge>: ...                no PR merged as that main commit (a direct push?)
 EXIT is 1 when any line is not OK, or the sweep itself cannot run (fail closed); 0 otherwise, and when the
@@ -116,17 +120,38 @@ def sweep(d, since=None):
                 + ", so this main commit is not its merge; judge it by hand")
             continue
         key = f"pr-{n}-{m}"  # one PR, one merge commit: two commits never share a base and a head
+        # What the commit itself changed (Gitea: its first parent against it), and what its PR changed. A commit
+        # that changes a file its PR does not (a direct push marked as the PR's manual merge) is held, and the PR's
+        # fleet_pin_pr exemption does not cover it.
+        own = read("GET", f"{key}-commit.json", f"{PLATFORM}/git/commits/{m}?stat=false&verification=false&files=true")
+        prfiles = read("PAGES", f"{key}-files.jsonl", f"{PLATFORM}/pulls/{n}/files")
+        if own is None or prfiles is None:
+            continue
+        own = json.loads(own).get("files")
+        listed = [f for line in prfiles.splitlines() if line.strip() for f in json.loads(line)]
+        if not isinstance(own, list) or type(pr.get("changed_files")) is not int or len(listed) < pr["changed_files"]:
+            lines.append(f"READFAIL #{n} {m[:12]} {title}: cannot read the commit's own files or the PR's complete "
+                         "file list")
+            continue
+        status = {"added": "added", "removed": "deleted", "modified": "changed"}
+        files = [{"filename": f.get("filename"), "status": status.get(f.get("status"), f.get("status"))} for f in own]
+        in_pr = {p for f in listed for p in (f.get("filename"), f.get("previous_filename")) if p}
+        outside = sorted({f["filename"] for f in files} - in_pr)
         sub = os.path.join(d, key)
         if not os.path.isdir(sub):
             os.makedirs(sub)
             with open(os.path.join(sub, "hold.json"), "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)  # the record this sweep read, for the gate's rule
-        out = hold.step(sub, n, prhead, base_ref=parents[m][0], head_ref=m)
+        out = hold.step(sub, n, prhead, base_ref=parents[m][0], head_ref=m, files=files, designate=not outside)
         if out[0].startswith(REQUESTS):
             reqs.extend(f"{kind} {key}/{rest}" for kind, rest in (line.split(" ", 1) for line in out))
             continue
         word, _, verdict = out[0].partition(" ")
         label = {"OK": "OK", "REFUSE": "HELD", "READFAIL": "READFAIL"}.get(word, "HELD")
+        if outside:
+            shown = ", ".join(outside[:5]) + (f" and {len(outside) - 5} more" if len(outside) > 5 else "")
+            label, verdict = "HELD", (f"rule: commit changes files outside its PR ({shown}), so it is not that PR's "
+                                      f"merge alone and fleet_pin_pr does not cover it | {verdict}")
         lines.append(f"{label} #{n} {m[:12]} {title}: {verdict}")
     if reqs:
         return reqs
