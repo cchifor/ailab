@@ -141,9 +141,10 @@ resource "kubernetes_manifest" "relay_worker_socklb_hostns" {
       defaults     = { "bpf-lb-sock-hostns-only" = "true" }
     }
   }
-  # First applied live on 2026-12-08 (server-side, field manager kustomize-controller) and imported into state.
+  # First applied live on 2026-12-08; field ownership was then moved to agent-nodes-tofu alone (no Flux inventory
+  # ever held it) and the object imported into state. No force_conflicts: a second owner surfaces as a plan error.
   field_manager {
-    force_conflicts = true
+    name = "agent-nodes-tofu"
   }
 }
 
