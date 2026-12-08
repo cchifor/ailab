@@ -707,13 +707,14 @@ The items that waited on calendar time were closed on evidence available now. Ea
     - through the LAN edge VIP (`--resolve ...:192.168.0.51`): **200 after 166 s**;
     - a 103 s call through Cloudflare succeeded.
     So the cut on this path is ~125 s, not the 100 s Cloudflare documents. The fix is LAN-direct DNS for LAN clients
-    (CI runners and their containers, cluster pods); it is designed under the owner's "only the external calls should
-    use Cloudflare".
+    (CI runners and their containers, cluster pods), per the owner's "only the external calls should use Cloudflare".
   - **The smoke lane (25 of 49 cases failing):** its fixture serves `/workflows` and `/data-sources`, but the tools
     read `/workflows/search` and `/data/sources`. Unknown paths return `[]`, so the agent saw an empty tenant. That is
     a harness defect, not agent behaviour.
   - No score baseline is taken from this run.
-  - The eval fixes were cross-checked with Fable and Codex. The smoke fixture repair is a platform PR. The 125 s cut
-    is fixed in ailab, by the LAN-direct DNS above.
+  - The eval fixes were cross-checked with Fable and Codex. Status when this was written (all open, in review):
+    - smoke fixture repair: platform #3482;
+    - the 125 s cut, for the CI runners and their containers: ailab #2217, rolling out host by host;
+    - for in-cluster pods: the edge cluster tier, ailab #2218, and the Talos static hosts, ailab #2219.
 
 <!-- codex-review-status: finalized -->
