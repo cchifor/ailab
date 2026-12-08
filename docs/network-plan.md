@@ -80,14 +80,14 @@ lease cloud-ci-11's static `.50`; the edge work moved it to `.52` and took `.51`
 | `.40` | Talos control-plane VIP (k8s API `:6443`) | — | `kubernetes/infra/variables.tf` |
 | `.41 / .42 / .43` | Talos control-plane VMs `talos-cp1/2/3` | 4001–4003 | `kubernetes/infra/variables.tf` |
 | `.44` | 🔒 **cloudlab** CI runner VM `cloud-ci-10` (cloud2, second; 2026-10-04) — was AI LLM LXC `ai-llm-1` (5001), destroyed 2026-10-02 | 6110 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
-| `.45 / .46` | AI LLM LXCs `ai-llm-2/3` | 5002–5003 | `kubernetes/infra/ai-lxc/variables.tf` |
+| `.45 / .46` | **released 2026-12-08** (ADR 0044), **reserved until 2027-01-07** — were the AI LLM LXCs `ai-llm-2/3` (5002–5003, destroyed with the retired `ai-lxc` module). Not free: a rollback rebuild needs them. They return to the pool after the window. | — | `kubernetes/infra/ai-lxc/` (removed; git history) |
 | `.47 / .48 / .49` | Talos agent-node VMs `agent-node-1/2/3` (ADR 0019) | 4301–4303 | `kubernetes/infra/agent-nodes/variables.tf` |
 | `.50` | 🔒 **cloudlab** CI runner VM `cloud-ci-11` (cloud2, third; 2026-10-04, disk on `local-nvme`) | 6111 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.51` | **Edge ingress VIP** — reserved 2026-10-27 for MetalLB pool `edge`, the `edge-proxy` front door for `*.chifor.me` (ADR 0040; deployed in its P2, and the gateway's WAN 443 forward points here from P3) | — | `kubernetes/apps/infrastructure/metallb-config/`, `kubernetes/edge/hostnames.yaml` |
 | `.52` | Talos relay-worker node `relay-worker-1` (ai-node3; the dedicated Relay worker pool, #1676). Provisioned 2026-11-08 after the DHCP pool start moved to `.53`. Its pod and VM egress is SNATed to this address, so it is in `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` like every Talos node | 4304 | `kubernetes/infra/agent-nodes/relay-workers.tf` (opt-in, gitignored `relay-workers.tfvars`) |
 | `.53`–`.1.254` | router DHCP pool (see the warning above: it also holds unreserved non-lab devices) | — | UniFi controller (`kubernetes/edge/gateway.yaml` from P3) |
 
-**Free static space: NONE** since 2026-10-12, when `.37`/`.39` went to the cloud1 CI runners
+**Free static space: NONE** since 2026-10-12 (`.45`/`.46` were released 2026-12-08 but stay reserved until 2027-01-07, ADR 0044), when `.37`/`.39` went to the cloud1 CI runners
 `cloud-ci-14`/`15` (they had been released 2026-10-10 with the test-env pool, ADR 0037). Before
 that there was none since 2026-10-04, when the last five — `.7`, `.12`, `.13`, `.44`, `.50` — went to the
 cloudlab CI runner VMs `cloud-ci-9..13`; `.29`, `.30` and `.32`–`.35` went to cloud runners on
@@ -100,7 +100,7 @@ change: above `.51` the edge would otherwise treat its pods as an admin source.
 
 > **Keep all lab static IPs inside `.2`–`.52`.** The DHCP pool starts at `.53` (applied 2026-11-08), so anything `.53`+
 > can be leased to a random client — exactly the collision that pushed the AI LXCs off `.51`–`.53`
-> into the static block (`kubernetes/infra/ai-lxc/variables.tf`).
+> into the static block (the retired `kubernetes/infra/ai-lxc/variables.tf`).
 
 ### WAN port forwards (UniFi UXG)
 

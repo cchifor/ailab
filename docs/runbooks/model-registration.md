@@ -63,8 +63,8 @@ Conventions the comments around the existing entries enforce, and the generator 
   to — `api_base`, and `model` where the two hosts advertise different served names (cloud2 serves
   `qwen3.8-27b`, cloud3 `qwen3.8-27b-w4a16`, the same weights) — plus host-side facts the request
   never sees, such as tensor-parallel width. That is a router-balanced HA/capacity pool, not two
-  engines — `qwen3.8-27b-ailab` (node2 + node3, 2026-09-16, identical `model` too) is the one such
-  pool today; `qwen3.8-27b-vllm-cloud` (cloud2 + cloud3, 2026-09-21) was the other until 2026-10-31,
+  engines — `qwen3.8-27b-ailab` (node2 + node3, 2026-09-16, identical `model` too) was one such
+  pool until it was retired on 2026-12-08 (ADR 0044); `qwen3.8-27b-vllm-cloud` (cloud2 + cloud3, 2026-09-21) was another until 2026-10-31,
   when cloud3's w4a16 copy was found answering with degenerate text (its TP=4 ran across the faulty GPU3) and
   retired, and is again since 2026-11-06 (cloud3 at TP=2 on GPU0+GPU2, flash-next retired). The comments on those entries
   carry the invariants: `model_info` byte-identical (the consumer generator de-duplicates

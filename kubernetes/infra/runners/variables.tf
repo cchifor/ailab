@@ -17,7 +17,7 @@ variable "pve_ssh_key_path" {
   default = "~/.ssh/id_ed25519"
 }
 
-# ---- Network (mgmt LAN; matches the Talos + ai-lxc modules) ----
+# ---- Network (mgmt LAN; matches the Talos + retired ai-lxc modules) ----
 variable "gateway" {
   type    = string
   default = "192.168.0.1"
@@ -48,7 +48,7 @@ variable "vm_datastore" {
 variable "image_datastore" {
   description = <<-EOT
     Datastore that holds the downloaded Ubuntu cloud image. qnap-nfs is shared + mounted on all
-    nodes (like the ai-lxc template), so the image downloads ONCE and every node's VM imports the
+    nodes (like the retired ai-lxc template), so the image downloads ONCE and every node's VM imports the
     same file. Its 'import' content type must be enabled (Datacenter -> Storage -> qnap-nfs ->
     Content) — VM disk import_from rejects an 'iso'-typed source.
   EOT
@@ -374,7 +374,7 @@ variable "runner_nodes" {
     # apply destroys it. It is the straight REVERT of the trade commit 1acd59cc made: that commit
     # retired node1's qwen3.8-27b instance and spent the freed memory on two new runners, in its own
     # words "turns a reservation that can never be met into two CI runners at the 10 GiB balloon
-    # floor". The reservation is being met again — see kubernetes/infra/ai-lxc/models.yaml — so the
+    # floor". The reservation is being met again — see the retired ai-lxc/models.yaml (git history before 2026-12-08) — so the
     # trade is being unwound, and this is the runner it created on node1.
     #
     # WHY THIS ONE AND NOT ci-runner-9, which is also on node1: ci-runner-9 is here by a LATER and
@@ -394,7 +394,7 @@ variable "runner_nodes" {
     # load is interchangeable and node3 is the only host with endurance, memory and CPU to spare.
     # Not back to ai-node2 (the 2026-09-07 reason above still holds). On ai-node3 it is PINNED at
     # 14 GiB (memory_mib = floor, no ballooning) so it costs node3 a fixed 14 GiB: node3's free memory
-    # is the reserve for qwen3.8-27b's ~22.45 GiB LAZY load (ai-lxc/models.yaml; ci-runner-7 was
+    # is the reserve for qwen3.8-27b's ~22.45 GiB LAZY load (the retired ai-lxc/models.yaml; ci-runner-7 was
     # retired for it), and node3's own floaters ci-runner-3/-6 stay the balloon slack. 14 GiB is what
     # it already ran at on ai-node1, so no regression for its jobs. Write cap 60 MiB/s = the node3
     # rule (D1d, above ci-runner-3): cp3 is the etcd leader. State: `tofu state rm` + `tofu import

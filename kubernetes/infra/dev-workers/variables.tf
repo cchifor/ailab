@@ -17,7 +17,7 @@ variable "pve_ssh_key_path" {
   default = "~/.ssh/id_ed25519"
 }
 
-# ---- Network (mgmt LAN; matches the Talos + ai-lxc + runners modules) ----
+# ---- Network (mgmt LAN; matches the Talos + retired ai-lxc + runners modules) ----
 variable "gateway" {
   type    = string
   default = "192.168.0.1"
@@ -81,7 +81,7 @@ variable "ubuntu_cloud_image_file" {
 # Interactive Claude Code + Codex + Docker dev boxes. BALLOONED memory (floating < dedicated): idle
 # workers sit near floating and only inflate to dedicated under load — important because the Strix
 # Halo nodes carve up to ~64 GiB for GPU VRAM and already run a 32 GiB (hard) Talos CP VM, the
-# ai-llm LXC, and a runner VM. See docs/runbooks/dev-workers.md for the per-node RAM budget.
+# ai-llm LXC (retired 2026-12-08, ADR 0044), and a runner VM. See docs/runbooks/dev-workers.md for the per-node RAM budget.
 variable "dev_worker_cores" {
   type    = number
   default = 8
@@ -154,7 +154,7 @@ variable "dev_worker_ssh_public_key" {
 # temporary key — a bare map-key edit would be destroy + create, and Proxmox cannot rename a vmid.
 # IPs: consecutive .8-.11 (.12 and .13 freed 2026-09-23 / 2026-09-21; free static block, inside the .2-.50 reserve, below the router DHCP pool at
 # .51 — no router change needed). vmids 42xx band (4201, 4202, 4204, 4205; 4203 and 4206 retired) don't collide (Talos 4001-4003, runners
-# 4101-4105, AI LXC 5001-5003, registry 5004). NOTE: cloud-init sets the IP at create and
+# 4101-4105, AI LXC 5001-5003 (retired), registry 5004). NOTE: cloud-init sets the IP at create and
 # lifecycle.ignore_changes=[initialization] means editing `ip` here is DOCUMENTATION ONLY — the live IP
 # was changed in-guest (netplan), see docs/runbooks/dev-workers.md. The 2nd worker per node fits because
 # the rarely-used heavyweight LLMs on node2/node3 are idle-unloaded (llama-swap) — see ai-model-swap.md.

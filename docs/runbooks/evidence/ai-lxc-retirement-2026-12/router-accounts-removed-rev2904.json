@@ -1,0 +1,56 @@
+{
+ "revision_before": 2904,
+ "removed_accounts": [
+  {
+   "id": "lan-192.168.0.45-8082",
+   "name": "192.168.0.45:8082",
+   "provider": "local",
+   "access": "local",
+   "namespace": "default",
+   "enabled": true,
+   "status": "ready",
+   "baseUrl": "http://192.168.0.45:8082/v1",
+   "concurrency": 4,
+   "windows": [],
+   "allowedModels": [
+    "qwen3.8-27b-ailab"
+   ],
+   "capabilities": {
+    "tools": true,
+    "structuredOutput": true,
+    "vision": false,
+    "maxOutputTokens": true
+   },
+   "visionModels": [
+    "qwen3.8-27b-ailab"
+   ],
+   "systemMessages": "merge"
+  },
+  {
+   "id": "lan-192.168.0.46-8082",
+   "name": "192.168.0.46:8082",
+   "provider": "local",
+   "access": "local",
+   "namespace": "default",
+   "enabled": true,
+   "status": "ready",
+   "baseUrl": "http://192.168.0.46:8082/v1",
+   "exposeModels": false,
+   "concurrency": 4,
+   "windows": [],
+   "allowedModels": [
+    "qwen3.8-27b-ailab"
+   ],
+   "capabilities": {
+    "tools": true,
+    "structuredOutput": true,
+    "vision": false,
+    "maxOutputTokens": true
+   },
+   "visionModels": [
+    "qwen3.8-27b-ailab"
+   ],
+   "systemMessages": "merge"
+  }
+ ]
+}

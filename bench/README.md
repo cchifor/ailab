@@ -1,5 +1,7 @@
 # LLM carve-vs-GTT tok/s benchmark
 
+> **Retired 2026-12-08 (ADR 0044).** The benchmark target (the on-prem llama.cpp LXCs) and the harness `scripts/bench-llm.py` were removed. This README and `bench/results/` are kept as history; the script is in git history before that date.
+
 Measures decode + prefill **tok/s** for the Strix Halo heavyweight models over the *live*
 `llama-server` `/completion` path, so it can be run **identically before and after** the BIOS UMA
 (VRAM carve) change to quantify any carve→GTT performance penalty.

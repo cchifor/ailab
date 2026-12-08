@@ -421,7 +421,7 @@ new policy and GC (`gcInterval` 1h, `gcDelay` 2h) reclaims the freed blobs withi
 >   `ls -l /var/lib/pve-lxc-fstrim/5005-rootfs.complete /var/lib/pve-lxc-fstrim/5005-mp0.complete` (the time of the
 >   last complete pass; a `.cursor` file there means a pass is still in progress), and the beacon
 >   `/var/lib/prometheus/node-exporter/pve_lxc_fstrim.prom` shows each volume's exit code (0). Read the result in
->   `journalctl -u pve-lxc-fstrim` and `lvs pve/vm-5005-disk-1 pve/data`. Supervised, so a multi-night first pass could neither keep 5003's volumes
+>   `journalctl -u pve-lxc-fstrim` and `lvs pve/vm-5005-disk-1 pve/data`. Supervised, so a multi-night first pass could neither keep the LLM LXC 5003's volumes (retired 2026-12-08, ADR 0044)
 >   waiting (never-completed volumes go first) nor trip `ProxmoxLxcTrimNotSucceeding` (50 h). On 2026-11-22 mp0 held
 >   ~234 GiB allocated for 227 GiB in use.
 > - **When the strive retention hold lifts** (bulk GC), run the same supervised passes the day after the first big

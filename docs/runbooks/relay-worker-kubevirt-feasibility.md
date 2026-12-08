@@ -143,7 +143,7 @@ about 1.6 GiB at the observed low point. All existing agent nodes host protected
 workloads and cannot be repurposed. These measurements supported the subsequent owner-approved
 24 GiB allocation recorded above; they are not runtime qualification evidence.
 
-**Before S7/S8:** the operator recommends temporarily stopping `llama-swap-qwen38` on
+**Before S7/S8** (as of 2026-11-08; LXC 5003 and its model service were retired 2026-12-08, ADR 0044, so this step no longer applies): the operator recommends temporarily stopping `llama-swap-qwen38` on
 LXC 5003, approved by the owner on 2026-11-08 with operator restoration afterwards, because its lazy model can otherwise consume another
 23.5 GiB of GTT. Record the stop/restore owner and restoration evidence before closing S7/S8. No existing model service is changed by this PR.
 

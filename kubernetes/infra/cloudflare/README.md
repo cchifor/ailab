@@ -2,7 +2,7 @@
 
 Manages the **`chifor.me` DNS CNAMEs** and (optionally) **Zero Trust Access** apps/policies/service-tokens
 for the lab, via the `cloudflare/cloudflare` v5 provider. A sibling root module to `../` (Talos) and
-`../ai-lxc/`, with its own local, gitignored state.
+`../ai-lxc/` (retired 2026-12-08, ADR 0044), with its own local, gitignored state.
 
 ## Ownership boundary (important)
 

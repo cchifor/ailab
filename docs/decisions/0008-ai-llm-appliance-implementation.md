@@ -1,5 +1,9 @@
 # ADR 0008 — AI LLM appliance: implementation + empirical refinements
 
+> **Superseded in part by ADR 0044 (2026-12-07).** The serving parts of this ADR (the llama.cpp/Vulkan LXC per node,
+> `kubernetes/infra/ai-lxc/`, the models on NFS) were retired 2026-12-08; the on-prem LLM appliance no longer exists. The
+> measurements below stay as the historical record.
+
 **Status:** ACCEPTED (2026-06-14) — daily driver live on all 3 nodes · **Date:** 2026-06-14
 **Extends:** ADR 0005 (GPU via LXC, keep Proxmox).
 
