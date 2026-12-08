@@ -164,6 +164,14 @@ class Audit(unittest.TestCase):
         rows = {(r[0], r[2], r[3]): r[4] for r in A.audit(w, [], [], HOSTS, [pol], {"relay-x-control": {"role": "other"}})}
         self.assertEqual(rows[("relay-x-control", "agent", "relay.chifor.me")], "OK")
 
+    def test_a_kubectl_failure_exits_2_not_1(self):
+        from unittest import mock
+        failed = mock.Mock(returncode=1, stdout="", stderr="the server has asked for the client to provide credentials")
+        with mock.patch.object(A.subprocess, "run", return_value=failed), mock.patch("sys.stderr"):
+            with self.assertRaises(SystemExit) as cm:
+                A.main([])
+        self.assertEqual(cm.exception.code, 2)
+
     def test_ignore_file_is_parsed(self):
         ignore = A.load_ignore()
         self.assertIn("keycloak/keycloak", ignore)

@@ -51,7 +51,9 @@ def kubectl_json(context, *args):
     out = subprocess.run(["kubectl", "--context", context, *args, "-o", "json"], capture_output=True, text=True,
                          encoding="utf-8")
     if out.returncode != 0:
-        raise SystemExit(f"kubectl {' '.join(args)} failed: {out.stderr.strip()[:300]}")
+        # exit 2, not SystemExit(str) (= 1): a failed lookup must not read as a BLOCKED caller
+        print(f"kubectl {' '.join(args)} failed: {out.stderr.strip()[:300]}", file=sys.stderr)
+        raise SystemExit(2)
     return json.loads(out.stdout)
 
 
