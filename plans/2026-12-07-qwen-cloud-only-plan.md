@@ -717,4 +717,66 @@ The items that waited on calendar time were closed on evidence available now. Ea
     - the 125 s cut, for the CI runners and their containers: ailab #2217, rolling out host by host;
     - for in-cluster pods: the edge cluster tier, ailab #2218, and the Talos static hosts, ailab #2219.
 
+### 12-08 plan CLOSED (owner: "only the external calls should use Cloudflare", "go ahead with b", "go ahead, finalize the work and close the plan")
+
+**The 125 s cut, root cause proven and fixed for every LAN client**
+- **Cause:** Cloudflare's origin timeout. The same non-streaming qwen call got 524 at 126 s through Cloudflare and 200
+  at 166 s through the LAN edge VIP .51.
+- **CI runners, ailab #2217** (merged; live on all 22: 8 ailab, 14 cloud):
+  - role `lan_direct_dns`: an `/etc/hosts` block from `kubernetes/edge/lan-hosts.json`, and a resolved stub on docker0;
+  - dockerd `dns` points at that stub, so containers get the same answers;
+  - each runner was drained, then verified: host and container resolve to .51, `/ready` returns 200.
+- **Pods: edge cluster tier, ailab #2218** (merged; ADR 0040 amendment):
+  - `cluster_sources: [10.244.0.0/16]`. Pods reach the VIP with their pod IP (measured, no SNAT).
+  - `cluster_access` is set on router and relay only. Only their direct-listener handlers changed; the tunnel listener
+    is byte-identical.
+  - Additive egress grants for strive-ailab deepagent, relay, specpulse and dsh.
+- **Pods: Talos static hosts, ailab #2219.** Applied from the approved head with saved plans, then merged:
+  - router and relay resolve to .51 on cp1-3 and agent-node-1..3;
+  - applied live (no reboot), and etcd stayed 3/3 in sync after each CP;
+  - both tofu modules show no drift afterwards;
+  - the relay worker is excluded (separate resource; its sandboxes keep their hostAliases).
+- **Verified:**
+  - Pods on agent-node-1 and cp1 resolve router and relay to .51 and get 200, while sso still goes through Cloudflare.
+  - Production Strive deepagent resolves `router.chifor.me` to 192.168.0.51 and `/ready` returns 200.
+  - A ~150 s non-streaming qwen call from deepagent by name: **HTTP 200 after 161 s** (resolved to 192.168.0.51; 30,000 completion tokens), where through Cloudflare it was 524 at 126 s.
+  - Talos host DNS answers from its cache before its static hosts, so the change takes effect once the public record's
+    300 s TTL expires.
+- **External clients unchanged:** all 27 public hosts through Cloudflare match the pre-change baseline, after the edge
+  change and again after Talos.
+- External callers still hit the ~125 s limit on non-streaming calls through Cloudflare. That is the follow-up below.
+
+**Validation: eval run 177869** (platform main, 15:57-16:17Z; LAN-direct runners plus platform #3482)
+- **qwen:** 63/63 calls completed, **0 cancelled**. 4 calls ran past 125 s, the longest 246 s; run 177155 had 10
+  cancelled at 125.0 s.
+- **Judge:** 0 401s (`claude-sub-opus` through the router).
+- **Smoke (full set):** **5 failed, 44 passed**; run 177155 had 25 failed. Fixture fixed in platform #3482. The
+  remaining 5 are real model routing, not harness drift:
+  - `create_app` goes to the forge path;
+  - `get_connection` and `get_data_source` are served by the merged `show_*` reads (#696);
+  - `move_step` used `update_step` twice;
+  - `update_step` stopped after reading.
+- **qwen lane:** routing 4/4. Autonomy goal_pass: 2 cases fail (grounded_workflow_summary, grounded_knowledge_answer);
+  run 177155 had 4.
+- **Full lane:** autonomy goal_pass 4 cases, and 1 workflow-authoring benchmark.
+- **Baseline:** this is the first run whose scores mean something. The nightly gate stays soft. Set
+  `nightly_scores.json` floors from this run and the next nightlies.
+
+**Also delivered today**
+- **Qwen sub-agent recipe on Pi 1.8.0, #2212:**
+  - The 32k output cap exists only in the deprecated `@mariozechner` package.
+  - `compaction.reserveTokens` is 77824.
+  - The key command is checked at runtime and rendered the same way on bash 3.2-5.2.
+- **Eval lanes through the router, platform #3472:** the direct summarizer path is fixed.
+- **Record correction, #2214:** B7b.
+- **QNAP model files:** kept (owner decision).
+
+**Status: CLOSED.** Open follow-ups, none blocking:
+- release `.45`/`.46` on 2027-01-07 (reservation);
+- dev-worker-4's `include` UNSUPPORTED_PARAMETER rejections;
+- the router journaling the upstream 400 body (needs design: router changes must be architected);
+- deepagent streaming its LLM calls, for callers that still go through Cloudflare;
+- the 5 smoke and the autonomy goal_pass results, as eval/product work;
+- the `nightly_scores.json` re-baseline.
+
 <!-- codex-review-status: finalized -->
