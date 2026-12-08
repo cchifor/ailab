@@ -19,5 +19,9 @@
     "status.chifor.me",
     "trueswarm.chifor.me",
     "vault.chifor.me"
+  ],
+  "cluster_hosts": [
+    "relay.chifor.me",
+    "router.chifor.me"
   ]
 }

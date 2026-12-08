@@ -44,9 +44,9 @@ KEY = "/certs/tls.key"
 PROM_TEXT = "text/plain; version=0.0.4; charset=utf-8"  # Prometheus text exposition format
 
 TOP_KEYS = {"version", "zone", "edge_default", "force_tunnel", "vip", "tunnel_id", "trusted_sources", "admin_sources",
-            "tunnel_trusted_proxies", "hosts"}
+            "cluster_sources", "tunnel_trusted_proxies", "hosts"}
 HOST_KEYS = {"exposure", "edge", "auth", "authelia_group", "access_gated", "lan_dns", "backend",
-             "uri_guard", "routes", "routes_default", "restricted_paths", "smoke"}
+             "uri_guard", "routes", "routes_default", "restricted_paths", "smoke", "cluster_access"}
 REQUIRED_HOST_KEYS = {"exposure", "auth", "access_gated", "lan_dns", "backend", "smoke"}
 BACKEND_KEYS = {"url", "respond", "tls_insecure_skip_verify", "tls_ca", "tls_server_name", "host_header"}
 SMOKE_KEYS = {"status", "status_any", "location_contains"}
@@ -166,6 +166,17 @@ def validate(reg: dict) -> list[str]:
         for c in adm.get("include") or []:
             if not any(ipaddress.ip_network(c).subnet_of(n) for n in lan):
                 errors.append(f"admin_sources.include: {c} is not inside the LAN tier")
+    cs = reg["cluster_sources"]
+    if not isinstance(cs, list) or not cs:
+        errors.append("cluster_sources: a non-empty list of CIDRs")
+        cs = []
+    cluster_nets = [n for n in (_cidr(c, "cluster_sources", errors) for c in cs) if n]
+    if not errors:
+        lan, _admin = source_tiers(reg)
+        allow_nets = [n for n in allow if n]
+        for cn in cluster_nets:
+            if any(cn.overlaps(n) for n in lan + allow_nets):
+                errors.append(f"cluster_sources: {cn} overlaps the LAN tier (the tiers must be disjoint)")
     for c in reg["tunnel_trusted_proxies"] or []:
         _cidr(c, "tunnel_trusted_proxies", errors)
     if not reg["tunnel_trusted_proxies"]:
@@ -208,6 +219,17 @@ def validate(reg: dict) -> list[str]:
                 and effective_mode(reg, name) == "direct"):
             errors.append(f"{where}: access_gated host cannot be direct without auth authelia "
                           "(Cloudflare Access is its only per-person gate)")
+        if "cluster_access" in h:
+            if not isinstance(h["cluster_access"], bool):
+                errors.append(f"{where}.cluster_access: must be a bool")
+            elif h["cluster_access"]:
+                if h["access_gated"]:
+                    errors.append(f"{where}: cluster_access is refused on an access_gated host")
+                if h["exposure"] == "private" or h.get("restricted_paths"):
+                    errors.append(f"{where}: cluster_access is refused on an admin-tier host "
+                                  "(private, or with restricted_paths)")
+                if h["auth"] != "native":
+                    errors.append(f"{where}: cluster_access needs auth native (the host authenticates every request)")
         b = h["backend"]
         if not isinstance(b, dict):
             errors.append(f"{where}.backend: not a mapping")
@@ -387,11 +409,13 @@ def render_lan_hosts(reg: dict) -> str:
     serves (scripts/edge/gateway.py). For LAN machines that do NOT use the gateway resolver (the CI runners
     keep public resolvers, ansible/roles/gitea_runner/files/20-ci-resilient-dns.conf), so their calls reach
     the edge directly instead of through Cloudflare, whose origin timeout cuts long non-streaming calls
-    (~125 s, measured 2026-12-08). External clients keep the public records (dns-records.json)."""
+    (~125 s, measured 2026-12-08). External clients keep the public records (dns-records.json).
+    `cluster_hosts` are the cluster_access hosts: the Talos nodes pin them to the VIP so pods reach them directly."""
     doc = {
         "_generated": "by scripts/edge/render.py from kubernetes/edge/hostnames.yaml; do not edit, run `just edge-render`",
         "vip": reg["vip"],
         "hosts": [_fqdn(reg, n) for n, h in sorted(reg["hosts"].items()) if h["lan_dns"]],
+        "cluster_hosts": [_fqdn(reg, n) for n, h in sorted(reg["hosts"].items()) if h.get("cluster_access")],
     }
     return json.dumps(doc, indent=2) + "\n"
 
@@ -404,11 +428,20 @@ def _fqdn(reg, name):
     return f"{name}.{reg['zone']}"
 
 
-def _peer_matchers(lan, admin):
-    return [
+def cluster_tier(reg, profile=None):
+    """The cluster tier: pod sources admitted, with the LAN, to hosts with cluster_access (direct listener)."""
+    src = profile["cluster"] if profile and "cluster" in profile else reg["cluster_sources"]
+    return sorted(ipaddress.collapse_addresses(ipaddress.ip_network(c) for c in src))
+
+
+def _peer_matchers(lan, admin, cluster=None):
+    lines = [
         "\t@not_lan not remote_ip " + " ".join(str(n) for n in lan),
         "\t@not_admin not remote_ip " + " ".join(str(n) for n in admin),
     ]
+    if cluster:
+        lines.append("\t@not_lan_or_cluster not remote_ip " + " ".join(str(n) for n in [*lan, *cluster]))
+    return lines
 
 
 def _proxy(url, backend, profile, indent):
@@ -460,6 +493,8 @@ def _host_body(reg, name, listener, profile):
     #    hosts still in the tunnel) the admin tier; other tunnel-mode hosts the LAN tier
     if listener == "direct" and (mode == "private" or (mode == "tunnel" and h["access_gated"])):
         add("\t\t\t\trespond @not_admin 403")
+    elif listener == "direct" and mode == "tunnel" and h.get("cluster_access"):
+        add("\t\t\t\trespond @not_lan_or_cluster 403")
     elif listener == "direct" and mode == "tunnel":
         add("\t\t\t\trespond @not_lan 403")
     # 2. the raw-URI guard
@@ -502,8 +537,8 @@ def _ident(name):
     return name.replace("-", "_")
 
 
-def _site_matchers(reg, names, lan, admin):
-    lines = _peer_matchers(lan, admin)
+def _site_matchers(reg, names, lan, admin, cluster=None):
+    lines = _peer_matchers(lan, admin, cluster)
     lines.append(f"\t@uri_unsafe vars_regexp {{http.request.orig_uri}} `{URI_GUARD}`")
     for name in names:
         h = reg["hosts"][name]
@@ -627,7 +662,8 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("https://:8443 {")
     w(f"\ttls {CERT} {KEY}")
     w("\timport edge_log")
-    o.extend(_site_matchers(reg, names, lan, admin))
+    cluster = cluster_tier(reg, profile) if any(h.get("cluster_access") for h in reg["hosts"].values()) else None
+    o.extend(_site_matchers(reg, names, lan, admin, cluster))
     w("\troute {")
     for hdr in STRIP_ALWAYS + STRIP_DIRECT:
         w(f"\t\trequest_header -{hdr}")

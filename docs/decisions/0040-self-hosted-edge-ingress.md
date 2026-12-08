@@ -70,9 +70,31 @@ already keeps `chifor.me` on it. Free alternatives were compared:
 - **Unverified LAN origins**: Proxmox, QNAP and the dev-worker origins are still not verified by
   certificate. ADR 0007's open item carries over.
 - **Offline**: the guarantee covers LAN clients on the gateway resolver using bearer-token APIs;
-  in-cluster callers keep public DNS.
+  in-cluster callers keep public DNS, except for `router` and `relay` (amendment 2026-12-08).
 - **Recovery**: needs no proxy. LAN/VPN users reach Proxmox, QNAP and the dev-workers on their
   addresses, and a fix reaches Gitea through a `kubectl port-forward`.
 - **Inventory fixes this work made** (2026-10-27): two dead WAN forwards removed (443 -> .250 and
   22 -> .68), and the DHCP pool moved to start at .52. It had started at .50, colliding with
   cloud-ci-11's static address. The `Home` network is a /23.
+
+## Amendment 2026-12-08: a cluster tier for `router` and `relay`
+
+**Why.** Cloudflare's origin timeout cuts a long non-streaming LLM call at about 125 s. Measured the
+same day: a call through Cloudflare returned 524 at 126 s, the same call on the LAN path returned 200
+at 166 s. In-cluster callers resolve public DNS, so they took the Cloudflare path. Pointed at the
+VIP they got 403: a pod (10.244.0.220 on talos-cp2) arrives with its own pod IP as `remote_ip`
+(there is no SNAT), which is outside the LAN tier.
+
+**What.** A third source tier, `cluster_sources` (the pod CIDR 10.244.0.0/16), and a per-host
+`cluster_access` flag, true only on `router` and `relay`. On the direct listener those two hosts admit
+LAN or cluster sources (`@not_lan_or_cluster`). The validator refuses `cluster_access` on an
+`access_gated` host, a private or admin-tier host (restricted paths) and a host without `auth: native`,
+and refuses cluster sources that overlap the LAN. The two hosts are listed as `cluster_hosts` in
+`kubernetes/edge/lan-hosts.json` so the Talos node host entries can point them at the VIP.
+
+**What does not change.** Cloudflare and the tunnel stay the path for every external client, and the
+tunnel listener is byte-identical. SSO-gated, `access_gated`, private and admin hosts, and every other
+host, still refuse cluster sources with 403.
+
+**Risk accepted.** In-cluster callers of these two hosts skip Cloudflare's WAF and rate limits. Both
+hosts authenticate every request natively, and no router key restricts source addresses (verified).
