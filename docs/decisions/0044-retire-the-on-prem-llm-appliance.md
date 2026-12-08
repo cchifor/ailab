@@ -78,8 +78,12 @@ There is no in-place rollback after the destroy. The appliance is rebuilt from g
 2. `tofu apply` the module from that checkout, with a `terraform.tfvars` from `terraform.tfvars.example` (the root@pam
    password comes from `.env`, see `docs/runbooks/openbao-estate-credentials.md`).
 3. Provision **base first, then the instance**: run `provision.sh` once for the base (packages, the `llama` user,
-   `llama-server.service`) and then with `INSTANCE=qwen38`. `INSTANCE=qwen38` alone skips the base packages and the
-   service user on a fresh CT. The rebuild time is unverified.
+   `llama-server.service`), then **`systemctl disable --now llama-server`**, then run it with `INSTANCE=qwen38`.
+   - `INSTANCE=qwen38` alone skips the base packages and the service user on a fresh CT.
+   - The base run enables and starts a resident `llama-server.service` with its defaults (:8080, ctx 32768,
+     parallel 4). The retired layout had it DISABLED (`ai-llm-2.txt`, `ai-llm-3.txt` in the evidence). Left running,
+     it would hold a second ~22 GiB mapping beside the lazy instance: the page-table wedge this ADR retires.
+   - Compare the result with the evidence files before re-adding consumers. The rebuild time is unverified.
 4. Re-add the router accounts for `http://192.168.0.45:8082` and `http://192.168.0.46:8082` (`PUT /admin/v1/config`
    with `If-Match`), re-add the router port-8082 egress and discovery entries, then restore the LiteLLM, dsh and
    Open WebUI entries from git history, and run the router-ab gate.
@@ -87,5 +91,7 @@ There is no in-place rollback after the destroy. The appliance is rebuilt from g
 Inputs that make this possible:
 - The model files stay on the QNAP at `/models/qwen3.8-27b/` **through 2027-01-07**; the owner then decides.
 - The in-CT configuration (`/etc/llama-swap-qwen38/config.yaml`, the units and timers `provision.sh` installed,
-  `pct config 5002/5003`), a copy of the module's `terraform.tfstate` and the sha256 of the GGUF and mmproj are kept
-  under `docs/runbooks/evidence/ai-lxc-retirement-2026-12/` (the operator adds this directory).
+  `pct config 5002/5003`) and the GGUF/mmproj fingerprints are kept under
+  `docs/runbooks/evidence/ai-lxc-retirement-2026-12/`.
+- The module's `terraform.tfstate` copy is kept OUTSIDE git, in the main checkout:
+  `kubernetes/infra/_out/retired/ai-lxc-terraform.tfstate-20261208` (gitignored `_out/`).

@@ -485,7 +485,7 @@ just lxc-fstrim --limit ai-node3
 just lxc-fstrim --limit ai-node3                       # changed=0
 python scripts/node-ssh.py 192.168.0.4 "systemctl list-timers pve-lxc-fstrim.timer; cat /etc/default/pve-lxc-fstrim"
 # 3. After its first night: the sweep's log, the beacon, the LV.
-python scripts/node-ssh.py 192.168.0.3 "journalctl -u pve-lxc-fstrim --since -1d --no-pager | tail -30; cat /var/lib/prometheus/node-exporter/pve_lxc_fstrim.prom; lvs pve/vm-5005-disk-1"
+python scripts/node-ssh.py 192.168.0.4 "journalctl -u pve-lxc-fstrim --since -1d --no-pager | tail -30; cat /var/lib/prometheus/node-exporter/pve_lxc_fstrim.prom; lvs pve/vm-5005-disk-1"
 ```
 
 Verify it did not hurt etcd the same way as the registry trim (registry-cache.md, "Verify a run"): WAL
