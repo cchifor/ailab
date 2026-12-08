@@ -1,0 +1,114 @@
+arch: amd64
+cmode: tty
+console: 1
+cores: 16
+cpulimit: 0
+dev0: deny-write=0,path=/dev/dri/renderD128,uid=0,gid=993,mode=0660
+dev1: deny-write=0,path=/dev/kfd,uid=0,gid=993,mode=0660
+features: nesting=1
+hostname: ai-llm-3
+memory: 98304
+mp0: /mnt/pve/qnap-nfs/models,mp=/models
+mp1: local-lvm:vm-5003-disk-1,mp=/models-local,size=160G
+nameserver: 1.1.1.1 9.9.9.9
+net0: name=eth0,bridge=vmbr0,gw=192.168.0.1,host-managed=0,hwaddr=BC:24:11:A0:3A:52,ip=192.168.0.46/24,type=veth
+onboot: 1
+ostype: debian
+protection: 0
+rootfs: local-lvm:vm-5003-disk-0,size=24G
+searchdomain: lan
+swap: 0
+tags: ai-llm;amd;gpu;llama-cpp;lxc
+template: 0
+tty: 2
+====UNITS
+amdgpu-metrics.service                       static          -
+llama-server.service                         disabled        enabled
+llama-swap-qwen38.service                    enabled         enabled
+llama-swap.service                           disabled        enabled
+llamacpp-metrics.service                     static          -
+prometheus-node-exporter.service             enabled         enabled
+amdgpu-metrics.timer                         enabled         enabled
+llamacpp-metrics.timer                       enabled         enabled
+----- llama-swap-qwen38.service
+# /etc/systemd/system/llama-swap-qwen38.service
+[Unit]
+Description=llama-swap (on-demand llama.cpp model load/idle-unload) — ai-llm [qwen3.8-27b-ailab]
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+User=llama
+Environment=LD_LIBRARY_PATH=/opt/llama.cpp/llama-b10456
+Environment=VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/radeon_icd.json
+ExecStart=/opt/llama-swap/llama-swap --listen 0.0.0.0:8082 --config /etc/llama-swap-qwen38/config.yaml
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target
+----- amdgpu-metrics.service
+# /etc/systemd/system/amdgpu-metrics.service
+[Unit]
+Description=amdgpu sysfs -> Prometheus textfile (gfx1151)
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/amdgpu-textfile.sh /var/lib/prometheus/node-exporter
+----- amdgpu-metrics.timer
+# /etc/systemd/system/amdgpu-metrics.timer
+[Unit]
+Description=Run amdgpu-metrics every 10s
+[Timer]
+OnBootSec=15s
+OnUnitActiveSec=10s
+AccuracySec=1s
+[Install]
+WantedBy=timers.target
+----- llamacpp-metrics.service
+# /etc/systemd/system/llamacpp-metrics.service
+[Unit]
+Description=llama-swap child llama.cpp /metrics -> Prometheus textfile
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/llamacpp-swap-textfile.sh 8082 /var/lib/prometheus/node-exporter
+----- llamacpp-metrics.timer
+# /etc/systemd/system/llamacpp-metrics.timer
+[Unit]
+Description=Scrape llama-swap child metrics every 15s
+[Timer]
+OnBootSec=20s
+OnUnitActiveSec=15s
+AccuracySec=1s
+[Install]
+WantedBy=timers.target
+====CONFIG
+# Rendered by provision.sh (SWAP=true). Intent/source-of-truth: kubernetes/infra/ai-lxc/models.yaml.
+# llama-swap loads ONE model at a time on this node's iGPU, switching on request. ttl 0 = pin.
+healthCheckTimeout: 180   # seconds to wait for a cold model to answer /health (provision.sh SWAP_HEALTH_TIMEOUT)
+logLevel: info
+models:
+  "qwen3.8-27b-ailab":
+    cmd: >
+      env GGML_VK_PREFER_HOST_MEMORY=1 /opt/llama.cpp/llama-b10456/llama-server --host 127.0.0.1 --port ${PORT}
+      -m /models/qwen3.8-27b/Qwen3.8-27B-UD-Q4_K_XL.gguf -a qwen3.8-27b-ailab
+      -ngl 99 -c 131072 --parallel 2
+      --flash-attn on --temp 1.0 --top-p 0.95 --top-k 20 --min-p 0.0 --presence-penalty 0.0 --frequency-penalty 0.0 --repeat-penalty 1.0 --reasoning-format deepseek --reasoning-budget 16384 --jinja --metrics --cache-type-k q8_0 --cache-type-v q8_0 --mmproj /models/qwen3.8-27b/mmproj-F16.gguf --spec-type draft-mtp --spec-draft-n-max 2 --spec-draft-type-k q8_0 --spec-draft-type-v q8_0
+    proxy: "http://127.0.0.1:${PORT}"
+    checkEndpoint: /health
+    ttl: 1800
+====MODELS
+/models-local:
+total 24
+drwxr-xr-x  3 root root  4096 Sep  8 10:28 .
+drwxr-xr-x 20 root root  4096 Nov 27 19:38 ..
+drwx------  2 root root 16384 Jul  8 10:01 lost+found
+
+/models/qwen3.8-27b/:
+total 69133839
+drwxrwxrwx+  2 root root           6 Sep 15 08:12 .
+drwxrwxrwx+ 12 root root          12 Sep 16 06:34 ..
+-rwxrwxrwx+  1 root root 22884407264 Aug 14 16:01 Qwen3.8-27B-Q6_K.gguf
+-rwxrwxrwx+  1 root root 29047086048 Sep 15 08:14 Qwen3.8-27B-Q8_0.gguf
+-rwxrwxrwx+  1 root root 17923394624 Aug 15 09:27 Qwen3.8-27B-UD-Q4_K_XL.gguf
+-rwxrwxrwx+  1 root root   927607488 Aug 14 16:01 mmproj-F16.gguf
+/dev/mapper/pve-vm--5003--disk--1  157G  2.1M  149G   1% /models-local

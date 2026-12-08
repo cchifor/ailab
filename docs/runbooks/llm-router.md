@@ -5066,3 +5066,25 @@ release digest needs File B reissued again.
 
 Then a new R0 with a fresh K5 under the [R0 runbook](relay-researcher-r0-relay-drills.md) as of ailab #1922. No other Router change may follow before the
 canary.
+
+## ailab qwen accounts removed (2026-12-08, config revision 2905)
+
+Step A2 of `plans/2026-12-07-qwen-cloud-only-plan.md` (ADR 0044): the on-prem `qwen3.8-27b-ailab` is retired, and the
+router keeps only the cloud qwen route `qwen3.8-27b`.
+
+- **What changed.** One full `PUT /admin/v1/config` (`If-Match: 2904`) removed the accounts `lan-192.168.0.45-8082`
+  and `lan-192.168.0.46-8082`. Revision 2904 became 2905. A diff of the whole document before and after shows nothing
+  else changed. No policy, key, pointer or fallback referenced them. The journal's `qwen3.8-27b-ailab` "policy" was the
+  synthetic `direct:` route.
+- **Read-back.**
+  - A request for `qwen3.8-27b-ailab` answers `404 MODEL_NOT_FOUND`.
+  - Neither `/v1/models` nor `/v1/routes` lists it.
+  - `GET /admin/v1/health/upstreams` no longer probes `.45` or `.46`.
+- **Gate (router-ab, qwen providers).**
+  - Before: `qwen` and `qwen-cloud1` PASS at 3 pairs. `qwen-cloud3` read RERUN at 3 pairs and PASSED at 6.
+  - After: see the A2 record in the plan's implementation notes (6 pairs, all three backends).
+- **Rollback.** `PUT` the two objects saved in `docs/runbooks/evidence/ai-lxc-retirement-2026-12/router-accounts-removed-rev2904.json`
+  back into `accounts` (whole document, `If-Match` on the current revision). This only helps while the LXCs exist;
+  after the destroy, the rollback is the rebuild in ADR 0044.
+- **Network discovery** cannot re-add them: it scans only when asked, and its results are suggestions. Its `servers`
+  entries for `:8082` are removed in the same change as this record.
