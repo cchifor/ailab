@@ -688,4 +688,25 @@ The items that waited on calendar time were closed on evidence available now. Ea
   - Not yet run on 1.8.0: the polling2/runbook2 acceptance briefs.
 - **The QNAP model files are kept** (owner). `.45`/`.46` stay reserved until 2027-01-07.
 
+### 12-08 eval run and a correction (owner: "run the eval now, do not wait on tonight")
+
+- **Correction to B7b above:** `logToStdout` puts only vLLM's status line in journald, not its error text.
+  - The first 400 since then came at 12:20:32Z on cloud1, in eval run 177155. It has no recorded cause: llama-swap
+    and vLLM log `400 Bad Request` (a 338-byte body), and the router journal has only `upstreamCode:
+    BadRequestError`.
+  - The request had 18 messages, and the router noted `input:reasoning_replayed:3`.
+  - To capture the reason, the router must journal the upstream error body (a router change, to be designed), or vLLM
+    must log failed requests.
+- **Eval run 177155** (dispatched by hand 12:05-12:32Z, the first on #3448 + #3472):
+  - The judge works: 30 `claude-sub-opus` calls, 0 judge 401s.
+  - qwen: 76 calls completed, 11 cancelled, 1 failed. 10 of the cancels came at exactly 125 s.
+  - **The 125 s cancels:** CI runners resolve `router.chifor.me` through public DNS, i.e. Cloudflare. The non-streaming
+    LLM calls get Cloudflare's origin timeout there. The LAN edge VIP .51 answers the same name with a valid
+    certificate from a runner.
+  - **The smoke lane (25 of 49 cases failing):** its fixture serves `/workflows` and `/data-sources`, but the tools
+    read `/workflows/search` and `/data/sources`. Unknown paths return `[]`, so the agent saw an empty tenant. That is
+    a harness defect, not agent behaviour.
+  - No score baseline is taken from this run.
+  - Fixes, cross-checked with Fable and Codex, are tracked in platform.
+
 <!-- codex-review-status: finalized -->
