@@ -70,9 +70,20 @@ images:
   # #95 shows the Validation menu link to every signed-in user (base.html, render.py, auth.py, app.css; web only). It
   # adds no migration (a74d29aa's migrations still end at 0016), no setting, dependency, chart or manifest change
   # (deploy/ is unchanged from 3bc94c95).
-  # Previous pin: re-pin sha256:66e8404d56d79fe225044c0b29c6d0c0e1d537af762892b4480605460572e41b (publish run 177657,
-  # main 3bc94c95, #90/#94/#93; tag sha-3bc94c95b9227db2b54fe02cc48daa117d564916). It has the same schema (0016) and
-  # is the build that introduced the optional spec_sha, so the rollback is a plain re-pin. Before it: re-pin
+  # #96 removes the automatic model review of tests: the model is asked only when an admin requests "Review tests"
+  # (config.py TEST_REVIEW_MODES = on_demand, off; default on_demand; a stored "auto" reads as on_demand), and
+  # Settings > Validation splits into the free test results and the paid on-request model check. It adds no migration
+  # (2db58526's migrations still end at 0016), no dependency, chart or manifest change (deploy/ is unchanged from
+  # a74d29aa). Live, the stored operational settings name neither test_review nor a workflow (validation is off), so
+  # no review stage is due on either build.
+  # Previous pin: re-pin sha256:719253b89165134ab1b34d2fea780a32228a22d9c0d9b172896a5b21b73d5cbf (publish run 178093,
+  # main a74d29aa, #95; tag sha-a74d29aa65e93c43157861468d1eade1361ef584). It has the same schema (0016), and its
+  # TEST_REVIEW_MODES (auto, on_demand, off) accept every value #96 can store, so the rollback is a plain re-pin. After
+  # it, a stored on_demand stays on request; only a missing or "auto" value means automatic reviews there, and only once
+  # a workflow is set. Before it: re-pin
+  # sha256:66e8404d56d79fe225044c0b29c6d0c0e1d537af762892b4480605460572e41b (publish run 177657,
+  # main 3bc94c95, #90/#94/#93; tag sha-3bc94c95b9227db2b54fe02cc48daa117d564916), same schema, the build that
+  # introduced the optional spec_sha. Then: re-pin
   # sha256:af0bbfcd4de11ea45a49a3212b2486d91786cf86b60a1ec1c27838eee6f0f4d3 (publish run 177330,
   # main 87dc5ea2, #92; tag sha-87dc5ea2210d8c2f3072e50ee9a6ae5349f17895). It has the same schema (0016), and a NULL
   # spec_sha that cfbc015 stores cannot break the rollback: verified in code that 87dc5ea2 never reads spec_sha back.
@@ -125,7 +136,7 @@ images:
   # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:719253b89165134ab1b34d2fea780a32228a22d9c0d9b172896a5b21b73d5cbf # publish run 178093, main a74d29aa (#95 Validation menu link shown to every signed-in user; on top of #90/#94/#93; tag sha-a74d29aa65e93c43157861468d1eade1361ef584)
+    digest: sha256:5c50ef9f9f7e149f35f6f4709670074c89ae1bc5a69e2356abe387eb8cc805d8 # publish run 178172, main 2db58526 (#96 the model review of tests runs only on request, Settings > Validation in two parts; on top of #95; tag sha-2db58526d2eb40293269a845c3f65e76e2786b73)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
