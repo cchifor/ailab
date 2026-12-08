@@ -181,8 +181,8 @@ dev_worker_codex_router_key_field: "llm_router_codex_key"
 dev_worker_codex_router_stream_max_retries: 8
 dev_worker_codex_router_request_max_retries: 6
 # The estate's local models for agents on the workers. Each `model` is a router pointer on the worker's key besides
-# `dw-N` (qwen-27b -> route qwen3.8-27b: the same Qwen3.8-27B W4A16 checkpoint on cloud2's and cloud3's vLLM since
-# 2026-11-05, the router placing each conversation on one of them), so
+# `dw-N` (qwen-27b -> route qwen3.8-27b: the same Qwen3.8-27B W4A16 checkpoint on the vLLM of cloud1, cloud2 and
+# cloud3, the router placing each conversation on one of them), so
 # the router serves it in route mode on a chat-backed route and adapts the CLI's request (llm-router#127; runbook
 # dev-workers.md § "Local models"). Used three ways: Codex's own sub-agents (`spawn_agent` with `model`, told in
 # ~/.codex/AGENTS.md), Claude Code's `local-model-agent` skill (a background `codex exec -p <name>`), and
@@ -191,14 +191,17 @@ dev_worker_codex_router_request_max_retries: 6
 # codex 0.166 refuses `-p qwen3.8-27b`. All of it is written only while the router AND
 # `dev_worker_codex_local_models_enabled` are on, and removed otherwise: false retires only the local models (profiles,
 # notes, skill) and keeps the router and `dw-N`.
-# - qwen-27b: the vLLM `max_model_len` of both backends (262144, the same flags on cloud2 and cloud3). vLLM gives each
+# - qwen-27b: the vLLM `max_model_len` of all three backends (262144, the same flags on each). vLLM gives each
 #   sequence up to that length out of a per-box paged KV pool and preempts (recomputes) rather than fails when the
-#   pool runs short, so no compaction limit is set: Codex compacts at 90 % of the window.
+#   pool runs short. Compaction limit 196608 (= 262144 - 65536) since 2026-12-07: Codex's default 90 % (~235.9k)
+#   left too little room for one turn's growth (a turn can emit ~44k tokens, plus tool results), and one session
+#   went 228,661 -> 248,725 input in a single turn and ended `finish: length` with no answer (12-02;
+#   plans/2026-12-07-qwen-cloud-only-plan.md, V7/B3).
 # - flash-next: RETIRED 2026-11-05 (owner decision; runbook llm-router.md § "flash-next retired"). Its profile left
 #   this list, so the tasks below delete ~/.codex/flash-next.config.toml on the next apply; use `-p qwen-27b`.
 dev_worker_codex_local_models_enabled: true
 dev_worker_codex_local_profiles:
-  - { name: qwen-27b, model: qwen-27b, context_window: 262144 }
+  - { name: qwen-27b, model: qwen-27b, context_window: 262144, auto_compact_token_limit: 196608 }
 
 # ---- feature toggles ----
 dev_worker_install_docker: true

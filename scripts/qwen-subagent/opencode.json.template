@@ -1,0 +1,24 @@
+{
+  "$schema": "https://opencode.ai/config.json",
+  "provider": {
+    "router": {
+      "npm": "@ai-sdk/openai-compatible",
+      "name": "LLM router",
+      "options": {
+        "baseURL": "https://router.chifor.me/v1",
+        "apiKey": "{file:__ROUTER_KEY_FILE__}"
+      },
+      "models": {
+        "qwen3.8-27b": {
+          "name": "Qwen3.8 27B (router)",
+          "limit": { "context": 245760, "output": 49152 }
+        }
+      }
+    }
+  },
+  "permission": {
+    "edit": "allow",
+    "bash": "allow",
+    "webfetch": "deny"
+  }
+}
