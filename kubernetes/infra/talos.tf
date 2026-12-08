@@ -45,6 +45,7 @@ resource "talos_machine_configuration_apply" "cp" {
     # rather than pushing it into live node configs.
     precondition {
       condition = (
+        can(regex("^([0-9]{1,3}[.]){3}[0-9]{1,3}$", local.edge_lan.vip)) &&
         can(cidrhost("${local.edge_lan.vip}/32", 0)) &&
         can(tolist(local.edge_lan.cluster_hosts)) &&
         alltrue([for h in local.edge_lan.cluster_hosts : can(regex("^[a-z0-9-]+([.][a-z0-9-]+)+$", h))])
