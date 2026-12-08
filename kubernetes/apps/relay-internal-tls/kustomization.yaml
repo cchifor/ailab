@@ -37,6 +37,8 @@ kind: Kustomization
 #   network-policy.yaml     terminator ingress (ONLY managed worker Pods of relay-researcher-1, TCP 443)
 #                           and egress (their upstream Pods, cluster DNS)
 #   upstream-ingress.yaml   ADDITIVE ingress in relay and llm-router admitting the terminators
+#   environment-cilium.yaml cluster-wide Cilium allowances for every Relay Kubernetes environment: its agent to the
+#                           kube-apiserver, its egress proxy to these terminators (no per-installation edits)
 #
 # INERT: no Flux Kustomization in kubernetes/apps/clusters/ai references this path. The reviewed one
 # waits in flux/relay-internal-tls.yaml; the qualification-stage step of
@@ -50,6 +52,7 @@ resources:
 - terminators.yaml
 - network-policy.yaml
 - upstream-ingress.yaml
+- environment-cilium.yaml
 # Hashed names: a Caddyfile or reloader change rolls the Pods.
 configMapGenerator:
 - name: relay-hub-tls-caddy
