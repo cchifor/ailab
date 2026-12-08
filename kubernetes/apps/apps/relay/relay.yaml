@@ -137,7 +137,9 @@ spec:
       # Rollback from v0.18.8 (schema 100, no migration): IMAGE-ONLY re-pin of v0.18.7
       #   sha256:be0d7b7ff406d513fbc4ba74f8c23f5c7a9a0e0bf8dce697b8d6aa2bea92c93b (same schema, no restore). v0.18.8 adds no stored
       #   field, so v0.18.7 reads every definition a v0.18.8 hub stores, and the v0.18.8 release file (same fields;
-      #   minClusterTool stays 0.18.7). The rollback brings back the hub cutting each Kubernetes worker connector
+      #   minClusterTool stays 0.18.7). Checked: this release file, hubRelease "0.18.8" included, passes v0.18.7's
+      #   ClusterRelease.parse and fileClusterRelease.current. v0.18.7 never compares hubRelease with its own
+      #   version (a free string, release.ts:34, carried into pairing.ts:195). The rollback brings back the hub cutting each Kubernetes worker connector
       #   with 4003 at the authority expiry it said hello with (relay #843). The release file may stay at v0.18.8;
       #   re-pin components/relay-cluster-release to its v0.18.7 file only to undo the file itself.
       # Below, the v0.18.7 rollback (schema 100) still applies:
