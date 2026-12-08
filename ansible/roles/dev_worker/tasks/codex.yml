@@ -327,6 +327,12 @@
       {% if item.1.auto_compact_token_limit is defined %}
       model_auto_compact_token_limit = {{ item.1.auto_compact_token_limit }}
       {% endif %}
+
+      # The ChatGPT login's apps connectors (`mcp__codex_apps__*`, ~134 tools on codex 0.167) would ride along on every
+      # request: 146 tools in all, over the router's 128-tool cap, so `codex -p {{ item.1.name }}` was refused ("tools
+      # must be a bounded array"). A local model has no use for them. local-agent's clean CODEX_HOME never had them.
+      [features]
+      apps = false
     owner: "{{ item.0.name }}"
     group: "{{ item.0.name }}"
     mode: "0600"
