@@ -83,7 +83,7 @@ tests:
               summary: "Hubble drop metrics are not being scraped from 192.168.0.41:9965"
               description: >-
                 EdgeDirectCallerDropped cannot fire without hubble_drop_total. Check the cilium agents expose
-                :9965 (cilium-config hubble-metrics) and the kube-system/hubble ServiceMonitor exists; values in
+                :9965 (cilium-config hubble-metrics) and the monitoring/hubble-metrics ServiceMonitor exists; values in
                 kubernetes/infra/bootstrap/cilium-values.yaml.
 
   - interval: 1m
@@ -102,5 +102,5 @@ tests:
               summary: "Hubble drop metrics are not being scraped"
               description: >-
                 EdgeDirectCallerDropped cannot fire without hubble_drop_total. Check the cilium agents expose
-                :9965 (cilium-config hubble-metrics) and the kube-system/hubble ServiceMonitor exists; values in
+                :9965 (cilium-config hubble-metrics) and the monitoring/hubble-metrics ServiceMonitor exists; values in
                 kubernetes/infra/bootstrap/cilium-values.yaml.

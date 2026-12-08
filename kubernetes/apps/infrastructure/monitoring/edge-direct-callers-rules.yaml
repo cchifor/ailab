@@ -5,7 +5,8 @@
 # off from its hub for ~4 h unnoticed (16:14-20:10Z), because it logs nothing when a poll fails.
 #
 # hubble_drop_total comes from the Cilium agents' Hubble metrics: `drop` with pod context
-# (kubernetes/infra/bootstrap/cilium-values.yaml), scraped by the chart's ServiceMonitor (job="hubble-metrics").
+# (kubernetes/infra/bootstrap/cilium-values.yaml), through the chart's headless Service kube-system/hubble-metrics,
+# scraped by monitoring/hubble-metrics (hubble-metrics-servicemonitor.yaml here, NOT the chart's): job="hubble-metrics".
 # The labels source and destination are "namespace/pod".
 # Fix: a grant in kubernetes/apps/apps/edge/proxy/cluster-egress.yaml. Find callers with `just edge-callers-audit`.
 # Fixtures in edge-direct-callers-rules.test.yaml (NOT a resource: promtool only, via scripts/rules-lint.sh).
@@ -57,5 +58,5 @@ spec:
             summary: "Hubble drop metrics are not being scraped{{ with $labels.instance }} from {{ . }}{{ end }}"
             description: >-
               EdgeDirectCallerDropped cannot fire without hubble_drop_total. Check the cilium agents expose
-              :9965 (cilium-config hubble-metrics) and the kube-system/hubble ServiceMonitor exists; values in
+              :9965 (cilium-config hubble-metrics) and the monitoring/hubble-metrics ServiceMonitor exists; values in
               kubernetes/infra/bootstrap/cilium-values.yaml.
