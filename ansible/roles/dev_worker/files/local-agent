@@ -8,7 +8,7 @@
 #
 # A thin shim over the recipe's run-qwen-agent.sh (repo: scripts/qwen-subagent/), which probes the router, runs the
 # Pi (or, while the harness is `codex`, Codex) agent with a total and a no-progress deadline, and takes one of
-# QWEN_SLOTS slots (a busy answer is exit 10). stdout is the agent's final message; stderr one summary line.
+# QWEN_SLOTS slots (no slot within QWEN_SLOT_WAIT_S is exit 15, busy). stdout is the agent's final message; stderr one summary line.
 # Exit codes pass through: 0 ok | 10 unavailable | 11 no progress | 12 deadline | 13 harness failed |
 # 14 misconfigured | 15 busy (no slot within the wait) | 2 usage. A caller hands 10-13 and 15 to a Claude model and
 # says so; 14 is reported, never worked around.
@@ -74,7 +74,8 @@ find "$runs" -mindepth 1 -maxdepth 1 -type d -mtime +3 -exec rm -rf {} + 2>/dev/
 run=$(mktemp -d "$runs/$model-$(date +%Y%m%dT%H%M%S)-XXXX") || exit 1
 
 QWEN_HARNESS=$QWEN_HARNESS QWEN_MODEL=$model QWEN_CODEX_PROFILE=$model QWEN_ROUTER_URL=$QWEN_ROUTER_URL \
-  QWEN_OUTCOME_TO=stderr QWEN_SLOTS=$QWEN_SLOTS QWEN_SLOT_WAIT_S=$QWEN_SLOT_WAIT_S QWEN_CONFINE=$QWEN_CONFINE \n  QWEN_TOTAL_DEADLINE_S=$QWEN_TOTAL_DEADLINE_S QWEN_NOPROGRESS_S=$QWEN_NOPROGRESS_S PI_BIN=$QWEN_PI_BIN \
+  QWEN_OUTCOME_TO=stderr QWEN_SLOTS=$QWEN_SLOTS QWEN_SLOT_WAIT_S=$QWEN_SLOT_WAIT_S QWEN_CONFINE=$QWEN_CONFINE \
+  QWEN_TOTAL_DEADLINE_S=$QWEN_TOTAL_DEADLINE_S QWEN_NOPROGRESS_S=$QWEN_NOPROGRESS_S PI_BIN=$QWEN_PI_BIN \
   "$recipe" -C "$dir" -p "$task" -o "$run" "${ro[@]}" "${key[@]}" < /dev/null
 rc=$?
 

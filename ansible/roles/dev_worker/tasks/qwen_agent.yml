@@ -147,7 +147,11 @@
     - name: Move the staged release into place
       ansible.builtin.shell: |
         set -e
-        rm -rf "{{ dev_worker_qwen_release }}"
+        # A release of the same name without a matching stamp may be `current` and in use by a running agent:
+        # move it aside (pruned later like any other old release), never delete it under a run.
+        if [ -e "{{ dev_worker_qwen_release }}" ]; then
+          mv "{{ dev_worker_qwen_release }}" "{{ dev_worker_qwen_release }}.replaced-$(date +%s)"
+        fi
         mv "{{ stage }}" "{{ dev_worker_qwen_release }}"
       changed_when: true
 
@@ -170,12 +174,14 @@
   register: dev_worker_qwen_old_releases
   when: dev_worker_codex_local_models_on | bool
 
-- name: Remove the other Pi releases (after the switch)
+# Keep the newest previous release: an agent started before this converge runs on it for up to the total deadline
+# (its bin/pi and lazily loaded node_modules). Older ones go.
+- name: Remove the older Pi releases (after the switch; the newest previous one stays)
   tags: [qwen-agent]
   ansible.builtin.file:
     path: "{{ item.path }}"
     state: absent
-  loop: "{{ dev_worker_qwen_old_releases.files | default([]) }}"
+  loop: "{{ (dev_worker_qwen_old_releases.files | default([]) | sort(attribute='mtime', reverse=true))[1:] }}"
   loop_control:
     label: "{{ item.path }}"
   when: dev_worker_codex_local_models_on | bool
