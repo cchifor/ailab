@@ -188,14 +188,19 @@ class HoldTest(unittest.TestCase):
             self.assertTrue(v.startswith(f"OFF ailab#2191 is {state}"), v)
             self.assertEqual(forge.reads, [f"GET {hold_mod.HOLD_READ}"], "nothing but the hold file is read")
 
-    def test_the_committed_hold_file_is_armed_and_valid(self):
+    def test_the_committed_hold_file_is_valid(self):
+        # The committed record moves through its states by reviewed PRs (owner-credentials.md "The W8 fleet-pin
+        # hold": activate, allow, designate, release), so this checks that the gate accepts whatever state it is
+        # in: no CR, exactly the record's keys, and parse_hold's own validation.
         path = pathlib.Path(__file__).resolve().parents[1] / "owner-ops" / "w8-fleet-pin-hold.json"
         raw = path.read_bytes()
         self.assertNotIn(b"\r", raw)
         h = json.loads(raw)
-        self.assertEqual(h, {"record": "ailab#2191", "state": "armed", "frozen_main": None, "fleet_pin_pr": None,
-                             "allow": []})
-        self.assertEqual(hold_mod.parse_hold(raw.decode("utf-8"))["state"], "armed")
+        self.assertEqual(set(h), {"record", "state", "frozen_main", "fleet_pin_pr", "allow"})
+        self.assertEqual(h["record"], "ailab#2191")
+        self.assertEqual(hold_mod.parse_hold(raw.decode("utf-8")), h)
+        if h["state"] == "armed":
+            self.assertEqual((h["frozen_main"], h["fleet_pin_pr"], h["allow"]), (None, None, []))
 
     # -- active: provenance ---------------------------------------------------------------------------------
     def test_active_pin_from_an_ancestor_of_the_frozen_point_passes(self):
