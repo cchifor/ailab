@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.18.6-release-174907
-        chifor.me/source-commit: d60e0e5fa362026f057fec35d2a03c9205fcc69e
+        chifor.me/release: relay-0.18.7-release-177123
+        chifor.me/source-commit: 9b082c63a5a8ef2a0467ae3d93c9432f39769e39
         backup.velero.io/backup-volumes: data,dumps
     spec:
       automountServiceAccountToken: false
@@ -134,6 +134,20 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
+      # Rollback from v0.18.7 (schema 100, no migration): IMAGE-ONLY re-pin of v0.18.6
+      #   sha256:d675bc6bf9d9088e816449c7b980ad98ad96beaf849a7b45798bdf00535f80b3 (same schema, no restore). v0.18.6 reads the
+      #   v0.18.7 release file (same schema; images.canary is just another signed image) and every definition a
+      #   v0.18.7 hub stores. An environment paired on v0.18.7 keeps the agent image as its canary, which v0.18.6
+      #   runs unchanged. Let any pending pairing code expire first. Two choices for the release file:
+      #   - IMAGE-ONLY (recommended): keep components/relay-cluster-release at v0.18.7. Its minClusterTool 0.18.7 is
+      #     display-only at v0.18.6 (the approval card's "needs the tool 0.18.7 or newer"; neither the v0.18.6 hub
+      #     nor any connector enforces it), so connector 0.18.7 keeps pairing and installing against a v0.18.6 hub:
+      #     the 0.18.6 -> 0.18.7 connector change is only verify's error text, with the same protocol and bundles.
+      #     Its canary, the agent image, is also the only one that lets an environment reach Ready.
+      #   - FULL: ALSO re-pin components/relay-cluster-release to its v0.18.6 file (as at ailab #2195's merge, 9cf0d468).
+      #     That file's canary is the Pi runtime, which has no probe program, so no Kubernetes environment paired
+      #     against it can reach Ready; use it only to undo the release file itself.
+      # Below, the v0.18.6 rollback (schema 100) still applies:
       # Rollback from v0.18.6 (schema 100, no migration). The release file is fine either way: v0.18.5's
       #   ClusterRelease takes rendererVersion and minClusterTool as any strings (v0.18.5's ClusterRelease.parse and
       #   fileClusterRelease.current load this file), and v0.18.5's pairing does not read rendererVersion. The stored
@@ -180,11 +194,15 @@ spec:
       #   rolled pod's backup-artifacts init before migrate, 5 verified artifacts; its relay.dump's schema_migrations
       #   ends at 97, checked with pg_restore). Check that it is still in /dumps and still ends at 97 first:
       #   backup.yaml keeps the 7 newest COMPLETE generations (one daily at 00:15Z plus one per pod start). In the
-      #   operator's /dumps listing at 2026-12-07 17:37Z it was the 5th newest of 7 (20261001T185600Z, with no id
-      #   suffix, is outside the rotation). The v0.18.6 roll's backup init makes it 6th, the 2026-12-08 00:15Z daily
-      #   7th, and the 2026-12-09 00:15Z daily prunes it; any other pod start before then prunes it one daily
-      #   earlier, and a failed daily is not counted, so it can stay longer. Once it is gone only the image-only
-      #   re-pin above remains.
+      #   operator's /dumps listing at 2026-12-08 12:08Z it was the oldest of 7 (20261001T185600Z, with no id
+      #   suffix, is outside the rotation), so the v0.18.7 roll's backup init prunes it from the rotation. Owner
+      #   decision (2026-12-08 ~12:00Z): an on-volume copy is KEPT as
+      #   /dumps/.keep-pre-098-20261205T152044Z-f0d567b6-20fc-435d-826e-3b39628d56b8 (15 files, tree sha 85cd49b6,
+      #   3.6M; dot-directories survive the prune, like .rollout-source-*). Restore = COPY it (never rename) back to
+      #   its generation name and run the fence and restore below in the SAME window, before any pod restart: a
+      #   non-dot generation directory is the oldest in the rotation, and the next backup init (any pod start, or
+      #   the 00:15Z daily) prunes it. Keep the .keep- copy until the restore is verified. Writes after
+      #   2026-12-05 are lost.
       #   Then recovery:fence with a FRESH generation using the v0.17.1 image above (v0.18.4's fence demands
       #   exactly 1..100), then a reviewed PR re-pins v0.17.1; writes after the backup are lost.
       # Below schema 100, the v0.17.1 rollback (schema 97) still applies:
@@ -264,13 +282,13 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.18.6, source d60e0e5fa362026f057fec35d2a03c9205fcc69e.
-      # release v0.18.6 / run 174907; schema 100 unchanged (no migration). v0.18.5 with Kubernetes renderer v4
-      # (relay #835/#836: an installation-owned PriorityClass for slot Pods on clusters with a default class). This migrate init
+      # Relay v0.18.7, source 9b082c63a5a8ef2a0467ae3d93c9432f39769e39.
+      # release v0.18.7 / run 177123; schema 100 unchanged (no migration). v0.18.6 with the Kubernetes probe program
+      # (relay #840/#841: /opt/relay/relay-cluster-probe in the infrastructure agent image, the release's canary). This migrate init
       # container needs no cluster release; the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
-      # egress-proxy, worker-runtime-pi) signed 2026-12-07 (relay #836, comment 164924); the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:d675bc6bf9d9088e816449c7b980ad98ad96beaf849a7b45798bdf00535f80b3
+      # egress-proxy, worker-runtime-pi) signed 2026-12-08 (relay #841; receipt sha256 2de27c4aab547f6b, ailab 0a14a713); the control plane is not signed.
+      - image: registry.chifor.me/relay/control-plane@sha256:be0d7b7ff406d513fbc4ba74f8c23f5c7a9a0e0bf8dce697b8d6aa2bea92c93b
         workingDir: /app
         envFrom:
         - secretRef:
@@ -322,13 +340,13 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.18.6, source d60e0e5fa362026f057fec35d2a03c9205fcc69e.
-      # release v0.18.6 / run 174907; schema 100 unchanged (no migration). v0.18.5 with Kubernetes renderer v4
-      # (relay #835/#836: an installation-owned PriorityClass for slot Pods on clusters with a default class). Kubernetes environments
+      # Relay v0.18.7, source 9b082c63a5a8ef2a0467ae3d93c9432f39769e39.
+      # release v0.18.7 / run 177123; schema 100 unchanged (no migration). v0.18.6 with the Kubernetes probe program
+      # (relay #840/#841: /opt/relay/relay-cluster-probe in the infrastructure agent image, the release's canary). Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
-      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) signed 2026-12-07 (relay #836, comment 164924);
+      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) signed 2026-12-08 (relay #841; receipt sha256 2de27c4aab547f6b, ailab 0a14a713);
       # the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:d675bc6bf9d9088e816449c7b980ad98ad96beaf849a7b45798bdf00535f80b3
+      - image: registry.chifor.me/relay/control-plane@sha256:be0d7b7ff406d513fbc4ba74f8c23f5c7a9a0e0bf8dce697b8d6aa2bea92c93b
         workingDir: /app
         envFrom:
         - secretRef:
