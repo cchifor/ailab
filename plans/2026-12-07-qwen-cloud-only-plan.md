@@ -728,6 +728,9 @@ The items that waited on calendar time were closed on evidence available now. Ea
   - each runner was drained, then verified: host and container resolve to .51, `/ready` returns 200.
 - **Pods: edge cluster tier, ailab #2218** (merged; ADR 0040 amendment):
   - `cluster_sources: [10.244.0.0/16]`. Pods reach the VIP with their pod IP (measured, no SNAT).
+    - If a future Cilium change ever SNATed them to node IPs (which are excluded), router and relay would answer 403 at
+      .51. That fails loudly; nothing would fall back to Cloudflare.
+    - Re-measure the peer address after any Cilium datapath change.
   - `cluster_access` is set on router and relay only. Only their direct-listener handlers changed; the tunnel listener
     is byte-identical.
   - Additive egress grants for strive-ailab deepagent, relay, specpulse and dsh.
@@ -735,13 +738,20 @@ The items that waited on calendar time were closed on evidence available now. Ea
   - router and relay resolve to .51 on cp1-3 and agent-node-1..3;
   - applied live (no reboot), and etcd stayed 3/3 in sync after each CP;
   - both tofu modules show no drift afterwards;
-  - the relay worker is excluded (separate resource; its sandboxes keep their hostAliases).
+  - the relay worker node is excluded from the Talos entries (separate resource).
+    - That only affects resolution on its own host. Its pods resolve through CoreDNS, which runs on cp2/cp3, so they
+      also get .51 for router and relay, and are admitted by the pod-CIDR tier.
+    - Its sandboxes keep their `hostAliases` to the in-cluster TLS proxy.
+    - Its SNATed VM traffic (.52) stays excluded at the edge.
+    - No relay-worker caller remains on the Cloudflare 125 s path.
 - **Verified:**
   - Pods on agent-node-1 and cp1 resolve router and relay to .51 and get 200, while sso still goes through Cloudflare.
   - Production Strive deepagent resolves `router.chifor.me` to 192.168.0.51 and `/ready` returns 200.
   - A ~150 s non-streaming qwen call from deepagent by name: **HTTP 200 after 161 s** (resolved to 192.168.0.51; 30,000 completion tokens), where through Cloudflare it was 524 at 126 s.
   - Talos host DNS answers from its cache before its static hosts, so the change takes effect once the public record's
     300 s TTL expires.
+    - The pod checks at 16:12Z, right after the CP applies (16:11-16:13Z), still saw Cloudflare.
+    - The checks above ran at 16:17:52Z, past the TTL, and the deepagent long call ran after that.
 - **External clients unchanged:** all 27 public hosts through Cloudflare match the pre-change baseline, after the edge
   change and again after Talos.
 - External callers still hit the ~125 s limit on non-streaming calls through Cloudflare. That is the follow-up below.
