@@ -588,7 +588,8 @@ evidence.
     (16-39 messages).
   - The 12-08 nightly had **0** 400s: 128 qwen calls, 3 cancelled, from before #3448's deadline fix.
   - vLLM's own error text now reaches journald (`logToStdout`). The next occurrence is diagnosable there
-    (`journalctl -u llama-swap`), so no isolated repro was run (owner: no long tests).
+    (`journalctl -u llama-swap`), so no isolated repro was run (owner: no long tests). **Corrected below ("12-08 eval
+    run and a correction"):** journald gets only the 400 status line, not its cause.
 - **B2:** the 12-05 `polling2` and `runbook2` briefs ran 3 times each on cloud `qwen3.8-27b`.
 
   | | polling2 r1 / r2 / r3 | runbook2 r1 / r2 / r3 |
@@ -687,5 +688,33 @@ The items that waited on calendar time were closed on evidence available now. Ea
   - On the wire, 1.8.0 sends `max_tokens` 49152.
   - Not yet run on 1.8.0: the polling2/runbook2 acceptance briefs.
 - **The QNAP model files are kept** (owner). `.45`/`.46` stay reserved until 2027-01-07.
+
+### 12-08 eval run and a correction (owner: "run the eval now, do not wait on tonight")
+
+- **Correction to B7b above:** `logToStdout` puts only vLLM's status line in journald, not its error text.
+  - The first 400 since then came at 12:20:32Z on cloud1, in eval run 177155. It has no recorded cause: llama-swap
+    and vLLM log `400 Bad Request` (a 338-byte body), and the router journal has only `upstreamCode:
+    BadRequestError`.
+  - The request had 18 messages, and the router noted `input:reasoning_replayed:3`.
+  - To capture the reason, the router must journal the upstream error body (a router change, to be designed), or vLLM
+    must log failed requests.
+- **Eval run 177155** (dispatched by hand 12:05-12:32Z, the first on #3448 + #3472):
+  - The judge works: 30 `claude-sub-opus` calls, 0 judge 401s.
+  - qwen: 76 calls completed, 11 cancelled, 1 failed. 10 of the cancels came at exactly 125 s.
+  - **The 125 s cancels:** CI runners resolve `router.chifor.me` through public DNS, i.e. Cloudflare. Verified the
+    same day from the workstation with one non-streaming qwen call per path:
+    - through Cloudflare (`--resolve router.chifor.me:443:104.21.86.245`): **HTTP 524 after 126 s**;
+    - through the LAN edge VIP (`--resolve ...:192.168.0.51`): **200 after 166 s**;
+    - a 103 s call through Cloudflare succeeded.
+    So the cut on this path is ~125 s, not the 100 s Cloudflare documents. The fix is LAN-direct DNS for LAN clients
+    (CI runners and their containers, cluster pods), per the owner's "only the external calls should use Cloudflare".
+  - **The smoke lane (25 of 49 cases failing):** its fixture serves `/workflows` and `/data-sources`, but the tools
+    read `/workflows/search` and `/data/sources`. Unknown paths return `[]`, so the agent saw an empty tenant. That is
+    a harness defect, not agent behaviour.
+  - No score baseline is taken from this run.
+  - The eval fixes were cross-checked with Fable and Codex. Status when this was written (all open, in review):
+    - smoke fixture repair: platform #3482;
+    - the 125 s cut, for the CI runners and their containers: ailab #2217, rolling out host by host;
+    - for in-cluster pods: the edge cluster tier, ailab #2218, and the Talos static hosts, ailab #2219.
 
 <!-- codex-review-status: finalized -->
