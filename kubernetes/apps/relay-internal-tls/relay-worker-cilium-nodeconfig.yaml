@@ -1,0 +1,20 @@
+# Socket LB to the host namespace only on the gVisor relay-worker pool, so its sandboxed Pods use Cilium's per-packet
+# service LB at the Pod interface. Cilium 1.19.8 with kubeProxyReplacement=true runs socket LB with FULL coverage even
+# though cilium-config renders bpf-lb-sock: "false" (`cilium-dbg status --verbose`: "Socket LB: Enabled, Coverage: Full"),
+# and full socket LB compiles the per-packet ClusterIP lookup out of bpf_lxc. gVisor's netstack never calls the host
+# connect() that socket LB hooks, so its Pods could reach pod IPs but no Service ClusterIP (2026-12-08: A/B on
+# relay-worker-1, runc OK / relay-gvisor FAIL on 10.96.0.10:53; Relay qualification "could not reach cluster DNS TCP 53").
+# kubernetes/infra/bootstrap/cilium-values.yaml already prescribes hostNamespaceOnly for gVisor/Kata; converging the
+# whole cluster there is a separate change. Applies when the node's cilium agent Pod is re-created.
+# Decision: operator, after Codex + Fable cross-review (owner asked for the best solution); fallback runsc network=host.
+apiVersion: cilium.io/v2
+kind: CiliumNodeConfig
+metadata:
+  name: relay-worker-socklb-hostns
+  namespace: kube-system
+spec:
+  nodeSelector:
+    matchLabels:
+      ailab.io/relay-worker-pool: "true"
+  defaults:
+    bpf-lb-sock-hostns-only: "true"
