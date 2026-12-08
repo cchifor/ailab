@@ -213,6 +213,9 @@ dev_worker_codex_local_profiles:
 dev_worker_qwen_agent_harness: codex
 dev_worker_qwen_agent_recipe_dir: /opt/qwen-pi/recipe
 dev_worker_qwen_agent_slots: 2 # agents at once per user; a third gets exit 10 (busy)
+# Pi's confinement (the recipe's QWEN_CONFINE): `required` = bwrap, except inside a sandboxed Codex parent, where that
+# sandbox applies; a bwrap that cannot start is exit 14, never a silent unconfined run.
+dev_worker_qwen_agent_confine: required
 dev_worker_qwen_pi_root: /opt/qwen-pi
 dev_worker_qwen_pi_version: "1.8.0" # @earendil-works/pi-coding-agent
 # Node 22 LTS linux-x64 (Pi needs >= 22.19). sha256 from https://nodejs.org/dist/v22.23.5/SHASUMS256.txt
