@@ -1,0 +1,78 @@
+# `promtool test rules` fixtures for edge-direct-callers-rules.yaml (run by scripts/rules-lint.sh).
+rule_files:
+  - edge-direct-callers-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  - interval: 1m
+    name: a caller whose drops to the edge proxy keep rising fires; drops elsewhere and allowed traffic do not
+    input_series:
+      - series: 'hubble_drop_total{reason="POLICY_DENIED", protocol="TCP", source="strive-ailab/harness-abc", destination="edge/edge-proxy-6t9ls"}'
+        values: "0+0x5 0+3x20"
+      - series: 'hubble_drop_total{reason="POLICY_DENIED", protocol="UDP", source="strive-ailab/keycloak-0", destination="kube-system/coredns-1"}'
+        values: "0+5x25"
+      - series: 'hubble_drop_total{reason="CT_MAP_INSERTION_FAILED", protocol="TCP", source="x/y", destination="edge/edge-proxy-6t9ls"}'
+        values: "0+1x25"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: EdgeDirectCallerDropped
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: EdgeDirectCallerDropped
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              source: strive-ailab/harness-abc
+            exp_annotations:
+              summary: "strive-ailab/harness-abc: traffic to the edge proxy is dropped by network policy"
+              description: >-
+                strive-ailab/harness-abc is being refused by its own egress policy when it connects to the edge
+                proxy (TCP 8443). It resolves router or relay .chifor.me to the edge VIP, and its calls time out.
+                Add a grant for it in kubernetes/apps/apps/edge/proxy/cluster-egress.yaml; `just edge-callers-audit`
+                lists every caller and the policies that select it.
+              runbook_url: "https://git.chifor.me/cchifor/ailab/src/branch/main/docs/runbooks/edge-ingress.md#in-cluster-callers-of-the-cluster_access-hosts-router-relay"
+
+  - interval: 1m
+    name: a scrape target down for 15m fires; a healthy one does not
+    input_series:
+      - series: 'up{job="hubble-metrics", instance="192.168.0.41:9965"}'
+        values: "0+0x20"
+      - series: 'up{job="hubble-metrics", instance="192.168.0.42:9965"}'
+        values: "1+0x20"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: HubbleDropMetricsMissing
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: HubbleDropMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: hubble-metrics
+              instance: 192.168.0.41:9965
+            exp_annotations:
+              summary: "Hubble drop metrics are not being scraped from 192.168.0.41:9965"
+              description: >-
+                EdgeDirectCallerDropped cannot fire without hubble_drop_total. Check the cilium agents expose
+                :9965 (cilium-config hubble-metrics) and the kube-system/hubble ServiceMonitor exists; values in
+                kubernetes/infra/bootstrap/cilium-values.yaml.
+
+  - interval: 1m
+    name: no hubble-metrics target at all fires after 15m
+    input_series:
+      - series: 'up{job="other", instance="x:1"}'
+        values: "1+0x20"
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: HubbleDropMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: hubble-metrics
+            exp_annotations:
+              summary: "Hubble drop metrics are not being scraped"
+              description: >-
+                EdgeDirectCallerDropped cannot fire without hubble_drop_total. Check the cilium agents expose
+                :9965 (cilium-config hubble-metrics) and the kube-system/hubble ServiceMonitor exists; values in
+                kubernetes/infra/bootstrap/cilium-values.yaml.
