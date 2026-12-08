@@ -1,0 +1,216 @@
+# Dev-workers: every qwen sub-agent runs through one recipe, on Pi
+
+Date: 2026-12-08. Status: PLAN v2, revised after independent reviews by Codex and Fable. Nothing is built yet.
+
+Owner request: "provide a plan for moving dev-workers to the Pi recipe so anytime when running qwen subagents from
+other harnesses the Pi recipe is used."
+
+## Goal
+
+On every dev-worker, any harness that delegates a task to qwen goes through ONE recipe, the workstation's
+`scripts/qwen-subagent/` (#2212), with Pi 1.8.0 as the agent harness. That covers Claude Code, Codex, and anything
+that runs a shell command. The recipe:
+- probes availability;
+- enforces a total deadline and a no-progress deadline, and kills the whole process tree when one fires;
+- confines the agent's writes;
+- returns clear exit codes, so the caller hands over to a Claude model when qwen fails.
+
+There is one implementation in the repo, shared by the workstation and the dev-workers. This closes the gap left by
+this session's fixes: on a dev-worker, nothing ends a qwen task that wanders, so a caller can wait over an hour for
+nothing.
+
+## Non-goals
+
+- **`codex -p qwen-27b`** (Codex itself on qwen, the B3 profile) is unchanged.
+- **No router or key changes.** The dev-worker keys allow the `qwen-27b` alias, whose target is the cloud
+  `qwen3.8-27b` pool.
+
+## Current state (verified 2026-12-08)
+
+- **Entry point.** `/usr/local/bin/local-agent qwen-27b [-C dir] "<task>"` (`ansible/roles/dev_worker/files/local-agent`)
+  runs `codex exec -p qwen-27b` with a private `CODEX_HOME`. It prints the answer on stdout and the transcript path on
+  stderr.
+  - Its sandbox is `-s workspace-write`. Inside a Codex tool call it bypasses its own sandbox and relies on the
+    parent's (`:48-52`).
+  - It has no probe and no deadlines.
+- **Callers.**
+  - The Claude `local-model-agent` skill, plus managed blocks in `~/.claude/CLAUDE.md` and `~/.codex/AGENTS.md`
+    (`tasks/codex.yml` around 285-480).
+  - Relay and herdr callers live outside this repo and are not checked.
+  - Claude Code on the workers runs with `bypassPermissions`.
+- **Runtime.**
+  - System Node 20 (`defaults/main.yml:68`). Pi 1.8.0 needs Node >= 22.19.
+  - A precedent exists: `/opt/relay-pi/releases/<sha>/`, which has its own Node 22.23.2 and `bin/pi` (Pi 1.1.0,
+    `relay_holder` role).
+  - `bwrap` is installed. `setsid` and `timeout` (coreutils 9.4) are present.
+- **Key.** `~/.config/llm-router/codex.key` is a last-good cache, written by `/usr/local/bin/codex-router-key` from
+  OpenBao (mode 600).
+- **Route.** The keys allow `qwen-27b` (target `qwen3.8-27b`: 3 cloud backends, `forwardReasoning`, queue 80 s/4) and
+  not `qwen3.8-27b`.
+- **Network.** Codex's sandbox has `network_access = true`.
+- **Temp.** `TMPDIR=/workspace/c4/.tmp`, swept after 8 h.
+- **Baseline, 7 days.** dev-worker-1: 797 qwen calls, 794 complete. dev-worker-4: 267 calls, 262 complete. Failures:
+  3 from the pre-#2206 tool cap, 4 open `include` rejections.
+
+## Design
+
+1. **One recipe with a harness switch.**
+   - `run-qwen-agent.sh` gains `QWEN_HARNESS=pi|codex`.
+   - Both harnesses share everything around the agent: the probe, the deadlines and watcher, process-tree kill, exit
+     codes, the output contract, run dirs and confinement.
+   - `codex` is today's `codex exec -p <model>` with a private `CODEX_HOME` (ported from `local-agent`).
+   - The switch is also the A/B variable and the rollback. Rollback never removes the deadlines.
+2. **One entry point: keep `local-agent`.** It becomes a thin shim:
+   `local-agent qwen-27b [-C dir] "<task>"` → `run-qwen-agent.sh`.
+   - Inputs: `QWEN_MODEL=qwen-27b`, `QWEN_HARNESS={{ dev_worker_qwen_agent_harness }}`, the key source (item 6), and a
+     persistent run dir (item 8).
+   - Contract kept: only the answer on stdout; the outcome line and the transcript/session path on stderr.
+   - Existence check: the key source, not the Codex profile.
+   - Recursion guard: `QWEN_AGENT_DEPTH`. A nested `local-agent` refuses with exit 2.
+   - Every existing caller (skill, managed blocks, Relay, herdr, scripts) gets the recipe with no change on its side.
+3. **Model parameterised end to end.** Today the template hardcodes the model id and `baseUrl`, and the settings
+   hardcode `modelOverrides["router/qwen3.8-27b"]`. Under `qwen-27b`, the compaction reserve would silently fall back
+   to 16384. Changes:
+   - `__MODEL_ID__` and `__BASE_URL__` in the template;
+   - a settings key that follows the model;
+   - the probe and `--model` from the same variable;
+   - tests in which the fake `pi` fails if `--model` is absent from the rendered `models.json`, or if the
+     `modelOverrides` key does not match.
+4. **Confinement for Pi.** Pi has no sandbox, and the recipe runs it with `--no-approve` and bash/write tools. Outside
+   a sandboxed parent, the shim runs Pi under `bwrap`:
+   - read-only root;
+   - writable `-C` dir, run dir and `$TMPDIR`;
+   - shared network;
+   - `--die-with-parent`.
+   - Inside a Codex tool call (parent sandbox, read-only `~/.codex`) it skips `bwrap`, because nesting fails, and
+     relies on the parent's sandbox. That is the same rule as `local-agent` today.
+   - **Key visibility is unchanged from today.** The agent's tools can read the worker's router key, exactly as a
+     `codex exec` agent can now: the workspace-write sandbox is read-anywhere. The key is scoped to that worker's
+     routes. This is recorded, not changed.
+5. **Output and exit contract.**
+   - Pi's `-p` stdout goes to `$run/answer.txt`.
+   - The commands qwen ran are in `$run/session/*.jsonl`, and the shim's stderr names that path.
+   - The outcome line goes to stderr in shim mode.
+   - Codes:
+     - 0: ok;
+     - 10: unavailable, meaning machines off, 503, `CAPACITY_UNAVAILABLE`, or a connection error;
+     - 11: no-progress;
+     - 12: deadline;
+     - 13: harness failure. Pi `-p` exits non-zero on an error or a final answer cut at the output limit. A stub test
+       verifies the length case in phase 1;
+     - 14: misconfigured, including a missing or empty key;
+     - 130: interrupted;
+     - 2: usage.
+   - The instructions give an action for every code. 10/11/12/13: hand to a Claude model and report. 14: stop and
+     report; never switch silently.
+6. **Key source.** The key command is `/usr/local/bin/codex-router-key`, a fresh read from OpenBao, which falls back to
+   the cached `codex.key`. So a rotated key is picked up without waiting for a Codex run. The recipe's self-check
+   runs that command.
+7. **Queue-aware probe.**
+   - Probe timeout 100 s, longer than the router queue's `maxWaitMs` of 80 s.
+   - One retry on 429, honouring `Retry-After`.
+   - Only 503, `CAPACITY_UNAVAILABLE` or a connection error means "unavailable". A busy-but-up pool is not handed to
+     Claude by mistake.
+8. **Run dirs and retention.**
+   - Location: `/workspace/<user>/.local/state/qwen-agent/runs/`, outside the 8 h `$TMPDIR` sweep.
+   - Kept 3 days; pruned by the next run.
+   - The probe's header file is removed on every exit path.
+9. **No-progress that works for real tasks.**
+   - Progress means a file changed in the worktree, OR the Pi session file grew. Session growth covers read-only
+     tasks.
+   - The watcher prunes `.git`, `node_modules`, `target`, `dist`, `build`, `.venv` and `__pycache__`, so build output
+     does not mask a stall.
+   - `QWEN_NOPROGRESS_S=0` disables it, for briefs that are expected to think long.
+   - **Read-only mode.** `QWEN_READONLY=1` (shim flag `-r`) runs Pi with `--tools read,grep,find,ls`: an allowlist,
+     confirmed in Pi 1.8.0's `--help`. The no-progress deadline is off, since only the session grows. Use it for
+     review and analysis briefs. The agent cannot write at all.
+   - Note: Pi's `--no-approve` only ignores project-local files. It is not an approval gate and gives no confinement,
+     hence item 4.
+10. **Concurrency.** A per-worker slot limit in the shim: `flock` over 2 slots. With no free slot the shim exits 10
+    ("busy"), which is a hand-off, not a hang.
+11. **Runtime install, mirroring `relay_holder`.**
+    - Layout: `/opt/qwen-pi/releases/<pi-version>-node<ver>/` with a checksum-verified Node 22 tarball and
+      `npm --prefix ... --ignore-scripts @earendil-works/pi-coding-agent@1.8.0`. Pi's package has no install script.
+    - A version stamp guards it, so a converge with the release present needs no network.
+    - A `current` symlink; old releases removed after a switch.
+    - System Node and Claude/Codex are untouched.
+12. **Instructions from one source.** The recipe's SKILL.md is the source for the workstation `qwen-subagent` skill,
+    and also for the dev-worker `local-model-agent` skill and the managed blocks. The dev-worker name is kept so
+    existing triggers still match. Corrections:
+    - text only (`input: ["text"]`, no images);
+    - the confinement statement;
+    - "the script probes", not "probe first";
+    - the at-most-2 limit.
+13. **Workstation parity.** `install.sh` also writes a managed block into the workstation `~/.codex/AGENTS.md`, if
+    present, pointing Codex at the recipe.
+14. **Docs.** Fix the runbook: `qwen-27b` is served by cloud1, cloud2 and cloud3. Wire `test-qwen-subagent.sh` and a
+    `shellcheck` of the shim into the `script-tests` CI job (new; not there today).
+
+## Phases (short tests only, owner rule)
+
+| # | Phase | Change | Verification |
+|---|---|---|---|
+| 1 | Recipe | items 1, 3, 5-10 in `scripts/qwen-subagent/`, tests, CI wiring | suite on Linux (compose) and Git Bash; shellcheck; stub tests: length exit, model/override match, no-progress on session growth, slot limit, recursion guard |
+| 2 | Role, default `codex` | `dev_worker`: `/opt/qwen-pi` install, the shim, managed blocks and skill from one source, var `dev_worker_qwen_agent_harness` (default **`codex`**) | ansible-lint, syntax check, `--check --diff` |
+| 3 | Fleet on `codex` harness | normal converge | **Closes the hour-long hang immediately** (deadlines, probe, exit codes), with the same harness as today. Router journal unchanged in shape. |
+| 4 | Canary Pi on dw1 | `host_vars/dev-worker-1.yml: dev_worker_qwen_agent_harness: pi` | the canary checks below |
+| 5 | On-device A/B gate | dw1, the shim itself, `pi` vs `codex` | the gate below |
+| 6 | Flip default | second PR: default `pi` | converge, journal, spot checks on dw2-4 |
+| 7 | Record | plan record, runbook § Local models, memory | — |
+
+**Canary checks on dw1, Pi:**
+- **Happy path:** happy-path write task, a read-only task, and `-C` different from the caller's cwd.
+- **Output contract:** stdout is exactly the answer; stderr names the outcome and session path.
+- **Every caller:** from a shell, from a Codex tool call (parent sandbox), and from the Claude skill.
+- **Confinement:** a brief that writes outside `-C` is refused. Under `bwrap`, the parent-sandbox case follows today's
+  rule.
+- **Deadlines:** a forced total deadline (12) and a forced no-progress (11), with the tree gone afterwards (no `pi` or
+  `node` left).
+- **Two concurrent runs, plus a third that gets 10 "busy".**
+- **Configuration:**
+  - a wrong key gives 14;
+  - the compaction reserve is 77824 under the `qwen-27b` id;
+  - `max_tokens` is 49152 on the wire, checked with a logging proxy on a 1-token prompt.
+- **Regressions:** `codex -p qwen-27b` still works; the Node on PATH is unchanged for Claude and Codex.
+- **Lifecycle:**
+  - a rollback flip to `codex` and back;
+  - a second converge reports no changes;
+  - the real User-Agent string is recorded before it is used as an acceptance signal.
+
+**Gate (phase 5): short, on the device, with the shim and real routes.**
+- **Briefs:** `polling2`, `runbook2` and one read-only review brief.
+- **Runs:** 2 per brief per harness, a 10-minute cap for both harnesses, at most 2 at once. That is 12 runs, about
+  30-40 minutes. The owner approves the duration before it runs.
+- **Measure:** completion, strict guards, wall time, and total prompt tokens per completed brief.
+- **Flip to Pi if:** Pi completes at least as many briefs as Codex, and is not worse on time or tokens for briefs both
+  complete.
+- **Otherwise:** stay on `codex`. The deadlines and probe from phase 3 remain either way.
+
+## Risks
+
+- **Converge = rollout.** Any merge touching `scripts/qwen-subagent/` reaches the fleet at the next 06:35 converge.
+  Mitigation: the harness default stays `codex` until phase 6, and the wrapper changes are covered by the CI suite.
+- **Node 22 beside Node 20.** A private prefix used only by `/opt/qwen-pi/current/bin/pi`.
+- **Pi version churn.** Exact pin and a versioned release dir. Upgrades re-run the wire check and the canary.
+- **Exit-code change for callers.** Codes go from Codex's rc to 0/10-14. The only in-repo callers are instruction text,
+  updated in the same apply. External Relay and herdr callers are unverified: listed for the owner.
+- **Busy pool.** A queue-aware probe and the slot limit; a busy run hands off rather than hangs.
+- **The `include` rejections** (dev-worker-4, open). The Pi harness uses chat completions, so it avoids them. The cause
+  stays a separate follow-up.
+
+## Effort
+
+- Phase 1: about half a day.
+- Phase 2: about half a day.
+- Phase 3: a converge.
+- Phases 4-5: about 2 hours, the gate included.
+- Phase 6: a converge.
+- Phase 7: about 1 hour.
+
+## Acceptance
+
+- Every qwen sub-agent call on every dev-worker goes through `run-qwen-agent.sh`: the shim, with the deadlines and
+  exit codes live, from phase 3.
+- From phase 6, the harness is Pi, unless the gate says otherwise.
+- The canary checks pass.
+- No qwen sub-agent run can exceed the total deadline, and a stalled one ends at the no-progress deadline.
