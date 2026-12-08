@@ -1,6 +1,7 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-# The render of the uninstalled installation is removed; the be2f52b7 install PR lists `rendered` again.
+# Builds nothing: ailab-k8s-1 (installation 581e19fb) is tool-managed (clusters/ai/relay-k8s-1.yaml says why). A
+# render is listed here again only once Relay can adopt a tool-installed environment into GitOps.
 resources: []
 patches:
 - target:

@@ -4,11 +4,13 @@ metadata:
   name: relay-k8s-1
   namespace: flux-system
 spec:
-  # 2026-12-07: suspended for the planned decommission of installation 16f1c5c8 (owner decision: uninstall and pair
-  # fresh on Relay v0.18.6; v0.18.5's pods are refused under ailab's globalDefault PriorityClass). Runbook I7: stop
-  # reconciliation in Git, then `relay-connector cluster uninstall`, then remove the tree in the next install PR.
-  # 2026-12-08: the uninstalled render is removed (the wrapper builds nothing); the install PR for installation
-  # be2f52b7 adds its render. Stays suspended until that installation's activation PR.
+  # TOOL-MANAGED, not reconciled by Flux. ailab-k8s-1 is installation 581e19fb-34f7-4d7a-83a7-bf6d15651311, installed
+  # DIRECTLY with relay-connector 0.18.7 (`cluster install`, owner decision 2026-12-08) and Ready since 2026-12-08
+  # 15:17:36Z. The tool owns its objects (journaled UIDs); keep it current with `relay-connector cluster verify
+  # --apply --name ailab-k8s-1`, never by reconciling a render here. connector 0.18.7 cannot adopt a tool-installed
+  # environment into GitOps (`render` refuses an install-managed environment), so this Kustomization stays suspended
+  # with an empty wrapper until Relay can (Connect-host R1, "adopt into GitOps"). Earlier installations 16f1c5c8
+  # (2026-12-07) and be2f52b7 (2026-12-08) were uninstalled (runbook I7).
   suspend: true
   interval: 10m
   retryInterval: 2m
