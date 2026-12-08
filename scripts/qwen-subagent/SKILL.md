@@ -26,7 +26,9 @@ behind it are powered off about 20:00-06:00Z. On 2026-12-05 a session spent 2.5 
 4. **Deadlines (enforced by the script):** 45 min total; 15 min with no file created or modified in the worktree.
    Either one kills the run (`outcome=deadline` / `no-progress`). Then hand the task to Haiku with the same brief,
    and record the outcome (which task, outcome, minutes) in your report to the user.
-5. **Verify yourself.** Read the diff and run the checks. Qwen's own "done" is not evidence.
+5. **Verify yourself.** Read the diff and run the checks. Qwen's own "done" is not evidence. The agent does not
+   commit, so run `git add -N <new files>` before any check that uses `git ls-files` (a docs linter, for one):
+   otherwise the check never sees the new files.
 
 ## Run
 
