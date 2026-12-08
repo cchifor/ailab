@@ -588,7 +588,8 @@ evidence.
     (16-39 messages).
   - The 12-08 nightly had **0** 400s: 128 qwen calls, 3 cancelled, from before #3448's deadline fix.
   - vLLM's own error text now reaches journald (`logToStdout`). The next occurrence is diagnosable there
-    (`journalctl -u llama-swap`), so no isolated repro was run (owner: no long tests).
+    (`journalctl -u llama-swap`), so no isolated repro was run (owner: no long tests). **Corrected below ("12-08 eval
+    run and a correction"):** journald gets only the 400 status line, not its cause.
 - **B2:** the 12-05 `polling2` and `runbook2` briefs ran 3 times each on cloud `qwen3.8-27b`.
 
   | | polling2 r1 / r2 / r3 | runbook2 r1 / r2 / r3 |
@@ -700,13 +701,19 @@ The items that waited on calendar time were closed on evidence available now. Ea
 - **Eval run 177155** (dispatched by hand 12:05-12:32Z, the first on #3448 + #3472):
   - The judge works: 30 `claude-sub-opus` calls, 0 judge 401s.
   - qwen: 76 calls completed, 11 cancelled, 1 failed. 10 of the cancels came at exactly 125 s.
-  - **The 125 s cancels:** CI runners resolve `router.chifor.me` through public DNS, i.e. Cloudflare. The non-streaming
-    LLM calls get Cloudflare's origin timeout there. The LAN edge VIP .51 answers the same name with a valid
-    certificate from a runner.
+  - **The 125 s cancels:** CI runners resolve `router.chifor.me` through public DNS, i.e. Cloudflare. Verified the
+    same day from the workstation with one non-streaming qwen call per path:
+    - through Cloudflare (`--resolve router.chifor.me:443:104.21.86.245`): **HTTP 524 after 126 s**;
+    - through the LAN edge VIP (`--resolve ...:192.168.0.51`): **200 after 166 s**;
+    - a 103 s call through Cloudflare succeeded.
+    So the cut on this path is ~125 s, not the 100 s Cloudflare documents. The fix is LAN-direct DNS for LAN clients
+    (CI runners and their containers, cluster pods); it is designed under the owner's "only the external calls should
+    use Cloudflare".
   - **The smoke lane (25 of 49 cases failing):** its fixture serves `/workflows` and `/data-sources`, but the tools
     read `/workflows/search` and `/data/sources`. Unknown paths return `[]`, so the agent saw an empty tenant. That is
     a harness defect, not agent behaviour.
   - No score baseline is taken from this run.
-  - Fixes, cross-checked with Fable and Codex, are tracked in platform.
+  - The eval fixes were cross-checked with Fable and Codex. The smoke fixture repair is a platform PR. The 125 s cut
+    is fixed in ailab, by the LAN-direct DNS above.
 
 <!-- codex-review-status: finalized -->
