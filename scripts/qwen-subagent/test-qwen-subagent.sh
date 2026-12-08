@@ -74,11 +74,11 @@ gone() { local p; p=$(cat "$1"); sleep 1; ! kill -0 "$p" 2>/dev/null; }  # pid f
 run() { # <mode> [extra env as VAR=val ...]; sets RC, out dir $T/out-N
   local mode=$1; shift; N=$((${N:-0} + 1)); O="$T/out-$N"; mkdir -p "$O"
   env FAKE_MODE="$mode" FAKE_OUT="$O" PI_BIN="$T/fake-pi" CODEX_BIN="$T/fake-codex" QWEN_SKIP_PROBE=1 QWEN_POLL_S=1 "$@" \
-    bash "$HERE/run-qwen-agent.sh" -C "${WT:-$T/wt}" -p "do it" ${keyargs[@]+"${keyargs[@]}"} ${xargs_[@]+"${xargs_[@]}"} -o "${OUTDIR:-$O}" >"$O/so" 2>"$O/se"
+    ${RUNPFX[@]+"${RUNPFX[@]}"} bash "$HERE/run-qwen-agent.sh" -C "${WT:-$T/wt}" -p "do it" ${keyargs[@]+"${keyargs[@]}"} ${xargs_[@]+"${xargs_[@]}"} -o "${OUTDIR:-$O}" >"$O/so" 2>"$O/se"
   RC=$?
   cat "$O/so" "$O/se" > "$O/stdout"
 }
-keyargs=(-k "$T/key"); xargs_=()   # the key arguments, and extra recipe flags (-r), of run()
+keyargs=(-k "$T/key"); xargs_=(); RUNPFX=()   # the key arguments, and extra recipe flags (-r), of run()
 started() { [ -e "$T/out-$N/seen-args" ]; }   # the agent was started in the last run()
 
 # The key command Pi gets: !cat '<native path>', single quotes escaped POSIX-style ('\'').
@@ -214,7 +214,7 @@ echo "answer.txt, transcript.log and the outcome line"
 run ok QWEN_OUTCOME_TO=stderr
 if [ "$RC" = 0 ] && [ "$(cat "$T/out-$N/answer.txt")" = "ANSWER from pi" ] && [ ! -s "$T/out-$N/so" ] \
   && [ "$(cat "$T/out-$N/se")" = "$(cat "$T/out-$N/outcome.txt")" ] \
-  && grep -q "^outcome=ok exit=0 model=qwen3.8-27b worktree=$T/wt transcript=$T/out-$N/transcript.log answer=$T/out-$N/answer.txt session=$T/out-$N/session\$" "$T/out-$N/outcome.txt"
+  && grep -q "^outcome=ok exit=0 model=qwen3.8-27b worktree=$T/wt transcript=$T/out-$N/transcript.log answer=$T/out-$N/answer.txt session=$T/out-$N/session confine=none\$" "$T/out-$N/outcome.txt"
 then ok "QWEN_OUTCOME_TO=stderr: stdout empty, outcome line on stderr and in outcome.txt, answer.txt is Pi's stdout"; else bad "stdout contract rc=$RC: $(cat "$T/out-$N/se")"; fi
 run ok
 [ "$(cat "$T/out-$N/so")" = "$(cat "$T/out-$N/outcome.txt")" ] && [ ! -s "$T/out-$N/se" ] && ok "default: the outcome line is on stdout" || bad "default outcome stream"
@@ -249,22 +249,68 @@ chmod 755 "$T/ro555-home/.codex"
 run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME=/nonexistent-home CODEX_TOOL_CALL_ID=x
 [ "$RC" = 14 ] && ! started && ok "misdetection refused: a nonexistent HOME is not a sandbox (no bypass, no run)" || bad "nonexistent HOME rc=$RC"
 mkdir -p "$T/fakebw"; printf '#!/bin/sh\nexit 1\n' > "$T/fakebw/bwrap"; chmod +x "$T/fakebw/bwrap"   # a bwrap that cannot start
-mkdir -p "$T/ro-home/.codex"; cp "$T/home/.codex/"* "$T/ro-home/.codex/"; chmod 555 "$T/ro-home/.codex" "$T/ro-home"
-if [ ! -w "$T/ro-home" ]; then   # as non-root: $HOME itself unwritable, ~/.codex present = a genuine sandbox
-  run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/ro-home" CODEX_TOOL_CALL_ID=x
-  grep -q -- '--dangerously-bypass-approvals-and-sandbox' "$T/out-$N/seen-args" && ok "genuine sandboxed parent: no nested sandbox (bypass)" || bad "parent-sandbox rule"
-  run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/ro-home"
-  grep -q -- '-s workspace-write' "$T/out-$N/seen-args" && ok "CODEX_TOOL_CALL_ID unset: workspace-write" || bad "workspace-write"
-  xargs_=(-r); run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/ro-home" CODEX_TOOL_CALL_ID=x; xargs_=()
+# The detector: a pure function (fixtures) plus a probe that gathers the real values. Extracted from the script under
+# test; there is no way to force it from the environment.
+sed -n '/^detect_parent_sandbox()/,/^}/p;/^parent_sandbox_probe()/,/^}/p' "$HERE/run-qwen-agent.sh" > "$T/psb.sh"
+# shellcheck disable=SC1091
+. "$T/psb.sh"
+UID_ID='         0          0 4294967295'; UID_NS='         0       1000          1'
+ST_OK=$'Name:\tx\nNoNewPrivs:\t1\nCapEff:\t0000000000000000\n'
+printf '%s\n' "$UID_ID" > "$T/uidmap-id"; printf '%s\n' "$UID_NS" > "$T/uidmap-ns"; printf '%s\n' "$UID_ID" "$UID_NS" > "$T/uidmap-two"
+printf '%s' "$ST_OK" > "$T/st-ok"; printf '%s' "${ST_OK/NoNewPrivs:	1/NoNewPrivs:	0}" > "$T/st-nnp0"; printf '%s' "${ST_OK/0000000000000000/000001ffffffffff}" > "$T/st-cap"
+: > "$T/empty"
+chk() { # <want> <label> <uid_map> <status> <root> <home> <dir>
+  local w=$1 l=$2; shift 2; local got; got=$(detect_parent_sandbox "$@")
+  [ "$got" = "$w" ] && ok "detector: $l -> $w" || bad "detector: $l: got '$got', want $w"
+}
+chk 1 "all conditions true" "$T/uidmap-ns" "$T/st-ok" "ro,relatime" "ro,nosuid,relatime" "rw,relatime"
+chk 1 "extra uid_map line and spaces" "$T/uidmap-two" "$T/st-ok" "ro" "ro" "rw"
+chk 0 "identity uid_map (initial user namespace)" "$T/uidmap-id" "$T/st-ok" "ro,relatime" "ro,relatime" "rw,relatime"
+chk 0 "empty uid_map" "$T/empty" "$T/st-ok" "ro" "ro" "rw"
+chk 0 "missing uid_map" "$T/none" "$T/st-ok" "ro" "ro" "rw"
+chk 0 "/ is rw,relatime,errors=remount-ro (not a ro mount)" "$T/uidmap-ns" "$T/st-ok" "rw,relatime,errors=remount-ro" "ro" "rw"
+chk 0 "HOME ro but / rw" "$T/uidmap-ns" "$T/st-ok" "rw,relatime" "ro,relatime" "rw,relatime"
+chk 0 "/ ro but HOME rw" "$T/uidmap-ns" "$T/st-ok" "ro,relatime" "rw,relatime" "rw,relatime"
+chk 0 "/ ro and the worktree ro too" "$T/uidmap-ns" "$T/st-ok" "ro,relatime" "ro,relatime" "ro,relatime"
+chk 0 "NoNewPrivs 0" "$T/uidmap-ns" "$T/st-nnp0" "ro" "ro" "rw"
+chk 0 "CapEff not empty" "$T/uidmap-ns" "$T/st-cap" "ro" "ro" "rw"
+chk 0 "empty mount options (findmnt missing)" "$T/uidmap-ns" "$T/st-ok" "" "" ""
+chk 0 "an option merely containing ro (nosuid,errors=remount-ro,xro)" "$T/uidmap-ns" "$T/st-ok" "nosuid,xro,errors=remount-ro" "ro" "rw"
+
+echo "parent-sandbox detection, live"
+cat > "$T/probe-live.sh" <<F
+. "$T/psb.sh"
+parent_sandbox_probe "\$1"
+F
+mkdir -p "$T/h555"; chmod 555 "$T/h555"
+[ "$(HOME="$T/h555" CODEX_TOOL_CALL_ID=x bash "$T/probe-live.sh" "$T/wt")" = 0 ] && ok "live: chmod 555 \$HOME on an rw mount -> 0" || bad "live chmod 555 HOME"
+chmod 755 "$T/h555"
+[ "$(CODEX_TOOL_CALL_ID=x bash "$T/probe-live.sh" "$T/wt")" = 0 ] && ok "live: an ordinary shell with CODEX_TOOL_CALL_ID set -> 0" || bad "live ordinary shell"
+if command -v unshare >/dev/null 2>&1 && unshare -Ur true >/dev/null 2>&1; then
+  [ "$(CODEX_TOOL_CALL_ID=x unshare -Ur bash "$T/probe-live.sh" "$T/wt")" = 0 ] && ok "live: unshare -Ur (non-initial userns, no ro mount) -> 0" || bad "live unshare"
+else echo "  skip: unshare -Ur is not available here"; fi
+if command -v bwrap >/dev/null 2>&1 && bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent true >/dev/null 2>&1; then
+  mkdir -p "$T/home" "$T/tmpx"
+  SBX=("$(command -v bwrap)" --ro-bind / / --bind "$T" "$T" --ro-bind "$T/home" "$T/home" --proc /proc --dev /dev --unshare-user --cap-drop ALL)   # the Codex workspace-write shape
+  [ "$(env HOME="$T/home" CODEX_TOOL_CALL_ID=x "${SBX[@]}" bash "$T/probe-live.sh" "$T/wt")" = 1 ] && ok "live: CODEX_TOOL_CALL_ID=x inside a bwrap that mimics the Codex sandbox -> 1" \
+    || { bad "live bwrap positive: $(env HOME="$T/home" "${SBX[@]}" bash -c 'cat /proc/self/uid_map; grep -E "NoNewPrivs|CapEff" /proc/self/status; findmnt -T / -no VFS-OPTIONS; findmnt -T "$HOME" -no VFS-OPTIONS' 2>&1 | tr '\n' '|')"; }
+  [ "$(env HOME="$T/home" "${SBX[@]}" bash "$T/probe-live.sh" "$T/wt")" = 0 ] && ok "live: the same sandbox with CODEX_TOOL_CALL_ID unset -> 0" || bad "live bwrap, no id"
+  # end to end inside that sandbox: the codex harness may use the bypass; read-only is refused; Pi required falls back
+  RUNPFX=("${SBX[@]}")
+  run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/home" CODEX_TOOL_CALL_ID=x TMPDIR="$T/tmpx"
+  if [ "$RC" = 0 ] && grep -q -- '--dangerously-bypass-approvals-and-sandbox' "$T/out-$N/seen-args" && grep -q ' confine=parent$' "$T/out-$N/outcome.txt" && grep -q '^confine=parent$' "$T/out-$N/transcript.log"
+  then ok "inside the sandbox: codex harness bypass, confine=parent in outcome.txt and transcript.log"; else bad "codex in sandbox rc=$RC: $(cat "$T/out-$N/outcome.txt" 2>/dev/null)"; fi
+  xargs_=(-r); run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/home" CODEX_TOOL_CALL_ID=x TMPDIR="$T/tmpx"; xargs_=()
   if [ "$RC" = 14 ] && ! started && grep -q 'read-only cannot be enforced by a nested Codex sandbox; use the pi harness or run without -r' "$T/out-$N/transcript.log"
-  then ok "codex -r inside a sandboxed parent: fail closed, exit 14 with the reason"; else bad "codex ro in parent rc=$RC"; fi
-  xargs_=(-r); run ok CODEX_TOOL_CALL_ID=x HOME="$T/ro-home"; xargs_=()
-  grep -q -- '--tools read,grep,find,ls' "$T/out-$N/seen-args" && ok "pi read-only (tool allowlist) works inside a sandboxed parent" || bad "pi ro in parent rc=$RC"
-  # bwrap that cannot start (a fake that exits 1): required/auto fall back to the parent's sandbox only when genuine
-  run ok QWEN_CONFINE=required CODEX_TOOL_CALL_ID=x HOME="$T/ro-home" PATH="$T/fakebw:$PATH"
-  if [ "$RC" = 0 ] && grep -q "its sandbox applies" "$T/out-$N/transcript.log"; then ok "required + bwrap cannot start + genuine sandboxed parent: runs, noted"; else bad "required genuine rc=$RC"; fi
-else echo "  skip: \$HOME stays writable here (root, or Windows): the genuine sandboxed-parent cases cannot run"; fi
-chmod 755 "$T/ro-home" "$T/ro-home/.codex" 2>/dev/null
+  then ok "inside the sandbox: codex -r fails closed, exit 14 with the reason"; else bad "codex ro in sandbox rc=$RC"; fi
+  xargs_=(-r); run ok HOME="$T/home" CODEX_TOOL_CALL_ID=x TMPDIR="$T/tmpx" QWEN_CONFINE=none; xargs_=()
+  grep -q -- '--tools read,grep,find,ls' "$T/out-$N/seen-args" && ok "inside the sandbox: pi read-only (tool allowlist) works" || bad "pi ro in sandbox rc=$RC"
+  run ok HOME="$T/home" CODEX_TOOL_CALL_ID=x TMPDIR="$T/tmpx" QWEN_CONFINE=required PATH="$T/fakebw:$PATH"
+  if [ "$RC" = 0 ] && grep -q ' confine=parent$' "$T/out-$N/outcome.txt"; then ok "inside the sandbox: required + bwrap cannot start -> runs, confine=parent"; else bad "required in sandbox rc=$RC: $(cat "$T/out-$N/outcome.txt" 2>/dev/null)"; fi
+  run ok HOME="$T/home" CODEX_TOOL_CALL_ID=x TMPDIR="$T/tmpx" QWEN_CONFINE=bwrap PATH="$T/fakebw:$PATH"
+  [ "$RC" = 14 ] && ! started && ok "inside the sandbox: QWEN_CONFINE=bwrap never accepts the parent (exit 14)" || bad "bwrap mode in sandbox rc=$RC"
+  RUNPFX=()
+else echo "  skip: bwrap cannot start here: the live positive and the in-sandbox runs need it"; fi
 run ok QWEN_CONFINE=required CODEX_TOOL_CALL_ID=x HOME=/nonexistent-home PATH="$T/fakebw:$PATH"
 [ "$RC" = 14 ] && ! started && ok "required + bwrap cannot start + a misdetected parent (nonexistent HOME): exit 14" || bad "required misdetected rc=$RC"
 run ok QWEN_CONFINE=required PATH="$T/fakebw:$PATH"

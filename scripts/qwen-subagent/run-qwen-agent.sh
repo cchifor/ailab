@@ -19,7 +19,8 @@
 #   the key command failed, the key self-check failed, confinement required but impossible, -r on codex in a sandboxed
 #   parent) | 15 busy (no free slot within QWEN_SLOT_WAIT_S) | 130 interrupted | 2 usage (also: a nested agent,
 #   QWEN_AGENT_DEPTH already set).
-# A "sandboxed Codex parent" = CODEX_TOOL_CALL_ID set AND $HOME/.codex exists AND a real write into $HOME fails.
+# A "sandboxed Codex parent" is detected from the kernel (see detect_parent_sandbox below); outcome and transcript say
+# confine=bwrap|parent|codex|none.
 # The key is never printed or copied. Pi gets a COMMAND that reads it: `!cat '<key file>'`, or `!$QWEN_KEY_CMD`.
 # Env (defaults): QWEN_HARNESS (pi|codex), QWEN_CODEX_PROFILE ($QWEN_MODEL), QWEN_MODEL (qwen3.8-27b),
 #   QWEN_ROUTER_URL (https://router.chifor.me/v1), QWEN_ROUTER_KEY_FILE, QWEN_KEY_CMD, QWEN_TOTAL_DEADLINE_S (2700),
@@ -81,12 +82,33 @@ cfgdir=$(mktemp -d "$tmproot/qwen-cfg-XXXXXX") || exit 2
 chmod 700 "$cfgdir"
 rm -f "$out/answer.txt"
 pid=""
-# Sandboxed Codex parent, detected fail-closed: inside a Codex tool call, with ~/.codex there, AND a real write into
-# $HOME failing. A missing ~/.codex, or a chmod 555 ~/.codex under a writable $HOME, is NOT a sandbox.
-parent_sandboxed=0
-if [ -n "${CODEX_TOOL_CALL_ID:-}" ] && [ -d "${HOME:-/nonexistent}/.codex" ]; then
-  if sbx=$(mktemp "$HOME/.qwen-sbx-XXXXXX" 2>/dev/null); then rm -f "$sbx"; else parent_sandboxed=1; fi
-fi
+# Sandboxed Codex parent, detected fail-closed from kernel facts the agent cannot set for itself. ALL must hold:
+#   CODEX_TOOL_CALL_ID set (scope gate only); a non-initial user namespace (/proc/self/uid_map not the identity map);
+#   `/` AND $HOME read-only PER MOUNT (findmnt VFS-OPTIONS, not OPTIONS: that one merges superblock options, and a bwrap
+#   ro-bind sits on an rw superblock); the worktree writable per mount (the workspace-write shape); NoNewPrivs 1 and an
+#   empty effective capability set. A failed write into $HOME proves nothing (chmod 555, ENOSPC, quota): a write that
+#   SUCCEEDS vetoes. A missing tool, a parse error or a non-Linux host gives 0 (then bwrap, or exit 14).
+detect_parent_sandbox() { # <uid_map file> <status file> <root VFS-OPTIONS> <home VFS-OPTIONS> <dir VFS-OPTIONS>: prints 1 or 0
+  [ -r "$1" ] && [ -r "$2" ] || { echo 0; return; }
+  awk 'NF >= 3 { n++; if ($1 == 0 && $2 == 0 && $3 == 4294967295) id++ } END { exit !(n > 0 && !(n == 1 && id == 1)) }' "$1" || { echo 0; return; }
+  awk '$1 == "NoNewPrivs:" { a = $2 } $1 == "CapEff:" { b = $2 } END { exit !(a == "1" && b == "0000000000000000") }' "$2" || { echo 0; return; }
+  printf '%s\n' "$3" | grep -Eq '(^|,)ro(,|$)' || { echo 0; return; }
+  printf '%s\n' "$4" | grep -Eq '(^|,)ro(,|$)' || { echo 0; return; }
+  printf '%s\n' "$5" | grep -Eq '(^|,)rw(,|$)' || { echo 0; return; }
+  echo 1
+}
+parent_sandbox_probe() { # <worktree>: gathers the real values for detect_parent_sandbox; prints 1 or 0
+  local home rv hv dv sbx
+  [ -n "${CODEX_TOOL_CALL_ID:-}" ] && [ "$(uname -s)" = Linux ] && command -v findmnt >/dev/null 2>&1 || { echo 0; return; }
+  home=$(realpath "${HOME:-/nonexistent}" 2>/dev/null) || { echo 0; return; }
+  rv=$(findmnt -T / -no VFS-OPTIONS 2>/dev/null | head -n 1); hv=$(findmnt -T "$home" -no VFS-OPTIONS 2>/dev/null | head -n 1)
+  dv=$(findmnt -T "$1" -no VFS-OPTIONS 2>/dev/null | head -n 1)
+  if sbx=$(mktemp "$home/.qwen-sbx-XXXXXX" 2>/dev/null); then rm -f "$sbx"; echo 0; return; fi   # the veto
+  detect_parent_sandbox /proc/self/uid_map /proc/self/status "$rv" "$hv" "$dv"
+}
+parent_sandboxed=$(parent_sandbox_probe "$dir")
+conf_label=none   # what confined the agent: bwrap | parent | codex (the codex harness's own sandbox) | none
+{ echo "parent sandbox: $parent_sandboxed"; [ -r /proc/self/attr/apparmor/current ] && echo "apparmor: $(cat /proc/self/attr/apparmor/current 2>/dev/null)"; } >> "$out/transcript.log"
 
 # "pid ppid" pairs of all processes: /proc/<pid>/ppid on Git Bash, else ps (Linux, macOS).
 proc_pairs() {
@@ -127,7 +149,7 @@ trap cleanup EXIT
 trap on_signal INT TERM HUP QUIT   # HUP: a backgrounded wrapper usually dies of it when its session goes
 
 finish() { # <outcome> <exit code>
-  local line="outcome=$1 exit=$2 model=$MODEL worktree=$dir transcript=$out/transcript.log answer=$out/answer.txt session=$out/session"
+  local line="outcome=$1 exit=$2 model=$MODEL worktree=$dir transcript=$out/transcript.log answer=$out/answer.txt session=$out/session confine=$conf_label"
   echo "$line" > "$out/outcome.txt"
   if [ "$OUTCOME_TO" = stderr ]; then echo "$line" >&2; else echo "$line"; fi
   exit "$2"
@@ -287,9 +309,10 @@ if [ "$HARNESS" = codex ]; then
   done
   # The bypass ONLY under the strict sandboxed-parent rule (a nested Codex sandbox cannot start there). Read-only was
   # refused above in that case.
-  if [ "$parent_sandboxed" = 1 ]; then sandbox=(--dangerously-bypass-approvals-and-sandbox)
-  elif [ "$readonly_mode" = 1 ]; then sandbox=(-s read-only)
-  else sandbox=(-s workspace-write); fi
+  if [ "$parent_sandboxed" = 1 ]; then sandbox=(--dangerously-bypass-approvals-and-sandbox); conf_label=parent
+  elif [ "$readonly_mode" = 1 ]; then sandbox=(-s read-only); conf_label=codex
+  else sandbox=(-s workspace-write); conf_label=codex; fi
+  echo "confine=$conf_label" >> "$out/transcript.log"
   CODEX_HOME="$cfgdir/codex-home" ${launch[@]+"${launch[@]}"} ${guard[@]+"${guard[@]}"} \
     "$CODEX" exec -p "$PROFILE" --skip-git-repo-check -C "$(native "$dir")" "${sandbox[@]}" \
     --output-last-message "$(native "$out/answer.txt")" - < "$cfgdir/brief.md" >> "$out/transcript.log" 2>&1 &
@@ -312,6 +335,7 @@ else
     if command -v bwrap >/dev/null 2>&1 && bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent true >/dev/null 2>&1; then
       confine=bwrap
     elif [ "$parent_sandboxed" = 1 ] && [ "$CONFINE" != bwrap ]; then
+      conf_label=parent
       echo "confine: bwrap cannot start here; inside a sandboxed Codex parent, its sandbox applies" >> "$out/transcript.log"
     elif [ "$CONFINE" = auto ]; then
       echo "confine: bwrap is absent or cannot start here (user namespaces?); running unconfined" >> "$out/transcript.log"
@@ -319,6 +343,8 @@ else
       echo "QWEN_CONFINE=$CONFINE but bwrap is absent or cannot start here" >> "$out/transcript.log"; finish misconfigured 14
     fi
   fi
+  [ "$confine" = bwrap ] && conf_label=bwrap
+  echo "confine=$conf_label" >> "$out/transcript.log"
   if [ "$confine" = bwrap ]; then
     # A git worktree keeps its repository outside the worktree: make the git dir and the common dir writable too, so
     # commit, stash and branch work. (A plain checkout's .git lies inside $dir, already bound.)

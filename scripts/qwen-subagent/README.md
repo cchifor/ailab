@@ -42,7 +42,7 @@ bash ~/.claude/skills/qwen-subagent/run-qwen-agent.sh -C <worktree> -f brief.md 
 
 Writes, in `<outdir>`: `answer.txt` (Pi's stdout, or codex's last message), `transcript.log` (probe lines and the harness's
 stderr), `outcome.txt` and `session/` (Pi's session dir). One line is printed on stdout (stderr with `QWEN_OUTCOME_TO=stderr`):
-`outcome=ok|unavailable|busy|no-progress|deadline|failed|misconfigured exit=N model=... worktree=... transcript=... answer=... session=...`.
+`outcome=ok|unavailable|busy|no-progress|deadline|failed|misconfigured exit=N model=... worktree=... transcript=... answer=... session=... confine=bwrap|parent|codex|none`. `confine` is what confined the agent: `bwrap`, the sandboxed Codex `parent`, the `codex` harness's own sandbox, or `none` (also for runs that never started); it is also logged in `transcript.log`.
 
 Exit codes:
 - 0 ok.
@@ -58,9 +58,9 @@ Progress is a file created or modified in the worktree, or growth of `<outdir>/s
 `node_modules`, `target`, `dist`, `build`, `.venv`, `__pycache__` and the output and config dirs, so a `-o` inside the worktree is
 ignored too. On a deadline or a signal (INT, TERM, HUP) the whole agent process tree is killed. As a backstop that survives
 SIGKILL of the wrapper, the harness also runs under `timeout` (total deadline + 5 s) where `timeout` exists (not stock macOS).
-`-k` and `-o` may be relative. A *sandboxed Codex parent* is `CODEX_TOOL_CALL_ID` set, `$HOME/.codex` present, and a real write into `$HOME` failing; a missing or chmod 555 `~/.codex` under a writable `$HOME` is not one. Only then does the codex harness use `--dangerously-bypass-approvals-and-sandbox`, and `-r` on the codex harness is refused there (exit 14: use the pi harness, whose tool allowlist works anywhere). On the codex harness, growth of `transcript.log` counts as progress.
+`-k` and `-o` may be relative. A *sandboxed Codex parent* is detected from the kernel, and every condition must hold: `CODEX_TOOL_CALL_ID` set (scope only); a non-initial user namespace (`/proc/self/uid_map` is not the identity map); `/` and `$HOME` read-only *per mount* (`findmnt -T <path> -no VFS-OPTIONS`; not `OPTIONS`, which merges superblock options); the worktree writable per mount; `NoNewPrivs: 1` and an empty `CapEff`; and a test write into `$HOME` that does not succeed (a write that succeeds vetoes; a failure alone proves nothing). A missing tool, a parse error or a non-Linux host counts as not sandboxed, so the run falls to bwrap or exit 14. There is no override: the agent cannot assert its own confinement. Only then does the codex harness use `--dangerously-bypass-approvals-and-sandbox`, and `-r` on the codex harness is refused there (exit 14: use the pi harness, whose tool allowlist works anywhere). On the codex harness, growth of `transcript.log` counts as progress.
 
-Verified 2026-12-08 with the real Pi 1.8.0 against a stub: a reply cut at the output limit makes `pi -p` exit 1 ('Response was truncated…', stopReason length), which the recipe reports as 13.
+Verified 2026-12-08 with the real Pi 1.8.0 against a stub: a reply cut at the output limit makes `pi -p` exit 1 ('Response was truncated...', stopReason length), which the recipe reports as 13.
 
 The probe's header file (it holds the key) is removed on every exit path.
 
