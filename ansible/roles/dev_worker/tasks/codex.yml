@@ -295,17 +295,20 @@
 #      - Codex (~/.codex/AGENTS.md) and Claude Code (~/.claude/CLAUDE.md): an agent on a local model is a
 #        `local-agent` process (item 4); neither CLI's own sub-agents can run these models.
 #   3. The `local-model-agent` skill, ~/.claude/skills/local-model-agent/SKILL.md.
-#   4. /usr/local/bin/local-agent (files/local-agent): `local-agent <model> -C <dir> "<task>"`, a `codex exec` on the
-#      model's profile with a private CODEX_HOME. Both CLIs start local-model agents with it: Codex's own `spawn_agent`
-#      accepts only models of its built-in catalog (codex 0.166: "Unknown model `qwen-27b` for spawn_agent"), and a
-#      plain `codex exec` from inside a Codex session cannot start (its sandbox makes ~/.codex read-only).
+#   4. /usr/local/bin/local-agent (files/local-agent, tasks/qwen_agent.yml): `local-agent qwen-27b [-r] -C <dir> "<task>"`,
+#      a shim over the recipe scripts/qwen-subagent/run-qwen-agent.sh (probe, Pi or codex harness, deadlines, 2 slots).
+#      Both CLIs start local-model agents with it: Codex's own `spawn_agent` accepts only models of its built-in
+#      catalog (codex 0.166: "Unknown model `qwen-27b` for spawn_agent"). The pre-recipe shim is files/local-agent-codex
+#      (reference only). The codex harness still needs item 1 (the profile); the Pi harness does not.
 - name: Whether the local-model artifacts are wanted (router on and local models on)
+  tags: [qwen-agent]
   ansible.builtin.set_fact:
     dev_worker_codex_local_models_on: "{{ (dev_worker_codex_router_enabled | bool) and (dev_worker_codex_local_models_enabled | bool) }}"
 
 # A `-t codex` run skips the tasks that usually create these; created here owned by the user, never by the
 # blockinfile/copy below (which would make a missing parent root-owned).
 - name: Each user's ~/.codex, ~/.claude and ~/.claude/skills, owned by the user
+  tags: [qwen-agent]
   ansible.builtin.file:
     path: "{{ item.0.home }}/{{ item.1.path }}"
     state: directory
@@ -318,6 +321,7 @@
     label: "{{ item.0.name }}: {{ item.1.path }}"
 
 - name: The local-model codex profiles per user
+  tags: [qwen-agent]
   ansible.builtin.copy:
     dest: "{{ item.0.home }}/.codex/{{ item.1.name }}.config.toml"
     content: |
@@ -344,6 +348,7 @@
     label: "{{ item.0.name }}: {{ item.1.name }}"
 
 - name: Find the managed local-model profile files per user
+  tags: [qwen-agent]
   ansible.builtin.find:
     paths: "{{ item.home }}/.codex"
     patterns: "*.config.toml"
@@ -354,6 +359,7 @@
     label: "{{ item.name }}"
 
 - name: Remove local-model profiles that are off or no longer listed
+  tags: [qwen-agent]
   ansible.builtin.file:
     path: "{{ item.path }}"
     state: absent
@@ -366,6 +372,7 @@
     label: "{{ item.path }}"
 
 - name: Tell Codex about the local models
+  tags: [qwen-agent]
   ansible.builtin.blockinfile:
     path: "{{ item.home }}/.codex/AGENTS.md"
     marker: "<!-- {mark} ANSIBLE MANAGED - local models -->"
@@ -374,26 +381,31 @@
     group: "{{ item.name }}"
     mode: "0644"
     block: |
-      ## Local models through the router
+      ## Agent on the local model (qwen-27b)
 
-      Besides your default model, this worker's router key reaches the estate's local model. It uses no
-      subscription quota: {% for p in dev_worker_codex_local_profiles %}`{{ p.model }}`{{ ', ' if not loop.last else '.' }}{% endfor %}
+      This worker's router key reaches `qwen-27b` (Qwen3.8-27B on cloud1, cloud2 and cloud3). It costs no
+      subscription quota and is weaker than you: give it only mechanical, fully specified work (write named
+      files, apply a known edit, produce a doc from given facts). It is text only (no images) and has no web
+      search or sub-agents. Do NOT use `spawn_agent` for it: it refuses this name. Run a shell command instead:
+      `local-agent qwen-27b [-r] -C <dir> "<brief>"`.
 
-      - `qwen-27b`: Qwen3.8-27B on vLLM, served by three machines (cloud1, cloud2 and cloud3, the same checkpoint); the
-        router keeps each conversation on one of them. ~116 tok/s, 262k context, sees images.
-
-      When the user asks for an agent (or sub-agent) on it, do NOT use `spawn_agent`: it accepts only the
-      models of your built-in catalog and refuses this name. Run the agent as a shell command instead, one per
-      agent (several can run in parallel):
-      `local-agent <name> -C <dir> "<self-contained task>"`. It prints the agent's final message (its
-      transcript path goes to stderr). The agent works only in <dir> and sees only the task text, not this
-      conversation. Agents on these models get no web search and no sub-agents of their own.
+      - The script probes the router itself; do not probe first. Its stdout is the agent's final message.
+      - The brief is self-contained: the agent sees only it and <dir>. Name the files to write and what done
+        means. No secrets in it.
+      - `-r` for review or analysis: read-only, it cannot write. Without `-r` it writes only in <dir> and temp.
+        The router key is readable by the agent, as before.
+      - At most 2 at once (enforced: a third exits 10, busy). Deadlines: 45 minutes in total, 15 without progress.
+      - Verify the result yourself (`git diff`, run the tests) before building on it.
+      - Exit 10 (unavailable or busy), 11 (no progress), 12 (deadline), 13 (agent failed): do the task yourself
+        and tell the user the local model did not do it. Never switch silently. Exit 14 (misconfigured key or
+        route): stop and report it; do not work around it.
   when: dev_worker_codex_local_models_on | bool
   loop: "{{ dev_worker_users }}"
   loop_control:
     label: "{{ item.name }}"
 
 - name: Tell Claude Code about the local models
+  tags: [qwen-agent]
   ansible.builtin.blockinfile:
     path: "{{ item.home }}/.claude/CLAUDE.md"
     marker: "<!-- {mark} ANSIBLE MANAGED - local models -->"
@@ -402,18 +414,20 @@
     group: "{{ item.name }}"
     mode: "0644"
     block: |
-      ## Agents on the local models
+      ## Agent on the local model (qwen-27b)
 
-      This worker's router key reaches the estate's local model, `qwen-27b` (Qwen3.8-27B on cloud1, cloud2 and cloud3);
-      it sees images. Your own sub-agents (the Task tool) run on Claude models only. When
-      the user asks for an agent on a local model, use the `local-model-agent` skill: it runs the task as a
-      background `local-agent <model> -C <dir> "<task>"` and reads its answer.
+      This worker's router key reaches `qwen-27b` (Qwen3.8-27B). Your own sub-agents (the Task tool) run on Claude
+      models only. When the user asks for an agent on the local model, use the `local-model-agent` skill: it runs
+      `local-agent qwen-27b [-r] -C <dir> "<brief>"`. Text only (no images); give it mechanical, fully specified
+      work, verify the result yourself, and on exit 10, 11, 12 or 13 hand the task to a Haiku or Sonnet sub-agent
+      and tell the user. On exit 14 stop and report; never switch silently.
   when: dev_worker_codex_local_models_on | bool
   loop: "{{ dev_worker_users }}"
   loop_control:
     label: "{{ item.name }}"
 
 - name: The local-model-agent skill directory per user
+  tags: [qwen-agent]
   ansible.builtin.file:
     path: "{{ item.home }}/.claude/skills/local-model-agent"
     state: directory
@@ -426,6 +440,7 @@
     label: "{{ item.name }}"
 
 - name: The local-model-agent skill per user
+  tags: [qwen-agent]
   ansible.builtin.copy:
     src: local-model-agent-skill.md
     dest: "{{ item.home }}/.claude/skills/local-model-agent/SKILL.md"
@@ -437,17 +452,9 @@
   loop_control:
     label: "{{ item.name }}"
 
-- name: The local-agent command (how both CLIs start an agent on a local model)
-  ansible.builtin.copy:
-    src: local-agent
-    dest: /usr/local/bin/local-agent
-    owner: root
-    group: root
-    mode: "0755"
-  when: dev_worker_codex_local_models_on | bool
-
 # Removal, when off: blockinfile `state: absent` fails on a missing file, so only files that exist are edited.
 - name: Find the instruction files that may carry the local-models block
+  tags: [qwen-agent]
   ansible.builtin.stat:
     path: "{{ item.0.home }}/{{ item.1 }}"
   register: dev_worker_codex_local_notes
@@ -457,6 +464,7 @@
     label: "{{ item.0.name }}: {{ item.1 }}"
 
 - name: No local-models block while the local models are off
+  tags: [qwen-agent]
   ansible.builtin.blockinfile:
     path: "{{ item.stat.path }}"
     marker: "<!-- {mark} ANSIBLE MANAGED - local models -->"
@@ -467,6 +475,7 @@
     label: "{{ item.stat.path }}"
 
 - name: No local-model-agent skill while the local models are off
+  tags: [qwen-agent]
   ansible.builtin.file:
     path: "{{ item.home }}/.claude/skills/local-model-agent"
     state: absent
@@ -474,9 +483,3 @@
   loop: "{{ dev_worker_users }}"
   loop_control:
     label: "{{ item.name }}"
-
-- name: No local-agent command while the local models are off
-  ansible.builtin.file:
-    path: /usr/local/bin/local-agent
-    state: absent
-  when: not (dev_worker_codex_local_models_on | bool)
