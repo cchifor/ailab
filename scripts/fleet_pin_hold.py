@@ -262,8 +262,12 @@ def parse_hold(text):
     return hold
 
 
-def evaluate(d, pr, head):
-    """One pass over what D holds: the reads still needed, or a one-line verdict (see the module docstring)."""
+def evaluate(d, pr, head, base_ref=None, head_ref=None):
+    """One pass over what D holds: the reads still needed, or a one-line verdict (see the module docstring).
+
+    The gate diffs the PR's merge base against its HEAD. The sweep (fleet_pin_sweep.py) judges what a merged PR
+    put on main instead: BASE_REF (the merge's first parent) against HEAD_REF (the merge commit), over the files
+    of the PR, whose list is still bound to HEAD."""
     reqs = []
 
     def read(kind, name, path, fail_ok=False, binary=False):
@@ -343,8 +347,8 @@ def evaluate(d, pr, head):
     prj = json.loads(prj)
     if (prj.get("head") or {}).get("sha") != head:
         return [f"REFUSE {tag}: the PR's head is no longer {head}"]
-    base = prj.get("merge_base") or ""
-    if not SHA40.fullmatch(base):
+    base = base_ref or prj.get("merge_base") or ""
+    if not SHA40.fullmatch(base) or not SHA40.fullmatch(head_ref or head):
         return [f"REFUSE {tag}: the PR has no merge base, so its pin changes cannot be told"]
     files = [f for line in pages.splitlines() if line.strip() for f in json.loads(line)]
     want = prj.get("changed_files")
@@ -368,7 +372,7 @@ def evaluate(d, pr, head):
         for p in filter(None, (name, src)):
             if not API_PATH.fullmatch(p) or ".." in p or "//" in p:
                 return [f"REFUSE {tag}: cannot read {p!r} through scripts/gitea-api.sh (its path characters)"]
-        head_text, _ = read("GET", f"head-{i}", f"{PLATFORM}/raw/{name}?ref={head}")
+        head_text, _ = read("GET", f"head-{i}", f"{PLATFORM}/raw/{name}?ref={head_ref or head}")
         base_text, _ = read("GET", f"base-{i}", f"{PLATFORM}/raw/{src}?ref={base}") if src else ("", True)
         texts.append((name, src, base_text, head_text))
     if reqs:
@@ -461,10 +465,10 @@ def evaluate(d, pr, head):
             + ", ".join(f"{v} {k}" for k, v in passed.items()) + f"; every digest's {REVISION} is its provenance)"]
 
 
-def step(d, pr, head):
+def step(d, pr, head, base_ref=None, head_ref=None):
     """evaluate(), with a failed forge read as READFAIL and an answer it cannot parse as REFUSE (fail closed)."""
     try:
-        return evaluate(d, pr, head)
+        return evaluate(d, pr, head, base_ref, head_ref)
     except ReadFailed as e:
         return [f"READFAIL {e}"]
     except (ValueError, TypeError, AttributeError, KeyError) as e:

@@ -263,6 +263,17 @@ comment on ailab#2191.
 4. **Release** at T29's merge: set `"state": "released"` and keep the other fields as the record. Record the
    evidence on ailab#2191 and close it.
 
+**The sweep (detective control).** `scripts/fleet-pin-sweep.sh [--since <sha>]` judges every platform PR merged
+into platform `main` after the record's `frozen_main` (or `<sha>`) by the gate's own rule. It honours `allow`
+and `fleet_pin_pr` the way the gate does, and prints one line per merge: `OK`, or `HELD` with `file:line`, the sha
+and the rule. It judges what each merge put on `main`, its first parent against the merge commit, over the PR's
+files. It reads the record from ailab `main` as the gate does. It makes only reads, as `workstation-bot` and
+anonymously from the registry, and holds no owner token. If the record is not `active`, it prints that and exits 0.
+Exit 1 means a merge is `HELD`, a `main` commit has no merged PR (`UNMAPPED`), or a read failed (fail closed).
+Run it at every bus-watch re-arm while the hold is active. A `HELD` line means a pin got past the gate: revert
+that PR's pin, or allow its commit explicitly (an `allow` entry through a reviewed ailab PR, recorded on
+ailab#2191). Its tests: `scripts/tests/test_fleet_pin_sweep.py`.
+
 What the hold does not cover: it binds only what runs through this script. Platform's `owner_ack.py` accepts
 `approve-pin` from any `OWNER_ACK_USERS` login, `dev-worker-bot` included (platform `owner-ack.md`). The pin files
 are not Gitea protected files, so a pin PR whose owner-ack is green can merge on the reviewers' approval without
