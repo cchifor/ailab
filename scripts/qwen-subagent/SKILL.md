@@ -41,10 +41,11 @@ echo "exit $?"; cat "$OUT/outcome.txt"; tail -50 "$OUT/transcript.log"
 
 Run it with `run_in_background: true` when you have other work; it can take up to 45 minutes. Exit codes:
 - 0 ok.
-- 10 unavailable (503, `CAPACITY_UNAVAILABLE`, connection error, probe timeout, 429 after one retry, or `busy`: no free slot): use Haiku.
+- 10 unavailable (probe: 5xx, `CAPACITY_UNAVAILABLE`, connection error, timeout; a 429 is retried once after `Retry-After`, at most 30 s, then 10): use Haiku.
+- 15 busy (no free slot within `QWEN_SLOT_WAIT_S`): use Haiku, or retry later.
 - 11 no-progress; 12 deadline.
 - 13 harness failed (an error, or the final answer stopped at the output limit).
-- 14 misconfigured (the probe got 400/401/403/404, the key is missing or empty, or the key command failed): not a capacity
+- 14 misconfigured (the probe got 400/401/403/404, the key is missing or empty, the key command failed, confinement was required but is impossible, or `-r` on the codex harness inside a sandboxed Codex parent): not a capacity
   problem. Read `transcript.log`, fix it, and do not switch to Haiku silently: report it.
 - 130 interrupted (the agent tree is killed); 2 usage (also: a nested agent, `QWEN_AGENT_DEPTH` already set).
 
@@ -56,7 +57,7 @@ so the agent cannot write at all, and the no-progress deadline is off (only the 
 
 Environment (all optional): `QWEN_MODEL` (qwen3.8-27b), `QWEN_ROUTER_URL`, `QWEN_KEY_CMD` (a command that prints the key,
 instead of `-k`), `QWEN_HARNESS` (pi or codex), `QWEN_NOPROGRESS_S` (0 = off), `QWEN_TOTAL_DEADLINE_S`,
-`QWEN_CONFINE` (auto, bwrap or none), `QWEN_SLOTS` (at most N at once; 0 = unlimited), `QWEN_OUTCOME_TO` (stdout or stderr).
+`QWEN_CONFINE` (auto, bwrap, required or none), `QWEN_SLOTS` (at most N at once; 0 = unlimited) with `QWEN_SLOT_WAIT_S` (wait for one), `QWEN_OUTCOME_TO` (stdout or stderr).
 The agent runs with `QWEN_AGENT_DEPTH=1`: it cannot start another qwen agent.
 
 What the script does for you, if you must run Pi by hand: put `pi-settings.json` and the rendered

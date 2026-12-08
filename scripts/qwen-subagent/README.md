@@ -46,18 +46,23 @@ stderr), `outcome.txt` and `session/` (Pi's session dir). One line is printed on
 
 Exit codes:
 - 0 ok.
-- 10 unavailable: 5xx, `CAPACITY_UNAVAILABLE`, connection error, probe timeout, a 429 that persists after one retry
-  (honouring `Retry-After`, at most 30 s), or `busy` (no free `QWEN_SLOTS` slot).
+- 10 unavailable, from the probe: 5xx, `CAPACITY_UNAVAILABLE`, connection error, timeout (`QWEN_PROBE_TIMEOUT_S`), or a 429 that
+  persists after one retry (the retry honours `Retry-After`, capped at 30 s).
 - 11 no-progress; 12 deadline; 13 harness failed (Pi or codex exited non-zero, including a final answer cut at the output limit).
+- 15 busy: no free `QWEN_SLOTS` slot within `QWEN_SLOT_WAIT_S`.
 - 14 misconfigured: the probe got 400/401/403/404, the key file is missing or empty, `QWEN_KEY_CMD` failed or printed nothing,
-  or the key self-check failed. The response body goes to `transcript.log`, never the key.
+  or the key self-check failed; confinement was required but is impossible; `-r` on the codex harness inside a sandboxed Codex parent. The response body goes to `transcript.log`, never the key.
 - 130 interrupted; 2 usage, including a nested agent (`QWEN_AGENT_DEPTH` already set; the agent itself runs with it set to 1).
 
 Progress is a file created or modified in the worktree, or growth of `<outdir>/session` (Pi). The watcher skips `.git`,
 `node_modules`, `target`, `dist`, `build`, `.venv`, `__pycache__` and the output and config dirs, so a `-o` inside the worktree is
 ignored too. On a deadline or a signal (INT, TERM, HUP) the whole agent process tree is killed. As a backstop that survives
 SIGKILL of the wrapper, the harness also runs under `timeout` (total deadline + 5 s) where `timeout` exists (not stock macOS).
-`-k` and `-o` may be relative. The probe's header file (it holds the key) is removed on every exit path.
+`-k` and `-o` may be relative. A *sandboxed Codex parent* is `CODEX_TOOL_CALL_ID` set, `$HOME/.codex` present, and a real write into `$HOME` failing; a missing or chmod 555 `~/.codex` under a writable `$HOME` is not one. Only then does the codex harness use `--dangerously-bypass-approvals-and-sandbox`, and `-r` on the codex harness is refused there (exit 14: use the pi harness, whose tool allowlist works anywhere). On the codex harness, growth of `transcript.log` counts as progress.
+
+Verified 2026-12-08 with the real Pi 1.8.0 against a stub: a reply cut at the output limit makes `pi -p` exit 1 ('Response was truncated…', stopReason length), which the recipe reports as 13.
+
+The probe's header file (it holds the key) is removed on every exit path.
 
 **Options.** `-r` or `QWEN_READONLY=1`: read-only. Pi runs with `--tools read,grep,find,ls`, codex with `-s read-only`, and
 the no-progress deadline is off. `-k` is optional when `QWEN_KEY_CMD` is set.
@@ -73,9 +78,9 @@ the no-progress deadline is off. `-k` is optional when `QWEN_KEY_CMD` is set.
 | `QWEN_PROBE_TIMEOUT_S` | 100 | above the router queue's 80 s |
 | `QWEN_OUTPUT_TOKEN_MAX` | 49152 | Pi `maxTokens`; the compaction reserve follows |
 | `QWEN_SKIP_PROBE` | 0 | skip the probe |
-| `QWEN_CONFINE` | `auto` | `bwrap` (read-only root; writable worktree, outdir, config dir, `$TMPDIR`; network shared), `required` (bwrap, except inside a sandboxed Codex parent, where that sandbox applies; exit 14 if bwrap cannot start), `none`, or `auto` (bwrap on Linux when it exists and starts, and not inside a sandboxed Codex parent). Pi only |
+| `QWEN_CONFINE` | `auto` | Pi only. bwrap (read-only root; writable worktree, outdir, config dir, `$TMPDIR`, and the git dir and common dir of a `git worktree` checkout; network shared) is tried first in every mode but `none`. If it cannot start: `bwrap` and `required` exit 14, except that `required` runs inside a *sandboxed Codex parent* (that sandbox applies, noted in `transcript.log`); `auto` does the same, or runs unconfined with a note |
 | `QWEN_OUTCOME_TO` | `stdout` | where the outcome line is printed; `outcome.txt` is always written |
-| `QWEN_SLOTS` / `QWEN_SLOT_DIR` | 0 / `~/.local/state/qwen-agent/slots` | at most N concurrent runs (flock); a full house is `busy`, exit 10. Without `flock`: warned, unlimited |
+| `QWEN_SLOTS` / `QWEN_SLOT_WAIT_S` / `QWEN_SLOT_DIR` | 0 / 0 / `~/.local/state/qwen-agent/slots` | at most N concurrent runs (flock); wait up to `QWEN_SLOT_WAIT_S` s for one; none then is `busy`, exit 15. A wait is announced once (stderr and `transcript.log`: `qwen-agent: waiting up to N s for a free slot (u/N in use)`). The total deadline starts after the slot is acquired. Without `flock`: warned, unlimited |
 
 ## The numbers
 

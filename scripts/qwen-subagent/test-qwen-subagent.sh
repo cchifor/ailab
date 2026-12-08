@@ -39,6 +39,7 @@ jq -e --arg k "router/$model" '.compaction.modelOverrides | has($k)' "$ad/settin
 case "$FAKE_MODE" in
   ok) echo done > "$PWD/result.txt"; echo "ANSWER from pi" ;;
   session) for i in 1 2 3 4 5 6 7 8 9; do echo "event $i" >> "$sd/s.jsonl"; sleep 1; done; echo "ANSWER from pi" ;;
+  commit) echo c > "$PWD/f.txt"; git add f.txt && git -c user.name=t -c user.email=t@t commit -qm viabwrap > "$FAKE_OUT/commit-out" 2>&1 ;;
   confine)
     if echo x > "$FAKE_OUTSIDE/f" 2>/dev/null; then echo written > "$FAKE_OUT/outside-result"; else echo blocked > "$FAKE_OUT/outside-result"; fi
     echo y > "$PWD/inside.txt" ;;
@@ -73,7 +74,7 @@ gone() { local p; p=$(cat "$1"); sleep 1; ! kill -0 "$p" 2>/dev/null; }  # pid f
 run() { # <mode> [extra env as VAR=val ...]; sets RC, out dir $T/out-N
   local mode=$1; shift; N=$((${N:-0} + 1)); O="$T/out-$N"; mkdir -p "$O"
   env FAKE_MODE="$mode" FAKE_OUT="$O" PI_BIN="$T/fake-pi" CODEX_BIN="$T/fake-codex" QWEN_SKIP_PROBE=1 QWEN_POLL_S=1 "$@" \
-    bash "$HERE/run-qwen-agent.sh" -C "$T/wt" -p "do it" ${keyargs[@]+"${keyargs[@]}"} ${xargs_[@]+"${xargs_[@]}"} -o "${OUTDIR:-$O}" >"$O/so" 2>"$O/se"
+    bash "$HERE/run-qwen-agent.sh" -C "${WT:-$T/wt}" -p "do it" ${keyargs[@]+"${keyargs[@]}"} ${xargs_[@]+"${xargs_[@]}"} -o "${OUTDIR:-$O}" >"$O/so" 2>"$O/se"
   RC=$?
   cat "$O/so" "$O/se" > "$O/stdout"
 }
@@ -239,14 +240,49 @@ run hang QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/home" QWEN_NOPROGRESS_S
 [ "$RC" = 11 ] && ok "codex harness shares the deadlines (no-progress 11)" || bad "codex no-progress rc=$RC"
 run ok QWEN_HARNESS=bogus
 [ "$RC" = 2 ] && ! started && ok "an unknown harness is a usage error" || bad "bogus harness rc=$RC"
-mkdir -p "$T/ro-home/.codex"; cp "$T/home/.codex/"* "$T/ro-home/.codex/"; chmod 555 "$T/ro-home/.codex"
-if [ ! -w "$T/ro-home/.codex" ]; then
+# Parent-sandbox detection is fail-closed: CODEX_TOOL_CALL_ID + ~/.codex present + a real write into $HOME failing.
+mkdir -p "$T/ro555-home/.codex"; cp "$T/home/.codex/"* "$T/ro555-home/.codex/"; chmod 555 "$T/ro555-home/.codex"
+run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/ro555-home" CODEX_TOOL_CALL_ID=x
+if [ "$RC" = 0 ] && grep -q -- '-s workspace-write' "$T/out-$N/seen-args" && ! grep -q -- 'bypass' "$T/out-$N/seen-args"
+then ok "misdetection refused: ~/.codex chmod 555 under a writable \$HOME is not a sandbox (no bypass)"; else bad "chmod 555 .codex rc=$RC"; fi
+chmod 755 "$T/ro555-home/.codex"
+run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME=/nonexistent-home CODEX_TOOL_CALL_ID=x
+[ "$RC" = 14 ] && ! started && ok "misdetection refused: a nonexistent HOME is not a sandbox (no bypass, no run)" || bad "nonexistent HOME rc=$RC"
+mkdir -p "$T/fakebw"; printf '#!/bin/sh\nexit 1\n' > "$T/fakebw/bwrap"; chmod +x "$T/fakebw/bwrap"   # a bwrap that cannot start
+mkdir -p "$T/ro-home/.codex"; cp "$T/home/.codex/"* "$T/ro-home/.codex/"; chmod 555 "$T/ro-home/.codex" "$T/ro-home"
+if [ ! -w "$T/ro-home" ]; then   # as non-root: $HOME itself unwritable, ~/.codex present = a genuine sandbox
   run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/ro-home" CODEX_TOOL_CALL_ID=x
-  grep -q -- '--dangerously-bypass-approvals-and-sandbox' "$T/out-$N/seen-args" && ok "inside a sandboxed Codex parent: no nested sandbox" || bad "parent-sandbox rule"
+  grep -q -- '--dangerously-bypass-approvals-and-sandbox' "$T/out-$N/seen-args" && ok "genuine sandboxed parent: no nested sandbox (bypass)" || bad "parent-sandbox rule"
   run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/ro-home"
   grep -q -- '-s workspace-write' "$T/out-$N/seen-args" && ok "CODEX_TOOL_CALL_ID unset: workspace-write" || bad "workspace-write"
-  chmod 755 "$T/ro-home/.codex"
-else echo "  skip: ~/.codex stays writable here (root, or Windows): cannot test the parent-sandbox rule"; fi
+  xargs_=(-r); run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/ro-home" CODEX_TOOL_CALL_ID=x; xargs_=()
+  if [ "$RC" = 14 ] && ! started && grep -q 'read-only cannot be enforced by a nested Codex sandbox; use the pi harness or run without -r' "$T/out-$N/transcript.log"
+  then ok "codex -r inside a sandboxed parent: fail closed, exit 14 with the reason"; else bad "codex ro in parent rc=$RC"; fi
+  xargs_=(-r); run ok CODEX_TOOL_CALL_ID=x HOME="$T/ro-home"; xargs_=()
+  grep -q -- '--tools read,grep,find,ls' "$T/out-$N/seen-args" && ok "pi read-only (tool allowlist) works inside a sandboxed parent" || bad "pi ro in parent rc=$RC"
+  # bwrap that cannot start (a fake that exits 1): required/auto fall back to the parent's sandbox only when genuine
+  run ok QWEN_CONFINE=required CODEX_TOOL_CALL_ID=x HOME="$T/ro-home" PATH="$T/fakebw:$PATH"
+  if [ "$RC" = 0 ] && grep -q "its sandbox applies" "$T/out-$N/transcript.log"; then ok "required + bwrap cannot start + genuine sandboxed parent: runs, noted"; else bad "required genuine rc=$RC"; fi
+else echo "  skip: \$HOME stays writable here (root, or Windows): the genuine sandboxed-parent cases cannot run"; fi
+chmod 755 "$T/ro-home" "$T/ro-home/.codex" 2>/dev/null
+run ok QWEN_CONFINE=required CODEX_TOOL_CALL_ID=x HOME=/nonexistent-home PATH="$T/fakebw:$PATH"
+[ "$RC" = 14 ] && ! started && ok "required + bwrap cannot start + a misdetected parent (nonexistent HOME): exit 14" || bad "required misdetected rc=$RC"
+run ok QWEN_CONFINE=required PATH="$T/fakebw:$PATH"
+[ "$RC" = 14 ] && ! started && ok "required + bwrap cannot start, no Codex parent: exit 14" || bad "required no bwrap rc=$RC"
+run ok QWEN_CONFINE=bwrap CODEX_TOOL_CALL_ID=x PATH="$T/fakebw:$PATH"
+[ "$RC" = 14 ] && ! started && ok "bwrap (explicit) + bwrap cannot start: exit 14" || bad "explicit bwrap rc=$RC"
+
+echo "codex harness progress: transcript.log growth counts"
+cat > "$T/fake-codex-chat" <<'F'
+#!/usr/bin/env bash
+cat > /dev/null
+for i in 1 2 3 4 5 6 7 8; do echo "event $i"; echo "event $i" >&2; sleep 1; done
+F
+chmod +x "$T/fake-codex-chat"
+run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/home" CODEX_BIN="$T/fake-codex-chat" QWEN_NOPROGRESS_S=4 QWEN_TOTAL_DEADLINE_S=60
+[ "$RC" = 0 ] && ok "codex writing only events (8+ s > 4 s, no file change) is not no-progress" || bad "codex chatter rc=$RC"
+run hang QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/home" QWEN_NOPROGRESS_S=3 QWEN_TOTAL_DEADLINE_S=50
+[ "$RC" = 11 ] && ok "control: a silent codex is still no-progress" || bad "silent codex rc=$RC"
 
 echo "missing or empty key -> 14, not 2"
 keyargs=(-k "$T/nokey"); run ok
@@ -278,14 +314,6 @@ xargs_=(-r); run hang QWEN_NOPROGRESS_S=2 QWEN_TOTAL_DEADLINE_S=5
 [ "$RC" = 12 ] && ok "read-only: no-progress is off (ended by the total deadline)" || bad "read-only noprogress rc=$RC"
 run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/home"
 grep -q -- '-s read-only' "$T/out-$N/seen-args" && ! grep -q -- 'workspace-write\|bypass' "$T/out-$N/seen-args" && ok "codex harness: -s read-only" || bad "codex read-only: $(cat "$T/out-$N/seen-args")"
-# Inside a sandboxed Codex parent (~/.codex read-only there) a nested sandbox cannot start: the parent's applies, noted.
-chmod a-w "$T/home/.codex" 2>/dev/null
-if [ ! -w "$T/home/.codex" ]; then
-  run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/home" CODEX_TOOL_CALL_ID=x
-  if grep -q -- 'bypass' "$T/out-$N/seen-args" && grep -q "the parent's sandbox applies" "$T/out-$N/transcript.log"
-  then ok "codex read-only inside a sandboxed parent: the parent's sandbox applies (noted)"; else bad "codex ro in parent: $(cat "$T/out-$N/seen-args")"; fi
-else echo "  skip: cannot make ~/.codex read-only here (root)"; fi
-chmod u+w "$T/home/.codex" 2>/dev/null
 xargs_=()
 
 echo "no-progress: worktree changes OR session growth"
@@ -322,7 +350,15 @@ if command -v flock >/dev/null 2>&1; then
     for _ in $(seq 1 20); do [ -s "$O/child.pid" ] && break; sleep 0.5; done
   done
   run ok QWEN_SLOTS=2 QWEN_SLOT_DIR="$SD"
-  [ "$RC" = 10 ] && grep -q 'outcome=busy' "$T/out-$N/outcome.txt" && ! started && ok "2 slots held: the third run gets 10, outcome busy, nothing started" || bad "busy rc=$RC"
+  [ "$RC" = 15 ] && grep -q 'outcome=busy exit=15' "$T/out-$N/outcome.txt" && ! started && ok "2 slots held: the third run gets 15 (busy, not 10), nothing started" || bad "busy rc=$RC"
+  t0=$SECONDS; run ok QWEN_SLOTS=2 QWEN_SLOT_DIR="$SD" QWEN_SLOT_WAIT_S=2; el=$((SECONDS - t0))
+  [ "$RC" = 15 ] && [ "$el" -ge 2 ] && [ "$el" -le 10 ] && ! started && ok "QWEN_SLOT_WAIT_S=2: waited ${el}s, then 15" || bad "slot wait rc=$RC after ${el}s"
+  [ "$(grep -c '^qwen-agent: waiting up to 2 s for a free slot (2/2 in use)$' "$T/out-$N/se")" = 1 ] && grep -q '^qwen-agent: waiting up to 2 s for a free slot (2/2 in use)$' "$T/out-$N/transcript.log"     && ok "the wait is announced once on stderr and in transcript.log" || bad "wait announcement: $(cat "$T/out-$N/se")"
+  N=$((N + 1)); O="$T/out-$N"; mkdir -p "$O"
+  env FAKE_MODE=ok FAKE_OUT="$O" PI_BIN="$T/fake-pi" QWEN_SKIP_PROBE=1 QWEN_POLL_S=1 QWEN_SLOTS=2 QWEN_SLOT_DIR="$SD" QWEN_SLOT_WAIT_S=40 \
+    bash "$HERE/run-qwen-agent.sh" -C "$T/wt" -p x -k "$T/key" -o "$O/o" >/dev/null 2>&1 &
+  W3=$!; sleep 2; kill -TERM "${slotpids[0]}" 2>/dev/null; wait "$W3"; RC=$?
+  [ "$RC" = 0 ] && [ -e "$O/seen-args" ] && ok "a slot freed within the wait lets the waiting run start and finish" || bad "slot freed in wait rc=$RC"
   run ok QWEN_SLOTS=3 QWEN_SLOT_DIR="$SD"
   [ "$RC" = 0 ] && ok "with 3 slots the same two leave room" || bad "third slot rc=$RC"
   for p in "${slotpids[@]}"; do kill -TERM "$p" 2>/dev/null; done; wait "${slotpids[@]}" 2>/dev/null
@@ -344,14 +380,21 @@ if command -v bwrap >/dev/null 2>&1 && bwrap --ro-bind / / --dev /dev --proc /pr
   run confine QWEN_CONFINE=auto FAKE_OUTSIDE="$OUTSIDE"
   [ "$(cat "$T/out-$N/outside-result")" = blocked ] && ok "auto picks bwrap on Linux" || bad "auto did not confine"
   run confine QWEN_CONFINE=auto CODEX_TOOL_CALL_ID=x HOME=/nonexistent-home FAKE_OUTSIDE="$OUTSIDE"
-  [ "$(cat "$T/out-$N/outside-result")" = written ] && ok "auto skips bwrap inside a sandboxed Codex parent" || bad "auto in a Codex sandbox"
+  [ "$(cat "$T/out-$N/outside-result")" = blocked ] && ok "auto: a misdetected Codex parent (nonexistent HOME) is not trusted, bwrap still confines" || bad "auto in a misdetected parent"
   rm -f "$OUTSIDE/f" "$T/wt/inside.txt"
   run confine QWEN_CONFINE=required FAKE_OUTSIDE="$OUTSIDE"
   [ "$RC" = 0 ] && [ "$(cat "$T/out-$N/outside-result")" = blocked ] && ok "required: bwrap confines outside a Codex parent" || bad "required rc=$RC"
   rm -f "$OUTSIDE/f" "$T/wt/inside.txt"
   run confine QWEN_CONFINE=required CODEX_TOOL_CALL_ID=x HOME=/nonexistent-home FAKE_OUTSIDE="$OUTSIDE"
-  if [ "$RC" = 0 ] && grep -q "its sandbox applies" "$T/out-$N/transcript.log"; then ok "required: inside a sandboxed Codex parent the parent's sandbox applies (noted)"; else bad "required in a Codex parent rc=$RC"; fi
+  [ "$RC" = 0 ] && [ "$(cat "$T/out-$N/outside-result")" = blocked ] && ok "required: bwrap is tried first, even with CODEX_TOOL_CALL_ID set" || bad "required in a Codex parent rc=$RC"
   rm -f "$OUTSIDE/f" "$T/wt/inside.txt"
+  # git worktree under bwrap: the repository lies outside the worktree, so its git dir and common dir must be writable
+  if command -v git >/dev/null 2>&1; then
+    G="$OUTSIDE/g"; mkdir -p "$G/repo" && git -C "$G/repo" init -q && git -C "$G/repo" -c user.name=t -c user.email=t@t commit -q --allow-empty -m base \
+      && git -C "$G/repo" worktree add -q -b wtb "$G/wtree"
+    WT="$G/wtree" run commit QWEN_CONFINE=bwrap FAKE_OUTSIDE="$OUTSIDE"
+    if [ "$RC" = 0 ] && [ "$(git -C "$G/repo" log -1 --format=%s wtb)" = viabwrap ]; then ok "bwrap + git worktree: commit in the worktree works"; else bad "git worktree commit rc=$RC: $(cat "$T/out-$N/commit-out" 2>/dev/null)"; fi
+  else echo "  skip: no git"; fi
   run child QWEN_CONFINE=bwrap QWEN_NOPROGRESS_S=50 QWEN_TOTAL_DEADLINE_S=3
   if [ "$RC" = 12 ] && gone "$T/out-$N/child.pid"; then ok "bwrap: the agent tree is still killed at the deadline"; else bad "bwrap deadline rc=$RC"; fi
   run ok QWEN_CONFINE=sometimes

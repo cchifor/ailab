@@ -12,16 +12,20 @@
 # -r (or QWEN_READONLY=1): read-only. Pi gets `--tools read,grep,find,ls` (an allowlist); codex gets `-s read-only`.
 #   The no-progress deadline is off (only the session grows).
 #
-# Exit codes: 0 ok | 10 unavailable (503/5xx, CAPACITY_UNAVAILABLE, connection error, probe timeout, 429 after one retry,
-#   or busy: no free slot) | 11 no-progress | 12 deadline | 13 harness failed (an error, or the final answer stopped at
-#   the output limit) | 14 misconfigured (probe got 400/401/403/404, the key is missing or empty, the key command failed,
-#   the key self-check failed) | 130 interrupted | 2 usage (also: a nested agent, QWEN_AGENT_DEPTH already set).
+# The total deadline (QWEN_TOTAL_DEADLINE_S) starts after the slot is acquired; the slot wait is on top of it.
+# Exit codes: 0 ok | 10 unavailable (probe: 5xx, CAPACITY_UNAVAILABLE, connection error, timeout -> 10; a 429 is retried
+#   once after Retry-After, at most 30 s, then 10) | 11 no-progress | 12 deadline | 13 harness failed (an error, or the
+#   final answer stopped at the output limit) | 14 misconfigured (probe got 400/401/403/404, the key is missing or empty,
+#   the key command failed, the key self-check failed, confinement required but impossible, -r on codex in a sandboxed
+#   parent) | 15 busy (no free slot within QWEN_SLOT_WAIT_S) | 130 interrupted | 2 usage (also: a nested agent,
+#   QWEN_AGENT_DEPTH already set).
+# A "sandboxed Codex parent" = CODEX_TOOL_CALL_ID set AND $HOME/.codex exists AND a real write into $HOME fails.
 # The key is never printed or copied. Pi gets a COMMAND that reads it: `!cat '<key file>'`, or `!$QWEN_KEY_CMD`.
 # Env (defaults): QWEN_HARNESS (pi|codex), QWEN_CODEX_PROFILE ($QWEN_MODEL), QWEN_MODEL (qwen3.8-27b),
 #   QWEN_ROUTER_URL (https://router.chifor.me/v1), QWEN_ROUTER_KEY_FILE, QWEN_KEY_CMD, QWEN_TOTAL_DEADLINE_S (2700),
 #   QWEN_NOPROGRESS_S (900; 0 = off), QWEN_POLL_S (10), QWEN_PROBE_TIMEOUT_S (100: above the router queue's 80 s),
 #   QWEN_OUTPUT_TOKEN_MAX (49152), QWEN_SKIP_PROBE (0), QWEN_READONLY (0), QWEN_CONFINE (auto|bwrap|required|none),
-#   QWEN_OUTCOME_TO (stdout|stderr), QWEN_SLOTS (0 = unlimited), QWEN_SLOT_DIR, QWEN_AGENT_DEPTH, PI_BIN (pi), CODEX_BIN (codex).
+#   QWEN_OUTCOME_TO (stdout|stderr), QWEN_SLOTS (0 = unlimited), QWEN_SLOT_WAIT_S (0), QWEN_SLOT_DIR, QWEN_AGENT_DEPTH, PI_BIN (pi), CODEX_BIN (codex).
 # Pi: @earendil-works/pi-coding-agent 1.8.0, pinned. NOT the deprecated @mariozechner package: it caps output at 32000.
 set -uo pipefail
 
@@ -44,6 +48,7 @@ CODEX="${CODEX_BIN:-codex}"
 CONFINE="${QWEN_CONFINE:-auto}"
 OUTCOME_TO="${QWEN_OUTCOME_TO:-stdout}"
 SLOTS="${QWEN_SLOTS:-0}"
+SLOT_WAIT="${QWEN_SLOT_WAIT_S:-0}"
 readonly_mode="${QWEN_READONLY:-0}"
 key="${QWEN_ROUTER_KEY_FILE:-}"; dir=""; brief=""; out=""
 
@@ -58,7 +63,7 @@ done
 case "$HARNESS" in pi|codex) ;; *) echo "QWEN_HARNESS must be pi or codex, got '$HARNESS'" >&2; exit 2 ;; esac
 case "$CONFINE" in auto|bwrap|required|none) ;; *) echo "QWEN_CONFINE must be auto, bwrap, required or none, got '$CONFINE'" >&2; exit 2 ;; esac
 case "$OUTCOME_TO" in stdout|stderr) ;; *) echo "QWEN_OUTCOME_TO must be stdout or stderr, got '$OUTCOME_TO'" >&2; exit 2 ;; esac
-for v in "$TOTAL" "$NOPROG" "$POLL" "$PROBE_T" "$SLOTS"; do
+for v in "$TOTAL" "$NOPROG" "$POLL" "$PROBE_T" "$SLOTS" "$SLOT_WAIT"; do
   case "$v" in ''|*[!0-9]*) echo "QWEN_* numbers must be whole numbers, got '$v'" >&2; exit 2 ;; esac
 done
 [ "$readonly_mode" = 1 ] && NOPROG=0   # a read-only agent writes nothing: only its session grows
@@ -76,6 +81,12 @@ cfgdir=$(mktemp -d "$tmproot/qwen-cfg-XXXXXX") || exit 2
 chmod 700 "$cfgdir"
 rm -f "$out/answer.txt"
 pid=""
+# Sandboxed Codex parent, detected fail-closed: inside a Codex tool call, with ~/.codex there, AND a real write into
+# $HOME failing. A missing ~/.codex, or a chmod 555 ~/.codex under a writable $HOME, is NOT a sandbox.
+parent_sandboxed=0
+if [ -n "${CODEX_TOOL_CALL_ID:-}" ] && [ -d "${HOME:-/nonexistent}/.codex" ]; then
+  if sbx=$(mktemp "$HOME/.qwen-sbx-XXXXXX" 2>/dev/null); then rm -f "$sbx"; else parent_sandboxed=1; fi
+fi
 
 # "pid ppid" pairs of all processes: /proc/<pid>/ppid on Git Bash, else ps (Linux, macOS).
 proc_pairs() {
@@ -163,19 +174,35 @@ else
   [ -n "$keyval" ] || { echo "no router key: the key file is only whitespace" >> "$out/transcript.log"; finish misconfigured 14; }
 fi
 
+# Read-only on the codex harness cannot be enforced by a nested Codex sandbox, and the parent's sandbox is not read-only.
+if [ "$HARNESS" = codex ] && [ "$readonly_mode" = 1 ] && [ "$parent_sandboxed" = 1 ]; then
+  echo "read-only cannot be enforced by a nested Codex sandbox; use the pi harness or run without -r" | tee -a "$out/transcript.log" >&2
+  finish misconfigured 14
+fi
+
 # 2. Slots: at most QWEN_SLOTS agents at once on this machine, one flock each, held by this process and its agent
-#    (fd 9) until they end. No free slot -> busy (10): a hand-off, not a wait. Without flock: warn, run unlimited.
+#    (fd 9) until they end. Wait up to QWEN_SLOT_WAIT_S (default 0) for a free one; none -> busy (15), a hand-off.
+#    Without flock: warn, run unlimited. The total deadline starts AFTER the slot is acquired.
 if [ "$SLOTS" -gt 0 ]; then
   if command -v flock >/dev/null 2>&1; then
     slotdir="${QWEN_SLOT_DIR:-${XDG_STATE_HOME:-${HOME:-/tmp}/.local/state}/qwen-agent/slots}"
     mkdir -p "$slotdir" || exit 2
-    got=0
-    for i in $(seq 1 "$SLOTS"); do
-      exec 9>"$slotdir/slot-$i"
-      if flock -n 9; then got=1; break; fi
-      exec 9>&-
+    got=0; announced=0; waited_until=$((SECONDS + SLOT_WAIT))
+    while :; do
+      for i in $(seq 1 "$SLOTS"); do
+        exec 9>"$slotdir/slot-$i"
+        if flock -n 9; then got=1; break; fi
+        exec 9>&-
+      done
+      [ "$got" = 1 ] || [ "$SECONDS" -ge "$waited_until" ] && break
+      if [ "$announced" = 0 ]; then   # one line, so a caller is not silent during the wait
+        used=$SLOTS   # every slot was just found locked
+        msg="qwen-agent: waiting up to $SLOT_WAIT s for a free slot ($used/$SLOTS in use)"
+        echo "$msg" >&2; echo "$msg" >> "$out/transcript.log"; announced=1
+      fi
+      sleep 1 & wait $!
     done
-    if [ "$got" = 0 ]; then echo "busy: all $SLOTS slots in $slotdir are taken" >> "$out/transcript.log"; finish busy 10; fi
+    if [ "$got" = 0 ]; then echo "busy: all $SLOTS slots in $slotdir are taken (waited ${SLOT_WAIT}s)" >> "$out/transcript.log"; finish busy 15; fi
   else
     echo "run-qwen-agent.sh: QWEN_SLOTS=$SLOTS but no flock here; running without a slot limit" >&2
   fi
@@ -245,8 +272,6 @@ export QWEN_AGENT_DEPTH=1
 # (the watcher below normally fires first). Without timeout (stock macOS) only the watcher enforces it.
 guard=(); command -v timeout >/dev/null 2>&1 && guard=(timeout -k 60 "$((TOTAL + 5))")
 launch=(); command -v setsid >/dev/null 2>&1 && launch=(setsid)
-parent_sandboxed=0
-if [ -n "${CODEX_TOOL_CALL_ID:-}" ] && [ ! -w "${HOME:-/nonexistent}/.codex" ]; then parent_sandboxed=1; fi
 
 if [ "$HARNESS" = codex ]; then
   # Ported from the dev-worker local-agent shim: a private CODEX_HOME seeded with copies of the user's config.toml, the
@@ -260,11 +285,9 @@ if [ "$HARNESS" = codex ]; then
   for f in config.toml "$PROFILE.config.toml" AGENTS.md; do
     if [ -f "$HOME/.codex/$f" ]; then cp "$HOME/.codex/$f" "$cfgdir/codex-home/$f" || exit 2; fi
   done
-  # Inside a sandboxed Codex parent a nested Codex sandbox cannot start (read-only too), so the parent's sandbox applies
-  # there, read-only included; the transcript says so.
-  if [ "$parent_sandboxed" = 1 ]; then
-    sandbox=(--dangerously-bypass-approvals-and-sandbox)
-    [ "$readonly_mode" = 1 ] && echo "read-only: not enforced by a nested sandbox inside a sandboxed Codex parent; the parent's sandbox applies" >> "$out/transcript.log"
+  # The bypass ONLY under the strict sandboxed-parent rule (a nested Codex sandbox cannot start there). Read-only was
+  # refused above in that case.
+  if [ "$parent_sandboxed" = 1 ]; then sandbox=(--dangerously-bypass-approvals-and-sandbox)
   elif [ "$readonly_mode" = 1 ]; then sandbox=(-s read-only)
   else sandbox=(-s workspace-write); fi
   CODEX_HOME="$cfgdir/codex-home" ${launch[@]+"${launch[@]}"} ${guard[@]+"${guard[@]}"} \
@@ -278,26 +301,33 @@ else
     --agent-dir "$(native "$cfgdir")" --session-dir "$(native "$out/session")" --provider router --model "$MODEL")
   [ "$readonly_mode" = 1 ] && pi_args+=(--tools "read,grep,find,ls")
   # Confinement: Pi has no sandbox of its own. bwrap: the whole filesystem read-only, writable only the worktree, the
-  # output dir, the config dir and $TMPDIR; the network is shared. auto = bwrap on Linux when it exists and the parent is
-  # not a Codex sandbox (nesting fails there; the parent's sandbox applies), and when it can actually start.
+  # output dir, the config dir and $TMPDIR; the network is shared. See the order below.
   bw=(bwrap --ro-bind / / --dev /dev --proc /proc --bind "$dir" "$dir" --bind "$out" "$out" --bind "$cfgdir" "$cfgdir"
     --bind "$tmproot" "$tmproot" --die-with-parent)
+  # Confinement is tried first, in every mode but none: bwrap can start even where a sandbox nests. If it cannot:
+  # bwrap -> 14; required -> 14, unless the parent is a sandboxed Codex (its sandbox applies, noted); auto -> that same
+  # note, or unconfined with a note. auto only tries on Linux.
   confine=none
-  case "$CONFINE" in
-    bwrap) confine=bwrap ;;
-    # required: bwrap, except inside a sandboxed Codex parent (nesting fails; the parent's sandbox applies there)
-    required) if [ "$parent_sandboxed" = 1 ]; then
-                echo "confine: inside a sandboxed Codex parent; its sandbox applies" >> "$out/transcript.log"
-              else confine=bwrap; fi ;;
-    auto) if [ "$(uname -s)" = Linux ] && command -v bwrap >/dev/null 2>&1 && [ "$parent_sandboxed" = 0 ]; then confine=bwrap; fi ;;
-  esac
-  if [ "$confine" = bwrap ]; then
-    if ! command -v bwrap >/dev/null 2>&1; then
-      echo "QWEN_CONFINE=$CONFINE but bwrap is not installed" >> "$out/transcript.log"; finish misconfigured 14
+  if [ "$CONFINE" != none ] && { [ "$CONFINE" != auto ] || [ "$(uname -s)" = Linux ]; }; then
+    if command -v bwrap >/dev/null 2>&1 && bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent true >/dev/null 2>&1; then
+      confine=bwrap
+    elif [ "$parent_sandboxed" = 1 ] && [ "$CONFINE" != bwrap ]; then
+      echo "confine: bwrap cannot start here; inside a sandboxed Codex parent, its sandbox applies" >> "$out/transcript.log"
+    elif [ "$CONFINE" = auto ]; then
+      echo "confine: bwrap is absent or cannot start here (user namespaces?); running unconfined" >> "$out/transcript.log"
+    else
+      echo "QWEN_CONFINE=$CONFINE but bwrap is absent or cannot start here" >> "$out/transcript.log"; finish misconfigured 14
     fi
-    if ! bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent true >/dev/null 2>&1; then
-      if [ "$CONFINE" != auto ]; then echo "QWEN_CONFINE=$CONFINE but bwrap cannot start here" >> "$out/transcript.log"; finish misconfigured 14; fi
-      echo "confine: bwrap cannot start here (user namespaces?); running unconfined" >> "$out/transcript.log"; confine=none
+  fi
+  if [ "$confine" = bwrap ]; then
+    # A git worktree keeps its repository outside the worktree: make the git dir and the common dir writable too, so
+    # commit, stash and branch work. (A plain checkout's .git lies inside $dir, already bound.)
+    if command -v git >/dev/null 2>&1; then
+      for gd in "$(git -C "$dir" rev-parse --absolute-git-dir 2>/dev/null)" \
+                "$(cd "$dir" && gc=$(git rev-parse --git-common-dir 2>/dev/null) && cd "$gc" 2>/dev/null && pwd)"; do
+        case "$gd" in '') continue ;; "$dir"|"$dir"/*) continue ;; esac
+        [ -d "$gd" ] && bw+=(--bind "$gd" "$gd")
+      done
     fi
   fi
   if [ "$confine" = bwrap ]; then pi_args=("${bw[@]}" -- "$PI" "${pi_args[@]}"); else pi_args=("$PI" "${pi_args[@]}"); fi
@@ -306,12 +336,13 @@ else
 fi
 
 # 6. watch: progress = a file created or modified in the worktree (not .git, node_modules, target, dist, build, .venv,
-#    __pycache__: build output must not mask a stall; nor our own output or config dirs), OR growth of Pi's session.
+#    __pycache__: build output must not mask a stall; nor our own output or config dirs), OR growth of Pi's session, OR (codex) of transcript.log, Codex's event output.
 start=$SECONDS; last=$SECONDS
 while kill -0 "$pid" 2>/dev/null; do
   sleep "$POLL" 9>&- & wait $!   # interruptible by the signal trap; the child must not keep the slot lock
   if [ -n "$(find "$dir" -mindepth 1 \( -name .git -o -name node_modules -o -name target -o -name dist -o -name build -o -name .venv -o -name __pycache__ -o -path "$out" -o -path "$cfgdir" \) -prune -o -type f -newer "$marker" -print -quit 2>/dev/null)" ] ||
-     { [ "$HARNESS" = pi ] && [ -d "$out/session" ] && [ -n "$(find "$out/session" -type f -newer "$marker" -print -quit 2>/dev/null)" ]; }; then
+     { [ "$HARNESS" = pi ] && [ -d "$out/session" ] && [ -n "$(find "$out/session" -type f -newer "$marker" -print -quit 2>/dev/null)" ]; } ||
+     { [ "$HARNESS" = codex ] && [ -n "$(find "$out/transcript.log" -newer "$marker" -print -quit 2>/dev/null)" ]; }; then
     : > "$marker"; last=$SECONDS
   fi
   if [ $((SECONDS - start)) -ge "$TOTAL" ]; then kill_tree; wait "$pid" 2>/dev/null; finish deadline 12; fi
