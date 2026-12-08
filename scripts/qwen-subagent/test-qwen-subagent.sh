@@ -9,6 +9,8 @@ ok() { echo "  ok: $1"; }
 bad() { echo "  FAIL: $1"; FAILS=$((FAILS + 1)); }
 SECRET="sk-test-SECRET-123"
 printf '%s\n' "$SECRET" > "$T/key"
+# The key path as opencode is given it: cygpath -m under Git Bash/MSYS (C:/...), unchanged elsewhere.
+native() { if command -v cygpath >/dev/null 2>&1; then cygpath -m "$1"; else printf '%s' "$1"; fi; }
 mkdir -p "$T/wt"
 
 # fake opencode: prints the config it was given, then behaves per FAKE_MODE
@@ -43,7 +45,7 @@ grep -q '{file:__ROUTER_KEY_FILE__}' "$HERE/opencode.json.template" && ok "key i
 echo "ok run"
 run ok
 [ "$RC" = 0 ] && grep -q 'outcome=ok' "$T/out-$N/outcome.txt" && ok "exit 0, outcome ok" || bad "ok run rc=$RC"
-jq -e '.provider.router.options.apiKey == "{file:'"$T/key"'}"' "$T/out-$N/seen-config.json" >/dev/null && ok "rendered config references the key file" || bad "rendered apiKey"
+jq -e '.provider.router.options.apiKey == "{file:'"$(native "$T/key")"'}"' "$T/out-$N/seen-config.json" >/dev/null && ok "rendered config references the key file" || bad "rendered apiKey"
 ! grep -rq "$SECRET" "$T/out-$N" && ok "key not in outputs or config" || bad "key leaked"
 grep -q 'cap=49152 args=run --model router/qwen3.8-27b' "$T/out-$N/seen-args" && ok "env cap and model passed" || bad "args"
 
@@ -64,7 +66,7 @@ mkdir -p "$T/cwd"; O="$T/out-rel"; mkdir -p "$O"
 ( cd "$T/cwd" && cp ../key ./rkey && env FAKE_MODE=ok FAKE_OUT="$O" OPENCODE_BIN="$T/fake-opencode" QWEN_SKIP_PROBE=1 QWEN_POLL_S=1 \
     bash "$HERE/run-qwen-agent.sh" -C ../wt -p x -k rkey -o relout >/dev/null 2>&1 )
 RC=$?
-if [ "$RC" = 0 ] && [ -f "$T/cwd/relout/outcome.txt" ] && jq -e '.provider.router.options.apiKey == "{file:'"$T/cwd/rkey"'}"' "$O/seen-config.json" >/dev/null
+if [ "$RC" = 0 ] && [ -f "$T/cwd/relout/outcome.txt" ] && jq -e '.provider.router.options.apiKey == "{file:'"$(native "$T/cwd/rkey")"'}"' "$O/seen-config.json" >/dev/null
 then ok "output dir and key path resolved against the caller's cwd"; else bad "relative paths rc=$RC"; fi
 
 echo "log output alone is not progress (-o inside the worktree)"
@@ -114,12 +116,17 @@ else echo "  skip: no timeout command"; fi
 echo "key path with special characters"
 for name in 'we&ird | dir' 'q"uote\back'; do
   KD="$T/$name"
+  # Git Bash/MSYS stores | " \ in names as private-use characters that a native Windows program cannot open, so a
+  # Windows opencode could never read such a key path: nothing to test there.
+  if command -v cygpath >/dev/null 2>&1 && case "$name" in *[\|\"\\]*) true ;; *) false ;; esac; then
+    echo "  skip: '$name' cannot be a native Windows path"; continue
+  fi
   if ! mkdir -p "$KD" 2>/dev/null || ! cp "$T/key" "$KD/key" 2>/dev/null; then echo "  skip: this filesystem cannot hold '$name'"; continue; fi
   N=$((N + 1)); O="$T/out-$N"; mkdir -p "$O"
   env FAKE_MODE=ok FAKE_OUT="$O" OPENCODE_BIN="$T/fake-opencode" QWEN_SKIP_PROBE=1 QWEN_POLL_S=1 \
     bash "$HERE/run-qwen-agent.sh" -C "$T/wt" -p x -k "$KD/key" -o "$O/o" >/dev/null 2>&1; RC=$?
   # jq takes the expected string from the environment: no quoting layer in the test itself
-  if [ "$RC" = 0 ] && EXPECT="{file:$(cd "$KD" && pwd)/key}" jq -e '.provider.router.options.apiKey == env.EXPECT' "$O/seen-config.json" >/dev/null
+  if [ "$RC" = 0 ] && EXPECT="{file:$(native "$(cd "$KD" && pwd)/key")}" jq -e '.provider.router.options.apiKey == env.EXPECT' "$O/seen-config.json" >/dev/null
   then ok "config apiKey intact for '$name'"; else bad "config for '$name' (rc=$RC)"; fi
 done
 

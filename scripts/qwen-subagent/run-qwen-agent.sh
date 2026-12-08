@@ -15,8 +15,6 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "$0")" && pwd)"
-
-HERE="$(cd "$(dirname "$0")" && pwd)"
 TEMPLATE="${QWEN_TEMPLATE:-$HERE/opencode.json.template}"
 URL="${QWEN_ROUTER_URL:-https://router.chifor.me/v1}"
 MODEL="${QWEN_MODEL:-qwen3.8-27b}"
@@ -37,6 +35,9 @@ done
 # Absolute paths now, before any cd: the key and the output dir may be given relative to the caller.
 dir=$(cd "$dir" && pwd)
 key="$(cd "$(dirname "$key")" && pwd)/$(basename "$key")"
+# The path opencode reads. Under Git Bash/MSYS `pwd` gives /c/Users/..., which a native Windows opencode.exe cannot
+# open ("bad file reference"): give it the C:/Users/... form. Bash itself keeps using $key.
+okey=$key; command -v cygpath >/dev/null 2>&1 && okey=$(cygpath -m "$key")
 [ -n "$out" ] || out=$(mktemp -d "${TMPDIR:-/tmp}/qwen-subagent-XXXXXX")
 mkdir -p "$out" || exit 2
 out=$(cd "$out" && pwd)
@@ -107,7 +108,7 @@ fi
 # 2. config from the template; only the key file's PATH goes in, as a JSON-escaped string. Plain bash string
 #    surgery (no sed/awk replacement syntax, where & and backslash are special).
 tpl=$(cat "$TEMPLATE") || exit 2
-esc=${key//\\/\\\\}; esc=${esc//\"/\\\"}
+esc=${okey//\\/\\\\}; esc=${esc//\"/\\\"}
 printf '%s\n' "${tpl%%__ROUTER_KEY_FILE__*}$esc${tpl#*__ROUTER_KEY_FILE__}" > "$cfgdir/opencode.json" || exit 2
 
 # 3. run opencode (stdin closed: it must not wait for input), in its own process group where setsid exists.
@@ -119,7 +120,7 @@ cd "$dir" || exit 2
 # (the watcher below normally fires first). Without timeout (stock macOS) only the watcher enforces it.
 guard=(); command -v timeout >/dev/null 2>&1 && guard=(timeout -k 60 "$((TOTAL + 5))")
 launch=(); command -v setsid >/dev/null 2>&1 && launch=(setsid)
-${launch[@]+"${launch[@]}"} ${guard[@]+"${guard[@]}"} "$OPENCODE" run --model "router/$MODEL" "$brief" < /dev/null > "$out/transcript.log" 2>&1 &
+${launch[@]+"${launch[@]}"} ${guard[@]+"${guard[@]}"} "$OPENCODE" run --model "router/$MODEL" "$brief" < /dev/null >> "$out/transcript.log" 2>&1 &   # >>: keep the probe lines above
 pid=$!
 
 # 4. watch: a file created or modified in the worktree (not .git, node_modules, our own output or config dirs) is progress.
