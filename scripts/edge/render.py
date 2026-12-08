@@ -230,9 +230,9 @@ def validate(reg: dict) -> list[str]:
                                   "(private, or with restricted_paths)")
                 if h["auth"] != "native":
                     errors.append(f"{where}: cluster_access needs auth native (the host authenticates every request)")
-                if h["exposure"] == "public" and effective_mode(reg, name) != "tunnel":
-                    errors.append(f"{where}: cluster_access is inert unless the effective mode is tunnel "
-                                  "(a direct host has no source gate)")
+                # Not refused in a non-tunnel mode: the registry must stay valid when edge_default flips to
+                # direct (the runbook's emergency switch, rehearsed by scripts/tests/edge_runtime.py). There a
+                # direct host admits every source, so cluster_access is simply inert, never wider.
                 if h["lan_dns"] is not True:
                     errors.append(f"{where}: cluster_access needs lan_dns: true (cluster_hosts is a subset of the lan_dns hosts)")
         b = h["backend"]

@@ -101,10 +101,19 @@ class RegistrySchema(unittest.TestCase):
         reg = raw()
         self.assertEqual(sorted(n for n, h in reg["hosts"].items() if h.get("cluster_access")), ["relay", "router"])
 
-    def test_cluster_access_needs_tunnel_mode_and_lan_dns(self):
-        self.assert_rejected(lambda r: r["hosts"]["router"].update(edge="direct"), "cluster_access is inert")
-        self.assert_rejected(lambda r: r.update(edge_default="direct"), "cluster_access is inert")
+    def test_cluster_access_needs_lan_dns(self):
         self.assert_rejected(lambda r: r["hosts"]["router"].update(lan_dns=False), "needs lan_dns: true")
+
+    def test_cluster_access_stays_valid_in_the_direct_emergency_variant(self):
+        # edge_default: direct (the runbook's switch) must still validate; a direct host has no source gate,
+        # so the flag is inert there and the cluster matcher is not used by the direct router handler.
+        reg = raw()
+        reg["edge_default"] = "direct"
+        self.assertEqual(render.validate(reg), [])
+        for name in ("router", "relay"):
+            reg2 = raw()
+            reg2["hosts"][name]["edge"] = "direct"
+            self.assertEqual(render.validate(reg2), [])
 
     def test_cluster_sources_are_cidrs_and_disjoint_from_the_lan(self):
         self.assert_rejected(lambda r: r.update(cluster_sources=["nope"]), "is not a CIDR")
