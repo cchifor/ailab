@@ -241,6 +241,39 @@ class Terminators(unittest.TestCase):
             self.assertIn({"namespaceSelector": ENV_CONTROL, "podSelector": {"matchLabels": {"app": "relay-egress-proxy"}}},
                           peers)
 
+    def test_relay_renders_carry_the_labels_the_generic_allowances_select(self):
+        # The generic selectors only work if relay-connector really sets these labels. Always check a fixture of
+        # a real connector render (the label-bearing fields of the 0.18.6 be2f52b7 render), and the staged
+        # render too whenever one exists (between installations the wrapper builds nothing).
+        fixture = json.loads((ROOT / "scripts/tests/fixtures/relay-k8s-render-labels.json").read_text(encoding="utf-8"))
+        self.check_render_labels("fixture", fixture["objects"])
+        rendered = ROOT / "kubernetes/apps/relay-k8s-1/rendered"
+        if rendered.is_dir():
+            staged = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(rendered.glob("*.json"))]
+            # .relay-render-inventory.json is the render's file inventory, not an object.
+            self.check_render_labels("staged", [o for o in staged if isinstance(o, dict) and "kind" in o])
+
+    def check_render_labels(self, label, objs):
+        role = "relay.chifor.me/namespace-role"
+        iid = "relay.chifor.me/installation-id"
+        (control,) = [o for o in objs if o["kind"] == "Namespace" and o["metadata"]["labels"].get(role) == "control"]
+        installation = control["metadata"]["labels"][iid]
+        self.assertTrue(installation)
+        # Slot Namespaces are never selected as control.
+        self.assertTrue(all(o["metadata"]["labels"].get(role) == "slot"
+                            for o in objs if o["kind"] == "Namespace" and o is not control))
+        pods = {o["spec"]["template"]["metadata"]["labels"]["app"]: o for o in objs if o["kind"] == "Deployment"}
+        for app in ("relay-infrastructure-agent", "relay-egress-proxy"):
+            deployment = pods[app]
+            self.assertEqual(deployment["metadata"]["namespace"], control["metadata"]["name"], app)
+            self.assertEqual(deployment["spec"]["template"]["metadata"]["labels"].get(iid), installation, app)
+        # The agent cannot write Namespace labels: its ClusterRole only reads Namespaces.
+        for o in objs:
+            if o["kind"] == "ClusterRole":
+                for rule in o.get("rules", []):
+                    if "namespaces" in rule.get("resources", []):
+                        self.assertEqual(rule["verbs"], ["get"], o["metadata"]["name"])
+
     def test_ingress_only_from_managed_workers_of_the_slot_and_exact_egress(self):
         for name, (_, _, _, up_ns, up_labels, up_port, _) in ENDPOINTS.items():
             spec = self.objs[("NetworkPolicy", NS, name)]["spec"]

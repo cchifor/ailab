@@ -12,7 +12,10 @@
 # and installation id, the Pod's app and installation id), a new installation, installed directly by
 # `relay-connector cluster install` or reconciled by Flux, reaches the API server and the terminators with no
 # per-install edit. They admit exactly what the rendered policies intend and nothing else; the terminators'
-# ingress (network-policy.yaml) admits the same proxies. Relay follow-up: render these allowances itself when the
+# ingress (network-policy.yaml) admits the same proxies. Trust assumption: the selecting Namespace labels can only
+# be written by cluster admins, Flux (reviewed Git) and relay-connector run by a cluster admin (Namespaces are
+# cluster-scoped; the infrastructure agent's ClusterRole only gets them). What they grant is the kube-apiserver,
+# where RBAC still applies, and the two terminators. Relay follow-up: render these allowances itself when the
 # cluster runs Cilium.
 apiVersion: cilium.io/v2
 kind: CiliumClusterwideNetworkPolicy
