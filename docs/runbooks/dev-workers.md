@@ -446,7 +446,7 @@ profile, its pointer and its place on the worker keys are gone, and `local-agent
   disclosed lenient-route control. The response carries `x-router-adapted: codex-responses` (llm-router#127,
   `docs/runbooks/llm-router.md` § "Local follow-ups release").
 - **The profile turns Codex's apps off** (`[features] apps = false`). The ChatGPT login's apps connectors
-  (`mcp__codex_apps__*`) add about 134 tools on codex 0.167, so a direct `codex -p qwen-27b` sent 146 tools and the
+  (`mcp__codex_apps__*`) add about 129 tools on codex 0.167, so a direct `codex -p qwen-27b` sent 146 tools and the
   router refused it at its 128-tool cap: `tools must be a bounded array` (found 2026-12-08). `local-agent` was never
   affected, because its private `CODEX_HOME` holds no apps.
 
