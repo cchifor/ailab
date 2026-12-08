@@ -262,8 +262,13 @@ def parse_hold(text):
     return hold
 
 
-def evaluate(d, pr, head):
-    """One pass over what D holds: the reads still needed, or a one-line verdict (see the module docstring)."""
+def evaluate(d, pr, head, base_ref=None, head_ref=None, files=None, designate=True):
+    """One pass over what D holds: the reads still needed, or a one-line verdict (see the module docstring).
+
+    The gate diffs the PR's merge base against its HEAD, over the PR's file list. The sweep (fleet_pin_sweep.py)
+    judges what a main commit did instead: BASE_REF (its first parent) against HEAD_REF (the commit), over FILES,
+    the commit's own changed files ([{filename, status}] in the PR-files vocabulary), with no PR read at all; and
+    with DESIGNATE false, fleet_pin_pr's exemption does not apply."""
     reqs = []
 
     def read(kind, name, path, fail_ok=False, binary=False):
@@ -332,28 +337,34 @@ def evaluate(d, pr, head):
     if hold["state"] != "active":
         return [f"OFF {rec} is {hold['state']}: no hold on fleet pins ({HOLD_FILE} on ailab main)"]
     frozen = hold["frozen_main"]
-    designated = hold.get("fleet_pin_pr") == pr  # exempt from the frozen point and the allow list, nothing else
+    # exempt from the frozen point and the allow list, nothing else
+    designated = designate and hold.get("fleet_pin_pr") == pr
     tag = f"{rec} is ACTIVE (frozen at platform main {frozen})" + (
         f"; #{pr} is the designated W8 fleet-pin PR (fleet_pin_pr)" if designated else "")
 
-    prj, _ = read("GET", "pr.json", f"{PLATFORM}/pulls/{pr}")
-    pages, _ = read("PAGES", "files.jsonl", f"{PLATFORM}/pulls/{pr}/files")
-    if reqs:
-        return reqs
-    prj = json.loads(prj)
-    if (prj.get("head") or {}).get("sha") != head:
-        return [f"REFUSE {tag}: the PR's head is no longer {head}"]
-    base = prj.get("merge_base") or ""
-    if not SHA40.fullmatch(base):
-        return [f"REFUSE {tag}: the PR has no merge base, so its pin changes cannot be told"]
-    files = [f for line in pages.splitlines() if line.strip() for f in json.loads(line)]
-    want = prj.get("changed_files")
-    if type(want) is not int or len(files) < want:
-        return [f"REFUSE {tag}: the PR's file list is incomplete ({len(files)} listed, changed_files={want})"]
-    # Gitea builds every entry's raw_url from the head the list was computed at: refuse a list of another head.
-    stale = [f.get("filename") for f in files if f"/commit/{head}/" not in (f.get("raw_url") or "")]
-    if stale:
-        return [f"REFUSE {tag}: the PR's file list is not at {head} ({stale[0]}); run again"]
+    if files is not None:  # the sweep: a commit's own files, first parent against the commit
+        base = base_ref or ""
+        if not SHA40.fullmatch(base) or not SHA40.fullmatch(head_ref or ""):
+            return [f"REFUSE {tag}: no first parent and commit to diff"]
+    else:
+        prj, _ = read("GET", "pr.json", f"{PLATFORM}/pulls/{pr}")
+        pages, _ = read("PAGES", "files.jsonl", f"{PLATFORM}/pulls/{pr}/files")
+        if reqs:
+            return reqs
+        prj = json.loads(prj)
+        if (prj.get("head") or {}).get("sha") != head:
+            return [f"REFUSE {tag}: the PR's head is no longer {head}"]
+        base = base_ref or prj.get("merge_base") or ""
+        if not SHA40.fullmatch(base) or not SHA40.fullmatch(head_ref or head):
+            return [f"REFUSE {tag}: the PR has no merge base, so its pin changes cannot be told"]
+        files = [f for line in pages.splitlines() if line.strip() for f in json.loads(line)]
+        want = prj.get("changed_files")
+        if type(want) is not int or len(files) < want:
+            return [f"REFUSE {tag}: the PR's file list is incomplete ({len(files)} listed, changed_files={want})"]
+        # Gitea builds every entry's raw_url from the head the list was computed at: refuse a list of another head.
+        stale = [f.get("filename") for f in files if f"/commit/{head}/" not in (f.get("raw_url") or "")]
+        if stale:
+            return [f"REFUSE {tag}: the PR's file list is not at {head} ({stale[0]}); run again"]
 
     texts = []
     for i, f in enumerate(files):
@@ -368,7 +379,7 @@ def evaluate(d, pr, head):
         for p in filter(None, (name, src)):
             if not API_PATH.fullmatch(p) or ".." in p or "//" in p:
                 return [f"REFUSE {tag}: cannot read {p!r} through scripts/gitea-api.sh (its path characters)"]
-        head_text, _ = read("GET", f"head-{i}", f"{PLATFORM}/raw/{name}?ref={head}")
+        head_text, _ = read("GET", f"head-{i}", f"{PLATFORM}/raw/{name}?ref={head_ref or head}")
         base_text, _ = read("GET", f"base-{i}", f"{PLATFORM}/raw/{src}?ref={base}") if src else ("", True)
         texts.append((name, src, base_text, head_text))
     if reqs:
@@ -461,10 +472,10 @@ def evaluate(d, pr, head):
             + ", ".join(f"{v} {k}" for k, v in passed.items()) + f"; every digest's {REVISION} is its provenance)"]
 
 
-def step(d, pr, head):
+def step(d, pr, head, base_ref=None, head_ref=None, files=None, designate=True):
     """evaluate(), with a failed forge read as READFAIL and an answer it cannot parse as REFUSE (fail closed)."""
     try:
-        return evaluate(d, pr, head)
+        return evaluate(d, pr, head, base_ref, head_ref, files, designate)
     except ReadFailed as e:
         return [f"READFAIL {e}"]
     except (ValueError, TypeError, AttributeError, KeyError) as e:
@@ -475,6 +486,8 @@ def main(argv):
     if len(argv) != 4 or not re.fullmatch(r"[1-9][0-9]*", argv[2]) or not SHA40.fullmatch(argv[3]):
         print("usage: fleet_pin_hold.py DIR PR HEAD_SHA", file=sys.stderr)
         return 2
+    if hasattr(sys.stdout, "reconfigure"):  # a pipe on Windows defaults to the ANSI code page; forge text is UTF-8
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     print("\n".join(step(argv[1], int(argv[2]), argv[3])))
     return 0
 
