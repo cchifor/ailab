@@ -62,9 +62,11 @@ images:
   # 0016_test_reviews), no setting and no chart or manifest change (deploy/ is unchanged from cece3fa8).
   # #90 changes the Validation page (a warning banner when validation is not done, "not available" figures, a
   # "Not validated" filter) and makes the test-results manifest's spec_repository/spec_sha optional (a results set may
-  # store a NULL spec_sha, a nullable 0015 column). It adds no migration (cfbc015's still end at 0016), no setting,
-  # dependency, chart or manifest change (deploy/ is unchanged from 87dc5ea2). Validation is not set up live, so no
-  # results set exists (test_result_sets was empty at the pin).
+  # store a NULL spec_sha, a nullable 0015 column). #94 stacks the Validation page's tables on phones and gives them a
+  # scroll region on tablets (validation.html and app.css only); #93 is a test-only fix (a fake clock in test_helm.py).
+  # Together they add no migration (3bc94c95's migrations still end at 0016), no setting, dependency, chart or manifest
+  # change (deploy/ is unchanged from 87dc5ea2). Validation is not set up live, so no results set exists
+  # (test_result_sets was empty at the pin).
   # Previous pin: re-pin sha256:af0bbfcd4de11ea45a49a3212b2486d91786cf86b60a1ec1c27838eee6f0f4d3 (publish run 177330,
   # main 87dc5ea2, #92; tag sha-87dc5ea2210d8c2f3072e50ee9a6ae5349f17895). It has the same schema (0016), and a NULL
   # spec_sha that cfbc015 stores cannot break the rollback: verified in code that 87dc5ea2 never reads spec_sha back.
@@ -117,7 +119,7 @@ images:
   # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:c180579abd25537cd982b73b4d9ac1145841895627685fa3f6b5f86b5a6691e5 # publish run 177542, main cfbc015f (#90 Validation page: not-done banner, "not available" figures, "Not validated" filter, optional spec repository/commit; on top of #92; tag sha-cfbc015f28809c7e22383d540c232cab9f23db0b)
+    digest: sha256:66e8404d56d79fe225044c0b29c6d0c0e1d537af762892b4480605460572e41b # publish run 177657, main 3bc94c95 (#90 Validation page: not-done banner, "not available" figures, "Not validated" filter, optional spec repository/commit; #94 Validation tables on phones and tablets; #93 test-only; on top of #92; tag sha-3bc94c95b9227db2b54fe02cc48daa117d564916)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
