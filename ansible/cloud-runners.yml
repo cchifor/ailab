@@ -29,6 +29,10 @@
     - role: node_exporter
       tags: [cloud-runners, monitoring]
 
+    # Before github_runner: its daemon.json points dockerd at this role's docker-bridge stub.
+    - role: lan_direct_dns
+      tags: [cloud-runners, lan-direct-dns]
+
     # Base toolchain only (github_runner_agent_enabled=false in group_vars/cloud_gitea_runners.yml).
     - role: github_runner
       tags: [cloud-runners]
@@ -37,5 +41,3 @@
     - role: gitea_runner
       tags: [cloud-runners]
       when: gitea_runner_enabled | default(false)
-    - role: lan_direct_dns
-      tags: [cloud-runners, lan-direct-dns]

@@ -22,4 +22,4 @@
       tags: [gitea-runners]
       when: gitea_runner_enabled | default(false)
     - role: lan_direct_dns
-      tags: [lan-direct-dns]
+      tags: [gitea-runners, lan-direct-dns]

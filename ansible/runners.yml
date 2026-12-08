@@ -30,6 +30,12 @@
       tags: [runners, monitoring]
       when: github_runner_enabled | default(false)
 
+    # Before github_runner: its daemon.json points dockerd at this role's docker-bridge stub, so the stub
+    # must exist first (enablement). Disabled (the default outside gitea_runners) it removes its files.
+    - role: lan_direct_dns
+      tags: [runners, lan-direct-dns]
+      when: github_runner_enabled | default(false)
+
     - role: github_runner
       tags: [runners]
       when: github_runner_enabled | default(false)

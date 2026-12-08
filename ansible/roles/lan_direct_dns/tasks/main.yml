@@ -76,9 +76,17 @@
     (lan_direct_dns_docker_bridge_ip ~ '/') not in lan_direct_dns_docker0.stdout
   when: lan_direct_dns_enabled | bool
 
-- name: The router resolves to the VIP on the host
-  ansible.builtin.command: getent ahostsv4 router.chifor.me
+# Through systemd-resolved (not nss `files`): the daemon whose docker0 stub the containers query.
+- name: systemd-resolved answers the router with the VIP
+  ansible.builtin.command: resolvectl query -4 --legend=no router.chifor.me
   register: lan_direct_dns_check
   changed_when: false
   failed_when: lan_direct_dns_doc.vip not in lan_direct_dns_check.stdout
+  when: lan_direct_dns_enabled | bool
+
+- name: The resolved stub listens on the docker bridge
+  ansible.builtin.command: ss -H -lnu
+  register: lan_direct_dns_listen
+  changed_when: false
+  failed_when: (lan_direct_dns_docker_bridge_ip ~ ':53') not in lan_direct_dns_listen.stdout
   when: lan_direct_dns_enabled | bool
