@@ -624,7 +624,11 @@ The items that waited on calendar time were closed on evidence available now. Ea
   - qwen: 990 requests, of which 982 completed.
   - 4 were cancelled:
     - 3 by the nightly eval. They started between 06:40:11 and 06:41:21Z and all ended at 06:42:03Z, after 42 s, 92 s
-      and 112 s. The run cancelled the calls it still had in flight; no call reached the 300 s per-call deadline.
+      and 112 s; none reached the 300 s per-call deadline.
+    - The cause: that nightly (run 176335) ran at `e79433334c`, before #3448 (merged 08:22Z) and #3472 (10:00Z). Its
+      qwen lane was still judged by direct `openai:gpt-4.1-mini`, which got 401 on the invalid key. The lane failed
+      at 06:42:04Z, and its teardown cancelled the in-flight calls.
+    - Both PRs move the judge to the router. The 12-09 nightly is the first to run on that code.
     - 1 was a workstation run stopped on purpose.
   - 4 failed:
     - the proof;
@@ -640,7 +644,8 @@ The items that waited on calendar time were closed on evidence available now. Ea
     n=128, p50 4.1 s, p90 29.2 s, p99 162 s, max 178 s: all under 300 s.
   - The "3 clean nightlies" acceptance and the score re-baseline need ~2 h eval runs each (owner: no long tests). They
     become a monitor: the nightly's soft score gate, plus the re-baseline TODO in `nightly_scores.json`.
-- **The RCA re-run:** the A4 counts above are the re-run. Every remaining qwen failure has a known cause.
+- **The RCA re-run:** the A4 counts above are the re-run. In that window (to 09:58Z), every qwen failure has a known
+  cause. One failure class appeared after it and is still open: the dev-worker-4 `include` rejections above.
 - **Opencode vs Pi, a short A/B in Docker Compose:** one run of each brief per harness, with an 8-minute cap.
 
   | | opencode | Pi |
