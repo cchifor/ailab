@@ -12,6 +12,12 @@ kind: Component
 # rendererVersion 4: a placed environment pairs with an installation-owned PriorityClass
 # (relay #835/#836), for clusters with a globalDefault class such as platform-normal.
 # minClusterTool 0.18.7: verify names a probe Pod that never produced evidence (relay #840).
+# Pi manifest vs v0.18.6: 2 of 297 artifacts differ, relay-connector (sha256 d30f4692... -> a5b6c118...,
+# 10075952 -> 10081040 bytes: verify's error text) and worker-supervisor.json (its connectorSha256). Of the
+# manifest's 11 inputs, connector/Cargo.lock and tree:connector follow the connector; package-lock.json is the
+# version lines only; tree:all-inputs follows those. The other 7, bundle:inputs and bundle:node_modules
+# included, are identical, so the supervisor bundle is unchanged. The probe program itself is in the agent
+# image (the canary above), which this manifest does not cover: that digest is the signed agent image.
 #
 # template.harness seeds Pi; optional harnesses.pi is unnecessary for that seed.
 # template.instructionsDigest is Relay's BUILT-IN researcher instructions
