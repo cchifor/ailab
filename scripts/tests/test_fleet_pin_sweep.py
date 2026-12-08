@@ -317,6 +317,18 @@ class SweepDriverTest(unittest.TestCase):
                     f.write(((err or body).encode() if isinstance(err or body, str) else body))
         self.assertEqual(sorted(e for e in os.listdir(d) if os.path.isdir(os.path.join(d, e))), [f"pr-11-{m11}"])
 
+    def test_the_report_is_utf8_whatever_the_console_code_page(self):
+        # Windows Python writes a pipe in the ANSI code page: a PR title outside it must not crash the report.
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        with open(os.path.join(d, "hold.json"), "w", encoding="utf-8") as f:
+            json.dump(dict(hold("armed"), record="ailab#2191 → W8"), f)
+        for script, args in (("fleet_pin_sweep.py", [d]), ("fleet_pin_hold.py", [d, "7", "a" * 40])):
+            r = subprocess.run([sys.executable, str(TESTS.parent / script), *args], capture_output=True,
+                               env=dict(os.environ, PYTHONIOENCODING="cp1252", PYTHONUTF8="0"), timeout=60)
+            self.assertEqual(r.returncode, 0, (script, r.stderr))
+            self.assertIn("ailab#2191 → W8 is armed", r.stdout.decode("utf-8"), script)
+
     def test_an_inactive_record_sweeps_nothing(self):
         for state in ("armed", "released"):
             w = World(hold(state))

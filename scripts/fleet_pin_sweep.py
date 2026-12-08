@@ -178,6 +178,8 @@ def main(argv):
     elif len(args) != 1:
         print("usage: fleet_pin_sweep.py DIR [--since <40-hex platform commit>]", file=sys.stderr)
         return 2
+    if hasattr(sys.stdout, "reconfigure"):  # a pipe on Windows defaults to the ANSI code page; PR titles are UTF-8
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     print("\n".join(step(args[0], since)))
     return 0
 

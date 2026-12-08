@@ -486,6 +486,8 @@ def main(argv):
     if len(argv) != 4 or not re.fullmatch(r"[1-9][0-9]*", argv[2]) or not SHA40.fullmatch(argv[3]):
         print("usage: fleet_pin_hold.py DIR PR HEAD_SHA", file=sys.stderr)
         return 2
+    if hasattr(sys.stdout, "reconfigure"):  # a pipe on Windows defaults to the ANSI code page; forge text is UTF-8
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     print("\n".join(step(argv[1], int(argv[2]), argv[3])))
     return 0
 
