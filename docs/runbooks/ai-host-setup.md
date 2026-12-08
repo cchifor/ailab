@@ -1,5 +1,14 @@
 # Runbook — AI LLM appliance (Strix Halo iGPU, llama.cpp Vulkan)
 
+> **RETIRED 2026-12-08 (ADR 0044).** The `ai-llm` LXCs (5002 `.45` on ai-node2, 5003 `.46` on ai-node3) and
+> `qwen3.8-27b-ailab` were decommissioned and destroyed; only the cloud qwen (`qwen3.8-27b`, cloudlab) remains. The
+> OpenTofu module `kubernetes/infra/ai-lxc/` and the helpers `scripts/lxc-exec.py`, `scripts/fetch-models.sh` and
+> `scripts/bench-llm.py` were removed from the repository. Everything below is HISTORY, kept for the rebuild
+> procedure in ADR 0044 "Rollback" (check out the last commit that still holds the module). Provision **base
+> first, then the instance**: `INSTANCE=qwen38` alone skips base packages and the service user on a fresh CT. The
+> model files stay on the QNAP at `/models/qwen3.8-27b/` through 2027-01-07. `.45` and `.46` stay reserved until
+> that date. The host-level setup (iGPU kernel parameters, the models NFS path) was left in place.
+
 How the per-node **`ai-llm`** LXCs are built and operated. They serve an OpenAI-compatible API from
 `llama.cpp` (Vulkan/RADV) on each Bosgame M5's Radeon 8060S iGPU (gfx1151), models from the shared
 QNAP NFS store.

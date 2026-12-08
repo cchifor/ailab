@@ -1,4 +1,4 @@
-# Copy to terraform.tfvars (gitignored). root@pam PASSWORD auth (same as ai-lxc); the password
+# Copy to terraform.tfvars (gitignored). root@pam PASSWORD auth (same as retired ai-lxc); the password
 # is the node root password (.env NODE_ROOT_PASSWORD).
 pve_endpoint     = "https://192.168.0.2:8006/"
 pve_username     = "root@pam"

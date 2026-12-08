@@ -116,7 +116,8 @@ start to `.53` does not revoke an existing lease. If `.52` is occupied, stop and
 conflict before changing either side. Do not reuse another static address.
 
 1. Record the cleanup owner and external evidence directory for the spike. The owner also
-   approved the temporary stop of `llama-swap-qwen38` on LXC 5003 for S7/S8, with the operator
+   approved the temporary stop of `llama-swap-qwen38` on LXC 5003 for S7/S8 (LXC 5003 was retired 2026-12-08, ADR 0044, so
+   this precondition no longer applies), with the operator
    responsible for restoring it afterwards. Record the stop and restoration times and service
    health. This approval does not authorize a permanent model-service change.
 2. Merge the reviewed edge exclusion, then verify the deployed edge rejects worker-source traffic
@@ -215,7 +216,7 @@ power-loss protection. These guests share the drive:
 - `talos-cp3`, whose etcd needs low fsync latency;
 - `talos-agent-node-3`, which runs Relay and the router;
 - `ci-runner-3` and `ci-runner-6`;
-- the Qwen LXC (5003);
+- the Qwen LXC (5003; retired 2026-12-08, ADR 0044);
 - both reviewer VMs.
 
 An I/O limit never replaced power-loss protection. The durable fix for etcd is still dedicated

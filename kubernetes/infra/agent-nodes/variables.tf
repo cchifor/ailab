@@ -17,7 +17,7 @@ variable "pve_ssh_key_path" {
   default = "~/.ssh/id_ed25519"
 }
 
-# ---- Network (mgmt LAN; matches the Talos + ai-lxc + runners + dev-workers modules) ----
+# ---- Network (mgmt LAN; matches the Talos + retired ai-lxc + runners + dev-workers modules) ----
 variable "gateway" {
   type    = string
   default = "192.168.0.1"

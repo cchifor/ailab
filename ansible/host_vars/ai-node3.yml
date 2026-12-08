@@ -12,9 +12,9 @@
 storage_router_enabled: true
 
 # Nightly trim of the running containers' local-lvm volumes (role pve_base, tag lxc_fstrim;
-# docs/runbooks/node-maintenance.md "LXC volume trim (nightly)"): the LLM container 5003's rootfs and
-# /models-local (134 GiB freed but untrimmed on 2026-11-20). The hosts take turns, 20 min each: ai-node2
-# 04:30, this host 04:50, ai-node1 05:10.
+# docs/runbooks/node-maintenance.md "LXC volume trim (nightly)"): the registry CT 5005 (the LLM container 5003
+# was retired 2026-12-08, ADR 0044). The hosts take turns, 20 min each: ai-node2 04:30 (off, no
+# containers), this host 04:50, ai-node1 05:10.
 pve_lxc_fstrim_enabled: true
 pve_lxc_fstrim_start: "04:50"
 # The registry CT 5005 (here since the zot move, 2026-11-21) is IN this sweep since 2026-11-22: one trim policy
