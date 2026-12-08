@@ -1,0 +1,70 @@
+# vLLM on the llama-swap LXCs: cloud3 CT 5101 (192.168.0.26) and cloud1 CT 5102 (192.168.0.27).
+# Scraped by the ailab Prometheus over the shared mgmt LAN, same off-cluster pattern as cloudlab's
+# cloud-vllm.yaml (cloud2's direct engine, job cloud-vllm, :18020; that file lives in the cloudlab repo
+# and Flux applies it from there, kubernetes/apps/clusters/ai/cloudlab.yaml).
+#
+# WHY :9100 AND NOT THE ENGINE. On these two boxes vLLM is a llama-swap CHILD on a loopback port that
+# llama-swap picks, so it cannot be scraped directly. cloudlab host/llama-swap-vllm-textfile.py
+# (cloudlab PR #72, runbook cloud-gpu-cluster.md section 19) copies the child's vllm:* series into
+# /var/lib/prometheus/node-exporter/vllm.prom every 15 s, and the LXC's own prometheus-node-exporter
+# (textfile collector only) serves it on :9100. The file is DELETED when the model is not loaded, so
+# the target stays UP and the vllm:* series gap out; a stale file never serves old numbers.
+#
+# THE JOB NAME MATTERS: `cloud-vllm-lxc` matches `cloud-.+`, the pattern target-down-rules.yaml mutes
+# while CloudlabAsleep fires (the cloud hosts power off nightly, ~20:00-06:00Z), so these two targets
+# do not report TargetDown all night. Rules: cloud-vllm-lxc-rules.yaml. IPAM: .26/.27 belong to
+# cloudlab (docs/network-plan.md), nothing is allocated here. No NetworkPolicy is involved: the
+# monitoring namespace has none, and cloud-node (:9100 on .20-.22) is scraped the same way.
+#
+# relabel forces job="cloud-vllm-lxc" (as cloud-vllm.yaml forces job="cloud-vllm") and puts the HOST
+# name on `nodename` from the Endpoints hostname field: every operator action (pct exec, nvidia-smi,
+# a restart) happens on the host that owns the LXC, so the host name belongs on the series.
+apiVersion: v1
+kind: Service
+metadata:
+  name: cloud-vllm-lxc
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: cloud-vllm-lxc
+spec:
+  clusterIP: None
+  ports:
+    - { name: metrics, port: 9100, targetPort: 9100, protocol: TCP }
+---
+apiVersion: v1
+kind: Endpoints
+metadata:
+  name: cloud-vllm-lxc
+  namespace: monitoring
+  labels:
+    app.kubernetes.io/name: cloud-vllm-lxc
+subsets:
+  - addresses:
+      - { ip: 192.168.0.26, hostname: cloud3 } # LXC 5101 (cloud-llm-3)
+      - { ip: 192.168.0.27, hostname: cloud1 } # LXC 5102 (cloud-exec-1)
+    ports:
+      - { name: metrics, port: 9100, protocol: TCP }
+---
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: cloud-vllm-lxc
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  namespaceSelector:
+    matchNames: [monitoring]
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: cloud-vllm-lxc
+  endpoints:
+    - port: metrics
+      path: /metrics
+      # 30s like cloud-vllm: the rules average over 10m, so one missed scrape cannot move a ratio.
+      interval: 30s
+      relabelings:
+        - targetLabel: job
+          replacement: cloud-vllm-lxc
+        - sourceLabels: [__meta_kubernetes_endpoint_hostname]
+          targetLabel: nodename
