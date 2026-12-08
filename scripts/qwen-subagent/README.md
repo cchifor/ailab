@@ -15,8 +15,8 @@ telling it to give up. Haiku then did the work in 5 minutes. This recipe fixes e
 | File | Purpose |
 |---|---|
 | `SKILL.md` | the skill: when to use Qwen, the probe, briefs, concurrency, deadlines |
-| `pi-models.json.template` | Pi's `models.json`: the router provider and the model's limits; `__ROUTER_KEY_CMD__` becomes `!cat '<your key file>'` |
-| `pi-settings.json` | Pi's `settings.json`: compaction for the model, no project trust |
+| `pi-models.json.template` | Pi's `models.json`: the router provider and the model's limits; `__MODEL_ID__` and `__BASE_URL__` come from `QWEN_MODEL` and `QWEN_ROUTER_URL`; `__ROUTER_KEY_CMD__` becomes `!cat '<your key file>'` (or `!$QWEN_KEY_CMD`) |
+| `pi-settings.json` | Pi's `settings.json`: compaction for the model (override key `router/__MODEL_ID__`), no project trust |
 | `run-qwen-agent.sh` | probe, render the config, run `pi -p`, enforce deadlines, write outcome |
 | `install.sh` / `install.ps1` | copy the four files above into `~/.claude/skills/qwen-subagent/` |
 | `test-qwen-subagent.sh` | tests with a fake pi (`bash scripts/qwen-subagent/test-qwen-subagent.sh`; needs `jq` and `node`) |
@@ -40,13 +40,42 @@ command `!cat '<path>'`, which Pi runs to read it.
 bash ~/.claude/skills/qwen-subagent/run-qwen-agent.sh -C <worktree> -f brief.md -k "$QWEN_ROUTER_KEY_FILE" -o <outdir>
 ```
 
-Writes `<outdir>/transcript.log` and `<outdir>/outcome.txt` (one line: `outcome=ok|unavailable|no-progress|deadline|failed`).
-Exit codes: 0 ok, 10 unavailable (503/429/CAPACITY_UNAVAILABLE/connection error), 11 no-progress, 12 deadline, 13 failed,
-14 misconfigured (probe got 400/401/403/404; the response body is appended to `transcript.log`, never the key), 130 interrupted, 2 usage.
-On a deadline or a signal (INT, TERM, HUP) the whole agent process tree is killed. As a backstop that survives SIGKILL of
-the wrapper, Pi also runs under `timeout` (total deadline + 5 s) where `timeout` exists (not stock macOS). `-k` and `-o` may be relative; a `-o` inside the
-worktree is ignored by the progress check. Tunables (env):
-`QWEN_TOTAL_DEADLINE_S` (2700), `QWEN_NOPROGRESS_S` (900), `QWEN_POLL_S` (10), `QWEN_OUTPUT_TOKEN_MAX` (49152).
+Writes, in `<outdir>`: `answer.txt` (Pi's stdout, or codex's last message), `transcript.log` (probe lines and the harness's
+stderr), `outcome.txt` and `session/` (Pi's session dir). One line is printed on stdout (stderr with `QWEN_OUTCOME_TO=stderr`):
+`outcome=ok|unavailable|busy|no-progress|deadline|failed|misconfigured exit=N model=... worktree=... transcript=... answer=... session=...`.
+
+Exit codes:
+- 0 ok.
+- 10 unavailable: 5xx, `CAPACITY_UNAVAILABLE`, connection error, probe timeout, a 429 that persists after one retry
+  (honouring `Retry-After`, at most 30 s), or `busy` (no free `QWEN_SLOTS` slot).
+- 11 no-progress; 12 deadline; 13 harness failed (Pi or codex exited non-zero, including a final answer cut at the output limit).
+- 14 misconfigured: the probe got 400/401/403/404, the key file is missing or empty, `QWEN_KEY_CMD` failed or printed nothing,
+  or the key self-check failed. The response body goes to `transcript.log`, never the key.
+- 130 interrupted; 2 usage, including a nested agent (`QWEN_AGENT_DEPTH` already set; the agent itself runs with it set to 1).
+
+Progress is a file created or modified in the worktree, or growth of `<outdir>/session` (Pi). The watcher skips `.git`,
+`node_modules`, `target`, `dist`, `build`, `.venv`, `__pycache__` and the output and config dirs, so a `-o` inside the worktree is
+ignored too. On a deadline or a signal (INT, TERM, HUP) the whole agent process tree is killed. As a backstop that survives
+SIGKILL of the wrapper, the harness also runs under `timeout` (total deadline + 5 s) where `timeout` exists (not stock macOS).
+`-k` and `-o` may be relative. The probe's header file (it holds the key) is removed on every exit path.
+
+**Options.** `-r` or `QWEN_READONLY=1`: read-only. Pi runs with `--tools read,grep,find,ls`, codex with `-s read-only`, and
+the no-progress deadline is off. `-k` is optional when `QWEN_KEY_CMD` is set.
+
+| Env | Default | Meaning |
+|---|---|---|
+| `QWEN_HARNESS` | `pi` | `pi` or `codex` (`codex exec -p $QWEN_CODEX_PROFILE`, private `CODEX_HOME` seeded from `~/.codex`) |
+| `QWEN_MODEL` | `qwen3.8-27b` | model id for the probe, `--model`, `models.json` and the `modelOverrides` key |
+| `QWEN_CODEX_PROFILE` | `$QWEN_MODEL` | codex profile (`~/.codex/<profile>.config.toml`) |
+| `QWEN_ROUTER_URL` | `https://router.chifor.me/v1` | the probe's URL and `models.json` `baseUrl` |
+| `QWEN_KEY_CMD` | unset | prints the key on stdout; Pi gets `!<cmd>`; wins over `-k` / `QWEN_ROUTER_KEY_FILE` |
+| `QWEN_TOTAL_DEADLINE_S` / `QWEN_NOPROGRESS_S` / `QWEN_POLL_S` | 2700 / 900 / 10 | deadlines and watcher interval; `QWEN_NOPROGRESS_S=0` = off |
+| `QWEN_PROBE_TIMEOUT_S` | 100 | above the router queue's 80 s |
+| `QWEN_OUTPUT_TOKEN_MAX` | 49152 | Pi `maxTokens`; the compaction reserve follows |
+| `QWEN_SKIP_PROBE` | 0 | skip the probe |
+| `QWEN_CONFINE` | `auto` | `bwrap` (read-only root; writable worktree, outdir, config dir, `$TMPDIR`; network shared), `none`, or `auto` (bwrap on Linux when it exists and starts, and not inside a sandboxed Codex parent). Pi only |
+| `QWEN_OUTCOME_TO` | `stdout` | where the outcome line is printed; `outcome.txt` is always written |
+| `QWEN_SLOTS` / `QWEN_SLOT_DIR` | 0 / `~/.local/state/qwen-agent/slots` | at most N concurrent runs (flock); a full house is `busy`, exit 10. Without `flock`: warned, unlimited |
 
 ## The numbers
 

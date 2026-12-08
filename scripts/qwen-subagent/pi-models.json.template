@@ -1,13 +1,13 @@
 {
   "providers": {
     "router": {
-      "baseUrl": "https://router.chifor.me/v1",
+      "baseUrl": "__BASE_URL__",
       "api": "openai-completions",
       "apiKey": "__ROUTER_KEY_CMD__",
       "compat": { "supportsDeveloperRole": false, "supportsReasoningEffort": false, "supportsStore": false,
                   "maxTokensField": "max_tokens" },
       "models": [
-        { "id": "qwen3.8-27b", "name": "Qwen3.8 27B (router)", "reasoning": false, "input": ["text"],
+        { "id": "__MODEL_ID__", "name": "__MODEL_ID__ (router)", "reasoning": false, "input": ["text"],
           "contextWindow": 262144, "maxTokens": 49152 }
       ]
     }

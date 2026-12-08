@@ -63,3 +63,15 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/tests/test-registry-zot-ansible-render.sh
+
+      # The qwen sub-agent recipe (scripts/qwen-subagent): a fake pi and a fake codex, a fake HTTP router, no network, no
+      # key. A merge there reaches the dev-workers at the next converge, so this runs on every push. Needs jq, curl and
+      # node (setup-node above); the flock (slots) and bwrap (confinement) tests report a skip where the runner lacks them.
+      - name: qwen-subagent recipe tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          for c in jq curl node; do
+            command -v "$c" >/dev/null 2>&1 || { echo "no $c on the runner — failing closed rather than skipping the tests"; exit 1; }
+          done
+          bash scripts/qwen-subagent/test-qwen-subagent.sh
