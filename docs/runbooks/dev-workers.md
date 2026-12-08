@@ -448,7 +448,9 @@ profile, its pointer and its place on the worker keys are gone, and `local-agent
 - **The profile turns Codex's apps off** (`[features] apps = false`). The ChatGPT login's apps connectors
   (`mcp__codex_apps__*`) add about 129 tools on codex 0.167, so a direct `codex -p qwen-27b` sent 146 tools and the
   router refused it at its 128-tool cap: `tools must be a bounded array` (found 2026-12-08). `local-agent` was never
-  affected, because its private `CODEX_HOME` holds no apps.
+  affected, because its private `CODEX_HOME` holds no apps. The profile is its own file
+  (`~/.codex/qwen-27b.config.toml`), so its `[features]` table applies only under `-p qwen-27b`. Plain `codex` keeps
+  its apps, as checked with `codex features list` while the profile was present.
 
 **`local-agent <model> -C <dir> "<task>"`** (`/usr/local/bin/local-agent`) is how either CLI starts an agent on a
 local model. It runs `codex exec` on the model's profile, with Codex as the harness for the model's tool calls, and

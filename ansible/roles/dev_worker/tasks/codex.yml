@@ -331,6 +331,8 @@
       # The ChatGPT login's apps connectors (`mcp__codex_apps__*`, ~129 tools on codex 0.167) would ride along on every
       # request: 146 tools in all, over the router's 128-tool cap, so `codex -p {{ item.1.name }}` was refused ("tools
       # must be a bounded array"). A local model has no use for them. local-agent's clean CODEX_HOME never had them.
+      # This file is its own profile layer, so the table applies only under `-p {{ item.1.name }}`: plain `codex` keeps
+      # its apps (verified 2026-12-08 with `codex features list`).
       [features]
       apps = false
     owner: "{{ item.0.name }}"
