@@ -1,0 +1,24 @@
+# Cilium-native allowance for the kube-apiserver, beside the rendered NetworkPolicy relay-be2f52b7-agent-egress.
+# That policy's ipBlock rules (10.96.0.1/32:443 and 192.168.0.41-43/32:6443) do NOT admit the API server under Cilium:
+# the Service is translated before policy, and the API server's endpoints carry the `kube-apiserver` identity, which
+# CIDR rules never match. Proven on the previous installation's activation (2026-12-07 09:18Z): hubble showed every
+# agent SYN to 192.168.0.41:6443 "Policy denied DROPPED", and the agent halted with cluster_uid_unreadable (it could
+# not read the kube-system Namespace UID it pins). Same pattern as dsh/api-egress-cilium.yaml and
+# ci-rerun-watchdog/api-egress-cilium.yaml. It admits exactly what the rendered policy intends (the API server on
+# 443/6443) and nothing else; it lives outside rendered/ so the render stays byte-for-byte generated (`--check`).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: relay-be2f52b7-agent-api-egress
+  namespace: relay-be2f52b7-control
+spec:
+  endpointSelector:
+    matchLabels:
+      app: relay-infrastructure-agent
+      relay.chifor.me/installation-id: be2f52b7-b336-4aeb-b7ff-3cce49ecea96
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+            - { port: "6443", protocol: TCP }

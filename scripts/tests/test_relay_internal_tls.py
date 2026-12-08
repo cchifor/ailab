@@ -27,12 +27,12 @@ CLUSTER = ROOT / "kubernetes/apps/clusters/ai"
 NS = "relay-internal-tls"
 SLOT = "relay-researcher-1"
 # ailab-k8s-1 (docs/runbooks/relay-kubernetes-environment.md I5): its control Namespace's egress proxy.
-K8S1_CONTROL = {"kubernetes.io/metadata.name": "relay-16f1c5c8-control",
-                "relay.chifor.me/installation-id": "16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2",
+K8S1_CONTROL = {"kubernetes.io/metadata.name": "relay-be2f52b7-control",
+                "relay.chifor.me/installation-id": "be2f52b7-b336-4aeb-b7ff-3cce49ecea96",
                 "relay.chifor.me/namespace-role": "control"}
 # ailab-k8s-1's rendered egress-proxy config: it dials the hub and Router at the pinned ClusterIPs below.
 K8S1_PROXY_CONFIG = (ROOT / "kubernetes/apps/relay-k8s-1/rendered"
-                     / "20-configmap-relay-16f1c5c8-control-relay-16f1c5c8-egress-proxy.json")
+                     / "20-configmap-relay-be2f52b7-control-relay-be2f52b7-egress-proxy.json")
 MANAGED = {"relay.infrastructure/managed": "true"}
 # name -> (public name, pinned ClusterIP, Caddyfile, upstream namespace, upstream Pod labels, port, Service)
 ENDPOINTS = {

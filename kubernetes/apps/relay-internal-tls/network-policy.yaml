@@ -35,12 +35,12 @@ spec:
     ports:
     - protocol: TCP
       port: 443
-  # ailab-k8s-1 (installation 16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2): only its egress proxy dials the hub and Router.
+  # ailab-k8s-1 (installation be2f52b7-b336-4aeb-b7ff-3cce49ecea96): only its egress proxy dials the hub and Router.
   - from:
     - namespaceSelector:
         matchLabels:
-          kubernetes.io/metadata.name: relay-16f1c5c8-control
-          relay.chifor.me/installation-id: 16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2
+          kubernetes.io/metadata.name: relay-be2f52b7-control
+          relay.chifor.me/installation-id: be2f52b7-b336-4aeb-b7ff-3cce49ecea96
           relay.chifor.me/namespace-role: control
       podSelector:
         matchLabels:
@@ -98,12 +98,12 @@ spec:
     ports:
     - protocol: TCP
       port: 443
-  # ailab-k8s-1 (installation 16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2): only its egress proxy dials the hub and Router.
+  # ailab-k8s-1 (installation be2f52b7-b336-4aeb-b7ff-3cce49ecea96): only its egress proxy dials the hub and Router.
   - from:
     - namespaceSelector:
         matchLabels:
-          kubernetes.io/metadata.name: relay-16f1c5c8-control
-          relay.chifor.me/installation-id: 16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2
+          kubernetes.io/metadata.name: relay-be2f52b7-control
+          relay.chifor.me/installation-id: be2f52b7-b336-4aeb-b7ff-3cce49ecea96
           relay.chifor.me/namespace-role: control
       podSelector:
         matchLabels:
