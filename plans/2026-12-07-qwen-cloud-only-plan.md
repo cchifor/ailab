@@ -606,4 +606,45 @@ evidence.
   - The runs found the wrapper broken under Windows Git Bash. opencode got a `/c/...` key path. This PR fixes it, and a
     live smoke returned `outcome=ok`.
 
+### 12-08 closing (owner: "provide the updated plan that completes everything within an hour", "go ahead with the rest")
+
+The items that waited on calendar time were closed on evidence available now. Each one's monitor is named.
+
+- **B2, the compaction point, verified offline:**
+  - A local stub server reported chosen `usage.prompt_tokens` to opencode 1.18.30 running the recipe's template. No GPU
+    was used.
+  - At 200,000 tokens opencode sent its summarization request before the next turn. At 190,000 it did not.
+  - That matches context 245,760 minus output 49,152, which is 196,608. B2 is complete.
+- **A4, closed on the journal since the retirement:** 1,967 requests from 12-07 19:21Z to 12-08 09:58Z.
+  - 0 requests reached the `.45`/`.46` accounts.
+  - The one `-ailab` request was the deliberate `MODEL_NOT_FOUND` proof at 07:26Z.
+  - qwen: 990 requests, of which 982 completed. 4 were cancelled: 3 by the nightly eval at 06:40Z and 1 a workstation
+    run stopped on purpose. 4 failed: the proof, and 3 `INVALID_REQUEST` from dev-worker-1's Codex at 08:29-08:37Z,
+    which is the 146-tool cap that #2206 fixed.
+  - The monitor is the existing router alerts. There is no separate 7-day soak.
+- **B4, closed:**
+  - #3472 merged: every eval lane goes through the router, and the summarizer fix is in.
+  - The deadlines stay at 300 s per call and 900 s per run. The eval key's qwen calls in the 12-08 nightly measured
+    n=128, p50 4.1 s, p90 29.2 s, p99 162 s, max 178 s: all under 300 s.
+  - The "3 clean nightlies" acceptance and the score re-baseline need ~2 h eval runs each (owner: no long tests). They
+    become a monitor: the nightly's soft score gate, plus the re-baseline TODO in `nightly_scores.json`.
+- **The RCA re-run:** the A4 counts above are the re-run. Every remaining qwen failure has a known cause.
+- **Opencode vs Pi, a short A/B in Docker Compose:** one run of each brief per harness, with an 8-minute cap.
+
+  | | opencode | Pi |
+  |---|---|---|
+  | polling2: wall | 324 s (~184 s without a first-run download gap) | 130 s |
+  | polling2: guards, strict | pass | pass |
+  | median prompt per request | 37.3k tokens | 25.1k tokens |
+  | tools; schema tokens | 9; ~5.0k | 4; ~0.9k |
+  | side requests | 1 (title) | 0 |
+  | runbook2 | 8-min cap, 0 files | 8-min cap, 0 files |
+
+  - Pi sends at most 32,000 output tokens per reply: `Math.min(model.maxTokens, 32000)` in `pi-ai`. B2 recorded one
+    reply of 32,157 tokens.
+  - The recipe stays on opencode. A switch to Pi would be its own change, decided on an analysis of that cap.
+- **Still open, owner decisions:**
+  - The QNAP model files.
+  - Releasing `.45`/`.46`. They stay reserved until 2027-01-07, as planned.
+
 <!-- codex-review-status: finalized -->
