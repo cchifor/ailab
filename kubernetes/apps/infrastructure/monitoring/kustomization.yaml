@@ -19,6 +19,8 @@ resources:
   - reviewbot-rules.yaml # reviewer VM + reviewbot service alerts (the 2026-09-04 silent-failure gap)
   - llm-router-rules.yaml # LLM router: failure ratio per route, subscription limits, scrape target (the 2026-10-14 silent-overload gap)
   - edge-proxy-rules.yaml # edge proxy (ADR 0040): readiness, scrape, 5xx per host, certificate reload and expiry
+  - hubble-metrics-servicemonitor.yaml # Cilium agents' Hubble drop metric (the chart renders the Service, not this: no CRDs at Cilium bootstrap)
+  - edge-direct-callers-rules.yaml # policy drops towards the edge proxy (the 2026-12-08 silent-caller gap) + the Hubble scrape. Fixtures in edge-direct-callers-rules.test.yaml (NOT a resource)
   - kube-prometheus-stack.yaml
   - loki-lan.yaml # LAN NodePort :30310 — journald ingestion from the reviewer VMs (see file header for the exposure trade-off)
   - prometheus-lan.yaml # LAN NodePort :30090 — nightly k6 remote-write + baseline queries from the CI runner VMs (exposure trade-off in file header)

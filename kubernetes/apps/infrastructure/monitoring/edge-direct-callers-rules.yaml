@@ -1,0 +1,62 @@
+# Edge cluster tier (ADR 0040 amendment, 2026-12-08). Pods resolve the cluster_access hosts (router.chifor.me,
+# relay.chifor.me) to the edge VIP, and Cilium hands the connection to an edge-proxy pod on TCP 8443. A pod
+# whose egress policy has no rule for that is DROPPED by policy, and its calls time out with no error at the
+# edge. On 2026-12-08 that took down the Strive Assistant (20:03-20:10Z), and cut the Relay infrastructure agent
+# off from its hub for ~4 h unnoticed (16:14-20:10Z), because it logs nothing when a poll fails.
+#
+# hubble_drop_total comes from the Cilium agents' Hubble metrics: `drop` with pod context
+# (kubernetes/infra/bootstrap/cilium-values.yaml), through the chart's headless Service kube-system/hubble-metrics,
+# scraped by monitoring/hubble-metrics (hubble-metrics-servicemonitor.yaml here, NOT the chart's): job="hubble-metrics".
+# The labels source and destination are "namespace/pod".
+# Fix: a grant in kubernetes/apps/apps/edge/proxy/cluster-egress.yaml. Find callers with `just edge-callers-audit`.
+# Fixtures in edge-direct-callers-rules.test.yaml (NOT a resource: promtool only, via scripts/rules-lint.sh).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: edge-direct-callers-rules
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack # the operator's ruleSelector: without this the file is inert
+spec:
+  groups:
+    - name: edge-direct-callers
+      rules:
+        # Any policy drop towards an edge-proxy pod. The per-pod series only appears with the first drop, and
+        # increase() ignores a series' first sample, so the second arm catches a series that is NEW in the last
+        # 10m (its first drops); the first arm catches drops on a series that already existed. Either way it
+        # fires within a scrape of the drop, and resolves 10m after the drops stop.
+        - alert: EdgeDirectCallerDropped
+          expr: |
+            sum by (source) (
+              increase(hubble_drop_total{reason="POLICY_DENIED", destination=~"edge/edge-proxy-.+"}[10m])
+            ) > 0
+            or
+            sum by (source) (
+              hubble_drop_total{reason="POLICY_DENIED", destination=~"edge/edge-proxy-.+"}
+                unless hubble_drop_total{reason="POLICY_DENIED", destination=~"edge/edge-proxy-.+"} offset 10m
+            ) > 0
+          labels: { severity: warning }
+          annotations:
+            summary: "{{ $labels.source }}: traffic to the edge proxy is dropped by network policy"
+            description: >-
+              {{ $labels.source }} is being refused by its own egress policy when it connects to the edge
+              proxy (TCP 8443). It resolves router or relay .chifor.me to the edge VIP, and its calls time out.
+              Add a grant for it in kubernetes/apps/apps/edge/proxy/cluster-egress.yaml; `just edge-callers-audit`
+              lists every caller and the policies that select it.
+            runbook_url: "https://git.chifor.me/cchifor/ailab/src/branch/main/docs/runbooks/edge-ingress.md#in-cluster-callers-of-the-cluster_access-hosts-router-relay"
+
+        # The guard above is silent both when nothing is dropped AND when the metric is gone, so watch the
+        # scrape itself: a target down for 15m, or no target at all (agents restarted without the metrics
+        # server, or the ServiceMonitor lost).
+        - alert: HubbleDropMetricsMissing
+          expr: |
+            (up{job="hubble-metrics"} == 0)
+              or on () (absent(up{job="hubble-metrics"}) * 0)
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "Hubble drop metrics are not being scraped{{ with $labels.instance }} from {{ . }}{{ end }}"
+            description: >-
+              EdgeDirectCallerDropped cannot fire without hubble_drop_total. Check the cilium agents expose
+              :9965 (cilium-config hubble-metrics) and the monitoring/hubble-metrics ServiceMonitor exists; values in
+              kubernetes/infra/bootstrap/cilium-values.yaml.

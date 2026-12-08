@@ -16,6 +16,10 @@
 # with =1.16 turns it back off.
 # upgradeCompatibility is deliberately NOT in this file: it is an upgrade-time setting, and a fresh
 # install from this file must get the current defaults. Run the pre-flight check first.
+# A values-only change (same chart version, no hop) passes the LIVE release's upgradeCompatibility instead
+# (`helm -n kube-system get values cilium` shows it: 1.18 since 2026-10-09), so nothing else re-renders, and
+# is applied only after a `helm template` diff of live values against this file shows just the intended objects:
+#   helm --kube-context admin@ai -n kube-system upgrade cilium cilium/cilium --version 1.19.8 -f kubernetes/infra/bootstrap/cilium-values.yaml --set upgradeCompatibility=1.18
 ipam:
   mode: kubernetes
 kubeProxyReplacement: true
@@ -46,6 +50,17 @@ cgroup:
 operator:
   replicas: 1
 hubble:
+  # Policy-drop metrics (2026-12-08): the behavioural guard for the edge cluster tier. A pod whose egress
+  # policy lacks a grant to edge-proxy:8443 is dropped silently (the Strive Assistant, and the Relay
+  # infrastructure agent cut off for ~4 h unnoticed). `drop` with pod context labels each series
+  # source="ns/pod", destination="ns/pod"; alerts in
+  # kubernetes/apps/infrastructure/monitoring/edge-direct-callers-rules.yaml. Only `drop`: no flow, DNS
+  # or HTTP metrics (cardinality and agent load). The chart renders the headless Service kube-system/hubble-metrics
+  # (:9965); the ServiceMonitor is NOT the chart's (it needs the Prometheus Operator CRDs, which do not exist yet
+  # when Cilium is bootstrapped): it is monitoring/hubble-metrics in kubernetes/apps/infrastructure/monitoring.
+  metrics:
+    enabled:
+      - "drop:sourceContext=pod;destinationContext=pod"
   relay:
     enabled: true
   ui:

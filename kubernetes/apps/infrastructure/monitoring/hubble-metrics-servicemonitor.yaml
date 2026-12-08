@@ -1,0 +1,27 @@
+# Scrapes the Cilium agents' Hubble metrics (:9965, `drop` with pod context; kubernetes/infra/bootstrap/cilium-values.yaml)
+# through the chart's headless Service kube-system/hubble-metrics. Kept here, not in the Cilium chart, because the chart's
+# ServiceMonitor needs the Prometheus Operator CRDs, which do not exist when Cilium is bootstrapped. job="hubble-metrics"
+# (the Service name) is what edge-direct-callers-rules.yaml alerts on, including when the target is missing.
+apiVersion: monitoring.coreos.com/v1
+kind: ServiceMonitor
+metadata:
+  name: hubble-metrics
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack # matched by Prometheus's serviceMonitorSelector
+spec:
+  namespaceSelector:
+    matchNames: [kube-system]
+  selector:
+    matchLabels:
+      k8s-app: hubble
+  endpoints:
+    - port: hubble-metrics
+      interval: 30s
+      path: /metrics
+      scheme: http
+      honorLabels: true
+      relabelings:
+        - action: replace
+          sourceLabels: [__meta_kubernetes_pod_node_name]
+          targetLabel: node
