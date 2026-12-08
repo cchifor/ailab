@@ -1,8 +1,14 @@
 # In-cluster callers of the cluster_access hosts (router, relay) reach the edge proxy directly at the VIP
-# instead of through Cloudflare (ADR 0040 amendment, 2026-12-08; docs/standards/edge-ingress.md ยง5.3).
+# instead of through Cloudflare (ADR 0040 amendment, 2026-12-08; docs/standards/edge-ingress.md ง5.3).
 # Their Talos static host entries (kubernetes/infra, kubernetes/infra/agent-nodes) resolve those names to the VIP;
-# Cilium translates the VIP in-cluster, so the traffic is egress to the edge-proxy pods on 8443. Each grant is
-# additive to the namespace's own policies and selects only the workload that calls the router or relay.
+# Cilium translates the VIP in-cluster, so the traffic is egress to the edge-proxy pods on 8443.
+#
+# Additive, not isolating (checked on the live cluster 2026-12-08): every selected workload is already selected by
+# its namespace's own Egress-type policy, which grants DNS and its other upstreams: strive-ailab/deepagent (Helm),
+# relay/relay, specpulse/specpulse, dsh/dsh-allow. The existing 443 rules except 10/8 and 192.168/16, so today
+# these pods cannot reach the in-cluster edge proxy; this adds only that. Each grant also allows kube-dns, so it
+# is safe even standalone. Cross-namespace placement: the edge-proxy Flux Kustomization sets no targetNamespace and
+# no serviceAccountName, so it applies these into their own namespaces.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -25,6 +31,18 @@ spec:
       ports:
         - port: 8443
           protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -46,6 +64,18 @@ spec:
               app.kubernetes.io/name: edge-proxy
       ports:
         - port: 8443
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
           protocol: TCP
 ---
 apiVersion: networking.k8s.io/v1
@@ -70,6 +100,18 @@ spec:
       ports:
         - port: 8443
           protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
+          protocol: TCP
 ---
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
@@ -91,4 +133,16 @@ spec:
               app.kubernetes.io/name: edge-proxy
       ports:
         - port: 8443
+          protocol: TCP
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+          podSelector:
+            matchLabels:
+              k8s-app: kube-dns
+      ports:
+        - port: 53
+          protocol: UDP
+        - port: 53
           protocol: TCP
