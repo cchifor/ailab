@@ -253,6 +253,10 @@ comment on ailab#2191.
    `"frozen_main"` to the head of platform `main` at that moment
    (`bash scripts/gitea-api.sh GET /repos/cchifor/platform/branches/main`, its `commit.id`). T15 merges only
    after the activation is on ailab `main`. Then dry-run an open pin PR to see the verdict.
+   `fleet_pin_pr` and `allow` stay empty at activation: a pin whose images are built from `frozen_main` or an
+   ancestor passes on that alone (fleet pin 31, platform#3468, built from `6aa450cb`, an ancestor of the
+   2026-12-08 frozen point `595c281e`, with all 14 revision labels matching). `fleet_pin_pr` is set only for T29
+   (step 3), and `allow` only for a reviewed exception (step 2).
 2. **Allow an exception**, such as a W7-compatible fix built after the frozen point: add
    `{"sha": "<40-hex platform commit>", "reason": "...", "approved": "<date> <who>"}` to `allow`. The PR's review
    is the approval.
@@ -269,10 +273,12 @@ are not Gitea protected files, so a pin PR whose owner-ack is green can merge on
 this script. `owner_ack.py` also protects only `providers/*.yaml`, `components/workers/*.yaml` and
 `components/keycloak-realm-seed/*.yaml`, one level deep. Pins under `deploy/components/workers/task-artifact-keyring/`
 or `deploy/components/e2e/` need no acknowledgement at all. The operator's decision on ailab#2191 (2026-12-07)
-closes these on the platform side, and the state stays `armed` until those measures are in place:
-- `OWNER_ACK_USERS` is `chifor` alone during the hold;
-- the owner-ack check and its workflow become protected files;
-- owner-ack matches the pin directories recursively.
+closes these on the platform side; all three were in place before the 2026-12-08 activation:
+- `OWNER_ACK_USERS` is `chifor` alone during the hold (set 2026-12-08 08:38:44Z; the value to restore at the
+  release is `chifor,dev-worker-bot,dev-worker-1-bot,dev-worker-2-bot,dev-worker-3-bot,dev-worker-4-bot`);
+- the owner-ack check and its workflow are protected files (`owner_ack.py`, `test_owner_ack.py`, `ci.yml`);
+- owner-ack matches the pin directories recursively (platform#3452).
+A `rollout-freeze` issue (platform#3469) is open for the whole hold, so the workers post no `approve-pin`.
 
 ### Incident 2026-10-07: platform #2149 merged by a "read-only" check
 
