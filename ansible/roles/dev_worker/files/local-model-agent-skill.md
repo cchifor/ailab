@@ -26,9 +26,10 @@ local-agent qwen-27b [-r] -C "$PWD" "<the brief>" > "$out.answer" 2> "$out.err";
 
 - `-C <dir>`: the agent's working directory. Without `-r` it writes only there and in temp. The router key is
   readable by the agent, as before. No secrets in the brief.
-- `-r`: read-only, for review or analysis; the agent cannot write.
-- At most 2 agents at once. This is enforced: a third exits 10 (busy).
-- Deadlines: 45 minutes in total, 15 minutes without progress.
+- `-r`: read-only, for review or analysis; the agent cannot write. Inside a Codex session it exits 14 while the harness
+  is `codex` (a nested Codex sandbox cannot enforce it): run without `-r` there.
+- At most 2 agents at once. This is enforced: a third waits up to 10 minutes for a slot, then exits 15 (busy).
+- Deadlines: 60 minutes in total, 15 minutes without progress (no file written and no agent output).
 - `$out.err` names the transcript and session (kept 3 days).
 
 ## The brief
@@ -44,10 +45,11 @@ Verify the result yourself (`git diff`, run the tests) before building on it. Pe
 | exit | meaning | do |
 |---|---|---|
 | 0 | ok | read `$out.answer`, verify |
-| 10 | router unavailable, or both slots busy | hand the task to a Haiku or Sonnet sub-agent and tell the user |
+| 10 | router unavailable (machines off, overloaded, unreachable) | hand the task to a Haiku or Sonnet sub-agent and tell the user |
 | 11 | no progress for 15 minutes | same |
-| 12 | 45-minute deadline | same |
+| 12 | 60-minute deadline | same |
 | 13 | the agent itself failed (or hit its output limit) | same |
-| 14 | misconfigured: key or route refused | stop and report it; do not work around it |
+| 14 | misconfigured: key or route refused, or confinement unavailable | stop and report it; do not work around it |
+| 15 | busy: both slots stayed taken for 10 minutes | retry later, or hand the task to a Haiku or Sonnet sub-agent and say so |
 
 Never switch to another model silently: say that the local model did not do it.

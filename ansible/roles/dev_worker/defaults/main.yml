@@ -216,6 +216,13 @@ dev_worker_qwen_agent_slots: 2 # agents at once per user; a third gets exit 10 (
 # Pi's confinement (the recipe's QWEN_CONFINE): `required` = bwrap, except inside a sandboxed Codex parent, where that
 # sandbox applies; a bwrap that cannot start is exit 14, never a silent unconfined run.
 dev_worker_qwen_agent_confine: required
+# Deadlines from the router journal, 14 d of dev-worker qwen sessions (2026-12-08): p50 4.3, p90 25, longest real 32 min
+# (a 53 min outlier was a forced-compaction test). 60 min total leaves margin; no-progress counts worktree writes, Pi's
+# session growth and Codex's transcript output, so a thinking or reading agent is not cut.
+dev_worker_qwen_agent_total_deadline_s: 3600
+dev_worker_qwen_agent_noprogress_s: 900
+# A third concurrent agent waits up to this long for one of the slots, then exits 15 (busy), not 10.
+dev_worker_qwen_agent_slot_wait_s: 600
 dev_worker_qwen_pi_root: /opt/qwen-pi
 dev_worker_qwen_pi_version: "1.8.0" # @earendil-works/pi-coding-agent
 # Node 22 LTS linux-x64 (Pi needs >= 22.19). sha256 from https://nodejs.org/dist/v22.23.5/SHASUMS256.txt

@@ -394,9 +394,10 @@
         means. No secrets in it.
       - `-r` for review or analysis: read-only, it cannot write. Without `-r` it writes only in <dir> and temp.
         The router key is readable by the agent, as before.
-      - At most 2 at once (enforced: a third exits 10, busy). Deadlines: 45 minutes in total, 15 without progress.
+      - At most 2 at once (enforced: a third waits up to 10 minutes, then exits 15, busy). Deadlines: 60 minutes in total,
+        15 without progress. `-r` exits 14 inside a Codex session while the harness is codex: run without `-r` there.
       - Verify the result yourself (`git diff`, run the tests) before building on it.
-      - Exit 10 (unavailable or busy), 11 (no progress), 12 (deadline), 13 (agent failed): do the task yourself
+      - Exit 10 (unavailable), 11 (no progress), 12 (deadline), 13 (agent failed), 15 (busy): do the task yourself
         and tell the user the local model did not do it. Never switch silently. Exit 14 (misconfigured key or
         route): stop and report it; do not work around it.
   when: dev_worker_codex_local_models_on | bool
@@ -419,7 +420,7 @@
       This worker's router key reaches `qwen-27b` (Qwen3.8-27B). Your own sub-agents (the Task tool) run on Claude
       models only. When the user asks for an agent on the local model, use the `local-model-agent` skill: it runs
       `local-agent qwen-27b [-r] -C <dir> "<brief>"`. Text only (no images); give it mechanical, fully specified
-      work, verify the result yourself, and on exit 10, 11, 12 or 13 hand the task to a Haiku or Sonnet sub-agent
+      work, verify the result yourself, and on exit 10, 11, 12, 13 or 15 hand the task to a Haiku or Sonnet sub-agent
       and tell the user. On exit 14 stop and report; never switch silently.
   when: dev_worker_codex_local_models_on | bool
   loop: "{{ dev_worker_users }}"
