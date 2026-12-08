@@ -214,3 +214,40 @@ nothing.
 - From phase 6, the harness is Pi, unless the gate says otherwise.
 - The canary checks pass.
 - No qwen sub-agent run can exceed the total deadline, and a stalled one ends at the no-progress deadline.
+
+## Review round 2 (PR #2227), resolved with evidence
+
+Approved by the owner ("approved, implement the plan"). These resolutions are built into the implementation PRs
+(recipe #2229 and the dev_worker role PR):
+- **Deadline defaults, derived from data.**
+  - 14 days of dev-worker qwen sessions (router journal, requests less than 10 minutes apart): n=32, p50 4.3 min,
+    p90 25 min, longest real session 32 min. A 53-minute outlier was this session's forced-compaction test.
+  - Dev-worker defaults: **60 minutes total, 15 minutes no-progress**. The workstation keeps 45/15.
+- **Progress signal per harness.** For Pi: worktree writes or session growth. For Codex: worktree writes or growth of
+  its transcript, the event output. A thinking or reading agent is therefore not cut.
+- **Exit 13 for a truncated reply.** Verified with the real Pi 1.8.0 against a stub. A reply cut at the output limit
+  makes `pi -p` exit 1 ("Response was truncated: the model reached its output token limit", stopReason `length`); a
+  normal reply exits 0. The recipe maps non-zero to 13, so no extra truncation detection is needed.
+- **Busy has its own code.**
+  - A third concurrent agent waits up to 10 minutes for a slot (`flock -w`), then exits **15** (busy): retry later or
+    hand off.
+  - Exit 10 stays "router unavailable" only.
+- **Parent-sandbox detection fails closed.**
+  - "Sandboxed parent" requires CODEX_TOOL_CALL_ID, an existing `~/.codex`, AND a failed real write probe into
+    `$HOME`.
+  - `required` tries bwrap first. It falls back to the parent's sandbox only under that strict rule; otherwise it exits
+    14.
+  - Codex read-only inside a sandboxed parent exits 14: a nested sandbox cannot enforce it. Pi read-only, a tool
+    allowlist, works everywhere.
+- **Git worktrees under bwrap.** The repo's git dir and common dir are bound writable when they lie outside `-C`, so
+  commit, stash and branch work.
+- **Probe classification:**
+  - a timeout → 10;
+  - 400, 401, 403 or 404 → 14;
+  - 429 → one retry, with Retry-After capped at 30 s, then 10.
+- **Exit-code callers checked.** Every checkout on the workstation and dev-worker-1 was searched for `local-agent`
+  callers. The only callers are the role's own instruction text and runbooks, updated in the same change; no Relay or
+  herdr code calls it.
+- **`--ignore-scripts`.** Across Pi 1.8.0's whole dependency tree, only `protobufjs` declares an install script, and
+  Pi runs fine without it.
+
