@@ -185,6 +185,10 @@ class Terminators(unittest.TestCase):
     def test_ailab_k8s_1_proxy_pins_the_terminators_cluster_ips(self):
         # The proxy dials relay.chifor.me and router.chifor.me only at its pinned addresses; they must be these
         # terminators' ClusterIPs, or its ingress rule here admits a proxy that never reaches them.
+        if not K8S1_PROXY_CONFIG.parent.is_dir():
+            # Only between the removal of the uninstalled installation's render and the next install PR, which
+            # adds the fresh render and makes this check unconditional again.
+            self.skipTest("relay-k8s-1 has no rendered tree between installations")
         config = json.loads(json.loads(K8S1_PROXY_CONFIG.read_text())["data"]["config.json"])
         pinned = {e["host"]: e["pinnedAddresses"] for e in config["exceptions"]}
         self.assertEqual(pinned, {public: [ip] for public, ip, *_ in ENDPOINTS.values()})
