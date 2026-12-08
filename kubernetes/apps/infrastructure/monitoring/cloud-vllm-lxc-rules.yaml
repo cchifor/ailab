@@ -1,0 +1,111 @@
+# Alerts for the vLLM engines that run as llama-swap children on cloud3 (LXC 5101) and cloud1
+# (LXC 5102): job="cloud-vllm-lxc", scraped from each LXC's textfile-only node_exporter (scrape target
+# in cloud-vllm-lxc.yaml). cloud2's engine (job="cloud-vllm") has its rules in the cloudlab repo, EXCEPT
+# the frozen-positions twin (VLLMSpecDecodeFrozenPositionsCloud2), which is kept here beside its sibling.
+# Fixtures in cloud-vllm-lxc-rules.test.yaml (NOT a resource - promtool only, via scripts/rules-lint.sh).
+#
+# QUIET WHEN THE ENGINE IS OFF, with no absent() anywhere: the collector deletes vllm.prom when the
+# model is not loaded and the hosts power off nightly, so every vllm:* series (and the textfile mtime)
+# simply stops existing. Each expression below is a comparison over series that vanish with the engine,
+# so a missing series is "nothing to report", never a firing alert. (Whether the target itself is up is
+# TargetDown's job, muted at night by target-down-rules.yaml because the job name matches cloud-.+.)
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: cloud-vllm-lxc-rules
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack # the operator's ruleSelector - without this the file is inert
+spec:
+  groups:
+    - name: cloud-vllm-lxc
+      rules:
+        # Copy of cloudlab's VLLMSpecDecodeAcceptanceCollapse (cloud-vllm-rules.yaml) for this job, same
+        # thresholds and guards: accepted/draft tokens under 2% for 10m while the engine drafts more than
+        # 1 token/s (an idle or nearly idle engine cannot fire). Background there: the 2026-09-10
+        # silent-garbage incident (HTTP 200 and token id 0 to every request, 72 accepted of 495,240 drafted).
+        - alert: VLLMSpecDecodeAcceptanceCollapse
+          expr: |
+            (
+                sum by (job, instance, nodename, model_name) (rate(vllm:spec_decode_num_accepted_tokens_total{job="cloud-vllm-lxc"}[10m]))
+              /
+                sum by (job, instance, nodename, model_name) (rate(vllm:spec_decode_num_draft_tokens_total{job="cloud-vllm-lxc"}[10m]))
+            ) < 0.02
+            and on (job, instance, nodename, model_name) (
+              sum by (job, instance, nodename, model_name) (rate(vllm:spec_decode_num_draft_tokens_total{job="cloud-vllm-lxc"}[10m])) > 1
+            )
+          for: 10m
+          labels: { severity: critical }
+          annotations:
+            summary: "vLLM {{ $labels.instance }} on {{ $labels.nodename }}: speculative-decode acceptance has collapsed"
+            description: "Accepted tokens on {{ $labels.instance }} ({{ $labels.model_name }}, a llama-swap child) have been under 2% of drafted tokens for 10m. This is the signature of the 2026-09-10 silent-garbage fault (HTTP 200 and token id 0 to every request). It proves the drafter and the target no longer agree, not that the output is garbage: confirm with a content check, and capture the evidence BEFORE restarting (journalctl -u llama-swap in the LXC, nvidia-smi -q and dmesg for Xid/nvrm on the host)."
+
+        # The silent runaway seen 2026-12-07 06:55Z on cloud1: the MTP per-position acceptance counters
+        # froze at 1,0,0,0 (position 0 always accepted, no later position ever) while the engine kept
+        # drafting and generating ~93 tok/s and streamed nothing. The ratio alert above does not see it:
+        # position 0 keeps accepting, so the overall acceptance stays far above 2%. This reads the
+        # per-position counters directly: positions != "0" have gained nothing over 10m while drafts
+        # kept climbing.
+        # THE GUARD: more than 300 draft tokens in 10m (~75 rounds at k=4, 0.5 token/s). An idle engine
+        # has 0, and a short real request cannot make 75 rounds without one later-position acceptance
+        # (healthy acceptance is ~18% overall). `for: 5m` adds a full further 5m of the same
+        # condition. If the engine has no later positions (k=1) there is no position!="0" series and the
+        # left side is empty, so it cannot fire. Counter resets (a restart) are handled by increase().
+        # LIVENESS GATE (review of #2199): increase(...[10m]) keeps reading the OLD samples for up to 10m
+        # after a series disappears, so without the last `and` an engine that stops (model unloaded, file
+        # deleted, host off) while the condition is pending could still cross `for` and fire. The
+        # instant selector vllm:num_requests_running goes stale as soon as the series leaves the scrape,
+        # so absence silences the alert immediately. It is a gate only: its value is never compared.
+        - alert: VLLMSpecDecodeFrozenPositions
+          expr: |
+            sum by (job, instance, nodename) (increase(vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm-lxc",position!="0"}[10m])) == 0
+            and on (job, instance, nodename)
+            sum by (job, instance, nodename) (increase(vllm:spec_decode_num_draft_tokens_total{job="cloud-vllm-lxc"}[10m])) > 300
+            and on (job, instance, nodename)
+            max by (job, instance, nodename) (vllm:num_requests_running{job="cloud-vllm-lxc"})
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "vLLM {{ $labels.instance }} on {{ $labels.nodename }}: speculative-decode accepts nothing past position 0"
+            description: "For 10m the engine on {{ $labels.instance }} drafted tokens but accepted none at positions 1 and later (position 0 only). This is the silent-runaway signature seen 2026-12-07 06:55Z on cloud1: MTP per-position acceptance frozen at 1,0,0,0 while the engine generated ~93 tok/s and streamed nothing (plan plans/2026-12-07-qwen-cloud-only-plan.md V4/B6). Check for a request that never ends (llama-swap /running, the LLM router's in-flight list) and restart the llama-swap model if it is not progressing. llama-swap's --sse-keep-alive-interval must stay off or the router's idle timer cannot see it."
+
+        # The same signature on cloud2's directly scraped engine (job cloud-vllm), as a SEPARATE rule so
+        # that the two jobs can be tuned or removed independently. It is the same engine and the same
+        # counters, and the expression is absent-safe and idle-safe in the same way, so adding it is a
+        # no-op unless cloud2's engine really stops accepting later positions. Quiet at night: the
+        # series vanish with the scrape.
+        - alert: VLLMSpecDecodeFrozenPositionsCloud2
+          expr: |
+            sum by (job, instance, nodename) (increase(vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm",position!="0"}[10m])) == 0
+            and on (job, instance, nodename)
+            sum by (job, instance, nodename) (increase(vllm:spec_decode_num_draft_tokens_total{job="cloud-vllm"}[10m])) > 300
+            and on (job, instance, nodename)
+            max by (job, instance, nodename) (vllm:num_requests_running{job="cloud-vllm"})
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "vLLM {{ $labels.instance }} on {{ $labels.nodename }}: speculative-decode accepts nothing past position 0"
+            description: "For 10m the engine on {{ $labels.instance }} drafted tokens but accepted none at positions 1 and later (position 0 only): the silent-runaway signature seen 2026-12-07 06:55Z on cloud1 (MTP per-position acceptance frozen at 1,0,0,0 while generating and streaming nothing; plan plans/2026-12-07-qwen-cloud-only-plan.md V4/B6). Look for a request that never ends before restarting the engine."
+
+        # The collector (cloudlab host/llama-swap-vllm-textfile.py) writes a heartbeat file
+        # vllm_collector.prom on EVERY run, whether or not a model is loaded: the gauges
+        # vllm_textfile_collector_last_run_timestamp_seconds and vllm_textfile_collector_model_ready
+        # (1 when vllm.prom was written this run). A heartbeat older than 300s means the collector's
+        # timer or service stopped, so the vllm:* series are frozen or missing and every vLLM alert for
+        # this host is blind. 300s, not 120s: the LXC's clock can be off by a minute or two right after
+        # the nightly power-on (RTC wake, before NTP settles), and the collector runs every 15s so 300s
+        # is still 20 missed runs. model_ready is deliberately NOT alerted on: an unloaded model is normal.
+        # ABSENT-SAFE: with the LXC off (nights) the series do not exist, so nothing fires; the target
+        # itself is covered by TargetDown, muted at night by the cloud-.+ pattern.
+        # This REPLACES the earlier VLLMTextfileStale (node_textfile_mtime_seconds of vllm.prom): vllm.prom
+        # is deleted whenever the model is not loaded, so that rule saw nothing exactly when the collector
+        # could be dead with no model loaded; the heartbeat is strictly broader. Until the cloudlab change
+        # that writes the heartbeat is applied the series is absent and this rule is silent, never false.
+        - alert: VLLMTextfileCollectorStale
+          expr: |
+            time() - vllm_textfile_collector_last_run_timestamp_seconds{job="cloud-vllm-lxc"} > 300
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "vLLM textfile collector on {{ $labels.nodename }} ({{ $labels.instance }}) has not run for over 5 minutes"
+            description: "The vLLM textfile collector in the LXC at {{ $labels.instance }} has not written its heartbeat for more than 5 minutes, so the vllm:* series are frozen or missing and the vLLM alerts for this host are blind. In the LXC: systemctl status llama-swap-vllm-textfile.timer llama-swap-vllm-textfile.service and journalctl -u llama-swap-vllm-textfile (cloudlab runbook cloud-gpu-cluster.md section 19)."
