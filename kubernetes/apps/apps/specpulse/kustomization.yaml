@@ -67,14 +67,20 @@ images:
   # Together they add no migration (3bc94c95's migrations still end at 0016), no setting, dependency, chart or manifest
   # change (deploy/ is unchanged from 87dc5ea2). Validation is not set up live, so no results set exists
   # (test_result_sets was empty at the pin).
-  # Previous pin: re-pin sha256:af0bbfcd4de11ea45a49a3212b2486d91786cf86b60a1ec1c27838eee6f0f4d3 (publish run 177330,
+  # #95 shows the Validation menu link to every signed-in user (base.html, render.py, auth.py, app.css; web only). It
+  # adds no migration (a74d29aa's migrations still end at 0016), no setting, dependency, chart or manifest change
+  # (deploy/ is unchanged from 3bc94c95).
+  # Previous pin: re-pin sha256:66e8404d56d79fe225044c0b29c6d0c0e1d537af762892b4480605460572e41b (publish run 177657,
+  # main 3bc94c95, #90/#94/#93; tag sha-3bc94c95b9227db2b54fe02cc48daa117d564916). It has the same schema (0016) and
+  # is the build that introduced the optional spec_sha, so the rollback is a plain re-pin. Before it: re-pin
+  # sha256:af0bbfcd4de11ea45a49a3212b2486d91786cf86b60a1ec1c27838eee6f0f4d3 (publish run 177330,
   # main 87dc5ea2, #92; tag sha-87dc5ea2210d8c2f3072e50ee9a6ae5349f17895). It has the same schema (0016), and a NULL
   # spec_sha that cfbc015 stores cannot break the rollback: verified in code that 87dc5ea2 never reads spec_sha back.
   # Its only reads of test_result_sets are validation/ingest.py:88 (id), web/app.py:459 (skill_version) and
   # web/validation.py:341 (head_sha, ci_run, skill_version), and validation/manifest.py:32-33 already types
   # spec_repository and spec_sha as str | None. The older targets below read the same columns only (cece3fa8: the
   # same lines; 8eed0b47: ingest.py:84, web/app.py:417, web/validation.py:182). test_result_sets is empty live today
-  # (2026-12-08). So the rollback is a plain re-pin. Before it: re-pin
+  # (2026-12-08). So a rollback to it is a plain re-pin. Before it: re-pin
   # sha256:f2fe722db1f42834c046bbfebf5eef3b9c9830c7831afb0aefcd06ba9378289e (publish run 177181,
   # main cece3fa8, #88/#89/#91; tag sha-cece3fa8e511bbf681670aaf4fd25b246671998c), also schema 0016. Then: re-pin
   # sha256:ca1c076b68eb4a2bd7173cee19c31c493ce2dfa9c6727e889e754d28d3f785e1 (publish run 174909, main 8eed0b47,
@@ -119,7 +125,7 @@ images:
   # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:66e8404d56d79fe225044c0b29c6d0c0e1d537af762892b4480605460572e41b # publish run 177657, main 3bc94c95 (#90 Validation page: not-done banner, "not available" figures, "Not validated" filter, optional spec repository/commit; #94 Validation tables on phones and tablets; #93 test-only; on top of #92; tag sha-3bc94c95b9227db2b54fe02cc48daa117d564916)
+    digest: sha256:719253b89165134ab1b34d2fea780a32228a22d9c0d9b172896a5b21b73d5cbf # publish run 178093, main a74d29aa (#95 Validation menu link shown to every signed-in user; on top of #90/#94/#93; tag sha-a74d29aa65e93c43157861468d1eade1361ef584)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
