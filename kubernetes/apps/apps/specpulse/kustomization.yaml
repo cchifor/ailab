@@ -66,8 +66,13 @@ images:
   # dependency, chart or manifest change (deploy/ is unchanged from 87dc5ea2). Validation is not set up live, so no
   # results set exists (test_result_sets was empty at the pin).
   # Previous pin: re-pin sha256:af0bbfcd4de11ea45a49a3212b2486d91786cf86b60a1ec1c27838eee6f0f4d3 (publish run 177330,
-  # main 87dc5ea2, #92; tag sha-87dc5ea2210d8c2f3072e50ee9a6ae5349f17895). It has the same schema (0016), so the
-  # rollback is a plain re-pin with nothing to check. Before it: re-pin
+  # main 87dc5ea2, #92; tag sha-87dc5ea2210d8c2f3072e50ee9a6ae5349f17895). It has the same schema (0016), and a NULL
+  # spec_sha that cfbc015 stores cannot break the rollback: verified in code that 87dc5ea2 never reads spec_sha back.
+  # Its only reads of test_result_sets are validation/ingest.py:88 (id), web/app.py:459 (skill_version) and
+  # web/validation.py:341 (head_sha, ci_run, skill_version), and validation/manifest.py:32-33 already types
+  # spec_repository and spec_sha as str | None. The older targets below read the same columns only (cece3fa8: the
+  # same lines; 8eed0b47: ingest.py:84, web/app.py:417, web/validation.py:182). test_result_sets is empty live today
+  # (2026-12-08). So the rollback is a plain re-pin. Before it: re-pin
   # sha256:f2fe722db1f42834c046bbfebf5eef3b9c9830c7831afb0aefcd06ba9378289e (publish run 177181,
   # main cece3fa8, #88/#89/#91; tag sha-cece3fa8e511bbf681670aaf4fd25b246671998c), also schema 0016. Then: re-pin
   # sha256:ca1c076b68eb4a2bd7173cee19c31c493ce2dfa9c6727e889e754d28d3f785e1 (publish run 174909, main 8eed0b47,
