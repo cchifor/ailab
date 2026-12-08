@@ -99,10 +99,12 @@ nothing.
      - 13: harness failure. Pi `-p` exits non-zero on an error or a final answer cut at the output limit. A stub test
        verifies the length case in phase 1;
      - 14: misconfigured, including a missing or empty key;
+     - 15: busy. No free slot within the slot wait (default 2 min on the dev-workers; the total deadline starts
+       once a slot is taken).
      - 130: interrupted;
      - 2: usage.
-   - The instructions give an action for every code. 10/11/12/13: hand to a Claude model and report. 14: stop and
-     report; never switch silently.
+   - The instructions give an action for every code. 10/11/12/13/15: hand to a Claude model and report (15 may
+     also retry later). 14: stop and report; never switch silently.
 6. **Key source.** The key command is `/usr/local/bin/codex-router-key`, a fresh read from OpenBao, which falls back to
    the cached `codex.key`. So a rotated key is picked up without waiting for a Codex run. The recipe's self-check
    runs that command.
@@ -126,8 +128,12 @@ nothing.
      review and analysis briefs. The agent cannot write at all.
    - Note: Pi's `--no-approve` only ignores project-local files. It is not an approval gate and gives no confinement,
      hence item 4.
-10. **Concurrency.** A per-worker slot limit in the shim: `flock` over 2 slots. With no free slot the shim exits 10
-    ("busy"), which is a hand-off, not a hang.
+10. **Concurrency.** A per-worker slot limit in the shim: `flock` over 2 slots.
+    - A third run waits up to `QWEN_SLOT_WAIT_S` (dev-worker default **120 s**) and prints
+      `qwen-agent: waiting up to N s for a free slot` to stderr and to the transcript, so the caller is not silent.
+    - If no slot frees, it exits **15** (busy): retry later, or hand off. It is not 10, which stays "router
+      unavailable".
+    - The total deadline starts once the slot is taken. Worst case: 2 min wait + 100 s probe + 60 min.
 11. **Runtime install, mirroring `relay_holder`.**
     - Layout: `/opt/qwen-pi/releases/<pi-version>-node<ver>/` with a checksum-verified Node 22 tarball and
       `npm --prefix ... --ignore-scripts @earendil-works/pi-coding-agent@1.8.0`. Pi's package has no install script.
@@ -166,7 +172,7 @@ nothing.
   rule.
 - **Deadlines:** a forced total deadline (12) and a forced no-progress (11), with the tree gone afterwards (no `pi` or
   `node` left).
-- **Two concurrent runs, plus a third that gets 10 "busy".**
+- **Two concurrent runs, plus a third that waits, prints the waiting line, and gets 15 "busy".**
 - **Configuration:**
   - a wrong key gives 14;
   - the compaction reserve is 77824 under the `qwen-27b` id;
@@ -194,7 +200,8 @@ nothing.
 - **Pi version churn.** Exact pin and a versioned release dir. Upgrades re-run the wire check and the canary.
 - **Exit-code change for callers.** Codes go from Codex's rc to 0/10-14. The only in-repo callers are instruction text,
   updated in the same apply. External Relay and herdr callers are unverified: listed for the owner.
-- **Busy pool.** A queue-aware probe and the slot limit; a busy run hands off rather than hangs.
+- **Busy pool.** A queue-aware probe; the slot limit waits at most 2 minutes with a visible notice, then exits 15. A
+  busy run hands off or retries rather than hangs.
 - **The `include` rejections** (dev-worker-4, open). The Pi harness uses chat completions, so it avoids them. The cause
   stays a separate follow-up.
 
@@ -229,8 +236,8 @@ Approved by the owner ("approved, implement the plan"). These resolutions are bu
   makes `pi -p` exit 1 ("Response was truncated: the model reached its output token limit", stopReason `length`); a
   normal reply exits 0. The recipe maps non-zero to 13, so no extra truncation detection is needed.
 - **Busy has its own code.**
-  - A third concurrent agent waits up to 10 minutes for a slot (`flock -w`), then exits **15** (busy): retry later or
-    hand off.
+  - A third concurrent agent waits up to 2 minutes for a slot (`flock -w`), with a stderr notice, then exits **15**
+    (busy): retry later or hand off. The total deadline starts once a slot is taken.
   - Exit 10 stays "router unavailable" only.
 - **Parent-sandbox detection fails closed.**
   - "Sandboxed parent" requires CODEX_TOOL_CALL_ID, an existing `~/.codex`, AND a failed real write probe into
