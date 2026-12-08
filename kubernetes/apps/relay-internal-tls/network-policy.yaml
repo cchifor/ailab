@@ -35,13 +35,21 @@ spec:
     ports:
     - protocol: TCP
       port: 443
-  # ailab-k8s-1 (installation 16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2): only its egress proxy dials the hub and Router.
+  # Every Relay Kubernetes environment on this cluster (ailab-k8s-1): only the egress proxy of a Relay control
+  # Namespace dials the hub and Router. relay-connector labels each control Namespace it creates with
+  # namespace-role=control and its installation id, so a new installation needs no edit here (generic since
+  # 2026-12-08; it named one installation id before). Trust assumption: Namespaces are cluster-scoped, so only
+  # cluster admins, Flux (reviewed Git) and relay-connector run by a cluster admin can create or label one; the
+  # infrastructure agent's ClusterRole can only get Namespaces and platform tenants cannot write them. The reach
+  # granted is these two terminators, which front the hub and Router that are public at relay.chifor.me and
+  # router.chifor.me anyway.
   - from:
     - namespaceSelector:
         matchLabels:
-          kubernetes.io/metadata.name: relay-16f1c5c8-control
-          relay.chifor.me/installation-id: 16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2
           relay.chifor.me/namespace-role: control
+        matchExpressions:
+        - key: relay.chifor.me/installation-id
+          operator: Exists
       podSelector:
         matchLabels:
           app: relay-egress-proxy
@@ -98,13 +106,21 @@ spec:
     ports:
     - protocol: TCP
       port: 443
-  # ailab-k8s-1 (installation 16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2): only its egress proxy dials the hub and Router.
+  # Every Relay Kubernetes environment on this cluster (ailab-k8s-1): only the egress proxy of a Relay control
+  # Namespace dials the hub and Router. relay-connector labels each control Namespace it creates with
+  # namespace-role=control and its installation id, so a new installation needs no edit here (generic since
+  # 2026-12-08; it named one installation id before). Trust assumption: Namespaces are cluster-scoped, so only
+  # cluster admins, Flux (reviewed Git) and relay-connector run by a cluster admin can create or label one; the
+  # infrastructure agent's ClusterRole can only get Namespaces and platform tenants cannot write them. The reach
+  # granted is these two terminators, which front the hub and Router that are public at relay.chifor.me and
+  # router.chifor.me anyway.
   - from:
     - namespaceSelector:
         matchLabels:
-          kubernetes.io/metadata.name: relay-16f1c5c8-control
-          relay.chifor.me/installation-id: 16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2
           relay.chifor.me/namespace-role: control
+        matchExpressions:
+        - key: relay.chifor.me/installation-id
+          operator: Exists
       podSelector:
         matchLabels:
           app: relay-egress-proxy

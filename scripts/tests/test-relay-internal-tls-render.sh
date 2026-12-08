@@ -47,6 +47,8 @@ expected = {
     ("Deployment", NS, "relay-hub-tls"), ("Deployment", NS, "relay-router-tls"),
     ("PodDisruptionBudget", NS, "relay-hub-tls"), ("PodDisruptionBudget", NS, "relay-router-tls"),
     ("Service", NS, "relay-hub-tls"), ("Service", NS, "relay-router-tls"),
+    ("CiliumClusterwideNetworkPolicy", None, "relay-environment-agent-api-egress"),
+    ("CiliumClusterwideNetworkPolicy", None, "relay-environment-proxy-terminators"),
 }
 assert static == expected, f"objects {sorted(static ^ expected)}"
 assert len(cms) == 2, sorted(cms)

@@ -26,10 +26,11 @@ TREE = ROOT / "kubernetes/apps/relay-internal-tls"
 CLUSTER = ROOT / "kubernetes/apps/clusters/ai"
 NS = "relay-internal-tls"
 SLOT = "relay-researcher-1"
-# ailab-k8s-1 (docs/runbooks/relay-kubernetes-environment.md I5): its control Namespace's egress proxy.
-K8S1_CONTROL = {"kubernetes.io/metadata.name": "relay-16f1c5c8-control",
-                "relay.chifor.me/installation-id": "16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2",
-                "relay.chifor.me/namespace-role": "control"}
+# Relay Kubernetes environments (ailab-k8s-1, docs/runbooks/relay-kubernetes-environment.md I5): the egress proxy
+# of ANY Relay control Namespace, matched by the labels relay-connector sets, never by one installation id, so a
+# new installation needs no edit here.
+ENV_CONTROL = {"matchLabels": {"relay.chifor.me/namespace-role": "control"},
+               "matchExpressions": [{"key": "relay.chifor.me/installation-id", "operator": "Exists"}]}
 # ailab-k8s-1's rendered egress-proxy config: it dials the hub and Router at the pinned ClusterIPs below.
 K8S1_PROXY_CONFIG = (ROOT / "kubernetes/apps/relay-k8s-1/rendered"
                      / "20-configmap-relay-16f1c5c8-control-relay-16f1c5c8-egress-proxy.json")
@@ -201,6 +202,78 @@ class Terminators(unittest.TestCase):
         ingress = [self.objs[("NetworkPolicy", NS, name)]["spec"]["ingress"] for name in ENDPOINTS]
         self.assertEqual(ingress[0], ingress[1])
 
+    def test_no_manifest_here_names_one_relay_installation(self):
+        # Generic since 2026-12-08: a new installation must need no edit in this tree.
+        uuid = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
+        for f in sorted(TREE.glob("*.yaml")):
+            text = f.read_text(encoding="utf-8")
+            self.assertIsNone(uuid.search(text), f.name)
+            self.assertIsNone(re.search(r"relay-[0-9a-f]{8}-(control|s[0-9]{2})", text), f.name)
+
+    def test_environment_cilium_allowances_are_generic_and_exact(self):
+        # The labels relay-connector sets: control Namespace (namespace-role, installation id) and Pod (app, id).
+        def selects(app):
+            return {"matchLabels": {"app": app,
+                                    "k8s:io.cilium.k8s.namespace.labels.relay.chifor.me/namespace-role": "control"},
+                    "matchExpressions": [
+                        {"key": "relay.chifor.me/installation-id", "operator": "Exists"},
+                        {"key": "k8s:io.cilium.k8s.namespace.labels.relay.chifor.me/installation-id",
+                         "operator": "Exists"}]}
+        api = self.objs[("CiliumClusterwideNetworkPolicy", None, "relay-environment-agent-api-egress")]["spec"]
+        self.assertEqual(api, {"endpointSelector": selects("relay-infrastructure-agent"), "egress": [{
+            "toEntities": ["kube-apiserver"],
+            "toPorts": [{"ports": [{"port": "443", "protocol": "TCP"}, {"port": "6443", "protocol": "TCP"}]}]}]})
+        proxy = self.objs[("CiliumClusterwideNetworkPolicy", None, "relay-environment-proxy-terminators")]["spec"]
+        self.assertEqual(proxy["endpointSelector"], selects("relay-egress-proxy"))
+        (rule,) = proxy["egress"]
+        self.assertEqual(rule["toPorts"], [{"ports": [{"port": "443", "protocol": "TCP"}]}])
+        # Exactly the two terminators' Pods, each by a label its Pod template carries, in this Namespace.
+        self.assertEqual(len(rule["toEndpoints"]), len(ENDPOINTS))
+        for selector, name in zip(rule["toEndpoints"], ENDPOINTS):
+            pod = self.objs[("Deployment", NS, name)]["spec"]["template"]["metadata"]["labels"]
+            labels = dict(selector["matchLabels"])
+            self.assertEqual(labels.pop("k8s:io.kubernetes.pod.namespace"), NS)
+            self.assertEqual(labels, {"app.kubernetes.io/name": name})
+            self.assertLessEqual(labels.items(), pod.items(), name)
+        # The terminators' ingress admits the same proxies (same Namespace labels and Pod label).
+        for name in ENDPOINTS:
+            peers = [p for r in self.objs[("NetworkPolicy", NS, name)]["spec"]["ingress"] for p in r["from"]]
+            self.assertIn({"namespaceSelector": ENV_CONTROL, "podSelector": {"matchLabels": {"app": "relay-egress-proxy"}}},
+                          peers)
+
+    def test_relay_renders_carry_the_labels_the_generic_allowances_select(self):
+        # The generic selectors only work if relay-connector really sets these labels. Always check a fixture of
+        # a real connector render (the label-bearing fields of the 0.18.6 be2f52b7 render), and the staged
+        # render too whenever one exists (between installations the wrapper builds nothing).
+        fixture = json.loads((ROOT / "scripts/tests/fixtures/relay-k8s-render-labels.json").read_text(encoding="utf-8"))
+        self.check_render_labels("fixture", fixture["objects"])
+        rendered = ROOT / "kubernetes/apps/relay-k8s-1/rendered"
+        if rendered.is_dir():
+            staged = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(rendered.glob("*.json"))]
+            # .relay-render-inventory.json is the render's file inventory, not an object.
+            self.check_render_labels("staged", [o for o in staged if isinstance(o, dict) and "kind" in o])
+
+    def check_render_labels(self, label, objs):
+        role = "relay.chifor.me/namespace-role"
+        iid = "relay.chifor.me/installation-id"
+        (control,) = [o for o in objs if o["kind"] == "Namespace" and o["metadata"]["labels"].get(role) == "control"]
+        installation = control["metadata"]["labels"][iid]
+        self.assertTrue(installation)
+        # Slot Namespaces are never selected as control.
+        self.assertTrue(all(o["metadata"]["labels"].get(role) == "slot"
+                            for o in objs if o["kind"] == "Namespace" and o is not control))
+        pods = {o["spec"]["template"]["metadata"]["labels"]["app"]: o for o in objs if o["kind"] == "Deployment"}
+        for app in ("relay-infrastructure-agent", "relay-egress-proxy"):
+            deployment = pods[app]
+            self.assertEqual(deployment["metadata"]["namespace"], control["metadata"]["name"], app)
+            self.assertEqual(deployment["spec"]["template"]["metadata"]["labels"].get(iid), installation, app)
+        # The agent cannot write Namespace labels: its ClusterRole only reads Namespaces.
+        for o in objs:
+            if o["kind"] == "ClusterRole":
+                for rule in o.get("rules", []):
+                    if "namespaces" in rule.get("resources", []):
+                        self.assertEqual(rule["verbs"], ["get"], o["metadata"]["name"])
+
     def test_ingress_only_from_managed_workers_of_the_slot_and_exact_egress(self):
         for name, (_, _, _, up_ns, up_labels, up_port, _) in ENDPOINTS.items():
             spec = self.objs[("NetworkPolicy", NS, name)]["spec"]
@@ -210,7 +283,7 @@ class Terminators(unittest.TestCase):
                 "from": [{"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": SLOT}},
                           "podSelector": {"matchLabels": MANAGED}}],
                 "ports": [{"protocol": "TCP", "port": 443}]}, {
-                "from": [{"namespaceSelector": {"matchLabels": K8S1_CONTROL},
+                "from": [{"namespaceSelector": ENV_CONTROL,
                           "podSelector": {"matchLabels": {"app": "relay-egress-proxy"}}}],
                 "ports": [{"protocol": "TCP", "port": 443}]}])
             self.assertEqual(spec["egress"], [
