@@ -33,6 +33,10 @@ K8S1_CONTROL = {"kubernetes.io/metadata.name": "relay-be2f52b7-control",
 # ailab-k8s-1's rendered egress-proxy config: it dials the hub and Router at the pinned ClusterIPs below.
 K8S1_PROXY_CONFIG = (ROOT / "kubernetes/apps/relay-k8s-1/rendered"
                      / "20-configmap-relay-be2f52b7-control-relay-be2f52b7-egress-proxy.json")
+K8S1_PROXY_DEPLOYMENT = (ROOT / "kubernetes/apps/relay-k8s-1/rendered"
+                         / "90-deployment-relay-be2f52b7-control-relay-be2f52b7-egress-proxy.json")
+# Its Cilium-native egress allowance to the terminators (outside rendered/, kubernetes/apps/relay-k8s-1).
+K8S1_PROXY_CILIUM = ROOT / "kubernetes/apps/relay-k8s-1/proxy-egress-cilium.yaml"
 MANAGED = {"relay.infrastructure/managed": "true"}
 # name -> (public name, pinned ClusterIP, Caddyfile, upstream namespace, upstream Pod labels, port, Service)
 ENDPOINTS = {
@@ -190,6 +194,28 @@ class Terminators(unittest.TestCase):
         self.assertEqual(pinned, {public: [ip] for public, ip, *_ in ENDPOINTS.values()})
         for name, (_, ip, *_rest) in ENDPOINTS.items():
             self.assertEqual(self.objs[("Service", NS, name)]["spec"]["clusterIP"], ip)
+
+    def test_ailab_k8s_1_proxy_cilium_allowance_selects_the_terminator_pods(self):
+        # Under Cilium the proxy reaches the terminators only through this allowance (the rendered 0.0.0.0/0
+        # egress matches only `world`). Each endpoint selector must name this Namespace and match a terminator's
+        # Pod template labels, or the 12-07 "Policy denied DROPPED" returns.
+        (cnp,) = [d for d in yaml.safe_load_all(K8S1_PROXY_CILIUM.read_text()) if d]
+        self.assertEqual(cnp["metadata"]["namespace"], K8S1_CONTROL["kubernetes.io/metadata.name"])
+        proxy = json.loads(K8S1_PROXY_DEPLOYMENT.read_text())["spec"]["template"]["metadata"]["labels"]
+        self.assertEqual(cnp["spec"]["endpointSelector"]["matchLabels"], {
+            "app": "relay-egress-proxy",
+            "relay.chifor.me/installation-id": K8S1_CONTROL["relay.chifor.me/installation-id"]})
+        self.assertLessEqual(cnp["spec"]["endpointSelector"]["matchLabels"].items(), proxy.items())
+        (rule,) = cnp["spec"]["egress"]
+        self.assertEqual(rule["toPorts"], [{"ports": [{"port": "443", "protocol": "TCP"}]}])
+        selectors = [s["matchLabels"] for s in rule["toEndpoints"]]
+        self.assertEqual(len(selectors), len(ENDPOINTS))
+        for selector, name in zip(selectors, ENDPOINTS):
+            pod = self.objs[("Deployment", NS, name)]["spec"]["template"]["metadata"]["labels"]
+            selector = dict(selector)
+            self.assertEqual(selector.pop("k8s:io.kubernetes.pod.namespace"), NS)
+            self.assertLessEqual(selector.items(), pod.items(), name)
+            self.assertEqual(selector, {"app.kubernetes.io/name": name})
 
     def test_both_terminators_admit_the_same_peers(self):
         ingress = [self.objs[("NetworkPolicy", NS, name)]["spec"]["ingress"] for name in ENDPOINTS]
