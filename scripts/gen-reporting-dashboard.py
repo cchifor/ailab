@@ -12,7 +12,6 @@ home dashboard via grafana.ini default_home_dashboard_path). Sections (collapsib
                  temperatures, the local NVMe's latency and each host's thin pool by consumer; both open
                  the Local Drives dashboard (scripts/gen-local-drives-dashboard.py) for the drives' detail
   Instances    — pve-exporter per-guest (VMs + LXCs), label `id` = qemu/<vmid> | lxc/<vmid>
-  AI           — amdgpu_* (iGPU) + llamacpp:* + AI-node CPU (node_exporter on the LXCs)
   Storage      — pve_storage pools + k8s PVC usage + host disk I/O + QNAP fabric probes
 
     python scripts/gen-reporting-dashboard.py
@@ -42,7 +41,6 @@ DASH_UID = "ailab-reporting"           # the dashboard's uid; panel links into t
 DS_LOKI = "${DS_LOKI}"
 _pid = 0
 HOSTS = 'job="proxmox-node"'           # the 3 Proxmox hosts' node_exporter
-AINODE = 'job="ai-llm-node"'           # the 3 AI LXCs' node_exporter (relabeled; was instance-IP regex)
 GUEST = 'id=~"qemu/.*|lxc/.*"'         # pve-exporter VMs + containers
 NETDEV = 'device!~"lo|veth.*|fw.*|tap.*|vmbr.*|bond.*|docker.*"'
 DISKDEV = 'device=~"nvme.*|sd.*"'
@@ -721,22 +719,10 @@ panels.append(table(
         _ov("vCPUs", [{"id": "unit", "value": "short"}]),
     ]))
 
-# ───────────────────────── AI ─────────────────────────
-# Compact summary only — the full deep-dive (GTT, prompt tput, busy-slots, power, requests) lives in the
-# standalone "AI LLM" dashboard (gen-ai-dashboard.py). amdgpu_* filtered by the AI job so no other
-# node_exporter textfile metric can leak into this row.
-panels.append(row("AI (llama.cpp on Strix Halo iGPU)", 50))
-panels += [
-    ts("AI Node CPU %", 0, 51, 8, 7,
-       [f'100 * (1 - avg by (instance) (rate(node_cpu_seconds_total{{{AINODE},mode="idle"}}[5m])))'],
-       "percent", maxv=100),
-    ts("iGPU Utilization", 8, 51, 8, 7, ['amdgpu_gpu_busy_percent{job="ai-llm-node"}'], "percent"),
-    ts("VRAM Used vs Total", 16, 51, 8, 7,
-       ['amdgpu_vram_used_bytes{job="ai-llm-node"}', 'amdgpu_vram_total_bytes{job="ai-llm-node"}'],
-       "bytes", legends=["{{instance}} used", "{{instance}} total"]),
-    ts("Decode Throughput (tokens/s)", 0, 58, 12, 7, ["llamacpp:predicted_tokens_seconds"], "tok/s"),
-    ts("iGPU Temperature", 12, 58, 12, 7, ['amdgpu_temp_millicelsius{job="ai-llm-node"}/1000'], "celsius"),
-]
+# The AI row (y 50..70, 21 high) was retired with the on-prem qwen LLM (2026-12-07): the Storage row and
+# everything after it keep the y they were written with, and close the gap here (see `_p["gridPos"]["y"]` below).
+AI_ROW_GONE_H = 21
+_storage_start = len(panels)
 
 # ───────────────────────── Storage ─────────────────────────
 panels.append(row("Storage (Proxmox pools / PVCs / disk I/O / QNAP fabric)", 71))
@@ -1082,6 +1068,8 @@ health += [
 ]
 for _p in panels[_hv_end:]:
     _p["gridPos"]["y"] += HV_EXTRA_H
+for _p in panels[_storage_start:]:
+    _p["gridPos"]["y"] -= AI_ROW_GONE_H
 HEALTH_H = 13  # row (1) + stat tiles (4) + timeline/table (8): every pre-existing row shifts by this
 for _p in panels:
     _p["gridPos"]["y"] += HEALTH_H
