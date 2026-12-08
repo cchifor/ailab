@@ -502,4 +502,50 @@ evidence.
     #54, #71).
   - The reviewer-bot rule applies to the ailab and platform PRs here.
 
+## Implementation record (2026-12-07 / 12-08)
+
+**Part A, done.** Owner decision: skip the soak.
+- **A1 (#2196)** merged 12-07 20:30Z.
+  - Both LiteLLM deployments rolled.
+  - The vkeys seed Job reconciled `dev-workers-diag` to cloud-only, read back with the live key.
+  - Positive text/tool/stream tests: 9/9 through the main LiteLLM, `litellm-local` and the router.
+- **A2.** Config revision 2904 → 2905 removed the two accounts. The router-ab gate on the qwen providers:
+  - before: `qwen` and `qwen-cloud1` PASS at 3 pairs; `qwen-cloud3` RERUN at 3, PASS at 6.
+  - after: all three PASS at 6 pairs.
+- **A3 (#2198)** merged once A1 had rolled. Flux pruned the Services, the monitoring and the GPU rule.
+- **A5** on 12-08 ~07:45Z:
+  - evidence preserved; `/models-local` was empty;
+  - saved `plan -destroy` (3 resources) applied; state is empty;
+  - hosts verified; no ai-node touched.
+- **A6:** #2200 (module, docs, ADR 0044, evidence). The router's `:8082` discovery and egress are in #2201, held for a quiet
+  window and the owner's Approve.
+
+**B6, measured.**
+- **Frequency:** 1 `TIMEOUT/IDLE` in 1,930 cloud-qwen requests over 7 days.
+- **Cancellation:** a client disconnect frees the vLLM slot in 0.5 s on cloud2 (direct), cloud3 and cloud1 (llama-swap).
+
+**B5: FAIL; the flag stays at 2048.**
+- **Isolation:** cloud1 was taken out of the route and its image account disabled (rev 2906). Its image model was
+  withheld through a runtime-only llama-swap test config.
+- **Gate on the remaining backends:** `qwen` PASS at 3 pairs; `qwen-cloud3` RERUN at 3, PASS at 6.
+- **Step 0 passed:** at 4096 vLLM reported `max_num_scheduled_tokens=4096`, so the flag binds.
+
+  | cloud1, thinking off | 2048 | 4096 |
+  |---|---|---|
+  | TTFT, 30k uncached | 19.6 s | 20.1 s |
+  | TTFT, 100k uncached | 79.4 s | 80.5 s |
+  | Decode ITL p95 (3 streams), idle | 30.5 ms | 29.9 ms |
+  | Decode ITL p95 during a 100k prefill | 1,716 ms | 3,770 ms |
+  | KV pool (blocks of 432) | 996 | 973 (−2.3 %) |
+  | Preemptions, degenerate output, OOM | 0, none, none | 0, none, none |
+
+- **Result:** prefill is compute-bound at about 1,250-1,500 tok/s, whatever the chunk size. A larger chunk only
+  lengthens the step that every decoding stream waits on.
+- **Rolled back:** the production config is restored (996 blocks again), the router is back to rev 2907 (identical to
+  2905), and cloud1 was gated after re-enabling it.
+- **The eval timeouts are fixed by B4's compaction, not by this flag.**
+- **Follow-up, not in this plan:** even at 2048, concurrent streams stall about 1.7 s per token while a long prompt
+  prefills. A smaller budget (e.g. 1024) could trade some TTFT for interactivity; it needs its own measurement and the
+  owner's call.
+
 <!-- codex-review-status: finalized -->
