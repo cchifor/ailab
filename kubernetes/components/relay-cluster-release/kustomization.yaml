@@ -1,21 +1,17 @@
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
-# M1-prod Pi-only hub input, validated with Relay v0.18.6's schema and loader.
+# M1-prod Pi-only hub input, validated with Relay v0.18.7's schema and loader.
 # scripts/cluster-e2e-config.ts has no Pi generator path at this version.
-# Filled from the published v0.18.6 assets (bytes verified against the receipt's hashes) and
-# validated with ClusterRelease.parse and fileClusterRelease.current at the tag and at v0.18.5 (rollback).
-# Receipt: deployment-images-174907.json; source d60e0e5fa362026f057fec35d2a03c9205fcc69e.
-# worker-runtime-pi-terminal-manifest-174907.json: sha256 691518ee19556cbf2af9ba4b1e41dc96e03d5ace8915251b5c34dc1ecc1adb8c.
-# Runtime and canary: registry.chifor.me/relay/worker-runtime-pi@sha256:e491f98ed875affa91c6089f212cc074dea8a2af4c559de5bd3a69b1ed7b6d0a;
-# runtime digest b06c0032e04ef7a0faf2c565224a20c1633a61c5211d9b07ab3483eb66eb118a; terminal harness pi.
+# Filled from the published v0.18.7 assets (bytes verified against the receipt's hashes) and
+# validated with ClusterRelease.parse and fileClusterRelease.current at the tag and at v0.18.6 (rollback).
+# Receipt: deployment-images-177123.json; source 9b082c63a5a8ef2a0467ae3d93c9432f39769e39.
+# worker-runtime-pi-terminal-manifest-177123.json: sha256 1f5277dd1cb4682adb41065c2d5238efb8609223a84d55053127b330ce564d17.
+# Runtime: registry.chifor.me/relay/worker-runtime-pi@sha256:680e00a5073d5dd13d5560e890455ea15f754c0442ed9e28a61c8fa36fb56665;
+# runtime digest 0622ce6f60c21cb97c3dac4df76c034c5adfbeb89d9c01e5ec65613e99ebee7a; terminal harness pi.
+# Canary: registry.chifor.me/relay/infrastructure-agent@sha256:f227f0492b99496f11a5eedf55a72a2d69f234b62993225f3998fb0e9802fac6 (the agent image, which carries the probe program, relay #840).
 # rendererVersion 4: a placed environment pairs with an installation-owned PriorityClass
 # (relay #835/#836), for clusters with a globalDefault class such as platform-normal.
-# minClusterTool 0.18.6: the connector changed (contract v4, PriorityClass checks and uninstall).
-# Pi manifest vs v0.18.5: 2 of 297 artifacts differ, relay-connector and worker-supervisor.json (its
-# connectorSha256). Of the manifest's inputs, connector/Cargo.lock and tree:connector follow the connector;
-# tree:packages/worker-runtime is binding.ts's optional podPriority (read by the infrastructure agent);
-# package-lock.json is the version lines only; tree:all-inputs follows those. bundle:inputs and
-# bundle:node_modules are identical, so the supervisor bundle is unchanged.
+# minClusterTool 0.18.7: verify names a probe Pod that never produced evidence (relay #840).
 #
 # template.harness seeds Pi; optional harnesses.pi is unnecessary for that seed.
 # template.instructionsDigest is Relay's BUILT-IN researcher instructions
