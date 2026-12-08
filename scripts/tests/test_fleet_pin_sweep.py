@@ -223,6 +223,46 @@ class SweepDriverTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertTrue(lines[1].startswith(f"UNMAPPED {m}: no merged platform PR"), lines)
 
+    def test_a_commit_whose_pr_was_merged_as_another_commit_is_unmapped(self):
+        # reviewer-codex on #2207: GET /commits/<sha>/pull proves an association, not that this commit IS the merge.
+        w = World(hold())
+        m11 = w.merge(11, [clean_change()])
+        m12 = w.merge(12, [(WORKER, WORKER_BASE, WORKER_BASE.replace("    - name: x", "    - name: y"))])
+        w.pulls[m12] = w.prs[11][0]  # the lookup answers PR #11, which was merged as m11
+        lines, code = self.run_sweep(w)
+        self.assertEqual(code, 1, lines)
+        self.assertTrue(lines[1].startswith(f"OK #11 {m11[:12]} "), lines)
+        self.assertEqual(lines[2], f"UNMAPPED {m12}: the commit's PR #11 is merged as {m11}, so this main commit is "
+                                   "not its merge; judge it by hand")
+        self.assertEqual(lines[-1], "SUMMARY 1 OK, 1 not OK")
+        self.assertFalse([r for r in w.reads if f"?ref={m12}" in r], "nothing of PR #11 is judged against m12")
+
+    def test_a_commit_whose_pr_is_not_merged_is_unmapped(self):
+        w = World(hold())
+        m = w.merge(11, [held_change()])
+        w.pulls[m] = dict(w.prs[11][0], merged=False, state="open", merge_commit_sha=None)
+        lines, code = self.run_sweep(w)
+        self.assertEqual(code, 1, lines)
+        self.assertEqual(lines[1], f"UNMAPPED {m}: the commit's PR #11 is not merged, so this main commit is not its "
+                                   "merge; judge it by hand")
+        self.assertFalse([r for r in w.reads if "/pulls/11" in r], "an unmerged PR is not judged")
+
+    def test_each_merge_is_judged_in_its_own_place(self):
+        w = World(hold())
+        m11 = w.merge(11, [clean_change()])
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        for _ in range(40):
+            out = sweep_mod.step(d)
+            if not out[0].startswith(sweep_mod.REQUESTS):
+                break
+            for line in out:
+                kind, name, path = line.split(" ", 2)
+                body, err = w.answer(kind, path)
+                with open(os.path.join(d, name + (".failed" if err else "")), "wb") as f:
+                    f.write(((err or body).encode() if isinstance(err or body, str) else body))
+        self.assertEqual(sorted(e for e in os.listdir(d) if os.path.isdir(os.path.join(d, e))), [f"pr-11-{m11}"])
+
     def test_an_inactive_record_sweeps_nothing(self):
         for state in ("armed", "released"):
             w = World(hold(state))

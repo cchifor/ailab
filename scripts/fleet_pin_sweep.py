@@ -3,21 +3,22 @@
 
 While the hold record (scripts/owner-ops/w8-fleet-pin-hold.json on ailab main, read as the gate reads it) is
 active, this judges every commit on platform main's first-parent history after SINCE (default: the record's
-frozen_main). Each one must be the merge of a platform PR, found with GET /commits/<sha>/pull; that PR is judged
-by the gate's own rule, fleet_pin_hold.evaluate(), with fleet_pin_pr and `allow` treated exactly as the gate
-treats them. What is judged is what the merge put on main: its first parent against the merge commit, over the
-PR's files. (Platform merges branches that are behind main, so the PR head alone would show main's newer lines as
-reversed changes.)
+frozen_main). Each one must be the merge of a platform PR. GET /commits/<sha>/pull finds the PR, but proves only
+an association: the PR is accepted only when it is merged with exactly this commit as its merge_commit_sha, and
+anything else is UNMAPPED. That PR is judged by the gate's own rule, fleet_pin_hold.evaluate(), with fleet_pin_pr
+and `allow` treated exactly as the gate treats them. What is judged is what the merge put on main: its first
+parent against the merge commit, over the PR's files. (Platform merges branches that are behind main, so the PR
+head alone would show main's newer lines as reversed changes.)
 
 Protocol, as for fleet_pin_hold.py: `fleet_pin_sweep.py DIR [--since SHA]` reads files in DIR (it also makes one
-directory per PR there, with a copy of the record) and prints either read requests, one per line
+directory per PR and merge commit there, with a copy of the record) and prints either read requests, one per line
 (`GET|PAGES|REG <name> <path>`; a failed read is left as DIR/<name>.failed with its first line), after which
 scripts/fleet-pin-sweep.sh runs it again, or its report: one line per main commit, then `SUMMARY ...` and
 `EXIT <code>`. A line is
   OK #<pr> <merge> <title>: ...        nothing the merge changed is held
   HELD #<pr> <merge> <title>: ...      a pin got past the gate: the gate's refusal, with file:line, sha and rule
   READFAIL #<pr> | <merge>: ...        a read it needs failed
-  UNMAPPED <merge>: ...                no merged PR for that main commit (a direct push?)
+  UNMAPPED <merge>: ...                no PR merged as that main commit (a direct push?)
 EXIT is 1 when any line is not OK, or the sweep itself cannot run (fail closed); 0 otherwise, and when the
 record is not active. Tests: scripts/tests/test_fleet_pin_sweep.py.
 """
@@ -108,14 +109,21 @@ def sweep(d, since=None):
         if type(n) is not int or n < 1 or not SHA40.fullmatch(prhead):
             lines.append(f"READFAIL {m}: cannot read the PR of this merge")
             continue
-        sub = os.path.join(d, f"pr-{n}")
+        # The lookup proves an association only: this commit must BE that PR's merge.
+        if pr.get("merged") is not True or pr.get("merge_commit_sha") != m:
+            lines.append(f"UNMAPPED {m}: the commit's PR #{n} is " + (
+                f"merged as {pr.get('merge_commit_sha')}" if pr.get("merged") is True else "not merged")
+                + ", so this main commit is not its merge; judge it by hand")
+            continue
+        key = f"pr-{n}-{m}"  # one PR, one merge commit: two commits never share a base and a head
+        sub = os.path.join(d, key)
         if not os.path.isdir(sub):
             os.makedirs(sub)
             with open(os.path.join(sub, "hold.json"), "w", encoding="utf-8", newline="\n") as f:
                 f.write(text)  # the record this sweep read, for the gate's rule
         out = hold.step(sub, n, prhead, base_ref=parents[m][0], head_ref=m)
         if out[0].startswith(REQUESTS):
-            reqs.extend(f"{kind} pr-{n}/{rest}" for kind, rest in (line.split(" ", 1) for line in out))
+            reqs.extend(f"{kind} {key}/{rest}" for kind, rest in (line.split(" ", 1) for line in out))
             continue
         word, _, verdict = out[0].partition(" ")
         label = {"OK": "OK", "REFUSE": "HELD", "READFAIL": "READFAIL"}.get(word, "HELD")
