@@ -39,6 +39,19 @@ resource "talos_machine_configuration_apply" "cp" {
   machine_configuration_input = data.talos_machine_configuration.cp.machine_configuration
   node                        = each.value.ip
   config_patches              = [local.cp_patches[each.key]]
+
+  lifecycle {
+    # lan-hosts.json is rendered by scripts/edge/render.py; refuse a stale or partial file at plan time
+    # rather than pushing it into live node configs.
+    precondition {
+      condition = (
+        can(cidrhost("${local.edge_lan.vip}/32", 0)) &&
+        can(tolist(local.edge_lan.cluster_hosts)) &&
+        alltrue([for h in local.edge_lan.cluster_hosts : can(regex("^[a-z0-9-]+([.][a-z0-9-]+)+$", h))])
+      )
+      error_message = "kubernetes/edge/lan-hosts.json must carry an IPv4 vip and a cluster_hosts list of FQDNs: run `just edge-render`."
+    }
+  }
   # no_reboot (2026-10-07, plans/2026-10-07-etcd-leader-churn-plan.md step B). The default "auto"
   # reboots any node whose change cannot apply live, and this resource fans out to all three CPs in
   # one apply. A non-immediate change would therefore reboot the whole control plane at once and lose

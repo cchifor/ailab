@@ -79,7 +79,10 @@ locals {
 # cluster is already bootstrapped; a worker only needs configuration_apply. The node registers
 # against the VIP and becomes Ready once Cilium schedules its agent DaemonSet onto the new node.
 resource "talos_machine_configuration_apply" "worker" {
+  # The relay worker is NOT in this map: it is talos_machine_configuration_apply.relay_worker
+  # (relay-workers.tf, var.relay_worker_nodes), so it never gets the edge cluster host entries.
   for_each = var.agent_nodes
+
 
   client_configuration        = data.terraform_remote_state.infra.outputs.client_configuration
   machine_configuration_input = data.talos_machine_configuration.worker.machine_configuration
@@ -90,6 +93,16 @@ resource "talos_machine_configuration_apply" "worker" {
   )
 
   lifecycle {
+    # lan-hosts.json is rendered by scripts/edge/render.py; refuse a stale or partial file at plan time
+    # rather than pushing it into live node configs.
+    precondition {
+      condition = (
+        can(cidrhost("${local.edge_lan.vip}/32", 0)) &&
+        can(tolist(local.edge_lan.cluster_hosts)) &&
+        alltrue([for h in local.edge_lan.cluster_hosts : can(regex("^[a-z0-9-]+([.][a-z0-9-]+)+$", h))])
+      )
+      error_message = "kubernetes/edge/lan-hosts.json must carry an IPv4 vip and a cluster_hosts list of FQDNs: run `just edge-render`."
+    }
     precondition {
       condition     = alltrue([for k in keys(local.install_schematics) : contains(keys(var.agent_nodes), k)])
       error_message = "local.install_schematics has a key that is not in var.agent_nodes (renamed or mistyped node?): that node would silently get the CP schematic."
