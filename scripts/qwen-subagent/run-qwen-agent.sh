@@ -24,7 +24,7 @@
 # The key is never printed or copied. Pi gets a COMMAND that reads it: `!cat '<key file>'`, or `!$QWEN_KEY_CMD`.
 # Env (defaults): QWEN_HARNESS (pi|codex), QWEN_CODEX_PROFILE ($QWEN_MODEL), QWEN_MODEL (qwen3.8-27b),
 #   QWEN_ROUTER_URL (https://router.chifor.me/v1), QWEN_ROUTER_KEY_FILE, QWEN_KEY_CMD, QWEN_TOTAL_DEADLINE_S (2700),
-#   QWEN_NOPROGRESS_S (900; 0 = off), QWEN_POLL_S (10), QWEN_PROBE_TIMEOUT_S (100: above the router queue's 80 s),
+#   QWEN_NOPROGRESS_S (900; 0 = off), QWEN_NOFILE_S (2 x QWEN_NOPROGRESS_S; 0 = off; not in read-only mode), QWEN_POLL_S (10), QWEN_PROBE_TIMEOUT_S (100: above the router queue's 80 s),
 #   QWEN_OUTPUT_TOKEN_MAX (49152), QWEN_SKIP_PROBE (0), QWEN_READONLY (0), QWEN_CONFINE (auto|bwrap|required|none),
 #   QWEN_OUTCOME_TO (stdout|stderr), QWEN_SLOTS (0 = unlimited), QWEN_SLOT_WAIT_S (0), QWEN_SLOT_DIR, QWEN_AGENT_DEPTH, PI_BIN (pi), CODEX_BIN (codex).
 # Pi: @earendil-works/pi-coding-agent 1.8.0, pinned. NOT the deprecated @mariozechner package: it caps output at 32000.
@@ -43,6 +43,7 @@ PROFILE="${QWEN_CODEX_PROFILE:-$MODEL}"
 TOTAL="${QWEN_TOTAL_DEADLINE_S:-2700}"
 NOPROG="${QWEN_NOPROGRESS_S:-900}"
 POLL="${QWEN_POLL_S:-10}"
+NOFILE="${QWEN_NOFILE_S:-$((2 * ${NOPROG//[!0-9]/0}))}"
 PROBE_T="${QWEN_PROBE_TIMEOUT_S:-100}"
 PI="${PI_BIN:-pi}"
 CODEX="${CODEX_BIN:-codex}"
@@ -64,10 +65,10 @@ done
 case "$HARNESS" in pi|codex) ;; *) echo "QWEN_HARNESS must be pi or codex, got '$HARNESS'" >&2; exit 2 ;; esac
 case "$CONFINE" in auto|bwrap|required|none) ;; *) echo "QWEN_CONFINE must be auto, bwrap, required or none, got '$CONFINE'" >&2; exit 2 ;; esac
 case "$OUTCOME_TO" in stdout|stderr) ;; *) echo "QWEN_OUTCOME_TO must be stdout or stderr, got '$OUTCOME_TO'" >&2; exit 2 ;; esac
-for v in "$TOTAL" "$NOPROG" "$POLL" "$PROBE_T" "$SLOTS" "$SLOT_WAIT"; do
+for v in "$TOTAL" "$NOPROG" "$POLL" "$PROBE_T" "$SLOTS" "$SLOT_WAIT" "$NOFILE"; do
   case "$v" in ''|*[!0-9]*) echo "QWEN_* numbers must be whole numbers, got '$v'" >&2; exit 2 ;; esac
 done
-[ "$readonly_mode" = 1 ] && NOPROG=0   # a read-only agent writes nothing: only its session grows
+[ "$readonly_mode" = 1 ] && { NOPROG=0; NOFILE=0; }   # a read-only agent writes nothing: only its session grows
 # Absolute paths now, before any cd: the key and the output dir may be given relative to the caller.
 dir=$(cd "$dir" && pwd)
 # Paths handed to Pi (node.exe on Windows). Under Git Bash/MSYS `pwd` gives /c/Users/... and mktemp /tmp/...; Pi
@@ -202,8 +203,8 @@ if [ "$HARNESS" = codex ] && [ "$readonly_mode" = 1 ] && [ "$parent_sandboxed" =
   finish misconfigured 14
 fi
 
-# 2. Slots: at most QWEN_SLOTS agents at once on this machine, one flock each, held by this process and its agent
-#    (fd 9) until they end. Wait up to QWEN_SLOT_WAIT_S (default 0) for a free one; none -> busy (15), a hand-off.
+# 2. Slots: at most QWEN_SLOTS agents at once on this machine, one flock each, held on fd 9 by this process ONLY: the
+#    agent and the watcher's sleep are started with 9>&-, so a stray background process cannot keep a slot after the run. Wait up to QWEN_SLOT_WAIT_S (default 0) for a free one; none -> busy (15), a hand-off.
 #    Without flock: warn, run unlimited. The total deadline starts AFTER the slot is acquired.
 if [ "$SLOTS" -gt 0 ]; then
   if command -v flock >/dev/null 2>&1; then
@@ -315,7 +316,7 @@ if [ "$HARNESS" = codex ]; then
   echo "confine=$conf_label" >> "$out/transcript.log"
   CODEX_HOME="$cfgdir/codex-home" ${launch[@]+"${launch[@]}"} ${guard[@]+"${guard[@]}"} \
     "$CODEX" exec -p "$PROFILE" --skip-git-repo-check -C "$(native "$dir")" "${sandbox[@]}" \
-    --output-last-message "$(native "$out/answer.txt")" - < "$cfgdir/brief.md" >> "$out/transcript.log" 2>&1 &
+    --output-last-message "$(native "$out/answer.txt")" - < "$cfgdir/brief.md" >> "$out/transcript.log" 2>&1 9>&- &
   pid=$!
 else
   # Pi in print mode, hermetic: no network but the router (--offline), and no user or project extensions, skills, prompt
@@ -349,30 +350,41 @@ else
     # A git worktree keeps its repository outside the worktree: make the git dir and the common dir writable too, so
     # commit, stash and branch work. (A plain checkout's .git lies inside $dir, already bound.)
     if command -v git >/dev/null 2>&1; then
+      ro_over=()
       for gd in "$(git -C "$dir" rev-parse --absolute-git-dir 2>/dev/null)" \
                 "$(cd "$dir" && gc=$(git rev-parse --git-common-dir 2>/dev/null) && cd "$gc" 2>/dev/null && pwd)"; do
         case "$gd" in '') continue ;; "$dir"|"$dir"/*) continue ;; esac
-        [ -d "$gd" ] && bw+=(--bind "$gd" "$gd")
+        [ -d "$gd" ] || continue
+        bw+=(--bind "$gd" "$gd")
+        # What git runs later, unconfined (hooks, config such as core.hooksPath/fsmonitor, info/attributes), stays
+        # read-only: overlaid AFTER every rw bind. commit, stash and branch need none of them.
+        for sub in hooks config config.worktree info; do [ -e "$gd/$sub" ] && ro_over+=(--ro-bind "$gd/$sub" "$gd/$sub"); done
       done
+      bw+=(${ro_over[@]+"${ro_over[@]}"})
     fi
   fi
   if [ "$confine" = bwrap ]; then pi_args=("${bw[@]}" -- "$PI" "${pi_args[@]}"); else pi_args=("$PI" "${pi_args[@]}"); fi
-  ${launch[@]+"${launch[@]}"} ${guard[@]+"${guard[@]}"} "${pi_args[@]}" < "$cfgdir/brief.md" > "$out/answer.txt" 2>> "$out/transcript.log" &
+  ${launch[@]+"${launch[@]}"} ${guard[@]+"${guard[@]}"} "${pi_args[@]}" < "$cfgdir/brief.md" > "$out/answer.txt" 2>> "$out/transcript.log" 9>&- &
   pid=$!
 fi
 
 # 6. watch: progress = a file created or modified in the worktree (not .git, node_modules, target, dist, build, .venv,
 #    __pycache__: build output must not mask a stall; nor our own output or config dirs), OR growth of Pi's session, OR (codex) of transcript.log, Codex's event output.
-start=$SECONDS; last=$SECONDS
+start=$SECONDS; last=$SECONDS; lastfile=$SECONDS
 while kill -0 "$pid" 2>/dev/null; do
   sleep "$POLL" 9>&- & wait $!   # interruptible by the signal trap; the child must not keep the slot lock
-  if [ -n "$(find "$dir" -mindepth 1 \( -name .git -o -name node_modules -o -name target -o -name dist -o -name build -o -name .venv -o -name __pycache__ -o -path "$out" -o -path "$cfgdir" \) -prune -o -type f -newer "$marker" -print -quit 2>/dev/null)" ] ||
-     { [ "$HARNESS" = pi ] && [ -d "$out/session" ] && [ -n "$(find "$out/session" -type f -newer "$marker" -print -quit 2>/dev/null)" ]; } ||
-     { [ "$HARNESS" = codex ] && [ -n "$(find "$out/transcript.log" -newer "$marker" -print -quit 2>/dev/null)" ]; }; then
-    : > "$marker"; last=$SECONDS
+  progressed=0
+  if [ -n "$(find "$dir" -mindepth 1 \( -name .git -o -name node_modules -o -name target -o -name dist -o -name build -o -name .venv -o -name __pycache__ -o -path "$out" -o -path "$cfgdir" \) -prune -o -type f -newer "$marker" -print -quit 2>/dev/null)" ]; then
+    progressed=1; lastfile=$SECONDS   # a worktree change feeds both clocks
+  elif { [ "$HARNESS" = pi ] && [ -d "$out/session" ] && [ -n "$(find "$out/session" -type f -newer "$marker" -print -quit 2>/dev/null)" ]; } ||
+       { [ "$HARNESS" = codex ] && [ -n "$(find "$out/transcript.log" -newer "$marker" -print -quit 2>/dev/null)" ]; }; then
+    progressed=1   # session / event growth feeds only the no-progress clock
   fi
+  if [ "$progressed" = 1 ]; then : > "$marker"; last=$SECONDS; fi
   if [ $((SECONDS - start)) -ge "$TOTAL" ]; then kill_tree; wait "$pid" 2>/dev/null; finish deadline 12; fi
   if [ "$NOPROG" -gt 0 ] && [ $((SECONDS - last)) -ge "$NOPROG" ]; then kill_tree; wait "$pid" 2>/dev/null; finish no-progress 11; fi
+  # a hard ceiling on time WITHOUT a worktree change, even while the session keeps growing (a model looping on tool calls)
+  if [ "$NOFILE" -gt 0 ] && [ $((SECONDS - lastfile)) -ge "$NOFILE" ]; then kill_tree; wait "$pid" 2>/dev/null; echo "no worktree change for ${NOFILE}s (QWEN_NOFILE_S)" >> "$out/transcript.log"; finish no-progress 11; fi
 done
 wait "$pid"; rc=$?
 [ "$rc" -eq 124 ] && finish deadline 12

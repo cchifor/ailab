@@ -23,7 +23,7 @@ behind it are powered off about 20:00-06:00Z. On 2026-12-05 a session spent 2.5 
    exact files to WRITE FIRST (paths), what "done" means, and the commands that check it. Keep the task small;
    prefer two small agents to one large one. No secrets in the brief.
 3. **At most 2 concurrent Qwen agents** per orchestrating session.
-4. **Deadlines (enforced by the script):** 45 min total; 15 min with no file created or modified in the worktree and no growth of Pi's session.
+4. **Deadlines (enforced by the script):** 45 min total; 15 min with no file created or modified in the worktree and no growth of Pi's session; and 30 min (`QWEN_NOFILE_S`, 2x that) with no file change at all, even if the session grows.
    Either one kills the run (`outcome=deadline` / `no-progress`). Then hand the task to Haiku with the same brief,
    and record the outcome (which task, outcome, minutes) in your report to the user.
 5. **Verify yourself.** Read the diff and run the checks. Qwen's own "done" is not evidence. The agent does not
@@ -56,7 +56,7 @@ Outputs in `<outdir>`: `answer.txt` (the agent's final answer), `transcript.log`
 so the agent cannot write at all, and the no-progress deadline is off (only the session grows). Codex runs with `-s read-only`.
 
 Environment (all optional): `QWEN_MODEL` (qwen3.8-27b), `QWEN_ROUTER_URL`, `QWEN_KEY_CMD` (a command that prints the key,
-instead of `-k`), `QWEN_HARNESS` (pi or codex), `QWEN_NOPROGRESS_S` (0 = off), `QWEN_TOTAL_DEADLINE_S`,
+instead of `-k`), `QWEN_HARNESS` (pi or codex), `QWEN_NOPROGRESS_S` (0 = off), `QWEN_NOFILE_S` (no worktree change; 0 = off), `QWEN_TOTAL_DEADLINE_S`,
 `QWEN_CONFINE` (auto, bwrap, required or none), `QWEN_SLOTS` (at most N at once; 0 = unlimited) with `QWEN_SLOT_WAIT_S` (wait for one), `QWEN_OUTCOME_TO` (stdout or stderr).
 The agent runs with `QWEN_AGENT_DEPTH=1`: it cannot start another qwen agent.
 

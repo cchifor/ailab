@@ -40,6 +40,13 @@ case "$FAKE_MODE" in
   ok) echo done > "$PWD/result.txt"; echo "ANSWER from pi" ;;
   session) for i in 1 2 3 4 5 6 7 8 9; do echo "event $i" >> "$sd/s.jsonl"; sleep 1; done; echo "ANSWER from pi" ;;
   commit) echo c > "$PWD/f.txt"; git add f.txt && git -c user.name=t -c user.email=t@t commit -qm viabwrap > "$FAKE_OUT/commit-out" 2>&1 ;;
+  leak) sleep 30 & echo $! > "$FAKE_OUT/child.pid"; echo "ANSWER from pi" ;;   # a stray background process, then a normal exit
+  sessloop) mkdir -p "$sd"; for i in $(seq 1 60); do echo "event $i" >> "$sd/s.jsonl"; sleep 1; done ;;   # a session that never stops growing, no file touched
+  gitprobe)
+    { echo x > "$FAKE_GD/hooks/pre-commit" 2>/dev/null && echo hooks=written || echo hooks=blocked
+      echo "[core]" >> "$FAKE_GD/config" 2>/dev/null && echo config=written || echo config=blocked
+      echo x > "$FAKE_GD/info/attributes" 2>/dev/null && echo info=written || echo info=blocked; } > "$FAKE_OUT/gitprobe"
+    echo c2 > "$PWD/g.txt"; git add g.txt && git -c user.name=t -c user.email=t@t commit -qm viabwrap > "$FAKE_OUT/commit-out" 2>&1 ;;
   confine)
     if echo x > "$FAKE_OUTSIDE/f" 2>/dev/null; then echo written > "$FAKE_OUT/outside-result"; else echo blocked > "$FAKE_OUT/outside-result"; fi
     echo y > "$PWD/inside.txt" ;;
@@ -65,6 +72,7 @@ case "$FAKE_MODE" in
   ok) echo done > "$PWD/result.txt"; echo "ANSWER from codex" > "$msg" ;;
   hang) sleep 60 ;;
   fail) exit 3 ;;
+  leak) sleep 30 & echo $! > "$FAKE_OUT/child.pid"; echo "ANSWER from codex" > "$msg" ;;
 esac
 F
 chmod +x "$T/fake-codex"
@@ -325,7 +333,7 @@ cat > /dev/null
 for i in 1 2 3 4 5 6 7 8; do echo "event $i"; echo "event $i" >&2; sleep 1; done
 F
 chmod +x "$T/fake-codex-chat"
-run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/home" CODEX_BIN="$T/fake-codex-chat" QWEN_NOPROGRESS_S=4 QWEN_TOTAL_DEADLINE_S=60
+run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/home" CODEX_BIN="$T/fake-codex-chat" QWEN_NOPROGRESS_S=4 QWEN_NOFILE_S=0 QWEN_TOTAL_DEADLINE_S=60
 [ "$RC" = 0 ] && ok "codex writing only events (8+ s > 4 s, no file change) is not no-progress" || bad "codex chatter rc=$RC"
 run hang QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/home" QWEN_NOPROGRESS_S=3 QWEN_TOTAL_DEADLINE_S=50
 [ "$RC" = 11 ] && ok "control: a silent codex is still no-progress" || bad "silent codex rc=$RC"
@@ -363,7 +371,7 @@ grep -q -- '-s read-only' "$T/out-$N/seen-args" && ! grep -q -- 'workspace-write
 xargs_=()
 
 echo "no-progress: worktree changes OR session growth"
-run session QWEN_NOPROGRESS_S=5 QWEN_TOTAL_DEADLINE_S=60
+run session QWEN_NOPROGRESS_S=5 QWEN_NOFILE_S=0 QWEN_TOTAL_DEADLINE_S=60
 [ "$RC" = 0 ] && ok "a run that only grows its session (no file changes, 9+ s > 5 s) is not no-progress" || bad "session growth rc=$RC"
 run hang QWEN_NOPROGRESS_S=0 QWEN_TOTAL_DEADLINE_S=4
 [ "$RC" = 12 ] && ok "QWEN_NOPROGRESS_S=0 disables it" || bad "noprogress=0 rc=$RC"
@@ -378,6 +386,12 @@ env PI_BIN="$T/fake-pi-build" QWEN_SKIP_PROBE=1 QWEN_POLL_S=1 QWEN_NOPROGRESS_S=
   bash "$HERE/run-qwen-agent.sh" -C "$T/wt2" -p x -k "$T/key" -o "$T/out-prune" >/dev/null 2>&1; RC=$?
 [ "$RC" = 11 ] && ok "writes under node_modules/ and build/ are not progress" || bad "prune rc=$RC"
 rm -rf "$T/wt2" "$T/fake-pi-build"
+
+run sessloop QWEN_NOPROGRESS_S=30 QWEN_NOFILE_S=4 QWEN_TOTAL_DEADLINE_S=60
+if [ "$RC" = 11 ] && grep -q 'outcome=no-progress' "$T/out-$N/outcome.txt" && grep -q 'QWEN_NOFILE_S' "$T/out-$N/transcript.log"
+then ok "QWEN_NOFILE_S: a session that keeps growing but never touches the worktree ends as no-progress (11)"; else bad "nofile rc=$RC"; fi
+xargs_=(-r); run sessloop QWEN_NOFILE_S=3 QWEN_TOTAL_DEADLINE_S=6; xargs_=()
+[ "$RC" = 12 ] && ok "QWEN_NOFILE_S does not apply in read-only mode (the total deadline ends it)" || bad "nofile in read-only rc=$RC"
 
 echo "recursion guard"
 run ok QWEN_AGENT_DEPTH=1
@@ -410,6 +424,17 @@ if command -v flock >/dev/null 2>&1; then
   for p in "${slotpids[@]}"; do kill -TERM "$p" 2>/dev/null; done; wait "${slotpids[@]}" 2>/dev/null
   run ok QWEN_SLOTS=2 QWEN_SLOT_DIR="$SD"
   [ "$RC" = 0 ] && ok "slots are free again once the holders end" || bad "slots not released rc=$RC"
+  # a stray background process left by the agent must not keep the slot after a normal exit (fd 9 is closed for the agent)
+  for h in pi codex; do
+    SDL="$T/slots-leak-$h"; HX=(); [ "$h" = codex ] && HX=(QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/home")
+    run leak QWEN_SLOTS=1 QWEN_SLOT_DIR="$SDL" ${HX[@]+"${HX[@]}"}; first=$RC; LP=$(cat "$T/out-$N/child.pid")
+    if kill -0 "$LP" 2>/dev/null; then
+      run ok QWEN_SLOTS=1 QWEN_SLOT_DIR="$SDL" QWEN_SLOT_WAIT_S=3 ${HX[@]+"${HX[@]}"}
+      if [ "$first" = 0 ] && [ "$RC" = 0 ] && ! grep -q 'waiting up to' "$T/out-$N/se" && kill -0 "$LP" 2>/dev/null
+      then ok "$h harness: a leftover background process (still running) does not keep the slot; the next run gets it with no wait"; else bad "$h slot leak: first=$first second=$RC"; fi
+    else bad "$h leak stand-in: the child is not running"; fi
+    kill "$LP" 2>/dev/null
+  done
 else echo "  skip: no flock command (slots are off by default and run unlimited without it)"; fi
 
 echo "bwrap confinement"
@@ -440,6 +465,11 @@ if command -v bwrap >/dev/null 2>&1 && bwrap --ro-bind / / --dev /dev --proc /pr
       && git -C "$G/repo" worktree add -q -b wtb "$G/wtree"
     WT="$G/wtree" run commit QWEN_CONFINE=bwrap FAKE_OUTSIDE="$OUTSIDE"
     if [ "$RC" = 0 ] && [ "$(git -C "$G/repo" log -1 --format=%s wtb)" = viabwrap ]; then ok "bwrap + git worktree: commit in the worktree works"; else bad "git worktree commit rc=$RC: $(cat "$T/out-$N/commit-out" 2>/dev/null)"; fi
+    WT="$G/wtree" run gitprobe QWEN_CONFINE=bwrap FAKE_GD="$G/repo/.git"
+    exp=$(printf 'hooks=blocked\nconfig=blocked\ninfo=blocked')
+    if [ "$RC" = 0 ] && [ "$(cat "$T/out-$N/gitprobe")" = "$exp" ] && [ -f "$G/wtree/g.txt" ] && ! [ -e "$G/repo/.git/hooks/pre-commit" ] \
+      && [ "$(git -C "$G/repo" log -1 --format=%s wtb)" = viabwrap ] && [ "$(git -C "$G/repo" show --stat --format=%s wtb | grep -c g.txt)" = 1 ]
+    then ok "bwrap + git worktree: hooks, config and info of the main repo are read-only, commit still works"; else bad "git ro overlays rc=$RC: $(tr '\n' ' ' < "$T/out-$N/gitprobe" 2>/dev/null) $(cat "$T/out-$N/commit-out" 2>/dev/null)"; fi
   else echo "  skip: no git"; fi
   run child QWEN_CONFINE=bwrap QWEN_NOPROGRESS_S=50 QWEN_TOTAL_DEADLINE_S=3
   if [ "$RC" = 12 ] && gone "$T/out-$N/child.pid"; then ok "bwrap: the agent tree is still killed at the deadline"; else bad "bwrap deadline rc=$RC"; fi
