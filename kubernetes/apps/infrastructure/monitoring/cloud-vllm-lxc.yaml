@@ -68,3 +68,8 @@ spec:
           replacement: cloud-vllm-lxc
         - sourceLabels: [__meta_kubernetes_endpoint_hostname]
           targetLabel: nodename
+        # EndpointSlice discovery names the hostname differently; this second rule only applies when that
+        # label is non-empty, so `nodename` survives a switch of the ServiceMonitor to EndpointSlices.
+        - sourceLabels: [__meta_kubernetes_endpointslice_endpoint_hostname]
+          regex: (.+)
+          targetLabel: nodename

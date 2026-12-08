@@ -90,6 +90,8 @@ tests:
     input_series:
       - series: 'vllm:spec_decode_num_draft_tokens_total{job="cloud-vllm-lxc", instance="192.168.0.27:9100", nodename="cloud1"}'
         values: "1000+500x60"
+      - series: 'vllm:num_requests_running{job="cloud-vllm-lxc", instance="192.168.0.27:9100", nodename="cloud1"}'
+        values: "1+0x60"
       - series: 'vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm-lxc", instance="192.168.0.27:9100", nodename="cloud1", position="0"}'
         values: "500+125x60"
       - series: 'vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm-lxc", instance="192.168.0.27:9100", nodename="cloud1", position="1"}'
@@ -129,6 +131,8 @@ tests:
     input_series:
       - series: 'vllm:spec_decode_num_draft_tokens_total{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3"}'
         values: "1000+500x60"
+      - series: 'vllm:num_requests_running{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3"}'
+        values: "1+0x60"
       - series: 'vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3", position="0"}'
         values: "500+125x60"
       - series: 'vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3", position="1"}'
@@ -143,6 +147,8 @@ tests:
     input_series:
       - series: 'vllm:spec_decode_num_draft_tokens_total{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3"}'
         values: "90000+0x60"
+      - series: 'vllm:num_requests_running{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3"}'
+        values: "1+0x60"
       - series: 'vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3", position="0"}'
         values: "20000+0x60"
       - series: 'vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3", position="1"}'
@@ -157,6 +163,8 @@ tests:
     input_series:
       - series: 'vllm:spec_decode_num_draft_tokens_total{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3"}'
         values: "1000+20x60"
+      - series: 'vllm:num_requests_running{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3"}'
+        values: "1+0x60"
       - series: 'vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3", position="0"}'
         values: "500+5x60"
       - series: 'vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3", position="1"}'
@@ -172,11 +180,13 @@ tests:
     name: the series vanish while later positions were frozen (file deleted at night) - no page
     input_series:
       - series: 'vllm:spec_decode_num_draft_tokens_total{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3"}'
-        values: "1000+500x30 _x40"
+        values: "1000+500x30 stale _x39"
+      - series: 'vllm:num_requests_running{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3"}'
+        values: "1+0x30 stale _x39"
       - series: 'vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3", position="0"}'
-        values: "500+125x30 _x40"
+        values: "500+125x30 stale _x39"
       - series: 'vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3", position="1"}'
-        values: "100+0x30 _x40"
+        values: "100+0x30 stale _x39"
     alert_rule_test:
       # firing while the engine is up and frozen ...
       - eval_time: 28m
@@ -203,6 +213,8 @@ tests:
     input_series:
       - series: 'vllm:spec_decode_num_draft_tokens_total{job="cloud-vllm", instance="192.168.0.28:18020", nodename="cloud2"}'
         values: "1000+500x40"
+      - series: 'vllm:num_requests_running{job="cloud-vllm", instance="192.168.0.28:18020", nodename="cloud2"}'
+        values: "1+0x40"
       - series: 'vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm", instance="192.168.0.28:18020", nodename="cloud2", position="0"}'
         values: "500+125x40"
       - series: 'vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm", instance="192.168.0.28:18020", nodename="cloud2", position="1"}'
@@ -223,54 +235,126 @@ tests:
         alertname: VLLMSpecDecodeFrozenPositions
         exp_alerts: []
 
-  # ------------------------------------------------ stale textfile
+  # Review finding (#2199): increase(...[10m]) keeps reading old samples after a series disappears, so
+  # without the liveness gate an alert that is PENDING when the engine stops would still cross `for` and
+  # fire. Frozen from t=20 (pending until t=25); every series goes stale at t=22 (model unloaded, file
+  # deleted). No firing at any of the following 1-9 minutes (t=23..31), nor later.
   - interval: 1m
-    name: a textfile whose mtime stops moving fires after 5m, a fresh one does not
+    name: series removed while the frozen alert is pending - never fires afterwards
     input_series:
-      # node_exporter reports the mtime as epoch seconds; with 1m steps "0+60x" tracks time().
-      - series: 'node_textfile_mtime_seconds{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3", file="vllm.prom"}'
-        values: "0+60x10 540+0x40"
-      - series: 'node_textfile_mtime_seconds{job="cloud-vllm-lxc", instance="192.168.0.27:9100", nodename="cloud1", file="vllm.prom"}'
-        values: "0+60x50"
-      # another textfile in the same directory is not this alert's business
-      - series: 'node_textfile_mtime_seconds{job="cloud-vllm-lxc", instance="192.168.0.27:9100", nodename="cloud1", file="other.prom"}'
-        values: "0+0x50"
+      - series: 'vllm:spec_decode_num_draft_tokens_total{job="cloud-vllm-lxc", instance="192.168.0.27:9100", nodename="cloud1"}'
+        values: "1000+500x22 stale _x40"
+      - series: 'vllm:num_requests_running{job="cloud-vllm-lxc", instance="192.168.0.27:9100", nodename="cloud1"}'
+        values: "1+0x22 stale _x40"
+      - series: 'vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm-lxc", instance="192.168.0.27:9100", nodename="cloud1", position="0"}'
+        values: "500+125x22 stale _x40"
+      - series: 'vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm-lxc", instance="192.168.0.27:9100", nodename="cloud1", position="1"}'
+        values: "100+40x10 500+0x12 stale _x40"
     alert_rule_test:
-      - eval_time: 8m
-        alertname: VLLMTextfileStale
+      - eval_time: 21m
+        alertname: VLLMSpecDecodeFrozenPositions
         exp_alerts: []
-      # stale (>120s) from t=12m, still pending until t=17m
-      - eval_time: 15m
-        alertname: VLLMTextfileStale
+      - eval_time: 23m
+        alertname: VLLMSpecDecodeFrozenPositions
         exp_alerts: []
       - eval_time: 25m
-        alertname: VLLMTextfileStale
+        alertname: VLLMSpecDecodeFrozenPositions
+        exp_alerts: []
+      - eval_time: 28m
+        alertname: VLLMSpecDecodeFrozenPositions
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: VLLMSpecDecodeFrozenPositions
+        exp_alerts: []
+
+  - interval: 1m
+    name: the cloud2 twin is gated the same way (series removed while pending)
+    input_series:
+      - series: 'vllm:spec_decode_num_draft_tokens_total{job="cloud-vllm", instance="192.168.0.28:18020", nodename="cloud2"}'
+        values: "1000+500x22 stale _x40"
+      - series: 'vllm:num_requests_running{job="cloud-vllm", instance="192.168.0.28:18020", nodename="cloud2"}'
+        values: "1+0x22 stale _x40"
+      - series: 'vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm", instance="192.168.0.28:18020", nodename="cloud2", position="0"}'
+        values: "500+125x22 stale _x40"
+      - series: 'vllm:spec_decode_num_accepted_tokens_per_pos_total{job="cloud-vllm", instance="192.168.0.28:18020", nodename="cloud2", position="1"}'
+        values: "100+40x10 500+0x12 stale _x40"
+    alert_rule_test:
+      - eval_time: 24m
+        alertname: VLLMSpecDecodeFrozenPositionsCloud2
+        exp_alerts: []
+      - eval_time: 29m
+        alertname: VLLMSpecDecodeFrozenPositionsCloud2
+        exp_alerts: []
+
+  # ------------------------------------------------ collector heartbeat
+  # vllm_textfile_collector_last_run_timestamp_seconds is the collector's own epoch-seconds heartbeat;
+  # with 1m steps "0+60xN" tracks time().
+  - interval: 1m
+    name: a fresh heartbeat does not fire
+    input_series:
+      - series: 'vllm_textfile_collector_last_run_timestamp_seconds{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3"}'
+        values: "0+60x60"
+      - series: 'vllm_textfile_collector_model_ready{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3"}'
+        values: "1+0x60"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: VLLMTextfileCollectorStale
+        exp_alerts: []
+
+  - interval: 1m
+    name: a stale heartbeat fires after 5m (older than 300s), skew inside 300s does not
+    input_series:
+      # stops at t=10m: age exceeds 300s from t=15m, pending until t=20m
+      - series: 'vllm_textfile_collector_last_run_timestamp_seconds{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3"}'
+        values: "0+60x10 540+0x50"
+      # a heartbeat running 4 minutes behind the clock (post power-on skew) stays quiet
+      - series: 'vllm_textfile_collector_last_run_timestamp_seconds{job="cloud-vllm-lxc", instance="192.168.0.27:9100", nodename="cloud1"}'
+        values: "-240+60x60"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: VLLMTextfileCollectorStale
+        exp_alerts: []
+      - eval_time: 19m
+        alertname: VLLMTextfileCollectorStale
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: VLLMTextfileCollectorStale
         exp_alerts:
           - exp_labels:
               severity: warning
               job: cloud-vllm-lxc
               instance: 192.168.0.26:9100
               nodename: cloud3
-              file: vllm.prom
             exp_annotations:
-              summary: "vLLM metrics file on cloud3 (192.168.0.26:9100) has not been updated for over 2 minutes"
-              description: "vllm.prom in the textfile directory of 192.168.0.26:9100 has not been rewritten for more than 2 minutes, so the vllm:* series are frozen at old values and the vLLM alerts for this host are blind. In the LXC: systemctl status llama-swap-vllm-textfile.timer llama-swap-vllm-textfile.service and journalctl -u llama-swap-vllm-textfile (cloudlab runbook cloud-gpu-cluster.md section 19)."
+              summary: "vLLM textfile collector on cloud3 (192.168.0.26:9100) has not run for over 5 minutes"
+              description: "The vLLM textfile collector in the LXC at 192.168.0.26:9100 has not written its heartbeat for more than 5 minutes, so the vllm:* series are frozen or missing and the vLLM alerts for this host are blind. In the LXC: systemctl status llama-swap-vllm-textfile.timer llama-swap-vllm-textfile.service and journalctl -u llama-swap-vllm-textfile (cloudlab runbook cloud-gpu-cluster.md section 19)."
 
   - interval: 1m
-    name: no file (model not loaded, or the host is off for the night) is not stale
+    name: model not ready with a fresh heartbeat is normal and does not fire
     input_series:
-      # the file existed for 10 minutes, then the collector deleted it: the series end
-      - series: 'node_textfile_mtime_seconds{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3", file="vllm.prom"}'
-        values: "0+60x10 _x60"
+      - series: 'vllm_textfile_collector_last_run_timestamp_seconds{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3"}'
+        values: "0+60x60"
+      - series: 'vllm_textfile_collector_model_ready{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3"}'
+        values: "0+0x60"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: VLLMTextfileCollectorStale
+        exp_alerts: []
+
+  - interval: 1m
+    name: host off (series gone, target down) does not fire - the night
+    input_series:
+      - series: 'vllm_textfile_collector_last_run_timestamp_seconds{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3"}'
+        values: "0+60x10 stale _x60"
       - series: 'up{job="cloud-vllm-lxc", instance="192.168.0.26:9100", nodename="cloud3"}'
         values: "1+0x10 0+0x60"
     alert_rule_test:
       - eval_time: 10m
-        alertname: VLLMTextfileStale
+        alertname: VLLMTextfileCollectorStale
         exp_alerts: []
       - eval_time: 30m
-        alertname: VLLMTextfileStale
+        alertname: VLLMTextfileCollectorStale
         exp_alerts: []
       - eval_time: 70m
-        alertname: VLLMTextfileStale
+        alertname: VLLMTextfileCollectorStale
         exp_alerts: []
