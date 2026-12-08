@@ -613,14 +613,26 @@ The items that waited on calendar time were closed on evidence available now. Ea
 - **B2, the compaction point, verified offline:**
   - A local stub server reported chosen `usage.prompt_tokens` to opencode 1.18.30 running the recipe's template. No GPU
     was used.
-  - At 200,000 tokens opencode sent its summarization request before the next turn. At 190,000 it did not.
-  - That matches context 245,760 minus output 49,152, which is 196,608. B2 is complete.
+  - Four probes run in Docker Compose pinned the trigger. opencode compacts when the last turn's prompt plus
+    completion tokens exceed **196,608**: at 196,600 it did not, at 196,610 it did.
+  - That is context 245,760 minus output 49,152. Earlier probes at 190,000 (no) and 200,000 (yes) agree. B2 is
+    complete.
 - **A4, closed on the journal since the retirement:** 1,967 requests from 12-07 19:21Z to 12-08 09:58Z.
   - 0 requests reached the `.45`/`.46` accounts.
-  - The one `-ailab` request was the deliberate `MODEL_NOT_FOUND` proof at 07:26Z.
-  - qwen: 990 requests, of which 982 completed. 4 were cancelled: 3 by the nightly eval at 06:40Z and 1 a workstation
-    run stopped on purpose. 4 failed: the proof, and 3 `INVALID_REQUEST` from dev-worker-1's Codex at 08:29-08:37Z,
-    which is the 146-tool cap that #2206 fixed.
+  - The one `-ailab` request was the deliberate `MODEL_NOT_FOUND` proof at 07:26Z. It is a qwen model, so the same
+    request is also one of the 4 qwen failures below. That is one request, counted in both views.
+  - qwen: 990 requests, of which 982 completed.
+  - 4 were cancelled:
+    - 3 by the nightly eval. They started between 06:40:11 and 06:41:21Z and all ended at 06:42:03Z, after 42 s, 92 s
+      and 112 s. The run cancelled the calls it still had in flight; no call reached the 300 s per-call deadline.
+    - 1 was a workstation run stopped on purpose.
+  - 4 failed:
+    - the proof;
+    - 3 `INVALID_REQUEST` from dev-worker-1's Codex at 08:29-08:37Z. That is the 146-tool cap. They came before #2206
+      (merged 09:39Z, then converged to all four workers). dev-worker-1 has had no failures since.
+  - Outside the window, at 10:17-10:18Z: 4 requests from dev-worker-4's key (model alias `qwen-27b`) were rejected
+    with `UNSUPPORTED_PARAMETER: include`. They are Responses-API requests; a chat request just before them completed.
+    The cause is not the tool cap, and the client was not running when checked. It is a follow-up.
   - The monitor is the existing router alerts. There is no separate 7-day soak.
 - **B4, closed:**
   - #3472 merged: every eval lane goes through the router, and the summarizer fix is in.
@@ -638,11 +650,20 @@ The items that waited on calendar time were closed on evidence available now. Ea
   | median prompt per request | 37.3k tokens | 25.1k tokens |
   | tools; schema tokens | 9; ~5.0k | 4; ~0.9k |
   | side requests | 1 (title) | 0 |
-  | runbook2 | 8-min cap, 0 files | 8-min cap, 0 files |
+  | runbook2 | 8-min cap, 0 files: inconclusive | 8-min cap, 0 files: inconclusive |
 
-  - Pi sends at most 32,000 output tokens per reply: `Math.min(model.maxTokens, 32000)` in `pi-ai`. B2 recorded one
-    reply of 32,157 tokens.
-  - The recipe stays on opencode. A switch to Pi would be its own change, decided on an analysis of that cap.
+  - runbook2 is not a tie. Both runs were still inside one long model request when the cap hit. This brief needs
+    replies of up to ~32k tokens, as B2 recorded, so 8 minutes is too short for it.
+  - The A/B installed `@mariozechner/pi-coding-agent` 0.73.1. That package is deprecated, frozen since 2026-05-07,
+    and caps output at 32,000 tokens (`pi-ai/dist/providers/simple-options.js:4`, `Math.min(model.maxTokens,
+    32000)`).
+  - The successor `@earendil-works/pi-ai` dropped the cap in 0.74.1. On `@earendil-works/pi-coding-agent` 1.8.0,
+    `maxTokens: 49152` in `models.json` puts `max_tokens` 49152 on the wire (checked with a logging proxy).
+  - 1.8.0 needs one more setting: `compaction.reserveTokens` 77824. Otherwise it compacts only at 245,760 tokens and
+    shrinks `max_tokens` from about 185k tokens of context onward.
+  - The recipe stays on opencode for now. A switch to Pi 1.8.0 is a separate change: about 8 files in
+    `scripts/qwen-subagent/`. It needs a polling2 re-run on 1.8.0 and the owner's approval to install Pi on the
+    workstation.
 - **Still open, owner decisions:**
   - The QNAP model files.
   - Releasing `.45`/`.46`. They stay reserved until 2027-01-07, as planned.
