@@ -12,6 +12,8 @@ data "talos_machine_configuration" "cp" {
 }
 
 locals {
+  # The edge registry's LAN view (scripts/edge/render.py): the VIP and the cluster_access hosts.
+  edge_lan = jsondecode(file("${path.module}/../edge/lan-hosts.json"))
   cp_patches = {
     for k, v in var.control_planes : k => templatefile("${path.module}/machine-config/controlplane.yaml.tftpl", {
       node_ip            = v.ip
@@ -24,6 +26,8 @@ locals {
       storage_tier       = v.storage_tier                          # WS2: node label for fast-storage workload affinity
       cp_ips             = [for _, c in var.control_planes : c.ip] # etcd ingress allow-list
       install_image      = "factory.talos.dev/nocloud-installer/${talos_image_factory_schematic.this.id}:${var.talos_version}"
+      edge_vip           = local.edge_lan.vip
+      cluster_hosts      = local.edge_lan.cluster_hosts
     })
   }
 }

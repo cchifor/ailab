@@ -33,6 +33,8 @@ locals {
   install_schematics = {
     "agent-node-3" = local.schematics.kata_gvisor
   }
+  # The edge registry's LAN view (scripts/edge/render.py): the VIP and the cluster_access hosts.
+  edge_lan = jsondecode(file("${path.module}/../../edge/lan-hosts.json"))
   worker_patches = {
     for k, v in var.agent_nodes : k => templatefile("${path.module}/machine-config/worker.yaml.tftpl", {
       node_ip            = v.ip
@@ -42,6 +44,8 @@ locals {
       host_ip            = v.host_ip              # WS2/ADR 0011: next-hop (this node's Proxmox host) for the TB storage /32 route
       storage_service_ip = var.storage_service_ip # QNAP NFS/iSCSI service IP on the storage fabric
       install_image      = "factory.talos.dev/nocloud-installer/${lookup(local.install_schematics, k, data.terraform_remote_state.infra.outputs.schematic_id)}:${var.talos_version}"
+      edge_vip           = local.edge_lan.vip
+      cluster_hosts      = local.edge_lan.cluster_hosts
     })
   }
   # The nodes whose schematic carries the sandbox runtimes (kata-containers + gvisor), derived from
