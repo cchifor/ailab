@@ -542,7 +542,7 @@ evidence.
 - **Result:** prefill is compute-bound at about 1,250-1,500 tok/s, whatever the chunk size. A larger chunk only
   lengthens the step that every decoding stream waits on.
 - **Rolled back:** the production config is restored (996 blocks again), the router is back to rev 2907 (identical to
-  2905), and cloud1 was gated after re-enabling it.
+  2905), and cloud1 was gated after re-enabling it: `qwen-cloud1` PASS at 3 pairs, 08:26Z.
 - **The eval timeouts are fixed by B4's compaction, not by this flag.**
 - **Follow-up, not in this plan:** even at 2048, concurrent streams stall about 1.7 s per token while a long prompt
   prefills. A smaller budget (e.g. 1024) could trade some TTFT for interactivity; it needs its own measurement and the
