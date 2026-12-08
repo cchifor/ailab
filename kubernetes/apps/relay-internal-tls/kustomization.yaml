@@ -53,7 +53,6 @@ resources:
 - network-policy.yaml
 - upstream-ingress.yaml
 - environment-cilium.yaml
-- relay-worker-cilium-nodeconfig.yaml
 # Hashed names: a Caddyfile or reloader change rolls the Pods.
 configMapGenerator:
 - name: relay-hub-tls-caddy

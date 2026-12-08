@@ -19,15 +19,17 @@
 ipam:
   mode: kubernetes
 kubeProxyReplacement: true
-# Socket load balancing is MEANT to be OFF (Workbricks OR-13). The chart renders bpf-lb-sock: "false",
-# BUT with kubeProxyReplacement: true Cilium 1.19.8 runs socket LB anyway, with FULL coverage
-# (`cilium-dbg status --verbose`: "Socket LB: Enabled, Coverage: Full", checked 2026-12-08), so this
-# key alone does not protect gVisor/Kata pods. The gVisor relay-worker pool is fixed per node by
-# CiliumNodeConfig kubernetes/apps/relay-internal-tls/relay-worker-cilium-nodeconfig.yaml
-# (bpf-lb-sock-hostns-only); converging the cluster on hostNamespaceOnly: true is a separate change. With it on, gVisor and Kata pods cannot reach ClusterIP
-# Services: their sockets live in the sandbox's own kernel, which Cilium's cgroup hooks never see
-# (Workbricks spike 5, 2026-10-21). If it is ever needed, also set hostNamespaceOnly: true, which
-# keeps socket LB to the host namespace and leaves pods on the per-packet datapath.
+# Socket load balancing: with kubeProxyReplacement: true Cilium enables every KPR feature, socket LB included,
+# and honors socketLB.enabled only when KPR is false or partial. This is documented Cilium behavior, not a chart
+# quirk, so a chart bump will not change it: `cilium-dbg status --verbose` reports "Socket LB: Enabled, Coverage:
+# Full" on every node (checked 2026-12-08) even though this file renders bpf-lb-sock: "false". Full socket LB
+# breaks Services for gVisor and Kata Pods (their sockets live in the sandbox's own kernel, which the cgroup hooks
+# never see; Workbricks spike 5, 2026-10-21). The control that matters is hostNamespaceOnly, which keeps socket LB
+# to the host namespace and leaves Pods on the per-packet datapath. The gVisor relay-worker pool gets it per node
+# (CiliumNodeConfig relay-worker-socklb-hostns, kubernetes/infra/agent-nodes/relay-workers.tf); setting
+# socketLB.hostNamespaceOnly: true here for the whole cluster (Kata on agent-node-3 too) is a pending change.
+# The enabled: false pin below is therefore INEFFECTIVE while kubeProxyReplacement is true; it is kept only so the
+# rendered cilium-config stays byte-stable across hops.
 socketLB:
   enabled: false
 k8sServiceHost: localhost

@@ -120,6 +120,33 @@ output "relay_worker_vms" {
   } }
 }
 
+# Socket LB to the host namespace only on this pool, so relay-gvisor Pods get Cilium's per-packet service LB.
+# With kubeProxyReplacement: true Cilium enables every KPR feature, socket LB included (socketLB.enabled is honored
+# only when KPR is false/partial), so the cluster runs socket LB with FULL coverage ("Socket LB Coverage: Full" in
+# `cilium-dbg status --verbose`). Full socket LB compiles the per-packet ClusterIP lookup out of bpf_lxc, and gVisor's
+# netstack never makes the host connect() that socket LB hooks: relay-gvisor Pods reached pod IPs but no Service
+# (2026-12-08, Relay ailab-k8s-1 qualification "could not reach cluster DNS TCP 53"). bpf-lb-sock-hostns-only keeps
+# socket LB for the host namespace and restores per-packet LB for this node's Pods; netstack stays.
+# MUST stay in kube-system: the agent reads cilium-node-config:kube-system only (--config-sources); anywhere else it
+# is silently ignored. A node applies it when its cilium agent Pod is re-created. Cluster-wide convergence
+# (socketLB.hostNamespaceOnly in kubernetes/infra/bootstrap/cilium-values.yaml) is a separate change.
+resource "kubernetes_manifest" "relay_worker_socklb_hostns" {
+  count = length(var.relay_worker_nodes) > 0 ? 1 : 0
+  manifest = {
+    apiVersion = "cilium.io/v2"
+    kind       = "CiliumNodeConfig"
+    metadata   = { name = "relay-worker-socklb-hostns", namespace = "kube-system" }
+    spec = {
+      nodeSelector = { matchLabels = { "ailab.io/relay-worker-pool" = "true" } }
+      defaults     = { "bpf-lb-sock-hostns-only" = "true" }
+    }
+  }
+  # First applied live on 2026-12-08 (server-side, field manager kustomize-controller) and imported into state.
+  field_manager {
+    force_conflicts = true
+  }
+}
+
 # Dedicated class; it cannot select the existing protected agent nodes.
 resource "kubernetes_manifest" "relay_gvisor" {
   count = length(var.relay_worker_nodes) > 0 ? 1 : 0
