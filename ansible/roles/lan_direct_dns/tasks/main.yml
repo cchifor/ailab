@@ -19,7 +19,11 @@
   ansible.builtin.blockinfile:
     path: /etc/hosts
     marker: "# {mark} lan_direct_dns: kubernetes/edge/lan-hosts.json (ansible/roles/lan_direct_dns)"
-    block: "{{ lan_direct_dns_doc.vip }} {{ lan_direct_dns_doc.hosts | join(' ') }}"
+    # One line per name: on a shared line resolvers report the FIRST name as every name's canonical one.
+    block: |-
+      {% for h in lan_direct_dns_doc.hosts %}
+      {{ lan_direct_dns_doc.vip }} {{ h }}
+      {% endfor %}
     state: present
   when: lan_direct_dns_enabled | bool
 
