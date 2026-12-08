@@ -87,6 +87,40 @@ class RegistrySchema(unittest.TestCase):
         reg["hosts"]["prometheus"]["edge"] = "direct"
         self.assertEqual(render.validate(reg), [])
 
+    def test_cluster_access_only_on_native_nongated_nonadmin_hosts(self):
+        self.assert_rejected(lambda r: r["hosts"]["proxmox"].update(cluster_access=True),
+                             "cluster_access is refused on an access_gated host")
+        self.assert_rejected(lambda r: r["hosts"]["vault"].update(cluster_access=True),
+                             "cluster_access is refused on an admin-tier host")
+        self.assert_rejected(lambda r: r["hosts"]["specpulse"].update(cluster_access=True),
+                             "cluster_access is refused on an admin-tier host")
+        self.assert_rejected(lambda r: r["hosts"]["status"].update(cluster_access=True),
+                             "cluster_access needs auth native")
+        self.assert_rejected(lambda r: r["hosts"]["router"].update(cluster_access="yes"),
+                             "cluster_access: must be a bool")
+        reg = raw()
+        self.assertEqual(sorted(n for n, h in reg["hosts"].items() if h.get("cluster_access")), ["relay", "router"])
+
+    def test_cluster_access_needs_lan_dns(self):
+        self.assert_rejected(lambda r: r["hosts"]["router"].update(lan_dns=False), "needs lan_dns: true")
+
+    def test_cluster_access_stays_valid_in_the_direct_emergency_variant(self):
+        # edge_default: direct (the runbook's switch) must still validate; a direct host has no source gate,
+        # so the flag is inert there and the cluster matcher is not used by the direct router handler.
+        reg = raw()
+        reg["edge_default"] = "direct"
+        self.assertEqual(render.validate(reg), [])
+        for name in ("router", "relay"):
+            reg2 = raw()
+            reg2["hosts"][name]["edge"] = "direct"
+            self.assertEqual(render.validate(reg2), [])
+
+    def test_cluster_sources_are_cidrs_and_disjoint_from_the_lan(self):
+        self.assert_rejected(lambda r: r.update(cluster_sources=["nope"]), "is not a CIDR")
+        self.assert_rejected(lambda r: r.update(cluster_sources=[]), "cluster_sources")
+        self.assert_rejected(lambda r: r.update(cluster_sources=["192.168.0.0/24"]), "overlaps the LAN tier")
+        self.assert_rejected(lambda r: r.update(cluster_sources=["192.168.50.64/26"]), "overlaps the LAN tier")
+
     def test_authelia_needs_group(self):
         self.assert_rejected(lambda r: r["hosts"]["dsh"].pop("authelia_group"), "needs authelia_group")
 
@@ -310,6 +344,15 @@ class LanHosts(unittest.TestCase):
         self.assertIn(f"router.{reg['zone']}", doc["hosts"])
         self.assertTrue(all(not h["lan_dns"] for n, h in reg["hosts"].items() if f"{n}.{reg['zone']}" not in doc["hosts"]))
 
+    def test_cluster_hosts_are_exactly_the_cluster_access_hosts_and_a_subset(self):
+        import json
+        reg = committed()
+        doc = json.loads(render.render_lan_hosts(reg))
+        want = sorted(f"{n}.{reg['zone']}" for n, h in reg["hosts"].items() if h.get("cluster_access"))
+        self.assertEqual(doc["cluster_hosts"], want)
+        self.assertEqual(want, ["relay.chifor.me", "router.chifor.me"])
+        self.assertTrue(set(doc["cluster_hosts"]) <= set(doc["hosts"]))
+
     def test_check_fails_when_the_file_is_stale(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:
@@ -508,10 +551,41 @@ class Rendering(unittest.TestCase):
     def test_admin_surfaces_use_the_admin_tier(self):
         direct = self.site("https://:8443 {")
         for name, matcher in (("dsh", "@not_admin"), ("dw1", "@not_admin"), ("proxmox", "@not_admin"),
-                              ("router", "@not_lan"), ("git", "@not_lan")):
+                              ("router", "@not_lan_or_cluster"), ("git", "@not_lan")):
             block = direct[direct.index(f"handle @h_{name} {{"):]
             block = block[:block.index("\n\t\t}\n")]
             self.assertIn(f"respond {matcher} 403", block, name)
+
+    def test_cluster_tier_only_on_router_and_relay_direct_handlers(self):
+        direct = self.site("https://:8443 {")
+        self.assertIn("@not_lan_or_cluster not remote_ip ", direct)
+        self.assertTrue(direct[direct.index("@not_lan_or_cluster"):].split("\n")[0].endswith(" 10.244.0.0/16"))
+        for name in sorted(self.reg["hosts"]):
+            ident = name.replace("-", "_")
+            block = direct[direct.index(f"handle @h_{ident} {{"):]
+            block = block[:block.index("\n\t\t}\n")]
+            self.assertEqual("respond @not_lan_or_cluster 403" in block, name in ("router", "relay"), name)
+        for name in ("sso", "git"):
+            block = direct[direct.index(f"handle @h_{name} {{"):]
+            self.assertNotIn("not_lan_or_cluster", block[:block.index("\n\t\t}\n")])
+
+    def test_tunnel_and_redirect_listeners_know_nothing_of_the_cluster_tier(self):
+        self.assertNotIn("not_lan_or_cluster", self.site("http://:8080 {"))
+        self.assertNotIn("not_lan_or_cluster", self.site("http://:8081 {"))
+
+    def test_tunnel_router_handler_is_unchanged_by_cluster_access(self):
+        def handler(text):
+            t = text[text.index("http://:8080 {"):]
+            t = t[t.index("handle @h_router {"):]
+            return t[:t.index("\n\t\t}\n")]
+        reg = committed()
+        base = copy.deepcopy(reg)
+        base["hosts"]["router"].pop("cluster_access")
+        base["hosts"]["relay"].pop("cluster_access")
+        self.assertEqual(handler(render.render(reg)), handler(render.render(base)))
+        self.assertNotIn("not_lan_or_cluster", handler(render.render(reg)))
+        # without any cluster_access host, no cluster matcher is written at all
+        self.assertNotIn("not_lan_or_cluster", render.render(base))
 
     def test_admin_include_must_be_inside_the_lan(self):
         reg = raw()

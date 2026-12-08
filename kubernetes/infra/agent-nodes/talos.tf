@@ -33,6 +33,8 @@ locals {
   install_schematics = {
     "agent-node-3" = local.schematics.kata_gvisor
   }
+  # The edge registry's LAN view (scripts/edge/render.py): the VIP and the cluster_access hosts.
+  edge_lan = jsondecode(file("${path.module}/../../edge/lan-hosts.json"))
   worker_patches = {
     for k, v in var.agent_nodes : k => templatefile("${path.module}/machine-config/worker.yaml.tftpl", {
       node_ip            = v.ip
@@ -42,6 +44,8 @@ locals {
       host_ip            = v.host_ip              # WS2/ADR 0011: next-hop (this node's Proxmox host) for the TB storage /32 route
       storage_service_ip = var.storage_service_ip # QNAP NFS/iSCSI service IP on the storage fabric
       install_image      = "factory.talos.dev/nocloud-installer/${lookup(local.install_schematics, k, data.terraform_remote_state.infra.outputs.schematic_id)}:${var.talos_version}"
+      edge_vip           = local.edge_lan.vip
+      cluster_hosts      = local.edge_lan.cluster_hosts
     })
   }
   # The nodes whose schematic carries the sandbox runtimes (kata-containers + gvisor), derived from
@@ -75,6 +79,8 @@ locals {
 # cluster is already bootstrapped; a worker only needs configuration_apply. The node registers
 # against the VIP and becomes Ready once Cilium schedules its agent DaemonSet onto the new node.
 resource "talos_machine_configuration_apply" "worker" {
+  # The relay worker is NOT in this map: it is talos_machine_configuration_apply.relay_worker
+  # (relay-workers.tf, var.relay_worker_nodes), so it never gets the edge cluster host entries.
   for_each = var.agent_nodes
 
   client_configuration        = data.terraform_remote_state.infra.outputs.client_configuration
@@ -86,6 +92,17 @@ resource "talos_machine_configuration_apply" "worker" {
   )
 
   lifecycle {
+    # lan-hosts.json is rendered by scripts/edge/render.py; refuse a stale or partial file at plan time
+    # rather than pushing it into live node configs.
+    precondition {
+      condition = (
+        can(regex("^([0-9]{1,3}[.]){3}[0-9]{1,3}$", local.edge_lan.vip)) &&
+        can(cidrhost("${local.edge_lan.vip}/32", 0)) &&
+        can(tolist(local.edge_lan.cluster_hosts)) &&
+        alltrue([for h in local.edge_lan.cluster_hosts : can(regex("^[a-z0-9-]+([.][a-z0-9-]+)+$", h))])
+      )
+      error_message = "kubernetes/edge/lan-hosts.json must carry an IPv4 vip and a cluster_hosts list of FQDNs: run `just edge-render`."
+    }
     precondition {
       condition     = alltrue([for k in keys(local.install_schematics) : contains(keys(var.agent_nodes), k)])
       error_message = "local.install_schematics has a key that is not in var.agent_nodes (renamed or mistyped node?): that node would silently get the CP schematic."

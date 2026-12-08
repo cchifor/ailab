@@ -149,7 +149,8 @@ class Fixture:
         for _ in range(20):
             k = random.randrange(256)
             prefixes = {"trusted": f"198.18.{k}", "untrusted": f"198.19.{k}",
-                        "tunnel": f"198.18.{(k + 128) % 256}", "back": f"198.19.{(k + 128) % 256}"}
+                        "tunnel": f"198.18.{(k + 128) % 256}", "back": f"198.19.{(k + 128) % 256}",
+                        "cluster": f"198.18.{(k + 64) % 256}"}
             created = []
             for name, prefix in prefixes.items():
                 r = docker("network", "create", *labels(), "--subnet", f"{prefix}.0/24", f"{P}-{name}", check=False)
@@ -163,15 +164,17 @@ class Fixture:
         else:
             raise RuntimeError("no free 198.18.0.0/15 subnets for the fixture")
         NETS.update(prefixes)
-        PROXY_IP.update({n: f"{prefixes[n]}.10" for n in ("trusted", "untrusted", "tunnel")})
+        PROXY_IP.update({n: f"{prefixes[n]}.10" for n in ("trusted", "untrusted", "tunnel", "cluster")})
         # trusted = an admin-tier device; automation = inside the LAN but in the excluded statics block
         CLIENT_IP.update({"trusted": f"{prefixes['trusted']}.100", "automation": f"{prefixes['trusted']}.20",
                           "excluded": f"{prefixes['trusted']}.99",
-                          "untrusted": f"{prefixes['untrusted']}.20", "tunnel": f"{prefixes['tunnel']}.20"})
+                          "untrusted": f"{prefixes['untrusted']}.20", "tunnel": f"{prefixes['tunnel']}.20",
+                          "cluster": f"{prefixes['cluster']}.20"})
         PROFILE.update({"echo": "http://echo:8080", "echo_tls": "https://echotls:8443", "authelia": "auth:9091",
                         "allow": [f"{prefixes['trusted']}.0/24"], "exclude": [f"{prefixes['trusted']}.99/32"],
                         "admin_exclude": [f"{prefixes['trusted']}.0/27"], "admin_include": [],
-                        "tunnel_trusted": [f"{prefixes['tunnel']}.0/24"]})
+                        "tunnel_trusted": [f"{prefixes['tunnel']}.0/24"],
+                        "cluster": [f"{prefixes['cluster']}.0/24"]})
         for d in ("certs", "config", "openbao-ca", "echocerts"):
             (self.work / d).mkdir()
         (self.work / "openbao-ca" / "ca.crt").write_text("")
@@ -208,7 +211,7 @@ class Fixture:
                "-v", f"{self.work / 'openbao-ca'}:/openbao-ca:ro",
                "-v", f"{RELOADER}:/reloader.sh:ro",
                self.caddy)
-        for net in ("untrusted", "tunnel", "back"):
+        for net in ("untrusted", "tunnel", "cluster", "back"):
             args = ["network", "connect", "--alias", "edgeproxy"]
             if net in PROXY_IP:
                 args += ["--ip", PROXY_IP[net]]
@@ -332,6 +335,13 @@ def suite_committed(reg):
                                                             "True-Client-IP", "Remote-User", "Remote-Groups", "Cdn-Loop"],
                           present={"X-Forwarded-Host": "router.chifor.me"})),
         ("untrusted", direct("router-wan", "router.chifor.me"), lambda r: expect(r, 403)),
+        # cluster tier (pods): router and relay admit it on the direct listener; every other host refuses it
+        ("cluster", direct("router-cluster", "router.chifor.me"),
+         lambda r: expect(r, 200, be("router"), CLIENT_IP["cluster"])),
+        ("cluster", direct("relay-cluster", "relay.chifor.me"), lambda r: expect(r, 200, be("relay"), CLIENT_IP["cluster"])),
+        ("cluster", direct("sso-cluster", "sso.chifor.me"), lambda r: expect(r, 403)),
+        ("cluster", direct("git-cluster", "git.chifor.me"), lambda r: expect(r, 403)),
+        ("cluster", direct("dsh-cluster", "dsh.chifor.me", headers=[["X-Test-Auth", "allow"]]), lambda r: not_backend(r, 403)),
         ("excluded", direct("router-gw", "router.chifor.me"), lambda r: expect(r, 403)),
         # automation (a dev-worker or CI runner): the LAN tier reaches tunnel-mode hosts, never admin surfaces
         ("automation", direct("router-automation", "router.chifor.me"),

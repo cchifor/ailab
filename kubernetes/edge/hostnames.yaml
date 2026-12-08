@@ -12,6 +12,11 @@
 #   auth          native | authelia | none          (none = public content only)
 #   authelia_group                                   (auth: authelia only)
 #   access_gated  true when the host relies on Cloudflare Access while it is in tunnel mode
+#   cluster_access  true admits the cluster tier (cluster_sources: the pod CIDR) on the direct listener,
+#                 besides the LAN; default false. Only for auth: native, non-access_gated, non-admin hosts
+#                 (no private host, no restricted_paths); the tunnel listener is unaffected (standard 5.3).
+#                 These hosts are also listed as cluster_hosts in lan-hosts.json, which the Talos node
+#                 host entries read (they point at the vip)
 #   lan_dns       the gateway serves a local A record -> vip (set once the LAN smoke passed)
 #   backend       url, or respond for a fixed answer; tls_insecure_skip_verify, tls_ca,
 #                 tls_server_name, host_header
@@ -32,7 +37,7 @@ edge_default: tunnel
 force_tunnel: false
 vip: 192.168.0.51
 tunnel_id: f93d9a6a-5172-43d3-8bef-13460ea7607b
-# Source trust is the TCP peer, never a forwarded header, in two tiers (standard 5.3):
+# Source trust is the TCP peer, never a forwarded header, in tiers (standard 5.3):
 #   LAN   = trusted_sources.allow - trusted_sources.exclude: tunnel-mode hosts on the direct
 #           listener and the HTTP redirect;
 #   admin = LAN - admin_sources.exclude + admin_sources.include: private hosts, Access-gated hosts in
@@ -61,6 +66,9 @@ admin_sources:
     - 192.168.0.48/30  # .48-.51
   include:
     - 192.168.0.38/32  # constantin-win-01, the owner's Windows VM
+# The cluster tier: pods, admitted besides the LAN only on hosts with cluster_access: true.
+cluster_sources:
+  - 10.244.0.0/16  # the cluster pod CIDR: pods reach the VIP with their pod IP (measured 2026-12-08)
 # The tunnel listener trusts CF-Connecting-IP only from these peers; its NetworkPolicy admits only
 # the cloudflared pods.
 tunnel_trusted_proxies:
@@ -119,6 +127,7 @@ hosts:
   router:
     exposure: public
     edge: default
+    cluster_access: true
     auth: native # llm-router bearer keys + Keycloak sign-in
     access_gated: false
     lan_dns: true
@@ -128,6 +137,7 @@ hosts:
   relay:
     exposure: public
     edge: default
+    cluster_access: true
     auth: native # Relay owns browser and connector authentication
     access_gated: false
     lan_dns: true
