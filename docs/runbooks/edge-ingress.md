@@ -301,5 +301,6 @@ That happened to the Strive Assistant on 2026-12-08, 20:03-20:10Z.
   uses the live cluster. It lists every caller and exits 1 on a BLOCKED one.
 - **Workloads that only name a host in config,** and never call it, go in `scripts/edge/cluster-callers-ignore.txt`,
   with the reason.
-- **Pods that reach the hosts through `HTTPS_PROXY`,** or through `hostAliases`, do not use the VIP. The audit treats
-  them as OK.
+- **Pods with a `hostAliases` entry** do not use the VIP. A restricted pod whose containers set `HTTPS_PROXY` is OK only as an
+  assumption (Node fetch ignores the variable by default), so give real callers a direct grant. The audit also models
+  CiliumNetworkPolicy and CiliumClusterwideNetworkPolicy egress rules.
