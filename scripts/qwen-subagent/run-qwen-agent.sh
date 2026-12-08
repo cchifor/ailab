@@ -112,16 +112,42 @@ fi
 
 # 2. Pi's agent dir = $cfgdir: models.json from the template, settings.json as is. Only the key file's PATH goes in,
 #    inside the command `!cat '<path>'` that Pi runs to get the key (Git Bash on Windows, /bin/sh elsewhere; its
-#    output is the key, never logged). POSIX single-quote escaping, then JSON escaping. Plain bash string surgery
-#    with quoted patterns and replacements (literal in bash 5.2 and 5.3; no sed/awk syntax, where & and \ are special).
+#    output is the key, never logged). POSIX single-quote escaping, then JSON escaping, both with subst below: not
+#    ${var//pat/repl}, whose quoting rules differ between bash 3.2, 5.1 and 5.2, and not sed/awk, where & and \ are special.
+subst() { # <string> <literal> <replacement>: every occurrence of <literal> replaced, left to right
+  local rest=$1 res=""
+  while :; do
+    case "$rest" in
+      *"$2"*) res="$res${rest%%"$2"*}$3"; rest=${rest#*"$2"} ;;
+      *) printf '%s' "$res$rest"; return ;;
+    esac
+  done
+}
 sq="'" bs='\' dq='"'
 nkey=$(native "$key")
-kc="!cat '${nkey//"$sq"/"$sq$bs$sq$sq"}'"; kc=${kc//"$bs"/"$bs$bs"}; kc=${kc//"$dq"/"$bs$dq"}
+kcs="!cat '$(subst "$nkey" "$sq" "$sq$bs$sq$sq")'"   # the shell command, before JSON escaping
+# Self-check: the command must print exactly the key. Neither value is printed. A mismatch, or a key file the shell
+# cannot read, is a setup problem: exit 14.
+if [ "$(sh -c "${kcs#!}" 2>/dev/null)" != "$(cat "$key")" ]; then
+  echo "key command check failed: the rendered command does not read the key file (path: $nkey)" >> "$out/transcript.log"
+  finish misconfigured 14
+fi
+kc=$(subst "$kcs" "$bs" "$bs$bs"); kc=$(subst "$kc" "$dq" "$bs$dq")
 tpl=$(cat "$TEMPLATE") || exit 2
 tpl="${tpl%%__ROUTER_KEY_CMD__*}$kc${tpl#*__ROUTER_KEY_CMD__}"
+settings=$(cat "$SETTINGS") || exit 2
 cap="${QWEN_OUTPUT_TOKEN_MAX:-49152}"
-[ "$cap" = 49152 ] || tpl=${tpl//'"maxTokens": 49152'/"\"maxTokens\": $cap"}
-printf '%s\n' "$tpl" > "$cfgdir/models.json" && cp "$SETTINGS" "$cfgdir/settings.json" || exit 2
+case "$cap" in ''|*[!0-9]*) echo "QWEN_OUTPUT_TOKEN_MAX must be a whole number, got '$cap'" >&2; exit 2 ;; esac
+[ "$cap" -ge 1024 ] && [ "$cap" -le 131072 ] || { echo "QWEN_OUTPUT_TOKEN_MAX must be 1024..131072, got $cap" >&2; exit 2; }
+if [ "$cap" != 49152 ]; then
+  tpl=$(subst "$tpl" '"maxTokens": 49152' "\"maxTokens\": $cap")
+  # Pi 1.8.0 clamps max_tokens to window - input - max(4096, 15% of input). Compaction must fire before that clamp
+  # drops below the cap: input <= (262144 - cap) / 1.15, so reserve >= 262144 - that, rounded up to 1024.
+  # (For 49152 this gives the 77824 in pi-settings.json.)
+  reserve=$(( 262144 - (262144 - cap) * 100 / 115 )); reserve=$(( (reserve + 1023) / 1024 * 1024 ))
+  settings=$(subst "$settings" '"reserveTokens": 77824' "\"reserveTokens\": $reserve")
+fi
+printf '%s\n' "$tpl" > "$cfgdir/models.json" && printf '%s\n' "$settings" > "$cfgdir/settings.json" || exit 2
 # The brief goes in on stdin: off argv, and clear of Windows' 32k command-line limit.
 printf '%s' "$brief" > "$cfgdir/brief.md" || exit 2
 

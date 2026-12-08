@@ -61,6 +61,16 @@ grep -q -- '-p --offline --no-approve --no-extensions --no-skills --no-prompt-te
 [ "$(cat "$T/out-$N/seen-brief")" = "do it" ] && ok "brief on stdin" || bad "brief"
 run ok QWEN_OUTPUT_TOKEN_MAX=40000
 jq -e '.providers.router.models[0].maxTokens == 40000' "$T/out-$N/seen-models.json" >/dev/null && ok "QWEN_OUTPUT_TOKEN_MAX sets maxTokens" || bad "output cap override"
+jq -e '.compaction.modelOverrides["router/qwen3.8-27b"].reserveTokens == 69632' "$T/out-$N/seen-settings.json" >/dev/null && ok "the compaction reserve follows the cap (40000 -> 69632)" || bad "reserve for cap 40000"
+run ok QWEN_OUTPUT_TOKEN_MAX=4k9
+[ "$RC" = 2 ] && [ ! -e "$T/out-$N/seen-args" ] && ok "a non-numeric cap is a usage error, pi not started" || bad "bad cap rc=$RC"
+
+echo "key command self-check"
+mkdir -p "$T/fakesh"; printf '#!/bin/bash
+echo not-the-key
+' > "$T/fakesh/sh"; chmod +x "$T/fakesh/sh"
+run ok PATH="$T/fakesh:$PATH"
+[ "$RC" = 14 ] && grep -q 'outcome=misconfigured' "$T/out-$N/outcome.txt" && [ ! -e "$T/out-$N/seen-args" ] && grep -q 'key command check failed' "$T/out-$N/transcript.log" && ! grep -rq "$SECRET" "$T/out-$N"   && ok "a key command that does not yield the key: exit 14, pi not started, key not logged" || bad "self-check rc=$RC"
 
 echo "failed run"
 run fail
