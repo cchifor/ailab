@@ -548,4 +548,62 @@ evidence.
   prefills. A smaller budget (e.g. 1024) could trade some TTFT for interactivity; it needs its own measurement and the
   owner's call.
 
+### 12-08 follow-through (owner: "Merge cloudlab", "2201 approved, do it now", "use llm router instead of openapi secret", "Do not run long tests", "complete all steps within the next hour")
+
+- **A6:**
+  - #2201 merged 08:31Z by the owner's go; the router rolled with no :8082 entries.
+  - #2200 merged.
+  - Part A is complete.
+- **A4 check (partial):** 0 requests naming `-ailab`, and 0 on the `.45`/`.46` accounts, in the router journal from
+  07:57Z to 09:53Z. The 7-day window closes on 12-15.
+- **B7a, live:**
+  - cloudlab #72: the collector is on CT 5101 and 5102 (379 `vllm:` series each).
+  - `logToStdout` is on both: each host was drained in the router, then llama-swap restarted. Gates PASS: cloud3 and
+    cloud1 at 3 pairs. Router config is back to rev-2907 content.
+  - ailab #2199 merged: job `cloud-vllm-lxc` is scraped, and the 5 rules are loaded and healthy.
+  - cloudlab #73 (the heartbeat, two Codex rounds addressed) is merged by the owner and applied. The heartbeat is
+    fresh on both hosts.
+- **B3, done fleet-wide:**
+  - With a 10,600-token limit, Codex on `qwen-27b` compacted 18 times through the router: 62 tool calls, exit 0, and a
+    correct answer.
+  - All four workers were converged with `-t codex` from the pristine clone: `model_auto_compact_token_limit =
+    196608`.
+- **#2206 (found while verifying B3), done:** a direct `codex -p qwen-27b` had always been refused with `tools must be
+  a bounded array`.
+  - Cause: the ChatGPT apps connectors (~129 tools) brought a request to 146 tools, over the router's 128 cap.
+  - Fix: `[features] apps = false` in the profile file only. Plain `codex` keeps its apps.
+  - It is live on all four workers, and dev-worker-2 answered.
+- **B4:**
+  - #3448 merged.
+  - **#3472:** every eval lane goes through the router: `gpt-6-luna` runs the agent and smoke lanes, and
+    `claude-sub-opus` judges. CI no longer reads `OPENAI_API_KEY`.
+  - Review found a hidden direct `openai:gpt-4.1-mini` call: deepagent's history summarizer, keyed by the invalid
+    secret. Compaction now summarizes with the agent's router model.
+  - `vars.EVAL_NIGHTLY_HARD_GATE` is unset (read from Gitea's DB), so the nightly score gate is `soft`. The promotion
+    gate runs only on manual dispatch.
+  - Deadlines stay at 300 s per call and 900 s per run until 3 nights of data. The acceptance (3 clean nightlies) closes
+    12-11.
+- **B7b:**
+  - The eval key's last failures are 12-04/06/07: vLLM `BadRequestError` on cloud1 and cloud2, all on long histories
+    (16-39 messages).
+  - The 12-08 nightly had **0** 400s: 128 qwen calls, 3 cancelled, from before #3448's deadline fix.
+  - vLLM's own error text now reaches journald (`logToStdout`). The next occurrence is diagnosable there
+    (`journalctl -u llama-swap`), so no isolated repro was run (owner: no long tests).
+- **B2:** the 12-05 `polling2` and `runbook2` briefs ran 3 times each on cloud `qwen3.8-27b`.
+
+  | | polling2 r1 / r2 / r3 | runbook2 r1 / r2 / r3 |
+  |---|---|---|
+  | wall | 4m34s / 2m19s / 2m50s | 6m00s / 4m38s / 6m37s |
+  | compactions | 0 / 0 / 0 | 0 / 0 / 0 |
+  | files written | 3 / 3 / 3 | 2 / 2 / 2 |
+  | guards | pass / pass / pass | pass / one line-wrap defect / pass |
+
+  - On 12-05 the same briefs took 2.5 h and wrote 0 files.
+  - Every request was HTTP 200.
+  - `max_tokens` 49152 is verified on the wire. A control without the env var sent 32000, and one turn produced
+    32,157 tokens.
+  - The compaction point (~196,608) is not verified: that needs a long test, which the owner ruled out.
+  - The runs found the wrapper broken under Windows Git Bash. opencode got a `/c/...` key path. This PR fixes it, and a
+    live smoke returned `outcome=ok`.
+
 <!-- codex-review-status: finalized -->
