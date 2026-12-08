@@ -60,9 +60,16 @@ images:
   # #92 only versions /theme.css with a content-hash URL (?v=<sha256>) and caches it as immutable, like app.css and
   # app.js (web/app.py, web/assets.py, base.html). It adds no migration (87dc5ea's migrations still end at
   # 0016_test_reviews), no setting and no chart or manifest change (deploy/ is unchanged from cece3fa8).
-  # Previous pin: re-pin sha256:f2fe722db1f42834c046bbfebf5eef3b9c9830c7831afb0aefcd06ba9378289e (publish run 177181,
-  # main cece3fa8, #88/#89/#91; tag sha-cece3fa8e511bbf681670aaf4fd25b246671998c). It has the same schema (0016), so
-  # the rollback is a plain re-pin with nothing to check. Before it: re-pin
+  # #90 changes the Validation page (a warning banner when validation is not done, "not available" figures, a
+  # "Not validated" filter) and makes the test-results manifest's spec_repository/spec_sha optional (a results set may
+  # store a NULL spec_sha, a nullable 0015 column). It adds no migration (cfbc015's still end at 0016), no setting,
+  # dependency, chart or manifest change (deploy/ is unchanged from 87dc5ea2). Validation is not set up live, so no
+  # results set exists (test_result_sets was empty at the pin).
+  # Previous pin: re-pin sha256:af0bbfcd4de11ea45a49a3212b2486d91786cf86b60a1ec1c27838eee6f0f4d3 (publish run 177330,
+  # main 87dc5ea2, #92; tag sha-87dc5ea2210d8c2f3072e50ee9a6ae5349f17895). It has the same schema (0016), so the
+  # rollback is a plain re-pin with nothing to check. Before it: re-pin
+  # sha256:f2fe722db1f42834c046bbfebf5eef3b9c9830c7831afb0aefcd06ba9378289e (publish run 177181,
+  # main cece3fa8, #88/#89/#91; tag sha-cece3fa8e511bbf681670aaf4fd25b246671998c), also schema 0016. Then: re-pin
   # sha256:ca1c076b68eb4a2bd7173cee19c31c493ce2dfa9c6727e889e754d28d3f785e1 (publish run 174909, main 8eed0b47,
   # #86/#87; schema 0015; tag sha-8eed0b470ff393268dc1cc52e0b98e74f2442a2f), safe on 0016 as verified above. Then:
   # 565af90a2504d80ff0c13f0577080dc795636be1c3e5171b1d342fef959290bb (main a8329eb5, #85;
@@ -105,7 +112,7 @@ images:
   # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:af0bbfcd4de11ea45a49a3212b2486d91786cf86b60a1ec1c27838eee6f0f4d3 # publish run 177330, main 87dc5ea2 (#92 theme.css versioned and cached as immutable; on top of #88/#89/#91; tag sha-87dc5ea2210d8c2f3072e50ee9a6ae5349f17895)
+    digest: sha256:c180579abd25537cd982b73b4d9ac1145841895627685fa3f6b5f86b5a6691e5 # publish run 177542, main cfbc015f (#90 Validation page: not-done banner, "not available" figures, "Not validated" filter, optional spec repository/commit; on top of #92; tag sha-cfbc015f28809c7e22383d540c232cab9f23db0b)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
