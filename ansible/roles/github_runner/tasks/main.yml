@@ -107,6 +107,8 @@
     dest: /etc/docker/daemon.json
     mode: "0644"
   notify: Restart docker
+  # dockerd's "dns" points at the lan_direct_dns stub, so a `-t lan-direct-dns` run must render it too.
+  tags: [lan-direct-dns]
 
 - name: Enable + start docker
   ansible.builtin.systemd:

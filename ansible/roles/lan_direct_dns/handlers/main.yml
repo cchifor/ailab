@@ -1,0 +1,5 @@
+---
+- name: Restart systemd-resolved for lan_direct_dns
+  ansible.builtin.systemd:
+    name: systemd-resolved
+    state: restarted

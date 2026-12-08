@@ -9,5 +9,8 @@
       "defaultMinFreeSpace": "{{ github_runner_builder_gc_min_free_space }}"
     }
   },
+{% if lan_direct_dns_enabled | default(false) | bool %}
+  "dns": ["{{ lan_direct_dns_docker_bridge_ip | default('172.17.0.1') }}", "1.1.1.1", "9.9.9.9"],
+{% endif %}
   "registry-mirrors": ["https://registry.chifor.me"]
 }

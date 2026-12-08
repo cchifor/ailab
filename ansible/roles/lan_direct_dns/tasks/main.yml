@@ -1,0 +1,92 @@
+---
+- name: Read the edge LAN host list
+  ansible.builtin.set_fact:
+    lan_direct_dns_doc: "{{ lookup('ansible.builtin.file', lan_direct_dns_hosts_json) | from_json }}"
+  when: lan_direct_dns_enabled | bool
+
+- name: The list names the VIP and the router
+  ansible.builtin.assert:
+    that:
+      - lan_direct_dns_doc.vip is match('^\d+\.\d+\.\d+\.\d+$')
+      - lan_direct_dns_doc.hosts | length > 0
+      - "'router.chifor.me' in lan_direct_dns_doc.hosts"
+    quiet: true
+  when: lan_direct_dns_enabled | bool
+
+# systemd-resolved serves /etc/hosts (ReadEtcHosts=yes, the default) and re-reads it when it changes,
+# to host processes through 127.0.0.53 and to containers through the extra stub below.
+- name: Pin the edge LAN hosts to the VIP in /etc/hosts
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} lan_direct_dns: kubernetes/edge/lan-hosts.json (ansible/roles/lan_direct_dns)"
+    # One line per name: on a shared line resolvers report the FIRST name as every name's canonical one.
+    block: |-
+      {% for h in lan_direct_dns_doc.hosts %}
+      {{ lan_direct_dns_doc.vip }} {{ h }}
+      {% endfor %}
+    state: present
+  when: lan_direct_dns_enabled | bool
+
+- name: Remove the edge LAN hosts block when disabled
+  ansible.builtin.blockinfile:
+    path: /etc/hosts
+    marker: "# {mark} lan_direct_dns: kubernetes/edge/lan-hosts.json (ansible/roles/lan_direct_dns)"
+    state: absent
+  when: not (lan_direct_dns_enabled | bool)
+
+- name: Ensure the systemd-resolved drop-in directory exists
+  ansible.builtin.file:
+    path: /etc/systemd/resolved.conf.d
+    state: directory
+    owner: root
+    group: root
+    mode: "0755"
+
+# Extra stub listeners bind with IP_FREEBIND, so this works before docker0 exists (first boot).
+- name: Serve the resolved stub on the docker bridge for containers
+  ansible.builtin.copy:
+    dest: /etc/systemd/resolved.conf.d/30-lan-direct-docker.conf
+    content: |
+      # MANAGED BY ANSIBLE (role: lan_direct_dns). dockerd's "dns" points containers here, so they get the
+      # host's /etc/hosts answers (the edge LAN hosts -> VIP) and its resilient public resolvers for the rest.
+      [Resolve]
+      DNSStubListenerExtra={{ lan_direct_dns_docker_bridge_ip }}
+    owner: root
+    group: root
+    mode: "0644"
+  when: lan_direct_dns_enabled | bool
+  notify: Restart systemd-resolved for lan_direct_dns
+
+- name: Remove the docker-bridge stub when disabled
+  ansible.builtin.file:
+    path: /etc/systemd/resolved.conf.d/30-lan-direct-docker.conf
+    state: absent
+  when: not (lan_direct_dns_enabled | bool)
+  notify: Restart systemd-resolved for lan_direct_dns
+
+- name: Apply the resolver change now
+  ansible.builtin.meta: flush_handlers
+
+- name: The docker0 bridge, when present, carries the address the stub listens on
+  ansible.builtin.command: ip -4 -o addr show dev docker0
+  register: lan_direct_dns_docker0
+  changed_when: false
+  failed_when: >-
+    lan_direct_dns_docker0.rc == 0 and
+    (lan_direct_dns_docker_bridge_ip ~ '/') not in lan_direct_dns_docker0.stdout
+  when: lan_direct_dns_enabled | bool
+
+# Through systemd-resolved (not nss `files`): the daemon whose docker0 stub the containers query.
+- name: The systemd-resolved daemon answers the router with the VIP
+  ansible.builtin.command: resolvectl query -4 --legend=no router.chifor.me
+  register: lan_direct_dns_check
+  changed_when: false
+  failed_when: lan_direct_dns_doc.vip not in lan_direct_dns_check.stdout
+  when: lan_direct_dns_enabled | bool
+
+- name: The resolved stub listens on the docker bridge
+  ansible.builtin.command: ss -H -lnu
+  register: lan_direct_dns_listen
+  changed_when: false
+  failed_when: (lan_direct_dns_docker_bridge_ip ~ ':53') not in lan_direct_dns_listen.stdout
+  when: lan_direct_dns_enabled | bool
