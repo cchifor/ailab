@@ -40,9 +40,9 @@ kind: Kustomization
 #   environment-cilium.yaml cluster-wide Cilium allowances for every Relay Kubernetes environment: its agent to the
 #                           kube-apiserver, its egress proxy to these terminators (no per-installation edits)
 #
-# INERT: no Flux Kustomization in kubernetes/apps/clusters/ai references this path. The reviewed one
-# waits in flux/relay-internal-tls.yaml; the qualification-stage step of
-# docs/runbooks/relay-researcher-installation.md moves it into clusters/ai.
+# ACTIVE: kubernetes/apps/clusters/ai/relay-internal-tls.yaml reconciles this path (prune and wait), since the
+# qualification-stage step Q3 of docs/runbooks/relay-researcher-installation.md moved it there (4d0c87ce). A
+# change here, environment-cilium.yaml included, is live once merged and reconciled; relay-k8s-1 dependsOn it.
 # scripts/tests/test_relay_internal_tls.py pins the shapes; scripts/tests/test-relay-internal-tls-render.sh
 # builds and validates the tree, and scripts/tests/relay_internal_tls_runtime.py runs both Caddyfiles
 # under the pinned Caddy against forged headers, a wrong Host and SNI, and a certificate renewal.
