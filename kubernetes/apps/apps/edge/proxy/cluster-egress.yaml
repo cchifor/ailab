@@ -1,5 +1,5 @@
 # In-cluster callers of the cluster_access hosts (router, relay) reach the edge proxy directly at the VIP
-# instead of through Cloudflare (ADR 0040 amendment, 2026-12-08; docs/standards/edge-ingress.md ง5.3).
+# instead of through Cloudflare (ADR 0040 amendment, 2026-12-08; docs/standards/edge-ingress.md ยง5.3).
 # Their Talos static host entries (kubernetes/infra, kubernetes/infra/agent-nodes) resolve those names to the VIP;
 # Cilium translates the VIP in-cluster, so the traffic is egress to the edge-proxy pods on 8443.
 #
