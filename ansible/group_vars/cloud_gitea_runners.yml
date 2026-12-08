@@ -35,3 +35,7 @@ gitea_runner_cleanup_cache_max_bytes: 20000000000
 # node_exporter textfile collector for the gitea_runner reclaim/cleanup beacons (same as
 # group_vars/github_runners.yml — this group is not a child of it, so the flag is repeated here).
 node_exporter_extra_args: "--collector.textfile.directory=/var/lib/prometheus/node-exporter"
+
+# LAN-direct DNS (roles/lan_direct_dns): the edge lan_dns hosts resolve to the VIP on the host and in
+# containers, so LAN calls skip Cloudflare (its ~125 s origin timeout cut long LLM calls, 2026-12-08).
+lan_direct_dns_enabled: true

@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Validate the edge registry and render the edge proxy's Caddyfile from it.
 
-    python3 scripts/edge/render.py            # write the Caddyfile and kubernetes/edge/dns-records.json
+    python3 scripts/edge/render.py            # write the Caddyfile, kubernetes/edge/dns-records.json and lan-hosts.json
     python3 scripts/edge/render.py --check    # fail if either committed output is stale (CI)
     python3 scripts/edge/render.py --validate # schema only
 
@@ -35,6 +35,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 REGISTRY = ROOT / "kubernetes/edge/hostnames.yaml"
 OUTPUT = ROOT / "kubernetes/apps/apps/edge/proxy/Caddyfile"
 DNS_OUTPUT = ROOT / "kubernetes/edge/dns-records.json"  # consumed by kubernetes/infra/cloudflare/dns.tf
+# consumed by the runner roles (ansible/roles/lan_direct_dns): LAN clients that do not use the gateway resolver
+LAN_HOSTS_OUTPUT = ROOT / "kubernetes/edge/lan-hosts.json"
 
 AUTHELIA = "authelia.auth.svc.cluster.local:9091"
 CERT = "/certs/tls.crt"
@@ -380,6 +382,20 @@ def render_dns(reg: dict, registry_text: str) -> str:
     return json.dumps(doc, indent=2) + "\n"
 
 
+def render_lan_hosts(reg: dict) -> str:
+    """The names a LAN client resolves to the VIP: every host with lan_dns, the same set the gateway resolver
+    serves (scripts/edge/gateway.py). For LAN machines that do NOT use the gateway resolver (the CI runners
+    keep public resolvers, ansible/roles/gitea_runner/files/20-ci-resilient-dns.conf), so their calls reach
+    the edge directly instead of through Cloudflare, whose origin timeout cuts long non-streaming calls
+    (~125 s, measured 2026-12-08). External clients keep the public records (dns-records.json)."""
+    doc = {
+        "_generated": "by scripts/edge/render.py from kubernetes/edge/hostnames.yaml; do not edit, run `just edge-render`",
+        "vip": reg["vip"],
+        "hosts": [_fqdn(reg, n) for n, h in sorted(reg["hosts"].items()) if h["lan_dns"]],
+    }
+    return json.dumps(doc, indent=2) + "\n"
+
+
 # --------------------------------------------------------------------------------------------
 # rendering
 
@@ -709,7 +725,8 @@ def main(argv=None) -> int:
     ap.add_argument("--registry", type=pathlib.Path, default=REGISTRY)
     ap.add_argument("--out", type=pathlib.Path, default=OUTPUT)
     ap.add_argument("--dns-out", type=pathlib.Path, default=DNS_OUTPUT)
-    ap.add_argument("--check", action="store_true", help="fail if --out or --dns-out differs from the render")
+    ap.add_argument("--lan-hosts-out", type=pathlib.Path, default=LAN_HOSTS_OUTPUT)
+    ap.add_argument("--check", action="store_true", help="fail if any output differs from the render")
     ap.add_argument("--validate", action="store_true", help="validate the registry only")
     ap.add_argument("--test-profile", type=pathlib.Path, help="docker fixture overrides (JSON)")
     args = ap.parse_args(argv)
@@ -733,6 +750,7 @@ def main(argv=None) -> int:
     outputs = [(args.out, render(reg, profile))]
     if args.test_profile is None:  # a fixture render never touches the production DNS file
         outputs.append((args.dns_out, render_dns(reg, registry_text)))
+        outputs.append((args.lan_hosts_out, render_lan_hosts(reg)))
     if args.check:
         stale = [p for p, text in outputs if (p.read_text(encoding="utf-8") if p.exists() else "") != text]
         for p in stale:

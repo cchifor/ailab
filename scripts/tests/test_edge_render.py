@@ -225,7 +225,8 @@ class DnsRecords(unittest.TestCase):
                 reg.write_text(text + "# saved by an editor mid-render\n", encoding="utf-8", newline="")
                 return errors
             with mock.patch.object(render, "validate", validate_then_save):
-                rc = render.main(["--registry", str(reg), "--out", str(d / "Caddyfile"), "--dns-out", str(d / "dns.json")])
+                rc = render.main(["--registry", str(reg), "--out", str(d / "Caddyfile"), "--dns-out", str(d / "dns.json"),
+                                  "--lan-hosts-out", str(d / "lan-hosts.json")])
             self.assertEqual(rc, 0)
             doc = json.loads((d / "dns.json").read_text(encoding="utf-8"))
             self.assertEqual(doc["registry_sha256"], render.registry_digest(text))
@@ -289,6 +290,35 @@ class DnsRecords(unittest.TestCase):
         # no second implementation of the mode rule, and no warn-only check block
         for word in ("edge_default", "force_tunnel", "check \""):
             self.assertNotIn(word, tf)
+
+
+class LanHosts(unittest.TestCase):
+    """kubernetes/edge/lan-hosts.json: the names LAN clients off the gateway resolver pin to the VIP
+    (ansible/roles/lan_direct_dns): exactly the lan_dns hosts the gateway serves, nothing else."""
+
+    def test_committed_file_is_current(self):
+        self.assertEqual(render.LAN_HOSTS_OUTPUT.read_text(encoding="utf-8"), render.render_lan_hosts(committed()),
+                         "run `just edge-render` and commit kubernetes/edge/lan-hosts.json")
+
+    def test_exactly_the_lan_dns_hosts_as_fqdns_and_the_vip(self):
+        import json
+        reg = committed()
+        doc = json.loads(render.render_lan_hosts(reg))
+        self.assertEqual(doc["vip"], reg["vip"])
+        want = sorted(f"{n}.{reg['zone']}" for n, h in reg["hosts"].items() if h["lan_dns"])
+        self.assertEqual(doc["hosts"], want)
+        self.assertIn(f"router.{reg['zone']}", doc["hosts"])
+        self.assertTrue(all(not h["lan_dns"] for n, h in reg["hosts"].items() if f"{n}.{reg['zone']}" not in doc["hosts"]))
+
+    def test_check_fails_when_the_file_is_stale(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            args = ["--out", str(d / "Caddyfile"), "--dns-out", str(d / "dns.json"), "--lan-hosts-out", str(d / "lan.json")]
+            self.assertEqual(render.main(args), 0)
+            self.assertEqual(render.main(args + ["--check"]), 0)
+            (d / "lan.json").write_text("{}\n", encoding="utf-8")
+            self.assertEqual(render.main(args + ["--check"]), 1)
 
 
 class Parity(unittest.TestCase):

@@ -37,3 +37,5 @@
     - role: gitea_runner
       tags: [cloud-runners]
       when: gitea_runner_enabled | default(false)
+    - role: lan_direct_dns
+      tags: [cloud-runners, lan-direct-dns]

@@ -1,0 +1,12 @@
+---
+# LAN-direct DNS for LAN machines that do not use the gateway resolver (the CI runners keep public
+# resolvers on purpose: roles/gitea_runner/files/20-ci-resilient-dns.conf). With it, every edge host with
+# lan_dns resolves to the edge VIP on the host and in its docker containers, so LAN calls reach the edge
+# directly instead of going out through Cloudflare (whose origin timeout cut long non-streaming LLM calls
+# at ~125 s, measured 2026-12-08). External clients keep the public records. false removes everything.
+lan_direct_dns_enabled: false
+# Rendered by scripts/edge/render.py (`just edge-render`) from kubernetes/edge/hostnames.yaml.
+lan_direct_dns_hosts_json: "{{ playbook_dir }}/../kubernetes/edge/lan-hosts.json"
+# docker0's address: systemd-resolved's stub also listens here, and dockerd's "dns" (the github_runner
+# role's daemon.json) points containers at it, so they get the same /etc/hosts answers as the host.
+lan_direct_dns_docker_bridge_ip: 172.17.0.1
