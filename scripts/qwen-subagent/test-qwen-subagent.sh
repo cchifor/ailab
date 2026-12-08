@@ -278,6 +278,14 @@ xargs_=(-r); run hang QWEN_NOPROGRESS_S=2 QWEN_TOTAL_DEADLINE_S=5
 [ "$RC" = 12 ] && ok "read-only: no-progress is off (ended by the total deadline)" || bad "read-only noprogress rc=$RC"
 run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/home"
 grep -q -- '-s read-only' "$T/out-$N/seen-args" && ! grep -q -- 'workspace-write\|bypass' "$T/out-$N/seen-args" && ok "codex harness: -s read-only" || bad "codex read-only: $(cat "$T/out-$N/seen-args")"
+# Inside a sandboxed Codex parent (~/.codex read-only there) a nested sandbox cannot start: the parent's applies, noted.
+chmod a-w "$T/home/.codex" 2>/dev/null
+if [ ! -w "$T/home/.codex" ]; then
+  run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/home" CODEX_TOOL_CALL_ID=x
+  if grep -q -- 'bypass' "$T/out-$N/seen-args" && grep -q "the parent's sandbox applies" "$T/out-$N/transcript.log"
+  then ok "codex read-only inside a sandboxed parent: the parent's sandbox applies (noted)"; else bad "codex ro in parent: $(cat "$T/out-$N/seen-args")"; fi
+else echo "  skip: cannot make ~/.codex read-only here (root)"; fi
+chmod u+w "$T/home/.codex" 2>/dev/null
 xargs_=()
 
 echo "no-progress: worktree changes OR session growth"
@@ -338,6 +346,12 @@ if command -v bwrap >/dev/null 2>&1 && bwrap --ro-bind / / --dev /dev --proc /pr
   run confine QWEN_CONFINE=auto CODEX_TOOL_CALL_ID=x HOME=/nonexistent-home FAKE_OUTSIDE="$OUTSIDE"
   [ "$(cat "$T/out-$N/outside-result")" = written ] && ok "auto skips bwrap inside a sandboxed Codex parent" || bad "auto in a Codex sandbox"
   rm -f "$OUTSIDE/f" "$T/wt/inside.txt"
+  run confine QWEN_CONFINE=required FAKE_OUTSIDE="$OUTSIDE"
+  [ "$RC" = 0 ] && [ "$(cat "$T/out-$N/outside-result")" = blocked ] && ok "required: bwrap confines outside a Codex parent" || bad "required rc=$RC"
+  rm -f "$OUTSIDE/f" "$T/wt/inside.txt"
+  run confine QWEN_CONFINE=required CODEX_TOOL_CALL_ID=x HOME=/nonexistent-home FAKE_OUTSIDE="$OUTSIDE"
+  if [ "$RC" = 0 ] && grep -q "its sandbox applies" "$T/out-$N/transcript.log"; then ok "required: inside a sandboxed Codex parent the parent's sandbox applies (noted)"; else bad "required in a Codex parent rc=$RC"; fi
+  rm -f "$OUTSIDE/f" "$T/wt/inside.txt"
   run child QWEN_CONFINE=bwrap QWEN_NOPROGRESS_S=50 QWEN_TOTAL_DEADLINE_S=3
   if [ "$RC" = 12 ] && gone "$T/out-$N/child.pid"; then ok "bwrap: the agent tree is still killed at the deadline"; else bad "bwrap deadline rc=$RC"; fi
   run ok QWEN_CONFINE=sometimes
@@ -351,6 +365,8 @@ fi
 if ! command -v bwrap >/dev/null 2>&1; then
   run ok QWEN_CONFINE=bwrap
   [ "$RC" = 14 ] && ! started && ok "QWEN_CONFINE=bwrap without bwrap: exit 14, not a silent downgrade" || bad "bwrap missing rc=$RC"
+  run ok QWEN_CONFINE=required
+  [ "$RC" = 14 ] && ! started && ok "QWEN_CONFINE=required without bwrap: exit 14" || bad "required missing rc=$RC"
   run ok QWEN_CONFINE=auto
   [ "$RC" = 0 ] && ok "QWEN_CONFINE=auto without bwrap: runs unconfined" || bad "auto without bwrap rc=$RC"
 fi

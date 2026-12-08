@@ -20,7 +20,7 @@
 # Env (defaults): QWEN_HARNESS (pi|codex), QWEN_CODEX_PROFILE ($QWEN_MODEL), QWEN_MODEL (qwen3.8-27b),
 #   QWEN_ROUTER_URL (https://router.chifor.me/v1), QWEN_ROUTER_KEY_FILE, QWEN_KEY_CMD, QWEN_TOTAL_DEADLINE_S (2700),
 #   QWEN_NOPROGRESS_S (900; 0 = off), QWEN_POLL_S (10), QWEN_PROBE_TIMEOUT_S (100: above the router queue's 80 s),
-#   QWEN_OUTPUT_TOKEN_MAX (49152), QWEN_SKIP_PROBE (0), QWEN_READONLY (0), QWEN_CONFINE (auto|bwrap|none),
+#   QWEN_OUTPUT_TOKEN_MAX (49152), QWEN_SKIP_PROBE (0), QWEN_READONLY (0), QWEN_CONFINE (auto|bwrap|required|none),
 #   QWEN_OUTCOME_TO (stdout|stderr), QWEN_SLOTS (0 = unlimited), QWEN_SLOT_DIR, QWEN_AGENT_DEPTH, PI_BIN (pi), CODEX_BIN (codex).
 # Pi: @earendil-works/pi-coding-agent 1.8.0, pinned. NOT the deprecated @mariozechner package: it caps output at 32000.
 set -uo pipefail
@@ -56,7 +56,7 @@ while getopts "C:p:f:k:o:r" o; do
 done
 [ -d "$dir" ] && [ -n "$brief" ] || usage
 case "$HARNESS" in pi|codex) ;; *) echo "QWEN_HARNESS must be pi or codex, got '$HARNESS'" >&2; exit 2 ;; esac
-case "$CONFINE" in auto|bwrap|none) ;; *) echo "QWEN_CONFINE must be auto, bwrap or none, got '$CONFINE'" >&2; exit 2 ;; esac
+case "$CONFINE" in auto|bwrap|required|none) ;; *) echo "QWEN_CONFINE must be auto, bwrap, required or none, got '$CONFINE'" >&2; exit 2 ;; esac
 case "$OUTCOME_TO" in stdout|stderr) ;; *) echo "QWEN_OUTCOME_TO must be stdout or stderr, got '$OUTCOME_TO'" >&2; exit 2 ;; esac
 for v in "$TOTAL" "$NOPROG" "$POLL" "$PROBE_T" "$SLOTS"; do
   case "$v" in ''|*[!0-9]*) echo "QWEN_* numbers must be whole numbers, got '$v'" >&2; exit 2 ;; esac
@@ -260,8 +260,12 @@ if [ "$HARNESS" = codex ]; then
   for f in config.toml "$PROFILE.config.toml" AGENTS.md; do
     if [ -f "$HOME/.codex/$f" ]; then cp "$HOME/.codex/$f" "$cfgdir/codex-home/$f" || exit 2; fi
   done
-  if [ "$readonly_mode" = 1 ]; then sandbox=(-s read-only)   # fail closed: never the parent-sandbox bypass
-  elif [ "$parent_sandboxed" = 1 ]; then sandbox=(--dangerously-bypass-approvals-and-sandbox)
+  # Inside a sandboxed Codex parent a nested Codex sandbox cannot start (read-only too), so the parent's sandbox applies
+  # there, read-only included; the transcript says so.
+  if [ "$parent_sandboxed" = 1 ]; then
+    sandbox=(--dangerously-bypass-approvals-and-sandbox)
+    [ "$readonly_mode" = 1 ] && echo "read-only: not enforced by a nested sandbox inside a sandboxed Codex parent; the parent's sandbox applies" >> "$out/transcript.log"
+  elif [ "$readonly_mode" = 1 ]; then sandbox=(-s read-only)
   else sandbox=(-s workspace-write); fi
   CODEX_HOME="$cfgdir/codex-home" ${launch[@]+"${launch[@]}"} ${guard[@]+"${guard[@]}"} \
     "$CODEX" exec -p "$PROFILE" --skip-git-repo-check -C "$(native "$dir")" "${sandbox[@]}" \
@@ -281,14 +285,18 @@ else
   confine=none
   case "$CONFINE" in
     bwrap) confine=bwrap ;;
+    # required: bwrap, except inside a sandboxed Codex parent (nesting fails; the parent's sandbox applies there)
+    required) if [ "$parent_sandboxed" = 1 ]; then
+                echo "confine: inside a sandboxed Codex parent; its sandbox applies" >> "$out/transcript.log"
+              else confine=bwrap; fi ;;
     auto) if [ "$(uname -s)" = Linux ] && command -v bwrap >/dev/null 2>&1 && [ "$parent_sandboxed" = 0 ]; then confine=bwrap; fi ;;
   esac
   if [ "$confine" = bwrap ]; then
     if ! command -v bwrap >/dev/null 2>&1; then
-      echo "QWEN_CONFINE=bwrap but bwrap is not installed" >> "$out/transcript.log"; finish misconfigured 14
+      echo "QWEN_CONFINE=$CONFINE but bwrap is not installed" >> "$out/transcript.log"; finish misconfigured 14
     fi
     if ! bwrap --ro-bind / / --dev /dev --proc /proc --die-with-parent true >/dev/null 2>&1; then
-      if [ "$CONFINE" = bwrap ]; then echo "QWEN_CONFINE=bwrap but bwrap cannot start here" >> "$out/transcript.log"; finish misconfigured 14; fi
+      if [ "$CONFINE" != auto ]; then echo "QWEN_CONFINE=$CONFINE but bwrap cannot start here" >> "$out/transcript.log"; finish misconfigured 14; fi
       echo "confine: bwrap cannot start here (user namespaces?); running unconfined" >> "$out/transcript.log"; confine=none
     fi
   fi
