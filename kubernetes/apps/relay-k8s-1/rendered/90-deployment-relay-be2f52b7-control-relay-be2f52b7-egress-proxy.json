@@ -1,0 +1,142 @@
+{
+  "apiVersion": "apps/v1",
+  "kind": "Deployment",
+  "metadata": {
+    "labels": {
+      "relay.chifor.me/installation-id": "be2f52b7-b336-4aeb-b7ff-3cce49ecea96"
+    },
+    "name": "relay-be2f52b7-egress-proxy",
+    "namespace": "relay-be2f52b7-control"
+  },
+  "spec": {
+    "replicas": 1,
+    "selector": {
+      "matchLabels": {
+        "app": "relay-egress-proxy"
+      }
+    },
+    "strategy": {
+      "type": "Recreate"
+    },
+    "template": {
+      "metadata": {
+        "annotations": {
+          "relay.chifor.me/config-sha256": "fc748f9ee6497b1e47ca4379c1f6e0c497481b0666a38df3bac3439a85771083"
+        },
+        "labels": {
+          "app": "relay-egress-proxy",
+          "relay.chifor.me/installation-id": "be2f52b7-b336-4aeb-b7ff-3cce49ecea96"
+        }
+      },
+      "spec": {
+        "automountServiceAccountToken": false,
+        "containers": [
+          {
+            "args": [
+              "/etc/relay/egress/config.json"
+            ],
+            "image": "registry.chifor.me/relay/egress-proxy@sha256:21b534198772f7a2b76011b8485cc3e15ca3457f5ab9e24bdf6d9246ff495723",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "relay-egress-proxy",
+            "ports": [
+              {
+                "containerPort": 30000,
+                "protocol": "TCP"
+              },
+              {
+                "containerPort": 30001,
+                "protocol": "TCP"
+              },
+              {
+                "containerPort": 30002,
+                "protocol": "TCP"
+              },
+              {
+                "containerPort": 30003,
+                "protocol": "TCP"
+              },
+              {
+                "containerPort": 30004,
+                "protocol": "TCP"
+              },
+              {
+                "containerPort": 30099,
+                "protocol": "TCP"
+              }
+            ],
+            "readinessProbe": {
+              "periodSeconds": 5,
+              "tcpSocket": {
+                "port": 30000
+              }
+            },
+            "resources": {
+              "limits": {
+                "cpu": "200m",
+                "ephemeral-storage": "64Mi",
+                "memory": "128Mi"
+              },
+              "requests": {
+                "cpu": "200m",
+                "ephemeral-storage": "64Mi",
+                "memory": "128Mi"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "privileged": false,
+              "readOnlyRootFilesystem": true,
+              "runAsNonRoot": true,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "volumeMounts": [
+              {
+                "mountPath": "/etc/relay/egress",
+                "name": "config",
+                "readOnly": true
+              }
+            ]
+          }
+        ],
+        "enableServiceLinks": false,
+        "nodeSelector": {
+          "ailab.io/agent-pool": "true",
+          "ailab.io/relay-worker-pool": "false"
+        },
+        "securityContext": {
+          "fsGroup": 65532,
+          "runAsGroup": 65532,
+          "runAsNonRoot": true,
+          "runAsUser": 65532,
+          "seccompProfile": {
+            "type": "RuntimeDefault"
+          }
+        },
+        "serviceAccountName": "relay-be2f52b7-egress-proxy",
+        "tolerations": [
+          {
+            "effect": "NoSchedule",
+            "key": "dedicated",
+            "operator": "Equal",
+            "value": "agent"
+          }
+        ],
+        "volumes": [
+          {
+            "configMap": {
+              "name": "relay-be2f52b7-egress-proxy"
+            },
+            "name": "config"
+          }
+        ]
+      }
+    }
+  }
+}

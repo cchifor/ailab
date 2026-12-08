@@ -1,0 +1,44 @@
+{
+  "apiVersion": "networking.k8s.io/v1",
+  "kind": "NetworkPolicy",
+  "metadata": {
+    "labels": {
+      "relay.chifor.me/installation-id": "be2f52b7-b336-4aeb-b7ff-3cce49ecea96"
+    },
+    "name": "relay-be2f52b7-slot-egress",
+    "namespace": "relay-be2f52b7-s03"
+  },
+  "spec": {
+    "egress": [
+      {
+        "ports": [
+          {
+            "port": 30003,
+            "protocol": "TCP"
+          }
+        ],
+        "to": [
+          {
+            "namespaceSelector": {
+              "matchLabels": {
+                "relay.chifor.me/installation-id": "be2f52b7-b336-4aeb-b7ff-3cce49ecea96",
+                "relay.chifor.me/namespace-role": "control"
+              }
+            },
+            "podSelector": {
+              "matchLabels": {
+                "app": "relay-egress-proxy"
+              }
+            }
+          }
+        ]
+      }
+    ],
+    "ingress": [],
+    "podSelector": {},
+    "policyTypes": [
+      "Ingress",
+      "Egress"
+    ]
+  }
+}

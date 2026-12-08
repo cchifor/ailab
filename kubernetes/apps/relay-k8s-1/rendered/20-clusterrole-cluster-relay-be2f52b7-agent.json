@@ -1,0 +1,27 @@
+{
+  "apiVersion": "rbac.authorization.k8s.io/v1",
+  "kind": "ClusterRole",
+  "metadata": {
+    "labels": {
+      "relay.chifor.me/installation-id": "be2f52b7-b336-4aeb-b7ff-3cce49ecea96"
+    },
+    "name": "relay-be2f52b7-agent"
+  },
+  "rules": [
+    {
+      "apiGroups": [
+        ""
+      ],
+      "resourceNames": [
+        "kube-system",
+        "relay-be2f52b7-s00"
+      ],
+      "resources": [
+        "namespaces"
+      ],
+      "verbs": [
+        "get"
+      ]
+    }
+  ]
+}

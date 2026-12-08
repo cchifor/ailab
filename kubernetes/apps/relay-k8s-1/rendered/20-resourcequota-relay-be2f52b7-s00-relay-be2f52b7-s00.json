@@ -1,0 +1,22 @@
+{
+  "apiVersion": "v1",
+  "kind": "ResourceQuota",
+  "metadata": {
+    "labels": {
+      "relay.chifor.me/installation-id": "be2f52b7-b336-4aeb-b7ff-3cce49ecea96"
+    },
+    "name": "relay-be2f52b7-s00",
+    "namespace": "relay-be2f52b7-s00"
+  },
+  "spec": {
+    "hard": {
+      "limits.cpu": "280m",
+      "limits.ephemeral-storage": "32Mi",
+      "limits.memory": "152Mi",
+      "pods": "1",
+      "requests.cpu": "280m",
+      "requests.ephemeral-storage": "32Mi",
+      "requests.memory": "152Mi"
+    }
+  }
+}

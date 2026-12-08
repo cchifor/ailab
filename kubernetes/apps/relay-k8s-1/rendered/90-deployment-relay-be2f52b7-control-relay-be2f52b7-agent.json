@@ -1,0 +1,203 @@
+{
+  "apiVersion": "apps/v1",
+  "kind": "Deployment",
+  "metadata": {
+    "labels": {
+      "relay.chifor.me/installation-id": "be2f52b7-b336-4aeb-b7ff-3cce49ecea96"
+    },
+    "name": "relay-be2f52b7-agent",
+    "namespace": "relay-be2f52b7-control"
+  },
+  "spec": {
+    "replicas": 1,
+    "selector": {
+      "matchLabels": {
+        "app": "relay-infrastructure-agent"
+      }
+    },
+    "strategy": {
+      "type": "Recreate"
+    },
+    "template": {
+      "metadata": {
+        "annotations": {
+          "relay.chifor.me/config-sha256": "596a8e5fb9886ca2d055564db3c287db2313ba5fbe3adf8fc6945d1b0e5486ba"
+        },
+        "labels": {
+          "app": "relay-infrastructure-agent",
+          "relay.chifor.me/installation-id": "be2f52b7-b336-4aeb-b7ff-3cce49ecea96"
+        }
+      },
+      "spec": {
+        "automountServiceAccountToken": false,
+        "containers": [
+          {
+            "args": [
+              "/etc/relay/agent/config.json"
+            ],
+            "env": [
+              {
+                "name": "HTTPS_PROXY",
+                "value": "http://relay-be2f52b7-egress-proxy.relay-be2f52b7-control.svc:30099"
+              },
+              {
+                "name": "NO_PROXY",
+                "value": "10.96.0.1,192.168.0.41,192.168.0.42,192.168.0.43,127.0.0.1,localhost"
+              }
+            ],
+            "image": "registry.chifor.me/relay/infrastructure-agent@sha256:2094ed53e7e6ee770b58c81127ecb6057e9575b20a1f3b04acaaa46c1c0f4991",
+            "imagePullPolicy": "IfNotPresent",
+            "name": "relay-infrastructure-agent",
+            "resources": {
+              "limits": {
+                "cpu": "250m",
+                "ephemeral-storage": "64Mi",
+                "memory": "256Mi"
+              },
+              "requests": {
+                "cpu": "250m",
+                "ephemeral-storage": "64Mi",
+                "memory": "256Mi"
+              }
+            },
+            "securityContext": {
+              "allowPrivilegeEscalation": false,
+              "capabilities": {
+                "drop": [
+                  "ALL"
+                ]
+              },
+              "privileged": false,
+              "readOnlyRootFilesystem": true,
+              "runAsNonRoot": true,
+              "seccompProfile": {
+                "type": "RuntimeDefault"
+              }
+            },
+            "volumeMounts": [
+              {
+                "mountPath": "/etc/relay/agent",
+                "name": "config",
+                "readOnly": true
+              },
+              {
+                "mountPath": "/etc/relay/runtime/binding.json",
+                "name": "config",
+                "readOnly": true,
+                "subPath": "runtime-binding.json"
+              },
+              {
+                "mountPath": "/run/relay/installation",
+                "name": "installation-key",
+                "readOnly": true
+              },
+              {
+                "mountPath": "/run/relay/enrollment",
+                "name": "enrollment",
+                "readOnly": true
+              },
+              {
+                "mountPath": "/etc/relay/hub-ca",
+                "name": "hub-ca",
+                "readOnly": true
+              },
+              {
+                "mountPath": "/var/run/secrets/kubernetes.io/serviceaccount",
+                "name": "kube-api",
+                "readOnly": true
+              }
+            ]
+          }
+        ],
+        "enableServiceLinks": false,
+        "nodeSelector": {
+          "ailab.io/agent-pool": "true",
+          "ailab.io/relay-worker-pool": "false"
+        },
+        "securityContext": {
+          "fsGroup": 65532,
+          "runAsGroup": 65532,
+          "runAsNonRoot": true,
+          "runAsUser": 65532,
+          "seccompProfile": {
+            "type": "RuntimeDefault"
+          }
+        },
+        "serviceAccountName": "relay-be2f52b7-agent",
+        "tolerations": [
+          {
+            "effect": "NoSchedule",
+            "key": "dedicated",
+            "operator": "Equal",
+            "value": "agent"
+          }
+        ],
+        "volumes": [
+          {
+            "configMap": {
+              "name": "relay-be2f52b7-agent-config"
+            },
+            "name": "config"
+          },
+          {
+            "name": "installation-key",
+            "secret": {
+              "defaultMode": 288,
+              "items": [
+                {
+                  "key": "private.pem",
+                  "path": "private.pem"
+                }
+              ],
+              "secretName": "relay-be2f52b7-installation-key"
+            }
+          },
+          {
+            "name": "enrollment",
+            "secret": {
+              "defaultMode": 288,
+              "items": [
+                {
+                  "key": "token",
+                  "path": "token"
+                }
+              ],
+              "optional": true,
+              "secretName": "relay-be2f52b7-enrollment"
+            }
+          },
+          {
+            "configMap": {
+              "name": "relay-be2f52b7-hub-ca"
+            },
+            "name": "hub-ca"
+          },
+          {
+            "name": "kube-api",
+            "projected": {
+              "sources": [
+                {
+                  "serviceAccountToken": {
+                    "expirationSeconds": 3600,
+                    "path": "token"
+                  }
+                },
+                {
+                  "configMap": {
+                    "items": [
+                      {
+                        "key": "ca.crt",
+                        "path": "ca.crt"
+                      }
+                    ],
+                    "name": "kube-root-ca.crt"
+                  }
+                }
+              ]
+            }
+          }
+        ]
+      }
+    }
+  }
+}

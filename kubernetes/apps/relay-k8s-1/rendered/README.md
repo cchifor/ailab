@@ -1,10 +1,10 @@
 # Relay GitOps bundle
 
-Installation: 16f1c5c8-09c1-4ea7-8fe6-b7996cce87f2
+Installation: be2f52b7-b336-4aeb-b7ff-3cce49ecea96
 Definition revision: 1
-Approved inputDigest: 50140d2b4dfad1b8468ed147a15aa36aa44b7e5c15edc923868560c325fab763
-Approved outputDigest: aa4fa68789057d28a5f91b7842d86446e1e6634a04d8764fc982850636fb4a16
-Rendered objects digest: b0bf4a1287fe4adb81cf1f7b8f4837c1eb0a8e2a414b43cc151ba06fcfd08a7f
+Approved inputDigest: acced153e1d83bc7ada6831a4d2a6f74194b7d077e2d38554076bcec4f4f79d9
+Approved outputDigest: bcd9c383f1248e1209d7a6437ca0344a95c70330c62755c213628169e67141db
+Rendered objects digest: 691e45a46a1b4e3017fbb387b0172b4357fedc3a6806290326d0bc81861785c5
 Paused desired state: false
 Pull Secret reference: none
 

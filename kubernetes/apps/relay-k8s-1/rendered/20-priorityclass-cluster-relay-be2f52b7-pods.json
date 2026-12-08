@@ -1,0 +1,14 @@
+{
+  "apiVersion": "scheduling.k8s.io/v1",
+  "description": "Relay slot Pods: priority 0, never preempting. Owned by one Relay installation.",
+  "globalDefault": false,
+  "kind": "PriorityClass",
+  "metadata": {
+    "labels": {
+      "relay.chifor.me/installation-id": "be2f52b7-b336-4aeb-b7ff-3cce49ecea96"
+    },
+    "name": "relay-be2f52b7-pods"
+  },
+  "preemptionPolicy": "Never",
+  "value": 0
+}
