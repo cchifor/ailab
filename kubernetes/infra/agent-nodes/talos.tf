@@ -83,7 +83,6 @@ resource "talos_machine_configuration_apply" "worker" {
   # (relay-workers.tf, var.relay_worker_nodes), so it never gets the edge cluster host entries.
   for_each = var.agent_nodes
 
-
   client_configuration        = data.terraform_remote_state.infra.outputs.client_configuration
   machine_configuration_input = data.talos_machine_configuration.worker.machine_configuration
   node                        = each.value.ip

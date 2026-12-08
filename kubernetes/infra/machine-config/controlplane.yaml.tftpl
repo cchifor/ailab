@@ -12,17 +12,14 @@ machine:
     image: ${install_image}
   network:
     nameservers: ${nameservers}
-%{ if length(cluster_hosts) > 0 ~}
+%{~ if length(cluster_hosts) > 0 }
     # Edge cluster tier (ADR 0040 amendment 2026-12-08): the cluster_access hosts resolve to the edge VIP for
     # this node's pods (Talos host DNS serves static hosts to CoreDNS, forwardKubeDNSToHost), so their calls
     # skip Cloudflare. Names from kubernetes/edge/lan-hosts.json (cluster_hosts), rendered from the registry.
     extraHostEntries:
       - ip: ${edge_vip}
-        aliases:
-%{ for h in cluster_hosts ~}
-          - ${h}
-%{ endfor ~}
-%{ endif ~}
+        aliases: ${jsonencode(cluster_hosts)}
+%{~ endif }
     interfaces:
       - deviceSelector:
           driver: virtio_net
