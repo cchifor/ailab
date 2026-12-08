@@ -221,8 +221,9 @@ dev_worker_qwen_agent_confine: required
 # session growth and Codex's transcript output, so a thinking or reading agent is not cut.
 dev_worker_qwen_agent_total_deadline_s: 3600
 dev_worker_qwen_agent_noprogress_s: 900
-# A third concurrent agent waits up to this long for one of the slots, then exits 15 (busy), not 10.
-dev_worker_qwen_agent_slot_wait_s: 600
+# A third concurrent agent waits up to this long for one of the slots (with a stderr notice), then exits 15 (busy),
+# not 10. The total deadline starts once a slot is taken.
+dev_worker_qwen_agent_slot_wait_s: 120
 dev_worker_qwen_pi_root: /opt/qwen-pi
 dev_worker_qwen_pi_version: "1.8.0" # @earendil-works/pi-coding-agent
 # Node 22 LTS linux-x64 (Pi needs >= 22.19). sha256 from https://nodejs.org/dist/v22.23.5/SHASUMS256.txt
