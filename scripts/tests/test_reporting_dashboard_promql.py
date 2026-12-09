@@ -19,7 +19,9 @@ variable's All, and run as
     transmit) summed over its whole NVMe drives, a second drive included, its partitions and device-mapper layers
     left out; named by host;
   * pressure stall: 100 x the 5-minute rate of each host's CPU, memory and I/O "some" stall counters, named by
-    host.
+    host;
+  * the Workloads tile's flux value: Ready, Unknown and suspended objects are not failed (a suspended object's
+    Ready=False is frozen from before the suspend), of every object with a Ready condition.
 
 Needs docker (fails closed without it, like rules-lint.sh).
 
@@ -136,6 +138,18 @@ def estate():
     lv(H3, "vm-4501-disk-0", "4501", 6 * GiB)
     lv(H3, "vm-4999-disk-0", "4999", 2 * GiB)                   # a vmid pve-exporter does not know
     lv(H3, "vm-5003-disk-0", "5003", 9 * GiB)
+
+    # Flux objects for the Workloads tile: Ready, mid-reconcile (Unknown), really failed, and two parked with
+    # `suspend: true` - one whose Ready condition froze at False when it was suspended (relay-k8s-1, 2026-12-09:
+    # Flux no longer updates a suspended object's status) and one that never had a Ready condition.
+    def flux(name, **labels):
+        s.add("gotk_resource_info", {"job": "kube-state-metrics", "customresource_kind": "Kustomization",
+                                     "name": name, **labels}, "1x70")
+    flux("ok", ready="True", suspended="false")
+    flux("reconciling", ready="Unknown", suspended="false")
+    flux("broken", ready="False", suspended="false")
+    flux("parked-stale-false", ready="False", suspended="true")
+    flux("parked-no-condition", suspended="true")
     return s.items
 
 
@@ -169,6 +183,10 @@ def expr_tests():
           sample({**n2, "consumer": "ci-runners"}, 77 * GiB),
           sample({**n3, "consumer": "talos-cp"}, 60 * GiB), sample({**n3, "consumer": "talos-workers"}, 70 * GiB),
           sample({**n3, "consumer": "other"}, 8 * GiB), sample({**n3, "consumer": "llm"}, 9 * GiB)]),
+        # Not failed = Ready, Unknown, or suspended (parked on purpose, its status frozen); "of" = every object
+        # with a Ready condition. The really failed one keeps the tile below its total.
+        ("flux tile: a suspended object is not failed", expr("Workloads", "R0"), "60m", [sample({"of": "4"}, 3)]),
+        ("flux tile total", expr("Workloads", "T0"), "60m", [sample({}, 4)]),
     ]
 
 
