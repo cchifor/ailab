@@ -76,6 +76,11 @@ new durable data is KV state for attempt fences, written only when Relay arms on
 - Anonymous pull: the index, its `linux/amd64` manifest, the config and all 9 layer blobs, and the attestation
   manifest with its 2 blobs, each HTTP 200 with its digest verified. The image config label
   `org.opencontainers.image.revision` and `/app/SOURCE_COMMIT` are both `cc6d358fbb7a36fc6f7b8bc2b89ff31f777b4d26`.
+- The backup init container runs `/app/deploy/backup-router.mjs` from this image. That script comes from Relay
+  (`deploy/ci/backup-router.mjs`, unchanged since `c2562d55`), not from the router source, and is byte-identical in the
+  previous and the new image (SHA256 `63be6a39b3ce7e58a0206aff443ee8bd3a042fb254989730974d127588bfbd58` in both). With the
+  unchanged label `pre-inference-sessions-20261124` it finds that COMPLETE snapshot, verifies it and exits 0: no new
+  backup is taken (the live pod's init logged "Previously completed router backup verified").
 
 ## Deployment change
 
