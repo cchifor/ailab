@@ -33,5 +33,5 @@ metadata:
     config.kubernetes.io/local-config: "true"
 data:
   installationId: "b380ff7f-0716-478d-8b01-3d39f30e750b"
-  agentImage: "registry.chifor.me/relay/infrastructure-agent@sha256:1b17c32f4743865451a3af936b2acb9ed4765e5baf9cc8535c3607a5040474a2"
+  agentImage: "registry.chifor.me/relay/infrastructure-agent@sha256:51189e4dd756c402e4ac7992dc6ba479f7f4b6acb614ab07bced2174c17afde7"
   sourceCommit: "c0fe50f030eac65d78a113e42797c5fe8c395233"
