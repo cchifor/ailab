@@ -122,7 +122,43 @@ images:
   # it measure it), so whether the data volume's size covers it is not known yet. A failure of this part is recorded by
   # its exception type in the stage detail's `reports` as a warning (run_spec.py:1056); it never fails the run. No
   # dependency, chart or manifest change (deploy/ is unchanged from 2db58526).
-  # Previous pin: re-pin sha256:241d0161cf14747f3a9009047cd55df38e9dd3c8ff3099a5164802472fcee303 (publish run 179107,
+  # #101 retires the review of tagged tests (ADR 0020: the `test_review` stage, validation/review.py, the review-tests
+  # skill and "Review tests"): the `tests` stage records no review key any more, so run_validation_status.review_key
+  # stays NULL (validation/ingest.py store). #100 (validation step D1, ADR 0021) adds to the `tests` stage of every
+  # analysis run each in-scope requirement's candidate tests and validation status (pipeline/run_spec.py:1005,
+  # _validation :1058-1086): deterministic and free, in process and from the database only (validation/candidates.py:
+  # the test inventory, the index's BM25 terms and the cited chunks), with no network and no model call. Its counts go
+  # to the stage detail's `validation` key; a failure is recorded there by its type as a warning and never fails the
+  # run. The model check of the tests (skill validate-tests) is a validation of its own: a `runs` row with trigger
+  # `validation`, started only by an admin's "Validate now" or "Continue" (POST /validation/validate,
+  # web/app.py:417-432; validation/runs.py queue :105-119 is the only INSERT into validation_requests), which the
+  # scheduler claims only when no analysis is requested or due (scheduler.py:389), on the same Router seat and within
+  # run_budget_usd (validation/runs.py:222). This pin starts none: when to spend on one is the owner's decision. #102
+  # (steps D2, E) is web only: the Validation page on the new engine, the LAST VALIDATION control
+  # (web/validation_control.py) and three CSV lists (/validation/lists/{key}.csv, web/csvexport.py).
+  # Migration 0019_validate_tests runs ONE UPDATE first: test_review_requests SET state = 'cancelled', finished_at =
+  # now WHERE state = 'pending' (only the retired feature's waiting requests; the state 'cancelled' and finished_at are
+  # 0016's own, 0016_test_reviews.sql:39-42; the table was empty live on 2026-12-09, so it changes no row). Then it
+  # CREATEs eight tables (test_observed, run_test_candidates, test_judgments, test_verdicts, validation_requests,
+  # validation_calls, run_requirement_validation, run_validation_summary) and five indexes; no ALTER, DROP, DELETE or
+  # INSERT, so b028ea3f's migrations end at 0019 (19 files). `specpulse history clear` classifies all eight
+  # (history.py:20-25 cleared; :107-108 test_judgments and test_verdicts kept, content caches naming no run). No
+  # dependency, chart or manifest change (deploy/, pyproject.toml, uv.lock and the Dockerfile are unchanged from
+  # b45781d9).
+  # Previous pin: re-pin sha256:c3d741f02b2f89ec5ba0f930fec0131d45331eca51d9935eda3a1d9cf52a1396 (publish run 179364,
+  # main b45781d9, #99, schema 0018; tag sha-b45781d99c0686df44cc72a51238f28be043c9f0). Verified in code at b45781d9
+  # that it starts against schema 0019: db.migrate() (db.py:56-76, unchanged) applies only its OWN unapplied files and
+  # never compares the recorded set, and nothing in its src/ names an 0019 table (nor at 81317341 or 2db58526). Its
+  # `specpulse history clear` refuses first on those unclassified tables (history.py:138-141 and :191) and changes
+  # nothing. It reads run_validation_status.review_key as optional (web/validation.py:247-248 and :341-342), its test
+  # review takes only requests in state pending (validation/review.py:196-200), and it reads the tests stage's status
+  # only (web/validation.py:409), never the new `validation` key. So the rollback is a plain re-pin WHILE NO
+  # VALIDATION HAS RUN. After an admin's first "Validate now" it is not: a validation ends with a status-bearing status
+  # (succeeded, succeeded_with_warnings or partial; validation/runs.py:549-560), and b45781d9's latest_status_run
+  # (evidence/status.py:42-50; the same at 81317341 and 2db58526) does not leave trigger `validation` out, so it would
+  # take that run, which has no requirements, as the reference for carry-over and the skip check. Check the rollback
+  # in code again before such a re-pin. Before it: re-pin
+  # sha256:241d0161cf14747f3a9009047cd55df38e9dd3c8ff3099a5164802472fcee303 (publish run 179107,
   # main 81317341, #98 + #97, schema 0017; tag sha-81317341f38a71b85778957a15cc6028fa33422c). Verified in code at
   # 81317341 that it starts against schema 0018: db.migrate() (db.py:56-76, unchanged since 2db58526) applies only its
   # OWN unapplied files and never compares the recorded set, and it never reads the 0018 tables (the extra index on
@@ -204,7 +240,7 @@ images:
   # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:c3d741f02b2f89ec5ba0f930fec0131d45331eca51d9935eda3a1d9cf52a1396 # publish run 179364, main b45781d9 (#99 the CI's per-test reports, migration 0018; on top of #98 + #97 (81317341) and #96; tag sha-b45781d99c0686df44cc72a51238f28be043c9f0)
+    digest: sha256:dd881161023d026f8c46ea5f19758fc6918823b37bd9e43402ff6c400173e9bd # publish run 180445, main b028ea3f (#100 the validation engine, migration 0019; #101 "Review tests" retired; #102 the Validation page; on top of #99 (b45781d9); tag sha-b028ea3f1af7963bc3b94fbebf933edb8b486657)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
