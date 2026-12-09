@@ -202,11 +202,20 @@ patches:
                   requests:
                     memory: 1Gi
   # Block storage for the SQLite database: Trident iSCSI, ReadWriteOnce, Retain, honours fsGroup.
+  # Size 15Gi (owner decision 2026-12-09): the chart's 5Gi filled up. The DB is ~570 MiB, and /data/backups holds the
+  # five rotating copies (~500 MB each) plus two hand-made 2026-12-01 pre-rebuild copies. The startup backup writes a
+  # full new copy BEFORE pruning, so the volume needs room for DB + KEEP copies + one more. At 5Gi that failed closed
+  # on 2026-12-09 (09:09Z roll, init container `backup` OperationalError; the 02:00Z Velero pre-backup hook had already
+  # failed). The PVC was expanded live (qnap-iscsi allows it) at 10:05Z, and this patch records it. A PVC can only grow:
+  # never lower this value.
   - target: { kind: PersistentVolumeClaim, name: specpulse-data }
     patch: |
       - op: replace
         path: /spec/storageClassName
         value: qnap-iscsi
+      - op: replace
+        path: /spec/resources/requests/storage
+        value: 15Gi
   # The Router seat: the public origin (pods reach it over the NetworkPolicy's 443 egress; it resolves to Cloudflare
   # public addresses, outside the policy's private-range exclusions). [router] is the Messages seat on claude-sub-opus;
   # [router-chat] (specpulse ADR 0012) is the Chat Completions seat on pool-codex, PROVISIONED for the astra profile
