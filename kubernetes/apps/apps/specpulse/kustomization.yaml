@@ -39,14 +39,15 @@ images:
   # change. Rollback: re-pin the #85 digest below; verified in code at a8329eb5 that it starts against schema 0015:
   # db.migrate() and history.pending_migrations() only look for #85's OWN unapplied files and never compare the recorded
   # set, and web/app.py only counts schema_migrations rows; so the extra 0015 row and the six empty tables are ignored
-  # and no manual downgrade is needed. Activating Settings > Validation (the `tests` stage runs a workflow in THIS
-  # container) is an owner setting change that must revisit the memory/CPU patch and egress below first.
+  # and no manual downgrade is needed. This note gated turning the `tests` stage on behind a review of the memory/CPU
+  # patch and egress below; #98 (below) turns it on in every run, and that review is done there: the stage runs nothing
+  # in this container, so the patch and the egress stand unchanged.
   # #88/#89/#91 add migration 0016_test_reviews: three new, empty tables (test_reviews, test_review_calls,
   # test_review_requests) and one nullable column on the 0015 table run_validation_status (review_key TEXT); no other
   # table changes, no new setting field (test_review and its budget are already in 8eed0b47's config.py:283-284), no
-  # dependency or manifest change (manifests.yaml is the same at cece3fa8). #89's test_review stage runs only when
-  # Settings > Validation names a workflow, which it does not live. #88 and #91 are Iterations page fixes (the row kept
-  # in place in Firefox; no "statuses restored" flag).
+  # dependency or manifest change (manifests.yaml is the same at cece3fa8). #89's test_review stage ran only when
+  # Settings > Validation named a workflow, which none did at that pin. #88 and #91 are Iterations page fixes (the row
+  # kept in place in Firefox; no "statuses restored" flag).
   # Rollback: re-pin the #86/#87 digest below; verified in code at 8eed0b47 that it starts against schema 0016: `serve`
   # (__main__.py:259-260) and every other migrate call go through db.migrate() (db.py:56-76), which skips each recorded
   # name, applies only its OWN unapplied files and never compares the recorded set; history.pending_migrations()
@@ -65,8 +66,8 @@ images:
   # store a NULL spec_sha, a nullable 0015 column). #94 stacks the Validation page's tables on phones and gives them a
   # scroll region on tablets (validation.html and app.css only); #93 is a test-only fix (a fake clock in test_helm.py).
   # Together they add no migration (3bc94c95's migrations still end at 0016), no setting, dependency, chart or manifest
-  # change (deploy/ is unchanged from 87dc5ea2). Validation is not set up live, so no results set exists
-  # (test_result_sets was empty at the pin).
+  # change (deploy/ is unchanged from 87dc5ea2). Validation was not set up at that pin, so no results set existed
+  # (test_result_sets was empty).
   # #95 shows the Validation menu link to every signed-in user (base.html, render.py, auth.py, app.css; web only). It
   # adds no migration (a74d29aa's migrations still end at 0016), no setting, dependency, chart or manifest change
   # (deploy/ is unchanged from 3bc94c95).
@@ -74,23 +75,44 @@ images:
   # (config.py TEST_REVIEW_MODES = on_demand, off; default on_demand; a stored "auto" reads as on_demand), and
   # Settings > Validation splits into the free test results and the paid on-request model check. It adds no migration
   # (2db58526's migrations still end at 0016), no dependency, chart or manifest change (deploy/ is unchanged from
-  # a74d29aa). Live, the stored operational settings name neither test_review nor a workflow (validation is off), so
-  # no review stage is due on either build.
+  # a74d29aa). At that pin the stored operational settings named neither test_review nor a workflow, so no review
+  # stage was due on 2db58526 or a74d29aa; #98 (below) removes both settings and runs the `tests` stage in every run.
   # #98 removes Settings > Validation: the four keys (test_results_workflow, test_results_artifact, test_review,
   # test_review_budget_tokens) are dropped on load (config.py _REMOVED_OPERATIONAL; the stored settings hold none of
   # them), and the `tests` stage runs in every analysis run: it finds the implementation repo's CI runs by the analysed
-  # commit with the stored GitHub token. It adds no migration (687c4a1e's migrations still end at 0016), no dependency,
-  # chart or manifest change (deploy/ is unchanged from 2db58526). This is the activation the #86/#87 note above gates
-  # on, revisited in code at 687c4a1e: nothing runs in this container; validation/actions.py only reads GitHub Actions
-  # (run listings, then one artifact zip) with byte caps of 2 MiB JSON, 4 MiB zip and 8 MiB unzipped, small beside the
-  # 2Gi limit; its hosts are api.github.com and the artifact storage (*.actions.githubusercontent.com,
+  # commit with the stored GitHub token. This is the activation the #86/#87 note above gated, revisited in code at
+  # 81317341: nothing runs in this container; validation/actions.py only reads GitHub Actions (run listings, then one
+  # artifact zip) with byte caps of 2 MiB JSON, 4 MiB zip and 8 MiB unzipped (actions.py:25-27), small beside the 2Gi
+  # limit; its hosts are api.github.com and the artifact storage (*.actions.githubusercontent.com,
   # *.blob.core.windows.net), all public 443, which the NetworkPolicy's egress already allows (both repos are on
-  # github.com). A token without Actions read access only records the stage `unavailable` with a warning.
+  # github.com). The stage never fails a run and does not retry (the next run tries again). A refusal (401, 403 or 404,
+  # actions.py:82-85 and :124-126; GitHub's rate limit answers 403, so it reads as the same "needs read access" reason),
+  # any other answer than 200, such as a 429 or a 5xx ("unexpected answer", :90-91), and a network error or timeout
+  # (30 s per request, :224 and :251-252) are an ActionsError, which validation/ingest.py:78-79 records as the stage
+  # state `unavailable` with that reason; any other exception closes the stage `failed` with only its type
+  # (pipeline/run_spec.py:992-998). Either is a warning in the run log and raises a succeeded run to
+  # succeeded_with_warnings (run_spec.py:608-609); only "no GitHub token is stored" and results not there yet do not
+  # warn (ingest.py:44-47). Whether the stored token can read Actions on the implementation repository is not checked
+  # by this pin (it reads no secret): the first run after the roll records the answer in its `tests` stage.
+  # #97 adds specpulse's own inventory of the product's tests (validation step B, ADR 0021) with migration
+  # 0017_test_inventory: three new tables (test_inventory_files, test_declarations, run_test_inventory) and one index,
+  # no change to an existing table, so 81317341's migrations end at 0017. The code stage parses the test files the
+  # index already chunked, in process (code/testdecl.py: Python's ast and tokenize), reading their blobs as the index
+  # does, with no network and no model call; declarations are kept per blob, so only the first run parses every test
+  # file. Neither #98 nor #97 adds a dependency, chart or manifest change (deploy/ is unchanged from 2db58526). #98's
+  # own build (sha256:df19f10a52a8bf57629e2621cd70a548f2b59ac4eacc1485c6dc1243db630af2, publish run 178492, main
+  # 687c4a1e) was never pinned.
   # Previous pin: re-pin sha256:5c50ef9f9f7e149f35f6f4709670074c89ae1bc5a69e2356abe387eb8cc805d8 (publish run 178172,
-  # main 2db58526, #96; tag sha-2db58526d2eb40293269a845c3f65e76e2786b73). It has the same schema (0016); with no stored
+  # main 2db58526, #96; tag sha-2db58526d2eb40293269a845c3f65e76e2786b73). Verified in code at 2db58526 that it starts
+  # against schema 0017: db.migrate() (db.py:56-76) applies only its OWN unapplied files and never compares the
+  # recorded set, and it never reads the three 0017 tables. It deletes from runs (which run_test_inventory references,
+  # foreign keys on) only in `specpulse history clear` (history.py:181), which refuses first on the 0017 tables ("table
+  # ... is not classified for the history clear", history.py:122-125 and :175-177) and changes nothing. With no stored
   # workflow its `tests` stage stays off, and its Validation page returns before reading any results that #98 stored
   # (web/validation.py:404-409; every state #98 stores, current, none, pending, incomplete, invalid and unavailable, is
-  # one 2db58526 also writes and the 0015 CHECK admits), so the rollback is a plain re-pin. Before it: re-pin
+  # one 2db58526 also writes and the CHECK at migrations/0015_validation.sql:56 admits), so the rollback is a plain
+  # re-pin. Runs it makes have no run_test_inventory row, which nothing at 81317341 reads yet (inventory.py
+  # load_inventory has no caller). Before it: re-pin
   # sha256:719253b89165134ab1b34d2fea780a32228a22d9c0d9b172896a5b21b73d5cbf (publish run 178093,
   # main a74d29aa, #95; tag sha-a74d29aa65e93c43157861468d1eade1361ef584). It has the same schema (0016), and its
   # TEST_REVIEW_MODES (auto, on_demand, off) accept every value #96 can store, so a rollback to it is a plain re-pin.
@@ -151,7 +173,7 @@ images:
   # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:df19f10a52a8bf57629e2621cd70a548f2b59ac4eacc1485c6dc1243db630af2 # publish run 178492, main 687c4a1e (#98 no Validation settings; CI runs found by the analysed commit; the tests stage in every run; on top of #96; tag sha-687c4a1ece9f7303ca654b5bf859ebb160729fd5)
+    digest: sha256:241d0161cf14747f3a9009047cd55df38e9dd3c8ff3099a5164802472fcee303 # publish run 179107, main 81317341 (#98 no Validation settings, the tests stage in every run; #97 the test inventory, migration 0017; on top of #96; tag sha-81317341f38a71b85778957a15cc6028fa33422c)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
