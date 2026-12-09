@@ -137,6 +137,12 @@
   ansible.builtin.import_tasks: codex.yml
   tags: [codex]
 
+# The qwen agent recipe: Pi runtime, recipe files, local-agent shim. `-t qwen-agent` deploys only this (plus the
+# local-model tasks in codex.yml that carry the same tag); `-t codex` includes it too.
+- name: Qwen agent recipe (Pi runtime, recipe, local-agent shim)
+  ansible.builtin.import_tasks: qwen_agent.yml
+  tags: [codex, qwen-agent]
+
 # Codex's managed sandbox needs bubblewrap to create a user namespace, which Ubuntu 24.04's AppArmor
 # userns restriction blocks by default. Own tag so it can be rolled out alone: --tags codex-sandbox.
 - name: Codex sandbox prerequisites (bubblewrap + AppArmor userns profile)

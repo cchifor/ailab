@@ -203,6 +203,34 @@ dev_worker_codex_local_models_enabled: true
 dev_worker_codex_local_profiles:
   - { name: qwen-27b, model: qwen-27b, context_window: 262144, auto_compact_token_limit: 196608 }
 
+# ---- qwen agent recipe (Pi harness) on the local model, tasks/qwen_agent.yml ----
+# `local-agent` (files/local-agent) is a shim over the recipe scripts/qwen-subagent/run-qwen-agent.sh, installed from the
+# repo into the recipe dir. It runs only while the local models are on (above). The Pi runtime is a private Node, under
+# /opt/qwen-pi/releases/<pi>-node<node>/, that never touches the system Node or PATH. Plan:
+# plans/2026-12-08-dev-worker-qwen-pi-recipe-plan.md.
+# The harness stays `codex` (the recipe's own codex mode, the old behaviour) until the canary and the gate pass;
+# `pi` is the target. /etc/qwen-agent.env carries it to the shim, so flipping it needs only `-t qwen-agent`.
+dev_worker_qwen_agent_harness: codex
+dev_worker_qwen_agent_recipe_dir: /opt/qwen-pi/recipe
+dev_worker_qwen_agent_slots: 2 # agents at once per user; a third waits (slot_wait_s below), then exits 15 (busy)
+# Pi's confinement (the recipe's QWEN_CONFINE): `required` = bwrap, except inside a sandboxed Codex parent, where that
+# sandbox applies; a bwrap that cannot start is exit 14, never a silent unconfined run.
+dev_worker_qwen_agent_confine: required
+# Deadlines from the router journal, 14 d of dev-worker qwen sessions (2026-12-08): p50 4.3, p90 25, longest real 32 min
+# (a 53 min outlier was a forced-compaction test). 60 min total leaves margin; no-progress counts worktree writes, Pi's
+# session growth and Codex's transcript output, so a thinking or reading agent is not cut.
+dev_worker_qwen_agent_total_deadline_s: 3600
+dev_worker_qwen_agent_noprogress_s: 900
+# A third concurrent agent waits up to this long for one of the slots (with a stderr notice), then exits 15 (busy),
+# not 10. The total deadline starts once a slot is taken.
+dev_worker_qwen_agent_slot_wait_s: 120
+dev_worker_qwen_pi_root: /opt/qwen-pi
+dev_worker_qwen_pi_version: "1.8.0" # @earendil-works/pi-coding-agent
+# Node 22 LTS linux-x64 (Pi needs >= 22.19). sha256 from https://nodejs.org/dist/v22.23.5/SHASUMS256.txt
+dev_worker_qwen_node_version: "22.23.5"
+dev_worker_qwen_node_sha256: "c54118104acc524633b5abe106bbf44a53126ec8b4e5fa105cb92b5d7de8a1a1"
+dev_worker_qwen_node_url: "https://nodejs.org/dist/v{{ dev_worker_qwen_node_version }}/node-v{{ dev_worker_qwen_node_version }}-linux-x64.tar.gz"
+
 # ---- feature toggles ----
 dev_worker_install_docker: true
 dev_worker_install_toolchains: true

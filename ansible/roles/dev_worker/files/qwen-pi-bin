@@ -1,0 +1,5 @@
+#!/bin/sh
+# Managed by ansible (dev_worker role, tasks/qwen_agent.yml). Pi on the release's own Node: <release>/bin/pi.
+# Relative to its own location, so a release can be built in a staging directory and renamed.
+d=$(cd "$(dirname "$0")/.." && pwd -P) || exit 127
+exec "$d/node/bin/node" "$d/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js" "$@"
