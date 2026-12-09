@@ -105,8 +105,8 @@ spec:
       labels:
         app: llm-router
       annotations:
-        chifor.me/source-commit: 1a8090caf0877b5d5fa589d9ebfc1583f6a52343
-        chifor.me/release: router-0.1.0-20261207-credential-recovery-r2
+        chifor.me/source-commit: cc6d358fbb7a36fc6f7b8bc2b89ff31f777b4d26
+        chifor.me/release: router-0.1.0-20261209-main-cc6d358
     spec:
       automountServiceAccountToken: false # the router needs no API access
       tolerations:
@@ -124,7 +124,7 @@ spec:
       # later restarts never overwrite it. Retain this backup while init is present.
       initContainers:
         - name: backup-before-inference-sessions
-          image: registry.chifor.me/llm-router/router@sha256:a73534357fe296a5ead700dbe09211d54fe6475076eb35e822f49b15b285a89a
+          image: registry.chifor.me/llm-router/router@sha256:2083af0ed587ed3e6669f35c3fe08e161f8e3ccea8bd14cb5189f7080e958ca5
           command: [node, /app/deploy/backup-router.mjs]
           env:
             - {name: ROUTER_BACKUP_LABEL, value: pre-inference-sessions-20261124}
@@ -140,10 +140,12 @@ spec:
             - {name: tmp, mountPath: /tmp}
       containers:
         - name: router
-          # llm-router #215 (merged 79b6024, reviewed head 701f89e): credential recovery for router-owned Codex logins,
-          # released as 1a8090ca (the live 4e4bb34 plus #215 only). Relay publication 174098;
-          # archive sha256:b80ea1d1730686c543ef0a8bdd736757ba7a5a86f98ba0ffa42eb8ad163e35c2; see relay-router-credential-recovery-20261207.md.
-          image: registry.chifor.me/llm-router/router@sha256:a73534357fe296a5ead700dbe09211d54fe6475076eb35e822f49b15b285a89a
+          # llm-router main cc6d358 (the merge of #216): the live 1a8090ca's #215 plus #206, #207, #208, #209, #210, #211,
+          # #212 and #216 (codexNativeRequired and the required codex-cli-routes plugin). No storage migration. Relay
+          # publication 180486; archive sha256:8107be112e747b4de22079d9d5cb74f5a8a1ff3e6844de02bfddb86ac99877b9; see
+          # relay-router-main-cc6d358-20261209.md. Rollback: revert this change (the previous image
+          # registry.chifor.me/llm-router/router@sha256:a73534357fe296a5ead700dbe09211d54fe6475076eb35e822f49b15b285a89a, source 1a8090ca).
+          image: registry.chifor.me/llm-router/router@sha256:2083af0ed587ed3e6669f35c3fe08e161f8e3ccea8bd14cb5189f7080e958ca5
           imagePullPolicy: IfNotPresent
           workingDir: /app
           command: [node, dist/apps/router/main.js]
@@ -277,13 +279,25 @@ spec:
             # Codex-native pass-through is a per-route setting (`native: ["codex-responses"]`, llm-router #89) on
             # fallback-codex and the smart pool pool-codex. The deployment-wide api-openai codexNative.routes list (#87)
             # named the six dw-gpt-* routes, deleted with the old dev-worker keys on 2026-10-11, so it is gone.
+            # api-openai codexNativeRequired (llm-router #216): the routes the Codex CLI calls (the `codex` pointer and the
+            # dev workers' dw-1..dw-4, all pointing to the native pool-codex today). A configuration write that would take
+            # one of them off the Codex protocol (a repoint to a route that is not Codex-native, `native` turned off on it or
+            # on the route it points to, deleting it, or reaching a non-Codex account) is refused with 422
+            # CODEX_NATIVE_REQUIRED: off a native route the router adapts the CLI's request and drops its built-in tools,
+            # which on 2026-12-09 cost every Codex CLI client its shell for ~40 min (the codex-hybrid repoint). Only a
+            # regression is refused, so unrelated edits are never blocked. This list is deployment configuration: the
+            # settings editor and the Assistant cannot change it; to retire or repoint one of these routes on purpose,
+            # remove it here first. relay-researcher-luna (adapted on purpose) and codex-reviewer (a chat client) are
+            # deliberately not listed. The required codex-cli-routes plugin holds it from the first write at start-up; the
+            # image adds it to plugins.yml itself, and an older image ignores both the key and the plugin entry.
             - name: ROUTER_PLUGIN_CONFIG
               value: >-
                 {"discovery-network":{"networks":["192.168.0.0/24"],"ports":[8080,8081,18020,11434,1234,8000],
                 "servers":["http://192.168.0.28:18020","http://192.168.0.26:8080","http://192.168.0.27:8080"]},
                 "server-registration":{"clientAddressHeader":"cf-connecting-ip"},
                 "api-keys":{"publicUrl":"https://router.chifor.me","clientAddressHeader":"cf-connecting-ip"},
-                "api-openai":{"imageProxy":{"header":"cf-ray","deadlineMs":90000}}}
+                "api-openai":{"imageProxy":{"header":"cf-ray","deadlineMs":90000},
+                "codexNativeRequired":["codex","dw-1","dw-2","dw-3","dw-4"]}}
           # Probe routes come from the router's kernel (packages/kernel/index.ts):
           # GET /health (liveness, {status:"ok"}) and GET /ready (200 when every
           # required plugin is active and storage answers, 503 otherwise).
