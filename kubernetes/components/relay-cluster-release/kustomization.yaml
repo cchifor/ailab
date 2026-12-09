@@ -1,23 +1,24 @@
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
-# M1-prod Pi-only hub input, validated with Relay v0.18.8's schema and loader.
+# M1-prod Pi-only hub input, validated with Relay v0.19.0's schema and loader.
 # scripts/cluster-e2e-config.ts has no Pi generator path at this version.
-# Filled from the published v0.18.8 assets (bytes verified against the receipt's hashes) and
-# validated with ClusterRelease.parse and fileClusterRelease.current at the tag and at v0.18.7 (rollback).
-# Receipt: deployment-images-178128.json; source 5bbd7827004a1bba62dfa99a7967a7f2464003b5.
-# worker-runtime-pi-terminal-manifest-178128.json: sha256 76f548d6fd09d30a1321b820b5e5b1fb6c8d4774e65061647d8b5458bce50355.
-# Runtime: registry.chifor.me/relay/worker-runtime-pi@sha256:40ded36e0f20e9435409051c6140520f898ac70f1fdd1f2444ceddab7db6d9e5;
-# runtime digest a9b57a97d5116bfb697f81b65f47cb267afbf10357111e3b5d145bc397435347; terminal harness pi.
-# Canary: registry.chifor.me/relay/infrastructure-agent@sha256:2ffbc41f3f0fecea35ecc62414f01f0aec172b71afe3829f9a95511f2164ef13 (the agent image, which carries the probe program, relay #840).
+# Filled from the published v0.19.0 assets (bytes verified against the receipt's hashes) and
+# validated with ClusterRelease.parse and fileClusterRelease.current at the tag and at v0.18.9 (rollback).
+# Receipt: deployment-images-179337.json; source 95c5a49482a90503c9283a6b826c035bd3c1640e.
+# worker-runtime-pi-terminal-manifest-179337.json: sha256 55354ef375259612715f826af3a346a6de7165145711ce300cd8281afa88fcad.
+# Runtime: registry.chifor.me/relay/worker-runtime-pi@sha256:854c2297d110a3aff9d6041c0fc042a4a9d1b499b2dd6d30f6aa007d6753f201;
+# runtime digest e8ba0f5393d1988f32950f3145cec503ef088e832b37f3506f5335b86915f3b3; terminal harness pi.
+# Canary: registry.chifor.me/relay/infrastructure-agent@sha256:51189e4dd756c402e4ac7992dc6ba479f7f4b6acb614ab07bced2174c17afde7 (the agent image, which carries the probe program, relay #840).
 # rendererVersion 4: a placed environment pairs with an installation-owned PriorityClass
 # (relay #835/#836), for clusters with a globalDefault class such as platform-normal.
-# minClusterTool 0.18.7: the v0.18.8 tool changes (relay #839 uninstall, #842 DNS evidence) need no newer tool.
-# Pi manifest vs v0.18.7: 2 of 297 artifacts differ, relay-connector (sha256 a5b6c118... -> 84ef4729...,
-# 10081040 -> 10093520 bytes: version 0.18.8 and the #839/#842 tool code) and worker-supervisor.json (its
-# connectorSha256). Of the manifest's 11 inputs, connector/Cargo.lock and tree:connector follow the connector;
-# package-lock.json is the version lines only; tree:all-inputs follows those. The other 7, bundle:inputs and
-# bundle:node_modules included, are identical, so the supervisor bundle is unchanged. The v0.18.8 fix the hub
-# needs (relay #843, connector authority kept current at each heartbeat) is in the control plane, not here.
+# minClusterTool 0.18.7: the v0.19.0 tool change (relay #852 GitOps adoption) is optional.
+# Pi manifest vs v0.18.8: 8 of 297 artifacts differ. relay-holder (#847, 120x32 panes), relay-connector (#848/#852)
+# and worker-supervisor.json (its hashes) carry the changes. relay-container-guard, container-guard.json,
+# relay-terminal-adapter, relay-worker-bridge and relay-worker-supervisor differ by their embedded 0.19.0 version.
+# The Pi harness and node are unchanged.
+# This file feeds NEW pairings only: an installation keeps the images of the definition it was approved with
+# (relay server/workers/clusters/pairing.ts:160, readiness.ts:569), so ailab-k8s-1 (581e19fb) keeps its pairing-time
+# images until it is re-paired.
 #
 # template.harness seeds Pi; optional harnesses.pi is unnecessary for that seed.
 # template.instructionsDigest is Relay's BUILT-IN researcher instructions
