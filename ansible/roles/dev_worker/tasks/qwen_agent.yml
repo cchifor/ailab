@@ -224,11 +224,27 @@
     mode: "0755"
   when: dev_worker_codex_local_models_on | bool
 
+# The shim keeps runs and the shared slots in /tmp/qwen-agent-<uid> (the one place a Codex workspace-write sandbox and
+# a plain shell can both write). tasks/tmp_hygiene.yml ages /tmp at 8h; this exclusion (merged like zz-tmp-keep.conf)
+# leaves that dir to the shim's own 3-day prune, so a slot lock file is never aged away. /tmp is still cleared at boot.
+# The hourly clean is `systemd-tmpfiles --clean` with no path argument, so it merges every tmpfiles.d file, this one too.
+- name: Keep the local-agent state out of the /tmp aging
+  tags: [qwen-agent]
+  ansible.builtin.copy:
+    dest: /etc/tmpfiles.d/qwen-agent.conf
+    owner: root
+    group: root
+    mode: "0644"
+    content: |
+      # Managed by ansible (dev_worker role, tasks/qwen_agent.yml). local-agent prunes its own runs (3 days).
+      x /tmp/qwen-agent-*
+  when: dev_worker_codex_local_models_on | bool
+
 # ---- off: the shim and its settings go; /opt/qwen-pi (runtime and recipe) stays ----
 - name: No local-agent command or settings while the local models are off
   tags: [qwen-agent]
   ansible.builtin.file:
     path: "{{ item }}"
     state: absent
-  loop: [/usr/local/bin/local-agent, /etc/qwen-agent.env]
+  loop: [/usr/local/bin/local-agent, /etc/qwen-agent.env, /etc/tmpfiles.d/qwen-agent.conf]
   when: not (dev_worker_codex_local_models_on | bool)

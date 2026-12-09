@@ -14,6 +14,8 @@
 # says so; 14 is reported, never worked around.
 #
 # Settings come from /etc/qwen-agent.env, written by the dev_worker role (defaults below apply without it).
+# Runs (up to 3 days, or until the next boot) and the shared slots: /tmp/qwen-agent-<uid>/{runs,slots}, writable from a
+# Codex workspace-write sandbox too.
 # Managed by ansible (dev_worker role, tasks/qwen_agent.yml); runbook docs/runbooks/dev-workers.md § "Local models".
 set -uo pipefail
 
@@ -67,14 +69,28 @@ else
   key=(-k "$HOME/.config/llm-router/codex.key")
 fi
 
+# Runs and slots: ONE per-user directory in /tmp. It is the only place that both a plain shell and a Codex
+# workspace-write sandbox can write: that sandbox makes ~/.local/state and /run/user read-only, so a shim keeping its
+# state there exited 1 for every Codex caller (2026-12-09). Every caller must share the slots, or the limit splits:
+# there is no override (XDG_STATE_HOME and a caller's QWEN_SLOT_DIR are ignored). /tmp is cleared at boot.
+# Assumes every caller sees the host's /tmp. True on the dev-workers (checked 2026-12-09): the agent sessions (tmux under
+# claude-dashboard.service, the relay connector) have PrivateTmp=no and share the host mount namespace, and Codex's
+# sandbox binds the host /tmp. A caller in a unit with PrivateTmp=yes would get its own slots: do not call it from one.
+state=/tmp/qwen-agent-$(id -u)
+mkdir -m 0700 "$state" 2>/dev/null
+if [ -L "$state" ] || [ ! -d "$state" ] || [ ! -O "$state" ]; then
+  echo "local-agent: $state is not a directory owned by $(id -un) (owner: $(stat -c %U "$state" 2>/dev/null || echo '?')); /tmp is sticky, so root must remove it" >&2
+  exit 14
+fi
+chmod 0700 "$state" 2>/dev/null
+runs="$state/runs"
+mkdir -p "$runs" "$state/slots" || { echo "local-agent: cannot create $runs or $state/slots" >&2; exit 14; }
 # Runs are kept for 3 days (answer, transcript, session), then pruned by the next run.
-runs="${XDG_STATE_HOME:-$HOME/.local/state}/qwen-agent/runs"
-mkdir -p "$runs" || exit 1
 find "$runs" -mindepth 1 -maxdepth 1 -type d -mtime +3 -exec rm -rf {} + 2>/dev/null
-run=$(mktemp -d "$runs/$model-$(date +%Y%m%dT%H%M%S)-XXXX") || exit 1
+run=$(mktemp -d "$runs/$model-$(date +%Y%m%dT%H%M%S)-XXXX") || { echo "local-agent: cannot create a run dir in $runs" >&2; exit 14; }
 
 QWEN_HARNESS=$QWEN_HARNESS QWEN_MODEL=$model QWEN_CODEX_PROFILE=$model QWEN_ROUTER_URL=$QWEN_ROUTER_URL \
-  QWEN_OUTCOME_TO=stderr QWEN_SLOTS=$QWEN_SLOTS QWEN_SLOT_WAIT_S=$QWEN_SLOT_WAIT_S QWEN_CONFINE=$QWEN_CONFINE \
+  QWEN_OUTCOME_TO=stderr QWEN_SLOTS=$QWEN_SLOTS QWEN_SLOT_DIR=$state/slots QWEN_SLOT_WAIT_S=$QWEN_SLOT_WAIT_S QWEN_CONFINE=$QWEN_CONFINE \
   QWEN_TOTAL_DEADLINE_S=$QWEN_TOTAL_DEADLINE_S QWEN_NOPROGRESS_S=$QWEN_NOPROGRESS_S PI_BIN=$QWEN_PI_BIN \
   "$recipe" -C "$dir" -p "$task" -o "$run" "${ro[@]}" "${key[@]}" < /dev/null
 rc=$?
