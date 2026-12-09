@@ -145,7 +145,16 @@ images:
   # (history.py:20-25 cleared; :107-108 test_judgments and test_verdicts kept, content caches naming no run). No
   # dependency, chart or manifest change (deploy/, pyproject.toml, uv.lock and the Dockerfile are unchanged from
   # b45781d9).
-  # Previous pin: re-pin sha256:c3d741f02b2f89ec5ba0f930fec0131d45331eca51d9935eda3a1d9cf52a1396 (publish run 179364,
+  # #103 changes only the Validation page's subtitle (web/validation.py validation_view :578-581): with derived
+  # statuses it names the analysed commit and counts the tests with a current CI result on it, from the evidence the
+  # page already loads (_source); without them it shows the tagged-test manifest's run as before. One function and its
+  # test (tests/test_web_validation.py); no migration (5d3ceda8's migrations still end at 0019, 19 files), no write, no
+  # model call, and no setting, dependency, chart or manifest change (deploy/, pyproject.toml, uv.lock and the
+  # Dockerfile are unchanged from b028ea3f).
+  # Previous pin: re-pin sha256:dd881161023d026f8c46ea5f19758fc6918823b37bd9e43402ff6c400173e9bd (publish run 180445,
+  # main b028ea3f, #100-#102, schema 0019; tag sha-b028ea3f1af7963bc3b94fbebf933edb8b486657). Same schema, and #103
+  # only changes how the page shows what b028ea3f already stores, so the rollback is a plain re-pin. Before it: re-pin
+  # sha256:c3d741f02b2f89ec5ba0f930fec0131d45331eca51d9935eda3a1d9cf52a1396 (publish run 179364,
   # main b45781d9, #99, schema 0018; tag sha-b45781d99c0686df44cc72a51238f28be043c9f0). Verified in code at b45781d9
   # that it starts against schema 0019: db.migrate() (db.py:56-76, unchanged) applies only its OWN unapplied files and
   # never compares the recorded set, and nothing in its src/ names an 0019 table (nor at 81317341 or 2db58526). Its
@@ -240,7 +249,7 @@ images:
   # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:dd881161023d026f8c46ea5f19758fc6918823b37bd9e43402ff6c400173e9bd # publish run 180445, main b028ea3f (#100 the validation engine, migration 0019; #101 "Review tests" retired; #102 the Validation page; on top of #99 (b45781d9); tag sha-b028ea3f1af7963bc3b94fbebf933edb8b486657)
+    digest: sha256:ee8daefa3dc8de96a79ea1258cce6011b5a853d3835cf9aa44873a56a06cefba # publish run 180584, main 5d3ceda8 (#103 the Validation subtitle counts the tests with a CI result; on top of #100-#102 (b028ea3f), migration 0019; tag sha-5d3ceda8d14005964fc9be1b9d640c5fefcaae7f)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
