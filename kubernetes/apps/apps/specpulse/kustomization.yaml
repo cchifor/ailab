@@ -76,11 +76,26 @@ images:
   # (2db58526's migrations still end at 0016), no dependency, chart or manifest change (deploy/ is unchanged from
   # a74d29aa). Live, the stored operational settings name neither test_review nor a workflow (validation is off), so
   # no review stage is due on either build.
-  # Previous pin: re-pin sha256:719253b89165134ab1b34d2fea780a32228a22d9c0d9b172896a5b21b73d5cbf (publish run 178093,
+  # #98 removes Settings > Validation: the four keys (test_results_workflow, test_results_artifact, test_review,
+  # test_review_budget_tokens) are dropped on load (config.py _REMOVED_OPERATIONAL; the stored settings hold none of
+  # them), and the `tests` stage runs in every analysis run: it finds the implementation repo's CI runs by the analysed
+  # commit with the stored GitHub token. It adds no migration (687c4a1e's migrations still end at 0016), no dependency,
+  # chart or manifest change (deploy/ is unchanged from 2db58526). This is the activation the #86/#87 note above gates
+  # on, revisited in code at 687c4a1e: nothing runs in this container; validation/actions.py only reads GitHub Actions
+  # (run listings, then one artifact zip) with byte caps of 2 MiB JSON, 4 MiB zip and 8 MiB unzipped, small beside the
+  # 2Gi limit; its hosts are api.github.com and the artifact storage (*.actions.githubusercontent.com,
+  # *.blob.core.windows.net), all public 443, which the NetworkPolicy's egress already allows (both repos are on
+  # github.com). A token without Actions read access only records the stage `unavailable` with a warning.
+  # Previous pin: re-pin sha256:5c50ef9f9f7e149f35f6f4709670074c89ae1bc5a69e2356abe387eb8cc805d8 (publish run 178172,
+  # main 2db58526, #96; tag sha-2db58526d2eb40293269a845c3f65e76e2786b73). It has the same schema (0016); with no stored
+  # workflow its `tests` stage stays off, and its Validation page returns before reading any results that #98 stored
+  # (web/validation.py:404-409; #98 stores only states it knows: current, incomplete, invalid, unavailable), so the
+  # rollback is a plain re-pin. Before it: re-pin
+  # sha256:719253b89165134ab1b34d2fea780a32228a22d9c0d9b172896a5b21b73d5cbf (publish run 178093,
   # main a74d29aa, #95; tag sha-a74d29aa65e93c43157861468d1eade1361ef584). It has the same schema (0016), and its
-  # TEST_REVIEW_MODES (auto, on_demand, off) accept every value #96 can store, so the rollback is a plain re-pin. After
-  # it, a stored on_demand stays on request; only a missing or "auto" value means automatic reviews there, and only once
-  # a workflow is set. Before it: re-pin
+  # TEST_REVIEW_MODES (auto, on_demand, off) accept every value #96 can store, so a rollback to it is a plain re-pin.
+  # After it, a stored on_demand stays on request; only a missing or "auto" value means automatic reviews there, and
+  # only once a workflow is set. Before it: re-pin
   # sha256:66e8404d56d79fe225044c0b29c6d0c0e1d537af762892b4480605460572e41b (publish run 177657,
   # main 3bc94c95, #90/#94/#93; tag sha-3bc94c95b9227db2b54fe02cc48daa117d564916), same schema, the build that
   # introduced the optional spec_sha. Then: re-pin
@@ -136,7 +151,7 @@ images:
   # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:5c50ef9f9f7e149f35f6f4709670074c89ae1bc5a69e2356abe387eb8cc805d8 # publish run 178172, main 2db58526 (#96 the model review of tests runs only on request, Settings > Validation in two parts; on top of #95; tag sha-2db58526d2eb40293269a845c3f65e76e2786b73)
+    digest: sha256:df19f10a52a8bf57629e2621cd70a548f2b59ac4eacc1485c6dc1243db630af2 # publish run 178492, main 687c4a1e (#98 no Validation settings; CI runs found by the analysed commit; the tests stage in every run; on top of #96; tag sha-687c4a1ece9f7303ca654b5bf859ebb160729fd5)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
