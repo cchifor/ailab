@@ -7,8 +7,8 @@ kind: Component
 # Receipt: deployment-images-179337.json; source 95c5a49482a90503c9283a6b826c035bd3c1640e.
 # worker-runtime-pi-terminal-manifest-179337.json: sha256 55354ef375259612715f826af3a346a6de7165145711ce300cd8281afa88fcad.
 # Runtime: registry.chifor.me/relay/worker-runtime-pi@sha256:854c2297d110a3aff9d6041c0fc042a4a9d1b499b2dd6d30f6aa007d6753f201;
-# Canary: registry.chifor.me/relay/infrastructure-agent@sha256:51189e4dd756c402e4ac7992dc6ba479f7f4b6acb614ab07bced2174c17afde7 (the agent image, which carries the probe program, relay #840).
 # runtime digest e8ba0f5393d1988f32950f3145cec503ef088e832b37f3506f5335b86915f3b3; terminal harness pi.
+# Canary: registry.chifor.me/relay/infrastructure-agent@sha256:51189e4dd756c402e4ac7992dc6ba479f7f4b6acb614ab07bced2174c17afde7 (the agent image, which carries the probe program, relay #840).
 # rendererVersion 4: a placed environment pairs with an installation-owned PriorityClass
 # (relay #835/#836), for clusters with a globalDefault class such as platform-normal.
 # minClusterTool 0.18.7: the v0.19.0 tool change (relay #852 GitOps adoption) is optional.

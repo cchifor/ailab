@@ -137,8 +137,18 @@ spec:
       # Rollback from v0.19.0 (schema 100, no migration): IMAGE-ONLY re-pin of v0.18.9
       #   sha256:ea09ad7d4c4b2cbdb7fc86d8c76fb64ebdf0f986fe91a48465bfe56215db6d5f (same schema, no restore). v0.19.0 adds no stored
       #   hub field (the last-request gauge is in memory), and the v0.19.0 release file loads with v0.18.9's
-      #   parser (validated). The release file may stay at v0.19.0; re-pin components/relay-cluster-release to its
-      #   v0.18.8 file only to undo the agent/runtime images (the agent's outage backoff and Lease pacing go with it).
+      #   parser (validated).
+      #   Runtime, at relay v0.18.9: nothing gates on the newer hubRelease. It is a schema field
+      #   (server/workers/clusters/release.ts:34), copied into the bundle envelope (pairing.ts:195) and shown on the
+      #   console's approval card (web/src/clusters/ApprovalCard.tsx:223); no code compares it with the hub's own
+      #   version, and the connector does not read it. rendererVersion (4) and minClusterTool (0.18.7) are the same in
+      #   the v0.18.8 and v0.19.0 files.
+      #   So the release file MAY stay at v0.19.0. To return to exactly the pair running before this PR, re-pin
+      #   components/relay-cluster-release to its v0.18.8 file TOGETHER with the image; that also undoes the agent and
+      #   runtime images for new pairings (the agent's outage backoff and Lease pacing go with it).
+      #   Cluster tool: finish any GitOps adoption (relay #852) with the v0.19.0 tool before using an older tool on
+      #   that environment. An older tool records the environment as GitOps without releasing the install's field
+      #   ownership, and drops the local adoption marker.
       # Below, the v0.18.9 rollback (schema 100) still applies:
       # Rollback from v0.18.9 (schema 100, no migration): IMAGE-ONLY re-pin of v0.18.8
       #   sha256:17a14d6286b47d1df62df0c087e95244ee1718d0a3e0231b91c67a4d16c43e19 (same schema, no restore). v0.18.9 changes only the
