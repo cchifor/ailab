@@ -258,3 +258,113 @@ Approved by the owner ("approved, implement the plan"). These resolutions are bu
 - **`--ignore-scripts`.** Across Pi 1.8.0's whole dependency tree, only `protobufjs` declares an install script, and
   Pi runs fine without it.
 
+## Record (2026-12-09): what was done and what the gate showed
+
+### Phases
+
+- Phase 1, recipe: #2229, merged 2026-12-08 22:40Z.
+- Phase 2, role with default harness `codex`: #2233, merged 2026-12-09 about
+  08:23Z.
+- Phase 3, all four dev-workers converged on the `codex` harness on
+  2026-12-09 08:24-08:28Z with `-t qwen-agent`, one at a time, with an
+  in-flight check and a toolchain fingerprint before and after; every
+  fingerprint was identical (system node v20.20.2, npm 10.8.2, PATH, claude
+  and codex versions unchanged). A second converge on dev-worker-1 reported
+  no changes.
+- Phase 4, Pi canary on dev-worker-1 from 08:29Z (`host_vars` PR #2239, later
+  closed as redundant after the flip).
+- Phase 5, gate on dev-worker-1, owner-approved, 1 run per brief per harness,
+  then `polling2` re-run twice more per harness at the owner's request.
+- Phase 6, default harness `pi`: #2244.
+- Phase 7, this record and the runbook update in `docs/runbooks/dev-workers.md`
+  § "Local models" (#2240).
+
+### Canary on dev-worker-1 (Pi)
+
+Eleven of the twelve checks passed:
+
+- A read-only run left the directory unchanged, and a read-only brief asked to
+  create a file created nothing.
+- `-C` different from the caller's cwd wrote only in the `-C` directory.
+- stdout equals the run's `answer.txt`; stderr carries the outcome and
+  session line.
+- A write outside `-C` (to `$HOME`) failed with EROFS under `bwrap`.
+- A forced total deadline gave exit 12, and a forced no-progress gave exit 11,
+  with no process left afterwards.
+- Two concurrent runs plus a third with a 20 s slot wait: the third printed
+  the waiting line and exited 15.
+- A wrong key gave exit 14 (run once only, probe HTTP 401).
+- `pi-settings.json` sets `reserveTokens` 77824 for the model id; on the wire
+  the Pi request carried `max_tokens` 49152 and User-Agent
+  `pi/1.8.0 (linux; node/v22.23.5; x64)`. The probe's User-Agent is
+  `curl/8.5.0`.
+- `codex -p qwen-27b` still answered; the system node on PATH was unchanged.
+- The failed check: `local-agent` called from inside a Codex tool call
+  (sandboxed) exited 1.
+
+### Regression found and fixed
+
+- Since the phase-3 converge, `local-agent` started from inside a Codex
+  `workspace-write` sandbox exited 1 on all four dev-workers: the shim created
+  its run directory under `~/.local/state`, which that sandbox makes read-only
+  (also `/run/user`); `/tmp` and `$TMPDIR` stay writable. The old shim used
+  `$TMPDIR`, so this was new.
+- Fix #2241 (merged 09:27Z): runs and slots share one per-user directory
+  `/tmp/qwen-agent-<uid>/` (mode 0700), passed to the recipe as
+  `QWEN_SLOT_DIR`; a caller's `XDG_STATE_HOME` or `QWEN_SLOT_DIR` is ignored,
+  so the 2-slot limit cannot split; a symlinked or foreign directory exits 14;
+  `/etc/tmpfiles.d/qwen-agent.conf` (`x /tmp/qwen-agent-*`) keeps it out of
+  the role's 8 h `/tmp` aging.
+- Live proof on dev-worker-1: a plain-shell run and a run from inside
+  `codex exec -s workspace-write` held both slots (`confine=bwrap` and
+  `confine=parent`); a third run got exit 15.
+- Rolled out to all four workers the same day; each passed a plain-shell smoke
+  and a sandboxed-Codex smoke (exit 0).
+
+### Gate (phase 5)
+
+- Briefs: `polling2` and `runbook2` (write tasks with strict guards) and a
+  read-only review brief. Each brief's Pi and codex runs ran at the same time
+  as a pair; a 10-minute cap per run; a capacity guard read the vLLM queue
+  every 20 s and would pause the driver between pairs if anything queued. The
+  queue stayed at 0.
+- All 10 runs completed and passed their strict guards.
+- Token accounting: the driver first compared Pi's total (cached input
+  included) with codex's "tokens used", which excludes cached input, and
+  printed "stay on codex". The router journal (`trajectories.usage`) gave a
+  like-for-like count: each pair window minus Pi's calls (which match Pi's
+  session usage one to one) and the probes reproduces codex's "tokens used"
+  exactly for all 5 codex runs. Per brief (median where n=3):
+
+| brief | runs per harness | Pi prompt tokens | codex prompt tokens | Pi wall | codex wall |
+|---|---|---|---|---|---|
+| `polling2` | 3 | 138,827 | 301,955 | 91 s | 111 s |
+| `runbook2` | 1 | 210,352 | 271,098 | 161 s | 292 s |
+| `review` | 1 | 17,191 | 73,830 | 20 s | 31 s |
+| sum | 5 | 366,370 | 646,883 | 272 s | 434 s |
+
+- Sum: Pi used 43% fewer prompt tokens and 37% less wall time than codex.
+- Uncached input plus output, summed over the same medians: Pi 118,535,
+  codex 119,101 (even).
+- Pi's first `polling2` run was an outlier: 16 calls and about 3 times the
+  cost of its two re-runs (6 and 8 calls).
+
+### Decision
+
+- By the plan's rule (Pi completes at least as many briefs and is not worse on
+  time or tokens) the gate passes. The owner chose to flip the fleet to Pi on
+  2026-12-09 (#2244).
+- Rollback: `dev_worker_qwen_agent_harness: codex` and a `-t qwen-agent`
+  converge.
+
+### Follow-ups
+
+- `runbook2` and `review` are n=1; compare real-task router-journal numbers
+  per worker after a week of Pi.
+- The gate driver should take the real shared slots or check backend capacity
+  before each pair, and its summariser must count tokens the same way for both
+  harnesses (the router journal).
+- Add a canary check that no agent session runs under a systemd unit with
+  `PrivateTmp=yes` (the shared slots assume the host `/tmp`).
+- Canary check 12b (calling through the Claude Code skill) was not run.
+

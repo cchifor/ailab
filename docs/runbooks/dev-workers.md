@@ -466,8 +466,8 @@ prints the agent's final answer.
   one exit 14 with a documented way on: the managed `~/.codex/AGENTS.md` block tells Codex to run without `-r`
   there. The run is then bounded by the parent Codex sandbox (writes to the workspace and temp), not read-only, so
   check `git status` afterwards. With the `pi` harness, `-r` works inside Codex too.
-- **Harness:** `dev_worker_qwen_agent_harness` is `codex` (the fleet default; the recipe's own codex mode) or `pi`.
-  dev-worker-1 runs `pi` as the phase-4 canary, set in its host_vars (PR #2239).
+- **Harness:** `dev_worker_qwen_agent_harness` is `pi` (the fleet default since 2026-12-09, PR #2244, after the
+  phase-5 gate; results in the plan's "Record" section) or `codex` (the recipe's own codex mode, the rollback).
 - **Pi runtime:** Pi 1.8.0 (`@earendil-works/pi-coding-agent`) on its own Node 22 (22.23.5), in
   `/opt/qwen-pi/releases/<pi>-node<node>/`, with `/opt/qwen-pi/current` pointing at the active release. The newest
   previous release is kept so that a run in flight survives an upgrade. The system node, npm and PATH are untouched:
