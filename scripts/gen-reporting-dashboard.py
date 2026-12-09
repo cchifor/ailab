@@ -1013,14 +1013,19 @@ health += [
     multistat("Workloads", 16, 1, 8, 4, [
         # A Flux object with no Ready condition (an OCI HelmRepository) is in neither count; Unknown
         # is mid-reconcile (<= 8 at once over 24 h) and counts as fine, as in the old Not Ready tile.
-        ready_item("flux", 'gotk_resource_info{ready=~"True|Unknown"}',
+        # A SUSPENDED object is parked on purpose in git and counts as not failed: Flux stops updating
+        # its status, so a Ready=False from before the suspend stays forever (relay-k8s-1, suspended until
+        # Connect-host R1 can adopt it, held this tile red at 122 of 123 on 2026-12-09).
+        ready_item("flux", 'gotk_resource_info{ready=~"True|Unknown"}'
+                           ' or gotk_resource_info{ready="False",suspended="true"}',
                    'count(gotk_resource_info{ready=~"True|False|Unknown"})', 'gotk_resource_info'),
         # kube_pod_deletion_timestamp only exists while something is Terminating, so kube-state-metrics'
         # liveness is read from kube_pod_info instead.
         count_item("stuck", '(count((time() - kube_pod_deletion_timestamp) > 300)'
                             ' or on() (count(kube_pod_info) * 0)) or on() (absent(kube_pod_info) * -1)', RED_AT_1),
     ], mappings=NO_DATA_MAP,
-        description="flux: Flux objects not failed, of all with a Ready condition. stuck: pods Terminating "
+        description="flux: Flux objects not failed, of all with a Ready condition; a suspended object "
+                    "(parked on purpose in git, its status frozen) counts as not failed. stuck: pods Terminating "
                     "for more than 5 minutes anywhere (the hung-Kata-teardown signature)."),
     # 3 = Ready and scraped, 2 = Ready but its kubelet /metrics target is down (or undiscovered: the
     # `or on(node)` arm), below 2 = NotReady - the verdict the k8s value above counts.
