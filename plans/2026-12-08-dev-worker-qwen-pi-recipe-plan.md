@@ -281,7 +281,8 @@ Approved by the owner ("approved, implement the plan"). These resolutions are bu
 
 ### Canary on dev-worker-1 (Pi)
 
-Eleven of the twelve checks passed:
+Eleven of the twelve checks passed on the first pass; the twelfth passed after #2241 (below), and 12b passed
+later the same day:
 
 - A read-only run left the directory unchanged, and a read-only brief asked to
   create a file created nothing.
@@ -370,5 +371,7 @@ Eleven of the twelve checks passed:
   harnesses (the router journal).
 - Add a canary check that no agent session runs under a systemd unit with
   `PrivateTmp=yes` (the shared slots assume the host `/tmp`).
-- Canary check 12b (calling through the Claude Code skill) was not run.
+- Canary check 12b (calling through the Claude Code skill) passed on 2026-12-09 13:43Z on dev-worker-1: a
+  headless `claude -p` session followed the `local-model-agent` skill, ran `local-agent` in the background, waited
+  for it and reported exit 0 (`harness pi`, `confine=bwrap`); the local model wrote the file, no process was left.
 
