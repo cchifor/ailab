@@ -74,6 +74,7 @@ Which images a release signs is decided per release line (`v<major>.<minor>`) in
 |---|---|
 | v0.17 | `relay/worker-runtime`, `relay/infrastructure-agent`, `relay/egress-proxy` |
 | v0.18 | the same three, then `relay/worker-runtime-pi` (last) |
+| v0.19 | the same four as v0.18, in the same order |
 
 The control-plane (hub) image is never signed. A tag whose line is not in the table is **refused** before any
 credential or network call. Lines are never inherited, so each new minor line is a reviewed decision. To add one,
