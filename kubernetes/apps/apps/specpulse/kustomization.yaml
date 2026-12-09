@@ -89,8 +89,8 @@ images:
   # Previous pin: re-pin sha256:5c50ef9f9f7e149f35f6f4709670074c89ae1bc5a69e2356abe387eb8cc805d8 (publish run 178172,
   # main 2db58526, #96; tag sha-2db58526d2eb40293269a845c3f65e76e2786b73). It has the same schema (0016); with no stored
   # workflow its `tests` stage stays off, and its Validation page returns before reading any results that #98 stored
-  # (web/validation.py:404-409; #98 stores only states it knows: current, incomplete, invalid, unavailable), so the
-  # rollback is a plain re-pin. Before it: re-pin
+  # (web/validation.py:404-409; every state #98 stores, current, none, pending, incomplete, invalid and unavailable, is
+  # one 2db58526 also writes and the 0015 CHECK admits), so the rollback is a plain re-pin. Before it: re-pin
   # sha256:719253b89165134ab1b34d2fea780a32228a22d9c0d9b172896a5b21b73d5cbf (publish run 178093,
   # main a74d29aa, #95; tag sha-a74d29aa65e93c43157861468d1eade1361ef584). It has the same schema (0016), and its
   # TEST_REVIEW_MODES (auto, on_demand, off) accept every value #96 can store, so a rollback to it is a plain re-pin.
