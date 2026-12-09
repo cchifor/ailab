@@ -162,13 +162,13 @@ class AgentPin(unittest.TestCase):
             self.assertIn(f"Cross-checked against SHA256SUMS: {expected}\n", output.getvalue())
 
     def test_downgrade_requires_cli_override_and_warns(self):
-        # A release newer than the runtime but older than the current agent pin, derived from the
-        # committed inputs so the test survives every agent-only update.
-        pinned = self.inputs["agentRelease"]["tag"]
-        major, minor, patch = pin.version(pinned)
-        older = f"v{major}.{minor}.{patch - 1}"
-        newer = f"v{major}.{minor}.{patch + 1}"
-        self.assertGreater(pin.version(older), pin.version(self.inputs["release"]["tag"]))
+        # Inputs that pin an agent release two patches above the runtime's, whatever agent release the
+        # committed inputs pin: a release newer than the runtime but older than that pin always exists.
+        major, minor, patch = pin.version(self.inputs["release"]["tag"])
+        older, pinned, newer = (f"v{major}.{minor}.{patch + n}" for n in (1, 2, 3))
+        text = pin.rewrite_inputs(self.text, {**self.agent, "tag": pinned})
+        current = json.loads(text)["agentRelease"]
+        self.assertEqual(current["tag"], pinned)
         self.agent["tag"] = self.manifest["version"] = older
         self.write_assets()
         for allow in (False, True):
@@ -176,7 +176,7 @@ class AgentPin(unittest.TestCase):
             with self.subTest(allow=allow), \
                     mock.patch.object(pin, "run", return_value="v22.23.5"), \
                     mock.patch.object(Path, "is_file", return_value=True), \
-                    mock.patch.object(pin, "snapshot", return_value={pin.INPUTS: self.text.encode()}), \
+                    mock.patch.object(pin, "snapshot", return_value={pin.INPUTS: text.encode()}), \
                     mock.patch.object(pin, "rewrite_inputs", side_effect=pin.Refusal("reached rewrite")) as rewrite, \
                     contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
                 self.assertEqual(pin.main(self.cli_args() + (["--allow-downgrade"] if allow else [])), 1)
@@ -190,13 +190,13 @@ class AgentPin(unittest.TestCase):
                 self.assertIn(f"older than pinned agentRelease.tag {pinned}", stderr.getvalue())
         for tag in (pinned, newer):
             with contextlib.redirect_stderr(io.StringIO()) as stderr:
-                pin.check_agent_tag(tag, self.inputs["agentRelease"], allow_downgrade=False)
+                pin.check_agent_tag(tag, current, allow_downgrade=False)
             self.assertEqual(stderr.getvalue(), "")
         self.agent["tag"] = self.manifest["version"] = self.inputs["release"]["tag"]
         self.write_assets()
         with mock.patch.object(pin, "run", return_value="v22.23.5"), \
                 mock.patch.object(Path, "is_file", return_value=True), \
-                mock.patch.object(pin, "snapshot", return_value={pin.INPUTS: self.text.encode()}), \
+                mock.patch.object(pin, "snapshot", return_value={pin.INPUTS: text.encode()}), \
                 contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(io.StringIO()) as stderr:
             self.assertEqual(pin.main(self.cli_args() + ["--allow-downgrade"]), 1)
         self.assertIn("agent tag must be newer than the runtime release", stderr.getvalue())
@@ -749,8 +749,17 @@ class CurrentRelease(unittest.TestCase):
             manifest.update(version=tag, sourceCommit="7" * 40)
             receipt.update(sourceCommit="7" * 40)
             image = old["agentImage"].split("@")[0] + "@sha256:" + "7" * 64
-            receipt["publication"].update(image=image, manifestSha256="7" * 64)
-            receipt_name = "worker-image-infrastructure-agent-999007.json"
+            if old["agentReceipt"].startswith("deployment-images-"):
+                # The pinned agent receipt is a release's deployment-images record (releases since v0.17).
+                receipt_name = "deployment-images-999007.json"
+                receipt.update(version=tag, runId="999007")
+                receipt["infrastructureAgent"]["image"] = image
+                receipt["signedImages"] = [s for s in receipt["signedImages"] if s.get("repo") != pin.SIGNED_AGENT_REPO]
+                receipt["signedImages"].append({"repo": pin.SIGNED_AGENT_REPO, "digest": "sha256:" + "7" * 64,
+                                                "image": image})
+            else:
+                receipt["publication"].update(image=image, manifestSha256="7" * 64)
+                receipt_name = "worker-image-infrastructure-agent-999007.json"
             for name, value in (("manifest.json", manifest), (receipt_name, receipt)):
                 (assets / name).write_text(json.dumps(value) + "\n", encoding="utf-8")
             (assets / "SHA256SUMS").write_text("".join(
@@ -824,16 +833,41 @@ class CurrentRelease(unittest.TestCase):
 
 @unittest.skipUnless(RELAY and ASSETS, "needs RELAY_RESEARCHER_RELAY and RELAY_RESEARCHER_ASSETS")
 class RealDeploymentImagesRecord(unittest.TestCase):
+    def older_agent_state(self, committed: dict[str, bytes]) -> tuple[dict[str, bytes], dict]:
+        """The staged files as an agent-only update to a synthetic agent release one patch above the
+        runtime's would have left them (inputs, I4 definition and summary, pins.yaml), whatever agent release
+        the committed state pins (v0.19.0's included), and that synthetic agentRelease."""
+        inputs = json.loads(committed[pin.INPUTS])
+        current = inputs["agentRelease"]["agentImage"]
+        major, minor, patch = pin.version(inputs["release"]["tag"])
+        receipt = "worker-image-infrastructure-agent-999006.json"
+        agent = {"tag": f"v{major}.{minor}.{patch + 1}", "giteaReleaseId": 999006, "sourceCommit": "6" * 40,
+                 "assets": {"SHA256SUMS": "1" * 64, "manifest.json": "2" * 64, receipt: "3" * 64},
+                 "agentReceipt": receipt, "agentImage": current.split("@")[0] + "@sha256:" + "6" * 64}
+        state = dict(committed)
+        state[pin.INPUTS] = pin.rewrite_inputs(committed[pin.INPUTS].decode("utf-8"), agent).encode("utf-8")
+        for name in (f"{pin.I4}/definition.json", pin.PINS):
+            self.assertEqual(committed[name].count(current.encode()), 1, name)
+            state[name] = committed[name].replace(current.encode(), agent["agentImage"].encode())
+        summary = json.loads(committed[f"{pin.I4}/summary.json"])
+        summary.update(agentImage=agent["agentImage"], agentRelease={
+            **{k: v for k, v in agent.items() if k != "agentImage"}, "imageConfigDigest": "sha256:" + "4" * 64})
+        summary["files"]["definition.json"] = hashlib.sha256(state[f"{pin.I4}/definition.json"]).hexdigest()
+        state[f"{pin.I4}/summary.json"] = (json.dumps(summary, sort_keys=True, separators=(",", ":"),
+                                                      ensure_ascii=False) + "\n").encode("utf-8")
+        return state, agent
+
     def test_real_v0_19_0_record_changes_exactly_the_four_mechanical_files(self):
         # The whole tool (generator, preparation, bundle check and import) on a copy, with the real v0.19.0
-        # release's deployment-images record as the agent receipt.
+        # release's deployment-images record as the agent receipt. The copy starts from a synthetic older
+        # agent release, so the update is the same whichever agent release the committed inputs pin.
         with tempfile.TemporaryDirectory(prefix=".agent-pin-record-", dir=ROOT) as tmp:
-            tree, original = Path(tmp) / "tree", pin.snapshot(ROOT, pin.STAGED)
+            tree = Path(tmp) / "tree"
+            original, old = self.older_agent_state(pin.snapshot(ROOT, pin.STAGED))
             for name, body in original.items():
                 target = tree / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.write_bytes(body)
-            old = json.loads(original[pin.INPUTS])["agentRelease"]
             with mock.patch.object(pin, "ROOT", tree), contextlib.redirect_stdout(io.StringIO()) as stdout, \
                     contextlib.redirect_stderr(io.StringIO()) as stderr:
                 pin.pin(Path(RELAY), Path(ASSETS), V0190_ASSETS, V0190["tag"], V0190["giteaReleaseId"])

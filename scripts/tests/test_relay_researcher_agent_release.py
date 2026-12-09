@@ -493,6 +493,10 @@ class SyntheticAgentRelease(unittest.TestCase):
             mapping[real["sourceCommit"]] = FAKE_SOURCE
             for name, digest in real["assets"].items():
                 mapping[digest] = self.agent["assets"][FAKE_RECEIPT if name == real["agentReceipt"] else name]
+            # A config digest the record quotes is the real receipt's (or record's); restate it as the fake one's.
+            config = lambda summary: summary["agentRelease"]["imageConfigDigest"].split(":", 1)[1]
+            mapping[config(json.loads(self.read(ROOT / I4, "summary.json")))] = config(
+                json.loads(self.read(self.updated[1], "summary.json")))
             record = original.replace(f"`{real['agentReceipt']}`", f"`{FAKE_RECEIPT}`")
             record = re.sub(rf"\brelease {real['giteaReleaseId']}\b(\s*\(){re.escape(real['tag'])}",
                             rf"release {FAKE_RELEASE_ID}\g<1>{FAKE_TAG}", record)

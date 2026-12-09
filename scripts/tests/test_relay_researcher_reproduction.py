@@ -163,7 +163,10 @@ class CommittedState(unittest.TestCase):
                 summary["policyDigest"], summary["bindingDigest"], summary["template"]["digest"],
                 *summary["files"].values(), *self.definition["installationPolicy"]["allowedImageDigests"],
                 *(d for r in releases(self.inputs)[1:]
-                  for d in (*r["assets"].values(), r["sourceCommit"], r["agentImage"].rsplit(":", 1)[1]))}
+                  for d in (*r["assets"].values(), r["sourceCommit"], r["agentImage"].rsplit(":", 1)[1])),
+                # The agent image's config digest the generator takes from the agent release's receipt
+                # (a receipt's imageConfigDigest, or a deployment-images record's infrastructureAgent's).
+                *([summary["agentRelease"]["imageConfigDigest"].split(":", 1)[1]] if "agentRelease" in summary else [])}
 
     def expected_by_field(self) -> dict:
         """Each committed field the provenance record must state: (its hashes, its other values). Every
@@ -240,7 +243,9 @@ class CommittedState(unittest.TestCase):
         self.assertTrue(PROVENANCE.is_file(), f"{PROVENANCE.relative_to(ROOT)} is missing")
         text = PROVENANCE.read_text(encoding="utf-8")
         # The worker assets it lists are exactly the pinned files and hashes (whole or abbreviated), of
-        # every pinned release (the agent release's too after an agent-only update).
+        # every pinned release (the agent release's too after an agent-only update), and each release's
+        # agent receipt: a worker-image receipt, or (Relay releases since v0.17) the release's
+        # deployment-images-<run>.json record.
         assets = {}
         for r in releases(self.inputs):
             for name, digest in r["assets"].items():
@@ -248,7 +253,8 @@ class CommittedState(unittest.TestCase):
         listed = {}
         for name, rest in re.findall(r"^\s*[-*]\s*`?([\w.-]+\.json)`?\s*:\s*(.*)$", text, re.M):
             listed.setdefault(name, []).append(rest)
-        self.assertEqual(set(listed), {n for n in assets if n.startswith("worker-")})
+        self.assertEqual(set(listed), {n for n in assets if n.startswith("worker-")} |
+                         {r["agentReceipt"] for r in releases(self.inputs)})
         # A name both releases pin (with different bytes) is listed once per release: every digest stated.
         for name, rests in listed.items():
             self.assert_hashes(" ".join(rests), assets[name], name, required=assets[name])
