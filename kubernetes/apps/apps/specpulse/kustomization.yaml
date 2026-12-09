@@ -106,12 +106,20 @@ images:
   # test's current result, inside the `tests` stage (pipeline/run_spec.py:1009, _ci_reports :1032-1058). Its migration
   # 0018_ci_reports is additive: twelve new tables (ci_ingest, ci_ingest_gaps, ci_workflows, ci_runs, ci_artifacts,
   # ci_report_entries, ci_case_names, ci_test_keys, ci_cases, ci_newest, run_test_evidence, run_test_evidence_counts)
-  # and eight indexes, one of them on the 0017 table run_test_inventory; no ALTER or DROP, so b45781d's migrations end
+  # and eight indexes, one of them on the 0017 table run_test_inventory; no ALTER or DROP, so b45781d9's migrations end
   # at 0018. It still runs nothing in this container and reads GitHub Actions on the same hosts (the egress stands):
   # the branch's push runs of the last 14 days at most (validation/reports.py:33), their artifact listings, and at
   # most 200 artifact downloads per run (reports.py:35), each zip capped at 64 MiB (validation/junit.py:28) and parsed
-  # in chunks by expat with no DTD or entity (junit.py:145-146), well inside the 2Gi limit. The reports it reads are
-  # kept (the CI keeps them a few days only), so the database grows with them. A failure of this part is recorded by
+  # in chunks by expat with no DTD or entity (junit.py:145-146), well inside the 2Gi limit. What it keeps: parsed rows
+  # only, never the zip bytes: one ci_artifacts row per artifact, one ci_report_entries row per report file and one
+  # ci_cases row per (report file, test case) with its passed/failed/skipped counts (case names are stored once, in
+  # ci_case_names), plus the run listings (ci_runs, ci_workflows). Each artifact is read once (cached by id,
+  # reports.py:8), so these grow with the product CI's push runs on the implementation branch and their test cases,
+  # not with specpulse's runs. Per specpulse run, run_test_evidence holds one row per inventory test (a run's rows are
+  # replaced, evidence.py:532-535). There is no retention: nothing prunes the ci_ tables, and `specpulse history
+  # clear` keeps them (history.py:68-104; it clears only the run_test_evidence tables, :19-59). The growth per CI push
+  # is unknown until the first run ingests (its `tests` stage `reports` counts and the database size before and after
+  # it measure it), so whether the data volume's size covers it is not known yet. A failure of this part is recorded by
   # its exception type in the stage detail's `reports` as a warning (run_spec.py:1056); it never fails the run. No
   # dependency, chart or manifest change (deploy/ is unchanged from 2db58526).
   # Previous pin: re-pin sha256:241d0161cf14747f3a9009047cd55df38e9dd3c8ff3099a5164802472fcee303 (publish run 179107,
@@ -133,7 +141,7 @@ images:
   # workflow its `tests` stage stays off, and its Validation page returns before reading any results that #98 stored
   # (web/validation.py:404-409; every state #98 stores, current, none, pending, incomplete, invalid and unavailable, is
   # one 2db58526 also writes and the CHECK at migrations/0015_validation.sql:56 admits), so the rollback is a plain
-  # re-pin. Runs it makes have no run_test_inventory row; back on b45781d, such a run only records no test evidence
+  # re-pin. Runs it makes have no run_test_inventory row; back on b45781d9, such a run only records no test evidence
   # ("inventory": "none", validation/evidence.py:501-504), and the next run that indexes builds its inventory. Before
   # it: re-pin
   # sha256:719253b89165134ab1b34d2fea780a32228a22d9c0d9b172896a5b21b73d5cbf (publish run 178093,
