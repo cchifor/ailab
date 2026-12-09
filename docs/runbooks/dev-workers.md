@@ -447,21 +447,70 @@ profile, its pointer and its place on the worker keys are gone, and `local-agent
   `docs/runbooks/llm-router.md` § "Local follow-ups release").
 - **The profile turns Codex's apps off** (`[features] apps = false`). The ChatGPT login's apps connectors
   (`mcp__codex_apps__*`) add about 129 tools on codex 0.167, so a direct `codex -p qwen-27b` sent 146 tools and the
-  router refused it at its 128-tool cap: `tools must be a bounded array` (found 2026-12-08). `local-agent` was never
-  affected, because its private `CODEX_HOME` holds no apps. The profile is its own file
+  router refused it at its 128-tool cap: `tools must be a bounded array` (found 2026-12-08). The old
+  `local-agent` was never affected, because its private `CODEX_HOME` held no apps. The profile is its own file
   (`~/.codex/qwen-27b.config.toml`), so its `[features]` table applies only under `-p qwen-27b`. Plain `codex` keeps
   its apps, as checked with `codex features list` while the profile was present.
 
-**`local-agent <model> -C <dir> "<task>"`** (`/usr/local/bin/local-agent`) is how either CLI starts an agent on a
-local model. It runs `codex exec` on the model's profile, with Codex as the harness for the model's tool calls, and
-prints the agent's final message. The transcript path goes to stderr. Each run gets a private `CODEX_HOME` under
-`$TMPDIR`, seeded with copies of `config.toml`, the profile and `AGENTS.md`.
-- **Sandbox, fail closed:** the agent runs without a sandbox of its own only inside a Codex tool call
-  (`CODEX_TOOL_CALL_ID` set) whose sandbox demonstrably confines it, shown by `~/.codex` being read-only. There the
-  parent's sandbox keeps applying, and a nested one cannot be built. Anywhere else, including under an unsandboxed
-  Codex parent, it runs `workspace-write`, so writes go only to `<dir>` and temp.
-- **What it leaves:** the private `CODEX_HOME` (copied config, Codex's session files) is deleted when the run ends.
-  The answer and transcript stay in `$TMPDIR/local-agent-*` for 3 days, then the next run prunes them.
+**`local-agent qwen-27b [-r] [-C <dir>] "<brief>"`** (`/usr/local/bin/local-agent`) is how either CLI starts an agent on a
+local model. Since 2026-12-09 (PR #2233, phase 3 of `plans/2026-12-08-dev-worker-qwen-pi-recipe-plan.md`) it is a
+shim over the recipe `run-qwen-agent.sh` (repo: `scripts/qwen-subagent/`, installed at `/opt/qwen-pi/recipe/`). The
+old shim, which ran `codex exec` on the model's profile, is kept as `files/local-agent-codex` for reference only.
+The shim reads `/etc/qwen-agent.env`, written by the role, and has no override for it, so a caller cannot loosen the
+settings. The recipe takes a slot, probes the router (do not probe first), runs the harness with two deadlines and
+prints the agent's final answer.
+- **`-r`:** read-only (Pi gets only `read,grep,find,ls`). It exits 14 inside a sandboxed Codex session while the
+  harness is `codex`, because a nested Codex sandbox cannot enforce it. Run without `-r` there.
+- **Harness:** `dev_worker_qwen_agent_harness` is `codex` (the fleet default; the recipe's own codex mode) or `pi`.
+  dev-worker-1 runs `pi` as the phase-4 canary, set in its host_vars (PR #2239).
+- **Pi runtime:** Pi 1.8.0 (`@earendil-works/pi-coding-agent`) on its own Node 22 (22.23.5), in
+  `/opt/qwen-pi/releases/<pi>-node<node>/`, with `/opt/qwen-pi/current` pointing at the active release. The newest
+  previous release is kept so that a run in flight survives an upgrade. The system node, npm and PATH are untouched:
+  Claude and Codex still use `/usr/bin/node` v20.
+- **Deadlines:** 60 minutes in total and 15 without progress. Progress is a file created or modified in the
+  worktree (not `.git`, `node_modules`, `target`, `dist`, `build`, `.venv`, `__pycache__`), growth of Pi's session
+  files, or, on the codex harness, growth of `transcript.log`. The recipe also cuts a run with no worktree change
+  for twice the no-progress time (`QWEN_NOFILE_S`), except in read-only mode, which has no no-progress cut.
+  The total deadline starts once a slot is taken.
+- **Slots:** at most 2 runs at once per user. A third prints a waiting line on stderr, waits up to 120 s, then
+  exits 15 (busy).
+- **Confinement:** `QWEN_CONFINE=required`. Pi has no sandbox of its own and runs under bwrap (filesystem
+  read-only, writable only in the worktree and the agent's own run directories). Inside a sandboxed Codex parent, that sandbox applies
+  instead. The outcome line says which one: `confine=bwrap|parent|codex|none`. A bwrap that cannot start gives exit
+  14, never an unconfined run.
+- **The router key** is readable by the agent, as before. Put no secrets in the brief.
+
+| exit | meaning |
+|---|---|
+| 0 | ok |
+| 2 | usage (also a nested call: an agent on the local model cannot start another) |
+| 10 | router unavailable |
+| 11 | no progress |
+| 12 | total deadline |
+| 13 | agent or harness failed |
+| 14 | misconfigured: wrong key or route, or no confinement |
+| 15 | busy: no slot within the wait |
+| 130 | interrupted |
+
+The rule for callers: on 10, 11, 12, 13 or 15, do the task yourself and say that the local model did not do it. On
+14, stop and report; do not work around it.
+
+**Output.** stdout is the agent's final answer. stderr carries one `outcome=... exit=... confine=...` line from the
+recipe and one `local-agent: model ..., harness ..., exit N, outcome ...` line from the shim. Run evidence is in
+`~/.local/state/qwen-agent/runs/<id>/`: `transcript.log`, `answer.txt`, `session/`. The shim deletes run
+directories older than 3 days at the start of the next run.
+
+**Settings and rollback.**
+- Settings are the `dev_worker_qwen_agent_*` and `dev_worker_qwen_pi_*` / `dev_worker_qwen_node_*` variables in
+  `ansible/roles/dev_worker/defaults/main.yml`: `harness`, `slots` (2), `confine` (`required`), `slot_wait_s` (120),
+  `total_deadline_s` (3600), `noprogress_s` (900), `recipe_dir`. The role writes them to `/etc/qwen-agent.env`.
+- Flip one worker: set `dev_worker_qwen_agent_harness` in its host_vars and converge with `-t qwen-agent`.
+  `-e dev_worker_qwen_agent_harness=pi` works for a one-off, but the 06:35 daily converge reverts it, so a durable
+  change goes in host_vars.
+- Roll back to the old behaviour: harness `codex`, with the deadlines kept. `/opt/qwen-pi` is never deleted by a
+  rollback, and turning the local models off removes only the shim and `/etc/qwen-agent.env`.
+- The shim has a test, `ansible/roles/dev_worker/tests/test-local-agent.sh` (stub recipe: env, args, exit codes,
+  nested-call guard). It runs in the `dev-worker-scripts` CI workflow.
 
 **From Codex.** Ask for an agent on `qwen-27b`. The managed block in `~/.codex/AGENTS.md` tells Codex
 to run `local-agent`, because neither of Codex's own ways works:
@@ -472,7 +521,7 @@ to run `local-agent`, because neither of Codex's own ways works:
 - **A nested sandbox cannot be built either:** "app-server socket directory must be a user-owned directory with mode
   0700".
 
-`local-agent` handles all three. A `model_catalog_json` file with local entries would make `spawn_agent` accept the
+`local-agent` avoids all three. A `model_catalog_json` file with local entries would make `spawn_agent` accept the
 names (tested 2026-11-01), but it freezes the GPT models' metadata on every worker. It is not used.
 
 **By hand, a whole session on a local model:** `codex -p qwen-27b`. The profile file
@@ -494,7 +543,8 @@ skill (each user's `~/.claude/skills/`) and a block in `~/.claude/CLAUDE.md` tel
 - the profile file;
 - the AGENTS.md and CLAUDE.md blocks (marker `local models`);
 - the skill;
-- `/usr/local/bin/local-agent` (`files/local-agent`).
+- `/usr/local/bin/local-agent` (`files/local-agent`) and `/etc/qwen-agent.env` (`tasks/qwen_agent.yml`, tag
+  `qwen-agent`, with the Pi runtime and the recipe under `/opt/qwen-pi`).
 
 All are removed when either is false. `dev_worker_codex_local_models_enabled: false` retires only the local models
 and keeps the router and `dw-N`. List: `dev_worker_codex_local_profiles` in `defaults/main.yml`; a profile dropped
