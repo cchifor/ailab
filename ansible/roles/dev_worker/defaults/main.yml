@@ -208,9 +208,11 @@ dev_worker_codex_local_profiles:
 # repo into the recipe dir. It runs only while the local models are on (above). The Pi runtime is a private Node, under
 # /opt/qwen-pi/releases/<pi>-node<node>/, that never touches the system Node or PATH. Plan:
 # plans/2026-12-08-dev-worker-qwen-pi-recipe-plan.md.
-# The harness stays `codex` (the recipe's own codex mode, the old behaviour) until the canary and the gate pass;
-# `pi` is the target. /etc/qwen-agent.env carries it to the shim, so flipping it needs only `-t qwen-agent`.
-dev_worker_qwen_agent_harness: codex
+# The harness is `pi` since 2026-12-09 (plan phase 6). In the phase-5 gate on dev-worker-1 (10 runs: polling2 n=3 per
+# harness, two other briefs n=1; figures in the plan) Pi matched codex on completion with less wall time and fewer
+# prompt tokens. Rollback: `codex` (the recipe's own codex mode, the old behaviour). /etc/qwen-agent.env carries it to
+# the shim, so flipping it needs only `-t qwen-agent`.
+dev_worker_qwen_agent_harness: pi
 dev_worker_qwen_agent_recipe_dir: /opt/qwen-pi/recipe
 dev_worker_qwen_agent_slots: 2 # agents at once per user; a third waits (slot_wait_s below), then exits 15 (busy)
 # Pi's confinement (the recipe's QWEN_CONFINE): `required` = bwrap, except inside a sandboxed Codex parent, where that
