@@ -14,7 +14,12 @@ apart by their own fields (a document with fields of both forms, or of neither, 
     sourceCommit, a digest-only publication.image equal to <repository>@sha256:<manifestSha256>);
   * deployment-images-<run>.json, the release's image record (Relay releases since v0.17 publish no
     worker-image receipt): runId <run>, version --tag, manifest.json's sourceCommit, and a digest-only
-    infrastructureAgent.image that signedImages lists under relay/infrastructure-agent.
+    infrastructureAgent.image that signedImages lists under its repository path (release.agentImage's
+    repository without the registry host: relay/infrastructure-agent). Its own copies of the release's
+    hashes tie it to the other two assets: every connectorHashes entry must be SHA256SUMS' line for that
+    file, and every agentSkillHashes entry (keyed by skill file path) the sha256 manifest.json's
+    agentSkill.files gives that path. Both maps are required and non-empty: every release record since
+    v0.17.1 carries both, and each ties the record to a different pinned asset.
 Either way the image must be in release.agentImage's repository and carry a sha256 imageConfigDigest
 (the record's infrastructureAgent.imageConfigDigest), and SHA256SUMS must agree where it lists an asset.
 The receipt's file name becomes agentRelease.agentReceipt; the generator checks it again from the pins.
@@ -64,7 +69,6 @@ RECORD = r"deployment-images-([0-9]+)\.json"
 # The fields that tell the two agent receipt forms apart; no document may carry fields of both.
 RECEIPT_FIELDS = ("kind", "component", "platform", "publication")
 RECORD_FIELDS = ("runId", "infrastructureAgent", "signedImages")
-SIGNED_AGENT_REPO = "relay/infrastructure-agent"
 
 
 class Refusal(Exception):
@@ -171,11 +175,21 @@ def worker_image_receipt(receipt: dict, source: str, runtime: dict) -> tuple[str
     return image, config
 
 
+def registry_path(repository: str) -> str:
+    """The repository path after its registry host (registry.chifor.me/relay/infrastructure-agent ->
+    relay/infrastructure-agent): the `repo` a deployment-images record's signedImages entry names."""
+    host, _, path = repository.partition("/")
+    require(path and ("." in host or ":" in host or host == "localhost"),
+            f"release.agentImage repository {repository} names no registry host")
+    return path
+
+
 def deployment_images_record(name: str, record: dict, tag: str, source: str, runtime: dict) -> tuple[str, str]:
     """A release's deployment-images-<run>.json (Relay releases since v0.17 publish no worker-image receipt):
     the run its name carries, the agent tag and manifest.json's sourceCommit, and a digest-only
-    infrastructureAgent.image in release.agentImage's repository that its signedImages list. Returns that
-    image and its imageConfigDigest."""
+    infrastructureAgent.image in release.agentImage's repository that its signedImages list under that
+    repository's path. Returns that image and its imageConfigDigest. (record_hashes then ties the record's
+    hash maps to SHA256SUMS and manifest.json.)"""
     run = re.fullmatch(RECORD, name).group(1)
     require(record.get("runId") == run, f"{name} runId {record.get('runId')!r} is not the run {run!r} its name carries")
     require(record.get("version") == tag, f"{name} version {record.get('version')!r} is not the agent tag {tag}")
@@ -186,15 +200,46 @@ def deployment_images_record(name: str, record: dict, tag: str, source: str, run
     image = agent.get("image")
     require(isinstance(image, str) and re.fullmatch(re.escape(repository) + r"@sha256:[0-9a-f]{64}", image),
             f"{name} infrastructureAgent.image must be a digest-only {repository} image")
+    repo = registry_path(repository)
     signed = record.get("signedImages")
     require(isinstance(signed, list) and any(
-        isinstance(entry, dict) and entry.get("repo") == SIGNED_AGENT_REPO and entry.get("image") == image
+        isinstance(entry, dict) and entry.get("repo") == repo and entry.get("image") == image
         and entry.get("digest") == image.split("@", 1)[1] for entry in signed),
-        f"{name} signedImages does not list infrastructureAgent.image as {SIGNED_AGENT_REPO}")
+        f"{name} signedImages does not list infrastructureAgent.image as {repo}")
     config = agent.get("imageConfigDigest")
     require(isinstance(config, str) and re.fullmatch(r"sha256:[0-9a-f]{64}", config),
             f"{name} infrastructureAgent has no sha256 imageConfigDigest")
     return image, config
+
+
+def record_hashes(name: str, record: dict, sums: dict[str, str], manifest: dict) -> set[str]:
+    """Tie a deployment-images record to the release's other two assets with its own copies of their hashes:
+    every connectorHashes entry (file name -> sha256) must be SHA256SUMS' line for that file, and every
+    agentSkillHashes entry (skill file path -> sha256) the sha256 that manifest.json's agentSkill.files
+    gives that `path` (the record keys skill files by path, e.g. SKILL.md; SHA256SUMS lists them by their
+    release asset name, relay-bus-SKILL.md). Both maps are required and non-empty: every release record
+    since v0.17.1 carries both, and each ties the record to a different pinned asset. Returns the connector
+    names cross-checked against SHA256SUMS."""
+    maps = {}
+    for key in ("connectorHashes", "agentSkillHashes"):
+        value = record.get(key)
+        require(isinstance(value, dict) and value and all(
+            isinstance(digest, str) and re.fullmatch(r"[0-9a-f]{64}", digest) for digest in value.values()),
+            f"{name} {key} is not a non-empty map of file name to sha256")
+        maps[key] = value
+    for connector, digest in maps["connectorHashes"].items():
+        require(connector in sums, f"{name} connectorHashes names {connector}, which SHA256SUMS does not list")
+        require(sums[connector] == digest, f"{name} connectorHashes {connector} differs from SHA256SUMS")
+    skill = manifest.get("agentSkill")
+    files = skill.get("files") if isinstance(skill, dict) else None
+    require(isinstance(files, list) and all(isinstance(entry, dict) for entry in files),
+            "manifest.json has no agentSkill.files list")
+    for path, digest in maps["agentSkillHashes"].items():
+        listed = [entry for entry in files if entry.get("path") == path]
+        require(len(listed) == 1, f"{name} agentSkillHashes names {path}, which manifest.json agentSkill.files "
+                f"does not list exactly once")
+        require(listed[0].get("sha256") == digest, f"{name} agentSkillHashes {path} differs from manifest.json")
+    return set(maps["connectorHashes"])
 
 
 def read_agent_release(directory: Path, tag: str, release_id: int, runtime: dict) -> tuple[dict, str, list[str]]:
@@ -203,10 +248,12 @@ def read_agent_release(directory: Path, tag: str, release_id: int, runtime: dict
     require(type(release_id) is int and 0 < release_id <= 2**53 - 1, "invalid Gitea release ID")
     receipts = sorted([*directory.glob("worker-image-infrastructure-agent-*.json"),
                        *directory.glob("deployment-images-*.json")])
-    require(len(receipts) == 1 and any(re.fullmatch(form, receipts[0].name) for form in (RECEIPT, RECORD)),
+    require(len(receipts) == 1,
             "--agent-assets must contain exactly one agent receipt: a worker-image-infrastructure-agent-<run>.json "
             "or (releases since v0.17) a deployment-images-<run>.json")
     name = receipts[0].name
+    require(any(re.fullmatch(form, name) for form in (RECEIPT, RECORD)),
+            f"{name} is not named worker-image-infrastructure-agent-<run>.json or deployment-images-<run>.json")
     bodies = {}
     for asset in ("SHA256SUMS", "manifest.json", name):
         path = directory / asset
@@ -217,7 +264,8 @@ def read_agent_release(directory: Path, tag: str, release_id: int, runtime: dict
     source = manifest.get("sourceCommit")
     require(isinstance(source, str) and re.fullmatch(r"[0-9a-f]{40}", source),
             "manifest.json sourceCommit is not a 40-hex commit")
-    if receipt_form(name, receipt) == "receipt":
+    form = receipt_form(name, receipt)
+    if form == "receipt":
         image, config = worker_image_receipt(receipt, source, runtime)
     else:
         image, config = deployment_images_record(name, receipt, tag, source, runtime)
@@ -233,8 +281,12 @@ def read_agent_release(directory: Path, tag: str, release_id: int, runtime: dict
         sums[asset] = digest
         require(asset not in hashes or hashes[asset] == digest, f"{asset} differs from SHA256SUMS")
     require(sums, "SHA256SUMS is empty")
+    # Cross-checked against SHA256SUMS: the three assets it lists, and a record's connectorHashes.
+    checked = hashes.keys() & sums.keys()
+    if form == "record":
+        checked |= record_hashes(name, receipt, sums, manifest)
     return {"tag": tag, "giteaReleaseId": release_id, "sourceCommit": source, "assets": hashes,
-            "agentReceipt": name, "agentImage": image}, config, sorted(hashes.keys() & sums.keys())
+            "agentReceipt": name, "agentImage": image}, config, sorted(checked)
 
 
 def members(text: str) -> dict[str, tuple[int, int, int]]:

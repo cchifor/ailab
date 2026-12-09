@@ -235,8 +235,10 @@ def write_json(path: Path, value) -> bytes:
     return body
 
 
-def synthetic_record() -> dict:
-    """The synthetic release's deployment-images record, in the shape of a real one (v0.19.0's)."""
+def synthetic_record(skills: dict | None = None) -> dict:
+    """The synthetic release's deployment-images record, in the shape of a real one (v0.19.0's). Its copies of
+    the release's hashes: the connector write_agent_release's SHA256SUMS lists, and `skills` (skill file path
+    -> sha256, as the release's manifest.json lists them)."""
     image, signed = f"{REPOSITORY}@sha256:{FAKE_DIGEST}", f"sha256:{'6' * 64}"
     return {
         "sourceCommit": FAKE_SOURCE, "version": FAKE_TAG, "runId": "999001",
@@ -248,6 +250,8 @@ def synthetic_record() -> dict:
             {"repo": "relay/worker-runtime", "digest": signed, "image": f"registry.chifor.me/relay/worker-runtime@{signed}"},
             {"repo": "relay/infrastructure-agent", "digest": f"sha256:{FAKE_DIGEST}", "image": image}],
         "clusterCanary": {"image": image, "entrypoint": "/opt/relay/relay-cluster-probe"},
+        "connectorHashes": {"relay-connector-linux-amd64": sha256(b"connector")},
+        "agentSkillHashes": dict(skills or {}),
     }
 
 
@@ -261,7 +265,8 @@ def write_agent_release(directory: Path, release_assets: Path, release: dict, *,
     directory.mkdir()
     agent = agent_release(**{"agentReceipt": FAKE_RECORD, **overrides} if record else overrides)
     if record:
-        r = synthetic_record()
+        r = synthetic_record({f["path"]: f["sha256"] for f in json.loads(
+            (release_assets / "manifest.json").read_text(encoding="utf-8"))["agentSkill"]["files"]})
     else:
         r = json.loads((release_assets / release["agentReceipt"]).read_text(encoding="utf-8"))
         tag = f"{REPOSITORY}:source-{FAKE_SOURCE}-{'0' * 32}"
@@ -632,6 +637,10 @@ class SyntheticAgentRelease(unittest.TestCase):
         done, out = self.generate(agent, V0190_ASSETS)
         self.assertEqual(done.returncode, 0, done.stderr)
         self.assert_agent_only(out, agent, V0190_CONFIG)
+        # What ties the record to SHA256SUMS and manifest.json (neither of which lists the record) is there.
+        record = json.loads((V0190_ASSETS / V0190_RECORD).read_bytes())
+        self.assertEqual(len(record["connectorHashes"]), 4)
+        self.assertEqual(sorted(record["agentSkillHashes"]), ["SKILL.md", "relay-bus.py"])
 
     def test_8_deployment_images_record_refusals(self):
         release = self.release
@@ -698,6 +707,28 @@ class SyntheticAgentRelease(unittest.TestCase):
             "neither form (a receipt without its fields)": (
                 dict(record=False, receipt=lambda r: [r.pop(k) for k in ("kind", "component", "platform", "publication")]),
                 None, "is neither a worker-image publish receipt"),
+            "signedImages repo with the registry host": (
+                dict(receipt=lambda r: r["signedImages"][1].update(repo=REPOSITORY)), None,
+                "signedImages does not list infrastructureAgent.image as relay/infrastructure-agent"),
+            "connector hash differs from SHA256SUMS": (
+                dict(receipt=lambda r: r["connectorHashes"].update({"relay-connector-linux-amd64": "9" * 64})), None,
+                f"{FAKE_RECORD} connectorHashes relay-connector-linux-amd64 differs from SHA256SUMS"),
+            "connector missing from SHA256SUMS": (
+                dict(receipt=lambda r: r["connectorHashes"].update({"relay-connector-darwin-arm64": "9" * 64})), None,
+                "connectorHashes names relay-connector-darwin-arm64, which SHA256SUMS does not list"),
+            "skill hash differs from manifest.json": (
+                dict(receipt=lambda r: r["agentSkillHashes"].update({"SKILL.md": "9" * 64})), None,
+                f"{FAKE_RECORD} agentSkillHashes SKILL.md differs from manifest.json"),
+            "skill keyed by its asset name, not its path": (
+                dict(receipt=lambda r: r["agentSkillHashes"].update({"relay-bus-SKILL.md": "9" * 64})), None,
+                "agentSkillHashes names relay-bus-SKILL.md, which manifest.json agentSkill.files does not list"),
+            "both hash maps missing": (
+                dict(receipt=lambda r: (r.pop("connectorHashes"), r.pop("agentSkillHashes"))), None,
+                f"{FAKE_RECORD} connectorHashes is not a non-empty map of file name to sha256"),
+            "agentSkillHashes empty": (dict(receipt=lambda r: r.update(agentSkillHashes={})), None,
+                                       f"{FAKE_RECORD} agentSkillHashes is not a non-empty map of file name to sha256"),
+            "manifest.json without agentSkill": (dict(manifest=lambda m: m.pop("agentSkill")), None,
+                                                 "the agent release's manifest.json has no agentSkill.files list"),
         }
         for number, (name, (fixture, mutate, reason)) in enumerate(cases.items()):
             with self.subTest(name):

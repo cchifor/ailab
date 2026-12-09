@@ -38,7 +38,11 @@
  *   - deployment-images-<run>.json, the release's image record (Relay releases since v0.17 publish no
  *     worker-image receipt): runId <run>, version agentRelease.tag, sourceCommit agentRelease.sourceCommit,
  *     and a digest-only infrastructureAgent.image that is agentRelease.agentImage and that signedImages
- *     lists under relay/infrastructure-agent.
+ *     lists under its repository path (release.agentImage's repository without the registry host:
+ *     relay/infrastructure-agent); and its own copies of the release's hashes must agree with the other
+ *     two pinned assets: every connectorHashes entry with SHA256SUMS' line for that file, every
+ *     agentSkillHashes entry (keyed by skill file path) with manifest.json's agentSkill.files sha256 for
+ *     that path. Both maps are required and non-empty (every release record since v0.17.1 has both).
  * Either way the image is in release.agentImage's repository and has a sha256 imageConfigDigest; that
  * release's manifest.json must name its sourceCommit and tag; and its tag must be newer than release's.
  * Without `agentRelease` the agent is release's, exactly as before.
@@ -92,8 +96,6 @@ const WORKER_IMAGE_RECEIPT = /^worker-image-infrastructure-agent-[0-9]+\.json$/;
 const DEPLOYMENT_IMAGES = /^deployment-images-([0-9]+)\.json$/;
 const RECEIPT_FIELDS = ["kind", "component", "platform", "publication"];
 const RECORD_FIELDS = ["runId", "infrastructureAgent", "signedImages"];
-/** The signedImages repo of the infrastructure agent in a deployment-images record. */
-const SIGNED_AGENT_REPO = "relay/infrastructure-agent";
 
 class Refusal extends Error {}
 const refuse = (message: string): never => {
@@ -153,8 +155,16 @@ function verifyAssets(dir: string, pinned: Record<string, string>) {
     if (sha256(body) !== digest) refuse(`release asset ${name} has sha256 ${sha256(body)}, pinned ${digest}`);
     bytes[name] = body;
   }
-  const sums = new Map(
-    bytes["SHA256SUMS"]!
+  const sums = parseSums(bytes["SHA256SUMS"]!);
+  for (const [name, body] of Object.entries(bytes))
+    if (sums.has(name) && sums.get(name) !== sha256(body)) refuse(`${name} differs from SHA256SUMS`);
+  return bytes;
+}
+
+/** SHA256SUMS as a map of file name to sha256. */
+function parseSums(body: Buffer) {
+  return new Map(
+    body
       .toString("utf8")
       .split("\n")
       .filter(Boolean)
@@ -164,9 +174,18 @@ function verifyAssets(dir: string, pinned: Record<string, string>) {
         return [m![2]!, m![1]!] as const;
       }),
   );
-  for (const [name, body] of Object.entries(bytes))
-    if (sums.has(name) && sums.get(name) !== sha256(body)) refuse(`${name} differs from SHA256SUMS`);
-  return bytes;
+}
+
+/**
+ * The repository path after its registry host (registry.chifor.me/relay/infrastructure-agent ->
+ * relay/infrastructure-agent): the `repo` a deployment-images record's signedImages entry names.
+ */
+function registryPath(repository: string) {
+  const slash = repository.indexOf("/");
+  const host = repository.slice(0, slash);
+  if (slash <= 0 || slash === repository.length - 1 || !(host.includes(".") || host.includes(":") || host === "localhost"))
+    refuse(`release.agentImage repository ${repository} names no registry host`);
+  return repository.slice(slash + 1);
 }
 
 /** A newer vMAJOR.MINOR.PATCH than `than` (both already matched TAG). */
@@ -219,9 +238,11 @@ type ReceiptCheck = (from: Record<string, Buffer>, name: string, component: stri
  *                                                  release's receipts are (unchanged);
  *   deployment-images-<run>.json                   the release's image record (Relay releases since v0.17
  *                                                  publish no worker-image receipt): runId <run>, version
- *                                                  `tag`, `sourceCommit`, and a digest-only
+ *                                                  `tag`, `sourceCommit`, a digest-only
  *                                                  infrastructureAgent.image in `repository` that
- *                                                  signedImages lists under relay/infrastructure-agent.
+ *                                                  signedImages lists under that repository's path, and
+ *                                                  connectorHashes / agentSkillHashes that agree with
+ *                                                  the pinned SHA256SUMS / manifest.json.
  * Either way the image must be `agentImage` and carry a sha256 imageConfigDigest.
  */
 function agentReceiptImage(from: Record<string, Buffer>, receipt: ReceiptCheck,
@@ -258,11 +279,39 @@ function agentReceiptImage(from: Record<string, Buffer>, receipt: ReceiptCheck,
     refuse(`${name} infrastructureAgent.image is not a digest-only ${repository} image`);
   if (image !== agentImage) refuse(`${name} infrastructureAgent.image is not agentRelease.agentImage`);
   const digest = image.split("@")[1];
+  const repo = registryPath(repository);
   if (!Array.isArray(document.signedImages) || !document.signedImages.some((s: any) =>
-      !!s && typeof s === "object" && s.repo === SIGNED_AGENT_REPO && s.image === image && s.digest === digest))
-    refuse(`${name} signedImages does not list infrastructureAgent.image as ${SIGNED_AGENT_REPO}`);
+      !!s && typeof s === "object" && s.repo === repo && s.image === image && s.digest === digest))
+    refuse(`${name} signedImages does not list infrastructureAgent.image as ${repo}`);
   if (typeof agent.imageConfigDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(agent.imageConfigDigest))
     refuse(`${name} infrastructureAgent has no sha256 imageConfigDigest`);
+  // The record's own copies of the release's hashes tie it to the other two pinned assets. Both maps are
+  // required and non-empty: every release record since v0.17.1 carries both, each binds a different asset.
+  const hashMap = (key: string): Record<string, string> => {
+    const map = document[key];
+    if (!map || typeof map !== "object" || Array.isArray(map) || !Object.keys(map).length ||
+        Object.values(map).some((d) => typeof d !== "string" || !/^[0-9a-f]{64}$/.test(d)))
+      refuse(`${name} ${key} is not a non-empty map of file name to sha256`);
+    return map;
+  };
+  const connectors = hashMap("connectorHashes");
+  const skills = hashMap("agentSkillHashes");
+  const sums = parseSums(from["SHA256SUMS"]!);
+  for (const [file, sha] of Object.entries(connectors)) {
+    if (!sums.has(file)) refuse(`${name} connectorHashes names ${file}, which SHA256SUMS does not list`);
+    if (sums.get(file) !== sha) refuse(`${name} connectorHashes ${file} differs from SHA256SUMS`);
+  }
+  // The record keys skill files by manifest.json's agentSkill.files[].path (SKILL.md), not by their release
+  // asset name (relay-bus-SKILL.md, which SHA256SUMS lists).
+  const files = JSON.parse(from["manifest.json"]!.toString("utf8"))?.agentSkill?.files;
+  if (!Array.isArray(files) || files.some((f) => !f || typeof f !== "object"))
+    refuse("the agent release's manifest.json has no agentSkill.files list");
+  for (const [path, sha] of Object.entries(skills)) {
+    const listed = files.filter((f: any) => f.path === path);
+    if (listed.length !== 1)
+      refuse(`${name} agentSkillHashes names ${path}, which manifest.json agentSkill.files does not list exactly once`);
+    if (listed[0].sha256 !== sha) refuse(`${name} agentSkillHashes ${path} differs from manifest.json`);
+  }
   return { image: image as string, imageConfigDigest: agent.imageConfigDigest as string };
 }
 

@@ -42,6 +42,11 @@ V0190 = {"tag": "v0.19.0", "giteaReleaseId": 2331, "sourceCommit": "95c5a49482a9
          "agentImage": "registry.chifor.me/relay/infrastructure-agent@sha256:"
                        "51189e4dd756c402e4ac7992dc6ba479f7f4b6acb614ab07bced2174c17afde7"}
 V0190_CONFIG = "sha256:b489aac4474091330bae1688adae164ae83e0de75ea5f0e0cde4479a182d583c"
+V0190_CONNECTORS = ["relay-connector-darwin-amd64", "relay-connector-darwin-arm64", "relay-connector-linux-amd64",
+                    "relay-connector-linux-arm64"]
+# A synthetic record's copies of its release's hashes: a connector SHA256SUMS lists, a skill file manifest.json lists.
+CONNECTOR, CONNECTOR_SHA256 = "relay-connector-linux-amd64", hashlib.sha256(b"synthetic connector").hexdigest()
+SKILL_SHA256 = hashlib.sha256(b"synthetic SKILL.md").hexdigest()
 
 
 def v0190_agent() -> dict:
@@ -410,37 +415,43 @@ class DeploymentImagesRecord(unittest.TestCase):
             "signedImages": [
                 {"repo": "relay/worker-runtime", "digest": f"sha256:{'6' * 64}",
                  "image": f"registry.chifor.me/relay/worker-runtime@sha256:{'6' * 64}"},
-                {"repo": "relay/infrastructure-agent", "digest": f"sha256:{'7' * 64}", "image": self.image}]}
+                {"repo": "relay/infrastructure-agent", "digest": f"sha256:{'7' * 64}", "image": self.image}],
+            # The record's copies of the release's hashes: SHA256SUMS' connector line, manifest.json's skill file.
+            "connectorHashes": {CONNECTOR: CONNECTOR_SHA256}, "agentSkillHashes": {"SKILL.md": SKILL_SHA256}}
         self.receipt = {"kind": "relay-worker-image", "version": 1, "component": "infrastructure-agent",
                         "platform": "linux/amd64", "sourceCommit": self.source,
                         "imageConfigDigest": "sha256:" + "4" * 64, "runtime": None,
                         "publication": {"image": self.image, "manifestSha256": "7" * 64}}
-        self.manifest = {"version": self.tag, "sourceCommit": self.source}
+        self.manifest = {"version": self.tag, "sourceCommit": self.source, "agentSkill": {"name": "relay-bus", "files": [
+            {"path": "SKILL.md", "asset": "relay-bus-SKILL.md", "sha256": SKILL_SHA256, "size": 5}]}}
         self.tmp = tempfile.TemporaryDirectory(prefix=".agent-pin-record-test-", dir=ROOT)
         self.addCleanup(self.tmp.cleanup)
         self.assets = Path(self.tmp.name)
 
     def write_assets(self, *, record=None, manifest=None, name=None, sums=None):
-        """The three agent assets: `record` (default self.record) as `name`, manifest.json, SHA256SUMS."""
+        """The three agent assets: `record` (default self.record) as `name`, manifest.json, SHA256SUMS (by
+        default listing a connector and the skill file, as a release's does, then manifest.json and `name`)."""
         name = name or self.name
         for asset, value in ((name, self.record if record is None else record),
                              ("manifest.json", self.manifest if manifest is None else manifest)):
             (self.assets / asset).write_text(json.dumps(value) + "\n", encoding="utf-8")
         if sums is None:
-            sums = "".join(f"{hashlib.sha256((self.assets / asset).read_bytes()).hexdigest()}  {asset}\n"
-                           for asset in ("manifest.json", name))
+            sums = f"{CONNECTOR_SHA256}  {CONNECTOR}\n{SKILL_SHA256}  relay-bus-SKILL.md\n" + "".join(
+                f"{hashlib.sha256((self.assets / asset).read_bytes()).hexdigest()}  {asset}\n"
+                for asset in ("manifest.json", name))
         (self.assets / "SHA256SUMS").write_text(sums, encoding="utf-8")
         return name
 
-    def read_release(self, directory=None, tag=None, release_id=999007):
-        return pin.read_agent_release(directory or self.assets, tag or self.tag, release_id, self.inputs["release"])
+    def read_release(self, directory=None, tag=None, release_id=999007, release=None):
+        return pin.read_agent_release(directory or self.assets, tag or self.tag, release_id,
+                                      release or self.inputs["release"])
 
-    def refused(self, reason: str, **assets):
+    def refused(self, reason: str, release=None, **assets):
         for stale in self.assets.iterdir():
             stale.unlink()
         self.write_assets(**assets)
         with self.assertRaisesRegex(pin.Refusal, reason):
-            self.read_release()
+            self.read_release(release=release)
 
     def mutated(self, mutate) -> dict:
         record = copy.deepcopy(self.record)
@@ -454,7 +465,12 @@ class DeploymentImagesRecord(unittest.TestCase):
         self.assertEqual(agent, v0190_agent())
         self.assertEqual(agent["assets"][V0190_RECORD], V0190_RECORD_SHA256)
         self.assertEqual(config, V0190_CONFIG)
-        self.assertEqual(checked, [])  # its SHA256SUMS lists only the connectors, installer and skill
+        # Its SHA256SUMS lists none of the three assets (only the connectors, installer and skill files), so what
+        # ties the record to it are the record's connectorHashes: all four connectors, cross-checked.
+        self.assertEqual(checked, V0190_CONNECTORS)
+        record = json.loads((V0190_ASSETS / V0190_RECORD).read_bytes())
+        self.assertEqual(sorted(record["connectorHashes"]), V0190_CONNECTORS)
+        self.assertEqual(sorted(record["agentSkillHashes"]), ["SKILL.md", "relay-bus.py"])
         # It pins as agentRelease: the inputs rewrite renames the receipt asset and keeps every other byte.
         text = (ROOT / pin.INPUTS).read_bytes().decode("utf-8")
         self.assertEqual(json.loads(pin.rewrite_inputs(text, agent))["agentRelease"], agent)
@@ -472,7 +488,7 @@ class DeploymentImagesRecord(unittest.TestCase):
                                             for name in ("SHA256SUMS", "manifest.json", self.name)},
                                  "agentReceipt": self.name, "agentImage": self.image})
         self.assertEqual(config, self.record["infrastructureAgent"]["imageConfigDigest"])
-        self.assertEqual(checked, [self.name, "manifest.json"])
+        self.assertEqual(checked, [self.name, "manifest.json", CONNECTOR])
 
     def test_worker_image_receipt_is_still_accepted(self):
         name = self.write_assets(record=self.receipt, name="worker-image-infrastructure-agent-999007.json")
@@ -541,8 +557,10 @@ class DeploymentImagesRecord(unittest.TestCase):
                              record=self.mutated(lambda r: r.update(runId=run_id)))
         with self.subTest("another run in the name"):
             self.refused("runId '999007' is not the run '1' its name carries", name="deployment-images-1.json")
-        with self.subTest("not a run number"):
-            self.refused("exactly one agent receipt", name="deployment-images-latest.json")
+        for misnamed in ("deployment-images-latest.json", "worker-image-infrastructure-agent-latest.json"):
+            with self.subTest("a single misnamed receipt reports its name", name=misnamed):
+                self.refused(f"^{misnamed} is not named worker-image-infrastructure-agent-<run>.json or "
+                             r"deployment-images-<run>.json$", name=misnamed)
 
     def test_record_without_a_config_digest_is_refused(self):
         for digest in (None, "4" * 64):
@@ -581,6 +599,69 @@ class DeploymentImagesRecord(unittest.TestCase):
         (self.assets / "deployment-images-999008.json").write_text(json.dumps(self.record), encoding="utf-8")
         with self.assertRaisesRegex(pin.Refusal, "exactly one agent receipt"):
             self.read_release()
+
+    def test_record_connector_hash_not_sha256sums_is_refused(self):
+        self.refused(f"connectorHashes {CONNECTOR} differs from SHA256SUMS",
+                     record=self.mutated(lambda r: r["connectorHashes"].update({CONNECTOR: "9" * 64})))
+
+    def test_record_connector_missing_from_sha256sums_is_refused(self):
+        self.refused("connectorHashes names relay-connector-darwin-arm64, which SHA256SUMS does not list",
+                     record=self.mutated(lambda r: r["connectorHashes"].update(
+                         {"relay-connector-darwin-arm64": CONNECTOR_SHA256})))
+
+    def test_record_skill_hash_not_manifests_is_refused(self):
+        self.refused("agentSkillHashes SKILL.md differs from manifest.json",
+                     record=self.mutated(lambda r: r["agentSkillHashes"].update({"SKILL.md": "9" * 64})))
+        # Keyed by the manifest's path: a skill file manifest.json does not list, or its release asset name.
+        for path in ("relay-bus.py", "relay-bus-SKILL.md"):
+            with self.subTest(path=path):
+                self.refused(f"agentSkillHashes names {path}, which manifest.json agentSkill.files does not list",
+                             record=self.mutated(lambda r: r["agentSkillHashes"].update({path: SKILL_SHA256})))
+        self.refused("manifest.json has no agentSkill.files list",
+                     manifest={k: v for k, v in self.manifest.items() if k != "agentSkill"})
+
+    def test_record_without_hash_maps_is_refused(self):
+        # Both maps are required and non-empty: every release record since v0.17.1 carries both.
+        cases = {
+            "both maps missing": (lambda r: (r.pop("connectorHashes"), r.pop("agentSkillHashes")), "connectorHashes"),
+            "both maps empty": (lambda r: r.update(connectorHashes={}, agentSkillHashes={}), "connectorHashes"),
+            "connectorHashes missing": (lambda r: r.pop("connectorHashes"), "connectorHashes"),
+            "agentSkillHashes missing": (lambda r: r.pop("agentSkillHashes"), "agentSkillHashes"),
+            "agentSkillHashes empty": (lambda r: r.update(agentSkillHashes={}), "agentSkillHashes"),
+            "connectorHashes a list": (lambda r: r.update(connectorHashes=[CONNECTOR_SHA256]), "connectorHashes"),
+            "a hash not sha256": (lambda r: r["agentSkillHashes"].update({"SKILL.md": "sha256:" + SKILL_SHA256}),
+                                  "agentSkillHashes"),
+        }
+        for case, (mutate, key) in cases.items():
+            with self.subTest(case):
+                self.refused(f"{key} is not a non-empty map of file name to sha256", record=self.mutated(mutate))
+
+    def test_signed_images_repo_follows_release_agent_image(self):
+        # The signedImages repo is release.agentImage's repository without its registry host, not a constant:
+        # with the agent in another repository, its path is what signedImages must name.
+        repository = "registry.example.org/mirror/agent"
+        release = {**self.inputs["release"], "agentImage": f"{repository}@sha256:{'1' * 64}"}
+        image = f"{repository}@sha256:{'7' * 64}"
+
+        def moved(repo):
+            def mutate(r):
+                r["infrastructureAgent"]["image"] = image
+                r["signedImages"][1].update(repo=repo, image=image)
+            return self.mutated(mutate)
+        self.write_assets(record=moved("mirror/agent"))
+        agent, _, _ = self.read_release(release=release)
+        self.assertEqual(agent["agentImage"], image)
+        # The constant the derivation replaced no longer matches this repository.
+        self.refused("signedImages does not list infrastructureAgent.image as mirror/agent", release=release,
+                     record=moved("relay/infrastructure-agent"))
+        # A repository without a registry host has no path to derive.
+        hostless = "relay/infrastructure-agent"
+
+        def hostless_image(r):
+            r["infrastructureAgent"]["image"] = f"{hostless}@sha256:{'7' * 64}"
+            r["signedImages"][1].update(image=f"{hostless}@sha256:{'7' * 64}")
+        self.refused(f"release.agentImage repository {hostless} names no registry host", record=self.mutated(hostless_image),
+                     release={**self.inputs["release"], "agentImage": f"{hostless}@sha256:{'1' * 64}"})
 
 
 class AtomicInstall(unittest.TestCase):
@@ -749,20 +830,23 @@ class CurrentRelease(unittest.TestCase):
             manifest.update(version=tag, sourceCommit="7" * 40)
             receipt.update(sourceCommit="7" * 40)
             image = old["agentImage"].split("@")[0] + "@sha256:" + "7" * 64
+            # The release's other checksums (a record's connectorHashes must stay listed), for a record only.
+            other_sums = ""
             if old["agentReceipt"].startswith("deployment-images-"):
                 # The pinned agent receipt is a release's deployment-images record (releases since v0.17).
                 receipt_name = "deployment-images-999007.json"
+                repo = pin.registry_path(old["agentImage"].split("@")[0])
                 receipt.update(version=tag, runId="999007")
                 receipt["infrastructureAgent"]["image"] = image
-                receipt["signedImages"] = [s for s in receipt["signedImages"] if s.get("repo") != pin.SIGNED_AGENT_REPO]
-                receipt["signedImages"].append({"repo": pin.SIGNED_AGENT_REPO, "digest": "sha256:" + "7" * 64,
-                                                "image": image})
+                receipt["signedImages"] = [s for s in receipt["signedImages"] if s.get("repo") != repo]
+                receipt["signedImages"].append({"repo": repo, "digest": "sha256:" + "7" * 64, "image": image})
+                other_sums = (Path(AGENT_ASSETS) / "SHA256SUMS").read_text(encoding="utf-8")
             else:
                 receipt["publication"].update(image=image, manifestSha256="7" * 64)
                 receipt_name = "worker-image-infrastructure-agent-999007.json"
             for name, value in (("manifest.json", manifest), (receipt_name, receipt)):
                 (assets / name).write_text(json.dumps(value) + "\n", encoding="utf-8")
-            (assets / "SHA256SUMS").write_text("".join(
+            (assets / "SHA256SUMS").write_text(other_sums + "".join(
                 f"{hashlib.sha256((assets / name).read_bytes()).hexdigest()}  {name}\n"
                 for name in ("manifest.json", receipt_name)), encoding="utf-8")
             with mock.patch.object(pin, "ROOT", tree), contextlib.redirect_stdout(io.StringIO()), \
