@@ -263,8 +263,8 @@ Approved by the owner ("approved, implement the plan"). These resolutions are bu
 ### Phases
 
 - Phase 1, recipe: #2229, merged 2026-12-08 22:40Z.
-- Phase 2, role with default harness `codex`: #2233, merged 2026-12-09 about
-  08:23Z.
+- Phase 2, role with default harness `codex`: #2233, merged 2026-12-09
+  08:21Z.
 - Phase 3, all four dev-workers converged on the `codex` harness on
   2026-12-09 08:24-08:28Z with `-t qwen-agent`, one at a time, with an
   in-flight check and a toolchain fingerprint before and after; every
@@ -371,7 +371,7 @@ later the same day:
   harnesses (the router journal).
 - Add a canary check that no agent session runs under a systemd unit with
   `PrivateTmp=yes` (the shared slots assume the host `/tmp`).
-- Canary check 12b (calling through the Claude Code skill) passed on 2026-12-09 13:43Z on dev-worker-1: a
+- Canary check 12b (calling through the Claude Code skill) passed on 2026-12-09 11:43Z on dev-worker-1: a
   headless `claude -p` session followed the `local-model-agent` skill, ran `local-agent` in the background, waited
   for it and reported exit 0 (`harness pi`, `confine=bwrap`); the local model wrote the file, no process was left.
 
