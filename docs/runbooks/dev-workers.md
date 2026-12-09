@@ -523,7 +523,10 @@ directories older than 3 days at the start of the next run, and `/tmp` is cleare
 - Flip one worker: set `dev_worker_qwen_agent_harness` in its host_vars and converge with `-t qwen-agent`.
   `-e dev_worker_qwen_agent_harness=codex` works for a one-off, but the 06:35 daily converge reverts it, so a durable
   change goes in host_vars.
-- Roll back to the old behaviour: harness `codex`, with the deadlines kept. `/opt/qwen-pi` is never deleted by a
+- Roll back to the old behaviour: harness `codex`, with the deadlines kept. Converge with the whole `-t qwen-agent`
+  tag from a checkout that includes #2240, never a narrower task selection: the tag also deploys the recipe, the Claude
+  skill and the Codex `AGENTS.md` block, so the fail-closed `-r` rule lands in the same converge as the `codex`
+  harness (the older "run without `-r`" text must never run alongside `codex`). `/opt/qwen-pi` is never deleted by a
   rollback, and turning the local models off removes only the shim, `/etc/qwen-agent.env` and
   `/etc/tmpfiles.d/qwen-agent.conf`.
 - The shim has a test, `ansible/roles/dev_worker/tests/test-local-agent.sh` (stub recipe: env, args, exit codes,
