@@ -223,8 +223,9 @@ class Monitoring(unittest.TestCase):
         # 2026-12-09: RelayInfrastructureInstallationSilent alerts on the installation last-request age (Relay v0.19.0).
         rule = next(r for r in named(self.docs, 'PrometheusRule', 'relay-control-plane')['spec']['groups'][0]['rules']
                     if r['alert'] == 'RelayInfrastructureInstallationSilent')
-        self.assertIn('relay_control_installation_last_request_age_seconds', rule['expr'])
-        self.assertIn('> 300', rule['expr'])
+        # The age is per hub process: the freshest instance decides, and only the hub's own series count.
+        self.assertEqual(rule['expr'], 'min by (installation_id) (relay_control_installation_last_request_age_seconds'
+                         '{job="relay-control-plane"}) > 300')
         self.assertEqual(rule['for'], '5m')
 
     def test_collector_has_separate_authority_and_fixed_placement(self):
