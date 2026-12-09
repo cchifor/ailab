@@ -395,7 +395,8 @@
       - `-r` for review or analysis: read-only, it cannot write. Without `-r` it writes only in <dir> and temp.
         The router key is readable by the agent, as before.
       - At most 2 at once (enforced: a third waits up to 2 minutes, then exits 15, busy). Deadlines: 60 minutes in total,
-        15 without progress. `-r` exits 14 inside a Codex session while the harness is codex: run without `-r` there.
+        15 without progress. `-r` exits 14 inside a Codex session while the harness is codex: never drop `-r` to
+        get past it; do the read-only task yourself and tell the user the local model did not do it.
       - Verify the result yourself (`git diff`, run the tests) before building on it.
       - Exit 10 (unavailable), 11 (no progress), 12 (deadline), 13 (agent failed), 15 (busy): do the task yourself
         and tell the user the local model did not do it. Never switch silently. Exit 14 (misconfigured key or

@@ -309,7 +309,7 @@ if command -v bwrap >/dev/null 2>&1 && bwrap --ro-bind / / --dev /dev --proc /pr
   if [ "$RC" = 0 ] && grep -q -- '--dangerously-bypass-approvals-and-sandbox' "$T/out-$N/seen-args" && grep -q ' confine=parent$' "$T/out-$N/outcome.txt" && grep -q '^confine=parent$' "$T/out-$N/transcript.log"
   then ok "inside the sandbox: codex harness bypass, confine=parent in outcome.txt and transcript.log"; else bad "codex in sandbox rc=$RC: $(cat "$T/out-$N/outcome.txt" 2>/dev/null)"; fi
   xargs_=(-r); run ok QWEN_HARNESS=codex QWEN_MODEL=qwen-27b HOME="$T/home" CODEX_TOOL_CALL_ID=x TMPDIR="$T/tmpx"; xargs_=()
-  if [ "$RC" = 14 ] && ! started && grep -q 'read-only cannot be enforced by a nested Codex sandbox; use the pi harness or run without -r' "$T/out-$N/transcript.log"
+  if [ "$RC" = 14 ] && ! started && grep -q 'read-only cannot be enforced by a nested Codex sandbox; use the pi harness (do not drop -r)' "$T/out-$N/transcript.log"
   then ok "inside the sandbox: codex -r fails closed, exit 14 with the reason"; else bad "codex ro in sandbox rc=$RC"; fi
   xargs_=(-r); run ok HOME="$T/home" CODEX_TOOL_CALL_ID=x TMPDIR="$T/tmpx" QWEN_CONFINE=none; xargs_=()
   grep -q -- '--tools read,grep,find,ls' "$T/out-$N/seen-args" && ok "inside the sandbox: pi read-only (tool allowlist) works" || bad "pi ro in sandbox rc=$RC"

@@ -199,7 +199,7 @@ fi
 
 # Read-only on the codex harness cannot be enforced by a nested Codex sandbox, and the parent's sandbox is not read-only.
 if [ "$HARNESS" = codex ] && [ "$readonly_mode" = 1 ] && [ "$parent_sandboxed" = 1 ]; then
-  echo "read-only cannot be enforced by a nested Codex sandbox; use the pi harness or run without -r" | tee -a "$out/transcript.log" >&2
+  echo "read-only cannot be enforced by a nested Codex sandbox; use the pi harness (do not drop -r)" | tee -a "$out/transcript.log" >&2
   finish misconfigured 14
 fi
 
