@@ -17,7 +17,11 @@ template and definition.sourceCommit stay `release`'s. Two halves:
     agentImage, a byte-identical binding.json and template-preparation-input.json, the same binding
     digest, bundles that differ only in the agent image, and an import that changes only the agentImage
     pin. It then commits that state in the copy, runs the CI suites on it and reproduces it with
-    --agent-assets. Each refusal the generator owes is run too.
+    --agent-assets. Each refusal the generator owes is run too. The agent receipt may also be the release's
+    deployment-images-<run>.json record (Relay releases since v0.17 publish no worker-image receipt): the
+    generator runs with the synthetic release's record, with the real v0.19.0 record
+    (scripts/tests/fixtures/relay-researcher-agent-v0.19.0, byte for byte) and with each refusal the
+    record form owes, including a document of both forms or of neither.
 
   RELAY_RESEARCHER_RELAY=/path/to/relay RELAY_RESEARCHER_ASSETS=/operator/release-assets \\
     python3 -m unittest scripts/tests/test_relay_researcher_agent_release.py
@@ -54,6 +58,18 @@ FAKE_TAG, FAKE_RELEASE_ID = "v0.10.5", 999001
 FAKE_SOURCE = hashlib.sha1(b"synthetic relay v0.10.5").hexdigest()
 FAKE_DIGEST = hashlib.sha256(b"synthetic infrastructure-agent v0.10.5").hexdigest()
 FAKE_RECEIPT = "worker-image-infrastructure-agent-999001.json"
+# The same synthetic release, with its deployment-images record as the agent receipt (Relay releases since
+# v0.17 publish no worker-image receipt).
+FAKE_RECORD = "deployment-images-999001.json"
+# The real Relay v0.19.0 release assets (Gitea release 2331), byte for byte: its deployment-images record,
+# manifest.json and SHA256SUMS.
+V0190_ASSETS = ROOT / "scripts/tests/fixtures/relay-researcher-agent-v0.19.0"
+V0190_RECORD = "deployment-images-179337.json"
+V0190_RECORD_SHA256 = "58afec64da77a50e4779f3fbb6cb8bb0324c234eac8799a10ce7fc6848822cc1"
+V0190 = {"tag": "v0.19.0", "giteaReleaseId": 2331, "sourceCommit": "95c5a49482a90503c9283a6b826c035bd3c1640e",
+         "agentReceipt": V0190_RECORD,
+         "agentImage": f"{REPOSITORY}@sha256:51189e4dd756c402e4ac7992dc6ba479f7f4b6acb614ab07bced2174c17afde7"}
+V0190_CONFIG = "sha256:b489aac4474091330bae1688adae164ae83e0de75ea5f0e0cde4479a182d583c"
 # A whole 64- or 40-hex value, or an abbreviated one (prefix…suffix), as the provenance record quotes them.
 HASH = re.compile(r"(?<![0-9a-f])(?:([0-9a-f]{64}|[0-9a-f]{40})|([0-9a-f]{6,})…([0-9a-f]{4,}))(?![0-9a-f])")
 
@@ -219,18 +235,43 @@ def write_json(path: Path, value) -> bytes:
     return body
 
 
+def synthetic_record(skills: dict | None = None) -> dict:
+    """The synthetic release's deployment-images record, in the shape of a real one (v0.19.0's). Its copies of
+    the release's hashes: the connector write_agent_release's SHA256SUMS lists, and `skills` (skill file path
+    -> sha256, as the release's manifest.json lists them)."""
+    image, signed = f"{REPOSITORY}@sha256:{FAKE_DIGEST}", f"sha256:{'6' * 64}"
+    return {
+        "sourceCommit": FAKE_SOURCE, "version": FAKE_TAG, "runId": "999001",
+        "image": f"registry.chifor.me/relay/control-plane@sha256:{'5' * 64}",
+        "tag": f"registry.chifor.me/relay/control-plane:{FAKE_TAG}-999001",
+        "infrastructureAgent": {"image": image, "tag": f"{REPOSITORY}:source-{FAKE_SOURCE}-{'0' * 32}",
+                                "imageConfigDigest": f"sha256:{sha256(b'synthetic infrastructure-agent config')}"},
+        "signedImages": [
+            {"repo": "relay/worker-runtime", "digest": signed, "image": f"registry.chifor.me/relay/worker-runtime@{signed}"},
+            {"repo": "relay/infrastructure-agent", "digest": f"sha256:{FAKE_DIGEST}", "image": image}],
+        "clusterCanary": {"image": image, "entrypoint": "/opt/relay/relay-cluster-probe"},
+        "connectorHashes": {"relay-connector-linux-amd64": sha256(b"connector")},
+        "agentSkillHashes": dict(skills or {}),
+    }
+
+
 def write_agent_release(directory: Path, release_assets: Path, release: dict, *, receipt=None, manifest=None,
-                        sums=None, **overrides) -> dict:
+                        sums=None, record=False, **overrides) -> dict:
     """Write a synthetic later release's assets into a new `directory` and return its `agentRelease`.
     `receipt` / `manifest` mutate the fixtures before they are pinned; `sums` replaces SHA256SUMS. Decoy
     runtime files (another runtime manifest and runtime receipt under release's names) sit beside them:
-    nothing may read them."""
+    nothing may read them. With `record`, the agent receipt is the release's deployment-images record
+    (FAKE_RECORD, which `receipt` then mutates) instead of a worker-image receipt."""
     directory.mkdir()
-    agent = agent_release(**overrides)
-    r = json.loads((release_assets / release["agentReceipt"]).read_text(encoding="utf-8"))
-    tag = f"{REPOSITORY}:source-{FAKE_SOURCE}-{'0' * 32}"
-    r.update(sourceCommit=FAKE_SOURCE, localTag=tag)
-    r["publication"].update(image=f"{REPOSITORY}@sha256:{FAKE_DIGEST}", manifestSha256=FAKE_DIGEST, tag=tag)
+    agent = agent_release(**{"agentReceipt": FAKE_RECORD, **overrides} if record else overrides)
+    if record:
+        r = synthetic_record({f["path"]: f["sha256"] for f in json.loads(
+            (release_assets / "manifest.json").read_text(encoding="utf-8"))["agentSkill"]["files"]})
+    else:
+        r = json.loads((release_assets / release["agentReceipt"]).read_text(encoding="utf-8"))
+        tag = f"{REPOSITORY}:source-{FAKE_SOURCE}-{'0' * 32}"
+        r.update(sourceCommit=FAKE_SOURCE, localTag=tag)
+        r["publication"].update(image=f"{REPOSITORY}@sha256:{FAKE_DIGEST}", manifestSha256=FAKE_DIGEST, tag=tag)
     if receipt:
         receipt(r)
     receipt_body = write_json(directory / agent["agentReceipt"], r)
@@ -457,6 +498,10 @@ class SyntheticAgentRelease(unittest.TestCase):
             mapping[real["sourceCommit"]] = FAKE_SOURCE
             for name, digest in real["assets"].items():
                 mapping[digest] = self.agent["assets"][FAKE_RECEIPT if name == real["agentReceipt"] else name]
+            # A config digest the record quotes is the real receipt's (or record's); restate it as the fake one's.
+            config = lambda summary: summary["agentRelease"]["imageConfigDigest"].split(":", 1)[1]
+            mapping[config(json.loads(self.read(ROOT / I4, "summary.json")))] = config(
+                json.loads(self.read(self.updated[1], "summary.json")))
             record = original.replace(f"`{real['agentReceipt']}`", f"`{FAKE_RECEIPT}`")
             record = re.sub(rf"\brelease {real['giteaReleaseId']}\b(\s*\(){re.escape(real['tag'])}",
                             rf"release {FAKE_RELEASE_ID}\g<1>{FAKE_TAG}", record)
@@ -562,6 +607,139 @@ class SyntheticAgentRelease(unittest.TestCase):
                         "--out", self.tmp / "swapped"])
             self.assertEqual(done.returncode, 1)
             self.assertIn("has sha256", done.stderr)
+
+    def assert_agent_only(self, out: Path, agent: dict, config: str):
+        """`out` is the runtime-only output with only the agent image changed, and `agent` recorded."""
+        base, image = self.base[1], agent["agentImage"]
+        for name in ("binding.json", "template-preparation-input.json"):
+            self.assertEqual(self.read(out, name), self.read(base, name), name)
+        self.assertEqual(json.loads(self.read(out, "definition.json"))["agentImage"], image)
+        self.assertEqual(self.read(out, "definition.json").replace(image.encode(), self.release["agentImage"].encode()),
+                         self.read(base, "definition.json"))
+        s0, s1 = (json.loads(self.read(d, "summary.json")) for d in (base, out))
+        self.assertEqual(s1["agentRelease"], {**{k: v for k, v in agent.items() if k != "agentImage"},
+                                              "imageConfigDigest": config})
+        self.assertEqual((s1["agentImage"], s1["bindingDigest"]), (image, s0["bindingDigest"]))
+
+    def test_6_deployment_images_record_is_accepted(self):
+        directory = self.tmp / "record"
+        agent = write_agent_release(directory, self.assets, self.release, record=True)
+        done, out = self.generate(agent, directory)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assert_agent_only(out, agent, synthetic_record()["infrastructureAgent"]["imageConfigDigest"])
+        # The same image as the worker-image receipt of the same synthetic release (test 2): the same definition.
+        self.assertEqual(self.read(out, "definition.json"), self.read(self.updated[1], "definition.json"))
+
+    def test_7_real_v0_19_0_record_is_accepted(self):
+        self.assertEqual(sha256((V0190_ASSETS / V0190_RECORD).read_bytes()), V0190_RECORD_SHA256)
+        agent = {**V0190, "assets": {name: sha256((V0190_ASSETS / name).read_bytes())
+                                     for name in ("SHA256SUMS", "manifest.json", V0190_RECORD)}}
+        done, out = self.generate(agent, V0190_ASSETS)
+        self.assertEqual(done.returncode, 0, done.stderr)
+        self.assert_agent_only(out, agent, V0190_CONFIG)
+        # What ties the record to SHA256SUMS and manifest.json (neither of which lists the record) is there.
+        record = json.loads((V0190_ASSETS / V0190_RECORD).read_bytes())
+        self.assertEqual(len(record["connectorHashes"]), 4)
+        self.assertEqual(sorted(record["agentSkillHashes"]), ["SKILL.md", "relay-bus.py"])
+
+    def test_8_deployment_images_record_refusals(self):
+        release = self.release
+        receipt = json.loads((self.assets / release["agentReceipt"]).read_text(encoding="utf-8"))
+
+        def agent_image(image):
+            def mutate(r):
+                r["infrastructureAgent"]["image"] = image
+                r["signedImages"][1]["image"] = image
+            return mutate
+
+        def unsigned(r):
+            r["signedImages"] = [s for s in r["signedImages"] if s["repo"] != "relay/infrastructure-agent"]
+
+        cases = {  # write_agent_release arguments (a record unless record=False), agentRelease mutation, refusal
+            "version is not agentRelease.tag": (dict(receipt=lambda r: r.update(version="v0.10.4")), None,
+                                                f'{FAKE_RECORD} version "v0.10.4" is not agentRelease.tag {FAKE_TAG}'),
+            "version without the v": (dict(receipt=lambda r: r.update(version=FAKE_TAG[1:])), None,
+                                      "is not agentRelease.tag"),
+            "sourceCommit is not agentRelease's": (dict(receipt=lambda r: r.update(sourceCommit=release["sourceCommit"])),
+                                                   None, f"{FAKE_RECORD} sourceCommit is not agentRelease.sourceCommit"),
+            "sourceCommit is not manifest.json's": (dict(manifest=lambda m: m.update(sourceCommit=release["sourceCommit"])),
+                                                    None, "manifest.json is not the pinned agentRelease"),
+            "image in another repository": (dict(receipt=agent_image(f"registry.chifor.me/relay/worker-runtime@sha256:{FAKE_DIGEST}")),
+                                            None, "infrastructureAgent.image is not a digest-only "
+                                                  "registry.chifor.me/relay/infrastructure-agent image"),
+            "a tag, not a digest": (dict(receipt=agent_image(f"{REPOSITORY}:{FAKE_TAG}")), None,
+                                    "infrastructureAgent.image is not a digest-only"),
+            "a tag and a digest": (dict(receipt=agent_image(f"{REPOSITORY}:{FAKE_TAG}@sha256:{FAKE_DIGEST}")), None,
+                                   "infrastructureAgent.image is not a digest-only"),
+            "image is not agentImage": (dict(agentImage=f"{REPOSITORY}@sha256:{'7' * 64}"), None,
+                                        "infrastructureAgent.image is not agentRelease.agentImage"),
+            "image not in signedImages": (dict(receipt=unsigned), None,
+                                          "signedImages does not list infrastructureAgent.image as relay/infrastructure-agent"),
+            "signedImages names another digest": (dict(receipt=lambda r: r["signedImages"][1].update(digest=f"sha256:{'7' * 64}")),
+                                                  None, "signedImages does not list infrastructureAgent.image"),
+            "record sha256 is not the pinned one": (dict(), lambda a: a["assets"].update({FAKE_RECORD: "0" * 64}),
+                                                    f"release asset {FAKE_RECORD} has sha256"),
+            "SHA256SUMS disagrees": (dict(sums=f"{'1' * 64}  {FAKE_RECORD}\n"), None, f"{FAKE_RECORD} differs from SHA256SUMS"),
+            "runId is not the name's run": (dict(receipt=lambda r: r.update(runId="999002")), None,
+                                            'runId "999002" is not the run "999001" its name carries'),
+            "runId as a number": (dict(receipt=lambda r: r.update(runId=999001)), None,
+                                  'runId 999001 is not the run "999001" its name carries'),
+            "name of another run": (dict(agentReceipt="deployment-images-1.json"), None,
+                                    'runId "999001" is not the run "1" its name carries'),
+            "name without a run": (dict(agentReceipt="deployment-images-latest.json"), None,
+                                   "is a deployment-images record, not named deployment-images-<run>.json"),
+            "record under a receipt's name": (dict(agentReceipt=FAKE_RECEIPT), None,
+                                              "is a deployment-images record, not named deployment-images-<run>.json"),
+            "receipt under a record's name": (dict(record=False, agentReceipt=FAKE_RECORD), None,
+                                              "is a worker-image receipt, not named worker-image-infrastructure-agent-<run>.json"),
+            "record without imageConfigDigest": (dict(receipt=lambda r: r["infrastructureAgent"].pop("imageConfigDigest")),
+                                                 None, "infrastructureAgent has no sha256 imageConfigDigest"),
+            "both forms (a record with receipt fields)": (
+                dict(receipt=lambda r: r.update({k: receipt[k] for k in ("kind", "component", "platform", "publication")})),
+                None, "refusing to guess its form"),
+            "both forms (a record with one receipt field)": (dict(receipt=lambda r: r.update(kind=receipt["kind"])), None,
+                                                             "refusing to guess its form"),
+            "both forms (a receipt with a record field)": (dict(record=False, receipt=lambda r: r.update(runId="999001")),
+                                                           None, "refusing to guess its form"),
+            "neither form (a record without its fields)": (
+                dict(receipt=lambda r: [r.pop(k) for k in ("runId", "infrastructureAgent", "signedImages")]), None,
+                "is neither a worker-image publish receipt"),
+            "neither form (a receipt without its fields)": (
+                dict(record=False, receipt=lambda r: [r.pop(k) for k in ("kind", "component", "platform", "publication")]),
+                None, "is neither a worker-image publish receipt"),
+            "signedImages repo with the registry host": (
+                dict(receipt=lambda r: r["signedImages"][1].update(repo=REPOSITORY)), None,
+                "signedImages does not list infrastructureAgent.image as relay/infrastructure-agent"),
+            "connector hash differs from SHA256SUMS": (
+                dict(receipt=lambda r: r["connectorHashes"].update({"relay-connector-linux-amd64": "9" * 64})), None,
+                f"{FAKE_RECORD} connectorHashes relay-connector-linux-amd64 differs from SHA256SUMS"),
+            "connector missing from SHA256SUMS": (
+                dict(receipt=lambda r: r["connectorHashes"].update({"relay-connector-darwin-arm64": "9" * 64})), None,
+                "connectorHashes names relay-connector-darwin-arm64, which SHA256SUMS does not list"),
+            "skill hash differs from manifest.json": (
+                dict(receipt=lambda r: r["agentSkillHashes"].update({"SKILL.md": "9" * 64})), None,
+                f"{FAKE_RECORD} agentSkillHashes SKILL.md differs from manifest.json"),
+            "skill keyed by its asset name, not its path": (
+                dict(receipt=lambda r: r["agentSkillHashes"].update({"relay-bus-SKILL.md": "9" * 64})), None,
+                "agentSkillHashes names relay-bus-SKILL.md, which manifest.json agentSkill.files does not list"),
+            "both hash maps missing": (
+                dict(receipt=lambda r: (r.pop("connectorHashes"), r.pop("agentSkillHashes"))), None,
+                f"{FAKE_RECORD} connectorHashes is not a non-empty map of file name to sha256"),
+            "agentSkillHashes empty": (dict(receipt=lambda r: r.update(agentSkillHashes={})), None,
+                                       f"{FAKE_RECORD} agentSkillHashes is not a non-empty map of file name to sha256"),
+            "manifest.json without agentSkill": (dict(manifest=lambda m: m.pop("agentSkill")), None,
+                                                 "the agent release's manifest.json has no agentSkill.files list"),
+        }
+        for number, (name, (fixture, mutate, reason)) in enumerate(cases.items()):
+            with self.subTest(name):
+                directory = self.tmp / f"record-refusal-{number}"
+                agent = write_agent_release(directory, self.assets, release, **{"record": True, **fixture})
+                if mutate:
+                    mutate(agent)
+                done, out = self.generate(agent, directory)
+                self.assertEqual(done.returncode, 1, done.stdout)
+                self.assertIn(reason, done.stderr)
+                self.assertFalse(out.exists())
 
 
 if __name__ == "__main__":

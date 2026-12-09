@@ -541,6 +541,19 @@ that image or not in `release.agentImage`'s repository. It takes nothing else fr
 checkout (HEAD = `release.sourceCommit`), the runtime manifest, receipt and image, the template and
 `definition.sourceCommit` all stay `release`'s. Without `agentRelease` it behaves exactly as before.
 
+Relay releases since v0.17 publish no worker-image receipt: the agent receipt (`agentReceipt`, pinned in
+`assets`) is then the release's `deployment-images-<run>.json` record. The generator and
+`scripts/relay-researcher-agent-pin.py` tell the two forms apart by their own fields and refuse a
+document with fields of both or of neither, or named for the other form. For the record they check
+the pinned sha256 and `SHA256SUMS` as above, `runId` = the `<run>` in its name, `version` =
+`agentRelease.tag`, `sourceCommit` = `agentRelease.sourceCommit` = `manifest.json`'s, and a digest-only
+`infrastructureAgent.image` in `release.agentImage`'s repository that is `agentRelease.agentImage` and
+is listed in `signedImages` under that repository's path (`relay/infrastructure-agent`). The record's
+own hash maps tie it to the other two pinned assets: every `connectorHashes` entry must be
+`SHA256SUMS`' line for that file, and every `agentSkillHashes` entry the sha256 that `manifest.json`'s
+`agentSkill.files` gives that `path`; both maps are required and non-empty. Its
+`infrastructureAgent.imageConfigDigest` goes into `summary.json` as a receipt's would.
+
 **Commands** (one PR; the I4 Relay checkout and the I4 release assets, unchanged):
 
 Use `python3 scripts/relay-researcher-agent-pin.py --agent-assets /operator/agent-release-assets

@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "version": "v0.19.0",
+  "protocolVersion": 1,
+  "sourceCommit": "95c5a49482a90503c9283a6b826c035bd3c1640e",
+  "artifacts": [
+    {
+      "os": "linux",
+      "arch": "amd64",
+      "target": "x86_64-unknown-linux-musl",
+      "filename": "relay-connector-linux-amd64",
+      "url": "/downloads/connector/v0.19.0/relay-connector-linux-amd64",
+      "sha256": "1c41d40df91d5321cabb21152b4fdddd175e4b65ed503eab1640cbb210131d7d",
+      "size": 8775256
+    },
+    {
+      "os": "linux",
+      "arch": "arm64",
+      "target": "aarch64-unknown-linux-musl",
+      "filename": "relay-connector-linux-arm64",
+      "url": "/downloads/connector/v0.19.0/relay-connector-linux-arm64",
+      "sha256": "9acbbfa2089d3d5b411a1d49cef2a4e844fed33ef5977b312305668777cd3898",
+      "size": 7901488
+    },
+    {
+      "os": "darwin",
+      "arch": "arm64",
+      "target": "aarch64-apple-darwin",
+      "filename": "relay-connector-darwin-arm64",
+      "url": "/downloads/connector/v0.19.0/relay-connector-darwin-arm64",
+      "sha256": "5d79d0afa783f3151fce399bb03b6c2b3fd8b5313f80751dd3c6c629dd3704c3",
+      "size": 7981488
+    },
+    {
+      "os": "darwin",
+      "arch": "amd64",
+      "target": "x86_64-apple-darwin",
+      "filename": "relay-connector-darwin-amd64",
+      "url": "/downloads/connector/v0.19.0/relay-connector-darwin-amd64",
+      "sha256": "b5a401faa42948062cfcf4a82494b45150164ed996de6c79d8c8b186916e560a",
+      "size": 8377904
+    }
+  ],
+  "agentSkill": {
+    "name": "relay-bus",
+    "files": [
+      {
+        "path": "SKILL.md",
+        "asset": "relay-bus-SKILL.md",
+        "sha256": "620964d3ae59d53b33db39ac74f9cc5189a4c2da804b0eb48e4c49b80a4d4a51",
+        "size": 9463
+      },
+      {
+        "path": "relay-bus.py",
+        "asset": "relay-bus.py",
+        "sha256": "4beb29f32d36df20da86ba2c5e4765fa12049869894d963e602813b8a33938fc",
+        "size": 67296
+      }
+    ]
+  }
+}

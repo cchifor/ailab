@@ -1,0 +1,100 @@
+{
+  "sourceCommit": "95c5a49482a90503c9283a6b826c035bd3c1640e",
+  "version": "v0.19.0",
+  "runId": "179337",
+  "runtime": "registry.chifor.me/library/node:22.23.3-bookworm-slim@sha256:43ac6c60b8f89723f746e8a92ce91abd5017e627ce1ddfe4238355d3a30b772c",
+  "image": "registry.chifor.me/relay/control-plane@sha256:7e53b35d9aded3b87b812e93837607d446db8cc56cc8cc70dcdbb76825567da5",
+  "tag": "registry.chifor.me/relay/control-plane:v0.19.0-179337",
+  "connectorHashes": {
+    "relay-connector-linux-amd64": "1c41d40df91d5321cabb21152b4fdddd175e4b65ed503eab1640cbb210131d7d",
+    "relay-connector-linux-arm64": "9acbbfa2089d3d5b411a1d49cef2a4e844fed33ef5977b312305668777cd3898",
+    "relay-connector-darwin-arm64": "5d79d0afa783f3151fce399bb03b6c2b3fd8b5313f80751dd3c6c629dd3704c3",
+    "relay-connector-darwin-amd64": "b5a401faa42948062cfcf4a82494b45150164ed996de6c79d8c8b186916e560a"
+  },
+  "agentSkillHashes": {
+    "SKILL.md": "620964d3ae59d53b33db39ac74f9cc5189a4c2da804b0eb48e4c49b80a4d4a51",
+    "relay-bus.py": "4beb29f32d36df20da86ba2c5e4765fa12049869894d963e602813b8a33938fc"
+  },
+  "controlPlaneManifestSha256": "4def7f333cb6109cdfc13b60dca8a46027fda42e11226c638c59113c8271df82",
+  "runtimeToolsInstallerSha256": "abdcf2af3be983c8338b872ad081de74be44d39a3f7439b7feb254f357ee7d27",
+  "runtimeToolsSmokeSha256": "a5545b6bc404cb93c542f95d8c6bda7d37f260e52449388c52c324d01182ab45",
+  "runtimePrerequisites": {
+    "kind": "relay-server-runtime-prerequisites",
+    "qualificationGranted": false,
+    "uid": 1000,
+    "packages": [
+      "ca-certificates\t20250419~deb12u2",
+      "coreutils\t9.1-1",
+      "git\t1:2.39.5-0+deb12u3",
+      "util-linux\t2.38.1-5+deb12u4"
+    ],
+    "gitHttpsCa": true,
+    "defaultGitHttpsCa": true,
+    "missingCaRejected": true,
+    "prlimit": true,
+    "flock": true,
+    "timeout": true,
+    "privateSpool": true
+  },
+  "egressProxy": {
+    "image": "registry.chifor.me/relay/egress-proxy@sha256:8ff1e68e6a19c2f7ca467c537cf4c8d424a79cfd6d04eda071b73bde6646fc77",
+    "tag": "registry.chifor.me/relay/egress-proxy:v0.19.0-179337",
+    "bundleSha256": "5bb1d3aaad16ea947380e71726af981f986762a2976b24e3dbb6e9c9fb4185c1",
+    "dockerfileSha256": "298263687a347966d3d50ccaa1fa00b3ca626664a9f80890fde3cdd69dd56104"
+  },
+  "clusterCanary": {
+    "image": "registry.chifor.me/relay/infrastructure-agent@sha256:51189e4dd756c402e4ac7992dc6ba479f7f4b6acb614ab07bced2174c17afde7",
+    "entrypoint": "/opt/relay/relay-cluster-probe"
+  },
+  "terminalRuntime": {
+    "image": "registry.chifor.me/relay/worker-runtime@sha256:ef540e4e8c3a9501ef7255a3d719af0a1fd051b0e49b45d8713a7bb1fa7a7f66",
+    "tag": "registry.chifor.me/relay/worker-runtime:v0.19.0-terminal-179337",
+    "runtimeDigest": "599e9c55531d370704ce3334e4286ece377156b31e8a05a182fdb9f8c0dccdf0",
+    "manifestSha256": "509993ea1b1a6c279d413878aab567e847eaef19480b20f2f8eea8dd3f92f049",
+    "manifestAsset": "https://git.chifor.me/attachments/d0abdf05-f608-49dc-b83b-759a1d191c7b",
+    "baseImage": "registry.chifor.me/relay/worker-runtime-base@sha256:46d5c26a6221cf746e8dbd44a29b21e4ab32f0612fb8c1244dcb47f10e290ed9",
+    "nodeBaseImage": "registry.chifor.me/library/node@sha256:43ac6c60b8f89723f746e8a92ce91abd5017e627ce1ddfe4238355d3a30b772c",
+    "sourceCommit": "95c5a49482a90503c9283a6b826c035bd3c1640e",
+    "qualification": "not-evaluated"
+  },
+  "piTerminalRuntime": {
+    "image": "registry.chifor.me/relay/worker-runtime-pi@sha256:854c2297d110a3aff9d6041c0fc042a4a9d1b499b2dd6d30f6aa007d6753f201",
+    "tag": "registry.chifor.me/relay/worker-runtime-pi:v0.19.0-terminal-179337",
+    "runtimeDigest": "e8ba0f5393d1988f32950f3145cec503ef088e832b37f3506f5335b86915f3b3",
+    "manifestSha256": "55354ef375259612715f826af3a346a6de7165145711ce300cd8281afa88fcad",
+    "manifestAsset": "https://git.chifor.me/attachments/6dd379a5-35da-46a1-8072-71a9fee8384d",
+    "baseImage": "registry.chifor.me/relay/worker-runtime-base@sha256:46d5c26a6221cf746e8dbd44a29b21e4ab32f0612fb8c1244dcb47f10e290ed9",
+    "nodeBaseImage": "registry.chifor.me/library/node@sha256:43ac6c60b8f89723f746e8a92ce91abd5017e627ce1ddfe4238355d3a30b772c",
+    "sourceCommit": "95c5a49482a90503c9283a6b826c035bd3c1640e",
+    "qualification": "not-evaluated"
+  },
+  "infrastructureAgent": {
+    "image": "registry.chifor.me/relay/infrastructure-agent@sha256:51189e4dd756c402e4ac7992dc6ba479f7f4b6acb614ab07bced2174c17afde7",
+    "tag": "registry.chifor.me/relay/infrastructure-agent:source-95c5a49482a90503c9283a6b826c035bd3c1640e-440221ec33b643ae9c5c10d51a21ece0",
+    "localImageId": "sha256:4749663e219faf2b54f9bde0898d999090f3f0ab230a8c231458942a00f556e3",
+    "imageConfigDigest": "sha256:b489aac4474091330bae1688adae164ae83e0de75ea5f0e0cde4479a182d583c",
+    "baseImage": "registry.chifor.me/library/node@sha256:43ac6c60b8f89723f746e8a92ce91abd5017e627ce1ddfe4238355d3a30b772c"
+  },
+  "signedImages": [
+    {
+      "repo": "relay/worker-runtime",
+      "digest": "sha256:ef540e4e8c3a9501ef7255a3d719af0a1fd051b0e49b45d8713a7bb1fa7a7f66",
+      "image": "registry.chifor.me/relay/worker-runtime@sha256:ef540e4e8c3a9501ef7255a3d719af0a1fd051b0e49b45d8713a7bb1fa7a7f66"
+    },
+    {
+      "repo": "relay/infrastructure-agent",
+      "digest": "sha256:51189e4dd756c402e4ac7992dc6ba479f7f4b6acb614ab07bced2174c17afde7",
+      "image": "registry.chifor.me/relay/infrastructure-agent@sha256:51189e4dd756c402e4ac7992dc6ba479f7f4b6acb614ab07bced2174c17afde7"
+    },
+    {
+      "repo": "relay/egress-proxy",
+      "digest": "sha256:8ff1e68e6a19c2f7ca467c537cf4c8d424a79cfd6d04eda071b73bde6646fc77",
+      "image": "registry.chifor.me/relay/egress-proxy@sha256:8ff1e68e6a19c2f7ca467c537cf4c8d424a79cfd6d04eda071b73bde6646fc77"
+    },
+    {
+      "repo": "relay/worker-runtime-pi",
+      "digest": "sha256:854c2297d110a3aff9d6041c0fc042a4a9d1b499b2dd6d30f6aa007d6753f201",
+      "image": "registry.chifor.me/relay/worker-runtime-pi@sha256:854c2297d110a3aff9d6041c0fc042a4a9d1b499b2dd6d30f6aa007d6753f201"
+    }
+  ]
+}
