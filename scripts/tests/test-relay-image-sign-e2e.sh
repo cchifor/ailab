@@ -16,7 +16,7 @@
 #   4. a token without the signer policy cannot sign: sign-failed, ok=false, exit non-zero.
 #   5. a request naming another repository, or v0.18's image under a v0.17 version, is refused before any cosign call.
 #   6. a v0.18.0 request signs the four, relay/worker-runtime-pi last; a v0.18.0 request without it, and a line with
-#      no entry (v0.19.0), are refused.
+#      no entry (v0.20.0), are refused.
 #   7. the HOST-side gates of a real --execute, run against this real OpenBao: relay-image-sign.py's own
 #      mint_signing_token() (mint through the role, lookup-accessor shape: signer policy only, orphan, non-renewable,
 #      <= 15 min) and vault_public_keys() with the MINTED token (both keys, ecdsa-p256, not exportable), then
@@ -178,9 +178,9 @@ sign "$(request "$(mint)" v0.18.0)"
 tags worker-runtime-pi | grep -q "\"sha256-${DIGEST#sha256:}.sig\"" || fail "no legacy .sig tag in relay/worker-runtime-pi"
 sign "$(request "$(mint)" v0.18.1 -pi)"
 [ "$RC" != 0 ] && [ "$(field 'd["error"]')" = "images must name exactly the signed repositories of v0.18.1's line, in order" ] || { echo "$OUT"; fail "a v0.18 request without the Pi runtime was accepted"; }
-sign "$(request "$(mint)" v0.19.0)"
-[ "$RC" != 0 ] && [ "$(field 'd["error"]')" = "release line of v0.19.0 has no signed image set" ] || { echo "$OUT"; fail "an unlisted line was accepted"; }
-echo "6: v0.18.0 signs the four, the Pi runtime last; v0.18 without it and the unlisted v0.19 line are refused"
+sign "$(request "$(mint)" v0.20.0)"
+[ "$RC" != 0 ] && [ "$(field 'd["error"]')" = "release line of v0.20.0 has no signed image set" ] || { echo "$OUT"; fail "an unlisted line was accepted"; }
+echo "6: v0.18.0 signs the four, the Pi runtime last; v0.18 without it and the unlisted v0.20 line are refused"
 # 7. the host-side gates against this OpenBao, with the script's own functions (only the transport is swapped:
 # plain HTTP to the dev server instead of the pinned-IP TLS connection).
 docker run --rm --network "$NET" --mount "type=bind,source=$(HOSTPATH "$REPO_ROOT/scripts"),target=/s,readonly" \
