@@ -1,50 +1,56 @@
 ---
 name: local-model-agent
 description: >-
-  Run a task as an agent on the estate's local model (qwen-27b) through the LLM router, in the background,
-  and collect its answer. Use when the user asks to spawn, start, run or delegate an agent "on qwen",
-  "using qwen-27b" or "on a local model". Claude's own sub-agents (the Task tool) cannot do this: they run
-  on Claude models only.
+  Run a mechanical, fully specified task as an agent on the estate's local model (qwen-27b) through the LLM
+  router, and collect its answer. Use when the user asks to spawn, start, run or delegate an agent "on qwen",
+  "using qwen-27b" or "on a local model". Claude's own sub-agents (the Task tool) cannot do this: they run on
+  Claude models only. Not for debugging, investigation, design, or work that needs broad context or judgment.
 ---
 
-# Agents on the local models
+# Agent on the local model
 
-This worker's router key reaches the estate's local model. It costs no subscription quota.
+This worker's router key reaches `qwen-27b` (Qwen3.8-27B, vLLM on cloud1, cloud2 and cloud3). It costs no
+subscription quota, is weaker than Claude, is text only (no images), and has no web search or sub-agents.
+`flash-next` was retired on 2026-11-05.
 
-| model | where | speed | context | notes |
-|---|---|---|---|---|
-| `qwen-27b` | cloud1, cloud2 and cloud3, vLLM (Qwen3.8-27B, the same checkpoint on each) | ~116 tok/s output, ~1,400 tok/s prompt | 262k | sees images; the router keeps each agent's conversation on one of the three |
+## Run it
 
-`flash-next` was retired on 2026-11-05: use `qwen-27b`.
-
-## How
-
-The agent is a `local-agent` process: a Codex CLI run on the local model, with Codex as the harness that runs the
-model's tool calls (shell, file edits) and talks to the router with this worker's key. Run it with the Bash tool and
-`run_in_background: true`, one process per agent. Several can run at once.
+`local-agent` is a script that probes the router itself (do not probe first), runs the agent with deadlines, and
+prints the agent's final message on stdout and one summary line on stderr. Use the Bash tool with
+`run_in_background: true`:
 
 ```bash
 out=/tmp/agent-$(date +%s)-$RANDOM
-local-agent qwen-27b -C "$PWD" "<the task, self-contained>" > "$out.answer" 2> "$out.err"; echo "exit $? answer $out.answer err $out.err"
+local-agent qwen-27b [-r] -C "$PWD" "<the brief>" > "$out.answer" 2> "$out.err"; echo "exit $? answer $out.answer err $out.err"
 ```
 
-- The first argument is the model: `qwen-27b`.
-- `-C <dir>` is the directory the agent works in. It can write only there and in temp directories.
-- When the background command finishes, its output names the files: read `$out.answer` for the agent's final
-  message. `$out.err` names the transcript (the commands the agent ran and their output), kept for 3 days.
+- `-C <dir>`: the agent's working directory. Without `-r` it writes only there and in temp. The router key is
+  readable by the agent, as before. No secrets in the brief.
+- `-r`: read-only, for review or analysis; the agent cannot write. Inside a Codex session it exits 14 while the harness
+  is `codex` (a nested Codex sandbox cannot enforce it): run without `-r` there.
+- At most 2 agents at once. This is enforced: a third waits up to 2 minutes for a slot (it says so on stderr), then
+  exits 15 (busy).
+- Deadlines: 60 minutes in total, 15 minutes without progress (no file written and no agent output).
+- `$out.err` names the transcript and session (kept 3 days).
 
-## Writing the task
+## The brief
 
-- Make it self-contained: the agent sees only the prompt and the directory, not this conversation. State the goal,
-  the files involved, what "done" means, and that it should end with a short summary of what it changed.
-- Keep tasks scoped. These models are weaker than Claude and GPT-6 at long multi-step work. Prefer several small
-  agents over one large one, and check their changes (`git diff`) before building on them.
-- Never put secrets, tokens or `cred` output in the prompt.
+Self-contained: the agent sees only the brief and the directory, not this conversation. State the goal, the files
+to write (by name), what done means, and that it ends with a short summary of what it changed. Keep it small and
+mechanical; prefer several small agents (2 at a time) over one large one.
 
-## When it fails
+## After it
 
-- `403 ROUTE_NOT_ALLOWED`: the model name is not on this worker's key. Only `qwen-27b` is.
-- `401`: the router key needs rotating. See docs/runbooks/dev-workers.md, "Codex through the router".
-- `429 ... busy`: both machines are at their concurrency. Wait a minute and retry.
-- The agent has no web search and cannot start sub-agents of its own: the router does not offer those tools on
-  local models.
+Verify the result yourself (`git diff`, run the tests) before building on it. Per exit code:
+
+| exit | meaning | do |
+|---|---|---|
+| 0 | ok | read `$out.answer`, verify |
+| 10 | router unavailable (machines off, overloaded, unreachable) | hand the task to a Haiku or Sonnet sub-agent and tell the user |
+| 11 | no progress for 15 minutes | same |
+| 12 | 60-minute deadline | same |
+| 13 | the agent itself failed (or hit its output limit) | same |
+| 14 | misconfigured: key or route refused, or confinement unavailable | stop and report it; do not work around it |
+| 15 | busy: both slots stayed taken for 2 minutes | retry later, or hand the task to a Haiku or Sonnet sub-agent and say so |
+
+Never switch to another model silently: say that the local model did not do it.

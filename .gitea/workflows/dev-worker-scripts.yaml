@@ -75,6 +75,11 @@ jobs:
         run: |
           set -euo pipefail
           bash ansible/roles/dev_worker/tests/test-cred-helper.sh
+      - name: local-agent shim against a stub recipe (env, args, exit codes, nested-call guard)
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash ansible/roles/dev_worker/tests/test-local-agent.sh
 
       # The read-only git credential helper (tasks/git_credential_helper.yml) against real git:
       # reject/approve leave ~/.git-credentials alone, and the task's migration refuses unknown helpers.
