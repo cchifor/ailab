@@ -227,6 +227,7 @@
 # The shim keeps runs and the shared slots in /tmp/qwen-agent-<uid> (the one place a Codex workspace-write sandbox and
 # a plain shell can both write). tasks/tmp_hygiene.yml ages /tmp at 8h; this exclusion (merged like zz-tmp-keep.conf)
 # leaves that dir to the shim's own 3-day prune, so a slot lock file is never aged away. /tmp is still cleared at boot.
+# The hourly clean is `systemd-tmpfiles --clean` with no path argument, so it merges every tmpfiles.d file, this one too.
 - name: Keep the local-agent state out of the /tmp aging
   tags: [qwen-agent]
   ansible.builtin.copy:
