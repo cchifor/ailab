@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.19.0-release-179337
-        chifor.me/source-commit: 95c5a49482a90503c9283a6b826c035bd3c1640e
+        chifor.me/release: relay-0.19.1-release-180024
+        chifor.me/source-commit: 85f32ade5175a8e8f6fa92482ee4a46da499e5e1
         backup.velero.io/backup-volumes: data,dumps
     spec:
       automountServiceAccountToken: false
@@ -134,6 +134,12 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
+      # Rollback from v0.19.1 (schema 100, no migration): IMAGE-ONLY re-pin of v0.19.0
+      #   sha256:7e53b35d9aded3b87b812e93837607d446db8cc56cc8cc70dcdbb76825567da5 (same schema, no restore). v0.19.1 stores no new
+      #   field (keyless enrollment is decided per request) and changes only the control plane; the release file and
+      #   worker images are v0.19.0's either way. After the rollback a NEW enrollment on a paired cluster needs its
+      #   one-time token again (cluster install --refresh-enrollment); agents already enrolled keep working.
+      # Below, the v0.19.0 rollback (schema 100) still applies:
       # Rollback from v0.19.0 (schema 100, no migration): IMAGE-ONLY re-pin of v0.18.9
       #   sha256:ea09ad7d4c4b2cbdb7fc86d8c76fb64ebdf0f986fe91a48465bfe56215db6d5f (same schema, no restore). v0.19.0 adds no stored
       #   hub field (the last-request gauge is in memory), and the v0.19.0 release file loads with v0.18.9's
@@ -312,13 +318,13 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.19.0, source 95c5a49482a90503c9283a6b826c035bd3c1640e.
-      # release v0.19.0 / run 179337; schema 100 unchanged (no migration). Connect-host R1 part one: GitOps adoption,
-      # infrastructure agent backoff and hub-reachability pacing, installation last-request gauge, Linux connect. This migrate init
+      # Relay v0.19.1, source 85f32ade5175a8e8f6fa92482ee4a46da499e5e1.
+      # release v0.19.1 / run 180024; schema 100 unchanged (no migration). v0.19.0 with keyless enrollment for paired
+      # clusters (relay #850) and the render note (#849). Release file and worker images: v0.19.0. This migrate init
       # container needs no cluster release; the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
       # egress-proxy, worker-runtime-pi) signed 2026-12-09 (relay #856; receipt sha256 ad9942fe4350110c, ailab 3055d1c6); the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:7e53b35d9aded3b87b812e93837607d446db8cc56cc8cc70dcdbb76825567da5
+      - image: registry.chifor.me/relay/control-plane@sha256:82d3132c90a36fe8b20cf8bf6bcb4a88e1120efc8a27a30045e3b54f304181ba
         workingDir: /app
         envFrom:
         - secretRef:
@@ -370,13 +376,13 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.19.0, source 95c5a49482a90503c9283a6b826c035bd3c1640e.
-      # release v0.19.0 / run 179337; schema 100 unchanged (no migration). Connect-host R1 part one: GitOps adoption,
-      # infrastructure agent backoff and hub-reachability pacing, installation last-request gauge, Linux connect. Kubernetes environments
+      # Relay v0.19.1, source 85f32ade5175a8e8f6fa92482ee4a46da499e5e1.
+      # release v0.19.1 / run 180024; schema 100 unchanged (no migration). v0.19.0 with keyless enrollment for paired
+      # clusters (relay #850) and the render note (#849). Release file and worker images: v0.19.0. Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
       # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) signed 2026-12-09 (relay #856; receipt sha256 ad9942fe4350110c, ailab 3055d1c6);
       # the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:7e53b35d9aded3b87b812e93837607d446db8cc56cc8cc70dcdbb76825567da5
+      - image: registry.chifor.me/relay/control-plane@sha256:82d3132c90a36fe8b20cf8bf6bcb4a88e1120efc8a27a30045e3b54f304181ba
         workingDir: /app
         envFrom:
         - secretRef:
