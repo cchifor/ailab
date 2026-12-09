@@ -30,11 +30,18 @@
  * the runtime manifest's: installation-preparation.ts "runtime-source"), the template and the binding.
  * So binding.json, template-preparation-input.json and the binding digest are byte-identical with or
  * without it; definition.json differs only in agentImage, and summary.json also records agentRelease.
- * The agent receipt must then come from the agentRelease assets (pinned sha256s), name
- * agentRelease.sourceCommit and be an infrastructure-agent receipt whose digest-only publication.image
- * is agentRelease.agentImage (in release.agentImage's repository); that release's manifest.json must
- * name its sourceCommit and tag; and its tag must be newer than release's. Without `agentRelease` the
- * agent is release's, exactly as before.
+ * The agent receipt (agentRelease.agentReceipt) must then come from the agentRelease assets (pinned
+ * sha256s) in one of two forms, told apart by fields only one form has (a document with fields of both,
+ * or of neither, is refused, not guessed; its file name must be its form's):
+ *   - worker-image-infrastructure-agent-<run>.json: an infrastructure-agent publish receipt of
+ *     agentRelease.sourceCommit whose digest-only publication.image is agentRelease.agentImage;
+ *   - deployment-images-<run>.json, the release's image record (Relay releases since v0.17 publish no
+ *     worker-image receipt): runId <run>, version agentRelease.tag, sourceCommit agentRelease.sourceCommit,
+ *     and a digest-only infrastructureAgent.image that is agentRelease.agentImage and that signedImages
+ *     lists under relay/infrastructure-agent.
+ * Either way the image is in release.agentImage's repository and has a sha256 imageConfigDigest; that
+ * release's manifest.json must name its sourceCommit and tag; and its tag must be newer than release's.
+ * Without `agentRelease` the agent is release's, exactly as before.
  *
  * Refuses: a Relay checkout whose HEAD is not the pinned sourceCommit, or that has local changes;
  * a tsx that is not that checkout's; Node older than 22.21; any release asset whose sha256 is not
@@ -80,6 +87,13 @@ const MIN_NODE = [22, 21];
 /** The release tags an agent-only update compares: vMAJOR.MINOR.PATCH, nothing else. */
 const TAG = /^v(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)$/;
 const AGENT_RELEASE_KEYS = ["agentImage", "agentReceipt", "assets", "giteaReleaseId", "sourceCommit", "tag"];
+/** agentRelease.agentReceipt's two forms: their file names, and the fields only that form has. */
+const WORKER_IMAGE_RECEIPT = /^worker-image-infrastructure-agent-[0-9]+\.json$/;
+const DEPLOYMENT_IMAGES = /^deployment-images-([0-9]+)\.json$/;
+const RECEIPT_FIELDS = ["kind", "component", "platform", "publication"];
+const RECORD_FIELDS = ["runId", "infrastructureAgent", "signedImages"];
+/** The signedImages repo of the infrastructure agent in a deployment-images record. */
+const SIGNED_AGENT_REPO = "relay/infrastructure-agent";
 
 class Refusal extends Error {}
 const refuse = (message: string): never => {
@@ -194,6 +208,64 @@ function checkAgentRelease(agent: any, release: any) {
     refuse(`agentRelease.agentImage is not a digest-only ${repository} image`);
 }
 
+type ReceiptCheck = (from: Record<string, Buffer>, name: string, component: string, sourceCommit: string) => any;
+
+/**
+ * The agent image of an agent-only update and its imageConfigDigest, from agentRelease's agent receipt
+ * (`name`, already sha256-pinned and in `from`) in either of its forms, told apart by fields only one form
+ * has: a document with fields of both, or of neither, is refused, not guessed, and so is a file name that
+ * is not its form's.
+ *   worker-image-infrastructure-agent-<run>.json   the agent's publish receipt, checked by `receipt` as
+ *                                                  release's receipts are (unchanged);
+ *   deployment-images-<run>.json                   the release's image record (Relay releases since v0.17
+ *                                                  publish no worker-image receipt): runId <run>, version
+ *                                                  `tag`, `sourceCommit`, and a digest-only
+ *                                                  infrastructureAgent.image in `repository` that
+ *                                                  signedImages lists under relay/infrastructure-agent.
+ * Either way the image must be `agentImage` and carry a sha256 imageConfigDigest.
+ */
+function agentReceiptImage(from: Record<string, Buffer>, receipt: ReceiptCheck,
+    pins: { name: string; tag: string; sourceCommit: string; agentImage: string; repository: string }) {
+  const { name, tag, sourceCommit, agentImage, repository } = pins;
+  const document = JSON.parse(from[name]!.toString("utf8"));
+  const isObject = !!document && typeof document === "object" && !Array.isArray(document);
+  const receiptFields = isObject ? RECEIPT_FIELDS.filter((k) => Object.hasOwn(document, k)) : [];
+  const recordFields = isObject ? RECORD_FIELDS.filter((k) => Object.hasOwn(document, k)) : [];
+  if (receiptFields.length && recordFields.length)
+    refuse(`${name} has worker-image receipt fields (${receiptFields.join(", ")}) and deployment-images record ` +
+      `fields (${recordFields.join(", ")}): refusing to guess its form`);
+  if (!receiptFields.length && !recordFields.length)
+    refuse(`${name} is neither a worker-image publish receipt (${RECEIPT_FIELDS.join(", ")}) nor a ` +
+      `deployment-images release record (${RECORD_FIELDS.join(", ")})`);
+  if (receiptFields.length) {
+    if (!WORKER_IMAGE_RECEIPT.test(name))
+      refuse(`${name} is a worker-image receipt, not named worker-image-infrastructure-agent-<run>.json`);
+    const r = receipt(from, name, "infrastructure-agent", sourceCommit);
+    if (r.publication.image !== agentImage) refuse("the agent release's receipt image is not agentRelease.agentImage");
+    if (typeof r.imageConfigDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(r.imageConfigDigest))
+      refuse("the agent release's receipt has no sha256 imageConfigDigest");
+    return { image: r.publication.image as string, imageConfigDigest: r.imageConfigDigest as string };
+  }
+  const run = DEPLOYMENT_IMAGES.exec(name)?.[1];
+  if (run === undefined) refuse(`${name} is a deployment-images record, not named deployment-images-<run>.json`);
+  if (document.runId !== run)
+    refuse(`${name} runId ${JSON.stringify(document.runId)} is not the run ${JSON.stringify(run)} its name carries`);
+  if (document.version !== tag) refuse(`${name} version ${JSON.stringify(document.version)} is not agentRelease.tag ${tag}`);
+  if (document.sourceCommit !== sourceCommit) refuse(`${name} sourceCommit is not agentRelease.sourceCommit ${sourceCommit}`);
+  const agent = document.infrastructureAgent;
+  const image = agent && typeof agent === "object" ? agent.image : undefined;
+  if (typeof image !== "string" || image.split("@")[0] !== repository || !/^[^@]+@sha256:[0-9a-f]{64}$/.test(image))
+    refuse(`${name} infrastructureAgent.image is not a digest-only ${repository} image`);
+  if (image !== agentImage) refuse(`${name} infrastructureAgent.image is not agentRelease.agentImage`);
+  const digest = image.split("@")[1];
+  if (!Array.isArray(document.signedImages) || !document.signedImages.some((s: any) =>
+      !!s && typeof s === "object" && s.repo === SIGNED_AGENT_REPO && s.image === image && s.digest === digest))
+    refuse(`${name} signedImages does not list infrastructureAgent.image as ${SIGNED_AGENT_REPO}`);
+  if (typeof agent.imageConfigDigest !== "string" || !/^sha256:[0-9a-f]{64}$/.test(agent.imageConfigDigest))
+    refuse(`${name} infrastructureAgent has no sha256 imageConfigDigest`);
+  return { image: image as string, imageConfigDigest: agent.imageConfigDigest as string };
+}
+
 function placeholderPaths(value: unknown, path = ""): string[] {
   if (typeof value === "string") return value.startsWith(PLACEHOLDER) ? [path] : [];
   if (Array.isArray(value)) return value.flatMap((v, i) => placeholderPaths(v, `${path}/${i}`));
@@ -294,16 +366,18 @@ async function main() {
     // compares it; only the worker-runtime manifest drops the "v".
     if (agentManifest.sourceCommit !== agentRelease.sourceCommit || agentManifest.version !== agentRelease.tag)
       refuse("the agent release's manifest.json is not the pinned agentRelease (sourceCommit and tag)");
-    const agentOnlyReceipt = receipt(agentAssets, agentRelease.agentReceipt, "infrastructure-agent",
-      agentRelease.sourceCommit);
-    if (agentOnlyReceipt.publication.image !== agentRelease.agentImage)
-      refuse("the agent release's receipt image is not agentRelease.agentImage");
-    // Recorded in summary.json so a registry readback can be checked against committed output alone.
-    if (typeof agentOnlyReceipt.imageConfigDigest !== "string" ||
-        !/^sha256:[0-9a-f]{64}$/.test(agentOnlyReceipt.imageConfigDigest))
-      refuse("the agent release's receipt has no sha256 imageConfigDigest");
-    agentImage = agentOnlyReceipt.publication.image;
-    agentImageConfigDigest = agentOnlyReceipt.imageConfigDigest;
+    // The agent receipt: a worker-image publish receipt, or (releases since v0.17) the release's
+    // deployment-images record. Its imageConfigDigest is recorded in summary.json so a registry readback
+    // can be checked against committed output alone.
+    const releasedAgent = agentReceiptImage(agentAssets, receipt, {
+      name: agentRelease.agentReceipt,
+      tag: agentRelease.tag,
+      sourceCommit: agentRelease.sourceCommit,
+      agentImage: agentRelease.agentImage,
+      repository: String(release.agentImage).split("@")[0]!,
+    });
+    agentImage = releasedAgent.image;
+    agentImageConfigDigest = releasedAgent.imageConfigDigest;
   }
 
   // G3 in the published runtime (template binding leaf). Only a rebuilt image can change these.

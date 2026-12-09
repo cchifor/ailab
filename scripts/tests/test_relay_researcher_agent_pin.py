@@ -2,7 +2,9 @@
 """Text-preserving agent pin updates and offline refusal checks; optional real-release reproduction.
 
 Set RELAY_RESEARCHER_RELAY, RELAY_RESEARCHER_ASSETS and RELAY_RESEARCHER_AGENT_ASSETS
-to run the complete tool on a copy with the currently pinned release (Node 22.21+ and helm on PATH).
+to run the complete tool on a copy with the currently pinned release (Node 22.21+ and helm on PATH);
+the first two alone run it with the committed real v0.19.0 deployment-images record
+(scripts/tests/fixtures/relay-researcher-agent-v0.19.0) as the agent release.
 """
 from __future__ import annotations
 
@@ -30,6 +32,22 @@ spec.loader.exec_module(pin)
 RELAY = os.environ.get("RELAY_RESEARCHER_RELAY")
 ASSETS = os.environ.get("RELAY_RESEARCHER_ASSETS")
 AGENT_ASSETS = os.environ.get("RELAY_RESEARCHER_AGENT_ASSETS")
+# The real Relay v0.19.0 release assets (Gitea release 2331), byte for byte: its deployment-images record
+# (releases since v0.17 publish no worker-image receipt), manifest.json and SHA256SUMS.
+V0190_ASSETS = ROOT / "scripts/tests/fixtures/relay-researcher-agent-v0.19.0"
+V0190_RECORD = "deployment-images-179337.json"
+V0190_RECORD_SHA256 = "58afec64da77a50e4779f3fbb6cb8bb0324c234eac8799a10ce7fc6848822cc1"
+V0190 = {"tag": "v0.19.0", "giteaReleaseId": 2331, "sourceCommit": "95c5a49482a90503c9283a6b826c035bd3c1640e",
+         "agentReceipt": V0190_RECORD,
+         "agentImage": "registry.chifor.me/relay/infrastructure-agent@sha256:"
+                       "51189e4dd756c402e4ac7992dc6ba479f7f4b6acb614ab07bced2174c17afde7"}
+V0190_CONFIG = "sha256:b489aac4474091330bae1688adae164ae83e0de75ea5f0e0cde4479a182d583c"
+
+
+def v0190_agent() -> dict:
+    """The agentRelease the v0.19.0 fixture pins: V0190 with the sha256 of each of its three assets."""
+    return {**V0190, "assets": {name: hashlib.sha256((V0190_ASSETS / name).read_bytes()).hexdigest()
+                                for name in ("SHA256SUMS", "manifest.json", V0190_RECORD)}}
 
 
 class AgentPin(unittest.TestCase):
@@ -372,6 +390,199 @@ class AgentPin(unittest.TestCase):
                 pin.leadership_overlay(Path(tmp))
 
 
+class DeploymentImagesRecord(unittest.TestCase):
+    """The agent receipt as a release's deployment-images-<run>.json (Relay releases since v0.17 publish no
+    worker-image receipt): accepted with every check the record form owes, refused otherwise; and a document
+    of both forms or of neither is refused, never guessed."""
+
+    def setUp(self):
+        self.inputs = json.loads((ROOT / pin.INPUTS).read_bytes().decode("utf-8"))
+        major, minor, patch = map(int, self.inputs["agentRelease"]["tag"][1:].split("."))
+        self.tag, self.source = f"v{major}.{minor}.{patch + 1}", "7" * 40
+        self.repository = self.inputs["release"]["agentImage"].split("@")[0]
+        self.image = f"{self.repository}@sha256:{'7' * 64}"
+        self.name = "deployment-images-999007.json"
+        self.record = {
+            "sourceCommit": self.source, "version": self.tag, "runId": "999007",
+            "image": f"registry.chifor.me/relay/control-plane@sha256:{'5' * 64}",
+            "infrastructureAgent": {"image": self.image, "imageConfigDigest": "sha256:" + "4" * 64,
+                                    "tag": f"{self.repository}:source-{self.source}-{'0' * 32}"},
+            "signedImages": [
+                {"repo": "relay/worker-runtime", "digest": f"sha256:{'6' * 64}",
+                 "image": f"registry.chifor.me/relay/worker-runtime@sha256:{'6' * 64}"},
+                {"repo": "relay/infrastructure-agent", "digest": f"sha256:{'7' * 64}", "image": self.image}]}
+        self.receipt = {"kind": "relay-worker-image", "version": 1, "component": "infrastructure-agent",
+                        "platform": "linux/amd64", "sourceCommit": self.source,
+                        "imageConfigDigest": "sha256:" + "4" * 64, "runtime": None,
+                        "publication": {"image": self.image, "manifestSha256": "7" * 64}}
+        self.manifest = {"version": self.tag, "sourceCommit": self.source}
+        self.tmp = tempfile.TemporaryDirectory(prefix=".agent-pin-record-test-", dir=ROOT)
+        self.addCleanup(self.tmp.cleanup)
+        self.assets = Path(self.tmp.name)
+
+    def write_assets(self, *, record=None, manifest=None, name=None, sums=None):
+        """The three agent assets: `record` (default self.record) as `name`, manifest.json, SHA256SUMS."""
+        name = name or self.name
+        for asset, value in ((name, self.record if record is None else record),
+                             ("manifest.json", self.manifest if manifest is None else manifest)):
+            (self.assets / asset).write_text(json.dumps(value) + "\n", encoding="utf-8")
+        if sums is None:
+            sums = "".join(f"{hashlib.sha256((self.assets / asset).read_bytes()).hexdigest()}  {asset}\n"
+                           for asset in ("manifest.json", name))
+        (self.assets / "SHA256SUMS").write_text(sums, encoding="utf-8")
+        return name
+
+    def read_release(self, directory=None, tag=None, release_id=999007):
+        return pin.read_agent_release(directory or self.assets, tag or self.tag, release_id, self.inputs["release"])
+
+    def refused(self, reason: str, **assets):
+        for stale in self.assets.iterdir():
+            stale.unlink()
+        self.write_assets(**assets)
+        with self.assertRaisesRegex(pin.Refusal, reason):
+            self.read_release()
+
+    def mutated(self, mutate) -> dict:
+        record = copy.deepcopy(self.record)
+        mutate(record)
+        return record
+
+    def test_real_v0_19_0_record_is_accepted(self):
+        self.assertEqual(hashlib.sha256((V0190_ASSETS / V0190_RECORD).read_bytes()).hexdigest(), V0190_RECORD_SHA256)
+        self.assertEqual(sorted(p.name for p in V0190_ASSETS.iterdir()), ["SHA256SUMS", V0190_RECORD, "manifest.json"])
+        agent, config, checked = self.read_release(V0190_ASSETS, V0190["tag"], V0190["giteaReleaseId"])
+        self.assertEqual(agent, v0190_agent())
+        self.assertEqual(agent["assets"][V0190_RECORD], V0190_RECORD_SHA256)
+        self.assertEqual(config, V0190_CONFIG)
+        self.assertEqual(checked, [])  # its SHA256SUMS lists only the connectors, installer and skill
+        # It pins as agentRelease: the inputs rewrite renames the receipt asset and keeps every other byte.
+        text = (ROOT / pin.INPUTS).read_bytes().decode("utf-8")
+        self.assertEqual(json.loads(pin.rewrite_inputs(text, agent))["agentRelease"], agent)
+        # The provenance prose names the record and the field the image comes from.
+        report = pin.provenance_report((ROOT / pin.PROVENANCE).read_text(encoding="utf-8"), agent, config,
+                                       self.inputs["release"])
+        self.assertIn(f"the `agentRelease` release record `{V0190_RECORD}` (`infrastructureAgent.image`)", report)
+        self.assertIn(f"- `{V0190_RECORD}`: `{V0190_RECORD_SHA256}`", report)
+
+    def test_synthetic_record_is_accepted(self):
+        self.write_assets()
+        agent, config, checked = self.read_release()
+        self.assertEqual(agent, {"tag": self.tag, "giteaReleaseId": 999007, "sourceCommit": self.source,
+                                 "assets": {name: hashlib.sha256((self.assets / name).read_bytes()).hexdigest()
+                                            for name in ("SHA256SUMS", "manifest.json", self.name)},
+                                 "agentReceipt": self.name, "agentImage": self.image})
+        self.assertEqual(config, self.record["infrastructureAgent"]["imageConfigDigest"])
+        self.assertEqual(checked, [self.name, "manifest.json"])
+
+    def test_worker_image_receipt_is_still_accepted(self):
+        name = self.write_assets(record=self.receipt, name="worker-image-infrastructure-agent-999007.json")
+        agent, config, _ = self.read_release()
+        self.assertEqual((agent["agentReceipt"], agent["agentImage"], config), (name, self.image, self.receipt["imageConfigDigest"]))
+        report = pin.provenance_report((ROOT / pin.PROVENANCE).read_text(encoding="utf-8"), agent, config,
+                                       self.inputs["release"])
+        self.assertIn(f"the `agentRelease` receipt `{name}` (`publication.image`)", report)
+
+    def test_record_version_not_the_tag_is_refused(self):
+        for version in ("v0.10.4", self.tag[1:], None):
+            with self.subTest(version=version):
+                self.refused("version .* is not the agent tag", record=self.mutated(lambda r: r.update(version=version)))
+
+    def test_record_source_commit_not_the_agent_release_is_refused(self):
+        # agentRelease.sourceCommit is manifest.json's: a record of another commit is refused.
+        self.refused("sourceCommit is not manifest.json's", record=self.mutated(lambda r: r.update(sourceCommit="8" * 40)))
+
+    def test_manifest_source_commit_not_the_records_is_refused(self):
+        self.refused("sourceCommit is not manifest.json's", manifest={**self.manifest, "sourceCommit": "8" * 40})
+
+    def test_record_image_in_another_repository_is_refused(self):
+        other = self.image.replace("infrastructure-agent", "worker-runtime")
+
+        def mutate(r):
+            r["infrastructureAgent"]["image"] = other
+            r["signedImages"][1].update(image=other)
+        self.refused("infrastructureAgent.image must be a digest-only registry.chifor.me/relay/infrastructure-agent",
+                     record=self.mutated(mutate))
+
+    def test_record_tag_image_is_refused(self):
+        for image in (f"{self.repository}:v0.19.0", self.image.replace("@", ":v0.19.0@")):
+            def mutate(r, image=image):
+                r["infrastructureAgent"]["image"] = image
+                r["signedImages"][1].update(image=image)
+            with self.subTest(image=image):
+                self.refused("must be a digest-only", record=self.mutated(mutate))
+
+    def test_record_image_not_in_signed_images_is_refused(self):
+        cases = {
+            "entry removed": lambda r: r["signedImages"].pop(1),
+            "another digest": lambda r: r["signedImages"][1].update(digest=f"sha256:{'8' * 64}",
+                                                                   image=f"{self.repository}@sha256:{'8' * 64}"),
+            "digest field disagrees": lambda r: r["signedImages"][1].update(digest=f"sha256:{'8' * 64}"),
+            "another repo": lambda r: r["signedImages"][1].update(repo="relay/worker-runtime"),
+            "no signedImages": lambda r: r.pop("signedImages"),
+            "signedImages not a list": lambda r: r.update(signedImages={"relay/infrastructure-agent": self.image}),
+        }
+        for case, mutate in cases.items():
+            with self.subTest(case):
+                record = self.mutated(mutate)
+                if case == "no signedImages":
+                    # Still a record by its other fields; the missing list is what is refused.
+                    self.assertIn("infrastructureAgent", record)
+                self.refused("signedImages does not list infrastructureAgent.image", record=record)
+
+    def test_record_differing_from_sha256sums_is_refused(self):
+        # This tool derives agentRelease.assets from the files (the generator then refuses any other bytes);
+        # what it refuses itself is a record that SHA256SUMS lists with other bytes.
+        self.refused(f"{self.name} differs from SHA256SUMS", sums=f"{'1' * 64}  {self.name}\n")
+
+    def test_record_run_id_or_name_mismatch_is_refused(self):
+        for run_id in ("999008", 999007, None):
+            with self.subTest(run_id=run_id):
+                self.refused("runId .* is not the run '999007' its name carries",
+                             record=self.mutated(lambda r: r.update(runId=run_id)))
+        with self.subTest("another run in the name"):
+            self.refused("runId '999007' is not the run '1' its name carries", name="deployment-images-1.json")
+        with self.subTest("not a run number"):
+            self.refused("exactly one agent receipt", name="deployment-images-latest.json")
+
+    def test_record_without_a_config_digest_is_refused(self):
+        for digest in (None, "4" * 64):
+            with self.subTest(digest=digest):
+                self.refused("infrastructureAgent has no sha256 imageConfigDigest", record=self.mutated(
+                    lambda r: r["infrastructureAgent"].update(imageConfigDigest=digest)))
+
+    def test_document_of_both_forms_is_refused(self):
+        both = {**self.receipt, **self.record}
+        for name in (self.name, "worker-image-infrastructure-agent-999007.json"):
+            with self.subTest(name=name):
+                self.refused("refusing to guess its form", record=both, name=name)
+        # One field of the other form is enough.
+        for field in pin.RECEIPT_FIELDS:
+            with self.subTest(field=field):
+                self.refused("refusing to guess its form", record={**self.record, field: self.receipt[field]})
+
+    def test_document_of_neither_form_is_refused(self):
+        neither = {k: v for k, v in self.record.items() if k not in pin.RECORD_FIELDS}
+        for name in (self.name, "worker-image-infrastructure-agent-999007.json"):
+            with self.subTest(name=name):
+                self.refused("is neither a worker-image publish receipt", record=neither, name=name)
+
+    def test_name_of_the_other_form_is_refused(self):
+        self.refused("is a deployment-images record, not named",
+                     name="worker-image-infrastructure-agent-999007.json")
+        self.refused("is a worker-image receipt, not named", record=self.receipt)
+
+    def test_two_agent_receipts_are_refused(self):
+        self.write_assets()
+        (self.assets / "worker-image-infrastructure-agent-999007.json").write_text(json.dumps(self.receipt),
+                                                                                    encoding="utf-8")
+        with self.assertRaisesRegex(pin.Refusal, "exactly one agent receipt"):
+            self.read_release()
+        (self.assets / "worker-image-infrastructure-agent-999007.json").unlink()
+        (self.assets / "deployment-images-999008.json").write_text(json.dumps(self.record), encoding="utf-8")
+        with self.assertRaisesRegex(pin.Refusal, "exactly one agent receipt"):
+            self.read_release()
+
+
 class AtomicInstall(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory(prefix=".agent-pin-install-", dir=ROOT)
@@ -608,6 +819,37 @@ class CurrentRelease(unittest.TestCase):
                 with self.assertRaisesRegex(pin.Refusal, "injected invariant mismatch"):
                     pin.pin(Path(RELAY), Path(ASSETS), Path(AGENT_ASSETS), agent["tag"], agent["giteaReleaseId"] + 1)
             self.assertEqual(pin.snapshot(tree, pin.STAGED), original)
+            self.assertFalse(list(tree.glob(".relay-agent-pin-*")))
+
+
+@unittest.skipUnless(RELAY and ASSETS, "needs RELAY_RESEARCHER_RELAY and RELAY_RESEARCHER_ASSETS")
+class RealDeploymentImagesRecord(unittest.TestCase):
+    def test_real_v0_19_0_record_changes_exactly_the_four_mechanical_files(self):
+        # The whole tool (generator, preparation, bundle check and import) on a copy, with the real v0.19.0
+        # release's deployment-images record as the agent receipt.
+        with tempfile.TemporaryDirectory(prefix=".agent-pin-record-", dir=ROOT) as tmp:
+            tree, original = Path(tmp) / "tree", pin.snapshot(ROOT, pin.STAGED)
+            for name, body in original.items():
+                target = tree / name
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.write_bytes(body)
+            old = json.loads(original[pin.INPUTS])["agentRelease"]
+            with mock.patch.object(pin, "ROOT", tree), contextlib.redirect_stdout(io.StringIO()) as stdout, \
+                    contextlib.redirect_stderr(io.StringIO()) as stderr:
+                pin.pin(Path(RELAY), Path(ASSETS), V0190_ASSETS, V0190["tag"], V0190["giteaReleaseId"])
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertIn(f"imageConfigDigest: {V0190_CONFIG}", stdout.getvalue())
+            after = pin.snapshot(tree, pin.STAGED)
+            self.assertEqual({name for name in after if after[name] != original[name]},
+                             {pin.INPUTS, f"{pin.I4}/definition.json", f"{pin.I4}/summary.json", pin.PINS})
+            image = V0190["agentImage"].encode()
+            self.assertEqual(after[pin.PINS], original[pin.PINS].replace(old["agentImage"].encode(), image))
+            self.assertEqual(after[f"{pin.I4}/definition.json"],
+                             original[f"{pin.I4}/definition.json"].replace(old["agentImage"].encode(), image))
+            self.assertEqual(json.loads(after[pin.INPUTS])["agentRelease"], v0190_agent())
+            summary = json.loads(after[f"{pin.I4}/summary.json"])
+            self.assertEqual(summary["agentRelease"], {**{k: v for k, v in v0190_agent().items() if k != "agentImage"},
+                                                       "imageConfigDigest": V0190_CONFIG})
             self.assertFalse(list(tree.glob(".relay-agent-pin-*")))
 
 
