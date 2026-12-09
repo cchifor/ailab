@@ -27,7 +27,8 @@ local-agent qwen-27b [-r] -C "$PWD" "<the brief>" > "$out.answer" 2> "$out.err";
 - `-C <dir>`: the agent's working directory. Without `-r` it writes only there and in temp. The router key is
   readable by the agent, as before. No secrets in the brief.
 - `-r`: read-only, for review or analysis; the agent cannot write. Inside a Codex session it exits 14 while the harness
-  is `codex` (a nested Codex sandbox cannot enforce it): run without `-r` there.
+  is `codex` (a nested Codex sandbox cannot enforce it). Never drop `-r` to get past that: do the read-only task
+  yourself and say that the local model did not do it.
 - At most 2 agents at once. This is enforced: a third waits up to 2 minutes for a slot (it says so on stderr), then
   exits 15 (busy).
 - Deadlines: 60 minutes in total, 15 minutes without progress (no file written and no agent output).

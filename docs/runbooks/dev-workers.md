@@ -454,7 +454,7 @@ profile, its pointer and its place on the worker keys are gone, and `local-agent
 
 **`local-agent qwen-27b [-r] [-C <dir>] "<brief>"`** (`/usr/local/bin/local-agent`) is how either CLI starts an agent on a
 local model. `qwen-27b` is the only model it accepts (`flash-next` gets a retirement notice, anything else exit 2).
-Since 2026-12-09 (PR #2233, phase 3 of `plans/2026-12-08-dev-worker-qwen-pi-recipe-plan.md`) it is a
+Since 2026-12-09 (PR #2233, phase 2 of `plans/2026-12-08-dev-worker-qwen-pi-recipe-plan.md`) it is a
 shim over the recipe `run-qwen-agent.sh` (repo: `scripts/qwen-subagent/`, installed at `/opt/qwen-pi/recipe/`). The
 old shim, which ran `codex exec` on the model's profile, is kept as `files/local-agent-codex` for reference only.
 The shim reads `/etc/qwen-agent.env`, written by the role, and has no override for it, so a caller cannot loosen the
@@ -462,10 +462,10 @@ settings. The recipe takes a slot, probes the router (do not probe first), runs 
 prints the agent's final answer.
 - **`-r`:** read-only (Pi gets only `read,grep,find,ls`; codex gets `-s read-only`). One case cannot be enforced:
   the `codex` harness inside a sandboxed Codex session, where a nested Codex sandbox cannot start and the parent's
-  sandbox is not read-only. That case exits 14 ("read-only cannot be enforced by a nested Codex sandbox"). It is the
-  one exit 14 with a documented way on: the managed `~/.codex/AGENTS.md` block tells Codex to run without `-r`
-  there. The run is then bounded by the parent Codex sandbox (writes to the workspace and temp), not read-only, so
-  check `git status` afterwards. With the `pi` harness, `-r` works inside Codex too.
+  sandbox is not read-only. That case exits 14 ("read-only cannot be enforced by a nested Codex sandbox") and fails
+  closed: the managed `~/.codex/AGENTS.md` block and the Claude skill tell the caller never to drop `-r` to get past
+  it, but to do the read-only task itself and say that the local model did not do it. With the `pi` harness (the
+  default), `-r` works inside Codex too.
 - **Harness:** `dev_worker_qwen_agent_harness` is `pi` (the fleet default since 2026-12-09, PR #2244, after the
   phase-5 gate; results in the plan's "Record" section) or `codex` (the recipe's own codex mode, the rollback).
 - **Pi runtime:** Pi 1.8.0 (`@earendil-works/pi-coding-agent`) on its own Node 22 (22.23.5), in
@@ -498,7 +498,8 @@ prints the agent's final answer.
 | 130 | interrupted |
 
 The rule for callers: on 10, 11, 12, 13 or 15, do the task yourself and say that the local model did not do it. On
-14, stop and report; do not work around it. The one exception is the `-r` case above.
+14, stop and report; do not work around it. In the `-r` case above, never drop `-r`: do the read-only task yourself
+and say that the local model did not do it.
 
 **Output.** stdout is the agent's final answer. stderr carries one `outcome=... exit=... confine=...` line from the
 recipe and one `local-agent: model ..., harness ..., exit N, outcome ...` line from the shim. Run evidence is in
@@ -520,7 +521,7 @@ directories older than 3 days at the start of the next run, and `/tmp` is cleare
   `ansible/roles/dev_worker/defaults/main.yml`: `harness`, `slots` (2), `confine` (`required`), `slot_wait_s` (120),
   `total_deadline_s` (3600), `noprogress_s` (900), `recipe_dir`. The role writes them to `/etc/qwen-agent.env`.
 - Flip one worker: set `dev_worker_qwen_agent_harness` in its host_vars and converge with `-t qwen-agent`.
-  `-e dev_worker_qwen_agent_harness=pi` works for a one-off, but the 06:35 daily converge reverts it, so a durable
+  `-e dev_worker_qwen_agent_harness=codex` works for a one-off, but the 06:35 daily converge reverts it, so a durable
   change goes in host_vars.
 - Roll back to the old behaviour: harness `codex`, with the deadlines kept. `/opt/qwen-pi` is never deleted by a
   rollback, and turning the local models off removes only the shim, `/etc/qwen-agent.env` and

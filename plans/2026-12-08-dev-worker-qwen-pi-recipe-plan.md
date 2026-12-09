@@ -356,6 +356,10 @@ Eleven of the twelve checks passed:
   2026-12-09 (#2244).
 - Rollback: `dev_worker_qwen_agent_harness: codex` and a `-t qwen-agent`
   converge.
+- In the review of #2240 the `-r` exit-14 case (codex harness inside a Codex
+  session) was made fail-closed: the recipe message, the Claude skill, the
+  Codex `AGENTS.md` block and the runbook now say never to drop `-r`; the
+  caller does the read-only task itself.
 
 ### Follow-ups
 
