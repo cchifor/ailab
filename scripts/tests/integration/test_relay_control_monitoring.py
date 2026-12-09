@@ -219,6 +219,15 @@ class Monitoring(unittest.TestCase):
         for component in ['relay-worker-monitoring', 'relay-candidate-monitoring']:
             self.assertNotIn(component, (ROOT / 'kubernetes/apps/infrastructure/monitoring/kustomization.yaml').read_text())
 
+    def test_installation_silence_alerts_on_last_request_age(self):
+        # 2026-12-09: RelayInfrastructureInstallationSilent alerts on the installation last-request age (Relay v0.19.0).
+        rule = next(r for r in named(self.docs, 'PrometheusRule', 'relay-control-plane')['spec']['groups'][0]['rules']
+                    if r['alert'] == 'RelayInfrastructureInstallationSilent')
+        # The age is per hub process: the freshest instance decides, and only the hub's own series count.
+        self.assertEqual(rule['expr'], 'min by (installation_id) (relay_control_installation_last_request_age_seconds'
+                         '{job="relay-control-plane"}) > 300')
+        self.assertEqual(rule['for'], '5m')
+
     def test_collector_has_separate_authority_and_fixed_placement(self):
         monitor = named(self.docs, 'ServiceMonitor', 'relay-control-plane')
         self.assertEqual(monitor['metadata']['namespace'], 'monitoring')

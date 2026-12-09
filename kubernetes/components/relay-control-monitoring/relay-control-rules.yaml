@@ -167,3 +167,16 @@ spec:
       annotations:
         summary: Relay holder filesystem has less than ten percent capacity available
         description: Inspect block and inode capacity on the approved volume and use sealed maintenance before changing storage. The hard limit remains enforced; do not discard journals or replay uncertain work to free space.
+    - alert: RelayInfrastructureInstallationSilent
+      expr: min by (installation_id) (relay_control_installation_last_request_age_seconds{job="relay-control-plane"}) > 300
+      for: 5m
+      labels:
+        severity: warning
+        service: relay
+      annotations:
+        summary: A Relay infrastructure installation has not reached the hub for over 10 minutes
+        description: The hub has not received an authenticated request from installation {{ $labels.installation_id }}
+          (its infrastructure agent) for longer than 5 minutes, sustained for 5 more. The age lives in each hub process's
+          memory, so the rule takes the freshest age across hub instances; after a hub restart it counts from the
+          restart, so a dead agent alarms again. Check the agent pod and its
+          hub_unreachable logs before assuming its slots are free.
