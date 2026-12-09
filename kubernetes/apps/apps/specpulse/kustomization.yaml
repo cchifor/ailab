@@ -102,17 +102,40 @@ images:
   # file. Neither #98 nor #97 adds a dependency, chart or manifest change (deploy/ is unchanged from 2db58526). #98's
   # own build (sha256:df19f10a52a8bf57629e2621cd70a548f2b59ac4eacc1485c6dc1243db630af2, publish run 178492, main
   # 687c4a1e) was never pinned.
-  # Previous pin: re-pin sha256:5c50ef9f9f7e149f35f6f4709670074c89ae1bc5a69e2356abe387eb8cc805d8 (publish run 178172,
-  # main 2db58526, #96; tag sha-2db58526d2eb40293269a845c3f65e76e2786b73). Verified in code at 2db58526 that it starts
-  # against schema 0017: db.migrate() (db.py:56-76) applies only its OWN unapplied files and never compares the
-  # recorded set, and it never reads the three 0017 tables. It deletes from runs (which run_test_inventory references,
-  # foreign keys on) only in `specpulse history clear` (history.py:181), which refuses first on the 0017 tables ("table
-  # ... is not classified for the history clear", history.py:122-125 and :175-177) and changes nothing. With no stored
+  # #99 (validation step C, ADR 0021) reads the product CI's own per-test JUnit reports and decides each inventory
+  # test's current result, inside the `tests` stage (pipeline/run_spec.py:1009, _ci_reports :1032-1058). Its migration
+  # 0018_ci_reports is additive: twelve new tables (ci_ingest, ci_ingest_gaps, ci_workflows, ci_runs, ci_artifacts,
+  # ci_report_entries, ci_case_names, ci_test_keys, ci_cases, ci_newest, run_test_evidence, run_test_evidence_counts)
+  # and eight indexes, one of them on the 0017 table run_test_inventory; no ALTER or DROP, so b45781d's migrations end
+  # at 0018. It still runs nothing in this container and reads GitHub Actions on the same hosts (the egress stands):
+  # the branch's push runs of the last 14 days at most (validation/reports.py:33), their artifact listings, and at
+  # most 200 artifact downloads per run (reports.py:35), each zip capped at 64 MiB (validation/junit.py:28) and parsed
+  # in chunks by expat with no DTD or entity (junit.py:145-146), well inside the 2Gi limit. The reports it reads are
+  # kept (the CI keeps them a few days only), so the database grows with them. A failure of this part is recorded by
+  # its exception type in the stage detail's `reports` as a warning (run_spec.py:1056); it never fails the run. No
+  # dependency, chart or manifest change (deploy/ is unchanged from 2db58526).
+  # Previous pin: re-pin sha256:241d0161cf14747f3a9009047cd55df38e9dd3c8ff3099a5164802472fcee303 (publish run 179107,
+  # main 81317341, #98 + #97, schema 0017; tag sha-81317341f38a71b85778957a15cc6028fa33422c). Verified in code at
+  # 81317341 that it starts against schema 0018: db.migrate() (db.py:56-76, unchanged since 2db58526) applies only its
+  # OWN unapplied files and never compares the recorded set, and it never reads the 0018 tables (the extra index on
+  # run_test_inventory is only an index). It deletes from runs (which run_test_evidence and run_test_evidence_counts
+  # reference, foreign keys on) only in `specpulse history clear` (history.py:184), which refuses first on the
+  # unclassified 0018 tables (history.py:125-128 and :178-180) and changes nothing. It never reads the `reports` key
+  # #99 adds to the tests stage's detail: it reads that stage's status only (web/validation.py:409), and the
+  # run_test_results rows are written as before (validation/ingest.py and web/ are unchanged). So the rollback is a
+  # plain re-pin. Before it: re-pin sha256:5c50ef9f9f7e149f35f6f4709670074c89ae1bc5a69e2356abe387eb8cc805d8 (publish
+  # run 178172, main 2db58526, #96; tag sha-2db58526d2eb40293269a845c3f65e76e2786b73). Verified in code at 2db58526
+  # that it starts against schema 0017 and 0018: db.migrate() (db.py:56-76) applies only its OWN unapplied files and
+  # never compares the recorded set, and it never reads the 0017 or 0018 tables. It deletes from runs (which
+  # run_test_inventory and the two 0018 run tables reference, foreign keys on) only in `specpulse history clear`
+  # (history.py:181), which refuses first on those unclassified tables ("table ... is not classified for the history
+  # clear", history.py:122-125 and :175-177) and changes nothing. With no stored
   # workflow its `tests` stage stays off, and its Validation page returns before reading any results that #98 stored
   # (web/validation.py:404-409; every state #98 stores, current, none, pending, incomplete, invalid and unavailable, is
   # one 2db58526 also writes and the CHECK at migrations/0015_validation.sql:56 admits), so the rollback is a plain
-  # re-pin. Runs it makes have no run_test_inventory row, which nothing at 81317341 reads yet (inventory.py
-  # load_inventory has no caller). Before it: re-pin
+  # re-pin. Runs it makes have no run_test_inventory row; back on b45781d, such a run only records no test evidence
+  # ("inventory": "none", validation/evidence.py:501-504), and the next run that indexes builds its inventory. Before
+  # it: re-pin
   # sha256:719253b89165134ab1b34d2fea780a32228a22d9c0d9b172896a5b21b73d5cbf (publish run 178093,
   # main a74d29aa, #95; tag sha-a74d29aa65e93c43157861468d1eade1361ef584). It has the same schema (0016), and its
   # TEST_REVIEW_MODES (auto, on_demand, off) accept every value #96 can store, so a rollback to it is a plain re-pin.
@@ -173,7 +196,7 @@ images:
   # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:241d0161cf14747f3a9009047cd55df38e9dd3c8ff3099a5164802472fcee303 # publish run 179107, main 81317341 (#98 no Validation settings, the tests stage in every run; #97 the test inventory, migration 0017; on top of #96; tag sha-81317341f38a71b85778957a15cc6028fa33422c)
+    digest: sha256:c3d741f02b2f89ec5ba0f930fec0131d45331eca51d9935eda3a1d9cf52a1396 # publish run 179364, main b45781d9 (#99 the CI's per-test reports, migration 0018; on top of #98 + #97 (81317341) and #96; tag sha-b45781d99c0686df44cc72a51238f28be043c9f0)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
