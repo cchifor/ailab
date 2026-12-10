@@ -113,6 +113,13 @@ data:
     # a tenant role: a per-schema default ACL is a dependency of that schema, and a default ACL FOR a
     # role blocks DROP ROLE — either would break the integration provisioner's per-tenant teardown.
     DEFAULT_PRIV_GRANTORS = os.environ.get("PG_DEFAULT_PRIV_GRANTORS", "app postgres").split()
+    # A database's DEDICATED owner, `database=role` pairs: program-cutover D4 decision A (platform #3563)
+    # moves every object of airlock and workflow from `postgres` to airlock_owner / workflow_owner
+    # (created by infrastructure/strive-pg-harness), and their migrations then run as it. Granted like the
+    # grantors above (database-wide) but ONLY in that database, and skipped, with a log line, while the
+    # role does not exist yet. A database outside PLATFORM_DATABASES is ignored.
+    OWNER_GRANTORS_ENV = "PG_OWNER_DEFAULT_PRIV_GRANTORS"
+    OWNER_GRANTORS_RAW = os.environ.get(OWNER_GRANTORS_ENV, "").split()
     SYSTEM_SCHEMAS = ("pg_catalog", "information_schema", "pg_toast")
     FIELDS = ("platform_pg_user", "platform_pg_password", "platform_pg_valid_until")
     # The ONLY role membership these logins may hold. Anything else is drift and is revoked: a
@@ -237,16 +244,36 @@ data:
             cur.execute(sql.SQL("ALTER ROLE {} SET {} = %s").format(ident, sql.Identifier(guc)), (val,))
 
 
-    def grant_database(dbname, roles):
+    def owner_grantors():
+        """PG_OWNER_DEFAULT_PRIV_GRANTORS as {database: role}; a malformed entry refuses the run."""
+        pairs = {}
+        for entry in OWNER_GRANTORS_RAW:
+            dbname, sep, role = entry.partition("=")
+            if not sep or not dbname or not role or "=" in role or dbname in pairs:
+                sys.exit("%s entry %r is not a unique database=role pair; refusing to run" % (OWNER_GRANTORS_ENV, entry))
+            pairs[dbname] = role
+        return pairs
+
+
+    def grant_database(dbname, roles, owner=None):
         """Read grants for `roles` in one database: CONNECT, USAGE on every user schema present now,
         SELECT on every table/view/sequence in them, and database-wide default privileges for the
-        grantor roles."""
+        grantor roles, plus the database's dedicated `owner` once that role exists."""
         conn = pg_connect(dbname)
         try:
             with conn:
                 with conn.cursor() as cur:
                     quiet(cur)
                     schemas = user_schemas(cur)
+                    grantors = list(DEFAULT_PRIV_GRANTORS)
+                    if owner:
+                        cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (owner,))
+                        if cur.fetchone() is None:
+                            log("%s: default-privilege grantor %s absent; skipped (the strive-pg-harness "
+                                "bootstrap creates it)" % (dbname, owner))
+                        else:
+                            grantors.append(owner)
+                            log("%s: default SELECT on what %s creates" % (dbname, owner))
                     for role in roles:
                         ident = sql.Identifier(role)
                         cur.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
@@ -256,7 +283,7 @@ data:
                             cur.execute(sql.SQL("GRANT USAGE ON SCHEMA {} TO {}").format(s, ident))
                             cur.execute(sql.SQL("GRANT SELECT ON ALL TABLES IN SCHEMA {} TO {}").format(s, ident))
                             cur.execute(sql.SQL("GRANT SELECT ON ALL SEQUENCES IN SCHEMA {} TO {}").format(s, ident))
-                        for grantor in DEFAULT_PRIV_GRANTORS:
+                        for grantor in grantors:
                             g = sql.Identifier(grantor)
                             cur.execute(sql.SQL(
                                 "ALTER DEFAULT PRIVILEGES FOR ROLE {} GRANT SELECT ON TABLES TO {}").format(g, ident))
@@ -495,6 +522,7 @@ data:
             sys.exit("keycloak is the identity store and is never in PLATFORM_DATABASES")
         if not DATABASES:
             sys.exit("PLATFORM_DATABASES is empty; refusing to run")
+        owners = owner_grantors()
 
         bao = Bao()  # first: a run that cannot publish must not rotate anything
         now = time.time()
@@ -603,7 +631,7 @@ data:
             for dbname in DATABASES:
                 if dbname not in every_db:
                     sys.exit("PLATFORM_DATABASES names %s, which does not exist on this cluster" % dbname)
-                grant_database(dbname, live_roles)
+                grant_database(dbname, live_roles, owners.get(dbname))
             if retired_roles:
                 conn = pg_connect(admin_db)
                 try:
@@ -729,6 +757,8 @@ spec:
                 - { name: RETIRED_SLOTS, value: "5 6" } # slot 6 retired 2026-09-21 (PR-C1; its role never existed), slot 5 on 2026-09-23 (PR-C2: VM 4205 re-slotted as dev-worker-4)
                 # Every platform database EXCEPT keycloak (the identity store — the script refuses it).
                 - { name: PLATFORM_DATABASES, value: "airlock profile knowledge mcp workflow hatchet integration notification digest platform_managed tms sentinel" }
+                # Each database's dedicated owner (program-cutover D4 decision A): what it creates reads at once.
+                - { name: PG_OWNER_DEFAULT_PRIV_GRANTORS, value: "airlock=airlock_owner workflow=workflow_owner" }
                 - { name: PG_PASSWORD_VALID_SECONDS, value: "1209600" } # 14 d
                 - { name: PG_ROTATE_BEFORE_SECONDS, value: "604800" } # rotate with < 7 d left
                 - { name: PG_CONNECTION_LIMIT, value: "10" }
@@ -818,6 +848,7 @@ spec:
             - { name: LIVE_SLOTS, value: "1 2 3 4" }
             - { name: RETIRED_SLOTS, value: "5 6" }
             - { name: PLATFORM_DATABASES, value: "airlock profile knowledge mcp workflow hatchet integration notification digest platform_managed tms sentinel" }
+            - { name: PG_OWNER_DEFAULT_PRIV_GRANTORS, value: "airlock=airlock_owner workflow=workflow_owner" }
             - { name: PG_PASSWORD_VALID_SECONDS, value: "1209600" }
             - { name: PG_ROTATE_BEFORE_SECONDS, value: "604800" }
             - { name: PG_CONNECTION_LIMIT, value: "10" }
