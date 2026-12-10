@@ -1,24 +1,31 @@
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
-# M1-prod Pi-only hub input, validated with Relay v0.19.0's schema and loader.
+# M1-prod Pi-only hub input, validated with Relay v0.20.0's schema and loader.
 # scripts/cluster-e2e-config.ts has no Pi generator path at this version.
-# Filled from the published v0.19.0 assets (bytes verified against the receipt's hashes) and
-# validated with ClusterRelease.parse and fileClusterRelease.current at the tag and at v0.18.9 (rollback).
-# Receipt: deployment-images-179337.json; source 95c5a49482a90503c9283a6b826c035bd3c1640e.
-# worker-runtime-pi-terminal-manifest-179337.json: sha256 55354ef375259612715f826af3a346a6de7165145711ce300cd8281afa88fcad.
-# Runtime: registry.chifor.me/relay/worker-runtime-pi@sha256:854c2297d110a3aff9d6041c0fc042a4a9d1b499b2dd6d30f6aa007d6753f201;
-# runtime digest e8ba0f5393d1988f32950f3145cec503ef088e832b37f3506f5335b86915f3b3; terminal harness pi.
-# Canary: registry.chifor.me/relay/infrastructure-agent@sha256:51189e4dd756c402e4ac7992dc6ba479f7f4b6acb614ab07bced2174c17afde7 (the agent image, which carries the probe program, relay #840).
-# rendererVersion 4: a placed environment pairs with an installation-owned PriorityClass
-# (relay #835/#836), for clusters with a globalDefault class such as platform-normal.
-# minClusterTool 0.18.7: the v0.19.0 tool change (relay #852 GitOps adoption) is optional.
-# Pi manifest vs v0.18.8: 8 of 297 artifacts differ. relay-holder (#847, 120x32 panes), relay-connector (#848/#852)
-# and worker-supervisor.json (its hashes) carry the changes. relay-container-guard, container-guard.json,
-# relay-terminal-adapter, relay-worker-bridge and relay-worker-supervisor differ by their embedded 0.19.0 version.
-# The Pi harness and node are unchanged.
-# This file feeds NEW pairings only: an installation keeps the images of the definition it was approved with
-# (relay server/workers/clusters/pairing.ts:160, readiness.ts:569), so ailab-k8s-1 (581e19fb) keeps its pairing-time
-# images until it is re-paired.
+# Filled from the published v0.20.0 assets (bytes verified against the receipt's hashes) and
+# validated with ClusterRelease.parse and fileClusterRelease.current at the tag. A dry pairing at the tag
+# (placed like ailab-k8s-1, and unplaced) defines and renders at renderer 5 with the 24 h seeded lifetime.
+# Receipt: deployment-images-182003.json; source 9e84e4d8e3b61b74cae13c38b50136be9b49e817.
+# worker-runtime-pi-terminal-manifest-182003.json: sha256 c977a43f626c4349327f836f0d34d0336f03b32b4186d38ce6c6385c8789851d.
+# Runtime: registry.chifor.me/relay/worker-runtime-pi@sha256:829800804460f961b2fa683f0c39b4c059f73d949a4267b1b83cf55b1a31bf08;
+# runtime digest 2ffcbb99df611216f75dda2f6ded0755cc99be2b1b6d00ff630b6ff6a69755c7; terminal harness pi.
+# Canary: registry.chifor.me/relay/infrastructure-agent@sha256:c4841b8fd879c7b8caea85a60327b42de2cf6a61babd0e0a9c170e7691124edb (the agent image, which carries the probe program, relay #840).
+# rendererVersion 5 (relay #871): every new pairing, placed or not, takes renderer 5. The agent Pod's deadline
+# follows the definition's lifetime, the seeded template gets 24 h (#863), and the agent and egress proxy run
+# only on linux/amd64 nodes. A placed environment keeps its installation-owned PriorityClass (v4 and later).
+# minClusterTool 0.20.0: the hub pairs at renderer 5 only with a tool that reports it (relay-connector
+# 0.20.0); an older tool's claim gets 409 cluster_tool_outdated.
+# Pi manifest vs v0.19.0: 3 of 297 artifacts differ: relay-connector (the v5 cluster
+# tool, #871), relay-worker-supervisor (parses the dormant routerKeyRotation flag, #872) and
+# worker-supervisor.json (its hashes). The Pi harness, terminal adapter, guard, holder and node are unchanged,
+# so the seeded template's harness pins stay.
+# This file feeds NEW pairings only: an installation keeps the renderer, lifetime and images of the definition
+# it was approved with (relay server/workers/clusters/pairing.ts:301, readiness.ts:569), so ailab-k8s-1
+# (581e19fb) stays at renderer 4, 8 h and its pairing-time images until it is re-paired at renderer 5 with
+# relay-connector 0.20.0 (its renderer upgrade to 5 answers 409 renderer_unavailable).
+# Rollback: this component goes back to its v0.19.0 file (ailab ceca7049) together with the v0.19.2 control
+# plane, and only before the first pairing is claimed at renderer 5 (see apps/relay/relay.yaml). That file loads
+# with v0.19.2's ClusterRelease.parse and fileClusterRelease.current (checked).
 #
 # template.harness seeds Pi; optional harnesses.pi is unnecessary for that seed.
 # template.instructionsDigest is Relay's BUILT-IN researcher instructions
