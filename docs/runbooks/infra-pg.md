@@ -197,6 +197,7 @@ database (owner runbook step 12 of the platform's 2026-10 modularization program
 | OpenBao `af/strive/pg-harness`, field `password` | created ONCE (48 random hex characters) by Job `openbao-strive-pg-harness-provision` (`security/openbao/strive-pg-harness-provision-job.yaml`), which also owns policy + k8s-auth role `af-app-strive-pg-harness`. Operator-owned after creation. |
 | Secret `strive-pg-harness` (key `password`) in `strive-ailab` | ExternalSecret `strive-pg-harness` via SecretStore `strive-pg-harness-store` (`infrastructure/strive-pg-harness/eso.yaml`). |
 | Role `harness` (LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION) and database `harness` OWNER harness | Job `strive-pg-harness-bootstrap` (`infrastructure/strive-pg-harness/bootstrap.py`), as the CNPG superuser. Idempotent; reaped after 15 min and re-applied by Flux, so it re-converges about every 25 min. |
+| The role's `VALID UNTIL` (now + `HARNESS_VALID_DAYS`, 14 days by default) | The same Job, on every run, before its login probe. The platform's program-cutover D4 login deadline requires an explicit expiry on `harness`: the cutover window must end before it, less a rollback margin. The cutover suspends this Job for the window, so the last expiry it set (about 14 days ahead) has to outlast the window. That is why the unit is days. An expired role is renewed with its password kept. |
 
 Why a Job and not the Cluster's `managed.roles` or a CNPG `Database`: the Cluster is the platform
 repo's object (a second Flux owner would fight it), `managed.roles` leaves `app` in
@@ -208,7 +209,7 @@ Check it:
 ```sh
 kubectl -n strive-ailab get externalsecret strive-pg-harness          # SecretSynced / Ready=True
 kubectl -n strive-ailab logs job/strive-pg-harness-bootstrap         # "role harness ..." / "database harness present, owner harness"
-platform psql -d postgres -c "select rolname, rolsuper, rolbypassrls, rolcanlogin from pg_roles where rolname='harness'"
+platform psql -d postgres -c "select rolname, rolsuper, rolbypassrls, rolcanlogin, rolvaliduntil from pg_roles where rolname='harness'"   # rolvaliduntil about 14 days ahead
 platform psql -d postgres -c "select datname, pg_get_userbyid(datdba) from pg_database where datname='harness'"
 ```
 

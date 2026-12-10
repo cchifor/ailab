@@ -18,6 +18,11 @@ reap-and-re-apply loop in bootstrap-job.yaml is safe:
     every dev-worker's platform login holds pg_monitor, which shows other sessions' query text in
     pg_stat_activity. Statement logging is also off for the session, including the statement text
     a FAILED statement would log (log_min_error_statement);
+  * the role's VALID UNTIL is set to now + HARNESS_VALID_DAYS (default 14 days) on EVERY run, right
+    after the attributes and BEFORE the login probe: the program-cutover D4 login deadline requires an
+    explicit expiry on `harness`, and renewing it first means an expired role logs in again with its
+    password kept. While the cutover suspends this Job, the last expiry set must outlast the window
+    and its rollback margin; days, not hours, are the unit for that reason;
   * the database is created OWNER harness if absent, and its owner is repaired if it is not;
   * nothing is ever dropped.
 
@@ -31,6 +36,7 @@ NEVER PRINTS A PASSWORD. Role, database and step names only.
 """
 import os
 import sys
+from datetime import datetime, timedelta, timezone
 
 import psycopg2
 from psycopg2 import sql
@@ -39,6 +45,8 @@ from psycopg2.extensions import encrypt_password
 ROLE = os.environ.get("HARNESS_ROLE", "harness")
 DATABASE = os.environ.get("HARNESS_DATABASE", "harness")
 MIN_PASSWORD_LENGTH = 16
+#: How long each run extends the role's validity (program-cutover D4: `harness` needs a VALID UNTIL).
+VALID_DAYS_ENV = "HARNESS_VALID_DAYS"
 ATTRIBUTES = "LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION INHERIT"
 
 
@@ -72,6 +80,15 @@ def main():
         log("the password in Secret strive-pg-harness is shorter than %d characters; refusing"
             % MIN_PASSWORD_LENGTH)
         return 1
+    raw_days = os.environ.get(VALID_DAYS_ENV, "14")
+    try:
+        valid_days = int(raw_days)
+    except ValueError:
+        valid_days = 0
+    if valid_days < 1:
+        log("%s must be a whole number of days, at least 1 (got %r); refusing" % (VALID_DAYS_ENV, raw_days))
+        return 1
+    valid_until = (datetime.now(timezone.utc) + timedelta(days=valid_days)).isoformat()
 
     conn = psycopg2.connect("")  # PG* environment: the CNPG superuser on the -rw Service
     conn.autocommit = True  # CREATE DATABASE cannot run inside a transaction block
@@ -92,8 +109,13 @@ def main():
         verifier = encrypt_password(password, ROLE, conn, "scram-sha-256")
         cur.execute(sql.SQL("CREATE ROLE {} WITH " + ATTRIBUTES + " PASSWORD %s").format(role), (verifier,))
         log("role %s created" % ROLE)
+        cur.execute(sql.SQL("ALTER ROLE {} VALID UNTIL %s").format(role), (valid_until,))
+        log("role %s valid until %s (%d days)" % (ROLE, valid_until, valid_days))
     else:
         cur.execute(sql.SQL("ALTER ROLE {} WITH " + ATTRIBUTES).format(role))
+        # Before the login probe: an expired role must log in again with its own password.
+        cur.execute(sql.SQL("ALTER ROLE {} VALID UNTIL %s").format(role), (valid_until,))
+        log("role %s valid until %s (%d days)" % (ROLE, valid_until, valid_days))
         if password_logs_in(password):
             log("role %s present; attributes re-asserted, password kept" % ROLE)
         else:

@@ -61,6 +61,7 @@ spec:
               valueFrom: { secretKeyRef: { name: strive-pg-superuser, key: password } }
             - { name: HARNESS_ROLE, value: harness }
             - { name: HARNESS_DATABASE, value: harness }
+            - { name: HARNESS_VALID_DAYS, value: "14" } # program-cutover D4: an explicit VALID UNTIL, renewed every run
             - name: HARNESS_PASSWORD
               valueFrom: { secretKeyRef: { name: strive-pg-harness, key: password, optional: true } }
           volumeMounts:
