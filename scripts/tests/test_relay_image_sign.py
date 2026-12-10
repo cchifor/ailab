@@ -486,7 +486,7 @@ class DriverRequestTest(unittest.TestCase):
         self.refused(r, "in order")
         r = self.good(); r["images"].append("relay/egress-proxy")
         self.refused(r, "exactly the signed repositories")         # a malformed entry is not filtered out
-        r = self.good(); r["version"] = "v0.20.0"
+        r = self.good(); r["version"] = "v0.21.0"
         self.refused(r, "has no signed image set")
         r = self.good(); r["version"] = "v0.16.3"
         self.refused(r, "has no signed image set")
@@ -528,17 +528,17 @@ class ReleaseLineTest(unittest.TestCase):
             self.assertEqual(ris.signed_repos(tag), three, tag)
         for tag in ("v0.18.0", "v0.18.7"):
             self.assertEqual(ris.signed_repos(tag), three + (PI,), tag)
-        for tag in ("v0.19.0", "v0.19.3"):
+        for tag in ("v0.19.0", "v0.19.3", "v0.20.0", "v0.20.4"):
             self.assertEqual(ris.signed_repos(tag), three + (PI,), tag)
 
     def test_unlisted_lines_are_refused(self):
-        for tag in ("v0.16.0", "v0.20.0", "v1.0.0", "v0.170.0", "v0.190.0"):
+        for tag in ("v0.16.0", "v0.21.0", "v1.0.0", "v0.170.0", "v0.190.0", "v0.200.0"):
             with self.assertRaises(ris.Refused) as cm:
                 ris.signed_repos(tag)
             self.assertIn("has no signed image set", str(cm.exception), tag)
 
     def test_leading_zeros_are_not_a_listed_line(self):
-        for tag in ("v0.017.0", "v00.17.0", "v0.17.01", "v0.018.0", "v0.019.0"):
+        for tag in ("v0.017.0", "v00.17.0", "v0.17.01", "v0.018.0", "v0.019.0", "v0.020.0"):
             with self.assertRaises(ris.Refused) as cm:
                 ris.signed_repos(tag)
             self.assertIn("is not a release tag", str(cm.exception), tag)
@@ -555,7 +555,7 @@ class ReleaseLineTest(unittest.TestCase):
             def get(self, url):
                 raise AssertionError(f"forge called: {url}")
         with self.assertRaises(ris.Refused) as cm:
-            ris.build_plan(NoForge(), "v0.20.0", {}, registry_check=registry_ok)
+            ris.build_plan(NoForge(), "v0.21.0", {}, registry_check=registry_ok)
         self.assertIn("has no signed image set", str(cm.exception))
 
     def test_the_cli_refuses_an_unlisted_line_before_any_credential(self):
@@ -570,11 +570,11 @@ class ReleaseLineTest(unittest.TestCase):
         err = io.StringIO()
         try:
             with redirect_stderr(err), redirect_stdout(io.StringIO()):
-                rc = ris.main(["sign", "v0.20.0", "--execute"])
+                rc = ris.main(["sign", "v0.21.0", "--execute"])
         finally:
             ris.Forge.from_git_credentials, ris.load_pinned_keys = saved
         self.assertEqual(rc, 1)
-        self.assertIn("REFUSED: release line v0.20 has no signed image set", err.getvalue())
+        self.assertIn("REFUSED: release line v0.21 has no signed image set", err.getvalue())
 
 
 class HostToDriverTest(unittest.TestCase):
