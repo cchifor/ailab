@@ -161,8 +161,18 @@ spec:
       #   8 h, if needed). Their rows and revisions stay in the database, so on v0.19.2 any view that renders a
       #   removed v5 environment's definition (history, revisions) still fails; path (2) accepts that, which is why
       #   (1) comes first; (3) restore the pre-roll backup at schema 100: the restore point taken just before the roll,
-      #   or this roll's EARLIEST backup-database generation (written before migrate; name it here after the roll and
-      #   keep a .keep- copy, since the 7-generation rotation prunes it). Then recovery:fence with a FRESH generation
+      #   or this roll's EARLIEST backup-database generation (written before migrate). Recorded after the roll
+      #   (2026-12-10, schema 100: pg_restore shows each relay.dump's schema_migrations ending at 100). The 7-generation
+      #   rotation prunes both generation directories, so each is KEPT as an on-volume copy (byte-identical trees;
+      #   dot-directories survive the prune, like .keep-pre-098):
+      #     restore point (job relay-postgres-dump-pre-v0200-1633):
+      #       /dumps/.keep-pre-101-20261210T163312Z-14414a47-8a88-4dbc-8bb6-32e5bda2be53 (15 files, tree sha 044d50dc, 4.7M)
+      #     the roll's pre-migration generation (backup-database init):
+      #       /dumps/.keep-pre-101-20261210T163404Z-b9f2fed1-c2cc-4ecd-a112-afd162b86059 (15 files, tree sha 036757e9, 4.7M)
+      #   Restore = COPY one (never rename) back to its generation name and run the fence and restore below in the
+      #   SAME window, before any pod restart: a non-dot generation directory is the oldest in the rotation, and the
+      #   next backup init (any pod start, or the 00:15Z daily) prunes it. Keep the .keep- copy until the restore is
+      #   verified. Then recovery:fence with a FRESH generation
       #   using the v0.19.2 image (v0.20.0's fence demands exactly 1..104), then a reviewed PR re-pins v0.19.2 with the
       #   v0.19.0 release file. Writes since the roll are lost.
       #   Cluster tool: a v5 environment needs relay-connector 0.20.0 or later (older tools refuse its bundle); v4
