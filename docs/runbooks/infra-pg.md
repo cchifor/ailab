@@ -185,12 +185,14 @@ and `cnpg_gitea_site_admins_total`. Counts and ages only, never a token hash, na
   names the failing query; `cnpg_collector_last_collection_error` is 1 while any query fails.
 - **Worker bots (2026-10-11):** the same file also defines `credential_inventory.worker_credentials` (per `dev-worker-bot` / `dev-worker-<N>-bot`: active, tokens, tokens judged unexpected by name, kinds present, most tokens of one kind; counts only), exported by query `gitea_worker_credentials`, alerted on by `monitoring/gitea-worker-credential-rules.yaml`. Re-run the file after merging a change to it.
 
-## strive-pg (the PLATFORM's cluster, not this one): the harness role and database
+## strive-pg (the PLATFORM's cluster, not this one): the harness role and the service roles
 
 `strive-pg` in ns `strive-ailab` is the Strive platform's CNPG cluster. Its Cluster CR belongs to the
 platform repo (`deploy/components/cnpg-cluster/`, Flux Kustomization `platform-cnpg`); ailab never
-patches it. The one database object ailab does keep there is the harness service's login role and
-database (owner runbook step 12 of the platform's 2026-10 modularization program):
+patches it. The database objects ailab does keep there are the harness service's login role and
+database (owner runbook step 12 of the platform's 2026-10 modularization program), and four service
+login roles for the platform's program-cutover D4 decisions A and B (platform #3563, spec row
+`w8-d4-live-blockers`):
 
 | Object | Where it comes from |
 |---|---|
@@ -198,6 +200,12 @@ database (owner runbook step 12 of the platform's 2026-10 modularization program
 | Secret `strive-pg-harness` (key `password`) in `strive-ailab` | ExternalSecret `strive-pg-harness` via SecretStore `strive-pg-harness-store` (`infrastructure/strive-pg-harness/eso.yaml`). |
 | Role `harness` (LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION) and database `harness` OWNER harness | Job `strive-pg-harness-bootstrap` (`infrastructure/strive-pg-harness/bootstrap.py`), as the CNPG superuser. Idempotent; reaped after 15 min and re-applied by Flux, so it re-converges about every 25 min. |
 | The role's `VALID UNTIL` (now + `HARNESS_VALID_DAYS`, 14 days by default) | The same Job, on every run, before its login probe. The platform's program-cutover D4 login deadline requires an explicit expiry on `harness`: the cutover window must end before it, less a rollback margin. The cutover suspends this Job for the window, so the last expiry it set (about 14 days ahead) has to outlast the window. That is why the unit is days. An expired role is renewed with its password kept. |
+| OpenBao `af/strive/pg-keycloak`, `pg-hatchet`, `pg-airlock-owner`, `pg-workflow-owner`, field `password` each | Created ONCE each (48 random hex characters) by the same provision Job, one document per role so each is rotated and versioned alone; the same policy reads all five. Operator-owned after creation. |
+| Secrets `strive-pg-keycloak`, `strive-pg-hatchet`, `strive-pg-airlock-owner`, `strive-pg-workflow-owner` (key `password`) | ExternalSecrets of the same names, same SecretStore. The bootstrap Job reads them (`optional: true`: an absent one skips only that role); keycloak's `KC_DB_PASSWORD` will too. |
+| Secrets `strive-pg-hatchet-dsn`, `strive-pg-airlock-owner-dsn`, `strive-pg-workflow-owner-dsn` (key `database-url` only) | ExternalSecrets of the same names, from the same documents: `postgresql://hatchet:…@strive-pg-rw…:5432/hatchet`, and `postgresql+asyncpg://<owner>:…@strive-pg-rw…:5432/<airlock\|workflow>` for the admin DSN. Nothing consumes them until the platform switches each service. |
+| Roles `keycloak`, `hatchet` (LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION, VALID UNTIL infinity, no memberships, no members) | The same bootstrap Job. Explicit database privileges: exactly CONNECT on its own database (`keycloak`, `hatchet`); anything else is revoked. They own nothing yet: moving their databases to them is a later change. |
+| Roles `airlock_owner`, `workflow_owner` (the same, but BYPASSRLS) | The same Job: CONNECT on `airlock` / `workflow` only, and USAGE, CREATE on that database's `public` schema. `workflow_owner` is a member of `workflow_admin` WITH INHERIT TRUE, SET TRUE (migration 0036 hands a function to it, 0045 replaces it); `airlock_owner` holds no membership. Each will own every non-extension object of its database: the platform's `strive-pg-init-databases` Job moves them from `postgres`. The databases stay owned by `app`. |
+| Group roles `airlock_admin`, `workflow_admin` (NOLOGIN BYPASSRLS), `workflow_app` (NOLOGIN NOBYPASSRLS); `workflow_admin`'s USAGE, CREATE on `workflow.public` | The same Job, before it creates the owner, and only when absent: on a fresh cluster the owner must be able to migrate from base, and only a superuser can create a BYPASSRLS role. An existing group's attributes stay its migration's. |
 
 Why a Job and not the Cluster's `managed.roles` or a CNPG `Database`: the Cluster is the platform
 repo's object (a second Flux owner would fight it), `managed.roles` leaves `app` in
@@ -211,11 +219,19 @@ kubectl -n strive-ailab get externalsecret strive-pg-harness          # SecretSy
 kubectl -n strive-ailab logs job/strive-pg-harness-bootstrap         # "role harness ..." / "database harness present, owner harness"
 platform psql -d postgres -c "select rolname, rolsuper, rolbypassrls, rolcanlogin, rolvaliduntil from pg_roles where rolname='harness'"   # rolvaliduntil about 14 days ahead
 platform psql -d postgres -c "select datname, pg_get_userbyid(datdba) from pg_database where datname='harness'"
+# the service roles: attributes, memberships, and their explicit database privileges
+platform psql -d postgres -c "select rolname, rolcanlogin, rolsuper, rolbypassrls, rolcreatedb, rolcreaterole, rolvaliduntil from pg_roles where rolname in ('keycloak','hatchet','airlock_owner','workflow_owner','airlock_admin','workflow_admin','workflow_app') order by 1"
+platform psql -d postgres -c "select pg_get_userbyid(m.member) member, pg_get_userbyid(m.roleid) role, m.admin_option, m.inherit_option, m.set_option from pg_auth_members m where m.member in (select oid from pg_roles where rolname in ('keycloak','hatchet','airlock_owner','workflow_owner'))"
+platform psql -d postgres -c "select d.datname, pg_get_userbyid(a.grantee), a.privilege_type from pg_database d, aclexplode(d.datacl) a where pg_get_userbyid(a.grantee) in ('keycloak','hatchet','airlock_owner','workflow_owner') order by 1, 2"
 ```
 
-Before the provision Job has run, the ExternalSecret is not Ready and the bootstrap Job logs
-"not rendered yet" and changes nothing. Both are harmless: the `strive-pg-harness` Flux
-Kustomization is `wait: false`.
+Before the provision Job has run, the ExternalSecrets are not Ready and the bootstrap Job logs
+"not rendered yet" for each missing Secret and skips that role. Both are harmless: the
+`strive-pg-harness` Flux Kustomization is `wait: false`. A service role's database that does not
+exist yet (a fresh cluster, before the platform's init Job) logs "database ... absent" and its grants
+follow on a later run. A service role's password rotates in the harness's order below, with that
+role's document and ExternalSecrets in place of the harness's, and the consuming service restarted
+last.
 
 **Wiring the harness service to it (the owner's H9.1 database step).** The harness's DSN is the
 Secret `strive-pg-harness-dsn` (key `database-url` ONLY), rendered by ailab's ExternalSecret of the
@@ -228,7 +244,7 @@ dev workers cannot. Identity activation (S2S, projected tokens) is in
 [`s2s-identity.md`](s2s-identity.md).
 
 **Rotating the password. The order matters** (the bootstrap Job reads the password from its startup
-env, `bootstrap.py:66`, so a stale env re-applies the OLD value):
+env, `main()` in `bootstrap.py`, so a stale env re-applies the OLD value):
 
 1. `bao kv patch -mount=af strive/pg-harness password=-` (value on stdin). Keep the invariant:
    exactly 48 hex characters (no URL-escaping needed in the DSN).

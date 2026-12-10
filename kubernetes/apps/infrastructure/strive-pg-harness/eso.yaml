@@ -1,11 +1,17 @@
-# The harness role's password, from OpenBao through External Secrets -- the estate rule (tokens live
-# in OpenBao) and the shape apps/ai/litellm-chatgpt-eso.yaml and apps/dsh/openbao-eso.yaml use.
+# The strive-pg login passwords this tree manages, from OpenBao through External Secrets -- the estate
+# rule (tokens live in OpenBao) and the shape apps/ai/litellm-chatgpt-eso.yaml and
+# apps/dsh/openbao-eso.yaml use. The harness role's, and (program-cutover D4 decisions A and B,
+# platform #3563) the four service roles' the bootstrap Job also manages: keycloak, hatchet,
+# airlock_owner, workflow_owner.
 #
 # THE OWNERSHIP CHAIN, so nothing here is hand-made:
-#   af/strive/pg-harness          field `password`. CREATED ONCE, with a generated 48-hex-character
-#                                 value, by security/openbao/strive-pg-harness-provision-job.yaml;
-#                                 the operator owns it from then on (rotate with `bao kv patch`).
-#   policy af-app-strive-pg-harness   read on af/data/strive/pg-harness ONLY -- same Job.
+#   af/strive/pg-harness, af/strive/pg-keycloak, af/strive/pg-hatchet, af/strive/pg-airlock-owner,
+#   af/strive/pg-workflow-owner
+#                                 field `password` each. CREATED ONCE, with a generated
+#                                 48-hex-character value, by
+#                                 security/openbao/strive-pg-harness-provision-job.yaml; the operator
+#                                 owns each from then on (rotate with `bao kv patch`).
+#   policy af-app-strive-pg-harness   read on those five data paths ONLY -- same Job.
 #   auth/kubernetes/role/af-app-strive-pg-harness   bound to THIS ServiceAccount in THIS namespace --
 #                                 same Job.
 #
@@ -18,7 +24,15 @@
 #
 # ns strive-ailab is the platform's namespace; ailab otherwise manages only additive objects there
 # (platform-access/pg-sync.yaml, monitoring/strive-pg-podmonitor.yaml). Every object below has a
-# strive-pg-harness- prefix so nothing can collide with what the platform's umbrella chart renders.
+# strive-pg-harness- prefix, or is a strive-pg-<role> Secret that nothing in the platform repo renders
+# (CNPG's own are strive-pg-app, -superuser, -ca, -server and -replication), so nothing collides.
+#
+# ONE SECRET PER CONSUMER SHAPE: `password` only for the bootstrap Job (and keycloak, whose chart takes
+# a password), `database-url` only for a service that takes a URL. Both render the same OpenBao value,
+# so the role password (bootstrap Job) and the DSN cannot drift apart by hand-editing. The DSN schemes
+# are the ones the platform's Secrets use today (its deploy/secrets/ailab/SECRETS.md): asyncpg for the
+# airlock and workflow admin DSN, plain libpq for hatchet. Nothing consumes the service roles' Secrets
+# yet; the platform switches each consumer in its own change.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -109,3 +123,130 @@ spec:
   data:
     - secretKey: password
       remoteRef: { key: strive/pg-harness, property: password }
+---
+# Role `keycloak` (decision B): the bootstrap Job's password, and later keycloak's KC_DB_PASSWORD.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: strive-pg-keycloak
+  namespace: strive-ailab
+spec:
+  refreshInterval: 1h
+  secretStoreRef: { name: strive-pg-harness-store, kind: SecretStore }
+  target:
+    name: strive-pg-keycloak
+    creationPolicy: Owner
+  data:
+    - secretKey: password
+      remoteRef: { key: strive/pg-keycloak, property: password }
+---
+# Role `hatchet` (decision B): the bootstrap Job's password.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: strive-pg-hatchet
+  namespace: strive-ailab
+spec:
+  refreshInterval: 1h
+  secretStoreRef: { name: strive-pg-harness-store, kind: SecretStore }
+  target:
+    name: strive-pg-hatchet
+    creationPolicy: Owner
+  data:
+    - secretKey: password
+      remoteRef: { key: strive/pg-hatchet, property: password }
+---
+# Role `hatchet`'s DSN, for the hatchet chart's credentialsSecret (plain libpq, as hatchet-secrets.database-url).
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: strive-pg-hatchet-dsn
+  namespace: strive-ailab
+spec:
+  refreshInterval: 1h
+  secretStoreRef: { name: strive-pg-harness-store, kind: SecretStore }
+  target:
+    name: strive-pg-hatchet-dsn
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      mergePolicy: Replace
+      data:
+        database-url: "postgresql://hatchet:{{ .password | urlquery }}@strive-pg-rw.strive-ailab.svc.cluster.local:5432/hatchet"
+  data:
+    - secretKey: password
+      remoteRef: { key: strive/pg-hatchet, property: password }
+---
+# Role `airlock_owner` (decision A): the bootstrap Job's password.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: strive-pg-airlock-owner
+  namespace: strive-ailab
+spec:
+  refreshInterval: 1h
+  secretStoreRef: { name: strive-pg-harness-store, kind: SecretStore }
+  target:
+    name: strive-pg-airlock-owner
+    creationPolicy: Owner
+  data:
+    - secretKey: password
+      remoteRef: { key: strive/pg-airlock-owner, property: password }
+---
+# Role `airlock_owner`'s DSN, for airlock's admin URL (APP__DB__ADMIN_URL; asyncpg, as airlock-secrets.db-admin-url).
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: strive-pg-airlock-owner-dsn
+  namespace: strive-ailab
+spec:
+  refreshInterval: 1h
+  secretStoreRef: { name: strive-pg-harness-store, kind: SecretStore }
+  target:
+    name: strive-pg-airlock-owner-dsn
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      mergePolicy: Replace
+      data:
+        database-url: "postgresql+asyncpg://airlock_owner:{{ .password | urlquery }}@strive-pg-rw.strive-ailab.svc.cluster.local:5432/airlock"
+  data:
+    - secretKey: password
+      remoteRef: { key: strive/pg-airlock-owner, property: password }
+---
+# Role `workflow_owner` (decision A): the bootstrap Job's password.
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: strive-pg-workflow-owner
+  namespace: strive-ailab
+spec:
+  refreshInterval: 1h
+  secretStoreRef: { name: strive-pg-harness-store, kind: SecretStore }
+  target:
+    name: strive-pg-workflow-owner
+    creationPolicy: Owner
+  data:
+    - secretKey: password
+      remoteRef: { key: strive/pg-workflow-owner, property: password }
+---
+# Role `workflow_owner`'s DSN, for workflow's and workflow-worker's admin URL (asyncpg, as workflow-secrets.db-admin-url).
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: strive-pg-workflow-owner-dsn
+  namespace: strive-ailab
+spec:
+  refreshInterval: 1h
+  secretStoreRef: { name: strive-pg-harness-store, kind: SecretStore }
+  target:
+    name: strive-pg-workflow-owner-dsn
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      mergePolicy: Replace
+      data:
+        database-url: "postgresql+asyncpg://workflow_owner:{{ .password | urlquery }}@strive-pg-rw.strive-ailab.svc.cluster.local:5432/workflow"
+  data:
+    - secretKey: password
+      remoteRef: { key: strive/pg-workflow-owner, property: password }

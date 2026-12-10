@@ -1,6 +1,9 @@
-# strive-pg-harness-bootstrap -- creates the harness service's login role and database on strive-pg
-# and keeps them in shape (bootstrap.py, mounted from the content-hashed ConfigMap kustomization.yaml
-# generates). Idempotent: a re-run changes nothing unless something drifted.
+# strive-pg-harness-bootstrap -- creates the harness service's login role and database on strive-pg,
+# and the platform's service login roles keycloak, hatchet, airlock_owner and workflow_owner
+# (program-cutover D4 decisions A and B, platform #3563), and keeps them in shape (bootstrap.py, mounted
+# from the content-hashed ConfigMap kustomization.yaml generates). Idempotent: a re-run changes nothing
+# unless something drifted. The program-cutover window suspends THIS Job by name; the service roles
+# are deliberately not a second Job (it would be another object to suspend).
 #
 # RE-RUN LOOP: ttlSecondsAfterFinished reaps the Job (Complete or Failed) and Flux re-applies it on
 # the next reconcile (interval 10m), so it runs roughly every 25 minutes. That loop is what makes it
@@ -11,8 +14,10 @@
 #
 # CREDENTIALS: the CNPG-generated strive-pg-superuser Secret (the platform Cluster sets
 # enableSuperuserAccess: true), mounted the same way the platform repo's strive-pg-init-databases
-# Job and ailab's openbao-platform-pg-sync mount it; and the ESO-rendered strive-pg-harness Secret,
-# `optional: true` so the pod starts (and does nothing) before ESO has rendered it.
+# Job and ailab's openbao-platform-pg-sync mount it; and the ESO-rendered `password` Secret of each
+# role (strive-pg-harness, strive-pg-keycloak, strive-pg-hatchet, strive-pg-airlock-owner,
+# strive-pg-workflow-owner), each `optional: true` so the pod starts before ESO has rendered it and
+# the script skips exactly the roles whose Secret is absent.
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -64,6 +69,15 @@ spec:
             - { name: HARNESS_VALID_DAYS, value: "14" } # program-cutover D4: an explicit VALID UNTIL, renewed every run
             - name: HARNESS_PASSWORD
               valueFrom: { secretKeyRef: { name: strive-pg-harness, key: password, optional: true } }
+            # The platform's service roles (program-cutover D4 decisions A and B).
+            - name: KEYCLOAK_PASSWORD
+              valueFrom: { secretKeyRef: { name: strive-pg-keycloak, key: password, optional: true } }
+            - name: HATCHET_PASSWORD
+              valueFrom: { secretKeyRef: { name: strive-pg-hatchet, key: password, optional: true } }
+            - name: AIRLOCK_OWNER_PASSWORD
+              valueFrom: { secretKeyRef: { name: strive-pg-airlock-owner, key: password, optional: true } }
+            - name: WORKFLOW_OWNER_PASSWORD
+              valueFrom: { secretKeyRef: { name: strive-pg-workflow-owner, key: password, optional: true } }
           volumeMounts:
             - { name: script, mountPath: /scripts, readOnly: true }
             - { name: tmp, mountPath: /tmp }
