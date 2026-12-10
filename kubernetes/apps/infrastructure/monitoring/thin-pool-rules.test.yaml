@@ -165,19 +165,22 @@ tests:
 
   # ------------------------------------------------------------------ the trims
   - interval: 1m
-    name: an LXC sweep without a complete pass for 50 h warns (enabled for longer than that)
+    name: an LXC sweep without a complete pass for 98 h warns (enabled for longer than that); a three-night pass does not
     input_series:
       - series: 'node_textfile_mtime_seconds{job="proxmox-node", instance="192.168.0.3:9100", file="/var/lib/prometheus/node-exporter/pve_lxc_fstrim_enabled.prom"}'
-        values: "0x3200"
+        values: "0x6200"
       - series: 'pve_lxc_fstrim_enabled{job="proxmox-node", instance="192.168.0.3:9100"}'
-        values: "1x3200"
+        values: "1x6200"
       - series: 'pve_lxc_fstrim_last_success_timestamp_seconds{job="proxmox-node", instance="192.168.0.3:9100"}'
-        values: "0x3200"
+        values: "0x6200"
     alert_rule_test:
-      - eval_time: 50h30m
+      - eval_time: 73h
         alertname: ProxmoxLxcTrimNotSucceeding
         exp_alerts: []
-      - eval_time: 51h10m
+      - eval_time: 98h30m
+        alertname: ProxmoxLxcTrimNotSucceeding
+        exp_alerts: []
+      - eval_time: 99h10m
         alertname: ProxmoxLxcTrimNotSucceeding
         exp_alerts:
           - exp_labels:
@@ -186,18 +189,18 @@ tests:
               instance: "192.168.0.3:9100"
               file: /var/lib/prometheus/node-exporter/pve_lxc_fstrim_enabled.prom
             exp_annotations:
-              summary: "Proxmox host 192.168.0.3:9100: the nightly LXC volume trim has not completed a pass for over 50 h"
-              description: "pve-lxc-fstrim on 192.168.0.3:9100 has not covered every running container's local-lvm volumes for over 50 h (two nights), so what the containers free stays allocated in the thin pool. The beacon says why: `cat /var/lib/prometheus/node-exporter/pve_lxc_fstrim.prom` (reason partial = the slot ran out or the registry trim held the lock; failed = a volume's exit code), and `journalctl -u pve-lxc-fstrim`. Runbook: docs/runbooks/node-maintenance.md \"LXC volume trim (nightly)\"."
+              summary: "Proxmox host 192.168.0.3:9100: the nightly LXC volume trim has not completed a pass for over 98 h"
+              description: "pve-lxc-fstrim on 192.168.0.3:9100 has not covered every running container's local-lvm volumes for over 98 h (four nights), so what the containers free stays allocated in the thin pool. The beacon says why: `cat /var/lib/prometheus/node-exporter/pve_lxc_fstrim.prom` (reason partial = the slot ran out or the registry trim held the lock; failed = a volume's exit code), and `journalctl -u pve-lxc-fstrim`. Runbook: docs/runbooks/node-maintenance.md \"LXC volume trim (nightly)\"."
 
   - interval: 1m
     name: an LXC sweep that never succeeded since it was enabled warns too
     input_series:
       - series: 'node_textfile_mtime_seconds{job="proxmox-node", instance="192.168.0.4:9100", file="/var/lib/prometheus/node-exporter/pve_lxc_fstrim_enabled.prom"}'
-        values: "0x3200"
+        values: "0x6200"
       - series: 'pve_lxc_fstrim_enabled{job="proxmox-node", instance="192.168.0.4:9100"}'
-        values: "1x3200"
+        values: "1x6200"
     alert_rule_test:
-      - eval_time: 52h
+      - eval_time: 100h
         alertname: ProxmoxLxcTrimNotSucceeding
         exp_alerts:
           - exp_labels:
@@ -206,29 +209,29 @@ tests:
               instance: "192.168.0.4:9100"
               file: /var/lib/prometheus/node-exporter/pve_lxc_fstrim_enabled.prom
             exp_annotations:
-              summary: "Proxmox host 192.168.0.4:9100: the nightly LXC volume trim has not completed a pass for over 50 h"
-              description: "pve-lxc-fstrim on 192.168.0.4:9100 has not covered every running container's local-lvm volumes for over 50 h (two nights), so what the containers free stays allocated in the thin pool. The beacon says why: `cat /var/lib/prometheus/node-exporter/pve_lxc_fstrim.prom` (reason partial = the slot ran out or the registry trim held the lock; failed = a volume's exit code), and `journalctl -u pve-lxc-fstrim`. Runbook: docs/runbooks/node-maintenance.md \"LXC volume trim (nightly)\"."
+              summary: "Proxmox host 192.168.0.4:9100: the nightly LXC volume trim has not completed a pass for over 98 h"
+              description: "pve-lxc-fstrim on 192.168.0.4:9100 has not covered every running container's local-lvm volumes for over 98 h (four nights), so what the containers free stays allocated in the thin pool. The beacon says why: `cat /var/lib/prometheus/node-exporter/pve_lxc_fstrim.prom` (reason partial = the slot ran out or the registry trim held the lock; failed = a volume's exit code), and `journalctl -u pve-lxc-fstrim`. Runbook: docs/runbooks/node-maintenance.md \"LXC volume trim (nightly)\"."
 
   - interval: 1m
     name: a recent complete pass, a new install, or the trim switched off never warn
     input_series:
-      # recent success (at 40 h)
+      # recent success (at 40 h; 90 h old at 130 h)
       - series: 'node_textfile_mtime_seconds{job="proxmox-node", instance="192.168.0.2:9100", file="/var/lib/prometheus/node-exporter/pve_lxc_fstrim_enabled.prom"}'
-        values: "0x3600"
+        values: "0x8000"
       - series: 'pve_lxc_fstrim_enabled{job="proxmox-node", instance="192.168.0.2:9100"}'
-        values: "1x3600"
+        values: "1x8000"
       - series: 'pve_lxc_fstrim_last_success_timestamp_seconds{job="proxmox-node", instance="192.168.0.2:9100"}'
-        values: "144000x3600"
-      # installed at ~42 h, no success yet
+        values: "144000x8000"
+      # installed at ~42 h, no success yet (~88 h at 130 h)
       - series: 'node_textfile_mtime_seconds{job="proxmox-node", instance="192.168.0.3:9100", file="/var/lib/prometheus/node-exporter/pve_lxc_fstrim_enabled.prom"}'
-        values: "150000x3600"
+        values: "150000x8000"
       - series: 'pve_lxc_fstrim_enabled{job="proxmox-node", instance="192.168.0.3:9100"}'
-        values: "1x3600"
+        values: "1x8000"
       # switched off: no marker, an old beacon
       - series: 'pve_lxc_fstrim_last_success_timestamp_seconds{job="proxmox-node", instance="192.168.0.4:9100"}'
-        values: "0x3600"
+        values: "0x8000"
     alert_rule_test:
-      - eval_time: 58h
+      - eval_time: 130h
         alertname: ProxmoxLxcTrimNotSucceeding
         exp_alerts: []
 
