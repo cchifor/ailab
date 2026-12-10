@@ -111,11 +111,13 @@ spec:
     - name: thin-pool-trims
       rules:
         # 98 h = four nights, not two (was 50 h until 2026-12-10). A volume resumes at its cursor each
-        # night, and the registry's 480 GiB mp0 (CT 5005, ai-node3) is 120 chunks at ~14 s each, about
-        # 47 a night in the 13-min slot. So one pass takes three nights (12-05, 12-08 and 12-11
-        # complete, 12-06/07 and 12-09/10 partial), and at 50 h the alert fired for ~20 h of every
-        # cycle: five times in the 20 days to 12-10. Three nights plus one lost night, plus 2 h for
-        # where in the slot a pass ends.
+        # night, and the registry's 480 GiB mp0 (CT 5005, ai-node3) is 120 chunks, about 47 a night in
+        # the 13-min slot (~14 s a chunk, with nearly every chunk trimming data). So a pass takes three
+        # nights, and at 50 h the alert fired on the third night of every cycle (runbook "LXC volume
+        # trim (nightly)"). Three nights, plus one lost night, plus 2 h for where in the slot a pass
+        # ends. The threshold is global: only ai-node3 holds container volumes today (ai-node1's sweep
+        # finds none, ai-node2's is off), so a host that gains one takes four nights, not two, to
+        # report a broken sweep.
         - alert: ProxmoxLxcTrimNotSucceeding
           expr: |
             (

@@ -370,10 +370,12 @@ Alerts (`kubernetes/apps/infrastructure/monitoring/thin-pool-rules.yaml`):
   alerts could not fire for them; the exporter says why on stderr (`journalctl -u pve-thin-textfile`), with
   lvs's message or the rejected row.
 - `ProxmoxLxcTrimNotSucceeding` and `DevWorkerTrimNotSucceeding`: the nightly LXC volume trim has not
-  completed a pass for 98 h (four nights), or a dev worker's daily trim for 50 h. The LXC sweep's threshold
-  is longer because the registry's 480 GiB volume needs three nights to complete a pass (see "LXC volume
-  trim (nightly)"). Each keys on its `enabled` marker, whose mtime gives a new install the same time first. The Talos node trim alerts from kube-state-metrics
-  (`node-fstrim-rules.yaml`).
+  completed a pass for 98 h (four nights), or a dev worker's daily trim for 50 h. The LXC sweep's
+  threshold is longer because the registry's 480 GiB volume needs three nights per pass (see "LXC
+  volume trim (nightly)"). It is the same on every host, so a host whose volumes finish in one night
+  also takes four nights to report a broken sweep. Each alert keys on its `enabled` marker, so a new
+  install gets the same grace period before its first pass is due. The Talos node trim alerts are
+  separate, from kube-state-metrics (`node-fstrim-rules.yaml`).
 
 When the pool fills, find what holds it, then free it:
 
