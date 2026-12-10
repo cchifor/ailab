@@ -247,9 +247,16 @@ spec:
         # probe was already failing. A LimitRange default only applies when the container sets none,
         # so setting one here is the supported way out; 2 is generous against measured use and still
         # bounds a runaway.
+        #
+        # 2026-12-10: 3Gi -> 4Gi (requests 2Gi -> 3Gi). MonitoringContainerNearMemoryLimit fired at
+        # 2.75 GiB of 3Gi (92%); the 7-day peak was 2.86 GiB (95%), the band where liveness probes
+        # timed out in September. The daily average rose from 2.07 GiB the week before to 2.27 GiB,
+        # with head series at 364k-662k (apiserver alone is 139k). 4Gi puts the peak at ~71%. The
+        # request follows the limit's reasoning above: talos-cp1 was at 75% of its allocatable
+        # memory requested (cp2 54%, cp3 55%), so +1Gi still fits on any of them.
         resources:
-          requests: { cpu: 200m, memory: 2Gi }
-          limits: { cpu: 2, memory: 3Gi }
+          requests: { cpu: 200m, memory: 3Gi }
+          limits: { cpu: 2, memory: 4Gi }
         # Per-node storage-fabric reachability: scrape each storage-fabric-probe DaemonSet pod's /probe
         # against the QNAP NFS(2049)+iSCSI(3260) ports → probe_success{job=storage-fabric-*, node=...}.
         # (See storage-fabric-probe.yaml + storage-fabric-rules.yaml.)
