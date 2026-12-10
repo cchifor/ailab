@@ -45,20 +45,25 @@ python scripts/relay-e2e-window.py status       # any time
 ```
 
 **open** refuses (rc 2) before granting anything unless all of these hold:
+- both Keycloak accounts are the pinned ids (`ADMIN_UID`, `TESTER_UID` in the script), and
+  `ops.relay_e2e_reap` names both of them. A recreated account would otherwise get roles the reaper
+  cannot remove;
+- the reaper CronJob succeeded within the last 15 minutes;
 - the Deployment's `chifor.me/release` starts with `--expect-release`, and the rollout has finished;
-- the cluster (`--cluster`, default ailab-k8s-2) is active, not paused, and has a free agent slot. Agent
-  slots are the definition's `s01`..`s04`; `s00` is the canary slot. Every live agent holds one, including
-  a failed start that was never removed;
-- no agent added by an earlier window is still live;
-- the reaper's function exists and the reaper CronJob succeeded within 15 minutes.
+- the cluster (`--cluster`, default ailab-k8s-2) is active, not paused, ready, and has a free agent slot.
+  This check is best effort; Relay's own admission also counts physical and storage reservations, and
+  refuses cleanly. Agent slots are the definition's `s01`..`s04`; `s00` is the canary slot. Every agent
+  that is not fully deleted holds one: a failed start that was never removed, or a pending teardown;
+- no agent added by an earlier window is short of fully deleted;
+- both accounts are at 0 memberships and 0 sessions.
 
 It then takes the fenced Lease `relay-e2e-window` until the deadline, at most 45 minutes, with no
-extensions. Then, in order:
-1. it clears any orphan role;
-2. it makes relay-e2e-admin admin;
-3. it makes the tester operator, then waits `--add-delay-s` (default 120 s) while dev-worker-4 signs in
+extensions. Its holder name, `window-<hex>-<hard end>`, carries the window's hard end: the deadline plus
+15 minutes for cleanup. Before each step it re-checks that it still holds the Lease. Then, in order:
+1. it makes relay-e2e-admin admin;
+2. it makes the tester operator, then waits `--add-delay-s` (default 120 s) while dev-worker-4 signs in
    and opens the Fleet page, so it sees the row go from Starting to Running;
-4. it adds `pw-validate-1` on the cluster in channel `workspace`, then waits up to 7 minutes for its
+3. it adds `pw-validate-1` on the cluster in channel `workspace`, then waits up to 7 minutes for its
    job to reach `running`.
 
 On any failure after the Lease, it runs `close` itself.
@@ -70,18 +75,39 @@ a reviewed change.
 `researcher-1..4`. Stopping one of them to make room is the owner's decision. Otherwise use a cluster
 that runs the release's runtime and has a free slot.
 
-**close** may run at any time later, including after a crash. Every step runs even if an earlier one
-fails:
-1. It adopts the window's Lease, or takes a free one.
-2. It revokes the tester (memberships and sessions, so dev-worker-4's browser session dies with it).
-3. It revokes and removes, by ID, every live agent whose start job was added by relay-e2e-admin
-   (`cluster_start_jobs.actor_id`; never by name). Removal deletes the workspace. It waits for
-   `deletedAt`.
-4. It revokes relay-e2e-admin last.
-5. It ends both accounts' Keycloak SSO sessions and releases the Lease.
+**close** may run at any time later, including after a crash. It takes the Lease under its own holder,
+`close-<hex>-<end>`:
+- From an open window it takes over, but never past that window's hard end, however often `close` runs.
+- From a free or expired Lease it holds it for at most 15 minutes.
+- It refuses (rc 7) while another close or the reaper holds the Lease. Run it again.
+- It also refuses once a window's hard end is less than a minute away. The reaper then revokes both
+  accounts within 5 minutes of the Lease expiring; run `close` after that to finish the agents.
 
-Exit codes: 3 means a revoke was not confirmed; run `revoke` (no Lease check) NOW. 1 means a step
-failed; run `close` again.
+Every step runs even if an earlier one fails. Each step first re-checks that this close still holds the
+Lease; once it does not, the holder that took it over owns the roles. The steps:
+1. It revokes the tester (memberships and sessions, so dev-worker-4's browser session dies with it).
+2. It finds every agent whose start job relay-e2e-admin added (`cluster_start_jobs.actor_id`; never by
+   name) and that is not fully deleted.
+   - An agent whose removal is not queued yet gets `revoke`, by ID: the grant is withdrawn, then the
+     agent is removed and its workspace deleted.
+   - Then it waits up to 5 minutes until the database shows each agent fully deleted. That is Relay's
+     own "deleted": no operation in state `unknown`, and either a succeeded stop/destroy or a destroyed
+     environment. `removed_at` is only set when removal is queued, and the agent list API is capped at
+     200 rows, so neither proves deletion.
+3. It revokes relay-e2e-admin last.
+4. It ends both accounts' Keycloak SSO sessions and releases the Lease.
+
+Every revoke works from the pinned subjects, so it needs neither Keycloak nor OpenBao. `revoke` (no
+Lease check) needs only kubectl.
+
+**The bound.** A role can stand for at most the window's hard end (deadline + 15 minutes), plus the
+reaper's period (5 minutes) and its 3-minute hold. A close after a crash can re-grant admin, to remove the
+agents, for at most 15 minutes plus the same reaper margin.
+
+Exit codes:
+- 3: a revoke was not confirmed. Run `revoke` NOW.
+- 7: the Lease is not this run's. Retry later; the holder or the reaper finishes.
+- 1: a step failed, for example agents not yet fully deleted. Run `close` again.
 
 **Spend.** The flow makes one model turn ("PONG") through the agent's Router key. Cluster Router keys
 have no token cap, so keep the prompt to one turn. Report anything beyond that.

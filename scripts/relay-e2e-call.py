@@ -16,8 +16,8 @@ OPs (the allowlist; nothing else is reachable). The installation, channel and ag
                                         or cancelled, or --wait-s passes
     revoke-agent CLUSTER WORKER --operation-id UUID
                                         POST /api/clusters/agents/WORKER/revoke (withdraw the grant, then remove the
-                                        agent and delete its workspace), then poll the agent list until the row has
-                                        deletedAt, or --wait-s passes
+                                        agent and delete its workspace); the window confirms the deletion from the
+                                        database
     agents CLUSTER                      GET /api/clusters/INSTALLATION/agents (the fields below only)
 CLUSTER is a name in INSTALLATIONS; nothing else is accepted.
 
@@ -79,10 +79,6 @@ def find_job(jobs, job_id):
     return next((j for j in items(jobs) if j.get("jobId") == job_id), None)
 
 
-def find_agent(agents, worker_id):
-    return next((a for a in items(agents) if a.get("workerId") == worker_id), None)
-
-
 def add_agent(c, installation: str, op_id: str, wait_s: int) -> tuple[int, dict]:
     st, job = c.api("POST", f"/api/clusters/{installation}/agents",
                     {"operationId": op_id, "name": AGENT_NAME, "channelId": CHANNEL})
@@ -104,24 +100,18 @@ def add_agent(c, installation: str, op_id: str, wait_s: int) -> tuple[int, dict]
     return (0 if cur.get("state") == "running" else 1), out
 
 
-def revoke_agent(c, installation: str, worker: str, op_id: str, wait_s: int) -> tuple[int, dict]:
+def revoke_agent(c, worker: str, op_id: str) -> tuple[int, dict]:
+    """Only the POST. The caller (relay-e2e-window.py) confirms the teardown from the database: the agent list is
+    capped at 200 rows, so a worker missing from it proves nothing."""
     st, view = c.api("POST", f"/api/clusters/agents/{worker}/revoke", {"operationId": op_id})
     out = {"op": "revoke-agent", "status": st, "agent": pick(view, AGENT_FIELDS)}
     if st != 200:
         out["error"] = view if isinstance(view, dict) else None
         return 1, out
-    deadline = time.monotonic() + wait_s
-    cur = view
-    while not (isinstance(cur, dict) and cur.get("deletedAt")) and time.monotonic() < deadline:
-        time.sleep(POLL_S)
-        st, agents = c.api("GET", f"/api/clusters/{installation}/agents")
-        if st == 200:
-            cur = find_agent(agents, worker)
-            if cur is None:  # no longer listed at all: gone
-                out["agent"] = {"workerId": worker, "listed": False}
-                return 0, out
-    out["agent"] = pick(cur, AGENT_FIELDS)
-    return (0 if isinstance(cur, dict) and cur.get("deletedAt") else 1), out
+    if not isinstance(view, dict) or view.get("workerId") != worker:
+        out["error"] = "the answer is not this agent"
+        return 1, out
+    return 0, out
 
 
 def main() -> int:
@@ -140,7 +130,6 @@ def main() -> int:
     a2.add_argument("cluster", choices=sorted(INSTALLATIONS))
     a2.add_argument("worker")
     a2.add_argument("--operation-id", required=True)
-    a2.add_argument("--wait-s", type=int, default=300)
     a = p.parse_args()
     for v in (getattr(a, "operation_id", None), getattr(a, "worker", None)):
         if v is not None and not UUID_RE.match(v):
@@ -168,7 +157,7 @@ def main() -> int:
         elif a.op == "add-agent":
             rc, out = add_agent(c, INSTALLATIONS[a.cluster], a.operation_id, a.wait_s)
         else:
-            rc, out = revoke_agent(c, INSTALLATIONS[a.cluster], a.worker, a.operation_id, a.wait_s)
+            rc, out = revoke_agent(c, a.worker, a.operation_id)
     except m.Fail as e:
         out, rc = {"op": a.op, "error": str(e)}, 2
     finally:

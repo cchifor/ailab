@@ -21,13 +21,16 @@ Two automation accounts, neither holding any Relay membership at rest (docs/runb
     python scripts/relay-e2e-window.py revoke                       emergency: both accounts to 0 memberships,
                                                                     0 sessions, Keycloak SSO ended (no Lease check)
 
-open: preflight (release live and rolled out, installation active and unpaused with a free slot, no live agent
-of this identity, reaper healthy, both accounts at 0/0) -> take the fenced Lease `relay-e2e-window` until the
-deadline -> admin for relay-e2e-admin -> operator for the tester -> after --add-delay-s (dev-worker-4 signs in and
-watches) add pw-validate-1 and wait for it to run.
-close (also after a crash, any time later): adopt or take the Lease -> tester to 0/0 (its browser sessions die) ->
-revoke and remove every live agent this identity added, BY ID (cluster_start_jobs.actor_id), and wait for
-deletedAt -> relay-e2e-admin to 0/0 -> Keycloak SSO ended for both -> release the Lease.
+open: preflight (the pinned accounts, the reaper's function naming both, the reaper's last success, the release live
+and rolled out, a ready cluster with a free agent slot, no agent of an earlier window short of deleted, both accounts
+at 0/0) -> take the fenced Lease `relay-e2e-window` until the deadline (holder window-<hex>-<deadline + 15 min>) ->
+admin for relay-e2e-admin -> operator for the tester -> after --add-delay-s (dev-worker-4 signs in and watches) add
+pw-validate-1 and wait for it to run. Every step re-checks that it still holds the Lease.
+close (also after a crash, any time later): take the Lease under its own holder (from an open window, never past its
+hard end; never from another close or the reaper) -> tester to 0/0 (its browser sessions die) -> revoke every agent
+this identity added that is still live, BY ID (cluster_start_jobs.actor_id), then wait until the database shows each
+one fully deleted -> relay-e2e-admin to 0/0 -> Keycloak SSO ended for both -> release the Lease. Every step re-checks
+the Lease first; a successor that took it owns the roles.
 
 If the workstation dies inside a window, the Lease expires at the deadline and the in-cluster reaper
 (relay/relay-e2e-reaper, every 5 min) deletes both accounts' memberships and sessions. The agent then loses its
@@ -58,6 +61,11 @@ ISSUER = "https://id.chifor.me/realms/relay"
 REALM = "relay"
 ADMIN_EMAIL = "relay-e2e-admin@ailab.invalid"  # registrationEmailAsUsername: username == email; .invalid
 TESTER_EMAIL = "relay-e2e-tester@ailab.invalid"
+# The Keycloak user ids, pinned: ops.relay_e2e_reap (setup.sql) holds the same two subjects as literals, and every
+# revoke here works from these, so a close needs neither Keycloak nor OpenBao to strip both roles. A recreated
+# account (new id) is refused by `open` until this file and setup.sql both name it.
+ADMIN_UID = "5690197d-9bee-48aa-8ca3-a6c8e526bca1"
+TESTER_UID = "a5ec54fd-e714-4ebb-a239-719534e11775"
 ADMIN_NAME = "relay-e2e-admin (automation)"  # relay-e2e-call.py EXPECTED_NAME
 TESTER_NAME = "relay-e2e-tester (Playwright)"
 BAO_PATH = "relay/e2e-admin-oidc"  # mount af; not under any dev-worker policy
@@ -71,8 +79,10 @@ AGENT_NAME = "pw-validate-1"  # relay-e2e-call.py pins the same
 LEASE = "relay-e2e-window"
 REAPER_CRONJOB = "relay-e2e-reaper"
 IMAGE = "python:3.13-bookworm@sha256:073ffebb96ae4d0ed73ccad59f08c47bd84af8a79f5258130f8458ac50ad9ff4"
-MAX_MINUTES = 45  # the whole window, from the Lease to the deadline; no extensions
-CLEANUP_S = 900  # what close may spend: revokes, agent removal (<= 300 s wait), SSO
+MAX_MINUTES = 45  # the window, from the Lease to its deadline; no extensions
+CLEANUP_S = 900  # what one close may hold the Lease for. A close of an open window never holds it past the
+#                  window's HARD END = deadline + CLEANUP_S (encoded in the holder name), however often it runs.
+TEARDOWN_WAIT_S = 300  # how long close waits for Relay to finish deleting the agents' workspaces
 REVOKED = "0 memberships, 0 sessions"
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 NS = uuid.UUID("6f0c1a52-6a0e-4c1e-9f55-2c3f0e0e2e2e")  # operation ids derived from it are stable on retry
@@ -90,7 +100,17 @@ class Refused(Exception):
 
 
 def log(msg: str) -> None:
-    print(f"relay-e2e-window: {msg}", file=sys.stderr, flush=True)
+    try:  # reporting must never abort the cleanup that revokes the roles
+        print(f"relay-e2e-window: {msg}", file=sys.stderr, flush=True)
+    except (OSError, ValueError):
+        pass
+
+
+def emit(obj) -> None:
+    try:
+        print(json.dumps(obj, indent=1), flush=True)
+    except (OSError, ValueError):
+        pass
 
 
 # ---------------------------------------------------------------- bounded subprocesses
@@ -147,6 +167,9 @@ def subject_of(uid: str) -> str:
     return f"{ISSUER}|{uid}"
 
 
+ADMIN_SUBJECT, TESTER_SUBJECT = subject_of(ADMIN_UID), subject_of(TESTER_UID)
+
+
 def create_user(email: str, last: str) -> str:
     """Refuses an existing username: realm sign-up is open, so an account found under this name is never adopted."""
     if kc_user_id(email):
@@ -164,8 +187,8 @@ def set_password(uid: str, pw: str) -> None:
 
 def admin_creds() -> dict:
     d = json.loads(bao(f"bao kv get -mount=af -format=json {BAO_PATH}"))["data"]["data"]
-    if d.get("username") != ADMIN_EMAIL or not re.fullmatch(re.escape(ISSUER) + r"\|" + UUID, d.get("subject", "")):
-        raise SystemExit("relay-e2e-window: the stored e2e-admin username or subject is malformed")
+    if d.get("username") != ADMIN_EMAIL or d.get("subject") != ADMIN_SUBJECT:
+        raise SystemExit("relay-e2e-window: the stored e2e-admin username or subject is not the pinned one")
     return d
 
 
@@ -256,22 +279,38 @@ def end_sso(uid: str) -> None:
     kc("create", f"users/{uid}/logout", "-r", REALM)
 
 
-def live_agents(admin_subject: str) -> list[dict]:
-    """Every agent this identity added that is not removed: the ONLY agents close may touch (by ID)."""
+# An agent is DONE when it is removed and its environment is gone: Relay's own "deleted" (lifecycle.ts agentState):
+# no operation in state unknown, and a succeeded stop/destroy or a destroyed environment. removed_at alone is set
+# when removal is QUEUED, so it is not enough.
+UNDONE = (
+    "w.removed_at IS NULL OR (w.current_environment_id IS NOT NULL AND ("
+    " EXISTS (SELECT 1 FROM agent_environment_operations o WHERE o.environment_id = w.current_environment_id"
+    "   AND o.kind <> 'observe' AND o.state = 'unknown')"
+    " OR NOT (EXISTS (SELECT 1 FROM agent_environments e WHERE e.tenant_id = w.tenant_id"
+    "   AND e.id = w.current_environment_id AND e.state = 'destroyed')"
+    "   OR EXISTS (SELECT 1 FROM agent_environment_operations o WHERE o.environment_id = w.current_environment_id"
+    "   AND o.kind IN ('stop','destroy') AND o.state = 'succeeded'))))"
+)
+
+
+def undone_agents() -> list[dict]:
+    """Every agent relay-e2e-admin added that is not fully deleted: the ONLY agents close may touch (by ID)."""
     out = psql(
         "SELECT coalesce(json_agg(json_build_object('workerId', w.id, 'name', w.name, 'jobId', j.id, "
-        "'installationId', w.installation_id, 'jobState', j.state) ORDER BY j.created_at), '[]') "
+        "'installationId', w.installation_id, 'removed', w.removed_at IS NOT NULL) ORDER BY j.created_at), '[]') "
         "FROM cluster_start_jobs j JOIN workers w ON w.id = j.worker_id AND w.tenant_id = j.tenant_id "
-        "WHERE j.actor_id = (SELECT id FROM users WHERE subject=:'subject') AND w.removed_at IS NULL",
-        subject=admin_subject)
+        "WHERE j.actor_id = (SELECT id FROM users WHERE subject=:'subject') AND (" + UNDONE + ")",
+        subject=ADMIN_SUBJECT)
     return json.loads(out or "[]")
 
 
-# ---------------------------------------------------------------- the Lease (relay_operator_session's, renamed)
+# ---------------------------------------------------------------- the Lease
+# relay_operator_session's fenced protocol (resourceVersion-conditioned writes, expires-at annotation), which the
+# reaper's lease.py shares, on this window's own Lease. The holder name carries the hard end: "<kind>-<hex>-<epoch>".
 def lease_tools():
     sys.path.insert(0, str(HERE))
     import relay_operator_session as ros  # noqa: E402
-    ros.LEASE = LEASE  # the same fenced protocol, on this window's own Lease (the reaper takes it the same way)
+    ros.LEASE = LEASE
 
     def unused(*_a, **_k):
         raise RuntimeError("not used by the e2e window")
@@ -279,6 +318,54 @@ def lease_tools():
                 kubectl=lambda args, stdin=None, timeout=60, check=True: run(CTX + list(args), stdin, check, timeout),
                 docker=unused, git_show=unused, git_is_reviewed=unused)
     return ros, o
+
+
+def holder_end(holder: str) -> float:
+    try:
+        return float(holder.rsplit("-", 1)[1])
+    except (IndexError, ValueError):
+        return 0.0
+
+
+class Lease:
+    def __init__(self, ros, o):
+        self.ros, self.o = ros, o
+
+    def current(self) -> tuple[str, float, dict | None]:
+        cur = self.ros._lease_get(self.o)
+        return (self.ros._lease_holder(cur) if cur else ""), (self.ros._lease_exp(cur) if cur else 0.0), cur
+
+    def take(self, me: str, expires_at: float, adopt_window: bool = False) -> bool:
+        """Conditional on resourceVersion. Takes an absent, released or expired Lease; with adopt_window also a
+        live one held by an OPEN window (close takes over from open). Never another close or the reaper."""
+        try:
+            holder, _, cur = self.current()
+            now = time.time()
+            if cur is None:
+                self.o.kubectl(["create", "-f", "-"], stdin=self.ros._lease_doc(me, expires_at, now), timeout=30)
+            elif self.ros._lease_expired(cur, now) or (adopt_window and holder.startswith("window-")):
+                self.o.kubectl(["replace", "-f", "-"], timeout=30, stdin=self.ros._lease_doc(
+                    me, expires_at, now, cur["metadata"]["resourceVersion"]))
+            else:
+                return False
+            return self.mine(me)
+        except BaseException:  # noqa: BLE001 - a conflict, a timeout: not taken
+            return False
+
+    def mine(self, me: str) -> bool:
+        """Checked before EVERY grant and revoke: a successor (another close, the reaper, a new window) owns the
+        roles once it holds the Lease."""
+        try:
+            holder, exp, _ = self.current()
+            return holder == me and time.time() < exp
+        except BaseException:  # noqa: BLE001
+            return False
+
+    def release(self, me: str) -> None:
+        try:
+            self.ros.lease_release(self.o, me)
+        except BaseException as e:  # noqa: BLE001 - it expires on its own
+            log(f"Lease release failed ({type(e).__name__}); it expires on its own")
 
 
 # ---------------------------------------------------------------- the admin calls
@@ -293,7 +380,10 @@ def call(username: str, password: str, *op: str, timeout: float = 600) -> tuple[
     except subprocess.TimeoutExpired:
         run(["docker", "rm", "-f", container], check=False, timeout=75)
         return 1, {"op": op[0], "error": f"timed out after {timeout:.0f}s"}
-    sys.stderr.write(p.stderr.decode("utf-8", "replace"))
+    try:
+        sys.stderr.write(p.stderr.decode("utf-8", "replace"))
+    except (OSError, ValueError):
+        pass
     try:
         out = json.loads(p.stdout.decode().strip().splitlines()[-1])
     except (ValueError, IndexError):
@@ -302,8 +392,22 @@ def call(username: str, password: str, *op: str, timeout: float = 600) -> tuple[
 
 
 # ---------------------------------------------------------------- preflight (read-only)
-def preflight(expect_release: str, admin_subject: str, cluster: str) -> dict:
+def preflight(expect_release: str, cluster: str) -> dict:
     facts: dict = {}
+    for email, uid in ((ADMIN_EMAIL, ADMIN_UID), (TESTER_EMAIL, TESTER_UID)):
+        if kc_user_id(email) != uid:
+            raise Refused(f"{email} is not the pinned Keycloak user {uid} (recreated? update this script and "
+                          "setup.sql, then re-run the reaper setup)")
+    src = psql("SELECT coalesce(string_agg(prosrc, ''), '') FROM pg_proc WHERE proname = 'relay_e2e_reap'")
+    if f"'{ADMIN_SUBJECT}'" not in src or f"'{TESTER_SUBJECT}'" not in src:
+        raise Refused("ops.relay_e2e_reap is missing or does not name both pinned accounts: run "
+                      "scripts/relay-operator-reaper-setup.py from a checkout with the current setup.sql")
+    cj = json.loads(run(CTX + ["-n", "relay", "get", "cronjob", REAPER_CRONJOB, "-o", "json"]))
+    last = (cj.get("status") or {}).get("lastSuccessfulTime")
+    age = time.time() - calendar.timegm(time.strptime(last, "%Y-%m-%dT%H:%M:%SZ")) if last else None
+    facts["reaperLastSuccessAgeS"] = None if age is None else int(age)
+    if cj["spec"].get("suspend") or age is None or age > 900:
+        raise Refused(f"the reaper is not healthy (suspended={cj['spec'].get('suspend')}, last success {last})")
     d = json.loads(run(CTX + ["-n", "relay", "get", "deploy", "relay", "-o", "json"]))
     release = ((d["spec"]["template"]["metadata"].get("annotations") or {}).get("chifor.me/release") or "")
     st = d.get("status") or {}
@@ -314,30 +418,27 @@ def preflight(expect_release: str, admin_subject: str, cluster: str) -> dict:
     if not (st.get("observedGeneration") == d["metadata"]["generation"] and st.get("updatedReplicas") == want
             and st.get("availableReplicas") == want and not st.get("unavailableReplicas")):
         raise Refused("the relay Deployment is still rolling out")
-    # Agent slots are the DEFINITION's slots (s01..s04; s00 is the canary slot), each enabled and not draining;
-    # every live agent of the installation holds one (a failed start that was never removed included).
-    env = psql("SELECT e.lifecycle || ',' || (e.paused_at IS NOT NULL) || ',' || "
+    # Best effort: Relay's own admission (capacity.ts) also counts physical and storage reservations, and refuses
+    # cleanly; this only avoids granting roles for a cluster that is visibly full or not ready. Agent slots are the
+    # DEFINITION's (s01..s04; s00 is the canary slot), each enabled and not draining; every agent of the
+    # installation that is not fully deleted holds one (a failed start never removed, a pending teardown).
+    env = psql("SELECT e.lifecycle || ',' || (e.paused_at IS NOT NULL) || ',' || coalesce(e.readiness, '') || ',' || "
                "(SELECT count(*) FROM jsonb_array_elements(e.definition->'slots') d JOIN cluster_slots s "
                " ON s.installation_id = e.installation_id AND s.name = d->>'name' "
                " AND s.state = 'enabled' AND NOT s.draining) || ',' || "
-               "(SELECT count(*) FROM workers w WHERE w.installation_id = e.installation_id AND w.removed_at IS NULL) "
+               "(SELECT count(*) FROM workers w WHERE w.installation_id = e.installation_id AND (" + UNDONE + ")) "
                "FROM cluster_environments e WHERE e.installation_id = :'inst'", inst=INSTALLATIONS[cluster])
-    lifecycle, paused, slots, live = (env.split(",") + ["", "", "0", "0"])[:4]
+    lifecycle, paused, readiness, slots, held = (env.split(",") + ["", "", "", "0", "0"])[:5]
     facts["installation"] = {"cluster": cluster, "lifecycle": lifecycle, "paused": paused == "true",
-                             "agentSlots": int(slots or 0), "liveAgents": int(live or 0)}
-    if lifecycle != "active" or paused == "true" or int(slots or 0) <= int(live or 0):
+                             "readiness": readiness, "agentSlots": int(slots or 0), "slotsHeld": int(held or 0)}
+    if lifecycle != "active" or paused == "true" or readiness != "ready" or int(slots or 0) <= int(held or 0):
         raise Refused(f"{cluster} cannot take an agent: {facts['installation']}")
-    mine = live_agents(admin_subject)
+    mine = undone_agents()
     if mine:
-        raise Refused(f"{len(mine)} agent(s) of an earlier window still live; run `close` first: {mine}")
-    if psql("SELECT count(*) FROM pg_proc WHERE proname = 'relay_e2e_reap'") != "1":
-        raise Refused("the reaper's database function is missing: run scripts/relay-operator-reaper-setup.py")
-    cj = json.loads(run(CTX + ["-n", "relay", "get", "cronjob", REAPER_CRONJOB, "-o", "json"]))
-    last = (cj.get("status") or {}).get("lastSuccessfulTime")
-    age = time.time() - calendar.timegm(time.strptime(last, "%Y-%m-%dT%H:%M:%SZ")) if last else None
-    facts["reaperLastSuccessAgeS"] = None if age is None else int(age)
-    if cj["spec"].get("suspend") or age is None or age > 900:
-        raise Refused(f"the reaper is not healthy (suspended={cj['spec'].get('suspend')}, last success {last})")
+        raise Refused(f"{len(mine)} agent(s) of an earlier window not fully deleted; run `close` first: {mine}")
+    for s in (ADMIN_SUBJECT, TESTER_SUBJECT):
+        if counts(s) != REVOKED:
+            raise Refused(f"{s} holds a role or a session outside any window; run `close` (or `revoke`) first")
     return facts
 
 
@@ -346,81 +447,89 @@ def open_window(expect_release: str, minutes: int, add_delay_s: int = 120, clust
     if not 10 <= minutes <= MAX_MINUTES or not 0 <= add_delay_s <= 600:
         log(f"--minutes must be 10..{MAX_MINUTES} and --add-delay-s 0..600")
         return 2
-    ros, o = lease_tools()
-    c = admin_creds()
-    admin_subject, admin_uid, username = c["subject"], c["keycloak_user_id"], c["username"]
-    tester_uid = kc_user_id(TESTER_EMAIL)
-    if not tester_uid:
-        log("no tester account; run provision-tester and the shim first")
-        return 2
-    tester_subject = subject_of(tester_uid)
     try:
-        facts = preflight(expect_release, admin_subject, cluster)
+        facts = preflight(expect_release, cluster)
+        c = admin_creds()
     except Refused as e:
         log(f"refused: {e}")
         return 2
-    window = "window-" + secrets.token_hex(6)
+    lease = Lease(*lease_tools())
     deadline = time.time() + minutes * 60
-    try:
-        ros.lease_acquire(o, window, deadline)
-    except (ros.LeaseLost, SystemExit) as e:
-        log(f"{e}; refusing (another window, a close or the reaper holds the Lease)")
+    me = f"window-{secrets.token_hex(6)}-{int(deadline + CLEANUP_S)}"
+    if not lease.take(me, deadline):
+        log("refusing: the Lease is held (another window, a close or the reaper)")
         return 7
-    result = {"window": window, "deadline": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(deadline)),
-              "preflight": facts}
+    result = {"window": me, "cluster": cluster,
+              "deadline": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(deadline)), "preflight": facts}
+
+    def owned():
+        if not lease.mine(me):
+            raise SystemExit("the Lease is no longer this window's (a close or the reaper took it); stopping")
     try:
-        for s in (admin_subject, tester_subject):
-            orphan = revoke(s)
-            if orphan != REVOKED:
-                raise SystemExit(f"orphan authority not cleared ({orphan})")
-        grant(admin_subject, ADMIN_NAME, "admin")
-        log(f"relay-e2e-admin is admin until the window closes ({counts(admin_subject)})")
+        owned()
+        grant(ADMIN_SUBJECT, ADMIN_NAME, "admin")
+        log(f"relay-e2e-admin is admin until the window closes ({counts(ADMIN_SUBJECT)})")
+        owned()
         # The tester BEFORE the agent: dev-worker-4 signs in and watches the row go Starting -> Running.
-        grant(tester_subject, TESTER_NAME, "operator")
-        result["tester"] = {"role": role_of(tester_subject), "email": TESTER_EMAIL}
+        grant(TESTER_SUBJECT, TESTER_NAME, "operator")
+        result["tester"] = {"role": role_of(TESTER_SUBJECT), "email": TESTER_EMAIL}
         log(f"tester is operator; adding {AGENT_NAME} in {add_delay_s} s (dev-worker-4 signs in meanwhile)")
         time.sleep(add_delay_s)
-        op_id = str(uuid.uuid5(NS, window + "/add"))
-        rc, out = call(username, c["password"], "add-agent", cluster, "--operation-id", op_id, "--wait-s", "420")
+        owned()
+        op_id = str(uuid.uuid5(NS, me + "/add"))
+        rc, out = call(c["username"], c["password"], "add-agent", cluster, "--operation-id", op_id, "--wait-s", "420")
         result["add"] = out
         if rc != 0:
-            raise SystemExit(f"add-agent did not reach running (rc {rc}): {json.dumps(out)[:400]}")
-        print(json.dumps(result, indent=1))
+            raise SystemExit(f"add-agent did not reach running (rc {rc})")
+        emit(result)
         log(f"window open until {result['deadline']}; run `close` when dev-worker-4 reports done "
-            "(the reaper revokes both accounts at the deadline regardless)")
+            "(the reaper revokes both accounts after the deadline regardless)")
         return 0
-    except BaseException as e:  # noqa: BLE001 - any failure after the Lease (Ctrl-C included): close what opened
+    except BaseException as e:  # noqa: BLE001 - any failure after the Lease (Ctrl-C, a broken pipe): close first
+        c = None
         log(f"open failed ({type(e).__name__}: {e}); closing the window")
-        print(json.dumps(result, indent=1))
-        rc = close_window(holder=window)
-        return rc if rc == 3 else 1
+        rc = close_window(lease=lease, adopt=me)
+        emit(result)
+        return rc if rc in (3, 7) else 1
     finally:
         c = None
 
 
-def close_window(holder: str | None = None) -> int:
-    """Never stops early: every step runs, a failed one only sets rc. The admin is revoked last, always."""
-    ros, o = lease_tools()
-    admin_uid, tester_uid = kc_user_id(ADMIN_EMAIL), kc_user_id(TESTER_EMAIL)
-    if not admin_uid:
-        log("no e2e-admin account; nothing to close")
-        return 0
-    admin_subject = subject_of(admin_uid)
-    if holder is None:
-        cur = ros._lease_get(o)
-        h = ros._lease_holder(cur) if cur else ""
-        holder = h if h.startswith("window-") and not ros._lease_expired(cur, time.time()) else \
-            "close-" + secrets.token_hex(6)
-    owned = ros.lease_secure(o, holder, CLEANUP_S)
-    if owned is not True:
-        log("the Lease is " + ("held by another holder (the reaper holds it for <= 3 min; retry)"
-                               if owned is False else "in an unknown state") + "; not closing")
+def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
+    """Every step runs even when an earlier one fails, and each grant or revoke first re-checks that this close
+    still holds the Lease. Order: the tester, the agents (by ID), the admin last, Keycloak SSO, the Lease."""
+    lease = lease or Lease(*lease_tools())
+    now = time.time()
+    try:
+        holder, exp, _ = lease.current()
+    except BaseException as e:  # noqa: BLE001
+        log(f"cannot read the Lease ({type(e).__name__}); not closing (run `revoke` if a role must go NOW)")
+        return 7
+    live = holder and now < exp
+    if live and holder.startswith("window-") and (adopt is None or holder == adopt):
+        end = min(now + CLEANUP_S, holder_end(holder))  # never past the window's hard end, however often run
+    elif not live:
+        end = now + CLEANUP_S
+    else:
+        log(f"the Lease is held by {holder!r} (another close, or the reaper for <= 3 min); not closing; retry")
+        return 7
+    if end - now < 60:
+        log("the window's hard end has passed: the reaper revokes both accounts within 5 min of the Lease "
+            "expiring; run `close` again after that to remove the agents")
+        return 7
+    me = f"close-{secrets.token_hex(6)}-{int(end)}"
+    if not lease.take(me, end, adopt_window=True):
+        log("could not take the Lease (a race); not closing; retry")
         return 7
     rc = 0
-    report: dict = {"holder": holder}
+    report: dict = {"holder": me}
 
     def step(name, fn):
         nonlocal rc
+        if not lease.mine(me):
+            log(f"{name}: skipped, the Lease is no longer this close's (its successor owns the roles)")
+            rc = 7 if rc != 3 else rc
+            return None
         try:
             return fn()
         except BaseException as e:  # noqa: BLE001 - report it and go on to the next step
@@ -429,86 +538,95 @@ def close_window(holder: str | None = None) -> int:
             return None
 
     # 1. the tester first: its browser sessions die with its role
-    if tester_uid:
-        report["tester"] = step("tester revoke", lambda: revoke(subject_of(tester_uid)))
-        if report["tester"] != REVOKED:
-            rc = 3
-    # 2. every live agent this identity added, by ID; the identity must be admin for the call
-    agents = step("agent lookup", lambda: live_agents(admin_subject))
+    report["tester"] = step("tester revoke", lambda: revoke(TESTER_SUBJECT))
+    if report["tester"] != REVOKED and rc != 7:
+        rc = 3
+    # 2. every agent relay-e2e-admin added that is not fully deleted, by ID
+    agents = step("agent lookup", undone_agents)
     report["agentsBefore"] = agents
-    if agents:
-        def remove_all():
+    names = {v: k for k, v in INSTALLATIONS.items()}
+    if agents and any(not a.get("removed") for a in agents):
+        def revoke_live():
             nonlocal rc
             c = admin_creds()
-            if role_of(admin_subject) != "admin":
-                grant(admin_subject, ADMIN_NAME, "admin")
-            names = {v: k for k, v in INSTALLATIONS.items()}
+            if role_of(ADMIN_SUBJECT) != "admin":
+                grant(ADMIN_SUBJECT, ADMIN_NAME, "admin")
             for a in agents:
+                if a.get("removed"):
+                    continue  # removal already queued: only wait for it below
                 cluster = names.get(a.get("installationId"))
                 if cluster is None:  # never: open adds only on a pinned cluster; refuse rather than guess
                     log(f"agent {a['workerId']} is on an unpinned installation; not touching it")
                     rc = rc or 1
                     continue
-                op_id = str(uuid.uuid5(NS, a["workerId"] + "/revoke"))
+                if not lease.mine(me):
+                    raise SystemExit("the Lease is no longer this close's")
                 arc, out = call(c["username"], c["password"], "revoke-agent", cluster, a["workerId"],
-                                "--operation-id", op_id, "--wait-s", "300")
+                                "--operation-id", str(uuid.uuid5(NS, a["workerId"] + "/revoke")))
                 report.setdefault("revoked", []).append(out)
                 if arc != 0:
                     rc = rc or 1
-        step("agent removal", remove_all)
-    report["agentsAfter"] = step("agent readback", lambda: live_agents(admin_subject))
+        step("agent revoke", revoke_live)
+    if agents:
+        def wait_deleted():
+            deadline = time.time() + TEARDOWN_WAIT_S
+            left = undone_agents()
+            while left and time.time() < deadline and lease.mine(me):
+                time.sleep(10)
+                left = undone_agents()
+            return left
+        report["agentsAfter"] = step("teardown wait", wait_deleted)
+    else:
+        report["agentsAfter"] = agents
     if report["agentsAfter"] != []:
         rc = rc or 1
-        log("agents may still be live: run `close` again (revoking the admin below still withdraws their authority)")
+        log("agents not fully deleted yet: run `close` again (revoking the admin below still withdraws their "
+            "authority; Relay finishes the teardown on its own)")
     # 3. the admin last: nothing it approved may outlive the window
-    report["admin"] = step("admin revoke", lambda: revoke(admin_subject))
-    if report["admin"] != REVOKED:
+    report["admin"] = step("admin revoke", lambda: revoke(ADMIN_SUBJECT))
+    if report["admin"] != REVOKED and rc != 7:
         rc = 3
-    for uid in (admin_uid, tester_uid):
-        if uid:
-            step("Keycloak logout", lambda uid=uid: end_sso(uid))
-    step("Lease release", lambda: ros.lease_release(o, holder))
-    print(json.dumps(report, indent=1))
+    for uid in (ADMIN_UID, TESTER_UID):
+        step("Keycloak logout", lambda uid=uid: end_sso(uid))
+    lease.release(me)
+    emit(report)
     if rc == 3:
         log("REVOKE NOT CONFIRMED: run `relay-e2e-window.py revoke` NOW")
     return rc
 
 
 def status() -> int:
-    ros, o = lease_tools()
-    admin_uid, tester_uid = kc_user_id(ADMIN_EMAIL), kc_user_id(TESTER_EMAIL)
-    if not admin_uid:
-        raise SystemExit("relay-e2e-window: no e2e-admin account yet (provision-admin)")
-    admin_subject = subject_of(admin_uid)
-    cur = ros._lease_get(o)
+    lease = Lease(*lease_tools())
+    holder, exp, _ = lease.current()
     cj = json.loads(run(CTX + ["-n", "relay", "get", "cronjob", REAPER_CRONJOB, "-o", "json", "--ignore-not-found"])
                     or b"{}")
-    out = {
-        "lease": {"holder": ros._lease_holder(cur) if cur else None,
-                  "expiresAt": ros._lease_exp(cur) if cur else None},
-        "admin": {"counts": counts(admin_subject), "role": role_of(admin_subject)},
-        "tester": ({"counts": counts(subject_of(tester_uid)), "role": role_of(subject_of(tester_uid))}
-                   if tester_uid else None),
-        "liveAgents": live_agents(admin_subject),
+    src = psql("SELECT coalesce(string_agg(prosrc, ''), '') FROM pg_proc WHERE proname = 'relay_e2e_reap'")
+    emit({
+        "lease": {"holder": holder or None, "expiresAt": exp or None, "live": bool(holder) and time.time() < exp},
+        "admin": {"counts": counts(ADMIN_SUBJECT), "role": role_of(ADMIN_SUBJECT)},
+        "tester": {"counts": counts(TESTER_SUBJECT), "role": role_of(TESTER_SUBJECT)},
+        "agentsNotDeleted": undone_agents(),
         "reaper": {"lastSuccessfulTime": (cj.get("status") or {}).get("lastSuccessfulTime"),
-                   "function": psql("SELECT count(*) FROM pg_proc WHERE proname = 'relay_e2e_reap'")},
-    }
-    print(json.dumps(out, indent=1))
+                   "functionNamesBothAccounts": f"'{ADMIN_SUBJECT}'" in src and f"'{TESTER_SUBJECT}'" in src},
+    })
     return 0
 
 
 def revoke_all() -> int:
-    """Emergency: no Lease, no OpenBao; the accounts are found in Keycloak."""
+    """Emergency: no Lease, no OpenBao; the database revoke needs only kubectl. Keycloak logout is best effort."""
     rc = 0
-    for email in (ADMIN_EMAIL, TESTER_EMAIL):
-        uid = kc_user_id(email)
-        if not uid:
-            continue
-        after = revoke(subject_of(uid))
-        log(f"{email}: {after}")
+    for subject, uid in ((ADMIN_SUBJECT, ADMIN_UID), (TESTER_SUBJECT, TESTER_UID)):
+        try:
+            after = revoke(subject)
+        except SystemExit as e:
+            after = f"failed: {e}"
+        log(f"{subject}: {after}")
         if after != REVOKED:
             rc = 3
-        end_sso(uid)
+        try:
+            end_sso(uid)
+        except SystemExit as e:
+            log(f"Keycloak logout failed for {uid} ({e})")
     return rc
 
 

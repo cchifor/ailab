@@ -4,6 +4,7 @@ against fakes, the call script's parsing, and the reaper manifest's safety prope
 import importlib.util
 import os
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -22,48 +23,54 @@ def load(name, path):
     return m
 
 
-class FakeRos:
-    LeaseLost = RuntimeError
+class FakeLease:
+    """The Lease as close sees it: a holder, an expiry, and whether this process still owns it."""
 
-    def __init__(self, holder="", owned=True):
-        self.holder, self.owned, self.released = holder, owned, []
+    def __init__(self, holder, exp):
+        self.holder, self.exp, self.taken, self.released, self.lose_after = holder, exp, None, [], None
+        self.checks = 0
 
-    def _lease_get(self, _o):
-        return {"spec": {"holderIdentity": self.holder}} if self.holder else None
+    def current(self):
+        return self.holder, self.exp, ({} if self.holder else None)
 
-    def _lease_holder(self, cur):
-        return cur["spec"]["holderIdentity"]
-
-    def _lease_expired(self, _cur, _now):
-        return False
-
-    def lease_secure(self, _o, holder, _s):
-        self.secured = holder
-        return self.owned
-
-    def lease_release(self, _o, holder):
-        self.released.append(holder)
+    def take(self, me, end, adopt_window=False):
+        self.taken = (me, end, adopt_window)
+        self.holder, self.exp = me, end
         return True
+
+    def mine(self, me):
+        self.checks += 1
+        if self.lose_after is not None and self.checks > self.lose_after:
+            return False
+        return self.holder == me and time.time() < self.exp
+
+    def release(self, me):
+        self.released.append(me)
+
+
+AGENT = {"workerId": "11111111-1111-4111-8111-111111111111", "name": "pw-validate-1",
+         "installationId": "df04a441-05c6-48ce-99bf-24a253efb9bf", "removed": False}
 
 
 class Close(unittest.TestCase):
     def setUp(self):
         self.w = load("relay_e2e_window", ROOT / "scripts" / "relay-e2e-window.py")
-        self.events = []
-        self.ros = FakeRos(holder="window-abc")
-        w, ev = self.w, self.events
-        w.lease_tools = lambda: (self.ros, object())
-        w.kc_user_id = lambda email: {w.ADMIN_EMAIL: ADMIN_SUBJECT.split("|")[1],
-                                      w.TESTER_EMAIL: TESTER_SUBJECT.split("|")[1]}[email]
-        self.live = [[{"workerId": "11111111-1111-4111-8111-111111111111", "name": "pw-validate-1",
-                       "installationId": "df04a441-05c6-48ce-99bf-24a253efb9bf"}], []]
-        w.live_agents = lambda s: (ev.append(("live", s)), self.live.pop(0) if self.live else [])[1]
+        w, ev = self.w, []
+        self.events = ev
+        self.lease = FakeLease(f"window-abc-{int(time.time() + 2000)}", time.time() + 1000)
+        w.lease_tools = lambda: (None, None)
+        w.Lease = lambda *_: self.lease
+        w.TEARDOWN_WAIT_S = 0
+        self.undone = [[dict(AGENT)], []]
+        w.undone_agents = lambda: (ev.append(("undone",)), self.undone.pop(0) if len(self.undone) > 1
+                                   else self.undone[0])[1]
         w.revoke = lambda s: (ev.append(("revoke", s)), w.REVOKED)[1]
         w.role_of = lambda s: ""
         w.grant = lambda s, n, r: ev.append(("grant", s, r))
         w.admin_creds = lambda: {"username": w.ADMIN_EMAIL, "password": "x"}
-        w.call = lambda *a, **k: (ev.append(("call",) + a[2:4]), (0, {"op": a[2]}))[1]
+        w.call = lambda *a, **k: (ev.append(("call",) + a[2:5]), (0, {"op": a[2]}))[1]
         w.end_sso = lambda uid: ev.append(("sso", uid))
+        w.emit = lambda obj: None
 
     def order(self):
         return [e[0] if e[0] != "revoke" else ("revoke-admin" if e[1] == ADMIN_SUBJECT else "revoke-tester")
@@ -71,37 +78,59 @@ class Close(unittest.TestCase):
 
     def test_tester_first_agents_by_id_admin_last(self):
         self.assertEqual(self.w.close_window(), 0)
-        self.assertEqual(self.ros.secured, "window-abc")  # adopts the open window's Lease
-        self.assertEqual(self.order(), ["revoke-tester", "live", "grant", "call", "live", "revoke-admin",
+        me, end, adopt = self.lease.taken
+        self.assertTrue(me.startswith("close-") and adopt)  # its own holder, taken over from the window
+        self.assertEqual(self.order(), ["revoke-tester", "undone", "grant", "call", "undone", "revoke-admin",
                                         "sso", "sso"])
-        self.assertIn(("call", "revoke-agent", "ailab-k8s-2"), self.events)
-        self.assertEqual(self.ros.released, ["window-abc"])
+        self.assertIn(("call", "revoke-agent", "ailab-k8s-2", AGENT["workerId"]), self.events)
+        self.assertEqual(self.lease.released, [me])
+
+    def test_close_never_holds_past_the_windows_hard_end(self):
+        hard_end = int(time.time() + 300)
+        self.lease.holder = f"window-abc-{hard_end}"
+        self.w.close_window()
+        self.assertLessEqual(self.lease.taken[1], hard_end)
+
+    def test_after_the_hard_end_close_waits_for_the_reaper(self):
+        self.lease.holder = f"window-abc-{int(time.time() + 30)}"
+        self.assertEqual(self.w.close_window(), 7)
+        self.assertEqual(self.events, [])
+
+    def test_another_close_or_the_reaper_holding_it_refuses_before_anything(self):
+        for h in (f"close-xyz-{int(time.time() + 900)}", "reaper-pod"):
+            self.lease.holder = h
+            self.assertEqual(self.w.close_window(), 7)
+        self.assertEqual(self.events, [])
+
+    def test_a_lost_lease_stops_every_later_grant_and_revoke(self):
+        self.lease.lose_after = 1  # owned for the tester revoke only
+        self.assertEqual(self.w.close_window(), 7)
+        self.assertEqual(self.order(), ["revoke-tester", "sso", "sso"][:1])
+        self.assertNotIn("grant", self.order())
 
     def test_admin_is_revoked_even_when_agent_removal_fails(self):
         def boom(*_a, **_k):
             raise SystemExit("relay unreachable")
         self.w.call = boom
-        a = {"workerId": "11111111-1111-4111-8111-111111111111",
-             "installationId": "df04a441-05c6-48ce-99bf-24a253efb9bf"}
-        self.live = [[a], [a]]
+        self.undone = [[dict(AGENT)]]
         self.assertEqual(self.w.close_window(), 1)
         self.assertEqual(self.order()[-3:], ["revoke-admin", "sso", "sso"])
+
+    def test_a_queued_removal_is_only_waited_for(self):
+        self.undone = [[dict(AGENT, removed=True)], []]
+        self.assertEqual(self.w.close_window(), 0)
+        self.assertNotIn("call", self.order())
+        self.assertNotIn("grant", self.order())
 
     def test_unconfirmed_revoke_is_rc_3(self):
         self.w.revoke = lambda s: "1 memberships, 0 sessions" if s == ADMIN_SUBJECT else self.w.REVOKED
         self.assertEqual(self.w.close_window(), 3)
 
     def test_an_agent_on_an_unpinned_installation_is_never_touched(self):
-        self.live = [[{"workerId": "33333333-3333-4333-8333-333333333333", "installationId": "elsewhere"}],
-                     [{"workerId": "33333333-3333-4333-8333-333333333333", "installationId": "elsewhere"}]]
+        self.undone = [[dict(AGENT, installationId="elsewhere")]]
         self.assertEqual(self.w.close_window(), 1)
         self.assertFalse([e for e in self.events if e[0] == "call"])
         self.assertEqual(self.order()[-3:], ["revoke-admin", "sso", "sso"])
-
-    def test_a_foreign_live_lease_refuses_before_anything(self):
-        self.ros.owned = False
-        self.assertEqual(self.w.close_window(), 7)
-        self.assertEqual(self.events, [])
 
 
 class CallScript(unittest.TestCase):
@@ -112,7 +141,15 @@ class CallScript(unittest.TestCase):
         jobs = {"items": [{"jobId": "a", "state": "running"}, "junk", {"jobId": "b"}]}
         self.assertEqual(self.c.find_job(jobs, "a")["state"], "running")
         self.assertIsNone(self.c.find_job({"jobs": [{"jobId": "a"}]}, "a"))  # only {"items": [...]} is read
-        self.assertIsNone(self.c.find_agent(None, "w"))
+        self.assertIsNone(self.c.find_job(None, "a"))
+
+    def test_revoke_agent_refuses_an_answer_for_another_agent(self):
+        class C:
+            def api(self, method, path, payload=None):
+                return 200, {"workerId": "other"}
+        rc, out = self.c.revoke_agent(C(), "11111111-1111-4111-8111-111111111111",
+                                      "22222222-2222-4222-8222-222222222222")
+        self.assertEqual(rc, 1)
 
     def test_both_scripts_pin_the_same_installation(self):
         w = load("relay_e2e_window_pins", ROOT / "scripts" / "relay-e2e-window.py")
@@ -164,6 +201,8 @@ class Reaper(unittest.TestCase):
         self.assertEqual(self.pod["securityContext"]["runAsNonRoot"], True)
 
     def test_setup_sql_pins_exactly_the_two_accounts(self):
+        w = load("relay_e2e_window_sql", ROOT / "scripts" / "relay-e2e-window.py")
+        self.assertEqual((w.ADMIN_SUBJECT, w.TESTER_SUBJECT), (ADMIN_SUBJECT, TESTER_SUBJECT))
         sql = (REAPER / "setup.sql").read_text()
         fn = sql[sql.index("CREATE OR REPLACE FUNCTION ops.relay_e2e_reap"):]
         for s in (ADMIN_SUBJECT, TESTER_SUBJECT):
