@@ -135,7 +135,10 @@ spec:
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
       # Rollback from v0.20.0 (schema 104). 101-104 are additive, each in one transaction with lock_timeout 10s (read at
-      #   9e84e4d8): 101 widens the cluster_definition_operations.renderer_version CHECK to ('2','3','5'); 102 adds the
+      #   9e84e4d8): 101 widens the cluster_definition_operations.renderer_version CHECK from ('2','3') (099) to
+      #   ('2','3','5'): that column is only the TARGET of an admin renderer-upgrade operation (2->3, 4->5; set only for
+      #   action='renderer', 099:22). Renderer 4 is reached by pairing alone, which writes no such row, so v4
+      #   environments, their operations and pairing again at v4 are unaffected, on v0.20.0 and v0.19.2; 102 adds the
       #   nullable cluster_definition_revisions.release (backfilled) and worker_environments.admitted_definition_revision;
       #   103 CREATEs connect_claims and tenant_connect_policy (RLS), adds nullable owner_id columns and
       #   connectors.admin_managed NOT NULL DEFAULT true, and widens the protected-connector guard; 104 adds nullable
@@ -155,7 +158,9 @@ spec:
       #   receipt, the current bundle and every revision of a v5 environment fail ("Unsupported rendererVersion 5").
       #   In order of preference: (1) roll FORWARD on release/v0.20; (2) on v0.20.0, deny or let expire the open v5
       #   requests and revoke and uninstall the v5 environments, then the image-only re-pin above (pair again at v4,
-      #   8 h, if needed); (3) restore the pre-roll backup at schema 100: the restore point taken just before the roll,
+      #   8 h, if needed). Their rows and revisions stay in the database, so on v0.19.2 any view that renders a
+      #   removed v5 environment's definition (history, revisions) still fails; path (2) accepts that, which is why
+      #   (1) comes first; (3) restore the pre-roll backup at schema 100: the restore point taken just before the roll,
       #   or this roll's EARLIEST backup-database generation (written before migrate; name it here after the roll and
       #   keep a .keep- copy, since the 7-generation rotation prunes it). Then recovery:fence with a FRESH generation
       #   using the v0.19.2 image (v0.20.0's fence demands exactly 1..104), then a reviewed PR re-pins v0.19.2 with the
