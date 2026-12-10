@@ -20,6 +20,14 @@
 #     returned, so the zvol only ever grows toward the LUN size. Sizing for the high-water mark is
 #     the only thing that works here; the same reasoning is why the main PVC went 10Gi -> 20Gi.
 #
+# 40Gi -> 60Gi on 2026-12-10. platform's CI began uploading coverage artifacts on 2026-11-25
+# (coverage-report, *-tiered-coverage, *-unit-coverage: 1.2-2.6 GiB a day, mean ~2). Once the 14-day
+# window filled, the volume sat at 31-33 of 39 GiB, 85% at the evening peak before the midnight
+# cleanup, and KubePersistentVolumeFillingUp fired. Retention was working: nothing on the volume
+# was older than 14 days, and 28.5 of the 28.7 GiB of live artifacts were platform's. At 60Gi the
+# same window is ~55%, with room for a heavier fortnight. Online expansion: qnap-iscsi has
+# allowVolumeExpansion (specpulse-data 5Gi -> 15Gi on 2026-12-09); a PVC never shrinks.
+#
 # RECLAIM POLICY. storageClass qnap-iscsi is Retain, so deleting this PVC leaves the PV and its zvol
 # behind. That is the estate default and it is the safe direction for data, but it does mean an
 # orphaned zvol needs manual cleanup on the NAS if this is ever torn down.
@@ -33,4 +41,4 @@ spec:
   storageClassName: qnap-iscsi
   resources:
     requests:
-      storage: 40Gi
+      storage: 60Gi

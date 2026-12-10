@@ -243,7 +243,7 @@ spec:
         # not fail, it hung. A backup dependency held the forge down for ~4.5h. The USB disk is now
         # off Gitea's critical path entirely.
         #
-        # These paths are the mount of gitea-actions-storage (40Gi qnap-iscsi, actions-storage.yaml),
+        # These paths are the mount of gitea-actions-storage (60Gi qnap-iscsi, actions-storage.yaml),
         # and they intentionally keep the S3 prefix NAMES: the migration copied
         # s3://gitea-actions/actions_artifacts/ -> /data-actions/actions_artifacts/ one-for-one, so
         # the prefix is not duplicated and not renamed. Anything else and Gitea finds no history.
