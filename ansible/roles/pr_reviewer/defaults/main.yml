@@ -246,6 +246,13 @@ pr_reviewer_exclude_globs:
   - tests/fixtures/cluster/v4/collect-runtime.json
   - tests/fixtures/cluster/v4/collect-terminal.json
   - tests/fixtures/cluster/v4/collect-placement.json
+  # relay #871 (renderer v5, 2026-12-10): the same generator's v5 fixtures, 72-151 KB each (499 KB together, over the
+  # cap on their own). The v5 admission contract connector/src/cluster/pod-contract-v5.json is NOT listed: it stays
+  # read in full.
+  - tests/fixtures/cluster/v5/collect.json
+  - tests/fixtures/cluster/v5/collect-runtime.json
+  - tests/fixtures/cluster/v5/collect-terminal.json
+  - tests/fixtures/cluster/v5/collect-placement.json
 pr_reviewer_doc_globs: []
 pr_reviewer_max_comments: 15
 pr_reviewer_max_attempts: 5
