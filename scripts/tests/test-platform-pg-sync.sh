@@ -32,6 +32,9 @@
 #      does not cover sequences) is revoked and audited; and a slot that is DUE for rotation is not
 #      rotated at all while the server refuses connections — Postgres and KV both stay untouched, so
 #      a capacity blip cannot strand a worker between a committed password and an unpublished one.
+#  11. a database's dedicated owner role (PG_OWNER_DEFAULT_PRIV_GRANTORS, program-cutover D4 decision
+#      A): absent -> skipped with a log line, the run succeeds; present -> a table it creates after the
+#      run reads at once; only in its own database; a malformed mapping refuses the run before KV.
 # Requires docker (the manifests CI job has it). Exit non-zero on the first broken expectation.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -154,6 +157,8 @@ export SA_DIR=/tmp/sa; mkdir -p "$SA_DIR"; echo "stub-jwt" > "$SA_DIR/token"
 export BAO_ADDR=http://127.0.0.1:8200 BAO_ROLE=platform-pg-sync BAO_KV_MOUNT=af
 export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres PGPASSWORD=su-pw-for-test PGDATABASE=postgres PGSSLMODE=disable
 export PLATFORM_DATABASES="airlock profile platform_managed" PG_PASSWORD_VALID_SECONDS=1209600 PG_ROTATE_BEFORE_SECONDS=604800
+# The production mapping; `workflow` is not in this test's allowlist, so its entry must be ignored.
+export PG_OWNER_DEFAULT_PRIV_GRANTORS="airlock=airlock_owner workflow=workflow_owner"
 N=0
 run() {  # run <LIVE_SLOTS> <RETIRED_SLOTS> [extra env...]; output -> $STATE/run-N.log; returns exit status
   N=$((N + 1)); local live="$1" retired="$2"; shift 2
@@ -203,7 +208,12 @@ $PSQL -d airlock -c "SET ROLE app; CREATE TABLE later_by_app (id int); INSERT IN
 [ "$(echo 'SELECT id FROM later_by_app' | as 1 airlock)" = 1 ] || fail "a table the migrator creates after the run must read at once"
 $PSQL -d platform_managed -c "SET ROLE tenant_abc; CREATE TABLE platform_data_abc.later (id int); INSERT INTO platform_data_abc.later VALUES (9);"
 echo 'SELECT id FROM platform_data_abc.later' | as_err 2 platform_managed | grep -q "permission denied" || fail "a tenant-created table must NOT read before the next run"
+expect_log 1 "airlock: default-privilege grantor airlock_owner absent; skipped"
+grep -q "workflow_owner" "$STATE/run-1.log" && fail "a mapping for a database outside the allowlist was acted on"
 echo "1: first run ok"
+# airlock's dedicated owner appears (the strive-pg-harness bootstrap creates it in production)
+$PSQL -d postgres -c "CREATE ROLE airlock_owner NOLOGIN BYPASSRLS"
+$PSQL -d airlock -c "GRANT USAGE, CREATE ON SCHEMA public TO airlock_owner"
 
 # ---- 2. idempotent re-run -------------------------------------------------------------------------
 pw1_before="$(pw 1)"
@@ -212,7 +222,13 @@ expect_log 2 "kept dev-worker-1"; expect_log 2 "published 2/2 slots (rotated 0, 
 [ "$(writes)" = 2 ] || fail "a kept slot must not write KV (saw $(writes) writes)"
 [ "$(pw 1)" = "$pw1_before" ] || fail "password changed on a kept slot"
 [ "$(echo 'SELECT id FROM platform_data_abc.later' | as 2 platform_managed)" = 9 ] || fail "tenant-created table must read after the next run"
-echo "2: re-run kept both slots, no KV write, tenant table now readable"
+expect_log 2 "airlock: default SELECT on what airlock_owner creates"
+$PSQL -d airlock -c "SET ROLE airlock_owner; CREATE TABLE later_by_owner (id int); INSERT INTO later_by_owner VALUES (5);"
+[ "$(echo 'SELECT id FROM later_by_owner' | as 1 airlock)" = 5 ] || fail "a table the airlock owner creates after the run must read at once"
+[ "$(echo 'SELECT id FROM later_by_owner' | as 2 airlock)" = 5 ] || fail "every live slot reads the owner's new table"
+[ "$($PSQL -d profile -c "SELECT count(*) FROM pg_default_acl WHERE defaclrole='airlock_owner'::regrole")" = 0 ] \
+  || fail "the airlock owner's default privileges leaked into another database"
+echo "2: re-run kept both slots, no KV write, tenant table now readable, the airlock owner's new table reads at once"
 
 # ---- 3. validity inside the rotate window -> rotated -----------------------------------------------
 python3 - "$STATE/kv.json" <<'PY'
@@ -261,6 +277,10 @@ run "1" "" PLATFORM_DATABASES="airlock keycloak" && fail "keycloak in PLATFORM_D
 expect_log 8 "keycloak is the identity store"
 [ "$(writes)" = "$w_before" ] && [ "$(pw 1)" = "$pw1_before" ] || fail "the keycloak abort touched KV"
 echo "7: keycloak abort is fail-closed"
+run "1" "" PG_OWNER_DEFAULT_PRIV_GRANTORS="airlock" && fail "a malformed owner mapping must abort"
+expect_log $N "PG_OWNER_DEFAULT_PRIV_GRANTORS"
+[ "$(writes)" = "$w_before" ] && [ "$(pw 1)" = "$pw1_before" ] || fail "the malformed-mapping abort touched KV"
+echo "7b: a malformed owner mapping is fail-closed"
 
 # ---- 8. no password in any run log; passwords only in KV write bodies -------------------------------
 python3 - "$STATE" <<'PY'
