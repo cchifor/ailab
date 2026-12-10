@@ -5,7 +5,11 @@ The harness service's HARNESS_DATABASE_URL comes from `strive-pg-harness-dsn` (k
 rendered from the same OpenBao password the bootstrap Job applies. Program-cutover D4 decisions A and B
 (platform #3563) add one OpenBao document per service role, each rendered twice the same way: a
 `password` Secret the bootstrap Job reads (and keycloak's KC_DB_PASSWORD), and, for the roles whose
-consumers take a URL, a `database-url` Secret. Nothing here talks to a cluster.
+consumers take a URL, a `database-url` Secret. Each of those new Secrets also carries a literal
+`username` key with the exact role name, and is named `strive-pg-<role>` (`_` written `-`, which a
+Secret name cannot hold) or `strive-pg-<role>-dsn`: the platform's D4 credential class decides which
+role a strive-pg-* Secret belongs to by its `username` key first, then the user in a URL, then the
+name. Nothing here talks to a cluster.
 """
 import pathlib
 import unittest
@@ -19,7 +23,7 @@ DSN = (
     "postgres://harness:{{ .password | urlquery }}"
     "@strive-pg-rw.strive-ailab.svc.cluster.local:5432/harness"
 )
-#: name -> OpenBao document. Each renders key `password` only.
+#: name -> OpenBao document. Each renders key `password` (and, for a service role, `username`).
 PASSWORDS = {
     "strive-pg-harness": "strive/pg-harness",
     "strive-pg-keycloak": "strive/pg-keycloak",
@@ -27,7 +31,8 @@ PASSWORDS = {
     "strive-pg-airlock-owner": "strive/pg-airlock-owner",
     "strive-pg-workflow-owner": "strive/pg-workflow-owner",
 }
-#: name -> (OpenBao document, the rendered `database-url`). Each renders key `database-url` only.
+#: name -> (OpenBao document, the rendered `database-url`). Each renders key `database-url` (and, for
+#: a service role, `username`).
 #: The schemes are the ones the services read today (deploy/secrets/ailab/SECRETS.md in the platform
 #: repo): asyncpg for the airlock and workflow admin DSN, plain libpq for hatchet.
 DSNS = {
@@ -44,6 +49,16 @@ DSNS = {
         "strive/pg-workflow-owner",
         "postgresql+asyncpg://workflow_owner:{{ .password | urlquery }}@" + HOST + "/workflow",
     ),
+}
+#: The service roles' Secrets (program-cutover D4): name -> the role named by its `username` key.
+SERVICE_ROLE_OF = {
+    "strive-pg-keycloak": "keycloak",
+    "strive-pg-hatchet": "hatchet",
+    "strive-pg-hatchet-dsn": "hatchet",
+    "strive-pg-airlock-owner": "airlock_owner",
+    "strive-pg-airlock-owner-dsn": "airlock_owner",
+    "strive-pg-workflow-owner": "workflow_owner",
+    "strive-pg-workflow-owner-dsn": "workflow_owner",
 }
 
 
@@ -112,14 +127,20 @@ class ServiceRoleExternalSecrets(unittest.TestCase):
         self.assertEqual(es["spec"]["target"]["name"], name)
         self.assertEqual(es["spec"]["target"]["creationPolicy"], "Owner")
 
-    def test_password_secrets_render_the_password_only(self):
+    def test_password_secrets_render_the_password_and_the_role(self):
         for name, document in PASSWORDS.items():
             with self.subTest(name=name):
                 es = external_secret(name)
                 self._common(es, name, document)
-                self.assertNotIn("template", es["spec"]["target"])
+                if name not in SERVICE_ROLE_OF:  # the harness's, unchanged
+                    self.assertNotIn("template", es["spec"]["target"])
+                    continue
+                tpl = es["spec"]["target"]["template"]
+                self.assertEqual(tpl["engineVersion"], "v2")
+                self.assertEqual(tpl["mergePolicy"], "Replace")
+                self.assertEqual(tpl["data"], {"username": SERVICE_ROLE_OF[name], "password": "{{ .password }}"})
 
-    def test_dsn_secrets_render_database_url_only(self):
+    def test_dsn_secrets_render_database_url_and_the_role(self):
         for name, (document, url) in DSNS.items():
             with self.subTest(name=name):
                 es = external_secret(name)
@@ -127,7 +148,23 @@ class ServiceRoleExternalSecrets(unittest.TestCase):
                 tpl = es["spec"]["target"]["template"]
                 self.assertEqual(tpl["engineVersion"], "v2")
                 self.assertEqual(tpl["mergePolicy"], "Replace")
-                self.assertEqual(tpl["data"], {"database-url": url})
+                expected = {"database-url": url}
+                if name in SERVICE_ROLE_OF:
+                    expected["username"] = SERVICE_ROLE_OF[name]
+                self.assertEqual(tpl["data"], expected)
+
+    def test_service_role_secrets_are_named_for_their_role(self):
+        """strive-pg-<role>, or strive-pg-<role>-dsn, with `_` written `-`; the username key and a
+        URL's user name the same role."""
+        rendered = {d["spec"]["target"]["name"] for d in docs() if d["kind"] == "ExternalSecret"}
+        self.assertEqual({n for n in rendered if n not in ("strive-pg-harness", "strive-pg-harness-dsn")},
+                         set(SERVICE_ROLE_OF))
+        for name, role in SERVICE_ROLE_OF.items():
+            with self.subTest(name=name):
+                stem = "strive-pg-" + role.replace("_", "-")
+                self.assertIn(name, (stem, stem + "-dsn"))
+                if name in DSNS:
+                    self.assertIn("://%s:" % role, DSNS[name][1])
 
     def test_each_dsn_names_the_role_and_database_of_its_document(self):
         roles = {
