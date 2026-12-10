@@ -25,8 +25,11 @@
 # window filled, the volume sat at 31-33 of 39 GiB, 85% at the evening peak before the midnight
 # cleanup, and KubePersistentVolumeFillingUp fired. Retention was working: nothing on the volume
 # was older than 14 days, and 28.5 of the 28.7 GiB of live artifacts were platform's. At 60Gi the
-# same window is ~55%, with room for a heavier fortnight. Online expansion: qnap-iscsi has
-# allowVolumeExpansion (specpulse-data 5Gi -> 15Gi on 2026-12-09); a PVC never shrinks.
+# window is ~55% at the mean rate, ~70% if every day ran at the busiest day's 2.6 GiB. That is
+# headroom, not the durable fix: a shorter `retention-days` on platform's coverage uploads (its
+# ci.yml, an owner path) would halve the window. NAS: zpool1 was 26% allocated with 4.55 TiB
+# available, so the extra 20Gi of high-water mark is under 0.5% of it. Online expansion: qnap-iscsi
+# has allowVolumeExpansion (specpulse-data 5Gi -> 15Gi on 2026-12-09); a PVC never shrinks.
 #
 # RECLAIM POLICY. storageClass qnap-iscsi is Retain, so deleting this PVC leaves the PV and its zvol
 # behind. That is the estate default and it is the safe direction for data, but it does mean an
