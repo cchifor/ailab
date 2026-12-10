@@ -37,7 +37,8 @@ The workstation runs it on dev-worker-4's request over the bus, after the releas
 
 ```sh
 # tell dev-worker-4 first: "window opening; sign in, Add happens ~2 min later"
-python scripts/relay-e2e-window.py open --expect-release relay-0.20.1 [--minutes 45] [--add-delay-s 120]
+python scripts/relay-e2e-window.py open --expect-release relay-0.20.1 [--cluster ailab-k8s-2|ailab-k8s-1] \
+    [--minutes 45] [--add-delay-s 120]
 #   -> JSON: window id, deadline, the tester's role (operator), the job (workerId, state running)
 python scripts/relay-e2e-window.py close        # on dev-worker-4's "done", or at the latest at the deadline
 python scripts/relay-e2e-window.py status       # any time
@@ -45,7 +46,9 @@ python scripts/relay-e2e-window.py status       # any time
 
 **open** refuses (rc 2) before granting anything unless all of these hold:
 - the Deployment's `chifor.me/release` starts with `--expect-release`, and the rollout has finished;
-- ailab-k8s-2 is active, not paused, and has a free enabled slot;
+- the cluster (`--cluster`, default ailab-k8s-2) is active, not paused, and has a free agent slot. Agent
+  slots are the definition's `s01`..`s04`; `s00` is the canary slot. Every live agent holds one, including
+  a failed start that was never removed;
 - no agent added by an earlier window is still live;
 - the reaper's function exists and the reaper CronJob succeeded within 15 minutes.
 
@@ -55,13 +58,17 @@ extensions. Then, in order:
 2. it makes relay-e2e-admin admin;
 3. it makes the tester operator, then waits `--add-delay-s` (default 120 s) while dev-worker-4 signs in
    and opens the Fleet page, so it sees the row go from Starting to Running;
-4. it adds `pw-validate-1` on ailab-k8s-2 in channel `workspace`, then waits up to 7 minutes for its
+4. it adds `pw-validate-1` on the cluster in channel `workspace`, then waits up to 7 minutes for its
    job to reach `running`.
 
 On any failure after the Lease, it runs `close` itself.
 
-The installation, channel and agent name are pinned in `relay-e2e-call.py`. Changing them is a
-reviewed change.
+The two clusters, the channel and the agent name are pinned in `relay-e2e-call.py`. Changing them is
+a reviewed change.
+
+**A full cluster is not the window's to fix.** On 2026-12-10, ailab-k8s-2's four slots held the owner's
+`researcher-1..4`. Stopping one of them to make room is the owner's decision. Otherwise use a cluster
+that runs the release's runtime and has a free slot.
 
 **close** may run at any time later, including after a crash. Every step runs even if an earlier one
 fails:
@@ -79,9 +86,10 @@ failed; run `close` again.
 **Spend.** The flow makes one model turn ("PONG") through the agent's Router key. Cluster Router keys
 have no token cap, so keep the prompt to one turn. Report anything beyond that.
 
-**Not covered: the end-of-session warning.** It needs a template with a short lifetime, which is an
-admin change to production. Validate it in Relay's own e2e stack, and report it as unvalidated on
-production.
+**The end-of-session warning is not part of the window.** It needs an agent near the end of its
+lifetime. dev-worker-4 can observe it with its viewer login on agents that end naturally: the owner's
+`researcher-2..4` end around 2026-12-11 19:18Z, and the warning shows 60 and 10 minutes before that.
+A short-lifetime template would be an admin change to production, so do not add one for this.
 
 ## The reaper (the backstop)
 

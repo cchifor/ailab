@@ -55,7 +55,8 @@ class Close(unittest.TestCase):
         w.lease_tools = lambda: (self.ros, object())
         w.kc_user_id = lambda email: {w.ADMIN_EMAIL: ADMIN_SUBJECT.split("|")[1],
                                       w.TESTER_EMAIL: TESTER_SUBJECT.split("|")[1]}[email]
-        self.live = [[{"workerId": "11111111-1111-4111-8111-111111111111", "name": "pw-validate-1"}], []]
+        self.live = [[{"workerId": "11111111-1111-4111-8111-111111111111", "name": "pw-validate-1",
+                       "installationId": "df04a441-05c6-48ce-99bf-24a253efb9bf"}], []]
         w.live_agents = lambda s: (ev.append(("live", s)), self.live.pop(0) if self.live else [])[1]
         w.revoke = lambda s: (ev.append(("revoke", s)), w.REVOKED)[1]
         w.role_of = lambda s: ""
@@ -73,21 +74,29 @@ class Close(unittest.TestCase):
         self.assertEqual(self.ros.secured, "window-abc")  # adopts the open window's Lease
         self.assertEqual(self.order(), ["revoke-tester", "live", "grant", "call", "live", "revoke-admin",
                                         "sso", "sso"])
-        self.assertIn(("call", "revoke-agent", "11111111-1111-4111-8111-111111111111"), self.events)
+        self.assertIn(("call", "revoke-agent", "ailab-k8s-2"), self.events)
         self.assertEqual(self.ros.released, ["window-abc"])
 
     def test_admin_is_revoked_even_when_agent_removal_fails(self):
         def boom(*_a, **_k):
             raise SystemExit("relay unreachable")
         self.w.call = boom
-        self.live = [[{"workerId": "11111111-1111-4111-8111-111111111111"}],
-                     [{"workerId": "11111111-1111-4111-8111-111111111111"}]]
+        a = {"workerId": "11111111-1111-4111-8111-111111111111",
+             "installationId": "df04a441-05c6-48ce-99bf-24a253efb9bf"}
+        self.live = [[a], [a]]
         self.assertEqual(self.w.close_window(), 1)
         self.assertEqual(self.order()[-3:], ["revoke-admin", "sso", "sso"])
 
     def test_unconfirmed_revoke_is_rc_3(self):
         self.w.revoke = lambda s: "1 memberships, 0 sessions" if s == ADMIN_SUBJECT else self.w.REVOKED
         self.assertEqual(self.w.close_window(), 3)
+
+    def test_an_agent_on_an_unpinned_installation_is_never_touched(self):
+        self.live = [[{"workerId": "33333333-3333-4333-8333-333333333333", "installationId": "elsewhere"}],
+                     [{"workerId": "33333333-3333-4333-8333-333333333333", "installationId": "elsewhere"}]]
+        self.assertEqual(self.w.close_window(), 1)
+        self.assertFalse([e for e in self.events if e[0] == "call"])
+        self.assertEqual(self.order()[-3:], ["revoke-admin", "sso", "sso"])
 
     def test_a_foreign_live_lease_refuses_before_anything(self):
         self.ros.owned = False
@@ -107,7 +116,7 @@ class CallScript(unittest.TestCase):
 
     def test_both_scripts_pin_the_same_installation(self):
         w = load("relay_e2e_window_pins", ROOT / "scripts" / "relay-e2e-window.py")
-        self.assertEqual(self.c.INSTALLATION, w.INSTALLATION)
+        self.assertEqual(self.c.INSTALLATIONS, w.INSTALLATIONS)
         self.assertEqual(self.c.EXPECTED_NAME, w.ADMIN_NAME)
         self.assertEqual(self.c.AGENT_NAME, w.AGENT_NAME)
 
@@ -116,7 +125,8 @@ class CallScript(unittest.TestCase):
             def api(self, method, path, payload=None):
                 return 202, {"jobId": "11111111-1111-4111-8111-111111111111", "installationId": "other",
                              "name": "pw-validate-1", "state": "queued"}
-        rc, out = self.c.add_agent(C(), "22222222-2222-4222-8222-222222222222", 0)
+        rc, out = self.c.add_agent(C(), "df04a441-05c6-48ce-99bf-24a253efb9bf",
+                                   "22222222-2222-4222-8222-222222222222", 0)
         self.assertEqual(rc, 1)
         self.assertIn("error", out)
 

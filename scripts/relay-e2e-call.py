@@ -10,14 +10,16 @@ closes. The password alone grants nothing: the identity holds no membership at r
 
 OPs (the allowlist; nothing else is reachable). The installation, channel and agent name are pinned here:
     me                                  the signed-in actor (must be admin, under EXPECTED_NAME)
-    add-agent --operation-id UUID       POST /api/clusters/INSTALLATION/agents {AGENT_NAME, CHANNEL}, then poll the
+    add-agent CLUSTER --operation-id UUID
+                                        POST /api/clusters/INSTALLATION/agents {AGENT_NAME, CHANNEL}, then poll the
                                         installation's start jobs (one session) until that job is running, failed
                                         or cancelled, or --wait-s passes
-    revoke-agent WORKER --operation-id UUID
+    revoke-agent CLUSTER WORKER --operation-id UUID
                                         POST /api/clusters/agents/WORKER/revoke (withdraw the grant, then remove the
                                         agent and delete its workspace), then poll the agent list until the row has
                                         deletedAt, or --wait-s passes
-    agents                              GET /api/clusters/INSTALLATION/agents (the fields below only)
+    agents CLUSTER                      GET /api/clusters/INSTALLATION/agents (the fields below only)
+CLUSTER is a name in INSTALLATIONS; nothing else is accepted.
 
 Unlike relay-admin-call.py (relay-operator), this identity DOES approve a grant: Add agent records the person who
 adds it as the approver, and Relay re-checks that approver's CURRENT admin membership at admission, start, runtime
@@ -37,7 +39,10 @@ import sys
 import time
 from pathlib import Path
 
-INSTALLATION = "df04a441-05c6-48ce-99bf-24a253efb9bf"  # ailab-k8s-2
+INSTALLATIONS = {  # the only clusters a window may use (scripts/relay-e2e-window.py --cluster)
+    "ailab-k8s-2": "df04a441-05c6-48ce-99bf-24a253efb9bf",
+    "ailab-k8s-1": "581e19fb-34f7-4d7a-83a7-bf6d15651311",
+}
 CHANNEL = "b4f9f5f7-840f-4e62-b6cd-e16c9d46dff1"  # "workspace", the channel the ailab-k8s-1 smoke used
 AGENT_NAME = "pw-validate-1"
 EXPECTED_NAME = "relay-e2e-admin (automation)"
@@ -78,20 +83,20 @@ def find_agent(agents, worker_id):
     return next((a for a in items(agents) if a.get("workerId") == worker_id), None)
 
 
-def add_agent(c, op_id: str, wait_s: int) -> tuple[int, dict]:
-    st, job = c.api("POST", f"/api/clusters/{INSTALLATION}/agents",
+def add_agent(c, installation: str, op_id: str, wait_s: int) -> tuple[int, dict]:
+    st, job = c.api("POST", f"/api/clusters/{installation}/agents",
                     {"operationId": op_id, "name": AGENT_NAME, "channelId": CHANNEL})
     if st not in (200, 202) or not isinstance(job, dict) or not UUID_RE.match(str(job.get("jobId", ""))):
         return 1, {"op": "add-agent", "status": st, "error": job if isinstance(job, dict) else None}
     out = {"op": "add-agent", "status": st, "replayed": job.get("replayed"), "job": pick(job, JOB_FIELDS)}
-    if job.get("installationId") != INSTALLATION or job.get("name") != AGENT_NAME:
+    if job.get("installationId") != installation or job.get("name") != AGENT_NAME:
         out["error"] = "the job is not the pinned installation and name"
         return 1, out
     deadline = time.monotonic() + wait_s
     cur = job
     while cur.get("state") not in DONE_JOB and time.monotonic() < deadline:
         time.sleep(POLL_S)
-        st, jobs = c.api("GET", f"/api/clusters/{INSTALLATION}/start-jobs")
+        st, jobs = c.api("GET", f"/api/clusters/{installation}/start-jobs")
         found = find_job(jobs, job["jobId"]) if st == 200 else None
         if found:
             cur = found
@@ -99,7 +104,7 @@ def add_agent(c, op_id: str, wait_s: int) -> tuple[int, dict]:
     return (0 if cur.get("state") == "running" else 1), out
 
 
-def revoke_agent(c, worker: str, op_id: str, wait_s: int) -> tuple[int, dict]:
+def revoke_agent(c, installation: str, worker: str, op_id: str, wait_s: int) -> tuple[int, dict]:
     st, view = c.api("POST", f"/api/clusters/agents/{worker}/revoke", {"operationId": op_id})
     out = {"op": "revoke-agent", "status": st, "agent": pick(view, AGENT_FIELDS)}
     if st != 200:
@@ -109,7 +114,7 @@ def revoke_agent(c, worker: str, op_id: str, wait_s: int) -> tuple[int, dict]:
     cur = view
     while not (isinstance(cur, dict) and cur.get("deletedAt")) and time.monotonic() < deadline:
         time.sleep(POLL_S)
-        st, agents = c.api("GET", f"/api/clusters/{INSTALLATION}/agents")
+        st, agents = c.api("GET", f"/api/clusters/{installation}/agents")
         if st == 200:
             cur = find_agent(agents, worker)
             if cur is None:  # no longer listed at all: gone
@@ -125,11 +130,14 @@ def main() -> int:
     p.add_argument("--username", required=True)
     sub = p.add_subparsers(dest="op", required=True)
     sub.add_parser("me")
-    sub.add_parser("agents")
+    a0 = sub.add_parser("agents")
+    a0.add_argument("cluster", choices=sorted(INSTALLATIONS))
     a1 = sub.add_parser("add-agent")
+    a1.add_argument("cluster", choices=sorted(INSTALLATIONS))
     a1.add_argument("--operation-id", required=True)
     a1.add_argument("--wait-s", type=int, default=420)
     a2 = sub.add_parser("revoke-agent")
+    a2.add_argument("cluster", choices=sorted(INSTALLATIONS))
     a2.add_argument("worker")
     a2.add_argument("--operation-id", required=True)
     a2.add_argument("--wait-s", type=int, default=300)
@@ -154,13 +162,13 @@ def main() -> int:
             rc, out = (0 if st == 200 else 1), {"op": "me", "status": st,
                                                 "me": pick(me, ("name", "role"))}
         elif a.op == "agents":
-            st, agents = c.api("GET", f"/api/clusters/{INSTALLATION}/agents")
+            st, agents = c.api("GET", f"/api/clusters/{INSTALLATIONS[a.cluster]}/agents")
             rc, out = (0 if st == 200 else 1), {"op": "agents", "status": st,
                                                 "agents": [pick(r, AGENT_FIELDS) for r in items(agents)]}
         elif a.op == "add-agent":
-            rc, out = add_agent(c, a.operation_id, a.wait_s)
+            rc, out = add_agent(c, INSTALLATIONS[a.cluster], a.operation_id, a.wait_s)
         else:
-            rc, out = revoke_agent(c, a.worker, a.operation_id, a.wait_s)
+            rc, out = revoke_agent(c, INSTALLATIONS[a.cluster], a.worker, a.operation_id, a.wait_s)
     except m.Fail as e:
         out, rc = {"op": a.op, "error": str(e)}, 2
     finally:

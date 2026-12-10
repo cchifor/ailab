@@ -14,7 +14,8 @@ Two automation accounts, neither holding any Relay membership at rest (docs/runb
     python scripts/relay-e2e-window.py provision-tester              Keycloak user (no password yet; see shim)
     EDITOR="python scripts/relay-e2e-window.py shim" sops edit <devworker-seeds.sops.yaml>
                                      new tester password: written to dev-worker-4.json FIRST, then set in Keycloak
-    python scripts/relay-e2e-window.py open --expect-release relay-0.20.1 [--minutes 45] [--add-delay-s 120]
+    python scripts/relay-e2e-window.py open --expect-release relay-0.20.1 [--cluster ailab-k8s-2|ailab-k8s-1]
+                                                                    [--minutes 45] [--add-delay-s 120]
     python scripts/relay-e2e-window.py close
     python scripts/relay-e2e-window.py status
     python scripts/relay-e2e-window.py revoke                       emergency: both accounts to 0 memberships,
@@ -62,7 +63,10 @@ TESTER_NAME = "relay-e2e-tester (Playwright)"
 BAO_PATH = "relay/e2e-admin-oidc"  # mount af; not under any dev-worker policy
 SEED_SCOPE = "dev-worker-4.json"
 SEED_FIELDS = ("relay_tester_user", "relay_tester_password")
-INSTALLATION = "df04a441-05c6-48ce-99bf-24a253efb9bf"  # ailab-k8s-2; relay-e2e-call.py pins the same
+INSTALLATIONS = {  # relay-e2e-call.py pins the same two; a window uses one (--cluster)
+    "ailab-k8s-2": "df04a441-05c6-48ce-99bf-24a253efb9bf",
+    "ailab-k8s-1": "581e19fb-34f7-4d7a-83a7-bf6d15651311",
+}
 AGENT_NAME = "pw-validate-1"  # relay-e2e-call.py pins the same
 LEASE = "relay-e2e-window"
 REAPER_CRONJOB = "relay-e2e-reaper"
@@ -298,7 +302,7 @@ def call(username: str, password: str, *op: str, timeout: float = 600) -> tuple[
 
 
 # ---------------------------------------------------------------- preflight (read-only)
-def preflight(expect_release: str, admin_subject: str) -> dict:
+def preflight(expect_release: str, admin_subject: str, cluster: str) -> dict:
     facts: dict = {}
     d = json.loads(run(CTX + ["-n", "relay", "get", "deploy", "relay", "-o", "json"]))
     release = ((d["spec"]["template"]["metadata"].get("annotations") or {}).get("chifor.me/release") or "")
@@ -310,16 +314,19 @@ def preflight(expect_release: str, admin_subject: str) -> dict:
     if not (st.get("observedGeneration") == d["metadata"]["generation"] and st.get("updatedReplicas") == want
             and st.get("availableReplicas") == want and not st.get("unavailableReplicas")):
         raise Refused("the relay Deployment is still rolling out")
+    # Agent slots are the DEFINITION's slots (s01..s04; s00 is the canary slot), each enabled and not draining;
+    # every live agent of the installation holds one (a failed start that was never removed included).
     env = psql("SELECT e.lifecycle || ',' || (e.paused_at IS NOT NULL) || ',' || "
-               "(SELECT count(*) FROM cluster_slots s WHERE s.installation_id = e.installation_id "
+               "(SELECT count(*) FROM jsonb_array_elements(e.definition->'slots') d JOIN cluster_slots s "
+               " ON s.installation_id = e.installation_id AND s.name = d->>'name' "
                " AND s.state = 'enabled' AND NOT s.draining) || ',' || "
                "(SELECT count(*) FROM workers w WHERE w.installation_id = e.installation_id AND w.removed_at IS NULL) "
-               "FROM cluster_environments e WHERE e.installation_id = :'inst'", inst=INSTALLATION)
+               "FROM cluster_environments e WHERE e.installation_id = :'inst'", inst=INSTALLATIONS[cluster])
     lifecycle, paused, slots, live = (env.split(",") + ["", "", "0", "0"])[:4]
-    facts["installation"] = {"lifecycle": lifecycle, "paused": paused == "true", "enabledSlots": int(slots or 0),
-                             "liveAgents": int(live or 0)}
+    facts["installation"] = {"cluster": cluster, "lifecycle": lifecycle, "paused": paused == "true",
+                             "agentSlots": int(slots or 0), "liveAgents": int(live or 0)}
     if lifecycle != "active" or paused == "true" or int(slots or 0) <= int(live or 0):
-        raise Refused(f"ailab-k8s-2 cannot take an agent: {facts['installation']}")
+        raise Refused(f"{cluster} cannot take an agent: {facts['installation']}")
     mine = live_agents(admin_subject)
     if mine:
         raise Refused(f"{len(mine)} agent(s) of an earlier window still live; run `close` first: {mine}")
@@ -335,7 +342,7 @@ def preflight(expect_release: str, admin_subject: str) -> dict:
 
 
 # ---------------------------------------------------------------- open / close
-def open_window(expect_release: str, minutes: int, add_delay_s: int = 120) -> int:
+def open_window(expect_release: str, minutes: int, add_delay_s: int = 120, cluster: str = "ailab-k8s-2") -> int:
     if not 10 <= minutes <= MAX_MINUTES or not 0 <= add_delay_s <= 600:
         log(f"--minutes must be 10..{MAX_MINUTES} and --add-delay-s 0..600")
         return 2
@@ -348,7 +355,7 @@ def open_window(expect_release: str, minutes: int, add_delay_s: int = 120) -> in
         return 2
     tester_subject = subject_of(tester_uid)
     try:
-        facts = preflight(expect_release, admin_subject)
+        facts = preflight(expect_release, admin_subject, cluster)
     except Refused as e:
         log(f"refused: {e}")
         return 2
@@ -374,7 +381,7 @@ def open_window(expect_release: str, minutes: int, add_delay_s: int = 120) -> in
         log(f"tester is operator; adding {AGENT_NAME} in {add_delay_s} s (dev-worker-4 signs in meanwhile)")
         time.sleep(add_delay_s)
         op_id = str(uuid.uuid5(NS, window + "/add"))
-        rc, out = call(username, c["password"], "add-agent", "--operation-id", op_id, "--wait-s", "420")
+        rc, out = call(username, c["password"], "add-agent", cluster, "--operation-id", op_id, "--wait-s", "420")
         result["add"] = out
         if rc != 0:
             raise SystemExit(f"add-agent did not reach running (rc {rc}): {json.dumps(out)[:400]}")
@@ -435,9 +442,15 @@ def close_window(holder: str | None = None) -> int:
             c = admin_creds()
             if role_of(admin_subject) != "admin":
                 grant(admin_subject, ADMIN_NAME, "admin")
+            names = {v: k for k, v in INSTALLATIONS.items()}
             for a in agents:
+                cluster = names.get(a.get("installationId"))
+                if cluster is None:  # never: open adds only on a pinned cluster; refuse rather than guess
+                    log(f"agent {a['workerId']} is on an unpinned installation; not touching it")
+                    rc = rc or 1
+                    continue
                 op_id = str(uuid.uuid5(NS, a["workerId"] + "/revoke"))
-                arc, out = call(c["username"], c["password"], "revoke-agent", a["workerId"],
+                arc, out = call(c["username"], c["password"], "revoke-agent", cluster, a["workerId"],
                                 "--operation-id", op_id, "--wait-s", "300")
                 report.setdefault("revoked", []).append(out)
                 if arc != 0:
@@ -513,6 +526,7 @@ def main(argv: list[str]) -> int:
     po.add_argument("--expect-release", required=True, help="e.g. relay-0.20.1 (the Deployment's chifor.me/release)")
     po.add_argument("--minutes", type=int, default=MAX_MINUTES)
     po.add_argument("--add-delay-s", type=int, default=120, help="between the tester's role and Add agent")
+    po.add_argument("--cluster", choices=sorted(INSTALLATIONS), default="ailab-k8s-2")
     sub.add_parser("close")
     sub.add_parser("status")
     sub.add_parser("revoke")
@@ -524,7 +538,7 @@ def main(argv: list[str]) -> int:
     if a.cmd == "open":
         if not re.fullmatch(r"relay-\d+\.\d+\.\d+", a.expect_release):
             p.error("--expect-release must look like relay-0.20.1")
-        return open_window(a.expect_release, a.minutes, a.add_delay_s)
+        return open_window(a.expect_release, a.minutes, a.add_delay_s, a.cluster)
     if a.cmd == "close":
         return close_window()
     if a.cmd == "status":
