@@ -314,6 +314,9 @@ Secret.
   sync-owned fields below. Since 2026-11-28, `dev-worker-4` also holds `relay_viewer_user` and `relay_viewer_password`,
   also seeded: the read-only Relay viewer login for Playwright checks of production. See
   `keycloak.md` § "The viewer automation account", and rotate it with `scripts/relay-viewer-provision.py`.
+  Since 2026-12-10 it also holds `relay_tester_user` and `relay_tester_password`, also seeded: the e2e
+  tester login, which has a Relay role (operator) only inside a validation window. See
+  `relay-e2e-window.md`; rotate it with the `shim` of `scripts/relay-e2e-window.py`.
 
   The kubeconfig fields are **SYNC-OWNED, and that is a FOURTH precedence in this repo — not the seed-wins
   contract the rest of this page describes.** They are written by the `openbao-k8stoken-sync`

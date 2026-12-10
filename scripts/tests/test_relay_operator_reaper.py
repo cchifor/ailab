@@ -194,7 +194,7 @@ class Manifest(unittest.TestCase):
             seen.append((argv, input))
             if "secret" in argv:
                 return P(json.dumps({"data": {"password": base64.b64encode(pw.encode()).decode()}}).encode())
-            return P(b"reaper objects ready: 1\n")
+            return P(b"reaper objects ready: 1\ne2e reaper objects ready: 1\n")
         self.assertEqual(m.main(run), 0)
         self.assertFalse(any(pw in " ".join(a) for a, _ in seen))  # never on argv
         stdin = seen[-1][1].decode()

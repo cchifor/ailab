@@ -10,7 +10,7 @@ the pod's LOCAL socket: `kubectl exec -i relay-postgres-0 -c postgres -- psql -U
 
 The role password comes from the SOPS-managed Secret relay-operator-reaper, read in this process and sent ONLY on
 psql's stdin (`\\set pw`), never on any argv, log or file; the session disables statement logging first. Prints the
-setup's own readback ("reaper objects ready: 1") and nothing else from psql.
+setup's own readbacks ("reaper objects ready: 1", "e2e reaper objects ready: 1") and nothing else from psql.
 
 Run it once after the reaper is deployed, again whenever setup.sql changes, and after ANY relay-postgres restore or
 re-initialization (roles are cluster globals a restore can lose): docs/runbooks/relay-operator-reaper.md.
@@ -79,11 +79,13 @@ def main(run=subprocess.run) -> int:
         print(f"relay-operator-reaper-setup: FAILED: {type(e).__name__} (kubectl unreachable or timed out)",
               file=sys.stderr)
         return 1
-    out = [line for line in p.stdout.decode(errors="replace").splitlines() if line.startswith("reaper objects ready")]
-    if p.returncode != 0 or out != ["reaper objects ready: 1"]:
+    want = ["reaper objects ready: 1", "e2e reaper objects ready: 1"]  # relay-operator, then the e2e window
+    out = [line for line in p.stdout.decode(errors="replace").splitlines()
+           if line.startswith(("reaper objects ready", "e2e reaper objects ready"))]
+    if p.returncode != 0 or out != want:
         print("relay-operator-reaper-setup: FAILED: " + safe_errors(p.stderr, pw), file=sys.stderr)
         return 1
-    print("relay-operator-reaper-setup: " + out[0])
+    print("relay-operator-reaper-setup: " + "; ".join(out))
     return 0
 
 

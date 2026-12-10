@@ -5,6 +5,10 @@ holds Relay admin only while `scripts/relay-operator.py session` or `call` runs.
 `finally` does not run if the orchestrator is SIGKILLed or the workstation is lost. In that case the membership would
 stand, so this reaper removes it independently (plan: `plans/2026-11-27-relay-operator-session-plan.md`, section 3).
 
+A second CronJob, `relay-e2e-reaper` (`operator-reaper/e2e-reaper.yaml`), does the same for the two e2e validation
+accounts under the Lease `relay-e2e-window`. It shares `lease.py` (`REAPER_LEASE`), the database role and the Secret;
+`setup.sql` creates both functions, and the setup script expects both readbacks. See `relay-e2e-window.md`.
+
 ## How it works
 
 - **The CronJob** `relay/relay-operator-reaper` runs every 5 min (`concurrencyPolicy: Forbid`, 120 s deadline). It has
