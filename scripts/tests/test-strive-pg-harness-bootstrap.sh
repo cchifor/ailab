@@ -13,6 +13,9 @@
 #   6. rotation: a new HARNESS_PASSWORD is applied; the old one no longer logs in.
 #   7. a database that already exists (owned by someone else) before the role does: adopted.
 #   7b. a CREATE ROLE ... PASSWORD that FAILS does not log its statement (and verifier) either.
+#   3b. VALID UNTIL: every run sets the role's expiry to now + HARNESS_VALID_DAYS (default 14 days),
+#       which the program-cutover D4 login deadline requires; an expired role is renewed BEFORE the
+#       login probe, so its password is kept, not rewritten.
 #   8. no password ever appears in the script's output or in the server log, although the server
 #      logs EVERY statement (log_statement = all): the session silences logging, and the server only
 #      ever receives a SCRAM verifier.
@@ -60,6 +63,9 @@ attrs() { q "SELECT rolcanlogin::text||rolsuper::text||rolbypassrls::text||rolcr
 owner() { q "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname='harness'"; }
 login() { PGPASSWORD="$1" "$BIN/psql" -h 127.0.0.1 -U harness -d harness -qtAc "SELECT current_user" 2>/dev/null; }
 verifier() { q "SELECT rolpassword FROM pg_authid WHERE rolname='harness'"; }
+# Days from now until the role expires, to one decimal; empty when no VALID UNTIL is set.
+valid_days() { q "SELECT round((extract(epoch FROM rolvaliduntil - now()) / 86400)::numeric, 1) FROM pg_roles WHERE rolname='harness'"; }
+near() { awk -v v="$1" -v want="$2" 'BEGIN { exit !(v != "" && v >= want - 0.2 && v <= want + 0.2) }'; }
 
 # 1. no Secret yet
 run "" || fail "a missing Secret must exit 0"
@@ -88,6 +94,24 @@ case "$(verifier)" in SCRAM-SHA-256\$*) ;; *) fail "stored password is not a SCR
 # reach the statement log the platform's pods/log readers can see.
 grep -q -F -- "$(verifier)" /tmp/pg.log && fail "the SCRAM verifier reached the statement log"
 echo "3: first run -> role + database, login works, migrations can create tables"
+
+# 3b. VALID UNTIL: set on create, renewed every run, an expired role renewed before the login probe
+near "$(valid_days)" 14 || fail "VALID UNTIL after create: '$(valid_days)' days, expected about 14"
+V0="$(verifier)"
+q "ALTER ROLE harness VALID UNTIL '2000-01-01 00:00:00+00'"
+[ -z "$(login "$PW1")" ] || fail "test setup: an expired role still logs in"
+run "$PW1" || fail "expired-role run"
+expect $N "password kept"
+near "$(valid_days)" 14 || fail "VALID UNTIL after renewal: '$(valid_days)' days, expected about 14"
+[ "$(verifier)" = "$V0" ] || fail "renewing an expired role rewrote its password verifier"
+[ "$(login "$PW1")" = harness ] || fail "a renewed role cannot log in"
+HARNESS_VALID_DAYS=3 HARNESS_PASSWORD="$PW1" python3 -u /w/bootstrap.py >/tmp/run.days 2>&1 || { cat /tmp/run.days >&2; fail "HARNESS_VALID_DAYS run"; }
+near "$(valid_days)" 3 || fail "HARNESS_VALID_DAYS=3 gave '$(valid_days)' days"
+if HARNESS_VALID_DAYS=0 HARNESS_PASSWORD="$PW1" python3 -u /w/bootstrap.py >/tmp/run.zero 2>&1; then fail "HARNESS_VALID_DAYS=0 must be refused"; fi
+grep -q "HARNESS_VALID_DAYS" /tmp/run.zero || { cat /tmp/run.zero >&2; fail "the refusal must name HARNESS_VALID_DAYS"; }
+run "$PW1" || fail "back to the default"
+near "$(valid_days)" 14 || fail "the default did not come back: '$(valid_days)'"
+echo "3b: VALID UNTIL -> now + 14 d on every run; an expired role renewed with its password kept; HARNESS_VALID_DAYS honoured, 0 refused"
 
 # 4. second run is a no-op
 V1="$(verifier)"
@@ -164,4 +188,4 @@ chmod 755 "$WORK"; chmod 644 "$WORK/bootstrap.py" "$WORK/driver.sh"
 
 # The image's own user (uid 26, postgres): initdb refuses root. /w is read-only.
 docker run --rm -u 26:999 -v "$HOSTWORK:/w:ro" --entrypoint bash "$IMAGE" /w/driver.sh
-echo "test-strive-pg-harness-bootstrap: OK (absent/short Secret, create, no-op re-run, drift repair, rotation, adopt, no password in logs)"
+echo "test-strive-pg-harness-bootstrap: OK (absent/short Secret, create, VALID UNTIL renewal, no-op re-run, drift repair, rotation, adopt, no password in logs)"
