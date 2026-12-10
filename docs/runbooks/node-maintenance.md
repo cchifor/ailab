@@ -369,9 +369,10 @@ Alerts (`kubernetes/apps/infrastructure/monitoring/thin-pool-rules.yaml`):
   unparsable) and `ProxmoxThinTextfileReadErrors`. A read error leaves the affected series out, so the fill
   alerts could not fire for them; the exporter says why on stderr (`journalctl -u pve-thin-textfile`), with
   lvs's message or the rejected row.
-- `ProxmoxLxcTrimNotSucceeding` and `DevWorkerTrimNotSucceeding`: the nightly LXC volume trim, or a dev
-  worker's daily trim, has not completed a pass for 50 h. Each keys on its `enabled` marker, whose mtime
-  gives a new install 50 h first. The Talos node trim alerts from kube-state-metrics
+- `ProxmoxLxcTrimNotSucceeding` and `DevWorkerTrimNotSucceeding`: the nightly LXC volume trim has not
+  completed a pass for 98 h (four nights), or a dev worker's daily trim for 50 h. The LXC sweep's threshold
+  is longer because the registry's 480 GiB volume needs three nights to complete a pass (see "LXC volume
+  trim (nightly)"). Each keys on its `enabled` marker, whose mtime gives a new install the same time first. The Talos node trim alerts from kube-state-metrics
   (`node-fstrim-rules.yaml`).
 
 When the pool fills, find what holds it, then free it:
@@ -441,7 +442,9 @@ installs a nightly sweep that trims them:
 - Each volume goes through `/usr/local/sbin/lxc-fstrim-chunked.sh` (`scripts/lxc-fstrim-chunked.sh`, the
   registry's weekly trim, now installed by the role): host-side only, 4 GiB chunks, waiting while host IO
   pressure is above 45 %, 15 s between chunks (1 s after a chunk that trimmed nothing).
-- A deadline: no chunk starts after the slot's 13 min unless it can end by then. Progress is kept in
+- A deadline: no chunk starts after the slot's 13 min unless it can end by then. The registry's 480 GiB
+  `mp0` (120 chunks, about 47 a night) therefore takes three nights per pass: two partial nights, then
+  a complete one. `ProxmoxLxcTrimNotSucceeding` allows four. Progress is kept in
   `/var/lib/pve-lxc-fstrim` (the unit's `StateDirectory`): per volume a cursor, so a cut-short night is
   continued at that chunk and every pass reaches the end of the volume, and the time of its last complete
   pass. Volumes go least recently completed first, so no volume is starved by another that keeps running out

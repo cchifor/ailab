@@ -110,20 +110,26 @@ spec:
             )
     - name: thin-pool-trims
       rules:
+        # 98 h = four nights, not two (was 50 h until 2026-12-10). A volume resumes at its cursor each
+        # night, and the registry's 480 GiB mp0 (CT 5005, ai-node3) is 120 chunks at ~14 s each, about
+        # 47 a night in the 13-min slot. So one pass takes three nights (12-05, 12-08 and 12-11
+        # complete, 12-06/07 and 12-09/10 partial), and at 50 h the alert fired for ~20 h of every
+        # cycle: five times in the 20 days to 12-10. Three nights plus one lost night, plus 2 h for
+        # where in the slot a pass ends.
         - alert: ProxmoxLxcTrimNotSucceeding
           expr: |
             (
-              (time() - node_textfile_mtime_seconds{job="proxmox-node", file=~".*/pve_lxc_fstrim_enabled\\.prom"}) > 180000
+              (time() - node_textfile_mtime_seconds{job="proxmox-node", file=~".*/pve_lxc_fstrim_enabled\\.prom"}) > 352800
               and on (job, instance) (pve_lxc_fstrim_enabled{job="proxmox-node"} == 1)
             )
             unless on (job, instance)
-              ((time() - pve_lxc_fstrim_last_success_timestamp_seconds{job="proxmox-node"}) < 180000)
+              ((time() - pve_lxc_fstrim_last_success_timestamp_seconds{job="proxmox-node"}) < 352800)
           for: 1h
           labels:
             severity: warning
           annotations:
-            summary: "Proxmox host {{ $labels.instance }}: the nightly LXC volume trim has not completed a pass for over 50 h"
-            description: "pve-lxc-fstrim on {{ $labels.instance }} has not covered every running container's local-lvm volumes for over 50 h (two nights), so what the containers free stays allocated in the thin pool. The beacon says why: `cat /var/lib/prometheus/node-exporter/pve_lxc_fstrim.prom` (reason partial = the slot ran out or the registry trim held the lock; failed = a volume's exit code), and `journalctl -u pve-lxc-fstrim`. Runbook: docs/runbooks/node-maintenance.md \"LXC volume trim (nightly)\"."
+            summary: "Proxmox host {{ $labels.instance }}: the nightly LXC volume trim has not completed a pass for over 98 h"
+            description: "pve-lxc-fstrim on {{ $labels.instance }} has not covered every running container's local-lvm volumes for over 98 h (four nights), so what the containers free stays allocated in the thin pool. The beacon says why: `cat /var/lib/prometheus/node-exporter/pve_lxc_fstrim.prom` (reason partial = the slot ran out or the registry trim held the lock; failed = a volume's exit code), and `journalctl -u pve-lxc-fstrim`. Runbook: docs/runbooks/node-maintenance.md \"LXC volume trim (nightly)\"."
         - alert: DevWorkerTrimNotSucceeding
           expr: |
             (
