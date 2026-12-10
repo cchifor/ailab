@@ -1,9 +1,8 @@
 # Router release of `main` cc6d358 (2026-12-09)
 
-Status: image published and checked; staging validation passed; the deployment PR is held for the owner's merge
-(`router.yaml` is an owner-only path, and the PR carries `no-automerge`). The owner chose on 2026-12-09 to release all of
-llm-router `main`. The roll waits until the Codex seats reset (2026-12-10 07:27Z), so the Codex part of the release gate
-can run around it.
+Status: **rolled 2026-12-10 07:31Z and verified; no regression.** The owner chose on 2026-12-09 to release all of
+llm-router `main`, and gave the go to roll on 2026-12-10 ("roll the pending releases"). The roll waited for the Codex seat
+reset (07:27Z) so the Codex part of the release gate could run around it. The record is in "Rollout record" below.
 
 ## What ships
 
@@ -141,3 +140,39 @@ Revert the deployment commit. That restores the router and backup-init images
 `chifor.me/source-commit` `1a8090caf0877b5d5fa589d9ebfc1583f6a52343` and `chifor.me/release`
 `router-0.1.0-20261207-credential-recovery-r2` annotations, and removes `codexNativeRequired`. Nothing was migrated, so
 no restore is needed; the previous image drops `codex-cli-routes` from `plugins.yml` itself.
+
+## Rollout record (2026-12-10)
+
+1. Baseline, 07:28Z, live image `a7353435`: `validate-live --baseline` 1/4. The three Codex checks failed with the known
+   `MODEL_REQUIRED` (they send a bare `model: 'codex'`; see `llm-router.md`), and Claude passed.
+2. Owner merge of #2255 at 07:29:35Z as `cadbc810`. Flux reconciled; the new pod `llm-router-7f899ff98b-654tw` was Ready
+   at 07:31:08Z, image `2083af0e`, source `cc6d358`, 0 restarts. The backup init container verified the existing
+   snapshot and took no new backup.
+3. Checks: 56 plugins, none failed; `codex-cli-routes` active and required; api-openai `codexNativeRequired` =
+   `codex`, `dw-1`..`dw-4` (source `deployment`); no `pools.sync_failed`; config revision 2932, unchanged by the start.
+4. `validate-live` (full): 6/9, the known baseline. The three `MODEL_REQUIRED` checks failed as before. Codex vision was
+   served by `codex` on `gpt-6-luna`, the non-vision model was refused, and Claude, image generation and the assistant
+   image checks passed. The first reviewbot Codex requests after the roll were served by the subscription seat `codex`.
+5. Release gate, 07:40-08:45Z, from dev-worker-1, paired on `codex-2` and `claude`: **every lane PASS**, no Layer (a)
+   difference, no router error, no 429.
+
+| Lane | Post-roll reading (router vs direct) |
+|---|---|
+| codex-control code-edit | 6 pairs 6/6 vs 6/6; uncached 0.48x; wall per 1k 1.08x |
+| codex code-edit | 6 pairs 6/6 vs 6/6; uncached 0.69x; wall per 1k 0.93x |
+| codex secret-continuity | 6 pairs 0/6 vs 1/6, inside the margin; not discriminating in either arm (follow-up 1) |
+| Claude math / tool-choice / recall | 3/3 each; wall 0.76x / 1.00x / 0.89x |
+| Claude stock-agentic | 6 pairs 6/6 vs 6/6; wall 1.07x |
+| qwen cloud2 / cloud1 / cloud3 code-edit | 3/3, 3/3, 6/6; uncached 0.91x / 0.57x / 0.79x. cloud3 has its first valid reading of this release |
+
+The Codex router runs first landed on `codex-3` and `codex` before `codex-2`; the gate discards those by design, but they
+used 24 short sessions on each of those seats.
+
+Follow-ups (gate tooling, llm-router repo; not part of this release):
+
+1. `secret-continuity` no longer tests continuity: the direct arm, with no router, also failed 5 of 6 with
+   `NUM=UNKNOWN`. On 2026-11-07 both arms passed 6/6. Check whether turn 2 still carries the encrypted reasoning item on
+   `gpt-6-astra` / Codex CLI 0.167.0.
+2. The gate reports that the `stock-agentic` known deviation in `scripts/router-ab/tasks/registry.mjs` no longer shows
+   (1.07x against its 1.5x bound): retire it.
+
