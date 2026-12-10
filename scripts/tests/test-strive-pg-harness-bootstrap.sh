@@ -40,6 +40,22 @@
 #      with what it delegated (CASCADE); the own-database CONNECT keeps no grant option.
 #  16. one role's failure does not stop the others: they are reconciled, and the run exits non-zero
 #      naming the failed role.
+# Decision B's transition (OWNERSHIP_PHASE=transition): keycloak and hatchet take over their databases
+# from `app` while the running pods still log in as `app`:
+#  17. live-shaped databases (owned by app, every object app's, btree_gist created by app): app becomes a
+#      member of keycloak and hatchet (INHERIT TRUE, SET TRUE) BEFORE anything moves; each database and
+#      every non-extension object in it moves to its role, one object at a time under lock_timeout; a
+#      table held by another session is left with app and retried on the next run; extension members
+#      and the extension stay; grants survive; app keeps reading, writing and altering through the
+#      membership; airlock's objects stay app's. `ALTER ROLE app IN DATABASE <db> SET role` is set only
+#      once nothing in that database is still app's.
+#  18. a re-run moves nothing and grants nothing.
+#  19. objects app creates during the transition: a new app session starts as the role, so its tables
+#      and partitions are born owned by it; one made by a session that dropped the role (a pooled
+#      connection from before) is moved by the next run.
+#  20. drift of the transition state (the membership's options, an extra member, the database handed
+#      back to app as the old init Job did, the per-database setting) is repaired by the next run.
+#  21. OWNERSHIP_PHASE unset or unknown refuses the run before anything changes.
 # Requires docker (the manifests CI job has it). Exit non-zero on the first broken expectation.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -72,6 +88,7 @@ $PSQL -d postgres -c "CREATE ROLE app LOGIN PASSWORD 'app-pw' CREATEROLE"
 PW1="harness-first-0123456789abcdef"
 PW2="harness-second-fedcba9876543210"
 export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres PGPASSWORD=su-pw-for-test PGDATABASE=postgres PGSSLMODE=disable
+export OWNERSHIP_PHASE=transition # decision B's transition (the Job's value); 19 refuses others
 N=0
 run() { # run <password-or-empty> ; output in /tmp/run.$N
   N=$((N + 1))
@@ -209,6 +226,21 @@ dbacl() { q "SELECT coalesce(string_agg(d.datname||':'||a.privilege_type||CASE W
 schacl() { $PSQL -d "$1" -c "SELECT coalesce(string_agg(a.privilege_type, ',' ORDER BY a.privilege_type), '') FROM pg_namespace n, aclexplode(n.nspacl) a WHERE n.nspname='public' AND a.grantee='$2'::regrole"; }
 slogin() { PGPASSWORD="$2" "$BIN/psql" -h 127.0.0.1 -U "$1" -d "$3" -qtAc "SELECT current_user" 2>/dev/null; }
 sverifier() { q "SELECT rolpassword FROM pg_authid WHERE rolname='$1'"; }
+# members IN the role: member:admin:inherit:set
+members_of_role() { q "SELECT coalesce(string_agg(m.rolname||':'||a.admin_option||':'||a.inherit_option||':'||a.set_option, ' ' ORDER BY m.rolname), '') FROM pg_auth_members a JOIN pg_roles m ON m.oid=a.member WHERE a.roleid='$1'::regrole"; }
+dbowner() { q "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname='$1'"; }
+# app's per-database settings in <db> (decision B's transition: role=<db's role>)
+app_setting() { q "SELECT coalesce(array_to_string(setconfig, ','), '') FROM pg_db_role_setting WHERE setrole='app'::regrole AND setdatabase=(SELECT oid FROM pg_database WHERE datname='$1')"; }
+kq() { $PSQL -d "$1" -c "$2"; }
+app_q() { PGPASSWORD=app-pw "$BIN/psql" -h 127.0.0.1 -U app -d "$1" -v ON_ERROR_STOP=1 -qtA -c "$2"; }
+relowner() { kq "$1" "SELECT pg_get_userbyid(relowner) FROM pg_class WHERE oid='$2'::regclass"; }
+# Everything <role> owns in <db> that is not an extension or one of its members (temp schemas aside).
+owned_by() { kq "$1" "SELECT count(*) FROM (
+  SELECT 'pg_class'::regclass c, oid FROM pg_class WHERE relowner='$2'::regrole AND relnamespace::regnamespace::text !~ '^(pg_temp_|pg_toast_temp_|pg_catalog\$|information_schema\$)'
+  UNION ALL SELECT 'pg_proc'::regclass, oid FROM pg_proc WHERE proowner='$2'::regrole AND pronamespace::regnamespace::text !~ '^(pg_catalog|information_schema)\$'
+  UNION ALL SELECT 'pg_type'::regclass, oid FROM pg_type WHERE typowner='$2'::regrole AND typnamespace::regnamespace::text !~ '^(pg_temp_|pg_toast_temp_|pg_catalog\$|information_schema\$)'
+  UNION ALL SELECT 'pg_namespace'::regclass, oid FROM pg_namespace WHERE nspowner='$2'::regrole AND nspname !~ '^pg_'
+  ) o WHERE NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid=o.c AND d.objid=o.oid AND d.deptype='e')"; }
 LOGIN_NOBYPASS="true,false,false,false,false,false,true,infinity"
 LOGIN_BYPASS="true,false,true,false,false,false,true,infinity"
 
@@ -238,8 +270,9 @@ echo "9: fresh cluster -> groups and the four roles created exactly; database gr
 # 10. the platform's init Job has created the databases (OWNER app)
 for d in keycloak hatchet airlock workflow; do q "CREATE DATABASE $d OWNER app"; done
 srun || { cat /tmp/run.$N >&2; fail "service roles: run with the databases present"; }
-[ "$(dbacl keycloak)" = "keycloak:CONNECT" ] || fail "keycloak database privileges: $(dbacl keycloak)"
-[ "$(dbacl hatchet)" = "hatchet:CONNECT" ] || fail "hatchet database privileges: $(dbacl hatchet)"
+# keycloak and hatchet own their databases (the transition), so they hold the owner's privileges there.
+[ "$(dbacl keycloak)" = "keycloak:CONNECT keycloak:CREATE keycloak:TEMPORARY" ] || fail "keycloak database privileges: $(dbacl keycloak)"
+[ "$(dbacl hatchet)" = "hatchet:CONNECT hatchet:CREATE hatchet:TEMPORARY" ] || fail "hatchet database privileges: $(dbacl hatchet)"
 [ "$(dbacl airlock_owner)" = "airlock:CONNECT" ] || fail "airlock_owner database privileges: $(dbacl airlock_owner)"
 [ "$(dbacl workflow_owner)" = "workflow:CONNECT" ] || fail "workflow_owner database privileges: $(dbacl workflow_owner)"
 [ "$(schacl airlock airlock_owner)" = "CREATE,USAGE" ] || fail "airlock_owner on airlock.public: $(schacl airlock airlock_owner)"
@@ -276,7 +309,13 @@ for pair in keycloak:$KC1:keycloak hatchet:$HT1:hatchet airlock_owner:$AO1:airlo
   done
 done
 for d in postgres harness keycloak hatchet airlock workflow; do q "GRANT CONNECT ON DATABASE $d TO PUBLIC"; done
-echo "10: databases present -> CONNECT on its own database only, schema grants, logins; 0036's hand-off works as the owner"
+for d in keycloak hatchet; do
+  [ "$(dbowner $d)" = "$d" ] || fail "database $d owner: $(dbowner $d), expected $d (the transition)"
+  [ "$(members_of_role $d)" = "app:false:true:true" ] || fail "$d members: $(members_of_role $d)"
+  [ "$(app_setting $d)" = "role=$d" ] || fail "app's setting in $d: '$(app_setting $d)'"
+  [ "$(schacl $d $d)" = "CREATE,USAGE" ] || fail "$d on $d.public: $(schacl $d $d)"
+done
+echo "10: databases present -> CONNECT on its own database only, schema grants, logins; 0036's hand-off works as the owner; keycloak and hatchet own theirs"
 
 # 11. re-run is a no-op
 for r in $SERVICE_ROLES; do eval "V_$r=\"\$(sverifier $r)\""; done
@@ -292,7 +331,8 @@ echo "11: re-run -> no-op for every service role"
 q "ALTER ROLE keycloak SUPERUSER BYPASSRLS CREATEDB CREATEROLE REPLICATION NOINHERIT NOLOGIN VALID UNTIL '2000-01-01 00:00:00+00'"
 q "ALTER ROLE airlock_owner NOBYPASSRLS CREATEDB"
 q "ALTER ROLE workflow_owner NOBYPASSRLS"
-q "GRANT app TO hatchet"
+# (not app: app is a member of hatchet during the transition, and PG refuses a circular grant)
+q "GRANT workflow_app TO hatchet"
 q "GRANT workflow_admin TO airlock_owner"
 q "REVOKE workflow_admin FROM workflow_owner"
 q "GRANT workflow_admin TO workflow_owner WITH ADMIN TRUE, INHERIT FALSE, SET FALSE"
@@ -311,7 +351,7 @@ q "REVOKE CONNECT ON DATABASE hatchet FROM hatchet"
 $PSQL -d workflow -c "REVOKE USAGE, CREATE ON SCHEMA public FROM workflow_admin"
 $PSQL -d airlock -c "REVOKE CREATE ON SCHEMA public FROM airlock_owner"
 srun || { cat /tmp/run.$N >&2; fail "service roles: drift run"; }
-expect $N "revoked unexpected membership app from hatchet"
+expect $N "revoked unexpected membership workflow_app from hatchet"
 expect $N "revoked unexpected membership pg_read_all_data from keycloak"
 expect $N "revoked unexpected member app of airlock_owner"
 [ "$(rattrs keycloak)" = "$LOGIN_NOBYPASS" ] || fail "keycloak attributes after repair: $(rattrs keycloak)"
@@ -319,9 +359,11 @@ expect $N "revoked unexpected member app of airlock_owner"
 [ "$(rattrs workflow_owner)" = "$LOGIN_BYPASS" ] || fail "workflow_owner attributes after repair: $(rattrs workflow_owner)"
 for r in keycloak hatchet airlock_owner; do [ -z "$(member_of $r)" ] || fail "$r memberships after repair: $(member_of $r)"; done
 [ "$(member_of workflow_owner)" = "workflow_admin:false:true:true" ] || fail "workflow_owner memberships after repair: $(member_of workflow_owner)"
-for r in $SERVICE_ROLES; do [ "$(members_in $r)" = 0 ] || fail "$r still has members"; done
-[ "$(dbacl keycloak)" = "keycloak:CONNECT" ] || fail "keycloak database privileges after repair: $(dbacl keycloak)"
-[ "$(dbacl hatchet)" = "hatchet:CONNECT" ] || fail "hatchet database privileges after repair: $(dbacl hatchet)"
+for r in airlock_owner workflow_owner; do [ "$(members_in $r)" = 0 ] || fail "$r still has members"; done
+# The transition's one exception: app is a member of keycloak and hatchet, and nobody else.
+for r in keycloak hatchet; do [ "$(members_of_role $r)" = "app:false:true:true" ] || fail "$r members after repair: $(members_of_role $r)"; done
+[ "$(dbacl keycloak)" = "keycloak:CONNECT keycloak:CREATE keycloak:TEMPORARY" ] || fail "keycloak database privileges after repair: $(dbacl keycloak)"
+[ "$(dbacl hatchet)" = "hatchet:CONNECT hatchet:CREATE hatchet:TEMPORARY" ] || fail "hatchet database privileges after repair: $(dbacl hatchet)"
 [ "$(schacl workflow workflow_admin)" = "CREATE,USAGE" ] || fail "workflow_admin schema grant not repaired: $(schacl workflow workflow_admin)"
 [ "$(schacl airlock airlock_owner)" = "CREATE,USAGE" ] || fail "airlock_owner schema grant not repaired: $(schacl airlock airlock_owner)"
 [ "$(slogin keycloak "$KC1" keycloak)" = keycloak ] || fail "keycloak cannot log in after the repair (expired or NOLOGIN)"
@@ -346,7 +388,8 @@ expect $N "Secret strive-pg-hatchet is not rendered yet"
 grep -qE "role hatchet (created|present)" /tmp/run.$N && { cat /tmp/run.$N >&2; fail "a role without its Secret was touched"; }
 [ "$(rattrs hatchet)" = "true,false,false,true,false,false,true,infinity" ] || fail "hatchet changed without its Secret: $(rattrs hatchet)"
 [ "$(rattrs workflow_owner)" = "$LOGIN_BYPASS" ] || fail "workflow_owner not reconciled while hatchet was skipped"
-q "REVOKE ALL ON DATABASE hatchet FROM hatchet"; q "DROP ROLE hatchet"
+# hatchet owns its database now: hand it back before dropping the role.
+$PSQL -d hatchet -c "REASSIGN OWNED BY hatchet TO app" -c "DROP OWNED BY hatchet"; q "DROP OWNED BY hatchet"; q "DROP ROLE hatchet"
 srun KEYCLOAK_PASSWORD="$KC2" HATCHET_PASSWORD= || fail "service roles: run without hatchet's Secret, role absent"
 [ -z "$(q "SELECT 1 FROM pg_roles WHERE rolname='hatchet'")" ] || fail "hatchet created without its Secret"
 q "ALTER ROLE workflow_owner CREATEDB"
@@ -370,21 +413,26 @@ q "GRANT workflow_admin TO workflow_owner WITH ADMIN TRUE, INHERIT TRUE, SET TRU
 q "SET ROLE workflow_owner; GRANT workflow_admin TO delegate_target"
 q "GRANT CONNECT ON DATABASE workflow TO keycloak WITH GRANT OPTION"
 q "SET ROLE keycloak; GRANT CONNECT ON DATABASE workflow TO delegate_target"
-q "GRANT CONNECT ON DATABASE hatchet TO hatchet WITH GRANT OPTION"
-q "SET ROLE hatchet; GRANT CONNECT ON DATABASE hatchet TO delegate_target"
-[ "$(dbacl hatchet)" = "hatchet:CONNECT*" ] || fail "test setup: hatchet's own CONNECT is not grantable: $(dbacl hatchet)"
+# (on airlock_owner: keycloak and hatchet own their databases during the transition, and an owner's
+# grant options are implicit)
+q "GRANT CONNECT ON DATABASE airlock TO airlock_owner WITH GRANT OPTION"
+q "SET ROLE airlock_owner; GRANT CONNECT ON DATABASE airlock TO delegate_target"
+[ "$(dbacl airlock_owner)" = "airlock:CONNECT*" ] || fail "test setup: airlock_owner's own CONNECT is not grantable: $(dbacl airlock_owner)"
 srun KEYCLOAK_PASSWORD="$KC2" || { cat /tmp/run.$N >&2; fail "delegated-grant drift run"; }
 expect $N "revoked unexpected membership pg_read_all_data from hatchet"
 expect $N "revoked unexpected member app of airlock_owner"
 for r in hatchet airlock_owner keycloak; do [ -z "$(member_of $r)" ] || fail "$r memberships after repair: $(member_of $r)"; done
 [ "$(member_of workflow_owner)" = "workflow_admin:false:true:true" ] || fail "workflow_owner memberships after repair: $(member_of workflow_owner)"
-for r in $SERVICE_ROLES; do [ "$(members_in $r)" = 0 ] || fail "$r still has members"; done
-[ "$(dbacl keycloak)" = "keycloak:CONNECT" ] || fail "keycloak database privileges after repair: $(dbacl keycloak)"
-[ "$(dbacl hatchet)" = "hatchet:CONNECT" ] || fail "hatchet's own CONNECT kept its grant option: $(dbacl hatchet)"
+for r in airlock_owner workflow_owner; do [ "$(members_in $r)" = 0 ] || fail "$r still has members"; done
+for r in keycloak hatchet; do [ "$(members_of_role $r)" = "app:false:true:true" ] || fail "$r members after repair: $(members_of_role $r)"; done
+[ "$(dbacl keycloak)" = "keycloak:CONNECT keycloak:CREATE keycloak:TEMPORARY" ] || fail "keycloak database privileges after repair: $(dbacl keycloak)"
+[ "$(dbacl hatchet)" = "hatchet:CONNECT hatchet:CREATE hatchet:TEMPORARY" ] || fail "hatchet database privileges after repair: $(dbacl hatchet)"
+[ "$(dbacl airlock_owner)" = "airlock:CONNECT" ] || fail "airlock_owner's own CONNECT kept its grant option: $(dbacl airlock_owner)"
 # What the unexpected options delegated went with them.
 [ -z "$(member_of delegate_target)" ] || fail "delegated memberships survived: $(member_of delegate_target)"
 [ -z "$(dbacl delegate_target)" ] || fail "delegated database privileges survived: $(dbacl delegate_target)"
 [ "$(slogin hatchet "$HT1" hatchet)" = hatchet ] || fail "hatchet cannot log in after the repair"
+[ "$(slogin airlock_owner "$AO1" airlock)" = airlock_owner ] || fail "airlock_owner cannot log in after the repair"
 q "DROP ROLE delegate_target"
 echo "15: grants used to delegate onward -> revoked with what they delegated; own CONNECT without grant option"
 
@@ -401,6 +449,146 @@ q "ALTER DATABASE airlock ALLOW_CONNECTIONS true"
 srun KEYCLOAK_PASSWORD="$KC2" || { cat /tmp/run.$N >&2; fail "the run after the failure cleared"; }
 grep -q "failure" /tmp/run.$N && { cat /tmp/run.$N >&2; fail "a clean run reported a failure"; }
 echo "16: one role's failure -> the others reconciled, exit non-zero naming it"
+
+# ---- decision B's transition (OWNERSHIP_PHASE=transition) ------------------------------------
+# 17. the live shape: both databases and everything in them owned by app, the pods logged in as app.
+# (ailab PR 7's state: the roles exist, app is not a member of either)
+q "CREATE ROLE reader NOLOGIN"
+for d in keycloak hatchet; do q "DROP DATABASE $d"; q "CREATE DATABASE $d OWNER app"; q "REVOKE $d FROM app"; done
+app_q keycloak "CREATE TABLE realm (id text PRIMARY KEY, name text);
+  CREATE TABLE client (id serial PRIMARY KEY, realm_id text REFERENCES realm (id), secret text);
+  CREATE TABLE kc_busy (id int);
+  CREATE VIEW realm_names AS SELECT name FROM realm;
+  CREATE STATISTICS realm_stats ON id, name FROM realm;
+  GRANT SELECT ON realm TO reader;
+  INSERT INTO realm VALUES ('r1', 'one');"
+app_q hatchet "CREATE EXTENSION btree_gist;
+  CREATE TYPE v1_status AS ENUM ('QUEUED', 'RUNNING');
+  CREATE TYPE uuidrange AS RANGE (subtype = uuid);
+  CREATE SEQUENCE standalone_seq;
+  CREATE TABLE v1_task (id bigserial, inserted_at timestamptz NOT NULL, status v1_status,
+    PRIMARY KEY (id, inserted_at)) PARTITION BY RANGE (inserted_at);
+  CREATE TABLE v1_task_20261210 PARTITION OF v1_task FOR VALUES FROM ('2026-12-10') TO ('2026-12-11');
+  CREATE TABLE v1_task_20261211 PARTITION OF v1_task FOR VALUES FROM ('2026-12-11') TO ('2026-12-12');
+  CREATE INDEX ON v1_task (status);
+  CREATE TABLE worker (id uuid PRIMARY KEY, slots int, EXCLUDE USING gist (slots WITH =));
+  CREATE FUNCTION create_partition(d date) RETURNS void LANGUAGE plpgsql AS \$f\$ BEGIN
+    EXECUTE format('CREATE TABLE IF NOT EXISTS %I PARTITION OF v1_task FOR VALUES FROM (%L) TO (%L)',
+      'v1_task_' || to_char(d, 'YYYYMMDD'), d, d + 1); END \$f\$;
+  CREATE MATERIALIZED VIEW task_counts AS SELECT status, count(*) FROM v1_task GROUP BY status;
+  GRANT SELECT ON v1_task TO reader;
+  INSERT INTO v1_task (inserted_at, status) VALUES ('2026-12-10 10:00+00', 'QUEUED');"
+app_q airlock "CREATE TABLE app_keeps (id int)"
+[ "$(owned_by hatchet app)" -gt 20 ] || fail "test setup: hatchet's fixture is not app's ($(owned_by hatchet app))"
+[ "$(kq hatchet "SELECT pg_get_userbyid(extowner) FROM pg_extension WHERE extname='btree_gist'")" = app ] || fail "test setup: btree_gist not created by app"
+EXT_MEMBERS_NOT_SU="SELECT count(*) FROM pg_depend d JOIN pg_proc p ON d.classid='pg_proc'::regclass AND p.oid=d.objid WHERE d.deptype='e' AND p.proowner<>'postgres'::regrole"
+# A session holding kc_busy (an open transaction) while the run tries to move it.
+PGPASSWORD=app-pw "$BIN/psql" -h 127.0.0.1 -U app -d keycloak -qtAc "BEGIN; LOCK TABLE kc_busy IN ACCESS SHARE MODE; SELECT pg_sleep(60); COMMIT;" >/dev/null 2>&1 &
+LOCKER=$!
+kc_locks() { kq keycloak "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='kc_busy'"; }
+for _ in $(seq 1 150); do [ "$(kc_locks)" -ge 1 ] && break; sleep 0.2; done
+[ "$(kc_locks)" -ge 1 ] || fail "test setup: the locking session never took kc_busy"
+srun || { cat /tmp/run.$N >&2; fail "transition: first run"; }
+expect $N "transitional member app of keycloak granted (INHERIT TRUE, SET TRUE)"
+expect $N "transitional member app of hatchet granted (INHERIT TRUE, SET TRUE)"
+expect $N "database keycloak owner moved: app -> keycloak"
+expect $N "database hatchet owner moved: app -> hatchet"
+expect $N "keycloak: kc_busy busy (lock_timeout); left with app for the next run"
+expect $N "keycloak: .* objects moved from app to keycloak, 1 busy"
+expect $N "hatchet: .* objects moved from app to hatchet, 0 busy"
+expect $N "keycloak: app's sessions keep their own role while 3 objects are still owned by app"
+expect $N "hatchet: app's new sessions in hatchet start as role hatchet"
+expect $N "hatchet: extension btree_gist stays owned by app"
+# The membership came first: no ALTER ... OWNER ran before it.
+first_grant=$(grep -n "transitional member app of hatchet granted" /tmp/run.$N | head -1 | cut -d: -f1)
+first_move=$(grep -n "database hatchet owner moved" /tmp/run.$N | head -1 | cut -d: -f1)
+[ "$first_grant" -lt "$first_move" ] || fail "hatchet's objects moved before app's membership was granted"
+[ "$(dbowner keycloak)" = keycloak ] && [ "$(dbowner hatchet)" = hatchet ] || fail "database owners: $(dbowner keycloak) $(dbowner hatchet)"
+[ "$(owned_by hatchet app)" = 0 ] || fail "hatchet: $(owned_by hatchet app) objects still app's"
+for rel in v1_task v1_task_20261210 v1_task_20261211 worker task_counts standalone_seq v1_task_id_seq v1_task_status_idx; do
+  [ "$(relowner hatchet $rel)" = hatchet ] || fail "hatchet.$rel owner: $(relowner hatchet $rel)"
+done
+[ "$(kq hatchet "SELECT pg_get_userbyid(typowner) FROM pg_type WHERE typname IN ('v1_status', 'uuidrange', 'uuidmultirange') GROUP BY 1")" = hatchet ] || fail "hatchet's types are not all hatchet's"
+[ "$(kq hatchet "SELECT pg_get_userbyid(proowner) FROM pg_proc WHERE proname='create_partition'")" = hatchet ] || fail "create_partition not moved"
+[ "$(kq hatchet "SELECT pg_get_userbyid(extowner) FROM pg_extension WHERE extname='btree_gist'")" = app ] || fail "the extension moved"
+[ "$(kq hatchet "$EXT_MEMBERS_NOT_SU")" = 0 ] || fail "an extension member changed owner"
+[ "$(relowner keycloak kc_busy)" = app ] || fail "the busy table moved: $(relowner keycloak kc_busy)"
+[ "$(relowner keycloak realm)" = keycloak ] && [ "$(relowner keycloak client)" = keycloak ] && [ "$(relowner keycloak realm_names)" = keycloak ] \
+  || fail "keycloak's free objects did not move"
+[ "$(kq keycloak "SELECT pg_get_userbyid(stxowner) FROM pg_statistic_ext WHERE stxname='realm_stats'")" = keycloak ] || fail "keycloak's extended statistics did not move"
+[ "$(app_setting hatchet)" = "role=hatchet" ] || fail "app's setting in hatchet: '$(app_setting hatchet)'"
+[ -z "$(app_setting keycloak)" ] || fail "app's setting in keycloak set while kc_busy is still app's: '$(app_setting keycloak)'"
+[ "$(kq hatchet "SELECT has_table_privilege('reader', 'v1_task', 'SELECT')")" = t ] || fail "reader lost SELECT on v1_task"
+[ "$(kq keycloak "SELECT has_table_privilege('reader', 'realm', 'SELECT')")" = t ] || fail "reader lost SELECT on realm"
+[ "$(relowner airlock app_keeps)" = app ] || fail "airlock's objects moved"
+[ "$(schacl keycloak keycloak)" = "CREATE,USAGE" ] || fail "keycloak on keycloak.public: $(schacl keycloak keycloak)"
+# app keeps working through the membership: a new session in hatchet runs as hatchet, one in keycloak as app.
+[ "$(app_q hatchet "SELECT current_user")" = hatchet ] || fail "a new app session in hatchet is not hatchet"
+[ "$(app_q keycloak "SELECT current_user")" = app ] || fail "a new app session in keycloak is not app"
+app_q hatchet "INSERT INTO v1_task (inserted_at, status) VALUES ('2026-12-11 10:00+00', 'RUNNING'); UPDATE v1_task SET status='RUNNING'; DELETE FROM v1_task WHERE inserted_at > '2026-12-11'; REFRESH MATERIALIZED VIEW task_counts; SELECT nextval('standalone_seq')" >/dev/null \
+  || fail "app cannot use hatchet's tables"
+app_q keycloak "INSERT INTO realm VALUES ('r2', 'two'); INSERT INTO client (realm_id) VALUES ('r2'); UPDATE realm SET name='zwei' WHERE id='r2'; ALTER TABLE client ADD COLUMN note text" \
+  || fail "app cannot use or alter keycloak's tables through the membership"
+kill "$LOCKER" 2>/dev/null || true
+kq keycloak "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE usename='app' AND query LIKE '%pg_sleep%'" >/dev/null
+wait "$LOCKER" 2>/dev/null || true
+for _ in $(seq 1 150); do [ "$(kc_locks)" = 0 ] && break; sleep 0.2; done
+[ "$(kc_locks)" = 0 ] || fail "test setup: kc_busy is still locked"
+srun || { cat /tmp/run.$N >&2; fail "transition: run after the lock is gone"; }
+expect $N "keycloak: 1 objects moved from app to keycloak, 0 busy"
+expect $N "keycloak: app's new sessions in keycloak start as role keycloak"
+[ "$(relowner keycloak kc_busy)" = keycloak ] || fail "kc_busy not moved on the retry"
+[ "$(owned_by keycloak app)" = 0 ] || fail "keycloak: $(owned_by keycloak app) objects still app's"
+[ "$(app_setting keycloak)" = "role=keycloak" ] || fail "app's setting in keycloak: '$(app_setting keycloak)'"
+[ "$(app_q keycloak "SELECT current_user")" = keycloak ] || fail "a new app session in keycloak is not keycloak"
+echo "17: transition -> membership first, databases and every non-extension object moved per object, a busy one retried, grants kept, app working throughout, SET role only once nothing is app's"
+
+# 18. a re-run moves nothing and grants nothing
+srun || { cat /tmp/run.$N >&2; fail "transition: re-run"; }
+expect $N "keycloak: 0 objects moved from app to keycloak, 0 busy"
+expect $N "hatchet: 0 objects moved from app to hatchet, 0 busy"
+grep -qE "transitional member .* granted|owner moved|start as role" /tmp/run.$N && { cat /tmp/run.$N >&2; fail "a re-run changed the transition state"; }
+echo "18: re-run -> nothing moved or granted"
+
+# 19. objects app creates during the transition
+app_q hatchet "CREATE TABLE born_owned (id int); SELECT create_partition('2026-12-12')" >/dev/null || fail "app cannot create in hatchet"
+[ "$(relowner hatchet born_owned)" = hatchet ] || fail "a table app created is not born hatchet's: $(relowner hatchet born_owned)"
+[ "$(relowner hatchet v1_task_20261212)" = hatchet ] || fail "a partition app created is not born hatchet's"
+# A pooled session from before the setting (it runs as app itself) adds a partition and alters the parent.
+app_q hatchet "SET ROLE NONE; CREATE TABLE v1_task_20261213 PARTITION OF v1_task FOR VALUES FROM ('2026-12-13') TO ('2026-12-14'); ALTER TABLE v1_task ADD COLUMN note text; INSERT INTO v1_task (inserted_at, status, note) VALUES ('2026-12-13 01:00+00', 'QUEUED', 'x')" \
+  || fail "a session running as app cannot extend hatchet's tables"
+[ "$(relowner hatchet v1_task_20261213)" = app ] || fail "test setup: the old-style session did not create an app-owned partition"
+srun || { cat /tmp/run.$N >&2; fail "transition: run after app created a partition"; }
+expect $N "hatchet: 1 objects moved from app to hatchet, 0 busy"
+[ "$(relowner hatchet v1_task_20261213)" = hatchet ] || fail "the app-made partition was not moved"
+[ "$(owned_by hatchet app)" = 0 ] || fail "hatchet: $(owned_by hatchet app) objects still app's"
+echo "19: during the transition -> new objects born the role's; an app-made one moved by the next run"
+
+# 20. drift of the transition state
+q "REVOKE keycloak FROM app"; q "GRANT keycloak TO app WITH INHERIT FALSE, SET FALSE"
+q "GRANT hatchet TO airlock_owner"
+q "ALTER DATABASE hatchet OWNER TO app"
+q "ALTER ROLE app IN DATABASE keycloak RESET role"
+srun || { cat /tmp/run.$N >&2; fail "transition: drift run"; }
+expect $N "revoked unexpected member airlock_owner of hatchet"
+expect $N "database hatchet owner moved: app -> hatchet"
+for d in keycloak hatchet; do
+  [ "$(members_of_role $d)" = "app:false:true:true" ] || fail "$d members after repair: $(members_of_role $d)"
+  [ "$(dbowner $d)" = "$d" ] || fail "database $d owner after repair: $(dbowner $d)"
+  [ "$(app_setting $d)" = "role=$d" ] || fail "app's setting in $d after repair: '$(app_setting $d)'"
+done
+echo "20: transition drift (membership options, extra member, database owner, setting) -> repaired"
+
+# 21. OWNERSHIP_PHASE unset or unknown refuses the run before anything changes
+q "ALTER ROLE hatchet CREATEDB"
+for bad in "" later; do
+  if srun OWNERSHIP_PHASE="$bad"; then fail "OWNERSHIP_PHASE='$bad' must refuse the run"; fi
+  expect $N "OWNERSHIP_PHASE must be"
+done
+[ "$(rattrs hatchet)" = "true,false,false,true,false,false,true,infinity" ] || fail "a refused run changed hatchet: $(rattrs hatchet)"
+srun || fail "transition: run after the refusals"
+[ "$(rattrs hatchet)" = "$LOGIN_NOBYPASS" ] || fail "hatchet not repaired after the refusals"
+echo "21: OWNERSHIP_PHASE unset or unknown -> refused, nothing changed"
 
 # 8. no password anywhere it can be read
 for pw in "$PW1" "$PW2" "$KC1" "$KC2" "$HT1" "$AO1" "$WO1"; do
@@ -426,4 +614,4 @@ chmod 755 "$WORK"; chmod 644 "$WORK/bootstrap.py" "$WORK/driver.sh"
 
 # The image's own user (uid 26, postgres): initdb refuses root. /w is read-only.
 docker run --rm -u 26:999 -v "$HOSTWORK:/w:ro" --entrypoint bash "$IMAGE" /w/driver.sh
-echo "test-strive-pg-harness-bootstrap: OK (absent/short Secret, create, VALID UNTIL renewal, no-op re-run, drift repair, rotation, adopt, no password in logs; service roles: groups first, own-database CONNECT only, schema grants, drift, delegated grants, rotation, per-role skip, per-role failure)"
+echo "test-strive-pg-harness-bootstrap: OK (absent/short Secret, create, VALID UNTIL renewal, no-op re-run, drift repair, rotation, adopt, no password in logs; service roles: groups first, own-database CONNECT only, schema grants, drift, delegated grants, rotation, per-role skip, per-role failure; keycloak/hatchet transition: membership first, per-object move with retry, SET role gated, drift, phase refused)"
