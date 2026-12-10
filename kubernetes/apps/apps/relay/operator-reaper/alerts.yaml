@@ -37,3 +37,31 @@ spec:
           "function ... does not exist" in its reap log means the database objects are missing (a restore or
           re-initialization loses them): run `python scripts/relay-operator-reaper-setup.py`. Meanwhile run
           `python scripts/relay-operator.py status` and `revoke` by hand if a membership stands.
+    - alert: RelayE2eReaperStale
+      # The e2e window's backstop (e2e-reaper.yaml). Without it a crashed window leaves relay-e2e-admin ADMIN and
+      # relay-e2e-tester OPERATOR standing, and `open` refuses to start (its preflight checks the last success).
+      expr: >-
+        (time() - kube_cronjob_status_last_successful_time{namespace="relay", cronjob="relay-e2e-reaper"} > 1200)
+        or absent(kube_cronjob_status_last_successful_time{namespace="relay", cronjob="relay-e2e-reaper"})
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: The relay-e2e reaper has not succeeded for 20+ minutes
+        description: >-
+          The independent backstop that removes the e2e validation accounts' memberships (after a crashed
+          `relay-e2e-window.py` window, or any membership found outside a window) is not running. Check the CronJob
+          relay/relay-e2e-reaper and its last Job's logs; meanwhile run `python scripts/relay-e2e-window.py status`
+          (expect 0 memberships, 0 sessions for both accounts, unless a window is open).
+    - alert: RelayE2eReaperFailing
+      expr: sum(kube_job_status_failed{namespace="relay", job_name=~"relay-e2e-reaper-[0-9]+"} > 0) > 0
+      for: 15m
+      labels:
+        severity: warning
+      annotations:
+        summary: relay-e2e reaper Jobs are failing
+        description: >-
+          A relay-e2e-reaper Job failed (Lease API, database or image). "function ops.relay_e2e_reap ... does not
+          exist" means the database objects are missing or older than setup.sql: run
+          `python scripts/relay-operator-reaper-setup.py`. Meanwhile run `python scripts/relay-e2e-window.py status`
+          and `revoke` by hand if a membership stands outside a window.

@@ -278,6 +278,13 @@ docs/runbooks/openbao-dev-workers.md). Never delete it as junk.
 - **Remove:** disable the Keycloak user AND delete its Relay membership. A Relay session lasts up to
   8 h. Then drop the two fields from the seed.
 
+**The e2e validation accounts `relay-e2e-admin@ailab.invalid` and `relay-e2e-tester@ailab.invalid`**
+(created 2026-12-10) are not people either. They hold NO Relay membership at rest. A bounded validation
+window grants admin to the first, which only the workstation uses, and operator to the second, which is
+dev-worker-4's Playwright login (`relay_tester_user` / `relay_tester_password`, seeded like the viewer's).
+The reaper relay-e2e-reaper removes any role either holds outside a window. See
+`docs/runbooks/relay-e2e-window.md`. Never delete them as junk.
+
 **Password reset.** There is no SMTP, so this is operator-only:
 
 1. Write `{"type":"password","value":"<temporary>","temporary":true}` to a private file.

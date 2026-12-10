@@ -24,7 +24,11 @@ import urllib.request
 API = "https://kubernetes.default.svc"
 SA = "/var/run/secrets/kubernetes.io/serviceaccount"
 LEASE_URL = API + "/apis/coordination.k8s.io/v1/namespaces/relay/leases"
-NAME = "relay-operator-jit"
+# One script, two reapers: relay-operator-reaper (the default) and relay-e2e-reaper (REAPER_LEASE=relay-e2e-window,
+# scripts/relay-e2e-window.py). Only these names are accepted; each reaper's Role can reach only its own Lease.
+NAME = os.environ.get("REAPER_LEASE", "relay-operator-jit")
+if NAME not in ("relay-operator-jit", "relay-e2e-window"):
+    raise SystemExit(f"lease.py: unknown REAPER_LEASE {NAME!r}")
 # Strictly longer than anything the Job can still run: activeDeadlineSeconds (120) + terminationGracePeriodSeconds
 # (30) + margin. The reap's SQL additionally refuses unless >= 30 s of this hold remain (its fence).
 HOLD_S = 180
