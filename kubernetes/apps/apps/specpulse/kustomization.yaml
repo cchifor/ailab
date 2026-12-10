@@ -151,7 +151,23 @@ images:
   # test (tests/test_web_validation.py); no migration (5d3ceda8's migrations still end at 0019, 19 files), no write, no
   # model call, and no setting, dependency, chart or manifest change (deploy/, pyproject.toml, uv.lock and the
   # Dockerfile are unchanged from b028ea3f).
-  # Previous pin: re-pin sha256:dd881161023d026f8c46ea5f19758fc6918823b37bd9e43402ff6c400173e9bd (publish run 180445,
+  # #104 (ADR 0021, the CI anchor): when the analysed commit X has NO push run of a report workflow, that workflow may
+  # inherit the run of an ancestor that has one (validation/evidence.py _anchored :421-447, called from _ci_state
+  # only for a workflow with no run at X). Only when the workflow file is byte-identical at both commits (:434), its
+  # push trigger has `paths-ignore` and no `paths` (validation/anchor.py ignore_patterns :35-54), every pattern is an
+  # exact path or a literal `<dir>/**` (:25-32, a character whitelist; anything else is strict), and EVERY path that
+  # differs between the two trees (gitio/repo.py changed_paths, `git diff --name-only --no-renames`) is one of them,
+  # at most 300 paths (anchor.py ignored :57-61, evidence.py :442). One path the filter does not ignore, a git error
+  # or an unreadable file keeps the strict rule (tests/test_ci_anchor.py). One workflow's anchor never vouches for
+  # another's results (evidence.py :526), and a run at X itself works as before. The stage detail records
+  # ci_here "anchored" and ci_anchor; the Validation subtitle names the anchor commit (web/validation.py :581-584).
+  # 9 files; no migration (fb8a34b6's migrations still end at 0019, 19 files), no model call, and no setting,
+  # dependency, chart or manifest change (deploy/, pyproject.toml, uv.lock and the Dockerfile are unchanged from
+  # 5d3ceda8).
+  # Previous pin: re-pin sha256:ee8daefa3dc8de96a79ea1258cce6011b5a853d3835cf9aa44873a56a06cefba (publish run 180584,
+  # main 5d3ceda8, #103, schema 0019; tag sha-5d3ceda8d14005964fc9be1b9d640c5fefcaae7f). Same schema; 5d3ceda8 only
+  # writes ci_here and never reads it back (validation/evidence.py:526 there), so the rollback is a plain re-pin.
+  # Before it: re-pin sha256:dd881161023d026f8c46ea5f19758fc6918823b37bd9e43402ff6c400173e9bd (publish run 180445,
   # main b028ea3f, #100-#102, schema 0019; tag sha-b028ea3f1af7963bc3b94fbebf933edb8b486657). Same schema, and #103
   # only changes how the page shows what b028ea3f already stores, so the rollback is a plain re-pin. Before it: re-pin
   # sha256:c3d741f02b2f89ec5ba0f930fec0131d45331eca51d9935eda3a1d9cf52a1396 (publish run 179364,
@@ -247,9 +263,12 @@ images:
   # 2026-11-30: '0 3 * * 0' UTC since 2026-11-29T19:22Z, no pending schedule_fires). A pod restart re-reads it and starts
   # nothing early: the next run is Sun 2026-12-06 03:00Z. The run-history rebuild (gate 0 `specs count`, backups,
   # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
+  # Re-read 2026-12-10: '0 4 * * 0' UTC since 2026-12-02T10:52Z (the 2026-12-06 04:00Z occurrence ran as run 8); the
+  # next is Sun 2026-12-13 04:00Z. `serve --data-dir` runs the scheduler thread (polls every 5 s); a roll during a
+  # run ends it (Recreate), so time a pin away from Sunday 04:00Z.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:ee8daefa3dc8de96a79ea1258cce6011b5a853d3835cf9aa44873a56a06cefba # publish run 180584, main 5d3ceda8 (#103 the Validation subtitle counts the tests with a CI result; on top of #100-#102 (b028ea3f), migration 0019; tag sha-5d3ceda8d14005964fc9be1b9d640c5fefcaae7f)
+    digest: sha256:ad4ee54e67e13d65db4da9afd570f1d8485f3f10af06cf6a7ebeff815431705d # publish run 180874, main fb8a34b6 (#104 the CI anchor for a commit the CI's paths-ignore skipped; on top of #103 (5d3ceda8), migration 0019; tag sha-fb8a34b6c1bb3379a02746c6ff04f3127d7aa87f)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
