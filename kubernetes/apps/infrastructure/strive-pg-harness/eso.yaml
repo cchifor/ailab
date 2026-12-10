@@ -27,9 +27,12 @@
 # strive-pg-harness- prefix, or is a strive-pg-<role> Secret that nothing in the platform repo renders
 # (CNPG's own are strive-pg-app, -superuser, -ca, -server and -replication), so nothing collides.
 #
-# ONE SECRET PER CONSUMER SHAPE: `password` only for the bootstrap Job (and keycloak, whose chart takes
-# a password), `database-url` only for a service that takes a URL. Both render the same OpenBao value,
-# so the role password (bootstrap Job) and the DSN cannot drift apart by hand-editing. The DSN schemes
+# ONE SECRET PER CONSUMER SHAPE: `password` for the bootstrap Job (and keycloak, whose chart takes a
+# password), `database-url` for a service that takes a URL. Both render the same OpenBao value, so the
+# role password (bootstrap Job) and the DSN cannot drift apart by hand-editing. Each service-role Secret
+# also carries a literal `username` (the exact role name), and is named strive-pg-<role>[-dsn] (`_`
+# written `-`): the platform's D4 credential class attributes a strive-pg-* Secret to a role by its
+# `username` key first, then a URL's user, then the name. The DSN schemes
 # are the ones the platform's Secrets use today (its deploy/secrets/ailab/SECRETS.md): asyncpg for the
 # airlock and workflow admin DSN, plain libpq for hatchet. Nothing consumes the service roles' Secrets
 # yet; the platform switches each consumer in its own change.
@@ -136,6 +139,12 @@ spec:
   target:
     name: strive-pg-keycloak
     creationPolicy: Owner
+    template:
+      engineVersion: v2
+      mergePolicy: Replace
+      data:
+        username: keycloak
+        password: "{{ .password }}"
   data:
     - secretKey: password
       remoteRef: { key: strive/pg-keycloak, property: password }
@@ -152,6 +161,12 @@ spec:
   target:
     name: strive-pg-hatchet
     creationPolicy: Owner
+    template:
+      engineVersion: v2
+      mergePolicy: Replace
+      data:
+        username: hatchet
+        password: "{{ .password }}"
   data:
     - secretKey: password
       remoteRef: { key: strive/pg-hatchet, property: password }
@@ -173,6 +188,7 @@ spec:
       mergePolicy: Replace
       data:
         database-url: "postgresql://hatchet:{{ .password | urlquery }}@strive-pg-rw.strive-ailab.svc.cluster.local:5432/hatchet"
+        username: hatchet
   data:
     - secretKey: password
       remoteRef: { key: strive/pg-hatchet, property: password }
@@ -189,6 +205,12 @@ spec:
   target:
     name: strive-pg-airlock-owner
     creationPolicy: Owner
+    template:
+      engineVersion: v2
+      mergePolicy: Replace
+      data:
+        username: airlock_owner
+        password: "{{ .password }}"
   data:
     - secretKey: password
       remoteRef: { key: strive/pg-airlock-owner, property: password }
@@ -210,6 +232,7 @@ spec:
       mergePolicy: Replace
       data:
         database-url: "postgresql+asyncpg://airlock_owner:{{ .password | urlquery }}@strive-pg-rw.strive-ailab.svc.cluster.local:5432/airlock"
+        username: airlock_owner
   data:
     - secretKey: password
       remoteRef: { key: strive/pg-airlock-owner, property: password }
@@ -226,6 +249,12 @@ spec:
   target:
     name: strive-pg-workflow-owner
     creationPolicy: Owner
+    template:
+      engineVersion: v2
+      mergePolicy: Replace
+      data:
+        username: workflow_owner
+        password: "{{ .password }}"
   data:
     - secretKey: password
       remoteRef: { key: strive/pg-workflow-owner, property: password }
@@ -247,6 +276,7 @@ spec:
       mergePolicy: Replace
       data:
         database-url: "postgresql+asyncpg://workflow_owner:{{ .password | urlquery }}@strive-pg-rw.strive-ailab.svc.cluster.local:5432/workflow"
+        username: workflow_owner
   data:
     - secretKey: password
       remoteRef: { key: strive/pg-workflow-owner, property: password }
