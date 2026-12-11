@@ -9,7 +9,9 @@ The state is scripts/owner-ops/w8-fleet-pin-hold.json as it is on ailab `main`, 
        (a) `frozen_main` (platform main when the hold was activated) or an ancestor of it, or
        (b) in `allow`, an exception added by a reviewed ailab PR,
      where `fleet_pin_pr`, the designated W8 fleet pin, is exempt from (a) and (b) only: its provenance is still
-     required, and 2 and 3 still apply to it;
+     required, and 2 and 3 still apply to it. When `fleet_pin_head` (a 40-hex commit) is set too, the exemption
+     holds at that head of the PR only: any other head of it is judged like any other PR, so a later push to the
+     designated PR is not exempt by its number alone;
   2. changes or adds a fleet pin line whose digest is not the image built from that commit: on registry.chifor.me
      (read anonymously), the linux/amd64 image's OCI config label `org.opencontainers.image.revision` must equal
      the provenance sha. Every answer is checked against the digest that names it (index, manifest, config);
@@ -252,6 +254,9 @@ def parse_hold(text):
     pr = hold.get("fleet_pin_pr")
     if pr is not None and not (type(pr) is int and pr > 0):
         raise ValueError("fleet_pin_pr must be null or a platform PR number")
+    pin_head = hold.get("fleet_pin_head")
+    if pin_head is not None and not (isinstance(pin_head, str) and SHA40.fullmatch(pin_head) and pr is not None):
+        raise ValueError("fleet_pin_head must be null, or a 40-hex commit together with fleet_pin_pr")
     allow = hold.get("allow", [])
     if not isinstance(allow, list):
         raise ValueError("allow must be a list")
@@ -338,9 +343,13 @@ def evaluate(d, pr, head, base_ref=None, head_ref=None, files=None, designate=Tr
         return [f"OFF {rec} is {hold['state']}: no hold on fleet pins ({HOLD_FILE} on ailab main)"]
     frozen = hold["frozen_main"]
     # exempt from the frozen point and the allow list, nothing else
-    designated = designate and hold.get("fleet_pin_pr") == pr
+    # and, when fleet_pin_head is set, only at that head of the PR (a later push is not exempt by number alone)
+    pin_head = hold.get("fleet_pin_head")
+    numbered = designate and hold.get("fleet_pin_pr") == pr
+    designated = numbered and pin_head in (None, head)
     tag = f"{rec} is ACTIVE (frozen at platform main {frozen})" + (
-        f"; #{pr} is the designated W8 fleet-pin PR (fleet_pin_pr)" if designated else "")
+        f"; #{pr} is the designated W8 fleet-pin PR (fleet_pin_pr)" if designated else
+        f"; #{pr} is the W8 fleet-pin PR only at {pin_head}, not at {head} (fleet_pin_head)" if numbered else "")
 
     if files is not None:  # the sweep: a commit's own files, first parent against the commit
         base = base_ref or ""
