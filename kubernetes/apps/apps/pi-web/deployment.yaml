@@ -44,7 +44,7 @@ spec:
         # where absent (seed/seed-config.mjs). An unparseable file stops the pod here rather than being
         # overwritten: fix it on the volume (docs/runbooks/pi-web.md, "The pod is stuck in Init").
         - name: seed-config
-          image: ghcr.io/agegr/pi-web:0.22.0@sha256:ecbf8a0fce42161d3b2aadbc9818953bb86e9e212e8cb5ce1d99567f433fd5ca
+          image: ghcr.io/agegr/pi-web:0.22.1@sha256:d49515a27948ff45f1cf18d5c8a4ae7bbe487f1e9d7ed0ce62fb945e835c6cc8
           command: ["node", "/seed/seed-config.mjs", "/home/node/.pi/agent", "/seed"]
           volumeMounts:
             - { name: home, mountPath: /home/node }
@@ -64,7 +64,7 @@ spec:
         # Entry by entry, never /next itself: the emptyDir's root is root-owned, so `cp -a .next/. /next/` fails
         # setting its times (EPERM). find's `+` form fails if any cp does.
         - name: next-dir
-          image: ghcr.io/agegr/pi-web:0.22.0@sha256:ecbf8a0fce42161d3b2aadbc9818953bb86e9e212e8cb5ce1d99567f433fd5ca
+          image: ghcr.io/agegr/pi-web:0.22.1@sha256:d49515a27948ff45f1cf18d5c8a4ae7bbe487f1e9d7ed0ce62fb945e835c6cc8
           command: ["find", "/app/.next", "-mindepth", "1", "-maxdepth", "1", "-exec", "cp", "-a", "-t", "/next", "{}", "+"]
           volumeMounts:
             - { name: next, mountPath: /next }
@@ -78,7 +78,7 @@ spec:
             limits: { cpu: 200m, memory: 128Mi }
       containers:
         - name: pi-web
-          image: ghcr.io/agegr/pi-web:0.22.0@sha256:ecbf8a0fce42161d3b2aadbc9818953bb86e9e212e8cb5ce1d99567f433fd5ca
+          image: ghcr.io/agegr/pi-web:0.22.1@sha256:d49515a27948ff45f1cf18d5c8a4ae7bbe487f1e9d7ed0ce62fb945e835c6cc8
           ports:
             - { containerPort: 30141, name: http, protocol: TCP }
           env:
