@@ -267,7 +267,9 @@ comment on ailab#2191.
    judged like any other PR until a reviewed change moves `fleet_pin_head`. Each changed digest in it must still carry its provenance and match its image's
    revision label, and each changed reference must be a digest. Every other gate (both bots at the head, every
    required context) still applies to it.
-4. **Release** at T29's merge: set `"state": "released"` and keep the other fields as the record. Record the
+4. **Release** at T29's merge: set `"state": "released"` and keep the other fields as the record. When the release is
+   taken before T29 merges (2026-12-11, for #3538), also record `"release"`: `at`, `by`, `reason`, `for_pr` and
+   `for_head`. The gate then still refuses `for_pr` at any other head; every other PR is OFF. Record the
    evidence on ailab#2191 and close it.
 
 **The sweep (detective control).** `scripts/fleet-pin-sweep.sh [--since <sha>]` judges every platform PR merged

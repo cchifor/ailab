@@ -1,8 +1,15 @@
 {
   "record": "ailab#2191",
-  "state": "active",
+  "state": "released",
   "frozen_main": "595c281e39667947824e1832849c319910d64c3a",
   "fleet_pin_pr": 3538,
   "fleet_pin_head": "41dbf0cb8174389e277a0c8ead64e6628d05c164",
-  "allow": []
+  "allow": [],
+  "release": {
+    "at": "2026-12-11T18:15Z",
+    "by": "the owner, in the operator session (\"Release hold now\")",
+    "reason": "T29 (platform #3538) changes deploy/helm/values/providers/ailab.yaml:3816, one line holding 20 strive/app-runner digests from different builds, which cannot carry the single provenance marker the hold requires; its only new image, app-runner d24ce4cd, has revision 07cefa23, an ancestor of platform main 2c17761e (verified by hand against the registry); every other pin passed the gate",
+    "for_pr": 3538,
+    "for_head": "41dbf0cb8174389e277a0c8ead64e6628d05c164"
+  }
 }
