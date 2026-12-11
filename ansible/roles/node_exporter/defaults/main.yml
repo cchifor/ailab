@@ -12,3 +12,8 @@ node_exporter_extra_args: "" # extra flags; the Debian package's default collect
 # .prom files); the --collector.textfile.directory flag is enabled per-group via node_exporter_extra_args
 # (e.g. group_vars/github_runners.yml for the CI-runner health beacon).
 node_exporter_textfile_dir: /var/lib/prometheus/node-exporter
+# Its mode, and optionally its group. A play whose own service writes .prom files here as a non-root user
+# sets both (reviewers.yml: 0775 and the reviewbot user's group), so this role and the writer's role agree
+# instead of flipping the mode on every converge. node_exporter_textfile_dir_group is unset by default: the
+# group is then left as it is.
+node_exporter_textfile_dir_mode: "0755"

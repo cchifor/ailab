@@ -95,7 +95,8 @@
       loop:
         - { port: "22", comment: "SSH from LAN" }
         - { port: "9100", comment: "node_exporter scrape from LAN" }
-        - { port: "8477", comment: "reviewbot webhook from LAN" }
+        # Same comment as pr_reviewer's own rule for this port: with two texts, ufw rewrote the rule on every converge.
+        - { port: "8477", comment: "reviewbot webhook receiver from LAN" }
 
     - name: Default deny incoming
       community.general.ufw:
@@ -113,6 +114,12 @@
 
   roles:
     - role: node_exporter
+      # The reviewbot (pr_reviewer_user) writes its heartbeat .prom here, so the dir is group-writable for it.
+      # These must match pr_reviewer's "Make the textfile collector dir writable" task: when they differed, every
+      # converge set 0755 and then 0775, and a metrics write in between failed (2026-12-11 14:35:55Z, reviewer-1).
+      vars:
+        node_exporter_textfile_dir_mode: "0775"
+        node_exporter_textfile_dir_group: "{{ pr_reviewer_user }}"
     # The home gateway as the resolver: the reviewbot's router.chifor.me calls reach the edge proxy's
     # VIP, not Cloudflare (ADR 0040). Own tag: --tags edge_dns.
     - role: edge_lan_resolver
