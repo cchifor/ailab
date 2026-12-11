@@ -35,6 +35,11 @@
 #  13. rotation of one role's password leaves the others untouched.
 #  14. an absent Secret skips exactly that role (its drift stays), and the others are still
 #      reconciled; a short password refuses the whole run before anything changes.
+#  15. an unexpected grant whose ADMIN or GRANT option was already used to delegate onward
+#      (memberships of and in the roles, workflow_owner's own group, database privileges) is revoked
+#      with what it delegated (CASCADE); the own-database CONNECT keeps no grant option.
+#  16. one role's failure does not stop the others: they are reconciled, and the run exits non-zero
+#      naming the failed role.
 # Requires docker (the manifests CI job has it). Exit non-zero on the first broken expectation.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -198,7 +203,8 @@ member_of() { q "SELECT string_agg(r.rolname||':'||m.admin_option||':'||m.inheri
 # members IN the role
 members_in() { q "SELECT count(*) FROM pg_auth_members WHERE roleid='$1'::regrole"; }
 # explicit database privileges of the role, everywhere: datname:privilege
-dbacl() { q "SELECT coalesce(string_agg(d.datname||':'||a.privilege_type, ' ' ORDER BY d.datname, a.privilege_type), '') FROM pg_database d, aclexplode(d.datacl) a WHERE a.grantee='$1'::regrole"; }
+# ...with `*` after a privilege held WITH GRANT OPTION
+dbacl() { q "SELECT coalesce(string_agg(d.datname||':'||a.privilege_type||CASE WHEN a.is_grantable THEN '*' ELSE '' END, ' ' ORDER BY d.datname, a.privilege_type), '') FROM pg_database d, aclexplode(d.datacl) a WHERE a.grantee='$1'::regrole"; }
 # explicit schema privileges on public in <db> for <role>
 schacl() { $PSQL -d "$1" -c "SELECT coalesce(string_agg(a.privilege_type, ',' ORDER BY a.privilege_type), '') FROM pg_namespace n, aclexplode(n.nspacl) a WHERE n.nspname='public' AND a.grantee='$2'::regrole"; }
 slogin() { PGPASSWORD="$2" "$BIN/psql" -h 127.0.0.1 -U "$1" -d "$3" -qtAc "SELECT current_user" 2>/dev/null; }
@@ -353,6 +359,49 @@ expect $N "role hatchet created"
 [ "$(slogin hatchet "$HT1" hatchet)" = hatchet ] || fail "hatchet does not log in after re-creation"
 echo "14: an absent Secret skips only its role; a short one refuses the run untouched"
 
+# 15. grants whose ADMIN / GRANT option was already used to delegate onward
+q "CREATE ROLE delegate_target NOLOGIN"
+q "GRANT pg_read_all_data TO hatchet WITH ADMIN TRUE"
+q "SET ROLE hatchet; GRANT pg_read_all_data TO delegate_target"
+q "GRANT airlock_owner TO app WITH ADMIN TRUE"
+q "SET ROLE app; GRANT airlock_owner TO delegate_target"
+q "REVOKE workflow_admin FROM workflow_owner"
+q "GRANT workflow_admin TO workflow_owner WITH ADMIN TRUE, INHERIT TRUE, SET TRUE"
+q "SET ROLE workflow_owner; GRANT workflow_admin TO delegate_target"
+q "GRANT CONNECT ON DATABASE workflow TO keycloak WITH GRANT OPTION"
+q "SET ROLE keycloak; GRANT CONNECT ON DATABASE workflow TO delegate_target"
+q "GRANT CONNECT ON DATABASE hatchet TO hatchet WITH GRANT OPTION"
+q "SET ROLE hatchet; GRANT CONNECT ON DATABASE hatchet TO delegate_target"
+[ "$(dbacl hatchet)" = "hatchet:CONNECT*" ] || fail "test setup: hatchet's own CONNECT is not grantable: $(dbacl hatchet)"
+srun KEYCLOAK_PASSWORD="$KC2" || { cat /tmp/run.$N >&2; fail "delegated-grant drift run"; }
+expect $N "revoked unexpected membership pg_read_all_data from hatchet"
+expect $N "revoked unexpected member app of airlock_owner"
+for r in hatchet airlock_owner keycloak; do [ -z "$(member_of $r)" ] || fail "$r memberships after repair: $(member_of $r)"; done
+[ "$(member_of workflow_owner)" = "workflow_admin:false:true:true" ] || fail "workflow_owner memberships after repair: $(member_of workflow_owner)"
+for r in $SERVICE_ROLES; do [ "$(members_in $r)" = 0 ] || fail "$r still has members"; done
+[ "$(dbacl keycloak)" = "keycloak:CONNECT" ] || fail "keycloak database privileges after repair: $(dbacl keycloak)"
+[ "$(dbacl hatchet)" = "hatchet:CONNECT" ] || fail "hatchet's own CONNECT kept its grant option: $(dbacl hatchet)"
+# What the unexpected options delegated went with them.
+[ -z "$(member_of delegate_target)" ] || fail "delegated memberships survived: $(member_of delegate_target)"
+[ -z "$(dbacl delegate_target)" ] || fail "delegated database privileges survived: $(dbacl delegate_target)"
+[ "$(slogin hatchet "$HT1" hatchet)" = hatchet ] || fail "hatchet cannot log in after the repair"
+q "DROP ROLE delegate_target"
+echo "15: grants used to delegate onward -> revoked with what they delegated; own CONNECT without grant option"
+
+# 16. one role's failure does not stop the others
+q "ALTER ROLE keycloak CREATEDB"
+q "ALTER ROLE workflow_owner CREATEDB"
+q "ALTER DATABASE airlock ALLOW_CONNECTIONS false"
+if srun KEYCLOAK_PASSWORD="$KC2"; then fail "a run with a failing role must exit non-zero"; fi
+expect $N "role airlock_owner: reconciliation failed"
+expect $N "done with 1 failure: airlock_owner"
+[ "$(rattrs keycloak)" = "$LOGIN_NOBYPASS" ] || fail "keycloak (before the failing role) not reconciled: $(rattrs keycloak)"
+[ "$(rattrs workflow_owner)" = "$LOGIN_BYPASS" ] || fail "workflow_owner (after the failing role) not reconciled: $(rattrs workflow_owner)"
+q "ALTER DATABASE airlock ALLOW_CONNECTIONS true"
+srun KEYCLOAK_PASSWORD="$KC2" || { cat /tmp/run.$N >&2; fail "the run after the failure cleared"; }
+grep -q "failure" /tmp/run.$N && { cat /tmp/run.$N >&2; fail "a clean run reported a failure"; }
+echo "16: one role's failure -> the others reconciled, exit non-zero naming it"
+
 # 8. no password anywhere it can be read
 for pw in "$PW1" "$PW2" "$KC1" "$KC2" "$HT1" "$AO1" "$WO1"; do
   if grep -l -F -- "$pw" /tmp/run.* /tmp/pg.log >/dev/null 2>&1; then
@@ -377,4 +426,4 @@ chmod 755 "$WORK"; chmod 644 "$WORK/bootstrap.py" "$WORK/driver.sh"
 
 # The image's own user (uid 26, postgres): initdb refuses root. /w is read-only.
 docker run --rm -u 26:999 -v "$HOSTWORK:/w:ro" --entrypoint bash "$IMAGE" /w/driver.sh
-echo "test-strive-pg-harness-bootstrap: OK (absent/short Secret, create, VALID UNTIL renewal, no-op re-run, drift repair, rotation, adopt, no password in logs; service roles: groups first, own-database CONNECT only, schema grants, drift, rotation, per-role skip)"
+echo "test-strive-pg-harness-bootstrap: OK (absent/short Secret, create, VALID UNTIL renewal, no-op re-run, drift repair, rotation, adopt, no password in logs; service roles: groups first, own-database CONNECT only, schema grants, drift, delegated grants, rotation, per-role skip, per-role failure)"
