@@ -11,7 +11,8 @@ The state is scripts/owner-ops/w8-fleet-pin-hold.json as it is on ailab `main`, 
      where `fleet_pin_pr`, the designated W8 fleet pin, is exempt from (a) and (b) only: its provenance is still
      required, and 2 and 3 still apply to it. When `fleet_pin_head` (a 40-hex commit) is set too, the exemption
      holds at that head of the PR only: any other head of it is judged like any other PR, so a later push to the
-     designated PR is not exempt by its number alone;
+     designated PR is not exempt by its number alone. A `released` hold may record its `release` (at, by, reason,
+     for_pr, for_head): every PR is then OFF except `for_pr` at any head but `for_head`, which is refused;
   2. changes or adds a fleet pin line whose digest is not the image built from that commit: on registry.chifor.me
      (read anonymously), the linux/amd64 image's OCI config label `org.opencontainers.image.revision` must equal
      the provenance sha. Every answer is checked against the digest that names it (index, manifest, config);
@@ -247,6 +248,14 @@ def parse_hold(text):
     state = hold.get("state")
     if state not in STATES:
         raise ValueError(f"state {state!r} is not one of {', '.join(STATES)}")
+    rel = hold.get("release")
+    if rel is not None:
+        if state != "released":
+            raise ValueError("release is recorded only on a released hold")
+        if not (isinstance(rel, dict) and type(rel.get("for_pr")) is int and rel["for_pr"] > 0
+                and isinstance(rel.get("for_head"), str) and SHA40.fullmatch(rel["for_head"])
+                and all(isinstance(rel.get(k), str) and rel[k].strip() for k in ("at", "by", "reason"))):
+            raise ValueError("release needs at, by and reason, a for_pr PR number and a 40-hex for_head")
     if state != "active":
         return hold
     if not (isinstance(hold.get("frozen_main"), str) and SHA40.fullmatch(hold["frozen_main"])):
@@ -340,6 +349,11 @@ def evaluate(d, pr, head, base_ref=None, head_ref=None, files=None, designate=Tr
         return [f"REFUSE {HOLD_FILE} on ailab main is malformed: {e}"]
     rec = hold.get("record") if isinstance(hold.get("record"), str) else HOLD_FILE
     if hold["state"] != "active":
+        rel = hold.get("release")
+        if rel and designate and rel["for_pr"] == pr and rel["for_head"] != head:
+            # A release granted for one PR at one head does not cover a later push to that PR.
+            return [f"REFUSE {rec} was released for #{pr} at {rel['for_head']} only, not at {head} "
+                    f"(release, {HOLD_FILE} on ailab main): a new head needs a reviewed change to the record"]
         return [f"OFF {rec} is {hold['state']}: no hold on fleet pins ({HOLD_FILE} on ailab main)"]
     frozen = hold["frozen_main"]
     # exempt from the frozen point and the allow list, nothing else

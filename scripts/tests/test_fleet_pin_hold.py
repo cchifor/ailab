@@ -200,7 +200,10 @@ class HoldTest(unittest.TestCase):
         self.assertNotIn(b"\r", raw)
         h = json.loads(raw)
         self.assertLessEqual({"record", "state", "frozen_main", "fleet_pin_pr", "allow"}, set(h))
-        self.assertLessEqual(set(h), {"record", "state", "frozen_main", "fleet_pin_pr", "fleet_pin_head", "allow"})
+        self.assertLessEqual(set(h), {"record", "state", "frozen_main", "fleet_pin_pr", "fleet_pin_head", "allow",
+                                      "release"})
+        if h["state"] == "released" and "release" in h:
+            self.assertEqual(set(h["release"]), {"at", "by", "reason", "for_pr", "for_head"})
         self.assertEqual(h["record"], "ailab#2191")
         self.assertEqual(hold_mod.parse_hold(raw.decode("utf-8")), h)
         if h["state"] == "armed":
@@ -295,6 +298,17 @@ class HoldTest(unittest.TestCase):
         self.assertTrue(moved.startswith("REFUSE "), moved)
         self.assertIn(f"#{PR} is the W8 fleet-pin PR only at {other}, not at {HEAD} (fleet_pin_head)", moved)
         self.assertNotIn("is the designated W8 fleet-pin PR", moved)
+
+    def test_a_release_for_one_head_does_not_cover_another_head_of_that_pr(self):
+        rel = {"at": "2026-12-11T18:15Z", "by": "owner", "reason": "test", "for_pr": PR, "for_head": HEAD}
+        released = dict(hold(state="released"), release=rel)
+        change = bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(I_AFTER, AFTER))
+        self.assertTrue(self.verdict(Forge(released, changes=[change])).startswith("OFF "))
+        other = self.verdict(Forge(dict(released, release=dict(rel, for_pr=PR + 1)), changes=[change]))
+        self.assertTrue(other.startswith("OFF "), other)
+        moved = self.verdict(Forge(dict(released, release=dict(rel, for_head="c" * 40)), changes=[change]))
+        self.assertTrue(moved.startswith("REFUSE "), moved)
+        self.assertIn(f"released for #{PR} at {'c' * 40} only, not at {HEAD}", moved)
 
     def test_another_pr_than_the_fleet_pin_pr_is_still_held(self):
         forge = Forge(hold(fleet_pin_pr=PR + 1),
@@ -408,6 +422,10 @@ class HoldTest(unittest.TestCase):
             json.dumps(dict(hold(fleet_pin_pr=PR), fleet_pin_head=HEAD[:12])),
             json.dumps(dict(hold(fleet_pin_pr=PR), fleet_pin_head=7)),
             json.dumps(dict(hold(), fleet_pin_head=HEAD)),  # a head without a PR
+            json.dumps(dict(hold(), release={"at": "x", "by": "y", "reason": "z", "for_pr": PR, "for_head": HEAD})),
+            json.dumps(dict(hold(state="released"), release={"at": "x", "by": "y", "reason": "z", "for_pr": PR})),
+            json.dumps(dict(hold(state="released"), release={"at": "x", "by": "", "reason": "z", "for_pr": PR,
+                                                             "for_head": HEAD})),
             json.dumps(dict(hold(), allow={"sha": AFTER})),
             json.dumps(dict(hold(), allow=[{"sha": AFTER, "reason": "x"}])),
             json.dumps(dict(hold(), allow=[{"sha": AFTER[:8], "reason": "x", "approved": "y"}])),
