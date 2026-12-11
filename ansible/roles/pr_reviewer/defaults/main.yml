@@ -260,9 +260,11 @@ pr_reviewer_exclude_globs:
   - tests/fixtures/cluster/v6/collect-runtime.json
   - tests/fixtures/cluster/v6/collect-terminal.json
   - tests/fixtures/cluster/v6/collect-placement.json
-  # relay (same change): the vendored Public Suffix List snapshot (352 KB, one generated data file with its source URL,
-  # date and sha256 in its header); review its generator/checker scripts/public-suffix-list.ts instead.
-  - packages/contracts/public-suffix-list.ts
+  # relay (same change): the vendored Public Suffix List snapshot as a DATA file only (~350 KB, the PSL text). Its sha256,
+  # version, date and source are pinned in the REVIEWED shim packages/contracts/public-suffix-list.ts (not excluded), which
+  # refuses a mismatching file, and relay CI checks the pin and that the file holds only PSL lines
+  # (scripts/public-suffix-list.ts --check). A refresh shows up in review as a one-line pin change.
+  - packages/contracts/public-suffix-list.dat
 pr_reviewer_doc_globs: []
 pr_reviewer_max_comments: 15
 pr_reviewer_max_attempts: 5
