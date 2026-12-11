@@ -25,6 +25,9 @@ the cutover window):
     workflow_app NOLOGIN NOBYPASSRLS, workflow_admin NOLOGIN BYPASSRLS): only a superuser can create
     a BYPASSRLS role, so on a fresh cluster an owner could not migrate from base otherwise. An existing
     group is left alone; its attributes belong to its migration and to the init Job's checks.
+    Airlock 0002 and workflow 0001 tolerate these pre-created groups with pg_roles IF NOT EXISTS
+    guards; both chains were run from base as their owner against roles this bootstrap created.
+    Migrations must keep group creation guarded and avoid ALTER ROLE when the attributes match.
 
 Runs in the CNPG operand image (python 3.9 + psycopg2 2.9) as the CNPG superuser, against the
 PRIMARY (it refuses a replica). Every step is idempotent, so a re-run is a no-op and the
