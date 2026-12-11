@@ -11,10 +11,16 @@ spec:
         env:
         - name: RELAY_CLUSTER_RELEASE_FILE
           value: /run/relay-cluster/release.json
+        - name: RELAY_CLUSTER_NETWORK_PROFILES_FILE
+          value: /run/relay-cluster/network-profiles.json
         volumeMounts:
         - name: cluster-release
           mountPath: /run/relay-cluster/release.json
           subPath: release.json
+          readOnly: true
+        - name: cluster-release
+          mountPath: /run/relay-cluster/network-profiles.json
+          subPath: network-profiles.json
           readOnly: true
       volumes:
       - name: cluster-release

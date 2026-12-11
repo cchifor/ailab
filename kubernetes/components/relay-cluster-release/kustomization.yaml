@@ -1,38 +1,45 @@
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
-# M1-prod Pi-only hub input, validated with Relay v0.20.1's schema and loader.
+# M1-prod Pi-only hub input, validated with Relay v0.21.0's schema and loader.
 # scripts/cluster-e2e-config.ts has no Pi generator path at this version.
-# Filled from the published v0.20.1 assets (bytes verified against the receipt's hashes) and
+# Filled from the published v0.21.0 assets (bytes verified against the receipt's hashes) and
 # validated with ClusterRelease.parse and fileClusterRelease.current at the tag. A dry pairing at the tag
-# (placed like ailab-k8s-1, and unplaced) defines and renders at renderer 5 with the 24 h seeded lifetime.
-# Receipt: deployment-images-183162.json; source 7af737fa0e0db312623d13857a17d349b8955ee8.
-# worker-runtime-pi-terminal-manifest-183162.json: sha256 eeca8a710a168d814590a4ce07c1c41b356daf264c44539b84671299b6786ea8.
-# Runtime: registry.chifor.me/relay/worker-runtime-pi@sha256:f215d995ae6882b8f707d28b910c94defc9456247b704dc4511d1c7a8fca127d;
-# runtime digest d4b74cafebf038b833b4dd68e54216cb9953283e954b3d16d0e96f1dd7f19577; terminal harness pi.
-# Canary: registry.chifor.me/relay/infrastructure-agent@sha256:4def856f38d89d360547d00c45892c2893f673012305bb2f599fdca31eb79350 (the agent image, which carries the probe program, relay #840).
-# rendererVersion 5, as at v0.20.0 (relay #871): every new pairing, placed or not, takes renderer 5 and the
-# 24 h seeded lifetime (#863); v0.20.1 changes no renderer, definition or release code.
-# minClusterTool 0.20.0, as at v0.20.0: v0.20.1 changes no cluster-tool source (connector/src identical,
-# checked), so relay-connector 0.20.0 still pairs and verifies; the hub never compares tool versions.
-# Pi manifest vs v0.20.0: 8 of 297 artifacts differ: relay-worker-supervisor (the in-Pod
-# inference proxy reaches the Router through the egress proxy, #890: before, every Pi request on Kubernetes
-# answered 503 worker_inference_unavailable); relay-terminal-adapter (#884: launch gets the workdir, which
-# Codex trusts; Pi's behaviour is unchanged) with the rest of the holder crate (relay-holder,
-# relay-container-guard, relay-worker-bridge: rebuilt, as at v0.19.0) and container-guard.json (the adapter's
-# hash); relay-connector (version 0.20.1 only); worker-supervisor.json (its hashes). The Pi harness, node, hub
-# CA and holder profiles are unchanged: the seeded template keeps its executable pin, model policy and
-# instructions; its adapter pin moves to the new relay-terminal-adapter.
-# fd 10.5.2 and ripgrep 15.2.0 (#889) are in the terminal base's /usr/local/bin, not in the manifest: the base
-# moved from v0.20.0's 58f87c045390 to 1c441bbfb5fb, and the release build
-# refuses a Pi image without them on the harness PATH.
+# (placed like ailab-k8s-1, and unplaced) with a tool reporting renderer 6 defines and renders at renderer 6
+# with the 24 h seeded lifetime; with per-slot access set (Full internet, listed with a wildcard) it renders
+# too; a tool reporting only 1-5 (relay-connector 0.20.x) pairs at renderer 5, without per-slot access.
+# Receipt: deployment-images-185086.json; source 0595ce1c333a149ba7192927f8a3e7b00835bc01.
+# worker-runtime-pi-terminal-manifest-185086.json: sha256 fde93826994d779ccb0b760b5c7daef091be42300b708349db6d20c2474c1053.
+# Runtime: registry.chifor.me/relay/worker-runtime-pi@sha256:e1ba79e6f57ff076b29ff1583a5b0b9caf5531787819f1dd37d6a31aeaeecea5;
+# runtime digest a603439a7b43e9c386c4add201b8006e8d5992189e8f231926aab7ed5c3530dc; terminal harness pi.
+# Canary: registry.chifor.me/relay/infrastructure-agent@sha256:5f505be6ee6128bcd82a7bcfb8764dabe85dc584fa4f976395962fba9ee032e3 (the agent image, which carries the probe program, relay #840).
+# rendererVersion 6 (relay #897): internet access per agent slot (Relay only, listed domains with *.suffix
+# wildcards, Full internet), probes per slot mode with the proxy's refusal reason, pod contract v6.
+# minClusterTool 0.21.0, the tag's relay-connector, the first that verifies renderer 6 (connector/src
+# changed). Advisory: the hub pairs at 6 only when the tool REPORTS 6; minClusterTool fills the card's
+# "needs the tool" line, the 409 cluster_tool_outdated text and the bundle envelope.
+# Pi manifest vs v0.20.1: 8 of 297 artifacts differ and relay-web is added
+# (/opt/relay/bin/relay-web: web search through the hub and https fetch through the egress proxy, #895, #899):
+# relay-worker-supervisor (its bundle includes the manifest schema, #895, and the grant's slot, #898);
+# relay-terminal-adapter (#895: NODE_USE_ENV_PROXY=1 and NODE_OPTIONS in the harness environment) with
+# relay-container-guard, relay-holder, relay-worker-bridge (the same holder crate, rebuilt, as at v0.19.0
+# and v0.20.1); container-guard.json (the adapter's hash); relay-connector (renderer 6,
+# #897, version 0.21.0); worker-supervisor.json (its hashes). The Pi harness, node, hub CA and
+# holder profiles are unchanged: the seeded template keeps its executable pin and model policy; its adapter
+# pin moves to the new relay-terminal-adapter. Its instructions change to an owner-approved text the tag resolves.
+# curl (#895) is in the terminal base, not in the manifest: the base moved from v0.20.1's 1c441bbfb5fb
+# to fffb09c64cc4, and the release build refuses a runtime without curl and relay-web on the harness PATH.
+# The Public Suffix List the hub checks slot wildcards with (2026-12-08_20-45-04_UTC) is in the control-plane
+# image only; neither this file nor any bundle carries it.
 # This file feeds NEW pairings only: an installation keeps the renderer, lifetime, images and runtime digest
-# of the definition it was approved with (relay server/workers/clusters/pairing.ts:300-302, readiness.ts:569).
-# ailab-k8s-1 (581e19fb, renderer 4) and ailab-k8s-2 (df04a441, renderer 5) keep their runtimes, without #890
-# and #889; those fixes reach production through a new pairing (ailab-k8s-3, after the roll).
-# Rollback: this component goes back to its v0.20.0 file (ailab 16dc2298) together with the v0.20.0
-# control plane (see apps/relay/relay.yaml). That file loads with v0.20.0's ClusterRelease.parse and
-# fileClusterRelease.current, and v0.20.0 renders a pairing made with this file to the same digests
-# (both checked), so an environment paired on v0.20.1 stays served after a hub rollback.
+# of the definition it was approved with (relay server/workers/clusters/pairing.ts, readiness.ts).
+# ailab-k8s-1 (581e19fb, renderer 4), ailab-k8s-2 (df04a441, renderer 5) and ailab-k8s-3 (renderer 5) keep
+# their runtimes and environment-wide egress; per-slot access, relay-web and curl reach production through a
+# new pairing with relay-connector 0.21.0 (ailab-k8s-4, after the roll).
+# Rollback: this component goes back to its v0.20.1 file (ailab 122d788f) together with the
+# v0.20.1 control plane (see apps/relay/relay.yaml). That file loads with v0.20.1's ClusterRelease.parse and
+# fileClusterRelease.current. v0.20.1 REFUSES this file (its runtime manifest has no relay-web role) and
+# renderer 6 (checked): an environment paired on v0.21.0 must be revoked before such a rollback. The tag
+# renders renderer-4 and renderer-5 pairings made before the roll to the same digests (checked).
 #
 # template.harness seeds Pi; optional harnesses.pi is unnecessary for that seed.
 # template.instructionsDigest is Relay's BUILT-IN researcher instructions
@@ -43,10 +50,16 @@ kind: Component
 # Name, four worker slots (+ s00), relay-gvisor worker placement and agent-pool
 # control placement are operator install/render inputs, not release-file fields.
 # Hashed ConfigMap + read-only subPath: changing the file deliberately rolls the hub.
+# network-profiles.json is the hub's RELAY_CLUSTER_NETWORK_PROFILES_FILE (relay v0.21.0, #897): only the
+# operator-owned private probe a Full-internet agent slot's health probe must see refused by the egress
+# proxy's address check (relay-private-probe.chifor.me, A 10.255.255.254, unrouted; verified in-cluster by the
+# operator). No default and no profiles: every pairing keeps the `release` profile, as without the file.
+# Without it, setting a slot to Full internet answers 409 private_probe_unconfigured.
 configMapGenerator:
 - name: relay-cluster-release
   namespace: relay
   files:
   - release.json
+  - network-profiles.json
 patches:
 - path: deployment.yaml

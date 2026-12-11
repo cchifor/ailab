@@ -113,8 +113,9 @@ CASES = {  # case -> (env names, volume names, added (kind, name prefix), relay-
                   {"worker-candidate-document", "worker-candidate-key-source", "worker-candidate-key"},
                   {("ConfigMap", "relay-worker-candidate-")}, {"worker-candidate-document", "worker-candidate-key"},
                   ["candidate-session-key"]),
-    # M1-prod: the cluster release file (Kubernetes environments, Pi), its hashed ConfigMap mounted read-only.
-    "cluster": ({"RELAY_CLUSTER_RELEASE_FILE"}, {"cluster-release"}, {("ConfigMap", "relay-cluster-release-")}, None, []),
+    # M1-prod: the cluster release file (Kubernetes environments, Pi) and, from relay v0.21.0, the hub's network profiles
+    # file (the renderer-6 private probe pair), both from the same hashed ConfigMap mounted read-only.
+    "cluster": ({"RELAY_CLUSTER_RELEASE_FILE", "RELAY_CLUSTER_NETWORK_PROFILES_FILE"}, {"cluster-release"}, {("ConfigMap", "relay-cluster-release-")}, None, []),
 }
 key = ("Deployment", "relay", "relay")
 plain = load("relay-plain.yaml")
