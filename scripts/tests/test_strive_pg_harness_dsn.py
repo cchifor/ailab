@@ -13,6 +13,7 @@ name. Nothing here talks to a cluster.
 """
 import pathlib
 import unittest
+from urllib.parse import urlsplit
 
 import yaml
 
@@ -39,7 +40,7 @@ DSNS = {
     "strive-pg-harness-dsn": ("strive/pg-harness", DSN),
     "strive-pg-hatchet-dsn": (
         "strive/pg-hatchet",
-        "postgresql://hatchet:{{ .password | urlquery }}@" + HOST + "/hatchet",
+        "postgresql://hatchet:{{ .password | urlquery }}@" + HOST + "/hatchet?sslmode=require",
     ),
     "strive-pg-airlock-owner-dsn": (
         "strive/pg-airlock-owner",
@@ -177,7 +178,12 @@ class ServiceRoleExternalSecrets(unittest.TestCase):
             role, database = roles[document]
             with self.subTest(name=name):
                 self.assertIn("://%s:" % role, url)
-                self.assertTrue(url.endswith("@%s/%s" % (HOST, database)), url)
+                rendered = external_secret(name)["spec"]["target"]["template"]["data"]["database-url"]
+                parsed = urlsplit(rendered.replace("{{ .password | urlquery }}", "test-password"))
+                self.assertEqual(parsed.netloc, "%s:test-password@%s" % (role, HOST))
+                self.assertEqual(parsed.path, "/" + database)
+                self.assertEqual(parsed.query, "sslmode=require" if role == "hatchet" else "")
+                self.assertEqual(parsed.fragment, "")
 
 
 class BootstrapJobPasswords(unittest.TestCase):
