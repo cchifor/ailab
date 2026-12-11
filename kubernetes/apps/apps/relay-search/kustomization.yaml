@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# relay-search: a SearXNG instance dedicated to Relay agents (ADR 0045). Its ONLY client is the Relay hub, which
+# searches on an agent's behalf with per-agent and global budgets; agents never reach it directly.
+# No `namespace:` here on purpose: hub-egress.yaml lives in namespace `relay` (the hub's half of the link), and a
+# kustomization-level namespace would move it.
+resources:
+  - namespace.yaml
+  - searxng.yaml
+  - hub-egress.yaml

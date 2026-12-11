@@ -1,0 +1,10 @@
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: relay-search
+  labels:
+    # RESTRICTED: the one workload here (SearXNG) runs as its own non-root uid with every capability dropped,
+    # RuntimeDefault seccomp and no privilege escalation, which is all `restricted` asks.
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted

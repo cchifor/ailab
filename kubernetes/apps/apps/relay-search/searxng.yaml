@@ -1,0 +1,230 @@
+# SearXNG for Relay agents (ADR 0045): a second instance, separate from dsh's (apps/dsh/searxng.yaml, ADR 0023),
+# whose ONE client is the Relay hub.
+#
+# THE SHAPE. An agent never talks to this Service. Its `relay-web search` tool calls a hub route with its own
+# grant-scoped bus key; the hub checks the slot's search switch and the per-agent, per-slot, per-environment and
+# global budgets, records the query in Activity, and only then asks this instance:
+#
+#     agent (slot) --bus key--> hub (relay ns) --> searxng.relay-search.svc:8080 --> brave, duckduckgo, bing
+#
+# So the budget is enforced by a trusted party with real attribution (an agent could bypass any client-side cap),
+# and this pod needs no auth or limiter of its own: its NetworkPolicy admits the hub pod and nothing else.
+#
+# WHY A SECOND INSTANCE (owner decision 2026-12-11). It isolates SearXNG's per-instance state: engine suspensions,
+# the uwsgi capacity and /stats/errors. An agent burst cannot take dsh's or the strive platform's engines dark, or
+# queue their requests. It does NOT isolate the upstream IP reputation: both instances search from the same
+# residential IP. That is why (a) the hub's GLOBAL budget is the real protection and (b) this instance leaves
+# google, the engine dsh and strive lean on most, out of its fan-out (see `keep_only` below).
+#
+# MEASURED 2026-12-11 with this exact image and settings, from this IP: healthz 200 seconds after start; the enabled
+# set was exactly bing, duckduckgo, brave; two JSON queries returned 44 and 46 results in 0.88 s and 0.81 s, every
+# engine answering.
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: searxng-settings
+  namespace: relay-search
+data:
+  # Seeded into a writable volume by the init container, as in dsh's instance: the upstream entrypoint owns
+  # /etc/searxng (it copies, sed -i's and chowns there), so a read-only ConfigMap mount there breaks it.
+  settings.yml: |
+    use_default_settings:
+      engines:
+        # ONLY these engines are loaded; every other upstream engine is dropped, not merely disabled. Measured
+        # choices (2026-12-11, this image):
+        #  - google is left to dsh and strive: same residential IP, so agent bursts would spend its quota;
+        #  - wikipedia and wikidata refuse to load without general.contact_url, which they send to Wikimedia in
+        #    every request: this instance identifies nothing about the estate to anyone, so they stay out;
+        #  - mojeek is `inactive` upstream (a proof-of-work CAPTCHA); startpage is behind Anubis (see dsh's file).
+        keep_only:
+          - brave
+          - duckduckgo
+          - bing
+
+    general:
+      debug: false
+      instance_name: "relay-searxng"
+      # ON: with metrics off, count_error() returns early and /stats/errors answers {} forever (see dsh's file).
+      enable_metrics: true
+      open_metrics: ""
+
+    server:
+      # Replaced with generated randomness by the init container; SearXNG refuses to boot on the placeholder.
+      secret_key: "__SECRET_KEY__"
+      # No limiter: the only client is the hub, admitted by pod identity, which enforces the budgets with real
+      # attribution. SearXNG's limiter keys on the client IP (all one hub pod here) and wants a Valkey.
+      limiter: false
+      public_instance: false
+      # No page-fetch surface: a caller hands this instance a query, never a URL to GET.
+      image_proxy: false
+
+    search:
+      # `json` is the API the hub uses: /search?q=...&format=json.
+      formats:
+        - html
+        - json
+      safe_search: 0
+      autocomplete: ""
+      suspended_times:
+        SearxEngineCaptcha: 300
+        cf_SearxEngineCaptcha: 3600
+        cf_SearxEngineAccessDenied: 3600
+
+    engines:
+      # Explicit, so the set does not depend on upstream's per-engine `disabled` defaults across image bumps.
+      - name: brave
+        disabled: false
+      - name: duckduckgo
+        disabled: false
+      - name: bing
+        disabled: false
+
+    outgoing:
+      # One hanging engine holds the whole JSON response for request_timeout seconds; max_request_timeout bounds
+      # the undocumented &timeout_limit= parameter.
+      request_timeout: 5.0
+      max_request_timeout: 6.0
+      pool_connections: 50
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: searxng
+  namespace: relay-search
+  labels: { app: searxng }
+spec:
+  replicas: 1
+  selector:
+    matchLabels: { app: searxng }
+  template:
+    metadata:
+      labels: { app: searxng }
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 977          # searxng's own uid in the upstream image
+        runAsGroup: 977
+        fsGroup: 977
+        seccompProfile: { type: RuntimeDefault }
+      initContainers:
+        # Seeds settings.yml and injects a fresh secret_key (it signs SearXNG's own internal tokens only).
+        - name: seed-settings
+          image: docker.io/searxng/searxng@sha256:649ac027b32c7175cd21f7dfb52d2aac208a4366d8fdb5df9861320b8c377581
+          command: ["/bin/sh", "-c"]
+          args:
+            - |
+              set -eu
+              cp /seed/settings.yml /etc/searxng/settings.yml
+              K=$(head -c 32 /dev/urandom | base64 | tr -dc 'a-zA-Z0-9' | head -c 40)
+              sed -i "s/__SECRET_KEY__/${K}/" /etc/searxng/settings.yml
+              if grep -q '__SECRET_KEY__' /etc/searxng/settings.yml; then
+                echo "FATAL: secret_key placeholder not substituted"; exit 1
+              fi
+              echo "settings seeded, secret_key generated"
+          volumeMounts:
+            - { name: seed, mountPath: /seed, readOnly: true }
+            - { name: config, mountPath: /etc/searxng }
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits:   { cpu: 200m, memory: 128Mi }
+      containers:
+        - name: searxng
+          image: docker.io/searxng/searxng@sha256:649ac027b32c7175cd21f7dfb52d2aac208a4366d8fdb5df9861320b8c377581
+          env:
+            # No public origin: this instance has no UI route. base_url only reaches /opensearch.xml, the
+            # /preferences form and RSS links, none of which the hub uses (dsh's file has the measurement).
+            - { name: SEARXNG_BASE_URL, value: "http://searxng.relay-search.svc.cluster.local:8080/" }
+            # 4 concurrent requests, as dsh's. The hub's global budget keeps agent traffic far below this; if it is
+            # ever raised, raise these with it.
+            - { name: SEARXNG_UWSGI_WORKERS, value: "2" }
+            - { name: SEARXNG_UWSGI_THREADS, value: "2" }
+          ports: [{ name: http, containerPort: 8080, protocol: TCP }]
+          volumeMounts:
+            - { name: config, mountPath: /etc/searxng }
+            - { name: run, mountPath: /run }
+          securityContext:
+            allowPrivilegeEscalation: false
+            # NOT read-only: the entrypoint writes into /etc/searxng (the emptyDir).
+            readOnlyRootFilesystem: false
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 50m, memory: 192Mi }
+            limits:   { cpu: "1", memory: 512Mi }
+          readinessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 5
+            failureThreshold: 6
+          livenessProbe:
+            httpGet: { path: /healthz, port: http }
+            periodSeconds: 30
+            failureThreshold: 5
+      volumes:
+        - { name: seed, configMap: { name: searxng-settings } }
+        - { name: config, emptyDir: { sizeLimit: 16Mi } }
+        - { name: run, emptyDir: { sizeLimit: 64Mi } }
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: searxng
+  namespace: relay-search
+  labels: { app: searxng }
+spec:
+  type: ClusterIP
+  selector: { app: searxng }
+  ports: [{ name: http, port: 8080, targetPort: http, protocol: TCP }]
+---
+# Nothing in this namespace talks to anything unless a policy below says so.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: relay-search-default-deny
+  namespace: relay-search
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Ingress: the Relay hub pod and NOTHING else (no agent slot, no egress proxy, no other namespace). Egress: DNS,
+# then 443 to public addresses only, so a hostile engine response or redirect cannot pivot into the cluster or the
+# LAN. Shape pinned by scripts/tests/test_relay_search_searxng.py.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: searxng-allow
+  namespace: relay-search
+spec:
+  podSelector:
+    matchLabels: { app: searxng }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        # ONE element, both selectors (an AND): pods labelled app=relay that live in namespace relay. Only the hub
+        # carries that label there (relay-postgres and the jobs carry other values). kubernetes.io/metadata.name is
+        # set by the API server and cannot be relabelled. As two list items the selectors would be OR'ed, and the
+        # bare namespaceSelector would admit every pod in namespace relay.
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: relay } }
+          podSelector: { matchLabels: { app: relay } }
+      ports: [{ port: 8080, protocol: TCP }]
+  egress:
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+      ports:
+        - { port: 443, protocol: TCP }

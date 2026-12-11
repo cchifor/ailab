@@ -1,0 +1,27 @@
+# The Relay hub's half of the link to its search instance (ADR 0045). The hub's own policy `relay`
+# (apps/relay/network-policy.yaml) allows egress to DNS, relay-postgres, the Router and public 443 only, so the
+# ClusterIP of searxng.relay-search:8080 is blocked without this. NetworkPolicies are additive: this grants
+# exactly one more destination (the SearXNG pod in relay-search, port 8080) and changes nothing else about the
+# hub. It lives here, with the service it opens, like edge-direct-egress (apps/edge/proxy) and
+# relay-independent-budget (optional/relay-budget-authority) do. relay.yaml is untouched.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: relay-hub-search-egress
+  namespace: relay
+  labels:
+    app.kubernetes.io/part-of: relay-search
+spec:
+  podSelector:
+    matchLabels:
+      app: relay
+  policyTypes:
+    - Egress
+  egress:
+    - to:
+        # ONE element, both selectors: the SearXNG pod AND namespace relay-search (an AND). As two list items
+        # they would be OR'ed: the bare namespaceSelector would open every pod in relay-search.
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: relay-search } }
+          podSelector: { matchLabels: { app: searxng } }
+      ports:
+        - { port: 8080, protocol: TCP }
