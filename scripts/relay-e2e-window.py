@@ -77,6 +77,9 @@ INSTALLATIONS = {  # relay-e2e-call.py pins the same three; a window uses one (-
     "ailab-k8s-3": "bb258def-09c2-43fd-a206-55f01b21577c",  # paired 2026-12-11 on v0.20.1: the first with the fixed runtime
 }
 AGENT_NAME = "pw-validate-1"  # relay-e2e-call.py pins the same
+# The default --cluster: the newest pairing, whose frozen runtime matches the current release. A cluster paired
+# on an older release keeps that release's runtime (ailab-k8s-1/-2 predate relay #890 and answer model turns 503).
+DEFAULT_CLUSTER = "ailab-k8s-3"
 LEASE = "relay-e2e-window"
 REAPER_CRONJOB = "relay-e2e-reaper"
 IMAGE = "python:3.13-bookworm@sha256:073ffebb96ae4d0ed73ccad59f08c47bd84af8a79f5258130f8458ac50ad9ff4"
@@ -444,7 +447,7 @@ def preflight(expect_release: str, cluster: str) -> dict:
 
 
 # ---------------------------------------------------------------- open / close
-def open_window(expect_release: str, minutes: int, add_delay_s: int = 120, cluster: str = "ailab-k8s-2") -> int:
+def open_window(expect_release: str, minutes: int, add_delay_s: int = 120, cluster: str = DEFAULT_CLUSTER) -> int:
     if not 10 <= minutes <= MAX_MINUTES or not 0 <= add_delay_s <= 600:
         log(f"--minutes must be 10..{MAX_MINUTES} and --add-delay-s 0..600")
         return 2
@@ -645,7 +648,7 @@ def main(argv: list[str]) -> int:
     po.add_argument("--expect-release", required=True, help="e.g. relay-0.20.1 (the Deployment's chifor.me/release)")
     po.add_argument("--minutes", type=int, default=MAX_MINUTES)
     po.add_argument("--add-delay-s", type=int, default=120, help="between the tester's role and Add agent")
-    po.add_argument("--cluster", choices=sorted(INSTALLATIONS), default="ailab-k8s-2")
+    po.add_argument("--cluster", choices=sorted(INSTALLATIONS), default=DEFAULT_CLUSTER)
     sub.add_parser("close")
     sub.add_parser("status")
     sub.add_parser("revoke")

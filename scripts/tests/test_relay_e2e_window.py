@@ -156,6 +156,8 @@ class CallScript(unittest.TestCase):
         self.assertEqual(self.c.INSTALLATIONS, w.INSTALLATIONS)
         self.assertEqual(self.c.EXPECTED_NAME, w.ADMIN_NAME)
         self.assertEqual(self.c.AGENT_NAME, w.AGENT_NAME)
+        # The default --cluster must be pinned (argparse would refuse it otherwise, but only at run time).
+        self.assertIn(w.DEFAULT_CLUSTER, w.INSTALLATIONS)
 
     def test_add_agent_refuses_a_job_for_another_installation(self):
         class C:
