@@ -14,7 +14,7 @@ Two automation accounts, neither holding any Relay membership at rest (docs/runb
     python scripts/relay-e2e-window.py provision-tester              Keycloak user (no password yet; see shim)
     EDITOR="python scripts/relay-e2e-window.py shim" sops edit <devworker-seeds.sops.yaml>
                                      new tester password: written to dev-worker-4.json FIRST, then set in Keycloak
-    python scripts/relay-e2e-window.py open --expect-release relay-0.20.1 [--cluster ailab-k8s-2|ailab-k8s-1]
+    python scripts/relay-e2e-window.py open --expect-release relay-0.20.1 [--cluster ailab-k8s-3|ailab-k8s-2|ailab-k8s-1]
                                                                     [--minutes 45] [--add-delay-s 120]
     python scripts/relay-e2e-window.py close
     python scripts/relay-e2e-window.py status
@@ -71,9 +71,10 @@ TESTER_NAME = "relay-e2e-tester (Playwright)"
 BAO_PATH = "relay/e2e-admin-oidc"  # mount af; not under any dev-worker policy
 SEED_SCOPE = "dev-worker-4.json"
 SEED_FIELDS = ("relay_tester_user", "relay_tester_password")
-INSTALLATIONS = {  # relay-e2e-call.py pins the same two; a window uses one (--cluster)
+INSTALLATIONS = {  # relay-e2e-call.py pins the same three; a window uses one (--cluster)
     "ailab-k8s-2": "df04a441-05c6-48ce-99bf-24a253efb9bf",
     "ailab-k8s-1": "581e19fb-34f7-4d7a-83a7-bf6d15651311",
+    "ailab-k8s-3": "bb258def-09c2-43fd-a206-55f01b21577c",  # paired 2026-12-11 on v0.20.1: the first with the fixed runtime
 }
 AGENT_NAME = "pw-validate-1"  # relay-e2e-call.py pins the same
 LEASE = "relay-e2e-window"

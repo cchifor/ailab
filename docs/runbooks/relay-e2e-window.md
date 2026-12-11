@@ -37,7 +37,7 @@ The workstation runs it on dev-worker-4's request over the bus, after the releas
 
 ```sh
 # tell dev-worker-4 first: "window opening; sign in, Add happens ~2 min later"
-python scripts/relay-e2e-window.py open --expect-release relay-0.20.1 [--cluster ailab-k8s-2|ailab-k8s-1] \
+python scripts/relay-e2e-window.py open --expect-release relay-0.20.1 [--cluster ailab-k8s-3|ailab-k8s-2|ailab-k8s-1] \
     [--minutes 45] [--add-delay-s 120]
 #   -> JSON: window id, deadline, the tester's role (operator), the job (workerId, state running)
 python scripts/relay-e2e-window.py close        # on dev-worker-4's "done", or at the latest at the deadline
@@ -68,8 +68,10 @@ extensions. Its holder name, `window-<hex>-<hard end>`, carries the window's har
 
 On any failure after the Lease, it runs `close` itself.
 
-The two clusters, the channel and the agent name are pinned in `relay-e2e-call.py`. Changing them is
-a reviewed change.
+The clusters, the channel and the agent name are pinned in `relay-e2e-call.py` (and the clusters again
+in `relay-e2e-window.py`). Changing them is a reviewed change. ailab-k8s-3 (`bb258def`) was added on
+2026-12-11: paired on v0.20.1, it is the first environment whose frozen runtime has the inference fix
+(relay #890), so it is the one a v0.20.1 window must use.
 
 **A full cluster is not the window's to fix.** On 2026-12-10, ailab-k8s-2's four slots held the owner's
 `researcher-1..4`. Stopping one of them to make room is the owner's decision. Otherwise use a cluster
