@@ -91,9 +91,12 @@ def bump(base, old_line, new_line, path=WORKER):
     return (path, "changed", base, base.replace(old_line, new_line), "")
 
 
-def hold(state="active", frozen=FROZEN, fleet_pin_pr=None, allow=()):
-    return {"record": "ailab#2191", "state": state, "frozen_main": frozen if state == "active" else None,
-            "fleet_pin_pr": fleet_pin_pr, "allow": list(allow)}
+def hold(state="active", frozen=FROZEN, fleet_pin_pr=None, allow=(), fleet_pin_head=None):
+    h = {"record": "ailab#2191", "state": state, "frozen_main": frozen if state == "active" else None,
+         "fleet_pin_pr": fleet_pin_pr, "allow": list(allow)}
+    if fleet_pin_head is not None:
+        h["fleet_pin_head"] = fleet_pin_head
+    return h
 
 
 class Forge:
@@ -196,7 +199,8 @@ class HoldTest(unittest.TestCase):
         raw = path.read_bytes()
         self.assertNotIn(b"\r", raw)
         h = json.loads(raw)
-        self.assertEqual(set(h), {"record", "state", "frozen_main", "fleet_pin_pr", "allow"})
+        self.assertLessEqual({"record", "state", "frozen_main", "fleet_pin_pr", "allow"}, set(h))
+        self.assertLessEqual(set(h), {"record", "state", "frozen_main", "fleet_pin_pr", "fleet_pin_head", "allow"})
         self.assertEqual(h["record"], "ailab#2191")
         self.assertEqual(hold_mod.parse_hold(raw.decode("utf-8")), h)
         if h["state"] == "armed":
@@ -279,6 +283,18 @@ class HoldTest(unittest.TestCase):
             self.assertIn(f"#{PR} is the designated W8 fleet-pin PR", v)
             self.assertIn(text, v)
             self.assertEqual(self.ancestry_reads(forge), [])
+
+    def test_a_designation_pinned_to_a_head_applies_at_that_head_only(self):
+        change = bump(WORKER_BASE, worker_pin(D1, OLD), worker_pin(I_AFTER, AFTER))
+        at_head = self.verdict(Forge(hold(fleet_pin_pr=PR, fleet_pin_head=HEAD), changes=[change]))
+        self.assertTrue(at_head.startswith("OK "), at_head)
+        self.assertIn(f"#{PR} is the designated W8 fleet-pin PR", at_head)
+        # The PR is at HEAD, but the record names another head: a push after the designation is not exempt.
+        other = "c" * 40
+        moved = self.verdict(Forge(hold(fleet_pin_pr=PR, fleet_pin_head=other), changes=[change]))
+        self.assertTrue(moved.startswith("REFUSE "), moved)
+        self.assertIn(f"#{PR} is the W8 fleet-pin PR only at {other}, not at {HEAD} (fleet_pin_head)", moved)
+        self.assertNotIn("is the designated W8 fleet-pin PR", moved)
 
     def test_another_pr_than_the_fleet_pin_pr_is_still_held(self):
         forge = Forge(hold(fleet_pin_pr=PR + 1),
@@ -389,6 +405,9 @@ class HoldTest(unittest.TestCase):
             json.dumps(dict(hold(), frozen_main=FROZEN[:12])),
             json.dumps(dict(hold(), fleet_pin_pr="7")),
             json.dumps(dict(hold(), fleet_pin_pr=True)),
+            json.dumps(dict(hold(fleet_pin_pr=PR), fleet_pin_head=HEAD[:12])),
+            json.dumps(dict(hold(fleet_pin_pr=PR), fleet_pin_head=7)),
+            json.dumps(dict(hold(), fleet_pin_head=HEAD)),  # a head without a PR
             json.dumps(dict(hold(), allow={"sha": AFTER})),
             json.dumps(dict(hold(), allow=[{"sha": AFTER, "reason": "x"}])),
             json.dumps(dict(hold(), allow=[{"sha": AFTER[:8], "reason": "x", "approved": "y"}])),
