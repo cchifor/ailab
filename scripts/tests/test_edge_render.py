@@ -29,6 +29,9 @@ INTENDED = {
     "edge-canary": "new",
     # new (2026-11-27, owner decision 2026-11-26): the first private host, specpulse's own login; never in the tunnel.
     "specpulse": "new",
+    # new (2026-12-11, ADR 0045): pi-web, Access-gated in the tunnel like dsh; its cloudflared route is in today's
+    # manifest (apps/edge/cloudflared.yaml), not in the October fixture.
+    "pi": "new",
 }
 # cloudflared hostnames the registry deliberately does not carry.
 DROPPED = {
@@ -428,7 +431,7 @@ class Parity(unittest.TestCase):
 
     def test_access_gated_set(self):
         """The hosts Cloudflare Access gates today (access.tf) are exactly the access_gated ones."""
-        gated = {"dw1", "dw2", "dw3", "dw4", "k8s", "hubble", "dsh", "proxmox", "qnap", "prometheus",
+        gated = {"dw1", "dw2", "dw3", "dw4", "k8s", "hubble", "dsh", "pi", "proxmox", "qnap", "prometheus",
                  "alertmanager", "openbao"}
         ours = {n for n, h in self.reg["hosts"].items() if h["access_gated"]}
         self.assertEqual(ours, gated)

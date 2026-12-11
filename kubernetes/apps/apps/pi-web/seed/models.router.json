@@ -1,0 +1,130 @@
+{
+  "providers": {
+    "llm-router-codex": {
+      "name": "LLM Router (Codex)",
+      "baseUrl": "https://router.chifor.me/v1",
+      "api": "openai-responses",
+      "apiKey": "!cat '/run/secrets/pi-web/router-key'",
+      "headers": {
+        "X-Router-Route": "pool-codex"
+      },
+      "compat": {
+        "supportsStrictMode": true
+      },
+      "models": [
+        {
+          "id": "gpt-6-astra",
+          "name": "GPT-6 Astra",
+          "reasoning": true,
+          "contextWindow": 272000,
+          "maxTokens": 128000,
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": "low",
+            "xhigh": "xhigh",
+            "max": "max"
+          }
+        },
+        {
+          "id": "gpt-6-sol",
+          "name": "GPT-6 Sol",
+          "reasoning": true,
+          "contextWindow": 272000,
+          "maxTokens": 128000,
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": "low",
+            "xhigh": "xhigh",
+            "max": "max"
+          }
+        },
+        {
+          "id": "gpt-6-luna",
+          "name": "GPT-6 Luna",
+          "reasoning": true,
+          "input": [
+            "text",
+            "image"
+          ],
+          "contextWindow": 272000,
+          "maxTokens": 128000,
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": "low",
+            "xhigh": "xhigh",
+            "max": "max"
+          }
+        },
+        {
+          "id": "gpt-5.6-luna",
+          "name": "GPT-5.6 Luna",
+          "reasoning": true,
+          "contextWindow": 272000,
+          "maxTokens": 128000,
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": "low",
+            "xhigh": "xhigh",
+            "max": "max"
+          }
+        }
+      ]
+    },
+    "llm-router-claude": {
+      "name": "LLM Router (Claude)",
+      "baseUrl": "https://router.chifor.me/v1",
+      "api": "openai-completions",
+      "apiKey": "!cat '/run/secrets/pi-web/router-key'",
+      "models": [
+        {
+          "id": "opus",
+          "name": "Claude Opus",
+          "contextWindow": 200000,
+          "maxTokens": 64000
+        },
+        {
+          "id": "sonnet",
+          "name": "Claude Sonnet",
+          "contextWindow": 200000,
+          "maxTokens": 64000
+        },
+        {
+          "id": "haiku",
+          "name": "Claude Haiku",
+          "contextWindow": 200000,
+          "maxTokens": 64000
+        },
+        {
+          "id": "fable",
+          "name": "Claude Fable",
+          "contextWindow": 200000,
+          "maxTokens": 64000
+        }
+      ]
+    },
+    "llm-router-local": {
+      "name": "LLM Router (Local)",
+      "baseUrl": "https://router.chifor.me/v1",
+      "api": "openai-completions",
+      "apiKey": "!cat '/run/secrets/pi-web/router-key'",
+      "compat": {
+        "supportsDeveloperRole": false,
+        "supportsReasoningEffort": false,
+        "supportsStore": false,
+        "maxTokensField": "max_tokens"
+      },
+      "models": [
+        {
+          "id": "qwen3.8-27b",
+          "name": "Qwen 3.8 27B",
+          "reasoning": false,
+          "input": [
+            "text"
+          ],
+          "contextWindow": 262144,
+          "maxTokens": 49152
+        }
+      ]
+    }
+  }
+}

@@ -118,6 +118,7 @@ access_control:
         - 'dsh.chifor.me'
         - 'hubble.chifor.me'
         - 'k8s.chifor.me'
+        - 'pi.chifor.me'
         - 'prometheus.chifor.me'
       subject: ['group:admins']
       policy: 'one_factor'
@@ -126,6 +127,7 @@ access_control:
         - 'dsh.chifor.me'
         - 'hubble.chifor.me'
         - 'k8s.chifor.me'
+        - 'pi.chifor.me'
         - 'prometheus.chifor.me'
       policy: 'deny'
 session:

@@ -1,0 +1,28 @@
+apiVersion: v1
+kind: Secret
+metadata:
+    name: pi-web-router-key
+    namespace: pi-web
+type: Opaque
+stringData:
+    router-key: ENC[AES256_GCM,data:PeYDd7F0+IuotT66eIKxkSGzHWsdNPJq4vtgthh1HJdzjG6M3GEe0Q+8mw3oHMg=,iv:FKLcMhrr9HXPoL1R9k6IF3xQZOk7uv00NnGoOyqNd6M=,tag:vD5NEnsc0gfquG3RD7DoOw==,type:str]
+sops:
+    kms: []
+    gcp_kms: []
+    azure_kv: []
+    hc_vault: []
+    age:
+        - recipient: age1g0exjqgq9l52m8g7hqkqelc3kcam4wwlkngzjhn5wv6dzxfjdceqdyfl4t
+          enc: |
+            -----BEGIN AGE ENCRYPTED FILE-----
+            YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBVRWc5Zm9RUHFDbkNYOUxq
+            cy9HYkdQMFBZYWYvYm9uakxqRmFHblJrZFMwCkdjUWpmd05KTVZrdWEwT292L283
+            TVpkNEZyU0pKYWpvNVI5T296VGxvaXcKLS0tIGNaWUJUOXRsT2Y4VFJFZENES2hZ
+            S2sxUGlYYk5kRVVULzNsVDdXaDZyWVEKF9jDaxMdRjGSMgOZRPTe+B3j+R5aMNM7
+            e3E1fjPNVQtFi82bZSZnTYmoIQuQWxgW4Nxv42rXgdC2lbyZzUSULg==
+            -----END AGE ENCRYPTED FILE-----
+    lastmodified: "2026-12-11T12:56:50Z"
+    mac: ENC[AES256_GCM,data:XqIJQhNXOOjn+0UkqWFAKQ3tXD1Nsjlw5M5XyCusscXrpMhW6WH2OckYK3cA+J7lvAmtKT0/i/BhwhJKxHjRmy6g9BwVJJyhY+Rz9SB532fobCToQ9vkKw7j6W6qhB8opKp1IcYj9dZ3B3yw6kPbLtHefbG3/dOkOLmk179M2DE=,iv:DRB01exd6uQVPGqzggvsJBFrUYG/qzJMf+a6Dsl5yLE=,tag:tpr3pL5TwWkp5SW/rK18HA==,type:str]
+    pgp: []
+    encrypted_regex: ^(data|stringData)$
+    version: 3.9.4

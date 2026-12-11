@@ -1,0 +1,20 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# pi-web: the Pi coding agent's browser UI at https://pi.chifor.me, models from llm-router plus the owner's
+# own non-Anthropic subscriptions; Claude only through llm-router (ADR 0045, docs/runbooks/pi-web.md).
+namespace: pi-web
+resources:
+  - namespace.yaml
+  - pvc.yaml
+  - router-key.sops.yaml # SOPS: the all-routes llm-router key (key_3dfcf9522542), read by Pi via models.json's `!cat`
+  - deployment.yaml
+  - service.yaml
+  - networkpolicy.yaml # default-deny; only the edge in; DNS, the edge proxy (router) and the internet minus Anthropic out
+
+configMapGenerator:
+  # Hash-suffixed, so a change to the seed rolls the pod and the init container re-merges it.
+  - name: pi-web-seed
+    files:
+      - seed/models.router.json
+      - seed/settings.defaults.json
+      - seed/seed-config.mjs

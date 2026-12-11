@@ -229,6 +229,16 @@ hosts:
     # No Host override: dsh's /api trust fence refuses any Host but dsh.chifor.me.
     backend: { url: "http://dsh.dsh.svc.cluster.local:80" }
     smoke: { status: 302, location_contains: "sso.chifor.me" }
+  pi:
+    exposure: public
+    edge: tunnel
+    auth: authelia # pi-web's only login is one shared password; Access/Authelia is the per-person gate (ADR 0045)
+    authelia_group: admins
+    access_gated: true
+    lan_dns: false
+    # No Host override: pi-web refuses API requests whose Host is not in PI_WEB_ALLOWED_HOSTS (pi.chifor.me).
+    backend: { url: "http://pi-web.pi-web.svc.cluster.local:80" }
+    smoke: { status: 302, location_contains: "sso.chifor.me" }
   k8s:
     exposure: public
     edge: tunnel
