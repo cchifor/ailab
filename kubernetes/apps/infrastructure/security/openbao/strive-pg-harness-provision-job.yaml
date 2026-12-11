@@ -82,6 +82,9 @@ data:
     #   1. edit the heredoc;
     #   2. set APP_DESIRED to the new normalised form (the unit test pins this pair);
     #   3. set APP_BASELINE to the OUTGOING APP_DESIRED.
+    # After merge, the operator must delete the finished provision Job and reconcile the openbao
+    # Kustomization: a ConfigMap-only edit does not re-run it before its 24-hour TTL reaps it.
+    # See docs/runbooks/infra-pg.md, "After changing the provision script or policy".
     normalise() {
       sed -e 's/^[[:space:]]*#.*$//' | tr -d '[:space:]'
     }
@@ -242,7 +245,8 @@ metadata:
 spec:
   backoffLimit: 6
   # Reaped after a day, which is also how this re-runs: Flux re-applies the reaped Job, so a policy
-  # change in git converges within a day without anyone running `bao` by hand.
+  # change in git converges within a day without anyone running `bao` by hand. For a ConfigMap-only
+  # change, delete the finished Job and reconcile openbao after merge; force alone does not re-run it.
   ttlSecondsAfterFinished: 86400
   template:
     metadata:
