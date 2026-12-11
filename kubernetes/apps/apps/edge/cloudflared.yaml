@@ -34,7 +34,7 @@ data:
       # Rewriting Host would 403 every request.
       - hostname: dsh.chifor.me
         service: http://dsh.dsh.svc.cluster.local:80
-      # pi-web: the Pi coding agent UI (ADR 0045). GATED by Cloudflare Access (access.tf `pi`), same posture as
+      # pi-web: the Pi coding agent UI (ADR 0046). GATED by Cloudflare Access (access.tf `pi`), same posture as
       # dsh: it runs model-generated shell commands and holds the owner's subscription sign-ins, and its own
       # login is one shared password that identifies nobody. NO httpHostHeader: pi-web refuses API requests
       # whose Host is not pi.chifor.me (PI_WEB_ALLOWED_HOSTS).

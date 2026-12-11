@@ -1,7 +1,7 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
 # pi-web: the Pi coding agent's browser UI at https://pi.chifor.me, models from llm-router plus the owner's
-# own non-Anthropic subscriptions; Claude only through llm-router (ADR 0045, docs/runbooks/pi-web.md).
+# own non-Anthropic subscriptions; Claude only through llm-router (ADR 0046, docs/runbooks/pi-web.md).
 namespace: pi-web
 resources:
   - namespace.yaml

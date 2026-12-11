@@ -29,7 +29,7 @@ INTENDED = {
     "edge-canary": "new",
     # new (2026-11-27, owner decision 2026-11-26): the first private host, specpulse's own login; never in the tunnel.
     "specpulse": "new",
-    # new (2026-12-11, ADR 0045): pi-web, Access-gated in the tunnel like dsh; its cloudflared route is in today's
+    # new (2026-12-11, ADR 0046): pi-web, Access-gated in the tunnel like dsh; its cloudflared route is in today's
     # manifest (apps/edge/cloudflared.yaml), not in the October fixture.
     "pi": "new",
 }

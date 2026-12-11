@@ -78,7 +78,7 @@ data:
             href: https://dsh.chifor.me
             description: Agent harness (local models via LiteLLM)
             icon: si-deepseek
-        # Pi coding agent UI (ADR 0045). No siteMonitor: Access gates the public name, and the origin's only
+        # Pi coding agent UI (ADR 0046). No siteMonitor: Access gates the public name, and the origin's only
         # unauthenticated answer is the page shell, so a poll would say nothing about the agent.
         - Pi:
             href: https://pi.chifor.me

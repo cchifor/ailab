@@ -192,7 +192,7 @@ Listed in `kubernetes/apps/apps/kustomization.yaml`. No new Flux Kustomization i
 
 ### Documentation
 
-- **ADR 0045,** "pi-web on ailab; Claude only through llm-router, enforced at the network". It records the owner's two decisions, the three approaches, why the block is a NetworkPolicy and not the edge or the app, and the known gap.
+- **ADR 0045** *(0046 as merged: 0045 was taken by #2285)*, "pi-web on ailab; Claude only through llm-router, enforced at the network". It records the owner's two decisions, the three approaches, why the block is a NetworkPolicy and not the edge or the app, and the known gap.
 - **Runbook `docs/runbooks/pi-web.md`:**
   - Access and the sign-in flow (paste the final URL).
   - Which subscriptions work and why Claude fails.

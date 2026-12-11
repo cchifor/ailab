@@ -1,4 +1,4 @@
-# pi-web: the Pi coding agent's browser UI at https://pi.chifor.me (ADR 0045, docs/runbooks/pi-web.md).
+# pi-web: the Pi coding agent's browser UI at https://pi.chifor.me (ADR 0046, docs/runbooks/pi-web.md).
 # `restricted` holds: the pod runs as uid 1000 with no capabilities, no privilege escalation and the
 # RuntimeDefault seccomp profile, and needs no root init step (fsGroup owns the iSCSI volume).
 apiVersion: v1

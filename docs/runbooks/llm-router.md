@@ -2272,7 +2272,7 @@ dsh (`dsh.chifor.me`) takes every model from the router since 2026-10-19 (ailab 
 
 ## pi-web key (2026-12-11)
 
-pi-web (`pi.chifor.me`, ailab ADR 0045, `docs/runbooks/pi-web.md`) takes its router models with one key. No live
+pi-web (`pi.chifor.me`, ailab ADR 0046, `docs/runbooks/pi-web.md`) takes its router models with one key. No live
 configuration changed.
 
 - `key_3dfcf9522542`, `pi-web all routes (ailab pi.chifor.me, ns pi-web)`, `routes: all`, created with

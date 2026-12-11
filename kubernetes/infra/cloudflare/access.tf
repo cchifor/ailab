@@ -139,7 +139,7 @@ resource "cloudflare_zero_trust_access_application" "dsh" {
   policies         = [{ id = cloudflare_zero_trust_access_policy.allow_me.id, precedence = 1 }]
 }
 
-# pi-web -- the Pi coding agent UI (ADR 0045, docs/runbooks/pi-web.md). The dsh posture, for the dsh reasons:
+# pi-web -- the Pi coding agent UI (ADR 0046, docs/runbooks/pi-web.md). The dsh posture, for the dsh reasons:
 # it runs model-generated shell commands and holds the owner's subscription sign-ins, and its own login is one
 # shared password that identifies nobody, so Access is the per-person gate. 8h, a shell-class blast radius.
 resource "cloudflare_zero_trust_access_application" "pi" {

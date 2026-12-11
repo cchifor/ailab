@@ -178,7 +178,7 @@ class SeedMerge(unittest.TestCase):
 
 class SeedContract(unittest.TestCase):
     """The seed data itself: every provider goes to the router with the mounted key, and none of
-    them is Anthropic's built-in provider (Claude only through llm-router, ADR 0045)."""
+    them is Anthropic's built-in provider (Claude only through llm-router, ADR 0046)."""
 
     def setUp(self):
         self.p = json.loads((SEED_DIR / "models.router.json").read_text(encoding="utf-8"))["providers"]

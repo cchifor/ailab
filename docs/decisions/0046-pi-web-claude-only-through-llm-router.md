@@ -1,4 +1,7 @@
-# ADR 0045: pi-web at pi.chifor.me, with Claude only through llm-router
+# ADR 0046: pi-web at pi.chifor.me, with Claude only through llm-router
+
+**Numbered 0046 after merge:** it merged (#2288) minutes after ADR 0045 (SearXNG for Relay agents, #2285) and
+first carried the same number.
 
 **Status:** ACCEPTED (2026-12-11), owner-directed: *"install https://github.com/agegr/pi-web on ailab. add support for
 using the models through llm router as well as adding new claude, codex, etc subscriptions. expose it under

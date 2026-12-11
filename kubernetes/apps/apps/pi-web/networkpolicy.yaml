@@ -1,7 +1,7 @@
 # pi-web runs model-generated shell commands and holds the owner's subscription sign-ins, so: default-deny
 # both ways, only the edge in, and a short list out.
 #
-# THIS IS WHERE "CLAUDE ONLY THROUGH llm-router" IS ENFORCED (ADR 0045). Pi 1.9 ships a built-in
+# THIS IS WHERE "CLAUDE ONLY THROUGH llm-router" IS ENFORCED (ADR 0046). Pi 1.9 ships a built-in
 # "Anthropic (Claude Pro/Max)" sign-in that no setting or extension can remove (pi provider-composer.ts
 # falls back to the built-in OAuth), and the tunnel routes pi.chifor.me straight to this Service, past the
 # edge proxy. So the pod simply cannot reach Anthropic: the sign-in's token exchange
@@ -70,8 +70,8 @@ spec:
               - 224.0.0.0/4         # multicast
               - 240.0.0.0/4         # reserved
               - 198.18.0.0/15       # benchmarking (RFC 2544)
-              - 160.79.104.0/23     # Anthropic: Claude API, Console, claude.ai (ADR 0045)
-              - 153.61.224.0/22     # Anthropic: Claude API, Console, claude.ai (ADR 0045)
+              - 160.79.104.0/23     # Anthropic: Claude API, Console, claude.ai (ADR 0046)
+              - 153.61.224.0/22     # Anthropic: Claude API, Console, claude.ai (ADR 0046)
       ports:
         - { port: 443, protocol: TCP }
         - { port: 80, protocol: TCP }
