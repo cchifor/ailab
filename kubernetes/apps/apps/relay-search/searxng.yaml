@@ -49,7 +49,7 @@ spec:
         # a ConfigMap rather than mounting it at /etc/searxng: the upstream entrypoint writes there (it copies, sed -i's
         # and chowns), so a read-only mount breaks it.
         - name: seed-settings
-          image: docker.io/searxng/searxng@sha256:649ac027b32c7175cd21f7dfb52d2aac208a4366d8fdb5df9861320b8c377581
+          image: docker.io/searxng/searxng@sha256:67af0a37a3c4e391971a4926940070a1716b28100922ca4275e759d650391c9e
           command: ["/bin/sh", "-c"]
           args:
             - |
@@ -73,7 +73,7 @@ spec:
             limits:   { cpu: 200m, memory: 128Mi }
       containers:
         - name: searxng
-          image: docker.io/searxng/searxng@sha256:649ac027b32c7175cd21f7dfb52d2aac208a4366d8fdb5df9861320b8c377581
+          image: docker.io/searxng/searxng@sha256:67af0a37a3c4e391971a4926940070a1716b28100922ca4275e759d650391c9e
           env:
             # No public origin: this instance has no UI route. base_url only reaches /opensearch.xml, the
             # /preferences form and RSS links, none of which the hub uses (dsh's file has the measurement).
