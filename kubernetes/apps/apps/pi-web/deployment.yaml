@@ -61,9 +61,11 @@ spec:
         # preview-mode secrets in .next/prerender-manifest.json with fresh ones; on the read-only root it only
         # warns, and the previewModeId published in the image would then let a request skip proxy.ts (the
         # Host, Origin and Fetch-Metadata checks) with x-prerender-revalidate. Next's cache lives inside it.
+        # Entry by entry, never /next itself: the emptyDir's root is root-owned, so `cp -a .next/. /next/` fails
+        # setting its times (EPERM). find's `+` form fails if any cp does.
         - name: next-dir
           image: ghcr.io/agegr/pi-web:0.22.0@sha256:ecbf8a0fce42161d3b2aadbc9818953bb86e9e212e8cb5ce1d99567f433fd5ca
-          command: ["cp", "-a", "/app/.next/.", "/next/"]
+          command: ["find", "/app/.next", "-mindepth", "1", "-maxdepth", "1", "-exec", "cp", "-a", "-t", "/next", "{}", "+"]
           volumeMounts:
             - { name: next, mountPath: /next }
           securityContext:
