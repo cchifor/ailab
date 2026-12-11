@@ -261,8 +261,10 @@ comment on ailab#2191.
    `{"sha": "<40-hex platform commit>", "reason": "...", "approved": "<date> <who>"}` to `allow`. The PR's review
    is the approval.
 3. **Designate the W8 fleet pin:** set `"fleet_pin_pr"` to the T29 platform PR number, and `"fleet_pin_head"` to
-   the 40-hex head the owner approved. It may then pin images built after the frozen point, at that head only: a
-   later push to the PR is judged like any other PR until a reviewed change moves `fleet_pin_head`. Each changed digest in it must still carry its provenance and match its image's
+   the 40-hex head the owner approved, or the head that meets the conditions the owner pre-authorized. Record on
+   ailab#2191 which one it is: the owner's words, where they were given, and the evidence for each condition at
+   that head. The PR may then pin images built after the frozen point, at that head only: a later push to it is
+   judged like any other PR until a reviewed change moves `fleet_pin_head`. Each changed digest in it must still carry its provenance and match its image's
    revision label, and each changed reference must be a digest. Every other gate (both bots at the head, every
    required context) still applies to it.
 4. **Release** at T29's merge: set `"state": "released"` and keep the other fields as the record. Record the
