@@ -6,8 +6,8 @@
   python scripts/relay-image-sign.py sign v0.18.0 --execute     mint a token, sign, verify, print the receipt
 
 Which images a release signs is decided per release LINE (v<major>.<minor>), in SIGNED_REPOS_BY_LINE: v0.17 signs three,
-v0.18 adds relay/worker-runtime-pi as the fourth and last, and v0.19 and v0.20 sign the same four. A line that is not
-listed is refused before any network call.
+v0.18 adds relay/worker-runtime-pi as the fourth and last, and v0.19, v0.20 and v0.21 sign the same four. A line that
+is not listed is refused before any network call.
 
 Design v2 (owner-approved 2026-12-01; cross-reviewed by codex and Fable). A signature means: the reviewed release's
 tag-push CI run produced this digest. So the plan FREEZES each input exactly once, and signing uses only the frozen
@@ -65,6 +65,7 @@ SIGNED_REPOS_BY_LINE = {
     (0, 18): _LINE_V017 + ("relay/worker-runtime-pi",),
     (0, 19): _LINE_V017 + ("relay/worker-runtime-pi",),   # v0.18's four, same order (owner, 2026-12-09)
     (0, 20): _LINE_V017 + ("relay/worker-runtime-pi",),   # v0.18's four, same order (owner, 2026-12-10)
+    (0, 21): _LINE_V017 + ("relay/worker-runtime-pi",),   # v0.18's four, same order (operator, owner's delegation, 2026-12-11)
 }
 # Review bots by ACCOUNT ID (a re-created account with the same name is not the reviewer): GET /users/<login>.
 BOTS = {47: "reviewer-claude", 48: "reviewer-codex"}
