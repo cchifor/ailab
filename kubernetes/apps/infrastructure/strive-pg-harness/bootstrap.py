@@ -48,7 +48,10 @@ reap-and-re-apply loop in bootstrap-job.yaml is safe:
   * the harness database is created OWNER harness if absent, and its owner is repaired if it is not;
   * a service role's explicit database privileges are exactly CONNECT on its own database, set BEFORE
     its login probe (which logs in to that database), and nobody is a member of a service role;
-  * nothing is ever dropped.
+  * nothing is ever dropped;
+  * each role is reconciled on its own: a failure is logged with the role's name and SQLSTATE (never
+    the statement), the other roles are still reconciled, and the run then exits non-zero naming
+    every failed role.
 
 THE SECRETS MAY NOT EXIST YET. Each password comes from its own Secret through an `optional: true`
 secretKeyRef (strive-pg-harness, strive-pg-keycloak, strive-pg-hatchet, strive-pg-airlock-owner,
@@ -149,7 +152,8 @@ def ensure_login_role(conn, cur, name, attributes, password, probe_db, before_pr
 def repair_memberships(cur, name, allowed):
     """Keep exactly the memberships in `allowed` ({group: (inherit, set)}, never ADMIN). Any other
     grant is revoked by its own grantor (PG16 records a grant per grantor; a plain superuser REVOKE
-    removes only the bootstrap superuser's)."""
+    removes only the bootstrap superuser's), with CASCADE: an unexpected ADMIN option may already have
+    been used to pass the membership on, and those dependent grants go with it."""
     cur.execute(
         "SELECT r.rolname, m.admin_option, m.inherit_option, m.set_option, g.rolname "
         "FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.roleid JOIN pg_roles g ON g.oid = m.grantor "
@@ -162,7 +166,7 @@ def repair_memberships(cur, name, allowed):
         if want is not None and (admin, inherit, set_) == (False,) + tuple(want):
             good.add(granted)
             continue
-        cur.execute(sql.SQL("REVOKE {} FROM {} GRANTED BY {}").format(
+        cur.execute(sql.SQL("REVOKE {} FROM {} GRANTED BY {} CASCADE").format(
             sql.Identifier(granted), sql.Identifier(name), sql.Identifier(grantor)))
         log("revoked unexpected membership %s from %s" % (granted, name))
     for granted, (inherit, set_) in sorted(allowed.items()):
@@ -175,7 +179,8 @@ def repair_memberships(cur, name, allowed):
 
 
 def repair_members(cur, name):
-    """Nobody is a member of a service role: membership in an owner role carries its ownership."""
+    """Nobody is a member of a service role: membership in an owner role carries its ownership.
+    CASCADE, for the same reason as in repair_memberships."""
     cur.execute(
         "SELECT r.rolname, g.rolname FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member "
         "JOIN pg_roles g ON g.oid = m.grantor WHERE m.roleid = (SELECT oid FROM pg_roles WHERE rolname = %s) "
@@ -183,7 +188,7 @@ def repair_members(cur, name):
         (name,),
     )
     for member, grantor in cur.fetchall():
-        cur.execute(sql.SQL("REVOKE {} FROM {} GRANTED BY {}").format(
+        cur.execute(sql.SQL("REVOKE {} FROM {} GRANTED BY {} CASCADE").format(
             sql.Identifier(name), sql.Identifier(member), sql.Identifier(grantor)))
         log("revoked unexpected member %s of %s" % (member, name))
 
@@ -194,26 +199,33 @@ def database_exists(cur, database):
 
 
 def repair_database_privileges(cur, name, database):
-    """Exactly CONNECT on its own database, and no explicit privilege on any other (PUBLIC's is a
-    separate, platform-side change). Each entry is revoked AS its own grantor: an object privilege's
-    REVOKE ... GRANTED BY may only name the current user, and a superuser's plain REVOKE acts as the
-    database owner, which leaves a grant by anyone else in place."""
+    """Exactly CONNECT on its own database, without grant option, and no explicit privilege on any
+    other (PUBLIC's is a separate, platform-side change). Each entry is revoked AS its own grantor: an
+    object privilege's REVOKE ... GRANTED BY may only name the current user, and a superuser's plain
+    REVOKE acts as the database owner, which leaves a grant by anyone else in place. CASCADE: a grant
+    option may already have been used to pass the privilege on. An own-database CONNECT held with
+    grant option loses only the option, so the role never lacks CONNECT in between."""
     cur.execute(
-        "SELECT d.datname, a.privilege_type, pg_get_userbyid(a.grantor) "
+        "SELECT d.datname, a.privilege_type, a.is_grantable, pg_get_userbyid(a.grantor) "
         "FROM pg_database d, aclexplode(d.datacl) a "
         "WHERE a.grantee = (SELECT oid FROM pg_roles WHERE rolname = %s) ORDER BY 1, 2",
         (name,),
     )
-    for datname, privilege, grantor in cur.fetchall():
-        if datname == database and privilege == "CONNECT":
+    for datname, privilege, grantable, grantor in cur.fetchall():
+        own_connect = datname == database and privilege == "CONNECT"
+        if own_connect and not grantable:
             continue
         cur.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(grantor)))
         try:
-            cur.execute(sql.SQL("REVOKE {} ON DATABASE {} FROM {}").format(
-                sql.SQL(privilege), sql.Identifier(datname), sql.Identifier(name)))
+            cur.execute(sql.SQL("REVOKE {}{} ON DATABASE {} FROM {} CASCADE").format(
+                sql.SQL("GRANT OPTION FOR " if own_connect else ""), sql.SQL(privilege),
+                sql.Identifier(datname), sql.Identifier(name)))
         finally:
             cur.execute("RESET ROLE")
-        log("revoked unexpected %s on database %s from %s" % (privilege, datname, name))
+        if own_connect:
+            log("revoked the grant option on CONNECT on database %s from %s" % (datname, name))
+        else:
+            log("revoked unexpected %s on database %s from %s" % (privilege, datname, name))
     if database_exists(cur, database):
         cur.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
             sql.Identifier(database), sql.Identifier(name)))
@@ -286,6 +298,20 @@ def reconcile_service(conn, cur, spec, password):
         grant_schema(database, spec["schema_grantees"])
 
 
+def failure_text(exc):
+    """A failure, named without the statement: a server error's primary message and SQLSTATE only
+    (psycopg2's full text can quote the failing statement, a PASSWORD clause included)."""
+    code = getattr(exc, "pgcode", None)
+    diag = getattr(exc, "diag", None)
+    primary = getattr(diag, "message_primary", None) if diag is not None else None
+    if code:
+        return "SQLSTATE %s: %s" % (code, primary or type(exc).__name__)
+    if isinstance(exc, psycopg2.OperationalError):  # a connection refused before any statement
+        lines = str(exc).strip().splitlines()
+        return lines[0] if lines else type(exc).__name__
+    return type(exc).__name__
+
+
 def main():
     passwords = {}
     for spec in ({"name": ROLE, "env": "HARNESS_PASSWORD", "secret": "strive-pg-harness"},) + SERVICE_ROLES:
@@ -330,14 +356,34 @@ def main():
     # CREATE/ALTER ROLE that errors would put the verifier in the server log. Only PANIC is above it.
     cur.execute("SET log_min_error_statement = 'panic'")
 
+    # Each role on its own: one role's failure is logged and named, and the others are still
+    # reconciled. The session is autocommit, so a failed statement leaves no transaction behind.
+    failures = []
+    work = []
     if harness_password:
-        reconcile_harness(conn, cur, harness_password, valid_days)
+        work.append((ROLE, lambda: reconcile_harness(conn, cur, harness_password, valid_days)))
     for spec in SERVICE_ROLES:
         if passwords[spec["name"]]:
-            reconcile_service(conn, cur, spec, passwords[spec["name"]])
+            work.append((spec["name"],
+                         lambda spec=spec: reconcile_service(conn, cur, spec, passwords[spec["name"]])))
+    for name, reconcile in work:
+        try:
+            reconcile()
+        except Exception as exc:  # noqa: BLE001 -- named below, the run exits non-zero
+            failures.append(name)
+            log("role %s: reconciliation failed (%s); the other roles are still reconciled"
+                % (name, failure_text(exc)))
+            try:
+                cur.execute("RESET ROLE")
+            except psycopg2.Error:
+                pass
 
     cur.close()
     conn.close()
+    if failures:
+        log("done with %d failure%s: %s" % (len(failures), "" if len(failures) == 1 else "s",
+                                            ", ".join(failures)))
+        return 1
     log("done")
     return 0
 
