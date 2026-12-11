@@ -36,7 +36,8 @@ The owner made three decisions in the design conversation:
 ## Decision
 
 - **Workload** (`kubernetes/apps/apps/pi-web/`): one replica, `Recreate`, PSA `restricted`, read-only root, uid 1000,
-  home on a 20Gi `qnap-iscsi` PVC at `/home/node`. `PI_WEB_ALLOWED_HOSTS=pi.chifor.me`, the idle exit off.
+  home on a 20Gi `qnap-iscsi` PVC at `/home/node`, `/app/.next` a writable copy so pi-web can replace the build's
+  published preview-mode secrets. `PI_WEB_ALLOWED_HOSTS=pi.chifor.me`.
 - **Models:** three providers seeded into Pi, all at `https://router.chifor.me/v1` with the key read from a mounted
   Secret file (`apiKey: "!cat ..."`): `llm-router-codex` (Responses, route `pool-codex`), `llm-router-claude`
   (`opus`, `sonnet`, `haiku`, `fable`, chat completions), `llm-router-local` (`qwen3.8-27b`, the default).

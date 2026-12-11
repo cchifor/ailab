@@ -51,7 +51,7 @@ The owner did not say why. Nothing below depends on a reason the owner has not g
 - Environment it reads:
   - `PI_WEB_ALLOWED_HOSTS`: exact hostnames. Other Hosts get 403 on the API.
   - `PI_WEB_PASSWORD`: optional, one shared password.
-  - `PI_WEB_IDLE_TIMEOUT_MS`: **the server exits when idle, after 600000 ms by default.**
+  - `PI_WEB_IDLE_TIMEOUT_MS`: a **session** sleeps after 600000 ms idle by default and restarts on its next use; `0` keeps every session loaded. *(Corrected in the final review; the first draft said the server exits.)*
   - `PI_WEB_SKIP_VERSION_CHECK`, and `PI_CODING_AGENT_DIR` (default `~/.pi/agent`).
 - State on disk:
   - `~/.pi/agent`: `auth.json` (credentials), `models.json`, `settings.json` (also the `deviceId` that ChatGPT sign-in needs), `sessions/`, and installed extensions.
@@ -117,7 +117,7 @@ Listed in `kubernetes/apps/apps/kustomization.yaml`. No new Flux Kustomization i
   - `readOnlyRootFilesystem: true` if pi-web runs with it (home on the volume, `emptyDir` at `/tmp`). Otherwise false, with the reason in a comment. *(Builder's call.)*
 - Environment:
   - `PI_WEB_ALLOWED_HOSTS=pi.chifor.me`
-  - `PI_WEB_IDLE_TIMEOUT_MS=0`, or the server exits after 10 idle minutes and the pod restarts.
+  - `PI_WEB_IDLE_TIMEOUT_MS` left at its default (see above).
   - `PI_WEB_SKIP_VERSION_CHECK=1`, since the image cannot self-update.
   - No `PI_WEB_PASSWORD`. *(My call, matching dsh.)* Access is the per-person gate and the NetworkPolicy admits only the edge. A second shared password adds a login that identifies nobody. If the owner wants it as defence in depth, it is one SOPS field and one env var.
 - Probes: `tcpSocket` on 30141. pi-web's Host check can 403 a kubelet `httpGet` that carries the pod IP as Host. *(The builder may use an `httpGet` with a Host header if one passes.)*

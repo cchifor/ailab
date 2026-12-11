@@ -61,6 +61,50 @@ class SeedMerge(unittest.TestCase):
         self.assertEqual(s["compaction"]["modelOverrides"]["llm-router-local/qwen3.8-27b"],
                          {"reserveTokens": 77824, "keepRecentTokens": 20000})
 
+    # Pi itself reads these files leniently (model-config.ts: stripJsonComments(stripBom(...)); settings-manager.ts:
+    # an empty settings.json is {}), so a file Pi accepts must not stop the pod at the next restart.
+    def test_bom_and_trailing_comma_and_comment_models(self):
+        self.write("models.json", '\ufeff{\n  // my proxy\n  "providers": {"my-proxy": {"baseUrl": "https://p/v1",'
+                   ' "models": [{"id": "m1"},],},},\n}\n')
+        self.ok()
+        m = self.read_json("models.json")
+        self.assertEqual(m["providers"]["my-proxy"], {"baseUrl": "https://p/v1", "models": [{"id": "m1"}]})
+        self.assertTrue(MANAGED <= set(m["providers"]))
+
+    def test_comment_marker_inside_a_string_is_kept(self):
+        self.write("models.json", '{"providers": {"p": {"baseUrl": "https://h/v1//x", "models": []}}}')
+        self.ok()
+        self.assertEqual(self.read_json("models.json")["providers"]["p"]["baseUrl"], "https://h/v1//x")
+
+    def test_bom_settings(self):
+        self.write("settings.json", '\ufeff{"defaultProvider": "openai-codex", "defaultModel": "gpt-6"}')
+        self.ok()
+        self.assertEqual(self.read_json("settings.json")["defaultModel"], "gpt-6")
+
+    def test_empty_settings_is_empty_object(self):
+        self.write("settings.json", "")
+        self.ok()
+        self.assertEqual(self.read_json("settings.json")["defaultModel"], "qwen3.8-27b")
+
+    def test_parse_error_names_the_file_not_its_content(self):
+        # V8's JSON.parse message quotes the input around the error; a user provider may hold a literal key,
+        # and the init container's stderr goes to the cluster's logs.
+        self.write("models.json", '{"providers": {"p": {"apiKey": sk-SECRET-123}}}')
+        r = run_seed(self.agent)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("models.json", r.stderr)
+        self.assertNotIn("SECRET", r.stderr + r.stdout)
+
+    def test_partial_default_pair_is_left_alone(self):
+        # defaultProvider and defaultModel are one choice: seeding half of it would make a pair nobody chose.
+        for mine in ({"defaultProvider": "openai-codex"}, {"defaultModel": "gpt-6"}):
+            with self.subTest(mine=mine):
+                self.write("settings.json", json.dumps(mine))
+                self.ok()
+                s = self.read_json("settings.json")
+                self.assertEqual({k: s.get(k) for k in ("defaultProvider", "defaultModel")},
+                                 {"defaultProvider": mine.get("defaultProvider"), "defaultModel": mine.get("defaultModel")})
+
     def test_keeps_user_provider(self):
         mine = {"baseUrl": "https://proxy.example/v1", "api": "openai-completions", "apiKey": "x",
                 "models": [{"id": "m1"}]}

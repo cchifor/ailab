@@ -73,12 +73,72 @@ normal path. Credentials land in `~/.pi/agent/auth.json` (mode 600) on the PVC a
 - **Rotate** (before expiry, or on suspicion):
   1. `POST /admin/v1/keys` with `{"name": "...", "routes": "all", "expiresInDays": 365}` under the admin bearer
      (`kubectl --context admin@ai -n llm-router get secret llm-router-auth`, field `admin-token`), then
-     `POST /admin/v1/keys/reveal/<revealId>`. Keep the token in memory only: never echo it, never write it unencrypted.
-  2. Write the Secret and `sops --encrypt --in-place` it, with the age key from the main checkout's
-     `kubernetes/infra/_out/age.agekey`. Decrypt once to check it round-trips.
-  3. PR. After the merge, wait about a minute for the kubelet to update the mounted file, then
-     `kubectl --context admin@ai -n pi-web delete pod -l app=pi-web` so Pi reads it again.
+     `POST /admin/v1/keys/reveal/<revealId>`. Never echo the token or print it in a log.
+  2. **The plaintext never enters the repository.** Write the Secret (`stringData.router-key`) to a mode-0600 file in a
+     private temp directory outside any checkout (sops on Windows cannot read stdin), then
+     `sops --encrypt --filename-override kubernetes/apps/apps/pi-web/router-key.sops.yaml --input-type yaml --output-type yaml <tmpfile> > kubernetes/apps/apps/pi-web/router-key.sops.yaml`
+     from the repo root, with `SOPS_AGE_KEY_FILE` set to the main checkout's `kubernetes/infra/_out/age.agekey`.
+     Check the output carries `ENC[AES256_GCM` and decrypts to the same token, then delete the temp file, on failure
+     too. On Linux, pipe the Secret to `/dev/stdin` instead and skip the file.
+  3. PR. After the merge, wait about a minute for the kubelet to update the mounted file, then restart (below) so Pi
+     reads it again.
   4. `DELETE /admin/v1/keys/<old id>` once the new key shows in the journal. Update the id here and in ADR 0045.
+
+## Restart
+
+Scale through zero, so the old pod is gone before the new one starts:
+
+```bash
+K="kubectl --context admin@ai -n pi-web"
+$K scale deploy/pi-web --replicas=0 && $K wait --for=delete pod -l app=pi-web --timeout=90s && $K scale deploy/pi-web --replicas=1
+```
+
+- Not `kubectl delete pod`: the ReplicaSet starts the replacement during the old pod's 30 s grace period. On the same
+  node (the volume is RWO, which allows that), the new pod's `seed-config` can then read `models.json` while the old
+  server is still writing it, and an edit made in that moment is lost.
+- Not `kubectl rollout restart`: Flux removes its annotation at the next reconcile, which is a second restart.
+- Flux sets `replicas: 1` again at its next reconcile, so a forgotten scale-up heals itself.
+
+## The pod is stuck in Init
+
+`seed-config` stops the pod, `Init:CrashLoopBackOff`, rather than overwrite a `models.json` or `settings.json` it
+cannot parse. It reads them as leniently as Pi does: a BOM, `//` comments and trailing commas are fine, and an empty
+file counts as `{}`. Its rewrite drops comments. Its log names the file and the line and column, never the contents:
+
+```bash
+kubectl --context admin@ai -n pi-web logs deploy/pi-web -c seed-config
+```
+
+While it is stuck, the `apps` Flux Kustomization (`wait: true`) reports not Ready, so later changes to that layer wait
+too. There is no shell in the stuck pod. Repair the file from a pod on the same node (an RWO volume can be mounted
+twice on one node), which meets the namespace's `restricted` policy:
+
+```bash
+K="kubectl --context admin@ai -n pi-web"
+NODE=$($K get pod -l app=pi-web -o jsonpath='{.items[0].spec.nodeName}')
+IMG=$($K get deploy pi-web -o jsonpath='{.spec.template.spec.containers[0].image}')
+$K apply -f - <<POD
+apiVersion: v1
+kind: Pod
+metadata: { name: pi-web-repair }
+spec:
+  nodeName: $NODE
+  automountServiceAccountToken: false
+  securityContext: { runAsUser: 1000, runAsGroup: 1000, runAsNonRoot: true, fsGroup: 1000, seccompProfile: { type: RuntimeDefault } }
+  containers:
+    - name: repair
+      image: $IMG
+      command: ["sleep", "3600"]
+      securityContext: { allowPrivilegeEscalation: false, capabilities: { drop: [ALL] } }
+      volumeMounts: [{ name: home, mountPath: /home/node }]
+  volumes: [{ name: home, persistentVolumeClaim: { claimName: pi-web-home } }]
+POD
+$K wait --for=condition=Ready pod/pi-web-repair --timeout=120s
+$K exec -it pi-web-repair -- bash    # fix ~/.pi/agent/<file>; check it with: node -e 'JSON.parse(require("fs").readFileSync(process.argv[1],"utf8"))' <file>
+$K delete pod pi-web-repair
+```
+
+The stuck pod retries on its own back-off. The restart above starts it at once.
 
 ## Upgrades
 
@@ -91,7 +151,10 @@ provider (`pi -p` in the pod, below).
 
 `/home/node` is the PVC `pi-web-home` (20Gi, `qnap-iscsi`, RWO): sessions, `~/.pi/agent` (models, settings,
 `auth.json`), the agent's working directories (`~/pi-cwd/<date>/`). `/tmp` (2Gi) and the Next.js cache (512Mi) are
-`emptyDir`. The root filesystem is read-only.
+`emptyDir`. The root filesystem is read-only. `/app/.next` is an `emptyDir` copy of the image's build, made by the
+`next-dir` init container at every start (43M plus Next's cache, 1Gi limit). It has to be writable because pi-web
+replaces the build's published preview-mode secrets when it starts; on a read-only copy it only warns, and the
+published value would let a request skip its Host and Origin checks.
 
 Velero's schedules cover every namespace not excluded (`kubernetes/apps/backup/velero/helmrelease.yaml`): a nightly
 file-system backup of the PVC kept 7 days, a weekly one kept 30. So **`auth.json`, with the sign-ins' refresh tokens,
@@ -104,6 +167,7 @@ backups already taken; revoke it at the provider if that matters.
 K="kubectl --context admin@ai -n pi-web"
 $K get pods                                            # pi-web-* 1/1 Running
 $K logs deploy/pi-web -c seed-config                   # "providers ... merged ...", no error
+$K logs deploy/pi-web -c pi-web | grep -i "could not rotate"   # nothing: the preview-mode secrets were replaced
 $K exec deploy/pi-web -- sh -c 'ls -l ~/.pi/agent'     # models.json, settings.json: -rw-------
 # One prompt per provider, from inside the pod (the same Pi as the UI):
 for m in llm-router-local/qwen3.8-27b llm-router-claude/sonnet llm-router-codex/gpt-6-astra; do
