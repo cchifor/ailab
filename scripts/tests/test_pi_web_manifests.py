@@ -9,6 +9,7 @@ docs/superpowers/specs/2026-12-11-pi-web-design.md; ADR 0045.
 Run: python -m unittest scripts.tests.test_pi_web_manifests -v
 """
 import ipaddress
+import re
 import unittest
 from pathlib import Path
 
@@ -16,8 +17,8 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 APP = ROOT / "kubernetes" / "apps" / "apps" / "pi-web"
-IMAGE = ("ghcr.io/agegr/pi-web:0.22.0"
-         "@sha256:ecbf8a0fce42161d3b2aadbc9818953bb86e9e212e8cb5ce1d99567f433fd5ca")
+# Repository, a release tag and a digest; not one exact version, so a Renovate bump passes unchanged.
+IMAGE_RE = re.compile(r"^ghcr\.io/agegr/pi-web:\d+\.\d+\.\d+@sha256:[0-9a-f]{64}$")
 ANTHROPIC = ["160.79.104.0/23", "153.61.224.0/22"]
 
 
@@ -41,7 +42,9 @@ class Workload(unittest.TestCase):
 
     def test_image_pinned(self):
         for c in self.all:
-            self.assertEqual(c["image"], IMAGE, c["name"])
+            self.assertRegex(c["image"], IMAGE_RE, c["name"])
+        # the seed runs with the same node and the same Pi as the server it configures
+        self.assertEqual(len({c["image"] for c in self.all}), 1)
 
     def test_env(self):
         env = {e["name"]: e.get("value") for e in self.main["env"]}
@@ -102,6 +105,26 @@ class Network(unittest.TestCase):
         self.pols = pols
         self.ingress = [r for p in pols for r in p["spec"].get("ingress", [])]
         self.egress = [r for p in pols for r in p["spec"].get("egress", [])]
+
+    def test_policies_select_the_pod(self):
+        labels = one("deployment.yaml", "Deployment")["spec"]["template"]["metadata"]["labels"]
+        for p in self.pols:
+            for k, v in p["spec"]["podSelector"]["matchLabels"].items():
+                self.assertEqual(labels.get(k), v, p["metadata"]["name"])
+
+    def test_no_open_rules(self):
+        # `egress: [{}]`, a rule without `to`, or one without `ports` would allow everything it leaves out.
+        for r in self.egress:
+            self.assertTrue(r.get("to"), r)
+            self.assertTrue(r.get("ports"), r)
+        for r in self.ingress:
+            self.assertTrue(r.get("from"), r)
+            self.assertTrue(r.get("ports"), r)
+        # each peer that names a namespace also names the pod in the SAME element (AND), never split (OR)
+        for r in self.ingress + self.egress:
+            for peer in r.get("from", []) + r.get("to", []):
+                if "namespaceSelector" in peer:
+                    self.assertIn("podSelector", peer, peer)
 
     def test_default_deny_both_ways(self):
         self.assertTrue(any(set(p["spec"]["policyTypes"]) == {"Ingress", "Egress"} for p in self.pols))

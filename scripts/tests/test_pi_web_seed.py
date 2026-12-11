@@ -149,15 +149,16 @@ class SeedContract(unittest.TestCase):
         self.assertEqual(self.p["llm-router-claude"]["api"], "openai-completions")
         self.assertEqual(self.p["llm-router-local"]["api"], "openai-completions")
 
-    def test_codex_route_header_per_model(self):
-        # Measured 2026-12-11 with the pi-web key: route pool-codex serves exactly these four; it answers
-        # MODEL_NOT_SUPPORTED for the others, which the router serves by model name without the header.
+    def test_codex_is_the_subscription_pool(self):
+        # Measured 2026-12-11 with the pi-web key through Pi 1.9: route pool-codex (the Codex subscriptions) serves
+        # exactly these four. The router also serves gpt-6.1-sol/terra and gpt-5.6-sol/terra by name, but from its
+        # pay-per-use OpenAI API account, whose upstream refused Pi's requests (400 invalid_request_error, the
+        # body hidden) on both Responses and chat completions; they are left out (docs/runbooks/pi-web.md).
         codex = self.p["llm-router-codex"]
-        self.assertNotIn("headers", codex)
-        pooled = {m["id"] for m in codex["models"] if m.get("headers") == {"X-Router-Route": "pool-codex"}}
-        self.assertEqual(pooled, {"gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna"})
-        by_name = {m["id"] for m in codex["models"] if "headers" not in m}
-        self.assertEqual(by_name, {"gpt-6.1-sol", "gpt-6.1-terra", "gpt-5.6-sol", "gpt-5.6-terra"})
+        self.assertEqual(codex["headers"], {"X-Router-Route": "pool-codex"})
+        self.assertEqual([m["id"] for m in codex["models"]], ["gpt-6-astra", "gpt-6-sol", "gpt-6-luna", "gpt-5.6-luna"])
+        for m in codex["models"]:
+            self.assertNotIn("api", m, m["id"])
 
     def test_codex_never_sends_effort_none(self):
         # ADR 0039: reasoning.effort "none" is an HTTP 400 through the router; `off: null` hides it.

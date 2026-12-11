@@ -83,6 +83,7 @@ The owner did not say why. Nothing below depends on a reason the owner has not g
 - The `router` host has `cluster_access: true`, which admits the pod CIDR on the direct listener. Talos host entries should resolve `router.chifor.me` to the VIP for pods; **the builder confirms this from a pod.**
 - The provider split, from ADR 0039 (measured then, re-check against `/v1/models`):
   - Codex speaks `openai-responses`, with header `X-Router-Route: pool-codex`.
+  - *Measured during implementation with the pi-web key, through Pi 1.9:* `pool-codex` serves `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna` and `gpt-5.6-luna`. The router also answers `gpt-6.1-sol`/`-terra` and `gpt-5.6-sol`/`-terra` by name, from its pay-per-use OpenAI API account, but that account refused Pi's requests (Responses: `prompt_cache_key` and `include` unsupported; chat completions: an upstream 400 whose body the router hides). Those four are not seeded; the runbook says how to add them once they work.
   - Claude and the local models speak `openai-completions` only; they fail on Responses.
 
 **Anthropic addresses**
@@ -151,6 +152,7 @@ Listed in `kubernetes/apps/apps/kustomization.yaml`. No new Flux Kustomization i
   - A Claude Pro/Max sign-in still appears in the Models panel and still opens claude.ai in the owner's browser. The pod's token exchange then fails, so no Claude credential is ever stored.
   - An Anthropic API key in pi-web fails the same way. That fits "Claude only through the router".
   - The block also covers the agent's own shell: it applies to anything in the pod, not just the UI.
+- **Scope, stated (from the codex plan review):** the policy blocks *direct* connections to Anthropic, which is what the built-in Claude Pro/Max sign-in and an Anthropic API key need. It is not a barrier against deliberate bypass from inside the pod: the pod has general HTTPS egress, so code running there could reach Anthropic through some outside relay, and the policy only sees the relay's address. G4 is about the owner not being *able to* sign a Claude subscription into pi-web by its normal paths, not about containing hostile code in the pod. Containing that would mean dropping general egress for an allowlist or a mediating proxy, which takes away the subscriptions and the agent's shell (npm, git, web fetches) that pi-web is for.
 - **Gap, stated:** if Anthropic adds an address outside the published ranges, the block leaks until the list is updated. The runbook links the page. A Cilium `toFQDNs` deny is not available for egress-deny rules, so CIDR is the mechanism.
   - *(My call)* No alert for that drift. The runbook's verification re-resolves the four hostnames, and anything outside the ranges means the policy needs updating.
 
