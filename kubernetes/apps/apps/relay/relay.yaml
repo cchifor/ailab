@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.20.0-release-182003
-        chifor.me/source-commit: 9e84e4d8e3b61b74cae13c38b50136be9b49e817
+        chifor.me/release: relay-0.20.1-release-183162
+        chifor.me/source-commit: 7af737fa0e0db312623d13857a17d349b8955ee8
         backup.velero.io/backup-volumes: data,dumps
     spec:
       automountServiceAccountToken: false
@@ -134,6 +134,35 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
+      # Rollback from v0.20.1 (schema 105). 105 is additive, in one transaction with lock_timeout 10s (read at
+      #   7af737fa): it CREATEs cluster_agent_end_warnings (forced RLS, no backfill; a foreign key to
+      #   worker_environments), and the migrate init grants relay_app SELECT, INSERT, UPDATE(state, updated_at) and
+      #   DELETE on it.
+      # - At any time, also after ailab-k8s-3 is paired: IMAGE-ONLY re-pin of v0.20.0
+      #   sha256:0e3937c23c6c0d4bf98d84099b6c6943f3d290d278660d6f90acb1de6286b6a3 (no restore; 105 stays applied)
+      #   TOGETHER WITH components/relay-cluster-release's v0.20.0 file (0.20.0 / 5 / 0.20.0, ailab 16dc2298), which
+      #   loads with v0.20.0's ClusterRelease.parse and fileClusterRelease.current (validated).
+      #   v0.20.0 starts on schema 105: buildApp checks no schema version (server/main.ts:167-168), its migrate init
+      #   applies only its own 001-104 and succeeds (scripts/migrate.ts:10-34), and no v0.20.0 path reads or writes the
+      #   new table. Its foreign key cannot block v0.20.0, which deletes no worker_environments row (an immutable link,
+      #   059; no DELETE of it and no ON DELETE CASCADE reaches it). While the database is at 105, recovery and fence
+      #   tooling must be v0.20.1 or later: v0.20.0's fence, initialize and inventory demand exactly 1..104
+      #   (restore-fence.ts:207-211, 592-598; recovery/external-inventory.ts:74-78) and refuse 105 before any write.
+      #   On v0.20.0 no end-of-session warning is sent (recorded ones stay, so rolling forward never repeats one), and
+      #   a running agent whose create receipt is late shows Unknown again (#888 stores nothing).
+      # - An environment paired on v0.20.1 (ailab-k8s-3) keeps its frozen v0.20.1 release, images and runtime digest:
+      #   v0.20.0 parses that release and renders its renderer-5 definition to the same digests (validated with dry
+      #   pairings), so claim, approve, collect, health receipts and revisions keep working, and the runtime fixes
+      #   (#890 inference through the egress proxy, #889 fd and ripgrep) stay in its Pods. A pairing claimed AFTER the
+      #   rollback takes the v0.20.0 file and v0.20.0's runtime (Pi inference answers 503 again): pair nothing new
+      #   while rolled back.
+      # - A restore only for damaged data: a backup at schema 104 (the restore point taken just before the roll, or
+      #   this roll's EARLIEST backup-database generation, written before migrate; name both here after the roll and
+      #   keep .keep- copies, since the 7-generation rotation prunes them). Then recovery:fence with a FRESH generation
+      #   using the v0.20.0 image (v0.20.1's fence demands exactly 1..105), then a reviewed PR re-pins v0.20.0 with
+      #   its release file. Writes since the roll are lost.
+      #   Cluster tool: v0.20.1 changes no cluster-tool source; relay-connector 0.20.0 and 0.20.1 verify both bundles.
+      # Below, the v0.20.0 rollback still applies (at schema 105 once 105 ran, with the recovery caveat above):
       # Rollback from v0.20.0 (schema 104). 101-104 are additive, each in one transaction with lock_timeout 10s (read at
       #   9e84e4d8): 101 widens the cluster_definition_operations.renderer_version CHECK from ('2','3') (099) to
       #   ('2','3','5'): that column is only the TARGET of an admin renderer-upgrade operation (2->3, 4->5; set only for
@@ -369,15 +398,15 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.20.0, source 9e84e4d8e3b61b74cae13c38b50136be9b49e817.
-      # release v0.20.0 / run 182003; schema 100 -> 104 (migrations 101-104, additive; rollback above). 24-hour Kubernetes
-      # agents on renderer v5 (relay #871, #863, #876), predecessor policies (#870), exact pinning (#872), dormant
-      # connect and network-profile groundwork (#878, #879), Take control (#867), concurrent member changes (#881).
-      # Release file and worker images: v0.20.0. This migrate init
+      # Relay v0.20.1, source 7af737fa0e0db312623d13857a17d349b8955ee8.
+      # release v0.20.1 / run 183162; schema 104 -> 105 (migration 105, additive; rollback above). The end-of-session
+      # warning to cluster agents (relay #884, #887) and the agent-state display (#888) apply to every environment;
+      # Pi inference through the egress proxy (#890) and fd and ripgrep (#889) only to pairings made on v0.20.1.
+      # Release file and worker images: v0.20.1. This migrate init
       # container needs no cluster release; the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
-      # egress-proxy, worker-runtime-pi) signed 2026-12-10 (relay #885; receipt sha256 fa29125a124ba597, ailab e0cf91b3); the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:0e3937c23c6c0d4bf98d84099b6c6943f3d290d278660d6f90acb1de6286b6a3
+      # egress-proxy, worker-runtime-pi) signed 2026-12-11 (relay #886; operator bus 4293: all four images signed, active key verifies; acceptance part 1 PASS, run-20261211T074058Z); the control plane is not signed.
+      - image: registry.chifor.me/relay/control-plane@sha256:cfbfdd1d09c0a518d4c542c66410cb9fdb99ed27a05e2bfc99750c5df6d421ad
         workingDir: /app
         envFrom:
         - secretRef:
@@ -429,15 +458,15 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.20.0, source 9e84e4d8e3b61b74cae13c38b50136be9b49e817.
-      # release v0.20.0 / run 182003; schema 100 -> 104 (migrations 101-104, additive; rollback above). 24-hour Kubernetes
-      # agents on renderer v5 (relay #871, #863, #876), predecessor policies (#870), exact pinning (#872), dormant
-      # connect and network-profile groundwork (#878, #879), Take control (#867), concurrent member changes (#881).
-      # Release file and worker images: v0.20.0. Kubernetes environments
+      # Relay v0.20.1, source 7af737fa0e0db312623d13857a17d349b8955ee8.
+      # release v0.20.1 / run 183162; schema 104 -> 105 (migration 105, additive; rollback above). The end-of-session
+      # warning to cluster agents (relay #884, #887) and the agent-state display (#888) apply to every environment;
+      # Pi inference through the egress proxy (#890) and fd and ripgrep (#889) only to pairings made on v0.20.1.
+      # Release file and worker images: v0.20.1. Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
-      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) signed 2026-12-10 (relay #885; receipt sha256 fa29125a124ba597, ailab e0cf91b3);
+      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) signed 2026-12-11 (relay #886; operator bus 4293: all four images signed, active key verifies; acceptance part 1 PASS, run-20261211T074058Z);
       # the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:0e3937c23c6c0d4bf98d84099b6c6943f3d290d278660d6f90acb1de6286b6a3
+      - image: registry.chifor.me/relay/control-plane@sha256:cfbfdd1d09c0a518d4c542c66410cb9fdb99ed27a05e2bfc99750c5df6d421ad
         workingDir: /app
         envFrom:
         - secretRef:
