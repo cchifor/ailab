@@ -149,6 +149,17 @@ class Network(unittest.TestCase):
             for r in self.egress for t in r.get("to", [])))
 
 
+class RouterKey(unittest.TestCase):
+    def test_router_key_is_sops_encrypted(self):
+        (sec,) = docs("router-key.sops.yaml")
+        self.assertEqual((sec["kind"], sec["metadata"]["name"]), ("Secret", "pi-web-router-key"))
+        self.assertEqual(list(sec["stringData"]), ["router-key"])
+        self.assertTrue(sec["stringData"]["router-key"].startswith("ENC[AES256_GCM,"))
+        self.assertIn("age", sec["sops"])
+        with open(APP / "kustomization.yaml", encoding="utf-8") as f:
+            self.assertIn("router-key.sops.yaml", yaml.safe_load(f)["resources"])
+
+
 class Listed(unittest.TestCase):
     def test_listed(self):
         with open(ROOT / "kubernetes" / "apps" / "apps" / "kustomization.yaml", encoding="utf-8") as f:
