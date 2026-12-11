@@ -34,7 +34,10 @@
 #      a capacity blip cannot strand a worker between a committed password and an unpublished one.
 #  11. a database's dedicated owner role (PG_OWNER_DEFAULT_PRIV_GRANTORS, program-cutover D4 decision
 #      A): absent -> skipped with a log line, the run succeeds; present -> a table it creates after the
-#      run reads at once; only in its own database; a malformed mapping refuses the run before KV.
+#      run reads at once; only in its own database; a malformed mapping, or one naming a database
+#      outside PLATFORM_DATABASES (a typo), refuses the run before KV; retiring a slot also removes
+#      the owner's default-privilege entries naming it (the role drops); and the manifest's own
+#      mappings name only allowlisted databases.
 # Requires docker (the manifests CI job has it). Exit non-zero on the first broken expectation.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -52,6 +55,29 @@ manifest, out = sys.argv[1:3]
 docs = [d for d in yaml.safe_load_all(open(manifest, encoding="utf-8")) if d]
 cm = next(d for d in docs if d.get("kind") == "ConfigMap" and "sync.py" in d.get("data", {}))
 open(out, "w", encoding="utf-8", newline="\n").write(cm["data"]["sync.py"])
+PY
+
+# The manifest's own owner mappings (CronJob and bootstrap Job) name only databases its
+# PLATFORM_DATABASES lists: a typo there would refuse every run.
+"$PY" - "$MANIFEST" <<'PY'
+import sys, yaml
+docs = [d for d in yaml.safe_load_all(open(sys.argv[1], encoding="utf-8")) if d]
+seen = 0
+for d in docs:
+    if d.get("kind") not in ("CronJob", "Job"):
+        continue
+    spec = d["spec"]["jobTemplate"]["spec"] if d["kind"] == "CronJob" else d["spec"]
+    for c in spec["template"]["spec"]["containers"]:
+        env = {e["name"]: e.get("value") for e in c.get("env", [])}
+        if "PG_OWNER_DEFAULT_PRIV_GRANTORS" not in env:
+            continue
+        allowed = env["PLATFORM_DATABASES"].split()
+        for entry in env["PG_OWNER_DEFAULT_PRIV_GRANTORS"].split():
+            db = entry.partition("=")[0]
+            assert db in allowed, "%s %s: owner mapping names %r, not in PLATFORM_DATABASES" % (d["kind"], d["metadata"]["name"], db)
+        seen += 1
+assert seen == 2, "expected the owner mapping in the CronJob and the bootstrap Job, saw %d" % seen
+print("manifest owner mappings name only allowlisted databases (%d containers)" % seen)
 PY
 
 # ---- stub OpenBao: k8s-auth login, KV v2 read / merge-patch / create-only CAS, request log ---------
@@ -157,8 +183,8 @@ export SA_DIR=/tmp/sa; mkdir -p "$SA_DIR"; echo "stub-jwt" > "$SA_DIR/token"
 export BAO_ADDR=http://127.0.0.1:8200 BAO_ROLE=platform-pg-sync BAO_KV_MOUNT=af
 export PGHOST=127.0.0.1 PGPORT=5432 PGUSER=postgres PGPASSWORD=su-pw-for-test PGDATABASE=postgres PGSSLMODE=disable
 export PLATFORM_DATABASES="airlock profile platform_managed" PG_PASSWORD_VALID_SECONDS=1209600 PG_ROTATE_BEFORE_SECONDS=604800
-# The production mapping; `workflow` is not in this test's allowlist, so its entry must be ignored.
-export PG_OWNER_DEFAULT_PRIV_GRANTORS="airlock=airlock_owner workflow=workflow_owner"
+# airlock's dedicated owner (production also maps workflow, which this test does not allowlist).
+export PG_OWNER_DEFAULT_PRIV_GRANTORS="airlock=airlock_owner"
 N=0
 run() {  # run <LIVE_SLOTS> <RETIRED_SLOTS> [extra env...]; output -> $STATE/run-N.log; returns exit status
   N=$((N + 1)); local live="$1" retired="$2"; shift 2
@@ -209,7 +235,6 @@ $PSQL -d airlock -c "SET ROLE app; CREATE TABLE later_by_app (id int); INSERT IN
 $PSQL -d platform_managed -c "SET ROLE tenant_abc; CREATE TABLE platform_data_abc.later (id int); INSERT INTO platform_data_abc.later VALUES (9);"
 echo 'SELECT id FROM platform_data_abc.later' | as_err 2 platform_managed | grep -q "permission denied" || fail "a tenant-created table must NOT read before the next run"
 expect_log 1 "airlock: default-privilege grantor airlock_owner absent; skipped"
-grep -q "workflow_owner" "$STATE/run-1.log" && fail "a mapping for a database outside the allowlist was acted on"
 echo "1: first run ok"
 # airlock's dedicated owner appears (the strive-pg-harness bootstrap creates it in production)
 $PSQL -d postgres -c "CREATE ROLE airlock_owner NOLOGIN BYPASSRLS"
@@ -263,9 +288,17 @@ grep -qE "postgres has no expiry for this role|password is rejected by the serve
 echo "5: hand-dropped role recreated with grants and a fresh password"
 
 # ---- 6. retire a slot -----------------------------------------------------------------------------
+# The retiring role is named in a default-privilege entry of EVERY grantor the grant path uses,
+# airlock's dedicated owner included; the role can only drop once all of them are gone.
+for g in app postgres airlock_owner; do
+  [ "$($PSQL -d airlock -c "SELECT count(*) FROM pg_default_acl d, aclexplode(d.defaclacl) a WHERE d.defaclrole='$g'::regrole AND a.grantee='dw2_platform_ro'::regrole")" -gt 0 ] \
+    || fail "test setup: no $g default-privilege entry names dw2_platform_ro before its retirement"
+done
 run "1" "2" || fail "run 6 failed"
 expect_log 6 "retired dw2_platform_ro"
 [ "$($PSQL -d postgres -c "SELECT count(*) FROM pg_roles WHERE rolname='dw2_platform_ro'")" = 0 ] || fail "retired role still exists"
+[ "$($PSQL -d airlock -c "SELECT count(*) FROM pg_default_acl d, aclexplode(d.defaclacl) a WHERE a.grantee <> 0 AND NOT EXISTS (SELECT FROM pg_roles r WHERE r.oid = a.grantee)")" = 0 ] \
+  || fail "a default-privilege entry still names the retired role"
 [ "$($PSQL -d airlock -c "SELECT count(*) FROM information_schema.role_table_grants WHERE grantee='dw2_platform_ro'")" = 0 ] || fail "retired role still holds grants"
 run "1" "2" || fail "run 7 (retire converge) failed"
 expect_log 7 "published 1/1 slots"
@@ -280,7 +313,11 @@ echo "7: keycloak abort is fail-closed"
 run "1" "" PG_OWNER_DEFAULT_PRIV_GRANTORS="airlock" && fail "a malformed owner mapping must abort"
 expect_log $N "PG_OWNER_DEFAULT_PRIV_GRANTORS"
 [ "$(writes)" = "$w_before" ] && [ "$(pw 1)" = "$pw1_before" ] || fail "the malformed-mapping abort touched KV"
-echo "7b: a malformed owner mapping is fail-closed"
+run "1" "" PG_OWNER_DEFAULT_PRIV_GRANTORS="airlok=airlock_owner" && fail "a mapping naming a database outside PLATFORM_DATABASES must abort"
+expect_log $N "airlok"
+expect_log $N "not in PLATFORM_DATABASES"
+[ "$(writes)" = "$w_before" ] && [ "$(pw 1)" = "$pw1_before" ] || fail "the mistyped-database abort touched KV"
+echo "7b: a malformed owner mapping, or one naming a database outside the allowlist, is fail-closed"
 
 # ---- 8. no password in any run log; passwords only in KV write bodies -------------------------------
 python3 - "$STATE" <<'PY'
