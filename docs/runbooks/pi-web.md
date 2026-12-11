@@ -1,13 +1,13 @@
 # Runbook: pi-web (Pi coding agent UI)
 
 **<https://pi.chifor.me>**, namespace `pi-web`, manifests `kubernetes/apps/apps/pi-web/`. Upstream:
-<https://github.com/agegr/pi-web> (MIT), a Next.js UI over the Pi coding agent. Decision record: ADR 0045.
+<https://github.com/agegr/pi-web> (MIT), a Next.js UI over the Pi coding agent. Decision record: ADR 0046.
 
 > **Before signing anything in:**
 > - **Never sign in an account that is an llm-router seat** (a ChatGPT login behind `pool-codex`, a Claude login behind
 >   the router's Claude accounts). Two holders refreshing one login is the suspected cause of the 2026-09 Codex seat
 >   revocations. Use an account that only pi-web holds.
-> - **The "Anthropic (Claude Pro/Max)" sign-in fails by design.** Claude is reached only through llm-router (ADR 0045):
+> - **The "Anthropic (Claude Pro/Max)" sign-in fails by design.** Claude is reached only through llm-router (ADR 0046):
 >   the pod cannot connect to Anthropic, so the sign-in's token exchange is refused and nothing is stored.
 
 **This pod runs model-authored shell commands.** It holds the router key and every subscription signed in here.
@@ -82,7 +82,7 @@ normal path. Credentials land in `~/.pi/agent/auth.json` (mode 600) on the PVC a
      too. On Linux, pipe the Secret to `/dev/stdin` instead and skip the file.
   3. PR. After the merge, wait about a minute for the kubelet to update the mounted file, then restart (below) so Pi
      reads it again.
-  4. `DELETE /admin/v1/keys/<old id>` once the new key shows in the journal. Update the id here and in ADR 0045.
+  4. `DELETE /admin/v1/keys/<old id>` once the new key shows in the journal. Update the id here and in ADR 0046.
 
 ## Restart
 

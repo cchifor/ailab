@@ -4,7 +4,7 @@ The ones that matter most are not visible in a kustomize build passing: the Clau
 NetworkPolicy (Pi cannot disable its built-in Anthropic sign-in, and the tunnel bypasses the edge
 proxy), the server exits when idle unless told not to, and the pod is a shell holding the owner's
 subscription tokens, so only the edge may reach it. Design:
-docs/superpowers/specs/2026-12-11-pi-web-design.md; ADR 0045.
+docs/superpowers/specs/2026-12-11-pi-web-design.md; ADR 0046.
 
 Run: python -m unittest scripts.tests.test_pi_web_manifests -v
 """

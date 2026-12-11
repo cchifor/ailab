@@ -232,7 +232,7 @@ hosts:
   pi:
     exposure: public
     edge: tunnel
-    auth: authelia # pi-web's only login is one shared password; Access/Authelia is the per-person gate (ADR 0045)
+    auth: authelia # pi-web's only login is one shared password; Access/Authelia is the per-person gate (ADR 0046)
     authelia_group: admins
     access_gated: true
     lan_dns: false

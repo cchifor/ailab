@@ -1,5 +1,5 @@
 # pi-web (https://github.com/agegr/pi-web, MIT) at https://pi.chifor.me: a browser UI over the Pi coding
-# agent (@earendil-works/pi-coding-agent). ADR 0045; docs/runbooks/pi-web.md.
+# agent (@earendil-works/pi-coding-agent). ADR 0046; docs/runbooks/pi-web.md.
 #
 # The upstream image, unmodified, pinned by tag AND digest (Renovate follows the tag). What this repo adds
 # is configuration: the seed-config init container merges the three llm-router providers into Pi's
