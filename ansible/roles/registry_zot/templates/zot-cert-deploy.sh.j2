@@ -9,9 +9,12 @@
 # 150 ms debounce, a stat fallback in GetCertificate), and a pair that does not load yet (cert copied, key
 # not) is refused while the previous pair keeps serving (pkg/api/tls_config_watcher.go ReloadCertificate).
 #
-# Instead of restarting, it checks that zot serves the new certificate. If zot still serves an older one after
-# ~60 s it exits 1, so certbot logs a failed deploy hook. The old certificate stays valid for ~30 more days,
-# time to plan a restart in a window instead of taking an unplanned outage now.
+# Instead of restarting, it checks that zot serves the new certificate. Each probe is bounded by `timeout`
+# (s_client has no handshake deadline of its own, and certbot runs deploy hooks synchronously), so the whole
+# check takes at most tries x (probe timeout + pause) = 12 x (5 + 5) s = 2 min. If zot still serves an older
+# certificate, or does not answer, the hook exits 1 and certbot logs a failed deploy hook. The old certificate
+# stays valid for ~30 more days, time to plan a restart in a window instead of taking an unplanned outage now.
+# The probe dials 127.0.0.1 because config.json.j2 binds zot to 0.0.0.0 (a test pins that pairing).
 set -e
 LIVE="/etc/letsencrypt/live/{{ registry_zot_hostname }}"
 CERTS="{{ registry_zot_config_dir }}/certs"
@@ -22,11 +25,12 @@ install -o {{ registry_zot_user }} -g {{ registry_zot_group }} -m 0640 "$LIVE/pr
 systemctl is-active --quiet zot.service || exit 0
 
 want=$(openssl x509 -in "$CERTS/tls.crt" -noout -fingerprint -sha256)
-tries=${ZOT_CERT_VERIFY_TRIES:-30}
-pause=${ZOT_CERT_VERIFY_PAUSE:-2}
+tries=${ZOT_CERT_VERIFY_TRIES:-12}
+pause=${ZOT_CERT_VERIFY_PAUSE:-5}
+probe=${ZOT_CERT_PROBE_TIMEOUT:-5}
 i=0
 while [ "$i" -lt "$tries" ]; do
-  got=$(openssl s_client -connect 127.0.0.1:{{ registry_zot_port }} -servername {{ registry_zot_hostname }} </dev/null 2>/dev/null \
+  got=$(timeout "$probe" openssl s_client -connect 127.0.0.1:{{ registry_zot_port }} -servername {{ registry_zot_hostname }} </dev/null 2>/dev/null \
     | openssl x509 -noout -fingerprint -sha256 2>/dev/null) || got=""
   if [ "$got" = "$want" ]; then
     echo "zot-cert-deploy: zot serves the renewed certificate ($want)"
@@ -35,7 +39,7 @@ while [ "$i" -lt "$tries" ]; do
   i=$((i + 1))
   sleep "$pause"
 done
-echo "zot-cert-deploy: zot still serves another certificate after the copy (want $want, got ${got:-no answer})." >&2
+echo "zot-cert-deploy: zot still serves another certificate (or no answer) ~2 min after the copy (want $want, got ${got:-no answer})." >&2
 echo "zot-cert-deploy: NOT restarting (a restart is a 25-30 min outage). Check 'journalctl -u zot' for" >&2
 echo "zot-cert-deploy: 'failed to load certificate and key pair', then plan a restart in a window." >&2
 exit 1

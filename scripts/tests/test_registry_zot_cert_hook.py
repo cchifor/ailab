@@ -12,6 +12,7 @@ import shutil
 import stat
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -30,7 +31,9 @@ STUBS = {
     # s_client: print what zot "serves" ($SERVED, empty = no answer).
     "openssl": (
         '#!/bin/sh\ncase "$1" in\n'
-        '  s_client) echo "s_client $*" >> "$STUB_LOG"; [ -n "$SERVED" ] && cat "$SERVED"; exit 0;;\n'
+        '  s_client) echo "s_client $*" >> "$STUB_LOG"\n'
+        '            [ "$SERVED" = STALL ] && exec /bin/sleep 300\n'
+        '            [ -n "$SERVED" ] && cat "$SERVED"; exit 0;;\n'
         '  x509) in=""; while [ $# -gt 0 ]; do [ "$1" = -in ] && in="$2"; shift; done\n'
         '        if [ -n "$in" ]; then l=$(head -n 1 "$in"); else l=$(head -n 1); fi\n'
         '        [ -n "$l" ] || exit 1; echo "FP=$l";;\n'
@@ -76,7 +79,8 @@ class CertHookTest(unittest.TestCase):
 
     def run_hook(self, active, served):
         env = dict(os.environ, PATH=self.path, STUB_LOG=str(self.log), ZOT_ACTIVE=active,
-                   SERVED=served, ZOT_CERT_VERIFY_TRIES="3", ZOT_CERT_VERIFY_PAUSE="0")
+                   SERVED=served, ZOT_CERT_VERIFY_TRIES="3", ZOT_CERT_VERIFY_PAUSE="0",
+                   ZOT_CERT_PROBE_TIMEOUT="1")
         return subprocess.run(["sh", str(self.hook)], env=env, capture_output=True, text=True, timeout=60)
 
     def systemctl_calls(self):
@@ -113,6 +117,25 @@ class CertHookTest(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("no answer", r.stderr)
         self.assert_never_restarts()
+
+    def test_a_stalled_handshake_is_bounded_and_fails_without_restart(self):
+        # zot accepts the connection but never finishes TLS: each probe must be cut by `timeout`.
+        start = time.monotonic()
+        r = self.run_hook("1", "STALL")
+        self.assertLess(time.monotonic() - start, 30, "the probe must be bounded")
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("NOT restarting", r.stderr)
+        self.assertEqual(len([l for l in self.log.read_text().splitlines() if l.startswith("s_client")]), 3)
+        self.assert_never_restarts()
+
+    def test_template_probes_through_timeout(self):
+        code = [l for l in TEMPLATE.read_text().splitlines() if "s_client" in l and not l.lstrip().startswith("#")]
+        self.assertTrue(code and all(re.search(r"\btimeout\s+\"\$probe\"\s+openssl s_client", l) for l in code), code)
+
+    def test_zot_binds_all_addresses_so_the_loopback_probe_reaches_it(self):
+        # The hook dials 127.0.0.1; if zot ever binds one address only, the hook must change with it.
+        config = (TEMPLATE.parent / "config.json.j2").read_text()
+        self.assertRegex(config, r'"address":\s*"0\.0\.0\.0"')
 
     def test_first_install_copies_and_skips_the_check(self):
         (self.certs / "tls.crt").unlink()
