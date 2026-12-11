@@ -249,3 +249,43 @@ roleRef:
   kind: Role
   name: relay-r0-observer-dw4
   apiGroup: rbac.authorization.k8s.io
+---
+# Temporary D4 RBAC-stream calibration for dev-worker-1 (platform PRs #3575/#3577, program-cutover W8 D4).
+# Remove both this ClusterRole and its binding by 2026-12-20 (RBAC has no native TTL).
+# Read-only on the four RBAC kinds only: no Secrets, no Pods, no other resource, no write verb.
+# It is cluster-scoped on purpose (the one exception to "never ClusterRoleBound" above): the D4
+# window watches RoleBindings and Roles in ALL namespaces plus ClusterRoleBindings and ClusterRoles,
+# and the calibration must see the same scope to find benign churn before the rehearsal. Reading RBAC
+# objects reveals who may do what, never a credential. The window operator's own list/watch on these
+# kinds is a separate change, made when the window is planned.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: d4-rbac-stream-reader-dw1
+  labels:
+    app.kubernetes.io/name: platform-access
+    app.kubernetes.io/part-of: agentforge
+  annotations:
+    platform-access.chifor.me/remove-by: "2026-12-20"
+    platform-access.chifor.me/purpose: "D4 RBAC-stream calibration for platform #3575/#3577 (program-cutover W8 D4)"
+rules:
+  - apiGroups: ["rbac.authorization.k8s.io"]
+    resources: ["roles", "rolebindings", "clusterroles", "clusterrolebindings"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: d4-rbac-stream-reader-dw1
+  labels:
+    app.kubernetes.io/name: platform-access
+    app.kubernetes.io/part-of: agentforge
+  annotations:
+    platform-access.chifor.me/remove-by: "2026-12-20"
+    platform-access.chifor.me/purpose: "D4 RBAC-stream calibration for platform #3575/#3577 (program-cutover W8 D4)"
+subjects:
+  - { kind: ServiceAccount, name: platform-dw1, namespace: platform-access }
+roleRef:
+  kind: ClusterRole
+  name: d4-rbac-stream-reader-dw1
+  apiGroup: rbac.authorization.k8s.io
