@@ -42,6 +42,7 @@ from pathlib import Path
 INSTALLATIONS = {  # the only clusters a window may use (scripts/relay-e2e-window.py --cluster)
     "ailab-k8s-2": "df04a441-05c6-48ce-99bf-24a253efb9bf",
     "ailab-k8s-1": "581e19fb-34f7-4d7a-83a7-bf6d15651311",
+    "ailab-k8s-3": "bb258def-09c2-43fd-a206-55f01b21577c",  # paired 2026-12-11 on v0.20.1: the first with the fixed runtime
 }
 CHANNEL = "b4f9f5f7-840f-4e62-b6cd-e16c9d46dff1"  # "workspace", the channel the ailab-k8s-1 smoke used
 AGENT_NAME = "pw-validate-1"

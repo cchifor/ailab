@@ -37,7 +37,7 @@ The workstation runs it on dev-worker-4's request over the bus, after the releas
 
 ```sh
 # tell dev-worker-4 first: "window opening; sign in, Add happens ~2 min later"
-python scripts/relay-e2e-window.py open --expect-release relay-0.20.1 [--cluster ailab-k8s-2|ailab-k8s-1] \
+python scripts/relay-e2e-window.py open --expect-release relay-0.20.1 [--cluster ailab-k8s-3|ailab-k8s-2|ailab-k8s-1] \
     [--minutes 45] [--add-delay-s 120]
 #   -> JSON: window id, deadline, the tester's role (operator), the job (workerId, state running)
 python scripts/relay-e2e-window.py close        # on dev-worker-4's "done", or at the latest at the deadline
@@ -50,7 +50,7 @@ python scripts/relay-e2e-window.py status       # any time
   cannot remove;
 - the reaper CronJob succeeded within the last 15 minutes;
 - the Deployment's `chifor.me/release` starts with `--expect-release`, and the rollout has finished;
-- the cluster (`--cluster`, default ailab-k8s-2) is active, not paused, ready, and has a free agent slot.
+- the cluster (`--cluster`, default ailab-k8s-3) is active, not paused, ready, and has a free agent slot.
   This check is best effort; Relay's own admission also counts physical and storage reservations, and
   refuses cleanly. Agent slots are the definition's `s01`..`s04`; `s00` is the canary slot. Every agent
   that is not fully deleted holds one: a failed start that was never removed, or a pending teardown;
@@ -68,8 +68,12 @@ extensions. Its holder name, `window-<hex>-<hard end>`, carries the window's har
 
 On any failure after the Lease, it runs `close` itself.
 
-The two clusters, the channel and the agent name are pinned in `relay-e2e-call.py`. Changing them is
-a reviewed change.
+The clusters, the channel and the agent name are pinned in `relay-e2e-call.py` (and the clusters again
+in `relay-e2e-window.py`). Changing them is a reviewed change. ailab-k8s-3 (`bb258def`) was added on
+2026-12-11: paired on v0.20.1, it is the first environment whose frozen runtime has the inference fix
+(relay #890). It is the default `--cluster`. A window on ailab-k8s-1 or -2 still opens, but its agent answers
+every model turn 503 `worker_inference_unavailable` until that environment is re-paired. When a newer pairing
+replaces k8s-3, pin it and move `DEFAULT_CLUSTER` in the same reviewed change.
 
 **A full cluster is not the window's to fix.** On 2026-12-10, ailab-k8s-2's four slots held the owner's
 `researcher-1..4`. Stopping one of them to make room is the owner's decision. Otherwise use a cluster
