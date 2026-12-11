@@ -139,6 +139,22 @@ resource "cloudflare_zero_trust_access_application" "dsh" {
   policies         = [{ id = cloudflare_zero_trust_access_policy.allow_me.id, precedence = 1 }]
 }
 
+# pi-web -- the Pi coding agent UI (ADR 0045, docs/runbooks/pi-web.md). The dsh posture, for the dsh reasons:
+# it runs model-generated shell commands and holds the owner's subscription sign-ins, and its own login is one
+# shared password that identifies nobody, so Access is the per-person gate. 8h, a shell-class blast radius.
+resource "cloudflare_zero_trust_access_application" "pi" {
+  account_id       = var.cloudflare_account_id
+  name             = "pi-web (Pi coding agent UI)"
+  type             = "self_hosted"
+  domain           = "pi.chifor.me"
+  session_duration = "8h"
+  policies         = [{ id = cloudflare_zero_trust_access_policy.allow_me.id, precedence = 1 }]
+  # As for the dev-worker terminals: unset, CF_Authorization goes SameSite=None on cross-site subrequests too.
+  # lax keeps top-level navigation (the Access redirect, the Homepage tile) and stops the rest; pi-web also
+  # checks Origin on its API (proxy.ts).
+  same_site_cookie_attribute = "lax"
+}
+
 # Cloudflare Access for the admin UIs now published to the WAN (PR #24; ratified in ADR 0007).
 # Proxmox + QNAP have their OWN logins, so Access is defense-in-depth in front of a hypervisor / NAS.
 # Prometheus + Alertmanager have NO native auth, so Access is the ONLY thing between the internet and

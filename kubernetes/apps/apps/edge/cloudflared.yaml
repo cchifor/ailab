@@ -34,6 +34,12 @@ data:
       # Rewriting Host would 403 every request.
       - hostname: dsh.chifor.me
         service: http://dsh.dsh.svc.cluster.local:80
+      # pi-web: the Pi coding agent UI (ADR 0045). GATED by Cloudflare Access (access.tf `pi`), same posture as
+      # dsh: it runs model-generated shell commands and holds the owner's subscription sign-ins, and its own
+      # login is one shared password that identifies nobody. NO httpHostHeader: pi-web refuses API requests
+      # whose Host is not pi.chifor.me (PI_WEB_ALLOWED_HOSTS).
+      - hostname: pi.chifor.me
+        service: http://pi-web.pi-web.svc.cluster.local:80
       - hostname: api.chifor.me
         service: http://litellm.ai.svc.cluster.local:4000
       # LLM Router has its own mandatory bearer authentication on /admin/v1/* and /v1/*.
@@ -205,7 +211,7 @@ spec:
         # routes until something restarts them. A new hostname then looks deployed but 404s at the
         # edge. Bump this whenever the ingress list changes -- it is the rollout trigger. (Same trap
         # cloud-power's kustomization documents for app code.)
-        chifor.me/config-revision: "2026-10-26-keycloak-llm-router"
+        chifor.me/config-revision: "2026-12-11-pi-web"
       labels:
         app.kubernetes.io/name: cloudflared
     spec:

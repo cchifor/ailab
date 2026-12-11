@@ -132,5 +132,6 @@ resource "cloudflare_dns_record" "edge" {
     cloudflare_zero_trust_access_application.vault_admin, # /admin gated before vault.chifor.me resolves
     cloudflare_zero_trust_access_application.openbao,
     cloudflare_zero_trust_access_application.dsh,
+    cloudflare_zero_trust_access_application.pi,
   ]
 }
