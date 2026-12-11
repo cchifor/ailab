@@ -63,6 +63,19 @@
 #      the object and the SQLSTATE and message, never the statement; that object stays app's for the
 #      next run, the other objects still move, the roles after it are still reconciled, and the run
 #      exits non-zero naming the role.
+# The end of the transition (OWNERSHIP_PHASE=final), once keycloak and hatchet log in as themselves:
+#  24. the gate: a database where app still owns something (a busy leftover) or still has a session
+#      keeps the transition state (the membership and PUBLIC CONNECT; the setting by 22's rule) and
+#      the run says why; harness's database, which has no gate, loses PUBLIC CONNECT at once.
+#  25. the gate open: app's setting is reset and its membership revoked; PUBLIC CONNECT is revoked on
+#      harness, keycloak and hatchet, each owner and pg_monitor (the CNPG metrics exporter and the dw
+#      read-only roles inherit it) keep CONNECT; nobody else gets in, app included, and keycloak,
+#      hatchet and harness reach only their own database. Fresh connections are what is tested.
+#  26. a re-run changes nothing; an object handed back to app is moved without re-granting anything.
+#  27. harness's login probe runs in its own database: it keeps working with PUBLIC CONNECT revoked on
+#      `postgres` too, and harness gets no CONNECT there.
+#  28. the rollback is OWNERSHIP_PHASE=transition: it restores the membership, the setting and
+#      PUBLIC CONNECT (explicit compensating grants, not a code revert); final then ends it again.
 # Requires docker (the manifests CI job has it). Exit non-zero on the first broken expectation.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -236,6 +249,10 @@ sverifier() { q "SELECT rolpassword FROM pg_authid WHERE rolname='$1'"; }
 # members IN the role: member:admin:inherit:set
 members_of_role() { q "SELECT coalesce(string_agg(m.rolname||':'||a.admin_option||':'||a.inherit_option||':'||a.set_option, ' ' ORDER BY m.rolname), '') FROM pg_auth_members a JOIN pg_roles m ON m.oid=a.member WHERE a.roleid='$1'::regrole"; }
 dbowner() { q "SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname='$1'"; }
+# t when PUBLIC holds CONNECT on <db> (a NULL ACL is the default, which grants it)
+public_connect() { q "SELECT coalesce(bool_or(a.grantee = 0 AND a.privilege_type = 'CONNECT'), false) FROM pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a WHERE d.datname='$1'"; }
+# explicit CONNECT grantees of <db>, sorted
+connect_acl() { q "SELECT coalesce(string_agg(g, ' ' ORDER BY g), '') FROM (SELECT CASE a.grantee WHEN 0 THEN 'PUBLIC' ELSE pg_get_userbyid(a.grantee) END AS g FROM pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a WHERE d.datname='$1' AND a.privilege_type='CONNECT') x"; }
 # app's per-database settings in <db> (decision B's transition: role=<db's role>)
 app_setting() { q "SELECT coalesce(array_to_string(setconfig, ','), '') FROM pg_db_role_setting WHERE setrole='app'::regrole AND setdatabase=(SELECT oid FROM pg_database WHERE datname='$1')"; }
 kq() { $PSQL -d "$1" -c "$2"; }
@@ -307,10 +324,13 @@ SQL
 for d in postgres harness keycloak hatchet airlock workflow; do q "REVOKE CONNECT ON DATABASE $d FROM PUBLIC" 2>/dev/null || true; done
 srun HARNESS_PASSWORD= || { cat /tmp/run.$N >&2; fail "service roles: run with PUBLIC CONNECT revoked"; }
 expect $N "password kept"
+# The transition keeps PUBLIC CONNECT on keycloak's and hatchet's databases (the end of it revokes
+# it, scenario 21): the run restores it, so only the other four are graded here.
+for d in keycloak hatchet; do [ "$(public_connect $d)" = t ] || fail "the transition did not restore PUBLIC CONNECT on $d"; done
 for pair in keycloak:$KC1:keycloak hatchet:$HT1:hatchet airlock_owner:$AO1:airlock workflow_owner:$WO1:workflow; do
   r="${pair%%:*}"; rest="${pair#*:}"; pw="${rest%%:*}"; own="${rest#*:}"
   [ "$(slogin "$r" "$pw" "$own")" = "$r" ] || fail "$r cannot reach its own database $own without PUBLIC CONNECT"
-  for d in postgres harness keycloak hatchet airlock workflow; do
+  for d in postgres harness airlock workflow; do
     [ "$d" = "$own" ] && continue
     [ -z "$(slogin "$r" "$pw" "$d")" ] || fail "$r reaches database $d"
   done
@@ -645,6 +665,122 @@ srun || { cat /tmp/run.$N >&2; fail "the run after the poison is gone"; }
 grep -q "failure" /tmp/run.$N && { cat /tmp/run.$N >&2; fail "a clean run reported a failure"; }
 echo "23: an unexpected per-object error -> logged without the statement, left for the next run, the rest moved, later roles reconciled, exit non-zero naming the role"
 
+# ---- the end of the transition (OWNERSHIP_PHASE=final) --------------------------------------------
+# Stand-ins for the CNPG metrics exporter and a dw read-only login: both reach databases through
+# pg_monitor, as live (census: cnpg_metrics_exporter and dwN_platform_ro are members WITH INHERIT).
+q "CREATE ROLE cnpg_metrics_exporter LOGIN PASSWORD 'exporter-pw'"; q "GRANT pg_monitor TO cnpg_metrics_exporter"
+q "CREATE ROLE dw9_platform_ro LOGIN PASSWORD 'dw-pw'"; q "GRANT pg_monitor TO dw9_platform_ro"
+plogin() { PGPASSWORD="$2" "$BIN/psql" -h 127.0.0.1 -U "$1" -d "$3" -qtAc "SELECT current_user" 2>/dev/null; }
+app_login() { PGPASSWORD=app-pw "$BIN/psql" -h 127.0.0.1 -U app -d "$1" -qtAc "SELECT session_user" 2>/dev/null; }
+fsrun() { srun OWNERSHIP_PHASE=final "$@"; }
+
+# 24. the gate holds: a busy leftover in keycloak (held by a NON-app session) and a live app session in hatchet
+app_q keycloak "SET ROLE NONE; CREATE TABLE late_app (id int)"
+[ "$(relowner keycloak late_app)" = app ] || fail "test setup: late_app is not app's"
+"$BIN/psql" -h /tmp -U postgres -d keycloak -qtAc "BEGIN; LOCK TABLE late_app IN ACCESS SHARE MODE; SELECT pg_sleep(60); COMMIT;" >/dev/null 2>&1 &
+HOLDER=$!
+PGPASSWORD=app-pw "$BIN/psql" -h 127.0.0.1 -U app -d hatchet -qtAc "SELECT pg_sleep(60)" >/dev/null 2>&1 &
+APPSESS=$!
+late_locks() { kq keycloak "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='late_app'"; }
+app_in_hatchet() { q "SELECT count(*) FROM pg_stat_activity WHERE usename='app' AND datname='hatchet'"; }
+for _ in $(seq 1 150); do [ "$(late_locks)" -ge 1 ] && [ "$(app_in_hatchet)" -ge 1 ] && break; sleep 0.2; done
+[ "$(late_locks)" -ge 1 ] && [ "$(app_in_hatchet)" -ge 1 ] || fail "test setup: the holder or the app session did not start"
+fsrun || { cat /tmp/run.$N >&2; fail "final: gated run"; }
+expect $N "OWNERSHIP_PHASE=final"
+expect $N "keycloak: the transition does not end yet (3 objects still owned by app, 0 app sessions connected)"
+expect $N "hatchet: the transition does not end yet (0 objects still owned by app, 1 app sessions connected)"
+expect $N "database harness: PUBLIC CONNECT revoked; CONNECT for harness and pg_monitor"
+for d in keycloak hatchet; do
+  [ "$(members_of_role $d)" = "app:false:true:true" ] || fail "$d lost app's membership while the gate is closed: $(members_of_role $d)"
+  [ "$(public_connect $d)" = t ] || fail "PUBLIC CONNECT on $d revoked while the gate is closed"
+done
+# The setting keeps the transition's rule: none while app still owns something there (keycloak's
+# leftover), the role's otherwise (hatchet, held open only by app's session).
+expect $N "keycloak: app's setting in keycloak reset (it was role=keycloak) while 3 objects are still owned by app"
+[ -z "$(app_setting keycloak)" ] || fail "app's setting in keycloak kept while app still owns something: '$(app_setting keycloak)'"
+[ "$(app_setting hatchet)" = "role=hatchet" ] || fail "app's setting in hatchet changed while the gate is closed: '$(app_setting hatchet)'"
+[ "$(public_connect harness)" = f ] || fail "PUBLIC still holds CONNECT on harness"
+[ "$(plogin harness "$PW1" harness)" = harness ] || fail "harness cannot reach its database"
+[ "$(plogin cnpg_metrics_exporter exporter-pw harness)" = cnpg_metrics_exporter ] || fail "the metrics exporter cannot reach harness"
+[ -z "$(app_login harness)" ] || fail "app reaches harness without PUBLIC CONNECT"
+[ "$(app_q hatchet "SELECT current_user")" = hatchet ] || fail "a new app session in hatchet broke while the gate is closed"
+echo "24: final, gate closed (a leftover, a live app session) -> the transition state kept, the reason logged; harness restricted at once"
+
+# 25. the gate opens
+kill "$HOLDER" "$APPSESS" 2>/dev/null || true
+q "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(60)%' AND pid <> pg_backend_pid()" >/dev/null
+wait "$HOLDER" "$APPSESS" 2>/dev/null || true
+for _ in $(seq 1 150); do [ "$(late_locks)" = 0 ] && [ "$(app_in_hatchet)" = 0 ] && break; sleep 0.2; done
+fsrun || { cat /tmp/run.$N >&2; fail "final: open run"; }
+expect $N "keycloak: 1 objects moved from app to keycloak, 0 busy"
+for d in keycloak hatchet; do
+  expect $N "$d: the transition ended: app's setting reset, its membership revoked"
+  expect $N "database $d: PUBLIC CONNECT revoked; CONNECT for $d and pg_monitor"
+  [ -z "$(members_of_role $d)" ] || fail "$d still has members: $(members_of_role $d)"
+  [ -z "$(app_setting $d)" ] || fail "app's setting in $d survived: '$(app_setting $d)'"
+  [ "$(owned_by $d app)" = 0 ] || fail "$d: $(owned_by $d app) objects still app's"
+  [ "$(dbowner $d)" = "$d" ] || fail "database $d owner: $(dbowner $d)"
+done
+for d in harness keycloak hatchet; do
+  [ "$(public_connect $d)" = f ] || fail "PUBLIC still holds CONNECT on $d"
+  [ "$(connect_acl $d)" = "$d pg_monitor" ] || fail "CONNECT on $d is held by '$(connect_acl $d)', expected '$d pg_monitor'"
+  [ "$(plogin cnpg_metrics_exporter exporter-pw $d)" = cnpg_metrics_exporter ] || fail "the metrics exporter cannot reach $d"
+  [ "$(plogin dw9_platform_ro dw-pw $d)" = dw9_platform_ro ] || fail "a dw read-only login cannot reach $d"
+  [ -z "$(app_login $d)" ] || fail "app reaches $d"
+done
+# Each service role reaches its own database and none of the other two (fresh connections).
+for pair in keycloak:$KC1:keycloak hatchet:$HT1:hatchet harness:$PW1:harness; do
+  r="${pair%%:*}"; rest="${pair#*:}"; pw="${rest%%:*}"; own="${rest#*:}"
+  [ "$(plogin "$r" "$pw" "$own")" = "$r" ] || fail "$r cannot reach its own database after the transition"
+  for d in harness keycloak hatchet; do
+    [ "$d" = "$own" ] && continue
+    [ -z "$(plogin "$r" "$pw" "$d")" ] || fail "$r reaches database $d"
+  done
+done
+# keycloak's and hatchet's own work goes on as themselves.
+PGPASSWORD="$HT1" "$BIN/psql" -h 127.0.0.1 -U hatchet -d hatchet -v ON_ERROR_STOP=1 -qtAc "INSERT INTO v1_task (inserted_at, status) VALUES ('2026-12-12 01:00+00', 'QUEUED'); SELECT create_partition('2026-12-14')" >/dev/null \
+  || fail "hatchet cannot work in its database after the transition"
+echo "25: final, gate open -> setting reset, membership revoked, PUBLIC CONNECT revoked on harness/keycloak/hatchet with the owner and pg_monitor granted; isolation holds"
+
+# 26. a re-run changes nothing; an object handed back to app is moved without re-granting anything
+fsrun || { cat /tmp/run.$N >&2; fail "final: re-run"; }
+grep -qE "granted|revoked|restored|ended|owner moved|start as role" /tmp/run.$N && { cat /tmp/run.$N >&2; fail "a final re-run changed something"; }
+kq keycloak "ALTER TABLE realm OWNER TO app"
+fsrun || { cat /tmp/run.$N >&2; fail "final: run after an object went back to app"; }
+expect $N "keycloak: 1 objects moved from app to keycloak, 0 busy"
+grep -qE "transitional member .* granted|restored" /tmp/run.$N && { cat /tmp/run.$N >&2; fail "moving a leftover re-opened the transition"; }
+[ "$(relowner keycloak realm)" = keycloak ] && [ -z "$(members_of_role keycloak)" ] && [ "$(public_connect keycloak)" = f ] \
+  || fail "the leftover was not moved cleanly"
+echo "26: final re-run -> no change; a leftover moved without re-opening the transition"
+
+# 27. harness's login probe runs in its own database
+q "REVOKE CONNECT ON DATABASE postgres FROM PUBLIC"
+fsrun || { cat /tmp/run.$N >&2; fail "final: run with PUBLIC CONNECT revoked on postgres"; }
+expect $N "role harness present; attributes re-asserted, password kept"
+[ "$(q "SELECT has_database_privilege('harness', 'postgres', 'CONNECT')")" = f ] || fail "harness got CONNECT on postgres"
+fsrun HARNESS_PASSWORD="$PW2" || { cat /tmp/run.$N >&2; fail "final: harness rotation with PUBLIC CONNECT revoked on postgres"; }
+expect $N "role harness present; attributes re-asserted, password set from the Secret"
+[ "$(plogin harness "$PW2" harness)" = harness ] || fail "the rotated harness password does not log in"
+fsrun || fail "final: harness back to its first password"
+q "GRANT CONNECT ON DATABASE postgres TO PUBLIC"
+echo "27: harness's probe -> its own database; no CONNECT on postgres needed"
+
+# 28. the rollback: back to the transition, then final again
+srun || { cat /tmp/run.$N >&2; fail "rollback: transition after final"; }
+for d in keycloak hatchet; do
+  expect $N "transitional member app of $d granted (INHERIT TRUE, SET TRUE)"
+  expect $N "database $d: PUBLIC CONNECT restored (phase transition)"
+  [ "$(members_of_role $d)" = "app:false:true:true" ] || fail "rollback: $d members: $(members_of_role $d)"
+  [ "$(app_setting $d)" = "role=$d" ] || fail "rollback: app's setting in $d: '$(app_setting $d)'"
+done
+expect $N "database harness: PUBLIC CONNECT restored (phase transition)"
+for d in harness keycloak hatchet; do [ "$(public_connect $d)" = t ] || fail "rollback: PUBLIC CONNECT on $d not restored"; done
+[ "$(app_q keycloak "SELECT current_user")" = keycloak ] || fail "rollback: app cannot work in keycloak again"
+fsrun || { cat /tmp/run.$N >&2; fail "final again after the rollback"; }
+for d in keycloak hatchet; do expect $N "$d: the transition ended"; [ -z "$(members_of_role $d)" ] || fail "final again: $d members"; done
+for d in harness keycloak hatchet; do [ "$(public_connect $d)" = f ] || fail "final again: PUBLIC CONNECT on $d"; done
+echo "28: rollback -> OWNERSHIP_PHASE=transition restores membership, setting and PUBLIC CONNECT; final ends it again"
+
 # 8. no password anywhere it can be read
 for pw in "$PW1" "$PW2" "$KC1" "$KC2" "$HT1" "$AO1" "$WO1"; do
   if grep -l -F -- "$pw" /tmp/run.* /tmp/pg.log >/dev/null 2>&1; then
@@ -669,4 +805,4 @@ chmod 755 "$WORK"; chmod 644 "$WORK/bootstrap.py" "$WORK/driver.sh"
 
 # The image's own user (uid 26, postgres): initdb refuses root. /w is read-only.
 docker run --rm -u 26:999 -v "$HOSTWORK:/w:ro" --entrypoint bash "$IMAGE" /w/driver.sh
-echo "test-strive-pg-harness-bootstrap: OK (absent/short Secret, create, VALID UNTIL renewal, no-op re-run, drift repair, rotation, adopt, no password in logs; service roles: groups first, own-database CONNECT only, schema grants, drift, delegated grants, rotation, per-role skip, per-role failure; keycloak/hatchet transition: membership first, per-object move with retry, SET role gated, drift, phase refused, setting RESET while app owns something, per-object failure isolated)"
+echo "test-strive-pg-harness-bootstrap: OK (absent/short Secret, create, VALID UNTIL renewal, no-op re-run, drift repair, rotation, adopt, no password in logs; service roles: groups first, own-database CONNECT only, schema grants, drift, delegated grants, rotation, per-role skip, per-role failure; keycloak/hatchet transition: membership first, per-object move with retry, SET role gated, drift, phase refused, setting RESET while app owns something, per-object failure isolated; final: gated on leftovers and app sessions, membership and setting removed, PUBLIC CONNECT revoked with owner and pg_monitor grants, harness probe on its own database, rollback)"
