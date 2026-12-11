@@ -17,75 +17,11 @@
 # google, the engine dsh and strive lean on most, out of its fan-out (see `keep_only` below).
 #
 # MEASURED 2026-12-11 with this exact image and settings, from this IP: healthz 200 seconds after start; the enabled
-# set was exactly bing, duckduckgo, brave; two JSON queries returned 44 and 46 results in 0.88 s and 0.81 s, every
-# engine answering.
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: searxng-settings
-  namespace: relay-search
-data:
-  # Seeded into a writable volume by the init container, as in dsh's instance: the upstream entrypoint owns
-  # /etc/searxng (it copies, sed -i's and chowns there), so a read-only ConfigMap mount there breaks it.
-  settings.yml: |
-    use_default_settings:
-      engines:
-        # ONLY these engines are loaded; every other upstream engine is dropped, not merely disabled. Measured
-        # choices (2026-12-11, this image):
-        #  - google is left to dsh and strive: same residential IP, so agent bursts would spend its quota;
-        #  - wikipedia and wikidata refuse to load without general.contact_url, which they send to Wikimedia in
-        #    every request: this instance identifies nothing about the estate to anyone, so they stay out;
-        #  - mojeek is `inactive` upstream (a proof-of-work CAPTCHA); startpage is behind Anubis (see dsh's file).
-        keep_only:
-          - brave
-          - duckduckgo
-          - bing
-
-    general:
-      debug: false
-      instance_name: "relay-searxng"
-      # ON: with metrics off, count_error() returns early and /stats/errors answers {} forever (see dsh's file).
-      enable_metrics: true
-      open_metrics: ""
-
-    server:
-      # Replaced with generated randomness by the init container; SearXNG refuses to boot on the placeholder.
-      secret_key: "__SECRET_KEY__"
-      # No limiter: the only client is the hub, admitted by pod identity, which enforces the budgets with real
-      # attribution. SearXNG's limiter keys on the client IP (all one hub pod here) and wants a Valkey.
-      limiter: false
-      public_instance: false
-      # No page-fetch surface: a caller hands this instance a query, never a URL to GET.
-      image_proxy: false
-
-    search:
-      # `json` is the API the hub uses: /search?q=...&format=json.
-      formats:
-        - html
-        - json
-      safe_search: 0
-      autocomplete: ""
-      suspended_times:
-        SearxEngineCaptcha: 300
-        cf_SearxEngineCaptcha: 3600
-        cf_SearxEngineAccessDenied: 3600
-
-    engines:
-      # Explicit, so the set does not depend on upstream's per-engine `disabled` defaults across image bumps.
-      - name: brave
-        disabled: false
-      - name: duckduckgo
-        disabled: false
-      - name: bing
-        disabled: false
-
-    outgoing:
-      # One hanging engine holds the whole JSON response for request_timeout seconds; max_request_timeout bounds
-      # the undocumented &timeout_limit= parameter.
-      request_timeout: 5.0
-      max_request_timeout: 6.0
-      pool_connections: 50
+# set was exactly bing, duckduckgo, brave; JSON queries returned 44 and 46 results in 0.8-0.95 s, every engine
+# answering; an HTML search answers 403 (json is the only format).
+#
+# SETTINGS live in settings.yml, turned into the ConfigMap `searxng-settings-<hash>` by kustomization.yaml's
+# configMapGenerator. The hash suffix is what makes a settings edit roll this pod.
 ---
 apiVersion: apps/v1
 kind: Deployment
@@ -109,7 +45,9 @@ spec:
         fsGroup: 977
         seccompProfile: { type: RuntimeDefault }
       initContainers:
-        # Seeds settings.yml and injects a fresh secret_key (it signs SearXNG's own internal tokens only).
+        # Seeds settings.yml and injects a fresh secret_key (it signs SearXNG's own internal tokens only). It copies from
+        # a ConfigMap rather than mounting it at /etc/searxng: the upstream entrypoint writes there (it copies, sed -i's
+        # and chowns), so a read-only mount breaks it.
         - name: seed-settings
           image: docker.io/searxng/searxng@sha256:649ac027b32c7175cd21f7dfb52d2aac208a4366d8fdb5df9861320b8c377581
           command: ["/bin/sh", "-c"]
@@ -191,8 +129,9 @@ spec:
   policyTypes: [Ingress, Egress]
 ---
 # Ingress: the Relay hub pod and NOTHING else (no agent slot, no egress proxy, no other namespace). Egress: DNS,
-# then 443 to public addresses only, so a hostile engine response or redirect cannot pivot into the cluster or the
-# LAN. Shape pinned by scripts/tests/test_relay_search_searxng.py.
+# then 443 to public addresses only (private, link-local, loopback, CGNAT and multicast excluded), so a hostile
+# engine response or redirect cannot pivot into the cluster, the LAN or an overlay. Shape pinned by
+# scripts/tests/test_relay_search_searxng.py.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -226,5 +165,7 @@ spec:
               - 192.168.0.0/16
               - 169.254.0.0/16
               - 127.0.0.0/8
+              - 100.64.0.0/10   # CGNAT (NetBird and other overlays use it)
+              - 224.0.0.0/4     # multicast
       ports:
         - { port: 443, protocol: TCP }

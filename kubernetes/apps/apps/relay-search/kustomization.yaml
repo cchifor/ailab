@@ -3,8 +3,18 @@ kind: Kustomization
 # relay-search: a SearXNG instance dedicated to Relay agents (ADR 0045). Its ONLY client is the Relay hub, which
 # searches on an agent's behalf with per-agent and global budgets; agents never reach it directly.
 # No `namespace:` here on purpose: hub-egress.yaml lives in namespace `relay` (the hub's half of the link), and a
-# kustomization-level namespace would move it.
+# kustomization-level namespace would move it. The parent Flux Kustomization `apps`
+# (kubernetes/apps/clusters/ai/apps.yaml) sets no targetNamespace either; edge-direct-egress relies on the same.
 resources:
   - namespace.yaml
   - searxng.yaml
   - hub-egress.yaml
+# The settings ConfigMap, hash-suffixed: an edit to settings.yml renames it, which rewrites the Deployment's volume
+# reference and so rolls the pod (the init container reads the settings only at start). The entry carries its own
+# namespace because this kustomization has none: without it the ConfigMap renders namespace-less and Flux fails
+# the whole `apps` layer (2026-09-28, #927/#928).
+configMapGenerator:
+  - name: searxng-settings
+    namespace: relay-search
+    files:
+      - settings.yml

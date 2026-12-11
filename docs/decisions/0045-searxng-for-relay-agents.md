@@ -41,8 +41,12 @@ once a consumer needs its own accounting, and this is that case. ADR 0006 (Ciliu
    - startpage is behind Anubis.
    Measured on 2026-12-11 with this image from this IP: exactly those three engines load, and JSON queries return
    44–46 results in under a second.
-5. **Egress:** DNS, then 443 to public addresses only (RFC1918, link-local and loopback excluded), as dsh's instance.
-   No limiter and no page-fetch surface (`image_proxy: false`).
+5. **Egress:** DNS, then 443 to public addresses only. RFC1918, link-local, loopback, CGNAT (100.64.0.0/10, overlays
+   such as NetBird) and multicast are excluded; dsh's instance excludes the first three. No limiter, no page-fetch
+   surface (`image_proxy: false`), and `json` is the only output format: an HTML search answers 403.
+6. **Settings** live in `relay-search/settings.yml`, and a `configMapGenerator` builds the hash-suffixed ConfigMap
+   from it. The init container copies the settings only at pod start, so the renamed ConfigMap is what rolls the pod
+   on an edit. dsh's instance uses a fixed-name ConfigMap, so a settings edit there needs a manual rollout.
 
 ## Consequences
 
@@ -55,8 +59,8 @@ once a consumer needs its own accounting, and this is that case. ADR 0006 (Ciliu
   budget.
 - **Until the hub's search route ships**, the instance is inert: nothing calls it.
 - **Remove** by deleting `apps/relay-search` (both policies go with it) once the hub no longer calls it.
-- **Verification:** `scripts/tests/test_relay_search_searxng.py` pins both policies, the engine list and the
-  restricted pod. Live:
+- **Verification:** `scripts/tests/test_relay_search_searxng.py` pins both policies, the engine list, the JSON-only
+  format, the generated settings and the restricted pod. Live:
   - `kubectl -n relay-search get pods` shows `searxng` 1/1;
   - from the hub pod, `GET http://searxng.relay-search.svc.cluster.local:8080/healthz` answers 200;
   - from any other pod the same request times out.

@@ -44,7 +44,8 @@ EGRESS = [
     },
     {
         "to": [{"ipBlock": {"cidr": "0.0.0.0/0", "except": [
-            "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8"]}}],
+            "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8",
+            "100.64.0.0/10", "224.0.0.0/4"]}}],
         "ports": [{"port": 443, "protocol": "TCP"}],
     },
 ]
@@ -71,6 +72,12 @@ class RelaySearchTest(unittest.TestCase):
         self.assertEqual(kust["resources"], ["namespace.yaml", "searxng.yaml", "hub-egress.yaml"])
         # A kustomization-level namespace would move hub-egress.yaml out of namespace relay.
         self.assertNotIn("namespace", kust)
+        # The settings ConfigMap is GENERATED (hash suffix, so a settings edit rolls the pod), and the entry carries
+        # its own namespace: without one it renders namespace-less and Flux fails the `apps` layer.
+        self.assertEqual(kust["configMapGenerator"], [
+            {"name": "searxng-settings", "namespace": "relay-search", "files": ["settings.yml"]}])
+        self.assertNotIn("generatorOptions", kust)
+        self.assertEqual([d for d in self.searxng if d["kind"] == "ConfigMap"], [])
 
     def test_namespace_is_restricted(self):
         (ns,) = load("namespace.yaml")
@@ -100,13 +107,12 @@ class RelaySearchTest(unittest.TestCase):
         })
 
     def test_settings_engines_json_and_no_limiter_surface(self):
-        cm = find(self.searxng, "ConfigMap", "searxng-settings")
-        s = yaml.safe_load(cm["data"]["settings.yml"])
+        s = yaml.safe_load((DIR / "settings.yml").read_text(encoding="utf-8"))
         self.assertEqual(s["use_default_settings"]["engines"]["keep_only"], ENGINES)
         self.assertEqual([e["name"] for e in s["engines"]], ENGINES)
         self.assertTrue(all(e.get("disabled") is False for e in s["engines"]))
         self.assertNotIn("google", s["use_default_settings"]["engines"]["keep_only"])
-        self.assertIn("json", s["search"]["formats"])
+        self.assertEqual(s["search"]["formats"], ["json"])
         self.assertIs(s["server"]["limiter"], False)
         self.assertIs(s["server"]["image_proxy"], False)
         self.assertIs(s["server"]["public_instance"], False)
@@ -126,6 +132,8 @@ class RelaySearchTest(unittest.TestCase):
         for c in pod["containers"] + pod["initContainers"]:
             self.assertIs(c["securityContext"]["allowPrivilegeEscalation"], False)
             self.assertEqual(c["securityContext"]["capabilities"], {"drop": ["ALL"]})
+        seed = [v for v in pod["volumes"] if v["name"] == "seed"]
+        self.assertEqual(seed, [{"name": "seed", "configMap": {"name": "searxng-settings"}}])
         svc = find(self.searxng, "Service", "searxng")
         self.assertEqual(svc["spec"]["type"], "ClusterIP")
 

@@ -1,0 +1,60 @@
+# SearXNG settings for Relay's instance (ADR 0045). kustomization.yaml generates the ConfigMap from this file with
+# a content-hash suffix, so any edit here renames the ConfigMap and rolls the pod: the init container copies these
+# settings only at pod start.
+use_default_settings:
+  engines:
+    # ONLY these engines are loaded; every other upstream engine is dropped, not merely disabled. Measured
+    # choices (2026-12-11, this image):
+    #  - google is left to dsh and strive: same residential IP, so agent bursts would spend its quota;
+    #  - wikipedia and wikidata refuse to load without general.contact_url, which they send to Wikimedia in
+    #    every request: this instance identifies nothing about the estate to anyone, so they stay out;
+    #  - mojeek is `inactive` upstream (a proof-of-work CAPTCHA); startpage is behind Anubis (see dsh's file).
+    keep_only:
+      - brave
+      - duckduckgo
+      - bing
+
+general:
+  debug: false
+  instance_name: "relay-searxng"
+  # ON: with metrics off, count_error() returns early and /stats/errors answers {} forever (see dsh's file).
+  enable_metrics: true
+  open_metrics: ""
+
+server:
+  # Replaced with generated randomness by the init container; SearXNG refuses to boot on the placeholder.
+  secret_key: "__SECRET_KEY__"
+  # No limiter: the only client is the hub, admitted by pod identity, which enforces the budgets with real
+  # attribution. SearXNG's limiter keys on the client IP (all one hub pod here) and wants a Valkey.
+  limiter: false
+  public_instance: false
+  # No page-fetch surface: a caller hands this instance a query, never a URL to GET.
+  image_proxy: false
+
+search:
+  # `json` ONLY: the hub calls /search?q=...&format=json and nothing else. Measured with this image: with html
+  # removed, a JSON search answers 200 and an HTML search answers 403.
+  formats:
+    - json
+  safe_search: 0
+  autocomplete: ""
+  suspended_times:
+    SearxEngineCaptcha: 300
+    cf_SearxEngineCaptcha: 3600
+    cf_SearxEngineAccessDenied: 3600
+
+engines:
+  # Explicit, so the set does not depend on upstream's per-engine `disabled` defaults across image bumps.
+  - name: brave
+    disabled: false
+  - name: duckduckgo
+    disabled: false
+  - name: bing
+    disabled: false
+
+outgoing:
+  # One hanging engine holds the whole JSON response for request_timeout seconds; max_request_timeout bounds
+  # the undocumented &timeout_limit= parameter.
+  request_timeout: 5.0
+  max_request_timeout: 6.0
+  pool_connections: 50
