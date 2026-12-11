@@ -164,7 +164,33 @@ images:
   # 9 files; no migration (fb8a34b6's migrations still end at 0019, 19 files), no model call, and no setting,
   # dependency, chart or manifest change (deploy/, pyproject.toml, uv.lock and the Dockerfile are unchanged from
   # 5d3ceda8).
-  # Previous pin: re-pin sha256:ee8daefa3dc8de96a79ea1258cce6011b5a853d3835cf9aa44873a56a06cefba (publish run 180584,
+  # #105 (ADR 0021's section on concurrency, ADR 0022 live progress; #106 before it adds only the design and plan
+  # docs): a validation keeps up to `concurrency` calls in flight (validation/runs.py drive :693, validation/flights.py
+  # Flights :30); every database write stays on the run's thread and every stop drains the calls in flight. A call's
+  # price is held at dispatch and released once (agent/other_skills.py begin_skill_call :186, complete_skill_call
+  # :325, reconcile_budget :130 on every exit), and a passing provider error is re-sent up to TRANSIENT_RETRIES (2)
+  # times. A validation is bounded by run_deadline_min instead of a fixed 30 minutes (live on 2026-12-11: none, so
+  # only run_budget_usd 1.0 and the work left end it; concurrency 6). An answer that lands after its call was settled
+  # without one is read by the next validation (`recover` :632: never bought again, never over a newer judgment,
+  # `not_after` :611-620); a sent call of an ended run gets call_timeout_s + 60 s before another run closes it
+  # (agent/calls.py :222-231), and a requirement waiting on such a call is skipped and counted `waiting`
+  # (waiting_reqs :371). Live progress: a running stage merges {"progress": ...} into run_stages.detail
+  # (pipeline/stageprogress.py), served by GET /runs/live (signed in, no-store, no cookie refresh; web/app.py:521) and
+  # polled every 5 s by static/live.js while the tab is visible; a page with no run in progress is unchanged.
+  # Migration 0020_validation_call_outcome: ALTER TABLE validation_calls ADD COLUMN outcome TEXT CHECK (outcome IN
+  # ('answer', 'failure', 'none')), nullable, and the partial index validation_calls_late ON validation_calls(call_id)
+  # WHERE outcome = 'none'; old rows stay NULL (settled before 0020, final; 377 rows live, none unsettled). It CREATEs
+  # no table, so `specpulse history clear` needs no new classification (validation_calls is cleared, history.py:20).
+  # 50 files (+2 docs files in #106); c776424's migrations end at 0020 (20 files). No new setting (concurrency,
+  # run_deadline_min, call_timeout_s and run_budget_usd exist; config.py is unchanged), and no dependency, chart or
+  # manifest change (deploy/, pyproject.toml, uv.lock and the Dockerfile are unchanged from fb8a34b6). No model call at
+  # start: `recover` runs only inside a validation, which only an admin's "Validate now" or "Continue" queues.
+  # Previous pin: re-pin sha256:ad4ee54e67e13d65db4da9afd570f1d8485f3f10af06cf6a7ebeff815431705d (publish run 180874,
+  # main fb8a34b6, #104, schema 0019; tag sha-fb8a34b6c1bb3379a02746c6ff04f3127d7aa87f). 0020 is additive and the old
+  # code ignores the column: fb8a34b6 names validation_calls' columns in its one INSERT (validation/runs.py:392 there)
+  # and never selects * from it, its db.migrate() (db.py:56-76, unchanged) never compares the recorded set, and it reads
+  # run_stages.detail by key, never `progress`. So the rollback is a plain re-pin.
+  # Before it: re-pin sha256:ee8daefa3dc8de96a79ea1258cce6011b5a853d3835cf9aa44873a56a06cefba (publish run 180584,
   # main 5d3ceda8, #103, schema 0019; tag sha-5d3ceda8d14005964fc9be1b9d640c5fefcaae7f). Same schema; 5d3ceda8 only
   # writes ci_here and never reads it back (validation/evidence.py:526 there), so the rollback is a plain re-pin.
   # Before it: re-pin sha256:dd881161023d026f8c46ea5f19758fc6918823b37bd9e43402ff6c400173e9bd (publish run 180445,
@@ -268,7 +294,7 @@ images:
   # run ends it (Recreate), so time a pin away from Sunday 04:00Z.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:ad4ee54e67e13d65db4da9afd570f1d8485f3f10af06cf6a7ebeff815431705d # publish run 180874, main fb8a34b6 (#104 the CI anchor for a commit the CI's paths-ignore skipped; on top of #103 (5d3ceda8), migration 0019; tag sha-fb8a34b6c1bb3379a02746c6ff04f3127d7aa87f)
+    digest: sha256:6c94a5d3c58619ab90ba37bbd1d352c2a79b5c07a2604bac5374d602d9d927a9 # publish run 184699, main c776424 (#105 validation in parallel and live progress for runs; on top of #104 (fb8a34b6), migration 0020; tag sha-c77642457298d51b3abcde94b18d1ddaf7d303ce)
 patches:
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
