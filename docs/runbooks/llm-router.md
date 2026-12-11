@@ -2270,6 +2270,21 @@ dsh (`dsh.chifor.me`) takes every model from the router since 2026-10-19 (ailab 
   `DELETE /admin/v1/keys/key_353539972cec`, after re-issuing per the dsh runbook if dsh should keep
   working.
 
+## pi-web key (2026-12-11)
+
+pi-web (`pi.chifor.me`, ailab ADR 0045, `docs/runbooks/pi-web.md`) takes its router models with one key. No live
+configuration changed.
+
+- `key_3dfcf9522542`, `pi-web all routes (ailab pi.chifor.me, ns pi-web)`, `routes: all`, created with
+  `POST /admin/v1/keys` + reveal; expires 2027-12-11. The token is escrowed ONLY in
+  `kubernetes/apps/apps/pi-web/router-key.sops.yaml`.
+- Codex goes on `/v1/responses` with `X-Router-Route: pool-codex` (`gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`,
+  `gpt-5.6-luna`); Claude and `qwen3.8-27b` go by name on `/v1/chat/completions`.
+- Measured with this key through Pi 1.9: off the pool, `/v1/responses` refuses Pi's `prompt_cache_key` and `include`
+  (400 `UNSUPPORTED_PARAMETER`), and the pay-per-use `openai` account answered Pi's chat completions for
+  `gpt-6.1-sol`/`-terra` and `gpt-5.6-sol`/`-terra` with an upstream 400 whose body the router does not pass on.
+- Revoke with `DELETE /admin/v1/keys/key_3dfcf9522542`, after re-issuing per the pi-web runbook.
+
 ## Platform eval key (2026-10-23)
 
 The owner asked on 2026-10-22/23 for ONE generic key for every platform App eval, replacing
