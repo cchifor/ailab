@@ -53,7 +53,30 @@ pods still log in as `app` (they switch to their own roles in a later platform c
     set again by the first run that finds nothing left. Existing sessions keep their role; what they
     create is moved by the next run;
   * the role holds USAGE, CREATE on its database's public schema explicitly, and the owner's privileges
-    (CONNECT, CREATE, TEMPORARY) on its own database, so neither depends on who owns the database.
+    (CONNECT, CREATE, TEMPORARY) on its own database, so neither depends on who owns the database;
+  * PUBLIC keeps CONNECT on the harness, keycloak and hatchet databases, and gets it back if it lacks
+    it: setting OWNERSHIP_PHASE back to `transition` is the rollback of `final` below (an explicit
+    compensating grant, not a code revert).
+
+THE END OF THE TRANSITION (OWNERSHIP_PHASE=final), once keycloak's and hatchet's pods log in as
+themselves. Decision B: each connects only to its own database. Per database, GATED: only when
+nothing in it is `app`'s any more (leftovers are moved first, as above, with the membership granted
+first while `app` has a session there) AND `app` has no session in it; otherwise the run logs why,
+changes nothing else and waits for a later run:
+
+  * `ALTER ROLE app IN DATABASE <db> RESET role`, then `app`'s membership in the role is revoked
+    (every grantor's), so nobody is a member of any service role again;
+  * PUBLIC CONNECT is revoked on the database (every grantor's), after explicit replacement grants:
+    CONNECT for the owner and for pg_monitor. The CNPG metrics exporter (cnpg_metrics_exporter) and the
+    dw read-only logins are pg_monitor members WITH INHERIT; a grant to the group survives pg-sync's
+    DROP OWNED BY of a dw login, a grant to the login would not. Revoking does not end an existing
+    session: what this protects is every NEW connection;
+  * the harness database has no gate (nothing in it was ever `app`'s): PUBLIC CONNECT is revoked there
+    the same way, with CONNECT for harness and pg_monitor;
+  * a leftover that reappears later (an object handed back to `app`) is moved without granting
+    anything: `app` has no session there to protect.
+The harness's login probe runs in its own database in both phases (it never needs CONNECT on
+`postgres`, whose PUBLIC CONNECT is a platform-side change).
 
 Runs in the CNPG operand image (python 3.9 + psycopg2 2.9) as the CNPG superuser, against the
 PRIMARY (it refuses a replica). Every step is idempotent, so a re-run is a no-op and the
@@ -113,7 +136,10 @@ ATTRIBUTES = "LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATIO
 
 #: Decision B's phase (the Job sets it; anything else refuses the run before anything changes).
 PHASE_ENV = "OWNERSHIP_PHASE"
-PHASES = ("transition",)
+PHASES = ("transition", "final")
+#: Who keeps CONNECT on harness's, keycloak's and hatchet's databases once PUBLIC's is revoked, besides
+#: the owner: the CNPG metrics exporter and the dw read-only logins, through their INHERIT membership.
+CONNECT_GROUPS = ("pg_monitor",)
 #: The login keycloak's and hatchet's pods use until the platform switches them to their own roles.
 TRANSITION_MEMBER = "app"
 #: Per object, per database: a busy object waits at most LOCK_TIMEOUT, and a database's transfer stops
@@ -488,21 +514,45 @@ def app_setting(cur, database):
     return None
 
 
-def take_over(cur, spec):
-    """Decision B's transition for a `takes_over` role: its database and everything in it move from
-    TRANSITION_MEMBER (whose membership repair_members granted first), and TRANSITION_MEMBER's new
-    sessions there start as the role once nothing is left."""
+def take_over(cur, spec, phase):
+    """Decision B for a `takes_over` role. `transition`: TRANSITION_MEMBER's membership first, then its
+    database and everything in it move from TRANSITION_MEMBER, whose new sessions there start as the role
+    once nothing is left; PUBLIC keeps CONNECT. `final`: the same while the gate is closed; once nothing
+    is TRANSITION_MEMBER's and it has no session there, end_transition()."""
     name, database = spec["name"], spec["database"]
     if not database_exists(cur, database):
         log("database %s absent; %s takes it over on a later run" % (database, name))
+        # `final` on a fresh cluster: the pods are the roles already, nobody needs the membership.
+        repair_members(cur, name, transitional=(phase == "transition"))
         return
+    sessions = app_sessions(cur, database)
+    if phase == "transition" or sessions:
+        # The membership BEFORE anything moves: a session running as app keeps every privilege.
+        repair_members(cur, name, transitional=True)
     cur.execute("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = %s", (database,))
     current = cur.fetchone()[0]
     if current != name:
         cur.execute(sql.SQL("ALTER DATABASE {} OWNER TO {}").format(sql.Identifier(database), sql.Identifier(name)))
         log("database %s owner moved: %s -> %s" % (database, current, name))
     still, failed = transfer_objects(database, TRANSITION_MEMBER, name)
-    settle_setting(cur, database, name, still)
+    if phase == "final":
+        sessions = app_sessions(cur, database)
+        if not still and not sessions:
+            end_transition(cur, spec)
+        else:
+            # Nothing is re-opened: app keeps its membership if it has one (any other member is still
+            # revoked) and PUBLIC CONNECT is not touched; the setting follows settle_setting's rule.
+            log("%s: the transition does not end yet (%d objects still owned by %s, %d %s sessions connected); "
+                "the membership and PUBLIC CONNECT stay as they are until a later run" % (
+                    database, still, TRANSITION_MEMBER, sessions, TRANSITION_MEMBER))
+            cur.execute(
+                "SELECT 1 FROM pg_auth_members WHERE roleid = (SELECT oid FROM pg_roles WHERE rolname = %s) "
+                "AND member = (SELECT oid FROM pg_roles WHERE rolname = %s)", (name, TRANSITION_MEMBER))
+            repair_members(cur, name, transitional=cur.fetchone() is not None)
+            settle_setting(cur, database, name, still)
+    else:
+        ensure_public_connect(cur, database)
+        settle_setting(cur, database, name, still)
     if failed:
         raise ObjectsLeft(database, failed)
 
@@ -530,6 +580,85 @@ def settle_setting(cur, database, name, still):
         % (database, TRANSITION_MEMBER, database, name, TRANSITION_MEMBER, database))
 
 
+def public_connect_grantors(cur, database):
+    """The grantors of PUBLIC's CONNECT on `database` (a NULL ACL is the default, which grants it)."""
+    cur.execute(
+        "SELECT pg_get_userbyid(a.grantor) FROM pg_database d, "
+        "aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a "
+        "WHERE d.datname = %s AND a.grantee = 0 AND a.privilege_type = 'CONNECT' ORDER BY 1",
+        (database,),
+    )
+    return [row[0] for row in cur.fetchall()]
+
+
+def ensure_public_connect(cur, database):
+    """The transition (and the rollback of `final`): PUBLIC holds CONNECT on `database`."""
+    if not database_exists(cur, database) or public_connect_grantors(cur, database):
+        return
+    cur.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO PUBLIC").format(sql.Identifier(database)))
+    log("database %s: PUBLIC CONNECT restored (phase transition)" % database)
+
+
+def restrict_connect(cur, database, owner):
+    """`final`: CONNECT for the owner and CONNECT_GROUPS first, then PUBLIC's CONNECT revoked, each grant
+    as its own grantor (a superuser's plain REVOKE acts as the owner only)."""
+    if not database_exists(cur, database):
+        return
+    cur.execute(
+        "SELECT a.grantee FROM pg_database d, aclexplode(coalesce(d.datacl, acldefault('d', d.datdba))) a "
+        "WHERE d.datname = %s AND a.privilege_type = 'CONNECT' AND a.grantee <> 0",
+        (database,),
+    )
+    holders = {row[0] for row in cur.fetchall()}
+    for grantee in (owner,) + CONNECT_GROUPS:
+        cur.execute("SELECT oid FROM pg_roles WHERE rolname = %s", (grantee,))
+        if cur.fetchone()[0] not in holders:
+            cur.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
+                sql.Identifier(database), sql.Identifier(grantee)))
+    grantors = public_connect_grantors(cur, database)
+    if not grantors:
+        return
+    for grantor in grantors:
+        cur.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(grantor)))
+        try:
+            cur.execute(sql.SQL("REVOKE CONNECT ON DATABASE {} FROM PUBLIC").format(sql.Identifier(database)))
+        finally:
+            cur.execute("RESET ROLE")
+    log("database %s: PUBLIC CONNECT revoked; CONNECT for %s and %s" % (database, owner, " and ".join(CONNECT_GROUPS)))
+
+
+def app_sessions(cur, database):
+    cur.execute(
+        "SELECT count(*) FROM pg_stat_activity WHERE datname = %s AND usename = %s AND backend_type = 'client backend'",
+        (database, TRANSITION_MEMBER),
+    )
+    return cur.fetchone()[0]
+
+
+def end_transition(cur, spec):
+    """`final`, gate open: app's per-database setting reset, then its membership revoked, then PUBLIC
+    CONNECT restricted. Idempotent: a finished database logs nothing."""
+    name, database = spec["name"], spec["database"]
+    changed = False
+    if app_setting(cur, database) is not None:
+        cur.execute(sql.SQL("ALTER ROLE {} IN DATABASE {} RESET role").format(
+            sql.Identifier(TRANSITION_MEMBER), sql.Identifier(database)))
+        changed = True
+    cur.execute(
+        "SELECT pg_get_userbyid(grantor) FROM pg_auth_members WHERE roleid = (SELECT oid FROM pg_roles WHERE "
+        "rolname = %s) AND member = (SELECT oid FROM pg_roles WHERE rolname = %s) ORDER BY 1",
+        (name, TRANSITION_MEMBER),
+    )
+    for (grantor,) in cur.fetchall():
+        cur.execute(sql.SQL("REVOKE {} FROM {} GRANTED BY {} CASCADE").format(
+            sql.Identifier(name), sql.Identifier(TRANSITION_MEMBER), sql.Identifier(grantor)))
+        changed = True
+    if changed:
+        log("%s: the transition ended: %s's setting reset, its membership revoked" % (database, TRANSITION_MEMBER))
+    repair_members(cur, name)
+    restrict_connect(cur, database, name)
+
+
 def ensure_group(cur, name):
     cur.execute("SELECT 1 FROM pg_roles WHERE rolname = %s", (name,))
     if cur.fetchone() is None:
@@ -539,31 +668,35 @@ def ensure_group(cur, name):
         log("group role %s present (its attributes belong to its migration)" % name)
 
 
-def reconcile_harness(conn, cur, password, valid_days):
+def reconcile_harness(conn, cur, password, valid_days, phase):
     valid_until = (datetime.now(timezone.utc) + timedelta(days=valid_days)).isoformat()
     role = sql.Identifier(ROLE)
 
-    def renew():
-        # Before the login probe: an expired role must log in again with its own password.
+    def before_probe():
+        # Before the login probe: an expired role must log in again with its own password, and the
+        # probe logs in to the harness database (never `postgres`), so it must exist and be harness's.
         cur.execute(sql.SQL("ALTER ROLE {} VALID UNTIL %s").format(role), (valid_until,))
         log("role %s valid until %s (%d days)" % (ROLE, valid_until, valid_days))
+        cur.execute("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = %s", (DATABASE,))
+        row = cur.fetchone()
+        if row is None:
+            cur.execute(sql.SQL("CREATE DATABASE {} OWNER {}").format(sql.Identifier(DATABASE), role))
+            log("database %s created, owner %s" % (DATABASE, ROLE))
+        elif row[0] != ROLE:
+            cur.execute(sql.SQL("ALTER DATABASE {} OWNER TO {}").format(sql.Identifier(DATABASE), role))
+            log("database %s owner repaired: %s -> %s" % (DATABASE, row[0], ROLE))
+        else:
+            log("database %s present, owner %s" % (DATABASE, ROLE))
 
-    ensure_login_role(conn, cur, ROLE, ATTRIBUTES, password, lambda: "postgres", renew)
+    ensure_login_role(conn, cur, ROLE, ATTRIBUTES, password, lambda: DATABASE, before_probe)
     repair_memberships(cur, ROLE, {})
-
-    cur.execute("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = %s", (DATABASE,))
-    row = cur.fetchone()
-    if row is None:
-        cur.execute(sql.SQL("CREATE DATABASE {} OWNER {}").format(sql.Identifier(DATABASE), role))
-        log("database %s created, owner %s" % (DATABASE, ROLE))
-    elif row[0] != ROLE:
-        cur.execute(sql.SQL("ALTER DATABASE {} OWNER TO {}").format(sql.Identifier(DATABASE), role))
-        log("database %s owner repaired: %s -> %s" % (DATABASE, row[0], ROLE))
+    if phase == "final":
+        restrict_connect(cur, DATABASE, ROLE)
     else:
-        log("database %s present, owner %s" % (DATABASE, ROLE))
+        ensure_public_connect(cur, DATABASE)
 
 
-def reconcile_service(conn, cur, spec, password):
+def reconcile_service(conn, cur, spec, password, phase):
     name, database = spec["name"], spec["database"]
     # The groups first: an owner may migrate from base the moment it exists.
     for group in spec["groups"]:
@@ -575,12 +708,13 @@ def reconcile_service(conn, cur, spec, password):
         lambda: repair_database_privileges(cur, name, database),
     )
     repair_memberships(cur, name, spec["memberships"])
-    # Decision B's transition: the membership first, BEFORE anything moves.
-    repair_members(cur, name, transitional=spec["takes_over"])
+    if not spec["takes_over"]:
+        repair_members(cur, name)
     if spec["schema_grantees"] and database_exists(cur, database):
         grant_schema(database, spec["schema_grantees"])
     if spec["takes_over"]:
-        take_over(cur, spec)
+        # Decision B: the membership (take_over grants it BEFORE anything moves), the move, the gate.
+        take_over(cur, spec, phase)
 
 
 def failure_text(exc):
@@ -653,11 +787,11 @@ def main():
     failures = []
     work = []
     if harness_password:
-        work.append((ROLE, lambda: reconcile_harness(conn, cur, harness_password, valid_days)))
+        work.append((ROLE, lambda: reconcile_harness(conn, cur, harness_password, valid_days, phase)))
     for spec in SERVICE_ROLES:
         if passwords[spec["name"]]:
             work.append((spec["name"],
-                         lambda spec=spec: reconcile_service(conn, cur, spec, passwords[spec["name"]])))
+                         lambda spec=spec: reconcile_service(conn, cur, spec, passwords[spec["name"]], phase)))
     for name, reconcile in work:
         try:
             reconcile()

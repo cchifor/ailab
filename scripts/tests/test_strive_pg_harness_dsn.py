@@ -229,7 +229,7 @@ class OwnershipPhase(unittest.TestCase):
     table hatchet creates is readable by the dw read-only roles at once (also while pg-sync is
     suspended in the cutover window). keycloak is never a pg-sync database."""
 
-    PHASE = "transition"
+    PHASE = "final"
     GRANTORS = "airlock=airlock_owner workflow=workflow_owner hatchet=hatchet"
 
     def test_job_names_its_phase(self):
