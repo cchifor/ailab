@@ -56,6 +56,13 @@
 #  20. drift of the transition state (the membership's options, an extra member, the database handed
 #      back to app as the old init Job did, the per-database setting) is repaired by the next run.
 #  21. OWNERSHIP_PHASE unset or unknown refuses the run before anything changes.
+#  22. a per-database setting that is there while app still owns something (drifted to another role,
+#      or the role's own) is RESET, never set: a session started as the role could not read app's
+#      objects. It is SET again only once nothing there is app's.
+#  23. an unexpected error on one object (not a lock or a vanished object) is logged with the role,
+#      the object and the SQLSTATE and message, never the statement; that object stays app's for the
+#      next run, the other objects still move, the roles after it are still reconciled, and the run
+#      exits non-zero naming the role.
 # Requires docker (the manifests CI job has it). Exit non-zero on the first broken expectation.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -590,6 +597,54 @@ srun || fail "transition: run after the refusals"
 [ "$(rattrs hatchet)" = "$LOGIN_NOBYPASS" ] || fail "hatchet not repaired after the refusals"
 echo "21: OWNERSHIP_PHASE unset or unknown -> refused, nothing changed"
 
+# 22. a setting while app still owns something is RESET, never set to the role
+kq keycloak "CREATE TABLE drift_left (id int); ALTER TABLE drift_left OWNER TO app"
+q "ALTER ROLE app IN DATABASE keycloak SET role = 'hatchet'"
+"$BIN/psql" -h /tmp -U postgres -d keycloak -qtAc "BEGIN; LOCK TABLE drift_left IN ACCESS SHARE MODE; SELECT pg_sleep(60); COMMIT;" >/dev/null 2>&1 &
+HOLD=$!
+drift_locks() { kq keycloak "SELECT count(*) FROM pg_locks l JOIN pg_class c ON c.oid=l.relation WHERE c.relname='drift_left'"; }
+for _ in $(seq 1 150); do [ "$(drift_locks)" -ge 1 ] && break; sleep 0.2; done
+[ "$(drift_locks)" -ge 1 ] || fail "test setup: the holder never took drift_left"
+srun || { cat /tmp/run.$N >&2; fail "setting drift with a leftover: run"; }
+expect $N "keycloak: drift_left busy"
+expect $N "keycloak: app's setting in keycloak reset (it was role=hatchet) while 3 objects are still owned by app"
+[ -z "$(app_setting keycloak)" ] || fail "a drifted setting survived, or was repaired to the role, while app still owns objects: '$(app_setting keycloak)'"
+q "ALTER ROLE app IN DATABASE keycloak SET role = 'keycloak'"
+srun || { cat /tmp/run.$N >&2; fail "the role's own setting with a leftover: run"; }
+expect $N "keycloak: app's setting in keycloak reset (it was role=keycloak) while 3 objects are still owned by app"
+[ -z "$(app_setting keycloak)" ] || fail "the role's setting was kept while app still owns objects: '$(app_setting keycloak)'"
+kill "$HOLD" 2>/dev/null || true
+q "SELECT pg_terminate_backend(pid) FROM pg_stat_activity WHERE query LIKE '%pg_sleep(60)%' AND pid <> pg_backend_pid()" >/dev/null
+wait "$HOLD" 2>/dev/null || true
+for _ in $(seq 1 150); do [ "$(drift_locks)" = 0 ] && break; sleep 0.2; done
+srun || { cat /tmp/run.$N >&2; fail "setting drift: run after the leftover is free"; }
+[ "$(relowner keycloak drift_left)" = keycloak ] || fail "drift_left not moved"
+[ "$(app_setting keycloak)" = "role=keycloak" ] || fail "the setting did not come back once nothing is app's: '$(app_setting keycloak)'"
+echo "22: a setting while app still owns something -> RESET (drifted or the role's own); SET again once nothing is app's"
+
+# 23. an unexpected error on one object: logged and left, the rest moves, later roles reconciled, exit non-zero
+kq keycloak "CREATE TABLE poison (id int); ALTER TABLE poison OWNER TO app; CREATE TABLE fine_left (id int); ALTER TABLE fine_left OWNER TO app"
+kq keycloak "CREATE FUNCTION poison_guard() RETURNS event_trigger LANGUAGE plpgsql AS \$f\$ DECLARE r record; BEGIN
+  FOR r IN SELECT * FROM pg_event_trigger_ddl_commands() LOOP
+    IF r.object_identity = 'public.poison' THEN RAISE EXCEPTION 'poisoned for the test'; END IF;
+  END LOOP; END \$f\$; CREATE EVENT TRIGGER poison_guard ON ddl_command_end EXECUTE FUNCTION poison_guard()"
+q "ALTER ROLE hatchet CREATEDB"
+if srun; then fail "a run with an object it could not move must exit non-zero"; fi
+expect $N "keycloak: TABLE poison could not be moved (SQLSTATE P0001: poisoned for the test); left with app for the next run"
+expect $N "role keycloak: reconciliation failed (1 object in keycloak could not be moved: TABLE poison)"
+expect $N "done with 1 failure: keycloak"
+grep "could not be moved" /tmp/run.$N | grep -qiE "ALTER|OWNER TO" && { cat /tmp/run.$N >&2; fail "a failure line quotes the statement"; }
+[ "$(relowner keycloak poison)" = app ] || fail "the poisoned table moved"
+[ "$(relowner keycloak fine_left)" = keycloak ] || fail "the other objects did not move past the failing one"
+[ -z "$(app_setting keycloak)" ] || fail "app's setting in keycloak with an object left: '$(app_setting keycloak)'"
+[ "$(rattrs hatchet)" = "$LOGIN_NOBYPASS" ] || fail "hatchet (after the failing role) not reconciled: $(rattrs hatchet)"
+kq keycloak "DROP EVENT TRIGGER poison_guard; DROP FUNCTION poison_guard()"
+srun || { cat /tmp/run.$N >&2; fail "the run after the poison is gone"; }
+[ "$(relowner keycloak poison)" = keycloak ] || fail "the poisoned table was not moved by the next run"
+[ "$(app_setting keycloak)" = "role=keycloak" ] || fail "the setting did not come back after the failure cleared"
+grep -q "failure" /tmp/run.$N && { cat /tmp/run.$N >&2; fail "a clean run reported a failure"; }
+echo "23: an unexpected per-object error -> logged without the statement, left for the next run, the rest moved, later roles reconciled, exit non-zero naming the role"
+
 # 8. no password anywhere it can be read
 for pw in "$PW1" "$PW2" "$KC1" "$KC2" "$HT1" "$AO1" "$WO1"; do
   if grep -l -F -- "$pw" /tmp/run.* /tmp/pg.log >/dev/null 2>&1; then
@@ -614,4 +669,4 @@ chmod 755 "$WORK"; chmod 644 "$WORK/bootstrap.py" "$WORK/driver.sh"
 
 # The image's own user (uid 26, postgres): initdb refuses root. /w is read-only.
 docker run --rm -u 26:999 -v "$HOSTWORK:/w:ro" --entrypoint bash "$IMAGE" /w/driver.sh
-echo "test-strive-pg-harness-bootstrap: OK (absent/short Secret, create, VALID UNTIL renewal, no-op re-run, drift repair, rotation, adopt, no password in logs; service roles: groups first, own-database CONNECT only, schema grants, drift, delegated grants, rotation, per-role skip, per-role failure; keycloak/hatchet transition: membership first, per-object move with retry, SET role gated, drift, phase refused)"
+echo "test-strive-pg-harness-bootstrap: OK (absent/short Secret, create, VALID UNTIL renewal, no-op re-run, drift repair, rotation, adopt, no password in logs; service roles: groups first, own-database CONNECT only, schema grants, drift, delegated grants, rotation, per-role skip, per-role failure; keycloak/hatchet transition: membership first, per-object move with retry, SET role gated, drift, phase refused, setting RESET while app owns something, per-object failure isolated)"
