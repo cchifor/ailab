@@ -1,9 +1,45 @@
 #!/bin/sh
-# Managed by Ansible (registry_zot). certbot deploy hook: copy the renewed LE cert into zot's
-# cert dir + reload the service. Runs after every successful issue/renew (certbot systemd timer).
+# Managed by Ansible (registry_zot). certbot deploy hook: copy the renewed LE cert into zot's cert dir.
+# Runs after every successful issue/renew (certbot systemd timer), and once from the role on first install.
+#
+# It NEVER restarts or reloads zot. zot.service cannot reload (CanReload=no), so the old
+# `systemctl try-reload-or-restart` was a full restart, and every zot start re-parses all storage into the
+# metaDB before :443 opens (~19 min on 11-17, 25-30 min at today's size; docs/runbooks/registry-cache.md).
+# zot v2.1.23+ swaps the pair in place by itself: TlsConfigWatcher watches tls.crt and tls.key (fsnotify,
+# 150 ms debounce, a stat fallback in GetCertificate), and a pair that does not load yet (cert copied, key
+# not) is refused while the previous pair keeps serving (pkg/api/tls_config_watcher.go ReloadCertificate).
+#
+# Instead of restarting, it checks that zot serves the new certificate. Each probe is bounded by `timeout`
+# (s_client has no handshake deadline of its own, and certbot runs deploy hooks synchronously), so the whole
+# check takes at most tries x (probe timeout + pause) = 12 x (5 + 5) s = 2 min. If zot still serves an older
+# certificate, or does not answer, the hook exits 1 and certbot logs a failed deploy hook. The old certificate
+# stays valid for ~30 more days, time to plan a restart in a window instead of taking an unplanned outage now.
+# The probe dials 127.0.0.1 because config.json.j2 binds zot to 0.0.0.0 (a test pins that pairing).
 set -e
 LIVE="/etc/letsencrypt/live/{{ registry_zot_hostname }}"
-install -o {{ registry_zot_user }} -g {{ registry_zot_group }} -m 0644 "$LIVE/fullchain.pem" "{{ registry_zot_config_dir }}/certs/tls.crt"
-install -o {{ registry_zot_user }} -g {{ registry_zot_group }} -m 0640 "$LIVE/privkey.pem"   "{{ registry_zot_config_dir }}/certs/tls.key"
-# zot hot-reloads on cert-file change; restart as a guaranteed fallback.
-systemctl try-reload-or-restart zot.service || true
+CERTS="{{ registry_zot_config_dir }}/certs"
+install -o {{ registry_zot_user }} -g {{ registry_zot_group }} -m 0644 "$LIVE/fullchain.pem" "$CERTS/tls.crt"
+install -o {{ registry_zot_user }} -g {{ registry_zot_group }} -m 0640 "$LIVE/privkey.pem"   "$CERTS/tls.key"
+
+# First install: zot is not running yet; the role's `restart zot` handler starts it with this pair.
+systemctl is-active --quiet zot.service || exit 0
+
+want=$(openssl x509 -in "$CERTS/tls.crt" -noout -fingerprint -sha256)
+tries=${ZOT_CERT_VERIFY_TRIES:-12}
+pause=${ZOT_CERT_VERIFY_PAUSE:-5}
+probe=${ZOT_CERT_PROBE_TIMEOUT:-5}
+i=0
+while [ "$i" -lt "$tries" ]; do
+  got=$(timeout "$probe" openssl s_client -connect 127.0.0.1:{{ registry_zot_port }} -servername {{ registry_zot_hostname }} </dev/null 2>/dev/null \
+    | openssl x509 -noout -fingerprint -sha256 2>/dev/null) || got=""
+  if [ "$got" = "$want" ]; then
+    echo "zot-cert-deploy: zot serves the renewed certificate ($want)"
+    exit 0
+  fi
+  i=$((i + 1))
+  sleep "$pause"
+done
+echo "zot-cert-deploy: zot still serves another certificate (or no answer) ~2 min after the copy (want $want, got ${got:-no answer})." >&2
+echo "zot-cert-deploy: NOT restarting (a restart is a 25-30 min outage). Check 'journalctl -u zot' for" >&2
+echo "zot-cert-deploy: 'failed to load certificate and key pair', then plan a restart in a window." >&2
+exit 1
