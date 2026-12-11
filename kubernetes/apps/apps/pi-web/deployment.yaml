@@ -1,0 +1,115 @@
+# pi-web (https://github.com/agegr/pi-web, MIT) at https://pi.chifor.me: a browser UI over the Pi coding
+# agent (@earendil-works/pi-coding-agent). ADR 0045; docs/runbooks/pi-web.md.
+#
+# The upstream image, unmodified, pinned by tag AND digest (Renovate follows the tag). What this repo adds
+# is configuration: the seed-config init container merges the three llm-router providers into Pi's
+# models.json on every boot, and networkpolicy.yaml decides what the agent can reach.
+#
+# ONE REPLICA, Recreate. pi-web keeps its sessions, terminals and SSE streams in one process and locks its
+# files with proper-lockfile; two processes over one home directory is not a supported shape.
+#
+# NO PI_WEB_PASSWORD. pi-web's own login is one shared password that identifies nobody. The per-person gate
+# is Cloudflare Access with the Authelia identity provider (kubernetes/infra/cloudflare/access.tf, the same
+# posture as dsh), and the NetworkPolicy admits only the edge's cloudflared and edge-proxy pods.
+#
+# NO CLUSTER CREDENTIALS. The agent runs shell commands; this pod gets no ServiceAccount token
+# (automountServiceAccountToken: false) and no Gitea credentials (design non-goal).
+#
+# CLAUDE is blocked in networkpolicy.yaml, not here: Pi 1.9 cannot disable its built-in "Anthropic
+# (Claude Pro/Max)" sign-in, so the pod cannot reach Anthropic's addresses at all.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: pi-web
+  labels: { app: pi-web }
+spec:
+  replicas: 1
+  strategy: { type: Recreate }
+  selector: { matchLabels: { app: pi-web } }
+  template:
+    metadata:
+      labels: { app: pi-web }
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false # no *_SERVICE_HOST variables in the agent's shell
+      terminationGracePeriodSeconds: 30
+      securityContext:
+        runAsUser: 1000 # the image's `node` user
+        runAsGroup: 1000
+        fsGroup: 1000 # owns the iSCSI volume and makes the 0440 router-key Secret readable
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile: { type: RuntimeDefault }
+      initContainers:
+        # Merge the llm-router providers into ~/.pi/agent/models.json and fill in default settings only
+        # where absent (seed/seed-config.mjs). An unparseable file stops the pod here rather than being
+        # overwritten: fix it on the volume (docs/runbooks/pi-web.md).
+        - name: seed-config
+          image: ghcr.io/agegr/pi-web:0.22.0@sha256:ecbf8a0fce42161d3b2aadbc9818953bb86e9e212e8cb5ce1d99567f433fd5ca
+          command: ["node", "/seed/seed-config.mjs", "/home/node/.pi/agent", "/seed"]
+          volumeMounts:
+            - { name: home, mountPath: /home/node }
+            - { name: seed, mountPath: /seed, readOnly: true }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { cpu: 200m, memory: 128Mi }
+      containers:
+        - name: pi-web
+          image: ghcr.io/agegr/pi-web:0.22.0@sha256:ecbf8a0fce42161d3b2aadbc9818953bb86e9e212e8cb5ce1d99567f433fd5ca
+          ports:
+            - { containerPort: 30141, name: http, protocol: TCP }
+          env:
+            # pi-web refuses API requests whose Host is not listed: the tunnel and the edge proxy both pass
+            # Host: pi.chifor.me through unchanged.
+            - { name: PI_WEB_ALLOWED_HOSTS, value: "pi.chifor.me" }
+            # pi-web shuts itself down after 10 idle minutes by default (a desktop app's behaviour); here
+            # that would only restart the pod.
+            - { name: PI_WEB_IDLE_TIMEOUT_MS, value: "0" }
+            # The image cannot update itself; upgrades are Renovate PRs to the pin above.
+            - { name: PI_WEB_SKIP_VERSION_CHECK, value: "1" }
+            - { name: NEXT_TELEMETRY_DISABLED, value: "1" }
+          volumeMounts:
+            - { name: home, mountPath: /home/node }
+            # The llm-router key, read by Pi per request through models.json's `!cat` apiKey command. A file,
+            # not an env var, keeps it out of the process environment; the agent can still read it, as it
+            # can read auth.json (docs/runbooks/pi-web.md, "What the agent can see").
+            - { name: router-key, mountPath: /run/secrets/pi-web, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+            - { name: next-cache, mountPath: /app/.next/cache }
+          securityContext:
+            runAsNonRoot: true
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: { drop: [ALL] }
+          # tcpSocket, not httpGet: pi-web answers a request whose Host is not in PI_WEB_ALLOWED_HOSTS with
+          # 403, and kubelet's probe carries the pod IP as Host.
+          startupProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 5
+            failureThreshold: 36 # 3 minutes: the first boot builds the model runtime and loads extensions
+          readinessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 10
+          livenessProbe:
+            tcpSocket: { port: http }
+            periodSeconds: 20
+            failureThreshold: 6
+          resources:
+            # The agent runs builds and tests in this container; start here and tune from real sessions.
+            requests: { cpu: 250m, memory: 1Gi }
+            limits: { cpu: "2", memory: 4Gi }
+      volumes:
+        - name: home
+          persistentVolumeClaim: { claimName: pi-web-home }
+        - name: seed
+          configMap: { name: pi-web-seed }
+        - name: router-key
+          secret: { secretName: pi-web-router-key, defaultMode: 0440 }
+        - name: tmp
+          emptyDir: { sizeLimit: 2Gi }
+        - name: next-cache
+          emptyDir: { sizeLimit: 512Mi }

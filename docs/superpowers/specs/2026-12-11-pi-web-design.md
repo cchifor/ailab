@@ -144,7 +144,7 @@ Listed in `kubernetes/apps/apps/kustomization.yaml`. No new Flux Kustomization i
 - **Ingress:** only the `edge` namespace's `cloudflared` and `edge-proxy` pods, on 30141 (as dsh).
 - **Egress:**
   - DNS to kube-dns.
-  - TCP 443 to `192.168.0.51/32`, the edge VIP, for `router.chifor.me`.
+  - TCP 8443 to the `edge` namespace's `edge-proxy` pods, for `router.chifor.me`. Pods resolve that name to the VIP, and Cilium turns the connect into one to an edge-proxy pod, so a rule naming the VIP's address never matches (`kubernetes/apps/apps/edge/proxy/cluster-egress.yaml`, `scripts/edge/audit-cluster-callers.py`). *(Corrected during implementation; the first draft said `192.168.0.51/32:443`.)*
   - TCP 443 and 80 to `0.0.0.0/0`, with dsh's private and special ranges excepted, **and also Anthropic's `160.79.104.0/23` and `153.61.224.0/22`**.
 - The cluster is IPv4-only (*builder confirms*), so the IPv6 range has no path. If it does have one, deny it too.
 - **Effect:**

@@ -1,0 +1,77 @@
+# pi-web runs model-generated shell commands and holds the owner's subscription sign-ins, so: default-deny
+# both ways, only the edge in, and a short list out.
+#
+# THIS IS WHERE "CLAUDE ONLY THROUGH llm-router" IS ENFORCED (ADR 0045). Pi 1.9 ships a built-in
+# "Anthropic (Claude Pro/Max)" sign-in that no setting or extension can remove (pi provider-composer.ts
+# falls back to the built-in OAuth), and the tunnel routes pi.chifor.me straight to this Service, past the
+# edge proxy. So the pod simply cannot reach Anthropic: the sign-in's token exchange
+# (https://platform.claude.com/v1/oauth/token) and every api.anthropic.com call fail, from the UI and from
+# the agent's own shell alike. Claude models are reached through llm-router instead.
+#
+# The ranges are Anthropic's published INBOUND addresses for the Claude API, Claude Console and claude.ai:
+# https://platform.claude.com/docs/en/api/ip-addresses (read 2026-12-11). On that date platform.claude.com,
+# api.anthropic.com, console.anthropic.com and claude.ai all resolved to 160.79.104.10. Anthropic says the
+# addresses do not change without notice; if a name ever resolves outside these ranges, add the range here
+# (the runbook's verification re-resolves them). The IPv6 range (2607:6bc0::/48) has no path: the cluster is
+# IPv4-only, and this policy admits no IPv6 egress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pi-web-default-deny
+spec:
+  podSelector: { matchLabels: { app: pi-web } }
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: pi-web-allow
+spec:
+  podSelector: { matchLabels: { app: pi-web } }
+  policyTypes: [Ingress, Egress]
+  ingress:
+    # The tunnel (cloudflared) and the edge proxy's direct listener; nothing else in the cluster.
+    - from:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: edge } }
+          podSelector: { matchLabels: { app.kubernetes.io/name: cloudflared } }
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: edge } }
+          podSelector: { matchLabels: { app.kubernetes.io/name: edge-proxy } }
+      ports:
+        - { port: 30141, protocol: TCP }
+  egress:
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: kube-system } }
+          podSelector: { matchLabels: { k8s-app: kube-dns } }
+      ports:
+        - { port: 53, protocol: UDP }
+        - { port: 53, protocol: TCP }
+    # llm-router. router.chifor.me resolves to the edge VIP in pods (Talos static hosts,
+    # kubernetes/edge/lan-hosts.json `cluster_hosts`), and Cilium turns that connect into one to an
+    # edge-proxy pod on 8443, so the grant is the pod, not the VIP's address
+    # (kubernetes/apps/apps/edge/proxy/cluster-egress.yaml; scripts/edge/audit-cluster-callers.py).
+    - to:
+        - namespaceSelector: { matchLabels: { kubernetes.io/metadata.name: edge } }
+          podSelector: { matchLabels: { app.kubernetes.io/name: edge-proxy } }
+      ports:
+        - { port: 8443, protocol: TCP }
+    # The internet on 443/80, for the subscriptions signed in here (ChatGPT/Codex, Copilot, Google, ...),
+    # package registries and git hosts. Never the LAN or the cluster, and never Anthropic.
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8          # cluster pods 10.244/16, services 10.96/12, QNAP NFS 10.55.0.254
+              - 172.16.0.0/12
+              - 192.168.0.0/16      # the home LAN: Proxmox hosts, k8s nodes, cloudlab, everything
+              - 169.254.0.0/16      # link-local, which is also cloud-metadata
+              - 127.0.0.0/8
+              - 100.64.0.0/10
+              - 0.0.0.0/8
+              - 224.0.0.0/4         # multicast
+              - 240.0.0.0/4         # reserved
+              - 198.18.0.0/15       # benchmarking (RFC 2544)
+              - 160.79.104.0/23     # Anthropic: Claude API, Console, claude.ai (ADR 0045)
+              - 153.61.224.0/22     # Anthropic: Claude API, Console, claude.ai (ADR 0045)
+      ports:
+        - { port: 443, protocol: TCP }
+        - { port: 80, protocol: TCP }

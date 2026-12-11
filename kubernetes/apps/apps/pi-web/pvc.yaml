@@ -1,0 +1,15 @@
+# The whole home directory: ~/.pi/agent (auth.json with the owner's subscription sign-ins, models.json,
+# settings.json, sessions/, installed extensions), ~/pi-cwd (new-session directories), ~/.agents/skills,
+# and whatever the agent clones. Mounted at /home/node, the image's HOME, so session records keep the same
+# absolute working-directory paths across restarts and upgrades.
+#
+# qnap-iscsi, not local-path: Retain, and not pinned to one node, so the pod can move when a node drains
+# (the estate keeps app state there: gitea, relay). Losing it costs re-signing-in and the session history.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: pi-web-home
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: qnap-iscsi
+  resources: { requests: { storage: 20Gi } }
