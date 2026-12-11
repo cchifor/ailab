@@ -19,6 +19,27 @@
 #   8. no password ever appears in the script's output or in the server log, although the server
 #      logs EVERY statement (log_statement = all): the session silences logging, and the server only
 #      ever receives a SCRAM verifier.
+# The platform's service roles (program-cutover D4 decisions A and B), managed by the SAME script:
+#   9. their databases not created yet (a fresh cluster: this Job before the platform's init Job):
+#      the group roles the migrations expect (airlock_admin, workflow_admin, workflow_app) and the
+#      four login roles are created, with exactly their attributes and memberships; the database
+#      grants are deferred, not failed.
+#  10. the databases exist: each role holds exactly CONNECT on its own database and nothing on any
+#      other; the owners hold USAGE, CREATE on their database's public schema and workflow_admin
+#      holds it in `workflow`; each role logs in to its own database; workflow_owner can hand a
+#      function to workflow_admin (migration 0036) and SET ROLE to it. With PUBLIC CONNECT revoked
+#      everywhere, each role still reaches its own database and no other.
+#  11. a re-run is a no-op (verifiers unchanged, "password kept").
+#  12. drift (attributes, VALID UNTIL, memberships of and in the roles, a membership granted by
+#      another grantor, database privileges, the schema grants) is repaired by the next run.
+#  13. rotation of one role's password leaves the others untouched.
+#  14. an absent Secret skips exactly that role (its drift stays), and the others are still
+#      reconciled; a short password refuses the whole run before anything changes.
+#  15. an unexpected grant whose ADMIN or GRANT option was already used to delegate onward
+#      (memberships of and in the roles, workflow_owner's own group, database privileges) is revoked
+#      with what it delegated (CASCADE); the own-database CONNECT keeps no grant option.
+#  16. one role's failure does not stop the others: they are reconciled, and the run exits non-zero
+#      naming the failed role.
 # Requires docker (the manifests CI job has it). Exit non-zero on the first broken expectation.
 set -euo pipefail
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -164,8 +185,225 @@ grep -q 'is reserved' /tmp/pg.log || fail "test setup: the server did not log th
 grep -q 'SCRAM-SHA-256' /tmp/pg.log && fail "a failed password statement wrote its verifier to the server log"
 echo "7b: failed password statement -> nothing of it in the server log"
 
+# ---- the platform's service roles ------------------------------------------------------------
+KC1="keycloak-first-0123456789abcdef"; KC2="keycloak-second-fedcba9876543210"
+HT1="hatchet-first-0123456789abcdef"
+AO1="airlock-owner-first-0123456789ab"
+WO1="workflow-owner-first-0123456789a"
+SERVICE_ROLES="keycloak hatchet airlock_owner workflow_owner"
+srun() { # srun [VAR=value ...] ; the four service passwords plus the harness's, overridable per call
+  N=$((N + 1))
+  env HARNESS_PASSWORD="$PW1" KEYCLOAK_PASSWORD="$KC1" HATCHET_PASSWORD="$HT1" \
+    AIRLOCK_OWNER_PASSWORD="$AO1" WORKFLOW_OWNER_PASSWORD="$WO1" "$@" python3 -u /w/bootstrap.py >/tmp/run.$N 2>&1
+}
+# login, superuser, bypassrls, createdb, createrole, replication, inherit, VALID UNTIL
+rattrs() { q "SELECT concat_ws(',', rolcanlogin::text, rolsuper::text, rolbypassrls::text, rolcreatedb::text, rolcreaterole::text, rolreplication::text, rolinherit::text, coalesce(rolvaliduntil::text, 'null')) FROM pg_roles WHERE rolname='$1'"; }
+# memberships OF the role: group:admin:inherit:set
+member_of() { q "SELECT string_agg(r.rolname||':'||m.admin_option||':'||m.inherit_option||':'||m.set_option, ' ' ORDER BY r.rolname) FROM pg_auth_members m JOIN pg_roles r ON r.oid=m.roleid WHERE m.member='$1'::regrole"; }
+# members IN the role
+members_in() { q "SELECT count(*) FROM pg_auth_members WHERE roleid='$1'::regrole"; }
+# explicit database privileges of the role, everywhere: datname:privilege
+# ...with `*` after a privilege held WITH GRANT OPTION
+dbacl() { q "SELECT coalesce(string_agg(d.datname||':'||a.privilege_type||CASE WHEN a.is_grantable THEN '*' ELSE '' END, ' ' ORDER BY d.datname, a.privilege_type), '') FROM pg_database d, aclexplode(d.datacl) a WHERE a.grantee='$1'::regrole"; }
+# explicit schema privileges on public in <db> for <role>
+schacl() { $PSQL -d "$1" -c "SELECT coalesce(string_agg(a.privilege_type, ',' ORDER BY a.privilege_type), '') FROM pg_namespace n, aclexplode(n.nspacl) a WHERE n.nspname='public' AND a.grantee='$2'::regrole"; }
+slogin() { PGPASSWORD="$2" "$BIN/psql" -h 127.0.0.1 -U "$1" -d "$3" -qtAc "SELECT current_user" 2>/dev/null; }
+sverifier() { q "SELECT rolpassword FROM pg_authid WHERE rolname='$1'"; }
+LOGIN_NOBYPASS="true,false,false,false,false,false,true,infinity"
+LOGIN_BYPASS="true,false,true,false,false,false,true,infinity"
+
+# 9. a fresh cluster: this Job runs before the platform's init Job has created the databases
+q "DROP DATABASE IF EXISTS harness_reserved"
+srun || { cat /tmp/run.$N >&2; fail "service roles: first run"; }
+for r in $SERVICE_ROLES; do expect $N "role $r created"; done
+for g in airlock_admin workflow_admin workflow_app; do expect $N "group role $g created"; done
+expect $N "database workflow absent"
+[ "$(rattrs keycloak)" = "$LOGIN_NOBYPASS" ] || fail "keycloak attributes: $(rattrs keycloak)"
+[ "$(rattrs hatchet)" = "$LOGIN_NOBYPASS" ] || fail "hatchet attributes: $(rattrs hatchet)"
+[ "$(rattrs airlock_owner)" = "$LOGIN_BYPASS" ] || fail "airlock_owner attributes: $(rattrs airlock_owner)"
+[ "$(rattrs workflow_owner)" = "$LOGIN_BYPASS" ] || fail "workflow_owner attributes: $(rattrs workflow_owner)"
+# The groups exactly as migrations 0001 (workflow) and 0002 (airlock) create them.
+[ "$(rattrs airlock_admin)" = "false,false,true,false,false,false,true,null" ] || fail "airlock_admin attributes: $(rattrs airlock_admin)"
+[ "$(rattrs workflow_admin)" = "false,false,true,false,false,false,true,null" ] || fail "workflow_admin attributes: $(rattrs workflow_admin)"
+[ "$(rattrs workflow_app)" = "false,false,false,false,false,false,true,null" ] || fail "workflow_app attributes: $(rattrs workflow_app)"
+for r in keycloak hatchet airlock_owner; do [ -z "$(member_of $r)" ] || fail "$r holds memberships: $(member_of $r)"; done
+[ "$(member_of workflow_owner)" = "workflow_admin:false:true:true" ] || fail "workflow_owner memberships: $(member_of workflow_owner)"
+for r in $SERVICE_ROLES; do
+  [ -z "$(dbacl $r)" ] || fail "$r holds database privileges before its database exists: $(dbacl $r)"
+  case "$(sverifier $r)" in SCRAM-SHA-256\$*) ;; *) fail "$r's stored password is not a SCRAM verifier" ;; esac
+  grep -q -F -- "$(sverifier $r)" /tmp/pg.log && fail "$r's SCRAM verifier reached the statement log"
+done
+echo "9: fresh cluster -> groups and the four roles created exactly; database grants deferred"
+
+# 10. the platform's init Job has created the databases (OWNER app)
+for d in keycloak hatchet airlock workflow; do q "CREATE DATABASE $d OWNER app"; done
+srun || { cat /tmp/run.$N >&2; fail "service roles: run with the databases present"; }
+[ "$(dbacl keycloak)" = "keycloak:CONNECT" ] || fail "keycloak database privileges: $(dbacl keycloak)"
+[ "$(dbacl hatchet)" = "hatchet:CONNECT" ] || fail "hatchet database privileges: $(dbacl hatchet)"
+[ "$(dbacl airlock_owner)" = "airlock:CONNECT" ] || fail "airlock_owner database privileges: $(dbacl airlock_owner)"
+[ "$(dbacl workflow_owner)" = "workflow:CONNECT" ] || fail "workflow_owner database privileges: $(dbacl workflow_owner)"
+[ "$(schacl airlock airlock_owner)" = "CREATE,USAGE" ] || fail "airlock_owner on airlock.public: $(schacl airlock airlock_owner)"
+[ "$(schacl workflow workflow_owner)" = "CREATE,USAGE" ] || fail "workflow_owner on workflow.public: $(schacl workflow workflow_owner)"
+[ "$(schacl workflow workflow_admin)" = "CREATE,USAGE" ] || fail "workflow_admin on workflow.public: $(schacl workflow workflow_admin)"
+[ -z "$(schacl airlock airlock_admin)" ] || fail "airlock_admin needs no schema grant: $(schacl airlock airlock_admin)"
+[ "$(slogin keycloak "$KC1" keycloak)" = keycloak ] || fail "keycloak cannot log in to its database"
+[ "$(slogin hatchet "$HT1" hatchet)" = hatchet ] || fail "hatchet cannot log in to its database"
+[ "$(slogin airlock_owner "$AO1" airlock)" = airlock_owner ] || fail "airlock_owner cannot log in to its database"
+[ "$(slogin workflow_owner "$WO1" workflow)" = workflow_owner ] || fail "workflow_owner cannot log in to its database"
+PGPASSWORD="$AO1" "$BIN/psql" -h 127.0.0.1 -U airlock_owner -d airlock -v ON_ERROR_STOP=1 -qtAc "CREATE TABLE owner_probe (id int); DROP TABLE owner_probe" \
+  || fail "airlock_owner cannot create a table in airlock.public"
+# Migration 0036's shape, as the owner and NOT a superuser: a function handed to workflow_admin needs
+# the owner's SET on workflow_admin and workflow_admin's CREATE on the schema. Then SET ROLE works.
+PGPASSWORD="$WO1" "$BIN/psql" -h 127.0.0.1 -U workflow_owner -d workflow -v ON_ERROR_STOP=1 -qtA >/dev/null <<'SQL' || fail "workflow_owner cannot hand a function to workflow_admin"
+CREATE FUNCTION owner_probe() RETURNS int LANGUAGE sql AS 'SELECT 1';
+ALTER FUNCTION owner_probe() OWNER TO workflow_admin;
+CREATE OR REPLACE FUNCTION owner_probe() RETURNS int LANGUAGE sql AS 'SELECT 2';
+SET ROLE workflow_admin;
+RESET ROLE;
+DROP FUNCTION owner_probe();
+SQL
+# Decision B's "connects only to its own database": with PUBLIC CONNECT revoked everywhere (what a
+# later change does), each role still reaches its own database and no other.
+for d in postgres harness keycloak hatchet airlock workflow; do q "REVOKE CONNECT ON DATABASE $d FROM PUBLIC" 2>/dev/null || true; done
+srun HARNESS_PASSWORD= || { cat /tmp/run.$N >&2; fail "service roles: run with PUBLIC CONNECT revoked"; }
+expect $N "password kept"
+for pair in keycloak:$KC1:keycloak hatchet:$HT1:hatchet airlock_owner:$AO1:airlock workflow_owner:$WO1:workflow; do
+  r="${pair%%:*}"; rest="${pair#*:}"; pw="${rest%%:*}"; own="${rest#*:}"
+  [ "$(slogin "$r" "$pw" "$own")" = "$r" ] || fail "$r cannot reach its own database $own without PUBLIC CONNECT"
+  for d in postgres harness keycloak hatchet airlock workflow; do
+    [ "$d" = "$own" ] && continue
+    [ -z "$(slogin "$r" "$pw" "$d")" ] || fail "$r reaches database $d"
+  done
+done
+for d in postgres harness keycloak hatchet airlock workflow; do q "GRANT CONNECT ON DATABASE $d TO PUBLIC"; done
+echo "10: databases present -> CONNECT on its own database only, schema grants, logins; 0036's hand-off works as the owner"
+
+# 11. re-run is a no-op
+for r in $SERVICE_ROLES; do eval "V_$r=\"\$(sverifier $r)\""; done
+srun || { cat /tmp/run.$N >&2; fail "service roles: re-run"; }
+for r in $SERVICE_ROLES; do
+  expect $N "role $r present; attributes re-asserted, password kept"
+  [ "$(sverifier $r)" = "$(eval echo "\$V_$r")" ] || fail "a no-op run rewrote $r's verifier"
+done
+expect $N "group role workflow_admin present"
+echo "11: re-run -> no-op for every service role"
+
+# 12. drift is repaired
+q "ALTER ROLE keycloak SUPERUSER BYPASSRLS CREATEDB CREATEROLE REPLICATION NOINHERIT NOLOGIN VALID UNTIL '2000-01-01 00:00:00+00'"
+q "ALTER ROLE airlock_owner NOBYPASSRLS CREATEDB"
+q "ALTER ROLE workflow_owner NOBYPASSRLS"
+q "GRANT app TO hatchet"
+q "GRANT workflow_admin TO airlock_owner"
+q "REVOKE workflow_admin FROM workflow_owner"
+q "GRANT workflow_admin TO workflow_owner WITH ADMIN TRUE, INHERIT FALSE, SET FALSE"
+q "GRANT airlock_owner TO app"
+# A membership granted by ANOTHER grantor: a plain superuser REVOKE does not remove it in PG16.
+q "CREATE ROLE drift_grantor NOLOGIN"; q "GRANT pg_read_all_data TO drift_grantor WITH ADMIN TRUE"
+q "SET ROLE drift_grantor; GRANT pg_read_all_data TO keycloak GRANTED BY drift_grantor"
+q "GRANT CONNECT ON DATABASE workflow TO keycloak"
+q "GRANT CREATE, TEMPORARY ON DATABASE keycloak TO keycloak"
+q "GRANT CONNECT ON DATABASE airlock TO hatchet"
+# ...and a database privilege granted by a NON-owner (a grant-option holder): a superuser's plain
+# REVOKE acts as the owner and would leave it in place.
+q "GRANT CONNECT ON DATABASE workflow TO drift_grantor WITH GRANT OPTION"
+q "SET ROLE drift_grantor; GRANT CONNECT ON DATABASE workflow TO hatchet"
+q "REVOKE CONNECT ON DATABASE hatchet FROM hatchet"
+$PSQL -d workflow -c "REVOKE USAGE, CREATE ON SCHEMA public FROM workflow_admin"
+$PSQL -d airlock -c "REVOKE CREATE ON SCHEMA public FROM airlock_owner"
+srun || { cat /tmp/run.$N >&2; fail "service roles: drift run"; }
+expect $N "revoked unexpected membership app from hatchet"
+expect $N "revoked unexpected membership pg_read_all_data from keycloak"
+expect $N "revoked unexpected member app of airlock_owner"
+[ "$(rattrs keycloak)" = "$LOGIN_NOBYPASS" ] || fail "keycloak attributes after repair: $(rattrs keycloak)"
+[ "$(rattrs airlock_owner)" = "$LOGIN_BYPASS" ] || fail "airlock_owner attributes after repair: $(rattrs airlock_owner)"
+[ "$(rattrs workflow_owner)" = "$LOGIN_BYPASS" ] || fail "workflow_owner attributes after repair: $(rattrs workflow_owner)"
+for r in keycloak hatchet airlock_owner; do [ -z "$(member_of $r)" ] || fail "$r memberships after repair: $(member_of $r)"; done
+[ "$(member_of workflow_owner)" = "workflow_admin:false:true:true" ] || fail "workflow_owner memberships after repair: $(member_of workflow_owner)"
+for r in $SERVICE_ROLES; do [ "$(members_in $r)" = 0 ] || fail "$r still has members"; done
+[ "$(dbacl keycloak)" = "keycloak:CONNECT" ] || fail "keycloak database privileges after repair: $(dbacl keycloak)"
+[ "$(dbacl hatchet)" = "hatchet:CONNECT" ] || fail "hatchet database privileges after repair: $(dbacl hatchet)"
+[ "$(schacl workflow workflow_admin)" = "CREATE,USAGE" ] || fail "workflow_admin schema grant not repaired: $(schacl workflow workflow_admin)"
+[ "$(schacl airlock airlock_owner)" = "CREATE,USAGE" ] || fail "airlock_owner schema grant not repaired: $(schacl airlock airlock_owner)"
+[ "$(slogin keycloak "$KC1" keycloak)" = keycloak ] || fail "keycloak cannot log in after the repair (expired or NOLOGIN)"
+[ "$(sverifier keycloak)" = "$V_keycloak" ] || fail "repairing keycloak's attributes rewrote its password"
+q "REVOKE pg_read_all_data FROM drift_grantor"; q "REVOKE CONNECT ON DATABASE workflow FROM drift_grantor"; q "DROP ROLE drift_grantor"
+echo "12: drift (attributes, expiry, memberships, other grantor, database and schema privileges) -> repaired"
+
+# 13. rotation of one role
+srun KEYCLOAK_PASSWORD="$KC2" || { cat /tmp/run.$N >&2; fail "service roles: rotation run"; }
+expect $N "role keycloak present; attributes re-asserted, password set from the Secret"
+expect $N "role hatchet present; attributes re-asserted, password kept"
+[ "$(slogin keycloak "$KC2" keycloak)" = keycloak ] || fail "keycloak's new password does not log in"
+[ -z "$(slogin keycloak "$KC1" keycloak)" ] || fail "keycloak's old password still logs in"
+[ "$(sverifier hatchet)" = "$V_hatchet" ] || fail "rotating keycloak touched hatchet"
+echo "13: rotation of one role -> applied to it alone"
+
+# 14. an absent Secret skips exactly that role; a short one refuses the whole run
+q "ALTER ROLE hatchet CREATEDB"
+q "ALTER ROLE workflow_owner CREATEDB"
+srun KEYCLOAK_PASSWORD="$KC2" HATCHET_PASSWORD= || { cat /tmp/run.$N >&2; fail "service roles: run without hatchet's Secret"; }
+expect $N "Secret strive-pg-hatchet is not rendered yet"
+grep -qE "role hatchet (created|present)" /tmp/run.$N && { cat /tmp/run.$N >&2; fail "a role without its Secret was touched"; }
+[ "$(rattrs hatchet)" = "true,false,false,true,false,false,true,infinity" ] || fail "hatchet changed without its Secret: $(rattrs hatchet)"
+[ "$(rattrs workflow_owner)" = "$LOGIN_BYPASS" ] || fail "workflow_owner not reconciled while hatchet was skipped"
+q "REVOKE ALL ON DATABASE hatchet FROM hatchet"; q "DROP ROLE hatchet"
+srun KEYCLOAK_PASSWORD="$KC2" HATCHET_PASSWORD= || fail "service roles: run without hatchet's Secret, role absent"
+[ -z "$(q "SELECT 1 FROM pg_roles WHERE rolname='hatchet'")" ] || fail "hatchet created without its Secret"
+q "ALTER ROLE workflow_owner CREATEDB"
+if srun KEYCLOAK_PASSWORD="$KC2" AIRLOCK_OWNER_PASSWORD=short; then fail "a short service password must refuse the run"; fi
+expect $N "strive-pg-airlock-owner is shorter than"
+[ -z "$(q "SELECT 1 FROM pg_roles WHERE rolname='hatchet'")" ] || fail "a refused run created hatchet"
+[ "$(rattrs workflow_owner)" = "true,false,true,true,false,false,true,infinity" ] || fail "a refused run changed workflow_owner"
+srun KEYCLOAK_PASSWORD="$KC2" || { cat /tmp/run.$N >&2; fail "service roles: final run"; }
+expect $N "role hatchet created"
+[ "$(slogin hatchet "$HT1" hatchet)" = hatchet ] || fail "hatchet does not log in after re-creation"
+echo "14: an absent Secret skips only its role; a short one refuses the run untouched"
+
+# 15. grants whose ADMIN / GRANT option was already used to delegate onward
+q "CREATE ROLE delegate_target NOLOGIN"
+q "GRANT pg_read_all_data TO hatchet WITH ADMIN TRUE"
+q "SET ROLE hatchet; GRANT pg_read_all_data TO delegate_target"
+q "GRANT airlock_owner TO app WITH ADMIN TRUE"
+q "SET ROLE app; GRANT airlock_owner TO delegate_target"
+q "REVOKE workflow_admin FROM workflow_owner"
+q "GRANT workflow_admin TO workflow_owner WITH ADMIN TRUE, INHERIT TRUE, SET TRUE"
+q "SET ROLE workflow_owner; GRANT workflow_admin TO delegate_target"
+q "GRANT CONNECT ON DATABASE workflow TO keycloak WITH GRANT OPTION"
+q "SET ROLE keycloak; GRANT CONNECT ON DATABASE workflow TO delegate_target"
+q "GRANT CONNECT ON DATABASE hatchet TO hatchet WITH GRANT OPTION"
+q "SET ROLE hatchet; GRANT CONNECT ON DATABASE hatchet TO delegate_target"
+[ "$(dbacl hatchet)" = "hatchet:CONNECT*" ] || fail "test setup: hatchet's own CONNECT is not grantable: $(dbacl hatchet)"
+srun KEYCLOAK_PASSWORD="$KC2" || { cat /tmp/run.$N >&2; fail "delegated-grant drift run"; }
+expect $N "revoked unexpected membership pg_read_all_data from hatchet"
+expect $N "revoked unexpected member app of airlock_owner"
+for r in hatchet airlock_owner keycloak; do [ -z "$(member_of $r)" ] || fail "$r memberships after repair: $(member_of $r)"; done
+[ "$(member_of workflow_owner)" = "workflow_admin:false:true:true" ] || fail "workflow_owner memberships after repair: $(member_of workflow_owner)"
+for r in $SERVICE_ROLES; do [ "$(members_in $r)" = 0 ] || fail "$r still has members"; done
+[ "$(dbacl keycloak)" = "keycloak:CONNECT" ] || fail "keycloak database privileges after repair: $(dbacl keycloak)"
+[ "$(dbacl hatchet)" = "hatchet:CONNECT" ] || fail "hatchet's own CONNECT kept its grant option: $(dbacl hatchet)"
+# What the unexpected options delegated went with them.
+[ -z "$(member_of delegate_target)" ] || fail "delegated memberships survived: $(member_of delegate_target)"
+[ -z "$(dbacl delegate_target)" ] || fail "delegated database privileges survived: $(dbacl delegate_target)"
+[ "$(slogin hatchet "$HT1" hatchet)" = hatchet ] || fail "hatchet cannot log in after the repair"
+q "DROP ROLE delegate_target"
+echo "15: grants used to delegate onward -> revoked with what they delegated; own CONNECT without grant option"
+
+# 16. one role's failure does not stop the others
+q "ALTER ROLE keycloak CREATEDB"
+q "ALTER ROLE workflow_owner CREATEDB"
+q "ALTER DATABASE airlock ALLOW_CONNECTIONS false"
+if srun KEYCLOAK_PASSWORD="$KC2"; then fail "a run with a failing role must exit non-zero"; fi
+expect $N "role airlock_owner: reconciliation failed"
+expect $N "done with 1 failure: airlock_owner"
+[ "$(rattrs keycloak)" = "$LOGIN_NOBYPASS" ] || fail "keycloak (before the failing role) not reconciled: $(rattrs keycloak)"
+[ "$(rattrs workflow_owner)" = "$LOGIN_BYPASS" ] || fail "workflow_owner (after the failing role) not reconciled: $(rattrs workflow_owner)"
+q "ALTER DATABASE airlock ALLOW_CONNECTIONS true"
+srun KEYCLOAK_PASSWORD="$KC2" || { cat /tmp/run.$N >&2; fail "the run after the failure cleared"; }
+grep -q "failure" /tmp/run.$N && { cat /tmp/run.$N >&2; fail "a clean run reported a failure"; }
+echo "16: one role's failure -> the others reconciled, exit non-zero naming it"
+
 # 8. no password anywhere it can be read
-for pw in "$PW1" "$PW2"; do
+for pw in "$PW1" "$PW2" "$KC1" "$KC2" "$HT1" "$AO1" "$WO1"; do
   if grep -l -F -- "$pw" /tmp/run.* /tmp/pg.log >/dev/null 2>&1; then
     fail "a password appeared in: $(grep -l -F -- "$pw" /tmp/run.* /tmp/pg.log | tr '\n' ' ')"
   fi
@@ -188,4 +426,4 @@ chmod 755 "$WORK"; chmod 644 "$WORK/bootstrap.py" "$WORK/driver.sh"
 
 # The image's own user (uid 26, postgres): initdb refuses root. /w is read-only.
 docker run --rm -u 26:999 -v "$HOSTWORK:/w:ro" --entrypoint bash "$IMAGE" /w/driver.sh
-echo "test-strive-pg-harness-bootstrap: OK (absent/short Secret, create, VALID UNTIL renewal, no-op re-run, drift repair, rotation, adopt, no password in logs)"
+echo "test-strive-pg-harness-bootstrap: OK (absent/short Secret, create, VALID UNTIL renewal, no-op re-run, drift repair, rotation, adopt, no password in logs; service roles: groups first, own-database CONNECT only, schema grants, drift, delegated grants, rotation, per-role skip, per-role failure)"

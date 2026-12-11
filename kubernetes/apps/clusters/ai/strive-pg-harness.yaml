@@ -1,5 +1,6 @@
-# The harness service's Postgres role + database on the platform's strive-pg cluster (an ESO-rendered
-# password Secret and an idempotent bootstrap Job, both in ns strive-ailab). DEDICATED Kustomization,
+# The harness service's Postgres role + database on the platform's strive-pg cluster, and the
+# platform's service login roles (ESO-rendered password Secrets and one idempotent bootstrap Job, all
+# in ns strive-ailab). DEDICATED Kustomization,
 # wait:false: the ExternalSecret is not Ready until OpenBao holds af/strive/pg-harness, and a
 # not-Ready object must never gate a layer. No decryption -- nothing here is a secret.
 #
