@@ -89,7 +89,11 @@ class Workload(unittest.TestCase):
         self.assertNotIn("/app/.next/cache", mounts)  # the cache lives inside the copy
         copy = next(c for c in self.pod["initContainers"] if c["name"] == "next-dir")
         self.assertEqual(copy["image"], self.main["image"])  # the copy is of the very build the server runs
-        self.assertEqual(copy["command"], ["cp", "-a", "/app/.next/.", "/next/"])
+        # Each top-level entry, never /next itself: kubelet's emptyDir root is root-owned (mode 2777 with fsGroup),
+        # so `cp -a /app/.next/. /next/` fails setting ITS times (EPERM, exit 1: Init:CrashLoopBackOff, 2026-12-11).
+        # find's `+` form exits non-zero when any cp does.
+        self.assertEqual(copy["command"], ["find", "/app/.next", "-mindepth", "1", "-maxdepth", "1",
+                                           "-exec", "cp", "-a", "-t", "/next", "{}", "+"])
         self.assertEqual({m["mountPath"]: m["name"] for m in copy["volumeMounts"]}, {"/next": mounts["/app/.next"]})
 
     def test_volumes(self):
