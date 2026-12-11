@@ -29,6 +29,32 @@ the cutover window):
     guards; both chains were run from base as their owner against roles this bootstrap created.
     Migrations must keep group creation guarded and avoid ALTER ROLE when the attributes match.
 
+DECISION B'S TRANSITION (OWNERSHIP_PHASE=transition; the Job sets it, and any other value refuses the
+run before anything changes). keycloak and hatchet take their databases over from `app` while their
+pods still log in as `app` (they switch to their own roles in a later platform change):
+
+  * `app` becomes a member of keycloak and of hatchet WITH ADMIN FALSE, INHERIT TRUE, SET TRUE, and is
+    their only member. This is granted BEFORE anything moves, so `app` keeps every privilege of the new
+    owner: its sessions go on reading, writing, altering and creating partitions throughout;
+  * the database moves to the role (ALTER DATABASE ... OWNER; the platform's init Job no longer resets
+    it), and so does every object in it that `app` owns, except the extensions and their members:
+    catalog-driven, one ALTER ... OWNER per object in its own transaction under lock_timeout, within a
+    time budget, never REASSIGN OWNED (that would also move every other database `app` owns). What
+    follows another object is skipped and follows it (indexes, serial and identity sequences, row and
+    array types, TOAST); partitions and a range's multirange move one by one. An object another
+    session holds is counted busy, left with `app` and moved by the next run; so is one `app` creates
+    meanwhile. An object that fails for any other reason is logged (role, object, SQLSTATE and message,
+    never the statement) and left for the next run too; the other objects still move, the other roles
+    are still reconciled, and the run exits non-zero naming the role;
+  * once nothing in the database is `app`'s any more, ALTER ROLE app IN DATABASE <db> SET role = <role>:
+    a new `app` session there then starts as the role, so what it creates is born the role's (the
+    platform-side switch's race). Never while something there is still `app`'s: a session started as
+    the role could not read it, so any setting found then (drifted, or the role's own) is RESET, and
+    set again by the first run that finds nothing left. Existing sessions keep their role; what they
+    create is moved by the next run;
+  * the role holds USAGE, CREATE on its database's public schema explicitly, and the owner's privileges
+    (CONNECT, CREATE, TEMPORARY) on its own database, so neither depends on who owns the database.
+
 Runs in the CNPG operand image (python 3.9 + psycopg2 2.9) as the CNPG superuser, against the
 PRIMARY (it refuses a replica). Every step is idempotent, so a re-run is a no-op and the
 reap-and-re-apply loop in bootstrap-job.yaml is safe:
@@ -70,9 +96,11 @@ NEVER PRINTS A PASSWORD. Role, database and step names only.
 """
 import os
 import sys
+import time
 from datetime import datetime, timedelta, timezone
 
 import psycopg2
+import psycopg2.errors
 from psycopg2 import sql
 from psycopg2.extensions import encrypt_password
 
@@ -82,6 +110,16 @@ MIN_PASSWORD_LENGTH = 16
 #: How long each run extends the role's validity (program-cutover D4: `harness` needs a VALID UNTIL).
 VALID_DAYS_ENV = "HARNESS_VALID_DAYS"
 ATTRIBUTES = "LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION INHERIT"
+
+#: Decision B's phase (the Job sets it; anything else refuses the run before anything changes).
+PHASE_ENV = "OWNERSHIP_PHASE"
+PHASES = ("transition",)
+#: The login keycloak's and hatchet's pods use until the platform switches them to their own roles.
+TRANSITION_MEMBER = "app"
+#: Per object, per database: a busy object waits at most LOCK_TIMEOUT, and a database's transfer stops
+#: after TRANSFER_BUDGET_SECONDS; what is left is moved by the next run.
+LOCK_TIMEOUT = "2s"
+TRANSFER_BUDGET_SECONDS = 120
 
 #: The NOLOGIN groups the airlock and workflow migrations create, with the attributes they give them.
 GROUP_ROLES = {
@@ -93,22 +131,103 @@ GROUP_ROLES = {
 _SERVICE = "LOGIN NOSUPERUSER {} NOCREATEDB NOCREATEROLE NOREPLICATION INHERIT VALID UNTIL 'infinity'"
 #: The platform's service login roles (program-cutover D4 decisions A and B). `memberships` maps a
 #: group to its (INHERIT, SET) options, never ADMIN; `schema_grantees` get USAGE, CREATE on the
-#: database's public schema; `groups` are created first, when absent.
+#: database's public schema; `groups` are created first, when absent; `takes_over` roles own their
+#: database and everything in it, moved from TRANSITION_MEMBER (decision B's transition).
 SERVICE_ROLES = (
     {"name": "keycloak", "env": "KEYCLOAK_PASSWORD", "secret": "strive-pg-keycloak",
      "database": "keycloak", "attributes": _SERVICE.format("NOBYPASSRLS"),
-     "groups": (), "memberships": {}, "schema_grantees": ()},
+     "groups": (), "memberships": {}, "schema_grantees": ("keycloak",), "takes_over": True},
     {"name": "hatchet", "env": "HATCHET_PASSWORD", "secret": "strive-pg-hatchet",
      "database": "hatchet", "attributes": _SERVICE.format("NOBYPASSRLS"),
-     "groups": (), "memberships": {}, "schema_grantees": ()},
+     "groups": (), "memberships": {}, "schema_grantees": ("hatchet",), "takes_over": True},
     {"name": "airlock_owner", "env": "AIRLOCK_OWNER_PASSWORD", "secret": "strive-pg-airlock-owner",
      "database": "airlock", "attributes": _SERVICE.format("BYPASSRLS"),
-     "groups": ("airlock_admin",), "memberships": {}, "schema_grantees": ("airlock_owner",)},
+     "groups": ("airlock_admin",), "memberships": {}, "schema_grantees": ("airlock_owner",),
+     "takes_over": False},
     {"name": "workflow_owner", "env": "WORKFLOW_OWNER_PASSWORD", "secret": "strive-pg-workflow-owner",
      "database": "workflow", "attributes": _SERVICE.format("BYPASSRLS"),
      "groups": ("workflow_app", "workflow_admin"), "memberships": {"workflow_admin": (True, True)},
-     "schema_grantees": ("workflow_owner", "workflow_admin")},
+     "schema_grantees": ("workflow_owner", "workflow_admin"), "takes_over": False},
 )
+
+#: What a database transfer moves: every object FROM_ROLE owns in a user schema (and the schema), except
+#: extension members and what follows another object (indexes, serial and identity sequences, row and
+#: array types, TOAST). Each row is (kind for ALTER, the catalog's own quoted name). A multirange is
+#: listed on its own: on PostgreSQL 16, ALTER TYPE <range> OWNER leaves its multirange behind (hatchet's
+#: uuidrange / uuidmultirange).
+TRANSFERABLE = r"""
+WITH me AS (SELECT oid FROM pg_roles WHERE rolname = %(role)s),
+     ns AS (SELECT oid FROM pg_namespace WHERE nspname NOT LIKE 'pg\_%%' AND nspname <> 'information_schema')
+SELECT 'SCHEMA', quote_ident(n.nspname) FROM pg_namespace n
+ WHERE n.oid IN (SELECT oid FROM ns) AND n.nspowner = (SELECT oid FROM me)
+   AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid = 'pg_namespace'::regclass AND d.objid = n.oid
+                                              AND d.deptype = 'e')
+UNION ALL
+SELECT CASE c.relkind WHEN 'S' THEN 'SEQUENCE' WHEN 'v' THEN 'VIEW' WHEN 'm' THEN 'MATERIALIZED VIEW'
+                      WHEN 'f' THEN 'FOREIGN TABLE' ELSE 'TABLE' END, c.oid::regclass::text
+  FROM pg_class c
+ WHERE c.relnamespace IN (SELECT oid FROM ns) AND c.relowner = (SELECT oid FROM me)
+   AND c.relkind IN ('r', 'p', 'v', 'm', 'f', 'S')
+   AND NOT EXISTS (SELECT FROM pg_depend d
+                    WHERE d.classid = 'pg_class'::regclass AND d.objid = c.oid
+                      AND (d.deptype = 'e'
+                           OR (c.relkind = 'S' AND d.deptype IN ('a', 'i')
+                               AND d.refclassid = 'pg_class'::regclass AND d.refobjsubid <> 0)))
+UNION ALL
+SELECT 'ROUTINE', p.oid::regprocedure::text FROM pg_proc p
+ WHERE p.pronamespace IN (SELECT oid FROM ns) AND p.proowner = (SELECT oid FROM me)
+   AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid = 'pg_proc'::regclass AND d.objid = p.oid
+                                              AND d.deptype = 'e')
+UNION ALL
+SELECT CASE t.typtype WHEN 'd' THEN 'DOMAIN' ELSE 'TYPE' END, t.oid::regtype::text FROM pg_type t
+ WHERE t.typnamespace IN (SELECT oid FROM ns) AND t.typowner = (SELECT oid FROM me)
+   AND (t.typrelid = 0 OR EXISTS (SELECT FROM pg_class r WHERE r.oid = t.typrelid AND r.relkind = 'c'))
+   AND NOT EXISTS (SELECT FROM pg_type e WHERE e.typarray = t.oid)
+   AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid = 'pg_type'::regclass AND d.objid = t.oid
+                                              AND d.deptype = 'e')
+UNION ALL
+SELECT 'STATISTICS', format('%%I.%%I', (SELECT nspname FROM pg_namespace WHERE oid = s.stxnamespace), s.stxname)
+  FROM pg_statistic_ext s
+ WHERE s.stxnamespace IN (SELECT oid FROM ns) AND s.stxowner = (SELECT oid FROM me)
+   AND NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid = 'pg_statistic_ext'::regclass
+                                              AND d.objid = s.oid AND d.deptype = 'e')
+"""
+
+#: Everything FROM_ROLE still owns in the database, followers included, of every kind that has an
+#: owner, except extensions and their members and other sessions' temporary objects. Zero is the
+#: condition for the per-database SET role (and, later, for ending the transition).
+STILL_OWNED = r"""
+WITH me AS (SELECT oid FROM pg_roles WHERE rolname = %(role)s),
+     sys AS (SELECT oid FROM pg_namespace
+              WHERE nspname IN ('pg_catalog', 'information_schema') OR nspname LIKE 'pg\_temp\_%%'
+                 OR nspname LIKE 'pg\_toast\_temp\_%%')
+SELECT count(*) FROM (
+  SELECT 'pg_class'::regclass AS cls, oid FROM pg_class
+   WHERE relowner = (SELECT oid FROM me) AND relnamespace NOT IN (SELECT oid FROM sys)
+  UNION ALL SELECT 'pg_proc'::regclass, oid FROM pg_proc
+   WHERE proowner = (SELECT oid FROM me) AND pronamespace NOT IN (SELECT oid FROM sys)
+  UNION ALL SELECT 'pg_type'::regclass, oid FROM pg_type
+   WHERE typowner = (SELECT oid FROM me) AND typnamespace NOT IN (SELECT oid FROM sys)
+  UNION ALL SELECT 'pg_namespace'::regclass, oid FROM pg_namespace
+   WHERE nspowner = (SELECT oid FROM me) AND oid NOT IN (SELECT oid FROM sys)
+  UNION ALL SELECT 'pg_operator'::regclass, oid FROM pg_operator WHERE oprowner = (SELECT oid FROM me)
+  UNION ALL SELECT 'pg_opclass'::regclass, oid FROM pg_opclass WHERE opcowner = (SELECT oid FROM me)
+  UNION ALL SELECT 'pg_opfamily'::regclass, oid FROM pg_opfamily WHERE opfowner = (SELECT oid FROM me)
+  UNION ALL SELECT 'pg_collation'::regclass, oid FROM pg_collation WHERE collowner = (SELECT oid FROM me)
+  UNION ALL SELECT 'pg_conversion'::regclass, oid FROM pg_conversion WHERE conowner = (SELECT oid FROM me)
+  UNION ALL SELECT 'pg_ts_config'::regclass, oid FROM pg_ts_config WHERE cfgowner = (SELECT oid FROM me)
+  UNION ALL SELECT 'pg_ts_dict'::regclass, oid FROM pg_ts_dict WHERE dictowner = (SELECT oid FROM me)
+  UNION ALL SELECT 'pg_statistic_ext'::regclass, oid FROM pg_statistic_ext WHERE stxowner = (SELECT oid FROM me)
+  UNION ALL SELECT 'pg_event_trigger'::regclass, oid FROM pg_event_trigger WHERE evtowner = (SELECT oid FROM me)
+  UNION ALL SELECT 'pg_publication'::regclass, oid FROM pg_publication WHERE pubowner = (SELECT oid FROM me)
+  UNION ALL SELECT 'pg_largeobject_metadata'::regclass, oid FROM pg_largeobject_metadata
+   WHERE lomowner = (SELECT oid FROM me)
+  UNION ALL SELECT 'pg_foreign_data_wrapper'::regclass, oid FROM pg_foreign_data_wrapper
+   WHERE fdwowner = (SELECT oid FROM me)
+  UNION ALL SELECT 'pg_foreign_server'::regclass, oid FROM pg_foreign_server WHERE srvowner = (SELECT oid FROM me)
+) o
+WHERE NOT EXISTS (SELECT FROM pg_depend d WHERE d.classid = o.cls AND d.objid = o.oid AND d.deptype = 'e')
+"""
 
 
 def log(msg):
@@ -181,19 +300,46 @@ def repair_memberships(cur, name, allowed):
         log("granted %s to %s (INHERIT %s, SET %s)" % (granted, name, inherit, set_))
 
 
-def repair_members(cur, name):
-    """Nobody is a member of a service role: membership in an owner role carries its ownership.
-    CASCADE, for the same reason as in repair_memberships."""
+def repair_members(cur, name, transitional=False):
+    """Nobody is a member of a service role (membership in an owner role carries its ownership), except,
+    during decision B's transition, TRANSITION_MEMBER in a `takes_over` role: exactly one grant WITH ADMIN
+    FALSE, INHERIT TRUE, SET TRUE. Every other grant is revoked by its own grantor, with CASCADE (as in
+    repair_memberships). All of it in ONE transaction, so a running session never sees the membership
+    missing between a revoke and a grant."""
     cur.execute(
-        "SELECT r.rolname, g.rolname FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member "
-        "JOIN pg_roles g ON g.oid = m.grantor WHERE m.roleid = (SELECT oid FROM pg_roles WHERE rolname = %s) "
-        "ORDER BY 1, 2",
+        "SELECT r.rolname, m.admin_option, m.inherit_option, m.set_option, g.rolname "
+        "FROM pg_auth_members m JOIN pg_roles r ON r.oid = m.member JOIN pg_roles g ON g.oid = m.grantor "
+        "WHERE m.roleid = (SELECT oid FROM pg_roles WHERE rolname = %s) ORDER BY 1, 5",
         (name,),
     )
-    for member, grantor in cur.fetchall():
-        cur.execute(sql.SQL("REVOKE {} FROM {} GRANTED BY {} CASCADE").format(
-            sql.Identifier(name), sql.Identifier(member), sql.Identifier(grantor)))
-        log("revoked unexpected member %s of %s" % (member, name))
+    good, bad = False, []
+    for member, admin, inherit, set_, grantor in cur.fetchall():
+        if transitional and not good and member == TRANSITION_MEMBER and (admin, inherit, set_) == (False, True, True):
+            good = True
+        else:
+            bad.append((member, grantor))
+    missing = transitional and not good
+    if not bad and not missing:
+        return
+    cur.execute("BEGIN")
+    try:
+        for member, grantor in bad:
+            cur.execute(sql.SQL("REVOKE {} FROM {} GRANTED BY {} CASCADE").format(
+                sql.Identifier(name), sql.Identifier(member), sql.Identifier(grantor)))
+        if missing:
+            cur.execute(sql.SQL("GRANT {} TO {} WITH ADMIN FALSE, INHERIT TRUE, SET TRUE").format(
+                sql.Identifier(name), sql.Identifier(TRANSITION_MEMBER)))
+        cur.execute("COMMIT")
+    except Exception:
+        cur.execute("ROLLBACK")
+        raise
+    for member, grantor in bad:
+        if transitional and member == TRANSITION_MEMBER:
+            log("transitional member %s of %s: a grant with other options (by %s) revoked" % (member, name, grantor))
+        else:
+            log("revoked unexpected member %s of %s" % (member, name))
+    if missing:
+        log("transitional member %s of %s granted (INHERIT TRUE, SET TRUE)" % (TRANSITION_MEMBER, name))
 
 
 def database_exists(cur, database):
@@ -201,13 +347,22 @@ def database_exists(cur, database):
     return cur.fetchone() is not None
 
 
+def owns_database(cur, name, database):
+    cur.execute("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = %s", (database,))
+    row = cur.fetchone()
+    return row is not None and row[0] == name
+
+
 def repair_database_privileges(cur, name, database):
-    """Exactly CONNECT on its own database, without grant option, and no explicit privilege on any
-    other (PUBLIC's is a separate, platform-side change). Each entry is revoked AS its own grantor: an
-    object privilege's REVOKE ... GRANTED BY may only name the current user, and a superuser's plain
-    REVOKE acts as the database owner, which leaves a grant by anyone else in place. CASCADE: a grant
-    option may already have been used to pass the privilege on. An own-database CONNECT held with
-    grant option loses only the option, so the role never lacks CONNECT in between."""
+    """Exactly CONNECT on its own database, without grant option (the owner's CONNECT, CREATE,
+    TEMPORARY once it owns it, as keycloak and hatchet do from decision B's transition on), and no
+    explicit privilege on any other (PUBLIC's is a separate change). Each entry is revoked AS its own
+    grantor: an object privilege's REVOKE ... GRANTED BY may only name the current user, and a
+    superuser's plain REVOKE acts as the database owner, which leaves a grant by anyone else in place.
+    CASCADE: a grant option may already have been used to pass the privilege on. An own-database
+    CONNECT held with grant option loses only the option, so the role never lacks CONNECT in between."""
+    owner = owns_database(cur, name, database)
+    own = ("CONNECT", "CREATE", "TEMPORARY") if owner else ("CONNECT",)
     cur.execute(
         "SELECT d.datname, a.privilege_type, a.is_grantable, pg_get_userbyid(a.grantor) "
         "FROM pg_database d, aclexplode(d.datacl) a "
@@ -215,9 +370,12 @@ def repair_database_privileges(cur, name, database):
         (name,),
     )
     for datname, privilege, grantable, grantor in cur.fetchall():
-        own_connect = datname == database and privilege == "CONNECT"
-        if own_connect and not grantable:
+        own_priv = datname == database and privilege in own
+        # An owner's grant options are implicit (an explicit bit adds nothing); a non-owner keeps its
+        # own CONNECT without grant option, losing only the option.
+        if own_priv and (owner or not grantable):
             continue
+        own_connect = own_priv
         cur.execute(sql.SQL("SET ROLE {}").format(sql.Identifier(grantor)))
         try:
             cur.execute(sql.SQL("REVOKE {}{} ON DATABASE {} FROM {} CASCADE").format(
@@ -230,9 +388,9 @@ def repair_database_privileges(cur, name, database):
         else:
             log("revoked unexpected %s on database %s from %s" % (privilege, datname, name))
     if database_exists(cur, database):
-        cur.execute(sql.SQL("GRANT CONNECT ON DATABASE {} TO {}").format(
-            sql.Identifier(database), sql.Identifier(name)))
-        log("role %s: CONNECT on database %s" % (name, database))
+        cur.execute(sql.SQL("GRANT {} ON DATABASE {} TO {}").format(
+            sql.SQL(", ".join(own)), sql.Identifier(database), sql.Identifier(name)))
+        log("role %s: %s on database %s" % (name, ", ".join(own), database))
     else:
         log("database %s absent (the platform's strive-pg-init-databases Job creates it); grants for %s "
             "deferred to a later run" % (database, name))
@@ -249,6 +407,127 @@ def grant_schema(database, grantees):
                 log("%s: USAGE, CREATE on schema public to %s" % (database, grantee))
     finally:
         db.close()
+
+
+class ObjectsLeft(Exception):
+    """Objects a transfer could not move for an unexpected reason; each was logged when it failed. Raised
+    after everything else for the role is done, so the run exits non-zero naming the role."""
+
+    def __init__(self, database, names):
+        Exception.__init__(self, "%d object%s in %s could not be moved: %s" % (
+            len(names), "" if len(names) == 1 else "s", database, ", ".join(names)))
+
+
+def transfer_objects(database, from_role, to_role):
+    """Move every TRANSFERABLE object from `from_role` to `to_role` in `database`, one ALTER ... OWNER per
+    object in its own transaction (autocommit) under lock_timeout, within TRANSFER_BUDGET_SECONDS. A busy
+    object stays and is moved by the next run; so does one that fails for any other reason, logged
+    without the statement. Returns how many objects of any kind `from_role` still owns there
+    (STILL_OWNED), and the failed objects ("KIND name")."""
+    db = psycopg2.connect(dbname=database)
+    try:
+        db.autocommit = True
+        with db.cursor() as cur:
+            cur.execute("SET lock_timeout = %s", (LOCK_TIMEOUT,))
+            cur.execute(TRANSFERABLE, {"role": from_role})
+            items = cur.fetchall()
+            deadline = time.monotonic() + TRANSFER_BUDGET_SECONDS
+            moved = busy = gone = 0
+            failed = []
+            for kind, name in items:
+                if time.monotonic() > deadline:
+                    busy += 1
+                    continue
+                try:
+                    cur.execute(sql.SQL("ALTER {} {} OWNER TO {}").format(
+                        sql.SQL(kind), sql.SQL(name), sql.Identifier(to_role)))
+                    moved += 1
+                except (psycopg2.errors.LockNotAvailable, psycopg2.errors.DeadlockDetected):
+                    busy += 1
+                    log("%s: %s busy (lock_timeout); left with %s for the next run" % (database, name, from_role))
+                except (psycopg2.errors.UndefinedTable, psycopg2.errors.UndefinedFunction,
+                        psycopg2.errors.UndefinedObject, psycopg2.errors.InvalidSchemaName):
+                    gone += 1
+                except psycopg2.Error as exc:
+                    if db.closed:  # the connection itself is gone: the role fails as a whole
+                        raise
+                    failed.append("%s %s" % (kind, name))
+                    log("%s: %s %s could not be moved (%s); left with %s for the next run"
+                        % (database, kind, name, failure_text(exc), from_role))
+            cur.execute(STILL_OWNED, {"role": from_role})
+            still = cur.fetchone()[0]
+            log("%s: %d objects moved from %s to %s, %d busy (retried on the next run), %d failed, %d gone; "
+                "%d still owned by %s" % (database, moved, from_role, to_role, busy, len(failed), gone, still,
+                                          from_role))
+            cur.execute(TRANSFERABLE, {"role": from_role})
+            if still and not cur.fetchall():
+                log("WARNING %s: %d objects of kinds this Job does not move (operator, collation, text search, "
+                    "publication, large object ...) are still owned by %s; move them by a reviewed change"
+                    % (database, still, from_role))
+            cur.execute("SELECT extname FROM pg_extension WHERE extowner = (SELECT oid FROM pg_roles WHERE rolname = %s) "
+                        "ORDER BY 1", (from_role,))
+            for (extname,) in cur.fetchall():
+                log("%s: extension %s stays owned by %s (an extension's owner moves only with REASSIGN OWNED, which "
+                    "would move every database %s owns)" % (database, extname, from_role, from_role))
+            return still, failed
+    finally:
+        db.close()
+
+
+def app_setting(cur, database):
+    """TRANSITION_MEMBER's per-database `role` setting in `database`, or None."""
+    cur.execute(
+        "SELECT setconfig FROM pg_db_role_setting WHERE setrole = (SELECT oid FROM pg_roles WHERE rolname = %s) "
+        "AND setdatabase = (SELECT oid FROM pg_database WHERE datname = %s)",
+        (TRANSITION_MEMBER, database),
+    )
+    row = cur.fetchone()
+    for item in (row[0] if row and row[0] else []):
+        if item.startswith("role="):
+            return item[len("role="):]
+    return None
+
+
+def take_over(cur, spec):
+    """Decision B's transition for a `takes_over` role: its database and everything in it move from
+    TRANSITION_MEMBER (whose membership repair_members granted first), and TRANSITION_MEMBER's new
+    sessions there start as the role once nothing is left."""
+    name, database = spec["name"], spec["database"]
+    if not database_exists(cur, database):
+        log("database %s absent; %s takes it over on a later run" % (database, name))
+        return
+    cur.execute("SELECT pg_get_userbyid(datdba) FROM pg_database WHERE datname = %s", (database,))
+    current = cur.fetchone()[0]
+    if current != name:
+        cur.execute(sql.SQL("ALTER DATABASE {} OWNER TO {}").format(sql.Identifier(database), sql.Identifier(name)))
+        log("database %s owner moved: %s -> %s" % (database, current, name))
+    still, failed = transfer_objects(database, TRANSITION_MEMBER, name)
+    settle_setting(cur, database, name, still)
+    if failed:
+        raise ObjectsLeft(database, failed)
+
+
+def settle_setting(cur, database, name, still):
+    """TRANSITION_MEMBER's `role` setting in `database`: the role once nothing there is TRANSITION_MEMBER's
+    (`still` == 0), and NONE while anything is (a session started as the role could not read it), whatever
+    value it has, the role's own included."""
+    setting = app_setting(cur, database)
+    if still:
+        if setting is None:
+            log("%s: %s's sessions keep their own role while %d objects are still owned by %s"
+                % (database, TRANSITION_MEMBER, still, TRANSITION_MEMBER))
+            return
+        cur.execute(sql.SQL("ALTER ROLE {} IN DATABASE {} RESET role").format(
+            sql.Identifier(TRANSITION_MEMBER), sql.Identifier(database)))
+        log("%s: %s's setting in %s reset (it was role=%s) while %d objects are still owned by %s; it is set "
+            "again once none is" % (database, TRANSITION_MEMBER, database, setting, still, TRANSITION_MEMBER))
+        return
+    if setting == name:
+        return
+    cur.execute(sql.SQL("ALTER ROLE {} IN DATABASE {} SET role = {}").format(
+        sql.Identifier(TRANSITION_MEMBER), sql.Identifier(database), sql.Literal(name)))
+    log("%s: %s's new sessions in %s start as role %s (ALTER ROLE %s IN DATABASE %s SET role)"
+        % (database, TRANSITION_MEMBER, database, name, TRANSITION_MEMBER, database))
 
 
 def ensure_group(cur, name):
@@ -296,9 +575,12 @@ def reconcile_service(conn, cur, spec, password):
         lambda: repair_database_privileges(cur, name, database),
     )
     repair_memberships(cur, name, spec["memberships"])
-    repair_members(cur, name)
+    # Decision B's transition: the membership first, BEFORE anything moves.
+    repair_members(cur, name, transitional=spec["takes_over"])
     if spec["schema_grantees"] and database_exists(cur, database):
         grant_schema(database, spec["schema_grantees"])
+    if spec["takes_over"]:
+        take_over(cur, spec)
 
 
 def failure_text(exc):
@@ -309,6 +591,8 @@ def failure_text(exc):
     primary = getattr(diag, "message_primary", None) if diag is not None else None
     if code:
         return "SQLSTATE %s: %s" % (code, primary or type(exc).__name__)
+    if isinstance(exc, ObjectsLeft):  # catalog names only, each object's own failure already logged
+        return str(exc)
     if isinstance(exc, psycopg2.OperationalError):  # a connection refused before any statement
         lines = str(exc).strip().splitlines()
         return lines[0] if lines else type(exc).__name__
@@ -316,6 +600,11 @@ def failure_text(exc):
 
 
 def main():
+    phase = os.environ.get(PHASE_ENV, "")
+    if phase not in PHASES:
+        log("%s must be one of %s (got %r); refusing before anything changes" % (PHASE_ENV, ", ".join(PHASES), phase))
+        return 1
+    log("%s=%s" % (PHASE_ENV, phase))
     passwords = {}
     for spec in ({"name": ROLE, "env": "HARNESS_PASSWORD", "secret": "strive-pg-harness"},) + SERVICE_ROLES:
         value = os.environ.get(spec["env"], "")

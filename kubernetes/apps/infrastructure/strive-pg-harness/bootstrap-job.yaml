@@ -12,6 +12,13 @@
 # immutable-Job wedge guard: an edit to the script (a new ConfigMap name), the image or the env
 # deletes and recreates THIS Job instead of failing the whole Kustomization.
 #
+# DECISION B'S PHASE (OWNERSHIP_PHASE below): `transition` -- keycloak and hatchet take their databases
+# and every non-extension object in them over from `app`, one object at a time under lock_timeout (a
+# busy one is moved by the next run), with `app` a member of each (INHERIT TRUE, SET TRUE) so the pods,
+# still logged in as `app`, keep working; `app`'s new sessions there start as the role once nothing is
+# left with `app`. A later change ends the transition. Never revert this to a Job without the phase: the
+# previous script revokes the membership while the objects already belong to keycloak and hatchet.
+#
 # CREDENTIALS: the CNPG-generated strive-pg-superuser Secret (the platform Cluster sets
 # enableSuperuserAccess: true), mounted the same way the platform repo's strive-pg-init-databases
 # Job and ailab's openbao-platform-pg-sync mount it; and the ESO-rendered `password` Secret of each
@@ -67,6 +74,7 @@ spec:
             - { name: HARNESS_ROLE, value: harness }
             - { name: HARNESS_DATABASE, value: harness }
             - { name: HARNESS_VALID_DAYS, value: "14" } # program-cutover D4: an explicit VALID UNTIL, renewed every run
+            - { name: OWNERSHIP_PHASE, value: transition } # decision B's transition (header); anything else refuses the run
             - name: HARNESS_PASSWORD
               valueFrom: { secretKeyRef: { name: strive-pg-harness, key: password, optional: true } }
             # The platform's service roles (program-cutover D4 decisions A and B).

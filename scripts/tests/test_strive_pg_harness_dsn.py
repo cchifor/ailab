@@ -179,10 +179,11 @@ class ServiceRoleExternalSecrets(unittest.TestCase):
             with self.subTest(name=name):
                 self.assertIn("://%s:" % role, url)
                 rendered = external_secret(name)["spec"]["target"]["template"]["data"]["database-url"]
+                expected = urlsplit(url.replace("{{ .password | urlquery }}", "test-password"))
                 parsed = urlsplit(rendered.replace("{{ .password | urlquery }}", "test-password"))
                 self.assertEqual(parsed.netloc, "%s:test-password@%s" % (role, HOST))
                 self.assertEqual(parsed.path, "/" + database)
-                self.assertEqual(parsed.query, "sslmode=require" if role == "hatchet" else "")
+                self.assertEqual(parsed.query, expected.query)
                 self.assertEqual(parsed.fragment, "")
 
 
@@ -220,6 +221,39 @@ class BootstrapJobPasswords(unittest.TestCase):
     def test_every_password_secret_is_rendered_here(self):
         rendered = {d["spec"]["target"]["name"] for d in docs() if d["kind"] == "ExternalSecret"}
         self.assertLessEqual(set(self.EXPECTED.values()), rendered)
+
+
+class OwnershipPhase(unittest.TestCase):
+    """Decision B's transition (program-cutover D4, platform #3563): the bootstrap Job names its phase
+    explicitly, and pg-sync makes each database's dedicated owner a default-privilege grantor, so a
+    table hatchet creates is readable by the dw read-only roles at once (also while pg-sync is
+    suspended in the cutover window). keycloak is never a pg-sync database."""
+
+    PHASE = "transition"
+    GRANTORS = "airlock=airlock_owner workflow=workflow_owner hatchet=hatchet"
+
+    def test_job_names_its_phase(self):
+        job = yaml.safe_load((TREE / "bootstrap-job.yaml").read_text(encoding="utf-8"))
+        (container,) = job["spec"]["template"]["spec"]["containers"]
+        env = {e["name"]: e.get("value") for e in container["env"]}
+        self.assertEqual(env.get("OWNERSHIP_PHASE"), self.PHASE)
+
+    def test_pg_sync_maps_every_dedicated_owner(self):
+        path = TREE.parent / "platform-access/pg-sync.yaml"
+        values = []
+        for doc in yaml.safe_load_all(path.read_text(encoding="utf-8")):
+            if not doc or doc.get("kind") not in ("CronJob", "Job"):
+                continue
+            spec = doc["spec"]
+            pod = (spec["jobTemplate"]["spec"] if doc["kind"] == "CronJob" else spec)["template"]["spec"]
+            for c in pod["containers"]:
+                for e in c.get("env", []):
+                    if e["name"] == "PG_OWNER_DEFAULT_PRIV_GRANTORS":
+                        values.append((doc["kind"], e["value"]))
+        self.assertEqual(sorted(k for k, _ in values), ["CronJob", "Job"])
+        for kind, value in values:
+            with self.subTest(kind=kind):
+                self.assertEqual(value, self.GRANTORS)
 
 
 if __name__ == "__main__":
