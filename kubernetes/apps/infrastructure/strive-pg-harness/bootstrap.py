@@ -40,11 +40,15 @@ pods still log in as `app` (they switch to their own roles in a later platform c
     follows another object is skipped and follows it (indexes, serial and identity sequences, row and
     array types, TOAST); partitions and a range's multirange move one by one. An object another
     session holds is counted busy, left with `app` and moved by the next run; so is one `app` creates
-    meanwhile;
+    meanwhile. An object that fails for any other reason is logged (role, object, SQLSTATE and message,
+    never the statement) and left for the next run too; the other objects still move, the other roles
+    are still reconciled, and the run exits non-zero naming the role;
   * once nothing in the database is `app`'s any more, ALTER ROLE app IN DATABASE <db> SET role = <role>:
     a new `app` session there then starts as the role, so what it creates is born the role's (the
-    platform-side switch's race). Not earlier: a session started as the role could not read an object
-    `app` still owns. Existing sessions keep their role; what they create is moved by the next run;
+    platform-side switch's race). Never while something there is still `app`'s: a session started as
+    the role could not read it, so any setting found then (drifted, or the role's own) is RESET, and
+    set again by the first run that finds nothing left. Existing sessions keep their role; what they
+    create is moved by the next run;
   * the role holds USAGE, CREATE on its database's public schema explicitly, and the owner's privileges
     (CONNECT, CREATE, TEMPORARY) on its own database, so neither depends on who owns the database.
 
@@ -402,11 +406,21 @@ def grant_schema(database, grantees):
         db.close()
 
 
+class ObjectsLeft(Exception):
+    """Objects a transfer could not move for an unexpected reason; each was logged when it failed. Raised
+    after everything else for the role is done, so the run exits non-zero naming the role."""
+
+    def __init__(self, database, names):
+        Exception.__init__(self, "%d object%s in %s could not be moved: %s" % (
+            len(names), "" if len(names) == 1 else "s", database, ", ".join(names)))
+
+
 def transfer_objects(database, from_role, to_role):
     """Move every TRANSFERABLE object from `from_role` to `to_role` in `database`, one ALTER ... OWNER per
     object in its own transaction (autocommit) under lock_timeout, within TRANSFER_BUDGET_SECONDS. A busy
-    object stays and is moved by the next run. Returns how many objects of any kind `from_role` still
-    owns there (STILL_OWNED)."""
+    object stays and is moved by the next run; so does one that fails for any other reason, logged
+    without the statement. Returns how many objects of any kind `from_role` still owns there
+    (STILL_OWNED), and the failed objects ("KIND name")."""
     db = psycopg2.connect(dbname=database)
     try:
         db.autocommit = True
@@ -416,6 +430,7 @@ def transfer_objects(database, from_role, to_role):
             items = cur.fetchall()
             deadline = time.monotonic() + TRANSFER_BUDGET_SECONDS
             moved = busy = gone = 0
+            failed = []
             for kind, name in items:
                 if time.monotonic() > deadline:
                     busy += 1
@@ -430,10 +445,17 @@ def transfer_objects(database, from_role, to_role):
                 except (psycopg2.errors.UndefinedTable, psycopg2.errors.UndefinedFunction,
                         psycopg2.errors.UndefinedObject, psycopg2.errors.InvalidSchemaName):
                     gone += 1
+                except psycopg2.Error as exc:
+                    if db.closed:  # the connection itself is gone: the role fails as a whole
+                        raise
+                    failed.append("%s %s" % (kind, name))
+                    log("%s: %s %s could not be moved (%s); left with %s for the next run"
+                        % (database, kind, name, failure_text(exc), from_role))
             cur.execute(STILL_OWNED, {"role": from_role})
             still = cur.fetchone()[0]
-            log("%s: %d objects moved from %s to %s, %d busy (retried on the next run), %d gone; %d still owned by %s"
-                % (database, moved, from_role, to_role, busy, gone, still, from_role))
+            log("%s: %d objects moved from %s to %s, %d busy (retried on the next run), %d failed, %d gone; "
+                "%d still owned by %s" % (database, moved, from_role, to_role, busy, len(failed), gone, still,
+                                          from_role))
             cur.execute(TRANSFERABLE, {"role": from_role})
             if still and not cur.fetchall():
                 log("WARNING %s: %d objects of kinds this Job does not move (operator, collation, text search, "
@@ -444,7 +466,7 @@ def transfer_objects(database, from_role, to_role):
             for (extname,) in cur.fetchall():
                 log("%s: extension %s stays owned by %s (an extension's owner moves only with REASSIGN OWNED, which "
                     "would move every database %s owns)" % (database, extname, from_role, from_role))
-            return still
+            return still, failed
     finally:
         db.close()
 
@@ -476,15 +498,29 @@ def take_over(cur, spec):
     if current != name:
         cur.execute(sql.SQL("ALTER DATABASE {} OWNER TO {}").format(sql.Identifier(database), sql.Identifier(name)))
         log("database %s owner moved: %s -> %s" % (database, current, name))
-    still = transfer_objects(database, TRANSITION_MEMBER, name)
+    still, failed = transfer_objects(database, TRANSITION_MEMBER, name)
+    settle_setting(cur, database, name, still)
+    if failed:
+        raise ObjectsLeft(database, failed)
+
+
+def settle_setting(cur, database, name, still):
+    """TRANSITION_MEMBER's `role` setting in `database`: the role once nothing there is TRANSITION_MEMBER's
+    (`still` == 0), and NONE while anything is (a session started as the role could not read it), whatever
+    value it has, the role's own included."""
     setting = app_setting(cur, database)
+    if still:
+        if setting is None:
+            log("%s: %s's sessions keep their own role while %d objects are still owned by %s"
+                % (database, TRANSITION_MEMBER, still, TRANSITION_MEMBER))
+            return
+        cur.execute(sql.SQL("ALTER ROLE {} IN DATABASE {} RESET role").format(
+            sql.Identifier(TRANSITION_MEMBER), sql.Identifier(database)))
+        log("%s: %s's setting in %s reset (it was role=%s) while %d objects are still owned by %s; it is set "
+            "again once none is" % (database, TRANSITION_MEMBER, database, setting, still, TRANSITION_MEMBER))
+        return
     if setting == name:
         return
-    if still and setting is None:
-        log("%s: %s's sessions keep their own role while %d objects are still owned by %s"
-            % (database, TRANSITION_MEMBER, still, TRANSITION_MEMBER))
-        return
-    # Also when objects reappeared after the setting was made but it drifted: never leave a wrong role.
     cur.execute(sql.SQL("ALTER ROLE {} IN DATABASE {} SET role = {}").format(
         sql.Identifier(TRANSITION_MEMBER), sql.Identifier(database), sql.Literal(name)))
     log("%s: %s's new sessions in %s start as role %s (ALTER ROLE %s IN DATABASE %s SET role)"
@@ -552,6 +588,8 @@ def failure_text(exc):
     primary = getattr(diag, "message_primary", None) if diag is not None else None
     if code:
         return "SQLSTATE %s: %s" % (code, primary or type(exc).__name__)
+    if isinstance(exc, ObjectsLeft):  # catalog names only, each object's own failure already logged
+        return str(exc)
     if isinstance(exc, psycopg2.OperationalError):  # a connection refused before any statement
         lines = str(exc).strip().splitlines()
         return lines[0] if lines else type(exc).__name__
