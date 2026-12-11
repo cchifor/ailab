@@ -114,8 +114,9 @@ data:
     # role blocks DROP ROLE — either would break the integration provisioner's per-tenant teardown.
     DEFAULT_PRIV_GRANTORS = os.environ.get("PG_DEFAULT_PRIV_GRANTORS", "app postgres").split()
     # A database's DEDICATED owner, `database=role` pairs: program-cutover D4 decision A (platform #3563)
-    # moves every object of airlock and workflow from `postgres` to airlock_owner / workflow_owner
-    # (created by infrastructure/strive-pg-harness), and their migrations then run as it. Granted like the
+    # moves every object of airlock and workflow from `postgres` to airlock_owner / workflow_owner, and
+    # decision B moves hatchet's from `app` to `hatchet` (all created by infrastructure/strive-pg-harness),
+    # and their migrations then run as it. Granted like the
     # grantors above (database-wide) but ONLY in that database, and skipped, with a log line, while the
     # role does not exist yet. A database outside PLATFORM_DATABASES refuses the run (a typo would
     # otherwise silently drop the owner's default privileges).
@@ -765,8 +766,9 @@ spec:
                 - { name: RETIRED_SLOTS, value: "5 6" } # slot 6 retired 2026-09-21 (PR-C1; its role never existed), slot 5 on 2026-09-23 (PR-C2: VM 4205 re-slotted as dev-worker-4)
                 # Every platform database EXCEPT keycloak (the identity store — the script refuses it).
                 - { name: PLATFORM_DATABASES, value: "airlock profile knowledge mcp workflow hatchet integration notification digest platform_managed tms sentinel" }
-                # Each database's dedicated owner (program-cutover D4 decision A): what it creates reads at once.
-                - { name: PG_OWNER_DEFAULT_PRIV_GRANTORS, value: "airlock=airlock_owner workflow=workflow_owner" }
+                # Each database's dedicated owner (program-cutover D4 decisions A and B; hatchet takes its
+                # database over from app in strive-pg-harness's transition): what it creates reads at once.
+                - { name: PG_OWNER_DEFAULT_PRIV_GRANTORS, value: "airlock=airlock_owner workflow=workflow_owner hatchet=hatchet" }
                 - { name: PG_PASSWORD_VALID_SECONDS, value: "1209600" } # 14 d
                 - { name: PG_ROTATE_BEFORE_SECONDS, value: "604800" } # rotate with < 7 d left
                 - { name: PG_CONNECTION_LIMIT, value: "10" }
@@ -856,7 +858,7 @@ spec:
             - { name: LIVE_SLOTS, value: "1 2 3 4" }
             - { name: RETIRED_SLOTS, value: "5 6" }
             - { name: PLATFORM_DATABASES, value: "airlock profile knowledge mcp workflow hatchet integration notification digest platform_managed tms sentinel" }
-            - { name: PG_OWNER_DEFAULT_PRIV_GRANTORS, value: "airlock=airlock_owner workflow=workflow_owner" }
+            - { name: PG_OWNER_DEFAULT_PRIV_GRANTORS, value: "airlock=airlock_owner workflow=workflow_owner hatchet=hatchet" }
             - { name: PG_PASSWORD_VALID_SECONDS, value: "1209600" }
             - { name: PG_ROTATE_BEFORE_SECONDS, value: "604800" }
             - { name: PG_CONNECTION_LIMIT, value: "10" }
