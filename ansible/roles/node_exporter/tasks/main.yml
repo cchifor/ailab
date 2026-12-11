@@ -16,7 +16,8 @@
   ansible.builtin.file:
     path: "{{ node_exporter_textfile_dir }}"
     state: directory
-    mode: "0755"
+    group: "{{ node_exporter_textfile_dir_group | default(omit) }}"
+    mode: "{{ node_exporter_textfile_dir_mode }}"
   when: node_exporter_enabled | bool
 
 - name: Configure node_exporter listen address
