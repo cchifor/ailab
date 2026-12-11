@@ -202,7 +202,7 @@ login roles for the platform's program-cutover D4 decisions A and B (platform #3
 | The role's `VALID UNTIL` (now + `HARNESS_VALID_DAYS`, 14 days by default) | The same Job, on every run, before its login probe. The platform's program-cutover D4 login deadline requires an explicit expiry on `harness`: the cutover window must end before it, less a rollback margin. The cutover suspends this Job for the window, so the last expiry it set (about 14 days ahead) has to outlast the window. That is why the unit is days. An expired role is renewed with its password kept. |
 | OpenBao `af/strive/pg-keycloak`, `pg-hatchet`, `pg-airlock-owner`, `pg-workflow-owner`, field `password` each | Created ONCE each (48 random hex characters) by the same provision Job, one document per role so each is rotated and versioned alone; the same policy reads all five. Operator-owned after creation. |
 | Secrets `strive-pg-keycloak`, `strive-pg-hatchet`, `strive-pg-airlock-owner`, `strive-pg-workflow-owner` (keys `password` and `username`, the exact role name) | ExternalSecrets of the same names, same SecretStore. The bootstrap Job reads `password` (`optional: true`: an absent Secret skips only that role); keycloak's `KC_DB_PASSWORD` will too. The platform's D4 credential class attributes each Secret to its role by `username` first, then a URL's user, then the name `strive-pg-<role>[-dsn]` (`_` written `-`). |
-| Secrets `strive-pg-hatchet-dsn`, `strive-pg-airlock-owner-dsn`, `strive-pg-workflow-owner-dsn` (keys `database-url` and `username`) | ExternalSecrets of the same names, from the same documents: `postgresql://hatchet:…@strive-pg-rw…:5432/hatchet`, and `postgresql+asyncpg://<owner>:…@strive-pg-rw…:5432/<airlock\|workflow>` for the admin DSN. Nothing consumes them until the platform switches each service. |
+| Secrets `strive-pg-hatchet-dsn`, `strive-pg-airlock-owner-dsn`, `strive-pg-workflow-owner-dsn` (keys `database-url` and `username`) | ExternalSecrets of the same names, from the same documents: `postgresql://hatchet:…@strive-pg-rw…:5432/hatchet?sslmode=require` (preserves the current Hatchet connection's TLS requirement), and `postgresql+asyncpg://<owner>:…@strive-pg-rw…:5432/<airlock\|workflow>` for the admin DSN. Nothing consumes them until the platform switches each service. |
 | Roles `keycloak`, `hatchet` (LOGIN NOSUPERUSER NOBYPASSRLS NOCREATEDB NOCREATEROLE NOREPLICATION, VALID UNTIL infinity, no memberships) | The same bootstrap Job. Explicit database privileges: the owner's CONNECT, CREATE, TEMPORARY on its own database (`keycloak`, `hatchet`), USAGE, CREATE on its `public` schema; anything else is revoked. |
 | Decision B's transition (`OWNERSHIP_PHASE=transition` on the Job): databases `keycloak` and `hatchet`, and every object in them but the extensions, owned by the role of the same name; `app` their only member (INHERIT TRUE, SET TRUE); `ALTER ROLE app IN DATABASE keycloak\|hatchet SET role = keycloak\|hatchet` | The same Job, while keycloak's and hatchet's pods still log in as `app`. Membership first, then the database, then one `ALTER ... OWNER` per object under `lock_timeout` 2 s (a busy one stays with `app` until the next run). The setting is made once nothing in that database is `app`'s; from then on `app`'s new sessions there start as the role. `hatchet`'s extension `btree_gist` stays `app`'s (only `REASSIGN OWNED` could move it, and that would move every database `app` owns). Needs the platform's init Job that no longer hands these databases back to `app` (platform PR 8). PUBLIC keeps CONNECT on `harness`, `keycloak` and `hatchet` in this phase, and gets it back when it lacks it. |
 | The end of the transition (`OWNERSHIP_PHASE=final`, after keycloak and hatchet log in as themselves): no members in `keycloak` or `hatchet`, no setting for `app`, and PUBLIC CONNECT revoked on `harness`, `keycloak` and `hatchet` with CONNECT for the owner and `pg_monitor` (which `cnpg_metrics_exporter` and the `dwN_platform_ro` logins inherit) | The same Job, per database and GATED: only once nothing in it is `app`'s and `app` has no session in it; until then it logs "the transition does not end yet (N objects still owned by app, M app sessions connected)" and changes nothing. `harness` has no gate. The harness role's login probe runs in the `harness` database (it needs no CONNECT on `postgres`). Rollback: set the phase back to `transition` (it grants PUBLIC CONNECT, the membership and the setting back); never revert the script. |
@@ -242,6 +242,30 @@ exist yet (a fresh cluster, before the platform's init Job) logs "database ... a
 follow on a later run. A service role's password rotates in the harness's order below, with that
 role's document and ExternalSecrets in place of the harness's, and the consuming service restarted
 last.
+
+**After changing the provision script or policy.** A ConfigMap-only change does not change the
+finished `openbao-strive-pg-harness-provision` Job's pod template. Its force annotation therefore
+does not re-run it: automatic convergence waits until its 24-hour TTL reaps it and Flux recreates
+it. On 2026-12-11, ailab #2273 left the new ExternalSecrets returning 403 for 35 minutes for this
+reason. After such a merge, the operator must confirm the Job has finished, delete it, and reconcile
+the `openbao` Kustomization against the merged source:
+
+```sh
+kubectl --context admin@ai -n openbao get job openbao-strive-pg-harness-provision
+# Only after Complete=True or Failed=True, with no active Pod:
+kubectl --context admin@ai -n openbao delete job openbao-strive-pg-harness-provision
+flux --context admin@ai -n flux-system reconcile kustomization openbao --with-source
+# Flux may take a moment to recreate it; `wait` on a Job that does not exist yet fails at once.
+for i in $(seq 1 30); do kubectl --context admin@ai -n openbao get job openbao-strive-pg-harness-provision >/dev/null 2>&1 && break; sleep 5; done
+kubectl --context admin@ai -n openbao wait --for=condition=complete job/openbao-strive-pg-harness-provision --timeout=300s
+kubectl --context admin@ai -n strive-ailab get externalsecrets
+```
+
+`wait` does not stop early when the Job fails, so do not read a timeout as slowness: look for a
+`Failed` condition with `kubectl describe job` and read `kubectl logs job/openbao-strive-pg-harness-provision`
+(both `-n openbao`). Require the new Job to complete and the affected ExternalSecrets to become Ready before switching
+consumers. The bootstrap Job already uses a content-hashed ConfigMap reference to change its pod
+template; the provision Job does not. This procedure changes no password by hand.
 
 **Wiring the harness service to it (the owner's H9.1 database step).** The harness's DSN is the
 Secret `strive-pg-harness-dsn` (key `database-url` ONLY), rendered by ailab's ExternalSecret of the

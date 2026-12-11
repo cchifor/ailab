@@ -187,7 +187,7 @@ spec:
       engineVersion: v2
       mergePolicy: Replace
       data:
-        database-url: "postgresql://hatchet:{{ .password | urlquery }}@strive-pg-rw.strive-ailab.svc.cluster.local:5432/hatchet"
+        database-url: "postgresql://hatchet:{{ .password | urlquery }}@strive-pg-rw.strive-ailab.svc.cluster.local:5432/hatchet?sslmode=require"
         username: hatchet
   data:
     - secretKey: password

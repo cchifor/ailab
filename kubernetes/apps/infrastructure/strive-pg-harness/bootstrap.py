@@ -25,6 +25,9 @@ the cutover window):
     workflow_app NOLOGIN NOBYPASSRLS, workflow_admin NOLOGIN BYPASSRLS): only a superuser can create
     a BYPASSRLS role, so on a fresh cluster an owner could not migrate from base otherwise. An existing
     group is left alone; its attributes belong to its migration and to the init Job's checks.
+    Airlock 0002 and workflow 0001 tolerate these pre-created groups with pg_roles IF NOT EXISTS
+    guards; both chains were run from base as their owner against roles this bootstrap created.
+    Migrations must keep group creation guarded and avoid ALTER ROLE when the attributes match.
 
 DECISION B'S TRANSITION (OWNERSHIP_PHASE=transition; the Job sets it, and any other value refuses the
 run before anything changes). keycloak and hatchet take their databases over from `app` while their
