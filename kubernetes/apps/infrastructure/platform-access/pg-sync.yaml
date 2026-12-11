@@ -117,7 +117,8 @@ data:
     # moves every object of airlock and workflow from `postgres` to airlock_owner / workflow_owner
     # (created by infrastructure/strive-pg-harness), and their migrations then run as it. Granted like the
     # grantors above (database-wide) but ONLY in that database, and skipped, with a log line, while the
-    # role does not exist yet. A database outside PLATFORM_DATABASES is ignored.
+    # role does not exist yet. A database outside PLATFORM_DATABASES refuses the run (a typo would
+    # otherwise silently drop the owner's default privileges).
     OWNER_GRANTORS_ENV = "PG_OWNER_DEFAULT_PRIV_GRANTORS"
     OWNER_GRANTORS_RAW = os.environ.get(OWNER_GRANTORS_ENV, "").split()
     SYSTEM_SCHEMAS = ("pg_catalog", "information_schema", "pg_toast")
@@ -245,12 +246,16 @@ data:
 
 
     def owner_grantors():
-        """PG_OWNER_DEFAULT_PRIV_GRANTORS as {database: role}; a malformed entry refuses the run."""
+        """PG_OWNER_DEFAULT_PRIV_GRANTORS as {database: role}; a malformed entry, or one naming a
+        database outside PLATFORM_DATABASES, refuses the run."""
         pairs = {}
         for entry in OWNER_GRANTORS_RAW:
             dbname, sep, role = entry.partition("=")
             if not sep or not dbname or not role or "=" in role or dbname in pairs:
                 sys.exit("%s entry %r is not a unique database=role pair; refusing to run" % (OWNER_GRANTORS_ENV, entry))
+            if dbname not in DATABASES:
+                sys.exit("%s entry %r names database %r, which is not in PLATFORM_DATABASES; refusing to run"
+                         % (OWNER_GRANTORS_ENV, entry, dbname))
             pairs[dbname] = role
         return pairs
 
@@ -341,7 +346,10 @@ data:
 
     def revoke_database(dbname, roles):
         """DROP OWNED BY strips every grant and default-privilege entry the role holds in this database
-        (it owns nothing, so nothing else is dropped). Skips roles that no longer exist."""
+        (it owns nothing, so nothing else is dropped). Skips roles that no longer exist. It is
+        grantor-agnostic: a default-privilege entry naming the role goes whoever its grantor is
+        (`app`, `postgres` or a database's dedicated owner from PG_OWNER_DEFAULT_PRIV_GRANTORS), so
+        every grantor grant_database uses is covered and DROP ROLE is never blocked by one."""
         conn = pg_connect(dbname)
         try:
             with conn:
