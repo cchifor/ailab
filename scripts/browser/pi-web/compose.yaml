@@ -12,7 +12,7 @@ networks:
         - subnet: 10.251.73.0/24   # not Docker's default pool: that overlaps the LAN (192.168.0.0/20)
 services:
   forward:
-    image: registry.k8s.io/kubectl:v1.35.0
+    image: registry.k8s.io/kubectl:v1.37.4
     command: ["--kubeconfig=/kube/config", "--context=admin@ai", "-n", "pi-web", "port-forward", "--address", "0.0.0.0", "svc/pi-web", "80:80"]
     volumes:
       - ${PI_WEB_KUBECONFIG:?set PI_WEB_KUBECONFIG to the ailab kubeconfig (run.sh does)}:/kube/config:ro
