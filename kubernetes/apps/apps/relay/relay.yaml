@@ -588,6 +588,9 @@ spec:
         # (the global budget protects the estate's one residential IP). Each slot's switch starts off.
         - name: RELAY_SEARCH_URL
           value: http://searxng.relay-search.svc.cluster.local:8080
+        # Relay B0 (v0.22.0): per-agent git repositories on the relay-agent-git volume; older images ignore it.
+        - name: RELAY_AGENT_GIT_DIR
+          value: /agent-git
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -597,6 +600,8 @@ spec:
         volumeMounts:
         - name: data
           mountPath: /data
+        - name: agent-git
+          mountPath: /agent-git
         - name: tmp
           mountPath: /tmp
         name: relay
@@ -610,9 +615,11 @@ spec:
           requests:
             cpu: 250m
             memory: 512Mi
+          # 2560Mi: B0's git processes (receive, fetch, maintenance; prlimit 512M soft / 1G hard each) beside Node. To be
+          # set from the v0.22.0 acceptance measurement of peak tree RSS (owner decision 2026-12-12).
           limits:
             cpu: '2'
-            memory: 1536Mi
+            memory: 2560Mi
         startupProbe:
           httpGet:
             path: /ready
@@ -658,6 +665,9 @@ spec:
       - name: data
         persistentVolumeClaim:
           claimName: relay-data
+      - name: agent-git
+        persistentVolumeClaim:
+          claimName: relay-agent-git
       - name: tmp
         emptyDir: {}
       - name: dumps
