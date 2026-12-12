@@ -5141,7 +5141,12 @@ the guard list in `router.yaml` (an owner merge; the router restarts), then `und
    account since 2026-12-05, unrelated to this release.
 3. `declare --execute` at 15:20:46Z, applied and verified (config revision 2938, the pool sync). `pool-claude` over
    `/v1/messages` 200.
-4. Guard list: this PR.
+4. Guard list: ailab #2314, owner merge 16:03:34Z (`afa8b4bd`). The router rolled at about 16:05Z (pod
+   `llm-router-5b9c84d67c-7bzgd`, 0 restarts). The guard reports `source: deployment`, `required: [pool-claude]`;
+   57 plugins active; `clientHints: drop` and the `pool-claude` declaration (`placement: conversation`) survived
+   the restart; config revision 2938; `pool-claude` over `/v1/messages` 200; no error in the log. A real
+   `undeclare --execute` at 16:05:40Z was refused with 422 `MESSAGES_NATIVE_REQUIRED`, and nothing changed.
+   10 minutes of traffic (Codex Responses and chat, Claude chat and Messages): every request complete.
 
 ### Rollback order
 
