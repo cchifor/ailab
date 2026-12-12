@@ -122,8 +122,9 @@ class Close(unittest.TestCase):
             {"installationId": "cc741145-f21b-4254-bda5-a901a23fff55", "slot": "relay-cc741145-s01",
              "stillTheAdmins": False}]
         self.slot_state([{"slot": "relay-cc741145-s01", "mode": "internet", "hosts": [], "search": True}])
-        self.assertEqual(self.w.close_window(), 0)
+        self.assertEqual(self.w.close_window(), 1)  # left widened: the exit code says so
         self.assertEqual([e for e in self.events if e[0] == "call" and e[1] == "slot-access"], [])
+        self.assertIn(("revoke", ADMIN_SUBJECT), self.events)  # and the rest of close still ran
 
     def test_an_unknown_search_state_is_not_widened(self):
         self.w.admin_edited_slots = lambda: [
