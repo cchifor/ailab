@@ -175,18 +175,27 @@ spec:
       # - A restore only for damaged data: a backup at schema 105, the restore point taken just before the roll or
       #   this roll's EARLIEST backup-database generation (written before migrate). Recorded after the roll
       #   (2026-12-12, schema 105: pg_restore shows each relay.dump's schema_migrations ending at 105, applied
-      #   2026-12-11 08:30:27Z). The 7-generation rotation prunes both generation directories, so each is KEPT as an
-      #   on-volume copy (byte-identical trees; dot-directories survive the prune, like .keep-pre-101):
-      #     restore point (job relay-postgres-dump-pre-v0210-0743):
+      #   2026-12-11 08:30:27Z). The 7-generation rotation prunes both backup directories, so each is KEPT as an
+      #   on-volume copy, a dot-directory the prune skips (like .keep-pre-101). Each copy is byte-identical to the
+      #   backup directory it copies, so a copy's tree sha below is also its original's; the two differ from each
+      #   other because the two dumps do:
+      #     restore point (job relay-postgres-dump-pre-v0210-0743), its backup directory
+      #       /dumps/20261212T074351Z-9d29a8f2-f3c8-436b-a777-72499b9bddc3, kept as
       #       /dumps/.keep-pre-106-20261212T074351Z-9d29a8f2-f3c8-436b-a777-72499b9bddc3 (15 files, tree sha a8b3e9ad, 10.4M)
-      #     the roll's pre-migration generation (backup-database init):
+      #     the roll's pre-migration backup (backup-database init), its backup directory
+      #       /dumps/20261212T074520Z-11d0f04c-8fac-439f-a4bf-819777831965, kept as
       #       /dumps/.keep-pre-106-20261212T074520Z-11d0f04c-8fac-439f-a4bf-819777831965 (15 files, tree sha 3d3f8d0e, 10.4M)
-      #   Restore = COPY one (never rename) back to its generation name and run the fence and restore below in the
-      #   SAME window, before any pod restart: a non-dot generation directory is the oldest in the rotation, and the
-      #   next backup init (any pod start, or the 00:15Z daily) prunes it. Keep the .keep- copy until the restore is
-      #   verified. Then recovery:fence with a FRESH generation using the v0.20.1 image (v0.21.0's fence demands
-      #   exactly 1..108), then a reviewed PR re-pins v0.20.1 with its release file. Writes since the roll are lost,
-      #   every v0.21.0 pairing included: uninstall ailab-k8s-4 first.
+      #   Restore, in this order and in ONE window with no pod start in between (a pod start runs backup init, whose
+      #   prune removes the oldest non-dot backup directory, the one copied back):
+      #     1. COPY one .keep- directory (never rename) back to its backup directory name above, and check its tree sha;
+      #     2. restore the database from that backup directory;
+      #     3. recovery:fence with a FRESH recovery generation (a new fence id kept in relay-restore-fencing, not a
+      #        backup directory) using the v0.20.1 image (v0.21.0's fence demands exactly 1..108). The fence script
+      #        (restore-fence.ts) neither writes nor prunes backups; only the hub Pod's backup-database init does, so
+      #        run the fence offline, without starting the hub;
+      #     4. a reviewed PR re-pins v0.20.1 with its release file.
+      #   Keep the .keep- copy until the restore is verified. Writes since the roll are lost, every v0.21.0 pairing
+      #   included: uninstall ailab-k8s-4 first.
       #   Cluster tool: relay-connector 0.21.0 verifies renderers 1-6; 0.20.x verifies 1-5 and refuses a v6 bundle.
       # Below, the v0.20.1 rollback still applies (at schema 108 once 106-108 ran, with the recovery caveat above):
       # Rollback from v0.20.1 (schema 105). 105 is additive, in one transaction with lock_timeout 10s (read at
