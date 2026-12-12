@@ -14,8 +14,12 @@ Two automation accounts, neither holding any Relay membership at rest (docs/runb
     python scripts/relay-e2e-window.py provision-tester              Keycloak user (no password yet; see shim)
     EDITOR="python scripts/relay-e2e-window.py shim" sops edit <devworker-seeds.sops.yaml>
                                      new tester password: written to dev-worker-4.json FIRST, then set in Keycloak
-    python scripts/relay-e2e-window.py open --expect-release relay-0.20.1 [--cluster ailab-k8s-3]
-                                                                    [--minutes 45] [--add-delay-s 120]
+    python scripts/relay-e2e-window.py open --expect-release relay-0.21.0 [--cluster ailab-k8s-4|ailab-k8s-3]
+                                                                    [--minutes 45] [--add-delay-s 120] [--no-agent]
+    python scripts/relay-e2e-window.py slot CLUSTER N PRESET        while a window is open: one agent slot's access,
+                                                                    a SLOT_PRESETS name (relay-e2e-call.py)
+    python scripts/relay-e2e-window.py slots CLUSTER                while a window is open: every slot's access
+    python scripts/relay-e2e-window.py add CLUSTER --slot N         while a window is open: agent pw-web-sNN in slot N
     python scripts/relay-e2e-window.py close
     python scripts/relay-e2e-window.py status
     python scripts/relay-e2e-window.py revoke                       emergency: both accounts to 0 memberships,
@@ -73,12 +77,15 @@ SEED_SCOPE = "dev-worker-4.json"
 SEED_FIELDS = ("relay_tester_user", "relay_tester_password")
 INSTALLATIONS = {  # relay-e2e-call.py pins the same; a window uses one (--cluster)
     "ailab-k8s-3": "bb258def-09c2-43fd-a206-55f01b21577c",  # paired 2026-12-11 on v0.20.1: the first with the fixed runtime
+    "ailab-k8s-4": "cc741145-f21b-4254-bda5-a901a23fff55",  # paired 2026-12-12 on v0.21.0: renderer 6, per-slot access
 }
+SLOT_PRESETS = ("relay-only", "web-full", "web-listed")  # relay-e2e-call.py SLOT_PRESETS holds what each sets
 AGENT_NAME = "pw-validate-1"  # relay-e2e-call.py pins the same
 # The default --cluster: the newest pairing, whose frozen runtime matches the current release. A cluster paired
 # on an older release keeps that release's runtime. ailab-k8s-1 (581e19fb) and ailab-k8s-2 (df04a441) predated
-# relay #890 (model turns answered 503) and were uninstalled on 2026-12-12.
-DEFAULT_CLUSTER = "ailab-k8s-3"
+# relay #890 (model turns answered 503) and were uninstalled on 2026-12-12. ailab-k8s-3 (renderer 5) has no per-slot
+# access; ailab-k8s-4 (renderer 6, v0.21.0) does.
+DEFAULT_CLUSTER = "ailab-k8s-4"
 LEASE = "relay-e2e-window"
 REAPER_CRONJOB = "relay-e2e-reaper"
 IMAGE = "python:3.13-bookworm@sha256:073ffebb96ae4d0ed73ccad59f08c47bd84af8a79f5258130f8458ac50ad9ff4"
@@ -446,7 +453,8 @@ def preflight(expect_release: str, cluster: str) -> dict:
 
 
 # ---------------------------------------------------------------- open / close
-def open_window(expect_release: str, minutes: int, add_delay_s: int = 120, cluster: str = DEFAULT_CLUSTER) -> int:
+def open_window(expect_release: str, minutes: int, add_delay_s: int = 120, cluster: str = DEFAULT_CLUSTER,
+                add: bool = True) -> int:
     if not 10 <= minutes <= MAX_MINUTES or not 0 <= add_delay_s <= 600:
         log(f"--minutes must be 10..{MAX_MINUTES} and --add-delay-s 0..600")
         return 2
@@ -476,6 +484,11 @@ def open_window(expect_release: str, minutes: int, add_delay_s: int = 120, clust
         # The tester BEFORE the agent: dev-worker-4 signs in and watches the row go Starting -> Running.
         grant(TESTER_SUBJECT, TESTER_NAME, "operator")
         result["tester"] = {"role": role_of(TESTER_SUBJECT), "email": TESTER_EMAIL}
+        if not add:
+            emit(result)
+            log(f"window open until {result['deadline']} with no agent (--no-agent): `slot`, `slots` and `add` work "
+                "until then; run `close` when dev-worker-4 reports done")
+            return 0
         log(f"tester is operator; adding {AGENT_NAME} in {add_delay_s} s (dev-worker-4 signs in meanwhile)")
         time.sleep(add_delay_s)
         owned()
@@ -598,6 +611,24 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
     return rc
 
 
+def in_window_call(*op: str) -> int:
+    """One allowlisted relay-e2e-call.py call while a window is open: the Lease's holder is an open window before
+    its deadline. It takes nothing; the window's own roles authorize the call, and its close removes every agent
+    the admin added (by ID, from the database), these included."""
+    holder, exp, _ = Lease(*lease_tools()).current()
+    now = time.time()
+    if not (holder.startswith("window-") and now < exp and now < holder_end(holder) - CLEANUP_S):
+        log(f"refusing: no open window holds the Lease (holder {holder or None!r})")
+        return 7
+    c = admin_creds()
+    try:
+        rc, out = call(c["username"], c["password"], *op)
+    finally:
+        c = None
+    emit(out)
+    return rc
+
+
 def status() -> int:
     lease = Lease(*lease_tools())
     holder, exp, _ = lease.current()
@@ -648,6 +679,16 @@ def main(argv: list[str]) -> int:
     po.add_argument("--minutes", type=int, default=MAX_MINUTES)
     po.add_argument("--add-delay-s", type=int, default=120, help="between the tester's role and Add agent")
     po.add_argument("--cluster", choices=sorted(INSTALLATIONS), default=DEFAULT_CLUSTER)
+    po.add_argument("--no-agent", action="store_true", help="grant the roles only; add agents with `add`")
+    ps = sub.add_parser("slot")
+    ps.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    ps.add_argument("n", type=int, choices=range(1, 5))
+    ps.add_argument("preset", choices=SLOT_PRESETS)
+    pl = sub.add_parser("slots")
+    pl.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    pd = sub.add_parser("add")
+    pd.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    pd.add_argument("--slot", type=int, required=True, choices=range(1, 5))
     sub.add_parser("close")
     sub.add_parser("status")
     sub.add_parser("revoke")
@@ -659,7 +700,17 @@ def main(argv: list[str]) -> int:
     if a.cmd == "open":
         if not re.fullmatch(r"relay-\d+\.\d+\.\d+", a.expect_release):
             p.error("--expect-release must look like relay-0.20.1")
-        return open_window(a.expect_release, a.minutes, a.add_delay_s, a.cluster)
+        return open_window(a.expect_release, a.minutes, a.add_delay_s, a.cluster, add=not a.no_agent)
+    if a.cmd in ("slot", "slots", "add"):
+        holder, _, _ = Lease(*lease_tools()).current()
+        op_id = str(uuid.uuid5(NS, f"{holder}/{a.cmd}/{a.cluster}/{getattr(a, 'n', None) or getattr(a, 'slot', None)}"
+                               f"/{getattr(a, 'preset', '')}"))
+        if a.cmd == "slot":
+            return in_window_call("slot-access", a.cluster, str(a.n), a.preset, "--operation-id", op_id)
+        if a.cmd == "slots":
+            return in_window_call("slot-state", a.cluster)
+        return in_window_call("add-agent", a.cluster, "--operation-id", op_id, "--slot", str(a.slot),
+                              "--wait-s", "420")
     if a.cmd == "close":
         return close_window()
     if a.cmd == "status":

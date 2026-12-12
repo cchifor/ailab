@@ -169,6 +169,93 @@ class CallScript(unittest.TestCase):
         self.assertEqual(rc, 1)
         self.assertIn("error", out)
 
+    def test_slot_presets_are_the_validations_three_and_the_default(self):
+        w = load("relay_e2e_window_presets", ROOT / "scripts" / "relay-e2e-window.py")
+        self.assertEqual(set(self.c.SLOT_PRESETS), set(w.SLOT_PRESETS))
+        self.assertEqual(self.c.SLOT_PRESETS["relay-only"], {"mode": "relay", "hosts": [], "search": False})
+        self.assertEqual(self.c.SLOT_PRESETS["web-full"], {"mode": "internet", "hosts": [], "search": True})
+        self.assertEqual(self.c.SLOT_PRESETS["web-listed"]["hosts"], ["*.wikipedia.org", "hnrss.org"])
+        self.assertFalse(self.c.SLOT_PRESETS["web-listed"]["search"])
+
+    def test_slot_names_are_agent_slots_only(self):
+        inst = "cc741145-f21b-4254-bda5-a901a23fff55"
+        self.assertEqual(self.c.slot_name(inst, 1), "relay-cc741145-s01")
+        self.assertEqual(self.c.slot_name(inst, 4), "relay-cc741145-s04")
+        for bad in (0, 5):  # s00 is the canary slot
+            with self.assertRaises(ValueError):
+                self.c.slot_name(inst, bad)
+
+    def test_slotted_add_agent_names_the_slot_and_its_agent(self):
+        sent = []
+
+        class C:
+            def api(self, method, path, payload=None):
+                sent.append((method, path, payload))
+                return 202, {"jobId": "11111111-1111-4111-8111-111111111111", "name": payload["name"],
+                             "installationId": "cc741145-f21b-4254-bda5-a901a23fff55", "state": "running",
+                             "slot": payload.get("slot")}
+        rc, out = self.c.add_agent(C(), "cc741145-f21b-4254-bda5-a901a23fff55",
+                                   "22222222-2222-4222-8222-222222222222", 0, slot=2)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(sent[0][2]["name"], "pw-web-s02")
+        self.assertEqual(sent[0][2]["slot"], "relay-cc741145-s02")
+
+    def test_slot_access_puts_egress_then_search_with_derived_operation_ids(self):
+        sent = []
+
+        class C:
+            def api(self, method, path, payload=None):
+                sent.append((method, path, payload))
+                return 200, {}
+        op = "22222222-2222-4222-8222-222222222222"
+        rc, out = self.c.slot_access(C(), "cc741145-f21b-4254-bda5-a901a23fff55", 2, "web-listed", op)
+        self.assertEqual(rc, 0, out)
+        (m1, p1, b1), (m2, p2, b2) = sent
+        self.assertEqual((m1, p1), ("PUT", "/api/clusters/cc741145-f21b-4254-bda5-a901a23fff55/slots/relay-cc741145-s02/egress"))
+        self.assertEqual((b1["mode"], b1["hosts"]), ("listed", ["*.wikipedia.org", "hnrss.org"]))
+        self.assertEqual((m2, p2, b2["enabled"]),
+                         ("PUT", "/api/clusters/cc741145-f21b-4254-bda5-a901a23fff55/slots/relay-cc741145-s02/search", False))
+        self.assertEqual(len({op, b1["operationId"], b2["operationId"]}), 3)
+
+    def test_slot_access_stops_when_the_egress_edit_is_refused(self):
+        sent = []
+
+        class C:
+            def api(self, method, path, payload=None):
+                sent.append(path)
+                return 409, {"code": "conflict"}
+        rc, out = self.c.slot_access(C(), "cc741145-f21b-4254-bda5-a901a23fff55", 1, "web-full",
+                                     "22222222-2222-4222-8222-222222222222")
+        self.assertEqual(rc, 1)
+        self.assertEqual(len(sent), 1)
+        self.assertIn("error", out)
+
+
+class InWindow(unittest.TestCase):
+    def setUp(self):
+        self.w = load("relay_e2e_window_inwin", ROOT / "scripts" / "relay-e2e-window.py")
+        self.calls = []
+        self.w.lease_tools = lambda: (None, None)
+        self.w.admin_creds = lambda: {"username": "a", "password": "x"}
+        self.w.call = lambda *a, **k: (self.calls.append(a[2:]), (0, {"op": a[2]}))[1]
+        self.w.emit = lambda obj: None
+
+    def with_holder(self, holder, exp):
+        self.w.Lease = lambda *_: FakeLease(holder, exp)
+
+    def test_a_call_runs_only_inside_an_open_window(self):
+        end = int(time.time() + 600 + self.w.CLEANUP_S)
+        self.with_holder(f"window-abc-{end}", time.time() + 600)
+        self.assertEqual(self.w.in_window_call("slot-state", "ailab-k8s-4"), 0)
+        self.assertEqual(self.calls, [("slot-state", "ailab-k8s-4")])
+
+    def test_no_window_past_its_deadline_or_a_close_refuses(self):
+        for holder, exp in (("", 0), (f"window-abc-{int(time.time() + 60)}", time.time() + 600),
+                            (f"close-abc-{int(time.time() + 900)}", time.time() + 600), ("reaper-pod", time.time() + 60)):
+            self.with_holder(holder, exp)
+            self.assertEqual(self.w.in_window_call("slot-state", "ailab-k8s-4"), 7)
+        self.assertEqual(self.calls, [])
+
 
 class Reaper(unittest.TestCase):
     def setUp(self):
