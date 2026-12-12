@@ -5104,3 +5104,107 @@ router keeps only the cloud qwen route `qwen3.8-27b`.
 - **Network discovery** cannot re-add them: it scans only when asked, and its results are suggestions. Its `servers`
   entries for `:8082` and the router's 8082 egress go in a separate change, merged in a quiet window because editing
   `ROUTER_PLUGIN_CONFIG` restarts the router. They have no effect now that the accounts are gone.
+
+## Claude over native Messages (2026-12-12, llm-router #217, ADR 0047)
+
+The image `main` 3e8d8cb (ailab #2311, `docs/runbooks/relay-router-main-3e8d8cb-20261212.md`) carries the code. Three
+live settings switch it on, each a recorded operation of `scripts/llm-router/claude-native-config.py` (a dry run unless
+`--execute`; every execute reads the settings back and waits for the synced route):
+
+| Part | Command or change | Effect |
+|---|---|---|
+| Client hints | `client-hints drop` | A Claude Code seat drops the client hints it cannot pass upstream (the `anthropic-beta` header, system and tool `cache_control`) and discloses them in `request.parameters_adjusted`, instead of refusing the request. Message-level hints are kept, within the 4-breakpoint budget. |
+| Declaration | `declare` | `pool-claude` is declared Messages-native (`anthropicMessages: true`): the pool only admits Claude seats with tools and output limits on, and a write that would bring a new problem into it is refused. |
+| Guard | `ROUTER_PLUGIN_CONFIG` `"messages-native-routes":{"required":["pool-claude"]}` (`router.yaml`) | The declaration cannot be undone from the settings editor or the Assistant: `undeclare` is refused with 422 `MESSAGES_NATIVE_REQUIRED` while the route is listed. |
+
+`pool-claude` is the route pi-web's `llm-router-claude` provider calls (`X-Router-Route: pool-claude`). The last Claude
+seat cannot be deleted while `pool-claude` is declared. While the guard lists `pool-claude`, `undeclare` is refused
+too (422 `MESSAGES_NATIVE_REQUIRED`), so retiring the last seat takes three steps in order: remove `pool-claude` from
+the guard list in `router.yaml` (an owner merge; the router restarts), then `undeclare`, then delete the seat.
+
+### Rollout record (2026-12-12)
+
+1. Image: ailab #2311, owner merge 14:55:12Z (`aacc0f75`). Flux rolled it at about 14:56Z: pod `llm-router-656d946f78-nnxc2`,
+   image `feaa3607…`, 0 restarts. 57 plugins active, `messages-native-routes` active with `required: []`, config revision
+   2935 unchanged by the start, no error in the log.
+   - Requests: `claude/haiku` over Chat Completions 200 (seat `claude`); `pool-claude` over `/v1/messages` 200 (`claude-4`);
+     `pool-codex` over `/v1/responses`, streamed, `response.completed`; 5 message-level `cache_control` hints → the
+     router's 400 ("7 cache breakpoints with Claude Code's own 2; the upstream accepts at most 4"), nothing sent upstream;
+     a body over 2 MiB → 413 `request_too_large` in the Anthropic envelope on `/v1/messages` and `/v1/messages/`.
+   - `validate-live`: 6/9, the same failing set as on 2026-12-10 (`codex text`, `codex stream`, `codex tool call`:
+     `MODEL_REQUIRED`). The pre-roll baseline run was cut by the roll itself, so the 12-10 record was the baseline.
+   - 13 minutes of traffic (Codex, Claude, local): no failure class other than the probes above.
+2. `client-hints drop --execute` at 15:09:39Z, applied and verified. A request shaped like an unmodified Pi
+   (`anthropic-beta`, system and tool `cache_control`) → 200, with `request.parameters_adjusted` listing the three dropped
+   hints. 10 minutes of traffic (149 Codex Responses, 29 local, 8 Claude chat): no new failure class. The one `anthropic`
+   API-account failure in the window (`pool-claude-api`, `invalid_request_error`) is the same as every request of that
+   account since 2026-12-05, unrelated to this release.
+3. `declare --execute` at 15:20:46Z, applied and verified (config revision 2938, the pool sync). `pool-claude` over
+   `/v1/messages` 200.
+4. Guard list: this PR.
+
+### Rollback order
+
+The forward state (plan `2026-12-12-claude-native-messages`, T20) has four parts, applied in this order: the image
+with llm-router #217; `provider-claude` `clientHints: drop`; `anthropicMessages: true` on the smart pool `pool-claude`;
+and `"messages-native-routes":{"required":["pool-claude"]}` in `ROUTER_PLUGIN_CONFIG`. Roll back in the reverse order,
+and finish each step before you start the next. If a part was never applied, skip its step.
+
+1. **The guard list.** Revert the `ROUTER_PLUGIN_CONFIG` change in `router.yaml`. It is an owner merge, and the router
+   restarts (Recreate). Check that `GET /admin/v1/plugins/messages-native-routes/config` shows `source: plugin` and
+   `required: []`. This step comes first because, while `pool-claude` is listed, step 2 is refused with
+   422 `MESSAGES_NATIVE_REQUIRED`. That refusal is by design and was rehearsed.
+2. **The declaration.** `python scripts/llm-router/claude-native-config.py undeclare` (a dry run), then the same
+   command with `--execute`. The script waits until the synced `pool-claude` route in `/admin/v1/config` no longer
+   has `anthropicMessages`. The pool keeps `placement`, `timeoutMs` and `idleTimeoutMs`: they predate this change
+   (R6). Use `unplace` only to remove placement itself; it is not part of this rollback.
+3. **The client hints.** `python scripts/llm-router/claude-native-config.py client-hints remove` (a dry run), then
+   with `--execute`. The removal deletes the key; setting it to `refuse` is not enough. The save re-checks the
+   installed Claude CLI (`/data/tools`, 2.1.283), and that check is instant on the live volume. The save also writes the
+   provider's other defaults (`warmSessions: false`, `warmIdleMs: 300000`) into `plugins.yml`. The older image knows
+   both keys.
+4. **The image.** Revert the image-pin change in `router.yaml` (an owner merge). After the roll, check
+   `GET /admin/v1/plugins`: 56 plugins, none `pending` or `failed`. `/ready` alone is not enough (see below). Then check
+   `/v1/routes`: `claude`, `pool-claude`, `claude-sub-opus` and `canary-pi-claude` show `anthropicMessages: true`
+   again, and `pool-codex` and `codex` are available. This `/v1/routes` flag is not the declaration undone in step 2:
+   it is the capability every image reports for a route served by Claude subscription seats (the old image showed it
+   before this release too). It disappears only when `provider-claude` is not running (see below).
+
+### Why the order matters
+
+Starting the older image (cc6d358) directly on the final state was rehearsed. `/ready`
+answered 200, so the rollout looks healthy, but `provider-claude` and `smart-pools` stayed `pending`: their strict
+schemas refuse `clientHints` and `anthropicMessages`. With no Claude subscription provider running, `/v1/routes`
+dropped `anthropicMessages` from every Claude subscription route, Claude requests could not be served, and the pools
+stopped syncing. A running router overwrites `plugins.yml`, so do not edit that file by hand. To recover, roll the new
+image forward again, run steps 2 and 3, then roll the image back.
+
+### Safe partial states (rehearsed)
+
+- The older image ignores the `messages-native-routes` entry in `ROUTER_PLUGIN_CONFIG`. On a volume where steps 2 and
+  3 are done, it started with 56 active plugins and the same settings and routes. A missed step 1 therefore does not
+  break the image rollback; missed steps 2 and 3 do.
+- The new image with the live `ROUTER_PLUGIN_CONFIG` and neither setting applied (the image-only state) differs from
+  the old image in one way: the required plugin `messages-native-routes` is active with an empty list. The first pool
+  sync writes nothing.
+- Steps 2 and 3 are independent of each other. Either one on its own leaves the new image working.
+
+### Rehearsal record (2026-12-12)
+
+Run in local Docker on a `VACUUM INTO` copy of the live database (config
+revision 2935, with the journal, chat history, images and sign-in sessions deleted from the copy) and the live
+`plugins.yml`. There was no `router.secrets.key`, and the network was internal with no egress. The new image was built
+from llm-router `895a816` (the #217 head) on the pinned runtime; the old image was the live `2083af0e…` (cc6d358).
+- Forward: all 15 assertions passed. These covered the effective settings, the `pool-claude` route in
+  `/admin/v1/config` and in `/v1/routes`, `pool-codex` and `codexNativeRequired` unchanged, the refused `undeclare`, an
+  unrelated configuration write (200), and a refused settings PATCH on the deployment-managed guard
+  (409 `PLUGIN_CONFIG_MANAGED`).
+- Rollback, steps 1 to 4: the older image started with 56 plugins and none failed. Its settings, routes and
+  `/v1/routes` were identical to the pre-change baseline, apart from settings revisions and key order in `plugins.yml`.
+  A no-op configuration write on the older image returned 200, so the Codex pools and the Claude routes still
+  validate.
+- Staging artefact: a staging volume has no `/data/tools`. On an internal network, the `client-hints` save then hangs
+  on the CLI install (`installTimeoutMs`, 10 min). Install `@anthropic-ai/claude-code@2.1.283` into the staging volume's
+  `/data/tools/_anthropic-ai_claude-code_2.1.283` first, with the installer's npm command from a sidecar container.
+- Repeated on the published image (`3e8d8cb`, `feaa3607…`) from a fresh volume: 15/15 forward, the refused `undeclare`,
+  and a rollback that matched the baseline.
