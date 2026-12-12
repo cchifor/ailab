@@ -49,7 +49,7 @@ class FakeLease:
 
 
 AGENT = {"workerId": "11111111-1111-4111-8111-111111111111", "name": "pw-validate-1",
-         "installationId": "df04a441-05c6-48ce-99bf-24a253efb9bf", "removed": False}
+         "installationId": "bb258def-09c2-43fd-a206-55f01b21577c", "removed": False}
 
 
 class Close(unittest.TestCase):
@@ -82,7 +82,7 @@ class Close(unittest.TestCase):
         self.assertTrue(me.startswith("close-") and adopt)  # its own holder, taken over from the window
         self.assertEqual(self.order(), ["revoke-tester", "undone", "grant", "call", "undone", "revoke-admin",
                                         "sso", "sso"])
-        self.assertIn(("call", "revoke-agent", "ailab-k8s-2", AGENT["workerId"]), self.events)
+        self.assertIn(("call", "revoke-agent", "ailab-k8s-3", AGENT["workerId"]), self.events)
         self.assertEqual(self.lease.released, [me])
 
     def test_close_never_holds_past_the_windows_hard_end(self):
@@ -164,7 +164,7 @@ class CallScript(unittest.TestCase):
             def api(self, method, path, payload=None):
                 return 202, {"jobId": "11111111-1111-4111-8111-111111111111", "installationId": "other",
                              "name": "pw-validate-1", "state": "queued"}
-        rc, out = self.c.add_agent(C(), "df04a441-05c6-48ce-99bf-24a253efb9bf",
+        rc, out = self.c.add_agent(C(), "bb258def-09c2-43fd-a206-55f01b21577c",
                                    "22222222-2222-4222-8222-222222222222", 0)
         self.assertEqual(rc, 1)
         self.assertIn("error", out)
