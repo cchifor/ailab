@@ -176,6 +176,157 @@ class SeedMerge(unittest.TestCase):
             self.assertEqual(stat.S_IMODE(os.stat(self.agent / n).st_mode), 0o600, n)
 
 
+class SeedLists(unittest.TestCase):
+    """settings.json `extensions` and `packages` are lists the owner also edits (pi-web's plugins panel writes
+    `packages`). The seed manages only the entries it wrote, recorded in pi-web-seed-state.json: it upgrades or
+    removes those when the defaults change, and never touches an entry the owner added, changed or removed.
+    Design: docs/superpowers/plans/2026-12-12-claude-native-messages.md, ruling R7."""
+
+    EXT = "/etc/pi-web/extensions/router-claude-messages.js"
+
+    def setUp(self):
+        self.tmp = Path(tempfile.mkdtemp())
+        self.agent = self.tmp / ".pi" / "agent"
+        self.seed = self.tmp / "seed"
+        shutil.copytree(SEED_DIR, self.seed)
+
+    def tearDown(self):
+        shutil.rmtree(self.tmp, ignore_errors=True)
+
+    def defaults(self, **lists):
+        d = json.loads((self.seed / "settings.defaults.json").read_text(encoding="utf-8"))
+        for key in ("extensions", "packages"):
+            d.pop(key, None)
+        d.update(lists)
+        (self.seed / "settings.defaults.json").write_text(json.dumps(d), encoding="utf-8")
+
+    def settings(self, value=None):
+        path = self.agent / "settings.json"
+        if value is None:
+            return json.loads(path.read_text(encoding="utf-8"))
+        self.agent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value), encoding="utf-8")
+
+    def boot(self, ok=True):
+        r = subprocess.run([NODE, str(SCRIPT), str(self.agent), str(self.seed)],
+                           capture_output=True, text=True, timeout=60)
+        if ok:
+            self.assertEqual(r.returncode, 0, r.stderr)
+        return r
+
+    def test_seeds_lists_into_fresh_settings(self):
+        self.defaults(extensions=[self.EXT], packages=["npm:pi-subagents@0.90.0", "npm:@narumitw/pi-plan-mode@0.66.0"])
+        self.boot()
+        s = self.settings()
+        self.assertEqual(s["extensions"], [self.EXT])
+        self.assertEqual(s["packages"], ["npm:pi-subagents@0.90.0", "npm:@narumitw/pi-plan-mode@0.66.0"])
+        state = json.loads((self.agent / "pi-web-seed-state.json").read_text(encoding="utf-8"))
+        self.assertEqual(state["lists"]["packages"], s["packages"])
+
+    def test_state_file_mode_0600(self):
+        if os.name == "nt":
+            self.skipTest("POSIX modes")
+        self.defaults(packages=["npm:pi-subagents@0.90.0"])
+        self.boot()
+        self.assertEqual(stat.S_IMODE((self.agent / "pi-web-seed-state.json").stat().st_mode), 0o600)
+
+    def test_managed_package_upgraded_when_defaults_bump(self):
+        self.defaults(packages=["npm:pi-subagents@0.90.0", "npm:@scope/other@1.0.0"])
+        self.boot()
+        self.defaults(packages=["npm:pi-subagents@0.91.0", "npm:@scope/other@1.0.1"])
+        self.boot()
+        self.assertEqual(self.settings()["packages"], ["npm:pi-subagents@0.91.0", "npm:@scope/other@1.0.1"])
+
+    def test_managed_entry_removed_when_defaults_drop_it(self):
+        self.defaults(packages=["npm:pi-subagents@0.90.0", "npm:@juicesharp/rpiv-todo@2.16.0"])
+        self.boot()
+        self.defaults(packages=["npm:@juicesharp/rpiv-todo@2.16.0"])
+        self.boot()
+        self.assertEqual(self.settings()["packages"], ["npm:@juicesharp/rpiv-todo@2.16.0"])
+
+    def test_extension_entry_removed_when_defaults_drop_it(self):
+        # The rollback path: a later seed without the extension removes the path it had added.
+        self.defaults(extensions=[self.EXT])
+        self.boot()
+        self.defaults(extensions=[])
+        self.boot()
+        self.assertEqual(self.settings()["extensions"], [])
+
+    def test_owner_changed_pin_is_kept(self):
+        self.defaults(packages=["npm:pi-subagents@0.90.0"])
+        self.boot()
+        s = self.settings()
+        s["packages"] = ["npm:pi-subagents@0.95.0"]
+        self.settings(s)
+        self.defaults(packages=["npm:pi-subagents@0.91.0"])
+        self.boot()
+        self.assertEqual(self.settings()["packages"], ["npm:pi-subagents@0.95.0"])
+
+    def test_owner_added_entry_is_kept(self):
+        self.settings({"packages": ["npm:owner-thing@1.0.0", {"source": "git:github.com/o/p@v1", "skills": []}],
+                       "extensions": ["/home/node/my-ext.ts"]})
+        self.defaults(extensions=[self.EXT], packages=["npm:pi-subagents@0.90.0"])
+        self.boot()
+        s = self.settings()
+        self.assertEqual(s["packages"], ["npm:owner-thing@1.0.0", {"source": "git:github.com/o/p@v1", "skills": []},
+                                         "npm:pi-subagents@0.90.0"])
+        self.assertEqual(s["extensions"], ["/home/node/my-ext.ts", self.EXT])
+        self.defaults(extensions=[], packages=[])
+        self.boot()
+        s = self.settings()
+        self.assertEqual(s["packages"], ["npm:owner-thing@1.0.0", {"source": "git:github.com/o/p@v1", "skills": []}])
+        self.assertEqual(s["extensions"], ["/home/node/my-ext.ts"])
+
+    def test_owner_pin_present_before_first_seed_wins(self):
+        self.settings({"packages": ["npm:pi-subagents@0.80.0"]})
+        self.defaults(packages=["npm:pi-subagents@0.90.0"])
+        self.boot()
+        self.assertEqual(self.settings()["packages"], ["npm:pi-subagents@0.80.0"])
+
+    def test_owner_removed_managed_entry_not_readded(self):
+        self.defaults(packages=["npm:pi-subagents@0.90.0", "npm:@juicesharp/rpiv-todo@2.16.0"])
+        self.boot()
+        s = self.settings()
+        s["packages"] = ["npm:@juicesharp/rpiv-todo@2.16.0"]
+        self.settings(s)
+        self.boot()
+        self.defaults(packages=["npm:pi-subagents@0.91.0", "npm:@juicesharp/rpiv-todo@2.16.0"])
+        self.boot()
+        self.assertEqual(self.settings()["packages"], ["npm:@juicesharp/rpiv-todo@2.16.0"])
+
+    def test_object_form_matched_by_source(self):
+        self.settings({"packages": [{"source": "npm:pi-subagents@0.88.0", "skills": []}]})
+        self.defaults(packages=["npm:pi-subagents@0.90.0"])
+        self.boot()
+        self.assertEqual(self.settings()["packages"], [{"source": "npm:pi-subagents@0.88.0", "skills": []}])
+
+    def test_no_duplicates(self):
+        self.defaults(extensions=[self.EXT], packages=["npm:pi-subagents@0.90.0"])
+        for _ in range(3):
+            self.boot()
+        s = self.settings()
+        self.assertEqual(s["extensions"], [self.EXT])
+        self.assertEqual(s["packages"], ["npm:pi-subagents@0.90.0"])
+
+    def test_non_array_list_stops_pod(self):
+        self.settings({"packages": "npm:pi-subagents@0.90.0"})
+        before = (self.agent / "settings.json").read_bytes()
+        self.defaults(packages=["npm:pi-subagents@0.90.0"])
+        r = self.boot(ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn('"packages" is not a list', r.stderr)
+        self.assertEqual((self.agent / "settings.json").read_bytes(), before)
+        self.assertFalse((self.agent / "models.json").exists())
+
+    def test_unparseable_state_stops_pod(self):
+        self.defaults(packages=["npm:pi-subagents@0.90.0"])
+        self.boot()
+        (self.agent / "pi-web-seed-state.json").write_text("{not json", encoding="utf-8")
+        r = self.boot(ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("pi-web-seed-state.json", r.stderr)
+
+
 class SeedContract(unittest.TestCase):
     """The seed data itself: every provider goes to the router with the mounted key, and none of
     them is Anthropic's built-in provider (Claude only through llm-router, ADR 0046)."""

@@ -9,6 +9,13 @@
 //                 compaction.modelOverrides entries are added only where absent: a default model or an
 //                 override the owner chose later is never overwritten. defaultProvider and defaultModel
 //                 are one choice: they are seeded together, and only when the file has neither.
+//                 The lists `extensions` and `packages` are MANAGED per entry (the owner also edits them, and
+//                 pi-web's plugins panel writes `packages`): the seed records the entries it wrote in
+//                 pi-web-seed-state.json, upgrades or removes exactly those when the defaults change, and never
+//                 touches an entry the owner added, changed or removed. A package is identified by its npm name
+//                 (`npm:pi-subagents@0.90.0` -> pi-subagents) or, for other sources, by the whole source; an
+//                 owner entry for the same package wins over the default, and a managed entry the owner removed
+//                 stays removed (ADR 0047; plan 2026-12-12-claude-native-messages, ruling R7).
 //
 // Both files are read the way Pi reads them (coding-agent utils/json.ts and utils/text.ts): a leading BOM,
 // `//` line comments and trailing commas are accepted, and an empty file is {}. The rewrite keeps the data
@@ -28,6 +35,44 @@ if (!agentDir || !seedDir) {
 }
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
+const LISTS = ["extensions", "packages"];
+const STATE = "pi-web-seed-state.json";
+
+// An entry's identity: a package by its npm name or its whole source, an extension by its path.
+function entryKey(list, entry) {
+  const source = isObject(entry) ? entry.source : entry;
+  if (typeof source !== "string") return JSON.stringify(entry);
+  if (list === "packages" && source.startsWith("npm:")) {
+    const spec = source.slice(4);
+    const at = spec.lastIndexOf("@");
+    return "npm:" + (at > 0 ? spec.slice(0, at) : spec);
+  }
+  return source;
+}
+const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+
+// One managed list. `current`: the owner's file; `defaults`: this seed's; `managed`: the entries the seed wrote
+// last time; `removed`: keys of managed entries the owner deleted. Returns the new list and state.
+function mergeList(list, current, defaults, managed, removed) {
+  const isManaged = (entry) => managed.some((m) => same(m, entry));
+  const wanted = new Map(defaults.map((d) => [entryKey(list, d), d]));
+  const nowRemoved = new Set(removed);
+  for (const m of managed) if (!current.some((c) => same(c, m))) nowRemoved.add(entryKey(list, m));
+  const out = [], nextManaged = [];
+  for (const entry of current) {
+    if (!isManaged(entry)) { out.push(entry); continue; }        // the owner's: kept as is
+    const want = wanted.get(entryKey(list, entry));
+    if (want === undefined) continue;                              // the defaults dropped it
+    out.push(want); nextManaged.push(want);                        // kept or upgraded
+  }
+  const present = new Set(out.map((e) => entryKey(list, e)));
+  for (const [key, entry] of wanted) {
+    if (present.has(key) || nowRemoved.has(key)) continue;
+    out.push(entry); nextManaged.push(entry); present.add(key);
+  }
+  // A removal is remembered only while the defaults still offer that entry.
+  return { list: out, managed: nextManaged, removed: [...nowRemoved].filter((k) => wanted.has(k)).sort() };
+}
 
 // Pi's stripJsonComments, verbatim: `//` line comments and trailing commas, string literals untouched.
 function stripJsonComments(input) {
@@ -67,8 +112,10 @@ try {
   const seedSettings = readObject(join(seedDir, "settings.defaults.json"), { optional: false });
   const modelsPath = join(agentDir, "models.json");
   const settingsPath = join(agentDir, "settings.json");
+  const statePath = join(agentDir, STATE);
   const models = readObject(modelsPath, { optional: true });
   const settings = readObject(settingsPath, { optional: true });
+  const state = readObject(statePath, { optional: true });
 
   if (models.providers !== undefined && !isObject(models.providers)) {
     throw new Error(`${modelsPath}: "providers" is not an object; nothing was written`);
@@ -80,11 +127,33 @@ try {
     throw new Error(`${settingsPath}: "compaction.modelOverrides" is not an object; nothing was written`);
   }
 
+  for (const key of LISTS) {
+    if (settings[key] !== undefined && !Array.isArray(settings[key])) {
+      throw new Error(`${settingsPath}: "${key}" is not a list; nothing was written`);
+    }
+    if (seedSettings[key] !== undefined && !Array.isArray(seedSettings[key])) {
+      throw new Error(`settings.defaults.json: "${key}" is not a list; nothing was written`);
+    }
+    const s = state.lists?.[key], r = state.removed?.[key];
+    if ((s !== undefined && !Array.isArray(s)) || (r !== undefined && !Array.isArray(r))) {
+      throw new Error(`${statePath}: "${key}" is not a list; fix or remove the file, nothing was written`);
+    }
+  }
+
   models.providers = { ...(models.providers ?? {}), ...seedModels.providers };
+
+  const nextState = { version: 1, lists: {}, removed: {} };
+  for (const key of LISTS) {
+    const merged = mergeList(key, settings[key] ?? [], seedSettings[key] ?? [], state.lists?.[key] ?? [],
+      state.removed?.[key] ?? []);
+    if (merged.list.length > 0 || settings[key] !== undefined) settings[key] = merged.list;
+    nextState.lists[key] = merged.managed;
+    nextState.removed[key] = merged.removed;
+  }
 
   const PAIR = ["defaultProvider", "defaultModel"];
   for (const [key, value] of Object.entries(seedSettings)) {
-    if (key === "compaction" || PAIR.includes(key)) continue;
+    if (key === "compaction" || PAIR.includes(key) || LISTS.includes(key)) continue;
     if (!(key in settings)) settings[key] = value;
   }
   if (PAIR.every((k) => !(k in settings))) {
@@ -102,6 +171,7 @@ try {
   mkdirSync(agentDir, { recursive: true });
   writeAtomic(modelsPath, models);
   writeAtomic(settingsPath, settings);
+  writeAtomic(statePath, nextState);
   console.log(`seed-config: providers ${Object.keys(seedModels.providers).join(", ")} merged into ${modelsPath}; settings defaults applied where absent`);
 } catch (err) {
   console.error(`seed-config: ${err.message}`);
