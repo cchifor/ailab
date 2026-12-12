@@ -136,7 +136,7 @@ spec:
         - name: cert-probe
           # Reads the certificate this pod's Caddy SERVES (TLS to localhost), which no other signal can
           # see when a node's Secret projection goes stale. cert-probe.sh has the details.
-          image: alpine/openssl:3.5.10@sha256:397a274428e17bcddd5c4b3a9d8d7ae8c37fe478ccba90456c4e2354153f86b0
+          image: alpine/openssl:3.5.10@sha256:5a8034c63380257ea9aa9b7e3f34a0c3a454103cadc1ac5f401a11ead041736c
           imagePullPolicy: IfNotPresent
           command: [sh, /etc/caddy/cert-probe.sh]
           env:
