@@ -119,8 +119,24 @@ class RouterMessagesPayload(unittest.TestCase):
         ]}
         before = json.dumps(payload, sort_keys=True)
         r = run({"op": "payload", "payload": payload})
-        self.assertEqual(json.dumps(payload, sort_keys=True), before)
+        # The harness reports the JS input object as it is AFTER the call (the Python dict never reaches node).
+        self.assertTrue(r["inputUnchanged"])
+        self.assertEqual(json.dumps(r["input"], sort_keys=True), before)
         self.assertNotEqual(json.dumps(r["out"], sort_keys=True), before)
+
+    def test_malformed_hint_is_not_a_hint(self):
+        # Only an object whose type is "ephemeral" is a hint; anything else is removed and leaves the slot to a real one.
+        payload = {"model": "sonnet", "max_tokens": 10, "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "old", "cache_control": {"type": "ephemeral"}}]},
+            {"role": "assistant", "content": "plain"},
+            {"role": "user", "content": [{"type": "text", "text": "a", "cache_control": {}},
+                                         {"type": "text", "text": "b", "cache_control": "x"},
+                                         {"type": "text", "text": "c", "cache_control": {"type": "persistent"}}]},
+        ]}
+        out = run({"op": "payload", "payload": payload})["out"]
+        self.assertEqual(out["messages"][0]["content"][0]["cache_control"], {"type": "ephemeral"})
+        for block in out["messages"][2]["content"]:
+            self.assertNotIn("cache_control", block)
 
     def test_deletes_betas_thinking_metadata_only(self):
         payload = full_payload()

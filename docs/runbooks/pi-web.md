@@ -70,7 +70,7 @@ expect about 2 uncached input tokens per turn.
   - It removes what a seat refuses: the `anthropic-beta` header, cache hints on system blocks and tools, a top-level
     `thinking`, and `metadata`.
   - It keeps the message-level cache hints and signed thinking.
-    Only the newest message hint is kept, rewritten to a plain `{type: "ephemeral"}` (no `ttl`: Anthropic refuses a 1h breakpoint after a 5m one); a null `cache_control` is not a hint.
+    Only the newest message hint is kept, rewritten to a plain `{type: "ephemeral"}` (no `ttl`: Anthropic refuses a 1h breakpoint after a 5m one); only an object with `type: "ephemeral"` counts as a hint (a null, empty or malformed `cache_control` is removed and does not take the slot).
     (pi-web turns long cache retention off, so Pi sends no `ttl` today; this is defensive.)
   - It sends the request's own session id as `thread-id` (a subagent child has its own), when the id is one the
     router accepts.
