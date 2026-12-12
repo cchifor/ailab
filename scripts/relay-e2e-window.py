@@ -701,14 +701,17 @@ def main(argv: list[str]) -> int:
         if not re.fullmatch(r"relay-\d+\.\d+\.\d+", a.expect_release):
             p.error("--expect-release must look like relay-0.20.1")
         return open_window(a.expect_release, a.minutes, a.add_delay_s, a.cluster, add=not a.no_agent)
-    if a.cmd in ("slot", "slots", "add"):
+    if a.cmd == "slot":
+        # A FRESH operation id every time: a slot edit sets an absolute state, so a retry is simply the same edit
+        # again. A derived id would make a later identical edit a replay of an earlier one (relay-only, web-full,
+        # relay-only again: the last would be answered from the first's record and leave the slot on web-full).
+        return in_window_call("slot-access", a.cluster, str(a.n), a.preset, "--operation-id", str(uuid.uuid4()))
+    if a.cmd == "slots":
+        return in_window_call("slot-state", a.cluster)
+    if a.cmd == "add":
+        # Derived from the window and the slot: a retry replays the same Add agent instead of adding a second agent.
         holder, _, _ = Lease(*lease_tools()).current()
-        op_id = str(uuid.uuid5(NS, f"{holder}/{a.cmd}/{a.cluster}/{getattr(a, 'n', None) or getattr(a, 'slot', None)}"
-                               f"/{getattr(a, 'preset', '')}"))
-        if a.cmd == "slot":
-            return in_window_call("slot-access", a.cluster, str(a.n), a.preset, "--operation-id", op_id)
-        if a.cmd == "slots":
-            return in_window_call("slot-state", a.cluster)
+        op_id = str(uuid.uuid5(NS, f"{holder}/add/{a.cluster}/{a.slot}"))
         return in_window_call("add-agent", a.cluster, "--operation-id", op_id, "--slot", str(a.slot),
                               "--wait-s", "420")
     if a.cmd == "close":

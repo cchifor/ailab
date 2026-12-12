@@ -249,6 +249,16 @@ class InWindow(unittest.TestCase):
         self.assertEqual(self.w.in_window_call("slot-state", "ailab-k8s-4"), 0)
         self.assertEqual(self.calls, [("slot-state", "ailab-k8s-4")])
 
+    def test_each_slot_edit_gets_a_fresh_operation_id_but_add_replays(self):
+        end = int(time.time() + 600 + self.w.CLEANUP_S)
+        self.with_holder(f"window-abc-{end}", time.time() + 600)
+        for argv in (["w", "slot", "ailab-k8s-4", "1", "relay-only"], ["w", "slot", "ailab-k8s-4", "1", "relay-only"],
+                     ["w", "add", "ailab-k8s-4", "--slot", "1"], ["w", "add", "ailab-k8s-4", "--slot", "1"]):
+            self.assertEqual(self.w.main(argv), 0)
+        ops = [c[c.index("--operation-id") + 1] for c in self.calls]
+        self.assertNotEqual(ops[0], ops[1])  # the same preset twice is two edits, never a replay
+        self.assertEqual(ops[2], ops[3])  # the same Add agent twice is one agent
+
     def test_no_window_past_its_deadline_or_a_close_refuses(self):
         for holder, exp in (("", 0), (f"window-abc-{int(time.time() + 60)}", time.time() + 600),
                             (f"close-abc-{int(time.time() + 900)}", time.time() + 600), ("reaper-pod", time.time() + 60)):
