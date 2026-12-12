@@ -1,0 +1,127 @@
+"""pi-web's Pi extension for Claude through llm-router's native Messages endpoint
+(kubernetes/apps/apps/pi-web/seed/extensions/router-claude-messages.js).
+
+The router serves Claude on Claude Code seats, which take Pi's Messages requests only without the
+anthropic-beta header, without cache hints on system blocks and tool definitions, and without a top-level
+`thinking` (effort goes through output_config.effort) or `metadata`. Message-level cache hints must stay:
+they are what caches the history between turns. The extension sends the Pi session id as `thread-id`, the
+router's conversation key for `placement: conversation`. It must not touch any other provider.
+Design: docs/superpowers/specs/2026-12-12-claude-native-messages-design.md (W2).
+
+Run: python -m unittest scripts.tests.test_pi_web_extension -v   (needs node on PATH; skipped otherwise)
+"""
+import json
+import shutil
+import subprocess
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parents[2]
+EXTENSION = ROOT / "kubernetes" / "apps" / "apps" / "pi-web" / "seed" / "extensions" / "router-claude-messages.js"
+HARNESS = Path(__file__).resolve().parent / "pi_web_extension_harness.mjs"
+NODE = shutil.which("node")
+HINT = {"type": "ephemeral"}
+
+
+def run(case):
+    r = subprocess.run([NODE, str(HARNESS), str(EXTENSION)], input=json.dumps(case),
+                       capture_output=True, text=True, timeout=60)
+    if r.returncode != 0:
+        raise AssertionError(f"harness failed: {r.stderr[-2000:]}")
+    return json.loads(r.stdout)
+
+
+def full_payload():
+    return {
+        "model": "sonnet",
+        "max_tokens": 32000,
+        "stream": True,
+        "betas": ["interleaved-thinking-2025-05-14", "fine-grained-tool-streaming-2025-05-14"],
+        "thinking": {"type": "adaptive", "display": "summarized"},
+        "output_config": {"effort": "medium"},
+        "metadata": {"user_id": "someone"},
+        "system": [{"type": "text", "text": "system prompt", "cache_control": HINT}],
+        "tools": [
+            {"name": "read", "description": "Read", "input_schema": {"type": "object"}},
+            {"name": "bash", "description": "Bash", "input_schema": {"type": "object"}, "cache_control": HINT},
+        ],
+        "messages": [
+            {"role": "user", "content": "do it"},
+            {"role": "assistant", "content": [
+                {"type": "thinking", "thinking": "", "signature": "opaque-signature"},
+                {"type": "tool_use", "id": "call-1", "name": "bash", "input": {"cache_control": "tool-data"}},
+            ]},
+            {"role": "user", "content": [
+                {"type": "tool_result", "tool_use_id": "call-1",
+                 "content": [{"type": "text", "text": "ok", "cache_control": HINT}]},
+                {"type": "text", "text": "next", "cache_control": HINT},
+            ]},
+        ],
+    }
+
+
+@unittest.skipUnless(NODE, "node is not on PATH")
+class RouterMessagesPayload(unittest.TestCase):
+    def test_strips_system_and_tool_hints_keeps_message_hints(self):
+        out = run({"op": "payload", "payload": full_payload()})["out"]
+        self.assertNotIn("cache_control", out["system"][0])
+        self.assertTrue(all("cache_control" not in t for t in out["tools"]))
+        last = out["messages"][2]["content"]
+        self.assertEqual(last[0]["content"][0]["cache_control"], HINT)
+        self.assertEqual(last[1]["cache_control"], HINT)
+        self.assertEqual(out["messages"][1]["content"][1]["input"], {"cache_control": "tool-data"})
+
+    def test_deletes_betas_thinking_metadata_only(self):
+        payload = full_payload()
+        out = run({"op": "payload", "payload": payload})["out"]
+        for key in ("betas", "thinking", "metadata"):
+            self.assertNotIn(key, out)
+        expected = {k: v for k, v in payload.items() if k not in ("betas", "thinking", "metadata", "system", "tools")}
+        self.assertEqual({k: v for k, v in out.items() if k not in ("system", "tools")}, expected)
+        self.assertEqual(out["output_config"], {"effort": "medium"})
+        self.assertEqual(out["messages"][1]["content"][0], {"type": "thinking", "thinking": "", "signature": "opaque-signature"})
+        self.assertEqual([t["name"] for t in out["tools"]], ["read", "bash"])
+
+    def test_input_not_mutated(self):
+        self.assertTrue(run({"op": "payload", "payload": full_payload()})["inputUnchanged"])
+
+    def test_string_system_and_no_tools_pass_through(self):
+        payload = {"model": "haiku", "max_tokens": 100, "system": "plain", "messages": [{"role": "user", "content": "hi"}]}
+        self.assertEqual(run({"op": "payload", "payload": payload})["out"], payload)
+
+
+@unittest.skipUnless(NODE, "node is not on PATH")
+class RouterMessagesHeaders(unittest.TestCase):
+    def test_headers_drop_beta_and_set_thread_id(self):
+        h = run({"op": "headers", "headers": {"anthropic-beta": "x", "authorization": "Bearer k"}, "sessionId": "sess-1"})["headers"]
+        self.assertIsNone(h["anthropic-beta"])
+        self.assertEqual(h["thread-id"], "sess-1")
+        self.assertEqual(h["authorization"], "Bearer k")
+
+    def test_no_session_id_sets_no_thread_id(self):
+        h = run({"op": "headers", "headers": {"anthropic-beta": "x"}, "sessionId": None})["headers"]
+        self.assertNotIn("thread-id", h)
+        self.assertIsNone(h["anthropic-beta"])
+
+
+@unittest.skipUnless(NODE, "node is not on PATH")
+class Hooks(unittest.TestCase):
+    def test_registers_both_hooks_and_acts_for_router_claude(self):
+        r = run({"op": "hooks", "provider": "llm-router-claude", "payload": full_payload(),
+                 "headers": {"anthropic-beta": "x"}, "sessionId": "sess-2"})
+        self.assertEqual(r["registered"], ["before_provider_headers", "before_provider_request"])
+        self.assertIsNotNone(r["payloadResult"])
+        self.assertNotIn("betas", r["payloadResult"])
+        self.assertEqual(r["headers"], {"anthropic-beta": None, "thread-id": "sess-2"})
+
+    def test_other_provider_untouched(self):
+        for provider in ("llm-router-codex", "llm-router-local", "openai-codex", None):
+            with self.subTest(provider=provider):
+                r = run({"op": "hooks", "provider": provider, "payload": full_payload(),
+                         "headers": {"anthropic-beta": "x"}, "sessionId": "sess-3"})
+                self.assertIsNone(r["payloadResult"])
+                self.assertEqual(r["headers"], {"anthropic-beta": "x"})
+
+
+if __name__ == "__main__":
+    unittest.main()
