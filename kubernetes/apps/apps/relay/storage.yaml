@@ -32,6 +32,25 @@ spec:
     requests:
       storage: 2Gi
 ---
+# Per-agent git repositories (Relay B0, the agent git remote): the hub's RELAY_AGENT_GIT_DIR. 7-day working copies,
+# so not in Velero (backup.velero.io/backup-volumes stays data,dumps). Prune disabled like relay-data.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: relay-agent-git
+  namespace: relay
+  labels:
+    app.kubernetes.io/part-of: relay
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  accessModes:
+  - ReadWriteOnce
+  storageClassName: qnap-iscsi
+  resources:
+    requests:
+      storage: 20Gi
+---
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
