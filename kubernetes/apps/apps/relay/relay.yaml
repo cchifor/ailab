@@ -139,8 +139,14 @@ spec:
       #   sha256:f43668b65a87b05f5fad0ca86090bd4a78db05c667025d88688b5ccd120d179a, no restore, TOGETHER WITH components/
       #   relay-cluster-release's v0.21.0 file (0.21.0 / 6 / 0.21.0, ailab 60f38d59). v0.21.0 starts on schema 108 and
       #   loads that file. An environment paired on v0.21.1 keeps its frozen v0.21.1 release, images and runtime digest;
-      #   its definition is renderer 6 like v0.21.0's and v0.21.1 changes no code outside the Pi policy, so v0.21.0 is expected
-      #   to serve it (not dry-validated); pair nothing new while rolled back. The v0.21.0 rollback below still applies.
+      #   its definition is renderer 6 like v0.21.0's. `git diff v0.21.0 v0.21.1` changes no code outside the Pi policy
+      #   (packages/pi-policy effort.ts and main.ts, tests/pi-effort.test.ts) and otherwise only version strings:
+      #   connector/Cargo.lock changes only the connector crate's `version = 0.21.0 -> 0.21.1`, package-lock.json only its
+      #   two "version" fields, so no dependency changes and the connector binary differs only by its version string;
+      #   minClusterTool 0.21.0 stays a safe floor. v0.21.0 is therefore expected to serve an environment paired on
+      #   v0.21.1 (not dry-validated); pair nothing new while rolled back. Acceptance part 1 does not exercise the Pi
+      #   request shaping; the post-roll Pi model turn on ailab-k8s-4 (dw4) is that check. The v0.21.0 rollback below
+      #   still applies.
       # Rollback from v0.21.0 (schema 108). 106-108 are additive, each in one transaction with lock_timeout 10s (read
       #   at 0595ce1c): 106 CREATEs cluster_slot_search, cluster_slot_search_operations and agent_search_queries
       #   (forced RLS; foreign keys to cluster_slots ON DELETE CASCADE and to cluster_environments; no backfill) and the
@@ -479,7 +485,7 @@ spec:
       # Release file and worker images: v0.21.1. This migrate init
       # container needs no cluster release; the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
-      # egress-proxy, worker-runtime-pi) NOT YET SIGNED at v0.21.1 (the v0.21.0 images were signed 2026-12-12, relay #902; the signer runs before the merge; acceptance for v0.21.0 PASS 11/11, run-20261211T235406Z; v0.21.1 changes only the Pi policy file and its tests); the control plane is not signed.
+      # egress-proxy, worker-runtime-pi) SIGNED 2026-12-12 19:38Z at v0.21.1, all four verified by the active key (receipts ailab #2124#issuecomment-174250 and relay #913#issuecomment-174251); acceptance part 1 PASS 11/11 on worker-runtime-pi 6176f0b6, run-20261212T194017Z (the acceptance doc is identical at both tags). Part 1 does not exercise the Pi request shaping (no hub, no model): that is checked by a post-roll Pi model turn on ailab-k8s-4 (dw4 runs it, the operator records it); the control plane is not signed.
       - image: registry.chifor.me/relay/control-plane@sha256:25f65ce082bd5a63e01b58064af57f2ebd3666dd66a7dc35a0bec01c8c3d85b3
         workingDir: /app
         envFrom:
@@ -541,7 +547,7 @@ spec:
       # Node's proxy setting (#895, #899) only to pairings made on v0.21.0 with relay-connector 0.21.0 (ailab-k8s-4).
       # Release file and worker images: v0.21.1. Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
-      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) NOT YET SIGNED at v0.21.1 (the v0.21.0 images were signed 2026-12-12, relay #902; the signer runs before the merge; acceptance for v0.21.0 PASS 11/11, run-20261211T235406Z; v0.21.1 changes only the Pi policy file and its tests);
+      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-12 19:38Z at v0.21.1, all four verified by the active key (receipts ailab #2124#issuecomment-174250 and relay #913#issuecomment-174251); acceptance part 1 PASS 11/11 on worker-runtime-pi 6176f0b6, run-20261212T194017Z (the acceptance doc is identical at both tags). Part 1 does not exercise the Pi request shaping (no hub, no model): that is checked by a post-roll Pi model turn on ailab-k8s-4 (dw4 runs it, the operator records it);
       # the control plane is not signed.
       - image: registry.chifor.me/relay/control-plane@sha256:25f65ce082bd5a63e01b58064af57f2ebd3666dd66a7dc35a0bec01c8c3d85b3
         workingDir: /app
