@@ -18,7 +18,8 @@
 //                 stays removed (ADR 0047; plan 2026-12-12-claude-native-messages, rulings R7 and R18).
 //                 Writes go models.json, the state with `pending` (the new managed lists), settings.json, the
 //                 final state: a boot that finds `pending` (a crash between them) treats both lists as managed
-//                 and infers no owner removal, so it converges whichever of the writes happened.
+//                 and infers no owner removal, so it converges whichever of the writes happened. The `pending`
+//                 write keeps every entry already recorded, so a second crash loses no ownership either.
 //
 // Both files are read the way Pi reads them (coding-agent utils/json.ts and utils/text.ts): a leading BOM,
 // `//` line comments and trailing commas are accepted, and an empty file is {}. The rewrite keeps the data
@@ -28,14 +29,11 @@
 // Writes are atomic (temp file + rename in the same directory) with mode 0600, because these files
 // sit beside auth.json and models.json resolves the router key. Output is stable, so a second boot
 // with the same inputs rewrites identical bytes.
-import { mkdirSync, readFileSync, renameSync, writeFileSync, existsSync } from "node:fs";
+// The planning step (seedPlan) is pure and exported, so the tests can stop between the writes; the script runs
+// only when it is the program started (the init container runs it through the ConfigMap's symlinks).
+import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync, existsSync } from "node:fs";
 import { join } from "node:path";
-
-const [agentDir, seedDir] = process.argv.slice(2);
-if (!agentDir || !seedDir) {
-  console.error("usage: node seed-config.mjs <agentDir> <seedDir>");
-  process.exit(2);
-}
+import { fileURLToPath } from "node:url";
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const LISTS = ["extensions", "packages"];
@@ -59,6 +57,8 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 function mergeList(list, current, defaults, managed, removed, recovering) {
   const isManaged = (entry) => managed.some((m) => same(m, entry));
   const wanted = new Map(defaults.map((d) => [entryKey(list, d), d]));
+  // A package the owner has an entry of their own for is the owner's: the seed's copy of it goes.
+  const ownerKeys = new Set(current.filter((c) => !isManaged(c)).map((c) => entryKey(list, c)));
   const nowRemoved = new Set(removed);
   // A managed entry the owner deleted: no entry for that package is left. Not after a crash between the writes.
   if (!recovering) {
@@ -70,7 +70,9 @@ function mergeList(list, current, defaults, managed, removed, recovering) {
   const out = [], nextManaged = [];
   for (const entry of current) {
     if (!isManaged(entry)) { out.push(entry); continue; }        // the owner's: kept as is
-    const want = wanted.get(entryKey(list, entry));
+    const key = entryKey(list, entry);
+    if (ownerKeys.has(key)) continue;                              // the owner's own entry wins
+    const want = wanted.get(key);
     if (want === undefined) continue;                              // the defaults dropped it
     out.push(want); nextManaged.push(want);                        // kept or upgraded
   }
@@ -116,48 +118,69 @@ function writeAtomic(path, value) {
   renameSync(tmp, path);
 }
 
-try {
-  const seedModels = readObject(join(seedDir, "models.router.json"), { optional: false });
-  const seedSettings = readObject(join(seedDir, "settings.defaults.json"), { optional: false });
-  const modelsPath = join(agentDir, "models.json");
-  const settingsPath = join(agentDir, "settings.json");
-  const statePath = join(agentDir, STATE);
-  const models = readObject(modelsPath, { optional: true });
-  const settings = readObject(settingsPath, { optional: true });
-  const state = readObject(statePath, { optional: true });
+/** Reads a seed's inputs; throws (naming the file, never quoting it) when one is unreadable. */
+export function readSeedInputs(agentDir, seedDir) {
+  const paths = {
+    models: join(agentDir, "models.json"),
+    settings: join(agentDir, "settings.json"),
+    state: join(agentDir, STATE),
+  };
+  return {
+    paths,
+    seedModels: readObject(join(seedDir, "models.router.json"), { optional: false }),
+    seedSettings: readObject(join(seedDir, "settings.defaults.json"), { optional: false }),
+    models: readObject(paths.models, { optional: true }),
+    settings: readObject(paths.settings, { optional: true }),
+    state: readObject(paths.state, { optional: true }),
+  };
+}
 
+/** What the seed writes, in order: models, pendingState, settings, finalState. Pure; throws before any write. */
+export function seedPlan({ paths, seedModels, seedSettings, models, settings, state }) {
+  models = structuredClone(models);
+  settings = structuredClone(settings);
   if (models.providers !== undefined && !isObject(models.providers)) {
-    throw new Error(`${modelsPath}: "providers" is not an object; nothing was written`);
+    throw new Error(`${paths.models}: "providers" is not an object; nothing was written`);
   }
   if (settings.compaction !== undefined && !isObject(settings.compaction)) {
-    throw new Error(`${settingsPath}: "compaction" is not an object; nothing was written`);
+    throw new Error(`${paths.settings}: "compaction" is not an object; nothing was written`);
   }
   if (settings.compaction?.modelOverrides !== undefined && !isObject(settings.compaction.modelOverrides)) {
-    throw new Error(`${settingsPath}: "compaction.modelOverrides" is not an object; nothing was written`);
+    throw new Error(`${paths.settings}: "compaction.modelOverrides" is not an object; nothing was written`);
   }
-
+  for (const part of ["lists", "removed", "pending"]) {
+    if (state[part] !== undefined && !isObject(state[part])) {
+      throw new Error(`${paths.state}: "${part}" is not an object; fix or remove the file, nothing was written`);
+    }
+  }
   for (const key of LISTS) {
     if (settings[key] !== undefined && !Array.isArray(settings[key])) {
-      throw new Error(`${settingsPath}: "${key}" is not a list; nothing was written`);
+      throw new Error(`${paths.settings}: "${key}" is not a list; nothing was written`);
     }
     if (seedSettings[key] !== undefined && !Array.isArray(seedSettings[key])) {
       throw new Error(`settings.defaults.json: "${key}" is not a list; nothing was written`);
     }
     const lists = [state.lists?.[key], state.removed?.[key], state.pending?.[key]];
     if (lists.some((l) => l !== undefined && !Array.isArray(l))) {
-      throw new Error(`${statePath}: "${key}" is not a list; fix or remove the file, nothing was written`);
+      throw new Error(`${paths.state}: "${key}" is not a list; fix or remove the file, nothing was written`);
     }
   }
   if (Object.keys(state).length > 0 && state.version !== 1) {
-    throw new Error(`${statePath}: unknown version ${JSON.stringify(state.version)}; nothing was written`);
+    throw new Error(`${paths.state}: unknown version ${JSON.stringify(state.version)}; nothing was written`);
   }
   const recovering = state.pending !== undefined;
 
   models.providers = { ...(models.providers ?? {}), ...seedModels.providers };
 
   const nextState = { version: 1, lists: {}, removed: {} };
+  const recorded = {};
   for (const key of LISTS) {
-    const managed = [...(state.lists?.[key] ?? []), ...(state.pending?.[key] ?? [])];
+    // Everything recorded as the seed's: after a crash, both the old lists and the pending ones.
+    const managed = [];
+    for (const m of [...(state.lists?.[key] ?? []), ...(state.pending?.[key] ?? [])]) {
+      if (!managed.some((x) => same(x, m))) managed.push(m);
+    }
+    recorded[key] = managed;
     const merged = mergeList(key, settings[key] ?? [], seedSettings[key] ?? [], managed,
       state.removed?.[key] ?? [], recovering);
     if (merged.list.length > 0 || settings[key] !== undefined) settings[key] = merged.list;
@@ -182,13 +205,41 @@ try {
     }
   }
 
+  // The pending state keeps every entry recorded so far as the seed's, so a crash during this boot (even one
+  // that is itself a recovery) still recognizes them.
+  const pendingState = { version: 1, lists: recorded, removed: nextState.removed, pending: nextState.lists };
+  return { models, settings, pendingState, finalState: nextState };
+}
+
+function main(agentDir, seedDir) {
+  const inputs = readSeedInputs(agentDir, seedDir);
+  const plan = seedPlan(inputs);
   mkdirSync(agentDir, { recursive: true });
-  writeAtomic(modelsPath, models);
-  writeAtomic(statePath, { ...state, version: 1, removed: nextState.removed, pending: nextState.lists });
-  writeAtomic(settingsPath, settings);
-  writeAtomic(statePath, nextState);
-  console.log(`seed-config: providers ${Object.keys(seedModels.providers).join(", ")} merged into ${modelsPath}; settings defaults applied where absent`);
-} catch (err) {
-  console.error(`seed-config: ${err.message}`);
-  process.exit(1);
+  writeAtomic(inputs.paths.models, plan.models);
+  writeAtomic(inputs.paths.state, plan.pendingState);
+  writeAtomic(inputs.paths.settings, plan.settings);
+  writeAtomic(inputs.paths.state, plan.finalState);
+  console.log(`seed-config: providers ${Object.keys(inputs.seedModels.providers).join(", ")} merged into ` +
+    `${inputs.paths.models}; settings defaults applied where absent`);
+}
+
+const started = (() => {
+  try {
+    return !!process.argv[1] && realpathSync(process.argv[1]) === realpathSync(fileURLToPath(import.meta.url));
+  } catch {
+    return false;
+  }
+})();
+if (started) {
+  const [agentDir, seedDir] = process.argv.slice(2);
+  if (!agentDir || !seedDir) {
+    console.error("usage: node seed-config.mjs <agentDir> <seedDir>");
+    process.exit(2);
+  }
+  try {
+    main(agentDir, seedDir);
+  } catch (err) {
+    console.error(`seed-config: ${err.message}`);
+    process.exit(1);
+  }
 }

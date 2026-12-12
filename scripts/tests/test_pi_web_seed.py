@@ -21,6 +21,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 SEED_DIR = ROOT / "kubernetes" / "apps" / "apps" / "pi-web" / "seed"
 SCRIPT = SEED_DIR / "seed-config.mjs"
+SEED_HARNESS = Path(__file__).resolve().parent / "pi_web_seed_harness.mjs"
 MANAGED = {"llm-router-codex", "llm-router-claude", "llm-router-local"}
 KEY_CMD = "!cat '/run/secrets/pi-web/router-key'"
 NODE = shutil.which("node")
@@ -369,6 +370,75 @@ class SeedLists(unittest.TestCase):
         self.assertEqual(r.returncode, 1)
         self.assertIn("version", r.stderr)
         self.assertEqual((self.agent / "settings.json").read_bytes(), before)
+
+    # Crash points simulated through the seed's own planning step (seedPlan): the harness prints what the seed would
+    # write, and the test publishes only the writes that happened before the crash (codex impl review, finding 2).
+    def plan(self):
+        r = subprocess.run([NODE, str(SEED_HARNESS), str(SCRIPT), str(self.agent), str(self.seed)],
+                           capture_output=True, text=True, timeout=60)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)
+
+    def crash_after(self, boundary):
+        p = self.plan()
+        self.agent.mkdir(parents=True, exist_ok=True)
+        (self.agent / "models.json").write_text(json.dumps(p["models"]), encoding="utf-8")
+        self.state(p["pendingState"])
+        if boundary == "settings":
+            self.settings(p["settings"])
+
+    def test_double_crash_during_rollback_keeps_ownership(self):
+        # Install crashes after settings; the rollback (defaults drop the extension) crashes after its pending write.
+        self.defaults(extensions=[self.EXT])
+        self.crash_after("settings")
+        self.defaults(extensions=[])
+        self.crash_after("pending")
+        self.boot()
+        self.assertEqual(self.settings()["extensions"], [])
+        self.assertNotIn("pending", self.state())
+
+    def test_crash_points_converge_for_upgrade(self):
+        for boundary in ("pending", "settings"):
+            with self.subTest(boundary=boundary):
+                self.tearDown(); self.setUp()
+                self.defaults(packages=self.A)
+                self.boot()
+                self.defaults(packages=self.B)
+                self.crash_after(boundary)
+                self.boot()
+                self.assertEqual(self.settings()["packages"], self.B)
+                self.assertEqual(self.state()["lists"]["packages"], self.B)
+
+    def test_owner_entry_wins_over_managed_same_package(self):
+        # managed p@1, owner adds p@3, defaults move to p@2: only the owner's p@3 stays, and it is not managed.
+        self.defaults(packages=["npm:p@1.0.0"])
+        self.boot()
+        s = self.settings()
+        s["packages"] = ["npm:p@1.0.0", "npm:p@3.0.0"]
+        self.settings(s)
+        self.defaults(packages=["npm:p@2.0.0"])
+        self.boot()
+        self.assertEqual(self.settings()["packages"], ["npm:p@3.0.0"])
+        self.assertEqual(self.state()["lists"]["packages"], [])
+        self.defaults(packages=["npm:p@3.0.0"])
+        self.boot()
+        self.assertEqual(self.settings()["packages"], ["npm:p@3.0.0"])
+        self.defaults(packages=[])
+        self.boot()
+        self.assertEqual(self.settings()["packages"], ["npm:p@3.0.0"])
+
+    def test_malformed_state_containers_stop_pod(self):
+        self.defaults(packages=self.A)
+        self.boot()
+        before = (self.agent / "settings.json").read_bytes()
+        for bad in ({"version": 1, "lists": None}, {"version": 1, "lists": []}, {"version": 1, "removed": "x"},
+                    {"version": 1, "pending": 5}, ["not", "an", "object"]):
+            with self.subTest(bad=bad):
+                self.state(bad)
+                r = self.boot(ok=False)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("pi-web-seed-state.json", r.stderr)
+                self.assertEqual((self.agent / "settings.json").read_bytes(), before)
 
     def test_non_array_list_stops_pod(self):
         self.settings({"packages": "npm:pi-subagents@0.90.0"})
