@@ -72,14 +72,23 @@ published image.
 
 After the owner's approval (plan T20):
 
-1. Baseline on the live router: `validate-live --baseline` (copied into the pod; the recorded baseline is 6/9).
+1. Baseline on the live router: `validate-live --baseline` (copied into the pod; the recorded baseline is 6/9). Record
+   the **names** of the failing checks, not only the count: step 4 compares the sets.
 2. Owner merge, reconcile Flux, then `kubectl --context admin@ai -n llm-router rollout status deploy/llm-router`.
 3. Check:
    - the image and annotations on the pod;
    - `GET /admin/v1/plugins`: 57 active, `messages-native-routes` active, none `pending` or `failed`;
    - the config revision is unchanged by the start;
    - no `pools.sync_failed` or `messages_native_routes.*` in the log.
-4. validate-live, then the release gate, compared with step 1.
+4. Seat requests: one short request each to `claude` (Chat Completions), `pool-claude` (`POST /v1/messages`, through an
+   unmodified client) and `pool-codex`, all 200 and `complete` in the journal. Then the two changes that are live at the
+   roll:
+   - `POST /v1/messages` with 5 `cache_control` breakpoints and `clientHints` unset: the router's 400 naming the
+     breakpoint budget, with nothing sent to the seat;
+   - a body over 2 MiB to `/v1/messages` and to `/v1/messages/`: 413 in the Anthropic error envelope.
+5. validate-live, then the release gate. The failing checks must be the same set as in step 1, or a subset of it: a
+   check that passed before and fails now is a regression even when the count is unchanged.
+6. Watch the journal for 10 minutes: a failure class that was not there before the roll means a rollback (below).
 
 ## Rollback
 
