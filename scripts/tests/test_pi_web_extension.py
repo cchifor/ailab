@@ -137,20 +137,25 @@ class RouterMessagesHeaders(unittest.TestCase):
 
 @unittest.skipUnless(NODE, "node is not on PATH")
 class Hooks(unittest.TestCase):
-    """Every Claude request Pi makes goes through one stream: the agent's turns AND its compaction and branch summaries,
-    which Pi sends through the provider's stream without the request hooks (seen 2026-12-12: summaries were refused
-    400). So the extension registers llm-router-claude with a stream that normalizes the payload after the caller's own
-    onPayload, and keeps only the header hook (thread-id)."""
+    """Every Claude request Pi makes goes through one stream: the agent's turns, its compaction and branch summaries
+    (sent without the request hooks: refused 400 on 2026-12-12 until this), and pi-subagents' foreground children
+    (in-process sessions that load no ambient extension: they had no thread-id). So the extension registers
+    llm-router-claude with a stream that normalizes the payload after the caller's own onPayload and sets thread-id
+    from the request's own session id, and registers no hooks."""
 
-    def hooks(self, provider="llm-router-claude", caller=True):
-        return run({"op": "hooks", "provider": provider, "payload": full_payload(), "headers": {"anthropic-beta": "x"},
-                    "sessionId": "sess-2", "callerOnPayload": caller})
+    def hooks(self, provider="llm-router-claude", caller=True, session="sess-2", headers=None):
+        case = {"op": "hooks", "provider": provider, "payload": full_payload(), "headers": {"anthropic-beta": "x"},
+                "sessionId": "hook-session", "callerOnPayload": caller}
+        if session is not None:
+            case["streamSessionId"] = session
+        if headers is not None:
+            case["streamHeaders"] = headers
+        return run(case)
 
-    def test_registers_provider_stream_and_header_hook(self):
+    def test_registers_only_the_provider_stream(self):
         r = self.hooks()
-        self.assertEqual(r["registered"], ["before_provider_headers"])
+        self.assertEqual(r["registered"], [])
         self.assertEqual(r["providers"], [{"name": "llm-router-claude", "api": "anthropic-messages", "keys": ["api", "streamSimple"]}])
-        self.assertEqual(r["headers"], {"anthropic-beta": None, "thread-id": "sess-2"})
 
     def test_turn_payload_normalized_after_caller_hook(self):
         out = self.hooks(caller=True)["streamed"]
@@ -167,7 +172,18 @@ class Hooks(unittest.TestCase):
             self.assertNotIn(key, out)
         self.assertEqual(out["output_config"], {"effort": "medium"})
 
-    def test_other_provider_headers_untouched(self):
+    def test_thread_id_from_the_request_session(self):
+        r = self.hooks(session="019b1f2e-7c3d-7a10-9f00-0123456789ab", headers={"x-other": "1"})
+        self.assertEqual(r["streamedHeaders"], {"x-other": "1", "anthropic-beta": None,
+                                                "thread-id": "019b1f2e-7c3d-7a10-9f00-0123456789ab"})
+
+    def test_no_or_invalid_session_sets_no_thread_id(self):
+        for session in (None, "", "has space", "x" * 201):
+            with self.subTest(session=str(session)[:12]):
+                r = self.hooks(session=session, headers={"x-other": "1"})
+                self.assertEqual(r["streamedHeaders"], {"x-other": "1", "anthropic-beta": None})
+
+    def test_other_provider_untouched(self):
         for provider in ("llm-router-codex", "llm-router-local", "openai-codex", None):
             with self.subTest(provider=provider):
                 r = self.hooks(provider=provider)

@@ -60,16 +60,24 @@ export function routerMessagesPayload(payload) {
 }
 
 /** Mutates Pi's outgoing headers: no client betas, and the session id as the conversation key. */
+/** The request's headers: no beta features (pi-ai then computes none), and thread-id when the router accepts it. */
 export function routerMessagesHeaders(headers, sessionId) {
-  headers["anthropic-beta"] = null;
-  if (typeof sessionId === "string" && THREAD_ID.test(sessionId)) headers["thread-id"] = sessionId;
+  const out = { ...headers, "anthropic-beta": null };
+  if (typeof sessionId === "string" && THREAD_ID.test(sessionId)) out["thread-id"] = sessionId;
+  return out;
 }
 
-/** pi-ai's streamSimple for anthropic-messages, with every payload normalized after the caller's own onPayload. */
+/**
+ * pi-ai's streamSimple for anthropic-messages, as llm-router-claude's own stream. Every Claude request Pi makes goes
+ * through it, including the ones that bypass Pi's request hooks: compaction and branch summaries, and pi-subagents'
+ * foreground children (in-process sessions that load no ambient extension). The payload is normalized after the
+ * caller's own onPayload; thread-id comes from the request's own session id, so each child is its own conversation.
+ */
 export function routerClaudeStream(base) {
   return (model, context, options = {}) =>
     base(model, context, {
       ...options,
+      headers: routerMessagesHeaders(options.headers, options.sessionId),
       onPayload: async (payload, ...rest) => {
         const replaced = await options.onPayload?.(payload, ...rest);
         return routerMessagesPayload(replaced ?? payload);
@@ -77,15 +85,10 @@ export function routerClaudeStream(base) {
     });
 }
 
-const forRouterClaude = (ctx) => ctx?.model?.provider === PROVIDER;
-
 // `deps` is for tests; Pi calls the factory with `pi` only and the stream comes from the pi-ai Pi aliases for
 // extensions. Without it the extension fails to load (loudly): summaries would otherwise be refused.
 export default async function routerClaudeMessages(pi, deps = {}) {
   const base = deps.streamSimpleAnthropic ?? (await import("@earendil-works/pi-ai")).streamSimpleAnthropic;
   if (typeof base !== "function") throw new Error("router-claude-messages: pi-ai's anthropic stream is unavailable");
   pi.registerProvider(PROVIDER, { api: "anthropic-messages", streamSimple: routerClaudeStream(base) });
-  pi.on("before_provider_headers", (event, ctx) => {
-    if (forRouterClaude(ctx)) routerMessagesHeaders(event.headers, ctx.sessionManager?.getSessionId?.());
-  });
 }

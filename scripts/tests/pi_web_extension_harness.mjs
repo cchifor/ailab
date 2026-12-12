@@ -19,19 +19,20 @@ if (input.op === "payload") {
   const out = ext.routerMessagesPayload(input.payload);
   result = { out, input: input.payload, inputUnchanged: JSON.stringify(original) === JSON.stringify(input.payload) };
 } else if (input.op === "headers") {
-  const headers = { ...input.headers };
-  ext.routerMessagesHeaders(headers, input.sessionId ?? undefined);
-  result = { headers };
+  const given = { ...input.headers };
+  const headers = ext.routerMessagesHeaders(given, input.sessionId ?? undefined);
+  result = { headers, inputUnchanged: JSON.stringify(given) === JSON.stringify(input.headers) };
 } else if (input.op === "hooks") {
   // The default export against a fake `pi` and a fake pi-ai anthropic stream that calls options.onPayload the way
   // pi-ai does. `callerOnPayload`: the agent loop's own onPayload (present for turns, absent for summaries).
   const handlers = {};
   const providers = [];
   const pi = { on: (name, fn) => { handlers[name] = fn; }, registerProvider: (name, config) => providers.push({ name, config }) };
-  let sent;
+  let sent, sentHeaders;
   const base = async (model, context, options) => {
     const next = await options?.onPayload?.(structuredClone(input.payload), model);
     sent = next === undefined ? null : next;
+    sentHeaders = options?.headers ?? null;
     return { model: model.id, ok: true };
   };
   await ext.default(pi, { streamSimpleAnthropic: base });
@@ -44,11 +45,15 @@ if (input.op === "payload") {
   const reg = providers.find((p) => p.name === "llm-router-claude");
   let streamed = null;
   if (reg && input.provider === "llm-router-claude") {
-    const options = input.callerOnPayload ? { onPayload: (payload) => ({ ...payload, callerSaw: true }) } : {};
+    const options = {
+      ...(input.callerOnPayload ? { onPayload: (payload) => ({ ...payload, callerSaw: true }) } : {}),
+      ...(input.streamSessionId !== undefined ? { sessionId: input.streamSessionId } : {}),
+      ...(input.streamHeaders ? { headers: input.streamHeaders } : {}),
+    };
     await reg.config.streamSimple({ id: "sonnet", provider: input.provider, api: "anthropic-messages" }, {}, options);
     streamed = sent;
   }
-  result = { registered: Object.keys(handlers).sort(), providers: providers.map((p) => ({ name: p.name, api: p.config.api, keys: Object.keys(p.config).sort() })), streamed, headers };
+  result = { registered: Object.keys(handlers).sort(), providers: providers.map((p) => ({ name: p.name, api: p.config.api, keys: Object.keys(p.config).sort() })), streamed, streamedHeaders: reg && input.provider === "llm-router-claude" ? sentHeaders : null, headers };
 } else {
   throw new Error(`unknown op ${input.op}`);
 }
