@@ -314,21 +314,28 @@ def undone_agents() -> list[dict]:
     return json.loads(out or "[]")
 
 
-def admin_slot_installations() -> list[str]:
-    """Every installation whose slot access (egress or search) relay-e2e-admin has edited: the ONLY ones close resets."""
+def admin_edited_slots() -> list[dict]:
+    """Every agent slot relay-e2e-admin edited (relay-e2e-call.py slot-access edits search first, and the hub records
+    each search edit with its slot), and whether the admin's latest edit there is still the latest by anyone: no
+    other actor edited that slot's search, or any egress of that installation (its operations carry no slot), after
+    it. close resets only those: a slot someone else changed since is theirs."""
     out = psql(
-        "SELECT coalesce(json_agg(DISTINCT i), '[]') FROM ("
-        "SELECT installation_id::text AS i FROM cluster_egress_operations "
-        "WHERE actor_id = (SELECT id FROM users WHERE subject=:'subject') UNION "
-        "SELECT installation_id::text FROM cluster_slot_search_operations "
-        "WHERE actor_id = (SELECT id FROM users WHERE subject=:'subject')) x",
+        "WITH a AS (SELECT id FROM users WHERE subject=:'subject'), "
+        "m AS (SELECT installation_id::text AS i, slot, max(created_at) AS at FROM cluster_slot_search_operations "
+        "WHERE actor_id = (SELECT id FROM a) GROUP BY 1, 2) "
+        "SELECT coalesce(json_agg(json_build_object('installationId', m.i, 'slot', m.slot, 'stillTheAdmins', "
+        "NOT EXISTS (SELECT 1 FROM cluster_slot_search_operations s WHERE s.installation_id::text = m.i "
+        "AND s.slot = m.slot AND s.actor_id <> (SELECT id FROM a) AND s.created_at > m.at) AND "
+        "NOT EXISTS (SELECT 1 FROM cluster_egress_operations e WHERE e.installation_id::text = m.i "
+        "AND e.actor_id <> (SELECT id FROM a) AND e.created_at > m.at)) ORDER BY m.i, m.slot), '[]') FROM m",
         subject=ADMIN_SUBJECT)
     return json.loads(out or "[]")
 
 
 def widened(s: dict) -> bool:
-    """A slot that gives its agent more than Relay only with search off (the owner's default)."""
-    return s.get("mode") != "relay" or bool(s.get("hosts")) or s.get("search") is not False
+    """A slot that gives its agent more than Relay only with search off (the owner's default). An unknown search
+    state (search not configured, or a slot the search view omits) is not search on."""
+    return s.get("mode") != "relay" or bool(s.get("hosts")) or s.get("search") is True
 
 
 # ---------------------------------------------------------------- the Lease
@@ -615,19 +622,23 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
         rc = rc or 1
         log("agents not fully deleted yet: run `close` again (revoking the admin below still withdraws their "
             "authority; Relay finishes the teardown on its own)")
-    # 3. slot access back to Relay only, search off, on every pinned installation the admin edited: a window that
-    #    widened a slot must not leave it widened. After the agents, so no slot is occupied. The reaper cannot do
-    #    this (slot access is definition state; only the API and then the tool change it): close after the reaper.
+    # 3. slot access back to Relay only, search off, on every agent slot the admin edited whose edit is still the
+    #    latest: a window that widened a slot must not leave it widened, and a slot someone else changed since is
+    #    left alone (reported). After the agents, so no slot is occupied. The reaper cannot do this (slot access is
+    #    definition state; only the API and then the tool change it): close after the reaper does.
     def reset_slots():
         nonlocal rc
-        edited = sorted(names[i] for i in admin_slot_installations() if i in names)
+        edited: dict[str, dict[str, bool]] = {}
+        for r in admin_edited_slots():
+            if r.get("installationId") in names:
+                edited.setdefault(names[r["installationId"]], {})[r.get("slot")] = bool(r.get("stillTheAdmins"))
         if not edited:
             return []
         c = admin_creds()
         if role_of(ADMIN_SUBJECT) != "admin":
             grant(ADMIN_SUBJECT, ADMIN_NAME, "admin")
         done = []
-        for cluster in edited:
+        for cluster in sorted(edited):
             if not lease.mine(me):
                 raise SystemExit("the Lease is no longer this close's")
             src, state = call(c["username"], c["password"], "slot-state", cluster)
@@ -638,11 +649,17 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
             if not state.get("perSlot"):
                 continue
             for s in state.get("slots") or []:
-                if not widened(s):
+                slot = str(s.get("slot"))
+                if slot not in edited[cluster] or not widened(s):
                     continue
-                n = int(m.group(1)) if (m := re.fullmatch(r"relay-[0-9a-f]{8}-s(\d\d)", str(s.get("slot")))) else -1
-                if n not in range(1, 5):  # never: the canary slot is not editable here; report it
-                    log(f"{cluster} {s.get('slot')} is widened and not an agent slot; not touching it")
+                if not edited[cluster][slot]:
+                    log(f"{cluster} {slot} is widened, but someone else edited its access after the admin; left alone")
+                    done.append({"cluster": cluster, "slot": slot, "leftAlone": True})
+                    continue
+                m = re.fullmatch(r"relay-[0-9a-f]{8}-s(\d\d)", slot)
+                n = int(m.group(1)) if m else -1
+                if n not in range(1, 5):  # never: the search operations name agent slots only
+                    log(f"{cluster} {slot} is not an agent slot; not touching it")
                     rc = rc or 1
                     continue
                 if not lease.mine(me):
@@ -654,7 +671,7 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
                     rc = rc or 1
         return done
     report["slotsReset"] = step("slot reset", reset_slots)
-    if report["slotsReset"]:
+    if any(r.get("op") == "slot-access" for r in report["slotsReset"] or []):
         log("slot access set back to Relay only: the proxy narrows once the tool applies it "
             "(relay-connector cluster verify --apply on that cluster); run it now")
     # 4. the admin last: nothing it approved may outlive the window

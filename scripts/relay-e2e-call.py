@@ -16,8 +16,8 @@ OPs (the allowlist; nothing else is reachable). The installation, channel and ag
                                         or cancelled, or --wait-s passes. With --slot N (1..4) the agent is
                                         pw-web-sNN in the agent slot relay-<inst8>-sNN (renderer 6, slot access)
     slot-access CLUSTER N PRESET --operation-id UUID
-                                        PUT .../slots/relay-<inst8>-sNN/egress {mode, hosts}, then .../search
-                                        {enabled}: one of SLOT_PRESETS, nothing else (the tool must then apply the
+                                        PUT .../slots/relay-<inst8>-sNN/search {enabled}, then .../egress
+                                        {mode, hosts}: one of SLOT_PRESETS, nothing else (the tool must then apply the
                                         new definition: `relay-connector cluster verify --apply`)
     slot-state CLUSTER                  GET .../slot-egress and .../search (the fields below only)
     revoke-agent CLUSTER WORKER --operation-id UUID
@@ -128,21 +128,23 @@ def add_agent(c, installation: str, op_id: str, wait_s: int, slot: int | None = 
 
 
 def slot_access(c, installation: str, n: int, preset: str, op_id: str) -> tuple[int, dict]:
-    """Egress first, then search: two requests, each with its own operation id derived from the one given, so a
-    replay of either is recorded as that request again and never undoes a later edit."""
+    """Search first, then egress: two requests, each with its own operation id derived from the one given. Search
+    first because the hub records every search edit (a no-op too) with its slot, so its operation log is a complete
+    record of the slots this tool touched: relay-e2e-window.py close resets from it. A refused search edit changes
+    nothing; a refused egress edit after it leaves the slot half set (searchApplied): run the same preset again."""
     slot, want = slot_name(installation, n), SLOT_PRESETS[preset]
     base = uuid.UUID(op_id)
-    st1, e = c.api("PUT", f"/api/clusters/{installation}/slots/{slot}/egress",
-                   {"operationId": str(uuid.uuid5(base, "egress")), "mode": want["mode"], "hosts": want["hosts"]})
-    out = {"op": "slot-access", "slot": slot, "preset": preset, "egressStatus": st1}
-    if st1 != 200:
-        out["error"] = e if isinstance(e, dict) else None
-        return 1, out
-    st2, s = c.api("PUT", f"/api/clusters/{installation}/slots/{slot}/search",
+    st1, s = c.api("PUT", f"/api/clusters/{installation}/slots/{slot}/search",
                    {"operationId": str(uuid.uuid5(base, "search")), "enabled": want["search"]})
-    out["searchStatus"] = st2
-    if st2 != 200:  # the egress edit DID take effect: the slot is half set; run the same preset again
-        out.update(egressApplied=True, error=s if isinstance(s, dict) else None)
+    out = {"op": "slot-access", "slot": slot, "preset": preset, "searchStatus": st1}
+    if st1 != 200:
+        out["error"] = s if isinstance(s, dict) else None
+        return 1, out
+    st2, e = c.api("PUT", f"/api/clusters/{installation}/slots/{slot}/egress",
+                   {"operationId": str(uuid.uuid5(base, "egress")), "mode": want["mode"], "hosts": want["hosts"]})
+    out["egressStatus"] = st2
+    if st2 != 200:
+        out.update(searchApplied=True, error=e if isinstance(e, dict) else None)
         return 1, out
     return 0, out
 
