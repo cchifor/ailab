@@ -129,9 +129,8 @@ STAGED_LOCAL_PATHS = {
                                            "./kubernetes/apps/relay-researcher/installation"),
     "relay-researcher-agent.yaml": ("kubernetes/apps/relay-researcher/flux", "./kubernetes/apps/relay-researcher/agent"),
     "relay-internal-tls.yaml": ("kubernetes/apps/relay-internal-tls/flux", "./kubernetes/apps/relay-internal-tls"),
-    # 2026-12 — ailab-k8s-1, the first Relay Kubernetes environment: its activation PR moves the file into
-    # clusters/ai after the enrollment-token check (docs/runbooks/relay-kubernetes-environment.md, I5).
-    "relay-k8s-1.yaml": ("kubernetes/apps/relay-k8s-1/flux", "./kubernetes/apps/relay-k8s-1"),
+    # relay-k8s-1.yaml (ailab-k8s-1) was listed here until its uninstall on 2026-12-12: Relay Kubernetes
+    # environments are tool-managed (relay-connector `cluster install`), with no Flux tree.
 }
 
 
