@@ -17,15 +17,16 @@ Two automation accounts, neither holding any Relay membership at rest (docs/runb
     python scripts/relay-e2e-window.py open --expect-release relay-0.21.0 [--cluster ailab-k8s-4|ailab-k8s-3]
                                                                     [--minutes 45] [--add-delay-s 120] [--no-agent]
     python scripts/relay-e2e-window.py slot CLUSTER N PRESET        while a window is open: one agent slot's access,
-                                                                    a SLOT_PRESETS name (relay-e2e-call.py). close
-                                                                    resets each slot the admin widened whose edit is
-                                                                    still the latest; an egress edit by anyone else
-                                                                    on that installation since (its operations name
-                                                                    no slot) leaves them alone and close exits 1.
-                                                                    Then run `relay-connector cluster verify --apply`
+                                                                    a SLOT_PRESETS name (relay-e2e-call.py)
     python scripts/relay-e2e-window.py slots CLUSTER                while a window is open: every slot's access
     python scripts/relay-e2e-window.py add CLUSTER --slot N         while a window is open: agent pw-web-sNN in slot N
-    python scripts/relay-e2e-window.py close
+    python scripts/relay-e2e-window.py close                        removes the agents, then resets each slot the
+                                                                    admin widened whose edit is still the latest to
+                                                                    relay-only, then revokes. An egress edit by anyone
+                                                                    else on that installation since (egress operations
+                                                                    name no slot) leaves the slots alone: close exits
+                                                                    1. After a reset, run `relay-connector cluster
+                                                                    verify --apply` so the proxy narrows
     python scripts/relay-e2e-window.py status
     python scripts/relay-e2e-window.py revoke                       emergency: both accounts to 0 memberships,
                                                                     0 sessions, Keycloak SSO ended (no Lease check)
