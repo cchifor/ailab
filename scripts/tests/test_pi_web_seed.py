@@ -431,6 +431,48 @@ class SeedLists(unittest.TestCase):
         self.boot()
         self.assertEqual(self.settings()["packages"], ["npm:p@3.0.0"])
 
+    # A file that is gone or empty (an owner reset, the "stuck in Init" repair, a power cut) is not the owner
+    # removing every entry: the defaults come back (final review, finding 1).
+    def test_missing_or_empty_settings_restores_defaults(self):
+        for how in ("delete", "empty"):
+            with self.subTest(how=how):
+                self.tearDown(); self.setUp()
+                self.defaults(extensions=[self.EXT], packages=self.A)
+                self.boot()
+                path = self.agent / "settings.json"
+                path.unlink() if how == "delete" else path.write_text("", encoding="utf-8")
+                self.boot()
+                s = self.settings()
+                self.assertEqual(s["extensions"], [self.EXT])
+                self.assertEqual(s["packages"], self.A)
+                self.assertEqual(self.state()["removed"]["packages"], [])
+                self.assertEqual(self.state()["removed"]["extensions"], [])
+
+    # A lost state file: entries equal to a current default are the seed's again, so a later defaults change still
+    # upgrades or removes them (final review, finding 2). Other entries stay the owner's.
+    def test_state_less_boot_adopts_entries_equal_to_defaults(self):
+        self.defaults(extensions=[self.EXT], packages=self.A)
+        self.boot()
+        s = self.settings()
+        s["packages"].append("npm:owner-pkg@1.0.0")
+        self.settings(s)
+        (self.agent / "pi-web-seed-state.json").unlink()
+        self.boot()
+        self.defaults(extensions=[], packages=self.B)
+        self.boot()
+        s = self.settings()
+        self.assertEqual(s["extensions"], [])
+        # the adopted entry is upgraded in place, the owner's stays, the new default is appended
+        self.assertEqual(s["packages"], ["npm:pi-subagents@0.91.0", "npm:owner-pkg@1.0.0", "npm:@juicesharp/rpiv-todo@2.16.0"])
+
+    def test_state_less_boot_keeps_a_differing_owner_entry(self):
+        self.defaults(packages=self.A)
+        self.settings({"packages": ["npm:pi-subagents@0.89.0"]})
+        self.boot()
+        self.defaults(packages=self.B)
+        self.boot()
+        self.assertEqual(self.settings()["packages"], ["npm:pi-subagents@0.89.0", "npm:@juicesharp/rpiv-todo@2.16.0"])
+
     def test_malformed_state_containers_stop_pod(self):
         self.defaults(packages=self.A)
         self.boot()
@@ -503,6 +545,19 @@ class SeedSubagents(SeedLists):
         self.seed_config({"disabledFeatures": ["external-machines"], "globalConcurrencyLimit": 3})
         self.boot()                                     # a key the defaults drop goes, an owner removal stays
         self.assertEqual(self.config(), {"globalConcurrencyLimit": 8, "ownerKey": True})
+
+    def test_missing_or_empty_config_restores_restrictions(self):
+        for how in ("delete", "empty"):
+            with self.subTest(how=how):
+                self.tearDown(); self.setUp()
+                self.seed_config(self.CONFIG)
+                self.overrides({"cursor-agent": {"disabled": True}})
+                self.boot()
+                path = self.agent / "extensions" / "subagent" / "config.json"
+                path.unlink() if how == "delete" else path.write_text("", encoding="utf-8")
+                self.boot()
+                self.assertEqual(self.config(), self.CONFIG)
+                self.assertEqual(self.settings()["subagents"]["agentOverrides"], {"cursor-agent": {"disabled": True}})
 
     def test_no_config_file_without_defaults(self):
         (self.seed / "subagent.config.json").unlink()

@@ -64,9 +64,11 @@ re-sent uncached each turn.
      deleted.
    - Concurrency: `globalConcurrencyLimit: 4` bounds one run or workflow; the pod-wide bound is
      `maxActiveAsyncRunsPerSession: 2` × open sessions. pool-claude runs 8 requests at once and queues the rest.
-   - Subagent children use the same `llm-router-claude` stream as their parent: the extension registers the
-     provider's stream, which is process-wide, so in-process children are shaped too and each sends its own session
-     id as `thread-id` (checked live: a parent and three children, each its own conversation on one seat).
+   - Subagent children are shaped like their parent: the extension registers `llm-router-claude`'s stream, and the
+     in-process children of pi-subagents resolve that same provider (they load no extensions of their own, so a
+     request hook would miss them). Each child sends its own session id as `thread-id`. Checked live on Pi 1.10.0: a
+     parent and three children, each its own conversation on one seat. A Pi or pi-subagents upgrade re-runs that
+     check (runbook, Upgrades).
    - Concurrency is bounded.
 
 ## Approaches considered

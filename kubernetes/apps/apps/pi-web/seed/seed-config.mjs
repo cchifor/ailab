@@ -35,7 +35,7 @@
 // with the same inputs rewrites identical bytes.
 // The planning step (seedPlan) is pure and exported, so the tests can stop between the writes; the script runs
 // only when it is the program started (the init container runs it through the ConfigMap's symlinks).
-import { mkdirSync, readFileSync, realpathSync, renameSync, writeFileSync, existsSync } from "node:fs";
+import { closeSync, existsSync, fsyncSync, mkdirSync, openSync, readFileSync, realpathSync, renameSync, writeSync } from "node:fs";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
@@ -126,10 +126,21 @@ function readObject(path, { optional }) {
 
 function writeAtomic(path, value) {
   const tmp = `${path}.seed-${process.pid}.tmp`;
-  writeFileSync(tmp, JSON.stringify(value, null, 2) + "\n", { mode: 0o600 });
+  const fd = openSync(tmp, "w", 0o600);
+  try {
+    writeSync(fd, JSON.stringify(value, null, 2) + "\n");
+    fsyncSync(fd); // a power cut must not leave a renamed, empty file
+  } finally {
+    closeSync(fd);
+  }
   renameSync(tmp, path);
 }
 
+// A file that is gone or holds nothing (an owner reset, a repair, a power cut) says nothing about removals.
+function hasContent(path) {
+  if (!existsSync(path)) return false;
+  return readFileSync(path, "utf8").replace(/^\uFEFF/, "").trim() !== "";
+}
 /** Reads a seed's inputs; throws (naming the file, never quoting it) when one is unreadable. */
 export function readSeedInputs(agentDir, seedDir) {
   const paths = {
@@ -148,12 +159,14 @@ export function readSeedInputs(agentDir, seedDir) {
     seedSubagentConfig: readObject(join(seedDir, "subagent.config.json"), { optional: true }),
     subagentConfig: readObject(paths.subagentConfig, { optional: true }),
     subagentConfigExists: existsSync(paths.subagentConfig),
+    settingsPresent: hasContent(paths.settings),
+    configPresent: hasContent(paths.subagentConfig),
   };
 }
 
 /** What the seed writes, in order: models, pendingState, settings, finalState. Pure; throws before any write. */
 export function seedPlan({ paths, seedModels, seedSettings, models, settings, state, seedSubagentConfig = {},
-  subagentConfig = {}, subagentConfigExists = false }) {
+  subagentConfig = {}, subagentConfigExists = false, settingsPresent = true, configPresent = true }) {
   models = structuredClone(models);
   settings = structuredClone(settings);
   if (models.providers !== undefined && !isObject(models.providers)) {
@@ -199,31 +212,35 @@ export function seedPlan({ paths, seedModels, seedSettings, models, settings, st
 
   const nextState = { version: 1, lists: {}, removed: {} };
   const recorded = {};
-  const merge = (key, current, defaults) => {
-    // Everything recorded as the seed's: after a crash, both the old lists and the pending ones.
+  const stateless = Object.keys(state).length === 0;
+  const merge = (key, current, defaults, filePresent) => {
+    // Everything recorded as the seed's: after a crash, both the old lists and the pending ones. Without a state
+    // file (first boot, or the file was lost), an entry equal to a current default is the seed's again.
     const managed = [];
-    for (const m of [...(state.lists?.[key] ?? []), ...(state.pending?.[key] ?? [])]) {
+    const known = stateless ? defaults.filter((d) => current.some((c) => same(c, d)))
+      : [...(state.lists?.[key] ?? []), ...(state.pending?.[key] ?? [])];
+    for (const m of known) {
       if (!managed.some((x) => same(x, m))) managed.push(m);
     }
     recorded[key] = managed;
-    const merged = mergeList(key, current, defaults, managed, state.removed?.[key] ?? [], recovering);
+    const merged = mergeList(key, current, defaults, managed, state.removed?.[key] ?? [], recovering || !filePresent);
     nextState.lists[key] = merged.managed;
     nextState.removed[key] = merged.removed;
     return merged.list;
   };
   for (const key of LISTS) {
-    const list = merge(key, settings[key] ?? [], seedSettings[key] ?? []);
+    const list = merge(key, settings[key] ?? [], seedSettings[key] ?? [], settingsPresent);
     if (list.length > 0 || settings[key] !== undefined) settings[key] = list;
   }
   const overrides = merge(OVERRIDES, toEntries(settings.subagents?.agentOverrides),
-    toEntries(seedSettings.subagents?.agentOverrides));
+    toEntries(seedSettings.subagents?.agentOverrides), settingsPresent);
   if (overrides.length > 0 || settings.subagents?.agentOverrides !== undefined) {
     settings.subagents = { ...(settings.subagents ?? {}), agentOverrides: fromEntries(overrides) };
   }
   if (!isObject(subagentConfig)) {
     throw new Error(`${paths.subagentConfig}: expected a JSON object; nothing was written`);
   }
-  const config = merge(CONFIG, toEntries(subagentConfig), toEntries(seedSubagentConfig));
+  const config = merge(CONFIG, toEntries(subagentConfig), toEntries(seedSubagentConfig), configPresent);
   const nextConfig = config.length > 0 || subagentConfigExists ? fromEntries(config) : null;
 
   const PAIR = ["defaultProvider", "defaultModel"];

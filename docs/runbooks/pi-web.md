@@ -43,8 +43,13 @@ Seeded at every pod start by the `seed-config` init container (`seed/seed-config
 - **`extensions` and `packages` are managed per entry** (ADR 0047). The seed records the entries it wrote in
   `~/.pi/agent/pi-web-seed-state.json` and upgrades or removes only those when `settings.defaults.json` changes. An entry
   the owner added or changed is kept, an owner entry for the same package wins over the default, and a managed entry
-  the owner deleted is not re-added. If the state file is damaged, the pod stops in Init and says so: fix it, or
-  delete it. The managed entries then count as the owner's until the next defaults change re-adds missing ones.
+  the owner deleted is not re-added. The same holds per agent for `subagents.agentOverrides` and per key for
+  `extensions/subagent/config.json`.
+  - Deleting or emptying `settings.json` or `config.json` brings the defaults back. A missing or empty file is never
+    read as the owner removing entries.
+  - If the state file is damaged, the pod stops in Init and says so: fix it, or delete it. After a deletion, entries
+    equal to a current default count as the seed's again. An entry that differs, such as an older package version,
+    stays the owner's: upgrade or remove it by hand.
 - A provider added by hand under one of these three ids is overwritten at the next start. Use another id.
 - **Adding a router model:** add it to `seed/models.router.json`, extend `scripts/tests/test_pi_web_seed.py`, open a
   PR. The pod picks it up when it rolls (the ConfigMap name changes, so the merge rolls it).
@@ -203,7 +208,8 @@ The stuck pod retries on its own back-off. The restart above starts it at once.
 Renovate opens a PR for a new `ghcr.io/agegr/pi-web` tag. Read the upstream release notes, especially for a Pi
 (`@earendil-works/pi-coding-agent`) version change. A Pi change can add request fields or change how Pi composes
 providers (`registerProvider`, `onPayload`). The extension depends on both, so run a Claude prompt AND a `/compact` on
-a Claude model after the upgrade. Both containers must carry the same image (the tests check this).
+a Claude model after the upgrade, plus one subagent child on a Claude model: the router journal must show the child
+under its own conversation key. Both containers must carry the same image (the tests check this).
 After the merge the pod rolls (`Recreate`, a few seconds down). Then run the verification below, plus one prompt per
 provider (`pi -p` in the pod, below).
 
