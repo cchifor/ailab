@@ -14,6 +14,8 @@ and a redeploy would revert them.
 The router returns schema-normalized values (a key's default when it is not stored). The keys this change introduces
 (provider-claude clientHints, default refuse; a pool's anthropicMessages, default absent) are stored only when they
 differ from that default, so the stored settings stay loadable by an older router; values are compared the same way.
+The view cannot tell a stored default from an absent key, so a removal (client-hints remove|refuse, undeclare) is
+always sent, even when the view already shows the default.
 In --execute mode a pool operation always verifies the synced route, also when the settings already match.
 
 Operations (each forward one has its reverse; an older router refuses keys it does not know, so a rollback
@@ -171,19 +173,23 @@ def run(router, op, value, execute, sync_timeout):
         normalize = normalize_pools
 
     label = f"{op}{' ' + value if value else ''}"
+    removal = op == "undeclare" or (op == "client-hints" and value in ("remove", "refuse"))
     for k, (a, b) in changes.items():
         print(f"  {plugin}: {k}: {json.dumps(a)} -> {json.dumps(b)}")
+    send = bool(changes) or removal
+    if removal and not changes:
+        print(f"  {plugin}: the view shows the default; the removal is sent anyway (a stored default looks the same)")
     if not execute:
-        print(f"DRY RUN: {label} would send one PATCH to {plugin}; rerun with --execute" if changes
+        print(f"DRY RUN: {label} would send one PATCH to {plugin}; rerun with --execute" if send
               else f"{label}: no change ({plugin} already matches); nothing would be sent")
         return 0
-    if changes:
+    if send:
         router.call("PATCH", f"/admin/v1/plugins/{plugin}/config", {"values": after}, if_match=view["revision"])
         if normalize(router.settings(plugin).get("values", {})) != after:
             raise Failure(f"{plugin}: the saved values differ from the values sent")
     if plugin == "smart-pools":
         wait_for_route(router, op, sync_timeout)
-    print(f"{label}: {'applied and verified' if changes else 'no change needed; verified'}")
+    print(f"{label}: {'applied and verified' if send else 'no change needed; verified'}")
     return 0
 
 

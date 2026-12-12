@@ -236,8 +236,8 @@ class ClaudeNativeConfig(unittest.TestCase):
         self.assertIn("pool-claude", out)
 
     def test_client_hints_remove_verifies_against_default(self):
-        # The router shows clientHints "refuse" (its default) once the key is gone: removal is still verified, and
-        # a rerun is a no-op rather than another PATCH.
+        # The router shows clientHints "refuse" (its default) once the key is gone: removal is still verified. A rerun
+        # sends the removal again: the view cannot tell a stored default from an absent key (reviewer bots, #2309).
         self.run_script("client-hints", "drop", "--execute")
         code, out = self.run_script("client-hints", "remove", "--execute")
         self.assertEqual(code, 0, out)
@@ -245,7 +245,32 @@ class ClaudeNativeConfig(unittest.TestCase):
         n = len(self.fake.patches)
         code, out = self.run_script("client-hints", "remove", "--execute")
         self.assertEqual(code, 0, out)
-        self.assertEqual(len(self.fake.patches), n)
+        self.assertEqual(len(self.fake.patches), n + 1)
+        self.assertNotIn("clientHints", self.fake.patches[-1][1]["values"])
+
+    def test_removals_clear_an_explicitly_stored_default(self):
+        # Another client stored the default explicitly: the view shows the same value as for an absent key, so the
+        # removal must still be sent, or an older router keeps refusing the stored key.
+        for op, plugin, check in (
+            (("client-hints", "remove"), "provider-claude", lambda: self.fake.values["provider-claude"]),
+            (("client-hints", "refuse"), "provider-claude", lambda: self.fake.values["provider-claude"]),
+            (("undeclare",), "smart-pools", lambda: self.pool()),
+        ):
+            with self.subTest(op=op):
+                self.fake.values["provider-claude"]["clientHints"] = "refuse"
+                self.pool()["anthropicMessages"] = False
+                code, out = self.run_script(*op, "--execute")
+                self.assertEqual(code, 0, out)
+                key = "anthropicMessages" if plugin == "smart-pools" else "clientHints"
+                self.assertNotIn(key, check())
+                self.fake.values["provider-claude"].pop("clientHints", None)
+                self.pool().pop("anthropicMessages", None)
+
+    def test_removal_dry_run_says_it_is_always_sent(self):
+        code, out = self.run_script("client-hints", "remove")
+        self.assertEqual(code, 0, out)
+        self.assertIn("DRY RUN", out)
+        self.assertEqual(self.fake.patches, [])
 
     def test_refuse_is_stored_as_absence(self):
         # refuse is the default: storing it as the key's absence keeps the stored settings loadable by an older router.
