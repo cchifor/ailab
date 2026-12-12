@@ -62,22 +62,43 @@ def full_payload():
 
 @unittest.skipUnless(NODE, "node is not on PATH")
 class RouterMessagesPayload(unittest.TestCase):
-    def test_strips_system_and_tool_hints_keeps_message_hints(self):
+    def test_strips_system_and_tool_hints_keeps_newest_message_hint(self):
+        # Claude Code puts 2 breakpoints on its system blocks and Anthropic allows 4: the newest message hint is kept
+        # (Pi's one, on the last user block), older ones are removed, so a Pi change cannot overflow the budget.
         out = run({"op": "payload", "payload": full_payload()})["out"]
         self.assertNotIn("cache_control", out["system"][0])
         self.assertTrue(all("cache_control" not in t for t in out["tools"]))
         last = out["messages"][2]["content"]
-        self.assertEqual(last[0]["content"][0]["cache_control"], HINT)
+        self.assertNotIn("cache_control", last[0]["content"][0])
         self.assertEqual(last[1]["cache_control"], HINT)
         self.assertEqual(out["messages"][1]["content"][1]["input"], {"cache_control": "tool-data"})
+
+    def test_only_one_message_hint_survives_any_history(self):
+        payload = {"model": "sonnet", "max_tokens": 10, "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "a", "cache_control": HINT}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "id": "c", "name": "bash",
+                                               "input": {"cache_control": "data"}, "cache_control": HINT}]},
+            {"role": "user", "content": [{"type": "tool_result", "tool_use_id": "c", "cache_control": HINT,
+                                          "content": [{"type": "text", "text": "ok", "cache_control": HINT}]}]},
+            {"role": "assistant", "content": "plain"},
+        ]}
+        out = run({"op": "payload", "payload": payload})["out"]
+        hints = json.dumps(out).count('"cache_control": {')
+        self.assertEqual(hints, 1)
+        # a tool result's own hint marks its end: newer than the one inside its content
+        self.assertEqual(out["messages"][2]["content"][0]["cache_control"], HINT)
+        self.assertEqual(out["messages"][1]["content"][0]["input"], {"cache_control": "data"})
+        self.assertEqual(out["messages"][3], {"role": "assistant", "content": "plain"})
 
     def test_deletes_betas_thinking_metadata_only(self):
         payload = full_payload()
         out = run({"op": "payload", "payload": payload})["out"]
         for key in ("betas", "thinking", "metadata"):
             self.assertNotIn(key, out)
-        expected = {k: v for k, v in payload.items() if k not in ("betas", "thinking", "metadata", "system", "tools")}
-        self.assertEqual({k: v for k, v in out.items() if k not in ("system", "tools")}, expected)
+        skip = ("betas", "thinking", "metadata", "system", "tools", "messages")
+        expected = {k: v for k, v in payload.items() if k not in skip}
+        self.assertEqual({k: v for k, v in out.items() if k not in ("system", "tools", "messages")}, expected)
+        self.assertEqual(out["messages"][:2], payload["messages"][:2])
         self.assertEqual(out["output_config"], {"effort": "medium"})
         self.assertEqual(out["messages"][1]["content"][0], {"type": "thinking", "thinking": "", "signature": "opaque-signature"})
         self.assertEqual([t["name"] for t in out["tools"]], ["read", "bash"])

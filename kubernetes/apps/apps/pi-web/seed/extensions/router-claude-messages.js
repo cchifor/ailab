@@ -9,8 +9,9 @@
 //   - without the `anthropic-beta` header (Claude Code sends its own betas). pi-ai turns `payload.betas`
 //     into that header after these hooks run, so both are cleared;
 //   - without cache hints on system blocks and tool definitions (Claude Code's own system prompt is what
-//     reaches Anthropic). Message-level hints STAY: they cache the history between turns (measured
-//     2026-12-12: ~96% cache reads with them, the history re-sent uncached without);
+//     reaches Anthropic). The newest message-level hint STAYS: it caches the history between turns (measured
+//     2026-12-12: ~96% cache reads with it, the history re-sent uncached without). Older message hints are
+//     removed: Claude Code puts 2 breakpoints on its system blocks and Anthropic allows 4 (Pi adds one);
 //   - without a top-level `thinking` (effort travels as output_config.effort, which Pi sends for these
 //     models because models.json sets compat.forceAdaptiveThinking) and without top-level `metadata`.
 // Signed thinking blocks inside messages are replayed unchanged: that is reasoning continuity.
@@ -35,6 +36,25 @@ export function routerMessagesPayload(payload) {
   delete body.metadata;
   for (const list of [body.system, body.tools]) {
     if (Array.isArray(list)) for (const entry of list) if (entry && typeof entry === "object") delete entry.cache_control;
+  }
+  // Newest first; a block's own hint marks its end, so it is newer than any inside its tool-result content.
+  let kept = false;
+  const keepNewest = (block) => {
+    if (!block || typeof block !== "object" || !("cache_control" in block)) return;
+    if (kept) delete block.cache_control;
+    else kept = true;
+  };
+  const messages = Array.isArray(body.messages) ? body.messages : [];
+  for (let i = messages.length - 1; i >= 0; i--) {
+    const content = messages[i]?.content;
+    if (!Array.isArray(content)) continue;
+    for (let j = content.length - 1; j >= 0; j--) {
+      const block = content[j];
+      keepNewest(block);
+      if (block?.type === "tool_result" && Array.isArray(block.content)) {
+        for (let k = block.content.length - 1; k >= 0; k--) keepNewest(block.content[k]);
+      }
+    }
   }
   return body;
 }
