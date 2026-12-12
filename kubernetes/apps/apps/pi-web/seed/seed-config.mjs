@@ -15,7 +15,10 @@
 //                 touches an entry the owner added, changed or removed. A package is identified by its npm name
 //                 (`npm:pi-subagents@0.90.0` -> pi-subagents) or, for other sources, by the whole source; an
 //                 owner entry for the same package wins over the default, and a managed entry the owner removed
-//                 stays removed (ADR 0047; plan 2026-12-12-claude-native-messages, ruling R7).
+//                 stays removed (ADR 0047; plan 2026-12-12-claude-native-messages, rulings R7 and R18).
+//                 Writes go models.json, the state with `pending` (the new managed lists), settings.json, the
+//                 final state: a boot that finds `pending` (a crash between them) treats both lists as managed
+//                 and infers no owner removal, so it converges whichever of the writes happened.
 //
 // Both files are read the way Pi reads them (coding-agent utils/json.ts and utils/text.ts): a leading BOM,
 // `//` line comments and trailing commas are accepted, and an empty file is {}. The rewrite keeps the data
@@ -53,11 +56,17 @@ const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
 
 // One managed list. `current`: the owner's file; `defaults`: this seed's; `managed`: the entries the seed wrote
 // last time; `removed`: keys of managed entries the owner deleted. Returns the new list and state.
-function mergeList(list, current, defaults, managed, removed) {
+function mergeList(list, current, defaults, managed, removed, recovering) {
   const isManaged = (entry) => managed.some((m) => same(m, entry));
   const wanted = new Map(defaults.map((d) => [entryKey(list, d), d]));
   const nowRemoved = new Set(removed);
-  for (const m of managed) if (!current.some((c) => same(c, m))) nowRemoved.add(entryKey(list, m));
+  // A managed entry the owner deleted: no entry for that package is left. Not after a crash between the writes.
+  if (!recovering) {
+    for (const m of managed) {
+      const key = entryKey(list, m);
+      if (!current.some((c) => entryKey(list, c) === key)) nowRemoved.add(key);
+    }
+  }
   const out = [], nextManaged = [];
   for (const entry of current) {
     if (!isManaged(entry)) { out.push(entry); continue; }        // the owner's: kept as is
@@ -134,18 +143,23 @@ try {
     if (seedSettings[key] !== undefined && !Array.isArray(seedSettings[key])) {
       throw new Error(`settings.defaults.json: "${key}" is not a list; nothing was written`);
     }
-    const s = state.lists?.[key], r = state.removed?.[key];
-    if ((s !== undefined && !Array.isArray(s)) || (r !== undefined && !Array.isArray(r))) {
+    const lists = [state.lists?.[key], state.removed?.[key], state.pending?.[key]];
+    if (lists.some((l) => l !== undefined && !Array.isArray(l))) {
       throw new Error(`${statePath}: "${key}" is not a list; fix or remove the file, nothing was written`);
     }
   }
+  if (Object.keys(state).length > 0 && state.version !== 1) {
+    throw new Error(`${statePath}: unknown version ${JSON.stringify(state.version)}; nothing was written`);
+  }
+  const recovering = state.pending !== undefined;
 
   models.providers = { ...(models.providers ?? {}), ...seedModels.providers };
 
   const nextState = { version: 1, lists: {}, removed: {} };
   for (const key of LISTS) {
-    const merged = mergeList(key, settings[key] ?? [], seedSettings[key] ?? [], state.lists?.[key] ?? [],
-      state.removed?.[key] ?? []);
+    const managed = [...(state.lists?.[key] ?? []), ...(state.pending?.[key] ?? [])];
+    const merged = mergeList(key, settings[key] ?? [], seedSettings[key] ?? [], managed,
+      state.removed?.[key] ?? [], recovering);
     if (merged.list.length > 0 || settings[key] !== undefined) settings[key] = merged.list;
     nextState.lists[key] = merged.managed;
     nextState.removed[key] = merged.removed;
@@ -170,6 +184,7 @@ try {
 
   mkdirSync(agentDir, { recursive: true });
   writeAtomic(modelsPath, models);
+  writeAtomic(statePath, { ...state, version: 1, removed: nextState.removed, pending: nextState.lists });
   writeAtomic(settingsPath, settings);
   writeAtomic(statePath, nextState);
   console.log(`seed-config: providers ${Object.keys(seedModels.providers).join(", ")} merged into ${modelsPath}; settings defaults applied where absent`);

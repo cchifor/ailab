@@ -308,6 +308,68 @@ class SeedLists(unittest.TestCase):
         self.assertEqual(s["extensions"], [self.EXT])
         self.assertEqual(s["packages"], ["npm:pi-subagents@0.90.0"])
 
+    def state(self, value=None):
+        path = self.agent / "pi-web-seed-state.json"
+        if value is None:
+            return json.loads(path.read_text(encoding="utf-8"))
+        path.write_text(json.dumps(value), encoding="utf-8")
+
+    # A crash between the seed's writes (R18): models.json, the state with `pending`, settings.json, the final
+    # state. The state is set by hand to what each crash point leaves behind.
+    A = ["npm:pi-subagents@0.90.0"]
+    B = ["npm:pi-subagents@0.91.0", "npm:@juicesharp/rpiv-todo@2.16.0"]
+
+    def crashed(self, settings_written):
+        self.defaults(packages=self.A)
+        self.boot()
+        self.defaults(packages=self.B)
+        st = self.state()
+        st["pending"] = {"extensions": [], "packages": self.B}
+        self.state(st)
+        if settings_written:
+            s = self.settings()
+            s["packages"] = list(self.B)
+            self.settings(s)
+
+    def test_crash_before_settings_write_recovers(self):
+        self.crashed(settings_written=False)
+        self.boot()
+        self.assertEqual(self.settings()["packages"], self.B)
+        st = self.state()
+        self.assertNotIn("pending", st)
+        self.assertEqual(st["lists"]["packages"], self.B)
+        self.assertEqual(st["removed"]["packages"], [])
+
+    def test_crash_after_settings_write_recovers(self):
+        self.crashed(settings_written=True)
+        self.boot()
+        self.assertEqual(self.settings()["packages"], self.B)
+        st = self.state()
+        self.assertNotIn("pending", st)
+        self.assertEqual(st["lists"]["packages"], self.B)
+        self.assertEqual(st["removed"]["packages"], [])
+        # still managed: the next bump upgrades it
+        self.defaults(packages=["npm:pi-subagents@0.92.0", "npm:@juicesharp/rpiv-todo@2.16.0"])
+        self.boot()
+        self.assertEqual(self.settings()["packages"], ["npm:pi-subagents@0.92.0", "npm:@juicesharp/rpiv-todo@2.16.0"])
+
+    def test_every_write_leaves_no_pending(self):
+        self.defaults(packages=self.A)
+        self.boot()
+        self.assertNotIn("pending", self.state())
+
+    def test_unknown_state_version_stops_pod(self):
+        self.defaults(packages=self.A)
+        self.boot()
+        st = self.state()
+        st["version"] = 2
+        self.state(st)
+        before = (self.agent / "settings.json").read_bytes()
+        r = self.boot(ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("version", r.stderr)
+        self.assertEqual((self.agent / "settings.json").read_bytes(), before)
+
     def test_non_array_list_stops_pod(self):
         self.settings({"packages": "npm:pi-subagents@0.90.0"})
         before = (self.agent / "settings.json").read_bytes()
