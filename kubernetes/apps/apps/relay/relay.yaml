@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.20.1-release-183162
-        chifor.me/source-commit: 7af737fa0e0db312623d13857a17d349b8955ee8
+        chifor.me/release: relay-0.21.0-release-185086
+        chifor.me/source-commit: 0595ce1c333a149ba7192927f8a3e7b00835bc01
         backup.velero.io/backup-volumes: data,dumps
     spec:
       automountServiceAccountToken: false
@@ -134,6 +134,51 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
+      # Rollback from v0.21.0 (schema 108). 106-108 are additive, each in one transaction with lock_timeout 10s (read
+      #   at 0595ce1c): 106 CREATEs cluster_slot_search, cluster_slot_search_operations and agent_search_queries
+      #   (forced RLS; foreign keys to cluster_slots ON DELETE CASCADE and to cluster_environments; no backfill) and the
+      #   owner-only agent_search_budget_warnings; 107 adds the nullable cluster_slots.egress_check_revision and widens
+      #   disabled_reason by 'check-expired'; 108 adds the nullable cluster_start_jobs.requested_slot, requested_access
+      #   and admit_slot (two CHECKs that NULLs satisfy). No sequence; the migrate init grants relay_app column-scoped
+      #   rights on the three tenant tables and nothing on the warnings table.
+      # - While NO environment paired on v0.21.0 exists (before ailab-k8s-4 is claimed, or after it is uninstalled and
+      #   revoked): IMAGE-ONLY re-pin of v0.20.1 sha256:cfbfdd1d09c0a518d4c542c66410cb9fdb99ed27a05e2bfc99750c5df6d421ad
+      #   (no restore; 106-108 stay applied) TOGETHER WITH components/relay-cluster-release's v0.20.1 file
+      #   (0.20.1 / 5 / 0.20.0, ailab 122d788f) and without RELAY_SEARCH_URL, the network profiles file and its variable:
+      #   revert this pin. That file loads with v0.20.1's ClusterRelease.parse and fileClusterRelease.current
+      #   (validated).
+      #   v0.20.1 starts on schema 108: buildApp checks no schema version (server/main.ts:167-168), its migrate init
+      #   applies only its own 001-105 and succeeds (scripts/migrate.ts:10-34), and no v0.20.1 path names the new
+      #   tables or columns. Its table-level SELECT, INSERT, UPDATE on cluster_slots and cluster_start_jobs
+      #   (migrate.ts:369-375) cover the new nullable columns, which its inserts leave NULL; its slot DELETE
+      #   (readiness.ts:843) cascades to cluster_slot_search as the owner; it deletes no cluster_environments row; an
+      #   unknown disabled_reason shows as is (ClusterSlotView.disabledReason is a string). While the database is at
+      #   108, recovery and fence tooling must be v0.21.0's: v0.20.1's fence, initialize and inventory demand exactly
+      #   1..105 (restore-fence.ts:204-211, 589-598; recovery/external-inventory.ts:71-78). Lost on v0.20.1: web search
+      #   (POST /api/agent/search answers 404; switches and the query log stay stored, unused), the Internet access
+      #   table and the Add agent slot choice.
+      # - ailab-k8s-4, or ANY pairing claimed on v0.21.0 (renderer 6, or renderer 5 from a 0.20.x tool): v0.20.1
+      #   CANNOT serve it. Its frozen release carries the relay-web runtime artifact, which v0.20.1's
+      #   WorkerRuntimeManifest refuses (ArtifactRole, manifest.ts:111-116), so every path that parses it fails for that
+      #   environment (claim, approve, collect and the current bundle, health receipts, egress and template edits:
+      #   pairing.ts:775,1046,1332; readiness.ts:480; egress.ts:54,255; templates.ts:300,630). A renderer-6 definition
+      #   does not render there (cluster-definition.ts:41; cluster-bundle.ts:108-109) and, once a slot's access was
+      #   set, does not parse (strict, contracts/clusters.ts:130-131); a grant naming a slot does not parse
+      #   (worker-grants.ts:48). Validated with v0.20.1's own code by update-cluster-release-v0210.py. The failures
+      #   are per environment except the template catalog: listClusterTemplates parses every live (not revoked)
+      #   environment's release (templates.ts:300, 356-390), so it can answer 500 for the whole tenant while such an
+      #   environment is live. So FIRST stop its agents and run `relay-connector cluster uninstall` (0.21.0) on
+      #   ailab-k8s-4 while v0.21.0 serves it (it revokes the installation at the hub before removing its objects),
+      #   then re-pin; or roll forward on release/v0.21.
+      # - ailab-k8s-1/-2/-3 (renderer 4/5/5, their frozen v0.19/v0.20 releases): v0.21.0 renders their definitions to
+      #   the same digests (validated), so neither the roll nor its rollback changes them.
+      # - A restore only for damaged data: a backup at schema 105 (the restore point taken just before the roll, or
+      #   this roll's EARLIEST backup-database generation, written before migrate; name both here after the roll and
+      #   keep .keep- copies, since the 7-generation rotation prunes them). Then recovery:fence with a FRESH generation
+      #   using the v0.20.1 image (v0.21.0's fence demands exactly 1..108), then a reviewed PR re-pins v0.20.1 with its
+      #   release file. Writes since the roll are lost, every v0.21.0 pairing included: uninstall ailab-k8s-4 first.
+      #   Cluster tool: relay-connector 0.21.0 verifies renderers 1-6; 0.20.x verifies 1-5 and refuses a v6 bundle.
+      # Below, the v0.20.1 rollback still applies (at schema 108 once 106-108 ran, with the recovery caveat above):
       # Rollback from v0.20.1 (schema 105). 105 is additive, in one transaction with lock_timeout 10s (read at
       #   7af737fa): it CREATEs cluster_agent_end_warnings (forced RLS, no backfill; a foreign key to
       #   worker_environments), and the migrate init grants relay_app SELECT, INSERT, UPDATE(state, updated_at) and
@@ -398,15 +443,16 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.20.1, source 7af737fa0e0db312623d13857a17d349b8955ee8.
-      # release v0.20.1 / run 183162; schema 104 -> 105 (migration 105, additive; rollback above). The end-of-session
-      # warning to cluster agents (relay #884, #887) and the agent-state display (#888) apply to every environment;
-      # Pi inference through the egress proxy (#890) and fd and ripgrep (#889) only to pairings made on v0.20.1.
-      # Release file and worker images: v0.20.1. This migrate init
+      # Relay v0.21.0, source 0595ce1c333a149ba7192927f8a3e7b00835bc01.
+      # release v0.21.0 / run 185086; schema 105 -> 108 (migrations 106-108, additive; rollback above). Web search
+      # through the hub (relay #894, #896; RELAY_SEARCH_URL on the relay container) and the console's Internet access
+      # table (#898) apply on the roll; per-slot internet access (renderer 6: #893, #897, #898), relay-web, curl and
+      # Node's proxy setting (#895, #899) only to pairings made on v0.21.0 with relay-connector 0.21.0 (ailab-k8s-4).
+      # Release file and worker images: v0.21.0. This migrate init
       # container needs no cluster release; the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
-      # egress-proxy, worker-runtime-pi) signed 2026-12-11 (relay #886; operator bus 4293: all four images signed, active key verifies; acceptance part 1 PASS, run-20261211T074058Z); the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:cfbfdd1d09c0a518d4c542c66410cb9fdb99ed27a05e2bfc99750c5df6d421ad
+      # egress-proxy, worker-runtime-pi) signed 2026-12-12 (relay #902; operator bus 4488: all four images signed, active key verifies; acceptance part 1 PASS 11/11, run-20261211T235406Z); the control plane is not signed.
+      - image: registry.chifor.me/relay/control-plane@sha256:f43668b65a87b05f5fad0ca86090bd4a78db05c667025d88688b5ccd120d179a
         workingDir: /app
         envFrom:
         - secretRef:
@@ -458,15 +504,16 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.20.1, source 7af737fa0e0db312623d13857a17d349b8955ee8.
-      # release v0.20.1 / run 183162; schema 104 -> 105 (migration 105, additive; rollback above). The end-of-session
-      # warning to cluster agents (relay #884, #887) and the agent-state display (#888) apply to every environment;
-      # Pi inference through the egress proxy (#890) and fd and ripgrep (#889) only to pairings made on v0.20.1.
-      # Release file and worker images: v0.20.1. Kubernetes environments
+      # Relay v0.21.0, source 0595ce1c333a149ba7192927f8a3e7b00835bc01.
+      # release v0.21.0 / run 185086; schema 105 -> 108 (migrations 106-108, additive; rollback above). Web search
+      # through the hub (relay #894, #896; RELAY_SEARCH_URL on the relay container) and the console's Internet access
+      # table (#898) apply on the roll; per-slot internet access (renderer 6: #893, #897, #898), relay-web, curl and
+      # Node's proxy setting (#895, #899) only to pairings made on v0.21.0 with relay-connector 0.21.0 (ailab-k8s-4).
+      # Release file and worker images: v0.21.0. Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
-      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) signed 2026-12-11 (relay #886; operator bus 4293: all four images signed, active key verifies; acceptance part 1 PASS, run-20261211T074058Z);
+      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) signed 2026-12-12 (relay #902; operator bus 4488: all four images signed, active key verifies; acceptance part 1 PASS 11/11, run-20261211T235406Z);
       # the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:cfbfdd1d09c0a518d4c542c66410cb9fdb99ed27a05e2bfc99750c5df6d421ad
+      - image: registry.chifor.me/relay/control-plane@sha256:f43668b65a87b05f5fad0ca86090bd4a78db05c667025d88688b5ccd120d179a
         workingDir: /app
         envFrom:
         - secretRef:
@@ -515,6 +562,13 @@ spec:
           value: https://router.chifor.me/v1
         - name: RELAY_LLM_MODEL
           value: gpt-6-luna
+        # Web search for Kubernetes agents (relay #894, ADR 0045): the hub is the only client of the dedicated
+        # SearXNG (apps/relay-search, whose hub-egress.yaml opens exactly this destination). Unset: every search
+        # answers 503 search_unavailable. Budgets stay at their defaults (RELAY_SEARCH_*): per agent 1 per 3 s and 60
+        # an hour, per slot 60 an hour, per environment 300 an hour, and 30 an hour and 300 a day across every agent
+        # (the global budget protects the estate's one residential IP). Each slot's switch starts off.
+        - name: RELAY_SEARCH_URL
+          value: http://searxng.relay-search.svc.cluster.local:8080
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
