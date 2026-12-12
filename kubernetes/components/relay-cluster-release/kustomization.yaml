@@ -16,7 +16,9 @@ kind: Component
 # wildcards, Full internet), probes per slot mode with the proxy's refusal reason, pod contract v6.
 # minClusterTool 0.21.0, the tag's relay-connector, the first that verifies renderer 6 (connector/src
 # changed). Advisory: the hub pairs at 6 only when the tool REPORTS 6; minClusterTool fills the card's
-# "needs the tool" line, the 409 cluster_tool_outdated text and the bundle envelope.
+# "needs the tool" line, the 409 cluster_tool_outdated text and the bundle envelope. The 409 fires only when
+# the tool reports no renderer the hub can use; a 0.20.x tool reports 5 and pairs SILENTLY at renderer 5
+# (no per-slot access), so checking `relay-connector --version` = 0.21.0 is the only guard for ailab-k8s-4.
 # Pi manifest vs v0.20.1: 8 of 297 artifacts differ and relay-web is added
 # (/opt/relay/bin/relay-web: web search through the hub and https fetch through the egress proxy, #895, #899):
 # relay-worker-supervisor (its bundle includes the manifest schema, #895, and the grant's slot, #898);
@@ -42,9 +44,11 @@ kind: Component
 # renders renderer-4 and renderer-5 pairings made before the roll to the same digests (checked).
 #
 # template.harness seeds Pi; optional harnesses.pi is unnecessary for that seed.
-# template.instructionsDigest is Relay's BUILT-IN researcher instructions
-# (packages/worker-roles/catalog.ts, sha256 6b9c9429..., 679 bytes): the hub resolves the
-# seeded template's text by that digest, so any other digest leaves it without instructions.
+# template.instructionsDigest is Relay's BUILT-IN researcher instructions REVISION 2
+# (packages/worker-roles/catalog.ts, relay #901, sha256 b12321b5..., 1157 bytes): revision 1 (6b9c9429..., 679
+# bytes, unchanged) plus the owner-approved network and relay-web paragraph (owner, 2026-12-11). The hub
+# resolves the seeded template's text by that digest from its built-in catalog only; v0.21.0 knows revisions 1
+# and 2 and refuses any other digest in this file. Environments paired earlier keep revision 1.
 # Route/model alias canary-pi-qwen, openai-chat, access local (owner's go, 2026-12-05).
 # Pi only: one release carries one runtime and one harness (Codex later, owner 2026-12-05).
 # Name, four worker slots (+ s00), relay-gvisor worker placement and agent-pool
