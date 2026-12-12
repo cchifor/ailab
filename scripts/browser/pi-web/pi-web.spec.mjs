@@ -7,6 +7,8 @@ import {
   BAD_TEXT, cleanup, loadState, saveState,
 } from './support.mjs';
 
+import {scanActivity, restartThroughZero} from './guards.mjs';
+
 guard();
 console.log(`pi-web live suite, run id ${RUN}, working directory ${CWD}`);
 
@@ -218,19 +220,17 @@ test('9 Restart and resume: the test-3 session continues after a pod restart', a
   test.setTimeout(600000);
   test.skip(process.env.PI_WEB_ALLOW_RESTART !== '1', 'PI_WEB_ALLOW_RESTART=1 not set');
   assert.ok(run.main, 'test 3 did not create its session');
-  // Never restart under somebody's feet: any other session file written in the last 15 minutes means it is in use.
-  const busy = pod(`find /home/node/.pi/agent/sessions -name '*.jsonl' -mmin -15 -not -path '*--home-node-pi-cwd-${MARK}--*' | sed 's#.*/sessions/##'`, {allowFail: true});
-  if (busy) {
-    console.log(`RESTART SKIPPED: another session was modified in the last 15 minutes:\n${busy}`);
-    test.info().annotations.push({type: 'skipped', description: 'another session modified in the last 15 minutes'});
-    test.skip(true, 'another session is in use');
+  // Never restart under somebody's feet: any other session file written in the last 15 minutes means it is in use,
+  // and a scan that cannot be completed counts as "in use" (the restart is skipped, never run on a guess).
+  const scan = scanActivity(pod, MARK);
+  if (!scan.ok || scan.busy.length) {
+    const why = scan.ok ? `another session was modified in the last 15 minutes:\n${scan.busy.join('\n')}` : scan.reason;
+    console.log(`RESTART SKIPPED: ${why}`);
+    test.info().annotations.push({type: 'skipped', description: why.split('\n')[0]});
+    test.skip(true, why.split('\n')[0]);
   }
-  // docs/runbooks/pi-web.md "Restart": through zero, never `delete pod` or `rollout restart`.
-  kube(['scale', 'deploy/pi-web', '--replicas=0']);
-  kube(['wait', '--for=delete', 'pod', '-l', 'app=pi-web', '--timeout=90s'], {timeout: 120000, allowFail: true});
-  expect(kube(['get', 'pods', '-l', 'app=pi-web', '-o', 'name'])).toBe('');
-  kube(['scale', 'deploy/pi-web', '--replicas=1']);
-  kube(['rollout', 'status', 'deploy/pi-web', '--timeout=300s'], {timeout: 330000});
+  // docs/runbooks/pi-web.md "Restart": through zero, never `delete pod` or `rollout restart`. Always scaled back up.
+  restartThroughZero(kube);
   // The port-forward service re-binds to the new pod (restart: unless-stopped); wait until the app answers.
   await expect(async () => { await gotoHome(page); }).toPass({timeout: 180000, intervals: [3000]});
 

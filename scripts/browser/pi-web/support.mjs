@@ -4,6 +4,7 @@ import {chromium} from '@playwright/test';
 import {execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 import {readFileSync, writeFileSync} from 'node:fs';
+import {SESSIONS, exists, listDir} from './guards.mjs';
 
 export const HOST = 'pi.chifor.me';
 export const BASE = `http://${HOST}`;
@@ -26,7 +27,7 @@ export function guard() {
 
 // ---- kubectl (always the ailab context; the default context of a workstation is another cluster) ----
 const K = ['--context', 'admin@ai', '-n', 'pi-web'];
-export function kube(args, {timeout = 60000, allowFail = false} = {}) {
+export function kube(args, {timeout = 60000} = {}) {
   let last = '';
   for (let attempt = 1; attempt <= 3; attempt++) {
     try {
@@ -37,7 +38,6 @@ export function kube(args, {timeout = 60000, allowFail = false} = {}) {
       if (!/Unable to connect to the server|i\/o timeout|connection refused|TLS handshake timeout/.test(last)) break;
     }
   }
-  if (allowFail) return '';
   throw new Error(`kubectl ${args.slice(0, 3).join(' ')} failed: ${last.slice(0, 300)}`);
 }
 export const pod = (script, opts) => kube(['exec', 'deploy/pi-web', '-c', 'pi-web', '--', 'sh', '-c', script], opts);
@@ -143,13 +143,15 @@ export async function waitTurn(page, sid, before, {timeout = 180000, tick, until
 
 export async function bodyText(page) { return page.locator('body').innerText(); }
 
-// ---- cleanup: this run's sessions, through the UI; then the empty folders, then the cwd ----
-export function runSessionIds() {
-  const out = pod(`ls -1 ${SESSION_DIR} 2>/dev/null || true`, {allowFail: true});
-  return out.split('\n').map(f => f.match(/_([0-9a-f-]{36})\.jsonl$/)?.[1]).filter(Boolean);
+// ---- cleanup: this run's sessions, through the UI; then the folders, then the cwd. Fail closed: a step that could
+// not be verified is a failure that names the run id and the paths to remove by hand. ----
+export const sessionFile = sid => `${SESSION_DIR}/*_${sid}.jsonl`;
+const hasSessionFile = (exec, sid) => exec(`for f in ${sessionFile(sid)}; do [ -e "$f" ] && echo y; done; true`).trim() !== '';
+export function runSessionIds(exec = pod) {
+  return listDir(exec, SESSION_DIR).map(f => f.match(/_([0-9a-f-]{36})\.jsonl$/)?.[1]).filter(Boolean);
 }
-export async function deleteSessionViaUi(page, sid) {
-  if (!pod(`ls ${SESSION_DIR}/*_${sid}.jsonl 2>/dev/null || true`, {allowFail: true})) return; // already gone
+export async function deleteSessionViaUi(page, sid, exec = pod) {
+  if (!hasSessionFile(exec, sid)) return; // already gone
   await page.goto(`${BASE}/?session=${sid}`);
   const link = page.locator(`a[href*="${sid}"]`).first();
   await link.waitFor();
@@ -160,7 +162,7 @@ export async function deleteSessionViaUi(page, sid) {
   await page.getByRole('button', {name: 'Delete', exact: true}).click();
   // The file goes away on the server; then a reload must not list the session any more.
   const t0 = Date.now();
-  while (pod(`ls ${SESSION_DIR}/*_${sid}.jsonl 2>/dev/null || true`, {allowFail: true})) {
+  while (hasSessionFile(exec, sid)) {
     if (Date.now() - t0 > 30000) throw new Error('session file still present 30 s after Delete');
     await page.waitForTimeout(1000);
   }
@@ -168,26 +170,34 @@ export async function deleteSessionViaUi(page, sid) {
   await page.getByPlaceholder(/^Message/).waitFor();
   assert.equal(await page.locator(`a[href*="${sid}"]`).count(), 0, 'session still listed after reload');
 }
-export async function cleanup(browser, extraIds = []) {
+export async function cleanup(browser, extraIds = [], {exec = pod} = {}) {
   const problems = [];
-  const ids = [...new Set([...extraIds, ...runSessionIds()])];
+  const step = async (what, fn) => {
+    try { return await fn(); } catch (e) { problems.push(`${what}: ${String(e.message).split('\n')[0].slice(0, 300)}`); }
+  };
+  let ids = [...extraIds];
+  const found = await step('list the run\'s sessions', () => runSessionIds(exec));
+  if (found) ids = [...new Set([...ids, ...found])];
   if (ids.length) {
     const page = await newPage(browser);
-    for (const sid of ids) {
-      try { await deleteSessionViaUi(page, sid); } catch (e) { problems.push(`delete ${sid}: ${String(e.message).split('\n')[0]} [${pod(`ls -la ${SESSION_DIR}`, {allowFail: true}).replace(/\n/g, ' | ').slice(0, 600)}]`); }
-    }
+    for (const sid of ids) await step(`delete session ${sid}`, () => deleteSessionViaUi(page, sid, exec));
     await page.context().close();
   }
-  const left = pod(`ls -1 ${SESSION_DIR}/*.jsonl 2>/dev/null || true`, {allowFail: true});
-  if (left) problems.push(`session files left: ${left.replace(/\n/g, ' ')}`);
+  const left = await step('check for session files left', () => listDir(exec, SESSION_DIR).filter(f => f.endsWith('.jsonl')));
+  if (left && left.length) problems.push(`session files left: ${left.join(' ')}`);
   // Only this run's own folders. The names start with "--", so rmdir needs `--`. pi-subagents leaves its
   // `subagent-artifacts` and `<timestamp>_<session id>` directories next to the (deleted) session file: those two
   // kinds, and nothing else, are removed first.
-  pod(`cd ${SESSION_DIR} 2>/dev/null && for e in subagent-artifacts [0-9]*_*-*-*-*-*; do [ -d "$e" ] && rm -rf -- "./$e"; done; true`, {allowFail: true});
-  pod(`cd /home/node/.pi/agent/sessions && rmdir -- ./--home-node-pi-cwd-${MARK}-- 2>/dev/null; true`, {allowFail: true});
+  await step('remove pi-subagents leftovers', () => exec(`if [ -d ${SESSION_DIR} ]; then cd ${SESSION_DIR} && for e in subagent-artifacts [0-9]*_*-*-*-*-*; do [ -d "$e" ] && rm -rf -- "./$e"; done; fi; true`));
+  await step('remove the session folder', () => exec(`if [ -d ${SESSION_DIR} ]; then cd ${SESSIONS} && rmdir -- ./--home-node-pi-cwd-${MARK}--; fi`));
   // The cwd: only the marker files this run wrote itself, then the directory.
-  pod(`case ${CWD} in /home/node/pi-cwd/pw-*) rm -f -- ${CWD}/${MARK}-scout.txt ${CWD}/big1.txt ${CWD}/big2.txt ${CWD}/big3.txt; rmdir -- ${CWD};; esac 2>/dev/null; true`, {allowFail: true});
-  const left2 = pod(`ls -d ${CWD} /home/node/.pi/agent/sessions/--home-node-pi-cwd-${MARK}-- 2>/dev/null || true`, {allowFail: true});
-  if (left2) problems.push(`still present: ${left2.replace(/\n/g, ' ')} (${pod(`ls -A ${CWD} ${SESSION_DIR} 2>&1 | head -10`, {allowFail: true}).replace(/\n/g, ' ')})`);
+  await step('remove the working directory', () => exec(`case ${CWD} in /home/node/pi-cwd/pw-*) if [ -d ${CWD} ]; then rm -f -- ${CWD}/${MARK}-scout.txt ${CWD}/big1.txt ${CWD}/big2.txt ${CWD}/big3.txt; rmdir -- ${CWD}; fi;; esac`));
+  for (const path of [CWD, SESSION_DIR]) {
+    const present = await step(`verify ${path} is gone`, () => exists(exec, path));
+    if (present) problems.push(`still present: ${path}`);
+  }
+  if (problems.length) {
+    problems.push(`CLEANUP NOT VERIFIED for run ${RUN}. By hand: delete the run's sessions in the pi-web UI, then in the pi-web pod remove ${SESSION_DIR} (rmdir -- ./--home-node-pi-cwd-${MARK}-- inside ${SESSIONS}) and ${CWD}. Or re-run with PI_WEB_RUN_ID=${RUN}.`);
+  }
   return problems;
 }

@@ -2,6 +2,7 @@
   "name": "pi-web-live-ui",
   "private": true,
   "type": "module",
-  "scripts": { "test": "playwright test" },
+  "scripts": { "test": "playwright test",
+    "check": "node check-guards.mjs" },
   "devDependencies": { "@playwright/test": "1.66.0" }
 }
