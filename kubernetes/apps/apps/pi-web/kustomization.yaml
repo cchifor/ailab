@@ -17,4 +17,7 @@ configMapGenerator:
     files:
       - seed/models.router.json
       - seed/settings.defaults.json
+      - seed/subagent.config.json # pi-subagents' restrictions, managed per key (ADR 0047)
       - seed/seed-config.mjs
+      - seed/extensions/router-claude-messages.js # mounted read-only at /etc/pi-web/extensions (ADR 0047)
+      - seed/bin/pi # the `pi` wrapper, mounted 0555 at /etc/pi-web/bin, first on PATH

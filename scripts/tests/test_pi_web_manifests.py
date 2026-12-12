@@ -110,6 +110,33 @@ class Workload(unittest.TestCase):
         self.assertEqual(mounts["/run/secrets/pi-web"]["name"], "router-key")
         self.assertIs(mounts["/run/secrets/pi-web"]["readOnly"], True)
 
+    def test_extension_and_wrapper_projected_read_only(self):
+        # The extension and the `pi` wrapper come from the seed ConfigMap, read-only, at fixed paths: the agent
+        # cannot edit them, and settings.json names the extension by that path (ADR 0047).
+        mounts = {m["mountPath"]: m for m in self.main["volumeMounts"]}
+        vols = {v["name"]: v for v in self.pod["volumes"]}
+        ext = mounts["/etc/pi-web/extensions"]
+        binm = mounts["/etc/pi-web/bin"]
+        self.assertTrue(ext["readOnly"])
+        self.assertTrue(binm["readOnly"])
+        e = vols[ext["name"]]["configMap"]
+        b = vols[binm["name"]]["configMap"]
+        self.assertEqual(e["name"], "pi-web-seed")
+        self.assertEqual(b["name"], "pi-web-seed")
+        self.assertEqual(e["items"], [{"key": "router-claude-messages.js", "path": "router-claude-messages.js"}])
+        self.assertEqual(e["defaultMode"], 0o444)
+        self.assertEqual(b["items"], [{"key": "pi", "path": "pi", "mode": 0o555}])
+        wrapper = (APP / "seed" / "bin" / "pi").read_text(encoding="utf-8")
+        self.assertTrue(wrapper.startswith("#!/bin/sh\n"))
+        self.assertIn('exec node /app/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js "$@"', wrapper)
+
+    def test_path_starts_with_wrapper_dir_and_keeps_node(self):
+        env = {e["name"]: e.get("value") for e in self.main["env"]}
+        parts = env["PATH"].split(":")
+        self.assertEqual(parts[0], "/etc/pi-web/bin")
+        # the image's own PATH after it: node is /usr/local/bin/node
+        self.assertEqual(parts[1:], ["/usr/local/sbin", "/usr/local/bin", "/usr/sbin", "/usr/bin", "/sbin", "/bin"])
+
     def test_service(self):
         svc = one("service.yaml", "Service")
         self.assertEqual(svc["metadata"]["name"], "pi-web")
@@ -268,7 +295,8 @@ class Listed(unittest.TestCase):
         self.assertEqual(k["namespace"], "pi-web")
         gen = {g["name"]: g for g in k["configMapGenerator"]}
         self.assertEqual(sorted(gen["pi-web-seed"]["files"]),
-                         ["seed/models.router.json", "seed/seed-config.mjs", "seed/settings.defaults.json"])
+                         ["seed/bin/pi", "seed/extensions/router-claude-messages.js", "seed/models.router.json",
+                          "seed/seed-config.mjs", "seed/settings.defaults.json", "seed/subagent.config.json"])
 
 
 if __name__ == "__main__":

@@ -72,33 +72,74 @@
     },
     "llm-router-claude": {
       "name": "LLM Router (Claude)",
-      "baseUrl": "https://router.chifor.me/v1",
-      "api": "openai-completions",
+      "baseUrl": "https://router.chifor.me",
+      "api": "anthropic-messages",
       "apiKey": "!cat '/run/secrets/pi-web/router-key'",
+      "authHeader": true,
+      "headers": {
+        "X-Router-Route": "pool-claude"
+      },
+      "compat": {
+        "supportsEagerToolInputStreaming": false,
+        "supportsLongCacheRetention": false,
+        "supportsCacheControlOnTools": false,
+        "supportsTemperature": false,
+        "supportsStrictTools": false,
+        "sendSessionAffinityHeaders": false,
+        "forceAdaptiveThinking": true
+      },
       "models": [
         {
           "id": "opus",
           "name": "Claude Opus",
+          "reasoning": true,
+          "input": [
+            "text"
+          ],
           "contextWindow": 200000,
-          "maxTokens": 64000
+          "maxTokens": 64000,
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": "low"
+          }
         },
         {
           "id": "sonnet",
           "name": "Claude Sonnet",
+          "reasoning": true,
+          "input": [
+            "text"
+          ],
           "contextWindow": 200000,
-          "maxTokens": 64000
+          "maxTokens": 64000,
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": "low"
+          }
         },
         {
           "id": "haiku",
           "name": "Claude Haiku",
+          "reasoning": false,
+          "input": [
+            "text"
+          ],
           "contextWindow": 200000,
           "maxTokens": 64000
         },
         {
           "id": "fable",
           "name": "Claude Fable",
+          "reasoning": true,
+          "input": [
+            "text"
+          ],
           "contextWindow": 200000,
-          "maxTokens": 64000
+          "maxTokens": 64000,
+          "thinkingLevelMap": {
+            "off": null,
+            "minimal": "low"
+          }
         }
       ]
     },

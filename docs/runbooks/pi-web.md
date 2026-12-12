@@ -35,11 +35,21 @@ Seeded at every pod start by the `seed-config` init container (`seed/seed-config
 | Provider | API | Models |
 |---|---|---|
 | `llm-router-local` (the default) | chat completions | `qwen3.8-27b` (cloud hosts; no answer at night, ADR 0044) |
-| `llm-router-claude` | chat completions | `opus`, `sonnet`, `haiku`, `fable` |
+| `llm-router-claude` | native Messages (`/v1/messages`), `X-Router-Route: pool-claude` (ADR 0047) | `opus`, `sonnet`, `haiku`, `fable` |
 | `llm-router-codex` | Responses, `X-Router-Route: pool-codex` | `gpt-6-astra`, `gpt-6-sol`, `gpt-6-luna`, `gpt-5.6-luna` |
 
 - The init container **replaces** these three providers and leaves every other provider in `models.json` alone. In
   `settings.json` it only fills in keys that are absent, so the owner's choices in the UI stick.
+- **`extensions` and `packages` are managed per entry** (ADR 0047). The seed records the entries it wrote in
+  `~/.pi/agent/pi-web-seed-state.json` and upgrades or removes only those when `settings.defaults.json` changes. An entry
+  the owner added or changed is kept, an owner entry for the same package wins over the default, and a managed entry
+  the owner deleted is not re-added. The same holds per agent for `subagents.agentOverrides` and per key for
+  `extensions/subagent/config.json`.
+  - Deleting or emptying `settings.json` or `config.json` brings the defaults back. A missing or empty file is never
+    read as the owner removing entries.
+  - If the state file is damaged, the pod stops in Init and says so: fix it, or delete it. After a deletion, entries
+    equal to a current default count as the seed's again. An entry that differs, such as an older package version,
+    stays the owner's: upgrade or remove it by hand.
 - A provider added by hand under one of these three ids is overwritten at the next start. Use another id.
 - **Adding a router model:** add it to `seed/models.router.json`, extend `scripts/tests/test_pi_web_seed.py`, open a
   PR. The pod picks it up when it rolls (the ConfigMap name changes, so the merge rolls it).
@@ -47,6 +57,37 @@ Seeded at every pod start by the `seed-config` init container (`seed/seed-config
   by name from its pay-per-use OpenAI API account, which refused Pi's requests (Responses: `prompt_cache_key` and
   `include` unsupported; chat completions: an upstream 400 the router does not show). Re-test with
   `pi -p --model llm-router-codex/<id>` in the pod after a router change before seeding them.
+
+### Claude over native Messages
+
+Claude requests go to the router's `POST /v1/messages` on route `pool-claude`, which serves them through the unmodified
+Claude Code on a subscription seat (ADR 0047). Signed thinking is replayed between turns and the history is cached:
+expect about 2 uncached input tokens per turn.
+
+- **The extension** `/etc/pi-web/extensions/router-claude-messages.js` (from `seed/extensions/`, read-only) registers
+  the stream of `llm-router-claude`, so it shapes every request of that provider: turns, compaction summaries and
+  subagent children alike (Pi's request hooks miss the last two).
+  - It removes what a seat refuses: the `anthropic-beta` header, cache hints on system blocks and tools, a top-level
+    `thinking`, and `metadata`.
+  - It keeps the message-level cache hints and signed thinking.
+  - It sends the request's own session id as `thread-id` (a subagent child has its own), when the id is one the
+    router accepts.
+  - The seed lists it in `settings.json` `extensions`. If the owner removes it there, Claude requests fail.
+- **Placement:** pool-claude has `placement: conversation`. One Pi session stays on one seat, keeping its cache, and
+  moves only when that seat is busy. Check or change it with
+  `python scripts/llm-router/claude-native-config.py placement|unplace` (a dry run unless `--execute`).
+- **Effort** is Pi's thinking level, sent as `output_config.effort` (`minimal` goes as `low`). haiku has none: the
+  router refuses an effort for it.
+- **"Model backend unavailable"** on a Claude model is the router refusing the request after its stream started. Find
+  the reason in the router journal for the pi-web key (`key_3dfcf9522542`): `UNSUPPORTED_SEAT_REQUEST` names what was
+  refused, and `UNSUPPORTED_MESSAGES_REQUEST` (a 400) is a field the router's Messages schema does not accept. Typical
+  causes:
+  - the extension is missing from `settings.json` `extensions`, or failed to load (the pod log says so at session
+    start);
+  - a Pi upgrade added a new request field. Extend the extension test-first
+    (`scripts/tests/test_pi_web_extension.py`).
+- **Request size:** the router takes at most 2 MiB per Messages request. A very long session can pass that; compact it
+  (`/compact`) or start a new session.
 
 ### Adding a Claude subscription
 
@@ -60,6 +101,28 @@ seed PR as above.
 Models panel → the provider → sign in. The browser opens the provider's page; after approving, copy the **final URL**
 (or the code it shows) and paste it back into pi-web. The callback cannot reach the pod directly, so the paste is the
 normal path. Credentials land in `~/.pi/agent/auth.json` (mode 600) on the PVC and survive restarts and upgrades.
+
+### Pi packages
+
+Seeded as managed `packages` entries (ADR 0047), installed by Pi at start into `~/.pi/agent/npm` (a failed install is
+a warning; Pi retries on the next start):
+
+| Package | Adds |
+|---|---|
+| `pi-subagents@0.90.0` | the `subagent` tool: single, parallel and chained children, background runs, workflows |
+| `@narumitw/pi-plan-mode@0.66.0` | `/plan`: read-only planning, then "Implement here" or "Start fresh and implement" |
+| `@juicesharp/rpiv-todo@2.16.0` | the `todo` tool: a task list the agent keeps across a session |
+
+- **Restrictions** (`settings.json` `subagents.agentOverrides`, `~/.pi/agent/extensions/subagent/config.json`): the
+  agents that run other CLIs (`claude-code*`, `codex-exec*`, `cursor-agent*`) and `researcher`/`evidence-auditor` are
+  disabled; remote machines and session sharing are off; `globalConcurrencyLimit` 4 per run,
+  `maxActiveAsyncRunsPerSession` 2. `subagent({action:"list"})` shows delegate, oracle, reviewer, scout and worker.
+- **Ownership:** the seed changes only entries it wrote. Removing a package in the plugins panel, or an override or
+  config key by hand, sticks; an owner's own value for an agent or key wins over the seed's.
+- **Children on Claude** run through the same extension stream, each its own router conversation. A wide fan-out on
+  Claude models queues at the router once 8 requests run (pool-claude's limit).
+- **Updating a pin:** a PR changing `seed/settings.defaults.json`, after reading the package's diff (install
+  scripts, network calls, child processes); then re-run the checks under Verification.
 
 ## The router key
 
@@ -143,7 +206,10 @@ The stuck pod retries on its own back-off. The restart above starts it at once.
 ## Upgrades
 
 Renovate opens a PR for a new `ghcr.io/agegr/pi-web` tag. Read the upstream release notes, especially for a Pi
-(`@earendil-works/pi-coding-agent`) version change. Both containers must carry the same image (the tests check this).
+(`@earendil-works/pi-coding-agent`) version change. A Pi change can add request fields or change how Pi composes
+providers (`registerProvider`, `onPayload`). The extension depends on both, so run a Claude prompt AND a `/compact` on
+a Claude model after the upgrade, plus one subagent child on a Claude model: the router journal must show the child
+under its own conversation key. Both containers must carry the same image (the tests check this).
 After the merge the pod rolls (`Recreate`, a few seconds down). Then run the verification below, plus one prompt per
 provider (`pi -p` in the pod, below).
 
@@ -169,11 +235,27 @@ $K get pods                                            # pi-web-* 1/1 Running
 $K logs deploy/pi-web -c seed-config                   # "providers ... merged ...", no error
 $K logs deploy/pi-web -c pi-web | grep -i "could not rotate"   # nothing: the preview-mode secrets were replaced
 $K exec deploy/pi-web -- sh -c 'ls -l ~/.pi/agent'     # models.json, settings.json: -rw-------
-# One prompt per provider, from inside the pod (the same Pi as the UI):
-for m in llm-router-local/qwen3.8-27b llm-router-claude/sonnet llm-router-codex/gpt-6-astra; do
-  $K exec deploy/pi-web -- sh -c "cd /tmp && node /app/node_modules/@earendil-works/pi-coding-agent/dist/bundle/cli.js -p --no-session --model $m 'Reply with exactly: ok'"
+$K exec deploy/pi-web -- sh -c 'cat ~/.pi/agent/pi-web-seed-state.json'   # lists the managed entries, no "pending"
+$K exec deploy/pi-web -- sh -c 'cat ~/.pi/agent/extensions/subagent/config.json'   # the restrictions
+$K exec deploy/pi-web -- sh -c 'cd /tmp && pi list'    # the three packages, installed
+# One prompt per provider, from inside the pod (the same Pi as the UI; `pi` is the wrapper on PATH):
+for m in llm-router-local/qwen3.8-27b llm-router-claude/sonnet llm-router-claude/haiku llm-router-codex/gpt-6-astra; do
+  $K exec deploy/pi-web -- sh -c "cd /tmp && pi -p --no-session --model $m 'Reply with exactly: ok'"
 done
 ```
+
+**Claude path:** the router journal shows these prompts on route `pool-claude`, status `complete`, with a conversation
+key. **Owner checks in the browser** after a Claude change:
+- a multi-step Claude task with tool calls, which should finish without "Model backend unavailable";
+- `/compact` in that session, which should succeed;
+- the session reopened after a pod restart, which should continue.
+
+**Rollback of the Claude path** (ADR 0047), in this order:
+1. A PR removing the extension (and any packages) from `settings.defaults.json`. The seed removes only its own entries.
+2. A PR reverting `llm-router-claude` to chat completions.
+3. If wanted, `claude-native-config.py unplace --execute`.
+
+Pi tolerates a leftover `extensions` path to a missing file.
 
 **Egress** (from the pod, `node -e` with a 5 s timeout per URL):
 - `https://platform.claude.com`, `https://api.anthropic.com`, `https://console.anthropic.com`, `https://claude.ai`: time out.
