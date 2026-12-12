@@ -55,9 +55,18 @@ re-sent uncached each turn.
    - Writes are crash-safe: the state carries `pending` between the settings write and its own.
 6. **Pinned Pi packages (decision 2a).** `npm:pi-subagents@0.90.0` (subagents and workflows),
    `npm:@narumitw/pi-plan-mode@0.66.0` and `npm:@juicesharp/rpiv-todo@2.16.0`, seeded as managed `packages` entries.
-   Their restrictions are seeded before the first package run (W4 of the plan; its own PR).
-   - The external-runner agents are disabled: Claude Code, Codex and Cursor CLIs, which would bypass the router.
-   - Remote machines and session sharing are disabled.
+   Their restrictions are written by the same init-container run, before pi-web starts any package:
+   - The external-runner agents are disabled (`settings.json` `subagents.agentOverrides`): the Claude Code, Codex and
+     Cursor CLIs would bypass the router. `researcher` and `evidence-auditor` are disabled too: they need
+     `pi-web-access`, which is not installed.
+   - Remote machines and session sharing are disabled (`extensions/subagent/config.json` `disabledFeatures`).
+   - Both are managed per agent and per key like the lists: an owner's entry wins, and what the owner deleted stays
+     deleted.
+   - Concurrency: `globalConcurrencyLimit: 4` bounds one run or workflow; the pod-wide bound is
+     `maxActiveAsyncRunsPerSession: 2` × open sessions. pool-claude runs 8 requests at once and queues the rest.
+   - Subagent children use the same `llm-router-claude` stream as their parent: the extension registers the
+     provider's stream, which is process-wide, so in-process children are shaped too and each sends its own session
+     id as `thread-id` (checked live: a parent and three children, each its own conversation on one seat).
    - Concurrency is bounded.
 
 ## Approaches considered

@@ -22,6 +22,8 @@ ROOT = Path(__file__).resolve().parents[2]
 SEED_DIR = ROOT / "kubernetes" / "apps" / "apps" / "pi-web" / "seed"
 SCRIPT = SEED_DIR / "seed-config.mjs"
 SEED_HARNESS = Path(__file__).resolve().parent / "pi_web_seed_harness.mjs"
+EXTERNAL_AGENTS = ["claude-code", "claude-code-writer", "codex-exec", "codex-exec-writer", "cursor-agent",
+                   "cursor-agent-writer", "researcher", "evidence-auditor"]
 MANAGED = {"llm-router-codex", "llm-router-claude", "llm-router-local"}
 KEY_CMD = "!cat '/run/secrets/pi-web/router-key'"
 NODE = shutil.which("node")
@@ -384,8 +386,10 @@ class SeedLists(unittest.TestCase):
         self.agent.mkdir(parents=True, exist_ok=True)
         (self.agent / "models.json").write_text(json.dumps(p["models"]), encoding="utf-8")
         self.state(p["pendingState"])
-        if boundary == "settings":
+        if boundary in ("settings", "config"):
             self.settings(p["settings"])
+        if boundary == "config" and p["subagentConfig"] is not None:
+            self.config(p["subagentConfig"])
 
     def test_double_crash_during_rollback_keeps_ownership(self):
         # Install crashes after settings; the rollback (defaults drop the extension) crashes after its pending write.
@@ -459,6 +463,102 @@ class SeedLists(unittest.TestCase):
         self.assertIn("pi-web-seed-state.json", r.stderr)
 
 
+class SeedSubagents(SeedLists):
+    """pi-subagents' restrictions (ruling R19): settings.json `subagents.agentOverrides` is merged per agent and
+    extensions/subagent/config.json per top-level key, with the same ownership rules as the lists: the seed changes
+    only what it wrote, an owner's entry for the same agent or key wins, and what the owner deleted stays deleted."""
+
+    CONFIG = {"disabledFeatures": ["external-machines", "session-sharing"], "globalConcurrencyLimit": 4,
+              "maxActiveAsyncRunsPerSession": 2}
+
+    def config(self, value=None):
+        path = self.agent / "extensions" / "subagent" / "config.json"
+        if value is None:
+            return json.loads(path.read_text(encoding="utf-8"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(value), encoding="utf-8")
+
+    def seed_config(self, value):
+        (self.seed / "subagent.config.json").write_text(json.dumps(value), encoding="utf-8")
+
+    def overrides(self, value):
+        d = json.loads((self.seed / "settings.defaults.json").read_text(encoding="utf-8"))
+        d["subagents"] = {"agentOverrides": value}
+        (self.seed / "settings.defaults.json").write_text(json.dumps(d), encoding="utf-8")
+
+    def test_subagent_config_seeded_and_managed(self):
+        self.seed_config(self.CONFIG)
+        self.boot()
+        self.assertEqual(self.config(), self.CONFIG)
+        mode = stat.S_IMODE((self.agent / "extensions" / "subagent" / "config.json").stat().st_mode)
+        self.assertEqual(mode, 0o600)
+        c = self.config()
+        c["globalConcurrencyLimit"] = 8                 # the owner's own value
+        del c["disabledFeatures"]                       # the owner removes a managed key
+        c["ownerKey"] = True
+        self.config(c)
+        self.seed_config({**self.CONFIG, "globalConcurrencyLimit": 3, "maxActiveAsyncRunsPerSession": 1})
+        self.boot()
+        self.assertEqual(self.config(), {"globalConcurrencyLimit": 8, "maxActiveAsyncRunsPerSession": 1, "ownerKey": True})
+        self.seed_config({"disabledFeatures": ["external-machines"], "globalConcurrencyLimit": 3})
+        self.boot()                                     # a key the defaults drop goes, an owner removal stays
+        self.assertEqual(self.config(), {"globalConcurrencyLimit": 8, "ownerKey": True})
+
+    def test_no_config_file_without_defaults(self):
+        (self.seed / "subagent.config.json").unlink()
+        self.boot()
+        self.assertFalse((self.agent / "extensions").exists())
+
+    def test_agent_overrides_merged_per_agent(self):
+        self.overrides({"claude-code": {"disabled": True}, "researcher": {"disabled": True}})
+        self.settings({"subagents": {"disableBuiltins": False,
+                                     "agentOverrides": {"claude-code": {"disabled": False}, "scout": {"model": "x"}}}})
+        self.boot()
+        self.assertEqual(self.settings()["subagents"], {"disableBuiltins": False, "agentOverrides": {
+            "claude-code": {"disabled": False}, "scout": {"model": "x"}, "researcher": {"disabled": True}}})
+        self.overrides({"claude-code": {"disabled": True}, "cursor-agent": {"disabled": True}})
+        self.boot()                                     # researcher was the seed's: it goes; the owner's stay
+        self.assertEqual(self.settings()["subagents"]["agentOverrides"], {
+            "claude-code": {"disabled": False}, "scout": {"model": "x"}, "cursor-agent": {"disabled": True}})
+
+    def test_owner_deleted_override_stays_deleted(self):
+        self.overrides({"researcher": {"disabled": True}, "cursor-agent": {"disabled": True}})
+        self.boot()
+        s = self.settings()
+        del s["subagents"]["agentOverrides"]["researcher"]
+        self.settings(s)
+        self.boot()
+        self.assertEqual(self.settings()["subagents"]["agentOverrides"], {"cursor-agent": {"disabled": True}})
+
+    def test_malformed_subagent_settings_stop_pod(self):
+        self.boot()
+        before = (self.agent / "settings.json").read_bytes()
+        for bad in ({"subagents": []}, {"subagents": {"agentOverrides": "x"}}):
+            with self.subTest(bad=bad):
+                self.settings(bad)
+                bad_bytes = (self.agent / "settings.json").read_bytes()
+                r = self.boot(ok=False)
+                self.assertEqual(r.returncode, 1)
+                self.assertIn("settings.json", r.stderr)
+                self.assertEqual((self.agent / "settings.json").read_bytes(), bad_bytes)
+        self.settings(json.loads(before))
+        self.config(["not", "an", "object"])
+        r = self.boot(ok=False)
+        self.assertEqual(r.returncode, 1)
+        self.assertIn("config.json", r.stderr)
+
+    def test_crash_points_converge_for_config(self):
+        for boundary in ("pending", "settings", "config"):
+            with self.subTest(boundary=boundary):
+                self.tearDown(); self.setUp()
+                self.seed_config(self.CONFIG)
+                self.boot()
+                self.seed_config({"globalConcurrencyLimit": 2})
+                self.crash_after(boundary)
+                self.boot()
+                self.assertEqual(self.config(), {"globalConcurrencyLimit": 2})
+
+
 class SeedContract(unittest.TestCase):
     """The seed data itself: every provider goes to the router with the mounted key, and none of
     them is Anthropic's built-in provider (Claude only through llm-router, ADR 0046)."""
@@ -505,6 +605,24 @@ class SeedContract(unittest.TestCase):
     def test_defaults_list_extension_path(self):
         d = json.loads((SEED_DIR / "settings.defaults.json").read_text(encoding="utf-8"))
         self.assertEqual(d["extensions"], ["/etc/pi-web/extensions/router-claude-messages.js"])
+
+    def test_defaults_pin_packages_exactly(self):
+        # Exact versions: Pi does not re-check an exact pin, so an upgrade is a reviewed change to this file (ADR 0047).
+        d = json.loads((SEED_DIR / "settings.defaults.json").read_text(encoding="utf-8"))
+        self.assertEqual(d["packages"], ["npm:pi-subagents@0.90.0", "npm:@narumitw/pi-plan-mode@0.66.0",
+                                         "npm:@juicesharp/rpiv-todo@2.16.0"])
+        for source in d["packages"]:
+            self.assertRegex(source, r"^npm:(@[a-z0-9-]+/)?[a-z0-9.-]+@\d+\.\d+\.\d+$")
+
+    def test_external_runner_agents_disabled(self):
+        # pi-subagents' agents that run other CLIs (they would bypass llm-router) and the two that need pi-web-access.
+        d = json.loads((SEED_DIR / "settings.defaults.json").read_text(encoding="utf-8"))
+        self.assertEqual(d["subagents"], {"agentOverrides": {name: {"disabled": True} for name in EXTERNAL_AGENTS}})
+
+    def test_subagent_config_restrictions(self):
+        c = json.loads((SEED_DIR / "subagent.config.json").read_text(encoding="utf-8"))
+        self.assertEqual(c, {"disabledFeatures": ["external-machines", "session-sharing"],
+                             "globalConcurrencyLimit": 4, "maxActiveAsyncRunsPerSession": 2})
 
     def test_codex_is_the_subscription_pool(self):
         # Measured 2026-12-11 with the pi-web key through Pi 1.9: route pool-codex (the Codex subscriptions) serves

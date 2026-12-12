@@ -1,0 +1,5 @@
+{
+  "disabledFeatures": ["external-machines", "session-sharing"],
+  "globalConcurrencyLimit": 4,
+  "maxActiveAsyncRunsPerSession": 2
+}

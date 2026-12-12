@@ -59,12 +59,14 @@ Claude requests go to the router's `POST /v1/messages` on route `pool-claude`, w
 Claude Code on a subscription seat (ADR 0047). Signed thinking is replayed between turns and the history is cached:
 expect about 2 uncached input tokens per turn.
 
-- **The extension** `/etc/pi-web/extensions/router-claude-messages.js` (from `seed/extensions/`, read-only) shapes
-  every `llm-router-claude` request, turns and compaction summaries alike.
+- **The extension** `/etc/pi-web/extensions/router-claude-messages.js` (from `seed/extensions/`, read-only) registers
+  the stream of `llm-router-claude`, so it shapes every request of that provider: turns, compaction summaries and
+  subagent children alike (Pi's request hooks miss the last two).
   - It removes what a seat refuses: the `anthropic-beta` header, cache hints on system blocks and tools, a top-level
     `thinking`, and `metadata`.
   - It keeps the message-level cache hints and signed thinking.
-  - It sends the Pi session id as `thread-id`.
+  - It sends the request's own session id as `thread-id` (a subagent child has its own), when the id is one the
+    router accepts.
   - The seed lists it in `settings.json` `extensions`. If the owner removes it there, Claude requests fail.
 - **Placement:** pool-claude has `placement: conversation`. One Pi session stays on one seat, keeping its cache, and
   moves only when that seat is busy. Check or change it with
@@ -94,6 +96,28 @@ seed PR as above.
 Models panel → the provider → sign in. The browser opens the provider's page; after approving, copy the **final URL**
 (or the code it shows) and paste it back into pi-web. The callback cannot reach the pod directly, so the paste is the
 normal path. Credentials land in `~/.pi/agent/auth.json` (mode 600) on the PVC and survive restarts and upgrades.
+
+### Pi packages
+
+Seeded as managed `packages` entries (ADR 0047), installed by Pi at start into `~/.pi/agent/npm` (a failed install is
+a warning; Pi retries on the next start):
+
+| Package | Adds |
+|---|---|
+| `pi-subagents@0.90.0` | the `subagent` tool: single, parallel and chained children, background runs, workflows |
+| `@narumitw/pi-plan-mode@0.66.0` | `/plan`: read-only planning, then "Implement here" or "Start fresh and implement" |
+| `@juicesharp/rpiv-todo@2.16.0` | the `todo` tool: a task list the agent keeps across a session |
+
+- **Restrictions** (`settings.json` `subagents.agentOverrides`, `~/.pi/agent/extensions/subagent/config.json`): the
+  agents that run other CLIs (`claude-code*`, `codex-exec*`, `cursor-agent*`) and `researcher`/`evidence-auditor` are
+  disabled; remote machines and session sharing are off; `globalConcurrencyLimit` 4 per run,
+  `maxActiveAsyncRunsPerSession` 2. `subagent({action:"list"})` shows delegate, oracle, reviewer, scout and worker.
+- **Ownership:** the seed changes only entries it wrote. Removing a package in the plugins panel, or an override or
+  config key by hand, sticks; an owner's own value for an agent or key wins over the seed's.
+- **Children on Claude** run through the same extension stream, each its own router conversation. A wide fan-out on
+  Claude models queues at the router once 8 requests run (pool-claude's limit).
+- **Updating a pin:** a PR changing `seed/settings.defaults.json`, after reading the package's diff (install
+  scripts, network calls, child processes); then re-run the checks under Verification.
 
 ## The router key
 
@@ -206,6 +230,8 @@ $K logs deploy/pi-web -c seed-config                   # "providers ... merged .
 $K logs deploy/pi-web -c pi-web | grep -i "could not rotate"   # nothing: the preview-mode secrets were replaced
 $K exec deploy/pi-web -- sh -c 'ls -l ~/.pi/agent'     # models.json, settings.json: -rw-------
 $K exec deploy/pi-web -- sh -c 'cat ~/.pi/agent/pi-web-seed-state.json'   # lists the managed entries, no "pending"
+$K exec deploy/pi-web -- sh -c 'cat ~/.pi/agent/extensions/subagent/config.json'   # the restrictions
+$K exec deploy/pi-web -- sh -c 'cd /tmp && pi list'    # the three packages, installed
 # One prompt per provider, from inside the pod (the same Pi as the UI; `pi` is the wrapper on PATH):
 for m in llm-router-local/qwen3.8-27b llm-router-claude/sonnet llm-router-claude/haiku llm-router-codex/gpt-6-astra; do
   $K exec deploy/pi-web -- sh -c "cd /tmp && pi -p --no-session --model $m 'Reply with exactly: ok'"

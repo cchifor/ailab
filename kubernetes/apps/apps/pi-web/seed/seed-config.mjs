@@ -16,8 +16,12 @@
 //                 (`npm:pi-subagents@0.90.0` -> pi-subagents) or, for other sources, by the whole source; an
 //                 owner entry for the same package wins over the default, and a managed entry the owner removed
 //                 stays removed (ADR 0047; plan 2026-12-12-claude-native-messages, rulings R7 and R18).
+//                 `subagents.agentOverrides` is managed the same way per agent, and only that key of `subagents`
+//                 is seeded (R19).
+//   extensions/subagent/config.json  pi-subagents' restrictions from <seedDir>/subagent.config.json, managed per
+//                 top-level key with the same rules (R19). No file is written when the seed has none.
 //                 Writes go models.json, the state with `pending` (the new managed lists), settings.json, the
-//                 final state: a boot that finds `pending` (a crash between them) treats both lists as managed
+//                 subagent config, the final state: a boot that finds `pending` (a crash between them) treats both lists as managed
 //                 and infers no owner removal, so it converges whichever of the writes happened. The `pending`
 //                 write keeps every entry already recorded, so a second crash loses no ownership either.
 //
@@ -37,10 +41,16 @@ import { fileURLToPath } from "node:url";
 
 const isObject = (v) => v !== null && typeof v === "object" && !Array.isArray(v);
 const LISTS = ["extensions", "packages"];
+// Objects managed per key, as lists of {key, value} entries in the state file.
+const OVERRIDES = "subagents.agentOverrides";
+const CONFIG = "subagent-config";
+const STATE_LISTS = [...LISTS, OVERRIDES, CONFIG];
+const CONFIG_FILE = join("extensions", "subagent", "config.json");
 const STATE = "pi-web-seed-state.json";
 
 // An entry's identity: a package by its npm name or its whole source, an extension by its path.
 function entryKey(list, entry) {
+  if (list === OVERRIDES || list === CONFIG) return isObject(entry) ? String(entry.key) : JSON.stringify(entry);
   const source = isObject(entry) ? entry.source : entry;
   if (typeof source !== "string") return JSON.stringify(entry);
   if (list === "packages" && source.startsWith("npm:")) {
@@ -51,6 +61,8 @@ function entryKey(list, entry) {
   return source;
 }
 const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
+const toEntries = (object) => Object.entries(object ?? {}).map(([key, value]) => ({ key, value }));
+const fromEntries = (entries) => Object.fromEntries(entries.map((e) => [e.key, e.value]));
 
 // One managed list. `current`: the owner's file; `defaults`: this seed's; `managed`: the entries the seed wrote
 // last time; `removed`: keys of managed entries the owner deleted. Returns the new list and state.
@@ -124,6 +136,7 @@ export function readSeedInputs(agentDir, seedDir) {
     models: join(agentDir, "models.json"),
     settings: join(agentDir, "settings.json"),
     state: join(agentDir, STATE),
+    subagentConfig: join(agentDir, CONFIG_FILE),
   };
   return {
     paths,
@@ -132,11 +145,15 @@ export function readSeedInputs(agentDir, seedDir) {
     models: readObject(paths.models, { optional: true }),
     settings: readObject(paths.settings, { optional: true }),
     state: readObject(paths.state, { optional: true }),
+    seedSubagentConfig: readObject(join(seedDir, "subagent.config.json"), { optional: true }),
+    subagentConfig: readObject(paths.subagentConfig, { optional: true }),
+    subagentConfigExists: existsSync(paths.subagentConfig),
   };
 }
 
 /** What the seed writes, in order: models, pendingState, settings, finalState. Pure; throws before any write. */
-export function seedPlan({ paths, seedModels, seedSettings, models, settings, state }) {
+export function seedPlan({ paths, seedModels, seedSettings, models, settings, state, seedSubagentConfig = {},
+  subagentConfig = {}, subagentConfigExists = false }) {
   models = structuredClone(models);
   settings = structuredClone(settings);
   if (models.providers !== undefined && !isObject(models.providers)) {
@@ -147,6 +164,12 @@ export function seedPlan({ paths, seedModels, seedSettings, models, settings, st
   }
   if (settings.compaction?.modelOverrides !== undefined && !isObject(settings.compaction.modelOverrides)) {
     throw new Error(`${paths.settings}: "compaction.modelOverrides" is not an object; nothing was written`);
+  }
+  if (settings.subagents !== undefined && !isObject(settings.subagents)) {
+    throw new Error(`${paths.settings}: "subagents" is not an object; nothing was written`);
+  }
+  if (settings.subagents?.agentOverrides !== undefined && !isObject(settings.subagents.agentOverrides)) {
+    throw new Error(`${paths.settings}: "subagents.agentOverrides" is not an object; nothing was written`);
   }
   for (const part of ["lists", "removed", "pending"]) {
     if (state[part] !== undefined && !isObject(state[part])) {
@@ -160,6 +183,8 @@ export function seedPlan({ paths, seedModels, seedSettings, models, settings, st
     if (seedSettings[key] !== undefined && !Array.isArray(seedSettings[key])) {
       throw new Error(`settings.defaults.json: "${key}" is not a list; nothing was written`);
     }
+  }
+  for (const key of STATE_LISTS) {
     const lists = [state.lists?.[key], state.removed?.[key], state.pending?.[key]];
     if (lists.some((l) => l !== undefined && !Array.isArray(l))) {
       throw new Error(`${paths.state}: "${key}" is not a list; fix or remove the file, nothing was written`);
@@ -174,33 +199,46 @@ export function seedPlan({ paths, seedModels, seedSettings, models, settings, st
 
   const nextState = { version: 1, lists: {}, removed: {} };
   const recorded = {};
-  for (const key of LISTS) {
+  const merge = (key, current, defaults) => {
     // Everything recorded as the seed's: after a crash, both the old lists and the pending ones.
     const managed = [];
     for (const m of [...(state.lists?.[key] ?? []), ...(state.pending?.[key] ?? [])]) {
       if (!managed.some((x) => same(x, m))) managed.push(m);
     }
     recorded[key] = managed;
-    const merged = mergeList(key, settings[key] ?? [], seedSettings[key] ?? [], managed,
-      state.removed?.[key] ?? [], recovering);
-    if (merged.list.length > 0 || settings[key] !== undefined) settings[key] = merged.list;
+    const merged = mergeList(key, current, defaults, managed, state.removed?.[key] ?? [], recovering);
     nextState.lists[key] = merged.managed;
     nextState.removed[key] = merged.removed;
+    return merged.list;
+  };
+  for (const key of LISTS) {
+    const list = merge(key, settings[key] ?? [], seedSettings[key] ?? []);
+    if (list.length > 0 || settings[key] !== undefined) settings[key] = list;
   }
+  const overrides = merge(OVERRIDES, toEntries(settings.subagents?.agentOverrides),
+    toEntries(seedSettings.subagents?.agentOverrides));
+  if (overrides.length > 0 || settings.subagents?.agentOverrides !== undefined) {
+    settings.subagents = { ...(settings.subagents ?? {}), agentOverrides: fromEntries(overrides) };
+  }
+  if (!isObject(subagentConfig)) {
+    throw new Error(`${paths.subagentConfig}: expected a JSON object; nothing was written`);
+  }
+  const config = merge(CONFIG, toEntries(subagentConfig), toEntries(seedSubagentConfig));
+  const nextConfig = config.length > 0 || subagentConfigExists ? fromEntries(config) : null;
 
   const PAIR = ["defaultProvider", "defaultModel"];
   for (const [key, value] of Object.entries(seedSettings)) {
-    if (key === "compaction" || PAIR.includes(key) || LISTS.includes(key)) continue;
+    if (key === "compaction" || key === "subagents" || PAIR.includes(key) || LISTS.includes(key)) continue;
     if (!(key in settings)) settings[key] = value;
   }
   if (PAIR.every((k) => !(k in settings))) {
     for (const k of PAIR) if (k in seedSettings) settings[k] = seedSettings[k];
   }
-  const overrides = seedSettings.compaction?.modelOverrides ?? {};
-  if (Object.keys(overrides).length > 0) {
+  const modelOverrides = seedSettings.compaction?.modelOverrides ?? {};
+  if (Object.keys(modelOverrides).length > 0) {
     settings.compaction ??= {};
     settings.compaction.modelOverrides ??= {};
-    for (const [model, override] of Object.entries(overrides)) {
+    for (const [model, override] of Object.entries(modelOverrides)) {
       if (!(model in settings.compaction.modelOverrides)) settings.compaction.modelOverrides[model] = override;
     }
   }
@@ -208,7 +246,7 @@ export function seedPlan({ paths, seedModels, seedSettings, models, settings, st
   // The pending state keeps every entry recorded so far as the seed's, so a crash during this boot (even one
   // that is itself a recovery) still recognizes them.
   const pendingState = { version: 1, lists: recorded, removed: nextState.removed, pending: nextState.lists };
-  return { models, settings, pendingState, finalState: nextState };
+  return { models, settings, subagentConfig: nextConfig, pendingState, finalState: nextState };
 }
 
 function main(agentDir, seedDir) {
@@ -218,6 +256,10 @@ function main(agentDir, seedDir) {
   writeAtomic(inputs.paths.models, plan.models);
   writeAtomic(inputs.paths.state, plan.pendingState);
   writeAtomic(inputs.paths.settings, plan.settings);
+  if (plan.subagentConfig !== null) {
+    mkdirSync(join(agentDir, "extensions", "subagent"), { recursive: true });
+    writeAtomic(inputs.paths.subagentConfig, plan.subagentConfig);
+  }
   writeAtomic(inputs.paths.state, plan.finalState);
   console.log(`seed-config: providers ${Object.keys(inputs.seedModels.providers).join(", ")} merged into ` +
     `${inputs.paths.models}; settings defaults applied where absent`);

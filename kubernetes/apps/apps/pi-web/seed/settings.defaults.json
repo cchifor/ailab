@@ -11,5 +11,38 @@
   },
   "extensions": [
     "/etc/pi-web/extensions/router-claude-messages.js"
-  ]
+  ],
+  "packages": [
+    "npm:pi-subagents@0.90.0",
+    "npm:@narumitw/pi-plan-mode@0.66.0",
+    "npm:@juicesharp/rpiv-todo@2.16.0"
+  ],
+  "subagents": {
+    "agentOverrides": {
+      "claude-code": {
+        "disabled": true
+      },
+      "claude-code-writer": {
+        "disabled": true
+      },
+      "codex-exec": {
+        "disabled": true
+      },
+      "codex-exec-writer": {
+        "disabled": true
+      },
+      "cursor-agent": {
+        "disabled": true
+      },
+      "cursor-agent-writer": {
+        "disabled": true
+      },
+      "researcher": {
+        "disabled": true
+      },
+      "evidence-auditor": {
+        "disabled": true
+      }
+    }
+  }
 }
