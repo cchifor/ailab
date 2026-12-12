@@ -90,6 +90,9 @@ spec:
             # The image cannot update itself; upgrades are Renovate PRs to the pin above.
             - { name: PI_WEB_SKIP_VERSION_CHECK, value: "1" }
             - { name: NEXT_TELEMETRY_DISABLED, value: "1" }
+            # The image's PATH with the `pi` wrapper first: the image ships Pi only as a module, and the agent and
+            # Pi packages (subagents) start `pi` (ADR 0047).
+            - { name: PATH, value: "/etc/pi-web/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin" }
           volumeMounts:
             - { name: home, mountPath: /home/node }
             # The llm-router key, read by Pi per request through models.json's `!cat` apiKey command. A file,
@@ -98,6 +101,10 @@ spec:
             - { name: router-key, mountPath: /run/secrets/pi-web, readOnly: true }
             - { name: tmp, mountPath: /tmp }
             - { name: next, mountPath: /app/.next } # filled by next-dir
+            # Read-only, from the seed ConfigMap (ADR 0047): the Pi extension that shapes Claude requests for the
+            # router's Messages seats (settings.json `extensions` names this path), and the `pi` wrapper.
+            - { name: pi-extensions, mountPath: /etc/pi-web/extensions, readOnly: true }
+            - { name: pi-bin, mountPath: /etc/pi-web/bin, readOnly: true }
           securityContext:
             runAsNonRoot: true
             allowPrivilegeEscalation: false
@@ -127,6 +134,17 @@ spec:
           configMap: { name: pi-web-seed }
         - name: router-key
           secret: { secretName: pi-web-router-key, defaultMode: 0440 }
+        - name: pi-extensions
+          configMap:
+            name: pi-web-seed
+            defaultMode: 0444
+            items:
+              - { key: router-claude-messages.js, path: router-claude-messages.js }
+        - name: pi-bin
+          configMap:
+            name: pi-web-seed
+            items:
+              - { key: pi, path: pi, mode: 0555 }
         - name: tmp
           emptyDir: { sizeLimit: 2Gi }
         - name: next

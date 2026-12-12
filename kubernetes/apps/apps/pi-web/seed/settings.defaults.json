@@ -8,5 +8,8 @@
         "keepRecentTokens": 20000
       }
     }
-  }
+  },
+  "extensions": [
+    "/etc/pi-web/extensions/router-claude-messages.js"
+  ]
 }

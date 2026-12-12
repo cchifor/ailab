@@ -339,10 +339,40 @@ class SeedContract(unittest.TestCase):
         self.assertNotIn("anthropic", self.p)
         for name, prov in self.p.items():
             self.assertEqual(prov["apiKey"], KEY_CMD, name)
-            self.assertEqual(prov["baseUrl"], "https://router.chifor.me/v1", name)
+        # The Anthropic SDK appends /v1/messages itself: the Claude provider names the router's origin.
+        self.assertEqual(self.p["llm-router-codex"]["baseUrl"], "https://router.chifor.me/v1")
+        self.assertEqual(self.p["llm-router-local"]["baseUrl"], "https://router.chifor.me/v1")
+        self.assertEqual(self.p["llm-router-claude"]["baseUrl"], "https://router.chifor.me")
         self.assertEqual(self.p["llm-router-codex"]["api"], "openai-responses")
-        self.assertEqual(self.p["llm-router-claude"]["api"], "openai-completions")
+        self.assertEqual(self.p["llm-router-claude"]["api"], "anthropic-messages")
         self.assertEqual(self.p["llm-router-local"]["api"], "openai-completions")
+
+    def test_claude_provider_is_native_messages(self):
+        # Claude through llm-router's native Messages endpoint on pool-claude (conversation placement), shaped
+        # by the mounted extension (ADR 0047). Claude Code seats take text only, no temperature, no tool or
+        # system cache hints and no client betas; effort travels as output_config.effort, which Pi sends only
+        # with forceAdaptiveThinking. The router has no effort levels for haiku.
+        c = self.p["llm-router-claude"]
+        self.assertEqual(c["headers"], {"X-Router-Route": "pool-claude"})
+        self.assertTrue(c["authHeader"])
+        self.assertEqual(c["compat"], {
+            "supportsEagerToolInputStreaming": False, "supportsLongCacheRetention": False,
+            "supportsCacheControlOnTools": False, "supportsTemperature": False, "supportsStrictTools": False,
+            "sendSessionAffinityHeaders": False, "forceAdaptiveThinking": True})
+        models = {m["id"]: m for m in c["models"]}
+        self.assertEqual(set(models), {"opus", "sonnet", "haiku", "fable"})
+        for mid, m in models.items():
+            self.assertEqual(m["input"], ["text"], mid)
+            if mid == "haiku":
+                self.assertFalse(m["reasoning"])
+                self.assertNotIn("thinkingLevelMap", m)
+            else:
+                self.assertTrue(m["reasoning"], mid)
+                self.assertEqual(m["thinkingLevelMap"], {"off": None, "minimal": "low"}, mid)
+
+    def test_defaults_list_extension_path(self):
+        d = json.loads((SEED_DIR / "settings.defaults.json").read_text(encoding="utf-8"))
+        self.assertEqual(d["extensions"], ["/etc/pi-web/extensions/router-claude-messages.js"])
 
     def test_codex_is_the_subscription_pool(self):
         # Measured 2026-12-11 with the pi-web key through Pi 1.9: route pool-codex (the Codex subscriptions) serves
