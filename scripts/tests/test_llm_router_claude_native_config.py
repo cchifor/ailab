@@ -47,6 +47,9 @@ class FakeRouter:
         self.sync = sync
         self.token_seen = []
         self.source = {k: "plugin" for k in values}
+        # The router returns schema-normalized values: a key's default when it is not stored (kernel/settings.ts).
+        self.defaults = {"provider-claude": {"clientHints": "refuse"}}
+        self.missing_route = False
 
     def revision(self, pid):
         return f"{self.rev[pid]:064x}"
@@ -54,6 +57,8 @@ class FakeRouter:
     def routes(self):
         out = []
         for p in self.values.get("smart-pools", {}).get("pools", []):
+            if self.missing_route and p["name"] == "pool-claude":
+                continue
             if not self.sync:
                 p = {k: v for k, v in p.items() if k not in ("placement", "anthropicMessages")}
             r = {"alias": p["name"], "managedBy": "smart-pools"}
@@ -90,8 +95,10 @@ class FakeRouter:
                 pid = self.pid()
                 if pid not in fake.values:
                     return self.reply(404, {"error": {"code": "NOT_FOUND"}})
-                self.reply(200, {"id": pid, "revision": fake.revision(pid), "values": fake.values[pid],
-                                 "active": fake.values[pid], "source": fake.source[pid], "mode": "live"},
+                defaults = fake.defaults.get(pid, {})
+                values = {**defaults, **fake.values[pid]}
+                self.reply(200, {"id": pid, "revision": fake.revision(pid), "values": values, "defaults": defaults,
+                                 "active": values, "source": fake.source[pid], "mode": "live"},
                            fake.revision(pid))
 
             def do_PATCH(self):
@@ -213,6 +220,47 @@ class ClaudeNativeConfig(unittest.TestCase):
         self.assertNotEqual(code, 0)
         self.assertEqual(self.fake.patches, [])
         self.assertIn("409", out)
+
+    def test_unsynced_route_fails_even_when_settings_already_match(self):
+        # A first run saved the settings but the route never synced: a rerun must not report success.
+        self.fake.sync = False
+        self.run_script("placement", "--execute")
+        code, out = self.run_script("placement", "--execute")
+        self.assertNotEqual(code, 0)
+        self.assertIn("route", out.lower())
+
+    def test_missing_route_is_not_a_successful_reverse(self):
+        self.fake.missing_route = True
+        code, out = self.run_script("unplace", "--execute")
+        self.assertNotEqual(code, 0)
+        self.assertIn("pool-claude", out)
+
+    def test_client_hints_remove_verifies_against_default(self):
+        # The router shows clientHints "refuse" (its default) once the key is gone: removal is still verified, and
+        # a rerun is a no-op rather than another PATCH.
+        self.run_script("client-hints", "drop", "--execute")
+        code, out = self.run_script("client-hints", "remove", "--execute")
+        self.assertEqual(code, 0, out)
+        self.assertNotIn("clientHints", self.fake.values["provider-claude"])
+        n = len(self.fake.patches)
+        code, out = self.run_script("client-hints", "remove", "--execute")
+        self.assertEqual(code, 0, out)
+        self.assertEqual(len(self.fake.patches), n)
+
+    def test_refuse_is_stored_as_absence(self):
+        # refuse is the default: storing it as the key's absence keeps the stored settings loadable by an older router.
+        self.run_script("client-hints", "drop", "--execute")
+        code, _ = self.run_script("client-hints", "refuse", "--execute")
+        self.assertEqual(code, 0)
+        self.assertEqual(self.fake.values["provider-claude"], CLAUDE)
+
+    def test_defaults_shown_by_the_router_are_not_written_back(self):
+        # GET shows clientHints "refuse" without it being stored; an unrelated write must not persist it.
+        code, _ = self.run_script("client-hints", "drop", "--execute")
+        self.assertEqual(code, 0)
+        self.run_script("client-hints", "remove", "--execute")
+        sent = self.fake.patches[-1][1]["values"]
+        self.assertNotIn("clientHints", sent)
 
     def test_token_never_printed(self):
         _, out = self.run_script("client-hints", "drop", "--execute")
