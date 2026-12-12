@@ -96,6 +96,73 @@ W3 starts in parallel with W2. Its rollout comes last.
     system hints.
   - R5 is defense in depth for other clients.
 
+## Rulings from codex round 2 (verdict: proceed with changes; the review cap is reached, so these are final)
+
+Codex marked round-1 findings 1–4, 7, 8, 12, 14 and 17 resolved, and 5, 6, 9, 10, 11, 13, 15 and 16
+partially resolved. Each ruling below closes a partial or a new finding (numbers 18–27).
+
+- **R11. Discovery stays effective (finding 18).** `/v1/routes` reports `anthropicMessages: true` only when the
+  route is declared AND today's checks pass: ingress active, eligible targets, native support. The
+  declaration is a requirement and never replaces the check. T14 tests these cases: ingress disabled, a
+  transport change, and a pointer route. Cost if wrong: clients see a route as native while it would refuse.
+- **R12. Plugin settings live in `plugins.yml` (finding 19).** `source: plugin` settings are written to the
+  composition file, not SQLite. T18 stages the database, `plugins.yml` and the effective deployment overrides
+  together, without credentials. T19's script is the reproducible settings migration. Cost if wrong: staging
+  would run a different provider and pool setup than production.
+- **R13. Every forward operation has a reverse (finding 20).** T19 provides `unplace` (removes `placement`,
+  `timeoutMs` and `idleTimeoutMs` from pool-claude, which were absent before R6), `undeclare`, and
+  `client-hints remove` (deletes the key; an older router refuses it). Each runs as one If-Match PATCH, keeps
+  all other keys and waits for the pool sync. T18 rehearses the exact commands in the reverse order: remove
+  the keys, then revert the image. Cost if wrong: a rollback the old image cannot load.
+- **R14. The guard never blocks unrelated writes (finding 21).** The declaration validator rejects only a new
+  declaration, or a changed target list, whose providers cannot serve Messages. An unchanged declared route
+  whose provider is unavailable (disabled, not yet registered, in an outage) passes. This matches today's
+  Codex rule. Tests: startup order, provider disabled, an unrelated Codex edit, and recovery. Cost if wrong:
+  every configuration write is frozen while Claude is down.
+- **R15. Breakpoint overflow policy (findings 22 and 23).** The gate counts `cache_control` only at the
+  protocol locations of the request it actually sends: the CLI's system blocks, the client's tools, and
+  message and tool-result content blocks. It never counts tool input or signed content.
+  - **Overflow with removable hints:** trimming happens only when `clientHints: drop`; with `refuse`, the
+    request is refused as `UNSUPPORTED_SEAT_REQUEST` (cache breakpoints).
+  - **Overflow from non-removable hints alone:** refused.
+  - **Journal:** the gate reports trims through a typed callback (`onAdjust(marker)`) from the gate to the
+    adapter to the provider to the inference recorder, attached to the attempt. Disclosure for gate trims is
+    journal-only.
+  - **Retry:** the gate works on its own clone, so a retry to an API target gets the original request. T12
+    tests this.
+- **R16. Placement qualification (finding 9).** T6 also checks: two concurrent conversations, spill when a
+  seat is busy, and resume after a pod restart. T6's dependency is T19 (the R6 placement step); there is no
+  T21.
+- **R17. Compaction inside pi-web (finding 10).** T6 runs `/compact` and an automatic compaction through
+  pi-web's own process, then checks the router journal: both calls go to pool-claude, with no refusal and no
+  `thinking`. Summaries on another model or provider must not pick up the extension; the provider check in
+  the extension covers that, and T3 tests it.
+- **R18. Seed recovery and rollback (findings 11 and 24).**
+  - **Write order:** models.json, then the state file with `pending` (the new managed lists), then
+    settings.json, then the final state file.
+  - **Recovery:** a boot that finds `pending` treats the union of `lists` and `pending` as managed and infers
+    no owner removals on that boot.
+  - **Validation:** the state file is checked (version 1, lists are lists) before anything is written.
+  - **Rollback:** first deploy this seeder with the extension and packages removed from the defaults (it
+    cleans up its own entries), then revert. The old seeder never removes them, and a leftover extension path
+    would point at a mount that no longer exists.
+  - T4 tests a crash at each publication boundary.
+- **R19. Packages delivery (findings 16, 25 and 26).**
+  - T10 adds `seed/subagent.config.json` to the ConfigMap file list and the manifest tests.
+  - `subagents.agentOverrides` is merged per agent: a managed `disabled: true` entry is added where the owner
+    has none for that agent, and an owner entry wins.
+  - `globalConcurrencyLimit` bounds one run or workflow, not the pod. The real bound is
+    `maxActiveAsyncRunsPerSession` × open sessions. The runbook states this, and T9 measures it against the
+    seat pool (8 running).
+- **R20. Foreground children need the extension too (finding 27).** pi-subagents 0.90.0 loads ambient
+  extensions only for runner-hosted (background) children. T9 configures the router extension through the
+  package's required-child-extension setting. If no such setting exists, T9 restricts children to the
+  background runner. Foreground and background children are qualified separately: normalization, provider,
+  and a distinct `thread-id` each.
+- **R21. The native 413 (finding 15).** T13 includes the kernel change: Fastify's body-limit error on
+  `/v1/messages` becomes an Anthropic `request_too_large` error envelope. The fix the error suggests is to
+  start a new session or compact.
+
 ## Global Constraints
 
 **Process**
