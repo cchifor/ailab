@@ -2,9 +2,10 @@
 // Reads a JSON case from stdin, runs it against the extension, and prints a JSON result on stdout.
 //   {"op":"payload","payload":{...}}                       -> {"out":..., "input":...}
 //   {"op":"headers","headers":{...},"sessionId":"s"|null}  -> {"headers":{...}}
-//   {"op":"hooks","provider":"...","payload":{...},"headers":{...},"sessionId":"s"}
-//        registers the default export against a fake `pi`, fires both hooks with ctx.model.provider = provider
-//        -> {"registered":[...], "payloadResult": <returned value or null>, "headers": {...}}
+//   {"op":"hooks","provider":"...","payload":{...},"headers":{...},"sessionId":"s","callerOnPayload":bool}
+//        runs the default export against a fake `pi` and a fake pi-ai stream; fires the header hook with
+//        ctx.model.provider = provider and, for llm-router-claude, the registered streamSimple
+//        -> {"registered":[...], "providers":[...], "streamed": <payload sent or null>, "headers": {...}}
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -22,17 +23,32 @@ if (input.op === "payload") {
   ext.routerMessagesHeaders(headers, input.sessionId ?? undefined);
   result = { headers };
 } else if (input.op === "hooks") {
+  // The default export against a fake `pi` and a fake pi-ai anthropic stream that calls options.onPayload the way
+  // pi-ai does. `callerOnPayload`: the agent loop's own onPayload (present for turns, absent for summaries).
   const handlers = {};
-  const pi = { on: (name, fn) => { handlers[name] = fn; } };
-  await ext.default(pi);
+  const providers = [];
+  const pi = { on: (name, fn) => { handlers[name] = fn; }, registerProvider: (name, config) => providers.push({ name, config }) };
+  let sent;
+  const base = async (model, context, options) => {
+    const next = await options?.onPayload?.(structuredClone(input.payload), model);
+    sent = next === undefined ? null : next;
+    return { model: model.id, ok: true };
+  };
+  await ext.default(pi, { streamSimpleAnthropic: base });
   const ctx = {
     model: { provider: input.provider, api: "anthropic-messages" },
     sessionManager: { getSessionId: () => input.sessionId },
   };
   const headers = { ...input.headers };
   await handlers.before_provider_headers?.({ headers }, ctx);
-  const returned = await handlers.before_provider_request?.({ payload: input.payload }, ctx);
-  result = { registered: Object.keys(handlers).sort(), payloadResult: returned === undefined ? null : returned, headers };
+  const reg = providers.find((p) => p.name === "llm-router-claude");
+  let streamed = null;
+  if (reg && input.provider === "llm-router-claude") {
+    const options = input.callerOnPayload ? { onPayload: (payload) => ({ ...payload, callerSaw: true }) } : {};
+    await reg.config.streamSimple({ id: "sonnet", provider: input.provider, api: "anthropic-messages" }, {}, options);
+    streamed = sent;
+  }
+  result = { registered: Object.keys(handlers).sort(), providers: providers.map((p) => ({ name: p.name, api: p.config.api, keys: Object.keys(p.config).sort() })), streamed, headers };
 } else {
   throw new Error(`unknown op ${input.op}`);
 }

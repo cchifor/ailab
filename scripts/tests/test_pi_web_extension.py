@@ -116,21 +116,42 @@ class RouterMessagesHeaders(unittest.TestCase):
 
 @unittest.skipUnless(NODE, "node is not on PATH")
 class Hooks(unittest.TestCase):
-    def test_registers_both_hooks_and_acts_for_router_claude(self):
-        r = run({"op": "hooks", "provider": "llm-router-claude", "payload": full_payload(),
-                 "headers": {"anthropic-beta": "x"}, "sessionId": "sess-2"})
-        self.assertEqual(r["registered"], ["before_provider_headers", "before_provider_request"])
-        self.assertIsNotNone(r["payloadResult"])
-        self.assertNotIn("betas", r["payloadResult"])
+    """Every Claude request Pi makes goes through one stream: the agent's turns AND its compaction and branch summaries,
+    which Pi sends through the provider's stream without the request hooks (seen 2026-12-12: summaries were refused
+    400). So the extension registers llm-router-claude with a stream that normalizes the payload after the caller's own
+    onPayload, and keeps only the header hook (thread-id)."""
+
+    def hooks(self, provider="llm-router-claude", caller=True):
+        return run({"op": "hooks", "provider": provider, "payload": full_payload(), "headers": {"anthropic-beta": "x"},
+                    "sessionId": "sess-2", "callerOnPayload": caller})
+
+    def test_registers_provider_stream_and_header_hook(self):
+        r = self.hooks()
+        self.assertEqual(r["registered"], ["before_provider_headers"])
+        self.assertEqual(r["providers"], [{"name": "llm-router-claude", "api": "anthropic-messages", "keys": ["api", "streamSimple"]}])
         self.assertEqual(r["headers"], {"anthropic-beta": None, "thread-id": "sess-2"})
 
-    def test_other_provider_untouched(self):
+    def test_turn_payload_normalized_after_caller_hook(self):
+        out = self.hooks(caller=True)["streamed"]
+        self.assertTrue(out["callerSaw"])
+        for key in ("betas", "thinking", "metadata"):
+            self.assertNotIn(key, out)
+        self.assertNotIn("cache_control", out["system"][0])
+        self.assertEqual(out["messages"][2]["content"][1]["cache_control"], HINT)
+
+    def test_summary_payload_normalized_without_caller_hook(self):
+        out = self.hooks(caller=False)["streamed"]
+        self.assertNotIn("callerSaw", out)
+        for key in ("betas", "thinking", "metadata"):
+            self.assertNotIn(key, out)
+        self.assertEqual(out["output_config"], {"effort": "medium"})
+
+    def test_other_provider_headers_untouched(self):
         for provider in ("llm-router-codex", "llm-router-local", "openai-codex", None):
             with self.subTest(provider=provider):
-                r = run({"op": "hooks", "provider": provider, "payload": full_payload(),
-                         "headers": {"anthropic-beta": "x"}, "sessionId": "sess-3"})
-                self.assertIsNone(r["payloadResult"])
+                r = self.hooks(provider=provider)
                 self.assertEqual(r["headers"], {"anthropic-beta": "x"})
+                self.assertIsNone(r["streamed"])
 
 
 if __name__ == "__main__":

@@ -14,7 +14,13 @@
 //   - without a top-level `thinking` (effort travels as output_config.effort, which Pi sends for these
 //     models because models.json sets compat.forceAdaptiveThinking) and without top-level `metadata`.
 // Signed thinking blocks inside messages are replayed unchanged: that is reasoning continuity.
-// It also sends the Pi session id as `thread-id`, the router's conversation key: pool-claude's
+//
+// Pi sends its compaction and branch summaries through the provider's stream WITHOUT the request hooks (seen
+// 2026-12-12: summaries were refused 400 while turns worked). So the payload is normalized inside the provider's
+// stream: the extension registers `llm-router-claude` with pi-ai's own anthropic stream, wrapped so that its
+// onPayload runs the caller's onPayload (the agent's request hooks, for turns) and then this normalization. The
+// models, URL and key stay those of models.json. Removing `betas` also removes the header pi-ai builds from it.
+// The header hook sends the Pi session id as `thread-id`, the router's conversation key: pool-claude's
 // `placement: conversation` keeps a conversation on one seat (spilling only when that seat is busy).
 
 const PROVIDER = "llm-router-claude";
@@ -39,14 +45,27 @@ export function routerMessagesHeaders(headers, sessionId) {
   if (typeof sessionId === "string" && THREAD_ID.test(sessionId)) headers["thread-id"] = sessionId;
 }
 
+/** pi-ai's streamSimple for anthropic-messages, with every payload normalized after the caller's own onPayload. */
+export function routerClaudeStream(base) {
+  return (model, context, options = {}) =>
+    base(model, context, {
+      ...options,
+      onPayload: async (payload, ...rest) => {
+        const replaced = await options.onPayload?.(payload, ...rest);
+        return routerMessagesPayload(replaced ?? payload);
+      },
+    });
+}
+
 const forRouterClaude = (ctx) => ctx?.model?.provider === PROVIDER;
 
-export default function routerClaudeMessages(pi) {
+// `deps` is for tests; Pi calls the factory with `pi` only and the stream comes from the pi-ai Pi aliases for
+// extensions. Without it the extension fails to load (loudly): summaries would otherwise be refused.
+export default async function routerClaudeMessages(pi, deps = {}) {
+  const base = deps.streamSimpleAnthropic ?? (await import("@earendil-works/pi-ai")).streamSimpleAnthropic;
+  if (typeof base !== "function") throw new Error("router-claude-messages: pi-ai's anthropic stream is unavailable");
+  pi.registerProvider(PROVIDER, { api: "anthropic-messages", streamSimple: routerClaudeStream(base) });
   pi.on("before_provider_headers", (event, ctx) => {
     if (forRouterClaude(ctx)) routerMessagesHeaders(event.headers, ctx.sessionManager?.getSessionId?.());
-  });
-  pi.on("before_provider_request", (event, ctx) => {
-    if (!forRouterClaude(ctx)) return undefined;
-    return routerMessagesPayload(event.payload);
   });
 }
