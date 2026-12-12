@@ -5118,7 +5118,9 @@ live settings switch it on, each a recorded operation of `scripts/llm-router/cla
 | Guard | `ROUTER_PLUGIN_CONFIG` `"messages-native-routes":{"required":["pool-claude"]}` (`router.yaml`) | The declaration cannot be undone from the settings editor or the Assistant: `undeclare` is refused with 422 `MESSAGES_NATIVE_REQUIRED` while the route is listed. |
 
 `pool-claude` is the route pi-web's `llm-router-claude` provider calls (`X-Router-Route: pool-claude`). The last Claude
-seat cannot be deleted while `pool-claude` is declared: run `undeclare` first.
+seat cannot be deleted while `pool-claude` is declared. While the guard lists `pool-claude`, `undeclare` is refused
+too (422 `MESSAGES_NATIVE_REQUIRED`), so retiring the last seat takes three steps in order: remove `pool-claude` from
+the guard list in `router.yaml` (an owner merge; the router restarts), then `undeclare`, then delete the seat.
 
 ### Rollout record (2026-12-12)
 
@@ -5164,7 +5166,9 @@ and finish each step before you start the next. If a part was never applied, ski
 4. **The image.** Revert the image-pin change in `router.yaml` (an owner merge). After the roll, check
    `GET /admin/v1/plugins`: 56 plugins, none `pending` or `failed`. `/ready` alone is not enough (see below). Then check
    `/v1/routes`: `claude`, `pool-claude`, `claude-sub-opus` and `canary-pi-claude` show `anthropicMessages: true`
-   again, and `pool-codex` and `codex` are available.
+   again, and `pool-codex` and `codex` are available. This `/v1/routes` flag is not the declaration undone in step 2:
+   it is the capability every image reports for a route served by Claude subscription seats (the old image showed it
+   before this release too). It disappears only when `provider-claude` is not running (see below).
 
 ### Why the order matters
 
