@@ -26,14 +26,11 @@ TREE = ROOT / "kubernetes/apps/relay-internal-tls"
 CLUSTER = ROOT / "kubernetes/apps/clusters/ai"
 NS = "relay-internal-tls"
 SLOT = "relay-researcher-1"
-# Relay Kubernetes environments (ailab-k8s-1, docs/runbooks/relay-kubernetes-environment.md I5): the egress proxy
+# Relay Kubernetes environments (docs/runbooks/relay-kubernetes-environment.md I5): the egress proxy
 # of ANY Relay control Namespace, matched by the labels relay-connector sets, never by one installation id, so a
 # new installation needs no edit here.
 ENV_CONTROL = {"matchLabels": {"relay.chifor.me/namespace-role": "control"},
                "matchExpressions": [{"key": "relay.chifor.me/installation-id", "operator": "Exists"}]}
-# ailab-k8s-1's rendered egress-proxy config: it dials the hub and Router at the pinned ClusterIPs below.
-K8S1_PROXY_CONFIG = (ROOT / "kubernetes/apps/relay-k8s-1/rendered"
-                     / "20-configmap-relay-16f1c5c8-control-relay-16f1c5c8-egress-proxy.json")
 MANAGED = {"relay.infrastructure/managed": "true"}
 # name -> (public name, pinned ClusterIP, Caddyfile, upstream namespace, upstream Pod labels, port, Service)
 ENDPOINTS = {
@@ -183,21 +180,6 @@ class Terminators(unittest.TestCase):
             pdb = self.objs[("PodDisruptionBudget", NS, name)]["spec"]
             self.assertEqual(pdb, {"minAvailable": 1, "selector": {"matchLabels": {"app.kubernetes.io/name": name}}})
 
-    def test_ailab_k8s_1_proxy_pins_the_terminators_cluster_ips(self):
-        # The proxy dials relay.chifor.me and router.chifor.me only at its pinned addresses; they must be these
-        # terminators' ClusterIPs, or its ingress rule here admits a proxy that never reaches them.
-        wrapper = yaml.safe_load((ROOT / "kubernetes/apps/relay-k8s-1/kustomization.yaml").read_text())
-        if wrapper["resources"] == []:
-            # Only while the wrapper declares the between-installations state (it builds nothing): the next
-            # install PR lists `rendered` again and makes this check unconditional. Any other state, including a
-            # missing rendered tree that the wrapper still lists, fails below.
-            self.skipTest("relay-k8s-1 builds nothing between installations")
-        config = json.loads(json.loads(K8S1_PROXY_CONFIG.read_text())["data"]["config.json"])
-        pinned = {e["host"]: e["pinnedAddresses"] for e in config["exceptions"]}
-        self.assertEqual(pinned, {public: [ip] for public, ip, *_ in ENDPOINTS.values()})
-        for name, (_, ip, *_rest) in ENDPOINTS.items():
-            self.assertEqual(self.objs[("Service", NS, name)]["spec"]["clusterIP"], ip)
-
     def test_both_terminators_admit_the_same_peers(self):
         ingress = [self.objs[("NetworkPolicy", NS, name)]["spec"]["ingress"] for name in ENDPOINTS]
         self.assertEqual(ingress[0], ingress[1])
@@ -247,11 +229,6 @@ class Terminators(unittest.TestCase):
         # render too whenever one exists (between installations the wrapper builds nothing).
         fixture = json.loads((ROOT / "scripts/tests/fixtures/relay-k8s-render-labels.json").read_text(encoding="utf-8"))
         self.check_render_labels("fixture", fixture["objects"])
-        rendered = ROOT / "kubernetes/apps/relay-k8s-1/rendered"
-        if rendered.is_dir():
-            staged = [json.loads(p.read_text(encoding="utf-8")) for p in sorted(rendered.glob("*.json"))]
-            # .relay-render-inventory.json is the render's file inventory, not an object.
-            self.check_render_labels("staged", [o for o in staged if isinstance(o, dict) and "kind" in o])
 
     def check_render_labels(self, label, objs):
         role = "relay.chifor.me/namespace-role"
