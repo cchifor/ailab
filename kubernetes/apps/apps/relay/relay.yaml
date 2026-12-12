@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.21.0-release-185086
-        chifor.me/source-commit: 0595ce1c333a149ba7192927f8a3e7b00835bc01
+        chifor.me/release: relay-0.21.1-release-186417
+        chifor.me/source-commit: 9eef30f6ab5228afe6e39290684ef5751a72c7f1
         backup.velero.io/backup-volumes: data,dumps
     spec:
       automountServiceAccountToken: false
@@ -134,6 +134,13 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
+      # Rollback from v0.21.1 (schema 108, unchanged: no migration or schema file differs between v0.21.0 and v0.21.1,
+      #   `git diff --stat v0.21.0 v0.21.1 -- migrations` is empty). Re-pin v0.21.0
+      #   sha256:f43668b65a87b05f5fad0ca86090bd4a78db05c667025d88688b5ccd120d179a, no restore, TOGETHER WITH components/
+      #   relay-cluster-release's v0.21.0 file (0.21.0 / 6 / 0.21.0, ailab 60f38d59). v0.21.0 starts on schema 108 and
+      #   loads that file. An environment paired on v0.21.1 keeps its frozen v0.21.1 release, images and runtime digest;
+      #   its definition is renderer 6 like v0.21.0's and v0.21.1 changes no code outside the Pi policy, so v0.21.0 is expected
+      #   to serve it (not dry-validated); pair nothing new while rolled back. The v0.21.0 rollback below still applies.
       # Rollback from v0.21.0 (schema 108). 106-108 are additive, each in one transaction with lock_timeout 10s (read
       #   at 0595ce1c): 106 CREATEs cluster_slot_search, cluster_slot_search_operations and agent_search_queries
       #   (forced RLS; foreign keys to cluster_slots ON DELETE CASCADE and to cluster_environments; no backfill) and the
@@ -462,16 +469,18 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.21.0, source 0595ce1c333a149ba7192927f8a3e7b00835bc01.
-      # release v0.21.0 / run 185086; schema 105 -> 108 (migrations 106-108, additive; rollback above). Web search
+      # Relay v0.21.1, source 9eef30f6ab5228afe6e39290684ef5751a72c7f1.
+      # release v0.21.1 / run 186417; schema 108 (unchanged; rollback above). v0.21.1 is v0.21.0 plus the Pi policy fix
+      # (relay #908, #915: the newest message-level cache hint is kept, as a plain ephemeral hint; system and tool
+      # hints are removed). Everything below is v0.21.0's: schema 105 -> 108 (migrations 106-108, additive). Web search
       # through the hub (relay #894, #896; RELAY_SEARCH_URL on the relay container) and the console's Internet access
       # table (#898) apply on the roll; per-slot internet access (renderer 6: #893, #897, #898), relay-web, curl and
       # Node's proxy setting (#895, #899) only to pairings made on v0.21.0 with relay-connector 0.21.0 (ailab-k8s-4).
-      # Release file and worker images: v0.21.0. This migrate init
+      # Release file and worker images: v0.21.1. This migrate init
       # container needs no cluster release; the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
-      # egress-proxy, worker-runtime-pi) signed 2026-12-12 (relay #902; operator bus 4488: all four images signed, active key verifies; acceptance part 1 PASS 11/11, run-20261211T235406Z); the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:f43668b65a87b05f5fad0ca86090bd4a78db05c667025d88688b5ccd120d179a
+      # egress-proxy, worker-runtime-pi) NOT YET SIGNED at v0.21.1 (the v0.21.0 images were signed 2026-12-12, relay #902; the signer runs before the merge; acceptance for v0.21.0 PASS 11/11, run-20261211T235406Z; v0.21.1 changes only the Pi policy file and its tests); the control plane is not signed.
+      - image: registry.chifor.me/relay/control-plane@sha256:25f65ce082bd5a63e01b58064af57f2ebd3666dd66a7dc35a0bec01c8c3d85b3
         workingDir: /app
         envFrom:
         - secretRef:
@@ -523,16 +532,18 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.21.0, source 0595ce1c333a149ba7192927f8a3e7b00835bc01.
-      # release v0.21.0 / run 185086; schema 105 -> 108 (migrations 106-108, additive; rollback above). Web search
+      # Relay v0.21.1, source 9eef30f6ab5228afe6e39290684ef5751a72c7f1.
+      # release v0.21.1 / run 186417; schema 108 (unchanged; rollback above). v0.21.1 is v0.21.0 plus the Pi policy fix
+      # (relay #908, #915: the newest message-level cache hint is kept, as a plain ephemeral hint; system and tool
+      # hints are removed). Everything below is v0.21.0's: schema 105 -> 108 (migrations 106-108, additive). Web search
       # through the hub (relay #894, #896; RELAY_SEARCH_URL on the relay container) and the console's Internet access
       # table (#898) apply on the roll; per-slot internet access (renderer 6: #893, #897, #898), relay-web, curl and
       # Node's proxy setting (#895, #899) only to pairings made on v0.21.0 with relay-connector 0.21.0 (ailab-k8s-4).
-      # Release file and worker images: v0.21.0. Kubernetes environments
+      # Release file and worker images: v0.21.1. Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
-      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) signed 2026-12-12 (relay #902; operator bus 4488: all four images signed, active key verifies; acceptance part 1 PASS 11/11, run-20261211T235406Z);
+      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) NOT YET SIGNED at v0.21.1 (the v0.21.0 images were signed 2026-12-12, relay #902; the signer runs before the merge; acceptance for v0.21.0 PASS 11/11, run-20261211T235406Z; v0.21.1 changes only the Pi policy file and its tests);
       # the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:f43668b65a87b05f5fad0ca86090bd4a78db05c667025d88688b5ccd120d179a
+      - image: registry.chifor.me/relay/control-plane@sha256:25f65ce082bd5a63e01b58064af57f2ebd3666dd66a7dc35a0bec01c8c3d85b3
         workingDir: /app
         envFrom:
         - secretRef:

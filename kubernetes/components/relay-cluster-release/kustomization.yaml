@@ -1,17 +1,22 @@
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
-# M1-prod Pi-only hub input, validated with Relay v0.21.0's schema and loader.
+# M1-prod Pi-only hub input, validated with Relay v0.21.1's schema and loader.
 # scripts/cluster-e2e-config.ts has no Pi generator path at this version.
-# Filled from the published v0.21.0 assets (bytes verified against the receipt's hashes) and
+# Filled from the published v0.21.1 assets (bytes verified against the receipt's hashes) and
 # validated with ClusterRelease.parse and fileClusterRelease.current at the tag. A dry pairing at the tag
 # (placed like ailab-k8s-1, and unplaced) with a tool reporting renderer 6 defines and renders at renderer 6
 # with the 24 h seeded lifetime; with per-slot access set (Full internet, listed with a wildcard) it renders
 # too; a tool reporting only 1-5 (relay-connector 0.20.x) pairs at renderer 5, without per-slot access.
-# Receipt: deployment-images-185086.json; source 0595ce1c333a149ba7192927f8a3e7b00835bc01.
-# worker-runtime-pi-terminal-manifest-185086.json: sha256 fde93826994d779ccb0b760b5c7daef091be42300b708349db6d20c2474c1053.
-# Runtime: registry.chifor.me/relay/worker-runtime-pi@sha256:e1ba79e6f57ff076b29ff1583a5b0b9caf5531787819f1dd37d6a31aeaeecea5;
-# runtime digest a603439a7b43e9c386c4add201b8006e8d5992189e8f231926aab7ed5c3530dc; terminal harness pi.
-# Canary: registry.chifor.me/relay/infrastructure-agent@sha256:5f505be6ee6128bcd82a7bcfb8764dabe85dc584fa4f976395962fba9ee032e3 (the agent image, which carries the probe program, relay #840).
+# Receipt: deployment-images-186417.json; source 9eef30f6ab5228afe6e39290684ef5751a72c7f1.
+# worker-runtime-pi-terminal-manifest-186417.json: sha256 50130bc701e7d12d08a65d1066fb5b56a17af77e41295623080946f1f07124aa.
+# Runtime: registry.chifor.me/relay/worker-runtime-pi@sha256:6176f0b666a067ef0035f5276e61e1c959fed45f70a446f4780a981757605e3b;
+# runtime digest 64d5c16666859edac263da7b85bdb6f26441336f2ebcace05eaec7bc77b2d8c9; terminal harness pi.
+# Canary: registry.chifor.me/relay/infrastructure-agent@sha256:0a84f51be812ac70a60fdedcb0e9f5c71ce0255b4c434c5a7a4e0128b227271f (the agent image, which carries the probe program, relay #840).
+# v0.21.1 vs v0.21.0 (patch): the Pi manifest differs in 2 of 298 artifacts (relay-connector, version 0.21.1, and
+# worker-supervisor.json, which carries the connector's hash) and in its inputs and source commit; the terminal
+# base, the Pi harness, relay-terminal-adapter (b916a411...) and the seeded template are unchanged. minClusterTool
+# stays 0.21.0 (0.21.0 and 0.21.1 connectors both verify renderer 6). The only source change is the Pi policy
+# (relay #908, #915).
 # rendererVersion 6 (relay #897): internet access per agent slot (Relay only, listed domains with *.suffix
 # wildcards, Full internet), probes per slot mode with the proxy's refusal reason, pod contract v6.
 # minClusterTool 0.21.0, the tag's relay-connector, the first that verifies renderer 6 (connector/src
@@ -37,7 +42,8 @@ kind: Component
 # ailab-k8s-1 (581e19fb, renderer 4), ailab-k8s-2 (df04a441, renderer 5) and ailab-k8s-3 (renderer 5) keep
 # their runtimes and environment-wide egress; per-slot access, relay-web and curl reach production through a
 # new pairing with relay-connector 0.21.0 (ailab-k8s-4, after the roll).
-# Rollback: this component goes back to its v0.20.1 file (ailab 122d788f) together with the
+# Rollback to v0.21.0: this component goes back to its v0.21.0 file (ailab 60f38d59), with the v0.21.0 control plane.
+# Rollback past v0.21.0: this component goes back to its v0.20.1 file (ailab 122d788f) together with the
 # v0.20.1 control plane (see apps/relay/relay.yaml). That file loads with v0.20.1's ClusterRelease.parse and
 # fileClusterRelease.current. v0.20.1 REFUSES this file (its runtime manifest has no relay-web role) and
 # renderer 6 (checked): an environment paired on v0.21.0 must be revoked before such a rollback. The tag
