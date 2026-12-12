@@ -18,6 +18,8 @@
 // `placement: conversation` keeps a conversation on one seat (spilling only when that seat is busy).
 
 const PROVIDER = "llm-router-claude";
+// The router's Messages ingress refuses any other thread-id with a 400; such an id is not sent.
+const THREAD_ID = /^[a-zA-Z0-9._:-]{1,200}$/;
 
 /** A copy of a Messages payload the router's Claude Code seats accept; the input is not modified. */
 export function routerMessagesPayload(payload) {
@@ -34,7 +36,7 @@ export function routerMessagesPayload(payload) {
 /** Mutates Pi's outgoing headers: no client betas, and the session id as the conversation key. */
 export function routerMessagesHeaders(headers, sessionId) {
   headers["anthropic-beta"] = null;
-  if (typeof sessionId === "string" && sessionId.length > 0) headers["thread-id"] = sessionId;
+  if (typeof sessionId === "string" && THREAD_ID.test(sessionId)) headers["thread-id"] = sessionId;
 }
 
 const forRouterClaude = (ctx) => ctx?.model?.provider === PROVIDER;

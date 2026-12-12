@@ -98,6 +98,16 @@ class RouterMessagesHeaders(unittest.TestCase):
         self.assertEqual(h["thread-id"], "sess-1")
         self.assertEqual(h["authorization"], "Bearer k")
 
+    def test_session_id_outside_router_pattern_sets_no_thread_id(self):
+        # The router's Messages ingress refuses a thread-id outside ^[a-zA-Z0-9._:-]{1,200}$ with a 400: such an id
+        # is not sent (the conversation then has no placement), never turned into a refusal.
+        for sid in ("has space", "a/b", "x" * 201, "\u00e9t\u00e9"):
+            with self.subTest(sid=sid[:20]):
+                h = run({"op": "headers", "headers": {}, "sessionId": sid})["headers"]
+                self.assertNotIn("thread-id", h)
+        h = run({"op": "headers", "headers": {}, "sessionId": "019b1f2e-7c3d-7a10-9f00-0123456789ab"})["headers"]
+        self.assertEqual(h["thread-id"], "019b1f2e-7c3d-7a10-9f00-0123456789ab")
+
     def test_no_session_id_sets_no_thread_id(self):
         h = run({"op": "headers", "headers": {"anthropic-beta": "x"}, "sessionId": None})["headers"]
         self.assertNotIn("thread-id", h)
