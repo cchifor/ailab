@@ -20,7 +20,13 @@ Two automation accounts, neither holding any Relay membership at rest (docs/runb
                                                                     a SLOT_PRESETS name (relay-e2e-call.py)
     python scripts/relay-e2e-window.py slots CLUSTER                while a window is open: every slot's access
     python scripts/relay-e2e-window.py add CLUSTER --slot N         while a window is open: agent pw-web-sNN in slot N
-    python scripts/relay-e2e-window.py close
+    python scripts/relay-e2e-window.py close                        removes the agents, then resets each slot the
+                                                                    admin widened whose edit is still the latest to
+                                                                    relay-only, then revokes. An egress edit by anyone
+                                                                    else on that installation since (egress operations
+                                                                    name no slot) leaves the slots alone: close exits
+                                                                    1. After a reset, run `relay-connector cluster
+                                                                    verify --apply` so the proxy narrows
     python scripts/relay-e2e-window.py status
     python scripts/relay-e2e-window.py revoke                       emergency: both accounts to 0 memberships,
                                                                     0 sessions, Keycloak SSO ended (no Lease check)
@@ -653,8 +659,10 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
                 if slot not in edited[cluster] or not widened(s):
                     continue
                 if not edited[cluster][slot]:
-                    log(f"{cluster} {slot} is widened, but someone else edited its access after the admin; left alone")
+                    log(f"{cluster} {slot} is widened, but someone else edited its access after the admin; left "
+                        "alone: reset it by hand (open --no-agent, `slot ... relay-only`, close) if it is the window's")
                     done.append({"cluster": cluster, "slot": slot, "leftAlone": True})
+                    rc = rc or 1  # a widened slot outlives the window: the exit code must say so
                     continue
                 m = re.fullmatch(r"relay-[0-9a-f]{8}-s(\d\d)", slot)
                 n = int(m.group(1)) if m else -1
