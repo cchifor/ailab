@@ -292,6 +292,15 @@ spec:
             # remove it here first. relay-researcher-luna (adapted on purpose) and codex-reviewer (a chat client) are
             # deliberately not listed. The required codex-cli-routes plugin holds it from the first write at start-up; the
             # image adds it to plugins.yml itself, and an older image ignores both the key and the plugin entry.
+            # messages-native-routes required (llm-router #217, ADR 0047): pool-claude, the route pi-web's Claude provider
+            # calls with X-Router-Route, is declared Messages-native (`anthropicMessages: true`) and must stay so. A
+            # configuration write that would bring a new problem into it (a non-Claude or non-running provider, a seat with
+            # tools or output limits turned off, removing its targets, or undeclaring it) is refused with 422
+            # MESSAGES_NATIVE_REQUIRED; a problem that was already there never blocks an unrelated write. Off the native
+            # path the router translates Pi's Messages request through Chat Completions, which loses the cache (0% cache
+            # reads in the 2026-12-12 A/B) and the client's working directory. Rollback order (docs/runbooks/llm-router.md):
+            # remove pool-claude here FIRST, then `claude-native-config.py undeclare`, then `client-hints remove`, then
+            # the image; the older image ignores this key.
             - name: ROUTER_PLUGIN_CONFIG
               value: >-
                 {"discovery-network":{"networks":["192.168.0.0/24"],"ports":[8080,8081,18020,11434,1234,8000],
@@ -299,7 +308,8 @@ spec:
                 "server-registration":{"clientAddressHeader":"cf-connecting-ip"},
                 "api-keys":{"publicUrl":"https://router.chifor.me","clientAddressHeader":"cf-connecting-ip"},
                 "api-openai":{"imageProxy":{"header":"cf-ray","deadlineMs":90000},
-                "codexNativeRequired":["codex","dw-1","dw-2","dw-3","dw-4"]}}
+                "codexNativeRequired":["codex","dw-1","dw-2","dw-3","dw-4"]},
+                "messages-native-routes":{"required":["pool-claude"]}}
           # Probe routes come from the router's kernel (packages/kernel/index.ts):
           # GET /health (liveness, {status:"ok"}) and GET /ready (200 when every
           # required plugin is active and storage answers, 503 otherwise).
