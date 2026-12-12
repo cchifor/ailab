@@ -1,0 +1,44 @@
+# Live browser suite for pi-web. Run through run.sh (it resolves the kubeconfig) or see README.md.
+#
+# The browser loads http://pi.chifor.me/ for real: Chromium maps that name to the "forward" service, which is a
+# kubectl port-forward to Service pi-web:80. Nothing in the cluster is bypassed or weakened: pi-web still sees
+# Host: pi.chifor.me and an Origin of http://pi.chifor.me. Only Cloudflare Access (which cannot be automated) is
+# not in the path.
+name: pi-web-live-ui
+networks:
+  default:
+    ipam:
+      config:
+        - subnet: 10.251.73.0/24   # not Docker's default pool: that overlaps the LAN (192.168.0.0/20)
+services:
+  forward:
+    image: registry.k8s.io/kubectl:v1.35.0
+    command: ["--kubeconfig=/kube/config", "--context=admin@ai", "-n", "pi-web", "port-forward", "--address", "0.0.0.0", "svc/pi-web", "80:80"]
+    volumes:
+      - ${PI_WEB_KUBECONFIG:?set PI_WEB_KUBECONFIG to the ailab kubeconfig (run.sh does)}:/kube/config:ro
+    restart: unless-stopped   # port-forward ends when the pod it bound to goes away (the restart test)
+    networks:
+      default:
+        ipv4_address: 10.251.73.10
+  tests:
+    build: .
+    depends_on: [forward]
+    working_dir: /work
+    # node_modules lives in a named volume, not in the bind mount
+    command: ["sh", "-c", "npm ci --ignore-scripts && npx playwright test"]
+    environment:
+      KUBECONFIG: /kube/config
+      PI_WEB_RUN_LIVE_UI_TEST: ${PI_WEB_RUN_LIVE_UI_TEST:-}
+      PI_WEB_ALLOW_RESTART: ${PI_WEB_ALLOW_RESTART:-}
+      PI_WEB_RUN_ID: ${PI_WEB_RUN_ID:-}
+      PI_WEB_INJECT_FAIL: ${PI_WEB_INJECT_FAIL:-}
+      PI_WEB_ONLY: ${PI_WEB_ONLY:-}
+      PI_WEB_FORWARD_IP: 10.251.73.10
+    volumes:
+      - .:/work
+      - node_modules:/work/node_modules
+      - ${PI_WEB_KUBECONFIG:?set PI_WEB_KUBECONFIG}:/kube/config:ro
+    init: true
+    shm_size: 1gb
+volumes:
+  node_modules:

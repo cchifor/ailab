@@ -1,0 +1,256 @@
+import {test as base, expect} from '@playwright/test';
+import https from 'node:https';
+import assert from 'node:assert/strict';
+import {
+  guard, RUN, MARK, CWD, SESSION_DIR, BASE, kube, pod, launch, newPage, gotoHome, newSessionInRun, openModelPicker,
+  pickModel, sessionIdOf, send, sessionEntries, finalAssistants, toolCalls, toolResults, textOf, waitTurn, bodyText,
+  BAD_TEXT, loadState, saveState,
+} from './support.mjs';
+
+import {scanActivity, restartThroughZero} from './guards.mjs';
+
+guard();
+console.log(`pi-web live suite, run id ${RUN}, working directory ${CWD}`);
+
+let browser;
+const run = {get main() { return loadState().main || null; }, set main(v) { saveState({main: v}); }, line7: `${MARK}-7 is ready`};
+
+const test = base.extend({
+  page: async ({}, use, testInfo) => {
+    const page = await newPage(browser);
+    await use(page);
+    if (testInfo.status !== testInfo.expectedStatus) {
+      await page.screenshot({path: `test-results/${testInfo.title.replace(/[^a-z0-9]+/gi, '-').slice(0, 60)}.png`}).catch(() => {});
+    }
+    await page.context().close();
+  },
+});
+
+test.beforeAll(async () => {
+  browser = await launch();
+  pod(`mkdir -p ${CWD} && echo scout-me > ${CWD}/${MARK}-scout.txt`);
+});
+
+// Destructive cleanup is NOT here: Playwright re-runs afterAll in the worker that dies after a failed test, which
+// would delete the test-3 session before tests 5 and 9. teardown.mjs (globalTeardown) does it once at the end.
+test.afterAll(async () => {
+  await browser.close();
+});
+
+// Self-test switch: PI_WEB_INJECT_FAIL=<n> makes test <n> fail at its start (see README).
+test.beforeEach(({}, testInfo) => {
+  const n = testInfo.title.match(/^(\d+) /)?.[1];
+  if (n && process.env.PI_WEB_INJECT_FAIL === n) throw new Error(`injected failure in test ${n} (PI_WEB_INJECT_FAIL)`);
+});
+
+// Tool calls are folded under "N messages · M tool call(s)" once a turn ends; open it so the tool block is on screen.
+async function showTool(page, name) {
+  const header = page.getByText(name, {exact: true}).first();
+  if (!(await header.isVisible().catch(() => false))) {
+    await page.getByText(/\d+ messages?\s·\s\d+ tool calls?/).first().click();
+  }
+  await expect(header).toBeVisible();
+}
+
+test('1 Access gate: an anonymous request is redirected to Cloudflare Access', async () => {
+  // Real public DNS and the real tunnel, no redirects followed. This is the only part of the Access sign-in that
+  // can be automated: the one-time-code / SSO login itself belongs to the owner.
+  const res = await new Promise((resolve, reject) => {
+    https.get('https://pi.chifor.me/', {timeout: 20000}, r => { r.resume(); resolve({status: r.statusCode, location: r.headers.location || ''}); })
+      .on('error', reject).on('timeout', function () { this.destroy(new Error('timeout')); });
+  });
+  expect([301, 302, 303, 307, 308]).toContain(res.status);
+  expect(new URL(res.location).hostname).toMatch(/\.cloudflareaccess\.com$/);
+});
+
+test('2 App loads as pi.chifor.me and the model picker lists the router models', async ({page}) => {
+  await gotoHome(page);
+  expect(new URL(page.url()).host).toBe('pi.chifor.me');
+  await expect(page.getByText('Pi Web').first()).toBeVisible();
+  const picker = await openModelPicker(page);
+  const text = await picker.innerText();
+  const section = (title, next) => {
+    const a = text.indexOf(title);
+    assert.ok(a >= 0, `picker group "${title}" missing:\n${text}`);
+    const b = next ? text.indexOf(next, a) : text.length;
+    return text.slice(a, b < 0 ? text.length : b);
+  };
+  const claude = section('LLM Router (Claude)', 'LLM Router (Codex)');
+  for (const m of ['Claude Opus', 'Claude Sonnet', 'Claude Haiku', 'Claude Fable']) expect(claude).toContain(m);
+  expect(section('LLM Router (Codex)', 'LLM Router (Local)')).toContain('GPT-6 Astra');
+  expect(section('LLM Router (Local)')).toMatch(/Qwen/);
+  await page.screenshot({path: 'test-results/model-picker.png'});
+});
+
+test('3 Long streamed Claude turn, then a second turn in the same session', async ({page}) => {
+  test.setTimeout(360000);
+  await newSessionInRun(page);
+  await pickModel(page, 'Claude Sonnet');
+  await send(page, `Print exactly 60 lines, numbered 1 to 60, in the form "Line N: ${MARK}-N is ready". Do not use any tools. No other text.`);
+  await expect.poll(() => sessionIdOf(page), {timeout: 30000}).toBeTruthy();
+  const sid = sessionIdOf(page);
+  run.main = sid;
+
+  const counts = [];
+  const re = new RegExp(`${MARK}-\\d+ is ready`, 'g');
+  const {last, text} = await waitTurn(page, sid, 0, {
+    tick: async () => counts.push(await page.evaluate(([src]) => (document.body.innerText.match(new RegExp(src, 'g')) || []).length, [re.source])),
+  });
+  const distinct = [...new Set(counts)];
+  console.log(`streaming observations (visible lines): ${distinct.join(',')}`);
+  expect(distinct.length, 'distinct visible-text observations while streaming').toBeGreaterThanOrEqual(3);
+  expect(distinct.some(n => n > 0 && n < 60), 'an observation of a partially streamed reply').toBe(true);
+  expect(text).toContain(`${MARK}-60 is ready`);
+  expect(`${last.provider}/${last.model}`).toBe('llm-router-claude/sonnet');
+  expect(await bodyText(page)).not.toMatch(BAD_TEXT);
+  await page.screenshot({path: 'test-results/t3-turn1.png'});
+
+  // Second turn on the native Claude path (multi-turn).
+  const before = finalAssistants((await sessionEntries(page, sid)).entries).length;
+  await send(page, 'What was line 7? Reply with that line only.');
+  const second = await waitTurn(page, sid, before, {timeout: 90000});
+  expect(second.text).toContain(run.line7);
+  expect(await bodyText(page)).not.toMatch(BAD_TEXT);
+});
+
+test('4 Tool call on Claude: bash is rendered and its output is shown', async ({page}) => {
+  test.setTimeout(180000);
+  await newSessionInRun(page);
+  await pickModel(page, 'Claude Haiku');
+  await send(page, `Use your bash tool to run: echo ${MARK}. Then tell me what it printed.`);
+  await expect.poll(() => sessionIdOf(page), {timeout: 30000}).toBeTruthy();
+  const sid = sessionIdOf(page);
+  const {entries, last, text} = await waitTurn(page, sid, 0);
+  expect(`${last.provider}/${last.model}`).toBe('llm-router-claude/haiku');
+  expect(toolCalls(entries, 'bash').some(c => JSON.stringify(c.arguments).includes(`echo ${MARK}`))).toBe(true);
+  const results = toolResults(entries, 'bash');
+  expect(results.length).toBeGreaterThan(0);
+  expect(results.some(r => !r.isError && textOf(r).includes(MARK))).toBe(true);
+  expect(text).toContain(MARK);
+  await showTool(page, 'bash');
+  await expect(page.getByText(`echo ${MARK}`, {exact: true}).first()).toBeVisible();
+  expect(await bodyText(page)).not.toMatch(BAD_TEXT);
+  await page.screenshot({path: 'test-results/t4-tool.png'});
+});
+
+test('5 /compact in the test-3 session succeeds and the session keeps working', async ({page}) => {
+  test.setTimeout(420000);
+  assert.ok(run.main, 'test 3 did not create its session');
+  const sid = run.main;
+  // A short session has nothing to compact ("Nothing to compact (session too small)"), which would not exercise the
+  // summary call. Pi keeps the last ~20k tokens and summarises what comes before, and a cut cannot fall inside one
+  // tool result, so build history from three separate turns that each read one ~28 KB file (about 13k tokens).
+  await page.goto(`${BASE}/?session=${sid}`);
+  await page.getByPlaceholder(/^Message/).waitFor();
+  for (const i of [1, 2, 3]) {
+    pod(`node -e "let s='',x=${i}2345;for(let i=0;i<700;i++){let l=i+' ';for(let j=0;j<6;j++){x=(x*1103515245+12345)%2147483648;l+=x.toString(36)+' ';}s+=l+'\\n';}require('fs').writeFileSync('${CWD}/big${i}.txt',s)"`);
+    const n = finalAssistants((await sessionEntries(page, sid)).entries).length;
+    await send(page, `Use your read tool to read ${CWD}/big${i}.txt, then reply with only the word: done`);
+    await waitTurn(page, sid, n, {timeout: 240000});
+  }
+
+  console.log(`test 5: history built at ${new Date().toISOString()}`);
+  await send(page, `/compact Keep verbatim the line that says ${run.line7} and the instruction that every numbered line has the form "Line N: ${MARK}-N is ready".`);
+  await expect.poll(async () => {
+    const ui = await bodyText(page);
+    if (/Nothing to compact/.test(ui)) throw new Error('the app answered "Nothing to compact" although the session holds ~40k tokens');
+    const {entries} = await sessionEntries(page, sid);
+    return entries.some(e => e.type === 'compaction');
+  }, {timeout: 240000, intervals: [1000]}).toBe(true);
+  console.log(`test 5: compaction entry written at ${new Date().toISOString()}`);
+  const body = await bodyText(page);
+  expect(body).not.toMatch(BAD_TEXT);
+  expect(body).not.toMatch(/Nothing to compact/);
+  await page.screenshot({path: 'test-results/t5-compact.png'});
+
+  const n = finalAssistants((await sessionEntries(page, sid)).entries).length;
+  await send(page, 'Reply with exactly: ok');
+  const r = await waitTurn(page, sid, n);
+  expect(r.text.trim().toLowerCase()).toMatch(/^ok\.?$/);
+});
+
+test('6 Codex: llm-router-codex/gpt-6-astra answers', async ({page}) => {
+  test.setTimeout(180000);
+  await newSessionInRun(page);
+  await pickModel(page, 'GPT-6 Astra');
+  await send(page, 'Reply with exactly: ok');
+  await expect.poll(() => sessionIdOf(page), {timeout: 30000}).toBeTruthy();
+  const {last, text} = await waitTurn(page, sessionIdOf(page), 0);
+  expect(`${last.provider}/${last.model}`).toBe('llm-router-codex/gpt-6-astra');
+  expect(text.trim().toLowerCase()).toMatch(/^ok\.?$/);
+  expect(await bodyText(page)).not.toMatch(BAD_TEXT);
+});
+
+test('7 Packages: /plan is offered and the todo tool works', async ({page}) => {
+  test.setTimeout(240000);
+  await newSessionInRun(page);
+  await page.getByPlaceholder(/^Message/).fill('/');
+  await expect(page.getByText('/plan', {exact: true}).first()).toBeVisible();
+  await page.getByPlaceholder(/^Message/).fill('');
+
+  await pickModel(page, 'Claude Haiku');
+  await send(page, `Use the todo tool to add the item '${MARK}' and then list the todos. Tell me the list.`);
+  await expect.poll(() => sessionIdOf(page), {timeout: 30000}).toBeTruthy();
+  const sid = sessionIdOf(page);
+  const {entries, text} = await waitTurn(page, sid, 0);
+  const calls = toolCalls(entries, 'todo');
+  expect(calls.length, 'todo tool calls').toBeGreaterThan(0);
+  expect(JSON.stringify(calls)).toContain(MARK);
+  expect(toolResults(entries, 'todo').some(r => !r.isError && textOf(r).includes(MARK))).toBe(true);
+  expect(text).toContain(MARK);
+  await showTool(page, 'todo');
+  await page.screenshot({path: 'test-results/t7-todo.png'});
+});
+
+test('8 Subagent: a subagent run (scout) happens and completes', async ({page}) => {
+  test.setTimeout(420000);
+  await newSessionInRun(page);
+  await pickModel(page, 'Claude Haiku');
+  await send(page, `Use a subagent (the scout agent) to list the files in the current directory, then reply with the file names.`);
+  await expect.poll(() => sessionIdOf(page), {timeout: 30000}).toBeTruthy();
+  const sid = sessionIdOf(page);
+  // pi-web has two legitimate subagent tools: its built-in "Agent" and pi-subagents' "subagent" (which can run
+  // detached and wakes the parent when done). Either passes; the answer must name the run's marker file.
+  const SUB = /^(subagent|Agent)$/;
+  const {entries, text} = await waitTurn(page, sid, 0, {timeout: 360000, until: r => r.text.includes(`${MARK}-scout.txt`)});
+  const calls = toolCalls(entries).filter(c => SUB.test(c.name));
+  expect(calls.length, `subagent tool calls (tools used: ${toolCalls(entries).map(c => c.name).join(',')}; reply: ${text.slice(0, 300)})`).toBeGreaterThan(0);
+  const used = [...new Set(calls.map(c => c.name))].join(',');
+  console.log(`test 8: subagent tool used: ${used}`);
+  test.info().annotations.push({type: 'subagent-tool', description: used});
+  const results = toolResults(entries).filter(r => SUB.test(r.toolName));
+  expect(results.length, 'results of the subagent calls').toBeGreaterThan(0);
+  expect(results.every(r => !r.isError), 'subagent results are not errors').toBe(true);
+  expect(text).toContain(`${MARK}-scout.txt`);
+  await showTool(page, calls[0].name);
+  await page.screenshot({path: 'test-results/t8-subagent.png'});
+});
+
+test('9 Restart and resume: the test-3 session continues after a pod restart', async ({page}) => {
+  test.setTimeout(600000);
+  test.skip(process.env.PI_WEB_ALLOW_RESTART !== '1', 'PI_WEB_ALLOW_RESTART=1 not set');
+  assert.ok(run.main, 'test 3 did not create its session');
+  // Never restart under somebody's feet: any other session file written in the last 15 minutes means it is in use,
+  // and a scan that cannot be completed counts as "in use" (the restart is skipped, never run on a guess).
+  const scan = scanActivity(pod, MARK);
+  if (!scan.ok || scan.busy.length) {
+    const why = scan.ok ? `another session was modified in the last 15 minutes:\n${scan.busy.join('\n')}` : scan.reason;
+    console.log(`RESTART SKIPPED: ${why}`);
+    test.info().annotations.push({type: 'skipped', description: why.split('\n')[0]});
+    test.skip(true, why.split('\n')[0]);
+  }
+  // docs/runbooks/pi-web.md "Restart": through zero, never `delete pod` or `rollout restart`. Always scaled back up.
+  restartThroughZero(kube);
+  // The port-forward service re-binds to the new pod (restart: unless-stopped); wait until the app answers.
+  await expect(async () => { await gotoHome(page); }).toPass({timeout: 180000, intervals: [3000]});
+
+  await page.locator(`a[href*="${run.main}"]`).first().click();
+  await expect.poll(() => sessionIdOf(page)).toBe(run.main);
+  await expect(page.getByText(`${MARK}-60 is ready`).first()).toBeVisible({timeout: 30000});
+  const n = finalAssistants((await sessionEntries(page, run.main)).entries).length;
+  await send(page, 'What was line 7 again?');
+  const r = await waitTurn(page, run.main, n);
+  expect(r.text).toContain(`${MARK}-7`);
+  expect(await bodyText(page)).not.toMatch(BAD_TEXT);
+  await page.screenshot({path: 'test-results/t9-resumed.png'});
+});

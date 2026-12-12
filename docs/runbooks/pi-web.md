@@ -247,10 +247,21 @@ done
 ```
 
 **Claude path:** the router journal shows these prompts on route `pool-claude`, status `complete`, with a conversation
-key. **Owner checks in the browser** after a Claude change:
-- a multi-step Claude task with tool calls, which should finish without "Model backend unavailable";
-- `/compact` in that session, which should succeed;
-- the session reopened after a pod restart, which should continue.
+key. **Checks in the browser** after a Claude change run as a suite, `scripts/browser/pi-web/` (Playwright in
+docker compose; its README says how it reaches the app, what it asserts and what it costs):
+
+```bash
+PI_WEB_RUN_LIVE_UI_TEST=1 PI_WEB_ALLOW_RESTART=1 scripts/browser/pi-web/run.sh
+```
+
+It covers the Access redirect, the model picker, a long streamed Claude turn and a second turn, a bash tool call,
+`/compact`, Codex, `/plan` and the todo tool, a subagent (`scout`), and a restart (as "Restart" above) followed by
+reopening the session. It removes the sessions it creates. The restart test skips itself when another session was
+written in the last 15 minutes.
+
+**Still manual** (the suite cannot do them):
+- the Cloudflare Access sign-in itself (the suite only checks that an anonymous request is redirected);
+- signing in a non-seat subscription under Models, with the owner's own account.
 
 **Rollback of the Claude path** (ADR 0047), in this order:
 1. A PR removing the extension (and any packages) from `settings.defaults.json`. The seed removes only its own entries.
