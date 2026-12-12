@@ -1,6 +1,6 @@
 // Helpers for the pi-web live browser suite. No secrets are read or printed: nothing here touches auth.json, the
 // router key, cookies or storage state, and no trace or video is recorded.
-import {chromium} from '@playwright/test';
+import {chromium, expect} from '@playwright/test';
 import {execFileSync} from 'node:child_process';
 import assert from 'node:assert/strict';
 import {readFileSync, writeFileSync} from 'node:fs';
@@ -66,7 +66,12 @@ export async function newSessionInRun(page) {
   await gotoHome(page);
   await page.getByRole('group', {name: 'New session location'}).getByRole('button').click();
   await page.getByText('Custom path…').click();
-  await page.getByPlaceholder('/path/to/project or ~/project').fill(CWD);
+  // The dialog first fills in the home directory and lists it; typing before that settles gave a doubled path once.
+  const path = page.getByPlaceholder('/path/to/project or ~/project');
+  await expect(path).toHaveValue('/home/node');
+  await expect(page.getByText('pi-cwd', {exact: true})).toBeVisible();
+  await path.fill(CWD);
+  await expect(path).toHaveValue(CWD);
   await page.getByRole('button', {name: 'Go', exact: true}).click();
   await page.getByRole('button', {name: 'Select this folder'}).click();
   await page.getByRole('group', {name: 'New session location'}).getByText(MARK).waitFor();

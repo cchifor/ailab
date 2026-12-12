@@ -4,7 +4,7 @@ import assert from 'node:assert/strict';
 import {
   guard, RUN, MARK, CWD, SESSION_DIR, BASE, kube, pod, launch, newPage, gotoHome, newSessionInRun, openModelPicker,
   pickModel, sessionIdOf, send, sessionEntries, finalAssistants, toolCalls, toolResults, textOf, waitTurn, bodyText,
-  BAD_TEXT, cleanup, loadState, saveState,
+  BAD_TEXT, loadState, saveState,
 } from './support.mjs';
 
 import {scanActivity, restartThroughZero} from './guards.mjs';
@@ -31,10 +31,16 @@ test.beforeAll(async () => {
   pod(`mkdir -p ${CWD} && echo scout-me > ${CWD}/${MARK}-scout.txt`);
 });
 
+// Destructive cleanup is NOT here: Playwright re-runs afterAll in the worker that dies after a failed test, which
+// would delete the test-3 session before tests 5 and 9. teardown.mjs (globalTeardown) does it once at the end.
 test.afterAll(async () => {
-  const problems = await cleanup(browser, run.main ? [run.main] : []);
   await browser.close();
-  expect(problems, 'cleanup of this run').toEqual([]);
+});
+
+// Self-test switch: PI_WEB_INJECT_FAIL=<n> makes test <n> fail at its start (see README).
+test.beforeEach(({}, testInfo) => {
+  const n = testInfo.title.match(/^(\d+) /)?.[1];
+  if (n && process.env.PI_WEB_INJECT_FAIL === n) throw new Error(`injected failure in test ${n} (PI_WEB_INJECT_FAIL)`);
 });
 
 // Tool calls are folded under "N messages · M tool call(s)" once a turn ends; open it so the tool block is on screen.
