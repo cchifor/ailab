@@ -90,6 +90,54 @@ class RouterMessagesPayload(unittest.TestCase):
         self.assertEqual(out["messages"][1]["content"][0]["input"], {"cache_control": "data"})
         self.assertEqual(out["messages"][3], {"role": "assistant", "content": "plain"})
 
+    def test_kept_hint_is_a_plain_ephemeral_hint(self):
+        # Anthropic rejects a 1h-TTL breakpoint after a 5m one, and Claude Code's system breakpoints come first.
+        payload = {"model": "sonnet", "max_tokens": 10, "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "a",
+                                          "cache_control": {"type": "ephemeral", "ttl": "1h", "extra": 1}}]},
+        ]}
+        out = run({"op": "payload", "payload": payload})["out"]
+        self.assertEqual(out["messages"][0]["content"][0]["cache_control"], {"type": "ephemeral"})
+
+    def test_null_hint_does_not_take_the_kept_slot(self):
+        payload = {"model": "sonnet", "max_tokens": 10, "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "old", "cache_control": {"type": "ephemeral", "ttl": "1h"}}]},
+            {"role": "assistant", "content": "plain"},
+            {"role": "user", "content": [{"type": "text", "text": "new", "cache_control": None},
+                                         {"type": "tool_result", "tool_use_id": "c", "content": [
+                                             {"type": "text", "text": "x", "cache_control": None}]}]},
+        ]}
+        out = run({"op": "payload", "payload": payload})["out"]
+        self.assertEqual(out["messages"][0]["content"][0]["cache_control"], {"type": "ephemeral"})
+        self.assertNotIn("cache_control", out["messages"][2]["content"][0])
+        self.assertNotIn("cache_control", out["messages"][2]["content"][1]["content"][0])
+
+    def test_input_payload_is_not_modified(self):
+        payload = {"model": "sonnet", "max_tokens": 10, "betas": ["x"], "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "a", "cache_control": {"type": "ephemeral", "ttl": "1h"}},
+                                         {"type": "text", "text": "b", "cache_control": None}]},
+        ]}
+        before = json.dumps(payload, sort_keys=True)
+        r = run({"op": "payload", "payload": payload})
+        # The harness reports the JS input object as it is AFTER the call (the Python dict never reaches node).
+        self.assertTrue(r["inputUnchanged"])
+        self.assertEqual(json.dumps(r["input"], sort_keys=True), before)
+        self.assertNotEqual(json.dumps(r["out"], sort_keys=True), before)
+
+    def test_malformed_hint_is_not_a_hint(self):
+        # Only an object whose type is "ephemeral" is a hint; anything else is removed and leaves the slot to a real one.
+        payload = {"model": "sonnet", "max_tokens": 10, "messages": [
+            {"role": "user", "content": [{"type": "text", "text": "old", "cache_control": {"type": "ephemeral"}}]},
+            {"role": "assistant", "content": "plain"},
+            {"role": "user", "content": [{"type": "text", "text": "a", "cache_control": {}},
+                                         {"type": "text", "text": "b", "cache_control": "x"},
+                                         {"type": "text", "text": "c", "cache_control": {"type": "persistent"}}]},
+        ]}
+        out = run({"op": "payload", "payload": payload})["out"]
+        self.assertEqual(out["messages"][0]["content"][0]["cache_control"], {"type": "ephemeral"})
+        for block in out["messages"][2]["content"]:
+            self.assertNotIn("cache_control", block)
+
     def test_deletes_betas_thinking_metadata_only(self):
         payload = full_payload()
         out = run({"op": "payload", "payload": payload})["out"]

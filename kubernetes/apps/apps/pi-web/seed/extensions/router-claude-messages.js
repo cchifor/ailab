@@ -10,7 +10,9 @@
 //     into that header after these hooks run, so both are cleared;
 //   - without cache hints on system blocks and tool definitions (Claude Code's own system prompt is what
 //     reaches Anthropic). The newest message-level hint STAYS: it caches the history between turns (measured
-//     2026-12-12: ~96% cache reads with it, the history re-sent uncached without). Older message hints are
+//     2026-12-12: ~96% cache reads with it, the history re-sent uncached without), forwarded as a plain {type: "ephemeral"} (no ttl: Anthropic
+//     refuses a 1h breakpoint after a 5m one); only an object with type "ephemeral" counts as a hint (null, {} or a
+//     string is removed and does not take the slot). Older message hints are
 //     removed: Claude Code puts 2 breakpoints on its system blocks and Anthropic allows 4 (Pi adds one);
 //   - without a top-level `thinking` (effort travels as output_config.effort, which Pi sends for these
 //     models because models.json sets compat.forceAdaptiveThinking) and without top-level `metadata`.
@@ -41,8 +43,16 @@ export function routerMessagesPayload(payload) {
   let kept = false;
   const keepNewest = (block) => {
     if (!block || typeof block !== "object" || !("cache_control" in block)) return;
-    if (kept) delete block.cache_control;
-    else kept = true;
+    // Only an object with type "ephemeral" is a hint. Anything else (null, undefined, {}, a string, another type) is
+    // dropped and leaves the slot for a real one.
+    const hint = block.cache_control;
+    const real = hint !== null && typeof hint === "object" && !Array.isArray(hint) && hint.type === "ephemeral";
+    if (!real || kept) delete block.cache_control;
+    else {
+      // Plain ephemeral only: Anthropic refuses a 1h TTL after the 5m system breakpoints, so no ttl or other key.
+      block.cache_control = { type: "ephemeral" };
+      kept = true;
+    }
   };
   const messages = Array.isArray(body.messages) ? body.messages : [];
   for (let i = messages.length - 1; i >= 0; i--) {
