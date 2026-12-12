@@ -105,8 +105,8 @@ spec:
       labels:
         app: llm-router
       annotations:
-        chifor.me/source-commit: cc6d358fbb7a36fc6f7b8bc2b89ff31f777b4d26
-        chifor.me/release: router-0.1.0-20261209-main-cc6d358
+        chifor.me/source-commit: 3e8d8cb767c4240d4cc7925e462596e2ee6e5bb0
+        chifor.me/release: router-0.1.0-20261212-main-3e8d8cb
     spec:
       automountServiceAccountToken: false # the router needs no API access
       tolerations:
@@ -124,7 +124,7 @@ spec:
       # later restarts never overwrite it. Retain this backup while init is present.
       initContainers:
         - name: backup-before-inference-sessions
-          image: registry.chifor.me/llm-router/router@sha256:2083af0ed587ed3e6669f35c3fe08e161f8e3ccea8bd14cb5189f7080e958ca5
+          image: registry.chifor.me/llm-router/router@sha256:feaa36070df5ce54205a70dc16f334a8860b4e9e7c9b5dae80680a1102c5312b
           command: [node, /app/deploy/backup-router.mjs]
           env:
             - {name: ROUTER_BACKUP_LABEL, value: pre-inference-sessions-20261124}
@@ -140,12 +140,14 @@ spec:
             - {name: tmp, mountPath: /tmp}
       containers:
         - name: router
-          # llm-router main cc6d358 (the merge of #216): the live 1a8090ca's #215 plus #206, #207, #208, #209, #210, #211,
-          # #212 and #216 (codexNativeRequired and the required codex-cli-routes plugin). No storage migration. Relay
-          # publication 180486; archive sha256:8107be112e747b4de22079d9d5cb74f5a8a1ff3e6844de02bfddb86ac99877b9; see
-          # relay-router-main-cc6d358-20261209.md. Rollback: revert this change (the previous image
-          # registry.chifor.me/llm-router/router@sha256:a73534357fe296a5ead700dbe09211d54fe6475076eb35e822f49b15b285a89a, source 1a8090ca).
-          image: registry.chifor.me/llm-router/router@sha256:2083af0ed587ed3e6669f35c3fe08e161f8e3ccea8bd14cb5189f7080e958ca5
+          # llm-router main 3e8d8cb (the merge of #217): the live cc6d358 plus Claude over native Messages: clearer /v1/messages
+          # refusals and the 4-breakpoint budget, and provider-claude clientHints, anthropicMessages route declarations and
+          # the required messages-native-routes plugin, inert until set. No storage migration. Relay publication 186103; archive
+          # sha256:0fd57712c13370e9f1587bd05d73057e63536b4babe0ca7dde3c5394e054b5ec; see relay-router-main-3e8d8cb-20261212.md.
+          # Rollback: revert this change (the previous image
+          # registry.chifor.me/llm-router/router@sha256:2083af0ed587ed3e6669f35c3fe08e161f8e3ccea8bd14cb5189f7080e958ca5, source cc6d358),
+          # but only while clientHints and the pool-claude declaration are unset: the previous image refuses both keys.
+          image: registry.chifor.me/llm-router/router@sha256:feaa36070df5ce54205a70dc16f334a8860b4e9e7c9b5dae80680a1102c5312b
           imagePullPolicy: IfNotPresent
           workingDir: /app
           command: [node, dist/apps/router/main.js]
