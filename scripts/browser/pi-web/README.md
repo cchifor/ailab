@@ -55,7 +55,7 @@ Every prompt and name carries a per-run id (`pw-<RUN>`); the working directory i
 | 5 | `/compact` in the test-3 session. A short session answers "Nothing to compact", so the test first gives it history with three turns that each read a ~28 KB file (pi cuts only between messages), then asserts a compaction entry is written with no error, and that a follow-up turn still works. |
 | 6 | `llm-router-codex/gpt-6-astra` answers "Reply with exactly: ok". |
 | 7 | Packages: `/plan` is offered by the slash-command list; the `todo` tool adds `pw-<RUN>` and lists it (haiku). |
-| 8 | Subagent: haiku runs the `scout` agent on a tiny task (list the directory); the run is rendered and completes with the file name in the answer. |
+| 8 | Subagent: haiku is asked to use a subagent (the `scout` agent) to list the directory. pi-web offers two subagent tools and **either passes**: its built-in `Agent` (delegates to a full Pi session; the child's session file lands in the same session folder as the run's own) and pi-subagents' `subagent` (can run detached; its `subagent-artifacts` and `<timestamp>_<session id>` directories sit next to the session file). The call's result must not be an error and the final answer must name the run's marker file. The tool used is printed (`test 8: subagent tool used: ...`) and recorded as a report annotation. |
 | 9 | Restart and resume (`PI_WEB_ALLOW_RESTART=1`): if any other session file under `~/.pi/agent/sessions` was modified in the last 15 minutes the test **skips** and says why. Otherwise it restarts as the runbook's "Restart" says (scale to 0, wait for delete, scale to 1; never `delete pod` or `rollout restart`), waits for Ready, reopens the test-3 session from the sidebar and asks "What was line 7 again?"; the answer must come from the history. |
 
 Replies are asserted through the app's own session API (called from the page, same origin) as well as on screen, so
@@ -83,6 +83,6 @@ fails the run if anything is left. pi-web has no "remove project" action: the ap
 `~/.pi/agent/pi-web-session-state.json`, and the project disappears from the sidebar once it has no sessions. If a run
 is killed, re-run with the id printed at its top and any one cheap test, e.g.
 `PI_WEB_RUN_ID=<RUN> PI_WEB_ONLY='\b2 [A-Z]' PI_WEB_RUN_LIVE_UI_TEST=1 ./run.sh`: its teardown deletes that run's sessions
-through the UI and removes the folders. Files pi-subagents wrote for the run's children (`subagent-artifacts`, the
+through the UI and removes the folders. The child session files written by `Agent` are deleted like any session of the run; files pi-subagents wrote for its children (`subagent-artifacts`, the
 `<timestamp>_<session id>` directory) are removed with the run folder; the children's result archive under the
 pod's `/tmp/pi-subagents-uid-1000` is ephemeral and left to the pod.
