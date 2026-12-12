@@ -71,6 +71,7 @@ class Close(unittest.TestCase):
         w.call = lambda *a, **k: (ev.append(("call",) + a[2:5]), (0, {"op": a[2]}))[1]
         w.end_sso = lambda uid: ev.append(("sso", uid))
         w.emit = lambda obj: None
+        w.admin_slot_installations = lambda: []
 
     def order(self):
         return [e[0] if e[0] != "revoke" else ("revoke-admin" if e[1] == ADMIN_SUBJECT else "revoke-tester")
@@ -84,6 +85,36 @@ class Close(unittest.TestCase):
                                         "sso", "sso"])
         self.assertIn(("call", "revoke-agent", "ailab-k8s-3", AGENT["workerId"]), self.events)
         self.assertEqual(self.lease.released, [me])
+
+    def test_close_resets_every_widened_slot_after_the_agents_and_before_the_admin(self):
+        w, ev = self.w, self.events
+        w.admin_slot_installations = lambda: ["cc741145-f21b-4254-bda5-a901a23fff55", "not-a-pinned-installation"]
+        state = {"op": "slot-state", "perSlot": True, "slots": [
+            {"slot": "relay-cc741145-s00", "mode": "relay", "hosts": [], "search": False},
+            {"slot": "relay-cc741145-s01", "mode": "internet", "hosts": [], "search": True},
+            {"slot": "relay-cc741145-s02", "mode": "listed", "hosts": ["hnrss.org"], "search": False},
+            {"slot": "relay-cc741145-s03", "mode": "relay", "hosts": [], "search": False},
+            {"slot": "relay-cc741145-s04", "mode": "relay", "hosts": [], "search": True}]}
+
+        def call(*a, **k):
+            ev.append(("call",) + a[2:6])
+            return (0, state) if a[2] == "slot-state" else (0, {"op": a[2]})
+        w.call = call
+        self.assertEqual(w.close_window(), 0)
+        calls = [e[1:] for e in ev if e[0] == "call"]
+        self.assertEqual(calls[1:], [("slot-state", "ailab-k8s-4"),
+                                     ("slot-access", "ailab-k8s-4", "1", "relay-only"),
+                                     ("slot-access", "ailab-k8s-4", "2", "relay-only"),
+                                     ("slot-access", "ailab-k8s-4", "4", "relay-only")])
+        order = self.order()
+        self.assertLess(len(order) - order[::-1].index("undone"), order.index("revoke-admin"))
+        first_slot = next(i for i, e in enumerate(ev) if e[0] == "call" and e[1] == "slot-state")
+        self.assertLess(max(i for i, e in enumerate(ev) if e[0] == "undone"), first_slot)
+        self.assertLess(first_slot, next(i for i, e in enumerate(ev) if e == ("revoke", ADMIN_SUBJECT)))
+
+    def test_no_slot_edit_means_no_slot_call(self):
+        self.w.close_window()
+        self.assertEqual([e for e in self.events if e[0] == "call" and e[1].startswith("slot")], [])
 
     def test_close_never_holds_past_the_windows_hard_end(self):
         hard_end = int(time.time() + 300)
@@ -193,12 +224,31 @@ class CallScript(unittest.TestCase):
                 sent.append((method, path, payload))
                 return 202, {"jobId": "11111111-1111-4111-8111-111111111111", "name": payload["name"],
                              "installationId": "cc741145-f21b-4254-bda5-a901a23fff55", "state": "running",
-                             "slot": payload.get("slot")}
+                             "slot": None, "requestedSlot": payload.get("slot")}
         rc, out = self.c.add_agent(C(), "cc741145-f21b-4254-bda5-a901a23fff55",
                                    "22222222-2222-4222-8222-222222222222", 0, slot=2)
         self.assertEqual(rc, 0, out)
         self.assertEqual(sent[0][2]["name"], "pw-web-s02")
         self.assertEqual(sent[0][2]["slot"], "relay-cc741145-s02")
+
+    def test_slotted_add_agent_refuses_a_job_that_does_not_name_the_slot(self):
+        class C:  # a hub that ignored the slot (renderer 5) answers without requestedSlot
+            def api(self, method, path, payload=None):
+                return 202, {"jobId": "11111111-1111-4111-8111-111111111111", "name": payload["name"],
+                             "installationId": "bb258def-09c2-43fd-a206-55f01b21577c", "state": "queued"}
+        rc, out = self.c.add_agent(C(), "bb258def-09c2-43fd-a206-55f01b21577c",
+                                   "22222222-2222-4222-8222-222222222222", 0, slot=1)
+        self.assertEqual(rc, 1)
+        self.assertIn("error", out)
+
+    def test_a_refused_search_edit_reports_the_egress_edit_took_effect(self):
+        class C:
+            def api(self, method, path, payload=None):
+                return (200, {}) if path.endswith("/egress") else (503, {"code": "unavailable"})
+        rc, out = self.c.slot_access(C(), "cc741145-f21b-4254-bda5-a901a23fff55", 1, "web-full",
+                                     "22222222-2222-4222-8222-222222222222")
+        self.assertEqual(rc, 1)
+        self.assertTrue(out["egressApplied"])
 
     def test_slot_access_puts_egress_then_search_with_derived_operation_ids(self):
         sent = []

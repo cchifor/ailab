@@ -314,6 +314,23 @@ def undone_agents() -> list[dict]:
     return json.loads(out or "[]")
 
 
+def admin_slot_installations() -> list[str]:
+    """Every installation whose slot access (egress or search) relay-e2e-admin has edited: the ONLY ones close resets."""
+    out = psql(
+        "SELECT coalesce(json_agg(DISTINCT i), '[]') FROM ("
+        "SELECT installation_id::text AS i FROM cluster_egress_operations "
+        "WHERE actor_id = (SELECT id FROM users WHERE subject=:'subject') UNION "
+        "SELECT installation_id::text FROM cluster_slot_search_operations "
+        "WHERE actor_id = (SELECT id FROM users WHERE subject=:'subject')) x",
+        subject=ADMIN_SUBJECT)
+    return json.loads(out or "[]")
+
+
+def widened(s: dict) -> bool:
+    """A slot that gives its agent more than Relay only with search off (the owner's default)."""
+    return s.get("mode") != "relay" or bool(s.get("hosts")) or s.get("search") is not False
+
+
 # ---------------------------------------------------------------- the Lease
 # relay_operator_session's fenced protocol (resourceVersion-conditioned writes, expires-at annotation), which the
 # reaper's lease.py shares, on this window's own Lease. The holder name carries the hard end: "<kind>-<hex>-<epoch>".
@@ -598,7 +615,49 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
         rc = rc or 1
         log("agents not fully deleted yet: run `close` again (revoking the admin below still withdraws their "
             "authority; Relay finishes the teardown on its own)")
-    # 3. the admin last: nothing it approved may outlive the window
+    # 3. slot access back to Relay only, search off, on every pinned installation the admin edited: a window that
+    #    widened a slot must not leave it widened. After the agents, so no slot is occupied. The reaper cannot do
+    #    this (slot access is definition state; only the API and then the tool change it): close after the reaper.
+    def reset_slots():
+        nonlocal rc
+        edited = sorted(names[i] for i in admin_slot_installations() if i in names)
+        if not edited:
+            return []
+        c = admin_creds()
+        if role_of(ADMIN_SUBJECT) != "admin":
+            grant(ADMIN_SUBJECT, ADMIN_NAME, "admin")
+        done = []
+        for cluster in edited:
+            if not lease.mine(me):
+                raise SystemExit("the Lease is no longer this close's")
+            src, state = call(c["username"], c["password"], "slot-state", cluster)
+            if src != 0:
+                rc = rc or 1
+                done.append({"cluster": cluster, "error": state.get("error") or state.get("status")})
+                continue
+            if not state.get("perSlot"):
+                continue
+            for s in state.get("slots") or []:
+                if not widened(s):
+                    continue
+                n = int(m.group(1)) if (m := re.fullmatch(r"relay-[0-9a-f]{8}-s(\d\d)", str(s.get("slot")))) else -1
+                if n not in range(1, 5):  # never: the canary slot is not editable here; report it
+                    log(f"{cluster} {s.get('slot')} is widened and not an agent slot; not touching it")
+                    rc = rc or 1
+                    continue
+                if not lease.mine(me):
+                    raise SystemExit("the Lease is no longer this close's")
+                arc, out = call(c["username"], c["password"], "slot-access", cluster, str(n), "relay-only",
+                                "--operation-id", str(uuid.uuid4()))
+                done.append(out)
+                if arc != 0:
+                    rc = rc or 1
+        return done
+    report["slotsReset"] = step("slot reset", reset_slots)
+    if report["slotsReset"]:
+        log("slot access set back to Relay only: the proxy narrows once the tool applies it "
+            "(relay-connector cluster verify --apply on that cluster); run it now")
+    # 4. the admin last: nothing it approved may outlive the window
     report["admin"] = step("admin revoke", lambda: revoke(ADMIN_SUBJECT))
     if report["admin"] != REVOKED and rc != 7:
         rc = 3

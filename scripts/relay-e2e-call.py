@@ -63,7 +63,7 @@ AGENT_NAME = "pw-validate-1"
 EXPECTED_NAME = "relay-e2e-admin (automation)"
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 JOB_FIELDS = ("jobId", "installationId", "workerId", "grantId", "channelId", "name", "state", "attempt", "slot",
-              "failure", "createdAt", "updatedAt", "templateId")
+              "requestedSlot", "failure", "createdAt", "updatedAt", "templateId")
 SLOT_FIELDS = ("slot", "mode", "hosts", "checkPending")
 AGENT_FIELDS = ("workerId", "name", "grantId", "slot", "channelId", "state", "authorityWithdrawnAt", "deletedAt",
                 "pendingOperationIds")
@@ -112,7 +112,7 @@ def add_agent(c, installation: str, op_id: str, wait_s: int, slot: int | None = 
         return 1, {"op": "add-agent", "status": st, "error": job if isinstance(job, dict) else None}
     out = {"op": "add-agent", "status": st, "replayed": job.get("replayed"), "job": pick(job, JOB_FIELDS)}
     if job.get("installationId") != installation or job.get("name") != name or \
-            (slot is not None and job.get("slot") not in (None, body["slot"])):
+            (slot is not None and job.get("requestedSlot") != body["slot"]):
         out["error"] = "the job is not the pinned installation and name"
         return 1, out
     deadline = time.monotonic() + wait_s
@@ -141,8 +141,8 @@ def slot_access(c, installation: str, n: int, preset: str, op_id: str) -> tuple[
     st2, s = c.api("PUT", f"/api/clusters/{installation}/slots/{slot}/search",
                    {"operationId": str(uuid.uuid5(base, "search")), "enabled": want["search"]})
     out["searchStatus"] = st2
-    if st2 != 200:
-        out["error"] = s if isinstance(s, dict) else None
+    if st2 != 200:  # the egress edit DID take effect: the slot is half set; run the same preset again
+        out.update(egressApplied=True, error=s if isinstance(s, dict) else None)
         return 1, out
     return 0, out
 
