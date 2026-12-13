@@ -85,7 +85,10 @@ TENANT_CLAIM = "https://platform/tenant_id"  # internal_token.py:38
 # charts/gatekeeper/values.yaml:154 sets INTERNAL_TOKEN_TTL_SECONDS=300; internal_token.py:184 clamps.
 MAX_TTL_SECONDS = 300
 GRANT_CLIENT_CREDENTIALS = "client_credentials"
-DEFAULT_TENANT = "phase4-probe"
+# The operator tenant. Gatekeeper's tenant allowlist (platform #3622) lets a client with no
+# `tenants` and no pin mint only for this tenant, and svc-harness has neither; a literal
+# probe value such as "phase4-probe" is refused once the allowlist enforces.
+DEFAULT_TENANT = "00000000-0000-0000-0000-000000000001"
 
 TOKEN_NAMES = ("harness", "wrong_aud", "alt_sa", "held")
 _TOKEN_SHAPE = re.compile(r"^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+\.[A-Za-z0-9_-]*$")
