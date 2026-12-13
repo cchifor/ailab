@@ -8,7 +8,8 @@ number below is safe only while it exceeds that cap, because each one assumes th
   - the leaked-buildx idle threshold (a script default only);
   - the job-boundary reaper's floor, which reads the same value (its fallback must be the role's);
   - cloud-power's drain deadline for the cloud pool: the job timeout + 15 min (ADR 0032, "no drain cap below
-    the job timeout").
+    the job timeout");
+  - Gitea's own cap on a running task ([actions] ENDLESS_TASK_TIMEOUT), which is at least the timeout.
 The timeout itself must fit the longest job the pools run: relay's cluster-e2e-lifecycle, bounded at 250
 min, plus its 5-min post-step budget. Every group_vars/host_vars override of these is checked the same way.
 Fixture cases prove the checks fail when a value is moved below the timeout.
@@ -169,6 +170,16 @@ class JobTimeout(unittest.TestCase):
         fallback = re.findall(r'os\.environ\.get\("DRAIN_MAX_SEC", "(\d+)"\)', app)
         self.assertEqual(len(fallback), 1)
         self.assertGreaterEqual(int(fallback[0]), need, "app.py DRAIN_MAX_SEC fallback")
+
+    def test_gitea_lets_a_task_run_as_long_as_the_runners_do(self):
+        # Gitea fails a task running longer than [actions] ENDLESS_TASK_TIMEOUT (default 3h), whatever the
+        # runner allows: below the job timeout it is the real cap.
+        docs = yaml.safe_load_all((REPO / "kubernetes/apps/apps/gitea/gitea.yaml").read_text(encoding="utf-8"))
+        hr = [d for d in docs if d and d.get("kind") == "HelmRelease"]
+        self.assertEqual(len(hr), 1)
+        endless = hr[0]["spec"]["values"]["gitea"]["config"]["actions"].get("ENDLESS_TASK_TIMEOUT", "3h")
+        longest = max(seconds(v["gitea_runner_job_timeout"]) for _, v in effective_vars())
+        self.assertGreaterEqual(seconds(endless), longest, "ENDLESS_TASK_TIMEOUT vs gitea_runner_job_timeout")
 
 
 class Fixtures(unittest.TestCase):
