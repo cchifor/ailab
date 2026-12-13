@@ -676,7 +676,8 @@ spec:
             cpu: 250m
             memory: 512Mi
           # 2560Mi: B0's git processes (receive, fetch, maintenance; prlimit 512M soft / 1G hard each) beside Node. To be
-          # set from the v0.22.0 acceptance measurement of peak tree RSS (owner decision 2026-12-12).
+          # confirmed by the v0.22.1 post-roll measurement of peak tree RSS (owner decision 2026-12-12; v0.22.0 never rolled);
+          # the 512Mi request is revisited with it.
           limits:
             cpu: '2'
             memory: 2560Mi

@@ -32,7 +32,9 @@ kind: Component
 # (its hashes and routerKeyRotation). The Pi harness, node, hub CA and holder profiles are unchanged: the
 # seeded template keeps its executable pin and model policy; its adapter pin moves to the new
 # relay-terminal-adapter and its instructions move to the built-in researcher revision 4.
-# Terminal base (git, curl): a607e6a4704e (was 5cc83fdadd69).
+# Terminal base (git, curl): the worker-runtime-base image digest (the receipt's piTerminalRuntime.baseImage),
+# a607e6a4704e, was 5cc83fdadd69 at v0.21.1 (its receipt, run 186417); the v0.21.1 header's "fffb09c64cc4" was
+# v0.21.0's base, carried over without the v0.21.1 rebuild.
 # This file feeds NEW pairings and `revise` to the hub's current release (relay #917): an installation keeps
 # the renderer, lifetime, images and runtime digest of its definition until an administrator revises it.
 # Workspace archives, the hub git remote and Router key rotation need a runtime of 0.22.0 or later, so
