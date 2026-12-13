@@ -59,12 +59,15 @@ export const listDir = (exec, dir) => exec(`if [ -d ${dir} ]; then ls -1A ${dir}
 // Returns counts and hashes only, never a path. opts.state/cwdRoot/sessions/lockWaitMs exist for the offline checks.
 const STATE_SCRIPT = readFileSync(new URL('./state-script.cjs', import.meta.url), 'utf8').replace(/\r\n/g, '\n');
 const sq = v => `'${String(v).replace(/'/g, `'\\''`)}'`;
-export function cleanProjectOrder(exec, {mode, mark = '', dry = false, state, cwdRoot, sessions, lockWaitMs} = {}) {
+export function cleanProjectOrder(exec, {mode, mark = '', dry = false, state, cwdRoot, sessions, lockWaitMs, staleMs, holdMs, lockfile} = {}) {
   const env = [`PW_MODE=${sq(mode)}`, `PW_MARK=${sq(mark)}`, `PW_DRY=${dry ? 1 : 0}`];
   if (state) env.push(`PW_STATE=${sq(state)}`);
   if (cwdRoot) env.push(`PW_CWD_ROOT=${sq(cwdRoot)}`);
   if (sessions) env.push(`PW_SESSIONS=${sq(sessions)}`);
   if (lockWaitMs !== undefined) env.push(`PW_LOCK_WAIT_MS=${lockWaitMs}`);
+  if (lockfile) env.push(`PW_LOCKFILE_MODULE=${sq(lockfile)}`);
+  if (staleMs) env.push(`PW_LOCK_STALE_MS=${staleMs}`);
+  if (holdMs) env.push(`PW_TEST_HOLD_MS=${holdMs}`);
   const b64 = Buffer.from(STATE_SCRIPT).toString('base64');
   let raw;
   try {

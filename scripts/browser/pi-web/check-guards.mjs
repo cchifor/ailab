@@ -1,12 +1,13 @@
 // Offline proof of the fail-closed behaviour, with fake runners. It never contacts the cluster.
 //   docker compose run --rm --no-deps tests node check-guards.mjs     (or: node check-guards.mjs)
 import assert from 'node:assert/strict';
-import {execFileSync} from 'node:child_process';
-import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, statSync, rmSync} from 'node:fs';
+import {execFileSync, spawn} from 'node:child_process';
+import {createRequire} from 'node:module';
+import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, statSync, rmSync, utimesSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import {join} from 'node:path';
 import {createHash} from 'node:crypto';
-import {scanActivity, restartThroughZero, cleanProjectOrder} from './guards.mjs';
+import {scanActivity, restartThroughZero, cleanProjectOrder as cleanReal} from './guards.mjs';
 import {cleanup, RUN, MARK, CWD, SESSION_DIR} from './support.mjs';
 
 // What the in-pod state script prints when it succeeded (counts and hashes only, never paths).
@@ -93,6 +94,8 @@ await run('c3 pod says the folder is still there -> failure', async () => {
 });
 
 // (d) the projectOrder step: the real in-pod script, run on a temporary copy of a state file with node (no cluster).
+// In the pod the script loads the app's own proper-lockfile; here the same version from node_modules.
+const cleanProjectOrder = (exec, o) => cleanReal(exec, {lockfile: createRequire(import.meta.url).resolve('proper-lockfile'), ...o});
 const root = mkdtempSync(join(tmpdir(), 'pw-state-'));
 // The command is ~8 KB; Git Bash on Windows truncates a `sh -c` argument near that size, so it goes through a file.
 const sh = s => { const f = join(root, 'cmd.sh'); writeFileSync(f, s); return execFileSync('sh', [f], {encoding: 'utf8'}).trim(); };
@@ -194,6 +197,53 @@ await run('d11 a state that is not an object / projectOrder not a list -> fails 
   const t = mkState('d11', [pw('rmine')]);
   writeFileSync(t.file, JSON.stringify({version: 1, revision: 1, projectOrder: 'x'}));
   assert.throws(() => cleanProjectOrder(sh, {mode: 'run', mark: 'pw-rmine', ...t.opts}), /./);
+});
+
+// The app's own lock library (proper-lockfile 4.1.2, the version in the pod), with the app's options.
+const lockfile = createRequire(import.meta.url)('proper-lockfile');
+const APP_LOCK = {realpath: false, stale: 2000}; // stale is 10 s in the app; 2 s is the library's minimum, used to keep the checks short
+const startScript = (t, extra = {}) => {
+  let cmd;
+  cleanProjectOrder(s => { cmd = s; return '{"ok":true,"remaining":0,"hashBefore":"a","hashAfter":"a"}'; }, {mode: 'run', mark: 'pw-rmine', staleMs: 2000, ...extra, ...t.opts});
+  const f = join(t.dir, 'cmd.sh'); writeFileSync(f, cmd);
+  const child = spawn('sh', [f]);
+  let err = '', out = '';
+  child.stderr.on('data', d => { err += d; }); child.stdout.on('data', d => { out += d; });
+  const done = new Promise(res => child.on('close', code => res({code, err, out})));
+  return {done};
+};
+await run('d12 the script holds the app\'s lock with the library\'s heartbeat: while it works past the stale time, the app cannot take the lock', async () => {
+  const t = mkState('d12', [pw('rmine'), OWN]);
+  const job = startScript(t, {holdMs: 3500});
+  await new Promise(r => setTimeout(r, 2800)); // longer than the stale time: without a heartbeat the lock would be reclaimable now
+  await assert.rejects(lockfile.lock(t.file, {...APP_LOCK, retries: 0}), e => e.code === 'ELOCKED');
+  const res = await job.done;
+  assert.equal(res.code, 0, res.err);
+  assert.deepEqual(read(t.file).projectOrder, [OWN]);
+  assert.ok(!existsSync(t.file + '.lock'), 'our lock is released');
+});
+await run('d13 the lock is taken over while the script works (compromised) -> nothing written, the other holder\'s lock is left', async () => {
+  const t = mkState('d13', [pw('rmine'), OWN]);
+  const before = readFileSync(t.file, 'utf8');
+  const job = startScript(t, {holdMs: 3500});
+  await new Promise(r => setTimeout(r, 1000));
+  rmSync(t.file + '.lock', {recursive: true}); // somebody removes it and takes their own
+  const release = await lockfile.lock(t.file, {...APP_LOCK, retries: 0});
+  const res = await job.done;
+  assert.notEqual(res.code, 0);
+  assert.match(res.err, /lock/i);
+  assert.equal(readFileSync(t.file, 'utf8'), before);
+  assert.ok(existsSync(t.file + '.lock'), 'the other holder\'s lock must still be there');
+  await release();
+});
+await run('d14 a stale lock of a dead holder is reclaimed the way the app does, then the write goes through', async () => {
+  const t = mkState('d14', [pw('rmine'), OWN]);
+  mkdirSync(t.file + '.lock');
+  const old = new Date(Date.now() - 60000);
+  utimesSync(t.file + '.lock', old, old);
+  const res = await startScript(t).done;
+  assert.equal(res.code, 0, res.err);
+  assert.deepEqual(read(t.file).projectOrder, [OWN]);
 });
 rmSync(root, {recursive: true, force: true});
 

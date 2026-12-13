@@ -207,7 +207,7 @@ export async function cleanup(browser, extraIds = [], {exec = pod} = {}) {
   // (while a session exists the sidebar would add the entry back); the browser pages are closed by now.
   if (gone) await step('remove the run\'s entry from projectOrder', () => cleanProjectOrder(exec, {mode: 'run', mark: MARK}));
   if (problems.length) {
-    problems.push(`CLEANUP NOT VERIFIED for run ${RUN}. By hand: delete the run's sessions in the pi-web UI, then in the pi-web pod remove ${SESSION_DIR} (rmdir -- ./--home-node-pi-cwd-${MARK}-- inside ${SESSIONS}) and ${CWD}. Or re-run with PI_WEB_RUN_ID=${RUN}. The projectOrder entry: node state-cleanup.mjs --run ${MARK} --execute (README, "projectOrder").`);
+    problems.push(`CLEANUP NOT VERIFIED for run ${RUN}. By hand: delete the run's sessions in the pi-web UI, then in the pi-web pod remove ${SESSION_DIR} (rmdir -- ./--home-node-pi-cwd-${MARK}-- inside ${SESSIONS}) and ${CWD}. Or re-run with PI_WEB_RUN_ID=${RUN}. The projectOrder entry: docker compose run --rm --no-deps tests node state-cleanup.mjs --run ${MARK} --execute (README, "projectOrder").`);
   }
   return problems;
 }

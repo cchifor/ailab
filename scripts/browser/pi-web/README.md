@@ -95,23 +95,23 @@ pod's `/tmp/pi-subagents-uid-1000` is ephemeral and left to the pod.
 `PI_WEB_INJECT_FAIL=<n>` makes test `<n>` fail at its start. With `PI_WEB_ONLY='\b[345] '` and `PI_WEB_INJECT_FAIL=4`, test 4
 fails, tests 3 and 5 still pass (the test-3 session survives a failure), and the teardown then cleans and verifies the
 run. `PI_WEB_INJECT_FAIL=teardown` makes the teardown report a failure, to check that the run's exit code is non-zero.
-`node check-guards.mjs` (`npm run check`) proves the fail-closed helpers offline with fake runners.
+`node check-guards.mjs` (`npm run check`, in the compose image: `docker compose run --rm --no-deps tests sh -c 'npm ci --ignore-scripts && node check-guards.mjs'`) proves the fail-closed helpers offline with fake runners.
 
 ## projectOrder
 
-How pi-web handles `~/.pi/agent/pi-web-session-state.json` (read from its server code): every change runs under a `proper-lockfile` lock (a `<file>.lock` directory), re-reads the file, bumps `revision` by one, writes `JSON.stringify(state, null, 2)` to a temp file next to it (mode 0600, fsync) and renames it over the file; the read cache is keyed on mtime, size and inode, so a rename is seen at once. It has no API that removes a project. `state-script.cjs` does the same from inside the pod: it takes the same lock (and fails closed if it is held), changes only `projectOrder` and `revision` (an empty `projectOrder` is left out, as the app does), writes atomically, reads the file back, and prints counts and hashes only, never a path. The check fails the run when an entry is still there or when the entries that had to stay changed (a sha256 over them, before and after).
+How pi-web handles `~/.pi/agent/pi-web-session-state.json` (read from its server code): every change runs under a `proper-lockfile` lock (`<file>.lock`; stale after 10 s, so the library refreshes it while it is held), re-reads the file, bumps `revision` by one, writes `JSON.stringify(state, null, 2)` to a temp file next to it (mode 0600, fsync) and renames it over the file; the read cache is keyed on mtime, size and inode, so a rename is seen at once. It has no API that removes a project. `state-script.cjs` does the same from inside the pod, with the app's own `proper-lockfile` (from `/app/node_modules`) and the app's options, so it has the same heartbeat, stale-lock reclaim and compromise detection: if the lock is held it fails closed, if it is lost mid-way nothing is written. It changes only `projectOrder` and `revision` (an empty `projectOrder` is left out, as the app does), writes atomically, reads the file back, and prints counts and hashes only, never a path. The check fails the run when an entry is still there or when the entries that had to stay changed (a sha256 over them, before and after). `npm run check` proves this offline against the same library version, including a holder that outlives the stale time and a lock taken over mid-way.
 
 `teardown.mjs` runs it for the run's own entry (`/home/node/pi-cwd/pw-<RUN>`) after everything else is verified gone; if it cannot, the run fails with `CLEANUP NOT VERIFIED` and the command to run by hand:
 
 ```sh
-node state-cleanup.mjs --run pw-<RUN> --execute      # needs node and kubectl (context admin@ai), no browser
+docker compose run --rm --no-deps tests node state-cleanup.mjs --run pw-<RUN> --execute   # kubeconfig as for run.sh (PI_WEB_KUBECONFIG)
 ```
 
 **One-time cleanup of leftovers** from runs before this step existed (2026-12-13, the run that added it removed 25 such entries): every entry that is exactly `/home/node/pi-cwd/pw-<id>` and whose working directory and session folder no longer exist. Anything else, including a path that merely contains `/pi-cwd/pw-`, an entry of a run in progress, and the owner's entries, is left alone. Dry run first (the default), then `--execute`:
 
 ```sh
-node state-cleanup.mjs --leftovers               # dry run: counts and the hash of the entries that stay
-node state-cleanup.mjs --leftovers --execute     # writes; prints before/after hash (must say MATCH)
+docker compose run --rm --no-deps tests node state-cleanup.mjs --leftovers               # dry run: counts and the hash of the entries that stay
+docker compose run --rm --no-deps tests node state-cleanup.mjs --leftovers --execute     # writes; prints before/after hash (must say MATCH)
 ```
 
 Run it only while no other run of the suite is in progress (take the team's suite lock if there is one); it is safe against the app's own writes (lock plus atomic rename), but a second run's cleanup would race for the same lock.

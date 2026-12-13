@@ -1,7 +1,8 @@
 // Remove test entries from `projectOrder` of pi-web's session UI state file, by hand. Needs only node and kubectl
-// (no browser). The work is state-script.cjs, run in the pod under the app's own lock (see its header).
-//   node state-cleanup.mjs --run pw-<run id> [--execute]   one run's entry (the suite does this itself at the end)
-//   node state-cleanup.mjs --leftovers [--execute]         every /home/node/pi-cwd/pw-<id> entry left by older runs
+// (no browser); run it in the suite's compose image: docker compose run --rm --no-deps tests node state-cleanup.mjs ...
+// The work is state-script.cjs, run in the pod under the app's own lock (see its header).
+//   state-cleanup.mjs --run pw-<run id> [--execute]   one run's entry (the suite does this itself at the end)
+//   state-cleanup.mjs --leftovers [--execute]         every /home/node/pi-cwd/pw-<id> entry left by older runs
 // Without --execute it is a dry run. It prints counts and hashes only, never a path. Entries whose working directory or
 // session folder still exists (a run in progress) and anything that is not exactly a run path are left alone.
 import {execFileSync} from 'node:child_process';
