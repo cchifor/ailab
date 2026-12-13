@@ -208,6 +208,12 @@ gitea_runner_reap_keep_label_re: '^(io\.dsh\.conductor\.image-pin|ci\.keep)$'
 # job's k3d cluster or registry only over the network, never touching its containers. relay names both per
 # run and recreates them on a name clash. false = k3d follows gitea_runner_reap_mode like everything else;
 # mode `off` stops this too.
+# Not on a host with a co-located GitHub agent (gitea_runner_cleanup_peer_services other than `none`): there
+# docker_candidates drops every container without a compose working_dir or a workdir bind mount BEFORE the
+# k3d selection runs, and a k3d container has neither, so k3d cleanup is a no-op. The 24/7 pool and the
+# cloud runners have no peer (the GitHub agent was retired 2026-10-12), so it applies on all of them.
+# Units that stay (kept in use, or refused by the final check) show as
+# gitea_runner_reap_last_k3d_kept{reason=...}; a count that stays above 0 is a leftover that stays.
 gitea_runner_reap_k3d_orphans: true
 
 # Health beacon → node_exporter textfile collector (its OWN file/metrics; does NOT collide with the

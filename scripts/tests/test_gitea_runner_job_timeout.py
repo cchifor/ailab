@@ -62,7 +62,8 @@ def effective_vars():
     each group (more combinations than the inventory has, which only makes the check stricter)."""
     defaults = load(ROLE / "defaults/main.yml")
     yield "defaults", defaults
-    hosts = sorted((REPO / "ansible/host_vars").glob("ci-runner-*.yml"))
+    hosts = sorted(f for prefix in ("ci-runner-", "cloud-ci-")      # the cloud runners' host_vars, if any are added
+                   for f in (REPO / "ansible/host_vars").glob(f"{prefix}*.yml"))
     for g in RUNNER_GROUPS:
         gv = {**defaults, **load(REPO / "ansible/group_vars" / g)}
         yield g, gv

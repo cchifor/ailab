@@ -538,6 +538,21 @@ def docker_snapshot():
 # 2026-12-12), holding anonymous volumes (a k3s node's whole image store, a registry's pushed images).
 K3D_NAME_RE = re.compile(r"^k3d-[A-Za-z0-9][A-Za-z0-9_.-]*$")
 DEFAULT_NETWORKS = frozenset(("bridge", "host", "none"))
+# Why a k3d unit was not removed this tick (the `reason` label of gitea_runner_reap_last_k3d_kept): a unit
+# that stays on the host tick after tick (a stale endpoint on its network, a member created and never
+# started) would otherwise be silent. in_use = kept whole by k3d_select (a member is not a leftover, or
+# shares a network with a container that is not one); snapshot_mismatch = the two snapshots disagreed;
+# the rest are the final check's.
+K3D_KEPT_REASONS = ("in_use", "snapshot_mismatch", "listing_failed", "new_member", "inspect_failed",
+                    "foreign_endpoint", "restarted", "too_young", "labels_changed", "joined_network")
+# Removal budget (docker rm -f -v deletes a k3s node's anonymous image-store volume synchronously, often tens
+# of GB): each container gets its own `docker rm`, so one failure does not hide the others' outcome. The
+# whole tick is bounded from outside by reclaim.sh (`timeout -k 5 60`, under the unit's TimeoutStartSec=120),
+# so no removal is started after K3D_RM_TICK_SEC (55 s) from the start of the tick, and each one's timeout
+# is the smaller of K3D_RM_EACH_SEC (50 s) and what is left of that budget. A CLI killed by its timeout
+# leaves dockerd removing; the half-removed unit is judged afresh, fail closed, on the next tick.
+K3D_RM_EACH_SEC = 50
+K3D_RM_TICK_SEC = 55
 
 
 def k3d_unit(c):
@@ -612,7 +627,7 @@ def k3d_groups(leftovers, containers, networks):
 
 
 def k3d_final_check(units, ids, nets, prev, e_epoch):
-    """None when the group may be removed NOW, else why not. Runs immediately before its `docker rm`, because
+    """None when the group may be removed NOW, else (reason code, why not); the codes are K3D_KEPT_REASONS. Runs immediately before its `docker rm`, because
     by then the second snapshot is a whole inventory old, and a job could have restarted a member, added
     one, or attached a container to its network since. Membership first, then the networks, then the
     members themselves, so the last read is the one closest to the rm. What is left is the time between
@@ -624,9 +639,9 @@ def k3d_final_check(units, ids, nets, prev, e_epoch):
             continue
         out = run([DOCKER, "ps", "-aq", "--no-trunc", "--filter", f"label=k3d.cluster={uname}"], timeout=10)
         if out is None:
-            return f"listing k3d cluster {uname} failed"
+            return "listing_failed", f"listing k3d cluster {uname} failed"
         if set(out.split()) - want:
-            return f"k3d cluster {uname} has a member the snapshots did not see"
+            return "new_member", f"k3d cluster {uname} has a member the snapshots did not see"
     if nets:
         raw = run([DOCKER, "network", "inspect"] + list(nets), timeout=10)
         try:
@@ -635,10 +650,10 @@ def k3d_final_check(units, ids, nets, prev, e_epoch):
             items = None
         if not isinstance(items, list) or not all(isinstance(n, dict) and valid_network(n) for n in items) \
                 or sorted(n["Name"] for n in items) != sorted(nets):
-            return "a network of the group did not inspect"
+            return "inspect_failed", "a network of the group did not inspect"
         for n in items:
             if set(n["Containers"]) - want:
-                return f"network {n['Name']} has an endpoint outside the group"
+                return "foreign_endpoint", f"network {n['Name']} has an endpoint outside the group"
     raw = run([DOCKER, "inspect"] + list(ids), timeout=10)
     try:
         items = json.loads(raw) if raw is not None else None
@@ -646,17 +661,17 @@ def k3d_final_check(units, ids, nets, prev, e_epoch):
         items = None
     if not isinstance(items, list) or not all(isinstance(c, dict) and valid_container(c) for c in items) \
             or sorted(c["Id"] for c in items) != sorted(ids):
-        return "a member did not inspect"
+        return "inspect_failed", "a member did not inspect"
     for c in map(container_view, items):
         p = prev[c["id"]]
         if (c["started_raw"], c["restarts"]) != (p["started_raw"], p["restarts"]):
-            return f"{c['name']} was (re)started since the snapshot"
+            return "restarted", f"{c['name']} was (re)started since the snapshot"
         if c["created"] is None or c["started"] is None or not (c["created"] < e_epoch and c["started"] < e_epoch):
-            return f"{c['name']} is not older than the boundary"
+            return "too_young", f"{c['name']} is not older than the boundary"
         if keep_by_label(c["labels"]) or k3d_unit(c) not in units:
-            return f"{c['name']} changed labels"
+            return "labels_changed", f"{c['name']} changed labels"
         if (set(c["networks"]) - DEFAULT_NETWORKS) - set(nets):
-            return f"{c['name']} joined a network since the snapshot"
+            return "joined_network", f"{c['name']} joined a network since the snapshot"
     return None
 
 
@@ -805,6 +820,8 @@ def write_beacon(st, now, mode_num, refused):
       [f'gitea_runner_reap_last_candidates{{kind="{k}"}} {int(cand.get(k, 0))}' for k in kinds])
     g("last_reaped", "Leftovers removed (containers/networks/volumes) or signalled (processes) by the last pass.",
       [f'gitea_runner_reap_last_reaped{{kind="{k}"}} {int(reaped.get(k, 0))}' for k in kinds])
+    g("last_k3d_kept", "k3d units the last pass found and did NOT remove, by reason (a count that stays above 0 is a leftover that stays).",
+      [f'gitea_runner_reap_last_k3d_kept{{reason="{r}"}} {int((lp.get("k3d_kept") or {}).get(r, 0))}' for r in K3D_KEPT_REASONS])
     g("docker_skipped", "1 if the last pass skipped docker because its inventory was incomplete.",
       [f"gitea_runner_reap_docker_skipped {int(bool(lp.get('docker_skipped')))}"])
     g("adopted_48h", "Would-reap objects a later job used, last 48h (the enforce gate).", [f"gitea_runner_reap_adopted_48h {adopted_48h}"])
@@ -842,6 +859,16 @@ def run_pass(st, kind_of_pass, e_boot, b_boot, bt, now, now_boot, mainpid):
     docker_skipped, snapshot = False, None
     k3d_on = MODE == "enforce" or K3D_ORPHANS
     groups, prev = [], {}
+    kept = {r: 0 for r in K3D_KEPT_REASONS}
+    # every container k3d made in EITHER snapshot (and its anonymous volumes): none of them is ever removed
+    # by the generic path below, whatever the unit comparison says, only by the k3d path after its final check
+    k3d_seen, k3d_vols = set(), set()
+
+    def note_k3d(inv):
+        for c in inv[0]:
+            if k3d_unit(c):
+                k3d_seen.add(c["id"])
+                k3d_vols.update(c["volumes"])
     try:
         if over_deadline():
             raise Incomplete("deadline")
@@ -851,6 +878,9 @@ def run_pass(st, kind_of_pass, e_boot, b_boot, bt, now, now_boot, mainpid):
         cand_c, cand_n, cand_v, k3d = docker_candidates(e_epoch, b_epoch, snapshot)
         if not k3d_on:
             k3d = {}
+        else:
+            note_k3d(snapshot)
+        k3d_first, inv = dict(k3d), snapshot
         if MODE == "enforce" or k3d:
             again = docker_snapshot()
             a_c, a_n, a_v, a_k3d = docker_candidates(e_epoch, b_epoch, again)
@@ -861,35 +891,46 @@ def run_pass(st, kind_of_pass, e_boot, b_boot, bt, now, now_boot, mainpid):
             # a unit goes only when both snapshots call it a leftover with the same members, and then only
             # after a final check of its own (k3d_final_check) against the second snapshot
             k3d = {u: ids for u, ids in k3d.items() if a_k3d.get(u) == ids}
+            if k3d_on:
+                note_k3d(again)
+            inv = again
             groups = k3d_groups(k3d, again[0], again[1])
             prev = {c["id"]: c for c in again[0]}
+        if k3d_on:
+            kept["snapshot_mismatch"] += len(set(k3d_first) - set(k3d))
+            kept["in_use"] += len({k3d_unit(c) for c in inv[0] if k3d_unit(c)} - set(k3d_first))
     except Incomplete as e:
         docker_skipped = True
         log(f"docker part of the {kind_of_pass} pass skipped (fail closed): {e}")
         cand_c, cand_n, cand_v, k3d, groups = [], [], [], {}, []
     # A k3d leftover goes only by the k3d path below, with its anonymous volumes (`rm -v`): neither it nor
     # those volumes are candidates of their own, whatever its final check says.
-    k3d_ids = {i for ids in k3d.values() for i in ids}
-    k3d_vols = {v for c in cand_c if c["id"] in k3d_ids for v in c["volumes"]}
     cand_v = [v for v in cand_v if not (v["anonymous"] and v["id"] in k3d_vols)]
     counts.update(container=len(cand_c), network=len(cand_n), volume=len(cand_v))
     for units, ids, nets in groups:
         what = " + ".join(f"k3d {k} {n}" for k, n in units)
-        why = k3d_final_check(units, ids, nets, prev, e_epoch)
+        res = k3d_final_check(units, ids, nets, prev, e_epoch)
+        why = None if res is None else res[1]
         if why is None and not clock_ok(f"removing {what}"):
             docker_skipped = True
             break
         if why is not None:
+            kept[res[0]] += len(units)
             log(f"k3d leftover {what} kept: {why} (final check before removal) {tag}")
             continue
-        ok = run([DOCKER, "rm", "-f", "-v"] + list(ids), timeout=30) is not None
-        # logged after the rm, not before: every log line is a process spawn inside the race window
+        # one rm per container, each with its own outcome (see K3D_RM_EACH_SEC); logged after its rm, not
+        # before: every log line is a process spawn inside the race window
         for i in ids:
+            left = K3D_RM_TICK_SEC - (time.monotonic() - T0)
+            if left < 5:
+                log(f"k3d leftover container {prev[i]['name']} of {what} left for the next tick: removal budget used {tag}")
+                continue
+            ok = run([DOCKER, "rm", "-f", "-v", i], timeout=min(K3D_RM_EACH_SEC, left)) is not None
             log(f"reap k3d leftover container {prev[i]['name']} ({prev[i]['image']}) of {what} {tag}"
                 + ("" if ok else " FAILED"))
-        if ok:
-            reaped["container"] += len(ids)
-    cand_c = [c for c in cand_c if c["id"] not in k3d_ids]
+            if ok:
+                reaped["container"] += 1
+    cand_c = [c for c in cand_c if c["id"] not in k3d_seen]
     if MODE == "enforce" and (cand_c or cand_n or cand_v) and not clock_ok("docker removals"):
         docker_skipped = True
         cand_c, cand_n, cand_v = [], [], []
@@ -913,7 +954,7 @@ def run_pass(st, kind_of_pass, e_boot, b_boot, bt, now, now_boot, mainpid):
     if truncated:
         log(f"process cap {MAX_PROCS} hit on the {kind_of_pass} pass; the rest are picked up by a later pass")
     st["last_pass"] = {"kind": kind_of_pass, "time": now, "candidates": counts, "reaped": reaped,
-                       "docker_skipped": docker_skipped}
+                       "docker_skipped": docker_skipped, "k3d_kept": kept}
     return snapshot
 
 

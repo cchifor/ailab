@@ -331,6 +331,18 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
     dockerd it cannot be zero. Journal: `k3d leftover … kept: <why> (final check before removal)`.
     Named volumes (`k3d-<cluster>-images`) and networks are left to the existing prunes. Journal:
     `reap k3d leftover container …`; `last_reaped{kind="container"}` counts them.
+    Each container is removed with its own `docker rm -f -v <id>` (50 s each, nothing started after 55 s
+    into the tick; the wrapper kills the reaper at 60 s), so a failed one is logged `FAILED` and not
+    counted while the rest are; a half-removed unit is judged afresh, fail closed, on the next tick. Every
+    container k3d made is kept out of the ordinary removal path, also one whose unit was refused (the two
+    snapshots differed). `last_k3d_kept{reason=...}` counts the units a tick found and did not remove
+    (`in_use`, `snapshot_mismatch`, or a final-check reason such as `foreign_endpoint`, `too_young`): a
+    stale `ep-<id>` endpoint on a cluster's network, or a member created and never started, keep a unit
+    every tick, and a count that stays above 0 is that leftover.
+    Not on a host with a co-located GitHub agent (`gitea_runner_cleanup_peer_services` other than `none`):
+    there the ordinary candidate rules drop every container without a compose `working_dir` or a workdir
+    bind mount before the k3d selection runs, and k3d containers have neither, so k3d cleanup does nothing
+    there. No host has such an agent today (retired 2026-10-12).
     The limit above applies: a job using an earlier job's cluster only over the network is not seen
     (relay names its clusters and registries per run and recreates them on a clash). Set the var to false
     to put k3d back under the mode; `gitea_runner_reap_mode: off` stops this too.
