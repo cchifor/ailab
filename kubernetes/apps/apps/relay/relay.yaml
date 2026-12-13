@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.22.1-release-187889
-        chifor.me/source-commit: 8b7953311b65b89925b1b33a403a959b96adea66
+        chifor.me/release: relay-0.22.2-release-188123
+        chifor.me/source-commit: bb75f885a4d93e8cd92eb9ff0ec6f64dced22de2
         backup.velero.io/backup-volumes: data,dumps
     spec:
       automountServiceAccountToken: false
@@ -134,6 +134,31 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
+      # Rollback from v0.22.2 (schema 116): IMAGE-ONLY re-pin of v0.22.1
+      #   sha256:5c08c5b592814eb2370968814ee0b97654d0df1dca1ff9b261fdf30f1ecd9a53 (no restore; 116 stays applied), no
+      #   rotation fence (both know key rotation) and no release-file change (v0.22.1's either way). 116 is additive,
+      #   in one transaction with lock_timeout 10s (read at bb75f885): it CREATEs agent_restores (one restore per new
+      #   agent; forced RLS; no backfill). Its foreign key (tenant_id, installation_id) -> cluster_environments has no
+      #   ON DELETE clause, so it is NO ACTION: deleting an environment that still has agent_restores rows is refused.
+      #   v0.22.1 never deletes an environment: `git grep -iE "delete from \"?cluster_environments"` at 8b795331 finds
+      #   only tests/agent-archives-authority.test.ts:296, nothing in server/, scripts/, packages/ or migrations/, and
+      #   cluster_environments' own foreign keys declare no ON DELETE CASCADE, so no delete cascades into it.
+      #   v0.22.1 starts on schema 116: buildApp checks no schema version (it reads only relay_recovery_fences,
+      #   server/main.ts:172-173), its migrate init applies only its own 001-115 and passes over the 116 row
+      #   (scripts/migrate.ts:10-34), and it never reads or writes agent_restores. REHEARSED 2026-12-13, not
+      #   inferred: on a throwaway PostgreSQL 17 that v0.22.2's migrator took to 116, v0.22.1's migrator exited 0
+      #   leaving 1..116, and its startup recovery check passed. While the database is at 116,
+      #   recovery and fence tooling must be v0.22.2's: v0.22.1's fence, initialize and inventory demand exactly
+      #   1..115 (restore-fence.ts:204-210, 589-597; recovery/external-inventory.ts:71-77) and refuse 116 before any
+      #   write.
+      #   Lost on v0.22.1: Continue in a new agent, and restores in flight. A new agent whose restore has not run gets a
+      #   plain repository on its first git access (no relay/restore, no 503); its agent_restores row stays pending. A
+      #   restore cut by the rollback leaves <repository>.restore(-original) beside the repository; v0.22.2 fails it as
+      #   'interrupted' and removes them at that agent's next git access. Finished restores stay (relay/restore is an
+      #   ordinary branch). Before a roll forward, stop the running agents whose row is still pending: on v0.22.2 their
+      #   next git access seeds the restore, and its forced fetch replaces the branches of the same name they pushed
+      #   on v0.22.1.
+      # Below, the v0.22.1 rollback still applies (at schema 116 once 116 ran, with the recovery caveat above):
       # Rollback from v0.22.1 (schema 115). 109-115 are additive, each in one transaction with lock_timeout 10s (read
       #   at 8b795331): 109/110 CREATE the agent git tables (agent_git_repositories, _pushes, _access, _jobs) and
       #   113 the archive tables (agent_archive_sessions, agent_archives) plus two nullable agent_git_access columns, all
@@ -509,19 +534,19 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.22.1, source 8b7953311b65b89925b1b33a403a959b96adea66.
-      # release v0.22.1 / run 187889; schema 108 -> 115 (migrations 109-115, additive; rollback above). v0.22.1 is
-      # the signed release of the v0.22 content (v0.22.0, run 187681, was published unsigned and never rolled). On the
-      # roll the hub serves the agent git remote and its console (B0, relay #909, #912, #914, #918; RELAY_AGENT_GIT_DIR),
-      # workspace archives and the Saved work console (B1, #920, #921, #923, #924, #926, #928; RELAY_AGENT_ARCHIVE_DIR),
-      # revise (#917) and Router key rotation (#916, #919, #922). Agents use them only with a runtime of 0.22.0 or
-      # later: a pairing made on v0.22.1 (7-day default session) or an environment revised to this release and
-      # applied with `relay-connector cluster verify --apply`. Renderer 6 and minClusterTool 0.21.0 unchanged; seeded
-      # instructions revision 4. Release file and worker images: v0.22.1. This migrate init
+      # Relay v0.22.2, source bb75f885a4d93e8cd92eb9ff0ec6f64dced22de2.
+      # release v0.22.2 / run 188123; schema 115 -> 116 (migration 116, additive; rollback above). v0.22.1 plus B2
+      # restore, hub only (relay #929, #931): an administrator continues an ended agent's saved work in a new agent of
+      # the same environment, whose git remote then holds the earlier agent's branches and, on relay/restore, its
+      # newest workspace copy. Like v0.22.1's git remote and workspace archives (B0, B1), it needs a runtime of 0.22.0
+      # or later: a pairing made on v0.22.1, or an environment revised to it and applied with `relay-connector cluster
+      # verify --apply`; seeded instructions revision 4 already check relay/restore. No runtime, instructions or
+      # renderer change (renderer 6 and minClusterTool 0.21.0 unchanged; nothing to sign). Release file and worker
+      # images: v0.22.1. This migrate init
       # container needs no cluster release; the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
       # egress-proxy, worker-runtime-pi) SIGNED 2026-12-13 13:55Z at v0.22.1, all four verified by the active key (receipts ailab #2336#issuecomment-175829 and relay #930#issuecomment-175831); the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:5c08c5b592814eb2370968814ee0b97654d0df1dca1ff9b261fdf30f1ecd9a53
+      - image: registry.chifor.me/relay/control-plane@sha256:75fb777db3e3d4cdc3f02eb2652138d2f488d3f0c98bfbaac0aa335a3653f31a
         workingDir: /app
         envFrom:
         - secretRef:
@@ -573,19 +598,19 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.22.1, source 8b7953311b65b89925b1b33a403a959b96adea66.
-      # release v0.22.1 / run 187889; schema 108 -> 115 (migrations 109-115, additive; rollback above). v0.22.1 is
-      # the signed release of the v0.22 content (v0.22.0, run 187681, was published unsigned and never rolled). On the
-      # roll the hub serves the agent git remote and its console (B0, relay #909, #912, #914, #918; RELAY_AGENT_GIT_DIR),
-      # workspace archives and the Saved work console (B1, #920, #921, #923, #924, #926, #928; RELAY_AGENT_ARCHIVE_DIR),
-      # revise (#917) and Router key rotation (#916, #919, #922). Agents use them only with a runtime of 0.22.0 or
-      # later: a pairing made on v0.22.1 (7-day default session) or an environment revised to this release and
-      # applied with `relay-connector cluster verify --apply`. Renderer 6 and minClusterTool 0.21.0 unchanged; seeded
-      # instructions revision 4. Release file and worker images: v0.22.1. Kubernetes environments
+      # Relay v0.22.2, source bb75f885a4d93e8cd92eb9ff0ec6f64dced22de2.
+      # release v0.22.2 / run 188123; schema 115 -> 116 (migration 116, additive; rollback above). v0.22.1 plus B2
+      # restore, hub only (relay #929, #931): an administrator continues an ended agent's saved work in a new agent of
+      # the same environment, whose git remote then holds the earlier agent's branches and, on relay/restore, its
+      # newest workspace copy. Like v0.22.1's git remote and workspace archives (B0, B1), it needs a runtime of 0.22.0
+      # or later: a pairing made on v0.22.1, or an environment revised to it and applied with `relay-connector cluster
+      # verify --apply`; seeded instructions revision 4 already check relay/restore. No runtime, instructions or
+      # renderer change (renderer 6 and minClusterTool 0.21.0 unchanged; nothing to sign). Release file and worker
+      # images: v0.22.1. Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
       # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-13 13:55Z at v0.22.1, all four verified by the active key (receipts ailab #2336#issuecomment-175829 and relay #930#issuecomment-175831);
       # the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:5c08c5b592814eb2370968814ee0b97654d0df1dca1ff9b261fdf30f1ecd9a53
+      - image: registry.chifor.me/relay/control-plane@sha256:75fb777db3e3d4cdc3f02eb2652138d2f488d3f0c98bfbaac0aa335a3653f31a
         workingDir: /app
         envFrom:
         - secretRef:
