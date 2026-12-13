@@ -21,7 +21,8 @@
 # packet is accepted by the kernel and never leaves (12-12: queued behind the unresolved neighbour). It exits 2 when
 # it could not send at all (connect or sendto failed: no IPv4 address or route on the interface, as before
 # tb-link.timer's ifup). A flat tx then says nothing about the driver, while the NAS's ARP broadcasts keep rx
-# moving, so it would be a false wedge. timeout's 124 (a hung ping) and 127 (no ping) cannot judge either.
+# moving, so it would be a false wedge. timeout's 124 (a hung ping) and 126/127 (ping not runnable, or missing)
+# cannot judge either, and unlike exit 2 they are the detector's own fault: probe_ok 0, below.
 # A run without a usable previous sample (the first run of a boot, the interface re-created, a counter that went
 # backwards, a read that failed) is never stuck, so it ends a streak.
 #
@@ -37,8 +38,11 @@
 #   pve_storage_link_wedged{..}            1 = the TX wedge signature (the critical alert reads it)
 #   pve_storage_link_read_errors           sysfs reads that failed or did not parse in this run
 #   pve_storage_link_state_write_ok        1 when this run's counters were saved for the next run
+#   pve_storage_link_probe_ok              1 when this run's ping gave a verdict (exit 0, 1 or 2); 0 when it hung
+#                                          (124) or could not run (126/127, or any other code)
 #   pve_storage_link_watch_timestamp_seconds  when this file was written (the staleness alert reads it)
-# read_errors > 0 or state_write_ok 0 means the detector cannot judge the link, and its wedged 0 proves nothing:
+# read_errors > 0, state_write_ok 0 or probe_ok 0 means the detector cannot judge the link, and its wedged 0
+# proves nothing:
 # ProxmoxStorageLinkWatchUnhealthy warns, and the netdev fallback is not muted then.
 # Every change of present, up, ping and wedged is said on stdout (the unit's journal), with a priority prefix
 # under systemd: `journalctl -u pve-storage-link-watch`.
@@ -97,7 +101,7 @@ if [ -f "$STATE" ]; then
 fi
 
 # ---- this run ----
-present=0 up=0 ping_ok=0 ping_rc=-1 ifindex="" tx="" rx="" operstate="" carrier=0
+present=0 up=0 ping_ok=0 ping_rc=-1 probe_ok=1 ifindex="" tx="" rx="" operstate="" carrier=0
 dev="$SYSFS/$IFACE"
 if [ -d "$dev" ]; then
   present=1
@@ -111,6 +115,9 @@ if [ -d "$dev" ]; then
   timeout $((PING_TIMEOUT_S + 3)) ping -n -q -c 1 -W "$PING_TIMEOUT_S" -I "$IFACE" "$PEER" > /dev/null 2>&1
   ping_rc=$?
   [ "$ping_rc" -eq 0 ] && ping_ok=1
+  # 0, 1 and 2 are ping's own verdicts (answered; sent, no reply; could not send). Anything else is timeout's 124
+  # (ping hung past -W) or the shell's 126/127 (not runnable, missing): this run did not probe the link at all.
+  case "$ping_rc" in 0 | 1 | 2) ;; *) probe_ok=0 ;; esac
   read_value "$dev/ifindex" "$NUM" && ifindex=$VALUE
   read_value "$dev/statistics/tx_packets" "$NUM" && tx=$VALUE
   read_value "$dev/statistics/rx_packets" "$NUM" && rx=$VALUE
@@ -148,7 +155,8 @@ if [ "$present" = 1 ] && [ "$ping_rc" != "${PREV[ping_rc]:-0}" ]; then
   case "$ping_rc" in
     0) log 5 "ping $link answers again" ;;
     1) log 4 "ping $link failed: sent, no reply (ping exit 1)" ;;
-    *) log 4 "ping $link could not send (ping exit $ping_rc; no IPv4 address or route on $IFACE?): a flat tx proves nothing then, so these runs do not count towards a wedge" ;;
+    2) log 4 "ping $link could not send (ping exit $ping_rc; no IPv4 address or route on $IFACE?): a flat tx proves nothing then, so these runs do not count towards a wedge" ;;
+    *) log 3 "ping $link did not run (exit $ping_rc: 124 = hung past its timeout, 126/127 = not runnable or missing): the detector cannot judge the link (probe_ok 0), so the netdev fallback alert is not muted" ;;
   esac
 fi
 if [ "$stuck_runs" = 1 ]; then
@@ -212,6 +220,7 @@ trap 'rm -f "$tmp"' EXIT
   metric pve_storage_link_wedged "1 when the TX wedge signature held for the configured runs (rx moving, tx flat)." "$L" "$wedged"
   metric pve_storage_link_read_errors "sysfs reads that failed or did not parse in the last run." "" "$errors"
   metric pve_storage_link_state_write_ok "1 when the last run saved its counters for the next run to compare with." "" "$state_write_ok"
+  metric pve_storage_link_probe_ok "1 when the last run's ping gave a verdict (exit 0, 1 or 2); 0 when it hung or could not run." "" "$probe_ok"
   metric pve_storage_link_watch_timestamp_seconds "Unix time at which pve-storage-link-watch last wrote this file." "" "$NOW"
 } > "$tmp" || {
   log 3 "cannot write $tmp"

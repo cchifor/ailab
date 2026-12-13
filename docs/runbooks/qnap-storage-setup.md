@@ -679,7 +679,9 @@ on the interface) never counts, and is said once in the journal. The alerts are 
 - `ProxmoxStorageLinkTxWedged` (critical) pages 1 min after that, while the detector's file is fresh (3 min);
 - `ProxmoxStorageLinkWatchStale`, `ProxmoxStorageLinkWatchMissing` and `ProxmoxStorageLinkWatchUnhealthy` (warning)
   say the detector itself is broken: its file is old, gone, or fresh but written by runs that could not read the
-  interface or save their counters (`pve_storage_link_read_errors`, `pve_storage_link_state_write_ok`);
+  interface, save their counters or run their ping (`pve_storage_link_read_errors`,
+  `pve_storage_link_state_write_ok`, `pve_storage_link_probe_ok`: a ping that hung past its timeout or is
+  missing; ping's own "could not send", exit 2, is a verdict, not a fault);
 - `ProxmoxStorageLinkTxStalledNetdev` (critical) is the fallback from node_exporter's own counters while the
   detector has no usable verdict (stale, missing or unhealthy).
 

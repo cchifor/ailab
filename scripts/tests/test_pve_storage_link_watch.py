@@ -273,6 +273,32 @@ class Script(unittest.TestCase):
                 self.assertIn("ping thunderbolt0 -> 10.55.0.254 failed: sent, no reply (ping exit 1)", self.link.log)
         self.assertEqual("1", s["pve_storage_link_wedged" + L])
 
+    def test_a_ping_that_does_not_run_is_an_unhealthy_detector_not_a_verdict(self):
+        # timeout's 124 (ping hung past -W) and 127 (no ping binary): the run probed nothing. Unlike exit 2 this is the
+        # detector's own failure, so probe_ok goes 0 (the Unhealthy alert, and the netdev fallback is not muted).
+        s = self.link.healthy()
+        self.assertEqual("1", s["pve_storage_link_probe_ok"])
+        for rc in (124, 127):
+            self.link.ping(rc=rc, sends=False)
+            for i in range(4):
+                self.link.add(rx=12)
+                s = self.link.run()
+                self.assertEqual(("0", "0", "0"), (s["pve_storage_link_probe_ok"], s["pve_storage_link_tx_stuck_runs" + L],
+                                                   s["pve_storage_link_wedged" + L]))
+                self.assertEqual("0", s["pve_storage_link_read_errors"])
+                self.assertEqual("1", s["pve_storage_link_state_write_ok"])
+                if i == 0:
+                    self.assertIn(f"ping thunderbolt0 -> 10.55.0.254 did not run (exit {rc}: 124 = hung past its timeout, "
+                                  "126/127 = not runnable or missing): the detector cannot judge the link (probe_ok 0)",
+                                  self.link.log)
+                else:
+                    self.assertEqual("", self.link.log, "said once, not every 30 s")
+        # ping's own verdicts all keep probe_ok 1: exit 2 (could not send), exit 1 (the wedge's), exit 0.
+        for rc in (2, 1, 0):
+            self.link.ping(rc=rc, sends=rc == 0)
+            self.link.add(tx=4500 if rc == 0 else 0, rx=12)
+            self.assertEqual("1", self.link.run()["pve_storage_link_probe_ok"], rc)
+
     def test_a_link_that_is_down_is_not_wedged(self):
         self.link.run()
         self.link.set(operstate="down")
@@ -389,7 +415,7 @@ class Script(unittest.TestCase):
         if os.name == "posix":
             self.assertEqual(0o644, (self.link.out / "pve_storage_link.prom").stat().st_mode & 0o777)
         families = set(re.findall(r"^([a-z_]+)(?:\{| )", self.link.text, re.M))
-        self.assertEqual(11, len(families))
+        self.assertEqual(12, len(families))
         for f in families:
             self.assertEqual(1, self.link.text.count(f"# HELP {f} "), f)
             self.assertEqual(1, self.link.text.count(f"# TYPE {f} gauge"), f)
