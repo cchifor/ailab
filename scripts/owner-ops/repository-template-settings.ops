@@ -2,6 +2,7 @@
 # public Gitea template repository that deletes the branch after the merge. Applied 2026-11-08 as squash-only;
 # changed 2026-12-13 (owner decision, applied 13:54:08Z by owner op) to allow merge commits with merge as the
 # default style (squash stays allowed): the v2 stack merges with merge commits and tags releases on them.
+# 2026-12-13 14:45:11Z: the template flag was UNSET (owner decision, after v2.0.0; inverse PATCH {"template": true}).
 # Re-running it restores these settings (the PATCH sets these fields and leaves every other one alone).
 #   scripts/gitea-owner-op.sh scripts/owner-ops/repository-template-settings.ops             # dry run
 #   scripts/gitea-owner-op.sh scripts/owner-ops/repository-template-settings.ops --execute
