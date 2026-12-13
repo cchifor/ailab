@@ -187,8 +187,8 @@ the `skills` tag, so roll that out with `-t codex,skills`, one host at a time (`
 main's full role to every worker at once the next morning. So merge only once the router serves the
 model (and its rollback route `fallback-codex` lists it), and finish the host-by-host converge before
 that run. After it, see "Codex upgrades and the
-app-server daemon". The reviewer VMs get the same floor from
-`reviewer_codex_version` in `reviewers.yml` (its probe/upgrade tasks carry the `reviewbot` tag, so
+app-server daemon". The reviewer VMs have their own floor, managed separately and not moved with this
+one: `reviewer_codex_version` in `reviewers.yml` (its probe/upgrade tasks carry the `reviewbot` tag, so
 the documented `-t reviewbot` rollout includes them), and reviewer-2's review model is
 `pr_reviewer_llm_model` in its host_vars.
 
@@ -445,8 +445,10 @@ codex app-server daemon version   # status, appServerVersion; an error or "notRu
   restart` picks up the new default model if `appServerVersion` is at or above the floor. Below the
   floor, leave it: its updater replaces it within the hour, and with no client the restart interrupts
   nothing.
-- **A TUI attached:** leave it. It keeps its old model until its owner restarts it at a safe point.
-  Never restart a daemon under an attached TUI.
+- **A TUI attached:** leave it. Never restart a daemon under an attached TUI. Restarting only the TUI
+  re-attaches it to the same daemon, which keeps its old version and default model. At a safe point, its
+  owner closes every TUI attached to that daemon. Then they restart the daemon (above the floor) or warm
+  it up (below it), as above, and reopen. `codex --no-daemon` is the immediate alternative.
 
 **Check a worker:** `scripts/validate-codex-fleet.sh dev-worker-3` (or the whole fleet). Router mode
 reports `router(llm-router)`: the key helper must yield a key, then a real `codex exec` goes through

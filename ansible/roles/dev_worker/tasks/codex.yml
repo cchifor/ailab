@@ -61,9 +61,10 @@
     msg: >-
       {{ inventory_hostname }}: codex upgraded to {{ dev_worker_codex_version }} for
       {{ dev_worker_codex_install.results | selectattr('changed') | map(attribute='item.0.name') | join(', ') }}.
-      `codex exec` uses it from its next run. A running TUI keeps its daemon's version and default model: restart it
-      at a safe point, or start `codex --no-daemon`. Check the daemon with `codex app-server daemon version`
-      (runbook dev-workers.md, "Codex upgrades and the app-server daemon").
+      `codex exec` uses it from its next run. TUIs keep their daemon's version and default model, and a restarted
+      TUI re-attaches to the same daemon: at a safe point close every TUI, then restart or warm up the daemon
+      (`codex app-server daemon version` first), or start `codex --no-daemon` meanwhile (runbook dev-workers.md,
+      "Codex upgrades and the app-server daemon").
   when: dev_worker_codex_install.results | selectattr('changed') | list | length > 0
 
 # credentials.yml (later in the role) also ensures this dir; it is repeated here so a tag-limited
