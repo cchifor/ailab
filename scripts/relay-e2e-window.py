@@ -19,7 +19,15 @@ Two automation accounts, neither holding any Relay membership at rest (docs/runb
     python scripts/relay-e2e-window.py slot CLUSTER N PRESET        while a window is open: one agent slot's access,
                                                                     a SLOT_PRESETS name (relay-e2e-call.py)
     python scripts/relay-e2e-window.py slots CLUSTER                while a window is open: every slot's access
-    python scripts/relay-e2e-window.py add CLUSTER --slot N         while a window is open: agent pw-web-sNN in slot N
+    python scripts/relay-e2e-window.py add CLUSTER --slot N [--restore-from WORKER]
+                                                                    while a window is open: agent pw-web-sNN in slot N;
+                                                                    with --restore-from, Continue in a new agent from that
+                                                                    ENDED agent's saved work (B2)
+    python scripts/relay-e2e-window.py saved-work CLUSTER           while a window is open: every source agent's saved
+                                                                    work (ids, states, times, sizes only)
+    python scripts/relay-e2e-window.py stop CLUSTER WORKER [--wait-s N]
+                                                                    while a window is open: the console's Stop (ends the
+                                                                    agent, KEEPS its saved work; not revoke/remove)
     python scripts/relay-e2e-window.py revise CLUSTER --expect-version X.Y.Z [--release current|keep|applied]
                                     [--max-lifetime-s N] [--preview-only]
                                                                     while a window is open: the admin-approved definition
@@ -111,6 +119,7 @@ TEARDOWN_WAIT_S = 300  # how long close waits for Relay to finish deleting the a
 REVOKED = "0 memberships, 0 sessions"
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 NS = uuid.UUID("6f0c1a52-6a0e-4c1e-9f55-2c3f0e0e2e2e")  # operation ids derived from it are stable on retry
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")  # relay-e2e-call.py takes the same
 KCADM = (
     'K=/opt/keycloak/bin/kcadm.sh; C=/tmp/kcadm-$$.cfg; trap "rm -f $C" EXIT; '
     '$K config credentials --config $C --server http://localhost:8080 --realm master '
@@ -796,6 +805,13 @@ def main(argv: list[str]) -> int:
     pd = sub.add_parser("add")
     pd.add_argument("cluster", choices=sorted(INSTALLATIONS))
     pd.add_argument("--slot", type=int, required=True, choices=range(1, 5))
+    pd.add_argument("--restore-from", metavar="WORKER", default=None)
+    pw = sub.add_parser("saved-work")
+    pw.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    pt = sub.add_parser("stop")
+    pt.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    pt.add_argument("worker")
+    pt.add_argument("--wait-s", type=int, default=300)
     pr = sub.add_parser("revise")
     pr.add_argument("cluster", choices=sorted(INSTALLATIONS))
     pr.add_argument("--expect-version", required=True, help="the target release version, e.g. 0.22.1")
@@ -824,9 +840,25 @@ def main(argv: list[str]) -> int:
     if a.cmd == "add":
         # Derived from the window and the slot: a retry replays the same Add agent instead of adding a second agent.
         holder, _, _ = Lease(*lease_tools()).current()
-        op_id = str(uuid.uuid5(NS, f"{holder}/add/{a.cluster}/{a.slot}"))
+        if a.restore_from is not None and not UUID_RE.match(a.restore_from):
+            p.error("--restore-from must be a lowercase UUID")
+        # A continue is a different request from a plain Add agent: its id names the source too, so it never
+        # collides with (or replays) the plain one. A plain add keeps the id it always had.
+        extra = f"/restore/{a.restore_from}" if a.restore_from else ""
+        op_id = str(uuid.uuid5(NS, f"{holder}/add/{a.cluster}/{a.slot}{extra}"))
         return in_window_call("add-agent", a.cluster, "--operation-id", op_id, "--slot", str(a.slot),
-                              "--wait-s", "420")
+                              "--wait-s", "420", *(["--restore-from", a.restore_from] if a.restore_from else []))
+    if a.cmd == "saved-work":
+        return in_window_call("saved-work", a.cluster)
+    if a.cmd == "stop":
+        if not UUID_RE.match(a.worker):
+            p.error("WORKER must be a lowercase UUID")
+        if not 0 <= a.wait_s <= 900:
+            p.error("--wait-s must be 0..900")
+        # Derived from the window and the agent: a retry replays the same Stop (the hub records it by operation id).
+        holder, _, _ = Lease(*lease_tools()).current()
+        op_id = str(uuid.uuid5(NS, f"{holder}/stop/{a.cluster}/{a.worker}"))
+        return in_window_call("stop-agent", a.cluster, a.worker, "--operation-id", op_id, "--wait-s", str(a.wait_s))
     if a.cmd == "revise":
         if not re.fullmatch(r"\d+\.\d+\.\d+", a.expect_version):
             p.error("--expect-version must look like 0.22.1")

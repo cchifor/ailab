@@ -2,6 +2,7 @@
 (kubernetes/apps/apps/relay/operator-reaper/e2e-reaper.yaml): the close order and its never-stop-early contract
 against fakes, the call script's parsing, and the reaper manifest's safety properties."""
 import importlib.util
+import json
 import os
 import tempfile
 import time
@@ -474,6 +475,182 @@ class ReviseInWindow(InWindow):
         self.w.call = lambda *a, **k: (self.calls.append(a[2:]), (1, {"op": a[2]}))[1]
         self.assertEqual(self.w.main(["w", "revise", "ailab-k8s-4", "--expect-version", "0.22.1"]), 1)
         self.assertEqual([c[0] for c in self.calls], ["revise-preview"])
+
+
+W1 = "33333333-3333-4333-8333-333333333333"
+W2 = "44444444-4444-4444-8444-444444444444"
+
+
+class B2Client:
+    """A mocked Relay: routes maps (method, path-prefix) to a list of answers, the last one repeating."""
+
+    def __init__(self, routes):
+        self.routes, self.sent = routes, []
+
+    def api(self, method, path, payload=None):
+        self.sent.append((method, path, payload))
+        for (m, prefix), answers in self.routes.items():
+            if m == method and path.startswith(prefix):
+                return answers.pop(0) if len(answers) > 1 else answers[0]
+        raise AssertionError(f"unrouted {method} {path}")
+
+
+class B2Restore(unittest.TestCase):
+    def setUp(self):
+        self.c = load("relay_e2e_call_b2", ROOT / "scripts" / "relay-e2e-call.py")
+        self.c.time.sleep = lambda s: None
+
+    def test_saved_work_prints_safe_fields_only(self):
+        page = {"items": [{"workerId": W1, "name": "pw-web-s01", "running": False, "currentEnvironmentId": "e",
+                           "repository": {"workerId": W1, "name": "x", "sizeBytes": 10, "pushCount": 2,
+                                          "lastPushAt": 5, "expiresAt": 9, "cloneUrl": "https://secret"},
+                           "sessions": [{"environmentId": "e", "state": "ended", "endedAt": 7, "expiresAt": 9,
+                                         "lastCapturedAt": 6, "downloadUrl": "https://secret",
+                                         "archives": [{"id": W2, "reason": "final", "capturedAt": 6,
+                                                       "storedBytes": 3, "streamBytes": 4, "partial": False,
+                                                       "token": "t"}]}]}], "next": None, "archives": {"x": 1}}
+        cl = B2Client({("GET", "/api/clusters/environments/" + K4): [(200, page)]})
+        rc, out = self.c.saved_work(cl, K4)
+        self.assertEqual(rc, 0)
+        self.assertEqual(cl.sent[0][1], f"/api/clusters/environments/{K4}/saved-work?limit=200")
+        self.assertNotIn("secret", json.dumps(out))
+        self.assertNotIn('"t"', json.dumps(out))
+        src = out["sources"][0]
+        self.assertEqual((src["workerId"], src["name"], src["running"]), (W1, "pw-web-s01", False))
+        self.assertEqual(src["repository"], {"sizeBytes": 10, "pushCount": 2, "lastPushAt": 5, "expiresAt": 9})
+        sess = src["sessions"][0]
+        self.assertEqual((sess["state"], sess["endedAt"]), ("ended", 7))
+        self.assertEqual(sess["archives"][0], {"id": W2, "reason": "final", "capturedAt": 6, "storedBytes": 3,
+                                               "streamBytes": 4, "partial": False})
+
+    def test_saved_work_follows_the_cursor_and_reports_a_refusal(self):
+        cl = B2Client({("GET", "/api"): [(200, {"items": [{"workerId": W1, "name": "a"}], "next": W1}),
+                                          (200, {"items": [{"workerId": W2, "name": "b"}], "next": None})]})
+        rc, out = self.c.saved_work(cl, K4)
+        self.assertEqual((rc, len(out["sources"]), cl.sent[1][1].endswith(f"&after={W1}")), (0, 2, True))
+        rc, out = self.c.saved_work(B2Client({("GET", "/api"): [(403, {"code": "forbidden", "x": "y"})]}), K4)
+        self.assertEqual((rc, out["status"]), (1, 403))
+        self.assertEqual(out["error"], {"code": "forbidden", "message": None, "error": None})
+
+    def agent(self, state, lease=None):
+        return {"workerId": W1, "name": "pw-web-s01", "state": state, "leaseExpiresAt": lease,
+                "slot": "s", "grantId": "g", "busKeyPrefix": "SECRETPREFIX"}
+
+    def test_stop_posts_the_stop_route_only_and_polls_to_ended(self):
+        cl = B2Client({("GET", f"/api/clusters/{K4}/agents"):
+                       [(200, {"items": [self.agent("running")]}), (200, {"items": [self.agent("stopping", 1)]}),
+                        (200, {"items": [self.agent("terminated", 1)]})],
+                       ("POST", f"/api/clusters/agents/{W1}/stop"): [(200, self.agent("stopping", 1))]})
+        rc, out = self.c.stop_agent(cl, K4, W1, OP, 60)
+        self.assertEqual(rc, 0, out)
+        posts = [x for x in cl.sent if x[0] == "POST"]
+        self.assertEqual(posts, [("POST", f"/api/clusters/agents/{W1}/stop", {"operationId": OP})])
+        self.assertTrue(out["ended"])
+        self.assertEqual((out["agent"]["state"], out["agent"]["leaseLive"]), ("terminated", False))
+        self.assertNotIn("SECRETPREFIX", json.dumps(out))
+        self.assertFalse(any("revoke" in x[1] or "remove" in x[1] for x in cl.sent))
+
+    def test_stop_of_an_unlisted_agent_sends_nothing(self):
+        cl = B2Client({("GET", "/api"): [(200, {"items": []})]})
+        rc, out = self.c.stop_agent(cl, K4, W1, OP, 0)
+        self.assertEqual((rc, [m for m, *_ in cl.sent]), (1, ["GET"]))
+        self.assertIn("nothing sent", out["error"])
+
+    def test_stop_not_ended_in_time_is_rc_1_and_a_refused_stop_has_only_the_code(self):
+        cl = B2Client({("GET", "/api"): [(200, {"items": [self.agent("running")]})],
+                       ("POST", "/api"): [(200, self.agent("stopping", int(time.time() * 1000) + 60_000))]})
+        rc, out = self.c.stop_agent(cl, K4, W1, OP, 0)
+        self.assertEqual((rc, out["ended"], out["agent"]["leaseLive"]), (1, False, True))
+        cl = B2Client({("GET", "/api"): [(200, {"items": [self.agent("running")]})],
+                       ("POST", "/api"): [(409, {"code": "operation_conflict", "stack": "s"})]})
+        rc, out = self.c.stop_agent(cl, K4, W1, OP, 0)
+        self.assertEqual((rc, out["status"], out["error"]["code"]), (1, 409, "operation_conflict"))
+        self.assertNotIn("stack", json.dumps(out))
+
+    def test_add_agent_without_restore_has_no_restore_field_and_keeps_its_error_shape(self):
+        job = {"jobId": W2, "installationId": K4, "name": "pw-web-s01", "state": "running", "requestedSlot":
+               self.c.slot_name(K4, 1)}
+        cl = B2Client({("POST", "/api"): [(202, job)]})
+        rc, out = self.c.add_agent(cl, K4, OP, 0, 1)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("restoreFrom", cl.sent[0][2])
+        self.assertNotIn("restoreFrom", out)
+        rc, out = self.c.add_agent(B2Client({("POST", "/api"): [(409, {"code": "x", "y": 1})]}), K4, OP, 0, 1)
+        self.assertEqual(out, {"op": "add-agent", "status": 409, "error": {"code": "x", "y": 1}})
+
+    def test_add_agent_restore_from_sends_restore_from(self):
+        job = {"jobId": W2, "installationId": K4, "name": "pw-web-s02", "state": "running", "requestedSlot":
+               self.c.slot_name(K4, 2)}
+        cl = B2Client({("POST", "/api"): [(202, job)]})
+        rc, out = self.c.add_agent(cl, K4, OP, 0, 2, W1)
+        self.assertEqual(rc, 0)
+        self.assertEqual(cl.sent[0][2], {"operationId": OP, "name": "pw-web-s02", "channelId": self.c.CHANNEL,
+                                         "slot": self.c.slot_name(K4, 2), "restoreFrom": {"workerId": W1}})
+        self.assertEqual(out["restoreFrom"], W1)
+
+    def test_every_restore_refusal_is_a_failure_code_without_retry(self):
+        for st, code in ((409, "restore_source_running"), (409, "restore_source_starting"),
+                         (409, "restore_nothing_saved"), (404, "restore_source_not_found")):
+            cl = B2Client({("POST", "/api"): [(st, {"code": code, "message": "m", "extra": "e"})]})
+            rc, out = self.c.add_agent(cl, K4, OP, 60, 1, W1)
+            self.assertEqual((rc, out["failureCode"], out["knownRefusal"], out["status"]), (1, code, True, st))
+            self.assertEqual(len(cl.sent), 1)
+            self.assertNotIn("extra", json.dumps(out))
+
+    def test_the_cli_allowlist(self):
+        import io
+        from contextlib import redirect_stderr
+        for argv in (["saved-work", "other"], ["stop-agent", "ailab-k8s-4", "not-a-uuid", "--operation-id", OP],
+                     ["add-agent", "ailab-k8s-4", "--operation-id", OP, "--restore-from", "x"],
+                     ["stop-agent", "ailab-k8s-4", W1, "--operation-id", "bad"]):
+            self.c.sys.argv = ["c", "--username", "u", *argv]
+            with self.assertRaises(SystemExit) as e, redirect_stderr(io.StringIO()):
+                self.c.main()
+            self.assertEqual(e.exception.code, 2, argv)
+
+
+class B2InWindow(InWindow):
+    def open_window(self):
+        end = int(time.time() + 600 + self.w.CLEANUP_S)
+        self.with_holder(f"window-abc-{end}", time.time() + 600)
+
+    def test_stop_saved_work_and_restore_run_only_in_a_window(self):
+        self.with_holder("", 0)
+        for argv in (["w", "stop", "ailab-k8s-4", W1], ["w", "saved-work", "ailab-k8s-4"],
+                     ["w", "add", "ailab-k8s-4", "--slot", "1", "--restore-from", W1]):
+            self.assertEqual(self.w.main(argv), 7)
+        self.assertEqual(self.calls, [])
+
+    def test_stop_and_saved_work_calls(self):
+        self.open_window()
+        self.assertEqual(self.w.main(["w", "stop", "ailab-k8s-4", W1]), 0)
+        self.assertEqual(self.w.main(["w", "stop", "ailab-k8s-4", W1, "--wait-s", "30"]), 0)
+        self.assertEqual(self.w.main(["w", "saved-work", "ailab-k8s-4"]), 0)
+        a, b, c = self.calls
+        self.assertEqual(a[:3], ("stop-agent", "ailab-k8s-4", W1))
+        self.assertEqual(a[a.index("--wait-s") + 1], "300")
+        self.assertEqual(a[a.index("--operation-id") + 1], b[b.index("--operation-id") + 1])  # a retry replays
+        self.assertEqual(c, ("saved-work", "ailab-k8s-4"))
+
+    def test_stop_refuses_a_non_uuid_worker(self):
+        self.open_window()
+        with self.assertRaises(SystemExit):
+            self.w.main(["w", "stop", "ailab-k8s-4", "not-a-uuid"])
+        self.assertEqual(self.calls, [])
+
+    def test_add_restore_from_has_its_own_stable_operation_id(self):
+        self.open_window()
+        for argv in (["w", "add", "ailab-k8s-4", "--slot", "1"],
+                     ["w", "add", "ailab-k8s-4", "--slot", "1", "--restore-from", W1],
+                     ["w", "add", "ailab-k8s-4", "--slot", "1", "--restore-from", W1]):
+            self.assertEqual(self.w.main(argv), 0)
+        ids = [c[c.index("--operation-id") + 1] for c in self.calls]
+        self.assertNotEqual(ids[0], ids[1])
+        self.assertEqual(ids[1], ids[2])
+        self.assertNotIn("--restore-from", self.calls[0])
+        self.assertEqual(self.calls[1][self.calls[1].index("--restore-from") + 1], W1)
+        with self.assertRaises(SystemExit):
+            self.w.main(["w", "add", "ailab-k8s-4", "--slot", "1", "--restore-from", "nope"])
 
 
 class Reaper(unittest.TestCase):

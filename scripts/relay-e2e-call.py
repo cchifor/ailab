@@ -10,11 +10,16 @@ closes. The password alone grants nothing: the identity holds no membership at r
 
 OPs (the allowlist; nothing else is reachable). The installation, channel and agent name are pinned here:
     me                                  the signed-in actor (must be admin, under EXPECTED_NAME)
-    add-agent CLUSTER --operation-id UUID [--slot N]
+    add-agent CLUSTER --operation-id UUID [--slot N] [--restore-from WORKER]
                                         POST /api/clusters/INSTALLATION/agents {AGENT_NAME, CHANNEL}, then poll the
                                         installation's start jobs (one session) until that job is running, failed
                                         or cancelled, or --wait-s passes. With --slot N (1..4) the agent is
-                                        pw-web-sNN in the agent slot relay-<inst8>-sNN (renderer 6, slot access)
+                                        pw-web-sNN in the agent slot relay-<inst8>-sNN (renderer 6, slot access).
+                                        With --restore-from WORKER (a UUID: an ENDED agent of this installation) the
+                                        body also carries restoreFrom {workerId}: Relay's "Continue in a new agent"
+                                        (B2), the same POST. The hub refuses with 409 restore_source_running,
+                                        restore_source_starting, restore_nothing_saved or 404 restore_source_not_found;
+                                        the output then has failureCode (rc 1) and NOTHING is retried
     slot-access CLUSTER N PRESET --operation-id UUID
                                         PUT .../slots/relay-<inst8>-sNN/search {enabled}, then .../egress
                                         {mode, hosts}: one of SLOT_PRESETS, nothing else (the tool must then apply the
@@ -33,6 +38,24 @@ OPs (the allowlist; nothing else is reachable). The installation, channel and ag
                                         preview's target and four digests (Relay Phase 0b revise: a definition
                                         revision, e.g. a release migration; the tool must then apply the new bundle:
                                         `relay-connector cluster verify --apply`)
+    saved-work CLUSTER                  GET /api/clusters/environments/INSTALLATION/saved-work (admin; v0.22.2
+                                        server/workers/clusters/agent-archives/admin.ts): per source agent its worker id,
+                                        name, running flag and sessions (state active/ended, times), per ready archive
+                                        its id, reason, capture time and sizes, and its git repository's size and push
+                                        times. Ids, names, states, times and sizes only: never a download URL, token
+                                        or file content (the archive/bundle downloads are not reachable from here)
+    stop-agent CLUSTER WORKER --operation-id UUID [--wait-s N]
+                                        POST /api/clusters/agents/WORKER/stop {operationId}: the console's
+                                        Agents > More > Stop (v0.22.2 web/src/clusters/clusters-api.ts clusterAgentAction
+                                        -> server/workers/clusters/routes.ts "stop" -> lifecycle.ts clusterAgentAction
+                                        -> workers.stop). It deletes the Pod and bootstrap Secret and ends the lease
+                                        but does NOT remove the worker or its workspace: the saved git repository and
+                                        workspace archives stay (saved-work lists them) so `add-agent --restore-from`
+                                        can continue it. NOT revoke-agent (grant revoked, then workers.remove with
+                                        workspaceDisposition "delete") and never remove. The worker must be listed in
+                                        the pinned installation's agents first (else nothing is sent). Then polls the
+                                        agent list until it is ended (terminated or deleted) or --wait-s passes, and
+                                        reports the state, lease expiry and whether the lease is still live
 CLUSTER is a name in INSTALLATIONS; nothing else is accepted.
 
 Unlike relay-admin-call.py (relay-operator), this identity DOES approve a grant: Add agent records the person who
@@ -79,6 +102,11 @@ REVISE_RELEASES = ("current", "keep", "applied")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 REVISE_ROLES = ("agent", "runtime", "proxy", "canary")
 REVISE_ANSWER_FIELDS = ("installationId", "state", "definitionRevision", "replayed")
+STOP_FIELDS = AGENT_FIELDS + ("leaseExpiresAt", "absoluteExpiresAt", "endReason")
+ENDED_STATES = ("terminated", "deleted")  # lifecycle.ts agentState: no live lease and the authority withdrawn
+RESTORE_REFUSALS = ("restore_source_running", "restore_source_starting", "restore_nothing_saved",
+                     "restore_source_not_found")
+SAVED_PAGES = 10  # pages of up to 200 source agents
 DONE_JOB = ("running", "failed", "cancelled")
 POLL_S = 10
 
@@ -114,15 +142,27 @@ def slot_name(installation: str, n: int) -> str:
     return f"relay-{installation[:8]}-s{n:02d}"
 
 
-def add_agent(c, installation: str, op_id: str, wait_s: int, slot: int | None = None) -> tuple[int, dict]:
+def add_agent(c, installation: str, op_id: str, wait_s: int, slot: int | None = None,
+              restore_from: str | None = None) -> tuple[int, dict]:
     name = AGENT_NAME if slot is None else f"pw-web-s{slot:02d}"
     body = {"operationId": op_id, "name": name, "channelId": CHANNEL}
     if slot is not None:
         body["slot"] = slot_name(installation, slot)
+    if restore_from is not None:
+        if not UUID_RE.match(restore_from):
+            raise ValueError("restore_from must be a lowercase UUID")
+        body["restoreFrom"] = {"workerId": restore_from}
     st, job = c.api("POST", f"/api/clusters/{installation}/agents", body)
     if st not in (200, 202) or not isinstance(job, dict) or not UUID_RE.match(str(job.get("jobId", ""))):
+        if restore_from is not None:
+            # A refused continue: the code is the result (409/404 restore_*); never retried here.
+            code = job.get("code") if isinstance(job, dict) else None
+            return 1, {"op": "add-agent", "status": st, "restoreFrom": restore_from, "failureCode": code,
+                       "knownRefusal": code in RESTORE_REFUSALS, "error": _error(job)}
         return 1, {"op": "add-agent", "status": st, "error": job if isinstance(job, dict) else None}
     out = {"op": "add-agent", "status": st, "replayed": job.get("replayed"), "job": pick(job, JOB_FIELDS)}
+    if restore_from is not None:
+        out["restoreFrom"] = restore_from
     if job.get("installationId") != installation or job.get("name") != name or \
             (slot is not None and job.get("requestedSlot") != body["slot"]):
         out["error"] = "the job is not the pinned installation and name"
@@ -302,6 +342,79 @@ def revise(c, installation: str, op_id: str, release: str, expect_version: str,
     return 0, out
 
 
+def _archive(a) -> dict | None:
+    return pick(a, ("id", "reason", "capturedAt", "storedBytes", "streamBytes", "partial")) \
+        if isinstance(a, dict) else None
+
+
+def saved_work_summary(page: dict) -> list:
+    """SavedWorkPage.items reduced to ids, names, states, times and sizes (nothing else is copied)."""
+    rows = []
+    for it in items(page):
+        repo = it.get("repository")
+        rows.append({
+            "workerId": it.get("workerId"), "name": it.get("name"), "running": it.get("running"),
+            "repository": pick(repo, ("sizeBytes", "pushCount", "lastPushAt", "expiresAt")),
+            "sessions": [dict(pick(s, ("state", "endedAt", "expiresAt", "lastCapturedAt")),
+                              archives=[_archive(a) for a in s.get("archives") or []])
+                         for s in it.get("sessions") or [] if isinstance(s, dict)]})
+    return rows
+
+
+def saved_work(c, installation: str) -> tuple[int, dict]:
+    """The saved work of every source agent of the installation, following the cursor (at most SAVED_PAGES pages).
+    The hub lists only live (not deleted, not expired) repositories and `ready` archives."""
+    rows, after = [], None
+    for _ in range(SAVED_PAGES):
+        path = f"/api/clusters/environments/{installation}/saved-work?limit=200" + (f"&after={after}" if after else "")
+        st, page = c.api("GET", path)
+        if st != 200 or not isinstance(page, dict):
+            return 1, {"op": "saved-work", "status": st, "error": _error(page)}
+        rows += saved_work_summary(page)
+        after = page.get("next")
+        if not after or not UUID_RE.match(str(after)):
+            return 0, {"op": "saved-work", "status": st, "sources": rows, "truncated": False}
+    return 0, {"op": "saved-work", "status": 200, "sources": rows, "truncated": True}
+
+
+def _agent_row(c, installation: str, worker: str):
+    st, agents = c.api("GET", f"/api/clusters/{installation}/agents")
+    return st, next((r for r in items(agents) if r.get("workerId") == worker), None)
+
+
+def _stop_view(row: dict) -> dict:
+    exp = row.get("leaseExpiresAt")
+    return dict(pick(row, STOP_FIELDS), leaseLive=isinstance(exp, (int, float)) and exp > time.time() * 1000)
+
+
+def stop_agent(c, installation: str, worker: str, op_id: str, wait_s: int) -> tuple[int, dict]:
+    """Stop (not revoke, not remove): ends the agent and keeps its saved work. Only an agent of the pinned
+    installation is sent; the console's own request, then a bounded poll of the agent list."""
+    out = {"op": "stop-agent", "worker": worker}
+    st, row = _agent_row(c, installation, worker)
+    if st != 200 or row is None:
+        out.update(status=st, error="the agent is not listed for the pinned installation, nothing sent")
+        return 1, out
+    st, view = c.api("POST", f"/api/clusters/agents/{worker}/stop", {"operationId": op_id})
+    out["status"] = st
+    if st != 200 or not isinstance(view, dict):
+        out["error"] = _error(view)
+        return 1, out
+    if view.get("workerId") != worker:
+        out["error"] = "the answer is not this agent"
+        return 1, out
+    cur = view
+    deadline = time.monotonic() + wait_s
+    while cur.get("state") not in ENDED_STATES and time.monotonic() < deadline:
+        time.sleep(POLL_S)
+        st2, found = _agent_row(c, installation, worker)
+        if st2 == 200 and found:
+            cur = found
+    out["agent"] = _stop_view(cur)
+    out["ended"] = cur.get("state") in ENDED_STATES
+    return (0 if out["ended"] else 1), out
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--relay", default="https://relay.chifor.me")
@@ -315,6 +428,14 @@ def main() -> int:
     a1.add_argument("--operation-id", required=True)
     a1.add_argument("--wait-s", type=int, default=420)
     a1.add_argument("--slot", type=int, choices=list(AGENT_SLOTS))
+    a1.add_argument("--restore-from", metavar="WORKER", default=None)
+    a5 = sub.add_parser("saved-work")
+    a5.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    a6 = sub.add_parser("stop-agent")
+    a6.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    a6.add_argument("worker")
+    a6.add_argument("--operation-id", required=True)
+    a6.add_argument("--wait-s", type=int, default=300)
     a3 = sub.add_parser("slot-access")
     a3.add_argument("cluster", choices=sorted(INSTALLATIONS))
     a3.add_argument("slot", type=int, choices=list(AGENT_SLOTS))
@@ -339,7 +460,7 @@ def main() -> int:
         p.error("--expect-version must look like 0.22.1")
     if getattr(a, "max_lifetime_s", None) is not None and not 300 <= a.max_lifetime_s <= 604_800:
         p.error("--max-lifetime-s must be 300..604800")
-    for v in (getattr(a, "operation_id", None), getattr(a, "worker", None)):
+    for v in (getattr(a, "operation_id", None), getattr(a, "worker", None), getattr(a, "restore_from", None)):
         if v is not None and not UUID_RE.match(v):
             p.error("IDs must be lowercase UUIDs")
     if not 0 <= getattr(a, "wait_s", 0) <= 900:
@@ -363,7 +484,11 @@ def main() -> int:
             rc, out = (0 if st == 200 else 1), {"op": "agents", "status": st,
                                                 "agents": [pick(r, AGENT_FIELDS) for r in items(agents)]}
         elif a.op == "add-agent":
-            rc, out = add_agent(c, INSTALLATIONS[a.cluster], a.operation_id, a.wait_s, a.slot)
+            rc, out = add_agent(c, INSTALLATIONS[a.cluster], a.operation_id, a.wait_s, a.slot, a.restore_from)
+        elif a.op == "saved-work":
+            rc, out = saved_work(c, INSTALLATIONS[a.cluster])
+        elif a.op == "stop-agent":
+            rc, out = stop_agent(c, INSTALLATIONS[a.cluster], a.worker, a.operation_id, a.wait_s)
         elif a.op == "slot-access":
             rc, out = slot_access(c, INSTALLATIONS[a.cluster], a.slot, a.preset, a.operation_id)
         elif a.op == "slot-state":
