@@ -114,4 +114,4 @@ docker compose run --rm --no-deps tests node state-cleanup.mjs --leftovers      
 docker compose run --rm --no-deps tests node state-cleanup.mjs --leftovers --execute     # writes; prints before/after hash (must say MATCH)
 ```
 
-Run it only while no other run of the suite is in progress (take the team's suite lock if there is one); it is safe against the app's own writes (lock plus atomic rename), but a second run's cleanup would race for the same lock.
+Run it only while no other run of the suite is in progress (take the team's suite lock if there is one); it takes the app's own lock (same library and options, so a stale lock left by a crash is reclaimed after 10 s exactly as the app does) and renames atomically, so an app save at the same moment waits for the few milliseconds the lock is held (the app retries its lock 10 times with back-off). If the lock is held for the whole 10 s wait the helper fails closed with "the state lock is held by the app"; retry later. A second run's cleanup would only queue for the same lock.
