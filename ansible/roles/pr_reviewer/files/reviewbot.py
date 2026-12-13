@@ -3417,11 +3417,16 @@ def maybe_merge(repo, pr):
             if not any(verdicts.get(p) for p in short):
                 return "no-review"
             return "verdicts"
+        style = merge_style(repo)
+        if style is None:
+            log(f"merge {repo}#{pr} refused: unknown merge style "
+                f"{(CFG.get('merge_style_by_repo') or {}).get(repo)!r}")
+            return
         try:
             if chunk_enabled(repo) and not chunk_call("merge_guard", repo, pr, head):
                 return
             api(f"/repos/{repo}/pulls/{pr}/merge", "POST",
-                {"Do": "merge", "head_commit_id": head})
+                {"Do": style, "head_commit_id": head})
         except urllib.error.HTTPError as e:
             msg = e.read().decode()[:200] if e.fp else ""
             # Branch protection wants approvals and this persona's clean review predates
@@ -3444,7 +3449,7 @@ def maybe_merge(repo, pr):
                     {"commit_id": head, "event": "APPROVED",
                      "body": f"Approving per clean verdict at {head[:9]}.\n\n{marker}"})
                 api(f"/repos/{repo}/pulls/{pr}/merge", "POST",
-                    {"Do": "merge", "head_commit_id": head})
+                    {"Do": style, "head_commit_id": head})
             elif e.code in (405, 409) and "merged" in msg.lower():
                 return  # already merged - benign race
             else:
@@ -3455,6 +3460,18 @@ def maybe_merge(repo, pr):
         log(f"merge check {repo}#{pr} failed: {e.code} {e.read().decode()[:150] if e.fp else ''}")
     except Exception as e:
         log(f"merge check {repo}#{pr} error: {e}")
+
+
+MERGE_STYLES = ("merge", "squash")
+
+
+def merge_style(repo):
+    """The Gitea merge style ("Do") for this repo: merge_style_by_repo, default "merge".
+
+    None when the configured value is not one Gitea's merge endpoint is known to take here: the
+    caller refuses to merge rather than guess."""
+    style = (CFG.get("merge_style_by_repo") or {}).get(repo, "merge")
+    return style if style in MERGE_STYLES else None
 
 
 def review_round(repo, pr):
