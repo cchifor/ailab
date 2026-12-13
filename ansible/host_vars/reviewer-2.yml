@@ -17,8 +17,13 @@ journal_ship_enabled: true
 # ---- ROUTER ONLY since 2026-10-26 (owner request; dev-workers.md § "Router seats") ----
 # The persona reviews through llm-router alone: seat `r`, key key_4fdbe2b833fe (routes
 # [codex-reviewer], default route codex-reviewer). codex-reviewer is a pointer (`target`) to
-# `codex-reviewer-failover`, a priority route over the Codex SUBSCRIPTION seats (codex, codex-2,
-# codex-3; model `*`), which serve gpt-6.3-astra (verified from the live router config 2026-12-13).
+# `codex-reviewer-failover`, a priority route whose deployments are the Codex SUBSCRIPTION seats
+# (codex, codex-2, codex-3) and then the API account openai-2, each with model `*`. The ROUTE itself
+# has a `models` allowlist, which the router enforces regardless of the deployments' `*`: on
+# 2026-12-13 it is gpt-6-astra, gpt-6-luna, gpt-6.3-astra (router config 2956). Changing
+# pr_reviewer_llm_model needs the new model in that list FIRST: after the 17:30Z converge to
+# gpt-6.3-astra every review failed `400 MODEL_NOT_SUPPORTED` until the route listed it (17:58Z).
+# After a converge, confirm the first `reviewed ...` line in `journalctl -u reviewbot`.
 # `pool-codex-api` (the OpenAI API accounts; the pointer targeted it from 2026-11-19) is not on
 # the reviewer's current path, and nothing is claimed here about those accounts and 6.3.
 # Repointing is a live router change only, nothing here or on the key changes.
