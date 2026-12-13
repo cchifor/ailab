@@ -211,11 +211,44 @@ The evidence was measured on the client's own request bodies at the tap, before 
   it.
 
 What the verdict means: the router's transparency gate is judged on the same-client control arm, which passed. That
-choice was protocol amendment 2, made after this run and before the control run. Nobody waived the FAIL. It records a
-real behavioural difference between Codex native and Codex through any router provider entry: the client leaves out
-the configuration item, part of the permission text and part of the `exec` schema. That difference is tracked
-separately. This release did not cause it.
+choice is amendment 2 in "A/B protocol as declared" below, made after this run and before the control run. Nobody
+waived the FAIL. It records a real behavioural difference between Codex native and Codex through any router provider
+entry: the client leaves out the configuration item, part of the permission text and part of the `exec` schema. This
+release did not cause it. It is the first entry under "Open items" below.
 
 **Secret continuity was not informative.** It failed in every arm: 0/12 turn-2 recalls in the A/B (`NUM=UNKNOWN`), and
 0/2 on gpt-6-astra direct. It cannot tell router from baseline here, so the next roll should replace it in the rule with
 a continuity task this model and CLI pass directly.
+
+## Open items
+
+1. **Codex native vs through the router: different client requests.** With a ChatGPT-auth provider entry, Codex CLI
+   0.177.4 sends about 20 % more input. The extra is a larger `exec` schema, longer permission text, per-message
+   metadata, a `configuration_update` item and `guardian_credits_requested`. With any router provider entry it leaves
+   these out (the router-vs-native comparison above). The client decides this before any router hop. Whether it matters
+   for task quality is not measured: the tasks here passed or failed alike in both arms. To close it, the next
+   router-ab gate run adds a native-vs-router quality task in which the left-out permission and `exec` text could
+   matter.
+2. **Secret continuity is not informative** for gpt-6.3-astra and gpt-6-astra on CLI 0.177.4 (0/12 and 0/2). Replace
+   it in the rule before the next roll.
+
+## A/B protocol as declared
+
+Kept here because the working copy was a session scratch file. The times are UTC on 2026-12-13.
+
+- **Rule, about 08:45, before any run.** These are the bounds in the margin table above, judged per task over 3 ABBA
+  pairs. Output and reasoning tokens are reported, not judged. A metric within half a margin, or an invalid run (seat
+  limit, failover, harness error), means RERUN with 3 more pairs and a decision on 6. Anything else is FAIL.
+- **Amendment 1, 09:07, after DIRECT-only smoke runs and before any pair.** The rule is unchanged.
+  - The built-in `openai` provider prefers Responses WebSockets. The tap refuses them, and the CLI retried 7 times
+    (about +5 s per run). So DIRECT uses a provider entry with the same ChatGPT login and `supports_websockets=false`.
+    Both arms then use HTTP SSE.
+  - The read task is graded on the last agent message.
+  - The layer-(a) checks are as listed in the control comparison.
+- **Amendment 2, 09:31, after the router-vs-native run and before the control run.** The rule is unchanged.
+  - That run mixes two variables: the client's provider entry, and the router.
+  - To isolate the router (the gate's own method, `scripts/router-ab/providers/codex-control.mjs`), the control arm uses
+    the same client provider entry as VIA. The tap forwards its `POST /responses` to chatgpt.com on the workstation's
+    login, with the router's native header allow-list.
+  - The router verdict is control vs VIA. The router-vs-native result is reported as measured.
+
