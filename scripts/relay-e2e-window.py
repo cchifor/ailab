@@ -838,10 +838,10 @@ def main(argv: list[str]) -> int:
     if a.cmd == "slots":
         return in_window_call("slot-state", a.cluster)
     if a.cmd == "add":
-        # Derived from the window and the slot: a retry replays the same Add agent instead of adding a second agent.
-        holder, _, _ = Lease(*lease_tools()).current()
         if a.restore_from is not None and not UUID_RE.match(a.restore_from):
             p.error("--restore-from must be a lowercase UUID")
+        # Derived from the window and the slot: a retry replays the same Add agent instead of adding a second agent.
+        holder, _, _ = Lease(*lease_tools()).current()
         # A continue is a different request from a plain Add agent: its id names the source too, so it never
         # collides with (or replays) the plain one. A plain add keeps the id it always had.
         extra = f"/restore/{a.restore_from}" if a.restore_from else ""

@@ -372,8 +372,12 @@ def saved_work(c, installation: str) -> tuple[int, dict]:
             return 1, {"op": "saved-work", "status": st, "error": _error(page)}
         rows += saved_work_summary(page)
         after = page.get("next")
-        if not after or not UUID_RE.match(str(after)):
+        if after is None:
             return 0, {"op": "saved-work", "status": st, "sources": rows, "truncated": False}
+        if not isinstance(after, str) or not UUID_RE.match(after):
+            # `next` is the last returned workerId (a lowercase UUID); anything else is not a cursor to follow
+            return 1, {"op": "saved-work", "status": st, "sources": rows, "truncated": True,
+                       "error": "the page's next cursor is not a worker id, so the list may be incomplete"}
     return 0, {"op": "saved-work", "status": 200, "sources": rows, "truncated": True}
 
 
@@ -405,14 +409,29 @@ def stop_agent(c, installation: str, worker: str, op_id: str, wait_s: int) -> tu
         return 1, out
     cur = view
     deadline = time.monotonic() + wait_s
-    while cur.get("state") not in ENDED_STATES and time.monotonic() < deadline:
-        time.sleep(POLL_S)
-        st2, found = _agent_row(c, installation, worker)
-        if st2 == 200 and found:
+    # The POST's own answer may already be ended (a state seen before the deadline counts).
+    ended = cur.get("state") in ENDED_STATES
+    last = None
+    while not ended:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(POLL_S, remaining))
+        if time.monotonic() >= deadline:
+            break  # a state observed after the deadline is a timeout
+        last, found = _agent_row(c, installation, worker)
+        if last == 200 and found is None:
+            # the list answered and no longer holds the worker: gone, so ended
+            out["delisted"] = True
+            cur, ended = dict(cur, state="deleted"), True
+        elif last == 200:
             cur = found
+            ended = cur.get("state") in ENDED_STATES
+    if last is not None:
+        out["listStatus"] = last
     out["agent"] = _stop_view(cur)
-    out["ended"] = cur.get("state") in ENDED_STATES
-    return (0 if out["ended"] else 1), out
+    out["ended"] = ended
+    return (0 if ended else 1), out
 
 
 def main() -> int:

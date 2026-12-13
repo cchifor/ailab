@@ -7,6 +7,7 @@ import os
 import tempfile
 import time
 import unittest
+from unittest import mock
 from pathlib import Path
 
 import yaml
@@ -498,7 +499,18 @@ class B2Client:
 class B2Restore(unittest.TestCase):
     def setUp(self):
         self.c = load("relay_e2e_call_b2", ROOT / "scripts" / "relay-e2e-call.py")
-        self.c.time.sleep = lambda s: None
+        self.clock = [0.0]
+        self.slept = []
+
+        def sleep(sec):
+            self.slept.append(sec)
+            self.clock[0] += sec
+        # the module's own time shim, never the shared time module
+        fake = mock.Mock(wraps=time)
+        fake.sleep, fake.monotonic = sleep, lambda: self.clock[0]
+        p = mock.patch.object(self.c, "time", fake)
+        p.start()
+        self.addCleanup(p.stop)
 
     def test_saved_work_prints_safe_fields_only(self):
         page = {"items": [{"workerId": W1, "name": "pw-web-s01", "running": False, "currentEnvironmentId": "e",
@@ -549,6 +561,40 @@ class B2Restore(unittest.TestCase):
         self.assertEqual((out["agent"]["state"], out["agent"]["leaseLive"]), ("terminated", False))
         self.assertNotIn("SECRETPREFIX", json.dumps(out))
         self.assertFalse(any("revoke" in x[1] or "remove" in x[1] for x in cl.sent))
+
+    def test_stop_delisted_after_the_post_is_ended_and_the_list_status_is_recorded(self):
+        cl = B2Client({("GET", "/api"): [(200, {"items": [self.agent("running")]}), (200, {"items": []})],
+                       ("POST", "/api"): [(200, self.agent("stopping", 1))]})
+        rc, out = self.c.stop_agent(cl, K4, W1, OP, 60)
+        self.assertEqual((rc, out["ended"], out["delisted"], out["listStatus"]), (0, True, True, 200))
+        self.assertEqual(out["agent"]["state"], "deleted")
+
+    def test_stop_poll_never_overruns_the_budget(self):
+        cl = B2Client({("GET", "/api"): [(200, {"items": [self.agent("running")]}), (503, {})],
+                       ("POST", "/api"): [(200, self.agent("stopping", 1))]})
+        rc, out = self.c.stop_agent(cl, K4, W1, OP, 3)  # shorter than POLL_S
+        self.assertEqual((rc, out["ended"]), (1, False))
+        self.assertEqual(self.slept, [3])
+        self.assertEqual(len([x for x in cl.sent if x[0] == "GET"]), 1)  # no GET after the deadline
+
+    def test_stop_state_seen_after_the_deadline_is_a_timeout(self):
+        cl = B2Client({("GET", "/api"): [(200, {"items": [self.agent("running")]}),
+                                          (200, {"items": [self.agent("terminated", 1)]})],
+                       ("POST", "/api"): [(200, self.agent("stopping", 1))]})
+        self.c.time.sleep = lambda s: self.clock.__setitem__(0, self.clock[0] + 100)  # the sleep overruns
+        rc, out = self.c.stop_agent(cl, K4, W1, OP, 5)
+        self.assertEqual((rc, out["ended"]), (1, False))
+
+    def test_saved_work_malformed_cursor_is_truncated_not_complete(self):
+        cl = B2Client({("GET", "/api"): [(200, {"items": [{"workerId": W1, "name": "a"}], "next": "garbage"})]})
+        rc, out = self.c.saved_work(cl, K4)
+        self.assertEqual((rc, out["truncated"], len(cl.sent)), (1, True, 1))
+        self.assertIn("cursor", out["error"])
+
+    def test_saved_work_page_cap_is_truncated(self):
+        cl = B2Client({("GET", "/api"): [(200, {"items": [], "next": W1})]})
+        rc, out = self.c.saved_work(cl, K4)
+        self.assertEqual((rc, out["truncated"], len(cl.sent)), (0, True, self.c.SAVED_PAGES))
 
     def test_stop_of_an_unlisted_agent_sends_nothing(self):
         cl = B2Client({("GET", "/api"): [(200, {"items": []})]})
@@ -603,8 +649,8 @@ class B2Restore(unittest.TestCase):
         for argv in (["saved-work", "other"], ["stop-agent", "ailab-k8s-4", "not-a-uuid", "--operation-id", OP],
                      ["add-agent", "ailab-k8s-4", "--operation-id", OP, "--restore-from", "x"],
                      ["stop-agent", "ailab-k8s-4", W1, "--operation-id", "bad"]):
-            self.c.sys.argv = ["c", "--username", "u", *argv]
-            with self.assertRaises(SystemExit) as e, redirect_stderr(io.StringIO()):
+            with mock.patch.object(self.c.sys, "argv", ["c", "--username", "u", *argv]), \
+                    self.assertRaises(SystemExit) as e, redirect_stderr(io.StringIO()):
                 self.c.main()
             self.assertEqual(e.exception.code, 2, argv)
 
