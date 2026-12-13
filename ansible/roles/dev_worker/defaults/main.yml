@@ -137,10 +137,14 @@ dev_worker_agent_usage_report_path: /usr/local/bin/agent-usage-report
 # incompatible feature settings", 2026-10-09: 0.160 vs 0.162 on api_key_model_discovery). The daemon's
 # updater keeps moving, so the [features] pin in tasks/codex.yml is what actually prevents that; this
 # floor only keeps the gap small.
-dev_worker_codex_version: "0.162.0"
+# 0.177.4: gpt-6.3-astra (the latest Astra, owner's default since 2026-12-13) is gated on the client version
+# upstream: measured 2026-12-13 on a ChatGPT login, 0.172.0 refused ("The 'gpt-6.3-astra' model is not
+# supported when using Codex with a ChatGPT account") and 0.177.4 accepted.
+dev_worker_codex_version: "0.177.4"
 # Written as TOP-LEVEL keys into each user's ~/.codex/config.toml (edit-in-place, see codex.yml).
-# Empty string = leave that key unmanaged.
-dev_worker_codex_model: "gpt-6-astra"
+# Empty string = leave that key unmanaged. The latest Astra (owner, 2026-12-13): bump it with each new Astra,
+# with the CLI floor above, once the router serves it (pool-codex `allow` + the accounts' models).
+dev_worker_codex_model: "gpt-6.3-astra"
 dev_worker_codex_reasoning_effort: "xhigh"
 # `[sandbox_workspace_write] network_access` in each user's ~/.codex/config.toml. Codex's workspace-write
 # sandbox (the default once a session leaves --yolo) runs every command in a fresh network namespace

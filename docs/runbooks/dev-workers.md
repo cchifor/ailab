@@ -173,9 +173,9 @@ ssh c4@192.168.0.8 'claude --version && codex --version'   # both resolve from ~
 
 **Codex version + model are ansible-managed** (role `dev_worker`, `tasks/codex.yml`, tag `codex`):
 `dev_worker_codex_version` is a floor — an older CLI is upgraded to exactly it, a newer one is left
-alone (codex does not self-update, and `gpt-6-astra` is refused upstream from CLIs < 0.153.0 —
-measured 2026-09-05: 0.152.1 rejected, 0.153.0 accepted) —
-and `dev_worker_codex_model` / `dev_worker_codex_reasoning_effort` (`gpt-6-astra` / `xhigh`) are
+alone (codex does not self-update, and new models are gated on the CLI version upstream:
+`gpt-6.3-astra` is refused from 0.172.0 and served from 0.177.4, measured 2026-12-13) —
+and `dev_worker_codex_model` / `dev_worker_codex_reasoning_effort` (`gpt-6.3-astra`, the latest Astra, / `xhigh`) are
 written as top-level keys into each user's `~/.codex/config.toml` in place and section-aware
 (`ini_file` with no section touches only the region above the first `[table]`, so the
 `[projects.*]` trust tables codex appends and any `[profiles.*]` are never edited). Roll out alone with
@@ -271,7 +271,7 @@ How a request travels:
    `CODEX_ROUTER_NO_CACHE=1` skips the fallback, which is how the fleet validator proves the live
    vault path. The key is never in the config file, and never in the environment of
    the CLI or its tools.
-2. Codex sends its own Responses request (the real model name, `gpt-6-astra`) to
+2. Codex sends its own Responses request (the real model name, `gpt-6.3-astra`) to
    `https://router.chifor.me/v1/responses`.
 3. **Per-key routing** (since 2026-10-09, llm-router model mode, `docs/runbooks/llm-router.md`
    § "Per-key routing release").
@@ -282,9 +282,11 @@ How a request travels:
      (`*`) targets, conversation placement and `native: ["codex-responses"]`, so the request is
      passed through as sent.
    - **Which models a worker may ask for.** `pool-codex` carries an allowlist (the pool setting
-     `allow`) of the same six models the old `dw-gpt-*` routes served: `gpt-6-astra`, `gpt-6-sol`,
-     `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra` and `gpt-5.6-luna`. The rollback route
-     `fallback-codex` has the same six in its `models`.
+     `allow`): the six models the old `dw-gpt-*` routes served (`gpt-6-astra`, `gpt-6-sol`,
+     `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra` and `gpt-5.6-luna`), plus `gpt-6.3-astra` since
+     2026-12-13. The rollback route `fallback-codex` has the same models in its `models`.
+     A new model also needs adding to each Codex account's models: the router discovers them as
+     client 0.156.1, which upstream's version gate never shows a newer model to.
      - Any other model name gets `400 MODEL_NOT_SUPPORTED` before any upstream call, as before.
      - Even without the allowlist, the accounts' catalogs would bound it.
      - The allowlist keeps the per-key model set explicit if a catalog grows.
