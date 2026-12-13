@@ -13,11 +13,15 @@
   vars:
     reviewer_lan_cidr: "{{ lan_cidr | default('192.168.0.0/24') }}"
     reviewer_node_major: 20
-    # Codex CLI floor (bump deliberately). gpt-6.3-astra needs >= 0.177.4 (measured 2026-12-13 on a
-    # ChatGPT login: 0.172.0 refused "not supported when using Codex with a ChatGPT account",
-    # 0.177.4 served; owner directive: codex runs the latest Astra). Before it, gpt-6-astra needed
-    # >= 0.153.0 (measured 2026-09-05). An older CLI is rejected upstream with
-    # `400 ... requires a newer version of Codex`. Older installs are upgraded to exactly this;
+    # Codex CLI floor (bump deliberately; owner directive: codex runs the latest Astra). Measured
+    # 2026-12-13 on the workstation's ChatGPT login: Codex 0.172.0 was refused gpt-6.3-astra with
+    # "The 'gpt-6.3-astra' model is not supported when using Codex with a ChatGPT account", and
+    # 0.177.4 on the SAME login was served - so that message is upstream's client-version gate for
+    # this model (same account, only the client version changed). It matters on the router path too:
+    # llm-router announces itself upstream as CODEX_CLIENT_VERSION 0.177.4 (llm-router #220), and
+    # its /v1/models listing is filtered by the client's client_version, so a reviewer CLI below the
+    # floor may not see the model's metadata; 0.177.4 is the router's own announced version.
+    # (Before 6.3, gpt-6-astra needed >= 0.153.0, measured 2026-09-05.) Older installs are upgraded to exactly this;
     # newer ones are left alone. reviewbot spawns /usr/bin/codex per job, so no restart.
     reviewer_codex_version: "0.177.4"
   pre_tasks:
