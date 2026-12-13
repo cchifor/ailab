@@ -12,7 +12,7 @@ every provider change), which ships later on its own, so any effect of this roll
 
 | Change | Live effect at the roll |
 |---|---|
-| `CODEX_CLIENT_VERSION` 0.156.1 -> 0.177.4 | The subscription-login refresh (20 s after start, then every 30 min) replaces the `allowedModels` of every router-owned Codex login with the backend's listing for 0.177.4. codex, codex-2 and codex-3 go from 4 to 9 models: + gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6.1-sol. No routed model leaves the listing, so nothing is retired or repointed |
+| `CODEX_CLIENT_VERSION` 0.156.1 -> 0.177.4 | The subscription-login refresh (20 s after start, then every 30 min) replaces the `allowedModels` of every router-owned Codex login with the backend's listing for 0.177.4. codex, codex-2 and codex-3 go from 4 to 9 models: + gpt-6.3-astra, gpt-6.2-sol, gpt-6.2-astra, gpt-6.1-terra, gpt-6.1-sol. No routed model leaves the listing, so nothing is retired or repointed. codex-4 (needs a new sign-in today, so its listing fails and it keeps its 2 models) gets the same listing on its next successful refresh; the pre-roll write below covers it too |
 | The limits probe asks for the provider's recommended model (`gpt-6-astra`), not the catalog's first entry | None: it already probes `gpt-6-astra` today. With the new listing the first entry would be gpt-6.3-astra |
 
 Measured on 2026-12-13 against the ChatGPT Codex backend:
@@ -74,7 +74,13 @@ Results:
 2. Merge, reconcile Flux, `kubectl --context admin@ai -n llm-router rollout status deploy/llm-router`. Recreate: about
    20 s without a router pod. The dev workers are told on the bus first. Not between 10:45Z and 11:45Z.
 3. Check the image and annotations on the pod, 57 plugins active, and no `pools.sync_failed` in the log. After the first
-   refresh, codex, codex-2 and codex-3 list gpt-6.3-astra.
+   refresh, codex, codex-2 and codex-3 list gpt-6.3-astra. Staging could not run this step (its credentials cannot be
+   read), so it is the roll's own gate. **Roll back (below) at once if, 2 minutes after Ready:**
+   - any of codex, codex-2 and codex-3 is no longer `ready`;
+   - any of them lost a model it listed before (gpt-6-astra, gpt-6-sol, gpt-6-luna, gpt-5.6-luna);
+   - none of them lists gpt-6.3-astra after a second refresh (`POST /admin/v1/usage/refresh` does not list models; wait
+     for the 30-minute pass or restart the pod once).
+   - `codex` route requests for gpt-6-astra fail where they succeeded before (validate-live, step 4).
 4. `validate-live`: the failing set must be the same as in step 1, or a subset of it.
 5. The configuration step above, then: `/v1/models` and the native catalog list gpt-6.3-astra on route `codex`; Codex CLI
    0.177.4 answers through the router; each seat serves it once; the A/B gate (direct vs router) on gpt-6.3-astra.
