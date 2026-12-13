@@ -25,6 +25,14 @@ OPs (the allowlist; nothing else is reachable). The installation, channel and ag
                                         agent and delete its workspace); the window confirms the deletion from the
                                         database
     agents CLUSTER                      GET /api/clusters/INSTALLATION/agents (the fields below only)
+    revise-preview CLUSTER [--release current|keep|applied] [--max-lifetime-s N]
+                                        GET .../revision (writes nothing): the safe summary of the preview
+    revise CLUSTER --operation-id UUID --release current --expect-version X.Y.Z [--max-lifetime-s N]
+                                        GET the preview, REFUSE (rc 1, no POST) when it lists a blocking refusal or its
+                                        target agent and runtime role versions are not vX.Y.Z, else POST .../revision with exactly the
+                                        preview's target and four digests (Relay Phase 0b revise: a definition
+                                        revision, e.g. a release migration; the tool must then apply the new bundle:
+                                        `relay-connector cluster verify --apply`)
 CLUSTER is a name in INSTALLATIONS; nothing else is accepted.
 
 Unlike relay-admin-call.py (relay-operator), this identity DOES approve a grant: Add agent records the person who
@@ -67,6 +75,10 @@ JOB_FIELDS = ("jobId", "installationId", "workerId", "grantId", "channelId", "na
 SLOT_FIELDS = ("slot", "mode", "hosts", "checkPending")
 AGENT_FIELDS = ("workerId", "name", "grantId", "slot", "channelId", "state", "authorityWithdrawnAt", "deletedAt",
                 "pendingOperationIds")
+REVISE_RELEASES = ("current", "keep", "applied")
+VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
+REVISE_ROLES = ("agent", "runtime", "proxy", "canary")
+REVISE_ANSWER_FIELDS = ("installationId", "state", "definitionRevision", "replayed")
 DONE_JOB = ("running", "failed", "cancelled")
 POLL_S = 10
 
@@ -179,6 +191,102 @@ def revoke_agent(c, worker: str, op_id: str) -> tuple[int, dict]:
     return 0, out
 
 
+def _side(side) -> dict | None:
+    """One side of a revise preview (ClusterRevisionSide): the release digest, the per-role versions and image refs,
+    the renderer and the lifetime. Nothing else is copied."""
+    if not isinstance(side, dict):
+        return None
+    roles, images = side.get("roles"), side.get("images")
+    return {"releaseDigest": side.get("releaseDigest"), "rendererVersion": side.get("rendererVersion"),
+            "maxLifetimeSeconds": side.get("maxLifetimeSeconds"),
+            "versions": {r: (roles.get(r) or {}).get("version") if isinstance(roles, dict) else None
+                         for r in REVISE_ROLES},
+            "images": {r: images.get(r) if isinstance(images, dict) else None for r in REVISE_ROLES}}
+
+
+def _coded(rows) -> list:
+    return [pick(r, ("code", "message")) for r in rows or [] if isinstance(r, dict)]
+
+
+def preview_summary(pv: dict) -> dict:
+    """The preview's safe fields: what an approval creates, both sides, the digests it must echo, what it changes
+    (kind, network, running agents) and every warning and blocking refusal."""
+    net = pv.get("network")
+    return {"installationId": pv.get("installationId"), "definitionRevision": pv.get("definitionRevision"),
+            "kind": pv.get("kind"), "from": _side(pv.get("from")), "to": _side(pv.get("to")),
+            "inputDigest": pv.get("inputDigest"), "outputDigest": pv.get("outputDigest"),
+            "poolDigest": pv.get("poolDigest"), "minClusterTool": pv.get("minClusterTool"),
+            "networkChanged": net.get("changed") if isinstance(net, dict) else None,
+            "runningAgents": [pick(r, ("name", "slot", "deadline")) for r in pv.get("runningAgents") or []
+                              if isinstance(r, dict)],
+            "appliedDefinitionRevision": pv.get("appliedDefinitionRevision"),
+            "verifiedDefinitionRevision": pv.get("verifiedDefinitionRevision"),
+            "warnings": _coded(pv.get("warnings")), "blocking": _coded(pv.get("blocking"))}
+
+
+def _preview_path(installation: str, release: str, max_lifetime_s: int | None) -> str:
+    path = f"/api/clusters/{installation}/revision?release={release}"
+    return path + (f"&maxLifetimeSeconds={max_lifetime_s}" if max_lifetime_s is not None else "")
+
+
+def revise_preview(c, installation: str, release: str, max_lifetime_s: int | None) -> tuple[int, dict]:
+    st, pv = c.api("GET", _preview_path(installation, release, max_lifetime_s))
+    out = {"op": "revise-preview", "status": st}
+    if st != 200 or not isinstance(pv, dict):
+        out["error"] = pv if isinstance(pv, dict) else None
+        return 1, out
+    if pv.get("installationId") != installation:
+        out["error"] = "the preview is not the pinned installation"
+        return 1, out
+    out["preview"] = preview_summary(pv)
+    return 0, out
+
+
+def revise(c, installation: str, op_id: str, release: str, expect_version: str,
+           max_lifetime_s: int | None) -> tuple[int, dict]:
+    """Approve exactly what the preview showed, and only if it is the release the owner approved. Nothing is sent
+    when the preview lists a blocking refusal, its target release (the agent role's version) is not expect_version,
+    or it lacks a digest. The hub recomputes under the environment lock and refuses a changed release or digest."""
+    rc, out = revise_preview(c, installation, release, max_lifetime_s)
+    out["op"] = "revise"
+    if rc != 0:
+        return rc, out
+    pv = out["preview"]
+    to = pv["to"] or {}
+    # The release version is the agent and runtime roles' (the runtime carries the Pi runtime); the other roles'
+    # versions are printed. A role the release did not rebuild may keep an older version.
+    tv = to.get("versions") or {}
+    versions = {tv.get("agent"), tv.get("runtime")}
+    problems = []
+    if pv["blocking"]:
+        problems.append("the preview lists blocking refusals")
+    if versions != {"v" + expect_version}:
+        problems.append(f"the target agent/runtime versions are {sorted(map(str, versions))}, not v{expect_version}")
+    if pv["kind"] is None or any(not isinstance(pv[k], str) or not re.fullmatch(r"[0-9a-f]{64}", pv[k])
+                                 for k in ("inputDigest", "outputDigest")) \
+            or not re.fullmatch(r"[0-9a-f]{64}", str(to.get("releaseDigest"))):
+        problems.append("the preview lacks a digest")
+    if pv["poolDigest"] is not None and not re.fullmatch(r"[0-9a-f]{64}", str(pv["poolDigest"])):
+        problems.append("the preview's pool digest is malformed")
+    if problems:
+        out["error"] = "refused, nothing sent: " + "; ".join(problems)
+        return 1, out
+    body = {"operationId": op_id, "release": release, "releaseDigest": to["releaseDigest"],
+            "inputDigest": pv["inputDigest"], "outputDigest": pv["outputDigest"], "poolDigest": pv["poolDigest"]}
+    if release != "applied" and max_lifetime_s is not None:
+        body["maxLifetimeSeconds"] = max_lifetime_s
+    st, ans = c.api("POST", f"/api/clusters/{installation}/revision", body)
+    out["reviseStatus"] = st
+    if st != 200 or not isinstance(ans, dict):
+        out["error"] = ans if isinstance(ans, dict) else None
+        return 1, out
+    out["approved"] = pick(ans, REVISE_ANSWER_FIELDS)
+    if ans.get("installationId") != installation or ans.get("state") != "approved":
+        out["error"] = "the answer is not an approval of this installation"
+        return 1, out
+    return 0, out
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--relay", default="https://relay.chifor.me")
@@ -203,7 +311,19 @@ def main() -> int:
     a2.add_argument("cluster", choices=sorted(INSTALLATIONS))
     a2.add_argument("worker")
     a2.add_argument("--operation-id", required=True)
+    for name in ("revise-preview", "revise"):
+        r = sub.add_parser(name)
+        r.add_argument("cluster", choices=sorted(INSTALLATIONS))
+        r.add_argument("--release", choices=REVISE_RELEASES, default="current")
+        r.add_argument("--max-lifetime-s", type=int, default=None)
+        if name == "revise":
+            r.add_argument("--operation-id", required=True)
+            r.add_argument("--expect-version", required=True)
     a = p.parse_args()
+    if getattr(a, "expect_version", None) is not None and not VERSION_RE.match(a.expect_version):
+        p.error("--expect-version must look like 0.22.1")
+    if getattr(a, "max_lifetime_s", None) is not None and not 300 <= a.max_lifetime_s <= 604_800:
+        p.error("--max-lifetime-s must be 300..604800")
     for v in (getattr(a, "operation_id", None), getattr(a, "worker", None)):
         if v is not None and not UUID_RE.match(v):
             p.error("IDs must be lowercase UUIDs")
@@ -233,6 +353,11 @@ def main() -> int:
             rc, out = slot_access(c, INSTALLATIONS[a.cluster], a.slot, a.preset, a.operation_id)
         elif a.op == "slot-state":
             rc, out = slot_state(c, INSTALLATIONS[a.cluster])
+        elif a.op == "revise-preview":
+            rc, out = revise_preview(c, INSTALLATIONS[a.cluster], a.release, a.max_lifetime_s)
+        elif a.op == "revise":
+            rc, out = revise(c, INSTALLATIONS[a.cluster], a.operation_id, a.release, a.expect_version,
+                             a.max_lifetime_s)
         else:
             rc, out = revoke_agent(c, a.worker, a.operation_id)
     except m.Fail as e:
