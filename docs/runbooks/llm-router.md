@@ -5122,6 +5122,16 @@ seat cannot be deleted while `pool-claude` is declared. While the guard lists `p
 too (422 `MESSAGES_NATIVE_REQUIRED`), so retiring the last seat takes three steps in order: remove `pool-claude` from
 the guard list in `router.yaml` (an owner merge; the router restarts), then `undeclare`, then delete the seat.
 
+### Stored pool defaults and Pi thinking "off"
+
+- **Pool defaults are stored explicitly.** The router stores the raw PATCH body, and the script sends the schema-filled
+  view, so every pool's default fields (`maxAttempts`, `spread`, `reservePercent`, `credits`, `resetAware`,
+  `loadAware`, and the rest) are stored explicitly. This was already so before 2026-12-12: the pool arrays are
+  hand-tuned. Consequence: a future router release that changes a pool default does not reach existing pools. Check the
+  router release notes on each upgrade, and re-apply such a change deliberately.
+- **Thinking "off" in Pi.** Pi's "off" sends no thinking and no effort, so Claude Code's default effort applies on the
+  seat. Pi does not offer "off" for opus, sonnet and fable (`thinkingLevelMap` `off: null`), and haiku has no thinking.
+
 ### Rollout record (2026-12-12)
 
 1. Image: ailab #2311, owner merge 14:55:12Z (`aacc0f75`). Flux rolled it at about 14:56Z: pod `llm-router-656d946f78-nnxc2`,

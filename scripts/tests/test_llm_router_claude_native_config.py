@@ -12,6 +12,8 @@ Run: python -m unittest scripts.tests.test_llm_router_claude_native_config -v
 import importlib.util
 import io
 import json
+import socket
+import subprocess
 import threading
 import unittest
 from contextlib import redirect_stdout
@@ -50,6 +52,7 @@ class FakeRouter:
         # The router returns schema-normalized values: a key's default when it is not stored (kernel/settings.ts).
         self.defaults = {"provider-claude": {"clientHints": "refuse"}}
         self.missing_route = False
+        self.drop_gets_after_patch = False
 
     def revision(self, pid):
         return f"{self.rev[pid]:064x}"
@@ -90,6 +93,10 @@ class FakeRouter:
 
             def do_GET(self):
                 fake.token_seen.append(self.headers.get("authorization"))
+                if fake.drop_gets_after_patch and fake.patches:
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)  # the client sees a reset/EOF, no HTTP reply
+                    return
                 if self.path == "/admin/v1/config":
                     return self.reply(200, {"revision": 7, "accounts": [], "capture": {}, "policies": fake.routes()})
                 pid = self.pid()
@@ -119,6 +126,7 @@ class FakeRouter:
 
     def close(self):
         self.server.shutdown()
+        self.server.server_close()
 
 
 class ClaudeNativeConfig(unittest.TestCase):
@@ -286,6 +294,69 @@ class ClaudeNativeConfig(unittest.TestCase):
         self.run_script("client-hints", "remove", "--execute")
         sent = self.fake.patches[-1][1]["values"]
         self.assertNotIn("clientHints", sent)
+
+    def test_network_error_after_a_saved_patch_keeps_the_saved_line(self):
+        # The PATCH succeeded, then the read-back dies at the socket: no traceback, the saved line, a non-zero exit.
+        self.fake.drop_gets_after_patch = True
+        code, out = self.run_script("declare", "--execute")
+        self.assertEqual(code, 1, out)
+        self.assertEqual(len(self.fake.patches), 1)
+        self.assertIn("settings saved", out)
+        self.assertIn("FAILED:", out)
+        self.assertLess(out.index("settings saved"), out.index("FAILED:"))
+        self.assertNotIn("fixture-token", out)
+
+    def test_network_error_on_the_patch_says_the_outcome_is_unknown(self):
+        self.fake.close()
+        code, out = self.run_script("declare", "--execute")
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAILED:", out)
+        self.fake = FakeRouter({"smart-pools": POOLS, "provider-claude": CLAUDE})
+        self.base = self.fake.serve()
+
+    def test_network_error_before_any_patch_is_a_clean_failure(self):
+        self.fake.close()
+        code, out = self.run_script("client-hints", "drop", "--execute")
+        self.assertEqual(code, 1, out)
+        self.assertIn("FAILED:", out)
+        self.assertNotIn("settings saved", out)
+        self.fake = FakeRouter({"smart-pools": POOLS, "provider-claude": CLAUDE})
+        self.base = self.fake.serve()
+
+    def test_kubectl_errors_are_clean_failures(self):
+        real = self.mod.subprocess.run
+        for exc in (FileNotFoundError("kubectl"), subprocess.CalledProcessError(1, ["kubectl"], stderr="denied")):
+            with self.subTest(exc=type(exc).__name__):
+                def boom(*a, **k):
+                    raise exc
+                self.mod.subprocess.run = boom
+                try:
+                    out = io.StringIO()
+                    with redirect_stdout(out):
+                        code = self.mod.main(["declare", "--base-url", self.base])
+                finally:
+                    self.mod.subprocess.run = real
+                self.assertEqual(code, 1, out.getvalue())
+                self.assertIn("FAILED:", out.getvalue())
+                self.assertIn("kubectl", out.getvalue())
+                self.assertEqual(self.fake.patches, [])
+
+    def test_non_json_reply_is_a_clean_failure(self):
+        mod = self.mod
+        orig = mod.urllib.request.urlopen
+        class R:
+            def __enter__(s): return s
+            def __exit__(s, *a): return False
+            def read(s): return b"<html>bad gateway</html>"
+        mod.urllib.request.urlopen = lambda *a, **k: R()
+        try:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = mod.main(["declare", "--base-url", self.base, "--token", "fixture-token"])
+        finally:
+            mod.urllib.request.urlopen = orig
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("FAILED:", out.getvalue())
 
     def test_token_never_printed(self):
         _, out = self.run_script("client-hints", "drop", "--execute")

@@ -76,6 +76,10 @@ class Router:
             except ValueError:
                 code = ""
             raise Failure(f"{method} {path}: HTTP {e.code} {code}".rstrip()) from None
+        except (OSError, ValueError) as e:  # URLError, timeout, reset, and a 200 body that is not JSON
+            what = "unreadable reply" if isinstance(e, ValueError) else f"network error ({type(e).__name__})"
+            unknown = "; whether the router applied it is unknown, read the settings back" if method != "GET" else ""
+            raise Failure(f"{method} {path}: {what}{unknown}") from None
 
     def settings(self, plugin):
         view = self.call("GET", f"/admin/v1/plugins/{plugin}/config")
@@ -185,17 +189,29 @@ def run(router, op, value, execute, sync_timeout):
         return 0
     if send:
         router.call("PATCH", f"/admin/v1/plugins/{plugin}/config", {"values": after}, if_match=view["revision"])
-        if normalize(router.settings(plugin).get("values", {})) != after:
+        print(f"{label}: {plugin} settings saved; verifying")
+    try:
+        if send and normalize(router.settings(plugin).get("values", {})) != after:
             raise Failure(f"{plugin}: the saved values differ from the values sent")
-    if plugin == "smart-pools":
-        wait_for_route(router, op, sync_timeout)
+        if plugin == "smart-pools":
+            wait_for_route(router, op, sync_timeout)
+    except Failure as e:
+        if send:
+            raise Failure(f"the settings were saved (above), but verification failed: {e}") from None
+        raise
     print(f"{label}: {'applied and verified' if send else 'no change needed; verified'}")
     return 0
 
 
 def admin_token():
-    raw = subprocess.run(["kubectl", "--context", "admin@ai", "-n", "llm-router", "get", "secret", "llm-router-auth",
-                          "-o", "jsonpath={.data.admin-token}"], capture_output=True, text=True, check=True).stdout
+    try:
+        raw = subprocess.run(["kubectl", "--context", "admin@ai", "-n", "llm-router", "get", "secret",
+                              "llm-router-auth", "-o", "jsonpath={.data.admin-token}"],
+                             capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError) as e:  # kubectl missing or refused: nothing was sent
+        detail = (e.stderr or "").strip().splitlines()[-1:] if isinstance(e, subprocess.CalledProcessError) else []
+        raise Failure("could not read the admin token with kubectl (--context admin@ai); nothing was sent"
+                      + (f": {detail[0]}" if detail else "")) from None
     return base64.b64decode(raw).decode().strip()
 
 
