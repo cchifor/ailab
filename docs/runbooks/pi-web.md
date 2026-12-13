@@ -90,6 +90,7 @@ expect about 2 uncached input tokens per turn.
     (`scripts/tests/test_pi_web_extension.py`).
 - **Request size:** the router takes at most 2 MiB per Messages request. A very long session can pass that; compact it
   (`/compact`) or start a new session.
+- **`/compact` says "Nothing to compact"** when everything after the first message is under ~20k tokens: Pi keeps the last ~20k tokens and cuts only between messages. That is correct behaviour, not a fault.
 
 ### Adding a Claude subscription
 
