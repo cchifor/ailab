@@ -1109,7 +1109,7 @@ class CodexLimitParkTest(unittest.TestCase):
         # llm_fallback_model is deliberately empty: _run_llm's fallback branch is claude-only,
         # so for codex the park is the ONLY thing between a spent window and a quarantine.
         # Matches host_vars/reviewer-2.yml, which sets no fallback.
-        self.m = load(self.tmp.name, llm_kind="codex", llm_model="gpt-6-astra",
+        self.m = load(self.tmp.name, llm_kind="codex", llm_model="gpt-6.3-astra",
                       llm_fallback_model="", llm_timeout_s=600, llm_sudo_user="")
         self.addCleanup(setattr, self.m, "RATE_LIMITED_UNTIL", 0.0)
         # The fakes below rebind the STDLIB's subprocess.run (the module under test imports the
@@ -3319,7 +3319,7 @@ class SeatRotationTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.m = load(self.tmp.name, llm_kind="codex", llm_model="gpt-6-astra",
+        self.m = load(self.tmp.name, llm_kind="codex", llm_model="gpt-6.3-astra",
                       llm_fallback_model="", llm_timeout_s=600, llm_sudo_user="",
                       llm_seats=SEATS_3)
         self.calls = []
@@ -3464,7 +3464,7 @@ class SeatRotationTest(unittest.TestCase):
 
     # 7 ---------------------------------------------------------------------------------
     def test_an_empty_seat_list_is_the_single_seat_path(self):
-        m = load(tempfile.mkdtemp(), llm_kind="codex", llm_model="gpt-6-astra",
+        m = load(tempfile.mkdtemp(), llm_kind="codex", llm_model="gpt-6.3-astra",
                  llm_fallback_model="", llm_sudo_user="")
         self.assertEqual(["default"], [s["name"] for s in m.SEATS])
         self.assertEqual("default", m.CURRENT_SEAT)
@@ -3565,7 +3565,7 @@ class SeatRotationTest(unittest.TestCase):
         self.assertEqual("/home/c4/.codex-seat3", m.seat_home("b"))
 
     def test_the_credential_scan_uses_the_seats_home(self):
-        m = load(tempfile.mkdtemp(), llm_kind="codex", llm_model="gpt-6-astra",
+        m = load(tempfile.mkdtemp(), llm_kind="codex", llm_model="gpt-6.3-astra",
                  llm_fallback_model="",
                  llm_seats=[{"name": "a", "sudo_user": "runa", "home": "/srv/seat-a"}])
         seen = []
@@ -3594,7 +3594,7 @@ class SeatRotationTest(unittest.TestCase):
     def test_an_unreadable_credential_file_is_COUNTED_not_silently_skipped(self):
         """The scan had no else-branch: an unreadable auth.json made it a no-op that looked
         exactly like a scan which ran and found nothing, while the output went out anyway."""
-        m = load(tempfile.mkdtemp(), llm_kind="codex", llm_model="gpt-6-astra",
+        m = load(tempfile.mkdtemp(), llm_kind="codex", llm_model="gpt-6.3-astra",
                  llm_fallback_model="", llm_seats=[{"name": "a", "sudo_user": "runa"}])
         answer = json.dumps({"summary": "s", "findings": []})
 
@@ -3724,7 +3724,7 @@ class IsolatedSeatUserTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.m = load(self.tmp.name, llm_kind="codex", llm_model="gpt-6-astra",
+        self.m = load(self.tmp.name, llm_kind="codex", llm_model="gpt-6.3-astra",
                       llm_fallback_model="", llm_sudo_user="codexrun")
         self.addCleanup(setattr, self.m, "RATE_LIMITED_UNTIL", 0.0)
         self.calls = []
@@ -4441,7 +4441,7 @@ class CodexUsageProbeTest(unittest.TestCase):
         os.environ.update({"HOME": str(self.home), "STUB_MODE": "silent", "STUB_RESULT": "{}",
                            "REVIEWBOT_CODEX_BIN": json.dumps([sys.executable, str(stub)])})
         os.environ.pop("REVIEWBOT_CODEX_RPC_TIMEOUT_S", None)
-        m = load(self.tmp.name, llm_kind="codex", llm_model="gpt-6-astra", llm_fallback_model="",
+        m = load(self.tmp.name, llm_kind="codex", llm_model="gpt-6.3-astra", llm_fallback_model="",
                  llm_cmd=["codex"], llm_sudo_user="", llm_seats=[{"name": "a"}], usage_poll_s=3600)
         m.CODEX_USAGE_PROBE = str(CODEX_USAGE_PY)
         m.subprocess.run = _REAL_RUN        # a real child process, whatever an earlier test left faked
@@ -4825,9 +4825,9 @@ class ModelLadderTest(unittest.TestCase):
         self.assertEqual("fable", self.m.CURRENT_MODEL)
         legacy = load(self.tmp.name)                     # BASE_CFG: llm_model m, fallback fb
         self.assertEqual(["m", "fb"], legacy.MODELS, "empty llm_models is the pin pair")
-        codex = load(self.tmp.name, llm_kind="codex", llm_model="gpt-6-astra",
+        codex = load(self.tmp.name, llm_kind="codex", llm_model="gpt-6.3-astra",
                      llm_fallback_model="")
-        self.assertEqual(["gpt-6-astra"], codex.MODELS)
+        self.assertEqual(["gpt-6.3-astra"], codex.MODELS)
 
     def test_a_blank_primary_stays_the_account_default_tier_ahead_of_the_fallback(self):
         """reviewer-codex on ailab#780: a host with `llm_model: ""` (the account default,
@@ -6791,7 +6791,7 @@ class CredentialKeepaliveTest(unittest.TestCase):
 
     def test_the_probe_follows_the_persona(self):
         """reviewer-2 runs the codex persona: the same watchdog, the codex probe."""
-        codex = load(self.tmp.name, llm_kind="codex", llm_model="gpt-6-astra", llm_fallback_model="",
+        codex = load(self.tmp.name, llm_kind="codex", llm_model="gpt-6.3-astra", llm_fallback_model="",
                      llm_cmd=["codex"], llm_sudo_user="", llm_seats=CLAUDE_SEATS, usage_poll_s=3600)
         seen = []
 
@@ -6812,7 +6812,7 @@ class CredentialKeepaliveTest(unittest.TestCase):
         server may refresh the token). One CLI per seat at a time, as for the keepalive: the
         probe takes the seat's lock non-blocking and, while a review holds it, the seat is
         skipped for this poll - snapshot untouched, no failure counted."""
-        codex = load(self.tmp.name, llm_kind="codex", llm_model="gpt-6-astra", llm_fallback_model="",
+        codex = load(self.tmp.name, llm_kind="codex", llm_model="gpt-6.3-astra", llm_fallback_model="",
                      llm_cmd=["codex"], llm_sudo_user="", llm_seats=CLAUDE_SEATS, usage_poll_s=3600)
         probed, held = [], []
 

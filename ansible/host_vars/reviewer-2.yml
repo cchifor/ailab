@@ -3,7 +3,10 @@
 pr_reviewer_enabled: true
 pr_reviewer_persona: codex
 pr_reviewer_llm_kind: codex
-pr_reviewer_llm_model: gpt-6-astra
+# Latest Astra (owner directive 2026-12-13; docs: the codex persona follows the newest Astra). Must equal
+# group_vars/reviewers.yml chunk_review_profiles.codex.llm_model. Effort stays medium (role default,
+# a deliberate latency choice for a review bot), not the directive's xhigh.
+pr_reviewer_llm_model: gpt-6.3-astra
 pr_reviewer_llm_cmd:
   - "/usr/bin/codex"
 pr_reviewer_llm_timeout_s: 600
@@ -15,9 +18,9 @@ journal_ship_enabled: true
 # The persona reviews through llm-router alone: seat `r`, key key_4fdbe2b833fe (routes
 # [codex-reviewer], default route codex-reviewer). codex-reviewer is a pointer: since 2026-11-19
 # (owner request) it targets `pool-codex-api`, the smart pool over the OpenAI API accounts, with
-# `openai-2` excluded (it refuses gpt-6-astra); until then it targeted the subscription pool
+# `openai-2` excluded (it refuses gpt-6-astra; the router pointer is unchanged by the 6.3 move: its seats serve gpt-6.3-astra); until then it targeted the subscription pool
 # `pool-codex`. Repointing is a live router change only, nothing here or on the key changes.
-# The seat sends the tier name (`gpt-6-astra`, no `models` map), which the key routes in model mode
+# The seat sends the tier name (`gpt-6.3-astra`, no `models` map), which the key routes in model mode
 # through its default route; naming the route itself would get 400 MODEL_REQUIRED (the pool's
 # targets are any-model). Runbook llm-router.md § "Reviewer routes (2026-10-13)".
 #
