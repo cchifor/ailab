@@ -84,7 +84,7 @@ GATEKEEPER_ONLY=0
 EXPECT_REFUSED=0
 REGISTRY_CHECK=1
 REVOCATION=0
-TENANT=phase4-probe
+TENANT=00000000-0000-0000-0000-000000000001  # the operator tenant: phase4_probe.py DEFAULT_TENANT
 REPLICAS=()
 
 usage() {
@@ -101,7 +101,7 @@ usage: scripts/s2s/phase4-probes.sh [options]
   --revocation-drill   hold a pod-bound harness token, wait while the owner revokes the pod, time the
                        rejection on each replica, and watch every replica until the token expires
   --replica POD        probe only this gatekeeper pod (repeatable); default: every pod
-  --tenant ID          tenant_id of the probe mint (default: phase4-probe)
+  --tenant ID          tenant_id of the probe mint (default: the operator tenant)
   --dry-run            print the plan; no cluster or network call
   -h, --help           this text
 
