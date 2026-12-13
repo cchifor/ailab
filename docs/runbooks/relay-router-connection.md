@@ -132,8 +132,12 @@ the 30-second sweeper revokes it) lowers rotating capacity by one agent per two 
 22. The former 8-key launch-retry headroom is intentionally not kept (the owner chose 48): a start beyond capacity
 is refused with `KEY_LIMIT` and needs Retry. A ceiling still exists because it bounds what the Relay issuer can
 mint at the Router if the hub or its admin key misbehaves: every key is spend and route access, and the Router
-schema has no unlimited value (`maxKeys` is an integer 1..1000). A Kubernetes agent's key is minted only at
-redemption, and Relay's sweeper (every 30 s) revokes it once its authority is gone (grant revoked, worker removed,
+schema has no unlimited value (`maxKeys` is an integer 1..1000). A Kubernetes agent's key is minted only when
+its started Pod redeems (a launch that fails earlier mints none). With Relay v0.22's rotating runtimes an agent's
+session can last up to 7 days (`maxLifetimeSeconds` of the environment template, 604800 on ailab-k8s-4 since
+2026-12-13), but each Router key lives at most this ceiling's `maxLifetimeSeconds` (86400 = 24 h): a rotating agent
+mints a successor before its key expires (that overlap is why it reserves two keys). Non-rotating runtimes keep one
+key for at most min(agent absolute expiry, 24 h). Relay's sweeper (every 30 s) revokes a key once its authority is gone (grant revoked, worker removed,
 stop or destroy, no live 300-second lease, superseded by a redemption retry, or still creating after 2 minutes).
 
 Change the ceiling in Git, then roll it out in this order:
