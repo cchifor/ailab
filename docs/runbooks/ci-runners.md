@@ -161,15 +161,16 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
   of GB on the SHARED Docker daemon — **build cache 10-33 GB/runner + stale images** — until the disk fills
   and CI breaks (**ci-runner-2 hit 100%**). Prunes build cache + unused images + stopped/stale-running
   containers + orphaned networks, with disk-pressure escalation. Retention starts at **24h**, tightens to
-  **6h at ≥75%** disk, and is **4h at ≥92%** (plus an actcache trim). No window may go below 4h, because the
-  job timeout is 3h. Three things run without a window, each only inside a CONFIRMED idle gap (3
-  consecutive idle reads, which narrows the false idle between steps but does not close it):
+  **6h at ≥75%** disk, and is **5h at ≥92%** (plus an actcache trim). No window may go below 5h, because the
+  job timeout is 4h30m (`gitea_runner_job_timeout`; 3h and a 4h floor until ailab#2301). Three things run
+  without a window, each only inside a CONFIRMED idle gap (3 consecutive idle reads, which narrows the
+  false idle between steps but does not close it):
   `builder prune -af` when the build cache is over its **40 GB cap** at ≥75% (20 GB until 2026-11-17: it
   fired ~3 times a day per runner, 170 full wipes of ~25 GB in 8 days, each followed by cold rebuilds;
   40 is sized for the 250 GB on-prem disks; the cloud runners keep 20 GB through `group_vars/cloud_gitea_runners.yml`
   until their 200 GB disks get a budget check), `image prune -af` at **≥88%**, and
   the dangling-record heal below (`image prune -af`, a dockerd restart, `builder prune -af`). Running
-  containers are reaped only past the **4h reap age**, and NEVER the persistent `buildx_buildkit_builder`;
+  containers are reaped only past the **5h reap age**, and NEVER the persistent `buildx_buildkit_builder`;
   NO `docker volume prune`; workspaces untouched for 48h are deleted. The idle check covers BOTH the gitea
   and GitHub runners. Only ≥92% prunes through a job the script has seen running, after its idle wait
   failed. The routine windowed prunes take one busy read, so a false idle between steps can still let them
@@ -284,9 +285,9 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
   (`/usr/lib/tmpfiles.d/tmp.conf`). It reached 9-22 GB per runner (`pytest-of-runner`, `node-compile-cache`).
   The role overrides that file by name, re-rendered from the vendor file with only the age changed to **2d**.
   It ages `/tmp/pytest-of-runner` at **6h** and `/tmp/node-compile-cache` at **1d**, and runs
-  `systemd-tmpfiles-clean` hourly. Every age stays above the 3h job timeout, so nothing a live job created
+  `systemd-tmpfiles-clean` hourly. Every age stays above the 4h30m job timeout, so nothing a live job created
   or modified can go: tmpfiles also checks ctime, and birth time where the filesystem records it. A cache
-  entry a job only READS can go (relatime refreshes atime at most daily, and 24h + 3h is over 1d); for the
+  entry a job only READS can go (relatime refreshes atime at most daily, and 24h + 4h30m is over 1d); for the
   node compile cache that costs a recompile, never a wrong result. Check with
   `systemd-tmpfiles --cat-config | grep -E '^[^#]*\s/tmp(/\S+)?\s'` (the effective /tmp lines and ages) and
   `du -sh /tmp`. The cloud runners also lose `/tmp` at every power-off (the `D` boot wipe). Tunables:
@@ -312,6 +313,21 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
   - Limit, stated plainly: a job that uses an untouched leftover older than the job timeout without
     composing or restarting it (talks to a running container or server over the network) cannot be told
     apart. That is what the adoption probe and the log-mode period are for.
+  - **k3d leftovers are removed even in log mode** (ailab#2301, `gitea_runner_reap_k3d_orphans`, default on).
+    On 2026-12-12 relay run 185358 was cancelled and its k3d registry `k3d-relay-e2e-reg-185358` stayed Up on
+    ci-runner-6 (a cancelled job never runs its teardown). The same boundary decides, and two docker
+    snapshots must agree. Only containers k3d made (label `app=k3d` and a `k3d-` name), only whole units (a
+    cluster's server, agents, load balancer and tools by `k3d.cluster`, or a registry on its own), with their
+    anonymous volumes (`docker rm -f -v`). A unit stays whole if any member was created or restarted since
+    the boundary or carries a keep label, or if a member shares a user-defined network (not `bridge`) with
+    a container that is not a leftover. Named volumes (`k3d-<cluster>-images`) and networks are left to the
+    existing prunes. Journal: `reap k3d leftover container …`; `last_reaped{kind="container"}` counts them.
+    The limit above applies: a job using an earlier job's cluster only over the network is not seen
+    (relay names its clusters and registries per run and recreates them on a clash). Set the var to false
+    to put k3d back under the mode; `gitea_runner_reap_mode: off` stops this too.
+    NB a leftover container cannot make a runner look busy: the cleanup's busy gate reads act_runner's
+    MainPID children only. What starves its idle-only prunes is a queue whose gaps between jobs are all
+    shorter than the idle confirmation (3 reads 1 s apart), leftover or not (ailab#2301).
   - It refuses outright (`gitea_runner_reap_refused 1`, logged once per reason) if `capacity` is not 1, or
     the unit's MainPID is missing or not `act_runner`.
   - Kept, always: the `buildx`/`buildkit` builders, anything matching `gitea_runner_cleanup_infra_exclude_re`
@@ -667,7 +683,7 @@ OFF on home.chifor.me pauses every enabled `cloud-ci-*` runner in Gitea (`disabl
 finishes its current job and gets no new one), waits until no cloud runner has a job in flight, and
 only then shuts the hosts down; each paused runner is re-enabled once the hosts have been dark for
 5 min and Gitea shows it offline. The dashboard shows the phase: `OFF scheduled — waiting for N CI job(s)` with a
-**CANCEL OFF** button, `powering off`, or `OFF STALLED` (drain > 3 h 15 min, a host still up 40 min
+**CANCEL OFF** button, `powering off`, or `OFF STALLED` (drain > 4 h 45 min, the job timeout + 15 min, a host still up 40 min
 after the shutdown, no node sent it, or the controller restarted mid-dispatch — hosts stay ON,
 runners stay PAUSED until CANCEL; after a mid-dispatch restart CANCEL unlocks 40 min after the
 shutdown began, because a host may still be going down).

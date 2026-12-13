@@ -80,10 +80,11 @@ GITEA_ORG = os.environ.get("GITEA_ORG", "cchifor")
 GITEA_TOKEN = os.environ.get("GITEA_TOKEN", "")  # org OWNER, scope write:organization
 CLOUD_RUNNER_PREFIX = os.environ.get("CLOUD_RUNNER_PREFIX", "cloud-ci-")
 DRAIN_POLL_SEC = int(os.environ.get("DRAIN_POLL_SEC", "20"))
-# act_runner's job timeout (gitea_runner_job_timeout, 3h) + margin. Past it, nothing that was
-# running when OFF was confirmed can still be alive, so the deadline cannot cut a legitimate job;
-# it only bounds a drain stuck on an unreachable Gitea.
-DRAIN_MAX_SEC = int(os.environ.get("DRAIN_MAX_SEC", "11700"))
+# act_runner's job timeout (gitea_runner_job_timeout, 4h30m since ailab#2301; was 3h) + 15 min. Past
+# it, nothing that was running when OFF was confirmed can still be alive, so the deadline cannot cut a
+# legitimate job; it only bounds a drain stuck on an unreachable Gitea.
+# scripts/tests/test_gitea_runner_job_timeout.py keeps it above the role's job timeout.
+DRAIN_MAX_SEC = int(os.environ.get("DRAIN_MAX_SEC", "17100"))
 # How long after the shutdown request a host that accepted it (or MAY have: a POST whose reply was
 # lost) may stay up before the OFF stalls. Deliberately past systemd's poweroff.target
 # JobTimeoutSec (30 min, then poweroff-force): by then a host that is still up is not in the middle

@@ -182,6 +182,22 @@ def compose(project, service, workdir=WORKDIR + "/abc/hostexecutor"):
             "com.docker.compose.project.working_dir": workdir}
 
 
+def k3d(cluster=None, role="registry"):
+    """The labels k3d puts on what it creates; a cluster's members also carry k3d.cluster."""
+    labels = {"app": "k3d", "k3d.role": role, "k3d.version": "v5.8.3"}
+    if cluster:
+        labels["k3d.cluster"] = cluster
+    return labels
+
+
+def anon(name):
+    return {"Type": "volume", "Name": name}
+
+
+def anon_vol(name, created):
+    return {"Name": name, "CreatedAt": iso(created), "Labels": {"com.docker.volume.anonymous": ""}}
+
+
 class Base(unittest.TestCase):
     def setUp(self):
         self._tmp = tempfile.TemporaryDirectory()
@@ -249,6 +265,30 @@ class BoundaryTests(Base):
         self.fx.run(GITEA_REAP_MODE="enforce")
         self.assertIn(P + 200, {p for _, p in self.fx.kills()})
         self.assertAlmostEqual(self.fx.state()["b_boot"], 49_990 - 5, places=3)
+
+    def test_a_compound_job_timeout_sets_the_floor(self):
+        # 4h30m (the role default since ailab#2301): floor = 50_000 - 16_200 - 600 = 33_200. The single-term
+        # parser this replaced refused `4h30m`, which turned the whole reaper off.
+        self.fx.add_proc(P + 200, 1, 33_000)   # older than the floor
+        self.fx.add_proc(P + 201, 1, 34_000)   # 4.4h old: could belong to a live job
+        self.fx.run(GITEA_REAP_MODE="enforce", GITEA_RUNNER_JOB_TIMEOUT="4h30m")
+        self.assertEqual(sorted({p for _, p in self.fx.kills()}), [P + 200])
+        self.assertIn("gitea_runner_reap_refused 0", self.fx.prom())
+
+    def test_durations_the_reaper_and_act_runner_read_alike(self):
+        mod, _env = self.fx.load()
+        for s, n in (("3h", 10_800), ("4h30m", 16_200), ("270m", 16_200), ("16200s", 16_200), ("16200", 16_200),
+                     ("1h0m30s", 3_630)):
+            self.assertEqual(mod.parse_duration(s), n, s)
+        for s in ("4.5h", "", "h", "4h 30m", "30ms", "-3h"):
+            with self.assertRaises(ValueError, msg=s):
+                mod.parse_duration(s)
+
+    def test_an_unparsable_job_timeout_refuses(self):
+        self.fx.add_proc(P + 200, 1, 10)
+        self.fx.run(GITEA_REAP_MODE="enforce", GITEA_RUNNER_JOB_TIMEOUT="4.5h")
+        self.assertEqual(self.fx.kills(), [])
+        self.assertIn("gitea_runner_reap_refused 1", self.fx.prom())
 
     def test_dead_cursor_is_cleared(self):
         self.fx.journal([[self.fx.entry(49_990)], []])
@@ -422,6 +462,154 @@ class DockerTests(Base):
         self.assertGreaterEqual(log.count("ps -aq --no-trunc"), 2, "enforce takes a second snapshot before removing")
 
 
+class K3dTests(Base):
+    """ailab#2301: a cancelled job's k3d registry (k3d-relay-e2e-reg-185358) stayed Up on ci-runner-6. In log
+    mode the reaper removes k3d leftovers anyway, as whole units, with their anonymous volumes."""
+
+    def setUp(self):
+        super().setUp()
+        self.fx.journal([[self.fx.entry(49_990)]])      # B ~= 49_985, a fresh edge; floor 38_600
+
+    def removals(self):
+        return [l for l in self.fx.text("docker.log").splitlines() if l.startswith(("rm ", "network rm ", "volume rm "))]
+
+    def test_log_mode_removes_a_leftover_registry_with_its_anonymous_volume(self):
+        self.fx.docker(
+            containers=[ctr("r1", "k3d-relay-e2e-reg-185358", 49_000, 49_000, image="registry:2.8.3", labels=k3d(),
+                            mounts=[anon("a" * 64)], networks=["relay-e2e-185358"]),
+                        ctr("x1", "old-leftover", 20_000, 20_000, mounts=[anon("b" * 64)])],
+            volumes=[anon_vol("a" * 64, 49_000), anon_vol("b" * 64, 20_000)],
+            networks=[{"Id": "n1", "Name": "relay-e2e-185358", "Created": iso(49_000), "Labels": {}, "Containers": {"r1": {}}}])
+        self.fx.run()
+        self.assertEqual(self.removals(), ["rm -f -v r1"])
+        self.assertIn("reap k3d leftover container k3d-relay-e2e-reg-185358 (registry:2.8.3) of k3d container "
+                      "k3d-relay-e2e-reg-185358", self.fx.text("logger.log"))
+        w = "\n".join(self.fx.would())
+        self.assertIn("container old-leftover", w)           # everything else is still only reported
+        self.assertIn("volume " + "b" * 64, w)
+        self.assertNotIn("k3d-relay", w)
+        self.assertNotIn("a" * 64, w)                         # went with its container (rm -v)
+        self.assertIn('gitea_runner_reap_last_reaped{kind="container"} 1', self.fx.prom())
+        self.assertGreaterEqual(self.fx.text("docker.log").count("ps -aq --no-trunc"), 2,
+                                "a second snapshot must agree before a k3d leftover is removed")
+        self.assertNotIn("r1", [w["id"] for w in self.fx.state().get("would", [])])
+
+    def test_a_whole_leftover_cluster_goes_in_one_call(self):
+        c = "relay-e2e185358"
+        self.fx.docker(containers=[ctr(i, f"k3d-{c}-{n}", 48_000, 48_100, labels=k3d(c, r), networks=["relay-e2e-185358"])
+                                   for i, n, r in (("s0", "server-0", "server"), ("a0", "agent-0", "agent"),
+                                                   ("lb", "serverlb", "loadbalancer"), ("t0", "tools", "noRole"))])
+        self.fx.run()
+        self.assertEqual(self.removals(), ["rm -f -v a0 lb s0 t0"])
+
+    def test_a_cluster_the_current_job_extended_or_restarted_is_kept_whole(self):
+        c = "shared"
+        for young in (ctr("a1", f"k3d-{c}-agent-1", 49_995, 49_995, labels=k3d(c, "agent")),     # k3d node create
+                      ctr("a1", f"k3d-{c}-agent-1", 48_000, 49_996, labels=k3d(c, "agent")),     # k3d cluster start
+                      ctr("a1", f"k3d-{c}-agent-1", 48_000, 48_000, labels=dict(k3d(c, "agent"), **{"ci.keep": ""}))):
+            with self.subTest(young=young["Created"] + young["State"]["StartedAt"] + str(young["Config"]["Labels"])):
+                (self.fx.root / "state.json").unlink(missing_ok=True)
+                (self.fx.root / "docker.log").unlink(missing_ok=True)
+                (self.fx.root / "logger.log").unlink(missing_ok=True)
+                self.fx.docker(containers=[ctr("s0", f"k3d-{c}-server-0", 48_000, 48_000, labels=k3d(c, "server")), young])
+                self.fx.run()
+                self.assertEqual(self.removals(), [])
+                self.assertEqual([l for l in self.fx.would() if "k3d-" in l], [], "a kept unit is not a would-reap either")
+
+    def test_a_registry_on_a_live_containers_network_is_kept(self):
+        self.fx.docker(containers=[ctr("r1", "k3d-reg", 30_000, 30_000, labels=k3d(), networks=["e2e"]),
+                                   ctr("j1", "job-web", 49_996, 49_996, networks=["e2e"])])
+        self.fx.run()
+        self.assertEqual(self.removals(), [])
+
+    def test_the_default_bridge_is_not_a_shared_network(self):
+        self.fx.docker(containers=[ctr("r1", "k3d-reg", 30_000, 30_000, labels=k3d(), networks=["bridge"]),
+                                   ctr("j1", "job-web", 49_996, 49_996, networks=["bridge"])])
+        self.fx.run()
+        self.assertEqual(self.removals(), ["rm -f -v r1"])
+
+    def test_a_kept_unit_keeps_what_shares_a_network_with_it(self):
+        # the live job's container is on n2 only; the old cluster spans n1 and n2; the old registry is on n1 only
+        self.fx.docker(containers=[ctr("r1", "k3d-reg", 30_000, 30_000, labels=k3d(), networks=["n1"]),
+                                   ctr("s0", "k3d-c-server-0", 30_000, 30_000, labels=k3d("c", "server"), networks=["n1", "n2"]),
+                                   ctr("j1", "job-web", 49_996, 49_996, networks=["n2"])])
+        self.fx.run()
+        self.assertEqual(self.removals(), [])
+
+    def test_a_unit_kept_for_one_member_keeps_its_neighbours(self):
+        # the live job added agent-1 (no network of its own here); the cluster's old server shares n1 with an
+        # old registry, which the live cluster may be using (`--registry-use`)
+        self.fx.docker(containers=[ctr("s0", "k3d-c-server-0", 30_000, 30_000, labels=k3d("c", "server"), networks=["n1"]),
+                                   ctr("a1", "k3d-c-agent-1", 49_996, 49_996, labels=k3d("c", "agent")),
+                                   ctr("r1", "k3d-reg", 30_000, 30_000, labels=k3d(), networks=["n1"])])
+        self.fx.run()
+        self.assertEqual(self.removals(), [])
+
+    def test_only_what_k3d_made_label_and_name(self):
+        self.fx.docker(containers=[ctr("n1", "k3d-lookalike", 20_000, 20_000),
+                                   ctr("n2", "registry", 20_000, 20_000, labels=k3d())])
+        self.fx.run()
+        self.assertEqual(self.removals(), [])
+        w = "\n".join(self.fx.would())
+        self.assertIn("container k3d-lookalike", w)
+        self.assertIn("container registry", w)
+
+    def test_the_switch_off_leaves_k3d_to_the_mode(self):
+        self.fx.docker(containers=[ctr("r1", "k3d-reg", 30_000, 30_000, labels=k3d())])
+        self.fx.run(GITEA_REAP_K3D_ORPHANS="0")
+        self.assertEqual(self.removals(), [])
+        self.assertIn("container k3d-reg", "\n".join(self.fx.would()))
+
+    def test_the_reaper_kill_switch_stops_k3d_too(self):
+        self.fx.docker(containers=[ctr("r1", "k3d-reg", 30_000, 30_000, labels=k3d())])
+        self.fx.run(GITEA_REAP_MODE="off")
+        self.assertEqual(self.fx.text("docker.log"), "")
+
+    def test_a_late_edge_takes_only_what_is_older_than_the_floor(self):
+        self.fx.journal([[self.fx.entry(49_000)]])   # B is 1000 s old: the floor (38_600) decides
+        self.fx.docker(containers=[ctr("r1", "k3d-before-b", 45_000, 45_000, labels=k3d()),
+                                   ctr("r2", "k3d-before-floor", 30_000, 30_000, labels=k3d())])
+        self.fx.run()
+        self.assertEqual(self.removals(), ["rm -f -v r2"])
+
+    def test_with_no_task_line_the_periodic_pass_uses_the_floor(self):
+        self.fx.journal([[]])
+        self.fx.docker(containers=[ctr("r1", "k3d-young", 45_000, 45_000, labels=k3d()),
+                                   ctr("r2", "k3d-old", 30_000, 30_000, labels=k3d())])
+        self.fx.run()
+        self.assertEqual(self.removals(), ["rm -f -v r2"])
+
+    def test_a_second_snapshot_that_disagrees_removes_nothing(self):
+        c = "grows"
+        first = [ctr("s0", f"k3d-{c}-server-0", 30_000, 30_000, labels=k3d(c, "server"))]
+        self.fx.docker(containers=first)
+        mod, env = self.fx.load()
+        orig = mod.docker_snapshot
+
+        def then_a_node_joins():
+            out = orig()
+            self.fx.docker(containers=first + [ctr("a1", f"k3d-{c}-agent-1", 49_997, 49_997, labels=k3d(c, "agent"))])
+            return out
+        mod.docker_snapshot = then_a_node_joins
+        with mock.patch.dict(os.environ, env), mock.patch("os.kill", side_effect=AssertionError):
+            mod.main()
+        self.assertEqual(self.removals(), [])
+
+    def test_an_incomplete_inventory_removes_nothing(self):
+        self.fx.docker(containers=[ctr("r1", "k3d-reg", 30_000, 30_000, labels=k3d())], inspect_fail=True)
+        self.fx.run()
+        self.assertEqual(self.removals(), [])
+        self.assertIn("gitea_runner_reap_docker_skipped 1", self.fx.prom())
+
+    def test_enforce_takes_k3d_with_its_volumes_and_the_rest_as_before(self):
+        self.fx.docker(containers=[ctr("r1", "k3d-reg", 30_000, 30_000, labels=k3d(), mounts=[anon("a" * 64)]),
+                                   ctr("x1", "old-leftover", 20_000, 20_000)],
+                       volumes=[anon_vol("a" * 64, 30_000),
+                                {"Name": "platform_x", "CreatedAt": iso(20_000), "Labels": {"com.docker.compose.project": "platform"}}])
+        self.fx.run(GITEA_REAP_MODE="enforce")
+        self.assertEqual(self.removals(), ["rm -f -v r1", "rm -f x1", "volume rm platform_x"])
+
+
 class AdoptionAndBeaconTests(Base):
     def tick(self, dt, **kw):
         self.fx.run(GITEA_REAP_NOW=str(NOW + dt), **kw)
@@ -494,6 +682,21 @@ class EnvDriftTests(unittest.TestCase):
         keys = set(re.findall(r'\bcfg\("([A-Z_]+)"', SCRIPT.read_text())) - self.SCRIPT_DEFAULT_ONLY
         rendered = set(re.findall(r"^([A-Z_]+)=", ENV_TEMPLATE.read_text(), re.M))
         self.assertEqual(sorted(keys - rendered), [], "reaper tunables missing from gitea-runner-reclaim.env.j2")
+
+    def test_script_defaults_equal_the_role_defaults(self):
+        # Every case above sets the job timeout explicitly, so a drifted script default would be tested by
+        # nothing. The floor is the reaper's own "no job is still running" rule: it must use the timeout
+        # act_runner enforces.
+        defaults = (HERE.parent / "defaults" / "main.yml").read_text()
+        src = SCRIPT.read_text()
+        for var, knob, conv in (("gitea_runner_job_timeout", "GITEA_RUNNER_JOB_TIMEOUT", str),
+                                ("gitea_runner_reap_k3d_orphans", "GITEA_REAP_K3D_ORPHANS",
+                                 lambda v: {"true": "1", "false": "0"}[v.lower()])):
+            with self.subTest(var=var):
+                role = re.findall(rf"^{var}:\s*(\S+)", defaults, re.M)
+                self.assertEqual(len(role), 1, f"{var} must be defined once in defaults/main.yml")
+                script = re.findall(rf'cfg\("{knob}", "([^"]*)"\)', src)
+                self.assertEqual(script, [conv(role[0])], f"{knob} script default vs {var}")
 
     def test_injection_points_never_come_from_the_env_file(self):
         src = SCRIPT.read_text()

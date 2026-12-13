@@ -13,7 +13,7 @@
 # decide destructive actions. Instead every operation is SAFE-BY-CONSTRUCTION — it can never remove a
 # resource a live job (Gitea OR GitHub) is using OR recently created:
 #   * containers: only `container prune` (stopped) + reap RUNNING ones OLDER than a job's max wall-clock
-#     (REAP_AGE, default 4h > the 3h job timeout), EXCLUDING the persistent buildx/buildkit builder. A
+#     (REAP_AGE, default 5h > the 4h30m job timeout), EXCLUDING the persistent buildx/buildkit builder. A
 #     live job's containers are younger than its timeout, so they are never touched.
 #   * images / build-cache / networks: pruned only with a retention WINDOW (`--filter until=`), so
 #     in-use and recently-used entries are always kept (a fresh build reuses recent cache/images).
@@ -24,6 +24,8 @@
 #     This script still never removes a volume. The job-boundary reaper (gitea-runner-reap.py, run by the
 #     reclaim tick) removes compose-labelled and anonymous volumes of EARLIER jobs, but only in
 #     gitea_runner_reap_mode=enforce, and only volumes no container references (see the role defaults).
+#     The one exception it makes in `log` mode is a k3d cluster or registry an earlier job left (ailab#2301),
+#     removed with its anonymous volumes (gitea_runner_reap_k3d_orphans).
 # THREE OPERATIONS ARE DELIBERATELY NOT SAFE-BY-CONSTRUCTION, and nothing about the window argument
 # above covers any of them:
 #   * the build-cache SIZE cap in section 3b runs `builder prune -af`, which has NO retention window and
@@ -61,19 +63,19 @@ ROUTINE_UNTIL="${GITEA_CLEANUP_ROUTINE_UNTIL:-24h}"     # steady state: keep ima
 PRESSURE_PCT="${GITEA_CLEANUP_PRESSURE_PCT:-75}"        # disk% >= this -> tighten the window
 PRESSURE_UNTIL="${GITEA_CLEANUP_PRESSURE_UNTIL:-6h}"
 CRITICAL_PCT="${GITEA_CLEANUP_CRITICAL_PCT:-92}"        # disk% >= this -> hard window + actcache trim
-CRITICAL_UNTIL="${GITEA_CLEANUP_CRITICAL_UNTIL:-4h}"    # clamped up to MIN_UNTIL_SEC — see clamp_win()
-REAP_AGE_SEC="${GITEA_CLEANUP_REAP_AGE_SEC:-14400}"     # remove RUNNING containers older than this (4h)
+CRITICAL_UNTIL="${GITEA_CLEANUP_CRITICAL_UNTIL:-5h}"    # clamped up to MIN_UNTIL_SEC — see clamp_win()
+REAP_AGE_SEC="${GITEA_CLEANUP_REAP_AGE_SEC:-18000}"     # remove RUNNING containers older than this (5h)
 # HARD FLOOR for every `--filter until=` window, in seconds. Under the containerd image store `until`
 # compares c8dimages.Image.CreatedAt — the LOCAL record time, i.e. when THIS host pulled or tagged the
 # image, NOT the image's build date. And in HOST mode an act_runner job creates no container, so
 # filterImagesUsedByContainers() protects nothing: the window is the ONLY thing standing between a live
 # job and an image it pulled at minute 0 to run at minute 50. Any window shorter than the job timeout
-# (gitea_runner_job_timeout, 3h) can therefore delete an image out from under a running job.
+# (gitea_runner_job_timeout, 4h30m) can therefore delete an image out from under a running job.
 # CRITICAL_UNTIL was 1h — below the job timeout — and section 4 applies it on the mid-job path, so the
 # old comment there ("still protects a <1h running build") asserted a guarantee the code did not have.
 # This is the same invariant REAP_AGE_SEC already documents for containers ("MUST exceed the job
 # timeout"); the prune windows simply never had it applied.
-MIN_UNTIL_SEC="${GITEA_CLEANUP_MIN_UNTIL_SEC:-14400}"   # 4h > 3h job timeout
+MIN_UNTIL_SEC="${GITEA_CLEANUP_MIN_UNTIL_SEC:-18000}"   # 5h > 4h30m job timeout (4h > 3h until ailab#2301)
 INFRA_EXCLUDE_RE="${GITEA_CLEANUP_INFRA_EXCLUDE_RE:-buildkit|buildx}" # never reap the persistent builder
 ACTCACHE_DIR="${GITEA_CLEANUP_ACTCACHE_DIR:-/home/runner/act-runner/.cache/actcache}"
 ACTCACHE_MAX_MB="${GITEA_CLEANUP_ACTCACHE_MAX_MB:-1536}"
@@ -152,7 +154,7 @@ TARGET_AGE_EVERY_H="${GITEA_CLEANUP_TARGET_AGE_EVERY_H:-6}"
 TARGET_AGE_STAMP="${GITEA_CLEANUP_TARGET_AGE_STAMP:-$(dirname "$HEAL_STATE")/target-age-sweep.stamp}"
 BUILDKIT_DB="${GITEA_CLEANUP_BUILDKIT_DB:-/var/lib/docker/buildkit/cache.db}" # its size goes in the beacon
 # Leaked buildx builders (a read-only metric, see write_buildx_leak_metric): a builder container counts as
-# leaked once BuildKit has written nothing to its state volume for this long (12h, against a 3h job timeout).
+# leaked once BuildKit has written nothing to its state volume for this long (12h, against a 4h30m job timeout).
 BUILDX_LEAK_IDLE_SEC="${GITEA_CLEANUP_BUILDX_LEAK_IDLE_SEC:-43200}"
 # Sizing a leaked volume walks it (du), so each size is cached this long per volume, and recomputed sooner
 # when the volume's activity changes.
@@ -171,7 +173,7 @@ build_cache_bytes() {
 is_num() { case "${1:-}" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 
 # Clamp a `--filter until=` window UP to MIN_UNTIL_SEC and emit it in seconds (docker accepts a bare
-# duration like `14400s`). Fails SAFE in both directions: anything unparseable becomes the floor rather
+# duration like `18000s`). Fails SAFE in both directions: anything unparseable becomes the floor rather
 # than being passed through, so a typo'd override can never widen the deletion set.
 clamp_win() {
   local w="${1:-}" n u s floor
@@ -179,11 +181,12 @@ clamp_win() {
   # otherwise propagates straight into the filter: `MIN_UNTIL_SEC='' clamp_win garbage` emitted the
   # bare string `s`, docker rejected `--filter until=s`, and every prune call site swallows its own
   # errors (`|| true`) — so a single typo'd override would have silently disabled ALL window prunes
-  # while the sweep still reported success. Fall back to the built-in 4h rather than trusting it.
+  # while the sweep still reported success. Fall back to the built-in 5h rather than trusting it (it must
+  # exceed the job timeout too, so it moves with MIN_UNTIL_SEC's default).
   floor="$MIN_UNTIL_SEC"
   if ! is_num "$floor" || [ "$floor" -le 0 ]; then
-    log "MIN_UNTIL_SEC='${MIN_UNTIL_SEC}' is not a positive integer -> using the built-in 14400s floor"
-    floor=14400
+    log "MIN_UNTIL_SEC='${MIN_UNTIL_SEC}' is not a positive integer -> using the built-in 18000s floor"
+    floor=18000
   fi
   n="${w%[smhd]}"; u="${w#"$n"}"
   if ! is_num "$n"; then printf '%ss' "$floor"; return 0; fi
@@ -230,6 +233,12 @@ write_beacon() {
 # This is deliberately narrow: a wrong answer here either starves reclamation (what happened) or
 # prunes through a live job (the containerd-GC race). Every uncertain read below therefore returns
 # BUSY — see the per-branch notes in any_job_running(), which implement that rather than assert it.
+#
+# Containers are NOT part of this signal, so a container a cancelled job left running (the k3d registry
+# of ailab#2301) cannot make the host read busy: what such a leftover costs is its disk and the images it
+# pins from `image prune -af`. The reaper removes k3d leftovers on the reclaim tick (gitea-runner-reap.py).
+# What does starve it is a queue whose gaps between jobs are all shorter than the idle confirmation
+# (IDLE_CONFIRM_POLLS reads, IDLE_POLL_SEC apart), leftover or not.
 PEER_JOB_PROCESS_RE="${GITEA_CLEANUP_PEER_JOB_PROCESS_RE:-Runner\.Worker}"
 
 # EVERY uncertain answer below returns BUSY. That is not decoration: an unreadable signal misread as
@@ -1138,7 +1147,7 @@ fi
 #    script's per-workspace /proc scan blow the daemon's start-pre budget and take the whole fleet
 #    offline (see gitea-runner-reclaim.sh + tests/test-reclaim.sh). Prune any workspace whose ENTIRE
 #    tree is older than the age gate. SAFE-BY-CONSTRUCTION like every op above: the gate (48h default)
-#    >> the 3h job timeout and a job freshens its checkout at start, so a live/recent workspace always
+#    >> the 4h30m job timeout and a job freshens its checkout at start, so a live/recent workspace always
 #    trips the -newermt probe (which short-circuits on the first fresh entry). Path-guarded like the
 #    actcache trim. Reached only from an idle sweep, or from the critical last-resort path above.
 #    work/tool_cache is NOT a workspace: it is the runner's RUNNER_TOOL_CACHE, which setup-node,

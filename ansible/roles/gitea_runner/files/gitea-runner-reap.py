@@ -26,6 +26,13 @@ Modes: off | log | enforce. `log` (the default) only reports `would-reap ...` an
 that gates the switch to enforce. Not detectable, and documented as such: a job that talks to an
 untouched leftover (a running container it neither restarts nor composes, a server it only connects
 to) without changing it. Process reaping stays behind the same gate.
+
+One exception to `log`, GITEA_REAP_K3D_ORPHANS=1 (ailab#2301): a k3d cluster or registry that an earlier
+job left behind (a cancelled job never runs its teardown) is REMOVED in `log` mode too, with its
+anonymous volumes (`docker rm -f -v`), on the same boundary and the same two agreeing snapshots as
+`enforce`. Only whole units go (a cluster's nodes, load balancer and tools; or a registry on its own),
+and a unit is kept if any member is not a leftover or shares a user-defined network with a container
+that is not one (see k3d_select). This runs on the reclaim tick, before its busy gate.
 """
 import datetime
 import json
@@ -71,8 +78,9 @@ def inj(name, default):
 SERVICE = cfg("GITEA_RUNNER_SERVICE", "gitea-act-runner.service")
 WORKDIR_PARENT = cfg("GITEA_RUNNER_WORKDIR_PARENT", "/home/runner/act-runner/work").rstrip("/")
 CONFIG_YAML = os.path.join(cfg("GITEA_RUNNER_CONFIG_DIR", "/home/runner/act-runner"), "config.yaml")
-JOB_TIMEOUT = cfg("GITEA_RUNNER_JOB_TIMEOUT", "3h")
+JOB_TIMEOUT = cfg("GITEA_RUNNER_JOB_TIMEOUT", "4h30m")
 MODE = cfg("GITEA_REAP_MODE", "log")
+K3D_ORPHANS = cfg("GITEA_REAP_K3D_ORPHANS", "1") == "1"
 MARGIN_SEC = float(cfg("GITEA_REAP_MARGIN_SEC", "5"))
 GRACE_SEC = float(cfg("GITEA_REAP_GRACE_SEC", "600"))
 PERIODIC_SEC = float(cfg("GITEA_REAP_PERIODIC_SEC", "900"))
@@ -142,10 +150,16 @@ def over_deadline():
 
 
 def parse_duration(s):
-    m = re.fullmatch(r"\s*(\d+)\s*([smhd]?)\s*", str(s))
-    if not m:
+    """Whole seconds, or whole-number unit terms in a row: `3h`, `4h30m`, `270m`, `16200s`. The job timeout
+    is also act_runner's (a Go duration), so `4h30m` must parse here as it does there: the single-term
+    parser this replaced refused it, and a refusal turns the whole reaper off. A fraction (`4.5h`) or a
+    Go-only unit (`ms`) is refused rather than guessed; tasks/main.yml rejects those before they ship."""
+    t = str(s).strip()
+    if re.fullmatch(r"\d+", t):
+        return int(t)
+    if not re.fullmatch(r"(\d+[dhms])+", t):
         raise ValueError(f"unparsable duration {s!r}")
-    return int(m.group(1)) * {"": 1, "s": 1, "m": 60, "h": 3600, "d": 86400}[m.group(2)]
+    return sum(int(n) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[u] for n, u in re.findall(r"(\d+)([dhms])", t))
 
 
 def rfc3339(ts, never_ok=False):
@@ -475,6 +489,57 @@ def docker_snapshot():
     return containers, nets, vols
 
 
+# k3d (ailab#2301). k3d names every container it creates k3d-<name>[-<role>-<n>] and labels it app=k3d; the
+# server, agents, load balancer and tools container of one cluster also carry k3d.cluster=<cluster>. A cancelled
+# job never runs its teardown, so its cluster or registry stays Up (k3d-relay-e2e-reg-185358 on ci-runner-6,
+# 2026-12-12), holding anonymous volumes (a k3s node's whole image store, a registry's pushed images).
+K3D_NAME_RE = re.compile(r"^k3d-[A-Za-z0-9][A-Za-z0-9_.-]*$")
+DEFAULT_NETWORKS = frozenset(("bridge", "host", "none"))
+
+
+def k3d_unit(c):
+    """('cluster', <name>) for a member of a k3d cluster, ('container', <name>) for any other container k3d
+    made (a registry from `k3d registry create`), None for a container k3d did not make (label AND name)."""
+    labels = c["labels"]
+    if labels.get("app") != "k3d" or not K3D_NAME_RE.match(c["name"]):
+        return None
+    cluster = labels.get("k3d.cluster")
+    return ("cluster", cluster) if isinstance(cluster, str) and cluster else ("container", c["name"])
+
+
+def k3d_select(containers, cand_c):
+    """(cand_c minus the members of every k3d unit that is kept, {unit: sorted member ids} of the units that
+    are leftovers as a whole). A unit is a leftover only when EVERY member is a candidate (created and last
+    started before E, not kept by label or the infra regex) and no member shares a user-defined network with
+    a container that is not a candidate. The first rule keeps a cluster the current job extended
+    (`k3d node create`) or restarted (`k3d cluster start`); the second keeps a cluster or registry the
+    current job attached a container to (`--registry-use`, `docker network connect`). A kept unit keeps
+    whatever shares a network with it in turn, so the rules are applied until nothing changes. The default
+    networks do not count: every plain container is on `bridge`."""
+    cand_ids = {c["id"] for c in cand_c}
+    units = {}
+    for c in containers:
+        u = k3d_unit(c)
+        if u:
+            units.setdefault(u, []).append(c)
+    keep = {c["id"] for c in containers if c["id"] not in cand_ids}
+    changed = True
+    while changed:
+        changed = False
+        live_nets = {n for c in containers if c["id"] in keep for n in c["networks"]} - DEFAULT_NETWORKS
+        for members in units.values():
+            ids = {m["id"] for m in members}
+            if ids <= keep:
+                continue
+            if ids & keep or any(set(m["networks"]) & live_nets for m in members):
+                keep |= ids
+                changed = True
+    leftovers = {u: tuple(sorted(m["id"] for m in members)) for u, members in units.items()
+                 if not {m["id"] for m in members} & keep}
+    kept = {m["id"] for u, members in units.items() if u not in leftovers for m in members}
+    return [c for c in cand_c if c["id"] not in kept], leftovers
+
+
 def docker_candidates(e_epoch, b_epoch, snapshot):
     containers, networks, volumes = snapshot
     # Project veto: a compose project with a container created at/after B is in use by the current job.
@@ -491,6 +556,8 @@ def docker_candidates(e_epoch, b_epoch, snapshot):
         if not peers_none() and not c["workdir_attr"]:
             continue  # a co-located GitHub agent's container (or unknown): never ours to touch
         cand_c.append(c)
+    # k3d unit veto, like the compose project veto above: part of a kept unit is never a candidate.
+    cand_c, k3d = k3d_select(containers, cand_c)
     cand_ids = {c["id"] for c in cand_c}
     survivors = [c for c in containers if c["id"] not in cand_ids]
     used_nets = {n for c in survivors for n in c["networks"]}
@@ -520,8 +587,9 @@ def docker_candidates(e_epoch, b_epoch, snapshot):
             continue
         if not peers_none() and (anonymous or project not in gitea_projects):
             continue  # on a shared daemon an anonymous volume cannot be attributed at all
-        cand_v.append({"kind": "volume", "id": v.get("Name", ""), "name": v.get("Name", ""), "project": project})
-    return cand_c, cand_n, cand_v
+        cand_v.append({"kind": "volume", "id": v.get("Name", ""), "name": v.get("Name", ""), "project": project,
+                       "anonymous": anonymous})
+    return cand_c, cand_n, cand_v, k3d
 
 
 def docker_rm(kind, ids):
@@ -651,27 +719,44 @@ def run_pass(st, kind_of_pass, e_boot, b_boot, bt, now, now_boot, mainpid):
             log(f"would-reap process pid={pid} age={int(now_boot - start)}s {proc_label(pid)} {tag}")
             remember(st, "process", f"{pid}:{start}", f"pid {pid}", now, cpu=cpu)
     docker_skipped, snapshot = False, None
+    k3d_on = MODE == "enforce" or K3D_ORPHANS
     try:
         if over_deadline():
             raise Incomplete("deadline")
-        # computed AFTER the process step (in enforce that includes the TERM wait), and in enforce a
-        # second snapshot must agree with the first before anything is removed
+        # computed AFTER the process step (in enforce that includes the TERM wait), and before anything is
+        # removed (enforce, or a k3d leftover) a second snapshot must agree with the first
         snapshot = docker_snapshot()
-        cand = docker_candidates(e_epoch, b_epoch, snapshot)
-        if MODE == "enforce":
-            again = docker_candidates(e_epoch, b_epoch, docker_snapshot())
-            keep = {(o["kind"] if "kind" in o else "container", o["id"]) for grp in again for o in grp}
-            cand = tuple([o for o in grp if (o.get("kind", "container"), o["id"]) in keep] for grp in cand)
+        cand_c, cand_n, cand_v, k3d = docker_candidates(e_epoch, b_epoch, snapshot)
+        if not k3d_on:
+            k3d = {}
+        if MODE == "enforce" or k3d:
+            a_c, a_n, a_v, a_k3d = docker_candidates(e_epoch, b_epoch, docker_snapshot())
+            if MODE == "enforce":
+                keep = {("container", c["id"]) for c in a_c} | {(o["kind"], o["id"]) for o in a_n + a_v}
+                cand_c = [c for c in cand_c if ("container", c["id"]) in keep]
+                cand_n, cand_v = [[o for o in grp if (o["kind"], o["id"]) in keep] for grp in (cand_n, cand_v)]
+            # a unit goes only when both snapshots call it a leftover with the same members
+            k3d = {u: ids for u, ids in k3d.items() if a_k3d.get(u) == ids}
     except Incomplete as e:
         docker_skipped = True
         log(f"docker part of the {kind_of_pass} pass skipped (fail closed): {e}")
-        cand = ([], [], [])
-    cand_c, cand_n, cand_v = cand
+        cand_c, cand_n, cand_v, k3d = [], [], [], {}
+    # A k3d leftover goes with its anonymous volumes (`rm -v`), so those are not volume candidates of their own.
+    k3d_ids = {i for ids in k3d.values() for i in ids}
+    k3d_vols = {v for c in cand_c if c["id"] in k3d_ids for v in c["volumes"]}
+    cand_v = [v for v in cand_v if not (v["anonymous"] and v["id"] in k3d_vols)]
     counts.update(container=len(cand_c), network=len(cand_n), volume=len(cand_v))
+    by_id = {c["id"]: c for c in cand_c}
+    for (ukind, uname), ids in sorted(k3d.items()):
+        for i in ids:
+            log(f"reap k3d leftover container {by_id[i]['name']} ({by_id[i]['image']}) of k3d {ukind} {uname} {tag}")
+        if run([DOCKER, "rm", "-f", "-v"] + list(ids), timeout=30) is not None:
+            reaped["container"] += len(ids)
+    cand_c = [c for c in cand_c if c["id"] not in k3d_ids]
     if MODE == "enforce":
         for c in cand_c:
             log(f"reap container {c['name']} ({c['image']}) {tag}")
-        reaped["container"] = docker_rm("container", [c["id"] for c in cand_c])
+        reaped["container"] += docker_rm("container", [c["id"] for c in cand_c])
         for n in cand_n:
             log(f"reap network {n['name']} {tag}")
         reaped["network"] = docker_rm("network", [n["id"] for n in cand_n])

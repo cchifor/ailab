@@ -269,8 +269,8 @@ run_case() { # <busy> <pct>  (optional globals: WSP, WSAGE, MOCK_CACHE, MOCK_BUS
     GITEA_CLEANUP_IDLE_WAIT_SEC="${IDLEWAIT:-2}" GITEA_CLEANUP_IDLE_POLL_SEC=1 \
     GITEA_CLEANUP_CACHE_MAX_BYTES="${CACHECAP:-}" \
     MOCK_BX="${MOCK_BX:-}" MOCK_BX_PSFAIL="${MOCK_BX_PSFAIL:-0}" \
-    GITEA_CLEANUP_CRITICAL_UNTIL="${CRITUNTIL:-4h}" \
-    GITEA_CLEANUP_MIN_UNTIL_SEC="${MINUNTIL-14400}" \
+    GITEA_CLEANUP_CRITICAL_UNTIL="${CRITUNTIL:-5h}" \
+    GITEA_CLEANUP_MIN_UNTIL_SEC="${MINUNTIL-18000}" \
     GITEA_CLEANUP_BEACON="${BEACON:-0}" GITEA_CLEANUP_TEXTFILE_DIR="${TEXTDIR:-/nonexistent}" \
     GITEA_CLEANUP_HEAL_DANGLING="${HEALON:-1}" GITEA_CLEANUP_HEAL_STATE="${HEALSTATE:-$WORK/heal.state}" \
     MOCK_JOURNAL="${MOCK_JOURNAL:-}" MOCK_JOURNAL_FAIL="${MOCK_JOURNAL_FAIL:-0}" \
@@ -324,9 +324,9 @@ MOCK_BUSY_DROP_AFTER=1 run_case 1 85
 assert_has "image prune -af --filter until=21600s" "B2: pressure sweep runs once the gap appears"
 unset MOCK_BUSY_DROP_AFTER
 
-echo "[C] BUSY + CRITICAL (95%) -> critical window reclaim runs, CLAMPED to the job-timeout floor"
+echo "[C] BUSY + CRITICAL (95%) -> critical window reclaim runs, never below the job-timeout floor"
 run_case 1 95
-assert_has "image prune -af --filter until=14400s" "C: critical window CLAMPED up to the 4h job-timeout floor"
+assert_has "image prune -af --filter until=18000s" "C: critical window at the 5h job-timeout floor (4h30m job timeout)"
 
 echo "[D] non-default buildx builders are pruned too (docker buildx prune --builder)"
 run_case 0 85
@@ -487,7 +487,7 @@ echo "[F] stale-workspace prune: no-activity dirs removed, fresh + partially-fre
 # act_runner never deletes work/<repo-hash>; agentforge's ephemeral per-repo CI grew it to ~350-400
 # dirs/VM, which is what made the reclaim script's per-workspace /proc scan blow its start-pre budget
 # (2026-07-28 fleet outage — see test-reclaim.sh). The cleanup timer prunes any workspace whose ENTIRE
-# tree is older than the age gate (48h >> the 3h job timeout, so a live/recent job always trips it).
+# tree is older than the age gate (48h >> the 4h30m job timeout, so a live/recent job always trips it).
 WSP="$WORK/wsroot/work"
 mkdir -p "$WSP/oldrepo/hostexecutor/sub" "$WSP/freshrepo/hostexecutor" "$WSP/agedrepo/hostexecutor"
 echo x > "$WSP/oldrepo/hostexecutor/sub/f"; echo x > "$WSP/freshrepo/hostexecutor/f"
@@ -535,23 +535,23 @@ unset WSP
 echo "[L] every --filter until= window is clamped to at least the job timeout"
 # Under the containerd image store `until=` compares the LOCAL record time (when THIS host pulled or
 # tagged the image), and a host-mode job holds no container, so filterImagesUsedByContainers() protects
-# nothing. With a 3h job timeout, ANY window under 3h can delete an image out from under a running job.
+# nothing. With a 4h30m job timeout, ANY window under 4h30m can delete an image out from under a running job.
 # CRITICAL_UNTIL shipped at 1h and section 4 applies it on the MID-JOB path, so this was the single
 # most dangerous window in the script. The clamp is what makes the old comment's promise ("still
 # protects a running build") actually true. L1 is the mutation guard: remove clamp_win from the
 # critical call site and this goes red, because the raw 5m would reach docker.
 CRITUNTIL=5m run_case 1 95
-assert_has "image prune -af --filter until=14400s" "L1: a dangerously short critical override is clamped UP to the floor"
+assert_has "image prune -af --filter until=18000s" "L1: a dangerously short critical override is clamped UP to the floor"
 if grep -q 'until=5m' "$CALLS"; then bad "L2: the raw sub-timeout window must never reach docker"; else ok "L2: raw sub-timeout window never reaches docker"; fi
 unset CRITUNTIL
 
 # An unparseable window must not silently pass through as-is either: it becomes the floor.
 CRITUNTIL=garbage run_case 1 95
-assert_has "image prune -af --filter until=14400s" "L3: an unparseable window falls back to the floor, not to no filter"
+assert_has "image prune -af --filter until=18000s" "L3: an unparseable window falls back to the floor, not to no filter"
 unset CRITUNTIL
 
 # L4/L5 (codex cross-review): the FLOOR is an override too, so it must be validated before being used
-# as one. NOTE an EMPTY override is NOT the reachable case — `${GITEA_CLEANUP_MIN_UNTIL_SEC:-14400}`
+# as one. NOTE an EMPTY override is NOT the reachable case — `${GITEA_CLEANUP_MIN_UNTIL_SEC:-18000}`
 # already substitutes on empty, so it never reaches clamp_win. Asserting on empty passed with the
 # guard deliberately removed, i.e. it was a vacuous test. The two reachable shapes are non-empty:
 #   abc -> `--filter until=abcs`, which docker rejects; every prune call site swallows its own errors
@@ -560,12 +560,12 @@ unset CRITUNTIL
 #   0   -> `--filter until=0s` (delete EVERYTHING) AND it disables the clamp itself, so a 1h critical
 #          window passes through untouched onto the MID-JOB path. That is the dangerous one.
 MINUNTIL=abc CRITUNTIL=garbage run_case 1 95
-assert_has "image prune -af --filter until=14400s" "L4: a non-numeric MIN_UNTIL_SEC falls back to the built-in floor"
+assert_has "image prune -af --filter until=18000s" "L4: a non-numeric MIN_UNTIL_SEC falls back to the built-in floor"
 if grep -qE 'until=abcs' "$CALLS"; then bad "L4b: a malformed floor must never reach docker"; else ok "L4b: malformed floor never reaches docker"; fi
 unset MINUNTIL CRITUNTIL
 
 MINUNTIL=0 CRITUNTIL=1h run_case 1 95
-assert_has "image prune -af --filter until=14400s" "L5: a zero floor cannot disable the clamp (1h must still be raised)"
+assert_has "image prune -af --filter until=18000s" "L5: a zero floor cannot disable the clamp (1h must still be raised)"
 if grep -qE 'until=(0s|3600s)' "$CALLS"; then bad "L5b: a zero floor must not let a sub-timeout window through mid-job"; else ok "L5b: zero floor cannot leak a sub-timeout window"; fi
 unset MINUNTIL CRITUNTIL
 
