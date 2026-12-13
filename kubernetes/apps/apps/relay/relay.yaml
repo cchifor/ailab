@@ -138,14 +138,20 @@ spec:
       #   sha256:5c08c5b592814eb2370968814ee0b97654d0df1dca1ff9b261fdf30f1ecd9a53 (no restore; 116 stays applied), no
       #   rotation fence (both know key rotation) and no release-file change (v0.22.1's either way). 116 is additive,
       #   in one transaction with lock_timeout 10s (read at bb75f885): it CREATEs agent_restores (one restore per new
-      #   agent; forced RLS, foreign key to cluster_environments, which v0.22.1 never deletes from; no backfill).
+      #   agent; forced RLS; no backfill). Its foreign key (tenant_id, installation_id) -> cluster_environments has no
+      #   ON DELETE clause, so it is NO ACTION: deleting an environment that still has agent_restores rows is refused.
+      #   v0.22.1 never deletes an environment: `git grep -iE "delete from \"?cluster_environments"` at 8b795331 finds
+      #   only tests/agent-archives-authority.test.ts:296, nothing in server/, scripts/, packages/ or migrations/, and
+      #   cluster_environments' own foreign keys declare no ON DELETE CASCADE, so no delete cascades into it.
       #   v0.22.1 starts on schema 116: buildApp checks no schema version (it reads only relay_recovery_fences,
       #   server/main.ts:172-173), its migrate init applies only its own 001-115 and passes over the 116 row
-      #   (scripts/migrate.ts:10-34), and it never reads or writes agent_restores. While the database is at 116,
+      #   (scripts/migrate.ts:10-34), and it never reads or writes agent_restores. REHEARSED 2026-12-13, not
+      #   inferred: on a throwaway PostgreSQL 17 that v0.22.2's migrator took to 116, v0.22.1's migrator exited 0
+      #   leaving 1..116, and its startup recovery check passed. While the database is at 116,
       #   recovery and fence tooling must be v0.22.2's: v0.22.1's fence, initialize and inventory demand exactly
       #   1..115 (restore-fence.ts:204-210, 589-597; recovery/external-inventory.ts:71-77) and refuse 116 before any
       #   write.
-      # - Lost on v0.22.1: Continue in a new agent, and restores in flight. A new agent whose restore has not run gets a
+      #   Lost on v0.22.1: Continue in a new agent, and restores in flight. A new agent whose restore has not run gets a
       #   plain repository on its first git access (no relay/restore, no 503); its agent_restores row stays pending. A
       #   restore cut by the rollback leaves <repository>.restore(-original) beside the repository; v0.22.2 fails it as
       #   'interrupted' and removes them at that agent's next git access. Finished restores stay (relay/restore is an
