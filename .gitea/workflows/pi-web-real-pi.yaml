@@ -1,0 +1,47 @@
+# The pi-web seed extension under the REAL Pi, in the pinned image (scripts/tests/test_pi_web_real_pi.py).
+#
+# A Renovate bump of ghcr.io/agegr/pi-web edits kubernetes/apps/apps/pi-web/deployment.yaml, which triggers this: the
+# test runs the NEW image (`--network none`), loads router-claude-messages.js with Pi's own loader and asserts the
+# request shape the router's Claude seats need. The unit tests in script-tests use a fake Pi and cannot see that drift.
+# The runners pull ghcr.io directly (litellm-route-contract does the same with ghcr.io/berriai/litellm).
+# The test is off in script-tests (PI_WEB_REAL_PI unset: no 260 MB pull there); this job sets it, and fails closed.
+name: pi-web-real-pi
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - kubernetes/apps/apps/pi-web/deployment.yaml
+      - kubernetes/apps/apps/pi-web/seed/extensions/**
+      - scripts/tests/test_pi_web_real_pi.py
+      - scripts/tests/pi_web_real_pi_driver.mjs
+      - .gitea/workflows/pi-web-real-pi.yaml
+  pull_request:
+    paths:
+      - kubernetes/apps/apps/pi-web/deployment.yaml
+      - kubernetes/apps/apps/pi-web/seed/extensions/**
+      - scripts/tests/test_pi_web_real_pi.py
+      - scripts/tests/pi_web_real_pi_driver.mjs
+      - .gitea/workflows/pi-web-real-pi.yaml
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pi-web-real-pi-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  real-pi:
+    name: extension under the real Pi
+    runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+      - name: Real-image extension test
+        shell: bash
+        run: |
+          set -euo pipefail
+          command -v docker >/dev/null 2>&1 || { echo "no docker on the runner: failing closed"; exit 1; }
+          if command -v python3 >/dev/null 2>&1; then PY=python3; else PY=python; fi
+          PI_WEB_REAL_PI=1 "$PY" -m unittest scripts.tests.test_pi_web_real_pi -v

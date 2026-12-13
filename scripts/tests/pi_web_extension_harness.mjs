@@ -3,9 +3,11 @@
 //   {"op":"payload","payload":{...}}                       -> {"out":..., "input":...}
 //   {"op":"headers","headers":{...},"sessionId":"s"|null}  -> {"headers":{...}}
 //   {"op":"hooks","provider":"...","payload":{...},"headers":{...},"sessionId":"s","callerOnPayload":bool}
-//        runs the default export against a fake `pi` and a fake pi-ai stream; fires the header hook with
-//        ctx.model.provider = provider and, for llm-router-claude, the registered streamSimple
-//        -> {"registered":[...], "providers":[...], "streamed": <payload sent or null>, "headers": {...}}
+//        runs the default export against a fake `pi` and fake pi-ai modules, then, when `provider` is llm-router-claude,
+//        calls the registered streamSimple. `imports` picks what the fake pi-ai offers: subpath "ok" (default) |
+//        "missing" (the import rejects) | "no-function"; root "ok" (anthropicMessagesApi + legacy, default) | "legacy-only" | "missing".
+//        -> {"registered":[...], "providers":[...], "streamed": <payload sent or null>, "streamedHeaders": {...},
+//            "via": "subpath"|"root-api"|"legacy"|null, "baseSource": ..., "loadError": <message or null>}
 import { readFileSync } from "node:fs";
 import { pathToFileURL } from "node:url";
 
@@ -28,20 +30,32 @@ if (input.op === "payload") {
   const handlers = {};
   const providers = [];
   const pi = { on: (name, fn) => { handlers[name] = fn; }, registerProvider: (name, config) => providers.push({ name, config }) };
-  let sent, sentHeaders;
-  const base = async (model, context, options) => {
+  let sent, sentHeaders, via = null;
+  const makeBase = (tag) => async (model, context, options) => {
     const next = await options?.onPayload?.(structuredClone(input.payload), model);
     sent = next === undefined ? null : next;
     sentHeaders = options?.headers ?? null;
+    via = tag;
     return { model: model.id, ok: true };
   };
-  await ext.default(pi, { streamSimpleAnthropic: base });
-  const ctx = {
-    model: { provider: input.provider, api: "anthropic-messages" },
-    sessionManager: { getSessionId: () => input.sessionId },
+  const imports = input.imports ?? {};
+  const deps = {
+    importSubpath: async () => {
+      if (imports.subpath === "missing") throw new Error("Cannot find module '@earendil-works/pi-ai/api/anthropic-messages'");
+      return imports.subpath === "no-function" ? {} : { streamSimple: makeBase("subpath") };
+    },
+    importRoot: async () => {
+      if (imports.root === "missing") return {};
+      if (imports.root === "legacy-only") return { streamSimpleAnthropic: makeBase("legacy") };
+      return { anthropicMessagesApi: () => ({ streamSimple: makeBase("root-api") }), streamSimpleAnthropic: makeBase("legacy") };
+    },
   };
-  const headers = { ...input.headers };
-  await handlers.before_provider_headers?.({ headers }, ctx);
+  let loadError = null;
+  try {
+    await ext.default(pi, deps);
+  } catch (error) {
+    loadError = String(error?.message ?? error);
+  }
   const reg = providers.find((p) => p.name === "llm-router-claude");
   let streamed = null;
   if (reg && input.provider === "llm-router-claude") {
@@ -53,7 +67,12 @@ if (input.op === "payload") {
     await reg.config.streamSimple({ id: "sonnet", provider: input.provider, api: "anthropic-messages" }, {}, options);
     streamed = sent;
   }
-  result = { registered: Object.keys(handlers).sort(), providers: providers.map((p) => ({ name: p.name, api: p.config.api, keys: Object.keys(p.config).sort() })), streamed, streamedHeaders: reg && input.provider === "llm-router-claude" ? sentHeaders : null, headers };
+  result = {
+    registered: Object.keys(handlers).sort(),
+    providers: providers.map((p) => ({ name: p.name, api: p.config.api, keys: Object.keys(p.config).sort() })),
+    streamed, streamedHeaders: reg && input.provider === "llm-router-claude" ? sentHeaders : null,
+    via, baseSource: reg?.config.streamSimple?.baseSource ?? null, loadError,
+  };
 } else {
   throw new Error(`unknown op ${input.op}`);
 }
