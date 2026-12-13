@@ -68,6 +68,7 @@ def labelled(c, f):
     k, _, v = f.partition("=")
     labels = c["Config"]["Labels"] or {}
     return k in labels and (not v or labels[k] == v)
+if a[:1] == ["ps"] and fx.get("ps_fail"): sys.exit(1)
 if a[:1] == ["ps"]:
     fl = [a[i + 1][len("label="):] for i, x in enumerate(a) if x == "--filter" and a[i + 1].startswith("label=")]
     print("\n".join(c["Id"] for c in fx["containers"] if all(labelled(c, f) for f in fl)))
@@ -75,7 +76,13 @@ elif a[:1] == ["inspect"]:
     if fx.get("inspect_fail"): sys.exit(1)
     out([c for c in fx["containers"] if c["Id"] in a[1:]])
 elif a[:1] == ["rm"]:
-    if any(i in fx.get("rm_fail", []) for i in a[1:]): sys.exit(1)
+    # one call, many ids: the ids not in rm_fail are removed (as docker does), the call exits 1 if any failed
+    ids = [i for i in a[1:] if not i.startswith("-")]
+    bad = [i for i in ids if i in fx.get("rm_fail", [])]
+    fx["containers"] = [c for c in fx["containers"] if c["Id"] not in ids or c["Id"] in bad]
+    if fx.get("ps_fail_after_rm"): fx["ps_fail"] = True
+    json.dump(fx, open(os.path.join(d, "docker.json"), "w"))
+    if bad or fx.get("rm_exit_all"): sys.exit(1)
 elif a[:2] == ["network", "ls"]: print("\n".join(n["Id"] for n in fx["networks"]))
 elif a[:2] == ["network", "inspect"]: out([n for n in fx["networks"] if n["Id"] in a[2:] or n["Name"] in a[2:]])
 elif a[:2] == ["volume", "ls"]: print("\n".join(v["Name"] for v in fx["volumes"]))
@@ -131,10 +138,12 @@ class Fx:
                 "__MONOTONIC_TIMESTAMP": str(int((boot_s + mono_lag) * 1e6)),
                 "__CURSOR": cursor or f"s=1;i={int(boot_s)}"}
 
-    def docker(self, containers=(), networks=(), volumes=(), inspect_fail=False, then=None, rm_fail=()):
+    def docker(self, containers=(), networks=(), volumes=(), inspect_fail=False, then=None, rm_fail=(),
+               rm_exit_all=False, ps_fail_after_rm=False):
         (self.root / "docker.json").write_text(json.dumps(
             {"containers": list(containers), "networks": list(networks), "volumes": list(volumes),
-             "inspect_fail": inspect_fail, "then": then, "rm_fail": list(rm_fail)}))
+             "inspect_fail": inspect_fail, "then": then, "rm_fail": list(rm_fail),
+             "rm_exit_all": rm_exit_all, "ps_fail_after_rm": ps_fail_after_rm}))
 
     def env(self, **over):
         e = {"FX": str(self.root), "GITEA_RECLAIM_ENV_FILE": "/nonexistent",
@@ -527,7 +536,7 @@ class K3dTests(Base):
                                                    ("lb", "serverlb", "loadbalancer"), ("t0", "tools", "noRole"))],
                        networks=[net("n1", "relay-e2e-185358", ["s0", "a0", "lb", "t0"])])
         self.fx.run()
-        self.assertEqual(self.removals(), ["rm -f -v a0", "rm -f -v lb", "rm -f -v s0", "rm -f -v t0"])
+        self.assertEqual(self.removals(), ["rm -f -v a0 lb s0 t0"])
         self.assertIn("ps -aq --no-trunc --filter label=k3d.cluster=relay-e2e185358", self.fx.text("docker.log"))
 
     def test_a_cluster_and_the_registry_on_its_network_go_together(self):
@@ -537,7 +546,7 @@ class K3dTests(Base):
                                    ctr("r1", "k3d-reg", 30_000, 30_000, labels=k3d(), networks=["k3d-c", "bridge"])],
                        networks=[net("n1", "k3d-c", ["s0", "r1"])])
         self.fx.run()
-        self.assertEqual(self.removals(), ["rm -f -v r1", "rm -f -v s0"])
+        self.assertEqual(self.removals(), ["rm -f -v r1 s0"])
 
     def test_a_change_after_the_second_snapshot_removes_nothing(self):
         # the change lands after the second snapshot (its last call is `volume ls`) and before the rm
@@ -569,7 +578,21 @@ class K3dTests(Base):
             (self.fx.root / f).unlink(missing_ok=True)
         self.fx.docker(containers=members, networks=nets)
         self.fx.run()
-        self.assertEqual(self.removals(), ["rm -f -v r1", "rm -f -v s0"])
+        self.assertEqual(self.removals(), ["rm -f -v r1 s0"])
+
+    def test_a_change_seen_by_the_last_inspect_of_the_final_check_removes_nothing(self):
+        # the change lands right BEFORE the final check's last read (its `inspect` of the members): the third
+        # `network inspect` is the final check's, after the two snapshots' (a unit with a network)
+        c = "late"
+        members = [ctr("s0", f"k3d-{c}-server-0", 30_000, 30_000, labels=k3d(c, "server"), networks=["k3d-l"]),
+                   ctr("r1", "k3d-reg", 30_000, 30_000, labels=k3d(), networks=["k3d-l"])]
+        self.fx.docker(containers=members, networks=[net("n1", "k3d-l", ["s0", "r1"])],
+                       then={"after": ["network", "inspect"], "n": 3,
+                             "set": {"containers": [members[0], ctr("r1", "k3d-reg", 30_000, 49_998, labels=k3d(),
+                                                                    networks=["k3d-l"], restarts=1)]}})
+        self.fx.run()
+        self.assertEqual(self.removals(), [])
+        self.assertIn('last_k3d_kept{reason="restarted"} 2', self.fx.prom())   # the cluster and the registry
 
     def test_an_endpoint_the_container_inventory_missed_keeps_the_unit(self):
         # the network inventory is read after the container inventory: a container that joined in between is
@@ -630,8 +653,9 @@ class K3dTests(Base):
         self.fx.run()
         self.assertEqual(self.removals(), [])
         w = "\n".join(self.fx.would())
-        self.assertIn("container k3d-lookalike", w)
-        self.assertIn("container registry", w)
+        self.assertIn("container k3d-lookalike", w)     # a k3d- name without the label: an ordinary container
+        self.assertNotIn("container registry", w)       # the label alone: k3d's, not removable (no k3d- name) and
+                                                        # not the generic path's either
 
     def test_the_switch_off_leaves_k3d_to_the_mode(self):
         self.fx.docker(containers=[ctr("r1", "k3d-reg", 30_000, 30_000, labels=k3d())])
@@ -701,19 +725,153 @@ class K3dTests(Base):
         self.assertEqual(self.removals(), [], "no generic removal of a k3d member, no volume removal either")
         self.assertIn('gitea_runner_reap_last_k3d_kept{reason="snapshot_mismatch"} 1', self.fx.prom())
 
-    def test_a_failed_rm_is_counted_per_container_and_the_rest_still_go(self):
+    def half(self, **kw):
         c = "half"
-        self.fx.docker(containers=[ctr(i, f"k3d-{c}-{n}", 30_000, 30_000, labels=k3d(c, r), networks=["k3d-half"])
+        self.fx.docker(containers=[ctr(i, f"k3d-{c}-{n}", 30_000, 30_000, labels=k3d(c, r), networks=["k3d-half"],
+                                       mounts=[anon("v" * 63 + i[0])])
                                    for i, n, r in (("s0", "server-0", "server"), ("a0", "agent-0", "agent"),
                                                    ("lb", "serverlb", "loadbalancer"))],
-                       networks=[net("n1", "k3d-half", ["s0", "a0", "lb"])], rm_fail=["a0"])
+                       volumes=[anon_vol("v" * 63 + i[0], 30_000) for i in ("s0", "a0", "lb")],
+                       networks=[net("n1", "k3d-half", ["s0", "a0", "lb"])], **kw)
+
+    def test_a_failed_rm_is_found_by_the_relist_and_the_rest_are_counted(self):
+        for mode in ("log", "enforce"):
+            with self.subTest(mode=mode):
+                for f in ("state.json", "docker.log", "logger.log"):
+                    (self.fx.root / f).unlink(missing_ok=True)
+                self.half(rm_fail=["a0"])
+                self.fx.run(GITEA_REAP_MODE=mode)
+                # ONE call for the whole unit; a0 (still there) is never taken by a second call or the generic path
+                self.assertEqual(self.removals(), ["rm -f -v a0 lb s0"])
+                log = self.fx.text("logger.log")
+                failed = [l for l in log.splitlines() if l.startswith("reap k3d leftover") and "FAILED" in l]
+                self.assertEqual(len(failed), 1)
+                self.assertIn("k3d-half-agent-0", failed[0])
+                self.assertIn("a0", failed[0])
+                self.assertEqual(len([l for l in log.splitlines() if l.startswith("reap k3d leftover")]), 3)
+                self.assertIn('gitea_runner_reap_last_reaped{kind="container"} 2', self.fx.prom())
+
+    def test_a_timed_out_or_failing_rm_that_removed_everything_counts_everything(self):
+        # the call's exit status says nothing: dockerd finished the removals, or the CLI was killed first
+        self.half(rm_exit_all=True)
         self.fx.run()
-        self.assertEqual(self.removals(), ["rm -f -v a0", "rm -f -v lb", "rm -f -v s0"])
+        self.assertEqual(self.removals(), ["rm -f -v a0 lb s0"])
+        self.assertNotIn("FAILED", self.fx.text("logger.log"))
+        self.assertIn('gitea_runner_reap_last_reaped{kind="container"} 3', self.fx.prom())
+        # the CLI killed by its timeout: run() returns None (the same as a non-zero exit) after dockerd is done
+        (self.fx.root / "state.json").unlink()
+        (self.fx.root / "logger.log").unlink()
+        self.half()
+        mod, env = self.fx.load()
+        real, timeouts = mod.run, []
+
+        def timing_out(argv, timeout=15):
+            out = real(argv, timeout=timeout)
+            if argv[1] == "rm":
+                timeouts.append(timeout)
+                return None
+            return out
+        mod.run = timing_out
+        with mock.patch.dict(os.environ, env), mock.patch("os.kill", side_effect=AssertionError):
+            mod.main()
+        self.assertNotIn("FAILED", self.fx.text("logger.log"))
+        self.assertIn('gitea_runner_reap_last_reaped{kind="container"} 3', self.fx.prom())
+        self.assertEqual(len(timeouts), 1)
+        self.assertTrue(5 <= timeouts[0] <= 45, timeouts)
+
+    def test_a_failed_relist_counts_nothing_and_says_so(self):
+        self.half(ps_fail_after_rm=True)
+        self.fx.run()
+        self.assertEqual(self.removals(), ["rm -f -v a0 lb s0"])
         log = self.fx.text("logger.log")
-        failed = [l for l in log.splitlines() if l.startswith("reap k3d leftover") and l.endswith(" FAILED")]
-        self.assertEqual(len(failed), 1)
-        self.assertIn("k3d-half-agent-0", failed[0])
-        self.assertIn('gitea_runner_reap_last_reaped{kind="container"} 2', self.fx.prom())
+        self.assertIn("removal outcome unknown", log)
+        self.assertNotIn("reap k3d leftover container", log)
+        self.assertIn('gitea_runner_reap_last_reaped{kind="container"} 0', self.fx.prom())
+
+    def spend(self, seconds, after_snapshot=2, **over):
+        """Run with `seconds` of the pass's deadline used up once the n-th snapshot is taken (T0 moves back)."""
+        mod, env = self.fx.load(**over)
+        orig, calls = mod.docker_snapshot, []
+
+        def snap():
+            out = orig()
+            calls.append(1)
+            if len(calls) == after_snapshot:
+                mod.T0 -= seconds
+            return out
+        mod.docker_snapshot = snap
+        with mock.patch.dict(os.environ, env), mock.patch("os.kill", side_effect=AssertionError):
+            mod.main()
+
+    def test_a_unit_is_not_started_without_time_for_its_final_check_and_rm(self):
+        self.half()
+        self.spend(35)    # 15 s left of 50: under K3D_UNIT_MIN_SEC
+        self.assertEqual(self.removals(), [])
+        self.assertIn('last_k3d_kept{reason="deadline"} 1', self.fx.prom())
+        self.assertIn("too little for its final check", self.fx.text("logger.log"))
+        self.assertIn("gitea_runner_reap_last_run_seconds", self.fx.prom())      # beacon still written
+        self.assertIn("last_pass", self.fx.state())                              # state still written
+
+    def test_a_final_check_that_used_the_time_leaves_the_unit_unremoved(self):
+        self.half()
+        mod, env = self.fx.load()
+        orig = mod.k3d_final_check
+
+        def slow(*a, **kw):
+            out = orig(*a, **kw)
+            mod.T0 -= 42      # the check passed, with 8 s left: 3 s for the rm after the re-list reserve
+            return out
+        mod.k3d_final_check = slow
+        with mock.patch.dict(os.environ, env), mock.patch("os.kill", side_effect=AssertionError):
+            mod.main()
+        self.assertEqual(self.removals(), [])
+        self.assertIn('last_k3d_kept{reason="deadline"} 1', self.fx.prom())
+
+    def test_the_rm_is_capped_by_what_is_left_of_the_deadline(self):
+        self.half()
+        mod, env = self.fx.load()
+        real, timeouts = mod.run, []
+
+        def spy(argv, timeout=15):
+            if argv[1] == "rm":
+                timeouts.append(timeout)
+            return real(argv, timeout=timeout)
+        mod.run = spy
+        orig, calls = mod.docker_snapshot, []
+
+        def snap():
+            out = orig()
+            calls.append(1)
+            if len(calls) == 2:
+                mod.T0 -= 27      # 23 s left: the unit starts, the rm gets about 18 s (left - 5 s for the re-list)
+            return out
+        mod.docker_snapshot = snap
+        with mock.patch.dict(os.environ, env), mock.patch("os.kill", side_effect=AssertionError):
+            mod.main()
+        self.assertEqual(self.removals(), ["rm -f -v a0 lb s0"])
+        self.assertEqual(len(timeouts), 1)
+        self.assertTrue(12 < timeouts[0] <= 18.5, timeouts)
+
+    def test_the_generic_removals_stop_at_the_same_deadline(self):
+        self.fx.docker(containers=[ctr("x1", "old-leftover", 20_000, 20_000)],
+                       volumes=[{"Name": "platform_x", "CreatedAt": iso(20_000), "Labels": {"com.docker.compose.project": "platform"}}])
+        self.spend(60, GITEA_REAP_MODE="enforce")
+        self.assertEqual(self.removals(), [])
+        self.assertIn("gitea_runner_reap_last_run_seconds", self.fx.prom())
+        self.assertIn("last_pass", self.fx.state())
+
+    def test_enforce_leaves_a_renamed_k3d_container_and_its_volume_alone(self):
+        # `docker rename` after k3d made it: the label stays, the name no longer says k3d- (so it is no unit)
+        self.fx.docker(containers=[ctr("h1", "held-agent", 30_000, 30_000, labels=k3d("held", "agent"),
+                                       mounts=[anon("c" * 64)]),
+                                   ctr("h2", "held-registry", 30_000, 30_000, labels={"app": "k3d"},
+                                       mounts=[anon("d" * 64)]),
+                                   ctr("h3", "held-cluster-only", 30_000, 30_000, labels={"k3d.cluster": "x"},
+                                       mounts=[anon("e" * 64)]),
+                                   ctr("x1", "old-leftover", 20_000, 20_000)],
+                       volumes=[anon_vol(ch * 64, 30_000) for ch in "cde"])
+        self.fx.run(GITEA_REAP_MODE="enforce")
+        self.assertEqual(self.removals(), ["rm -f x1"], "no generic removal of a renamed k3d container or its volume")
 
     def test_a_half_removed_unit_is_judged_afresh_next_tick(self):
         # a0 survived the timeout; the next tick finds it alone, old, and takes it ...

@@ -34,9 +34,11 @@ anonymous volumes (`docker rm -f -v`), on the same boundary and the same two agr
 and a unit is kept if any member is not a leftover or shares a user-defined network with a container
 that is not one (see k3d_select). Right before its `rm`, each unit (with any unit on its networks) is
 checked once more: no member added, none restarted, no endpoint outside it on its networks
-(k3d_final_check). The window that remains is the time from those reads to the `rm`, one or two docker
-CLI round trips: without a lock on dockerd it cannot be zero. This runs on the reclaim tick, before its
-busy gate.
+(k3d_final_check). All its containers then go in ONE `docker rm -f -v` (the CLI removes them
+concurrently), and what was reaped is read from a container listing afterwards, not from that call. The
+window that remains is the time from those reads to the `rm`, one or two docker CLI round trips: without
+a lock on dockerd it cannot be zero. The whole run has one deadline (DEADLINE_SEC from its start; see
+K3D_UNIT_MIN_SEC). This runs on the reclaim tick, before its busy gate.
 
 Nothing is removed, and no process signalled, if the wall clock stepped by more than 2 s against the
 monotonic clock between taking the boundary and the removal (clock_ok): docker timestamps are wall-clock.
@@ -95,7 +97,7 @@ EDGE_MAX_LAG_SEC = float(cfg("GITEA_REAP_EDGE_MAX_LAG_SEC", "20"))
 PROBE_SEC = float(cfg("GITEA_REAP_PROBE_SEC", "30"))
 MAX_PROCS = int(cfg("GITEA_REAP_MAX_PROCS", "64"))
 TERM_WAIT_SEC = float(cfg("GITEA_REAP_TERM_WAIT_SEC", "10"))
-DEADLINE_SEC = float(cfg("GITEA_REAP_DEADLINE_SEC", "45"))
+DEADLINE_SEC = float(cfg("GITEA_REAP_DEADLINE_SEC", "50"))
 ADOPT_CPU_TICKS = int(cfg("GITEA_REAP_ADOPT_CPU_TICKS", "200"))
 KEEP_LABEL_RE = cfg("GITEA_REAP_KEEP_LABEL_RE", r"^(io\.dsh\.conductor\.image-pin|ci\.keep)$")
 INFRA_EXCLUDE_RE = cfg("GITEA_CLEANUP_INFRA_EXCLUDE_RE", "buildkit|buildx")
@@ -152,8 +154,14 @@ def run(argv, timeout=15):
     return p.stdout
 
 
+def time_left():
+    """Seconds to the ONE deadline of the pass (DEADLINE_SEC from T0, the start of the run). Everything that
+    can take long is bounded by it: the docker inventories (over_deadline), every k3d unit, every removal."""
+    return DEADLINE_SEC - (time.monotonic() - T0)
+
+
 def over_deadline():
-    return time.monotonic() - T0 > DEADLINE_SEC
+    return time_left() < 0
 
 
 # Docker and the journal timestamp in wall-clock time, and the boundary is taken from the wall clock once
@@ -542,17 +550,40 @@ DEFAULT_NETWORKS = frozenset(("bridge", "host", "none"))
 # that stays on the host tick after tick (a stale endpoint on its network, a member created and never
 # started) would otherwise be silent. in_use = kept whole by k3d_select (a member is not a leftover, or
 # shares a network with a container that is not one); snapshot_mismatch = the two snapshots disagreed;
-# the rest are the final check's.
+# deadline = too little of the pass was left for the final check and the rm; the rest are the final check's.
 K3D_KEPT_REASONS = ("in_use", "snapshot_mismatch", "listing_failed", "new_member", "inspect_failed",
-                    "foreign_endpoint", "restarted", "too_young", "labels_changed", "joined_network")
-# Removal budget (docker rm -f -v deletes a k3s node's anonymous image-store volume synchronously, often tens
-# of GB): each container gets its own `docker rm`, so one failure does not hide the others' outcome. The
-# whole tick is bounded from outside by reclaim.sh (`timeout -k 5 60`, under the unit's TimeoutStartSec=120),
-# so no removal is started after K3D_RM_TICK_SEC (55 s) from the start of the tick, and each one's timeout
-# is the smaller of K3D_RM_EACH_SEC (50 s) and what is left of that budget. A CLI killed by its timeout
-# leaves dockerd removing; the half-removed unit is judged afresh, fail closed, on the next tick.
-K3D_RM_EACH_SEC = 50
-K3D_RM_TICK_SEC = 55
+                    "foreign_endpoint", "restarted", "too_young", "labels_changed", "joined_network", "deadline")
+# Removal and the one deadline. The whole run is bounded from outside by reclaim.sh (`timeout -k 5 60`, under the
+# unit's TimeoutStartSec=120). DEADLINE_SEC (50 s from T0) is the only deadline in here: nothing is started, and no
+# docker call is allowed to run, past it, which leaves 10 s for the log lines, save_state and write_beacon that
+# main() still runs, so the 60 s wrapper never has to kill a run that is writing its state. `docker rm -f -v`
+# deletes a k3s node's anonymous image-store volume synchronously (often tens of GB), so a unit's containers go in
+# ONE call: the docker CLI removes the arguments of one `docker rm` concurrently, so every removal starts within one
+# round trip of the final check, where one call per container left the later ones waiting behind the earlier ones'
+# volumes with no re-check. The outcome is NOT read from that call (its exit status and stdout say nothing about
+# which ids went, least of all after a timeout): one `docker ps -aq --no-trunc` afterwards says which are gone.
+#   * a unit is started (final check + rm) only with K3D_UNIT_MIN_SEC (20 s) left;
+#   * the rm gets what is left minus K3D_RELIST_SEC (5 s, kept for the re-list), at least K3D_RM_MIN_SEC (5 s;
+#     with less the unit is kept, `deadline`) and at most K3D_RM_MAX_SEC (45 s, which the 50 s deadline already
+#     implies, stated so the cap survives a longer DEADLINE_SEC); the re-list gets at most K3D_RELIST_SEC;
+#   * so the last k3d docker call ends by 50 s, and the generic docker_rm (a removal is not started with under
+#     GENERIC_RM_MIN_SEC (2 s) left, and gets min(30 s, what is left)) ends by 50 s too. A hung final check is
+#     cut by the 60 s wrapper before any rm starts. A CLI killed by its timeout leaves dockerd removing; the
+#     re-list counts what is gone, and the rest is judged afresh, fail closed, on the next tick.
+K3D_UNIT_MIN_SEC = 20
+K3D_RM_MIN_SEC = 5
+K3D_RM_MAX_SEC = 45
+K3D_RELIST_SEC = 5
+GENERIC_RM_MIN_SEC = 2
+GENERIC_RM_MAX_SEC = 30
+
+
+def k3d_owned(c):
+    """True for a container k3d made, by label alone, whatever its name now is: what the generic removal path
+    must never touch (the container and its anonymous volumes). Wider than k3d_unit, which is what the k3d
+    path itself may remove."""
+    labels = c["labels"]
+    return labels.get("app") == "k3d" or "k3d.cluster" in labels
 
 
 def k3d_unit(c):
@@ -627,12 +658,14 @@ def k3d_groups(leftovers, containers, networks):
 
 
 def k3d_final_check(units, ids, nets, prev, e_epoch):
-    """None when the group may be removed NOW, else (reason code, why not); the codes are K3D_KEPT_REASONS. Runs immediately before its `docker rm`, because
-    by then the second snapshot is a whole inventory old, and a job could have restarted a member, added
-    one, or attached a container to its network since. Membership first, then the networks, then the
-    members themselves, so the last read is the one closest to the rm. What is left is the time between
-    these reads and the rm (one or two docker CLI round trips, where the snapshots alone left a whole pass):
-    nothing short of a lock on dockerd closes it."""
+    """None when the group may be removed NOW, else (reason code, why not); the codes are K3D_KEPT_REASONS.
+    Runs immediately before the group's ONE `docker rm -f -v <all its ids>`, because by then the second
+    snapshot is a whole inventory old, and a job could have restarted a member, added one, or attached a
+    container to its network since. Membership first, then the networks, then the members themselves, so
+    the last read is the one closest to the rm. The caller does nothing between the final check and the rm
+    but the wall-clock and deadline checks (no log, no docker call), and the rm starts every removal within
+    one docker CLI round trip, so what is left is that round trip plus the one before it: nothing short of a
+    lock on dockerd closes it."""
     want = set(ids)
     for ukind, uname in units:
         if ukind != "cluster":
@@ -730,9 +763,13 @@ def docker_candidates(e_epoch, b_epoch, snapshot):
 def docker_rm(kind, ids):
     if not ids:
         return 0
+    left = time_left()
+    if left < GENERIC_RM_MIN_SEC:   # the one deadline (see K3D_UNIT_MIN_SEC): nothing is started past it
+        ERRORS.append(f"{kind} removal skipped: deadline")
+        return 0
     argv = {"container": [DOCKER, "rm", "-f"], "network": [DOCKER, "network", "rm"],
             "volume": [DOCKER, "volume", "rm"]}[kind] + ids
-    return len(ids) if run(argv, timeout=30) is not None else 0
+    return len(ids) if run(argv, timeout=min(GENERIC_RM_MAX_SEC, left)) is not None else 0
 
 
 # ---------------------------------------------------------------------------------------------- adoption
@@ -860,13 +897,15 @@ def run_pass(st, kind_of_pass, e_boot, b_boot, bt, now, now_boot, mainpid):
     k3d_on = MODE == "enforce" or K3D_ORPHANS
     groups, prev = [], {}
     kept = {r: 0 for r in K3D_KEPT_REASONS}
-    # every container k3d made in EITHER snapshot (and its anonymous volumes): none of them is ever removed
-    # by the generic path below, whatever the unit comparison says, only by the k3d path after its final check
+    # every container k3d owns in EITHER snapshot (and its anonymous volumes): none of them is ever removed
+    # by the generic path below, whatever the unit comparison says, only by the k3d path after its final check.
+    # Owned is wider than what the k3d path may remove (k3d_unit: label AND name): a container renamed after
+    # k3d made it (`docker rename`) still carries app=k3d or a k3d.cluster label, and is left alone here.
     k3d_seen, k3d_vols = set(), set()
 
     def note_k3d(inv):
         for c in inv[0]:
-            if k3d_unit(c):
+            if k3d_owned(c):
                 k3d_seen.add(c["id"])
                 k3d_vols.update(c["volumes"])
     try:
@@ -909,6 +948,11 @@ def run_pass(st, kind_of_pass, e_boot, b_boot, bt, now, now_boot, mainpid):
     counts.update(container=len(cand_c), network=len(cand_n), volume=len(cand_v))
     for units, ids, nets in groups:
         what = " + ".join(f"k3d {k} {n}" for k, n in units)
+        if time_left() < K3D_UNIT_MIN_SEC:
+            kept["deadline"] += len(units)
+            log(f"k3d leftover {what} kept: {time_left():.0f}s left of the pass, too little for its final check "
+                f"and removal {tag}")
+            continue
         res = k3d_final_check(units, ids, nets, prev, e_epoch)
         why = None if res is None else res[1]
         if why is None and not clock_ok(f"removing {what}"):
@@ -918,17 +962,24 @@ def run_pass(st, kind_of_pass, e_boot, b_boot, bt, now, now_boot, mainpid):
             kept[res[0]] += len(units)
             log(f"k3d leftover {what} kept: {why} (final check before removal) {tag}")
             continue
-        # one rm per container, each with its own outcome (see K3D_RM_EACH_SEC); logged after its rm, not
-        # before: every log line is a process spawn inside the race window
+        # From here to the rm: no log line and no docker call (each is a process spawn inside the race window).
+        rm_sec = min(K3D_RM_MAX_SEC, time_left() - K3D_RELIST_SEC)
+        if rm_sec < K3D_RM_MIN_SEC:
+            kept["deadline"] += len(units)
+            log(f"k3d leftover {what} kept: the final check left no time for the removal {tag}")
+            continue
+        run([DOCKER, "rm", "-f", "-v"] + list(ids), timeout=rm_sec)   # exit status and stdout are NOT the outcome
+        out = run([DOCKER] + LIST["container"], timeout=max(1.0, min(K3D_RELIST_SEC, time_left())))
+        if out is None:
+            log(f"k3d leftover {what}: removal outcome unknown, the container listing after `docker rm` failed "
+                f"({len(ids)} containers, none counted) {tag}")
+            continue
+        present = set(out.split())
         for i in ids:
-            left = K3D_RM_TICK_SEC - (time.monotonic() - T0)
-            if left < 5:
-                log(f"k3d leftover container {prev[i]['name']} of {what} left for the next tick: removal budget used {tag}")
-                continue
-            ok = run([DOCKER, "rm", "-f", "-v", i], timeout=min(K3D_RM_EACH_SEC, left)) is not None
+            gone = i not in present
             log(f"reap k3d leftover container {prev[i]['name']} ({prev[i]['image']}) of {what} {tag}"
-                + ("" if ok else " FAILED"))
-            if ok:
+                + ("" if gone else f" FAILED (still present: {i})"))
+            if gone:
                 reaped["container"] += 1
     cand_c = [c for c in cand_c if c["id"] not in k3d_seen]
     if MODE == "enforce" and (cand_c or cand_n or cand_v) and not clock_ok("docker removals"):
