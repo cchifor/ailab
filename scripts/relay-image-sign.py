@@ -66,7 +66,7 @@ SIGNED_REPOS_BY_LINE = {
     (0, 19): _LINE_V017 + ("relay/worker-runtime-pi",),   # v0.18's four, same order (owner, 2026-12-09)
     (0, 20): _LINE_V017 + ("relay/worker-runtime-pi",),   # v0.18's four, same order (owner, 2026-12-10)
     (0, 21): _LINE_V017 + ("relay/worker-runtime-pi",),   # v0.18's four, same order (operator, owner's delegation, 2026-12-11)
-    (0, 22): _LINE_V017 + ("relay/worker-runtime-pi",),   # v0.18's four, same order (Relay v0.22.0, cut 2026-12-13)
+    (0, 22): _LINE_V017 + ("relay/worker-runtime-pi",),   # v0.18's four, same order (operator, owner's standing approval of all releases, 2026-12-13)
 }
 # Review bots by ACCOUNT ID (a re-created account with the same name is not the reviewer): GET /users/<login>.
 BOTS = {47: "reviewer-claude", 48: "reviewer-codex"}
