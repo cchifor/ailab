@@ -46,11 +46,13 @@ test.beforeEach(({}, testInfo) => {
   if (n && process.env.PI_WEB_INJECT_FAIL === n) throw new Error(`injected failure in test ${n} (PI_WEB_INJECT_FAIL)`);
 });
 
-// Tool calls are folded under "N messages · M tool call(s)" once a turn ends; open it so the tool block is on screen.
+// Tool calls are folded under "N messages · M tool call(s)" once a turn ends; open the folds, newest turn first, until
+// the tool block is on screen (in 8b the `subagent` call can sit in the second turn's fold).
 async function showTool(page, name) {
   const header = page.getByText(name, {exact: true}).first();
-  if (!(await header.isVisible().catch(() => false))) {
-    await page.getByText(/\d+ messages?\s·\s\d+ tool calls?/).first().click();
+  const folds = page.getByText(/\d+ messages?\s·\s\d+ tool calls?/);
+  for (let i = (await folds.count()) - 1; i >= 0 && !(await header.isVisible().catch(() => false)); i--) {
+    await folds.nth(i).click();
   }
   await expect(header).toBeVisible();
 }
@@ -272,24 +274,42 @@ test('8a Subagent: a plain request goes to pi-web\'s Agent, and the child is a s
   await page.screenshot({path: 'test-results/t8a-agent.png'});
 });
 
-test('8b Subagent on request: pi-subagents loads with subagents_enable, then runs scout on the next prompt', async ({page}) => {
-  test.setTimeout(600000);
+test('8b Subagent on request: pi-subagents loads with subagents_enable, then runs scout', async ({page}) => {
+  // Setup, then at most 240 s for the first prompt and 360 s for the scout answer: a slow run fails in waitTurn, with
+  // its own message, before this limit.
+  test.setTimeout(660000);
   await newSessionInRun(page);
   await pickModel(page, 'Claude Haiku');
   await send(page, 'Use pi-subagents\' scout agent to list the files in the current directory, then reply with the file names.');
   await expect.poll(() => sessionIdOf(page), {timeout: 30000}).toBeTruthy();
   const sid = sessionIdOf(page);
-  const first = await waitTurn(page, sid, 0, {timeout: 240000});
-  const firstNames = used(first.entries);
+  const marker = r => r.text.includes(`${MARK}-scout.txt`);
+  const ranScout = es => toolCalls(es, 'subagent').some(c => JSON.stringify(c.arguments).includes('"scout"'));
+  let {entries, text} = await waitTurn(page, sid, 0, {timeout: 240000});
+  const firstNames = used(entries);
   expect(firstNames, `the first prompt loads pi-subagents (tools used: ${firstNames.join(',')})`).toContain('subagents_enable');
-  expect(toolResults(first.entries, 'subagents_enable').every(r => !r.isError), 'the loader succeeded').toBe(true);
-  // The loader's own reply: on models without mid-conversation tool changes (ours), `subagent` is declared from the
-  // next prompt on, never in the same one.
-  expect(firstNames).not.toContain('subagent');
+  expect(toolResults(entries, 'subagents_enable').every(r => !r.isError), 'the loader succeeded').toBe(true);
+  // `subagent` is declared from the next model request on: Pi re-declares the session's tools within the same turn
+  // (on our models under a new leading system message, one prompt-cache miss), so the model may run scout in this very
+  // prompt, after the loader (seen live on 2026-12-13). If it did not, a second prompt asks again.
+  const calls = toolCalls(entries);   // in the order of the session's entries
+  const firstSubagent = calls.findIndex(c => c.name === 'subagent');
+  if (firstSubagent >= 0) {
+    expect(firstSubagent, 'subagent only after the loader').toBeGreaterThan(calls.findIndex(c => c.name === 'subagents_enable'));
+  }
   expect(await activeTools(page, sid)).toContain('subagent');
-  const n = finalAssistants(first.entries).length;
-  await send(page, 'Go ahead: run pi-subagents\' scout agent now to list the files in the current directory, then reply with the file names.');
-  const {entries, text} = await waitTurn(page, sid, n, {timeout: 360000, until: r => r.text.includes(`${MARK}-scout.txt`)});
+  const scoutFirst = ranScout(entries);
+  const n = finalAssistants(entries).length;
+  if (scoutFirst) {
+    // a background run wakes the session when it is done: wait for that next answer
+    if (!text.includes(`${MARK}-scout.txt`)) ({entries, text} = await waitTurn(page, sid, n, {timeout: 360000, until: marker}));
+  } else {
+    await send(page, 'Go ahead: run pi-subagents\' scout agent now to list the files in the current directory, then reply with the file names.');
+    ({entries, text} = await waitTurn(page, sid, n, {timeout: 360000, until: marker}));
+  }
+  const when = scoutFirst ? 'the first prompt, after the loader' : 'the second prompt';
+  console.log(`test 8b: scout ran on ${when}`);
+  test.info().annotations.push({type: 'scout-ran-on', description: when});
   const runs = toolCalls(entries, 'subagent');
   expect(runs.some(c => JSON.stringify(c.arguments).includes('"scout"')), `a subagent call with agent "scout" (calls: ${JSON.stringify(runs.map(c => c.arguments)).slice(0, 300)})`).toBe(true);
   const results = toolResults(entries, 'subagent');
