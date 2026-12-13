@@ -15,6 +15,8 @@ images:
   # pre-clear restore points were deleted the same day with the owner's approval, so no pre-backfill data exists to
   # restore. Every migration below is additive, so a rollback is a RE-PIN that keeps the current data. A database restore
   # is for a data problem only: Velero (specpulse-postbackfill-20261129, the daily and weekly backups) or /data/backups.
+  #
+  # Historical migration and compatibility notes through #106. Current rollback instructions are by the image below.
   # Migrations since the older targets, all additive (an older db.migrate() applies pending migrations only and never
   # refuses an applied one it does not know): 0010 CREATEs profile_expansions, 0011 adds the nullable runs.as_of,
   # 0012 CREATEs agent_call_members, and 0013 (#59) only CREATEs six indexes (agent_calls_run_usage,
@@ -185,7 +187,7 @@ images:
   # run_deadline_min, call_timeout_s and run_budget_usd exist; config.py is unchanged), and no dependency, chart or
   # manifest change (deploy/, pyproject.toml, uv.lock and the Dockerfile are unchanged from fb8a34b6). No model call at
   # start: `recover` runs only inside a validation, which only an admin's "Validate now" or "Continue" queues.
-  # Previous pin: re-pin sha256:ad4ee54e67e13d65db4da9afd570f1d8485f3f10af06cf6a7ebeff815431705d (publish run 180874,
+  # The last pin before #105 was sha256:ad4ee54e67e13d65db4da9afd570f1d8485f3f10af06cf6a7ebeff815431705d (publish run 180874,
   # main fb8a34b6, #104, schema 0019; tag sha-fb8a34b6c1bb3379a02746c6ff04f3127d7aa87f). 0020 is additive and the old
   # code ignores the column: fb8a34b6 names validation_calls' columns in its one INSERT (validation/runs.py:392 there)
   # and never selects * from it, its db.migrate() (db.py:56-76, unchanged) never compares the recorded set, and it reads
@@ -284,26 +286,18 @@ images:
   # 16ee1c22df089407f57c6e3bbe3e6288f6c128293bcf5eeca482054c4c2c8914, in the same commit.
   # Further back: 731eec81 (main 289d6243) also works, because 0009_session_epoch is additive; it too predates #54, so
   # the same rule applies: drop [router-chat] and restore checksum/seats 16ee1c22... in the same commit.
-  # Schedule across a pin (#62 changes which spec files count): the schedule is PERSISTED in the database, not in this
-  # manifest or in process memory (settings class 'operational' schedule_cron and table scheduler_state; read on
-  # 2026-11-30: '0 3 * * 0' UTC since 2026-11-29T19:22Z, no pending schedule_fires). A pod restart re-reads it and starts
-  # nothing early: the next run is Sun 2026-12-06 03:00Z. The run-history rebuild (gate 0 `specs count`, backups,
-  # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
-  # Checked scheduler_state on 2026-12-13. Cron '0 4 * * 0' UTC since 2026-12-02T10:52Z. The Dec 6 occurrence
-  # was run 8. The Dec 13 04:00Z occurrence was run 13 (schedule_fires), finished at 04:39Z. Run 9 had already
-  # finished on Dec 8. Runs 14 and 15 also finished. The lease was free at 17:42Z on Dec 13.
-  # Recreate stops any active run. Recheck the lease and requests before rollout. Next due Dec 20 at 04:00Z.
-  # Vue pages, calendar iterations and contributor reports (#108, #109 and #110). No migration, chart or
-  # scheduler change. The only new persisted field is operational.iteration_weeks, default 1.
-  # To restore the classic UI, remove the SPECPULSE_UI setting and restart through this overlay.
-  # To roll back the image as well, restore the previous digest below. Its config._build ignores unknown
-  # stored keys. Saving settings with that version drops the cadence preference.
-  # Previous production pin sha256:6c94a5d3c58619ab90ba37bbd1d352c2a79b5c07a2604bac5374d602d9d927a9 (main c776424,
-  # publish run 184699, schema 0020).
-  # Verified the new digest from registry tag sha-2c3a7524ac2f39da399f9f456e6ecf6dfd164dfa.
+  #
+  # Current deployment and rollback
+  # Recreate stops any active run. Check the run lease and queued requests before rollout.
+  # The scheduler reads its schedule from the database. Both images support the Vue pages
+  # and operational.iteration_weeks. To switch to classic pages, remove SPECPULSE_UI below.
+  # Navigation, validation recovery and contributor ranking (#111). No migration or configuration changes.
+  # Verified the registry digest and OCI revision for sha-7db67681ed83be493b5b934b68059bf55690bca7.
+  # Roll back by restoring the previous digest, sha256:a8c4b1ff7940f62dbf1c8d19e78b77318af31f37f5aa4195d8c19836f5988049
+  # (main 2c3a752, publish run 188384, schema 0020).
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:a8c4b1ff7940f62dbf1c8d19e78b77318af31f37f5aa4195d8c19836f5988049 # publish run 188384, main 2c3a7524ac2f39da399f9f456e6ecf6dfd164dfa, #108, #109 and #110
+    digest: sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa # publish run 188637, main 7db67681ed83be493b5b934b68059bf55690bca7, #111
 patches:
   # Enable all built-in Vue pages with SPECPULSE_UI=all on the application container and keep its memory override.
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
