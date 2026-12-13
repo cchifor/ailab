@@ -185,8 +185,10 @@ spec:
       labels: { app: searxng }
       annotations:
         # settings.yml is seeded from the ConfigMap at pod start only (the init container below), so
-        # a settings change needs a new pod. Bump this with every searxng-settings change.
-        ailab.io/searxng-settings-revision: "2026-12-13"
+        # a settings change needs a new pod. Bump this with every searxng-settings change, as
+        # <date>.<n> with n counting that day's changes from 1, so a second change on the same
+        # day still rolls the pod.
+        ailab.io/searxng-settings-revision: "2026-12-13.1"
     spec:
       # Talks to search engines and answers dsh; needs no API access (unlike dsh, whose identity
       # is cluster-admin since 2026-09-18 -- k8s-admin.yaml).
