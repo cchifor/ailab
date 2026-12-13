@@ -562,12 +562,43 @@ class B2Restore(unittest.TestCase):
         self.assertNotIn("SECRETPREFIX", json.dumps(out))
         self.assertFalse(any("revoke" in x[1] or "remove" in x[1] for x in cl.sent))
 
-    def test_stop_delisted_after_the_post_is_ended_and_the_list_status_is_recorded(self):
+    def test_stop_delisted_is_unconfirmed_not_ended(self):
+        future = int(time.time() * 1000) + 600_000
         cl = B2Client({("GET", "/api"): [(200, {"items": [self.agent("running")]}), (200, {"items": []})],
+                       ("POST", "/api"): [(200, self.agent("stopping", future))]})
+        rc, out = self.c.stop_agent(cl, K4, W1, OP, 25)
+        self.assertEqual((rc, out["ended"], out["delisted"], out["listStatus"]), (1, False, True, 200))
+        self.assertEqual(out["agent"]["state"], "stopping")
+        self.assertTrue(out["agent"]["stale"])
+        self.assertNotIn("leaseLive", out["agent"])
+        self.assertNotIn("leaseExpiresAt", out["agent"])
+        self.assertGreater(len([x for x in cl.sent if x[0] == "GET"]), 2)  # it kept polling
+
+    def test_stop_absent_then_back_terminated_is_ended(self):
+        cl = B2Client({("GET", "/api"): [(200, {"items": [self.agent("running")]}), (200, {"items": []}),
+                                          (200, {"items": [self.agent("terminated", 1)]})],
                        ("POST", "/api"): [(200, self.agent("stopping", 1))]})
         rc, out = self.c.stop_agent(cl, K4, W1, OP, 60)
-        self.assertEqual((rc, out["ended"], out["delisted"], out["listStatus"]), (0, True, True, 200))
-        self.assertEqual(out["agent"]["state"], "deleted")
+        self.assertEqual((rc, out["ended"], "delisted" in out), (0, True, False))
+
+    def test_stop_terminal_answer_arriving_after_the_deadline_is_a_timeout(self):
+        clock = self.clock
+        gets = []
+
+        class Slow(B2Client):
+            def api(inner, method, path, payload=None):
+                r = B2Client.api(inner, method, path, payload)
+                if method == "GET":
+                    gets.append(1)
+                    if len(gets) == 2:
+                        clock[0] += 100  # the poll GET itself takes past the deadline
+                return r
+        cl = Slow({("GET", "/api"): [(200, {"items": [self.agent("running")]}),
+                                     (200, {"items": [self.agent("terminated", 1)]})],
+                   ("POST", "/api"): [(200, self.agent("stopping", 1))]})
+        rc, out = self.c.stop_agent(cl, K4, W1, OP, 30)
+        self.assertEqual((rc, out["ended"]), (1, False))
+        self.assertEqual(out["agent"]["state"], "stopping")
 
     def test_stop_poll_never_overruns_the_budget(self):
         cl = B2Client({("GET", "/api"): [(200, {"items": [self.agent("running")]}), (503, {})],

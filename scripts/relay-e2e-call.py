@@ -411,7 +411,7 @@ def stop_agent(c, installation: str, worker: str, op_id: str, wait_s: int) -> tu
     deadline = time.monotonic() + wait_s
     # The POST's own answer may already be ended (a state seen before the deadline counts).
     ended = cur.get("state") in ENDED_STATES
-    last = None
+    last, delisted = None, False
     while not ended:
         remaining = deadline - time.monotonic()
         if remaining <= 0:
@@ -420,16 +420,23 @@ def stop_agent(c, installation: str, worker: str, op_id: str, wait_s: int) -> tu
         if time.monotonic() >= deadline:
             break  # a state observed after the deadline is a timeout
         last, found = _agent_row(c, installation, worker)
+        if time.monotonic() > deadline:
+            break  # the answer arrived past the deadline: a timeout, whatever it says
         if last == 200 and found is None:
-            # the list answered and no longer holds the worker: gone, so ended
-            out["delisted"] = True
-            cur, ended = dict(cur, state="deleted"), True
+            # Absence is not confirmation (the list is capped and may page): keep polling, and report it unconfirmed
+            delisted = True
         elif last == 200:
-            cur = found
+            delisted, cur = False, found
             ended = cur.get("state") in ENDED_STATES
     if last is not None:
         out["listStatus"] = last
     out["agent"] = _stop_view(cur)
+    if delisted and not ended:
+        # the row is from before the worker left the list: its lease is not current
+        out["delisted"] = True
+        out["agent"].pop("leaseExpiresAt", None)
+        out["agent"].pop("leaseLive", None)
+        out["agent"]["stale"] = True
     out["ended"] = ended
     return (0 if ended else 1), out
 
