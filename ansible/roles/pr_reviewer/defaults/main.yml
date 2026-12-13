@@ -85,6 +85,14 @@ pr_reviewer_repos:
   # cchifor/workbricks-apps, applied by scripts/owner-ops/reviewer-onboard.ops. Its PRs come from
   # workstation-bot, already a merge author. Record: docs/runbooks/specpulse-reviewer-onboarding.md.
   - cchifor/specpulse
+  # Repository template (owner request, 2026-12-13): same two-persona review and reviewer merges,
+  # with the main branch-protection rule deliberately UNCHANGED: Gitea's template generation with
+  # protected_branch: true copies the template's live main rule into every generated repo, so a
+  # bots-only rule would block new repos. Merge commits have been allowed on it since 2026-12-13
+  # (owner decision), so the reviewers' normal merge commits work. The reviewers got write by owner
+  # op 2026-12-13. Its PRs come from workstation-bot and renovate-bot, already merge authors.
+  # Record: docs/runbooks/repository-template-reviewer-onboarding.md.
+  - cchifor/repository-template
 # PRs authored by the reviewer identities are never reviewed (no bot->bot trigger loops).
 pr_reviewer_ignore_authors:
   - reviewer-claude
