@@ -28,7 +28,7 @@ Chromium ─ http://pi.chifor.me ─▶ (host-resolver-rules: pi.chifor.me → f
 
 ```sh
 # Needs docker, and kubectl access to the ailab cluster in the kubeconfig above.
-PI_WEB_RUN_LIVE_UI_TEST=1 ./run.sh                          # tests 1-8, test 9 skipped
+PI_WEB_RUN_LIVE_UI_TEST=1 ./run.sh                          # tests 1-8b, test 9 skipped
 PI_WEB_RUN_LIVE_UI_TEST=1 PI_WEB_ALLOW_RESTART=1 ./run.sh   # also the restart test
 # or directly:
 PI_WEB_KUBECONFIG=/path/to/kubeconfig PI_WEB_RUN_LIVE_UI_TEST=1 docker compose run --build --rm tests
@@ -55,12 +55,14 @@ Every prompt and name carries a per-run id (`pw-<RUN>`); the working directory i
 | 5 | `/compact` in the test-3 session, on **Haiku by default** (`PI_WEB_COMPACT_MODEL=sonnet` keeps the session on Sonnet; see "Cost"). A short session answers "Nothing to compact", so the test first gives it history with three turns that each read a ~28 KB file (pi cuts only between messages), then asserts a compaction entry is written with no error, and that a follow-up turn still works, all on the chosen model (the recorded provider/model of the history and of the follow-up are asserted). |
 | 6 | `llm-router-codex/gpt-6-astra` answers "Reply with exactly: ok". |
 | 7 | Packages: `/plan` is offered by the slash-command list; the `todo` tool adds `pw-<RUN>` and lists it (haiku). |
-| 8 | Subagent: haiku is asked to use a subagent (the `scout` agent) to list the directory. pi-web offers two subagent tools and **either passes**: its built-in `Agent` (delegates to a full Pi session; the child's session file lands in the same session folder as the run's own) and pi-subagents' `subagent` (can run detached; its `subagent-artifacts` and `<timestamp>_<session id>` directories sit next to the session file). The call's result must not be an error and the final answer must name the run's marker file. The tool used is printed (`test 8: subagent tool used: ...`) and recorded as a report annotation. |
+| 8a | Subagent, the default path (ADR 0048): haiku is asked plainly to "use a subagent" to list the directory. It must call pi-web's built-in `Agent`, and neither `subagents_enable` nor `subagent`; the results are not errors; each child named in an `Agent` result is a session of its own whose `pi-web:subagent` entry names the test session as its parent (its file lands in the run's session folder); the answer names the run's marker file. Then, with no model turn, pi-web's `get_tools` command shows `Agent` and `subagents_enable` active and `subagent`, `bg_wait` not. |
+| 8b | Subagent on request: haiku is asked for pi-subagents' `scout` agent. The first prompt must call `subagents_enable` and not `subagent` (on our models the loader's tool appears only from the next prompt, as its own reply says), after which `get_tools` lists `subagent`; a second prompt must call `subagent` with agent `scout`, the results are not errors, and the answer names the marker file. Its mission record must exist under `~/.pi/agent/missions/projects/<sha256(cwd)>`, with a global-index pointer named `<sha256(cwd + NUL + mission id)>.json`: the names the cleanup removes, so a change in pi-subagents' store layout fails here instead of leaving records behind. pi-subagents' `subagent-artifacts` and `<timestamp>_<session id>` directories sit next to the session file. |
 | 9 | Restart and resume (`PI_WEB_ALLOW_RESTART=1`): if any other session file under `~/.pi/agent/sessions` was modified in the last 15 minutes the test **skips** and says why. Otherwise it restarts as the runbook's "Restart" says (scale to 0, wait for delete, scale to 1; never `delete pod` or `rollout restart`), waits for Ready, reopens the test-3 session from the sidebar and asks "What was line 7 again?"; the answer must come from the history. |
 
 Replies, tool calls and tool results are asserted from the session's JSONL file, read in the pod with `kubectl exec`
 (the app's session API leaves out user and tool entries), as well as on screen, so a model that merely echoes the
-prompt cannot satisfy them. Only `/api/agent/<id>` is used from the page, for the "is it streaming" flag.
+prompt cannot satisfy them. Only `/api/agent/<id>` is used from the page: for the "is it streaming" flag, and in tests 8a
+and 8b for pi-web's read-only `get_tools` command.
 
 ## What it cannot cover
 
@@ -72,8 +74,8 @@ prompt cannot satisfy them. Only `/api/agent/<id>` is used from the page, for th
 ## Cost
 
 A few small turns on subscription seats through the router: 2 Sonnet turns for test 3, and for test 5 three turns that each read a ~28 KB file (about 13k
-tokens each; the prefix is cached), one `/compact` summary call and a follow-up turn, all on **Haiku** by default (about 40k fresh tokens at about a third of the Sonnet price), a handful of Haiku calls (bash, todo, subagent and its
-child), 1 Codex turn, and one Sonnet turn after the restart (test 5 puts the shared session back on Sonnet at its end, because Pi resumes a session with its last model). No pay-per-use route is selected.
+tokens each; the prefix is cached), one `/compact` summary call and a follow-up turn, all on **Haiku** by default (about 40k fresh tokens at about a third of the Sonnet price), a handful of Haiku calls (bash, todo, the `Agent` turn and its
+child, the two pi-subagents turns and the scout child), 1 Codex turn, and one Sonnet turn after the restart (test 5 puts the shared session back on Sonnet at its end, because Pi resumes a session with its last model). No pay-per-use route is selected.
 
 **Test 5 on Haiku or Sonnet.** On Haiku it proves that the router-claude native Messages path, the Pi packages and pi-web's `/compact` handling work with a build-up of tool-result history, that a compaction entry is written and that the session continues; it is the same provider, extension and request shape as Sonnet. It does not prove the *quality* of a Sonnet summary or a Sonnet follow-up turn. Run `PI_WEB_COMPACT_MODEL=sonnet` (`PI_WEB_RUN_LIVE_UI_TEST=1 PI_WEB_COMPACT_MODEL=sonnet ./run.sh`) as a release gate, or after a change that is specific to Sonnet.
 
@@ -88,11 +90,15 @@ is killed, re-run with the id printed at its top and any one cheap test, e.g.
 `PI_WEB_RUN_ID=<RUN> PI_WEB_ONLY='\b2 [A-Z]' PI_WEB_RUN_LIVE_UI_TEST=1 ./run.sh`: its teardown deletes that run's sessions
 through the UI and removes the folders. The child session files written by `Agent` are deleted like any session of the run; files pi-subagents wrote for its children (`subagent-artifacts`, the
 `<timestamp>_<session id>` directory) are removed with the run folder; the children's result archive under the
-pod's `/tmp/pi-subagents-uid-1000` is ephemeral and left to the pod.
+pod's `/tmp/pi-subagents-uid-1000` is ephemeral and left to the pod. pi-subagents' automatic mission record for the
+run's cwd (`~/.pi/agent/missions/projects/<sha256(cwd)>` and its pointers in `missions/index/`, both named from the
+cwd) is removed too, without reading any other record, and the project folder is verified gone like the cwd;
+`check-guards.mjs` proves that script against a temporary tree.
 
 ## Self-test of the failure handling
 
-`PI_WEB_INJECT_FAIL=<n>` makes test `<n>` fail at its start. With `PI_WEB_ONLY='\b[345] '` and `PI_WEB_INJECT_FAIL=4`, test 4
+`PI_WEB_INJECT_FAIL=<n>` makes test `<n>` fail at its start; `<n>` is the number that starts the test's title (`1` to
+`7`, `8a`, `8b`, `9`). With `PI_WEB_ONLY='\b[345] '` and `PI_WEB_INJECT_FAIL=4`, test 4
 fails, tests 3 and 5 still pass (the test-3 session survives a failure), and the teardown then cleans and verifies the
 run. `PI_WEB_INJECT_FAIL=teardown` makes the teardown report a failure, to check that the run's exit code is non-zero.
 `node check-guards.mjs` (`npm run check`, in the compose image: `docker compose run --rm --no-deps tests sh -c 'npm ci --ignore-scripts && node check-guards.mjs'`) proves the fail-closed helpers offline with fake runners.

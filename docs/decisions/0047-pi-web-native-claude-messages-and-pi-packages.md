@@ -9,6 +9,8 @@ Operations: `docs/runbooks/pi-web.md`.
 
 **Related:** ADR 0046 (pi-web; Claude only through llm-router, which this keeps), ADR 0029 and ADR 0030 (a Claude
 subscription is used only through the unmodified Claude Code: the router's seats are exactly that).
+**Amended by** ADR 0048 (2026-12-13): decision 6. pi-web's built-in `Agent` is the default subagent tool, and
+pi-subagents loads on request, with more restrictions.
 
 ## Context
 

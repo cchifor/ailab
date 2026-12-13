@@ -295,8 +295,10 @@ class Listed(unittest.TestCase):
         self.assertEqual(k["namespace"], "pi-web")
         gen = {g["name"]: g for g in k["configMapGenerator"]}
         self.assertEqual(sorted(gen["pi-web-seed"]["files"]),
-                         ["seed/bin/pi", "seed/extensions/router-claude-messages.js", "seed/models.router.json",
-                          "seed/seed-config.mjs", "seed/settings.defaults.json", "seed/subagent.config.json"])
+                         ["seed/agents.global.md", "seed/agents.settings.json", "seed/bin/pi",
+                          "seed/extensions/router-claude-messages.js",
+                          "seed/models.router.json", "seed/seed-config.mjs", "seed/settings.defaults.json",
+                          "seed/subagent.config.json"])
 
 
 if __name__ == "__main__":

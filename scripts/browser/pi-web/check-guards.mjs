@@ -5,10 +5,10 @@ import {execFileSync, spawn} from 'node:child_process';
 import {createRequire} from 'node:module';
 import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, statSync, rmSync, utimesSync} from 'node:fs';
 import {tmpdir} from 'node:os';
-import {join} from 'node:path';
+import {dirname, join} from 'node:path';
 import {createHash} from 'node:crypto';
 import {scanActivity, restartThroughZero, cleanProjectOrder as cleanReal} from './guards.mjs';
-import {cleanup, RUN, MARK, CWD, SESSION_DIR} from './support.mjs';
+import {cleanup, MISSIONS_DIR, MISSIONS_JS, missionPointer, RUN, MARK, CWD, SESSION_DIR} from './support.mjs';
 
 // What the in-pod state script prints when it succeeded (counts and hashes only, never paths).
 const stateAnswer = (o = {}) => JSON.stringify({ok: true, mode: 'run', dry: false, before: 3, removed: 1, after: 2, remaining: 0, skippedLive: 0,
@@ -91,6 +91,48 @@ await run('c3 pod says the folder is still there -> failure', async () => {
   const exec = s => (s.includes('echo yes') ? 'yes' : s.includes('PW_MODE') ? stateAnswer() : '');
   const problems = await cleanup(null, [], {exec});
   assert.ok(problems.some(p => p.startsWith('still present')));
+});
+await run('c4 the run\'s pi-subagents mission records cannot be removed -> failure; only this cwd\'s are touched', async () => {
+  const seen = [];
+  const exec = s => {
+    if (s.startsWith('node -e ') && s.includes('missions')) { seen.push(s); throw new Error('Command terminated with exit code 1'); }
+    return s.includes('echo yes') ? 'no' : s.includes('PW_MODE') ? stateAnswer() : '';
+  };
+  const problems = await cleanup(null, [], {exec});
+  assert.ok(problems.some(p => p.startsWith('remove the run\'s pi-subagents mission records')), problems.join('\n'));
+  assert.equal(seen.length, 1);
+  assert.ok(seen[0].endsWith(` ${CWD}`), 'the step is given this run\'s working directory and nothing else');
+});
+await run('c5 the mission-records script removes this cwd\'s project folder and pointers, and nothing else', async () => {
+  const root = mkdtempSync(join(tmpdir(), 'missions-'));
+  const h = s => createHash('sha256').update(s).digest('hex');
+  const put = (path, text = '{}') => { mkdirSync(dirname(path), {recursive: true}); writeFileSync(path, text); };
+  const other = '/home/node/pi-cwd/20261211';
+  for (const [cwd, id] of [[CWD, 'm-run-1'], [CWD, 'm-run-2'], [other, 'm-owner']]) {
+    put(join(root, 'projects', h(cwd), `${id}.json`));
+    put(join(root, 'projects', h(cwd), id, 'state.json'));
+    put(join(root, 'index', `${h(`${cwd}\0${id}`)}.json`));
+  }
+  // a mission of this run known only by its folder (its record file already gone): its pointer goes too
+  put(join(root, 'projects', h(CWD), 'm-run-3', 'state.json'));
+  put(join(root, 'index', `${h(`${CWD}\0m-run-3`)}.json`));
+  execFileSync(process.execPath, ['-e', MISSIONS_JS, CWD, root]);
+  assert.equal(existsSync(join(root, 'projects', h(CWD))), false);
+  assert.deepEqual(readdirSync(join(root, 'index')), [`${h(`${other}\0m-owner`)}.json`]);
+  assert.ok(existsSync(join(root, 'projects', h(other), 'm-owner.json')));
+  execFileSync(process.execPath, ['-e', MISSIONS_JS, CWD, root]);   // nothing left to remove: still exit 0
+  rmSync(root, {recursive: true, force: true});
+});
+await run('c6 the run\'s mission folder is verified gone like the cwd and the session folder', async () => {
+  assert.equal(MISSIONS_DIR, `/home/node/.pi/agent/missions/projects/${createHash('sha256').update(CWD).digest('hex')}`);
+  const exec = s => (s.includes('echo yes') ? (s.includes(MISSIONS_DIR) ? 'yes' : 'no') : s.includes('PW_MODE') ? stateAnswer() : '');
+  const problems = await cleanup(null, [], {exec});
+  assert.ok(problems.includes(`still present: ${MISSIONS_DIR}`), problems.join('\n'));
+  assert.ok(problems.some(p => /CLEANUP NOT VERIFIED/.test(p) && p.includes(MISSIONS_DIR)), 'the by-hand steps name it');
+});
+await run('c7 missionPointer() names the global-index pointer as pi-subagents\' store does (sha256 of cwd, NUL, id)', async () => {
+  const want = `/home/node/.pi/agent/missions/index/${createHash('sha256').update(`${CWD}\0m-1`).digest('hex')}.json`;
+  assert.equal(missionPointer('m-1'), want);
 });
 
 // (d) the projectOrder step: the real in-pod script, run on a temporary copy of a state file with node (no cluster).

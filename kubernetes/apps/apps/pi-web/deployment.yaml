@@ -41,8 +41,9 @@ spec:
         seccompProfile: { type: RuntimeDefault }
       initContainers:
         # Merge the llm-router providers into ~/.pi/agent/models.json and fill in default settings only
-        # where absent (seed/seed-config.mjs). An unparseable file stops the pod here rather than being
-        # overwritten: fix it on the volume (docs/runbooks/pi-web.md, "The pod is stuck in Init").
+        # where absent (seed/seed-config.mjs); also the subagent limits and the global AGENTS.md (ADR 0048).
+        # An unparseable file stops the pod here rather than being overwritten: fix it on the volume
+        # (docs/runbooks/pi-web.md, "The pod is stuck in Init").
         - name: seed-config
           image: ghcr.io/agegr/pi-web:0.22.2@sha256:c294c03425b4eacf59dce19881a44ded4f2cd10efb612c293ed9c1876305a7cb
           command: ["node", "/seed/seed-config.mjs", "/home/node/.pi/agent", "/seed"]
