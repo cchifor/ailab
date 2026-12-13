@@ -223,7 +223,7 @@ class Claims(unittest.TestCase):
         self.assertEqual(seen["url"], "http://127.0.0.1:5000/auth/token")
         self.assertEqual(
             seen["data"].decode("ascii"),
-            "grant_type=client_credentials&audience=svc-mcp&tenant_id=00000000-0000-0000-0000-000000000001&client_id=svc-harness",
+            "grant_type=client_credentials&audience=svc-mcp&tenant_id=%s&client_id=svc-harness" % TENANT,
         )
         self.assertEqual(
             seen["headers"],
