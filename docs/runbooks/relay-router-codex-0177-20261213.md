@@ -1,7 +1,7 @@
 # Router release: Codex model discovery as CLI 0.177.4, so the router can serve gpt-6.3-astra (2026-12-13)
 
-Status: image published and staged; this PR pins it. The owner asked on 2026-12-13 for gpt-6.3-astra on Codex, the
-dev workers and llm-router, with a standing approval for releases, pins and rolls.
+Status: LIVE since 2026-12-13 09:23:53Z (ailab #2333, merge `59ab2f3a9`); results below. The owner asked on 2026-12-13
+for gpt-6.3-astra on Codex, the dev workers and llm-router, with a standing approval for releases, pins and rolls.
 
 ## What ships
 
@@ -97,3 +97,69 @@ Undo the configuration first, then the image:
 3. The pre-roll `disabledModels` may stay (inert), or be removed with `config-ops.mjs rollback-disable --apply`.
 
 Nothing was migrated, so no restore is needed.
+
+## Result (2026-12-13)
+
+**Roll.** ailab #2333 merged 09:21:42Z (`59ab2f3a9`). Flux applied the image 09:22:46Z, and the rollout completed
+09:23:53Z. Pod `llm-router-94f869b86-crrnc`: the router and backup-init images are both `9f05612e6804`; it is ready with 0
+restarts, its annotations and `/app/SOURCE_COMMIT` are `bbb0897`, it has 57 plugins active, and no error lines.
+
+**First refresh (start + 20 s).** codex, codex-2 and codex-3 stay `ready` and list 9 models with gpt-6.3-astra first. No
+model they listed before was lost, and the four pre-disabled models stay off. None of the rollback triggers fired.
+
+**30-minute refresh (durability).** The pod started 09:22:58Z, so the interval pass was due about 09:53Z. At 09:55:47Z
+codex, codex-2 and codex-3 still listed gpt-6.3-astra, and `pool-codex` and `fallback-codex` still included it. The
+revision was unchanged at 2951: the pass found the same listing and wrote nothing. A Codex CLI request on route `codex`
+at 09:55:51Z completed on codex-2. It took 24.9 s, but the response head was relayed at 0.8 s; the rest was upstream
+time to the first content.
+
+**Configuration.**
+- Revisions:
+  - 2938 at the start;
+  - 2940 after validate-live, which writes 2;
+  - 2941 after `disable-new` (08:39Z);
+  - 2945 after the roll and the first refresh;
+  - 2946 after `enable-63`'s smart-pools PATCH (`857c2fe9…` -> `3adee286…`) and its pool sync;
+  - 2947 after the `fallback-codex` PUT;
+  - 2949 after validate-live;
+  - 2950 and 2951 for the temporary single-account verification routes, added then removed.
+- `pool-codex.allow` and `fallback-codex.models` include gpt-6.3-astra.
+- `pool-codex-api` is unchanged: its accounts (openai, openai-3) do not list gpt-6.3-astra.
+
+**validate-live.** 6/9 after the roll (09:25Z), the same 6/9 as before it. The failing set is the same baseline set:
+codex text, codex stream and codex tool call (bare `model: 'codex'`).
+
+**Verification.**
+- A temporary key scoped to route `codex` (revoked afterwards):
+  - `GET /v1/models` lists `codex`, gpt-6.3-astra, gpt-6-astra, gpt-6-sol, gpt-6-luna and gpt-5.6-luna;
+  - the native catalog (`?client_version=0.177.4`) lists gpt-6.3-astra first (efforts low to persistent), and its entry
+    is identical to chatgpt.com's (57/57 fields).
+- Codex CLI 0.177.4 through the router (route `codex`, model gpt-6.3-astra) answered.
+- Each seat served one request through a temporary single-account route, with 1 attempt and no failover: codex
+  `ab010bac`, codex-2 `37649d18`, codex-3 `8c835673`.
+- dw-1 to dw-4 point to `pool-codex`, and preview gpt-6.3-astra onto codex, codex-2 and codex-3.
+
+**A/B (router-transparency rule).**
+- **Setup.** Codex CLI 0.177.4, gpt-6.3-astra, effort xhigh, read-only, a fresh workspace per run. Tasks: a one-file
+  read with the shell tool, and the 2-turn secret-continuity task. 3 ABBA pairs per comparison. The rule was declared
+  before the runs. Both arms ran through the gate's recording tap on HTTP SSE.
+- **Router vs control** (the gate's codex-control arm: the same client provider entry, the tap forwarding to chatgpt.com
+  on the workstation's login, which is seat codex's account): **PASS**, no metric near its margin.
+  - Read: 3/3 both; tool calls valid 3/3 both.
+  - Median wall: read 10.34 s via the router vs 9.21 s; secret 12.24 s vs 10.77 s.
+  - Input tokens: 18,817 vs 18,823; turn 2 18,849 vs 18,845.
+  - Turn-2 cached share: 91.0 % vs 91.0 %.
+  - The request bodies' protocol fields and the request header names are identical in both arms.
+  - `x-codex-turn-state` is set on the first response and echoed on the next request in both arms.
+  - Effort xhigh and `include: reasoning.encrypted_content` reach the router.
+  - The turn-2 request replays the turn-1 reasoning item.
+  - Journal: 24/24 router requests completed on account codex, 1 attempt each, native.
+- **Router vs `codex -p native`** (a different client provider entry): success, tool validity, latency and cache within
+  the rule. Input tokens are about 20 % lower via the router, outside the 10 % margin, and the client causes it, before
+  any router hop. On a ChatGPT-auth provider the CLI sends a larger request: a larger `exec` tool schema, longer
+  permission text, per-message metadata, a `configuration_update` item and `guardian_credits_requested`. With the
+  router's provider entry it sends the smaller one, through the router and to chatgpt.com alike. It depends on the
+  client's provider entry, not on this release.
+- **Secret continuity** failed in every arm (0/18 turn-2 recalls, `NUM=UNKNOWN`), and on gpt-6-astra direct too (0/2):
+  this is the model and client, not the router.
+
