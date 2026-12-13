@@ -8,6 +8,9 @@ Why the rule stays as it is: Gitea's template generation with `protected_branch:
 `main` rule into every generated repository. The template also records its rule in its own
 `.gitea/branch-protection.json`. A bots-only rule would be copied into every new repository and block it.
 
+The template flag on `cchifor/repository-template` was unset on 2026-12-13 at 14:45:11Z, after the v2.0.0 tag
+(owner decision; the inverse is `PATCH {"template": true}`). Branch protection was not changed.
+
 ## State before (2026-12-13)
 
 - **`main` rule:**
