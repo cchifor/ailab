@@ -51,8 +51,8 @@ spec:
     requests:
       storage: 20Gi
 ---
-# Periodic workspace archives of Kubernetes agents (Relay B1): the hub's RELAY_AGENT_ARCHIVE_DIR is the hub-created
-# `store` under this volume's root (the fsGroup root is group-writable, so the hub never uses it directly). Archives
+# Periodic workspace archives of Kubernetes agents (Relay B1): the hub's RELAY_AGENT_ARCHIVE_DIR is this volume's root,
+# and the hub creates its private `store` under it (the fsGroup root is group-writable, so the hub never uses it directly). Archives
 # are secret and kept 7 days after a session ends, so not in Velero (backup.velero.io/backup-volumes stays data,dumps).
 # 40Gi per the B1 owner decision (quotas 12 GiB per environment, 24 GiB per tenant, 2 GiB floor, staging and seal
 # headroom; NAS free space checked 2026-12-13: ~4.1 TiB). Prune disabled like relay-data.

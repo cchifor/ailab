@@ -608,10 +608,11 @@ spec:
         # Relay B0 (v0.22.0): per-agent git repositories on the relay-agent-git volume; older images ignore it.
         - name: RELAY_AGENT_GIT_DIR
           value: /agent-git
-        # Relay B1 (after v0.22.0): workspace archives in the hub-created private store under the relay-agent-archives
-        # volume; older images ignore it.
+        # Relay B1 (v0.22.0): workspace archives. The value is the relay-agent-archives volume root; the hub creates its
+        # private 0700 store under it (join(dir, "store"), one level), never using the group-writable root directly.
+        # Older images ignore it.
         - name: RELAY_AGENT_ARCHIVE_DIR
-          value: /agent-archives/store
+          value: /agent-archives
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
