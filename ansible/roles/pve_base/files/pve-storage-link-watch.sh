@@ -30,11 +30,15 @@
 #   pve_storage_link_tx_stuck_runs{..}     consecutive stuck runs, this one included (0 when not stuck)
 #   pve_storage_link_wedged{..}            1 = the TX wedge signature (the critical alert reads it)
 #   pve_storage_link_read_errors           sysfs reads that failed or did not parse in this run
+#   pve_storage_link_state_write_ok        1 when this run's counters were saved for the next run
 #   pve_storage_link_watch_timestamp_seconds  when this file was written (the staleness alert reads it)
+# read_errors > 0 or state_write_ok 0 means the detector cannot judge the link, and its wedged 0 proves nothing:
+# ProxmoxStorageLinkWatchUnhealthy warns, and the netdev fallback is not muted then.
 # Every change of present, up, ping and wedged is said on stdout (the unit's journal), with a priority prefix
 # under systemd: `journalctl -u pve-storage-link-watch`.
 #
-# The previous run is kept in <state dir>/state (tmpfs /run: a reboot starts from no sample, as it should).
+# The previous run is kept in <state dir>/state (tmpfs /run: a reboot starts from no sample, as it should). When
+# it cannot be written, the old one is removed, so the next run starts over rather than comparing with it again.
 #
 # Environment: PVE_STORAGE_LINK_IFACE (default thunderbolt0), PVE_STORAGE_LINK_PEER (default 10.55.0.254),
 # PVE_STORAGE_LINK_WEDGE_RUNS (default 3), PVE_STORAGE_LINK_PING_TIMEOUT_S (default 2),
@@ -163,13 +167,20 @@ stuck_rx $stuck_rx"
 for k in ifindex tx rx; do
   [ -n "${!k}" ] && state+=$'\n'"$k ${!k}"
 done
+state_write_ok=1
 stmp="$STATE.$$"
 if mkdir -p "$STATE_DIR" 2> /dev/null && printf '%s\n' "$state" 2> /dev/null > "$stmp" \
   && mv -f "$stmp" "$STATE" 2> /dev/null; then
   :
 else
+  state_write_ok=0
   rm -f "$stmp" 2> /dev/null
-  log 4 "cannot write $STATE: the next run has no previous sample"
+  # The old state goes too: kept, it would be compared again every run, and a streak could never grow past it.
+  if rm -f "$STATE" 2> /dev/null && [ ! -e "$STATE" ]; then
+    log 4 "cannot write $STATE: removed the old one, so the next run has no previous sample"
+  else
+    log 3 "cannot write $STATE, nor remove the old one: the next run compares with a stale sample"
+  fi
 fi
 
 # ---- the textfile ----
@@ -189,6 +200,7 @@ trap 'rm -f "$tmp"' EXIT
   metric pve_storage_link_tx_stuck_runs "Consecutive runs with the link up, the ping failing and tx_packets flat." "$L" "$stuck_runs"
   metric pve_storage_link_wedged "1 when the TX wedge signature held for the configured runs (rx moving, tx flat)." "$L" "$wedged"
   metric pve_storage_link_read_errors "sysfs reads that failed or did not parse in the last run." "" "$errors"
+  metric pve_storage_link_state_write_ok "1 when the last run saved its counters for the next run to compare with." "" "$state_write_ok"
   metric pve_storage_link_watch_timestamp_seconds "Unix time at which pve-storage-link-watch last wrote this file." "" "$NOW"
 } > "$tmp" || {
   log 3 "cannot write $tmp"

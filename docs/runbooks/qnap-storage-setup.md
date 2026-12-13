@@ -675,10 +675,12 @@ ai-node3 cannot have it: its storage link is the PCIe-tunnelled 10GbE NIC `enp99
 compares `tx_packets`/`rx_packets` with the previous run. A healthy run always moves tx, because the ping goes out
 before the counters are read. Three runs in a row (~60-90 s) with the link up, the ping failing, tx flat and rx moving
 set `pve_storage_link_wedged`. The alerts are in `kubernetes/apps/infrastructure/monitoring/pve-storage-link-rules.yaml`:
-- `ProxmoxStorageLinkTxWedged` (critical) pages 1 min after that;
-- `ProxmoxStorageLinkWatchStale`, `ProxmoxStorageLinkWatchMissing` (warning) say the detector itself is broken;
+- `ProxmoxStorageLinkTxWedged` (critical) pages 1 min after that, while the detector's file is fresh (3 min);
+- `ProxmoxStorageLinkWatchStale`, `ProxmoxStorageLinkWatchMissing` and `ProxmoxStorageLinkWatchUnhealthy` (warning)
+  say the detector itself is broken: its file is old, gone, or fresh but written by runs that could not read the
+  interface or save their counters (`pve_storage_link_read_errors`, `pve_storage_link_state_write_ok`);
 - `ProxmoxStorageLinkTxStalledNetdev` (critical) is the fallback from node_exporter's own counters while the
-  detector is not reporting.
+  detector has no usable verdict (stale, missing or unhealthy).
 
 Every change is also in the host's journal, which does not depend on the cluster:
 `journalctl -u pve-storage-link-watch` (the wedge is logged at priority err, so `journalctl -p err` shows it).
@@ -724,8 +726,10 @@ so do not judge by mount flags:
    ```bash
    kubernetes/infra/_out/talosctl-1142.exe -n 192.168.0.42 dmesg | grep -iE 'remounting filesystem read-only|EXT4-fs error|I/O error'
    ```
-2. Pod start time against the recovery time. A pod with a PVC on that node that started **before** the bounce carried
-   its volume through the wedge; a pod that started after it was re-staged and is fine. Node names:
+2. **Every** pod with a PVC on those nodes, whatever its start time. A pod that started after the recovery is not
+   proof. If the volume stayed mounted on the node while it started, because another pod or the node's own staging
+   mount still held it, the pod has the same errored, read-only filesystem. Start time only says which to check
+   first: a pod that started before the bounce carried its volume through the wedge. Node names:
    `kubectl --context admin@ai get nodes -o wide`.
 
    ```bash
@@ -734,15 +738,27 @@ so do not judge by mount flags:
      | grep -v '<none>$'
    ```
 
-   For each old one, look for `Read-only file system` in its logs and for restarts. `kubectl delete pod` re-stages
-   the volume read-write (its StatefulSet or Deployment recreates it). Do one database at a time. On 12-12 cp2's pods
-   had been evicted and re-staged (fine). `relay-budget-postgres-0` on agent-node-2, a pod from 11-27, crash-looped
-   on "Read-only file system" until it was deleted; its WAL recovery was clean.
+   For each one, check that the volume is writable and that the application is healthy:
+   - with a shell in the container, write and remove a file on the volume (the mount path is under `volumeMounts` in
+     `kubectl --context admin@ai -n <ns> get pod <pod> -o yaml`):
+     `kubectl --context admin@ai -n <ns> exec <pod> -c <container> -- sh -c 'f=<mountPath>/.rw-check; touch "$f" && rm "$f" && echo writable'`;
+   - without a shell (distroless images, Prometheus among them), use the application's own health and errors: its
+     logs (`Read-only file system`, `I/O error`, `Input/output error`), its restarts and readiness, and for Prometheus
+     the head's `maxTime` in `/api/v1/status/tsdb` against the current time.
+
+   Write access only comes back when the filesystem is mounted again on the node. `kubectl --context admin@ai delete pod` does that
+   only when nothing else on the node holds the volume. So after a delete, check the new pod the same way, and look
+   in the node's kernel log (step 1) for a new `EXT4-fs (sdX): mounted filesystem` line after the bounce. If the
+   volume is still read-only, scale the workload to 0, so that kubelet unmounts it from the node. Confirm that no pod
+   on that node uses the PVC any more, scale back, and check again. If it is still read-only, escalate to the owner.
+   Do one database at a time. On 12-12 cp2's pods had been evicted and re-staged. `relay-budget-postgres-0` on
+   agent-node-2, a pod from 11-27, crash-looped on "Read-only file system". Deleting it gave it a writable volume,
+   and its WAL recovery was clean.
 3. Prometheus: if its pod is on one of these nodes, check that it ingests again. Its TSDB is on `qnap-iscsi`, and a
    read-only remount there stores nothing while every target still looks up.
 4. Flux: controllers evicted off the CP can leave Kustomizations `Progressing`
    (`kubectl --context admin@ai get ks -A`). Nudge them with
-   `kubectl annotate ks <name> -n flux-system reconcile.fluxcd.io/requestedAt="$(date +%s)" --overwrite`.
+   `kubectl --context admin@ai annotate ks <name> -n <namespace> reconcile.fluxcd.io/requestedAt="$(date +%s)" --overwrite`.
 
 **Rollout of the detector:** one host at a time, check mode first: `just storage-link-watch --limit ai-node1 --check
 --diff`, then without `--check`. Then on the host, `systemctl list-timers pve-storage-link-watch.timer` and

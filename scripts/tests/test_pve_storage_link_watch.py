@@ -8,6 +8,8 @@ a fake `ping` on PATH, run after run, and renders the role's real units and defa
     tx, an answered ping, a link that is down, or rx flat too (the NAS silent as well) is not the wedge;
   * a run without a usable previous sample (the first one, a re-created interface, a counter that went backwards,
     an unreadable counter) publishes no deltas and ends a streak;
+  * a state file that cannot be written takes the old one with it (so no run compares with a stale sample again and
+    again) and is published as pve_storage_link_state_write_ok 0, which the Unhealthy alert and the fallback read;
   * the ping goes out once per run, bound to the interface, BEFORE the counters are read (so a healthy link's own
     ping always moves tx), and not at all when the interface is missing;
   * ALERT ONLY: nothing in the script, the unit or the tasks changes the link;
@@ -36,6 +38,7 @@ RULES = ROOT / "kubernetes/apps/infrastructure/monitoring/pve-storage-link-rules
 RUNBOOK = ROOT / "docs/runbooks/qnap-storage-setup.md"
 RUNBOOK_SECTION = "13. Thunderbolt TX wedge"
 BASH = shutil.which("bash")
+MV = shutil.which("mv")
 
 L = '{iface="thunderbolt0",peer="10.55.0.254"}'
 
@@ -47,6 +50,13 @@ if [ "$(cat "$PING_SENDS" 2>/dev/null)" = 1 ]; then
   f="$PING_TX"; n=$(cat "$f"); echo $((n + 1)) > "$f"
 fi
 exit "$(cat "$PING_RC")"
+"""
+
+# The fake mv: fails the rename onto the state file while $MV_FAIL exists, and hands everything else to the real mv.
+FAKE_MV = r"""#!/bin/bash
+last="${@: -1}"
+if [ -f "$MV_FAIL" ] && [ "${last##*/}" = state ]; then exit 1; fi
+exec "$REAL_MV" "$@"
 """
 
 
@@ -61,8 +71,9 @@ class Link:
         (self.dev / "statistics").mkdir(parents=True)
         self.bin = tmp / "bin"
         self.bin.mkdir()
-        (self.bin / "ping").write_text(FAKE_PING, encoding="utf-8", newline="\n")
-        os.chmod(self.bin / "ping", 0o755)
+        for name, body in (("ping", FAKE_PING), ("mv", FAKE_MV)):
+            (self.bin / name).write_text(body, encoding="utf-8", newline="\n")
+            os.chmod(self.bin / name, 0o755)
         self.out = tmp / "textfile"
         self.out.mkdir()
         self.state = tmp / "run"
@@ -98,7 +109,8 @@ class Link:
                    PVE_STORAGE_LINK_TEXTFILE_DIR=str(self.out), PVE_STORAGE_LINK_STATE_DIR=str(self.state),
                    PVE_STORAGE_LINK_SYSFS=str(self.sys), PVE_STORAGE_LINK_NOW=str(self.now),
                    PING_CALLS=str(self.tmp / "ping_calls"), PING_RC=str(self.tmp / "ping_rc"),
-                   PING_SENDS=str(self.tmp / "ping_sends"), PING_TX=str(self.dev / "statistics/tx_packets"))
+                   PING_SENDS=str(self.tmp / "ping_sends"), PING_TX=str(self.dev / "statistics/tx_packets"),
+                   MV_FAIL=str(self.tmp / "mv_fail"), REAL_MV=MV)
         env.pop("JOURNAL_STREAM", None)  # set on a runner started by systemd; the prefix is tested on purpose below
         env.update(extra)
         return env
@@ -148,6 +160,7 @@ class Script(unittest.TestCase):
         self.assertEqual("0", s["pve_storage_link_tx_stuck_runs" + L])
         self.assertNotIn("pve_storage_link_tx_packets_delta" + L, s, "the first run has nothing to compare with")
         self.assertEqual("0", s["pve_storage_link_read_errors"])
+        self.assertEqual("1", s["pve_storage_link_state_write_ok"])
         self.assertEqual(str(self.link.now), s["pve_storage_link_watch_timestamp_seconds"])
         self.assertEqual("pve-storage-link-watch: watching thunderbolt0 -> 10.55.0.254: up, ping ok\n", self.link.log)
         s = self.link.healthy()
@@ -310,6 +323,30 @@ class Script(unittest.TestCase):
         self.assertIn("tx 1000\n", state)
         self.assertIn("ifindex 7\n", state)
 
+    def test_a_failed_state_write_drops_the_old_state_and_says_so(self):
+        self.link.run()
+        self.link.wedged()
+        s = self.link.wedged()
+        self.assertEqual(("2", "1"), (s["pve_storage_link_tx_stuck_runs" + L], s["pve_storage_link_state_write_ok"]))
+        (self.tmp / "mv_fail").write_text("", encoding="utf-8")
+        s = self.link.wedged()
+        self.assertEqual(("3", "1"), (s["pve_storage_link_tx_stuck_runs" + L], s["pve_storage_link_wedged" + L]),
+                         "this run's own verdict still stands")
+        self.assertEqual("0", s["pve_storage_link_state_write_ok"])
+        self.assertFalse((self.link.state / "state").exists(), "the old state must not be compared with again")
+        self.assertEqual([], [p.name for p in self.link.state.iterdir()], "no temp file left behind")
+        self.assertIn(f"cannot write {self.link.state}/state: removed the old one, so the next run has no previous "
+                      "sample", self.link.log)
+        s = self.link.wedged()  # still failing: no previous sample, so no deltas and no streak
+        self.assertEqual(("0", "0", "0"), (s["pve_storage_link_tx_stuck_runs" + L], s["pve_storage_link_wedged" + L],
+                                           s["pve_storage_link_state_write_ok"]))
+        self.assertNotIn("pve_storage_link_tx_packets_delta" + L, s)
+        (self.tmp / "mv_fail").unlink()
+        s = self.link.wedged()  # saved again, but nothing to compare with yet
+        self.assertEqual(("0", "1"), (s["pve_storage_link_tx_stuck_runs" + L], s["pve_storage_link_state_write_ok"]))
+        s = self.link.wedged()
+        self.assertEqual("1", s["pve_storage_link_tx_stuck_runs" + L], "a new streak starts from the new baseline")
+
     def test_bad_settings_exit_without_writing(self):
         for var, value in (("PVE_STORAGE_LINK_IFACE", "thunder bolt0"), ("PVE_STORAGE_LINK_IFACE", "a" * 16),
                            ("PVE_STORAGE_LINK_PEER", "nas.local"), ("PVE_STORAGE_LINK_WEDGE_RUNS", "0"),
@@ -326,7 +363,7 @@ class Script(unittest.TestCase):
         if os.name == "posix":
             self.assertEqual(0o644, (self.link.out / "pve_storage_link.prom").stat().st_mode & 0o777)
         families = set(re.findall(r"^([a-z_]+)(?:\{| )", self.link.text, re.M))
-        self.assertEqual(10, len(families))
+        self.assertEqual(11, len(families))
         for f in families:
             self.assertEqual(1, self.link.text.count(f"# HELP {f} "), f)
             self.assertEqual(1, self.link.text.count(f"# TYPE {f} gauge"), f)
