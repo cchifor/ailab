@@ -608,6 +608,10 @@ spec:
         # Relay B0 (v0.22.0): per-agent git repositories on the relay-agent-git volume; older images ignore it.
         - name: RELAY_AGENT_GIT_DIR
           value: /agent-git
+        # Relay B1 (after v0.22.0): workspace archives in the hub-created private store under the relay-agent-archives
+        # volume; older images ignore it.
+        - name: RELAY_AGENT_ARCHIVE_DIR
+          value: /agent-archives/store
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -619,6 +623,8 @@ spec:
           mountPath: /data
         - name: agent-git
           mountPath: /agent-git
+        - name: agent-archives
+          mountPath: /agent-archives
         - name: tmp
           mountPath: /tmp
         name: relay
@@ -685,6 +691,9 @@ spec:
       - name: agent-git
         persistentVolumeClaim:
           claimName: relay-agent-git
+      - name: agent-archives
+        persistentVolumeClaim:
+          claimName: relay-agent-archives
       - name: tmp
         emptyDir: {}
       - name: dumps
