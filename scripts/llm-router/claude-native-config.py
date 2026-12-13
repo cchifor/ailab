@@ -33,6 +33,7 @@ never printed. Read-only until --execute.
 """
 import argparse
 import base64
+import http.client
 import json
 import subprocess
 import sys
@@ -66,16 +67,25 @@ class Router:
             headers["Content-Type"] = "application/json"
         if if_match is not None:
             headers["If-Match"] = f'"{if_match}"'
-        req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
+        unknown = "; whether the router applied it is unknown, read the settings back" if method != "GET" else ""
         try:
+            req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
             with urllib.request.urlopen(req, timeout=60) as r:
-                return json.loads(r.read() or b"{}")
+                raw = r.read() or b"{}"
         except urllib.error.HTTPError as e:
             try:
                 code = json.loads(e.read()).get("error", {}).get("code", "")
-            except ValueError:
+            except (ValueError, OSError, http.client.HTTPException):
                 code = ""
             raise Failure(f"{method} {path}: HTTP {e.code} {code}".rstrip()) from None
+        except (OSError, http.client.HTTPException) as e:  # URLError, timeout, reset, truncated reply
+            raise Failure(f"{method} {path}: network error ({type(e).__name__}){unknown}") from None
+        except ValueError:  # urlopen refuses the URL itself (no scheme)
+            raise Failure(f"{self.base!r} is not a usable URL; check --base-url") from None
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise Failure(f"{method} {path}: unreadable reply (not JSON){unknown}") from None
 
     def settings(self, plugin):
         view = self.call("GET", f"/admin/v1/plugins/{plugin}/config")
@@ -185,17 +195,32 @@ def run(router, op, value, execute, sync_timeout):
         return 0
     if send:
         router.call("PATCH", f"/admin/v1/plugins/{plugin}/config", {"values": after}, if_match=view["revision"])
-        if normalize(router.settings(plugin).get("values", {})) != after:
+        print(f"{label}: {plugin} settings saved; verifying")
+    try:
+        if send and normalize(router.settings(plugin).get("values", {})) != after:
             raise Failure(f"{plugin}: the saved values differ from the values sent")
-    if plugin == "smart-pools":
-        wait_for_route(router, op, sync_timeout)
+        if plugin == "smart-pools":
+            wait_for_route(router, op, sync_timeout)
+    except Failure as e:
+        if send:
+            raise Failure(f"the settings were saved (above), but verification failed: {e}") from None
+        raise
     print(f"{label}: {'applied and verified' if send else 'no change needed; verified'}")
     return 0
 
 
 def admin_token():
-    raw = subprocess.run(["kubectl", "--context", "admin@ai", "-n", "llm-router", "get", "secret", "llm-router-auth",
-                          "-o", "jsonpath={.data.admin-token}"], capture_output=True, text=True, check=True).stdout
+    try:
+        raw = subprocess.run(["kubectl", "--context", "admin@ai", "-n", "llm-router", "get", "secret",
+                              "llm-router-auth", "-o", "jsonpath={.data.admin-token}"],
+                             capture_output=True, text=True, check=True).stdout
+    except (OSError, subprocess.CalledProcessError) as e:  # kubectl missing or refused: nothing was sent
+        detail = (e.stderr or "").strip().splitlines()[-1:] if isinstance(e, subprocess.CalledProcessError) else []
+        raise Failure("could not read the admin token with kubectl (--context admin@ai); nothing was sent"
+                      + (f": {detail[0]}" if detail else "")) from None
+    if not raw.strip():
+        raise Failure("kubectl returned an empty admin token (secret llm-router/llm-router-auth, key admin-token); "
+                      "nothing was sent")
     return base64.b64decode(raw).decode().strip()
 
 

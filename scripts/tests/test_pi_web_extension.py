@@ -177,6 +177,16 @@ class RouterMessagesHeaders(unittest.TestCase):
         h = run({"op": "headers", "headers": {}, "sessionId": "019b1f2e-7c3d-7a10-9f00-0123456789ab"})["headers"]
         self.assertEqual(h["thread-id"], "019b1f2e-7c3d-7a10-9f00-0123456789ab")
 
+    def test_beta_header_is_removed_in_any_letter_case(self):
+        # pi-ai and the SDK both match the header case-insensitively; a differently cased key must not survive next to
+        # (or instead of) the null that removes it.
+        given = {"Anthropic-Beta": "x", "anthropic-beta": "y", "ANTHROPIC-BETA": "z", "X-Router-Route": "pool-claude"}
+        h = run({"op": "headers", "headers": given, "sessionId": "sess-1"})["headers"]
+        self.assertEqual([k for k in h if k.lower() == "anthropic-beta"], ["anthropic-beta"])
+        self.assertIsNone(h["anthropic-beta"])
+        self.assertEqual(h["X-Router-Route"], "pool-claude")
+        self.assertEqual(h["thread-id"], "sess-1")
+
     def test_no_session_id_sets_no_thread_id(self):
         h = run({"op": "headers", "headers": {"anthropic-beta": "x"}, "sessionId": None})["headers"]
         self.assertNotIn("thread-id", h)
@@ -191,9 +201,10 @@ class Hooks(unittest.TestCase):
     llm-router-claude with a stream that normalizes the payload after the caller's own onPayload and sets thread-id
     from the request's own session id, and registers no hooks."""
 
-    def hooks(self, provider="llm-router-claude", caller=True, session="sess-2", headers=None):
-        case = {"op": "hooks", "provider": provider, "payload": full_payload(), "headers": {"anthropic-beta": "x"},
-                "sessionId": "hook-session", "callerOnPayload": caller}
+    def hooks(self, provider="llm-router-claude", caller=True, session="sess-2", headers=None, imports=None):
+        case = {"op": "hooks", "provider": provider, "payload": full_payload(), "callerOnPayload": caller}
+        if imports is not None:
+            case["imports"] = imports
         if session is not None:
             case["streamSessionId"] = session
         if headers is not None:
@@ -231,11 +242,34 @@ class Hooks(unittest.TestCase):
                 r = self.hooks(session=session, headers={"x-other": "1"})
                 self.assertEqual(r["streamedHeaders"], {"x-other": "1", "anthropic-beta": None})
 
+    def test_subpath_streamSimple_is_preferred_when_it_resolves(self):
+        r = self.hooks()
+        self.assertEqual((r["via"], r["baseSource"], r["loadError"]), ("subpath", "api/anthropic-messages", None))
+
+    def test_falls_back_to_the_legacy_alias_when_the_subpath_does_not_resolve(self):
+        for subpath in ("missing", "no-function"):
+            with self.subTest(subpath=subpath):
+                r = self.hooks(imports={"subpath": subpath})
+                self.assertEqual((r["via"], r["baseSource"], r["loadError"]), ("root-api", "anthropicMessagesApi", None))
+                self.assertEqual(r["streamed"]["output_config"], {"effort": "medium"})
+
+    def test_falls_back_to_the_deprecated_alias_last(self):
+        r = self.hooks(imports={"subpath": "missing", "root": "legacy-only"})
+        self.assertEqual((r["via"], r["baseSource"], r["loadError"]), ("legacy", "legacy-alias", None))
+
+    def test_a_throwing_anthropicMessagesApi_falls_back_to_the_alias(self):
+        r = self.hooks(imports={"subpath": "missing", "root": "api-throws"})
+        self.assertEqual((r["via"], r["baseSource"], r["loadError"]), ("legacy", "legacy-alias", None))
+
+    def test_fails_loudly_when_neither_stream_exists(self):
+        r = self.hooks(imports={"subpath": "missing", "root": "missing"})
+        self.assertIn("unavailable", r["loadError"])
+        self.assertEqual(r["providers"], [])
+
     def test_other_provider_untouched(self):
         for provider in ("llm-router-codex", "llm-router-local", "openai-codex", None):
             with self.subTest(provider=provider):
                 r = self.hooks(provider=provider)
-                self.assertEqual(r["headers"], {"anthropic-beta": "x"})
                 self.assertIsNone(r["streamed"])
 
 

@@ -5,7 +5,7 @@ import {execFileSync} from 'node:child_process';
 import {createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {readFileSync, writeFileSync} from 'node:fs';
-import {SESSIONS, exists, listDir} from './guards.mjs';
+import {SESSIONS, exists, listDir, cleanProjectOrder} from './guards.mjs';
 
 export const HOST = 'pi.chifor.me';
 export const BASE = `http://${HOST}`;
@@ -218,12 +218,17 @@ export async function cleanup(browser, extraIds = [], {exec = pod} = {}) {
   // The cwd: only the marker files this run wrote itself (and scout's output, when it falls back to the cwd), then the
   // directory.
   await step('remove the working directory', () => exec(`case ${CWD} in /home/node/pi-cwd/pw-*) if [ -d ${CWD} ]; then rm -f -- ${CWD}/${MARK}-scout.txt ${CWD}/big1.txt ${CWD}/big2.txt ${CWD}/big3.txt ${CWD}/context.md; rmdir -- ${CWD}; fi;; esac`));
+  let gone = true;
   for (const path of [CWD, SESSION_DIR, MISSIONS_DIR]) {
     const present = await step(`verify ${path} is gone`, () => exists(exec, path));
+    if (present !== false) gone = false;
     if (present) problems.push(`still present: ${path}`);
   }
+  // Last: this run's entry in projectOrder of pi-web-session-state.json. Only once the sessions and folders are gone
+  // (while a session exists the sidebar would add the entry back); the browser pages are closed by now.
+  if (gone) await step('remove the run\'s entry from projectOrder', () => cleanProjectOrder(exec, {mode: 'run', mark: MARK}));
   if (problems.length) {
-    problems.push(`CLEANUP NOT VERIFIED for run ${RUN}. By hand: delete the run's sessions in the pi-web UI, then in the pi-web pod remove ${SESSION_DIR} (rmdir -- ./--home-node-pi-cwd-${MARK}-- inside ${SESSIONS}), ${CWD}, and ${MISSIONS_DIR} with its pointers (the cleanup's mission script, support.mjs MISSIONS_JS). Or re-run with PI_WEB_RUN_ID=${RUN}.`);
+    problems.push(`CLEANUP NOT VERIFIED for run ${RUN}. By hand: delete the run's sessions in the pi-web UI, then in the pi-web pod remove ${SESSION_DIR} (rmdir -- ./--home-node-pi-cwd-${MARK}-- inside ${SESSIONS}), ${CWD}, and ${MISSIONS_DIR} with its pointers (the cleanup's mission script, support.mjs MISSIONS_JS). Or re-run with PI_WEB_RUN_ID=${RUN}. The projectOrder entry: docker compose run --rm --no-deps tests node state-cleanup.mjs --run ${MARK} --execute (README, "projectOrder").`);
   }
   return problems;
 }

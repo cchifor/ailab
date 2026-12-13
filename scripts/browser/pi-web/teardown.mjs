@@ -14,5 +14,5 @@ export default async function globalTeardown() {
   }
   if (process.env.PI_WEB_INJECT_FAIL === 'teardown') problems = [...problems, 'injected teardown failure (self-test)'];
   if (problems.length) throw new Error(`cleanup of run ${RUN} failed:\n${problems.join('\n')}`);
-  console.log(`cleanup of run ${RUN} verified: no session, folder or working directory left`);
+  console.log(`cleanup of run ${RUN} verified: no session, folder, working directory or projectOrder entry left`);
 }
