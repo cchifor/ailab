@@ -2,6 +2,7 @@
 // router key, cookies or storage state, and no trace or video is recorded.
 import {chromium, expect} from '@playwright/test';
 import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {readFileSync, writeFileSync} from 'node:fs';
 import {SESSIONS, exists, listDir, cleanProjectOrder} from './guards.mjs';
@@ -14,6 +15,11 @@ export const MARK = `pw-${RUN}`;
 // A directory on the PVC, so it survives the restart test. Created and removed through kubectl exec.
 export const CWD = `/home/node/pi-cwd/${MARK}`;
 export const SESSION_DIR = `/home/node/.pi/agent/sessions/--home-node-pi-cwd-${MARK}--`;
+// pi-subagents' mission records for this cwd (test 8b): its store keys the project folder by sha256 of the cwd.
+export const MISSIONS_DIR = `/home/node/.pi/agent/missions/projects/${createHash('sha256').update(CWD).digest('hex')}`;
+// ...and the global-index pointer of one of its missions (store.js indexPath: sha256 of the root, NUL, the mission id).
+export const missionPointer = id =>
+  `/home/node/.pi/agent/missions/index/${createHash('sha256').update(`${CWD}\0${id}`).digest('hex')}.json`;
 
 // State that tests share (the test-3 session id). A file, because a worker restarts after a failed test.
 const STATE = `/tmp/pi-web-run-${RUN}.json`;
@@ -175,6 +181,19 @@ export async function deleteSessionViaUi(page, sid, exec = pod) {
   await page.getByPlaceholder(/^Message/).waitFor();
   assert.equal(await page.locator(`a[href*="${sid}"]`).count(), 0, 'session still listed after reload');
 }
+// pi-subagents files an automatic mission record for each launch (test 8b), outside the session folder: the project
+// folder ~/.pi/agent/missions/projects/<sha256(cwd)> (each mission is `<id>.json` and an `<id>/` folder there,
+// pi-subagents src/missions/store.js) and one global-index pointer per mission,
+// index/<sha256(cwd + "\0" + mission id)>.json. Both names derive from this run's cwd, so no other record is read or
+// touched. The script exits non-zero if any of them is left. (A second argument, the missions root, is for
+// check-guards.mjs only.)
+export const MISSIONS_JS = 'const fs=require("fs"),p=require("path"),h=s=>require("crypto").createHash("sha256").update(s).digest("hex");'
+  + 'const cwd=process.argv[1],root=process.argv[2]||"/home/node/.pi/agent/missions",dir=p.join(root,"projects",h(cwd));'
+  + 'const ids=[...new Set(fs.existsSync(dir)?fs.readdirSync(dir,{withFileTypes:true}).flatMap(e=>e.isDirectory()?[e.name]:e.name.endsWith(".json")?[e.name.slice(0,-5)]:[]):[])];'
+  + 'const ptr=id=>p.join(root,"index",h(cwd+"\\0"+id)+".json");'
+  + 'for(const id of ids)fs.rmSync(ptr(id),{force:true});fs.rmSync(dir,{recursive:true,force:true});'
+  + 'if(fs.existsSync(dir)||ids.some(id=>fs.existsSync(ptr(id))))process.exit(1);';
+
 export async function cleanup(browser, extraIds = [], {exec = pod} = {}) {
   const problems = [];
   const step = async (what, fn) => {
@@ -195,10 +214,12 @@ export async function cleanup(browser, extraIds = [], {exec = pod} = {}) {
   // kinds, and nothing else, are removed first.
   await step('remove pi-subagents leftovers', () => exec(`if [ -d ${SESSION_DIR} ]; then cd ${SESSION_DIR} && for e in subagent-artifacts [0-9]*_*-*-*-*-*; do [ -d "$e" ] && rm -rf -- "./$e"; done; fi; true`));
   await step('remove the session folder', () => exec(`if [ -d ${SESSION_DIR} ]; then cd ${SESSIONS} && rmdir -- ./--home-node-pi-cwd-${MARK}--; fi`));
-  // The cwd: only the marker files this run wrote itself, then the directory.
-  await step('remove the working directory', () => exec(`case ${CWD} in /home/node/pi-cwd/pw-*) if [ -d ${CWD} ]; then rm -f -- ${CWD}/${MARK}-scout.txt ${CWD}/big1.txt ${CWD}/big2.txt ${CWD}/big3.txt; rmdir -- ${CWD}; fi;; esac`));
+  await step('remove the run\'s pi-subagents mission records', () => exec(`node -e '${MISSIONS_JS}' ${CWD}`));
+  // The cwd: only the marker files this run wrote itself (and scout's output, when it falls back to the cwd), then the
+  // directory.
+  await step('remove the working directory', () => exec(`case ${CWD} in /home/node/pi-cwd/pw-*) if [ -d ${CWD} ]; then rm -f -- ${CWD}/${MARK}-scout.txt ${CWD}/big1.txt ${CWD}/big2.txt ${CWD}/big3.txt ${CWD}/context.md; rmdir -- ${CWD}; fi;; esac`));
   let gone = true;
-  for (const path of [CWD, SESSION_DIR]) {
+  for (const path of [CWD, SESSION_DIR, MISSIONS_DIR]) {
     const present = await step(`verify ${path} is gone`, () => exists(exec, path));
     if (present !== false) gone = false;
     if (present) problems.push(`still present: ${path}`);
@@ -207,7 +228,7 @@ export async function cleanup(browser, extraIds = [], {exec = pod} = {}) {
   // (while a session exists the sidebar would add the entry back); the browser pages are closed by now.
   if (gone) await step('remove the run\'s entry from projectOrder', () => cleanProjectOrder(exec, {mode: 'run', mark: MARK}));
   if (problems.length) {
-    problems.push(`CLEANUP NOT VERIFIED for run ${RUN}. By hand: delete the run's sessions in the pi-web UI, then in the pi-web pod remove ${SESSION_DIR} (rmdir -- ./--home-node-pi-cwd-${MARK}-- inside ${SESSIONS}) and ${CWD}. Or re-run with PI_WEB_RUN_ID=${RUN}. The projectOrder entry: docker compose run --rm --no-deps tests node state-cleanup.mjs --run ${MARK} --execute (README, "projectOrder").`);
+    problems.push(`CLEANUP NOT VERIFIED for run ${RUN}. By hand: delete the run's sessions in the pi-web UI, then in the pi-web pod remove ${SESSION_DIR} (rmdir -- ./--home-node-pi-cwd-${MARK}-- inside ${SESSIONS}), ${CWD}, and ${MISSIONS_DIR} with its pointers (the cleanup's mission script, support.mjs MISSIONS_JS). Or re-run with PI_WEB_RUN_ID=${RUN}. The projectOrder entry: docker compose run --rm --no-deps tests node state-cleanup.mjs --run ${MARK} --execute (README, "projectOrder").`);
   }
   return problems;
 }

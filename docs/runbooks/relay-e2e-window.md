@@ -121,6 +121,75 @@ lifetime. dev-worker-4 can observe it with its viewer login on agents that end n
 `researcher-2..4` end around 2026-12-11 19:18Z, and the warning shows 60 and 10 minutes before that.
 A short-lifetime template would be an admin change to production, so do not add one for this.
 
+## Revise an environment (release migration)
+
+An environment keeps the release it was paired on (its frozen runtime). Relay v0.22 can migrate it to the
+hub's release file without re-pairing: an admin-approved definition revision, a "revise". The window's
+admin does it, never the owner's browser and never relay-operator (relay-operator must not approve anything).
+
+```sh
+python scripts/relay-e2e-window.py open --expect-release relay-0.22.1 --cluster ailab-k8s-4 --no-agent
+python scripts/relay-e2e-window.py revise ailab-k8s-4 --expect-version 0.22.1 --preview-only   # reads, writes nothing
+python scripts/relay-e2e-window.py revise ailab-k8s-4 --expect-version 0.22.1                  # preview, then approve
+# then, where the environment's tool state lives, with a tool >= the preview's minClusterTool:
+relay-connector cluster verify --apply
+```
+
+Wait until the environment shows the new revision applied and checked; it admits nothing until then. Only
+after that, `add --slot N` agents (or `close`).
+
+- `revise` works only while a window holds the Lease, like `slot` and `add`. `--release` is `current`
+  (the hub's release file; the default), `keep` (the environment's own release, with `--max-lifetime-s`) or
+  `applied` (revert an unapplied revision).
+- The call tool GETs the preview and refuses, sending nothing (rc 1), if it lists any blocking refusal, if
+  the target's agent and runtime role versions are not `v<--expect-version>`, or if a digest is missing.
+  Otherwise it POSTs exactly the preview's target and its four digests (release, input, output, pool). The hub
+  recomputes under the environment lock and answers 409 `release_changed` or `digest_mismatch` if anything moved;
+  run the preview again then.
+- The operation id is a fresh uuid4 on every approval, as for slot edits.
+- The output has the preview's safe fields only: the revision it creates, both sides' release digest,
+  renderer, lifetime, per-role versions and image digests, the digests, `minClusterTool`, the kind, whether the
+  network changes, the running agents, and the warnings and blocking refusals.
+- The approval records relay-e2e-admin as the actor. Relay does not re-check a definition revision's approver
+  afterwards (what it re-checks are grants, creation policies, delegations, management authorities, repository
+  access and start jobs: the `isAdmin` callers in `server/workers/**`), so the admin may lose its role at
+  `close` without affecting the revision. It is still never relay-operator.
+- `close` does not undo a revise: it removes agents and resets only the slots the admin edited, through new
+  definition revisions on whatever release the environment then holds.
+
+## Stop an agent and continue it (B2 restore)
+
+Relay v0.22 keeps an ended agent's saved work (its git repository and workspace archives) and lets a new agent
+continue it. The window drives the three steps as the admin, never relay-operator and never the owner's browser:
+
+```sh
+python scripts/relay-e2e-window.py stop ailab-k8s-4 <worker-uuid>          # ends the agent, keeps its saved work
+python scripts/relay-e2e-window.py saved-work ailab-k8s-4                  # what is kept, per source agent
+python scripts/relay-e2e-window.py add ailab-k8s-4 --slot 2 --restore-from <worker-uuid>
+```
+
+- `stop` is the console's Agents > More > Stop: `POST /api/clusters/agents/<worker>/stop {operationId}`
+  (Relay v0.22.2 `web/src/clusters/clusters-api.ts` `clusterAgentAction`, `server/workers/clusters/routes.ts`
+  `/api/clusters/agents/:workerId/stop`, `lifecycle.ts` `clusterAgentAction` -> `workers.stop`). It deletes the
+  Pod and bootstrap Secret and ends the lease, and removes neither the worker nor its saved work. It is NOT
+  `revoke` (withdraws the grant, then removes the worker and deletes its workspace) and never `remove`; neither is
+  reachable from the tools except `revoke-agent`, which `close` uses. The tool refuses, sending nothing, for a
+  worker the pinned installation's agent list does not show. It then polls (`--wait-s`, default 300) until the
+  agent is `terminated` or `deleted`, and prints its state, lease expiry, whether the lease is still live and
+  the end reason; rc 1 if it is not ended in time. The operation id is derived from the window and the agent, so a
+  retry replays the same Stop.
+- `saved-work` is `GET /api/clusters/environments/<installation>/saved-work` (admin). Per source agent it prints
+  the worker id, name, `running`, the repository's size and push times, and each session's state (`active` or
+  `ended`) and times with its ready archives (id, reason, capture time, sizes). The hub lists only live
+  repositories and `ready` archives, so the answer has no per-item state field beyond the session's. It never
+  prints download links, tokens or file contents; the archive and bundle downloads are not reachable.
+- `add --restore-from <worker>` is the ordinary Add agent with `restoreFrom {workerId}` in the body (Relay's
+  "Continue in a new agent"; the agent name stays the pinned `pw-web-sNN`). The source must have ended. The hub
+  refuses with 409 `restore_source_running`, `restore_source_starting`, `restore_nothing_saved` or 404
+  `restore_source_not_found`; the output then has `failureCode` and rc is 1, and nothing is retried: wait for the
+  source to end (see `stop`) rather than repeating the call. Its operation id includes the source worker, so a
+  continue never replays a plain `add` of the same slot.
+
 ## The reaper (the backstop)
 
 If the workstation dies inside a window, both roles would stand. CronJob `relay/relay-e2e-reaper`

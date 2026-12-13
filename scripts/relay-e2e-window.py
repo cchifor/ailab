@@ -19,7 +19,23 @@ Two automation accounts, neither holding any Relay membership at rest (docs/runb
     python scripts/relay-e2e-window.py slot CLUSTER N PRESET        while a window is open: one agent slot's access,
                                                                     a SLOT_PRESETS name (relay-e2e-call.py)
     python scripts/relay-e2e-window.py slots CLUSTER                while a window is open: every slot's access
-    python scripts/relay-e2e-window.py add CLUSTER --slot N         while a window is open: agent pw-web-sNN in slot N
+    python scripts/relay-e2e-window.py add CLUSTER --slot N [--restore-from WORKER]
+                                                                    while a window is open: agent pw-web-sNN in slot N;
+                                                                    with --restore-from, Continue in a new agent from that
+                                                                    ENDED agent's saved work (B2)
+    python scripts/relay-e2e-window.py saved-work CLUSTER           while a window is open: every source agent's saved
+                                                                    work (ids, states, times, sizes only)
+    python scripts/relay-e2e-window.py stop CLUSTER WORKER [--wait-s N]
+                                                                    while a window is open: the console's Stop (ends the
+                                                                    agent, KEEPS its saved work; not revoke/remove)
+    python scripts/relay-e2e-window.py revise CLUSTER --expect-version X.Y.Z [--release current|keep|applied]
+                                    [--max-lifetime-s N] [--preview-only]
+                                                                    while a window is open: the admin-approved definition
+                                                                    revision (a release migration, Relay v0.22+). It
+                                                                    previews, then approves exactly that preview, and
+                                                                    refuses on a blocking refusal or a target other than
+                                                                    X.Y.Z; --preview-only stops after the preview. Then
+                                                                    run `relay-connector cluster verify --apply`
     python scripts/relay-e2e-window.py close                        removes the agents, then resets each slot the
                                                                     admin widened whose edit is still the latest to
                                                                     relay-only, then revokes. An egress edit by anyone
@@ -85,6 +101,7 @@ INSTALLATIONS = {  # relay-e2e-call.py pins the same; a window uses one (--clust
     "ailab-k8s-3": "bb258def-09c2-43fd-a206-55f01b21577c",  # paired 2026-12-11 on v0.20.1: the first with the fixed runtime
     "ailab-k8s-4": "cc741145-f21b-4254-bda5-a901a23fff55",  # paired 2026-12-12 on v0.21.0: renderer 6, per-slot access
 }
+REVISE_RELEASES = ("current", "keep", "applied")  # relay-e2e-call.py takes the same
 SLOT_PRESETS = ("relay-only", "web-full", "web-listed")  # relay-e2e-call.py SLOT_PRESETS holds what each sets
 AGENT_NAME = "pw-validate-1"  # relay-e2e-call.py pins the same
 # The default --cluster: the newest pairing, whose frozen runtime matches the current release. A cluster paired
@@ -102,6 +119,7 @@ TEARDOWN_WAIT_S = 300  # how long close waits for Relay to finish deleting the a
 REVOKED = "0 memberships, 0 sessions"
 UUID = r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}"
 NS = uuid.UUID("6f0c1a52-6a0e-4c1e-9f55-2c3f0e0e2e2e")  # operation ids derived from it are stable on retry
+UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")  # relay-e2e-call.py takes the same
 KCADM = (
     'K=/opt/keycloak/bin/kcadm.sh; C=/tmp/kcadm-$$.cfg; trap "rm -f $C" EXIT; '
     '$K config credentials --config $C --server http://localhost:8080 --realm master '
@@ -713,6 +731,20 @@ def in_window_call(*op: str) -> int:
     return rc
 
 
+def revise_in_window(cluster: str, release: str, expect_version: str, max_lifetime_s: int | None,
+                     preview_only: bool) -> int:
+    """The preview, then (unless preview_only) the approval of exactly that preview, both through the pinned container
+    while a window is open. The approval call re-reads the preview itself and refuses without sending anything on a
+    blocking refusal or another target version. A FRESH operation id: a replay of an earlier approval's id would be
+    answered from its record. close does not undo a revise (it resets only slots the admin edited)."""
+    extra = ["--release", release] + (["--max-lifetime-s", str(max_lifetime_s)] if max_lifetime_s is not None else [])
+    rc = in_window_call("revise-preview", cluster, *extra)
+    if rc != 0 or preview_only:
+        return rc
+    return in_window_call("revise", cluster, "--operation-id", str(uuid.uuid4()), "--expect-version", expect_version,
+                          *extra)
+
+
 def status() -> int:
     lease = Lease(*lease_tools())
     holder, exp, _ = lease.current()
@@ -773,6 +805,19 @@ def main(argv: list[str]) -> int:
     pd = sub.add_parser("add")
     pd.add_argument("cluster", choices=sorted(INSTALLATIONS))
     pd.add_argument("--slot", type=int, required=True, choices=range(1, 5))
+    pd.add_argument("--restore-from", metavar="WORKER", default=None)
+    pw = sub.add_parser("saved-work")
+    pw.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    pt = sub.add_parser("stop")
+    pt.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    pt.add_argument("worker")
+    pt.add_argument("--wait-s", type=int, default=300)
+    pr = sub.add_parser("revise")
+    pr.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    pr.add_argument("--expect-version", required=True, help="the target release version, e.g. 0.22.1")
+    pr.add_argument("--release", choices=REVISE_RELEASES, default="current")
+    pr.add_argument("--max-lifetime-s", type=int, default=None)
+    pr.add_argument("--preview-only", action="store_true")
     sub.add_parser("close")
     sub.add_parser("status")
     sub.add_parser("revoke")
@@ -793,11 +838,33 @@ def main(argv: list[str]) -> int:
     if a.cmd == "slots":
         return in_window_call("slot-state", a.cluster)
     if a.cmd == "add":
+        if a.restore_from is not None and not UUID_RE.match(a.restore_from):
+            p.error("--restore-from must be a lowercase UUID")
         # Derived from the window and the slot: a retry replays the same Add agent instead of adding a second agent.
         holder, _, _ = Lease(*lease_tools()).current()
-        op_id = str(uuid.uuid5(NS, f"{holder}/add/{a.cluster}/{a.slot}"))
+        # A continue is a different request from a plain Add agent: its id names the source too, so it never
+        # collides with (or replays) the plain one. A plain add keeps the id it always had.
+        extra = f"/restore/{a.restore_from}" if a.restore_from else ""
+        op_id = str(uuid.uuid5(NS, f"{holder}/add/{a.cluster}/{a.slot}{extra}"))
         return in_window_call("add-agent", a.cluster, "--operation-id", op_id, "--slot", str(a.slot),
-                              "--wait-s", "420")
+                              "--wait-s", "420", *(["--restore-from", a.restore_from] if a.restore_from else []))
+    if a.cmd == "saved-work":
+        return in_window_call("saved-work", a.cluster)
+    if a.cmd == "stop":
+        if not UUID_RE.match(a.worker):
+            p.error("WORKER must be a lowercase UUID")
+        if not 0 <= a.wait_s <= 900:
+            p.error("--wait-s must be 0..900")
+        # Derived from the window and the agent: a retry replays the same Stop (the hub records it by operation id).
+        holder, _, _ = Lease(*lease_tools()).current()
+        op_id = str(uuid.uuid5(NS, f"{holder}/stop/{a.cluster}/{a.worker}"))
+        return in_window_call("stop-agent", a.cluster, a.worker, "--operation-id", op_id, "--wait-s", str(a.wait_s))
+    if a.cmd == "revise":
+        if not re.fullmatch(r"\d+\.\d+\.\d+", a.expect_version):
+            p.error("--expect-version must look like 0.22.1")
+        if a.max_lifetime_s is not None and not 300 <= a.max_lifetime_s <= 604_800:
+            p.error("--max-lifetime-s must be 300..604800")
+        return revise_in_window(a.cluster, a.release, a.expect_version, a.max_lifetime_s, a.preview_only)
     if a.cmd == "close":
         return close_window()
     if a.cmd == "status":

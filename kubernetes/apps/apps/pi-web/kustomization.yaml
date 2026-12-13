@@ -17,7 +17,9 @@ configMapGenerator:
     files:
       - seed/models.router.json
       - seed/settings.defaults.json
-      - seed/subagent.config.json # pi-subagents' restrictions, managed per key (ADR 0047)
+      - seed/subagent.config.json # pi-subagents' restrictions, managed per key (ADR 0047, ADR 0048)
+      - seed/agents.settings.json # pi-web's built-in Agent tool: maxConcurrent only, managed per key (ADR 0048)
+      - seed/agents.global.md # written to ~/.pi/agent/AGENTS.md: which subagent tool to use, managed whole (ADR 0048)
       - seed/seed-config.mjs
       - seed/extensions/router-claude-messages.js # mounted read-only at /etc/pi-web/extensions (ADR 0047)
       - seed/bin/pi # the `pi` wrapper, mounted 0555 at /etc/pi-web/bin, first on PATH

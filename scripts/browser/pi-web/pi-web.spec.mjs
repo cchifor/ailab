@@ -4,10 +4,10 @@ import assert from 'node:assert/strict';
 import {
   guard, RUN, MARK, CWD, SESSION_DIR, BASE, kube, pod, launch, newPage, gotoHome, newSessionInRun, openModelPicker,
   pickModel, modelButton, sessionIdOf, send, sessionEntries, finalAssistants, toolCalls, toolResults, textOf, waitTurn, bodyText,
-  BAD_TEXT, loadState, saveState,
+  BAD_TEXT, loadState, saveState, MISSIONS_DIR, missionPointer,
 } from './support.mjs';
 
-import {scanActivity, restartThroughZero} from './guards.mjs';
+import {scanActivity, restartThroughZero, exists, listDir} from './guards.mjs';
 
 guard();
 // Test 5's model: haiku (default) or sonnet. Anything else is a typo, not a silent fallback.
@@ -42,15 +42,17 @@ test.afterAll(async () => {
 
 // Self-test switch: PI_WEB_INJECT_FAIL=<n> makes test <n> fail at its start (see README).
 test.beforeEach(({}, testInfo) => {
-  const n = testInfo.title.match(/^(\d+) /)?.[1];
+  const n = testInfo.title.match(/^(\d+[a-z]?) /)?.[1];
   if (n && process.env.PI_WEB_INJECT_FAIL === n) throw new Error(`injected failure in test ${n} (PI_WEB_INJECT_FAIL)`);
 });
 
-// Tool calls are folded under "N messages · M tool call(s)" once a turn ends; open it so the tool block is on screen.
+// Tool calls are folded under "N messages · M tool call(s)" once a turn ends; open the folds, newest turn first, until
+// the tool block is on screen (in 8b the `subagent` call can sit in the second turn's fold).
 async function showTool(page, name) {
   const header = page.getByText(name, {exact: true}).first();
-  if (!(await header.isVisible().catch(() => false))) {
-    await page.getByText(/\d+ messages?\s·\s\d+ tool calls?/).first().click();
+  const folds = page.getByText(/\d+ messages?\s·\s\d+ tool calls?/);
+  for (let i = (await folds.count()) - 1; i >= 0 && !(await header.isVisible().catch(() => false)); i--) {
+    await folds.nth(i).click();
   }
   await expect(header).toBeVisible();
 }
@@ -227,28 +229,100 @@ test('7 Packages: /plan is offered and the todo tool works', async ({page}) => {
   await page.screenshot({path: 'test-results/t7-todo.png'});
 });
 
-test('8 Subagent: a subagent run (scout) happens and completes', async ({page}) => {
+// Test 8 is two tests since ADR 0048: pi-web's built-in `Agent` is the default subagent tool, and pi-subagents declares
+// only its loader (`subagents_enable`) until a request asks for it.
+const used = entries => toolCalls(entries).map(c => c.name);
+async function activeTools(page, sid) {
+  // pi-web's own command (lib/agent-session-wrapper.ts "get_tools"), from the page: read-only, no model turn.
+  const r = await page.evaluate(async id => {
+    const res = await fetch(`/api/agent/${id}`, {method: 'POST', headers: {'content-type': 'application/json'}, body: JSON.stringify({type: 'get_tools'})});
+    return {status: res.status, json: await res.json().catch(() => null)};
+  }, sid);
+  assert.equal(r.status, 200, `get_tools answered ${r.status}`);
+  return r.json.data.filter(t => t.active).map(t => t.name);
+}
+
+test('8a Subagent: a plain request goes to pi-web\'s Agent, and the child is a session of the test session', async ({page}) => {
   test.setTimeout(420000);
   await newSessionInRun(page);
   await pickModel(page, 'Claude Haiku');
-  await send(page, `Use a subagent (the scout agent) to list the files in the current directory, then reply with the file names.`);
+  await send(page, 'Use a subagent to list the files in the current directory, then reply with the file names.');
   await expect.poll(() => sessionIdOf(page), {timeout: 30000}).toBeTruthy();
   const sid = sessionIdOf(page);
-  // pi-web has two legitimate subagent tools: its built-in "Agent" and pi-subagents' "subagent" (which can run
-  // detached and wakes the parent when done). Either passes; the answer must name the run's marker file.
-  const SUB = /^(subagent|Agent)$/;
   const {entries, text} = await waitTurn(page, sid, 0, {timeout: 360000, until: r => r.text.includes(`${MARK}-scout.txt`)});
-  const calls = toolCalls(entries).filter(c => SUB.test(c.name));
-  expect(calls.length, `subagent tool calls (tools used: ${toolCalls(entries).map(c => c.name).join(',')}; reply: ${text.slice(0, 300)})`).toBeGreaterThan(0);
-  const used = [...new Set(calls.map(c => c.name))].join(',');
-  console.log(`test 8: subagent tool used: ${used}`);
-  test.info().annotations.push({type: 'subagent-tool', description: used});
-  const results = toolResults(entries).filter(r => SUB.test(r.toolName));
+  const names = used(entries);
+  const why = `tools used: ${names.join(',')}; reply: ${text.slice(0, 300)}`;
+  expect(names, why).toContain('Agent');
+  expect(names, `pi-subagents must stay unloaded (${why})`).not.toContain('subagents_enable');
+  expect(names, why).not.toContain('subagent');
+  const results = toolResults(entries, 'Agent');
+  expect(results.length, 'results of the Agent calls').toBeGreaterThan(0);
+  expect(results.every(r => !r.isError), 'Agent results are not errors').toBe(true);
+  // Each child is a pi-web session of its own, filed as a subagent of this one (the right-panel tab, the switcher).
+  const children = [...new Set(results.map(r => r.details?.sessionId).filter(Boolean))];
+  expect(children.length, 'the Agent results name their child sessions').toBeGreaterThan(0);
+  for (const child of children) {
+    const meta = (await sessionEntries(page, child)).entries.find(e => e.type === 'custom' && e.customType === 'pi-web:subagent');
+    expect(meta?.data?.parentSessionId, `child ${child} is a subagent session of ${sid}`).toBe(sid);
+  }
+  expect(text).toContain(`${MARK}-scout.txt`);
+  // Still cold: one delegation schema, the loader, and not pi-subagents' own tools.
+  const active = await activeTools(page, sid);
+  for (const name of ['Agent', 'subagents_enable']) expect(active, `${name} is active`).toContain(name);
+  for (const name of ['subagent', 'bg_wait']) expect(active, `${name} is not active`).not.toContain(name);
+  await showTool(page, 'Agent');
+  await page.screenshot({path: 'test-results/t8a-agent.png'});
+});
+
+test('8b Subagent on request: pi-subagents loads with subagents_enable, then runs scout', async ({page}) => {
+  // Setup, then at most 240 s for the first prompt and 360 s for the scout answer: a slow run fails in waitTurn, with
+  // its own message, before this limit.
+  test.setTimeout(660000);
+  await newSessionInRun(page);
+  await pickModel(page, 'Claude Haiku');
+  await send(page, 'Use pi-subagents\' scout agent to list the files in the current directory, then reply with the file names.');
+  await expect.poll(() => sessionIdOf(page), {timeout: 30000}).toBeTruthy();
+  const sid = sessionIdOf(page);
+  const marker = r => r.text.includes(`${MARK}-scout.txt`);
+  const ranScout = es => toolCalls(es, 'subagent').some(c => JSON.stringify(c.arguments).includes('"scout"'));
+  let {entries, text} = await waitTurn(page, sid, 0, {timeout: 240000});
+  const firstNames = used(entries);
+  expect(firstNames, `the first prompt loads pi-subagents (tools used: ${firstNames.join(',')})`).toContain('subagents_enable');
+  expect(toolResults(entries, 'subagents_enable').every(r => !r.isError), 'the loader succeeded').toBe(true);
+  // `subagent` is declared from the next model request on: Pi re-declares the session's tools within the same turn
+  // (on our models under a new leading system message, one prompt-cache miss), so the model may run scout in this very
+  // prompt, after the loader (seen live on 2026-12-13). If it did not, a second prompt asks again.
+  const calls = toolCalls(entries);   // in the order of the session's entries
+  const firstSubagent = calls.findIndex(c => c.name === 'subagent');
+  if (firstSubagent >= 0) {
+    expect(firstSubagent, 'subagent only after the loader').toBeGreaterThan(calls.findIndex(c => c.name === 'subagents_enable'));
+  }
+  expect(await activeTools(page, sid)).toContain('subagent');
+  const scoutFirst = ranScout(entries);
+  const n = finalAssistants(entries).length;
+  if (scoutFirst) {
+    // a background run wakes the session when it is done: wait for that next answer
+    if (!text.includes(`${MARK}-scout.txt`)) ({entries, text} = await waitTurn(page, sid, n, {timeout: 360000, until: marker}));
+  } else {
+    await send(page, 'Go ahead: run pi-subagents\' scout agent now to list the files in the current directory, then reply with the file names.');
+    ({entries, text} = await waitTurn(page, sid, n, {timeout: 360000, until: marker}));
+  }
+  const when = scoutFirst ? 'the first prompt, after the loader' : 'the second prompt';
+  console.log(`test 8b: scout ran on ${when}`);
+  test.info().annotations.push({type: 'scout-ran-on', description: when});
+  const runs = toolCalls(entries, 'subagent');
+  expect(runs.some(c => JSON.stringify(c.arguments).includes('"scout"')), `a subagent call with agent "scout" (calls: ${JSON.stringify(runs.map(c => c.arguments)).slice(0, 300)})`).toBe(true);
+  const results = toolResults(entries, 'subagent');
   expect(results.length, 'results of the subagent calls').toBeGreaterThan(0);
   expect(results.every(r => !r.isError), 'subagent results are not errors').toBe(true);
   expect(text).toContain(`${MARK}-scout.txt`);
-  await showTool(page, calls[0].name);
-  await page.screenshot({path: 'test-results/t8-subagent.png'});
+  // The cleanup removes pi-subagents' mission record by a name it derives from the cwd; if the store's layout ever
+  // differs, fail here rather than leave records behind unnoticed.
+  expect(exists(pod, MISSIONS_DIR), `pi-subagents filed this run's mission under ${MISSIONS_DIR}`).toBe(true);
+  const missions = [...new Set(listDir(pod, MISSIONS_DIR).map(f => f.replace(/\.json$/, '')))];
+  expect(missions.some(id => exists(pod, missionPointer(id))), `a global-index pointer named from the cwd and one of ${missions.join(',')}`).toBe(true);
+  await showTool(page, 'subagent');
+  await page.screenshot({path: 'test-results/t8b-subagent.png'});
 });
 
 test('9 Restart and resume: the test-3 session continues after a pod restart', async ({page}) => {

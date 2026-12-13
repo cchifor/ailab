@@ -1,0 +1,130 @@
+---
+# The storage-link TX wedge detector (pve_storage_link_watch_*; defaults/main.yml has the why). ALERT ONLY: the unit
+# reads sysfs and pings the NAS once a run; nothing here or in the script changes the link. Not gated in main.yml:
+# switched off, it removes what an earlier converge installed, the metrics files included, so no alert keeps
+# judging a stale file.
+- name: Check the storage-link watch settings
+  ansible.builtin.assert:
+    that:
+      - pve_storage_link_watch_iface is match('^[A-Za-z0-9_.-]{1,15}$')
+      - pve_storage_link_watch_peer is match('^([0-9]{1,3}\.){3}[0-9]{1,3}$')
+      - pve_storage_link_watch_wedge_runs | int >= 1
+      - pve_storage_link_watch_ping_timeout_s | int >= 1
+    fail_msg: >-
+      pve_storage_link_watch_iface={{ pve_storage_link_watch_iface | to_json }},
+      pve_storage_link_watch_peer={{ pve_storage_link_watch_peer | to_json }},
+      pve_storage_link_watch_wedge_runs={{ pve_storage_link_watch_wedge_runs | to_json }},
+      pve_storage_link_watch_ping_timeout_s={{ pve_storage_link_watch_ping_timeout_s | to_json }}:
+      need an interface name, an IPv4 address and two positive counts
+    quiet: true
+  when: pve_storage_link_watch_enabled | bool
+  tags: [storage_link_watch]
+
+- name: Enabled -- the watch script, its unit and timer
+  when: pve_storage_link_watch_enabled | bool
+  tags: [storage_link_watch]
+  block:
+    # Proxmox VE ships it; stated so the unit never runs without it.
+    - name: Ensure ping is installed
+      ansible.builtin.apt:
+        name: iputils-ping
+        state: present
+
+    - name: Install the storage-link watch script
+      ansible.builtin.copy:
+        src: pve-storage-link-watch.sh
+        dest: /usr/local/sbin/pve-storage-link-watch
+        owner: root
+        group: root
+        mode: "0755"
+
+    - name: Ensure node_exporter's textfile directory exists
+      ansible.builtin.file:
+        path: "{{ pve_storage_link_watch_textfile_dir }}"
+        state: directory
+        owner: root
+        group: root
+        mode: "0755"
+
+    # Written by the role, not the script: a host whose file never appears, or whose file node_exporter cannot
+    # parse, still says the detector should be there (ProxmoxStorageLinkWatchMissing keys on it). Removed when off.
+    - name: Mark the storage-link watch as enabled for the alerts
+      ansible.builtin.copy:
+        dest: "{{ pve_storage_link_watch_textfile_dir }}/pve_storage_link_watch_enabled.prom"
+        owner: root
+        group: root
+        mode: "0644"
+        content: |
+          # HELP pve_storage_link_watch_enabled 1 while the pve_base role has the storage-link watch on for this host.
+          # TYPE pve_storage_link_watch_enabled gauge
+          pve_storage_link_watch_enabled 1
+
+    - name: Install the storage-link watch unit and timer
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop:
+        - pve-storage-link-watch.service
+        - pve-storage-link-watch.timer
+      register: pve_storage_link_watch_units
+
+    # A unit file that --check did not write cannot be enabled in check mode either. A changed service takes effect
+    # at its next run (daemon_reload). A changed timer is restarted, or `started` would leave the old schedule
+    # running; that is safe, because neither the timer nor the service touches the link.
+    - name: Enable and start the storage-link watch timer (restarted when its unit changed)
+      ansible.builtin.systemd:
+        name: pve-storage-link-watch.timer
+        enabled: true
+        state: "{{ 'restarted' if (pve_storage_link_watch_timer_changed | bool) else 'started' }}"
+        daemon_reload: true
+      vars:
+        pve_storage_link_watch_timer_changed: >-
+          {{ pve_storage_link_watch_units.results | selectattr('item', 'equalto', 'pve-storage-link-watch.timer')
+             | selectattr('changed') | list | length > 0 }}
+      when: not (ansible_check_mode and pve_storage_link_watch_units is changed)
+
+- name: Disabled -- remove the watch script, units and metrics
+  when: not (pve_storage_link_watch_enabled | bool)
+  tags: [storage_link_watch]
+  block:
+    - name: Look for an installed storage-link watch timer
+      ansible.builtin.stat:
+        path: /etc/systemd/system/pve-storage-link-watch.timer
+      register: pve_storage_link_watch_timer_unit
+
+    - name: Stop the timer and a running check
+      ansible.builtin.systemd:
+        name: "{{ item.name }}"
+        state: stopped
+        enabled: "{{ item.enabled | default(omit) }}"
+      loop:
+        - { name: pve-storage-link-watch.timer, enabled: false }
+        - { name: pve-storage-link-watch.service }
+      loop_control:
+        label: "{{ item.name }}"
+      register: pve_storage_link_watch_stop
+      failed_when:
+        - pve_storage_link_watch_stop is failed
+        - "'Could not find the requested service' not in (pve_storage_link_watch_stop.msg | default(''))"
+      when: pve_storage_link_watch_timer_unit.stat.exists
+
+    - name: Remove the metrics files, the script, the units and the state
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ pve_storage_link_watch_textfile_dir }}/pve_storage_link.prom"
+        - "{{ pve_storage_link_watch_textfile_dir }}/pve_storage_link_watch_enabled.prom"
+        - /usr/local/sbin/pve-storage-link-watch
+        - /etc/systemd/system/pve-storage-link-watch.timer
+        - /etc/systemd/system/pve-storage-link-watch.service
+        - /run/pve-storage-link-watch
+      register: pve_storage_link_watch_removed
+
+    - name: Reload systemd after removing the units
+      ansible.builtin.systemd:
+        daemon_reload: true
+      when: pve_storage_link_watch_removed is changed

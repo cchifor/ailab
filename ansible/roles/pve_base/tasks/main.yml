@@ -136,6 +136,11 @@
 - name: Thin pool fill metrics
   ansible.builtin.import_tasks: thin_textfile.yml
 
+# ---- Storage-link TX wedge detector, alert only (pve_storage_link_watch_*; see defaults/main.yml) ----
+# `just storage-link-watch --limit <host>` (tags: storage_link_watch) converges only this. Its tasks carry the tag.
+- name: Storage-link TX wedge detector
+  ansible.builtin.import_tasks: storage_link_watch.yml
+
 # ---- LVM thin-pool zeroing (pve_thin_pool_zero; see defaults/main.yml for the trade-off) ----
 # `just thinpool --limit <host>` (tags: thinpool) converges only this, one host at a time. The full
 # `base` tag (and `just net`) also runs it. `lvs --binary` prints 1/0, not "zero"/"".

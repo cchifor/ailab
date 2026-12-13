@@ -18,7 +18,7 @@ pr_reviewer_chunk_review_profiles:
   # llm_model is the primary pin and an empty fallback means no secondary model.
   codex:
     llm_kind: codex
-    llm_model: gpt-6-astra
+    llm_model: gpt-6.3-astra
     llm_fallback_model: ""
     llm_effort: medium
     llm_models: []

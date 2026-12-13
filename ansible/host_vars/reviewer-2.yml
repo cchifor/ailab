@@ -3,7 +3,10 @@
 pr_reviewer_enabled: true
 pr_reviewer_persona: codex
 pr_reviewer_llm_kind: codex
-pr_reviewer_llm_model: gpt-6-astra
+# Latest Astra (owner directive 2026-12-13; docs: the codex persona follows the newest Astra). Must equal
+# group_vars/reviewers.yml pr_reviewer_chunk_review_profiles.codex.llm_model. Effort stays medium (role default,
+# a deliberate latency choice for a review bot), not the directive's xhigh.
+pr_reviewer_llm_model: gpt-6.3-astra
 pr_reviewer_llm_cmd:
   - "/usr/bin/codex"
 pr_reviewer_llm_timeout_s: 600
@@ -13,11 +16,20 @@ pr_reviewer_llm_sudo_user: ""
 journal_ship_enabled: true
 # ---- ROUTER ONLY since 2026-10-26 (owner request; dev-workers.md § "Router seats") ----
 # The persona reviews through llm-router alone: seat `r`, key key_4fdbe2b833fe (routes
-# [codex-reviewer], default route codex-reviewer). codex-reviewer is a pointer: since 2026-11-19
-# (owner request) it targets `pool-codex-api`, the smart pool over the OpenAI API accounts, with
-# `openai-2` excluded (it refuses gpt-6-astra); until then it targeted the subscription pool
-# `pool-codex`. Repointing is a live router change only, nothing here or on the key changes.
-# The seat sends the tier name (`gpt-6-astra`, no `models` map), which the key routes in model mode
+# [codex-reviewer], default route codex-reviewer). codex-reviewer is a pointer (`target`) to
+# `codex-reviewer-failover`, a priority route whose deployments are the Codex SUBSCRIPTION seats
+# (codex, codex-2, codex-3) and then the API account openai-2, each with model `*`. The ROUTE itself
+# has a `models` allowlist, which the router enforces regardless of the deployments' `*`: on
+# 2026-12-13 it is gpt-6-astra, gpt-6-luna, gpt-6.3-astra (router config 2956). Changing
+# pr_reviewer_llm_model needs the new model in that list FIRST: after the 17:30Z converge to
+# gpt-6.3-astra every review failed `400 MODEL_NOT_SUPPORTED` until the route listed it (17:58Z).
+# After a converge, confirm the first `reviewed ...` line in `journalctl -u reviewbot`.
+# Only the three Codex seats serve gpt-6.3-astra: openai-2, the last deployment, does not list it
+# (allowedModels, router config 2956), so a 6.3 request that gets past all three seats fails there.
+# `pool-codex-api` (the OpenAI API accounts; the pointer targeted it from 2026-11-19) is no longer the
+# pointer's target.
+# Repointing is a live router change only, nothing here or on the key changes.
+# The seat sends the tier name (`gpt-6.3-astra`, no `models` map), which the key routes in model mode
 # through its default route; naming the route itself would get 400 MODEL_REQUIRED (the pool's
 # targets are any-model). Runbook llm-router.md § "Reviewer routes (2026-10-13)".
 #

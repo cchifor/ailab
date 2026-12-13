@@ -62,6 +62,12 @@ lxc-fstrim *args:
 nfs-disk-gate *args:
     cd {{ansible_dir}} && ansible-playbook site.yml --tags nfs_disk_gate {{args}}
 
+# Ansible: the Thunderbolt storage-link TX wedge detector, ALERT ONLY (pve_storage_link_watch_enabled: the
+# storage_role tb hosts, ai-node1/2; it never touches the link). `--check --diff` first:
+# `just storage-link-watch --limit ai-node1 --check --diff` (docs/runbooks/qnap-storage-setup.md "13. Thunderbolt TX wedge").
+storage-link-watch *args:
+    cd {{ansible_dir}} && ansible-playbook site.yml --tags storage_link_watch {{args}}
+
 # Ansible: start onboot LXCs whose NFS bind-mount source was late at boot (power-cut race with the QNAP)
 autostart:
     cd {{ansible_dir}} && ansible-playbook site.yml --tags autostart
