@@ -173,7 +173,8 @@ ssh c4@192.168.0.8 'claude --version && codex --version'   # both resolve from ~
 
 **Codex version + model are ansible-managed** (role `dev_worker`, `tasks/codex.yml`, tag `codex`):
 `dev_worker_codex_version` is a floor — an older CLI is upgraded to exactly it, a newer one is left
-alone (codex does not self-update, and new models are gated on the CLI version upstream:
+alone (the CLI the role installs does not self-update; only the app-server daemon's package does, see
+"Codex upgrades and the app-server daemon". New models are gated on the CLI version upstream:
 `gpt-6.3-astra` is refused from 0.172.0 and served from 0.177.4, measured 2026-12-13) —
 and `dev_worker_codex_model` / `dev_worker_codex_reasoning_effort` (`gpt-6.3-astra`, the latest Astra, / `xhigh`) are
 written as top-level keys into each user's `~/.codex/config.toml` in place and section-aware
@@ -184,7 +185,8 @@ written as top-level keys into each user's `~/.codex/config.toml` in place and s
 the `skills` tag, so roll that out with `-t codex,skills`, one host at a time (`--limit dev-worker-N`,
 `--check --diff` first). Merging a bump is itself the fleet rollout: the daily converge (below) applies
 main's full role to every worker at once the next morning. So merge only once the router serves the
-model, and finish the host-by-host converge before that run. After it, see "Codex upgrades and the
+model (and its rollback route `fallback-codex` lists it), and finish the host-by-host converge before
+that run. After it, see "Codex upgrades and the
 app-server daemon". The reviewer VMs get the same floor from
 `reviewer_codex_version` in `reviewers.yml` (its probe/upgrade tasks carry the `reviewbot` tag, so
 the documented `-t reviewbot` rollout includes them), and reviewer-2's review model is
@@ -289,8 +291,12 @@ How a request travels:
      passed through as sent.
    - **Which models a worker may ask for.** `pool-codex` carries an allowlist (the pool setting
      `allow`): the six models the old `dw-gpt-*` routes served (`gpt-6-astra`, `gpt-6-sol`,
-     `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra` and `gpt-5.6-luna`), plus `gpt-6.3-astra` since
-     2026-12-13. The rollback route `fallback-codex` carries its own `models` list.
+     `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra` and `gpt-5.6-luna`), plus `gpt-6.3-astra`, the
+     workers' default model since 2026-12-13. The default moves only once the router serves the new
+     model: the role change is merged after the router change.
+     The rollback route `fallback-codex` carries its own `models` list, and it must include the workers'
+     default model too. Otherwise a rollback to it answers `400 MODEL_NOT_SUPPORTED` to every default
+     `codex exec`.
      A new model also has to be in each Codex account's models. The router refreshes those from
      upstream's catalog every 30 minutes, replacing any hand edit, and upstream lists a version-gated
      model only to a client version it serves. So enabling a newer model is an llm-router change, not a
@@ -423,14 +429,18 @@ reach everything at once:
 After the converge, as each user:
 
 ```bash
-codex app-server daemon version   # status, appServerVersion; "not running" = nothing to do
+codex app-server daemon version   # status, appServerVersion; an error or "notRunning" = no daemon
 ```
 
-- **No daemon running** (all four workers on 2026-12-13): nothing to restart. The next TUI starts one
-  from the installed package (`readlink ~/.codex/packages/app-server-daemon/current`: 0.167.0 to
-  0.169.0 on the workers that day, below the floor). Minutes later its updater replaces that package and
-  restarts the daemon under the TUI. Start TUIs with `codex --no-daemon` until
-  `codex app-server daemon version` shows 0.177.4 or later.
+- **No daemon running** (all four workers on 2026-12-13): nothing to restart, but the installed package
+  is old (`readlink ~/.codex/packages/app-server-daemon/current`: 0.167.0 to 0.169.0 on the workers that
+  day, below the floor). The next TUI would start it, and minutes later the updater would replace it and
+  restart the daemon under that TUI. Only a running daemon updates, so warm it up while nothing is
+  attached. First confirm no codex process runs for the user. Then run `codex app-server daemon start`
+  and repeat `codex app-server daemon version` until `appServerVersion` is 0.177.4 or later. On the
+  workstation the updater's first check came about 5 minutes after start, and it restarted the daemon
+  once. Until then, start TUIs with `codex --no-daemon`. `codex app-server daemon update --from-cli
+  --yes` is the immediate alternative, but it pins the daemon to this CLI's build.
 - **A daemon running with no client attached** (the `ss -xp` check above): `codex app-server daemon
   restart` picks up the new default model if `appServerVersion` is at or above the floor. Below the
   floor, leave it: its updater replaces it within the hour, and with no client the restart interrupts
