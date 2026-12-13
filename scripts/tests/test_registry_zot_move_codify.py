@@ -5,7 +5,7 @@ Subject: ansible/group_vars/registry.yml, ansible/roles/registry_zot/{defaults/m
 templates/config.json.j2}.
 
   1. the registry group's values ARE the live state: the strive retention hold (100000 / 87600h), and no binary
-     pin (the role default v2.1.23 is the installed binary). The retention dry run ended on 2026-11-29 by owner
+     pin (the role default v2.1.24 is the installed binary since the 2026-12 upgrade window). The retention dry run ended on 2026-11-29 by owner
      decision, so the group no longer overrides registry_zot_retention_dry_run and the render prunes;
   2. the binary-change guard: an unpinned version fails, matching bytes pass, an upgrade or a downgrade fails
      without registry_zot_allow_binary_change and passes with it, a first install passes; get_url verifies the
@@ -87,9 +87,12 @@ class LiveStateCodified(unittest.TestCase):
         # renovate's regex manager keys on the literal "renovate:" marker: none may appear anywhere in the file.
         self.assertNotIn("renovate:", GROUP_VARS.read_text())
 
-    def test_the_role_default_is_the_installed_v2_1_23(self):
+    def test_the_role_default_is_the_installed_v2_1_24(self):
         d = yaml.safe_load((ROLE / "defaults" / "main.yml").read_text())
-        self.assertEqual(d["registry_zot_version"], "v2.1.23")
+        self.assertEqual(d["registry_zot_version"], "v2.1.24")
+        # The release asset digest (checksums.sha256.txt `*zot-linux-amd64`, read 2026-12-13).
+        self.assertEqual(d["registry_zot_sha256"]["v2.1.24"]["amd64"],
+                         "7492e83683ed74ec5ca1b62217a96d0f1ed281b78d13249fabffed4d4dabb1fa")
 
     def test_rendered_retention_holds_and_prunes(self):
         ret = _render()["storage"]["retention"]
