@@ -1,0 +1,440 @@
+# `promtool test rules` fixtures for pve-storage-link-rules.yaml. Run by scripts/rules-lint.sh on every PR.
+# `rule_files` is the extracted spec name (rules-lint.sh hands promtool each PrometheusRule's `spec:` body under the
+# manifest's basename). promtool's clock starts at 0: a timestamp series of 0 means "at the start of the fixture",
+# one of 0+60xN means "written at every evaluation" (fresh), and time() is the eval time.
+rule_files:
+  - pve-storage-link-rules.yaml
+
+evaluation_interval: 1m
+
+tests:
+  # ------------------------------------------------------------------ the wedge (the detector's verdict)
+  - interval: 1m
+    name: the detector's wedged gauge for 1m pages while its file is fresh
+    input_series:
+      - series: 'pve_storage_link_wedged{job="proxmox-node", instance="192.168.0.3:9100", iface="thunderbolt0", peer="10.55.0.254"}'
+        values: "0x5 1x10 0x5"
+      - series: 'pve_storage_link_watch_timestamp_seconds{job="proxmox-node", instance="192.168.0.3:9100"}'
+        values: "0+60x20"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ProxmoxStorageLinkTxWedged
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: ProxmoxStorageLinkTxWedged
+        exp_alerts: []
+      - eval_time: 8m
+        alertname: ProxmoxStorageLinkTxWedged
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: "192.168.0.3:9100", iface: thunderbolt0, peer: 10.55.0.254}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.3:9100: storage link thunderbolt0 to the QNAP is not transmitting (TX wedge)"
+              description: "On 192.168.0.3:9100, thunderbolt0 is up with carrier but has sent nothing for several detector runs in a row (pve_storage_link_tx_stuck_runs) while packets still arrive, and the ping to 10.55.0.254 is sent but not answered: the Thunderbolt TX wedge of 2026-12-12. NFS and iSCSI over this link hang: the host's Talos control-plane VM goes NotReady and iSCSI volumes of its Talos VMs may remount read-only. Nothing bounces the link by itself (alert only). Confirm the signature, bounce the link on the host, then sweep the host's Talos VMs for read-only remounts. Runbook: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\"."
+      - eval_time: 18m
+        alertname: ProxmoxStorageLinkTxWedged
+        exp_alerts: []
+
+  # The detector writes wedged 1, then dies (its file goes stale) and the link may have recovered since: the primary
+  # stops trusting the old 1 once the file is over 3 min old, and Stale (with the netdev fallback) takes over.
+  - interval: 1m
+    name: a wedged 1 in a stale file does not page as a wedge; Stale fires instead
+    input_series:
+      - series: 'pve_storage_link_wedged{job="proxmox-node", instance="192.168.0.3:9100", iface="thunderbolt0", peer="10.55.0.254"}'
+        values: "1x30"
+      - series: 'pve_storage_link_watch_timestamp_seconds{job="proxmox-node", instance="192.168.0.3:9100"}'
+        values: "0+60x5 300x25"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ProxmoxStorageLinkTxWedged
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: "192.168.0.3:9100", iface: thunderbolt0, peer: 10.55.0.254}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.3:9100: storage link thunderbolt0 to the QNAP is not transmitting (TX wedge)"
+              description: "On 192.168.0.3:9100, thunderbolt0 is up with carrier but has sent nothing for several detector runs in a row (pve_storage_link_tx_stuck_runs) while packets still arrive, and the ping to 10.55.0.254 is sent but not answered: the Thunderbolt TX wedge of 2026-12-12. NFS and iSCSI over this link hang: the host's Talos control-plane VM goes NotReady and iSCSI volumes of its Talos VMs may remount read-only. Nothing bounces the link by itself (alert only). Confirm the signature, bounce the link on the host, then sweep the host's Talos VMs for read-only remounts. Runbook: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\"."
+      - eval_time: 9m
+        alertname: ProxmoxStorageLinkTxWedged
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: ProxmoxStorageLinkTxWedged
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: ProxmoxStorageLinkWatchStale
+        exp_alerts:
+          - exp_labels: {severity: warning, job: proxmox-node, instance: "192.168.0.3:9100"}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.3:9100: the storage-link wedge detector has not run for 6m 0s"
+              description: "pve-storage-link-watch has not rewritten pve_storage_link.prom on 192.168.0.3:9100 for over 5m, so a Thunderbolt TX wedge on this host would not page (ProxmoxStorageLinkTxStalledNetdev is the fallback meanwhile). Check `systemctl status pve-storage-link-watch.timer pve-storage-link-watch.service` and `journalctl -u pve-storage-link-watch`, or converge `just storage-link-watch --limit <host>`. Runbook: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\"."
+
+  - interval: 1m
+    name: a link that is not wedged never pages, nor a non-host job
+    input_series:
+      - series: 'pve_storage_link_wedged{job="proxmox-node", instance="192.168.0.2:9100", iface="thunderbolt0", peer="10.55.0.254"}'
+        values: "0x20"
+      - series: 'pve_storage_link_wedged{job="something-else", instance="10.0.0.1:9100", iface="thunderbolt0", peer="10.55.0.254"}'
+        values: "1x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ProxmoxStorageLinkTxWedged
+        exp_alerts: []
+
+  # The 2026-12-12 shape: the netdev series of the host are ABSENT (Prometheus stored none) while the detector's file
+  # still arrives and says wedged. The wedge pages from the detector alone; the netdev fallback cannot fire without
+  # series, and is muted anyway while the detector is fresh.
+  - interval: 1m
+    name: absent netdev series do not stop the detector's page, and the fallback stays quiet
+    input_series:
+      - series: 'pve_storage_link_wedged{job="proxmox-node", instance="192.168.0.3:9100", iface="thunderbolt0", peer="10.55.0.254"}'
+        values: "1x10"
+      - series: 'pve_storage_link_watch_timestamp_seconds{job="proxmox-node", instance="192.168.0.3:9100"}'
+        values: "0+60x10"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: ProxmoxStorageLinkTxWedged
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: "192.168.0.3:9100", iface: thunderbolt0, peer: 10.55.0.254}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.3:9100: storage link thunderbolt0 to the QNAP is not transmitting (TX wedge)"
+              description: "On 192.168.0.3:9100, thunderbolt0 is up with carrier but has sent nothing for several detector runs in a row (pve_storage_link_tx_stuck_runs) while packets still arrive, and the ping to 10.55.0.254 is sent but not answered: the Thunderbolt TX wedge of 2026-12-12. NFS and iSCSI over this link hang: the host's Talos control-plane VM goes NotReady and iSCSI volumes of its Talos VMs may remount read-only. Nothing bounces the link by itself (alert only). Confirm the signature, bounce the link on the host, then sweep the host's Talos VMs for read-only remounts. Runbook: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\"."
+      - eval_time: 5m
+        alertname: ProxmoxStorageLinkTxStalledNetdev
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: ProxmoxStorageLinkWatchStale
+        exp_alerts: []
+
+  # A host without the detector (ai-node3: no thunderbolt0, no role marker) and with nothing at all: none of these
+  # alerts can fire. Whole-host scrape loss is TargetDown's.
+  - interval: 1m
+    name: a host with no detector, no marker and no thunderbolt netdev is not alerted on
+    input_series:
+      - series: 'up{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "1x30"
+      - series: 'node_network_transmit_packets_total{job="proxmox-node", instance="192.168.0.4:9100", device="enp99s0"}'
+        values: "1000x30"
+      - series: 'node_network_receive_packets_total{job="proxmox-node", instance="192.168.0.4:9100", device="enp99s0"}'
+        values: "1000+100x30"
+      - series: 'node_network_up{job="proxmox-node", instance="192.168.0.4:9100", device="enp99s0"}'
+        values: "1x30"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ProxmoxStorageLinkTxWedged
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: ProxmoxStorageLinkWatchStale
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: ProxmoxStorageLinkWatchMissing
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: ProxmoxStorageLinkTxStalledNetdev
+        exp_alerts: []
+
+  # ------------------------------------------------------------------ the detector itself
+  - interval: 1m
+    name: a detector file older than 3 min for 2m warns
+    input_series:
+      - series: 'pve_storage_link_watch_timestamp_seconds{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "0x10"
+    alert_rule_test:
+      - eval_time: 3m
+        alertname: ProxmoxStorageLinkWatchStale
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: ProxmoxStorageLinkWatchStale
+        exp_alerts: []
+      - eval_time: 6m
+        alertname: ProxmoxStorageLinkWatchStale
+        exp_alerts:
+          - exp_labels: {severity: warning, job: proxmox-node, instance: "192.168.0.2:9100"}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.2:9100: the storage-link wedge detector has not run for 6m 0s"
+              description: "pve-storage-link-watch has not rewritten pve_storage_link.prom on 192.168.0.2:9100 for over 5m, so a Thunderbolt TX wedge on this host would not page (ProxmoxStorageLinkTxStalledNetdev is the fallback meanwhile). Check `systemctl status pve-storage-link-watch.timer pve-storage-link-watch.service` and `journalctl -u pve-storage-link-watch`, or converge `just storage-link-watch --limit <host>`. Runbook: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\"."
+
+  # A host reboot: no samples while it is down, then node_exporter serves the file from before the reboot (old
+  # timestamp, a wedged 1 in it) until the first run (OnBootSec=1min) rewrites it. Neither Stale nor the primary fires.
+  - interval: 1m
+    name: the old file served right after a reboot does not warn as stale, nor page its old wedged 1
+    input_series:
+      - series: 'pve_storage_link_watch_timestamp_seconds{job="proxmox-node", instance="192.168.0.3:9100"}'
+        values: "_x60 0 3660+60x10"
+      - series: 'pve_storage_link_wedged{job="proxmox-node", instance="192.168.0.3:9100", iface="thunderbolt0", peer="10.55.0.254"}'
+        values: "_x60 1 0x10"
+    alert_rule_test:
+      - eval_time: 60m
+        alertname: ProxmoxStorageLinkWatchStale
+        exp_alerts: []
+      - eval_time: 62m
+        alertname: ProxmoxStorageLinkWatchStale
+        exp_alerts: []
+      - eval_time: 65m
+        alertname: ProxmoxStorageLinkWatchStale
+        exp_alerts: []
+      - eval_time: 61m
+        alertname: ProxmoxStorageLinkTxWedged
+        exp_alerts: []
+
+  - interval: 1m
+    name: a fresh detector file never warns as stale
+    input_series:
+      - series: 'pve_storage_link_watch_timestamp_seconds{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "0+60x30"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ProxmoxStorageLinkWatchStale
+        exp_alerts: []
+
+  # The absent-series case for the detector: the role's marker says it is on, but its series are gone.
+  - interval: 1m
+    name: detector enabled but its file missing warns after the install grace and 5m
+    input_series:
+      - series: 'pve_storage_link_watch_enabled{job="proxmox-node", instance="192.168.0.3:9100"}'
+        values: "1x30"
+      - series: 'node_textfile_mtime_seconds{job="proxmox-node", instance="192.168.0.3:9100", file="/var/lib/prometheus/node-exporter/pve_storage_link_watch_enabled.prom"}'
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ProxmoxStorageLinkWatchMissing
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ProxmoxStorageLinkWatchMissing
+        exp_alerts:
+          - exp_labels: {severity: warning, job: proxmox-node, instance: "192.168.0.3:9100"}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.3:9100: no storage-link wedge detector metrics"
+              description: "The pve_base role has the storage-link wedge detector on for 192.168.0.3:9100, but node_exporter serves none of its metrics: pve_storage_link.prom was never written, was removed, or could not be parsed (node_textfile_scrape_error). A Thunderbolt TX wedge on this host would not page (ProxmoxStorageLinkTxStalledNetdev is the fallback meanwhile). Check `systemctl status pve-storage-link-watch.timer pve-storage-link-watch.service`, `journalctl -u pve-storage-link-watch` and `ls -l /var/lib/prometheus/node-exporter/pve_storage_link.prom`, or converge `just storage-link-watch --limit <host>`."
+
+  - interval: 1m
+    name: detector enabled with its file there, or a fresh install, never warns as missing
+    input_series:
+      - series: 'pve_storage_link_watch_enabled{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "1x30"
+      - series: 'node_textfile_mtime_seconds{job="proxmox-node", instance="192.168.0.2:9100", file="/var/lib/prometheus/node-exporter/pve_storage_link_watch_enabled.prom"}'
+        values: "0x30"
+      - series: 'pve_storage_link_watch_timestamp_seconds{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "0+60x30"
+      - series: 'pve_storage_link_watch_enabled{job="proxmox-node", instance="192.168.0.3:9100"}'
+        values: "1x30"
+      - series: 'node_textfile_mtime_seconds{job="proxmox-node", instance="192.168.0.3:9100", file="/var/lib/prometheus/node-exporter/pve_storage_link_watch_enabled.prom"}'
+        values: "900x30"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ProxmoxStorageLinkWatchMissing
+        exp_alerts: []
+
+  # ------------------------------------------------------------------ the detector runs but cannot judge
+  # Every run fails a sysfs read (.2) or cannot save its counters (.3): wedged stays 0 behind a fresh timestamp.
+  - interval: 1m
+    name: read errors or a failing state write for 3m warn; a one-run blip, a healthy or a stale detector do not
+    input_series:
+      - series: 'pve_storage_link_watch_timestamp_seconds{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "0+60x30"
+      - series: 'pve_storage_link_read_errors{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "0x5 1x20"
+      - series: 'pve_storage_link_state_write_ok{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "1x30"
+      - series: 'pve_storage_link_probe_ok{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "1x30"
+      - series: 'pve_storage_link_watch_timestamp_seconds{job="proxmox-node", instance="192.168.0.3:9100"}'
+        values: "0+60x30"
+      - series: 'pve_storage_link_read_errors{job="proxmox-node", instance="192.168.0.3:9100"}'
+        values: "0x30"
+      - series: 'pve_storage_link_state_write_ok{job="proxmox-node", instance="192.168.0.3:9100"}'
+        values: "1x5 0x20"
+      - series: 'pve_storage_link_probe_ok{job="proxmox-node", instance="192.168.0.3:9100"}'
+        values: "1x30"
+      # one bad run, then healthy
+      - series: 'pve_storage_link_watch_timestamp_seconds{job="proxmox-node", instance="192.168.0.5:9100"}'
+        values: "0+60x30"
+      - series: 'pve_storage_link_read_errors{job="proxmox-node", instance="192.168.0.5:9100"}'
+        values: "0x5 1 0x20"
+      - series: 'pve_storage_link_state_write_ok{job="proxmox-node", instance="192.168.0.5:9100"}'
+        values: "1x30"
+      - series: 'pve_storage_link_probe_ok{job="proxmox-node", instance="192.168.0.5:9100"}'
+        values: "1x30"
+      # unhealthy in a stale file: that is Stale's, not this alert's
+      - series: 'pve_storage_link_watch_timestamp_seconds{job="proxmox-node", instance="192.168.0.6:9100"}'
+        values: "0x30"
+      - series: 'pve_storage_link_read_errors{job="proxmox-node", instance="192.168.0.6:9100"}'
+        values: "1x30"
+      - series: 'pve_storage_link_state_write_ok{job="proxmox-node", instance="192.168.0.6:9100"}'
+        values: "0x30"
+      - series: 'pve_storage_link_probe_ok{job="proxmox-node", instance="192.168.0.6:9100"}'
+        values: "1x30"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: ProxmoxStorageLinkWatchUnhealthy
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: ProxmoxStorageLinkWatchUnhealthy
+        exp_alerts:
+          - exp_labels: {severity: warning, job: proxmox-node, instance: "192.168.0.2:9100"}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.2:9100: the storage-link wedge detector runs but cannot judge the link"
+              description: "pve-storage-link-watch on 192.168.0.2:9100 has, for 3m, failed to read the interface's sysfs (pve_storage_link_read_errors > 0), failed to save its counters for the next run (pve_storage_link_state_write_ok 0) or could not run its ping (pve_storage_link_probe_ok 0: it hung past its timeout, or ping is missing or not runnable). Its wedged 0 proves nothing then, so a Thunderbolt TX wedge on this host would not page (ProxmoxStorageLinkTxStalledNetdev is the fallback meanwhile). The journal says which: `journalctl -u pve-storage-link-watch -n 20`. Check `ls /sys/class/net/<iface>/statistics/`, `df /run` and `command -v ping` on the host. Runbook: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\"."
+          - exp_labels: {severity: warning, job: proxmox-node, instance: "192.168.0.3:9100"}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.3:9100: the storage-link wedge detector runs but cannot judge the link"
+              description: "pve-storage-link-watch on 192.168.0.3:9100 has, for 3m, failed to read the interface's sysfs (pve_storage_link_read_errors > 0), failed to save its counters for the next run (pve_storage_link_state_write_ok 0) or could not run its ping (pve_storage_link_probe_ok 0: it hung past its timeout, or ping is missing or not runnable). Its wedged 0 proves nothing then, so a Thunderbolt TX wedge on this host would not page (ProxmoxStorageLinkTxStalledNetdev is the fallback meanwhile). The journal says which: `journalctl -u pve-storage-link-watch -n 20`. Check `ls /sys/class/net/<iface>/statistics/`, `df /run` and `command -v ping` on the host. Runbook: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\"."
+
+  # The ping does not run (timeout's 124 or a missing ping, 127) behind a fresh file whose reads and state write are
+  # fine: the detector cannot judge, so it warns and the netdev fallback is not muted. (ping's own exit 2, no address
+  # or route, is a verdict and keeps probe_ok 1: the script tests pin that.)
+  - interval: 1m
+    name: a ping that cannot run makes the detector unhealthy and leaves the netdev fallback on
+    input_series:
+      - series: 'node_network_transmit_packets_total{job="proxmox-node", instance="192.168.0.4:9100", device="thunderbolt0"}'
+        values: "0+9000x10 90000x20"
+      - series: 'node_network_receive_packets_total{job="proxmox-node", instance="192.168.0.4:9100", device="thunderbolt0"}'
+        values: "0+8000x30"
+      - series: 'node_network_up{job="proxmox-node", instance="192.168.0.4:9100", device="thunderbolt0"}'
+        values: "1x30"
+      - series: 'pve_storage_link_watch_timestamp_seconds{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0+60x30"
+      - series: 'pve_storage_link_read_errors{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0x30"
+      - series: 'pve_storage_link_state_write_ok{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "1x30"
+      - series: 'pve_storage_link_probe_ok{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "1x5 0x25"
+      - series: 'pve_storage_link_wedged{job="proxmox-node", instance="192.168.0.4:9100", iface="thunderbolt0", peer="10.55.0.254"}'
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: ProxmoxStorageLinkWatchUnhealthy
+        exp_alerts: []
+      - eval_time: 9m
+        alertname: ProxmoxStorageLinkWatchUnhealthy
+        exp_alerts:
+          - exp_labels: {severity: warning, job: proxmox-node, instance: "192.168.0.4:9100"}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: the storage-link wedge detector runs but cannot judge the link"
+              description: "pve-storage-link-watch on 192.168.0.4:9100 has, for 3m, failed to read the interface's sysfs (pve_storage_link_read_errors > 0), failed to save its counters for the next run (pve_storage_link_state_write_ok 0) or could not run its ping (pve_storage_link_probe_ok 0: it hung past its timeout, or ping is missing or not runnable). Its wedged 0 proves nothing then, so a Thunderbolt TX wedge on this host would not page (ProxmoxStorageLinkTxStalledNetdev is the fallback meanwhile). The journal says which: `journalctl -u pve-storage-link-watch -n 20`. Check `ls /sys/class/net/<iface>/statistics/`, `df /run` and `command -v ping` on the host. Runbook: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\"."
+      - eval_time: 14m
+        alertname: ProxmoxStorageLinkTxStalledNetdev
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: "192.168.0.4:9100", device: thunderbolt0}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: storage link thunderbolt0 has sent nothing for 4m (TX wedge?)"
+              description: "node_exporter on 192.168.0.4:9100 counts no packet sent on thunderbolt0 for 4m while the link is up and packets still arrive, and the wedge detector (pve-storage-link-watch) is not reporting a usable verdict (stale, missing or unhealthy), so this is the fallback for it. This is the shape of the Thunderbolt TX wedge of 2026-12-12: NFS and iSCSI over the link hang. Confirm the signature with the runbook's checks before bouncing the link, then sweep the host's Talos VMs for read-only remounts, and repair the detector. Runbook: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\"."
+
+  # The detector is fresh but every run fails a read: its wedged 0 must not mute the netdev fallback.
+  - interval: 1m
+    name: the fallback pages while the detector is fresh but unhealthy
+    input_series:
+      - series: 'node_network_transmit_packets_total{job="proxmox-node", instance="192.168.0.4:9100", device="thunderbolt0"}'
+        values: "0+9000x10 90000x20"
+      - series: 'node_network_receive_packets_total{job="proxmox-node", instance="192.168.0.4:9100", device="thunderbolt0"}'
+        values: "0+8000x30"
+      - series: 'node_network_up{job="proxmox-node", instance="192.168.0.4:9100", device="thunderbolt0"}'
+        values: "1x30"
+      - series: 'pve_storage_link_watch_timestamp_seconds{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0+60x30"
+      - series: 'pve_storage_link_read_errors{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "1x30"
+      - series: 'pve_storage_link_state_write_ok{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "0x30"
+      - series: 'pve_storage_link_probe_ok{job="proxmox-node", instance="192.168.0.4:9100"}'
+        values: "1x30"
+      - series: 'pve_storage_link_wedged{job="proxmox-node", instance="192.168.0.4:9100", iface="thunderbolt0", peer="10.55.0.254"}'
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: ProxmoxStorageLinkTxStalledNetdev
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: "192.168.0.4:9100", device: thunderbolt0}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.4:9100: storage link thunderbolt0 has sent nothing for 4m (TX wedge?)"
+              description: "node_exporter on 192.168.0.4:9100 counts no packet sent on thunderbolt0 for 4m while the link is up and packets still arrive, and the wedge detector (pve-storage-link-watch) is not reporting a usable verdict (stale, missing or unhealthy), so this is the fallback for it. This is the shape of the Thunderbolt TX wedge of 2026-12-12: NFS and iSCSI over the link hang. Confirm the signature with the runbook's checks before bouncing the link, then sweep the host's Talos VMs for read-only remounts, and repair the detector. Runbook: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\"."
+      - eval_time: 14m
+        alertname: ProxmoxStorageLinkTxWedged
+        exp_alerts: []
+
+  # ------------------------------------------------------------------ the netdev fallback
+  # tx climbs ~150 pkt/s until 10m, then stays flat; rx keeps climbing; the link says up. The detector is gone
+  # (no series at all). rate()[2m] is 0 from 11m (samples 10m and 11m are equal), so it pends at 11m and fires at 13m.
+  - interval: 1m
+    name: tx flat while rx moves and the link is up pages when the detector is not reporting
+    input_series:
+      - series: 'node_network_transmit_packets_total{job="proxmox-node", instance="192.168.0.3:9100", device="thunderbolt0"}'
+        values: "0+9000x10 90000x20"
+      - series: 'node_network_receive_packets_total{job="proxmox-node", instance="192.168.0.3:9100", device="thunderbolt0"}'
+        values: "0+8000x30"
+      - series: 'node_network_up{job="proxmox-node", instance="192.168.0.3:9100", device="thunderbolt0"}'
+        values: "1x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: ProxmoxStorageLinkTxStalledNetdev
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: ProxmoxStorageLinkTxStalledNetdev
+        exp_alerts: []
+      - eval_time: 14m
+        alertname: ProxmoxStorageLinkTxStalledNetdev
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: "192.168.0.3:9100", device: thunderbolt0}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.3:9100: storage link thunderbolt0 has sent nothing for 4m (TX wedge?)"
+              description: "node_exporter on 192.168.0.3:9100 counts no packet sent on thunderbolt0 for 4m while the link is up and packets still arrive, and the wedge detector (pve-storage-link-watch) is not reporting a usable verdict (stale, missing or unhealthy), so this is the fallback for it. This is the shape of the Thunderbolt TX wedge of 2026-12-12: NFS and iSCSI over the link hang. Confirm the signature with the runbook's checks before bouncing the link, then sweep the host's Talos VMs for read-only remounts, and repair the detector. Runbook: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\"."
+
+  - interval: 1m
+    name: the fallback pages with a stale detector file too, and is muted while the detector is fresh and healthy
+    input_series:
+      - series: 'node_network_transmit_packets_total{job="proxmox-node", instance="192.168.0.3:9100", device="thunderbolt0"}'
+        values: "0+9000x10 90000x20"
+      - series: 'node_network_receive_packets_total{job="proxmox-node", instance="192.168.0.3:9100", device="thunderbolt0"}'
+        values: "0+8000x30"
+      - series: 'node_network_up{job="proxmox-node", instance="192.168.0.3:9100", device="thunderbolt0"}'
+        values: "1x30"
+      - series: 'pve_storage_link_watch_timestamp_seconds{job="proxmox-node", instance="192.168.0.3:9100"}'
+        values: "0x30"
+      - series: 'node_network_transmit_packets_total{job="proxmox-node", instance="192.168.0.2:9100", device="thunderbolt0"}'
+        values: "0+9000x10 90000x20"
+      - series: 'node_network_receive_packets_total{job="proxmox-node", instance="192.168.0.2:9100", device="thunderbolt0"}'
+        values: "0+8000x30"
+      - series: 'node_network_up{job="proxmox-node", instance="192.168.0.2:9100", device="thunderbolt0"}'
+        values: "1x30"
+      - series: 'pve_storage_link_watch_timestamp_seconds{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "0+60x30"
+      - series: 'pve_storage_link_read_errors{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "0x30"
+      - series: 'pve_storage_link_state_write_ok{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "1x30"
+      - series: 'pve_storage_link_probe_ok{job="proxmox-node", instance="192.168.0.2:9100"}'
+        values: "1x30"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: ProxmoxStorageLinkTxStalledNetdev
+        exp_alerts:
+          - exp_labels: {severity: critical, job: proxmox-node, instance: "192.168.0.3:9100", device: thunderbolt0}
+            exp_annotations:
+              summary: "Proxmox host 192.168.0.3:9100: storage link thunderbolt0 has sent nothing for 4m (TX wedge?)"
+              description: "node_exporter on 192.168.0.3:9100 counts no packet sent on thunderbolt0 for 4m while the link is up and packets still arrive, and the wedge detector (pve-storage-link-watch) is not reporting a usable verdict (stale, missing or unhealthy), so this is the fallback for it. This is the shape of the Thunderbolt TX wedge of 2026-12-12: NFS and iSCSI over the link hang. Confirm the signature with the runbook's checks before bouncing the link, then sweep the host's Talos VMs for read-only remounts, and repair the detector. Runbook: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\"."
+
+  - interval: 1m
+    name: the fallback stays quiet while tx moves, rx is flat too, or the link is down
+    input_series:
+      # tx moving (healthy)
+      - series: 'node_network_transmit_packets_total{job="proxmox-node", instance="192.168.0.2:9100", device="thunderbolt0"}'
+        values: "0+9000x30"
+      - series: 'node_network_receive_packets_total{job="proxmox-node", instance="192.168.0.2:9100", device="thunderbolt0"}'
+        values: "0+8000x30"
+      - series: 'node_network_up{job="proxmox-node", instance="192.168.0.2:9100", device="thunderbolt0"}'
+        values: "1x30"
+      # tx and rx both flat (not the wedge's shape)
+      - series: 'node_network_transmit_packets_total{job="proxmox-node", instance="192.168.0.3:9100", device="thunderbolt0"}'
+        values: "5000x30"
+      - series: 'node_network_receive_packets_total{job="proxmox-node", instance="192.168.0.3:9100", device="thunderbolt0"}'
+        values: "7000x30"
+      - series: 'node_network_up{job="proxmox-node", instance="192.168.0.3:9100", device="thunderbolt0"}'
+        values: "1x30"
+      # the link down (operstate not up)
+      - series: 'node_network_transmit_packets_total{job="proxmox-node", instance="192.168.0.5:9100", device="thunderbolt0"}'
+        values: "5000x30"
+      - series: 'node_network_receive_packets_total{job="proxmox-node", instance="192.168.0.5:9100", device="thunderbolt0"}'
+        values: "0+10x30"
+      - series: 'node_network_up{job="proxmox-node", instance="192.168.0.5:9100", device="thunderbolt0"}'
+        values: "0x30"
+    alert_rule_test:
+      - eval_time: 25m
+        alertname: ProxmoxStorageLinkTxStalledNetdev
+        exp_alerts: []

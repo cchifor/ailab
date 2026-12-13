@@ -23,7 +23,7 @@
 // stream: the extension registers `llm-router-claude` with pi-ai's own anthropic stream, wrapped so that its
 // onPayload runs the caller's onPayload (the agent's request hooks, for turns) and then this normalization. The
 // models, URL and key stay those of models.json. Removing `betas` also removes the header pi-ai builds from it.
-// The header hook sends the Pi session id as `thread-id`, the router's conversation key: pool-claude's
+// The stream's headers carry the Pi session id as `thread-id`, the router's conversation key: pool-claude's
 // `placement: conversation` keeps a conversation on one seat (spilling only when that seat is busy).
 
 const PROVIDER = "llm-router-claude";
@@ -69,10 +69,14 @@ export function routerMessagesPayload(payload) {
   return body;
 }
 
-/** Mutates Pi's outgoing headers: no client betas, and the session id as the conversation key. */
-/** The request's headers: no beta features (pi-ai then computes none), and thread-id when the router accepts it. */
+/**
+ * The request's headers (a new object): no beta features (pi-ai then computes none; a caller-supplied anthropic-beta
+ * in any letter case is dropped, the null removes it), and thread-id when the router accepts the session id.
+ */
 export function routerMessagesHeaders(headers, sessionId) {
-  const out = { ...headers, "anthropic-beta": null };
+  const out = {};
+  for (const [name, value] of Object.entries(headers ?? {})) if (name.toLowerCase() !== "anthropic-beta") out[name] = value;
+  out["anthropic-beta"] = null;
   if (typeof sessionId === "string" && THREAD_ID.test(sessionId)) out["thread-id"] = sessionId;
   return out;
 }
@@ -95,10 +99,34 @@ export function routerClaudeStream(base) {
     });
 }
 
-// `deps` is for tests; Pi calls the factory with `pi` only and the stream comes from the pi-ai Pi aliases for
-// extensions. Without it the extension fails to load (loudly): summaries would otherwise be refused.
+// `deps` is for tests; Pi calls the factory with `pi` only. The non-deprecated stream is pi-ai's anthropic-messages
+// `streamSimple`. Inside Pi's extension loader the subpath import `@earendil-works/pi-ai/api/anthropic-messages` does
+// NOT resolve (Pi's alias maps the pi-ai root to its compat view by prefix, so the subpath becomes
+// ".../pi-ai-extension-view.js/api/anthropic-messages"; proven in the real image by test_pi_web_real_pi.py), so the
+// order is: the subpath (works wherever the alias is fixed), then `anthropicMessagesApi().streamSimple` from the aliased
+// root (the replacement the deprecation note names), then the root's deprecated `streamSimpleAnthropic`. Without any
+// of them the extension fails to load (loudly): summaries would otherwise be refused.
 export default async function routerClaudeMessages(pi, deps = {}) {
-  const base = deps.streamSimpleAnthropic ?? (await import("@earendil-works/pi-ai")).streamSimpleAnthropic;
+  const importSubpath = deps.importSubpath ?? (() => import("@earendil-works/pi-ai/api/anthropic-messages"));
+  const importRoot = deps.importRoot ?? (() => import("@earendil-works/pi-ai"));
+  let base = (await importSubpath().catch(() => null))?.streamSimple;
+  let source = "api/anthropic-messages";
+  if (typeof base !== "function") {
+    const root = await importRoot().catch(() => null);
+    // A throwing factory falls through to the legacy alias like a missing one.
+    try {
+      base = typeof root?.anthropicMessagesApi === "function" ? root.anthropicMessagesApi()?.streamSimple : undefined;
+    } catch {
+      base = undefined;
+    }
+    source = "anthropicMessagesApi";
+    if (typeof base !== "function") {
+      base = root?.streamSimpleAnthropic;
+      source = "legacy-alias";
+    }
+  }
   if (typeof base !== "function") throw new Error("router-claude-messages: pi-ai's anthropic stream is unavailable");
-  pi.registerProvider(PROVIDER, { api: "anthropic-messages", streamSimple: routerClaudeStream(base) });
+  const stream = routerClaudeStream(base);
+  stream.baseSource = source;
+  pi.registerProvider(PROVIDER, { api: "anthropic-messages", streamSimple: stream });
 }

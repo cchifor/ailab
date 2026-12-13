@@ -731,7 +731,7 @@ object):
 
 They stay in shell variables and reach the pod on stdin only. The script never prints a token, and
 it decodes a minted JWT only for the claims it asserts. Gatekeeper logs each probe mint as
-`service_token_minted grant=client_credentials client_id=svc-harness target=svc-mcp tenant=phase4-probe`.
+`service_token_minted grant=client_credentials client_id=svc-harness target=svc-mcp tenant=00000000-0000-0000-0000-000000000001` (the operator tenant: Gatekeeper's tenant allowlist refuses any other tenant for `svc-harness`, which has no `tenants` and no pin).
 
 **Per replica.** The program is `scripts/s2s/phase4_probe.py`; its expectations cite gatekeeper at
 platform `ac123f047` line by line. Every request has the harness's own `client_credentials` shape
@@ -741,7 +741,7 @@ platform `ac123f047` line by line. Every request has the harness's own `client_c
 |---|---|---|
 | `registry` | `GET /metrics` | The loaded `extras_sha` equals the mounted file; `extras_rejected` is 0; every `extras_refused_total` is 0. |
 | `d3-policy` | the mounted extras | `client_credentials` is open for `svc-mcp` only; `k8s_subject` is `system:serviceaccount:strive-ailab:harness`. |
-| `k8s-mint[svc-mcp]` | harness token as `svc-harness`, audience `svc-mcp`, tenant `phase4-probe` | 200, with: `sub` = `azp` = `svc-harness`; `platform_target_service` = `svc-mcp`; the tenant claim; no `act`; `exp - iat` ≤ 300; the scopes the registry grants. The replica must also count a positive-cache miss and an `authenticated` TokenReview, which proves a fresh review on THAT replica. |
+| `k8s-mint[svc-mcp]` | harness token as `svc-harness`, audience `svc-mcp`, the operator tenant `00000000-…-0001` | 200, with: `sub` = `azp` = `svc-harness`; `platform_target_service` = `svc-mcp`; the tenant claim; no `act`; `exp - iat` ≤ 300; the scopes the registry grants. The replica must also count a positive-cache miss and an `authenticated` TokenReview, which proves a fresh review on THAT replica. |
 | `d3-refused[<aud>]` | the same request, for each token_exchange-only audience | 403 `unauthorized_client`, `client 'svc-harness' not allowed grant 'client_credentials' for audience '<aud>'`. |
 | `refuse-preshared[svc-deepagent]` | harness Bearer, no secret | 401 (no fallback). |
 | `refuse-unregistered[svc-phase4-unregistered]` | harness Bearer, an unregistered client_id | 401. |

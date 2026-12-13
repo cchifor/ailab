@@ -1,0 +1,118 @@
+# The Proxmox hosts' Thunderbolt storage link to the QNAP (thunderbolt0 on ai-node1/2): the TX wedge (ailab#2308).
+# On 2026-12-12 ai-node2's link stopped transmitting while both ends said link up with carrier and the kernel logged
+# nothing: tx_packets flat, rx_packets growing, ARP for the NAS stuck in PROBE. talos-cp2 (disk on qnap-nfs, ADR 0043)
+# was NotReady ~11 min and iSCSI volumes on the host's Talos VMs remounted read-only. A bounce of the link fixed it.
+#
+# ALERT ONLY (owner decision): nothing bounces the link by itself, because a bounce leaves read-only iSCSI remounts
+# that need a manual sweep. Runbook: docs/runbooks/qnap-storage-setup.md "13. Thunderbolt TX wedge".
+#
+# Source: pve-storage-link-watch (role pve_base, tag storage_link_watch; node_exporter textfile, job proxmox-node),
+# every 30 s on the storage_role tb hosts. It pings the NAS once through the link, then compares the counters with
+# the previous run.
+# - ProxmoxStorageLinkTxWedged (critical): the detector's wedged gauge for 1m, while its file is fresh (3 min, as
+#   Stale). It is set after 3 runs in a row (~60-90 s) with the link up, the ping sent but unanswered, and
+#   tx_packets flat while rx_packets moved. A healthy link always moves tx in a run, because the run's own ping goes
+#   out before the counters are read. A wedged 1 left behind by a detector that then died is not trusted: Stale and
+#   the fallback cover that host instead, so a link that recovered meanwhile does not page forever.
+# - ProxmoxStorageLinkWatchStale (warning): the file is over 3 min old (6 missed runs) for 2m; the wedge alert no
+#   longer judges it. The `for` rides out a host boot: the file in /var/lib survives the reboot with its old
+#   timestamp, and node_exporter serves it until the first run (OnBootSec=1min) rewrites it.
+# - ProxmoxStorageLinkWatchMissing (warning): the role says the detector is on here (its
+#   pve_storage_link_watch_enabled marker, installed over 5 min ago) but there is no timestamp series at all: the file
+#   was never written, was removed, or node_exporter could not parse it. Every series of the file is gone then, so
+#   neither the stale alert nor the wedge alert could fire.
+# - ProxmoxStorageLinkWatchUnhealthy (warning): the file is fresh but the detector cannot judge the link for 3m: a
+#   sysfs read failed (read_errors > 0), its counters could not be saved for the next run (state_write_ok 0), or its
+#   ping did not run (probe_ok 0: timeout's 124 or 126/127; ping's own exit 2, no address or route, is a verdict and
+#   stays probe_ok 1). Its wedged 0 proves nothing then.
+# - ProxmoxStorageLinkTxStalledNetdev (critical): the fallback while the detector is not reporting a usable verdict
+#   (stale, missing or unhealthy): node_exporter's own netdev counters for a thunderbolt interface that is up show
+#   no transmitted packet for 2m while packets arrive, for 2m. Normal TX there never drops below ~150 pkt/s (the CP
+#   disks write constantly), so a flat counter, not a low rate, is the threshold. Muted while the detector is fresh
+#   and healthy, so one wedge pages once.
+#
+# Neither catches what Prometheus does not store. During the 2026-12-12 wedge the hosts' thunderbolt0 netdev series
+# went ABSENT from ~09:07Z (not zero), and Prometheus stored nothing for any host from 09:10 to 09:18Z: a rule on the
+# netdev counters alone would not have fired. The detector is the primary for that reason. It also logs every
+# change to the host's journal (`journalctl -u pve-storage-link-watch`), which does not depend on the cluster.
+# Whole-host scrape loss is TargetDown's (target-down-rules.yaml).
+# Fixtures: pve-storage-link-rules.test.yaml.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: pve-storage-link
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: pve-storage-link
+      rules:
+        - alert: ProxmoxStorageLinkTxWedged
+          expr: |
+            pve_storage_link_wedged{job="proxmox-node"} == 1
+              and on (job, instance) (time() - pve_storage_link_watch_timestamp_seconds{job="proxmox-node"} <= 180)
+          for: 1m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: storage link {{ $labels.iface }} to the QNAP is not transmitting (TX wedge)"
+            description: "On {{ $labels.instance }}, {{ $labels.iface }} is up with carrier but has sent nothing for several detector runs in a row (pve_storage_link_tx_stuck_runs) while packets still arrive, and the ping to {{ $labels.peer }} is sent but not answered: the Thunderbolt TX wedge of 2026-12-12. NFS and iSCSI over this link hang: the host's Talos control-plane VM goes NotReady and iSCSI volumes of its Talos VMs may remount read-only. Nothing bounces the link by itself (alert only). Confirm the signature, bounce the link on the host, then sweep the host's Talos VMs for read-only remounts. Runbook: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\"."
+        - alert: ProxmoxStorageLinkWatchStale
+          expr: time() - pve_storage_link_watch_timestamp_seconds{job="proxmox-node"} > 180
+          for: 2m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: the storage-link wedge detector has not run for {{ $value | humanizeDuration }}"
+            description: "pve-storage-link-watch has not rewritten pve_storage_link.prom on {{ $labels.instance }} for over 5m, so a Thunderbolt TX wedge on this host would not page (ProxmoxStorageLinkTxStalledNetdev is the fallback meanwhile). Check `systemctl status pve-storage-link-watch.timer pve-storage-link-watch.service` and `journalctl -u pve-storage-link-watch`, or converge `just storage-link-watch --limit <host>`. Runbook: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\"."
+        - alert: ProxmoxStorageLinkWatchMissing
+          expr: |
+            (
+              (pve_storage_link_watch_enabled{job="proxmox-node"} == 1)
+              and on (job, instance)
+                ((time() - node_textfile_mtime_seconds{job="proxmox-node", file=~".*/pve_storage_link_watch_enabled\\.prom"}) > 300)
+            )
+            unless on (job, instance) pve_storage_link_watch_timestamp_seconds{job="proxmox-node"}
+          for: 5m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: no storage-link wedge detector metrics"
+            description: "The pve_base role has the storage-link wedge detector on for {{ $labels.instance }}, but node_exporter serves none of its metrics: pve_storage_link.prom was never written, was removed, or could not be parsed (node_textfile_scrape_error). A Thunderbolt TX wedge on this host would not page (ProxmoxStorageLinkTxStalledNetdev is the fallback meanwhile). Check `systemctl status pve-storage-link-watch.timer pve-storage-link-watch.service`, `journalctl -u pve-storage-link-watch` and `ls -l /var/lib/prometheus/node-exporter/pve_storage_link.prom`, or converge `just storage-link-watch --limit <host>`."
+        - alert: ProxmoxStorageLinkWatchUnhealthy
+          expr: |
+            (
+              pve_storage_link_read_errors{job="proxmox-node"} > 0
+              or on (job, instance) pve_storage_link_state_write_ok{job="proxmox-node"} == 0
+              or on (job, instance) pve_storage_link_probe_ok{job="proxmox-node"} == 0
+            )
+            and on (job, instance) (time() - pve_storage_link_watch_timestamp_seconds{job="proxmox-node"} <= 180)
+          for: 3m
+          labels:
+            severity: warning
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: the storage-link wedge detector runs but cannot judge the link"
+            description: "pve-storage-link-watch on {{ $labels.instance }} has, for 3m, failed to read the interface's sysfs (pve_storage_link_read_errors > 0), failed to save its counters for the next run (pve_storage_link_state_write_ok 0) or could not run its ping (pve_storage_link_probe_ok 0: it hung past its timeout, or ping is missing or not runnable). Its wedged 0 proves nothing then, so a Thunderbolt TX wedge on this host would not page (ProxmoxStorageLinkTxStalledNetdev is the fallback meanwhile). The journal says which: `journalctl -u pve-storage-link-watch -n 20`. Check `ls /sys/class/net/<iface>/statistics/`, `df /run` and `command -v ping` on the host. Runbook: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\"."
+        - alert: ProxmoxStorageLinkTxStalledNetdev
+          expr: |
+            (
+              rate(node_network_transmit_packets_total{job="proxmox-node", device=~"thunderbolt[0-9]+"}[2m]) == 0
+              and on (job, instance, device)
+                rate(node_network_receive_packets_total{job="proxmox-node", device=~"thunderbolt[0-9]+"}[2m]) > 0
+              and on (job, instance, device)
+                node_network_up{job="proxmox-node", device=~"thunderbolt[0-9]+"} == 1
+            )
+            unless on (job, instance)
+              (
+                (time() - pve_storage_link_watch_timestamp_seconds{job="proxmox-node"} <= 180)
+                and on (job, instance) pve_storage_link_read_errors{job="proxmox-node"} == 0
+                and on (job, instance) pve_storage_link_state_write_ok{job="proxmox-node"} == 1
+                and on (job, instance) pve_storage_link_probe_ok{job="proxmox-node"} == 1
+              )
+          for: 2m
+          labels:
+            severity: critical
+          annotations:
+            summary: "Proxmox host {{ $labels.instance }}: storage link {{ $labels.device }} has sent nothing for 4m (TX wedge?)"
+            description: "node_exporter on {{ $labels.instance }} counts no packet sent on {{ $labels.device }} for 4m while the link is up and packets still arrive, and the wedge detector (pve-storage-link-watch) is not reporting a usable verdict (stale, missing or unhealthy), so this is the fallback for it. This is the shape of the Thunderbolt TX wedge of 2026-12-12: NFS and iSCSI over the link hang. Confirm the signature with the runbook's checks before bouncing the link, then sweep the host's Talos VMs for read-only remounts, and repair the detector. Runbook: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\"."

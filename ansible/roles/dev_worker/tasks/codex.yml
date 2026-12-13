@@ -5,7 +5,7 @@
 # and a model can require a newer CLI than the one on disk — gpt-6-astra needs >= 0.153.0
 # (measured 2026-09-05: 0.152.1 rejected, 0.153.0 accepted), and an older CLI is rejected upstream
 # with `400 The 'gpt-6-astra' model requires a newer version of Codex` (the fleet sat on
-# 0.142.5–0.153.0 that day). So any user whose CLI is below
+# 0.142.5–0.153.0 that day; gpt-6.3-astra needs 0.177.4, 2026-12-13). So any user whose CLI is below
 # dev_worker_codex_version is upgraded to exactly it; a newer one is left alone.
 #
 # The model pin lives in each user's ~/.codex/config.toml as TOP-LEVEL keys (`model`,
@@ -44,9 +44,28 @@
     or (item.1.stdout | regex_search('(?<=codex-cli )[0-9]+[.][0-9]+[.][0-9]+') | default('0', true))
        is version(dev_worker_codex_version, '<')
   changed_when: true
+  register: dev_worker_codex_install
   loop: "{{ dev_worker_users | zip(dev_worker_codex_probe.results) | list }}"
   loop_control:
     label: "{{ item.0.name }}"
+
+# What the upgrade does NOT reach. `codex exec` runs its own app server, so it uses the new CLI (and the model
+# pinned below) from its next run. A TUI attaches to the managed app-server daemon instead, which makes that
+# session's model requests: upstream's version gate applies to the DAEMON's version, and a running daemon keeps
+# the configuration (default model included) it started with. The role never restarts it (that interrupts attached
+# TUIs) and does not manage its package: codex's own updater, running inside a live daemon, installs the latest
+# public release about hourly and restarts it (measured on the workstation 2026-12-13: 0.173.0 -> 0.177.4,
+# `trigger: scheduled`, 60 s grace, a TUI attached). `codex app-server daemon restart` re-runs the same package.
+- name: Announce what the Codex upgrade leaves to each user (TUIs and the app-server daemon; never done here)
+  ansible.builtin.debug:
+    msg: >-
+      {{ inventory_hostname }}: codex upgraded to {{ dev_worker_codex_version }} for
+      {{ dev_worker_codex_install.results | selectattr('changed') | map(attribute='item.0.name') | join(', ') }}.
+      `codex exec` uses it from its next run. TUIs keep their daemon's version and default model, and a restarted
+      TUI re-attaches to the same daemon: at a safe point close every TUI, then restart or warm up the daemon
+      (`codex app-server daemon version` first), or start `codex --no-daemon` meanwhile (runbook dev-workers.md,
+      "Codex upgrades and the app-server daemon").
+  when: dev_worker_codex_install.results | selectattr('changed') | list | length > 0
 
 # credentials.yml (later in the role) also ensures this dir; it is repeated here so a tag-limited
 # `--tags codex` run works on a host where the users exist but credentials.yml has not run under
@@ -206,8 +225,12 @@
 # OpenAI's list (of route names, for a route-scoped key), which codex cannot decode ("failed to refresh
 # available models: failed to decode models response", every 4.5 min in the 0.162 daemon's log). Its
 # default also differs by version (off in 0.160, on in 0.162), and a TUI refuses a daemon whose feature
-# set differs: "Background server has incompatible feature settings" (dev-worker-2, 2026-10-09). The
-# model metadata codex needs is its own catalog's for gpt-6-astra, which discovery would not improve.
+# set differs: "Background server has incompatible feature settings" (dev-worker-2, 2026-10-09). Model
+# metadata comes from the catalog codex fetches from the router even with this pin (~/.codex/models_cache.json:
+# the router's Codex-native list for the CLI's client version, seen on dev-worker-1 and -2 on 2026-12-13), not
+# from the catalog bundled in the CLI. A model missing from it runs on fallback metadata: codex warns
+# "Model metadata for `<model>` not found" (0.177.4 on gpt-6.3-astra, with or without discovery, 2026-12-13).
+# So a new model also needs the router's catalog to list it for the floor's client version.
 # Pinned whatever the provider: discovery is irrelevant to the built-in ChatGPT provider, and a pin that
 # came and went with the router would bring the version-dependent default (and the prompt) back.
 # A RUNNING daemon keeps the features it started with, so a change here is announced below.

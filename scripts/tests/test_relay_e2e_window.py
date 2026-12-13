@@ -339,6 +339,143 @@ class InWindow(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
 
+K4 = "cc741145-f21b-4254-bda5-a901a23fff55"
+OP = "22222222-2222-4222-8222-222222222222"
+H = {k: c * 64 for k, c in (("rel", "a"), ("inp", "b"), ("out", "c"), ("pool", "d"))}
+
+
+def preview(version="v0.22.1", blocking=(), pool=H["pool"], installation=K4):
+    def side(v, d):
+        return {"releaseDigest": d, "rendererVersion": "7", "maxLifetimeSeconds": 604800,
+                "roles": {r: {"version": v, "commit": "0" * 40} for r in ("agent", "runtime", "proxy", "canary")},
+                "images": {r: f"registry/{r}@sha256:{'e' * 64}" for r in ("agent", "runtime", "proxy", "canary")}}
+    return {"installationId": installation, "definitionRevision": 4, "kind": "policy",
+            "from": side("v0.21.0", "f" * 64), "to": side(version, H["rel"]),
+            "network": {"changed": False, "from": {}, "to": {}}, "inputDigest": H["inp"],
+            "outputDigest": H["out"], "poolDigest": pool, "minClusterTool": "0.22.1", "runningAgents": [],
+            "appliedDefinitionRevision": 3, "verifiedDefinitionRevision": 3, "warnings": [],
+            "blocking": [dict(code=c, message=f"{c} message") for c in blocking]}
+
+
+class Revise(unittest.TestCase):
+    def setUp(self):
+        self.c = load("relay_e2e_call_revise", ROOT / "scripts" / "relay-e2e-call.py")
+        self.sent = []
+
+    def client(self, pv, post=(200, None)):
+        sent = self.sent
+
+        class C:
+            def api(self, method, path, payload=None):
+                sent.append((method, path, payload))
+                if method == "GET":
+                    return 200, pv
+                return post[0], post[1] if post[1] is not None else {
+                    "installationId": K4, "state": "approved", "definitionRevision": 4, "replayed": False}
+        return C()
+
+    def test_preview_prints_the_safe_fields_and_writes_nothing(self):
+        rc, out = self.c.revise_preview(self.client(preview()), K4, "current", None)
+        self.assertEqual(rc, 0)
+        p = out["preview"]
+        self.assertEqual((p["definitionRevision"], p["kind"], p["minClusterTool"]), (4, "policy", "0.22.1"))
+        self.assertEqual(p["to"]["versions"]["runtime"], "v0.22.1")
+        self.assertEqual((p["inputDigest"], p["outputDigest"], p["poolDigest"]), (H["inp"], H["out"], H["pool"]))
+        self.assertEqual([m for m, *_ in self.sent], ["GET"])
+        self.assertEqual(self.sent[0][1], f"/api/clusters/{K4}/revision?release=current")
+
+    def test_preview_passes_the_lifetime(self):
+        self.c.revise_preview(self.client(preview()), K4, "keep", 3600)
+        self.assertEqual(self.sent[0][1], f"/api/clusters/{K4}/revision?release=keep&maxLifetimeSeconds=3600")
+
+    def test_blocking_refusal_sends_no_post(self):
+        rc, out = self.c.revise(self.client(preview(blocking=("agents_running",))), K4, OP, "current", "0.22.1", None)
+        self.assertEqual(rc, 1)
+        self.assertIn("blocking", out["error"])
+        self.assertEqual([m for m, *_ in self.sent], ["GET"])
+
+    def test_wrong_target_version_sends_no_post(self):
+        rc, out = self.c.revise(self.client(preview(version="v0.22.0")), K4, OP, "current", "0.22.1", None)
+        self.assertEqual(rc, 1)
+        self.assertIn("v0.22.1", out["error"])
+        self.assertEqual([m for m, *_ in self.sent], ["GET"])
+
+    def test_a_preview_of_another_installation_sends_no_post(self):
+        rc, _ = self.c.revise(self.client(preview(installation="other")), K4, OP, "current", "0.22.1", None)
+        self.assertEqual(rc, 1)
+        self.assertEqual([m for m, *_ in self.sent], ["GET"])
+
+    def test_post_body_is_exactly_the_previews_target_and_digests(self):
+        rc, out = self.c.revise(self.client(preview()), K4, OP, "current", "0.22.1", None)
+        self.assertEqual(rc, 0, out)
+        method, path, body = self.sent[1]
+        self.assertEqual((method, path), ("POST", f"/api/clusters/{K4}/revision"))
+        self.assertEqual(body, {"operationId": OP, "release": "current", "releaseDigest": H["rel"],
+                                "inputDigest": H["inp"], "outputDigest": H["out"], "poolDigest": H["pool"]})
+        self.assertEqual(out["approved"]["state"], "approved")
+
+    def test_a_null_pool_digest_and_a_lifetime_are_sent_as_previewed(self):
+        rc, _ = self.c.revise(self.client(preview(pool=None)), K4, OP, "keep", "0.22.1", 3600)
+        self.assertEqual(rc, 0)
+        self.assertIsNone(self.sent[1][2]["poolDigest"])
+        self.assertEqual((self.sent[1][2]["release"], self.sent[1][2]["maxLifetimeSeconds"]), ("keep", 3600))
+
+    def test_a_refused_post_is_rc_1_with_only_the_error_code_and_message(self):
+        rc, out = self.c.revise(self.client(preview(), post=(409, {"code": "digest_mismatch", "extra": "x"})), K4, OP,
+                                "current", "0.22.1", None)
+        self.assertEqual((rc, out["reviseStatus"]), (1, 409))
+        self.assertEqual(out["error"], {"code": "digest_mismatch", "message": None, "error": None})
+
+    def test_a_malformed_blocking_field_refuses(self):
+        for bad in ("agents_running", ["agents_running"], None):
+            pv = preview()
+            pv["blocking"] = bad
+            self.sent.clear()
+            rc, _ = self.c.revise(self.client(pv), K4, OP, "current", "0.22.1", None)
+            self.assertEqual(rc, 1, bad)
+            self.assertEqual([m for m, *_ in self.sent], ["GET"])
+
+    def test_an_unknown_kind_refuses(self):
+        pv = preview()
+        pv["kind"] = "surprise"
+        rc, _ = self.c.revise(self.client(pv), K4, OP, "current", "0.22.1", None)
+        self.assertEqual((rc, len(self.sent)), (1, 1))
+
+    def test_applied_sends_no_lifetime_either_way(self):
+        rc, _ = self.c.revise(self.client(preview()), K4, OP, "applied", "0.22.1", 3600)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("maxLifetimeSeconds", self.sent[0][1])
+        self.assertNotIn("maxLifetimeSeconds", self.sent[1][2])
+
+
+class ReviseInWindow(InWindow):
+    def test_revise_runs_only_inside_an_open_window(self):
+        self.with_holder("", 0)
+        self.assertEqual(self.w.main(["w", "revise", "ailab-k8s-4", "--expect-version", "0.22.1"]), 7)
+        self.assertEqual(self.calls, [])
+
+    def test_revise_previews_then_approves_with_a_fresh_operation_id(self):
+        end = int(time.time() + 600 + self.w.CLEANUP_S)
+        self.with_holder(f"window-abc-{end}", time.time() + 600)
+        for _ in range(2):
+            self.assertEqual(self.w.main(["w", "revise", "ailab-k8s-4", "--expect-version", "0.22.1"]), 0)
+        self.assertEqual([c[0] for c in self.calls], ["revise-preview", "revise"] * 2)
+        ids = [c[c.index("--operation-id") + 1] for c in self.calls if c[0] == "revise"]
+        self.assertNotEqual(ids[0], ids[1])
+        self.assertEqual(self.calls[1][self.calls[1].index("--expect-version") + 1], "0.22.1")
+
+    def test_preview_only_never_approves_and_a_failed_preview_stops(self):
+        end = int(time.time() + 600 + self.w.CLEANUP_S)
+        self.with_holder(f"window-abc-{end}", time.time() + 600)
+        self.assertEqual(self.w.main(["w", "revise", "ailab-k8s-4", "--expect-version", "0.22.1",
+                                      "--preview-only"]), 0)
+        self.assertEqual([c[0] for c in self.calls], ["revise-preview"])
+        self.calls.clear()
+        self.w.call = lambda *a, **k: (self.calls.append(a[2:]), (1, {"op": a[2]}))[1]
+        self.assertEqual(self.w.main(["w", "revise", "ailab-k8s-4", "--expect-version", "0.22.1"]), 1)
+        self.assertEqual([c[0] for c in self.calls], ["revise-preview"])
+
+
 class Reaper(unittest.TestCase):
     def setUp(self):
         self.docs = [d for d in yaml.safe_load_all((REAPER / "e2e-reaper.yaml").read_text()) if d]

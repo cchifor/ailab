@@ -33,6 +33,7 @@ services:
       PI_WEB_RUN_ID: ${PI_WEB_RUN_ID:-}
       PI_WEB_INJECT_FAIL: ${PI_WEB_INJECT_FAIL:-}
       PI_WEB_ONLY: ${PI_WEB_ONLY:-}
+      PI_WEB_COMPACT_MODEL: ${PI_WEB_COMPACT_MODEL:-}
       PI_WEB_FORWARD_IP: 10.251.73.10
     volumes:
       - .:/work

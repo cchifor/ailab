@@ -1,5 +1,9 @@
 {
-  "disabledFeatures": ["external-machines", "session-sharing"],
+  "toolActivation": "dynamic",
+  "disabledFeatures": ["external-machines", "session-sharing", "agent-management", "panes"],
+  "scheduledRuns": { "enabled": false },
+  "maxSubagentDepth": 1,
+  "maxSubagentSpawnsPerSession": 32,
   "globalConcurrencyLimit": 4,
   "maxActiveAsyncRunsPerSession": 2
 }

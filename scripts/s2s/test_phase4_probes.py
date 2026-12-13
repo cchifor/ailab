@@ -57,7 +57,7 @@ except ImportError:
 NS = "strive-ailab"
 AUDIENCE = "strive-gatekeeper"
 GENERIC = {"error": "invalid_client", "error_description": "invalid client credentials"}
-TENANT = "phase4-probe"
+TENANT = "00000000-0000-0000-0000-000000000001"
 REFUSAL_REASONS = (
     "invalid_client_id",
     "invalid_auth_method",
@@ -223,7 +223,7 @@ class Claims(unittest.TestCase):
         self.assertEqual(seen["url"], "http://127.0.0.1:5000/auth/token")
         self.assertEqual(
             seen["data"].decode("ascii"),
-            "grant_type=client_credentials&audience=svc-mcp&tenant_id=phase4-probe&client_id=svc-harness",
+            "grant_type=client_credentials&audience=svc-mcp&tenant_id=%s&client_id=svc-harness" % TENANT,
         )
         self.assertEqual(
             seen["headers"],

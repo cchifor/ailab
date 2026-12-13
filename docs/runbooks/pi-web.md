@@ -90,6 +90,7 @@ expect about 2 uncached input tokens per turn.
     (`scripts/tests/test_pi_web_extension.py`).
 - **Request size:** the router takes at most 2 MiB per Messages request. A very long session can pass that; compact it
   (`/compact`) or start a new session.
+- **`/compact` says "Nothing to compact"** when everything after the first message is under ~20k tokens: Pi keeps the last ~20k tokens and cuts only between messages. That is correct behaviour, not a fault.
 
 ### Adding a Claude subscription
 
@@ -111,20 +112,73 @@ a warning; Pi retries on the next start):
 
 | Package | Adds |
 |---|---|
-| `pi-subagents@0.90.0` | the `subagent` tool: single, parallel and chained children, background runs, workflows |
+| `pi-subagents@0.90.0` | the `subagent` tool, loaded on request (below): single, parallel and chained children, background runs, workflows |
 | `@narumitw/pi-plan-mode@0.66.0` | `/plan`: read-only planning, then "Implement here" or "Start fresh and implement" |
 | `@juicesharp/rpiv-todo@2.16.0` | the `todo` tool: a task list the agent keeps across a session |
 
 - **Restrictions** (`settings.json` `subagents.agentOverrides`, `~/.pi/agent/extensions/subagent/config.json`): the
   agents that run other CLIs (`claude-code*`, `codex-exec*`, `cursor-agent*`) and `researcher`/`evidence-auditor` are
-  disabled; remote machines and session sharing are off; `globalConcurrencyLimit` 4 per run,
-  `maxActiveAsyncRunsPerSession` 2. `subagent({action:"list"})` shows delegate, oracle, reviewer, scout and worker.
+  disabled; remote machines, session sharing, agent management and panes are off; no durable schedules; no nesting;
+  `globalConcurrencyLimit` 4 per run, `maxActiveAsyncRunsPerSession` 2, `maxSubagentSpawnsPerSession` 32 (ADR 0048).
+  `subagent({action:"list"})` shows delegate, oracle, reviewer, scout and worker.
 - **Ownership:** the seed changes only entries it wrote. Removing a package in the plugins panel, or an override or
-  config key by hand, sticks; an owner's own value for an agent or key wins over the seed's.
+  config key by hand, sticks; an owner's own value for an agent or key wins over the seed's. The model can edit these
+  files too (it has `bash` and `write` on the volume), and the seed cannot tell that from the owner: its log names
+  every restriction key that is not the seed's (`seed-config: ... "<key>" is the owner's and kept ...`, key names
+  only). A line there you did not expect means the model changed a limit: put the seed's value back by hand.
 - **Children on Claude** run through the same extension stream, each its own router conversation. A wide fan-out on
   Claude models queues at the router once 8 requests run (pool-claude's limit).
 - **Updating a pin:** a PR changing `seed/settings.defaults.json`, after reading the package's diff (install
   scripts, network calls, child processes); then re-run the checks under Verification.
+
+### Subagents: `Agent` by default, pi-subagents on request
+
+Two tools hand work to a child session (ADR 0048, amending ADR 0047 decision 2a):
+
+| Tool | From | What it is for | Where the child shows |
+|---|---|---|---|
+| `Agent` (+ `get_subagent_result`, `steer_subagent`, `stop_subagent`) | pi-web, built in | everyday delegation; profiles `explore`, `plan`, `general-purpose`; several background calls for parallel work | a pi-web session of its own: the card opens it as a right-panel tab; the Agents switcher shows model, tokens and cost per child |
+| `subagent` | pi-subagents | its agents (`scout`, `worker`, `reviewer`, `oracle`, `delegate`), workflows, chains, review loops, councils | nowhere in pi-web (its files sit next to the parent's session file); a generic tool card |
+
+- **`Agent`** is on through Settings › Agents › "Enable Pi Web built-in sub-agents" (`builtInEnabled` in
+  `~/.pi/agent/agents/settings.json`). That switch is **the owner's**: the seed never writes it, and a reset volume falls
+  back to pi-web's default, off. The seed manages only `maxConcurrent: 2` (children running at once per parent; more
+  queue). pi-web reads that file with a plain `JSON.parse` and treats any failure as "off", so the seed writes strict
+  JSON with `version: 1` and leaves a file it cannot parse that way, or with another `version`, untouched with a log
+  line (the pod still starts). Fix or remove such a file, then set the switch again.
+- **pi-subagents** declares only its loader, `subagents_enable`, until the model calls it (`toolActivation: dynamic`).
+  `subagent` is declared from the model's next request on, in the same turn: Pi re-declares the tools under a new
+  leading system message (our models allow no mid-conversation tool change), which costs one prompt-cache miss. The
+  model can call it in the same prompt. From then on that session declares both tools.
+- **Which one the model picks** comes from the seeded `~/.pi/agent/AGENTS.md` (from `seed/agents.global.md`): `Agent` for
+  "a subagent" and parallel work, `subagents_enable` only when the user asks for pi-subagents, one of its agents or a
+  workflow. Without it, Claude Haiku loaded pi-subagents for a plain "use a subagent" request (2 of 2). The seed manages
+  the file whole: an edit makes it yours (and logged), and deleting the seed's copy sticks.
+- **Limits are guardrails, not a boundary.** The agent has `bash` and `write` on the volume and can change any of these
+  files; the boundaries are the NetworkPolicy, the absence of other CLIs in the image, and the router key.
+- **Agent authoring** goes through pi-web's Agents panel (pi-subagents' own `create`/`update`/`enable` actions are off).
+  It writes to `~/.pi/agent/agents/`, which pi-subagents also reads, so a profile made there is a pi-subagents user
+  agent as well.
+- **Existing sessions** (from before 2026-12-13) keep the `subagent` tool they already declared and get the loader and
+  the new `AGENTS.md` added: one cache miss on their next turn, then as before. New sessions start with `Agent` and the
+  loader only.
+- **A finished child's own tab after its parent was released** (10 idle minutes, or a restart) runs on a runtime of its
+  own, without the Claude extension: its requests reach the router unshaped, with no `thread-id` (the router drops the
+  beta header and cache hints and logs `request.parameters_adjusted`). On Haiku that works (pre-merge gate,
+  2026-12-13); reasoning models (Sonnet, Opus, Fable) may be refused, since a top-level `thinking` is not dropped.
+  **Continue a child through its parent:** open the parent first, or ask it to resume the child.
+- **Upgrade checks** on every pi-web or pi-subagents bump (Upgrades, below):
+  - pi-web: in `/app/.next/server/chunks/`, `builtInEnabled` still gates `Agent` (`!0===...builtInEnabled`), the
+    `maxConcurrent` default and range (`:10`, 1 to 32) and the per-parent queue are unchanged, and the settings file is
+    still `~/.pi/agent/agents/settings.json` with `version: 1`. `GET /api/subagents/settings` must answer
+    `maxConcurrent: 2`.
+  - pi-subagents: every key of `seed/subagent.config.json` still exists with the same meaning: `SUBAGENT_FEATURES` in
+    `src/shared/disabled-features.js`, `FAIL_CLOSED_CONFIG_KEYS` and `validateConfig` in `src/extension/config.js`, the
+    spawn and depth resolvers in `src/shared/types.js`. A key it rejects fails closed: pi-subagents does not load. Run
+    its own `loadConfig()` over the seeded file in the new image, as the pre-merge gate of ADR 0048 did.
+  - `toolActivation: dynamic`: a fresh session, the same session after one turn, after the idle release and after a
+    restart must show `Agent` and `subagents_enable` active and `subagent` inactive (pi-web's read-only
+    `POST /api/agent/<id>` `{"type":"get_tools"}`); then run tests 8a and 8b of the browser suite.
 
 ## The router key
 
@@ -168,7 +222,9 @@ $K scale deploy/pi-web --replicas=0 && $K wait --for=delete pod -l app=pi-web --
 
 `seed-config` stops the pod, `Init:CrashLoopBackOff`, rather than overwrite a `models.json` or `settings.json` it
 cannot parse. It reads them as leniently as Pi does: a BOM, `//` comments and trailing commas are fine, and an empty
-file counts as `{}`. Its rewrite drops comments. Its log names the file and the line and column, never the contents:
+file counts as `{}`. Its rewrite drops comments. (`~/.pi/agent/agents/settings.json` never stops the pod: pi-web
+already reads a broken copy as "built-in subagents off", so the seed leaves it and logs it; see "Subagents".) Its log
+names the file and the line and column, never the contents:
 
 ```bash
 kubectl --context admin@ai -n pi-web logs deploy/pi-web -c seed-config
@@ -212,8 +268,13 @@ Renovate opens a PR for a new `ghcr.io/agegr/pi-web` tag. Read the upstream rele
 providers (`registerProvider`, `onPayload`). The extension depends on both, so run a Claude prompt AND a `/compact` on
 a Claude model after the upgrade, plus one subagent child on a Claude model: the router journal must show the child
 under its own conversation key. Both containers must carry the same image (the tests check this).
+The real-image test (`scripts/tests/test_pi_web_real_pi.py`, workflow `pi-web-real-pi`) runs on the Renovate PR itself: it
+loads the seed extension with the new image's own Pi (`--network none`) and checks the request that leaves the stream
+(newest message hint only, no `anthropic-beta` in any case, `thread-id`, route header). Read its result before merging. To
+run it by hand: `PI_WEB_REAL_PI=1 python -m unittest scripts.tests.test_pi_web_real_pi -v` (docker; pulls the image).
 After the merge the pod rolls (`Recreate`, a few seconds down). Then run the verification below, plus one prompt per
 provider (`pi -p` in the pod, below).
+A pi-web or pi-subagents bump also re-runs the subagent checks ("Subagents", upgrade checks, above).
 
 ## Storage
 
@@ -238,7 +299,10 @@ $K logs deploy/pi-web -c seed-config                   # "providers ... merged .
 $K logs deploy/pi-web -c pi-web | grep -i "could not rotate"   # nothing: the preview-mode secrets were replaced
 $K exec deploy/pi-web -- sh -c 'ls -l ~/.pi/agent'     # models.json, settings.json: -rw-------
 $K exec deploy/pi-web -- sh -c 'cat ~/.pi/agent/pi-web-seed-state.json'   # lists the managed entries, no "pending"
+#   "agents-settings" lists maxConcurrent and NOT builtInEnabled (that switch is the owner's); "agents-md" lists AGENTS.md
 $K exec deploy/pi-web -- sh -c 'cat ~/.pi/agent/extensions/subagent/config.json'   # the restrictions
+$K exec deploy/pi-web -- sh -c 'cat ~/.pi/agent/agents/settings.json'      # version 1, maxConcurrent 2, the owner's builtInEnabled
+$K logs deploy/pi-web -c pi-web | grep -iE "subagent config|failed to load|config\.[a-z]+ (must|is unknown|does not)"   # nothing
 $K exec deploy/pi-web -- sh -c 'cd /tmp && pi list'    # the three packages, installed
 # One prompt per provider, from inside the pod (the same Pi as the UI; `pi` is the wrapper on PATH):
 for m in llm-router-local/qwen3.8-27b llm-router-claude/sonnet llm-router-claude/haiku llm-router-codex/gpt-6-astra; do
@@ -255,7 +319,8 @@ PI_WEB_RUN_LIVE_UI_TEST=1 PI_WEB_ALLOW_RESTART=1 scripts/browser/pi-web/run.sh
 ```
 
 It covers the Access redirect, the model picker, a long streamed Claude turn and a second turn, a bash tool call,
-`/compact`, Codex, `/plan` and the todo tool, a subagent (`scout`), and a restart (as "Restart" above) followed by
+`/compact`, Codex, `/plan` and the todo tool, the two subagent paths (8a `Agent` by default, 8b pi-subagents' `scout`
+on request), and a restart (as "Restart" above) followed by
 reopening the session. It removes the sessions it creates. The restart test skips itself when another session was
 written in the last 15 minutes.
 

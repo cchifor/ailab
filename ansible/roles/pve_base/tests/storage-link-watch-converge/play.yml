@@ -1,0 +1,13 @@
+# Only the role's storage_link_watch tasks (tasks_from), with the role's defaults, against the container. The
+# converge passes the inventory's own variables (storage_role, storage_iface, qnap_peer_ip), so the defaults that
+# derive the switch, the interface and the NAS address from them are exercised under the real Ansible.
+- name: Converge the storage-link TX wedge detector
+  hosts: localhost
+  connection: local
+  become: true
+  gather_facts: false
+  tasks:
+    - name: The storage_link_watch tasks of pve_base
+      ansible.builtin.import_role:
+        name: pve_base
+        tasks_from: storage_link_watch

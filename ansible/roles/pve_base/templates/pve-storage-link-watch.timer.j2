@@ -1,0 +1,12 @@
+# Managed by ansible (role: pve_base, tag storage_link_watch). The ProxmoxStorageLinkWatchStale alert fires when the
+# file is 3 min old.
+[Unit]
+Description=Watch the storage link for the TX wedge every 30 s
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=30s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target

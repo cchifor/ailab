@@ -59,10 +59,10 @@ BASH = shutil.which("bash")
 ORIGIN = "https://git.chifor.me/api/v1"
 TOKEN_NAME_TAIL = r"-\d{14}-[0-9a-f]{8}"
 TEMPLATE_SETTINGS = {
-    "template": True,
+    "template": False,
     "private": False,
-    "default_merge_style": "squash",
-    "allow_merge_commits": False,
+    "default_merge_style": "merge",
+    "allow_merge_commits": True,
     "allow_rebase": False,
     "allow_rebase_explicit": False,
     "allow_fast_forward_only_merge": False,
