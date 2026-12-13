@@ -3,9 +3,10 @@
 Runs the role's real script (ansible/roles/pve_base/files/pve-storage-link-watch.sh) against a fake sysfs tree and
 a fake `ping` on PATH, run after run, and renders the role's real units and defaults. Pinned here:
 
-  * the wedge: link up with carrier, the ping failing, tx_packets flat and rx_packets moving for WEDGE_RUNS runs in
-    a row sets pve_storage_link_wedged (and says so once in the journal, at err priority under systemd); a moving
-    tx, an answered ping, a link that is down, or rx flat too (the NAS silent as well) is not the wedge;
+  * the wedge: link up with carrier, the ping sent but unanswered (exit 1), tx_packets flat and rx_packets moving for
+    WEDGE_RUNS runs in a row sets pve_storage_link_wedged (and says so once in the journal, at err priority under
+    systemd); a moving tx, an answered ping, a ping that could not send (exit 2: no address or route), a link that
+    is down, or rx flat too (the NAS silent as well) is not the wedge;
   * a run without a usable previous sample (the first one, a re-created interface, a counter that went backwards,
     an unreadable counter) publishes no deltas and ends a streak;
   * a state file that cannot be written takes the old one with it (so no run compares with a stale sample again and
@@ -190,8 +191,8 @@ class Script(unittest.TestCase):
                                                  s["pve_storage_link_rx_packets_delta" + L]))
         self.assertEqual("1", s["pve_storage_link_up" + L], "the link still says up")
         self.assertEqual("0", s["pve_storage_link_ping_ok" + L])
-        self.assertIn("ping thunderbolt0 -> 10.55.0.254 failed (ping exit 1)", self.link.log)
-        self.assertIn("thunderbolt0 is up but sent nothing in the last 30s while the ping to 10.55.0.254 failed (rx +12); "
+        self.assertIn("ping thunderbolt0 -> 10.55.0.254 failed: sent, no reply (ping exit 1)", self.link.log)
+        self.assertIn("thunderbolt0 is up but sent nothing in the last 30s while the ping to 10.55.0.254 got no reply (rx +12); "
                       "wedge after 3 such runs in a row", self.link.log)
         s = self.link.wedged()
         self.assertEqual(("2", "0"), (s["pve_storage_link_tx_stuck_runs" + L], s["pve_storage_link_wedged" + L]))
@@ -199,7 +200,7 @@ class Script(unittest.TestCase):
         s = self.link.wedged()
         self.assertEqual(("3", "1"), (s["pve_storage_link_tx_stuck_runs" + L], s["pve_storage_link_wedged" + L]))
         self.assertIn('TX WEDGE on thunderbolt0 -> 10.55.0.254: up with carrier, tx_packets flat for 3 runs while '
-                      'rx_packets moved +36, ping failing. Nothing was changed (alert only). Manual fix and the read-only '
+                      'rx_packets moved +36, ping unanswered. Nothing was changed (alert only). Manual fix and the read-only '
                       'iSCSI sweep: docs/runbooks/qnap-storage-setup.md "13. Thunderbolt TX wedge"', self.link.log)
         s = self.link.wedged()
         self.assertEqual(("4", "1"), (s["pve_storage_link_tx_stuck_runs" + L], s["pve_storage_link_wedged" + L]))
@@ -230,7 +231,7 @@ class Script(unittest.TestCase):
         for _ in range(4):
             s = self.link.wedged(rx=0)
             if s["pve_storage_link_tx_stuck_runs" + L] == "3":
-                self.assertIn("neither sent nor received for 3 runs and the ping fails: not the TX-wedge signature",
+                self.assertIn("neither sent nor received for 3 runs and the ping got no reply: not the TX-wedge signature",
                               self.link.log)
         self.assertEqual(("4", "0"), (s["pve_storage_link_tx_stuck_runs" + L], s["pve_storage_link_wedged" + L]))
 
@@ -246,6 +247,31 @@ class Script(unittest.TestCase):
             self.link.add(rx=10)
             s = self.link.run()
             self.assertEqual(("0", "0"), (s["pve_storage_link_tx_stuck_runs" + L], s["pve_storage_link_wedged" + L]))
+
+    def test_a_ping_that_could_not_send_is_never_a_wedge(self):
+        # thunderbolt0 up with carrier but no IPv4 address yet (before tb-link.timer's ifup): ping exits 2 (connect:
+        # Network is unreachable), nothing is sent, tx stays flat, and the NAS's ARP broadcasts keep rx moving.
+        self.link.run()
+        self.link.ping(rc=2, sends=False)
+        for i in range(8):
+            self.link.add(rx=12)
+            s = self.link.run()
+            self.assertEqual(("0", "0", "0", "0"), (s["pve_storage_link_tx_packets_delta" + L],
+                                                    s["pve_storage_link_tx_stuck_runs" + L],
+                                                    s["pve_storage_link_wedged" + L], s["pve_storage_link_ping_ok" + L]))
+            if i == 0:
+                self.assertIn("ping thunderbolt0 -> 10.55.0.254 could not send (ping exit 2; no IPv4 address or route on "
+                              "thunderbolt0?): a flat tx proves nothing then, so these runs do not count towards a wedge",
+                              self.link.log)
+            else:
+                self.assertEqual("", self.link.log, "said once, not every 30 s")
+        # The address is back but the link is wedged (exit 1): the streak starts there.
+        for n in (1, 2, 3):
+            s = self.link.wedged()
+            self.assertEqual(str(n), s["pve_storage_link_tx_stuck_runs" + L])
+            if n == 1:
+                self.assertIn("ping thunderbolt0 -> 10.55.0.254 failed: sent, no reply (ping exit 1)", self.link.log)
+        self.assertEqual("1", s["pve_storage_link_wedged" + L])
 
     def test_a_link_that_is_down_is_not_wedged(self):
         self.link.run()

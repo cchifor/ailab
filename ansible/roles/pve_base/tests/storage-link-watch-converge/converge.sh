@@ -81,6 +81,20 @@ eq "second apply changes nothing" 0 "$(changed)"
 run check-after "$ON" --check --diff || { bad "--check after apply failed"; show check-after; }
 eq "--check after apply changes nothing" 0 "$(changed)"
 
+# ---- a changed timer unit is applied (restarted), not left on the old schedule ----
+TIMER=/etc/systemd/system/pve-storage-link-watch.timer
+sed -i 's/^OnUnitActiveSec=.*/OnUnitActiveSec=10min/' "$TIMER"
+systemctl daemon-reload && systemctl restart pve-storage-link-watch.timer
+before=$(systemctl show -p ActiveEnterTimestampMonotonic --value pve-storage-link-watch.timer)
+sleep 1
+run timer-changed "$ON" || { bad "apply after a timer change failed"; show timer-changed; }
+eq "the timer unit is the role's again" 1 "$(grep -c '^OnUnitActiveSec=30s$' "$TIMER")"
+after=$(systemctl show -p ActiveEnterTimestampMonotonic --value pve-storage-link-watch.timer)
+[ -n "$after" ] && [ "$after" != "$before" ] && ok "the changed timer was restarted" \
+  || bad "the changed timer was not restarted (active since $before, still $after)"
+run timer-again "$ON" || { bad "apply after the restart failed"; show timer-again; }
+eq "an unchanged timer is not restarted" 0 "$(changed)"
+
 # From here the unit is run by hand, so the timer's own runs do not interleave with the cases.
 systemctl stop pve-storage-link-watch.timer
 for _ in $(seq 1 20); do systemctl is-active -q "$SVC" || break; sleep 0.5; done

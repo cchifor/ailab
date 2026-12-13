@@ -14,8 +14,14 @@
 # A healthy link never has a flat tx window here: each run's own ping sends at least one packet (the echo, or an
 # ARP request while the neighbour is unresolved) before the counters are read, and the CP disk writes keep it
 # above ~150 pkt/s. So, per run, against the previous run's counters:
-#   stuck  = the link is up (operstate up, carrier 1) AND the ping failed AND tx_packets did not move
+#   stuck  = the link is up (operstate up, carrier 1) AND the ping was sent but got no reply (exit 1) AND
+#            tx_packets did not move
 #   wedged = stuck for WEDGE_RUNS consecutive runs AND rx_packets moved during those runs
+# Only ping's exit 1 counts. iputils ping exits 1 when it sent and no reply came; that is the wedge, where the
+# packet is accepted by the kernel and never leaves (12-12: queued behind the unresolved neighbour). It exits 2 when
+# it could not send at all (connect or sendto failed: no IPv4 address or route on the interface, as before
+# tb-link.timer's ifup). A flat tx then says nothing about the driver, while the NAS's ARP broadcasts keep rx
+# moving, so it would be a false wedge. timeout's 124 (a hung ping) and 127 (no ping) cannot judge either.
 # A run without a usable previous sample (the first run of a boot, the interface re-created, a counter that went
 # backwards, a read that failed) is never stuck, so it ends a streak.
 #
@@ -122,7 +128,7 @@ if [ -n "$tx" ] && [ -n "$rx" ] && [ -n "$ifindex" ] && [ -n "$p_tx" ] && [ -n "
 fi
 
 stuck_runs=0 stuck_rx=0
-if [ "$up" = 1 ] && [ "$ping_ok" = 0 ] && [ "$baseline" = 1 ] && [ "$tx_delta" -eq 0 ]; then
+if [ "$up" = 1 ] && [ "$ping_rc" -eq 1 ] && [ "$baseline" = 1 ] && [ "$tx_delta" -eq 0 ]; then
   p_runs="${PREV[stuck_runs]:-0}" p_srx="${PREV[stuck_rx]:-0}"
   stuck_runs=$((p_runs + 1))
   stuck_rx=$((p_srx + rx_delta))
@@ -138,18 +144,22 @@ fi
 if [ "$present" = 1 ] && [ "$up" != "${PREV[up]:-1}" ]; then
   if [ "$up" = 1 ]; then log 5 "$IFACE is up"; else log 4 "$IFACE is not up (operstate '$operstate', carrier $carrier)"; fi
 fi
-if [ "$present" = 1 ] && [ "$ping_ok" != "${PREV[ping_ok]:-1}" ]; then
-  if [ "$ping_ok" = 1 ]; then log 5 "ping $link answers again"; else log 4 "ping $link failed (ping exit $ping_rc)"; fi
+if [ "$present" = 1 ] && [ "$ping_rc" != "${PREV[ping_rc]:-0}" ]; then
+  case "$ping_rc" in
+    0) log 5 "ping $link answers again" ;;
+    1) log 4 "ping $link failed: sent, no reply (ping exit 1)" ;;
+    *) log 4 "ping $link could not send (ping exit $ping_rc; no IPv4 address or route on $IFACE?): a flat tx proves nothing then, so these runs do not count towards a wedge" ;;
+  esac
 fi
 if [ "$stuck_runs" = 1 ]; then
-  log 4 "$IFACE is up but sent nothing in the last ${interval}s while the ping to $PEER failed (rx +$rx_delta); wedge after $WEDGE_RUNS such runs in a row"
+  log 4 "$IFACE is up but sent nothing in the last ${interval}s while the ping to $PEER got no reply (rx +$rx_delta); wedge after $WEDGE_RUNS such runs in a row"
 fi
 if [ "$wedged" = 1 ] && [ "${PREV[wedged]:-0}" = 0 ]; then
-  log 3 "TX WEDGE on $link: up with carrier, tx_packets flat for $stuck_runs runs while rx_packets moved +$stuck_rx, ping failing. Nothing was changed (alert only). Manual fix and the read-only iSCSI sweep: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\""
+  log 3 "TX WEDGE on $link: up with carrier, tx_packets flat for $stuck_runs runs while rx_packets moved +$stuck_rx, ping unanswered. Nothing was changed (alert only). Manual fix and the read-only iSCSI sweep: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\""
 elif [ "$wedged" = 0 ] && [ "${PREV[wedged]:-0}" = 1 ]; then
   log 5 "TX wedge on $link is over (up $up, ping ok $ping_ok, tx +${tx_delta:-?}); sweep the Talos VMs on this host for read-only iSCSI remounts: docs/runbooks/qnap-storage-setup.md \"13. Thunderbolt TX wedge\""
 elif [ "$stuck_runs" = "$WEDGE_RUNS" ] && [ "$wedged" = 0 ]; then
-  log 4 "$IFACE is up but neither sent nor received for $stuck_runs runs and the ping fails: not the TX-wedge signature (the NAS side is silent too)"
+  log 4 "$IFACE is up but neither sent nor received for $stuck_runs runs and the ping got no reply: not the TX-wedge signature (the NAS side is silent too)"
 fi
 if [ "$had_state" = 0 ] && [ "$present" = 1 ] && [ "$up" = 1 ] && [ "$ping_ok" = 1 ]; then
   log 6 "watching $link: up, ping ok"
@@ -160,6 +170,7 @@ state="ts $NOW
 present $present
 up $up
 ping_ok $ping_ok
+ping_rc $([ "$ping_rc" -ge 0 ] && echo "$ping_rc" || echo 0)
 wedged $wedged
 stuck_runs $stuck_runs
 stuck_rx $stuck_rx"

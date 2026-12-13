@@ -71,14 +71,19 @@
         - pve-storage-link-watch.timer
       register: pve_storage_link_watch_units
 
-    # A unit file that --check did not write cannot be enabled in check mode either. A changed unit takes effect at
-    # the next run (daemon_reload); the timer itself is not restarted.
-    - name: Enable and start the storage-link watch timer
+    # A unit file that --check did not write cannot be enabled in check mode either. A changed service takes effect
+    # at its next run (daemon_reload). A changed timer is restarted, or `started` would leave the old schedule
+    # running; that is safe, because neither the timer nor the service touches the link.
+    - name: Enable and start the storage-link watch timer (restarted when its unit changed)
       ansible.builtin.systemd:
         name: pve-storage-link-watch.timer
         enabled: true
-        state: started
+        state: "{{ 'restarted' if (pve_storage_link_watch_timer_changed | bool) else 'started' }}"
         daemon_reload: true
+      vars:
+        pve_storage_link_watch_timer_changed: >-
+          {{ pve_storage_link_watch_units.results | selectattr('item', 'equalto', 'pve-storage-link-watch.timer')
+             | selectattr('changed') | list | length > 0 }}
       when: not (ansible_check_mode and pve_storage_link_watch_units is changed)
 
 - name: Disabled -- remove the watch script, units and metrics

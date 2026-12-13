@@ -36,7 +36,7 @@ pve_storage_link_watch_enabled: "{{ (storage_role | default('')) == 'tb' }}"
 pve_storage_link_watch_iface: "{{ storage_iface | default('thunderbolt0') }}"
 # The NAS address directly on that link (node1/2: the QNAP service IP on tbtbr0).
 pve_storage_link_watch_peer: "{{ qnap_peer_ip | default(storage_service_ip) }}"
-# Consecutive 30-s runs with the link up, the ping failing and tx_packets flat (rx moving) before it says wedged.
+# Consecutive 30-s runs with the link up, the ping sent but unanswered and tx flat (rx moving) before it says wedged.
 # A healthy run always moves tx (its own ping goes out before the counters are read), so 3 runs is ~60-90 s of
 # proof; the alert adds `for: 1m`.
 pve_storage_link_watch_wedge_runs: 3

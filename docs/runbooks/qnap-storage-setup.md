@@ -673,8 +673,9 @@ ai-node3 cannot have it: its storage link is the PCIe-tunnelled 10GbE NIC `enp99
 **Detection (alert only).** `pve-storage-link-watch` (role `pve_base`, tag `storage_link_watch`; on the inventory's
 `storage_role: tb` hosts, ai-node1/2) runs every 30 s. Each run pings the NAS once through the interface, then
 compares `tx_packets`/`rx_packets` with the previous run. A healthy run always moves tx, because the ping goes out
-before the counters are read. Three runs in a row (~60-90 s) with the link up, the ping failing, tx flat and rx moving
-set `pve_storage_link_wedged`. The alerts are in `kubernetes/apps/infrastructure/monitoring/pve-storage-link-rules.yaml`:
+before the counters are read. Three runs in a row (~60-90 s) with the link up, the ping sent but unanswered (exit 1),
+tx flat and rx moving set `pve_storage_link_wedged`. A ping that could not send at all (exit 2: no address or route
+on the interface) never counts, and is said once in the journal. The alerts are in `kubernetes/apps/infrastructure/monitoring/pve-storage-link-rules.yaml`:
 - `ProxmoxStorageLinkTxWedged` (critical) pages 1 min after that, while the detector's file is fresh (3 min);
 - `ProxmoxStorageLinkWatchStale`, `ProxmoxStorageLinkWatchMissing` and `ProxmoxStorageLinkWatchUnhealthy` (warning)
   say the detector itself is broken: its file is old, gone, or fresh but written by runs that could not read the
