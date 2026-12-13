@@ -46,6 +46,7 @@ if (input.op === "payload") {
     },
     importRoot: async () => {
       if (imports.root === "missing") return {};
+      if (imports.root === "api-throws") return { anthropicMessagesApi: () => { throw new Error("boom"); }, streamSimpleAnthropic: makeBase("legacy") };
       if (imports.root === "legacy-only") return { streamSimpleAnthropic: makeBase("legacy") };
       return { anthropicMessagesApi: () => ({ streamSimple: makeBase("root-api") }), streamSimpleAnthropic: makeBase("legacy") };
     },

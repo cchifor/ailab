@@ -113,7 +113,12 @@ export default async function routerClaudeMessages(pi, deps = {}) {
   let source = "api/anthropic-messages";
   if (typeof base !== "function") {
     const root = await importRoot().catch(() => null);
-    base = typeof root?.anthropicMessagesApi === "function" ? root.anthropicMessagesApi()?.streamSimple : undefined;
+    // A throwing factory falls through to the legacy alias like a missing one.
+    try {
+      base = typeof root?.anthropicMessagesApi === "function" ? root.anthropicMessagesApi()?.streamSimple : undefined;
+    } catch {
+      base = undefined;
+    }
     source = "anthropicMessagesApi";
     if (typeof base !== "function") {
       base = root?.streamSimpleAnthropic;

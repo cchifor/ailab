@@ -242,7 +242,7 @@ class Hooks(unittest.TestCase):
                 r = self.hooks(session=session, headers={"x-other": "1"})
                 self.assertEqual(r["streamedHeaders"], {"x-other": "1", "anthropic-beta": None})
 
-    def test_base_stream_is_the_non_deprecated_subpath_export(self):
+    def test_subpath_streamSimple_is_preferred_when_it_resolves(self):
         r = self.hooks()
         self.assertEqual((r["via"], r["baseSource"], r["loadError"]), ("subpath", "api/anthropic-messages", None))
 
@@ -255,6 +255,10 @@ class Hooks(unittest.TestCase):
 
     def test_falls_back_to_the_deprecated_alias_last(self):
         r = self.hooks(imports={"subpath": "missing", "root": "legacy-only"})
+        self.assertEqual((r["via"], r["baseSource"], r["loadError"]), ("legacy", "legacy-alias", None))
+
+    def test_a_throwing_anthropicMessagesApi_falls_back_to_the_alias(self):
+        r = self.hooks(imports={"subpath": "missing", "root": "api-throws"})
         self.assertEqual((r["via"], r["baseSource"], r["loadError"]), ("legacy", "legacy-alias", None))
 
     def test_fails_loudly_when_neither_stream_exists(self):

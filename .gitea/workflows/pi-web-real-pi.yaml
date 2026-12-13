@@ -35,7 +35,8 @@ jobs:
   real-pi:
     name: extension under the real Pi
     runs-on: ${{ vars.RUNNER_LABEL || 'self-hosted-hv' }}
-    timeout-minutes: 15
+    # Longer than the test's own 900 s image pull, so a slow pull fails with its own message.
+    timeout-minutes: 20
     steps:
       - uses: actions/checkout@v7
       - name: Real-image extension test
