@@ -212,6 +212,10 @@ Renovate opens a PR for a new `ghcr.io/agegr/pi-web` tag. Read the upstream rele
 providers (`registerProvider`, `onPayload`). The extension depends on both, so run a Claude prompt AND a `/compact` on
 a Claude model after the upgrade, plus one subagent child on a Claude model: the router journal must show the child
 under its own conversation key. Both containers must carry the same image (the tests check this).
+The real-image test (`scripts/tests/test_pi_web_real_pi.py`, workflow `pi-web-real-pi`) runs on the Renovate PR itself: it
+loads the seed extension with the new image's own Pi (`--network none`) and checks the request that leaves the stream
+(newest message hint only, no `anthropic-beta` in any case, `thread-id`, route header). Read its result before merging. To
+run it by hand: `PI_WEB_REAL_PI=1 python -m unittest scripts.tests.test_pi_web_real_pi -v` (docker; pulls the image).
 After the merge the pod rolls (`Recreate`, a few seconds down). Then run the verification below, plus one prompt per
 provider (`pi -p` in the pod, below).
 
