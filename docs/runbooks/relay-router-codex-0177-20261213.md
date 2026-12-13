@@ -113,21 +113,31 @@ revision was unchanged at 2951: the pass found the same listing and wrote nothin
 at 09:55:51Z completed on codex-2. It took 24.9 s, but the response head was relayed at 0.8 s; the rest was upstream
 time to the first content.
 
-**Configuration.**
-- Revisions:
-  - 2938 at the start;
-  - 2940 after validate-live, which writes 2;
-  - 2941 after `disable-new` (08:39Z);
-  - 2945 after the roll and the first refresh;
-  - 2946 after `enable-63`'s smart-pools PATCH (`857c2fe9…` -> `3adee286…`) and its pool sync;
-  - 2947 after the `fallback-codex` PUT;
-  - 2949 after validate-live;
-  - 2950 and 2951 for the temporary single-account verification routes, added then removed.
-- `pool-codex.allow` and `fallback-codex.models` include gpt-6.3-astra.
-- `pool-codex-api` is unchanged: its accounts (openai, openai-3) do not list gpt-6.3-astra.
+**Configuration.** Every revision from the admin audit log (`GET /admin/v1/audit`):
 
-**validate-live.** 6/9 after the roll (09:25Z), the same 6/9 as before it. The failing set is the same baseline set:
-codex text, codex stream and codex tool call (bare `model: 'codex'`).
+| Revision | Time (UTC) | Writer | What |
+|---|---|---|---|
+| 2938 | before 08:26 | | the start |
+| 2939, 2940 | 08:26:47, 08:26:51 | administrator | validate-live baseline run (it writes 2) |
+| 2941 | 08:39:41 | administrator | `disable-new`: the four other new models off on codex to codex-4 |
+| 2942 | 08:53:48 | router | `account.health_changed`, account `claude`: not this release |
+| 2943, 2944, 2945 | 09:24:12, 09:24:13, 09:24:14 | router | `account.models_refreshed` codex, codex-2, codex-3: the first refresh on the new image |
+| (settings) | 09:24:59 | administrator | smart-pools settings `857c2fe931c4e43c6e0362b8b607fe867972fd5b8720dd7007068d0de52d0441` -> `3adee286a0b1adedcb1104272483d0b2143b322bfc0ed37ac6cf088a714f186e` (`enable-63`: gpt-6.3-astra into `pool-codex.allow`) |
+| 2946 | 09:24:59 | plugin:smart-pools | `pools.synced` (the pool route follows the settings) |
+| 2947 | 09:25:01 | administrator | `enable-63`: gpt-6.3-astra into `fallback-codex.models` |
+| 2948, 2949 | 09:25:24, 09:25:26 | administrator | validate-live after the roll (it writes 2) |
+| 2950 | 09:27:05 | administrator | temporary single-account routes `astra-v-codex*` added |
+| 2951 | 09:35:42 | administrator | the same routes removed |
+
+There was no write after 2951 up to the durability check (09:55:47Z). `pool-codex-api` is unchanged: its accounts
+(openai, openai-3) do not list gpt-6.3-astra.
+
+**validate-live.** 6/9 before (08:26Z) and after (09:25Z), with the same failing set: codex text, codex stream, codex
+tool call. Root cause: these three checks send a bare `model: 'codex'` with no `X-Router-Route`. Route `codex` points to
+`pool-codex`, whose targets are any-model (`*`), so the request names no model and is refused with 400 `MODEL_REQUIRED`
+before any upstream call. All six trajectories (3 before, 3 after) record `errorCode: MODEL_REQUIRED` in 1-4 ms. This is
+the live-config baseline recorded since at least 2026-10-26 (`llm-router.md`, Keycloak-ready authentication release), not
+a release regression. Route `codex` with a model named serves, as the verification below shows.
 
 **Verification.**
 - A temporary key scoped to route `codex` (revoked afterwards):
@@ -140,26 +150,72 @@ codex text, codex stream and codex tool call (bare `model: 'codex'`).
 - dw-1 to dw-4 point to `pool-codex`, and preview gpt-6.3-astra onto codex, codex-2 and codex-3.
 
 **A/B (router-transparency rule).**
-- **Setup.** Codex CLI 0.177.4, gpt-6.3-astra, effort xhigh, read-only, a fresh workspace per run. Tasks: a one-file
-  read with the shell tool, and the 2-turn secret-continuity task. 3 ABBA pairs per comparison. The rule was declared
-  before the runs. Both arms ran through the gate's recording tap on HTTP SSE.
-- **Router vs control** (the gate's codex-control arm: the same client provider entry, the tap forwarding to chatgpt.com
-  on the workstation's login, which is seat codex's account): **PASS**, no metric near its margin.
-  - Read: 3/3 both; tool calls valid 3/3 both.
-  - Median wall: read 10.34 s via the router vs 9.21 s; secret 12.24 s vs 10.77 s.
-  - Input tokens: 18,817 vs 18,823; turn 2 18,849 vs 18,845.
-  - Turn-2 cached share: 91.0 % vs 91.0 %.
-  - The request bodies' protocol fields and the request header names are identical in both arms.
-  - `x-codex-turn-state` is set on the first response and echoed on the next request in both arms.
-  - Effort xhigh and `include: reasoning.encrypted_content` reach the router.
-  - The turn-2 request replays the turn-1 reasoning item.
-  - Journal: 24/24 router requests completed on account codex, 1 attempt each, native.
-- **Router vs `codex -p native`** (a different client provider entry): success, tool validity, latency and cache within
-  the rule. Input tokens are about 20 % lower via the router, outside the 10 % margin, and the client causes it, before
-  any router hop. On a ChatGPT-auth provider the CLI sends a larger request: a larger `exec` tool schema, longer
-  permission text, per-message metadata, a `configuration_update` item and `guardian_credits_requested`. With the
-  router's provider entry it sends the smaller one, through the router and to chatgpt.com alike. It depends on the
-  client's provider entry, not on this release.
-- **Secret continuity** failed in every arm (0/18 turn-2 recalls, `NUM=UNKNOWN`), and on gpt-6-astra direct too (0/2):
-  this is the model and client, not the router.
 
+Setup: Codex CLI 0.177.4, gpt-6.3-astra, effort xhigh, read-only, a fresh workspace per run. The tasks were a one-file
+read with the shell tool and the 2-turn secret-continuity task. Each comparison ran 3 ABBA pairs through the gate's
+recording tap, on HTTP SSE in both arms.
+
+The rule was declared before any pair ran. VIA (the router) is judged against a baseline arm, and every bound below must
+hold. A metric within half a margin of its bound means RERUN with 3 more pairs. Output and reasoning tokens are
+reported but not judged.
+
+| Metric | Declared margin | Half-margin (RERUN) line |
+|---|---|---|
+| Task success | VIA passes >= baseline passes, per task | none |
+| Tool-call validity | VIA 100 % when the baseline is 100 % | none |
+| Reasoning continuity | VIA turn-2 passes >= baseline | none |
+| Input tokens, per task and turn | VIA median within +-10 % of the baseline median | +-5 % |
+| Latency, per task | VIA median wall <= 1.25 x baseline median + 2 s | 1.125 x baseline + 1 s |
+| Cache, secret turn 2 | VIA cached-share median >= baseline - 15 points | baseline - 7.5 points |
+
+No other latency margin was declared. In particular there was no 10 % latency bound.
+
+**Router vs control: PASS.** The control is the gate's codex-control arm: the same client provider entry as VIA, with
+the tap forwarding to chatgpt.com on the workstation's login, which is seat codex's account. Every value is inside its
+half-margin line:
+
+| Metric | Control | VIA | Bound (RERUN line) |
+|---|---|---|---|
+| Success: read / secret | 3/3 / 0/3 | 3/3 / 0/3 | VIA >= control |
+| Tool validity: read (shell call) / secret (no command) | 3/3 / 3/3 | 3/3 / 3/3 | 100 % |
+| Continuity: secret turn 2 | 0/3 | 0/3 | VIA >= control |
+| Input tokens: read | 18,823 | 18,817 (-0.03 %) | +-10 % (+-5 %) |
+| Input tokens: secret turn 1 / turn 2 | 9,378 / 18,845 | 9,378 / 18,849 (0 % / +0.02 %) | +-10 % (+-5 %) |
+| Latency: read | 9.21 s | 10.34 s (+1.13 s, +12.3 %) | <= 13.51 s (11.36 s) |
+| Latency: secret, both turns | 10.77 s | 12.24 s (+1.47 s, +13.6 %) | <= 15.46 s (13.12 s) |
+| Cache: secret turn 2 | 91.0 % | 91.0 % | >= 76.0 % (83.5 %) |
+
+Transparency checks (layer a):
+- The request bodies' protocol fields and the request header names are identical in both arms.
+- `x-codex-turn-state` is set on the first response and echoed on the next request.
+- Effort xhigh and `include: reasoning.encrypted_content` reach the router.
+- The turn-2 request replays the turn-1 reasoning item.
+- Journal: 12/12 router requests completed on account codex, with 1 attempt each, native.
+
+**Router vs `codex -p native`: FAIL on input tokens; the client's request shape causes it.** VIA was 19.5 % lower on
+read (18,837 vs 23,413), 19.7 % on secret turn 1 (9,378 vs 11,675) and 22.6 % on turn 2 (18,848 vs 24,360), against a
++-10 % margin. The other metrics were within the rule:
+- success 3/3 and 0/3 in both arms;
+- tool validity 3/3;
+- latency read 10.51 s vs 9.52 s (bound 13.90 s) and secret 11.46 s vs 12.19 s (bound 17.24 s);
+- turn-2 cache 90.9 % vs 87.2 %.
+
+The evidence was measured on the client's own request bodies at the tap, before any router hop:
+- On a ChatGPT-auth provider entry the CLI sends a 61,409-byte first request. With the router's provider entry it sends
+  49,162 bytes.
+- The difference: the `exec` tool schema is 21,382 vs 12,180 bytes, and the permission text 1,751 vs 581 characters. Only
+  the ChatGPT-auth request has `internal_chat_message_metadata_passthrough` on every message, a `configuration_update`
+  item and `guardian_credits_requested`.
+- The control arm uses the router's provider entry but never reaches the router. Its first run sent the same smaller
+  body (49,166 bytes, 18,831 input tokens; median over the control comparison 18,823), so the router changes nothing in
+  it.
+
+What the verdict means: the router's transparency gate is judged on the same-client control arm, which passed. That
+choice was protocol amendment 2, made after this run and before the control run. Nobody waived the FAIL. It records a
+real behavioural difference between Codex native and Codex through any router provider entry: the client leaves out
+the configuration item, part of the permission text and part of the `exec` schema. That difference is tracked
+separately. This release did not cause it.
+
+**Secret continuity was not informative.** It failed in every arm: 0/12 turn-2 recalls in the A/B (`NUM=UNKNOWN`), and
+0/2 on gpt-6-astra direct. It cannot tell router from baseline here, so the next roll should replace it in the rule with
+a continuity task this model and CLI pass directly.
