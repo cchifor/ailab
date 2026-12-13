@@ -10,6 +10,7 @@
 #   just lxc-fstrim    # nightly trim of the running containers' local-lvm volumes (tags: lxc_fstrim)
 #   just autostart     # start onboot LXCs whose NFS bind source was late at boot (tags: autostart)
 #   just nfs-disk-gate # pve-guests waits (bounded) for the NFS storage of an onboot VM's disk (tags: nfs_disk_gate)
+#   just storage-link-watch # Thunderbolt storage-link TX wedge detector, alert only, ai-node1/2 (tags: storage_link_watch)
 #   just mounts        # NFS test mount (tags: mounts)  -- after QNAP export exists
 #   just validate      # link/throughput checks (tags: validate)
 

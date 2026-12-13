@@ -1,0 +1,26 @@
+# Managed by ansible (role: pve_base, tag storage_link_watch). Watches the Thunderbolt storage link for the TX
+# wedge (ailab#2308) and writes node_exporter textfile metrics; run every 30 s by pve-storage-link-watch.timer.
+# ALERT ONLY: it reads sysfs and sends one ping; it never changes the link.
+[Unit]
+Description=Watch the storage link {{ pve_storage_link_watch_iface }} to {{ pve_storage_link_watch_peer }} for the TX wedge (alert only)
+
+[Service]
+Type=oneshot
+Environment=PVE_STORAGE_LINK_IFACE={{ pve_storage_link_watch_iface }}
+Environment=PVE_STORAGE_LINK_PEER={{ pve_storage_link_watch_peer }}
+Environment=PVE_STORAGE_LINK_WEDGE_RUNS={{ pve_storage_link_watch_wedge_runs }}
+Environment=PVE_STORAGE_LINK_PING_TIMEOUT_S={{ pve_storage_link_watch_ping_timeout_s }}
+Environment=PVE_STORAGE_LINK_TEXTFILE_DIR={{ pve_storage_link_watch_textfile_dir }}
+Environment=PVE_STORAGE_LINK_STATE_DIR=/run/pve-storage-link-watch
+ExecStart=/usr/local/sbin/pve-storage-link-watch
+# The previous run's counters live here; kept between the oneshot runs, gone at reboot (tmpfs).
+RuntimeDirectory=pve-storage-link-watch
+RuntimeDirectoryPreserve=yes
+# A run takes the ping's timeout plus a few reads; this only bounds a hung one.
+TimeoutStartSec=20s
+# The host's network namespace on purpose (no PrivateNetwork): the ping must leave through the real link.
+ProtectSystem=strict
+ReadWritePaths={{ pve_storage_link_watch_textfile_dir }}
+ProtectHome=yes
+PrivateTmp=yes
+NoNewPrivileges=yes
