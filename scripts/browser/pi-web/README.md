@@ -50,9 +50,9 @@ Every prompt and name carries a per-run id (`pw-<RUN>`); the working directory i
 |---|---|
 | 1 | Access gate: an anonymous `GET https://pi.chifor.me/` over real public DNS, no redirect followed, answers a redirect to `*.cloudflareaccess.com`. |
 | 2 | The app loads as `pi.chifor.me`; the model picker lists LLM Router (Claude) with Opus, Sonnet, Haiku, Fable, LLM Router (Codex) with GPT-6 Astra, and LLM Router (Local). |
-| 3 | Long streamed turn on `llm-router-claude/sonnet` (60 numbered lines): the visible text grows over several observations before the turn ends, the reply holds line 60, no "Model backend unavailable"; the provider/model recorded in the session are the expected ones. A second turn in the same session answers from the first (multi-turn on the native Claude path). |
+| 3 | Long streamed turn on `llm-router-claude/sonnet` (a Markdown numbered list of 60 items): the visible text grows over several observations before the turn ends, the reply holds line 60, no "Model backend unavailable". The rendered structure is asserted in the assistant message's DOM: one `ol` with 60 `li` (not page text: pi-web's renderer, react-markdown without remark-breaks, joins plain lines separated by single newlines into one paragraph, and the page text still matches then). The provider/model recorded in the session are the expected ones. A second turn in the same session answers from the first (multi-turn on the native Claude path). |
 | 4 | Tool call on `llm-router-claude/haiku`: `echo pw-<RUN>` through the bash tool; the tool call is rendered and its output carries the marker. |
-| 5 | `/compact` in the test-3 session. A short session answers "Nothing to compact", so the test first gives it history with three turns that each read a ~28 KB file (pi cuts only between messages), then asserts a compaction entry is written with no error, and that a follow-up turn still works. |
+| 5 | `/compact` in the test-3 session, on **Haiku by default** (`PI_WEB_COMPACT_MODEL=sonnet` keeps the session on Sonnet; see "Cost"). A short session answers "Nothing to compact", so the test first gives it history with three turns that each read a ~28 KB file (pi cuts only between messages), then asserts a compaction entry is written with no error, and that a follow-up turn still works, all on the chosen model (the recorded provider/model of the history and of the follow-up are asserted). |
 | 6 | `llm-router-codex/gpt-6-astra` answers "Reply with exactly: ok". |
 | 7 | Packages: `/plan` is offered by the slash-command list; the `todo` tool adds `pw-<RUN>` and lists it (haiku). |
 | 8 | Subagent: haiku is asked to use a subagent (the `scout` agent) to list the directory. pi-web offers two subagent tools and **either passes**: its built-in `Agent` (delegates to a full Pi session; the child's session file lands in the same session folder as the run's own) and pi-subagents' `subagent` (can run detached; its `subagent-artifacts` and `<timestamp>_<session id>` directories sit next to the session file). The call's result must not be an error and the final answer must name the run's marker file. The tool used is printed (`test 8: subagent tool used: ...`) and recorded as a report annotation. |
@@ -71,17 +71,19 @@ prompt cannot satisfy them. Only `/api/agent/<id>` is used from the page, for th
 
 ## Cost
 
-A few small turns on subscription seats through the router: 3 Sonnet turns for tests 3 and 5 plus 3 more that each read a ~28 KB file (about 13k
-tokens each; the prefix is cached), one `/compact` summary call, a handful of Haiku calls (bash, todo, subagent and its
+A few small turns on subscription seats through the router: 2 Sonnet turns for test 3, and for test 5 three turns that each read a ~28 KB file (about 13k
+tokens each; the prefix is cached), one `/compact` summary call and a follow-up turn, all on **Haiku** by default (about 40k fresh tokens at about a third of the Sonnet price), a handful of Haiku calls (bash, todo, subagent and its
 child), 1 Codex turn, and one Sonnet turn after the restart. No pay-per-use route is selected.
+
+**Test 5 on Haiku or Sonnet.** On Haiku it proves that the router-claude native Messages path, the Pi packages and pi-web's `/compact` handling work with a build-up of tool-result history, that a compaction entry is written and that the session continues; it is the same provider, extension and request shape as Sonnet. It does not prove the *quality* of a Sonnet summary or a Sonnet follow-up turn. Run `PI_WEB_COMPACT_MODEL=sonnet` (`PI_WEB_RUN_LIVE_UI_TEST=1 PI_WEB_COMPACT_MODEL=sonnet ./run.sh`) as a release gate, or after a change that is specific to Sonnet.
 
 ## Cleanup
 
 A `globalTeardown` (`teardown.mjs`, once, in the main process, also after failures) deletes every session of the run through the UI (`DELETE /api/sessions/<id>`, the
 row's "Delete…"), removes the then empty folder `~/.pi/agent/sessions/--home-node-pi-cwd-pw-<RUN>--` (`rmdir --`),
 and removes `~/pi-cwd/pw-<RUN>` with the marker files the run wrote. It touches only paths carrying this run's id and
-fails the run (non-zero exit) if anything is left or cannot be verified. It is not an `afterAll`: Playwright re-runs `afterAll` in the worker that dies after a failed test, which would delete the test-3 session before tests 5 and 9. pi-web has no "remove project" action: the app keeps the cwd in `projectOrder` of
-`~/.pi/agent/pi-web-session-state.json`, and the project disappears from the sidebar once it has no sessions. If a run
+fails the run (non-zero exit) if anything is left or cannot be verified. It is not an `afterAll`: Playwright re-runs `afterAll` in the worker that dies after a failed test, which would delete the test-3 session before tests 5 and 9. pi-web has no "remove project" action: the app adds the cwd to `projectOrder` of
+`~/.pi/agent/pi-web-session-state.json` when the sidebar draws a project with sessions, and the project disappears from the sidebar once it has no sessions. As the last step, after the sessions and folders are verified gone, the teardown removes the run's own entry (see "projectOrder" below). If a run
 is killed, re-run with the id printed at its top and any one cheap test, e.g.
 `PI_WEB_RUN_ID=<RUN> PI_WEB_ONLY='\b2 [A-Z]' PI_WEB_RUN_LIVE_UI_TEST=1 ./run.sh`: its teardown deletes that run's sessions
 through the UI and removes the folders. The child session files written by `Agent` are deleted like any session of the run; files pi-subagents wrote for its children (`subagent-artifacts`, the
@@ -94,3 +96,22 @@ pod's `/tmp/pi-subagents-uid-1000` is ephemeral and left to the pod.
 fails, tests 3 and 5 still pass (the test-3 session survives a failure), and the teardown then cleans and verifies the
 run. `PI_WEB_INJECT_FAIL=teardown` makes the teardown report a failure, to check that the run's exit code is non-zero.
 `node check-guards.mjs` (`npm run check`) proves the fail-closed helpers offline with fake runners.
+
+## projectOrder
+
+How pi-web handles `~/.pi/agent/pi-web-session-state.json` (read from its server code): every change runs under a `proper-lockfile` lock (a `<file>.lock` directory), re-reads the file, bumps `revision` by one, writes `JSON.stringify(state, null, 2)` to a temp file next to it (mode 0600, fsync) and renames it over the file; the read cache is keyed on mtime, size and inode, so a rename is seen at once. It has no API that removes a project. `state-script.cjs` does the same from inside the pod: it takes the same lock (and fails closed if it is held), changes only `projectOrder` and `revision` (an empty `projectOrder` is left out, as the app does), writes atomically, reads the file back, and prints counts and hashes only, never a path. The check fails the run when an entry is still there or when the entries that had to stay changed (a sha256 over them, before and after).
+
+`teardown.mjs` runs it for the run's own entry (`/home/node/pi-cwd/pw-<RUN>`) after everything else is verified gone; if it cannot, the run fails with `CLEANUP NOT VERIFIED` and the command to run by hand:
+
+```sh
+node state-cleanup.mjs --run pw-<RUN> --execute      # needs node and kubectl (context admin@ai), no browser
+```
+
+**One-time cleanup of leftovers** from runs before this step existed (2026-12-13, the run that added it removed 25 such entries): every entry that is exactly `/home/node/pi-cwd/pw-<id>` and whose working directory and session folder no longer exist. Anything else, including a path that merely contains `/pi-cwd/pw-`, an entry of a run in progress, and the owner's entries, is left alone. Dry run first (the default), then `--execute`:
+
+```sh
+node state-cleanup.mjs --leftovers               # dry run: counts and the hash of the entries that stay
+node state-cleanup.mjs --leftovers --execute     # writes; prints before/after hash (must say MATCH)
+```
+
+Run it only while no other run of the suite is in progress (take the team's suite lock if there is one); it is safe against the app's own writes (lock plus atomic rename), but a second run's cleanup would race for the same lock.

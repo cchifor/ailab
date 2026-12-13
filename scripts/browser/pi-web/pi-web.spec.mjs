@@ -10,6 +10,9 @@ import {
 import {scanActivity, restartThroughZero} from './guards.mjs';
 
 guard();
+// Test 5's model: haiku (default) or sonnet. Anything else is a typo, not a silent fallback.
+const COMPACT_MODEL = process.env.PI_WEB_COMPACT_MODEL || 'haiku';
+assert.match(COMPACT_MODEL, /^(haiku|sonnet)$/, 'PI_WEB_COMPACT_MODEL must be haiku or sonnet');
 console.log(`pi-web live suite, run id ${RUN}, working directory ${CWD}`);
 
 let browser;
@@ -86,7 +89,9 @@ test('3 Long streamed Claude turn, then a second turn in the same session', asyn
   test.setTimeout(360000);
   await newSessionInRun(page);
   await pickModel(page, 'Claude Sonnet');
-  await send(page, `Print exactly 60 lines, numbered 1 to 60, in the form "Line N: ${MARK}-N is ready". Do not use any tools. No other text.`);
+  // A numbered list, not 60 lines separated by single newlines: pi-web's Markdown renderer (react-markdown, no
+  // remark-breaks) joins such lines into ONE paragraph, which is what a real reply of that shape does too.
+  await send(page, `Reply with a Markdown numbered list of exactly 60 items. Item N is the text "Line N: ${MARK}-N is ready" and the list numbers are 1 to 60. Do not use any tools. No other text.`);
   await expect.poll(() => sessionIdOf(page), {timeout: 30000}).toBeTruthy();
   const sid = sessionIdOf(page);
   run.main = sid;
@@ -103,6 +108,14 @@ test('3 Long streamed Claude turn, then a second turn in the same session', asyn
   expect(text).toContain(`${MARK}-60 is ready`);
   expect(`${last.provider}/${last.model}`).toBe('llm-router-claude/sonnet');
   expect(await bodyText(page)).not.toMatch(BAD_TEXT);
+  // The rendered structure, in the assistant message's DOM (not the page text, which also matches when the lines
+  // are joined into one paragraph): one ordered list with 60 items, the last of them line 60.
+  const reply = page.locator('.markdown-body').filter({hasText: `${MARK}-60 is ready`}).last();
+  const items = reply.locator('ol > li');
+  await expect(items, 'rendered list items in the assistant message').toHaveCount(60);
+  await expect(items.nth(6)).toContainText(run.line7);
+  await expect(items.last()).toContainText(`${MARK}-60 is ready`);
+  expect(await reply.locator('p').count(), 'the reply is a list, not paragraphs').toBeLessThan(5);
   await page.screenshot({path: 'test-results/t3-turn1.png'});
 
   // Second turn on the native Claude path (multi-turn).
@@ -142,6 +155,11 @@ test('5 /compact in the test-3 session succeeds and the session keeps working', 
   // tool result, so build history from three separate turns that each read one ~28 KB file (about 13k tokens).
   await page.goto(`${BASE}/?session=${sid}`);
   await page.getByPlaceholder(/^Message/).waitFor();
+  // The build-up (three 13k-token reads), the summary call and the follow-up run on Haiku by default: about a third
+  // of the price per token, and the same provider, extension and native Messages path as Sonnet.
+  // PI_WEB_COMPACT_MODEL=sonnet keeps them on Sonnet (the session's own model) for a release gate.
+  const label = COMPACT_MODEL === 'sonnet' ? 'Claude Sonnet' : 'Claude Haiku';
+  if (COMPACT_MODEL !== 'sonnet') await pickModel(page, label);
   for (const i of [1, 2, 3]) {
     pod(`node -e "let s='',x=${i}2345;for(let i=0;i<700;i++){let l=i+' ';for(let j=0;j<6;j++){x=(x*1103515245+12345)%2147483648;l+=x.toString(36)+' ';}s+=l+'\\n';}require('fs').writeFileSync('${CWD}/big${i}.txt',s)"`);
     const n = finalAssistants((await sessionEntries(page, sid)).entries).length;
@@ -150,6 +168,8 @@ test('5 /compact in the test-3 session succeeds and the session keeps working', 
   }
 
   console.log(`test 5: history built at ${new Date().toISOString()}`);
+  const turnsBefore = finalAssistants((await sessionEntries(page, sid)).entries);
+  expect(`${turnsBefore.at(-1).provider}/${turnsBefore.at(-1).model}`, 'the model the history was built on').toBe(`llm-router-claude/${COMPACT_MODEL}`);
   await send(page, `/compact Keep verbatim the line that says ${run.line7} and the instruction that every numbered line has the form "Line N: ${MARK}-N is ready".`);
   await expect.poll(async () => {
     const ui = await bodyText(page);
@@ -167,6 +187,7 @@ test('5 /compact in the test-3 session succeeds and the session keeps working', 
   await send(page, 'Reply with exactly: ok');
   const r = await waitTurn(page, sid, n);
   expect(r.text.trim().toLowerCase()).toMatch(/^ok\.?$/);
+  expect(`${r.last.provider}/${r.last.model}`).toBe(`llm-router-claude/${COMPACT_MODEL}`);
 });
 
 test('6 Codex: llm-router-codex/gpt-6-astra answers', async ({page}) => {

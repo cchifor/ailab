@@ -1,9 +1,17 @@
 // Offline proof of the fail-closed behaviour, with fake runners. It never contacts the cluster.
 //   docker compose run --rm --no-deps tests node check-guards.mjs     (or: node check-guards.mjs)
 import assert from 'node:assert/strict';
-import {scanActivity, restartThroughZero} from './guards.mjs';
-import {cleanup, RUN, CWD, SESSION_DIR} from './support.mjs';
+import {execFileSync} from 'node:child_process';
+import {mkdtempSync, mkdirSync, writeFileSync, readFileSync, readdirSync, existsSync, statSync, rmSync} from 'node:fs';
+import {tmpdir} from 'node:os';
+import {join} from 'node:path';
+import {createHash} from 'node:crypto';
+import {scanActivity, restartThroughZero, cleanProjectOrder} from './guards.mjs';
+import {cleanup, RUN, MARK, CWD, SESSION_DIR} from './support.mjs';
 
+// What the in-pod state script prints when it succeeded (counts and hashes only, never paths).
+const stateAnswer = (o = {}) => JSON.stringify({ok: true, mode: 'run', dry: false, before: 3, removed: 1, after: 2, remaining: 0, skippedLive: 0,
+  unrecognised: 0, hashBefore: 'h', hashAfter: 'h', otherHashBefore: 'o', otherHashAfter: 'o', ...o});
 const fail = msg => () => { throw new Error(msg); };
 const recorder = (failing = {}) => {
   const calls = [];
@@ -75,12 +83,145 @@ await run('c1 every exec fails -> cleanup reports failure with run id, paths and
   assert.ok(text.includes(RUN) && text.includes(CWD) && text.includes(SESSION_DIR) && /CLEANUP NOT VERIFIED/.test(text));
 });
 await run('c2 pod answers an empty, clean state -> no problems', async () => {
-  const exec = s => (s.includes('echo yes') ? 'no' : '');
+  const exec = s => (s.includes('echo yes') ? 'no' : s.includes('PW_MODE') ? stateAnswer() : '');
   assert.deepEqual(await cleanup(null, [], {exec}), []);
 });
 await run('c3 pod says the folder is still there -> failure', async () => {
-  const exec = s => (s.includes('echo yes') ? 'yes' : '');
+  const exec = s => (s.includes('echo yes') ? 'yes' : s.includes('PW_MODE') ? stateAnswer() : '');
   const problems = await cleanup(null, [], {exec});
   assert.ok(problems.some(p => p.startsWith('still present')));
+});
+
+// (d) the projectOrder step: the real in-pod script, run on a temporary copy of a state file with node (no cluster).
+const root = mkdtempSync(join(tmpdir(), 'pw-state-'));
+// The command is ~8 KB; Git Bash on Windows truncates a `sh -c` argument near that size, so it goes through a file.
+const sh = s => { const f = join(root, 'cmd.sh'); writeFileSync(f, s); return execFileSync('sh', [f], {encoding: 'utf8'}).trim(); };
+const mkState = (name, projectOrder, extra = {}) => {
+  const dir = join(root, name);
+  mkdirSync(join(dir, 'cwd'), {recursive: true});
+  mkdirSync(join(dir, 'sessions'));
+  const file = join(dir, 'pi-web-session-state.json');
+  const o = {version: 1, revision: 7, sessions: {}, projects: {}, ...(projectOrder ? {projectOrder} : {}), readAt: {abc: 123}, ...extra};
+  writeFileSync(file, JSON.stringify(o, null, 2) + '\n', {mode: 0o600});
+  return {dir, file, opts: {state: file, cwdRoot: join(dir, 'cwd'), sessions: join(dir, 'sessions'), lockWaitMs: 300}};
+};
+const pw = id => `/home/node/pi-cwd/pw-${id}`;
+const OWN = '/home/node/pi-cwd/20261211';
+const OTHER = '/home/node/work/some-project';
+const read = f => JSON.parse(readFileSync(f, 'utf8'));
+const hashOf = list => createHash('sha256').update(JSON.stringify(list)).digest('hex');
+const leftoversOf = dir => readdirSync(dir).filter(f => f.endsWith('.tmp') || f.endsWith('.lock'));
+
+await run('d1 run mode removes only this run\'s entry; the rest stays, revision +1, mode 0600, no temp or lock left', async () => {
+  const t = mkState('d1', [pw('rmine'), OWN, pw('rother'), OTHER]);
+  const r = cleanProjectOrder(sh, {mode: 'run', mark: 'pw-rmine', ...t.opts});
+  assert.equal(r.removed, 1);
+  assert.deepEqual(read(t.file).projectOrder, [OWN, pw('rother'), OTHER]);
+  assert.equal(read(t.file).revision, 8);
+  assert.deepEqual(read(t.file).readAt, {abc: 123});
+  assert.equal(statSync(t.file).mode & 0o777, process.platform === 'win32' ? statSync(t.file).mode & 0o777 : 0o600);
+  assert.deepEqual(leftoversOf(t.dir), []);
+  assert.equal(r.hashBefore, r.hashAfter);
+});
+await run('d2 run mode with no such entry changes nothing (same bytes, same revision)', async () => {
+  const t = mkState('d2', [OWN, OTHER]);
+  const before = readFileSync(t.file, 'utf8');
+  const r = cleanProjectOrder(sh, {mode: 'run', mark: 'pw-rmine', ...t.opts});
+  assert.equal(r.removed, 0);
+  assert.equal(readFileSync(t.file, 'utf8'), before);
+});
+await run('d3 leftovers mode removes every pw- test entry, keeps the others byte for byte (hash equal), prints counts only', async () => {
+  const t = mkState('d3', [pw('ra1'), OWN, pw('rb2'), OTHER, pw('rc3')]);
+  const r = cleanProjectOrder(sh, {mode: 'leftovers', ...t.opts});
+  assert.equal(r.removed, 3);
+  assert.deepEqual(read(t.file).projectOrder, [OWN, OTHER]);
+  assert.equal(r.hashBefore, hashOf([OWN, OTHER]));
+  assert.equal(r.hashAfter, r.hashBefore);
+  assert.ok(!JSON.stringify(r).includes('/home/node'), 'the result must not carry paths');
+});
+await run('d4 leftovers --dry-run reports the count and writes nothing', async () => {
+  const t = mkState('d4', [pw('ra1'), OWN]);
+  const before = readFileSync(t.file, 'utf8');
+  const r = cleanProjectOrder(sh, {mode: 'leftovers', dry: true, ...t.opts});
+  assert.equal(r.removed, 1);
+  assert.equal(readFileSync(t.file, 'utf8'), before);
+});
+await run('d5 leftovers leaves an entry whose working directory or session folder exists (a run in progress)', async () => {
+  const t = mkState('d5', [pw('rlive'), pw('rlive2'), pw('rgone')]);
+  mkdirSync(join(t.opts.cwdRoot, 'pw-rlive'));
+  mkdirSync(join(t.opts.sessions, '--home-node-pi-cwd-pw-rlive2--'));
+  const r = cleanProjectOrder(sh, {mode: 'leftovers', ...t.opts});
+  assert.equal(r.removed, 1);
+  assert.equal(r.skippedLive, 2);
+  assert.deepEqual(read(t.file).projectOrder, [pw('rlive'), pw('rlive2')]);
+});
+await run('d6 an entry that mentions pi-cwd/pw- but is not a plain run path is never removed, and is counted', async () => {
+  const odd = '/home/node/pi-cwd/pw-r1/sub dir';
+  const t = mkState('d6', [odd, pw('ra1')]);
+  const r = cleanProjectOrder(sh, {mode: 'leftovers', ...t.opts});
+  assert.equal(r.unrecognised, 1);
+  assert.deepEqual(read(t.file).projectOrder, [odd]);
+});
+await run('d7 the app\'s lock is held -> fails closed after the wait, file and the other holder\'s lock untouched', async () => {
+  const t = mkState('d7', [pw('rmine'), OWN]);
+  mkdirSync(t.file + '.lock');
+  const before = readFileSync(t.file, 'utf8');
+  assert.throws(() => cleanProjectOrder(sh, {mode: 'run', mark: 'pw-rmine', ...t.opts}), /lock/i);
+  assert.equal(readFileSync(t.file, 'utf8'), before);
+  assert.ok(existsSync(t.file + '.lock'), 'a lock that is not ours must stay');
+});
+await run('d8 an unparsable state file -> fails closed, file untouched', async () => {
+  const t = mkState('d8', [pw('rmine')]);
+  writeFileSync(t.file, '{"version":1,');
+  assert.throws(() => cleanProjectOrder(sh, {mode: 'run', mark: 'pw-rmine', ...t.opts}), /./);
+  assert.equal(readFileSync(t.file, 'utf8'), '{"version":1,');
+  assert.deepEqual(leftoversOf(t.dir), []);
+});
+await run('d9 a missing state file -> fails closed (nothing is invented)', async () => {
+  const t = mkState('d9', [pw('rmine')]);
+  rmSync(t.file);
+  assert.throws(() => cleanProjectOrder(sh, {mode: 'run', mark: 'pw-rmine', ...t.opts}), /./);
+  assert.ok(!existsSync(t.file));
+});
+await run('d10 when the last entry goes, projectOrder is left out as the app writes it; unknown keys survive', async () => {
+  const t = mkState('d10', [pw('rmine')], {futureKey: {a: 1}});
+  cleanProjectOrder(sh, {mode: 'run', mark: 'pw-rmine', ...t.opts});
+  const o = read(t.file);
+  assert.ok(!('projectOrder' in o));
+  assert.deepEqual(o.futureKey, {a: 1});
+});
+await run('d11 a state that is not an object / projectOrder not a list -> fails closed', async () => {
+  const t = mkState('d11', [pw('rmine')]);
+  writeFileSync(t.file, JSON.stringify({version: 1, revision: 1, projectOrder: 'x'}));
+  assert.throws(() => cleanProjectOrder(sh, {mode: 'run', mark: 'pw-rmine', ...t.opts}), /./);
+});
+rmSync(root, {recursive: true, force: true});
+
+// (e) teardown wiring
+await run('e1 cleanup removes this run\'s entry as its last step, with this run\'s mark', async () => {
+  const seen = [];
+  const exec = s => { if (s.includes('PW_MODE')) { seen.push(s); return stateAnswer(); } return s.includes('echo yes') ? 'no' : ''; };
+  assert.deepEqual(await cleanup(null, [], {exec}), []);
+  assert.equal(seen.length, 1);
+  assert.ok(seen[0].includes("PW_MODE='run'") && seen[0].includes(`PW_MARK='${MARK}'`));
+});
+await run('e2 the state step fails -> CLEANUP NOT VERIFIED with the manual command', async () => {
+  const exec = s => { if (s.includes('PW_MODE')) throw new Error('lock held'); return s.includes('echo yes') ? 'no' : ''; };
+  const text = (await cleanup(null, [], {exec})).join('\n');
+  assert.ok(/CLEANUP NOT VERIFIED/.test(text) && /state-cleanup\.mjs --run/.test(text) && text.includes(RUN));
+});
+await run('e3 the script reports the entry still there -> failure', async () => {
+  const exec = s => (s.includes('PW_MODE') ? stateAnswer({remaining: 1}) : s.includes('echo yes') ? 'no' : '');
+  assert.ok((await cleanup(null, [], {exec})).some(p => /projectOrder/.test(p)));
+});
+await run('e4 the kept entries changed (hash differs) -> failure', async () => {
+  const exec = s => (s.includes('PW_MODE') ? stateAnswer({hashAfter: 'x'}) : s.includes('echo yes') ? 'no' : '');
+  assert.ok((await cleanup(null, [], {exec})).some(p => /projectOrder/.test(p)));
+});
+await run('e5 the state step is not attempted while folders are still there (the sidebar would add the entry back)', async () => {
+  let called = false;
+  const exec = s => { if (s.includes('PW_MODE')) { called = true; return stateAnswer(); } return s.includes('echo yes') ? 'yes' : ''; };
+  await cleanup(null, [], {exec});
+  assert.equal(called, false);
 });
 console.log(`all ${n} checks passed`);
