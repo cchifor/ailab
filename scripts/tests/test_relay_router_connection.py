@@ -293,9 +293,9 @@ class RouterTrust(unittest.TestCase):
         # canary's codex-2 and claude routes; local: its LAN qwen route. Nothing else.
         self.assertEqual(ceiling["access"], ["api", "subscription", "local"])
         self.assertEqual(ceiling["maxLifetimeSeconds"], 86400)
-        # Per issuer and tenant: the researcher, three canary bindings and four Kubernetes agent slots, each
-        # with a rotation overlap (16), plus 8 headroom for launch retries (owner, 2026-12-04).
-        self.assertEqual(ceiling["maxKeys"], 24)
+        # 48 = 24 agent slots x 2 keys (held + successor), with no other live keys (owner,
+        # 2026-12-13); capacity = floor((maxKeys - other live keys) / 2). See the manifest comment.
+        self.assertEqual(ceiling["maxKeys"], 48)
         budgets = ceiling["workerBudgets"]
         self.assertEqual(set(budgets), {"maxTokens", "maxAuthoritySeconds", "maxRequests"})
         self.assertEqual(budgets["maxAuthoritySeconds"], 120)  # relay#277 comment 120818 D
