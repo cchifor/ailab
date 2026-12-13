@@ -179,7 +179,13 @@ and `dev_worker_codex_model` / `dev_worker_codex_reasoning_effort` (`gpt-6.3-ast
 written as top-level keys into each user's `~/.codex/config.toml` in place and section-aware
 (`ini_file` with no section touches only the region above the first `[table]`, so the
 `[projects.*]` trust tables codex appends and any `[profiles.*]` are never edited). Roll out alone with
-`ansible-playbook dev-workers.yml -t codex`. The reviewer VMs get the same floor from
+`ansible-playbook dev-workers.yml -t codex`. A model bump also changes the estate skills
+(`files/feature-implementation-skill.md`, `files/review-pr-skill.md` name the model), which deploy under
+the `skills` tag, so roll that out with `-t codex,skills`, one host at a time (`--limit dev-worker-N`,
+`--check --diff` first). Merging a bump is itself the fleet rollout: the daily converge (below) applies
+main's full role to every worker at once the next morning. So merge only once the router serves the
+model, and finish the host-by-host converge before that run. After it, see "Codex upgrades and the
+app-server daemon". The reviewer VMs get the same floor from
 `reviewer_codex_version` in `reviewers.yml` (its probe/upgrade tasks carry the `reviewbot` tag, so
 the documented `-t reviewbot` rollout includes them), and reviewer-2's review model is
 `pr_reviewer_llm_model` in its host_vars.
@@ -284,9 +290,14 @@ How a request travels:
    - **Which models a worker may ask for.** `pool-codex` carries an allowlist (the pool setting
      `allow`): the six models the old `dw-gpt-*` routes served (`gpt-6-astra`, `gpt-6-sol`,
      `gpt-6-luna`, `gpt-5.6-sol`, `gpt-5.6-terra` and `gpt-5.6-luna`), plus `gpt-6.3-astra` since
-     2026-12-13. The rollback route `fallback-codex` has the same models in its `models`.
-     A new model also needs adding to each Codex account's models: the router discovers them as
-     client 0.156.1, which upstream's version gate never shows a newer model to.
+     2026-12-13. The rollback route `fallback-codex` carries its own `models` list.
+     A new model also has to be in each Codex account's models. The router refreshes those from
+     upstream's catalog every 30 minutes, replacing any hand edit, and upstream lists a version-gated
+     model only to a client version it serves. So enabling a newer model is an llm-router change, not a
+     config edit (`docs/runbooks/llm-router.md`). Codex also takes the model's metadata from the router's
+     Codex-native catalog (`~/.codex/models_cache.json`, fetched for the CLI's client version even with
+     `api_key_model_discovery = false`). A model missing from it runs on fallback metadata, and every
+     run warns "Model metadata for `<model>` not found".
      - Any other model name gets `400 MODEL_NOT_SUPPORTED` before any upstream call, as before.
      - Even without the allowlist, the accounts' catalogs would bound it.
      - The allowlist keeps the per-key model set explicit if a catalog grows.
@@ -390,8 +401,42 @@ ss -xp | awk -v i="$(ss -xp | grep -F "$s" | grep -v LISTEN | awk '{print $8}' |
 ```
 
 `scripts/validate-codex-fleet.sh` reports `daemon=<version>` next to `codex=` and marks
-`SKEW(cli!=daemon)`. `dev_worker_codex_version` is 0.162.0. The `auth` command was measured
-on 0.160.0, and 0.162.0 is what the daemon updated itself to.
+`SKEW(cli!=daemon)`. `dev_worker_codex_version` is 0.177.4 (gpt-6.3-astra's floor, 2026-12-13). The
+`auth` command was measured on 0.160.0.
+
+**Codex upgrades and the app-server daemon.** A CLI upgrade (a `dev_worker_codex_version` bump) does not
+reach everything at once:
+- `codex exec`, what the cross-validation skills run, starts its own app server. It uses the new CLI and
+  the config's `model` from its next run.
+- A TUI attaches to the managed app-server daemon unless started with `codex --no-daemon`. The daemon
+  runs the session and makes its model requests, so upstream's client-version gate applies to the
+  daemon's version: a TUI on `gpt-6.3-astra` needs a daemon on 0.177.4 or later. A running daemon also
+  keeps the default model, provider and profile files it started with.
+- The role neither restarts the daemon nor manages its package. Codex's own updater, which runs inside a
+  live daemon, installs the latest public release about hourly and restarts it with a 60 s grace,
+  whether TUIs are attached or not. Measured on the workstation 2026-12-13: 0.173.0 → 0.177.4,
+  `trigger: scheduled`, in `~/.codex/app-server-daemon/daemon-updater.stderr.log`. That restart is also
+  what can re-attach a `--yolo` thread under the config's sandbox. `codex app-server daemon restart`
+  re-runs the same package. On 0.177.4 the only manual update is `update --from-cli --yes`, which copies
+  and pins the CLI's build.
+
+After the converge, as each user:
+
+```bash
+codex app-server daemon version   # status, appServerVersion; "not running" = nothing to do
+```
+
+- **No daemon running** (all four workers on 2026-12-13): nothing to restart. The next TUI starts one
+  from the installed package (`readlink ~/.codex/packages/app-server-daemon/current`: 0.167.0 to
+  0.169.0 on the workers that day, below the floor). Minutes later its updater replaces that package and
+  restarts the daemon under the TUI. Start TUIs with `codex --no-daemon` until
+  `codex app-server daemon version` shows 0.177.4 or later.
+- **A daemon running with no client attached** (the `ss -xp` check above): `codex app-server daemon
+  restart` picks up the new default model if `appServerVersion` is at or above the floor. Below the
+  floor, leave it: its updater replaces it within the hour, and with no client the restart interrupts
+  nothing.
+- **A TUI attached:** leave it. It keeps its old model until its owner restarts it at a safe point.
+  Never restart a daemon under an attached TUI.
 
 **Check a worker:** `scripts/validate-codex-fleet.sh dev-worker-3` (or the whole fleet). Router mode
 reports `router(llm-router)`: the key helper must yield a key, then a real `codex exec` goes through
@@ -1341,9 +1386,11 @@ converge. That removes the managed agent files and both blocks; nothing else hol
 ## Daily fleet converge (scheduled, GitOps-true)
 
 Windows Task Scheduler task **ailab-fleet-converge** on the operator workstation runs
-`scripts/fleet-converge-daily.sh` (staged at `~/.ailab-converge/` in WSL) daily at 06:35:
-it fetches + hard-resets a PRISTINE dedicated clone (`~/.ailab-converge/repo`) to
-origin/main and converges every worker in the inventory (full role everywhere; the dw6
+`scripts/fleet-converge-daily.sh` (staged at `~/.ailab-converge/` in WSL) daily at 06:35 workstation
+time (GTB Standard Time: 04:35Z in winter, 03:35Z in summer; a run takes about 5 minutes):
+it fetches + hard-resets a PRISTINE dedicated clone (`~/.ailab-converge/repo`, origin = Gitea) to
+origin/main and converges every worker in the inventory at once, with no `--limit` or `serial`, so
+whatever is merged to the `dev_worker` role is on all workers the next morning (full role everywhere; the dw6
 `--skip-tags herdr` special case went with dev-worker-6's retirement on 2026-09-21). Never converge the fleet from a working checkout — the 2026-09-03
 incident: an earlier ~06:05 job ran from the operator checkout (stale at Aug 31, on a
 dirty WIP branch), reverting merged work every morning. That stale job's scheduler is

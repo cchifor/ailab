@@ -139,11 +139,14 @@ dev_worker_agent_usage_report_path: /usr/local/bin/agent-usage-report
 # floor only keeps the gap small.
 # 0.177.4: gpt-6.3-astra (the latest Astra, owner's default since 2026-12-13) is gated on the client version
 # upstream: measured 2026-12-13 on a ChatGPT login, 0.172.0 refused ("The 'gpt-6.3-astra' model is not
-# supported when using Codex with a ChatGPT account") and 0.177.4 accepted.
+# supported when using Codex with a ChatGPT account") and 0.177.4 accepted. This floor reaches `codex exec`
+# (it runs its own app server). A TUI's model requests come from the managed app-server daemon, whose
+# package codex updates itself and the role does not manage (tasks/codex.yml, runbook dev-workers.md).
 dev_worker_codex_version: "0.177.4"
 # Written as TOP-LEVEL keys into each user's ~/.codex/config.toml (edit-in-place, see codex.yml).
 # Empty string = leave that key unmanaged. The latest Astra (owner, 2026-12-13): bump it with each new Astra,
-# with the CLI floor above, once the router serves it (pool-codex `allow` + the accounts' models).
+# with the CLI floor above. Merge the bump only once the router serves the model (a `codex exec -m <model>`
+# through it answers): merging is the fleet rollout, as the daily converge applies main to every worker.
 dev_worker_codex_model: "gpt-6.3-astra"
 dev_worker_codex_reasoning_effort: "xhigh"
 # `[sandbox_workspace_write] network_access` in each user's ~/.codex/config.toml. Codex's workspace-write
