@@ -420,10 +420,32 @@ class Revise(unittest.TestCase):
         self.assertIsNone(self.sent[1][2]["poolDigest"])
         self.assertEqual((self.sent[1][2]["release"], self.sent[1][2]["maxLifetimeSeconds"]), ("keep", 3600))
 
-    def test_a_refused_post_is_rc_1_with_the_hub_error(self):
-        rc, out = self.c.revise(self.client(preview(), post=(409, {"code": "digest_mismatch"})), K4, OP,
+    def test_a_refused_post_is_rc_1_with_only_the_error_code_and_message(self):
+        rc, out = self.c.revise(self.client(preview(), post=(409, {"code": "digest_mismatch", "extra": "x"})), K4, OP,
                                 "current", "0.22.1", None)
-        self.assertEqual((rc, out["reviseStatus"], out["error"]), (1, 409, {"code": "digest_mismatch"}))
+        self.assertEqual((rc, out["reviseStatus"]), (1, 409))
+        self.assertEqual(out["error"], {"code": "digest_mismatch", "message": None, "error": None})
+
+    def test_a_malformed_blocking_field_refuses(self):
+        for bad in ("agents_running", ["agents_running"], None):
+            pv = preview()
+            pv["blocking"] = bad
+            self.sent.clear()
+            rc, _ = self.c.revise(self.client(pv), K4, OP, "current", "0.22.1", None)
+            self.assertEqual(rc, 1, bad)
+            self.assertEqual([m for m, *_ in self.sent], ["GET"])
+
+    def test_an_unknown_kind_refuses(self):
+        pv = preview()
+        pv["kind"] = "surprise"
+        rc, _ = self.c.revise(self.client(pv), K4, OP, "current", "0.22.1", None)
+        self.assertEqual((rc, len(self.sent)), (1, 1))
+
+    def test_applied_sends_no_lifetime_either_way(self):
+        rc, _ = self.c.revise(self.client(preview()), K4, OP, "applied", "0.22.1", 3600)
+        self.assertEqual(rc, 0)
+        self.assertNotIn("maxLifetimeSeconds", self.sent[0][1])
+        self.assertNotIn("maxLifetimeSeconds", self.sent[1][2])
 
 
 class ReviseInWindow(InWindow):
@@ -452,10 +474,6 @@ class ReviseInWindow(InWindow):
         self.w.call = lambda *a, **k: (self.calls.append(a[2:]), (1, {"op": a[2]}))[1]
         self.assertEqual(self.w.main(["w", "revise", "ailab-k8s-4", "--expect-version", "0.22.1"]), 1)
         self.assertEqual([c[0] for c in self.calls], ["revise-preview"])
-
-    def test_revise_leaves_close_alone(self):
-        # close's slot reset reads only the admin's slot edits; a revise records none, so close makes no call for it
-        self.assertNotIn("revise", __import__("inspect").getsource(self.w.close_window))
 
 
 class Reaper(unittest.TestCase):

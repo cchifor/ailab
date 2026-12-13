@@ -208,6 +208,14 @@ def _coded(rows) -> list:
     return [pick(r, ("code", "message")) for r in rows or [] if isinstance(r, dict)]
 
 
+ERROR_FIELDS = ("code", "message", "error")
+
+
+def _error(body) -> dict | None:
+    """A refused answer, reduced to its code and message: never the whole body."""
+    return pick(body, ERROR_FIELDS) if isinstance(body, dict) else None
+
+
 def preview_summary(pv: dict) -> dict:
     """The preview's safe fields: what an approval creates, both sides, the digests it must echo, what it changes
     (kind, network, running agents) and every warning and blocking refusal."""
@@ -221,19 +229,24 @@ def preview_summary(pv: dict) -> dict:
                               if isinstance(r, dict)],
             "appliedDefinitionRevision": pv.get("appliedDefinitionRevision"),
             "verifiedDefinitionRevision": pv.get("verifiedDefinitionRevision"),
-            "warnings": _coded(pv.get("warnings")), "blocking": _coded(pv.get("blocking"))}
+            "warnings": _coded(pv.get("warnings")), "blocking": _coded(pv.get("blocking")),
+            # the raw shape, so a blocking field that is not a list (or holds a non-object) still refuses
+            "blockingWellFormed": isinstance(pv.get("blocking"), list)
+            and all(isinstance(r, dict) for r in pv["blocking"])}
 
 
 def _preview_path(installation: str, release: str, max_lifetime_s: int | None) -> str:
     path = f"/api/clusters/{installation}/revision?release={release}"
-    return path + (f"&maxLifetimeSeconds={max_lifetime_s}" if max_lifetime_s is not None else "")
+    # `applied` ignores the lifetime (the hub reverts to the applied revision's own), so it is never sent
+    return path + (f"&maxLifetimeSeconds={max_lifetime_s}" if max_lifetime_s is not None and release != "applied"
+                   else "")
 
 
 def revise_preview(c, installation: str, release: str, max_lifetime_s: int | None) -> tuple[int, dict]:
     st, pv = c.api("GET", _preview_path(installation, release, max_lifetime_s))
     out = {"op": "revise-preview", "status": st}
     if st != 200 or not isinstance(pv, dict):
-        out["error"] = pv if isinstance(pv, dict) else None
+        out["error"] = _error(pv)
         return 1, out
     if pv.get("installationId") != installation:
         out["error"] = "the preview is not the pinned installation"
@@ -258,11 +271,13 @@ def revise(c, installation: str, op_id: str, release: str, expect_version: str,
     tv = to.get("versions") or {}
     versions = {tv.get("agent"), tv.get("runtime")}
     problems = []
-    if pv["blocking"]:
-        problems.append("the preview lists blocking refusals")
+    if pv["blocking"] or not pv["blockingWellFormed"]:
+        problems.append("the preview lists blocking refusals (or its blocking field is malformed)")
     if versions != {"v" + expect_version}:
         problems.append(f"the target agent/runtime versions are {sorted(map(str, versions))}, not v{expect_version}")
-    if pv["kind"] is None or any(not isinstance(pv[k], str) or not re.fullmatch(r"[0-9a-f]{64}", pv[k])
+    if pv["kind"] not in ("definition-only", "pool", "policy", "revert"):
+        problems.append("the preview's kind is not a known one")
+    if any(not isinstance(pv[k], str) or not re.fullmatch(r"[0-9a-f]{64}", pv[k])
                                  for k in ("inputDigest", "outputDigest")) \
             or not re.fullmatch(r"[0-9a-f]{64}", str(to.get("releaseDigest"))):
         problems.append("the preview lacks a digest")
@@ -278,7 +293,7 @@ def revise(c, installation: str, op_id: str, release: str, expect_version: str,
     st, ans = c.api("POST", f"/api/clusters/{installation}/revision", body)
     out["reviseStatus"] = st
     if st != 200 or not isinstance(ans, dict):
-        out["error"] = ans if isinstance(ans, dict) else None
+        out["error"] = _error(ans)
         return 1, out
     out["approved"] = pick(ans, REVISE_ANSWER_FIELDS)
     if ans.get("installationId") != installation or ans.get("state") != "approved":
