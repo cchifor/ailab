@@ -18,6 +18,7 @@ import pathlib
 import re
 import unittest
 
+import jinja2
 import yaml
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -131,13 +132,29 @@ class JobTimeout(unittest.TestCase):
         self.assertEqual(fallback, [self.defaults["gitea_runner_job_timeout"]])
 
     def test_the_timeout_is_a_shape_both_parsers_read(self):
-        # act_runner reads a Go duration; the reaper reads whole-number unit terms. tasks/main.yml asserts the
-        # same pattern before config.yaml is written.
-        tasks = (ROLE / "tasks/main.yml").read_text(encoding="utf-8")
-        self.assertIn("gitea_runner_job_timeout is match('^([0-9]+h)?([0-9]+m)?([0-9]+s)?$')", tasks)
+        # act_runner reads a Go duration; the reaper reads whole-number unit terms and refuses 0 and > 7 days.
+        # The role's assert is evaluated here as Ansible would (regex_findall and the match test are
+        # re.findall and re.match there): every inventory value passes it, and what the reaper refuses fails it.
+        tasks = yaml.safe_load((ROLE / "tasks/main.yml").read_text(encoding="utf-8"))
+        task = [t for t in tasks if "gitea_runner_job_timeout" in str(t.get("ansible.builtin.assert", {}).get("that"))]
+        self.assertEqual(len(task), 1, "one assert on gitea_runner_job_timeout in tasks/main.yml")
+        env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+        env.filters["regex_findall"] = lambda v, pat: re.findall(pat, str(v))
+        env.tests["match"] = lambda v, pat: re.match(pat, v) is not None
+
+        def passes(value):
+            ctx = {"gitea_runner_job_timeout": value}
+            for k, tmpl in task[0]["vars"].items():   # task vars, in order (the second uses the first)
+                ctx[k] = env.from_string(tmpl).render(ctx) if "{{" in tmpl else tmpl
+            return all(env.compile_expression(e)(**ctx) for e in task[0]["ansible.builtin.assert"]["that"])
+
         for label, v in effective_vars():
             with self.subTest(vars=label):
-                self.assertRegex(str(v["gitea_runner_job_timeout"]), r"^([0-9]+h)?([0-9]+m)?([0-9]+s)?$")
+                self.assertTrue(passes(v["gitea_runner_job_timeout"]))
+        for good in ("4h30m", "270m", "16200s", "1s", "168h", "167h59m60s"):
+            self.assertTrue(passes(good), good)
+        for bad in ("4.5h", "16200", "0", "0h", "0m0s", "169h", "168h1s", "4h 30m", "2d", "", 16200):
+            self.assertFalse(passes(bad), bad)
 
     def test_cloud_power_drains_past_the_cloud_pools_timeout(self):
         cloud = {**self.defaults, **load(REPO / "ansible/group_vars/cloud_gitea_runners.yml")}

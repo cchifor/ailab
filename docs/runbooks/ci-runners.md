@@ -162,7 +162,10 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
   and CI breaks (**ci-runner-2 hit 100%**). Prunes build cache + unused images + stopped/stale-running
   containers + orphaned networks, with disk-pressure escalation. Retention starts at **24h**, tightens to
   **6h at ≥75%** disk, and is **5h at ≥92%** (plus an actcache trim). No window may go below 5h, because the
-  job timeout is 4h30m (`gitea_runner_job_timeout`; 3h and a 4h floor until ailab#2301). Three things run
+  job timeout is 4h30m (`gitea_runner_job_timeout`; 3h and a 4h floor until ailab#2301). Known limit, a
+  follow-up: every act_runner stop drains a job for only `gitea_runner_shutdown_timeout_min` (10 min), so a
+  long job fetched after the cleanup's idle read is cancelled when the dangling-record heal or the cargo
+  target sweep stops the runner (and so is one in flight at a converge's restart). Three things run
   without a window, each only inside a CONFIRMED idle gap (3 consecutive idle reads, which narrows the
   false idle between steps but does not close it):
   `builder prune -af` when the build cache is over its **40 GB cap** at ≥75% (20 GB until 2026-11-17: it
@@ -320,8 +323,14 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
     cluster's server, agents, load balancer and tools by `k3d.cluster`, or a registry on its own), with their
     anonymous volumes (`docker rm -f -v`). A unit stays whole if any member was created or restarted since
     the boundary or carries a keep label, or if a member shares a user-defined network (not `bridge`) with
-    a container that is not a leftover. Named volumes (`k3d-<cluster>-images`) and networks are left to the
-    existing prunes. Journal: `reap k3d leftover container …`; `last_reaped{kind="container"}` counts them.
+    a container that is not a leftover, by the container's own record or by the network's endpoint list.
+    Immediately before the `rm`, each unit (grouped with any leftover unit on its networks, such as a
+    cluster and its `--registry-use` registry) is read once more: no member the snapshots did not see, none
+    restarted (`StartedAt`, `RestartCount`), no endpoint outside the group on its networks. The race left is
+    a job acting in the one or two docker CLI calls between that read and the `rm`; without a lock on
+    dockerd it cannot be zero. Journal: `k3d leftover … kept: <why> (final check before removal)`.
+    Named volumes (`k3d-<cluster>-images`) and networks are left to the existing prunes. Journal:
+    `reap k3d leftover container …`; `last_reaped{kind="container"}` counts them.
     The limit above applies: a job using an earlier job's cluster only over the network is not seen
     (relay names its clusters and registries per run and recreates them on a clash). Set the var to false
     to put k3d back under the mode; `gitea_runner_reap_mode: off` stops this too.
@@ -329,7 +338,11 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
     MainPID children only. What starves its idle-only prunes is a queue whose gaps between jobs are all
     shorter than the idle confirmation (3 reads 1 s apart), leftover or not (ailab#2301).
   - It refuses outright (`gitea_runner_reap_refused 1`, logged once per reason) if `capacity` is not 1, or
-    the unit's MainPID is missing or not `act_runner`.
+    the unit's MainPID is missing or not `act_runner`, or the job timeout does not parse or is 0 or over 7
+    days (a zero timeout would leave a floor of the 10-min grace alone).
+  - A tick whose wall clock stepped more than 2 s against the monotonic clock, between taking the boundary
+    and a removal, removes nothing and signals nothing (`wall clock stepped …` in the journal,
+    `docker_skipped 1`): docker's timestamps are wall-clock, so a backward step makes new objects look old.
   - Kept, always: the `buildx`/`buildkit` builders, anything matching `gitea_runner_cleanup_infra_exclude_re`
     (ci-runner-1's dsh pin), and anything carrying a label key `ci.keep` or `io.dsh.conductor.image-pin`.
   - On hosts with a co-located GitHub agent, only containers whose compose `working_dir` or a bind mount

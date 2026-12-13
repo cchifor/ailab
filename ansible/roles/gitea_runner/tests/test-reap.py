@@ -64,14 +64,28 @@ d = os.environ["FX"]; a = sys.argv[1:]
 open(os.path.join(d, "docker.log"), "a").write(" ".join(a) + "\n")
 fx = json.load(open(os.path.join(d, "docker.json")))
 def out(x): print(json.dumps(x))
-if a[:1] == ["ps"]: print("\n".join(c["Id"] for c in fx["containers"]))
+def labelled(c, f):
+    k, _, v = f.partition("=")
+    labels = c["Config"]["Labels"] or {}
+    return k in labels and (not v or labels[k] == v)
+if a[:1] == ["ps"]:
+    fl = [a[i + 1][len("label="):] for i, x in enumerate(a) if x == "--filter" and a[i + 1].startswith("label=")]
+    print("\n".join(c["Id"] for c in fx["containers"] if all(labelled(c, f) for f in fl)))
 elif a[:1] == ["inspect"]:
     if fx.get("inspect_fail"): sys.exit(1)
     out([c for c in fx["containers"] if c["Id"] in a[1:]])
 elif a[:2] == ["network", "ls"]: print("\n".join(n["Id"] for n in fx["networks"]))
-elif a[:2] == ["network", "inspect"]: out([n for n in fx["networks"] if n["Id"] in a[2:]])
+elif a[:2] == ["network", "inspect"]: out([n for n in fx["networks"] if n["Id"] in a[2:] or n["Name"] in a[2:]])
 elif a[:2] == ["volume", "ls"]: print("\n".join(v["Name"] for v in fx["volumes"]))
 elif a[:2] == ["volume", "inspect"]: out([v for v in fx["volumes"] if v["Name"] in a[2:]])
+# `then`: once the n-th call starting with `after` has answered, the fixture becomes `set` (a change that
+# lands between two of the reaper's docker calls)
+t = fx.get("then")
+if t and a[:len(t["after"])] == t["after"]:
+    cp = os.path.join(d, "then.calls"); n = (int(open(cp).read()) if os.path.exists(cp) else 0) + 1
+    open(cp, "w").write(str(n))
+    if n == t["n"]:
+        json.dump(dict(fx, **t["set"], then=None), open(os.path.join(d, "docker.json"), "w"))
 '''
 
 
@@ -115,10 +129,10 @@ class Fx:
                 "__MONOTONIC_TIMESTAMP": str(int((boot_s + mono_lag) * 1e6)),
                 "__CURSOR": cursor or f"s=1;i={int(boot_s)}"}
 
-    def docker(self, containers=(), networks=(), volumes=(), inspect_fail=False):
+    def docker(self, containers=(), networks=(), volumes=(), inspect_fail=False, then=None):
         (self.root / "docker.json").write_text(json.dumps(
             {"containers": list(containers), "networks": list(networks), "volumes": list(volumes),
-             "inspect_fail": inspect_fail}))
+             "inspect_fail": inspect_fail, "then": then}))
 
     def env(self, **over):
         e = {"FX": str(self.root), "GITEA_RECLAIM_ENV_FILE": "/nonexistent",
@@ -170,8 +184,8 @@ class Fx:
         return [l for l in self.text("logger.log").splitlines() if l.startswith("would-reap")]
 
 
-def ctr(cid, name, created, started, image="alpine", labels=None, mounts=(), networks=()):
-    return {"Id": cid, "Name": "/" + name, "Created": iso(created),
+def ctr(cid, name, created, started, image="alpine", labels=None, mounts=(), networks=(), restarts=0):
+    return {"Id": cid, "Name": "/" + name, "Created": iso(created), "RestartCount": restarts,
             "State": {"StartedAt": iso(started) if started is not None else "0001-01-01T00:00:00Z"},
             "Config": {"Image": image, "Labels": labels or {}}, "Mounts": list(mounts),
             "NetworkSettings": {"Networks": {n: {} for n in networks}}}
@@ -188,6 +202,11 @@ def k3d(cluster=None, role="registry"):
     if cluster:
         labels["k3d.cluster"] = cluster
     return labels
+
+
+def net(nid, name, members, created=20_000, labels=None):
+    """A user-defined network and its endpoints (the container ids on it that are running)."""
+    return {"Id": nid, "Name": name, "Created": iso(created), "Labels": labels or {}, "Containers": {m: {} for m in members}}
 
 
 def anon(name):
@@ -280,15 +299,20 @@ class BoundaryTests(Base):
         for s, n in (("3h", 10_800), ("4h30m", 16_200), ("270m", 16_200), ("16200s", 16_200), ("16200", 16_200),
                      ("1h0m30s", 3_630)):
             self.assertEqual(mod.parse_duration(s), n, s)
-        for s in ("4.5h", "", "h", "4h 30m", "30ms", "-3h"):
+        for s in ("4.5h", "", "h", "4h 30m", "30ms", "-3h", "0", "0s", "0h", "0h0m0s", "7d1s", "169h", "99999999h"):
             with self.assertRaises(ValueError, msg=s):
                 mod.parse_duration(s)
+        self.assertEqual(mod.parse_duration("7d"), 604_800)    # the cap itself is allowed
+        self.assertEqual(mod.parse_duration("168h"), 604_800)
 
-    def test_an_unparsable_job_timeout_refuses(self):
+    def test_an_unparsable_zero_or_absurd_job_timeout_refuses(self):
+        # zero would make the floor 10 minutes (the grace alone), younger than a live job
         self.fx.add_proc(P + 200, 1, 10)
-        self.fx.run(GITEA_REAP_MODE="enforce", GITEA_RUNNER_JOB_TIMEOUT="4.5h")
-        self.assertEqual(self.fx.kills(), [])
-        self.assertIn("gitea_runner_reap_refused 1", self.fx.prom())
+        for t in ("4.5h", "0", "0h", "8d"):
+            with self.subTest(timeout=t):
+                self.fx.run(GITEA_REAP_MODE="enforce", GITEA_RUNNER_JOB_TIMEOUT=t)
+                self.assertEqual(self.fx.kills(), [])
+                self.assertIn("gitea_runner_reap_refused 1", self.fx.prom())
 
     def test_dead_cursor_is_cleared(self):
         self.fx.journal([[self.fx.entry(49_990)], []])
@@ -498,9 +522,62 @@ class K3dTests(Base):
         c = "relay-e2e185358"
         self.fx.docker(containers=[ctr(i, f"k3d-{c}-{n}", 48_000, 48_100, labels=k3d(c, r), networks=["relay-e2e-185358"])
                                    for i, n, r in (("s0", "server-0", "server"), ("a0", "agent-0", "agent"),
-                                                   ("lb", "serverlb", "loadbalancer"), ("t0", "tools", "noRole"))])
+                                                   ("lb", "serverlb", "loadbalancer"), ("t0", "tools", "noRole"))],
+                       networks=[net("n1", "relay-e2e-185358", ["s0", "a0", "lb", "t0"])])
         self.fx.run()
         self.assertEqual(self.removals(), ["rm -f -v a0 lb s0 t0"])
+        self.assertIn("ps -aq --no-trunc --filter label=k3d.cluster=relay-e2e185358", self.fx.text("docker.log"))
+
+    def test_a_cluster_and_the_registry_on_its_network_go_together(self):
+        # relay's layout: `--registry-use` puts the registry on the cluster's network, so each is an endpoint
+        # on the other's network; checked and removed as one group
+        self.fx.docker(containers=[ctr("s0", "k3d-c-server-0", 30_000, 30_000, labels=k3d("c", "server"), networks=["k3d-c"]),
+                                   ctr("r1", "k3d-reg", 30_000, 30_000, labels=k3d(), networks=["k3d-c", "bridge"])],
+                       networks=[net("n1", "k3d-c", ["s0", "r1"])])
+        self.fx.run()
+        self.assertEqual(self.removals(), ["rm -f -v r1 s0"])
+
+    def test_a_change_after_the_second_snapshot_removes_nothing(self):
+        # the change lands after the second snapshot (its last call is `volume ls`) and before the rm
+        c = "relay-e2e185358"
+        members = [ctr("s0", f"k3d-{c}-server-0", 30_000, 30_000, labels=k3d(c, "server"), networks=["k3d-c"]),
+                   ctr("r1", "k3d-reg", 30_000, 30_000, labels=k3d(), networks=["k3d-c"])]
+        nets = [net("n1", "k3d-c", ["s0", "r1"])]
+        restarted = ctr("r1", "k3d-reg", 30_000, 49_998, labels=k3d(), networks=["k3d-c"], restarts=1)
+        joined = ctr("j1", "job-web", 49_998, 49_998, networks=["k3d-c"])
+        node = ctr("a1", f"k3d-{c}-agent-1", 49_998, None, labels=k3d(c, "agent"))   # created, not started
+        for name, change in (
+                ("a member restarted", {"containers": [members[0], restarted]}),
+                ("a member restarted, same StartedAt shape, RestartCount moved",
+                 {"containers": [members[0], dict(members[1], RestartCount=1)]}),
+                ("a container attached to the network", {"containers": members + [joined],
+                                                         "networks": [net("n1", "k3d-c", ["s0", "r1", "j1"])]}),
+                ("a node joined the cluster", {"containers": members + [node]}),
+                ("the network went away", {"networks": []})):
+            with self.subTest(change=name):
+                for f in ("state.json", "docker.log", "logger.log", "then.calls"):
+                    (self.fx.root / f).unlink(missing_ok=True)
+                self.fx.docker(containers=members, networks=nets, then={"after": ["volume", "ls"], "n": 2, "set": change})
+                self.fx.run()
+                self.assertEqual(self.removals(), [])
+                self.assertIn("k3d leftover k3d cluster relay-e2e185358 + k3d container k3d-reg kept:",
+                              self.fx.text("logger.log"))
+        # the control: the same fixture with no change goes
+        for f in ("state.json", "docker.log", "logger.log", "then.calls"):
+            (self.fx.root / f).unlink(missing_ok=True)
+        self.fx.docker(containers=members, networks=nets)
+        self.fx.run()
+        self.assertEqual(self.removals(), ["rm -f -v r1 s0"])
+
+    def test_an_endpoint_the_container_inventory_missed_keeps_the_unit(self):
+        # the network inventory is read after the container inventory: a container that joined in between is
+        # only an endpoint, and its id is unknown
+        mod, _env = self.fx.load()
+        reg = mod.container_view(ctr("r1", "k3d-reg", 30_000, 30_000, labels=k3d(), networks=["e2e"]))
+        cand, left = mod.k3d_select([reg], [net("n1", "e2e", ["r1", "j-unknown"])], [reg])
+        self.assertEqual((cand, left), ([], {}))
+        cand, left = mod.k3d_select([reg], [net("n1", "e2e", ["r1"])], [reg])
+        self.assertEqual(left, {("container", "k3d-reg"): ("r1",)})
 
     def test_a_cluster_the_current_job_extended_or_restarted_is_kept_whole(self):
         c = "shared"
@@ -608,6 +685,52 @@ class K3dTests(Base):
                                 {"Name": "platform_x", "CreatedAt": iso(20_000), "Labels": {"com.docker.compose.project": "platform"}}])
         self.fx.run(GITEA_REAP_MODE="enforce")
         self.assertEqual(self.removals(), ["rm -f -v r1", "rm -f x1", "volume rm platform_x"])
+
+
+class ClockStepTests(Base):
+    """Docker timestamps are wall-clock: a step between taking the boundary and removing anything means the
+    boundary cannot be trusted, so nothing is removed and no process signalled that tick."""
+
+    def setUp(self):
+        super().setUp()
+        self.fx.journal([[self.fx.entry(49_990)]])
+        self.fx.add_proc(P + 200, 1, 10)
+        self.fx.docker(containers=[ctr("r1", "k3d-reg", 30_000, 30_000, labels=k3d()),
+                                   ctr("x1", "old-leftover", 20_000, 20_000)])
+
+    def run_with_step(self, step, **over):
+        mod, env = self.fx.load(**over)
+        real, calls = mod.time.time, []
+
+        def stepped():
+            calls.append(1)
+            return real() + (0 if len(calls) == 1 else step)   # the first read is the boundary's
+        with mock.patch.dict(os.environ, env), mock.patch("os.kill", side_effect=AssertionError), \
+                mock.patch.object(mod.time, "time", stepped):
+            mod.main()
+
+    def removals(self):
+        return [l for l in self.fx.text("docker.log").splitlines() if l.startswith(("rm ", "network rm ", "volume rm "))]
+
+    def test_a_backward_step_removes_nothing(self):
+        for mode in ("log", "enforce"):
+            with self.subTest(mode=mode):
+                for f in ("state.json", "docker.log", "logger.log", "kill.log"):
+                    (self.fx.root / f).unlink(missing_ok=True)
+                self.run_with_step(-30, GITEA_REAP_MODE=mode)
+                self.assertEqual(self.removals(), [])
+                self.assertEqual(self.fx.kills(), [])
+                self.assertIn("wall clock stepped -30.0s since the boundary was taken", self.fx.text("logger.log"))
+                self.assertIn("gitea_runner_reap_docker_skipped 1", self.fx.prom())
+
+    def test_a_forward_step_removes_nothing(self):
+        self.run_with_step(+30, GITEA_REAP_MODE="enforce")
+        self.assertEqual((self.removals(), self.fx.kills()), ([], []))
+
+    def test_a_steady_clock_removes_as_before(self):
+        self.run_with_step(+1, GITEA_REAP_MODE="enforce")   # within the 2 s tolerance
+        self.assertEqual(self.removals(), ["rm -f -v r1", "rm -f x1"])
+        self.assertNotEqual(self.fx.kills(), [])
 
 
 class AdoptionAndBeaconTests(Base):

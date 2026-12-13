@@ -200,10 +200,14 @@ gitea_runner_reap_keep_label_re: '^(io\.dsh\.conductor\.image-pin|ci\.keep)$'
 # units (one cluster's server, agents, load balancer and tools; or a registry on its own), with their
 # anonymous volumes (`docker rm -f -v`). A unit is kept whole if any member is not a leftover (the current
 # job created, restarted or extended it, or it carries a keep label) or shares a user-defined network with
-# a container that is not one. Named volumes (k3d-<cluster>-images) and networks are left to the existing
-# prunes. The residual risk is the reaper's own: a job that uses an earlier job's k3d cluster or registry
-# only over the network, never touching its containers. relay names both per run and recreates them on a
-# name clash. false = k3d follows gitea_runner_reap_mode like everything else; mode `off` stops this too.
+# a container that is not one. Immediately before the rm the unit is read once more (no new member, none
+# restarted, no endpoint outside it on its networks); a job acting in the one or two docker calls between
+# that read and the rm is the race left, which only a lock on dockerd would close. Nothing is removed in a
+# tick whose wall clock stepped (docker timestamps are wall-clock). Named volumes (k3d-<cluster>-images) and
+# networks are left to the existing prunes. The residual risk is the reaper's own: a job that uses an earlier
+# job's k3d cluster or registry only over the network, never touching its containers. relay names both per
+# run and recreates them on a name clash. false = k3d follows gitea_runner_reap_mode like everything else;
+# mode `off` stops this too.
 gitea_runner_reap_k3d_orphans: true
 
 # Health beacon → node_exporter textfile collector (its OWN file/metrics; does NOT collide with the

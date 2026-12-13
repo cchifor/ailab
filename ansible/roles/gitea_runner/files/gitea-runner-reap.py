@@ -32,7 +32,14 @@ job left behind (a cancelled job never runs its teardown) is REMOVED in `log` mo
 anonymous volumes (`docker rm -f -v`), on the same boundary and the same two agreeing snapshots as
 `enforce`. Only whole units go (a cluster's nodes, load balancer and tools; or a registry on its own),
 and a unit is kept if any member is not a leftover or shares a user-defined network with a container
-that is not one (see k3d_select). This runs on the reclaim tick, before its busy gate.
+that is not one (see k3d_select). Right before its `rm`, each unit (with any unit on its networks) is
+checked once more: no member added, none restarted, no endpoint outside it on its networks
+(k3d_final_check). The window that remains is the time from those reads to the `rm`, one or two docker
+CLI round trips: without a lock on dockerd it cannot be zero. This runs on the reclaim tick, before its
+busy gate.
+
+Nothing is removed, and no process signalled, if the wall clock stepped by more than 2 s against the
+monotonic clock between taking the boundary and the removal (clock_ok): docker timestamps are wall-clock.
 """
 import datetime
 import json
@@ -149,17 +156,52 @@ def over_deadline():
     return time.monotonic() - T0 > DEADLINE_SEC
 
 
+# Docker and the journal timestamp in wall-clock time, and the boundary is taken from the wall clock once
+# per tick. If the wall clock steps during the tick (NTP, a manual date, a VM resume), a backward step
+# larger than the 5 s margin makes the current job's new objects look older than the boundary, and a
+# forward step moves the timeout floor early. A slew moves both clocks alike; only a step shows here.
+CLOCK_STEP_MAX_SEC = 2.0
+CLOCK0 = None
+
+
+def clock_mark():
+    global CLOCK0
+    CLOCK0 = (time.time(), time.monotonic())
+
+
+def clock_ok(what):
+    """False, logged, if the wall clock moved against the monotonic clock by more than CLOCK_STEP_MAX_SEC
+    since the boundary was taken: the caller removes nothing this tick (fail closed)."""
+    if CLOCK0 is None:
+        return True
+    step = (time.time() - CLOCK0[0]) - (time.monotonic() - CLOCK0[1])
+    if abs(step) <= CLOCK_STEP_MAX_SEC:
+        return True
+    log(f"wall clock stepped {step:+.1f}s since the boundary was taken: {what} skipped this tick (fail closed)")
+    ERRORS.append(f"clock step {step:+.1f}s")
+    return False
+
+
+MAX_JOB_TIMEOUT_SEC = 7 * 86400
+
+
 def parse_duration(s):
-    """Whole seconds, or whole-number unit terms in a row: `3h`, `4h30m`, `270m`, `16200s`. The job timeout
-    is also act_runner's (a Go duration), so `4h30m` must parse here as it does there: the single-term
-    parser this replaced refused it, and a refusal turns the whole reaper off. A fraction (`4.5h`) or a
-    Go-only unit (`ms`) is refused rather than guessed; tasks/main.yml rejects those before they ship."""
+    """The job timeout in seconds: whole seconds, or whole-number unit terms in a row (`3h`, `4h30m`, `270m`,
+    `16200s`). It is also act_runner's (a Go duration), so `4h30m` must parse here as it does there: the
+    single-term parser this replaced refused it. A fraction (`4.5h`) or a Go-only unit (`ms`) is refused
+    rather than guessed, and so is a value outside 1 s .. 7 days: a zero timeout would make the floor ten
+    minutes, which is younger than a live job. A refusal turns the whole reaper off (fail closed);
+    tasks/main.yml rejects the same values before they ship."""
     t = str(s).strip()
     if re.fullmatch(r"\d+", t):
-        return int(t)
-    if not re.fullmatch(r"(\d+[dhms])+", t):
+        n = int(t)
+    elif re.fullmatch(r"(\d+[dhms])+", t):
+        n = sum(int(k) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[u] for k, u in re.findall(r"(\d+)([dhms])", t))
+    else:
         raise ValueError(f"unparsable duration {s!r}")
-    return sum(int(n) * {"d": 86400, "h": 3600, "m": 60, "s": 1}[u] for n, u in re.findall(r"(\d+)([dhms])", t))
+    if not 0 < n <= MAX_JOB_TIMEOUT_SEC:
+        raise ValueError(f"job timeout {s!r} is outside 1s..7d")
+    return n
 
 
 def rfc3339(ts, never_ok=False):
@@ -439,6 +481,7 @@ def container_view(c):
         "id": c.get("Id", ""), "name": (c.get("Name") or "").lstrip("/"), "image": cfgd.get("Image", ""),
         "created": rfc3339(c.get("Created")),
         "started": rfc3339((c.get("State") or {}).get("StartedAt"), never_ok=True),
+        "started_raw": (c.get("State") or {}).get("StartedAt"), "restarts": c.get("RestartCount"),
         "labels": labels, "project": labels.get("com.docker.compose.project"),
         "service": labels.get("com.docker.compose.service"),
         "workdir_attr": under_workdir(labels.get("com.docker.compose.project.working_dir"))
@@ -507,37 +550,114 @@ def k3d_unit(c):
     return ("cluster", cluster) if isinstance(cluster, str) and cluster else ("container", c["name"])
 
 
-def k3d_select(containers, cand_c):
+def k3d_nets(containers, networks):
+    """{container id: the user-defined networks it is on}, from its own record AND from each network's
+    endpoint list. The inventories are taken moments apart, so a container that joined a network in between
+    shows only as an endpoint; its id may not even be in the container inventory."""
+    on = {c["id"]: set(c["networks"]) for c in containers}
+    for n in networks:
+        for cid in n["Containers"]:
+            on.setdefault(cid, set()).add(n["Name"])
+    return {cid: ns - DEFAULT_NETWORKS for cid, ns in on.items()}
+
+
+def k3d_select(containers, networks, cand_c):
     """(cand_c minus the members of every k3d unit that is kept, {unit: sorted member ids} of the units that
     are leftovers as a whole). A unit is a leftover only when EVERY member is a candidate (created and last
     started before E, not kept by label or the infra regex) and no member shares a user-defined network with
-    a container that is not a candidate. The first rule keeps a cluster the current job extended
-    (`k3d node create`) or restarted (`k3d cluster start`); the second keeps a cluster or registry the
-    current job attached a container to (`--registry-use`, `docker network connect`). A kept unit keeps
-    whatever shares a network with it in turn, so the rules are applied until nothing changes. The default
-    networks do not count: every plain container is on `bridge`."""
+    a container that is not a candidate (an endpoint the container inventory has not seen counts as one).
+    The first rule keeps a cluster the current job extended (`k3d node create`) or restarted (`k3d cluster
+    start`); the second keeps a cluster or registry the current job attached a container to
+    (`--registry-use`, `docker network connect`). A kept unit keeps whatever shares a network with it in
+    turn, so the rules are applied until nothing changes. The default networks do not count: every plain
+    container is on `bridge`."""
     cand_ids = {c["id"] for c in cand_c}
+    on = k3d_nets(containers, networks)
     units = {}
     for c in containers:
         u = k3d_unit(c)
         if u:
             units.setdefault(u, []).append(c)
-    keep = {c["id"] for c in containers if c["id"] not in cand_ids}
+    keep = {cid for cid in on if cid not in cand_ids}
     changed = True
     while changed:
         changed = False
-        live_nets = {n for c in containers if c["id"] in keep for n in c["networks"]} - DEFAULT_NETWORKS
+        live_nets = {n for cid in keep for n in on.get(cid, ())}
         for members in units.values():
             ids = {m["id"] for m in members}
             if ids <= keep:
                 continue
-            if ids & keep or any(set(m["networks"]) & live_nets for m in members):
+            if ids & keep or any(on[m["id"]] & live_nets for m in members):
                 keep |= ids
                 changed = True
     leftovers = {u: tuple(sorted(m["id"] for m in members)) for u, members in units.items()
                  if not {m["id"] for m in members} & keep}
     kept = {m["id"] for u, members in units.items() if u not in leftovers for m in members}
     return [c for c in cand_c if c["id"] not in kept], leftovers
+
+
+def k3d_groups(leftovers, containers, networks):
+    """The leftover units joined into groups by shared user-defined networks, [(units, ids, nets)]: a cluster
+    and the registry attached to it are endpoints on each other's network, so they are checked and removed
+    together, in one call."""
+    on = k3d_nets(containers, networks)
+    groups = []
+    for u, ids in sorted(leftovers.items()):
+        g = [{u}, set(ids), set().union(*(on.get(i, set()) for i in ids))]
+        for other in [o for o in groups if o[2] & g[2]]:
+            groups.remove(other)
+            g = [g[0] | other[0], g[1] | other[1], g[2] | other[2]]
+        groups.append(g)
+    return sorted((sorted(us), tuple(sorted(ids)), tuple(sorted(nets))) for us, ids, nets in groups)
+
+
+def k3d_final_check(units, ids, nets, prev, e_epoch):
+    """None when the group may be removed NOW, else why not. Runs immediately before its `docker rm`, because
+    by then the second snapshot is a whole inventory old, and a job could have restarted a member, added
+    one, or attached a container to its network since. Membership first, then the networks, then the
+    members themselves, so the last read is the one closest to the rm. What is left is the time between
+    these reads and the rm (one or two docker CLI round trips, where the snapshots alone left a whole pass):
+    nothing short of a lock on dockerd closes it."""
+    want = set(ids)
+    for ukind, uname in units:
+        if ukind != "cluster":
+            continue
+        out = run([DOCKER, "ps", "-aq", "--no-trunc", "--filter", f"label=k3d.cluster={uname}"], timeout=10)
+        if out is None:
+            return f"listing k3d cluster {uname} failed"
+        if set(out.split()) - want:
+            return f"k3d cluster {uname} has a member the snapshots did not see"
+    if nets:
+        raw = run([DOCKER, "network", "inspect"] + list(nets), timeout=10)
+        try:
+            items = json.loads(raw) if raw is not None else None
+        except ValueError:
+            items = None
+        if not isinstance(items, list) or not all(isinstance(n, dict) and valid_network(n) for n in items) \
+                or sorted(n["Name"] for n in items) != sorted(nets):
+            return "a network of the group did not inspect"
+        for n in items:
+            if set(n["Containers"]) - want:
+                return f"network {n['Name']} has an endpoint outside the group"
+    raw = run([DOCKER, "inspect"] + list(ids), timeout=10)
+    try:
+        items = json.loads(raw) if raw is not None else None
+    except ValueError:
+        items = None
+    if not isinstance(items, list) or not all(isinstance(c, dict) and valid_container(c) for c in items) \
+            or sorted(c["Id"] for c in items) != sorted(ids):
+        return "a member did not inspect"
+    for c in map(container_view, items):
+        p = prev[c["id"]]
+        if (c["started_raw"], c["restarts"]) != (p["started_raw"], p["restarts"]):
+            return f"{c['name']} was (re)started since the snapshot"
+        if c["created"] is None or c["started"] is None or not (c["created"] < e_epoch and c["started"] < e_epoch):
+            return f"{c['name']} is not older than the boundary"
+        if keep_by_label(c["labels"]) or k3d_unit(c) not in units:
+            return f"{c['name']} changed labels"
+        if (set(c["networks"]) - DEFAULT_NETWORKS) - set(nets):
+            return f"{c['name']} joined a network since the snapshot"
+    return None
 
 
 def docker_candidates(e_epoch, b_epoch, snapshot):
@@ -557,7 +677,7 @@ def docker_candidates(e_epoch, b_epoch, snapshot):
             continue  # a co-located GitHub agent's container (or unknown): never ours to touch
         cand_c.append(c)
     # k3d unit veto, like the compose project veto above: part of a kept unit is never a candidate.
-    cand_c, k3d = k3d_select(containers, cand_c)
+    cand_c, k3d = k3d_select(containers, networks, cand_c)
     cand_ids = {c["id"] for c in cand_c}
     survivors = [c for c in containers if c["id"] not in cand_ids]
     used_nets = {n for c in survivors for n in c["networks"]}
@@ -713,13 +833,15 @@ def run_pass(st, kind_of_pass, e_boot, b_boot, bt, now, now_boot, mainpid):
     procs, truncated = process_candidates(mainpid, e_boot)
     counts["process"] = len(procs)
     if MODE == "enforce":
-        reaped["process"] = reap_processes(procs, now_boot)
+        if clock_ok("process signals"):
+            reaped["process"] = reap_processes(procs, now_boot)
     else:
         for pid, start, cpu in procs:
             log(f"would-reap process pid={pid} age={int(now_boot - start)}s {proc_label(pid)} {tag}")
             remember(st, "process", f"{pid}:{start}", f"pid {pid}", now, cpu=cpu)
     docker_skipped, snapshot = False, None
     k3d_on = MODE == "enforce" or K3D_ORPHANS
+    groups, prev = [], {}
     try:
         if over_deadline():
             raise Incomplete("deadline")
@@ -730,29 +852,47 @@ def run_pass(st, kind_of_pass, e_boot, b_boot, bt, now, now_boot, mainpid):
         if not k3d_on:
             k3d = {}
         if MODE == "enforce" or k3d:
-            a_c, a_n, a_v, a_k3d = docker_candidates(e_epoch, b_epoch, docker_snapshot())
+            again = docker_snapshot()
+            a_c, a_n, a_v, a_k3d = docker_candidates(e_epoch, b_epoch, again)
             if MODE == "enforce":
                 keep = {("container", c["id"]) for c in a_c} | {(o["kind"], o["id"]) for o in a_n + a_v}
                 cand_c = [c for c in cand_c if ("container", c["id"]) in keep]
                 cand_n, cand_v = [[o for o in grp if (o["kind"], o["id"]) in keep] for grp in (cand_n, cand_v)]
-            # a unit goes only when both snapshots call it a leftover with the same members
+            # a unit goes only when both snapshots call it a leftover with the same members, and then only
+            # after a final check of its own (k3d_final_check) against the second snapshot
             k3d = {u: ids for u, ids in k3d.items() if a_k3d.get(u) == ids}
+            groups = k3d_groups(k3d, again[0], again[1])
+            prev = {c["id"]: c for c in again[0]}
     except Incomplete as e:
         docker_skipped = True
         log(f"docker part of the {kind_of_pass} pass skipped (fail closed): {e}")
-        cand_c, cand_n, cand_v, k3d = [], [], [], {}
-    # A k3d leftover goes with its anonymous volumes (`rm -v`), so those are not volume candidates of their own.
+        cand_c, cand_n, cand_v, k3d, groups = [], [], [], {}, []
+    # A k3d leftover goes only by the k3d path below, with its anonymous volumes (`rm -v`): neither it nor
+    # those volumes are candidates of their own, whatever its final check says.
     k3d_ids = {i for ids in k3d.values() for i in ids}
     k3d_vols = {v for c in cand_c if c["id"] in k3d_ids for v in c["volumes"]}
     cand_v = [v for v in cand_v if not (v["anonymous"] and v["id"] in k3d_vols)]
     counts.update(container=len(cand_c), network=len(cand_n), volume=len(cand_v))
-    by_id = {c["id"]: c for c in cand_c}
-    for (ukind, uname), ids in sorted(k3d.items()):
+    for units, ids, nets in groups:
+        what = " + ".join(f"k3d {k} {n}" for k, n in units)
+        why = k3d_final_check(units, ids, nets, prev, e_epoch)
+        if why is None and not clock_ok(f"removing {what}"):
+            docker_skipped = True
+            break
+        if why is not None:
+            log(f"k3d leftover {what} kept: {why} (final check before removal) {tag}")
+            continue
+        ok = run([DOCKER, "rm", "-f", "-v"] + list(ids), timeout=30) is not None
+        # logged after the rm, not before: every log line is a process spawn inside the race window
         for i in ids:
-            log(f"reap k3d leftover container {by_id[i]['name']} ({by_id[i]['image']}) of k3d {ukind} {uname} {tag}")
-        if run([DOCKER, "rm", "-f", "-v"] + list(ids), timeout=30) is not None:
+            log(f"reap k3d leftover container {prev[i]['name']} ({prev[i]['image']}) of {what} {tag}"
+                + ("" if ok else " FAILED"))
+        if ok:
             reaped["container"] += len(ids)
     cand_c = [c for c in cand_c if c["id"] not in k3d_ids]
+    if MODE == "enforce" and (cand_c or cand_n or cand_v) and not clock_ok("docker removals"):
+        docker_skipped = True
+        cand_c, cand_n, cand_v = [], [], []
     if MODE == "enforce":
         for c in cand_c:
             log(f"reap container {c['name']} ({c['image']}) {tag}")
@@ -779,6 +919,7 @@ def run_pass(st, kind_of_pass, e_boot, b_boot, bt, now, now_boot, mainpid):
 
 def main():
     mode_num = {"off": 0, "log": 1, "enforce": 2}.get(MODE)
+    clock_mark()  # with `now` and btime below: every removal re-checks the wall clock against this (clock_ok)
     now = float(NOW_OVERRIDE) if NOW_OVERRIDE else time.time()
     st = load_state()
     if mode_num is None:
