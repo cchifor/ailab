@@ -15,9 +15,13 @@ registry_zot_sha256:
     amd64: "1f6bab0b9eee426d0785de701ff510df5c02bdb8d7287494a582634abfc5d638"
   v2.1.24:
     amd64: "7492e83683ed74ec5ca1b62217a96d0f1ed281b78d13249fabffed4d4dabb1fa"
-# Replacing the binary restarts zot, and every start re-parses the whole store (7-19 min registry outage). Like
-# registry_zot_config_allow_restart, it is an explicit opt-in: the play FAILS when the installed binary is not the
-# pinned version's, unless this is true (`-e registry_zot_allow_binary_change=true`, in a quiet window).
+# Replacing the binary restarts zot. A start re-parses every repo whose index.json is newer than its metaDB record;
+# zot v2.1.23's GC rewrites every index.json each pass, so a restart on it re-parses the whole store (~25-30 min at
+# 187 repos / 68k manifests) unless retention dry-run has been on for about an hour first (then pushes leave the busy
+# repos fresh and the parse takes seconds to minutes; keep `-e registry_zot_retention_dry_run=true` on the binary-change
+# apply). v2.1.24's GC writes index.json only when it changed. Like registry_zot_config_allow_restart, it is an
+# explicit opt-in: the play FAILS when the installed binary is not the pinned version's, unless this is true
+# (`-e registry_zot_allow_binary_change=true`, in a quiet window).
 registry_zot_allow_binary_change: false
 registry_zot_hostname: "registry.chifor.me"
 registry_zot_port: 443                  # bind 443 directly (systemd grants CAP_NET_BIND_SERVICE)

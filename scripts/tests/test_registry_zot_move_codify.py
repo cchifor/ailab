@@ -5,8 +5,9 @@ Subject: ansible/group_vars/registry.yml, ansible/roles/registry_zot/{defaults/m
 templates/config.json.j2}.
 
   1. the registry group's values ARE the live state: the strive retention hold (100000 / 87600h), and no binary
-     pin (the role default v2.1.24 is the installed binary since the 2026-12 upgrade window). The retention dry run ended on 2026-11-29 by owner
-     decision, so the group no longer overrides registry_zot_retention_dry_run and the render prunes;
+     pin (the role default v2.1.24 is the pinned binary, installed by the binary-change apply right after this
+     merges). The retention dry run ended on 2026-11-29 by owner decision, so the group no longer overrides
+     registry_zot_retention_dry_run and the render prunes;
   2. the binary-change guard: an unpinned version fails, matching bytes pass, an upgrade or a downgrade fails
      without registry_zot_allow_binary_change and passes with it, a first install passes; get_url verifies the
      checksum from the same map. (The guard's input comes from `stat`, which also runs in --check mode.)
