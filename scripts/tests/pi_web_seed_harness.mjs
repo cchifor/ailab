@@ -2,7 +2,8 @@
 // files of an agent dir and a seed dir and prints what the seed WOULD write, so a test can publish only some of the
 // writes: a crash between them.
 //   node pi_web_seed_harness.mjs <seed-config.mjs> <agentDir> <seedDir>
-//   -> {"models": {...}, "settings": {...}, "pendingState": {...}, "finalState": {...}}
+//   -> {"models": {...}, "settings": {...}, "subagentConfig": {...}|null, "agentsSettings": {...}|null,
+//       "pendingState": {...}, "finalState": {...}, "notes": [...]}
 import { pathToFileURL } from "node:url";
 
 const [script, agentDir, seedDir] = process.argv.slice(2);

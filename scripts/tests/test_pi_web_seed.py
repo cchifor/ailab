@@ -34,6 +34,11 @@ def run_seed(agent_dir):
                           capture_output=True, text=True, timeout=60)
 
 
+def owner_notes(out):
+    """The seed's lines about restriction keys that are the owner's (changed, removed, or there before the seed)."""
+    return [l for l in out.splitlines() if l.startswith("seed-config: ") and "owner" in l]
+
+
 @unittest.skipUnless(NODE, "node is not on PATH")
 class SeedMerge(unittest.TestCase):
     def setUp(self):
@@ -386,10 +391,14 @@ class SeedLists(unittest.TestCase):
         self.agent.mkdir(parents=True, exist_ok=True)
         (self.agent / "models.json").write_text(json.dumps(p["models"]), encoding="utf-8")
         self.state(p["pendingState"])
-        if boundary in ("settings", "config"):
+        if boundary in ("settings", "config", "agents"):
             self.settings(p["settings"])
-        if boundary == "config" and p["subagentConfig"] is not None:
+        if boundary in ("config", "agents") and p["subagentConfig"] is not None:
             self.config(p["subagentConfig"])
+        if boundary == "agents" and p["agentsSettings"] is not None:
+            path = self.agent / "agents" / "settings.json"
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text(json.dumps(p["agentsSettings"]), encoding="utf-8")
 
     def test_double_crash_during_rollback_keeps_ownership(self):
         # Install crashes after settings; the rollback (defaults drop the extension) crashes after its pending write.
@@ -613,6 +622,286 @@ class SeedSubagents(SeedLists):
                 self.boot()
                 self.assertEqual(self.config(), {"globalConcurrencyLimit": 2})
 
+    # Minor 3 (byte-equality identity): a restriction the owner, or the model through its write tool, changed or
+    # removed is the owner's from then on, silently. The seed now names each such key in its log, never its value.
+    def test_owner_restriction_keys_logged_by_name_only(self):
+        self.seed_config(self.CONFIG)
+        self.overrides({"claude-code": {"disabled": True}, "researcher": {"disabled": True}})
+        r = self.boot()
+        self.assertNotIn("owner", r.stdout + r.stderr)            # all managed: nothing to report
+        c = self.config()
+        c["globalConcurrencyLimit"] = 77                          # a model edit looks the same as an owner's
+        del c["disabledFeatures"]
+        self.config(c)
+        s = self.settings()
+        s["subagents"]["agentOverrides"]["claude-code"] = {"disabled": False, "note": "VALUE-MARK-1"}
+        self.settings(s)
+        r = self.boot()
+        out = r.stdout + r.stderr
+        lines = owner_notes(r.stdout)
+        self.assertTrue(any("globalConcurrencyLimit" in l and "differs" in l for l in lines), out)
+        self.assertTrue(any("disabledFeatures" in l and "removed" in l for l in lines), out)
+        self.assertTrue(any('"claude-code"' in l and "differs" in l for l in lines), out)
+        self.assertFalse(any("researcher" in l for l in lines), out)     # still managed
+        self.assertFalse(any("maxActiveAsyncRunsPerSession" in l for l in lines), out)
+        self.assertFalse(any("77" in l or "false" in l for l in lines), lines)           # key names, never values
+        self.assertNotIn("VALUE-MARK-1", out)
+        # the edits stay the owner's on the next boot, and are named again
+        r = self.boot()
+        self.assertEqual(self.config()["globalConcurrencyLimit"], 77)
+        self.assertTrue(any("globalConcurrencyLimit" in l for l in owner_notes(r.stdout)), r.stdout)
+
+    def test_owner_value_present_before_the_seed_is_logged(self):
+        # No state file: a key already there with another value was never the seed's.
+        self.config({"globalConcurrencyLimit": 9})
+        self.seed_config(self.CONFIG)
+        r = self.boot()
+        self.assertEqual(self.config()["globalConcurrencyLimit"], 9)
+        lines = owner_notes(r.stdout)
+        self.assertTrue(any("globalConcurrencyLimit" in l and "differs" in l for l in lines), r.stdout)
+        self.assertFalse(any("9" in l for l in lines), lines)
+
+
+class SeedAgentsSettings(unittest.TestCase):
+    """~/.pi/agent/agents/settings.json, the switch and limits of pi-web's built-in `Agent` tool (ADR 0048). The seed
+    manages its keys one by one like the subagent config (R19), with three rules of its own: pi-web reads the file with
+    a plain JSON.parse and treats any failure as "built-in subagents off", so the seed writes strict JSON, keeps
+    `version: 1`, and leaves a file it cannot read the way pi-web does (or with another version) untouched, logged by
+    name. `builtInEnabled` is NOT seeded: it stays the owner's switch in Settings > Agents."""
+
+    # The helpers of the classes above, without re-running their tests.
+    setUp, tearDown, boot, settings, state, plan, crash_after = (
+        SeedLists.setUp, SeedLists.tearDown, SeedLists.boot, SeedLists.settings, SeedLists.state, SeedLists.plan,
+        SeedLists.crash_after)
+    config = SeedSubagents.config
+
+    def agents_path(self):
+        return self.agent / "agents" / "settings.json"
+
+    def agents(self, value=None, raw=None):
+        path = self.agents_path()
+        if value is None and raw is None:
+            return json.loads(path.read_text(encoding="utf-8"))
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(raw if raw is not None else json.dumps(value, indent=2), encoding="utf-8")
+
+    def seed_agents(self, value):
+        path = self.seed / "agents.settings.json"
+        if value is None:
+            path.unlink(missing_ok=True)
+        else:
+            path.write_text(json.dumps(value), encoding="utf-8")
+
+    def test_fresh_volume_gets_the_limit_and_version(self):
+        self.boot()
+        raw = self.agents_path().read_text(encoding="utf-8")
+        self.assertFalse(raw.startswith("﻿"))
+        self.assertEqual(json.loads(raw), {"version": 1, "maxConcurrent": 2})   # strict JSON, as pi-web parses it
+        self.assertNotIn("builtInEnabled", raw)
+        self.assertEqual(self.state()["lists"]["agents-settings"], [{"key": "maxConcurrent", "value": 2}])
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(self.agents_path().stat().st_mode), 0o600)
+
+    def test_live_upgrade_keeps_the_ui_switch_the_owners(self):
+        # The live volume: the seed ran before (a state file without this list), and pi-web's own setter wrote the file.
+        self.seed_agents(None)
+        self.boot()
+        self.assertFalse(self.agents_path().exists())
+        self.agents(raw='{\n  "version": 1,\n  "builtInEnabled": true\n}')
+        self.seed_agents({"maxConcurrent": 2})
+        self.boot()
+        self.assertEqual(self.agents(), {"version": 1, "builtInEnabled": True, "maxConcurrent": 2})
+        st = self.state()
+        self.assertEqual(st["lists"]["agents-settings"], [{"key": "maxConcurrent", "value": 2}])
+        self.assertNotIn("builtInEnabled", json.dumps(st))
+        # the owner switches it off in the UI: the seed never turns it back on
+        a = self.agents(); a["builtInEnabled"] = False; self.agents(a)
+        self.boot()
+        self.assertIs(self.agents()["builtInEnabled"], False)
+
+    def test_unknown_keys_and_key_order_kept(self):
+        self.agents({"version": 1, "disabledBuiltIns": ["plan"], "builtInEnabled": True})
+        self.boot()
+        self.assertEqual(list(self.agents()), ["version", "disabledBuiltIns", "builtInEnabled", "maxConcurrent"])
+        self.assertEqual(self.agents()["disabledBuiltIns"], ["plan"])
+
+    def test_missing_version_is_written_as_1(self):
+        self.agents({"builtInEnabled": True})
+        self.boot()
+        self.assertEqual(self.agents(), {"version": 1, "builtInEnabled": True, "maxConcurrent": 2})
+
+    def test_managed_value_upgraded_when_the_seed_changes(self):
+        self.boot()
+        self.seed_agents({"maxConcurrent": 3})
+        self.boot()
+        self.assertEqual(self.agents()["maxConcurrent"], 3)
+        self.seed_agents({})
+        self.boot()                                          # the seed drops its key: it goes
+        self.assertEqual(self.agents(), {"version": 1})
+
+    def test_model_or_owner_edit_kept_and_logged(self):
+        self.boot()
+        a = self.agents(); a["maxConcurrent"] = 17; self.agents(a)   # e.g. the model, through its write tool
+        self.seed_agents({"maxConcurrent": 3})
+        r = self.boot()
+        self.assertEqual(self.agents()["maxConcurrent"], 17)
+        self.assertEqual(self.state()["lists"]["agents-settings"], [])
+        lines = owner_notes(r.stdout)
+        self.assertTrue(any("agents/settings.json" in l and "maxConcurrent" in l and "differs" in l for l in lines),
+                        r.stdout + r.stderr)
+        self.assertFalse(any("17" in l for l in lines), lines)
+
+    def test_owner_removal_sticks_and_is_logged(self):
+        self.boot()
+        a = self.agents(); del a["maxConcurrent"]; self.agents(a)
+        r = self.boot()
+        self.assertNotIn("maxConcurrent", self.agents())
+        self.assertTrue(any("maxConcurrent" in l and "removed" in l for l in owner_notes(r.stdout)), r.stdout)
+        self.assertEqual(self.state()["removed"]["agents-settings"], ["maxConcurrent"])
+
+    def test_missing_or_empty_file_restores_the_limit(self):
+        for how in ("delete", "empty"):
+            with self.subTest(how=how):
+                self.tearDown(); self.setUp()
+                self.boot()
+                path = self.agents_path()
+                path.unlink() if how == "delete" else path.write_text("", encoding="utf-8")
+                self.boot()
+                self.assertEqual(self.agents(), {"version": 1, "maxConcurrent": 2})
+                self.assertEqual(self.state()["removed"]["agents-settings"], [])
+
+    def assert_untouched(self, raw, why):
+        self.boot()                                          # managed maxConcurrent recorded
+        self.agents(raw=raw)
+        before = self.agents_path().read_bytes()
+        r = self.boot()                                      # never stops the pod: pi-web already reads it as "off"
+        self.assertEqual(self.agents_path().read_bytes(), before)
+        out = r.stdout + r.stderr
+        self.assertIn("agents/settings.json", out)
+        self.assertIn("left untouched", out)
+        self.assertIn(why, out)
+        self.assertNotIn("SECRET-MARK", out)
+        self.assertNotIn("pending", self.state())                # the boot completed: every other file was seeded
+        # ownership is not lost while the file is unreadable: once repaired, the seed's key is still the seed's
+        self.assertEqual(self.state()["lists"]["agents-settings"], [{"key": "maxConcurrent", "value": 2}])
+
+    def test_version_other_than_1_left_untouched(self):
+        self.assert_untouched('{"version": 2, "builtInEnabled": true, "x": "SECRET-MARK"}', "version")
+
+    def test_unparseable_file_left_untouched(self):
+        for raw in ('{"builtInEnabled": true, "x": "SECRET-MARK",}',     # trailing comma: pi-web's JSON.parse fails
+                    '﻿{"version": 1, "x": "SECRET-MARK"}',           # a BOM fails it too
+                    '// SECRET-MARK\n{"version": 1}',
+                    '{"x": SECRET-MARK}'):
+            with self.subTest(raw=raw[:12]):
+                self.tearDown(); self.setUp()
+                self.assert_untouched(raw, "not valid JSON")
+
+    def test_non_object_left_untouched(self):
+        self.assert_untouched('["SECRET-MARK"]', "not a JSON object")
+
+    def test_repaired_file_is_managed_again(self):
+        self.boot()
+        self.agents(raw='{"version": 1, "maxConcurrent": 2,}')
+        self.boot()
+        self.agents({"version": 1, "maxConcurrent": 2, "builtInEnabled": True})
+        self.seed_agents({"maxConcurrent": 3})
+        self.boot()
+        self.assertEqual(self.agents(), {"version": 1, "maxConcurrent": 3, "builtInEnabled": True})
+
+    def test_no_file_without_seed_defaults(self):
+        self.seed_agents(None)
+        self.boot()
+        self.assertFalse((self.agent / "agents").exists())
+
+    def test_global_agents_md_seeded_managed_and_owner_wins(self):
+        # The delegation guidance (ADR 0048): one managed file. The seed upgrades it only while it still holds the text
+        # the seed wrote; an owner's edit is kept (logged by name), and a deleted file stays deleted.
+        md = self.agent / "AGENTS.md"
+        self.boot()
+        self.assertEqual(md.read_text(encoding="utf-8"), (self.seed / "agents.global.md").read_text(encoding="utf-8"))
+        if os.name != "nt":
+            self.assertEqual(stat.S_IMODE(md.stat().st_mode), 0o600)
+        self.assertEqual([e["key"] for e in self.state()["lists"]["agents-md"]], ["AGENTS.md"])
+        (self.seed / "agents.global.md").write_text("# v2\n", encoding="utf-8")
+        self.boot()
+        self.assertEqual(md.read_text(encoding="utf-8"), "# v2\n")               # still the seed's: upgraded
+        md.write_text("# mine\nSECRET-MARK\n", encoding="utf-8")
+        (self.seed / "agents.global.md").write_text("# v3\n", encoding="utf-8")
+        r = self.boot()
+        self.assertEqual(md.read_text(encoding="utf-8"), "# mine\nSECRET-MARK\n")  # the owner's: kept
+        self.assertTrue(any('"AGENTS.md"' in l and "differs" in l for l in owner_notes(r.stdout)), r.stdout)
+        self.assertNotIn("SECRET-MARK", r.stdout + r.stderr)
+        # Deleting a file that was already the owner's returns to the seed's text, as for a key (only deleting the
+        # seed's own file sticks: the next test).
+        md.unlink()
+        self.boot()
+        self.assertEqual(md.read_text(encoding="utf-8"), "# v3\n")
+
+    def test_global_agents_md_deleted_after_seeding_stays_deleted(self):
+        md = self.agent / "AGENTS.md"
+        self.boot()
+        md.unlink()
+        r = self.boot()
+        self.assertFalse(md.exists())
+        self.assertTrue(any('"AGENTS.md"' in l and "removed" in l for l in owner_notes(r.stdout)), r.stdout)
+
+    def test_global_agents_md_present_before_the_seed_is_the_owners(self):
+        md = self.agent / "AGENTS.md"
+        self.agent.mkdir(parents=True, exist_ok=True)
+        md.write_text("# the owner's own instructions\n", encoding="utf-8")
+        self.boot()
+        self.assertEqual(md.read_text(encoding="utf-8"), "# the owner's own instructions\n")
+        self.assertEqual(self.state()["lists"]["agents-md"], [])
+
+    def test_global_agents_md_adopted_when_state_is_lost(self):
+        md = self.agent / "AGENTS.md"
+        self.boot()
+        (self.agent / "pi-web-seed-state.json").unlink()
+        self.boot()                                       # equal to the seed's text: the seed's again
+        (self.seed / "agents.global.md").write_text("# v2\n", encoding="utf-8")
+        self.boot()
+        self.assertEqual(md.read_text(encoding="utf-8"), "# v2\n")
+
+    def test_crash_points_converge_for_global_agents_md(self):
+        for boundary in ("pending", "agents"):
+            with self.subTest(boundary=boundary):
+                self.tearDown(); self.setUp()
+                self.boot()
+                (self.seed / "agents.global.md").write_text("# v2\n", encoding="utf-8")
+                self.crash_after(boundary)
+                self.boot()
+                self.assertEqual((self.agent / "AGENTS.md").read_text(encoding="utf-8"), "# v2\n")
+                self.assertEqual(self.state()["lists"]["agents-md"], [{"key": "AGENTS.md", "value": "# v2\n"}])
+                self.assertNotIn("pending", self.state())
+
+    def test_global_agents_md_rollback_removes_only_the_seeds_file(self):
+        md = self.agent / "AGENTS.md"
+        self.boot()
+        (self.seed / "agents.global.md").unlink()
+        self.boot()                                       # the seed drops its file: the copy it wrote goes
+        self.assertFalse(md.exists())
+        md.write_text("# mine\n", encoding="utf-8")
+        self.boot()                                       # an owner's file is never removed
+        self.assertEqual(md.read_text(encoding="utf-8"), "# mine\n")
+
+    def test_no_global_agents_md_without_seed_file(self):
+        (self.seed / "agents.global.md").unlink()
+        self.boot()
+        self.assertFalse((self.agent / "AGENTS.md").exists())
+
+    def test_crash_points_converge_for_agents_settings(self):
+        for boundary in ("pending", "settings", "config", "agents"):
+            with self.subTest(boundary=boundary):
+                self.tearDown(); self.setUp()
+                self.boot()
+                self.seed_agents({"maxConcurrent": 4})
+                self.crash_after(boundary)
+                self.boot()
+                self.assertEqual(self.agents(), {"version": 1, "maxConcurrent": 4})
+                self.assertEqual(self.state()["lists"]["agents-settings"], [{"key": "maxConcurrent", "value": 4}])
+                self.assertNotIn("pending", self.state())
+
 
 class SeedContract(unittest.TestCase):
     """The seed data itself: every provider goes to the router with the mounted key, and none of
@@ -675,9 +964,36 @@ class SeedContract(unittest.TestCase):
         self.assertEqual(d["subagents"], {"agentOverrides": {name: {"disabled": True} for name in EXTERNAL_AGENTS}})
 
     def test_subagent_config_restrictions(self):
+        # ADR 0047, hardened by ADR 0048: pi-subagents declares only its loader (`subagents_enable`) until a request asks
+        # for it; no agent authoring or enabling, no panes, no durable schedules, no nesting, a session spawn budget.
+        # Missions stay on (ADR 0048 records why). These keys fail closed on a typo: the pre-merge gate and the
+        # runbook's upgrade checks run pi-subagents' own validator over this file.
         c = json.loads((SEED_DIR / "subagent.config.json").read_text(encoding="utf-8"))
-        self.assertEqual(c, {"disabledFeatures": ["external-machines", "session-sharing"],
-                             "globalConcurrencyLimit": 4, "maxActiveAsyncRunsPerSession": 2})
+        self.assertEqual(c, {
+            "toolActivation": "dynamic",
+            "disabledFeatures": ["external-machines", "session-sharing", "agent-management", "panes"],
+            "scheduledRuns": {"enabled": False},
+            "maxSubagentDepth": 1,
+            "maxSubagentSpawnsPerSession": 32,
+            "globalConcurrencyLimit": 4,
+            "maxActiveAsyncRunsPerSession": 2,
+        })
+
+    def test_delegation_guidance(self):
+        # Without it, Claude Haiku called subagents_enable on a plain "use a subagent" request 2 times out of 2 (the
+        # loader's own snippet invites it), which declares pi-subagents' full tool set for the rest of the session; with
+        # it, 1 out of 1 went straight to Agent (pre-merge gate, ADR 0048).
+        g = (SEED_DIR / "agents.global.md").read_text(encoding="utf-8")
+        self.assertIn("`Agent`", g)
+        self.assertIn("`subagents_enable` only when the user asks for pi-subagents", g)
+        for name in ("scout", "worker", "reviewer", "oracle", "delegate"):
+            self.assertIn(f"`{name}`", g)
+
+    def test_agents_settings_seed_is_the_limit_only(self):
+        # pi-web's built-in Agent tool (ADR 0048): the seed sets only the per-parent limit. `builtInEnabled` stays the
+        # owner's switch in Settings > Agents, so a reset volume falls back to pi-web's default (off), never to ours.
+        a = json.loads((SEED_DIR / "agents.settings.json").read_text(encoding="utf-8"))
+        self.assertEqual(a, {"maxConcurrent": 2})
 
     def test_codex_is_the_subscription_pool(self):
         # Measured 2026-12-11 with the pi-web key through Pi 1.9: route pool-codex (the Codex subscriptions) serves

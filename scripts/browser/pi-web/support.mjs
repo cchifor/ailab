@@ -175,6 +175,18 @@ export async function deleteSessionViaUi(page, sid, exec = pod) {
   await page.getByPlaceholder(/^Message/).waitFor();
   assert.equal(await page.locator(`a[href*="${sid}"]`).count(), 0, 'session still listed after reload');
 }
+// pi-subagents files an automatic mission record for each launch (test 8b), outside the session folder: the project
+// folder ~/.pi/agent/missions/projects/<sha256(cwd)> and one global-index pointer per mission,
+// index/<sha256(cwd + "\0" + mission id)>.json. Both names derive from this run's cwd, so no other record is read or
+// touched. The script exits non-zero if any of them is left. (A second argument, the missions root, is for
+// check-guards.mjs only.)
+export const MISSIONS_JS = 'const fs=require("fs"),p=require("path"),h=s=>require("crypto").createHash("sha256").update(s).digest("hex");'
+  + 'const cwd=process.argv[1],root=process.argv[2]||"/home/node/.pi/agent/missions",dir=p.join(root,"projects",h(cwd));'
+  + 'const ids=fs.existsSync(dir)?fs.readdirSync(dir).filter(f=>f.endsWith(".json")).map(f=>f.slice(0,-5)):[];'
+  + 'const ptr=id=>p.join(root,"index",h(cwd+"\\0"+id)+".json");'
+  + 'for(const id of ids)fs.rmSync(ptr(id),{force:true});fs.rmSync(dir,{recursive:true,force:true});'
+  + 'if(fs.existsSync(dir)||ids.some(id=>fs.existsSync(ptr(id))))process.exit(1);';
+
 export async function cleanup(browser, extraIds = [], {exec = pod} = {}) {
   const problems = [];
   const step = async (what, fn) => {
@@ -195,8 +207,10 @@ export async function cleanup(browser, extraIds = [], {exec = pod} = {}) {
   // kinds, and nothing else, are removed first.
   await step('remove pi-subagents leftovers', () => exec(`if [ -d ${SESSION_DIR} ]; then cd ${SESSION_DIR} && for e in subagent-artifacts [0-9]*_*-*-*-*-*; do [ -d "$e" ] && rm -rf -- "./$e"; done; fi; true`));
   await step('remove the session folder', () => exec(`if [ -d ${SESSION_DIR} ]; then cd ${SESSIONS} && rmdir -- ./--home-node-pi-cwd-${MARK}--; fi`));
-  // The cwd: only the marker files this run wrote itself, then the directory.
-  await step('remove the working directory', () => exec(`case ${CWD} in /home/node/pi-cwd/pw-*) if [ -d ${CWD} ]; then rm -f -- ${CWD}/${MARK}-scout.txt ${CWD}/big1.txt ${CWD}/big2.txt ${CWD}/big3.txt; rmdir -- ${CWD}; fi;; esac`));
+  await step('remove the run\'s pi-subagents mission records', () => exec(`node -e '${MISSIONS_JS}' ${CWD}`));
+  // The cwd: only the marker files this run wrote itself (and scout's output, when it falls back to the cwd), then the
+  // directory.
+  await step('remove the working directory', () => exec(`case ${CWD} in /home/node/pi-cwd/pw-*) if [ -d ${CWD} ]; then rm -f -- ${CWD}/${MARK}-scout.txt ${CWD}/big1.txt ${CWD}/big2.txt ${CWD}/big3.txt ${CWD}/context.md; rmdir -- ${CWD}; fi;; esac`));
   for (const path of [CWD, SESSION_DIR]) {
     const present = await step(`verify ${path} is gone`, () => exists(exec, path));
     if (present) problems.push(`still present: ${path}`);
