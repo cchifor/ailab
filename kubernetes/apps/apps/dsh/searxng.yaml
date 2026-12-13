@@ -144,6 +144,18 @@ data:
         inactive: true
       - name: torch
         inactive: true
+      # Wikipedia, Wikidata and OpenStreetMap refuse to load without general.contact_url (the image
+      # logs "wikipedia engine requires general.contact_url" and "can't register engine" at every
+      # boot), and with one they would send that URL, which identifies this estate, to Wikimedia and
+      # OSM on every query. Owner decision 2026-12-13: no contact_url; the three engines stay off.
+      # `inactive` names the choice and silences the boot errors.
+      # Nothing changes in results: none of the three has loaded since the image began requiring it.
+      - name: wikipedia
+        inactive: true
+      - name: wikidata
+        inactive: true
+      - name: openstreetmap
+        inactive: true
 
     outgoing:
       # One hanging engine holds the whole JSON response for request_timeout seconds - measured,
@@ -171,6 +183,10 @@ spec:
   template:
     metadata:
       labels: { app: searxng }
+      annotations:
+        # settings.yml is seeded from the ConfigMap at pod start only (the init container below), so
+        # a settings change needs a new pod. Bump this with every searxng-settings change.
+        ailab.io/searxng-settings-revision: "2026-12-13"
     spec:
       # Talks to search engines and answers dsh; needs no API access (unlike dsh, whose identity
       # is cluster-admin since 2026-09-18 -- k8s-admin.yaml).
