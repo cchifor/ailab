@@ -4,10 +4,10 @@ import assert from 'node:assert/strict';
 import {
   guard, RUN, MARK, CWD, SESSION_DIR, BASE, kube, pod, launch, newPage, gotoHome, newSessionInRun, openModelPicker,
   pickModel, sessionIdOf, send, sessionEntries, finalAssistants, toolCalls, toolResults, textOf, waitTurn, bodyText,
-  BAD_TEXT, loadState, saveState,
+  BAD_TEXT, loadState, saveState, MISSIONS_DIR,
 } from './support.mjs';
 
-import {scanActivity, restartThroughZero} from './guards.mjs';
+import {scanActivity, restartThroughZero, exists} from './guards.mjs';
 
 guard();
 console.log(`pi-web live suite, run id ${RUN}, working directory ${CWD}`);
@@ -271,6 +271,9 @@ test('8b Subagent on request: pi-subagents loads with subagents_enable, then run
   expect(results.length, 'results of the subagent calls').toBeGreaterThan(0);
   expect(results.every(r => !r.isError), 'subagent results are not errors').toBe(true);
   expect(text).toContain(`${MARK}-scout.txt`);
+  // The cleanup removes pi-subagents' mission record by a name it derives from the cwd; if the store's layout ever
+  // differs, fail here rather than leave records behind unnoticed.
+  expect(exists(pod, MISSIONS_DIR), `pi-subagents filed this run's mission under ${MISSIONS_DIR}`).toBe(true);
   await showTool(page, 'subagent');
   await page.screenshot({path: 'test-results/t8b-subagent.png'});
 });

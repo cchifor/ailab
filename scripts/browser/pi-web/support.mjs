@@ -2,6 +2,7 @@
 // router key, cookies or storage state, and no trace or video is recorded.
 import {chromium, expect} from '@playwright/test';
 import {execFileSync} from 'node:child_process';
+import {createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
 import {readFileSync, writeFileSync} from 'node:fs';
 import {SESSIONS, exists, listDir} from './guards.mjs';
@@ -14,6 +15,8 @@ export const MARK = `pw-${RUN}`;
 // A directory on the PVC, so it survives the restart test. Created and removed through kubectl exec.
 export const CWD = `/home/node/pi-cwd/${MARK}`;
 export const SESSION_DIR = `/home/node/.pi/agent/sessions/--home-node-pi-cwd-${MARK}--`;
+// pi-subagents' mission records for this cwd (test 8b): its store keys the project folder by sha256 of the cwd.
+export const MISSIONS_DIR = `/home/node/.pi/agent/missions/projects/${createHash('sha256').update(CWD).digest('hex')}`;
 
 // State that tests share (the test-3 session id). A file, because a worker restarts after a failed test.
 const STATE = `/tmp/pi-web-run-${RUN}.json`;
@@ -212,12 +215,12 @@ export async function cleanup(browser, extraIds = [], {exec = pod} = {}) {
   // The cwd: only the marker files this run wrote itself (and scout's output, when it falls back to the cwd), then the
   // directory.
   await step('remove the working directory', () => exec(`case ${CWD} in /home/node/pi-cwd/pw-*) if [ -d ${CWD} ]; then rm -f -- ${CWD}/${MARK}-scout.txt ${CWD}/big1.txt ${CWD}/big2.txt ${CWD}/big3.txt ${CWD}/context.md; rmdir -- ${CWD}; fi;; esac`));
-  for (const path of [CWD, SESSION_DIR]) {
+  for (const path of [CWD, SESSION_DIR, MISSIONS_DIR]) {
     const present = await step(`verify ${path} is gone`, () => exists(exec, path));
     if (present) problems.push(`still present: ${path}`);
   }
   if (problems.length) {
-    problems.push(`CLEANUP NOT VERIFIED for run ${RUN}. By hand: delete the run's sessions in the pi-web UI, then in the pi-web pod remove ${SESSION_DIR} (rmdir -- ./--home-node-pi-cwd-${MARK}-- inside ${SESSIONS}) and ${CWD}. Or re-run with PI_WEB_RUN_ID=${RUN}.`);
+    problems.push(`CLEANUP NOT VERIFIED for run ${RUN}. By hand: delete the run's sessions in the pi-web UI, then in the pi-web pod remove ${SESSION_DIR} (rmdir -- ./--home-node-pi-cwd-${MARK}-- inside ${SESSIONS}), ${CWD}, and ${MISSIONS_DIR} with its pointers (the cleanup's mission script, support.mjs MISSIONS_JS). Or re-run with PI_WEB_RUN_ID=${RUN}.`);
   }
   return problems;
 }

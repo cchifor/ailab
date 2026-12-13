@@ -56,7 +56,7 @@ Every prompt and name carries a per-run id (`pw-<RUN>`); the working directory i
 | 6 | `llm-router-codex/gpt-6-astra` answers "Reply with exactly: ok". |
 | 7 | Packages: `/plan` is offered by the slash-command list; the `todo` tool adds `pw-<RUN>` and lists it (haiku). |
 | 8a | Subagent, the default path (ADR 0048): haiku is asked plainly to "use a subagent" to list the directory. It must call pi-web's built-in `Agent`, and neither `subagents_enable` nor `subagent`; the results are not errors; each child named in an `Agent` result is a session of its own whose `pi-web:subagent` entry names the test session as its parent (its file lands in the run's session folder); the answer names the run's marker file. Then, with no model turn, pi-web's `get_tools` command shows `Agent` and `subagents_enable` active and `subagent`, `bg_wait` not. |
-| 8b | Subagent on request: haiku is asked for pi-subagents' `scout` agent. The first prompt must call `subagents_enable` and not `subagent` (on our models the loader's tool appears only from the next prompt, as its own reply says), after which `get_tools` lists `subagent`; a second prompt must call `subagent` with agent `scout`, the results are not errors, and the answer names the marker file. pi-subagents' `subagent-artifacts` and `<timestamp>_<session id>` directories sit next to the session file. |
+| 8b | Subagent on request: haiku is asked for pi-subagents' `scout` agent. The first prompt must call `subagents_enable` and not `subagent` (on our models the loader's tool appears only from the next prompt, as its own reply says), after which `get_tools` lists `subagent`; a second prompt must call `subagent` with agent `scout`, the results are not errors, and the answer names the marker file. Its mission record must exist under `~/.pi/agent/missions/projects/<sha256(cwd)>`, the name the cleanup removes, so a change in pi-subagents' store layout fails here instead of leaving records behind. pi-subagents' `subagent-artifacts` and `<timestamp>_<session id>` directories sit next to the session file. |
 | 9 | Restart and resume (`PI_WEB_ALLOW_RESTART=1`): if any other session file under `~/.pi/agent/sessions` was modified in the last 15 minutes the test **skips** and says why. Otherwise it restarts as the runbook's "Restart" says (scale to 0, wait for delete, scale to 1; never `delete pod` or `rollout restart`), waits for Ready, reopens the test-3 session from the sidebar and asks "What was line 7 again?"; the answer must come from the history. |
 
 Replies, tool calls and tool results are asserted from the session's JSONL file, read in the pod with `kubectl exec`
@@ -91,7 +91,8 @@ through the UI and removes the folders. The child session files written by `Agen
 `<timestamp>_<session id>` directory) are removed with the run folder; the children's result archive under the
 pod's `/tmp/pi-subagents-uid-1000` is ephemeral and left to the pod. pi-subagents' automatic mission record for the
 run's cwd (`~/.pi/agent/missions/projects/<sha256(cwd)>` and its pointers in `missions/index/`, both named from the
-cwd) is removed too, without reading any other record; `check-guards.mjs` proves that script against a temporary tree.
+cwd) is removed too, without reading any other record, and the project folder is verified gone like the cwd;
+`check-guards.mjs` proves that script against a temporary tree.
 
 ## Self-test of the failure handling
 

@@ -7,7 +7,7 @@ import {existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync} 
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {scanActivity, restartThroughZero} from './guards.mjs';
-import {cleanup, MISSIONS_JS, RUN, CWD, SESSION_DIR} from './support.mjs';
+import {cleanup, MISSIONS_DIR, MISSIONS_JS, RUN, CWD, SESSION_DIR} from './support.mjs';
 
 const fail = msg => () => { throw new Error(msg); };
 const recorder = (failing = {}) => {
@@ -91,7 +91,7 @@ await run('c3 pod says the folder is still there -> failure', async () => {
 await run('c4 the run\'s pi-subagents mission records cannot be removed -> failure; only this cwd\'s are touched', async () => {
   const seen = [];
   const exec = s => {
-    if (s.includes('missions')) { seen.push(s); throw new Error('Command terminated with exit code 1'); }
+    if (s.startsWith('node -e ') && s.includes('missions')) { seen.push(s); throw new Error('Command terminated with exit code 1'); }
     return s.includes('echo yes') ? 'no' : '';
   };
   const problems = await cleanup(null, [], {exec});
@@ -118,5 +118,12 @@ await run('c5 the mission-records script removes this cwd\'s project folder and 
   assert.ok(existsSync(join(root, 'projects', h(other), 'm-owner.json')));
   execFileSync(process.execPath, ['-e', MISSIONS_JS, CWD, root]);   // nothing left to remove: still exit 0
   rmSync(root, {recursive: true, force: true});
+});
+await run('c6 the run\'s mission folder is verified gone like the cwd and the session folder', async () => {
+  assert.equal(MISSIONS_DIR, `/home/node/.pi/agent/missions/projects/${createHash('sha256').update(CWD).digest('hex')}`);
+  const exec = s => (s.includes('echo yes') ? (s.includes(MISSIONS_DIR) ? 'yes' : 'no') : '');
+  const problems = await cleanup(null, [], {exec});
+  assert.ok(problems.includes(`still present: ${MISSIONS_DIR}`), problems.join('\n'));
+  assert.ok(problems.some(p => /CLEANUP NOT VERIFIED/.test(p) && p.includes(MISSIONS_DIR)), 'the by-hand steps name it');
 });
 console.log(`all ${n} checks passed`);
