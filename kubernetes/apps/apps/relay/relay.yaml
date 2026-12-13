@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.21.1-release-186417
-        chifor.me/source-commit: 9eef30f6ab5228afe6e39290684ef5751a72c7f1
+        chifor.me/release: relay-0.22.1-release-187889
+        chifor.me/source-commit: 8b7953311b65b89925b1b33a403a959b96adea66
         backup.velero.io/backup-volumes: data,dumps
     spec:
       automountServiceAccountToken: false
@@ -134,6 +134,40 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
+      # Rollback from v0.22.1 (schema 115). 109-115 are additive, each in one transaction with lock_timeout 10s (read
+      #   at 8b795331): 109/110 CREATE the agent git tables (agent_git_repositories, _pushes, _access, _jobs) and
+      #   113 the archive tables (agent_archive_sessions, agent_archives) plus two nullable agent_git_access columns, all
+      #   with forced RLS and foreign keys to cluster_environments (no backfill); 111 widens
+      #   cluster_definition_operations.action by 'revise'; 112 adds nullable rotation columns to cluster_router_keys,
+      #   widens its state by 'retiring', adds two cluster_start_jobs columns and the tables cluster_router_key_settings
+      #   (one row, the durable rotation pause) and router_key_budgets (RLS); 114/115 add archive columns with defaults.
+      # - v0.22.0 (published unsigned, never rolled) is not a rollback target: the rollback goes back to v0.21.1.
+      # - FIRST the rotation fence (relay docs/runbooks/router-key-rotation-rollback.md at the tag; v0.21.1's key sweeper
+      #   does not know 'retiring'): set cluster_router_key_settings.rotation_paused, drain ROTATION_ROLLBACK_PRECONDITION
+      #   and _STRANDED, and stop every running agent whose deadline outlives its held key (every 7-day session of a
+      #   0.22 runtime), then run fenceRotationRollback on an owner connection. Keep admissions stopped.
+      # - Then an IMAGE-ONLY re-pin of v0.21.1 sha256:25f65ce082bd5a63e01b58064af57f2ebd3666dd66a7dc35a0bec01c8c3d85b3
+      #   (no restore; 109-115 stay applied) TOGETHER WITH components/relay-cluster-release's v0.21.1 file
+      #   (0.21.1 / 6 / 0.21.0, revision 2, ailab 6be4ff69). That file loads with v0.21.1's parser (validated).
+      #   v0.21.1 starts on schema 115 (no startup schema check; its migrate init applies only 001-108 and re-grants
+      #   only the columns it knows). RELAY_AGENT_GIT_DIR, RELAY_AGENT_ARCHIVE_DIR and both volumes may stay: v0.21.1
+      #   reads neither variable, and the repositories and archives on them wait for a roll forward (their 7-day
+      #   retention does not run meanwhile). While the database is at 115, recovery and fence tooling must be v0.22.1's
+      #   (v0.21.1's demand exactly 1..108).
+      # - Lost on v0.21.1: the git remote and the archive uploads (agents get 404), the Saved work console, revise and key
+      #   rotation.
+      #   An environment paired on or revised to v0.22.1 keeps its frozen v0.22.1 release: v0.21.1 parses it and renders
+      #   its definition to the same digests (validated), but cannot resolve its seeded instructions revision 4, so its
+      #   new agents fail with 409 worker_instructions_unavailable; pair or revise nothing on v0.22.1 before the
+      #   post-roll check passes.
+      # - ailab-k8s-1/-2/-3/-4 (renderer 4/5/5/6, frozen v0.19-v0.21 releases): v0.22.1 renders their definitions to the
+      #   same digests (validated), so neither the roll nor its rollback changes them.
+      # - A restore only for damaged data: a backup at schema 108 (the restore point taken just before the roll, or this
+      #   roll's EARLIEST backup-database generation; name both here after the roll and keep .keep- copies), fenced with
+      #   the v0.21.1 image, then a reviewed PR re-pins v0.21.1 with its release file. Writes since the roll are lost.
+      #   Cluster tool: relay-connector 0.21.x and 0.22.x both verify renderers 1-6; an install or uninstall that 0.22.x
+      #   left mid-batch must be finished with 0.22.x (older tools refuse its journal).
+      # Below, the v0.21.1 rollback still applies (at schema 115 once 109-115 ran, with the recovery caveat above):
       # Rollback from v0.21.1 (schema 108, unchanged: no migration or schema file differs between v0.21.0 and v0.21.1,
       #   `git diff --stat v0.21.0 v0.21.1 -- migrations` is empty). Re-pin v0.21.0
       #   sha256:f43668b65a87b05f5fad0ca86090bd4a78db05c667025d88688b5ccd120d179a, no restore, TOGETHER WITH components/
@@ -475,18 +509,19 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.21.1, source 9eef30f6ab5228afe6e39290684ef5751a72c7f1.
-      # release v0.21.1 / run 186417; schema 108 (unchanged; rollback above). v0.21.1 is v0.21.0 plus the Pi policy fix
-      # (relay #908, #915: the newest message-level cache hint is kept, as a plain ephemeral hint; system and tool
-      # hints are removed). Everything below is v0.21.0's: schema 105 -> 108 (migrations 106-108, additive). Web search
-      # through the hub (relay #894, #896; RELAY_SEARCH_URL on the relay container) and the console's Internet access
-      # table (#898) apply on the roll; per-slot internet access (renderer 6: #893, #897, #898), relay-web, curl and
-      # Node's proxy setting (#895, #899) only to pairings made on v0.21.0 with relay-connector 0.21.0 (ailab-k8s-4).
-      # Release file and worker images: v0.21.1. This migrate init
+      # Relay v0.22.1, source 8b7953311b65b89925b1b33a403a959b96adea66.
+      # release v0.22.1 / run 187889; schema 108 -> 115 (migrations 109-115, additive; rollback above). v0.22.1 is
+      # the signed release of the v0.22 content (v0.22.0, run 187681, was published unsigned and never rolled). On the
+      # roll the hub serves the agent git remote and its console (B0, relay #909, #912, #914, #918; RELAY_AGENT_GIT_DIR),
+      # workspace archives and the Saved work console (B1, #920, #921, #923, #924, #926, #928; RELAY_AGENT_ARCHIVE_DIR),
+      # revise (#917) and Router key rotation (#916, #919, #922). Agents use them only with a runtime of 0.22.0 or
+      # later: a pairing made on v0.22.1 (7-day default session) or an environment revised to this release and
+      # applied with `relay-connector cluster verify --apply`. Renderer 6 and minClusterTool 0.21.0 unchanged; seeded
+      # instructions revision 4. Release file and worker images: v0.22.1. This migrate init
       # container needs no cluster release; the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
-      # egress-proxy, worker-runtime-pi) SIGNED 2026-12-12 19:38Z at v0.21.1, all four verified by the active key (receipts ailab #2124#issuecomment-174250 and relay #913#issuecomment-174251); acceptance part 1 PASS 11/11 on worker-runtime-pi 6176f0b6, run-20261212T194017Z (the acceptance doc is identical at both tags). Part 1 does not exercise the Pi request shaping (no hub, no model): that is checked by a post-roll Pi model turn on ailab-k8s-4 (dw4 runs it, the operator records it); the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:25f65ce082bd5a63e01b58064af57f2ebd3666dd66a7dc35a0bec01c8c3d85b3
+      # egress-proxy, worker-runtime-pi) SIGNED 2026-12-13 13:55Z at v0.22.1, all four verified by the active key (receipts ailab #2336#issuecomment-175829 and relay #930#issuecomment-175831); the control plane is not signed.
+      - image: registry.chifor.me/relay/control-plane@sha256:5c08c5b592814eb2370968814ee0b97654d0df1dca1ff9b261fdf30f1ecd9a53
         workingDir: /app
         envFrom:
         - secretRef:
@@ -538,18 +573,19 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.21.1, source 9eef30f6ab5228afe6e39290684ef5751a72c7f1.
-      # release v0.21.1 / run 186417; schema 108 (unchanged; rollback above). v0.21.1 is v0.21.0 plus the Pi policy fix
-      # (relay #908, #915: the newest message-level cache hint is kept, as a plain ephemeral hint; system and tool
-      # hints are removed). Everything below is v0.21.0's: schema 105 -> 108 (migrations 106-108, additive). Web search
-      # through the hub (relay #894, #896; RELAY_SEARCH_URL on the relay container) and the console's Internet access
-      # table (#898) apply on the roll; per-slot internet access (renderer 6: #893, #897, #898), relay-web, curl and
-      # Node's proxy setting (#895, #899) only to pairings made on v0.21.0 with relay-connector 0.21.0 (ailab-k8s-4).
-      # Release file and worker images: v0.21.1. Kubernetes environments
+      # Relay v0.22.1, source 8b7953311b65b89925b1b33a403a959b96adea66.
+      # release v0.22.1 / run 187889; schema 108 -> 115 (migrations 109-115, additive; rollback above). v0.22.1 is
+      # the signed release of the v0.22 content (v0.22.0, run 187681, was published unsigned and never rolled). On the
+      # roll the hub serves the agent git remote and its console (B0, relay #909, #912, #914, #918; RELAY_AGENT_GIT_DIR),
+      # workspace archives and the Saved work console (B1, #920, #921, #923, #924, #926, #928; RELAY_AGENT_ARCHIVE_DIR),
+      # revise (#917) and Router key rotation (#916, #919, #922). Agents use them only with a runtime of 0.22.0 or
+      # later: a pairing made on v0.22.1 (7-day default session) or an environment revised to this release and
+      # applied with `relay-connector cluster verify --apply`. Renderer 6 and minClusterTool 0.21.0 unchanged; seeded
+      # instructions revision 4. Release file and worker images: v0.22.1. Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
-      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-12 19:38Z at v0.21.1, all four verified by the active key (receipts ailab #2124#issuecomment-174250 and relay #913#issuecomment-174251); acceptance part 1 PASS 11/11 on worker-runtime-pi 6176f0b6, run-20261212T194017Z (the acceptance doc is identical at both tags). Part 1 does not exercise the Pi request shaping (no hub, no model): that is checked by a post-roll Pi model turn on ailab-k8s-4 (dw4 runs it, the operator records it);
+      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-13 13:55Z at v0.22.1, all four verified by the active key (receipts ailab #2336#issuecomment-175829 and relay #930#issuecomment-175831);
       # the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:25f65ce082bd5a63e01b58064af57f2ebd3666dd66a7dc35a0bec01c8c3d85b3
+      - image: registry.chifor.me/relay/control-plane@sha256:5c08c5b592814eb2370968814ee0b97654d0df1dca1ff9b261fdf30f1ecd9a53
         workingDir: /app
         envFrom:
         - secretRef:
@@ -605,6 +641,14 @@ spec:
         # (the global budget protects the estate's one residential IP). Each slot's switch starts off.
         - name: RELAY_SEARCH_URL
           value: http://searxng.relay-search.svc.cluster.local:8080
+        # Relay B0 (v0.22.0): per-agent git repositories on the relay-agent-git volume; older images ignore it.
+        - name: RELAY_AGENT_GIT_DIR
+          value: /agent-git
+        # Relay B1 (v0.22.0): workspace archives. The value is the relay-agent-archives volume root; the hub creates its
+        # private 0700 store under it (join(dir, "store"), one level), never using the group-writable root directly.
+        # Older images ignore it.
+        - name: RELAY_AGENT_ARCHIVE_DIR
+          value: /agent-archives
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -614,6 +658,10 @@ spec:
         volumeMounts:
         - name: data
           mountPath: /data
+        - name: agent-git
+          mountPath: /agent-git
+        - name: agent-archives
+          mountPath: /agent-archives
         - name: tmp
           mountPath: /tmp
         name: relay
@@ -627,9 +675,12 @@ spec:
           requests:
             cpu: 250m
             memory: 512Mi
+          # 2560Mi: B0's git processes (receive, fetch, maintenance; prlimit 512M soft / 1G hard each) beside Node. To be
+          # confirmed by the v0.22.1 post-roll measurement of peak tree RSS (owner decision 2026-12-12; v0.22.0 never rolled);
+          # the 512Mi request is revisited with it.
           limits:
             cpu: '2'
-            memory: 1536Mi
+            memory: 2560Mi
         startupProbe:
           httpGet:
             path: /ready
@@ -675,6 +726,12 @@ spec:
       - name: data
         persistentVolumeClaim:
           claimName: relay-data
+      - name: agent-git
+        persistentVolumeClaim:
+          claimName: relay-agent-git
+      - name: agent-archives
+        persistentVolumeClaim:
+          claimName: relay-agent-archives
       - name: tmp
         emptyDir: {}
       - name: dumps
