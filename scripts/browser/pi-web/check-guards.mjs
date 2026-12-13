@@ -109,6 +109,9 @@ await run('c5 the mission-records script removes this cwd\'s project folder and 
     put(join(root, 'projects', h(cwd), id, 'state.json'));
     put(join(root, 'index', `${h(`${cwd}\0${id}`)}.json`));
   }
+  // a mission of this run known only by its folder (its record file already gone): its pointer goes too
+  put(join(root, 'projects', h(CWD), 'm-run-3', 'state.json'));
+  put(join(root, 'index', `${h(`${CWD}\0m-run-3`)}.json`));
   execFileSync(process.execPath, ['-e', MISSIONS_JS, CWD, root]);
   assert.equal(existsSync(join(root, 'projects', h(CWD))), false);
   assert.deepEqual(readdirSync(join(root, 'index')), [`${h(`${other}\0m-owner`)}.json`]);

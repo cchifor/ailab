@@ -95,7 +95,8 @@ cwd) is removed too, without reading any other record; `check-guards.mjs` proves
 
 ## Self-test of the failure handling
 
-`PI_WEB_INJECT_FAIL=<n>` makes test `<n>` fail at its start. With `PI_WEB_ONLY='\b[345] '` and `PI_WEB_INJECT_FAIL=4`, test 4
+`PI_WEB_INJECT_FAIL=<n>` makes test `<n>` fail at its start; `<n>` is the number that starts the test's title (`1` to
+`7`, `8a`, `8b`, `9`). With `PI_WEB_ONLY='\b[345] '` and `PI_WEB_INJECT_FAIL=4`, test 4
 fails, tests 3 and 5 still pass (the test-3 session survives a failure), and the teardown then cleans and verifies the
 run. `PI_WEB_INJECT_FAIL=teardown` makes the teardown report a failure, to check that the run's exit code is non-zero.
 `node check-guards.mjs` (`npm run check`) proves the fail-closed helpers offline with fake runners.
