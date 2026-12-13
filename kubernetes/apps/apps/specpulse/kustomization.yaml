@@ -289,13 +289,23 @@ images:
   # 2026-11-30: '0 3 * * 0' UTC since 2026-11-29T19:22Z, no pending schedule_fires). A pod restart re-reads it and starts
   # nothing early: the next run is Sun 2026-12-06 03:00Z. The run-history rebuild (gate 0 `specs count`, backups,
   # `history clear`, as-of runs) finishes before then; changing or pausing the schedule is the owner's setting.
-  # Re-read 2026-12-10: '0 4 * * 0' UTC since 2026-12-02T10:52Z (the 2026-12-06 04:00Z occurrence ran as run 8); the
-  # next is Sun 2026-12-13 04:00Z. `serve --data-dir` runs the scheduler thread (polls every 5 s); a roll during a
-  # run ends it (Recreate), so time a pin away from Sunday 04:00Z.
+  # Checked scheduler_state on 2026-12-13. Cron '0 4 * * 0' UTC since 2026-12-02T10:52Z. The Dec 6 occurrence
+  # was run 8. The Dec 13 04:00Z occurrence was run 13 (schedule_fires), finished at 04:39Z. Run 9 had already
+  # finished on Dec 8. Runs 14 and 15 also finished. The lease was free at 17:42Z on Dec 13.
+  # Recreate stops any active run. Recheck the lease and requests before rollout. Next due Dec 20 at 04:00Z.
+  # Vue pages, calendar iterations and contributor reports (#108, #109 and #110). No migration, chart or
+  # scheduler change. The only new persisted field is operational.iteration_weeks, default 1.
+  # To restore the classic UI, remove the SPECPULSE_UI setting and restart through this overlay.
+  # To roll back the image as well, restore the previous digest below. Its config._build ignores unknown
+  # stored keys. Saving settings with that version drops the cadence preference.
+  # Previous production pin sha256:6c94a5d3c58619ab90ba37bbd1d352c2a79b5c07a2604bac5374d602d9d927a9 (main c776424,
+  # publish run 184699, schema 0020).
+  # Verified the new digest from registry tag sha-2c3a7524ac2f39da399f9f456e6ecf6dfd164dfa.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:6c94a5d3c58619ab90ba37bbd1d352c2a79b5c07a2604bac5374d602d9d927a9 # publish run 184699, main c776424 (#105 validation in parallel and live progress for runs; on top of #104 (fb8a34b6), migration 0020; tag sha-c77642457298d51b3abcde94b18d1ddaf7d303ce)
+    digest: sha256:a8c4b1ff7940f62dbf1c8d19e78b77318af31f37f5aa4195d8c19836f5988049 # publish run 188384, main 2c3a7524ac2f39da399f9f456e6ecf6dfd164dfa, #108, #109 and #110
 patches:
+  # Enable all built-in Vue pages with SPECPULSE_UI=all on the application container and keep its memory override.
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
   # `specpulse run --once`, and with specpulse #59 a spawned child process for scheduled runs). Building the code index
   # from scratch OOM-killed it at the chart's 768Mi (2026-11-29 09:19:36Z). Measured over the 2026-11 backfill (five
@@ -303,7 +313,7 @@ patches:
   # 672 -> 761 Mi), and the largest run, as-of Nov 29 (1,086 calls, 41.7M input tokens), peaked at 1041Mi anon / 1140Mi
   # working set (51% and 56% of the 2Gi limit), and the server idles near 120Mi. The 1Gi request is about one run's anon
   # peak, so a run barely exceeds it, which matters under node memory pressure (eviction ranks usage above request). A
-  # strategic merge keyed on the container's name sets memory only, so the chart's CPU and any other resource fields
+  # strategic merge keyed on the container's name changes only memory within resources, so CPU and other fields
   # stay as rendered. Revisit if a run's anon peak passes 75% of the limit (max_over_time of container_memory_rss for
   # container="specpulse"); no alert watches it.
   - target: { kind: Deployment, name: specpulse }
@@ -317,6 +327,9 @@ patches:
           spec:
             containers:
               - name: specpulse
+                env:
+                  - name: SPECPULSE_UI
+                    value: all
                 resources:
                   limits:
                     memory: 2Gi
