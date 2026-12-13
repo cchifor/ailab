@@ -5124,7 +5124,7 @@ the guard list in `router.yaml` (an owner merge; the router restarts), then `und
 
 ### Stored pool defaults and Pi thinking "off"
 
-- **Pool defaults are stored explicitly.** The router stores the raw PATCH body, and the script sends the schema-filled
+- **Pool defaults are stored explicitly.** The router stores the raw PATCH body, and for `smart-pools` the script sends the schema-filled
   view, so every pool's default fields (`maxAttempts`, `spread`, `reservePercent`, `credits`, `resetAware`,
   `loadAware`, and the rest) are stored explicitly. This was already so before 2026-12-12: the pool arrays are
   hand-tuned. Consequence: a future router release that changes a pool default does not reach existing pools. Check the

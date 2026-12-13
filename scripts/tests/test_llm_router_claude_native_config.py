@@ -53,6 +53,8 @@ class FakeRouter:
         self.defaults = {"provider-claude": {"clientHints": "refuse"}}
         self.missing_route = False
         self.drop_gets_after_patch = False
+        self.drop_patch = False  # accept and apply the PATCH, then cut the connection before replying
+        self.truncate_gets_after_patch = False  # a GET reply that promises more bytes than it sends
 
     def revision(self, pid):
         return f"{self.rev[pid]:064x}"
@@ -99,6 +101,14 @@ class FakeRouter:
                     return
                 if self.path == "/admin/v1/config":
                     return self.reply(200, {"revision": 7, "accounts": [], "capture": {}, "policies": fake.routes()})
+                if fake.truncate_gets_after_patch and fake.patches:
+                    self.send_response(200)
+                    self.send_header("content-type", "application/json")
+                    self.send_header("content-length", "500")
+                    self.end_headers()
+                    self.wfile.write(b'{"id":"smart')
+                    self.close_connection = True
+                    return
                 pid = self.pid()
                 if pid not in fake.values:
                     return self.reply(404, {"error": {"code": "NOT_FOUND"}})
@@ -118,6 +128,10 @@ class FakeRouter:
                 fake.patches.append((pid, body))
                 fake.values[pid] = body["values"]
                 fake.rev[pid] += 1
+                if fake.drop_patch:
+                    self.close_connection = True
+                    self.connection.shutdown(socket.SHUT_RDWR)
+                    return
                 self.reply(200, {"id": pid, "revision": fake.revision(pid), "values": body["values"]})
 
         self.server = ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -307,12 +321,44 @@ class ClaudeNativeConfig(unittest.TestCase):
         self.assertNotIn("fixture-token", out)
 
     def test_network_error_on_the_patch_says_the_outcome_is_unknown(self):
-        self.fake.close()
+        self.fake.drop_patch = True
         code, out = self.run_script("declare", "--execute")
         self.assertEqual(code, 1, out)
+        self.assertEqual(len(self.fake.patches), 1)
         self.assertIn("FAILED:", out)
-        self.fake = FakeRouter({"smart-pools": POOLS, "provider-claude": CLAUDE})
-        self.base = self.fake.serve()
+        self.assertIn("unknown", out)
+        self.assertNotIn("settings saved", out)
+
+    def test_truncated_reply_after_a_saved_patch_is_a_clean_failure(self):
+        # http.client.IncompleteRead is neither OSError nor ValueError.
+        self.fake.truncate_gets_after_patch = True
+        code, out = self.run_script("declare", "--execute")
+        self.assertEqual(code, 1, out)
+        self.assertIn("settings saved", out)
+        self.assertIn("FAILED:", out)
+        self.assertLess(out.index("settings saved"), out.index("FAILED:"))
+
+    def test_bad_base_url_is_not_blamed_on_the_router(self):
+        out = io.StringIO()
+        with redirect_stdout(out):
+            code = self.mod.main(["declare", "--base-url", "router.invalid", "--token", "fixture-token"])
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("FAILED:", out.getvalue())
+        self.assertNotIn("unreadable reply", out.getvalue())
+        self.assertIn("--base-url", out.getvalue())
+
+    def test_empty_admin_token_is_a_clean_failure(self):
+        real = self.mod.subprocess.run
+        self.mod.subprocess.run = lambda *a, **k: subprocess.CompletedProcess(a, 0, stdout="", stderr="")
+        try:
+            out = io.StringIO()
+            with redirect_stdout(out):
+                code = self.mod.main(["declare", "--base-url", self.base])
+        finally:
+            self.mod.subprocess.run = real
+        self.assertEqual(code, 1, out.getvalue())
+        self.assertIn("empty admin token", out.getvalue())
+        self.assertEqual(self.fake.patches, [])
 
     def test_network_error_before_any_patch_is_a_clean_failure(self):
         self.fake.close()

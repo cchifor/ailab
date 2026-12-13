@@ -33,6 +33,7 @@ never printed. Read-only until --execute.
 """
 import argparse
 import base64
+import http.client
 import json
 import subprocess
 import sys
@@ -66,20 +67,25 @@ class Router:
             headers["Content-Type"] = "application/json"
         if if_match is not None:
             headers["If-Match"] = f'"{if_match}"'
-        req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
+        unknown = "; whether the router applied it is unknown, read the settings back" if method != "GET" else ""
         try:
+            req = urllib.request.Request(self.base + path, data=data, method=method, headers=headers)
             with urllib.request.urlopen(req, timeout=60) as r:
-                return json.loads(r.read() or b"{}")
+                raw = r.read() or b"{}"
         except urllib.error.HTTPError as e:
             try:
                 code = json.loads(e.read()).get("error", {}).get("code", "")
-            except ValueError:
+            except (ValueError, OSError, http.client.HTTPException):
                 code = ""
             raise Failure(f"{method} {path}: HTTP {e.code} {code}".rstrip()) from None
-        except (OSError, ValueError) as e:  # URLError, timeout, reset, and a 200 body that is not JSON
-            what = "unreadable reply" if isinstance(e, ValueError) else f"network error ({type(e).__name__})"
-            unknown = "; whether the router applied it is unknown, read the settings back" if method != "GET" else ""
-            raise Failure(f"{method} {path}: {what}{unknown}") from None
+        except (OSError, http.client.HTTPException) as e:  # URLError, timeout, reset, truncated reply
+            raise Failure(f"{method} {path}: network error ({type(e).__name__}){unknown}") from None
+        except ValueError:  # urlopen refuses the URL itself (no scheme)
+            raise Failure(f"{self.base!r} is not a usable URL; check --base-url") from None
+        try:
+            return json.loads(raw)
+        except ValueError:
+            raise Failure(f"{method} {path}: unreadable reply (not JSON){unknown}") from None
 
     def settings(self, plugin):
         view = self.call("GET", f"/admin/v1/plugins/{plugin}/config")
@@ -212,6 +218,9 @@ def admin_token():
         detail = (e.stderr or "").strip().splitlines()[-1:] if isinstance(e, subprocess.CalledProcessError) else []
         raise Failure("could not read the admin token with kubectl (--context admin@ai); nothing was sent"
                       + (f": {detail[0]}" if detail else "")) from None
+    if not raw.strip():
+        raise Failure("kubectl returned an empty admin token (secret llm-router/llm-router-auth, key admin-token); "
+                      "nothing was sent")
     return base64.b64decode(raw).decode().strip()
 
 
