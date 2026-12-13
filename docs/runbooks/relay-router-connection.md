@@ -121,21 +121,35 @@ public keys:
   comment 124122). The activation test still refuses including the component with the old
   placeholder string.
 
-`maxLifetimeSeconds` 86400 is a conservative ceiling for one researcher worker. `maxKeys` is 48 since
-2026-12-13 (owner decision; it was 24 from 2026-12-04). It is sized for 24 rotating Kubernetes agents: Relay
-v0.22's 7-day sessions rotate their Router key, so each agent reserves two keys (the held key and its
-successor), and 24 agent slots across the Kubernetes environments need 48. With 24, the tenant admitted only 12
-rotating agents (Relay's revise preview warned `router_key_capacity_exceeded`). The canary bindings, the
-credentials and the researcher keys count against the same 48: Relay's formula is
-capacity = floor((maxKeys - other keys) / 2). A ceiling still exists because it bounds what the Relay issuer
-can mint at the Router if the hub or its admin key misbehaves: every key is spend and route access, and the
-Router schema has no unlimited value (`maxKeys` is an integer 1..1000). A Kubernetes agent's key is minted
-only at redemption and Relay's 30-second sweeper revokes it once its authority is gone (grant revoked, worker
-removed, stop or destroy, no live 300-second lease, superseded by a redemption retry, or still creating
-after 2 minutes), so a failed launch does not hold a slot for a day. Change the ceiling in Git, then verify the
-mounted trust after a Router restart (the Router reads trust once at startup): after the Flux apply, restart the
-Router deliberately (announce it first) and confirm `maxKeys` 48 in the mounted `trust.json`. Inspect existing
-key occupancy before issuance or rotation. Review these bounds against the researcher pool's lifetime before step 6. The pool
+`maxLifetimeSeconds` 86400 is a conservative ceiling for one researcher worker. `maxKeys` is 48 since 2026-12-13 (owner decision; it was 24 from 2026-12-04).
+Capacity for rotating agents is floor((maxKeys - other live keys) / 2) (Relay `server/workers/clusters/revise.ts`
+and `router-key-budget.ts`). Relay v0.22's 7-day sessions rotate their Router key, so each agent reserves two
+keys (the held key and its successor): 48 = 24 agent slots x 2 with NO other keys. On 2026-12-13 Relay's ledger
+shows 0 credential keys, 0 external keys and 0 other session keys for the tenant, so 48 admits all 24 slots today
+(with 24 it admitted 12, and Relay's revise preview warned `router_key_capacity_exceeded`). Every other live key
+(a researcher key, a canary binding, a CredentialManager key, a transient duplicate from a redemption retry before
+the 30-second sweeper revokes it) lowers rotating capacity by one agent per two keys; for example 4 other keys give
+22. The former 8-key launch-retry headroom is intentionally not kept (the owner chose 48): a start beyond capacity
+is refused with `KEY_LIMIT` and needs Retry. A ceiling still exists because it bounds what the Relay issuer can
+mint at the Router if the hub or its admin key misbehaves: every key is spend and route access, and the Router
+schema has no unlimited value (`maxKeys` is an integer 1..1000). A Kubernetes agent's key is minted only at
+redemption, and Relay's sweeper (every 30 s) revokes it once its authority is gone (grant revoked, worker removed,
+stop or destroy, no live 300-second lease, superseded by a redemption retry, or still creating after 2 minutes).
+
+Change the ceiling in Git, then roll it out in this order:
+
+1. After the merge, wait until the generated `relay-router-files` Secret's `trust.json` contains `"maxKeys": 48`
+   (force an ExternalSecret refresh annotation if it lags). Read only the `maxKeys` field; never print the whole
+   Secret.
+2. Then restart the Router (announce it first): `kubectl --context admin@ai -n llm-router delete pod -l app=llm-router`.
+   The Router is a single replica with strategy `Recreate`, and deleting the pod leaves the template unchanged, so
+   Flux has nothing to revert. Do NOT use `kubectl rollout restart`: Flux reverts it with a second rollout.
+3. Verify the running Router enforces 48, not just the mounted file: Relay's revise preview for an environment no
+   longer shows `router_key_capacity_exceeded` (and/or read the ceiling through the relay-keys plugin). The Router
+   reads trust only at startup, so a projected-Secret update after the restart would show 48 in the file while the
+   process still enforces 24.
+
+Inspect existing key occupancy before issuance or rotation. Review these bounds against the researcher pool's lifetime before step 6. The pool
 inference policy's grant (`routes`, `access`, `lifetimeSeconds`) must be a subset of this ceiling.
 
 For this canary, first verify the running Router image is
