@@ -32,13 +32,16 @@ Why the rule stays as it is: Gitea's template generation with `protected_branch:
    configuration lists the repository and its style. The file holds credentials: check names only, never print it.
 
 Its pull requests come from `workstation-bot` and `renovate-bot`, both already merge authors.
-`scripts/owner-ops/required-contexts-repository-template.txt` records the required context for the owner merge
-gate.
 
 ## Notes
 
-- A pull request that changes a protected file still gets a 405 from the bots. It goes through the owner path
-  (`scripts/gitea-owner-merge.sh`).
+- A pull request that changes a protected file still gets a 405 from the bots. It goes through the template's
+  owner path, unchanged by this admission: check by hand that the head is current with `main` and its required
+  check is green, then run `scripts/gitea-owner-op.sh` with a one-off ops file holding
+  `POST /repos/cchifor/repository-template/pulls/N/merge` and the body
+  `{"Do":"squash","force_merge":true,"head_commit_id":"<full sha>","delete_branch_after_merge":true}`.
+  `scripts/gitea-owner-merge.sh` does not fit this repository: it always merges with `"Do": "merge"`, which a
+  squash-only repository refuses.
 - A stacked pull request is merged into its base branch, not `main`. Hold the children with the `no-automerge`
   label (created on the repository 2026-12-13, id 363).
 
