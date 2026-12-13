@@ -86,19 +86,13 @@ pr_reviewer_repos:
   # workstation-bot, already a merge author. Record: docs/runbooks/specpulse-reviewer-onboarding.md.
   - cchifor/specpulse
   # Repository template (owner request, 2026-12-13): same two-persona review and reviewer merges,
-  # but the main rule is deliberately UNCHANGED. Gitea's template generation with protected_branch
-  # copies the template's live main rule into every generated repo, so a bots-only rule would block
-  # new repos; the template records its rule in its own .gitea/branch-protection.json. The reviewers
-  # got write by owner op 2026-12-13. Its PRs come from workstation-bot and renovate-bot, already
-  # merge authors. It is squash-only: see pr_reviewer_merge_style_by_repo. Record:
-  # docs/runbooks/repository-template-reviewer-onboarding.md.
+  # with the main branch-protection rule deliberately UNCHANGED: Gitea's template generation with
+  # protected_branch: true copies the template's live main rule into every generated repo, so a
+  # bots-only rule would block new repos. Merge commits have been allowed on it since 2026-12-13
+  # (owner decision), so the reviewers' normal merge commits work. The reviewers got write by owner
+  # op 2026-12-13. Its PRs come from workstation-bot and renovate-bot, already merge authors.
+  # Record: docs/runbooks/repository-template-reviewer-onboarding.md.
   - cchifor/repository-template
-# The Gitea merge style (the `Do` field) the reviewers use per repo: {repo: style}. Absent = "merge",
-# unchanged for every other repo. Only "merge" and "squash" are accepted; anything else makes the bot
-# refuse to merge. cchifor/repository-template allows squash merges only (its provenance tooling needs
-# one first-parent commit per PR), so a plain "merge" would be refused with a 405.
-pr_reviewer_merge_style_by_repo:
-  cchifor/repository-template: squash
 # PRs authored by the reviewer identities are never reviewed (no bot->bot trigger loops).
 pr_reviewer_ignore_authors:
   - reviewer-claude

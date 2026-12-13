@@ -1,8 +1,8 @@
 {
   "template": true,
   "private": false,
-  "default_merge_style": "squash",
-  "allow_merge_commits": false,
+  "default_merge_style": "merge",
+  "allow_merge_commits": true,
   "allow_rebase": false,
   "allow_rebase_explicit": false,
   "allow_fast_forward_only_merge": false,
