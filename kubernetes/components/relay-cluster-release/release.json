@@ -1,39 +1,39 @@
 {
   "version": 1,
-  "hubRelease": "0.21.1",
+  "hubRelease": "0.22.1",
   "rendererVersion": "6",
   "minClusterTool": "0.21.0",
   "images": {
-    "agent": "registry.chifor.me/relay/infrastructure-agent@sha256:0a84f51be812ac70a60fdedcb0e9f5c71ce0255b4c434c5a7a4e0128b227271f",
-    "runtime": "registry.chifor.me/relay/worker-runtime-pi@sha256:6176f0b666a067ef0035f5276e61e1c959fed45f70a446f4780a981757605e3b",
-    "proxy": "registry.chifor.me/relay/egress-proxy@sha256:9b887af01c1b33e88e7c3d0073ff8230288725437169f50b2eb2029527ddf223",
-    "canary": "registry.chifor.me/relay/infrastructure-agent@sha256:0a84f51be812ac70a60fdedcb0e9f5c71ce0255b4c434c5a7a4e0128b227271f"
+    "agent": "registry.chifor.me/relay/infrastructure-agent@sha256:71a71fa17b644a31a1d6d756a42ac922024f7d781c8e6a79f736dd32996517dd",
+    "runtime": "registry.chifor.me/relay/worker-runtime-pi@sha256:15068f45f4f3b9d66c1b0f72632b7086e4a90e769514d21a84eef4be5d541de1",
+    "proxy": "registry.chifor.me/relay/egress-proxy@sha256:8248b6c129ba41c2c77d6295a16d17987b24582a489dc4a658d8d9e3879f3985",
+    "canary": "registry.chifor.me/relay/infrastructure-agent@sha256:71a71fa17b644a31a1d6d756a42ac922024f7d781c8e6a79f736dd32996517dd"
   },
   "release": {
     "agent": {
-      "version": "v0.21.1",
-      "commit": "9eef30f6ab5228afe6e39290684ef5751a72c7f1"
+      "version": "v0.22.1",
+      "commit": "8b7953311b65b89925b1b33a403a959b96adea66"
     },
     "runtime": {
-      "version": "v0.21.1",
-      "commit": "9eef30f6ab5228afe6e39290684ef5751a72c7f1"
+      "version": "v0.22.1",
+      "commit": "8b7953311b65b89925b1b33a403a959b96adea66"
     },
     "proxy": {
-      "version": "v0.21.1",
-      "commit": "9eef30f6ab5228afe6e39290684ef5751a72c7f1"
+      "version": "v0.22.1",
+      "commit": "8b7953311b65b89925b1b33a403a959b96adea66"
     },
     "canary": {
-      "version": "v0.21.1",
-      "commit": "9eef30f6ab5228afe6e39290684ef5751a72c7f1"
+      "version": "v0.22.1",
+      "commit": "8b7953311b65b89925b1b33a403a959b96adea66"
     }
   },
-  "runtimeDigest": "64d5c16666859edac263da7b85bdb6f26441336f2ebcace05eaec7bc77b2d8c9",
+  "runtimeDigest": "d62aa9be30e0a473aef102974f2527151c8d2765d66eb82ffe0e54c113a9c6b6",
   "runtime": {
     "manifest": {
       "schemaVersion": 2,
       "kind": "relay-worker-runtime",
-      "version": "0.21.1",
-      "sourceCommit": "9eef30f6ab5228afe6e39290684ef5751a72c7f1",
+      "version": "0.22.1",
+      "sourceCommit": "8b7953311b65b89925b1b33a403a959b96adea66",
       "platform": "linux/amd64",
       "builder": {
         "rustc": "rustc 1.96.0 (ac68faa20 2026-05-25)",
@@ -63,17 +63,17 @@
         "entry": "packages/worker-runtime/supervisor/main.ts"
       },
       "inputs": {
-        "bundle:inputs": "823daf6af95a75a0b172506023a38dad785b172920658ffe58e516e370cf6c1f",
+        "bundle:inputs": "82a2d35b817463ab03d9ccd3315169070168ac4b324a7e23c33f9e211f872769",
         "bundle:node_modules": "a47bd605a60f1e2e551dda94330a95c0a286d810c63a51d1a2b1c8aceb263254",
-        "connector/Cargo.lock": "a9ea5c382f117ed57bd5b2f700e35357eb7b7e44cebde7c8a5987c17c52463db",
+        "connector/Cargo.lock": "772497aebf946795ab8cee1f9cef0fdde20a5ec7c1bccf54ee555dbe0aba19a1",
         "harness:tree": "4697a778fbe4b3277148049d4eca4846273d27bf0036a29344ebe096b8b4c979",
-        "holder/Cargo.lock": "859b74c9f69f302c8535fcac6556cbae8cb3dcfb703aa80352d7759580b1bc4d",
-        "package-lock.json": "89e65bfeeca13f802a16e245883a124e5adf642881fecb18945855dea3a6c2a1",
-        "tree:all-inputs": "b06f6c2327031af8eb8b247e84740f95e9c17a668702727f6aefac984cfb28ef",
-        "tree:connector": "10753e4c6a47645dd982030fdbd2c127c13966511734a4cfa4f5dd9da40f00b6",
-        "tree:holder": "30239475cebfcc0f920205b8febdc91184e462688b6f645e26da932da32e65ef",
+        "holder/Cargo.lock": "9b7ee5b53b55ef57dd06fd4ac79c0a1dd2d5b4f8633e9eab93a8e85797e93d6f",
+        "package-lock.json": "0c0e43ffc85ba142326734be33849336796cf91ee818a289879f7694f300ccbb",
+        "tree:all-inputs": "abe0323f06e2b167d20d7747b470277770d5196148ab9c9b8f073554444e1a62",
+        "tree:connector": "e423f5c7bdcfbc056c49496c7ae9e1a8800a8d1038fda96d29d9fbe226949e51",
+        "tree:holder": "971d3b68c62dda1592656384281a8939d8ea320df4d7d5c72ff6f4603711f323",
         "tree:packages/transport": "45928bef5806321823efea2036184db5e8b0961ffe88e85e5ff231b9e4cc621b",
-        "tree:packages/worker-runtime": "a71905de62115e2adbe544a1da5efa72bd99b6c3fb1919d4e0e3ed04ca017e99"
+        "tree:packages/worker-runtime": "6a089c91c8b575da0c358962f05eebf1e0defda48d9cab8d17e3346e5b7797be"
       },
       "guardConfig": {
         "version": 1,
@@ -85,7 +85,7 @@
         "require_launch_pin": true,
         "adapter": {
           "executable": "/opt/relay/relay-terminal-adapter",
-          "sha256": "b916a411f18dbba48d2d6b6087348f5b15e89a53db50c4a712b2934eecdc51e8",
+          "sha256": "ddbc428867f8500107054c767acc947c0b4931594a970d535f6033193d84bbe0",
           "argv": [
             "serve",
             "--socket",
@@ -121,12 +121,12 @@
         "leasePath": "/run/relay-lease/lease.json",
         "stateDir": "/run/relay-supervisor",
         "publisherPath": "/opt/relay/relay-container-guard",
-        "publisherSha256": "575893239b8f6ed33bcad9bed452ff74376edcb448fe93942657715f5b2fd50f",
+        "publisherSha256": "4a1fe7a7a965eb62932d527194a70e7e6d786a5f40b6607e749fdf1f7b410013",
         "controlDir": "/run/relay-control",
         "bridgePath": "/opt/relay/relay-worker-bridge",
-        "bridgeSha256": "d705f774714b0ff55cb40c3d9f1efe6af1c53cd030ea170d92d42d77b294f1d3",
+        "bridgeSha256": "a7221e458e0cebb58141ad2025c9f8cdf64b31c93630c700b56ad6d9f7474dac",
         "connectorPath": "/opt/relay/relay-connector",
-        "connectorSha256": "b0e048362f5be3fa4c9d730e36a803545e9264798e13ad7fd59ba244c9e1af9a",
+        "connectorSha256": "a5dfb87391a304c13a70a92e9a06c6cefc54823e98735b6d2a5bd2c36c0291ab",
         "harnessUid": 1000,
         "renewAfterFraction": 0.5,
         "retryMinMs": 1000,
@@ -137,7 +137,8 @@
           "terminalDir": "/run/relay/terminal",
           "busDir": "/run/relay/bus",
           "routerDir": "/run/relay-supervisor/router",
-          "harness": "pi"
+          "harness": "pi",
+          "routerKeyRotation": 1
         }
       },
       "holderProfiles": {
@@ -153,7 +154,7 @@
           "role": "guard-config",
           "filename": "container-guard.json",
           "installPath": "/etc/relay/container-guard.json",
-          "sha256": "d563a5a0d4035b60b92ac8d830688712e02596ab27625a32982de768836360cf",
+          "sha256": "3dd80ee608dd94d9511a363f8d71e74affb0085818afbe74ffe200c8d9cd3338",
           "size": 666,
           "mode": 292,
           "source": "built"
@@ -2763,8 +2764,8 @@
           "role": "connector",
           "filename": "relay-connector",
           "installPath": "/opt/relay/relay-connector",
-          "sha256": "b0e048362f5be3fa4c9d730e36a803545e9264798e13ad7fd59ba244c9e1af9a",
-          "size": 10502000,
+          "sha256": "a5dfb87391a304c13a70a92e9a06c6cefc54823e98735b6d2a5bd2c36c0291ab",
+          "size": 10695472,
           "mode": 365,
           "source": "built"
         },
@@ -2772,8 +2773,8 @@
           "role": "guard",
           "filename": "relay-container-guard",
           "installPath": "/opt/relay/relay-container-guard",
-          "sha256": "575893239b8f6ed33bcad9bed452ff74376edcb448fe93942657715f5b2fd50f",
-          "size": 2455600,
+          "sha256": "4a1fe7a7a965eb62932d527194a70e7e6d786a5f40b6607e749fdf1f7b410013",
+          "size": 2464048,
           "mode": 365,
           "source": "built"
         },
@@ -2781,8 +2782,8 @@
           "role": "holder",
           "filename": "relay-holder",
           "installPath": "/opt/relay/relay-holder",
-          "sha256": "f895d9536e8ad675847eb3455d75608fdeb86e667b86944503b8b4f347206b0d",
-          "size": 12247184,
+          "sha256": "217cee392b15e6ee9c34ed4c65bc479de0321b250b09f5318e86008e1954c6a9",
+          "size": 12284816,
           "mode": 365,
           "source": "built"
         },
@@ -2790,8 +2791,8 @@
           "role": "terminal-adapter",
           "filename": "relay-terminal-adapter",
           "installPath": "/opt/relay/relay-terminal-adapter",
-          "sha256": "b916a411f18dbba48d2d6b6087348f5b15e89a53db50c4a712b2934eecdc51e8",
-          "size": 2408400,
+          "sha256": "ddbc428867f8500107054c767acc947c0b4931594a970d535f6033193d84bbe0",
+          "size": 2779056,
           "mode": 365,
           "source": "built"
         },
@@ -2799,8 +2800,8 @@
           "role": "relay-web",
           "filename": "relay-web",
           "installPath": "/opt/relay/bin/relay-web",
-          "sha256": "3a9840ebe8c8a47906cd370d7399b9266eba5e421f007d9aa6c8e550f172b4a3",
-          "size": 40070,
+          "sha256": "07384fdadd620e3fe0e52b67a0a9392cce3f8c09012503f70a7d81b09029f0f5",
+          "size": 42334,
           "mode": 365,
           "source": "built"
         },
@@ -2808,8 +2809,8 @@
           "role": "bridge",
           "filename": "relay-worker-bridge",
           "installPath": "/opt/relay/relay-worker-bridge",
-          "sha256": "d705f774714b0ff55cb40c3d9f1efe6af1c53cd030ea170d92d42d77b294f1d3",
-          "size": 3890352,
+          "sha256": "a7221e458e0cebb58141ad2025c9f8cdf64b31c93630c700b56ad6d9f7474dac",
+          "size": 4350352,
           "mode": 365,
           "source": "built"
         },
@@ -2817,8 +2818,8 @@
           "role": "supervisor",
           "filename": "relay-worker-supervisor",
           "installPath": "/opt/relay/relay-worker-supervisor",
-          "sha256": "775d6c9bcaec07f1325112f8611a4b2af8d8bdead7fb9048eafeae073738bdb2",
-          "size": 1047372,
+          "sha256": "1c49d44068ec0c9cd514a652e131f969236c08a581a09f0046b079bcac075e70",
+          "size": 1085919,
           "mode": 365,
           "source": "built"
         },
@@ -2826,8 +2827,8 @@
           "role": "supervisor-config",
           "filename": "worker-supervisor.json",
           "installPath": "/etc/relay/worker-supervisor.json",
-          "sha256": "ce2b7d62891defbd17520138d7f1f65b51a56ce95e7a9b6896f389e28fa6b71c",
-          "size": 1008,
+          "sha256": "663a3e4e22b579630d1c273dd029654537b329ac1ed4fe832c916d1c9dd8738f",
+          "size": 1030,
           "mode": 292,
           "source": "built"
         }
@@ -2841,10 +2842,10 @@
     }
   },
   "template": {
-    "instructionsDigest": "b12321b5398eeae2196ebecc4e93bd7d85ae221ad1e2272edbf6beed5bac0013",
+    "instructionsDigest": "87bc32d84790775dc43b7482152a3d010a648b72813f7739cfe16d42991e5e15",
     "harness": {
       "adapter": "pi",
-      "adapterDigest": "b916a411f18dbba48d2d6b6087348f5b15e89a53db50c4a712b2934eecdc51e8",
+      "adapterDigest": "ddbc428867f8500107054c767acc947c0b4931594a970d535f6033193d84bbe0",
       "executableDigest": "7452d9e53e80984f8b681a26bf8ce80b53ab52757d0f61b4ab41333f5865dd82",
       "modelPolicy": "canary-pi-qwen"
     }
