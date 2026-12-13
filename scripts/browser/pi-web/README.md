@@ -73,7 +73,7 @@ prompt cannot satisfy them. Only `/api/agent/<id>` is used from the page, for th
 
 A few small turns on subscription seats through the router: 2 Sonnet turns for test 3, and for test 5 three turns that each read a ~28 KB file (about 13k
 tokens each; the prefix is cached), one `/compact` summary call and a follow-up turn, all on **Haiku** by default (about 40k fresh tokens at about a third of the Sonnet price), a handful of Haiku calls (bash, todo, subagent and its
-child), 1 Codex turn, and one Sonnet turn after the restart. No pay-per-use route is selected.
+child), 1 Codex turn, and one Sonnet turn after the restart (test 5 puts the shared session back on Sonnet at its end, because Pi resumes a session with its last model). No pay-per-use route is selected.
 
 **Test 5 on Haiku or Sonnet.** On Haiku it proves that the router-claude native Messages path, the Pi packages and pi-web's `/compact` handling work with a build-up of tool-result history, that a compaction entry is written and that the session continues; it is the same provider, extension and request shape as Sonnet. It does not prove the *quality* of a Sonnet summary or a Sonnet follow-up turn. Run `PI_WEB_COMPACT_MODEL=sonnet` (`PI_WEB_RUN_LIVE_UI_TEST=1 PI_WEB_COMPACT_MODEL=sonnet ./run.sh`) as a release gate, or after a change that is specific to Sonnet.
 

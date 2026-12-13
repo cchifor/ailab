@@ -3,7 +3,7 @@ import https from 'node:https';
 import assert from 'node:assert/strict';
 import {
   guard, RUN, MARK, CWD, SESSION_DIR, BASE, kube, pod, launch, newPage, gotoHome, newSessionInRun, openModelPicker,
-  pickModel, sessionIdOf, send, sessionEntries, finalAssistants, toolCalls, toolResults, textOf, waitTurn, bodyText,
+  pickModel, modelButton, sessionIdOf, send, sessionEntries, finalAssistants, toolCalls, toolResults, textOf, waitTurn, bodyText,
   BAD_TEXT, loadState, saveState,
 } from './support.mjs';
 
@@ -188,6 +188,10 @@ test('5 /compact in the test-3 session succeeds and the session keeps working', 
   const r = await waitTurn(page, sid, n);
   expect(r.text.trim().toLowerCase()).toMatch(/^ok\.?$/);
   expect(`${r.last.provider}/${r.last.model}`).toBe(`llm-router-claude/${COMPACT_MODEL}`);
+  // The session is test 9's too, and Pi resumes a session with its last recorded model: put it back on Sonnet (a
+  // picker change only, no tokens) so the restart test continues on the model test 3 started with.
+  if (COMPACT_MODEL !== 'sonnet') await pickModel(page, 'Claude Sonnet');
+  await expect(modelButton(page).filter({hasText: 'Claude Sonnet'})).toBeVisible();
 });
 
 test('6 Codex: llm-router-codex/gpt-6-astra answers', async ({page}) => {
