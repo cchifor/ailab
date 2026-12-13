@@ -20,6 +20,29 @@ pve_thin_textfile_enabled: true
 pve_thin_textfile_pools: ["{{ pve_thin_pool }}"]
 pve_thin_textfile_dir: /var/lib/prometheus/node-exporter
 
+# Thunderbolt storage-link TX wedge detector, ALERT ONLY (tag storage_link_watch; files/pve-storage-link-watch.sh).
+# On 2026-12-12 ai-node2's thunderbolt0 stopped transmitting while both ends said link up with carrier and the
+# kernel logged nothing: tx_packets flat, rx_packets growing, ARP for the NAS stuck in PROBE. talos-cp2 (disk on
+# qnap-nfs) was NotReady ~11 min and iSCSI volumes remounted read-only (ailab#2308). Every 30 s the script pings
+# the NAS once through the interface and compares the counters with the previous run; the TX-wedge signature for
+# pve_storage_link_watch_wedge_runs runs in a row sets pve_storage_link_wedged, which pages
+# (kubernetes/apps/infrastructure/monitoring/pve-storage-link-rules.yaml). It NEVER touches the link: the owner
+# chose alert only, because a bounce leaves read-only iSCSI remounts that need a manual sweep
+# (docs/runbooks/qnap-storage-setup.md "13. Thunderbolt TX wedge").
+# On where the storage link is Thunderbolt (inventory storage_role tb: ai-node1/2). ai-node3's link is a
+# PCIe-tunnelled 10GbE NIC (enp99s0), a different driver with no such failure seen; it stays off. Off = the
+# timer, the script and the metrics files are removed.
+pve_storage_link_watch_enabled: "{{ (storage_role | default('')) == 'tb' }}"
+pve_storage_link_watch_iface: "{{ storage_iface | default('thunderbolt0') }}"
+# The NAS address directly on that link (node1/2: the QNAP service IP on tbtbr0).
+pve_storage_link_watch_peer: "{{ qnap_peer_ip | default(storage_service_ip) }}"
+# Consecutive 30-s runs with the link up, the ping failing and tx_packets flat (rx moving) before it says wedged.
+# A healthy run always moves tx (its own ping goes out before the counters are read), so 3 runs is ~60-90 s of
+# proof; the alert adds `for: 1m`.
+pve_storage_link_watch_wedge_runs: 3
+pve_storage_link_watch_ping_timeout_s: 2
+pve_storage_link_watch_textfile_dir: /var/lib/prometheus/node-exporter
+
 # LVM thin-pool zeroing: the `zero` flag on the pool that holds the guests' disks (local-lvm).
 # With it ON, the first write to a newly provisioned 64 KiB chunk zero-fills the rest of the chunk.
 # These drives have no Write Zeroes (write_zeroes_max_bytes = 0), so the zeros are real NAND writes.

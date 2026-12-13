@@ -653,6 +653,106 @@ MSYS_NO_PATHCONV=1 kubectl --context admin@ai -n trident exec <trident-node-linu
 Then force-sync any ExternalSecret whose hourly refresh hit the OpenBao outage
 (`kubectl annotate externalsecret <name> force-sync=$(date +%s) --overwrite`).
 
+## 13. Thunderbolt TX wedge (2026-12-12, ailab#2308)
+
+**Symptom:** a Talos VM on ai-node1 or ai-node2 goes NotReady ("Kubelet stopped posting node status"), and the host
+logs `nfs: server 10.55.0.254 not responding`. etcd keeps quorum (2/3): only that host's member stalls (ADR 0043
+risk 2). On 2026-12-12 (~09:05-09:16Z) it was ai-node2: talos-cp2 was NotReady ~11 min, and iSCSI volumes of the
+host's Talos VMs remounted read-only.
+
+**Signature.** Both ends say the link is up with carrier, and neither kernel logs anything. The host has stopped
+**transmitting** on `thunderbolt0`:
+- host: a ping to `10.55.0.254` through `thunderbolt0` loses everything; `ip neigh` for `10.55.0.254` stays in
+  `PROBE`; across the ping `statistics/tx_packets` does not move while `statistics/rx_packets` grows;
+- NAS (`python scripts/qnap-ssh.py --sudo ...`): the host's port (`tbtnet0p0` for ai-node2 on 12-12) has rx frozen and
+  tx growing; the host's MAC has aged out of `brctl showmacs tbtbr0`; `ip neigh` for the host's `10.55.0.x` is
+  `INCOMPLETE`.
+
+ai-node3 cannot have it: its storage link is the PCIe-tunnelled 10GbE NIC `enp99s0`, not Thunderbolt networking.
+
+**Detection (alert only).** `pve-storage-link-watch` (role `pve_base`, tag `storage_link_watch`; on the inventory's
+`storage_role: tb` hosts, ai-node1/2) runs every 30 s. Each run pings the NAS once through the interface, then
+compares `tx_packets`/`rx_packets` with the previous run. A healthy run always moves tx, because the ping goes out
+before the counters are read. Three runs in a row (~60-90 s) with the link up, the ping failing, tx flat and rx moving
+set `pve_storage_link_wedged`. The alerts are in `kubernetes/apps/infrastructure/monitoring/pve-storage-link-rules.yaml`:
+- `ProxmoxStorageLinkTxWedged` (critical) pages 1 min after that;
+- `ProxmoxStorageLinkWatchStale`, `ProxmoxStorageLinkWatchMissing` (warning) say the detector itself is broken;
+- `ProxmoxStorageLinkTxStalledNetdev` (critical) is the fallback from node_exporter's own counters while the
+  detector is not reporting.
+
+Every change is also in the host's journal, which does not depend on the cluster:
+`journalctl -u pve-storage-link-watch` (the wedge is logged at priority err, so `journalctl -p err` shows it).
+Prometheus can be blind during this failure. On 12-12 the hosts' netdev series went absent from ~09:07Z, and nothing
+was stored for any host from 09:10 to 09:18Z. Its volume is on `qnap-iscsi` too.
+
+**Nothing bounces the link by itself.** That is the owner's decision: a bounce leaves read-only iSCSI remounts
+behind, and those need the manual sweep below. The detector never changes the link. `tb-link.timer` (role
+`thunderbolt_net`, every 30 s) only runs `ip link set up` and `ifup`, which do nothing to a link that is already up,
+so it does not clear the wedge either.
+
+**Confirm (read-only), on the host the alert names** (ai-node1 `192.168.0.2`, ai-node2 `192.168.0.3`):
+
+```bash
+python scripts/node-ssh.py 192.168.0.3 'grep -v "^#" /var/lib/prometheus/node-exporter/pve_storage_link.prom; journalctl -u pve-storage-link-watch -n 20 --no-pager'
+python scripts/node-ssh.py 192.168.0.3 'ip -br link show thunderbolt0; ip -br addr show thunderbolt0; ip neigh show 10.55.0.254; s=/sys/class/net/thunderbolt0/statistics; a=$(cat $s/tx_packets); b=$(cat $s/rx_packets); ping -c 3 -W 1 -I thunderbolt0 10.55.0.254; echo "tx +$(( $(cat $s/tx_packets) - a )) rx +$(( $(cat $s/rx_packets) - b ))"'
+```
+
+It is the wedge when the link is `UP` with its `10.55.0.x/24` address, the ping loses all 3, and the last line says
+`tx +0` with `rx` above 0. If tx moves but the ping fails, the host is transmitting: this is not the wedge, so look at
+the NAS (§2, §12). If the address is missing, `tb-link.timer` runs `ifup` every 30 s; check
+`systemctl status tb-link.timer`.
+
+**Fix (manual, ~5 s), on that host only.** Detach it, so that the `up` runs even if the SSH session drops:
+
+```bash
+python scripts/node-ssh.py 192.168.0.3 'nohup sh -c "ip link set thunderbolt0 down; sleep 3; ip link set thunderbolt0 up" > /root/tb-bounce.log 2>&1 &'
+```
+
+The interface's config (`/etc/network/interfaces.d/thunderbolt0.cfg`, role `storage_net`) is one static address, and it
+survives the bounce. On 12-12 NFS said `OK` in ~20 s, cp2 was Ready in ~45 s, and etcd was 3/3 after that. Verify:
+the confirm commands above (`tx` moves, the ping answers), the Talos node `Ready`, `talosctl ... etcd status` 3/3
+in sync, and the detector's journal line "TX wedge ... is over". If tx is still flat after the bounce, do not reboot
+the host on a hunch: its guests are processing data. Escalate to the owner.
+
+**After every bounce: sweep that host's Talos VMs for read-only iSCSI remounts.** Every Talos VM on the host sends
+its iSCSI over this link: talos-cp1 (`.41`) and agent-node-1 (`.47`) on ai-node1, talos-cp2 (`.42`) and agent-node-2
+(`.48`) on ai-node2 (`qm list` on the host is the truth). An ext4 that hit I/O errors during the wedge has remounted
+read-only, and it stays so after the link recovers. **The node's `/proc/mounts` may still say `rw`** (it did on 12-12),
+so do not judge by mount flags:
+1. The Talos kernel log, per VM, names the devices that went read-only:
+
+   ```bash
+   kubernetes/infra/_out/talosctl-1142.exe -n 192.168.0.42 dmesg | grep -iE 'remounting filesystem read-only|EXT4-fs error|I/O error'
+   ```
+2. Pod start time against the recovery time. A pod with a PVC on that node that started **before** the bounce carried
+   its volume through the wedge; a pod that started after it was re-staged and is fine. Node names:
+   `kubectl --context admin@ai get nodes -o wide`.
+
+   ```bash
+   kubectl --context admin@ai get pods -A --field-selector spec.nodeName=<node> \
+     -o custom-columns='NS:.metadata.namespace,POD:.metadata.name,STARTED:.status.startTime,PVC:.spec.volumes[*].persistentVolumeClaim.claimName' \
+     | grep -v '<none>$'
+   ```
+
+   For each old one, look for `Read-only file system` in its logs and for restarts. `kubectl delete pod` re-stages
+   the volume read-write (its StatefulSet or Deployment recreates it). Do one database at a time. On 12-12 cp2's pods
+   had been evicted and re-staged (fine). `relay-budget-postgres-0` on agent-node-2, a pod from 11-27, crash-looped
+   on "Read-only file system" until it was deleted; its WAL recovery was clean.
+3. Prometheus: if its pod is on one of these nodes, check that it ingests again. Its TSDB is on `qnap-iscsi`, and a
+   read-only remount there stores nothing while every target still looks up.
+4. Flux: controllers evicted off the CP can leave Kustomizations `Progressing`
+   (`kubectl --context admin@ai get ks -A`). Nudge them with
+   `kubectl annotate ks <name> -n flux-system reconcile.fluxcd.io/requestedAt="$(date +%s)" --overwrite`.
+
+**Rollout of the detector:** one host at a time, check mode first: `just storage-link-watch --limit ai-node1 --check
+--diff`, then without `--check`. Then on the host, `systemctl list-timers pve-storage-link-watch.timer` and
+`grep -v '^#' /var/lib/prometheus/node-exporter/pve_storage_link.prom`, which should show `up 1`, `ping_ok 1`,
+`wedged 0` and a tx delta in the thousands. ai-node3 gets the "off" branch (nothing installed). The alert rules ship
+with Flux (monitoring kustomization). Tests: `scripts/tests/test_pve_storage_link_watch.py` (script-tests), the
+fixtures `kubernetes/apps/infrastructure/monitoring/pve-storage-link-rules.test.yaml` (rules-lint), and by hand
+`bash ansible/roles/pve_base/tests/test-storage-link-watch-converge-docker.sh`, which reproduces the signature on a
+veth pair with `tc netem`.
+
 ## Open items this audit did NOT close
 
 | Gap | Why it is still open |
