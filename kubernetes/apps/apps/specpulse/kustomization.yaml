@@ -301,9 +301,13 @@ images:
   # Previous production pin sha256:6c94a5d3c58619ab90ba37bbd1d352c2a79b5c07a2604bac5374d602d9d927a9 (main c776424,
   # publish run 184699, schema 0020).
   # Verified the new digest from registry tag sha-2c3a7524ac2f39da399f9f456e6ecf6dfd164dfa.
+  # Navigation, validation recovery and contributor ranking (#111). No migration or configuration changes.
+  # Verified the registry digest and OCI revision for sha-7db67681ed83be493b5b934b68059bf55690bca7.
+  # Roll back by restoring the previous digest, sha256:a8c4b1ff7940f62dbf1c8d19e78b77318af31f37f5aa4195d8c19836f5988049
+  # (main 2c3a752, publish run 188384, schema 0020).
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:a8c4b1ff7940f62dbf1c8d19e78b77318af31f37f5aa4195d8c19836f5988049 # publish run 188384, main 2c3a7524ac2f39da399f9f456e6ecf6dfd164dfa, #108, #109 and #110
+    digest: sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa # publish run 188637, main 7db67681ed83be493b5b934b68059bf55690bca7, #111
 patches:
   # Enable all built-in Vue pages with SPECPULSE_UI=all on the application container and keep its memory override.
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
