@@ -121,6 +121,42 @@ lifetime. dev-worker-4 can observe it with its viewer login on agents that end n
 `researcher-2..4` end around 2026-12-11 19:18Z, and the warning shows 60 and 10 minutes before that.
 A short-lifetime template would be an admin change to production, so do not add one for this.
 
+## Revise an environment (release migration)
+
+An environment keeps the release it was paired on (its frozen runtime). Relay v0.22 can migrate it to the
+hub's release file without re-pairing: an admin-approved definition revision, a "revise". The window's
+admin does it, never the owner's browser and never relay-operator (relay-operator must not approve anything).
+
+```sh
+python scripts/relay-e2e-window.py open --expect-release relay-0.22.1 --cluster ailab-k8s-4 --no-agent
+python scripts/relay-e2e-window.py revise ailab-k8s-4 --expect-version 0.22.1 --preview-only   # reads, writes nothing
+python scripts/relay-e2e-window.py revise ailab-k8s-4 --expect-version 0.22.1                  # preview, then approve
+# then, where the environment's tool state lives, with a tool >= the preview's minClusterTool:
+relay-connector cluster verify --apply
+```
+
+Wait until the environment shows the new revision applied and checked; it admits nothing until then. Only
+after that, `add --slot N` agents (or `close`).
+
+- `revise` works only while a window holds the Lease, like `slot` and `add`. `--release` is `current`
+  (the hub's release file; the default), `keep` (the environment's own release, with `--max-lifetime-s`) or
+  `applied` (revert an unapplied revision).
+- The call tool GETs the preview and refuses, sending nothing (rc 1), if it lists any blocking refusal, if
+  the target's agent and runtime role versions are not `v<--expect-version>`, or if a digest is missing.
+  Otherwise it POSTs exactly the preview's target and its four digests (release, input, output, pool). The hub
+  recomputes under the environment lock and answers 409 `release_changed` or `digest_mismatch` if anything moved;
+  run the preview again then.
+- The operation id is a fresh uuid4 on every approval, as for slot edits.
+- The output has the preview's safe fields only: the revision it creates, both sides' release digest,
+  renderer, lifetime, per-role versions and image digests, the digests, `minClusterTool`, the kind, whether the
+  network changes, the running agents, and the warnings and blocking refusals.
+- The approval records relay-e2e-admin as the actor. Relay does not re-check a definition revision's approver
+  afterwards (what it re-checks are grants, creation policies, delegations, management authorities, repository
+  access and start jobs: the `isAdmin` callers in `server/workers/**`), so the admin may lose its role at
+  `close` without affecting the revision. It is still never relay-operator.
+- `close` does not undo a revise: it removes agents and resets only the slots the admin edited, through new
+  definition revisions on whatever release the environment then holds.
+
 ## The reaper (the backstop)
 
 If the workstation dies inside a window, both roles would stand. CronJob `relay/relay-e2e-reaper`
