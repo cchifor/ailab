@@ -147,8 +147,9 @@ Two tools hand work to a child session (ADR 0048, amending ADR 0047 decision 2a)
   JSON with `version: 1` and leaves a file it cannot parse that way, or with another `version`, untouched with a log
   line (the pod still starts). Fix or remove such a file, then set the switch again.
 - **pi-subagents** declares only its loader, `subagents_enable`, until the model calls it (`toolActivation: dynamic`).
-  On our models `subagent` appears from the **next** prompt on (the loader says so in its reply), and that first
-  call costs one prompt-cache miss. From then on that session declares both tools.
+  `subagent` is declared from the model's next request on, in the same turn: Pi re-declares the tools under a new
+  leading system message (our models allow no mid-conversation tool change), which costs one prompt-cache miss. The
+  model can call it in the same prompt. From then on that session declares both tools.
 - **Which one the model picks** comes from the seeded `~/.pi/agent/AGENTS.md` (from `seed/agents.global.md`): `Agent` for
   "a subagent" and parallel work, `subagents_enable` only when the user asks for pi-subagents, one of its agents or a
   workflow. Without it, Claude Haiku loaded pi-subagents for a plain "use a subagent" request (2 of 2). The seed manages

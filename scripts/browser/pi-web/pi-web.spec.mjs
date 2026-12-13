@@ -272,24 +272,37 @@ test('8a Subagent: a plain request goes to pi-web\'s Agent, and the child is a s
   await page.screenshot({path: 'test-results/t8a-agent.png'});
 });
 
-test('8b Subagent on request: pi-subagents loads with subagents_enable, then runs scout on the next prompt', async ({page}) => {
+test('8b Subagent on request: pi-subagents loads with subagents_enable, then runs scout', async ({page}) => {
   test.setTimeout(600000);
   await newSessionInRun(page);
   await pickModel(page, 'Claude Haiku');
   await send(page, 'Use pi-subagents\' scout agent to list the files in the current directory, then reply with the file names.');
   await expect.poll(() => sessionIdOf(page), {timeout: 30000}).toBeTruthy();
   const sid = sessionIdOf(page);
-  const first = await waitTurn(page, sid, 0, {timeout: 240000});
-  const firstNames = used(first.entries);
+  const marker = r => r.text.includes(`${MARK}-scout.txt`);
+  const ranScout = es => toolCalls(es, 'subagent').some(c => JSON.stringify(c.arguments).includes('"scout"'));
+  let {entries, text} = await waitTurn(page, sid, 0, {timeout: 360000});
+  const firstNames = used(entries);
   expect(firstNames, `the first prompt loads pi-subagents (tools used: ${firstNames.join(',')})`).toContain('subagents_enable');
-  expect(toolResults(first.entries, 'subagents_enable').every(r => !r.isError), 'the loader succeeded').toBe(true);
-  // The loader's own reply: on models without mid-conversation tool changes (ours), `subagent` is declared from the
-  // next prompt on, never in the same one.
-  expect(firstNames).not.toContain('subagent');
+  expect(toolResults(entries, 'subagents_enable').every(r => !r.isError), 'the loader succeeded').toBe(true);
+  // `subagent` is declared from the next model request on: Pi re-declares the session's tools within the same turn
+  // (on our models under a new leading system message, one prompt-cache miss), so the model may run scout in this very
+  // prompt, after the loader (seen live on 2026-12-13). If it did not, a second prompt asks again.
+  if (firstNames.includes('subagent')) {
+    expect(firstNames.indexOf('subagent'), 'subagent only after the loader').toBeGreaterThan(firstNames.indexOf('subagents_enable'));
+  }
   expect(await activeTools(page, sid)).toContain('subagent');
-  const n = finalAssistants(first.entries).length;
-  await send(page, 'Go ahead: run pi-subagents\' scout agent now to list the files in the current directory, then reply with the file names.');
-  const {entries, text} = await waitTurn(page, sid, n, {timeout: 360000, until: r => r.text.includes(`${MARK}-scout.txt`)});
+  if (ranScout(entries)) {
+    // a background run wakes the session when it is done: wait for that answer
+    if (!text.includes(`${MARK}-scout.txt`)) ({entries, text} = await waitTurn(page, sid, 0, {timeout: 360000, until: marker}));
+  } else {
+    const n = finalAssistants(entries).length;
+    await send(page, 'Go ahead: run pi-subagents\' scout agent now to list the files in the current directory, then reply with the file names.');
+    ({entries, text} = await waitTurn(page, sid, n, {timeout: 360000, until: marker}));
+  }
+  const when = firstNames.includes('subagent') ? 'the first prompt, after the loader' : 'the second prompt';
+  console.log(`test 8b: scout ran on ${when}`);
+  test.info().annotations.push({type: 'scout-ran-on', description: when});
   const runs = toolCalls(entries, 'subagent');
   expect(runs.some(c => JSON.stringify(c.arguments).includes('"scout"')), `a subagent call with agent "scout" (calls: ${JSON.stringify(runs.map(c => c.arguments)).slice(0, 300)})`).toBe(true);
   const results = toolResults(entries, 'subagent');

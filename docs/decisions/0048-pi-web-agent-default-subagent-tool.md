@@ -39,8 +39,10 @@ coexist: pi-web suppresses only a legacy extension that registers `Agent` itself
 2. **pi-subagents stays installed, loaded on request** (`toolActivation: "dynamic"`). Workflows, chains, review loops,
    councils and its agent library stay one request away, as ADR 0047 decision 2a wanted.
    - Until the model calls the 160-token loader `subagents_enable`, a session declares one delegation schema.
-   - Our models do not allow mid-conversation tool changes, so `subagent` appears from the next prompt on, and that
-     first call costs one prompt-cache miss.
+   - `subagent` is declared from the next model request on, within the same turn. Our models do not allow
+     mid-conversation tool changes, so Pi re-declares the session's tools under a new leading system message, and that
+     costs one prompt-cache miss. Seen live on 2026-12-13: Haiku called `subagents_enable`, then `subagent` in the
+     same prompt. The loader's own reply ("otherwise, wait for the next user prompt") covers hosts that cannot do this.
 3. **A seeded global `~/.pi/agent/AGENTS.md`** (from `seed/agents.global.md`) says which tool to use:
    - `Agent` for "a subagent" and for parallel work;
    - `subagents_enable` only when the user asks for pi-subagents, one of its agents, or one of its workflows.
