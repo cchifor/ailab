@@ -7,7 +7,7 @@ import {existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync} 
 import {tmpdir} from 'node:os';
 import {dirname, join} from 'node:path';
 import {scanActivity, restartThroughZero} from './guards.mjs';
-import {cleanup, MISSIONS_DIR, MISSIONS_JS, RUN, CWD, SESSION_DIR} from './support.mjs';
+import {cleanup, MISSIONS_DIR, MISSIONS_JS, missionPointer, RUN, CWD, SESSION_DIR} from './support.mjs';
 
 const fail = msg => () => { throw new Error(msg); };
 const recorder = (failing = {}) => {
@@ -125,5 +125,9 @@ await run('c6 the run\'s mission folder is verified gone like the cwd and the se
   const problems = await cleanup(null, [], {exec});
   assert.ok(problems.includes(`still present: ${MISSIONS_DIR}`), problems.join('\n'));
   assert.ok(problems.some(p => /CLEANUP NOT VERIFIED/.test(p) && p.includes(MISSIONS_DIR)), 'the by-hand steps name it');
+});
+await run('c7 missionPointer() names the global-index pointer as pi-subagents\' store does (sha256 of cwd, NUL, id)', async () => {
+  const want = `/home/node/.pi/agent/missions/index/${createHash('sha256').update(`${CWD}\0m-1`).digest('hex')}.json`;
+  assert.equal(missionPointer('m-1'), want);
 });
 console.log(`all ${n} checks passed`);

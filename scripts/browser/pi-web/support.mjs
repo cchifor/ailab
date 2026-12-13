@@ -17,6 +17,9 @@ export const CWD = `/home/node/pi-cwd/${MARK}`;
 export const SESSION_DIR = `/home/node/.pi/agent/sessions/--home-node-pi-cwd-${MARK}--`;
 // pi-subagents' mission records for this cwd (test 8b): its store keys the project folder by sha256 of the cwd.
 export const MISSIONS_DIR = `/home/node/.pi/agent/missions/projects/${createHash('sha256').update(CWD).digest('hex')}`;
+// ...and the global-index pointer of one of its missions (store.js indexPath: sha256 of the root, NUL, the mission id).
+export const missionPointer = id =>
+  `/home/node/.pi/agent/missions/index/${createHash('sha256').update(`${CWD}\0${id}`).digest('hex')}.json`;
 
 // State that tests share (the test-3 session id). A file, because a worker restarts after a failed test.
 const STATE = `/tmp/pi-web-run-${RUN}.json`;
