@@ -347,30 +347,35 @@ sp-backup-keygen:
 sp-backup-baseline:
     bash scripts/specpulse-backup.sh baseline
 
-# AFTER both stop commits: only replica counts may differ since BASE_SHA; records the stopped revisions.
-sp-backup-stopped base_sha:
-    bash scripts/specpulse-backup.sh stopped {{base_sha}}
+# AFTER both stop commits (BASE = the applied revision at the baseline, FIRST = app stop, SECOND = identity stop): only
+# those two replica counts may differ, in that order; the stopped revisions are DERIVED from them, never observed.
+sp-backup-stopped base_sha first_sha second_sha:
+    bash scripts/specpulse-backup.sh stopped {{quote(base_sha)}} {{quote(first_sha)}} {{quote(second_sha)}}
 
-# Read-only quiesce preconditions; `--start-clock` at the first stop starts the 90 min outage budget.
-sp-backup-check *args:
-    bash scripts/specpulse-backup.sh check {{args}}
+# Starts the 90 min outage budget at the FIRST stop; refuses to restart a running clock.
+sp-backup-clock-start:
+    bash scripts/specpulse-backup.sh clock-start
+
+# Read-only two-sample quiesce preconditions.
+sp-backup-check:
+    bash scripts/specpulse-backup.sh check
 
 # Capture the matched, encrypted set (public key only; never decrypts). RECIPIENT is the independently confirmed public key.
 sp-backup recipient:
-    bash scripts/specpulse-backup.sh backup {{recipient}}
+    bash scripts/specpulse-backup.sh backup {{quote(recipient)}}
 
 # Ciphertext to the dedicated bucket (bucket-scoped uploader key on the clipboard: access key id, newline, secret), then start
 # the unscheduled off-site leg as printed. Drive read-back with an independent rclone config follows.
 sp-backup-upload stamp:
-    bash scripts/specpulse-backup.sh upload {{stamp}}
+    bash scripts/specpulse-backup.sh upload {{quote(stamp)}}
 
 sp-backup-readback stamp manifest_sha256:
-    bash scripts/specpulse-backup.sh readback {{stamp}} {{manifest_sha256}}
+    bash scripts/specpulse-backup.sh readback {{quote(stamp)}} {{quote(manifest_sha256)}}
 
 # Restore drill into the isolated namespace. MANIFEST_SHA256 is the digest the owner recorded for this STAMP. Needs the key
 # on the clipboard and SP_SOPS_AGE_KEY (path of the estate age identity, read-only, network-disabled container).
 sp-restore-drill stamp manifest_sha256:
-    bash scripts/specpulse-backup.sh drill {{stamp}} {{manifest_sha256}}
+    bash scripts/specpulse-backup.sh drill {{quote(stamp)}} {{quote(manifest_sha256)}}
 
 # Removes the drill namespace and reports (never deletes) any PV it left.
 sp-restore-drill-down:

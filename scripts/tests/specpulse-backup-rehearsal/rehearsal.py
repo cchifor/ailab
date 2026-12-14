@@ -19,9 +19,10 @@ import time
 import traceback
 
 REPO = pathlib.Path("/w")
-sys.path.insert(0, str(REPO / "scripts"))
+# The PRODUCTION package, installed in the image's site-packages and imported under `python -I`: no path injection, so the
+# rehearsal fails when the image cannot import its own tools. (Only the test fixtures come from the checkout.)
+from specpulse_backup import capture, cli, inventory, lib, stream, verify  # noqa: E402
 sys.path.insert(0, str(REPO / "scripts" / "tests"))
-from specpulse_backup import capture, cli, inventory, lib, verify  # noqa: E402
 import test_specpulse_hosted_backup as fx  # noqa: E402
 
 SP_IMAGE = "registry.chifor.me/specpulse/specpulse@sha256:1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542"
@@ -72,13 +73,6 @@ def cleanup():
     for v in sorted(made["volumes"]):
         d("volume", "rm", "-f", v, check_rc=False)
     d("network", "rm", NET, check_rc=False)
-
-
-def hygiene_flags():
-    """The exact HYGIENE array of scripts/specpulse-backup.sh, so the log test uses the shipped flags."""
-    text = (REPO / "scripts/specpulse-backup.sh").read_text()
-    body = re.search(r"^HYGIENE=\((.*?)\)\n", text, re.M | re.S).group(1)
-    return [t for t in re.sub(r"#.*", "", body).split() if t]
 
 
 def seed_script():
@@ -147,7 +141,7 @@ create role identity login nosuperuser; create database identity owner identity;
 \\c identity identity
 create table realm (id text primary key, name text); insert into realm values ('r1','sp-login'),('r2','master');
 create table client (id text primary key, realm_id text, client_id text);
-insert into client values ('c1','r1','sp-web'),('c2','r1','sp-provision-ui'),('c3','r2','admin-cli');
+insert into client values ('c1','r1','sp-login'),('c2','r2','sp-provision'),('c3','r2','admin-cli');
 create table redirect_uris (client_id text, value text); insert into redirect_uris values ('c1','https://specpulse.ai/auth/callback');
 create table identity_provider (internal_id text primary key, provider_alias text, realm_id text, enabled boolean);
 insert into identity_provider values ('i1','google','r1',true);
@@ -159,6 +153,7 @@ def main():
     outcome = 1
     try:
         d("network", "create", "--internal", "--subnet", "10.251.78.0/24", NET, check_rc=False)
+        entry_smoke()
         key_id, key_pub = pathlib.Path("/tmp/id.txt"), None
         kg = subprocess.run(["age-keygen", "-o", str(key_id)], capture_output=True, text=True)
         key_pub = [w for w in kg.stderr.split() if w.startswith("age1")][-1]
@@ -240,6 +235,7 @@ def main():
         facts["sp_install_absent"] = not any(c.endswith("/sp-install") for c in facts["clients"])
         manifest = lib.build_manifest("20261214T101500Z", recipient, arts, {
             "inventory": before["inventory"], "dbs": described["dbs"], "pg": facts, "roots": before["roots"],
+            "expected_workspaces": described["expected_workspaces"],
             "cnpg_image": PG_IMAGE})
         manifest_bytes = lib.json_compact(manifest)
         subprocess.run(["age", "-r", recipient, "-o", str(stage / "manifest.age")], input=manifest_bytes, check=True)
@@ -250,9 +246,9 @@ def main():
         rc_, rd_ = volume("rcontrol"), volume("rcustomers")
         for v, mount in ((rc_, "/control"), (rd_, "/data")):
             d("run", "--rm", "--user", "0", "--entrypoint", "sh", "-v", "%s:%s" % (v, mount), TOOLS_IMAGE, "-c",
-              "chown 10001:10001 %s && chmod 0770 %s" % (mount, mount))
+              "chown 0:10001 %s && chmod 2775 %s" % (mount, mount))
         run("verify", SP_IMAGE, "-I", "-c", "import time; time.sleep(3600)", entrypoint="python", user="10001", net="none",
-            mounts=["%s:/control" % rc_, "%s:/data" % rd_], tmpfs=["/tmp:size=64m,uid=10001,gid=10001",
+            mounts=["%s:/control" % rc_, "%s:/data" % rd_], tmpfs=["/tmp:size=64m,uid=10001,gid=10001", "/gate:size=1m,uid=10001,gid=10001",
                                                                    "/run/secrets:size=1m,uid=10001,gid=10001"], extra=["--read-only"])
         ship("verify", "/tmp/tools")
         d("run", "-d", "--name", P + "rpg", "--user", "26", "--network", "none", "--entrypoint", "bash",
@@ -267,37 +263,31 @@ def main():
         consumers = {
             "pg": ["docker", "exec", "-i", P + "rpg", "pg_restore", "--role=identity", "-O", "-x", "-e", "-h", "/sock",
                    "-U", "identity", "-d", "identity"],
-            "control": ["docker", "exec", "-i", P + "verify", "sh", "-c",
-                        "umask 077; exec tar -x --numeric-owner --same-permissions --acls --xattrs -C /control"],
-            "customers": ["docker", "exec", "-i", P + "verify", "sh", "-c",
-                          "umask 077; exec tar -x --numeric-owner --same-permissions --acls --xattrs -C /data"],
+            "control": ["docker", "exec", "-i", P + "verify", "sh", "-c", cli.UNTAR % "/control"],
+            "customers": ["docker", "exec", "-i", P + "verify", "sh", "-c", cli.UNTAR % "/data"],
         }
-        # pass 1: the tar listing is validated before any extraction; every stream is authenticated to its end
+        # pass 1 (the PRODUCTION stream functions): every stream is authenticated to its end and bound to the manifest, and
+        # the tar listing is validated before any extraction
         for name in ("pg", "control", "customers"):
             rec = manifest["artifacts"][name + ".age"]
-            codes = capture.relay_authenticated(dec, ["cat"], rec["plain_sha256"], rec["plain_bytes"], str(final / (name + ".age")))
-            check("drill pass 1 authenticated read: " + name, codes == [])
-        import tarfile
-        for name in ("control", "customers"):
-            p1 = subprocess.Popen(dec + [str(final / (name + ".age"))], stdout=subprocess.PIPE)
-            members = cli.tar_members(p1.stdout)
-            p1.stdout.read()
-            p1.wait()
-            check("drill pass 1 tar listing valid: " + name, lib.check_tar_members(members) == [])
-        # pass 2: feed
+            codes = relay(dec, final / (name + ".age"), lambda src, r=rec, n=name: stream.hash_stream(src, r, n != "pg"))
+            check("drill pass 1 authenticated read and listing: " + name, codes == [])
+        # pass 2: feed, bound to the same digest
         for name in ("pg", "control", "customers"):
             rec = manifest["artifacts"][name + ".age"]
-            codes = capture.relay_authenticated(dec, consumers[name], rec["plain_sha256"], rec["plain_bytes"],
-                                                str(final / (name + ".age")))
+            codes = relay(dec, final / (name + ".age"), lambda src, r=rec, n=name: stream.feed_stream(src, consumers[n], r))
             check("drill pass 2 restore: " + name, codes == [])
 
         # ---- checks on the restored set, as uid 10001, before any app start
         rinv = json.loads(exec_in("verify", "python", "-I", "/tmp/tools/podjob.py", "inventory", "/control", "/data").stdout)
         for vol in ("control", "customers"):
             bad = lib.compare_inventory(manifest["inventory"][vol], rinv["inventory"][vol])
+            if bad:
+                print(bad, [e for e in rinv["inventory"][vol] if e not in manifest["inventory"][vol]][:3],
+                      [e for e in manifest["inventory"][vol] if e not in rinv["inventory"][vol]][:3])
             check("restored inventory equals captured (owners, modes, links, sparse contents): " + vol, bad == [])
         proc = exec_in("verify", "python", "-I", "/tmp/tools/verify.py", "/control", "/data",
-                       input=json.dumps({"dbs": manifest["dbs"]}).encode(), check_rc=False)
+                       input=json.dumps({"dbs": manifest["dbs"], "expected_workspaces": manifest["expected_workspaces"]}).encode(), check_rc=False)
         lines = [ln for ln in proc.stdout.decode().splitlines() if cli.SAFE_LINE.match(ln)]
         check("owner's SQLite checks all PASS on the restored volumes (WAL recovered)",
               proc.returncode == 0 and lines and all(ln.startswith("PASS") for ln in lines))
@@ -306,6 +296,8 @@ def main():
         check("restored PostgreSQL facts equal the capture (as the non-superuser owner)",
               all(rq(q) == manifest["pg"][n] for n, q in cli.PG_FACTS.items())
               and sorted(rq(cli.PG_COUNTS_SQL)) == manifest["pg"]["counts"])
+        check("restored Keycloak facts satisfy the required-facts rules on their own", lib.check_pg_facts(
+            {n: rq(q) for n, q in cli.PG_FACTS.items()}) == [])
         check("restored role is not a superuser and owns the database",
               rq("select rolsuper from pg_roles where rolname='identity'") == ["f"]
               and rq("select pg_get_userbyid(datdba) from pg_database where datname='identity'") == ["identity"])
@@ -314,10 +306,11 @@ def main():
         secrets = {"policy": 'personal_limit = 0\n[domains]\n', "clients": "c" * 40, "root": "r" * 40}
         for n, v in secrets.items():
             exec_in("verify", "sh", "-c", "umask 077; cat > /run/secrets/%s" % n, input=v.encode())
-        exec_in("verify", "sh", "-c", "cat > /tmp/app_health.py", input=(REPO / "scripts/specpulse_backup/app_health.py").read_bytes())
-        app = d("exec", "-e", "SP_ORIGIN=https://specpulse.ai", "-e", "SP_AUTHORITY=https://auth.specpulse.ai",
-                "-e", "HOME=/tmp", P + "verify", "python", "-I", "/tmp/app_health.py", check_rc=False)
-        check("start gate: app health via hosted_app(scheduled=False)", b"PASS app-health" in app.stdout)
+        exec_in("verify", "sh", "-c", "cat > /gate/app_health.py", input=(REPO / "scripts/specpulse_backup/app_health.py").read_bytes())
+        d("exec", "-e", "SP_ORIGIN=https://specpulse.ai", "-e", "SP_AUTHORITY=https://auth.specpulse.ai",
+          "-e", "HOME=/tmp", P + "verify", "python", "-I", "/gate/app_health.py", check_rc=False)
+        verdict = exec_in("verify", "cat", "/gate/app-health").stdout  # the verdict file, as the drill reads it (no pods/log)
+        check("start gate: app health via hosted_app(scheduled=False), verdict read by exec", verdict == b"PASS")
 
         # ---- log suppression at the source: a failed import must not leak the sentinel (and the control proves the test bites)
         fail_sql = "insert into broker_config values ('s','%s');" % SENTINEL
@@ -346,34 +339,80 @@ def main():
         wid = pathlib.Path("/tmp/wrong.txt")
         wid.write_text(wrong)
         rec = manifest["artifacts"]["pg.age"]
-        codes = capture.relay_authenticated(["age", "-d", "-i", str(wid)], ["cat"], rec["plain_sha256"], rec["plain_bytes"],
-                                            str(final / "pg.age"))
+        codes = relay(["age", "-d", "-i", str(wid)], final / "pg.age", lambda src: stream.feed_stream(src, ["cat"], rec))
         check("fault: wrong key fails", "decrypt-failed" in codes)
         raw = bytearray((final / "customers.age").read_bytes())
         raw[-1] ^= 1
         bad = pathlib.Path("/tmp/bad.age")
         bad.write_bytes(bytes(raw))
         crec = manifest["artifacts"]["customers.age"]
-        codes = capture.relay_authenticated(dec, ["sh", "-c", "head -c 10 >/dev/null"], crec["plain_sha256"], crec["plain_bytes"], str(bad))
+        codes = relay(dec, bad, lambda src: stream.feed_stream(src, ["sh", "-c", "head -c 10 >/dev/null"], crec))
         check("fault: corrupt last chunk with an early-stopping consumer fails", "decrypt-failed" in codes)
+        # a Drive object that differs from the manifest while the workstation original is perfect: the drill reads ONLY the read-back
+        drive = pathlib.Path("/tmp/readback")
+        drive.mkdir()
+        for f in final.iterdir():
+            (drive / f.name).write_bytes(f.read_bytes())
+        (drive / "pg.age").write_bytes((drive / "pg.age").read_bytes()[:-1] + b"\x00")
+        files = {n: (len((drive / n).read_bytes()), hashlib.sha256((drive / n).read_bytes()).hexdigest()) for n in manifest["artifacts"]}
+        check("fault: a corrupt Drive object fails against the manifest though the workstation original is perfect",
+              lib.check_downloaded(manifest, files) == ["artifact-mismatch"] and lib.check_readback_listing([f.name for f in drive.iterdir()]) == [])
+        full = pathlib.Path("/tmp/fullage")
+        full.write_text("#!/bin/sh\ncat > /dev/full\n")
+        full.chmod(0o755)
+        check("fault: ENOSPC while encrypting is refused with nothing staged",
+              _refused(["sh", "-c", "yes | head -c 3000000"], recipient, age=str(full)))
+        check("fault: a stalled producer is cut at the deadline and nothing is staged",
+              _refused(["sh", "-c", "exec sleep 30"], recipient, ttl=3))
         check("fault: a downloaded object from another generation is refused",
               lib.check_downloaded(manifest, {"pg.age": (rec["bytes"], "0" * 64), "control.age": (1, "0" * 64),
                                               "customers.age": (1, "0" * 64)}) == ["artifact-mismatch"])
         check("fault: failed producer is refused with nothing staged",
               _refused(["docker", "exec", P + "copy", "sh", "-c", "exit 3"], recipient))
 
-        # ---- container hygiene, with the shipped flags and a synthetic secret on the failure path
-        flags = hygiene_flags()
+        # ---- container hygiene through the PRODUCTION roles: the wrapper's own start_decryptor / decrypt / run_keygen, with a
+        # synthetic identity carrying a sentinel, delivered through stdin (the clipboard stand-in) and nowhere else
         secret = "SYNTHETIC-KEY-9d41"
-        pr = d("run", "--name", P + "hyg", *[f for f in flags if f != "--rm"], "--network", "none", TOOLS_IMAGE, "sh", "-c",
-               "echo %s; echo %s >&2; echo %s > /tmp/leak; exit 7" % (secret, secret, secret), check_rc=False)
-        made["containers"].add(P + "hyg")
-        logs = d("logs", P + "hyg", check_rc=False)
-        diff = d("diff", P + "hyg").stdout.decode()
-        check("hygiene: no log driver keeps the failure-path secret", secret.encode() not in logs.stdout + logs.stderr)
-        check("hygiene: nothing written to the container filesystem (read-only root, tmpfs scratch)", diff.strip() == "")
-        core = d("run", "--rm", *flags, "--network", "none", TOOLS_IMAGE, "sh", "-c", "ulimit -c").stdout.decode().strip()
-        check("hygiene: core dumps disabled", core == "0")
+        ident = pathlib.Path("/tmp/hyg-id.txt")
+        gen = subprocess.run(["age-keygen"], capture_output=True, text=True)
+        ident.write_text("# %s\n%s" % (secret, gen.stdout))
+        pub = [w for w in gen.stderr.split() if w.startswith("age1")][-1]
+        clip = pathlib.Path("/tmp/clip")
+        clip.write_text(ident.read_text())
+        script = r'''
+set -euo pipefail
+export SP_BACKUP_SOURCE_ONLY=1 SP_REPO=/w
+. /w/scripts/specpulse-backup.sh
+clipboard_guard() { :; }
+clip_get() { cat /tmp/clip; }
+clip_set() { cat > /tmp/clip; }
+start_decryptor
+clip_is_empty && echo CLIP-EMPTY
+age -r %s <<< "payload" | decrypt
+''' % pub
+        out = subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                             env=dict(os.environ, SP_BACKUP_IMAGE=TOOLS_IMAGE))
+        made["containers"].add("sp-decryptor")
+        print(out.stderr[-600:])
+        check("hygiene: the production decryptor role decrypts after a single clipboard ingestion",
+              "CLIP-EMPTY" in out.stdout and "payload" in out.stdout)
+        meta = d("inspect", "sp-decryptor").stdout.decode()
+        cmdlines = d("exec", "sp-decryptor", "sh", "-c", "cat /proc/[0-9]*/cmdline | tr '\\0' ' '").stdout.decode()
+        logs = d("logs", "sp-decryptor", check_rc=False)
+        check("hygiene: the sentinel is in no argv, no container metadata and no log",
+              secret not in meta and secret not in cmdlines and secret.encode() not in logs.stdout + logs.stderr)
+        hc = json.loads(meta)[0]["HostConfig"]
+        check("hygiene: container metadata shows no log driver, no network, read-only root, core dumps off",
+              hc["LogConfig"]["Type"] == "none" and hc["NetworkMode"] == "none" and hc["ReadonlyRootfs"] is True
+              and {"Name": "core", "Hard": 0, "Soft": 0} in hc["Ulimits"] and hc["CapDrop"] == ["ALL"])
+        changed = [ln for ln in d("diff", "sp-decryptor").stdout.decode().splitlines() if ln.strip() != "A /key"]
+        check("hygiene: nothing written to the container filesystem (read-only root, tmpfs key)", changed == [])
+        check("hygiene: the clipboard stand-in was cleared", clip.read_text() == "")
+        d("rm", "-f", "sp-decryptor", check_rc=False)
+        kg = subprocess.run(["bash", "-c", ". /w/scripts/specpulse-backup.sh; run_keygen"], capture_output=True, text=True,
+                            env=dict(os.environ, SP_BACKUP_IMAGE=TOOLS_IMAGE, SP_BACKUP_SOURCE_ONLY="1", SP_REPO="/w"))
+        check("hygiene: the production keygen role prints the identity on stdout and the public key on stderr only",
+              "AGE-SECRET-KEY-" in kg.stdout and "AGE-SECRET-KEY-" not in kg.stderr and "age1" in kg.stderr)
         outcome = 0 if all(ok for _, ok in results) else 1
     except Exception:  # noqa: BLE001
         traceback.print_exc()
@@ -384,10 +423,36 @@ def main():
     return outcome
 
 
-def _refused(argv, recipient):
+def relay(decryptor_argv, path, consume):
+    """Decrypt `path` with a real age and hand the plaintext stream to a PRODUCTION stream function."""
+    dec = subprocess.Popen(decryptor_argv + [str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+    try:
+        codes = consume(dec.stdout)
+    finally:
+        dec.stdout.close()
+    if dec.wait() != 0:
+        codes = codes + ["decrypt-failed"]
+    return sorted(set(codes))
+
+
+def entry_smoke():
+    """The real entrypoints of the BUILT image, with no checkout mounted, no network and no PYTHONPATH."""
+    base = ["run", "--rm", "--network", "none", "--user", "10001:10001", "--entrypoint", "python", TOOLS_IMAGE, "-I"]
+    check("image: python -I imports the cli, keygen, podjob and verify (no PYTHONPATH)",
+          all(d(*base, "-c", "import specpulse_backup.%s" % m, check_rc=False).returncode == 0
+              for m in ("cli", "keygen", "podjob", "verify", "stream", "watch", "capture", "lib", "kube", "app_health")))
+    check("image: the cli entrypoint runs", d(*base, "-m", "specpulse_backup.cli", "--help", check_rc=False).returncode == 0)
+    kg = d(*base, "-m", "specpulse_backup.keygen", check_rc=False)
+    check("image: the keygen entrypoint prints a public recipient and an identity",
+          kg.returncode == 0 and b"AGE-SECRET-KEY-" in kg.stdout and b"age1" in kg.stderr)
+    env = d("run", "--rm", "--entrypoint", "env", TOOLS_IMAGE).stdout.decode()
+    check("image: no PYTHONPATH", "PYTHONPATH" not in env)
+
+
+def _refused(argv, recipient, age="age", ttl=30):
     stage = pathlib.Path("/tmp/state/sets/.staging-fault")
     try:
-        capture.capture_stream(argv, recipient, stage, "x", time.time() + 30)
+        capture.capture_stream(argv, recipient, stage, "x", time.time() + ttl, age=age)
     except capture.CaptureError:
         return not list(stage.glob("*"))
     return False

@@ -6,6 +6,7 @@ fixtures (a stub, never a cluster); policy tests pin the pod and drill templates
 import copy
 import io
 import os
+import re
 import pathlib
 import shutil
 import sqlite3
@@ -187,7 +188,7 @@ class VerifierTests(Volumes):
                       "32 1 0:12 / /mixed ro,relatime shared:3 - ext4 /dev/z rw\n")
         self.assertEqual(podjob.mount_flags("/control", str(mi)), {"ro": True})
         self.assertEqual(podjob.mount_flags("/data", str(mi)), {"ro": False})
-        self.assertEqual(podjob.mount_flags("/mixed", str(mi)), {"ro": False})
+        self.assertEqual(podjob.mount_flags("/mixed", str(mi)), {"ro": True})  # the per-mount flag alone is enough
         self.assertIsNone(podjob.mount_flags("/nowhere", str(mi)))
 
     def test_corrupt_page_fails(self):
@@ -903,18 +904,113 @@ class ContainerHygieneTests(unittest.TestCase):
 
     def test_wrapper_flags(self):
         text = (REPO / "scripts/specpulse-backup.sh").read_text()
-        for role in ("keygen", "decryptor", "tooling"):
-            self.assertIn("run_%s()" % role, text)
+        for role in ("run_keygen()", "start_decryptor()", "run_tooling()", "start_dataclient()"):
+            self.assertIn(role, text)
         self.assertEqual(text.count("--log-driver=none"), 1)  # one shared flag set, used by every role
         self.assertIn("--ulimit core=0", text)
         self.assertIn("--tmpfs", text)
         self.assertIn("10.251.", text)
-        for role in ("keygen", "decryptor"):
-            body = text.split("run_%s()" % role)[1].split("\n}\n")[0]
-            self.assertIn("--network none", body)
-        dec = text.split("run_decryptor()")[1].split("\n}\n")[0]
+        for role in ("run_keygen", "start_decryptor"):
+            body = text.split(role + "()")[1].split("\n}\n")[0]
+            self.assertIn("--network none", body, role)
+        dec = text.split("start_decryptor()")[1].split("\n}\n")[0]
         self.assertNotIn("kubeconfig", dec)
         self.assertNotIn("$PWD", dec)
+        self.assertEqual(dec.count("clip_get"), 1)  # ingested ONCE ...
+        self.assertIn("clip_clear", dec)
+        self.assertIn("clip_is_empty", dec)  # ... then cleared and verified empty
+        self.assertNotIn("RCLONE_NO_CHECK_CERTIFICATE", text)  # TLS is verified against the versitygw CA
+
+    def test_just_recipes_quote_every_argument(self):
+        text = (REPO / "justfile").read_text()
+        for line in text.splitlines():
+            if "scripts/specpulse-backup.sh" in line and "{{" in line:
+                for expr in re.findall(r"\{\{(.*?)\}\}", line):
+                    self.assertTrue(expr.startswith("quote("), line)
+        self.assertNotIn("{{args}}", text.split("sp-backup-build")[1].split("sp-backup-rehearsal")[0])
+
+
+@unittest.skipUnless(have("bash"), "bash is needed for the wrapper library tests")
+class WrapperLibraryTests(unittest.TestCase):
+    LIB = str(REPO / "scripts/specpulse-backup-lib.sh")
+
+    def sh(self, script, env=None):
+        import subprocess
+        return subprocess.run(["bash", "-c", ". %s; %s" % (self.LIB, script)], capture_output=True, text=True,
+                              env=dict(os.environ, **(env or {})))
+
+    def test_validators_refuse_everything_but_the_exact_shape(self):
+        ok = {"sp_valid_stamp": "20261214T101500Z", "sp_valid_sha256": "a" * 64, "sp_valid_commit": "b" * 40,
+              "sp_valid_recipient": PUB}
+        for fn, value in ok.items():
+            self.assertEqual(self.sh("%s '%s'" % (fn, value)).returncode, 0, fn)
+            for bad in ("", "x; rm -rf /", value + "x", value[:-1], "$(id)", value.upper() if fn != "sp_valid_stamp" else "20261214t101500z"):
+                self.assertNotEqual(self.sh("%s %s" % (fn, shlex_quote(bad))).returncode, 0, (fn, bad))
+
+    def test_job_name_is_lowercase_rfc1123(self):
+        out = self.sh("sp_job_name 20261214T101500Z").stdout.strip()
+        self.assertEqual(out, "rclone-specpulse-20261214t101500z")
+        self.assertRegex(out, r"^[a-z0-9]([-a-z0-9]*[a-z0-9])?$")
+        self.assertLessEqual(len(out), 63)
+        self.assertNotEqual(self.sh("sp_job_name 'bad stamp'").returncode, 0)
+
+    def test_state_dir_is_provisioned_owner_only_and_never_inside_a_repository(self):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25state-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        state = tmp / "state"
+        res = self.sh("sp_provision_state %s" % shlex_quote(str(state)))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for sub in ("sets", "readback", "run"):
+            self.assertEqual(oct((state / sub).stat().st_mode & 0o777), "0o700")
+        self.assertEqual(oct(state.stat().st_mode & 0o777), "0o700")
+        state.chmod(0o755)  # a wrong mode is repaired, not trusted
+        self.assertEqual(self.sh("sp_provision_state %s" % shlex_quote(str(state))).returncode, 0)
+        self.assertEqual(oct(state.stat().st_mode & 0o777), "0o700")
+        if have("git"):
+            import subprocess
+            subprocess.run(["git", "init", "-q", str(tmp / "repo")], check=True)
+            res = self.sh("sp_provision_state %s" % shlex_quote(str(tmp / "repo" / "state")))
+            self.assertNotEqual(res.returncode, 0)
+            self.assertIn("state-inside-a-repository", res.stderr)
+        # not creatable: a file in the way
+        (tmp / "file").write_text("x")
+        self.assertNotEqual(self.sh("sp_provision_state %s" % shlex_quote(str(tmp / "file" / "d"))).returncode, 0)
+
+    @unittest.skipUnless(have("git"), "git is not in the tooling image")
+    def test_sops_records_come_from_the_applied_revisions_not_the_latest_change(self):
+        import subprocess
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25sops-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        git = lambda *a: subprocess.run(["git", "-C", str(tmp), "-c", "user.email=a@b", "-c", "user.name=n", *a],  # noqa: E731
+                                        check=True, capture_output=True, text=True).stdout.strip()
+        git("init", "-q")
+        files = ["kubernetes/apps/specpulse-hosted/install/specpulse-hosted-keys.sops.yaml",
+                 "kubernetes/apps/specpulse-hosted/identity/specpulse-hosted-install.sops.yaml",
+                 "kubernetes/apps/specpulse-hosted/app/specpulse-hosted-google.sops.yaml"]
+        for f in files:
+            (tmp / f).parent.mkdir(parents=True, exist_ok=True)
+            (tmp / f).write_text("v1 " + f)
+        git("add", "-A")
+        git("commit", "-qm", "applied")
+        applied = git("rev-parse", "HEAD")
+        for f in files:
+            (tmp / f).write_text("v2 " + f)  # ALL THREE change after the applied revision
+        git("commit", "-qam", "later")
+        revs = "".join("%s main@sha1:%s\n" % (ks, applied) for ks in lib.FLUX_KUSTOMIZATIONS)
+        res = self.sh("printf %%s %s | sp_sops_records %s" % (shlex_quote(revs), shlex_quote(str(tmp))))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        rows = [ln.split() for ln in res.stdout.splitlines()]
+        self.assertEqual([r[0] for r in rows], ["keys", "install", "google"])
+        for (name, commit, blob), f in zip(rows, files):
+            self.assertEqual(commit, applied)
+            body = self.sh("sp_sops_blob %s %s %s %s" % (shlex_quote(str(tmp)), commit, blob, f)).stdout
+            self.assertEqual(body, "v1 " + f)  # the OLD content, though the file changed since
+            self.assertNotEqual(self.sh("sp_sops_blob %s %s %s %s" % (shlex_quote(str(tmp)), commit, "0" * 40, f)).returncode, 0)
+
+
+def shlex_quote(value):
+    import shlex
+    return shlex.quote(value)
 
 
 if __name__ == "__main__":

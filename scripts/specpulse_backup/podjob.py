@@ -43,14 +43,15 @@ def workspace_dbs(customers):
 
 
 def mount_flags(path, mountinfo="/proc/self/mountinfo"):
-    """Effective flags of the mount at `path`, from inside the pod: {"ro": mount options say ro AND super options say ro}."""
+    """Effective flags of the mount at `path`, from inside the pod: writes fail when EITHER the per-mount or the superblock
+    options say ro (a readOnly volume is a read-only bind of a read-write filesystem)."""
     best = None
     with open(mountinfo) as f:
         for line in f:
             left, _, right = line.partition(" - ")
             fields, rest = left.split(), right.split()
             if len(fields) >= 6 and fields[4] == path:
-                best = {"ro": "ro" in fields[5].split(",") and "ro" in (rest[2].split(",") if len(rest) > 2 else [])}
+                best = {"ro": "ro" in fields[5].split(",") or "ro" in (rest[2].split(",") if len(rest) > 2 else [])}
     return best
 
 

@@ -203,6 +203,9 @@ def cmd_stopped(args):
     The expected stopped revisions are DERIVED from them; Flux is only compared against the derivation."""
     base = read_json(RUN_DIR / "baseline.json")
     d1, _, d2 = sys.stdin.read().partition("\n=====\n")
+    base_shas = {r.rsplit("sha1:", 1)[-1] for r in base["revisions"].values()}
+    if base_shas != {args.base}:
+        return fail(["diff-base-is-not-the-recorded-baseline"])
     codes, derived = lib.derive_stopped(base, args.first, args.second, d1, d2)
     if codes:
         return fail(codes)
@@ -397,6 +400,23 @@ def cmd_backup(args):
         if copy_applied:
             sh(k.argv("delete", "pod", "sp-backup-copy", "--wait=true", "--timeout=120s"), 150, capture_output=True)
         (RUN_DIR / "copy.json").unlink(missing_ok=True)
+
+
+def cmd_offsite_job(args):
+    """Start the unscheduled off-site leg for one stamp in the identity-checked context and wait, bounded, for the verdict."""
+    k = bound_kube()
+    name = "rclone-specpulse-" + lib.validate_stamp(args.stamp).lower()
+    sh(["kubectl", "--context", k.context, "-n", "backup-offsite", "create", "job", name, "--from=cronjob/rclone-specpulse"], 60,
+       check=True, capture_output=True)
+    for _ in range(180):
+        st = k.json("get", "job", name, ns="backup-offsite").get("status", {})
+        if st.get("succeeded"):
+            say("PASS offsite-leg")
+            return 0
+        if st.get("failed"):
+            return fail(["offsite-leg-failed"])
+        time.sleep(10)
+    return fail(["offsite-leg-timeout"])
 
 
 # ---------------------------------------------------------------- admin: drill
@@ -639,6 +659,16 @@ def cmd_drill_expect(args):
     return 0
 
 
+def cmd_drill_sops(args):
+    """The recorded SOPS records (name, applied commit, blob) for the wrapper to recover and decrypt."""
+    for name, rec in sorted(load_manifest().get("sops", {}).items()):
+        commit, _, blob = rec.partition(":")
+        if not (lib.SHA_RE.match(commit) and lib.SHA_RE.match(blob)):
+            return fail(["sops-record-malformed"])
+        say("%s %s %s" % (name, commit, blob))
+    return 0
+
+
 def cmd_drill_hash(args):
     rec = load_manifest()["artifacts"].get(args.artifact + ".age")
     if rec is None:
@@ -650,7 +680,7 @@ def cmd_drill_hash(args):
     return 0
 
 
-UNTAR = ("umask 077; exec tar -x --numeric-owner --same-permissions --acls --xattrs --no-overwrite-dir "
+UNTAR = ("umask 077; exec tar -x --numeric-owner --same-permissions --acls --xattrs "
          "--exclude=./ -C %s")
 
 
@@ -773,7 +803,7 @@ def main(argv=None):
     add("baseline", cmd_baseline)
     add("clock-start", cmd_clock_start)
     add("revisions", cmd_revisions)
-    add("stopped", cmd_stopped, "first", "second")
+    add("stopped", cmd_stopped, "base", "first", "second")
     add("backup", cmd_backup, "stamp", confirm_recipient={"required": True}, sops_rev={"action": "append", "default": []})
     add("drill-up", cmd_drill_up, "stamp")
     add("drill-probe", cmd_drill_probe)
@@ -782,6 +812,8 @@ def main(argv=None):
     add("drill-access", cmd_drill_access)
     add("drill-manifest", cmd_drill_manifest, "stamp")
     add("drill-expect", cmd_drill_expect, "artifact")
+    add("drill-sops", cmd_drill_sops)
+    add("offsite-job", cmd_offsite_job, "stamp")
     add("drill-hash", cmd_drill_hash, "artifact")
     add("drill-feed", cmd_drill_feed, "artifact")
     add("drill-secret", cmd_drill_secret, "name")
