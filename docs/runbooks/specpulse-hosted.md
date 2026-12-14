@@ -262,6 +262,15 @@ Never put the key in OpenBao, CI, a transcript or argv.
    publishes atomically. It prints the manifest SHA-256: RECORD IT in the password-manager entry, keyed by the stamp.
 4. Resume immediately (Keycloak Ready first, then the app), then run the post-resume checks (Keycloak Ready, app 2/2,
    worker health). Upload, read-back and the drill are OFF the outage path.
+5. Off-site (off the outage path): `just sp-backup-upload <stamp>` copies the ciphertext to the dedicated versitygw bucket
+   `specpulse-backups` with a bucket-scoped uploader key, then start the unscheduled leg it prints
+   (`kubectl -n backup-offsite create job ... --from=cronjob/rclone-specpulse`). The leg copies, never syncs or deletes, and
+   writes each generation's `COMPLETE` marker last; pruning old generations is a separate manual step after verification.
+   Then `just sp-backup-readback <stamp> <manifest-sha256>` downloads a FRESH copy from Drive into an empty directory with an
+   independently recoverable rclone config (`SP_RCLONE_CONF`: Drive authorization and the crypt password/salt, ADR 0010),
+   never the running cluster's Secret or the workstation copy. One-off prerequisites for the owner: the bucket
+   `specpulse-backups` on versitygw, an uploader key and a read-only key scoped to it, and Secret `specpulse-backups-reader`
+   (keys `access_key_id`, `secret_access_key`) in `backup-offsite`.
 
 A stranded copy pod (the recipe died): `kubectl --context admin@ai -n specpulse-hosted delete pod sp-backup-copy
 --wait` and confirm `kubectl get volumeattachments` no longer lists the two PVs before resuming.

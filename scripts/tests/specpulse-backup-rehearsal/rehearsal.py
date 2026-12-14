@@ -333,6 +333,14 @@ def main():
         check("log control: default postgres logging DOES leak the sentinel (the test can bite)", SENTINEL.encode() in loud_logs)
         check("log suppression: the drill postgres settings leak nothing", SENTINEL.encode() not in quiet_logs)
 
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        try:  # the off-site leg's checks ship with the leg
+            import rclone_leg
+        except ImportError:
+            rclone_leg = None
+        if rclone_leg:
+            rclone_leg.rclone_leg_checks(check, volume, d, REPO)
+
         # ---- fault injection on the artifact set
         wrong = subprocess.run(["age-keygen"], capture_output=True, text=True).stdout
         wid = pathlib.Path("/tmp/wrong.txt")

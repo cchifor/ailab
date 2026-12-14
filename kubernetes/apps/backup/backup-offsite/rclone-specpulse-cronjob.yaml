@@ -1,0 +1,105 @@
+# Off-site leg for the hosted SpecPulse backup sets (phase 2.5, plans/2026-12-14-specpulse-hosted-phase25-backup-plan.md D6).
+# A SEPARATE leg: the nightly rclone-offsite CronJob and its two legs are untouched, and nothing is added to the Velero bucket
+# (ADR 0010: a directory added there broke backup-store validation).
+#
+# NOT SCHEDULED. `suspend: true` plus an impossible schedule (31 Feb) mean it never runs by itself and the 04:00 job never
+# invokes it; the recipe starts it by hand after a COMPLETE upload:
+#     kubectl -n backup-offsite create job rclone-specpulse-<stamp> --from=cronjob/rclone-specpulse
+# It copies, it never syncs: nothing is deleted at either end, existing objects may not change (--immutable), each backup
+# generation is its own immutable path, and a generation's COMPLETE marker is copied LAST, so an interrupted run leaves an
+# unmarked partial that nothing reads. Pruning old generations is a separate, post-verification, manual step.
+# The source is a read-only, bucket-scoped versitygw key in Secret `specpulse-backups-reader` (access_key_id,
+# secret_access_key), created by the owner with the bucket `specpulse-backups`; the destination is a distinct crypt path of the
+# existing gdrive-crypt remote. The Drive credentials never leave the cluster and are not in the workstation containers.
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rclone-specpulse
+  namespace: backup-offsite
+spec:
+  suspend: true
+  schedule: "0 0 31 2 *"
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 14400 # 4h: the sets are small (a dump and two archives)
+      template:
+        spec:
+          restartPolicy: OnFailure
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            fsGroup: 1000
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: rclone
+              image: rclone/rclone:1.76.1
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -eu
+                  SRC="${SP_SRC:-spsrc:specpulse-backups}"
+                  DST="${SP_DST:-gdrive-crypt:specpulse-backups}"
+                  FLOOR="${SP_FLOOR:-1000}"
+                  if [ -f /config/rclone.conf ]; then cp /config/rclone.conf /tmp/rclone.conf; else : > /tmp/rclone.conf; fi
+                  export RCLONE_CONFIG=/tmp/rclone.conf
+                  SYS=/etc/ssl/certs/ca-certificates.crt
+                  if [ -f /etc/ssl/versitygw/ca.pem ]; then
+                    if [ -f "$SYS" ]; then cat "$SYS" /etc/ssl/versitygw/ca.pem > /tmp/ca-bundle.pem; else cp /etc/ssl/versitygw/ca.pem /tmp/ca-bundle.pem; fi
+                    export RCLONE_CA_CERT=/tmp/ca-bundle.pem
+                  fi
+                  # Source floor (the small-bucket variant of rclone-offsite's guard): the source must still hold something.
+                  # Nothing is deleted at the destination whatever the source holds, so this only refuses a pointless run
+                  # against an empty or unreachable source.
+                  j=$(rclone size "$SRC" --json) || { echo "FATAL: cannot size the source"; exit 1; }
+                  b=$(echo "$j" | sed -n 's/.*"bytes":\([0-9]*\).*/\1/p')
+                  echo "source holds ${b:-?} bytes (floor ${FLOOR})"
+                  if [ -z "$b" ] || [ "$b" -lt "$FLOOR" ]; then echo "ABORT: source below floor"; exit 1; fi
+                  FLAGS="--immutable --fast-list --transfers 2 --checkers 4 --tpslimit 4 --drive-stop-on-upload-limit --drive-use-trash=false"
+                  # shellcheck disable=SC2086
+                  rclone copy "$SRC" "$DST" $FLAGS --exclude "/*/COMPLETE"
+                  # every data file must be at the destination before any marker is
+                  # shellcheck disable=SC2086
+                  rclone check "$SRC" "$DST" --one-way --size-only --exclude "/*/COMPLETE"
+                  # shellcheck disable=SC2086
+                  rclone copy "$SRC" "$DST" $FLAGS --include "/*/COMPLETE"
+                  echo "=== done ==="
+              env:
+                - { name: HOME, value: /tmp }
+                - name: RCLONE_CONFIG_SPSRC_TYPE
+                  value: s3
+                - name: RCLONE_CONFIG_SPSRC_PROVIDER
+                  value: Other
+                - name: RCLONE_CONFIG_SPSRC_ENDPOINT
+                  value: https://192.168.1.225:7070 # versitygw on the QNAP, as the Velero BSL
+                - name: RCLONE_CONFIG_SPSRC_REGION
+                  value: us-east-1 # dummy; required by the SDK
+                - name: RCLONE_CONFIG_SPSRC_FORCE_PATH_STYLE
+                  value: "true"
+                - name: RCLONE_CONFIG_SPSRC_ACCESS_KEY_ID
+                  valueFrom: { secretKeyRef: { name: specpulse-backups-reader, key: access_key_id } }
+                - name: RCLONE_CONFIG_SPSRC_SECRET_ACCESS_KEY
+                  valueFrom: { secretKeyRef: { name: specpulse-backups-reader, key: secret_access_key } }
+              volumeMounts:
+                - { name: config, mountPath: /config, readOnly: true }
+                - { name: versitygw-ca, mountPath: /etc/ssl/versitygw, readOnly: true }
+                - { name: cache, mountPath: /tmp }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+              resources:
+                requests: { cpu: 50m, memory: 128Mi }
+                limits: { memory: 512Mi }
+          volumes:
+            - name: config
+              secret:
+                secretName: rclone-offsite-config
+                items: [{ key: rclone.conf, path: rclone.conf }]
+            - name: versitygw-ca
+              configMap:
+                name: versitygw-ca
+            - name: cache
+              emptyDir: {}

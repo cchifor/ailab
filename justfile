@@ -359,6 +359,14 @@ sp-backup-check *args:
 sp-backup recipient:
     bash scripts/specpulse-backup.sh backup {{recipient}}
 
+# Ciphertext to the dedicated bucket (bucket-scoped uploader key on the clipboard: access key id, newline, secret), then start
+# the unscheduled off-site leg as printed. Drive read-back with an independent rclone config follows.
+sp-backup-upload stamp:
+    bash scripts/specpulse-backup.sh upload {{stamp}}
+
+sp-backup-readback stamp manifest_sha256:
+    bash scripts/specpulse-backup.sh readback {{stamp}} {{manifest_sha256}}
+
 # Restore drill into the isolated namespace. MANIFEST_SHA256 is the digest the owner recorded for this STAMP. Needs the key
 # on the clipboard and SP_SOPS_AGE_KEY (path of the estate age identity, read-only, network-disabled container).
 sp-restore-drill stamp manifest_sha256:

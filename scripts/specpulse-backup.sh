@@ -59,12 +59,18 @@ clip_get() { case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) powershell.exe -NoProfi
 clip_set() { case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) clip.exe;; Darwin) pbcopy;; *) xclip -selection clipboard;; esac; }
 clip_clear() { printf '' | clip_set || true; }
 
-usage() { echo "usage: $0 build|keygen|baseline|stopped BASE_SHA|check [--start-clock]|backup RECIPIENT|drill STAMP MANIFEST_SHA256|drill-down" >&2; exit 2; }
+usage() { echo "usage: $0 build|keygen|baseline|stopped BASE_SHA|check [--start-clock]|backup RECIPIENT|upload STAMP|readback STAMP MANIFEST_SHA256|drill STAMP MANIFEST_SHA256|drill-down" >&2; exit 2; }
 
 REPO="$(git -C "$HERE" rev-parse --show-toplevel)"
 LAYERS="kubernetes/apps/specpulse-hosted"
 RECIPIENTS="$REPO/$LAYERS/backup/recipients.txt"
 DC="sp-dataclient"
+
+RCLONE_IMAGE="rclone/rclone:1.76.1"
+run_rclone() {  # ciphertext only: the hygiene flags apply all the same; credentials arrive on stdin or a read-only file
+  ensure_net
+  docker run -i "${HYGIENE[@]}" --network "$NET" --entrypoint sh "$@"
+}
 
 # The data client: a drill-scoped credential only (Role: get/list pods, create pods/exec, in the drill namespace). Its
 # kubeconfig lives in tmpfs and is piped in from the admin container; it never sees the admin kubeconfig.
@@ -77,6 +83,8 @@ start_dataclient() {
 }
 stop_dataclient() { docker rm -f "$DC" >/dev/null 2>&1 || true; }
 dc() { docker exec -i "$DC" python -I -m specpulse_backup.cli "$@"; }
+
+valid_stamp() { case "$1" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;; *) echo "FAIL bad-stamp" >&2; exit 1;; esac; }
 
 [ $# -ge 1 ] || usage
 cmd="$1"; shift
@@ -104,10 +112,38 @@ case "$cmd" in
               --sops-rev "keys=$(rev install/specpulse-hosted-keys.sops.yaml)" \
               --sops-rev "install=$(rev identity/specpulse-hosted-install.sops.yaml)" \
               --sops-rev "google=$(rev app/specpulse-hosted-google.sops.yaml)" < "$RECIPIENTS" ;;
-  drill)    stamp="$1"; want="$2"
+  upload)   # Ciphertext to the dedicated bucket with a bucket-scoped uploader key. The clipboard holds two lines: access
+            # key id, secret. Copies in two passes (data files, then COMPLETE last); a generation is never overwritten.
+            stamp="$1"; valid_stamp "$stamp"; clipboard_guard; trap clip_clear EXIT
+            [ -f "$STATE/sets/$stamp/COMPLETE" ] || { echo "FAIL set-not-complete" >&2; exit 1; }
+            clip_get | run_rclone -v "$STATE/sets/$stamp:/in:ro" "$RCLONE_IMAGE" -c '
+              set -eu; read -r ak; read -r sk
+              export RCLONE_CONFIG_SPUP_TYPE=s3 RCLONE_CONFIG_SPUP_PROVIDER=Other RCLONE_CONFIG_SPUP_REGION=us-east-1 \
+                RCLONE_CONFIG_SPUP_FORCE_PATH_STYLE=true RCLONE_CONFIG_SPUP_ENDPOINT=https://192.168.1.225:7070 \
+                RCLONE_CONFIG_SPUP_ACCESS_KEY_ID="$ak" RCLONE_CONFIG_SPUP_SECRET_ACCESS_KEY="$sk" \
+                RCLONE_NO_CHECK_CERTIFICATE=true RCLONE_CONFIG=/dev/null
+              dst="spup:specpulse-backups/'"$stamp"'"
+              rclone copy /in "$dst" --immutable --exclude COMPLETE
+              rclone check /in "$dst" --one-way --size-only --exclude COMPLETE
+              rclone copy /in "$dst" --immutable --include COMPLETE
+              echo "PASS uploaded"'
+            clip_clear; trap - EXIT
+            echo "Now start the leg: kubectl --context admin@ai -n backup-offsite create job rclone-specpulse-$stamp --from=cronjob/rclone-specpulse" ;;
+  readback) # A FRESH download from Drive into an empty directory with an independently recoverable rclone config
+            # (SP_RCLONE_CONF: Drive authorization and the crypt password/salt, ADR 0010), then the owner's digest.
+            stamp="$1"; want="$2"; valid_stamp "$stamp"; dest="$STATE/readback/$stamp"
+            [ ! -e "$dest" ] || { echo "FAIL readback-dir-exists" >&2; exit 1; }
+            mkdir -p "$dest"
+            run_rclone -v "${SP_RCLONE_CONF:?}:/c/rclone.conf:ro" -v "$dest:/out" "$RCLONE_IMAGE" -c \
+              "cp /c/rclone.conf /tmp/rc.conf && RCLONE_CONFIG=/tmp/rc.conf rclone copy gdrive-crypt:specpulse-backups/$stamp /out --immutable"
+            [ -f "$dest/COMPLETE" ] || { echo "FAIL readback-no-marker" >&2; exit 1; }
+            got="$(sha256sum "$dest/manifest.age" | cut -d' ' -f1)"
+            [ "$got" = "$want" ] || { echo "FAIL readback-manifest-digest" >&2; exit 1; }
+            for f in pg control customers; do [ -s "$dest/$f.age" ] || { echo "FAIL readback-missing-$f" >&2; exit 1; }; done
+            echo "PASS readback (compare each object's size and sha256 with the decrypted manifest in the drill)" ;;
+  drill)    stamp="$1"; want="$2"; valid_stamp "$stamp"
             clipboard_guard; trap 'clip_clear; stop_dataclient' EXIT
             set -o pipefail
-            case "$stamp" in [0-9]*T[0-9]*Z) ;; *) echo "FAIL bad-stamp" >&2; exit 1;; esac
             got="$(sha256sum "$STATE/sets/$stamp/manifest.age" | cut -d' ' -f1)"
             [ "$got" = "$want" ] || { echo "FAIL manifest-digest-mismatch" >&2; exit 1; }
             clip_get | run_decryptor "$STATE/sets/$stamp/manifest.age" | run_tooling drill-up "$stamp"
