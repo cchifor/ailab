@@ -292,8 +292,8 @@ class RouterTrust(unittest.TestCase):
         # api: the researcher (the worker budget refuses subscription transports); subscription: the
         # canary's codex-2 and claude routes; local: its LAN qwen route. Nothing else.
         self.assertEqual(ceiling["access"], ["api", "subscription", "local"])
-        # TEMPORARY 1500 for one key-rotation test window (plans/2026-12-14-relay-router-key-rotation-
-        # evidence-plan.md); the restore PR puts 86400 back.
+        # TEMPORARY 1500 for one key-rotation test window; the restore PR puts 86400 back. Plan:
+        # plans/2026-12-14-relay-router-key-rotation-evidence-plan.md
         self.assertEqual(ceiling["maxLifetimeSeconds"], 1500)
         # 48 = 24 agent slots x 2 keys (held + successor), with no other live keys (owner,
         # 2026-12-13); capacity = floor((maxKeys - other live keys) / 2). See the manifest comment.

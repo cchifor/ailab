@@ -148,13 +148,23 @@ Change the ceiling in Git, then roll it out in this order:
    `kubectl --context admin@ai -n llm-router annotate externalsecret llm-router-relay-trust force-sync="$(date +%s)" --overwrite`.
    (`relay/relay-router-files` is a different Secret: it holds the two private signer keys and the escrow token, and
    no `trust.json`.)
-2. Wait until the kubelet has replaced the file behind the running Router's subPath mount: inside the pod,
-   `stat -c %h /run/llm-router-relay-keys/trust.json` reads `0`. A restart before that binds the old bytes again.
+2. Decide whether a restart is needed. A running container's subPath file is bound to one inode at container start
+   and never changes, so its bytes are exactly the trust the running process read. Compare the sha256 of
+   `/run/llm-router-relay-keys/trust.json` inside the pod with the Secret's `trust.json`:
+   - **equal:** the process already runs this trust (for example after an unplanned restart, or a rollout that never
+     got as far as the kubelet). Do not restart; go to step 4.
+   - **different:** wait until the kubelet has replaced the file behind the mount, which means
+     `stat -c %h /run/llm-router-relay-keys/trust.json` reads `0` inside the pod. That takes up to about 2 minutes (the
+     kubelet's sync period plus its Secret cache). If it still reads `1` after 5 minutes, the gate has failed: stop and
+     find out why the kubelet has not projected the Secret. A restart before the projection binds the old bytes again.
 3. Then restart the Router in place (announce it first) with SIGTERM to its PID 1 inside the container, exactly as
    [the Router runbook](llm-router.md) ("To restart the router") describes. The kubelet restarts the container in the
    same pod and re-binds the subPath to the current Secret (tested 2026-12-14 on k8s v1.35.9). Do NOT use
-   `kubectl delete pod`: its replacement starts at once, outside the `Recreate` strategy, and two routers would share
-   one SQLite volume. Do NOT use `kubectl rollout restart`: Flux reverts it with a second rollout.
+   `kubectl delete pod`: the ReplicaSet creates the replacement at once, outside the Deployment's `Recreate`
+   strategy, while the old pod drains for up to `terminationGracePeriodSeconds` (60). Both pods then mount the same
+   `ReadWriteOnce` PVC `llm-router-data` (RWO admits every pod on one node), so two routers would share one SQLite
+   database (`kubernetes/apps/apps/llm-router/router.yaml`; [the Router runbook](llm-router.md), "Not `kubectl delete
+   pod`"). Do NOT use `kubectl rollout restart`: Flux reverts it with a second rollout.
 4. Verify the running Router, not only the mounted file:
    - inside the pod, the file's sha256 equals the Secret's `trust.json`, with `stat -c %h` = `1`;
    - Relay's own read of the Router's grants shows the new value: on the hub DB (read-only),

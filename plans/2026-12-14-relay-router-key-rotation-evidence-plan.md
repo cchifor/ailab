@@ -90,7 +90,8 @@ restart the router").
     with `nlink` 0;
   - after SIGTERM to PID 1 the kubelet restarted the container in the same pod (restartCount 1) and re-bound the
     subPath to the new content, with `nlink` 1.
-- A restart before the projection would bind the old bytes again. Hence the `nlink` 0 gate in step 3.
+- A restart before the projection would bind the old bytes again. Hence the restart decision in step 3: restart only
+  when the in-pod digest differs from the Secret's, and only after the projection (`nlink` 0).
 - The connection runbook's `kubectl delete pod` step and its Secret name `relay-router-files` are wrong. PR A fixes
   both.
 
@@ -134,8 +135,12 @@ restart the router").
      it lags, force a sync with the refresh annotation. Wait at most 10 min.
    - Read only one field: `trust.json` in `llm-router/llm-router-relay-trust` shows
      `/issuers/0/tenants/0/maxLifetimeSeconds` = 1500. Record its sha256.
-   - **Projection gate:** inside the Router pod, `stat -c %h` on `trust.json` reads 0. That means the kubelet has
-     replaced the file behind the running container's mount. Wait at most 5 min.
+   - **Restart decision** (the runbook's step 2): a running container's subPath file is bound to one inode at
+     container start, so its bytes are exactly the trust the running process read.
+     - If the in-pod sha256 already equals the Secret's, there is no restart: the process runs it (after an
+       unplanned restart, say). Go to the checks below.
+     - Otherwise wait for the projection: `stat -c %h` on `trust.json` reads 0 inside the pod. It normally takes about
+       2 min. At 5 min the gate fails: go to step 5.
    - Repeat the inventory, announce, then do the in-container SIGTERM restart.
    - Check the Router itself:
      - RESTARTS has gone up by one, and the pod UID is unchanged;
@@ -174,6 +179,11 @@ restart the router").
      - a `key_id` distinct from its predecessor's;
      - the predecessor retiring or revoked after it.
 
+     - an independent indicator that the request was a scheduled rotation, not a recovery, correlated with its
+       `request_operation_id`. A recovery skips the due check, so a late recovery could otherwise pass every predicate
+       above. dev-worker-4 names the indicator and the recovery trigger, at hub v0.22.3 and runtime v0.22.1, before
+       the window. If none exists, the result is recorded as inconclusive on this point.
+
      Generation 2 must meet this against generation 1. A generation 3, if it appears, must meet it against
      generation 2. For that grant, exactly one redemption row has a NULL predecessor. The worker, pod UID and restart
      count are the same as at R.
@@ -194,8 +204,10 @@ restart the router").
 5. **Restore, at once.** This covers every exit after A merges: an abort, a timeout, a failed precondition or the
    normal close.
    - Remove `no-automerge` from PR B and merge it.
-   - Roll it the same way, with the Secret field, the projection gate, the restart and the Router checks, but
-     without the inventory gate.
+   - Roll it the same way: the Secret field, the restart decision, the restart only if the in-pod digest differs,
+     and the Router checks, but without the inventory gate. If A was never projected or restarted, the in-pod digest
+     already equals the restored Secret and the Router never left 86400. Then there is no restart and no `nlink` wait:
+     verify the digest, the Router's health and a fresh hub read.
    - Secret: its `trust.json` sha256 equals the baseline recorded before A, `92e921b3…` (859 bytes). So issuer,
      tenant, keys, routes, access, maxKeys and worker budgets are all unchanged.
    - Router: the in-pod digest equals the Secret's, with `nlink` 1.
