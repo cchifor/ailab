@@ -865,6 +865,42 @@ def failure_cases():
     ]
 
 
+def sp_tunnel_log_cases(reg, failing=False):
+    """Both SpecPulse hosts' sign-in requests through the published tunnel, a code or state in the query: the app's
+    callback and Keycloak's broker endpoint. Answered (the 303, its Location and Set-Cookie), or with `failing` an
+    upstream error (the echo stopped)."""
+    W = "203.0.113.7"
+    cases = [(SP, "specpulse-ai", f"/auth/callback?state={SENTINELS[3]}"),
+             (SPA, "specpulse-ai-auth", f"/realms/sp-login/broker/google/endpoint?code={SENTINELS[3]}")]
+    return [("tunnel", signin_post(f"log-tun-{key}{'-fail' if failing else ''}", host, target, listener="tunnel"),
+             (lambda r: expect(r, 502)) if failing else
+             (lambda r, host=host, key=key: signin_kept(r, reg["hosts"][key]["backend"]["url"], host, W)))
+            for host, key, target in cases]
+
+
+def check_sp_tunnel_logs(fx, reg):
+    """On the proxy running now, which publishes both SpecPulse hosts: their sign-in requests through the tunnel,
+    answered and failing, leave no sentinel in its logs, and reach both its access and error logs. The proxy's
+    logs hold every request of its stage, so the stage's other tunnel callbacks are covered too."""
+    failures = run_suite(fx, "tunnel-logs", sp_tunnel_log_cases(reg))
+    docker("stop", f"{P}-echo")
+    try:
+        failures += run_suite(fx, "tunnel-logs", sp_tunnel_log_cases(reg, failing=True))
+    finally:
+        docker("start", f"{P}-echo")
+        time.sleep(1)
+    text = fx.logs()
+    leaked = [s for s in SENTINELS + SIGNIN_SENTINELS + REPLY_SENTINELS if s in text]
+    failures += check("no query, Referer, cookie or reply sentinel in the logs of the published tunnel", not leaked,
+                      f"leaked {leaked}" if leaked else "")
+    failures += check("the access log has both hosts' tunnel sign-in requests, the query redacted",
+                      all(tunnel_logged(text, host, target.split("?")[0]) for host, target in
+                          ((c["host"], c["target"]) for _, c, _ in sp_tunnel_log_cases(reg))))
+    failures += check("the error log has both hosts' failing tunnel sign-in requests",
+                      all(error_logged(text, host) for host in (SP, SPA)))
+    return failures
+
+
 def variant_direct(reg):
     r = copy.deepcopy(reg)
     r["edge_default"] = "direct"
@@ -1012,6 +1048,21 @@ def suite_specpulse_repeats(reg):
     cases += [("trusted", direct(f"sp-repeat-get-{i}", SP, "/auth/ready?state=same&code=same"),
                lambda r: cached(r, SP, backend=app)) for i in range(3)]
     return cases
+
+
+def tunnel_logged(text, host, path):
+    """Some access-log entry is a plain-HTTP request (the tunnel listener's: the direct one is TLS) to `host` and
+    `path`, its query redacted (Caddy's JSON log, one entry per line)."""
+    for line in text.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        request = entry.get("request") or {}
+        if (str(entry.get("logger", "")).startswith("http.log.access") and request.get("host") == host
+                and "tls" not in request and request.get("uri") == path + "?REDACTED"):
+            return True
+    return False
 
 
 def error_logged(text, host):
@@ -1315,6 +1366,8 @@ def main() -> int:
         failures += run_suite(fx, "committed", suite_committed(reg))
         failures += run_suite(fx, "specpulse", suite_specpulse(reg))
         failures += run_suite(fx, "specpulse", suite_specpulse_repeats(reg), specpulse_groups())
+        if render.published(reg, "specpulse-ai"):  # after the flip; before it, the flipped variant below
+            failures += check_sp_tunnel_logs(fx, reg)
         print("edge runtime fixture: edge_default direct, a private host, vault /admin private")
         fx.start_proxy(variant_direct(reg))
         failures += run_suite(fx, "direct", suite_direct(variant_direct(reg)))
@@ -1327,6 +1380,8 @@ def main() -> int:
             else "unpublished again (the flip's rollback)"))
         fx.start_proxy(flipped)
         failures += run_suite(fx, "flipped", suite_specpulse(flipped) + suite_specpulse_pinned(flipped, "p"))
+        if render.published(flipped, "specpulse-ai"):
+            failures += check_sp_tunnel_logs(fx, flipped)
         print("edge runtime fixture: failures (auth service and upstreams down) and log redaction")
         fx.start_proxy(reg)
         docker("stop", f"{P}-auth")
