@@ -1381,6 +1381,67 @@ class CliEndToEndTests(unittest.TestCase):
         self.assertEqual(self.cli("drill-token")[1], ["FAIL drill-pod-of-another-run"])
 
 
+@unittest.skipUnless(have("bash"), "bash is needed for the wrapper tests")
+class WrapperClipboardTests(unittest.TestCase):
+    """The clipboard handling of the production wrapper, run with stand-in clipboard functions."""
+    WRAP = str(REPO / "scripts/specpulse-backup.sh")
+
+    def run_sh(self, body, state_dir=None):
+        import subprocess
+        script = ("set -uo pipefail\nexport SP_BACKUP_SOURCE_ONLY=1 SP_REPO=%s\n. %s\n%s\n" % (REPO, self.WRAP, body))
+        res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=dict(os.environ))
+        return res.returncode, res.stdout, res.stderr
+
+    def test_an_unreadable_clipboard_is_never_reported_empty(self):
+        rc, out, _ = self.run_sh("clip_get() { return 7; }\nclip_is_empty && echo EMPTY || echo NOT-EMPTY-$?")
+        self.assertIn("NOT-EMPTY-2", out)  # unreadable is its own failure, not "empty"
+        rc, out, _ = self.run_sh("clip_get() { printf ' \\n'; }\nclip_is_empty && echo EMPTY")
+        self.assertIn("EMPTY", out)
+
+    def test_clip_take_clears_at_once_normalises_crlf_and_refuses_empty_or_unreadable(self):
+        body = ('CLIP=$(mktemp); printf "AK\\r\\nSK" > "$CLIP"\n'
+                'clip_get() { cat "$CLIP"; }\nclip_set() { cat > "$CLIP"; }\nclip_clear() { : > "$CLIP"; }\n'
+                'clip_take v && echo "rc=0" || echo "rc=$?"; printf "%s" "$v" | od -c | head -2; echo "left=$(wc -c < "$CLIP" | tr -d " ")"')
+        rc, out, _ = self.run_sh(body)
+        self.assertIn("rc=0", out)
+        self.assertIn("left=0", out)
+        self.assertNotIn("\\r", out)  # CRLF removed, no final newline needed
+        rc, out, err = self.run_sh('clip_get() { return 1; }\nclip_take v && echo "rc=0" || echo "rc=$?"')
+        self.assertIn("rc=1", out)
+        self.assertIn("FAIL clipboard-unreadable", err)
+        rc, out, err = self.run_sh('clip_get() { printf "  "; }\nclip_clear() { :; }\nclip_take v && echo "rc=0" || echo "rc=$?"')
+        self.assertIn("rc=1", out)
+        # a clear that does not take (the clipboard still holds the secret) is a failure
+        rc, out, err = self.run_sh('clip_get() { printf "secret"; }\nclip_clear() { :; }\nclip_take v && echo "rc=0" || echo "rc=$?"')
+        self.assertIn("FAIL clipboard-not-cleared", err)
+
+    def test_the_cleanup_trap_is_armed_before_any_credential_bearing_step(self):
+        text = pathlib.Path(self.WRAP).read_text()
+        for role, first_use in (("keygen", "run_keygen |"), ("upload", "clip_take"), ("drill", "start_decryptor"), ("keycheck", "start_decryptor")):
+            body = re.search(r"\n  %s\)(.*?)(?=\n  [a-z-]+\) )" % role, text, re.S).group(1)
+            self.assertIn("cred_trap", body, role)
+            self.assertLess(body.index("cred_trap"), body.index(first_use), role)
+            if "clipboard_guard" in body:
+                self.assertLess(body.index("cred_trap"), body.index("clipboard_guard"), role)
+        self.assertIn("trap 'clip_clear; cleanup_run' EXIT", text)
+        self.assertIn("trap 'exit 130' INT TERM HUP", text)
+
+    def test_a_second_run_is_refused_and_only_recorded_containers_are_removed(self):
+        import tempfile
+        tmp = tempfile.mkdtemp(prefix="sp25lock-")
+        self.addCleanup(shutil.rmtree, tmp, True)
+        body = ('STATE=%s; acquire_run_lock && echo FIRST-OK\nacquire_run_lock && echo SECOND-OK || echo SECOND-REFUSED\n'
+                'cat "$STATE/run.lock/containers"; release_run_lock; acquire_run_lock && echo AFTER-RELEASE-OK' % tmp)
+        rc, out, err = self.run_sh(body)
+        self.assertIn("FIRST-OK", out)
+        self.assertIn("SECOND-REFUSED", out)
+        self.assertNotIn("SECOND-OK", out)
+        self.assertIn("AFTER-RELEASE-OK", out)
+        self.assertIn("sp-dec-", out)
+        self.assertIn("sp-dc-", out)
+        self.assertIn("another-run-in-progress", err)
+
+
 class ContainerHygieneTests(unittest.TestCase):
     """The recipes that see plaintext or the key run with no logging, memory-backed scratch and no core dumps."""
 
@@ -1398,10 +1459,13 @@ class ContainerHygieneTests(unittest.TestCase):
         dec = text.split("start_decryptor()")[1].split("\n}\n")[0]
         self.assertNotIn("kubeconfig", dec)
         self.assertNotIn("$PWD", dec)
-        self.assertEqual(dec.count("clip_get"), 1)  # ingested ONCE ...
-        self.assertIn("clip_clear", dec)
-        self.assertIn("clip_is_empty", dec)  # ... then cleared and verified empty
+        self.assertEqual(dec.count("clip_take"), 1)  # ingested ONCE, cleared and verified empty inside clip_take
+        self.assertNotIn("clip_get", dec)
+        self.assertNotIn("10001:10001\n", text.split("HYGIENE=(")[1].split(")")[0])  # no fixed user in the shared flags
         self.assertNotIn("RCLONE_NO_CHECK_CERTIFICATE", text)  # TLS is verified against the versitygw CA
+        self.assertNotIn("< <(", text)  # process substitution hides the producer's exit status
+        self.assertNotIn("<<<\"$creds", text)  # no credential in a here-string
+        self.assertNotIn("RCLONE_CONFIG_SPUP_ACCESS", text)  # credentials are not environment variables
 
     def test_just_recipes_quote_every_argument(self):
         text = (REPO / "justfile").read_text()

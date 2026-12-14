@@ -343,6 +343,11 @@ sp-backup-build:
 sp-backup-keygen:
     bash scripts/specpulse-backup.sh keygen
 
+# BEFORE the outage: proves the identity in the password manager (on the clipboard) decrypts what the committed recipients
+# file encrypts (a random fixture, nothing real). Run it before the first stop commit.
+sp-backup-keycheck:
+    bash scripts/specpulse-backup.sh keycheck
+
 # BEFORE the first stop commit: records image IDs, revisions and the installer Job resolved from the applied revision.
 sp-backup-baseline:
     bash scripts/specpulse-backup.sh baseline
