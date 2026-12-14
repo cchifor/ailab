@@ -89,7 +89,8 @@ ensure_net() {
 }
 
 run_keygen() {
-  docker run -i "${HYGIENE[@]}" --network none "$IMAGE" python -I -m specpulse_backup.keygen
+  # no stdin: the container reads none, and a forwarded stdin would swallow the keypress `keygen` waits for afterwards
+  docker run "${HYGIENE[@]}" --network none "$IMAGE" python -I -m specpulse_backup.keygen </dev/null
 }
 
 # Admin tooling: the kubeconfig read-only, the state directory, and the committed cluster identity the context must match.

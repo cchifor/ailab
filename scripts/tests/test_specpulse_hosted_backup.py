@@ -1616,7 +1616,7 @@ class WrapperLockAndKeygenTests(unittest.TestCase):
         self.clip = self.tmp / "clip"
         self.clip.write_text("")
         (self.bin / "docker").write_text(
-            "#!/bin/sh\necho \"$@\" >> %s\ncase \"$1\" in run) case \"$*\" in *keygen*) echo AGE-SECRET-KEY-X; echo 'Public key: age1abc' >&2;; "
+            "#!/bin/sh\necho \"$@\" >> %s\ncase \"$1\" in run) case \" $* \" in *\" -i \"*) cat >/dev/null;; esac  # docker -i drains stdin\n case \"$*\" in *keygen*) echo AGE-SECRET-KEY-X; echo 'Public key: age1abc' >&2;; "
             "*) echo 'PASS drill-down'; echo 'PASS no-pv-left';; esac;; esac\nexit 0\n" % self.log)
         (self.bin / "xclip").write_text(
             "#!/bin/sh\ncase \"$*\" in *-o*) cat %s;; *) cat > %s;; esac\n" % (self.clip, self.clip))
