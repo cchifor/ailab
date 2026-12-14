@@ -1,6 +1,6 @@
 # Implementation review — specpulse-hosted-signin phase 2 — round 1
 
-<!-- codex-impl-review-status: pending -->
+<!-- codex-impl-review-status: finalized -->
 
 ## Findings
 
