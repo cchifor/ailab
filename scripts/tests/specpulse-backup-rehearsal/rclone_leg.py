@@ -26,8 +26,8 @@ def rclone_leg_checks(check, volume, d, REPO):
         return sh(vol, "cd /v && find . -type f | sort").stdout.decode().split()
 
     def gen(name, marker=True, size=2000):
-        sh(src, "mkdir -p /v/%s && head -c %d /dev/urandom > /v/%s/pg.age && head -c %d /dev/urandom > /v/%s/control.age"
-           % (name, size, name, size, name))
+        sh(src, "mkdir -p /v/%s && for o in pg control customers manifest; do head -c %d /dev/urandom > /v/%s/$o.age; done"
+           % (name, size, name))
         if marker:
             sh(src, "echo complete > /v/%s/COMPLETE" % name)
 
@@ -39,8 +39,8 @@ def rclone_leg_checks(check, volume, d, REPO):
     gen("20261214T111500Z", marker=False)
     leg()
     got = listing(dst)
-    check("rclone leg: an interrupted generation reaches Drive WITHOUT its marker",
-          "./20261214T111500Z/pg.age" in got and "./20261214T111500Z/COMPLETE" not in got)
+    check("rclone leg: an interrupted generation (no marker) never reaches Drive, not even its data files",
+          not any("T111500Z" in x for x in got))
     sh(src, "rm -rf /v/20261214T101500Z")
     leg()
     check("rclone leg: source loss above the floor deletes nothing at the destination",
@@ -48,7 +48,28 @@ def rclone_leg_checks(check, volume, d, REPO):
     gen("20261214T121500Z")
     check("rclone leg: a failed destination write is refused and no marker lands", leg(dst_ro=True) != 0
           and "./20261214T121500Z/COMPLETE" not in listing(dst))
-    sh(src, "head -c 3000 /dev/urandom > /v/20261214T111500Z/pg.age")
-    before = sh(dst, "sha256sum /v/20261214T111500Z/pg.age").stdout
-    check("rclone leg: a changed object in an existing generation is refused (immutable)",
-          leg() != 0 and sh(dst, "sha256sum /v/20261214T111500Z/pg.age").stdout == before)
+    # a generation whose object set is not exactly the four ciphertexts plus the marker is never copied
+    gen("20261214T131500Z")
+    sh(src, "rm /v/20261214T131500Z/customers.age")
+    gen("20261214T141500Z")
+    sh(src, "head -c 0 /dev/null > /v/20261214T141500Z/pg.age; echo x > /v/20261214T141500Z/extra")
+    sh(src, "rm -rf /v/20261214T121500Z")
+    check("rclone leg: a marked generation with a missing, empty or extra object is skipped whole",
+          leg() != 0 and not any(g in "".join(listing(dst)) for g in ("T131500Z", "T141500Z")))
+    sh(src, "rm -rf /v/20261214T131500Z /v/20261214T141500Z")
+    # the interrupted generation (no marker) is NOT copied at all any more
+    check("rclone leg: an unmarked generation is not copied at all",
+          not any("T111500Z" in x for x in listing(dst)))
+    gen("20261214T151500Z")
+    sh(dst, "mkdir -p /v/20261214T151500Z && head -c 1 /dev/urandom > /v/20261214T151500Z/pg.age")
+    check("rclone leg: a different object already at the destination is refused (immutable) and no marker lands",
+          leg() != 0 and "./20261214T151500Z/COMPLETE" not in listing(dst))
+    # a concurrent change of a frozen generation while the leg copies: the source object grows mid-run
+    sh(dst, "rm -rf /v/20261214T151500Z")
+    d("rm", "-f", "sp25r-leg", check_rc=False)
+    script = script.replace('rclone copy "$SRC" "$DST" $FLAGS --files-from /tmp/data.lst',
+                            'rclone copy "$SRC" "$DST" $FLAGS --files-from /tmp/data.lst; echo more >> /src/20261214T151500Z/pg.age')
+    rc = d("run", "--rm", "--network", "none", "--entrypoint", "sh", "-e", "SP_SRC=/src", "-e", "SP_DST=/dst", "-e", "SP_FLOOR=1000",
+           "-v", "%s:/src" % src, "-v", "%s:/dst" % dst, RCLONE, "-c", script, check_rc=False).returncode
+    check("rclone leg: a frozen generation that changes during the run gets no marker",
+          rc != 0 and "./20261214T151500Z/COMPLETE" not in listing(dst))

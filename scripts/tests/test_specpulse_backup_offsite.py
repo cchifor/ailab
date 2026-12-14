@@ -32,15 +32,20 @@ class SpecpulseOffsiteLegTests(unittest.TestCase):
             self.assertNotIn(banned, self.script)
         self.assertIn("--immutable", self.script)
         self.assertEqual(self.script.count("rclone copy"), 2)
+        self.assertEqual(self.script.count("--files-from"), 4)  # only the frozen list is ever copied or checked
 
     def test_marker_is_copied_last_and_data_is_checked_before_it(self):
         s = self.script
-        first, check, last = s.index('--exclude "/*/COMPLETE"'), s.index("rclone check"), s.index('--include "/*/COMPLETE"')
-        self.assertLess(first, check)
-        self.assertLess(check, last)
+        freeze, data, check, relist, marker = (s.index("1. FREEZE"), s.index("--files-from /tmp/data.lst"), s.index("rclone check"),
+                                               s.index("a frozen generation changed"), s.index("--files-from /tmp/marker.lst"))
+        self.assertLess(freeze, data)
+        self.assertLess(data, check)
+        self.assertLess(check, relist)
+        self.assertLess(relist, marker)
+        self.assertIn("COMPLETE control.age customers.age manifest.age pg.age", s)  # the exact object set per generation
 
     def test_has_a_source_floor_and_a_distinct_destination(self):
-        self.assertIn("source below floor", self.script)
+        self.assertIn("no complete generation above the floor", self.script)
         self.assertIn("gdrive-crypt:specpulse-backups", self.script)
         self.assertNotIn("garage-velero", self.script)
         self.assertNotIn("velero", self.script.replace("Velero", ""))
@@ -53,6 +58,13 @@ class SpecpulseOffsiteLegTests(unittest.TestCase):
         mounts = {m["name"]: m for m in self.pod["containers"][0]["volumeMounts"]}
         self.assertTrue(mounts["config"]["readOnly"])
         self.assertEqual(self.pod["securityContext"]["runAsNonRoot"], True)
+
+    def test_scratch_is_memory_backed_bounded_and_the_root_is_read_only(self):
+        vols = {v["name"]: v for v in self.pod["volumes"]}
+        self.assertEqual(vols["cache"]["emptyDir"]["medium"], "Memory")
+        self.assertIn("sizeLimit", vols["cache"]["emptyDir"])
+        self.assertTrue(self.pod["containers"][0]["securityContext"]["readOnlyRootFilesystem"])
+        self.assertIn("umask 077", self.script)
 
     def test_listed_in_the_kustomization(self):
         self.assertIn("rclone-specpulse-cronjob.yaml", doc("kustomization.yaml")["resources"])

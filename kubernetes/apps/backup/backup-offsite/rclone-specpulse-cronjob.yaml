@@ -41,6 +41,7 @@ spec:
               args:
                 - |
                   set -eu
+                  umask 077
                   SRC="${SP_SRC:-spsrc:specpulse-backups}"
                   DST="${SP_DST:-gdrive-crypt:specpulse-backups}"
                   FLOOR="${SP_FLOOR:-1000}"
@@ -51,21 +52,35 @@ spec:
                     if [ -f "$SYS" ]; then cat "$SYS" /etc/ssl/versitygw/ca.pem > /tmp/ca-bundle.pem; else cp /etc/ssl/versitygw/ca.pem /tmp/ca-bundle.pem; fi
                     export RCLONE_CA_CERT=/tmp/ca-bundle.pem
                   fi
-                  # Source floor (the small-bucket variant of rclone-offsite's guard): the source must still hold something.
-                  # Nothing is deleted at the destination whatever the source holds, so this only refuses a pointless run
-                  # against an empty or unreachable source.
-                  j=$(rclone size "$SRC" --json) || { echo "FATAL: cannot size the source"; exit 1; }
-                  b=$(echo "$j" | sed -n 's/.*"bytes":\([0-9]*\).*/\1/p')
-                  echo "source holds ${b:-?} bytes (floor ${FLOOR})"
-                  if [ -z "$b" ] || [ "$b" -lt "$FLOOR" ]; then echo "ABORT: source below floor"; exit 1; fi
+                  # 1. FREEZE: list the source once and keep only COMPLETE generations whose object set is exactly the four
+                  #    ciphertexts plus the marker, all non-empty. A generation still uploading (no marker) or with a missing
+                  #    object is skipped whole: nothing partial ever reaches Drive.
+                  rclone lsf "$SRC" -R --files-only --format ps --separator ' ' | sort > /tmp/list || { echo "FATAL: cannot list the source"; exit 1; }
+                  : > /tmp/data.lst; : > /tmp/marker.lst; : > /tmp/frozen; total=0
+                  for g in $(awk -F/ 'NF==2 {print $1}' /tmp/list | sort -u); do
+                    case "$g" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;; *) continue ;; esac
+                    objs=$(awk -v g="$g" 'index($1, g "/") == 1 {n=$1; sub(g "/", "", n); if (n !~ /\//) print n}' /tmp/list | sort | tr '\n' ' ')
+                    [ "$objs" = "COMPLETE control.age customers.age manifest.age pg.age " ] || { echo "skip $g: incomplete or unexpected object set"; continue; }
+                    if awk -v g="$g" 'index($1, g "/") == 1 && $1 !~ /COMPLETE$/ && $2 == 0 {bad=1} END {exit !bad}' /tmp/list; then echo "skip $g: empty object"; continue; fi
+                    for o in control.age customers.age manifest.age pg.age; do echo "$g/$o" >> /tmp/data.lst; done
+                    echo "$g/COMPLETE" >> /tmp/marker.lst
+                    grep "^$g/" /tmp/list >> /tmp/frozen
+                    sz=$(awk -v g="$g" 'index($1, g "/") == 1 {t += $2} END {print t}' /tmp/list); total=$((total + sz))
+                  done
+                  echo "frozen $(wc -l < /tmp/marker.lst) generation(s), ${total} bytes (floor ${FLOOR})"
+                  # Nothing is ever deleted at the destination; the floor only refuses a pointless run against an empty source.
+                  if [ ! -s /tmp/marker.lst ] || [ "$total" -lt "$FLOOR" ]; then echo "ABORT: no complete generation above the floor"; exit 1; fi
                   FLAGS="--immutable --fast-list --transfers 2 --checkers 4 --tpslimit 4 --drive-stop-on-upload-limit --drive-use-trash=false"
+                  # 2. data files of the frozen generations only
                   # shellcheck disable=SC2086
-                  rclone copy "$SRC" "$DST" $FLAGS --exclude "/*/COMPLETE"
-                  # every data file must be at the destination before any marker is
+                  rclone copy "$SRC" "$DST" $FLAGS --files-from /tmp/data.lst
+                  # 3. every data file is at the destination, and the source did not change while we copied
+                  rclone check "$SRC" "$DST" --one-way --size-only --files-from /tmp/data.lst
+                  rclone lsf "$SRC" -R --files-only --format ps --separator ' ' | sort > /tmp/list2 || { echo "FATAL: cannot re-list the source"; exit 1; }
+                  [ -z "$(grep -vxFf /tmp/list2 /tmp/frozen)" ] || { echo "ABORT: a frozen generation changed during the run"; exit 1; }
+                  # 4. markers last
                   # shellcheck disable=SC2086
-                  rclone check "$SRC" "$DST" --one-way --size-only --exclude "/*/COMPLETE"
-                  # shellcheck disable=SC2086
-                  rclone copy "$SRC" "$DST" $FLAGS --include "/*/COMPLETE"
+                  rclone copy "$SRC" "$DST" $FLAGS --files-from /tmp/marker.lst
                   echo "=== done ==="
               env:
                 - { name: HOME, value: /tmp }
@@ -89,6 +104,7 @@ spec:
                 - { name: cache, mountPath: /tmp }
               securityContext:
                 allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
                 capabilities: { drop: ["ALL"] }
               resources:
                 requests: { cpu: 50m, memory: 128Mi }
@@ -101,5 +117,5 @@ spec:
             - name: versitygw-ca
               configMap:
                 name: versitygw-ca
-            - name: cache
-              emptyDir: {}
+            - name: cache # memory-backed: the config copy, the CA bundle and the lists never reach node storage
+              emptyDir: { medium: Memory, sizeLimit: 64Mi }
