@@ -709,7 +709,12 @@ cache rule caching, and the browser check on. Each expression is compared with i
 
      Every pod names the DaemonSet's ConfigMap, and is `true`.
 
-   The tunnel listener now serves both names. Then the two records: the readback, the plan, the readback again and
+   The tunnel listener now serves both names. Before planning, update the operator's main checkout to the flip PR's
+   merge commit (`git pull --ff-only`, then `git log -1` names it), and run `python scripts/edge/render.py --check`
+   there. Only the flip's `dns-records.json` has the two names, so `cloudflare_dns_record.edge["specpulse-ai"]`
+   exists in no older checkout, and a plan there targets nothing.
+
+   Then the two records: the readback, the plan, the readback again and
    the apply, in one sitting and within minutes, while nobody else writes to the zone (above). The plan needs step 3's
    `settled.json` in `$plan_dir`. If this shell no longer has it (the directory goes with the shell), take it again
    with `readback "$plan_dir/settled.json"` and read it against step 3's values first. The plan:
