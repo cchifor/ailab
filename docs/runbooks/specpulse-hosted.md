@@ -554,8 +554,8 @@ rule's settings) are not in that check: step 3's readback shows them.
 
    Cloudflare's Cache Rules API page also lists, on the account, `Account Rulesets` and `Account Filter Lists` (read
    2026-12-14). The token does not have them. If the apply refuses `cloudflare_ruleset.specpulse_cache` for
-   authorization, the owner adds them and the step is planned again. A partial apply publishes nothing, because the
-   records do not plan until all four resources are live.
+   authorization, the owner adds them, and the recovery below plans what is left. A partial apply publishes
+   nothing, because the records do not plan until all four resources are live.
 
    The token also reaches other zones' settings (chifor.me's answer 200). Nothing depends on that: on `chifor.me`
    the module needs only `DNS`. `kubernetes/infra/cloudflare/README.md` and `providers.tf` name the same list. Then
@@ -587,7 +587,21 @@ rule's settings) are not in that check: step 3's readback shows them.
    tofu apply "$plan_dir/phase4-zone.tfplan"
    ```
 
-   If the apply fails partway, fix the cause and plan again: the records cannot be planned until all four are live.
+   **If this apply stops partway** (an authorization error on one ruleset, say), publication stays off: the records
+   do not plan until all four resources are live and as reviewed. Recover on a path of its own, never by applying
+   the same file again or by a fresh untargeted apply:
+   - read both sides: `tofu state list | grep specpulse` and `readback "$plan_dir/partial.json"`;
+   - reconcile each of the three entrypoints. Either Cloudflare has no `zone` entrypoint in its phase and state has
+     no resource for it, or the entrypoint's id is the `id` that `tofu state show` gives for its resource and it
+     holds exactly its reviewed rule (step 3's values). Anything else is a STOP, for the owner to decide: an
+     entrypoint in Cloudflare that is not in state, one whose id is not state's, one whose rules are not the
+     reviewed rule, or a resource marked tainted. Do not import it, and do not plan over it;
+   - bot management is a setting, never absent. If `cloudflare_bot_management.specpulse` is in state, the readback
+     shows `fight_mode` and `enable_js` false, or it is a STOP. If it is not, it is planned with the rest;
+   - fix the cause (the owner adds the missing permission, say), then plan only what is not in state: those
+     resources' `-target`s, `-out="$plan_dir/phase4-zone-rest.tfplan"`. Its `tofu show` holds exactly those creates
+     and nothing else (`N to add, 0 to change, 0 to destroy`). Apply that file;
+   - then step 3 reads all four back.
 3. **Read the rules back while unpublished.** Without a record no request reaches them, so read them from the API:
    `readback "$plan_dir/settled.json"`, then read the file against the reviewed values:
    - `fight_mode` and `enable_js` are `false`, and the security level is not `under_attack`;
