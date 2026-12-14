@@ -1,0 +1,10 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# Hosted SpecPulse, phase 2b (plans/2026-12-14-specpulse-hosted-signin.md, D3): the app. Reconciled by
+# `specpulse-hosted-app`, after the install layer has completed. No ingress; the edge is phase 3.
+resources:
+  - specpulse-hosted-google.sops.yaml # the Google OAuth web client (google_id, google_secret); the provision container only
+  - pvc.yaml
+  - networkpolicies.yaml
+  - service.yaml
+  - deployment.yaml

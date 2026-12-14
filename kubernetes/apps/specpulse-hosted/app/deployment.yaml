@@ -1,0 +1,150 @@
+# Hosted SpecPulse app (plan phase 2): one pod, two containers of the same image, as the stack runs them:
+#   web        `python -m specpulse.hosted web`        port 8000, /control + /data, the scheduler
+#   provision  `python -m specpulse.hosted provision`  the enrollment worker, /control only, the Google client
+# Recreate, 1 replica: both PVCs are RWO. Each container sees exactly its stack-defined secret files at
+# /run/secrets/<name>, mode 0440 (group 10001 via fsGroup); the pod has no service-account token.
+#
+# Rollout order is the Flux chain: identity -> install (Job completed) -> app. The pod's own start is
+# not gated further: the worker authenticates as sp-provision, which only exists after the installer ran.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: specpulse-hosted
+  namespace: specpulse-hosted
+  labels:
+    app.kubernetes.io/name: specpulse-hosted
+    app.kubernetes.io/part-of: specpulse-hosted
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: specpulse-hosted
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: specpulse-hosted
+        app.kubernetes.io/part-of: specpulse-hosted
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+        # Not a recursive change: group bits added to existing files would be rejected by agent/credentials.py on
+        # owner-only keys (as the standalone app, apps/specpulse).
+        fsGroupChangePolicy: OnRootMismatch
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        # The image's HOME (/data/home) exists in the image, which a compose named volume inherits and a PVC does not.
+        - name: prepare
+          image: registry.chifor.me/specpulse/specpulse@sha256:1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542
+          command: ["python", "-c", "import os; os.makedirs('/data/home', mode=0o700, exist_ok=True)"]
+          securityContext: &restricted
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests: { cpu: 10m, memory: 32Mi }
+            limits: { memory: 64Mi }
+          volumeMounts:
+            - { name: customers, mountPath: /data }
+      containers:
+        - name: web
+          image: registry.chifor.me/specpulse/specpulse@sha256:1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542
+          command: ["python", "-m", "specpulse.hosted"]
+          args: ["web"]
+          env:
+            - { name: SP_ORIGIN, value: "https://specpulse.ai" }
+            - { name: SP_AUTHORITY, value: "https://auth.specpulse.ai" }
+            - { name: SPECPULSE_UI, value: all }
+            - { name: HOME, value: /data/home }
+          ports:
+            - { name: http, containerPort: 8000, protocol: TCP }
+          # /healthz answers by Host: the stack's own check sends the configured origin's host. No liveness probe: the
+          # stack has none, and a restart would not fix what a stalled scheduler or a lost Keycloak looks like.
+          startupProbe:
+            httpGet: &healthz
+              path: /healthz
+              port: http
+              httpHeaders:
+                - { name: Host, value: specpulse.ai }
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 36
+          readinessProbe:
+            httpGet: *healthz
+            periodSeconds: 15
+            timeoutSeconds: 5
+            failureThreshold: 5
+          securityContext: *restricted
+          resources:
+            requests: { cpu: 500m, memory: 1Gi }
+            limits: { cpu: "2", memory: 4Gi } # it also runs the scheduler across customers
+          volumeMounts:
+            - { name: secrets-web, mountPath: /run/secrets, readOnly: true }
+            - { name: control, mountPath: /control }
+            - { name: customers, mountPath: /data }
+            - { name: tmp-web, mountPath: /tmp }
+        - name: provision
+          image: registry.chifor.me/specpulse/specpulse@sha256:1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542
+          command: ["python", "-m", "specpulse.hosted"]
+          args: ["provision"]
+          env:
+            - { name: SP_ORIGIN, value: "https://specpulse.ai" }
+            - { name: SP_AUTHORITY, value: "https://auth.specpulse.ai" }
+            - { name: SPECPULSE_UI, value: all }
+            - { name: HOME, value: /tmp }
+          securityContext: *restricted
+          resources:
+            requests: { cpu: 100m, memory: 256Mi }
+            limits: { cpu: "1", memory: 512Mi }
+          volumeMounts:
+            - { name: secrets-provision, mountPath: /run/secrets, readOnly: true }
+            - { name: control, mountPath: /control }
+            - { name: tmp-provision, mountPath: /tmp }
+      volumes:
+        - name: control
+          persistentVolumeClaim: { claimName: control }
+        - name: customers
+          persistentVolumeClaim: { claimName: customers }
+        - name: tmp-web
+          emptyDir: {}
+        - name: tmp-provision
+          emptyDir: {}
+        # web: policy clients root
+        - name: secrets-web
+          projected:
+            defaultMode: 288 # 0440, decimal on purpose: YAML parsers disagree on a leading-zero octal
+            sources:
+              - secret:
+                  name: specpulse-hosted-keys
+                  items:
+                    - { key: policy, path: policy }
+                    - { key: clients, path: clients }
+                    - { key: root, path: root }
+        # provision: policy clients provision google_id google_secret
+        - name: secrets-provision
+          projected:
+            defaultMode: 288 # 0440
+            sources:
+              - secret:
+                  name: specpulse-hosted-keys
+                  items:
+                    - { key: policy, path: policy }
+                    - { key: clients, path: clients }
+                    - { key: provision, path: provision }
+              - secret:
+                  name: specpulse-hosted-google
+                  items:
+                    - { key: google_id, path: google_id }
+                    - { key: google_secret, path: google_secret }
