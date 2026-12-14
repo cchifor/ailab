@@ -1,0 +1,168 @@
+#!/usr/bin/env python3
+"""Negative tests for the edge record guards of the Cloudflare module (kubernetes/infra/cloudflare/dns.tf), run by
+OpenTofu's own evaluator: `tofu test` with a mocked provider, on a COPY of the module whose kubernetes/edge files are
+replaced per case. No credentials and no Cloudflare API call: the mock answers every read. Needs docker, and network
+access for `tofu init` (it downloads the provider the lock file pins). Run from the repo root:
+
+    python3 scripts/tests/cloudflare_dns_guards.py
+
+The hashes in dns-records.json are self-reported, so each forged artifact here recomputes them exactly as render.py
+does. A guard that reads only those hashes passes every forged case; the zone and name guard (guard 6) must fail them:
+  committed   the registry and artifact as committed: the plan succeeds (the control: the harness can pass);
+  renamed     a published key keeps its record but is named as an unpublished host (edge-canary -> specpulse.ai,
+              zone specpulse.ai): inside its zone, a valid shape, hashes recomputed;
+  moved       a published key is renamed inside its own zone (edge-canary -> other.chifor.me).
+"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import pathlib
+import shutil
+import subprocess
+import sys
+import tempfile
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+MODULE = ROOT / "kubernetes/infra/cloudflare"
+EDGE = ROOT / "kubernetes/edge"
+# Pinned by digest, so a failure is attributable to the diff (OpenTofu 1.13.11).
+TOFU = "ghcr.io/opentofu/opentofu@sha256:5223c0208298aa2af371ed072cb2401b60823c5508e56060d0b89d60c19a691f"
+
+TEST = """
+mock_provider "cloudflare" {}
+
+# the direct target's A record, DNS-only: what the gateway's DDNS keeps
+override_data {
+  target = data.cloudflare_dns_records.apex
+  values = {
+    result = [{
+      type = "A", proxied = false, content = "203.0.113.1", name = "chifor.me", id = "apex", ttl = 60,
+      comment = null, comment_modified_on = null, created_on = null, data = null, meta = null, modified_on = null,
+      priority = null, private_routing = null, proxiable = true, settings = null, tags = [], tags_modified_on = null
+    }]
+  }
+}
+
+variables {
+  cloudflare_account_id = "00000000000000000000000000000000"
+  zone_id               = "11111111111111111111111111111111"
+  allow_email           = "owner@example.com"
+}
+
+%s"""
+
+# The plan as `just edge-dns-plan` makes it: it evaluates the output, whose guards see every record.
+PLAN = """
+run "plan" {
+  command = plan
+%s}
+"""
+# A plan targeted at one record: the output is pruned, so only the record's own guards stand.
+TARGETED = """
+run "targeted" {
+  command = plan
+  plan_options {
+    target = [cloudflare_dns_record.edge["%s"]]
+  }
+%s}
+"""
+
+
+# guard 6's two messages (dns.tf), as tofu wraps them; matched with the whitespace collapsed
+ARTIFACT_GUARD = "names a host differently from kubernetes/edge/hostnames.yaml (its zone or its name)"
+RECORD_GUARD = ("edge-canary is not named as kubernetes/edge/hostnames.yaml names it (zone chifor.me, name "
+                "edge-canary.chifor.me)")
+
+
+def binding(registry_text: str, records: dict) -> str:
+    """render.py's records_binding(), without importing render (no PyYAML needed here)."""
+    canon = json.dumps(records, sort_keys=True, separators=(",", ":"))
+    return hashlib.sha256((registry_text.replace("\r", "") + "\n" + canon).encode("utf-8")).hexdigest()
+
+
+def forged(doc: dict, registry_text: str, key: str, **fields) -> dict:
+    doc = json.loads(json.dumps(doc))
+    doc["records"][key].update(fields)
+    doc["binding_sha256"] = binding(registry_text, doc["records"])
+    return doc
+
+
+def without_output_guard(dns_tf: str) -> str:
+    """dns.tf with the OUTPUT's copy of guard 6 removed: what a plan that prunes the output (a `-target` plan, on
+    the versions that prune it) leaves standing, so the record's own copy is tested alone."""
+    start = dns_tf.index("  precondition {\n    condition = alltrue([for k, r in local.edge_dns.records :")
+    end = dns_tf.index("\n  }\n", start) + len("\n  }\n")
+    assert dns_tf.index('output "edge_dns_artifact"') < start < dns_tf.index('resource "cloudflare_dns_record" "edge"')
+    return dns_tf[:start] + dns_tf[end:]
+
+
+def run(case: str, artifact: dict, expect: list[str], runs: str, work: pathlib.Path,
+        record_guard_only: bool = False) -> list[str]:
+    """`tofu test` of `runs` on a copy of the module with `artifact` as dns-records.json. With `expect`, every run
+    must fail, and only with those guard messages; without, every run must pass."""
+    tree = work / case
+    mod, edge = tree / "kubernetes/infra/cloudflare", tree / "kubernetes/edge"
+    mod.mkdir(parents=True)
+    edge.mkdir(parents=True)
+    for f in sorted(MODULE.glob("*.tf")):  # the module's code only: no tfvars, no state, no .terraform
+        shutil.copy(f, mod / f.name)
+    if record_guard_only:
+        (mod / "dns.tf").write_text(without_output_guard((mod / "dns.tf").read_text(encoding="utf-8")),
+                                    encoding="utf-8")
+    lock = MODULE / ".terraform.lock.hcl"
+    if lock.exists():
+        shutil.copy(lock, mod / ".terraform.lock.hcl")
+    shutil.copy(EDGE / "hostnames.yaml", edge / "hostnames.yaml")
+    (edge / "dns-records.json").write_text(json.dumps(artifact, indent=2) + "\n", encoding="utf-8")
+    (mod / "tests").mkdir()
+    (mod / "tests" / "guards.tftest.hcl").write_text(TEST % runs, encoding="utf-8")
+    env = dict(os.environ, MSYS_NO_PATHCONV="1")
+    r = subprocess.run(["docker", "run", "--rm", "-v", f"{tree}:/t", "-w", "/t/kubernetes/infra/cloudflare",
+                        "--entrypoint", "sh", TOFU, "-c",
+                        "tofu init -backend=false -input=false >/dev/null && tofu test -no-color"],
+                       capture_output=True, text=True, env=env)
+    out = r.stdout + r.stderr
+    n = runs.count("\nrun ")
+    if expect:
+        # each run fails, every error is one of the expected guards, and each expected guard is among them
+        errors = [ln for ln in out.splitlines() if ln.startswith("Error: ")]
+        flat = " ".join(out.split())
+        ok = (r.returncode != 0 and f"0 passed, {n} failed" in out and len(errors) >= n
+              and all(e in ("Error: Module output value precondition failed", "Error: Resource precondition failed")
+                      for e in errors)
+              and all(m in flat for m in expect))
+    else:
+        ok = r.returncode == 0 and f"{n} passed, 0 failed" in out
+    print(f"  {'ok  ' if ok else 'FAIL'} [{case}] {'refused by: ' + '; '.join(expect) if expect else 'every plan succeeds'}")
+    if not ok:
+        print(out[-3000:])
+    return [] if ok else [case]
+
+
+def main() -> int:
+    if shutil.which("docker") is None:
+        print("cloudflare_dns_guards: docker is required", file=sys.stderr)
+        return 2
+    registry_text = (EDGE / "hostnames.yaml").read_bytes().decode("utf-8")
+    doc = json.loads((EDGE / "dns-records.json").read_text(encoding="utf-8"))
+    assert "edge-canary" in doc["records"] and "specpulse-ai" not in doc["records"], "the cases assume these"
+    work = pathlib.Path(tempfile.mkdtemp(prefix="cf-guards-"))
+    failures = []
+    try:
+        failures += run("committed", doc, [], PLAN % "" + TARGETED % ("edge-canary", ""), work)
+        for case, fields in (("renamed", {"zone": "specpulse.ai", "fqdn": "specpulse.ai"}),
+                             ("moved", {"zone": "chifor.me", "fqdn": "other.chifor.me"})):
+            bad = forged(doc, registry_text, "edge-canary", **fields)
+            failures += run(f"{case}-plan", bad, [ARTIFACT_GUARD], PLAN % "", work)
+            failures += run(f"{case}-record", bad, [RECORD_GUARD], TARGETED % ("edge-canary", ""),
+                            work, record_guard_only=True)
+    finally:
+        shutil.rmtree(work, ignore_errors=True)
+    print(f"cloudflare_dns_guards: {'FAILED ' + str(len(failures)) if failures else 'all passed'}")
+    return 1 if failures else 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())

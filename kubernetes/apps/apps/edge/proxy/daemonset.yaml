@@ -1,5 +1,16 @@
-# edge-proxy: the single front door for every *.chifor.me hostname in kubernetes/edge/hostnames.yaml
-# (ADR 0040, docs/standards/edge-ingress.md). Caddy, one pod per control-plane node.
+# edge-proxy: the single front door for every hostname in kubernetes/edge/hostnames.yaml (*.chifor.me and
+# the other registry zones; ADR 0040, docs/standards/edge-ingress.md). Caddy, one pod per control-plane node.
+#
+# Certificates: one Secret per registry zone, each a directory mount at the zone's cert_dir (CERT_PAIRS lists them;
+# the cert-probe's PROBE_SNIS names one host per certificate, and every host of a zone with its own pair).
+#   - edge-wildcard-tls (*.chifor.me, ./certificate.yaml) at /certs, in caddy and cert-reloader: the base pair,
+#     which the Caddyfile reads from the mount. Required, as it always was.
+#   - specpulse-ai-tls (specpulse.ai, auth.specpulse.ai; ../certificates, its own Flux layer, which nothing here
+#     waits for) at /certs-specpulse-ai, in cert-reloader ONLY, and optional: the pod starts without it. Caddy
+#     reads only the copy cert-reloader validated alone and staged in certs-staged, and serves that zone's site
+#     (site-specpulse-ai.caddy) only once it is staged. A missing, stuck or broken specpulse.ai pair therefore
+#     never stops the pod starting, nor *.chifor.me loading or renewing (cert-reloader.sh has the details).
+# scripts/tests/test_edge_render.py holds these to the registry; scripts/tests/edge_runtime.py runs them.
 #
 # Listeners (the generated Caddyfile, scripts/edge/render.py):
 #   8443 direct   TLS, the VIP's :443 (LAN + the gateway's WAN forward); client = the TCP peer
@@ -105,12 +116,13 @@ spec:
           volumeMounts:
             - { name: caddyfile, mountPath: /etc/caddy, readOnly: true }
             - { name: certs, mountPath: /certs, readOnly: true }
+            - { name: certs-staged, mountPath: /certs-staged, readOnly: true }
             - { name: openbao-ca, mountPath: /openbao-ca, readOnly: true }
             - { name: data, mountPath: /data }
             - { name: config, mountPath: /config }
         - name: cert-reloader
-          # Same image: the reloader validates the config (which loads and pairs the new cert and
-          # key) and reloads through the localhost admin API. cert-reloader.sh has the details.
+          # Same image: the reloader validates each pair alone (Caddy's own loader), stages the other zones'
+          # pairs, and reloads through the localhost admin API. cert-reloader.sh has the details.
           image: caddy:2.11.9-alpine@sha256:003a97808e781aa9f7e75cc2f43d34d461099031faf5e20faefb9f61126836f0
           imagePullPolicy: IfNotPresent
           command: [sh, /etc/caddy/cert-reloader.sh]
@@ -118,6 +130,9 @@ spec:
             - { name: XDG_DATA_HOME, value: /data }
             - { name: XDG_CONFIG_HOME, value: /config }
             - { name: RELOAD_INTERVAL, value: "300" }
+            - { name: CERT_PAIRS, value: "edge-wildcard=/certs specpulse-ai=/certs-specpulse-ai" }
+            - { name: BASE_CERTIFICATE, value: edge-wildcard } # the pair the Caddyfile reads from its mount
+            - { name: STAGED_DIR, value: /certs-staged }
           resources:
             requests: { cpu: 5m, memory: 32Mi }
             limits: { cpu: 200m, memory: 128Mi }
@@ -130,6 +145,8 @@ spec:
           volumeMounts:
             - { name: caddyfile, mountPath: /etc/caddy, readOnly: true }
             - { name: certs, mountPath: /certs, readOnly: true }
+            - { name: certs-specpulse-ai, mountPath: /certs-specpulse-ai, readOnly: true }
+            - { name: certs-staged, mountPath: /certs-staged }
             - { name: openbao-ca, mountPath: /openbao-ca, readOnly: true }
             - { name: data, mountPath: /data }
             - { name: config, mountPath: /config }
@@ -141,7 +158,7 @@ spec:
           command: [sh, /etc/caddy/cert-probe.sh]
           env:
             - { name: PROBE_INTERVAL, value: "60" }
-            - { name: PROBE_SNI, value: edge-canary.chifor.me }
+            - { name: PROBE_SNIS, value: "edge-canary.chifor.me specpulse.ai auth.specpulse.ai" }
           resources:
             requests: { cpu: 5m, memory: 16Mi }
             limits: { cpu: 100m, memory: 64Mi }
@@ -161,6 +178,15 @@ spec:
           secret:
             secretName: edge-wildcard-tls # Certificate edge-wildcard; a directory mount, never subPath
             defaultMode: 0440
+        - name: certs-specpulse-ai
+          secret:
+            secretName: specpulse-ai-tls # Certificate specpulse-ai (../certificates); a directory mount, never subPath
+            defaultMode: 0440
+            optional: true # absent until its first issuance: an empty directory, and the site stays inactive
+        - name: certs-staged
+          # cert-reloader's validated copies of the other zones' pairs and their site pointers. In memory: they
+          # hold private keys. Only caddy (read-only) and cert-reloader mount it, never the probe.
+          emptyDir: { medium: Memory, sizeLimit: 1Mi }
         - name: openbao-ca
           secret:
             secretName: openbao-tls # issued into edge by openbao-ca-cert.yaml; only the CA is used

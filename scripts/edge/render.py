@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Validate the edge registry and render the edge proxy's Caddyfile from it.
 
-    python3 scripts/edge/render.py            # write the Caddyfile, kubernetes/edge/dns-records.json and lan-hosts.json
-    python3 scripts/edge/render.py --check    # fail if either committed output is stale (CI)
+    python3 scripts/edge/render.py            # write the Caddyfile, its site files, dns-records.json and lan-hosts.json
+    python3 scripts/edge/render.py --check    # fail if any committed output is stale, or a site file is not rendered (CI)
     python3 scripts/edge/render.py --validate # schema only
 
 The registry (kubernetes/edge/hostnames.yaml) and the standard (docs/standards/edge-ingress.md)
@@ -37,20 +37,39 @@ OUTPUT = ROOT / "kubernetes/apps/apps/edge/proxy/Caddyfile"
 DNS_OUTPUT = ROOT / "kubernetes/edge/dns-records.json"  # consumed by kubernetes/infra/cloudflare/dns.tf
 # consumed by the runner roles (ansible/roles/lan_direct_dns): LAN clients that do not use the gateway resolver
 LAN_HOSTS_OUTPUT = ROOT / "kubernetes/edge/lan-hosts.json"
+# Every registry zone other than the default one has its :8443 site in a file of its own beside the Caddyfile,
+# site-<certificate>.caddy (render_sites), read from the ConfigMap at /etc/caddy. The Caddyfile imports
+# STAGED_DIR/sites/*.caddy, where cert-reloader.sh writes a one-line pointer to a zone's site file only once it has
+# validated that zone's pair ON ITS OWN and staged exactly those bytes at STAGED_DIR/<certificate>.pem. So a zone
+# whose pair is missing, stuck or broken is not served, and never stops the default zone's site from loading or
+# renewing (ADR 0040, amendment 2026-12-14; docs/standards/edge-ingress.md, section 6).
+STAGED_DIR = "/certs-staged"
+BASE_NAMES_MARK = "# base-names: "  # the Caddyfile line cert-reloader.sh base_names() reads
+SITE_IMPORT = f"import {STAGED_DIR}/sites/*.caddy"
 
 AUTHELIA = "authelia.auth.svc.cluster.local:9091"
-CERT = "/certs/tls.crt"
-KEY = "/certs/tls.key"
 PROM_TEXT = "text/plain; version=0.0.4; charset=utf-8"  # Prometheus text exposition format
 
-TOP_KEYS = {"version", "zone", "edge_default", "force_tunnel", "vip", "tunnel_id", "trusted_sources", "admin_sources",
-            "cluster_sources", "tunnel_trusted_proxies", "hosts"}
+TOP_KEYS = {"version", "zone", "zones", "direct_target", "edge_default", "force_tunnel", "vip", "tunnel_id",
+            "trusted_sources", "admin_sources", "cluster_sources", "tunnel_trusted_proxies", "hosts"}
 HOST_KEYS = {"exposure", "edge", "auth", "authelia_group", "access_gated", "lan_dns", "backend",
-             "uri_guard", "routes", "routes_default", "restricted_paths", "smoke", "cluster_access"}
+             "uri_guard", "routes", "routes_default", "restricted_paths", "smoke", "cluster_access",
+             "cluster_dns", "zone", "name", "publish"}
 REQUIRED_HOST_KEYS = {"exposure", "auth", "access_gated", "lan_dns", "backend", "smoke"}
-BACKEND_KEYS = {"url", "respond", "tls_insecure_skip_verify", "tls_ca", "tls_server_name", "host_header"}
-SMOKE_KEYS = {"status", "status_any", "location_contains"}
+BACKEND_KEYS = {"url", "respond", "tls_insecure_skip_verify", "tls_ca", "tls_server_name", "host_header",
+                "forwarded_port", "no_store"}
+SMOKE_KEYS = {"status", "status_any", "location_contains", "path"}
+ZONE_KEYS = {"cert_dir", "certificate"}
+# A host id: the stable key of a host (Caddy matcher names, dns-records.json keys, OpenTofu resource addresses).
 NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
+# A zone, or a host's record name inside its zone ("@" is the zone apex): dot-separated DNS labels.
+DNS_NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
+# A smoke path: an origin-form target with no spaces or quotes.
+SMOKE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*$")
+# Names whose edge is the tunnel and nothing else (plans/2026-12-14-specpulse-hosted-signin.md, D7): their only
+# rate limit is Cloudflare's, so `edge: direct`, `edge: default` (a later `edge_default: direct` would serve the WAN)
+# and `exposure: private` are refused. Keyed by FQDN, so a renamed id cannot step around it.
+TUNNEL_ONLY = {"specpulse.ai", "auth.specpulse.ai"}
 # Values interpolated into the Caddyfile: no whitespace, quotes, braces or backticks.
 SAFE_TOKEN = re.compile(r"^[A-Za-z0-9._:/-]+$")
 # A fixed response body: words, '=', and the {remote_host} placeholder only.
@@ -77,6 +96,10 @@ STRIP_DIRECT = ["Cf-*"]
 # Never logged even though Caddy's default redaction (Authorization, Cookie) does not cover them.
 LOG_REDACT = ["Cf-Access-Jwt-Assertion", "Cf-Access-Client-Id", "Cf-Access-Client-Secret",
               "Cf-Access-Authenticated-User-Email", "X-Api-Key"]
+# Also never logged: what carries sign-in data. A Referer is the previous page's full URL and a Location the next
+# one, query included (an OAuth code and state, a Keycloak action token); `request>uri` has its query redacted, these
+# are other fields. Cookie and Set-Cookie are redacted by Caddy unless log_credentials is set; deleted here as well.
+LOG_DELETE = ["request>headers>Referer", "request>headers>Cookie", "resp_headers>Location", "resp_headers>Set-Cookie"]
 
 
 class RegistryError(Exception):
@@ -134,6 +157,38 @@ def validate(reg: dict) -> list[str]:
         return errors
     if reg["version"] != 1:
         errors.append("registry: version must be 1")
+    zones = reg["zones"]
+    if not isinstance(zones, dict) or not zones:
+        errors.append("zones: a non-empty mapping of zone -> {cert_dir}")
+        zones = {}
+    cert_dirs, certificates = [], []
+    for zone, z in zones.items():
+        where = f"zones.{zone}"
+        if not isinstance(zone, str) or not DNS_NAME_RE.match(zone) or "." not in zone:
+            errors.append(f"{where}: not a DNS zone name")
+            continue
+        if any(zone.endswith("." + other) for other in zones if isinstance(other, str)):
+            errors.append(f"{where}: nested inside another zone (a record name would be ambiguous)")
+        if not isinstance(z, dict) or set(z) != ZONE_KEYS:
+            errors.append(f"{where}: exactly {{cert_dir, certificate}}")
+            continue
+        if not (isinstance(z["cert_dir"], str) and SAFE_TOKEN.match(z["cert_dir"]) and z["cert_dir"].startswith("/")):
+            errors.append(f"{where}.cert_dir: an absolute path, plain characters only")
+        if not (isinstance(z["certificate"], str) and NAME_RE.match(z["certificate"])):
+            errors.append(f"{where}.certificate: the name of a cert-manager Certificate in namespace edge")
+        cert_dirs.append(z["cert_dir"])
+        certificates.append(z["certificate"])
+    if len(set(cert_dirs)) != len(cert_dirs):
+        errors.append("zones: two zones name the same cert_dir")
+    if len(set(certificates)) != len(certificates):
+        errors.append("zones: two zones name the same certificate")
+    if not isinstance(reg["zone"], str) or reg["zone"] not in zones:
+        errors.append(f"zone: the default zone {reg['zone']!r} is not in zones")
+    # The direct-mode CNAME target is the name the gateway's DDNS keeps on the WAN address, whatever the host's own
+    # zone: a direct host at a zone apex would otherwise be a CNAME to itself.
+    if not isinstance(reg["direct_target"], str) or reg["direct_target"] not in zones:
+        errors.append(f"direct_target: {reg['direct_target']!r} must be the apex of a zone in zones (its A record is "
+                      "the DDNS one)")
     if reg["edge_default"] not in ("direct", "tunnel"):
         errors.append("edge_default: must be direct or tunnel")
     if not isinstance(reg["force_tunnel"], bool):
@@ -185,6 +240,7 @@ def validate(reg: dict) -> list[str]:
     hosts = reg["hosts"]
     if not isinstance(hosts, dict) or not hosts:
         return errors + ["hosts: empty or not a mapping"]
+    seen_fqdns: dict[str, str] = {}
     for name, h in hosts.items():
         where = f"hosts.{name}"
         if not isinstance(name, str) or not NAME_RE.match(name):
@@ -205,6 +261,31 @@ def validate(reg: dict) -> list[str]:
             errors.append(f"{where}.edge: default, direct or tunnel (required for public hosts)")
         if h["exposure"] == "private" and "edge" in h:
             errors.append(f"{where}.edge: private hosts are never in the tunnel; drop edge")
+        host_fqdn = None
+        zone_ok = "zone" not in h or (isinstance(h["zone"], str) and h["zone"] in zones)
+        name_ok = "name" not in h or h["name"] == "@" or (isinstance(h["name"], str) and DNS_NAME_RE.match(h["name"]))
+        if not zone_ok:
+            errors.append(f"{where}.zone: {h['zone']!r} is not in zones")
+        if not name_ok:
+            errors.append(f"{where}.name: @ (the zone apex) or dot-separated DNS labels")
+        if zone_ok and name_ok:
+            host_fqdn = fqdn(reg, name)
+            if host_fqdn in seen_fqdns:
+                errors.append(f"{where}: {host_fqdn} is also hosts.{seen_fqdns[host_fqdn]} (one host per name)")
+            seen_fqdns.setdefault(host_fqdn, name)
+            if host_fqdn == reg["direct_target"]:
+                errors.append(f"{where}: {host_fqdn} is the direct_target, whose A record the gateway's DDNS owns")
+            if host_fqdn in TUNNEL_ONLY and (h["exposure"] != "public" or h.get("edge") != "tunnel"):
+                errors.append(f"{where}: {host_fqdn} is tunnel-only (exposure public, edge: tunnel): its only "
+                              "rate limit is Cloudflare's")
+        if "publish" in h and not isinstance(h["publish"], bool):
+            errors.append(f"{where}.publish: must be a bool")
+        # publish: false is a staging state: no Cloudflare record and no tunnel route, so the host is reachable on the
+        # direct listener from its source tiers only. It must stay pinned to the tunnel: on `edge: direct`, or on
+        # `edge: default` once edge_default is direct, the direct listener would serve it to every source (the WAN).
+        if h.get("publish") is False and h["exposure"] == "public" and h.get("edge") != "tunnel":
+            errors.append(f"{where}: publish: false needs edge: tunnel (on direct or default the direct listener "
+                          "would serve the WAN)")
         if h["auth"] not in ("native", "authelia", "none"):
             errors.append(f"{where}.auth: native, authelia or none")
         if h["auth"] == "authelia" and not h.get("authelia_group"):
@@ -234,7 +315,15 @@ def validate(reg: dict) -> list[str]:
                 # direct (the runbook's emergency switch, rehearsed by scripts/tests/edge_runtime.py). There a
                 # direct host admits every source, so cluster_access is simply inert, never wider.
                 if h["lan_dns"] is not True:
-                    errors.append(f"{where}: cluster_access needs lan_dns: true (cluster_hosts is a subset of the lan_dns hosts)")
+                    errors.append(f"{where}: cluster_access needs lan_dns: true (the cluster tier is a subset of the lan_dns hosts)")
+        # cluster_dns pins the name to the VIP for EVERY pod (lan-hosts.json cluster_hosts, which the Talos node host
+        # entries read). Admission (cluster_access) and pinning are separate: a host can admit the cluster tier while
+        # only the pods that alias it (hostAliases) resolve it to the VIP (ADR 0040, amendment 2026-12-14).
+        if "cluster_dns" in h:
+            if not isinstance(h["cluster_dns"], bool):
+                errors.append(f"{where}.cluster_dns: must be a bool")
+            elif h["cluster_dns"] and h.get("cluster_access") is not True:
+                errors.append(f"{where}: cluster_dns needs cluster_access: true (pods pinned to the VIP would get 403)")
         b = h["backend"]
         if not isinstance(b, dict):
             errors.append(f"{where}.backend: not a mapping")
@@ -251,6 +340,12 @@ def validate(reg: dict) -> list[str]:
                 errors.append(f"{where}.backend.respond: words, '=' and {{remote_host}} only")
             if "tls_insecure_skip_verify" in b and not isinstance(b["tls_insecure_skip_verify"], bool):
                 errors.append(f"{where}.backend.tls_insecure_skip_verify: must be a bool, not {b['tls_insecure_skip_verify']!r}")
+            if "forwarded_port" in b and not isinstance(b["forwarded_port"], bool):
+                errors.append(f"{where}.backend.forwarded_port: must be a bool, not {b['forwarded_port']!r}")
+            if b.get("forwarded_port") and "respond" in b:
+                errors.append(f"{where}.backend.forwarded_port: needs an upstream url")
+            if "no_store" in b and not isinstance(b["no_store"], bool):
+                errors.append(f"{where}.backend.no_store: must be a bool, not {b['no_store']!r}")
             for k in ("tls_ca", "tls_server_name", "host_header"):
                 if k in b and not (isinstance(b[k], str) and SAFE_TOKEN.match(b[k])):
                     errors.append(f"{where}.backend.{k}: {b[k]!r} is not a plain token")
@@ -271,8 +366,10 @@ def validate(reg: dict) -> list[str]:
                         errors.append(f"{where}.routes[{i}]: {{match: {{path_regexp}}, to}}")
                         continue
                     _regex(r["match"]["path_regexp"], f"{where}.routes[{i}]", errors)
-                    if r["to"] != "default" and not re.match(r"^https?://[A-Za-z0-9.-]+(:[0-9]+)?$", str(r["to"])):
-                        errors.append(f"{where}.routes[{i}].to: default or scheme://host[:port]")
+                    # "404" answers at the edge (an explicit refusal, e.g. a health endpoint); the string, not 404
+                    if r["to"] not in ("default", "404") and not (
+                            isinstance(r["to"], str) and re.match(r"^https?://[A-Za-z0-9.-]+(:[0-9]+)?$", r["to"])):
+                        errors.append(f"{where}.routes[{i}].to: default, \"404\" or scheme://host[:port]")
             if h.get("routes_default") not in ("backend", "404"):
                 errors.append(f"{where}.routes_default: backend or 404")
         elif "routes_default" in h:
@@ -284,11 +381,23 @@ def validate(reg: dict) -> list[str]:
             _regex(rp["path_regexp"], f"{where}.restricted_paths[{i}]", errors)
         if "uri_guard" in h and not isinstance(h["uri_guard"], bool):
             errors.append(f"{where}.uri_guard: bool")
-        s = h["smoke"]
-        if not isinstance(s, dict) or set(s) - SMOKE_KEYS or ("status" in s) == ("status_any" in s):
-            errors.append(f"{where}.smoke: status or status_any, optional location_contains")
-        elif "status" in s and not isinstance(s["status"], int) or                 "status_any" in s and not all(isinstance(x, int) for x in s["status_any"]):
-            errors.append(f"{where}.smoke: statuses must be integers")
+        # One expected outcome, or a list of them; each for `path` (default /).
+        checks = h["smoke"] if isinstance(h["smoke"], list) else [h["smoke"]]
+        paths = []
+        if not checks:
+            errors.append(f"{where}.smoke: an empty list")
+        for s in checks:
+            if not isinstance(s, dict) or set(s) - SMOKE_KEYS or ("status" in s) == ("status_any" in s):
+                errors.append(f"{where}.smoke: status or status_any, optional location_contains and path")
+            elif "status" in s and not isinstance(s["status"], int) or \
+                    "status_any" in s and not all(isinstance(x, int) for x in s["status_any"]):
+                errors.append(f"{where}.smoke: statuses must be integers")
+            elif "path" in s and not (isinstance(s["path"], str) and SMOKE_PATH_RE.match(s["path"])):
+                errors.append(f"{where}.smoke.path: {s['path']!r} is not an origin-form path")
+            else:
+                paths.append(s.get("path", "/"))
+        if len(set(paths)) != len(paths):
+            errors.append(f"{where}.smoke: one outcome per path")
     return errors
 
 
@@ -352,6 +461,57 @@ def effective_mode(reg: dict, name: str) -> str:
     return reg["edge_default"] if h.get("edge", "default") == "default" else h["edge"]
 
 
+def zone_of(reg: dict, name: str) -> str:
+    """The zone a host's record lives in: its own `zone`, else the registry's default zone."""
+    return reg["hosts"][name].get("zone", reg["zone"])
+
+
+def fqdn(reg: dict, name: str) -> str:
+    """A host's name: `name` (default: its id) in its zone, `@` being the zone apex. Ids are stable keys
+    (Caddy matcher names, dns-records.json keys, OpenTofu resource addresses); names may change."""
+    h = reg["hosts"][name]
+    zone, label = zone_of(reg, name), h.get("name", name)
+    return zone if label == "@" else f"{label}.{zone}"
+
+
+def published(reg: dict, name: str) -> bool:
+    """publish (default true): false keeps a host out of Cloudflare DNS and off the tunnel listener."""
+    return reg["hosts"][name].get("publish", True)
+
+
+# The edge proxy's tunnel listener, as cloudflared reaches it (proxy/services.yaml edge-proxy-tunnel): it answers
+# 404 for every name it does not publish (the tunnel listener's @unknown_host), so a route to it keeps the refusal.
+TUNNEL_LISTENER = "http://edge-proxy-tunnel.edge.svc.cluster.local:8080"
+
+
+def connector_route_problems(reg: dict, ingress: list) -> list[str]:
+    """The rules of cloudflared's ingress (kubernetes/apps/apps/edge/cloudflared.yaml) that would carry an
+    unpublished host's name past the edge proxy: `publish: false` means no tunnel route, and the connector routes
+    most names straight to their backends, where the proxy's own refusal never runs. A rule may answer an
+    unpublished name with a fixed status, or send it to the proxy's tunnel listener (TUNNEL_LISTENER), which
+    refuses it; anything else is a problem. A rule covers a name as cloudflared matches it: by its exact hostname
+    (case and a trailing dot ignored), by a `*.` wildcard over it (any depth), or as a catch-all, which cloudflared
+    makes of a rule with no hostname, an empty one or `*`."""
+    def covers(pattern, name):
+        pattern = "" if pattern is None else str(pattern).strip().lower().rstrip(".")
+        name = name.lower().rstrip(".")
+        if pattern in ("", "*"):
+            return True
+        return name == pattern or (pattern.startswith("*.") and name.endswith(pattern[1:]))
+
+    unpublished = sorted(fqdn(reg, n) for n in reg["hosts"] if not published(reg, n))
+    problems = []
+    for i, rule in enumerate(ingress or []):
+        service = str((rule or {}).get("service", ""))
+        if service.startswith("http_status:") or service == TUNNEL_LISTENER:
+            continue
+        for name in unpublished:
+            if covers((rule or {}).get("hostname"), name):
+                problems.append(f"ingress rule {i} ({(rule or {}).get('hostname') or 'catch-all'} -> {service}) "
+                                f"routes {name}, which is `publish: false`")
+    return problems
+
+
 def load(path: pathlib.Path = REGISTRY, text: str | None = None) -> dict:
     """The validated registry. With `text`, that exact text (main() hashes the same snapshot)."""
     reg = load_yaml_text(text) if text is not None else load_yaml(path)
@@ -373,13 +533,21 @@ def dns_records(reg: dict) -> dict:
     tunnel = f"{reg['tunnel_id']}.cfargotunnel.com"
     out = {}
     for name in sorted(reg["hosts"]):
+        if not published(reg, name):
+            continue  # no record at all: dns.tf refuses one for an unpublished host, even in a targeted plan
         mode = effective_mode(reg, name)
         if mode == "private":
             rec = {"type": "A", "content": reg["vip"], "proxied": False, "ttl": 60}
         elif mode == "tunnel":
             rec = {"type": "CNAME", "content": tunnel, "proxied": True, "ttl": 1}  # 1 = automatic, required while proxied
         else:
-            rec = {"type": "CNAME", "content": reg["zone"], "proxied": False, "ttl": 60}
+            # direct_target, not the host's zone: a direct host at a zone apex would be a CNAME to itself
+            rec = {"type": "CNAME", "content": reg["direct_target"], "proxied": False, "ttl": 60}
+        h = reg["hosts"][name]
+        if "zone" in h or "name" in h:
+            # dns.tf's default for a record without these is <id>.<default zone> in the default zone, so the
+            # records of hosts that declare neither (every chifor.me host) stay exactly as they were.
+            rec.update(zone=zone_of(reg, name), fqdn=fqdn(reg, name))
         out[name] = {"mode": mode, **rec}
     return out
 
@@ -415,22 +583,23 @@ def render_lan_hosts(reg: dict) -> str:
     keep public resolvers, ansible/roles/gitea_runner/files/20-ci-resilient-dns.conf), so their calls reach
     the edge directly instead of through Cloudflare, whose origin timeout cuts long non-streaming calls
     (~125 s, measured 2026-12-08). External clients keep the public records (dns-records.json).
-    `cluster_hosts` are the cluster_access hosts: the Talos nodes pin them to the VIP so pods reach them directly."""
+    `cluster_hosts` are the cluster_dns hosts: the Talos node host entries pin them to the VIP for every pod (the
+    two Talos modules read this list). `cluster_access_hosts` are every host that admits the cluster tier, pinned or
+    not: an unpinned one is reached only by pods that alias it to the VIP (hostAliases), which
+    scripts/edge/audit-cluster-callers.py checks. Admission and pinning are separate (ADR 0040, amendment 2026-12-14)."""
+    names = lambda pred: sorted(fqdn(reg, n) for n, h in reg["hosts"].items() if pred(h))  # noqa: E731
     doc = {
         "_generated": "by scripts/edge/render.py from kubernetes/edge/hostnames.yaml; do not edit, run `just edge-render`",
         "vip": reg["vip"],
-        "hosts": [_fqdn(reg, n) for n, h in sorted(reg["hosts"].items()) if h["lan_dns"]],
-        "cluster_hosts": [_fqdn(reg, n) for n, h in sorted(reg["hosts"].items()) if h.get("cluster_access")],
+        "hosts": names(lambda h: h["lan_dns"]),
+        "cluster_hosts": names(lambda h: h.get("cluster_dns")),
+        "cluster_access_hosts": names(lambda h: h.get("cluster_access")),
     }
     return json.dumps(doc, indent=2) + "\n"
 
 
 # --------------------------------------------------------------------------------------------
 # rendering
-
-
-def _fqdn(reg, name):
-    return f"{name}.{reg['zone']}"
 
 
 def cluster_tier(reg, profile=None):
@@ -456,6 +625,10 @@ def _proxy(url, backend, profile, indent):
     if profile:
         target = profile["echo"]
     lines = [f"{pad}reverse_proxy {target} {{", f"{pad}\timport edge_upstream"]
+    if backend.get("forwarded_port"):
+        # the public port, which both listeners stand for (the VIP's 443, Cloudflare's 443); the client's own
+        # X-Forwarded-* were removed before routing, so this is the only value the backend sees
+        lines.append(f"{pad}\theader_up X-Forwarded-Port 443")
     if profile:
         lines.append(f"{pad}\theader_up X-Test-Backend {url}")
     if backend.get("host_header"):
@@ -494,6 +667,11 @@ def _host_body(reg, name, listener, profile):
     out = ["\t\t\troute {"]
     add = out.append
 
+    # 0. a sign-in host's answers are never stored, the edge's own refusals included: a deferred `?` header sets
+    #    Cache-Control only where the response has none, so an upstream's own policy (no-store, private, a static
+    #    asset's max-age) passes unchanged
+    if b.get("no_store"):
+        add('\t\t\t\theader ?Cache-Control "no-store"')
     # 1. who may reach the host at all on this listener: admin surfaces (private hosts, Access-gated
     #    hosts still in the tunnel) the admin tier; other tunnel-mode hosts the LAN tier
     if listener == "direct" and (mode == "private" or (mode == "tunnel" and h["access_gated"])):
@@ -521,10 +699,13 @@ def _host_body(reg, name, listener, profile):
         add(f"\t\t\t\trespond \"{b['respond']}\" 200")
     elif h.get("routes"):
         for i, r in enumerate(h["routes"]):
-            url = b["url"] if r["to"] == "default" else r["to"]
-            be = b if r["to"] == "default" else {"url": url}
             add(f"\t\t\t\thandle @rt_{_ident(name)}_{i} {{")
-            out.extend(_proxy(url, be, profile, 5))
+            if r["to"] == "404":
+                add("\t\t\t\t\trespond 404")  # answered here, never proxied
+            else:
+                url = b["url"] if r["to"] == "default" else r["to"]
+                be = b if r["to"] == "default" else {"url": url}
+                out.extend(_proxy(url, be, profile, 5))
             add("\t\t\t\t}")
         add("\t\t\t\thandle {")
         if h["routes_default"] == "404":
@@ -547,7 +728,7 @@ def _site_matchers(reg, names, lan, admin, cluster=None):
     lines.append(f"\t@uri_unsafe vars_regexp {{http.request.orig_uri}} `{URI_GUARD}`")
     for name in names:
         h = reg["hosts"][name]
-        lines.append(f"\t@h_{_ident(name)} host {_fqdn(reg, name)}")
+        lines.append(f"\t@h_{_ident(name)} host {fqdn(reg, name)}")
         for i, r in enumerate(h.get("routes") or []):
             lines.append(f"\t@rt_{_ident(name)}_{i} path_regexp `{r['match']['path_regexp']}`")
         for i, rp in enumerate(h.get("restricted_paths") or []):
@@ -561,6 +742,24 @@ def _site_matchers(reg, names, lan, admin, cluster=None):
     return lines
 
 
+def _direct_site(reg, address, pair, names, lan, admin, profile):
+    """One :8443 site block: its certificate pair (cert file, key file), the header policy and the handlers of
+    `names`."""
+    o = [f"{address} {{", f"\ttls {pair[0]} {pair[1]}", "\timport edge_log"]
+    cluster = cluster_tier(reg, profile) if any(reg["hosts"][n].get("cluster_access") for n in names) else None
+    o.extend(_site_matchers(reg, names, lan, admin, cluster))
+    o.append("\troute {")
+    for hdr in STRIP_ALWAYS + STRIP_DIRECT:
+        o.append(f"\t\trequest_header -{hdr}")
+    o.append("\t\theader -Server")
+    for name in names:
+        o.append(f"\t\thandle @h_{_ident(name)} {{")
+        o.extend(_host_body(reg, name, "direct", profile))
+        o.append("\t\t}")
+    o += ["\t\thandle {", "\t\t\trespond 404", "\t\t}", "\t}", "}", ""]
+    return o
+
+
 def render(reg: dict, profile: dict | None = None) -> str:
     """The Caddyfile for the registry. `profile` swaps backends/ranges for the docker fixture."""
     lan, admin = source_tiers(reg, profile)
@@ -569,7 +768,9 @@ def render(reg: dict, profile: dict | None = None) -> str:
     if profile:
         tunnel_trusted, authelia = profile["tunnel_trusted"], profile["authelia"]
     names = sorted(reg["hosts"])
-    public = [n for n in names if reg["hosts"][n]["exposure"] == "public"]
+    # The tunnel listener serves the public hosts that are published: an unpublished host has no tunnel route, so
+    # its name is an unknown host there (404) whatever force_tunnel or edge_default say.
+    public = [n for n in names if reg["hosts"][n]["exposure"] == "public" and published(reg, n)]
 
     o: list[str] = []
     w = o.append
@@ -587,6 +788,8 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\t\t\t\trequest>uri regexp `\\?.*$` `?REDACTED`")
     for hname in LOG_REDACT:
         w(f"\t\t\t\trequest>headers>{hname} delete")
+    for field in LOG_DELETE:
+        w(f"\t\t\t\t{field} delete")
     w("\t\t\t}")
     w("\t\t}")
     w("\t}")
@@ -636,6 +839,8 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\t\t\t\trequest>uri regexp `\\?.*$` `?REDACTED`")
     for hname in LOG_REDACT:
         w(f"\t\t\t\trequest>headers>{hname} delete")
+    for field in LOG_DELETE:
+        w(f"\t\t\t\t{field} delete")
     w("\t\t\t}")
     w("\t\t}")
     w("\t}")
@@ -663,32 +868,29 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("}")
     w("")
 
-    # :8443 direct
-    w("https://:8443 {")
-    w(f"\ttls {CERT} {KEY}")
-    w("\timport edge_log")
-    cluster = cluster_tier(reg, profile) if any(h.get("cluster_access") for h in reg["hosts"].values()) else None
-    o.extend(_site_matchers(reg, names, lan, admin, cluster))
-    w("\troute {")
-    for hdr in STRIP_ALWAYS + STRIP_DIRECT:
-        w(f"\t\trequest_header -{hdr}")
-    w("\t\theader -Server")
-    for name in names:
-        w(f"\t\thandle @h_{_ident(name)} {{")
-        o.extend(_host_body(reg, name, "direct", profile))
-        w("\t\t}")
-    w("\t\thandle {")
-    w("\t\t\trespond 404")
-    w("\t\t}")
-    w("\t}")
-    w("}")
+    # :8443 direct, the default zone: the catch-all site (`https://:8443`: no SNI, or a name no active site lists,
+    # gets its pair, and an unknown Host its 404), reading its pair from its Secret mount as it always has.
+    z = reg["zones"][reg["zone"]]
+    base = [n for n in names if zone_of(reg, n) == reg["zone"]]
+    # the names the base pair must cover, one line cert-reloader.sh reads (base_names): it refuses a base pair that
+    # does not cover each of them, so a valid pair for another domain never replaces the working one
+    w("# The base pair's names: cert-reloader.sh loads a new base pair only if it covers every one.")
+    w(BASE_NAMES_MARK + " ".join(fqdn(reg, n) for n in base))
+    o.extend(_direct_site(reg, "https://:8443", (f"{z['cert_dir']}/tls.crt", f"{z['cert_dir']}/tls.key"),
+                          base, lan, admin, profile))
+    # Every other zone's :8443 site (render_sites) names its hosts, so Caddy selects that zone's pair by SNI; routing
+    # and trust follow Host and the TCP peer as before. It is imported only while its pointer exists (STAGED_DIR).
+    w("# The other registry zones' :8443 sites (site-<certificate>.caddy beside this file): cert-reloader.sh writes")
+    w("# a zone's pointer here only after validating that zone's pair on its own and staging it. Until then the")
+    w("# catch-all site above answers the zone's names, with its own pair and a 404.")
+    w(SITE_IMPORT)
     w("")
 
     # :8080 tunnel (public hosts only)
     w("http://:8080 {")
     w("\timport edge_log")
     o.extend(_site_matchers(reg, public, lan, admin))
-    w("\t@unknown_host not host " + " ".join(_fqdn(reg, n) for n in public))
+    w("\t@unknown_host not host " + " ".join(fqdn(reg, n) for n in public))
     w("\t@cf_client_bad expression `{client_ip} == {remote_host}`")
     w(f"\t@cf_client_shape not vars_regexp {{http.request.header.CF-Connecting-IP}} `{CF_IP_SHAPE}`")
     w("\t@cf_client_multi vars_regexp {http.request.header.CF-Connecting-IP} `,`")
@@ -719,7 +921,7 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("http://:8081 {")
     w("\timport edge_log")
     o.extend(_peer_matchers(lan, admin))
-    w("\t@unknown_host not host " + " ".join(_fqdn(reg, n) for n in names))
+    w("\t@unknown_host not host " + " ".join(fqdn(reg, n) for n in names))
     w("\troute {")
     w("\t\trespond @unknown_host 404")
     w("\t\trespond @not_lan 403")
@@ -761,6 +963,41 @@ def render(reg: dict, profile: dict | None = None) -> str:
     return "\n".join(o) + "\n"
 
 
+def site_file(reg: dict, zone: str) -> str:
+    return f"site-{reg['zones'][zone]['certificate']}.caddy"
+
+
+def render_sites(reg: dict, profile: dict | None = None) -> dict[str, str]:
+    """{file name: text}: the :8443 site of every registry zone other than the default one that has hosts. Each
+    reads the pair cert-reloader.sh staged for it, and is loaded only through its pointer (SITE_IMPORT)."""
+    lan, admin = source_tiers(reg, profile)
+    names = sorted(reg["hosts"])
+    out = {}
+    for zone in sorted(z for z in reg["zones"] if z != reg["zone"]):
+        in_zone = [n for n in names if zone_of(reg, n) == zone]
+        if not in_zone:
+            continue
+        cert = reg["zones"][zone]["certificate"]
+        pem = f"{STAGED_DIR}/{cert}.pem"
+        o = ["# GENERATED by scripts/edge/render.py from kubernetes/edge/hostnames.yaml. Do not edit:",
+             "# change the registry and run `just edge-render`. Semantics: docs/standards/edge-ingress.md.",
+             f"# The :8443 site of zone {zone}. Its pair is the copy of Certificate {cert} that cert-reloader.sh",
+             f"# validated on its own and staged at {pem} (the certificate, then its key); the Caddyfile",
+             f"# imports this file only through the pointer the reloader writes after that ({SITE_IMPORT})."]
+        if profile:
+            o.append("# TEST PROFILE: backends, auth and source ranges replaced for the docker fixture.")
+        o.append("")
+        o.extend(_direct_site(reg, ", ".join(f"https://{fqdn(reg, n)}:8443" for n in in_zone), (pem, pem),
+                              in_zone, lan, admin, profile))
+        out[site_file(reg, zone)] = "\n".join(o)
+    return out
+
+
+def render_all(reg: dict, profile: dict | None = None) -> str:
+    """The Caddyfile with every site file after it: what Caddy serves once every zone's pair is active."""
+    return render(reg, profile) + "".join(text for _, text in sorted(render_sites(reg, profile).items()))
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--registry", type=pathlib.Path, default=REGISTRY)
@@ -789,6 +1026,10 @@ def main(argv=None) -> int:
             print(f"{args.test_profile}: a test profile must be a non-empty JSON object", file=sys.stderr)
             return 1
     outputs = [(args.out, render(reg, profile))]
+    sites = render_sites(reg, profile)
+    outputs += [(args.out.parent / name, text) for name, text in sorted(sites.items())]
+    # a site file the registry no longer renders (a zone removed, a certificate renamed) is stale too
+    extra = [p for p in sorted(args.out.parent.glob("site-*.caddy")) if p.name not in sites]
     if args.test_profile is None:  # a fixture render never touches the production DNS file
         outputs.append((args.dns_out, render_dns(reg, registry_text)))
         outputs.append((args.lan_hosts_out, render_lan_hosts(reg)))
@@ -796,7 +1037,9 @@ def main(argv=None) -> int:
         stale = [p for p, text in outputs if (p.read_text(encoding="utf-8") if p.exists() else "") != text]
         for p in stale:
             print(f"{p} is stale: run `just edge-render`", file=sys.stderr)
-        if stale:
+        for p in extra:
+            print(f"{p} is not rendered from the registry: run `just edge-render`", file=sys.stderr)
+        if stale or extra:
             return 1
         for p, _ in outputs:
             print(f"{p} is up to date")
@@ -805,6 +1048,9 @@ def main(argv=None) -> int:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8", newline="\n")
         print(f"wrote {p}")
+    for p in extra:
+        p.unlink()
+        print(f"removed {p}")
     return 0
 
 

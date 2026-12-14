@@ -13,6 +13,10 @@
 				request>headers>Cf-Access-Client-Secret delete
 				request>headers>Cf-Access-Authenticated-User-Email delete
 				request>headers>X-Api-Key delete
+				request>headers>Referer delete
+				request>headers>Cookie delete
+				resp_headers>Location delete
+				resp_headers>Set-Cookie delete
 			}
 		}
 	}
@@ -61,6 +65,10 @@
 				request>headers>Cf-Access-Client-Secret delete
 				request>headers>Cf-Access-Authenticated-User-Email delete
 				request>headers>X-Api-Key delete
+				request>headers>Referer delete
+				request>headers>Cookie delete
+				resp_headers>Location delete
+				resp_headers>Set-Cookie delete
 			}
 		}
 	}
@@ -87,6 +95,8 @@
 	}
 }
 
+# The base pair's names: cert-reloader.sh loads a new base pair only if it covers every one.
+# base-names: alertmanager.chifor.me api.chifor.me chat.chifor.me dsh.chifor.me dw1.chifor.me dw2.chifor.me dw3.chifor.me dw4.chifor.me edge-canary.chifor.me git.chifor.me grafana.chifor.me home.chifor.me hubble.chifor.me id.chifor.me k8s.chifor.me muse.chifor.me ntfy.chifor.me openbao.chifor.me pi.chifor.me prometheus.chifor.me proxmox.chifor.me qnap.chifor.me relay.chifor.me router.chifor.me search.chifor.me specpulse.chifor.me sso.chifor.me status.chifor.me trueswarm.chifor.me vault.chifor.me
 https://:8443 {
 	tls /certs/tls.crt /certs/tls.key
 	import edge_log
@@ -449,6 +459,11 @@ https://:8443 {
 	}
 }
 
+# The other registry zones' :8443 sites (site-<certificate>.caddy beside this file): cert-reloader.sh writes
+# a zone's pointer here only after validating that zone's pair on its own and staging it. Until then the
+# catch-all site above answers the zone's names, with its own pair and a 404.
+import /certs-staged/sites/*.caddy
+
 http://:8080 {
 	import edge_log
 	@not_lan not remote_ip 192.168.0.0/32 192.168.0.2/31 192.168.0.4/30 192.168.0.8/29 192.168.0.16/28 192.168.0.32/29 192.168.0.40/32 192.168.0.44/31 192.168.0.46/32 192.168.0.50/31 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24
@@ -786,7 +801,7 @@ http://:8081 {
 	import edge_log
 	@not_lan not remote_ip 192.168.0.0/32 192.168.0.2/31 192.168.0.4/30 192.168.0.8/29 192.168.0.16/28 192.168.0.32/29 192.168.0.40/32 192.168.0.44/31 192.168.0.46/32 192.168.0.50/31 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24
 	@not_admin not remote_ip 192.168.0.38/32 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24
-	@unknown_host not host alertmanager.chifor.me api.chifor.me chat.chifor.me dsh.chifor.me dw1.chifor.me dw2.chifor.me dw3.chifor.me dw4.chifor.me edge-canary.chifor.me git.chifor.me grafana.chifor.me home.chifor.me hubble.chifor.me id.chifor.me k8s.chifor.me muse.chifor.me ntfy.chifor.me openbao.chifor.me pi.chifor.me prometheus.chifor.me proxmox.chifor.me qnap.chifor.me relay.chifor.me router.chifor.me search.chifor.me specpulse.chifor.me sso.chifor.me status.chifor.me trueswarm.chifor.me vault.chifor.me
+	@unknown_host not host alertmanager.chifor.me api.chifor.me chat.chifor.me dsh.chifor.me dw1.chifor.me dw2.chifor.me dw3.chifor.me dw4.chifor.me edge-canary.chifor.me git.chifor.me grafana.chifor.me home.chifor.me hubble.chifor.me id.chifor.me k8s.chifor.me muse.chifor.me ntfy.chifor.me openbao.chifor.me pi.chifor.me prometheus.chifor.me proxmox.chifor.me qnap.chifor.me relay.chifor.me router.chifor.me search.chifor.me specpulse.chifor.me specpulse.ai auth.specpulse.ai sso.chifor.me status.chifor.me trueswarm.chifor.me vault.chifor.me
 	route {
 		respond @unknown_host 404
 		respond @not_lan 403

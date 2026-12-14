@@ -334,7 +334,7 @@ def desired_dns(reg, g) -> dict:
     dual-stack client got Cloudflare's IPv6 (seen 2026-10-27); a CNAME to an A-only name under the
     resolver's own .lan domain answers AAAA with no data. Keys lowercase, as every comparison is."""
     vip_name = g["local_dns"]["vip_name"]
-    hosts = {f"{n}.{reg['zone']}".lower(): ("CNAME", vip_name)
+    hosts = {render.fqdn(reg, n).lower(): ("CNAME", vip_name)
              for n, h in sorted(reg["hosts"].items()) if h["lan_dns"]}
     return {vip_name: ("A", reg["vip"]), **hosts} if hosts else {}
 
@@ -829,7 +829,7 @@ def _apply_ops(client, g, reg, state, plan, options, state_path, log, created):
         # the gates, which take time, come BEFORE the final read below
         if kind == "forward" and action in ("create", "update") and op["fields"].get("enabled") \
                 and not options["skip_vip_check"]:
-            canary = f"edge-canary.{reg['zone']}"
+            canary = render.fqdn(reg, "edge-canary")
             if not vip_answers(reg["vip"], canary, canary_marker(reg)):
                 raise GatewayError(f"the VIP {reg['vip']} does not serve {canary}'s answer; not pointing the WAN "
                                    "at it (--skip-vip-check, in the plan, overrides)")

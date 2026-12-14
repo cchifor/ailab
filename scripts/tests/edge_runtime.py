@@ -17,10 +17,14 @@ label, so concurrent runs on one docker daemon never share or delete each other'
 HTTP backends become one echo server, HTTPS backends one TLS echo that also reports the SNI it got,
 and Authelia a stand-in (allow / deny / anonymous) that reports the headers it received.
 
-Two registry variants run: AS COMMITTED (every host tunnel-mode) and DIRECT (edge_default direct, a
-synthetic private host, vault's /admin made private), so both modes and the private rules are
-exercised whatever the rollout phase. The certificate reloader and log redaction are tested last,
-after the failure cases that make Caddy write error logs.
+Three registry variants run: AS COMMITTED (every host tunnel-mode), DIRECT (edge_default direct, a
+synthetic private host, vault's /admin made private) and FORCED (edge_default direct under
+force_tunnel), so both modes, both global switches and the private rules are exercised whatever the
+rollout phase. Each registry zone's certificate pair is mounted where the DaemonSet mounts it, and the
+certificate reloader runs beside Caddy as in the pod (it stages and activates the other zones' sites), so
+SNI selection is real. The reloader's own cases (renewals, broken and missing pairs, a cold start without
+another zone's Secret, a Caddy restart on the staged copies) and log redaction are tested last, after the
+failure cases that make Caddy write error logs.
 
 NOT covered here, by construction: Kubernetes NetworkPolicy (docker networks do not apply it).
 scripts/edge/netpol-check.sh exercises the tunnel listener's policy in the cluster.
@@ -46,6 +50,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "edge"))
 import render  # noqa: E402
 import yaml  # noqa: E402  (render.py has already required PyYAML, with an install hint)
+from test_edge_render import (HEX, SP_APP_HEALTH, SP_APP_ROUTES, SP_AUTH_ALLOWED, SP_AUTH_REFUSED,  # noqa: E402
+                              SP_GUARDED)
 
 DAEMONSET = ROOT / "kubernetes/apps/apps/edge/proxy/daemonset.yaml"
 RELOADER = ROOT / "kubernetes/apps/apps/edge/proxy/cert-reloader.sh"
@@ -62,10 +68,15 @@ NETS: dict = {}
 PROXY_IP: dict = {}
 CLIENT_IP: dict = {}
 PROFILE: dict = {}
+CERT_SHA: dict = {}  # certificate name -> sha256 of the DER the fixture mounted for it (Fixture.mount_certs)
 RUN = secrets.token_hex(4)
 P = f"edgert-{RUN}"  # docker name prefix, unique per run
 SENTINELS = ["SENTINEL-JWT-7f3a", "SENTINEL-KEY-91bc", "SENTINEL-AUTH-22de", "SENTINEL-Q-55aa",
              "SENTINEL-SECRET-3c1e"]
+# sign-in data: a Referer (the previous URL, query included), a session cookie, a form POST body
+SIGNIN_SENTINELS = ["SENTINEL-REF-0d7e", "SENTINEL-COOKIE-a915", "SENTINEL-BODY-c3f0"]
+# what the echo puts in its `X-Test-Reply: oauth` answer's Location and Set-Cookie (edge_runtime/servers.py)
+REPLY_SENTINELS = ["SENTINEL-LOC-4b1d", "SENTINEL-STATE-8e2f", "SENTINEL-SETCOOKIE-6a0c"]
 
 
 @functools.cache
@@ -90,6 +101,27 @@ def probe_image() -> str:
     if not re.fullmatch(r"[^\s@]+:\w[\w.-]{0,127}@sha256:[0-9a-f]{64}", images[0] or ""):
         sys.exit(f"daemonset.yaml: the cert-probe image is not pinned by tag and digest: {images[0]!r}")
     return images[0]
+
+
+def daemonset_env(container: str) -> dict:
+    """The env of one edge-proxy container, as daemonset.yaml sets it: the fixture runs the sidecars with it."""
+    for doc in yaml.safe_load_all(DAEMONSET.read_text(encoding="utf-8")):
+        if isinstance(doc, dict) and doc.get("kind") == "DaemonSet":
+            for c in doc["spec"]["template"]["spec"]["containers"]:
+                if c["name"] == container:
+                    return {e["name"]: e["value"] for e in c.get("env") or []}
+    sys.exit(f"daemonset.yaml: no container {container}")
+
+
+def probe_snis() -> list[str]:
+    env = daemonset_env("cert-probe")
+    return (env.get("PROBE_SNIS") or env.get("PROBE_SNI") or "edge-canary.chifor.me").split()
+
+
+def cert_pairs() -> list[tuple[str, str]]:
+    """(certificate, directory) per pair the reloader watches (daemonset.yaml CERT_PAIRS)."""
+    raw = daemonset_env("cert-reloader").get("CERT_PAIRS") or "edge-wildcard=/certs"
+    return [tuple(p.split("=", 1)) for p in raw.split()]
 
 
 def caddy_image() -> str:
@@ -140,9 +172,16 @@ def remove_stale_runs():
 
 
 class Fixture:
-    def __init__(self, work: pathlib.Path):
+    def __init__(self, work: pathlib.Path, reg: dict):
         self.work = work
         self.caddy = caddy_image()
+        # one self-signed pair per registry zone, in work/<cert_dir>, mounted at cert_dir as daemonset.yaml does:
+        # the default zone's wildcard, every other zone's own names
+        self.zone_certs = {}
+        for zone, z in reg["zones"].items():
+            names = [f"*.{zone}"] if zone == reg["zone"] else \
+                [render.fqdn(reg, n) for n in sorted(reg["hosts"]) if render.zone_of(reg, n) == zone]
+            self.zone_certs[z["certificate"]] = (z["cert_dir"].strip("/"), z["cert_dir"], names)
 
     def up(self):
         remove_stale_runs()
@@ -175,10 +214,12 @@ class Fixture:
                         "admin_exclude": [f"{prefixes['trusted']}.0/27"], "admin_include": [],
                         "tunnel_trusted": [f"{prefixes['tunnel']}.0/24"],
                         "cluster": [f"{prefixes['cluster']}.0/24"]})
-        for d in ("certs", "config", "openbao-ca", "echocerts"):
+        for d in ("config", "openbao-ca", "echocerts"):
             (self.work / d).mkdir()
         (self.work / "openbao-ca" / "ca.crt").write_text("")
-        self.make_cert("certs", "*.chifor.me")
+        for cert, (subdir, _mount, names) in self.zone_certs.items():
+            self.make_cert(subdir, names[0], sans=names[1:])
+            CERT_SHA[cert] = self.fingerprint(subdir)
         self.make_cert("echocerts", "echotls", names=("echo.crt", "echo.key"))
         for kind, alias, extra in (("echo", "echo", []), ("auth", "auth", []),
                                    ("echo-tls", "echotls", ["-v", f"{self.work / 'echocerts'}:/certs:ro"])):
@@ -186,27 +227,44 @@ class Fixture:
                    "--network-alias", alias, "-v", f"{SUPPORT}:/t:ro", *extra, IMG_PY,
                    "python", "/t/servers.py", kind)
 
-    def make_cert(self, subdir, cn, key_from=None, names=("tls.crt", "tls.key")):
-        """A self-signed pair in work/<subdir>. key_from pairs a NEW certificate with another
-        directory's key: a mismatched pair."""
+    def make_cert(self, subdir, cn, key_from=None, names=("tls.crt", "tls.key"), sans=()):
+        """A self-signed pair in work/<subdir> for cn (and sans). key_from pairs a NEW certificate with
+        another directory's key: a mismatched pair."""
         d = self.work / subdir
         d.mkdir(exist_ok=True)
         crt, key = names
         keyout = "unused.key" if key_from else key
+        san = ",".join(f"DNS:{n}" for n in (cn, *sans))
         docker("run", "--rm", *user_args(), "-v", f"{d}:/o", probe_image(), "req", "-x509", "-newkey", "rsa:2048",
-               "-nodes", "-days", "2", "-subj", f"/CN={cn}", "-addext", f"subjectAltName=DNS:{cn}",
+               "-nodes", "-days", "2", "-subj", f"/CN={cn}", "-addext", f"subjectAltName={san}",
                "-keyout", f"/o/{keyout}", "-out", f"/o/{crt}")
         if key_from:
             shutil.copy(self.work / key_from / "tls.key", d / key)
 
-    def start_proxy(self, caddyfile: str):
+    def fingerprint(self, subdir):
+        import hashlib
+        import ssl
+        return hashlib.sha256(ssl.PEM_cert_to_DER_cert((self.work / subdir / "tls.crt").read_text())).hexdigest()
+
+    def start_proxy(self, reg: dict, reloader: bool = True):
+        """A fresh proxy (a new pod: its staged copies start empty) on the config rendered from `reg`: the Caddyfile
+        and the site files in /etc/caddy, as the ConfigMap mounts them. With `reloader`, cert-reloader.sh runs beside
+        Caddy as in the pod, and this returns once it has loaded the base pair and staged and activated every other
+        zone whose pair is mounted."""
         docker("rm", "-f", f"{P}-proxy", check=False)
-        (self.work / "Caddyfile").write_text(caddyfile, encoding="utf-8")
+        etc, staged = self.work / "etc", self.work / "staged"
+        for d in (etc, staged):
+            shutil.rmtree(d, ignore_errors=True)
+            d.mkdir()
+        (etc / "Caddyfile").write_text(render.render(reg, PROFILE), encoding="utf-8")
+        self.sites = render.render_sites(reg, PROFILE)
+        for name, text in self.sites.items():
+            (etc / name).write_text(text, encoding="utf-8")
         docker("create", *labels(), *user_args(), "--name", f"{P}-proxy", "--network", f"{P}-trusted",
                "--ip", PROXY_IP["trusted"], "--network-alias", "edgeproxy",
                "-e", "XDG_DATA_HOME=/config/data", "-e", "XDG_CONFIG_HOME=/config",
-               "-v", f"{self.work / 'Caddyfile'}:/etc/caddy/Caddyfile:ro",
-               "-v", f"{self.work / 'certs'}:/certs:ro",
+               "-v", f"{etc}:/etc/caddy:ro", "-v", f"{staged}:{render.STAGED_DIR}",
+               *[a for subdir, mount, _ in self.zone_certs.values() for a in ("-v", f"{self.work / subdir}:{mount}:ro")],
                "-v", f"{self.work / 'config'}:/config",
                "-v", f"{self.work / 'openbao-ca'}:/openbao-ca:ro",
                "-v", f"{RELOADER}:/reloader.sh:ro",
@@ -216,7 +274,15 @@ class Fixture:
             if net in PROXY_IP:
                 args += ["--ip", PROXY_IP[net]]
             docker(*args, f"{P}-{net}", f"{P}-proxy")
+        (self.work / "config" / "reloader" / "metrics").unlink(missing_ok=True)
         docker("start", f"{P}-proxy")
+        self.wait_up()
+        if reloader:
+            self.start_reloader()
+            if not wait_for(self.reloader_settled, 30):
+                raise RuntimeError("the reloader did not settle:\n" + reloader_metrics(self))
+
+    def wait_up(self):
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             r = self.request("trusted", [{"id": "up", "port": 8082, "host": "x", "target": "/healthz"}])
@@ -224,6 +290,30 @@ class Fixture:
                 return
             time.sleep(0.5)
         raise RuntimeError("proxy did not come up:\n" + docker("logs", f"{P}-proxy", check=False).stderr[-3000:])
+
+    def start_reloader(self):
+        """cert-reloader.sh with the DaemonSet's env (one pass a second), in the proxy's container: the same files,
+        the same uid, the same admin API on localhost, as the sidecar has in the pod."""
+        env = daemonset_env("cert-reloader")
+        args = [a for k in ("CERT_PAIRS", "BASE_CERTIFICATE", "STAGED_DIR") for a in ("-e", f"{k}={env[k]}")]
+        docker("exec", "-d", "-e", "RELOAD_INTERVAL=1", *args, f"{P}-proxy", "sh", "/reloader.sh")
+
+    def mounted(self, cert):
+        d = self.work / self.zone_certs[cert][0]
+        return (d / "tls.crt").exists() and (d / "tls.key").exists()
+
+    def active(self, cert):
+        return (self.work / "staged" / "sites" / f"{cert}.caddy").exists()
+
+    def reloader_settled(self):
+        """Every mounted pair loaded, and the site of every other zone whose pair is mounted active."""
+        m = reloader_metrics(self)
+        for cert, _ in cert_pairs():
+            if self.mounted(cert) and f'edge_cert_files_not_loaded{{certificate="{cert}"}} 0' not in m:
+                return False
+            if f"site-{cert}.caddy" in self.sites and self.mounted(cert) and not self.active(cert):
+                return False
+        return "edge_cert_reloads_total 0" not in m
 
     def request(self, source, cases):
         net = "trusted" if source in ("excluded", "automation") else source
@@ -283,6 +373,77 @@ def echo_headers(res):
     return {k.lower(): v for k, v in e["headers"]} if e else None
 
 
+SIGNIN_FORM = f"state=st-{SIGNIN_SENTINELS[2]}&code=cd-{SIGNIN_SENTINELS[2]}&iss=https%3A%2F%2Fauth.example%2Frealms%2Fx"
+SIGNIN_HEADERS = [["Content-Type", "application/x-www-form-urlencoded"],
+                  ["Referer", f"https://auth.example/realms/x/login-actions/authenticate?session_code={SIGNIN_SENTINELS[0]}"],
+                  ["Cookie", f"sp_csrf={SIGNIN_SENTINELS[1]}; sp_flow=f1"], ["Origin", "https://auth.example"],
+                  ["X-Test-Reply", "oauth"]]
+
+
+def signin_post(id_, host, target="/auth/callback", listener="direct"):
+    """A form POST callback (state, code, iss) with its cookies and Referer, answered by a 303 with a Location and a
+    Set-Cookie: the shape of an OIDC callback."""
+    case = direct(id_, host, target, headers=SIGNIN_HEADERS) if listener == "direct" else \
+        tunnel(id_, host, target, headers=SIGNIN_HEADERS)
+    return dict(case, method="POST", body=SIGNIN_FORM)
+
+
+def signin_kept(res, backend=None, host=None, client=None):
+    """The callback reached the backend unchanged (method, target, body, cookie, Origin, Referer, Host) and its 303,
+    Location and Set-Cookie reached the client unchanged."""
+    errs = expect(res, 303, backend, client, present={"Host": host} if host else None)
+    if errs:
+        return errs
+    e, eh = echo(res), echo_headers(res)
+    if e["method"] != "POST" or e["body"] != SIGNIN_FORM:
+        errs.append(f"the form changed: {e['method']} {e['body']!r}")
+    for k, v in SIGNIN_HEADERS:
+        if eh.get(k.lower()) != v:
+            errs.append(f"{k} changed: {eh.get(k.lower())!r}")
+    if not any(REPLY_SENTINELS[0] in v and REPLY_SENTINELS[1] in v for v in res["headers"].get("location", [])):
+        errs.append(f"Location changed: {res['headers'].get('location')}")
+    if not any(REPLY_SENTINELS[2] in v for v in res["headers"].get("set-cookie", [])):
+        errs.append(f"Set-Cookie changed: {res['headers'].get('set-cookie')}")
+    errs += cache_policy(res, host)
+    return errs
+
+
+NO_STORE_HOSTS = set()  # the names of the hosts with backend no_store in the registry; main() fills it
+
+
+def cache_policy(res, host, upstream=None):
+    """The Cache-Control the client got: the upstream's own, unchanged, when it sent one; else `no-store` on a
+    sign-in host (backend no_store) and nothing elsewhere. Never an Age (nothing in between stored it)."""
+    got = res["headers"].get("cache-control", [])
+    want = [upstream] if upstream else (["no-store"] if host in NO_STORE_HOSTS else [])
+    errs = [] if got == want else [f"Cache-Control {got} != {want}"]
+    if res["headers"].get("age"):
+        errs.append(f"an Age header: {res['headers']['age']}")
+    return errs
+
+
+def seq(res):
+    return (res.get("headers") or {}).get("x-test-seq", [None])[0]
+
+
+def cached(res, host, upstream=None, status=200, backend=None):
+    """A plain answer: its status (and backend), and the Cache-Control cache_policy() wants."""
+    return expect(res, status, backend) + cache_policy(res, host, upstream)
+
+
+def one_forwarded_port(res):
+    """The backend saw exactly one X-Forwarded-Port, 443, whatever the client sent (the echo lists duplicates)."""
+    e = echo(res)
+    got = [v for k, v in (e or {}).get("headers", []) if k.lower() == "x-forwarded-port"]
+    return [] if got == ["443"] else [f"X-Forwarded-Port reached the backend as {got}"]
+
+
+def distinct_answers(results, ids):
+    """Each request reached the backend: every answer has its own X-Test-Seq (none was replayed or stored)."""
+    seqs = [seq(results.get(i, {})) for i in ids]
+    return [] if None not in seqs and len(set(seqs)) == len(seqs) else [f"X-Test-Seq {seqs}: not one per request"]
+
+
 def expect(res, status, backend=None, client=None, absent=(), present=None, location=None, sni=None):
     errs = []
     if res.get("error"):
@@ -322,6 +483,125 @@ def not_backend(res, status):
     if echo(res) is not None:
         errs.append("the backend was reached")
     return errs
+
+
+def served(res, certificate):
+    """The TLS handshake presented the fixture's pair for `certificate` (SNI selection)."""
+    if res.get("error"):
+        return [f"transport error {res['error']}"]
+    want = CERT_SHA[certificate]
+    if res.get("peer_sha256") != want:
+        got = [c for c, s in CERT_SHA.items() if s == res.get("peer_sha256")] or [res.get("peer_sha256")]
+        return [f"served {got[0]}, not {certificate}"]
+    return []
+
+
+def target_kept(res, target):
+    """The backend received the request target byte for byte (path and query)."""
+    e = echo(res)
+    return [] if e and e["target"] == target else [f"target {e and e['target']!r} != {target!r}"]
+
+
+SP, SPA = "specpulse.ai", "auth.specpulse.ai"
+DISCOVERY = "/realms/sp-login/.well-known/openid-configuration"
+
+
+def suite_specpulse(reg):
+    """specpulse.ai and auth.specpulse.ai as committed: staged unpublished, LAN and cluster tiers only, their own
+    certificate by SNI, the app's health endpoint refused, Keycloak's anchored allowlist."""
+    app, idp = reg["hosts"]["specpulse-ai"]["backend"]["url"], reg["hosts"]["specpulse-ai-auth"]["backend"]["url"]
+    T, C = CLIENT_IP["trusted"], CLIENT_IP["cluster"]
+    fwd = lambda host: {"Host": host, "X-Forwarded-Host": host, "X-Forwarded-Port": "443"}  # noqa: E731
+    stripped = ["Cf-Ray", "Cf-Access-Jwt-Assertion", "Forwarded", "True-Client-IP", "Remote-User", "Cdn-Loop"]
+    cases = [
+        # SNI selection: each zone's own pair; the wildcard for every other name and without SNI
+        ("trusted", direct("sni-sp", SP), lambda r: served(r, "specpulse-ai")),
+        ("trusted", direct("sni-spa", SPA, DISCOVERY), lambda r: served(r, "specpulse-ai")),
+        ("trusted", direct("sni-router", "router.chifor.me"), lambda r: served(r, "edge-wildcard")),
+        ("trusted", dict(direct("sni-none", "router.chifor.me"), sni=""), lambda r: served(r, "edge-wildcard")),
+        ("trusted", direct("sni-other", SP, sni="nope.example"), lambda r: served(r, "edge-wildcard")),
+        # routing and trust follow Host, whatever the SNI
+        ("trusted", direct("sni-sp-host-router", "router.chifor.me", sni=SP),
+         lambda r: expect(r, 200, reg["hosts"]["router"]["backend"]["url"]) + served(r, "specpulse-ai")),
+        ("untrusted", direct("sni-router-host-sp", SP, sni="router.chifor.me"), lambda r: not_backend(r, 403)),
+        # source tiers: the LAN (automation included) and the cluster tier; never the WAN or the gateway's NAT
+        ("trusted", direct("sp-lan", SP, headers=SPOOF + CF_SPOOF),
+         lambda r: expect(r, 200, app, T, absent=stripped, present=fwd(SP))),
+        ("trusted", direct("spa-lan", SPA, DISCOVERY, headers=SPOOF + CF_SPOOF),
+         lambda r: expect(r, 200, idp, T, absent=stripped, present=fwd(SPA))),
+        ("automation", direct("sp-automation", SP), lambda r: expect(r, 200, app, CLIENT_IP["automation"])),
+        ("cluster", direct("sp-cluster", SP), lambda r: expect(r, 200, app, C, present=fwd(SP))),
+        ("cluster", direct("spa-cluster", SPA, "/realms/sp-login/protocol/openid-connect/certs"),
+         lambda r: expect(r, 200, idp, C, present=fwd(SPA))),
+        ("untrusted", direct("sp-wan", SP, headers=SPOOF), lambda r: not_backend(r, 403)),
+        ("untrusted", direct("spa-wan", SPA, DISCOVERY, headers=SPOOF), lambda r: not_backend(r, 403)),
+        ("excluded", direct("sp-gw", SP), lambda r: not_backend(r, 403)),
+        ("excluded", direct("spa-gw", SPA, DISCOVERY), lambda r: not_backend(r, 403)),
+        # the app: query, form POST callback (cookies, Referer, Origin, the 303 and its Set-Cookie) unchanged
+        ("trusted", direct("sp-query", SP, "/auth/ready?state=s1&code=c1&iss=https%3A%2F%2Fauth.specpulse.ai"),
+         lambda r: expect(r, 200, app) + target_kept(r, "/auth/ready?state=s1&code=c1&iss=https%3A%2F%2Fauth.specpulse.ai")),
+        ("trusted", signin_post("sp-callback", SP), lambda r: signin_kept(r, app, SP, T)),
+        ("cluster", signin_post("sp-callback-cluster", SP, "/api/v1/commands/logout"), lambda r: signin_kept(r, app, SP, C)),
+        ("trusted", signin_post("spa-token", SPA, "/realms/sp-login/protocol/openid-connect/token"),
+         lambda r: signin_kept(r, idp, SPA, T)),
+        ("trusted", direct("spa-auth-query", SPA, "/realms/sp-login/protocol/openid-connect/auth?client_id=sp&"
+                           "redirect_uri=https%3A%2F%2Fspecpulse.ai%2Fauth%2Fcallback&response_mode=form_post&state=s"),
+         lambda r: expect(r, 200, idp) + target_kept(r, "/realms/sp-login/protocol/openid-connect/auth?client_id=sp&"
+                                                    "redirect_uri=https%3A%2F%2Fspecpulse.ai%2Fauth%2Fcallback&response_mode=form_post&state=s")),
+        # the cache policy: no-store where the upstream set none, the edge's own refusals included; an
+        # upstream's own Cache-Control unchanged (no-store, and a static asset's max-age); nothing on other hosts
+        ("trusted", direct("sp-cache-default", SP, "/app"), lambda r: cached(r, SP, backend=app)),
+        ("trusted", direct("sp-cache-nostore", SP, "/app", headers=[["X-Test-Reply", "no-store"]]),
+         lambda r: cached(r, SP, "no-store", backend=app)),
+        ("trusted", direct("spa-cache-default", SPA, DISCOVERY), lambda r: cached(r, SPA, backend=idp)),
+        ("trusted", direct("spa-cache-nostore", SPA, "/realms/sp-login/protocol/openid-connect/token",
+                           headers=[["X-Test-Reply", "no-store"]]), lambda r: cached(r, SPA, "no-store", backend=idp)),
+        ("trusted", direct("spa-cache-asset", SPA, "/resources/x/login/sp/css/login.css",
+                           headers=[["X-Test-Reply", "cacheable"]]),
+         lambda r: cached(r, SPA, "public, max-age=3600", backend=idp)),
+        ("trusted", direct("sp-cache-edge404", SP, "/healthz"), lambda r: not_backend(r, 404) + cache_policy(r, SP)),
+        ("trusted", direct("spa-cache-edge404", SPA, "/admin/"), lambda r: not_backend(r, 404) + cache_policy(r, SPA)),
+        ("untrusted", direct("sp-cache-edge403", SP), lambda r: not_backend(r, 403) + cache_policy(r, SP)),
+        ("trusted", direct("router-cache-none", "router.chifor.me"),
+         lambda r: cached(r, "router.chifor.me", backend=reg["hosts"]["router"]["backend"]["url"])),
+        ("trusted", direct("router-cache-upstream", "router.chifor.me", headers=[["X-Test-Reply", "cacheable"]]),
+         lambda r: cached(r, "router.chifor.me", "public, max-age=3600")),
+        # X-Forwarded-Port: conflicting client values never reach the backend, only the edge's one 443
+        ("trusted", direct("sp-xfp", SP, headers=[["X-Forwarded-Port", "8443"], ["X-Forwarded-Port", "80"],
+                                                  ["X-Forwarded-Port", "443, 1"]]),
+         lambda r: expect(r, 200, app) + one_forwarded_port(r)),
+        ("cluster", direct("spa-xfp", SPA, DISCOVERY, headers=[["X-Forwarded-Port", "1"], ["x-forwarded-port", "443"]]),
+         lambda r: expect(r, 200, idp) + one_forwarded_port(r)),
+        # the unpublished names are unknown on the tunnel listener, before any client check
+        ("tunnel", tunnel("sp-tun", SP), lambda r: not_backend(r, 404)),
+        ("tunnel", tunnel("spa-tun", SPA, DISCOVERY), lambda r: not_backend(r, 404)),
+        ("tunnel", tunnel("sp-tun-http", SP, visitor='{"scheme":"http"}'), lambda r: not_backend(r, 404)),
+        ("tunnel", tunnel("sp-tun-noip", SP, cf_ip=None, visitor=None), lambda r: not_backend(r, 404)),
+        # the redirect listener knows them (the LAN's port 80)
+        ("trusted", {"id": "sp-redir", "port": 8081, "host": SP, "target": "/login"},
+         lambda r: expect(r, 308, location="https://specpulse.ai/login")),
+    ]
+    # the app's health endpoint: every spelling the matcher sees as /healthz, refused before the app
+    health = SP_APP_HEALTH + ["//healthz", "///healthz/", "/healthz?x=1", "/%68ealthz", "/%68EALTHZ/", "/healthz/../healthz"]
+    cases += [("trusted", direct(f"sp-health-{i}", SP, path), lambda r: not_backend(r, 404)) for i, path in enumerate(health)]
+    cases += [("trusted", direct(f"sp-guard-{i}", SP, path), lambda r: not_backend(r, 404))
+              for i, path in enumerate(p for p in SP_GUARDED if "healthz" in p)]
+    cases += [("trusted", direct(f"sp-app-{i}", SP, path), lambda r, path=path: expect(r, 200, app) + target_kept(r, path))
+              for i, path in enumerate(SP_APP_ROUTES)]
+    # Keycloak: the allowlist, and every other path refused at the edge (master, consoles, other brokers, health)
+    cases += [("trusted", direct(f"spa-ok-{i}", SPA, path), lambda r, path=path: expect(r, 200, idp, present=fwd(SPA))
+               + target_kept(r, path)) for i, path in enumerate(SP_AUTH_ALLOWED)]
+    refused = SP_AUTH_REFUSED + [
+        "//realms/master/.well-known/openid-configuration", "/realms/m%61ster/.well-known/openid-configuration",
+        "/realms/sp-login/.well-known/openid-configuration%3f", "/%61dmin/master/console/",
+        f"/realms/sp-{HEX}/broker/centra%6c/endpoint/x", "/realms/sp-login/broker/google/endpoint/"]
+    cases += [("trusted", direct(f"spa-no-{i}", SPA, path), lambda r: not_backend(r, 404)) for i, path in enumerate(refused)]
+    cases += [("trusted", direct(f"spa-guard-{i}", SPA, path), lambda r: not_backend(r, 404))
+              for i, path in enumerate(p for p in SP_GUARDED if "healthz" not in p)]
+    # an encoded character that decodes to an allowed path is allowed, and Keycloak decodes it the same way
+    cases.append(("trusted", direct("spa-enc-ok", SPA, "/realms/sp%2dlogin/.well-known/openid-configuration"),
+                  lambda r: expect(r, 200, idp)))
+    return cases
 
 
 def suite_committed(reg):
@@ -449,16 +729,33 @@ def suite_committed(reg):
     ]
 
 
-def sentinel_cases():
-    """Credentials and query strings on successful AND failing requests, both listeners; the
-    failing ones make Caddy write error logs (forward-auth unreachable, upstream unreachable)."""
+def sentinel_cases(reg):
+    """Credentials and query strings on successful requests, both listeners, and sign-in data (Referer, cookies,
+    a form body, the answer's Location and Set-Cookie)."""
     q = "/x?token=" + SENTINELS[3]
     hd = [["Authorization", "Bearer " + SENTINELS[2]], ["X-Api-Key", SENTINELS[1]],
           ["Cf-Access-Client-Secret", SENTINELS[4]]]
+    router = reg["hosts"]["router"]["backend"]["url"]
     return [
         ("trusted", direct("log-direct", "router.chifor.me", q, headers=hd), lambda r: expect(r, 200)),
         ("tunnel", tunnel("log-tunnel", "router.chifor.me", q, headers=hd + [["Cf-Access-Jwt-Assertion", SENTINELS[0]]]),
          lambda r: expect(r, 200)),
+        ("trusted", signin_post("log-signin", "router.chifor.me"), lambda r: signin_kept(r, router, "router.chifor.me")),
+        ("trusted", signin_post("log-signin-sp", SP), lambda r: signin_kept(r, reg["hosts"]["specpulse-ai"]["backend"]["url"], SP)),
+        ("cluster", signin_post("log-signin-spa", SPA, "/realms/sp-login/protocol/openid-connect/token"),
+         lambda r: signin_kept(r, reg["hosts"]["specpulse-ai-auth"]["backend"]["url"], SPA)),
+        ("tunnel", signin_post("log-signin-tun", "router.chifor.me", listener="tunnel"),
+         lambda r: signin_kept(r, router, "router.chifor.me", "203.0.113.7")),
+    ]
+
+
+def failure_cases():
+    """The same credentials on failing requests: Caddy writes error logs (forward-auth unreachable, upstream
+    unreachable), with the sign-in data on one of them."""
+    q = "/x?token=" + SENTINELS[3]
+    hd = [["Authorization", "Bearer " + SENTINELS[2]], ["X-Api-Key", SENTINELS[1]],
+          ["Cf-Access-Client-Secret", SENTINELS[4]]]
+    return [
         ("trusted", direct("log-authfail", "dsh.chifor.me", q, headers=hd + [["X-Test-Auth", "allow"]]),
          lambda r: expect(r, 502)),
         ("tunnel", tunnel("log-authfail-tun", "dsh.chifor.me", q,
@@ -467,6 +764,13 @@ def sentinel_cases():
         ("trusted", direct("log-upstreamfail", "router.chifor.me", q, headers=hd), lambda r: expect(r, 502)),
         ("tunnel", tunnel("log-upstreamfail-tun", "router.chifor.me", q,
                           headers=hd + [["Cf-Access-Jwt-Assertion", SENTINELS[0]]]), lambda r: expect(r, 502)),
+        ("trusted", signin_post("log-signin-fail", "router.chifor.me"), lambda r: expect(r, 502)),
+        # the new hosts' failing callbacks: query, Referer, cookie and body sentinels on an upstream error
+        ("trusted", signin_post("log-signin-fail-sp", SP, f"/auth/callback?state={SENTINELS[3]}"),
+         lambda r: expect(r, 502)),
+        ("cluster", signin_post("log-signin-fail-spa", SPA,
+                                f"/realms/sp-login/protocol/openid-connect/token?code={SENTINELS[3]}"),
+         lambda r: expect(r, 502)),
     ]
 
 
@@ -519,17 +823,57 @@ def suite_direct(reg):
         ("tunnel", tunnel("d-vault-tun", "vault.chifor.me", "/api/sync"), lambda r: expect(r, 200, be("vault"))),
         ("untrusted", direct("d-canary", "edge-canary.chifor.me"),
          lambda r: [] if r.get("status") == 200 and f"peer={U}" in r["body"] else [f"canary {r}"]),
+        # the specpulse.ai names stay pinned to the tunnel and unpublished: still LAN and cluster only
+        *suite_specpulse_pinned(reg, "d"),
     ]
 
 
-def run_suite(fx, label, suite):
+def suite_specpulse_pinned(reg, label):
+    """What a global switch must not change for the two unpublished, tunnel-pinned names."""
+    app, idp = reg["hosts"]["specpulse-ai"]["backend"]["url"], reg["hosts"]["specpulse-ai-auth"]["backend"]["url"]
+    return [
+        ("untrusted", direct(f"{label}-sp-wan", SP), lambda r: not_backend(r, 403)),
+        ("untrusted", direct(f"{label}-spa-wan", SPA, DISCOVERY), lambda r: not_backend(r, 403)),
+        ("excluded", direct(f"{label}-sp-gw", SP), lambda r: not_backend(r, 403)),
+        ("tunnel", tunnel(f"{label}-sp-tun", SP), lambda r: not_backend(r, 404)),
+        ("tunnel", tunnel(f"{label}-spa-tun", SPA, DISCOVERY), lambda r: not_backend(r, 404)),
+        ("trusted", direct(f"{label}-sp-lan", SP), lambda r: expect(r, 200, app)),
+        ("cluster", direct(f"{label}-spa-cluster", SPA, DISCOVERY), lambda r: expect(r, 200, idp)),
+        ("trusted", direct(f"{label}-spa-master", SPA, "/realms/master/.well-known/openid-configuration"),
+         lambda r: not_backend(r, 404)),
+        ("trusted", direct(f"{label}-sp-health", SP, "/healthz"), lambda r: not_backend(r, 404)),
+    ]
+
+
+def variant_forced(reg):
+    """The emergency switch: edge_default direct, overridden by force_tunnel."""
+    r = copy.deepcopy(reg)
+    r["edge_default"], r["force_tunnel"] = "direct", True
+    errors = render.validate(r)
+    if errors:
+        raise RuntimeError(f"forced variant invalid: {errors}")
+    return r
+
+
+def suite_forced(reg):
+    be = lambda n: reg["hosts"][n]["backend"]["url"]  # noqa: E731
+    return [
+        ("untrusted", direct("f-router-wan", "router.chifor.me"), lambda r: expect(r, 403)),
+        ("tunnel", tunnel("f-router-tun", "router.chifor.me"), lambda r: expect(r, 200, be("router"))),
+        *suite_specpulse_pinned(reg, "f"),
+    ]
+
+
+def run_suite(fx, label, suite, groups=()):
+    """Run each case from its source; then each group check, (name, check over {id: result})."""
     by_source = {}
     for src, case, chk in suite:
         by_source.setdefault(src, []).append((case, chk))
-    failures = []
+    failures, every = [], {}
     for src, items in by_source.items():
         results = fx.request(src, [c for c, _ in items])
         got = {r["id"]: r for r in results}
+        every.update(got)
         for case, chk in items:
             res = got.get(case["id"], {"error": "no result"})
             errs = chk(res)
@@ -537,7 +881,45 @@ def run_suite(fx, label, suite):
                   ("" if not errs else f": {'; '.join(errs)}"))
             if errs:
                 failures.append(case["id"])
+    for name, chk in groups:
+        errs = chk(every)
+        print(f"  {'ok  ' if not errs else 'FAIL'} [{label}] {name}" + ("" if not errs else f": {'; '.join(errs)}"))
+        if errs:
+            failures.append(name)
     return failures
+
+
+def specpulse_groups():
+    """Identical sign-in callbacks, and identical token requests, each reached the backend (suite_specpulse_repeats)."""
+    return [("every identical callback reached the app", lambda got: distinct_answers(got, [f"sp-repeat-{i}" for i in range(3)])),
+            ("every identical token request reached Keycloak",
+             lambda got: distinct_answers(got, [f"spa-repeat-{i}" for i in range(3)])),
+            ("every identical GET reached the app", lambda got: distinct_answers(got, [f"sp-repeat-get-{i}" for i in range(3)]))]
+
+
+def suite_specpulse_repeats(reg):
+    """The same callback three times, the same token request three times, the same GET three times: no answer may
+    come from anywhere but the backend."""
+    app, idp = reg["hosts"]["specpulse-ai"]["backend"]["url"], reg["hosts"]["specpulse-ai-auth"]["backend"]["url"]
+    T = CLIENT_IP["trusted"]
+    cases = [("trusted", signin_post(f"sp-repeat-{i}", SP), lambda r: signin_kept(r, app, SP, T)) for i in range(3)]
+    cases += [("trusted", signin_post(f"spa-repeat-{i}", SPA, "/realms/sp-login/protocol/openid-connect/token"),
+               lambda r: signin_kept(r, idp, SPA, T)) for i in range(3)]
+    cases += [("trusted", direct(f"sp-repeat-get-{i}", SP, "/auth/ready?state=same&code=same"),
+               lambda r: cached(r, SP, backend=app)) for i in range(3)]
+    return cases
+
+
+def error_logged(text, host):
+    """Some error-log entry is a request to `host` (Caddy's JSON log, one entry per line)."""
+    for line in text.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if str(entry.get("logger", "")).startswith("http.log.error") and (entry.get("request") or {}).get("host") == host:
+            return True
+    return False
 
 
 def check(label, ok, detail=""):
@@ -545,11 +927,14 @@ def check(label, ok, detail=""):
     return [] if ok else [label]
 
 
-def served_fingerprint():
+def served_fingerprint(sni="router.chifor.me"):
+    """The SHA-256 of the certificate the proxy serves for `sni`, lowercase hex as Fixture.fingerprint() writes it
+    ("" when no handshake)."""
     r = docker("run", "--rm", *labels(), "--network", f"{P}-trusted", "--entrypoint", "sh", probe_image(), "-c",
-               f"echo | openssl s_client -connect {PROXY_IP['trusted']}:8443 -servername router.chifor.me 2>/dev/null "
+               f"echo | openssl s_client -connect {PROXY_IP['trusted']}:8443 -servername {sni} 2>/dev/null "
                "| openssl x509 -noout -fingerprint -sha256", check=False)
-    return r.stdout.strip()
+    out = r.stdout.strip()
+    return out.split("=", 1)[1].replace(":", "").lower() if "=" in out else ""
 
 
 def reloader_metrics(fx):
@@ -578,60 +963,227 @@ def wait_for(pred, seconds=20):
 
 
 def check_probe(fx):
-    """The cert-probe sidecar reads the certificate Caddy SERVES (run here in the proxy's network
-    namespace, as in the pod) and reports its expiry; the fixture certificates live 2 days."""
+    """The cert-probe sidecar reads the certificate Caddy SERVES for each name daemonset.yaml lists (run here
+    in the proxy's network namespace, as in the pod) and reports its expiry per name; the fixture
+    certificates live 2 days. A name the served certificate does not cover is a failed probe."""
+    snis = probe_snis()
     docker("run", "-d", *labels(), *user_args(), "--name", f"{P}-probe", "--network", f"container:{P}-proxy",
-           "-e", "PROBE_INTERVAL=2", "-v", f"{PROBE}:/probe.sh:ro", "-v", f"{fx.work / 'config'}:/config",
+           "-e", "PROBE_INTERVAL=2", "-e", f"PROBE_SNIS={' '.join(snis)}",
+           "-v", f"{PROBE}:/probe.sh:ro", "-v", f"{fx.work / 'config'}:/config",
            "--entrypoint", "sh", probe_image(), "/probe.sh")
     path = fx.work / "config" / "reloader" / "probe"
-    ok = wait_for(lambda: path.exists() and "edge_cert_probe_success 1" in path.read_text(), 30)
-    detail = ""
-    if ok:
-        line = [ln for ln in path.read_text().splitlines() if ln.startswith("edge_cert_served_not_after_seconds ")]
-        left = int(line[0].split()[1]) - int(time.time()) if line else -1
-        ok = 86400 < left < 3 * 86400
-        detail = f"served certificate expires in {left} s"
-    failures = check("cert-probe reads the served certificate's expiry", ok, detail)
+    text = lambda: path.read_text() if path.exists() else ""  # noqa: E731
+    failures = []
+    for sni in snis:
+        ok = wait_for(lambda: f'edge_cert_probe_success{{sni="{sni}"}} 1' in text(), 30)
+        detail = ""
+        if ok:
+            line = [ln for ln in text().splitlines()
+                    if ln.startswith(f'edge_cert_served_not_after_seconds{{sni="{sni}"}} ')]
+            left = int(line[0].split()[1]) - int(time.time()) if line else -1
+            ok = 86400 < left < 3 * 86400
+            detail = f"served certificate expires in {left} s"
+        failures += check(f"cert-probe reads the expiry of the certificate served for {sni}", ok, detail)
+    # the exposition format: each family's samples together, after its TYPE line
+    families = [ln.split()[2] for ln in text().splitlines() if ln.startswith("# TYPE ")]
+    failures += check("cert-probe groups each metric family once", len(families) == len(set(families)), str(families))
     return failures + check("/probe-metrics scrapes like Prometheus",
                             *scrape(fx, "/probe-metrics", "edge_cert_probe_success"))
 
 
-def check_reloader(fx):
-    """First pass loads what it finds; a mismatched or malformed pair is kept out and counted; a
-    valid renewal is served after the bad one is repaired."""
-    failures = []
-    # a renewal that lands BEFORE the reloader starts must still be loaded on its first pass
-    before = served_fingerprint()
-    fx.make_cert("early", "*.chifor.me")
+def check_probe_refuses_an_uncovered_name(fx):
+    """A probe for a name the served certificate does not cover (here: one no site serves, so the default
+    pair answers) reports 0 and no expiry, never the other certificate's."""
+    (fx.work / "probe-x").mkdir(exist_ok=True)
+    docker("run", "-d", *labels(), *user_args(), "--name", f"{P}-probe-x", "--network", f"container:{P}-proxy",
+           "-e", "PROBE_INTERVAL=2", "-e", "PROBE_SNIS=probe-uncovered.example", "-v", f"{PROBE}:/probe.sh:ro",
+           "-v", f"{fx.work / 'probe-x'}:/config", "--entrypoint", "sh", probe_image(), "/probe.sh")
+    path = fx.work / "probe-x" / "reloader" / "probe"
+    ok = wait_for(lambda: path.exists() and 'edge_cert_probe_success{sni="probe-uncovered.example"} 0' in path.read_text(), 30)
+    ok = ok and "edge_cert_served_not_after_seconds" not in path.read_text()
+    docker("rm", "-f", f"{P}-probe-x", check=False)
+    return check("cert-probe fails a name the served certificate does not cover", ok)
+
+
+def renew(fx, cert, tag, mismatched=False):
+    """Write a new pair for `cert` into its mounted directory (a mismatched one: a new certificate on the old key);
+    returns the new certificate's fingerprint."""
+    subdir, _mount, names = fx.zone_certs[cert]
+    src = f"{subdir}-{tag}"
+    fx.make_cert(src, names[0], sans=names[1:], key_from=subdir if mismatched else None)
+    for f in (("tls.crt",) if mismatched else ("tls.key", "tls.crt")):
+        shutil.copy(fx.work / src / f, fx.work / subdir / f)
+    return fx.fingerprint(src)
+
+
+def renew_as(fx, cert, tag, cn, sans=()):
+    """Write a VALID pair for other names (cn, sans) into `cert`'s mounted directory; returns its fingerprint."""
+    subdir = fx.zone_certs[cert][0]
+    src = f"{subdir}-{tag}"
+    fx.make_cert(src, cn, sans=sans)
     for f in ("tls.key", "tls.crt"):
-        shutil.copy(fx.work / "early" / f, fx.work / "certs" / f)
-    docker("exec", "-d", "-e", "RELOAD_INTERVAL=1", f"{P}-proxy", "sh", "/reloader.sh")
+        shutil.copy(fx.work / src / f, fx.work / subdir / f)
+    return fx.fingerprint(src)
+
+
+def invalid_total(fx):
+    m = re.search(r"^edge_cert_invalid_total (\d+)$", reloader_metrics(fx), re.M)
+    return int(m.group(1)) if m else -1
+
+
+def remove_pair(fx, cert):
+    """The Secret deleted, or never created (an optional mount): an empty directory."""
+    for f in ("tls.crt", "tls.key"):
+        (fx.work / fx.zone_certs[cert][0] / f).unlink(missing_ok=True)
+
+
+def gauge(fx, cert, value):
+    return f'edge_cert_files_not_loaded{{certificate="{cert}"}} {value}' in reloader_metrics(fx)
+
+
+def site_responses(fx, reg, label):
+    """A request to each zone's hosts: (chifor.me answered by its backend, specpulse.ai's app, auth.specpulse.ai's
+    discovery), as {id: result}."""
+    cases = [direct(f"{label}-router", "router.chifor.me"), direct(f"{label}-sp", SP, "/login"),
+             direct(f"{label}-spa", SPA, DISCOVERY)]
+    return {r["id"]: r for r in fx.request("trusted", cases)}
+
+
+def check_reloader(fx, reg):
+    """The reloader on a fresh proxy. Its first pass loads what it finds (a renewal that landed before it started
+    included) and activates the other zones; a mismatched or malformed pair is kept out and counted; and every pair
+    is judged ALONE: a broken or missing specpulse.ai pair never holds back a *.chifor.me renewal (exact served
+    fingerprints), and keeps its last staged copy served; a Caddy restart starts on the staged copies."""
+    failures = []
+    others = [c for c, _ in cert_pairs() if c != "edge-wildcard"]
+    fx.start_proxy(reg, reloader=False)
+    failures += check("without the reloader, no other zone's site is active",
+                      all(not fx.active(c) for c in others)
+                      and served_fingerprint(SP) == CERT_SHA["edge-wildcard"])
+    # a renewal that lands BEFORE the reloader starts must still be loaded on its first pass
+    early = renew(fx, "edge-wildcard", "early")
+    fx.start_reloader()
     failures += check("reloader first pass loads a pair that changed before it started",
-                      wait_for(lambda: served_fingerprint() not in ("", before)))
-    failures += check("reloader heartbeat and loaded gauge exported",
-                      wait_for(lambda: "edge_cert_files_not_loaded 0" in reloader_metrics(fx)
-                               and "edge_cert_reloader_heartbeat_seconds" in reloader_metrics(fx)))
+                      wait_for(lambda: served_fingerprint() == early))
+    failures += check("reloader first pass stages and activates every other zone's pair",
+                      wait_for(fx.reloader_settled)
+                      and all(served_fingerprint(n) == CERT_SHA[c] for c in others for n in fx.zone_certs[c][2]))
+    failures += check("reloader heartbeat and a loaded gauge per certificate exported",
+                      all(gauge(fx, c, 0) for c, _ in cert_pairs())
+                      and "edge_cert_reloader_heartbeat_seconds" in reloader_metrics(fx))
     failures += check("/reloader-metrics scrapes like Prometheus",
                       *scrape(fx, "/reloader-metrics", "edge_cert_reloader_heartbeat_seconds"))
     loaded = served_fingerprint()
-    # a mismatched pair (new cert, old key): never loaded, counted, flagged not-loaded
-    fx.make_cert("bad", "*.chifor.me", key_from="certs")
-    shutil.copy(fx.work / "bad" / "tls.crt", fx.work / "certs" / "tls.crt")
+    # the base pair: a mismatched pair (new cert, old key) is never loaded, counted, flagged not-loaded
+    renew(fx, "edge-wildcard", "bad", mismatched=True)
     failures += check("mismatched pair kept out and flagged",
-                      wait_for(lambda: "edge_cert_files_not_loaded 1" in reloader_metrics(fx)
-                               and "edge_cert_invalid_total 0" not in reloader_metrics(fx))
+                      wait_for(lambda: gauge(fx, "edge-wildcard", 1) and "edge_cert_invalid_total 0" not in reloader_metrics(fx))
                       and served_fingerprint() == loaded)
-    # a malformed pair: garbage PEM
     (fx.work / "certs" / "tls.crt").write_text("-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n")
     time.sleep(4)
     failures += check("malformed pair kept out", served_fingerprint() == loaded)
-    # repaired with a valid renewal: served
-    fx.make_cert("good", "*.chifor.me")
-    for f in ("tls.key", "tls.crt"):
-        shutil.copy(fx.work / "good" / f, fx.work / "certs" / f)
+    # a VALID base pair for another domain: refused like a broken one, the previous wildcard still served for every
+    # name (without the check it would load within a pass or two: RELOAD_INTERVAL is 1 here)
+    wrong = renew_as(fx, "edge-wildcard", "otherdomain", "*.other.example", ("other.example",))
+    time.sleep(4)
+    failures += check("a valid base pair for another domain is kept out, the previous wildcard served",
+                      served_fingerprint() == loaded and served_fingerprint("edge-canary.chifor.me") == loaded
+                      and served_fingerprint() != wrong and gauge(fx, "edge-wildcard", 1),
+                      f"served {served_fingerprint()[:12]} (want {loaded[:12]}, refused {wrong[:12]})")
+    good = renew(fx, "edge-wildcard", "good")
     failures += check("valid renewal served after repair",
-                      wait_for(lambda: served_fingerprint() not in ("", loaded))
-                      and wait_for(lambda: "edge_cert_files_not_loaded 0" in reloader_metrics(fx)))
+                      wait_for(lambda: served_fingerprint() == good) and wait_for(lambda: gauge(fx, "edge-wildcard", 0)))
+    for cert in others:
+        names = fx.zone_certs[cert][2]
+        kept = served_fingerprint(names[0])
+        # 0. a VALID pair for the wrong names (another domain; then one that covers only some of the site's names):
+        #    refused like a broken one, counted, flagged for it only, and the previous copy still served for each name
+        for tag, cn, sans in (("otherdomain", "other.example", ("auth.other.example",)), ("partial", names[0], ())):
+            before = invalid_total(fx)
+            wrong = renew_as(fx, cert, tag, cn, sans)
+            failures += check(f"a {cert} pair valid only for {', '.join((cn, *sans))} is refused, the previous one served",
+                              wait_for(lambda: invalid_total(fx) > before and gauge(fx, cert, 1))
+                              and gauge(fx, "edge-wildcard", 0)
+                              and all(served_fingerprint(n) == kept for n in names)
+                              and all(served_fingerprint(n) != wrong for n in names),
+                              f"{cert} {served_fingerprint(names[0])[:12]} (want {kept[:12]}, refused {wrong[:12]})")
+        # 1. its pair broken (mismatched): kept out, flagged for it only, its staged copy still served
+        renew(fx, cert, "bad", mismatched=True)
+        failures += check(f"a mismatched {cert} pair is kept out and flagged for {cert} only",
+                          wait_for(lambda: gauge(fx, cert, 1) and gauge(fx, "edge-wildcard", 0))
+                          and all(served_fingerprint(n) == kept for n in names))
+        # 2. ... and a wildcard renewal is served meanwhile: exactly the new wildcard, exactly the kept copy
+        w1 = renew(fx, "edge-wildcard", f"while-{cert}-broken")
+        failures += check(f"a wildcard renewal is served while the {cert} pair is broken",
+                          wait_for(lambda: served_fingerprint() == w1) and wait_for(lambda: gauge(fx, "edge-wildcard", 0))
+                          and served_fingerprint("edge-canary.chifor.me") == w1
+                          and all(served_fingerprint(n) == kept for n in names) and gauge(fx, cert, 1),
+                          f"wildcard {served_fingerprint()[:12]} (want {w1[:12]}), {cert} {served_fingerprint(names[0])[:12]} "
+                          f"(want {kept[:12]})")
+        # 3. its Secret gone: the same, and the absence is not an invalid pair
+        remove_pair(fx, cert)
+        time.sleep(3)  # let a pass that read the broken pair before the removal finish counting it
+        invalid = re.search(r"^edge_cert_invalid_total (\d+)$", reloader_metrics(fx), re.M).group(1)
+        w2 = renew(fx, "edge-wildcard", f"while-{cert}-missing")
+        failures += check(f"a wildcard renewal is served while the {cert} pair is missing",
+                          wait_for(lambda: served_fingerprint() == w2) and wait_for(lambda: gauge(fx, "edge-wildcard", 0))
+                          and all(served_fingerprint(n) == kept for n in names) and gauge(fx, cert, 1)
+                          and f"edge_cert_invalid_total {invalid}\n" in reloader_metrics(fx))
+        # 4. Caddy restarts (a liveness kill: the pod's emptyDirs survive) with the Secret still missing: it starts
+        #    on the staged copy, the site active, and the wildcard as mounted
+        docker("restart", "-t", "2", f"{P}-proxy")
+        fx.wait_up()
+        failures += check(f"a Caddy restart serves the staged {cert} copy while its Secret is missing",
+                          served_fingerprint() == w2 and all(served_fingerprint(n) == kept for n in names))
+        fx.start_reloader()
+        # 5. repaired: the renewal is staged and served for each of its names, the wildcard unchanged
+        fresh = renew(fx, cert, "good")
+        failures += check(f"a {cert} renewal is served for each of its names, the wildcard unchanged",
+                          wait_for(lambda: all(served_fingerprint(n) == fresh for n in names))
+                          and wait_for(lambda: gauge(fx, cert, 0)) and served_fingerprint() == w2)
+        CERT_SHA[cert] = fresh
+    CERT_SHA["edge-wildcard"] = served_fingerprint()
+    return failures
+
+
+def check_cold_start(fx, reg):
+    """A pod that starts before another zone's first issuance (its optional Secret absent): *.chifor.me is served
+    on its own pair, the other zone's names get the catch-all's pair and a 404, a wildcard renewal is served, and
+    the zone's site comes up by itself once its Secret appears."""
+    failures = []
+    for cert, _ in cert_pairs():
+        if cert == "edge-wildcard":
+            continue
+        names = fx.zone_certs[cert][2]
+        remove_pair(fx, cert)
+        try:
+            fx.start_proxy(reg)  # waits for the base pair only: this zone's is not mounted
+        except RuntimeError as e:
+            failures += check(f"cold start without the {cert} Secret: the reloader loads the base pair", False,
+                              str(e)[-300:])
+            continue
+        wild = served_fingerprint()
+        failures += check(f"cold start without the {cert} Secret: *.chifor.me served on its own pair",
+                          wild == fx.fingerprint("certs") and served_fingerprint("edge-canary.chifor.me") == wild)
+        got = site_responses(fx, reg, f"cold-{cert}")
+        failures += check(f"cold start without the {cert} Secret: chifor.me answered, the zone's names refused",
+                          not expect(got.get(f"cold-{cert}-router", {}), 200, reg["hosts"]["router"]["backend"]["url"])
+                          and not not_backend(got.get(f"cold-{cert}-sp", {}), 404)
+                          and not not_backend(got.get(f"cold-{cert}-spa", {}), 404)
+                          and all(served_fingerprint(n) == wild for n in names) and not fx.active(cert)
+                          and gauge(fx, cert, 1) and gauge(fx, "edge-wildcard", 0)
+                          and "edge_cert_invalid_total 0\n" in reloader_metrics(fx),
+                          json.dumps({k: v.get("status") for k, v in got.items()}))
+        w = renew(fx, "edge-wildcard", f"cold-{cert}")
+        failures += check(f"cold start without the {cert} Secret: a wildcard renewal is served",
+                          wait_for(lambda: served_fingerprint() == w) and wait_for(lambda: gauge(fx, "edge-wildcard", 0)))
+        first = renew(fx, cert, "first-issuance")
+        app = reg["hosts"]["specpulse-ai"]["backend"]["url"]
+        failures += check(f"the {cert} Secret appears: its site comes up on its own pair",
+                          wait_for(lambda: fx.active(cert) and all(served_fingerprint(n) == first for n in names), 30)
+                          and wait_for(lambda: gauge(fx, cert, 0)) and served_fingerprint() == w
+                          and not expect(site_responses(fx, reg, f"up-{cert}").get(f"up-{cert}-sp", {}), 200, app))
+        CERT_SHA[cert], CERT_SHA["edge-wildcard"] = first, w
     return failures
 
 
@@ -648,32 +1200,45 @@ def main() -> int:
 
     probe_image()  # a missing or unpinned cert-probe image fails here, before any container starts
     reg = render.load()
+    NO_STORE_HOSTS.update(render.fqdn(reg, h) for h, v in reg["hosts"].items() if v["backend"].get("no_store"))
     work = pathlib.Path(tempfile.mkdtemp(prefix=f"{P}-"))
-    fx = Fixture(work)
+    fx = Fixture(work, reg)
     failures = []
     try:
         fx.up()
         print(f"edge runtime fixture {RUN}: registry as committed")
-        fx.start_proxy(render.render(reg, PROFILE))
+        fx.start_proxy(reg)
         failures += run_suite(fx, "committed", suite_committed(reg))
+        failures += run_suite(fx, "specpulse", suite_specpulse(reg))
+        failures += run_suite(fx, "specpulse", suite_specpulse_repeats(reg), specpulse_groups())
         print("edge runtime fixture: edge_default direct, a private host, vault /admin private")
-        fx.start_proxy(render.render(variant_direct(reg), PROFILE))
+        fx.start_proxy(variant_direct(reg))
         failures += run_suite(fx, "direct", suite_direct(variant_direct(reg)))
+        print("edge runtime fixture: edge_default direct under force_tunnel")
+        fx.start_proxy(variant_forced(reg))
+        failures += run_suite(fx, "forced", suite_forced(variant_forced(reg)))
         print("edge runtime fixture: failures (auth service and upstreams down) and log redaction")
-        fx.start_proxy(render.render(reg, PROFILE))
+        fx.start_proxy(reg)
         docker("stop", f"{P}-auth")
         docker("stop", f"{P}-echo")
-        failures += run_suite(fx, "fail", sentinel_cases()[2:])
+        failures += run_suite(fx, "fail", failure_cases())
         docker("start", f"{P}-echo")
         time.sleep(1)
-        failures += run_suite(fx, "logs", sentinel_cases()[:2])
+        failures += run_suite(fx, "logs", sentinel_cases(reg))
         text = fx.logs()
-        leaked = [s for s in SENTINELS if s in text]
-        failures += check("no credential or query sentinel in the access or error log", not leaked,
+        failures += check("the echo's reply sentinels are the fixture's",
+                          all(s in (SUPPORT / "servers.py").read_text(encoding="utf-8") for s in REPLY_SENTINELS))
+        leaked = [s for s in SENTINELS + SIGNIN_SENTINELS + REPLY_SENTINELS if s in text]
+        failures += check("no credential, query or sign-in sentinel in the access or error log", not leaked,
                           f"leaked {leaked}" if leaked else "")
+        failures += check("the access log was exercised with the sign-in callback", '"uri":"/auth/callback"' in text)
         failures += check("the error log was exercised", '"logger":"http.log.error' in text)
+        failures += check("the error log was exercised by both new hosts' failing callbacks",
+                          all(error_logged(text, host) for host in (SP, SPA)))
         failures += check_probe(fx)
-        failures += check_reloader(fx)
+        failures += check_probe_refuses_an_uncovered_name(fx)
+        failures += check_reloader(fx, reg)
+        failures += check_cold_start(fx, reg)
     finally:
         if failures:
             print(fx.logs()[-4000:])

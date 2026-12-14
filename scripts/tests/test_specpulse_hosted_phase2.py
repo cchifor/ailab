@@ -32,19 +32,29 @@ EXPECTED_SECRETS = {
                   (GOOGLE, "google_id", "google_id"), (GOOGLE, "google_secret", "google_secret")},
     "prepare": set(),
 }
-# Phase 2 admits exactly these to Keycloak: the install Job's pods and the app pod, on 8080.
+# Keycloak admits exactly these, on 8080: the install Job's pods and the app pod (phase 2), and the edge proxy (phase 3,
+# namespace AND pod label). The app pod admits the edge proxy only, on 8000.
+EDGE = (("kubernetes.io/metadata.name", "edge"),)
+EDGE_PROXY = ("edge", (("app.kubernetes.io/name", "edge-proxy"),))
 IDENTITY_INGRESS = [
     ({"app.kubernetes.io/name": "specpulse-install"}, 8080),
     ({"app.kubernetes.io/name": "specpulse-hosted"}, 8080),
+    ((EDGE, EDGE_PROXY[1]), 8080),
 ]
+APP_INGRESS = [((EDGE, EDGE_PROXY[1]), 8000)]
+VIP = "192.168.0.51"
+HOST_ALIASES = {"identity": {"auth.specpulse.ai": VIP}, "app": {"specpulse.ai": VIP, "auth.specpulse.ai": VIP}}
 PRIVATE_EXCEPT = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8",
                   "100.64.0.0/10", "0.0.0.0/8", "224.0.0.0/4", "240.0.0.0/4", "198.18.0.0/15")
 DNS = ("ns", (("kubernetes.io/metadata.name", "kube-system"),))
 IDENTITY_POD = ("pod", (("app.kubernetes.io/name", "identity"),))
+PUBLIC_443 = (("cidr", "0.0.0.0/0", tuple(sorted(PRIVATE_EXCEPT))), ("TCP", 443))
+TO_EDGE = (("ns+pod", EDGE, EDGE_PROXY[1]), ("TCP", 8443))  # cluster-egress.yaml's shape
 EXPECTED_EGRESS = {
     "install": {(DNS, ("UDP", 53)), (DNS, ("TCP", 53)), (IDENTITY_POD, ("TCP", 8080))},
-    "app": {(DNS, ("UDP", 53)), (DNS, ("TCP", 53)), (IDENTITY_POD, ("TCP", 8080)),
-            (("cidr", "0.0.0.0/0", tuple(sorted(PRIVATE_EXCEPT))), ("TCP", 443))},
+    "app": {(DNS, ("UDP", 53)), (DNS, ("TCP", 53)), (IDENTITY_POD, ("TCP", 8080)), PUBLIC_443, TO_EDGE},
+    "identity": {(DNS, ("UDP", 53)), (DNS, ("TCP", 53)),
+                 (("pod", (("cnpg.io/cluster", "sp-identity-pg"),)), ("TCP", 5432)), PUBLIC_443, TO_EDGE},
 }
 EXPECTED_PATHS = {
     "specpulse-hosted-identity": "./kubernetes/apps/specpulse-hosted/identity",
@@ -74,13 +84,20 @@ def duration_seconds(text):
 
 # --- ingress -----------------------------------------------------------------------------------------------------
 def ingress_summary(grants):
-    """(from-pod-labels, port) per grant; anything not shaped like a podSelector-only rule is kept raw so it fails."""
+    """(source, port) per grant: the pod labels of a podSelector-only source, or (namespace labels, pod labels) of a
+    namespace-AND-pod source, both matchLabels only. Anything else is kept raw so it fails."""
     out = []
     for _name, rule in grants:
         for src in rule.get("from") or [None]:
             for port in rule.get("ports") or [None]:
-                if src and set(src) == {"podSelector"} and port and set(port) <= {"protocol", "port"}:
-                    out.append((src["podSelector"].get("matchLabels"), port["port"]))
+                if not (port and set(port) <= {"protocol", "port"} and port.get("protocol", "TCP") == "TCP"):
+                    out.append((src, port))
+                elif src and set(src) == {"podSelector"} and set(src["podSelector"]) == {"matchLabels"}:
+                    out.append((src["podSelector"]["matchLabels"], port["port"]))
+                elif src and set(src) == {"namespaceSelector", "podSelector"} and \
+                        set(src["namespaceSelector"]) == {"matchLabels"} and set(src["podSelector"]) == {"matchLabels"}:
+                    out.append(((tuple(sorted(src["namespaceSelector"]["matchLabels"].items())),
+                                 tuple(sorted(src["podSelector"]["matchLabels"].items()))), port["port"]))
                 else:
                     out.append((src, port))
     return out
@@ -100,6 +117,15 @@ def _dest(to):
     return ("raw", repr(to))
 
 
+def _dest_of(to):
+    """_dest, plus the namespace-AND-pod form (both matchLabels only) of a grant to another namespace's pods."""
+    if to and set(to) == {"namespaceSelector", "podSelector"} and \
+            set(to["namespaceSelector"]) == {"matchLabels"} and set(to["podSelector"]) == {"matchLabels"}:
+        return ("ns+pod", tuple(sorted(to["namespaceSelector"]["matchLabels"].items())),
+                tuple(sorted(to["podSelector"]["matchLabels"].items())))
+    return _dest(to)
+
+
 def egress_summary(objs, labels):
     """Every egress grant, in ANY NetworkPolicy or Cilium policy whose selector matches `labels`, canonicalised."""
     out = set()
@@ -113,7 +139,7 @@ def egress_summary(objs, labels):
                     for port in rule.get("ports") or [None]:
                         p = ("raw", repr(port)) if not port or set(port) - {"protocol", "port"} else (
                             port.get("protocol", "TCP"), port["port"])
-                        out.add((_dest(to), p))
+                        out.add((_dest_of(to), p))
         elif d["kind"] in ("CiliumNetworkPolicy", "CiliumClusterwideNetworkPolicy"):
             for rule_spec in ([d["spec"]] if d.get("spec") else []) + list(d.get("specs") or []):
                 if base.selects(rule_spec.get("endpointSelector"), labels):
@@ -220,25 +246,66 @@ class Phase2(unittest.TestCase):
         return workload["spec"]["template"]["metadata"]["labels"]
 
     # --- who reaches what --------------------------------------------------------------------------------------
-    def test_identity_ingress_is_exactly_the_install_job_and_the_app_pod_on_8080(self):
+    def test_identity_ingress_is_exactly_the_install_job_the_app_pod_and_the_edge_proxy_on_8080(self):
         labels = self.labels(self.find("Deployment", "identity"))
         got = ingress_summary(base.ingress_grants_to(self.objs, labels))
         self.assertEqual(sorted(map(str, got)), sorted(map(str, IDENTITY_INGRESS)))
 
-    def test_the_app_pod_and_the_install_job_have_no_ingress(self):
-        for workload in (self.app(), self.installer()):
-            self.assertEqual(base.ingress_grants_to(self.objs, self.labels(workload)), [])
+    def test_the_app_pod_admits_only_the_edge_proxy_on_8000_and_the_install_job_nobody(self):
+        got = ingress_summary(base.ingress_grants_to(self.objs, self.labels(self.app())))
+        self.assertEqual(sorted(map(str, got)), sorted(map(str, APP_INGRESS)))
+        self.assertEqual(base.ingress_grants_to(self.objs, self.labels(self.installer())), [])
 
-    def test_egress_is_exactly_dns_identity_and_https_to_the_public_internet(self):
-        for role, workload in (("install", self.installer()), ("app", self.app())):
+    def test_egress_is_exactly_dns_identity_https_to_the_public_internet_and_the_edge(self):
+        for role, workload in (("install", self.installer()), ("app", self.app()),
+                               ("identity", self.find("Deployment", "identity"))):
             self.assertEqual(egress_summary(self.objs, self.labels(workload)), EXPECTED_EGRESS[role], role)
+
+    def test_host_aliases_send_the_public_names_to_the_edge_vip(self):
+        """Phase 3 (plan D8): only these pods pin the names, to the registry's VIP; the install Job pins none."""
+        sys.path.insert(0, str(base.REPO / "scripts/edge"))
+        import render  # noqa: E402
+        reg = render.load()
+        self.assertEqual(reg["vip"], VIP)
+        for role, workload in (("identity", self.find("Deployment", "identity")), ("app", self.app())):
+            spec = workload["spec"]["template"]["spec"]
+            got = {n: a["ip"] for a in spec.get("hostAliases") or [] for n in a["hostnames"]}
+            self.assertEqual(got, HOST_ALIASES[role], role)
+            for name in got:  # every aliased name is an edge host that admits the cluster tier and is not node-pinned
+                key = next(k for k in reg["hosts"] if render.fqdn(reg, k) == name)
+                self.assertTrue(reg["hosts"][key].get("cluster_access"), name)
+                self.assertFalse(reg["hosts"][key].get("cluster_dns"), name)
+        self.assertNotIn("hostAliases", self.installer()["spec"]["template"]["spec"])
+
+    def test_the_edge_grants_negative_fixtures(self):
+        ident = self.labels(self.find("Deployment", "identity"))
+        for name, labels, expected, mutate in (
+                ("specpulse-hosted-from-edge", self.labels(self.app()), APP_INGRESS,
+                 lambda s: s["ingress"][0]["from"][0].pop("podSelector")),
+                ("specpulse-hosted-from-edge", self.labels(self.app()), APP_INGRESS,
+                 lambda s: s["ingress"][0]["ports"][0].update(port=9000)),
+                ("identity-from-edge", ident, IDENTITY_INGRESS, lambda s: s["ingress"][0]["from"][0].pop("namespaceSelector"))):
+            objs = copy.deepcopy(self.objs)
+            mutate(next(d for d in objs if d["metadata"]["name"] == name)["spec"])
+            got = ingress_summary(base.ingress_grants_to(objs, labels))
+            self.assertNotEqual(sorted(map(str, got)), sorted(map(str, expected)), name)
+        for name, labels, role in (("specpulse-hosted-to-edge", self.labels(self.app()), "app"),
+                                   ("identity-to-edge", ident, "identity")):
+            for mutate in (lambda r: r["ports"][0].update(port=443), lambda r: r["to"][0].pop("podSelector"),
+                           lambda r: r["to"][0]["namespaceSelector"]["matchLabels"].update({"x": "y"})):
+                objs = copy.deepcopy(self.objs)
+                mutate(next(d for d in objs if d["metadata"]["name"] == name)["spec"]["egress"][0])
+                self.assertNotEqual(egress_summary(objs, labels), EXPECTED_EGRESS[role], (name, role))
 
     def test_ingress_and_egress_negative_fixtures(self):
         app_labels = self.labels(self.app())
         ident = self.labels(self.find("Deployment", "identity"))
         extra = {"kind": "NetworkPolicy", "metadata": {"name": "extra"},
                  "spec": {"podSelector": {}, "ingress": [{"ports": [{"port": 8000}]}]}}
-        self.assertEqual([g[0] for g in base.ingress_grants_to(self.objs + [extra], app_labels)], ["extra"])
+        self.assertEqual([g[0] for g in base.ingress_grants_to(self.objs + [extra], app_labels)],
+                         ["specpulse-hosted-from-edge", "extra"])
+        got = ingress_summary(base.ingress_grants_to(self.objs + [extra], app_labels))
+        self.assertNotEqual(sorted(map(str, got)), sorted(map(str, APP_INGRESS)))
         extra_cnp = {"kind": "CiliumNetworkPolicy", "metadata": {"name": "x"},
                      "specs": [{"endpointSelector": {}, "ingress": [{"fromEntities": ["world"]}]}]}
         got = ingress_summary(base.ingress_grants_to(self.objs + [extra_cnp], ident))

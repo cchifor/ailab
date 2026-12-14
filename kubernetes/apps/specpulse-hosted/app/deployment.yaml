@@ -36,6 +36,14 @@ spec:
         ailab.io/config-revision: "1"
     spec:
       automountServiceAccountToken: false
+      # Phase 3 (plan D6/D8): the web container reaches its public authority (token exchange, JWKS, userinfo) and its own
+      # origin at the edge VIP, not through public DNS, while both names have no public record (publish: false). No
+      # node pins them (no cluster_dns): only the pods that alias them. Cilium turns the connect to the VIP into one
+      # to an edge-proxy pod on 8443 (egress grant specpulse-hosted-to-edge), whose certificate for both names is the
+      # public one (Let's Encrypt). The VIP is kubernetes/edge/hostnames.yaml `vip`.
+      hostAliases:
+        - ip: 192.168.0.51
+          hostnames: [specpulse.ai, auth.specpulse.ai]
       securityContext:
         runAsNonRoot: true
         runAsUser: 10001

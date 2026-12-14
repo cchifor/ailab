@@ -712,6 +712,16 @@ class Binding(Base):
             "git.chifor.me": ("CNAME", "edge-vip.lan"),
             "router.chifor.me": ("CNAME", "edge-vip.lan")})
 
+    def test_a_zoned_host_gets_its_own_name_and_the_same_cname(self):
+        # another zone, the apex included: the same CNAME to the A-only VIP name (no AAAA, no per-host A)
+        self.reg.setdefault("zones", {})["example.net"] = {"cert_dir": "/certs-example", "certificate": "example"}
+        self.reg["hosts"]["apex"] = dict(self.reg["hosts"]["router"], zone="example.net", name="@", lan_dns=True)
+        self.reg["hosts"]["auth"] = dict(self.reg["hosts"]["router"], zone="example.net", name="auth", lan_dns=True)
+        self.assertEqual(gateway.desired_dns(self.reg, self.g), {
+            "edge-vip.lan": ("A", "192.168.0.51"),
+            "example.net": ("CNAME", "edge-vip.lan"),
+            "auth.example.net": ("CNAME", "edge-vip.lan")})
+
     def test_an_old_a_record_is_replaced_by_a_cname(self):
         # what the reconciler created before this change: a per-host A record
         self.api.inv["static_dns"].append({"_id": "dns-old", "key": "edge-canary.chifor.me", "value": "192.168.0.51",

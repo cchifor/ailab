@@ -4,7 +4,7 @@ variable "cloudflare_account_id" {
 }
 
 variable "zone_id" {
-  description = "Cloudflare zone id for chifor.me."
+  description = "Cloudflare zone id for chifor.me (the edge registry's default zone; other zones' ids are in dns.tf local.edge_zone_ids)."
   type        = string
 }
 

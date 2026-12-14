@@ -2,12 +2,13 @@
 
     python client.py cases.json [proxy-address]   -> prints one JSON result per case, in order
 
-A case is {"id", "port", "tls", "sni", "host", "target", "headers": [[k, v], ...]}. The request
-line carries `target` byte for byte (no normalisation, like curl --path-as-is) and header lines are
+A case is {"id", "port", "tls", "sni" (empty: none sent), "host", "target", "headers": [[k, v], ...]}, optionally
+"method" (default GET) and "body" (sent with its Content-Length). The request line carries `target` byte for byte (no normalisation, like curl --path-as-is) and header lines are
 sent exactly as listed, duplicates included, so the proxy sees what an attacker would send. Every
 failure, including a refused connection, is reported as that case's result and never aborts the run,
 so the harness can retry a proxy that is still starting.
 """
+import hashlib
 import json
 import socket
 import ssl
@@ -16,6 +17,7 @@ import sys
 
 def run(case, proxy):
     raw = None
+    peer = None
     try:
         raw = socket.create_connection((proxy, case["port"]), timeout=10)
         if case.get("tls"):
@@ -23,9 +25,14 @@ def run(case, proxy):
             ctx.check_hostname = False
             ctx.verify_mode = ssl.CERT_NONE
             raw = ctx.wrap_socket(raw, server_hostname=case.get("sni") or None)
-        lines = [f"GET {case['target']} HTTP/1.1", f"Host: {case['host']}", "Connection: close"]
+            der = raw.getpeercert(binary_form=True)  # with CERT_NONE still the leaf, unverified
+            peer = hashlib.sha256(der).hexdigest() if der else None
+        body = case.get("body", "").encode()
+        lines = [f"{case.get('method', 'GET')} {case['target']} HTTP/1.1", f"Host: {case['host']}", "Connection: close"]
         lines += [f"{k}: {v}" for k, v in case.get("headers", [])]
-        raw.sendall(("\r\n".join(lines) + "\r\n\r\n").encode())
+        if body:
+            lines.append(f"Content-Length: {len(body)}")
+        raw.sendall(("\r\n".join(lines) + "\r\n\r\n").encode() + body)
         data = b""
         while True:
             chunk = raw.recv(65536)
@@ -57,7 +64,7 @@ def run(case, proxy):
     except (IndexError, ValueError):
         status = 0
     return {"id": case["id"], "status": status, "headers": headers,
-            "body": body.decode(errors="replace")}
+            "body": body.decode(errors="replace"), "peer_sha256": peer}
 
 
 if __name__ == "__main__":
