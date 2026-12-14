@@ -479,7 +479,17 @@ resource addresses. Run the phase's commands in one bash shell that starts with:
 
 ```sh
 umask 077; plan_dir=$(mktemp -d); trap 'rm -rf "$plan_dir"' EXIT
+cf() (  # cf <path>: one GET of the specpulse.ai zone's API, the token on stdin; fails on a non-2xx or success false
+  set -eo pipefail
+  printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" |
+    curl -sS --fail-with-body -H @- "https://api.cloudflare.com/client/v4/zones/d1529cf706dc047f91da5c71abe722f6$1" |
+    jq -e 'if .success == true then . else error("Cloudflare: \(.errors)") end'
+)
 ```
+
+`cf` keeps the token out of every process's arguments (`printf` is a shell builtin, and curl reads the header from
+stdin), and a read that fails is an error, never an empty list. Never run these with `set -x`. The zone id is
+`specpulse.ai`'s in `dns.tf`, `local.edge_zone_ids`.
 
 The zone settings and the records never share a plan. `dns.tf` refuses a `specpulse.ai` record unless the zone's
 settings are already live: Bot Fight Mode and JS detections off, and the zone's entrypoints exactly the three of
@@ -522,25 +532,23 @@ records together with the settings, or without them, fails, whatever it targets
 
    The token also reaches other zones' settings (chifor.me's answer 200). Nothing depends on that: on `chifor.me`
    the module needs only `DNS`. `kubernetes/infra/cloudflare/README.md` and `providers.tf` name the same list. Then
-   the operator checks the zone:
-   - neither name has a record yet (an existing apex record would collide with the flip's CNAME);
-   - the zone's rulesets, read with the module's token (the zone id is `specpulse.ai`'s in `dns.tf`,
-     `local.edge_zone_ids`):
+   the operator checks the zone with the module's token, through `cf` (above):
 
-     ```sh
-     curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
-       https://api.cloudflare.com/client/v4/zones/d1529cf706dc047f91da5c71abe722f6/rulesets |
-       jq -r '.result[] | "\(.kind) \(.phase) \(.name)"'
-     ```
+   ```sh
+   for n in specpulse.ai auth.specpulse.ai; do cf "/dns_records?name=$n" | jq -r --arg n "$n" '"records \($n): \(.result | length)"'; done
+   cf /rulesets | jq -r '.result[] | "\(.kind) \(.phase) \(.name)"'
+   ```
 
-     Every line is `managed`, Cloudflare's own rulesets. A `zone` line, in any phase, is a STOP. Do not import it to
-     make the plan pass: the module's rulesets declare one rule each, so adopting an entrypoint would delete its other
-     rules. A reviewed migration comes first (its rules carried into the configuration, or removed on purpose by the
-     owner). Read on 2026-12-14: four rulesets, all `managed` (`http_request_sanitize`, the Normalization Ruleset;
-     `http_response_firewall_custom`, the Managed Response Firewall Default; `http_request_firewall_managed`, the
-     Managed Free Ruleset; `ddos_l7`), and no zone entrypoint. So there is nothing to import, and the free plan's one
-     rate-limiting rule is unused. The records refuse to plan while the zone has an entrypoint the module does not
-     declare (below), so a later dashboard change also stops the flip.
+   - neither name has a record yet: both `records` lines end in `0` (an existing apex record would collide with the
+     flip's CNAME);
+   - every rulesets line is `managed`, Cloudflare's own rulesets. A `zone` line, in any phase, is a STOP. Do not
+     import it to make the plan pass: the module's rulesets declare one rule each, so adopting an entrypoint would
+     delete its other rules. A reviewed migration comes first (its rules carried into the configuration, or removed
+     on purpose by the owner). Read on 2026-12-14: four rulesets, all `managed` (`http_request_sanitize`, the
+     Normalization Ruleset; `http_response_firewall_custom`, the Managed Response Firewall Default;
+     `http_request_firewall_managed`, the Managed Free Ruleset; `ddos_l7`), and no zone entrypoint. So there is
+     nothing to import, and the free plan's one rate-limiting rule is unused. The records refuse to plan while the
+     zone has an entrypoint the module does not declare (below), so a later dashboard change also stops the flip.
 
    Then the settings, on their own:
 
@@ -660,17 +668,19 @@ records together with the settings, or without them, fails, whatever it targets
      ```sh
      start() {  # start <intent> [curl options]: one sign-in start; prints the POST's status
        intent=$1; shift; jar=$(mktemp)
-       token=$(curl -s "$@" -c "$jar" https://specpulse.ai/login | sed -n 's/.*name="csrf_token" value="\([^"]*\)".*/\1/p')
-       curl -s "$@" -b "$jar" -o /dev/null -w '%{http_code}\n' --data-urlencode "csrf_token=$token" -d "intent=$intent" \
-         https://specpulse.ai/auth/start
-       rm -f "$jar"
+       curl -s "$@" -c "$jar" https://specpulse.ai/login |
+         sed -n 's/.*name="csrf_token" value="\([^"]*\)".*/\1/p' | tr -d '\n' > "$jar.csrf"
+       curl -s "$@" -b "$jar" -o /dev/null -w '%{http_code}\n' --data-urlencode "csrf_token@$jar.csrf" \
+         -d "intent=$intent" https://specpulse.ai/auth/start
+       rm -f "$jar" "$jar.csrf"
      }
      for i in 1 2 3 4 5 6 7; do echo "signin $i $(start signin)"; done
      sleep 30   # the 10 s period and the 10 s block, with margin: the next burst starts from a fresh window
      for i in 1 2 3 4 5 6 7; do echo "signup $i $(start signup)"; done
      ```
 
-     In each burst the first five print `200`, the app's own "continuing" page (an accepted start), and the 6th or
+     The CSRF token reaches curl from a file (`csrf_token@<file>`), never in its arguments. In each burst the first
+     five print `200`, the app's own "continuing" page (an accepted start), and the 6th or
      7th prints Cloudflare's `429`. A burst whose first start is not `200` proves nothing: the window was not fresh,
      or the start is broken. Wait and run it again, and never count it as a pass;
    - **while one address is blocked** (within 10 s of a burst's `429`):
