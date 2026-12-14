@@ -773,6 +773,23 @@ class RehearsalFaultTests(unittest.TestCase):
         for needle in ("def watch(", "ADDED", "MODIFIED", "DELETED", "preconditions", "volumeattachments", "kubelet_start"):
             self.assertIn(needle, sim, needle)
         self.assertNotIn("build_manifest", e2e)  # the manifest comes from the production capture, never from the test
+        # rounds 4-6 of part 1: the memory ceiling, the memory-backed drill, the source cluster line, the digest and the lock
+        for needle in ("SP_DRILL_MEM_CEILING_MIB", "drill-exceeds-memory-ceiling", "drill-mem-ceiling-invalid", "PASS source-cluster-current",
+                       '"Memory"', "manifest digest", "recovered the stale lock", "no such object"):
+            self.assertIn(needle, e2e, needle)
+
+    def test_the_rehearsal_follows_the_app_layer_digest_not_a_hardcoded_one_nor_the_install_jobs(self):
+        """ailab #2375 moves the app pins (prepare, web, provision) while the install Job keeps its digest: the tooling follows the
+        running stack, and so does the rehearsal."""
+        d = REPO / "scripts/tests/specpulse-backup-rehearsal"
+        main = (d / "rehearsal.py").read_text()
+        self.assertIn("app/deployment.yaml", main)
+        self.assertNotIn("install/job.yaml", main)
+        for path in list(d.glob("*.py")) + list((REPO / "scripts/specpulse_backup").glob("*.py")) + [REPO / "scripts/specpulse-backup.sh"]:
+            self.assertNotRegex(path.read_text(), r"sha256:[0-9a-f]{64}.*specpulse@|specpulse@sha256:[0-9a-f]{64}", str(path))
+        app = (REPO / "kubernetes/apps/specpulse-hosted/app/deployment.yaml").read_text()
+        pins = set(re.findall(r"image:\s*(\S+/specpulse@sha256:[0-9a-f]{64})", app))
+        self.assertEqual(len(pins), 1, pins)  # one digest across prepare, web and provision, which the rehearsal reads
 
 
 class BarrierAndDescribeTests(unittest.TestCase):
@@ -1989,7 +2006,7 @@ class WrapperLockAndKeygenTests(unittest.TestCase):
             "#!/bin/sh\nn=\"\"\nfor a in \"$@\"; do [ \"$p\" = --name ] && n=\"$a\"; p=\"$a\"; done\n"
             "case \"$1\" in\n"
             " rm) [ -e %(alive)s/daemon-down ] && exit 1; [ -e %(alive)s/stubborn ] || rm -f \"%(alive)s/$3\";;\n"
-            " inspect) [ -e %(alive)s/daemon-down ] && { echo 'error during connect: permission denied' >&2; exit 1; }; [ -e \"%(alive)s/$4\" ] && echo running || { echo 'Error: No such object: '$4 >&2; exit 1; };;\n"
+            " inspect) [ -e %(alive)s/daemon-down ] && { echo 'error during connect: permission denied' >&2; exit 1; }; [ -e \"%(alive)s/$4\" ] && echo running || { echo 'error: no such object: '$4 >&2; exit 1; };;\n"  # docker 29 words it in lower case
             " run) case \"$*\" in *specpulse_backup.cli*) [ -e %(alive)s/client-dies ] && { : > \"%(alive)s/$n\"; exit 1; };; esac; echo 'PASS clock-started';;\n"
             "esac\nexit 0\n" % {"alive": alive})
         (self.bin / "docker").chmod(0o755)

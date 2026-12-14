@@ -102,12 +102,14 @@ acquire_run_lock() {
 # exited (created, dead) state is proof. Running, or any daemon/permission error, is not. Used by stale-lock recovery AND by
 # every ordinary exit, so a capture that outlives its client (a dropped daemon connection, a killed `docker run`) keeps its lock.
 container_gone() {
-  local c="$1" st out
+  local c="$1" st out lc
   docker rm -f "$c" >/dev/null 2>&1 || true
   if out="$(docker inspect -f '{{.State.Status}}' "$c" 2>&1)"; then st="$out"
   else
-    case "$out" in
-      *"No such object"*|*"No such container"*) st="" ;;
+    # the wording varies by docker version ("Error: No such object: x", "error: no such object: x" since docker 29): compare lower-case
+    lc="$(printf '%s' "$out" | tr '[:upper:]' '[:lower:]')"
+    case "$lc" in
+      *"no such object"*|*"no such container"*) st="" ;;
       *) echo "FAIL recorded-container-state-unknown:$c" >&2; return 2 ;;
     esac
   fi

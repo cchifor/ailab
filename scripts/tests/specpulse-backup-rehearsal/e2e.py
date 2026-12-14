@@ -8,6 +8,7 @@ read-back directory), the clipboard (a file) and Cilium (see kubesim.py).
 Layout: volume `sp25r-rh` is /rh in the rehearsal container AND in every simulated tooling container; the wrapper runs there
 as uid 2000 (not 10001), so the 0700 state directory, the kubeconfig and the SOPS identity are owned by a host-style user.
 """
+import hashlib
 import json
 import os
 import pathlib
@@ -195,6 +196,8 @@ def wrapper_e2e(check, d, lib, vols, pg_container, images, repo_root, made):
     """vols: {claim: docker volume} of the seeded source volumes; pg_container: the seeded source PostgreSQL;
     images: (app, pg) digest references."""
     sock_gid = os.stat("/var/run/docker.sock").st_gid
+    for left in RH.iterdir():  # a volume that outlived an earlier run starts clean (compose keeps named volumes)
+        shutil.rmtree(left) if left.is_dir() and not left.is_symlink() else left.unlink()
     # ---- tooling volume with the simulator and the docker CLI
     d("volume", "create", "sp25r-simbin")
     made["volumes"].add("sp25r-simbin")
@@ -235,8 +238,8 @@ def wrapper_e2e(check, d, lib, vols, pg_container, images, repo_root, made):
            "SP_BACKUP_STATE": str(state), "SP_KUBECONFIG": str(RH / "kc/config"), "SP_CLIPBOARD_OK": "1",
            "SP_SOPS_AGE_KEY": str(sops_ident), "SP_SIM_SOCK_GID": str(sock_gid), "SP_POLL_SECONDS": "1"}
 
-    def wrapper(*args, stdin=None):
-        r = as_user(["bash", str(repo_root / "scripts/specpulse-backup.sh"), *args], input=stdin, env=env)
+    def wrapper(*args, stdin=None, extra_env=None):
+        r = as_user(["bash", str(repo_root / "scripts/specpulse-backup.sh"), *args], input=stdin, env=dict(env, **(extra_env or {})))
         return r.returncode, r.stdout.decode(), r.stderr.decode()
 
     try:
@@ -255,7 +258,7 @@ def _cycle(check, d, lib, wrapper, ident, base, first, second, recipient, state)
 
     rc, out, err = wrapper("baseline")
     check("e2e wrapper: baseline from a ready, settled stack", rc == 0 and "PASS baseline-recorded" in out)
-    if rc:
+    if rc or err.strip():
         print(err[-600:])
     rc, out, err = wrapper("clock-start")
     check("e2e wrapper: the outage clock starts once", rc == 0 and "PASS clock-started" in out)
@@ -276,6 +279,8 @@ def _cycle(check, d, lib, wrapper, ident, base, first, second, recipient, state)
         print(out[-600:], err[-1200:])
         return
     stamp, digest = cap.group(1), digest.group(1)
+    published = hashlib.sha256((state / "sets" / stamp / "manifest.age").read_bytes()).hexdigest()
+    check("e2e wrapper: the printed manifest digest (read from the staged file under the deadline) is the published file's", digest == published)
     sim = load_state()
     check("e2e wrapper: the capture removed its copy pod and deny policy, and both volumes are detached again",
           not [p for p in sim["pods"] if p["metadata"]["name"] == "sp-backup-copy"] and not sim["vas"]
@@ -305,6 +310,14 @@ def _cycle(check, d, lib, wrapper, ident, base, first, second, recipient, state)
     shutil.rmtree(readback / stamp)
     shutil.copytree(set_dir, readback / stamp)
     subprocess.run(["chown", "-R", "%d:%d" % (UID, UID), str(state)], check=True)
+    # the memory ceiling set on the workstation must reach the tooling container: a drill that cannot fit is refused, not run
+    put_clip(ident.read_text())
+    rc, out, err = wrapper("drill", stamp, digest, extra_env={"SP_DRILL_MEM_CEILING_MIB": "64"})
+    check("e2e wrapper: a lowered SP_DRILL_MEM_CEILING_MIB reaches drill-up and refuses the drill before anything is created",
+          rc != 0 and "FAIL drill-exceeds-memory-ceiling" in out + err and not load_state()["ns"] and not sim_containers(d))
+    put_clip(ident.read_text())
+    rc, out, err = wrapper("drill", stamp, digest, extra_env={"SP_DRILL_MEM_CEILING_MIB": "lots"})
+    check("e2e wrapper: a malformed ceiling is refused by the wrapper itself", rc != 0 and "FAIL drill-mem-ceiling-invalid" in err)
     put_clip(ident.read_text())
     rc, out, err = wrapper("drill", stamp, digest)
     got = lines(out)
@@ -321,7 +334,28 @@ def _cycle(check, d, lib, wrapper, ident, base, first, second, recipient, state)
     check("e2e wrapper: the wrapper holds no lock, no key or tooling container is left", not (state / "run.lock").exists()
           and not [c for c in sim_containers(d) if c.startswith(("sp-dec-", "sp-dc-"))])
     check("e2e wrapper: the clipboard stand-in is empty", (RH / "clip").read_text() == "")
+    check("e2e wrapper: the drill said which cluster the set came from", "PASS source-cluster-current" in out)
+    drill_pod = next(p for p in load_state()["pods"] if p["metadata"]["name"] == "drill")
+    check("e2e wrapper: EVERY volume of the drill pod is memory-backed (decrypted data never reaches node-local disk)",
+          all(v.get("emptyDir", {}).get("medium") == "Memory" for v in drill_pod["spec"]["volumes"]))
     rc, out, err = wrapper("drill-down")
     check("e2e wrapper: drill-down removes the drill; zero PVs, no pod container, no volume left",
           rc == 0 and "PASS no-pv-left" in out and not sim_containers(d)
           and not d("volume", "ls", "-q", "--filter", "name=sp25r-sim-").stdout.split())
+    _lock_recovery(check, d, wrapper, state)
+
+
+def _lock_recovery(check, d, wrapper, state):
+    """The fail-closed container checks against REAL Docker: a dead run whose capture container still runs is removed and proven
+    absent before recovery; the lock of a live container that cannot be proven gone is kept (the real answers are matched)."""
+    lock = state / "run.lock"
+    lock.mkdir()
+    (lock / "owner").write_text("999999 1")  # no such process: a dead run
+    (lock / "containers").write_text("sp-dec-rh-old\nsp-dc-rh-old\nsp-tool-rh-old\n")
+    subprocess.run(["chown", "-R", "%d:%d" % (UID, UID), str(lock)], check=True)
+    d("run", "-d", "--name", "sp-tool-rh-old", "--network", "none", "--entrypoint", "sleep", TOOLS, "600")
+    rc, out, err = wrapper("drill-down")
+    gone = d("inspect", "sp-tool-rh-old", check_rc=False)
+    check("e2e wrapper: a dead run's still-running capture container is removed and proven absent (real docker answers) before recovery",
+          rc == 0 and "recovered the stale lock" in err and gone.returncode != 0 and b"no such object" in gone.stderr.lower() and not lock.exists())
+    check("e2e wrapper: ... and an ordinary run releases its lock after its own containers are proven gone", rc == 0 and not lock.exists())

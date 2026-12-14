@@ -25,7 +25,22 @@ from specpulse_backup import capture, cli, inventory, lib, stream, verify  # noq
 sys.path.insert(0, str(REPO / "scripts" / "tests"))
 import test_specpulse_hosted_backup as fx  # noqa: E402
 
-SP_IMAGE = "registry.chifor.me/specpulse/specpulse@sha256:1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542"
+
+
+def app_layer_image():
+    """The digest the hosted APP layer runs (the install Job may pin another one): the backup and the drill follow the running
+    stack, so the rehearsal does too. SP_REHEARSAL_APP_IMAGE overrides it (an image this machine cannot pull)."""
+    given = os.environ.get("SP_REHEARSAL_APP_IMAGE")
+    if given:
+        return given
+    text = (REPO / "kubernetes/apps/specpulse-hosted/app/deployment.yaml").read_text()
+    pins = set(re.findall(r"image:\s*(\S+/specpulse@sha256:[0-9a-f]{64})", text))
+    if len(pins) != 1:
+        raise SystemExit("the app layer does not pin exactly one specpulse digest: %s" % sorted(pins))
+    return pins.pop()
+
+
+SP_IMAGE = app_layer_image()
 PG_IMAGE = "ghcr.io/cloudnative-pg/postgresql@sha256:70664ebcfa1100361b5bdc28bbf06fdbe08db2dc4ad7bd14de33c5e05fe8ea8e"
 TOOLS_IMAGE = "sp-backup-tools:local"
 NET = "sp25r-net"
