@@ -27,30 +27,59 @@ locals {
   # path-only expression (no method or host predicate). Five starts in 10 s per address: a person double-clicking
   # still passes, a loop that floods Keycloak with new logins does not. Several people behind one NAT address
   # share the budget.
-  specpulse_auth_start_limit = { requests = 5, period = 10, mitigation = 10 }
-  # The three entrypoints, by phase: the rulesets below take their phase and name from here, and the records' live
-  # check (specpulse_zone_live) looks for exactly these.
+  specpulse_auth_start_limit           = { requests = 5, period = 10, mitigation = 10 }
+  specpulse_auth_start_characteristics = ["cf.colo.id", "ip.src"]
+  # The three entrypoints, by phase, each with its one reviewed rule's action and expression: the rulesets below
+  # take them from here, and the records' live check (specpulse_zone_live) holds what Cloudflare has to exactly these.
   specpulse_rulesets = {
-    cache     = { phase = "http_request_cache_settings", name = "specpulse.ai cache settings" }
-    config    = { phase = "http_config_settings", name = "specpulse.ai configuration settings" }
-    ratelimit = { phase = "http_ratelimit", name = "specpulse.ai rate limiting" }
+    cache = {
+      phase  = "http_request_cache_settings", name = "specpulse.ai cache settings"
+      action = "set_cache_settings", expression = local.specpulse_auth_paths
+    }
+    config = {
+      phase  = "http_config_settings", name = "specpulse.ai configuration settings"
+      action = "set_config", expression = local.specpulse_auth_paths
+    }
+    ratelimit = {
+      phase  = "http_ratelimit", name = "specpulse.ai rate limiting"
+      action = "block", expression = "(http.request.uri.path eq \"/auth/start\")"
+    }
   }
   # The edge records in this zone: none until phase 4's flip publishes the two hosts.
   specpulse_records = [for k, r in local.edge_dns.records : k if try(r.zone, local.edge_dns.zone) == "specpulse.ai"]
-  # Is what this file sets LIVE on the zone, read from Cloudflare at plan time? Bot Fight Mode and JS detections off,
-  # and the zone's entrypoints exactly the three above: none missing, and none the module does not declare (one made
-  # in the dashboard could challenge the authentication paths, and importing it would discard its rules). Cloudflare's
-  # own rulesets (kind "managed") are not entrypoints of the zone. dns.tf refuses a record in the zone without it, so the
-  # records can be planned only once this file has been applied on its own (phase 4, step 2): a plan that would
-  # create them together with these settings, or without them, is refused, whatever it targets. The rules' content
-  # is read back by step 3. Only read once the zone has a record, so plans before the flip never call these APIs.
+  # Is what this file sets LIVE on the zone, read from Cloudflare at plan time? Bot Fight Mode and JS detections off;
+  # the zone's entrypoints exactly the three above: none missing, and none the module does not declare (one made in
+  # the dashboard could challenge the authentication paths, and importing it would discard its rules); and in each,
+  # exactly its one reviewed rule, enabled, with the reviewed action and expression, the rate limit with the reviewed
+  # period, threshold, mitigation timeout and characteristics. An empty entrypoint, a disabled, changed or extra rule
+  # fails it. Cloudflare's own rulesets (kind "managed") are not entrypoints of the zone. dns.tf refuses a record in
+  # the zone without it, so the records can be planned only once this file has been applied on its own (phase 4,
+  # step 2): a plan that would create them together with these settings, or without them, is refused, whatever it
+  # targets. The rules' other parameters (cache off, the configuration settings) are step 3's readback. Only read
+  # once the zone has a record, so plans before the flip never call these APIs.
   specpulse_live_entrypoints = toset([
     for r in try(data.cloudflare_rulesets.specpulse_live[0].rulesets, []) : "${r.phase} ${r.name}" if r.kind == "zone"
   ])
+  specpulse_live_ids = { for k, rs in local.specpulse_rulesets : k => [
+    for r in try(data.cloudflare_rulesets.specpulse_live[0].rulesets, []) : r.id
+    if r.kind == "zone" && r.phase == rs.phase && r.name == rs.name
+  ] }
+  specpulse_live_rules = { for k, d in data.cloudflare_ruleset.specpulse_live : k => d.rules }
+  specpulse_rules_live = (alltrue([for k, rs in local.specpulse_rulesets : (
+    length(try(local.specpulse_live_rules[k], [])) == 1
+    && try(local.specpulse_live_rules[k][0].enabled, null) == true
+    && try(local.specpulse_live_rules[k][0].action, null) == rs.action
+    && try(local.specpulse_live_rules[k][0].expression, null) == rs.expression
+    )])
+    && try(local.specpulse_live_rules.ratelimit[0].ratelimit.period, null) == local.specpulse_auth_start_limit.period
+    && try(local.specpulse_live_rules.ratelimit[0].ratelimit.requests_per_period, null) == local.specpulse_auth_start_limit.requests
+    && try(local.specpulse_live_rules.ratelimit[0].ratelimit.mitigation_timeout, null) == local.specpulse_auth_start_limit.mitigation
+  && try(sort(local.specpulse_live_rules.ratelimit[0].ratelimit.characteristics), null) == sort(local.specpulse_auth_start_characteristics))
   specpulse_zone_live = (length(local.specpulse_records) > 0
     && try(data.cloudflare_bot_management.specpulse_live[0].fight_mode, null) == false
     && try(data.cloudflare_bot_management.specpulse_live[0].enable_js, null) == false
-  && local.specpulse_live_entrypoints == toset([for rs in values(local.specpulse_rulesets) : "${rs.phase} ${rs.name}"]))
+    && local.specpulse_live_entrypoints == toset([for rs in values(local.specpulse_rulesets) : "${rs.phase} ${rs.name}"])
+  && local.specpulse_rules_live)
 }
 
 data "cloudflare_bot_management" "specpulse_live" {
@@ -61,6 +90,13 @@ data "cloudflare_bot_management" "specpulse_live" {
 data "cloudflare_rulesets" "specpulse_live" {
   count   = length(local.specpulse_records) > 0 ? 1 : 0
   zone_id = local.specpulse_zone_id
+}
+
+# Each of the three entrypoints that exists once, with its rules (none until the zone has a record).
+data "cloudflare_ruleset" "specpulse_live" {
+  for_each = { for k, ids in local.specpulse_live_ids : k => ids[0] if length(ids) == 1 }
+  zone_id  = local.specpulse_zone_id
+  id       = each.value
 }
 
 resource "cloudflare_bot_management" "specpulse" {
@@ -80,8 +116,8 @@ resource "cloudflare_ruleset" "specpulse_cache" {
   rules = [{
     ref               = "specpulse_auth_bypass_cache"
     description       = "Authentication paths: bypass the cache"
-    expression        = local.specpulse_auth_paths
-    action            = "set_cache_settings"
+    expression        = local.specpulse_rulesets.cache.expression
+    action            = local.specpulse_rulesets.cache.action
     action_parameters = { cache = false }
     enabled           = true
   }]
@@ -96,8 +132,8 @@ resource "cloudflare_ruleset" "specpulse_config" {
   rules = [{
     ref         = "specpulse_auth_no_challenge"
     description = "Authentication paths: no browser check, lowest security level, no HTML or script rewriting"
-    expression  = local.specpulse_auth_paths
-    action      = "set_config"
+    expression  = local.specpulse_rulesets.config.expression
+    action      = local.specpulse_rulesets.config.action
     action_parameters = {
       bic                      = false
       security_level           = "essentially_off"
@@ -118,10 +154,10 @@ resource "cloudflare_ruleset" "specpulse_ratelimit" {
   rules = [{
     ref         = "specpulse_auth_start_per_ip"
     description = "POST /auth/start: ${local.specpulse_auth_start_limit.requests} per ${local.specpulse_auth_start_limit.period} s per client IP"
-    expression  = "(http.request.uri.path eq \"/auth/start\")"
-    action      = "block"
+    expression  = local.specpulse_rulesets.ratelimit.expression
+    action      = local.specpulse_rulesets.ratelimit.action
     ratelimit = {
-      characteristics     = ["cf.colo.id", "ip.src"]
+      characteristics     = local.specpulse_auth_start_characteristics
       period              = local.specpulse_auth_start_limit.period
       requests_per_period = local.specpulse_auth_start_limit.requests
       mitigation_timeout  = local.specpulse_auth_start_limit.mitigation

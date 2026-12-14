@@ -181,11 +181,12 @@ resource "cloudflare_dns_record" "edge" {
       error_message = "kubernetes/edge/dns-records.json: ${each.key} is not named as kubernetes/edge/hostnames.yaml names it (zone ${try(local.edge_expected_names[each.key].zone, "none")}, name ${try(local.edge_expected_names[each.key].fqdn, "none")}): run `just edge-render`."
     }
     # a specpulse.ai record only once that zone's settings are LIVE (specpulse-zone.tf, local.specpulse_zone_live):
-    # Bot Fight Mode off and exactly the cache, configuration and rate-limiting entrypoints. Checked against
+    # Bot Fight Mode off and exactly the cache, configuration and rate-limiting entrypoints, each holding exactly its
+    # reviewed rule, enabled. Checked against
     # Cloudflare at plan time, so a plan that would create the record together with the settings is refused.
     precondition {
       condition     = try(each.value.zone, local.edge_dns.zone) != "specpulse.ai" || local.specpulse_zone_live
-      error_message = "${each.key} is in zone specpulse.ai, whose settings are not live (Bot Fight Mode or JS detections on, the cache, configuration or rate-limiting entrypoint of specpulse-zone.tf missing, or a zone entrypoint it does not declare): apply specpulse-zone.tf on its own first and read it back (docs/runbooks/specpulse-hosted.md, phase 4, steps 2 and 3). A plan that creates this record together with the zone settings is refused."
+      error_message = "${each.key} is in zone specpulse.ai, whose settings are not live (Bot Fight Mode or JS detections on; the cache, configuration or rate-limiting entrypoint of specpulse-zone.tf missing, or not exactly its one reviewed rule, enabled, as reviewed; or a zone entrypoint it does not declare): apply specpulse-zone.tf on its own first and read it back (docs/runbooks/specpulse-hosted.md, phase 4, steps 2 and 3). A plan that creates this record together with the zone settings is refused."
     }
   }
 

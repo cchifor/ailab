@@ -1051,14 +1051,19 @@ class SpecpulseZoneSettings(unittest.TestCase):
 
     def test_each_ruleset_takes_its_phase_and_name_from_the_live_check(self):
         # the records' live check looks for exactly the entrypoints these rulesets are
-        self.assertIn('cache     = { phase = "http_request_cache_settings", name = "specpulse.ai cache settings" }', self.tf)
-        self.assertIn('config    = { phase = "http_config_settings", name = "specpulse.ai configuration settings" }',
-                      self.tf)
-        self.assertIn('ratelimit = { phase = "http_ratelimit", name = "specpulse.ai rate limiting" }', self.tf)
+        # and the rule inside each: the same action and expression
+        self.assertIn('    cache = {\n      phase  = "http_request_cache_settings", name = "specpulse.ai cache settings"\n'
+                      '      action = "set_cache_settings", expression = local.specpulse_auth_paths\n    }', self.tf)
+        self.assertIn('    config = {\n      phase  = "http_config_settings", name = "specpulse.ai configuration settings"\n'
+                      '      action = "set_config", expression = local.specpulse_auth_paths\n    }', self.tf)
+        self.assertIn('    ratelimit = {\n      phase  = "http_ratelimit", name = "specpulse.ai rate limiting"\n'
+                      '      action = "block", expression = "(http.request.uri.path eq \\"/auth/start\\")"\n    }', self.tf)
         for key, name in (("cache", "specpulse_cache"), ("config", "specpulse_config"), ("ratelimit", "specpulse_ratelimit")):
             body = self.block("cloudflare_ruleset", name)
             self.assertIn(f"name        = local.specpulse_rulesets.{key}.name\n", body)
             self.assertIn(f"phase       = local.specpulse_rulesets.{key}.phase\n", body)
+            self.assertRegex(body, rf"\n    expression\s+= local\.specpulse_rulesets\.{key}\.expression\n")
+            self.assertRegex(body, rf"\n    action\s+= local\.specpulse_rulesets\.{key}\.action\n")
 
     def test_the_zone_records_wait_for_the_live_settings(self):
         # dns.tf refuses a specpulse.ai record unless the zone's settings are live, read at plan time; the reads
@@ -1071,14 +1076,30 @@ class SpecpulseZoneSettings(unittest.TestCase):
             body = self.tf[start:self.tf.index("\n}\n", start)]
             self.assertIn("count   = length(local.specpulse_records) > 0 ? 1 : 0", body)
             self.assertIn("zone_id = local.specpulse_zone_id", body)
+        # each entrypoint's rules, read by the id the list gives (none before the zone has a record)
+        self.assertIn('data "cloudflare_ruleset" "specpulse_live" {\n'
+                      "  for_each = { for k, ids in local.specpulse_live_ids : k => ids[0] if length(ids) == 1 }\n"
+                      "  zone_id  = local.specpulse_zone_id\n  id       = each.value\n}", self.tf)
         for check in ("try(data.cloudflare_bot_management.specpulse_live[0].fight_mode, null) == false",
                       "try(data.cloudflare_bot_management.specpulse_live[0].enable_js, null) == false",
                       'local.specpulse_live_entrypoints == toset([for rs in values(local.specpulse_rulesets) : '
                       '"${rs.phase} ${rs.name}"])',
-                      'if r.kind == "zone"'):
+                      'if r.kind == "zone"', "&& local.specpulse_rules_live)",
+                      "length(try(local.specpulse_live_rules[k], [])) == 1",
+                      "&& try(local.specpulse_live_rules[k][0].enabled, null) == true",
+                      "&& try(local.specpulse_live_rules[k][0].action, null) == rs.action",
+                      "&& try(local.specpulse_live_rules[k][0].expression, null) == rs.expression",
+                      "try(local.specpulse_live_rules.ratelimit[0].ratelimit.period, null) == "
+                      "local.specpulse_auth_start_limit.period",
+                      "try(local.specpulse_live_rules.ratelimit[0].ratelimit.requests_per_period, null) == "
+                      "local.specpulse_auth_start_limit.requests",
+                      "try(local.specpulse_live_rules.ratelimit[0].ratelimit.mitigation_timeout, null) == "
+                      "local.specpulse_auth_start_limit.mitigation",
+                      "try(sort(local.specpulse_live_rules.ratelimit[0].ratelimit.characteristics), null) == "
+                      "sort(local.specpulse_auth_start_characteristics)"):
             self.assertIn(check, self.tf)
         # no resource reference: a chifor.me record's plan never pulls in this zone's resources
-        live = self.tf[self.tf.index("  specpulse_zone_live = "):self.tf.index('data "cloudflare_bot_management"')]
+        live = self.tf[self.tf.index("  specpulse_live_entrypoints = "):self.tf.index('data "cloudflare_bot_management"')]
         self.assertNotRegex(live, r"(?<!data\.)\bcloudflare_(ruleset|bot_management)\.specpulse")
 
     def test_bot_fight_mode_and_js_detections_off(self):
@@ -1102,32 +1123,34 @@ class SpecpulseZoneSettings(unittest.TestCase):
     def test_no_cache_and_no_challenge_on_the_authentication_paths(self):
         cache = self.block("cloudflare_ruleset", "specpulse_cache")
         self.assertIn("phase       = local.specpulse_rulesets.cache.phase", cache)
-        self.assertIn("expression        = local.specpulse_auth_paths", cache)
-        self.assertIn('action            = "set_cache_settings"', cache)
+        self.assertIn("expression        = local.specpulse_rulesets.cache.expression", cache)
+        self.assertIn("action            = local.specpulse_rulesets.cache.action", cache)
         self.assertIn("action_parameters = { cache = false }", cache)
         config = self.block("cloudflare_ruleset", "specpulse_config")
         self.assertIn("phase       = local.specpulse_rulesets.config.phase", config)
-        self.assertIn("expression  = local.specpulse_auth_paths", config)
-        self.assertIn('action      = "set_config"', config)
+        self.assertIn("expression  = local.specpulse_rulesets.config.expression", config)
+        self.assertIn("action      = local.specpulse_rulesets.config.action", config)
         for setting in ("bic                      = false", 'security_level           = "essentially_off"',
                         "email_obfuscation        = false", "automatic_https_rewrites = false",
                         "rocket_loader            = false"):
             self.assertIn(setting, config)
         for body in (cache, config):
-            self.assertEqual(body.count("expression"), 1)  # one rule each
+            self.assertEqual(len(re.findall(r"\n    expression\s+=", body)), 1)  # one rule each
             self.assertIn("enabled = true", body.replace("enabled           = true", "enabled = true"))
 
     def test_the_rate_limit_is_free_plan_shaped_and_stated(self):
         rl = self.block("cloudflare_ruleset", "specpulse_ratelimit")
         self.assertIn("phase       = local.specpulse_rulesets.ratelimit.phase", rl)
         # path only: the free plan has no method or host predicate; /auth/start exists on the app host alone
-        self.assertIn('expression  = "(http.request.uri.path eq \\"/auth/start\\")"', rl)
-        self.assertIn('action      = "block"', rl)
-        self.assertIn('characteristics     = ["cf.colo.id", "ip.src"]', rl)
-        self.assertIn("specpulse_auth_start_limit = { requests = 5, period = 10, mitigation = 10 }", self.tf)
+        self.assertIn('action = "block", expression = "(http.request.uri.path eq \\"/auth/start\\")"', self.tf)
+        self.assertIn("expression  = local.specpulse_rulesets.ratelimit.expression", rl)
+        self.assertIn("action      = local.specpulse_rulesets.ratelimit.action", rl)
+        self.assertIn("characteristics     = local.specpulse_auth_start_characteristics", rl)
+        self.assertIn('specpulse_auth_start_characteristics = ["cf.colo.id", "ip.src"]', self.tf)
+        self.assertRegex(self.tf, r"specpulse_auth_start_limit\s+= \{ requests = 5, period = 10, mitigation = 10 \}")
         for attr, key in (("period", "period"), ("requests_per_period", "requests"), ("mitigation_timeout", "mitigation")):
             self.assertRegex(rl, rf"\n      {attr}\s+= local\.specpulse_auth_start_limit\.{key}\n")
-        self.assertEqual(rl.count("expression"), 1)
+        self.assertEqual(len(re.findall(r"\n    expression\s+=", rl)), 1)
         # enabled, and nothing else says otherwise (cloudflare_dns_guards.py asserts it on the evaluated plan too)
         self.assertRegex(rl, r"\n    enabled = true\n")
         self.assertEqual(rl.count("enabled"), 1)

@@ -23,6 +23,9 @@ specpulse-zone.tf's specpulse_zone_live), read through the provider's data sourc
   published-no-ratelimit  everything live but the rate-limiting entrypoint: refused.
   published-foreign-entrypoint  everything live, plus a zone entrypoint the module does not declare (custom rules
                         made in the dashboard): refused.
+  published-rule-empty / -disabled / -modified / -extra  the three entrypoints present under their names, but one
+                        holds no rule, its rule disabled, the rate limit's threshold changed, or a second rule: each
+                        refused, in the plan and in a plan targeted at the record.
 Every zone mock also carries Cloudflare's own rulesets as read on 2026-12-14 (kind "managed", one of them in phase
 http_request_firewall_managed): they are not the zone's entrypoints and never count.
 
@@ -51,6 +54,8 @@ TOFU = "ghcr.io/opentofu/opentofu@sha256:5223c0208298aa2af371ed072cb2401b60823c5
 TEST = """
 mock_provider "cloudflare" {
 %(mock)s}
+
+%(overrides)s
 
 # the direct target's A record, DNS-only: what the gateway's DDNS keeps
 override_data {
@@ -90,9 +95,53 @@ run "targeted" {
 
 
 # What Cloudflare answers about specpulse.ai (specpulse-zone.tf's live check): the module's three entrypoints
+def ruleset_id(phase):
+    return hashlib.md5(phase.encode()).hexdigest()  # the provider requires 32 hex digits
+
+
 def entrypoint(phase, name, kind="zone"):
-    return (f'{{ id = "{phase}-id", kind = "{kind}", phase = "{phase}", name = "{name}", description = "", '
+    return (f'{{ id = "{ruleset_id(phase)}", kind = "{kind}", phase = "{phase}", name = "{name}", description = "", '
             f'last_updated = "2026-12-14T00:00:00Z", version = "1" }}')
+
+
+def hcl(v):
+    """A Python value as an HCL literal (strings as JSON strings, which HCL reads the same here)."""
+    if v is None:
+        return "null"
+    if isinstance(v, bool):
+        return str(v).lower()
+    if isinstance(v, (int, float)):
+        return str(v)
+    if isinstance(v, str):
+        return json.dumps(v)
+    if isinstance(v, list):
+        return "[" + ", ".join(hcl(x) for x in v) + "]"
+    return "{ " + ", ".join(f"{k} = {hcl(x)}" for k, x in v.items()) + " }"
+
+
+# The one reviewed rule of each entrypoint, as Cloudflare returns it (every attribute the provider's data source has;
+# the parameters the live check does not read are null). Kept equal to specpulse-zone.tf's locals: if they drift,
+# published-live fails.
+AUTH_PATHS = ('(http.host eq "auth.specpulse.ai") or (http.host eq "specpulse.ai" and (starts_with('
+              'http.request.uri.path, "/auth/") or http.request.uri.path in {"/login" "/signup" "/logout" '
+              '"/api/v1/commands/logout"}))')
+
+
+def rule(action, expression, ratelimit=None, enabled=True, rid="0"):
+    return {"action": action, "action_parameters": None, "categories": None, "description": "", "enabled": enabled,
+            "exposed_credential_check": None, "expression": expression, "id": hashlib.md5(rid.encode()).hexdigest(),
+            "logging": None, "ratelimit": ratelimit, "ref": rid}
+
+
+def ratelimit(requests=5, period=10, mitigation=10, characteristics=("cf.colo.id", "ip.src")):
+    return {"characteristics": list(characteristics), "counting_expression": None, "mitigation_timeout": mitigation,
+            "period": period, "requests_per_period": requests, "requests_to_origin": None, "score_per_period": None,
+            "score_response_header_name": None}
+
+
+REVIEWED_RULES = {"cache": [rule("set_cache_settings", AUTH_PATHS, rid="cache")],
+                  "config": [rule("set_config", AUTH_PATHS, rid="config")],
+                  "ratelimit": [rule("block", '(http.request.uri.path eq "/auth/start")', ratelimit(), rid="rl")]}
 
 
 # Cloudflare's own rulesets on specpulse.ai, as read on 2026-12-14 (none is an entrypoint of the zone)
@@ -107,11 +156,17 @@ LIVE_ENTRYPOINTS = {"cache": entrypoint("http_request_cache_settings", "specpuls
                     "ratelimit": entrypoint("http_ratelimit", "specpulse.ai rate limiting")}
 
 
-def zone_mock(entrypoints=tuple(LIVE_ENTRYPOINTS), fight_mode=False, enable_js=False, extra=()) -> str:
+def zone_mock(entrypoints=tuple(LIVE_ENTRYPOINTS), fight_mode=False, enable_js=False, extra=(), rules=None) -> dict:
+    """The provider's answers: the rulesets list and bot management (mock_data), and each present entrypoint's rules
+    (an override per data source instance; `rules` replaces some entrypoints' reviewed rules)."""
     rulesets = ", ".join(MANAGED + [LIVE_ENTRYPOINTS[e] for e in entrypoints] + list(extra))
-    return (f'  mock_data "cloudflare_rulesets" {{\n    defaults = {{ rulesets = [{rulesets}] }}\n  }}\n'
-            f'  mock_data "cloudflare_bot_management" {{\n    defaults = {{ fight_mode = {str(fight_mode).lower()}, '
-            f'enable_js = {str(enable_js).lower()} }}\n  }}\n')
+    rules = dict(REVIEWED_RULES, **(rules or {}))
+    overrides = "".join(f'override_data {{\n  target = data.cloudflare_ruleset.specpulse_live["{e}"]\n'
+                        f'  values = {{ rules = {hcl(rules[e])} }}\n}}\n' for e in entrypoints)
+    return {"mock": f'  mock_data "cloudflare_rulesets" {{\n    defaults = {{ rulesets = [{rulesets}] }}\n  }}\n'
+                    f'  mock_data "cloudflare_bot_management" {{\n    defaults = {{ fight_mode = {str(fight_mode).lower()}, '
+                    f'enable_js = {str(enable_js).lower()} }}\n  }}\n',
+            "overrides": overrides}
 
 
 LIVE = zone_mock()
@@ -200,7 +255,7 @@ def without_output_guard(dns_tf: str) -> str:
 
 
 def run(case: str, artifact: dict, expect: list[str], runs: str, work: pathlib.Path,
-        record_guard_only: bool = False, mock: str = LIVE, registry_text: str | None = None,
+        record_guard_only: bool = False, mock: dict | None = None, registry_text: str | None = None,
         zone_tf=None) -> list[str]:
     """`tofu test` of `runs` on a copy of the module with `artifact` as dns-records.json. With `expect`, every run
     must fail, and only with those guard messages; without, every run must pass."""
@@ -225,7 +280,8 @@ def run(case: str, artifact: dict, expect: list[str], runs: str, work: pathlib.P
         (edge / "hostnames.yaml").write_bytes(registry_text.encode("utf-8"))
     (edge / "dns-records.json").write_text(json.dumps(artifact, indent=2) + "\n", encoding="utf-8")
     (mod / "tests").mkdir()
-    (mod / "tests" / "guards.tftest.hcl").write_text(TEST % {"mock": mock, "runs": runs}, encoding="utf-8")
+    mock = mock or LIVE
+    (mod / "tests" / "guards.tftest.hcl").write_text(TEST % dict(mock, runs=runs), encoding="utf-8")
     env = dict(os.environ, MSYS_NO_PATHCONV="1")
     r = subprocess.run(["docker", "run", "--rm", "-v", f"{tree}:/t", "-w", "/t/kubernetes/infra/cloudflare",
                         "--entrypoint", "sh", TOFU, "-c",
@@ -278,6 +334,18 @@ def main() -> int:
         failures += run("published-foreign-entrypoint", pub, [ZONE_GUARD], PLAN % "", work,
                         mock=zone_mock(extra=[entrypoint("http_request_firewall_custom", "default")]),
                         registry_text=text)
+        broken = {  # the three entrypoints under their names, one of them not holding exactly its reviewed rule
+            "empty": {"cache": []},
+            "disabled": {"ratelimit": [rule("block", '(http.request.uri.path eq "/auth/start")', ratelimit(),
+                                            enabled=False, rid="rl")]},
+            "modified": {"ratelimit": [rule("block", '(http.request.uri.path eq "/auth/start")', ratelimit(50),
+                                            rid="rl")]},
+            "extra": {"config": REVIEWED_RULES["config"] + [rule("set_config", "(true)", rid="extra")]},
+        }
+        for case, rules in broken.items():  # a failed run skips the next, so the two plans run apart
+            for kind, runs in (("plan", PLAN % ""), ("record", TARGETED % ("specpulse-ai", ""))):
+                failures += run(f"published-rule-{case}-{kind}", pub, [ZONE_GUARD], runs, work,
+                                mock=zone_mock(rules=rules), registry_text=text)
         failures += run("zone-settings", doc, [], ZONE_SETTINGS, work)
         failures += run("ratelimit-disabled", doc, [RATELIMIT_OFF], ZONE_SETTINGS, work, zone_tf=ratelimit_disabled)
     finally:
