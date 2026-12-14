@@ -328,7 +328,7 @@ them public.
 - `kubernetes/apps/apps/edge/cloudflared.yaml` has no rule for either name; its catch-all answers `http_status:404`.
 - Neither name has a Cloudflare record from the module: `just edge-dns-plan` shows none.
 
-Phase 4 (`publish: true`, tunnel routes, zone settings) is a separate change.
+Phase 4 (`publish: true`, tunnel routes, zone settings) is a separate change (below).
 
 ### Pre-drill test sign-in, owner only
 
@@ -429,6 +429,56 @@ still sign in. To take one out:
 
 Sign-up beyond the owner's accounts stays closed. The production policy is the owner's later decision, and the test
 memberships persist into it (plan, phase 3 Verify).
+
+## Phase 4: public (the flip commit merges last, after every gate)
+
+Phase 4 lands as several commits. The prep commits are:
+- the cloudflared routes for both names, to `edge-proxy-tunnel:8080`;
+- `kubernetes/infra/cloudflare/specpulse-zone.tf`;
+- the runtime fixture's published variant.
+
+They change nothing reachable: both hosts stay `publish: false`. The LAST commit flips `publish: true` (`edge:
+tunnel` is unchanged) and regenerates `dns-records.json` and the Caddyfile. Merge it only when the gates below pass.
+
+1. **Prep merged.** Flux rolls the connectors on the config-revision bump. Run
+   `kubectl --context admin@ai -n edge rollout status deploy/cloudflared`. The tunnel listener still answers 404 for
+   both names.
+2. **Zone settings.** The owner gives the token the zone-scoped permissions on `specpulse.ai`
+   (`kubernetes/infra/cloudflare/README.md`). Then the operator checks the zone in the dashboard:
+   - neither name has a record yet (an existing apex record would collide with the flip's CNAME);
+   - no phase has an entrypoint ruleset (else import it, see the README).
+
+   `just edge-dns-plan` must show only the `cloudflare_bot_management.specpulse` change and the three
+   `cloudflare_ruleset.specpulse_*` creates, and no DNS change. Then `just edge-dns-apply`.
+3. **Read the rules back while unpublished.** Without a record no request reaches them, so read them in the dashboard:
+   - Bot Fight Mode and JS detections are off;
+   - the cache rule and the configuration rule are on the authentication paths;
+   - the rate limit is `/auth/start` at 5 per 10 s per IP, blocking for 10 s.
+4. **Gates for the flip commit**, all of them:
+   - phase 3 verified, and the owner's test done (above);
+   - the phase 2.5 backup schedule running on the live data, with its alerts (owned by the backup change);
+   - the Google client out of Testing mode;
+   - the production policy the owner names, in `specpulse-hosted-keys` (SOPS; bump `ailab.io/config-revision` in the
+     same commit);
+   - the zone settings applied and read back (step 3).
+5. **Flip, proxy first.** Merge the flip commit and wait for `edge-proxy` to roll: the tunnel listener now serves both
+   names. Then `just edge-dns-plan` must show exactly two creates, `cloudflare_dns_record.edge["specpulse-ai"]`
+   (`specpulse.ai`) and `["specpulse-ai-auth"]`, both proxied CNAMEs to the tunnel. Then `just edge-dns-apply`.
+6. **From outside the LAN** (a phone hotspot):
+   - `curl -sI https://specpulse.ai/` answers 303 to `/login`, on a Cloudflare certificate;
+   - `/healthz` gets 404;
+   - on `auth.specpulse.ai`, `/realms/master/.well-known/openid-configuration` and `/admin/master/console/` get 404,
+     and the `sp-login` discovery document gets 200 with issuer `https://auth.specpulse.ai/realms/sp-login`;
+   - on the authentication paths `cf-cache-status` is never `HIT`, and no challenge appears (no `cf-mitigated`
+     header);
+   - seven POSTs to `/auth/start` within 10 s from one address: the 6th or 7th gets Cloudflare's 429. Repeat with
+     `intent=signin` and with `intent=signup`;
+   - another address is still served (per-client attribution), and the edge access log shows the phone's address as
+     the client;
+   - then a real sign-in: Google, the broker, and the form POST to `/auth/callback`;
+   - `specpulse.chifor.me` is unchanged (LAN only).
+7. **Rollback.** `git revert` the flip commit and merge it: the proxy answers 404 for both names on the tunnel at
+   once. Then `just edge-dns-apply` removes the two records. The zone settings can stay.
 
 ## Empty-database bootstrap (rebuild from current Git)
 
