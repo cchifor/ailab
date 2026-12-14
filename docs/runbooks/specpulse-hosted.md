@@ -52,10 +52,26 @@ All commands use `kubectl --context admin@ai -n specpulse-hosted` (written `K` b
    Both lines show `https://auth.specpulse.ai/...` and nothing containing `evil.example`; the same output without the
    headers. (`sp-login` exists once the worker has started.) The redirect URIs are unchanged: pre-retirement check 2.
 3. **Pre-retirement checks** (below), then merge the retirement commit, then the same checks again after Keycloak restarts.
-4. **One controlled reschedule, data persists.** Record
+4. **One controlled reschedule, data persists.** Write a unique, non-secret sentinel into both volumes first (the web
+   container runs as uid 10001 and mounts both; the stack never lists `/control` or `/data` itself: the registry is
+   the one file `/control/identity.db`, and workspaces are reached only by their validated `sp-<32 hex>` name under
+   `/data/workspaces`, so a stray dotfile at either root is inert):
+
+   ```sh
+   ID=$(python -c "import uuid;print(uuid.uuid4())")
+   K exec deploy/specpulse-hosted -c web -- sh -c "echo $ID > /control/.ailab-sentinel && echo $ID > /data/.ailab-sentinel"
+   ```
+
+   Then record
    `K exec deploy/specpulse-hosted -c provision -- python -c "import sqlite3;db=sqlite3.connect('file:/control/identity.db?mode=ro',uri=True);print(db.execute('select count(*) from customers').fetchone(), db.execute('select stage,count(*) from members group by stage').fetchall())"`;
    `K delete pod -l app.kubernetes.io/name=specpulse-hosted`; wait for 2/2 Ready (the RWO volumes reattach, Recreate);
-   the same query prints the same result; restart counts are 0 again; `K get pvc` shows both `Bound`.
+   the same query prints the same result; restart counts are 0 again; `K get pvc` shows both `Bound`; both sentinels
+   survived and match, then delete them:
+
+   ```sh
+   K exec deploy/specpulse-hosted -c web -- sh -c "cat /control/.ailab-sentinel /data/.ailab-sentinel"   # two lines, both $ID
+   K exec deploy/specpulse-hosted -c web -- rm -f /control/.ailab-sentinel /data/.ailab-sentinel
+   ```
 5. **Owner-only modes after the remount.**
    `K exec deploy/specpulse-hosted -c web -- find /data /control -maxdepth 3 -printf '%m %U:%G %p\n'`: `/data/home` is
    `700`, files the app created under `/control` are `600`, nothing is group- or world-writable. The closed policy admits
@@ -67,8 +83,21 @@ All commands use `kubectl --context admin@ai -n specpulse-hosted` (written `K` b
 Job success and pod readiness do not prove the bootstrap client is gone: the installer accepts a 401 for `sp-install`
 and then checks the worker's grant. Verify each independently. None of these prints a credential.
 
-1. **`sp-install` is absent.** A one-off pod labelled as the installer (so it gets exactly the installer's policy: DNS
-   and `identity:8080`) presents the install credential and prints only the HTTP status:
+1. **`sp-install` is absent (primary proof, no secret involved).** A read-only count on the CNPG primary over its local
+   socket. Read the primary first, and look at the schema before trusting the query (Keycloak 26 creates lower-case
+   `client(client_id, realm_id)` and `realm(id, name)` through Liquibase):
+
+   ```sh
+   P=$(K get cluster sp-identity-pg -o jsonpath='{.status.currentPrimary}')
+   K exec $P -c postgres -- psql -U postgres -d identity -c '\d client' | grep -E 'client_id|realm_id'
+   K exec $P -c postgres -- psql -U postgres -d identity -Atc "select count(*) from client c join realm r on r.id = c.realm_id where r.name = 'master' and c.client_id = 'sp-install';"
+   K exec $P -c postgres -- psql -U postgres -d identity -Atc "select count(*) from client c join realm r on r.id = c.realm_id where r.name = 'master' and c.client_id = 'sp-provision';"
+   ```
+
+   Expected `0` for `sp-install` and `1` for `sp-provision`. Anything else: STOP, do not retire.
+   Secondary check, **token rejection** (it also proves the credential no longer works): a one-off pod labelled as the
+   installer (so it gets exactly the installer's policy: DNS and `identity:8080`) presents the install credential and
+   prints only the HTTP status:
 
    ```sh
    cat <<'YAML' | K apply -f -
@@ -101,7 +130,8 @@ and then checks the worker's grant. Verify each independently. None of these pri
    K wait --for=jsonpath='{.status.phase}'=Succeeded pod/install-check --timeout=120s; K logs install-check; K delete pod install-check
    ```
 
-   Expected `status 401` (a `200` means `sp-install` still exists: STOP, do not retire).
+   Expected `status 401` (a `200` means `sp-install` still exists: STOP, do not retire). A 401 alone is not proof of
+   absence (a client with another secret also answers 401): the SQL count above is.
 2. **`sp-provision` exists and holds `create-realm`; `sp-login` has the broker, the app client and the exact callback:**
 
    ```sh
@@ -152,7 +182,12 @@ empty database:
 3. Bump the Job: rename `install-r1` to `install-r2` in `kubernetes/apps/specpulse-hosted/install/job.yaml` (reviewed
    commit; the force annotation replaces an edited immutable Job, so never edit `install-r1` in place). The keys and
    the install credential are the ORIGINAL ones: an interrupted install is retried with them only.
-4. `K get job` until `install-r2` is `Complete`; run the pre-retirement checks; re-apply the retirement commit.
+4. `K get job` until `install-r2` is `Complete`.
+5. If the app pod was scaled down for the rebuild or the reset, restore it to 1 replica by a commit (resume order in
+   "Maintenance scale-down"), wait for 2/2 Ready, and wait for the worker to create `sp-login`
+   (`K exec $P -c postgres -- psql -U postgres -d identity -Atc "select count(*) from realm where name='sp-login'"`
+   becomes `1`; the worker needs the app pod up). Only then run the pre-retirement checks; then re-apply the retirement
+   commit.
 
 **Already initialised without `sp-install`** (Keycloak started from retired Git on the empty database; check 1 cannot
 run because no install client exists, and the Job fails on 401): confirm the database holds nothing of value
@@ -163,7 +198,8 @@ run because no install client exists, and the Job fails on 401): confirm the dat
 K exec <primary> -c postgres -- psql -U postgres -d identity -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public AUTHORIZATION identity;"
 ```
 
-and continue at step 1 above (the revert must be in Git before Keycloak is scaled back up). If a real realm exists,
+and continue at step 1 above (the revert must be in Git before Keycloak is scaled back up; after the replacement Job
+completes, steps 4 and 5 apply: the app returns to 1 replica by a commit and `sp-login` must exist before any check). If a real realm exists,
 stop: that is a recovery decision for the owner, not a reset.
 
 ## Maintenance scale-down (how Flux is kept from undoing it)
@@ -184,24 +220,30 @@ After the installer runs no human administrator exists: `sp-install` is deleted,
 realms and manage the ones it made. The console is reached only through a private path, never a public host (the
 master realm and `/admin` are never routed).
 
-**What `KC_HOSTNAME_ADMIN` is, and is not.** It only shapes the URLs the console generates (so the console works through
-a port-forward to `localhost:8080`). It is not an access restriction: the install Job and the app pod are admitted to the
-WHOLE 8080 listener, master realm and admin REST API included, and `sp-provision`'s power is limited by Keycloak's roles
-alone. The boundary is the NetworkPolicy set (Keycloak ingress from exactly those two pods) plus who can create pods in
-this namespace.
+**Boundary.** The install Job and the app pod are admitted to the WHOLE 8080 listener, master realm and admin REST API
+included, and `sp-provision`'s power is limited by Keycloak's roles alone. The boundary is the NetworkPolicy set
+(Keycloak ingress from exactly those two pods) plus who can create pods in this namespace.
 
-Option 1 (applied, operator decision 2026-12-14): port-forward, as the estate Keycloak.
+**No admin console in phase 2.** Phase 2 does not set `KC_HOSTNAME_ADMIN`. The console's login runs at the frontend
+authority `https://auth.specpulse.ai` (confirmed against Keycloak 26.7.5), which phase 2 does not serve, so a
+port-forward cannot complete a console login. The console path is decided and tested in PHASE 3, once
+`auth.specpulse.ai` resolves privately with a valid certificate: the estate Keycloak's pattern, `KC_HOSTNAME_ADMIN` on an
+admin-tier private host with the login at the frontend authority (`docs/runbooks/keycloak.md`).
+
+**Until then, administration is `kcadm` inside the Keycloak pod**, with credentials that never appear in argv on the
+workstation and a config file under `/tmp` that is deleted afterwards. Before the retirement commit the pod's own
+environment holds the bootstrap client:
 
 ```sh
-kubectl --context admin@ai -n specpulse-hosted port-forward deploy/identity 8080:8080
-# then http://localhost:8080/admin/ in a browser
+K exec -it deploy/identity -- bash -c '
+  /opt/keycloak/bin/kcadm.sh config credentials --config /tmp/kcadm.config --server http://localhost:8080 \
+    --realm master --client "$KC_BOOTSTRAP_ADMIN_CLIENT_ID" --secret "$KC_BOOTSTRAP_ADMIN_CLIENT_SECRET"
+  /opt/keycloak/bin/kcadm.sh get realms --config /tmp/kcadm.config --fields realm
+  rm -f /tmp/kcadm.config'
 ```
 
-A port-forward enters the pod's network namespace through the kubelet: no NetworkPolicy grant, no edge host, no TLS.
-**Acceptance (run live, once, and record it):** a complete console login in a browser with the public authority
-unavailable (nothing resolves or routes `auth.specpulse.ai`: it does not until phase 3), i.e. the login page, the
-master realm sign-in and the console's pages load using only `localhost:8080`. Option 2 (not chosen) is a local trusted
-TLS proxy for `auth.specpulse.ai` plus a hosts entry; more moving parts for no extra isolation.
+After retirement use a temporary administrator from the recovery below (`kcadm.sh config credentials ... --user
+tmp-admin` prompts for the password) and delete the config file and the account when done.
 
 ### Administrator recovery: `kc.sh bootstrap-admin` (offline)
 
@@ -249,8 +291,9 @@ one is replaced.
    ```
 3. Resume (above): `identity` first and wait for Ready (this restart is what makes the new account usable: restart
    Keycloak explicitly even if nothing seemed to change), then the app pod.
-4. Port-forward, sign in as `tmp-admin` on the `master` realm, create the permanent operator, enable MFA on it, sign
-   in as that operator, delete `tmp-admin`. Not yet proven live: the operator tests it after the first rollout.
+4. Use `tmp-admin` through `kcadm` in the pod (see above; there is no console in phase 2): create the permanent
+   operator, then delete `tmp-admin` and the config file. The permanent operator's MFA is set up at the phase 3 console.
+   Not yet proven live.
 
 ## Monitoring: stalled provisioning
 
