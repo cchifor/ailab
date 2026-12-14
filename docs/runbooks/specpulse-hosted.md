@@ -337,25 +337,20 @@ Phase 4 (`publish: true`, tunnel routes, zone settings) is a separate change (be
 Owner decision, 2026-12-14: the owner may sign in on the LAN as soon as phase 3 is live, BEFORE the phase 2.5 restore
 drill. Until the flip there are no other users.
 
-**Superseded flow.** This section used to open a test window of `personal_limit = 1`, then `2`, then close it at
-`0`. The owner superseded that, later on 2026-12-14 in the operator session, with the production policy: "Activate
-sign up as well". The policy is `personal_limit = 25`, with no `[domains]`, a cap that can be raised later. It is
-applied right after phase 3 is live, so the owner's LAN test sign-in is the first enrollment, and it stays open
-through the flip (Phase 4, step 4). The identity checks and the revoke procedure below still apply.
-
 **Where the policy lives.** The policy is `policy` (TOML) in the SOPS Secret `specpulse-hosted-keys`,
 `kubernetes/apps/specpulse-hosted/install/specpulse-hosted-keys.sops.yaml`. It is not in the edge registry. Phase 3
 shipped it closed (`personal_limit = 0`, no domains). Changing it is an operator commit: edit the file with `sops` and
 never print it.
 
 **The launch value.** Owner decision, 2026-12-14 ("Activate sign up as well"): personal sign-up opens with the launch.
-Since #2371 the policy is `personal_limit = 25`, with no domains. The owner test below then runs at 25, not at 1 and 2,
-and it must finish before phase 4 publishes the names. Until then the edge itself admits only phase 3 sources, the LAN
-and cluster tiers of `trusted_sources`. Any other source gets the edge's 403, whatever name it found (certificate
+Since #2371 the policy is `personal_limit = 25`, with no domains, a cap that can be raised later. It supersedes this
+section's earlier flow, a test window of `personal_limit = 1`, then `2`, closed at `0`. The owner test below runs at
+25, the owner's LAN test sign-in is the first enrollment, and sign-up stays open through the flip (Phase 4, step 4).
+The test must finish before phase 4 publishes the names. Until then the edge itself admits only phase 3 sources, the
+LAN and cluster tiers of `trusted_sources`. Any other source gets the edge's 403, whatever name it found (certificate
 transparency logs the names). Phase 3 step 6 checks that 403 from the WAN address. So this is an access control at
-the edge, not only the absent public DNS. Steps 1
-and 3 (raising the limit) are already done by #2371. Step 4 ("Close") does not apply to the launch: sign-up stays open.
-The checks of step 2, and the revocation path, apply unchanged.
+the edge, not only the absent public DNS. Opening the policy is #2371's commit, so step 1 below only checks it. No
+step raises the limit or closes it. The checks of step 2, and the revocation path, apply unchanged until the flip.
 
 **Company domains.** Owner decision, 2026-12-14 18:40Z: open company sign-up, starting with the owner's own
 Workspace domain. The owner's first test account was a kartra.com Google Workspace account. The app refuses a managed
@@ -390,18 +385,17 @@ the cluster tier.
 slot opened on the LAN can be taken by any eligible identity that arrives first from a phase 3 source (owner decision,
 2026-12-14 13:49Z). Within that window, three things keep the test to the owner:
 - the window lasts only until the flip, when sign-up is public anyway;
-- it is announced to nobody, and the names are on no public DNS;
+- it is announced to nobody, the names are on no public DNS, and the edge refuses every other source (above);
 - the owner checks every enrollment that happens in it, and revokes any that is not theirs.
 
-The window opens when the production policy reaches the pods. It does not close: at the flip it becomes public
-sign-up.
+The window opened when #2371's policy reached the pods. It does not close: at the flip it becomes public sign-up.
 
-1. **Open: the production policy.** First check that nobody is enrolled yet. Phase 3 leaves the policy closed, so
-   both must be empty: `get users -r sp-login --fields id,username` (administration path below) and the `members`
-   table (the stage query in "Monitoring: stalled provisioning"). Then set `personal_limit = 25`, with no
-   `[domains]`, and in the SAME commit bump `ailab.io/config-revision` in `app/deployment.yaml`. That is one SOPS
-   commit, made right after phase 3 is live. Merge it, and wait for `web` and `provision` to roll. Then check that
-   both containers of the new pod read the new policy. Each command prints `25 []`, and neither prints the file:
+1. **The production policy, opened by #2371.** #2371 set `personal_limit = 25`, with no `[domains]`, and bumped
+   `ailab.io/config-revision` in `app/deployment.yaml` in the same SOPS commit. Phase 3 shipped the policy closed, so
+   nobody could enroll before #2371 rolled out: until the owner's first sign-in, both lists are empty, `get users -r
+   sp-login --fields id,username` (administration path below) and the `members` table (the stage query in
+   "Monitoring: stalled provisioning"). Check that both containers of the running pod read the policy. Each command
+   prints `25 []`, and neither prints the file:
 
    ```sh
    K="kubectl --context admin@ai -n specpulse-hosted"
@@ -410,7 +404,7 @@ sign-up.
      "import tomllib; p = tomllib.load(open('/run/secrets/policy', 'rb')); print(p.get('personal_limit'), sorted(p.get('domains', {})))"; done
    ```
 
-   The pod list shows one pod, carrying the new revision.
+   The pod list shows one pod, carrying #2371's revision.
 2. **Sign in, then check who holds the slot.** The owner signs in at once with the first test account. The number of
    realms or workspace directories says nothing about whose they are, so check the identity behind the realm:
    - In the app, the signed-in account page shows the owner's Google address and the workspace it opened.
@@ -667,9 +661,9 @@ rule's settings) are not in that check: step 3's readback shows them.
      PR is merged, its rule is loaded where it is evaluated, and it has been seen to fire on a `Provisioning
      deferred` line and to resolve. A healthy web pod and a running worker can coexist with enrollments that never
      finish, so public sign-up does not open without it;
-   - the production policy in `specpulse-hosted-keys`: `personal_limit = 25`, with no `[domains]`. It is one SOPS
-     commit with the `ailab.io/config-revision` bump. It was applied right after phase 3 went live, so the owner's
-     LAN test sign-in was the first enrollment ("Pre-drill test sign-in", above). It stays open through the flip, so
+   - the production policy in `specpulse-hosted-keys`: `personal_limit = 25`, with no `[domains]`. It is #2371's
+     SOPS commit, with the `ailab.io/config-revision` bump, merged right after phase 3 went live, so the owner's LAN
+     test sign-in was the first enrollment ("Pre-drill test sign-in", above). It stays open through the flip, so
      sign-up opens with the launch. Owner decision, 2026-12-14: "Activate sign up as well". The cap can be raised
      later;
    - the zone settings applied and read back (step 3).
