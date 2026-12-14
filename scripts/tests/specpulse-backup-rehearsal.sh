@@ -10,6 +10,6 @@ docker build -q -t sp-backup-tools:local "$repo_mount/scripts/specpulse_backup" 
 docker build -q -t sp-backup-rehearsal:local "$repo_mount/scripts/tests/specpulse-backup-rehearsal" >/dev/null
 docker volume create sp25r-rh >/dev/null
 trap 'docker volume rm -f sp25r-rh >/dev/null 2>&1 || true' EXIT
-docker run --rm --user 0 --entrypoint python -e PYTHONDONTWRITEBYTECODE=1 -e SP_E2E_ONLY \
+docker run --rm --user 0 --entrypoint python -e PYTHONDONTWRITEBYTECODE=1 -e SP_E2E_ONLY -e SP_REHEARSAL_APP_IMAGE \
   -v "$repo_mount:/w:ro" -v sp25r-rh:/rh -v "$sock:/var/run/docker.sock" -w /w sp-backup-rehearsal:local \
   -I /w/scripts/tests/specpulse-backup-rehearsal/rehearsal.py

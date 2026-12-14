@@ -778,6 +778,22 @@ class RehearsalFaultTests(unittest.TestCase):
                        '"Memory"', "manifest digest", "recovered the stale lock", "no such object"):
             self.assertIn(needle, e2e, needle)
 
+    def test_the_launcher_forwards_every_documented_override_and_a_missing_leg_module_is_fatal(self):
+        """Docker does not inherit host variables: each override the harness documents must be forwarded by name into the driver
+        container. The off-site leg's checks are imported unconditionally, and the cleanup never matches production names."""
+        d = REPO / "scripts/tests/specpulse-backup-rehearsal"
+        launcher = (REPO / "scripts/tests/specpulse-backup-rehearsal.sh").read_text()
+        main, e2e = (d / "rehearsal.py").read_text(), (d / "e2e.py").read_text()
+        for var in ("SP_E2E_ONLY", "SP_REHEARSAL_APP_IMAGE"):
+            self.assertIn("-e %s " % var, launcher, var)
+            self.assertTrue(var in main or var in e2e, var)
+        self.assertNotIn("except ImportError", main)
+        self.assertNotIn("rclone_leg = None", main)
+        sim = e2e.split("def sim_containers")[1].split("def wrapper_e2e")[0]
+        self.assertNotIn("name=sp-dec-", sim)
+        self.assertNotIn("name=sp-dc-", sim)
+        self.assertIn("label=", sim)
+
     def test_the_rehearsal_follows_the_app_layer_digest_not_a_hardcoded_one_nor_the_install_jobs(self):
         """ailab #2375 moves the app pins (prepare, web, provision) while the install Job keeps its digest: the tooling follows the
         running stack, and so does the rehearsal."""
@@ -2208,7 +2224,7 @@ class ContainerHygieneTests(unittest.TestCase):
             if "scripts/specpulse-backup.sh" in line and "{{" in line:
                 for expr in re.findall(r"\{\{(.*?)\}\}", line):
                     self.assertTrue(expr.startswith("quote("), line)
-        self.assertNotIn("{{args}}", text.split("sp-backup-build")[1].split("sp-backup-rehearsal")[0])
+        self.assertNotIn("{{args}}", text.split("sp-backup-build")[1])
 
 
 @unittest.skipUnless(have("bash"), "bash is needed for the wrapper library tests")

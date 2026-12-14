@@ -32,12 +32,13 @@ class SpecpulseOffsiteLegTests(unittest.TestCase):
             self.assertNotIn(banned, self.script)
         self.assertIn("--immutable", self.script)
         self.assertEqual(self.script.count("rclone copy"), 2)
-        self.assertEqual(self.script.count("--files-from"), 4)  # only the frozen lists are ever copied or checked
+        self.assertEqual(self.script.count("--files-from"), 6)  # only the frozen lists are ever copied or checked (two checks, two copies, two checks of a finished run)
 
     def test_marker_is_copied_last_and_data_is_checked_before_it(self):
         s = self.script
-        freeze, data, check, relist, marker = (s.index("1. FREEZE"), s.index("--files-from /tmp/data.lst"), s.index("rclone check"),
-                                               s.index("the frozen generation changed"), s.index("--files-from /tmp/marker.lst"))
+        freeze, data = s.index("1. FREEZE"), s.index('rclone copy "$SRC" "$DST" $FLAGS --files-from /tmp/data.lst')
+        check, relist = s.index("rclone check", data), s.index("the frozen generation changed")
+        marker = s.index('rclone copy "$SRC" "$DST" $FLAGS --files-from /tmp/marker.lst')
         self.assertLess(freeze, data)
         self.assertLess(data, check)
         self.assertLess(check, relist)
@@ -56,7 +57,9 @@ class SpecpulseOffsiteLegTests(unittest.TestCase):
         self.assertIn("--download", s)  # content equality, not sizes
         self.assertNotIn("--size-only", s)
         self.assertIn("cmp -s /tmp/src.list /tmp/src2.list", s)  # names, sizes AND times are frozen
-        self.assertEqual(s.count("exact /tmp/"), 3)  # source (5), destination before the marker (4 or 5 on a retry), after it (5)
+        self.assertEqual(s.count("exact /tmp/"), 4)  # source (5), a finished destination (5, verify only), before the marker (4), after it (5)
+        # a destination that already has its marker is verified and left alone, before any copy can write into it
+        self.assertLess(s.index("already complete"), s.index('rclone copy "$SRC" "$DST" $FLAGS --files-from /tmp/data.lst'))
 
     def test_has_a_source_floor_and_a_distinct_destination(self):
         self.assertIn("generation below the floor", self.script)

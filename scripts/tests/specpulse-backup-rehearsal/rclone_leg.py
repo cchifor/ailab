@@ -86,3 +86,22 @@ def rclone_leg_checks(check, volume, d, REPO):
     sh(dst, "mkdir -p /v/%s && head -c 2000 /dev/urandom > /v/%s/pg.age" % (K, K))
     check("rclone leg: same name and size but different content is refused (content check, not size only)",
           leg(K) != 0 and "./%s/COMPLETE" % K not in listing(dst))
+    # a destination generation that already has its marker is finished: a retry verifies it and writes NOTHING
+    L, M = ("20261214T%s1500Z" % h for h in ("21", "22"))
+
+    def snapshot(gen_name):
+        return sh(dst, "cd /v/%s && find . -type f | sort | xargs stat -c '%%n %%s %%Y' && cat * | md5sum" % gen_name).stdout
+
+    gen(L)
+    first = leg(L)
+    before = snapshot(L)
+    check("rclone leg: a retry against a completed generation succeeds and changes nothing (names, sizes, times, bytes)",
+          first == 0 and leg(L) == 0 and snapshot(L) == before)
+    sh(dst, "rm /v/%s/pg.age" % L)
+    check("rclone leg: a completed destination that lost a ciphertext is refused and NOT repaired under its visible marker",
+          leg(L) != 0 and "./%s/pg.age" % L not in listing(dst) and "./%s/COMPLETE" % L in listing(dst))
+    gen(M)
+    check("rclone leg: setup for a finished-destination content check", leg(M) == 0)
+    sh(dst, "head -c 2000 /dev/urandom > /v/%s/control.age" % M)
+    check("rclone leg: a completed destination whose object differs from the source is refused",
+          leg(M) != 0)

@@ -91,15 +91,28 @@ spec:
                   printf '%s\n' control.age customers.age manifest.age pg.age > /tmp/data.lst
                   printf '%s\n' COMPLETE > /tmp/marker.lst
                   FLAGS="--immutable --fast-list --transfers 2 --checkers 4 --tpslimit 4 --drive-stop-on-upload-limit --drive-use-trash=false"
+                  # 1b. A destination generation that already has its COMPLETE marker is FINISHED: it is only verified, never written
+                  #     (--immutable stops overwrites but would still re-create a missing object under a visible marker). A missing
+                  #     destination directory (rclone exit 3) is simply a first run.
+                  pre=0
+                  # shellcheck disable=SC2086
+                  rclone lsf "$DST" $FMT > /tmp/pre.raw || pre=$?
+                  if [ "$pre" -eq 3 ]; then : > /tmp/pre.raw; elif [ "$pre" -ne 0 ]; then echo "FATAL: cannot list $DST"; exit 1; fi
+                  LC_ALL=C sort /tmp/pre.raw > /tmp/pre.list
+                  if grep -q '^COMPLETE;' /tmp/pre.list; then
+                    exact /tmp/pre.list 5 || { echo "ABORT: the completed destination is not exactly COMPLETE plus the four ciphertexts (nothing written)"; exit 1; }
+                    rclone check "$SRC" "$DST" --download --files-from /tmp/data.lst
+                    rclone check "$SRC" "$DST" --download --files-from /tmp/marker.lst
+                    echo "=== already complete ${STAMP}, nothing written ==="
+                    exit 0
+                  fi
                   # 2. data files of the frozen generation only
                   # shellcheck disable=SC2086
                   rclone copy "$SRC" "$DST" $FLAGS --files-from /tmp/data.lst
                   # 3. the destination holds EXACTLY the four objects (no marker, nothing extra), byte-identical, and the source
                   #    generation (names, sizes AND times) did not change while we copied
                   list "$DST" /tmp/dst.raw /tmp/dst.list || exit 1
-                  # a first run: exactly the four ciphertexts, no marker yet; a RETRY of a finished run: all five, nothing extra
-                  if grep -q '^COMPLETE;' /tmp/dst.list; then want=5; else want=4; fi
-                  exact /tmp/dst.list "$want" || { echo "ABORT: the destination is not exactly the expected objects"; exit 1; }
+                  exact /tmp/dst.list 4 || { echo "ABORT: the destination is not exactly the four ciphertexts"; exit 1; }
                   rclone check "$SRC" "$DST" --download --files-from /tmp/data.lst
                   list "$SRC" /tmp/src2.raw /tmp/src2.list || exit 1
                   cmp -s /tmp/src.list /tmp/src2.list || { echo "ABORT: the frozen generation changed during the run"; exit 1; }

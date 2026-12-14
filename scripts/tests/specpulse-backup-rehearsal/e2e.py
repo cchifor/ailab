@@ -16,12 +16,14 @@ import re
 import shutil
 import subprocess
 import time
+import uuid
 
 RH = pathlib.Path("/rh")
 UID = 2000
 TOOLS = "sp-backup-tools:local"
 APP_PIN = "a" * 64
 KC_PIN = "quay.io/keycloak/keycloak@sha256:" + "b" * 64
+RUN_LABEL = "sp25r.run=" + uuid.uuid4().hex[:16]  # unique per rehearsal run: cleanup and the "nothing left" checks match only this
 
 
 def as_user(argv, input=None, env=None, timeout=1500):
@@ -40,6 +42,8 @@ if [ "${1:-}" != run ]; then exec "$real" "$@"; fi
 shift
 args=("$@")
 out=(run)
+# every container the wrapper starts carries this run's label: the rehearsal's cleanup matches the label, never a production name
+[ -n "${SP_REHEARSAL_LABEL:-}" ] && out+=(--label "$SP_REHEARSAL_LABEL")
 inject=0
 for a in "${args[@]}"; do [ "$a" = sp-backup-net ] && inject=1; done
 i=0
@@ -187,9 +191,11 @@ def put_clip(text):
 
 
 def sim_containers(d):
+    """The containers THIS rehearsal run created: the simulator's own (sp25r-sim- names) and every wrapper container, which the
+    docker shim labels with RUN_LABEL. The production names (sp-dec-, sp-dc-, sp-tool-) are never matched by name, so a real
+    backup or drill on the same daemon is neither counted nor removed."""
     out = d("ps", "-a", "--filter", "name=sp25r-sim-", "--format", "{{.Names}}", check_rc=False).stdout.decode().split()
-    return out + d("ps", "-a", "--filter", "name=sp-dec-", "--format", "{{.Names}}", check_rc=False).stdout.decode().split() \
-        + d("ps", "-a", "--filter", "name=sp-dc-", "--format", "{{.Names}}", check_rc=False).stdout.decode().split()
+    return out + d("ps", "-a", "--filter", "label=" + RUN_LABEL, "--format", "{{.Names}}", check_rc=False).stdout.decode().split()
 
 
 def wrapper_e2e(check, d, lib, vols, pg_container, images, repo_root, made):
@@ -236,7 +242,9 @@ def wrapper_e2e(check, d, lib, vols, pg_container, images, repo_root, made):
     save_state(initial_state(lib, base, vols, (app_pin, pg_pin, KC_PIN), "sim-cluster-faf3a521", pg_container))
     env = {"PATH": "/rh/bin:" + os.environ["PATH"], "SP_BACKUP_IMAGE": TOOLS, "SP_REPO": str(RH / "repo"),
            "SP_BACKUP_STATE": str(state), "SP_KUBECONFIG": str(RH / "kc/config"), "SP_CLIPBOARD_OK": "1",
-           "SP_SOPS_AGE_KEY": str(sops_ident), "SP_SIM_SOCK_GID": str(sock_gid), "SP_POLL_SECONDS": "1"}
+           "SP_SOPS_AGE_KEY": str(sops_ident), "SP_SIM_SOCK_GID": str(sock_gid), "SP_POLL_SECONDS": "1",
+           "SP_REHEARSAL_LABEL": RUN_LABEL}
+    net_before = d("network", "inspect", "sp-backup-net", check_rc=False).returncode == 0  # a network we did not create is not ours to remove
 
     def wrapper(*args, stdin=None, extra_env=None):
         r = as_user(["bash", str(repo_root / "scripts/specpulse-backup.sh"), *args], input=stdin, env=dict(env, **(extra_env or {})))
@@ -249,7 +257,8 @@ def wrapper_e2e(check, d, lib, vols, pg_container, images, repo_root, made):
             d("rm", "-f", c, check_rc=False)
         for v in d("volume", "ls", "-q", "--filter", "name=sp25r-sim-").stdout.decode().split():
             d("volume", "rm", "-f", v, check_rc=False)
-        d("network", "rm", "sp-backup-net", check_rc=False)
+        if not net_before:  # docker refuses to remove a network a production run still has containers on
+            d("network", "rm", "sp-backup-net", check_rc=False)
 
 
 def _cycle(check, d, lib, wrapper, ident, base, first, second, recipient, state):
@@ -305,7 +314,8 @@ def _cycle(check, d, lib, wrapper, ident, base, first, second, recipient, state)
     check("e2e wrapper: a corrupted read-back object stops the drill with the digest refusal",
           rc != 0 and "FAIL artifact-mismatch" in out + err)
     check("e2e wrapper: ... before any drill pod existed or any gate was released",
-          not sim_containers(d) and not load_state()["pods"][4:] and not load_state()["ns"])
+          not sim_containers(d) and not [p for p in load_state()["pods"] if p["metadata"]["name"] == "drill"]
+          and not load_state()["ns"])
     check("e2e wrapper: ... and the clipboard was cleared and no lock is left", (RH / "clip").read_text() == "" and not (state / "run.lock").exists())
     shutil.rmtree(readback / stamp)
     shutil.copytree(set_dir, readback / stamp)
@@ -353,7 +363,7 @@ def _lock_recovery(check, d, wrapper, state):
     (lock / "owner").write_text("999999 1")  # no such process: a dead run
     (lock / "containers").write_text("sp-dec-rh-old\nsp-dc-rh-old\nsp-tool-rh-old\n")
     subprocess.run(["chown", "-R", "%d:%d" % (UID, UID), str(lock)], check=True)
-    d("run", "-d", "--name", "sp-tool-rh-old", "--network", "none", "--entrypoint", "sleep", TOOLS, "600")
+    d("run", "-d", "--name", "sp-tool-rh-old", "--label", RUN_LABEL, "--network", "none", "--entrypoint", "sleep", TOOLS, "600")
     rc, out, err = wrapper("drill-down")
     gone = d("inspect", "sp-tool-rh-old", check_rc=False)
     check("e2e wrapper: a dead run's still-running capture container is removed and proven absent (real docker answers) before recovery",
