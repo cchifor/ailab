@@ -105,8 +105,8 @@ spec:
       labels:
         app: llm-router
       annotations:
-        chifor.me/source-commit: bbb0897315579cfc00a374cdd452dbc44000c909
-        chifor.me/release: router-0.1.0-20261213-codex-0177
+        chifor.me/source-commit: 6934f6784baf7eec70ec4dc1c8b1a77bc25a3891
+        chifor.me/release: router-0.1.0-20261214-main-6934f67
     spec:
       automountServiceAccountToken: false # the router needs no API access
       tolerations:
@@ -124,7 +124,7 @@ spec:
       # later restarts never overwrite it. Retain this backup while init is present.
       initContainers:
         - name: backup-before-inference-sessions
-          image: registry.chifor.me/llm-router/router@sha256:9f05612e6804f37ac00fef4def0cdb86deeffe5f3800a05140349dadf9c96ed6
+          image: registry.chifor.me/llm-router/router@sha256:376f22817018e375adedaa64f9d6d4e328c0c501781329675a807b272a2a67bf
           command: [node, /app/deploy/backup-router.mjs]
           env:
             - {name: ROUTER_BACKUP_LABEL, value: pre-inference-sessions-20261124}
@@ -140,14 +140,15 @@ spec:
             - {name: tmp, mountPath: /tmp}
       containers:
         - name: router
-          # llm-router bbb0897 (release/router-20261213-codex-0177): the live 3e8d8cb plus llm-router#220 only. Codex models
-          # are discovered as Codex CLI 0.177.4, so the router-owned Codex logins list gpt-6.3-astra, and the limits probe asks
-          # for the recommended model. No storage migration, no new setting. Relay publication 187730; archive
-          # sha256:ea2b5eaf53824468e9c78ff1cf84db7281ee0bbee9d7acbf5bfbd776e314fe56; see relay-router-codex-0177-20261213.md.
+          # llm-router main 6934f67 (the merge of #223): the live bbb0897 plus #219 (provider-change notifications; smart-pools
+          # resync on every provider change), #221, #213 (tests), #225 (the usage plugin checks API keys itself, about once a
+          # minute while a key fails; optional setting usage.manualKeyChecks) and #226/#223 (Status page). #220 is already live.
+          # No storage migration. Relay publication 189094; archive
+          # sha256:b572892fc04abcd63fe45b08138311a41dcfa4fcd2f630d92366a0240900d439; see relay-router-main-6934f67-20261214.md.
           # Rollback: revert this change (the previous image
-          # registry.chifor.me/llm-router/router@sha256:feaa36070df5ce54205a70dc16f334a8860b4e9e7c9b5dae80680a1102c5312b, source 3e8d8cb).
-          # Same configuration schema; its 0.156.1 listing takes gpt-6.3-astra off the Codex accounts within 20 s of start.
-          image: registry.chifor.me/llm-router/router@sha256:9f05612e6804f37ac00fef4def0cdb86deeffe5f3800a05140349dadf9c96ed6
+          # registry.chifor.me/llm-router/router@sha256:9f05612e6804f37ac00fef4def0cdb86deeffe5f3800a05140349dadf9c96ed6, source bbb0897).
+          # The previous image starts on what this one writes, usage.manualKeyChecks included (it ignores the setting).
+          image: registry.chifor.me/llm-router/router@sha256:376f22817018e375adedaa64f9d6d4e328c0c501781329675a807b272a2a67bf
           imagePullPolicy: IfNotPresent
           workingDir: /app
           command: [node, dist/apps/router/main.js]
