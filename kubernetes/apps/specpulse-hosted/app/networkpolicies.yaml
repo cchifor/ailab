@@ -46,8 +46,12 @@ spec:
       ports:
         - { protocol: TCP, port: 443 }
 ---
-# Keycloak's 8080 from the app pod (the worker's realm administration and the web's token calls use the private
-# Service). Added here, not in the identity layer, so a later layer's grant never has to exist before its pod does.
+# Keycloak's 8080 from the app pod. Only the provision container's realm administration uses the private Service
+# (http://identity:8080). The web container's token exchange and JWKS fetch use the PUBLIC authority
+# (https://auth.specpulse.ai, hosted/oidc.py), so web still needs the trusted HTTPS route to the authority that
+# phase 3 adds (hostAliases plus egress to the edge proxy); nothing here provides it. This grant admits the pod to the
+# WHOLE 8080 listener, master realm and admin REST API included. Added here, not in the identity layer, so a later
+# layer's grant never has to exist before its pod does.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:

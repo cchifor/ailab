@@ -5,12 +5,16 @@
 #
 # A Job's pod template is immutable, so a re-run is a NEW Job: bump the suffix by hand (install-r2) in a reviewed
 # commit (docs/runbooks/specpulse-hosted.md, "Empty-database bootstrap"). No ttlSecondsAfterFinished: a deleted
-# finished Job would be recreated, and so re-run, by Flux.
+# finished Job would be recreated, and so re-run, by Flux. The force annotation is the repo-wide guard
+# (scripts/pin-image-digests.py --check-job-force-annotations): an unchanged completed Job reconciles without
+# re-running; an edited, immutable template is replaced (so a template edit re-runs the installer: bump the name instead).
 apiVersion: batch/v1
 kind: Job
 metadata:
   name: install-r1
   namespace: specpulse-hosted
+  annotations:
+    kustomize.toolkit.fluxcd.io/force: "enabled"
   labels:
     app.kubernetes.io/name: specpulse-install
     app.kubernetes.io/part-of: specpulse-hosted

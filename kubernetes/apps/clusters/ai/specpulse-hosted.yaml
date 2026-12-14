@@ -42,7 +42,7 @@ metadata:
 spec:
   interval: 10m
   retryInterval: 2m
-  timeout: 15m # image pull + the installer's token round trips; the Job's own activeDeadlineSeconds is 900s
+  timeout: 20m # the Job's activeDeadlineSeconds is 900s: Flux must outlast it to report a terminal Job (5m margin)
   dependsOn:
     - name: specpulse-hosted-identity
   sourceRef:
@@ -65,7 +65,7 @@ metadata:
 spec:
   interval: 10m
   retryInterval: 2m
-  timeout: 15m # two qnap-iscsi volumes to provision and attach, then the image pull and the first start
+  timeout: 20m # above the Deployment's progressDeadlineSeconds (900s): two qnap-iscsi volumes, the image pull, first start
   dependsOn:
     - name: specpulse-hosted-install
   sourceRef:

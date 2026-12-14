@@ -77,8 +77,9 @@ spec:
               valueFrom:
                 secretKeyRef: { name: sp-identity-pg-app, key: password }
             - { name: KC_HOSTNAME, value: "https://auth.specpulse.ai" }
-            # The admin console builds its URLs for a kubectl port-forward to localhost (as the estate Keycloak,
-            # apps/keycloak/keycloak.yaml); no policy admits anyone else, so it has no other path
+            # Shapes the admin console's generated URLs for a kubectl port-forward to localhost (as the estate
+            # Keycloak, apps/keycloak/keycloak.yaml). It is NOT an access restriction: the install Job and the app pod
+            # are admitted to the whole 8080 listener, master realm and admin REST API included
             # (docs/runbooks/specpulse-hosted.md, "Keycloak administration"). Public URLs stay on KC_HOSTNAME.
             - { name: KC_HOSTNAME_ADMIN, value: "http://localhost:8080" }
             - { name: KC_HOSTNAME_STRICT, value: "true" }

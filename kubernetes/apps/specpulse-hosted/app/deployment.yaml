@@ -16,6 +16,9 @@ metadata:
     app.kubernetes.io/part-of: specpulse-hosted
 spec:
   replicas: 1
+  # Cold start on a fresh volume: two qnap-iscsi attaches, the image pull, the prepare container and the startup
+  # probe (36 x 5s = 180s). Explicit, and below the Flux timeout of the app Kustomization (20m).
+  progressDeadlineSeconds: 900
   strategy:
     type: Recreate
   selector:
@@ -26,6 +29,11 @@ spec:
       labels:
         app.kubernetes.io/name: specpulse-hosted
         app.kubernetes.io/part-of: specpulse-hosted
+      annotations:
+        # D5: mounted Secret updates never reach running processes. Bump this in the SAME commit as any edit to the
+        # policy (specpulse-hosted-keys) or the Google credential (specpulse-hosted-google): the changed pod template
+        # makes Flux restart web and provision together. Not a secret; a plain counter.
+        ailab.io/config-revision: "1"
     spec:
       automountServiceAccountToken: false
       securityContext:

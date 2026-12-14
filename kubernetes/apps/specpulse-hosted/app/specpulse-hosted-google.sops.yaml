@@ -3,6 +3,8 @@ kind: Secret
 metadata:
     name: specpulse-hosted-google
     namespace: specpulse-hosted
+    annotations:
+        kustomize.toolkit.fluxcd.io/prune: disabled
 type: Opaque
 stringData:
     google_id: ENC[AES256_GCM,data:RC9WO9ICXDyhXa08dRnhDhGEeNWhqyJf/4CfYMmh5DEKIkYnLtnrE+UsaGJ1W0MJzcVxB3JeWVJ+t0OjeqESzgvQXcjdljOS,iv:WS5/WHY1/3c+MwpYJwHcEawkj/pFNtLKpOA1rpHELaU=,tag:n6YBt/AaWbw2iwQqLJ16dw==,type:str]
@@ -22,8 +24,8 @@ sops:
             WFZ5NnJjQTN1YzliOWhvUUdRUnBZdTQKCS0/2W5dhsIVVtkjBHJaXiyBhcLkBIAy
             UbTgjezvbblxtYdpEP5+W/vGU48+UksCqNfSK1t6GU0wnxvrBdhvKw==
             -----END AGE ENCRYPTED FILE-----
-    lastmodified: "2026-12-14T06:47:28Z"
-    mac: ENC[AES256_GCM,data:CZPVBVhWLgZVOtgEhIcaf6h7e6DuJD9MMn76Arrpl7i2qCoonkD9Mg+ibLXuQ18hwoH9LbnT6gV6RfV/+2inF3FHLDe2XN7mDzr990SvE+nMnc4fNhy+w3Tag3SYY0hTnuRXuzie5xv8NGDge/gVG42T8gn8LzhRQzzx7qtNjUA=,iv:7+QaEqM8H2ItBgRnbX1wyH7QA11vn7VdaW14eYzgb1k=,tag:sdDB9quvLQH2qhcfDvfPCQ==,type:str]
+    lastmodified: "2026-12-14T10:04:20Z"
+    mac: ENC[AES256_GCM,data:5T6QkuYr37PItlHCd6RLnNanXWpCha+4Uz4TPeQoDuyljump4mmKq8lVQarS+n5Z12bd51xI8b1JwneP7E7fpEZ70Z2mEeNMnoH7MJTZUmPmCpcSKNq70d4JByA9ymiJSzzY5oz/lo46LKgVU+KWVS+KFiNjQOU5vMg0UjURfXg=,iv:T2NJOtHCmhJLm9/ir/5Ge7+7/INCnj75vzgLGvKheu4=,tag:zMI2EHvN/r+qLsP+qaE0Hg==,type:str]
     pgp: []
     encrypted_regex: ^(data|stringData)$
     version: 3.9.4
