@@ -978,6 +978,15 @@ class CaptureTests(unittest.TestCase):
         self.assertFalse((staging / "COMPLETE").exists())  # not even the marker was written
         self.assertEqual(capture.sha256_file(staging / "pg.age")[1], 5000)  # no deadline: unchanged behaviour
         self.assertEqual(capture.publish(staging, tmp / "final", time.time() + 60), tmp / "final")
+        # the manifest digest that is printed is read from the STAGED file under the deadline, never after the rename
+        with mock.patch.object(capture, "CHUNK", 1000), mock.patch.object(capture.time, "time", lambda: next(clock)):
+            (tmp / "manifest.age").write_bytes(b"m" * 5000)
+            with self.assertRaises(capture.CaptureError):
+                capture.sha256_file(tmp / "manifest.age", next(clock) + 2)
+        src = (PKG / "cli.py").read_text()
+        self.assertIn('capture.sha256_file(staging / "manifest.age", deadline)', src)
+        self.assertLess(src.index('capture.sha256_file(staging / "manifest.age", deadline)'), src.index("capture.publish(staging, final, deadline)"))
+        self.assertNotIn('sha256_file(final / "manifest.age")', src)
         src = (PKG / "cli.py").read_text()
         self.assertIn("capture.verify_public(staging, artifacts, deadline)", src)
         self.assertIn("capture.publish(staging, final, deadline)", src)

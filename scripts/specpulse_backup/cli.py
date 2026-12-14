@@ -605,8 +605,8 @@ def cmd_backup(args):
                 codes = capture.verify_public(staging, artifacts, deadline)  # public-key only: this NEVER decrypts
                 if codes:
                     return fail(codes)
+                digest, _ = capture.sha256_file(staging / "manifest.age", deadline)  # read under the deadline, BEFORE publication
                 capture.publish(staging, final, deadline)
-                digest, _ = capture.sha256_file(final / "manifest.age")
                 say("PASS captured %s" % stamp, "MANIFEST-SHA256 %s" % digest,
                     "UNVERIFIED until the Drive read-back and a drill pass. Resume now: Keycloak first, then the app.")
                 return 0
