@@ -401,8 +401,8 @@ SP_GUARDED = ["/./healthz", "/x/../healthz", "/healthz;x", "/healthz%2f", "/%2e/
 
 
 class SpecpulseHosts(unittest.TestCase):
-    """specpulse.ai and auth.specpulse.ai (plans/2026-12-14-specpulse-hosted-signin.md, phase 3): staged
-    unpublished in the tunnel, the app's health endpoint refused, Keycloak behind an anchored allowlist."""
+    """specpulse.ai and auth.specpulse.ai (plans/2026-12-14-specpulse-hosted-signin.md, phases 3 and 4): published
+    in the tunnel, the app's health endpoint refused, Keycloak behind an anchored allowlist."""
 
     def setUp(self):
         self.reg = committed()
@@ -423,29 +423,31 @@ class SpecpulseHosts(unittest.TestCase):
             self.assertEqual({k: h.get(k) for k in ("exposure", "edge", "auth", "access_gated", "cluster_access",
                                                      "cluster_dns", "lan_dns", "publish", "uri_guard")},
                              {"exposure": "public", "edge": "tunnel", "auth": "native", "access_gated": False,
-                              "cluster_access": True, "cluster_dns": None, "lan_dns": True, "publish": False,
+                              "cluster_access": True, "cluster_dns": None, "lan_dns": True, "publish": True,
                               "uri_guard": True}, hid)
             self.assertEqual(h["backend"], {"url": url, "forwarded_port": True, "no_store": True}, hid)
             self.assertNotIn("restricted_paths", h)
 
-    def test_unpublished_in_every_switch_position(self):
+    def test_published_only_through_the_tunnel_in_every_switch_position(self):
         for force in (False, True):
             for default in ("tunnel", "direct"):
                 reg = committed()
                 reg["force_tunnel"], reg["edge_default"] = force, default
                 self.assertEqual(render.validate(raw() | {"force_tunnel": force, "edge_default": default}), [])
                 recs = render.dns_records(reg)
-                self.assertNotIn("specpulse-ai", recs)
-                self.assertNotIn("specpulse-ai-auth", recs)
-                self.assertEqual(render.effective_mode(reg, "specpulse-ai"), "tunnel")
+                for hid, name in (("specpulse-ai", "specpulse.ai"), ("specpulse-ai-auth", "auth.specpulse.ai")):
+                    # a proxied CNAME to the tunnel in the zone, never a DNS-only record to the direct target
+                    self.assertEqual({k: recs[hid].get(k) for k in ("zone", "fqdn", "mode", "type", "proxied")},
+                                     {"zone": "specpulse.ai", "fqdn": name, "mode": "tunnel", "type": "CNAME",
+                                      "proxied": True}, (hid, force, default))
+                    self.assertEqual(render.effective_mode(reg, hid), "tunnel")
                 text = render.render_all(reg)
                 start = text.index("http://:8080 {")
                 tunnel = text[start:text.index("\n}\n", start)]
-                self.assertNotIn("specpulse.ai", tunnel)
-                self.assertNotIn("specpulse-hosted", tunnel)
+                self.assertIn("specpulse-hosted", tunnel)  # served on the tunnel listener
                 site = text[text.index("https://specpulse.ai:8443"):]
                 site = site[:site.index("\n}\n")]
-                self.assertEqual(site.count("respond @not_lan_or_cluster 403"), 2)  # never served to the WAN
+                self.assertEqual(site.count("respond @not_lan_or_cluster 403"), 2)  # never served to the WAN directly
 
     def test_cloudflared_routes_them_to_the_tunnel_listener_only(self):
         """Phase 4: each name has exactly one cloudflared rule, with no path, to the proxy's tunnel Service, ahead of the
@@ -462,8 +464,7 @@ class SpecpulseHosts(unittest.TestCase):
         svc = next(d for d in yaml.safe_load_all((ROOT / "kubernetes/apps/apps/edge/proxy/services.yaml").read_text(
             encoding="utf-8")) if d and d["metadata"]["name"] == "edge-proxy-tunnel")
         self.assertEqual([p["port"] for p in svc["spec"]["ports"]], [8080])
-        # while they are unpublished, nothing in the connector carries them past the proxy (its tunnel listener
-        # answers 404 for them)
+        # no unpublished name is carried past the proxy (both are published now; the check still runs)
         self.assertEqual(render.connector_route_problems(self.reg, ingress), [])
 
     def test_the_connector_check_refuses_any_route_to_an_unpublished_name(self):
@@ -473,9 +474,12 @@ class SpecpulseHosts(unittest.TestCase):
         problems = render.connector_route_problems(reg, ingress)
         self.assertEqual(len([p for p in problems if "router.chifor.me" in p]), 1, problems)
         self.assertIn("-> http://llm-router-edge.llm-router.svc.cluster.local:80", problems[0])
-        # the staged names: an exact route, a wildcard, or a catch-all past the proxy (a backend, the proxy's
-        # direct listener, a look-alike of its tunnel Service)
+        # the specpulse.ai names staged unpublished (as in phase 3): an exact route, a wildcard, or a catch-all past
+        # the proxy (a backend, the proxy's direct listener, a look-alike of its tunnel Service)
         reg = committed()
+        for hid in ("specpulse-ai", "specpulse-ai-auth"):
+            reg["hosts"][hid]["publish"] = False
+        self.assertEqual(render.validate(reg), [])
         for rule in ({"hostname": "specpulse.ai", "service": "http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000"},
                      {"hostname": "*.specpulse.ai", "service": "http://x.svc:80"},
                      {"hostname": "AUTH.specpulse.ai", "service": "http://identity.specpulse-hosted.svc.cluster.local:8080"},
