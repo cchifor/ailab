@@ -158,7 +158,9 @@ The registry had three limits:
     restarts, until a good pair replaces it. Before the first good pair, the catch-all site answers that zone's names
     with the base pair and a 404.
   - A broken base pair still blocks every reload, as before, because the reload reads it. Caddy then keeps what it
-    has.
+    has. So does a valid base pair for other names: a new base pair must also cover every name of the base site
+    (every default-zone host, the Caddyfile's generated `# base-names:` line), checked the same way. A pod that
+    starts on such a pair serves it, since Caddy reads the mount itself; `cert-probe` catches that.
   - `cert-probe` checks every name (`PROBE_SNIS`), and the gauges and alerts carry the certificate or the SNI.
   - `scripts/tests/edge_runtime.py` checks the exact fingerprints served in three cases: a wildcard renewal while the
     other pair is broken or missing, a cold start without the other Secret, and a Caddy restart on the staged copy.

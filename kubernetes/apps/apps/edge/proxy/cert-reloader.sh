@@ -8,7 +8,11 @@
 #
 # Two kinds of pair (ADR 0040, amendment 2026-12-14; docs/standards/edge-ingress.md, section 6):
 #   - the BASE pair (BASE_CERTIFICATE, edge-wildcard: *.chifor.me). The Caddyfile reads it from its mount, as it
-#     always has; its Secret is required, and what Caddy has loaded is its last known good copy.
+#     always has; its Secret is required, and what Caddy has loaded is its last known good copy. A new base pair is
+#     loaded only if it loads, pairs, and covers every name of the base site (the Caddyfile's `# base-names:` line,
+#     every default-zone host): a valid pair for another domain is refused, and Caddy keeps the pair it has. (A pod
+#     that STARTS on such a pair serves it from the start, as before: Caddy reads the mount itself; cert-probe's
+#     per-name check is what catches that.)
 #   - every OTHER pair (specpulse-ai). Caddy never reads its mount, which is optional (the Secret may not exist
 #     yet). Its site is a file of its own, $SITES_SRC/site-<certificate>.caddy, that reads
 #     $STAGED_DIR/<certificate>.pem; the Caddyfile imports $STAGED_DIR/sites/*.caddy. This loop validates such a
@@ -86,6 +90,12 @@ pair_ok() {
 	caddy validate --config "$WORK/pair.caddyfile" --adapter caddyfile >/dev/null 2>&1
 }
 
+# base_names: the names the base pair must cover, the Caddyfile's `# base-names:` line (render.py writes it: every
+# default-zone host; scripts/tests/test_edge_render.py holds it to the registry)
+base_names() {
+	sed -n 's/^# base-names: //p' "$CONFIG" | head -1
+}
+
 # site_names <certificate>: the names the zone's site serves, from its address line, which render.py writes as
 # `https://<name>:8443, https://<name>:8443 {` (scripts/tests/test_edge_render.py holds it to that); nothing when
 # the site file is missing
@@ -95,24 +105,24 @@ site_names() {
 		sed -n 's#^https://\([^:/]*\):8443$#\1#p'
 }
 
-# names_ok <certificate> <pem>: does the pair's certificate cover EVERY name its site serves? Checked the way a
+# names_ok <pem> <names>: does the pair's certificate cover EVERY one of the names? Checked the way a
 # client checks it, by Go's own TLS verification: a throwaway Caddy (no admin API, localhost only) serves the pair,
 # and a reverse proxy beside it fetches one route per name with that name as the server name, trusting only the
 # pair's own certificates. Go accepts a leaf that is itself in the trust pool, and still checks the name and the
 # validity period; Caddy's server side also refuses a name the certificate does not cover. Sets `uncovered`.
 names_ok() {
 	uncovered=""
-	names=$(site_names "$1")
+	names=$2
 	if [ -z "$names" ]; then
-		uncovered=" (no names: $SITES_SRC/site-$1.caddy is missing or unreadable)"
+		uncovered=" (no names to check: the site file, or the Caddyfile's base-names line, is missing)"
 		return 1
 	fi
 	vet="$WORK/vet"
 	rm -rf "$vet" && mkdir -p "$vet" || return 1
-	sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' "$2" >"$vet/trust.pem"
+	sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' "$1" >"$vet/trust.pem"
 	{
 		printf '{\n\tadmin off\n\tauto_https off\n\tpersist_config off\n\tstorage file_system %s/data\n}\n' "$vet"
-		printf 'https://%s {\n\ttls %s %s\n\trespond "covered" 200\n}\n' "$VET_TLS" "$2" "$2"
+		printf 'https://%s {\n\ttls %s %s\n\trespond "covered" 200\n}\n' "$VET_TLS" "$1" "$1"
 		printf 'http://%s {\n\trespond /ready "ready" 200\n' "$VET_HTTP"
 		i=0
 		for n in $names; do
@@ -186,12 +196,22 @@ one_pass() {
 		snapshot "$cert" "$dir" && m=$(sha256sum "$WORK/$cert.pem" | cut -d' ' -f1)
 		mounted="$mounted $cert=$m"
 		if [ "$cert" = "$BASE" ]; then
-			if [ "$m" = "$(entry "$loaded" "$cert")" ] || { [ "$m" != absent ] && pair_ok "$WORK/$cert.pem"; }; then
+			why=""
+			if [ "$m" = "$(entry "$loaded" "$cert")" ]; then
+				:
+			elif [ "$m" = absent ]; then
+				why="is missing"
+			elif ! pair_ok "$WORK/$cert.pem"; then
+				why="does not load"
+			elif ! names_ok "$WORK/$cert.pem" "$(base_names)"; then
+				why="does not cover every name of the base site:$uncovered"
+			fi
+			if [ -z "$why" ]; then
 				want="$want $cert=$m"
 			else
 				invalid=$((invalid + 1))
 				base_ok=0
-				echo "cert-reloader: the base pair $cert ($dir) is missing or does not load; nothing is reloaded until it does, and Caddy keeps what it has"
+				echo "cert-reloader: the base pair $cert ($dir) $why; nothing is reloaded until it is fixed, and Caddy keeps what it has"
 			fi
 			rm -f "$WORK/$cert.pem"
 			continue
@@ -206,7 +226,7 @@ one_pass() {
 			elif ! pair_ok "$WORK/$cert.pem"; then
 				invalid=$((invalid + 1))
 				echo "cert-reloader: $cert ($dir) does not load; $kept"
-			elif ! names_ok "$cert" "$WORK/$cert.pem"; then
+			elif ! names_ok "$WORK/$cert.pem" "$(site_names "$cert")"; then
 				invalid=$((invalid + 1))
 				echo "cert-reloader: $cert ($dir) does not cover every name of its site:$uncovered; $kept"
 			elif mv -f "$WORK/$cert.pem" "$STAGED/$cert.pem"; then

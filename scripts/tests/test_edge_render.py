@@ -680,9 +680,25 @@ class Certificates(unittest.TestCase):
             for a in got:
                 self.assertRegex(a, r"^https://[^:/ ]+:8443$")
         sh = (ROOT / "kubernetes/apps/apps/edge/proxy/cert-reloader.sh").read_text(encoding="utf-8")
-        self.assertIn('elif ! names_ok "$cert" "$WORK/$cert.pem"; then', sh)
+        self.assertIn('elif ! names_ok "$WORK/$cert.pem" "$(site_names "$cert")"; then', sh)
         self.assertIn("tls_server_name %s", sh)
         self.assertIn("tls_trust_pool file %s/trust.pem", sh)
+
+    def test_the_base_pair_must_cover_every_default_zone_host(self):
+        # the Caddyfile's one `# base-names:` line, which cert-reloader.sh base_names() reads, lists exactly the
+        # default zone's hosts; the reloader refuses a new base pair that does not cover each
+        for reg in (committed(), zoned(committed())):
+            text = render.render(reg)
+            lines = [ln for ln in text.splitlines() if ln.startswith(render.BASE_NAMES_MARK)]
+            self.assertEqual(len(lines), 1)
+            want = sorted(render.fqdn(reg, h) for h in reg["hosts"] if render.zone_of(reg, h) == reg["zone"])
+            self.assertEqual(sorted(lines[0][len(render.BASE_NAMES_MARK):].split(" ")), want)
+            self.assertIn("router.chifor.me", want)
+            self.assertNotIn("specpulse.ai", want)
+        self.assertEqual(render.BASE_NAMES_MARK, "# base-names: ")
+        sh = (ROOT / "kubernetes/apps/apps/edge/proxy/cert-reloader.sh").read_text(encoding="utf-8")
+        self.assertIn("sed -n 's/^# base-names: //p' \"$CONFIG\"", sh)
+        self.assertIn('elif ! names_ok "$WORK/$cert.pem" "$(base_names)"; then', sh)
 
     def test_check_refuses_a_site_file_the_registry_does_not_render(self):
         import tempfile

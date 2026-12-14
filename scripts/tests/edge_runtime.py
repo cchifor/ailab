@@ -1082,6 +1082,14 @@ def check_reloader(fx, reg):
     (fx.work / "certs" / "tls.crt").write_text("-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n")
     time.sleep(4)
     failures += check("malformed pair kept out", served_fingerprint() == loaded)
+    # a VALID base pair for another domain: refused like a broken one, the previous wildcard still served for every
+    # name (without the check it would load within a pass or two: RELOAD_INTERVAL is 1 here)
+    wrong = renew_as(fx, "edge-wildcard", "otherdomain", "*.other.example", ("other.example",))
+    time.sleep(4)
+    failures += check("a valid base pair for another domain is kept out, the previous wildcard served",
+                      served_fingerprint() == loaded and served_fingerprint("edge-canary.chifor.me") == loaded
+                      and served_fingerprint() != wrong and gauge(fx, "edge-wildcard", 1),
+                      f"served {served_fingerprint()[:12]} (want {loaded[:12]}, refused {wrong[:12]})")
     good = renew(fx, "edge-wildcard", "good")
     failures += check("valid renewal served after repair",
                       wait_for(lambda: served_fingerprint() == good) and wait_for(lambda: gauge(fx, "edge-wildcard", 0)))

@@ -44,6 +44,7 @@ LAN_HOSTS_OUTPUT = ROOT / "kubernetes/edge/lan-hosts.json"
 # whose pair is missing, stuck or broken is not served, and never stops the default zone's site from loading or
 # renewing (ADR 0040, amendment 2026-12-14; docs/standards/edge-ingress.md, section 6).
 STAGED_DIR = "/certs-staged"
+BASE_NAMES_MARK = "# base-names: "  # the Caddyfile line cert-reloader.sh base_names() reads
 SITE_IMPORT = f"import {STAGED_DIR}/sites/*.caddy"
 
 AUTHELIA = "authelia.auth.svc.cluster.local:9091"
@@ -870,8 +871,13 @@ def render(reg: dict, profile: dict | None = None) -> str:
     # :8443 direct, the default zone: the catch-all site (`https://:8443`: no SNI, or a name no active site lists,
     # gets its pair, and an unknown Host its 404), reading its pair from its Secret mount as it always has.
     z = reg["zones"][reg["zone"]]
+    base = [n for n in names if zone_of(reg, n) == reg["zone"]]
+    # the names the base pair must cover, one line cert-reloader.sh reads (base_names): it refuses a base pair that
+    # does not cover each of them, so a valid pair for another domain never replaces the working one
+    w("# The base pair's names: cert-reloader.sh loads a new base pair only if it covers every one.")
+    w(BASE_NAMES_MARK + " ".join(fqdn(reg, n) for n in base))
     o.extend(_direct_site(reg, "https://:8443", (f"{z['cert_dir']}/tls.crt", f"{z['cert_dir']}/tls.key"),
-                          [n for n in names if zone_of(reg, n) == reg["zone"]], lan, admin, profile))
+                          base, lan, admin, profile))
     # Every other zone's :8443 site (render_sites) names its hosts, so Caddy selects that zone's pair by SNI; routing
     # and trust follow Host and the TCP peer as before. It is imported only while its pointer exists (STAGED_DIR).
     w("# The other registry zones' :8443 sites (site-<certificate>.caddy beside this file): cert-reloader.sh writes")

@@ -305,7 +305,9 @@ One Certificate per registry zone renews through cert-manager:
   and only in `cert-reloader`.
 
 Caddy picks the pair by SNI. The `cert-reloader` sidecar (`CERT_PAIRS`) judges each pair on its own:
-- The base pair is reloaded within 5 minutes of a valid new one.
+- The base pair is reloaded within 5 minutes of a valid new one. Valid means it loads, pairs, and covers every
+  default-zone host: the names on the Caddyfile's generated `# base-names:` line, checked the same way as below. A
+  base pair for other names is refused like a broken one, and the reloader's log names what it does not cover.
 - Another zone's pair is validated alone and staged in `/certs-staged`, an in-memory emptyDir. The pair must load and
   pair, and its certificate must cover every name of the zone's site. The second check is made by Go's TLS
   verification through a throwaway Caddy on 127.0.0.1:2443/2080. Only then is the zone's site file

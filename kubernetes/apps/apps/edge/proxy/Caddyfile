@@ -95,6 +95,8 @@
 	}
 }
 
+# The base pair's names: cert-reloader.sh loads a new base pair only if it covers every one.
+# base-names: alertmanager.chifor.me api.chifor.me chat.chifor.me dsh.chifor.me dw1.chifor.me dw2.chifor.me dw3.chifor.me dw4.chifor.me edge-canary.chifor.me git.chifor.me grafana.chifor.me home.chifor.me hubble.chifor.me id.chifor.me k8s.chifor.me muse.chifor.me ntfy.chifor.me openbao.chifor.me pi.chifor.me prometheus.chifor.me proxmox.chifor.me qnap.chifor.me relay.chifor.me router.chifor.me search.chifor.me specpulse.chifor.me sso.chifor.me status.chifor.me trueswarm.chifor.me vault.chifor.me
 https://:8443 {
 	tls /certs/tls.crt /certs/tls.key
 	import edge_log
