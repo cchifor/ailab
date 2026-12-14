@@ -3,9 +3,12 @@
 # port 8080 yet (networkpolicies.yaml). `KC_BOOTSTRAP_ADMIN_*` is retired by a later commit once the phase 2 install
 # Job has run (plan, "Bootstrap retirement").
 #
-# Cold-start budget: the init wait is at most 300 x 2s = 600s (CNPG initdb plus the standby join), the startupProbe
-# 90 x 5s = 450s (`kc.sh start` builds on first start, then migrates the schema). progressDeadlineSeconds 1200 covers
-# both with margin; the Flux Kustomization timeout (30m) covers that plus the CNPG cold start.
+# Cold-start budget: the init wait ends at a 600s wall-clock deadline (CNPG initdb plus the standby join); one attempt
+# is bounded by -t 2 and followed by a 2s sleep, so it ends by ~605s even against a blackholed address. The
+# startupProbe is 90 x 5s = 450s (`kc.sh start` builds on first start, then migrates the schema). 605 + 450 = 1055s;
+# progressDeadlineSeconds 1200 leaves ~145s for scheduling and the image pulls. An init container that gives up is
+# restarted by the kubelet with a backoff, which is not progress, so the Deployment is then reported as failed. The Flux
+# Kustomization timeout (30m) covers all of that plus the CNPG cold start.
 apiVersion: apps/v1
 kind: Deployment
 metadata:
@@ -36,16 +39,17 @@ spec:
           type: RuntimeDefault
       initContainers:
         - name: wait-for-db
-          # Same pinned image as the other postgres clients in this repo; only pg_isready is used.
+          # Same pinned image as the other postgres clients in this repo; only pg_isready is used (smoke-tested as uid 1000).
           image: docker.io/library/postgres:17.12-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
           command:
             - sh
             - -c
             - |
-              i=0
-              while [ "$i" -lt 300 ]; do
-                pg_isready -h sp-identity-pg-rw -p 5432 -t 2 && exit 0
-                i=$((i + 1))
+              end=$(( $(date +%s) + 600 ))
+              while [ "$(date +%s)" -lt "$end" ]; do
+                # -U and -d are required: uid 1000 has no passwd entry in this image, and without them libpq finds
+                # no user name and pg_isready exits 3 against a healthy server. No credentials are sent.
+                pg_isready -h sp-identity-pg-rw -p 5432 -U identity -d identity -t 2 && exit 0
                 sleep 2
               done
               echo "sp-identity-pg-rw:5432 not ready after 600s" >&2
@@ -63,7 +67,7 @@ spec:
             limits: { memory: 64Mi }
       containers:
         - name: keycloak
-          image: quay.io/keycloak/keycloak@sha256:37dbaf6f0722c9ec246335f36e1ef8b2e6cb960f7c27e0d8c615121a3d475a85 # 26.7.5
+          image: quay.io/keycloak/keycloak:26.7.5@sha256:37dbaf6f0722c9ec246335f36e1ef8b2e6cb960f7c27e0d8c615121a3d475a85
           args: ["start"]
           env:
             - { name: KC_DB, value: postgres }
@@ -80,6 +84,9 @@ spec:
             # NetworkPolicy instead. A full-URL strict hostname means forwarded headers cannot change the issuer.
             - { name: KC_PROXY_TRUSTED_ADDRESSES, value: "10.244.0.0/16" }
             - { name: KC_HEALTH_ENABLED, value: "true" }
+            # Without metrics, /health/ready does not include the database connection-pool check, so readiness could
+            # not see a lost database after a switchover. Port 9000 stays private (not in the Service, no ingress grant).
+            - { name: KC_METRICS_ENABLED, value: "true" }
             - { name: KC_HTTP_ACCESS_LOG_ENABLED, value: "false" }
             - { name: KC_LOG_LEVEL, value: error }
             - { name: KC_BOOTSTRAP_ADMIN_CLIENT_ID, value: sp-install }
