@@ -1193,8 +1193,10 @@ The empty-database bootstrap and the bootstrap-admin procedure in this runbook a
 
 **Residuals:** the identity is on the clipboard during a drill; one site holds the NAS and the workstation, so Drive is the
 only off-site copy; the recovery point is the last ACCEPTED run; Windows paging and host egress are uncontrolled; the SOPS
-age key is not escrowed by this work. The recurring schedule and its alerts are a PHASE 4 PREREQUISITE (before DNS
-publication) and are not built here.
+age key is not escrowed by this work. The recurring schedule and its alerts are not built here. The plan made them a
+phase 4 prerequisite, but the owner decided on 2026-12-14 ("Public now", 16:3xZ, in the operator session) that
+publication does not wait for phase 2.5. They follow phase 4, and sign-ups before the first verified backup are at
+risk, as the owner accepted. The record is phase 4, step 4 ("Gates for the flip PR": no backup gate).
 
 ## Keycloak administration
 
