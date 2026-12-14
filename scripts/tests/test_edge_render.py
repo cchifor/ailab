@@ -34,7 +34,8 @@ INTENDED = {
     # manifest (apps/edge/cloudflared.yaml), not in the October fixture.
     "pi": "new",
     # new (2026-12-14, plans/2026-12-14-specpulse-hosted-signin.md): hosted SpecPulse at specpulse.ai and its
-    # Keycloak at auth.specpulse.ai, staged unpublished (publish: false, no cloudflared route until phase 4).
+    # Keycloak at auth.specpulse.ai; cloudflared routes both to the proxy's tunnel listener (phase 4), not in the
+    # October fixture.
     "specpulse-ai": "new",
     "specpulse-ai-auth": "new",
 }
@@ -446,10 +447,25 @@ class SpecpulseHosts(unittest.TestCase):
                 site = site[:site.index("\n}\n")]
                 self.assertEqual(site.count("respond @not_lan_or_cluster 403"), 2)  # never served to the WAN
 
-    def test_cloudflared_has_no_route_for_them(self):
-        text = (ROOT / "kubernetes/apps/apps/edge/cloudflared.yaml").read_text(encoding="utf-8")
-        self.assertNotIn("specpulse.ai", text)
-        self.assertEqual(render.connector_route_problems(self.reg, cloudflared_ingress()), [])
+    def test_cloudflared_routes_them_to_the_tunnel_listener_only(self):
+        """Phase 4: each name has exactly one cloudflared rule, with no path, to the proxy's tunnel Service, ahead of the
+        catch-all 404. (The connector config revision is bumped with any ingress change: a static ConfigMap rolls no
+        connector by itself, cloudflared.yaml.)"""
+        ingress = cloudflared_ingress()
+        self.assertEqual(ingress[-1], {"service": "http_status:404"})
+        for name in ("specpulse.ai", "auth.specpulse.ai"):
+            rules = [r for r in ingress if r.get("hostname") == name]
+            self.assertEqual(rules, [{"hostname": name, "service": render.TUNNEL_LISTENER}], name)
+        self.assertFalse([r for r in ingress if "specpulse.ai" in r.get("hostname", "") and r["hostname"] not in
+                          ("specpulse.ai", "auth.specpulse.ai")])
+        # the tunnel Service is the proxy's 8080 listener
+        svc = next(d for d in yaml.safe_load_all((ROOT / "kubernetes/apps/apps/edge/proxy/services.yaml").read_text(
+            encoding="utf-8")) if d and d["metadata"]["name"] == "edge-proxy-tunnel")
+        self.assertEqual([p["port"] for p in svc["spec"]["ports"]], [8080])
+        # while they are unpublished, nothing in the connector carries them past the proxy (its tunnel listener
+        # answers 404 for them)
+        self.assertEqual(render.connector_route_problems(self.reg, ingress), [])
+
 
     def test_the_connector_check_refuses_any_route_to_an_unpublished_name(self):
         reg, ingress = committed(), cloudflared_ingress()
