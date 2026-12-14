@@ -1107,6 +1107,29 @@ class SpecpulseZoneSettings(unittest.TestCase):
                       "null) == local.specpulse_auth_start_limit.mitigation",
                       "ratelimit_characteristics = (try(sort(local.specpulse_live_rule.ratelimit.ratelimit.characteristics), "
                       "null) == sort(local.specpulse_auth_start_characteristics))",
+                      # and nothing else set that changes what a rule does: no other parameter, credential check or
+                      # rate-limit field (unset is null or empty; an object counts only if a field of it is set)
+                      '"${k}_params_reviewed_only" = (join(",", try(sort([for p, v in '
+                      "local.specpulse_live_rule[k].action_parameters : p if v != null && try(length(v) > 0, true) && "
+                      "try(anytrue([for x in values(v) : x != null]), true) ]), [])) == "
+                      "local.specpulse_reviewed_parameters[k])",
+                      '"${k}_no_credential_check" = length(try([for f, v in '
+                      'local.specpulse_live_rule[k].exposed_credential_check : f if v != null && v != ""], [])) == 0',
+                      '{ for k in ["cache", "config"] : "${k}_no_ratelimit" => length(try([for f, v in '
+                      "local.specpulse_live_rule[k].ratelimit : f if v != null && v != false && v != 0 && "
+                      "try(length(v) > 0, true)], [])) == 0 }",
+                      'ratelimit_fields_reviewed_only = (join(",", try(sort([for p, v in '
+                      'local.specpulse_live_rule.ratelimit.ratelimit : p if p != "counting_expression" && v != null && '
+                      "v != false && v != 0 && try(length(v) > 0, true)]), [])) == local.specpulse_ratelimit_fields)",
+                      'ratelimit_counting_expression = contains(["", '
+                      'trimspace(replace(local.specpulse_rulesets.ratelimit.expression, "/\\\\s+/", " "))], '
+                      'trimspace(replace(try(coalesce(local.specpulse_live_rule.ratelimit.ratelimit.counting_expression), '
+                      '""), "/\\\\s+/", " ")))',
+                      'cache = join(",", sort(keys(local.specpulse_cache_parameters)))',
+                      'config = join(",", sort(keys(local.specpulse_config_parameters)))',
+                      'ratelimit = ""',
+                      'specpulse_ratelimit_fields = join(",", ["characteristics", "mitigation_timeout", "period", '
+                      '"requests_per_period"])',
                       "specpulse_live_failing = sort([for name, ok in local.specpulse_live_checks : name if !ok])",
                       "specpulse_zone_live = length(local.specpulse_records) > 0 && "
                       "length(local.specpulse_live_failing) == 0"):
@@ -1115,7 +1138,10 @@ class SpecpulseZoneSettings(unittest.TestCase):
         self.assertIn('whose settings are not live, failing: ${join(", ", local.specpulse_live_failing)}', dns)
         # and the parameters checked are the ones the rulesets set
         self.assertIn("specpulse_cache_parameters = { cache = false }", self.tf)
-        # no resource reference: a chifor.me record's plan never pulls in this zone's resources
+        # no resource reference: a plan targeted at a chifor.me record never takes this zone's resources along. It
+        # does take the data sources (each record's guard refers to the check), so once the zone has a record that
+        # plan reads the zone, and a read that fails fails it (cloudflare_dns_guards.py,
+        # published-read-fails-other-record)
         live = self.tf[self.tf.index("  specpulse_live_entrypoints = "):self.tf.index('data "cloudflare_bot_management"')]
         self.assertIn('output "specpulse_zone_live" {', live)  # the diagnostics, null until the zone has a record
         self.assertNotRegex(live, r"(?<!data\.)\bcloudflare_(ruleset|bot_management)\.specpulse")

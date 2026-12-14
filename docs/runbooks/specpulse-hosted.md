@@ -524,12 +524,23 @@ The zone settings and the records never share a plan. `dns.tf` refuses a `specpu
 settings are already live: Bot Fight Mode and JS detections off, the zone's entrypoints exactly the three of
 `specpulse-zone.tf`, and each holding exactly its one reviewed rule, enabled, with the reviewed action, expression
 and parameters: the cache rule's bypass (`cache` false), each of the configuration rule's five settings, and the
-rate limit's period, threshold, timeout and characteristics. It reads them from Cloudflare at plan time
-(`local.specpulse_zone_live`). So a plan that would create the records together with the settings, or without
-them, fails, whatever it targets. Each check has a name (`local.specpulse_live_checks`), and the refusal lists the
+rate limit's period, threshold, timeout and characteristics. And nothing else set that changes what a rule does:
+no other parameter, such as an `ssl` override or a custom response on the rate limit's block
+(`<rule>_params_reviewed_only`); no other rate-limit field, such as counting only the requests that reach the origin,
+or a score (`ratelimit_fields_reviewed_only`); no counting expression other than the rule's own
+(`ratelimit_counting_expression`); no credential check (`<rule>_no_credential_check`); and no rate limit on the
+cache or the configuration rule (`<rule>_no_ratelimit`). Unset is null or empty, and, for the rate limit's optional
+fields, also `false` or `0`: what a provider may return for a field the API leaves out. Out of scope, because none
+of them changes what a rule does to a request: a rule's id, `ref`, description and categories, which are labels,
+and `logging`, which only decides whether a match is logged. If a provider version returns some other value for a
+field that is not set, the check fails closed: the refusal names it, and the step 5 plan stops. That is a STOP, for
+a reviewed change to `specpulse-zone.tf` that admits the value, never a change to the zone. The module reads all
+this from Cloudflare at plan time (`local.specpulse_zone_live`). So a plan that would create the records together
+with the settings, or without them, fails, whatever it targets. Each check has a name (`local.specpulse_live_checks`), and the refusal lists the
 ones that failed: `... whose settings are not live, failing: config_param_bic (...)`.
-`scripts/tests/cloudflare_dns_guards.py` plans both, and an empty entrypoint, a disabled, changed or extra rule, the
-cache rule caching, and the browser check on. Each expression is compared with its whitespace collapsed.
+`scripts/tests/cloudflare_dns_guards.py` plans both. It also plans an empty entrypoint, and a disabled, changed or
+extra rule. It plans the cache rule caching, the browser check on, and each extra parameter or field above. Each
+expression is compared with its whitespace collapsed.
 
 1. **The preparation PR merged, Flux reconciled, both names unpublished.** The operator's main checkout is at the
    merge commit, and neither name is published: `jq '[.records[] | select(.zone == "specpulse.ai")] | length'
@@ -644,7 +655,9 @@ cache rule caching, and the browser check on. Each expression is compared with i
      The configuration rule is `set_config`, with Browser Integrity Check, email obfuscation, Automatic HTTPS
      Rewrites and Rocket Loader off, and the security level `essentially_off`. Both are on the authentication
      paths' expression. The rate limit is `block` on `(http.request.uri.path eq "/auth/start")`, 5 requests per 10
-     s per `cf.colo.id` and `ip.src`, blocking for 10 s;
+     s per `cf.colo.id` and `ip.src`, blocking for 10 s. Nothing else is set: no other `action_parameters` key (the
+     block has none), no `exposed_credential_check`, no `ratelimit` on the cache or configuration rule, and in the
+     rate limit no `requests_to_origin: true`, no score, and no `counting_expression` other than the rule's own;
    - neither name has a record.
 
    Then take stock of what else can challenge a request. The configuration rule turns off Browser Integrity Check
@@ -742,7 +755,9 @@ cache rule caching, and the browser check on. Each expression is compared with i
    difference, or the apply does not follow the plan within minutes, discard the plan (`rm
    "$plan_dir/phase4-dns.tfplan"`), find what changed, and start again from the first readback. A plan refused with
    "whose settings are not live" means step 2 is not done, or has been undone: its error names the failing checks.
-   Go back to step 2. A read the token is not allowed fails the plan, and never passes it. If the apply stops partway
+   Go back to step 2. The exception is a check that `settled.json` contradicts: the zone holds the reviewed values,
+   but the provider returns some other value for a field that is not set. That is a STOP, for a reviewed change (the
+   zone paragraph above). A read the token is not allowed fails the plan, and never passes it. If the apply stops partway
    (one record created), roll back with step 7, which removes exactly the records that exist.
 6. **From outside the LAN** (a phone hotspot):
    - `curl -sI https://specpulse.ai/` answers 303 to `/login`, on a Cloudflare certificate;
@@ -937,6 +952,13 @@ cache rule caching, and the browser check on. Each expression is compared with i
    - through Cloudflare, each name that has a record answers 404, because the tunnel listener refuses both names
      again: `curl -s -o /dev/null -w '%{http_code}\n'` of `https://specpulse.ai/`, and of the `sp-login` discovery
      URL on `auth.specpulse.ai`;
+   - update the operator's main checkout to the revert's merge commit before any plan: `git fetch`, then `git
+     checkout <the revert's merge commit>` (`git log -1` names it). There, `python scripts/edge/render.py --check`
+     passes, and `jq '[.records[] | select(.zone == "specpulse.ai")] | length' kubernetes/edge/dns-records.json`
+     prints `0`: neither name has a record in the artifact any more. Only that checkout's targeted plan destroys the
+     records. In the flip's checkout the same targets plan no change. With no `specpulse.ai` record, no plan there
+     reads the zone's settings, so the destroy plan does not depend on those reads ("After step 6", below). Once the
+     rollback is done, `git checkout main` and `git pull --ff-only` put the checkout back on main;
    - take stock, state against Cloudflare: `tofu state list | grep 'cloudflare_dns_record.edge\["specpulse-ai'`, and
      `readback "$plan_dir/rollback.json"`, whose last two documents are the two names' records. A record in
      Cloudflare with no resource in state, or one whose id is not the `id` of `tofu state show`, is a STOP: the
@@ -963,7 +985,13 @@ records in `specpulse.ai`, so every plan of `kubernetes/infra/cloudflare` reads 
 Cloudflare and checks them (`local.specpulse_live_checks`). Any drift in the zone blocks plans that have nothing to
 do with it: a dashboard edit, a changed or extra rule, a new entrypoint, Bot Fight Mode back on. Every untargeted
 plan of the module then fails, `chifor.me`'s records included, until the drift is undone. A plan targeted at a
-`chifor.me` record does not read the zone, and still runs. To see what failed:
+`chifor.me` record still passes under drift, but it reads the zone too. Each record's guard refers to the check, so
+`-target` takes the zone's reads along, and a read that fails fails that plan as well. Its error is then the
+provider's, on `data.cloudflare_bot_management.specpulse_live` or a `cloudflare_ruleset(s)` read, not the refusal.
+Fix the read, not the plan: restore the token's `specpulse.ai` permissions for Bot Management, Cache Rules, Config
+Rules and Zone WAF (step 2's list, `providers.tf`), or plan again once the API answers. Step 7's destroy plan does not depend on those reads. It runs from the revert's
+checkout, which has no `specpulse.ai` record, so no plan there reads the zone's settings. `cloudflare_dns_guards.py`
+plans both cases: `published-read-fails-other-record` and `unpublished-read-fails-other-record`. To see what failed:
 - the error names the failing checks: `<record> is in zone specpulse.ai, whose settings are not live, failing:
   <check names> (...)`. A name is the entrypoint and what was compared: `entrypoints_exact`, `bot_fight_mode_off`,
   `ratelimit_enabled`, `ratelimit_expression`, `config_param_bic`, and so on;

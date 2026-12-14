@@ -93,11 +93,16 @@ while both hosts are still `publish: false`, then again from outside after publi
 (`local.specpulse_live_checks`). Any drift there blocks plans that have nothing to do with it: a dashboard edit, a
 changed or extra rule, a new entrypoint, Bot Fight Mode back on. Every untargeted plan then fails, `chifor.me`'s
 records included, with `<record> is in zone specpulse.ai, whose settings are not live, failing: <check names>`. A
-plan targeted at a `chifor.me` record does not read the zone, and still runs. To see what failed, read the names
-in the error, then take the runbook's `readback` and compare it with phase 4, step 3's values. A plan that passes
-shows the checks and the live rules as the output `specpulse_zone_live`. To clear the drift, run phase 4, step 2's
-targeted, saved settings plan again: its `tofu show` holds only the settings that drifted. Apply it, then read back
-as in step 3. An entrypoint the module does not declare is not cleared that way: it is a STOP, for a reviewed
+plan targeted at a `chifor.me` record still passes under drift, but it reads the zone too: each record's guard
+refers to the check, so `-target` takes the zone's reads along. A read that fails fails it as well, with the
+provider's error on `data.cloudflare_bot_management.specpulse_live` or a `cloudflare_ruleset(s)` read. Then fix
+the read, not the plan: the token lost a read permission (restore the zone's `Bot Management`, `Cache Rules`,
+`Config Rules` and `Zone WAF` permissions, `providers.tf`), or the API failed (plan again once it answers). With no
+`specpulse.ai` record in `dns-records.json` (before the flip, and after its rollback), no plan reads the zone. To
+see what failed, read the names in the error, then take the runbook's `readback` and compare it with phase 4, step
+3's values. A plan that passes shows the checks and the live rules as the output `specpulse_zone_live`. To clear
+the drift, run phase 4, step 2's targeted, saved settings plan again: its `tofu show` holds only the settings that
+drifted. Apply it, then read back as in step 3. An entrypoint the module does not declare is not cleared that way: it is a STOP, for a reviewed
 migration (above).
 
 ## DNS

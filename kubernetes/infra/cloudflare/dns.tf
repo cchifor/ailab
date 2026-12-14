@@ -182,8 +182,10 @@ resource "cloudflare_dns_record" "edge" {
     }
     # a specpulse.ai record only once that zone's settings are LIVE (specpulse-zone.tf, local.specpulse_zone_live):
     # Bot Fight Mode off and exactly the cache, configuration and rate-limiting entrypoints, each holding exactly its
-    # reviewed rule, enabled. Checked against
-    # Cloudflare at plan time, so a plan that would create the record together with the settings is refused.
+    # reviewed rule, enabled, and nothing else set. Checked against Cloudflare at plan time, so a plan that would
+    # create the record together with the settings is refused. Every instance refers to the check, so once the zone
+    # has a record, a plan targeted at any record (a chifor.me one too) reads the zone: drift does not fail a
+    # chifor.me record's plan, but a read that fails does.
     precondition {
       condition     = try(each.value.zone, local.edge_dns.zone) != "specpulse.ai" || local.specpulse_zone_live
       error_message = "${each.key} is in zone specpulse.ai, whose settings are not live, failing: ${join(", ", local.specpulse_live_failing)} (specpulse-zone.tf, local.specpulse_live_checks: Bot Fight Mode, JS detections, the zone's entrypoints, and each entrypoint's one reviewed rule and its parameters). Apply specpulse-zone.tf on its own first and read it back (docs/runbooks/specpulse-hosted.md, phase 4, steps 2 and 3). A plan that creates this record together with the zone settings is refused."

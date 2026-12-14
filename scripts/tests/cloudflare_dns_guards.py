@@ -28,10 +28,25 @@ specpulse-zone.tf's specpulse_zone_live), read through the provider's data sourc
                         second rule, the cache rule caching, or the configuration rule's browser check on: each
                         refused, in the plan and in a plan targeted at the record, the refusal naming exactly the
                         failing checks (local.specpulse_live_checks);
+  published-rule-ssl-override / -block-response / -counting-expression / -requests-to-origin  every reviewed value
+                        in place, and one parameter or field more that changes what the rule does: an `ssl` override
+                        in the configuration rule, a custom response on the rate limit's block, the rate limit
+                        counting another expression, or counting only requests that reach the origin. Refused the
+                        same way, in both plans, each by its one check;
+  published-rule-credential-check / -config-ratelimit  a credential check on the cache rule, a rate limit on the
+                        configuration rule: refused;
   published-rule-expression  the rate limit on another path: refused, naming ratelimit_expression;
   published-rule-reformatted  the cache rule's expression with other whitespace: the plan succeeds;
+  published-rule-defaults  the unset values a provider may return (the rate limit's optional fields false, 0 or
+                        empty, its counting expression the rule's own, a parameter object with no field set): both
+                        plans succeed;
   published-not-live-other-record  the zone not live, a plan targeted at a chifor.me record: it succeeds (the
-                        drift blocks a plan of the whole module, and any plan of a specpulse.ai record).
+                        drift blocks a plan of the whole module, and any plan of a specpulse.ai record);
+  published-read-fails-other-record  the same targeted plan, a read of the zone failing: the plan fails on the
+                        read. Each record's guard refers to the zone check, so a targeted plan reads the zone too;
+  unpublished-read-fails-other-record  the same failing read, with both hosts unpublished and no specpulse.ai
+                        record (the registry before the flip, and after its rollback): nothing is read, and the
+                        targeted plan succeeds.
 Every zone mock also carries Cloudflare's own rulesets as read on 2026-12-14 (kind "managed", one of them in phase
 http_request_firewall_managed): they are not the zone's entrypoints and never count.
 
@@ -151,17 +166,18 @@ AP_FIELDS = ["additional_cacheable_ports", "algorithms", "asset_name", "automati
              "sxg", "transformed_request_fields", "uri", "values", "vary", "webmcp_enabled", "webmcp_packs"]
 
 
-def rule(action, expression, ratelimit=None, enabled=True, rid="0", params=None):
+def rule(action, expression, ratelimit=None, enabled=True, rid="0", params=None, credential_check=None):
     return {"action": action, "categories": None, "description": "", "enabled": enabled,
             "action_parameters": None if params is None else {a: params.get(a) for a in AP_FIELDS},
-            "exposed_credential_check": None, "expression": expression, "id": hashlib.md5(rid.encode()).hexdigest(),
-            "logging": None, "ratelimit": ratelimit, "ref": rid}
+            "exposed_credential_check": credential_check, "expression": expression,
+            "id": hashlib.md5(rid.encode()).hexdigest(), "logging": None, "ratelimit": ratelimit, "ref": rid}
 
 
-def ratelimit(requests=5, period=10, mitigation=10, characteristics=("cf.colo.id", "ip.src")):
-    return {"characteristics": list(characteristics), "counting_expression": None, "mitigation_timeout": mitigation,
-            "period": period, "requests_per_period": requests, "requests_to_origin": None, "score_per_period": None,
-            "score_response_header_name": None}
+def ratelimit(requests=5, period=10, mitigation=10, characteristics=("cf.colo.id", "ip.src"), **fields):
+    """The rate limit as Cloudflare returns it; `fields` sets its other fields (unset: null)."""
+    return dict({"characteristics": list(characteristics), "counting_expression": None, "mitigation_timeout": mitigation,
+                 "period": period, "requests_per_period": requests, "requests_to_origin": None,
+                 "score_per_period": None, "score_response_header_name": None}, **fields)
 
 
 CACHE_PARAMS = {"cache": False}
@@ -202,6 +218,11 @@ LIVE = zone_mock()
 # the zone as Cloudflare creates it: no entrypoint, Bot Fight Mode and JS detections on
 NOT_LIVE = zone_mock(entrypoints=(), fight_mode=True, enable_js=True)
 ZONE_GUARD = "is in zone specpulse.ai, whose settings are not live"
+# a read of the zone that fails: the bot management answer is one the provider's type refuses, so reading it is an
+# error (the mock's stand-in for a read the token is not allowed, or an API error)
+READ_FAILS = dict(LIVE, mock=LIVE["mock"].replace("fight_mode = false", 'fight_mode = "unreadable"'))
+READ_ERROR = "Error: Invalid mock/override field `fight_mode`"
+READ_FAILED = "with data.cloudflare_bot_management.specpulse_live[0]"
 
 # specpulse-zone.tf's rules as planned (OpenTofu's own evaluation of the module, not its text)
 ZONE_SETTINGS = """
@@ -274,6 +295,23 @@ def published(registry_text: str, doc: dict) -> tuple[str, dict]:
     return text, doc
 
 
+def unpublished(registry_text: str, doc: dict) -> tuple[str, dict]:
+    """The inverse: both hosts `publish: false` and no specpulse.ai record, as before the flip and after its
+    rollback; unchanged if the committed registry is not flipped."""
+    if "specpulse-ai" not in doc["records"]:
+        return registry_text, doc
+    text = registry_text
+    for key in ("\n  specpulse-ai:\n", "\n  specpulse-ai-auth:\n"):
+        at = text.index("\n    publish: true\n", text.index(key))
+        text = text[:at] + "\n    publish: false\n" + text[at + len("\n    publish: true\n"):]
+    doc = json.loads(json.dumps(doc))
+    for hid in ("specpulse-ai", "specpulse-ai-auth"):
+        del doc["records"][hid]
+    doc["registry_sha256"] = hashlib.sha256(text.replace("\r", "").encode("utf-8")).hexdigest()
+    doc["binding_sha256"] = binding(text, doc["records"])
+    return text, doc
+
+
 def without_output_guard(dns_tf: str) -> str:
     """dns.tf with the OUTPUT's copy of guard 6 removed: what a plan that prunes the output (a `-target` plan, on
     the versions that prune it) leaves standing, so the record's own copy is tested alone."""
@@ -283,11 +321,16 @@ def without_output_guard(dns_tf: str) -> str:
     return dns_tf[:start] + dns_tf[end:]
 
 
+GUARD_ERRORS = ("Error: Module output value precondition failed", "Error: Resource precondition failed",
+                "Error: Test assertion failed")
+
+
 def run(case: str, artifact: dict, expect: list[str], runs: str, work: pathlib.Path,
         record_guard_only: bool = False, mock: dict | None = None, registry_text: str | None = None,
-        zone_tf=None) -> list[str]:
+        zone_tf=None, errors: tuple = GUARD_ERRORS) -> list[str]:
     """`tofu test` of `runs` on a copy of the module with `artifact` as dns-records.json. With `expect`, every run
-    must fail, and only with those guard messages; without, every run must pass."""
+    must fail, only with `errors` (the guards', by default), and with every one of those messages; without, every
+    run must pass."""
     tree = work / case
     mod, edge = tree / "kubernetes/infra/cloudflare", tree / "kubernetes/edge"
     mod.mkdir(parents=True)
@@ -319,13 +362,11 @@ def run(case: str, artifact: dict, expect: list[str], runs: str, work: pathlib.P
     out = r.stdout + r.stderr
     n = runs.count("\nrun ")
     if expect:
-        # each run fails, every error is one of the expected guards, and each expected guard is among them
-        errors = [ln for ln in out.splitlines() if ln.startswith("Error: ")]
+        # each run fails, every error is one of the expected kinds, and each expected message is among them
         flat = " ".join(out.split())
-        ok = (r.returncode != 0 and f"0 passed, {n} failed" in out and len(errors) >= n
-              and all(e in ("Error: Module output value precondition failed", "Error: Resource precondition failed",
-                            "Error: Test assertion failed") for e in errors)
-              and all(m in flat for m in expect))
+        found = [ln for ln in out.splitlines() if ln.startswith("Error: ")]
+        ok = (r.returncode != 0 and f"0 passed, {n} failed" in out and len(found) >= n
+              and all(e in errors for e in found) and all(m in flat for m in expect))
     else:
         ok = r.returncode == 0 and f"{n} passed, 0 failed" in out
     print(f"  {'ok  ' if ok else 'FAIL'} [{case}] {'refused by: ' + '; '.join(expect) if expect else 'every plan succeeds'}")
@@ -361,6 +402,13 @@ def main() -> int:
         # the zone's drift blocks a plan of the whole module, but not one targeted at another zone's record
         failures += run("published-not-live-other-record", pub, [], TARGETED % ("edge-canary", ""), work,
                         mock=NOT_LIVE, registry_text=text)
+        # ... but that targeted plan still READS the zone (the record's guard refers to the live check), so a read
+        # that fails fails it; with no specpulse.ai record (before the flip, after its rollback) nothing is read
+        failures += run("published-read-fails-other-record", pub, [READ_FAILED], TARGETED % ("edge-canary", ""),
+                        work, mock=READ_FAILS, registry_text=text, errors=(READ_ERROR,))
+        before_text, before = unpublished(registry_text, doc)
+        failures += run("unpublished-read-fails-other-record", before, [], TARGETED % ("edge-canary", ""), work,
+                        mock=READ_FAILS, registry_text=before_text)
         failures += run("published-no-ratelimit", pub, [ZONE_GUARD, "entrypoints_exact", "ratelimit_one_rule"],
                         PLAN % "", work, mock=zone_mock(entrypoints=("cache", "config")), registry_text=text)
         failures += run("published-foreign-entrypoint", pub, [ZONE_GUARD, "failing: entrypoints_exact ("], PLAN % "",
@@ -369,8 +417,8 @@ def main() -> int:
         # the three entrypoints under their names, one of them not holding exactly its reviewed rule, each named
         # by its failing checks (all of them, in order)
         broken = {
-            "empty": ({"cache": []},
-                      "cache_action, cache_enabled, cache_expression, cache_one_rule, cache_param_cache ("),
+            "empty": ({"cache": []}, "cache_action, cache_enabled, cache_expression, cache_one_rule, "
+                                     "cache_param_cache, cache_params_reviewed_only ("),
             "disabled": ({"ratelimit": [rule("block", RL_EXPR, ratelimit(), enabled=False, rid="rl")]},
                          "ratelimit_enabled ("),
             "modified": ({"ratelimit": [rule("block", RL_EXPR, ratelimit(50), rid="rl")]},
@@ -381,6 +429,18 @@ def main() -> int:
                          "cache_param_cache ("),
             "bic-on": ({"config": [rule("set_config", AUTH_PATHS, rid="config",
                                         params=dict(CONFIG_PARAMS, bic=True))]}, "config_param_bic ("),
+            # every reviewed value, and one parameter or field more that changes what the rule does
+            "ssl-override": ({"config": [rule("set_config", AUTH_PATHS, rid="config",
+                                              params=dict(CONFIG_PARAMS, ssl="flexible"))]},
+                             "config_params_reviewed_only ("),
+            "block-response": ({"ratelimit": [rule("block", RL_EXPR, ratelimit(), rid="rl", params={"response": {
+                "content": "slow down", "content_type": "text/plain", "status_code": 429}})]},
+                               "ratelimit_params_reviewed_only ("),
+            "counting-expression": ({"ratelimit": [rule("block", RL_EXPR, ratelimit(
+                counting_expression='(http.request.uri.path eq "/auth/go")'), rid="rl")]},
+                                    "ratelimit_counting_expression ("),
+            "requests-to-origin": ({"ratelimit": [rule("block", RL_EXPR, ratelimit(requests_to_origin=True),
+                                                       rid="rl")]}, "ratelimit_fields_reviewed_only ("),
         }
         for case, (rules, failing) in broken.items():  # a failed run skips the next, so the two plans run apart
             for kind, runs in (("plan", PLAN % ""), ("record", TARGETED % ("specpulse-ai", ""))):
@@ -393,6 +453,23 @@ def main() -> int:
         failures += run("published-rule-reformatted", pub, [], PLAN % "", work, registry_text=text,
                         mock=zone_mock(rules={"cache": [rule("set_cache_settings", AUTH_PATHS.replace(" or ", "\n  or  "),
                                                              rid="cache", params=CACHE_PARAMS)]}))
+        # nor are the unset values a provider may return: the rate limit's optional fields false, 0 or empty, its
+        # counting expression the rule's own, and a parameter object with no field set
+        failures += run("published-rule-defaults", pub, [], PLAN % "" + TARGETED % ("specpulse-ai", ""), work,
+                        registry_text=text, mock=zone_mock(rules={"ratelimit": [rule(
+                            "block", RL_EXPR, ratelimit(counting_expression=RL_EXPR.replace(" eq ", "  eq\n "),
+                                                        requests_to_origin=False, score_per_period=0,
+                                                        score_response_header_name=""), rid="rl",
+                            params={"response": {"content": None, "content_type": None, "status_code": None}})]}))
+        # a credential check, or a rate limit on another rule, changes what that rule does
+        failures += run("published-rule-credential-check", pub, [ZONE_GUARD, "failing: cache_no_credential_check ("],
+                        PLAN % "", work, registry_text=text, mock=zone_mock(rules={"cache": [rule(
+                            "set_cache_settings", AUTH_PATHS, rid="cache", params=CACHE_PARAMS, credential_check={
+                                "password_expression": "url_decode(http.request.body.form[\"password\"][0])",
+                                "username_expression": "url_decode(http.request.body.form[\"username\"][0])"})]}))
+        failures += run("published-rule-config-ratelimit", pub, [ZONE_GUARD, "failing: config_no_ratelimit ("],
+                        PLAN % "", work, registry_text=text, mock=zone_mock(rules={"config": [rule(
+                            "set_config", AUTH_PATHS, ratelimit(), rid="config", params=CONFIG_PARAMS)]}))
         failures += run("zone-settings", doc, [], ZONE_SETTINGS, work)
         failures += run("ratelimit-disabled", doc, [RATELIMIT_OFF], ZONE_SETTINGS, work, zone_tf=ratelimit_disabled)
     finally:

@@ -39,6 +39,14 @@ locals {
     automatic_https_rewrites = false
     rocket_loader            = false
   }
+  # What each rule may carry, and nothing else (the live check refuses any other parameter or field that is set): its
+  # parameters (the rate limit's block has none) and, in the rate limit, the four fields its ruleset sets.
+  specpulse_reviewed_parameters = {
+    cache     = join(",", sort(keys(local.specpulse_cache_parameters)))
+    config    = join(",", sort(keys(local.specpulse_config_parameters)))
+    ratelimit = ""
+  }
+  specpulse_ratelimit_fields = join(",", ["characteristics", "mitigation_timeout", "period", "requests_per_period"])
   # The three entrypoints, by phase, each with its one reviewed rule's action and expression: the rulesets below
   # take them from here, and the records' live check (specpulse_zone_live) holds what Cloudflare has to exactly these.
   specpulse_rulesets = {
@@ -62,12 +70,21 @@ locals {
   # the dashboard could challenge the authentication paths, and importing it would discard its rules); and in each,
   # exactly its one reviewed rule, enabled, with the reviewed action and expression, the cache rule's bypass, each
   # of the configuration rule's parameters, and the rate limit's period, threshold, mitigation timeout and
-  # characteristics. An empty entrypoint, a disabled, changed or extra rule fails it. Cloudflare's own rulesets
+  # characteristics. And nothing else that changes what a rule does: no other parameter (an `ssl` override, a custom
+  # block response), no other rate-limit field (requests_to_origin, a score; a counting_expression other than the
+  # rule's own), no credential check, no rate limit on the cache or configuration rule. Unset is null or empty, and
+  # for the rate limit's optional fields also false or 0 (what a provider may return for a field the API leaves out;
+  # any other such value fails closed, by name). Not compared: a rule's id, ref, description and categories, which
+  # are labels, and `logging`, which only decides whether a match is logged: none changes what the rule does to a
+  # request. An empty entrypoint, a disabled, changed or extra rule fails it. Cloudflare's own rulesets
   # (kind "managed") are not entrypoints of the zone. dns.tf refuses a record in the zone without it, so the records
   # can be planned only once this file has been applied on its own (phase 4, step 2): a plan that would create them
   # together with these settings, or without them, is refused, whatever it targets. Each check has a name
-  # (specpulse_live_checks), and dns.tf's refusal lists the failing ones. Only read once the zone has a record, so
-  # plans before the flip never call these APIs. Each expression is compared with its whitespace collapsed.
+  # (specpulse_live_checks), and dns.tf's refusal lists the failing ones. Read only once the zone has a record, so
+  # plans before the flip, and after its rollback, never call these APIs. After the flip EVERY plan of the module
+  # reads them, one targeted at a chifor.me record included: dns.tf's guard on each record refers to the check, so
+  # -target takes these reads along. A read that fails fails that plan too. Each expression is compared with its
+  # whitespace collapsed.
   specpulse_live_entrypoints = toset([
     for r in try(data.cloudflare_rulesets.specpulse_live[0].rulesets, []) : "${r.phase} ${r.name}" if r.kind == "zone"
   ])
@@ -90,7 +107,14 @@ locals {
       "${k}_action"   = try(local.specpulse_live_rule[k].action, null) == rs.action
       "${k}_expression" = (try(trimspace(replace(local.specpulse_live_rule[k].expression, "/\\s+/", " ")), null)
       == trimspace(replace(rs.expression, "/\\s+/", " ")))
+      "${k}_params_reviewed_only" = (join(",", try(sort([for p, v in local.specpulse_live_rule[k].action_parameters : p
+        if v != null && try(length(v) > 0, true) && try(anytrue([for x in values(v) : x != null]), true)
+      ]), [])) == local.specpulse_reviewed_parameters[k])
+      "${k}_no_credential_check" = length(try([for f, v in local.specpulse_live_rule[k].exposed_credential_check : f
+      if v != null && v != ""], [])) == 0
     }]...),
+    { for k in ["cache", "config"] : "${k}_no_ratelimit" => length(try([for f, v in local.specpulse_live_rule[k].ratelimit : f
+    if v != null && v != false && v != 0 && try(length(v) > 0, true)], [])) == 0 },
     { for p, v in local.specpulse_cache_parameters : "cache_param_${p}" => try(local.specpulse_live_rule.cache.action_parameters[p], null) == v },
     { for p, v in local.specpulse_config_parameters : "config_param_${p}" => try(local.specpulse_live_rule.config.action_parameters[p], null) == v },
     {
@@ -99,6 +123,11 @@ locals {
       ratelimit_mitigation_timeout  = try(local.specpulse_live_rule.ratelimit.ratelimit.mitigation_timeout, null) == local.specpulse_auth_start_limit.mitigation
       ratelimit_characteristics = (try(sort(local.specpulse_live_rule.ratelimit.ratelimit.characteristics), null)
       == sort(local.specpulse_auth_start_characteristics))
+      ratelimit_fields_reviewed_only = (join(",", try(sort([for p, v in local.specpulse_live_rule.ratelimit.ratelimit : p
+        if p != "counting_expression" && v != null && v != false && v != 0 && try(length(v) > 0, true)]), []))
+      == local.specpulse_ratelimit_fields)
+      ratelimit_counting_expression = contains(["", trimspace(replace(local.specpulse_rulesets.ratelimit.expression, "/\\s+/", " "))],
+      trimspace(replace(try(coalesce(local.specpulse_live_rule.ratelimit.ratelimit.counting_expression), ""), "/\\s+/", " ")))
     },
   )
   specpulse_live_failing = sort([for name, ok in local.specpulse_live_checks : name if !ok])

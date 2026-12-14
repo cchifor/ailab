@@ -16,6 +16,9 @@
 #   (Cloudflare's Cache Rules API page also lists Account -> Account Rulesets and
 #   Account Filter Lists -> Edit; the token lacks them, 2026-12-14, and phase 4's settings apply decides: see
 #   docs/runbooks/specpulse-hosted.md, phase 4, step 2.)
+# Once dns-records.json has a specpulse.ai record (the flip), EVERY plan of this module reads that zone's bot
+# management and rulesets with the four specpulse.ai permissions above, a plan targeted at a chifor.me record
+# included (specpulse-zone.tf's live check, which each record's guard refers to): a token without them fails it.
 # The Organizations/IdPs/Groups scope is required by the Authelia identity provider in access.tf. It is
 # easy to miss because READ on it is enough to plan: a token without it plans the IdP clean and then
 # fails at apply.
