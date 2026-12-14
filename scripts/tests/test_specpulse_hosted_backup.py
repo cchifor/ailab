@@ -816,13 +816,13 @@ class RehearsalFaultTests(unittest.TestCase):
         return mod
 
     @staticmethod
-    def _fake_docker(resources, live_runs=()):
+    def _fake_docker(resources, live_runs=(), daemon_error=False):
         """A Docker stand-in: resources {(kind, name): labels}; records every removal. Mirrors the arguments ownership.py issues."""
         calls = []
 
         class R:
-            def __init__(self, rc=0, out=b""):
-                self.returncode, self.stdout, self.stderr = rc, out, b""
+            def __init__(self, rc=0, out=b"", err=b""):
+                self.returncode, self.stdout, self.stderr = rc, out, err
 
         def d(*args, check_rc=True, **kw):
             calls.append(args)
@@ -831,7 +831,10 @@ class RehearsalFaultTests(unittest.TestCase):
             if args[1:2] == ("inspect",) or (args[0] in ("volume", "network") and args[1] == "inspect"):
                 kind = "container" if args[0] == "container" else args[0]
                 have = resources.get((kind, args[-1]))
-                return R(1) if have is None else R(out=json.dumps(have or None).encode())
+                if daemon_error:
+                    return R(1, err=b"Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?")
+                return (R(1, err=("Error response from daemon: get %s: no such %s" % (args[-1], kind)).encode()) if have is None
+                        else R(out=json.dumps(have or None).encode()))
             if args[0] == "rm":
                 resources.pop(("container", args[-1]), None)
             elif args[:2] == ("volume", "rm"):
@@ -871,6 +874,48 @@ class RehearsalFaultTests(unittest.TestCase):
         self.assertNotIn(("volume", "sp25r-rh"), res)
         self.assertEqual(own.claim(d, "volume", "sp25r-rh", run_id="mine"), "absent")
 
+    def test_a_foreign_container_using_a_name_the_stale_lock_records_is_refused_not_removed(self):
+        """Production stale-lock recovery force-removes the containers its lock records: each of the three names is checked."""
+        own = self._ownership()
+        for name in ("sp-dec-rh-old", "sp-dc-rh-old", "sp-tool-rh-old"):
+            res = {("container", name): {"app": "someone-else"}}
+            d, calls = self._fake_docker(res)
+            with self.assertRaises(own.Refused):
+                own.claim(d, "container", name, run_id="mine")
+            self.assertIn(("container", name), res)
+            self.assertFalse([c for c in calls if "rm" in c])
+
+    def test_an_inspect_failure_that_is_not_a_confirmed_absence_fails_closed(self):
+        own = self._ownership()
+        for kind, name in (("volume", "sp25r-rh"), ("volume", "sp25r-simbin"), ("container", "sp-dec-rh-old"), ("network", "sp25r-net")):
+            res = {(kind, name): {}}
+            d, calls = self._fake_docker(res, daemon_error=True)
+            with self.assertRaises(own.Refused) as cm:
+                own.claim(d, kind, name, run_id="mine")
+            self.assertIn("cannot tell", str(cm.exception))
+            self.assertFalse([c for c in calls if "rm" in c])
+            self.assertIn((kind, name), res)
+        # the absence answers Docker 29 gives (lowercase) and older ones (capitalised) are recognised, case-insensitively
+        class R:
+            returncode, stdout = 1, b""
+            def __init__(self, err):
+                self.stderr = err
+        for msg in (b"Error response from daemon: get x: no such volume", b"Error: No such object: x", b"Error: No such container: x",
+                    b"Error response from daemon: network x not found"):
+            self.assertIsNone(own.labels_of(lambda *a, **k: R(msg), "volume", "x"), msg)
+
+    def test_a_volume_created_without_this_runs_labels_is_refused_after_creation(self):
+        own = self._ownership()
+        for foreign in ({}, {own.OWNER_KEY: "rehearsal"}, {own.OWNER_KEY: "rehearsal", own.RUN_KEY: "other"}):
+            res = {("volume", "sp25r-rh"): foreign}  # `volume create` returned an existing, unlabelled or other-run volume
+            d, calls = self._fake_docker(res)
+            with self.assertRaises(own.Refused):
+                own.require_ours(d, "volume", "sp25r-rh", run_id="mine")
+            self.assertFalse([c for c in calls if "rm" in c])
+        res = {("volume", "sp25r-rh"): {own.OWNER_KEY: "rehearsal", own.RUN_KEY: "mine"}}
+        d, _ = self._fake_docker(res)
+        own.require_ours(d, "volume", "sp25r-rh", run_id="mine")
+
     def test_the_single_instance_guard_refuses_another_live_driver_but_not_our_own(self):
         own = self._ownership()
         d, _ = self._fake_docker({}, live_runs=["mine"])
@@ -891,8 +936,20 @@ class RehearsalFaultTests(unittest.TestCase):
         self.assertNotIn('check_rc=False)\n        entry_smoke', main)  # the network create is no longer tolerant of an existing one
         self.assertNotIn('d("run", "-d", "--name", P', main)  # every named container goes through the claiming helper
         for needle in ('own.claim(d, "volume", "sp25r-simbin")', 'own.claim(d, "container", "sp25r-binhelper")',
-                       'own.claim(d, "container", "sp-tool-rh-old")'):
+                       'LOCK_RECOVERY_NAMES = ("sp-dec-rh-old", "sp-dc-rh-old", "sp-tool-rh-old")',
+                       "for stale_name in LOCK_RECOVERY_NAMES:\n        own.claim(d, \"container\", stale_name)"):
             self.assertIn(needle, e2e)
+        # the synthetic stale lock names exactly the claimed containers, and the claims precede the lock directory and its file
+        rec = e2e.split("def _lock_recovery")[1]
+        self.assertLess(rec.index("own.claim(d, \"container\", stale_name)"), rec.index("lock.mkdir()"))
+        self.assertIn('"".join(n + "\\n" for n in LOCK_RECOVERY_NAMES)', rec)
+        self.assertNotIn("sp-dec-rh-old\\n", rec)  # no hand-written second list that could drift from the claimed one
+        self.assertIn("own.require_ours(", main)
+        self.assertIn('own.require_ours(d, "volume", "sp25r-simbin")', e2e)
+        self.assertIn("no such (volume|object)", launcher)
+        self.assertIn('"rehearsal $run_id"', launcher)
+        self.assertLess(launcher.index('"rehearsal $run_id"'), launcher.index("trap "))
+        self.assertIn("vol_exists", launcher)
         self.assertIn("sp25r.owner=rehearsal", e2e)  # the docker shim
         self.assertIn("OWNER", ksim)
         self.assertIn("refusing to reuse", ksim)

@@ -8,7 +8,10 @@ rehearsal's own: every resource it creates carries OWNER_LABEL plus this run's R
 """
 import json
 import os
+import re
 import uuid
+
+_ABSENT = re.compile(r"no such (volume|object|container|network)|network \S+ not found", re.I)  # Docker 29 lowercases these (#2376)
 
 OWNER_KEY, OWNER_VALUE = "sp25r.owner", "rehearsal"
 OWNER_LABEL = "%s=%s" % (OWNER_KEY, OWNER_VALUE)
@@ -37,11 +40,24 @@ _REMOVE = {"container": ("rm", "-f"), "volume": ("volume", "rm", "-f"), "network
 
 
 def labels_of(d, kind, name):
-    """None when the resource does not exist, else its label dict."""
+    """None only when Docker CONFIRMS the resource does not exist ("no such ..." in any case), else its label dict. Any other
+    inspect failure (a daemon error, a timeout) raises Refused: an unknown state is never treated as absent."""
     r = d(*_INSPECT[kind], name, check_rc=False)
     if r.returncode:
-        return None
+        err = (getattr(r, "stderr", b"") or b"").decode(errors="replace")
+        if _ABSENT.search(err):
+            return None
+        raise Refused("cannot tell whether %s %s exists (docker said: %s): refusing, nothing was touched" % (kind, name, err.strip()[-200:]))
     return json.loads(r.stdout.decode().strip() or "null") or {}
+
+
+def require_ours(d, kind, name, run_id=RUN_ID):
+    """Call right after creating a fixed-name resource: `create` of an existing name is idempotent and may hand back a foreign
+    one without applying the labels, so both the owner label and this run's label must be present before it is used."""
+    have = labels_of(d, kind, name)
+    if have is None or have.get(OWNER_KEY) != OWNER_VALUE or have.get(RUN_KEY) != run_id:
+        raise Refused("%s %s does not carry this run's %s and %s labels after creation (a foreign one holds the name): refusing "
+                      "to use it; nothing was removed" % (kind, name, OWNER_LABEL, RUN_LABEL))
 
 
 def other_live_runs(d, run_id=RUN_ID):

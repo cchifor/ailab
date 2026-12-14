@@ -21,7 +21,8 @@ RH = pathlib.Path("/rh")
 UID = 2000
 TOOLS = "sp-backup-tools:local"
 APP_PIN = "a" * 64
-KC_PIN = "quay.io/keycloak/keycloak@sha256:" + "b" * 64
+LOCK_RECOVERY_NAMES = ("sp-dec-rh-old", "sp-dc-rh-old", "sp-tool-rh-old")  # the containers the synthetic stale lock records
+KC_PIN ="quay.io/keycloak/keycloak@sha256:" + "b" * 64
 import ownership as own  # noqa: E402
 
 RUN_LABEL = own.WRAP_LABEL  # unique per rehearsal run, on wrapper and simulator resources only: cleanup and the "nothing left" checks match only this
@@ -220,6 +221,7 @@ def wrapper_e2e(check, d, lib, vols, pg_container, images, repo_root, made):
     own.claim(d, "volume", "sp25r-simbin")  # a foreign volume or container of these names is refused, never reused or removed
     own.claim(d, "container", "sp25r-binhelper")
     d("volume", "create", *own.labels(), "sp25r-simbin")
+    own.require_ours(d, "volume", "sp25r-simbin")
     made["volumes"].add("sp25r-simbin")
     d("create", "--name", "sp25r-binhelper", *own.labels(), "-v", "sp25r-simbin:/o", TOOLS, "sleep", "1")
     made["containers"].add("sp25r-binhelper")
@@ -372,12 +374,15 @@ def _cycle(check, d, lib, wrapper, ident, base, first, second, recipient, state)
 def _lock_recovery(check, d, wrapper, state):
     """The fail-closed container checks against REAL Docker: a dead run whose capture container still runs is removed and proven
     absent before recovery; the lock of a live container that cannot be proven gone is kept (the real answers are matched)."""
+    # production recovery force-removes every container the lock file records, so all three names are proven free (or the
+    # rehearsal's own stale ones) BEFORE the lock names them: an unrelated container already using one is refused, never removed
+    for stale_name in LOCK_RECOVERY_NAMES:
+        own.claim(d, "container", stale_name)
     lock = state / "run.lock"
     lock.mkdir()
     (lock / "owner").write_text("999999 1")  # no such process: a dead run
-    (lock / "containers").write_text("sp-dec-rh-old\nsp-dc-rh-old\nsp-tool-rh-old\n")
+    (lock / "containers").write_text("".join(n + "\n" for n in LOCK_RECOVERY_NAMES))
     subprocess.run(["chown", "-R", "%d:%d" % (UID, UID), str(lock)], check=True)
-    own.claim(d, "container", "sp-tool-rh-old")
     d("run", "-d", "--name", "sp-tool-rh-old", *own.labels(), "--label", RUN_LABEL, "--network", "none", "--entrypoint", "sleep", TOOLS, "600")
     rc, out, err = wrapper("drill-down")
     gone = d("inspect", "sp-tool-rh-old", check_rc=False)

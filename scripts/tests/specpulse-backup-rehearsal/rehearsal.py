@@ -82,6 +82,7 @@ def run(name, image, *args, entrypoint=None, user=None, mounts=(), tmpfs=(), net
 def volume(name):
     own.claim(d, "volume", P + name)  # never silently reuse a volume this run did not create
     d("volume", "create", *own.labels(), P + name)
+    own.require_ours(d, "volume", P + name)  # create is idempotent: prove it is the volume just made before it is used or removed
     made["volumes"].add(P + name)
     return P + name
 
@@ -187,6 +188,7 @@ def main():
         own.guard_single_instance(d)
         own.claim(d, "network", NET)
         d("network", "create", "--internal", "--subnet", "10.251.78.0/24", *own.labels(), NET)
+        own.require_ours(d, "network", NET)
         made["networks"].add(NET)
         entry_smoke()
         key_id, key_pub = pathlib.Path("/tmp/id.txt"), None

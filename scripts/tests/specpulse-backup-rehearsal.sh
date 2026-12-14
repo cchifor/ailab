@@ -18,7 +18,15 @@ if [ -n "$stale" ]; then
   echo "removing stale rehearsal containers from a run whose driver is gone (they carry the sp25r.owner=rehearsal label)" >&2
   docker rm -f $stale >/dev/null
 fi
-if docker volume inspect sp25r-rh >/dev/null 2>&1; then
+# Only a CONFIRMED absence ("no such volume" / "no such object", any case) lets the volume be created; any other inspect failure
+# (a transient daemon error) refuses, because `docker volume create` of an existing name silently returns the existing volume.
+if vol_out="$(docker volume inspect sp25r-rh 2>&1)"; then vol_exists=1
+elif printf '%s' "$vol_out" | grep -qiE 'no such (volume|object)'; then vol_exists=0
+else
+  echo "refusing: cannot tell whether volume sp25r-rh exists (docker said: $vol_out); nothing was touched" >&2
+  exit 1
+fi
+if [ "$vol_exists" = 1 ]; then
   if [ "$(docker volume inspect -f '{{index .Labels "sp25r.owner"}}' sp25r-rh)" != rehearsal ]; then
     echo "refusing: volume sp25r-rh exists and does not carry the sp25r.owner=rehearsal label, so it is not the rehearsal's; nothing was touched" >&2
     exit 1
@@ -28,6 +36,11 @@ if docker volume inspect sp25r-rh >/dev/null 2>&1; then
 fi
 run_id="$(date +%s)-$$"
 docker volume create --label sp25r.owner=rehearsal --label "sp25r.run=$run_id" sp25r-rh >/dev/null
+# create is idempotent: prove the volume is the one just made (both labels) before it is mounted and before cleanup is armed
+if [ "$(docker volume inspect -f '{{index .Labels "sp25r.owner"}} {{index .Labels "sp25r.run"}}' sp25r-rh)" != "rehearsal $run_id" ]; then
+  echo "refusing: volume sp25r-rh does not carry this run's sp25r.owner and sp25r.run labels after creation (a foreign volume of that name appeared); nothing was removed" >&2
+  exit 1
+fi
 trap 'docker volume rm -f sp25r-rh >/dev/null 2>&1 || true' EXIT
 docker run --rm --user 0 --label sp25r.owner=rehearsal --label sp25r.role=driver --label "sp25r.run=$run_id" -e "SP_REHEARSAL_RUN_ID=$run_id" \
   --entrypoint python -e PYTHONDONTWRITEBYTECODE=1 -e SP_E2E_ONLY -e SP_REHEARSAL_APP_IMAGE \

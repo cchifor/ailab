@@ -95,8 +95,11 @@ def kubelet_start(st, pod):
             vols[v["name"]] = ("pvc", st["pvc_volumes"][v["persistentVolumeClaim"]["claimName"]])
         else:
             vn = "%s%s-%s-%s" % (PFX, ns, name, v["name"])
-            if sh(["docker", "volume", "inspect", vn]).returncode == 0:  # never reuse a volume this kubelet did not just create
+            probe = sh(["docker", "volume", "inspect", vn])  # never reuse a volume this kubelet did not just create
+            if probe.returncode == 0:
                 die("kubelet: volume %s already exists: refusing to reuse it" % vn)
+            if not re.search(rb"no such (volume|object)", probe.stderr, re.I):  # only a confirmed absence lets the create run
+                die("kubelet: cannot tell whether volume %s exists: %s" % (vn, probe.stderr.decode()[-200:]))
             r = sh(["docker", "volume", "create", "--label", st["run_label"], "--label", st["own_run_label"], "--label", OWNER, vn])
             if r.returncode:
                 die("volume create failed: " + r.stderr.decode())
