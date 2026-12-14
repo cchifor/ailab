@@ -183,7 +183,12 @@ run_keygen() {
 run_tooling() {
   ensure_net
   [ -s "$CLUSTER_ID_FILE" ] || { echo "FAIL no-committed-cluster-id" >&2; return 1; }
-  local accepted=""
+  local accepted="" ceiling=()
+  # the drill memory ceiling must REACH the tooling container (docker does not inherit the host environment): validated first
+  if [ -n "${SP_DRILL_MEM_CEILING_MIB+x}" ]; then
+    [[ "$SP_DRILL_MEM_CEILING_MIB" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "FAIL drill-mem-ceiling-invalid (SP_DRILL_MEM_CEILING_MIB must be a positive integer, in MiB)" >&2; return 1; }
+    ceiling=(-e "SP_DRILL_MEM_CEILING_MIB=$SP_DRILL_MEM_CEILING_MIB")
+  fi
   # committed next to cluster-id.txt by an OWNER commit: UIDs of earlier clusters whose sets may still be drilled (after a rebuild)
   if [ -f "$ACCEPTED_FILE" ]; then
     accepted="$(sed 's/#.*//' "$ACCEPTED_FILE" | tr -s ' \t\r\n' ',' | sed 's/^,//; s/,$//')"
@@ -191,7 +196,7 @@ run_tooling() {
   fi
   docker run -i --name "$TOOL" "${HYGIENE[@]}" --network "$NET" -v "$(sp_hostpath "$KUBECONFIG_HOST"):/kube/config:ro" -e KUBECONFIG=/kube/config \
     -e "SP_EXPECTED_CLUSTER=$(tr -d '[:space:]' < "$CLUSTER_ID_FILE")" -e SP_STATE=/state \
-    -e "SP_ACCEPTED_SOURCE_CLUSTERS=$accepted" -v "$STATE_MOUNT:/state" "$IMAGE" python -I -m specpulse_backup.cli "$@"
+    -e "SP_ACCEPTED_SOURCE_CLUSTERS=$accepted" ${ceiling[@]+"${ceiling[@]}"} -v "$STATE_MOUNT:/state" "$IMAGE" python -I -m specpulse_backup.cli "$@"
 }
 
 clipboard_guard() {

@@ -1920,6 +1920,28 @@ class WrapperLockAndKeygenTests(unittest.TestCase):
         rc, out, err = self.run_wrapper("finalize")
         self.assertEqual(rc, 0, err)
 
+    def test_the_drill_memory_ceiling_is_validated_and_forwarded_to_the_tooling_container(self):
+        """Finding: SP_DRILL_MEM_CEILING_MIB never reached the container (docker does not inherit host env): silently ignored."""
+        self.env["SP_DRILL_MEM_CEILING_MIB"] = "4096"
+        rc, out, err = self.run_wrapper("check")
+        self.assertEqual(rc, 0, err)
+        tooling = [ln for ln in self.log.read_text().splitlines() if "specpulse_backup.cli check" in ln]
+        self.assertEqual(len(tooling), 1)
+        self.assertIn("-e SP_DRILL_MEM_CEILING_MIB=4096 ", tooling[0])
+        # unset: nothing forwarded (the library default applies)
+        del self.env["SP_DRILL_MEM_CEILING_MIB"]
+        self.log.write_text("")
+        self.assertEqual(self.run_wrapper("check")[0], 0)
+        self.assertNotIn("SP_DRILL_MEM_CEILING_MIB", self.log.read_text())
+        # anything but a positive integer is refused before docker runs
+        for bad in ("", "0", "-5", "abc", "1e3", "4096; id", "08x"):
+            self.env["SP_DRILL_MEM_CEILING_MIB"] = bad
+            self.log.write_text("")
+            rc, out, err = self.run_wrapper("check")
+            self.assertNotEqual(rc, 0, bad)
+            self.assertIn("FAIL drill-mem-ceiling-invalid", err, bad)
+            self.assertNotIn("specpulse_backup.cli", self.log.read_text(), bad)
+
     def test_recovery_proves_the_killed_runs_tooling_container_is_gone_before_any_state_mutation(self):
         """Finding: the capture ran in an unnamed container that could outlive its killed wrapper while recovery cleared its
         records. The tooling container is named per run, recorded in the lock, and must be absent or exited before recovery."""
