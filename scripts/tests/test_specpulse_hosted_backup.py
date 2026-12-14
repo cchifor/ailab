@@ -1951,7 +1951,7 @@ class WrapperLockAndKeygenTests(unittest.TestCase):
             "#!/bin/sh\nn=\"\"\nfor a in \"$@\"; do [ \"$p\" = --name ] && n=\"$a\"; p=\"$a\"; done\n"
             "case \"$1\" in\n"
             " rm) [ -e %(alive)s/daemon-down ] && exit 1; [ -e %(alive)s/stubborn ] || rm -f \"%(alive)s/$3\";;\n"
-            " inspect) [ -e %(alive)s/daemon-down ] && { echo 'error during connect: permission denied' >&2; exit 1; }; [ -e \"%(alive)s/$4\" ] && echo running || { echo 'Error: No such object: '$4 >&2; exit 1; };;\n"
+            " inspect) [ -e %(alive)s/daemon-down ] && { echo 'error during connect: permission denied' >&2; exit 1; }; [ -e \"%(alive)s/$4\" ] && echo running || { echo 'error: no such object: '$4 >&2; exit 1; };;\n"  # docker 29 words it in lower case
             " run) case \"$*\" in *specpulse_backup.cli*) [ -e %(alive)s/client-dies ] && { : > \"%(alive)s/$n\"; exit 1; };; esac; echo 'PASS clock-started';;\n"
             "esac\nexit 0\n" % {"alive": alive})
         (self.bin / "docker").chmod(0o755)
