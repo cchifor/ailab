@@ -179,10 +179,20 @@ restart the router").
      - a `key_id` distinct from its predecessor's;
      - the predecessor retiring or revoked after it.
 
-     - an independent indicator that the request was a scheduled rotation, not a recovery, correlated with its
-       `request_operation_id`. A recovery skips the due check, so a late recovery could otherwise pass every predicate
-       above. dev-worker-4 names the indicator and the recovery trigger, at hub v0.22.3 and runtime v0.22.1, before
-       the window. If none exists, the result is recorded as inconclusive on this point.
+     - proof that it was a scheduled rotation, not a recovery. A recovery skips the due check, so a late recovery
+       could otherwise pass every predicate above. No request carries a mode field: the request has only
+       `action`/`keyId` (`infrastructure-protocol/worker-router-key.ts:35-49`), and a success writes no audit row.
+       But a recovery needs a held key with TWO successors. The hub mints a second successor only when a rotate
+       naming the held key arrives while the first successor is live and unconfirmed, i.e. after a lost or timed-out
+       answer and a retry (hub `router-key-rotation.ts:390-407,485,518`). So:
+       - **in the DB:** the predecessor has EXACTLY ONE successor row (grouped by `predecessor_id` over the grant,
+         with the states and `request_operation_id`s listed). Two or more successors of one key mean recovery cannot
+         be excluded for the later one: inconclusive on this point.
+       - **in the supervisor log** (the agent pod's supervisor container, stderr JSON
+         `{"relay_worker_supervisor":{...}}`; runtime `router-key.ts:271-302`; read by the operator, allowlisted fields
+         only): one `router-key-rotated` for the successor's `keyId` and `generation`, then `router-key-confirmed` for
+         it. There is no earlier `router-key-retry` with `action` `rotate` and no `status`, which would be a transport
+         failure or timeout. Both must hold.
 
      Generation 2 must meet this against generation 1. A generation 3, if it appears, must meet it against
      generation 2. For that grant, exactly one redemption row has a NULL predecessor. The worker, pod UID and restart
