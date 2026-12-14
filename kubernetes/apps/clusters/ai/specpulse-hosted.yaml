@@ -1,0 +1,33 @@
+# Hosted SpecPulse (plans/2026-12-14-specpulse-hosted-signin.md, D3): independent of `apps` and `databases`.
+# Phase 1 is the identity half only; the install and app Kustomizations arrive with phase 2.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: specpulse-hosted-identity
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  # Cold start: CNPG initdb + standby join, then Keycloak's init wait (<= 10m) and startup (<= 7.5m); the
+  # Deployment's progressDeadlineSeconds is 20m.
+  timeout: 30m
+  # As `databases`: the CNPG operator and its CRDs come from the platform repo, ordered behind infrastructure.
+  dependsOn:
+    - name: infrastructure
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/specpulse-hosted/identity
+  prune: true
+  wait: true
+  # kstatus does not know CNPG Clusters. Require an actual Ready=True condition: the `filter(...).all(...)` form in
+  # databases.yaml passes on an empty condition list, i.e. before the operator has reported anything. No `failed`
+  # expression: Ready=False is published for every transient phase (bootstrap, switchover, rolling restart).
+  healthCheckExprs:
+    - apiVersion: postgresql.cnpg.io/v1
+      kind: Cluster
+      current: status.conditions.exists(e, e.type == 'Ready' && e.status == 'True')
+  decryption:
+    provider: sops
+    secretRef:
+      name: sops-age

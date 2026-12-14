@@ -1,0 +1,29 @@
+apiVersion: v1
+kind: Secret
+metadata:
+    name: specpulse-hosted-google
+    namespace: specpulse-hosted
+type: Opaque
+stringData:
+    google_id: ENC[AES256_GCM,data:RC9WO9ICXDyhXa08dRnhDhGEeNWhqyJf/4CfYMmh5DEKIkYnLtnrE+UsaGJ1W0MJzcVxB3JeWVJ+t0OjeqESzgvQXcjdljOS,iv:WS5/WHY1/3c+MwpYJwHcEawkj/pFNtLKpOA1rpHELaU=,tag:n6YBt/AaWbw2iwQqLJ16dw==,type:str]
+    google_secret: ENC[AES256_GCM,data:uk2VZsrNuemMCyIQ97TnHcD8OUGSh9u0pTtq7XZlKWeXLwU=,iv:c+sFw1hyFjKMsQllXygG5ju1nqwZZoCzIOjXprt/TDQ=,tag:eKwH+bXlJz7VDkCSHCFKOw==,type:str]
+sops:
+    kms: []
+    gcp_kms: []
+    azure_kv: []
+    hc_vault: []
+    age:
+        - recipient: age1g0exjqgq9l52m8g7hqkqelc3kcam4wwlkngzjhn5wv6dzxfjdceqdyfl4t
+          enc: |
+            -----BEGIN AGE ENCRYPTED FILE-----
+            YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSAwb2pkUGFxRDlYRUxEZGVF
+            cVlLT3doRTlBVTl4Y2FKcUZ2VkxPNjYzaWhnCnFqT21RcG1YVGliMmRTOG9sOVpz
+            RU5RWmF6Yk9nUjg4N1pYZWUrSk5HOW8KLS0tIFJ4bG9mdXI3UHV2YWFNUFlkMkth
+            WFZ5NnJjQTN1YzliOWhvUUdRUnBZdTQKCS0/2W5dhsIVVtkjBHJaXiyBhcLkBIAy
+            UbTgjezvbblxtYdpEP5+W/vGU48+UksCqNfSK1t6GU0wnxvrBdhvKw==
+            -----END AGE ENCRYPTED FILE-----
+    lastmodified: "2026-12-14T06:47:28Z"
+    mac: ENC[AES256_GCM,data:CZPVBVhWLgZVOtgEhIcaf6h7e6DuJD9MMn76Arrpl7i2qCoonkD9Mg+ibLXuQ18hwoH9LbnT6gV6RfV/+2inF3FHLDe2XN7mDzr990SvE+nMnc4fNhy+w3Tag3SYY0hTnuRXuzie5xv8NGDge/gVG42T8gn8LzhRQzzx7qtNjUA=,iv:7+QaEqM8H2ItBgRnbX1wyH7QA11vn7VdaW14eYzgb1k=,tag:sdDB9quvLQH2qhcfDvfPCQ==,type:str]
+    pgp: []
+    encrypted_regex: ^(data|stringData)$
+    version: 3.9.4

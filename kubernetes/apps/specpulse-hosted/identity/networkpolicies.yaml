@@ -1,0 +1,139 @@
+# Default deny (ingress and egress) for the namespace, then exactly the phase 1 grants (plan D6). Later phases add
+# their own grants in their own directories. Kubelet probes are host traffic, which Cilium admits without a rule.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: specpulse-hosted
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled # the isolation must survive any Git change
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+# Keycloak. Ingress 8080 from NOBODY yet (so nothing reaches the bootstrap client); the install Job, the app pod and
+# the edge proxy are admitted by later phases. 9000 is admitted to nobody. Egress: DNS, the database, and the
+# Internet for Google's token, userinfo and JWKS endpoints. The exception list is the estate's special-purpose set
+# (apps/dsh/networkpolicy.yaml), not RFC1918 alone: 100.64.0.0/10 is the tailnet, and a pod reached the subnet router
+# at 100.64.0.1:443 there. IPv4 only on purpose: v6 egress stays default-denied.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: identity
+  namespace: specpulse-hosted
+  labels:
+    app.kubernetes.io/name: identity
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: identity
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: sp-identity-pg
+      ports:
+        - { protocol: TCP, port: 5432 }
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+              - 100.64.0.0/10 # CGNAT = Tailscale (see above)
+              - 0.0.0.0/8
+              - 224.0.0.0/4 # multicast
+              - 240.0.0.0/4 # reserved
+              - 198.18.0.0/15 # benchmarking (RFC 2544)
+      ports:
+        - { protocol: TCP, port: 443 }
+---
+# sp-identity-pg instances (and the initdb and join pods, which carry the same label). Ingress: 5432 from Keycloak
+# and from each other (replication, pg_basebackup), 8000 (instance manager status) from the CNPG operator, 9187
+# (metrics) from Prometheus. Egress: 5432 to each other and DNS; the Kubernetes API is the CiliumNetworkPolicy below.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sp-identity-pg
+  namespace: specpulse-hosted
+  labels:
+    cnpg.io/cluster: sp-identity-pg
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: sp-identity-pg
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: identity
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: sp-identity-pg
+      ports:
+        - { protocol: TCP, port: 5432 }
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: cnpg-system
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: cloudnative-pg
+      ports:
+        - { protocol: TCP, port: 8000 }
+    # Labels as the live Prometheus pod carries them (same pair as ci-rerun-watchdog and llm-router).
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: monitoring
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: prometheus
+              app.kubernetes.io/instance: kube-prometheus-stack-prometheus
+      ports:
+        - { protocol: TCP, port: 9187 }
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: sp-identity-pg
+      ports:
+        - { protocol: TCP, port: 5432 }
+---
+# The instance manager talks to the Kubernetes API. Under Cilium the API server carries the `kube-apiserver` entity
+# identity, which plain NetworkPolicy CIDR rules never match (apps/ci-rerun-watchdog/api-egress-cilium.yaml).
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: sp-identity-pg-api-egress
+  namespace: specpulse-hosted
+spec:
+  endpointSelector:
+    matchLabels:
+      cnpg.io/cluster: sp-identity-pg
+  egress:
+    - toEntities: [kube-apiserver]
+      toPorts:
+        - ports:
+            - { port: "443", protocol: TCP }
+            - { port: "6443", protocol: TCP }

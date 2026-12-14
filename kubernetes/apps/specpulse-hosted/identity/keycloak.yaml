@@ -1,0 +1,148 @@
+# Keycloak for hosted SpecPulse (plan D4): the stack's own `compose.hosted.yaml` environment, hostname strict and
+# final from the first start (no DNS or public TLS is needed to start). Single replica, no ingress: nothing admits
+# port 8080 yet (networkpolicies.yaml). `KC_BOOTSTRAP_ADMIN_*` is retired by a later commit once the phase 2 install
+# Job has run (plan, "Bootstrap retirement").
+#
+# Cold-start budget: the init wait ends at a 600s wall-clock deadline (CNPG initdb plus the standby join); one attempt
+# is bounded by -t 2 and followed by a 2s sleep, so it ends by ~605s even against a blackholed address. The
+# startupProbe is 90 x 5s = 450s (`kc.sh start` builds on first start, then migrates the schema). 605 + 450 = 1055s;
+# progressDeadlineSeconds 1200 leaves ~145s for scheduling and the image pulls. An init container that gives up is
+# restarted by the kubelet with a backoff, which is not progress, so the Deployment is then reported as failed. The Flux
+# Kustomization timeout (30m) covers all of that plus the CNPG cold start.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: identity
+  namespace: specpulse-hosted
+  labels:
+    app.kubernetes.io/name: identity
+    app.kubernetes.io/part-of: specpulse-hosted
+spec:
+  replicas: 1
+  strategy:
+    type: Recreate
+  progressDeadlineSeconds: 1200
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: identity
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: identity
+        app.kubernetes.io/part-of: specpulse-hosted
+    spec:
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 1000
+        seccompProfile:
+          type: RuntimeDefault
+      initContainers:
+        - name: wait-for-db
+          # Same pinned image as the other postgres clients in this repo; only pg_isready is used (smoke-tested as uid 1000).
+          image: docker.io/library/postgres:17.12-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+          command:
+            - sh
+            - -c
+            - |
+              end=$(( $(date +%s) + 600 ))
+              while [ "$(date +%s)" -lt "$end" ]; do
+                # -U and -d are required: uid 1000 has no passwd entry in this image, and without them libpq finds
+                # no user name and pg_isready exits 3 against a healthy server. No credentials are sent.
+                pg_isready -h sp-identity-pg-rw -p 5432 -U identity -d identity -t 2 && exit 0
+                sleep 2
+              done
+              echo "sp-identity-pg-rw:5432 not ready after 600s" >&2
+              exit 1
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            runAsNonRoot: true
+            runAsUser: 1000
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests: { cpu: 10m, memory: 16Mi }
+            limits: { memory: 64Mi }
+      containers:
+        - name: keycloak
+          image: quay.io/keycloak/keycloak:26.7.5@sha256:37dbaf6f0722c9ec246335f36e1ef8b2e6cb960f7c27e0d8c615121a3d475a85
+          args: ["start"]
+          env:
+            - { name: KC_DB, value: postgres }
+            - { name: KC_DB_URL, value: "jdbc:postgresql://sp-identity-pg-rw:5432/identity" }
+            - { name: KC_DB_USERNAME, value: identity }
+            - name: KC_DB_PASSWORD
+              valueFrom:
+                secretKeyRef: { name: sp-identity-pg-app, key: password }
+            - { name: KC_HOSTNAME, value: "https://auth.specpulse.ai" }
+            - { name: KC_HOSTNAME_STRICT, value: "true" }
+            - { name: KC_HTTP_ENABLED, value: "true" }
+            - { name: KC_PROXY_HEADERS, value: xforwarded }
+            # Pod CIDR (plan D4): pod IPs cannot tell the edge proxy from the app pod, so 8080 is narrowed by
+            # NetworkPolicy instead. A full-URL strict hostname means forwarded headers cannot change the issuer.
+            - { name: KC_PROXY_TRUSTED_ADDRESSES, value: "10.244.0.0/16" }
+            - { name: KC_HEALTH_ENABLED, value: "true" }
+            # Without metrics, /health/ready does not include the database connection-pool check, so readiness could
+            # not see a lost database after a switchover. Port 9000 stays private (not in the Service, no ingress grant).
+            - { name: KC_METRICS_ENABLED, value: "true" }
+            - { name: KC_HTTP_ACCESS_LOG_ENABLED, value: "false" }
+            # info for phase 1: no traffic yet, and the operator needs the startup lines (migration, bootstrap client,
+            # hostname and proxy warnings). The phase 2 bootstrap-retirement commit sets it back to error, as the stack runs it.
+            - { name: KC_LOG_LEVEL, value: info }
+            - { name: KC_BOOTSTRAP_ADMIN_CLIENT_ID, value: sp-install }
+            - name: KC_BOOTSTRAP_ADMIN_CLIENT_SECRET
+              valueFrom:
+                secretKeyRef: { name: specpulse-hosted-install, key: install }
+          ports:
+            - { name: http, containerPort: 8080, protocol: TCP }
+            - { name: management, containerPort: 9000, protocol: TCP }
+          startupProbe:
+            httpGet: { path: /health/started, port: 9000 }
+            periodSeconds: 5
+            timeoutSeconds: 3
+            failureThreshold: 90
+          readinessProbe:
+            httpGet: { path: /health/ready, port: 9000 }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 3
+          livenessProbe:
+            httpGet: { path: /health/live, port: 9000 }
+            periodSeconds: 10
+            timeoutSeconds: 3
+            failureThreshold: 6
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            runAsNonRoot: true
+            runAsUser: 1000
+            seccompProfile:
+              type: RuntimeDefault
+            # Writable root on purpose: `kc.sh start` rebuilds under /opt/keycloak.
+            readOnlyRootFilesystem: false
+          resources:
+            requests: { cpu: 500m, memory: 1Gi }
+            limits: { memory: 2Gi }
+          volumeMounts:
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: {}
+---
+# Port 8080 only: 9000 (management) is deliberately not in the Service; kubelet probes reach it as host traffic.
+apiVersion: v1
+kind: Service
+metadata:
+  name: identity
+  namespace: specpulse-hosted
+  labels:
+    app.kubernetes.io/name: identity
+    app.kubernetes.io/part-of: specpulse-hosted
+spec:
+  selector:
+    app.kubernetes.io/name: identity
+  ports:
+    - { name: http, port: 8080, targetPort: http, protocol: TCP }
