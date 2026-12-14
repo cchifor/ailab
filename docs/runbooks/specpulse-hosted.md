@@ -9,8 +9,8 @@ Kustomization `specpulse-hosted-identity`). Namespace `specpulse-hosted`, CNPG c
 Flux Kustomizations, each `dependsOn` the previous with `wait: true`: `specpulse-hosted-identity` (namespace, policies,
 CNPG, Keycloak) -> `specpulse-hosted-install` (the generated keys, Job `install-rN`; Flux waits for the Job to
 complete) -> `specpulse-hosted-app` (Google Secret, PVCs, Service, Deployment `specpulse-hosted` with `web` and
-`provision`). No ingress exists: nothing is admitted to the app pod, and Keycloak's 8080 is admitted only to the install
-Job and the app pod. The retirement commit (below) is merged by hand AFTER the Job has succeeded AND the pre-retirement
+`provision`). The only ingress is the edge proxy (phase 3, below): it reaches the app pod on 8000, and Keycloak's 8080
+is admitted to the edge proxy, the install Job and the app pod. The retirement commit (below) is merged by hand AFTER the Job has succeeded AND the pre-retirement
 checks pass.
 
 Secrets (never printed, never regenerated; names only): `specpulse-hosted-install` (`install`, identity layer),
@@ -181,6 +181,109 @@ and then checks the worker's grant. Verify each independently. None of these pri
    redirect URI is `https://auth.specpulse.ai/realms/sp-login/broker/google/endpoint`.
 3. Merge the retirement commit; Keycloak restarts; repeat 1 and 2. `sp-install` must still answer `401` (it is not
    recreated), and `create-realm` and the `sp-login` output are unchanged.
+
+## Phase 3: the edge for the LAN and cluster tiers (live verification, in this order)
+
+Phase 3 serves `specpulse.ai` (to the app, 8000) and `auth.specpulse.ai` (to Keycloak, 8080) on the edge VIP
+192.168.0.51. Only the LAN tier and the cluster tier reach them. Both hosts are `publish: false`, which means:
+- no Cloudflare record;
+- no tunnel route (the tunnel listener answers 404);
+- the WAN gets 403 on the direct listener.
+
+The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-ai-auth`):
+- `specpulse.ai/healthz` gets 404 at the edge.
+- `auth.specpulse.ai` forwards only the anchored sign-in allowlist in `sp-login` and `sp-<32 hex>`. Master, the admin
+  and account consoles, and everything else get 404.
+
+`K` is `kubectl --context admin@ai -n specpulse-hosted`. Record every result in the PR.
+
+1. **Before the merge.**
+   - `just edge-dns-plan` shows no resource change: no `specpulse.ai` record, the chifor.me records at their old
+     addresses.
+   - `just plan` and `just agent-nodes-plan` show no machine-config change (`cluster_hosts` is unchanged).
+   - The cert-manager token (`cert-manager/cloudflare-api-token`) must have DNS edit on `specpulse.ai`. If it has not,
+     the first issuance never completes and holds every `edge-proxy` change behind it.
+2. **Certificate first.** After the merge, wait until `kubectl --context admin@ai -n edge get certificate specpulse-ai`
+   shows `READY True`. Only then does Flux roll `edge-proxy` (it `dependsOn` `edge-certificates`). Then run
+   `kubectl --context admin@ai -n edge rollout status ds/edge-proxy`.
+   - Check the pair from the LAN for both names:
+     `openssl s_client -connect 192.168.0.51:443 -servername specpulse.ai </dev/null 2>/dev/null | openssl x509 -noout -issuer -ext subjectAltName -enddate`.
+     Expect Let's Encrypt as the issuer and both names in the SAN.
+   - `-servername edge-canary.chifor.me` must still get `*.chifor.me`.
+   - In Prometheus, `edge_cert_probe_success{sni=~"(auth[.])?specpulse[.]ai"}` must be 1 for both.
+3. **LAN smoke.** Run `just edge-smoke --host specpulse-ai --host specpulse-ai-auth` from the workstation:
+   - `/` gets 303 to `/login`;
+   - `/healthz` gets 404;
+   - `auth /` gets 404;
+   - the master discovery document gets 404;
+   - `/admin/master/console/` gets 404;
+   - the `sp-login` discovery document gets 200.
+4. **LAN DNS.** `just edge-gateway-plan` must list exactly the two new CNAMEs to `edge-vip.lan`. Then run
+   `just edge-gateway-apply --plan-hash <hash>` and commit `kubernetes/edge/gateway-state.yaml`. Then check:
+   - `nslookup -type=A specpulse.ai 192.168.0.1` answers the VIP, and so does `auth.specpulse.ai`;
+   - `-type=AAAA` answers no data.
+5. **From both pods (the cluster tier).**
+   - **App pod.** It resolves both names to the VIP, validates the chain and hostname with the system trust store,
+     and is refused the master and admin paths:
+     ```sh
+     K exec -i deploy/specpulse-hosted -c web -- python - <<'PY'
+     import json, socket, urllib.error, urllib.request
+     for n in ("specpulse.ai", "auth.specpulse.ai"):
+         print(n, socket.gethostbyname(n))                                  # 192.168.0.51
+     d = json.load(urllib.request.urlopen("https://auth.specpulse.ai/realms/sp-login/.well-known/openid-configuration"))
+     print(d["issuer"], urllib.request.urlopen(d["jwks_uri"]).status)     # .../realms/sp-login 200
+     for u in ("https://auth.specpulse.ai/realms/master/.well-known/openid-configuration",
+               "https://auth.specpulse.ai/admin/master/console/", "https://specpulse.ai/healthz"):
+         try: print(u, urllib.request.urlopen(u).status, "UNEXPECTED")
+         except urllib.error.HTTPError as e: print(u, e.code)               # 404 each
+     PY
+     ```
+   - **Keycloak pod.** `K exec deploy/identity -c keycloak -- cat /etc/hosts` maps `auth.specpulse.ai` to the VIP, and
+     `K exec deploy/identity -c keycloak -- bash -c 'echo > /dev/tcp/auth.specpulse.ai/443 && echo connected'`
+     connects. Keycloak's JVM validates the chain and the hostname on the central broker's token exchange and JWKS
+     fetch: the first customer-realm login in step 8 proves them. After that login,
+     `K logs deploy/identity -c keycloak --since=1h | grep -iE 'pkix|sslhandshake'` must be empty.
+   - **Audit.** `just edge-callers-audit` lists `specpulse-hosted/identity` and `specpulse-hosted/specpulse-hosted`
+     as OK, with 0 blocked.
+6. **Refusals through the VIP**, from the LAN. With `R="--resolve auth.specpulse.ai:443:192.168.0.51"`,
+   `curl -s -o /dev/null -w '%{http_code}\n' $R <url>` gets 404 for each of these:
+   - `https://auth.specpulse.ai/realms/master/.well-known/openid-configuration`;
+   - `.../admin/master/console/`;
+   - `.../realms/sp-login/account`;
+   - `.../realms/sp-login/protocol/openid-connect/token/introspect`;
+   - with `--path-as-is`, `.../realms/sp-login/../master/` and `.../realms/sp-login/%2e%2e/master/`.
+
+   An outside source gets 403. Through the gateway's NAT loopback (source 192.168.0.1, excluded) run
+   `curl -s -o /dev/null -w '%{http_code}\n' --resolve specpulse.ai:443:$(dig +short chifor.me @1.1.1.1) https://specpulse.ai/`.
+   Run it again from a phone hotspot (a WAN source); both answer 403.
+7. **The form POST callback**, before any real login. Send
+   `curl -s -o /dev/null -w '%{http_code}\n' --resolve specpulse.ai:443:192.168.0.51 -X POST -d 'state=p3check&code=p3check&iss=https%3A%2F%2Fauth.specpulse.ai%2Frealms%2Fsp-login' https://specpulse.ai/auth/callback`.
+   - The answer must be the app's own refusal of an unknown state, not the edge's 403 or 404.
+   - `kubectl --context admin@ai -n edge logs -l app.kubernetes.io/name=edge-proxy -c caddy --since=10m --tail=-1 | grep -c p3check`
+     must print 0.
+   - The real form POST is the owner's sign-in, which follows the plan's phase 3 Verify list.
+8. **Owner's test.** It covers a fresh Google identity and an existing one, through the real allowlist. Record
+   anything the allowlist refused (a 404 in the edge log on `auth.specpulse.ai`). A missing path is a registry change
+   with its tests, never a wider rule.
+
+**The global switches.** `force_tunnel` and `edge_default` are proven by `just edge-test` and are not flipped live for
+this phase. The runtime fixture runs these hosts in three variants:
+- as committed;
+- with `edge_default: direct`;
+- with `force_tunnel: true` over `edge_default: direct`.
+
+In each variant the WAN and the gateway get 403, the tunnel listener gets 404, and the LAN and cluster tiers are
+served. The renderer refuses `publish: false` on any host not pinned `edge: tunnel`, so a later switch cannot make
+them public.
+
+**The unpublished names are absent from the tunnel listener.**
+- The live `:8080` site lists neither name in its known hosts: read the Caddyfile from the `edge-proxy-caddy-*`
+  ConfigMap that `kubectl --context admin@ai -n edge get ds edge-proxy -o yaml` mounts. Below `http://:8080 {`, the
+  `@unknown_host` line has no `specpulse.ai` entry.
+- `kubernetes/apps/apps/edge/cloudflared.yaml` has no rule for either name; its catch-all answers `http_status:404`.
+- Neither name has a Cloudflare record from the module: `just edge-dns-plan` shows none.
+
+Phase 4 (`publish: true`, tunnel routes, zone settings) is a separate change.
 
 ## Empty-database bootstrap (rebuild from current Git)
 

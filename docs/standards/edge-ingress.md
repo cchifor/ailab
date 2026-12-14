@@ -1,6 +1,6 @@
-# Standard: edge ingress (`*.chifor.me`)
+# Standard: edge ingress (`*.chifor.me`, `specpulse.ai`)
 
-**Status:** adopted 2026-10-27 (ADR 0040). Plan and review trail:
+**Status:** adopted 2026-10-27 (ADR 0040; amendments 2026-12-08 and 2026-12-14). Plan and review trail:
 `plans/2026-10-27-edge-ingress-plan.md`. Operations: `docs/runbooks/edge-ingress.md`.
 
 This standard defines how the estate's web hostnames reach their backends, from the internet and
@@ -10,8 +10,8 @@ that breaks one is a change to this standard and needs an ADR.
 
 ## 1. Scope
 
-In scope: every hostname listed in `kubernetes/edge/hostnames.yaml` (the **registry**), all under
-`chifor.me`.
+In scope: every hostname listed in `kubernetes/edge/hostnames.yaml` (the **registry**), in the zones it lists
+(`chifor.me`, the default, and `specpulse.ai`).
 
 Out of scope, and unchanged by this standard:
 - `registry.chifor.me`: a DNS-only A record to the zot LXC.
@@ -35,7 +35,9 @@ Out of scope, and unchanged by this standard:
 ## 3. The registry
 
 `kubernetes/edge/hostnames.yaml` is the single source of truth. `scripts/edge/render.py` validates
-it and fails CI on any violation. Every entry MUST declare:
+it and fails CI on any violation. Hosts are keyed by a stable id, which is also the Caddy matcher name, the
+`dns-records.json` key and the OpenTofu address. `zones` lists every zone with the certificate the direct listener
+serves for it. `direct_target` is the CNAME target of direct hosts in every zone. Every entry MUST declare:
 
 | Field | Values | Meaning |
 |---|---|---|
@@ -43,14 +45,23 @@ it and fails CI on any violation. Every entry MUST declare:
 | `edge` | `default`, `direct`, `tunnel` | public only |
 | `auth` | `native`, `authelia`, `none` | who authenticates people; `none` only for public content or a fixed `respond` backend |
 | `access_gated` | bool | relies on Cloudflare Access while in tunnel mode |
+| `zone`, `name` | optional | the host's zone (default `zone`, `chifor.me`) and its record name (default: the id; `@` is the apex) |
+| `publish` | bool, optional (default true) | false: no Cloudflare record and no tunnel route, a staging state (§4) |
 | `backend` | URL (+ TLS and Host options) or a fixed response | where requests go |
 | `routes` | ordered path rules | exceptions: path guards, splits, restricted paths |
 | `lan_dns` | bool | the gateway serves a local record for it |
-| `cluster_access` | bool, optional (default false) | admits the cluster tier (pods) besides the LAN on the direct listener (§5.3); `auth: native`, not `access_gated`, not admin-tier; also listed in `lan-hosts.json` as `cluster_hosts` |
+| `cluster_access` | bool, optional (default false) | admits the cluster tier (pods) besides the LAN on the direct listener (§5.3); `auth: native`, not `access_gated`, not admin-tier; listed in `lan-hosts.json` `cluster_access_hosts` |
+| `cluster_dns` | bool, optional (default false) | pins the name to the VIP for every pod: listed in `lan-hosts.json` `cluster_hosts`, which the Talos node host entries read; needs `cluster_access` |
 | `smoke` | expected anonymous outcome | what the smoke test asserts |
 
 Validation MUST reject:
-- unknown keys and duplicate names;
+- unknown keys and duplicate names, a zone not in `zones`, and two hosts that resolve to the same name;
+- a host at `direct_target`, a `direct_target` outside `zones`, and two zones that share a certificate or a
+  `cert_dir`;
+- `publish: false` on a public host that is not pinned `edge: tunnel`. With `edge: direct` it serves any WAN source,
+  and with `edge: default` it would after a later `edge_default: direct`;
+- any edge but `tunnel` on `specpulse.ai` and `auth.specpulse.ai`, while their only rate limit is Cloudflare's;
+- `cluster_dns: true` without `cluster_access: true`;
 - a missing security field (`exposure`, `auth`);
 - a private host in tunnel mode;
 - an `access_gated` host whose effective mode is `direct`, unless it is `auth: authelia` or private;
@@ -72,11 +83,12 @@ cloudflared ingress), except for differences listed in the test with a reason.
 |---|---|---|---|
 | public, `direct` | CNAME -> apex, DNS-only | any source | served |
 | public, `tunnel` | CNAME -> tunnel, proxied | LAN tier (admin tier if `access_gated`) | served |
+| public, `tunnel`, `publish: false` | none | LAN tier (+ cluster tier with `cluster_access`) | 404 |
 | private | A -> VIP, DNS-only | admin tier only | 404 |
 | unknown host | none | 404 | 404 |
 
-The apex `chifor.me` A record follows the WAN address through the gateway's DDNS; direct hosts are
-CNAMEs to it, so one record moves them all. Direct hosts MUST NOT acquire an AAAA record unless an
+The apex `chifor.me` A record (`direct_target`) follows the WAN address through the gateway's DDNS; direct hosts
+in every zone are CNAMEs to it, so one record moves them all. Direct hosts MUST NOT acquire an AAAA record unless an
 IPv6 ingress is designed and tested.
 
 Hosts with `lan_dns: true` also get a local record on the gateway resolver, so clients that use it
@@ -113,7 +125,9 @@ and `cloudflared` in their NetworkPolicy.
 - **On the tunnel listener**, redirect a request whose `Cf-Visitor` scheme is `http` to https before
   authentication or proxying.
 - **In access logs**, redact credentials (`Authorization`, `Cookie`, `Cf-Access-Jwt-Assertion`,
-  `Cf-Access-Client-*`, `Cf-Access-Authenticated-User-Email`) and replace query strings.
+  `Cf-Access-Client-*`, `Cf-Access-Authenticated-User-Email`) and replace query strings. Also drop `Referer`,
+  `Location`, `Cookie` and `Set-Cookie` from access and error logs: OAuth `state`, `code` and `iss` travel in the
+  first two.
 
 ### 5.3 Private access
 
@@ -133,12 +147,16 @@ Source trust is decided by the **TCP peer only**, never by a header. There are t
   IP (no SNAT; measured 2026-12-08), so they are not in the LAN. A host with `cluster_access: true`
   admits LAN **or** cluster sources on the **direct listener only** (`@not_lan_or_cluster`); every
   other host refuses them. It exists so in-cluster callers of `router` and `relay` skip Cloudflare,
-  whose ~125 s origin timeout cuts long non-streaming calls (ADR 0040, amendment 2026-12-08). The tier
+  whose ~125 s origin timeout cuts long non-streaming calls (ADR 0040, amendment 2026-12-08), and so the hosted
+  SpecPulse pods reach their own unpublished authority (amendment 2026-12-14). The tier
   is disjoint from the LAN, never reaches the admin tier, and the tunnel listener and the HTTP redirect
   never see it. `cluster_access` is allowed only on `auth: native`, non-`access_gated`, non-admin
   hosts (not private, no `restricted_paths`): the host must authenticate every request itself.
-  The hosts are also listed as `cluster_hosts` in `kubernetes/edge/lan-hosts.json`, which the Talos
-  node host entries read to resolve them to the VIP.
+  **Admission is not resolution.** Hosts with `cluster_dns: true` (`router`, `relay`) are listed as
+  `cluster_hosts` in `kubernetes/edge/lan-hosts.json`, which the Talos node host entries read, so every pod
+  resolves them to the VIP. A `cluster_access` host without `cluster_dns` is reached only by pods whose
+  `hostAliases` map it to the VIP. Each caller in a namespace that restricts egress needs a grant to edge-proxy
+  TCP 8443. `just edge-callers-audit` checks every name in `cluster_access_hosts`.
 
 The registry (`trusted_sources`, `admin_sources`, `cluster_sources`) holds the lists, and the renderer turns each tier
 into explicit CIDRs. Every new path into the LAN (a VLAN, a VPN, a loopback) MUST be measured before it
@@ -161,9 +179,9 @@ Authentication never depends on the edge mode.
 |---|---|
 | Edge proxy | Caddy (pinned digest), DaemonSet on the control-plane nodes. Listeners: 8443 TLS, 8081 redirect, 8080 tunnel (ClusterIP only), 8082 health (503 while `/config/drain` exists), 9180 metrics. No HTTP/3, no proxy response timeouts, `stream_close_delay 5m`, `grace_period 90s` |
 | Address | MetalLB L2, `loadBalancerClass: metallb.io/metallb`, pool `edge` = the VIP only (`autoAssign: false`), advertised from control-plane nodes only. `externalTrafficPolicy: Local`, because MetalLB elects the announcing node among nodes with a ready endpoint. The Service names the pool and the IP explicitly |
-| Certificate | cert-manager wildcard `*.chifor.me` (DNS-01). A sidecar reloads Caddy only for a parseable, matching cert+key pair, and alerts on failure or near expiry |
+| Certificate | One cert-manager Certificate per registry zone (DNS-01, `letsencrypt-cloudflare`): the wildcard `*.chifor.me` (`edge-wildcard`, the catch-all pair for no SNI or an unknown name), and `specpulse-ai` for `specpulse.ai` and `auth.specpulse.ai` in the Flux layer `edge-certificates`. Caddy picks the pair by SNI. A sidecar reloads Caddy only for a parseable, matching cert+key pair of each certificate, and a probe checks the served certificate for each name. Both alert per certificate or SNI on failure or near expiry |
 | Gateway reconciler | `scripts/edge/gateway.py`. Owns only the objects recorded in `kubernetes/edge/gateway-state.yaml`. Plan/apply bound by hash; aborts on partial reads, collisions and drift |
-| Cloudflare | DNS records from the registry (`kubernetes/infra/cloudflare`). Access stays only where `access_gated` hosts remain in tunnel mode |
+| Cloudflare | DNS records from the registry's published hosts (`kubernetes/infra/cloudflare`), one zone id per registry zone. Access stays only where `access_gated` hosts remain in tunnel mode |
 | cloudflared | One catch-all route to the proxy's tunnel listener |
 
 ## 7. Gateway contract
@@ -189,9 +207,11 @@ Order matters. Each step is idempotent:
 
 1. **Gateway DHCP**: `just edge-gateway-plan --only dhcp`, then `just edge-gateway-apply --only dhcp
    --plan-hash <hash>`. Then confirm the VIP has no lease and answers no ARP.
-2. **Flux**: three standalone Kustomizations (`flux get ks` lists each). `metallb` (after
+2. **Flux**: four standalone Kustomizations (`flux get ks` lists each). `metallb` (after
    `infrastructure`) installs MetalLB, and `metallb-config` (after `metallb`) creates the pool and
-   advertisement. `edge-proxy` deploys the proxy after `apps` only. That order carries the Authelia
+   advertisement. `edge-certificates` (after `apps` and `cert-manager-config`, `wait: true`) issues the
+   certificates of the zones other than the default one. `edge-proxy` deploys the proxy after `apps` and
+   `edge-certificates`, so it never mounts a pair that does not exist yet. The dependency on `apps` carries the Authelia
    guarantee because of two preconditions, both of which must hold: `apps` has `wait: true`, so it
    is Ready only once its Deployments have rolled out; and Authelia's configuration is a hash-named
    generated ConfigMap that Authelia reads only at startup, so a rule change renames it and rolls

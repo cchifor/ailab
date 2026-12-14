@@ -50,7 +50,10 @@ the old procedure (`docs/runbooks/internet-exposure.md`) as well, or only the LA
 Steps 1-3 work from P2; step 4 needs the gateway reconciler (P3) and the registry-driven DNS (P4).
 
 1. Add the entry to `hostnames.yaml`, with every security field and a `smoke` outcome, and start it
-   at `edge: tunnel` and `lan_dns: false`.
+   at `edge: tunnel` and `lan_dns: false`. A host in another zone sets `zone` (and `name`, `@` for the apex). That
+   zone needs a `zones` entry, a Certificate in `kubernetes/apps/apps/edge/certificates`, its Secret mounted in
+   `daemonset.yaml` (`CERT_PAIRS`, `PROBE_SNIS`), and a zone id in `kubernetes/infra/cloudflare/dns.tf`. A host
+   staged with `publish: false` gets no record and no tunnel route; flip it to `true` to publish it.
 2. In the SAME PR, if the backend has an ingress NetworkPolicy, admit the `edge-proxy` pods (namespace
    `edge`, `app.kubernetes.io/name: edge-proxy`), or the proxy cannot reach it and step 4 fails.
 3. `just edge-render` (it rewrites the Caddyfile and `kubernetes/edge/dns-records.json`), commit both,
@@ -275,10 +278,24 @@ kubectl --context admin@ai -n edge exec <edge-proxy-pod> -c caddy -- rm /config/
 
 ## Certificates (from P2)
 
-`edge/edge-wildcard` (`*.chifor.me`) renews through cert-manager. The `cert-reloader` sidecar
-reloads Caddy within 5 minutes of a valid new pair. Alerts:
-- `EdgeCertReloadFailing`: check the sidecar's logs; a mismatched pair is kept out on purpose.
-- `EdgeCertExpiringSoon`: the served certificate is under 14 days.
+One Certificate per registry zone renews through cert-manager:
+- `edge/edge-wildcard` (`*.chifor.me`, `kubernetes/apps/apps/edge/proxy`) is the catch-all pair.
+- `edge/specpulse-ai` (`specpulse.ai`, `auth.specpulse.ai`) is in the Flux layer `edge-certificates`
+  (`kubernetes/apps/apps/edge/certificates`), which `edge-proxy` depends on.
+
+Caddy picks the pair by SNI. The `cert-reloader` sidecar watches every pair in `CERT_PAIRS` and reloads Caddy within
+5 minutes of a valid new one. A mismatched pair of one certificate is kept out without holding back the others.
+`cert-probe` checks the certificate served for every name in `PROBE_SNIS`. Alerts, each naming its certificate or SNI:
+- `EdgeCertNotLoaded` / `EdgeCertReloadFailing`: check the sidecar's logs; a mismatched pair is kept out on purpose.
+- `EdgeCertExpiringSoon` (the stored certificate) and `EdgeCertServedExpiringSoon` (the served one): under 14 days.
+- `EdgeCertProbeFailing`: the served certificate does not cover the name, or the handshake failed.
+
+**A first issuance in a new zone blocks the proxy.** Until `edge-certificates` is Ready, Flux applies no
+`edge-proxy` change. So issue the Certificate first, and roll the DaemonSet only after `kubectl --context admin@ai
+-n edge get certificate specpulse-ai` shows `READY True`. The issuer's Cloudflare token
+(`cert-manager/cloudflare-api-token`) needs DNS edit on the zone, for `_acme-challenge`. If issuance is stuck,
+`kubectl --context admin@ai -n edge describe challenge` names the failing step. Fix it, or take the Certificate out
+of the layer, which also takes its mount out of `daemonset.yaml`.
 
 ## Inventory notes
 
@@ -290,10 +307,13 @@ reloads Caddy within 5 minutes of a valid new pair. Alerts:
 - **Removed 2026-10-27**: the dead 443 -> .250 (`k8s`) and 22 -> .68 (`git`) forwards. The DHCP pool
   then started at .50 (cloud-ci-11's static address) and now starts at .52.
 
-## In-cluster callers of the cluster_access hosts (router, relay)
+## In-cluster callers of the cluster_access hosts (router, relay, the hosted SpecPulse names)
 
 Since 2026-12-08, pods resolve `router.chifor.me` and `relay.chifor.me` to the VIP: Talos static hosts, from
-`kubernetes/edge/lan-hosts.json` `cluster_hosts`. A pod in a namespace that restricts egress needs a grant to the
+`kubernetes/edge/lan-hosts.json` `cluster_hosts` (the registry's `cluster_dns` hosts). The other `cluster_access`
+hosts (`specpulse.ai`, `auth.specpulse.ai`; ADR 0040, amendment 2026-12-14) are not node-pinned: only a pod whose
+`hostAliases` map the name to the VIP reaches the edge that way. Every other pod uses public DNS (none for an
+unpublished host). `lan-hosts.json` `cluster_access_hosts` lists both kinds. A pod in a namespace that restricts egress needs a grant to the
 edge-proxy pods on 8443, in `kubernetes/apps/apps/edge/proxy/cluster-egress.yaml`. Without one, its calls time out.
 That happened to the Strive Assistant on 2026-12-08, 20:03-20:10Z.
 
@@ -301,6 +321,8 @@ That happened to the Strive Assistant on 2026-12-08, 20:03-20:10Z.
   uses the live cluster. It lists every caller and exits 1 on a BLOCKED one.
 - **Workloads that only name a host in config,** and never call it, go in `scripts/edge/cluster-callers-ignore.txt`,
   with the reason.
-- **Pods with a `hostAliases` entry** do not use the VIP. A restricted pod whose containers set `HTTPS_PROXY` is OK only as an
+- **Pods with a `hostAliases` entry to another address** do not use the VIP. One that aliases the name to the VIP
+  does, and is audited like a node-pinned caller (the hosted SpecPulse pods; their grants are
+  `kubernetes/apps/specpulse-hosted/*/networkpolicies.yaml`, `*-to-edge`). A restricted pod whose containers set `HTTPS_PROXY` is OK only as an
   assumption (Node fetch ignores the variable by default), so give real callers a direct grant. The audit also models
   CiliumNetworkPolicy and CiliumClusterwideNetworkPolicy egress rules.

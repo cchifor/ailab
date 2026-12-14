@@ -98,3 +98,62 @@ host, still refuse cluster sources with 403.
 
 **Risk accepted.** In-cluster callers of these two hosts skip Cloudflare's WAF and rate limits. Both
 hosts authenticate every request natively, and no router key restricts source addresses (verified).
+
+## Amendment 2026-12-14: a second zone, an unpublished staging state, and node pinning split from cluster admission
+
+**Why.** Hosted SpecPulse (`plans/2026-12-14-specpulse-hosted-signin.md`, decisions D7 and D8, phase 3) has
+`specpulse.ai` and `auth.specpulse.ai` in another Cloudflare zone. Both must be reachable from the LAN and the
+cluster before they are public, so the owner can test sign-in and the pods can reach their own public authority.
+The registry had three limits:
+- it held one zone;
+- every public host got a Cloudflare record and a tunnel route;
+- every `cluster_access` host was pinned to the VIP on every Talos node.
+
+**What.**
+- **Zones.** `zones` maps each zone to the certificate the direct listener serves for it. Hosts keep their stable ids,
+  which remain the Caddy matcher names, the `dns-records.json` keys and the OpenTofu addresses. Two optional fields
+  place a host: `zone` (default: the registry's `zone`, `chifor.me`) and `name` (default: the id; `@` is the apex).
+  Every resolved name is unique.
+  - The default zone keeps the catch-all site `https://:8443`. Each other zone is a named site with its own `tls`
+    pair, so Caddy picks the pair by SNI while routing and trust still follow Host.
+  - `direct_target` (`chifor.me`, the DDNS-kept name) is the CNAME target of every direct host, in every zone. A
+    direct host at a zone apex would otherwise be a CNAME to itself. The renderer refuses a host at that name, and the
+    module refuses a CNAME to itself.
+  - The Cloudflare module maps each zone to its id (`specpulse.ai` = `d1529cf706dc047f91da5c71abe722f6`).
+- **`publish`** (default true). With `publish: false` the host has no Cloudflare record and no tunnel route: the
+  tunnel listener answers 404 for it. Only the direct listener's tiers reach it, which are the LAN, plus the cluster
+  tier with `cluster_access`.
+  - `publish: false` is refused unless the host is pinned `edge: tunnel`. `edge: direct` serves any WAN source that
+    sends the Host, record or not. `edge: default` would do the same after a later `edge_default: direct`.
+  - `specpulse.ai` and `auth.specpulse.ai` are refused any other edge while their only rate limit is Cloudflare's.
+  - The module derives its expected record set from the published hosts. A resource precondition rejects a record
+    for an unpublished host, even in a targeted plan.
+  - Phase 4 flips `publish: true`.
+- **`cluster_dns`** splits node pinning from cluster admission.
+  - `cluster_access` still only admits the pod CIDR on the direct listener.
+  - `cluster_dns` (needs `cluster_access`) lists the name in `lan-hosts.json` `cluster_hosts`, which the Talos
+    modules read. `router` and `relay` carry both, so both Talos plans are unchanged.
+  - A `cluster_access` host without `cluster_dns` is reached only by pods whose `hostAliases` map it to the VIP, and
+    that are granted egress to edge-proxy TCP 8443.
+  - `lan-hosts.json` `cluster_access_hosts` lists every cluster-admitted name for `just edge-callers-audit`. The audit
+    counts an alias-only name only where a pod aliases it to the VIP.
+- **Certificates.** The direct listener holds one cert-manager Certificate per zone. `edge/specpulse-ai` (DNS-01,
+  `letsencrypt-cloudflare`, both names) lives in its own Flux Kustomization `edge-certificates` (`wait: true`).
+  `edge-proxy` depends on it, so the DaemonSet that mounts its Secret rolls only after the Certificate is Ready.
+  `cert-reloader` watches every pair (`CERT_PAIRS`), `cert-probe` checks every name (`PROBE_SNIS`), and the gauges and
+  alerts carry the certificate or the SNI.
+- **Logs.** Every host's access and error logs drop `Referer`, `Location`, `Cookie` and `Set-Cookie`. OAuth `state`,
+  `code` and `iss` travel in the first two, and the query was already replaced.
+
+**What does not change.**
+- The chifor.me hosts' routing, records and OpenTofu addresses. Only the generated files' hashes move.
+- The tunnel listener for every published host.
+- The Talos host entries.
+- The `cluster_access` refusals. `restricted_paths` are not used for the new hosts: `/healthz` on `specpulse.ai` and
+  everything outside Keycloak's sign-in allowlist on `auth.specpulse.ai` get 404 from explicit routes.
+
+**Risk accepted.**
+- The LAN tier includes the dev-workers and CI runners, which run agent- and PR-written code, so they reach both
+  sign-in hosts. This is accepted because the same paths go public in phase 4.
+- In-cluster callers skip Cloudflare's WAF and rate limit, as for `router` and `relay`.
+- A failed `specpulse-ai` issuance holds every `edge-proxy` update until the Certificate is Ready.
