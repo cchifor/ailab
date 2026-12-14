@@ -30,8 +30,9 @@ limit of 1200 requests a minute configurable, with the same default, and the dep
 
 **Configuration.** Three optional fields: `accounts[].billingOrg` (API accounts only), `policies[].archived` and
 `balancePlans`. None is set at roll time. The 1c7b5ae schema is not strict, so after a rollback it would drop them
-silently. An archived route would serve again, and a balance plan would vanish at the next configuration write. Before
-rolling back, restore any route archived since the roll and note any balance plan.
+silently. An archived route would serve again, and balance plans and account mappings would vanish at the next
+configuration write. Before rolling back, restore any route archived since the roll and save the balance plans and
+every account's `billingOrg` (see Rollback).
 
 ## Storage: SQLite v8 to v9 (#242)
 
@@ -141,8 +142,8 @@ the rollback's restart, and the balance tables were unchanged. No sidecar after 
    `kubectl --context admin@ai -n llm-router rollout status deploy/llm-router --timeout=300s`. The backup init
    container takes the `pre-route-lifecycle-20261214` snapshot first. Check that its log reports it and that
    `/data/backups/pre-route-lifecycle-20261214/COMPLETE` exists.
-   **Expected gap: about 95 s with no Ready router pod.** This is deploy 1's measured roll (94 s, 19:24:36 to
-   19:26:10Z), part by part:
+   **Expected gap: about 94 s with no Ready router pod**, deploy 1's measured roll (19:24:36 to 19:26:10Z). Its parts
+   below add up to 93 s; the remaining second falls between them:
    - the old pod's drain, about 20 s (SIGTERM to exit; it stops answering `/ready` at once);
    - pod setup before the image pull, about 24 s (sandbox and the iSCSI volume on the same node);
    - the image pull, about 10 s (the new image is not on the node yet);
@@ -188,6 +189,12 @@ Revert this change. That restores:
 - the `chifor.me/release` annotation `router-0.1.0-20261214-main-1c7b5ae` (deployment revision 131);
 - the backup label `pre-route-usage-20261214`, whose snapshot exists, so the init container only verifies it.
 
-Restore any route archived since the roll (#248) first, and note any balance plan (#242): the previous image drops
-both fields. No database restore is needed: the previous image starts and serves on the v9 data, keeps
-`user_version` 9, ignores the three balance tables, and restarts the route clocks once.
+**First, the three configuration fields** the previous image drops. None is set at roll time; check
+`GET /admin/v1/config` before reverting:
+- `policies[].archived` (#248): restore every route archived since the roll, or the previous image serves it again;
+- `balancePlans` and every account's `accounts[].billingOrg` (#242): save both from the configuration. The previous
+  image drops them at its next configuration write, and with them the plans and the account-to-organization mapping.
+  After rolling forward again, write the saved plans and mappings back in one configuration write.
+
+No database restore is needed: the previous image starts and serves on the v9 data, keeps `user_version` 9, ignores
+the three balance tables, and restarts the route clocks once.

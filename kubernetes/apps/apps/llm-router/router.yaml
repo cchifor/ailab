@@ -149,7 +149,8 @@ spec:
           # Rollback: revert this change (the previous image
           # registry.chifor.me/llm-router/router@sha256:b55093e303df8102aa3c53e69045ad7dc2daf4950e0d7c98c94cd48553d35bc6, source 1c7b5ae).
           # Staged: the previous image starts and serves on the v9 data, which stays at user_version 9; no restore is needed.
-          # Restore any route archived since the roll (#248) first: the previous image drops the archived field.
+          # First restore any route archived since the roll (#248) and save balancePlans and every accounts[].billingOrg
+          # (#242): the previous image drops all three fields. Write them back after rolling forward again.
           image: registry.chifor.me/llm-router/router@sha256:58ff0598778b6e73b22d739dd6b4315d0f1ed3ffa95629bd4d53fdca62b4f427
           imagePullPolicy: IfNotPresent
           workingDir: /app
