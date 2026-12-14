@@ -1081,8 +1081,8 @@ class SpecpulseZoneSettings(unittest.TestCase):
                       "  for_each = { for k, ids in local.specpulse_live_ids : k => ids[0] if length(ids) == 1 }\n"
                       "  zone_id  = local.specpulse_zone_id\n  id       = each.value\n}", self.tf)
         # every check by name (the refusal lists the failing ones): the zone's switches and entrypoints, and in each
-        # entrypoint its one rule, enabled, with the reviewed action and expression, and the rate limit's parameters.
-        # Compared with the whitespace collapsed, so `tofu fmt`'s alignment does not matter
+        # entrypoint its one rule, enabled, with the reviewed action, expression and parameters. Compared with the
+        # whitespace collapsed, so `tofu fmt`'s alignment does not matter
         flat = " ".join(self.tf.split())
         for check in ("bot_fight_mode_off = try(data.cloudflare_bot_management.specpulse_live[0].fight_mode, null) == false",
                       "js_detections_off = try(data.cloudflare_bot_management.specpulse_live[0].enable_js, null) == false",
@@ -1093,6 +1093,10 @@ class SpecpulseZoneSettings(unittest.TestCase):
                       '"${k}_enabled" = try(local.specpulse_live_rule[k].enabled, null) == true',
                       '"${k}_action" = try(local.specpulse_live_rule[k].action, null) == rs.action',
                       '"${k}_expression" = try(local.specpulse_live_rule[k].expression, null) == rs.expression',
+                      '{ for p, v in local.specpulse_cache_parameters : "cache_param_${p}" => '
+                      "try(local.specpulse_live_rule.cache.action_parameters[p], null) == v }",
+                      '{ for p, v in local.specpulse_config_parameters : "config_param_${p}" => '
+                      "try(local.specpulse_live_rule.config.action_parameters[p], null) == v }",
                       "ratelimit_period = try(local.specpulse_live_rule.ratelimit.ratelimit.period, null) == "
                       "local.specpulse_auth_start_limit.period",
                       "ratelimit_requests_per_period = try(local.specpulse_live_rule.ratelimit.ratelimit.requests_per_period, "
@@ -1107,6 +1111,8 @@ class SpecpulseZoneSettings(unittest.TestCase):
             self.assertIn(check, flat)
         # the refusal names the failing checks
         self.assertIn('whose settings are not live, failing: ${join(", ", local.specpulse_live_failing)}', dns)
+        # and the parameters checked are the ones the rulesets set
+        self.assertIn("specpulse_cache_parameters = { cache = false }", self.tf)
         # no resource reference: a chifor.me record's plan never pulls in this zone's resources
         live = self.tf[self.tf.index("  specpulse_live_entrypoints = "):self.tf.index('data "cloudflare_bot_management"')]
         self.assertIn('output "specpulse_zone_live" {', live)  # the diagnostics, null until the zone has a record
@@ -1135,15 +1141,20 @@ class SpecpulseZoneSettings(unittest.TestCase):
         self.assertIn("phase       = local.specpulse_rulesets.cache.phase", cache)
         self.assertIn("expression        = local.specpulse_rulesets.cache.expression", cache)
         self.assertIn("action            = local.specpulse_rulesets.cache.action", cache)
-        self.assertIn("action_parameters = { cache = false }", cache)
+        self.assertIn("action_parameters = local.specpulse_cache_parameters", cache)
+        self.assertIn("specpulse_cache_parameters = { cache = false }", self.tf)
         config = self.block("cloudflare_ruleset", "specpulse_config")
         self.assertIn("phase       = local.specpulse_rulesets.config.phase", config)
-        self.assertIn("expression  = local.specpulse_rulesets.config.expression", config)
-        self.assertIn("action      = local.specpulse_rulesets.config.action", config)
+        self.assertIn("expression        = local.specpulse_rulesets.config.expression", config)
+        self.assertIn("action            = local.specpulse_rulesets.config.action", config)
+        self.assertIn("action_parameters = local.specpulse_config_parameters", config)
+        params = self.tf[self.tf.index("  specpulse_config_parameters = {"):]
+        params = params[:params.index("\n  }\n")]
         for setting in ("bic                      = false", 'security_level           = "essentially_off"',
                         "email_obfuscation        = false", "automatic_https_rewrites = false",
                         "rocket_loader            = false"):
-            self.assertIn(setting, config)
+            self.assertIn(setting, params)
+        self.assertEqual(len(params.splitlines()), 6)  # those five, nothing else
         for body in (cache, config):
             self.assertEqual(len(re.findall(r"\n    expression\s+=", body)), 1)  # one rule each
             self.assertIn("enabled = true", body.replace("enabled           = true", "enabled = true"))

@@ -23,8 +23,9 @@ specpulse-zone.tf's specpulse_zone_live), read through the provider's data sourc
   published-no-ratelimit  everything live but the rate-limiting entrypoint: refused.
   published-foreign-entrypoint  everything live, plus a zone entrypoint the module does not declare (custom rules
                         made in the dashboard): refused.
-  published-rule-empty / -disabled / -modified / -extra  the three entrypoints present under their names, but one
-                        holds no rule, its rule disabled, the rate limit's threshold changed, or a second rule: each
+  published-rule-empty / -disabled / -modified / -extra / -cache-on / -bic-on  the three entrypoints present under
+                        their names, but one holds no rule, its rule disabled, the rate limit's threshold changed, a
+                        second rule, the cache rule caching, or the configuration rule's browser check on: each
                         refused, in the plan and in a plan targeted at the record, the refusal naming exactly the
                         failing checks (local.specpulse_live_checks);
   published-rule-expression  the rate limit on another path: refused, naming ratelimit_expression;
@@ -131,8 +132,27 @@ AUTH_PATHS = ('(http.host eq "auth.specpulse.ai") or (http.host eq "specpulse.ai
               '"/api/v1/commands/logout"}))')
 
 
-def rule(action, expression, ratelimit=None, enabled=True, rid="0"):
-    return {"action": action, "action_parameters": None, "categories": None, "description": "", "enabled": enabled,
+# Every attribute of a rule's action_parameters in the data source (provider 5.30.0, the lock file's): an override
+# must give each one, so the mock sets the rule's own parameters and null for the rest.
+AP_FIELDS = ["additional_cacheable_ports", "algorithms", "asset_name", "automatic_https_rewrites", "autominify",
+             "bic", "browser_ttl", "cache", "cache_key", "cache_reserve", "content", "content_converter",
+             "content_type", "cookie_fields", "disable_apps", "disable_rum", "disable_zaraz", "edge_ttl",
+             "email_obfuscation", "expression", "fonts", "from_list", "from_value", "headers", "host_header",
+             "hotlink_protection", "id", "immutable", "increment", "matched_data", "max_age", "mirage",
+             "must_revalidate", "must_understand", "no_cache", "no_store", "no_transform", "operation",
+             "opportunistic_encryption", "origin", "origin_cache_control", "origin_error_page_passthru",
+             "origin_range_requests", "overrides", "phases", "polish", "private", "products", "proxy_revalidate",
+             "public", "raw_response_fields", "read_timeout", "redirects_for_ai_training",
+             "request_body_buffering", "request_fields", "respect_strong_etags", "response",
+             "response_body_buffering", "response_fields", "rocket_loader", "rules", "ruleset", "rulesets",
+             "s_maxage", "security_level", "serve_stale", "server_side_excludes", "sni", "ssl", "stale_if_error",
+             "stale_while_revalidate", "status_code", "strip_etags", "strip_last_modified", "strip_set_cookie",
+             "sxg", "transformed_request_fields", "uri", "values", "vary", "webmcp_enabled", "webmcp_packs"]
+
+
+def rule(action, expression, ratelimit=None, enabled=True, rid="0", params=None):
+    return {"action": action, "categories": None, "description": "", "enabled": enabled,
+            "action_parameters": None if params is None else {a: params.get(a) for a in AP_FIELDS},
             "exposed_credential_check": None, "expression": expression, "id": hashlib.md5(rid.encode()).hexdigest(),
             "logging": None, "ratelimit": ratelimit, "ref": rid}
 
@@ -143,9 +163,12 @@ def ratelimit(requests=5, period=10, mitigation=10, characteristics=("cf.colo.id
             "score_response_header_name": None}
 
 
+CACHE_PARAMS = {"cache": False}
+CONFIG_PARAMS = {"bic": False, "security_level": "essentially_off", "email_obfuscation": False,
+                 "automatic_https_rewrites": False, "rocket_loader": False}
 RL_EXPR = '(http.request.uri.path eq "/auth/start")'
-REVIEWED_RULES = {"cache": [rule("set_cache_settings", AUTH_PATHS, rid="cache")],
-                  "config": [rule("set_config", AUTH_PATHS, rid="config")],
+REVIEWED_RULES = {"cache": [rule("set_cache_settings", AUTH_PATHS, rid="cache", params=CACHE_PARAMS)],
+                  "config": [rule("set_config", AUTH_PATHS, rid="config", params=CONFIG_PARAMS)],
                   "ratelimit": [rule("block", RL_EXPR, ratelimit(), rid="rl")]}
 
 
@@ -345,13 +368,18 @@ def main() -> int:
         # the three entrypoints under their names, one of them not holding exactly its reviewed rule, each named
         # by its failing checks (all of them, in order)
         broken = {
-            "empty": ({"cache": []}, "cache_action, cache_enabled, cache_expression, cache_one_rule ("),
+            "empty": ({"cache": []},
+                      "cache_action, cache_enabled, cache_expression, cache_one_rule, cache_param_cache ("),
             "disabled": ({"ratelimit": [rule("block", RL_EXPR, ratelimit(), enabled=False, rid="rl")]},
                          "ratelimit_enabled ("),
             "modified": ({"ratelimit": [rule("block", RL_EXPR, ratelimit(50), rid="rl")]},
                          "ratelimit_requests_per_period ("),
-            "extra": ({"config": REVIEWED_RULES["config"] + [rule("set_config", "(true)", rid="extra")]},
-                      "config_one_rule ("),
+            "extra": ({"config": REVIEWED_RULES["config"] + [rule("set_config", "(true)", rid="extra",
+                                                                 params=CONFIG_PARAMS)]}, "config_one_rule ("),
+            "cache-on": ({"cache": [rule("set_cache_settings", AUTH_PATHS, rid="cache", params={"cache": True})]},
+                         "cache_param_cache ("),
+            "bic-on": ({"config": [rule("set_config", AUTH_PATHS, rid="config",
+                                        params=dict(CONFIG_PARAMS, bic=True))]}, "config_param_bic ("),
         }
         for case, (rules, failing) in broken.items():  # a failed run skips the next, so the two plans run apart
             for kind, runs in (("plan", PLAN % ""), ("record", TARGETED % ("specpulse-ai", ""))):

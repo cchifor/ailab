@@ -513,14 +513,14 @@ before step 2. A readback proves the zone's state only while nothing else writes
 
 The zone settings and the records never share a plan. `dns.tf` refuses a `specpulse.ai` record unless the zone's
 settings are already live: Bot Fight Mode and JS detections off, the zone's entrypoints exactly the three of
-`specpulse-zone.tf`, and each holding exactly its one reviewed rule, enabled, with the reviewed action and
-expression, the rate limit with its reviewed period, threshold, timeout and characteristics. It reads them from
-Cloudflare at plan time (`local.specpulse_zone_live`). So a plan that would create the records together with the
-settings, or without them, fails, whatever it targets. Each check has a name (`local.specpulse_live_checks`), and
-the refusal lists the ones that failed: `... whose settings are not live, failing: ratelimit_enabled (...)`.
-`scripts/tests/cloudflare_dns_guards.py` plans both, and an empty entrypoint, a disabled, changed or extra rule. The
-rules' other parameters (cache off, the configuration rule's settings) are not in that check: step 3's readback
-shows them.
+`specpulse-zone.tf`, and each holding exactly its one reviewed rule, enabled, with the reviewed action, expression
+and parameters: the cache rule's bypass (`cache` false), each of the configuration rule's five settings, and the
+rate limit's period, threshold, timeout and characteristics. It reads them from Cloudflare at plan time
+(`local.specpulse_zone_live`). So a plan that would create the records together with the settings, or without
+them, fails, whatever it targets. Each check has a name (`local.specpulse_live_checks`), and the refusal lists the
+ones that failed: `... whose settings are not live, failing: config_param_bic (...)`.
+`scripts/tests/cloudflare_dns_guards.py` plans both, and an empty entrypoint, a disabled, changed or extra rule, the
+cache rule caching, and the browser check on.
 
 1. **Prep merged.** Flux rolls the connectors on the config-revision bump. `rollout status` alone can pass on the
    old Deployment before Flux has applied the merge, and a connector's readiness only proves the tunnel, not its
@@ -889,7 +889,7 @@ plan of the module then fails, `chifor.me`'s records included, until the drift i
 `chifor.me` record does not read the zone, and still runs. To see what failed:
 - the error names the failing checks: `<record> is in zone specpulse.ai, whose settings are not live, failing:
   <check names> (...)`. A name is the entrypoint and what was compared: `entrypoints_exact`, `bot_fight_mode_off`,
-  `ratelimit_enabled`, `ratelimit_expression`, and so on;
+  `ratelimit_enabled`, `ratelimit_expression`, `config_param_bic`, and so on;
 - `readback "$plan_dir/now.json"` (the preamble above) shows what Cloudflare has, against step 3's values;
 - a plan that passes shows the checks, the failing ones and the live rules as the output `specpulse_zone_live`.
 

@@ -29,6 +29,16 @@ locals {
   # share the budget.
   specpulse_auth_start_limit           = { requests = 5, period = 10, mitigation = 10 }
   specpulse_auth_start_characteristics = ["cf.colo.id", "ip.src"]
+  # The cache and configuration rules' parameters: the bypass, and no browser check, the lowest security level and
+  # no HTML or script rewriting. The rulesets below set them, and the live check compares each one.
+  specpulse_cache_parameters = { cache = false }
+  specpulse_config_parameters = {
+    bic                      = false
+    security_level           = "essentially_off"
+    email_obfuscation        = false
+    automatic_https_rewrites = false
+    rocket_loader            = false
+  }
   # The three entrypoints, by phase, each with its one reviewed rule's action and expression: the rulesets below
   # take them from here, and the records' live check (specpulse_zone_live) holds what Cloudflare has to exactly these.
   specpulse_rulesets = {
@@ -50,14 +60,14 @@ locals {
   # Is what this file sets LIVE on the zone, read from Cloudflare at plan time? Bot Fight Mode and JS detections off;
   # the zone's entrypoints exactly the three above: none missing, and none the module does not declare (one made in
   # the dashboard could challenge the authentication paths, and importing it would discard its rules); and in each,
-  # exactly its one reviewed rule, enabled, with the reviewed action and expression, and the rate limit's period,
-  # threshold, mitigation timeout and characteristics. An empty entrypoint, a disabled, changed or extra rule fails
-  # it. Cloudflare's own rulesets (kind "managed") are not entrypoints of the zone. dns.tf refuses a record in the
-  # zone without it, so the records can be planned only once this file has been applied on its own (phase 4, step
-  # 2): a plan that would create them together with these settings, or without them, is refused, whatever it
-  # targets. Each check has a name (specpulse_live_checks), and dns.tf's refusal lists the failing ones. The rules'
-  # other parameters (cache off, the configuration settings) are step 3's readback. Only read once the zone has a
-  # record, so plans before the flip never call these APIs.
+  # exactly its one reviewed rule, enabled, with the reviewed action and expression, the cache rule's bypass, each
+  # of the configuration rule's parameters, and the rate limit's period, threshold, mitigation timeout and
+  # characteristics. An empty entrypoint, a disabled, changed or extra rule fails it. Cloudflare's own rulesets
+  # (kind "managed") are not entrypoints of the zone. dns.tf refuses a record in the zone without it, so the records
+  # can be planned only once this file has been applied on its own (phase 4, step 2): a plan that would create them
+  # together with these settings, or without them, is refused, whatever it targets. Each check has a name
+  # (specpulse_live_checks), and dns.tf's refusal lists the failing ones. Only read once the zone has a record, so
+  # plans before the flip never call these APIs.
   specpulse_live_entrypoints = toset([
     for r in try(data.cloudflare_rulesets.specpulse_live[0].rulesets, []) : "${r.phase} ${r.name}" if r.kind == "zone"
   ])
@@ -80,6 +90,8 @@ locals {
       "${k}_action"     = try(local.specpulse_live_rule[k].action, null) == rs.action
       "${k}_expression" = try(local.specpulse_live_rule[k].expression, null) == rs.expression
     }]...),
+    { for p, v in local.specpulse_cache_parameters : "cache_param_${p}" => try(local.specpulse_live_rule.cache.action_parameters[p], null) == v },
+    { for p, v in local.specpulse_config_parameters : "config_param_${p}" => try(local.specpulse_live_rule.config.action_parameters[p], null) == v },
     {
       ratelimit_period              = try(local.specpulse_live_rule.ratelimit.ratelimit.period, null) == local.specpulse_auth_start_limit.period
       ratelimit_requests_per_period = try(local.specpulse_live_rule.ratelimit.ratelimit.requests_per_period, null) == local.specpulse_auth_start_limit.requests
@@ -138,7 +150,7 @@ resource "cloudflare_ruleset" "specpulse_cache" {
     description       = "Authentication paths: bypass the cache"
     expression        = local.specpulse_rulesets.cache.expression
     action            = local.specpulse_rulesets.cache.action
-    action_parameters = { cache = false }
+    action_parameters = local.specpulse_cache_parameters
     enabled           = true
   }]
 }
@@ -150,18 +162,12 @@ resource "cloudflare_ruleset" "specpulse_config" {
   kind        = "zone"
   phase       = local.specpulse_rulesets.config.phase
   rules = [{
-    ref         = "specpulse_auth_no_challenge"
-    description = "Authentication paths: no browser check, lowest security level, no HTML or script rewriting"
-    expression  = local.specpulse_rulesets.config.expression
-    action      = local.specpulse_rulesets.config.action
-    action_parameters = {
-      bic                      = false
-      security_level           = "essentially_off"
-      email_obfuscation        = false
-      automatic_https_rewrites = false
-      rocket_loader            = false
-    }
-    enabled = true
+    ref               = "specpulse_auth_no_challenge"
+    description       = "Authentication paths: no browser check, lowest security level, no HTML or script rewriting"
+    expression        = local.specpulse_rulesets.config.expression
+    action            = local.specpulse_rulesets.config.action
+    action_parameters = local.specpulse_config_parameters
+    enabled           = true
   }]
 }
 
