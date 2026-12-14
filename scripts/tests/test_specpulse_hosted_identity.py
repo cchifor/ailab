@@ -163,7 +163,8 @@ class IdentityLayer(unittest.TestCase):
 
     def test_flux_health_check_requires_a_ready_true_condition(self):
         ks = load(FLUX)
-        self.assertEqual([k["metadata"]["name"] for k in ks], ["specpulse-hosted-identity"])
+        # Phase 2 appends `specpulse-hosted-install` and `-app` (test_specpulse_hosted_phase2.py); this layer is first.
+        self.assertEqual(ks[0]["metadata"]["name"], "specpulse-hosted-identity")
         spec = ks[0]["spec"]
         self.assertEqual(spec["path"], "./kubernetes/apps/specpulse-hosted/identity")
         self.assertIs(spec["wait"], True)
