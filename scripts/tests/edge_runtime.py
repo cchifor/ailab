@@ -20,9 +20,10 @@ and Authelia a stand-in (allow / deny / anonymous) that reports the headers it r
 Three registry variants run: AS COMMITTED (every host tunnel-mode), DIRECT (edge_default direct, a
 synthetic private host, vault's /admin made private) and FORCED (edge_default direct under
 force_tunnel), so both modes, both global switches and the private rules are exercised whatever the
-rollout phase. Each registry zone's certificate pair is mounted where the DaemonSet mounts it, and the
-certificate reloader runs beside Caddy as in the pod (it stages and activates the other zones' sites), so
-SNI selection is real. The reloader's own cases (renewals, broken and missing pairs, a cold start without
+rollout phase. While specpulse.ai and auth.specpulse.ai are `publish: false`, a fourth, PUBLISHED, runs
+them published (phase 4 ahead of its flip). Each registry zone's certificate pair is mounted where the DaemonSet
+mounts it, and the certificate reloader runs beside Caddy as in the pod (it stages and activates the other zones'
+sites), so SNI selection is real. The reloader's own cases (renewals, broken and missing pairs, a cold start without
 another zone's Secret, a Caddy restart on the staged copies) and log redaction are tested last, after the
 failure cases that make Caddy write error logs.
 
@@ -572,11 +573,8 @@ def suite_specpulse(reg):
          lambda r: expect(r, 200, app) + one_forwarded_port(r)),
         ("cluster", direct("spa-xfp", SPA, DISCOVERY, headers=[["X-Forwarded-Port", "1"], ["x-forwarded-port", "443"]]),
          lambda r: expect(r, 200, idp) + one_forwarded_port(r)),
-        # the unpublished names are unknown on the tunnel listener, before any client check
-        ("tunnel", tunnel("sp-tun", SP), lambda r: not_backend(r, 404)),
-        ("tunnel", tunnel("spa-tun", SPA, DISCOVERY), lambda r: not_backend(r, 404)),
-        ("tunnel", tunnel("sp-tun-http", SP, visitor='{"scheme":"http"}'), lambda r: not_backend(r, 404)),
-        ("tunnel", tunnel("sp-tun-noip", SP, cf_ip=None, visitor=None), lambda r: not_backend(r, 404)),
+        # the tunnel listener: 404 while unpublished, the same edge rules as the direct listener once published
+        *sp_tunnel_cases(reg, "sp", full=True),
         # the redirect listener knows them (the LAN's port 80)
         ("trusted", {"id": "sp-redir", "port": 8081, "host": SP, "target": "/login"},
          lambda r: expect(r, 308, location="https://specpulse.ai/login")),
@@ -601,6 +599,45 @@ def suite_specpulse(reg):
     # an encoded character that decodes to an allowed path is allowed, and Keycloak decodes it the same way
     cases.append(("trusted", direct("spa-enc-ok", SPA, "/realms/sp%2dlogin/.well-known/openid-configuration"),
                   lambda r: expect(r, 200, idp)))
+    return cases
+
+
+def sp_tunnel_cases(reg, label, full=False):
+    """The two names on the tunnel listener. Unpublished (phase 3): unknown there, 404 before any client check.
+    Published (phase 4): served for the client Cloudflare names, with the direct listener's path rules (health 404,
+    Keycloak's allowlist, the raw-URI guard); `full` runs every allowlist case through the tunnel too."""
+    W = "203.0.113.7"
+    if not (render.published(reg, "specpulse-ai") or render.published(reg, "specpulse-ai-auth")):
+        return [
+            ("tunnel", tunnel(f"{label}-tun", SP), lambda r: not_backend(r, 404)),
+            ("tunnel", tunnel(f"{label}-tun-auth", SPA, DISCOVERY), lambda r: not_backend(r, 404)),
+            ("tunnel", tunnel(f"{label}-tun-http", SP, visitor='{"scheme":"http"}'), lambda r: not_backend(r, 404)),
+            ("tunnel", tunnel(f"{label}-tun-noip", SP, cf_ip=None, visitor=None), lambda r: not_backend(r, 404)),
+        ]
+    if not (render.published(reg, "specpulse-ai") and render.published(reg, "specpulse-ai-auth")):
+        raise RuntimeError("specpulse.ai and auth.specpulse.ai are published together or not at all")
+    app, idp = reg["hosts"]["specpulse-ai"]["backend"]["url"], reg["hosts"]["specpulse-ai-auth"]["backend"]["url"]
+    fwd = lambda host: {"Host": host, "X-Forwarded-Host": host, "X-Forwarded-Port": "443"}  # noqa: E731
+    cases = [
+        ("tunnel", tunnel(f"{label}-tun", SP, headers=SPOOF), lambda r: expect(r, 200, app, W, present=fwd(SP))),
+        ("tunnel", tunnel(f"{label}-tun-auth", SPA, DISCOVERY), lambda r: expect(r, 200, idp, W, present=fwd(SPA))),
+        ("tunnel", tunnel(f"{label}-tun-http", SP, "/login?x=1", visitor='{"scheme":"http"}'),
+         lambda r: expect(r, 308, location="https://specpulse.ai/login?x=1")),
+        ("tunnel", tunnel(f"{label}-tun-noip", SP, cf_ip=None), lambda r: not_backend(r, 400)),
+        ("tunnel", tunnel(f"{label}-tun-health", SP, "/healthz"), lambda r: not_backend(r, 404)),
+        ("tunnel", tunnel(f"{label}-tun-master", SPA, "/realms/master/.well-known/openid-configuration"),
+         lambda r: not_backend(r, 404)),
+        ("tunnel", tunnel(f"{label}-tun-admin", SPA, "/admin/master/console/"), lambda r: not_backend(r, 404)),
+        ("tunnel", tunnel(f"{label}-tun-guard", SPA, "/realms/sp-login/%2e%2e/master/"), lambda r: not_backend(r, 404)),
+        ("tunnel", signin_post(f"{label}-tun-callback", SP, listener="tunnel"), lambda r: signin_kept(r, app, SP, W)),
+    ]
+    if full:
+        cases += [("tunnel", tunnel(f"{label}-tun-ok-{i}", SPA, path), lambda r, path=path: expect(r, 200, idp, W)
+                   + target_kept(r, path)) for i, path in enumerate(SP_AUTH_ALLOWED)]
+        cases += [("tunnel", tunnel(f"{label}-tun-no-{i}", SPA, path), lambda r: not_backend(r, 404))
+                  for i, path in enumerate(SP_AUTH_REFUSED + SP_GUARDED)]
+        cases += [("tunnel", tunnel(f"{label}-tun-health-{i}", SP, path), lambda r: not_backend(r, 404))
+                  for i, path in enumerate(SP_APP_HEALTH)]
     return cases
 
 
@@ -829,14 +866,13 @@ def suite_direct(reg):
 
 
 def suite_specpulse_pinned(reg, label):
-    """What a global switch must not change for the two unpublished, tunnel-pinned names."""
+    """What a global switch must not change for the two tunnel-pinned names (published or not)."""
     app, idp = reg["hosts"]["specpulse-ai"]["backend"]["url"], reg["hosts"]["specpulse-ai-auth"]["backend"]["url"]
     return [
         ("untrusted", direct(f"{label}-sp-wan", SP), lambda r: not_backend(r, 403)),
         ("untrusted", direct(f"{label}-spa-wan", SPA, DISCOVERY), lambda r: not_backend(r, 403)),
         ("excluded", direct(f"{label}-sp-gw", SP), lambda r: not_backend(r, 403)),
-        ("tunnel", tunnel(f"{label}-sp-tun", SP), lambda r: not_backend(r, 404)),
-        ("tunnel", tunnel(f"{label}-spa-tun", SPA, DISCOVERY), lambda r: not_backend(r, 404)),
+        *sp_tunnel_cases(reg, label),
         ("trusted", direct(f"{label}-sp-lan", SP), lambda r: expect(r, 200, app)),
         ("cluster", direct(f"{label}-spa-cluster", SPA, DISCOVERY), lambda r: expect(r, 200, idp)),
         ("trusted", direct(f"{label}-spa-master", SPA, "/realms/master/.well-known/openid-configuration"),
@@ -852,6 +888,17 @@ def variant_forced(reg):
     errors = render.validate(r)
     if errors:
         raise RuntimeError(f"forced variant invalid: {errors}")
+    return r
+
+
+def variant_published(reg):
+    """Phase 4 ahead of its flip: both specpulse.ai names published, still pinned to the tunnel."""
+    r = copy.deepcopy(reg)
+    for hid in ("specpulse-ai", "specpulse-ai-auth"):
+        r["hosts"][hid]["publish"] = True
+    errors = render.validate(r)
+    if errors:
+        raise RuntimeError(f"published variant invalid: {errors}")
     return r
 
 
@@ -1217,6 +1264,11 @@ def main() -> int:
         print("edge runtime fixture: edge_default direct under force_tunnel")
         fx.start_proxy(variant_forced(reg))
         failures += run_suite(fx, "forced", suite_forced(variant_forced(reg)))
+        if not render.published(reg, "specpulse-ai"):
+            print("edge runtime fixture: specpulse.ai and auth.specpulse.ai published (phase 4 ahead of its flip)")
+            fx.start_proxy(variant_published(reg))
+            failures += run_suite(fx, "published", suite_specpulse(variant_published(reg))
+                                  + suite_specpulse_pinned(variant_published(reg), "p"))
         print("edge runtime fixture: failures (auth service and upstreams down) and log redaction")
         fx.start_proxy(reg)
         docker("stop", f"{P}-auth")
