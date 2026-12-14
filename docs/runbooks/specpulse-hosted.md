@@ -347,6 +347,11 @@ right cluster.
    the manifest (`baseline.cluster`). A REBUILT cluster has a new UID: that is expected, and is accepted only by an owner
    decision recorded in the password manager entry for this stamp, followed by a reviewed commit that updates
    `kubernetes/apps/specpulse-hosted/backup/cluster-id.txt`. The recipes refuse any other cluster until that commit lands.
+   In the SAME commit add the OLD cluster's UID (the manifest's `baseline.cluster`) as a line in
+   `kubernetes/apps/specpulse-hosted/backup/accepted-source-cluster-ids` (next to `cluster-id.txt`; one UID per line, `#`
+   comments allowed; each line is added by an owner commit). Without it the drill refuses the set (`FAIL
+   manifest-cluster-mismatch`), because a drill accepts a manifest only from the current cluster or from a listed one; it
+   prints `PASS source-cluster-current` or `PASS source-cluster-accepted:<uid>` to say which.
 2. Prepare a reviewed RECOVERY revision (a commit, reviewed like any change) BEFORE Flux reconciles the layers:
    `identity` and `specpulse-hosted` at `replicas: 0`; the install layer's Job EXCLUDED (the installer Job did not survive
    and must not run: it would create a fresh realm and clients over the data being restored); the images pinned to the

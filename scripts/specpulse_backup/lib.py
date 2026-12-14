@@ -558,6 +558,29 @@ def check_resources(nodes, need_memory, need_ephemeral):
     return ["no-node-fits-the-drill-pod"]
 
 
+def check_source_cluster(manifest_cluster, current, accepted):
+    """(codes, PASS line). A set is drilled only if it came from THIS cluster or from one an owner commit listed in
+    `accepted-source-cluster-ids` (a rebuilt cluster has a new kube-system UID, so no earlier set could otherwise be drilled)."""
+    if manifest_cluster == current:
+        return [], "PASS source-cluster-current"
+    if manifest_cluster in accepted:
+        return [], "PASS source-cluster-accepted:" + manifest_cluster
+    return ["manifest-cluster-mismatch"], ""
+
+
+def parse_accepted_clusters(text):
+    """One UID per line, `#` comments and blank lines ignored; anything else is malformed (None), never guessed at."""
+    out = []
+    for raw in (text or "").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9-]{8,64}", line):
+            return None
+        out.append(line)
+    return out
+
+
 def check_sops_records(records, stopped_sha):
     """The exact three SOPS records, each `commit:blob`, at the verified stopped revision."""
     bad = []

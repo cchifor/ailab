@@ -754,8 +754,13 @@ def cmd_drill_up(args):
     if codes:
         return fail(sorted(set(codes)))
     base = manifest["baseline"]
-    if base["cluster"] != expected_cluster():
-        return fail(["manifest-cluster-mismatch"])
+    accepted = lib.parse_accepted_clusters(os.environ.get("SP_ACCEPTED_SOURCE_CLUSTERS", "").replace(",", "\n").replace(" ", "\n"))
+    if accepted is None:
+        return fail(["accepted-source-clusters-malformed"])
+    codes, which = lib.check_source_cluster(base["cluster"], expected_cluster(), accepted)
+    if codes:
+        return fail(codes)
+    say(which)
     # size the WHOLE pod before creating anything: real quantity parsing, some node must fit memory and ephemeral storage
     inv = manifest["inventory"]
     mib = 2**20

@@ -17,6 +17,7 @@ REPO="${SP_REPO:-$(git -C "$HERE" rev-parse --show-toplevel)}"
 LAYERS="kubernetes/apps/specpulse-hosted"
 RECIPIENTS="$REPO/$LAYERS/backup/recipients.txt"
 CLUSTER_ID_FILE="$REPO/$LAYERS/backup/cluster-id.txt"
+ACCEPTED_FILE="$REPO/$LAYERS/backup/accepted-source-cluster-ids"
 NET="sp-backup-net"
 SUBNET="10.251.77.0/24"
 KUBECONFIG_HOST="${SP_KUBECONFIG:-$HOME/.kube/config}"
@@ -175,9 +176,15 @@ run_keygen() {
 run_tooling() {
   ensure_net
   [ -s "$CLUSTER_ID_FILE" ] || { echo "FAIL no-committed-cluster-id" >&2; return 1; }
+  local accepted=""
+  # committed next to cluster-id.txt by an OWNER commit: UIDs of earlier clusters whose sets may still be drilled (after a rebuild)
+  if [ -f "$ACCEPTED_FILE" ]; then
+    accepted="$(sed 's/#.*//' "$ACCEPTED_FILE" | tr -s ' \t\r\n' ',' | sed 's/^,//; s/,$//')"
+    [[ -z "$accepted" || "$accepted" =~ ^[A-Za-z0-9,-]+$ ]] || { echo "FAIL accepted-source-clusters-malformed" >&2; return 1; }
+  fi
   docker run -i --name "$TOOL" "${HYGIENE[@]}" --network "$NET" -v "$(sp_hostpath "$KUBECONFIG_HOST"):/kube/config:ro" -e KUBECONFIG=/kube/config \
     -e "SP_EXPECTED_CLUSTER=$(tr -d '[:space:]' < "$CLUSTER_ID_FILE")" -e SP_STATE=/state \
-    -v "$STATE_MOUNT:/state" "$IMAGE" python -I -m specpulse_backup.cli "$@"
+    -e "SP_ACCEPTED_SOURCE_CLUSTERS=$accepted" -v "$STATE_MOUNT:/state" "$IMAGE" python -I -m specpulse_backup.cli "$@"
 }
 
 clipboard_guard() {

@@ -1479,9 +1479,45 @@ class CliEndToEndTests(unittest.TestCase):
             m["artifacts"][n].update(bytes=1, sha256=hashlib.sha256(b"x").hexdigest())
         m["baseline"]["cluster"] = "cid"
         rc, out = self.cli("drill-up", stamp, stdin=json.dumps(m))
-        self.assertEqual((rc, out), (1, ["FAIL drill-namespace-exists"]))
+        self.assertEqual((rc, out), (1, ["PASS source-cluster-current", "FAIL drill-namespace-exists"]))
         self.assertEqual(self.reload().get("created", []), [])  # nothing of ours was created, nothing deleted
         self.assertFalse(any("delete" in c for c in self.reload()["calls"]))
+
+    def test_a_set_from_a_rebuilt_cluster_is_drilled_only_when_an_owner_commit_lists_its_uid(self):
+        """Finding: after a rebuild (new kube-system UID) no pre-rebuild set could ever be drilled."""
+        self.state["existing"] = {"Namespace//sp-restore-drill": "foreign-uid"}  # the run stops at the next gate after the cluster check
+        self.save()
+        import hashlib
+        import json
+        m = good_manifest()
+        rb = self.tmp / "state" / "readback" / m["stamp"]
+        rb.mkdir(parents=True)
+        for n in ("manifest.age", "pg.age", "control.age", "customers.age", "COMPLETE"):
+            (rb / n).write_bytes(b"x")
+        for n in m["artifacts"]:
+            m["artifacts"][n].update(bytes=1, sha256=hashlib.sha256(b"x").hexdigest())
+        m["baseline"]["cluster"] = "old-cluster-uid-0001"
+        # refuse: the manifest's cluster is neither the current one nor listed
+        self.assertEqual(self.cli("drill-up", m["stamp"], stdin=json.dumps(m)), (1, ["FAIL manifest-cluster-mismatch"]))
+        self.env["SP_ACCEPTED_SOURCE_CLUSTERS"] = "another-cluster-uid-9,third-cluster-uid-8"
+        self.assertEqual(self.cli("drill-up", m["stamp"], stdin=json.dumps(m)), (1, ["FAIL manifest-cluster-mismatch"]))
+        # accept: listed by an owner commit; the PASS line names which, and the drill goes on to the next gate
+        self.env["SP_ACCEPTED_SOURCE_CLUSTERS"] = "another-cluster-uid-9,old-cluster-uid-0001"
+        self.assertEqual(self.cli("drill-up", m["stamp"], stdin=json.dumps(m)),
+                         (1, ["PASS source-cluster-accepted:old-cluster-uid-0001", "FAIL drill-namespace-exists"]))
+        # a malformed list is refused whole, never guessed at
+        self.env["SP_ACCEPTED_SOURCE_CLUSTERS"] = "ok-cluster-uid-0001,not a uid!"
+        self.assertEqual(self.cli("drill-up", m["stamp"], stdin=json.dumps(m)), (1, ["FAIL accepted-source-clusters-malformed"]))
+        self.assertEqual(lib.parse_accepted_clusters("# c\nold-cluster-uid-0001  # rebuilt 2026\n\n"), ["old-cluster-uid-0001"])
+        self.assertIsNone(lib.parse_accepted_clusters("short"))
+
+    def test_the_wrapper_passes_the_committed_accepted_cluster_ids_to_the_tooling(self):
+        text = (REPO / "scripts/specpulse-backup.sh").read_text()
+        self.assertIn('ACCEPTED_FILE="$REPO/$LAYERS/backup/accepted-source-cluster-ids"', text)
+        self.assertIn('-e "SP_ACCEPTED_SOURCE_CLUSTERS=$accepted"', text)
+        book = (REPO / "docs/runbooks/specpulse-hosted.md").read_text()
+        dr = book[book.index("**Disaster recovery"):]
+        self.assertIn("accepted-source-cluster-ids", dr[:dr.index("2. Prepare a reviewed RECOVERY")])
 
     def test_drill_pod_gets_its_uid_recorded_and_is_checked_before_a_token_is_issued(self):
         self.state["resources"]["nodes"] = {"items": [{"status": {"allocatable": {"memory": "4Mi", "ephemeral-storage": "1Gi"}}, "spec": {}}]}
@@ -1497,7 +1533,7 @@ class CliEndToEndTests(unittest.TestCase):
             m["artifacts"][n].update(bytes=1, sha256=hashlib.sha256(b"x").hexdigest())
         # nothing fits the drill pod: refused BEFORE anything is created
         rc, out = self.cli("drill-up", m["stamp"], stdin=json.dumps(m))
-        self.assertEqual((rc, out), (1, ["FAIL no-node-fits-the-drill-pod"]))
+        self.assertEqual((rc, out), (1, ["PASS source-cluster-current", "FAIL no-node-fits-the-drill-pod"]))
         self.assertEqual(self.reload().get("created", []), [])
         # a token request for a run whose pod UID differs is refused
         self.setUp()
