@@ -32,31 +32,48 @@ class SpecpulseOffsiteLegTests(unittest.TestCase):
             self.assertNotIn(banned, self.script)
         self.assertIn("--immutable", self.script)
         self.assertEqual(self.script.count("rclone copy"), 2)
-        self.assertEqual(self.script.count("--files-from"), 3)  # only the frozen list is ever copied or checked
+        self.assertEqual(self.script.count("--files-from"), 4)  # only the frozen lists are ever copied or checked
 
     def test_marker_is_copied_last_and_data_is_checked_before_it(self):
         s = self.script
         freeze, data, check, relist, marker = (s.index("1. FREEZE"), s.index("--files-from /tmp/data.lst"), s.index("rclone check"),
-                                               s.index("a frozen generation changed"), s.index("--files-from /tmp/marker.lst"))
+                                               s.index("the frozen generation changed"), s.index("--files-from /tmp/marker.lst"))
         self.assertLess(freeze, data)
         self.assertLess(data, check)
         self.assertLess(check, relist)
         self.assertLess(relist, marker)
-        self.assertIn("COMPLETE control.age customers.age manifest.age pg.age", s)  # the exact object set per generation
+        self.assertIn("COMPLETE|control", s)  # the exact object set, validated line by line
+
+    def test_one_exact_stamp_and_no_pipe_hides_a_failed_listing(self):
+        s = self.script
+        self.assertIn('STAMP="${SP_STAMP:?', s)
+        self.assertIn("[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T", s)  # the stamp is validated before any use
+        self.assertNotIn("for g in", s)  # no other generation is ever eligible
+        for ln in s.splitlines():
+            if "rclone lsf" in ln or "rclone check" in ln or "rclone copy" in ln:
+                self.assertNotIn("|", ln.replace("||", ""), ln)  # a pipe would hide rclone's exit status
+        self.assertIn("--format pst --separator ;", s)  # an unambiguous separator, exact parsing
+        self.assertIn("--download", s)  # content equality, not sizes
+        self.assertNotIn("--size-only", s)
+        self.assertIn("cmp -s /tmp/src.list /tmp/src2.list", s)  # names, sizes AND times are frozen
+        self.assertEqual(s.count("exact /tmp/"), 3)  # source (5), destination before the marker (4 or 5 on a retry), after it (5)
 
     def test_has_a_source_floor_and_a_distinct_destination(self):
-        self.assertIn("no complete generation above the floor", self.script)
+        self.assertIn("generation below the floor", self.script)
         self.assertIn("gdrive-crypt:specpulse-backups", self.script)
         self.assertNotIn("garage-velero", self.script)
         self.assertNotIn("velero", self.script.replace("Velero", ""))
 
-    def test_source_is_a_bucket_scoped_read_only_key_from_its_own_secret(self):
-        env = {e["name"]: e for e in self.pod["containers"][0]["env"]}
-        for key in ("RCLONE_CONFIG_SPSRC_ACCESS_KEY_ID", "RCLONE_CONFIG_SPSRC_SECRET_ACCESS_KEY"):
-            ref = env[key]["valueFrom"]["secretKeyRef"]
-            self.assertEqual(ref["name"], "specpulse-backups-reader")
-        mounts = {m["name"]: m for m in self.pod["containers"][0]["volumeMounts"]}
+    def test_source_is_a_bucket_scoped_read_only_key_from_its_own_secret_as_files_not_environment(self):
+        container = self.pod["containers"][0]
+        self.assertFalse([e for e in container["env"] if "ACCESS_KEY" in e["name"] or "SECRET" in e["name"]])
+        vols = {v["name"]: v for v in self.pod["volumes"]}
+        self.assertEqual(vols["reader"]["secret"]["secretName"], "specpulse-backups-reader")
+        mounts = {m["name"]: m for m in container["volumeMounts"]}
         self.assertTrue(mounts["config"]["readOnly"])
+        self.assertTrue(mounts["reader"]["readOnly"])
+        self.assertIn("endpoint = https://", self.script)  # TLS only, verified against the versitygw CA
+        self.assertNotIn("http://", self.script)
         self.assertEqual(self.pod["securityContext"]["runAsNonRoot"], True)
 
     def test_scratch_is_memory_backed_bounded_and_the_root_is_read_only(self):

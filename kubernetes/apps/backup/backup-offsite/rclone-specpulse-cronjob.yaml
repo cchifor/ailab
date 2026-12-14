@@ -4,7 +4,7 @@
 #
 # NOT SCHEDULED. `suspend: true` plus an impossible schedule (31 Feb) mean it never runs by itself and the 04:00 job never
 # invokes it; the recipe starts it by hand after a COMPLETE upload:
-#     kubectl -n backup-offsite create job rclone-specpulse-<stamp> --from=cronjob/rclone-specpulse
+#     `just sp-backup-upload` creates the Job itself (SP_STAMP set to EXACTLY the uploaded generation, a unique lowercase name)
 # It copies, it never syncs: nothing is deleted at either end, existing objects may not change (--immutable), each backup
 # generation is its own immutable path, and a generation's COMPLETE marker is copied LAST, so an interrupted run leaves an
 # unmarked partial that nothing reads. Pruning old generations is a separate, post-verification, manual step.
@@ -42,64 +42,79 @@ spec:
                 - |
                   set -eu
                   umask 077
-                  SRC="${SP_SRC:-spsrc:specpulse-backups}"
-                  DST="${SP_DST:-gdrive-crypt:specpulse-backups}"
+                  # EXACTLY one generation per run: SP_STAMP, set by the recipe that created this Job. No other generation is eligible.
+                  STAMP="${SP_STAMP:?SP_STAMP is required}"
+                  case "$STAMP" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;; *) echo "FATAL: bad stamp"; exit 1 ;; esac
+                  SRC="${SP_SRC:-spsrc:specpulse-backups}/$STAMP"
+                  DST="${SP_DST:-gdrive-crypt:specpulse-backups}/$STAMP"
                   FLOOR="${SP_FLOOR:-1000}"
                   if [ -f /config/rclone.conf ]; then cp /config/rclone.conf /tmp/rclone.conf; else : > /tmp/rclone.conf; fi
+                  # the source credentials come from mounted Secret FILES (never environment variables), into the tmpfs config
+                  if [ -f /etc/specpulse-reader/access_key_id ]; then
+                    {
+                      printf '\n[spsrc]\ntype = s3\nprovider = Other\nregion = us-east-1\nforce_path_style = true\n'
+                      printf 'endpoint = https://192.168.1.225:7070\n' # versitygw on the QNAP, as the Velero BSL; TLS verified below
+                      printf 'access_key_id = %s\n' "$(cat /etc/specpulse-reader/access_key_id)"
+                      printf 'secret_access_key = %s\n' "$(cat /etc/specpulse-reader/secret_access_key)"
+                    } >> /tmp/rclone.conf
+                  fi
                   export RCLONE_CONFIG=/tmp/rclone.conf
                   SYS=/etc/ssl/certs/ca-certificates.crt
                   if [ -f /etc/ssl/versitygw/ca.pem ]; then
                     if [ -f "$SYS" ]; then cat "$SYS" /etc/ssl/versitygw/ca.pem > /tmp/ca-bundle.pem; else cp /etc/ssl/versitygw/ca.pem /tmp/ca-bundle.pem; fi
                     export RCLONE_CA_CERT=/tmp/ca-bundle.pem
                   fi
-                  # 1. FREEZE: list the source once and keep only COMPLETE generations whose object set is exactly the four
-                  #    ciphertexts plus the marker, all non-empty. A generation still uploading (no marker) or with a missing
-                  #    object is skipped whole: nothing partial ever reaches Drive.
-                  rclone lsf "$SRC" -R --files-only --format ps --separator ' ' | sort > /tmp/list || { echo "FATAL: cannot list the source"; exit 1; }
-                  : > /tmp/data.lst; : > /tmp/marker.lst; : > /tmp/frozen; total=0
-                  for g in $(awk -F/ 'NF==2 {print $1}' /tmp/list | sort -u); do
-                    case "$g" in [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;; *) continue ;; esac
-                    objs=$(awk -v g="$g" 'index($1, g "/") == 1 {n=$1; sub(g "/", "", n); if (n !~ /\//) print n}' /tmp/list | sort | tr '\n' ' ')
-                    [ "$objs" = "COMPLETE control.age customers.age manifest.age pg.age " ] || { echo "skip $g: incomplete or unexpected object set"; continue; }
-                    if awk -v g="$g" 'index($1, g "/") == 1 && $1 !~ /COMPLETE$/ && $2 == 0 {bad=1} END {exit !bad}' /tmp/list; then echo "skip $g: empty object"; continue; fi
-                    for o in control.age customers.age manifest.age pg.age; do echo "$g/$o" >> /tmp/data.lst; done
-                    echo "$g/COMPLETE" >> /tmp/marker.lst
-                    grep "^$g/" /tmp/list >> /tmp/frozen
-                    sz=$(awk -v g="$g" 'index($1, g "/") == 1 {t += $2} END {print t}' /tmp/list); total=$((total + sz))
-                  done
-                  echo "frozen $(wc -l < /tmp/marker.lst) generation(s), ${total} bytes (floor ${FLOOR})"
-                  # Nothing is ever deleted at the destination; the floor only refuses a pointless run against an empty source.
-                  if [ ! -s /tmp/marker.lst ] || [ "$total" -lt "$FLOOR" ]; then echo "ABORT: no complete generation above the floor"; exit 1; fi
+                  FMT="--files-only -R --format pst --separator ;"
+                  # Every listing is written to a FILE and its status checked on its own (no pipe hides a failed rclone), then
+                  # sorted. Each line must be `name;size;YYYY-MM-DD hh:mm:ss` for exactly the five expected names, once each.
+                  list() { # $1 remote, $2 raw out, $3 sorted out
+                    # shellcheck disable=SC2086
+                    rclone lsf "$1" $FMT > "$2" || { echo "FATAL: cannot list $1"; return 1; }
+                    LC_ALL=C sort "$2" > "$3"
+                  }
+                  exact() { # $1 sorted listing, $2 expected number of names (4 or 5)
+                    awk -F';' -v want="$2" 'BEGIN { ok = 1 }
+                      { if ($0 !~ /^(COMPLETE|control\.age|customers\.age|manifest\.age|pg\.age);[0-9]+;[0-9][0-9][0-9][0-9]-[0-9][0-9]-[0-9][0-9] [0-9][0-9]:[0-9][0-9]:[0-9][0-9]$/) ok = 0
+                        if ($1 != "COMPLETE" && $2 + 0 == 0) ok = 0
+                        if (seen[$1]++) ok = 0
+                        n++ }
+                      END { exit !(ok && n == want + 0) }' "$1"
+                  }
+                  # 1. FREEZE: the source generation is COMPLETE, is exactly the four ciphertexts plus the marker, all non-empty.
+                  list "$SRC" /tmp/src.raw /tmp/src.list || exit 1
+                  exact /tmp/src.list 5 || { echo "ABORT: $STAMP is not exactly COMPLETE plus the four ciphertexts"; exit 1; }
+                  grep -q '^COMPLETE;' /tmp/src.list || { echo "ABORT: $STAMP has no COMPLETE marker"; exit 1; }
+                  total=$(awk -F';' '{t += $2} END {print t + 0}' /tmp/src.list)
+                  echo "frozen ${STAMP}, ${total} bytes (floor ${FLOOR})"
+                  # Nothing is ever deleted at the destination; the floor only refuses a pointless run against a hollow source.
+                  if [ "$total" -lt "$FLOOR" ]; then echo "ABORT: generation below the floor"; exit 1; fi
+                  printf '%s\n' control.age customers.age manifest.age pg.age > /tmp/data.lst
+                  printf '%s\n' COMPLETE > /tmp/marker.lst
                   FLAGS="--immutable --fast-list --transfers 2 --checkers 4 --tpslimit 4 --drive-stop-on-upload-limit --drive-use-trash=false"
-                  # 2. data files of the frozen generations only
+                  # 2. data files of the frozen generation only
                   # shellcheck disable=SC2086
                   rclone copy "$SRC" "$DST" $FLAGS --files-from /tmp/data.lst
-                  # 3. every data file is at the destination, and the source did not change while we copied
-                  rclone check "$SRC" "$DST" --one-way --size-only --files-from /tmp/data.lst
-                  rclone lsf "$SRC" -R --files-only --format ps --separator ' ' | sort > /tmp/list2 || { echo "FATAL: cannot re-list the source"; exit 1; }
-                  [ -z "$(grep -vxFf /tmp/list2 /tmp/frozen)" ] || { echo "ABORT: a frozen generation changed during the run"; exit 1; }
-                  # 4. markers last
+                  # 3. the destination holds EXACTLY the four objects (no marker, nothing extra), byte-identical, and the source
+                  #    generation (names, sizes AND times) did not change while we copied
+                  list "$DST" /tmp/dst.raw /tmp/dst.list || exit 1
+                  # a first run: exactly the four ciphertexts, no marker yet; a RETRY of a finished run: all five, nothing extra
+                  if grep -q '^COMPLETE;' /tmp/dst.list; then want=5; else want=4; fi
+                  exact /tmp/dst.list "$want" || { echo "ABORT: the destination is not exactly the expected objects"; exit 1; }
+                  rclone check "$SRC" "$DST" --download --files-from /tmp/data.lst
+                  list "$SRC" /tmp/src2.raw /tmp/src2.list || exit 1
+                  cmp -s /tmp/src.list /tmp/src2.list || { echo "ABORT: the frozen generation changed during the run"; exit 1; }
+                  # 4. marker last, then the whole generation is verified at the destination
                   # shellcheck disable=SC2086
                   rclone copy "$SRC" "$DST" $FLAGS --files-from /tmp/marker.lst
-                  echo "=== done ==="
+                  list "$DST" /tmp/dst2.raw /tmp/dst2.list || exit 1
+                  exact /tmp/dst2.list 5 || { echo "ABORT: the destination generation is not complete"; exit 1; }
+                  rclone check "$SRC" "$DST" --download --files-from /tmp/marker.lst
+                  echo "=== done ${STAMP} ==="
               env:
                 - { name: HOME, value: /tmp }
-                - name: RCLONE_CONFIG_SPSRC_TYPE
-                  value: s3
-                - name: RCLONE_CONFIG_SPSRC_PROVIDER
-                  value: Other
-                - name: RCLONE_CONFIG_SPSRC_ENDPOINT
-                  value: https://192.168.1.225:7070 # versitygw on the QNAP, as the Velero BSL
-                - name: RCLONE_CONFIG_SPSRC_REGION
-                  value: us-east-1 # dummy; required by the SDK
-                - name: RCLONE_CONFIG_SPSRC_FORCE_PATH_STYLE
-                  value: "true"
-                - name: RCLONE_CONFIG_SPSRC_ACCESS_KEY_ID
-                  valueFrom: { secretKeyRef: { name: specpulse-backups-reader, key: access_key_id } }
-                - name: RCLONE_CONFIG_SPSRC_SECRET_ACCESS_KEY
-                  valueFrom: { secretKeyRef: { name: specpulse-backups-reader, key: secret_access_key } }
               volumeMounts:
                 - { name: config, mountPath: /config, readOnly: true }
+                - { name: reader, mountPath: /etc/specpulse-reader, readOnly: true }
                 - { name: versitygw-ca, mountPath: /etc/ssl/versitygw, readOnly: true }
                 - { name: cache, mountPath: /tmp }
               securityContext:
@@ -114,6 +129,10 @@ spec:
               secret:
                 secretName: rclone-offsite-config
                 items: [{ key: rclone.conf, path: rclone.conf }]
+            - name: reader # bucket-scoped, read-only key, as FILES
+              secret:
+                secretName: specpulse-backups-reader
+                items: [{ key: access_key_id, path: access_key_id }, { key: secret_access_key, path: secret_access_key }]
             - name: versitygw-ca
               configMap:
                 name: versitygw-ca
