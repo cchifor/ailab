@@ -511,6 +511,10 @@ records together with the settings, or without them, fails, whatever it targets
      the phase 2.5 restore drill, nor for phase 2.5's backup schedule on the live data. The accepted risk: data
      created before the first verified backup can be lost;
    - the Google client out of Testing mode;
+   - the stalled-provisioning alert ("Monitoring: stalled provisioning", below), deployed and verified. Its separate
+     PR is merged, its rule is loaded where it is evaluated, and it has been seen to fire on a `Provisioning
+     deferred` line and to resolve. A healthy web pod and a running worker can coexist with enrollments that never
+     finish, so public sign-up does not open without it;
    - the production policy in `specpulse-hosted-keys`: `personal_limit = 25`, with no `[domains]`. It is one SOPS
      commit with the `ailab.io/config-revision` bump. It was applied right after phase 3 went live, so the owner's
      LAN test sign-in was the first enrollment ("Pre-drill test sign-in", above). It stays open through the flip, so
@@ -896,7 +900,7 @@ Chosen mechanism: log-based, on the container logs Alloy already ships to Loki (
 container="provision"} |= "Provisioning deferred"`). Why not a metric: scraping needs an ingress grant to the app pod
 (the phase 2 contract is that it has none), and an exporter would add code and a second reader of the registry.
 
-**Not wired in the phase 2 PR, and a GATE BEFORE PHASE 4 (public):** the estate has no Loki ruler and Alloy's pipeline
+**Not wired in the phase 2 PR, and a GATE BEFORE PHASE 4 (public)** (Phase 4, step 4, lists it): the estate has no Loki ruler and Alloy's pipeline
 has no `stage.metrics`; either is a cluster-wide change (Alloy is a DaemonSet), so the stalled-provisioning alert is a
 separate PR that must merge before `publish: true`. Until then, check by hand after any Keycloak or Google incident
 and before any sign-in test:
