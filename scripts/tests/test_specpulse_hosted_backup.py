@@ -899,6 +899,143 @@ class TemplatePolicyTests(unittest.TestCase):
         self.assertEqual(lib.recipients_file_state(path.read_text() if path.exists() else None), [])
 
 
+class CliEndToEndTests(unittest.TestCase):
+    """The real cli driven against a stateful fake kubectl: baseline, derived stop revisions, the two-sample preflight,
+    cluster binding, and the drill-down and access decisions. No cluster is touched."""
+
+    SHA0, SHA1, SHA2 = "0" * 40, "1" * 40, "2" * 40
+
+    def setUp(self):
+        import json
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25cli-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        bindir = self.tmp / "bin"
+        bindir.mkdir()
+        stub = bindir / "kubectl"
+        stub.write_text("#!/bin/sh\nexec %s %s \"$@\"\n" % (sys.executable, REPO / "scripts/tests/kubectl_stub.py"))
+        stub.chmod(0o755)
+        self.state_path = self.tmp / "stub.json"
+        self.state = {
+            "context": "admin@ai", "cluster_id": "cid", "drill_ns": None, "can_i": {},
+            "deployments": {"items": [{"metadata": {"name": "specpulse-hosted"}, "spec": {"replicas": 1,
+                            "template": {"metadata": {"annotations": {"ailab.io/config-revision": "r1"}}}}},
+                            {"metadata": {"name": "identity"}, "spec": {"replicas": 1}}]},
+            "pods": {"metadata": {"resourceVersion": "9"}, "items": [
+                self.pod("specpulse-hosted-a", "web", "app@sha256:" + "a" * 64, owner=("ReplicaSet", "rs")),
+                self.pod("identity-a", "keycloak", "kc@sha256:" + "b" * 64, owner=("ReplicaSet", "rs2")),
+                self.pod("sp-identity-pg-1", "postgres", "pg@sha256:" + "c" * 64, owner=("Cluster", "sp-identity-pg"),
+                         labels={"cnpg.io/cluster": "sp-identity-pg"}),
+                self.pod("install-r1-x", "install", "app@sha256:" + "a" * 64, owner=("Job", "install-r1"), phase="Succeeded")]},
+            "pvcs": None, "pvc": {"items": [{"metadata": {"name": "control"}, "spec": {"volumeName": "pv-c"}},
+                                            {"metadata": {"name": "customers"}, "spec": {"volumeName": "pv-d"}}]},
+            "volumeattachments.storage.k8s.io": {"items": []},
+            "flux": {"items": [{"metadata": {"name": ks}, "status": {"lastAppliedRevision": "main@sha1:" + self.SHA0}}
+                               for ks in lib.FLUX_KUSTOMIZATIONS]},
+            "cnpg": {"metadata": {"resourceVersion": "5"}, "status": {"currentPrimary": "sp-identity-pg-1", "targetPrimary": "sp-identity-pg-1"}},
+            "job": {"status": {"succeeded": 1}},
+        }
+        self.save()
+        self.env = dict(os.environ, PATH="%s:%s" % (bindir, os.environ["PATH"]), SP_STUB_STATE=str(self.state_path),
+                        SP_STATE=str(self.tmp / "state"), SP_EXPECTED_CLUSTER="cid", SP_PREFLIGHT_GAP="0")
+        self.json = json
+
+    def pod(self, name, container, image_id, owner, labels=None, phase="Running"):
+        return {"metadata": {"uid": "u-" + name, "name": name, "labels": labels or {}, "ownerReferences": [{"kind": owner[0], "name": owner[1]}]},
+                "status": {"phase": phase, "containerStatuses": [{"name": container, "imageID": "docker-pullable://" + image_id}]},
+                "spec": {"nodeName": "n1", "volumes": []}}
+
+    def save(self):
+        import json
+        self.state_path.write_text(json.dumps(self.state))
+
+    def cli(self, *argv, stdin=""):
+        import subprocess
+        code = ("import sys; sys.path.insert(0, %r); from specpulse_backup import cli; cli.RUN_DIR = cli.pathlib.Path(%r); "
+                "sys.exit(cli.main(sys.argv[1:]))" % (str(PKG.parent), str(self.tmp / "run")))
+        res = subprocess.run([sys.executable, "-c", code, *argv], input=stdin, capture_output=True, text=True,
+                             env=self.env)
+        return res.returncode, res.stdout.strip().splitlines()
+
+    def baseline(self):
+        job = "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: install-r1\n"
+        return self.cli("baseline", stdin=job)
+
+    def stop(self):
+        f1, f2 = lib.STOP_FILES
+        d = lambda f: "--- a/%s\n+++ b/%s\n@@ -1 +1 @@\n-  replicas: 1\n+  replicas: 0\n" % (f, f)  # noqa: E731
+        self.state["deployments"]["items"][0]["spec"]["replicas"] = 0
+        self.state["deployments"]["items"][1]["spec"]["replicas"] = 0
+        self.state["pods"]["items"] = [p for p in self.state["pods"]["items"] if p["metadata"]["name"] in ("sp-identity-pg-1", "install-r1-x")]
+        for item in self.state["flux"]["items"]:
+            item["status"]["lastAppliedRevision"] = "main@sha1:" + self.SHA2
+        self.save()
+        return self.cli("stopped", self.SHA0, self.SHA1, self.SHA2, stdin=d(f1) + "\n=====\n" + d(f2))
+
+    def test_baseline_stop_check_happy_path_then_a_late_writer_fails(self):
+        self.assertEqual(self.baseline(), (0, ["PASS baseline-recorded"]))
+        self.assertEqual(self.cli("clock-start"), (0, ["PASS clock-started"]))
+        self.assertEqual(self.cli("clock-start")[1], ["FAIL clock-already-started"])  # never silently reset
+        self.assertEqual(self.cli("check")[1], ["FAIL stopped-revisions-not-derived"])  # nothing derived yet
+        self.assertEqual(self.stop(), (0, ["PASS stop-commits-derived"]))
+        self.assertEqual(self.cli("check"), (0, ["PASS quiesced"]))
+        # a writer appears: the app pod naming a claim
+        late = self.pod("specpulse-hosted-late", "web", "app@sha256:" + "a" * 64, ("ReplicaSet", "rs"))
+        late["spec"]["volumes"] = [{"persistentVolumeClaim": {"claimName": "customers"}}]
+        self.state["pods"]["items"].append(late)
+        self.save()
+        rc, out = self.cli("check")
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL writer-names-claim", out)
+        self.assertIn("FAIL unexpected-pod", out)
+
+    def test_stopped_refuses_a_diff_that_changes_more_than_replicas(self):
+        self.baseline()
+        f1, f2 = lib.STOP_FILES
+        bad = "--- a/%s\n+++ b/%s\n-  replicas: 1\n+  replicas: 0\n+  image: other\n" % (f1, f1)
+        rc, out = self.cli("stopped", self.SHA0, self.SHA1, self.SHA2, stdin=bad + "\n=====\n" + bad)
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL first-stop-not-app-replicas-only", out)
+        self.assertEqual(self.cli("stopped", self.SHA1, self.SHA1, self.SHA2, stdin="")[1], ["FAIL diff-base-is-not-the-recorded-baseline"])
+
+    def test_wrong_cluster_is_refused_before_anything_is_read(self):
+        self.env["SP_EXPECTED_CLUSTER"] = "someone-else"
+        self.assertEqual(self.baseline()[1], ["FAIL wrong-cluster"])
+        calls = self.json.loads(self.state_path.read_text())["calls"]
+        self.assertTrue(all(c[3:5] == ["namespace", "kube-system"] or c[2:4] == ["get", "namespace"] or "kube-system" in c for c in calls), calls)
+
+    def test_drill_down_distinguishes_absent_from_unreadable_and_foreign(self):
+        self.assertEqual(self.cli("drill-down"), (0, ["PASS drill-down", "PASS no-pv-left"]))
+        self.state["drill_ns"] = "ERROR"
+        self.save()
+        self.assertEqual(self.cli("drill-down")[1], ["FAIL namespace-state-unknown"])  # a failed GET is not absence
+        self.state["drill_ns"] = "some-uid"
+        self.save()
+        self.assertEqual(self.cli("drill-down")[1], ["FAIL namespace-of-another-run"])  # no record of creating it
+        self.assertFalse(any("delete" in c for c in self.json.loads(self.state_path.read_text()).get("calls", [])))
+        self.state["drill_ns"] = None
+        self.state["pvs"] = [{"metadata": {"uid": "pv-uid"}, "spec": {"claimRef": {"namespace": "sp-restore-drill", "name": "x"},
+                                                                         "csi": {"volumeHandle": "h"}}}]
+        self.save()
+        rc, out = self.cli("drill-down")  # storage left behind is REPORTED, never deleted
+        self.assertEqual(rc, 1)
+        self.assertTrue(out[0].startswith("FAIL storage-left"))
+
+    def test_the_drill_credential_is_checked_with_the_real_token_answers(self):
+        env_calls = {"sp-restore-drill": "yes", "specpulse-hosted": "no"}
+        self.state["can_i"] = env_calls
+        self.save()
+        # the data-client context is named `drill`; the stub only answers when the pinned context matches
+        self.state["context"] = "drill"
+        self.save()
+        self.assertEqual(self.cli("drill-access"), (0, ["PASS token-scope"]))
+        self.state["can_i"] = {"sp-restore-drill": "yes", "specpulse-hosted": "yes"}
+        self.save()
+        self.assertIn("FAIL live-exec-not-forbidden", self.cli("drill-access")[1])
+        self.state["can_i"] = {"sp-restore-drill": "yes"}  # ambiguous (empty) answer for the live namespace
+        self.save()
+        self.assertIn("FAIL live-exec-not-forbidden", self.cli("drill-access")[1])
+
+
 class ContainerHygieneTests(unittest.TestCase):
     """The recipes that see plaintext or the key run with no logging, memory-backed scratch and no core dumps."""
 

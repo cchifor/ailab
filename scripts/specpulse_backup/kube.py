@@ -83,7 +83,7 @@ class Kube:
         puid = self.json("get", "pod", pname)["metadata"]["uid"]
 
         def psql(q):
-            return self.text("exec", pname, "-c", "postgres", "--", "psql", "-U", "postgres", "-d", "postgres", "-Atqc", q)
+            return self.text("exec", pname, "-c", "postgres", "--", "psql", "-h", "/controller/run", "-U", "postgres", "-d", "postgres", "-Atqc", q)
 
         raw = {
             "context": self.context, "cluster_id": self.cluster_identity(),
