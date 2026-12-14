@@ -1128,6 +1128,9 @@ class SpecpulseZoneSettings(unittest.TestCase):
         for attr, key in (("period", "period"), ("requests_per_period", "requests"), ("mitigation_timeout", "mitigation")):
             self.assertRegex(rl, rf"\n      {attr}\s+= local\.specpulse_auth_start_limit\.{key}\n")
         self.assertEqual(rl.count("expression"), 1)
+        # enabled, and nothing else says otherwise (cloudflare_dns_guards.py asserts it on the evaluated plan too)
+        self.assertRegex(rl, r"\n    enabled = true\n")
+        self.assertEqual(rl.count("enabled"), 1)
         self.assertTrue(self.auth_path("specpulse.ai", "/auth/start"))  # and it is never cached or challenged
 
 

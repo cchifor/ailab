@@ -25,6 +25,11 @@ specpulse-zone.tf's specpulse_zone_live), read through the provider's data sourc
                         made in the dashboard): refused.
 Every zone mock also carries Cloudflare's own rulesets as read on 2026-12-14 (kind "managed", one of them in phase
 http_request_firewall_managed): they are not the zone's entrypoints and never count.
+
+And the zone settings as OpenTofu evaluates them (specpulse-zone.tf), asserted on the plan:
+  zone-settings         the rate limit on /auth/start is the only rule of its ruleset, enabled, blocking at 5 per
+                        10 s for 10 s, per colo and IP; the cache and configuration rules are enabled too;
+  ratelimit-disabled    the module with the rate limit's `enabled = false`: the assertion fails.
 """
 from __future__ import annotations
 
@@ -114,6 +119,39 @@ LIVE = zone_mock()
 NOT_LIVE = zone_mock(entrypoints=(), fight_mode=True, enable_js=True)
 ZONE_GUARD = "is in zone specpulse.ai, whose settings are not live"
 
+# specpulse-zone.tf's rules as planned (OpenTofu's own evaluation of the module, not its text)
+ZONE_SETTINGS = """
+run "zone_settings" {
+  command = plan
+  assert {
+    condition     = length(cloudflare_ruleset.specpulse_ratelimit.rules) == 1 && cloudflare_ruleset.specpulse_ratelimit.rules[0].enabled == true
+    error_message = "the /auth/start rate limit is not the one enabled rule of its ruleset"
+  }
+  assert {
+    condition = (cloudflare_ruleset.specpulse_ratelimit.rules[0].action == "block"
+      && cloudflare_ruleset.specpulse_ratelimit.rules[0].expression == "(http.request.uri.path eq \\"/auth/start\\")"
+      && cloudflare_ruleset.specpulse_ratelimit.rules[0].ratelimit.requests_per_period == 5
+      && cloudflare_ruleset.specpulse_ratelimit.rules[0].ratelimit.period == 10
+      && cloudflare_ruleset.specpulse_ratelimit.rules[0].ratelimit.mitigation_timeout == 10
+    && cloudflare_ruleset.specpulse_ratelimit.rules[0].ratelimit.characteristics == tolist(["cf.colo.id", "ip.src"]))
+    error_message = "the /auth/start rate limit is not 5 per 10 s per colo and IP, blocking for 10 s"
+  }
+  assert {
+    condition     = cloudflare_ruleset.specpulse_cache.rules[0].enabled == true && cloudflare_ruleset.specpulse_config.rules[0].enabled == true
+    error_message = "the cache or the configuration rule is not enabled"
+  }
+}
+"""
+RATELIMIT_OFF = "the /auth/start rate limit is not the one enabled rule of its ruleset"
+
+
+def ratelimit_disabled(zone_tf: str) -> str:
+    """specpulse-zone.tf with the rate limit's rule disabled (and nothing else changed)."""
+    start = zone_tf.index('resource "cloudflare_ruleset" "specpulse_ratelimit" {')
+    at = zone_tf.index("    enabled = true\n", start)
+    return zone_tf[:at] + "    enabled = false\n" + zone_tf[at + len("    enabled = true\n"):]
+
+
 # guard 6's two messages (dns.tf), as tofu wraps them; matched with the whitespace collapsed
 ARTIFACT_GUARD = "names a host differently from kubernetes/edge/hostnames.yaml (its zone or its name)"
 RECORD_GUARD = ("edge-canary is not named as kubernetes/edge/hostnames.yaml names it (zone chifor.me, name "
@@ -162,7 +200,8 @@ def without_output_guard(dns_tf: str) -> str:
 
 
 def run(case: str, artifact: dict, expect: list[str], runs: str, work: pathlib.Path,
-        record_guard_only: bool = False, mock: str = LIVE, registry_text: str | None = None) -> list[str]:
+        record_guard_only: bool = False, mock: str = LIVE, registry_text: str | None = None,
+        zone_tf=None) -> list[str]:
     """`tofu test` of `runs` on a copy of the module with `artifact` as dns-records.json. With `expect`, every run
     must fail, and only with those guard messages; without, every run must pass."""
     tree = work / case
@@ -174,6 +213,9 @@ def run(case: str, artifact: dict, expect: list[str], runs: str, work: pathlib.P
     if record_guard_only:
         (mod / "dns.tf").write_text(without_output_guard((mod / "dns.tf").read_text(encoding="utf-8")),
                                     encoding="utf-8")
+    if zone_tf is not None:
+        (mod / "specpulse-zone.tf").write_text(zone_tf((mod / "specpulse-zone.tf").read_text(encoding="utf-8")),
+                                               encoding="utf-8")
     lock = MODULE / ".terraform.lock.hcl"
     if lock.exists():
         shutil.copy(lock, mod / ".terraform.lock.hcl")
@@ -196,8 +238,8 @@ def run(case: str, artifact: dict, expect: list[str], runs: str, work: pathlib.P
         errors = [ln for ln in out.splitlines() if ln.startswith("Error: ")]
         flat = " ".join(out.split())
         ok = (r.returncode != 0 and f"0 passed, {n} failed" in out and len(errors) >= n
-              and all(e in ("Error: Module output value precondition failed", "Error: Resource precondition failed")
-                      for e in errors)
+              and all(e in ("Error: Module output value precondition failed", "Error: Resource precondition failed",
+                            "Error: Test assertion failed") for e in errors)
               and all(m in flat for m in expect))
     else:
         ok = r.returncode == 0 and f"{n} passed, 0 failed" in out
@@ -236,6 +278,8 @@ def main() -> int:
         failures += run("published-foreign-entrypoint", pub, [ZONE_GUARD], PLAN % "", work,
                         mock=zone_mock(extra=[entrypoint("http_request_firewall_custom", "default")]),
                         registry_text=text)
+        failures += run("zone-settings", doc, [], ZONE_SETTINGS, work)
+        failures += run("ratelimit-disabled", doc, [RATELIMIT_OFF], ZONE_SETTINGS, work, zone_tf=ratelimit_disabled)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print(f"cloudflare_dns_guards: {'FAILED ' + str(len(failures)) if failures else 'all passed'}")
