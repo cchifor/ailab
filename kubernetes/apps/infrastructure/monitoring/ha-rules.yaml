@@ -66,6 +66,25 @@ spec:
               `kubectl cnpg status infra-pg -n databases`; if a node is hard-down, see
               docs/runbooks/node-maintenance.md (out-of-service taint).
 
+        # sp-identity-pg (hosted SpecPulse, ns specpulse-hosted): the same pod-count check. `or on() vector(0)` makes
+        # complete absence (no pod, no series at all) fire too; the metrics-based rules below are blind to that.
+        # Procedure: docs/runbooks/specpulse-hosted.md.
+        - alert: SpIdentityPostgresPodCountLow
+          expr: |
+            (
+              sum(kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod=~"sp-identity-pg-[0-9]+"})
+              or on() vector(0)
+            ) < 2
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: "sp-identity-pg has fewer than 2 ready POD instances"
+            description: >-
+              Fewer than 2 sp-identity-pg PODS are Ready in specpulse-hosted for >10m (zero included). This counts
+              pods, NOT replication: see PostgresReplicaNotStreaming for that. Check
+              `kubectl cnpg status sp-identity-pg -n specpulse-hosted`; for a failed standby see
+              docs/runbooks/specpulse-hosted.md.
+
         # ------------------------------------------------------------------ replication, for real
         # These metrics were ALREADY SCRAPED and ALREADY LIVE throughout the 7-day outage --
         # cnpg_pg_replication_lag{pod="infra-pg-3"} read 614312 seconds. Of 213 alerting rules, not one
@@ -135,10 +154,9 @@ spec:
               {{ $labels.namespace }}/{{ $labels.pod }} has been Ready for >15m with no
               cnpg_collector_up series, so PostgresReplicaNotStreaming, PostgresReplicationLagHigh and
               PostgresMetricsTargetDown are all BLIND for it -- and blind here looks exactly like
-              healthy. Check that the databases/infra-pg-metrics PodMonitor still selects this pod and
-              still carries the release label Prometheus selects on; a monitor whose labels stop
-              matching podMonitorSelector disappears silently, which is the live state of strive-pg
-              (ailab#594).
+              healthy. Check that the PodMonitor in {{ $labels.namespace }} for this cluster still
+              selects this pod and still carries the release label Prometheus selects on; a monitor
+              whose labels stop matching podMonitorSelector disappears silently.
         - alert: PostgresMetricsTargetDown
           # The audit measured this exporter FLAPPING (`Get ".../metrics": EOF`). Without this rule the
           # two alerts above go silent exactly when the database is unhealthy enough to stall its own
@@ -149,9 +167,9 @@ spec:
           for: 10m
           labels: { severity: warning }
           annotations:
-            summary: "infra-pg metrics target {{ $labels.instance }} is down"
+            summary: "CNPG metrics target {{ $labels.instance }} (job {{ $labels.job }}) is down"
             description: >-
-              The CNPG exporter on {{ $labels.instance }} has been unscrapeable for >10m, so
+              The CNPG exporter on {{ $labels.instance }} (job {{ $labels.job }}) has been unscrapeable for >10m, so
               PostgresReplicaNotStreaming and PostgresReplicationLagHigh are BLIND for that pod. Treat
               this as loss of replication coverage, not as a metrics nuisance.
         # The drain-blocker signal (the strive-pg-primary allowed-disruptions=0 burn from the 2026-07-06

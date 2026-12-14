@@ -153,9 +153,9 @@ tests:
               job: databases/infra-pg-metrics
               instance: 10.244.2.191:9187
             exp_annotations:
-              summary: "infra-pg metrics target 10.244.2.191:9187 is down"
+              summary: "CNPG metrics target 10.244.2.191:9187 (job databases/infra-pg-metrics) is down"
               description: >-
-                The CNPG exporter on 10.244.2.191:9187 has been unscrapeable for >10m, so
+                The CNPG exporter on 10.244.2.191:9187 (job databases/infra-pg-metrics) has been unscrapeable for >10m, so
                 PostgresReplicaNotStreaming and PostgresReplicationLagHigh are BLIND for that pod.
                 Treat this as loss of replication coverage, not as a metrics nuisance.
       # Resolves rather than latching -- the defect `absent(...) or vector(0)` would have shipped.
@@ -221,10 +221,9 @@ tests:
                 databases/infra-pg-3 has been Ready for >15m with no cnpg_collector_up series, so
                 PostgresReplicaNotStreaming, PostgresReplicationLagHigh and PostgresMetricsTargetDown
                 are all BLIND for it -- and blind here looks exactly like healthy. Check that the
-                databases/infra-pg-metrics PodMonitor still selects this pod and still carries the
+                PodMonitor in databases for this cluster still selects this pod and still carries the
                 release label Prometheus selects on; a monitor whose labels stop matching
-                podMonitorSelector disappears silently, which is the live state of strive-pg
-                (ailab#594).
+                podMonitorSelector disappears silently.
       # And this proves up == 0 CANNOT: there is no up series for infra-pg-3 to be zero.
       - eval_time: 16m
         alertname: PostgresMetricsTargetDown
@@ -291,9 +290,9 @@ tests:
               job: databases/infra-pg-metrics
               instance: 10.244.1.118:9187
             exp_annotations:
-              summary: "infra-pg metrics target 10.244.1.118:9187 is down"
+              summary: "CNPG metrics target 10.244.1.118:9187 (job databases/infra-pg-metrics) is down"
               description: >-
-                The CNPG exporter on 10.244.1.118:9187 has been unscrapeable for >10m, so
+                The CNPG exporter on 10.244.1.118:9187 (job databases/infra-pg-metrics) has been unscrapeable for >10m, so
                 PostgresReplicaNotStreaming and PostgresReplicationLagHigh are BLIND for that
                 pod. Treat this as loss of replication coverage, not as a metrics nuisance.
           - exp_labels:
@@ -301,9 +300,9 @@ tests:
               job: databases/infra-pg-metrics
               instance: 10.244.2.191:9187
             exp_annotations:
-              summary: "infra-pg metrics target 10.244.2.191:9187 is down"
+              summary: "CNPG metrics target 10.244.2.191:9187 (job databases/infra-pg-metrics) is down"
               description: >-
-                The CNPG exporter on 10.244.2.191:9187 has been unscrapeable for >10m, so
+                The CNPG exporter on 10.244.2.191:9187 (job databases/infra-pg-metrics) has been unscrapeable for >10m, so
                 PostgresReplicaNotStreaming and PostgresReplicationLagHigh are BLIND for that
                 pod. Treat this as loss of replication coverage, not as a metrics nuisance.
 
@@ -369,10 +368,9 @@ tests:
                 databases/infra-pg-3 has been Ready for >15m with no cnpg_collector_up series, so
                 PostgresReplicaNotStreaming, PostgresReplicationLagHigh and PostgresMetricsTargetDown
                 are all BLIND for it -- and blind here looks exactly like healthy. Check that the
-                databases/infra-pg-metrics PodMonitor still selects this pod and still carries the
+                PodMonitor in databases for this cluster still selects this pod and still carries the
                 release label Prometheus selects on; a monitor whose labels stop matching
-                podMonitorSelector disappears silently, which is the live state of strive-pg
-                (ailab#594).
+                podMonitorSelector disappears silently.
 
   # ------------------------------------------ the chatgpt credential's ESO hop (ADR 0026)
   - interval: 1m
@@ -558,10 +556,9 @@ tests:
                 specpulse-hosted/sp-identity-pg-2 has been Ready for >15m with no cnpg_collector_up series, so
                 PostgresReplicaNotStreaming, PostgresReplicationLagHigh and PostgresMetricsTargetDown
                 are all BLIND for it -- and blind here looks exactly like healthy. Check that the
-                databases/infra-pg-metrics PodMonitor still selects this pod and still carries the
+                PodMonitor in specpulse-hosted for this cluster still selects this pod and still carries the
                 release label Prometheus selects on; a monitor whose labels stop matching
-                podMonitorSelector disappears silently, which is the live state of strive-pg
-                (ailab#594).
+                podMonitorSelector disappears silently.
       - eval_time: 11m
         alertname: PostgresMetricsTargetDown
         exp_alerts:
@@ -570,8 +567,58 @@ tests:
               job: specpulse-hosted/sp-identity-pg-metrics
               instance: "10.244.1.5:9187"
             exp_annotations:
-              summary: "infra-pg metrics target 10.244.1.5:9187 is down"
+              summary: "CNPG metrics target 10.244.1.5:9187 (job specpulse-hosted/sp-identity-pg-metrics) is down"
               description: >-
-                The CNPG exporter on 10.244.1.5:9187 has been unscrapeable for >10m, so
+                The CNPG exporter on 10.244.1.5:9187 (job specpulse-hosted/sp-identity-pg-metrics) has been unscrapeable for >10m, so
                 PostgresReplicaNotStreaming and PostgresReplicationLagHigh are BLIND for that pod. Treat
                 this as loss of replication coverage, not as a metrics nuisance.
+
+  # SpIdentityPostgresPodCountLow: 2 ok, 1 surviving, 0 (complete absence of the series), and recovery.
+  - interval: 1m
+    name: sp-identity-pg pod count - two ready is quiet; one survivor fires; recovery resolves
+    input_series:
+      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-identity-pg-1"}'
+        values: "1+0x60"
+      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-identity-pg-2"}'
+        values: "1+0x10 _x25 1+0x25"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: SpIdentityPostgresPodCountLow
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SpIdentityPostgresPodCountLow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "sp-identity-pg has fewer than 2 ready POD instances"
+              description: >-
+                Fewer than 2 sp-identity-pg PODS are Ready in specpulse-hosted for >10m (zero included). This counts
+                pods, NOT replication: see PostgresReplicaNotStreaming for that. Check
+                `kubectl cnpg status sp-identity-pg -n specpulse-hosted`; for a failed standby see
+                docs/runbooks/specpulse-hosted.md.
+      - eval_time: 45m
+        alertname: SpIdentityPostgresPodCountLow
+        exp_alerts: []
+
+  - interval: 1m
+    name: sp-identity-pg pod count - no series at all fires
+    input_series:
+      - series: 'kube_pod_status_ready{condition="true", namespace="databases", pod="infra-pg-2"}'
+        values: "1+0x30"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: SpIdentityPostgresPodCountLow
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: SpIdentityPostgresPodCountLow
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "sp-identity-pg has fewer than 2 ready POD instances"
+              description: >-
+                Fewer than 2 sp-identity-pg PODS are Ready in specpulse-hosted for >10m (zero included). This counts
+                pods, NOT replication: see PostgresReplicaNotStreaming for that. Check
+                `kubectl cnpg status sp-identity-pg -n specpulse-hosted`; for a failed standby see
+                docs/runbooks/specpulse-hosted.md.
