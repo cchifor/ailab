@@ -1951,7 +1951,8 @@ class WrapperLockAndKeygenTests(unittest.TestCase):
             "#!/bin/sh\nn=\"\"\nfor a in \"$@\"; do [ \"$p\" = --name ] && n=\"$a\"; p=\"$a\"; done\n"
             "case \"$1\" in\n"
             " rm) [ -e %(alive)s/daemon-down ] && exit 1; [ -e %(alive)s/stubborn ] || rm -f \"%(alive)s/$3\";;\n"
-            " inspect) [ -e %(alive)s/daemon-down ] && { echo 'error during connect: permission denied' >&2; exit 1; }; [ -e \"%(alive)s/$4\" ] && echo running || { echo 'Error: No such object: '$4 >&2; exit 1; };;\n"
+            # docker 29 answers "error: no such object: x"; older versions "Error: No such object: x" (marker old-wording)
+            " inspect) [ -e %(alive)s/daemon-down ] && { echo 'error during connect: permission denied' >&2; exit 1; }; [ -e \"%(alive)s/$4\" ] && echo running || { if [ -e %(alive)s/old-wording ]; then echo 'Error: No such object: '$4 >&2; else echo 'error: no such object: '$4 >&2; fi; exit 1; };;\n"
             " run) case \"$*\" in *specpulse_backup.cli*) [ -e %(alive)s/client-dies ] && { : > \"%(alive)s/$n\"; exit 1; };; esac; echo 'PASS clock-started';;\n"
             "esac\nexit 0\n" % {"alive": alive})
         (self.bin / "docker").chmod(0o755)
@@ -1975,18 +1976,23 @@ class WrapperLockAndKeygenTests(unittest.TestCase):
         self.assertIn("FAIL recorded-container-state-unknown:sp-tool-", err)
         self.assertTrue(lock.is_dir())
         self.assertIn("sp-tool-", (lock / "containers").read_text())
-        # the normal path: the container is gone (docker's own No such object answer), the lock is released
+        # the normal path: the container is gone (docker's own No such object answer, in either docker version's
+        # wording), the lock is released
         shutil.rmtree(lock)
-        for f in alive.iterdir():
-            f.unlink()
-        rc, out, err = self.run_wrapper("clock-start")
-        self.assertEqual(rc, 0, err)
-        self.assertFalse(lock.exists())
-        # a killed client whose container is removable: removed, proven absent, released
-        (alive / "client-dies").write_text("")
-        rc, out, err = self.run_wrapper("clock-start")
-        self.assertNotEqual(rc, 0)
-        self.assertFalse(lock.exists())
+        for wording in ("docker 29", "older docker"):
+            for f in alive.iterdir():
+                f.unlink()
+            if wording == "older docker":
+                (alive / "old-wording").write_text("")
+            rc, out, err = self.run_wrapper("clock-start")
+            self.assertEqual(rc, 0, wording + ": " + err)
+            self.assertFalse(lock.exists(), wording)
+            # a killed client whose container is removable: removed, proven absent, released
+            (alive / "client-dies").write_text("")
+            rc, out, err = self.run_wrapper("clock-start")
+            self.assertNotEqual(rc, 0, wording)
+            self.assertNotIn("FAIL recorded-container-state-unknown", err, wording)
+            self.assertFalse(lock.exists(), wording)
 
     def test_recovery_proves_the_killed_runs_tooling_container_is_gone_before_any_state_mutation(self):
         """Finding: the capture ran in an unnamed container that could outlive its killed wrapper while recovery cleared its
