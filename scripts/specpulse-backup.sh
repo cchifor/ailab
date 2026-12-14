@@ -98,8 +98,33 @@ acquire_run_lock() {
   guard_drop
   return "$rc"
 }
+# Remove a recorded container and PROVE it is gone, fail-closed: only docker's own "No such object/container" answer or an
+# exited (created, dead) state is proof. Running, or any daemon/permission error, is not. Used by stale-lock recovery AND by
+# every ordinary exit, so a capture that outlives its client (a dropped daemon connection, a killed `docker run`) keeps its lock.
+container_gone() {
+  local c="$1" st out
+  docker rm -f "$c" >/dev/null 2>&1 || true
+  if out="$(docker inspect -f '{{.State.Status}}' "$c" 2>&1)"; then st="$out"
+  else
+    case "$out" in
+      *"No such object"*|*"No such container"*) st="" ;;
+      *) echo "FAIL recorded-container-state-unknown:$c" >&2; return 2 ;;
+    esac
+  fi
+  case "$st" in ""|exited|created|dead) return 0 ;; esac
+  echo "FAIL recorded-container-still-running:$c" >&2
+  return 1
+}
 release_run_lock() {
   [ "$LOCK_HELD" = 1 ] || return 0
+  local c
+  for c in "$TOOL" "$DEC" "$DC"; do
+    container_gone "$c" || {
+      echo "FAIL recorded-container-state-unknown: the run lock and its container record are KEPT ($STATE/run.lock); once $c is" \
+           "proven stopped, recover with: just sp-restore-drill-down (or just sp-backup-recover-capture after a capture)" >&2
+      return 0
+    }
+  done
   guard_take || return 0
   rm -rf "${STATE:?}/run.lock" 2>/dev/null || true
   LOCK_HELD=""
@@ -108,7 +133,7 @@ release_run_lock() {
 # Stale-lock recovery, entirely under the guard: liveness, the owner record, the move-aside and the fresh acquire are one step
 # no other acquire, release or recovery can interleave with. Returns 0 when this run now holds a fresh lock.
 recover_and_acquire() {
-  local rc=0 seen stale c st out
+  local rc=0 seen stale c
   guard_take || return 1
   if [ -d "$STATE/run.lock" ]; then
     lock_owner_alive "$STATE/run.lock" && rc=0 || rc=$?
@@ -121,16 +146,7 @@ recover_and_acquire() {
     # outlive its killed wrapper, and clearing its records under it would corrupt the set it is still writing.
     while read -r c; do
       case "$c" in sp-dec-*|sp-dc-*|sp-tool-*) ;; *) continue ;; esac
-      docker rm -f "$c" >/dev/null 2>&1 || true
-      # ONLY docker's own "No such object/container" is absence. A daemon or permission error proves nothing: refuse.
-      if out="$(docker inspect -f '{{.State.Status}}' "$c" 2>&1)"; then st="$out"
-      else
-        case "$out" in
-          *"No such object"*|*"No such container"*) st="" ;;
-          *) echo "FAIL recorded-container-state-unknown:$c" >&2; guard_drop; return 1 ;;
-        esac
-      fi
-      case "$st" in ""|exited|created|dead) ;; *) echo "FAIL recorded-container-still-running:$c" >&2; guard_drop; return 1 ;; esac
+      container_gone "$c" || { guard_drop; return 1; }
     done < "$STATE/run.lock/containers"
     stale="$STATE/run.lock.stale-$RUN_ID"
     mv "$STATE/run.lock" "$stale" 2>/dev/null || { echo "FAIL lock-recovery-raced" >&2; guard_drop; return 1; }
