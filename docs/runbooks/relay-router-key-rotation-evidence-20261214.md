@@ -35,13 +35,13 @@ All times are UTC. Ids and times only: no key material, tokens or terminal outpu
 | 13:35:00 | Window opened (`relay-e2e-window.py open --expect-release relay-0.22.3 --cluster ailab-k8s-4 --no-agent`); Lease until 14:19:59. |
 | 13:36:19.001 | Generation 1 confirmed: **R** = +1 min 19 s (limit +8 min). |
 | 13:37:45.008 | PONG 1 sent by dev-worker-4: answered in 2 s, `v0201validate-k4` 20/20. |
-| about 13:52:40 | Early `rotationcheck` (dev-worker-4, read-only): PASS. |
 | 13:50:05.032 | **Generation 2 created: the first rotation.** |
-| 14:01:19.826 | Generation 1 revoked (it expired at 14:01:18.982). |
+| about 13:52:40 | First `rotationcheck` (dev-worker-4, read-only, after generation 2): PASS. |
+| 14:01:19.826 | Generation 1 revoked on expiry (it expired at 14:01:18.982). |
 | 14:03:18.609 | PONG 2 sent: answered in 2 s, 20/20. |
-| 14:03:26 | Final `rotationcheck`: PASS, exit 0, `readGaps` 0. |
+| 14:03:26 | Final `rotationcheck`: PASS, exit 0, `readGaps` 0. It ran before generation 3, so it covers generations 1 and 2 only. |
 | 14:03:51.762 | **Generation 3 created: the second rotation.** |
-| 14:04:41 | `close` started (limit +38 min, 14:13); it finished rc 0 at 14:05:19. Revoke 200; all three generations revoked at 14:04:48. |
+| 14:04:41 | `close` started (limit +38 min, 14:13); it finished rc 0 at 14:05:19. Revoke 200: generations 2 and 3 revoked at 14:04:48.821 and 14:04:48.860, and grant `0e1d76b8` revoked with its worker removed at 14:04:48. Generation 1 was already revoked (on expiry, 14:01:19.826). |
 | 14:06:00 | #2363 merged (`c28c6588`). |
 | 14:07:40 | The Secret reads 86400: sha256 `92e921b310e85d98…`, 859 bytes, **the exact baseline**. |
 | 14:07:56 | Projection gate: `nlink` 0, with the running bytes still `18a65342…`. |
@@ -60,7 +60,11 @@ All times are UTC. Ids and times only: no key material, tokens or terminal outpu
   - `worker_leases` live 0;
   - `rotation_paused` = f;
   - the ceiling 48 / 86400.
-  - The 9 `running` start jobs, 4 unexpired grants and 6 workers not removed are older rows whose grants and leases expired by 2026-12-12; none can mint.
+  - Older rows that the counters include. Each one's reason was re-read from the hub at 14:36 (read-only); none holds a live execution lease or a live Router key:
+    - **4 unexpired grants.** The counter is time-based: `worker_grants.expires_at` > now. They are `e8b2c9a7`, `030e4a3f`, `94c356db` and `f2b5f316`, from the 2026-12-13 e2e windows. Each grant was revoked (`worker_grant_revocations`) when its worker was removed, between 12-13 15:21 and 19:20. Each worker's last execution lease ended by 12-13 19:23, and each grant's single Router key is revoked.
+    - **6 workers not removed.** They are `researcher-agent1`, `researcher-1`..`4` and `researcher-new-1`. Their grants expired between 12-08 23:39 and 12-12 10:56, and five of them were also revoked on 12-12. Their last leases ended by 12-12 10:56, and they hold 0 live keys.
+    - **9 start jobs in state `running`.** Each one's worker was removed between 12-11 11:02 and 12-13 19:20, and the last lease ended by 12-13 19:23.
+  - Outcome: the only `cluster_router_keys` rows created between 13:27:56 and 14:10 are this window's three generations.
 - **Window:**
   - no Lease;
   - 0 memberships and 0 sessions on both accounts;
@@ -92,10 +96,18 @@ The runtime pod's restarts stayed at 0/0 (harness/supervisor) through all three 
 How generations 2 and 3 meet the plan's evidence rule:
 - `predecessor_id` equals the predecessor's row id, and `request_operation_id` is set.
 - `created_at` is at least the predecessor's `created_at` + 825 s - 5 s: 826.1 s and 826.7 s. So each is a scheduled rotation, not a recovery, which would skip the due check.
-- Each was confirmed while the execution lease was live. Gen 2's confirm is covered by the renewals of 13:45:54 and 13:48:24, and gen 3's by two renewals.
+- Each was confirmed while an execution lease was live. Every renewal is a new `worker_leases` row, chained by `previous_lease_id`. Each row has a 300 s TTL (renewals came about every 150 s), and the absolute expiry is 12-21 13:35:16. Re-read at 14:36, these are the rows whose `issued_at` <= confirm < min(`expires_at`, `absolute_expires_at`):
+
+  | Gen | Confirmed | Live lease rows at that instant (issued → expires) |
+  |---|---|---|
+  | 1 | 13:36:19.001 | `c967ba7c` bootstrap, 13:35:20.886 → 13:40:20.886 |
+  | 2 | 13:50:05.905 | `d9fe27fc` renewal, 13:45:54.495 → 13:50:54.495; `6892a696` renewal, 13:48:24.741 → 13:53:24.741 |
+  | 3 | 14:03:53.874 | `a78fadd9` renewal, 14:00:58.904 → 14:05:58.904; `938294ec` renewal, 14:03:30.061 → 14:08:30.061 |
+
+  The chain has 12 rows, from 13:35:20.886 to 14:03:30.061. Each was issued 149.5-181.0 s after the previous one, inside the 300 s TTL, so the leases had no gap between 13:35:20.886 and 14:08:30.061.
 - `refusal_code` is NULL and `attempts` 0.
 - Each `key_id` is distinct from its predecessor's.
-- Each predecessor retired after its successor. Gen 1 went `retiring` with `retire_after` 14:05:05.905 and was revoked 1 s after it expired. Gen 2 went `retiring` with `retire_after` 14:18:53.875.
+- Each predecessor entered `retiring` after its successor confirmed: gen 1 with `retire_after` 14:05:05.905, and gen 2 with `retire_after` 14:18:53.875. Neither reached its `retire_after`. Gen 1 expired first (14:01:18.982) and was revoked on expiry 0.8 s later. Gen 2 was revoked by `close` at 14:04:48.821. So the `retire_after` path itself was not exercised.
 - **Exactly one successor per held key.** Grouped by `predecessor_id`: NULL 1, gen 1 → 1, gen 2 → 1. A recovery needs a held key with two successors, so recovery is excluded.
 - Exactly one redemption row (NULL predecessor) for the grant. Three generations is within the plan's limit of three.
 - **Supervisor log** of the runtime pod (allowlisted fields only), in order:
@@ -125,7 +137,7 @@ supporting evidence. Its logs are in dev-worker-4's archive (`dw4-k8s/rotation-w
   - `cluster_router_keys` live 0 (18 revoked);
   - `router_credential_consumers` active 0;
   - `worker_leases` live 0.
-  - The start-job and unexpired-grant counters each went up by one: this window's job and grant, on a worker that is now removed. The count of workers not removed is unchanged at 6.
+  - The start-job and unexpired-grant counters each went up by one: this window's job, and grant `0e1d76b8`. That grant counts as unexpired under the same time-based reading (`expires_at` 12-21 13:35), but `close` revoked it and removed its worker at 14:04:48. The count of workers not removed is unchanged at 6.
 - **Window:**
   - no Lease;
   - 0 memberships and 0 sessions on both accounts;
@@ -147,3 +159,5 @@ supporting evidence. Its logs are in dev-worker-4's archive (`dw4-k8s/rotation-w
 - A rotation at the production 86400 ceiling.
 - A rotation across a hub restart, or on the v0.23.0 runtime.
 - A recovery. It was excluded here, not exercised.
+- Retirement at `retire_after`. Both predecessors were revoked first: gen 1 on expiry, and gen 2 by `close`.
+- dev-worker-4's `rotationcheck` for generation 3. Its final run (14:03:26) came before generation 3, so the evidence for generation 3 is the operator's ledger and lease reads.
