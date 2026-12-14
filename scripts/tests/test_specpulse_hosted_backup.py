@@ -953,6 +953,35 @@ class CaptureTests(unittest.TestCase):
             self.assertIn(code, str(cm.exception), script)
             self.assertEqual(self.staged(), [], script)
 
+    def test_slow_storage_cannot_overrun_the_deadline_while_hashing_verifying_or_publishing(self):
+        """Finding: the post-encryption hashing loop and verify_public had no deadline, so a set could publish after it."""
+        import time
+        from unittest import mock
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25slow-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        staging = tmp / ".staging"
+        staging.mkdir()
+        (staging / "pg.age").write_bytes(b"x" * 5000)
+        clock = iter(range(1000, 100000))  # every call to time.time() is one second later: a slow read
+        with mock.patch.object(capture, "CHUNK", 1000), mock.patch.object(capture.time, "time", lambda: next(clock)):
+            with self.assertRaises(capture.CaptureError) as ctx:
+                capture.sha256_file(staging / "pg.age", 1003)  # the 4th chunk read is past the deadline
+            self.assertEqual(str(ctx.exception), "deadline")
+            with self.assertRaises(capture.CaptureError):
+                capture.verify_public(staging, {"pg.age": {"sha256": "0" * 64, "bytes": 5000}}, 1003)
+        # immediately before publication
+        with mock.patch.object(capture.time, "time", lambda: 5000):
+            with self.assertRaises(capture.CaptureError):
+                capture.publish(staging, tmp / "final", 4999)
+        self.assertFalse((tmp / "final").exists())
+        self.assertTrue(staging.exists())
+        self.assertFalse((staging / "COMPLETE").exists())  # not even the marker was written
+        self.assertEqual(capture.sha256_file(staging / "pg.age")[1], 5000)  # no deadline: unchanged behaviour
+        self.assertEqual(capture.publish(staging, tmp / "final", time.time() + 60), tmp / "final")
+        src = (PKG / "cli.py").read_text()
+        self.assertIn("capture.verify_public(staging, artifacts, deadline)", src)
+        self.assertIn("capture.publish(staging, final, deadline)", src)
+
     def test_age_failure_and_deadline_are_refused(self):
         with self.assertRaises(capture.CaptureError):
             self.cap(self.producer("PT < SRC"), age="false")

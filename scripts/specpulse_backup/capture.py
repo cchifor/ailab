@@ -32,10 +32,13 @@ def _drain_stderr(pipe, sink):
             sink.extend(block[: STDERR_CAP - len(sink)])
 
 
-def sha256_file(path):
+def sha256_file(path, deadline=None):
+    """Digest and size of a file. With a deadline, every chunk read checks it: slow storage cannot overrun the outage budget."""
     h, n = hashlib.sha256(), 0
     with open(path, "rb") as f:
         while True:
+            if deadline is not None and time.time() > deadline:
+                raise CaptureError("deadline")
             block = f.read(CHUNK)
             if not block:
                 return h.hexdigest(), n
@@ -105,7 +108,7 @@ def capture_stream(producer_argv, recipient, staging, name, deadline_epoch, age=
         codes += lib.verify_stream(passthru.parse_frame(bytes(err)), h.hexdigest(), count, remote)
         if codes:
             raise CaptureError(",".join(sorted(set(codes))))
-        cipher_sha, cipher_bytes = sha256_file(out)
+        cipher_sha, cipher_bytes = sha256_file(out, deadline_epoch)
         os.chmod(out, 0o600)
         return {"name": name + ".age", "plain_sha256": h.hexdigest(), "plain_bytes": count,
                 "sha256": cipher_sha, "bytes": cipher_bytes}
@@ -134,16 +137,16 @@ def _cleanup(path):
         pass
 
 
-def verify_public(set_dir, artifacts):
+def verify_public(set_dir, artifacts, deadline=None):
     """Public-key-only check of a staged or published set: every ciphertext exists, has the expected size and sha256, and
-    is read in full. It does NOT decrypt, so the set stays UNVERIFIED until a drill."""
+    is read in full (each read bounded by the deadline). It does NOT decrypt, so the set stays UNVERIFIED until a drill."""
     bad = []
     for name, want in artifacts.items():
         p = pathlib.Path(set_dir) / name
         if not p.is_file() or p.is_symlink():
             bad.append("missing-artifact")
             continue
-        sha, n = sha256_file(p)
+        sha, n = sha256_file(p, deadline)
         if (sha, n) != (want["sha256"], want["bytes"]):
             bad.append("artifact-mismatch")
     return sorted(set(bad))
@@ -170,11 +173,13 @@ class SetLock:
         _cleanup(self.path)
 
 
-def publish(staging, final):
-    """Atomic: the set appears under its final name only with its completion marker, written last."""
+def publish(staging, final, deadline=None):
+    """Atomic: the set appears under its final name only with its completion marker, written last. Never after the deadline."""
     staging, final = pathlib.Path(staging), pathlib.Path(final)
     if final.exists():
         raise lib.Refusal("generation-exists")
+    if deadline is not None and time.time() > deadline:
+        raise CaptureError("deadline")
     marker = staging / "COMPLETE"
     marker.write_text("complete\n")
     os.rename(staging, final)
