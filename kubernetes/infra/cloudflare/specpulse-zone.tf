@@ -67,7 +67,7 @@ locals {
   # can be planned only once this file has been applied on its own (phase 4, step 2): a plan that would create them
   # together with these settings, or without them, is refused, whatever it targets. Each check has a name
   # (specpulse_live_checks), and dns.tf's refusal lists the failing ones. Only read once the zone has a record, so
-  # plans before the flip never call these APIs.
+  # plans before the flip never call these APIs. Each expression is compared with its whitespace collapsed.
   specpulse_live_entrypoints = toset([
     for r in try(data.cloudflare_rulesets.specpulse_live[0].rulesets, []) : "${r.phase} ${r.name}" if r.kind == "zone"
   ])
@@ -85,10 +85,11 @@ locals {
       entrypoints_exact  = local.specpulse_live_entrypoints == toset([for rs in values(local.specpulse_rulesets) : "${rs.phase} ${rs.name}"])
     },
     merge([for k, rs in local.specpulse_rulesets : {
-      "${k}_one_rule"   = length(try(local.specpulse_live_rules[k], [])) == 1
-      "${k}_enabled"    = try(local.specpulse_live_rule[k].enabled, null) == true
-      "${k}_action"     = try(local.specpulse_live_rule[k].action, null) == rs.action
-      "${k}_expression" = try(local.specpulse_live_rule[k].expression, null) == rs.expression
+      "${k}_one_rule" = length(try(local.specpulse_live_rules[k], [])) == 1
+      "${k}_enabled"  = try(local.specpulse_live_rule[k].enabled, null) == true
+      "${k}_action"   = try(local.specpulse_live_rule[k].action, null) == rs.action
+      "${k}_expression" = (try(trimspace(replace(local.specpulse_live_rule[k].expression, "/\\s+/", " ")), null)
+      == trimspace(replace(rs.expression, "/\\s+/", " ")))
     }]...),
     { for p, v in local.specpulse_cache_parameters : "cache_param_${p}" => try(local.specpulse_live_rule.cache.action_parameters[p], null) == v },
     { for p, v in local.specpulse_config_parameters : "config_param_${p}" => try(local.specpulse_live_rule.config.action_parameters[p], null) == v },

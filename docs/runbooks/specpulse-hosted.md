@@ -520,7 +520,7 @@ rate limit's period, threshold, timeout and characteristics. It reads them from 
 them, fails, whatever it targets. Each check has a name (`local.specpulse_live_checks`), and the refusal lists the
 ones that failed: `... whose settings are not live, failing: config_param_bic (...)`.
 `scripts/tests/cloudflare_dns_guards.py` plans both, and an empty entrypoint, a disabled, changed or extra rule, the
-cache rule caching, and the browser check on.
+cache rule caching, and the browser check on. Each expression is compared with its whitespace collapsed.
 
 1. **Prep merged.** Flux rolls the connectors on the config-revision bump. `rollout status` alone can pass on the
    old Deployment before Flux has applied the merge, and a connector's readiness only proves the tunnel, not its

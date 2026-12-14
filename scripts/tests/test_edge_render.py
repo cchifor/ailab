@@ -1092,7 +1092,9 @@ class SpecpulseZoneSettings(unittest.TestCase):
                       '"${k}_one_rule" = length(try(local.specpulse_live_rules[k], [])) == 1',
                       '"${k}_enabled" = try(local.specpulse_live_rule[k].enabled, null) == true',
                       '"${k}_action" = try(local.specpulse_live_rule[k].action, null) == rs.action',
-                      '"${k}_expression" = try(local.specpulse_live_rule[k].expression, null) == rs.expression',
+                      # whitespace collapsed on both sides: Cloudflare may return the expression reformatted
+                      '"${k}_expression" = (try(trimspace(replace(local.specpulse_live_rule[k].expression, "/\\\\s+/", " ")), null) '
+                      '== trimspace(replace(rs.expression, "/\\\\s+/", " ")))',
                       '{ for p, v in local.specpulse_cache_parameters : "cache_param_${p}" => '
                       "try(local.specpulse_live_rule.cache.action_parameters[p], null) == v }",
                       '{ for p, v in local.specpulse_config_parameters : "config_param_${p}" => '

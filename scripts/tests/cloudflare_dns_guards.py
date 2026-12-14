@@ -29,6 +29,7 @@ specpulse-zone.tf's specpulse_zone_live), read through the provider's data sourc
                         refused, in the plan and in a plan targeted at the record, the refusal naming exactly the
                         failing checks (local.specpulse_live_checks);
   published-rule-expression  the rate limit on another path: refused, naming ratelimit_expression;
+  published-rule-reformatted  the cache rule's expression with other whitespace: the plan succeeds;
   published-not-live-other-record  the zone not live, a plan targeted at a chifor.me record: it succeeds (the
                         drift blocks a plan of the whole module, and any plan of a specpulse.ai record).
 Every zone mock also carries Cloudflare's own rulesets as read on 2026-12-14 (kind "managed", one of them in phase
@@ -388,6 +389,10 @@ def main() -> int:
         failures += run("published-rule-expression", pub, [ZONE_GUARD, "failing: ratelimit_expression ("], PLAN % "",
                         work, mock=zone_mock(rules={"ratelimit": [rule("block", '(http.request.uri.path eq "/auth/go")',
                                                                        ratelimit(), rid="rl")]}), registry_text=text)
+        # Cloudflare may return the expression reformatted: whitespace is not a difference
+        failures += run("published-rule-reformatted", pub, [], PLAN % "", work, registry_text=text,
+                        mock=zone_mock(rules={"cache": [rule("set_cache_settings", AUTH_PATHS.replace(" or ", "\n  or  "),
+                                                             rid="cache", params=CACHE_PARAMS)]}))
         failures += run("zone-settings", doc, [], ZONE_SETTINGS, work)
         failures += run("ratelimit-disabled", doc, [RATELIMIT_OFF], ZONE_SETTINGS, work, zone_tf=ratelimit_disabled)
     finally:
