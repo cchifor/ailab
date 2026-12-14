@@ -662,10 +662,14 @@ class LibTests(unittest.TestCase):
         ctl = "control-loopback PASS\nlive-identity BLOCKED\napiserver OPEN\ndns-tcp OPEN\npublic OPEN\ndns-udp OPEN\n"
         out = lib.isolation_verdicts(data, ctl, 0, 0)
         self.assertIn("INCONCLUSIVE isolation:live-identity", out)  # the control could not reach it either: no proof
-        self.assertTrue(all(ln.startswith("PASS") for ln in out if "live-identity" not in ln), out)
+        self.assertTrue(all(ln.startswith("PASS") for ln in out if "live-identity" not in ln and ln != out[-1]), out)
+        self.assertEqual(out[-1], "PASS isolation")  # live-identity is the one tolerated INCONCLUSIVE (no positive control possible)
+        self.assertEqual(lib.isolation_verdicts(data, ctl.replace("apiserver OPEN", "apiserver BLOCKED"), 0, 0)[-1], "INCONCLUSIVE isolation")
         self.assertEqual(lib.isolation_verdicts(data, ctl, 1, 0)[0], "INCONCLUSIVE isolation:probes-ran")  # failed probe exec
         self.assertTrue(all(ln.startswith("INCONCLUSIVE") for ln in lib.isolation_verdicts(data, ctl, 1, 0)))
-        self.assertIn("FAIL isolation:public", lib.isolation_verdicts(data.replace("public BLOCKED", "public OPEN"), ctl, 0, 0))
+        bad = lib.isolation_verdicts(data.replace("public BLOCKED", "public OPEN"), ctl, 0, 0)
+        self.assertIn("FAIL isolation:public", bad)
+        self.assertEqual(bad[-1], "FAIL isolation")
         self.assertIn("INCONCLUSIVE isolation:public", lib.isolation_verdicts(data, ctl.replace("public OPEN", "public BLOCKED"), 0, 0))
         self.assertIn("INCONCLUSIVE isolation:apiserver", lib.isolation_verdicts(data.replace("apiserver BLOCKED", "apiserver ERR"), ctl, 0, 0))
 

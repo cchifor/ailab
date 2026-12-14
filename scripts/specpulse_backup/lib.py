@@ -636,4 +636,15 @@ def isolation_verdicts(data, control, data_rc, control_rc):
         else:
             verdict = "INCONCLUSIVE"
         out.append("%s isolation:%s" % (verdict, t))
+    # live-identity cannot be positively controlled (the live namespace's own default-deny ingress refuses the control pod
+    # too), so it may stay INCONCLUSIVE; that half is the live namespace's ingress policy, checked in the runbook. Every
+    # other target must be PASS, and any FAIL anywhere fails the whole.
+    verdicts = {ln.split()[1]: ln.split()[0] for ln in out}
+    if "FAIL" in verdicts.values():
+        overall = "FAIL"
+    elif verdicts["isolation:probes-ran"] == "PASS" and all(verdicts["isolation:" + t] == "PASS" for t in PROBE_TARGETS if t != "live-identity"):
+        overall = "PASS"
+    else:
+        overall = "INCONCLUSIVE"
+    out.append("%s isolation" % overall)
     return out

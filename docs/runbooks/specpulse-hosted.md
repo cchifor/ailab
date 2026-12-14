@@ -294,8 +294,10 @@ Drive read-back (never the workstation copy), every object checked against the d
 read once into a network-disabled container, then cleared and verified empty. It creates `sp-restore-drill` exclusively
 (an existing one is refused, and teardown deletes only the namespace UID this run created), proves isolation FROM THE DATA
 POD before any secret or archive arrives (a valid DNS query and TCP connects to controlled targets; only a timeout counts as
-denial), checks the drill token with SelfSubjectAccessReview (exec allowed in the drill namespace, forbidden in
-`specpulse-hosted`), recovers the three SOPS Secrets at the commits and blobs recorded in the manifest (the revisions Flux
+denial; a timeout counts ONLY where a data-less control pod in the same namespace, which policy lets egress, reached the same
+target; otherwise the verdict is INCONCLUSIVE and the drill stops; the live `identity` target stays INCONCLUSIVE by design,
+because the live namespace's own ingress policy refuses the control pod too), checks the drill token before every stage with
+SelfSubjectAccessReview on the `pods/exec` subresource (allowed in the drill namespace, forbidden in `specpulse-hosted`), recovers the three SOPS Secrets at the commits and blobs recorded in the manifest (the revisions Flux
 had applied), restores into a plain PostgreSQL pod (non-superuser `identity` owner) and memory-backed volumes, runs the
 owner's SQLite checks, the exact inventory comparison and the PostgreSQL fact checks, then releases Keycloak and the app
 health gate in order. The first failed stage stops the run: no gate is released after a failure. Output is PASS/FAIL lines only. `just sp-restore-drill-down` removes
@@ -303,34 +305,60 @@ the namespace; any PV left behind is reported and NEVER deleted by the recipe (i
 Record a non-sensitive acceptance line keyed by stamp and digest. `just sp-backup-rehearsal` runs the whole path locally in
 Docker with fault injection.
 
-**Disaster recovery (the real restore, not the drill).** The drill proves the set restores; recovery is a different
-sequence with gates that must each pass before the next step. Every command is run from a clean shell with
-`--context admin@ai`, and the cluster identity is the committed one.
+**Disaster recovery (the real restore, not the drill).** The scenario this section covers is the one the backup exists
+for: the NAS is lost, so the cluster's PVCs, the CNPG cluster, the installer Job and Flux's applied state may all be gone
+or replaced. NOTHING here assumes a surviving installer Job, a surviving Keycloak or a surviving namespace. Every gate
+must pass before the next step. Commands run from a clean shell, `--context admin@ai` only after step 1 proves it is the
+right cluster.
 
-1. Hold everything. Ingress, Keycloak, the installer, the app and any Flux-created Job stay off: set `identity` and
-   `specpulse-hosted` to 0 by commit, and keep Flux from creating the installer Job by leaving the install layer's Job at
-   the recorded name with the Kustomization applying the recorded revision (the Job is already `Complete`; never rename it
-   during recovery). Gate: `kubectl get pods` shows no writer and the two Deployments at 0.
-2. Prove the storage is fresh before anything is written. Replace the lost PVCs and CNPG cluster; then record the new PV
-   names, the CNPG cluster and pod UIDs and the primary, and confirm no `identity` session and no mount from another pod
-   (`backup` does the same two-sample proof). Gate: the identities are new and stable across two samples.
-3. Authenticated read-back. Download the generation from Drive with the independent rclone config, check the manifest
-   digest with the value recorded in the password manager, decrypt the manifest and check EVERY object's ciphertext
-   SHA-256 and size against it (`sp-restore-drill` runs the same checks). Gate: exactly the four objects and `COMPLETE`.
-4. Safe validation before any write. Pass 1 of each artifact: authenticate to the end, compare plaintext digest and count,
-   and validate the tar listing (no escape, no chained symlink, no hardlink, no foreign owner). Gate: all three PASS.
-5. Restore. initdb a fresh cluster (owner `identity`; CNPG generates a NEW `sp-identity-pg-app` password that Keycloak picks
-   up from the Secret); `pg_restore --role=identity -O -x -e` fed by pass 2 (bound to the same digest); extract both
-   archives as uid 10001 into the new volumes, excluding the archive's root entry. Gate: every stage reports PASS.
-6. Verify the restored data. The exact inventory comparison, the SQLite checks (integrity, foreign keys, counts, the
-   registry's expected workspaces) and the PostgreSQL counts and required Keycloak facts, as the application role.
-   Gate: all PASS. Ticket invalidation (`DELETE FROM tickets`) is part of the SQLite checks: every pending sign-in and
-   install ticket is dead after a restore.
-7. Matched configuration. The three SOPS Secrets at the manifest's commits and blobs must be what the cluster holds
-   (`sops decrypt` both and compare the fields, never printing them). If Git has moved on, restore the recorded versions
-   by a reviewed commit first; none is regenerated.
-8. Resume in order, by commit: Keycloak (wait Ready), then the app (2/2 Ready). Gate: the `app-health` verdict and the
+1. Trust the target cluster first. Compare the replacement cluster's `kube-system` namespace UID with the one recorded in
+   the manifest (`baseline.cluster`). A REBUILT cluster has a new UID: that is expected, and is accepted only by an owner
+   decision recorded in the password manager entry for this stamp, followed by a reviewed commit that updates
+   `kubernetes/apps/specpulse-hosted/backup/cluster-id.txt`. The recipes refuse any other cluster until that commit lands.
+2. Prepare a reviewed RECOVERY revision (a commit, reviewed like any change) BEFORE Flux reconciles the layers:
+   `identity` and `specpulse-hosted` at `replicas: 0`; the install layer's Job EXCLUDED (the installer Job did not survive
+   and must not run: it would create a fresh realm and clients over the data being restored); the images pinned to the
+   digests in the manifest (`app_image`, `cnpg_image`, `keycloak_image`) and the layers' config revision to the manifest's.
+   Only then point Flux at it. Gate: after reconciliation no pod of the namespace is a writer, no Job exists, both
+   Deployments are at 0, and nothing is attached to any volume.
+3. Prove the storage is fresh. The new PVCs and CNPG cluster exist; record the PV names, the CNPG Cluster, pod and PVC UIDs
+   and the primary, and confirm no `identity` session and no mount by another pod (`backup` does the same two-sample
+   proof). Gate: identities stable across two samples, both claims Bound with matching claimRef UIDs.
+4. Authenticated read-back. Download the generation from Drive with the independent rclone config
+   (`just sp-backup-readback`, into a staging directory published only when whole), check the manifest digest against the
+   value recorded in the password manager, and check EVERY object's ciphertext SHA-256 and size against the decrypted
+   manifest (the drill's ingestion does this inside the decryptor, from a copy that cannot change afterwards).
+   Gate: exactly the four objects and `COMPLETE`.
+5. Safe validation before any write. Pass 1 of each artifact authenticates to the end and compares the plaintext digest and
+   count; only then does pass 2 feed the restore from the SAME ingested ciphertext. Gate: all three PASS.
+6. Restore. initdb a fresh cluster (owner `identity`; CNPG generates a NEW `sp-identity-pg-app` password that Keycloak
+   reads from the Secret); `pg_restore --role=identity -O -x -e`; extract both archives as the invoking tooling's matched
+   uid into the new volumes, excluding the archive's root entry. Gate: every stage reports PASS.
+7. Verify the restored data: the exact inventory comparison (names, modes, owners, xattr names, hard links refused), the
+   SQLite checks (integrity, foreign keys, counts, the registry's expected workspaces, ticket invalidation: every pending
+   sign-in and install ticket is dead after a restore) and the PostgreSQL counts and required Keycloak facts (including the
+   enabled `google` broker with the `google` provider), as the application role. Gate: all PASS.
+8. Matched configuration. The three SOPS Secrets at the manifest's commits and blobs must be what the cluster holds
+   (`sops decrypt` both and compare the fields, never printing them). If Git has moved on, restore the recorded versions by
+   a reviewed commit first; none is regenerated.
+9. Resume in order, by commit: Keycloak (wait Ready), then the app (2/2 Ready). Gate: the `app-health` verdict and the
    post-resume checks of "Maintenance scale-down". Only then re-open ingress.
+
+**Acceptance for a backup run (each stage leaves one non-sensitive evidence line, keyed by stamp and manifest digest):**
+
+- Before the outage: `just sp-backup-keycheck` PASS (the identity in the password manager decrypts what the committed
+  recipient encrypts; run it with the identity on the clipboard); the tooling image is built (`just sp-backup-build`) and
+  `just sp-backup-rehearsal` is green; the clipboard manager exclusion (history and cloud sync off) is confirmed by the
+  recipe's own guard; the state directory and kubeconfig are readable by the invoking user (the recipes run their containers
+  as that user and refuse with `FAIL state-*-unwritable`/`kubeconfig-unreadable` before the outage clock starts).
+- Capture: the baseline, stopped and check lines PASS; the backup prints the manifest digest; the outage budget used.
+- After resume: Keycloak Ready, app 2/2, worker health and a Loki search for the sentinel strings of the failure paths
+  (none may appear in the copy pod or drill pod logs); a representative-size set (a dump and archives at production size)
+  has passed through the exec transport at least once in the rehearsal or the first drill.
+- Drive read-back: `PASS readback`, then a drill PASS with every stage line, then `just sp-restore-drill-down` reporting
+  `no-pv-left` (zero PVs; any PV left is investigated by claimRef, UID and handle, never deleted by the recipe).
+- One run at a time: the recipes hold `run.lock` in the state directory and refuse a second run; a dead run is cleared by
+  `just sp-restore-drill-down` (it removes only the containers that run recorded).
 
 The empty-database bootstrap and the bootstrap-admin procedure in this runbook are NOT recovery of populated data.
 
