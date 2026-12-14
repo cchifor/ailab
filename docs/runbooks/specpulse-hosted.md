@@ -335,7 +335,13 @@ Phase 4 (`publish: true`, tunnel routes, zone settings) is a separate change (be
 ### Pre-drill test sign-in, owner only
 
 Owner decision, 2026-12-14: the owner may sign in on the LAN as soon as phase 3 is live, BEFORE the phase 2.5 restore
-drill. Until the first verified backup, everything created counts as test data, and there are no other users.
+drill. Until the flip there are no other users.
+
+**Superseded flow.** This section used to open a test window of `personal_limit = 1`, then `2`, then close it at
+`0`. The owner superseded that, later on 2026-12-14 in the operator session, with the production policy: "Activate
+sign up as well". The policy is `personal_limit = 25`, with no `[domains]`, a cap that can be raised later. It is
+applied right after phase 3 is live, so the owner's LAN test sign-in is the first enrollment, and it stays open
+through the flip (Phase 4, step 4). The identity checks and the revoke procedure below still apply.
 
 **Where the policy lives.** The policy is `policy` (TOML) in the SOPS Secret `specpulse-hosted-keys`,
 `kubernetes/apps/specpulse-hosted/install/specpulse-hosted-keys.sops.yaml`. It is not in the edge registry. Phase 3
@@ -383,14 +389,28 @@ the cluster tier.
 **Accepted: a shared-source test window.** No setting can restrict a slot to the owner. The owner accepted that a
 slot opened on the LAN can be taken by any eligible identity that arrives first from a phase 3 source (owner decision,
 2026-12-14 13:49Z). Within that window, three things keep the test to the owner:
-- the window is short;
+- the window lasts only until the flip, when sign-up is public anyway;
 - it is announced to nobody, and the names are on no public DNS;
 - the owner checks every enrollment that happens in it, and revokes any that is not theirs.
 
-The window opens when a raised `personal_limit` reaches the pods, and it closes when `personal_limit = 0` does.
+The window opens when the production policy reaches the pods. It does not close: at the flip it becomes public
+sign-up.
 
-1. **Open.** Set `personal_limit = 1`, with no `[domains]`. In the SAME commit, bump `ailab.io/config-revision` in
-   `app/deployment.yaml`. Merge, and wait for `web` and `provision` to roll.
+1. **Open: the production policy.** First check that nobody is enrolled yet. Phase 3 leaves the policy closed, so
+   both must be empty: `get users -r sp-login --fields id,username` (administration path below) and the `members`
+   table (the stage query in "Monitoring: stalled provisioning"). Then set `personal_limit = 25`, with no
+   `[domains]`, and in the SAME commit bump `ailab.io/config-revision` in `app/deployment.yaml`. That is one SOPS
+   commit, made right after phase 3 is live. Merge it, and wait for `web` and `provision` to roll. Then check that
+   both containers of the new pod read the new policy. Each command prints `25 []`, and neither prints the file:
+
+   ```sh
+   K="kubectl --context admin@ai -n specpulse-hosted"
+   $K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.annotations.ailab\.io/config-revision}{"\n"}{end}'
+   for c in web provision; do $K exec deploy/specpulse-hosted -c $c -- python -c \
+     "import tomllib; p = tomllib.load(open('/run/secrets/policy', 'rb')); print(p.get('personal_limit'), sorted(p.get('domains', {})))"; done
+   ```
+
+   The pod list shows one pod, carrying the new revision.
 2. **Sign in, then check who holds the slot.** The owner signs in at once with the first test account. The number of
    realms or workspace directories says nothing about whose they are, so check the identity behind the realm:
    - In the app, the signed-in account page shows the owner's Google address and the workspace it opened.
@@ -410,11 +430,10 @@ The window opens when a raised `personal_limit` reaches the pods, and it closes 
 
    If any realm or `sp-login` user is not the owner's, STOP. Set `personal_limit = 0` (with the revision bump), then
    revoke it (below).
-3. **The second test account.** Raise to `personal_limit = 2`, with the revision bump, only right before the owner
-   signs in with it. Then check it the same way.
-4. **Close.** When the test is done, set `personal_limit` back to `0`, and bump the revision. Existing customers can
-   still sign in, and no new one is admitted. That is also the plan's "lowering keeps existing customers" check. Then
-   repeat the `sp-login` user list: nothing new since the window closed.
+3. **The second test account.** No raise is needed. The owner signs in with it, and it is checked the same way.
+4. **Before the flip,** repeat the `sp-login` user list: every user created since the policy opened is one of the
+   owner's. The superseded flow's close step was also the plan's "lowering keeps existing customers" check. This
+   flow does not run that check.
 
 **Revoking an enrollment that is not the owner's.** Closing the limit keeps an existing enrollment: that customer can
 still sign in. To take one out:
@@ -429,8 +448,9 @@ still sign in. To take one out:
    describes. If it describes neither, STOP and ask the owner.
 3. Record what was removed, and why, in the PR. Not yet run live.
 
-Sign-up beyond the owner's accounts stays closed. The production policy is the owner's later decision, and the test
-memberships persist into it (plan, phase 3 Verify).
+The owner's test accounts are the policy's first enrollments, and their memberships persist (plan, phase 3 Verify).
+They count against the 25: after the test, the `members` table holds exactly the owner's rows, all `ready`, and
+`sp-login` exactly the owner's users.
 
 ## Phase 4: public (the flip commit merges last, after every gate)
 
@@ -458,11 +478,19 @@ tunnel` is unchanged) and regenerates `dns-records.json` and the Caddyfile. Merg
    - the rate limit is `/auth/start` at 5 per 10 s per IP, blocking for 10 s.
 4. **Gates for the flip commit**, all of them:
    - phase 3 verified, and the owner's test done (above);
-   - the phase 2.5 backup schedule running on the live data, with its alerts (owned by the backup change);
+   - no backup gate. Owner decision, 2026-12-14, in the operator session: "Public now". The flip does NOT wait for
+     the phase 2.5 restore drill, nor for phase 2.5's backup schedule on the live data. The accepted risk: data
+     created before the first verified backup can be lost;
    - the Google client out of Testing mode;
-   - the production policy the owner names, in `specpulse-hosted-keys` (SOPS; bump `ailab.io/config-revision` in the
-     same commit);
+   - the production policy in `specpulse-hosted-keys`: `personal_limit = 25`, with no `[domains]`. It is one SOPS
+     commit with the `ailab.io/config-revision` bump. It was applied right after phase 3 went live, so the owner's
+     LAN test sign-in was the first enrollment ("Pre-drill test sign-in", above). It stays open through the flip, so
+     sign-up opens with the launch. Owner decision, 2026-12-14: "Activate sign up as well". The cap can be raised
+     later;
    - the zone settings applied and read back (step 3).
+
+   Public sign-up never runs without the `/auth/start` rate limit. The zone settings are applied and read back
+   before the flip, so this already holds.
 5. **Flip, proxy first.** Merge the flip commit and wait for `edge-proxy` to roll: the tunnel listener now serves both
    names. Then `just edge-dns-plan` must show exactly two creates, `cloudflare_dns_record.edge["specpulse-ai"]`
    (`specpulse.ai`) and `["specpulse-ai-auth"]`, both proxied CNAMEs to the tunnel. Then `just edge-dns-apply`.
