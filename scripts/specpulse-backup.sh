@@ -56,13 +56,70 @@ lock_owner_alive() {  # $1 lock dir -> 0 alive, 1 dead (PID gone or reused), 2 u
   [ -z "$start" ] || [ -z "$now" ] || [ "$start" = "$now" ] || return 1   # same PID, another process
   return 0
 }
-acquire_run_lock() {
+# A short GUARD serialises every acquire, release and stale recovery of the run lock (it is held for milliseconds only). It
+# is an atomic mkdir with its own owner record, so a guard left by a crash inside that window is itself recognised as stale.
+guard_take() {
+  local pid start
+  for _ in $(seq 1 100); do
+    if mkdir -m 700 "$STATE/run.guard" 2>/dev/null; then
+      printf '%s %s\n' "$$" "$(sp_proc_start "$$")" > "$STATE/run.guard/owner"
+      return 0
+    fi
+    if [ -r "$STATE/run.guard/owner" ]; then
+      read -r pid start < "$STATE/run.guard/owner" || true
+      if [[ "$pid" =~ ^[0-9]+$ ]] && { ! kill -0 "$pid" 2>/dev/null || { [ -n "$start" ] && [ "$start" != "$(sp_proc_start "$pid")" ]; }; }; then
+        mv "$STATE/run.guard" "$STATE/run.guard.dead-$$" 2>/dev/null && rm -rf "$STATE/run.guard.dead-$$"
+      fi
+    fi
+    sleep 0.1
+  done
+  echo "FAIL run-guard-busy" >&2
+  return 1
+}
+guard_drop() { rm -rf "${STATE:?}/run.guard" 2>/dev/null || true; }
+acquire_unlocked() {  # the caller holds the guard
   mkdir -m 700 "$STATE/run.lock" 2>/dev/null || { echo "FAIL run-in-progress-or-stale-lock (see $STATE/run.lock; drill-down recovers a dead run's lock)" >&2; return 1; }
   LOCK_HELD=1
   printf '%s %s\n' "$$" "$(sp_proc_start "$$")" > "$STATE/run.lock/owner"
   printf '%s\n%s\n' "$DEC" "$DC" > "$STATE/run.lock/containers"
 }
-release_run_lock() { [ "$LOCK_HELD" = 1 ] || return 0; rm -rf "${STATE:?}/run.lock" 2>/dev/null || true; LOCK_HELD=""; }
+acquire_run_lock() {
+  local rc=0
+  guard_take || return 1
+  acquire_unlocked || rc=$?
+  guard_drop
+  return "$rc"
+}
+release_run_lock() {
+  [ "$LOCK_HELD" = 1 ] || return 0
+  guard_take || return 0
+  rm -rf "${STATE:?}/run.lock" 2>/dev/null || true
+  LOCK_HELD=""
+  guard_drop
+}
+# Stale-lock recovery, entirely under the guard: liveness, the owner record, the move-aside and the fresh acquire are one step
+# no other acquire, release or recovery can interleave with. Returns 0 when this run now holds a fresh lock.
+recover_and_acquire() {
+  local rc=0 seen stale c
+  guard_take || return 1
+  if [ -d "$STATE/run.lock" ]; then
+    lock_owner_alive "$STATE/run.lock" && rc=0 || rc=$?
+    case "$rc" in
+      0) echo "FAIL run-in-progress (owner $(cut -d' ' -f1 "$STATE/run.lock/owner") is alive)" >&2; guard_drop; return 1 ;;
+      2) echo "FAIL lock-owner-unknown (inspect $STATE/run.lock, remove it by hand only once no run is active)" >&2; guard_drop; return 1 ;;
+    esac
+    seen="$(cat "$STATE/run.lock/owner")"
+    stale="$STATE/run.lock.stale-$RUN_ID"
+    mv "$STATE/run.lock" "$stale" 2>/dev/null || { echo "FAIL lock-recovery-raced" >&2; guard_drop; return 1; }
+    while read -r c; do case "$c" in sp-dec-*|sp-dc-*) docker rm -f "$c" >/dev/null 2>&1 || true ;; esac; done < "$stale/containers"
+    rm -rf "$stale"
+    echo "recovered the stale lock of dead owner $seen" >&2
+  fi
+  rc=0
+  acquire_unlocked || rc=$?
+  guard_drop
+  return "$rc"
+}
 cleanup_run() { stop_decryptor; stop_dataclient; [ -z "${STAGING:-}" ] || rm -rf "$STAGING"; release_run_lock; }
 # Every cycle-state mutation (baseline, clock-start, stopped, finalize) and every capture takes the SAME exclusive lock, so no
 # two of them interleave and none runs while a capture or a drill owns it.
@@ -352,26 +409,9 @@ case "$cmd" in
               dc drill-verify "$stage" </dev/null
             done ;;
   drill-down) # Tears down a drill. It REFUSES while the lock's owner is alive (a live drill or capture is never killed). The
-            # lock of a DEAD owner is recovered here: it is moved aside atomically, its recorded containers (and only those)
-            # are removed, and this run then takes a fresh lock for the teardown.
-            if [ -d "$STATE/run.lock" ]; then
-              lock_owner_alive "$STATE/run.lock" && rc=0 || rc=$?
-              case "$rc" in
-                0) echo "FAIL run-in-progress (owner $(cut -d' ' -f1 "$STATE/run.lock/owner") is alive)" >&2; exit 1 ;;
-                2) echo "FAIL lock-owner-unknown (inspect $STATE/run.lock, remove it by hand only once no run is active)" >&2; exit 1 ;;
-              esac
-              seen="$(cat "$STATE/run.lock/owner")"
-              stale="$STATE/run.lock.stale-$RUN_ID"
-              mv "$STATE/run.lock" "$stale" 2>/dev/null || { echo "FAIL lock-recovery-raced" >&2; exit 1; }
-              if [ "$(cat "$stale/owner" 2>/dev/null)" != "$seen" ]; then   # we moved a NEWER owner's lock: put it back
-                mv "$stale" "$STATE/run.lock" 2>/dev/null || true
-                echo "FAIL lock-recovery-raced" >&2; exit 1
-              fi
-              while read -r c; do case "$c" in sp-dec-*|sp-dc-*) docker rm -f "$c" >/dev/null 2>&1 || true ;; esac; done < "$stale/containers"
-              rm -rf "$stale"
-              echo "recovered the stale lock of dead owner $seen" >&2
-            fi
-            acquire_run_lock || exit 1
+            # lock of a DEAD owner is recovered here under the guard: moved aside, its recorded containers (and only those)
+            # removed, and this run takes a fresh lock for the teardown.
+            recover_and_acquire || exit 1
             trap cleanup_run EXIT; trap 'exit 130' INT TERM HUP
             run_tooling drill-down ;;
   *) usage ;;

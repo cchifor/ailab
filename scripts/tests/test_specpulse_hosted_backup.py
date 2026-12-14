@@ -1630,7 +1630,7 @@ class WrapperLockAndKeygenTests(unittest.TestCase):
         self.clip = self.tmp / "clip"
         self.clip.write_text("")
         (self.bin / "docker").write_text(
-            "#!/bin/sh\necho \"$@\" >> %s\ncase \"$1\" in run) case \" $* \" in *\" -i \"*) cat >/dev/null;; esac  # docker -i drains stdin\n case \"$*\" in *keygen*) echo AGE-SECRET-KEY-X; echo 'Public key: age1abc' >&2;; "
+            "#!/bin/sh\necho \"${SP_TEST_TAG:-}: $@\" >> %s\nsleep 0.05\ncase \"$1\" in run) case \" $* \" in *\" -i \"*) cat >/dev/null;; esac  # docker -i drains stdin\n case \"$*\" in *keygen*) echo AGE-SECRET-KEY-X; echo 'Public key: age1abc' >&2;; "
             "*) echo 'PASS drill-down'; echo 'PASS no-pv-left';; esac;; esac\nexit 0\n" % self.log)
         (self.bin / "xclip").write_text(
             "#!/bin/sh\ncase \"$*\" in *-o*) cat %s;; *) cat > %s;; esac\n" % (self.clip, self.clip))
@@ -1689,6 +1689,65 @@ class WrapperLockAndKeygenTests(unittest.TestCase):
         rc, out, err = self.run_wrapper("finalize")
         self.assertEqual(rc, 0, err)
         self.assertFalse(lock.exists())
+
+    def test_recovery_waits_for_the_guard_that_serialises_acquire_release_and_recovery(self):
+        import subprocess
+        import time
+        self.state.mkdir(mode=0o700)
+        lock, guard = self.state / "run.lock", self.state / "run.guard"
+        lock.mkdir(mode=0o700)
+        (lock / "owner").write_text("999999 123")
+        (lock / "containers").write_text("sp-dec-OLD\nsp-dc-OLD\n")
+        sleeper = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(sleeper.kill)
+        start = subprocess.run(["bash", "-c", "export SP_BACKUP_SOURCE_ONLY=1 SP_REPO=%s; . %s; sp_proc_start %d" % (REPO, self.WRAP, sleeper.pid)],
+                               capture_output=True, text=True, env=self.env).stdout.strip()
+        guard.mkdir(mode=0o700)  # another run is inside its acquire / recovery step
+        (guard / "owner").write_text("%d %s" % (sleeper.pid, start))
+        proc = subprocess.Popen(["bash", self.WRAP, "drill-down"], stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                                text=True, env=self.env)
+        time.sleep(1.5)
+        self.assertIsNone(proc.poll())  # blocked on the guard, it has not looked at the lock
+        self.assertTrue(lock.is_dir())
+        self.assertEqual((lock / "owner").read_text(), "999999 123")
+        shutil.rmtree(guard)
+        out, err = proc.communicate("\n", timeout=30)
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertIn("recovered the stale lock", err)
+        # a guard left by a DEAD process is recognised as stale and does not wedge the next run
+        guard.mkdir(mode=0o700)
+        (guard / "owner").write_text("999998 1")
+        rc, out, err = self.run_wrapper("finalize")
+        self.assertEqual(rc, 0, err)
+
+    def test_two_simultaneous_recoveries_of_one_dead_owner_never_touch_each_others_live_lock(self):
+        import subprocess
+        self.state.mkdir(mode=0o700)
+        lock = self.state / "run.lock"
+        for trial in range(12):
+            shutil.rmtree(lock, ignore_errors=True)
+            self.log.write_text("")
+            lock.mkdir(mode=0o700)
+            (lock / "owner").write_text("999999 123")  # no such process
+            (lock / "containers").write_text("sp-dec-OLD\nsp-dc-OLD\n")
+            procs = {}
+            for tag in ("A", "B"):
+                procs[tag] = subprocess.Popen(["bash", self.WRAP, "drill-down"], stdin=subprocess.PIPE, stdout=subprocess.PIPE,
+                                              stderr=subprocess.PIPE, text=True, env=dict(self.env, SP_TEST_TAG=tag))
+            outs = {t: p.communicate("\n") for t, p in procs.items()}
+            lines = self.log.read_text().splitlines()
+            for tag, other in (("A", "B"), ("B", "A")):
+                other_pid = procs[other].pid
+                for ln in lines:
+                    if ln.startswith(tag + ":"):
+                        # a run removes containers named for ITSELF or the dead owner's recorded ones, never the other run's
+                        self.assertNotIn("-%d-" % other_pid, ln, (trial, tag, ln))
+            old_removals = [ln for ln in lines if "rm -f sp-dec-OLD" in ln]
+            self.assertEqual(len(old_removals), 1, (trial, lines))  # the stale owner's containers go exactly once
+            codes = sorted(p.returncode for p in procs.values())
+            self.assertIn(0, codes, (trial, outs))  # at least one recovered and tore down
+            self.assertFalse(lock.exists())
+            self.assertFalse((self.state / "run.guard").exists())
 
     def test_drill_down_refuses_a_live_owner_and_recovers_only_a_dead_ones_lock(self):
         import subprocess
