@@ -32,8 +32,11 @@ case "$RUN_USER" in 0:*|:*|"") RUN_USER="10001:10001" ;; esac
 
 # The shared hygiene flags: one set, used by every role.
 # shellcheck disable=SC2054  # the commas are tmpfs mount options, not array separators
-HYGIENE=(--rm --log-driver=none --ulimit core=0 --read-only --cap-drop ALL --security-opt no-new-privileges
-         --tmpfs /tmp:rw,noexec,nosuid,size=64m --tmpfs /home/sp:rw,noexec,nosuid,size=64m --user "$RUN_USER")
+hygiene() {  # TMP_MIB sizes the /tmp tmpfs (the data client holds the whole inventory manifest there)
+  HYGIENE=(--rm --log-driver=none --ulimit core=0 --read-only --cap-drop ALL --security-opt no-new-privileges
+           --tmpfs "/tmp:rw,noexec,nosuid,size=${TMP_MIB:-64}m" --tmpfs /home/sp:rw,noexec,nosuid,size=64m --user "$RUN_USER")
+}
+hygiene
 
 # One exclusive run lock (atomic mkdir). It records its OWNER (PID plus the process start identity, which defeats PID reuse)
 # and this run's container names. A lock is released only by the invocation that took it; a second run is refused; a live
@@ -202,6 +205,17 @@ start_decryptor() {
   unset key
   docker exec "$DEC" age-keygen -y /key/id >/dev/null || { echo "FAIL key-unreadable" >&2; return 1; }
 }
+# The decryptor's spool must hold the LARGEST artifact (plus the manifest): sized from the read-back directory's ciphertext sizes,
+# which the ingestion then proves equal to the manifest's `bytes`. SP_SPOOL_MIB overrides it (documented in the runbook).
+spool_mib_for() {  # $1 read-back directory -> MiB
+  local f n max=0
+  for f in "$1"/*.age; do
+    [ -f "$f" ] || continue
+    n="$(wc -c < "$f" | tr -d ' ')"
+    [ "$n" -le "$max" ] || max="$n"
+  done
+  echo $(( max / 1048576 + 64 > 256 ? max / 1048576 + 64 : 256 ))
+}
 # Ingest ONE file into the decryptor's tmpfs (read once from the host path, so nothing can change under a later check), then
 # compare its size and digest INSIDE the container with what is expected. Every later read comes from this copy.
 spool_ingest() {  # $1 host file, $2 name in /spool, $3 expected sha256, $4 expected bytes (optional)
@@ -222,8 +236,11 @@ start_dataclient() {
   ensure_net
   local pod_uid
   pod_uid="$(run_tooling drill-uid </dev/null)" || return 1   # from the ADMIN side: the data client sends plaintext to this pod only
+  # the data client's /tmp holds the per-file inventory manifest.json: sized from the (ingested) manifest ciphertext, x8 plaintext
+  TMP_MIB="$(( $(docker exec "$DEC" wc -c /spool/manifest.age | cut -d' ' -f1) * 8 / 1048576 + 64 ))"; hygiene
   docker run -d --name "$DC" "${HYGIENE[@]}" --network "$NET" --tmpfs /kube:rw,noexec,nosuid,size=1m \
     -e KUBECONFIG=/kube/config -e KUBECACHEDIR=/tmp -e "SP_DRILL_POD_UID=$pod_uid" "$IMAGE" sleep 7200 >/dev/null
+  TMP_MIB=64; hygiene
   renew_token
 }
 renew_token() { local t; t="$(run_tooling drill-token </dev/null)" && printf '%s\n' "$t" | docker exec -i "$DC" sh -c 'umask 077; cat > /kube/config'; }
@@ -362,6 +379,7 @@ case "$cmd" in
             src="$STATE/readback/$stamp"      # the ONLY source: the fresh Drive read-back
             [ -f "$src/COMPLETE" ] || { echo "FAIL no-fresh-readback (run sp-backup-readback first)" >&2; exit 1; }
             preflight_access
+            SP_SPOOL_MIB="${SP_SPOOL_MIB:-$(spool_mib_for "$src")}"
             start_decryptor
             # The manifest is ingested ONCE into the decryptor's tmpfs and its digest is checked THERE: every later decryption
             # (drill-up, the data client) reads that copy, so nothing can change between the check and the use.
