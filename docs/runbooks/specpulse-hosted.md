@@ -293,7 +293,9 @@ A stranded copy pod (the recipe died): `kubectl --context admin@ai -n specpulse-
 --wait` AND delete its deny policy (`kubectl --context admin@ai -n specpulse-hosted delete networkpolicy
 sp-backup-copy-deny`; the recipe deletes both itself, by UID, on every exit it survives and creates both exclusively, so a
 leftover of either makes the next run refuse), and confirm `kubectl get volumeattachments` no longer lists the two PVs
-before resuming.
+before resuming. A kill also leaves TWO markers in the state directory, `sets/.lock` and `run/copy.json`, and while either exists
+`finalize` and `baseline --supersede` refuse with capture-active and the next `backup` with capture-in-progress, forever:
+deleting the pod and the policy does not clear them, `just sp-backup-recover-capture` does (next paragraph).
 
 A capture killed hard (power cut, closed terminal) also leaves `sets/.lock` and `run/copy.json` in the state directory, and its
 `run.lock` (recovered by the next `drill-down`, or by the recovery below). After the pod and deny policy are deleted as above,
@@ -305,7 +307,7 @@ Then `just sp-backup-finalize` and a new baseline work.
 archives the cycle's records (`baseline.json`, `stopped.json`, `clock.json`) under the state's `run/archive/<run id>/` so the
 next `just sp-backup-baseline` can start. It refuses while a capture is active (`copy.json`) or a drill is (`drill.json`, which
 only `drill-down` removes), and while the cluster still shows a drill namespace or the copy pod. `sp-backup-baseline` itself
-refuses over an open cycle and names this path; its `--supersede` flag performs the same finalize first and never discards a
+refuses over an open cycle and names this path; `just sp-backup-baseline-supersede` performs the same finalize first and never discards a
 live drill's ownership record.
 
 **Locks.** The recipes hold `run.lock` in the state directory and record its owner (PID plus process start). `just
@@ -314,7 +316,10 @@ dead owner by moving it aside and removing only the containers it recorded, and 
 inspect it and remove it by hand only once no run is active.
 
 **Drill (any time, after the outage; only after `sp-backup-readback`):** `just sp-restore-drill <stamp> <manifest-sha256>`
-with the identity on the clipboard and `SP_SOPS_AGE_KEY` pointing at the estate age identity. It restores ONLY the fresh
+with the identity on the clipboard and `SP_SOPS_AGE_KEY` pointing at the estate age identity (optional `SP_SPOOL_MIB`: the
+decryptor's memory-backed spool; by default the wrapper sizes it from the largest read-back artifact plus 64 MiB, minimum 256,
+so an archive of any size is accepted as long as the workstation has the memory; set it only to override. The data client's
+`/tmp`, which holds the per-file inventory, is sized from the manifest the same way). It restores ONLY the fresh
 Drive read-back (never the workstation copy), every object checked against the decrypted manifest first. The clipboard is
 read once into a network-disabled container, then cleared and verified empty. It creates `sp-restore-drill` exclusively
 (an existing one is refused, and teardown deletes only the namespace UID this run created), proves isolation FROM THE DATA

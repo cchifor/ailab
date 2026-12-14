@@ -348,9 +348,13 @@ sp-backup-keygen:
 sp-backup-keycheck:
     bash scripts/specpulse-backup.sh keycheck
 
-# BEFORE the first stop commit: records image IDs, revisions and the installer Job resolved from the applied revision.
+# BEFORE the first stop commit (see also `sp-backup-baseline-supersede`): records image IDs, revisions and the installer Job resolved from the applied revision.
 sp-backup-baseline:
     bash scripts/specpulse-backup.sh baseline
+
+# The same, finalizing an open cycle first (refuses while a capture or a drill is active).
+sp-backup-baseline-supersede:
+    bash scripts/specpulse-backup.sh baseline --supersede
 
 # After a capture was KILLED (power cut, closed terminal): clears its stranded `sets/.lock` and `run/copy.json` once the copy pod
 # and the deny policy are gone from the cluster (the stranded-pod procedure in the runbook), then `sp-backup-finalize` works.
@@ -388,7 +392,8 @@ sp-backup-readback stamp manifest_sha256:
     bash scripts/specpulse-backup.sh readback {{quote(stamp)}} {{quote(manifest_sha256)}}
 
 # Restore drill into the isolated namespace. MANIFEST_SHA256 is the digest the owner recorded for this STAMP. Needs the key
-# on the clipboard and SP_SOPS_AGE_KEY (path of the estate age identity, read-only, network-disabled container).
+# on the clipboard and SP_SOPS_AGE_KEY (path of the estate age identity, read-only, network-disabled container). SP_SPOOL_MIB
+# (optional) overrides the decryptor spool size, which is otherwise derived from the largest artifact.
 sp-restore-drill stamp manifest_sha256:
     bash scripts/specpulse-backup.sh drill {{quote(stamp)}} {{quote(manifest_sha256)}}
 
