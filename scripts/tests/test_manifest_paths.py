@@ -115,6 +115,9 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # 2026-11-20 - the nightly Talos node trim: one CronJob per node, one node at a time
         # (docs/runbooks/node-maintenance.md "Talos node trim (nightly)"). Added deliberately.
         "./kubernetes/apps/node-fstrim",
+        # 2026-12-14 - hosted SpecPulse, phase 1: its own namespace, CNPG cluster and Keycloak, independent of
+        # `apps` and `databases` (plans/2026-12-14-specpulse-hosted-signin.md, D3). Added deliberately.
+        "./kubernetes/apps/specpulse-hosted/identity",
     }
 )
 

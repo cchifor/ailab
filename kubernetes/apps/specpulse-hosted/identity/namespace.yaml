@@ -1,0 +1,14 @@
+# Pod Security `restricted` (enforce, audit and warn), as the existing `specpulse` namespace. Pruning is disabled:
+# deleting this object would delete every PVC and Secret in it, and a Git change must never do that (plan D3).
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: specpulse-hosted
+  labels:
+    app.kubernetes.io/name: specpulse-hosted
+    app.kubernetes.io/part-of: specpulse-hosted
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/audit: restricted
+    pod-security.kubernetes.io/warn: restricted
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled

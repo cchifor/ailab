@@ -1,0 +1,75 @@
+# sp-identity-pg: the hosted SpecPulse Keycloak's own 2-instance CloudNativePG cluster (plan D2). Not a database on
+# infra-pg: an Internet-facing Keycloak should not share an instance, superuser and failure domain with Gitea,
+# Authelia and the estate Keycloak. Operator 1.24.x (cnpg-system, installed by the platform repo). Lessons carried
+# over from databases/infra-pg.yaml, which has the history:
+#   - no `Database` CRD (operator 1.24 lacks it; a dry-run failure would stall the whole layer): the database comes
+#     from bootstrap.initdb, which runs once at first bootstrap;
+#   - both instances sit on the QNAP (qnap-iscsi), like the control plane: two instances give a rolling restart and a
+#     fast failover, not storage availability;
+#   - CNPG 1.24 does NOT re-clone a replica whose slot went wal_status=lost, and the pod still reads Ready. The
+#     lost-slot CronJob targets infra-pg only; here PostgresReplicaNotStreaming / CNPGReplicationSlotInactive
+#     (monitoring/ha-rules.yaml, cnpg-replication-rules.yaml) detect it and the runbook handles it.
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: sp-identity-pg
+  namespace: specpulse-hosted
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled # the stored identities must survive any Git change
+spec:
+  instances: 2
+  imageName: ghcr.io/cloudnative-pg/postgresql:17.11
+  primaryUpdateStrategy: unsupervised
+  storage:
+    # Data and WAL share this volume (walStorage cannot be added to an existing cluster). Expansion is online and
+    # one-way; never lower this number.
+    size: 10Gi
+    storageClass: qnap-iscsi
+  resources:
+    requests: { cpu: 250m, memory: 1Gi }
+    # req=lim on memory. No cpu limit, and the namespace has no LimitRange to inject one.
+    limits: { memory: 1Gi }
+  postgresql:
+    parameters:
+      # Keycloak's data is MB-scale. 1GB spaces checkpoints out and, with the slot cap below, bounds pg_wal at about
+      # 2GB on a 10Gi volume that holds the data too.
+      max_wal_size: 1GB
+      wal_compression: zstd
+      # Default -1 (unlimited): a stalled replica's slot would pin WAL until the volume fills. Hitting the cap
+      # invalidates the slot (wal_status=lost), which is an incident, not self-healing (see above).
+      max_slot_wal_keep_size: 1GB
+      # Keycloak's connection pool defaults to 100 connections; the PostgreSQL default of 100 would leave no room.
+      max_connections: "200"
+      # The standby's volume is qnap-iscsi and stalls for tens of seconds under load; at the 5s default the primary
+      # kills the walsender on every stall (infra-pg, 2026-09-29).
+      wal_sender_timeout: 30s
+      wal_receiver_timeout: 30s
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: kubernetes.io/hostname
+    # `required`: 2 pods on 3 nodes is satisfiable with one node down; colocating primary and standby would void HA.
+    podAntiAffinityType: required
+  bootstrap:
+    initdb:
+      database: identity
+      owner: identity
+      # No `secret:` -> the operator generates the password into `sp-identity-pg-app` (key `password`), which
+      # Keycloak reads. Nobody ever sees it.
+  # NB: monitoring.enablePodMonitor stays OFF: the generated PodMonitor lacks the `release` label the kps Prometheus
+  # selects. The hand-written one below carries it.
+---
+apiVersion: monitoring.coreos.com/v1
+kind: PodMonitor
+metadata:
+  # NOT named `sp-identity-pg`: CNPG treats a PodMonitor with the cluster's own name as its managed object and, with
+  # enablePodMonitor off, deletes it every reconcile (observed on infra-pg).
+  name: sp-identity-pg-metrics
+  namespace: specpulse-hosted
+  labels:
+    release: kube-prometheus-stack # kps Prometheus podMonitorSelector; without this it is ignored
+spec:
+  selector:
+    matchLabels:
+      cnpg.io/cluster: sp-identity-pg
+  podMetricsEndpoints:
+    - port: metrics # CNPG instance-pod exporter :9187
