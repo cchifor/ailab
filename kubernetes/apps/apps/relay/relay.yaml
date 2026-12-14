@@ -137,8 +137,8 @@ spec:
       # Rollback from v0.22.3: IMAGE-ONLY re-pin of v0.22.2
       #   sha256:75fb777db3e3d4cdc3f02eb2652138d2f488d3f0c98bfbaac0aa335a3653f31a. Same schema 116, no migration,
       #   no restore point needed, no rotation fence; release file and signed worker images stay v0.22.1's.
-      #   On v0.22.2, Saved work again
-      #   offers Continue for a live Kubernetes agent (Add agent refuses it); worker phase and metric read as before.
+      #   On v0.22.2, Saved work again offers Continue for a live Kubernetes agent (Add agent refuses it); worker
+      #   phase and metric read as before.
       # Below, the older rollback from v0.22.2 to v0.22.1 still applies only if going back that far:
       # Rollback from v0.22.2 (schema 116): IMAGE-ONLY re-pin of v0.22.1
       #   sha256:5c08c5b592814eb2370968814ee0b97654d0df1dca1ff9b261fdf30f1ecd9a53 (no restore; 116 stays applied), no
@@ -544,8 +544,10 @@ spec:
       # release v0.22.3 / run 188777; schema 116 unchanged (no migration; rollback above). Hub only: live Kubernetes
       # agents count as running in Saved work, restore checks, worker phase and the running metric (relay #935).
       # Includes B2 restore nits (#933) and the fenced-lease comment and test (#937). No runtime, instructions or
-      # renderer change: renderer 6, minClusterTool 0.21.0 and seeded instructions revision 4 stay. Release file and
-      # images: v0.22.1. This migrate init
+      # renderer change: renderer 6, minClusterTool 0.21.0 and seeded instructions revision 4 stay. This fix needs no
+      # re-pairing, but B2 restore, like the B0/B1 git remote and workspace archives, still needs a runtime of
+      # 0.22.0 or later: a pairing made on v0.22.1, or an environment revised to it and applied with
+      # `relay-connector cluster verify --apply`. Release file and images: v0.22.1. This migrate init
       # container needs no cluster release; the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
       # egress-proxy, worker-runtime-pi) SIGNED 2026-12-13 13:55Z at v0.22.1, all four verified by the active key (receipts ailab #2336#issuecomment-175829 and relay #930#issuecomment-175831); the control plane is not signed.
@@ -605,8 +607,10 @@ spec:
       # release v0.22.3 / run 188777; schema 116 unchanged (no migration; rollback above). Hub only: live Kubernetes
       # agents count as running in Saved work, restore checks, worker phase and the running metric (relay #935).
       # Includes B2 restore nits (#933) and the fenced-lease comment and test (#937). No runtime, instructions or
-      # renderer change: renderer 6, minClusterTool 0.21.0 and seeded instructions revision 4 stay. Release file and
-      # images: v0.22.1. Kubernetes environments
+      # renderer change: renderer 6, minClusterTool 0.21.0 and seeded instructions revision 4 stay. This fix needs no
+      # re-pairing, but B2 restore, like the B0/B1 git remote and workspace archives, still needs a runtime of
+      # 0.22.0 or later: a pairing made on v0.22.1, or an environment revised to it and applied with
+      # `relay-connector cluster verify --apply`. Release file and images: v0.22.1. Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
       # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-13 13:55Z at v0.22.1, all four verified by the active key (receipts ailab #2336#issuecomment-175829 and relay #930#issuecomment-175831);
       # the control plane is not signed.
