@@ -32,6 +32,17 @@ MANIFEST_TMP = pathlib.Path(os.environ.get("SP_MANIFEST_TMP", "/tmp/manifest.jso
 DRILL = lib.DRILL_NAMESPACE
 NS = lib.NAMESPACE
 STAGE_LIMIT = int(os.environ.get("SP_STAGE_LIMIT", "540"))
+# The two bulk streams carry a whole archive and have no fixed duration. kubectl exec authenticates ONCE at connect, so a stream
+# that outlives the ten-minute token is not interrupted by it; they are bounded by the drill pod's own deadline instead.
+STREAM_LIMIT = int(os.environ.get("SP_STREAM_LIMIT", "7200"))
+STREAM_CMDS = {"drill-hash", "drill-feed"}
+
+
+def alarm_limit(cmd):
+    """Seconds after which a data-client command is cut (None: not a data-client command)."""
+    if cmd not in DC_CMDS:
+        return None
+    return STREAM_LIMIT if cmd in STREAM_CMDS else STAGE_LIMIT
 DC_CMDS = {"drill-access", "drill-hash", "drill-feed", "drill-secret", "drill-verify", "drill-nonempty"}
 DC_POD_CMDS = {"drill-feed", "drill-secret", "drill-verify"}
 PREFLIGHT_GAP = int(os.environ.get("SP_PREFLIGHT_GAP", "20"))
@@ -1122,10 +1133,11 @@ def main(argv=None):
     add("drill-uid", cmd_drill_uid)
     args = p.parse_args(argv)
     try:
-        if args.cmd in DC_CMDS:
-            # a data-client stage never outlives the ten-minute credential: it is cut and the wrapper renews and retries
-            signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(subprocess.TimeoutExpired("stage", STAGE_LIMIT)))
-            signal.alarm(STAGE_LIMIT)
+        limit = alarm_limit(args.cmd)
+        if limit:
+            # a short exec stage is cut and FAILS (the wrapper stops; there is no retry); the bulk streams get the long bound
+            signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(subprocess.TimeoutExpired("stage", limit)))
+            signal.alarm(limit)
         if args.cmd in DC_POD_CMDS:
             dc_check_pod()
         return args.fn(args)

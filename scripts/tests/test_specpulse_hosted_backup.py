@@ -750,6 +750,17 @@ class RehearsalFaultTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             faults.flip_last_bit(b"")
 
+    def test_the_bulk_streams_are_not_cut_by_the_short_stage_alarm(self):
+        """Finding: drill-hash and drill-feed (a whole archive) were cut at STAGE_LIMIT with no retry, and `set -e` aborted."""
+        from specpulse_backup import cli
+        self.assertEqual(cli.alarm_limit("drill-hash"), cli.STREAM_LIMIT)
+        self.assertEqual(cli.alarm_limit("drill-feed"), cli.STREAM_LIMIT)
+        self.assertGreater(cli.STREAM_LIMIT, cli.STAGE_LIMIT)
+        for short in ("drill-access", "drill-secret", "drill-verify", "drill-nonempty"):
+            self.assertEqual(cli.alarm_limit(short), cli.STAGE_LIMIT, short)
+        self.assertIsNone(cli.alarm_limit("backup"))
+        self.assertNotIn("renews and retries", pathlib.Path(cli.__file__).read_text())  # the comment promised a retry that never existed
+
     def test_the_rehearsal_drives_the_production_wrapper_end_to_end(self):
         """Finding: the rehearsal built its own manifest and called the library by hand, so it could pass a set the real drill
         rejects. It must run the wrapper's whole cycle and drill against the simulated cluster, which has watch streams."""
@@ -1635,6 +1646,39 @@ class WrapperClipboardTests(unittest.TestCase):
         script = ("set -uo pipefail\nexport SP_BACKUP_SOURCE_ONLY=1 SP_REPO=%s\n. %s\n%s\n" % (REPO, self.WRAP, body))
         res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=dict(os.environ))
         return res.returncode, res.stdout, res.stderr
+
+    def test_the_decryptor_spool_and_the_data_client_tmp_are_sized_from_the_data(self):
+        """Finding: a 1 GiB spool refused any artifact at or above it, and the data client's /tmp was a fixed 64 MiB."""
+        import tempfile
+        with tempfile.TemporaryDirectory() as t:
+            small = pathlib.Path(t) / "small"
+            small.mkdir()
+            (small / "pg.age").write_bytes(b"x" * 10)
+            big = pathlib.Path(t) / "big"
+            big.mkdir()
+            with open(big / "customers.age", "wb") as f:
+                f.truncate(3 * 2**30)  # sparse: a 3 GiB ciphertext
+            (big / "pg.age").write_bytes(b"x")
+            rc, out, err = self.run_sh("spool_mib_for %s; spool_mib_for %s; spool_mib_for /nonexistent" % (small, big))
+            self.assertEqual(out.split(), ["256", "3136", "256"], err)
+        rc, out, _ = self.run_sh('hygiene; echo "${HYGIENE[*]}"; TMP_MIB=300; hygiene; echo "${HYGIENE[*]}"')
+        first, second = out.strip().splitlines()
+        self.assertIn("/tmp:rw,noexec,nosuid,size=64m", first)
+        self.assertIn("/tmp:rw,noexec,nosuid,size=300m", second)
+        text = (REPO / "scripts/specpulse-backup.sh").read_text()
+        self.assertIn('SP_SPOOL_MIB="${SP_SPOOL_MIB:-$(spool_mib_for "$src")}"', text)
+        self.assertLess(text.index("spool_mib_for \"$src\""), text.index("start_decryptor\n            # The manifest"))
+
+    def test_the_runbook_and_recipes_match_the_cli(self):
+        """Findings: `just sp-backup-baseline` could not pass --supersede; the stranded-pod procedure named neither marker."""
+        just = (REPO / "justfile").read_text()
+        self.assertIn("sp-backup-baseline-supersede:\n    bash scripts/specpulse-backup.sh baseline --supersede", just)
+        book = (REPO / "docs/runbooks/specpulse-hosted.md").read_text()
+        stranded = book[book.index("A stranded copy pod"):book.index("**Ending a cycle.**")]
+        self.assertIn("sets/.lock", stranded)
+        self.assertIn("run/copy.json", stranded)
+        self.assertIn("SP_SPOOL_MIB", book)
+        self.assertIn("just sp-backup-baseline-supersede", book)
 
     def test_an_unreadable_clipboard_is_never_reported_empty(self):
         rc, out, _ = self.run_sh("clip_get() { return 7; }\nclip_is_empty && echo EMPTY || echo NOT-EMPTY-$?")
