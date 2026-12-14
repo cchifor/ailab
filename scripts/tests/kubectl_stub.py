@@ -87,6 +87,11 @@ if args[:1] == ["get"]:
     res = state["resources"]
     if kind == "pod" and "jsonpath" in joined:
         done(state.get("drill_pod_uid", "") if ns == "sp-restore-drill" else "")
+    if kind == "networkpolicy":
+        item = next((i for i in res.get("networkpolicies", {"items": []})["items"] if i["metadata"]["name"] == args[2]), None)
+        if item is None:
+            done(rc=1, err='Error from server (NotFound): networkpolicies "%s" not found\n' % args[2])
+        done(json.dumps(item))
     if kind in ("pod", "job", "deployment", "cronjob") or kind.startswith("cluster."):
         coll = {"pod": "pods", "job": "jobs", "deployment": "deployments", "cronjob": "cronjobs"}.get(kind, "cluster")
         if coll == "cluster":

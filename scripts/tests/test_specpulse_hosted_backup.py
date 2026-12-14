@@ -1517,6 +1517,62 @@ class CliEndToEndTests(unittest.TestCase):
         self.assertEqual(self.cli("finalize")[0], 0)
         self.assertEqual(len(list((run / "archive").iterdir())), 2)
 
+    def test_a_killed_capture_is_recovered_after_its_cluster_resources_are_gone_then_a_new_cycle_works(self):
+        import json
+        import signal
+        import subprocess
+        import time
+        pristine = __import__("copy").deepcopy(self.reload()["resources"])
+        self.assertEqual(self.baseline()[0], 0)
+        self.cli("clock-start")
+        self.assertEqual(self.stop()[0], 0)
+        # a REAL capture-lock holder killed with SIGKILL leaves .lock behind for good
+        sets = self.tmp / "state" / "sets"
+        sets.mkdir(parents=True, exist_ok=True)
+        holder = subprocess.Popen([sys.executable, "-c",
+                                   "import sys,time; sys.path.insert(0, %r); from specpulse_backup import capture\n"
+                                   "lk = capture.SetLock(%r); lk.__enter__(); print(lk.token, flush=True); time.sleep(60)"
+                                   % (str(PKG.parent), str(sets))], stdout=subprocess.PIPE, text=True)
+        token = holder.stdout.readline().strip()
+        holder.send_signal(signal.SIGKILL)
+        holder.wait()
+        self.assertTrue((sets / ".lock").exists())
+        (sets / ".staging-20261214T101500Z").mkdir()
+        (sets / ".staging-20261214T101500Z" / "pg.age").write_bytes(b"partial")
+        (self.tmp / "run" / "copy.json").write_text(json.dumps({"capture_id": token, "pod_uid": "u-copy", "netpol_uid": "u-np", "pvs": []}))
+        with self.assertRaises(lib.Refusal):
+            with capture.SetLock(sets):
+                pass
+        self.assertEqual(self.cli("finalize")[1][0][:12], "FAIL capture")
+        # the cluster still shows the copy pod: recovery refuses and removes nothing
+        st = self.reload()
+        st["resources"]["pods"]["items"].append({"metadata": {"name": "sp-backup-copy", "uid": "u-copy"}, "status": {}, "spec": {}})
+        st["resources"]["networkpolicies"] = {"items": [{"metadata": {"name": "sp-backup-copy-deny", "uid": "u-np"}}]}
+        self.state = st
+        self.save()
+        self.assertEqual(self.cli("recover-capture")[1], ["FAIL copy-pod-still-present-or-unknown"])
+        self.assertTrue((sets / ".lock").exists() and (self.tmp / "run" / "copy.json").exists())
+        st["resources"]["pods"]["items"] = [p for p in st["resources"]["pods"]["items"] if p["metadata"]["name"] != "sp-backup-copy"]
+        self.save()
+        self.assertEqual(self.cli("recover-capture")[1], ["FAIL copy-netpol-still-present-or-unknown"])
+        st["resources"]["networkpolicies"] = {"items": []}
+        self.save()
+        # records of two different captures are never guessed at
+        (self.tmp / "run" / "copy.json").write_text(json.dumps({"capture_id": "someone-else"}))
+        self.assertEqual(self.cli("recover-capture")[1], ["FAIL capture-records-disagree"])
+        (self.tmp / "run" / "copy.json").write_text(json.dumps({"capture_id": token, "pod_uid": "u-copy", "netpol_uid": "u-np", "pvs": []}))
+        self.assertEqual(self.cli("recover-capture"), (0, ["PASS capture-records-cleared"]))
+        self.assertFalse((sets / ".lock").exists() or (self.tmp / "run" / "copy.json").exists() or (sets / ".staging-20261214T101500Z").exists())
+        self.assertEqual(self.cli("recover-capture")[1], ["FAIL no-capture-records"])
+        # and a new cycle runs: finalize, then baseline again, then the capture lock can be taken again
+        self.assertEqual(self.cli("finalize")[0], 0)
+        self.state = self.reload()
+        self.state["resources"] = pristine
+        self.save()
+        self.assertEqual(self.baseline()[0], 0)
+        with capture.SetLock(sets):
+            pass
+
     def test_supersede_finalizes_first_and_keeps_a_live_drill_record(self):
         self.assertEqual(self.baseline()[0], 0)
         run = self.tmp / "run"
@@ -1748,6 +1804,19 @@ class WrapperLockAndKeygenTests(unittest.TestCase):
             self.assertIn(0, codes, (trial, outs))  # at least one recovered and tore down
             self.assertFalse(lock.exists())
             self.assertFalse((self.state / "run.guard").exists())
+
+    def test_recover_capture_command_recovers_the_dead_run_lock_first(self):
+        self.state.mkdir(mode=0o700)
+        lock = self.state / "run.lock"
+        lock.mkdir(mode=0o700)
+        (lock / "owner").write_text("999999 123")
+        (lock / "containers").write_text("sp-dec-KILLED\nsp-dc-KILLED\n")
+        rc, out, err = self.run_wrapper("recover-capture")
+        self.assertEqual(rc, 0, err)
+        calls = self.log.read_text()
+        self.assertIn("rm -f sp-dec-KILLED", calls)
+        self.assertIn("recover-capture", calls)  # the tooling step ran, under the fresh lock
+        self.assertFalse(lock.exists())
 
     def test_drill_down_refuses_a_live_owner_and_recovers_only_a_dead_ones_lock(self):
         import subprocess

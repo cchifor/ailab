@@ -295,6 +295,12 @@ sp-backup-copy-deny`; the recipe deletes both itself, by UID, on every exit it s
 leftover of either makes the next run refuse), and confirm `kubectl get volumeattachments` no longer lists the two PVs
 before resuming.
 
+A capture killed hard (power cut, closed terminal) also leaves `sets/.lock` and `run/copy.json` in the state directory, and its
+`run.lock` (recovered by the next `drill-down`, or by the recovery below). After the pod and deny policy are deleted as above,
+run `just sp-backup-recover-capture`: it recovers the dead run lock, proves the pod and policy are gone, checks that the two
+records belong to ONE capture (matching token), removes them and the partial `.staging-*` directory, and refuses otherwise.
+Then `just sp-backup-finalize` and a new baseline work.
+
 **Ending a cycle.** After the resume (and after `just sp-restore-drill-down` if a drill ran) run `just sp-backup-finalize`: it
 archives the cycle's records (`baseline.json`, `stopped.json`, `clock.json`) under the state's `run/archive/<run id>/` so the
 next `just sp-backup-baseline` can start. It refuses while a capture is active (`copy.json`) or a drill is (`drill.json`, which

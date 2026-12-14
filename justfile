@@ -352,6 +352,11 @@ sp-backup-keycheck:
 sp-backup-baseline:
     bash scripts/specpulse-backup.sh baseline
 
+# After a capture was KILLED (power cut, closed terminal): clears its stranded `sets/.lock` and `run/copy.json` once the copy pod
+# and the deny policy are gone from the cluster (the stranded-pod procedure in the runbook), then `sp-backup-finalize` works.
+sp-backup-recover-capture:
+    bash scripts/specpulse-backup.sh recover-capture
+
 # Ends a backup cycle (after the resume, and after the drill-down if a drill ran) so the next `sp-backup-baseline` can start.
 # Refuses while a capture or a drill is active; archives the cycle's records, never deletes the drill's ownership record.
 sp-backup-finalize:

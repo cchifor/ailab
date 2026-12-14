@@ -6,6 +6,7 @@ nonzero status. It holds only the public recipient: it never decrypts. Every wai
 """
 import hashlib
 import os
+import uuid
 import pathlib
 import select
 import subprocess
@@ -149,16 +150,19 @@ def verify_public(set_dir, artifacts):
 
 
 class SetLock:
-    """No concurrent captures: an exclusive lock file next to the sets."""
+    """No concurrent captures: an exclusive lock file next to the sets. It records a TOKEN (also written to run/copy.json) so a
+    recovery can prove that the lock and the copy record belong to the same, dead, capture."""
 
     def __init__(self, root):
         self.path = pathlib.Path(root) / ".lock"
+        self.token = uuid.uuid4().hex
 
     def __enter__(self):
         try:
             self.fd = os.open(self.path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
         except FileExistsError:
             raise lib.Refusal("capture-in-progress") from None
+        os.write(self.fd, self.token.encode())
         return self
 
     def __exit__(self, *exc):

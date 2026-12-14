@@ -142,7 +142,7 @@ print("\n".join("FAIL " + n for n in bad) if bad else "PASS access")
 sys.exit(1 if bad else 0)'
 }
 
-usage() { echo "usage: $0 build|keygen|baseline|clock-start|stopped BASE FIRST SECOND|check|backup RECIPIENT|upload STAMP|readback STAMP MANIFEST_SHA256|drill STAMP MANIFEST_SHA256|drill-down|finalize|keycheck" >&2; exit 2; }
+usage() { echo "usage: $0 build|keygen|baseline|clock-start|stopped BASE FIRST SECOND|check|backup RECIPIENT|upload STAMP|readback STAMP MANIFEST_SHA256|drill STAMP MANIFEST_SHA256|drill-down|finalize|recover-capture|keycheck" >&2; exit 2; }
 
 ensure_net() {
   docker network inspect "$NET" >/dev/null 2>&1 || docker network create --subnet "$SUBNET" "$NET" >/dev/null
@@ -273,6 +273,11 @@ case "$cmd" in
             sp_valid_commit "$sha"
             git -C "$REPO" show "$sha:$LAYERS/install/job.yaml" | run_tooling baseline "$@" ;;
   clock-start) cycle_lock; run_tooling clock-start ;;
+  recover-capture) # clears the records of a HARD-KILLED capture (sets/.lock, run/copy.json) once its old run lock is recovered
+            # and its copy pod and deny policy are PROVEN gone; refuses records that do not belong to one capture
+            recover_and_acquire || exit 1
+            trap cleanup_run EXIT; trap 'exit 130' INT TERM HUP
+            run_tooling recover-capture ;;
   finalize) # ends the cycle so the next baseline can start; refuses while a capture or a drill is active
             cycle_lock; run_tooling finalize ;;
   stopped)  # after BOTH stop commits: the WHOLE-tree raw diff and patch of each stop go to the library, which requires exactly

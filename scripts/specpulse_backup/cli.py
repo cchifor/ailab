@@ -13,6 +13,7 @@ import os
 import pathlib
 import re
 import shlex
+import shutil
 import signal
 import subprocess
 import sys
@@ -188,7 +189,7 @@ def retire_cycle(k):
     drill is active, judged by BOTH the recorded state and the cluster, and it never touches drill.json: a live drill
     namespace keeps its ownership record until `drill-down` removes both. Returns refusal codes."""
     if (RUN_DIR / "copy.json").exists():
-        return ["capture-active"]
+        return ["capture-active (a killed capture: `just sp-backup-recover-capture`)"]
     if (RUN_DIR / "drill.json").exists():
         return ["drill-active (run drill-down first)"]
     for kind, name, ns, code in (("namespace", DRILL, None, "drill-namespace-present-or-unknown"),
@@ -203,6 +204,31 @@ def retire_cycle(k):
         if (RUN_DIR / name).exists():
             os.replace(RUN_DIR / name, dest / name)
     return []
+
+
+def cmd_recover_capture(args):
+    """Clear the records a HARD-KILLED capture leaves behind: `sets/.lock` and `run/copy.json`. The wrapper calls this only
+    after taking the run lock (so no capture of this workstation is alive). Here the old capture's cluster resources must be
+    PROVEN gone (copy pod, deny policy), and the two records must belong to the same capture (matching token)."""
+    k = bound_kube()
+    copy, lockfile = RUN_DIR / "copy.json", STATE / "sets" / ".lock"
+    if not copy.exists() and not lockfile.exists():
+        return fail(["no-capture-records"])
+    rec = read_json(copy) if copy.exists() else {}
+    token = lockfile.read_text().strip() if lockfile.exists() else ""
+    if rec and token and rec.get("capture_id") != token:
+        return fail(["capture-records-disagree"])  # not one capture's records: never guess
+    for kind, name, code in (("pod", "sp-backup-copy", "copy-pod-still-present-or-unknown"),
+                             ("networkpolicy", "sp-backup-copy-deny", "copy-netpol-still-present-or-unknown")):
+        got = sh(k.argv("get", kind, name), 30, budget=False, capture_output=True)
+        if not (got.returncode != 0 and b"NotFound" in got.stderr):  # absence is PROVEN, a failed GET is not absence
+            return fail([code])
+    for staged in sorted((STATE / "sets").glob(".staging-*")):  # the dead capture's partial ciphertext
+        shutil.rmtree(staged, ignore_errors=True)
+    copy.unlink(missing_ok=True)
+    lockfile.unlink(missing_ok=True)
+    say("PASS capture-records-cleared")
+    return 0
 
 
 def cmd_finalize(args):
@@ -471,7 +497,7 @@ def cmd_backup(args):
     rem = lambda: deadline - time.time()  # noqa: E731
 
     try:
-        with capture.SetLock(sets):
+        with capture.SetLock(sets) as setlock:
             try:
                 lib.capture_allowance(clock, time.time())
                 codes, snap = preflight(k, base, revs, None)
@@ -496,7 +522,7 @@ def cmd_backup(args):
                 run["netpol_uid"] = create_exclusive(k, netpol_text, NS)["metadata"]["uid"]
                 made = create_exclusive(k, pod_text, NS)
                 run["copy_pod_uid"] = made["metadata"]["uid"]
-                write_json(RUN_DIR / "copy.json", {"pod_uid": run["copy_pod_uid"], "netpol_uid": run["netpol_uid"], "pvs": sorted(pvs)})
+                write_json(RUN_DIR / "copy.json", {"capture_id": setlock.token, "pod_uid": run["copy_pod_uid"], "netpol_uid": run["netpol_uid"], "pvs": sorted(pvs)})
                 uid = run["copy_pod_uid"]
                 if not w.wait_for(lambda e: e["type"] == "ADDED" and e["object"]["metadata"].get("uid") == uid, 60):
                     return fail(["watch-not-synced"])
@@ -1074,6 +1100,7 @@ def main(argv=None):
     add("check", cmd_check, no_wait={"action": "store_true"})
     add("baseline", cmd_baseline, supersede={"action": "store_true"})
     add("finalize", cmd_finalize)
+    add("recover-capture", cmd_recover_capture)
     add("clock-start", cmd_clock_start)
     add("revisions", cmd_revisions)
     add("stopped", cmd_stopped, "base", "first", "second")
