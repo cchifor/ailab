@@ -457,6 +457,104 @@ https://:8443 {
 	}
 }
 
+https://specpulse.ai:8443, https://auth.specpulse.ai:8443 {
+	tls /certs-specpulse-ai/tls.crt /certs-specpulse-ai/tls.key
+	import edge_log
+	@not_lan not remote_ip 192.168.0.0/32 192.168.0.2/31 192.168.0.4/30 192.168.0.8/29 192.168.0.16/28 192.168.0.32/29 192.168.0.40/32 192.168.0.44/31 192.168.0.46/32 192.168.0.50/31 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24
+	@not_admin not remote_ip 192.168.0.38/32 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24
+	@not_lan_or_cluster not remote_ip 192.168.0.0/32 192.168.0.2/31 192.168.0.4/30 192.168.0.8/29 192.168.0.16/28 192.168.0.32/29 192.168.0.40/32 192.168.0.44/31 192.168.0.46/32 192.168.0.50/31 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24 10.244.0.0/16
+	@uri_unsafe vars_regexp {http.request.orig_uri} `(?i)^[^?]*(\.\.|/\./|/\.$|;|%2e|%2f|%5c|%25|%3b|\\)`
+	@h_specpulse_ai host specpulse.ai
+	@rt_specpulse_ai_0 path_regexp `(?i)^/healthz(/.*)?$`
+	@h_specpulse_ai_auth host auth.specpulse.ai
+	@rt_specpulse_ai_auth_0 path_regexp `^/realms/(sp-login|sp-[0-9a-f]{32})/\.well-known/openid-configuration$`
+	@rt_specpulse_ai_auth_1 path_regexp `^/realms/(sp-login|sp-[0-9a-f]{32})/protocol/openid-connect/(auth|token|certs|userinfo|logout|logout/logout-confirm)$`
+	@rt_specpulse_ai_auth_2 path_regexp `^/realms/(sp-login|sp-[0-9a-f]{32})/login-actions/[a-z-]+$`
+	@rt_specpulse_ai_auth_3 path_regexp `^/realms/sp-login/broker/google/(login|endpoint)$`
+	@rt_specpulse_ai_auth_4 path_regexp `^/realms/sp-[0-9a-f]{32}/broker/central/(login|endpoint|endpoint/logout_response)$`
+	@rt_specpulse_ai_auth_5 path_regexp `^/realms/(sp-login|sp-[0-9a-f]{32})/broker/after-first-broker-login$`
+	@rt_specpulse_ai_auth_6 path_regexp `^/resources/`
+	route {
+		request_header -Forwarded
+		request_header -X-Forwarded-*
+		request_header -X-Real-Ip
+		request_header -True-Client-Ip
+		request_header -Cdn-Loop
+		request_header -Remote-*
+		request_header -Cf-*
+		header -Server
+		handle @h_specpulse_ai {
+			route {
+				respond @not_lan_or_cluster 403
+				respond @uri_unsafe 404
+				handle @rt_specpulse_ai_0 {
+					respond 404
+				}
+				handle {
+					reverse_proxy http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000 {
+						import edge_upstream
+						header_up X-Forwarded-Port 443
+					}
+				}
+			}
+		}
+		handle @h_specpulse_ai_auth {
+			route {
+				respond @not_lan_or_cluster 403
+				respond @uri_unsafe 404
+				handle @rt_specpulse_ai_auth_0 {
+					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
+						import edge_upstream
+						header_up X-Forwarded-Port 443
+					}
+				}
+				handle @rt_specpulse_ai_auth_1 {
+					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
+						import edge_upstream
+						header_up X-Forwarded-Port 443
+					}
+				}
+				handle @rt_specpulse_ai_auth_2 {
+					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
+						import edge_upstream
+						header_up X-Forwarded-Port 443
+					}
+				}
+				handle @rt_specpulse_ai_auth_3 {
+					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
+						import edge_upstream
+						header_up X-Forwarded-Port 443
+					}
+				}
+				handle @rt_specpulse_ai_auth_4 {
+					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
+						import edge_upstream
+						header_up X-Forwarded-Port 443
+					}
+				}
+				handle @rt_specpulse_ai_auth_5 {
+					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
+						import edge_upstream
+						header_up X-Forwarded-Port 443
+					}
+				}
+				handle @rt_specpulse_ai_auth_6 {
+					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
+						import edge_upstream
+						header_up X-Forwarded-Port 443
+					}
+				}
+				handle {
+					respond 404
+				}
+			}
+		}
+		handle {
+			respond 404
+		}
+	}
+}
+
 http://:8080 {
 	import edge_log
 	@not_lan not remote_ip 192.168.0.0/32 192.168.0.2/31 192.168.0.4/30 192.168.0.8/29 192.168.0.16/28 192.168.0.32/29 192.168.0.40/32 192.168.0.44/31 192.168.0.46/32 192.168.0.50/31 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24
@@ -794,7 +892,7 @@ http://:8081 {
 	import edge_log
 	@not_lan not remote_ip 192.168.0.0/32 192.168.0.2/31 192.168.0.4/30 192.168.0.8/29 192.168.0.16/28 192.168.0.32/29 192.168.0.40/32 192.168.0.44/31 192.168.0.46/32 192.168.0.50/31 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24
 	@not_admin not remote_ip 192.168.0.38/32 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24
-	@unknown_host not host alertmanager.chifor.me api.chifor.me chat.chifor.me dsh.chifor.me dw1.chifor.me dw2.chifor.me dw3.chifor.me dw4.chifor.me edge-canary.chifor.me git.chifor.me grafana.chifor.me home.chifor.me hubble.chifor.me id.chifor.me k8s.chifor.me muse.chifor.me ntfy.chifor.me openbao.chifor.me pi.chifor.me prometheus.chifor.me proxmox.chifor.me qnap.chifor.me relay.chifor.me router.chifor.me search.chifor.me specpulse.chifor.me sso.chifor.me status.chifor.me trueswarm.chifor.me vault.chifor.me
+	@unknown_host not host alertmanager.chifor.me api.chifor.me chat.chifor.me dsh.chifor.me dw1.chifor.me dw2.chifor.me dw3.chifor.me dw4.chifor.me edge-canary.chifor.me git.chifor.me grafana.chifor.me home.chifor.me hubble.chifor.me id.chifor.me k8s.chifor.me muse.chifor.me ntfy.chifor.me openbao.chifor.me pi.chifor.me prometheus.chifor.me proxmox.chifor.me qnap.chifor.me relay.chifor.me router.chifor.me search.chifor.me specpulse.chifor.me specpulse.ai auth.specpulse.ai sso.chifor.me status.chifor.me trueswarm.chifor.me vault.chifor.me
 	route {
 		respond @unknown_host 404
 		respond @not_lan 403

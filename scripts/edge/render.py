@@ -50,7 +50,7 @@ REQUIRED_HOST_KEYS = {"exposure", "auth", "access_gated", "lan_dns", "backend", 
 BACKEND_KEYS = {"url", "respond", "tls_insecure_skip_verify", "tls_ca", "tls_server_name", "host_header",
                 "forwarded_port"}
 SMOKE_KEYS = {"status", "status_any", "location_contains", "path"}
-ZONE_KEYS = {"cert_dir"}
+ZONE_KEYS = {"cert_dir", "certificate"}
 # A host id: the stable key of a host (Caddy matcher names, dns-records.json keys, OpenTofu resource addresses).
 NAME_RE = re.compile(r"^[a-z0-9]([a-z0-9-]*[a-z0-9])?$")
 # A zone, or a host's record name inside its zone ("@" is the zone apex): dot-separated DNS labels.
@@ -152,7 +152,7 @@ def validate(reg: dict) -> list[str]:
     if not isinstance(zones, dict) or not zones:
         errors.append("zones: a non-empty mapping of zone -> {cert_dir}")
         zones = {}
-    cert_dirs = []
+    cert_dirs, certificates = [], []
     for zone, z in zones.items():
         where = f"zones.{zone}"
         if not isinstance(zone, str) or not DNS_NAME_RE.match(zone) or "." not in zone:
@@ -161,13 +161,18 @@ def validate(reg: dict) -> list[str]:
         if any(zone.endswith("." + other) for other in zones if isinstance(other, str)):
             errors.append(f"{where}: nested inside another zone (a record name would be ambiguous)")
         if not isinstance(z, dict) or set(z) != ZONE_KEYS:
-            errors.append(f"{where}: exactly {{cert_dir}}")
+            errors.append(f"{where}: exactly {{cert_dir, certificate}}")
             continue
         if not (isinstance(z["cert_dir"], str) and SAFE_TOKEN.match(z["cert_dir"]) and z["cert_dir"].startswith("/")):
             errors.append(f"{where}.cert_dir: an absolute path, plain characters only")
+        if not (isinstance(z["certificate"], str) and NAME_RE.match(z["certificate"])):
+            errors.append(f"{where}.certificate: the name of a cert-manager Certificate in namespace edge")
         cert_dirs.append(z["cert_dir"])
+        certificates.append(z["certificate"])
     if len(set(cert_dirs)) != len(cert_dirs):
         errors.append("zones: two zones name the same cert_dir")
+    if len(set(certificates)) != len(certificates):
+        errors.append("zones: two zones name the same certificate")
     if not isinstance(reg["zone"], str) or reg["zone"] not in zones:
         errors.append(f"zone: the default zone {reg['zone']!r} is not in zones")
     # The direct-mode CNAME target is the name the gateway's DDNS keeps on the WAN address, whatever the host's own

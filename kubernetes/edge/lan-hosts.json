@@ -3,6 +3,7 @@
   "vip": "192.168.0.51",
   "hosts": [
     "api.chifor.me",
+    "auth.specpulse.ai",
     "chat.chifor.me",
     "edge-canary.chifor.me",
     "git.chifor.me",
@@ -14,6 +15,7 @@
     "relay.chifor.me",
     "router.chifor.me",
     "search.chifor.me",
+    "specpulse.ai",
     "specpulse.chifor.me",
     "sso.chifor.me",
     "status.chifor.me",
@@ -25,7 +27,9 @@
     "router.chifor.me"
   ],
   "cluster_access_hosts": [
+    "auth.specpulse.ai",
     "relay.chifor.me",
-    "router.chifor.me"
+    "router.chifor.me",
+    "specpulse.ai"
   ]
 }

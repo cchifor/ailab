@@ -1,5 +1,11 @@
-# edge-proxy: the single front door for every *.chifor.me hostname in kubernetes/edge/hostnames.yaml
-# (ADR 0040, docs/standards/edge-ingress.md). Caddy, one pod per control-plane node.
+# edge-proxy: the single front door for every hostname in kubernetes/edge/hostnames.yaml (*.chifor.me and
+# the other registry zones; ADR 0040, docs/standards/edge-ingress.md). Caddy, one pod per control-plane node.
+#
+# Certificates: one Secret per registry zone, each a directory mount at the zone's cert_dir in caddy and
+# cert-reloader (CERT_PAIRS lists them; the cert-probe's PROBE_SNIS names one host per certificate, and every
+# host of a zone with its own pair). edge-wildcard-tls (*.chifor.me, ./certificate.yaml) at /certs;
+# specpulse-ai-tls (specpulse.ai, auth.specpulse.ai, ../certificates, issued before this layer rolls) at
+# /certs-specpulse-ai. scripts/tests/test_edge_render.py holds these to the registry.
 #
 # Listeners (the generated Caddyfile, scripts/edge/render.py):
 #   8443 direct   TLS, the VIP's :443 (LAN + the gateway's WAN forward); client = the TCP peer
@@ -105,6 +111,7 @@ spec:
           volumeMounts:
             - { name: caddyfile, mountPath: /etc/caddy, readOnly: true }
             - { name: certs, mountPath: /certs, readOnly: true }
+            - { name: certs-specpulse-ai, mountPath: /certs-specpulse-ai, readOnly: true }
             - { name: openbao-ca, mountPath: /openbao-ca, readOnly: true }
             - { name: data, mountPath: /data }
             - { name: config, mountPath: /config }
@@ -118,6 +125,7 @@ spec:
             - { name: XDG_DATA_HOME, value: /data }
             - { name: XDG_CONFIG_HOME, value: /config }
             - { name: RELOAD_INTERVAL, value: "300" }
+            - { name: CERT_PAIRS, value: "edge-wildcard=/certs specpulse-ai=/certs-specpulse-ai" }
           resources:
             requests: { cpu: 5m, memory: 32Mi }
             limits: { cpu: 200m, memory: 128Mi }
@@ -130,6 +138,7 @@ spec:
           volumeMounts:
             - { name: caddyfile, mountPath: /etc/caddy, readOnly: true }
             - { name: certs, mountPath: /certs, readOnly: true }
+            - { name: certs-specpulse-ai, mountPath: /certs-specpulse-ai, readOnly: true }
             - { name: openbao-ca, mountPath: /openbao-ca, readOnly: true }
             - { name: data, mountPath: /data }
             - { name: config, mountPath: /config }
@@ -141,7 +150,7 @@ spec:
           command: [sh, /etc/caddy/cert-probe.sh]
           env:
             - { name: PROBE_INTERVAL, value: "60" }
-            - { name: PROBE_SNI, value: edge-canary.chifor.me }
+            - { name: PROBE_SNIS, value: "edge-canary.chifor.me specpulse.ai auth.specpulse.ai" }
           resources:
             requests: { cpu: 5m, memory: 16Mi }
             limits: { cpu: 100m, memory: 64Mi }
@@ -160,6 +169,10 @@ spec:
         - name: certs
           secret:
             secretName: edge-wildcard-tls # Certificate edge-wildcard; a directory mount, never subPath
+            defaultMode: 0440
+        - name: certs-specpulse-ai
+          secret:
+            secretName: specpulse-ai-tls # Certificate specpulse-ai (../certificates); a directory mount, never subPath
             defaultMode: 0440
         - name: openbao-ca
           secret:

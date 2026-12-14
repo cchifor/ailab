@@ -17,10 +17,12 @@ label, so concurrent runs on one docker daemon never share or delete each other'
 HTTP backends become one echo server, HTTPS backends one TLS echo that also reports the SNI it got,
 and Authelia a stand-in (allow / deny / anonymous) that reports the headers it received.
 
-Two registry variants run: AS COMMITTED (every host tunnel-mode) and DIRECT (edge_default direct, a
-synthetic private host, vault's /admin made private), so both modes and the private rules are
-exercised whatever the rollout phase. The certificate reloader and log redaction are tested last,
-after the failure cases that make Caddy write error logs.
+Three registry variants run: AS COMMITTED (every host tunnel-mode), DIRECT (edge_default direct, a
+synthetic private host, vault's /admin made private) and FORCED (edge_default direct under
+force_tunnel), so both modes, both global switches and the private rules are exercised whatever the
+rollout phase. Each registry zone's certificate pair is mounted where the DaemonSet mounts it, so
+SNI selection is real. The certificate reloader and log redaction are tested last, after the
+failure cases that make Caddy write error logs.
 
 NOT covered here, by construction: Kubernetes NetworkPolicy (docker networks do not apply it).
 scripts/edge/netpol-check.sh exercises the tunnel listener's policy in the cluster.
@@ -46,6 +48,8 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "scripts" / "edge"))
 import render  # noqa: E402
 import yaml  # noqa: E402  (render.py has already required PyYAML, with an install hint)
+from test_edge_render import (HEX, SP_APP_HEALTH, SP_APP_ROUTES, SP_AUTH_ALLOWED, SP_AUTH_REFUSED,  # noqa: E402
+                              SP_GUARDED)
 
 DAEMONSET = ROOT / "kubernetes/apps/apps/edge/proxy/daemonset.yaml"
 RELOADER = ROOT / "kubernetes/apps/apps/edge/proxy/cert-reloader.sh"
@@ -62,6 +66,7 @@ NETS: dict = {}
 PROXY_IP: dict = {}
 CLIENT_IP: dict = {}
 PROFILE: dict = {}
+CERT_SHA: dict = {}  # certificate name -> sha256 of the DER the fixture mounted for it (Fixture.mount_certs)
 RUN = secrets.token_hex(4)
 P = f"edgert-{RUN}"  # docker name prefix, unique per run
 SENTINELS = ["SENTINEL-JWT-7f3a", "SENTINEL-KEY-91bc", "SENTINEL-AUTH-22de", "SENTINEL-Q-55aa",
@@ -165,9 +170,16 @@ def remove_stale_runs():
 
 
 class Fixture:
-    def __init__(self, work: pathlib.Path):
+    def __init__(self, work: pathlib.Path, reg: dict):
         self.work = work
         self.caddy = caddy_image()
+        # one self-signed pair per registry zone, in work/<cert_dir>, mounted at cert_dir as daemonset.yaml does:
+        # the default zone's wildcard, every other zone's own names
+        self.zone_certs = {}
+        for zone, z in reg["zones"].items():
+            names = [f"*.{zone}"] if zone == reg["zone"] else \
+                [render.fqdn(reg, n) for n in sorted(reg["hosts"]) if render.zone_of(reg, n) == zone]
+            self.zone_certs[z["certificate"]] = (z["cert_dir"].strip("/"), z["cert_dir"], names)
 
     def up(self):
         remove_stale_runs()
@@ -200,10 +212,12 @@ class Fixture:
                         "admin_exclude": [f"{prefixes['trusted']}.0/27"], "admin_include": [],
                         "tunnel_trusted": [f"{prefixes['tunnel']}.0/24"],
                         "cluster": [f"{prefixes['cluster']}.0/24"]})
-        for d in ("certs", "config", "openbao-ca", "echocerts"):
+        for d in ("config", "openbao-ca", "echocerts"):
             (self.work / d).mkdir()
         (self.work / "openbao-ca" / "ca.crt").write_text("")
-        self.make_cert("certs", "*.chifor.me")
+        for cert, (subdir, _mount, names) in self.zone_certs.items():
+            self.make_cert(subdir, names[0], sans=names[1:])
+            CERT_SHA[cert] = self.fingerprint(subdir)
         self.make_cert("echocerts", "echotls", names=("echo.crt", "echo.key"))
         for kind, alias, extra in (("echo", "echo", []), ("auth", "auth", []),
                                    ("echo-tls", "echotls", ["-v", f"{self.work / 'echocerts'}:/certs:ro"])):
@@ -211,18 +225,24 @@ class Fixture:
                    "--network-alias", alias, "-v", f"{SUPPORT}:/t:ro", *extra, IMG_PY,
                    "python", "/t/servers.py", kind)
 
-    def make_cert(self, subdir, cn, key_from=None, names=("tls.crt", "tls.key")):
-        """A self-signed pair in work/<subdir>. key_from pairs a NEW certificate with another
-        directory's key: a mismatched pair."""
+    def make_cert(self, subdir, cn, key_from=None, names=("tls.crt", "tls.key"), sans=()):
+        """A self-signed pair in work/<subdir> for cn (and sans). key_from pairs a NEW certificate with
+        another directory's key: a mismatched pair."""
         d = self.work / subdir
         d.mkdir(exist_ok=True)
         crt, key = names
         keyout = "unused.key" if key_from else key
+        san = ",".join(f"DNS:{n}" for n in (cn, *sans))
         docker("run", "--rm", *user_args(), "-v", f"{d}:/o", probe_image(), "req", "-x509", "-newkey", "rsa:2048",
-               "-nodes", "-days", "2", "-subj", f"/CN={cn}", "-addext", f"subjectAltName=DNS:{cn}",
+               "-nodes", "-days", "2", "-subj", f"/CN={cn}", "-addext", f"subjectAltName={san}",
                "-keyout", f"/o/{keyout}", "-out", f"/o/{crt}")
         if key_from:
             shutil.copy(self.work / key_from / "tls.key", d / key)
+
+    def fingerprint(self, subdir):
+        import hashlib
+        import ssl
+        return hashlib.sha256(ssl.PEM_cert_to_DER_cert((self.work / subdir / "tls.crt").read_text())).hexdigest()
 
     def start_proxy(self, caddyfile: str):
         docker("rm", "-f", f"{P}-proxy", check=False)
@@ -231,7 +251,7 @@ class Fixture:
                "--ip", PROXY_IP["trusted"], "--network-alias", "edgeproxy",
                "-e", "XDG_DATA_HOME=/config/data", "-e", "XDG_CONFIG_HOME=/config",
                "-v", f"{self.work / 'Caddyfile'}:/etc/caddy/Caddyfile:ro",
-               "-v", f"{self.work / 'certs'}:/certs:ro",
+               *[a for subdir, mount, _ in self.zone_certs.values() for a in ("-v", f"{self.work / subdir}:{mount}:ro")],
                "-v", f"{self.work / 'config'}:/config",
                "-v", f"{self.work / 'openbao-ca'}:/openbao-ca:ro",
                "-v", f"{RELOADER}:/reloader.sh:ro",
@@ -386,6 +406,101 @@ def not_backend(res, status):
     return errs
 
 
+def served(res, certificate):
+    """The TLS handshake presented the fixture's pair for `certificate` (SNI selection)."""
+    if res.get("error"):
+        return [f"transport error {res['error']}"]
+    want = CERT_SHA[certificate]
+    if res.get("peer_sha256") != want:
+        got = [c for c, s in CERT_SHA.items() if s == res.get("peer_sha256")] or [res.get("peer_sha256")]
+        return [f"served {got[0]}, not {certificate}"]
+    return []
+
+
+def target_kept(res, target):
+    """The backend received the request target byte for byte (path and query)."""
+    e = echo(res)
+    return [] if e and e["target"] == target else [f"target {e and e['target']!r} != {target!r}"]
+
+
+SP, SPA = "specpulse.ai", "auth.specpulse.ai"
+DISCOVERY = "/realms/sp-login/.well-known/openid-configuration"
+
+
+def suite_specpulse(reg):
+    """specpulse.ai and auth.specpulse.ai as committed: staged unpublished, LAN and cluster tiers only, their own
+    certificate by SNI, the app's health endpoint refused, Keycloak's anchored allowlist."""
+    app, idp = reg["hosts"]["specpulse-ai"]["backend"]["url"], reg["hosts"]["specpulse-ai-auth"]["backend"]["url"]
+    T, C = CLIENT_IP["trusted"], CLIENT_IP["cluster"]
+    fwd = lambda host: {"Host": host, "X-Forwarded-Host": host, "X-Forwarded-Port": "443"}  # noqa: E731
+    stripped = ["Cf-Ray", "Cf-Access-Jwt-Assertion", "Forwarded", "True-Client-IP", "Remote-User", "Cdn-Loop"]
+    cases = [
+        # SNI selection: each zone's own pair; the wildcard for every other name and without SNI
+        ("trusted", direct("sni-sp", SP), lambda r: served(r, "specpulse-ai")),
+        ("trusted", direct("sni-spa", SPA, DISCOVERY), lambda r: served(r, "specpulse-ai")),
+        ("trusted", direct("sni-router", "router.chifor.me"), lambda r: served(r, "edge-wildcard")),
+        ("trusted", dict(direct("sni-none", "router.chifor.me"), sni=""), lambda r: served(r, "edge-wildcard")),
+        ("trusted", direct("sni-other", SP, sni="nope.example"), lambda r: served(r, "edge-wildcard")),
+        # routing and trust follow Host, whatever the SNI
+        ("trusted", direct("sni-sp-host-router", "router.chifor.me", sni=SP),
+         lambda r: expect(r, 200, reg["hosts"]["router"]["backend"]["url"]) + served(r, "specpulse-ai")),
+        ("untrusted", direct("sni-router-host-sp", SP, sni="router.chifor.me"), lambda r: not_backend(r, 403)),
+        # source tiers: the LAN (automation included) and the cluster tier; never the WAN or the gateway's NAT
+        ("trusted", direct("sp-lan", SP, headers=SPOOF + CF_SPOOF),
+         lambda r: expect(r, 200, app, T, absent=stripped, present=fwd(SP))),
+        ("trusted", direct("spa-lan", SPA, DISCOVERY, headers=SPOOF + CF_SPOOF),
+         lambda r: expect(r, 200, idp, T, absent=stripped, present=fwd(SPA))),
+        ("automation", direct("sp-automation", SP), lambda r: expect(r, 200, app, CLIENT_IP["automation"])),
+        ("cluster", direct("sp-cluster", SP), lambda r: expect(r, 200, app, C, present=fwd(SP))),
+        ("cluster", direct("spa-cluster", SPA, "/realms/sp-login/protocol/openid-connect/certs"),
+         lambda r: expect(r, 200, idp, C, present=fwd(SPA))),
+        ("untrusted", direct("sp-wan", SP, headers=SPOOF), lambda r: not_backend(r, 403)),
+        ("untrusted", direct("spa-wan", SPA, DISCOVERY, headers=SPOOF), lambda r: not_backend(r, 403)),
+        ("excluded", direct("sp-gw", SP), lambda r: not_backend(r, 403)),
+        ("excluded", direct("spa-gw", SPA, DISCOVERY), lambda r: not_backend(r, 403)),
+        # the app: query, form POST callback (cookies, Referer, Origin, the 303 and its Set-Cookie) unchanged
+        ("trusted", direct("sp-query", SP, "/auth/ready?state=s1&code=c1&iss=https%3A%2F%2Fauth.specpulse.ai"),
+         lambda r: expect(r, 200, app) + target_kept(r, "/auth/ready?state=s1&code=c1&iss=https%3A%2F%2Fauth.specpulse.ai")),
+        ("trusted", signin_post("sp-callback", SP), lambda r: signin_kept(r, app, SP, T)),
+        ("cluster", signin_post("sp-callback-cluster", SP, "/api/v1/commands/logout"), lambda r: signin_kept(r, app, SP, C)),
+        ("trusted", signin_post("spa-token", SPA, "/realms/sp-login/protocol/openid-connect/token"),
+         lambda r: signin_kept(r, idp, SPA, T)),
+        ("trusted", direct("spa-auth-query", SPA, "/realms/sp-login/protocol/openid-connect/auth?client_id=sp&"
+                           "redirect_uri=https%3A%2F%2Fspecpulse.ai%2Fauth%2Fcallback&response_mode=form_post&state=s"),
+         lambda r: expect(r, 200, idp) + target_kept(r, "/realms/sp-login/protocol/openid-connect/auth?client_id=sp&"
+                                                    "redirect_uri=https%3A%2F%2Fspecpulse.ai%2Fauth%2Fcallback&response_mode=form_post&state=s")),
+        # the unpublished names are unknown on the tunnel listener, before any client check
+        ("tunnel", tunnel("sp-tun", SP), lambda r: not_backend(r, 404)),
+        ("tunnel", tunnel("spa-tun", SPA, DISCOVERY), lambda r: not_backend(r, 404)),
+        ("tunnel", tunnel("sp-tun-http", SP, visitor='{"scheme":"http"}'), lambda r: not_backend(r, 404)),
+        ("tunnel", tunnel("sp-tun-noip", SP, cf_ip=None, visitor=None), lambda r: not_backend(r, 404)),
+        # the redirect listener knows them (the LAN's port 80)
+        ("trusted", {"id": "sp-redir", "port": 8081, "host": SP, "target": "/login"},
+         lambda r: expect(r, 308, location="https://specpulse.ai/login")),
+    ]
+    # the app's health endpoint: every spelling the matcher sees as /healthz, refused before the app
+    health = SP_APP_HEALTH + ["//healthz", "///healthz/", "/healthz?x=1", "/%68ealthz", "/%68EALTHZ/", "/healthz/../healthz"]
+    cases += [("trusted", direct(f"sp-health-{i}", SP, path), lambda r: not_backend(r, 404)) for i, path in enumerate(health)]
+    cases += [("trusted", direct(f"sp-guard-{i}", SP, path), lambda r: not_backend(r, 404))
+              for i, path in enumerate(p for p in SP_GUARDED if "healthz" in p)]
+    cases += [("trusted", direct(f"sp-app-{i}", SP, path), lambda r, path=path: expect(r, 200, app) + target_kept(r, path))
+              for i, path in enumerate(SP_APP_ROUTES)]
+    # Keycloak: the allowlist, and every other path refused at the edge (master, consoles, other brokers, health)
+    cases += [("trusted", direct(f"spa-ok-{i}", SPA, path), lambda r, path=path: expect(r, 200, idp, present=fwd(SPA))
+               + target_kept(r, path)) for i, path in enumerate(SP_AUTH_ALLOWED)]
+    refused = SP_AUTH_REFUSED + [
+        "//realms/master/.well-known/openid-configuration", "/realms/m%61ster/.well-known/openid-configuration",
+        "/realms/sp-login/.well-known/openid-configuration%3f", "/%61dmin/master/console/",
+        f"/realms/sp-{HEX}/broker/centra%6c/endpoint/x", "/realms/sp-login/broker/google/endpoint/"]
+    cases += [("trusted", direct(f"spa-no-{i}", SPA, path), lambda r: not_backend(r, 404)) for i, path in enumerate(refused)]
+    cases += [("trusted", direct(f"spa-guard-{i}", SPA, path), lambda r: not_backend(r, 404))
+              for i, path in enumerate(p for p in SP_GUARDED if "healthz" not in p)]
+    # an encoded character that decodes to an allowed path is allowed, and Keycloak decodes it the same way
+    cases.append(("trusted", direct("spa-enc-ok", SPA, "/realms/sp%2dlogin/.well-known/openid-configuration"),
+                  lambda r: expect(r, 200, idp)))
+    return cases
+
+
 def suite_committed(reg):
     """The registry as committed (P2: every host tunnel-mode)."""
     be = lambda n: reg["hosts"][n]["backend"]["url"]  # noqa: E731
@@ -523,6 +638,9 @@ def sentinel_cases(reg):
         ("tunnel", tunnel("log-tunnel", "router.chifor.me", q, headers=hd + [["Cf-Access-Jwt-Assertion", SENTINELS[0]]]),
          lambda r: expect(r, 200)),
         ("trusted", signin_post("log-signin", "router.chifor.me"), lambda r: signin_kept(r, router, "router.chifor.me")),
+        ("trusted", signin_post("log-signin-sp", SP), lambda r: signin_kept(r, reg["hosts"]["specpulse-ai"]["backend"]["url"], SP)),
+        ("cluster", signin_post("log-signin-spa", SPA, "/realms/sp-login/protocol/openid-connect/token"),
+         lambda r: signin_kept(r, reg["hosts"]["specpulse-ai-auth"]["backend"]["url"], SPA)),
         ("tunnel", signin_post("log-signin-tun", "router.chifor.me", listener="tunnel"),
          lambda r: signin_kept(r, router, "router.chifor.me", "203.0.113.7")),
     ]
@@ -596,6 +714,44 @@ def suite_direct(reg):
         ("tunnel", tunnel("d-vault-tun", "vault.chifor.me", "/api/sync"), lambda r: expect(r, 200, be("vault"))),
         ("untrusted", direct("d-canary", "edge-canary.chifor.me"),
          lambda r: [] if r.get("status") == 200 and f"peer={U}" in r["body"] else [f"canary {r}"]),
+        # the specpulse.ai names stay pinned to the tunnel and unpublished: still LAN and cluster only
+        *suite_specpulse_pinned(reg, "d"),
+    ]
+
+
+def suite_specpulse_pinned(reg, label):
+    """What a global switch must not change for the two unpublished, tunnel-pinned names."""
+    app, idp = reg["hosts"]["specpulse-ai"]["backend"]["url"], reg["hosts"]["specpulse-ai-auth"]["backend"]["url"]
+    return [
+        ("untrusted", direct(f"{label}-sp-wan", SP), lambda r: not_backend(r, 403)),
+        ("untrusted", direct(f"{label}-spa-wan", SPA, DISCOVERY), lambda r: not_backend(r, 403)),
+        ("excluded", direct(f"{label}-sp-gw", SP), lambda r: not_backend(r, 403)),
+        ("tunnel", tunnel(f"{label}-sp-tun", SP), lambda r: not_backend(r, 404)),
+        ("tunnel", tunnel(f"{label}-spa-tun", SPA, DISCOVERY), lambda r: not_backend(r, 404)),
+        ("trusted", direct(f"{label}-sp-lan", SP), lambda r: expect(r, 200, app)),
+        ("cluster", direct(f"{label}-spa-cluster", SPA, DISCOVERY), lambda r: expect(r, 200, idp)),
+        ("trusted", direct(f"{label}-spa-master", SPA, "/realms/master/.well-known/openid-configuration"),
+         lambda r: not_backend(r, 404)),
+        ("trusted", direct(f"{label}-sp-health", SP, "/healthz"), lambda r: not_backend(r, 404)),
+    ]
+
+
+def variant_forced(reg):
+    """The emergency switch: edge_default direct, overridden by force_tunnel."""
+    r = copy.deepcopy(reg)
+    r["edge_default"], r["force_tunnel"] = "direct", True
+    errors = render.validate(r)
+    if errors:
+        raise RuntimeError(f"forced variant invalid: {errors}")
+    return r
+
+
+def suite_forced(reg):
+    be = lambda n: reg["hosts"][n]["backend"]["url"]  # noqa: E731
+    return [
+        ("untrusted", direct("f-router-wan", "router.chifor.me"), lambda r: expect(r, 403)),
+        ("tunnel", tunnel("f-router-tun", "router.chifor.me"), lambda r: expect(r, 200, be("router"))),
+        *suite_specpulse_pinned(reg, "f"),
     ]
 
 
@@ -622,9 +778,9 @@ def check(label, ok, detail=""):
     return [] if ok else [label]
 
 
-def served_fingerprint():
+def served_fingerprint(sni="router.chifor.me"):
     r = docker("run", "--rm", *labels(), "--network", f"{P}-trusted", "--entrypoint", "sh", probe_image(), "-c",
-               f"echo | openssl s_client -connect {PROXY_IP['trusted']}:8443 -servername router.chifor.me 2>/dev/null "
+               f"echo | openssl s_client -connect {PROXY_IP['trusted']}:8443 -servername {sni} 2>/dev/null "
                "| openssl x509 -noout -fingerprint -sha256", check=False)
     return r.stdout.strip()
 
@@ -735,6 +891,24 @@ def check_reloader(fx):
     failures += check("valid renewal served after repair",
                       wait_for(lambda: served_fingerprint() not in ("", loaded))
                       and wait_for(lambda: 'edge_cert_files_not_loaded{certificate="edge-wildcard"} 0' in reloader_metrics(fx)))
+    # every other zone's pair renews on its own: served for its names, the wildcard untouched
+    for cert, (subdir, _mount, names) in fx.zone_certs.items():
+        if cert == "edge-wildcard":
+            continue
+        wildcard, before = served_fingerprint(), served_fingerprint(names[0])
+        fx.make_cert(f"{subdir}-bad", names[0], key_from=subdir, sans=names[1:])
+        shutil.copy(fx.work / f"{subdir}-bad" / "tls.crt", fx.work / subdir / "tls.crt")
+        failures += check(f"a mismatched {cert} pair is kept out and flagged for {cert} only",
+                          wait_for(lambda: f'edge_cert_files_not_loaded{{certificate="{cert}"}} 1' in reloader_metrics(fx)
+                                   and 'edge_cert_files_not_loaded{certificate="edge-wildcard"} 0' in reloader_metrics(fx))
+                          and served_fingerprint(names[0]) == before and served_fingerprint() == wildcard)
+        fx.make_cert(f"{subdir}-good", names[0], sans=names[1:])
+        for f in ("tls.key", "tls.crt"):
+            shutil.copy(fx.work / f"{subdir}-good" / f, fx.work / subdir / f)
+        failures += check(f"a {cert} renewal is served for each of its names, the wildcard unchanged",
+                          wait_for(lambda: all(served_fingerprint(n) not in ("", before) for n in names))
+                          and wait_for(lambda: f'edge_cert_files_not_loaded{{certificate="{cert}"}} 0' in reloader_metrics(fx))
+                          and served_fingerprint() == wildcard)
     return failures
 
 
@@ -752,16 +926,20 @@ def main() -> int:
     probe_image()  # a missing or unpinned cert-probe image fails here, before any container starts
     reg = render.load()
     work = pathlib.Path(tempfile.mkdtemp(prefix=f"{P}-"))
-    fx = Fixture(work)
+    fx = Fixture(work, reg)
     failures = []
     try:
         fx.up()
         print(f"edge runtime fixture {RUN}: registry as committed")
         fx.start_proxy(render.render(reg, PROFILE))
         failures += run_suite(fx, "committed", suite_committed(reg))
+        failures += run_suite(fx, "specpulse", suite_specpulse(reg))
         print("edge runtime fixture: edge_default direct, a private host, vault /admin private")
         fx.start_proxy(render.render(variant_direct(reg), PROFILE))
         failures += run_suite(fx, "direct", suite_direct(variant_direct(reg)))
+        print("edge runtime fixture: edge_default direct under force_tunnel")
+        fx.start_proxy(render.render(variant_forced(reg), PROFILE))
+        failures += run_suite(fx, "forced", suite_forced(variant_forced(reg)))
         print("edge runtime fixture: failures (auth service and upstreams down) and log redaction")
         fx.start_proxy(render.render(reg, PROFILE))
         docker("stop", f"{P}-auth")

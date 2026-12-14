@@ -714,7 +714,7 @@ class Binding(Base):
 
     def test_a_zoned_host_gets_its_own_name_and_the_same_cname(self):
         # another zone, the apex included: the same CNAME to the A-only VIP name (no AAAA, no per-host A)
-        self.reg.setdefault("zones", {})["example.net"] = {"cert_dir": "/certs-example"}
+        self.reg.setdefault("zones", {})["example.net"] = {"cert_dir": "/certs-example", "certificate": "example"}
         self.reg["hosts"]["apex"] = dict(self.reg["hosts"]["router"], zone="example.net", name="@", lan_dns=True)
         self.reg["hosts"]["auth"] = dict(self.reg["hosts"]["router"], zone="example.net", name="auth", lan_dns=True)
         self.assertEqual(gateway.desired_dns(self.reg, self.g), {
