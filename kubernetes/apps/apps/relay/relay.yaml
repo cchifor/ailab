@@ -559,7 +559,7 @@ spec:
       # This migrate init
       # container needs no cluster release; the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
-      # egress-proxy, worker-runtime-pi) SIGNED PENDING (the operator's SIGNED text for v0.23.0); the control plane is not signed.
+      # egress-proxy, worker-runtime-pi) SIGNED SIGNED 2026-12-14 13:21Z at v0.23.0, all four verified by the active key (receipts ailab #2124#issuecomment-178066 and relay #939#issuecomment-178067); acceptance part 1 PASS 11/11 on worker-runtime-pi sha256:7e4906e2 (runsc on relay-worker-1, run 189476, report.jsonl sha256 973bd0c6); the control plane is not signed.
       - image: registry.chifor.me/relay/control-plane@sha256:0158d8c439a0860d474de4fb054f4a403c345de8e6a4589d9ef3d51407967f47
         workingDir: /app
         envFrom:
@@ -623,7 +623,7 @@ spec:
       # pre-pull (hub-side check: relay #940). Apply with `relay-connector cluster verify --apply`.
       # Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
-      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED PENDING (the operator's SIGNED text for v0.23.0);
+      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED SIGNED 2026-12-14 13:21Z at v0.23.0, all four verified by the active key (receipts ailab #2124#issuecomment-178066 and relay #939#issuecomment-178067); acceptance part 1 PASS 11/11 on worker-runtime-pi sha256:7e4906e2 (runsc on relay-worker-1, run 189476, report.jsonl sha256 973bd0c6);
       # the control plane is not signed.
       - image: registry.chifor.me/relay/control-plane@sha256:0158d8c439a0860d474de4fb054f4a403c345de8e6a4589d9ef3d51407967f47
         workingDir: /app
