@@ -39,13 +39,18 @@ After the installer runs no human administrator exists: `sp-install` is deleted,
 realms and manage the ones it made. The console needs a private path, never a public host (the master realm and
 `/admin` are never routed). Two options; decide and test with a complete console login:
 
-- **Option 1 (recommended): port-forward, as the estate Keycloak.** Add `KC_HOSTNAME_ADMIN=http://localhost:8080` to the
-  Deployment (one env line in `identity/keycloak.yaml`, a Keycloak restart), then
-  `kubectl --context admin@ai -n specpulse-hosted port-forward deploy/identity 8080:8080` and open
-  `http://localhost:8080/admin/`. A port-forward enters the pod's network namespace through the kubelet, so it needs no
-  NetworkPolicy grant, no edge host and no TLS; only a person with cluster access can open it. Same shape as
-  `docs/runbooks/keycloak.md`, so the operators already know it.
-- **Option 2: local trusted TLS proxy with private name resolution.** A throwaway local reverse proxy serving
+- **Option 1 (applied, operator decision 2026-12-14): port-forward, as the estate Keycloak.** The Deployment carries
+  `KC_HOSTNAME_ADMIN=http://localhost:8080`. Open the console with
+
+  ```sh
+  kubectl --context admin@ai -n specpulse-hosted port-forward deploy/identity 8080:8080
+  # then http://localhost:8080/admin/ in a browser
+  ```
+
+  A port-forward enters the pod's network namespace through the kubelet, so it needs no NetworkPolicy grant, no edge
+  host and no TLS; only a person with cluster access can open it. Same shape as `docs/runbooks/keycloak.md`. To be
+  tested live after the first rollout with a complete console login (needs an administrator: see recovery below).
+- **Option 2 (not chosen): local trusted TLS proxy with private name resolution.** A throwaway local reverse proxy serving
   `auth.specpulse.ai` with a locally trusted certificate, a hosts-file entry to 127.0.0.1, and the same port-forward
   upstream; the console then runs at the strict hostname with no env change. More moving parts (a proxy and a trusted CA
   on the workstation) for no extra isolation; choose it only if a console that must match the public issuer is needed.
@@ -82,13 +87,23 @@ exactly these stderr lines (logging is otherwise disabled in-process): `Provisio
 Chosen mechanism: log-based, on the container logs Alloy already ships to Loki (`{namespace="specpulse-hosted",
 container="provision"} |= "Provisioning deferred"`). Why not a metric: scraping needs an ingress grant to the app pod
 (the phase 2 contract is that it has none), and an exporter would add code and a second reader of the registry.
-**Not yet wired:** the estate has no Loki ruler and Alloy's pipeline has no `stage.metrics`; either is a cluster-wide
-change (Alloy is a DaemonSet) to announce to the operator first. Until then, look at the line by hand after any
-Keycloak or Google incident:
+**Not wired in the phase 2 PR, and a GATE BEFORE PHASE 4 (public):** the estate has no Loki ruler and Alloy's pipeline
+has no `stage.metrics`; either is a cluster-wide change (Alloy is a DaemonSet), so the stalled-provisioning alert is a
+separate PR that must merge before `publish: true`. Until then, check by hand after any Keycloak or Google incident
+and before any sign-in test:
 
 ```sh
-kubectl -n specpulse-hosted logs deploy/specpulse-hosted -c provision --tail=50
+kubectl -n specpulse-hosted logs deploy/specpulse-hosted -c provision --tail=100 | grep "Provisioning deferred"
 ```
+
+and read the enrollment stages from inside the pod (the registry is SQLite on `/control`; read-only, never edit):
+
+```sh
+kubectl -n specpulse-hosted exec deploy/specpulse-hosted -c provision -- python -c \
+  "import sqlite3;print(sqlite3.connect('file:/control/identity.db?mode=ro',uri=True).execute('select stage,count(*) from members group by stage').fetchall())"
+```
+
+Healthy is every row `ready`; `reserved` or `linked` that stays for minutes means the worker is stuck.
 
 ## Replication alert / failed standby
 
