@@ -100,7 +100,8 @@ and then checks the worker's grant. Verify each independently. None of these pri
    prints only the HTTP status:
 
    ```sh
-   cat <<'YAML' | K apply -f -
+   IMG=$(K get deploy specpulse-hosted -o jsonpath='{.spec.template.spec.containers[?(@.name=="web")].image}')
+   cat <<'YAML' | sed "s|IMAGE_FROM_LIVE|$IMG|" | K apply -f -
    apiVersion: v1
    kind: Pod
    metadata: {name: install-check, labels: {app.kubernetes.io/name: specpulse-install}}
@@ -110,7 +111,7 @@ and then checks the worker's grant. Verify each independently. None of these pri
      securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
      containers:
        - name: check
-         image: registry.chifor.me/specpulse/specpulse@sha256:1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542
+         image: IMAGE_FROM_LIVE
          command: ["python", "-c"]
          args:
            - |
@@ -230,20 +231,14 @@ port-forward cannot complete a console login. The console path is decided and te
 `auth.specpulse.ai` resolves privately with a valid certificate: the estate Keycloak's pattern, `KC_HOSTNAME_ADMIN` on an
 admin-tier private host with the login at the frontend authority (`docs/runbooks/keycloak.md`).
 
-**Until then, administration is `kcadm` inside the Keycloak pod**, with credentials that never appear in argv on the
-workstation and a config file under `/tmp` that is deleted afterwards. Before the retirement commit the pod's own
-environment holds the bootstrap client:
+**There is NO administrator after install.** `install-rN` deletes `sp-install` as part of its run, so from the Job's
+completion onward no administrator exists until the offline `bootstrap-admin` recovery below has been run. That
+recovery is the ONLY administration path in phase 2; the console is phase 3.
 
-```sh
-K exec -it deploy/identity -- bash -c '
-  /opt/keycloak/bin/kcadm.sh config credentials --config /tmp/kcadm.config --server http://localhost:8080 \
-    --realm master --client "$KC_BOOTSTRAP_ADMIN_CLIENT_ID" --secret "$KC_BOOTSTRAP_ADMIN_CLIENT_SECRET"
-  /opt/keycloak/bin/kcadm.sh get realms --config /tmp/kcadm.config --fields realm
-  rm -f /tmp/kcadm.config'
-```
-
-After retirement use a temporary administrator from the recovery below (`kcadm.sh config credentials ... --user
-tmp-admin` prompts for the password) and delete the config file and the account when done.
+**No secret in any argv.** Nowhere in this runbook is a secret expanded into a command's arguments, inside a pod
+included (`--secret "$VAR"` lands in `/proc/<pid>/cmdline`). Where a credential is unavoidable it is read from a
+mounted file or sent in an HTTP body built from a file, as the pre-retirement token-rejection check does, or typed at a
+prompt on an attached terminal, as the recovery does.
 
 ### Administrator recovery: `kc.sh bootstrap-admin` (offline)
 
@@ -259,7 +254,8 @@ one is replaced.
    password on the attached terminal (never an argument, never printed):
 
    ```sh
-   cat <<'YAML' | K apply -f -
+   IMG=$(K get deploy identity -o jsonpath='{.spec.template.spec.containers[?(@.name=="keycloak")].image}')
+   cat <<'YAML' | sed "s|IMAGE_FROM_LIVE|$IMG|" | K apply -f -
    apiVersion: v1
    kind: Pod
    metadata: {name: kc-bootstrap-admin, labels: {app.kubernetes.io/name: identity}}
@@ -269,7 +265,7 @@ one is replaced.
      securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
      containers:
        - name: kc
-         image: quay.io/keycloak/keycloak:26.7.5@sha256:37dbaf6f0722c9ec246335f36e1ef8b2e6cb960f7c27e0d8c615121a3d475a85
+         image: IMAGE_FROM_LIVE
          args: ["bootstrap-admin", "user", "--username", "tmp-admin"]
          stdin: true
          tty: true
@@ -291,9 +287,9 @@ one is replaced.
    ```
 3. Resume (above): `identity` first and wait for Ready (this restart is what makes the new account usable: restart
    Keycloak explicitly even if nothing seemed to change), then the app pod.
-4. Use `tmp-admin` through `kcadm` in the pod (see above; there is no console in phase 2): create the permanent
-   operator, then delete `tmp-admin` and the config file. The permanent operator's MFA is set up at the phase 3 console.
-   Not yet proven live.
+4. `tmp-admin` is the account the phase 3 console will use: there is no console in phase 2, and the master realm
+   is reachable only from the install Job and the app pod. At the phase 3 console create the permanent
+   MFA-protected operator, sign in as it, and delete `tmp-admin`. Not yet proven live.
 
 ## Monitoring: stalled provisioning
 
