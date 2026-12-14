@@ -395,7 +395,7 @@ The window opened when #2371's policy reached the pods. It does not close: at th
    nobody could enroll before #2371 rolled out: until the owner's first sign-in, both lists are empty, `get users -r
    sp-login --fields id,username` (administration path below) and the `members` table (the stage query in
    "Monitoring: stalled provisioning"). Check that both containers of the running pod read the policy. Each command
-   prints `25 []`, and neither prints the file:
+   prints `25 ['kartra.com']` (`25 []` before #2373), and neither prints the file:
 
    ```sh
    K="kubectl --context admin@ai -n specpulse-hosted"
@@ -404,7 +404,7 @@ The window opened when #2371's policy reached the pods. It does not close: at th
      "import tomllib; p = tomllib.load(open('/run/secrets/policy', 'rb')); print(p.get('personal_limit'), sorted(p.get('domains', {})))"; done
    ```
 
-   The pod list shows one pod, carrying #2371's revision.
+   The pod list shows one pod, carrying the current revision (3, #2373's).
 2. **Sign in, then check who holds the slot.** The owner signs in at once with the first test account. The number of
    realms or workspace directories says nothing about whose they are, so check the identity behind the realm:
    - In the app, the signed-in account page shows the owner's Google address and the workspace it opened.
@@ -676,6 +676,9 @@ cache rule caching, and the browser check on. Each expression is compared with i
 4. **Gates for the flip PR**, all of them:
    - the preparation PR merged, and steps 1 to 3 done on it;
    - phase 3 verified, and the owner's test done (above);
+   - a hard precondition ("Company domains", above): the owner has founded the kartra.com workspace, and the step 2
+     checks of the owner's test pass on it: exactly one founding member, the owner's address, linked to `google`.
+     Until both hold, the flip PR is not opened. A kartra.com workspace founded by anyone else is a STOP;
    - no backup gate. Owner decision, 2026-12-14, in the operator session: "Public now". The flip does NOT wait for
      the phase 2.5 restore drill, nor for phase 2.5's backup schedule on the live data. The accepted risk: data
      created before the first verified backup can be lost;
@@ -684,10 +687,10 @@ cache rule caching, and the browser check on. Each expression is compared with i
      PR is merged, its rule is loaded where it is evaluated, and it has been seen to fire on a `Provisioning
      deferred` line and to resolve. A healthy web pod and a running worker can coexist with enrollments that never
      finish, so public sign-up does not open without it;
-   - the production policy in `specpulse-hosted-keys`: `personal_limit = 25`, with no `[domains]`. It is #2371's
-     SOPS commit, with the `ailab.io/config-revision` bump, merged right after phase 3 went live, so the owner's LAN
-     test sign-in was the first enrollment ("Pre-drill test sign-in", above). It stays open through the flip, so
-     sign-up opens with the launch. Owner decision, 2026-12-14: "Activate sign up as well". The cap can be raised
+   - the production policy in `specpulse-hosted-keys`: `personal_limit = 25`, and in `[domains]` only `"kartra.com"
+     = "*"`. The limit is #2371's SOPS commit, with the `ailab.io/config-revision` bump, merged right after phase 3
+     went live, so the owner's LAN test sign-in was the first enrollment ("Pre-drill test sign-in", above). The
+     domain is #2373's, with config-revision 3. It stays open through the flip, so sign-up opens with the launch. Owner decision, 2026-12-14: "Activate sign up as well". The cap can be raised
      later;
    - the zone settings applied and read back (step 3).
 
