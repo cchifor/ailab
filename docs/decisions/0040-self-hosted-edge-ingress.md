@@ -98,3 +98,93 @@ host, still refuse cluster sources with 403.
 
 **Risk accepted.** In-cluster callers of these two hosts skip Cloudflare's WAF and rate limits. Both
 hosts authenticate every request natively, and no router key restricts source addresses (verified).
+
+## Amendment 2026-12-14: a second zone, an unpublished staging state, and node pinning split from cluster admission
+
+**Why.** Hosted SpecPulse (`plans/2026-12-14-specpulse-hosted-signin.md`, decisions D7 and D8, phase 3) has
+`specpulse.ai` and `auth.specpulse.ai` in another Cloudflare zone. Both must be reachable from the LAN and the
+cluster before they are public, so the owner can test sign-in and the pods can reach their own public authority.
+The registry had three limits:
+- it held one zone;
+- every public host got a Cloudflare record and a tunnel route;
+- every `cluster_access` host was pinned to the VIP on every Talos node.
+
+**What.**
+- **Zones.** `zones` maps each zone to the certificate the direct listener serves for it. Hosts keep their stable ids,
+  which remain the Caddy matcher names, the `dns-records.json` keys and the OpenTofu addresses. Two optional fields
+  place a host: `zone` (default: the registry's `zone`, `chifor.me`) and `name` (default: the id; `@` is the apex).
+  Every resolved name is unique.
+  - The default zone keeps the catch-all site `https://:8443` in the Caddyfile. Each other zone is a named site with
+    its own `tls` pair, so Caddy picks the pair by SNI while routing and trust still follow Host. That site is a file
+    of its own, `site-<certificate>.caddy`, which Caddy loads only once its pair has been validated and staged (see
+    Certificates).
+  - `direct_target` (`chifor.me`, the DDNS-kept name) is the CNAME target of every direct host, in every zone. A
+    direct host at a zone apex would otherwise be a CNAME to itself. The renderer refuses a host at that name, and the
+    module refuses a CNAME to itself.
+  - The Cloudflare module maps each zone to its id (`specpulse.ai` = `d1529cf706dc047f91da5c71abe722f6`).
+- **`publish`** (default true). With `publish: false` the host has no Cloudflare record and no tunnel route: the
+  tunnel listener answers 404 for it. Only the direct listener's tiers reach it, which are the LAN, plus the cluster
+  tier with `cluster_access`.
+  - `publish: false` is refused unless the host is pinned `edge: tunnel`. `edge: direct` serves any WAN source that
+    sends the Host, record or not. `edge: default` would do the same after a later `edge_default: direct`.
+  - `specpulse.ai` and `auth.specpulse.ai` are refused any other edge while their only rate limit is Cloudflare's.
+  - The module derives its expected record set from the published hosts. A resource precondition rejects a record
+    for an unpublished host, even in a targeted plan.
+  - Phase 4 flips `publish: true`.
+- **`cluster_dns`** splits node pinning from cluster admission.
+  - `cluster_access` still only admits the pod CIDR on the direct listener.
+  - `cluster_dns` (needs `cluster_access`) lists the name in `lan-hosts.json` `cluster_hosts`, which the Talos
+    modules read. `router` and `relay` carry both, so both Talos plans are unchanged.
+  - A `cluster_access` host without `cluster_dns` resolves to the VIP only in pods whose `hostAliases` map it there.
+    That is how its callers resolve it, and it is not an access boundary. Any pod that may send to edge-proxy TCP
+    8443 and sends the name is admitted, as for every `cluster_access` host. Hosted SpecPulse's app pod aliases
+    both of its names; its Keycloak pod aliases `auth.specpulse.ai`.
+  - `lan-hosts.json` `cluster_access_hosts` lists every cluster-admitted name for `just edge-callers-audit`. The audit
+    counts an alias-only name only where a pod aliases it to the VIP.
+- **Certificates.** The direct listener holds one cert-manager Certificate per zone. No other zone's certificate can
+  stop `*.chifor.me` from being served or renewed, whether it is missing, stuck or broken:
+  - `edge/specpulse-ai` (DNS-01, `letsencrypt-cloudflare`, both names) lives in its own Flux Kustomization,
+    `edge-certificates` (`wait: true`), and nothing depends on it. A first issuance that does not complete leaves
+    only that layer unready.
+  - Its Secret is mounted `optional: true`, and only in `cert-reloader`, so the pod starts without it.
+  - The Caddyfile reads only the base pair (`edge-wildcard`) from its mount. It imports the other zones' sites from
+    `/certs-staged/sites/*.caddy`, an in-memory emptyDir that only `cert-reloader` writes.
+  - `cert-reloader` validates each pair on its own, using Caddy's own loader on a config that holds only that pair.
+    For another zone's pair it also checks that the certificate covers every name the zone's site serves. The check
+    is Go's TLS verification, made through a throwaway localhost Caddy. It stages the exact bytes it validated at
+    `/certs-staged/<certificate>.pem`. Only after that, and after validating the whole config with the site
+    included, does it write the site's pointer and reload.
+  - A pair that is missing, broken or for other names is never staged. The last staged copy stays served, through reloads and Caddy
+    restarts, until a good pair replaces it. Before the first good pair, the catch-all site answers that zone's names
+    with the base pair and a 404.
+  - A broken base pair still blocks every reload, as before, because the reload reads it. Caddy then keeps what it
+    has. So does a valid base pair for other names: a new base pair must also cover every name of the base site
+    (every default-zone host, the Caddyfile's generated `# base-names:` line), checked the same way. A pod that
+    starts on such a pair serves it, since Caddy reads the mount itself; `cert-probe` catches that.
+  - `cert-probe` checks every name (`PROBE_SNIS`), and the gauges and alerts carry the certificate or the SNI.
+  - `scripts/tests/edge_runtime.py` checks the exact fingerprints served in three cases: a wildcard renewal while the
+    other pair is broken or missing, a cold start without the other Secret, and a Caddy restart on the staged copy.
+- **LAN DNS.** With `lan_dns: true`, both names go into `lan-hosts.json` `hosts`. The gateway serves them as CNAMEs
+  to `edge-vip.lan` once `gateway.py` applies them. The `lan_direct_dns` role, where enabled, pins them to the VIP in
+  `/etc/hosts` at its next converge. LAN clients use the direct listener, where the LAN tier is admitted, as for every
+  `lan_dns` host.
+- **Logs.** Every host's access and error logs drop `Referer`, `Location`, `Cookie` and `Set-Cookie`. OAuth `state`,
+  `code` and `iss` travel in the first two, and the query was already replaced.
+
+**What does not change.**
+- The chifor.me hosts' routing, records and OpenTofu addresses. In `dns-records.json` only the hashes move.
+- The tunnel listener for every published host.
+- The Talos host entries.
+- The `cluster_access` refusals. `restricted_paths` are not used for the new hosts: `/healthz` on `specpulse.ai` and
+  everything outside Keycloak's sign-in allowlist on `auth.specpulse.ai` get 404 from explicit routes.
+
+**Risk accepted.**
+- The LAN tier includes the dev-workers and CI runners, which run agent- and PR-written code, so they reach both
+  sign-in hosts. This is accepted because the same paths go public in phase 4.
+- In-cluster callers skip Cloudflare's WAF and rate limit, as for `router` and `relay`.
+- A `specpulse-ai` issuance that does not complete leaves the two names unserved, or served from the last staged
+  copy, until it is fixed. `EdgeCertNotLoaded` and the cert-probe failure name the certificate. Nothing else waits on
+  it.
+- The site of another zone comes up a few seconds after a new pod's Caddy, at the reloader's first pass. Until then,
+  that pod answers the zone's names with the catch-all's 404. A pod's readiness does not depend on it, so that this
+  zone can never hold the VIP back.

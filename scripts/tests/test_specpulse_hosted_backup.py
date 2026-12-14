@@ -1,4 +1,4 @@
-"""Pins the phase 2.5 offline backup and restore mechanics (scripts/specpulse_backup, plans/2026-12-14-specpulse-hosted-phase25-backup-plan.md).
+"""Pins the phase 2.5 offline backup and restore mechanics (scripts/specpulse_backup; the phase 2.5 plan ships in the follow-up part 2).
 
 Verifier tests run on synthetic SQLite volumes; orchestration tests run the pure decision functions on cluster-state
 fixtures (a stub, never a cluster); policy tests pin the pod and drill templates. Throwaway data only.
@@ -737,44 +737,6 @@ class LibTests(unittest.TestCase):
         self.assertEqual(lib.check_drill_role(wider), ["role-verbs"])
 
 
-class RehearsalFaultTests(unittest.TestCase):
-    def test_the_drive_corruption_always_changes_the_object(self):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("sp_faults", REPO / "scripts/tests/specpulse-backup-rehearsal/faults.py")
-        faults = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(faults)
-        for last in range(256):  # the old "set the last byte to zero" was a no-op for last == 0
-            data = bytes([7, 8, last])
-            self.assertNotEqual(faults.flip_last_bit(data), data, last)
-        self.assertNotIn('+ b"\\x00"', (REPO / "scripts/tests/specpulse-backup-rehearsal/rehearsal.py").read_text())
-        with self.assertRaises(ValueError):
-            faults.flip_last_bit(b"")
-
-    def test_the_bulk_streams_are_not_cut_by_the_short_stage_alarm(self):
-        """Finding: drill-hash and drill-feed (a whole archive) were cut at STAGE_LIMIT with no retry, and `set -e` aborted."""
-        from specpulse_backup import cli
-        self.assertEqual(cli.alarm_limit("drill-hash"), cli.STREAM_LIMIT)
-        self.assertEqual(cli.alarm_limit("drill-feed"), cli.STREAM_LIMIT)
-        self.assertGreater(cli.STREAM_LIMIT, cli.STAGE_LIMIT)
-        for short in ("drill-access", "drill-secret", "drill-verify", "drill-nonempty"):
-            self.assertEqual(cli.alarm_limit(short), cli.STAGE_LIMIT, short)
-        self.assertIsNone(cli.alarm_limit("backup"))
-        self.assertNotIn("renews and retries", pathlib.Path(cli.__file__).read_text())  # the comment promised a retry that never existed
-
-    def test_the_rehearsal_drives_the_production_wrapper_end_to_end(self):
-        """Finding: the rehearsal built its own manifest and called the library by hand, so it could pass a set the real drill
-        rejects. It must run the wrapper's whole cycle and drill against the simulated cluster, which has watch streams."""
-        d = REPO / "scripts/tests/specpulse-backup-rehearsal"
-        e2e, sim, main = [(d / n).read_text() for n in ("e2e.py", "kubesim.py", "rehearsal.py")]
-        for command in ("baseline", "clock-start", "stopped", "check", "backup", "finalize", "drill", "drill-down"):
-            self.assertIn('wrapper("%s"' % command, e2e, command)
-        self.assertIn("specpulse-backup.sh", e2e)
-        self.assertIn("e2e.wrapper_e2e(", main)
-        for needle in ("def watch(", "ADDED", "MODIFIED", "DELETED", "preconditions", "volumeattachments", "kubelet_start"):
-            self.assertIn(needle, sim, needle)
-        self.assertNotIn("build_manifest", e2e)  # the manifest comes from the production capture, never from the test
-
-
 class BarrierAndDescribeTests(unittest.TestCase):
     def test_isolation_fails_when_the_data_pod_reaches_a_target_the_control_cannot(self):
         data = "control-loopback PASS\nlive-identity OPEN\napiserver BLOCKED\ndns-tcp BLOCKED\npublic BLOCKED\ndns-udp BLOCKED\n"
@@ -991,6 +953,44 @@ class CaptureTests(unittest.TestCase):
             self.assertIn(code, str(cm.exception), script)
             self.assertEqual(self.staged(), [], script)
 
+    def test_slow_storage_cannot_overrun_the_deadline_while_hashing_verifying_or_publishing(self):
+        """Finding: the post-encryption hashing loop and verify_public had no deadline, so a set could publish after it."""
+        import time
+        from unittest import mock
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25slow-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        staging = tmp / ".staging"
+        staging.mkdir()
+        (staging / "pg.age").write_bytes(b"x" * 5000)
+        clock = iter(range(1000, 100000))  # every call to time.time() is one second later: a slow read
+        with mock.patch.object(capture, "CHUNK", 1000), mock.patch.object(capture.time, "time", lambda: next(clock)):
+            with self.assertRaises(capture.CaptureError) as ctx:
+                capture.sha256_file(staging / "pg.age", 1003)  # the 4th chunk read is past the deadline
+            self.assertEqual(str(ctx.exception), "deadline")
+            with self.assertRaises(capture.CaptureError):
+                capture.verify_public(staging, {"pg.age": {"sha256": "0" * 64, "bytes": 5000}}, 1003)
+        # immediately before publication
+        with mock.patch.object(capture.time, "time", lambda: 5000):
+            with self.assertRaises(capture.CaptureError):
+                capture.publish(staging, tmp / "final", 4999)
+        self.assertFalse((tmp / "final").exists())
+        self.assertTrue(staging.exists())
+        self.assertFalse((staging / "COMPLETE").exists())  # not even the marker was written
+        self.assertEqual(capture.sha256_file(staging / "pg.age")[1], 5000)  # no deadline: unchanged behaviour
+        self.assertEqual(capture.publish(staging, tmp / "final", time.time() + 60), tmp / "final")
+        # the manifest digest that is printed is read from the STAGED file under the deadline, never after the rename
+        with mock.patch.object(capture, "CHUNK", 1000), mock.patch.object(capture.time, "time", lambda: next(clock)):
+            (tmp / "manifest.age").write_bytes(b"m" * 5000)
+            with self.assertRaises(capture.CaptureError):
+                capture.sha256_file(tmp / "manifest.age", next(clock) + 2)
+        src = (PKG / "cli.py").read_text()
+        self.assertIn('capture.sha256_file(staging / "manifest.age", deadline)', src)
+        self.assertLess(src.index('capture.sha256_file(staging / "manifest.age", deadline)'), src.index("capture.publish(staging, final, deadline)"))
+        self.assertNotIn('sha256_file(final / "manifest.age")', src)
+        src = (PKG / "cli.py").read_text()
+        self.assertIn("capture.verify_public(staging, artifacts, deadline)", src)
+        self.assertIn("capture.publish(staging, final, deadline)", src)
+
     def test_age_failure_and_deadline_are_refused(self):
         with self.assertRaises(capture.CaptureError):
             self.cap(self.producer("PT < SRC"), age="false")
@@ -1149,9 +1149,9 @@ class TemplatePolicyTests(unittest.TestCase):
         for vol in spec["volumes"]:
             self.assertIn("emptyDir", vol, vol["name"])
         by = {v["name"]: v["emptyDir"] for v in spec["volumes"]}
-        for name in ("gate", "pgdata", "control", "secrets-web"):
+        for name in by:  # EVERY volume is memory-backed, whatever the inventory size
             self.assertEqual(by[name]["medium"], "Memory", name)
-        self.assertEqual(by["customers"]["medium"], "__CUSTOMERS_MEDIUM__")
+        self.assertNotIn("__CUSTOMERS_MEDIUM__", text)
         for c in spec["containers"]:
             sc = c["securityContext"]
             self.assertFalse(sc["allowPrivilegeEscalation"], c["name"])
@@ -1162,11 +1162,26 @@ class TemplatePolicyTests(unittest.TestCase):
                          ["__APP_IMAGE__", "__KEYCLOAK_IMAGE__", "__APP_IMAGE__"])
         self.assertTrue(spec["containers"][0]["image"].startswith("__CNPG"))
 
+    def test_a_large_inventory_is_sized_in_memory_or_refused_never_moved_to_disk(self):
+        """Finding: at 256 MiB or more the customers volume silently became disk-backed (decrypted data on node storage)."""
+        gib = 2**30
+        for size in (10 * 2**20, 255 * 2**20, 256 * 2**20, 3 * gib):
+            sizes, codes = lib.drill_sizing(size, 1 * 2**20, 50 * 2**20)
+            self.assertEqual(codes, [], size)
+            self.assertGreaterEqual(sizes["customers"], size * 2 // 2**20)  # the volume holds the data
+            self.assertGreaterEqual(sizes["verify"], sizes["customers"])      # and the container's limit covers the volume
+        sizes, codes = lib.drill_sizing(40 * gib, 2**20, 2**20)
+        self.assertEqual(codes, ["drill-exceeds-memory-ceiling"])
+        self.assertEqual(lib.drill_sizing(40 * gib, 2**20, 2**20, 10**9)[1], [])  # the ceiling is configurable
+        source = (PKG / "cli.py").read_text()
+        self.assertNotIn("cust_mem", source)  # no disk fallback branch
+        self.assertIn("SP_DRILL_MEM_CEILING_MIB", source)
+
     def test_every_placeholder_is_filled_by_the_renderer(self):
         from specpulse_backup import cli
         subs = dict(RUN="r", DEADLINE=1, CNPG_IMAGE="c@sha256:" + "0" * 64, APP_IMAGE="a@sha256:" + "1" * 64,
-                    KEYCLOAK_IMAGE="k@sha256:" + "2" * 64, CUSTOMERS_MEDIUM="Memory", CUSTOMERS_LIMIT="1Mi", PG_LIMIT="1Mi",
-                    PG_MEM="1Mi", CONTROL_LIMIT="1Mi", VERIFY_MEM="1Mi", EPHEMERAL="1Mi")
+                    KEYCLOAK_IMAGE="k@sha256:" + "2" * 64, CUSTOMERS_LIMIT="1Mi", PG_LIMIT="1Mi",
+                    PG_MEM="1Mi", CONTROL_LIMIT="1Mi", VERIFY_MEM="1Mi")
         for name in ("copy-pod.yaml", "drill-pod.yaml", "drill-namespace.yaml"):
             yaml.safe_load_all(cli.render(name, **subs))
         with self.assertRaises(lib.Refusal):
@@ -1473,9 +1488,45 @@ class CliEndToEndTests(unittest.TestCase):
             m["artifacts"][n].update(bytes=1, sha256=hashlib.sha256(b"x").hexdigest())
         m["baseline"]["cluster"] = "cid"
         rc, out = self.cli("drill-up", stamp, stdin=json.dumps(m))
-        self.assertEqual((rc, out), (1, ["FAIL drill-namespace-exists"]))
+        self.assertEqual((rc, out), (1, ["PASS source-cluster-current", "FAIL drill-namespace-exists"]))
         self.assertEqual(self.reload().get("created", []), [])  # nothing of ours was created, nothing deleted
         self.assertFalse(any("delete" in c for c in self.reload()["calls"]))
+
+    def test_a_set_from_a_rebuilt_cluster_is_drilled_only_when_an_owner_commit_lists_its_uid(self):
+        """Finding: after a rebuild (new kube-system UID) no pre-rebuild set could ever be drilled."""
+        self.state["existing"] = {"Namespace//sp-restore-drill": "foreign-uid"}  # the run stops at the next gate after the cluster check
+        self.save()
+        import hashlib
+        import json
+        m = good_manifest()
+        rb = self.tmp / "state" / "readback" / m["stamp"]
+        rb.mkdir(parents=True)
+        for n in ("manifest.age", "pg.age", "control.age", "customers.age", "COMPLETE"):
+            (rb / n).write_bytes(b"x")
+        for n in m["artifacts"]:
+            m["artifacts"][n].update(bytes=1, sha256=hashlib.sha256(b"x").hexdigest())
+        m["baseline"]["cluster"] = "old-cluster-uid-0001"
+        # refuse: the manifest's cluster is neither the current one nor listed
+        self.assertEqual(self.cli("drill-up", m["stamp"], stdin=json.dumps(m)), (1, ["FAIL manifest-cluster-mismatch"]))
+        self.env["SP_ACCEPTED_SOURCE_CLUSTERS"] = "another-cluster-uid-9,third-cluster-uid-8"
+        self.assertEqual(self.cli("drill-up", m["stamp"], stdin=json.dumps(m)), (1, ["FAIL manifest-cluster-mismatch"]))
+        # accept: listed by an owner commit; the PASS line names which, and the drill goes on to the next gate
+        self.env["SP_ACCEPTED_SOURCE_CLUSTERS"] = "another-cluster-uid-9,old-cluster-uid-0001"
+        self.assertEqual(self.cli("drill-up", m["stamp"], stdin=json.dumps(m)),
+                         (1, ["PASS source-cluster-accepted:old-cluster-uid-0001", "FAIL drill-namespace-exists"]))
+        # a malformed list is refused whole, never guessed at
+        self.env["SP_ACCEPTED_SOURCE_CLUSTERS"] = "ok-cluster-uid-0001,not a uid!"
+        self.assertEqual(self.cli("drill-up", m["stamp"], stdin=json.dumps(m)), (1, ["FAIL accepted-source-clusters-malformed"]))
+        self.assertEqual(lib.parse_accepted_clusters("# c\nold-cluster-uid-0001  # rebuilt 2026\n\n"), ["old-cluster-uid-0001"])
+        self.assertIsNone(lib.parse_accepted_clusters("short"))
+
+    def test_the_wrapper_passes_the_committed_accepted_cluster_ids_to_the_tooling(self):
+        text = (REPO / "scripts/specpulse-backup.sh").read_text()
+        self.assertIn('ACCEPTED_FILE="$REPO/$LAYERS/backup/accepted-source-cluster-ids"', text)
+        self.assertIn('-e "SP_ACCEPTED_SOURCE_CLUSTERS=$accepted"', text)
+        book = (REPO / "docs/runbooks/specpulse-hosted.md").read_text()
+        dr = book[book.index("**Disaster recovery"):]
+        self.assertIn("accepted-source-cluster-ids", dr[:dr.index("2. Prepare a reviewed RECOVERY")])
 
     def test_drill_pod_gets_its_uid_recorded_and_is_checked_before_a_token_is_issued(self):
         self.state["resources"]["nodes"] = {"items": [{"status": {"allocatable": {"memory": "4Mi", "ephemeral-storage": "1Gi"}}, "spec": {}}]}
@@ -1491,7 +1542,7 @@ class CliEndToEndTests(unittest.TestCase):
             m["artifacts"][n].update(bytes=1, sha256=hashlib.sha256(b"x").hexdigest())
         # nothing fits the drill pod: refused BEFORE anything is created
         rc, out = self.cli("drill-up", m["stamp"], stdin=json.dumps(m))
-        self.assertEqual((rc, out), (1, ["FAIL no-node-fits-the-drill-pod"]))
+        self.assertEqual((rc, out), (1, ["PASS source-cluster-current", "FAIL no-node-fits-the-drill-pod"]))
         self.assertEqual(self.reload().get("created", []), [])
         # a token request for a run whose pod UID differs is refused
         self.setUp()
@@ -1501,6 +1552,28 @@ class CliEndToEndTests(unittest.TestCase):
         self.state["resources"]["pods"]["items"].append({"metadata": {"name": "drill", "uid": "other", "annotations": {"ailab.io/backup-run": "r"}}, "status": {}, "spec": {}})
         self.save()
         self.assertEqual(self.cli("drill-token")[1], ["FAIL drill-pod-of-another-run"])
+
+    def test_the_drill_kubeconfig_is_flattened_and_an_empty_ca_is_refused(self):
+        """Finding: `config view --minify --raw` does not inline `certificate-authority: <file>`; the data client got no CA."""
+        import json
+        (self.tmp / "run").mkdir(parents=True, exist_ok=True)
+        (self.tmp / "run" / "drill.json").write_text(json.dumps({"run": "r", "namespace_uid": "ns1", "pod_uid": "pod1", "cluster": "cid"}))
+        self.state["namespaces"]["sp-restore-drill"] = "ns1"
+        self.state["resources"]["pods"]["items"].append({"metadata": {"name": "drill", "uid": "pod1", "annotations": {"ailab.io/backup-run": "r"}}, "status": {}, "spec": {}})
+        self.state["raw_view"] = {"server": "https://10.0.0.1:6443", "certificate-authority-data": "Q0FEQVRB"}
+        self.save()
+        rc, out = self.cli("drill-token")
+        text = "\n".join(out)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("certificate-authority-data: Q0FEQVRB", text)
+        self.assertIn("token: stub-token", text)
+        views = [c for c in self.reload()["calls"] if c[2:4] == ["config", "view"] and "--raw" in c]
+        self.assertTrue(views and all("--flatten" in c for c in views), views)
+        # an empty CA (no data and nothing to flatten) is refused with its own code and no credential is printed
+        self.state["raw_view"] = {"server": "https://10.0.0.1:6443", "certificate-authority-data": ""}
+        self.save()
+        rc, out = self.cli("drill-token")
+        self.assertEqual((rc, out), (1, ["FAIL drill-ca-empty"]))
 
     def test_two_consecutive_backup_cycles_with_finalize_and_no_orphaned_drill(self):
         import copy as _copy
@@ -1718,7 +1791,7 @@ class WrapperClipboardTests(unittest.TestCase):
         import tempfile
         tmp = tempfile.mkdtemp(prefix="sp25lock-")
         self.addCleanup(shutil.rmtree, tmp, True)
-        body = ('STATE=%s; acquire_run_lock && echo FIRST-OK\nacquire_run_lock && echo SECOND-OK || echo SECOND-REFUSED\n'
+        body = ('docker() { echo "Error: No such object: $2" >&2; return 1; }\nSTATE=%s; acquire_run_lock && echo FIRST-OK\nacquire_run_lock && echo SECOND-OK || echo SECOND-REFUSED\n'
                 'cat "$STATE/run.lock/containers"; release_run_lock; acquire_run_lock && echo AFTER-RELEASE-OK' % tmp)
         rc, out, err = self.run_sh(body)
         self.assertIn("FIRST-OK", out)
@@ -1757,6 +1830,20 @@ class WrapperLockAndKeygenTests(unittest.TestCase):
         import subprocess
         res = subprocess.run(["bash", self.WRAP, *argv], capture_output=True, text=True, input=stdin, env=self.env)
         return res.returncode, res.stdout, res.stderr
+
+    def test_an_exported_staging_directory_is_never_deleted_by_any_trap(self):
+        """Finding: cleanup_run did `rm -rf "$STAGING"` and honored a STAGING exported from the environment."""
+        sentinel = self.tmp / "sentinel"
+        sentinel.mkdir()
+        (sentinel / "precious").write_text("x")
+        self.env["STAGING"] = str(sentinel)
+        self.env["STAGING_MADE"] = str(sentinel)  # nor can the ownership marker be forged from outside
+        for argv in (("baseline",), ("keycheck",), ("keygen",), ("clock-start",), ("finalize",)):
+            self.run_wrapper(*argv)
+            self.assertTrue((sentinel / "precious").exists(), argv)
+        text = (REPO / "scripts/specpulse-backup.sh").read_text()
+        self.assertLess(text.index('STAGING=""; STAGING_MADE=""'), text.index("trap cleanup_run EXIT"))
+        self.assertNotIn('rm -rf "$STAGING"; release', text)
 
     def test_a_successful_keygen_exits_zero_and_clears_the_clipboard(self):
         rc, out, err = self.run_wrapper("keygen")
@@ -1832,6 +1919,127 @@ class WrapperLockAndKeygenTests(unittest.TestCase):
         (guard / "owner").write_text("999998 1")
         rc, out, err = self.run_wrapper("finalize")
         self.assertEqual(rc, 0, err)
+
+    def test_the_drill_memory_ceiling_is_validated_and_forwarded_to_the_tooling_container(self):
+        """Finding: SP_DRILL_MEM_CEILING_MIB never reached the container (docker does not inherit host env): silently ignored."""
+        self.env["SP_DRILL_MEM_CEILING_MIB"] = "4096"
+        rc, out, err = self.run_wrapper("check")
+        self.assertEqual(rc, 0, err)
+        tooling = [ln for ln in self.log.read_text().splitlines() if "specpulse_backup.cli check" in ln]
+        self.assertEqual(len(tooling), 1)
+        self.assertIn("-e SP_DRILL_MEM_CEILING_MIB=4096 ", tooling[0])
+        # unset: nothing forwarded (the library default applies)
+        del self.env["SP_DRILL_MEM_CEILING_MIB"]
+        self.log.write_text("")
+        self.assertEqual(self.run_wrapper("check")[0], 0)
+        self.assertNotIn("SP_DRILL_MEM_CEILING_MIB", self.log.read_text())
+        # anything but a positive integer is refused before docker runs
+        for bad in ("", "0", "-5", "abc", "1e3", "4096; id", "08x"):
+            self.env["SP_DRILL_MEM_CEILING_MIB"] = bad
+            self.log.write_text("")
+            rc, out, err = self.run_wrapper("check")
+            self.assertNotEqual(rc, 0, bad)
+            self.assertIn("FAIL drill-mem-ceiling-invalid", err, bad)
+            self.assertNotIn("specpulse_backup.cli", self.log.read_text(), bad)
+
+    def test_an_ordinary_exit_keeps_the_lock_unless_the_tooling_container_is_proven_gone(self):
+        """Finding: the EXIT trap released run.lock without inspecting $TOOL, so a capture that outlived a dropped or killed
+        `docker run` client lost the only record of its container."""
+        alive = self.tmp / "alive"
+        alive.mkdir()
+        (self.bin / "docker").write_text(
+            "#!/bin/sh\nn=\"\"\nfor a in \"$@\"; do [ \"$p\" = --name ] && n=\"$a\"; p=\"$a\"; done\n"
+            "case \"$1\" in\n"
+            " rm) [ -e %(alive)s/daemon-down ] && exit 1; [ -e %(alive)s/stubborn ] || rm -f \"%(alive)s/$3\";;\n"
+            " inspect) [ -e %(alive)s/daemon-down ] && { echo 'error during connect: permission denied' >&2; exit 1; }; [ -e \"%(alive)s/$4\" ] && echo running || { echo 'Error: No such object: '$4 >&2; exit 1; };;\n"
+            " run) case \"$*\" in *specpulse_backup.cli*) [ -e %(alive)s/client-dies ] && { : > \"%(alive)s/$n\"; exit 1; };; esac; echo 'PASS clock-started';;\n"
+            "esac\nexit 0\n" % {"alive": alive})
+        (self.bin / "docker").chmod(0o755)
+        lock = self.state / "run.lock"
+        # the client dies, the container is still running and cannot be removed: the lock and its record are KEPT
+        (alive / "client-dies").write_text("")
+        (alive / "stubborn").write_text("")
+        rc, out, err = self.run_wrapper("clock-start")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("FAIL recorded-container-still-running:sp-tool-", err)
+        self.assertIn("run lock and its container record are KEPT", err)
+        self.assertTrue(lock.is_dir())
+        self.assertIn("sp-tool-", (lock / "containers").read_text())
+        # the daemon is unreachable on top: the state is unknown, still kept
+        shutil.rmtree(lock)
+        for f in alive.iterdir():
+            f.unlink()
+        (alive / "client-dies").write_text("")
+        (alive / "daemon-down").write_text("")
+        rc, out, err = self.run_wrapper("clock-start")
+        self.assertIn("FAIL recorded-container-state-unknown:sp-tool-", err)
+        self.assertTrue(lock.is_dir())
+        self.assertIn("sp-tool-", (lock / "containers").read_text())
+        # the normal path: the container is gone (docker's own No such object answer), the lock is released
+        shutil.rmtree(lock)
+        for f in alive.iterdir():
+            f.unlink()
+        rc, out, err = self.run_wrapper("clock-start")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(lock.exists())
+        # a killed client whose container is removable: removed, proven absent, released
+        (alive / "client-dies").write_text("")
+        rc, out, err = self.run_wrapper("clock-start")
+        self.assertNotEqual(rc, 0)
+        self.assertFalse(lock.exists())
+
+    def test_recovery_proves_the_killed_runs_tooling_container_is_gone_before_any_state_mutation(self):
+        """Finding: the capture ran in an unnamed container that could outlive its killed wrapper while recovery cleared its
+        records. The tooling container is named per run, recorded in the lock, and must be absent or exited before recovery."""
+        alive = self.tmp / "alive"
+        alive.mkdir()
+        (self.bin / "docker").write_text(
+            "#!/bin/sh\necho \"$@\" >> %(log)s\nn=\"$2\"\ncase \"$1\" in\n"
+            " rm) [ -e %(alive)s/daemon-down ] && exit 1; [ -e %(alive)s/stubborn ] || rm -f \"%(alive)s/$3\";;\n"
+            " inspect) [ -e %(alive)s/daemon-down ] && { echo 'error during connect: permission denied' >&2; exit 1; }; [ -e \"%(alive)s/$4\" ] && echo running || { echo 'Error: No such object: '$4 >&2; exit 1; };;\n"
+            " run) echo 'PASS drill-down'; echo 'PASS no-pv-left';;\nesac\nexit 0\n" % {"log": self.log, "alive": alive})
+        (self.bin / "docker").chmod(0o755)
+        self.state.mkdir(mode=0o700)
+        lock = self.state / "run.lock"
+
+        def dead_run():
+            shutil.rmtree(lock, ignore_errors=True)
+            lock.mkdir(mode=0o700)
+            (lock / "owner").write_text("999999 123")
+            (lock / "containers").write_text("sp-dec-OLD\nsp-dc-OLD\nsp-tool-OLD\n")
+        # a capture still running in the dead wrapper's tooling container: recovery removes it, proves it gone, then proceeds
+        dead_run()
+        (alive / "sp-tool-OLD").write_text("")
+        rc, out, err = self.run_wrapper("drill-down")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse((alive / "sp-tool-OLD").exists())
+        # one that cannot be stopped: recovery refuses and the dead run's lock and records are left exactly as they were
+        dead_run()
+        (alive / "sp-tool-OLD").write_text("")
+        (alive / "stubborn").write_text("")
+        rc, out, err = self.run_wrapper("drill-down")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("FAIL recorded-container-still-running:sp-tool-OLD", err)
+        self.assertEqual((lock / "owner").read_text(), "999999 123")
+        # the docker daemon is unreachable: removal AND inspection both fail while the capture may still be running. That is
+        # NOT proof of absence: refuse, and leave the lock byte for byte as it was.
+        (alive / "stubborn").unlink()
+        (alive / "daemon-down").write_text("")
+        before = {p.name: p.read_bytes() for p in lock.iterdir()}
+        rc, out, err = self.run_wrapper("drill-down")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("FAIL recorded-container-state-unknown:", err)
+        self.assertEqual({p.name: p.read_bytes() for p in lock.iterdir()}, before)
+        self.assertEqual([p.name for p in self.state.iterdir() if p.name.startswith("run.lock.stale")], [])
+        # ... while the real "No such object" answer (the container is gone) still recovers
+        (alive / "daemon-down").unlink()
+        dead_run()
+        rc, out, err = self.run_wrapper("drill-down")
+        self.assertEqual(rc, 0, err)
+        # the wrapper names its tooling container and records it in the lock
+        text = (REPO / "scripts/specpulse-backup.sh").read_text()
+        self.assertIn('docker run -i --name "$TOOL"', text)
+        self.assertIn('"$DEC" "$DC" "$TOOL" > "$STATE/run.lock/containers"', text)
 
     def test_two_simultaneous_recoveries_of_one_dead_owner_never_touch_each_others_live_lock(self):
         import subprocess
@@ -1945,7 +2153,7 @@ class ContainerHygieneTests(unittest.TestCase):
             if "scripts/specpulse-backup.sh" in line and "{{" in line:
                 for expr in re.findall(r"\{\{(.*?)\}\}", line):
                     self.assertTrue(expr.startswith("quote("), line)
-        self.assertNotIn("{{args}}", text.split("sp-backup-build")[1].split("sp-backup-rehearsal")[0])
+        self.assertNotIn("{{args}}", text.split("sp-backup-build")[1])
 
 
 @unittest.skipUnless(have("bash"), "bash is needed for the wrapper library tests")

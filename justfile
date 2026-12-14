@@ -303,6 +303,10 @@ edge-dns-plan *args:
 edge-dns-apply *args:
     python scripts/edge/render.py --check
     tofu -chdir=kubernetes/infra/cloudflare apply {{args}}
+# The record guards refuse a forged dns-records.json (hashes recomputed, a published key renamed): `tofu test` with a
+# mocked provider on a copy of the module, in docker. No credentials; needs network for `tofu init`.
+edge-dns-guards-test:
+    python scripts/tests/cloudflare_dns_guards.py
 
 # Every in-cluster caller of a cluster_access host (router, relay) can reach the edge proxy (live cluster, read-only).
 # Exit 1 lists a BLOCKED caller: give it a grant in kubernetes/apps/apps/edge/proxy/cluster-egress.yaml.
@@ -383,11 +387,6 @@ sp-backup-check:
 sp-backup recipient:
     bash scripts/specpulse-backup.sh backup {{quote(recipient)}}
 
-# Ciphertext to the dedicated bucket (bucket-scoped uploader key on the clipboard: access key id, newline, secret), then start
-# the unscheduled off-site leg as printed. Drive read-back with an independent rclone config follows.
-sp-backup-upload stamp:
-    bash scripts/specpulse-backup.sh upload {{quote(stamp)}}
-
 sp-backup-readback stamp manifest_sha256:
     bash scripts/specpulse-backup.sh readback {{quote(stamp)}} {{quote(manifest_sha256)}}
 
@@ -400,7 +399,3 @@ sp-restore-drill stamp manifest_sha256:
 # Removes the drill namespace and reports (never deletes) any PV it left.
 sp-restore-drill-down:
     bash scripts/specpulse-backup.sh drill-down
-
-# Local Docker rehearsal with fault injection (no cluster, no key, no Drive).
-sp-backup-rehearsal:
-    bash scripts/tests/specpulse-backup-rehearsal.sh

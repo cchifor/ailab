@@ -105,8 +105,8 @@ spec:
       labels:
         app: llm-router
       annotations:
-        chifor.me/source-commit: 6934f6784baf7eec70ec4dc1c8b1a77bc25a3891
-        chifor.me/release: router-0.1.0-20261214-main-6934f67
+        chifor.me/source-commit: 1c7b5ae655f293b6d5c506ed903c647ac7436999
+        chifor.me/release: router-0.1.0-20261214-main-1c7b5ae
     spec:
       automountServiceAccountToken: false # the router needs no API access
       tolerations:
@@ -124,10 +124,10 @@ spec:
       # later restarts never overwrite it. Retain this backup while init is present.
       initContainers:
         - name: backup-before-inference-sessions
-          image: registry.chifor.me/llm-router/router@sha256:376f22817018e375adedaa64f9d6d4e328c0c501781329675a807b272a2a67bf
+          image: registry.chifor.me/llm-router/router@sha256:b55093e303df8102aa3c53e69045ad7dc2daf4950e0d7c98c94cd48553d35bc6
           command: [node, /app/deploy/backup-router.mjs]
           env:
-            - {name: ROUTER_BACKUP_LABEL, value: pre-inference-sessions-20261124}
+            - {name: ROUTER_BACKUP_LABEL, value: pre-route-usage-20261214}
           resources:
             requests: {cpu: 100m, memory: 128Mi}
             limits: {cpu: "1", memory: 512Mi}
@@ -140,15 +140,17 @@ spec:
             - {name: tmp, mountPath: /tmp}
       containers:
         - name: router
-          # llm-router main 6934f67 (the merge of #223): the live bbb0897 plus #219 (provider-change notifications; smart-pools
-          # resync on every provider change), #221, #213 (tests), #225 (the usage plugin checks API keys itself, about once a
-          # minute while a key fails; optional setting usage.manualKeyChecks) and #226/#223 (Status page). #220 is already live.
-          # No storage migration. Relay publication 189094; archive
-          # sha256:b572892fc04abcd63fe45b08138311a41dcfa4fcd2f630d92366a0240900d439; see relay-router-main-6934f67-20261214.md.
+          # llm-router main 1c7b5ae (the merge of #239): the live 6934f67 plus #229 and #236 (Status trends), #231 (protocol
+          # capture), #238, #241 (test), #235 (pinned aliases; new API accounts default to exposeModels false), #237 (billing
+          # refusals take the key out of routing, rechecked after 15 min, 1 h, then every 6 h) and #239 (route usage).
+          # Storage migration: SQLite user_version 7 to 8, five new route_usage tables and a run sidecar
+          # /data/router.sqlite-run-<uuid>; existing tables are untouched. Relay publication 190446; archive
+          # sha256:93f2af552e9d4b6efdabe8f7e7175715d46c83690cc26aac0659a921be5c0d22; see relay-router-main-1c7b5ae-20261214.md.
           # Rollback: revert this change (the previous image
-          # registry.chifor.me/llm-router/router@sha256:9f05612e6804f37ac00fef4def0cdb86deeffe5f3800a05140349dadf9c96ed6, source bbb0897).
-          # The previous image starts on what this one writes, usage.manualKeyChecks included (it ignores the setting).
-          image: registry.chifor.me/llm-router/router@sha256:376f22817018e375adedaa64f9d6d4e328c0c501781329675a807b272a2a67bf
+          # registry.chifor.me/llm-router/router@sha256:376f22817018e375adedaa64f9d6d4e328c0c501781329675a807b272a2a67bf, source 6934f67).
+          # Staged: the previous image starts and serves on the v8 data and sets user_version back to 7; no restore is needed.
+          # Restore any pinned route (#235 targetModel) first: the previous image drops the field.
+          image: registry.chifor.me/llm-router/router@sha256:b55093e303df8102aa3c53e69045ad7dc2daf4950e0d7c98c94cd48553d35bc6
           imagePullPolicy: IfNotPresent
           workingDir: /app
           command: [node, dist/apps/router/main.js]

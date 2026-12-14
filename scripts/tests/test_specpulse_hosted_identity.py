@@ -4,6 +4,7 @@ test_manifest_paths.py proves the path is discovered and builds; it would still 
 Google Secret, lost a prune protection, exposed port 9000 or weakened a container's security context.
 PyYAML is the runner's system package, as for the other manifest tests.
 """
+import copy
 import pathlib
 import unittest
 
@@ -27,8 +28,11 @@ def objects():
     return kust["resources"], out
 
 
-# Phase 1 admits NOBODY to the identity pods (ports 8080 and 9000). Later phases extend this list in their own PRs.
-IDENTITY_INGRESS_ALLOWLIST = []
+# The identity layer admits only the edge proxy (phase 3), on 8080 (never 9000). The install and app layers add their
+# own grants (test_specpulse_hosted_phase2.py checks all layers together). Later phases extend this list in their PRs.
+EDGE_PROXY_SOURCE = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "edge"}},
+                     "podSelector": {"matchLabels": {"app.kubernetes.io/name": "edge-proxy"}}}
+IDENTITY_INGRESS_ALLOWLIST = [{"from": [EDGE_PROXY_SOURCE], "ports": [{"protocol": "TCP", "port": 8080}]}]
 
 
 def selects(selector, labels):
@@ -113,9 +117,60 @@ class IdentityLayer(unittest.TestCase):
     def identity_labels(self):
         return self.find("Deployment", "identity")["spec"]["template"]["metadata"]["labels"]
 
-    def test_no_policy_in_the_layer_admits_anyone_to_identity(self):
+    def extra_grants(self, objs):
+        return [g[0] for g in ingress_grants_to(objs, self.identity_labels()) if g[1] not in IDENTITY_INGRESS_ALLOWLIST]
+
+    def test_no_policy_in_the_layer_admits_anyone_but_the_edge_proxy_to_identity(self):
         grants = ingress_grants_to([d for _, d in self.objs], self.identity_labels())
         self.assertEqual([g for g in grants if g[1] not in IDENTITY_INGRESS_ALLOWLIST], [])
+        self.assertEqual([g[0] for g in grants], ["identity-from-edge"])
+
+    def keycloak_env_problems(self, deployment):
+        """What a Keycloak container that ingress reaches must not carry (plan, "Bootstrap retirement"): logs above
+        error level (event logs carry sign-in data that the edge's log filters never see), an HTTP access log, or
+        the bootstrap admin, by env, envFrom or argument."""
+        problems = []
+        for c in deployment["spec"]["template"]["spec"]["containers"]:
+            env = {e["name"]: e for e in c.get("env") or []}
+            if (env.get("KC_LOG_LEVEL") or {}).get("value") != "error":
+                problems.append(f"{c['name']}: KC_LOG_LEVEL is not error")
+            if (env.get("KC_HTTP_ACCESS_LOG_ENABLED") or {}).get("value") != "false":
+                problems.append(f"{c['name']}: KC_HTTP_ACCESS_LOG_ENABLED is not false")
+            problems += [f"{c['name']}: {n}" for n in env if n.startswith("KC_BOOTSTRAP")]
+            if c.get("envFrom"):
+                problems.append(f"{c['name']}: envFrom")
+            problems += [f"{c['name']}: argument {a}" for a in (c.get("args") or []) + (c.get("command") or [])
+                         if "bootstrap" in str(a).lower()]
+            refs = [e["valueFrom"]["secretKeyRef"]["name"] for e in env.values()
+                    if "secretKeyRef" in (e.get("valueFrom") or {})]
+            problems += [f"{c['name']}: Secret {r}" for r in refs if r != "sp-identity-pg-app"]
+        return problems
+
+    def test_keycloak_behind_the_edge_runs_retired_and_quiet(self):
+        """Phase 3 admits the edge proxy to 8080 (identity-from-edge), so the bootstrap retirement (#2361) must hold:
+        error-level logging, no HTTP access log, and no bootstrap variables or Secret."""
+        self.assertIn("identity-from-edge", [g[0] for g in ingress_grants_to([d for _, d in self.objs],
+                                                                            self.identity_labels())])
+        dep = self.find("Deployment", "identity")
+        self.assertEqual(self.keycloak_env_problems(dep), [])
+        for mutate in (lambda env: env.append({"name": "KC_BOOTSTRAP_ADMIN_CLIENT_ID", "value": "sp-install"}),
+                       lambda env: next(e for e in env if e["name"] == "KC_LOG_LEVEL").update(value="info"),
+                       lambda env: env.remove(next(e for e in env if e["name"] == "KC_HTTP_ACCESS_LOG_ENABLED")),
+                       lambda env: env.append({"name": "X", "valueFrom": {"secretKeyRef": {"name": "sp-bootstrap",
+                                                                                           "key": "secret"}}})):
+            changed = copy.deepcopy(dep)
+            mutate(changed["spec"]["template"]["spec"]["containers"][0]["env"])
+            self.assertNotEqual(self.keycloak_env_problems(changed), [])
+
+    def test_the_edge_grant_needs_the_namespace_the_pod_label_and_port_8080(self):
+        objs = [d for _, d in self.objs]
+        for mutate in (lambda r: r["from"][0].pop("podSelector"), lambda r: r["from"][0].pop("namespaceSelector"),
+                       lambda r: r["ports"][0].update(port=9000), lambda r: r.pop("ports"),
+                       lambda r: r["from"][0]["podSelector"]["matchLabels"].update({"app.kubernetes.io/name": "x"})):
+            changed = copy.deepcopy(objs)
+            pol = next(d for d in changed if d["metadata"]["name"] == "identity-from-edge")
+            mutate(pol["spec"]["ingress"][0])
+            self.assertEqual(self.extra_grants(changed), ["identity-from-edge"])
 
     def test_the_ingress_check_catches_an_extra_grant(self):
         """Negative fixture: a second policy (empty selector, or Cilium) that admits 8080 must fail the check."""
@@ -128,20 +183,19 @@ class IdentityLayer(unittest.TestCase):
                      "spec": {"endpointSelector": {"matchLabels": {"app.kubernetes.io/name": "identity"}},
                               "ingress": [{"fromEntities": ["cluster"]}]}}
         for extra in (extra_np, extra_cnp):
-            grants = ingress_grants_to(objs + [extra], labels)
-            self.assertEqual([g[0] for g in grants], [extra["metadata"]["name"]], extra["kind"])
+            self.assertEqual(self.extra_grants(objs + [extra]), [extra["metadata"]["name"]], extra["kind"])
         # Multi-rule form: top-level `specs` only, no `spec`.
         extra_specs = {"kind": "CiliumNetworkPolicy", "metadata": {"name": "extra-specs"},
                        "specs": [{"endpointSelector": {"matchLabels": {"app.kubernetes.io/name": "identity"}},
                                   "ingress": [{"fromEntities": ["cluster"]}]}]}
-        self.assertEqual([g[0] for g in ingress_grants_to(objs + [extra_specs], labels)], ["extra-specs"])
+        self.assertEqual(self.extra_grants(objs + [extra_specs]), ["extra-specs"])
         extra_clusterwide = {"kind": "CiliumClusterwideNetworkPolicy", "metadata": {"name": "extra-cw"},
                              "specs": [{"endpointSelector": {}, "ingress": [{"fromEntities": ["world"]}]}]}
-        self.assertEqual([g[0] for g in ingress_grants_to(objs + [extra_clusterwide], labels)], ["extra-cw"])
+        self.assertEqual(self.extra_grants(objs + [extra_clusterwide]), ["extra-cw"])
         # A policy that selects other pods (the CNPG instances) is not an identity grant.
         other = {"kind": "NetworkPolicy", "metadata": {"name": "other"},
                  "spec": {"podSelector": {"matchLabels": {"cnpg.io/cluster": "x"}}, "ingress": [{}]}}
-        self.assertEqual(ingress_grants_to(objs + [other], labels), [])
+        self.assertEqual(ingress_grants_to(objs + [other], labels), ingress_grants_to(objs, labels))
 
     def test_identity_ingress_is_empty_and_cnpg_selectors_hold(self):
         ident = self.find("NetworkPolicy", "identity")["spec"]

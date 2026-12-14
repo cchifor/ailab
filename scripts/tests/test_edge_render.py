@@ -6,6 +6,7 @@ What Caddy then DOES with the rendered config is tested by scripts/tests/edge_ru
 """
 import copy
 import pathlib
+import re
 import sys
 import unittest
 
@@ -32,6 +33,10 @@ INTENDED = {
     # new (2026-12-11, ADR 0046): pi-web, Access-gated in the tunnel like dsh; its cloudflared route is in today's
     # manifest (apps/edge/cloudflared.yaml), not in the October fixture.
     "pi": "new",
+    # new (2026-12-14, plans/2026-12-14-specpulse-hosted-signin.md): hosted SpecPulse at specpulse.ai and its
+    # Keycloak at auth.specpulse.ai, staged unpublished (publish: false, no cloudflared route until phase 4).
+    "specpulse-ai": "new",
+    "specpulse-ai-auth": "new",
 }
 # cloudflared hostnames the registry deliberately does not carry.
 DROPPED = {
@@ -48,6 +53,25 @@ def committed():
 def raw():
     with open(render.REGISTRY, encoding="utf-8") as f:
         return yaml.safe_load(f)
+
+
+def cloudflared_ingress():
+    """The connector's ingress rules as committed (cloudflared.yaml, ConfigMap cloudflared-config)."""
+    docs = yaml.safe_load_all((ROOT / "kubernetes/apps/apps/edge/cloudflared.yaml").read_text(encoding="utf-8"))
+    cm = next(d for d in docs if isinstance(d, dict) and d.get("kind") == "ConfigMap"
+              and d["metadata"]["name"] == "cloudflared-config")
+    return yaml.safe_load(cm["data"]["config.yaml"])["ingress"]
+
+
+def zoned(reg, hid="ex-apex", zone="example.net", name="@", cert_dir="/certs-example", **fields):
+    """`reg` with a second zone and a public tunnel host in it (a copy of router, without the cluster tier)."""
+    reg["zones"].setdefault(zone, {"cert_dir": cert_dir, "certificate": cert_dir.strip("/")})
+    h = copy.deepcopy(reg["hosts"]["router"])
+    for k in ("cluster_access", "cluster_dns"):
+        h.pop(k, None)
+    h.update(zone=zone, name=name, edge="tunnel", backend={"url": f"http://{hid}.svc:80"}, **fields)
+    reg["hosts"][hid] = h
+    return reg
 
 
 class RegistrySchema(unittest.TestCase):
@@ -102,7 +126,10 @@ class RegistrySchema(unittest.TestCase):
         self.assert_rejected(lambda r: r["hosts"]["router"].update(cluster_access="yes"),
                              "cluster_access: must be a bool")
         reg = raw()
-        self.assertEqual(sorted(n for n, h in reg["hosts"].items() if h.get("cluster_access")), ["relay", "router"])
+        self.assertEqual(sorted(n for n, h in reg["hosts"].items() if h.get("cluster_access")),
+                         ["relay", "router", "specpulse-ai", "specpulse-ai-auth"])
+        # pinned on the nodes: router and relay only (the specpulse.ai names are aliased by their two pods)
+        self.assertEqual(sorted(n for n, h in reg["hosts"].items() if h.get("cluster_dns")), ["relay", "router"])
 
     def test_cluster_access_needs_lan_dns(self):
         self.assert_rejected(lambda r: r["hosts"]["router"].update(lan_dns=False), "needs lan_dns: true")
@@ -190,6 +217,583 @@ class RegistrySchema(unittest.TestCase):
         self.assert_rejected(lambda r: r["hosts"].update({"Bad_Name": copy.deepcopy(r["hosts"]["router"])}), "invalid DNS label")
 
 
+class ZonesAndPublish(unittest.TestCase):
+    """Hosts keyed by stable ids in several zones; publish: false as a staging state (ADR 0040, 2026-12-14)."""
+
+    def assert_rejected(self, reg, fragment):
+        errors = render.validate(reg)
+        self.assertTrue(any(fragment in e for e in errors), f"expected {fragment!r} in {errors}")
+
+    def test_fqdn_defaults_to_the_id_in_the_default_zone(self):
+        reg = zoned(committed())
+        self.assertEqual(render.fqdn(reg, "router"), "router.chifor.me")
+        self.assertEqual(render.fqdn(reg, "ex-apex"), "example.net")
+        reg["hosts"]["ex-apex"]["name"] = "a.b"
+        self.assertEqual(render.fqdn(reg, "ex-apex"), "a.b.example.net")
+        reg["hosts"]["router"]["name"] = "llm"
+        self.assertEqual(render.fqdn(reg, "router"), "llm.chifor.me")
+
+    def test_a_zoned_host_is_valid(self):
+        self.assertEqual(render.validate(zoned(raw())), [])
+        self.assertEqual(render.validate(zoned(raw(), hid="ex-auth", name="auth")), [])
+
+    def test_zone_and_name_are_checked(self):
+        self.assert_rejected(zoned(raw(), zone="nope.net") | {"zones": raw()["zones"]}, "is not in zones")
+        for bad in ("", "Auth", "-a", "a..b", "a_b", 5):
+            self.assert_rejected(zoned(raw(), name=bad), "@ (the zone apex) or dot-separated DNS labels")
+
+    def test_resolved_names_are_unique(self):
+        reg = raw()
+        reg["hosts"]["llm"] = copy.deepcopy(reg["hosts"]["router"])
+        reg["hosts"]["llm"]["name"] = "router"
+        self.assert_rejected(reg, "router.chifor.me is also hosts.router")
+        reg = zoned(zoned(raw()), hid="ex-two")  # two hosts at the same apex
+        self.assert_rejected(reg, "example.net is also hosts.ex-apex")
+        reg = raw()
+        reg["hosts"]["router"].update(zone="chifor.me", name="relay")
+        self.assert_rejected(reg, "relay.chifor.me is also hosts.")
+
+    def test_no_host_at_the_direct_target(self):
+        reg = raw()
+        reg["hosts"]["router"]["name"] = "@"
+        self.assert_rejected(reg, "is the direct_target")
+
+    def test_zones_shape(self):
+        z = lambda d, c="c": {"cert_dir": d, "certificate": c}  # noqa: E731
+        for zones, fragment in (({}, "a non-empty mapping"),
+                                ({"example.net": z("/c")}, "the default zone 'chifor.me' is not in zones"),
+                                ({"chifor.me": z("/certs"), "a.chifor.me": z("/c2", "c2")}, "nested"),
+                                ({"chifor.me": z("/certs"), "example.net": z("/certs", "c2")}, "the same cert_dir"),
+                                ({"chifor.me": z("/certs"), "example.net": z("/c2")}, "the same certificate"),
+                                ({"chifor.me": z("certs")}, "an absolute path"),
+                                ({"chifor.me": z("/certs", "Edge_Wildcard")}, "cert-manager Certificate"),
+                                ({"chifor.me": dict(z("/certs"), x=1)}, "exactly {cert_dir, certificate}"),
+                                ({"chifor.me": {"cert_dir": "/certs"}}, "exactly {cert_dir, certificate}"),
+                                ({"chifor.me": z("/certs"), "localhost": z("/c", "c2")}, "not a DNS zone name")):
+            reg = raw()
+            reg["zones"] = zones
+            self.assert_rejected(reg, fragment)
+
+    def test_direct_target_is_a_zone_apex(self):
+        reg = raw()
+        reg["direct_target"] = "edge.chifor.me"
+        self.assert_rejected(reg, "direct_target")
+
+    def test_publish_false_is_refused_unless_pinned_to_the_tunnel(self):
+        for edge in ("direct", "default", None):
+            reg = zoned(raw(), publish=False)
+            if edge is None:
+                reg["hosts"]["ex-apex"].pop("edge")
+            else:
+                reg["hosts"]["ex-apex"]["edge"] = edge
+            self.assert_rejected(reg, "publish: false needs edge: tunnel")
+        reg = raw()
+        reg["hosts"]["router"]["publish"] = False  # edge: default
+        self.assert_rejected(reg, "publish: false needs edge: tunnel")
+        self.assertEqual(render.validate(zoned(raw(), publish=False)), [])
+        self.assert_rejected(zoned(raw(), publish="no"), "publish: must be a bool")
+
+    def test_tunnel_only_names_refuse_every_other_edge(self):
+        def moved(hid):
+            # the rule follows the name, not the id: the same host under another id
+            reg = raw()
+            reg["hosts"]["renamed-id"] = reg["hosts"].pop(hid)
+            return reg
+        for hid, fqdn_name in (("specpulse-ai", "specpulse.ai"), ("specpulse-ai-auth", "auth.specpulse.ai")):
+            self.assertEqual(render.fqdn(committed(), hid), fqdn_name)
+            for change in ({"edge": "direct"}, {"edge": "default"}, {"exposure": "private"}, {}):
+                reg = moved(hid)
+                h = reg["hosts"]["renamed-id"]
+                h.update(change)
+                if change.get("exposure") == "private" or not change:
+                    h.pop("edge")
+                self.assert_rejected(reg, f"{fqdn_name} is tunnel-only")
+                # published or not
+                h.pop("publish")
+                self.assert_rejected(reg, f"{fqdn_name} is tunnel-only")
+            self.assertEqual(render.validate(moved(hid)), [])
+            reg = moved(hid)
+            reg["hosts"]["renamed-id"].pop("publish")  # phase 4: published, still in the tunnel
+            self.assertEqual(render.validate(reg), [])
+
+    def test_cluster_dns_needs_cluster_access(self):
+        reg = raw()
+        reg["hosts"]["router"]["cluster_access"] = False
+        self.assert_rejected(reg, "cluster_dns needs cluster_access: true")
+        reg = raw()
+        reg["hosts"]["router"]["cluster_dns"] = "yes"
+        self.assert_rejected(reg, "cluster_dns: must be a bool")
+
+    def test_route_targets(self):
+        reg = raw()
+        reg["hosts"]["id"]["routes"][0]["to"] = "404"
+        self.assertEqual(render.validate(reg), [])
+        for bad in (404, "403", "ftp://x"):
+            reg["hosts"]["id"]["routes"][0]["to"] = bad
+            self.assert_rejected(reg, 'default, "404" or scheme://host[:port]')
+
+    def test_forwarded_port_is_typed_and_needs_an_upstream(self):
+        reg = raw()
+        reg["hosts"]["router"]["backend"]["forwarded_port"] = "yes"
+        self.assert_rejected(reg, "forwarded_port: must be a bool")
+        reg = raw()
+        reg["hosts"]["edge-canary"]["backend"]["forwarded_port"] = True
+        self.assert_rejected(reg, "forwarded_port: needs an upstream url")
+
+    def test_no_store_is_typed(self):
+        reg = raw()
+        reg["hosts"]["router"]["backend"]["no_store"] = "yes"
+        self.assert_rejected(reg, "no_store: must be a bool")
+
+    def test_smoke_lists(self):
+        reg = raw()
+        reg["hosts"]["router"]["smoke"] = [{"status": 200}, {"path": "/healthz?x=1", "status": 404}]
+        self.assertEqual(render.validate(reg), [])
+        for smoke, fragment in (([], "an empty list"),
+                                ([{"status": 200}, {"path": "/", "status": 404}], "one outcome per path"),
+                                ([{"path": "healthz", "status": 404}], "is not an origin-form path"),
+                                ([{"path": "/a b", "status": 404}], "is not an origin-form path"),
+                                ([{"path": "/", "status": "404"}], "statuses must be integers"),
+                                ([{"path": "/"}], "status or status_any")):
+            reg["hosts"]["router"]["smoke"] = smoke
+            self.assert_rejected(reg, fragment)
+
+
+HEX = "0123456789abcdef" * 2  # a customer realm's 32 hex digits
+SP_APP_HEALTH = ["/healthz", "/healthz/", "/HEALTHZ", "/Healthz/live", "/healthz/x/y"]
+SP_APP_ROUTES = ["/", "/login", "/signup", "/auth/go", "/auth/ready", "/auth/start", "/auth/callback", "/logout",
+                 "/theme.css", "/static/app.js", "/sets/k1", "/changes", "/contributors", "/iterations",
+                 "/validation/x", "/runs/r1", "/settings/a", "/preferences/theme", "/api/v1/commands/logout",
+                 "/api/v1/x", "/ui/assets/a.js", "/modules/m.js", "/plugins", "/extensions/slug",
+                 "/healthzx", "/x/healthz", "/healthz.json"]
+SP_AUTH_ALLOWED = [f"/realms/{r}/{p}" for r in ("sp-login", f"sp-{HEX}") for p in (
+    ".well-known/openid-configuration", "protocol/openid-connect/auth", "protocol/openid-connect/token",
+    "protocol/openid-connect/certs", "protocol/openid-connect/userinfo", "protocol/openid-connect/logout",
+    "protocol/openid-connect/logout/logout-confirm", "login-actions/authenticate", "login-actions/first-broker-login",
+    "login-actions/required-action", "broker/after-first-broker-login")] + [
+    "/realms/sp-login/broker/google/login", "/realms/sp-login/broker/google/endpoint",
+    f"/realms/sp-{HEX}/broker/central/login", f"/realms/sp-{HEX}/broker/central/endpoint",
+    f"/realms/sp-{HEX}/broker/central/endpoint/logout_response", "/resources/abc12/login/keycloak.v2/css/styles.css"]
+SP_AUTH_REFUSED = [
+    "/", "/realms/master/.well-known/openid-configuration", "/realms/master/protocol/openid-connect/auth",
+    "/realms/master/", "/admin/master/console/", "/admin/realms/sp-login", "/admin/", "/realms/sp-login/account",
+    "/realms/sp-login/account/", f"/realms/sp-{HEX}/account", "/realms/sp-login",
+    "/realms/sp-login/protocol/openid-connect/token/introspect", "/realms/sp-login/protocol/openid-connect/revoke",
+    "/realms/sp-login/protocol/openid-connect/auth/device", "/realms/sp-login/protocol/openid-connect/login-status-iframe.html",
+    "/realms/sp-login/protocol/saml", "/realms/sp-login/clients-registrations/openid-connect",
+    "/realms/sp-login/.well-known/openid-configuration/", "/realms/sp-login/.well-known/uma2-configuration",
+    "/realms/sp-login/broker/central/login", f"/realms/sp-{HEX}/broker/google/login",
+    "/realms/sp-login/broker/google/link", f"/realms/sp-{HEX}/broker/central/endpoint/x",
+    "/realms/sp-login/broker/after-post-broker-login", "/realms/sp-login/login-actions/",
+    "/realms/sp-login/login-actions/authenticate/x", f"/realms/sp-{HEX.upper()}/.well-known/openid-configuration",
+    f"/realms/sp-{HEX[:31]}/.well-known/openid-configuration", f"/realms/sp-{HEX}0/.well-known/openid-configuration",
+    "/realms/sp-loginx/.well-known/openid-configuration", "/realms/xsp-login/.well-known/openid-configuration",
+    "/REALMS/sp-login/.well-known/openid-configuration", "/realms/sp-login/.well-known/openid-configurationx",
+    "/health", "/health/ready", "/metrics", "/q/health", "/q/metrics", "/js/keycloak.js", "/robots.txt",
+    "/realms/sp-login/protocol/openid-connect/logout/backchannel-logout"]
+# raw request targets uri_guard refuses before any route (the dot segments and encoded separators)
+SP_GUARDED = ["/./healthz", "/x/../healthz", "/healthz;x", "/healthz%2f", "/%2e/healthz",
+              "/realms/sp-login/../master/.well-known/openid-configuration",
+              "/realms/sp-login/%2e%2e/master/.well-known/openid-configuration",
+              "/realms/sp-login/%2E%2E/master/", "/realms/sp-login%2f..%2fmaster/", "/realms/sp-login;x/",
+              "/realms/sp-login/%252e%252e/master/", "/resources/..%5cadmin", "/resources/%2e%2e/admin/"]
+
+
+class SpecpulseHosts(unittest.TestCase):
+    """specpulse.ai and auth.specpulse.ai (plans/2026-12-14-specpulse-hosted-signin.md, phase 3): staged
+    unpublished in the tunnel, the app's health endpoint refused, Keycloak behind an anchored allowlist."""
+
+    def setUp(self):
+        self.reg = committed()
+
+    def route(self, hid, path):
+        """The `to` of the first route matching the decoded path, else routes_default (Caddy's handle order)."""
+        h = self.reg["hosts"][hid]
+        for r in h["routes"]:
+            if re.search(r["match"]["path_regexp"], path):
+                return r["to"]
+        return "404" if h["routes_default"] == "404" else "default"
+
+    def test_the_staged_shape(self):
+        for hid, fq, url in (("specpulse-ai", "specpulse.ai", "http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000"),
+                             ("specpulse-ai-auth", "auth.specpulse.ai", "http://identity.specpulse-hosted.svc.cluster.local:8080")):
+            h = self.reg["hosts"][hid]
+            self.assertEqual(render.fqdn(self.reg, hid), fq)
+            self.assertEqual({k: h.get(k) for k in ("exposure", "edge", "auth", "access_gated", "cluster_access",
+                                                     "cluster_dns", "lan_dns", "publish", "uri_guard")},
+                             {"exposure": "public", "edge": "tunnel", "auth": "native", "access_gated": False,
+                              "cluster_access": True, "cluster_dns": None, "lan_dns": True, "publish": False,
+                              "uri_guard": True}, hid)
+            self.assertEqual(h["backend"], {"url": url, "forwarded_port": True, "no_store": True}, hid)
+            self.assertNotIn("restricted_paths", h)
+
+    def test_unpublished_in_every_switch_position(self):
+        for force in (False, True):
+            for default in ("tunnel", "direct"):
+                reg = committed()
+                reg["force_tunnel"], reg["edge_default"] = force, default
+                self.assertEqual(render.validate(raw() | {"force_tunnel": force, "edge_default": default}), [])
+                recs = render.dns_records(reg)
+                self.assertNotIn("specpulse-ai", recs)
+                self.assertNotIn("specpulse-ai-auth", recs)
+                self.assertEqual(render.effective_mode(reg, "specpulse-ai"), "tunnel")
+                text = render.render_all(reg)
+                start = text.index("http://:8080 {")
+                tunnel = text[start:text.index("\n}\n", start)]
+                self.assertNotIn("specpulse.ai", tunnel)
+                self.assertNotIn("specpulse-hosted", tunnel)
+                site = text[text.index("https://specpulse.ai:8443"):]
+                site = site[:site.index("\n}\n")]
+                self.assertEqual(site.count("respond @not_lan_or_cluster 403"), 2)  # never served to the WAN
+
+    def test_cloudflared_has_no_route_for_them(self):
+        text = (ROOT / "kubernetes/apps/apps/edge/cloudflared.yaml").read_text(encoding="utf-8")
+        self.assertNotIn("specpulse.ai", text)
+        self.assertEqual(render.connector_route_problems(self.reg, cloudflared_ingress()), [])
+
+    def test_the_connector_check_refuses_any_route_to_an_unpublished_name(self):
+        reg, ingress = committed(), cloudflared_ingress()
+        # a host the connector routes straight to its backend today, unpublished: its route is refused
+        reg["hosts"]["router"]["publish"] = False
+        problems = render.connector_route_problems(reg, ingress)
+        self.assertEqual(len([p for p in problems if "router.chifor.me" in p]), 1, problems)
+        self.assertIn("-> http://llm-router-edge.llm-router.svc.cluster.local:80", problems[0])
+        # the staged names: an exact route, a wildcard, or a catch-all past the proxy (a backend, the proxy's
+        # direct listener, a look-alike of its tunnel Service)
+        reg = committed()
+        for rule in ({"hostname": "specpulse.ai", "service": "http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000"},
+                     {"hostname": "*.specpulse.ai", "service": "http://x.svc:80"},
+                     {"hostname": "AUTH.specpulse.ai", "service": "http://identity.specpulse-hosted.svc.cluster.local:8080"},
+                     {"hostname": "specpulse.ai", "service": "https://edge-proxy.edge.svc.cluster.local:443"},
+                     {"hostname": "specpulse.ai", "service": "http://edge-proxy-tunnel.edge.svc.cluster.local:8081"},
+                     {"hostname": "specpulse.ai", "service": "http://edge-proxy-tunnel.edge.svc.cluster.local.evil:8080"},
+                     {"service": "http://x.svc:80"},
+                     # cloudflared's other catch-alls, and names with a trailing dot or in another case
+                     {"hostname": "", "service": "http://x.svc:80"},
+                     {"hostname": "*", "service": "http://x.svc:80"},
+                     {"hostname": " * ", "service": "http://x.svc:80"},
+                     {"hostname": "specpulse.ai.", "service": "http://x.svc:80"},
+                     {"hostname": "Auth.SpecPulse.AI.", "service": "http://x.svc:80"},
+                     {"hostname": "*.specpulse.ai.", "service": "http://x.svc:80"}):
+            self.assertNotEqual(render.connector_route_problems(reg, ingress[:-1] + [rule]), [], rule)
+        # a fixed status, the proxy's tunnel listener (which answers 404 for an unpublished name: the runtime
+        # fixture's tunnel cases), and another zone's names
+        for rule in ({"hostname": "specpulse.ai", "service": "http_status:404"}, {"service": "http_status:404"},
+                     {"hostname": "specpulse.ai", "service": render.TUNNEL_LISTENER},
+                     {"service": render.TUNNEL_LISTENER},
+                     {"hostname": "", "service": "http_status:404"}, {"hostname": "*", "service": render.TUNNEL_LISTENER},
+                     {"hostname": "specpulse.ai.", "service": render.TUNNEL_LISTENER},
+                     {"hostname": "other.specpulse.ai.example", "service": "http://x.svc:80"},
+                     {"hostname": "*.chifor.me", "service": "http://x.svc:80"}):
+            self.assertEqual(render.connector_route_problems(reg, ingress[:-1] + [rule]), [], rule)
+        self.assertEqual(render.TUNNEL_LISTENER, "http://edge-proxy-tunnel.edge.svc.cluster.local:8080")
+        svc = (ROOT / "kubernetes/apps/apps/edge/proxy/services.yaml").read_text(encoding="utf-8")
+        self.assertIn("name: edge-proxy-tunnel", svc)
+        self.assertIn("{ name: tunnel, port: 8080, targetPort: tunnel, protocol: TCP }", svc)
+
+    def test_the_app_health_endpoint_is_refused_first(self):
+        h = self.reg["hosts"]["specpulse-ai"]
+        self.assertEqual(h["routes"][0]["to"], "404")
+        self.assertEqual(h["routes_default"], "backend")
+        for path in SP_APP_HEALTH:
+            self.assertEqual(self.route("specpulse-ai", path), "404", path)
+        for path in SP_APP_ROUTES:
+            self.assertEqual(self.route("specpulse-ai", path), "default", path)
+        body = "\n".join(render._host_body(self.reg, "specpulse-ai", "direct", None))
+        self.assertLess(body.index("respond @uri_unsafe 404"), body.index("handle @rt_specpulse_ai_0 {"))
+        self.assertLess(body.index("handle @rt_specpulse_ai_0 {\n\t\t\t\t\trespond 404"), body.index("reverse_proxy"))
+
+    def test_the_identity_allowlist(self):
+        self.assertEqual(self.reg["hosts"]["specpulse-ai-auth"]["routes_default"], "404")
+        for r in self.reg["hosts"]["specpulse-ai-auth"]["routes"]:
+            self.assertTrue(r["match"]["path_regexp"].startswith("^/"), r)  # anchored
+            self.assertEqual(r["to"], "default", r)
+        for path in SP_AUTH_ALLOWED:
+            self.assertEqual(self.route("specpulse-ai-auth", path), "default", path)
+        for path in SP_AUTH_REFUSED:
+            self.assertEqual(self.route("specpulse-ai-auth", path), "404", path)
+
+    def test_uri_guard_refuses_dot_segments_and_encoded_separators(self):
+        for target in SP_GUARDED:
+            self.assertTrue(re.search(render.URI_GUARD, target), target)
+        for target in ["/healthz?x=..", "/auth/callback?state=a%2Fb", "/realms/sp-login/protocol/openid-connect/auth?"
+                       "redirect_uri=https%3A%2F%2Fspecpulse.ai%2Fauth%2Fcallback&state=s"]:
+            self.assertFalse(re.search(render.URI_GUARD, target), target)  # the query is not the path
+
+    def test_forwarded_headers(self):
+        for hid in ("specpulse-ai", "specpulse-ai-auth"):
+            body = "\n".join(render._host_body(self.reg, hid, "direct", None))
+            self.assertEqual(body.count("reverse_proxy"), body.count("header_up X-Forwarded-Port 443"), hid)
+            self.assertNotIn("header_up Host", body)  # Host preserved: plain-HTTP upstreams keep the client's
+        upstream = self.reg  # the shared snippet: overwritten, never appended
+        text = render.render(upstream)
+        snippet = text[text.index("(edge_upstream) {"):]
+        snippet = snippet[:snippet.index("\n}\n")]
+        for line in ("header_up X-Forwarded-For {client_ip}", "header_up X-Forwarded-Proto https",
+                     "header_up X-Forwarded-Host {host}", "header_up X-Real-IP {client_ip}"):
+            self.assertIn(line, snippet)
+
+
+class Certificates(unittest.TestCase):
+    """Each registry zone's certificate is issued, mounted where the reloader (and, for the base pair, the Caddyfile)
+    reads it, reloaded, probed for each name it serves, and alerted on; and no other zone's pair can hold back the
+    base pair (*.chifor.me): not its layer, not its mount, not its site."""
+
+    def setUp(self):
+        self.reg = committed()
+        docs = yaml.safe_load_all((ROOT / "kubernetes/apps/apps/edge/proxy/daemonset.yaml").read_text(encoding="utf-8"))
+        ds = next(d for d in docs if isinstance(d, dict) and d.get("kind") == "DaemonSet")
+        self.pod = ds["spec"]["template"]["spec"]
+        self.containers = {c["name"]: c for c in self.pod["containers"]}
+
+    def env(self, container):
+        return {e["name"]: e["value"] for e in self.containers[container].get("env") or []}
+
+    def certificates(self):
+        out = {}
+        files = [ROOT / "kubernetes/apps/apps/edge/proxy/certificate.yaml",
+                 *sorted((ROOT / "kubernetes/apps/apps/edge/certificates").glob("*.yaml"))]
+        for f in files:
+            for d in yaml.safe_load_all(f.read_text(encoding="utf-8")):
+                if isinstance(d, dict) and d.get("kind") == "Certificate":
+                    out[d["metadata"]["name"]] = (f, d)
+        return out
+
+    def in_zone(self, zone):
+        return [render.fqdn(self.reg, n) for n in sorted(self.reg["hosts"]) if render.zone_of(self.reg, n) == zone]
+
+    def test_every_zone_has_a_certificate_covering_its_hosts(self):
+        certs = self.certificates()
+        self.assertEqual(set(certs), {z["certificate"] for z in self.reg["zones"].values()},
+                         "an edge Certificate no registry zone serves, or a zone without one")
+        for zone, z in self.reg["zones"].items():
+            f, c = certs[z["certificate"]]
+            self.assertEqual(c["metadata"]["namespace"], "edge")
+            self.assertEqual(c["spec"]["secretName"], f"{z['certificate']}-tls")
+            self.assertEqual(c["spec"]["issuerRef"], {"name": "letsencrypt-cloudflare", "kind": "ClusterIssuer",
+                                                      "group": "cert-manager.io"})
+            self.assertEqual(c["spec"]["privateKey"]["rotationPolicy"], "Always")
+            names = c["spec"]["dnsNames"]
+            for host in self.in_zone(zone):
+                self.assertTrue(host in names or f"*.{host.split('.', 1)[1]}" in names, f"{host} not covered by {names}")
+            # another zone's certificate issues in its own layer, which nothing depends on
+            self.assertEqual(f.parent.name, "proxy" if zone == self.reg["zone"] else "certificates", zone)
+
+    def test_the_certificate_layer_is_independent(self):
+        layer = yaml.safe_load((ROOT / "kubernetes/apps/clusters/ai/edge-certificates.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(layer["spec"]["path"], "./kubernetes/apps/apps/edge/certificates")
+        self.assertIs(layer["spec"]["wait"], True)
+        self.assertEqual({d["name"] for d in layer["spec"]["dependsOn"]}, {"apps", "cert-manager-config"})
+        proxy = yaml.safe_load((ROOT / "kubernetes/apps/clusters/ai/edge-proxy.yaml").read_text(encoding="utf-8"))
+        self.assertEqual({d["name"] for d in proxy["spec"]["dependsOn"]}, {"apps"})
+        # nothing waits for a first issuance in another zone: no Flux Kustomization depends on this layer
+        for f in sorted((ROOT / "kubernetes/apps/clusters/ai").glob("*.yaml")):
+            for d in yaml.safe_load_all(f.read_text(encoding="utf-8")):
+                if isinstance(d, dict) and d.get("kind") == "Kustomization":
+                    deps = {x.get("name") for x in (d.get("spec") or {}).get("dependsOn") or []}
+                    self.assertNotIn("edge-certificates", deps, f.name)
+        d = ROOT / "kubernetes/apps/apps/edge/certificates"
+        kz = yaml.safe_load((d / "kustomization.yaml").read_text(encoding="utf-8"))
+        self.assertEqual(sorted(kz["resources"]), sorted(p.name for p in d.glob("*.yaml") if p.name != "kustomization.yaml"))
+
+    def test_every_zone_pair_is_mounted_and_reloaded(self):
+        volumes = {v["name"]: v for v in self.pod["volumes"]}
+        by_secret = {v["secret"]["secretName"]: n for n, v in volumes.items() if "secret" in v}
+        reloader = self.env("cert-reloader")
+        self.assertEqual(set(reloader["CERT_PAIRS"].split()),
+                         {f"{z['certificate']}={z['cert_dir']}" for z in self.reg["zones"].values()})
+        base = self.reg["zones"][self.reg["zone"]]["certificate"]
+        self.assertEqual(reloader["BASE_CERTIFICATE"], base)
+        self.assertEqual(reloader["STAGED_DIR"], render.STAGED_DIR)
+        caddyfile = render.OUTPUT.read_text(encoding="utf-8")
+        sites = render.render_sites(self.reg)
+        for zone, z in self.reg["zones"].items():
+            vol = by_secret[f"{z['certificate']}-tls"]
+            self.assertEqual(volumes[vol]["secret"].get("defaultMode"), 0o440, zone)
+            self.assertNotIn("items", volumes[vol]["secret"], zone)  # the whole Secret: a renewal swaps both files
+            mounted_in = {c for c, spec in self.containers.items() if vol in {m["name"] for m in spec["volumeMounts"]}}
+            for c in mounted_in:
+                m = next(m for m in self.containers[c]["volumeMounts"] if m["name"] == vol)
+                self.assertEqual(m["mountPath"], z["cert_dir"], (zone, c))
+                self.assertIs(m["readOnly"], True, (zone, c))
+                self.assertNotIn("subPath", m, (zone, c))
+            if zone == self.reg["zone"]:
+                # the base pair: required, and read by Caddy from its mount, as it always was
+                self.assertNotIn("optional", volumes[vol]["secret"])
+                self.assertEqual(mounted_in, {"caddy", "cert-reloader"})
+                self.assertIn(f"\ttls {z['cert_dir']}/tls.crt {z['cert_dir']}/tls.key\n", caddyfile)
+            else:
+                # another zone's pair: optional, read only by the reloader; Caddy reads the staged copy, from the
+                # zone's own site file, which the Caddyfile does not contain
+                self.assertIs(volumes[vol]["secret"].get("optional"), True, zone)
+                self.assertEqual(mounted_in, {"cert-reloader"}, zone)
+                self.assertNotIn(z["cert_dir"], caddyfile, zone)
+                pem = f"{render.STAGED_DIR}/{z['certificate']}.pem"
+                self.assertIn(f"\ttls {pem} {pem}\n", sites[render.site_file(self.reg, zone)], zone)
+                for host in self.in_zone(zone):
+                    self.assertNotIn(f"https://{host}:8443", caddyfile, host)
+        # the staged copies: in memory (private keys), read-only for Caddy, never in the probe
+        self.assertEqual(volumes["certs-staged"], {"name": "certs-staged",
+                                                   "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}})
+        staged = {c: next((m for m in spec["volumeMounts"] if m["name"] == "certs-staged"), None)
+                  for c, spec in self.containers.items()}
+        self.assertEqual(staged["caddy"], {"name": "certs-staged", "mountPath": render.STAGED_DIR, "readOnly": True})
+        self.assertEqual(staged["cert-reloader"], {"name": "certs-staged", "mountPath": render.STAGED_DIR})
+        self.assertIsNone(staged["cert-probe"])
+        # the probe reads what Caddy serves, never the files
+        self.assertEqual({m["name"] for m in self.containers["cert-probe"]["volumeMounts"]}, {"caddyfile", "config"})
+
+    def test_other_zones_are_imported_only_through_the_staged_pointers(self):
+        caddyfile = render.OUTPUT.read_text(encoding="utf-8")
+        self.assertEqual(caddyfile.count("\nimport "), 1)
+        self.assertIn(f"\n{render.SITE_IMPORT}\n", caddyfile)  # top level, a glob: no pointer, no site
+        self.assertTrue(render.SITE_IMPORT.endswith("/sites/*.caddy"))
+        # the site files are generated, current, in the ConfigMap, and nothing else in the directory is a site
+        d = render.OUTPUT.parent
+        sites = render.render_sites(self.reg)
+        self.assertEqual(set(sites), {render.site_file(self.reg, z) for z in self.reg["zones"] if z != self.reg["zone"]})
+        self.assertEqual({p.name for p in d.glob("site-*.caddy")}, set(sites))
+        for name, text in sites.items():
+            self.assertEqual((d / name).read_text(encoding="utf-8"), text, f"run `just edge-render` and commit {name}")
+            self.assertNotIn("\nimport /", text)  # a site imports snippets only, never another file
+        kz = yaml.safe_load((d / "kustomization.yaml").read_text(encoding="utf-8"))
+        gen = next(g for g in kz["configMapGenerator"] if g["name"] == "edge-proxy-caddy")
+        self.assertEqual(set(gen["files"]), {"Caddyfile", "cert-reloader.sh", "cert-probe.sh", *sites})
+        # the reloader activates exactly these: a pointer to SITES_SRC/site-<certificate>.caddy, SITES_SRC being
+        # where the ConfigMap is mounted
+        script = (d / "cert-reloader.sh").read_text(encoding="utf-8")
+        self.assertIn('SITES_SRC="${SITES_SRC:-/etc/caddy}"', script)
+        self.assertIn('echo "import $SITES_SRC/site-$cert.caddy"', script)
+        mounts = {m["name"]: m["mountPath"] for m in self.containers["cert-reloader"]["volumeMounts"]}
+        self.assertEqual(mounts["caddyfile"], "/etc/caddy")
+
+    def test_each_site_file_names_its_hosts_as_the_reloader_reads_them(self):
+        # cert-reloader.sh site_names() takes the zone's names from the first `https://... {` line, each written
+        # `https://<name>:8443`, and refuses to stage a pair that does not cover all of them
+        reg = committed()
+        for fname, text in render.render_sites(reg, None).items():
+            zone = next(z for z, v in reg["zones"].items() if f"site-{v['certificate']}.caddy" == fname)
+            line = next(ln for ln in text.splitlines() if re.match(r"^https://.* \{$", ln))
+            got = [a.strip() for a in line[:-2].split(",")]
+            want = [f"https://{render.fqdn(reg, h)}:8443" for h in reg["hosts"] if render.zone_of(reg, h) == zone]
+            self.assertEqual(sorted(got), sorted(want), fname)
+            for a in got:
+                self.assertRegex(a, r"^https://[^:/ ]+:8443$")
+        sh = (ROOT / "kubernetes/apps/apps/edge/proxy/cert-reloader.sh").read_text(encoding="utf-8")
+        self.assertIn('elif ! names_ok "$WORK/$cert.pem" "$(site_names "$cert")"; then', sh)
+        self.assertIn("tls_server_name %s", sh)
+        self.assertIn("tls_trust_pool file %s/trust.pem", sh)
+
+    def test_the_base_pair_must_cover_every_default_zone_host(self):
+        # the Caddyfile's one `# base-names:` line, which cert-reloader.sh base_names() reads, lists exactly the
+        # default zone's hosts; the reloader refuses a new base pair that does not cover each
+        for reg in (committed(), zoned(committed())):
+            text = render.render(reg)
+            lines = [ln for ln in text.splitlines() if ln.startswith(render.BASE_NAMES_MARK)]
+            self.assertEqual(len(lines), 1)
+            want = sorted(render.fqdn(reg, h) for h in reg["hosts"] if render.zone_of(reg, h) == reg["zone"])
+            self.assertEqual(sorted(lines[0][len(render.BASE_NAMES_MARK):].split(" ")), want)
+            self.assertIn("router.chifor.me", want)
+            self.assertNotIn("specpulse.ai", want)
+        self.assertEqual(render.BASE_NAMES_MARK, "# base-names: ")
+        sh = (ROOT / "kubernetes/apps/apps/edge/proxy/cert-reloader.sh").read_text(encoding="utf-8")
+        self.assertIn("sed -n 's/^# base-names: //p' \"$CONFIG\"", sh)
+        self.assertIn('elif ! names_ok "$WORK/$cert.pem" "$(base_names)"; then', sh)
+
+    def test_check_refuses_a_site_file_the_registry_does_not_render(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            args = ["--out", str(d / "Caddyfile"), "--dns-out", str(d / "dns.json"),
+                    "--lan-hosts-out", str(d / "lan.json")]
+            self.assertEqual(render.main(args), 0)
+            self.assertEqual(render.main(args + ["--check"]), 0)
+            (d / "site-retired.caddy").write_text("https://old.example:8443 {\n}\n", encoding="utf-8")
+            self.assertEqual(render.main(args + ["--check"]), 1)
+            self.assertEqual(render.main(args), 0)  # a render removes it
+            self.assertFalse((d / "site-retired.caddy").exists())
+            self.assertEqual(render.main(args + ["--check"]), 0)
+
+    def test_every_certificate_is_probed_by_the_names_it_serves(self):
+        snis = self.env("cert-probe")["PROBE_SNIS"].split()
+        self.assertNotIn("PROBE_SNI", self.env("cert-probe"))
+        hosts = {render.fqdn(self.reg, n) for n in self.reg["hosts"]}
+        self.assertEqual(set(snis) - hosts, set(), "a probe name that is not a registry host")
+        for zone in self.reg["zones"]:
+            if zone == self.reg["zone"]:
+                self.assertIn("edge-canary.chifor.me", snis)
+            else:  # each name its site lists: a selection gone wrong for one of them shows
+                self.assertEqual(set(self.in_zone(zone)) - set(snis), set(), zone)
+
+    def test_the_expiry_alert_names_every_certificate(self):
+        doc = yaml.safe_load((ROOT / "kubernetes/apps/infrastructure/monitoring/edge-proxy-rules.yaml").read_text(encoding="utf-8"))
+        rule = next(r for g in doc["spec"]["groups"] for r in g["rules"] if r.get("alert") == "EdgeCertExpiringSoon")
+        m = re.search(r'exported_namespace="edge",name=~"([^"]+)"', rule["expr"])
+        self.assertEqual(set(m.group(1).split("|")), {z["certificate"] for z in self.reg["zones"].values()})
+
+
+class SmokeOutput(unittest.TestCase):
+    """smoke.py prints no query or fragment of a smoke path or a redirect, and still asserts on the whole value."""
+
+    def run_smoke(self, location, path, contains):
+        import contextlib
+        import io
+        from unittest import mock
+        import smoke
+
+        class Resp:
+            status = 302
+
+            def read(self, n):
+                return b""
+
+            def getheader(self, k):
+                return location if k == "Location" else None
+
+        class Conn:
+            def __init__(self, *a, **kw):
+                pass
+
+            def request(self, *a, **kw):
+                self.path = a[1]
+
+            def getresponse(self):
+                return Resp()
+
+            def close(self):
+                pass
+
+        reg = committed()
+        reg["hosts"] = {"router": dict(reg["hosts"]["router"], smoke=[{"status": 302, "path": path,
+                                                                       "location_contains": contains}])}
+        out = io.StringIO()
+        with mock.patch.object(smoke, "PinnedHTTPS", Conn), mock.patch.object(smoke.render, "load", lambda: reg), \
+                contextlib.redirect_stdout(out):
+            smoke.main(["--insecure"])
+        return out.getvalue()
+
+    def test_no_query_or_fragment_is_printed(self):
+        loc = "https://auth.example/realms/x/protocol/openid-connect/auth?state=SMOKE-STATE-1a2b&code=SMOKE-CODE-3c4d#frag=SMOKE-FRAG-5e6f"
+        out = self.run_smoke(loc, "/auth/ready?token=SMOKE-PATH-7a8b#x=SMOKE-PFRAG-9c0d", "code=SMOKE-CODE-3c4d")
+        for sentinel in ("SMOKE-STATE", "SMOKE-CODE", "SMOKE-FRAG", "SMOKE-PATH", "SMOKE-PFRAG"):
+            self.assertNotIn(sentinel, out)
+        self.assertIn("ok   router.chifor.me/auth/ready?…", out)  # the assertion saw the whole Location
+        self.assertIn("-> https://auth.example/realms/x/protocol/openid-connect/auth?…", out)
+        # a failing assertion prints the cut Location too (the expected fragment is the committed registry's)
+        out = self.run_smoke(loc, "/p?token=SMOKE-PATH-7a8b", "code=SMOKE-OTHER-1111")
+        self.assertIn("FAIL router.chifor.me/p?…", out)
+        self.assertIn("[Location 'https://auth.example/realms/x/protocol/openid-connect/auth?…' lacks", out)
+        for sentinel in ("SMOKE-STATE", "SMOKE-CODE", "SMOKE-FRAG", "SMOKE-PATH"):
+            self.assertNotIn(sentinel, out)
+
+    def test_shown(self):
+        import smoke
+        self.assertEqual(smoke.shown("/a/b"), "/a/b")
+        self.assertEqual(smoke.shown("/a?b=1#c"), "/a?…")
+        self.assertEqual(smoke.shown("/a#c?d"), "/a?…")
+        self.assertEqual(smoke.shown("https://x/y"), "https://x/y")
+
+
 class EffectiveMode(unittest.TestCase):
     def test_default_follows_edge_default(self):
         reg = committed()
@@ -228,9 +832,36 @@ class DnsRecords(unittest.TestCase):
             for force in (False, True):
                 reg["edge_default"], reg["force_tunnel"] = default, force
                 recs = render.dns_records(reg)
-                self.assertEqual(set(recs), set(reg["hosts"]))
+                self.assertEqual(set(recs), {n for n in reg["hosts"] if render.published(reg, n)})
                 for name, rec in recs.items():
                     self.assertEqual(rec["mode"], render.effective_mode(reg, name), name)
+
+    def test_an_unpublished_host_has_no_record_in_any_variant(self):
+        reg = zoned(committed(), publish=False)
+        reg["hosts"]["ex-private"] = copy.deepcopy(reg["hosts"]["specpulse"]) | {"publish": False}
+        for default in ("tunnel", "direct"):
+            for force in (False, True):
+                reg["edge_default"], reg["force_tunnel"] = default, force
+                recs = render.dns_records(reg)
+                self.assertNotIn("ex-apex", recs)
+                self.assertNotIn("ex-private", recs)
+                self.assertIn("router", recs)
+
+    def test_zoned_records_carry_their_zone_and_name(self):
+        reg = zoned(committed())
+        recs = render.dns_records(reg)
+        self.assertEqual(recs["ex-apex"]["zone"], "example.net")
+        self.assertEqual(recs["ex-apex"]["fqdn"], "example.net")
+        # a host that declares neither keeps the record it had (dns.tf defaults name and zone)
+        self.assertNotIn("zone", recs["router"])
+        self.assertNotIn("fqdn", recs["router"])
+
+    def test_direct_records_target_direct_target_not_their_zone(self):
+        reg = zoned(committed())
+        reg["hosts"]["ex-apex"]["edge"] = "direct"
+        rec = render.dns_records(reg)["ex-apex"]
+        self.assertEqual((rec["type"], rec["content"], rec["proxied"]), ("CNAME", "chifor.me", False))
+        self.assertNotEqual(rec["content"], rec["fqdn"])  # never a CNAME to itself
 
     def test_force_tunnel_never_publishes_a_private_host(self):
         reg = committed()
@@ -279,7 +910,8 @@ class DnsRecords(unittest.TestCase):
                                   "--dns-out", str(d / "dns.json")])
                 self.assertEqual(rc, 1, bad)
             (d / "p.json").write_text('{"allow": []}', encoding="utf-8")
-            with mock.patch.object(render, "render", lambda reg, profile: "# fixture\n"):
+            with mock.patch.object(render, "render", lambda reg, profile: "# fixture\n"), \
+                    mock.patch.object(render, "render_sites", lambda reg, profile: {}):
                 rc = render.main(["--test-profile", str(d / "p.json"), "--out", str(d / "Caddyfile"),
                                   "--dns-out", str(d / "dns.json")])
             self.assertEqual(rc, 0)
@@ -315,18 +947,57 @@ class DnsRecords(unittest.TestCase):
         self.assertIn('local.edge_dns.binding_sha256 == sha256("${local.edge_registry}\\n${jsonencode(local.edge_dns.records)}")', guard)
         self.assertIn("setsubtract(keys(local.edge_dns.records), local.edge_registry_hosts)", guard)
         self.assertIn("setsubtract(local.edge_registry_hosts, keys(local.edge_dns.records))", guard)
-        self.assertEqual(guard.count("precondition {"), 4)
-        # the same four on every record too: a `-target` plan prunes an output with no resource ancestors
+        self.assertEqual(guard.count("precondition {"), 5)
+        # the same on every record too: a `-target` plan prunes an output with no resource ancestors. Guard 6 is
+        # per record there (each.key, not a loop), test_dns_tf_publishes_only_published_hosts_in_their_zones
         resource = tf[tf.index('resource "cloudflare_dns_record" "edge"'):]
         for line in [ln.strip() for ln in guard.splitlines() if ln.strip().startswith(("condition", "&& length"))]:
-            self.assertIn(line, resource)
-        self.assertEqual(resource.count("precondition {"), 6)
-        # a direct record needs a DNS-only apex (read, never managed here)
+            if line != "condition = alltrue([for k, r in local.edge_dns.records :":
+                self.assertIn(line, resource)
+        self.assertEqual(resource.count("precondition {"), 9)
+        # a direct record needs a DNS-only direct target (read, never managed here)
         self.assertIn('data "cloudflare_dns_records" "apex"', tf)
+        self.assertIn("name    = { exact = local.direct_target }", tf)
         self.assertIn('each.value.mode != "direct" || local.apex_direct_ok', resource)
         # no second implementation of the mode rule, and no warn-only check block
         for word in ("edge_default", "force_tunnel", "check \""):
             self.assertNotIn(word, tf)
+
+    def test_dns_tf_publishes_only_published_hosts_in_their_zones(self):
+        tf = (ROOT / "kubernetes/infra/cloudflare/dns.tf").read_text(encoding="utf-8")
+        resource = tf[tf.index('resource "cloudflare_dns_record" "edge"'):]
+        # the expected set is the published hosts (publish defaults to true, as in render.published)
+        self.assertIn("edge_registry_hosts = [for k, h in yamldecode(local.edge_registry).hosts : k if try(h.publish, true)]",
+                      tf)
+        # and each record checks it itself, so a `-target` plan of an unpublished record fails too
+        self.assertIn("condition     = contains(local.edge_registry_hosts, each.key)", resource)
+        # zones: the module's map, the record's own zone and name, defaulting to what they were before zones
+        self.assertIn('"chifor.me"    = var.zone_id', tf)
+        self.assertIn('"specpulse.ai" = "d1529cf706dc047f91da5c71abe722f6"', tf)
+        self.assertIn("zone_id = local.edge_zone_ids[try(each.value.zone, local.edge_dns.zone)]", resource)
+        self.assertIn('name    = try(each.value.fqdn, "${each.key}.${local.edge_dns.zone}")', resource)
+        self.assertIn("contains(keys(local.edge_zone_ids), try(r.zone, local.edge_dns.zone))", resource)
+        # the direct target is not the zone, and never the record's own name (no CNAME to itself)
+        self.assertIn('direct_target = "chifor.me"', tf)
+        self.assertIn("each.value.content == local.direct_target", resource)
+        self.assertIn('try(each.value.fqdn, "${each.key}.${local.edge_dns.zone}") != local.direct_target', resource)
+        self.assertNotIn("each.value.content == local.edge_dns.zone", resource)
+        # guard 6: each record's zone and name are the registry's, derived in the module (as zone_of and fqdn),
+        # on the output and on the record; scripts/tests/cloudflare_dns_guards.py runs it against forged artifacts
+        self.assertIn('zone = try(h.zone, local.edge_registry_doc.zone)', tf)
+        self.assertIn('fqdn = (try(h.name, k) == "@" ? try(h.zone, local.edge_registry_doc.zone)', tf)
+        self.assertIn('} if try(h.publish, true)', tf)
+        output = tf[tf.index('output "edge_dns_artifact"'):tf.index('resource "cloudflare_dns_record" "edge"')]
+        self.assertIn("try(local.edge_expected_names[k].fqdn, null) == try(r.fqdn, \"${k}.${local.edge_dns.zone}\")",
+                      output)
+        self.assertIn("try(local.edge_expected_names[each.key].fqdn, null) == try(each.value.fqdn, "
+                      "\"${each.key}.${local.edge_dns.zone}\")", resource)
+        self.assertIn("try(local.edge_expected_names[each.key].zone, null) == try(each.value.zone, local.edge_dns.zone)",
+                      resource)
+        reg = committed()
+        self.assertEqual(reg["direct_target"], "chifor.me")
+        self.assertEqual(set(reg["zones"]) - {"chifor.me", "specpulse.ai"}, set(),
+                         "a registry zone with no zone id in dns.tf local.edge_zone_ids")
 
 
 class LanHosts(unittest.TestCase):
@@ -342,19 +1013,40 @@ class LanHosts(unittest.TestCase):
         reg = committed()
         doc = json.loads(render.render_lan_hosts(reg))
         self.assertEqual(doc["vip"], reg["vip"])
-        want = sorted(f"{n}.{reg['zone']}" for n, h in reg["hosts"].items() if h["lan_dns"])
+        want = sorted(render.fqdn(reg, n) for n, h in reg["hosts"].items() if h["lan_dns"])
         self.assertEqual(doc["hosts"], want)
         self.assertIn(f"router.{reg['zone']}", doc["hosts"])
-        self.assertTrue(all(not h["lan_dns"] for n, h in reg["hosts"].items() if f"{n}.{reg['zone']}" not in doc["hosts"]))
+        self.assertTrue(all(not h["lan_dns"] for n, h in reg["hosts"].items() if render.fqdn(reg, n) not in doc["hosts"]))
 
-    def test_cluster_hosts_are_exactly_the_cluster_access_hosts_and_a_subset(self):
+    def test_cluster_hosts_are_exactly_the_cluster_dns_hosts_and_a_subset(self):
         import json
         reg = committed()
         doc = json.loads(render.render_lan_hosts(reg))
-        want = sorted(f"{n}.{reg['zone']}" for n, h in reg["hosts"].items() if h.get("cluster_access"))
+        want = sorted(render.fqdn(reg, n) for n, h in reg["hosts"].items() if h.get("cluster_dns"))
         self.assertEqual(doc["cluster_hosts"], want)
+        # what the two Talos modules read (extraHostEntries): unchanged since the 2026-12-08 amendment
         self.assertEqual(want, ["relay.chifor.me", "router.chifor.me"])
-        self.assertTrue(set(doc["cluster_hosts"]) <= set(doc["hosts"]))
+        self.assertTrue(set(doc["cluster_hosts"]) <= set(doc["cluster_access_hosts"]) <= set(doc["hosts"]))
+        self.assertEqual(doc["cluster_access_hosts"],
+                         sorted(render.fqdn(reg, n) for n, h in reg["hosts"].items() if h.get("cluster_access")))
+
+    def test_admission_without_pinning_leaves_the_node_entries_alone(self):
+        import json
+        reg = zoned(committed(), cluster_access=True)
+        before = json.loads(render.render_lan_hosts(committed()))
+        doc = json.loads(render.render_lan_hosts(reg))
+        self.assertEqual(doc["cluster_hosts"], before["cluster_hosts"])
+        self.assertIn("example.net", doc["cluster_access_hosts"])
+        self.assertIn("example.net", doc["hosts"])
+        self.assertEqual(doc["hosts"], sorted(doc["hosts"]))
+
+    def test_talos_modules_read_only_vip_and_cluster_hosts(self):
+        # cluster_access_hosts and the zoned names must not reach the node host entries
+        for tf in ("kubernetes/infra/talos.tf", "kubernetes/infra/agent-nodes/talos.tf"):
+            text = (ROOT / tf).read_text(encoding="utf-8")
+            self.assertIn("lan-hosts.json", text, tf)
+            self.assertIn(".cluster_hosts", text, tf)
+            self.assertNotIn("cluster_access_hosts", text, tf)
 
     def test_check_fails_when_the_file_is_stale(self):
         import tempfile
@@ -384,9 +1076,10 @@ class Parity(unittest.TestCase):
 
     def test_same_hostnames(self):
         frozen = set(self.by_host())
-        ours = {f"{n}.chifor.me" for n in self.reg["hosts"]}
+        ids = {render.fqdn(self.reg, n): n for n in self.reg["hosts"]}
+        ours = set(ids)
         self.assertEqual(sorted(frozen - ours - set(DROPPED)), [], "cloudflared hosts missing from the registry")
-        new = {h.split(".")[0] for h in ours - frozen}
+        new = {ids[h] for h in ours - frozen}
         self.assertEqual(sorted(new - {k for k, v in INTENDED.items() if v == "new"}), [],
                          "registry hosts with no cloudflared counterpart")
 
@@ -394,7 +1087,7 @@ class Parity(unittest.TestCase):
         for host, rules in self.by_host().items():
             if host in DROPPED:
                 continue
-            name = host.split(".")[0]
+            name = {render.fqdn(self.reg, n): n for n in self.reg["hosts"]}[host]
             h = self.reg["hosts"][name]
             default = [r for r in rules if "path" not in r]
             self.assertEqual(len(default), 1, host)
@@ -448,7 +1141,7 @@ class AutheliaRules(unittest.TestCase):
         for name, h in reg["hosts"].items():
             if h["auth"] != "authelia":
                 continue
-            fqdn = f"{name}.chifor.me"
+            fqdn = render.fqdn(reg, name)
             hits = [(i, r) for i, r in enumerate(rules) if fqdn in (r["domain"] if isinstance(r["domain"], list) else [r["domain"]])]
             self.assertEqual(len(hits), 2, f"{fqdn}: expected an allow and a deny rule, got {hits}")
             (i_allow, allow), (i_deny, deny) = hits
@@ -459,7 +1152,7 @@ class AutheliaRules(unittest.TestCase):
             self.assertNotIn("subject", deny, fqdn)
         listed = {d for r in rules for d in (r["domain"] if isinstance(r["domain"], list) else [r["domain"]])
                   if r.get("policy") == "deny"}
-        ours = {f"{n}.chifor.me" for n, h in reg["hosts"].items() if h["auth"] == "authelia"}
+        ours = {render.fqdn(reg, n) for n, h in reg["hosts"].items() if h["auth"] == "authelia"}
         self.assertEqual(listed, ours, "deny rules for hosts that are not authelia hosts in the registry")
 
 
@@ -467,18 +1160,23 @@ class Rendering(unittest.TestCase):
     def setUp(self):
         self.reg = committed()
         self.text = render.render(self.reg)
+        self.full = render.render_all(self.reg)  # with every site file: what Caddy serves once every pair is staged
 
     def test_deterministic(self):
         self.assertEqual(self.text, render.render(committed()))
+        self.assertEqual(self.full, render.render_all(committed()))
 
     def test_committed_caddyfile_is_current(self):
         self.assertEqual(render.OUTPUT.read_text(encoding="utf-8"), self.text,
                          "run `just edge-render` and commit the Caddyfile")
+        for name, text in render.render_sites(self.reg).items():
+            self.assertEqual((render.OUTPUT.parent / name).read_text(encoding="utf-8"), text,
+                             f"run `just edge-render` and commit {name}")
 
     def site(self, header):
-        start = self.text.index(header)
-        end = self.text.index("\n}\n", start)
-        return self.text[start:end]
+        start = self.full.index(header)
+        end = self.full.index("\n}\n", start)
+        return self.full[start:end]
 
     def test_tunnel_listener_has_no_private_or_unknown_backends(self):
         reg = copy.deepcopy(self.reg)
@@ -525,7 +1223,7 @@ class Rendering(unittest.TestCase):
     def test_trust_rules_use_the_tcp_peer(self):
         self.assertIn("@not_lan not remote_ip ", self.text)
         self.assertIn("@not_admin not remote_ip ", self.text)
-        self.assertNotIn("client_ip ", self.text.replace("{client_ip}", ""))
+        self.assertNotIn("client_ip ", self.full.replace("{client_ip}", ""))
 
     def test_source_tiers(self):
         import ipaddress
@@ -559,15 +1257,18 @@ class Rendering(unittest.TestCase):
             block = block[:block.index("\n\t\t}\n")]
             self.assertIn(f"respond {matcher} 403", block, name)
 
-    def test_cluster_tier_only_on_router_and_relay_direct_handlers(self):
-        direct = self.site("https://:8443 {")
-        self.assertIn("@not_lan_or_cluster not remote_ip ", direct)
-        self.assertTrue(direct[direct.index("@not_lan_or_cluster"):].split("\n")[0].endswith(" 10.244.0.0/16"))
+    def test_cluster_tier_only_on_the_cluster_access_direct_handlers(self):
+        sites = [self.site("https://:8443 {"), self.site("https://specpulse.ai:8443, https://auth.specpulse.ai:8443 {")]
+        for direct in sites:
+            self.assertIn("@not_lan_or_cluster not remote_ip ", direct)
+            self.assertTrue(direct[direct.index("@not_lan_or_cluster"):].split("\n")[0].endswith(" 10.244.0.0/16"))
         for name in sorted(self.reg["hosts"]):
             ident = name.replace("-", "_")
+            direct = sites[1] if render.zone_of(self.reg, name) == "specpulse.ai" else sites[0]
             block = direct[direct.index(f"handle @h_{ident} {{"):]
             block = block[:block.index("\n\t\t}\n")]
-            self.assertEqual("respond @not_lan_or_cluster 403" in block, name in ("router", "relay"), name)
+            self.assertEqual("respond @not_lan_or_cluster 403" in block,
+                             name in ("router", "relay", "specpulse-ai", "specpulse-ai-auth"), name)
         for name in ("sso", "git"):
             block = direct[direct.index(f"handle @h_{name} {{"):]
             self.assertNotIn("not_lan_or_cluster", block[:block.index("\n\t\t}\n")])
@@ -583,8 +1284,8 @@ class Rendering(unittest.TestCase):
             return t[:t.index("\n\t\t}\n")]
         reg = committed()
         base = copy.deepcopy(reg)
-        base["hosts"]["router"].pop("cluster_access")
-        base["hosts"]["relay"].pop("cluster_access")
+        for h in base["hosts"].values():
+            h.pop("cluster_access", None)
         self.assertEqual(handler(render.render(reg)), handler(render.render(base)))
         self.assertNotIn("not_lan_or_cluster", handler(render.render(reg)))
         # without any cluster_access host, no cluster matcher is written at all
@@ -595,11 +1296,93 @@ class Rendering(unittest.TestCase):
         reg["admin_sources"]["include"].append("10.1.2.0/24")
         self.assertTrue(any("not inside the LAN tier" in e for e in render.validate(reg)))
 
+    def test_each_zone_gets_its_own_direct_site_and_certificate(self):
+        reg = zoned(committed())
+        zoned(reg, hid="ex-auth", name="auth")
+        text = render.render(reg)
+        sites = render.render_sites(reg)
+        self.assertEqual(set(sites), {"site-certs-example.caddy", "site-specpulse-ai.caddy"})
+        site = sites["site-certs-example.caddy"]
+        self.assertIn("https://example.net:8443, https://auth.example.net:8443 {\n\ttls /certs-staged/certs-example.pem "
+                      "/certs-staged/certs-example.pem\n", site)
+        for host in ("example.net", "auth.example.net"):  # the Caddyfile itself has no :8443 site for the zone
+            self.assertNotIn(f"https://{host}:8443", text)
+        self.assertNotIn("/certs-example/", text + site)  # nor does anything Caddy reads name its mount
+        default = text[text.index("https://:8443 {"):]
+        default = default[:default.index("\n}\n")]
+        self.assertIn("\ttls /certs/tls.crt /certs/tls.key\n", default)
+        other = site[site.index("https://example.net:8443"):]
+        other = other[:other.index("\n}\n")]
+        self.assertNotIn("chifor.me", other)
+        for hdr in render.STRIP_ALWAYS + render.STRIP_DIRECT:
+            self.assertIn(f"request_header -{hdr}", other)
+        self.assertIn("respond @not_lan 403", other)  # tunnel-mode hosts keep the LAN gate on the direct listener
+
+    def test_a_zone_without_hosts_has_no_site(self):
+        reg = committed()
+        reg["zones"]["example.net"] = {"cert_dir": "/certs-example", "certificate": "example"}
+        self.assertEqual(render.render(reg), self.text)
+        self.assertEqual(render.render_sites(reg), render.render_sites(committed()))
+
+    def test_unpublished_hosts_are_unknown_on_the_tunnel_listener(self):
+        reg = zoned(committed(), publish=False)
+        for force in (False, True):
+            for default in ("tunnel", "direct"):
+                reg["force_tunnel"], reg["edge_default"] = force, default
+                text = render.render_all(reg)
+                start = text.index("http://:8080 {")
+                tunnel = text[start:text.index("\n}\n", start)]
+                self.assertNotIn("example.net", tunnel)
+                self.assertNotIn("ex-apex.svc", tunnel)
+                self.assertNotIn("h_ex_apex", tunnel)
+                direct = text[text.index("https://example.net:8443"):]
+                direct = direct[:direct.index("\n}\n")]
+                self.assertIn("respond @not_lan 403", direct)  # pinned to the tunnel: the LAN gate stays
+                redirect = text[text.index("http://:8081 {"):]
+                self.assertIn("example.net", redirect[:redirect.index("\n}\n")])
+
+    def test_route_to_404_answers_at_the_edge(self):
+        reg = committed()
+        reg["hosts"]["router"].update(routes=[{"match": {"path_regexp": "(?i)^/healthz(/.*)?$"}, "to": "404"}],
+                                      routes_default="backend")
+        body = "\n".join(render._host_body(reg, "router", "direct", None))
+        block = body[body.index("handle @rt_router_0 {"):]
+        block = block[:block.index("\t\t\t\t}")]
+        self.assertIn("respond 404", block)
+        self.assertNotIn("reverse_proxy", block)
+        rest = body[body.index("handle {"):]
+        self.assertIn("reverse_proxy http://llm-router", rest)
+
+    def test_forwarded_port_on_every_proxy_of_the_host(self):
+        reg = committed()
+        reg["hosts"]["id"]["backend"]["forwarded_port"] = True
+        body = "\n".join(render._host_body(reg, "id", "direct", None))
+        self.assertEqual(body.count("reverse_proxy"), body.count("header_up X-Forwarded-Port 443"))
+        self.assertGreater(body.count("reverse_proxy"), 1)
+        self.assertNotIn("X-Forwarded-Port", "\n".join(render._host_body(committed(), "id", "direct", None)))
+
+    def test_no_store_comes_first_and_keeps_the_upstreams_own(self):
+        # first in the host's route, before the source and path refusals, so the edge's own 403 and 404 carry it;
+        # `?` (deferred, only where the response has none) keeps an upstream's own Cache-Control
+        for hid in ("specpulse-ai", "specpulse-ai-auth"):
+            body = render._host_body(self.reg, hid, "direct", None)
+            self.assertEqual(body[1], '\t\t\t\theader ?Cache-Control "no-store"', hid)
+            self.assertEqual(sum("Cache-Control" in ln for ln in body), 1, hid)
+        hosts = [h for h, v in self.reg["hosts"].items() if v["backend"].get("no_store")]
+        self.assertEqual(sorted(hosts), ["specpulse-ai", "specpulse-ai-auth"])
+        self.assertNotIn("Cache-Control", "\n".join(render._host_body(self.reg, "router", "direct", None)))
+
     def test_log_redaction(self):
         # twice each: the site access logs AND the default logger, which carries http.log.error
         for h in render.LOG_REDACT:
             self.assertGreaterEqual(self.text.count(f"request>headers>{h} delete"), 2, h)
         self.assertIn("\tlog default {", self.text)
+        # sign-in data: the previous and next URLs (query included) and the session cookies
+        for field in ("request>headers>Referer", "resp_headers>Location", "request>headers>Cookie",
+                      "resp_headers>Set-Cookie"):
+            self.assertIn(field, render.LOG_DELETE)
+            self.assertEqual(self.text.count(f"\t\t\t\t{field} delete\n"), 2, field)
+        self.assertNotIn("log_credentials", self.text)
 
     def test_https_upstreams_send_the_public_host(self):
         direct = self.site("https://:8443 {")

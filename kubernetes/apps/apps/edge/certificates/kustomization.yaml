@@ -1,0 +1,9 @@
+apiVersion: kustomize.config.k8s.io/v1beta1
+kind: Kustomization
+# The edge proxy's certificates for the registry zones other than chifor.me (kubernetes/edge/hostnames.yaml
+# `zones`; ADR 0040, amendment 2026-12-14). Their own Flux Kustomization, clusters/ai/edge-certificates.yaml,
+# which nothing depends on: the proxy mounts these Secrets optionally and serves a zone only once its pair is
+# staged, so an issuance that does not complete never holds back the proxy or *.chifor.me.
+# *.chifor.me stays in ../proxy/certificate.yaml (moving it would prune and recreate a live certificate).
+resources:
+  - specpulse-ai.yaml

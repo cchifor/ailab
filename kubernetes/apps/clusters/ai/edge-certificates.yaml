@@ -1,0 +1,29 @@
+# The edge proxy's certificates other than *.chifor.me (kubernetes/apps/apps/edge/certificates; ADR 0040,
+# amendment 2026-12-14): a SEPARATE layer that NOTHING depends on, so a first issuance that does not complete (the
+# solver's token, the zone's DNS-01) leaves only this layer unready and never holds back edge-proxy, which serves
+# *.chifor.me. The proxy does not need these Secrets to exist: their mounts are optional, and a zone's site is
+# served only once cert-reloader.sh has validated and staged its pair (apps/edge/proxy/daemonset.yaml).
+#   - ORDER: after apps (the edge namespace) and cert-manager-config (the ClusterIssuer).
+#   - wait: true, so this layer's Ready says every Certificate here is Ready (kstatus reads its Ready condition):
+#     `flux get kustomizations edge-certificates` is the issuance signal, and EdgeCertNotLoaded with the
+#     cert-probe's failure for the zone's names are the proxy's (docs/runbooks/edge-ingress.md, Certificates).
+#   - DO NOT add it to edge-proxy's dependsOn: that would put every *.chifor.me change behind this zone's
+#     issuance again (scripts/tests/test_edge_render.py refuses it).
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: edge-certificates
+  namespace: flux-system
+spec:
+  interval: 1h
+  retryInterval: 2m
+  timeout: 15m # Let's Encrypt DNS-01: the TXT record, its propagation check, then the order (minutes)
+  dependsOn:
+    - name: apps
+    - name: cert-manager-config
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/apps/edge/certificates
+  prune: true
+  wait: true

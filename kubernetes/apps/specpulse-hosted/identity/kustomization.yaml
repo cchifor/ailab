@@ -1,6 +1,7 @@
 apiVersion: kustomize.config.k8s.io/v1beta1
 kind: Kustomization
-# Hosted SpecPulse, phase 1 (plans/2026-12-14-specpulse-hosted-signin.md): the identity half, with no ingress.
+# Hosted SpecPulse, phase 1 (plans/2026-12-14-specpulse-hosted-signin.md): the identity half. Its only ingress grant
+# here is the edge proxy's (phase 3); the install and app layers add their own.
 # Reconciled by the `specpulse-hosted-identity` Flux Kustomization (clusters/ai/specpulse-hosted.yaml). The app
 # (phase 2) lives in ../app under its own Kustomizations; nothing here may depend on it.
 resources:

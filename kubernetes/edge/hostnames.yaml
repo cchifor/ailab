@@ -1,5 +1,5 @@
-# Edge ingress registry: the single source of truth for every *.chifor.me web hostname the edge
-# serves (docs/standards/edge-ingress.md, ADR 0040). Edit THIS file, then `just edge-render`.
+# Edge ingress registry: the single source of truth for every web hostname the edge serves, in the
+# zones listed under `zones` (docs/standards/edge-ingress.md, ADR 0040). Edit THIS file, then `just edge-render`.
 #
 # Consumers:
 #   - scripts/edge/render.py   -> kubernetes/apps/apps/edge/proxy/Caddyfile (CI fails on drift)
@@ -12,25 +12,47 @@
 #   auth          native | authelia | none          (none = public content only)
 #   authelia_group                                   (auth: authelia only)
 #   access_gated  true when the host relies on Cloudflare Access while it is in tunnel mode
+#   zone, name    optional: the host's zone (one of `zones`, default `zone`) and its record name in it (default:
+#                 the host's id; `@` is the zone apex). The id is the stable key: Caddy matcher names,
+#                 dns-records.json and the OpenTofu resource address. Every resolved name is unique.
+#   publish       optional, default true. false: no Cloudflare record and no tunnel route (the tunnel listener
+#                 answers 404 for it), so only the direct listener's source tiers reach it. A staging state:
+#                 refused unless the host is pinned `edge: tunnel` (ADR 0040, amendment 2026-12-14)
 #   cluster_access  true admits the cluster tier (cluster_sources: the pod CIDR) on the direct listener,
 #                 besides the LAN; default false. Only for auth: native, non-access_gated, non-admin hosts
-#                 (no private host, no restricted_paths); the tunnel listener is unaffected (standard 5.3).
-#                 These hosts are also listed as cluster_hosts in lan-hosts.json, which the Talos node
-#                 host entries read (they point at the vip)
+#                 (no private host, no restricted_paths); the tunnel listener is unaffected (standard 5.3)
+#   cluster_dns   true pins the name to the vip for EVERY pod: listed as cluster_hosts in lan-hosts.json, which
+#                 the Talos node host entries read; default false, needs cluster_access. Without it no node pins
+#                 the name: a pod resolves it to the vip only by its own hostAliases. That is resolution, not
+#                 admission: any pod in the pod CIDR that sends the name to the vip is admitted
 #   lan_dns       the gateway serves a local A record -> vip (set once the LAN smoke passed)
 #   backend       url, or respond for a fixed answer; tls_insecure_skip_verify, tls_ca,
-#                 tls_server_name, host_header
+#                 tls_server_name, host_header; forwarded_port (adds X-Forwarded-Port: 443); no_store
+#                 (a response without Cache-Control gets `Cache-Control: no-store`; an upstream's own is kept)
 #   uri_guard     refuse dot segments, ';' and encoded dots/slashes/backslashes/percents in the raw path
-#   routes        ordered path rules; the first match wins: {match: {path_regexp: ...}, to: default|<url>}
+#   routes        ordered path rules; the first match wins: {match: {path_regexp: ...}, to: default|"404"|<url>}
+#                 ("404" answers at the edge; path_regexp sees the decoded path with repeated slashes merged)
 #   routes_default  backend | 404 (what happens when routes are defined and none matched)
 #   restricted_paths  [{path_regexp: ..., exposure: access_gated | private}] (admin tier on the direct
 #                 listener; through the tunnel access_gated is served, Access gating it, private is 404)
-#   smoke         the expected anonymous outcome through the VIP from the LAN (scripts/edge/smoke.py)
+#   smoke         the expected anonymous outcome through the VIP from the LAN (scripts/edge/smoke.py), or a
+#                 list of them, each with an optional path (default /)
 #
 # Out of scope (unchanged): registry.chifor.me (DNS-only A to the zot LXC), the *-lan NodePorts,
 # trueswarm-admin (its own tunnel), strive.place (another Cloudflare account).
 version: 1
+# The default zone: a host without `zone` is <id>.chifor.me.
 zone: chifor.me
+# Every zone a host may name, with the certificate the direct listener serves for it: the cert-manager Certificate
+# edge/<certificate>, whose Secret <certificate>-tls kubernetes/apps/apps/edge/proxy/daemonset.yaml mounts at
+# cert_dir. The default zone's pair is the catch-all: no SNI, or a name no other zone lists.
+# kubernetes/infra/cloudflare/dns.tf maps each zone to its Cloudflare zone id.
+zones:
+  chifor.me: { cert_dir: /certs, certificate: edge-wildcard } # *.chifor.me (apps/edge/proxy)
+  specpulse.ai: { cert_dir: /certs-specpulse-ai, certificate: specpulse-ai } # its two names (apps/edge/certificates)
+# The direct-mode CNAME target, whatever a host's zone: the name whose A record the gateway's DDNS keeps on the WAN
+# address (a direct host at a zone apex would otherwise be a CNAME to itself).
+direct_target: chifor.me
 # Every host starts in the tunnel; hosts move to direct one at a time after verification (P6).
 edge_default: tunnel
 # Emergency switch: true sends every public host back to the tunnel, whatever its own pin.
@@ -128,6 +150,7 @@ hosts:
     exposure: public
     edge: default
     cluster_access: true
+    cluster_dns: true # every pod resolves it to the vip (Talos host entries)
     auth: native # llm-router bearer keys + Keycloak sign-in
     access_gated: false
     lan_dns: true
@@ -138,6 +161,7 @@ hosts:
     exposure: public
     edge: default
     cluster_access: true
+    cluster_dns: true # every pod resolves it to the vip (Talos host entries)
     auth: native # Relay owns browser and connector authentication
     access_gated: false
     lan_dns: true
@@ -349,6 +373,64 @@ hosts:
     lan_dns: true
     backend: { respond: "edge-canary ok peer={remote_host}" }
     smoke: { status: 200 }
+
+  # ---- public, zone specpulse.ai, the application's own login (tunnel-only) ----------------------
+  # Hosted SpecPulse (plans/2026-12-14-specpulse-hosted-signin.md, D6-D8): the app and its Keycloak, STAGED
+  # unpublished (publish: false: no Cloudflare record, no tunnel route) until phase 4. Meanwhile the LAN tier and the
+  # cluster tier reach them on the direct listener; the internet does not. The cluster tier is the whole pod CIDR.
+  # No node pins the names (cluster_access without cluster_dns), so a pod resolves them to the vip only by its own
+  # hostAliases: the app pod aliases both names, the Keycloak pod auth.specpulse.ai. That is how the two callers
+  # resolve them, not an access boundary: both hosts authenticate every request themselves. Tunnel-only by name
+  # (render.py TUNNEL_ONLY). Unrelated to `specpulse` (specpulse.chifor.me), the older private deployment.
+  specpulse-ai:
+    zone: specpulse.ai
+    name: "@"
+    exposure: public
+    edge: tunnel
+    publish: false
+    auth: native # the app's own sign-in, through auth.specpulse.ai
+    access_gated: false
+    cluster_access: true # the cluster tier; the app pod resolves the name by hostAliases
+    lan_dns: true
+    uri_guard: true
+    backend: { url: "http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000", forwarded_port: true, no_store: true }
+    routes:
+      # the app's health endpoint is the kubelet's, never the edge's: answered 404 here, before the app
+      - { match: { path_regexp: "(?i)^/healthz(/.*)?$" }, to: "404" }
+    routes_default: backend
+    smoke:
+      - { path: /, status: 303, location_contains: /login } # anonymous / redirects to the sign-in page
+      - { path: /healthz, status: 404 }
+  specpulse-ai-auth:
+    zone: specpulse.ai
+    name: auth
+    exposure: public
+    edge: tunnel
+    publish: false
+    auth: native # Keycloak; only the sign-in surface of realms sp-login and sp-<32 hex>
+    access_gated: false
+    cluster_access: true # the cluster tier; the app and Keycloak pods resolve it by hostAliases: discovery, token, certs, userinfo
+    lan_dns: true
+    uri_guard: true
+    backend: { url: "http://identity.specpulse-hosted.svc.cluster.local:8080", forwarded_port: true, no_store: true }
+    # An anchored allowlist; everything else is 404 at the edge: master, the admin and account consoles, other
+    # brokers, management, health and metrics. Paths are matched decoded, repeated slashes merged; uri_guard has
+    # refused dot segments and encoded separators first.
+    routes:
+      - { match: { path_regexp: "^/realms/(sp-login|sp-[0-9a-f]{32})/\\.well-known/openid-configuration$" }, to: default }
+      - match: { path_regexp: "^/realms/(sp-login|sp-[0-9a-f]{32})/protocol/openid-connect/(auth|token|certs|userinfo|logout|logout/logout-confirm)$" }
+        to: default
+      - { match: { path_regexp: "^/realms/(sp-login|sp-[0-9a-f]{32})/login-actions/[a-z-]+$" }, to: default }
+      - { match: { path_regexp: "^/realms/sp-login/broker/google/(login|endpoint)$" }, to: default }
+      - { match: { path_regexp: "^/realms/sp-[0-9a-f]{32}/broker/central/(login|endpoint|endpoint/logout_response)$" }, to: default }
+      - { match: { path_regexp: "^/realms/(sp-login|sp-[0-9a-f]{32})/broker/after-first-broker-login$" }, to: default }
+      - { match: { path_regexp: "^/resources/" }, to: default }
+    routes_default: "404"
+    smoke:
+      - { path: /, status: 404 }
+      - { path: /realms/master/.well-known/openid-configuration, status: 404 }
+      - { path: /admin/master/console/, status: 404 }
+      - { path: /realms/sp-login/.well-known/openid-configuration, status: 200 }
 
   # ---- private (LAN admin tier and the owner's VM only), the application's own login ----------
   specpulse:

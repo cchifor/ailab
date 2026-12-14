@@ -602,11 +602,11 @@ def cmd_backup(args):
                 proc = sh(["age", "-r", recipient, "-o", str(staging / "manifest.age")], 60, input=lib.json_compact(manifest), capture_output=True)
                 if proc.returncode:
                     return fail(["manifest-encrypt"])
-                codes = capture.verify_public(staging, artifacts)  # public-key only: this NEVER decrypts
+                codes = capture.verify_public(staging, artifacts, deadline)  # public-key only: this NEVER decrypts
                 if codes:
                     return fail(codes)
-                capture.publish(staging, final)
-                digest, _ = capture.sha256_file(final / "manifest.age")
+                digest, _ = capture.sha256_file(staging / "manifest.age", deadline)  # read under the deadline, BEFORE publication
+                capture.publish(staging, final, deadline)
                 say("PASS captured %s" % stamp, "MANIFEST-SHA256 %s" % digest,
                     "UNVERIFIED until the Drive read-back and a drill pass. Resume now: Keycloak first, then the app.")
                 return 0
@@ -754,22 +754,23 @@ def cmd_drill_up(args):
     if codes:
         return fail(sorted(set(codes)))
     base = manifest["baseline"]
-    if base["cluster"] != expected_cluster():
-        return fail(["manifest-cluster-mismatch"])
+    accepted = lib.parse_accepted_clusters(os.environ.get("SP_ACCEPTED_SOURCE_CLUSTERS", "").replace(",", "\n").replace(" ", "\n"))
+    if accepted is None:
+        return fail(["accepted-source-clusters-malformed"])
+    codes, which = lib.check_source_cluster(base["cluster"], expected_cluster(), accepted)
+    if codes:
+        return fail(codes)
+    say(which)
     # size the WHOLE pod before creating anything: real quantity parsing, some node must fit memory and ephemeral storage
     inv = manifest["inventory"]
     mib = 2**20
     big = sum(e.get("s", 0) for e in inv["customers"] if e["t"] == "f")
     ctl = sum(e.get("s", 0) for e in inv["control"] if e["t"] == "f")
-    pg_mib = max(512, int(manifest["pg"].get("pg_bytes", 0) * 3 / mib) + 512)  # database, indexes and WAL headroom
-    cust_mem = big < 256 * mib
-    cust_mib = max(256, int(big * 2 / mib) + 256)
-    ctl_mib = max(64, int(ctl * 2 / mib) + 64)
-    verify_mem = 512 + ctl_mib + 64 + (cust_mib if cust_mem else 0)
-    pg_mem = pg_mib + 1024
-    kc_mem, app_mem = 2048 + 256, 1024
-    need_mem = (pg_mem + verify_mem + kc_mem + app_mem + 128 + 64 + 256 + 8) * mib
-    need_eph = 0 if cust_mem else (cust_mib + 256) * mib
+    sizes, codes = lib.drill_sizing(big, ctl, manifest["pg"].get("pg_bytes", 0),
+                                    int(os.environ.get("SP_DRILL_MEM_CEILING_MIB", lib.DRILL_MEMORY_CEILING_MIB)))
+    if codes:
+        return fail(codes)
+    need_mem, need_eph = sizes["total"] * mib, 0
     nodes = [{"memory": n["status"]["allocatable"].get("memory", "0"),
               "ephemeral": n["status"]["allocatable"].get("ephemeral-storage", "0"),
               "schedulable": not n["spec"].get("unschedulable")}
@@ -789,9 +790,9 @@ def cmd_drill_up(args):
     apply(k, rest)
     pod_text, control_text = render(
         "drill-pod.yaml", RUN=run_id, DEADLINE=7200, CNPG_IMAGE=manifest["cnpg_image"], APP_IMAGE=manifest["app_image"],
-        KEYCLOAK_IMAGE=manifest["keycloak_image"], CUSTOMERS_MEDIUM="Memory" if cust_mem else "",
-        CUSTOMERS_LIMIT="%dMi" % cust_mib, PG_LIMIT="%dMi" % pg_mib, PG_MEM="%dMi" % pg_mem, CONTROL_LIMIT="%dMi" % ctl_mib,
-        VERIFY_MEM="%dMi" % verify_mem, EPHEMERAL="64Mi" if cust_mem else "%dMi" % (cust_mib + 256)).split("\n---\n", 1)
+        KEYCLOAK_IMAGE=manifest["keycloak_image"], CUSTOMERS_LIMIT="%dMi" % sizes["customers"],
+        PG_LIMIT="%dMi" % sizes["pg"], PG_MEM="%dMi" % sizes["pg_mem"], CONTROL_LIMIT="%dMi" % sizes["control"],
+        VERIFY_MEM="%dMi" % sizes["verify"]).split("\n---\n", 1)
     rec["pod_uid"] = create_exclusive(k, pod_text, DRILL)["metadata"]["uid"]
     write_json(RUN_DIR / "drill.json", rec)  # recorded at once: every later writable exec is checked against it
     create_exclusive(k, control_text, DRILL)
@@ -846,12 +847,17 @@ def cmd_drill_token(args):
     token = k.text("create", "token", "drill-client", "--duration=10m", ns=DRILL)
 
     def view(path):
-        return sh(["kubectl", "--context", k.context, "config", "view", "--minify", "--raw", "-o",
+        # --flatten inlines a `certificate-authority: <file>` as certificate-authority-data; --raw keeps it unredacted. The token
+        # above is injected separately and is never taken from this (flattened, possibly credential-bearing) view.
+        return sh(["kubectl", "--context", k.context, "config", "view", "--minify", "--raw", "--flatten", "-o",
                    "jsonpath={.clusters[0].cluster.%s}" % path], 30, capture_output=True, check=True).stdout.decode()
 
+    server, ca = view("server"), view("certificate-authority-data")
+    if not ca.strip():
+        return fail(["drill-ca-empty"])  # a credential that cannot verify the API server is never handed to the data client
     sys.stdout.write("apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster: {server: %s, certificate-authority-data: %s}\n"
                      "users:\n- name: u\n  user: {token: %s}\ncontexts:\n- name: drill\n  context: {cluster: c, user: u, namespace: %s}\n"
-                     "current-context: drill\n" % (view("server"), view("certificate-authority-data"), token, DRILL))
+                     "current-context: drill\n" % (server, ca, token, DRILL))
     return 0
 
 

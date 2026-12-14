@@ -2,7 +2,7 @@
 
 Everything here takes plain data (snapshots of cluster state, manifests, tar listings) and returns violation codes, never
 paths or content, so the callers can print the codes safely. The orchestration scripts feed it from kubectl; the tests
-feed it fixtures. See plans/2026-12-14-specpulse-hosted-phase25-backup-plan.md.
+feed it fixtures. The phase 2.5 plan ships in the follow-up part 2.
 """
 import hashlib
 import json
@@ -529,6 +529,25 @@ def parse_quantity(text):
     return int(num)
 
 
+# The drill pod is ALWAYS memory-backed (decrypted repositories and SQLite never touch node-local storage), so its size is bounded
+# by memory. A drill that would need more than this ceiling is REFUSED, never moved to disk. Override: SP_DRILL_MEM_CEILING_MIB.
+DRILL_MEMORY_CEILING_MIB = 32768
+
+
+def drill_sizing(customers_bytes, control_bytes, pg_bytes, ceiling_mib=DRILL_MEMORY_CEILING_MIB):
+    """(sizes in MiB, refusal codes). Every volume is memory-backed with a sizeLimit from the inventory, and the memory limits
+    are the sum of what the containers and their volumes hold."""
+    mib = 2**20
+    pg = max(512, int(pg_bytes * 3 / mib) + 512)  # database, indexes and WAL headroom
+    cust = max(256, int(customers_bytes * 2 / mib) + 256)
+    ctl = max(64, int(control_bytes * 2 / mib) + 64)
+    verify = 512 + ctl + 64 + cust  # the customers volume is memory: it counts against the verify container
+    pg_mem = pg + 1024
+    total = pg_mem + verify + (2048 + 256) + 1024 + 128 + 64 + 256 + 8
+    sizes = {"pg": pg, "customers": cust, "control": ctl, "verify": verify, "pg_mem": pg_mem, "total": total}
+    return sizes, (["drill-exceeds-memory-ceiling"] if total > ceiling_mib else [])
+
+
 def check_resources(nodes, need_memory, need_ephemeral):
     """nodes: [{"memory","ephemeral","schedulable"}] allocatable quantities. Some one schedulable node must fit the whole
     drill pod; otherwise refuse before creating anything."""
@@ -537,6 +556,29 @@ def check_resources(nodes, need_memory, need_ephemeral):
                 parse_quantity(n.get("ephemeral", "0")) >= need_ephemeral:
             return []
     return ["no-node-fits-the-drill-pod"]
+
+
+def check_source_cluster(manifest_cluster, current, accepted):
+    """(codes, PASS line). A set is drilled only if it came from THIS cluster or from one an owner commit listed in
+    `accepted-source-cluster-ids` (a rebuilt cluster has a new kube-system UID, so no earlier set could otherwise be drilled)."""
+    if manifest_cluster == current:
+        return [], "PASS source-cluster-current"
+    if manifest_cluster in accepted:
+        return [], "PASS source-cluster-accepted:" + manifest_cluster
+    return ["manifest-cluster-mismatch"], ""
+
+
+def parse_accepted_clusters(text):
+    """One UID per line, `#` comments and blank lines ignored; anything else is malformed (None), never guessed at."""
+    out = []
+    for raw in (text or "").splitlines():
+        line = raw.split("#", 1)[0].strip()
+        if not line:
+            continue
+        if not re.fullmatch(r"[A-Za-z0-9-]{8,64}", line):
+            return None
+        out.append(line)
+    return out
 
 
 def check_sops_records(records, stopped_sha):

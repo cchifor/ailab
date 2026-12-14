@@ -5,7 +5,7 @@
 #   decryptor  network-disabled; no kubeconfig, no checkout; the key is ingested ONCE into its tmpfs, then the clipboard is cleared
 #   tooling    kubectl, age (public key only), python; the kubeconfig read-only; the cluster identity is checked first
 # Every container that sees plaintext or the key gets: no log driver, memory-backed scratch, no core dumps.
-# plans/2026-12-14-specpulse-hosted-phase25-backup-plan.md
+# The phase 2.5 plan ships in the follow-up part 2.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
 
@@ -17,14 +17,19 @@ REPO="${SP_REPO:-$(git -C "$HERE" rev-parse --show-toplevel)}"
 LAYERS="kubernetes/apps/specpulse-hosted"
 RECIPIENTS="$REPO/$LAYERS/backup/recipients.txt"
 CLUSTER_ID_FILE="$REPO/$LAYERS/backup/cluster-id.txt"
+ACCEPTED_FILE="$REPO/$LAYERS/backup/accepted-source-cluster-ids"
 NET="sp-backup-net"
 SUBNET="10.251.77.0/24"
 KUBECONFIG_HOST="${SP_KUBECONFIG:-$HOME/.kube/config}"
 SOPS_IMAGE="ghcr.io/getsops/sops@sha256:c004663671f8443f08bcff4ee2f292468c7ce0faff3098aa3955028cc0d66672"
 RCLONE_IMAGE="rclone/rclone:1.76.1"
 RUN_ID="$(date -u +%Y%m%dT%H%M%S)-$$-${RANDOM}${RANDOM}"
+# Paths a trap may delete start EMPTY here, whatever the environment held: an exported STAGING is never honored. STAGING_MADE is
+# set only by the invocation that created that directory exclusively (mkdir without -p fails on an existing one).
+STAGING=""; STAGING_MADE=""
 DC="sp-dc-$RUN_ID"          # unique per run: a second run can never reuse or remove this run's containers
 DEC="sp-dec-$RUN_ID"
+TOOL="sp-tool-$RUN_ID"       # the admin tooling container (the capture runs in it): named, so a recovery can find and prove it gone
 # The containers run as the INVOKING user (the state and kubeconfig are 0700/owner-only on the host); root falls back to 10001.
 RUN_USER="${SP_RUN_USER:-$(id -u):$(id -g)}"
 case "$RUN_USER" in 0:*|:*|"") RUN_USER="10001:10001" ;; esac
@@ -84,7 +89,7 @@ acquire_unlocked() {  # the caller holds the guard
   mkdir -m 700 "$STATE/run.lock" 2>/dev/null || { echo "FAIL run-in-progress-or-stale-lock (see $STATE/run.lock; drill-down recovers a dead run's lock)" >&2; return 1; }
   LOCK_HELD=1
   printf '%s %s\n' "$$" "$(sp_proc_start "$$")" > "$STATE/run.lock/owner"
-  printf '%s\n%s\n' "$DEC" "$DC" > "$STATE/run.lock/containers"
+  printf '%s\n%s\n%s\n' "$DEC" "$DC" "$TOOL" > "$STATE/run.lock/containers"
 }
 acquire_run_lock() {
   local rc=0
@@ -93,8 +98,33 @@ acquire_run_lock() {
   guard_drop
   return "$rc"
 }
+# Remove a recorded container and PROVE it is gone, fail-closed: only docker's own "No such object/container" answer or an
+# exited (created, dead) state is proof. Running, or any daemon/permission error, is not. Used by stale-lock recovery AND by
+# every ordinary exit, so a capture that outlives its client (a dropped daemon connection, a killed `docker run`) keeps its lock.
+container_gone() {
+  local c="$1" st out
+  docker rm -f "$c" >/dev/null 2>&1 || true
+  if out="$(docker inspect -f '{{.State.Status}}' "$c" 2>&1)"; then st="$out"
+  else
+    case "$out" in
+      *"No such object"*|*"No such container"*) st="" ;;
+      *) echo "FAIL recorded-container-state-unknown:$c" >&2; return 2 ;;
+    esac
+  fi
+  case "$st" in ""|exited|created|dead) return 0 ;; esac
+  echo "FAIL recorded-container-still-running:$c" >&2
+  return 1
+}
 release_run_lock() {
   [ "$LOCK_HELD" = 1 ] || return 0
+  local c
+  for c in "$TOOL" "$DEC" "$DC"; do
+    container_gone "$c" || {
+      echo "FAIL recorded-container-state-unknown: the run lock and its container record are KEPT ($STATE/run.lock); once $c is" \
+           "proven stopped, recover with: just sp-restore-drill-down (or just sp-backup-recover-capture after a capture)" >&2
+      return 0
+    }
+  done
   guard_take || return 0
   rm -rf "${STATE:?}/run.lock" 2>/dev/null || true
   LOCK_HELD=""
@@ -112,9 +142,14 @@ recover_and_acquire() {
       2) echo "FAIL lock-owner-unknown (inspect $STATE/run.lock, remove it by hand only once no run is active)" >&2; guard_drop; return 1 ;;
     esac
     seen="$(cat "$STATE/run.lock/owner")"
+    # BEFORE any state mutation: every container the dead run recorded must be provably gone (absent or exited). A capture can
+    # outlive its killed wrapper, and clearing its records under it would corrupt the set it is still writing.
+    while read -r c; do
+      case "$c" in sp-dec-*|sp-dc-*|sp-tool-*) ;; *) continue ;; esac
+      container_gone "$c" || { guard_drop; return 1; }
+    done < "$STATE/run.lock/containers"
     stale="$STATE/run.lock.stale-$RUN_ID"
     mv "$STATE/run.lock" "$stale" 2>/dev/null || { echo "FAIL lock-recovery-raced" >&2; guard_drop; return 1; }
-    while read -r c; do case "$c" in sp-dec-*|sp-dc-*) docker rm -f "$c" >/dev/null 2>&1 || true ;; esac; done < "$stale/containers"
     rm -rf "$stale"
     echo "recovered the stale lock of dead owner $seen" >&2
   fi
@@ -123,7 +158,11 @@ recover_and_acquire() {
   guard_drop
   return "$rc"
 }
-cleanup_run() { stop_decryptor; stop_dataclient; [ -z "${STAGING:-}" ] || rm -rf "$STAGING"; release_run_lock; }
+cleanup_run() { stop_decryptor; stop_dataclient; remove_staging; release_run_lock; }
+remove_staging() {  # only a directory THIS invocation made, and only under the state's readback staging prefix
+  [ -n "$STAGING_MADE" ] && [ "$STAGING_MADE" = "$STAGING" ] || return 0
+  case "$STAGING" in "${STATE:-/nonexistent}"/readback/.staging-*) rm -rf "$STAGING" ;; esac
+}
 # Every cycle-state mutation (baseline, clock-start, stopped, finalize) and every capture takes the SAME exclusive lock, so no
 # two of them interleave and none runs while a capture or a drill owns it.
 cycle_lock() { acquire_run_lock || exit 1; trap cleanup_run EXIT; trap 'exit 130' INT TERM HUP; }
@@ -160,9 +199,20 @@ run_keygen() {
 run_tooling() {
   ensure_net
   [ -s "$CLUSTER_ID_FILE" ] || { echo "FAIL no-committed-cluster-id" >&2; return 1; }
-  docker run -i "${HYGIENE[@]}" --network "$NET" -v "$(sp_hostpath "$KUBECONFIG_HOST"):/kube/config:ro" -e KUBECONFIG=/kube/config \
+  local accepted="" ceiling=()
+  # the drill memory ceiling must REACH the tooling container (docker does not inherit the host environment): validated first
+  if [ -n "${SP_DRILL_MEM_CEILING_MIB+x}" ]; then
+    [[ "$SP_DRILL_MEM_CEILING_MIB" =~ ^[1-9][0-9]{0,8}$ ]] || { echo "FAIL drill-mem-ceiling-invalid (SP_DRILL_MEM_CEILING_MIB must be a positive integer, in MiB)" >&2; return 1; }
+    ceiling=(-e "SP_DRILL_MEM_CEILING_MIB=$SP_DRILL_MEM_CEILING_MIB")
+  fi
+  # committed next to cluster-id.txt by an OWNER commit: UIDs of earlier clusters whose sets may still be drilled (after a rebuild)
+  if [ -f "$ACCEPTED_FILE" ]; then
+    accepted="$(sed 's/#.*//' "$ACCEPTED_FILE" | tr -s ' \t\r\n' ',' | sed 's/^,//; s/,$//')"
+    [[ -z "$accepted" || "$accepted" =~ ^[A-Za-z0-9,-]+$ ]] || { echo "FAIL accepted-source-clusters-malformed" >&2; return 1; }
+  fi
+  docker run -i --name "$TOOL" "${HYGIENE[@]}" --network "$NET" -v "$(sp_hostpath "$KUBECONFIG_HOST"):/kube/config:ro" -e KUBECONFIG=/kube/config \
     -e "SP_EXPECTED_CLUSTER=$(tr -d '[:space:]' < "$CLUSTER_ID_FILE")" -e SP_STATE=/state \
-    -v "$STATE_MOUNT:/state" "$IMAGE" python -I -m specpulse_backup.cli "$@"
+    -e "SP_ACCEPTED_SOURCE_CLUSTERS=$accepted" ${ceiling[@]+"${ceiling[@]}"} -v "$STATE_MOUNT:/state" "$IMAGE" python -I -m specpulse_backup.cli "$@"
 }
 
 clipboard_guard() {
@@ -252,7 +302,7 @@ run_rclone() {  # ciphertext only; the hygiene flags apply all the same; credent
   docker run -i "${HYGIENE[@]}" --network "$NET" --entrypoint sh "$@"
 }
 
-# Sourced by the rehearsal to exercise the production roles (functions only).
+# Sourced to exercise the production roles (functions only); the Docker rehearsal that does so ships in part 2.
 [ "${SP_BACKUP_SOURCE_ONLY:-}" != 1 ] || return 0 2>/dev/null || exit 0
 
 [ $# -ge 1 ] || usage
@@ -364,13 +414,14 @@ case "$cmd" in
             trap cleanup_run EXIT; trap 'exit 130' INT TERM HUP
             dest="$STATE/readback/$stamp"
             [ ! -e "$dest" ] || { echo "FAIL readback-dir-exists" >&2; exit 1; }
-            mkdir -m 700 "$STAGING"
+            mkdir -m 700 "$STAGING" || { echo "FAIL readback-staging-exists" >&2; STAGING=""; exit 1; }
+            STAGING_MADE="$STAGING"
             run_rclone -v "$(sp_hostpath "${SP_RCLONE_CONF:?}"):/c/rclone.conf:ro" -v "$STATE_MOUNT/readback/.staging-$stamp-$RUN_ID:/out" "$RCLONE_IMAGE" -c \
               "cp /c/rclone.conf /tmp/rc.conf && RCLONE_CONFIG=/tmp/rc.conf rclone copy gdrive-crypt:specpulse-backups/$stamp /out --immutable"
             got="$(ls -A "$STAGING" | LC_ALL=C sort | tr '\n' ' ')"
             [ "$got" = "COMPLETE control.age customers.age manifest.age pg.age " ] || { echo "FAIL readback-not-one-complete-generation" >&2; exit 1; }
             [ "$(sha256sum "$STAGING/manifest.age" | cut -d' ' -f1)" = "$want" ] || { echo "FAIL readback-manifest-digest" >&2; exit 1; }
-            mv "$STAGING" "$dest"; STAGING=""
+            mv "$STAGING" "$dest"; STAGING=""; STAGING_MADE=""
             echo "PASS readback (every object is checked against the decrypted manifest by the drill)" ;;
   drill)    [ $# -eq 2 ] || usage
             stamp="$1"; want="$2"; sp_valid_stamp "$stamp"; sp_valid_sha256 "$want"

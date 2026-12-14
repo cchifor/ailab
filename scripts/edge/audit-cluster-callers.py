@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Audit: every in-cluster caller of an edge cluster_access host can reach the edge proxy.
 
-Pods resolve the cluster_access hosts (kubernetes/edge/lan-hosts.json `cluster_hosts`: router, relay) to the edge VIP
-(Talos static hosts, ADR 0040 amendment 2026-12-08). Cilium's socket load balancing turns a connect to the VIP into a
+Pods resolve the node-pinned hosts (kubernetes/edge/lan-hosts.json `cluster_hosts`: router, relay) to the edge VIP
+(Talos static hosts, ADR 0040 amendment 2026-12-08). The other hosts that admit the cluster tier (`cluster_access_hosts`
+not in `cluster_hosts`, amendment 2026-12-14) reach the VIP only from pods whose hostAliases map them to it, so only
+those pods are their callers. Cilium's socket load balancing turns a connect to the VIP into a
 connect to an edge-proxy pod on 8443, so a pod whose egress is restricted (a Kubernetes NetworkPolicy of type Egress,
 or a CiliumNetworkPolicy / CiliumClusterwideNetworkPolicy with egress rules) needs a rule that admits the edge-proxy
 pods on TCP 8443 (kubernetes/apps/apps/edge/proxy/cluster-egress.yaml). Without one its calls time out: the Strive
@@ -11,7 +13,8 @@ Assistant failed that way on 2026-12-08 20:03Z.
 A caller is a Deployment, StatefulSet, DaemonSet, ReplicaSet, CronJob, Job or Pod whose pod spec, or a ConfigMap it
 loads (envFrom, env valueFrom.configMapKeyRef, a configMap volume), names a cluster_access host. Pods and Jobs owned
 by a built-in controller are covered by that controller; pods owned by anything else (operators) are audited
-themselves. A pod with a hostAliases entry for the host does not use the VIP. A restricted pod with no grant whose containers
+themselves. A pod whose hostAliases map the host to another address does not use the VIP; one that maps it to the VIP
+does, and is audited. A restricted pod with no grant whose containers
 naming the host all set HTTPS_PROXY (NO_PROXY not covering it) is reported OK "via HTTPS_PROXY": an assumption that its
 client honours the variable (Node's fetch, for one, does not by default), so a direct grant always takes precedence. hostNetwork callers are BLOCKED: they reach the VIP with a node IP, which the edge refuses.
 
@@ -223,11 +226,23 @@ def proxied_hosts(spec, hosts, cm_data, ns):
     return out
 
 
-def audit(workloads, configmaps, netpols, hosts, cilium_policies=(), ns_labels=None):
-    """Return [(namespace, kind, name, host, status, why)]; status OK|BLOCKED."""
+def host_aliases(spec):
+    """hostname -> the address the pod's hostAliases give it (the first entry wins, as in /etc/hosts)."""
+    out = {}
+    for a in spec.get("hostAliases") or []:
+        for name in a.get("hostnames") or []:
+            out.setdefault(name, a.get("ip"))
+    return out
+
+
+def audit(workloads, configmaps, netpols, hosts, cilium_policies=(), ns_labels=None, alias_only=(), vip=None):
+    """Return [(namespace, kind, name, host, status, why)]; status OK|BLOCKED.
+    `hosts` resolve to the VIP for every pod; `alias_only` hosts only for pods whose hostAliases map them to `vip`.
+    Without `vip`, any hostAliases entry for a host takes the pod off the VIP."""
     ns_labels = ns_labels or {}
     edge = Edge(workloads, ns_labels)
-    host_rx = re.compile(r"\b(" + "|".join(re.escape(h) for h in hosts) + r")\b")
+    alias_only = set(alias_only) - set(hosts)
+    host_rx = re.compile(r"\b(" + "|".join(re.escape(h) for h in [*hosts, *sorted(alias_only)]) + r")\b")
     cm_data = {(c["metadata"]["namespace"], c["metadata"]["name"]): (c.get("data") or {}) for c in configmaps}
     k8s_pols = [p for p in netpols if "Egress" in (p["spec"].get("policyTypes") or [])]
     rows = []
@@ -247,12 +262,14 @@ def audit(workloads, configmaps, netpols, hosts, cilium_policies=(), ns_labels=N
         text += "".join(json.dumps(cm_data.get((ns, v["configMap"]["name"])) or {})
                         for v in spec.get("volumes") or [] if v.get("configMap"))
         found = sorted(set(m.group(1) for m in host_rx.finditer(text)))
-        aliased = json.dumps(spec.get("hostAliases") or [])
+        aliases = host_aliases(spec)
         proxied = proxied_hosts(spec, found, cm_data, ns)
         clabels = cilium_label_map(labels, ns, ns_labels.get(ns))
         for host in found:
-            if host in aliased:
-                continue
+            if host in aliases and (vip is None or aliases[host] != vip):
+                continue  # pinned to another address: never the VIP
+            if host in alias_only and aliases.get(host) != vip:
+                continue  # not node-pinned and not aliased to the VIP: public DNS, not the edge's direct listener
             row = (ns, kind, name, host)
             proxy_ok = row + ("OK", "via HTTPS_PROXY, assuming its client honours it (no direct grant)")
             if spec.get("hostNetwork") and host in proxied:
@@ -288,12 +305,14 @@ def main(argv=None):
     ap.add_argument("--context", default="admin@ai")
     ap.add_argument("--from-dir", type=pathlib.Path,
                     help="read workloads.json, configmaps.json, netpols.json (+ optional ciliumpolicies.json, namespaces.json)")
-    ap.add_argument("--hosts", nargs="*", help="override the cluster_access hosts (default: lan-hosts.json)")
+    ap.add_argument("--hosts", nargs="*", help="override the node-pinned hosts (default: lan-hosts.json cluster_hosts)")
     ap.add_argument("--ignore", action="append", default=[],
                     help="namespace/name pattern to skip: names the host in config but never calls it (repeatable)")
     args = ap.parse_args(argv)
-    hosts = args.hosts or json.loads(LAN_HOSTS.read_text(encoding="utf-8")).get("cluster_hosts") or []
-    if not hosts:
+    lan = json.loads(LAN_HOSTS.read_text(encoding="utf-8"))
+    hosts = args.hosts or lan.get("cluster_hosts") or []
+    alias_only = [] if args.hosts else [h for h in lan.get("cluster_access_hosts") or [] if h not in hosts]
+    if not hosts and not alias_only:
         print("no cluster_access hosts: nothing to audit")
         return 0
     if args.from_dir:
@@ -312,12 +331,12 @@ def main(argv=None):
         namespaces = kubectl_json(args.context, "get", "namespaces")["items"]
     ns_labels = {n["metadata"]["name"]: n["metadata"].get("labels") or {} for n in namespaces}
     ignore = load_ignore() | set(args.ignore)
-    rows = [r for r in audit(workloads, configmaps, netpols, hosts, cilium, ns_labels)
+    rows = [r for r in audit(workloads, configmaps, netpols, hosts, cilium, ns_labels, alias_only, lan.get("vip"))
             if not any(fnmatch.fnmatchcase(f"{r[0]}/{r[2]}", pat) for pat in ignore)]
     for r in rows:
         print("{:<8} {}/{} {} -> {}  ({})".format(r[4], r[0], r[2], r[1], r[3], r[5]))
     blocked = [r for r in rows if r[4] == "BLOCKED"]
-    print(f"{len(rows)} caller(s) of {', '.join(hosts)}; {len(blocked)} blocked")
+    print(f"{len(rows)} caller(s) of {', '.join([*hosts, *alias_only])}; {len(blocked)} blocked")
     return 1 if blocked else 0
 
 

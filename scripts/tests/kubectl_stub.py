@@ -28,6 +28,13 @@ if args[:1] == ["-n"]:
     ns, args = args[1], args[2:]
 joined = " ".join(args)
 
+if args[:3] == ["config", "view", "--minify"] and "--raw" in args:
+    # the drill-token view: jsonpath of the (flattened) cluster; a file-backed CA is only inlined by --flatten
+    field = joined.rsplit(".", 1)[-1].rstrip("}")
+    view = state.get("raw_view", {})
+    if field == "certificate-authority-data" and "--flatten" not in args:
+        done("")
+    done(view.get(field, ""))
 if args[:3] == ["config", "view", "--minify"]:
     done(json.dumps(state.get("kubeconfig", {"clusters": [{"cluster": {"server": "https://10.0.0.1:6443"}}]})))
 if args[:3] == ["get", "namespace", "kube-system"]:
