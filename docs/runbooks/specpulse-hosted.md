@@ -482,12 +482,21 @@ administrator that the offline recovery below created. Its password is typed at 
 terminal (`exec -it`), so it is never an argument:
 
 ```sh
-K exec -it deploy/identity -c keycloak -- bash -c 'C=/tmp/kc-$$.cfg; trap "rm -f $C" EXIT
-  /opt/keycloak/bin/kcadm.sh config credentials --config $C --server http://localhost:8080 --realm master --user tmp-admin &&
-  exec bash'   # then: /opt/keycloak/bin/kcadm.sh get realms --config $C --fields realm ; exit when done
+K exec -it deploy/identity -c keycloak -- bash -c 'export C=/tmp/kc-$$.cfg; trap "rm -f $C" EXIT
+  /opt/keycloak/bin/kcadm.sh config credentials --config "$C" --server http://localhost:8080 --realm master --user tmp-admin &&
+  bash -i'
+# in the child shell: /opt/keycloak/bin/kcadm.sh get realms --config "$C" --fields realm ; `exit` when done
 ```
 
-Not yet proven live.
+How the cleanup works:
+- `C` is exported, so the child shell's `--config "$C"` names the file.
+- The child is a plain `bash -i`, not `exec`. When you `exit` it, control returns to the outer shell, and the outer
+  shell's EXIT trap removes the file.
+
+The file holds a master-realm token, and it must be removed. If the session ends any other way (the connection
+drops, or the terminal is killed), the trap may not run. Then remove the file yourself:
+`K exec deploy/identity -c keycloak -- sh -c 'rm -f /tmp/kc-*.cfg; ls /tmp/kc-*.cfg 2>/dev/null'` must print
+nothing. Run that check after every session. Not yet proven live.
 
 **There is NO administrator after install.** `install-rN` deletes `sp-install` as part of its run, so from the Job's
 completion onward no administrator exists until the offline `bootstrap-admin` recovery below has been run. That
