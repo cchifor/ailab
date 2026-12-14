@@ -454,6 +454,28 @@ stop: that is a recovery decision for the owner, not a reset.
 
 The hosted app and the standalone specpulse.chifor.me (`docs/runbooks/specpulse.md`) run the same
 `registry.chifor.me/specpulse/specpulse` build, from specpulse `main`.
+- **Before the roll, while the old digest still runs:** take a restore point of every workspace database. The first
+  open after the roll migrates it, and there is no way back without this copy. `<label>` is the date and the new
+  digest prefix, e.g. `20261214-d1c8efb8`:
+
+  ```sh
+  K exec deploy/specpulse-hosted -c web -- python -c "
+  import pathlib, sqlite3
+  out = pathlib.Path('/data/.pre-roll-<label>'); out.mkdir(mode=0o700)
+  for ws in sorted(pathlib.Path('/data/workspaces').glob('sp-*')):
+      dst = out / (ws.name + '.db')
+      sqlite3.connect(ws / 'app.db').execute('VACUUM INTO ?', (str(dst),))
+      c = sqlite3.connect(dst)
+      print(ws.name, c.execute('pragma integrity_check').fetchone()[0],
+            c.execute('select max(name) from schema_migrations').fetchone()[0])
+  "
+  ```
+
+  Each workspace must print `ok` and the old build's last migration, or don't roll. The copy is a dotfile directory
+  at the data root, which the app never lists. Restore one workspace with web stopped ("Maintenance scale-down"):
+  copy it over that workspace's `app.db` and delete its `app.db-wal` and `app.db-shm`. Delete the directory once the
+  next roll is verified. After the phase 2.5 drill passes, the encrypted backup is the durable restore point;
+  this copy is only for the roll.
 - **Pins:** change the digest in `app/deployment.yaml` only, in all three places: `prepare`, `web` and `provision`. Update
   `IMAGE` in `scripts/tests/test_specpulse_hosted_phase2.py` to match.
 - **Never the install Job.** `install/job.yaml` keeps the digest it ran with. It carries the force annotation, so a
@@ -467,6 +489,8 @@ The hosted app and the standalone specpulse.chifor.me (`docs/runbooks/specpulse.
 
 2026-12-14: moved from `1a3ff73e` (specpulse `00da414`, migrations to 0020) to `d1c8efb8` (`365ede0`, to 0022). That is
 the standalone's build, so its data can be cloned into the kartra.com workspace without a schema change.
+The restore point was taken at 20:31Z, before the merge: `/data/.pre-roll-20261214-d1c8efb8`, one workspace, `ok` at
+`0020_validation_call_outcome`.
 
 ## Maintenance scale-down (how Flux is kept from undoing it)
 
