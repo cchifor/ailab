@@ -485,17 +485,44 @@ cf() (  # cf <path>: one GET of the specpulse.ai zone's API, the token on stdin;
     curl -sS --fail-with-body -H @- "https://api.cloudflare.com/client/v4/zones/d1529cf706dc047f91da5c71abe722f6$1" |
     jq -e 'if .success == true then . else error("Cloudflare: \(.errors)") end'
 )
+readback() (  # readback <file>: what the records' plan depends on, as Cloudflare has it now
+  set -eo pipefail
+  cf /rulesets | jq -S '[.result[] | {id, kind, phase, name} + if .kind == "zone" then {version} else {} end]
+    | sort_by(.phase, .name)' > "$1"
+  for id in $(jq -r '.[] | select(.kind == "zone") | .id' "$1"); do
+    cf "/rulesets/$id" | jq -S '.result | {id, phase, name, version,
+      rules: [.rules[] | {enabled, action, expression, action_parameters, ratelimit}]}' >> "$1"
+  done
+  cf /bot_management | jq -S '.result | {fight_mode, enable_js}' >> "$1"
+  cf /settings/security_level | jq -S '.result | {id, value}' >> "$1"
+  for n in specpulse.ai auth.specpulse.ai; do
+    cf "/dns_records?name=$n" | jq -S --arg n "$n" '{name: $n, records: [.result[] | {id, type, content, proxied}]}' >> "$1"
+  done
+)
 ```
 
 `cf` keeps the token out of every process's arguments (`printf` is a shell builtin, and curl reads the header from
 stdin), and a read that fails is an error, never an empty list. Never run these with `set -x`. The zone id is
 `specpulse.ai`'s in `dns.tf`, `local.edge_zone_ids`.
 
+**The live readback.** `readback <file>` writes what the records' plan depends on, as Cloudflare has it now: the
+zone's rulesets, each zone entrypoint with its version and rules, Bot Fight Mode and JS detections, the security
+level, and both names' records. Cloudflare's own `managed` rulesets are listed without their version, which
+Cloudflare changes on its own. Step 3 reads it against the reviewed values. Step 5 takes it again before the
+records' plan and right before that plan's apply, and the two must be identical.
+
+**Nobody else writes to the zone during publication.** From step 2 to the end of step 6, `specpulse.ai` changes only
+through this phase's saved plans: no dashboard edit, no other token, no other session. The owner agrees to this
+before step 2. A readback proves the zone's state only while nothing else writes to it.
+
 The zone settings and the records never share a plan. `dns.tf` refuses a `specpulse.ai` record unless the zone's
-settings are already live: Bot Fight Mode and JS detections off, and the zone's entrypoints exactly the three of
-`specpulse-zone.tf`. It reads them from Cloudflare at plan time (`local.specpulse_zone_live`). So a plan that would create the
-records together with the settings, or without them, fails, whatever it targets
-(`scripts/tests/cloudflare_dns_guards.py` plans both).
+settings are already live: Bot Fight Mode and JS detections off, the zone's entrypoints exactly the three of
+`specpulse-zone.tf`, and each holding exactly its one reviewed rule, enabled, with the reviewed action and
+expression, the rate limit with its reviewed period, threshold, timeout and characteristics. It reads them from
+Cloudflare at plan time (`local.specpulse_zone_live`). So a plan that would create the records together with the
+settings, or without them, fails, whatever it targets. `scripts/tests/cloudflare_dns_guards.py` plans both, and an
+empty entrypoint, a disabled, changed or extra rule. The rules' other parameters (cache off, the configuration
+rule's settings) are not in that check: step 3's readback shows them.
 
 1. **Prep merged.** Flux rolls the connectors on the config-revision bump. `rollout status` alone can pass on the
    old Deployment before Flux has applied the merge, and a connector's readiness only proves the tunnel, not its
@@ -561,16 +588,22 @@ records together with the settings, or without them, fails, whatever it targets
    ```
 
    If the apply fails partway, fix the cause and plan again: the records cannot be planned until all four are live.
-3. **Read the rules back while unpublished.** Without a record no request reaches them, so read them in the dashboard:
-   - Bot Fight Mode and JS detections are off;
-   - the cache rule and the configuration rule are on the authentication paths;
-   - the rate limit is `/auth/start` at 5 per 10 s per IP, blocking for 10 s.
+3. **Read the rules back while unpublished.** Without a record no request reaches them, so read them from the API:
+   `readback "$plan_dir/settled.json"`, then read the file against the reviewed values:
+   - `fight_mode` and `enable_js` are `false`, and the security level is not `under_attack`;
+   - besides the four `managed` rulesets, exactly three `zone` entrypoints, named as in `specpulse-zone.tf`;
+   - each holds exactly one rule, `"enabled": true`. The cache rule is `set_cache_settings` with `"cache": false`.
+     The configuration rule is `set_config`, with Browser Integrity Check, email obfuscation, Automatic HTTPS
+     Rewrites and Rocket Loader off, and the security level `essentially_off`. Both are on the authentication
+     paths' expression. The rate limit is `block` on `(http.request.uri.path eq "/auth/start")`, 5 requests per 10
+     s per `cf.colo.id` and `ip.src`, blocking for 10 s;
+   - neither name has a record.
 
    Then take stock of what else can challenge a request. The configuration rule turns off Browser Integrity Check
    and lowers the security level on the authentication paths. It does not exempt them from a rule whose own action
    is a challenge. STOP if one of these applies to the authentication paths:
-   - Security > Settings: Under Attack mode is on;
-   - a zone entrypoint besides the module's three (step 2's list, read again): custom rules, a managed-rules
+   - Under Attack mode is on (the readback's security level);
+   - a zone entrypoint besides the module's three (the readback): custom rules, a managed-rules
      deployment or override, another rate limit. The records refuse to plan while one exists;
    - a Page Rule, or an IP Access rule (Security > WAF > Tools), that challenges.
 
@@ -624,16 +657,25 @@ records together with the settings, or without them, fails, whatever it targets
 
      Every pod names the DaemonSet's ConfigMap, and is `true`.
 
-   The tunnel listener now serves both names. Then the two records:
+   The tunnel listener now serves both names. Then the two records: the readback, the plan, the readback again and
+   the apply, in one sitting and within minutes, while nobody else writes to the zone (above):
 
    ```sh
+   readback "$plan_dir/dns-plan.json"
+   cmp "$plan_dir/settled.json" "$plan_dir/dns-plan.json"   # step 3's, if this shell has it; else read it as in step 3
    tofu plan '-target=cloudflare_dns_record.edge["specpulse-ai"]' '-target=cloudflare_dns_record.edge["specpulse-ai-auth"]' \
      -out="$plan_dir/phase4-dns.tfplan"
    tofu show "$plan_dir/phase4-dns.tfplan"   # exactly two creates, both proxied CNAMEs to the tunnel: 2 to add, 0 to change, 0 to destroy
-   tofu apply "$plan_dir/phase4-dns.tfplan"
+   readback "$plan_dir/dns-apply.json" && cmp "$plan_dir/dns-plan.json" "$plan_dir/dns-apply.json" &&
+     tofu apply "$plan_dir/phase4-dns.tfplan"
    ```
 
-   A plan refused with "whose settings are not live" means step 2 is not done, or has been undone: go back to it.
+   The apply runs only on a zone exactly as it was when the plan was made. If `cmp` reports a difference, or the
+   apply does not follow the plan within minutes, discard the plan (`rm "$plan_dir/phase4-dns.tfplan"`), find what
+   changed, and start again from the first readback. A plan refused with "whose settings are not live" means step 2
+   is not done, or has been undone: go back to it. A read the token is not allowed fails the plan, and never passes
+   it. If the apply stops partway (one record created), roll back with step 7, which removes exactly the records
+   that exist.
 6. **From outside the LAN** (a phone hotspot):
    - `curl -sI https://specpulse.ai/` answers 303 to `/login`, on a Cloudflare certificate;
    - `/healthz` gets 404;
