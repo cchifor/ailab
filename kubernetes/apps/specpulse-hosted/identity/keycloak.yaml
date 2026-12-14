@@ -88,7 +88,9 @@ spec:
             # not see a lost database after a switchover. Port 9000 stays private (not in the Service, no ingress grant).
             - { name: KC_METRICS_ENABLED, value: "true" }
             - { name: KC_HTTP_ACCESS_LOG_ENABLED, value: "false" }
-            - { name: KC_LOG_LEVEL, value: error }
+            # info for phase 1: no traffic yet, and the operator needs the startup lines (migration, bootstrap client,
+            # hostname and proxy warnings). The phase 2 bootstrap-retirement commit sets it back to error, as the stack runs it.
+            - { name: KC_LOG_LEVEL, value: info }
             - { name: KC_BOOTSTRAP_ADMIN_CLIENT_ID, value: sp-install }
             - name: KC_BOOTSTRAP_ADMIN_CLIENT_SECRET
               valueFrom:
