@@ -289,7 +289,7 @@ images:
   #
   # Current deployment and rollback
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
-  # The scheduler reads its schedule from the database. Both images support the Vue pages
+  # The scheduler reads its schedule from the database. The current and previous schema 0022 images support Vue
   # and operational.iteration_weeks. To switch to classic pages, remove SPECPULSE_UI below.
   # #115 keeps the feature-set picker, report scroll positions and dialogs stable.
   # Verified the registry digest and OCI revision for sha-365ede0cb806fc98115a2b5962fea29214a18d73. Schema stays at 0022.
