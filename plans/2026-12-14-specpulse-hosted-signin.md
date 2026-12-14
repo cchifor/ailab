@@ -1,14 +1,6 @@
 # Hosted SpecPulse with Google sign-in on ailab (2026-12-14)
 
-## Codex Review
-
-- The final origins, dedicated identity database, isolated Flux reconciliation and single-pod SQLite topology are sound choices. The web and worker secret lists match PR #112.
-- The proposed default-deny policies block essential CNPG, installer, application ingress and authority traffic. Resolve these before implementing the respective phases.
-- Phase 2 needs explicit startup ordering, the hosted entrypoint, persistent volume permissions and an installer recovery procedure.
-- Phase 3 conflicts with the current private-host and DNS contracts. The existing tunnel connector, certificate reloader and DNS tooling also need changes before the new hosts can work reliably.
-- Public rollout needs a tested, consistent recovery set, stronger authentication and isolation checks, and a rollback procedure that preserves customer data.
-
-Status: PLAN, for review. Owner decisions in the operator session on 2026-12-13/14: build the private cluster part
+Status: PLAN, review round 2. Owner decisions in the operator session on 2026-12-13/14: build the private cluster part
 first ("go ahead"); `specpulse.ai` is a new zone in our Cloudflare account; PUBLIC exposure of `specpulse.ai` (the app)
 and `auth.specpulse.ai` (Keycloak's public sign-in paths only, admin private) is approved; the broker realm stays
 `sp-login`. The Google OAuth web client exists (one redirect URI,
@@ -17,170 +9,221 @@ and `auth.specpulse.ai` (Keycloak's public sign-in paths only, admin private) is
 Source: `cchifor/specpulse` PR #112 (`feat/realm-tenancy`, head `db830ac7`, CI green, not merged), whose
 `compose.hosted.yaml` and `docs/hosted.md` define the stack. The app image is published only by the normal protected
 Publish run after #112 merges. The existing private app at `specpulse.chifor.me` (namespace `specpulse`) is untouched.
-<!-- codex: Recheck the hosted contract against the merged revision and verify the published image's OCI revision and digest before pinning all three application roles. -->
+
+Inputs besides this repo: the stack's author (bus, 2026-12-14) confirmed that Keycloak may start with the final
+`KC_HOSTNAME` before DNS exists; that neither web nor provision does public OIDC discovery at startup (install and
+provision use the private `identity:8080` for master tokens, signing keys and admin calls, and the broker has explicit
+endpoints), so phase 2 can run before any ingress; and that before sign-in both web and Keycloak must reach the authority
+over trusted TLS and Keycloak must reach Google. Round 1 had a Codex review and an independent design review; both are
+folded in below.
 
 ## Decisions
 
 **D1. One environment, born with its final origins.** `SP_ORIGIN=https://specpulse.ai`,
-`SP_AUTHORITY=https://auth.specpulse.ai` from the first start. The stack's own doc: changing the origins on a populated
-deployment invalidates stored issuers and client redirects. So a private stage on `*.chifor.me` names would be a SECOND
-environment (its own storage, keys and Google client, which the owner would have to create), not a step of this one.
-Instead the one environment stays closed until it is verified: no ingress (phase 1-2), then LAN-only through the edge
-(phase 3), then public (phase 4). `auth.specpulse.ai` is a subdomain of the app host, the pair the stack has supported
-from the start. A separate staging environment can be added later if it is ever wanted.
+`SP_AUTHORITY=https://auth.specpulse.ai` from the first start, hostname strict. Origins cannot change on a populated
+deployment (the stack's doc), so a private stage on `*.chifor.me` names would be a second environment with its own
+storage, keys and Google client, and would still not test this one. The one environment stays closed until verified: no
+ingress (phases 1-2), then the LAN and cluster tiers only (phase 3), then public (phase 4). Cost, accepted: the first
+restore and the first Keycloak upgrade are rehearsed on this environment (the restore in an isolated namespace, phase
+2.5). A staging environment can be added later.
 
-**D2. A dedicated CNPG Cluster, not a database on `infra-pg`.** This Keycloak faces the Internet. Its database should
-not share an instance, superuser and failure domain with Gitea, Authelia and the estate's Keycloak. `sp-identity-pg` in
-namespace `specpulse-hosted`: 2 instances, `qnap-iscsi`, 10Gi, `ghcr.io/cloudnative-pg/postgresql:17.11` (infra-pg's
-image; the stack was tested on 17.12, same major), `bootstrap.initdb` database `identity` owner `identity`. Keycloak's
-password is the operator-generated `sp-identity-pg-app` Secret, so there is no `postgres` SOPS secret. No CNPG
-`Database` CRD (the operator is 1.24.1; see the databases kustomization's note).
-<!-- codex: Require hostname anti-affinity for the two instances as infra-pg does. Both clusters still share the QNAP and its outage risk. -->
-<!-- codex: Set a WAL retention budget for the 10Gi volumes and monitor replication and free space. CNPG 1.24.1 can report two Ready instances with a lost replication slot, and the existing automatic reclone job targets infra-pg. -->
+**D2. A dedicated CNPG Cluster.** This Keycloak faces the Internet; its database should not share an instance, superuser
+and failure domain with Gitea, Authelia and the estate Keycloak on `infra-pg`. `sp-identity-pg` in namespace
+`specpulse-hosted`:
+- 2 instances with required hostname anti-affinity (as infra-pg), `qnap-iscsi`, 10Gi,
+  `ghcr.io/cloudnative-pg/postgresql:17.11` (infra-pg's image; the stack was tested on 17.12, same major);
+- `bootstrap.initdb` database `identity`, owner `identity`; Keycloak's password is the operator-generated
+  `sp-identity-pg-app` Secret (no `postgres` SOPS secret);
+- `max_slot_wal_keep_size: 1GB` and `max_wal_size` sized for 10Gi; a PodMonitor (release label, its own name) for the
+  estate's CNPG alerts (replication, slots, free space). The lost-slot re-clone CronJob targets infra-pg only: until it
+  is generalised, a lost slot here is handled by the runbook, and the alert is what tells us.
+- No CNPG `Database` CRD (operator 1.24.1).
+Both instances are on the QNAP, like the control plane: two instances give a rolling restart and a fast failover, not
+storage availability.
 
-**D3. Its own Flux Kustomization.** `kubernetes/apps/clusters/ai/specpulse-hosted.yaml` -> path
-`./kubernetes/apps/specpulse-hosted`, `dependsOn: databases` (the CNPG CRDs and operator), SOPS decryption, `wait: true`,
-`prune: true`. A failing CNPG or Keycloak resource then cannot wedge the shared `apps` layer. The path goes into the
-manifest-paths allowlist in the same PR.
-<!-- codex: The external platform repo installs CNPG. Depending on databases provides an indirect readiness gate but also blocks hosted fixes during unrelated infra-pg failures. -->
-<!-- codex: Add a CNPG Ready condition healthCheckExpr and a bootstrap-sized timeout as in clusters/ai/databases.yaml. Flux's generic health assessment does not understand this CRD. -->
+**D3. Its own Flux Kustomizations, independent of `apps` and `databases`.** In
+`kubernetes/apps/clusters/ai/specpulse-hosted.yaml`, all from path `./kubernetes/apps/specpulse-hosted/<part>`,
+`dependsOn: infrastructure` (as `databases`; the CNPG operator and CRDs come from the platform repo), SOPS decryption,
+`wait: true`, and the CNPG `healthCheckExprs` and 15m timeout of `clusters/ai/databases.yaml`:
+- `specpulse-hosted-identity` (phase 1): namespace, CNPG, Keycloak, policies;
+- `specpulse-hosted-install` (phase 2), `dependsOn` identity: the install Job (Flux waits for Job completion);
+- `specpulse-hosted-app` (phase 2), `dependsOn` install: the app Deployment.
+This orders the phase 2 start: Keycloak healthy, then a successful install, then the app. `prune: true`, but the
+Namespace, both PVCs and the CNPG Cluster carry `kustomize.toolkit.fluxcd.io/prune: disabled`, so no Git change can
+delete stored data. All three paths go into the manifest-paths allowlist.
 
-**D4. Keycloak as the stack runs it.** Deployment `identity`, 1 replica (no clustering), `strategy: Recreate`, the
-pinned image `quay.io/keycloak/keycloak@sha256:37dbaf6f0722c9ec246335f36e1ef8b2e6cb960f7c27e0d8c615121a3d475a85`
-(26.7.5), `kc.sh start`, env exactly as `compose.hosted.yaml`: `KC_DB=postgres`, `KC_DB_URL` -> the CNPG `-rw` Service,
-`KC_HOSTNAME=https://auth.specpulse.ai`, `KC_HTTP_ENABLED=true`, `KC_PROXY_HEADERS=xforwarded`, `KC_HEALTH_ENABLED=true`,
-`KC_HTTP_ACCESS_LOG_ENABLED=false`, `KC_LOG_LEVEL=error`, `KC_BOOTSTRAP_ADMIN_CLIENT_ID=sp-install`, the bootstrap secret
-from the `install` key. Probes on 9000 `/health/ready` and `/health/live`. Service `identity` port 8080 only (9000 is not
-in the Service). Non-root (uid 1000), no service-account token, `allowPrivilegeEscalation: false`, all capabilities
-dropped. Root filesystem writable for now: `kc.sh start` (not `--optimized`) rebuilds at start, which writes under
-`/opt/keycloak`. Resources: requests 500m / 1Gi, limit 2Gi.
-<!-- codex: Include KC_DB_USERNAME=identity and the database path in jdbc:postgresql://sp-identity-pg-rw:5432/identity. Map the generated password and install key to KC_DB_PASSWORD and KC_BOOTSTRAP_ADMIN_CLIENT_SECRET respectively. -->
-<!-- codex: Account for database bootstrap, the Keycloak rebuild and schema migrations with a startup probe and bounded database readiness wait. Compose explicitly waits for a healthy database before starting Keycloak. -->
+**D4. Keycloak as the stack runs it.** Deployment `identity`, 1 replica, `strategy: Recreate`, image
+`quay.io/keycloak/keycloak@sha256:37dbaf6f0722c9ec246335f36e1ef8b2e6cb960f7c27e0d8c615121a3d475a85` (26.7.5),
+`kc.sh start`:
+- env as `compose.hosted.yaml`: `KC_DB=postgres`, `KC_DB_URL=jdbc:postgresql://sp-identity-pg-rw:5432/identity`,
+  `KC_DB_USERNAME=identity`, `KC_DB_PASSWORD` from `sp-identity-pg-app` key `password`,
+  `KC_HOSTNAME=https://auth.specpulse.ai`, `KC_HOSTNAME_STRICT=true`, `KC_HTTP_ENABLED=true`,
+  `KC_PROXY_HEADERS=xforwarded`, `KC_PROXY_TRUSTED_ADDRESSES=10.244.0.0/16` (forwarded headers are honoured only from
+  pods, and D6 admits only the edge proxy, the installer and the app pod to 8080), `KC_HEALTH_ENABLED=true`,
+  `KC_HTTP_ACCESS_LOG_ENABLED=false`, `KC_LOG_LEVEL=error`;
+- bootstrap: `KC_BOOTSTRAP_ADMIN_CLIENT_ID=sp-install`, `KC_BOOTSTRAP_ADMIN_CLIENT_SECRET` from the `install` key.
+  Both env entries are removed by a follow-up commit once the installer has succeeded (phase 2);
+- probes on 9000: a startupProbe allowing 10 minutes (database bootstrap, the start-time rebuild, schema migration),
+  then readiness `/health/ready` and liveness `/health/live`. An init container waits (bounded, 10 min) for
+  `sp-identity-pg-rw:5432`, as compose waits for a healthy database;
+- Service `identity`, port 8080 only;
+- uid 1000, `runAsNonRoot`, seccomp `RuntimeDefault`, no service-account token, no privilege escalation, all
+  capabilities dropped. The root filesystem stays writable (`kc.sh start` rebuilds under `/opt/keycloak`); `/tmp` is an
+  emptyDir. Requests 500m / 1Gi, limit 2Gi.
 
-**D5. Secrets: SOPS files in the namespace directory, generated without being shown.** `specpulse-hosted-google`
-(done: `google_id`, `google_secret`); `specpulse-hosted-keys` with `install`, `provision`, `clients`, `root` (each 32
-random bytes, hex), written by a sops EDITOR shim that generates them (`secrets.token_hex(32)`); the operator never sees
-a value. `policy.toml` is a SOPS key too (`policy`), starting closed: `personal_limit = 0`, no domains, until the
-owner names the admission policy. The files live in `kubernetes/apps/specpulse-hosted/` (D3); the Google file is
-moved there from `kubernetes/apps/apps/specpulse-hosted/` in the phase 1 PR. Each container mounts only the keys the stack lists for it, as files under
-`/run/secrets` (projected `items`), never env, except the two Keycloak needs as env by design (DB password,
-bootstrap secret).
-<!-- codex: The executable reads /run/secrets/policy literally. Project the TOML there and use distinct projected volumes per role with restrictive modes readable by the intended UID. -->
-<!-- codex: Generate keys only once and document recovery and rotation separately. Replacing root breaks existing encrypted data and sessions, while replacing clients changes derived client secrets and realm ownership markers. -->
-<!-- codex: Plan a coordinated web and worker restart for policy changes and a worker restart for Google credential changes. Updating mounted Secrets alone leaves the running processes on their startup configuration. -->
+**D5. Secrets: SOPS, generated once, never shown.**
+- `specpulse-hosted-google` (done: `google_id`, `google_secret`). It is consumed by the worker only, so it moves from
+  `kubernetes/apps/apps/specpulse-hosted/` into the phase 2 app directory and is not reconciled in phase 1.
+- `specpulse-hosted-install`: `install` (phase 1; Keycloak and the installer).
+- `specpulse-hosted-keys` (phase 2): `provision`, `clients`, `root` (32 random bytes each, hex) and `policy`
+  (`policy.toml`). Written by a sops EDITOR shim that generates the values; nobody sees one. Generated ONCE: replacing
+  `root` breaks encrypted data and sessions, replacing `clients` changes derived client secrets and realm ownership
+  markers. Rotation is a separate, reviewed procedure (runbook), never a re-run of the shim.
+- Each role mounts exactly its stack-defined files at `/run/secrets/<name>` from its own projected volume (items, mode
+  0400, readable by that container's uid): install `policy clients install provision`, provision
+  `policy clients provision google_id google_secret`, web `policy clients root`. Never env, except Keycloak's two.
+- Mounted Secret updates do not reach running processes: a policy change is a restart of web and worker together, a
+  Google credential change a worker restart (a pod-template annotation bumped in the same commit).
 
-**D6. NetworkPolicy: default deny in the namespace, then only:**
-- `identity` ingress 8080 from the app pod (phase 2) and from `edge/edge-proxy` (phase 3); 9000 from nobody (kubelet
-  probes are host traffic, allowed by Cilium);
-  <!-- codex: The installer is a separate pod and needs both egress to identity:8080 and matching identity ingress. The installer and worker use the hardcoded internal HTTP endpoint for master tokens, signing keys and administration. -->
-  <!-- codex: Add the application's ClusterIP Service and allow TCP 8000 ingress from the edge namespace AND edge-proxy pod labels in phase 3. Default deny otherwise blocks Caddy. -->
-- `sp-identity-pg` ingress 5432 from `identity` and its own instances; 8000 from the CNPG operator (status);
-  <!-- codex: Allow CNPG instance and bootstrap pods outbound replication and base backups on 5432 plus Kubernetes API access for their instance managers. Verify the selectors cover the generated join and initdb pods under Cilium. -->
-  <!-- codex: If using the estate's replication alerts, add a release-labelled PodMonitor with a distinct name and admit monitoring traffic on 9187. Include an explicit database ingress grant for whichever backup client is selected. -->
-- egress: DNS; `identity` -> 5432; `identity` -> 443 to the world (the Google broker's code exchange and JWKS); the app
-  pod -> `identity:8080` and 443 to the world (phase 2, scoped later if the stack allows);
-  <!-- codex: The VIP is translated by Cilium to edge-proxy pods on TCP 8443. Both identity and the application pod need that specific egress grant, following edge/proxy/cluster-egress.yaml, before authority TLS can work. -->
-  <!-- codex: Apply the existing SpecPulse private and link-local address exclusions to public HTTPS egress from the start. Customer-configured repositories and model endpoints make unrestricted internal HTTPS access especially risky. -->
-  <!-- codex: NetworkPolicy applies to the whole pod, so web also reaches the worker's internal administration endpoint and the worker inherits web's outbound permissions. Record this shared trust boundary and preserve the separate secret mounts. -->
-- nothing else. Admin console and master realm: `kubectl --context admin@ai port-forward` only, never a host.
-  <!-- codex: After installation no human administrator exists by default. Document the private offline bootstrap-admin recovery procedure, MFA operator creation and temporary account removal, and verify console redirects work with the fixed public hostname. -->
+**D6. NetworkPolicy: default deny (ingress and egress) in the namespace, then exactly:**
+- `identity` ingress 8080: from the install Job's pods (phase 2), the app pod (phase 2), and `edge`/`edge-proxy`
+  (phase 3; namespace AND pod selector). Nothing else, so in phase 1 nobody reaches the bootstrap client. 9000 is not in
+  the Service and is admitted to nobody (kubelet probes are host traffic).
+- `sp-identity-pg` instances: ingress 5432 from `identity` and from the cluster's own instance and join/initdb pods
+  (`cnpg.io/cluster: sp-identity-pg`), 8000 from the CNPG operator, 9187 from the monitoring namespace's Prometheus;
+  egress 5432 to their own instances and the Kubernetes API (the instance manager). Checked under Cilium for the
+  generated join and initdb pods.
+- Egress, besides DNS: `identity` -> 5432 and HTTPS to the Internet (Google's token, userinfo and JWKS endpoints); the
+  install Job and the app pod -> `identity:8080`; the app pod -> HTTPS to the Internet. "The Internet" is
+  `0.0.0.0/0` except 10/8, 172.16/12, 192.168/16 and 169.254/16, the existing SpecPulse rule, from the start: tenant-set
+  repositories and model endpoints must not reach the LAN or the cluster. In phase 3, `identity` and the app pod also
+  get egress to `edge`/`edge-proxy` TCP 8443, the Cilium-translated VIP (as `edge/proxy/cluster-egress.yaml`).
+- Recorded trust boundary: NetworkPolicy is per pod, so the web and provision containers share both permissions and
+  reachability; their separation is the secret mounts only.
+- Admin console and master realm: `kubectl --context admin@ai port-forward` only, never a host.
+
+**D7. Edge staging state (ADR 0040 amendment, phase 3).** Today a private host admits the admin tier only, refuses
+`cluster_access`, and gets a public DNS record pointing at the VIP. Add a host field `publish` (default `true`); with
+`publish: false` the renderer emits no Cloudflare DNS record and no tunnel route for the host. Both new hosts start
+`exposure: public`, `edge: tunnel`, `auth: native`, `access_gated: false`, `cluster_access: true`, `lan_dns: true`,
+`publish: false`: reachable on the direct listener from the LAN tier (which includes dev-workers and CI runners, accepted
+for sign-in paths that will be public anyway) and the cluster tier, from nowhere else. Phase 4 flips `publish: true`.
+The renderer refuses `publish: false` with `edge: direct` (the WAN-forwarded VIP would serve it).
+
+**D8. The pods reach the authority with `hostAliases`.** The app pod and `identity` get `hostAliases`
+`auth.specpulse.ai` (and `specpulse.ai` for the app pod) -> the VIP `192.168.0.51`, plus the D6 egress to edge-proxy
+8443 and `cluster_access: true` on the host. Scoped to two workloads, in Git with them, no Talos change. The
+`routes`/`routes_default` allowlist on `auth.specpulse.ai` is already allowed with `cluster_access` on a public native
+host; `restricted_paths` are not used, and the validator is not loosened.
 
 ## Phases
 
-**Phase 1: database and Keycloak, private (this PR after review).** Namespace, CNPG Cluster, Keycloak Deployment and
-Service, NetworkPolicies, the two SOPS Secrets, the Flux Kustomization and allowlist entry. No app image, no edge, no DNS.
-<!-- codex: Apply the restricted Pod Security labels used by the existing namespaces and specify RuntimeDefault seccomp and non-root settings. Validate the rendered manifests and admission of the operator-generated pods. -->
-<!-- codex: Only the bootstrap credential and database password are consumed in phase 1. Consider deferring reconciliation of the Google Secret until phase 2 and minimize the time the privileged bootstrap client remains active. -->
+**Phase 1: database and Keycloak, no ingress (first PR after this plan).** Namespace (Pod Security `restricted`
+enforce/audit/warn, as `specpulse`), CNPG Cluster, PodMonitor, Keycloak, the `install` Secret, NetworkPolicies, the
+identity Flux Kustomization and allowlist entry.
 Verify:
-- CNPG healthy (2/2), Keycloak Ready, 0 restarts.
-  <!-- codex: Verify actual streaming replication, separate node placement and Keycloak reconnection after a controlled switchover. Check that the generated app Secret works and the master realm persists through a restart. -->
-- Through a port-forward with the forwarded headers set: `/realms/master/.well-known/openid-configuration` names the
-  issuer `https://auth.specpulse.ai/realms/master`; only the master realm exists; the `sp-install` client exists.
-- From a throwaway pod in another namespace, 8080 and 5432 are refused.
-  <!-- codex: Also test an unselected pod inside the namespace, management port 9000 and positive connectivity from allowed workloads. Policy drops can time out, so distinguish a denied connection from an unhealthy backend. -->
+- CNPG Ready with 2 instances on different nodes, streaming replication active (`pg_stat_replication`), Keycloak Ready,
+  0 restarts; a controlled CNPG switchover, after which Keycloak reconnects; a Keycloak restart keeps the master realm.
+- Port-forward: `/realms/master/.well-known/openid-configuration` has the issuer
+  `https://auth.specpulse.ai/realms/master`; only master exists; client `sp-install` exists.
+- Policies, each with a positive control so a timeout is not mistaken for a denial: from a pod in another namespace and
+  from an unlabelled pod in `specpulse-hosted`, 8080, 9000 and 5432 are refused; `identity` reaches 5432; the CNPG
+  instances replicate; the operator reads status; Prometheus scrapes 9187.
+- `kubectl --context admin@ai -n specpulse-hosted get pods` admitted under `restricted`, including the operator's pods.
 
-**Phase 2: the app, still with no ingress (after #112 merges and its Publish run gives a digest).**
-- One-shot `install` Job, the image pinned by digest. The Job's name carries the digest prefix, so a re-pin is a new Job,
-  never a mutated one (the immutable-Job wedge).
-  <!-- codex: Override the image entrypoint with python -m specpulse.hosted and pass install, provision or web as the respective argument. All three require both origins, and install requires exactly policy, clients, install and provision under /run/secrets. -->
-  <!-- codex: Flux wait does not order resources within one reconciliation. Gate the Job on healthy identity and the Deployment on successful installation, including during a fresh rebuild, or the worker exits during its initial authentication. -->
-  <!-- codex: A digest suffix misses same-image Job template changes and reruns the installer on every upgrade. Define an explicit retry or revision mechanism and test interrupted installation with the original credentials, including rejection of a mismatched worker credential. -->
-- One Deployment `specpulse-hosted`, replicas 1, Recreate, with two containers that share the `control` volume (SQLite
-  WAL, uid 10001, the stack asks for one web and one worker in the same pod): `web` (port 8000; `policy`, `clients`,
-  `root`; also mounts `customers` at `/data`) and `provision` (`policy`, `clients`, `provision`, `google_id`,
-  `google_secret`). PVCs `control` 1Gi and `customers` 20Gi on `qnap-iscsi`. Read-only root, `/tmp` emptyDir, uid 10001.
-  <!-- codex: Mount the same filesystem at /control in both containers, use ReadWriteOnce block-backed PVCs and set fsGroup 10001 for writable roots. Verify concurrent first-start migrations, WAL locking and persistence through rescheduling. -->
-  <!-- codex: Give each container a separate writable /tmp and disable service-account token mounting for the Deployment and Job. Preserve the existing app's non-root, dropped-capability and privilege-escalation restrictions. -->
-  <!-- codex: Specify resource requests and limits for PostgreSQL, web and provision plus storage alerts. The existing SpecPulse deployment already needed a higher memory limit for analysis, and hosted web also runs the scheduler across customers. -->
-- `SPECPULSE_UI=all`.
-Verify: the installer exits 0; `sp-install` is gone and `sp-provision` holds create-realm; the worker creates `sp-login`
-with the Google broker and the app client (redirect `https://specpulse.ai/auth/callback`); `/healthz` with the
-configured Host answers 200 inside the pod.
-<!-- codex: Configure the web readiness probe with Host specpulse.ai. The endpoint only queries the registry, so independently verify worker reconciliation and monitor persistent reserved or linked enrollments and provisioning failures. -->
+**Phase 2: the app, still no ingress (after #112 merges).**
+- Gate: the merged revision's `compose.hosted.yaml` and `docs/hosted.md` are re-read against this plan; the Publish
+  run's image is checked (`org.opencontainers.image.revision` = the merge commit, digest pinned) and used for all three
+  roles, entrypoint `python -m specpulse.hosted` with argument `install`, `provision` or `web`, env `SP_ORIGIN`,
+  `SP_AUTHORITY`, `SPECPULSE_UI=all`.
+- Install Job `install-r1` (revision suffix bumped by hand when a re-run is wanted; the installer is idempotent: fresh,
+  repeated and interrupted runs passed upstream). `backoffLimit` 3; uid 10001, read-only root, `/tmp` emptyDir, no
+  service-account token. An interrupted install is retried with the ORIGINAL credentials only (the runbook says so); a
+  mismatched worker credential must stop it, which the upstream test covers.
+- App Deployment `specpulse-hosted`, replicas 1, Recreate, no service-account token, `fsGroup: 10001`: containers `web`
+  (port 8000) and `provision`, both mounting PVC `control` (RWO, `qnap-iscsi`, 1Gi) at `/control`; `web` also mounts
+  PVC `customers` (RWO, 20Gi) at `/data`. Read-only roots, a separate `/tmp` emptyDir each, uid 10001, no privilege
+  escalation, capabilities dropped, seccomp `RuntimeDefault`. Requests/limits: web 500m/1Gi -> 2 / 4Gi (hosted web
+  also runs the scheduler across customers; the standalone app needed a higher limit for analysis), provision
+  100m/256Mi -> 1 / 512Mi. Service `specpulse-hosted` port 8000 (used in phase 3).
+- Readiness: `/healthz` with `Host: specpulse.ai`. It only queries the registry, so the worker is verified separately.
+Verify: the Job completes; `sp-install` is gone and `sp-provision` holds create-realm; the worker creates `sp-login`
+with the Google broker and the app client (redirect `https://specpulse.ai/auth/callback`); both containers start on a
+fresh `control` volume (concurrent first-start migrations, WAL locks); the pod is rescheduled once and the data
+persists. Then the follow-up commit removes the `KC_BOOTSTRAP_ADMIN_*` env, Keycloak restarts, and `sp-install` is NOT
+recreated. A runbook records Keycloak's private recovery: the offline `kc.sh bootstrap-admin` command during
+maintenance, a permanent MFA-protected operator, removal of the temporary one, and that console redirects work through
+a port-forward with the fixed hostname.
 
-**Phase 3: the edge, LAN-only.** Needs edge changes, reviewed on their own (ADR 0040 amendment):
-<!-- codex: Define the staging exposure explicitly. Current private hosts admit only the admin tier, reject cluster_access and generate public DNS-only A records pointing at the VIP, so an unrelated DNS apply could publish the names early. -->
-- **Multi-zone registry.** Today `hostnames.yaml` has one `zone: chifor.me`, the Cloudflare module a single `zone_id`
-  and a `zone == "chifor.me"` precondition, and `gateway.py` builds names as `<host>.<zone>`. Add a per-host `zone`
-  (default `chifor.me`) and a zone map in the Cloudflare module (`specpulse.ai` = `d1529cf706dc047f91da5c71abe722f6`).
-  An apex host (`specpulse.ai` itself) needs a name form the registry does not have today.
-  <!-- codex: Use stable registry identifiers distinct from DNS names, validate unique resolved FQDNs and preserve existing OpenTofu resource addresses. Update both artifact and per-record preconditions, generated DNS and LAN files, gateway reconciliation and smoke coverage together. -->
-  <!-- codex: Define the direct-mode target independently of the host's zone to avoid an apex CNAME pointing to itself. Pin these hosts to tunnel initially and test the global mode switches without changing existing chifor.me records. -->
-  <!-- codex: The Cloudflare module README scopes its DNS token to chifor.me. Verify separate OpenTofu and cert-manager permissions for the active, delegated specpulse.ai zone before relying on either. -->
-- **Certificate.** A second Certificate for `specpulse.ai` and `auth.specpulse.ai` from `letsencrypt-cloudflare`
-  (DNS-01; the ClusterIssuer has no zone selector and the token covers all zones of the account), mounted beside the
-  `*.chifor.me` one in Caddy.
-  <!-- codex: Wait for issuance before rolling the shared DaemonSet. The renderer loads one pair, cert-reloader.sh hashes only /certs and cert-probe.sh checks one chifor.me SNI, so extend all three and test independent renewal without disrupting existing hosts. -->
-- **Caddy.** `specpulse.ai` -> the app Service 8000. `auth.specpulse.ai` with `routes_default: 404` and only
-  `/realms/sp-[a-z0-9-]+/` and `/resources/` routed to `identity:8080`; `/admin`, `/realms/master`, health and metrics
-  are never routed. `uri_guard: true`. Forwarded headers overwritten. No request or response body, query or cookie
-  logging on either host.
-  <!-- codex: Quote routes_default as "404" for the validator and anchor both regexes. The actual realm names are sp-login and sp- followed by 32 lowercase hex digits, and a whole-realm prefix also exposes account endpoints beyond sign-in. -->
-  <!-- codex: Explicitly keep the application's /healthz private. The proposed catch-all app backend currently forwards it. -->
-  <!-- codex: The existing edge_upstream snippet omits X-Forwarded-Port. Set it to 443, preserve Host, and verify forwarded and identity header handling on both listeners. -->
-  <!-- codex: Existing log filters redact request URI queries but do not cover every Location or Referer value. Check synthetic callback data against access and error logs and disable caching, challenge pages and URL rewriting on authentication paths. -->
-- **LAN DNS.** UniFi local records for both names -> the VIP (`lan_dns`), so the owner's browser reaches them from the
-  LAN before any public DNS record exists. Google never calls `auth.specpulse.ai`; the broker calls Google.
-  <!-- codex: Use the gateway's CNAME to edge-vip.lan pattern, verify A resolution and absence of AAAA answers, and commit gateway-state.yaml after the hash-bound plan and apply. -->
-- **The pods must reach the authority over TLS** (the stack's requirement: Keycloak and the web process fetch
-  `https://auth.specpulse.ai`). Pods resolve public DNS and would find no record. Options, to be decided in the edge
-  review: (a) `cluster_access: true` on `auth.specpulse.ai` plus Talos host entries, which today's validator refuses on a
-  host with restricted paths (it would need the cluster tier admitted to the routed paths only); (b) `hostAliases` in
-  the two pods to the VIP, plus the cluster tier admitted on that host, same validator question; (c) an in-cluster TLS
-  hop. Recommendation: (a), with the validator rule made "cluster tier admitted only where the LAN tier is, never to
-  restricted paths".
-  <!-- codex: The proposed allowlist uses routes, which the validator already permits with cluster_access on public native hosts. The staging blocker is private exposure, so avoid weakening the general restricted_paths safeguard. -->
-  <!-- codex: Talos entries affect every pod and require rollout across node configurations. For two callers, compare scoped hostAliases with the operational cost of a cluster-wide DNS change and retain the same source-tier checks. -->
-  <!-- codex: From both workloads verify authority resolution, certificate chain and hostname validation, broker token exchange and JWKS retrieval. Keep the master and administration endpoints inaccessible through the VIP even to cluster sources. -->
-Verify (owner, from the LAN): one permitted and one denied real Google login, consent screen, signup and returning
-login, logout and re-login with another account, as in the stack's doc step 7.
-<!-- codex: The initial policy admits nobody new. Obtain an explicit test policy and enable the intended Google consent audience first, verifying domain ownership and founder authorization for managed accounts. -->
-<!-- codex: Complete step 7 with verified Workspace claims, denied ordinary-member settings writes, isolated personal workspaces and theme persistence. Include session refresh after a role change and verify that lowering personal_limit leaves existing customers able to sign in. -->
-<!-- codex: Run the edge unit and runtime fixtures plus LAN smoke before publication. Test the form POST callback, denied master and administration paths, ambiguous URI rejection and refusal of external sources during staging. -->
+**Phase 2.5: backup and restore, before any real sign-in.** State becomes irreproducible at phase 2 (installer-held
+credentials, realms, member bindings in both PostgreSQL and the SQLite registry). The stack requires a matched, offline
+set: ingress closed; web, worker and Keycloak stopped; an encrypted PostgreSQL dump; offline snapshots of `control` and
+`customers` (with SQLite journals); the secrets separately; the image versions and configuration. Mechanism, in its own
+reviewed runbook PR: a `just` recipe that suspends the three Kustomizations in Git-recorded order (or scales via a
+commit), dumps `identity` from the CNPG primary, snapshots both PVCs (CSI snapshot or a read-only holder pod; the
+estate's file-level backup skips unmounted volumes, so whichever is chosen is checked by inspecting the artifacts), then
+resumes. Gate: one full restore into an isolated namespace: SQLite integrity and foreign keys, founder uniqueness, realm
+mappings, credential readability, tickets invalidated, a login against the restored set.
 
-**Phase 4: public.** `exposure: public` on both hosts (approved), Cloudflare DNS records via `just` (tofu apply, plan
-first), the edge smoke. Gates before it: a backup of `sp-identity-pg` (the estate's nightly dump covers infra-pg
-only: extend it, or a CNPG-native backup) and of the two PVCs (Velero), and the rate limit on sign-in starts the stack's
-doc asks for (Caddy has no rate-limit module in our build today: Cloudflare's free-plan rule, or a module, decided in
-the edge review).
-<!-- codex: The checked-in edge/cloudflared.yaml still lists individual host routes ending in a catch-all 404. Add both tunnel routes to edge-proxy-tunnel and bump the connector config revision before DNS publication, or verify an independently deployed catch-all. -->
-<!-- codex: Specify edge: tunnel, auth: native and access_gated: false for both public hosts. A Cloudflare rate limit only protects proxied traffic, so ensure a later direct-mode switch cannot silently bypass this gate. -->
-<!-- codex: Cover POST /auth/start for both signin and signup intents and verify the limit with real client attribution while exempting callbacks from challenges. Confirm the selected Cloudflare plan supports the required rule. -->
-<!-- codex: The hosted recovery contract requires closed ingress and stopped web, worker and Keycloak for coordinated encrypted PostgreSQL and SQLite backups including journals, plus separately protected secrets and image versions. Independent nightly copies can disagree about realm membership. -->
-<!-- codex: Verify the backup mechanism actually captures both offline PVCs. The estate's filesystem backup pattern skips unmounted volumes, so use supported offline snapshots or a controlled read-only holder and inspect the resulting backup artifacts. -->
-<!-- codex: Rehearse an isolated restore before opening traffic, checking SQLite integrity and foreign keys, founder uniqueness, realm mappings and credential readability. Invalidate restored tickets and verify role enforcement and a real login before cutover. -->
-<!-- codex: Review an OpenTofu plan showing only intended record changes and test both hosts from outside the LAN after publication, including OAuth callbacks, TLS, denied paths and the unchanged private specpulse.chifor.me host. -->
+**Phase 3: the edge for the LAN and cluster tiers (D7, D8; a separate edge PR, ADR 0040 amendment, Codex-reviewed).**
+- Registry: hosts keyed by stable identifiers, with `zone` (default `chifor.me`) and `name` (`@` for the apex);
+  resolved FQDNs validated unique; existing OpenTofu resource addresses unchanged (plan shows no change for
+  chifor.me records). The Cloudflare module gets a zone map (`specpulse.ai` = `d1529cf706dc047f91da5c71abe722f6`) and
+  per-record zone preconditions; the direct-mode target is defined independently of the host's zone (no apex CNAME to
+  itself). Generated DNS and LAN files, the gateway and the smoke follow. The token's scope was read on 2026-12-14
+  (DNS edit on all zones of the account; the module README's "chifor.me only" is stale and is corrected); a plan
+  against the new zone proves it for OpenTofu, an issued certificate for cert-manager.
+- Certificate `specpulse-ai` for `specpulse.ai` and `auth.specpulse.ai` (DNS-01, `letsencrypt-cloudflare`). Issued
+  BEFORE the edge DaemonSet rolls. The renderer, `cert-reloader.sh` and `cert-probe.sh` learn a second pair and SNI;
+  renewal of each pair is tested independently.
+- Caddy, `specpulse.ai`: the app Service 8000, except `/healthz` (404 at the edge). `auth.specpulse.ai`:
+  `routes_default: "404"`; routed to `identity:8080` only an anchored allowlist under `^/realms/sp-login/` and
+  `^/realms/sp-[0-9a-f]{32}/` (the OIDC auth, token, certs, logout and userinfo endpoints, the discovery document, the
+  broker endpoint and `login-actions/`) plus `^/resources/`; the account console and everything else is not routed.
+  The exact path list is checked against the stack's flows (sign-in, signup, broker, logout) in the edge PR.
+  `uri_guard: true`. Forwarded headers overwritten, with `X-Forwarded-Port: 443` added; Host preserved. Synthetic
+  callback data checked absent from access and error logs (queries, `Location`, `Referer`); no caching, no challenge,
+  no URL rewriting on authentication paths.
+- LAN DNS: the gateway's CNAME-to-`edge-vip.lan` pattern; A answers checked, no AAAA; `gateway-state.yaml` committed
+  after the hash-bound plan and apply.
+- Pods: D8 `hostAliases` and egress. From both workloads: resolution, certificate chain and hostname validation, the
+  broker's token exchange and JWKS fetch; master and admin paths refused through the VIP for the cluster tier too.
+- Before the owner's test: the edge unit and runtime fixtures and the LAN smoke pass; the form POST callback works;
+  master and admin paths, ambiguous URIs and an outside source are refused.
+Verify (owner, from the LAN), with an explicit TEST policy the owner names first (e.g. `personal_limit = 1` and one
+managed domain with a pinned founder), the Google client in Testing mode with listed test users: one permitted and one
+denied real Google login, the consent screen and Workspace claims, signup and returning login, an ordinary member's
+denied settings write, isolated personal workspaces, theme persistence, logout and re-login with another account, session
+refresh after a role change, and that lowering `personal_limit` keeps existing customers able to sign in.
+
+**Phase 4: public (approved).** `publish: true` on both hosts, `edge: tunnel`. Before DNS publication:
+- the tunnel routes for both hosts in `edge/cloudflared.yaml` ahead of its catch-all 404, connector config revision
+  bumped;
+- Cloudflare zone settings in the module for `specpulse.ai`: Bot Fight Mode off, a cache bypass and no challenge on the
+  authentication paths, and the free plan's one rate-limiting rule on `POST /auth/start` (both sign-in and signup
+  intents), callbacks exempt. The renderer refuses `edge: direct` for these hosts while their only rate limit is at
+  Cloudflare;
+- the phase 2.5 backup has run on the live data within the last day;
+- the Google client moves out of Testing mode with the production policy the owner names.
+Then a `tofu plan` showing only the intended records, the apply, and checks from outside the LAN: TLS, OAuth callbacks,
+denied paths, and the unchanged `specpulse.chifor.me`.
 
 ## Out of scope
 
-The existing `specpulse` namespace and host; the estate Keycloak (`id.chifor.me`); any realm created by hand.
+The existing `specpulse` namespace and host; the estate Keycloak (`id.chifor.me`); any realm created by hand;
+generalising the lost-slot re-clone job.
 
 ## Rollback
 
-Phase 1-2: delete the Flux Kustomization (prune removes the namespace's objects; the CNPG PVCs go with the Cluster).
-<!-- codex: Namespace pruning is destructive teardown and the root Flux reconciliation can recreate a manually deleted Kustomization. Preserve storage and keys during ordinary rollback, use a Git-managed suspension or compatible image rollback, and reserve teardown for confirmed disposable data. -->
-<!-- codex: qnap-iscsi uses Retain. Inventory released PVs and their underlying LUNs and document explicit recovery or secure disposal, since deleting claims does not erase the stored data. -->
-Nothing else references them. Phase 3-4: revert the registry change and re-render; `tofu apply` removes the DNS records.
-<!-- codex: Close routes first and verify denial through both listeners while DNS caches expire. Reconcile UniFi state, connector routes, pod or Talos name overrides and certificate mounts as applicable, preserving the complete recovery set for any data rollback. -->
+Ordinary rollback keeps storage and keys:
+- an app or Keycloak problem: pin the previous image (or revert the commit); with prune disabled on the Namespace, PVCs
+  and Cluster, a revert never deletes data;
+- to stop everything: `suspend: true` on the Kustomizations in Git (a deleted Kustomization would be recreated by the
+  root reconciliation), then scale to zero by commit;
+- edge: close the routes first (`publish: false`, then the hosts removed), verify refusal on both listeners while DNS
+  caches expire, then remove the records with `tofu apply`; reconcile the UniFi records, tunnel routes, `hostAliases`
+  and certificate mounts.
+Teardown (data deleted) is a separate, owner-approved step: `qnap-iscsi` volumes are `Retain`, so it also inventories the
+released PVs and their LUNs and disposes of them explicitly. A data rollback restores the full phase 2.5 set together.
 
-<!-- codex-review-status: complete -->
+<!-- codex-review-status: pending -->
