@@ -13,6 +13,7 @@ port_forward:
   name: ailab-edge-https
 static_dns:
   api.chifor.me: 8c17c6d1-b4e9-49fe-82be-3e5622d631d2
+  auth.specpulse.ai: 74234d6e-c79a-4ed4-bf11-3d1018c728d7
   chat.chifor.me: eef7e3a4-1141-4846-8fdc-4e7dc974fe27
   edge-canary.chifor.me: 832b510d-6bf0-4868-ab36-8d529a2d1e2b
   edge-vip.lan: d7d2eeb6-020e-4cb4-a39c-69399e998fe2
@@ -25,6 +26,7 @@ static_dns:
   relay.chifor.me: 726b1140-ac35-4b54-85b3-1ebe5d11fdab
   router.chifor.me: c2b98e89-c5cd-4217-a75a-280fc017f37f
   search.chifor.me: e3acdd0e-a9ea-4f08-b9d9-30f18fa56ebd
+  specpulse.ai: ce0841d0-f77c-413b-a89e-4f7429882f48
   specpulse.chifor.me: e08d4611-1b63-4fe6-8b30-071c0d5de81f
   sso.chifor.me: 51935107-998e-4fc0-9a5b-79eb1c5d5eb9
   status.chifor.me: b109dabb-6f72-479e-a543-7d2e3336a326
