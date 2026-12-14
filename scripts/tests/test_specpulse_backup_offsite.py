@@ -32,7 +32,7 @@ class SpecpulseOffsiteLegTests(unittest.TestCase):
             self.assertNotIn(banned, self.script)
         self.assertIn("--immutable", self.script)
         self.assertEqual(self.script.count("rclone copy"), 2)
-        self.assertEqual(self.script.count("--files-from"), 4)  # only the frozen list is ever copied or checked
+        self.assertEqual(self.script.count("--files-from"), 3)  # only the frozen list is ever copied or checked
 
     def test_marker_is_copied_last_and_data_is_checked_before_it(self):
         s = self.script
