@@ -143,7 +143,10 @@ class Incomplete(Exception):
 # ---------------------------------------------------------------------------------------------- helpers
 # EVERY external call (docker, journalctl, systemctl, logger) goes through _exec, by way of run() or log(), and
 # both bound it by what is left of the pass deadline (time_left): a slow dockerd or journald can then never push
-# the pass past the wrapper's kill before save_state and write_beacon have run.
+# the pass past the wrapper's kill before save_state and write_beacon have run. That holds for `log` mode, the
+# deployed one. In `enforce` it does not yet (ailab#2346, which gates the switch): the process step's TERM wait
+# (TERM_WAIT_SEC) is not budgeted, the test-only KILL_CMD hook is not routed through _exec, and a failed journal
+# read counts as 'no task seen' (b_epoch stays None, so the compose project veto is empty).
 MIN_CALL_SEC = 1.0       # a call with less than this left of its budget is REFUSED, not started
 LOG_TIMEOUT_SEC = 3.0    # one journal line
 LOG_GRACE_SEC = 5.0      # a log line may run this far past the deadline (the last 10 s are for state + beacon)
@@ -590,7 +593,8 @@ K3D_KEPT_REASONS = ("in_use", "snapshot_mismatch", "listing_failed", "new_member
 # (docker, journalctl, systemctl, logger) gets min(its own timeout, what is left of it), or is REFUSED when under
 # MIN_CALL_SEC (1 s) is left (see run() and log(); a refusal is a failed call, and no caller removes anything on a
 # failed call). That leaves the last 10 s for the log lines (which may run to 55 s), save_state and write_beacon
-# that main() still runs, so the wrapper has no reason to kill a run that is writing its state.
+# that main() still runs, so in `log` mode the wrapper has no reason to kill a run that is writing its state
+# (the enforce-only gaps are listed with run() above and in ailab#2346).
 # `docker rm -f -v` deletes a k3s node's anonymous image-store volume synchronously (often tens of GB), so a unit's
 # containers go in ONE call: the docker CLI removes the arguments of one `docker rm` concurrently (at most 50 at a
 # time: parallelOperation's default), so every removal starts within one round trip of the final check, where one

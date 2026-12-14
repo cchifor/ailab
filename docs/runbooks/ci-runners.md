@@ -337,7 +337,8 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
     status or output: an id that is gone counts in `last_reaped`, one still there is logged
     `FAILED (still present: <id>)`, and if the listing itself fails nothing is counted and the journal says
     the outcome is unknown. A half-removed unit is judged afresh, fail closed, on the next tick. The run
-    has one deadline, 50 s from its start (the wrapper kills it at 60 s), and EVERY external call (docker,
+    has one deadline, 50 s from its start (the wrapper kills it at 60 s). In `log` mode (every host today),
+    EVERY external call (docker,
     journalctl, systemctl, logger) gets what is left of it or is refused, a refusal counting as a failed call
     (nothing is removed on one). A unit is started only with 20 s left (units skipped for that are logged in one
     line), its final check keeps 10 s unspent for the `rm` and the listing (a check that cannot fit is kept as
@@ -346,7 +347,10 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
     leaving the last 10 s for the log lines, the state file and the beacon. If the wrapper still kills the run, no
     `rm` has started during a final check, dockerd finishes an `rm` already in flight, and the next tick
     re-snapshots and judges what is left afresh. A unit of more than 50 containers (one `docker rm` removes at
-    most 50 at once) is kept whole as `too_large`, never removed in pieces.
+    most 50 at once) is kept whole as `too_large`, never removed in pieces. The bound does NOT yet hold in
+    `enforce`: the process step's 10 s TERM wait is not budgeted, and a failed journal read counts as "no task
+    seen", which empties the compose project veto. Both are in ailab#2346, which must close before any host
+    is switched to `enforce`.
     Every container k3d owns (label `app=k3d` or any `k3d.cluster` label, whatever its name now is)
     and its anonymous volumes are kept out of the ordinary removal path, also one whose unit was refused (the
     two snapshots differed); only a container with the label and a `k3d-` name is ever removed by the k3d
