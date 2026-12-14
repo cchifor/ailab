@@ -348,6 +348,28 @@ the edge, not only the absent public DNS. Steps 1
 and 3 (raising the limit) are already done by #2371. Step 4 ("Close") does not apply to the launch: sign-up stays open.
 The checks of step 2, and the revocation path, apply unchanged.
 
+**Company domains.** Owner decision, 2026-12-14 18:40Z: open company sign-up, starting with the owner's own
+Workspace domain. The owner's first test account was a kartra.com Google Workspace account. The app refuses a managed
+account whose domain is not in `[domains]`, and `personal_limit` does not apply to it. So the policy now also holds
+`"kartra.com" = "*"`:
+- the first kartra.com account to sign up founds that workspace;
+- later kartra.com accounts join it;
+- the owner signs up first, on the LAN.
+
+The owner chose `"*"` over a pinned founding address. Founding is therefore first-come, and only the phase 3 edge
+(LAN and cluster sources only) guarantees that the owner comes first. **Precondition for phase 4:** the edge must not
+be opened, by merging the flip or creating the public records, until both of these hold:
+- the owner has founded the kartra.com workspace;
+- the step 2 checks pass on it: exactly one founding member, the owner's address, linked to `google`.
+
+The policy format takes only exact domains. "Any company domain" needs an app change in cchifor/specpulse. Until that
+ships, each further company is one more `[domains]` entry, with the revision bump. Choose the value deliberately:
+- `"*"`: the first account from that company to sign up founds the workspace and administers the colleagues who join
+  later. That is a strong grant for a company that is not the owner's.
+- A founding address (`"name@company.example"`): only that account can found the workspace; others join it after.
+
+The step 2 checks apply to a company workspace as well: its realm, its users and the federated links.
+
 **What "owner only" can mean.** The policy has no per-address allowlist for personal (unmanaged Google) accounts.
 `personal_limit` admits the first N new identities in arrival order. A display name or an email suffix has no effect
 (`docs/hosted.md` of cchifor/specpulse, step 4). A managed domain can pin a founding address, but only after the DNS
