@@ -439,6 +439,40 @@ def one_forwarded_port(res):
     return [] if got == ["443"] else [f"X-Forwarded-Port reached the backend as {got}"]
 
 
+def forwarded_once(res, host, client):
+    """The raw header list the backend got (the echo keeps duplicates; echo_headers() would keep only the last):
+    exactly one client address in each of CF-Connecting-IP, X-Real-IP and X-Forwarded-For, the client's, and exactly
+    one X-Forwarded-Host (the host, whatever its case or trailing dot), X-Forwarded-Proto `https` and X-Forwarded-Port
+    `443`, whatever the client sent."""
+    e = echo(res)
+    if e is None:
+        return ["not an echo response"]
+    got = {}
+    for k, v in e["headers"]:
+        got.setdefault(k.lower(), []).append(v)
+    want = {"cf-connecting-ip": lambda v: v == client, "x-real-ip": lambda v: v == client,
+            "x-forwarded-for": lambda v: v == client, "x-forwarded-host": lambda v: v.lower().rstrip(".") == host,
+            "x-forwarded-proto": lambda v: v == "https", "x-forwarded-port": lambda v: v == "443"}
+    return [f"{name} reached the backend as {got.get(name, [])}" for name, ok in want.items()
+            if len(got.get(name, [])) != 1 or not ok(got[name][0])]
+
+
+def host_variants(host):
+    """The same name as a client can spell it: upper case, a trailing dot, both."""
+    return [host.upper(), host + ".", host.upper() + "."]
+
+
+def refused_or(routed):
+    """A host variant is either refused before any backend (a 4xx from the proxy), or routed exactly as the canonical
+    name is (the `routed` check)."""
+    return lambda r: [] if (not r.get("error") and 400 <= r["status"] < 500 and echo(r) is None) else routed(r)
+
+
+def same_host(res, host):
+    eh = echo_headers(res) or {}
+    return [] if eh.get("host", "").lower().rstrip(".") == host else [f"Host reached the backend as {eh.get('host')!r}"]
+
+
 def distinct_answers(results, ids):
     """Each request reached the backend: every answer has its own X-Test-Seq (none was replayed or stored)."""
     seqs = [seq(results.get(i, {})) for i in ids]
@@ -613,14 +647,18 @@ def sp_tunnel_cases(reg, label, full=False):
             ("tunnel", tunnel(f"{label}-tun-auth", SPA, DISCOVERY), lambda r: not_backend(r, 404)),
             ("tunnel", tunnel(f"{label}-tun-http", SP, visitor='{"scheme":"http"}'), lambda r: not_backend(r, 404)),
             ("tunnel", tunnel(f"{label}-tun-noip", SP, cf_ip=None, visitor=None), lambda r: not_backend(r, 404)),
-        ]
+        ] + [("tunnel", tunnel(f"{label}-tun-var-{i}", v, DISCOVERY if v.lower().rstrip(".") == SPA else "/"),
+              lambda r: not_backend(r, 404)) for i, v in enumerate(host_variants(SP) + host_variants(SPA))]
     if not (render.published(reg, "specpulse-ai") and render.published(reg, "specpulse-ai-auth")):
         raise RuntimeError("specpulse.ai and auth.specpulse.ai are published together or not at all")
     app, idp = reg["hosts"]["specpulse-ai"]["backend"]["url"], reg["hosts"]["specpulse-ai-auth"]["backend"]["url"]
     fwd = lambda host: {"Host": host, "X-Forwarded-Host": host, "X-Forwarded-Port": "443"}  # noqa: E731
+    spoof = SPOOF + [["X-Forwarded-Port", "80"]]
     cases = [
-        ("tunnel", tunnel(f"{label}-tun", SP, headers=SPOOF), lambda r: expect(r, 200, app, W, present=fwd(SP))),
-        ("tunnel", tunnel(f"{label}-tun-auth", SPA, DISCOVERY), lambda r: expect(r, 200, idp, W, present=fwd(SPA))),
+        ("tunnel", tunnel(f"{label}-tun", SP, headers=spoof),
+         lambda r: expect(r, 200, app, W, present=fwd(SP)) + forwarded_once(r, SP, W)),
+        ("tunnel", tunnel(f"{label}-tun-auth", SPA, DISCOVERY, headers=spoof),
+         lambda r: expect(r, 200, idp, W, present=fwd(SPA)) + forwarded_once(r, SPA, W)),
         ("tunnel", tunnel(f"{label}-tun-http", SP, "/login?x=1", visitor='{"scheme":"http"}'),
          lambda r: expect(r, 308, location="https://specpulse.ai/login?x=1")),
         ("tunnel", tunnel(f"{label}-tun-noip", SP, cf_ip=None), lambda r: not_backend(r, 400)),
@@ -629,8 +667,24 @@ def sp_tunnel_cases(reg, label, full=False):
          lambda r: not_backend(r, 404)),
         ("tunnel", tunnel(f"{label}-tun-admin", SPA, "/admin/master/console/"), lambda r: not_backend(r, 404)),
         ("tunnel", tunnel(f"{label}-tun-guard", SPA, "/realms/sp-login/%2e%2e/master/"), lambda r: not_backend(r, 404)),
-        ("tunnel", signin_post(f"{label}-tun-callback", SP, listener="tunnel"), lambda r: signin_kept(r, app, SP, W)),
+        ("tunnel", signin_post(f"{label}-tun-callback", SP, listener="tunnel"),
+         lambda r: signin_kept(r, app, SP, W) + forwarded_once(r, SP, W)),
     ]
+    # the same names in upper case or with a trailing dot: refused, or routed with every rule of the canonical name
+    # (its path rules, no-store, and one trusted value of each forwarded header)
+    for i, v in enumerate(host_variants(SP)):
+        cases += [
+            ("tunnel", tunnel(f"{label}-tun-var-sp-{i}", v, headers=spoof), refused_or(
+                lambda r: expect(r, 200, app, W) + same_host(r, SP) + forwarded_once(r, SP, W) + cache_policy(r, SP))),
+            ("tunnel", tunnel(f"{label}-tun-var-sp-health-{i}", v, "/healthz"), refused_or(lambda r: not_backend(r, 404))),
+        ]
+    for i, v in enumerate(host_variants(SPA)):
+        cases += [
+            ("tunnel", tunnel(f"{label}-tun-var-spa-{i}", v, DISCOVERY, headers=spoof), refused_or(
+                lambda r: expect(r, 200, idp, W) + same_host(r, SPA) + forwarded_once(r, SPA, W) + cache_policy(r, SPA))),
+        ] + [("tunnel", tunnel(f"{label}-tun-var-spa-no-{i}-{j}", v, path), refused_or(lambda r: not_backend(r, 404)))
+             for j, path in enumerate(["/realms/master/.well-known/openid-configuration", "/admin/master/console/",
+                                       "/realms/sp-login/account", "/metrics"])]
     if full:
         cases += [("tunnel", tunnel(f"{label}-tun-ok-{i}", SPA, path), lambda r, path=path: expect(r, 200, idp, W)
                    + target_kept(r, path)) for i, path in enumerate(SP_AUTH_ALLOWED)]
