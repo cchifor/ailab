@@ -38,9 +38,13 @@ kubectl --context admin@ai -n edge logs ds/edge-proxy -c caddy --tail=50
 To find which node announces the VIP, check `ip neigh show 192.168.0.51` on a LAN host and match
 the MAC to a control-plane VM, or read the speaker logs in `metallb-system`.
 
-**Every registry edit is followed by `just edge-render`**, and the registry, the Caddyfile and
-`kubernetes/edge/dns-records.json` are committed together: from P4 the DNS plan refuses a registry it
-was not rendered from (and CI refuses stale generated files).
+**Every registry edit is followed by `just edge-render`**, and the registry is committed together with everything it
+renders:
+- the Caddyfile, and a `site-<certificate>.caddy` per other zone, both in `kubernetes/apps/apps/edge/proxy`;
+- `kubernetes/edge/dns-records.json`;
+- `kubernetes/edge/lan-hosts.json`.
+
+From P4 the DNS plan refuses a registry it was not rendered from, and CI refuses stale generated files.
 
 ## Add a hostname (complete from P5)
 
@@ -49,16 +53,27 @@ record comes from the Cloudflare module only from P4. A host added before then n
 the old procedure (`docs/runbooks/internet-exposure.md`) as well, or only the LAN VIP serves it.
 Steps 1-3 work from P2; step 4 needs the gateway reconciler (P3) and the registry-driven DNS (P4).
 
-1. Add the entry to `hostnames.yaml`, with every security field and a `smoke` outcome, and start it
-   at `edge: tunnel` and `lan_dns: false`. A host in another zone sets `zone` (and `name`, `@` for the apex). That
-   zone needs a `zones` entry, a Certificate in `kubernetes/apps/apps/edge/certificates`, its Secret mounted in
-   `daemonset.yaml` (`CERT_PAIRS`, `PROBE_SNIS`), and a zone id in `kubernetes/infra/cloudflare/dns.tf`. A host
-   staged with `publish: false` gets no record and no tunnel route; flip it to `true` to publish it.
+1. Add the entry to `hostnames.yaml`, with every security field and a `smoke` outcome. Start it at `edge: tunnel`
+   and `lan_dns: false`, unless it is a `cluster_access` host: that one needs `lan_dns: true` (the renderer refuses
+   it otherwise), so it is served from the LAN as soon as it merges. Run its LAN smoke in the PR's verification, not
+   before the flip.
+   - **Another zone.** A host in another zone sets `zone`, and `name` (`@` for the apex). That zone needs:
+     - a `zones` entry;
+     - a Certificate in `kubernetes/apps/apps/edge/certificates`;
+     - its Secret mounted `optional: true` in `daemonset.yaml` (`CERT_PAIRS`, `PROBE_SNIS`; see "Certificates");
+     - a zone id in `kubernetes/infra/cloudflare/dns.tf`;
+     - DNS edit for the issuer token on that zone.
+   - **Staged, `publish: false`.** The host gets no record and no tunnel route: Caddy's tunnel listener refuses
+     it, and CI refuses a `cloudflared.yaml` rule that routes its name. Publishing it is a later change of its own,
+     with two parts. First the connector: a `cloudflared.yaml` rule (and the config-revision bump), and the
+     tunnel's DNS for its zone, which `just edge-dns-apply` creates. Then the flip to `publish: true` in the same
+     change, the module's plan reviewed first.
 2. In the SAME PR, if the backend has an ingress NetworkPolicy, admit the `edge-proxy` pods (namespace
    `edge`, `app.kubernetes.io/name: edge-proxy`), or the proxy cannot reach it and step 4 fails.
-3. `just edge-render` (it rewrites the Caddyfile and `kubernetes/edge/dns-records.json`), commit both,
-   open the PR. CI validates the schema and parity, checks both files are current, and runs the runtime
-   fixture. Merge, and wait for Flux to reconcile the policy and the proxy.
+3. Run `just edge-render`. It rewrites the Caddyfile, the site files, `kubernetes/edge/dns-records.json` and
+   `kubernetes/edge/lan-hosts.json`. Commit them all, and open the PR. CI validates the schema and the parity, checks
+   that every generated file is current, and runs the runtime fixture. Merge, and wait for Flux to reconcile the
+   policy and the proxy.
 4. `just edge-smoke --host <name>` from the LAN. Only when it passes: set `lan_dns: true`,
    `just edge-render`, commit and merge; then `just edge-gateway-plan`,
    `just edge-gateway-apply --plan-hash <hash>`, and `tofu apply` for its DNS record from a checkout at
@@ -333,6 +348,16 @@ commit that CI checks:
 
 Steps 2 to 4 roll the DaemonSet, and the new pods have no staged copy. Until step 2 has rolled out, a pod still serves
 its last staged copy for the zone.
+
+After each step has rolled out, check that the wildcard is still served, before you take the next step:
+- `just edge-smoke` passes for every chifor.me host;
+- `openssl s_client -connect 192.168.0.51:443 -servername edge-canary.chifor.me </dev/null 2>/dev/null | openssl x509 -noout -subject`
+  names `*.chifor.me`;
+- `edge_cert_files_not_loaded{certificate="edge-wildcard"}` is 0 on every pod.
+
+The runtime fixture (`just edge-test`) proves the states that a pod can pass through in between. A zone's pair is
+missing or broken, or a pod starts without its Secret, and in each the wildcard is still served and renewed. The
+fixture does not run the commit sequence itself.
 
 ## Inventory notes
 
