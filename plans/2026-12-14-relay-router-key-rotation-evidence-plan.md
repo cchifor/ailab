@@ -1,5 +1,13 @@
 # Relay Router-key rotation in production: a short-ceiling test window
 
+## Codex Review
+
+- Prefer observing an ordinary long-running production agent or using a supported per-agent Router key lifetime. The proposed tenant-wide change affects unrelated workloads and requires two shared Router restarts.
+- PR A would fail an existing CI assertion. The rollout also names the wrong Secret and follows a pod deletion procedure that risks concurrent SQLite writers.
+- Use a dedicated rotation window with a deadline calculated from actual key receipt. Correct the window commands and reserve time for confirmation, evidence collection and cleanup.
+- Require explicit Router and hub ceiling readbacks in both directions. Arrange recovery from every failure after PR A merges, including operator loss.
+- Prove that the same running agent adopted and successfully used the successor key. A later expiry and a confirmed database row alone leave that question open.
+
 ## Context
 
 Relay deliverable 6 is done once a running agent's Router key rotates in production. The owner removed the 7-day
@@ -10,235 +18,143 @@ ailab-k8s-4), was revoked by the window's close 4 minutes after it started (12-1
 A rotation needs a running agent past 75% of its key's life minus 300 s. With today's Router trust ceiling
 (`maxLifetimeSeconds` 86400) that is about 17h55m after the key is minted. The e2e window is capped at 45 minutes
 (`MAX_MINUTES=45`, no extensions). The adder must stay admin while the agent runs, and the reaper revokes that
-membership outside a window. No standing admin exists, by design, and this plan keeps it that way. Today no
-production agent is running at all: the Relay ledger shows no live key of any kind for the tenant. So the only
+membership outside a window. No standing admin exists, by design, and this plan keeps it that way. So the only
 production rotation that fits a window needs a shorter key life.
-
-This is an accelerated production rotation: the real hub, runtime, Router and code path, with a shorter key life.
-It does not validate the 24 h schedule as such. The record says so.
+<!-- codex: The reaper targets the two e2e identities specifically. First establish whether an independently authorized, ordinary production agent can be observed through its natural rotation without changing any membership or trust setting. -->
 
 ## Approach
 
-Temporarily lower the Router trust ceiling `maxLifetimeSeconds` from 86400 to 1500, run one e2e window with one
-rotating agent on ailab-k8s-4, collect the evidence, close, and restore 86400 at once.
-
-**Step 0: narrower paths, checked first.**
-- If a rotating production agent is running when this is scheduled and its key is due within the next few hours,
-  observe that rotation read-only instead, and change nothing.
-- There is no narrower lever. dev-worker-4 checked the hub at v0.22.3:
-  - a key's life has only three inputs: the 86400 hub cap, the stored Router ceiling and the agent's own end
-    (`router-keys.ts:219`, both callers `:558` and `router-key-rotation.ts:523`);
-  - `worker_grants.definition.maxLifetimeSeconds` is the agent's lifetime, not a key TTL;
-  - the template has no key-lifetime field.
-
-  Shortening the agent instead would make its key `rotation_not_needed`.
-
+Temporarily lower the Router trust ceiling `maxLifetimeSeconds` from 86400 to 2700, run one e2e window with one
+rotating agent, collect the evidence, then restore 86400.
+<!-- codex: Ask the Relay owner whether the normal issuance path supports requesting a shorter Router key for just this grant while retaining a longer agent lifetime. The local Add wrapper exposes no such option, and `revise --max-lifetime-s` changes the agent lifetime, which would defeat the test under the reported rule. -->
 <!-- codex: If no narrower mechanism exists, obtain explicit acceptance of the tenant-wide impact and two outages before proceeding. Removing the soak requirement does not establish approval for this production change. -->
-<!-- opus-pushback: The owner delegated operations as a standing rule (12-13: "do not ask me to approve anything unless there is an issue that requires my decision"). This change only TIGHTENS a security bound and fails closed (GRANT_DENIED). It runs only once the inventory shows no other user of the trust. Each in-place Router restart is the routine, announced procedure, done today for the 6934f67 roll. So the plan informs the owner beforehand (the time, the PRs, the restore) rather than asking for approval, and stops for the owner only if a precondition fails, for example if something else holds a key. -->
 
-**Why 1500 s.** Both reviewers asked for this. The timing rules are dev-worker-4's:
-- Runtime due = receipt + 0.75 * (expiresAt - receipt) - 300 s. The hub applies the same rule from the key row's
-  creation and refuses earlier with `rotation_not_due`.
-- Life = max(60, min(86400, the hub's stored ceiling, time to the agent's end)).
-- With 1500 s and receipt R:
-  - generation 2 is due at R + 13m45s;
-  - generation 1 expires at R + 25m;
-  - generation 1 stops counting against the session quota 60 s after its expiry (`router-key-budget.ts:105`);
-  - generation 2's own due time is R + 27m30s, so a generation 3 fits the quota of 2.
-- If R is at +1 min into the window, generation 1 expires at +26. Even if Add takes its full 420 s (R at +7),
-  generation 2 lands at about +21 and generation 1 expires at +32. Both are before the +38 close cutoff.
-- A refused generation 3 (503 `router_key_budget`, retried after 60 s) does no harm. It returns before it marks the
-  held key retiring, before any INSERT and before any Router call (`router-key-rotation.ts:472,510,270`).
-- With 2700 s, by contrast, generation 1 would outlive the window, and a slow Add would push the rotation to +36.
+Facts the timing rests on (dev-worker-4; runtime v0.22.1 8b795331, hub v0.22.3 bb0828ee):
+<!-- codex: These are owner-reported implementation claims. The local release manifest and Deployment corroborate the version pins only, so obtain confirmation against the actual deployed builds of the timing, eligibility, retry, confirmation and retirement semantics before relying on them. -->
+- Runtime due time = receipt + 0.75 * (expiresAt - receipt) - 300 s (`supervisor/router-key.ts:29-33`). The hub uses
+  the same rule from the key row's creation and refuses earlier with `rotation_not_due`
+  (`router-key-rotation.ts:444-456`). The constants are 0.75, a 300 s skew and a 900 s retire grace
+  (`infrastructure-protocol/worker-router-key.ts:24,26,30`).
+  <!-- codex: Confirm that an idle supervisor schedules rotation autonomously and retries an early refusal or transient failure. Record clock offsets and allow for scheduling, delivery and confirmation latency because the two due times use different starting events. -->
+- A key's life = max(60, min(86400, ceiling, time left to the agent's end)) (`router-keys.ts:226-238`). A key that
+  lasts until the agent's end is never rotated (`rotation_not_needed`). So the test agent's lifetime must exceed
+  2700 s by a wide margin: use the template's default (7 days on k8s-4), with no short override.
+  <!-- codex: Verify the applied environment definition, actual agent deadline, idle-stop policy and renewing execution lease. The release file seeds new pairings and revisions, while existing installations retain their own runtime and lifetime. -->
+- Add agent re-reads the Router grants before minting (`start-jobs.ts:525-552`), and the hub refreshes every 5 min.
+  <!-- codex: Confirm which grant snapshot bootstrap redemption and successor creation actually use, including behavior on refresh failure. The reported Add-time read does not establish freshness at either later mint. -->
+- With 2700 s: the first key is minted at bootstrap redemption, about 1 minute after Add agent. Due = 0.75 * 2700 -
+  300 = 1725 s, i.e. about 28m45s after receipt, about 30 minutes into the window, leaving about 15 minutes of margin.
+  The predecessor retires 900 s after confirm.
+  <!-- codex: The 45 minutes start at Lease acquisition. Add can poll for 420 s, so receipt at +7 min puts nominal rotation at +35m45s, leaving 9m15s before the deadline even before retries and verification. -->
+  <!-- codex: Only 975 s remain on generation 1 at nominal due time, leaving 75 s for confirmation before a full 900 s grace exceeds its expiry. Establish whether natural retirement is required evidence, since even an immediate confirmation puts it near +43m45s from mint. -->
 
-**Facts this rests on.** dev-worker-4 gave file:line references for the live hub v0.22.3 (bb0828ee) and runtime
-v0.22.1 (8b795331). v0.23.0 (fedd4687) leaves all of them unchanged. Fable confirmed the life and due rule
-independently. In detail:
-- An idle supervisor rotates on its own clock, with no model turns (`supervisor.ts:491,727`,
-  `router-key.ts:135,153`). Its retries:
-  - `rotation_not_due`: the hub's retry-after, else 300 s;
-  - 5xx, 429 or timeout: exponential backoff, about 2, 4, 8, then 10 s;
-  - `router_key_budget`: at least 60 s;
-  - grant denied or key limit: at least 300 s.
+Steps:
+1. **Preconditions** (read-only), each recorded in the record:
+   - The Router image and `relay-keys` active.
+     <!-- codex: Match the running image and `/app/SOURCE_COMMIT` to the current reviewed pin, `6934f67` in this tree, and verify baseline grants and plugin health. The connection runbook's historical `2ad086a` qualification does not establish current behavior. -->
+     <!-- codex: Check `cluster_router_key_settings.rotation_paused` is false, the applied runtime advertises `routerKeyRotation: 1`, and the hub and environment are healthy. The durable pause is documented in `kubernetes/apps/apps/relay/relay.yaml` and survives a restart. -->
+     <!-- codex: Run the available window status and readiness checks before changing trust, including reaper health, previous cleanup, pinned installation, free slot and release availability. A refused `open` otherwise leaves production lowered without a test. -->
+   - No running cluster agent on any environment, and no other live key for the tenant (the Relay ledger, and the
+     Router's managed keys through the existing management list flow). During the window every request for a key
+     longer than 2700 s gets `GRANT_DENIED`: non-rotating runtimes, host or terminal workers, other users of this
+     trust. If anything else holds or will mint a key, stop and pick another time.
+     <!-- codex: Inventory pending start jobs, unredeemed bootstraps, delivery retries, cleanup and in-flight credential operations as well as live cluster, credential, external and session keys. A pending launch can mint after an empty inventory. -->
+     <!-- codex: Include researcher pool and candidate launches, all three Pi canary bindings, CredentialManager renewals and assistant or host issuances. The signed worker-budget preflight also checks `requiredUntil` against this ceiling and can fail without creating any key. -->
+   - The dev workers are told: no pairing, revise or Add agent anywhere until the restore is verified.
+     <!-- codex: The e2e Lease does not serialize tenant-wide issuance. Coordinate the freeze with owners and automation before merging A, repeat the inventory immediately before activation, and abort on unexpected issuance or grant denials through restoration. -->
+2. **Lower**: PR A edits `kubernetes/apps/relay-router-connection/credentials/llm-router.yaml`,
+   `maxLifetimeSeconds: 86400 -> 2700`, and updates the comment, which states the test and the restore. It is reviewed
+   (bots plus CI) and held `no-automerge`. Merge, then roll per `docs/runbooks/relay-router-connection.md` (Router
+   trust mapping):
+   <!-- codex: `scripts/tests/test_relay_router_connection.py:295` asserts exactly 86400 and runs on every push and PR. Include an exact temporary 2700 assertion in A and restore the original assertion in B, preserving all other trust checks. -->
+   - wait until the generated `relay-router-files` Secret's `trust.json` reads `"maxLifetimeSeconds": 2700`, reading
+     that field only;
+     <!-- codex: The connection runbook names the wrong Secret here. Both rollouts must read the selected issuer and tenant in `llm-router/llm-router-relay-trust`, since `relay/relay-router-files` contains private signers and the escrow token and has no `trust.json`. -->
+     <!-- codex: Bound the Flux and ESO waits and check the applied revision and ExternalSecret readiness. `relay-router-credentials` has `wait: false` and the ExternalSecret has a 1 h refresh interval, so define the targeted refresh and recovery path for stale output. -->
+   - announce, then delete the Router pod. The Router reads trust only at startup, it is Recreate, and the outage is
+     about 20 s;
+     <!-- codex: Resolve the conflict with `docs/runbooks/llm-router.md:154-155` before either restart. Direct pod deletion bypasses Deployment Recreate and can start a second SQLite writer on the same node, so use a reviewed single-writer replacement procedure that also refreshes the subPath mount. -->
+     <!-- codex: A restart or eviction after ESO updates the Secret can activate the change ahead of this announcement. Monitor pod identity from the merge and repeat the trust and health checks after any replacement. -->
+   - verify the running Router enforces 2700, not just the mounted file: the hub's Add agent preflight or revise
+     preview, or the relay-keys plugin's view of the ceiling.
+     <!-- codex: Specify an authenticated, non-minting readback that returns the numeric lifetime from the running plugin for this tenant. The window's revise preview requires an open Lease, its lifetime field describes the environment, and absence of a capacity warning proves nothing about key lifetime. -->
+   - Then wait at least 5 minutes, or until a hub grant refresh is observed, so the hub has the new ceiling before
+     any mint.
+     <!-- codex: Require a successful hub grant read showing 2700 after the replacement Router is Ready and its own grant is verified. A timer or a refresh begun against the previous process can leave 86400 cached, so keep issuance frozen and restore on timeout. -->
+3. **Window**: `relay-e2e-window.py open --cluster <a rotating environment, v0.22.1+ runtime>`, then `add --slot N`
+   with the template's default lifetime. Record the agent id, the Add time and the first key's `created_at` and
+   `expires_at`, which must be about created + 2700 s. Then:
+   <!-- codex: Use `open --expect-release relay-0.22.3 --cluster ailab-k8s-4 --no-agent` for the stated builds, then `add ailab-k8s-4 --slot N`. The release argument is required, ordinary open automatically adds another agent after 120 s, and add requires the cluster argument. -->
+   <!-- codex: Record the returned window deadline, job, grant, worker, runtime Pod UID and restart count, and generation 1 Router key ID. Abort early on a TTL mismatch, loss of authority or insufficient remaining time for rotation and evidence collection. -->
+   - At about +31 min, dev-worker-4's read-only check (`KEY_CEILING_SECONDS=2700 ... rotationcheck.cjs`) passes only
+     if the held key expires later than enrollment + 2700 s + 675 s.
+     <!-- codex: This checker is external to the tree. Require its reviewed version, data source, worker selection and actual observed timestamps, and poll relative to the measured due time instead of a fixed window offset. -->
+     <!-- codex: A later expiry can also result from initial issuance under a stale ceiling or a replacement bootstrap. Capture the held key identity before and after rotation using nonsecret metadata and exclude re-enrollment or runtime replacement. -->
+   - The operator's read-only SELECT on `cluster_router_keys` (BEGIN READ ONLY ... ROLLBACK) shows a generation 2 row
+     with a predecessor, `confirmed_at` set and `refusal_code` NULL, and the generation 1 row retiring or superseded.
+     <!-- codex: Scope the query to this tenant, worker and continuous session, require the exact generation 1 predecessor and distinct Router key IDs, and check confirmation before stop with a live execution lease. Have the Relay owner confirm the schema and distinguish rotation from redemption retry supersession. -->
+     <!-- codex: While both keys can still work, use the runbook's single bounded PONG turn after confirmation and correlate its successful Router trajectory with `principal=key:<generation-2-id>`. This proves the running agent switched credentials without exposing either token. -->
+   - Then `stop` the agent and `close` the window, inside 45 minutes.
+     <!-- codex: `stop CLUSTER WORKER` keeps saved work and can wait 300 s, while `close` already revokes and removes the agent and can wait another 300 s for teardown. Prefer direct close after evidence unless Stop itself is under test, and reserve the separate cleanup Lease for cleanup only. -->
+   - If no rotation has happened by +40 min, close anyway: collect the hub logs for the key and stop. Do not extend.
+     <!-- codex: Set a hard cutoff for starting close before the window deadline, including on failed add, checker, SQL or stop calls. Separate in-window calls do not automatically close on failure, and diagnostic collection must not consume the cleanup margin. -->
+     <!-- codex: Use only allowlisted log fields and identifiers for diagnosis. Raw hub logs, key payloads and terminal output must stay out of the evidence record and bus messages. -->
+4. **Restore**: after the close, wait at least 900 s, the retire grace, so no 2700 s key stays live. Then PR B
+   restores 86400 (a plain revert of PR A), merge, and roll the same way: Secret field, Router pod restart, verify that
+   86400 is enforced. Tell the dev workers that pairing, revise and Add agent are open again.
+   <!-- codex: The grace concerns the predecessor after confirmation, while the successor can live another 2700 s and the manifest documents revoke retries backing off up to 1 h. Verify both keys and any duplicates revoked or expired at the Router and reconciled in Relay. -->
+   <!-- codex: Restoring a higher issuance ceiling does not extend an existing key. Begin restoration promptly after closing or aborting, track cleanup independently, and keep the freeze until the Router and a subsequent hub refresh both report 86400. -->
+   <!-- codex: Follow the window exit codes explicitly, including immediate `revoke` on rc 3 and retrying `close` on rc 1 or 7 as directed. Verify both accounts at zero memberships and sessions, no undeleted test agents and no outstanding window Lease, since the reaper only removes roles and sessions. -->
+5. **Record**: a runbook record `docs/runbooks/relay-router-key-rotation-evidence-20261214.md` with the evidence rows
+   (ids and times, no key material), both rollouts and the restore verification. dev-worker-4 marks deliverable 6.
+   <!-- codex: Include the exact deployed versions, UTC timeline, continuity and successor-use evidence, cleanup and any deviations. Distinguish an accelerated production rotation from validation of the ordinary 24 h schedule or natural retirement, and record an inconclusive run without marking the deliverable complete. -->
 
-  A refusal never rewrites the held credential.
-- Redemption and the successor mint both read the STORED `router_key_budgets.max_lifetime_seconds` at intent time,
-  with no freshness cutoff. A failed refresh keeps the last value. Refreshes run at readiness, every 5 min and at the
-  Add agent preflight. So the hub must have read the new value before Add agent, and again after the restore: a stale
-  1500 would silently give every later agent short keys.
-- ailab-k8s-4: release v0.22.1, template researcher rev 7, `maxLifetimeSeconds` 604800, 5 slots.
-  - The window's `add` passes no lifetime (`relay-e2e-window.py:849`), so the agent's end is 7 days away.
-  - The template's `idleStopSeconds` is not enforced for cluster agents.
-  - ailab-k8s-3 is on v0.20.1, which does not rotate: not usable for this test.
-- **A generation above 1 alone does not prove a rotation.** A redemption retry inserts a new generation with a NULL
-  predecessor. The rotation endpoint also serves recovery, which skips the due check. See the evidence rule in step 4.
-- The hub's stored ceiling is directly readable, and it is the readback in both directions:
-  - `router_key_budgets.max_lifetime_seconds` and `read_at` (86400, read 2026-12-14 11:44:19Z);
-  - `cluster_router_key_settings.rotation_paused` (`f` today).
-
-  A hub read taken after the Router restart reflects what the running process enforces.
-
-**The Router restart.** A SIGTERM to the Router's PID 1 inside its container (`docs/runbooks/llm-router.md`, "To
-restart the router").
-- This is a single-writer restart in the same pod. The Deployment does not change, so Flux has nothing to revert.
-- Not `kubectl delete pod`: its replacement starts at once, outside `Recreate`, and two routers would share one
-  SQLite volume.
-- Tested 2026-12-14 on a throwaway pod (k8s v1.35.9, a Secret file mounted by subPath, like the trust):
-  - after the Secret update, the running container still read the old bytes, with `nlink` 0;
-  - after SIGTERM to PID 1 the kubelet restarted the container in the same pod (restartCount 1) and re-bound the
-    subPath to the new content, with `nlink` 1.
-- The connection runbook's `kubectl delete pod` step and its Secret name `relay-router-files` are wrong. PR A fixes
-  both.
-
-### Steps
-
-1. **Preconditions.** All read-only, each recorded with its time:
-   - **Router:** image and `/app/SOURCE_COMMIT` match the current reviewed pin (6934f67, rolled 2026-12-14 09:30Z);
-     `relay-keys` is active; 57 plugins are active.
-   - **Hub:** healthy; `rotation_paused` = f; the k8s-4 runtime advertises `routerKeyRotation: 1`.
-   - **Window:** `relay-e2e-window.py status` is clean: no Lease, no memberships, previous cleanup done. The reaper
-     is healthy, k8s-4 has a free slot, and the release is available.
-   - **Inventory**, which must be all zero:
-     - live keys of every kind for the tenant in the Relay ledger: cluster, credential, external, session,
-       researcher and candidate, the three Pi canary bindings, CredentialManager;
-     - the Router's managed keys, through the existing management list flow;
-     - pending start jobs, unredeemed bootstraps, delivery retries and in-flight credential operations.
-
-     Repeat it immediately before the Router restart. Anything non-zero means stop and pick another time.
-   - Tell the dev workers: no pairing, revise, Add agent, researcher or canary launch anywhere from PR A's merge
-     until I announce the restore.
-   - Tell the owner the time and the restore path (PR B).
-2. **PR A.** It changes:
-   - `kubernetes/apps/relay-router-connection/credentials/llm-router.yaml`: `maxLifetimeSeconds: 86400 -> 1500`,
-     with a comment naming the test, this plan and PR B;
-   - `scripts/tests/test_relay_router_connection.py:295`: the exact assertion becomes 1500. Every other trust
-     assertion is unchanged.
-   - `docs/runbooks/relay-router-connection.md`: the Secret becomes `llm-router/llm-router-relay-trust`, and the
-     restart uses the in-container SIGTERM procedure. Both are permanent fixes.
-
-   Hold it with `no-automerge`; the bots and CI review it. Merge it only when the window can start right after the
-   rollout.
-3. **Roll A.**
-   - `flux reconcile` the sources and `relay-router-credentials`. Watch the ExternalSecret's Ready condition and, if
-     it lags, force a sync with the refresh annotation. Wait at most 10 min.
-   - Read only one field: `trust.json` in `llm-router/llm-router-relay-trust` shows
-     `/issuers/0/tenants/0/maxLifetimeSeconds` = 1500. Record its sha256.
-   - Repeat the inventory, announce, then do the in-container SIGTERM restart.
-   - Check the Router itself:
-     - RESTARTS has gone up by one, and the pod UID is unchanged;
-     - inside the pod, `trust.json` has the Secret's sha256 and `nlink` 1;
-     - `/ready`; 57 plugins; `relay-keys` active;
-     - the journal is clean.
-   - Then the hub readback: `router_key_budgets.max_lifetime_seconds` = 1500, with `read_at` after the Router was
-     Ready. Wait at most 15 min. On a timeout, go to step 5.
-   - Open PR B right after A merges, so it is reviewed during the window.
-   - From A's merge on, watch the Router pod's identity and restart count. An unplanned restart would load 1500
-     early. That is the intended value, but re-run all the checks above.
-4. **Window.** Its 45 minutes start at the Lease.
-   - Open it with `relay-e2e-window.py open --expect-release <the live hub release, today relay-0.22.3> --cluster
-     ailab-k8s-4 --no-agent`, then `add ailab-k8s-4 --slot N` (no lifetime). Give dev-worker-4 the agent name.
-   - Record the window deadline, job, grant, worker, runtime pod UID and restart count, and generation 1's `key_id`,
-     `created_at` and `expires_at`.
-   - **Abort gates.** Close at once if:
-     - generation 1's `expires_at - created_at` is not 1500 s within 5 s (a stale ceiling was used);
-     - R is later than +12 min;
-     - authority is lost, or `add` fails.
-   - **First PONG.** Before R + 13 min, dev-worker-4 runs one bounded tester PONG validation
-     (`v0201validate-k4.cjs` via `run2-tester.sh`).
-   - **Poll.** From R + 13 min, run the read-only SQL every 60 s, scoped to this tenant and grant. Its columns are
-     `generation`, `key_id`, `state`, `created_at`, `expires_at`, `confirmed_at`, `retire_after`, `predecessor_id`,
-     `request_operation_id`, `refusal_code` and `revoked_at`.
-   - **Evidence rule.** This is what proves an ordinary rotation (dev-worker-4, item 7). A row with:
-     - `predecessor_id` = generation 1's row id;
-     - `request_operation_id` set;
-     - `created_at` >= generation 1's `created_at` + 825 s - 300 s skew, so it is not early, i.e. not a recovery;
-     - `confirmed_at` set while the agent's execution lease is live, and `refusal_code` NULL;
-     - a `key_id` distinct from generation 1's;
-     - generation 1 retiring or revoked after it.
-
-     For that grant, exactly one redemption row has a NULL predecessor. The worker, pod UID and restart count are
-     the same as at R.
-   - **Second PONG.** After the confirm and after generation 1's expiry (after about R + 26 min), dev-worker-4 runs the
-     PONG validation again. Its Router request record must carry generation 2's (or generation 3's) `key_id` as the
-     principal. Correlate by id and outcome only, reading the Router's own request and audit rows in the pod. The
-     principal's format is checked once against a known key's request before the window.
-   - **Supporting check.** dev-worker-4 runs `KEY_CEILING_SECONDS=1500 ENV_NAME=ailab-k8s-4 AGENT_NAME=<name>
-     SCRIPT=rotationcheck.cjs ./run2.sh`. Its sha256 is `7de127b7…bf64`, and its tests (`58d0e79c…b6a677`) pass
-     16/16. It also passes on a late redemption retry, so it supports the evidence rule; it does not replace it.
-   - **More abort conditions:** more than three generations; a redemption row with a NULL predecessor after
-     generation 1; `KEY_LIMIT`; retry churn; a grant denial anywhere else.
-   - **Close-off.** Whatever the state, start `close` by +38 min at the latest. Use `close` directly: it revokes and
-     removes the agent, and `stop` is not under test. Follow its exit codes: on rc 3, `revoke` at once; on rc 1 or 7,
-     retry `close` as directed.
-   - Diagnostics use allowlisted fields and ids only. No key payloads, raw hub logs or terminal output go into the
-     record or onto the bus.
-5. **Restore, at once.** This covers every exit after A merges: an abort, a timeout, a failed precondition or the
-   normal close.
-   - Merge PR B. It is opened from main after A's squash merge, as the exact revert of A's yaml and test lines; the
-     runbook fixes stay.
-   - Roll it the same way.
-   - Secret: its `trust.json` sha256 equals the baseline recorded before A, `92e921b3…` (859 bytes). So issuer,
-     tenant, keys, routes, access, maxKeys and worker budgets are all unchanged.
-   - Router: the in-pod digest equals the Secret's, with `nlink` 1.
-   - Hub: `router_key_budgets.max_lifetime_seconds` = 86400, with `read_at` after the Router was Ready.
-   - Cleanup:
-     - no live test key remains at the Router or in Relay: every generation is revoked or expired, and any
-       duplicate is reconciled;
-     - the window's status is clean: both accounts have no membership and no session, there is no test agent and
-       no Lease.
-   - Only then tell the dev workers the freeze is over.
-   - Deadline: the ceiling is back at 86400 within 2 h of A's merge. If the restore stalls, tell the owner at once,
-     with PR B's link. The state fails closed: longer keys are denied, and nothing is exposed.
-6. **Record.** `docs/runbooks/relay-router-key-rotation-evidence-20261214.md`, holding:
-   - the deployed versions and the UTC timeline;
-   - the evidence rows, as ids and times with no key material, plus continuity and successor use;
-   - both rollouts, the restore checks, the cleanup and any deviations;
-   - the note that this was an accelerated rotation.
-
-   An inconclusive run is recorded as such, and deliverable 6 is not marked.
-
-<!-- codex: A held PR and an incomplete record provide no automatic recovery. Arrange an independent deadline alert and backup operator with authority to restore from any point after A merges, including failed preflight, failed restart, unsuccessful close or workstation loss. -->
-<!-- opus-pushback: Accepted in part: step 5 now covers every exit after A merges and sets an absolute 2 h deadline, and the owner is told in advance that PR B is the restore (they can merge it from the Gitea UI). A separate backup operator or alerting is more than this needs. If the restore is missed, the state fails closed (only longer key requests are denied) and nothing is exposed. The freeze already stops the tenant's only users. -->
-
-The 0b-3 acceptance revise (k8s-3 to v0.23.0) runs in its own window, not this one. Combining them has no reliable
-time bound, and `close` does not undo a revision.
+Sharing a window: if Relay v0.23.0 has rolled by then, dev-worker-4's 0b-3 acceptance revise (k8s-3 to v0.23.0) can
+run in the same window FIRST (revise, apply, verify), and only then steps 2-3 on the revised environment. Lower the
+ceiling only after the revise is applied, because the revise preview flags non-rotating targets and key capacity while
+it is lowered. If the combined steps cannot fit in 45 minutes, use two windows; the ceiling stays lowered only for
+the rotation window.
+<!-- codex: Use separate windows. Revision approval, external tool application, GitOps convergence, restart and cache refresh have no reliable combined bound, and step 3 cannot open a second window while the first holds the Lease. -->
+<!-- codex: A v0.23.0 run changes the implementation under test and `close` does not undo a revision. Reconfirm the owner-reported rotation behavior and checker compatibility separately before using that release for evidence. -->
 
 ## Critical files
 
-- `kubernetes/apps/relay-router-connection/credentials/llm-router.yaml`: `maxLifetimeSeconds` and its comment.
-  PR A changes them and PR B reverts them.
-- `scripts/tests/test_relay_router_connection.py`: the exact ceiling assertion, 1500 in A and 86400 in B.
-- `docs/runbooks/relay-router-connection.md`: the Secret name and the restart procedure, permanent fixes in A.
-- `docs/runbooks/llm-router.md` ("To restart the router"): followed as written.
-- `kubernetes/components/llm-router-relay-keys-trust/deployment.yaml`: the subPath trust mount (unchanged).
-- `scripts/relay-e2e-window.py`: unchanged.
-- New record: `docs/runbooks/relay-router-key-rotation-evidence-20261214.md`.
+- `kubernetes/apps/relay-router-connection/credentials/llm-router.yaml`: the `maxLifetimeSeconds` value and its comment,
+  changed in PR A and reverted in PR B.
+- `docs/runbooks/relay-router-connection.md`: the trust-change rollout order. It is followed as written, with
+  `maxLifetimeSeconds` in place of `maxKeys`.
+  <!-- codex: Include the pinned trust test, `docs/runbooks/llm-router.md`, the actual trust mount in `kubernetes/components/llm-router-relay-keys-trust/deployment.yaml` and the corrected rollout instructions in the change review. The maxKeys procedure cannot be reused verbatim. -->
+- `scripts/relay-e2e-window.py`: unchanged (no extension, no new flag).
+- New record `docs/runbooks/relay-router-key-rotation-evidence-20261214.md`.
 
 ## Risks and how they are bounded
 
-- **Other users of the trust are refused longer keys while it is lowered.** The zero inventory, taken twice, and the
-  freeze bound this. The lowered period runs from A's rollout to B's: about 45 min of window plus two rollouts. The
-  2 h deadline caps it.
-- **Two in-place Router restarts.** Each is a gap of up to about 50 s (`llm-router.md`). Before each: check shared
-  traffic and active provider gates, and announce to the dev workers. After each, run the post-roll checks: health,
-  57 plugins, `relay-keys`, the journal.
-- **A stale ceiling at the hub.** Both directions require the hub's own read after the restart. Generation 1's life
-  is an abort gate.
-- **A rotation storm.** 1500 s is far above the 400 s at which rotation would be immediate. The generation count is
-  checked against the timeline, with an abort on excess.
-- **PR B's diff.** A squash merge means B cannot be pre-built on A. It is opened from main right after A merges, and
-  the bots review it during the window.
+- **Other users of the trust are refused longer keys while it is lowered.** Bounded by the precondition (no other
+  live or expected keys) and the dev-worker freeze for the window. Its duration is about 45 min of window plus 15 min
+  of grace plus two rollouts, so about 1h20m in all.
+  <!-- codex: This estimate excludes merge delays, failed reconciliation, stale grants and recovery. Set an absolute restoration deadline measured from the first possible activation, with a named operator and escalation if either rollout stalls. -->
+- **Two Router restarts, about 20 s each.** Announced to the dev workers. The window is chosen away from anything
+  load-bearing on the Router (no SpecPulse sign-in exists yet; the review bots retry).
+  <!-- codex: The Router runbook identifies 20 s as the drain allowance and documents longer gaps and interrupted streams. Check shared traffic and active provider gates, announce both disruptions to affected consumers and require the normal post-roll health, plugin and journal checks after each. -->
+- **A rotation storm.** A ceiling under 400 s would rotate at once and repeatedly. 2700 s is far from that, and the
+  value is pinned in the PR and checked in the Secret before the restart.
+  <!-- codex: Check the effective lifetime and actual issuance count as well. Abort on unexpected repeated generations, retry churn or capacity errors even if the configured ceiling is correct. -->
+- **Forgetting the restore.** PR B is opened (held) at the same time as PR A, so it is ready to merge. The record is
+  not complete until 86400 is enforced again.
+  <!-- codex: A revert based on A may have an empty net diff against pre-A main or require retargeting and renewed checks after A merges. Establish the exact reviewed restore diff, merge authority and CI path before activation, including recovery if the normal review bots are unavailable. -->
+  <!-- codex: A held PR and an incomplete record provide no automatic recovery. Arrange an independent deadline alert and backup operator with authority to restore from any point after A merges, including failed preflight, failed restart, unsuccessful close or workstation loss. -->
+- **The hub keeps the old ceiling.** It is refreshed at Add agent and every 5 minutes, and step 2 waits for both.
+  <!-- codex: Step 2 currently permits either elapsed time or a refresh, and Add happens in step 3. Require timestamped evidence of the effective cached value after each Router transition, including restoration, or document an equivalent owner-verified freshness guarantee. -->
 
 ## Verification
 
-- 1500 is enforced before the window, and 86400 after the restore. Each is shown by the hub's `router_key_budgets`
-  read after the Router was Ready, plus the in-pod digest matching the Secret. The restored Secret equals the
-  baseline digest.
-- Rotation evidence:
-  - step 4's evidence rule holds;
-  - one continuous agent: the same worker, pod UID and restart count;
-  - generation 2 is used: a request recorded under its `key_id` after generation 1 expired;
-  - dev-worker-4's check passes.
-- Cleanup: no live test key, a clean window status, and the freeze lifted only after both.
+- 2700 is enforced before the window, and 86400 after the restore, each read from the running Router and not only
+  the file.
+  <!-- codex: Compare the baseline and restored trust, including issuer, tenant, public key fingerprints, routes, access, maxKeys and worker budgets, and confirm the mounted trust digest matches the generated Secret after each replacement. -->
+- The evidence: one generation 2 row (predecessor, confirmed, no refusal), and dev-worker-4's rotation check passing.
+  <!-- codex: Require uninterrupted worker and runtime identity, a live lease across confirmation, distinct linked keys, and a successful request attributed to generation 2 before teardown. Stop-induced revocation cannot demonstrate natural predecessor retirement. -->
+- After the restore, no live key of the tenant has an expiry shorter than its creation + 86400 s, except keys that
+  end with their agent.
+  <!-- codex: A ceiling is an upper bound and legitimate grants can request less. An empty inventory also passes this test under a stuck 2700 ceiling, so verify all test keys are gone and independently verify the restored Router and hub grants. -->
 
 <!-- codex-review-status: complete -->
