@@ -1,14 +1,15 @@
 # sp-identity-pg: the hosted SpecPulse Keycloak's own 2-instance CloudNativePG cluster (plan D2). Not a database on
 # infra-pg: an Internet-facing Keycloak should not share an instance, superuser and failure domain with Gitea,
-# Authelia and the estate Keycloak. Operator 1.24.x (cnpg-system, installed by the platform repo). Lessons carried
+# Authelia and the estate Keycloak. Operator 1.30.1 (cnpg-system, installed by the platform repo; verified live 2026-12-14). Lessons carried
 # over from databases/infra-pg.yaml, which has the history:
-#   - no `Database` CRD (operator 1.24 lacks it; a dry-run failure would stall the whole layer): the database comes
-#     from bootstrap.initdb, which runs once at first bootstrap;
+#   - no `Database` CRD, although operator 1.30 has it (infra-pg's note is about its 1.24 history): there is exactly
+#     one database, which bootstrap.initdb creates once at first bootstrap, so a second resource would add nothing;
 #   - both instances sit on the QNAP (qnap-iscsi), like the control plane: two instances give a rolling restart and a
 #     fast failover, not storage availability;
-#   - CNPG 1.24 does NOT re-clone a replica whose slot went wal_status=lost, and the pod still reads Ready. The
-#     lost-slot CronJob targets infra-pg only; here PostgresReplicaNotStreaming / CNPGReplicationSlotInactive
-#     (monitoring/ha-rules.yaml, cnpg-replication-rules.yaml) detect it and the runbook handles it.
+#   - infra-pg found (on operator 1.24.1) that a replica whose slot went wal_status=lost is NOT re-cloned and the pod
+#     still reads Ready; that was not re-verified on 1.30.1, so assume it. The lost-slot CronJob targets infra-pg only;
+#     here PostgresReplicaNotStreaming / CNPGReplicationSlotInactive (monitoring/ha-rules.yaml,
+#     cnpg-replication-rules.yaml) detect it and docs/runbooks/specpulse-hosted.md handles it by hand.
 apiVersion: postgresql.cnpg.io/v1
 kind: Cluster
 metadata:
@@ -31,8 +32,9 @@ spec:
     limits: { memory: 1Gi }
   postgresql:
     parameters:
-      # Keycloak's data is MB-scale. 1GB spaces checkpoints out and, with the slot cap below, bounds pg_wal at about
-      # 2GB on a 10Gi volume that holds the data too.
+      # Keycloak's data is MB-scale. Sizing estimate, not a bound: max_wal_size is a soft checkpoint target and
+      # max_slot_wal_keep_size is enforced at checkpoints, so pg_wal can exceed both (about 2GB expected on a 10Gi volume
+      # that also holds the data). CNPGVolumeNearlyFull is the safeguard.
       max_wal_size: 1GB
       wal_compression: zstd
       # Default -1 (unlimited): a stalled replica's slot would pin WAL until the volume fills. Hitting the cap
