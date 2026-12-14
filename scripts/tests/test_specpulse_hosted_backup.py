@@ -1791,7 +1791,7 @@ class WrapperClipboardTests(unittest.TestCase):
         import tempfile
         tmp = tempfile.mkdtemp(prefix="sp25lock-")
         self.addCleanup(shutil.rmtree, tmp, True)
-        body = ('STATE=%s; acquire_run_lock && echo FIRST-OK\nacquire_run_lock && echo SECOND-OK || echo SECOND-REFUSED\n'
+        body = ('docker() { echo "Error: No such object: $2" >&2; return 1; }\nSTATE=%s; acquire_run_lock && echo FIRST-OK\nacquire_run_lock && echo SECOND-OK || echo SECOND-REFUSED\n'
                 'cat "$STATE/run.lock/containers"; release_run_lock; acquire_run_lock && echo AFTER-RELEASE-OK' % tmp)
         rc, out, err = self.run_sh(body)
         self.assertIn("FIRST-OK", out)
