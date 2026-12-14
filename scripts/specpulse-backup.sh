@@ -64,6 +64,9 @@ acquire_run_lock() {
 }
 release_run_lock() { [ "$LOCK_HELD" = 1 ] || return 0; rm -rf "${STATE:?}/run.lock" 2>/dev/null || true; LOCK_HELD=""; }
 cleanup_run() { stop_decryptor; stop_dataclient; [ -z "${STAGING:-}" ] || rm -rf "$STAGING"; release_run_lock; }
+# Every cycle-state mutation (baseline, clock-start, stopped, finalize) and every capture takes the SAME exclusive lock, so no
+# two of them interleave and none runs while a capture or a drill owns it.
+cycle_lock() { acquire_run_lock || exit 1; trap cleanup_run EXIT; trap 'exit 130' INT TERM HUP; }
 cred_trap() {  # installed BEFORE any credential-bearing step: the clipboard is cleared and every container removed on any exit
   trap 'clip_clear; cleanup_run' EXIT
   trap 'exit 130' INT TERM HUP
@@ -207,16 +210,18 @@ case "$cmd" in
             [ "$(docker exec "$DEC" age -d -i /key/id /spool/keycheck.age)" = "$tok" ] || { echo "FAIL keycheck-identity-does-not-decrypt" >&2; exit 1; }
             echo "PASS keycheck" ;;
   baseline) # BEFORE the first stop commit: resolve the installer Job from the APPLIED install revision
+            cycle_lock
             preflight_access
             sha="$(run_tooling revisions | awk '$1=="specpulse-hosted-install"{print $2}' | sed 's/.*sha1://')"
             sp_valid_commit "$sha"
             git -C "$REPO" show "$sha:$LAYERS/install/job.yaml" | run_tooling baseline "$@" ;;
-  clock-start) run_tooling clock-start ;;
+  clock-start) cycle_lock; run_tooling clock-start ;;
   finalize) # ends the cycle so the next baseline can start; refuses while a capture or a drill is active
-            run_tooling finalize ;;
+            cycle_lock; run_tooling finalize ;;
   stopped)  # after BOTH stop commits: the WHOLE-tree raw diff and patch of each stop go to the library, which requires exactly
             # one modified file at unchanged mode, no binary change and only the replica line. The revisions are DERIVED.
             [ $# -eq 3 ] || usage
+            cycle_lock
             base="$1"; first="$2"; second="$3"
             sp_valid_commit "$base"; sp_valid_commit "$first"; sp_valid_commit "$second"
             git -C "$REPO" merge-base --is-ancestor "$base" "$first" && git -C "$REPO" merge-base --is-ancestor "$first" "$second" ||

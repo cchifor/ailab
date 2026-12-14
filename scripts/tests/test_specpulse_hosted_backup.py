@@ -1665,6 +1665,31 @@ class WrapperLockAndKeygenTests(unittest.TestCase):
         self.assertIn("STILL-THERE", res.stdout)  # a lock this invocation never took is not removed
         self.assertIn("REFUSED", res.stdout)
 
+    def test_every_cycle_mutation_is_refused_while_a_capture_owns_the_lock(self):
+        import subprocess
+        self.state.mkdir(mode=0o700)
+        sleeper = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(sleeper.kill)
+        start = subprocess.run(["bash", "-c", "export SP_BACKUP_SOURCE_ONLY=1 SP_REPO=%s; . %s; sp_proc_start %d" % (REPO, self.WRAP, sleeper.pid)],
+                               capture_output=True, text=True, env=self.env).stdout.strip()
+        lock = self.state / "run.lock"
+        lock.mkdir(mode=0o700)  # a capture in its PREFLIGHT: copy.json and the copy pod do not exist yet
+        (lock / "owner").write_text("%d %s" % (sleeper.pid, start))
+        (lock / "containers").write_text("sp-dec-CAP\nsp-dc-CAP\n")
+        sha = "a" * 40
+        for argv in (("baseline",), ("baseline", "--supersede"), ("clock-start",), ("stopped", sha, sha, sha), ("finalize",)):
+            before = self.log.read_text() if self.log.exists() else ""
+            rc, out, err = self.run_wrapper(*argv)
+            self.assertNotEqual(rc, 0, argv)
+            self.assertIn("run-in-progress", err, argv)
+            self.assertEqual(self.log.read_text() if self.log.exists() else "", before, argv)  # no tooling ran at all
+            self.assertTrue(lock.is_dir() and (lock / "owner").exists(), argv)  # and the capture's lock is untouched
+        # without an owner of the lock the same commands go through and release their own lock
+        shutil.rmtree(lock)
+        rc, out, err = self.run_wrapper("finalize")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse(lock.exists())
+
     def test_drill_down_refuses_a_live_owner_and_recovers_only_a_dead_ones_lock(self):
         import subprocess
         self.state.mkdir(mode=0o700)
