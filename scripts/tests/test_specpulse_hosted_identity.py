@@ -125,6 +125,43 @@ class IdentityLayer(unittest.TestCase):
         self.assertEqual([g for g in grants if g[1] not in IDENTITY_INGRESS_ALLOWLIST], [])
         self.assertEqual([g[0] for g in grants], ["identity-from-edge"])
 
+    def keycloak_env_problems(self, deployment):
+        """What a Keycloak container that ingress reaches must not carry (plan, "Bootstrap retirement"): logs above
+        error level (event logs carry sign-in data that the edge's log filters never see), an HTTP access log, or
+        the bootstrap admin, by env, envFrom or argument."""
+        problems = []
+        for c in deployment["spec"]["template"]["spec"]["containers"]:
+            env = {e["name"]: e for e in c.get("env") or []}
+            if (env.get("KC_LOG_LEVEL") or {}).get("value") != "error":
+                problems.append(f"{c['name']}: KC_LOG_LEVEL is not error")
+            if (env.get("KC_HTTP_ACCESS_LOG_ENABLED") or {}).get("value") != "false":
+                problems.append(f"{c['name']}: KC_HTTP_ACCESS_LOG_ENABLED is not false")
+            problems += [f"{c['name']}: {n}" for n in env if n.startswith("KC_BOOTSTRAP")]
+            if c.get("envFrom"):
+                problems.append(f"{c['name']}: envFrom")
+            problems += [f"{c['name']}: argument {a}" for a in (c.get("args") or []) + (c.get("command") or [])
+                         if "bootstrap" in str(a).lower()]
+            refs = [e["valueFrom"]["secretKeyRef"]["name"] for e in env.values()
+                    if "secretKeyRef" in (e.get("valueFrom") or {})]
+            problems += [f"{c['name']}: Secret {r}" for r in refs if r != "sp-identity-pg-app"]
+        return problems
+
+    def test_keycloak_behind_the_edge_runs_retired_and_quiet(self):
+        """Phase 3 admits the edge proxy to 8080 (identity-from-edge), so the bootstrap retirement (#2361) must hold:
+        error-level logging, no HTTP access log, and no bootstrap variables or Secret."""
+        self.assertIn("identity-from-edge", [g[0] for g in ingress_grants_to([d for _, d in self.objs],
+                                                                            self.identity_labels())])
+        dep = self.find("Deployment", "identity")
+        self.assertEqual(self.keycloak_env_problems(dep), [])
+        for mutate in (lambda env: env.append({"name": "KC_BOOTSTRAP_ADMIN_CLIENT_ID", "value": "sp-install"}),
+                       lambda env: next(e for e in env if e["name"] == "KC_LOG_LEVEL").update(value="info"),
+                       lambda env: env.remove(next(e for e in env if e["name"] == "KC_HTTP_ACCESS_LOG_ENABLED")),
+                       lambda env: env.append({"name": "X", "valueFrom": {"secretKeyRef": {"name": "sp-bootstrap",
+                                                                                           "key": "secret"}}})):
+            changed = copy.deepcopy(dep)
+            mutate(changed["spec"]["template"]["spec"]["containers"][0]["env"])
+            self.assertNotEqual(self.keycloak_env_problems(changed), [])
+
     def test_the_edge_grant_needs_the_namespace_the_pod_label_and_port_8080(self):
         objs = [d for _, d in self.objs]
         for mutate in (lambda r: r["from"][0].pop("podSelector"), lambda r: r["from"][0].pop("namespaceSelector"),
