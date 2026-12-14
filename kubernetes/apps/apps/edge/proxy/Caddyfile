@@ -13,6 +13,10 @@
 				request>headers>Cf-Access-Client-Secret delete
 				request>headers>Cf-Access-Authenticated-User-Email delete
 				request>headers>X-Api-Key delete
+				request>headers>Referer delete
+				request>headers>Cookie delete
+				resp_headers>Location delete
+				resp_headers>Set-Cookie delete
 			}
 		}
 	}
@@ -61,6 +65,10 @@
 				request>headers>Cf-Access-Client-Secret delete
 				request>headers>Cf-Access-Authenticated-User-Email delete
 				request>headers>X-Api-Key delete
+				request>headers>Referer delete
+				request>headers>Cookie delete
+				resp_headers>Location delete
+				resp_headers>Set-Cookie delete
 			}
 		}
 	}

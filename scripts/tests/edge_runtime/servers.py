@@ -4,9 +4,11 @@
     python servers.py echo-tls    # :8443 HTTPS - the same, plus the SNI the proxy sent (/certs/echo.*)
     python servers.py auth        # :9091 HTTP  - a stand-in for Authelia's forward-auth endpoint
 
-The echo body is {"method", "target", "sni", "headers": [[name, value], ...]} so the harness can
-assert exactly which headers (and which TLS server name) reached a backend; X-Test-Backend names the
-upstream the proxy chose.
+The echo body is {"method", "target", "sni", "headers": [[name, value], ...], "body"} so the harness
+can assert exactly which headers, request body (and which TLS server name) reached a backend;
+X-Test-Backend names the upstream the proxy chose. `X-Test-Reply: oauth` makes the echo answer 303
+with a Location and a Set-Cookie carrying fixed sentinels (REPLY_SENTINELS), the shape of a sign-in
+callback's answer, so the harness can assert they reach the client and never the proxy's logs.
 
 The auth stand-in answers by the request's `X-Test-Auth` header:
   allow -> 200 with Remote-* identity headers. Remote-Name carries what the auth service itself
@@ -21,6 +23,10 @@ import sys
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SNI = {}
+REPLY_SENTINELS = ["SENTINEL-LOC-4b1d", "SENTINEL-STATE-8e2f", "SENTINEL-SETCOOKIE-6a0c"]
+REPLIES = {"oauth": (303, [("Location", f"https://app.example/auth/ready?code={REPLY_SENTINELS[0]}"
+                                        f"&state={REPLY_SENTINELS[1]}"),
+                           ("Set-Cookie", f"sp_session={REPLY_SENTINELS[2]}; Path=/; Secure; HttpOnly")])}
 
 
 class Echo(BaseHTTPRequestHandler):
@@ -28,12 +34,15 @@ class Echo(BaseHTTPRequestHandler):
 
     def _answer(self):
         length = int(self.headers.get("Content-Length") or 0)
-        if length:
-            self.rfile.read(length)
+        received = self.rfile.read(length) if length else b""
         sni = SNI.get(id(self.connection))
         body = json.dumps({"method": self.command, "target": self.path, "sni": sni,
-                           "headers": [[k, v] for k, v in self.headers.items()]}).encode()
-        self.send_response(200)
+                           "headers": [[k, v] for k, v in self.headers.items()],
+                           "body": received.decode(errors="replace")}).encode()
+        status, extra = REPLIES.get(self.headers.get("X-Test-Reply"), (200, []))
+        self.send_response(status)
+        for k, v in extra:
+            self.send_header(k, v)
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()

@@ -87,6 +87,10 @@ STRIP_DIRECT = ["Cf-*"]
 # Never logged even though Caddy's default redaction (Authorization, Cookie) does not cover them.
 LOG_REDACT = ["Cf-Access-Jwt-Assertion", "Cf-Access-Client-Id", "Cf-Access-Client-Secret",
               "Cf-Access-Authenticated-User-Email", "X-Api-Key"]
+# Also never logged: what carries sign-in data. A Referer is the previous page's full URL and a Location the next
+# one, query included (an OAuth code and state, a Keycloak action token); `request>uri` has its query redacted, these
+# are other fields. Cookie and Set-Cookie are redacted by Caddy unless log_credentials is set; deleted here as well.
+LOG_DELETE = ["request>headers>Referer", "request>headers>Cookie", "resp_headers>Location", "resp_headers>Set-Cookie"]
 
 
 class RegistryError(Exception):
@@ -729,6 +733,8 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\t\t\t\trequest>uri regexp `\\?.*$` `?REDACTED`")
     for hname in LOG_REDACT:
         w(f"\t\t\t\trequest>headers>{hname} delete")
+    for field in LOG_DELETE:
+        w(f"\t\t\t\t{field} delete")
     w("\t\t\t}")
     w("\t\t}")
     w("\t}")
@@ -778,6 +784,8 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("\t\t\t\trequest>uri regexp `\\?.*$` `?REDACTED`")
     for hname in LOG_REDACT:
         w(f"\t\t\t\trequest>headers>{hname} delete")
+    for field in LOG_DELETE:
+        w(f"\t\t\t\t{field} delete")
     w("\t\t\t}")
     w("\t\t}")
     w("\t}")

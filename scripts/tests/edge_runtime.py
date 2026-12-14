@@ -66,6 +66,10 @@ RUN = secrets.token_hex(4)
 P = f"edgert-{RUN}"  # docker name prefix, unique per run
 SENTINELS = ["SENTINEL-JWT-7f3a", "SENTINEL-KEY-91bc", "SENTINEL-AUTH-22de", "SENTINEL-Q-55aa",
              "SENTINEL-SECRET-3c1e"]
+# sign-in data: a Referer (the previous URL, query included), a session cookie, a form POST body
+SIGNIN_SENTINELS = ["SENTINEL-REF-0d7e", "SENTINEL-COOKIE-a915", "SENTINEL-BODY-c3f0"]
+# what the echo puts in its `X-Test-Reply: oauth` answer's Location and Set-Cookie (edge_runtime/servers.py)
+REPLY_SENTINELS = ["SENTINEL-LOC-4b1d", "SENTINEL-STATE-8e2f", "SENTINEL-SETCOOKIE-6a0c"]
 
 
 @functools.cache
@@ -283,6 +287,43 @@ def echo_headers(res):
     return {k.lower(): v for k, v in e["headers"]} if e else None
 
 
+SIGNIN_FORM = f"state=st-{SIGNIN_SENTINELS[2]}&code=cd-{SIGNIN_SENTINELS[2]}&iss=https%3A%2F%2Fauth.example%2Frealms%2Fx"
+SIGNIN_HEADERS = [["Content-Type", "application/x-www-form-urlencoded"],
+                  ["Referer", f"https://auth.example/realms/x/login-actions/authenticate?session_code={SIGNIN_SENTINELS[0]}"],
+                  ["Cookie", f"sp_csrf={SIGNIN_SENTINELS[1]}; sp_flow=f1"], ["Origin", "https://auth.example"],
+                  ["X-Test-Reply", "oauth"]]
+
+
+def signin_post(id_, host, target="/auth/callback", listener="direct"):
+    """A form POST callback (state, code, iss) with its cookies and Referer, answered by a 303 with a Location and a
+    Set-Cookie: the shape of an OIDC callback."""
+    case = direct(id_, host, target, headers=SIGNIN_HEADERS) if listener == "direct" else \
+        tunnel(id_, host, target, headers=SIGNIN_HEADERS)
+    return dict(case, method="POST", body=SIGNIN_FORM)
+
+
+def signin_kept(res, backend=None, host=None, client=None):
+    """The callback reached the backend unchanged (method, target, body, cookie, Origin, Referer, Host) and its 303,
+    Location and Set-Cookie reached the client unchanged."""
+    errs = expect(res, 303, backend, client, present={"Host": host} if host else None)
+    if errs:
+        return errs
+    e, eh = echo(res), echo_headers(res)
+    if e["method"] != "POST" or e["body"] != SIGNIN_FORM:
+        errs.append(f"the form changed: {e['method']} {e['body']!r}")
+    for k, v in SIGNIN_HEADERS:
+        if eh.get(k.lower()) != v:
+            errs.append(f"{k} changed: {eh.get(k.lower())!r}")
+    if not any(REPLY_SENTINELS[0] in v and REPLY_SENTINELS[1] in v for v in res["headers"].get("location", [])):
+        errs.append(f"Location changed: {res['headers'].get('location')}")
+    if not any(REPLY_SENTINELS[2] in v for v in res["headers"].get("set-cookie", [])):
+        errs.append(f"Set-Cookie changed: {res['headers'].get('set-cookie')}")
+    cache = res["headers"].get("cache-control", []) + res["headers"].get("age", [])
+    if cache:
+        errs.append(f"the edge added caching headers: {cache}")
+    return errs
+
+
 def expect(res, status, backend=None, client=None, absent=(), present=None, location=None, sni=None):
     errs = []
     if res.get("error"):
@@ -449,16 +490,30 @@ def suite_committed(reg):
     ]
 
 
-def sentinel_cases():
-    """Credentials and query strings on successful AND failing requests, both listeners; the
-    failing ones make Caddy write error logs (forward-auth unreachable, upstream unreachable)."""
+def sentinel_cases(reg):
+    """Credentials and query strings on successful requests, both listeners, and sign-in data (Referer, cookies,
+    a form body, the answer's Location and Set-Cookie)."""
     q = "/x?token=" + SENTINELS[3]
     hd = [["Authorization", "Bearer " + SENTINELS[2]], ["X-Api-Key", SENTINELS[1]],
           ["Cf-Access-Client-Secret", SENTINELS[4]]]
+    router = reg["hosts"]["router"]["backend"]["url"]
     return [
         ("trusted", direct("log-direct", "router.chifor.me", q, headers=hd), lambda r: expect(r, 200)),
         ("tunnel", tunnel("log-tunnel", "router.chifor.me", q, headers=hd + [["Cf-Access-Jwt-Assertion", SENTINELS[0]]]),
          lambda r: expect(r, 200)),
+        ("trusted", signin_post("log-signin", "router.chifor.me"), lambda r: signin_kept(r, router, "router.chifor.me")),
+        ("tunnel", signin_post("log-signin-tun", "router.chifor.me", listener="tunnel"),
+         lambda r: signin_kept(r, router, "router.chifor.me", "203.0.113.7")),
+    ]
+
+
+def failure_cases():
+    """The same credentials on failing requests: Caddy writes error logs (forward-auth unreachable, upstream
+    unreachable), with the sign-in data on one of them."""
+    q = "/x?token=" + SENTINELS[3]
+    hd = [["Authorization", "Bearer " + SENTINELS[2]], ["X-Api-Key", SENTINELS[1]],
+          ["Cf-Access-Client-Secret", SENTINELS[4]]]
+    return [
         ("trusted", direct("log-authfail", "dsh.chifor.me", q, headers=hd + [["X-Test-Auth", "allow"]]),
          lambda r: expect(r, 502)),
         ("tunnel", tunnel("log-authfail-tun", "dsh.chifor.me", q,
@@ -467,6 +522,7 @@ def sentinel_cases():
         ("trusted", direct("log-upstreamfail", "router.chifor.me", q, headers=hd), lambda r: expect(r, 502)),
         ("tunnel", tunnel("log-upstreamfail-tun", "router.chifor.me", q,
                           headers=hd + [["Cf-Access-Jwt-Assertion", SENTINELS[0]]]), lambda r: expect(r, 502)),
+        ("trusted", signin_post("log-signin-fail", "router.chifor.me"), lambda r: expect(r, 502)),
     ]
 
 
@@ -663,14 +719,17 @@ def main() -> int:
         fx.start_proxy(render.render(reg, PROFILE))
         docker("stop", f"{P}-auth")
         docker("stop", f"{P}-echo")
-        failures += run_suite(fx, "fail", sentinel_cases()[2:])
+        failures += run_suite(fx, "fail", failure_cases())
         docker("start", f"{P}-echo")
         time.sleep(1)
-        failures += run_suite(fx, "logs", sentinel_cases()[:2])
+        failures += run_suite(fx, "logs", sentinel_cases(reg))
         text = fx.logs()
-        leaked = [s for s in SENTINELS if s in text]
-        failures += check("no credential or query sentinel in the access or error log", not leaked,
+        failures += check("the echo's reply sentinels are the fixture's",
+                          all(s in (SUPPORT / "servers.py").read_text(encoding="utf-8") for s in REPLY_SENTINELS))
+        leaked = [s for s in SENTINELS + SIGNIN_SENTINELS + REPLY_SENTINELS if s in text]
+        failures += check("no credential, query or sign-in sentinel in the access or error log", not leaked,
                           f"leaked {leaked}" if leaked else "")
+        failures += check("the access log was exercised with the sign-in callback", '"uri":"/auth/callback"' in text)
         failures += check("the error log was exercised", '"logger":"http.log.error' in text)
         failures += check_probe(fx)
         failures += check_reloader(fx)

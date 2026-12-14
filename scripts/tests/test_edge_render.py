@@ -845,6 +845,12 @@ class Rendering(unittest.TestCase):
         for h in render.LOG_REDACT:
             self.assertGreaterEqual(self.text.count(f"request>headers>{h} delete"), 2, h)
         self.assertIn("\tlog default {", self.text)
+        # sign-in data: the previous and next URLs (query included) and the session cookies
+        for field in ("request>headers>Referer", "resp_headers>Location", "request>headers>Cookie",
+                      "resp_headers>Set-Cookie"):
+            self.assertIn(field, render.LOG_DELETE)
+            self.assertEqual(self.text.count(f"\t\t\t\t{field} delete\n"), 2, field)
+        self.assertNotIn("log_credentials", self.text)
 
     def test_https_upstreams_send_the_public_host(self):
         direct = self.site("https://:8443 {")
