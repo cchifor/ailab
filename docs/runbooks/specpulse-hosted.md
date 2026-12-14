@@ -487,7 +487,7 @@ ignores later replica changes in Git. Keep the window short; the install layer's
 
 ## Offline backup and restore drill (phase 2.5)
 
-Design and reasons: the phase 2.5 plan (it ships in the follow-up part 2 of this change). A backup is ONE matched set: the
+Design and reasons: `plans/2026-12-14-specpulse-hosted-phase25-backup-plan.md`. A backup is ONE matched set: the
 Keycloak database dump, the `control` and `customers` volumes copied offline, and a manifest binding them to the exact
 images and Git revisions. It is taken only with every writer stopped, encrypted to one age public key, kept on the
 workstation outside any worktree, and copied to Drive. It is UNVERIFIED until the Drive read-back and a drill pass.
@@ -523,10 +523,14 @@ Never put the key in OpenBao, CI, a transcript or argv.
    publishes atomically. It prints the manifest SHA-256: RECORD IT in the password-manager entry, keyed by the stamp.
 4. Resume immediately (Keycloak Ready first, then the app), then run the post-resume checks (Keycloak Ready, app 2/2,
    worker health). Upload, read-back and the drill are OFF the outage path.
-5. Off-site (off the outage path): the unscheduled off-site leg (the `rclone-specpulse` CronJob, `just sp-backup-upload`, and its
-   tests) ships in PART 2 of this change, after this one merges. Until then a set exists only in the state directory's `sets/`
-   and nothing reaches Drive, so no read-back (and therefore no drill) is possible from part 1 alone.
-   Once the leg exists, `just sp-backup-readback <stamp> <manifest-sha256>` downloads a FRESH copy from Drive into an empty directory with an
+5. Off-site (off the outage path): `just sp-backup-upload <stamp>` copies the ciphertext to the dedicated versitygw bucket
+   `specpulse-backups` with a bucket-scoped uploader key (clipboard: key id, newline, secret; cleared at once) over TLS that
+   VERIFIES the versitygw CA (`SP_VERSITYGW_CA`; `SP_VERSITYGW_ENDPOINT` overrides the default), then starts the unscheduled
+   leg itself, as a lowercase-named Job in the identity-checked context, and waits for its verdict. The leg freezes the
+   generations whose objects are exactly the four ciphertexts plus the marker, copies and checks only those, re-lists to
+   prove nothing moved, and writes each `COMPLETE` marker last; it never syncs or deletes. Pruning old generations is a
+   separate manual step after verification.
+   Then `just sp-backup-readback <stamp> <manifest-sha256>` downloads a FRESH copy from Drive into an empty directory with an
    independently recoverable rclone config (`SP_RCLONE_CONF`: Drive authorization and the crypt password/salt, ADR 0010),
    never the running cluster's Secret or the workstation copy. One-off prerequisites for the owner: the bucket
    `specpulse-backups` on versitygw, an uploader key and a read-only key scoped to it, and Secret `specpulse-backups-reader`
@@ -582,7 +586,8 @@ had applied), restores into a plain PostgreSQL pod (non-superuser `identity` own
 owner's SQLite checks, the exact inventory comparison and the PostgreSQL fact checks, then releases Keycloak and the app
 health gate in order. The first failed stage stops the run: no gate is released after a failure. Output is PASS/FAIL lines only. `just sp-restore-drill-down` removes
 the namespace; any PV left behind is reported and NEVER deleted by the recipe (investigate by claimRef, UID and handle).
-Record a non-sensitive acceptance line keyed by stamp and digest. The Docker rehearsal with fault injection (`just sp-backup-rehearsal`) ships in part 2.
+Record a non-sensitive acceptance line keyed by stamp and digest. `just sp-backup-rehearsal` runs the whole path locally in
+Docker with fault injection.
 
 **Disaster recovery (the real restore, not the drill).** The scenario this section covers is the one the backup exists
 for: the NAS is lost, so the cluster's PVCs, the CNPG cluster, the installer Job and Flux's applied state may all be gone
@@ -631,14 +636,14 @@ right cluster.
 **Acceptance for a backup run (each stage leaves one non-sensitive evidence line, keyed by stamp and manifest digest):**
 
 - Before the outage: `just sp-backup-keycheck` PASS (the identity in the password manager decrypts what the committed
-  recipient encrypts; run it with the identity on the clipboard); the tooling image is built (`just sp-backup-build`) (once part 2 has merged,
-  `just sp-backup-rehearsal` must be green too); the clipboard manager exclusion (history and cloud sync off) is confirmed by the
+  recipient encrypts; run it with the identity on the clipboard); the tooling image is built (`just sp-backup-build`) and
+  `just sp-backup-rehearsal` is green; the clipboard manager exclusion (history and cloud sync off) is confirmed by the
   recipe's own guard; the state directory and kubeconfig are readable by the invoking user (the recipes run their containers
   as that user and refuse with `FAIL state-*-unwritable`/`kubeconfig-unreadable` before the outage clock starts).
 - Capture: the baseline, stopped and check lines PASS; the backup prints the manifest digest; the outage budget used.
 - After resume: Keycloak Ready, app 2/2, worker health and a Loki search for the sentinel strings of the failure paths
   (none may appear in the copy pod or drill pod logs); a representative-size set (a dump and archives at production size)
-  has passed through the exec transport at least once in the first drill (and, once part 2 has merged, in the rehearsal).
+  has passed through the exec transport at least once in the rehearsal or the first drill.
 - Drive read-back: `PASS readback`, then a drill PASS with every stage line, then `just sp-restore-drill-down` reporting
   `no-pv-left` (zero PVs; any PV left is investigated by claimRef, UID and handle, never deleted by the recipe).
 - One run at a time: the recipes hold `run.lock` in the state directory and refuse a second run; a dead run is cleared by
