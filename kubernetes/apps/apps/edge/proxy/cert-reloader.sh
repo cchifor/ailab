@@ -12,10 +12,12 @@
 #   - every OTHER pair (specpulse-ai). Caddy never reads its mount, which is optional (the Secret may not exist
 #     yet). Its site is a file of its own, $SITES_SRC/site-<certificate>.caddy, that reads
 #     $STAGED_DIR/<certificate>.pem; the Caddyfile imports $STAGED_DIR/sites/*.caddy. This loop validates such a
-#     pair ON ITS OWN, stages exactly the bytes it validated (one file, renamed into place: never half a pair),
-#     and only then activates the site, by writing a one-line pointer into $STAGED_DIR/sites. A pair that is
-#     missing or does not validate is never staged: the last staged copy stays served, or, before the first good
-#     one, the site stays inactive and the catch-all site answers its names with the base pair and a 404.
+#     pair ON ITS OWN: it loads and pairs, and it covers EVERY name the zone's site serves (a valid pair for the
+#     wrong names is refused like a broken one). It stages exactly the bytes it validated (one file, renamed into
+#     place: never half a pair), and only then activates the site, by writing a one-line pointer into
+#     $STAGED_DIR/sites. A pair that is missing or does not validate is never staged: the last staged copy stays
+#     served, or, before the first good one, the site stays inactive and the catch-all site answers its names with
+#     the base pair and a 404.
 # So a missing, stuck or broken pair in one zone never holds back the base pair: each pair is judged alone, and
 # the config Caddy reloads reads only the base mount and copies that have already validated. (A broken base pair
 # does hold back every reload, since the reload would read it; Caddy keeps what it has, as before.)
@@ -23,7 +25,8 @@
 # Each pass (every RELOAD_INTERVAL seconds, 300 by default; every 2 s until the first success):
 #   1. snapshot every mounted pair (the certificate, then the key, into one file) and hash the snapshot;
 #   2. validate alone each pair whose hash is not the one Caddy loaded (base) or the one staged (other), with a
-#      minimal config that loads and pairs only that certificate and key; stage the other pairs that pass;
+#      minimal config that loads and pairs only that certificate and key; for the other pairs, also check that the
+#      certificate covers every name of the zone's site (names_ok); stage the other pairs that pass;
 #   3. if what Caddy would now load differs from what it is known to have loaded - including on the FIRST pass,
 #      so a renewal that landed before this sidecar (re)started is never taken as already loaded - validate the
 #      whole config (with the import of any site about to be activated appended), activate those sites, and
@@ -47,6 +50,8 @@ PAIRS="${CERT_PAIRS:-edge-wildcard=/certs}"
 BASE="${BASE_CERTIFICATE:-edge-wildcard}"
 STAGED="${STAGED_DIR:-/certs-staged}"
 WORK="$STAGED/.work" # outside sites/: Caddy imports nothing from here
+VET_TLS="${VET_TLS_ADDRESS:-127.0.0.1:2443}"   # names_ok's throwaway Caddy, localhost only: no port the pod's
+VET_HTTP="${VET_HTTP_ADDRESS:-127.0.0.1:2080}" # Caddy listens on (8443, 8080-8082, 9180, 2019)
 OUT_DIR=/config/reloader
 mkdir -p "$OUT_DIR" "$STAGED/sites" "$WORK"
 
@@ -79,6 +84,66 @@ snapshot() {
 pair_ok() {
 	printf '{\n\tadmin off\n\tauto_https off\n}\nhttps://:8443 {\n\ttls %s %s\n}\n' "$1" "$1" >"$WORK/pair.caddyfile"
 	caddy validate --config "$WORK/pair.caddyfile" --adapter caddyfile >/dev/null 2>&1
+}
+
+# site_names <certificate>: the names the zone's site serves, from its address line, which render.py writes as
+# `https://<name>:8443, https://<name>:8443 {` (scripts/tests/test_edge_render.py holds it to that); nothing when
+# the site file is missing
+site_names() {
+	[ -f "$SITES_SRC/site-$1.caddy" ] || return 0
+	sed -n '/^https:\/\/.* {$/{s/ {$//;s/,/ /g;p;q;}' "$SITES_SRC/site-$1.caddy" | tr ' ' '\n' |
+		sed -n 's#^https://\([^:/]*\):8443$#\1#p'
+}
+
+# names_ok <certificate> <pem>: does the pair's certificate cover EVERY name its site serves? Checked the way a
+# client checks it, by Go's own TLS verification: a throwaway Caddy (no admin API, localhost only) serves the pair,
+# and a reverse proxy beside it fetches one route per name with that name as the server name, trusting only the
+# pair's own certificates. Go accepts a leaf that is itself in the trust pool, and still checks the name and the
+# validity period; Caddy's server side also refuses a name the certificate does not cover. Sets `uncovered`.
+names_ok() {
+	uncovered=""
+	names=$(site_names "$1")
+	if [ -z "$names" ]; then
+		uncovered=" (no names: $SITES_SRC/site-$1.caddy is missing or unreadable)"
+		return 1
+	fi
+	vet="$WORK/vet"
+	rm -rf "$vet" && mkdir -p "$vet" || return 1
+	sed -n '/-----BEGIN CERTIFICATE-----/,/-----END CERTIFICATE-----/p' "$2" >"$vet/trust.pem"
+	{
+		printf '{\n\tadmin off\n\tauto_https off\n\tpersist_config off\n\tstorage file_system %s/data\n}\n' "$vet"
+		printf 'https://%s {\n\ttls %s %s\n\trespond "covered" 200\n}\n' "$VET_TLS" "$2" "$2"
+		printf 'http://%s {\n\trespond /ready "ready" 200\n' "$VET_HTTP"
+		i=0
+		for n in $names; do
+			printf '\thandle /%s {\n\t\treverse_proxy https://%s {\n\t\t\ttransport http {\n' "$i" "$VET_TLS"
+			printf '\t\t\t\ttls_server_name %s\n\t\t\t\ttls_trust_pool file %s/trust.pem\n\t\t\t}\n\t\t}\n\t}\n' "$n" "$vet"
+			i=$((i + 1))
+		done
+		printf '}\n'
+	} >"$vet/Caddyfile"
+	XDG_DATA_HOME="$vet" XDG_CONFIG_HOME="$vet" caddy run --config "$vet/Caddyfile" --adapter caddyfile >/dev/null 2>&1 &
+	pid=$!
+	t=0
+	until wget -q -O /dev/null "http://$VET_HTTP/ready" 2>/dev/null; do
+		t=$((t + 1))
+		if [ "$t" -gt 100 ] || ! kill -0 "$pid" 2>/dev/null; then
+			uncovered=" (the check's own Caddy did not start)"
+			break
+		fi
+		sleep 0.1
+	done
+	if [ -z "$uncovered" ]; then
+		i=0
+		for n in $names; do
+			[ "$(wget -q -O - "http://$VET_HTTP/$i" 2>/dev/null)" = covered ] || uncovered="$uncovered $n"
+			i=$((i + 1))
+		done
+	fi
+	kill "$pid" 2>/dev/null
+	wait "$pid" 2>/dev/null
+	rm -rf "$vet"
+	[ -z "$uncovered" ]
 }
 
 write_metrics() {
@@ -138,12 +203,18 @@ one_pass() {
 			[ -n "$s" ] && kept="the staged copy stays served"
 			if [ "$m" = absent ]; then
 				echo "cert-reloader: $cert is not mounted (its Secret does not exist yet?); $kept"
-			elif pair_ok "$WORK/$cert.pem" && mv -f "$WORK/$cert.pem" "$STAGED/$cert.pem"; then
+			elif ! pair_ok "$WORK/$cert.pem"; then
+				invalid=$((invalid + 1))
+				echo "cert-reloader: $cert ($dir) does not load; $kept"
+			elif ! names_ok "$cert" "$WORK/$cert.pem"; then
+				invalid=$((invalid + 1))
+				echo "cert-reloader: $cert ($dir) does not cover every name of its site:$uncovered; $kept"
+			elif mv -f "$WORK/$cert.pem" "$STAGED/$cert.pem"; then
 				s=$m
 				echo "cert-reloader: staged $cert"
 			else
 				invalid=$((invalid + 1))
-				echo "cert-reloader: $cert ($dir) does not load; $kept"
+				echo "cert-reloader: $cert ($dir) could not be staged; $kept"
 			fi
 		fi
 		rm -f "$WORK/$cert.pem"

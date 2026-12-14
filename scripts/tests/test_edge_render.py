@@ -657,6 +657,23 @@ class Certificates(unittest.TestCase):
         mounts = {m["name"]: m["mountPath"] for m in self.containers["cert-reloader"]["volumeMounts"]}
         self.assertEqual(mounts["caddyfile"], "/etc/caddy")
 
+    def test_each_site_file_names_its_hosts_as_the_reloader_reads_them(self):
+        # cert-reloader.sh site_names() takes the zone's names from the first `https://... {` line, each written
+        # `https://<name>:8443`, and refuses to stage a pair that does not cover all of them
+        reg = committed()
+        for fname, text in render.render_sites(reg, None).items():
+            zone = next(z for z, v in reg["zones"].items() if f"site-{v['certificate']}.caddy" == fname)
+            line = next(ln for ln in text.splitlines() if re.match(r"^https://.* \{$", ln))
+            got = [a.strip() for a in line[:-2].split(",")]
+            want = [f"https://{render.fqdn(reg, h)}:8443" for h in reg["hosts"] if render.zone_of(reg, h) == zone]
+            self.assertEqual(sorted(got), sorted(want), fname)
+            for a in got:
+                self.assertRegex(a, r"^https://[^:/ ]+:8443$")
+        sh = (ROOT / "kubernetes/apps/apps/edge/proxy/cert-reloader.sh").read_text(encoding="utf-8")
+        self.assertIn('elif ! names_ok "$cert" "$WORK/$cert.pem"; then', sh)
+        self.assertIn("tls_server_name %s", sh)
+        self.assertIn("tls_trust_pool file %s/trust.pem", sh)
+
     def test_check_refuses_a_site_file_the_registry_does_not_render(self):
         import tempfile
         with tempfile.TemporaryDirectory() as d:

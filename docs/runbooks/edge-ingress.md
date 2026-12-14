@@ -306,8 +306,11 @@ One Certificate per registry zone renews through cert-manager:
 
 Caddy picks the pair by SNI. The `cert-reloader` sidecar (`CERT_PAIRS`) judges each pair on its own:
 - The base pair is reloaded within 5 minutes of a valid new one.
-- Another zone's pair is validated alone and staged in `/certs-staged`, an in-memory emptyDir. Only then is the zone's
-  site file (`site-<certificate>.caddy`) activated. A pair that is missing or broken is never staged. The last staged
+- Another zone's pair is validated alone and staged in `/certs-staged`, an in-memory emptyDir. The pair must load and
+  pair, and its certificate must cover every name of the zone's site. The second check is made by Go's TLS
+  verification through a throwaway Caddy on 127.0.0.1:2443/2080. Only then is the zone's site file
+  (`site-<certificate>.caddy`) activated. A pair that is missing, broken or for other names is never staged. The
+  reloader's log says which names a refused pair does not cover. The last staged
   copy stays served, through reloads and Caddy restarts. Before the first good pair, the zone's names get the base pair
   and a 404.
 - So a missing, stuck or broken `specpulse-ai` never holds back `*.chifor.me`. A broken base pair does block every

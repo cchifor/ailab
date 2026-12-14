@@ -150,9 +150,11 @@ The registry had three limits:
   - The Caddyfile reads only the base pair (`edge-wildcard`) from its mount. It imports the other zones' sites from
     `/certs-staged/sites/*.caddy`, an in-memory emptyDir that only `cert-reloader` writes.
   - `cert-reloader` validates each pair on its own, using Caddy's own loader on a config that holds only that pair.
-    It stages the exact bytes it validated at `/certs-staged/<certificate>.pem`. Only after that, and after validating
-    the whole config with the site included, does it write the site's pointer and reload.
-  - A pair that is missing or broken is never staged. The last staged copy stays served, through reloads and Caddy
+    For another zone's pair it also checks that the certificate covers every name the zone's site serves. The check
+    is Go's TLS verification, made through a throwaway localhost Caddy. It stages the exact bytes it validated at
+    `/certs-staged/<certificate>.pem`. Only after that, and after validating the whole config with the site
+    included, does it write the site's pointer and reload.
+  - A pair that is missing, broken or for other names is never staged. The last staged copy stays served, through reloads and Caddy
     restarts, until a good pair replaces it. Before the first good pair, the catch-all site answers that zone's names
     with the base pair and a 404.
   - A broken base pair still blocks every reload, as before, because the reload reads it. Caddy then keeps what it

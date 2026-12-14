@@ -1016,6 +1016,21 @@ def renew(fx, cert, tag, mismatched=False):
     return fx.fingerprint(src)
 
 
+def renew_as(fx, cert, tag, cn, sans=()):
+    """Write a VALID pair for other names (cn, sans) into `cert`'s mounted directory; returns its fingerprint."""
+    subdir = fx.zone_certs[cert][0]
+    src = f"{subdir}-{tag}"
+    fx.make_cert(src, cn, sans=sans)
+    for f in ("tls.key", "tls.crt"):
+        shutil.copy(fx.work / src / f, fx.work / subdir / f)
+    return fx.fingerprint(src)
+
+
+def invalid_total(fx):
+    m = re.search(r"^edge_cert_invalid_total (\d+)$", reloader_metrics(fx), re.M)
+    return int(m.group(1)) if m else -1
+
+
 def remove_pair(fx, cert):
     """The Secret deleted, or never created (an optional mount): an empty directory."""
     for f in ("tls.crt", "tls.key"):
@@ -1073,6 +1088,17 @@ def check_reloader(fx, reg):
     for cert in others:
         names = fx.zone_certs[cert][2]
         kept = served_fingerprint(names[0])
+        # 0. a VALID pair for the wrong names (another domain; then one that covers only some of the site's names):
+        #    refused like a broken one, counted, flagged for it only, and the previous copy still served for each name
+        for tag, cn, sans in (("otherdomain", "other.example", ("auth.other.example",)), ("partial", names[0], ())):
+            before = invalid_total(fx)
+            wrong = renew_as(fx, cert, tag, cn, sans)
+            failures += check(f"a {cert} pair valid only for {', '.join((cn, *sans))} is refused, the previous one served",
+                              wait_for(lambda: invalid_total(fx) > before and gauge(fx, cert, 1))
+                              and gauge(fx, "edge-wildcard", 0)
+                              and all(served_fingerprint(n) == kept for n in names)
+                              and all(served_fingerprint(n) != wrong for n in names),
+                              f"{cert} {served_fingerprint(names[0])[:12]} (want {kept[:12]}, refused {wrong[:12]})")
         # 1. its pair broken (mismatched): kept out, flagged for it only, its staged copy still served
         renew(fx, cert, "bad", mismatched=True)
         failures += check(f"a mismatched {cert} pair is kept out and flagged for {cert} only",
