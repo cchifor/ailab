@@ -756,18 +756,29 @@ rule's settings) are not in that check: step 3's readback shows them.
      - sign out, then sign in with the owner's first test account. It opens the owner's existing workspace, and no
        realm, `members` row or `sp-login` user is added;
    - `specpulse.chifor.me` is unchanged (LAN only).
-7. **Rollback.** `git revert` the flip commit and merge it. The tunnel routes close only once the revert has
-   rolled out, not at the merge. So, before touching DNS:
-   - `flux --context admin@ai get kustomizations edge-proxy` shows the revert commit as its applied revision, and
-     every proxy pod mounts the DaemonSet's current Caddyfile ConfigMap and is Ready (the commands of step 5);
-   - through Cloudflare, `curl -s -o /dev/null -w '%{http_code}\n' https://specpulse.ai/` and the `sp-login`
-     discovery URL on `auth.specpulse.ai` answer 404: the tunnel listener refuses both names again;
-   - from a WAN source (a phone hotspot), `curl --resolve specpulse.ai:443:$(dig +short chifor.me @1.1.1.1)
-     https://specpulse.ai/` still gets 403, as in phase 3.
+7. **Rollback**, the same whether both records exist, one, or none (a step 5 apply that stopped partway). Close the
+   routes first, then remove exactly the records that exist:
+   - `git revert` the flip commit and merge it. The tunnel routes close only once the revert has rolled out, not at
+     the merge: `flux --context admin@ai get kustomizations edge-proxy` shows the revert commit as its applied
+     revision, and every proxy pod mounts the DaemonSet's current Caddyfile ConfigMap and is Ready (the commands of
+     step 5);
+   - through Cloudflare, each name that has a record answers 404, because the tunnel listener refuses both names
+     again: `curl -s -o /dev/null -w '%{http_code}\n'` of `https://specpulse.ai/`, and of the `sp-login` discovery
+     URL on `auth.specpulse.ai`;
+   - take stock, state against Cloudflare: `tofu state list | grep 'cloudflare_dns_record.edge\["specpulse-ai'`, and
+     `readback "$plan_dir/rollback.json"`, whose last two documents are the two names' records. A record in
+     Cloudflare with no resource in state, or one whose id is not the `id` of `tofu state show`, is a STOP: the
+     module did not make it, and the owner decides;
+   - plan the destroy of exactly the records in state, one `-target` each (`cloudflare_dns_record.edge["specpulse-ai"]`,
+     `cloudflare_dns_record.edge["specpulse-ai-auth"]`), with `-out="$plan_dir/phase4-rollback.tfplan"`. Its `tofu
+     show` holds exactly that many destroys and nothing else (`0 to add, 0 to change, N to destroy`). Review it,
+     then apply that file. With no record in state there is nothing to plan;
+   - then each name on its own, `specpulse.ai` and `auth.specpulse.ai`, from a WAN source (a phone hotspot):
+     `dig +short <name> @1.1.1.1` answers nothing once its record is gone (allow the record's TTL, 5 minutes), and
+     `curl -s -o /dev/null -w '%{http_code}\n' --resolve <name>:443:$(dig +short chifor.me @1.1.1.1) https://<name>/`
+     still gets 403, as in phase 3.
 
-   Then remove the two records with a saved plan, as in step 5: the same two `-target`s,
-   `-out="$plan_dir/phase4-rollback.tfplan"`, exactly two destroys (`0 to add, 0 to change, 2 to destroy`), reviewed, then apply
-   that file. The zone settings can stay.
+   The zone settings can stay.
 
    Sign-up stays open on the LAN and cluster listeners after the revert: the admission policy is separate. To go
    back to the restricted phase 3, also close it: `personal_limit = 0`, with no `[domains]`, one SOPS commit with the
