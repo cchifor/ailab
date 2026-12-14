@@ -842,12 +842,17 @@ def cmd_drill_token(args):
     token = k.text("create", "token", "drill-client", "--duration=10m", ns=DRILL)
 
     def view(path):
-        return sh(["kubectl", "--context", k.context, "config", "view", "--minify", "--raw", "-o",
+        # --flatten inlines a `certificate-authority: <file>` as certificate-authority-data; --raw keeps it unredacted. The token
+        # above is injected separately and is never taken from this (flattened, possibly credential-bearing) view.
+        return sh(["kubectl", "--context", k.context, "config", "view", "--minify", "--raw", "--flatten", "-o",
                    "jsonpath={.clusters[0].cluster.%s}" % path], 30, capture_output=True, check=True).stdout.decode()
 
+    server, ca = view("server"), view("certificate-authority-data")
+    if not ca.strip():
+        return fail(["drill-ca-empty"])  # a credential that cannot verify the API server is never handed to the data client
     sys.stdout.write("apiVersion: v1\nkind: Config\nclusters:\n- name: c\n  cluster: {server: %s, certificate-authority-data: %s}\n"
                      "users:\n- name: u\n  user: {token: %s}\ncontexts:\n- name: drill\n  context: {cluster: c, user: u, namespace: %s}\n"
-                     "current-context: drill\n" % (view("server"), view("certificate-authority-data"), token, DRILL))
+                     "current-context: drill\n" % (server, ca, token, DRILL))
     return 0
 
 

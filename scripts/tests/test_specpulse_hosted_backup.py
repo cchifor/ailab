@@ -1508,6 +1508,28 @@ class CliEndToEndTests(unittest.TestCase):
         self.save()
         self.assertEqual(self.cli("drill-token")[1], ["FAIL drill-pod-of-another-run"])
 
+    def test_the_drill_kubeconfig_is_flattened_and_an_empty_ca_is_refused(self):
+        """Finding: `config view --minify --raw` does not inline `certificate-authority: <file>`; the data client got no CA."""
+        import json
+        (self.tmp / "run").mkdir(parents=True, exist_ok=True)
+        (self.tmp / "run" / "drill.json").write_text(json.dumps({"run": "r", "namespace_uid": "ns1", "pod_uid": "pod1", "cluster": "cid"}))
+        self.state["namespaces"]["sp-restore-drill"] = "ns1"
+        self.state["resources"]["pods"]["items"].append({"metadata": {"name": "drill", "uid": "pod1", "annotations": {"ailab.io/backup-run": "r"}}, "status": {}, "spec": {}})
+        self.state["raw_view"] = {"server": "https://10.0.0.1:6443", "certificate-authority-data": "Q0FEQVRB"}
+        self.save()
+        rc, out = self.cli("drill-token")
+        text = "\n".join(out)
+        self.assertEqual(rc, 0, out)
+        self.assertIn("certificate-authority-data: Q0FEQVRB", text)
+        self.assertIn("token: stub-token", text)
+        views = [c for c in self.reload()["calls"] if c[2:4] == ["config", "view"] and "--raw" in c]
+        self.assertTrue(views and all("--flatten" in c for c in views), views)
+        # an empty CA (no data and nothing to flatten) is refused with its own code and no credential is printed
+        self.state["raw_view"] = {"server": "https://10.0.0.1:6443", "certificate-authority-data": ""}
+        self.save()
+        rc, out = self.cli("drill-token")
+        self.assertEqual((rc, out), (1, ["FAIL drill-ca-empty"]))
+
     def test_two_consecutive_backup_cycles_with_finalize_and_no_orphaned_drill(self):
         import copy as _copy
         pristine = _copy.deepcopy(self.reload()["resources"])
