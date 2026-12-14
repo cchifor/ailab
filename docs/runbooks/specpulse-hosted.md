@@ -465,8 +465,18 @@ tunnel` is unchanged) and regenerates `dns-records.json` and the Caddyfile. Merg
 1. **Prep merged.** Flux rolls the connectors on the config-revision bump. Run
    `kubectl --context admin@ai -n edge rollout status deploy/cloudflared`. The tunnel listener still answers 404 for
    both names.
-2. **Zone settings.** The owner gives the token the zone-scoped permissions on `specpulse.ai`
-   (`kubernetes/infra/cloudflare/README.md`). Then the operator checks the zone in the dashboard:
+2. **Zone settings.** The owner gives the token every permission `specpulse-zone.tf` needs, each `Edit`:
+   - on `specpulse.ai`, `Bot Management` (`cloudflare_bot_management.specpulse`; the API's PUT accepts only Bot
+     Management Write, not Zone Settings);
+   - on `specpulse.ai`, `Cache Rules` (`cloudflare_ruleset.specpulse_cache`, phase `http_request_cache_settings`);
+   - on `specpulse.ai`, `Config Rules` (`cloudflare_ruleset.specpulse_config`, phase `http_config_settings`). It is
+     separate from the other rule permissions and easy to omit;
+   - on `specpulse.ai`, `Zone WAF` (`cloudflare_ruleset.specpulse_ratelimit`, phase `http_ratelimit`);
+   - on the account, `Account Rulesets` and `Account Filter Lists`, which Cloudflare's Cache Rules API page also
+     requires for managing Cache Rules (read 2026-12-14).
+
+   `kubernetes/infra/cloudflare/README.md` and `providers.tf` name the same list. Then the operator checks the zone
+   in the dashboard:
    - neither name has a record yet (an existing apex record would collide with the flip's CNAME);
    - no phase has an entrypoint ruleset (else import it, see the README).
 

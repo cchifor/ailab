@@ -43,9 +43,20 @@ Authelia IdP in `access.tf`), `DNS` (Edit). **No** Cloudflare Tunnel scope.
 > The Organizations/IdPs/Groups scope is easy to omit: **read** on it is enough to `plan` the identity
 > provider, so a token missing it produces a clean plan and then fails at `apply`.
 
-> **`specpulse-zone.tf` needs zone-scoped permissions on `specpulse.ai`** besides DNS: Bot Management (or Zone
-> Settings) edit for Bot Fight Mode, Cache Rules edit, Config Rules edit, and Zone WAF edit for the rate-limiting
-> ruleset. The owner adds them on the token (2026-12-14). Without them the plan reads but the apply fails.
+> **`specpulse-zone.tf` needs these besides DNS**, every one of them. Without one the plan reads but the
+> apply fails, so phase 4 applies and reads the zone back before anything is published
+> (`docs/runbooks/specpulse-hosted.md`, phase 4, steps 2 and 3). The owner adds them on the token:
+>
+> - on `specpulse.ai`, `Bot Management` (`cloudflare_bot_management.specpulse`; the API's PUT accepts only
+>   Bot Management Write, not Zone Settings);
+> - on `specpulse.ai`, `Cache Rules` (`cloudflare_ruleset.specpulse_cache`, phase `http_request_cache_settings`);
+> - on `specpulse.ai`, `Config Rules` (`cloudflare_ruleset.specpulse_config`, phase `http_config_settings`);
+> - on `specpulse.ai`, `Zone WAF` (`cloudflare_ruleset.specpulse_ratelimit`, phase `http_ratelimit`);
+> - on the account, `Account Rulesets` and `Account Filter Lists`, which Cloudflare's Cache Rules API page also
+>   requires for managing Cache Rules (read 2026-12-14).
+>
+> The rule permissions are per phase: a token with Cache Rules and Zone WAF but not Config Rules applies
+> two rulesets and fails on the third.
 
 ## specpulse.ai zone settings
 

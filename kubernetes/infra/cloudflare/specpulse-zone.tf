@@ -7,11 +7,12 @@
 #   - On the authentication paths (local.specpulse_auth_paths): no cache, no challenge, no content rewriting.
 #   - One rate limit: POST /auth/start (both intents, signin and signup), per client IP.
 #
-# Token: besides DNS edit, the zone-scoped permissions on specpulse.ai for these resources: Bot Management (or Zone
-# Settings) edit for cloudflare_bot_management, Cache Rules edit, Config Rules edit, and WAF edit for the rate limit
-# (README.md, "Token scopes"). Each ruleset is the zone's ENTRYPOINT for its phase. If the zone already has one
-# (made in the dashboard), creation fails: import it first (`tofu import cloudflare_ruleset.<name>
-# zones/<zone_id>/<ruleset_id>`). Never create a second ruleset in its place.
+# Token: besides DNS edit, every one of these, Edit (providers.tf and README.md name each): Bot Management for
+# cloudflare_bot_management, Cache Rules, Config Rules and Zone WAF for the three rulesets (one per phase), and
+# Account Rulesets and Account Filter Lists, which Cloudflare's Cache Rules API page requires. Each ruleset is the
+# zone's ENTRYPOINT for its phase. If the zone already has one (made in the dashboard), creation fails: import it
+# first (`tofu import cloudflare_ruleset.<name> zones/<zone_id>/<ruleset_id>`). Never create a second ruleset in its
+# place.
 locals {
   specpulse_zone_id = local.edge_zone_ids["specpulse.ai"]
   # Keycloak (all of auth.specpulse.ai), and the app's sign-in and sign-out routes (cchifor/specpulse

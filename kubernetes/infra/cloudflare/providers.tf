@@ -6,8 +6,12 @@
 #   Account -> Access: Organizations, Identity Providers, and Groups -> Edit
 #   Zone    -> DNS                       -> Edit   (the token in use covers every zone of the account, read
 #                                                  2026-12-14; dns.tf's local.edge_zone_ids limits the zones written)
-#   Zone (specpulse.ai only) -> Bot Management (or Zone Settings), Cache Rules, Config Rules, Zone WAF -> Edit
-#                                (specpulse-zone.tf: Bot Fight Mode, the cache and configuration rules, the rate limit)
+#   Zone (specpulse.ai only) -> Bot Management -> Edit   (specpulse-zone.tf: Bot Fight Mode; Zone Settings is not
+#                                                         accepted by the bot management API)
+#   Zone (specpulse.ai only) -> Cache Rules     -> Edit   (the cache ruleset, http_request_cache_settings)
+#   Zone (specpulse.ai only) -> Config Rules    -> Edit   (the configuration ruleset, http_config_settings)
+#   Zone (specpulse.ai only) -> Zone WAF        -> Edit   (the rate-limiting ruleset, http_ratelimit)
+#   Account -> Account Rulesets, Account Filter Lists -> Edit   (Cloudflare's Cache Rules API page requires them too)
 # The Organizations/IdPs/Groups scope is required by the Authelia identity provider in access.tf. It is
 # easy to miss because READ on it is enough to plan: a token without it plans the IdP clean and then
 # fails at apply.
