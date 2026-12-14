@@ -811,11 +811,12 @@ cache rule caching, and the browser check on. Each expression is compared with i
      or any other STOP, is a STOP of the phase before the flip and a rollback (step 7) after it; Security > Events
      names the rule. The only refusals from Cloudflare this step expects are the rate limit's intentional `429`s
      below. The two starts here count in the rate limit's window, so wait 30 s before the bursts;
-   - **the rate limit, each intent from a fresh window.** Each start below is a real one: a GET of `/login` for a
-     fresh session and its CSRF token, then the POST (the app clears the session on every accepted start). It
-     creates no account:
+   - **the rate limit, each intent from a fresh window, and what still works while an address is blocked.** Two
+     clients take part: the phone, and a LAN machine forced through Cloudflare, which arrives from the home's public
+     address. Each defines these two functions first:
 
      ```sh
+     ts() { date -u +%H:%M:%S.%3N; }   # UTC, to the millisecond (GNU date); both clocks NTP-synchronized
      start() {  # start <intent> [curl options]: one sign-in start; prints the POST's status, cf-ray and cf-mitigated
        intent=$1; shift; jar=$(mktemp)
        curl -s "$@" -c "$jar" https://specpulse.ai/login |
@@ -824,27 +825,62 @@ cache rule caching, and the browser check on. Each expression is compared with i
          --data-urlencode "csrf_token@$jar.csrf" -d "intent=$intent" https://specpulse.ai/auth/start
        rm -f "$jar" "$jar.csrf"
      }
-     for i in 1 2 3 4 5 6 7; do echo "signin $i $(start signin)"; done
-     sleep 30   # the 10 s period and the 10 s block, with margin: the next burst starts from a fresh window
-     for i in 1 2 3 4 5 6 7; do echo "signup $i $(start signup)"; done
      ```
 
-     The CSRF token reaches curl from a file (`csrf_token@<file>`), never in its arguments. Each line ends in the
-     response's `cf-ray`, whose suffix is the Cloudflare colo that answered, and a `cf-mitigated` value if Cloudflare
-     challenged instead: a challenge is a STOP. In each burst the first five print `200`, the app's own "continuing"
-     page (an accepted start), and the 6th or 7th prints Cloudflare's `429`. A burst whose first start is not `200`
-     proves nothing: the window was not fresh, or the start is broken. Wait and run it again, and never count it as a
-     pass;
-   - **while one address is blocked** (within 10 s of a burst's `429`):
-     - from the phone, `/login` answers 200, and a `POST /auth/callback` with no fields gets the app's own 403, not
-       429. The block covers `/auth/start` alone, so a sign-in already under way can finish;
-     - an independent client gets `200` from `start signin`. Use a LAN machine forced through Cloudflare, which
-       arrives from the home's public address: `start signin --resolve specpulse.ai:443:$(dig +short specpulse.ai
-       @1.1.1.1 | head -1)`. Record the colo of both clients, the suffix of each `cf-ray`: the phone's `429` and this
-       `200`. The check passes as "a blocked client does not block another client". The rate limit counts per colo
-       and address, so if the two colos differ, say so in the evidence: the colos alone also kept the two counters
-       apart. Cloudflare picks the colo, and the check does not require the same one;
-     - the edge access log shows the phone's address as the client of the phone's requests;
+     Each start is a real one: a GET of `/login` for a fresh session and its CSRF token, then the POST (the app
+     clears the session on every accepted start). It creates no account. The CSRF token reaches curl from a file
+     (`csrf_token@<file>`), never in its arguments. Each line ends in the response's `cf-ray`, whose suffix is the
+     Cloudflare colo that answered, and a `cf-mitigated` value if Cloudflare challenged instead: a challenge is a STOP.
+
+     The LAN machine starts its loop first, and keeps it running through the phone's first burst. One start every
+     2.5 s or more stays under its own address's limit:
+
+     ```sh
+     ip=$(dig +short specpulse.ai @1.1.1.1 | head -1)
+     for i in $(seq 16); do echo "$(ts) lan $i $(start signin --resolve "specpulse.ai:443:${ip:?no address}")"; sleep 2.5; done
+     ```
+
+     Then, within a few seconds, the phone runs the two bursts. Each burst stops at Cloudflare's first `429`, and the
+     same shell then checks, while that address is blocked, what must still work. Then one more start shows the block
+     still held after them:
+
+     ```sh
+     blocked() {  # blocked <intent>: right after the 429, /login and the callback, then the block again
+       b=$(mktemp)
+       echo "$(ts) blocked /login $(curl -s -o /dev/null -w '%{http_code} %header{cf-ray} %header{cf-mitigated}' https://specpulse.ai/login)"
+       r=$(curl -s -o "$b" -d '' -w '%{http_code} %header{cf-ray} %header{cf-mitigated}' https://specpulse.ai/auth/callback)
+       if grep -q 'role="alert"' "$b"; then echo "$(ts) blocked /auth/callback $r the app's own page"
+       else echo "$(ts) blocked /auth/callback $r STOP: not the app's own page"; fi
+       rm -f "$b"; sleep 5   # the block lasts 10 s from the 429: this start falls late inside it
+       echo "$(ts) still blocked $(start "$1")"
+     }
+     burst() {  # burst <intent>: starts until the first 429 (at most seven), then blocked
+       for i in 1 2 3 4 5 6 7; do
+         r=$(start "$1"); echo "$(ts) $1 $i $r"
+         case $r in 429*) blocked "$1"; return;; esac
+       done
+       echo "STOP: no 429 in seven starts"; return 1
+     }
+     burst signin; sleep 30; burst signup   # 30 s: the period and the block, with margin; the next burst starts fresh
+     ```
+
+     Read the phone's lines, for each burst:
+     - the first five starts print `200`, the app's own "continuing" page (an accepted start), and the 6th or 7th
+       prints Cloudflare's `429`. A burst whose first start is not `200` proves nothing: the window was not fresh, or
+       the start is broken. Wait and run it again, and never count it as a pass;
+     - while blocked, `/login` prints `200`, and the callback (a POST with no fields) `403` with "the app's own page",
+       not `429`. The block covers `/auth/start` alone, so a sign-in already under way can finish;
+     - `still blocked` prints `429`. So the `/login` and callback lines fall inside the block. A `200` there means the
+       block ended sooner than expected: run the burst again.
+
+     Then the LAN machine's lines against the phone's first burst, by time: at least one `lan` line prints `200` with
+     a time at least 1 s after the phone's first `429` and at least 1 s before its `still blocked` line (the margin
+     covers the two clocks). The check passes as "a blocked client does not block another client". A `lan` line
+     with `429` means the loop went faster than its own address's limit: run both again. Record the colo of both
+     clients, the suffix of each `cf-ray`: the phone's `429` and the LAN's `200`. The rate limit counts per colo and
+     address, so if the two colos differ, say so in the evidence: the colos alone also kept the two counters apart.
+     Cloudflare picks the colo, and the check does not require the same one;
+   - the edge access log shows the phone's address as the client of the phone's requests;
    - **a new enrollment and a returning sign-in, through Cloudflare** (the phone, not the LAN). Sign-up is public
      from the flip on: other customers may enroll in the same minutes, and their arrivals are evidence of nothing.
      So every check here is scoped to the controlled test account, its identity, its realm and its membership,
