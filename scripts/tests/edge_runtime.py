@@ -431,6 +431,13 @@ def cached(res, host, upstream=None, status=200, backend=None):
     return expect(res, status, backend) + cache_policy(res, host, upstream)
 
 
+def one_forwarded_port(res):
+    """The backend saw exactly one X-Forwarded-Port, 443, whatever the client sent (the echo lists duplicates)."""
+    e = echo(res)
+    got = [v for k, v in (e or {}).get("headers", []) if k.lower() == "x-forwarded-port"]
+    return [] if got == ["443"] else [f"X-Forwarded-Port reached the backend as {got}"]
+
+
 def distinct_answers(results, ids):
     """Each request reached the backend: every answer has its own X-Test-Seq (none was replayed or stored)."""
     seqs = [seq(results.get(i, {})) for i in ids]
@@ -559,6 +566,12 @@ def suite_specpulse(reg):
          lambda r: cached(r, "router.chifor.me", backend=reg["hosts"]["router"]["backend"]["url"])),
         ("trusted", direct("router-cache-upstream", "router.chifor.me", headers=[["X-Test-Reply", "cacheable"]]),
          lambda r: cached(r, "router.chifor.me", "public, max-age=3600")),
+        # X-Forwarded-Port: conflicting client values never reach the backend, only the edge's one 443
+        ("trusted", direct("sp-xfp", SP, headers=[["X-Forwarded-Port", "8443"], ["X-Forwarded-Port", "80"],
+                                                  ["X-Forwarded-Port", "443, 1"]]),
+         lambda r: expect(r, 200, app) + one_forwarded_port(r)),
+        ("cluster", direct("spa-xfp", SPA, DISCOVERY, headers=[["X-Forwarded-Port", "1"], ["x-forwarded-port", "443"]]),
+         lambda r: expect(r, 200, idp) + one_forwarded_port(r)),
         # the unpublished names are unknown on the tunnel listener, before any client check
         ("tunnel", tunnel("sp-tun", SP), lambda r: not_backend(r, 404)),
         ("tunnel", tunnel("spa-tun", SPA, DISCOVERY), lambda r: not_backend(r, 404)),
@@ -752,6 +765,12 @@ def failure_cases():
         ("tunnel", tunnel("log-upstreamfail-tun", "router.chifor.me", q,
                           headers=hd + [["Cf-Access-Jwt-Assertion", SENTINELS[0]]]), lambda r: expect(r, 502)),
         ("trusted", signin_post("log-signin-fail", "router.chifor.me"), lambda r: expect(r, 502)),
+        # the new hosts' failing callbacks: query, Referer, cookie and body sentinels on an upstream error
+        ("trusted", signin_post("log-signin-fail-sp", SP, f"/auth/callback?state={SENTINELS[3]}"),
+         lambda r: expect(r, 502)),
+        ("cluster", signin_post("log-signin-fail-spa", SPA,
+                                f"/realms/sp-login/protocol/openid-connect/token?code={SENTINELS[3]}"),
+         lambda r: expect(r, 502)),
     ]
 
 
@@ -889,6 +908,18 @@ def suite_specpulse_repeats(reg):
     cases += [("trusted", direct(f"sp-repeat-get-{i}", SP, "/auth/ready?state=same&code=same"),
                lambda r: cached(r, SP, backend=app)) for i in range(3)]
     return cases
+
+
+def error_logged(text, host):
+    """Some error-log entry is a request to `host` (Caddy's JSON log, one entry per line)."""
+    for line in text.splitlines():
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            continue
+        if str(entry.get("logger", "")).startswith("http.log.error") and (entry.get("request") or {}).get("host") == host:
+            return True
+    return False
 
 
 def check(label, ok, detail=""):
@@ -1168,6 +1199,8 @@ def main() -> int:
                           f"leaked {leaked}" if leaked else "")
         failures += check("the access log was exercised with the sign-in callback", '"uri":"/auth/callback"' in text)
         failures += check("the error log was exercised", '"logger":"http.log.error' in text)
+        failures += check("the error log was exercised by both new hosts' failing callbacks",
+                          all(error_logged(text, host) for host in (SP, SPA)))
         failures += check_probe(fx)
         failures += check_probe_refuses_an_uncovered_name(fx)
         failures += check_reloader(fx, reg)
