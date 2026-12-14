@@ -143,7 +143,7 @@ def initial_state(lib, base_sha, vols, images, cluster_id, pg_container):
                                     "status": {"observedGeneration": 3, "replicas": 1, "readyReplicas": 1, "updatedReplicas": 1}}
     return {
         "ctx": "admin@ai", "cluster_id": cluster_id, "rv": 10, "ns": {}, "drill_ns": lib.DRILL_NAMESPACE,
-        "ns_main": lib.NAMESPACE, "tools_image": TOOLS, "pg_pod": "sp-identity-pg-1", "pg_container": pg_container,
+        "ns_main": lib.NAMESPACE, "tools_image": TOOLS, "run_label": RUN_LABEL, "pg_pod": "sp-identity-pg-1", "pg_container": pg_container,
         "pg_socket": "/sock", "pvc_volumes": vols, "events": [], "objects": {}, "vas": [], "cronjobs": [],
         "deployments": [dep("specpulse-hosted", {"template": {"metadata": {"annotations": {"ailab.io/config-revision": "r1"}}}}), dep("identity")],
         "pods": [
@@ -191,11 +191,22 @@ def put_clip(text):
 
 
 def sim_containers(d):
-    """The containers THIS rehearsal run created: the simulator's own (sp25r-sim- names) and every wrapper container, which the
-    docker shim labels with RUN_LABEL. The production names (sp-dec-, sp-dc-, sp-tool-) are never matched by name, so a real
-    backup or drill on the same daemon is neither counted nor removed."""
-    out = d("ps", "-a", "--filter", "name=sp25r-sim-", "--format", "{{.Names}}", check_rc=False).stdout.decode().split()
-    return out + d("ps", "-a", "--filter", "label=" + RUN_LABEL, "--format", "{{.Names}}", check_rc=False).stdout.decode().split()
+    """The containers THIS rehearsal run created: the simulator's own and every wrapper container, which the simulator and the
+    docker shim label with RUN_LABEL. No name (sp25r-sim-, sp-dec-, sp-dc-, sp-tool-) is ever matched, so a real backup or drill
+    or an unrelated resource on the same daemon is neither counted nor removed."""
+    return d("ps", "-a", "--filter", "label=" + RUN_LABEL, "--format", "{{.Names}}", check_rc=False).stdout.decode().split()
+
+
+def sim_pod_containers(d):
+    """This run's simulated pod containers (the kubelet stamps them sp25r.sim=1 next to the run label); the rest of sim_containers
+    are the wrapper's tooling containers."""
+    return d("ps", "-a", "--filter", "label=" + RUN_LABEL, "--filter", "label=sp25r.sim=1", "--format", "{{.Names}}",
+             check_rc=False).stdout.decode().split()
+
+
+def sim_volumes(d):
+    """The volumes THIS run's simulator created (labelled at creation), never selected by name."""
+    return d("volume", "ls", "-q", "--filter", "label=" + RUN_LABEL, check_rc=False).stdout.decode().split()
 
 
 def wrapper_e2e(check, d, lib, vols, pg_container, images, repo_root, made):
@@ -255,7 +266,7 @@ def wrapper_e2e(check, d, lib, vols, pg_container, images, repo_root, made):
     finally:
         for c in sim_containers(d):
             d("rm", "-f", c, check_rc=False)
-        for v in d("volume", "ls", "-q", "--filter", "name=sp25r-sim-").stdout.decode().split():
+        for v in sim_volumes(d):
             d("volume", "rm", "-f", v, check_rc=False)
         if not net_before:  # docker refuses to remove a network a production run still has containers on
             d("network", "rm", "sp-backup-net", check_rc=False)
@@ -342,7 +353,7 @@ def _cycle(check, d, lib, wrapper, ident, base, first, second, recipient, state)
              if n in out]
     check("e2e wrapper: the stages ran in order (inventory, pg, Keycloak gate, readiness, app gate)", order == sorted(order) and len(order) == 5)
     check("e2e wrapper: the wrapper holds no lock, no key or tooling container is left", not (state / "run.lock").exists()
-          and not [c for c in sim_containers(d) if c.startswith(("sp-dec-", "sp-dc-"))])
+          and not [c for c in sim_containers(d) if c not in sim_pod_containers(d)])
     check("e2e wrapper: the clipboard stand-in is empty", (RH / "clip").read_text() == "")
     check("e2e wrapper: the drill said which cluster the set came from", "PASS source-cluster-current" in out)
     drill_pod = next(p for p in load_state()["pods"] if p["metadata"]["name"] == "drill")
@@ -351,7 +362,7 @@ def _cycle(check, d, lib, wrapper, ident, base, first, second, recipient, state)
     rc, out, err = wrapper("drill-down")
     check("e2e wrapper: drill-down removes the drill; zero PVs, no pod container, no volume left",
           rc == 0 and "PASS no-pv-left" in out and not sim_containers(d)
-          and not d("volume", "ls", "-q", "--filter", "name=sp25r-sim-").stdout.split())
+          and not sim_volumes(d))
     _lock_recovery(check, d, wrapper, state)
 
 

@@ -793,6 +793,18 @@ class RehearsalFaultTests(unittest.TestCase):
         self.assertNotIn("name=sp-dec-", sim)
         self.assertNotIn("name=sp-dc-", sim)
         self.assertIn("label=", sim)
+        # the simulator's own resources are selected by the run label too, never by the sp25r-sim- name prefix
+        for tail in ("def sim_pod_containers", "def sim_volumes"):
+            body = e2e.split(tail)[1].split("\ndef ")[0]
+            self.assertIn("label=", body)
+        selectors = e2e.split("def sim_containers")[1]
+        self.assertNotIn("name=sp25r-sim-", e2e)
+        self.assertNotIn("name=sp-dec-", e2e)
+        self.assertNotIn("startswith((\"sp-dec-\"", selectors)
+        ksim = (d / "kubesim.py").read_text()
+        self.assertIn('"volume", "create", "--label", st["run_label"]', ksim)
+        self.assertIn('"--name", cname, "--label", st["run_label"]', ksim)
+        self.assertIn('"run_label": RUN_LABEL', e2e)
 
     def test_the_rehearsal_follows_the_app_layer_digest_not_a_hardcoded_one_nor_the_install_jobs(self):
         """ailab #2375 moves the app pins (prepare, web, provision) while the install Job keeps its digest: the tooling follows the

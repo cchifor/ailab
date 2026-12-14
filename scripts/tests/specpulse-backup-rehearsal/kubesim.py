@@ -94,18 +94,19 @@ def kubelet_start(st, pod):
             vols[v["name"]] = ("pvc", st["pvc_volumes"][v["persistentVolumeClaim"]["claimName"]])
         else:
             vn = "%s%s-%s-%s" % (PFX, ns, name, v["name"])
-            r = sh(["docker", "volume", "create", vn])
+            r = sh(["docker", "volume", "create", "--label", st["run_label"], vn])
             if r.returncode:
                 die("volume create failed: " + r.stderr.decode())
             # fsGroup semantics: group-writable, setgid, so every uid of the pod can write
-            sh(["docker", "run", "--rm", "--user", "0", "--entrypoint", "chmod", "-v", vn + ":/v", st["tools_image"], "2777", "/v"])
+            sh(["docker", "run", "--rm", "--label", st["run_label"], "--user", "0", "--entrypoint", "chmod", "-v", vn + ":/v",
+                st["tools_image"], "2777", "/v"])
             vols[v["name"]] = ("emptydir", vn)
     first = None
     status = []
     for c in spec["containers"]:
         cname = dname(ns, name, c["name"])
         sc = c.get("securityContext", {})
-        argv = ["docker", "run", "-d", "--name", cname, "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
+        argv = ["docker", "run", "-d", "--name", cname, "--label", st["run_label"], "--label", "sp25r.sim=1", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
         argv += ["--network", "none"] if first is None else ["--network", "container:" + first]
         if sc.get("runAsUser") is not None:
             argv += ["--user", "%s:%s" % (sc["runAsUser"], sc.get("runAsGroup", sc["runAsUser"]))]
