@@ -142,16 +142,27 @@ stop or destroy, no live 300-second lease, superseded by a redemption retry, or 
 
 Change the ceiling in Git, then roll it out in this order:
 
-1. After the merge, wait until the generated `relay-router-files` Secret's `trust.json` contains `"maxKeys": 48`
-   (force an ExternalSecret refresh annotation if it lags). Read only the `maxKeys` field; never print the whole
-   Secret.
-2. Then restart the Router (announce it first): `kubectl --context admin@ai -n llm-router delete pod -l app=llm-router`.
-   The Router is a single replica with strategy `Recreate`, and deleting the pod leaves the template unchanged, so
-   Flux has nothing to revert. Do NOT use `kubectl rollout restart`: Flux reverts it with a second rollout.
-3. Verify the running Router enforces 48, not just the mounted file: Relay's revise preview for an environment no
-   longer shows `router_key_capacity_exceeded` (and/or read the ceiling through the relay-keys plugin). The Router
-   reads trust only at startup, so a projected-Secret update after the restart would show 48 in the file while the
-   process still enforces 24.
+1. After the merge, wait until the generated Secret `llm-router/llm-router-relay-trust` has the new value in its
+   `trust.json` (the only key; for example `"maxKeys": 48`). Read only that field, never the whole Secret. If it
+   lags, force a refresh:
+   `kubectl --context admin@ai -n llm-router annotate externalsecret llm-router-relay-trust force-sync="$(date +%s)" --overwrite`.
+   (`relay/relay-router-files` is a different Secret: it holds the two private signer keys and the escrow token, and
+   no `trust.json`.)
+2. Wait until the kubelet has replaced the file behind the running Router's subPath mount: inside the pod,
+   `stat -c %h /run/llm-router-relay-keys/trust.json` reads `0`. A restart before that binds the old bytes again.
+3. Then restart the Router in place (announce it first) with SIGTERM to its PID 1 inside the container, exactly as
+   [the Router runbook](llm-router.md) ("To restart the router") describes. The kubelet restarts the container in the
+   same pod and re-binds the subPath to the current Secret (tested 2026-12-14 on k8s v1.35.9). Do NOT use
+   `kubectl delete pod`: its replacement starts at once, outside the `Recreate` strategy, and two routers would share
+   one SQLite volume. Do NOT use `kubectl rollout restart`: Flux reverts it with a second rollout.
+4. Verify the running Router, not only the mounted file:
+   - inside the pod, the file's sha256 equals the Secret's `trust.json`, with `stat -c %h` = `1`;
+   - Relay's own read of the Router's grants shows the new value: on the hub DB (read-only),
+     `router_key_budgets.max_keys` / `max_lifetime_seconds` with a `read_at` after the Router was Ready. The hub refreshes
+     about every 5 minutes and keeps the last value when a read fails, so a stale value there means the hub still
+     mints with the old one.
+
+   The Router reads trust only at startup, so a file that shows the new value proves nothing about the process.
 
 Inspect existing key occupancy before issuance or rotation. Review these bounds against the researcher pool's lifetime before step 6. The pool
 inference policy's grant (`routes`, `access`, `lifetimeSeconds`) must be a subset of this ceiling.
