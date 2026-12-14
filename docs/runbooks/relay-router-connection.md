@@ -166,7 +166,9 @@ Change the ceiling in Git, then roll it out in this order:
    database (`kubernetes/apps/apps/llm-router/router.yaml`; [the Router runbook](llm-router.md), "Not `kubectl delete
    pod`"). Do NOT use `kubectl rollout restart`: Flux reverts it with a second rollout.
 4. Verify the running Router, not only the mounted file:
-   - inside the pod, the file's sha256 equals the Secret's `trust.json`, with `stat -c %h` = `1`;
+   - inside the pod, the file's sha256 equals the Secret's `trust.json`. After a restart, `stat -c %h` also reads `1`.
+     Without one (step 2's "equal" case), a detached inode (`0`) with matching bytes is fine: the bytes are what the
+     running process read, and a projection never relinks a running container's inode.
    - Relay's own read of the Router's grants shows the new value: on the hub DB (read-only),
      `router_key_budgets.max_keys` / `max_lifetime_seconds` with a `read_at` after the Router was Ready. The hub refreshes
      about every 5 minutes and keeps the last value when a read fails, so a stale value there means the hub still

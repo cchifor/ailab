@@ -144,7 +144,8 @@ restart the router").
    - Repeat the inventory, announce, then do the in-container SIGTERM restart.
    - Check the Router itself:
      - RESTARTS has gone up by one, and the pod UID is unchanged;
-     - inside the pod, `trust.json` has the Secret's sha256 and `nlink` 1;
+     - inside the pod, `trust.json` has the Secret's sha256. After a restart it also shows `nlink` 1. Without a
+       restart, a detached inode (`nlink` 0) with matching bytes is fine: the running process read exactly those bytes.
      - `/ready`; 57 plugins; `relay-keys` active;
      - the journal is clean.
    - Then the hub readback: `router_key_budgets.max_lifetime_seconds` = 1500, with `read_at` after the Router was
@@ -220,7 +221,10 @@ restart the router").
      verify the digest, the Router's health and a fresh hub read.
    - Secret: its `trust.json` sha256 equals the baseline recorded before A, `92e921b3…` (859 bytes). So issuer,
      tenant, keys, routes, access, maxKeys and worker budgets are all unchanged.
-   - Router: the in-pod digest equals the Secret's, with `nlink` 1.
+   - Router: the in-pod digest equals the Secret's. `nlink` must be 1 only if this rollout restarted it. On the
+     no-restart path, for example when A was projected but aborted before its SIGTERM, the container keeps its
+     original 86400 inode, detached (`nlink` 0) and with matching bytes. That passes, together with the Router's
+     health and a fresh hub read.
    - Hub: `router_key_budgets.max_lifetime_seconds` = 86400, with `read_at` after the Router was Ready.
    - Cleanup:
      - no live test key remains at the Router or in Relay: every generation is revoked or expired, and any
