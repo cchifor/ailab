@@ -1,4 +1,4 @@
-"""Pins the phase 2.5 offline backup and restore mechanics (scripts/specpulse_backup, plans/2026-12-14-specpulse-hosted-phase25-backup-plan.md).
+"""Pins the phase 2.5 offline backup and restore mechanics (scripts/specpulse_backup; the phase 2.5 plan ships in the follow-up part 2).
 
 Verifier tests run on synthetic SQLite volumes; orchestration tests run the pure decision functions on cluster-state
 fixtures (a stub, never a cluster); policy tests pin the pod and drill templates. Throwaway data only.
@@ -735,44 +735,6 @@ class LibTests(unittest.TestCase):
         wider = copy.deepcopy(role)
         wider["rules"].append({"apiGroups": [""], "resources": ["secrets"], "verbs": ["get"]})
         self.assertEqual(lib.check_drill_role(wider), ["role-verbs"])
-
-
-class RehearsalFaultTests(unittest.TestCase):
-    def test_the_drive_corruption_always_changes_the_object(self):
-        import importlib.util
-        spec = importlib.util.spec_from_file_location("sp_faults", REPO / "scripts/tests/specpulse-backup-rehearsal/faults.py")
-        faults = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(faults)
-        for last in range(256):  # the old "set the last byte to zero" was a no-op for last == 0
-            data = bytes([7, 8, last])
-            self.assertNotEqual(faults.flip_last_bit(data), data, last)
-        self.assertNotIn('+ b"\\x00"', (REPO / "scripts/tests/specpulse-backup-rehearsal/rehearsal.py").read_text())
-        with self.assertRaises(ValueError):
-            faults.flip_last_bit(b"")
-
-    def test_the_bulk_streams_are_not_cut_by_the_short_stage_alarm(self):
-        """Finding: drill-hash and drill-feed (a whole archive) were cut at STAGE_LIMIT with no retry, and `set -e` aborted."""
-        from specpulse_backup import cli
-        self.assertEqual(cli.alarm_limit("drill-hash"), cli.STREAM_LIMIT)
-        self.assertEqual(cli.alarm_limit("drill-feed"), cli.STREAM_LIMIT)
-        self.assertGreater(cli.STREAM_LIMIT, cli.STAGE_LIMIT)
-        for short in ("drill-access", "drill-secret", "drill-verify", "drill-nonempty"):
-            self.assertEqual(cli.alarm_limit(short), cli.STAGE_LIMIT, short)
-        self.assertIsNone(cli.alarm_limit("backup"))
-        self.assertNotIn("renews and retries", pathlib.Path(cli.__file__).read_text())  # the comment promised a retry that never existed
-
-    def test_the_rehearsal_drives_the_production_wrapper_end_to_end(self):
-        """Finding: the rehearsal built its own manifest and called the library by hand, so it could pass a set the real drill
-        rejects. It must run the wrapper's whole cycle and drill against the simulated cluster, which has watch streams."""
-        d = REPO / "scripts/tests/specpulse-backup-rehearsal"
-        e2e, sim, main = [(d / n).read_text() for n in ("e2e.py", "kubesim.py", "rehearsal.py")]
-        for command in ("baseline", "clock-start", "stopped", "check", "backup", "finalize", "drill", "drill-down"):
-            self.assertIn('wrapper("%s"' % command, e2e, command)
-        self.assertIn("specpulse-backup.sh", e2e)
-        self.assertIn("e2e.wrapper_e2e(", main)
-        for needle in ("def watch(", "ADDED", "MODIFIED", "DELETED", "preconditions", "volumeattachments", "kubelet_start"):
-            self.assertIn(needle, sim, needle)
-        self.assertNotIn("build_manifest", e2e)  # the manifest comes from the production capture, never from the test
 
 
 class BarrierAndDescribeTests(unittest.TestCase):
@@ -1945,7 +1907,7 @@ class ContainerHygieneTests(unittest.TestCase):
             if "scripts/specpulse-backup.sh" in line and "{{" in line:
                 for expr in re.findall(r"\{\{(.*?)\}\}", line):
                     self.assertTrue(expr.startswith("quote("), line)
-        self.assertNotIn("{{args}}", text.split("sp-backup-build")[1].split("sp-backup-rehearsal")[0])
+        self.assertNotIn("{{args}}", text.split("sp-backup-build")[1])
 
 
 @unittest.skipUnless(have("bash"), "bash is needed for the wrapper library tests")

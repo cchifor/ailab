@@ -2,7 +2,7 @@
 
 Everything here takes plain data (snapshots of cluster state, manifests, tar listings) and returns violation codes, never
 paths or content, so the callers can print the codes safely. The orchestration scripts feed it from kubectl; the tests
-feed it fixtures. See plans/2026-12-14-specpulse-hosted-phase25-backup-plan.md.
+feed it fixtures. The phase 2.5 plan ships in the follow-up part 2.
 """
 import hashlib
 import json

@@ -5,7 +5,7 @@
 #   decryptor  network-disabled; no kubeconfig, no checkout; the key is ingested ONCE into its tmpfs, then the clipboard is cleared
 #   tooling    kubectl, age (public key only), python; the kubeconfig read-only; the cluster identity is checked first
 # Every container that sees plaintext or the key gets: no log driver, memory-backed scratch, no core dumps.
-# plans/2026-12-14-specpulse-hosted-phase25-backup-plan.md
+# The phase 2.5 plan ships in the follow-up part 2.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
 
@@ -252,7 +252,7 @@ run_rclone() {  # ciphertext only; the hygiene flags apply all the same; credent
   docker run -i "${HYGIENE[@]}" --network "$NET" --entrypoint sh "$@"
 }
 
-# Sourced by the rehearsal to exercise the production roles (functions only).
+# Sourced to exercise the production roles (functions only); the Docker rehearsal that does so ships in part 2.
 [ "${SP_BACKUP_SOURCE_ONLY:-}" != 1 ] || return 0 2>/dev/null || exit 0
 
 [ $# -ge 1 ] || usage
