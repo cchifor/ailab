@@ -290,7 +290,22 @@ Never put the key in OpenBao, CI, a transcript or argv.
    (keys `access_key_id`, `secret_access_key`) in `backup-offsite`.
 
 A stranded copy pod (the recipe died): `kubectl --context admin@ai -n specpulse-hosted delete pod sp-backup-copy
---wait` and confirm `kubectl get volumeattachments` no longer lists the two PVs before resuming.
+--wait` AND delete its deny policy (`kubectl --context admin@ai -n specpulse-hosted delete networkpolicy
+sp-backup-copy-deny`; the recipe deletes both itself, by UID, on every exit it survives and creates both exclusively, so a
+leftover of either makes the next run refuse), and confirm `kubectl get volumeattachments` no longer lists the two PVs
+before resuming.
+
+**Ending a cycle.** After the resume (and after `just sp-restore-drill-down` if a drill ran) run `just sp-backup-finalize`: it
+archives the cycle's records (`baseline.json`, `stopped.json`, `clock.json`) under the state's `run/archive/<run id>/` so the
+next `just sp-backup-baseline` can start. It refuses while a capture is active (`copy.json`) or a drill is (`drill.json`, which
+only `drill-down` removes), and while the cluster still shows a drill namespace or the copy pod. `sp-backup-baseline` itself
+refuses over an open cycle and names this path; its `--supersede` flag performs the same finalize first and never discards a
+live drill's ownership record.
+
+**Locks.** The recipes hold `run.lock` in the state directory and record its owner (PID plus process start). `just
+sp-restore-drill-down` refuses while that owner is alive (a live drill or capture is never torn down), recovers the lock of a
+dead owner by moving it aside and removing only the containers it recorded, and refuses a lock whose owner it cannot read:
+inspect it and remove it by hand only once no run is active.
 
 **Drill (any time, after the outage; only after `sp-backup-readback`):** `just sp-restore-drill <stamp> <manifest-sha256>`
 with the identity on the clipboard and `SP_SOPS_AGE_KEY` pointing at the estate age identity. It restores ONLY the fresh

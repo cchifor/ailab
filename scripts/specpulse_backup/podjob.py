@@ -74,8 +74,11 @@ def job_inventory(control, customers):
     return 0
 
 
+DISPOSABLE = pathlib.Path("/scratch/disposable")
+
+
 def job_describe(control, customers):
-    disp = pathlib.Path("/scratch/disposable")
+    disp = DISPOSABLE
     shutil.rmtree(disp, ignore_errors=True)
     result = {}
     sources = [("control/identity.db", control, "identity.db")] + [
@@ -88,6 +91,9 @@ def job_describe(control, customers):
             if os.path.lexists(src):
                 shutil.copyfile(src, str(dst) + suffix, follow_symlinks=False)  # a copy; the source is only read
         result[key] = verify.describe_db(dst)
+        if key != "control/identity.db":  # identity.db is reopened below; every other copy goes NOW (the scratch is small)
+            for suffix in ("",) + inventory.SIDECARS:
+                pathlib.Path(str(dst) + suffix).unlink(missing_ok=True)
     # The registry says which workspaces must exist; one already missing at capture is refused here, not baselined away.
     conn = verify._open(disp / "control/identity.db")
     try:

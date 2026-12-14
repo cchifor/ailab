@@ -352,6 +352,11 @@ sp-backup-keycheck:
 sp-backup-baseline:
     bash scripts/specpulse-backup.sh baseline
 
+# Ends a backup cycle (after the resume, and after the drill-down if a drill ran) so the next `sp-backup-baseline` can start.
+# Refuses while a capture or a drill is active; archives the cycle's records, never deletes the drill's ownership record.
+sp-backup-finalize:
+    bash scripts/specpulse-backup.sh finalize
+
 # AFTER both stop commits (BASE = the applied revision at the baseline, FIRST = app stop, SECOND = identity stop): only
 # those two replica counts may differ, in that order; the stopped revisions are DERIVED from them, never observed.
 sp-backup-stopped base_sha first_sha second_sha:

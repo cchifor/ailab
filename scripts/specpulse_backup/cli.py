@@ -180,15 +180,56 @@ def _settled(dep):
             st.get("replicas") == want and st.get("readyReplicas") == want and st.get("updatedReplicas") == want)
 
 
+CYCLE_FILES = ("baseline.json", "stopped.json", "clock.json")
+
+
+def retire_cycle(k):
+    """Archive the finished (or abandoned) cycle's records so the next baseline can start. It refuses while a capture or a
+    drill is active, judged by BOTH the recorded state and the cluster, and it never touches drill.json: a live drill
+    namespace keeps its ownership record until `drill-down` removes both. Returns refusal codes."""
+    if (RUN_DIR / "copy.json").exists():
+        return ["capture-active"]
+    if (RUN_DIR / "drill.json").exists():
+        return ["drill-active (run drill-down first)"]
+    for kind, name, ns, code in (("namespace", DRILL, None, "drill-namespace-present-or-unknown"),
+                                 ("pod", "sp-backup-copy", NS, "copy-pod-present-or-unknown")):
+        got = sh(k.argv("get", kind, name), 30, budget=False, capture_output=True)
+        if not (got.returncode != 0 and b"NotFound" in got.stderr):  # absence is PROVEN, a failed GET is not absence
+            return [code]
+    base = read_json(RUN_DIR / "baseline.json")
+    dest = RUN_DIR / "archive" / base["run_id"]
+    dest.mkdir(parents=True, exist_ok=True, mode=0o700)
+    for name in CYCLE_FILES:
+        if (RUN_DIR / name).exists():
+            os.replace(RUN_DIR / name, dest / name)
+    return []
+
+
+def cmd_finalize(args):
+    k = bound_kube()
+    if not (RUN_DIR / "baseline.json").exists():
+        return fail(["no-cycle-to-finalize"])
+    codes = retire_cycle(k)
+    if codes:
+        return fail(codes)
+    say("PASS cycle-finalized")
+    return 0
+
+
 def cmd_baseline(args):
     """Before the FIRST stop commit. stdin: the install layer's job.yaml at the applied install revision. Refuses anything
     incomplete or rolling: the full ready stack (web AND provision, Keycloak, the CNPG instances) with controller-owned,
     Ready pods, settled Deployments whose desired and running configuration revisions agree, digest-pinned images, the
     claims bound, the installer Job Complete. It never supersedes a run that is in progress."""
     import yaml
-    if (RUN_DIR / "baseline.json").exists() and not args.supersede:
-        return fail(["run-in-progress (use --supersede after drill-down to start over)"])
     k = bound_kube()
+    if (RUN_DIR / "baseline.json").exists():
+        if not args.supersede:
+            return fail(["run-in-progress (finish the cycle with `just sp-backup-finalize`, or pass --supersede to finalize and "
+                         "start over; both refuse while a capture or a drill is active)"])
+        codes = retire_cycle(k)
+        if codes:
+            return fail(codes)
     kcfg = lib.check_kubeconfig(k.kubeconfig())
     if kcfg:
         return fail(kcfg)
@@ -244,8 +285,6 @@ def cmd_baseline(args):
             "claims": {n: {key: c[key] for key in ("pvc_uid", "pv", "pv_uid")} for n, c in snap["claims"].items()},
             "installer_pod_uids": [p["uid"] for p in snap["pods"] if p["job"] == job],
             "pg_uids": {p["name"]: p["uid"] for p in snap["pods"] if lib.PG_POD_RE.match(p["name"])}}
-    for stale in ("stopped.json", "clock.json", "copy.json", "drill.json"):
-        (RUN_DIR / stale).unlink(missing_ok=True)
     write_json(RUN_DIR / "baseline.json", base)
     say("PASS baseline-recorded")
     return 0
@@ -399,6 +438,17 @@ def release_copy_pod(k, uid, pvs):
     return False
 
 
+NETPOL_PATH = "/apis/networking.k8s.io/v1/namespaces/%s/networkpolicies/sp-backup-copy-deny" % NS
+
+
+def drop_netpol(k, uid):
+    """UID-preconditioned delete of the deny policy THIS run created; True when it is gone (or never was ours)."""
+    if not uid:
+        return True
+    got = delete_by_uid(k, NETPOL_PATH, uid)
+    return got.returncode == 0 or b"NotFound" in got.stderr
+
+
 def cmd_backup(args):
     k = bound_kube()
     stamp = lib.validate_stamp(args.stamp)
@@ -413,7 +463,7 @@ def cmd_backup(args):
     sets = STATE / "sets"
     staging, final = sets / (".staging-" + stamp), sets / stamp
     sets.mkdir(parents=True, exist_ok=True, mode=0o700)
-    run = {"copy_pod_uid": None, "copy_node": None, "pg_uid": None}
+    run = {"copy_pod_uid": None, "copy_node": None, "pg_uid": None, "netpol_uid": None}
     w = cw = None
     pvs = {c["pv"] for c in base["claims"].values()}
     deadline = clock + lib.OUTAGE_BUDGET - lib.RESUME_RESERVE
@@ -443,10 +493,10 @@ def cmd_backup(args):
                 w.start()
                 # the deny policy FIRST, then the pod, created exclusively; its UID is persisted at once
                 pod_text, netpol_text = render("copy-pod.yaml", DEADLINE=int(rem()), RUN=stamp, APP_IMAGE=base["app_image"]).split("\n---\n", 1)
-                apply(k, netpol_text, NS)
+                run["netpol_uid"] = create_exclusive(k, netpol_text, NS)["metadata"]["uid"]
                 made = create_exclusive(k, pod_text, NS)
                 run["copy_pod_uid"] = made["metadata"]["uid"]
-                write_json(RUN_DIR / "copy.json", {"pod_uid": run["copy_pod_uid"], "pvs": sorted(pvs)})
+                write_json(RUN_DIR / "copy.json", {"pod_uid": run["copy_pod_uid"], "netpol_uid": run["netpol_uid"], "pvs": sorted(pvs)})
                 uid = run["copy_pod_uid"]
                 if not w.wait_for(lambda e: e["type"] == "ADDED" and e["object"]["metadata"].get("uid") == uid, 60):
                     return fail(["watch-not-synced"])
@@ -486,13 +536,18 @@ def cmd_backup(args):
                 token = uuid.uuid4().hex
                 sh(k.argv("annotate", "pod", "sp-backup-copy", "ailab.io/barrier=" + token, "--overwrite"), 30, check=True, capture_output=True)
                 reached = w.wait_for(lambda e: e["object"]["metadata"].get("annotations", {}).get("ailab.io/barrier") == token, 60)
+                # the Cluster watch has its OWN end barrier, with no write to the Cluster: its final resourceVersion is read
+                # AFTER the pod barrier, and the stream must have delivered an event carrying exactly that version (an
+                # unchanged object keeps the version of its last event), so every change up to now has been delivered
+                crv = k.json("get", "cluster.postgresql.cnpg.io", lib.CLUSTER_NAME)["metadata"]["resourceVersion"]
+                creached = cw.wait_for(lambda e: e.get("object", {}).get("metadata", {}).get("resourceVersion") == crv, 60)
                 events, healthy = w.stop()
                 w = None
                 cevents, chealthy = cw.stop()
                 cw = None
                 allowed = {run["copy_pod_uid"], *base["installer_pod_uids"]}
                 codes += lib.evaluate_watch([watch.pod_event(e) for e in events], allowed, primary, base["pg_uids"], True, reached, healthy)
-                codes += lib.evaluate_cluster_watch([watch.cluster_event(e) for e in cevents], base["cluster_uid"], primary, True, chealthy)
+                codes += lib.evaluate_cluster_watch([watch.cluster_event(e) for e in cevents], base["cluster_uid"], primary, True, chealthy, creached)
                 codes += lib.check_quiesced(k.collect(base["installer_job"]), base, run, revs)
                 if codes:
                     return fail(sorted(set(codes)))
@@ -526,6 +581,8 @@ def cmd_backup(args):
                 _BUDGET["deadline"] = None
                 if run["copy_pod_uid"] and not release_copy_pod(k, run["copy_pod_uid"], pvs):
                     say("FAIL copy-pod-cleanup-unconfirmed")
+                if run["netpol_uid"] and not drop_netpol(k, run["netpol_uid"]):  # the policy must not outlive the run
+                    say("FAIL copy-netpol-cleanup-unconfirmed")
                 (RUN_DIR / "copy.json").unlink(missing_ok=True)
     except (lib.Refusal, capture.CaptureError, subprocess.TimeoutExpired) as exc:
         return fail([str(exc) if not isinstance(exc, subprocess.TimeoutExpired) else "timeout"])
@@ -983,14 +1040,16 @@ def cmd_drill_verify(args):
             need(pod("verify", ["sh", "-c", "touch /gate/app"]).returncode == 0, "app-released")
             verdict, rc, broken = b"", 1, 0
             for _ in range(90):
-                r = pod("verify", ["sh", "-c", "cat /gate/app-health"])
+                # an ABSENT verdict file is the normal state while the app starts: it answers PENDING with status 0. Only a
+                # failing exec or read counts toward "broken".
+                r = pod("verify", ["sh", "-c", "if [ -e /gate/app-health ]; then cat /gate/app-health; else printf PENDING; fi"])
                 rc, verdict = r.returncode, r.stdout.strip()
                 if rc == 0 and verdict in (b"PASS", b"FAIL"):
                     break
                 broken = broken + 1 if rc else 0  # a verdict transport that keeps failing is a failure, not a wait
                 if broken >= 3:
                     break
-                time.sleep(2)
+                time.sleep(float(os.environ.get("SP_POLL_SECONDS", "2")))
             need(rc == 0 and verdict == b"PASS", "app-health")
         need(pod("verify", ["sh", "-c", "touch /gate/ok-" + stage]).returncode == 0, "stage-recorded:" + stage)
     except Stage as stop:
@@ -1014,6 +1073,7 @@ def main(argv=None):
 
     add("check", cmd_check, no_wait={"action": "store_true"})
     add("baseline", cmd_baseline, supersede={"action": "store_true"})
+    add("finalize", cmd_finalize)
     add("clock-start", cmd_clock_start)
     add("revisions", cmd_revisions)
     add("stopped", cmd_stopped, "base", "first", "second")

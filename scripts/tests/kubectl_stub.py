@@ -70,6 +70,10 @@ if args[:1] == ["apply"]:
 if args[:1] in (["wait"], ["annotate"]):
     done()
 if args[:1] == ["exec"]:
+    for needle, seq in state.get("exec_seq", {}).items():
+        if needle in joined:  # successive answers for one command: the last one repeats
+            out = seq.pop(0) if len(seq) > 1 else seq[0]
+            done(out, 0)
     for needle, rc in state.get("exec_rc", {}).items():
         if needle in joined:
             done(state.get("exec_out", {}).get(needle, ""), rc)

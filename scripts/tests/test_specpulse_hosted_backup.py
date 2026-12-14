@@ -737,6 +737,86 @@ class LibTests(unittest.TestCase):
         self.assertEqual(lib.check_drill_role(wider), ["role-verbs"])
 
 
+class BarrierAndDescribeTests(unittest.TestCase):
+    def test_isolation_fails_when_the_data_pod_reaches_a_target_the_control_cannot(self):
+        data = "control-loopback PASS\nlive-identity OPEN\napiserver BLOCKED\ndns-tcp BLOCKED\npublic BLOCKED\ndns-udp BLOCKED\n"
+        ctl = "control-loopback PASS\nlive-identity BLOCKED\napiserver OPEN\ndns-tcp OPEN\npublic OPEN\ndns-udp OPEN\n"
+        for state in ("OPEN", "REACHED"):
+            out = lib.isolation_verdicts(data.replace("live-identity OPEN", "live-identity " + state), ctl, 0, 0)
+            self.assertIn("FAIL isolation:live-identity", out)
+            self.assertEqual(out[-1], "FAIL isolation")  # the tolerated INCONCLUSIVE can never mask a reach
+        # even a failed probe exec or a missing control does not turn a reach into a pass
+        self.assertEqual(lib.isolation_verdicts(data, ctl, 1, 1)[-1], "FAIL isolation")
+
+    def test_cluster_watch_end_barrier_waits_for_the_final_resource_version(self):
+        import json
+        import subprocess
+        script = ("import json,sys,time\n"
+                  "def ev(t,rv,tgt): print(json.dumps({'type':t,'object':{'metadata':{'uid':'cl','resourceVersion':rv},"
+                  "'status':{'currentPrimary':'a','targetPrimary':tgt}}}),flush=True)\n"
+                  "ev('ADDED','1','a'); time.sleep(1.5); ev('MODIFIED','2','b'); time.sleep(1.5); ev('MODIFIED','3','a'); time.sleep(30)\n")
+        w = watch.Watch([sys.executable, "-c", script])
+        w.start()
+        self.addCleanup(w.stop)
+        self.assertTrue(w.wait_for(lambda e: e.get("type") == "ADDED", 10))
+        # the pod barrier has been reached long ago; the Cluster's final version is 3 and its events are still in flight
+        old = [watch.cluster_event(e) for e in list(w.events)]
+        self.assertEqual(lib.evaluate_cluster_watch(old, "cl", "a", True, True), [])  # judged at once, the flip is MISSED
+        self.assertEqual(lib.evaluate_cluster_watch(old, "cl", "a", True, True, barrier_reached=False), ["cluster-watch-barrier-not-reached"])
+        self.assertTrue(w.wait_for(lambda e: e["object"]["metadata"]["resourceVersion"] == "3", 20))
+        events, healthy = w.stop()
+        codes = lib.evaluate_cluster_watch([watch.cluster_event(e) for e in events], "cl", "a", True, healthy, True)
+        self.assertEqual(codes, ["primary-transition"])  # the flip AND its reversal were delivered before the barrier
+        self.assertFalse(w.wait_for(lambda e: e["object"]["metadata"]["resourceVersion"] == "99", 1))  # never reached: refused
+
+    def test_cmd_backup_waits_on_the_cluster_barrier_before_judging_the_watch(self):
+        src = (PKG / "cli.py").read_text()
+        body = src.split("def cmd_backup")[1]
+        self.assertLess(body.index("creached = cw.wait_for"), body.index("cevents, chealthy = cw.stop()"))
+        self.assertIn("chealthy, creached)", body)
+
+    def test_describe_deletes_each_workspace_copy_at_once(self):
+        from specpulse_backup import podjob
+        verify = podjob.verify  # the module object podjob itself uses
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25desc-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        control, customers = tmp / "control", tmp / "customers"
+        control.mkdir()
+        (control / "identity.db").write_bytes(b"x")
+        for n in range(6):
+            d = customers / "workspaces" / ("w%d" % n)
+            d.mkdir(parents=True)
+            (d / "app.db").write_bytes(b"x" * 100)
+            (d / "app.db-wal").write_bytes(b"w" * 10)
+        disp = tmp / "scratch"
+        peaks = []
+        real = (podjob.DISPOSABLE, verify.describe_db, verify._open, verify.provisioned)
+        self.addCleanup(lambda: (setattr(podjob, "DISPOSABLE", real[0]), setattr(verify, "describe_db", real[1]),
+                                 setattr(verify, "_open", real[2]), setattr(verify, "provisioned", real[3])))
+
+        def fake_describe(path):
+            peaks.append(sorted(str(p.relative_to(disp)) for p in disp.rglob("*") if p.is_file()))
+            return {}
+
+        class Conn:
+            def close(self):
+                pass
+        podjob.DISPOSABLE = disp
+        verify.describe_db = fake_describe
+        verify._open = lambda p: Conn()
+        verify.provisioned = lambda c: []
+        buf = io.StringIO()
+        old, sys.stdout = sys.stdout, buf
+        try:
+            podjob.job_describe(str(control), str(customers))
+        finally:
+            sys.stdout = old
+        self.assertEqual(len(peaks), 7)
+        for listing in peaks:  # identity.db (kept) plus at most the copy being described and its sidecar
+            self.assertLessEqual(len([f for f in listing if "workspaces" in f]), 2, listing)
+        self.assertFalse(disp.exists())
+
+
 class KubeTests(unittest.TestCase):
     def test_every_command_pins_the_context_and_exec_is_binary(self):
         k = kube.Kube()
@@ -1384,6 +1464,83 @@ class CliEndToEndTests(unittest.TestCase):
         self.save()
         self.assertEqual(self.cli("drill-token")[1], ["FAIL drill-pod-of-another-run"])
 
+    def test_two_consecutive_backup_cycles_with_finalize_and_no_orphaned_drill(self):
+        import copy as _copy
+        pristine = _copy.deepcopy(self.reload()["resources"])
+        self.assertEqual(self.baseline()[0], 0)
+        self.cli("clock-start")
+        self.assertEqual(self.stop()[0], 0)
+        self.assertEqual(self.cli("check")[0], 0)
+        # a second baseline while the cycle is open is refused with a hint that names the supported path
+        rc, out = self.baseline()
+        self.assertEqual(rc, 1)
+        self.assertIn("sp-backup-finalize", out[0])
+        # a capture is active (copy.json) or a drill is (drill.json): finalize and --supersede refuse and unlink NOTHING
+        run = self.tmp / "run"
+        for marker, code in (("copy.json", "FAIL capture-active"), ("drill.json", "FAIL drill-active")):
+            (run / marker).write_text("{}")
+            self.assertTrue(self.cli("finalize")[1][0].startswith(code), marker)
+            self.assertTrue(self.baseline("--supersede")[1][0].startswith(code), marker)
+            self.assertTrue((run / marker).exists() and (run / "baseline.json").exists())
+            (run / marker).unlink()
+        # the cluster says a drill namespace exists although no record does: also refused
+        self.state["namespaces"]["sp-restore-drill"] = "some-uid"
+        self.save()
+        self.assertEqual(self.cli("finalize")[1], ["FAIL drill-namespace-present-or-unknown"])
+        self.state["namespaces"]["sp-restore-drill"] = None
+        self.save()
+        self.assertEqual(self.cli("finalize"), (0, ["PASS cycle-finalized"]))
+        self.assertFalse((run / "baseline.json").exists())
+        self.assertEqual(self.cli("finalize")[1], ["FAIL no-cycle-to-finalize"])
+        # cycle two: the running stack is back, a fresh baseline, stop, check and finalize all work again
+        self.state = self.reload()
+        self.state["resources"] = pristine
+        self.save()
+        self.assertEqual(self.baseline()[0], 0)
+        self.cli("clock-start")
+        self.assertEqual(self.stop()[0], 0)
+        self.assertEqual(self.cli("check")[0], 0)
+        self.assertEqual(self.cli("finalize")[0], 0)
+        self.assertEqual(len(list((run / "archive").iterdir())), 2)
+
+    def test_supersede_finalizes_first_and_keeps_a_live_drill_record(self):
+        self.assertEqual(self.baseline()[0], 0)
+        run = self.tmp / "run"
+        (run / "drill.json").write_text('{"namespace_uid": "u"}')
+        self.assertTrue(self.baseline("--supersede")[1][0].startswith("FAIL drill-active"))
+        self.assertEqual((run / "drill.json").read_text(), '{"namespace_uid": "u"}')  # drill ownership is never orphaned
+        (run / "drill.json").unlink()
+        self.assertEqual(self.baseline("--supersede"), (0, ["PASS baseline-recorded"]))
+
+    def test_an_absent_app_health_file_is_pending_not_broken(self):
+        self.state["context"] = "drill"
+        env = self.drill_manifest_env()
+        env["SP_POLL_SECONDS"] = "0"
+        self.state["exec_seq"] = {"app-health ]": ["PENDING"] * 6 + ["PASS"]}
+        self.save()
+        rc, out = self.cli("drill-verify", "app", env=env)
+        self.assertEqual(rc, 0, out)  # six pending polls (more than the three failures that used to abort it) then PASS
+        self.assertIn("PASS app-health", out)
+        # pending forever is a timeout failure, not a pass; a verdict FAIL fails; real exec failures abort quickly
+        self.state["exec_seq"] = {"app-health ]": ["FAIL"]}
+        self.state["exec_rc"] = {}
+        self.save()
+        self.assertEqual(self.cli("drill-verify", "app", env=env)[0], 1)
+
+    def test_the_copy_deny_policy_is_deleted_by_uid(self):
+        import subprocess
+        code = ("import sys; sys.path.insert(0, %r); from specpulse_backup import cli, kube; cli.RUN_DIR = cli.pathlib.Path(%r); "
+                "k = kube.Kube(context='admin@ai'); print(cli.drop_netpol(k, 'np-uid'), cli.drop_netpol(k, None))"
+                % (str(PKG.parent), str(self.tmp / "run")))
+        res = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, env=self.env)
+        self.assertEqual(res.stdout.strip(), "True True", res.stderr)
+        deleted = self.reload().get("deleted", [])
+        self.assertEqual(len(deleted), 1)  # only the policy THIS run created, and only when a UID was recorded
+        self.assertIn("networkpolicies/sp-backup-copy-deny", deleted[0])
+        text = (PKG / "cli.py").read_text()
+        self.assertIn('run["netpol_uid"] = create_exclusive(k, netpol_text, NS)', text)  # exclusive create records the UID
+        self.assertIn('drop_netpol(k, run["netpol_uid"])', text)  # and the finally removes it
+
 
 @unittest.skipUnless(have("bash"), "bash is needed for the wrapper tests")
 class WrapperClipboardTests(unittest.TestCase):
@@ -1443,7 +1600,94 @@ class WrapperClipboardTests(unittest.TestCase):
         self.assertIn("AFTER-RELEASE-OK", out)
         self.assertIn("sp-dec-", out)
         self.assertIn("sp-dc-", out)
-        self.assertIn("another-run-in-progress", err)
+        self.assertIn("run-in-progress", err)
+
+
+@unittest.skipUnless(have("bash"), "bash is needed for the wrapper tests")
+class WrapperLockAndKeygenTests(unittest.TestCase):
+    WRAP = str(REPO / "scripts/specpulse-backup.sh")
+
+    def setUp(self):
+        self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25wrap-"))
+        self.addCleanup(shutil.rmtree, self.tmp, True)
+        self.bin = self.tmp / "bin"
+        self.bin.mkdir()
+        self.log = self.tmp / "docker.log"
+        self.clip = self.tmp / "clip"
+        self.clip.write_text("")
+        (self.bin / "docker").write_text(
+            "#!/bin/sh\necho \"$@\" >> %s\ncase \"$1\" in run) case \"$*\" in *keygen*) echo AGE-SECRET-KEY-X; echo 'Public key: age1abc' >&2;; "
+            "*) echo 'PASS drill-down'; echo 'PASS no-pv-left';; esac;; esac\nexit 0\n" % self.log)
+        (self.bin / "xclip").write_text(
+            "#!/bin/sh\ncase \"$*\" in *-o*) cat %s;; *) cat > %s;; esac\n" % (self.clip, self.clip))
+        for f in self.bin.iterdir():
+            f.chmod(0o755)
+        self.state = self.tmp / "state"
+        self.env = dict(os.environ, PATH="%s:%s" % (self.bin, os.environ["PATH"]), SP_BACKUP_STATE=str(self.state),
+                        SP_REPO=str(REPO), SP_CLIPBOARD_OK="1", SP_KUBECONFIG=str(self.tmp / "kc"))
+
+    def run_wrapper(self, *argv, stdin="\n"):
+        import subprocess
+        res = subprocess.run(["bash", self.WRAP, *argv], capture_output=True, text=True, input=stdin, env=self.env)
+        return res.returncode, res.stdout, res.stderr
+
+    def test_a_successful_keygen_exits_zero_and_clears_the_clipboard(self):
+        rc, out, err = self.run_wrapper("keygen")
+        self.assertEqual(rc, 0, err)  # keygen never sets STATE: its cleanup must not touch a lock it never took
+        self.assertNotIn("unbound variable", err)
+        self.assertEqual(self.clip.read_text(), "")
+        self.assertIn("Commit the public recipient", err)
+        rc, out, err = self.run_wrapper("build")
+        self.assertNotIn("unbound variable", err)
+
+    def test_a_lock_is_released_only_by_the_invocation_that_took_it(self):
+        import subprocess
+        script = ("set -euo pipefail; export SP_BACKUP_SOURCE_ONLY=1 SP_REPO=%s; . %s; STATE=%s\n"
+                  "mkdir -p \"$STATE/run.lock\"; echo other > \"$STATE/run.lock/owner\"\n"
+                  "release_run_lock; test -d \"$STATE/run.lock\" && echo STILL-THERE\n"
+                  "acquire_run_lock || echo REFUSED\n" % (REPO, self.WRAP, self.state))
+        self.state.mkdir(mode=0o700)
+        res = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=self.env)
+        self.assertIn("STILL-THERE", res.stdout)  # a lock this invocation never took is not removed
+        self.assertIn("REFUSED", res.stdout)
+
+    def test_drill_down_refuses_a_live_owner_and_recovers_only_a_dead_ones_lock(self):
+        import subprocess
+        self.state.mkdir(mode=0o700)
+        lock = self.state / "run.lock"
+        sleeper = subprocess.Popen(["sleep", "60"])
+        self.addCleanup(sleeper.kill)
+
+        def owner(pid):
+            res = subprocess.run(["bash", "-c", "export SP_BACKUP_SOURCE_ONLY=1 SP_REPO=%s; . %s; sp_proc_start %d" % (REPO, self.WRAP, pid)],
+                                 capture_output=True, text=True, env=self.env)
+            return "%d %s" % (pid, res.stdout.strip())
+
+        lock.mkdir(mode=0o700)
+        (lock / "containers").write_text("sp-dec-LIVE\nsp-dc-LIVE\n")
+        (lock / "owner").write_text(owner(sleeper.pid))
+        rc, out, err = self.run_wrapper("drill-down")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("run-in-progress", err)
+        self.assertTrue(lock.is_dir())  # the live run's lock survives
+        calls = self.log.read_text() if self.log.exists() else ""
+        self.assertNotIn("sp-dec-LIVE", calls)  # none of the live run's containers was touched
+        self.assertNotIn("drill-down", calls)  # and no teardown was started
+        # the same PID but a DIFFERENT start identity is a recycled PID: the owner is dead, the lock is stale
+        (lock / "owner").write_text("%d Thu Jan  1 00:00:00 1970" % sleeper.pid)
+        (lock / "containers").write_text("sp-dec-OLD\nsp-dc-OLD\nsomething-else\n")
+        rc, out, err = self.run_wrapper("drill-down")
+        self.assertEqual(rc, 0, err)
+        calls = self.log.read_text()
+        self.assertIn("rm -f sp-dec-OLD", calls)
+        self.assertIn("rm -f sp-dc-OLD", calls)
+        self.assertNotIn("something-else", calls)  # only recorded, correctly named containers
+        self.assertFalse(lock.exists())
+        # a lock with no readable owner is NOT assumed stale
+        lock.mkdir(mode=0o700)
+        rc, out, err = self.run_wrapper("drill-down")
+        self.assertNotEqual(rc, 0)
+        self.assertTrue(lock.is_dir())
 
 
 class ContainerHygieneTests(unittest.TestCase):

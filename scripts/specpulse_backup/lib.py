@@ -268,12 +268,14 @@ def stable_between(first, second):
     return bad
 
 
-def evaluate_cluster_watch(events, cluster_uid, primary, synced, stream_ok):
+def evaluate_cluster_watch(events, cluster_uid, primary, synced, stream_ok, barrier_reached=True):
     """The CNPG Cluster watch, from its initial state (the first ADDED) to the end barrier. Every event must carry the
     recorded Cluster UID and show currentPrimary == targetPrimary == the recorded primary, whatever the pod labels say."""
     bad = []
     if not synced:
         bad.append("cluster-watch-not-synced")
+    if not barrier_reached:  # the stream must have DELIVERED the Cluster's final resourceVersion before it is judged
+        bad.append("cluster-watch-barrier-not-reached")
     if not stream_ok:
         bad.append("cluster-watch-gap")
     for ev in events:
@@ -627,12 +629,12 @@ def isolation_verdicts(data, control, data_rc, control_rc):
     ok_probe = data_rc == 0 and control_rc == 0 and d.get("control-loopback") == "PASS" and c.get("control-loopback") == "PASS"
     out.append("%s isolation:probes-ran" % ("PASS" if ok_probe else "INCONCLUSIVE"))
     for t in PROBE_TARGETS:
-        if not ok_probe or c.get(t) != "OPEN":
+        if d.get(t) in ("OPEN", "REACHED"):
+            verdict = "FAIL"  # the data pod reached it: a failure whatever the control (or the probe status) says
+        elif not ok_probe or c.get(t) != "OPEN":
             verdict = "INCONCLUSIVE"  # no positive control: a timeout could be anything
         elif d.get(t) == "BLOCKED":
             verdict = "PASS"
-        elif d.get(t) in ("OPEN", "REACHED"):
-            verdict = "FAIL"
         else:
             verdict = "INCONCLUSIVE"
         out.append("%s isolation:%s" % (verdict, t))
