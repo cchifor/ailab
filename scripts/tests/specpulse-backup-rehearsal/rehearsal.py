@@ -19,6 +19,8 @@ import time
 import traceback
 
 REPO = pathlib.Path("/w")
+sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+import ownership as own  # noqa: E402
 # The PRODUCTION package, installed in the image's site-packages and imported under `python -I`: no path injection, so the
 # rehearsal fails when the image cannot import its own tools. (Only the test fixtures come from the checkout.)
 from specpulse_backup import capture, cli, inventory, lib, stream, verify  # noqa: E402
@@ -47,7 +49,7 @@ NET = "sp25r-net"
 P = "sp25r-"
 SENTINEL = "SYNTHETIC-SENTINEL-7f3c9a"
 results = []
-made = {"containers": set(), "volumes": set()}
+made = {"containers": set(), "volumes": set(), "networks": set()}
 
 
 def check(name, ok):
@@ -63,7 +65,8 @@ def d(*args, input=None, check_rc=True, timeout=300):
 
 
 def run(name, image, *args, entrypoint=None, user=None, mounts=(), tmpfs=(), net=NET, detach=True, extra=()):
-    cmd = ["run", "--name", P + name, "--network", net]
+    own.claim(d, "container", P + name)  # a fixed name is created only after proving no foreign container holds it
+    cmd = ["run", "--name", P + name, *own.labels(), "--network", net]
     cmd += ["-d"] if detach else []
     cmd += ["--user", user] if user else []
     cmd += ["--entrypoint", entrypoint] if entrypoint else []
@@ -77,9 +80,18 @@ def run(name, image, *args, entrypoint=None, user=None, mounts=(), tmpfs=(), net
 
 
 def volume(name):
-    d("volume", "create", P + name)
+    own.claim(d, "volume", P + name)  # never silently reuse a volume this run did not create
+    d("volume", "create", *own.labels(), P + name)
     made["volumes"].add(P + name)
     return P + name
+
+
+def fixed_container(name, *args):
+    """`docker run -d --name <fixed name>` for the rehearsal's own named containers, claimed and labelled."""
+    own.claim(d, "container", name)
+    out = d("run", "-d", "--name", name, *own.labels(), *args)
+    made["containers"].add(name)
+    return out
 
 
 def cleanup():
@@ -87,7 +99,8 @@ def cleanup():
         d("rm", "-f", c, check_rc=False)
     for v in sorted(made["volumes"]):
         d("volume", "rm", "-f", v, check_rc=False)
-    d("network", "rm", NET, check_rc=False)
+    for n in sorted(made["networks"]):  # only a network this run created (claimed absent or stale, labelled) is removed
+        d("network", "rm", n, check_rc=False)
 
 
 def seed_script():
@@ -171,7 +184,10 @@ class E2EOnly(Exception):
 def main():
     outcome = 1
     try:
-        d("network", "create", "--internal", "--subnet", "10.251.78.0/24", NET, check_rc=False)
+        own.guard_single_instance(d)
+        own.claim(d, "network", NET)
+        d("network", "create", "--internal", "--subnet", "10.251.78.0/24", *own.labels(), NET)
+        made["networks"].add(NET)
         entry_smoke()
         key_id, key_pub = pathlib.Path("/tmp/id.txt"), None
         kg = subprocess.run(["age-keygen", "-o", str(key_id)], capture_output=True, text=True)
@@ -214,9 +230,8 @@ def main():
               described["dbs"]["control/identity.db"]["counts"]["tickets"] == 4)
 
         # ---- source PostgreSQL
-        d("run", "-d", "--name", P + "pg", "--user", "26", "--network", "none", "--entrypoint", "bash",
-          "--tmpfs", "/pgdata:uid=26,gid=26", "--tmpfs", "/sock:uid=26,gid=26", PG_IMAGE, "-c", pg_cmd(""))
-        made["containers"].add(P + "pg")
+        fixed_container(P + "pg", "--user", "26", "--network", "none", "--entrypoint", "bash",
+                        "--tmpfs", "/pgdata:uid=26,gid=26", "--tmpfs", "/sock:uid=26,gid=26", PG_IMAGE, "-c", pg_cmd(""))
         wait_pg("pg", "/sock")
         exec_in("pg", "psql", "-h", "/sock", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", input=SEED_SQL.encode())
 
@@ -277,9 +292,8 @@ def main():
             mounts=["%s:/control" % rc_, "%s:/data" % rd_], tmpfs=["/tmp:size=64m,uid=10001,gid=10001", "/gate:size=1m,uid=10001,gid=10001",
                                                                    "/run/secrets:size=1m,uid=10001,gid=10001"], extra=["--read-only"])
         ship("verify", "/tmp/tools")
-        d("run", "-d", "--name", P + "rpg", "--user", "26", "--network", "none", "--entrypoint", "bash",
-          "--tmpfs", "/pgdata:uid=26,gid=26", "--tmpfs", "/sock:uid=26,gid=26", PG_IMAGE, "-c", pg_cmd(QUIET))
-        made["containers"].add(P + "rpg")
+        fixed_container(P + "rpg", "--user", "26", "--network", "none", "--entrypoint", "bash",
+                        "--tmpfs", "/pgdata:uid=26,gid=26", "--tmpfs", "/sock:uid=26,gid=26", PG_IMAGE, "-c", pg_cmd(QUIET))
         wait_pg("rpg", "/sock")
         exec_in("rpg", "psql", "-h", "/sock", "-U", "postgres", "-d", "postgres", "-c",
                 "create role identity login nosuperuser", "-c", "create database identity owner identity")
@@ -342,9 +356,8 @@ def main():
         fail_sql = "insert into broker_config values ('s','%s');" % SENTINEL
         exec_in("rpg", "psql", "-h", "/sock", "-U", "identity", "-d", "identity", "-c", fail_sql, check_rc=False)
         quiet_logs = d("logs", P + "rpg").stdout + d("logs", P + "rpg").stderr
-        d("run", "-d", "--name", P + "loud", "--user", "26", "--network", "none", "--entrypoint", "bash",
-          "--tmpfs", "/pgdata:uid=26,gid=26", "--tmpfs", "/sock:uid=26,gid=26", PG_IMAGE, "-c", pg_cmd(""))
-        made["containers"].add(P + "loud")
+        fixed_container(P + "loud", "--user", "26", "--network", "none", "--entrypoint", "bash",
+                        "--tmpfs", "/pgdata:uid=26,gid=26", "--tmpfs", "/sock:uid=26,gid=26", PG_IMAGE, "-c", pg_cmd(""))
         wait_pg("loud", "/sock")
         exec_in("loud", "psql", "-h", "/sock", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", input=SEED_SQL.encode())
         exec_in("loud", "psql", "-h", "/sock", "-U", "identity", "-d", "identity", "-c", fail_sql, check_rc=False)

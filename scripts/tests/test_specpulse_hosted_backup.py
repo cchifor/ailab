@@ -5,6 +5,7 @@ fixtures (a stub, never a cluster); policy tests pin the pod and drill templates
 """
 import copy
 import io
+import json
 import os
 import re
 import pathlib
@@ -805,6 +806,104 @@ class RehearsalFaultTests(unittest.TestCase):
         self.assertIn('"volume", "create", "--label", st["run_label"]', ksim)
         self.assertIn('"--name", cname, "--label", st["run_label"]', ksim)
         self.assertIn('"run_label": RUN_LABEL', e2e)
+
+    @staticmethod
+    def _ownership():
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("sp25r_ownership", REPO / "scripts/tests/specpulse-backup-rehearsal/ownership.py")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        return mod
+
+    @staticmethod
+    def _fake_docker(resources, live_runs=()):
+        """A Docker stand-in: resources {(kind, name): labels}; records every removal. Mirrors the arguments ownership.py issues."""
+        calls = []
+
+        class R:
+            def __init__(self, rc=0, out=b""):
+                self.returncode, self.stdout, self.stderr = rc, out, b""
+
+        def d(*args, check_rc=True, **kw):
+            calls.append(args)
+            if args[0] == "ps":
+                return R(out=("\n".join(live_runs) + "\n").encode())
+            if args[1:2] == ("inspect",) or (args[0] in ("volume", "network") and args[1] == "inspect"):
+                kind = "container" if args[0] == "container" else args[0]
+                have = resources.get((kind, args[-1]))
+                return R(1) if have is None else R(out=json.dumps(have or None).encode())
+            if args[0] == "rm":
+                resources.pop(("container", args[-1]), None)
+            elif args[:2] == ("volume", "rm"):
+                resources.pop(("volume", args[-1]), None)
+            elif args[:2] == ("network", "rm"):
+                resources.pop(("network", args[-1]), None)
+            return R()
+        return d, calls
+
+    def test_an_unlabelled_fixed_name_resource_is_refused_and_nothing_is_removed(self):
+        own = self._ownership()
+        for kind, name in (("volume", "sp25r-rh"), ("volume", "sp25r-simbin"), ("container", "sp25r-binhelper"),
+                           ("container", "sp-tool-rh-old"), ("network", "sp25r-net")):
+            for foreign in ({}, {"app": "production"}, {own.OWNER_KEY: "someone-else"}):
+                res = {(kind, name): foreign}
+                d, calls = self._fake_docker(res)
+                with self.assertRaises(own.Refused) as cm:
+                    own.claim(d, kind, name, run_id="mine")
+                self.assertIn(own.OWNER_LABEL, str(cm.exception))
+                self.assertIn((kind, name), res, "the foreign resource must still exist")
+                self.assertFalse([c for c in calls if "rm" in c], "nothing may be removed: %s" % (calls,))
+
+    def test_a_resource_of_another_live_run_is_refused_and_a_stale_labelled_one_is_removed(self):
+        own = self._ownership()
+        labelled = {own.OWNER_KEY: "rehearsal", own.RUN_KEY: "other"}
+        res = {("volume", "sp25r-rh"): dict(labelled)}
+        d, calls = self._fake_docker(res, live_runs=["other"])
+        with self.assertRaises(own.Refused) as cm:
+            own.claim(d, "volume", "sp25r-rh", run_id="mine")
+        self.assertIn("another rehearsal run", str(cm.exception))
+        self.assertIn(("volume", "sp25r-rh"), res)
+        self.assertFalse([c for c in calls if "rm" in c])
+        # the same resource with no live driver is stale: labelled, so it may be removed
+        res = {("volume", "sp25r-rh"): dict(labelled)}
+        d, calls = self._fake_docker(res)
+        self.assertEqual(own.claim(d, "volume", "sp25r-rh", run_id="mine"), "stale-removed")
+        self.assertNotIn(("volume", "sp25r-rh"), res)
+        self.assertEqual(own.claim(d, "volume", "sp25r-rh", run_id="mine"), "absent")
+
+    def test_the_single_instance_guard_refuses_another_live_driver_but_not_our_own(self):
+        own = self._ownership()
+        d, _ = self._fake_docker({}, live_runs=["mine"])
+        own.guard_single_instance(d, run_id="mine")
+        d, _ = self._fake_docker({}, live_runs=["mine", "theirs"])
+        with self.assertRaises(own.Refused) as cm:
+            own.guard_single_instance(d, run_id="mine")
+        self.assertIn("theirs", str(cm.exception))
+
+    def test_every_fixed_name_the_rehearsal_creates_is_claimed_labelled_and_the_launcher_guards(self):
+        d = REPO / "scripts/tests/specpulse-backup-rehearsal"
+        main, e2e, ksim = (d / "rehearsal.py").read_text(), (d / "e2e.py").read_text(), (d / "kubesim.py").read_text()
+        launcher = (REPO / "scripts/tests/specpulse-backup-rehearsal.sh").read_text()
+        self.assertIn('own.claim(d, "container", P + name)', main)
+        self.assertIn('own.claim(d, "volume", P + name)', main)
+        self.assertIn('own.claim(d, "network", NET)', main)
+        self.assertIn("own.guard_single_instance(d)", main)
+        self.assertNotIn('check_rc=False)\n        entry_smoke', main)  # the network create is no longer tolerant of an existing one
+        self.assertNotIn('d("run", "-d", "--name", P', main)  # every named container goes through the claiming helper
+        for needle in ('own.claim(d, "volume", "sp25r-simbin")', 'own.claim(d, "container", "sp25r-binhelper")',
+                       'own.claim(d, "container", "sp-tool-rh-old")'):
+            self.assertIn(needle, e2e)
+        self.assertIn("sp25r.owner=rehearsal", e2e)  # the docker shim
+        self.assertIn("OWNER", ksim)
+        self.assertIn("refusing to reuse", ksim)
+        # launcher: refuse while a driver runs; sweep and remove only what carries the owner label; label the volume and the driver
+        self.assertLess(launcher.index("label=sp25r.role=driver"), launcher.index("docker volume create"))
+        self.assertIn("exit 1", launcher)
+        self.assertIn("--filter label=sp25r.owner=rehearsal", launcher)
+        self.assertIn('"sp25r.owner"}}\' sp25r-rh)" != rehearsal', launcher)
+        self.assertIn("docker volume create --label sp25r.owner=rehearsal", launcher)
+        self.assertIn("--label sp25r.role=driver", launcher)
+        self.assertLess(launcher.index("docker volume create"), launcher.index("trap "))  # a refusal never arms the volume removal
 
     def test_the_rehearsal_follows_the_app_layer_digest_not_a_hardcoded_one_nor_the_install_jobs(self):
         """ailab #2375 moves the app pins (prepare, web, provision) while the install Job keeps its digest: the tooling follows the

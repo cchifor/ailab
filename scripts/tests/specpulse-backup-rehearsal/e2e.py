@@ -16,14 +16,15 @@ import re
 import shutil
 import subprocess
 import time
-import uuid
 
 RH = pathlib.Path("/rh")
 UID = 2000
 TOOLS = "sp-backup-tools:local"
 APP_PIN = "a" * 64
 KC_PIN = "quay.io/keycloak/keycloak@sha256:" + "b" * 64
-RUN_LABEL = "sp25r.run=" + uuid.uuid4().hex[:16]  # unique per rehearsal run: cleanup and the "nothing left" checks match only this
+import ownership as own  # noqa: E402
+
+RUN_LABEL = own.WRAP_LABEL  # unique per rehearsal run, on wrapper and simulator resources only: cleanup and the "nothing left" checks match only this
 
 
 def as_user(argv, input=None, env=None, timeout=1500):
@@ -43,7 +44,7 @@ shift
 args=("$@")
 out=(run)
 # every container the wrapper starts carries this run's label: the rehearsal's cleanup matches the label, never a production name
-[ -n "${SP_REHEARSAL_LABEL:-}" ] && out+=(--label "$SP_REHEARSAL_LABEL")
+[ -n "${SP_REHEARSAL_LABEL:-}" ] && out+=(--label "$SP_REHEARSAL_LABEL" --label "$SP_REHEARSAL_OWN_LABEL" --label sp25r.owner=rehearsal)
 inject=0
 for a in "${args[@]}"; do [ "$a" = sp-backup-net ] && inject=1; done
 i=0
@@ -143,7 +144,7 @@ def initial_state(lib, base_sha, vols, images, cluster_id, pg_container):
                                     "status": {"observedGeneration": 3, "replicas": 1, "readyReplicas": 1, "updatedReplicas": 1}}
     return {
         "ctx": "admin@ai", "cluster_id": cluster_id, "rv": 10, "ns": {}, "drill_ns": lib.DRILL_NAMESPACE,
-        "ns_main": lib.NAMESPACE, "tools_image": TOOLS, "run_label": RUN_LABEL, "pg_pod": "sp-identity-pg-1", "pg_container": pg_container,
+        "ns_main": lib.NAMESPACE, "tools_image": TOOLS, "run_label": RUN_LABEL, "own_run_label": own.RUN_LABEL, "pg_pod": "sp-identity-pg-1", "pg_container": pg_container,
         "pg_socket": "/sock", "pvc_volumes": vols, "events": [], "objects": {}, "vas": [], "cronjobs": [],
         "deployments": [dep("specpulse-hosted", {"template": {"metadata": {"annotations": {"ailab.io/config-revision": "r1"}}}}), dep("identity")],
         "pods": [
@@ -216,9 +217,11 @@ def wrapper_e2e(check, d, lib, vols, pg_container, images, repo_root, made):
     for left in RH.iterdir():  # a volume that outlived an earlier run starts clean (compose keeps named volumes)
         shutil.rmtree(left) if left.is_dir() and not left.is_symlink() else left.unlink()
     # ---- tooling volume with the simulator and the docker CLI
-    d("volume", "create", "sp25r-simbin")
+    own.claim(d, "volume", "sp25r-simbin")  # a foreign volume or container of these names is refused, never reused or removed
+    own.claim(d, "container", "sp25r-binhelper")
+    d("volume", "create", *own.labels(), "sp25r-simbin")
     made["volumes"].add("sp25r-simbin")
-    d("create", "--name", "sp25r-binhelper", "-v", "sp25r-simbin:/o", TOOLS, "sleep", "1")
+    d("create", "--name", "sp25r-binhelper", *own.labels(), "-v", "sp25r-simbin:/o", TOOLS, "sleep", "1")
     made["containers"].add("sp25r-binhelper")
     d("cp", str(repo_root / "scripts/tests/specpulse-backup-rehearsal/kubesim.py"), "sp25r-binhelper:/o/kubectl")
     d("cp", "/usr/local/bin/docker", "sp25r-binhelper:/o/docker")
@@ -254,7 +257,7 @@ def wrapper_e2e(check, d, lib, vols, pg_container, images, repo_root, made):
     env = {"PATH": "/rh/bin:" + os.environ["PATH"], "SP_BACKUP_IMAGE": TOOLS, "SP_REPO": str(RH / "repo"),
            "SP_BACKUP_STATE": str(state), "SP_KUBECONFIG": str(RH / "kc/config"), "SP_CLIPBOARD_OK": "1",
            "SP_SOPS_AGE_KEY": str(sops_ident), "SP_SIM_SOCK_GID": str(sock_gid), "SP_POLL_SECONDS": "1",
-           "SP_REHEARSAL_LABEL": RUN_LABEL}
+           "SP_REHEARSAL_LABEL": RUN_LABEL, "SP_REHEARSAL_OWN_LABEL": own.RUN_LABEL}
     net_before = d("network", "inspect", "sp-backup-net", check_rc=False).returncode == 0  # a network we did not create is not ours to remove
 
     def wrapper(*args, stdin=None, extra_env=None):
@@ -374,7 +377,8 @@ def _lock_recovery(check, d, wrapper, state):
     (lock / "owner").write_text("999999 1")  # no such process: a dead run
     (lock / "containers").write_text("sp-dec-rh-old\nsp-dc-rh-old\nsp-tool-rh-old\n")
     subprocess.run(["chown", "-R", "%d:%d" % (UID, UID), str(lock)], check=True)
-    d("run", "-d", "--name", "sp-tool-rh-old", "--label", RUN_LABEL, "--network", "none", "--entrypoint", "sleep", TOOLS, "600")
+    own.claim(d, "container", "sp-tool-rh-old")
+    d("run", "-d", "--name", "sp-tool-rh-old", *own.labels(), "--label", RUN_LABEL, "--network", "none", "--entrypoint", "sleep", TOOLS, "600")
     rc, out, err = wrapper("drill-down")
     gone = d("inspect", "sp-tool-rh-old", check_rc=False)
     check("e2e wrapper: a dead run's still-running capture container is removed and proven absent (real docker answers) before recovery",
