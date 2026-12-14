@@ -1,5 +1,5 @@
-# Edge ingress registry: the single source of truth for every *.chifor.me web hostname the edge
-# serves (docs/standards/edge-ingress.md, ADR 0040). Edit THIS file, then `just edge-render`.
+# Edge ingress registry: the single source of truth for every web hostname the edge serves, in the
+# zones listed under `zones` (docs/standards/edge-ingress.md, ADR 0040). Edit THIS file, then `just edge-render`.
 #
 # Consumers:
 #   - scripts/edge/render.py   -> kubernetes/apps/apps/edge/proxy/Caddyfile (CI fails on drift)
@@ -12,25 +12,43 @@
 #   auth          native | authelia | none          (none = public content only)
 #   authelia_group                                   (auth: authelia only)
 #   access_gated  true when the host relies on Cloudflare Access while it is in tunnel mode
+#   zone, name    optional: the host's zone (one of `zones`, default `zone`) and its record name in it (default:
+#                 the host's id; `@` is the zone apex). The id is the stable key: Caddy matcher names,
+#                 dns-records.json and the OpenTofu resource address. Every resolved name is unique.
+#   publish       optional, default true. false: no Cloudflare record and no tunnel route (the tunnel listener
+#                 answers 404 for it), so only the direct listener's source tiers reach it. A staging state:
+#                 refused unless the host is pinned `edge: tunnel` (ADR 0040, amendment 2026-12-14)
 #   cluster_access  true admits the cluster tier (cluster_sources: the pod CIDR) on the direct listener,
 #                 besides the LAN; default false. Only for auth: native, non-access_gated, non-admin hosts
-#                 (no private host, no restricted_paths); the tunnel listener is unaffected (standard 5.3).
-#                 These hosts are also listed as cluster_hosts in lan-hosts.json, which the Talos node
-#                 host entries read (they point at the vip)
+#                 (no private host, no restricted_paths); the tunnel listener is unaffected (standard 5.3)
+#   cluster_dns   true pins the name to the vip for EVERY pod: listed as cluster_hosts in lan-hosts.json, which
+#                 the Talos node host entries read; default false, needs cluster_access. Without it a
+#                 cluster_access host is reached only by pods that alias it to the vip (hostAliases)
 #   lan_dns       the gateway serves a local A record -> vip (set once the LAN smoke passed)
 #   backend       url, or respond for a fixed answer; tls_insecure_skip_verify, tls_ca,
-#                 tls_server_name, host_header
+#                 tls_server_name, host_header; forwarded_port (adds X-Forwarded-Port: 443)
 #   uri_guard     refuse dot segments, ';' and encoded dots/slashes/backslashes/percents in the raw path
-#   routes        ordered path rules; the first match wins: {match: {path_regexp: ...}, to: default|<url>}
+#   routes        ordered path rules; the first match wins: {match: {path_regexp: ...}, to: default|"404"|<url>}
+#                 ("404" answers at the edge; path_regexp sees the decoded path with repeated slashes merged)
 #   routes_default  backend | 404 (what happens when routes are defined and none matched)
 #   restricted_paths  [{path_regexp: ..., exposure: access_gated | private}] (admin tier on the direct
 #                 listener; through the tunnel access_gated is served, Access gating it, private is 404)
-#   smoke         the expected anonymous outcome through the VIP from the LAN (scripts/edge/smoke.py)
+#   smoke         the expected anonymous outcome through the VIP from the LAN (scripts/edge/smoke.py), or a
+#                 list of them, each with an optional path (default /)
 #
 # Out of scope (unchanged): registry.chifor.me (DNS-only A to the zot LXC), the *-lan NodePorts,
 # trueswarm-admin (its own tunnel), strive.place (another Cloudflare account).
 version: 1
+# The default zone: a host without `zone` is <id>.chifor.me.
 zone: chifor.me
+# Every zone a host may name, with the certificate pair the direct listener serves for it (a cert-manager Secret,
+# mounted at cert_dir by kubernetes/apps/apps/edge/proxy/daemonset.yaml). The default zone's pair is the catch-all:
+# no SNI, or a name no other zone lists. kubernetes/infra/cloudflare/dns.tf maps each zone to its Cloudflare zone id.
+zones:
+  chifor.me: { cert_dir: /certs } # Certificate edge/edge-wildcard: *.chifor.me
+# The direct-mode CNAME target, whatever a host's zone: the name whose A record the gateway's DDNS keeps on the WAN
+# address (a direct host at a zone apex would otherwise be a CNAME to itself).
+direct_target: chifor.me
 # Every host starts in the tunnel; hosts move to direct one at a time after verification (P6).
 edge_default: tunnel
 # Emergency switch: true sends every public host back to the tunnel, whatever its own pin.
@@ -128,6 +146,7 @@ hosts:
     exposure: public
     edge: default
     cluster_access: true
+    cluster_dns: true # every pod resolves it to the vip (Talos host entries)
     auth: native # llm-router bearer keys + Keycloak sign-in
     access_gated: false
     lan_dns: true
@@ -138,6 +157,7 @@ hosts:
     exposure: public
     edge: default
     cluster_access: true
+    cluster_dns: true # every pod resolves it to the vip (Talos host entries)
     auth: native # Relay owns browser and connector authentication
     access_gated: false
     lan_dns: true

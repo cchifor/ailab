@@ -23,5 +23,9 @@
   "cluster_hosts": [
     "relay.chifor.me",
     "router.chifor.me"
+  ],
+  "cluster_access_hosts": [
+    "relay.chifor.me",
+    "router.chifor.me"
   ]
 }

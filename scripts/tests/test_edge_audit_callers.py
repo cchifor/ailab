@@ -63,6 +63,47 @@ class Audit(unittest.TestCase):
                     hostAliases=[{"ip": "10.96.0.41", "hostnames": ["router.chifor.me"]}])]
         self.assertEqual(self.run_audit(w, [egress_policy("w", "p", {"app": "w"}, [PUBLIC_443])]), {})
 
+    def test_host_aliases_to_the_vip_are_audited(self):
+        # an alias to the VIP itself still reaches the edge proxy, so it needs the grant like a node-pinned caller
+        w = [deploy("w", "worker", {"app": "w"}, {"URL": "https://router.chifor.me"},
+                    hostAliases=[{"ip": "192.168.0.51", "hostnames": ["router.chifor.me"]}])]
+        rows = {(r[0], r[2], r[3]): r[4] for r in A.audit(
+            w, [], [egress_policy("w", "p", {"app": "w"}, [PUBLIC_443])], HOSTS, vip="192.168.0.51")}
+        self.assertEqual(rows[("w", "worker", "router.chifor.me")], "BLOCKED")
+
+    def test_alias_only_hosts_count_only_where_a_pod_aliases_them_to_the_vip(self):
+        # cluster_access without cluster_dns (auth.specpulse.ai): every other pod resolves public DNS, not the VIP
+        sp = "auth.specpulse.ai"
+        aliased = deploy("sp", "identity", {"app": "identity"}, {"KC_HOSTNAME": f"https://{sp}"},
+                         hostAliases=[{"ip": "192.168.0.51", "hostnames": [sp]}])
+        named = deploy("sp", "install", {"app": "install"}, {"SP_AUTHORITY": f"https://{sp}"})
+        elsewhere = deploy("sp", "other", {"app": "other"}, {"U": f"https://{sp}"},
+                           hostAliases=[{"ip": "10.96.0.9", "hostnames": [sp]}])
+        pols = [egress_policy("sp", p, {"app": p}, [PUBLIC_443]) for p in ("identity", "install", "other")]
+
+        def run(extra=()):
+            return {(r[0], r[2], r[3]): r[4] for r in A.audit(
+                [aliased, named, elsewhere], [], pols + list(extra), HOSTS, alias_only=[sp], vip="192.168.0.51")}
+        self.assertEqual(run(), {("sp", "identity", sp): "BLOCKED"})
+        self.assertEqual(run([egress_policy("sp", "g", {"app": "identity"}, [EDGE_8443])]), {("sp", "identity", sp): "OK"})
+
+    def test_main_reads_the_alias_only_hosts_from_lan_hosts(self):
+        import json
+        import tempfile
+        from unittest import mock
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            lan = {"vip": "192.168.0.51", "hosts": [], "cluster_hosts": ["router.chifor.me"],
+                   "cluster_access_hosts": ["auth.specpulse.ai", "router.chifor.me"]}
+            (d / "lan.json").write_text(json.dumps(lan), encoding="utf-8")
+            w = deploy("sp", "identity", {"app": "identity"},
+                       hostAliases=[{"ip": "192.168.0.51", "hostnames": ["auth.specpulse.ai"]}])
+            for name, items in (("workloads.json", [w]), ("configmaps.json", []),
+                                ("netpols.json", [egress_policy("sp", "p", {"app": "identity"}, [PUBLIC_443])])):
+                (d / name).write_text(json.dumps({"items": items}), encoding="utf-8")
+            with mock.patch.object(A, "LAN_HOSTS", d / "lan.json"), mock.patch("sys.stdout"):
+                self.assertEqual(A.main(["--from-dir", str(d)]), 1)  # the aliased pod has no 8443 grant
+
     def test_host_network_caller_is_blocked(self):
         w = [deploy("n", "agent", {"app": "a"}, {"URL": "https://router.chifor.me"}, hostNetwork=True)]
         self.assertEqual(self.run_audit(w, [])[("n", "agent", "router.chifor.me")][0], "BLOCKED")

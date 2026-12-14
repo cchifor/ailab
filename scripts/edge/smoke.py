@@ -5,11 +5,12 @@
     python3 scripts/edge/smoke.py --as untrusted       # from a source outside the trusted ranges
     python3 scripts/edge/smoke.py --host router --host id
 
-Each host gets an anonymous `GET /` over TLS to the VIP with SNI and Host set to its name, like
-`curl --resolve <name>:443:<vip>`. The certificate must verify against the system trust store and
-cover the name. The answer must match the registry's `smoke` outcome (status, optional
-Location fragment). `--as untrusted` instead expects 403 for every host that is not direct, and
-the normal outcome for direct ones: run it from a pod or another non-trusted source.
+Each host gets an anonymous `GET` over TLS to the VIP with SNI and Host set to its name, like
+`curl --resolve <name>:443:<vip>`, for each outcome its registry `smoke` lists (one, or a list, each
+for its `path`, default /). The certificate must verify against the system trust store and cover
+the name. The answer must match the outcome (status, optional Location fragment). `--as untrusted`
+instead expects 403 for every host that is not direct, and the normal outcome for direct ones: run
+it from a pod or another non-trusted source.
 Stdlib only, plus PyYAML through render.load.
 """
 from __future__ import annotations
@@ -94,14 +95,16 @@ def main(argv=None) -> int:
     failed = 0
     for name in names:
         h = reg["hosts"][name]
-        fqdn = f"{name}.{reg['zone']}"
+        fqdn = render.fqdn(reg, name)
         mode = render.effective_mode(reg, name)
-        expect = h["smoke"]
-        if args.role == "untrusted" and mode != "direct":
-            expect = {"status": 403}
-        ok, detail = check(vip, fqdn, expect, insecure=args.insecure)
-        failed += not ok
-        print(f"{'ok  ' if ok else 'FAIL'} {fqdn:28s} {mode:8s} {detail}")
+        for expect in h["smoke"] if isinstance(h["smoke"], list) else [h["smoke"]]:
+            path = expect.get("path", "/")
+            if args.role == "untrusted" and mode != "direct":
+                expect = {"status": 403}
+            ok, detail = check(vip, fqdn, expect, insecure=args.insecure, path=path)
+            failed += not ok
+            where = fqdn if path == "/" else f"{fqdn}{path}"
+            print(f"{'ok  ' if ok else 'FAIL'} {where:28s} {mode:8s} {detail}")
     # An unknown name must get nothing.
     ok, detail = check(vip, f"edge-smoke-unknown.{reg['zone']}", {"status": 404}, insecure=args.insecure)
     failed += not ok
