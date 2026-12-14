@@ -785,12 +785,12 @@ rule's settings) are not in that check: step 3's readback shows them.
      creates no account:
 
      ```sh
-     start() {  # start <intent> [curl options]: one sign-in start; prints the POST's status
+     start() {  # start <intent> [curl options]: one sign-in start; prints the POST's status, cf-ray and cf-mitigated
        intent=$1; shift; jar=$(mktemp)
        curl -s "$@" -c "$jar" https://specpulse.ai/login |
          sed -n 's/.*name="csrf_token" value="\([^"]*\)".*/\1/p' | tr -d '\n' > "$jar.csrf"
-       curl -s "$@" -b "$jar" -o /dev/null -w '%{http_code}\n' --data-urlencode "csrf_token@$jar.csrf" \
-         -d "intent=$intent" https://specpulse.ai/auth/start
+       curl -s "$@" -b "$jar" -o /dev/null -w '%{http_code} %header{cf-ray} %header{cf-mitigated}\n' \
+         --data-urlencode "csrf_token@$jar.csrf" -d "intent=$intent" https://specpulse.ai/auth/start
        rm -f "$jar" "$jar.csrf"
      }
      for i in 1 2 3 4 5 6 7; do echo "signin $i $(start signin)"; done
@@ -798,16 +798,21 @@ rule's settings) are not in that check: step 3's readback shows them.
      for i in 1 2 3 4 5 6 7; do echo "signup $i $(start signup)"; done
      ```
 
-     The CSRF token reaches curl from a file (`csrf_token@<file>`), never in its arguments. In each burst the first
-     five print `200`, the app's own "continuing" page (an accepted start), and the 6th or
-     7th prints Cloudflare's `429`. A burst whose first start is not `200` proves nothing: the window was not fresh,
-     or the start is broken. Wait and run it again, and never count it as a pass;
+     The CSRF token reaches curl from a file (`csrf_token@<file>`), never in its arguments. Each line ends in the
+     response's `cf-ray`, whose suffix is the Cloudflare colo that answered, and a `cf-mitigated` value if Cloudflare
+     challenged instead: a challenge is a STOP. In each burst the first five print `200`, the app's own "continuing"
+     page (an accepted start), and the 6th or 7th prints Cloudflare's `429`. A burst whose first start is not `200`
+     proves nothing: the window was not fresh, or the start is broken. Wait and run it again, and never count it as a
+     pass;
    - **while one address is blocked** (within 10 s of a burst's `429`):
      - from the phone, `/login` answers 200, and a `POST /auth/callback` with no fields gets the app's own 403, not
        429. The block covers `/auth/start` alone, so a sign-in already under way can finish;
      - an independent client gets `200` from `start signin`. Use a LAN machine forced through Cloudflare, which
        arrives from the home's public address: `start signin --resolve specpulse.ai:443:$(dig +short specpulse.ai
-       @1.1.1.1 | head -1)`;
+       @1.1.1.1 | head -1)`. Record the colo of both clients, the suffix of each `cf-ray`: the phone's `429` and this
+       `200`. The check passes as "a blocked client does not block another client". The rate limit counts per colo
+       and address, so if the two colos differ, say so in the evidence: the colos alone also kept the two counters
+       apart. Cloudflare picks the colo, and the check does not require the same one;
      - the edge access log shows the phone's address as the client of the phone's requests;
    - **a new enrollment and a returning sign-in, through Cloudflare** (the phone, not the LAN):
      - sign up with an owner-controlled Google account that has not enrolled yet. The flow is Google, the broker, the
