@@ -1016,6 +1016,90 @@ class DnsRecords(unittest.TestCase):
                          "a registry zone with no zone id in dns.tf local.edge_zone_ids")
 
 
+class SpecpulseZoneSettings(unittest.TestCase):
+    """kubernetes/infra/cloudflare/specpulse-zone.tf (plan phase 4): what Cloudflare does to specpulse.ai's traffic
+    before cloudflared. Bot Fight Mode off; no cache, no challenge, no rewriting on the authentication paths; one
+    free-plan rate limit on /auth/start. Text checks, as for dns.tf (the operator runs every plan)."""
+    TF = ROOT / "kubernetes/infra/cloudflare/specpulse-zone.tf"
+    # the app's sign-in and sign-out routes (cchifor/specpulse src/specpulse/hosted/gateway.py at 2e90a8b)
+    AUTH_ROUTES = ["/login", "/signup", "/auth/start", "/auth/go", "/auth/ready", "/auth/callback", "/logout",
+                   "/api/v1/commands/logout"]
+
+    def setUp(self):
+        self.tf = self.TF.read_text(encoding="utf-8")
+
+    def block(self, kind, name):
+        start = self.tf.index(f'resource "{kind}" "{name}" {{')
+        return self.tf[start:self.tf.index("\n}\n", start) + 1]
+
+    @staticmethod
+    def auth_path(host, path):
+        """The Python reading of local.specpulse_auth_paths (pinned to the text below)."""
+        return host == "auth.specpulse.ai" or (host == "specpulse.ai" and (
+            path.startswith("/auth/") or path in {"/login", "/signup", "/logout", "/api/v1/commands/logout"}))
+
+    def test_every_resource_is_in_the_specpulse_zone(self):
+        self.assertIn('specpulse_zone_id = local.edge_zone_ids["specpulse.ai"]', self.tf)
+        resources = re.findall(r'^resource "([a-z_]+)" "([a-z_]+)" \{', self.tf, re.M)
+        self.assertEqual(sorted(resources), [("cloudflare_bot_management", "specpulse"),
+                                             ("cloudflare_ruleset", "specpulse_cache"),
+                                             ("cloudflare_ruleset", "specpulse_config"),
+                                             ("cloudflare_ruleset", "specpulse_ratelimit")])
+        for kind, name in resources:
+            body = self.block(kind, name)
+            self.assertRegex(body, r"\n  zone_id\s+= local\.specpulse_zone_id\n", name)
+            self.assertNotIn("var.zone_id", body, name)
+
+    def test_bot_fight_mode_and_js_detections_off(self):
+        body = self.block("cloudflare_bot_management", "specpulse")
+        self.assertRegex(body, r"\n  fight_mode = false\n")
+        self.assertRegex(body, r"\n  enable_js = false\n")
+
+    def test_the_authentication_paths(self):
+        self.assertIn('"(http.host eq \\"auth.specpulse.ai\\")",', self.tf)
+        self.assertIn('"(http.host eq \\"specpulse.ai\\" and (starts_with(http.request.uri.path, \\"/auth/\\") or '
+                      'http.request.uri.path in {\\"/login\\" \\"/signup\\" \\"/logout\\" \\"/api/v1/commands/logout\\"}))",',
+                      self.tf)
+        for path in self.AUTH_ROUTES:
+            self.assertTrue(self.auth_path("specpulse.ai", path), path)
+        for path in SP_AUTH_ALLOWED + SP_AUTH_REFUSED:
+            self.assertTrue(self.auth_path("auth.specpulse.ai", path), path)
+        for path in set(SP_APP_ROUTES) - set(self.AUTH_ROUTES):
+            self.assertFalse(self.auth_path("specpulse.ai", path), path)  # the app's other pages keep the defaults
+        self.assertFalse(self.auth_path("router.chifor.me", "/auth/start"))
+
+    def test_no_cache_and_no_challenge_on_the_authentication_paths(self):
+        cache = self.block("cloudflare_ruleset", "specpulse_cache")
+        self.assertIn('phase       = "http_request_cache_settings"', cache)
+        self.assertIn("expression        = local.specpulse_auth_paths", cache)
+        self.assertIn('action            = "set_cache_settings"', cache)
+        self.assertIn("action_parameters = { cache = false }", cache)
+        config = self.block("cloudflare_ruleset", "specpulse_config")
+        self.assertIn('phase       = "http_config_settings"', config)
+        self.assertIn("expression  = local.specpulse_auth_paths", config)
+        self.assertIn('action      = "set_config"', config)
+        for setting in ("bic                      = false", 'security_level           = "essentially_off"',
+                        "email_obfuscation        = false", "automatic_https_rewrites = false",
+                        "rocket_loader            = false"):
+            self.assertIn(setting, config)
+        for body in (cache, config):
+            self.assertEqual(body.count("expression"), 1)  # one rule each
+            self.assertIn("enabled = true", body.replace("enabled           = true", "enabled = true"))
+
+    def test_the_rate_limit_is_free_plan_shaped_and_stated(self):
+        rl = self.block("cloudflare_ruleset", "specpulse_ratelimit")
+        self.assertIn('phase       = "http_ratelimit"', rl)
+        # path only: the free plan has no method or host predicate; /auth/start exists on the app host alone
+        self.assertIn('expression  = "(http.request.uri.path eq \\"/auth/start\\")"', rl)
+        self.assertIn('action      = "block"', rl)
+        self.assertIn('characteristics     = ["cf.colo.id", "ip.src"]', rl)
+        self.assertIn("specpulse_auth_start_limit = { requests = 5, period = 10, mitigation = 10 }", self.tf)
+        for attr, key in (("period", "period"), ("requests_per_period", "requests"), ("mitigation_timeout", "mitigation")):
+            self.assertRegex(rl, rf"\n      {attr}\s+= local\.specpulse_auth_start_limit\.{key}\n")
+        self.assertEqual(rl.count("expression"), 1)
+        self.assertTrue(self.auth_path("specpulse.ai", "/auth/start"))  # and it is never cached or challenged
+
+
 class LanHosts(unittest.TestCase):
     """kubernetes/edge/lan-hosts.json: the names LAN clients off the gateway resolver pin to the VIP
     (ansible/roles/lan_direct_dns): exactly the lan_dns hosts the gateway serves, nothing else."""

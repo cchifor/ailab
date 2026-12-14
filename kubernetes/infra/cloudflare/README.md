@@ -1,6 +1,7 @@
 # Cloudflare (Zero Trust) — IaC module
 
-Manages the **edge DNS records** (in `chifor.me` and the other zones of the edge registry) and (optionally)
+Manages the **edge DNS records** (in `chifor.me` and the other zones of the edge registry), the **`specpulse.ai`
+zone settings** (`specpulse-zone.tf`) and (optionally)
 **Zero Trust Access** apps/policies/service-tokens
 for the lab, via the `cloudflare/cloudflare` v5 provider. A sibling root module to `../` (Talos) and
 `../ai-lxc/` (retired 2026-12-08, ADR 0044), with its own local, gitignored state.
@@ -41,6 +42,30 @@ Authelia IdP in `access.tf`), `DNS` (Edit). **No** Cloudflare Tunnel scope.
 
 > The Organizations/IdPs/Groups scope is easy to omit: **read** on it is enough to `plan` the identity
 > provider, so a token missing it produces a clean plan and then fails at `apply`.
+
+> **`specpulse-zone.tf` needs zone-scoped permissions on `specpulse.ai`** besides DNS: Bot Management (or Zone
+> Settings) edit for Bot Fight Mode, Cache Rules edit, Config Rules edit, and Zone WAF edit for the rate-limiting
+> ruleset. The owner adds them on the token (2026-12-14). Without them the plan reads but the apply fails.
+
+## specpulse.ai zone settings
+
+`specpulse-zone.tf` (plans/2026-12-14-specpulse-hosted-signin.md, phase 4) sets what Cloudflare does to the hosted
+SpecPulse traffic before cloudflared:
+- **Bot Fight Mode and JavaScript detections are off**, zone-wide. The free plan cannot skip them per path. Their
+  challenges and injected scripts break Google's redirect to the broker, Keycloak's form POST to `/auth/callback` and
+  the pages' CSP.
+- **The authentication paths** are all of `auth.specpulse.ai`, plus the app's `/auth/*`, `/login`, `/signup`,
+  `/logout` and `/api/v1/commands/logout`. On them: no cache (a cache rule), and no challenge or content rewriting (a
+  configuration rule that turns off Browser Integrity Check, Email Obfuscation, Automatic HTTPS Rewrites and Rocket
+  Loader, with the lowest security level).
+- **One rate limit, the free plan's.** `/auth/start` (both intents, sign-in and sign-up) allows 5 requests per 10 s
+  per client IP and colo, then blocks for 10 s. The match is on the path only, because the free plan has no method or
+  host predicate. The path exists on the app host alone.
+
+Each ruleset is its zone's entrypoint for its phase. If the dashboard already created one, the apply fails: import it
+(`tofu import cloudflare_ruleset.<name> zones/<zone_id>/<ruleset_id>`) and never add a second one. Verify each rule
+while both hosts are still `publish: false`, then again from outside after publication
+(`docs/runbooks/specpulse-hosted.md`, phase 4).
 
 ## DNS
 
