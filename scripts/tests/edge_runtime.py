@@ -542,8 +542,9 @@ DISCOVERY = "/realms/sp-login/.well-known/openid-configuration"
 
 
 def suite_specpulse(reg):
-    """specpulse.ai and auth.specpulse.ai as committed: staged unpublished, LAN and cluster tiers only, their own
-    certificate by SNI, the app's health endpoint refused, Keycloak's anchored allowlist."""
+    """specpulse.ai and auth.specpulse.ai as the registry has them (unpublished in phase 3, published through the
+    tunnel from phase 4): never the WAN on the direct listener, their own certificate by SNI, the app's health
+    endpoint refused, Keycloak's anchored allowlist."""
     app, idp = reg["hosts"]["specpulse-ai"]["backend"]["url"], reg["hosts"]["specpulse-ai-auth"]["backend"]["url"]
     T, C = CLIENT_IP["trusted"], CLIENT_IP["cluster"]
     fwd = lambda host: {"Host": host, "X-Forwarded-Host": host, "X-Forwarded-Port": "443"}  # noqa: E731
@@ -950,7 +951,7 @@ def suite_direct(reg):
         ("tunnel", tunnel("d-vault-tun", "vault.chifor.me", "/api/sync"), lambda r: expect(r, 200, be("vault"))),
         ("untrusted", direct("d-canary", "edge-canary.chifor.me"),
          lambda r: [] if r.get("status") == 200 and f"peer={U}" in r["body"] else [f"canary {r}"]),
-        # the specpulse.ai names stay pinned to the tunnel and unpublished: still LAN and cluster only
+        # the specpulse.ai names stay pinned to the tunnel: still LAN and cluster only on the direct listener
         *suite_specpulse_pinned(reg, "d"),
     ]
 

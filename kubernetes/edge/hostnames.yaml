@@ -375,9 +375,11 @@ hosts:
     smoke: { status: 200 }
 
   # ---- public, zone specpulse.ai, the application's own login (tunnel-only) ----------------------
-  # Hosted SpecPulse (plans/2026-12-14-specpulse-hosted-signin.md, D6-D8): the app and its Keycloak, STAGED
-  # unpublished (publish: false: no Cloudflare record, no tunnel route) until phase 4. Meanwhile the LAN tier and the
-  # cluster tier reach them on the direct listener; the internet does not. The cluster tier is the whole pod CIDR.
+  # Hosted SpecPulse (plans/2026-12-14-specpulse-hosted-signin.md, D6-D8): the app and its Keycloak, PUBLISHED
+  # through the tunnel since phase 4: a proxied Cloudflare record each, and cloudflared's route to the proxy's tunnel
+  # listener (cloudflared.yaml). The internet reaches them only through Cloudflare (edge: tunnel; the direct
+  # listener refuses the WAN). The LAN tier and the cluster tier also reach them on the direct listener. The
+  # cluster tier is the whole pod CIDR.
   # No node pins the names (cluster_access without cluster_dns), so a pod resolves them to the vip only by its own
   # hostAliases: the app pod aliases both names, the Keycloak pod auth.specpulse.ai. That is how the two callers
   # resolve them, not an access boundary: both hosts authenticate every request themselves. Tunnel-only by name
@@ -387,7 +389,7 @@ hosts:
     name: "@"
     exposure: public
     edge: tunnel
-    publish: false
+    publish: true
     auth: native # the app's own sign-in, through auth.specpulse.ai
     access_gated: false
     cluster_access: true # the cluster tier; the app pod resolves the name by hostAliases
@@ -406,7 +408,7 @@ hosts:
     name: auth
     exposure: public
     edge: tunnel
-    publish: false
+    publish: true
     auth: native # Keycloak; only the sign-in surface of realms sp-login and sp-<32 hex>
     access_gated: false
     cluster_access: true # the cluster tier; the app and Keycloak pods resolve it by hostAliases: discovery, token, certs, userinfo

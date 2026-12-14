@@ -497,6 +497,16 @@ http://:8080 {
 	@h_relay host relay.chifor.me
 	@h_router host router.chifor.me
 	@h_search host search.chifor.me
+	@h_specpulse_ai host specpulse.ai
+	@rt_specpulse_ai_0 path_regexp `(?i)^/healthz(/.*)?$`
+	@h_specpulse_ai_auth host auth.specpulse.ai
+	@rt_specpulse_ai_auth_0 path_regexp `^/realms/(sp-login|sp-[0-9a-f]{32})/\.well-known/openid-configuration$`
+	@rt_specpulse_ai_auth_1 path_regexp `^/realms/(sp-login|sp-[0-9a-f]{32})/protocol/openid-connect/(auth|token|certs|userinfo|logout|logout/logout-confirm)$`
+	@rt_specpulse_ai_auth_2 path_regexp `^/realms/(sp-login|sp-[0-9a-f]{32})/login-actions/[a-z-]+$`
+	@rt_specpulse_ai_auth_3 path_regexp `^/realms/sp-login/broker/google/(login|endpoint)$`
+	@rt_specpulse_ai_auth_4 path_regexp `^/realms/sp-[0-9a-f]{32}/broker/central/(login|endpoint|endpoint/logout_response)$`
+	@rt_specpulse_ai_auth_5 path_regexp `^/realms/(sp-login|sp-[0-9a-f]{32})/broker/after-first-broker-login$`
+	@rt_specpulse_ai_auth_6 path_regexp `^/resources/`
 	@h_sso host sso.chifor.me
 	@h_status host status.chifor.me
 	@h_trueswarm host trueswarm.chifor.me
@@ -507,7 +517,7 @@ http://:8080 {
 		path_regexp `(?i)^/+admin(/|$)`
 		not remote_ip 192.168.0.38/32 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24
 	}
-	@unknown_host not host alertmanager.chifor.me api.chifor.me chat.chifor.me dsh.chifor.me dw1.chifor.me dw2.chifor.me dw3.chifor.me dw4.chifor.me edge-canary.chifor.me git.chifor.me grafana.chifor.me home.chifor.me hubble.chifor.me id.chifor.me k8s.chifor.me muse.chifor.me ntfy.chifor.me openbao.chifor.me pi.chifor.me prometheus.chifor.me proxmox.chifor.me qnap.chifor.me relay.chifor.me router.chifor.me search.chifor.me sso.chifor.me status.chifor.me trueswarm.chifor.me vault.chifor.me
+	@unknown_host not host alertmanager.chifor.me api.chifor.me chat.chifor.me dsh.chifor.me dw1.chifor.me dw2.chifor.me dw3.chifor.me dw4.chifor.me edge-canary.chifor.me git.chifor.me grafana.chifor.me home.chifor.me hubble.chifor.me id.chifor.me k8s.chifor.me muse.chifor.me ntfy.chifor.me openbao.chifor.me pi.chifor.me prometheus.chifor.me proxmox.chifor.me qnap.chifor.me relay.chifor.me router.chifor.me search.chifor.me specpulse.ai auth.specpulse.ai sso.chifor.me status.chifor.me trueswarm.chifor.me vault.chifor.me
 	@cf_client_bad expression `{client_ip} == {remote_host}`
 	@cf_client_shape not vars_regexp {http.request.header.CF-Connecting-IP} `^(([0-9]{1,3}\.){3}[0-9]{1,3}|[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*)$`
 	@cf_client_multi vars_regexp {http.request.header.CF-Connecting-IP} `,`
@@ -752,6 +762,72 @@ http://:8080 {
 			route {
 				reverse_proxy http://oauth2-proxy-searxng.dsh.svc.cluster.local:4180 {
 					import edge_upstream
+				}
+			}
+		}
+		handle @h_specpulse_ai {
+			route {
+				header ?Cache-Control "no-store"
+				respond @uri_unsafe 404
+				handle @rt_specpulse_ai_0 {
+					respond 404
+				}
+				handle {
+					reverse_proxy http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000 {
+						import edge_upstream
+						header_up X-Forwarded-Port 443
+					}
+				}
+			}
+		}
+		handle @h_specpulse_ai_auth {
+			route {
+				header ?Cache-Control "no-store"
+				respond @uri_unsafe 404
+				handle @rt_specpulse_ai_auth_0 {
+					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
+						import edge_upstream
+						header_up X-Forwarded-Port 443
+					}
+				}
+				handle @rt_specpulse_ai_auth_1 {
+					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
+						import edge_upstream
+						header_up X-Forwarded-Port 443
+					}
+				}
+				handle @rt_specpulse_ai_auth_2 {
+					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
+						import edge_upstream
+						header_up X-Forwarded-Port 443
+					}
+				}
+				handle @rt_specpulse_ai_auth_3 {
+					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
+						import edge_upstream
+						header_up X-Forwarded-Port 443
+					}
+				}
+				handle @rt_specpulse_ai_auth_4 {
+					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
+						import edge_upstream
+						header_up X-Forwarded-Port 443
+					}
+				}
+				handle @rt_specpulse_ai_auth_5 {
+					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
+						import edge_upstream
+						header_up X-Forwarded-Port 443
+					}
+				}
+				handle @rt_specpulse_ai_auth_6 {
+					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
+						import edge_upstream
+						header_up X-Forwarded-Port 443
+					}
+				}
+				handle {
+					respond 404
 				}
 			}
 		}
