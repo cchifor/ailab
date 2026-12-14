@@ -149,6 +149,10 @@ create table broker_config (k text primary key, secret text); insert into broker
 """ % SENTINEL
 
 
+class E2EOnly(Exception):
+    """SP_E2E_ONLY=1: stop after the wrapper-driven section (a fast development loop)."""
+
+
 def main():
     outcome = 1
     try:
@@ -200,6 +204,13 @@ def main():
         made["containers"].add(P + "pg")
         wait_pg("pg", "/sock")
         exec_in("pg", "psql", "-h", "/sock", "-U", "postgres", "-d", "postgres", "-v", "ON_ERROR_STOP=1", input=SEED_SQL.encode())
+
+        # ---- the production wrapper, end to end (capture, then drill), against a simulated cluster (e2e.py, kubesim.py)
+        sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
+        import e2e
+        e2e.wrapper_e2e(check, d, lib, {"control": vc, "customers": vd}, P + "pg", (SP_IMAGE, PG_IMAGE), REPO, made)
+        if os.environ.get("SP_E2E_ONLY") == "1":
+            raise E2EOnly
 
         # ---- capture: the real pipeline, docker exec standing in for kubectl exec
         recipient = key_pub
@@ -461,6 +472,8 @@ if spool_ingest /tmp/p2.age p.age "$(sha256sum /tmp/p.age | cut -d' ' -f1)" 2>/d
         check("keygen: the whole command exits 0 (its cleanup must not touch a lock or STATE it never set)", full.returncode == 0)
         check("keygen: the identity went to the clipboard and was cleared after the Enter, the public key was printed",
               pathlib.Path("/tmp/clip2").read_text() == "" and "age1" in full.stderr and "AGE-SECRET-KEY-" not in full.stderr + full.stdout)
+        outcome = 0 if all(ok for _, ok in results) else 1
+    except E2EOnly:
         outcome = 0 if all(ok for _, ok in results) else 1
     except Exception:  # noqa: BLE001
         traceback.print_exc()

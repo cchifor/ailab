@@ -750,6 +750,19 @@ class RehearsalFaultTests(unittest.TestCase):
         with self.assertRaises(ValueError):
             faults.flip_last_bit(b"")
 
+    def test_the_rehearsal_drives_the_production_wrapper_end_to_end(self):
+        """Finding: the rehearsal built its own manifest and called the library by hand, so it could pass a set the real drill
+        rejects. It must run the wrapper's whole cycle and drill against the simulated cluster, which has watch streams."""
+        d = REPO / "scripts/tests/specpulse-backup-rehearsal"
+        e2e, sim, main = [(d / n).read_text() for n in ("e2e.py", "kubesim.py", "rehearsal.py")]
+        for command in ("baseline", "clock-start", "stopped", "check", "backup", "finalize", "drill", "drill-down"):
+            self.assertIn('wrapper("%s"' % command, e2e, command)
+        self.assertIn("specpulse-backup.sh", e2e)
+        self.assertIn("e2e.wrapper_e2e(", main)
+        for needle in ("def watch(", "ADDED", "MODIFIED", "DELETED", "preconditions", "volumeattachments", "kubelet_start"):
+            self.assertIn(needle, sim, needle)
+        self.assertNotIn("build_manifest", e2e)  # the manifest comes from the production capture, never from the test
+
 
 class BarrierAndDescribeTests(unittest.TestCase):
     def test_isolation_fails_when_the_data_pod_reaches_a_target_the_control_cannot(self):
