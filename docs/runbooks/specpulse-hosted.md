@@ -481,18 +481,20 @@ cf() (  # cf <path>: one GET of the specpulse.ai zone's API, the token on stdin;
     curl -sS --fail-with-body -H @- "https://api.cloudflare.com/client/v4/zones/d1529cf706dc047f91da5c71abe722f6$1" |
     jq -e 'if .success == true then . else error("Cloudflare: \(.errors)") end'
 )
-readback() (  # readback <file>: what the records' plan depends on, as Cloudflare has it now
-  set -eo pipefail
+readback() (  # readback <file>: what the records' plan depends on, as Cloudflare has it now; fails if any read fails
+  set -o pipefail
   cf /rulesets | jq -S '[.result[] | {id, kind, phase, name} + if .kind == "zone" then {version} else {} end]
-    | sort_by(.phase, .name)' > "$1"
-  for id in $(jq -r '.[] | select(.kind == "zone") | .id' "$1"); do
+    | sort_by(.phase, .name)' > "$1" || return 1
+  ids=$(jq -r '.[] | select(.kind == "zone") | .id' "$1") || return 1
+  for id in $ids; do
     cf "/rulesets/$id" | jq -S '.result | {id, phase, name, version,
-      rules: [.rules[] | {enabled, action, expression, action_parameters, ratelimit}]}' >> "$1"
+      rules: [.rules[] | {enabled, action, expression, action_parameters, ratelimit}]}' >> "$1" || return 1
   done
-  cf /bot_management | jq -S '.result | {fight_mode, enable_js}' >> "$1"
-  cf /settings/security_level | jq -S '.result | {id, value}' >> "$1"
+  cf /bot_management | jq -S '.result | {fight_mode, enable_js}' >> "$1" || return 1
+  cf /settings/security_level | jq -S '.result | {id, value}' >> "$1" || return 1
   for n in specpulse.ai auth.specpulse.ai; do
-    cf "/dns_records?name=$n" | jq -S --arg n "$n" '{name: $n, records: [.result[] | {id, type, content, proxied}]}' >> "$1"
+    cf "/dns_records?name=$n" | jq -S --arg n "$n" \
+      '{name: $n, records: [.result[] | {id, type, content, proxied}]}' >> "$1" || return 1
   done
 )
 ```
@@ -501,11 +503,16 @@ readback() (  # readback <file>: what the records' plan depends on, as Cloudflar
 stdin), and a read that fails is an error, never an empty list. Never run these with `set -x`. The zone id is
 `specpulse.ai`'s in `dns.tf`, `local.edge_zone_ids`.
 
+`readback` checks each read itself (`|| return 1`), and does not rely on `set -e`: bash ignores `set -e` inside a
+function that runs as part of an `&&` chain, and step 5 runs it in one. So a read that fails in the middle stops it
+with an error, and the chain after it does not run.
+
 **The live readback.** `readback <file>` writes what the records' plan depends on, as Cloudflare has it now: the
 zone's rulesets, each zone entrypoint with its version and rules, Bot Fight Mode and JS detections, the security
 level, and both names' records. Cloudflare's own `managed` rulesets are listed without their version, which
-Cloudflare changes on its own. Step 3 reads it against the reviewed values. Step 5 takes it again before the
-records' plan and right before that plan's apply, and the two must be identical.
+Cloudflare changes on its own. Step 3 reads it against the reviewed values, as `settled.json`, the reviewed
+baseline. Step 5 takes it again before the records' plan and right before that plan's apply, and each must be
+identical to `settled.json`: the plan and the apply run only if it is.
 
 **Nobody else writes to the zone during publication.** From step 2 to the end of step 6, `specpulse.ai` changes only
 through this phase's saved plans: no dashboard edit, no other token, no other session. The owner agrees to this
@@ -596,8 +603,13 @@ cache rule caching, and the browser check on. Each expression is compared with i
    ```sh
    tofu plan '-target=cloudflare_bot_management.specpulse' '-target=cloudflare_ruleset.specpulse_cache' \
      '-target=cloudflare_ruleset.specpulse_config' '-target=cloudflare_ruleset.specpulse_ratelimit' \
-     -out="$plan_dir/phase4-zone.tfplan"
-   tofu show "$plan_dir/phase4-zone.tfplan"   # exactly these four creates: 4 to add, 0 to change, 0 to destroy
+     -out="$plan_dir/phase4-zone.tfplan" &&
+     tofu show "$plan_dir/phase4-zone.tfplan"   # exactly these four creates: 4 to add, 0 to change, 0 to destroy
+   ```
+
+   Read the `tofu show`. Only if it holds exactly those four creates, apply that file:
+
+   ```sh
    tofu apply "$plan_dir/phase4-zone.tfplan"
    ```
 
@@ -686,24 +698,32 @@ cache rule caching, and the browser check on. Each expression is compared with i
      Every pod names the DaemonSet's ConfigMap, and is `true`.
 
    The tunnel listener now serves both names. Then the two records: the readback, the plan, the readback again and
-   the apply, in one sitting and within minutes, while nobody else writes to the zone (above):
+   the apply, in one sitting and within minutes, while nobody else writes to the zone (above). The plan needs step 3's
+   `settled.json` in `$plan_dir`. If this shell no longer has it (the directory goes with the shell), take it again
+   with `readback "$plan_dir/settled.json"` and read it against step 3's values first. The plan:
 
    ```sh
-   readback "$plan_dir/dns-plan.json"
-   cmp "$plan_dir/settled.json" "$plan_dir/dns-plan.json"   # step 3's, if this shell has it; else read it as in step 3
-   tofu plan '-target=cloudflare_dns_record.edge["specpulse-ai"]' '-target=cloudflare_dns_record.edge["specpulse-ai-auth"]' \
-     -out="$plan_dir/phase4-dns.tfplan"
-   tofu show "$plan_dir/phase4-dns.tfplan"   # exactly two creates, both proxied CNAMEs to the tunnel: 2 to add, 0 to change, 0 to destroy
-   readback "$plan_dir/dns-apply.json" && cmp "$plan_dir/dns-plan.json" "$plan_dir/dns-apply.json" &&
+   readback "$plan_dir/dns-plan.json" && cmp "$plan_dir/settled.json" "$plan_dir/dns-plan.json" &&
+     tofu plan '-target=cloudflare_dns_record.edge["specpulse-ai"]' '-target=cloudflare_dns_record.edge["specpulse-ai-auth"]' \
+       -out="$plan_dir/phase4-dns.tfplan" &&
+     tofu show "$plan_dir/phase4-dns.tfplan"   # exactly two creates, both proxied CNAMEs to the tunnel: 2 to add, 0 to change, 0 to destroy
+   ```
+
+   Read the `tofu show`. Only if it holds exactly those two creates, the apply:
+
+   ```sh
+   readback "$plan_dir/dns-apply.json" && cmp "$plan_dir/settled.json" "$plan_dir/dns-apply.json" &&
      tofu apply "$plan_dir/phase4-dns.tfplan"
    ```
 
-   The apply runs only on a zone exactly as it was when the plan was made. If `cmp` reports a difference, or the
-   apply does not follow the plan within minutes, discard the plan (`rm "$plan_dir/phase4-dns.tfplan"`), find what
-   changed, and start again from the first readback. A plan refused with "whose settings are not live" means step 2
-   is not done, or has been undone: its error names the failing checks. Go back to step 2. A read the token is not
-   allowed fails the plan, and never passes it. If the apply stops partway (one record created), roll back with step
-   7, which removes exactly the records that exist.
+   Each command runs only if the one before it succeeded. A read that fails, a zone that differs from `settled.json`,
+   or a missing `settled.json` (`cmp` fails on it too) stops the sequence before the plan, and before the apply. So
+   the records are planned and applied only on the zone exactly as step 3 reviewed it. If `cmp` reports a
+   difference, or the apply does not follow the plan within minutes, discard the plan (`rm
+   "$plan_dir/phase4-dns.tfplan"`), find what changed, and start again from the first readback. A plan refused with
+   "whose settings are not live" means step 2 is not done, or has been undone: its error names the failing checks.
+   Go back to step 2. A read the token is not allowed fails the plan, and never passes it. If the apply stops partway
+   (one record created), roll back with step 7, which removes exactly the records that exist.
 6. **From outside the LAN** (a phone hotspot):
    - `curl -sI https://specpulse.ai/` answers 303 to `/login`, on a Cloudflare certificate;
    - `/healthz` gets 404;
