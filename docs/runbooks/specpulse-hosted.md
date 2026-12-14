@@ -468,9 +468,18 @@ tunnel` is unchanged) and regenerates `dns-records.json` and the Caddyfile. Merg
 --check`, with the module's production inputs exported first: `docs/runbooks/edge-ingress.md`, "Applying" (the
 `TF_VAR_*trueswarm*` inputs, the client secret never printed). Without them the defaults plan changes to the live
 Trueswarm Access resources, and a records plan pulls the Access applications in (`depends_on`). Plan with the
-step's `-target`s and `-out=<file>`, read `tofu show <file>`, and apply exactly that file (`tofu apply <file>`),
-never a fresh `tofu apply`. Stop if the saved plan holds any change the step does not name, unrelated ones included:
-find their cause first.
+step's `-target`s and `-out`, read `tofu show` of that file, and apply exactly that file, never a fresh `tofu
+apply`. Stop if the saved plan holds any change the step does not name, unrelated ones included: find their cause
+first.
+
+A saved plan holds the module's inputs in plain text, the Trueswarm client secret among them. So the plans go in a
+private directory that is removed when the shell exits, as in `scripts/trueswarm-admin-access.sh`, never in the
+checkout. Never attach a plan, or `tofu show -json` of one, to a PR or an issue: quote its summary line and its
+resource addresses. Run the phase's commands in one bash shell that starts with:
+
+```sh
+umask 077; plan_dir=$(mktemp -d); trap 'rm -rf "$plan_dir"' EXIT
+```
 
 The zone settings and the records never share a plan. `dns.tf` refuses a `specpulse.ai` record unless the zone's
 settings are already live: Bot Fight Mode and JS detections off, and the zone's entrypoints exactly the three of
@@ -537,9 +546,10 @@ records together with the settings, or without them, fails, whatever it targets
 
    ```sh
    tofu plan '-target=cloudflare_bot_management.specpulse' '-target=cloudflare_ruleset.specpulse_cache' \
-     '-target=cloudflare_ruleset.specpulse_config' '-target=cloudflare_ruleset.specpulse_ratelimit' -out=phase4-zone.tfplan
-   tofu show phase4-zone.tfplan   # exactly these four creates: 4 to add, 0 to change, 0 to destroy
-   tofu apply phase4-zone.tfplan
+     '-target=cloudflare_ruleset.specpulse_config' '-target=cloudflare_ruleset.specpulse_ratelimit' \
+     -out="$plan_dir/phase4-zone.tfplan"
+   tofu show "$plan_dir/phase4-zone.tfplan"   # exactly these four creates: 4 to add, 0 to change, 0 to destroy
+   tofu apply "$plan_dir/phase4-zone.tfplan"
    ```
 
    If the apply fails partway, fix the cause and plan again: the records cannot be planned until all four are live.
@@ -609,9 +619,10 @@ records together with the settings, or without them, fails, whatever it targets
    The tunnel listener now serves both names. Then the two records:
 
    ```sh
-   tofu plan '-target=cloudflare_dns_record.edge["specpulse-ai"]' '-target=cloudflare_dns_record.edge["specpulse-ai-auth"]' -out=phase4-dns.tfplan
-   tofu show phase4-dns.tfplan    # exactly two creates, both proxied CNAMEs to the tunnel: 2 to add, 0 to change, 0 to destroy
-   tofu apply phase4-dns.tfplan
+   tofu plan '-target=cloudflare_dns_record.edge["specpulse-ai"]' '-target=cloudflare_dns_record.edge["specpulse-ai-auth"]' \
+     -out="$plan_dir/phase4-dns.tfplan"
+   tofu show "$plan_dir/phase4-dns.tfplan"   # exactly two creates, both proxied CNAMEs to the tunnel: 2 to add, 0 to change, 0 to destroy
+   tofu apply "$plan_dir/phase4-dns.tfplan"
    ```
 
    A plan refused with "whose settings are not live" means step 2 is not done, or has been undone: go back to it.
@@ -689,7 +700,7 @@ records together with the settings, or without them, fails, whatever it targets
      https://specpulse.ai/` still gets 403, as in phase 3.
 
    Then remove the two records with a saved plan, as in step 5: the same two `-target`s,
-   `-out=phase4-rollback.tfplan`, exactly two destroys (`0 to add, 0 to change, 2 to destroy`), reviewed, then apply
+   `-out="$plan_dir/phase4-rollback.tfplan"`, exactly two destroys (`0 to add, 0 to change, 2 to destroy`), reviewed, then apply
    that file. The zone settings can stay.
 
    Sign-up stays open on the LAN and cluster listeners after the revert: the admission policy is separate. To go
