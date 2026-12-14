@@ -333,3 +333,69 @@ edge-gateway-plan *args:
 
 edge-gateway-apply *args:
     python scripts/edge/gateway.py apply {{args}}
+
+# Hosted SpecPulse offline backup and restore drill (phase 2.5; docs/runbooks/specpulse-hosted.md "Offline backup and
+# restore drill"). The host runs only docker, git and this script; every tool runs in the pinned tooling image. READ-ONLY on
+# the cluster except the one-off copy pod (sp-backup) and the drill namespace (sp-restore-drill). Never scales, commits,
+# merges or touches Flux: the stop and resume steps are reviewed Git commits. The recipes fail closed without
+# kubernetes/apps/specpulse-hosted/backup/recipients.txt (the owner generates the key: `just sp-backup-keygen`).
+sp-backup-build:
+    bash scripts/specpulse-backup.sh build
+
+# Generates the age keypair in a network-disabled container; the private identity goes ONLY to the clipboard (paste it
+# into the password manager, then Enter), the public recipient is printed.
+sp-backup-keygen:
+    bash scripts/specpulse-backup.sh keygen
+
+# BEFORE the outage: proves the identity in the password manager (on the clipboard) decrypts what the committed recipients
+# file encrypts (a random fixture, nothing real). Run it before the first stop commit.
+sp-backup-keycheck:
+    bash scripts/specpulse-backup.sh keycheck
+
+# BEFORE the first stop commit (see also `sp-backup-baseline-supersede`): records image IDs, revisions and the installer Job resolved from the applied revision.
+sp-backup-baseline:
+    bash scripts/specpulse-backup.sh baseline
+
+# The same, finalizing an open cycle first (refuses while a capture or a drill is active).
+sp-backup-baseline-supersede:
+    bash scripts/specpulse-backup.sh baseline --supersede
+
+# After a capture was KILLED (power cut, closed terminal): clears its stranded `sets/.lock` and `run/copy.json` once the copy pod
+# and the deny policy are gone from the cluster (the stranded-pod procedure in the runbook), then `sp-backup-finalize` works.
+sp-backup-recover-capture:
+    bash scripts/specpulse-backup.sh recover-capture
+
+# Ends a backup cycle (after the resume, and after the drill-down if a drill ran) so the next `sp-backup-baseline` can start.
+# Refuses while a capture or a drill is active; archives the cycle's records, never deletes the drill's ownership record.
+sp-backup-finalize:
+    bash scripts/specpulse-backup.sh finalize
+
+# AFTER both stop commits (BASE = the applied revision at the baseline, FIRST = app stop, SECOND = identity stop): only
+# those two replica counts may differ, in that order; the stopped revisions are DERIVED from them, never observed.
+sp-backup-stopped base_sha first_sha second_sha:
+    bash scripts/specpulse-backup.sh stopped {{quote(base_sha)}} {{quote(first_sha)}} {{quote(second_sha)}}
+
+# Starts the 90 min outage budget at the FIRST stop; refuses to restart a running clock.
+sp-backup-clock-start:
+    bash scripts/specpulse-backup.sh clock-start
+
+# Read-only two-sample quiesce preconditions.
+sp-backup-check:
+    bash scripts/specpulse-backup.sh check
+
+# Capture the matched, encrypted set (public key only; never decrypts). RECIPIENT is the independently confirmed public key.
+sp-backup recipient:
+    bash scripts/specpulse-backup.sh backup {{quote(recipient)}}
+
+sp-backup-readback stamp manifest_sha256:
+    bash scripts/specpulse-backup.sh readback {{quote(stamp)}} {{quote(manifest_sha256)}}
+
+# Restore drill into the isolated namespace. MANIFEST_SHA256 is the digest the owner recorded for this STAMP. Needs the key
+# on the clipboard and SP_SOPS_AGE_KEY (path of the estate age identity, read-only, network-disabled container). SP_SPOOL_MIB
+# (optional) overrides the decryptor spool size, which is otherwise derived from the largest artifact.
+sp-restore-drill stamp manifest_sha256:
+    bash scripts/specpulse-backup.sh drill {{quote(stamp)}} {{quote(manifest_sha256)}}
+
+# Removes the drill namespace and reports (never deletes) any PV it left.
+sp-restore-drill-down:
+    bash scripts/specpulse-backup.sh drill-down

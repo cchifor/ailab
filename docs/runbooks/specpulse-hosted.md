@@ -79,9 +79,10 @@ All commands use `kubectl --context admin@ai -n specpulse-hosted` (written `K` b
    K exec deploy/specpulse-hosted -c web -- stat -c '%a %u:%g %n' /data /control
    ```
 
-   Expected: owner `0:10001`, the setgid bit set, and group `rwx`. The kubelet's `fsGroup` handling ORs `0660`, `0110`
-   and setgid into the mode the filesystem was created with, so the exact value depends on the storage driver: on
-   `qnap-iscsi` (ext4 root 0755) it is `2775 0:10001` for both roots (observed at the first rollout, 2026-12-14).
+   Expected: owner `0:10001`, the setgid bit set, group `rwx`, and "other" NOT writable (at most `r-x`), for both
+   roots. The kubelet's `fsGroup` handling ORs `0660`, `0110` and setgid into the mode the filesystem was created
+   with, so the exact value depends on the storage driver: on `qnap-iscsi` (ext4 root 0755) it is `2775 0:10001` for
+   both roots (observed at the first rollout, 2026-12-14). A `2777` root, or any other owner or group, is a STOP.
    The mount roots are seen only by this pod's containers, all uid 10001; what must be owner-only is everything
    inside, which the audit below checks.
    `lost+found` on the volume, if present, is root-owned and ignored. Then everything the app created, audited by a
@@ -483,6 +484,172 @@ that Flux applies and you verify (`K get pods`):
 Resume in the reverse order, again by commit: `identity` to 1 and wait for Ready (`K rollout status deploy/identity`),
 then `specpulse-hosted` to 1 and wait for 2/2 Ready. Do NOT use `suspend: true` for this: a suspended Kustomization
 ignores later replica changes in Git. Keep the window short; the install layer's Job is untouched.
+
+## Offline backup and restore drill (phase 2.5)
+
+Design and reasons: the phase 2.5 plan (it ships in the follow-up part 2 of this change). A backup is ONE matched set: the
+Keycloak database dump, the `control` and `customers` volumes copied offline, and a manifest binding them to the exact
+images and Git revisions. It is taken only with every writer stopped, encrypted to one age public key, kept on the
+workstation outside any worktree, and copied to Drive. It is UNVERIFIED until the Drive read-back and a drill pass.
+The set is secret-bearing (realm signing keys, possibly the Google broker secret, customer repositories): Tier C.
+
+Before the first backup the owner generates the key: `just sp-backup-keygen` (network-disabled container, the private
+identity goes only to the clipboard, then into the password manager entry; clipboard history and cloud sync must be off,
+the recipe refuses otherwise). Commit the public recipient as `kubernetes/apps/specpulse-hosted/backup/recipients.txt`
+(exactly one key; absent = the recipes refuse). The recipes also compare the cluster they talk to with the committed
+`kubernetes/apps/specpulse-hosted/backup/cluster-id.txt` (the `kube-system` namespace UID) and refuse any other cluster,
+whatever the context says. Keep every earlier private key until the sets it protects have expired.
+Never put the key in OpenBao, CI, a transcript or argv.
+
+**Capture (one outage, budget 90 min, the recipe's own timeout inside it):**
+
+1. `just sp-backup-baseline` BEFORE any stop commit (image IDs, revisions, the installer Job name resolved from the
+   applied install revision, never assumed to be `install-r1`).
+2. Stop by commits, as in "Maintenance scale-down": app to 0 and applied; confirm `web` and `provision` exited and no
+   provisioning was in progress; then Keycloak to 0. `just sp-backup-clock-start` starts the outage clock at the FIRST stop
+   (it is persisted and never silently restarted); `just sp-backup-stopped <baseline-sha> <first-stop-sha> <second-stop-sha>`
+   checks that each stop commit changed ONLY its one `replicas: 1 -> 0` line, in that order, and DERIVES the expected
+   applied revisions from them (Flux is compared with that derivation, never read back as "what it says now").
+   `just sp-backup-check` is the read-only two-sample preflight (`backup` repeats it inside).
+3. `just sp-backup <confirmed-public-key>`. It refuses unless the preconditions hold (twice, 20 s apart, with the same
+   primary, claims and pod set; again at the end, with a watch kept from a snapshot resourceVersion): both Deployments at 0;
+   applied revisions as derived; exactly the two claims bound to the recorded volumes; no pod but the CNPG instances
+   (by ownership and label), the baseline's completed installer pod and its own copy pod (admitted by UID, naming exactly
+   the two claims); no `identity` session; the primary settled and never changed; exactly the two volume attachments, both
+   on the copy pod's node. Inside the pod it checks the EFFECTIVE read-only flag of both mounts and the mount-root owner
+   and mode before reading and again before publishing. It refuses a provisioned customer whose workspace database is
+   missing, and Keycloak facts that are wrong (realms, `sp-provision`, no `sp-install`, the enabled Google broker, the exact
+   callback list). It copies, never opens the source SQLite, verifies each stream's digest and byte count before age, and
+   publishes atomically. It prints the manifest SHA-256: RECORD IT in the password-manager entry, keyed by the stamp.
+4. Resume immediately (Keycloak Ready first, then the app), then run the post-resume checks (Keycloak Ready, app 2/2,
+   worker health). Upload, read-back and the drill are OFF the outage path.
+5. Off-site (off the outage path): the unscheduled off-site leg (the `rclone-specpulse` CronJob, `just sp-backup-upload`, and its
+   tests) ships in PART 2 of this change, after this one merges. Until then a set exists only in the state directory's `sets/`
+   and nothing reaches Drive, so no read-back (and therefore no drill) is possible from part 1 alone.
+   Once the leg exists, `just sp-backup-readback <stamp> <manifest-sha256>` downloads a FRESH copy from Drive into an empty directory with an
+   independently recoverable rclone config (`SP_RCLONE_CONF`: Drive authorization and the crypt password/salt, ADR 0010),
+   never the running cluster's Secret or the workstation copy. One-off prerequisites for the owner: the bucket
+   `specpulse-backups` on versitygw, an uploader key and a read-only key scoped to it, and Secret `specpulse-backups-reader`
+   (keys `access_key_id`, `secret_access_key`) in `backup-offsite`.
+
+A stranded copy pod (the recipe died): `kubectl --context admin@ai -n specpulse-hosted delete pod sp-backup-copy
+--wait` AND delete its deny policy (`kubectl --context admin@ai -n specpulse-hosted delete networkpolicy
+sp-backup-copy-deny`; the recipe deletes both itself, by UID, on every exit it survives and creates both exclusively, so a
+leftover of either makes the next run refuse), and confirm `kubectl get volumeattachments` no longer lists the two PVs
+before resuming. A kill also leaves TWO markers in the state directory, `sets/.lock` and `run/copy.json`, and while either exists
+`finalize` and `baseline --supersede` refuse with capture-active and the next `backup` with capture-in-progress, forever:
+deleting the pod and the policy does not clear them, `just sp-backup-recover-capture` does (next paragraph).
+
+A capture killed hard (power cut, closed terminal) also leaves `sets/.lock` and `run/copy.json` in the state directory, and its
+`run.lock` (recovered by the next `drill-down`, or by the recovery below). After the pod and deny policy are deleted as above,
+run `just sp-backup-recover-capture`: it recovers the dead run lock, proves the pod and policy are gone, checks that the two
+records belong to ONE capture (matching token), removes them and the partial `.staging-*` directory, and refuses otherwise.
+Then `just sp-backup-finalize` and a new baseline work.
+
+**Drill memory ceiling.** The drill pod is memory-backed throughout (decrypted repositories and SQLite never reach node-local
+storage), sized from the manifest inventory: the customers volume is twice the archived bytes plus 256 MiB, and the pod's
+memory limit covers it. A drill whose total would exceed `SP_DRILL_MEM_CEILING_MIB` (default 32768, 32 GiB) is REFUSED with
+`FAIL drill-exceeds-memory-ceiling` before anything is created; there is no disk fallback. When you hit it, either raise the
+ceiling for a node that really has the memory (`SP_DRILL_MEM_CEILING_MIB=<n> just sp-restore-drill ...`; the node-fit check
+still applies) or restore that set by the disaster-recovery procedure on a node sized for it.
+
+**Ending a cycle.** After the resume (and after `just sp-restore-drill-down` if a drill ran) run `just sp-backup-finalize`: it
+archives the cycle's records (`baseline.json`, `stopped.json`, `clock.json`) under the state's `run/archive/<run id>/` so the
+next `just sp-backup-baseline` can start. It refuses while a capture is active (`copy.json`) or a drill is (`drill.json`, which
+only `drill-down` removes), and while the cluster still shows a drill namespace or the copy pod. `sp-backup-baseline` itself
+refuses over an open cycle and names this path; `just sp-backup-baseline-supersede` performs the same finalize first and never discards a
+live drill's ownership record.
+
+**Locks.** The recipes hold `run.lock` in the state directory and record its owner (PID plus process start). `just
+sp-restore-drill-down` refuses while that owner is alive (a live drill or capture is never torn down), recovers the lock of a
+dead owner by moving it aside and removing only the containers it recorded, and refuses a lock whose owner it cannot read:
+inspect it and remove it by hand only once no run is active.
+
+**Drill (any time, after the outage; only after `sp-backup-readback`):** `just sp-restore-drill <stamp> <manifest-sha256>`
+with the identity on the clipboard and `SP_SOPS_AGE_KEY` pointing at the estate age identity (optional `SP_SPOOL_MIB`: the
+decryptor's memory-backed spool; by default the wrapper sizes it from the largest read-back artifact plus 64 MiB, minimum 256,
+so an archive of any size is accepted as long as the workstation has the memory; set it only to override. The data client's
+`/tmp`, which holds the per-file inventory, is sized from the manifest the same way). It restores ONLY the fresh
+Drive read-back (never the workstation copy), every object checked against the decrypted manifest first. The clipboard is
+read once into a network-disabled container, then cleared and verified empty. It creates `sp-restore-drill` exclusively
+(an existing one is refused, and teardown deletes only the namespace UID this run created), proves isolation FROM THE DATA
+POD before any secret or archive arrives (a valid DNS query and TCP connects to controlled targets; only a timeout counts as
+denial; a timeout counts ONLY where a data-less control pod in the same namespace, which policy lets egress, reached the same
+target; otherwise the verdict is INCONCLUSIVE and the drill stops; the live `identity` target stays INCONCLUSIVE by design,
+because the live namespace's own ingress policy refuses the control pod too), checks the drill token before every stage with
+SelfSubjectAccessReview on the `pods/exec` subresource (allowed in the drill namespace, forbidden in `specpulse-hosted`), recovers the three SOPS Secrets at the commits and blobs recorded in the manifest (the revisions Flux
+had applied), restores into a plain PostgreSQL pod (non-superuser `identity` owner) and memory-backed volumes, runs the
+owner's SQLite checks, the exact inventory comparison and the PostgreSQL fact checks, then releases Keycloak and the app
+health gate in order. The first failed stage stops the run: no gate is released after a failure. Output is PASS/FAIL lines only. `just sp-restore-drill-down` removes
+the namespace; any PV left behind is reported and NEVER deleted by the recipe (investigate by claimRef, UID and handle).
+Record a non-sensitive acceptance line keyed by stamp and digest. The Docker rehearsal with fault injection (`just sp-backup-rehearsal`) ships in part 2.
+
+**Disaster recovery (the real restore, not the drill).** The scenario this section covers is the one the backup exists
+for: the NAS is lost, so the cluster's PVCs, the CNPG cluster, the installer Job and Flux's applied state may all be gone
+or replaced. NOTHING here assumes a surviving installer Job, a surviving Keycloak or a surviving namespace. Every gate
+must pass before the next step. Commands run from a clean shell, `--context admin@ai` only after step 1 proves it is the
+right cluster.
+
+1. Trust the target cluster first. Compare the replacement cluster's `kube-system` namespace UID with the one recorded in
+   the manifest (`baseline.cluster`). A REBUILT cluster has a new UID: that is expected, and is accepted only by an owner
+   decision recorded in the password manager entry for this stamp, followed by a reviewed commit that updates
+   `kubernetes/apps/specpulse-hosted/backup/cluster-id.txt`. The recipes refuse any other cluster until that commit lands.
+   In the SAME commit add the OLD cluster's UID (the manifest's `baseline.cluster`) as a line in
+   `kubernetes/apps/specpulse-hosted/backup/accepted-source-cluster-ids` (next to `cluster-id.txt`; one UID per line, `#`
+   comments allowed; each line is added by an owner commit). Without it the drill refuses the set (`FAIL
+   manifest-cluster-mismatch`), because a drill accepts a manifest only from the current cluster or from a listed one; it
+   prints `PASS source-cluster-current` or `PASS source-cluster-accepted:<uid>` to say which.
+2. Prepare a reviewed RECOVERY revision (a commit, reviewed like any change) BEFORE Flux reconciles the layers:
+   `identity` and `specpulse-hosted` at `replicas: 0`; the install layer's Job EXCLUDED (the installer Job did not survive
+   and must not run: it would create a fresh realm and clients over the data being restored); the images pinned to the
+   digests in the manifest (`app_image`, `cnpg_image`, `keycloak_image`) and the layers' config revision to the manifest's.
+   Only then point Flux at it. Gate: after reconciliation no pod of the namespace is a writer, no Job exists, both
+   Deployments are at 0, and nothing is attached to any volume.
+3. Prove the storage is fresh. The new PVCs and CNPG cluster exist; record the PV names, the CNPG Cluster, pod and PVC UIDs
+   and the primary, and confirm no `identity` session and no mount by another pod (`backup` does the same two-sample
+   proof). Gate: identities stable across two samples, both claims Bound with matching claimRef UIDs.
+4. Authenticated read-back. Download the generation from Drive with the independent rclone config
+   (`just sp-backup-readback`, into a staging directory published only when whole), check the manifest digest against the
+   value recorded in the password manager, and check EVERY object's ciphertext SHA-256 and size against the decrypted
+   manifest (the drill's ingestion does this inside the decryptor, from a copy that cannot change afterwards).
+   Gate: exactly the four objects and `COMPLETE`.
+5. Safe validation before any write. Pass 1 of each artifact authenticates to the end and compares the plaintext digest and
+   count; only then does pass 2 feed the restore from the SAME ingested ciphertext. Gate: all three PASS.
+6. Restore. initdb a fresh cluster (owner `identity`; CNPG generates a NEW `sp-identity-pg-app` password that Keycloak
+   reads from the Secret); `pg_restore --role=identity -O -x -e`; extract both archives as the invoking tooling's matched
+   uid into the new volumes, excluding the archive's root entry. Gate: every stage reports PASS.
+7. Verify the restored data: the exact inventory comparison (names, modes, owners, xattr names, hard links refused), the
+   SQLite checks (integrity, foreign keys, counts, the registry's expected workspaces, ticket invalidation: every pending
+   sign-in and install ticket is dead after a restore) and the PostgreSQL counts and required Keycloak facts (including the
+   enabled `google` broker with the `google` provider), as the application role. Gate: all PASS.
+8. Matched configuration. The three SOPS Secrets at the manifest's commits and blobs must be what the cluster holds
+   (`sops decrypt` both and compare the fields, never printing them). If Git has moved on, restore the recorded versions by
+   a reviewed commit first; none is regenerated.
+9. Resume in order, by commit: Keycloak (wait Ready), then the app (2/2 Ready). Gate: the `app-health` verdict and the
+   post-resume checks of "Maintenance scale-down". Only then re-open ingress.
+
+**Acceptance for a backup run (each stage leaves one non-sensitive evidence line, keyed by stamp and manifest digest):**
+
+- Before the outage: `just sp-backup-keycheck` PASS (the identity in the password manager decrypts what the committed
+  recipient encrypts; run it with the identity on the clipboard); the tooling image is built (`just sp-backup-build`) (once part 2 has merged,
+  `just sp-backup-rehearsal` must be green too); the clipboard manager exclusion (history and cloud sync off) is confirmed by the
+  recipe's own guard; the state directory and kubeconfig are readable by the invoking user (the recipes run their containers
+  as that user and refuse with `FAIL state-*-unwritable`/`kubeconfig-unreadable` before the outage clock starts).
+- Capture: the baseline, stopped and check lines PASS; the backup prints the manifest digest; the outage budget used.
+- After resume: Keycloak Ready, app 2/2, worker health and a Loki search for the sentinel strings of the failure paths
+  (none may appear in the copy pod or drill pod logs); a representative-size set (a dump and archives at production size)
+  has passed through the exec transport at least once in the first drill (and, once part 2 has merged, in the rehearsal).
+- Drive read-back: `PASS readback`, then a drill PASS with every stage line, then `just sp-restore-drill-down` reporting
+  `no-pv-left` (zero PVs; any PV left is investigated by claimRef, UID and handle, never deleted by the recipe).
+- One run at a time: the recipes hold `run.lock` in the state directory and refuse a second run; a dead run is cleared by
+  `just sp-restore-drill-down` (it removes only the containers that run recorded).
+
+The empty-database bootstrap and the bootstrap-admin procedure in this runbook are NOT recovery of populated data.
+
+**Residuals:** the identity is on the clipboard during a drill; one site holds the NAS and the workstation, so Drive is the
+only off-site copy; the recovery point is the last ACCEPTED run; Windows paging and host egress are uncontrolled; the SOPS
+age key is not escrowed by this work. The recurring schedule and its alerts are a PHASE 4 PREREQUISITE (before DNS
+publication) and are not built here.
 
 ## Keycloak administration
 

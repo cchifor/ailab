@@ -1,0 +1,68 @@
+# The restore-drill namespace (phase 2.5, D7). The recipe creates it, refuses to reuse one, and records its UID. The
+# default-deny policy is applied BEFORE any data-bearing pod. The data client's Role grants exactly: get/list pods and
+# create pods/exec, in THIS namespace only. Placeholder: __RUN__.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: sp-restore-drill
+  labels:
+    pod-security.kubernetes.io/enforce: restricted
+    pod-security.kubernetes.io/enforce-version: latest
+    ailab.io/backup-run: "__RUN__"
+---
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: default-deny
+  namespace: sp-restore-drill
+spec:
+  podSelector: {}
+  policyTypes: [Ingress, Egress]
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: drill-client
+  namespace: sp-restore-drill
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: drill-client
+  namespace: sp-restore-drill
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list"]
+  - apiGroups: [""]
+    resources: ["pods/exec"]
+    verbs: ["create"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: drill-client
+  namespace: sp-restore-drill
+subjects:
+  - { kind: ServiceAccount, name: drill-client, namespace: sp-restore-drill }
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: Role
+  name: drill-client
+---
+# The POSITIVE CONTROL for the isolation proof: only the `control` pod (a probe with no data) may egress anywhere, so a target
+# it reaches is reachable from this namespace and a timeout from the data pod is attributable to policy. The data pod
+# matches no allow rule.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: allow-control-egress
+  namespace: sp-restore-drill
+spec:
+  podSelector:
+    matchLabels:
+      ailab.io/purpose: specpulse-restore-drill-control
+  policyTypes: [Egress]
+  egress:
+    - {}
