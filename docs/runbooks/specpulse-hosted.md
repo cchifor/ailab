@@ -619,8 +619,28 @@ records together with the settings, or without them, fails, whatever it targets
    - `/healthz` gets 404;
    - on `auth.specpulse.ai`, `/realms/master/.well-known/openid-configuration` and `/admin/master/console/` get 404,
      and the `sp-login` discovery document gets 200 with issuer `https://auth.specpulse.ai/realms/sp-login`;
-   - on the authentication paths `cf-cache-status` is never `HIT`, and no challenge appears (no `cf-mitigated`
-     header). Security > Events then shows no event (no challenge, no managed rule) for these requests;
+   - on `auth.specpulse.ai`, the account console and the management endpoints are refused too: `/realms/sp-login/account`,
+     `/admin/`, `/metrics`, `/health` and `/q/metrics` get 404;
+   - **no cache, with positive evidence.** Three identical GETs of each authentication URL, on both hosts:
+
+     ```sh
+     css=$(curl -s https://auth.specpulse.ai/realms/sp-login/protocol/openid-connect/auth | grep -o '/resources/[^"]*\.css' | head -1)
+     for u in https://specpulse.ai/login https://specpulse.ai/signup \
+       https://auth.specpulse.ai/realms/sp-login/.well-known/openid-configuration \
+       https://auth.specpulse.ai/realms/sp-login/protocol/openid-connect/certs "https://auth.specpulse.ai$css"; do
+       for i in 1 2 3; do echo "$u $(curl -s -o /dev/null -D - "$u" | tr -d '\r' |
+         grep -iE '^(HTTP/|cf-cache-status|age|cf-mitigated):' | tr '\n' ' ')"; done
+     done
+     ```
+
+     The bare authorization endpoint renders Keycloak's themed error page, which links the theme's stylesheet. If
+     `css` comes back empty, take a `/resources/` URL from the browser's network panel during the sign-in below.
+     The stylesheet matters most: Cloudflare caches `.css` by default, so only the cache rule keeps it out.
+
+     Every response must show `cf-cache-status` `DYNAMIC` or `BYPASS`, no `Age` header, and no `cf-mitigated`. Any
+     other status means the response was eligible for the cache: `MISS` on the first GET, or `HIT`, `EXPIRED`,
+     `STALE`, `REVALIDATED` or `UPDATING` on a repeat. That is a STOP. Security > Events then shows no event (no
+     challenge, no managed rule) for these requests;
    - **the rate limit, each intent from a fresh window.** Each start below is a real one: a GET of `/login` for a
      fresh session and its CSRF token, then the POST (the app clears the session on every accepted start). It
      creates no account:
