@@ -622,3 +622,35 @@ tests:
                 pods, NOT replication: see PostgresReplicaNotStreaming for that. Check
                 `kubectl cnpg status sp-identity-pg -n specpulse-hosted`; for a failed standby see
                 docs/runbooks/specpulse-hosted.md.
+
+  # sp-identity-pg: PostgresReplicaNotStreaming has no namespace selector; pinned with this cluster's labels.
+  - interval: 1m
+    name: sp-identity-pg - a standby whose WAL receiver is dead pages; the primary does not
+    input_series:
+      - series: 'cnpg_pg_replication_is_wal_receiver_up{namespace="specpulse-hosted", pod="sp-identity-pg-2"}'
+        values: "0+0x30"
+      - series: 'cnpg_pg_replication_in_recovery{namespace="specpulse-hosted", pod="sp-identity-pg-2"}'
+        values: "1+0x30"
+      - series: 'cnpg_pg_replication_is_wal_receiver_up{namespace="specpulse-hosted", pod="sp-identity-pg-1"}'
+        values: "0+0x30"
+      - series: 'cnpg_pg_replication_in_recovery{namespace="specpulse-hosted", pod="sp-identity-pg-1"}'
+        values: "0+0x30"
+    alert_rule_test:
+      - eval_time: 5m
+        alertname: PostgresReplicaNotStreaming
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: PostgresReplicaNotStreaming
+        exp_alerts:
+          - exp_labels:
+              severity: critical
+              namespace: specpulse-hosted
+              pod: sp-identity-pg-2
+            exp_annotations:
+              summary: "sp-identity-pg-2 is a standby with no WAL receiver"
+              description: >-
+                specpulse-hosted/sp-identity-pg-2 is in recovery but its WAL receiver has been down for >10m — it
+                is NOT replicating, however Ready it looks. Left alone this ends in an invalidated
+                slot and a replica that can only be re-cloned; CNPG does NOT re-clone it for you.
+                Check `kubectl cnpg status <cluster> -n specpulse-hosted` and
+                pg_replication_slots.wal_status on the primary.
