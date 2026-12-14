@@ -617,9 +617,23 @@ records together with the settings, or without them, fails, whatever it targets
      the client;
    - then a real sign-in: Google, the broker, and the form POST to `/auth/callback`;
    - `specpulse.chifor.me` is unchanged (LAN only).
-7. **Rollback.** `git revert` the flip commit and merge it: the proxy answers 404 for both names on the tunnel at
-   once. Then remove the two records with a saved plan, as in step 5: the same two `-target`s,
-   `-out=phase4-rollback.tfplan`, exactly two destroys, then apply that file. The zone settings can stay.
+7. **Rollback.** `git revert` the flip commit and merge it. The tunnel routes close only once the revert has
+   rolled out, not at the merge. So, before touching DNS:
+   - `flux --context admin@ai get kustomizations edge-proxy` shows the revert commit as its applied revision, and
+     every proxy pod mounts the DaemonSet's current Caddyfile ConfigMap and is Ready (the commands of step 5);
+   - through Cloudflare, `curl -s -o /dev/null -w '%{http_code}\n' https://specpulse.ai/` and the `sp-login`
+     discovery URL on `auth.specpulse.ai` answer 404: the tunnel listener refuses both names again;
+   - from a WAN source (a phone hotspot), `curl --resolve specpulse.ai:443:$(dig +short chifor.me @1.1.1.1)
+     https://specpulse.ai/` still gets 403, as in phase 3.
+
+   Then remove the two records with a saved plan, as in step 5: the same two `-target`s,
+   `-out=phase4-rollback.tfplan`, exactly two destroys (`0 to add, 0 to change, 2 to destroy`), reviewed, then apply
+   that file. The zone settings can stay.
+
+   Sign-up stays open on the LAN and cluster listeners after the revert: the admission policy is separate. To go
+   back to the restricted phase 3, also close it: `personal_limit = 0`, with no `[domains]`, one SOPS commit with the
+   `ailab.io/config-revision` bump, then the policy check of "Pre-drill test sign-in", step 1, which now prints
+   `0 []`. Existing customers can still sign in; revoke any that should not ("Revoking an enrollment").
 
 ## Empty-database bootstrap (rebuild from current Git)
 
