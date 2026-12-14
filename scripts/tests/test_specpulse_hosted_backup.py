@@ -1918,8 +1918,8 @@ class WrapperLockAndKeygenTests(unittest.TestCase):
         alive.mkdir()
         (self.bin / "docker").write_text(
             "#!/bin/sh\necho \"$@\" >> %(log)s\nn=\"$2\"\ncase \"$1\" in\n"
-            " rm) [ -e %(alive)s/stubborn ] || rm -f \"%(alive)s/$3\";;\n"
-            " inspect) [ -e \"%(alive)s/$4\" ] && echo running || exit 1;;\n"
+            " rm) [ -e %(alive)s/daemon-down ] && exit 1; [ -e %(alive)s/stubborn ] || rm -f \"%(alive)s/$3\";;\n"
+            " inspect) [ -e %(alive)s/daemon-down ] && { echo 'error during connect: permission denied' >&2; exit 1; }; [ -e \"%(alive)s/$4\" ] && echo running || { echo 'Error: No such object: '$4 >&2; exit 1; };;\n"
             " run) echo 'PASS drill-down'; echo 'PASS no-pv-left';;\nesac\nexit 0\n" % {"log": self.log, "alive": alive})
         (self.bin / "docker").chmod(0o755)
         self.state.mkdir(mode=0o700)
@@ -1944,6 +1944,21 @@ class WrapperLockAndKeygenTests(unittest.TestCase):
         self.assertNotEqual(rc, 0)
         self.assertIn("FAIL recorded-container-still-running:sp-tool-OLD", err)
         self.assertEqual((lock / "owner").read_text(), "999999 123")
+        # the docker daemon is unreachable: removal AND inspection both fail while the capture may still be running. That is
+        # NOT proof of absence: refuse, and leave the lock byte for byte as it was.
+        (alive / "stubborn").unlink()
+        (alive / "daemon-down").write_text("")
+        before = {p.name: p.read_bytes() for p in lock.iterdir()}
+        rc, out, err = self.run_wrapper("drill-down")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("FAIL recorded-container-state-unknown:", err)
+        self.assertEqual({p.name: p.read_bytes() for p in lock.iterdir()}, before)
+        self.assertEqual([p.name for p in self.state.iterdir() if p.name.startswith("run.lock.stale")], [])
+        # ... while the real "No such object" answer (the container is gone) still recovers
+        (alive / "daemon-down").unlink()
+        dead_run()
+        rc, out, err = self.run_wrapper("drill-down")
+        self.assertEqual(rc, 0, err)
         # the wrapper names its tooling container and records it in the lock
         text = (REPO / "scripts/specpulse-backup.sh").read_text()
         self.assertIn('docker run -i --name "$TOOL"', text)

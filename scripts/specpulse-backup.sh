@@ -108,7 +108,7 @@ release_run_lock() {
 # Stale-lock recovery, entirely under the guard: liveness, the owner record, the move-aside and the fresh acquire are one step
 # no other acquire, release or recovery can interleave with. Returns 0 when this run now holds a fresh lock.
 recover_and_acquire() {
-  local rc=0 seen stale c st
+  local rc=0 seen stale c st out
   guard_take || return 1
   if [ -d "$STATE/run.lock" ]; then
     lock_owner_alive "$STATE/run.lock" && rc=0 || rc=$?
@@ -122,7 +122,14 @@ recover_and_acquire() {
     while read -r c; do
       case "$c" in sp-dec-*|sp-dc-*|sp-tool-*) ;; *) continue ;; esac
       docker rm -f "$c" >/dev/null 2>&1 || true
-      st="$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null)" || st=""
+      # ONLY docker's own "No such object/container" is absence. A daemon or permission error proves nothing: refuse.
+      if out="$(docker inspect -f '{{.State.Status}}' "$c" 2>&1)"; then st="$out"
+      else
+        case "$out" in
+          *"No such object"*|*"No such container"*) st="" ;;
+          *) echo "FAIL recorded-container-state-unknown:$c" >&2; guard_drop; return 1 ;;
+        esac
+      fi
       case "$st" in ""|exited|created|dead) ;; *) echo "FAIL recorded-container-still-running:$c" >&2; guard_drop; return 1 ;; esac
     done < "$STATE/run.lock/containers"
     stale="$STATE/run.lock.stale-$RUN_ID"
