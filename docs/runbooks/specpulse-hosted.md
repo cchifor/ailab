@@ -361,10 +361,18 @@ The window opens when a raised `personal_limit` reaches the pods, and it closes 
    realms or workspace directories says nothing about whose they are, so check the identity behind the realm:
    - In the app, the signed-in account page shows the owner's Google address and the workspace it opened.
    - In Keycloak, the new `sp-<hex>` realm's only user is linked to the owner's Google identity. This uses the
-     administration path below: `get users -r sp-<hex> --fields username,email,federatedIdentities`. The email is
-     the owner's, and the identity provider link is `central`.
-   - From the other side: in `sp-login`, the owner's user has a `google` link, and no other user was created in the
-     window (`get users -r sp-login --fields username,email,createdTimestamp`).
+     administration path below:
+     - `get users -r sp-<hex> --fields id,username,email` lists exactly one user, with the owner's email;
+     - `get users/<id>/federated-identity -r sp-<hex>`, with that user's id, lists exactly one link, whose
+       `identityProvider` is `central`.
+
+     The user list does not show the links: a `federatedIdentities` field there comes back empty, so a check of it
+     passes on nothing. Read them from the user's own `federated-identity` endpoint, or from the single-user GET
+     (`get users/<id> -r <realm>`).
+   - From the other side, in `sp-login`, check the owner's user in the same way:
+     `get users/<id>/federated-identity -r sp-login` lists a `google` link whose `userName` is the owner's Google
+     address. Also check that no other user was created in the window:
+     `get users -r sp-login --fields id,username,email,createdTimestamp`.
 
    If any realm or `sp-login` user is not the owner's, STOP. Set `personal_limit = 0` (with the revision bump), then
    revoke it (below).
