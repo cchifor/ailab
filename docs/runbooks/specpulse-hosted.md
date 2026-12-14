@@ -448,16 +448,18 @@ The owner's test accounts are the policy's first enrollments, and their membersh
 They count against the 25: after the test, the `members` table holds exactly the owner's rows, all `ready`, and
 `sp-login` exactly the owner's users.
 
-## Phase 4: public (the flip commit merges last, after every gate)
+## Phase 4: public (the flip PR merges last, after every gate)
 
-Phase 4 lands as several commits. The prep commits are:
+Phase 4 lands as two PRs. The preparation PR (#2374, branch `specpulse-hosted/phase4-public`) carries:
 - the cloudflared routes for both names, to `edge-proxy-tunnel:8080`;
 - `kubernetes/infra/cloudflare/specpulse-zone.tf`;
 - the runtime fixture's flipped variant: the two names in the other publication state, so the suite runs the
   published state before the flip and the unpublished one (the rollback) after it.
 
-They change nothing reachable: both hosts stay `publish: false`. The LAST commit flips `publish: true` (`edge:
-tunnel` is unchanged) and regenerates `dns-records.json` and the Caddyfile. Merge it only when the gates below pass.
+It changes nothing reachable: both hosts stay `publish: false`. The flip PR (branch `specpulse-hosted/phase4-flip`,
+on top of the preparation) holds one commit. It flips `publish: true` (`edge: tunnel` is unchanged) and regenerates
+`dns-records.json` and the Caddyfile. It is opened only once the preparation has merged and steps 1 to 4 pass, and
+merged at step 5. Its rollback is the revert of its merge commit (step 7).
 
 **Cloudflare plans in this phase** (steps 2, 5 and 7) are targeted and saved. Run them in
 `kubernetes/infra/cloudflare` of the operator's initialized main checkout, after `python scripts/edge/render.py
@@ -529,9 +531,11 @@ ones that failed: `... whose settings are not live, failing: config_param_bic (.
 `scripts/tests/cloudflare_dns_guards.py` plans both, and an empty entrypoint, a disabled, changed or extra rule, the
 cache rule caching, and the browser check on. Each expression is compared with its whitespace collapsed.
 
-1. **Prep merged.** Flux rolls the connectors on the config-revision bump. `rollout status` alone can pass on the
-   old Deployment before Flux has applied the merge, and a connector's readiness only proves the tunnel, not its
-   routes. So, in order:
+1. **The preparation PR merged, Flux reconciled, both names unpublished.** The operator's main checkout is at the
+   merge commit, and neither name is published: `jq '[.records[] | select(.zone == "specpulse.ai")] | length'
+   kubernetes/edge/dns-records.json` prints `0`, and `hostnames.yaml` has `publish: false` on both hosts. Flux rolls
+   the connectors on the config-revision bump. `rollout status` alone can pass on the old Deployment before Flux has
+   applied the merge, and a connector's readiness only proves the tunnel, not its routes. So, in order:
    - `flux --context admin@ai get kustomizations apps` shows the merge commit as its applied revision;
    - both connector pods carry the new `chifor.me/config-revision`, and the ConfigMap holds the new routes:
 
@@ -669,7 +673,8 @@ cache rule caching, and the browser check on. Each expression is compared with i
    event for the test requests. A challenge or a managed-rule event on an authentication path is a STOP before the
    flip, and a rollback (step 7) after it. The fix is then a reviewed change to the zone, never an unreviewed
    dashboard edit. For example, the managed ruleset scoped to skip the one rule that matched.
-4. **Gates for the flip commit**, all of them:
+4. **Gates for the flip PR**, all of them:
+   - the preparation PR merged, and steps 1 to 3 done on it;
    - phase 3 verified, and the owner's test done (above);
    - no backup gate. Owner decision, 2026-12-14, in the operator session: "Public now". The flip does NOT wait for
      the phase 2.5 restore drill, nor for phase 2.5's backup schedule on the live data. The accepted risk: data
@@ -688,9 +693,12 @@ cache rule caching, and the browser check on. Each expression is compared with i
 
    Public sign-up never runs without the `/auth/start` rate limit. The zone settings are applied and read back
    before the flip, so this already holds.
-5. **Flip, proxy first.** Merge the flip commit and wait until EVERY proxy pod runs the flipped config, before any
+
+   Then the flip PR is opened from `specpulse-hosted/phase4-flip`, rebased on main, and its CI and review pass.
+5. **Flip, proxy first.** Merge the flip PR and wait until EVERY proxy pod runs the flipped config, before any
    record exists:
-   - `flux --context admin@ai get kustomizations edge-proxy` shows the flip commit as its applied revision;
+   - `flux --context admin@ai get kustomizations edge-proxy` shows the flip PR's merge commit as its applied
+     revision;
    - every pod mounts the DaemonSet's current Caddyfile ConfigMap (its name carries the content hash) and is Ready:
 
      ```sh
@@ -913,7 +921,8 @@ cache rule caching, and the browser check on. Each expression is compared with i
    - `specpulse.chifor.me` is unchanged (LAN only).
 7. **Rollback**, the same whether both records exist, one, or none (a step 5 apply that stopped partway). Close the
    routes first, then remove exactly the records that exist:
-   - `git revert` the flip commit and merge it. The tunnel routes close only once the revert has rolled out, not at
+   - revert the flip PR's merge commit on main, on a branch of its own (`git revert -m 1 <it>`; `git revert <it>` if
+     the PR was squashed), and merge the revert. The tunnel routes close only once the revert has rolled out, not at
      the merge: `flux --context admin@ai get kustomizations edge-proxy` shows the revert commit as its applied
      revision, and every proxy pod mounts the DaemonSet's current Caddyfile ConfigMap and is Ready (the commands of
      step 5);
