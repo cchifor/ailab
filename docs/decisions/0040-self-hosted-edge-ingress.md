@@ -142,11 +142,15 @@ The registry had three limits:
   `edge-proxy` depends on it, so the DaemonSet that mounts its Secret rolls only after the Certificate is Ready.
   `cert-reloader` watches every pair (`CERT_PAIRS`), `cert-probe` checks every name (`PROBE_SNIS`), and the gauges and
   alerts carry the certificate or the SNI.
+- **LAN DNS.** With `lan_dns: true`, both names go into `lan-hosts.json` `hosts`. The gateway serves them as CNAMEs
+  to `edge-vip.lan` once `gateway.py` applies them. The `lan_direct_dns` role, where enabled, pins them to the VIP in
+  `/etc/hosts` at its next converge. LAN clients use the direct listener, where the LAN tier is admitted, as for every
+  `lan_dns` host.
 - **Logs.** Every host's access and error logs drop `Referer`, `Location`, `Cookie` and `Set-Cookie`. OAuth `state`,
   `code` and `iss` travel in the first two, and the query was already replaced.
 
 **What does not change.**
-- The chifor.me hosts' routing, records and OpenTofu addresses. Only the generated files' hashes move.
+- The chifor.me hosts' routing, records and OpenTofu addresses. In `dns-records.json` only the hashes move.
 - The tunnel listener for every published host.
 - The Talos host entries.
 - The `cluster_access` refusals. `restricted_paths` are not used for the new hosts: `/healthz` on `specpulse.ai` and
@@ -156,4 +160,5 @@ The registry had three limits:
 - The LAN tier includes the dev-workers and CI runners, which run agent- and PR-written code, so they reach both
   sign-in hosts. This is accepted because the same paths go public in phase 4.
 - In-cluster callers skip Cloudflare's WAF and rate limit, as for `router` and `relay`.
-- A failed `specpulse-ai` issuance holds every `edge-proxy` update until the Certificate is Ready.
+- A first `specpulse-ai` issuance that does not complete holds every `edge-proxy` update until the Certificate is
+  Ready. A failed renewal does not: the stored certificate stays Ready while valid, and the expiry alerts fire.
