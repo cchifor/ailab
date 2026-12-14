@@ -8,8 +8,9 @@
 #   - One rate limit: POST /auth/start (both intents, signin and signup), per client IP.
 #
 # Token: besides DNS edit, every one of these, Edit (providers.tf and README.md name each): Bot Management for
-# cloudflare_bot_management, Cache Rules, Config Rules and Zone WAF for the three rulesets (one per phase), and
-# Account Rulesets and Account Filter Lists, which Cloudflare's Cache Rules API page requires. Each ruleset is the
+# cloudflare_bot_management, Cache Rules, Config Rules and Zone WAF for the three rulesets (one per phase), all on
+# specpulse.ai. Cloudflare's Cache Rules API page also lists the account's Account Rulesets and Account Filter Lists;
+# the token lacks them (2026-12-14), and phase 4's settings apply decides (the runbook, step 2). Each ruleset is the
 # zone's ENTRYPOINT for its phase and declares one rule. If the zone already has an entrypoint (made in the
 # dashboard), do NOT import it: adopting it would make the apply delete its other rules. Stop for a reviewed migration
 # first (phase 4, step 2 lists the zone's rulesets before the first apply; on 2026-12-14 it had no zone entrypoint).

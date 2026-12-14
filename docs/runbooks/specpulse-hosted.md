@@ -499,10 +499,20 @@ records together with the settings, or without them, fails, whatever it targets
    - on `specpulse.ai`, `Config Rules` (`cloudflare_ruleset.specpulse_config`, phase `http_config_settings`). It is
      separate from the other rule permissions and easy to omit;
    - on `specpulse.ai`, `Zone WAF` (`cloudflare_ruleset.specpulse_ratelimit`, phase `http_ratelimit`);
-   - on the account, `Account Rulesets` and `Account Filter Lists`, which Cloudflare's Cache Rules API page also
-     requires for managing Cache Rules (read 2026-12-14).
+   - on `specpulse.ai`, `DNS`, for the flip's two records (step 5).
 
-   `kubernetes/infra/cloudflare/README.md` and `providers.tf` name the same list. Then the operator checks the zone:
+   The owner granted the four rule and bot permissions on 2026-12-14, with `Zone Settings` as well, which nothing in
+   the module uses. The coordinator read the zone with the token at about 17:1xZ: settings, bot management, the
+   rulesets list and DNS answer 200. That proves read access. Write is proved only by this step's apply.
+
+   Cloudflare's Cache Rules API page also lists, on the account, `Account Rulesets` and `Account Filter Lists` (read
+   2026-12-14). The token does not have them. If the apply refuses `cloudflare_ruleset.specpulse_cache` for
+   authorization, the owner adds them and the step is planned again. A partial apply publishes nothing, because the
+   records do not plan until all four resources are live.
+
+   The token also reaches other zones' settings (chifor.me's answer 200). Nothing depends on that: on `chifor.me`
+   the module needs only `DNS`. `kubernetes/infra/cloudflare/README.md` and `providers.tf` name the same list. Then
+   the operator checks the zone:
    - neither name has a record yet (an existing apex record would collide with the flip's CNAME);
    - the zone's rulesets, read with the module's token (the zone id is `specpulse.ai`'s in `dns.tf`,
      `local.edge_zone_ids`):

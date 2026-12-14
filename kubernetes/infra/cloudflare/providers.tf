@@ -1,6 +1,6 @@
 # The API token is read from the CLOUDFLARE_API_TOKEN environment variable (export it from .env) so the
 # secret never lands in a tfvars file or in state inputs. The token must be scoped to DNS + Access (and, on
-# specpulse.ai, its zone settings) ONLY:
+# specpulse.ai, the bot and rule permissions below) ONLY:
 #   Account -> Access: Apps and Policies -> Edit
 #   Account -> Access: Service Tokens   -> Edit
 #   Account -> Access: Organizations, Identity Providers, and Groups -> Edit
@@ -11,7 +11,9 @@
 #   Zone (specpulse.ai only) -> Cache Rules     -> Edit   (the cache ruleset, http_request_cache_settings)
 #   Zone (specpulse.ai only) -> Config Rules    -> Edit   (the configuration ruleset, http_config_settings)
 #   Zone (specpulse.ai only) -> Zone WAF        -> Edit   (the rate-limiting ruleset, http_ratelimit)
-#   Account -> Account Rulesets, Account Filter Lists -> Edit   (Cloudflare's Cache Rules API page requires them too)
+#   (Zone Settings is not needed. Cloudflare's Cache Rules API page also lists Account -> Account Rulesets and
+#   Account Filter Lists -> Edit; the token lacks them, 2026-12-14, and phase 4's settings apply decides: see
+#   docs/runbooks/specpulse-hosted.md, phase 4, step 2.)
 # The Organizations/IdPs/Groups scope is required by the Authelia identity provider in access.tf. It is
 # easy to miss because READ on it is enough to plan: a token without it plans the IdP clean and then
 # fails at apply.
