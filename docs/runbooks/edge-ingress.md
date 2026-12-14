@@ -279,23 +279,58 @@ kubectl --context admin@ai -n edge exec <edge-proxy-pod> -c caddy -- rm /config/
 ## Certificates (from P2)
 
 One Certificate per registry zone renews through cert-manager:
-- `edge/edge-wildcard` (`*.chifor.me`, `kubernetes/apps/apps/edge/proxy`) is the catch-all pair.
+- `edge/edge-wildcard` (`*.chifor.me`, `kubernetes/apps/apps/edge/proxy`) is the base pair: the catch-all, which the
+  Caddyfile reads from its mount (required).
 - `edge/specpulse-ai` (`specpulse.ai`, `auth.specpulse.ai`) is in the Flux layer `edge-certificates`
-  (`kubernetes/apps/apps/edge/certificates`), which `edge-proxy` depends on.
+  (`kubernetes/apps/apps/edge/certificates`). Nothing depends on that layer. Its Secret is mounted `optional: true`,
+  and only in `cert-reloader`.
 
-Caddy picks the pair by SNI. The `cert-reloader` sidecar watches every pair in `CERT_PAIRS` and reloads Caddy within
-5 minutes of a valid new one. A mismatched pair of one certificate is kept out without holding back the others.
+Caddy picks the pair by SNI. The `cert-reloader` sidecar (`CERT_PAIRS`) judges each pair on its own:
+- The base pair is reloaded within 5 minutes of a valid new one.
+- Another zone's pair is validated alone and staged in `/certs-staged`, an in-memory emptyDir. Only then is the zone's
+  site file (`site-<certificate>.caddy`) activated. A pair that is missing or broken is never staged. The last staged
+  copy stays served, through reloads and Caddy restarts. Before the first good pair, the zone's names get the base pair
+  and a 404.
+- So a missing, stuck or broken `specpulse-ai` never holds back `*.chifor.me`. A broken base pair does block every
+  reload; Caddy then keeps what it has.
+
 `cert-probe` checks the certificate served for every name in `PROBE_SNIS`. Alerts, each naming its certificate or SNI:
-- `EdgeCertNotLoaded` / `EdgeCertReloadFailing`: check the sidecar's logs; a mismatched pair is kept out on purpose.
+- `EdgeCertNotLoaded` (a mounted pair, an absent one included, is not the loaded one) and `EdgeCertReloadFailing`:
+  read the sidecar's log, `kubectl --context admin@ai -n edge logs <pod> -c cert-reloader`. It names the pair, and
+  says whether it is not mounted, does not load, or is staged but has no site file.
 - `EdgeCertExpiringSoon` (the stored certificate) and `EdgeCertServedExpiringSoon` (the served one): under 14 days.
-- `EdgeCertProbeFailing`: the served certificate does not cover the name, or the handshake failed.
+- `EdgeCertProbeFailing`: the served certificate does not cover the name, or the handshake failed. For
+  `specpulse.ai` this is also how an inactive site shows.
 
-**A first issuance in a new zone blocks the proxy.** Until `edge-certificates` is Ready, Flux applies no
-`edge-proxy` change. So issue the Certificate first, and roll the DaemonSet only after `kubectl --context admin@ai
--n edge get certificate specpulse-ai` shows `READY True`. The issuer's Cloudflare token
-(`cert-manager/cloudflare-api-token`) needs DNS edit on the zone, for `_acme-challenge`. If issuance is stuck,
-`kubectl --context admin@ai -n edge describe challenge` names the failing step. Fix it, or take the Certificate out
-of the layer, which also takes its mount out of `daemonset.yaml`.
+**A first issuance in a new zone.** Flux applies the Certificate and the proxy independently, in any order. The proxy
+serves the zone once its pod's reloader finds the Secret. The kubelet fills an optional Secret volume within about a
+minute of the Secret being created, and the reloader then needs one pass, at most 5 minutes. To see where it stands:
+
+```bash
+kubectl --context admin@ai -n edge get certificate specpulse-ai        # READY True: issued
+flux get kustomizations edge-certificates                              # Ready: every Certificate in the layer is
+kubectl --context admin@ai -n edge logs ds/edge-proxy -c cert-reloader | grep specpulse-ai   # staged / activated
+```
+
+The issuer's Cloudflare token (`cert-manager/cloudflare-api-token`) needs DNS edit on the zone, for `_acme-challenge`.
+That is the issuer's own token, not the OpenTofu module's. If issuance is stuck, `kubectl --context admin@ai -n edge
+describe challenge` names the failing step. Fix it. Nothing else waits on it.
+
+**Taking a zone's certificate out (rollback).** Remove the consumers first, then the Certificate. Each step is a
+commit that CI checks:
+1. Phase 4 only: the flip back to `publish: false` (the Cloudflare records, then the tunnel routes). See the
+   specpulse-hosted runbook.
+2. The zone's hosts in `kubernetes/edge/hostnames.yaml`, then `just edge-render`. This removes the site file, the LAN
+   DNS entries and the cluster-access names. Then apply the gateway plan (`--only dns`), since the LAN names are the
+   gateway's.
+3. The pods that alias the names to the VIP (`hostAliases`), and their egress grants to the edge proxy.
+4. The pair in `daemonset.yaml`: its `CERT_PAIRS` entry, its volume and mount, its `PROBE_SNIS` names, and the
+   `kustomization.yaml` site file entry. Also its name in the `EdgeCertExpiringSoon` regex.
+5. The Certificate from `kubernetes/apps/apps/edge/certificates` (Flux prunes it). cert-manager leaves the Secret, so
+   delete it by hand once no pod mounts it.
+
+Steps 2 to 4 roll the DaemonSet, and the new pods have no staged copy. Until step 2 has rolled out, a pod still serves
+its last staged copy for the zone.
 
 ## Inventory notes
 

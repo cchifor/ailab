@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
 """Validate the edge registry and render the edge proxy's Caddyfile from it.
 
-    python3 scripts/edge/render.py            # write the Caddyfile, kubernetes/edge/dns-records.json and lan-hosts.json
-    python3 scripts/edge/render.py --check    # fail if either committed output is stale (CI)
+    python3 scripts/edge/render.py            # write the Caddyfile, its site files, dns-records.json and lan-hosts.json
+    python3 scripts/edge/render.py --check    # fail if any committed output is stale, or a site file is not rendered (CI)
     python3 scripts/edge/render.py --validate # schema only
 
 The registry (kubernetes/edge/hostnames.yaml) and the standard (docs/standards/edge-ingress.md)
@@ -37,6 +37,14 @@ OUTPUT = ROOT / "kubernetes/apps/apps/edge/proxy/Caddyfile"
 DNS_OUTPUT = ROOT / "kubernetes/edge/dns-records.json"  # consumed by kubernetes/infra/cloudflare/dns.tf
 # consumed by the runner roles (ansible/roles/lan_direct_dns): LAN clients that do not use the gateway resolver
 LAN_HOSTS_OUTPUT = ROOT / "kubernetes/edge/lan-hosts.json"
+# Every registry zone other than the default one has its :8443 site in a file of its own beside the Caddyfile,
+# site-<certificate>.caddy (render_sites), read from the ConfigMap at /etc/caddy. The Caddyfile imports
+# STAGED_DIR/sites/*.caddy, where cert-reloader.sh writes a one-line pointer to a zone's site file only once it has
+# validated that zone's pair ON ITS OWN and staged exactly those bytes at STAGED_DIR/<certificate>.pem. So a zone
+# whose pair is missing, stuck or broken is not served, and never stops the default zone's site from loading or
+# renewing (ADR 0040, amendment 2026-12-14; docs/standards/edge-ingress.md, section 6).
+STAGED_DIR = "/certs-staged"
+SITE_IMPORT = f"import {STAGED_DIR}/sites/*.caddy"
 
 AUTHELIA = "authelia.auth.svc.cluster.local:9091"
 PROM_TEXT = "text/plain; version=0.0.4; charset=utf-8"  # Prometheus text exposition format
@@ -693,9 +701,10 @@ def _site_matchers(reg, names, lan, admin, cluster=None):
     return lines
 
 
-def _direct_site(reg, address, cert_dir, names, lan, admin, profile):
-    """One :8443 site block: its certificate pair, the header policy and the handlers of `names`."""
-    o = [f"{address} {{", f"\ttls {cert_dir}/tls.crt {cert_dir}/tls.key", "\timport edge_log"]
+def _direct_site(reg, address, pair, names, lan, admin, profile):
+    """One :8443 site block: its certificate pair (cert file, key file), the header policy and the handlers of
+    `names`."""
+    o = [f"{address} {{", f"\ttls {pair[0]} {pair[1]}", "\timport edge_log"]
     cluster = cluster_tier(reg, profile) if any(reg["hosts"][n].get("cluster_access") for n in names) else None
     o.extend(_site_matchers(reg, names, lan, admin, cluster))
     o.append("\troute {")
@@ -818,17 +827,18 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("}")
     w("")
 
-    # :8443 direct: one site per zone, each serving its zone's certificate pair. The default zone's site is the
-    # catch-all (`https://:8443`: no SNI, or a name no site lists, gets its pair, and an unknown Host its 404); every
-    # other zone's site names its hosts, so Caddy selects that zone's pair by SNI. Routing and trust follow Host
-    # and the TCP peer as before: a Host another site serves is routed there whatever the SNI was.
-    for zone in [reg["zone"]] + sorted(z for z in reg["zones"] if z != reg["zone"]):
-        in_zone = [n for n in names if zone_of(reg, n) == zone]
-        if zone != reg["zone"] and not in_zone:
-            continue
-        cert_dir = reg["zones"][zone]["cert_dir"]
-        addr = "https://:8443" if zone == reg["zone"] else ", ".join(f"https://{fqdn(reg, n)}:8443" for n in in_zone)
-        o.extend(_direct_site(reg, addr, cert_dir, in_zone, lan, admin, profile))
+    # :8443 direct, the default zone: the catch-all site (`https://:8443`: no SNI, or a name no active site lists,
+    # gets its pair, and an unknown Host its 404), reading its pair from its Secret mount as it always has.
+    z = reg["zones"][reg["zone"]]
+    o.extend(_direct_site(reg, "https://:8443", (f"{z['cert_dir']}/tls.crt", f"{z['cert_dir']}/tls.key"),
+                          [n for n in names if zone_of(reg, n) == reg["zone"]], lan, admin, profile))
+    # Every other zone's :8443 site (render_sites) names its hosts, so Caddy selects that zone's pair by SNI; routing
+    # and trust follow Host and the TCP peer as before. It is imported only while its pointer exists (STAGED_DIR).
+    w("# The other registry zones' :8443 sites (site-<certificate>.caddy beside this file): cert-reloader.sh writes")
+    w("# a zone's pointer here only after validating that zone's pair on its own and staging it. Until then the")
+    w("# catch-all site above answers the zone's names, with its own pair and a 404.")
+    w(SITE_IMPORT)
+    w("")
 
     # :8080 tunnel (public hosts only)
     w("http://:8080 {")
@@ -907,6 +917,41 @@ def render(reg: dict, profile: dict | None = None) -> str:
     return "\n".join(o) + "\n"
 
 
+def site_file(reg: dict, zone: str) -> str:
+    return f"site-{reg['zones'][zone]['certificate']}.caddy"
+
+
+def render_sites(reg: dict, profile: dict | None = None) -> dict[str, str]:
+    """{file name: text}: the :8443 site of every registry zone other than the default one that has hosts. Each
+    reads the pair cert-reloader.sh staged for it, and is loaded only through its pointer (SITE_IMPORT)."""
+    lan, admin = source_tiers(reg, profile)
+    names = sorted(reg["hosts"])
+    out = {}
+    for zone in sorted(z for z in reg["zones"] if z != reg["zone"]):
+        in_zone = [n for n in names if zone_of(reg, n) == zone]
+        if not in_zone:
+            continue
+        cert = reg["zones"][zone]["certificate"]
+        pem = f"{STAGED_DIR}/{cert}.pem"
+        o = ["# GENERATED by scripts/edge/render.py from kubernetes/edge/hostnames.yaml. Do not edit:",
+             "# change the registry and run `just edge-render`. Semantics: docs/standards/edge-ingress.md.",
+             f"# The :8443 site of zone {zone}. Its pair is the copy of Certificate {cert} that cert-reloader.sh",
+             f"# validated on its own and staged at {pem} (the certificate, then its key); the Caddyfile",
+             f"# imports this file only through the pointer the reloader writes after that ({SITE_IMPORT})."]
+        if profile:
+            o.append("# TEST PROFILE: backends, auth and source ranges replaced for the docker fixture.")
+        o.append("")
+        o.extend(_direct_site(reg, ", ".join(f"https://{fqdn(reg, n)}:8443" for n in in_zone), (pem, pem),
+                              in_zone, lan, admin, profile))
+        out[site_file(reg, zone)] = "\n".join(o)
+    return out
+
+
+def render_all(reg: dict, profile: dict | None = None) -> str:
+    """The Caddyfile with every site file after it: what Caddy serves once every zone's pair is active."""
+    return render(reg, profile) + "".join(text for _, text in sorted(render_sites(reg, profile).items()))
+
+
 def main(argv=None) -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--registry", type=pathlib.Path, default=REGISTRY)
@@ -935,6 +980,10 @@ def main(argv=None) -> int:
             print(f"{args.test_profile}: a test profile must be a non-empty JSON object", file=sys.stderr)
             return 1
     outputs = [(args.out, render(reg, profile))]
+    sites = render_sites(reg, profile)
+    outputs += [(args.out.parent / name, text) for name, text in sorted(sites.items())]
+    # a site file the registry no longer renders (a zone removed, a certificate renamed) is stale too
+    extra = [p for p in sorted(args.out.parent.glob("site-*.caddy")) if p.name not in sites]
     if args.test_profile is None:  # a fixture render never touches the production DNS file
         outputs.append((args.dns_out, render_dns(reg, registry_text)))
         outputs.append((args.lan_hosts_out, render_lan_hosts(reg)))
@@ -942,7 +991,9 @@ def main(argv=None) -> int:
         stale = [p for p, text in outputs if (p.read_text(encoding="utf-8") if p.exists() else "") != text]
         for p in stale:
             print(f"{p} is stale: run `just edge-render`", file=sys.stderr)
-        if stale:
+        for p in extra:
+            print(f"{p} is not rendered from the registry: run `just edge-render`", file=sys.stderr)
+        if stale or extra:
             return 1
         for p, _ in outputs:
             print(f"{p} is up to date")
@@ -951,6 +1002,9 @@ def main(argv=None) -> int:
         p.parent.mkdir(parents=True, exist_ok=True)
         p.write_text(text, encoding="utf-8", newline="\n")
         print(f"wrote {p}")
+    for p in extra:
+        p.unlink()
+        print(f"removed {p}")
     return 0
 
 

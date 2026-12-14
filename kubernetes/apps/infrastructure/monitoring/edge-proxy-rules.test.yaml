@@ -222,8 +222,9 @@ tests:
               summary: "edge-proxy on edge-proxy-a serves a specpulse-ai certificate other than the mounted one"
               description: >-
                 For an hour the specpulse-ai certificate mounted on edge-proxy-a has
-                not been the one Caddy loaded: a renewal is not being served there. See
-                EdgeCertReloadFailing and the cert-reloader container's log.
+                not been the one Caddy loaded, or its Secret is not mounted at all: a renewal, or a
+                first issuance, is not being served there. See EdgeCertReloadFailing and the
+                cert-reloader container's log.
 
   - interval: 1m
     name: a reloader heartbeat older than 15 minutes pages; a ticking one does not

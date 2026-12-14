@@ -202,10 +202,14 @@ The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-a
      addresses.
    - `just plan` and `just agent-nodes-plan` show no machine-config change (`cluster_hosts` is unchanged).
    - The cert-manager token (`cert-manager/cloudflare-api-token`) must have DNS edit on `specpulse.ai`. If it has not,
-     the first issuance never completes and holds every `edge-proxy` change behind it.
-2. **Certificate first.** After the merge, wait until `kubectl --context admin@ai -n edge get certificate specpulse-ai`
-   shows `READY True`. Only then does Flux roll `edge-proxy` (it `dependsOn` `edge-certificates`). Then run
-   `kubectl --context admin@ai -n edge rollout status ds/edge-proxy`.
+     the first issuance never completes and the two names stay unserved. Nothing else waits on it: `edge-proxy` does
+     not depend on `edge-certificates`, and its pods start without the Secret.
+2. **Certificate.** After the merge, Flux applies `edge-certificates` and `edge-proxy` independently. Run
+   `kubectl --context admin@ai -n edge rollout status ds/edge-proxy`, and check `*.chifor.me` at once:
+   `just edge-smoke` passes for every chifor.me host. Then wait until `kubectl --context admin@ai -n edge get
+   certificate specpulse-ai` shows `READY True`. Within about 6 minutes of that, the log of every pod's reloader shows
+   `staged specpulse-ai` and then `activated the site of specpulse-ai`:
+   `kubectl --context admin@ai -n edge logs <pod> -c cert-reloader`, for each pod of `ds/edge-proxy`.
    - Check the pair from the LAN for both names:
      `openssl s_client -connect 192.168.0.51:443 -servername specpulse.ai </dev/null 2>/dev/null | openssl x509 -noout -issuer -ext subjectAltName -enddate`.
      Expect Let's Encrypt as the issuer and both names in the SAN.

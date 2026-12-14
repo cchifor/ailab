@@ -107,8 +107,9 @@ spec:
             summary: "edge-proxy on {{ $labels.pod }} serves a {{ $labels.certificate }} certificate other than the mounted one"
             description: >-
               For an hour the {{ $labels.certificate }} certificate mounted on {{ $labels.pod }} has
-              not been the one Caddy loaded: a renewal is not being served there. See
-              EdgeCertReloadFailing and the cert-reloader container's log.
+              not been the one Caddy loaded, or its Secret is not mounted at all: a renewal, or a
+              first issuance, is not being served there. See EdgeCertReloadFailing and the
+              cert-reloader container's log.
         - alert: EdgeCertReloaderStale
           expr: time() - edge_cert_reloader_heartbeat_seconds{job="edge-proxy"} > 900
           for: 10m

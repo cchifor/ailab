@@ -424,7 +424,7 @@ class SpecpulseHosts(unittest.TestCase):
                 self.assertNotIn("specpulse-ai", recs)
                 self.assertNotIn("specpulse-ai-auth", recs)
                 self.assertEqual(render.effective_mode(reg, "specpulse-ai"), "tunnel")
-                text = render.render(reg)
+                text = render.render_all(reg)
                 start = text.index("http://:8080 {")
                 tunnel = text[start:text.index("\n}\n", start)]
                 self.assertNotIn("specpulse.ai", tunnel)
@@ -481,8 +481,9 @@ class SpecpulseHosts(unittest.TestCase):
 
 
 class Certificates(unittest.TestCase):
-    """Each registry zone's certificate is issued (before the proxy rolls), mounted where the Caddyfile reads it,
-    reloaded, probed for each name it serves, and alerted on."""
+    """Each registry zone's certificate is issued, mounted where the reloader (and, for the base pair, the Caddyfile)
+    reads it, reloaded, probed for each name it serves, and alerted on; and no other zone's pair can hold back the
+    base pair (*.chifor.me): not its layer, not its mount, not its site."""
 
     def setUp(self):
         self.reg = committed()
@@ -521,16 +522,22 @@ class Certificates(unittest.TestCase):
             names = c["spec"]["dnsNames"]
             for host in self.in_zone(zone):
                 self.assertTrue(host in names or f"*.{host.split('.', 1)[1]}" in names, f"{host} not covered by {names}")
-            # another zone's certificate issues in its own layer, which edge-proxy depends on
+            # another zone's certificate issues in its own layer, which nothing depends on
             self.assertEqual(f.parent.name, "proxy" if zone == self.reg["zone"] else "certificates", zone)
 
-    def test_the_certificate_layer_comes_first(self):
+    def test_the_certificate_layer_is_independent(self):
         layer = yaml.safe_load((ROOT / "kubernetes/apps/clusters/ai/edge-certificates.yaml").read_text(encoding="utf-8"))
         self.assertEqual(layer["spec"]["path"], "./kubernetes/apps/apps/edge/certificates")
         self.assertIs(layer["spec"]["wait"], True)
         self.assertEqual({d["name"] for d in layer["spec"]["dependsOn"]}, {"apps", "cert-manager-config"})
         proxy = yaml.safe_load((ROOT / "kubernetes/apps/clusters/ai/edge-proxy.yaml").read_text(encoding="utf-8"))
-        self.assertIn("edge-certificates", {d["name"] for d in proxy["spec"]["dependsOn"]})
+        self.assertEqual({d["name"] for d in proxy["spec"]["dependsOn"]}, {"apps"})
+        # nothing waits for a first issuance in another zone: no Flux Kustomization depends on this layer
+        for f in sorted((ROOT / "kubernetes/apps/clusters/ai").glob("*.yaml")):
+            for d in yaml.safe_load_all(f.read_text(encoding="utf-8")):
+                if isinstance(d, dict) and d.get("kind") == "Kustomization":
+                    deps = {x.get("name") for x in (d.get("spec") or {}).get("dependsOn") or []}
+                    self.assertNotIn("edge-certificates", deps, f.name)
         d = ROOT / "kubernetes/apps/apps/edge/certificates"
         kz = yaml.safe_load((d / "kustomization.yaml").read_text(encoding="utf-8"))
         self.assertEqual(sorted(kz["resources"]), sorted(p.name for p in d.glob("*.yaml") if p.name != "kustomization.yaml"))
@@ -538,20 +545,87 @@ class Certificates(unittest.TestCase):
     def test_every_zone_pair_is_mounted_and_reloaded(self):
         volumes = {v["name"]: v for v in self.pod["volumes"]}
         by_secret = {v["secret"]["secretName"]: n for n, v in volumes.items() if "secret" in v}
-        self.assertEqual(set(self.env("cert-reloader")["CERT_PAIRS"].split()),
+        reloader = self.env("cert-reloader")
+        self.assertEqual(set(reloader["CERT_PAIRS"].split()),
                          {f"{z['certificate']}={z['cert_dir']}" for z in self.reg["zones"].values()})
+        base = self.reg["zones"][self.reg["zone"]]["certificate"]
+        self.assertEqual(reloader["BASE_CERTIFICATE"], base)
+        self.assertEqual(reloader["STAGED_DIR"], render.STAGED_DIR)
+        caddyfile = render.OUTPUT.read_text(encoding="utf-8")
+        sites = render.render_sites(self.reg)
         for zone, z in self.reg["zones"].items():
             vol = by_secret[f"{z['certificate']}-tls"]
             self.assertEqual(volumes[vol]["secret"].get("defaultMode"), 0o440, zone)
             self.assertNotIn("items", volumes[vol]["secret"], zone)  # the whole Secret: a renewal swaps both files
-            for c in ("caddy", "cert-reloader"):
-                mounts = {m["name"]: m for m in self.containers[c]["volumeMounts"]}
-                self.assertEqual(mounts[vol]["mountPath"], z["cert_dir"], (zone, c))
-                self.assertIs(mounts[vol]["readOnly"], True, (zone, c))
-                self.assertNotIn("subPath", mounts[vol], (zone, c))
-            # the probe reads what Caddy serves, never the files
-            self.assertNotIn(vol, {m["name"] for m in self.containers["cert-probe"]["volumeMounts"]})
-            self.assertIn(f"\ttls {z['cert_dir']}/tls.crt {z['cert_dir']}/tls.key\n", render.OUTPUT.read_text(encoding="utf-8"))
+            mounted_in = {c for c, spec in self.containers.items() if vol in {m["name"] for m in spec["volumeMounts"]}}
+            for c in mounted_in:
+                m = next(m for m in self.containers[c]["volumeMounts"] if m["name"] == vol)
+                self.assertEqual(m["mountPath"], z["cert_dir"], (zone, c))
+                self.assertIs(m["readOnly"], True, (zone, c))
+                self.assertNotIn("subPath", m, (zone, c))
+            if zone == self.reg["zone"]:
+                # the base pair: required, and read by Caddy from its mount, as it always was
+                self.assertNotIn("optional", volumes[vol]["secret"])
+                self.assertEqual(mounted_in, {"caddy", "cert-reloader"})
+                self.assertIn(f"\ttls {z['cert_dir']}/tls.crt {z['cert_dir']}/tls.key\n", caddyfile)
+            else:
+                # another zone's pair: optional, read only by the reloader; Caddy reads the staged copy, from the
+                # zone's own site file, which the Caddyfile does not contain
+                self.assertIs(volumes[vol]["secret"].get("optional"), True, zone)
+                self.assertEqual(mounted_in, {"cert-reloader"}, zone)
+                self.assertNotIn(z["cert_dir"], caddyfile, zone)
+                pem = f"{render.STAGED_DIR}/{z['certificate']}.pem"
+                self.assertIn(f"\ttls {pem} {pem}\n", sites[render.site_file(self.reg, zone)], zone)
+                for host in self.in_zone(zone):
+                    self.assertNotIn(f"https://{host}:8443", caddyfile, host)
+        # the staged copies: in memory (private keys), read-only for Caddy, never in the probe
+        self.assertEqual(volumes["certs-staged"], {"name": "certs-staged",
+                                                   "emptyDir": {"medium": "Memory", "sizeLimit": "1Mi"}})
+        staged = {c: next((m for m in spec["volumeMounts"] if m["name"] == "certs-staged"), None)
+                  for c, spec in self.containers.items()}
+        self.assertEqual(staged["caddy"], {"name": "certs-staged", "mountPath": render.STAGED_DIR, "readOnly": True})
+        self.assertEqual(staged["cert-reloader"], {"name": "certs-staged", "mountPath": render.STAGED_DIR})
+        self.assertIsNone(staged["cert-probe"])
+        # the probe reads what Caddy serves, never the files
+        self.assertEqual({m["name"] for m in self.containers["cert-probe"]["volumeMounts"]}, {"caddyfile", "config"})
+
+    def test_other_zones_are_imported_only_through_the_staged_pointers(self):
+        caddyfile = render.OUTPUT.read_text(encoding="utf-8")
+        self.assertEqual(caddyfile.count("\nimport "), 1)
+        self.assertIn(f"\n{render.SITE_IMPORT}\n", caddyfile)  # top level, a glob: no pointer, no site
+        self.assertTrue(render.SITE_IMPORT.endswith("/sites/*.caddy"))
+        # the site files are generated, current, in the ConfigMap, and nothing else in the directory is a site
+        d = render.OUTPUT.parent
+        sites = render.render_sites(self.reg)
+        self.assertEqual(set(sites), {render.site_file(self.reg, z) for z in self.reg["zones"] if z != self.reg["zone"]})
+        self.assertEqual({p.name for p in d.glob("site-*.caddy")}, set(sites))
+        for name, text in sites.items():
+            self.assertEqual((d / name).read_text(encoding="utf-8"), text, f"run `just edge-render` and commit {name}")
+            self.assertNotIn("\nimport /", text)  # a site imports snippets only, never another file
+        kz = yaml.safe_load((d / "kustomization.yaml").read_text(encoding="utf-8"))
+        gen = next(g for g in kz["configMapGenerator"] if g["name"] == "edge-proxy-caddy")
+        self.assertEqual(set(gen["files"]), {"Caddyfile", "cert-reloader.sh", "cert-probe.sh", *sites})
+        # the reloader activates exactly these: a pointer to SITES_SRC/site-<certificate>.caddy, SITES_SRC being
+        # where the ConfigMap is mounted
+        script = (d / "cert-reloader.sh").read_text(encoding="utf-8")
+        self.assertIn('SITES_SRC="${SITES_SRC:-/etc/caddy}"', script)
+        self.assertIn('echo "import $SITES_SRC/site-$cert.caddy"', script)
+        mounts = {m["name"]: m["mountPath"] for m in self.containers["cert-reloader"]["volumeMounts"]}
+        self.assertEqual(mounts["caddyfile"], "/etc/caddy")
+
+    def test_check_refuses_a_site_file_the_registry_does_not_render(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as d:
+            d = pathlib.Path(d)
+            args = ["--out", str(d / "Caddyfile"), "--dns-out", str(d / "dns.json"),
+                    "--lan-hosts-out", str(d / "lan.json")]
+            self.assertEqual(render.main(args), 0)
+            self.assertEqual(render.main(args + ["--check"]), 0)
+            (d / "site-retired.caddy").write_text("https://old.example:8443 {\n}\n", encoding="utf-8")
+            self.assertEqual(render.main(args + ["--check"]), 1)
+            self.assertEqual(render.main(args), 0)  # a render removes it
+            self.assertFalse((d / "site-retired.caddy").exists())
+            self.assertEqual(render.main(args + ["--check"]), 0)
 
     def test_every_certificate_is_probed_by_the_names_it_serves(self):
         snis = self.env("cert-probe")["PROBE_SNIS"].split()
@@ -687,7 +761,8 @@ class DnsRecords(unittest.TestCase):
                                   "--dns-out", str(d / "dns.json")])
                 self.assertEqual(rc, 1, bad)
             (d / "p.json").write_text('{"allow": []}', encoding="utf-8")
-            with mock.patch.object(render, "render", lambda reg, profile: "# fixture\n"):
+            with mock.patch.object(render, "render", lambda reg, profile: "# fixture\n"), \
+                    mock.patch.object(render, "render_sites", lambda reg, profile: {}):
                 rc = render.main(["--test-profile", str(d / "p.json"), "--out", str(d / "Caddyfile"),
                                   "--dns-out", str(d / "dns.json")])
             self.assertEqual(rc, 0)
@@ -922,18 +997,23 @@ class Rendering(unittest.TestCase):
     def setUp(self):
         self.reg = committed()
         self.text = render.render(self.reg)
+        self.full = render.render_all(self.reg)  # with every site file: what Caddy serves once every pair is staged
 
     def test_deterministic(self):
         self.assertEqual(self.text, render.render(committed()))
+        self.assertEqual(self.full, render.render_all(committed()))
 
     def test_committed_caddyfile_is_current(self):
         self.assertEqual(render.OUTPUT.read_text(encoding="utf-8"), self.text,
                          "run `just edge-render` and commit the Caddyfile")
+        for name, text in render.render_sites(self.reg).items():
+            self.assertEqual((render.OUTPUT.parent / name).read_text(encoding="utf-8"), text,
+                             f"run `just edge-render` and commit {name}")
 
     def site(self, header):
-        start = self.text.index(header)
-        end = self.text.index("\n}\n", start)
-        return self.text[start:end]
+        start = self.full.index(header)
+        end = self.full.index("\n}\n", start)
+        return self.full[start:end]
 
     def test_tunnel_listener_has_no_private_or_unknown_backends(self):
         reg = copy.deepcopy(self.reg)
@@ -980,7 +1060,7 @@ class Rendering(unittest.TestCase):
     def test_trust_rules_use_the_tcp_peer(self):
         self.assertIn("@not_lan not remote_ip ", self.text)
         self.assertIn("@not_admin not remote_ip ", self.text)
-        self.assertNotIn("client_ip ", self.text.replace("{client_ip}", ""))
+        self.assertNotIn("client_ip ", self.full.replace("{client_ip}", ""))
 
     def test_source_tiers(self):
         import ipaddress
@@ -1057,13 +1137,18 @@ class Rendering(unittest.TestCase):
         reg = zoned(committed())
         zoned(reg, hid="ex-auth", name="auth")
         text = render.render(reg)
-        self.assertIn("https://example.net:8443, https://auth.example.net:8443 {\n\ttls /certs-example/tls.crt "
-                      "/certs-example/tls.key\n", text)
+        sites = render.render_sites(reg)
+        self.assertEqual(set(sites), {"site-certs-example.caddy", "site-specpulse-ai.caddy"})
+        site = sites["site-certs-example.caddy"]
+        self.assertIn("https://example.net:8443, https://auth.example.net:8443 {\n\ttls /certs-staged/certs-example.pem "
+                      "/certs-staged/certs-example.pem\n", site)
+        for host in ("example.net", "auth.example.net"):  # the Caddyfile itself has no :8443 site for the zone
+            self.assertNotIn(f"https://{host}:8443", text)
+        self.assertNotIn("/certs-example/", text + site)  # nor does anything Caddy reads name its mount
         default = text[text.index("https://:8443 {"):]
         default = default[:default.index("\n}\n")]
         self.assertIn("\ttls /certs/tls.crt /certs/tls.key\n", default)
-        self.assertNotIn("example.net", default)
-        other = text[text.index("https://example.net:8443"):]
+        other = site[site.index("https://example.net:8443"):]
         other = other[:other.index("\n}\n")]
         self.assertNotIn("chifor.me", other)
         for hdr in render.STRIP_ALWAYS + render.STRIP_DIRECT:
@@ -1074,13 +1159,14 @@ class Rendering(unittest.TestCase):
         reg = committed()
         reg["zones"]["example.net"] = {"cert_dir": "/certs-example", "certificate": "example"}
         self.assertEqual(render.render(reg), self.text)
+        self.assertEqual(render.render_sites(reg), render.render_sites(committed()))
 
     def test_unpublished_hosts_are_unknown_on_the_tunnel_listener(self):
         reg = zoned(committed(), publish=False)
         for force in (False, True):
             for default in ("tunnel", "direct"):
                 reg["force_tunnel"], reg["edge_default"] = force, default
-                text = render.render(reg)
+                text = render.render_all(reg)
                 start = text.index("http://:8080 {")
                 tunnel = text[start:text.index("\n}\n", start)]
                 self.assertNotIn("example.net", tunnel)

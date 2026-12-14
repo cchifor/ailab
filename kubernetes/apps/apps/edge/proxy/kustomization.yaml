@@ -17,5 +17,8 @@ configMapGenerator:
     namespace: edge
     files:
       - Caddyfile
+      # every other registry zone's :8443 site, generated beside the Caddyfile; served only once cert-reloader.sh
+      # has staged that zone's pair (scripts/edge/render.py, render_sites)
+      - site-specpulse-ai.caddy
       - cert-reloader.sh
       - cert-probe.sh

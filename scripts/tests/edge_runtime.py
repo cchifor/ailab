@@ -20,8 +20,10 @@ and Authelia a stand-in (allow / deny / anonymous) that reports the headers it r
 Three registry variants run: AS COMMITTED (every host tunnel-mode), DIRECT (edge_default direct, a
 synthetic private host, vault's /admin made private) and FORCED (edge_default direct under
 force_tunnel), so both modes, both global switches and the private rules are exercised whatever the
-rollout phase. Each registry zone's certificate pair is mounted where the DaemonSet mounts it, so
-SNI selection is real. The certificate reloader and log redaction are tested last, after the
+rollout phase. Each registry zone's certificate pair is mounted where the DaemonSet mounts it, and the
+certificate reloader runs beside Caddy as in the pod (it stages and activates the other zones' sites), so
+SNI selection is real. The reloader's own cases (renewals, broken and missing pairs, a cold start without
+another zone's Secret, a Caddy restart on the staged copies) and log redaction are tested last, after the
 failure cases that make Caddy write error logs.
 
 NOT covered here, by construction: Kubernetes NetworkPolicy (docker networks do not apply it).
@@ -244,13 +246,24 @@ class Fixture:
         import ssl
         return hashlib.sha256(ssl.PEM_cert_to_DER_cert((self.work / subdir / "tls.crt").read_text())).hexdigest()
 
-    def start_proxy(self, caddyfile: str):
+    def start_proxy(self, reg: dict, reloader: bool = True):
+        """A fresh proxy (a new pod: its staged copies start empty) on the config rendered from `reg`: the Caddyfile
+        and the site files in /etc/caddy, as the ConfigMap mounts them. With `reloader`, cert-reloader.sh runs beside
+        Caddy as in the pod, and this returns once it has loaded the base pair and staged and activated every other
+        zone whose pair is mounted."""
         docker("rm", "-f", f"{P}-proxy", check=False)
-        (self.work / "Caddyfile").write_text(caddyfile, encoding="utf-8")
+        etc, staged = self.work / "etc", self.work / "staged"
+        for d in (etc, staged):
+            shutil.rmtree(d, ignore_errors=True)
+            d.mkdir()
+        (etc / "Caddyfile").write_text(render.render(reg, PROFILE), encoding="utf-8")
+        self.sites = render.render_sites(reg, PROFILE)
+        for name, text in self.sites.items():
+            (etc / name).write_text(text, encoding="utf-8")
         docker("create", *labels(), *user_args(), "--name", f"{P}-proxy", "--network", f"{P}-trusted",
                "--ip", PROXY_IP["trusted"], "--network-alias", "edgeproxy",
                "-e", "XDG_DATA_HOME=/config/data", "-e", "XDG_CONFIG_HOME=/config",
-               "-v", f"{self.work / 'Caddyfile'}:/etc/caddy/Caddyfile:ro",
+               "-v", f"{etc}:/etc/caddy:ro", "-v", f"{staged}:{render.STAGED_DIR}",
                *[a for subdir, mount, _ in self.zone_certs.values() for a in ("-v", f"{self.work / subdir}:{mount}:ro")],
                "-v", f"{self.work / 'config'}:/config",
                "-v", f"{self.work / 'openbao-ca'}:/openbao-ca:ro",
@@ -261,7 +274,15 @@ class Fixture:
             if net in PROXY_IP:
                 args += ["--ip", PROXY_IP[net]]
             docker(*args, f"{P}-{net}", f"{P}-proxy")
+        (self.work / "config" / "reloader" / "metrics").unlink(missing_ok=True)
         docker("start", f"{P}-proxy")
+        self.wait_up()
+        if reloader:
+            self.start_reloader()
+            if not wait_for(self.reloader_settled, 30):
+                raise RuntimeError("the reloader did not settle:\n" + reloader_metrics(self))
+
+    def wait_up(self):
         deadline = time.monotonic() + 30
         while time.monotonic() < deadline:
             r = self.request("trusted", [{"id": "up", "port": 8082, "host": "x", "target": "/healthz"}])
@@ -269,6 +290,30 @@ class Fixture:
                 return
             time.sleep(0.5)
         raise RuntimeError("proxy did not come up:\n" + docker("logs", f"{P}-proxy", check=False).stderr[-3000:])
+
+    def start_reloader(self):
+        """cert-reloader.sh with the DaemonSet's env (one pass a second), in the proxy's container: the same files,
+        the same uid, the same admin API on localhost, as the sidecar has in the pod."""
+        env = daemonset_env("cert-reloader")
+        args = [a for k in ("CERT_PAIRS", "BASE_CERTIFICATE", "STAGED_DIR") for a in ("-e", f"{k}={env[k]}")]
+        docker("exec", "-d", "-e", "RELOAD_INTERVAL=1", *args, f"{P}-proxy", "sh", "/reloader.sh")
+
+    def mounted(self, cert):
+        d = self.work / self.zone_certs[cert][0]
+        return (d / "tls.crt").exists() and (d / "tls.key").exists()
+
+    def active(self, cert):
+        return (self.work / "staged" / "sites" / f"{cert}.caddy").exists()
+
+    def reloader_settled(self):
+        """Every mounted pair loaded, and the site of every other zone whose pair is mounted active."""
+        m = reloader_metrics(self)
+        for cert, _ in cert_pairs():
+            if self.mounted(cert) and f'edge_cert_files_not_loaded{{certificate="{cert}"}} 0' not in m:
+                return False
+            if f"site-{cert}.caddy" in self.sites and self.mounted(cert) and not self.active(cert):
+                return False
+        return "edge_cert_reloads_total 0" not in m
 
     def request(self, source, cases):
         net = "trusted" if source in ("excluded", "automation") else source
@@ -779,10 +824,13 @@ def check(label, ok, detail=""):
 
 
 def served_fingerprint(sni="router.chifor.me"):
+    """The SHA-256 of the certificate the proxy serves for `sni`, lowercase hex as Fixture.fingerprint() writes it
+    ("" when no handshake)."""
     r = docker("run", "--rm", *labels(), "--network", f"{P}-trusted", "--entrypoint", "sh", probe_image(), "-c",
                f"echo | openssl s_client -connect {PROXY_IP['trusted']}:8443 -servername {sni} 2>/dev/null "
                "| openssl x509 -noout -fingerprint -sha256", check=False)
-    return r.stdout.strip()
+    out = r.stdout.strip()
+    return out.split("=", 1)[1].replace(":", "").lower() if "=" in out else ""
 
 
 def reloader_metrics(fx):
@@ -853,62 +901,151 @@ def check_probe_refuses_an_uncovered_name(fx):
     return check("cert-probe fails a name the served certificate does not cover", ok)
 
 
-def check_reloader(fx):
-    """First pass loads what it finds; a mismatched or malformed pair is kept out and counted; a
-    valid renewal is served after the bad one is repaired."""
+def renew(fx, cert, tag, mismatched=False):
+    """Write a new pair for `cert` into its mounted directory (a mismatched one: a new certificate on the old key);
+    returns the new certificate's fingerprint."""
+    subdir, _mount, names = fx.zone_certs[cert]
+    src = f"{subdir}-{tag}"
+    fx.make_cert(src, names[0], sans=names[1:], key_from=subdir if mismatched else None)
+    for f in (("tls.crt",) if mismatched else ("tls.key", "tls.crt")):
+        shutil.copy(fx.work / src / f, fx.work / subdir / f)
+    return fx.fingerprint(src)
+
+
+def remove_pair(fx, cert):
+    """The Secret deleted, or never created (an optional mount): an empty directory."""
+    for f in ("tls.crt", "tls.key"):
+        (fx.work / fx.zone_certs[cert][0] / f).unlink(missing_ok=True)
+
+
+def gauge(fx, cert, value):
+    return f'edge_cert_files_not_loaded{{certificate="{cert}"}} {value}' in reloader_metrics(fx)
+
+
+def site_responses(fx, reg, label):
+    """A request to each zone's hosts: (chifor.me answered by its backend, specpulse.ai's app, auth.specpulse.ai's
+    discovery), as {id: result}."""
+    cases = [direct(f"{label}-router", "router.chifor.me"), direct(f"{label}-sp", SP, "/login"),
+             direct(f"{label}-spa", SPA, DISCOVERY)]
+    return {r["id"]: r for r in fx.request("trusted", cases)}
+
+
+def check_reloader(fx, reg):
+    """The reloader on a fresh proxy. Its first pass loads what it finds (a renewal that landed before it started
+    included) and activates the other zones; a mismatched or malformed pair is kept out and counted; and every pair
+    is judged ALONE: a broken or missing specpulse.ai pair never holds back a *.chifor.me renewal (exact served
+    fingerprints), and keeps its last staged copy served; a Caddy restart starts on the staged copies."""
     failures = []
+    others = [c for c, _ in cert_pairs() if c != "edge-wildcard"]
+    fx.start_proxy(reg, reloader=False)
+    failures += check("without the reloader, no other zone's site is active",
+                      all(not fx.active(c) for c in others)
+                      and served_fingerprint(SP) == CERT_SHA["edge-wildcard"])
     # a renewal that lands BEFORE the reloader starts must still be loaded on its first pass
-    before = served_fingerprint()
-    fx.make_cert("early", "*.chifor.me")
-    for f in ("tls.key", "tls.crt"):
-        shutil.copy(fx.work / "early" / f, fx.work / "certs" / f)
-    pairs = " ".join(f"{c}={d}" for c, d in cert_pairs())
-    docker("exec", "-d", "-e", "RELOAD_INTERVAL=1", "-e", f"CERT_PAIRS={pairs}", f"{P}-proxy", "sh", "/reloader.sh")
+    early = renew(fx, "edge-wildcard", "early")
+    fx.start_reloader()
     failures += check("reloader first pass loads a pair that changed before it started",
-                      wait_for(lambda: served_fingerprint() not in ("", before)))
+                      wait_for(lambda: served_fingerprint() == early))
+    failures += check("reloader first pass stages and activates every other zone's pair",
+                      wait_for(fx.reloader_settled)
+                      and all(served_fingerprint(n) == CERT_SHA[c] for c in others for n in fx.zone_certs[c][2]))
     failures += check("reloader heartbeat and a loaded gauge per certificate exported",
-                      wait_for(lambda: all(f'edge_cert_files_not_loaded{{certificate="{c}"}} 0' in reloader_metrics(fx)
-                                           for c, _ in cert_pairs())
-                               and "edge_cert_reloader_heartbeat_seconds" in reloader_metrics(fx)))
+                      all(gauge(fx, c, 0) for c, _ in cert_pairs())
+                      and "edge_cert_reloader_heartbeat_seconds" in reloader_metrics(fx))
     failures += check("/reloader-metrics scrapes like Prometheus",
                       *scrape(fx, "/reloader-metrics", "edge_cert_reloader_heartbeat_seconds"))
     loaded = served_fingerprint()
-    # a mismatched pair (new cert, old key): never loaded, counted, flagged not-loaded
-    fx.make_cert("bad", "*.chifor.me", key_from="certs")
-    shutil.copy(fx.work / "bad" / "tls.crt", fx.work / "certs" / "tls.crt")
+    # the base pair: a mismatched pair (new cert, old key) is never loaded, counted, flagged not-loaded
+    renew(fx, "edge-wildcard", "bad", mismatched=True)
     failures += check("mismatched pair kept out and flagged",
-                      wait_for(lambda: 'edge_cert_files_not_loaded{certificate="edge-wildcard"} 1' in reloader_metrics(fx)
-                               and "edge_cert_invalid_total 0" not in reloader_metrics(fx))
+                      wait_for(lambda: gauge(fx, "edge-wildcard", 1) and "edge_cert_invalid_total 0" not in reloader_metrics(fx))
                       and served_fingerprint() == loaded)
-    # a malformed pair: garbage PEM
     (fx.work / "certs" / "tls.crt").write_text("-----BEGIN CERTIFICATE-----\nnot base64\n-----END CERTIFICATE-----\n")
     time.sleep(4)
     failures += check("malformed pair kept out", served_fingerprint() == loaded)
-    # repaired with a valid renewal: served
-    fx.make_cert("good", "*.chifor.me")
-    for f in ("tls.key", "tls.crt"):
-        shutil.copy(fx.work / "good" / f, fx.work / "certs" / f)
+    good = renew(fx, "edge-wildcard", "good")
     failures += check("valid renewal served after repair",
-                      wait_for(lambda: served_fingerprint() not in ("", loaded))
-                      and wait_for(lambda: 'edge_cert_files_not_loaded{certificate="edge-wildcard"} 0' in reloader_metrics(fx)))
-    # every other zone's pair renews on its own: served for its names, the wildcard untouched
-    for cert, (subdir, _mount, names) in fx.zone_certs.items():
+                      wait_for(lambda: served_fingerprint() == good) and wait_for(lambda: gauge(fx, "edge-wildcard", 0)))
+    for cert in others:
+        names = fx.zone_certs[cert][2]
+        kept = served_fingerprint(names[0])
+        # 1. its pair broken (mismatched): kept out, flagged for it only, its staged copy still served
+        renew(fx, cert, "bad", mismatched=True)
+        failures += check(f"a mismatched {cert} pair is kept out and flagged for {cert} only",
+                          wait_for(lambda: gauge(fx, cert, 1) and gauge(fx, "edge-wildcard", 0))
+                          and all(served_fingerprint(n) == kept for n in names))
+        # 2. ... and a wildcard renewal is served meanwhile: exactly the new wildcard, exactly the kept copy
+        w1 = renew(fx, "edge-wildcard", f"while-{cert}-broken")
+        failures += check(f"a wildcard renewal is served while the {cert} pair is broken",
+                          wait_for(lambda: served_fingerprint() == w1) and wait_for(lambda: gauge(fx, "edge-wildcard", 0))
+                          and served_fingerprint("edge-canary.chifor.me") == w1
+                          and all(served_fingerprint(n) == kept for n in names) and gauge(fx, cert, 1),
+                          f"wildcard {served_fingerprint()[:12]} (want {w1[:12]}), {cert} {served_fingerprint(names[0])[:12]} "
+                          f"(want {kept[:12]})")
+        # 3. its Secret gone: the same, and the absence is not an invalid pair
+        remove_pair(fx, cert)
+        time.sleep(3)  # let a pass that read the broken pair before the removal finish counting it
+        invalid = re.search(r"^edge_cert_invalid_total (\d+)$", reloader_metrics(fx), re.M).group(1)
+        w2 = renew(fx, "edge-wildcard", f"while-{cert}-missing")
+        failures += check(f"a wildcard renewal is served while the {cert} pair is missing",
+                          wait_for(lambda: served_fingerprint() == w2) and wait_for(lambda: gauge(fx, "edge-wildcard", 0))
+                          and all(served_fingerprint(n) == kept for n in names) and gauge(fx, cert, 1)
+                          and f"edge_cert_invalid_total {invalid}\n" in reloader_metrics(fx))
+        # 4. Caddy restarts (a liveness kill: the pod's emptyDirs survive) with the Secret still missing: it starts
+        #    on the staged copy, the site active, and the wildcard as mounted
+        docker("restart", "-t", "2", f"{P}-proxy")
+        fx.wait_up()
+        failures += check(f"a Caddy restart serves the staged {cert} copy while its Secret is missing",
+                          served_fingerprint() == w2 and all(served_fingerprint(n) == kept for n in names))
+        fx.start_reloader()
+        # 5. repaired: the renewal is staged and served for each of its names, the wildcard unchanged
+        fresh = renew(fx, cert, "good")
+        failures += check(f"a {cert} renewal is served for each of its names, the wildcard unchanged",
+                          wait_for(lambda: all(served_fingerprint(n) == fresh for n in names))
+                          and wait_for(lambda: gauge(fx, cert, 0)) and served_fingerprint() == w2)
+        CERT_SHA[cert] = fresh
+    CERT_SHA["edge-wildcard"] = served_fingerprint()
+    return failures
+
+
+def check_cold_start(fx, reg):
+    """A pod that starts before another zone's first issuance (its optional Secret absent): *.chifor.me is served
+    on its own pair, the other zone's names get the catch-all's pair and a 404, a wildcard renewal is served, and
+    the zone's site comes up by itself once its Secret appears."""
+    failures = []
+    for cert, _ in cert_pairs():
         if cert == "edge-wildcard":
             continue
-        wildcard, before = served_fingerprint(), served_fingerprint(names[0])
-        fx.make_cert(f"{subdir}-bad", names[0], key_from=subdir, sans=names[1:])
-        shutil.copy(fx.work / f"{subdir}-bad" / "tls.crt", fx.work / subdir / "tls.crt")
-        failures += check(f"a mismatched {cert} pair is kept out and flagged for {cert} only",
-                          wait_for(lambda: f'edge_cert_files_not_loaded{{certificate="{cert}"}} 1' in reloader_metrics(fx)
-                                   and 'edge_cert_files_not_loaded{certificate="edge-wildcard"} 0' in reloader_metrics(fx))
-                          and served_fingerprint(names[0]) == before and served_fingerprint() == wildcard)
-        fx.make_cert(f"{subdir}-good", names[0], sans=names[1:])
-        for f in ("tls.key", "tls.crt"):
-            shutil.copy(fx.work / f"{subdir}-good" / f, fx.work / subdir / f)
-        failures += check(f"a {cert} renewal is served for each of its names, the wildcard unchanged",
-                          wait_for(lambda: all(served_fingerprint(n) not in ("", before) for n in names))
-                          and wait_for(lambda: f'edge_cert_files_not_loaded{{certificate="{cert}"}} 0' in reloader_metrics(fx))
-                          and served_fingerprint() == wildcard)
+        names = fx.zone_certs[cert][2]
+        remove_pair(fx, cert)
+        try:
+            fx.start_proxy(reg)  # waits for the base pair only: this zone's is not mounted
+        except RuntimeError as e:
+            failures += check(f"cold start without the {cert} Secret: the reloader loads the base pair", False,
+                              str(e)[-300:])
+            continue
+        wild = served_fingerprint()
+        failures += check(f"cold start without the {cert} Secret: *.chifor.me served on its own pair",
+                          wild == fx.fingerprint("certs") and served_fingerprint("edge-canary.chifor.me") == wild)
+        got = site_responses(fx, reg, f"cold-{cert}")
+        failures += check(f"cold start without the {cert} Secret: chifor.me answered, the zone's names refused",
+                          not expect(got.get(f"cold-{cert}-router", {}), 200, reg["hosts"]["router"]["backend"]["url"])
+                          and not not_backend(got.get(f"cold-{cert}-sp", {}), 404)
+                          and not not_backend(got.get(f"cold-{cert}-spa", {}), 404)
+                          and all(served_fingerprint(n) == wild for n in names) and not fx.active(cert)
+                          and gauge(fx, cert, 1) and gauge(fx, "edge-wildcard", 0)
+                          and "edge_cert_invalid_total 0\n" in reloader_metrics(fx),
+                          json.dumps({k: v.get("status") for k, v in got.items()}))
+        w = renew(fx, "edge-wildcard", f"cold-{cert}")
+        failures += check(f"cold start without the {cert} Secret: a wildcard renewal is served",
+                          wait_for(lambda: served_fingerprint() == w) and wait_for(lambda: gauge(fx, "edge-wildcard", 0)))
+        first = renew(fx, cert, "first-issuance")
+        app = reg["hosts"]["specpulse-ai"]["backend"]["url"]
+        failures += check(f"the {cert} Secret appears: its site comes up on its own pair",
+                          wait_for(lambda: fx.active(cert) and all(served_fingerprint(n) == first for n in names), 30)
+                          and wait_for(lambda: gauge(fx, cert, 0)) and served_fingerprint() == w
+                          and not expect(site_responses(fx, reg, f"up-{cert}").get(f"up-{cert}-sp", {}), 200, app))
+        CERT_SHA[cert], CERT_SHA["edge-wildcard"] = first, w
     return failures
 
 
@@ -931,17 +1068,17 @@ def main() -> int:
     try:
         fx.up()
         print(f"edge runtime fixture {RUN}: registry as committed")
-        fx.start_proxy(render.render(reg, PROFILE))
+        fx.start_proxy(reg)
         failures += run_suite(fx, "committed", suite_committed(reg))
         failures += run_suite(fx, "specpulse", suite_specpulse(reg))
         print("edge runtime fixture: edge_default direct, a private host, vault /admin private")
-        fx.start_proxy(render.render(variant_direct(reg), PROFILE))
+        fx.start_proxy(variant_direct(reg))
         failures += run_suite(fx, "direct", suite_direct(variant_direct(reg)))
         print("edge runtime fixture: edge_default direct under force_tunnel")
-        fx.start_proxy(render.render(variant_forced(reg), PROFILE))
+        fx.start_proxy(variant_forced(reg))
         failures += run_suite(fx, "forced", suite_forced(variant_forced(reg)))
         print("edge runtime fixture: failures (auth service and upstreams down) and log redaction")
-        fx.start_proxy(render.render(reg, PROFILE))
+        fx.start_proxy(reg)
         docker("stop", f"{P}-auth")
         docker("stop", f"{P}-echo")
         failures += run_suite(fx, "fail", failure_cases())
@@ -958,7 +1095,8 @@ def main() -> int:
         failures += check("the error log was exercised", '"logger":"http.log.error' in text)
         failures += check_probe(fx)
         failures += check_probe_refuses_an_uncovered_name(fx)
-        failures += check_reloader(fx)
+        failures += check_reloader(fx, reg)
+        failures += check_cold_start(fx, reg)
     finally:
         if failures:
             print(fx.logs()[-4000:])

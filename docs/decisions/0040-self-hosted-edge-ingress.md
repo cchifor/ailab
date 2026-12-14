@@ -114,8 +114,10 @@ The registry had three limits:
   which remain the Caddy matcher names, the `dns-records.json` keys and the OpenTofu addresses. Two optional fields
   place a host: `zone` (default: the registry's `zone`, `chifor.me`) and `name` (default: the id; `@` is the apex).
   Every resolved name is unique.
-  - The default zone keeps the catch-all site `https://:8443`. Each other zone is a named site with its own `tls`
-    pair, so Caddy picks the pair by SNI while routing and trust still follow Host.
+  - The default zone keeps the catch-all site `https://:8443` in the Caddyfile. Each other zone is a named site with
+    its own `tls` pair, so Caddy picks the pair by SNI while routing and trust still follow Host. That site is a file
+    of its own, `site-<certificate>.caddy`, which Caddy loads only once its pair has been validated and staged (see
+    Certificates).
   - `direct_target` (`chifor.me`, the DDNS-kept name) is the CNAME target of every direct host, in every zone. A
     direct host at a zone apex would otherwise be a CNAME to itself. The renderer refuses a host at that name, and the
     module refuses a CNAME to itself.
@@ -137,11 +139,25 @@ The registry had three limits:
     that are granted egress to edge-proxy TCP 8443.
   - `lan-hosts.json` `cluster_access_hosts` lists every cluster-admitted name for `just edge-callers-audit`. The audit
     counts an alias-only name only where a pod aliases it to the VIP.
-- **Certificates.** The direct listener holds one cert-manager Certificate per zone. `edge/specpulse-ai` (DNS-01,
-  `letsencrypt-cloudflare`, both names) lives in its own Flux Kustomization `edge-certificates` (`wait: true`).
-  `edge-proxy` depends on it, so the DaemonSet that mounts its Secret rolls only after the Certificate is Ready.
-  `cert-reloader` watches every pair (`CERT_PAIRS`), `cert-probe` checks every name (`PROBE_SNIS`), and the gauges and
-  alerts carry the certificate or the SNI.
+- **Certificates.** The direct listener holds one cert-manager Certificate per zone. No other zone's certificate can
+  stop `*.chifor.me` from being served or renewed, whether it is missing, stuck or broken:
+  - `edge/specpulse-ai` (DNS-01, `letsencrypt-cloudflare`, both names) lives in its own Flux Kustomization,
+    `edge-certificates` (`wait: true`), and nothing depends on it. A first issuance that does not complete leaves
+    only that layer unready.
+  - Its Secret is mounted `optional: true`, and only in `cert-reloader`, so the pod starts without it.
+  - The Caddyfile reads only the base pair (`edge-wildcard`) from its mount. It imports the other zones' sites from
+    `/certs-staged/sites/*.caddy`, an in-memory emptyDir that only `cert-reloader` writes.
+  - `cert-reloader` validates each pair on its own, using Caddy's own loader on a config that holds only that pair.
+    It stages the exact bytes it validated at `/certs-staged/<certificate>.pem`. Only after that, and after validating
+    the whole config with the site included, does it write the site's pointer and reload.
+  - A pair that is missing or broken is never staged. The last staged copy stays served, through reloads and Caddy
+    restarts, until a good pair replaces it. Before the first good pair, the catch-all site answers that zone's names
+    with the base pair and a 404.
+  - A broken base pair still blocks every reload, as before, because the reload reads it. Caddy then keeps what it
+    has.
+  - `cert-probe` checks every name (`PROBE_SNIS`), and the gauges and alerts carry the certificate or the SNI.
+  - `scripts/tests/edge_runtime.py` checks the exact fingerprints served in three cases: a wildcard renewal while the
+    other pair is broken or missing, a cold start without the other Secret, and a Caddy restart on the staged copy.
 - **LAN DNS.** With `lan_dns: true`, both names go into `lan-hosts.json` `hosts`. The gateway serves them as CNAMEs
   to `edge-vip.lan` once `gateway.py` applies them. The `lan_direct_dns` role, where enabled, pins them to the VIP in
   `/etc/hosts` at its next converge. LAN clients use the direct listener, where the LAN tier is admitted, as for every
@@ -160,5 +176,9 @@ The registry had three limits:
 - The LAN tier includes the dev-workers and CI runners, which run agent- and PR-written code, so they reach both
   sign-in hosts. This is accepted because the same paths go public in phase 4.
 - In-cluster callers skip Cloudflare's WAF and rate limit, as for `router` and `relay`.
-- A first `specpulse-ai` issuance that does not complete holds every `edge-proxy` update until the Certificate is
-  Ready. A failed renewal does not: the stored certificate stays Ready while valid, and the expiry alerts fire.
+- A `specpulse-ai` issuance that does not complete leaves the two names unserved, or served from the last staged
+  copy, until it is fixed. `EdgeCertNotLoaded` and the cert-probe failure name the certificate. Nothing else waits on
+  it.
+- The site of another zone comes up a few seconds after a new pod's Caddy, at the reloader's first pass. Until then,
+  that pod answers the zone's names with the catch-all's 404. A pod's readiness does not depend on it, so that this
+  zone can never hold the VIP back.

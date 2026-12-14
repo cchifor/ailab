@@ -1,15 +1,14 @@
 # The edge proxy's certificates other than *.chifor.me (kubernetes/apps/apps/edge/certificates; ADR 0040,
-# amendment 2026-12-14): a SEPARATE layer that edge-proxy depends on, so a new certificate has issued (its
-# Certificate Ready, the Secret written) before a DaemonSet that mounts its Secret rolls. A Secret that does not
-# exist yet would hold the new pods in ContainerCreating, and Caddy cannot start without the files its config
-# names.
+# amendment 2026-12-14): a SEPARATE layer that NOTHING depends on, so a first issuance that does not complete (the
+# solver's token, the zone's DNS-01) leaves only this layer unready and never holds back edge-proxy, which serves
+# *.chifor.me. The proxy does not need these Secrets to exist: their mounts are optional, and a zone's site is
+# served only once cert-reloader.sh has validated and staged its pair (apps/edge/proxy/daemonset.yaml).
 #   - ORDER: after apps (the edge namespace) and cert-manager-config (the ClusterIssuer).
-#   - wait: true, so this layer is Ready only once every Certificate here is Ready (kstatus reads its Ready
-#     condition); edge-proxy's dependsOn waits for that.
-#   - COUPLING, accepted: a FIRST issuance that does not complete (the solver's token, the zone's DNS-01) holds
-#     every edge-proxy change behind it until it is fixed or the Certificate is removed from this layer.
-#     A failed renewal does not: cert-manager keeps Ready=True while the stored certificate is valid and matches
-#     its spec, and EdgeCertExpiringSoon fires at 14 days left (docs/runbooks/edge-ingress.md, Certificates).
+#   - wait: true, so this layer's Ready says every Certificate here is Ready (kstatus reads its Ready condition):
+#     `flux get kustomizations edge-certificates` is the issuance signal, and EdgeCertNotLoaded with the
+#     cert-probe's failure for the zone's names are the proxy's (docs/runbooks/edge-ingress.md, Certificates).
+#   - DO NOT add it to edge-proxy's dependsOn: that would put every *.chifor.me change behind this zone's
+#     issuance again (scripts/tests/test_edge_render.py refuses it).
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
 metadata:

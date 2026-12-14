@@ -179,7 +179,7 @@ Authentication never depends on the edge mode.
 |---|---|
 | Edge proxy | Caddy (pinned digest), DaemonSet on the control-plane nodes. Listeners: 8443 TLS, 8081 redirect, 8080 tunnel (ClusterIP only), 8082 health (503 while `/config/drain` exists), 9180 metrics. No HTTP/3, no proxy response timeouts, `stream_close_delay 5m`, `grace_period 90s` |
 | Address | MetalLB L2, `loadBalancerClass: metallb.io/metallb`, pool `edge` = the VIP only (`autoAssign: false`), advertised from control-plane nodes only. `externalTrafficPolicy: Local`, because MetalLB elects the announcing node among nodes with a ready endpoint. The Service names the pool and the IP explicitly |
-| Certificate | One cert-manager Certificate per registry zone (DNS-01, `letsencrypt-cloudflare`): the wildcard `*.chifor.me` (`edge-wildcard`, the catch-all pair for no SNI or an unknown name), and `specpulse-ai` for `specpulse.ai` and `auth.specpulse.ai` in the Flux layer `edge-certificates`. Caddy picks the pair by SNI. A sidecar reloads Caddy only for a parseable, matching cert+key pair of each certificate, and a probe checks the served certificate for each name. Both alert per certificate or SNI on failure or near expiry |
+| Certificate | One cert-manager Certificate per registry zone (DNS-01, `letsencrypt-cloudflare`). The base pair is the wildcard `*.chifor.me` (`edge-wildcard`), the catch-all pair for no SNI or an unknown name; the Caddyfile reads it from its mount, which is required. Every other zone's pair (`specpulse-ai` for `specpulse.ai` and `auth.specpulse.ai`) issues in the Flux layer `edge-certificates`, which nothing depends on. Its mount is optional and only the reloader reads it. Its site is a separate file that Caddy loads only after the reloader has validated that pair alone and staged a copy. No other zone's pair, missing, stuck or broken, can stop the base pair from loading or renewing. Caddy picks the pair by SNI. The reloader judges each pair alone and reloads only with validated pairs. A probe checks the served certificate for each name. Both alert per certificate or SNI on failure or near expiry |
 | Gateway reconciler | `scripts/edge/gateway.py`. Owns only the objects recorded in `kubernetes/edge/gateway-state.yaml`. Plan/apply bound by hash; aborts on partial reads, collisions and drift |
 | Cloudflare | DNS records from the registry's published hosts (`kubernetes/infra/cloudflare`), one zone id per registry zone. Access stays only where `access_gated` hosts remain in tunnel mode |
 | cloudflared | One catch-all route to the proxy's tunnel listener |
@@ -210,8 +210,9 @@ Order matters. Each step is idempotent:
 2. **Flux**: four standalone Kustomizations (`flux get ks` lists each). `metallb` (after
    `infrastructure`) installs MetalLB, and `metallb-config` (after `metallb`) creates the pool and
    advertisement. `edge-certificates` (after `apps` and `cert-manager-config`, `wait: true`) issues the
-   certificates of the zones other than the default one. `edge-proxy` deploys the proxy after `apps` and
-   `edge-certificates`, so it never mounts a pair that does not exist yet. The dependency on `apps` carries the Authelia
+   certificates of the zones other than the default one. Nothing depends on it: the proxy starts without those
+   Secrets and serves a zone once its pair is staged, so a stuck issuance never holds back the proxy. Do not add it
+   to `edge-proxy`'s `dependsOn`. `edge-proxy` deploys the proxy after `apps`. The dependency on `apps` carries the Authelia
    guarantee because of two preconditions, both of which must hold: `apps` has `wait: true`, so it
    is Ready only once its Deployments have rolled out; and Authelia's configuration is a hash-named
    generated ConfigMap that Authelia reads only at startup, so a rule change renames it and rolls

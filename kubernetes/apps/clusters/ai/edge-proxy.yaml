@@ -10,9 +10,10 @@
 #     pool exists, and proxy updates (from P5 the tunnel path's) must not wait on MetalLB's health.
 #   - ISOLATION: the proxy's health (a certificate that has not issued yet, a pending pod) must not
 #     turn the whole apps layer, and everything that depends on it, unready.
-#   - dependsOn edge-certificates: the certificates of the other registry zones (specpulse.ai) are
-#     issued in their own layer first, so a DaemonSet that mounts their Secrets never rolls before
-#     they exist (clusters/ai/edge-certificates.yaml has the coupling this accepts).
+#   - NOT dependsOn edge-certificates, deliberately: the other registry zones' certificates (specpulse.ai)
+#     issue in their own layer, which nothing waits for, and the proxy starts and serves *.chifor.me
+#     without their Secrets (optional mounts; a zone's site is served only once its pair is staged), so a
+#     stuck issuance there never holds back a change here (clusters/ai/edge-certificates.yaml).
 apiVersion: kustomize.toolkit.fluxcd.io/v1
 kind: Kustomization
 metadata:
@@ -24,7 +25,6 @@ spec:
   timeout: 10m
   dependsOn:
     - name: apps
-    - name: edge-certificates
   sourceRef:
     kind: GitRepository
     name: flux-system
