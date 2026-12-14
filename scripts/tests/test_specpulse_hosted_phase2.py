@@ -18,8 +18,13 @@ import test_specpulse_hosted_identity as base  # noqa: E402  (a module import: i
 
 ROOT = base.REPO / "kubernetes/apps/specpulse-hosted"
 LAYERS = ("identity", "install", "app")
+# The app layer runs the same build as the standalone specpulse.chifor.me (specpulse main 365ede0). The install Job
+# keeps the digest it ran with (00da414): it is force-replaced on any template edit, so a new digest would re-run the
+# one-time installer. A re-run is a new Job name (docs/runbooks/specpulse-hosted.md, "Updating the image").
 IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
-         "1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542")
+         "d1c8efb819e1b26042278c2d9a9bd5027d6fab412b9ed9a4ab690a3214952c8f")
+INSTALL_IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
+                 "1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542")
 MODE_0440 = 0o440
 KEYS, INSTALL, GOOGLE = "specpulse-hosted-keys", "specpulse-hosted-install", "specpulse-hosted-google"
 # Exact Secret -> container mappings (Secret, key, file under /run/secrets), as the stack
@@ -387,12 +392,16 @@ class Phase2(unittest.TestCase):
             self.assertEqual(self.find("Secret", name)["metadata"]["annotations"][base.PRUNE], "disabled", name)
 
     # --- the pod -----------------------------------------------------------------------------------------------
-    def test_one_digest_for_every_role_and_every_container_is_restricted(self):
+    def test_one_digest_per_layer_and_every_container_is_restricted(self):
         pods = self.pods()
-        containers = (pods["install"]["containers"] + pods["app"].get("initContainers", []) + pods["app"]["containers"])
+        app = pods["app"].get("initContainers", []) + pods["app"]["containers"]
+        containers = pods["install"]["containers"] + app
         self.assertEqual(len(containers), 4)
-        for c in containers:
+        for c in pods["install"]["containers"]:
+            self.assertEqual(c["image"], INSTALL_IMAGE, c["name"])
+        for c in app:
             self.assertEqual(c["image"], IMAGE, c["name"])
+        for c in containers:
             sc = c["securityContext"]
             self.assertIs(sc["runAsNonRoot"], True, c["name"])
             self.assertEqual(sc["runAsUser"], 10001, c["name"])
