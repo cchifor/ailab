@@ -1073,7 +1073,8 @@ class SpecpulseZoneSettings(unittest.TestCase):
             self.assertIn("zone_id = local.specpulse_zone_id", body)
         for check in ("try(data.cloudflare_bot_management.specpulse_live[0].fight_mode, null) == false",
                       "try(data.cloudflare_bot_management.specpulse_live[0].enable_js, null) == false",
-                      'contains(local.specpulse_live_entrypoints, "${rs.phase} ${rs.name}")',
+                      'local.specpulse_live_entrypoints == toset([for rs in values(local.specpulse_rulesets) : '
+                      '"${rs.phase} ${rs.name}"])',
                       'if r.kind == "zone"'):
             self.assertIn(check, self.tf)
         # no resource reference: a chifor.me record's plan never pulls in this zone's resources

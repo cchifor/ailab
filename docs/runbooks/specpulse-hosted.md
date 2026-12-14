@@ -472,8 +472,8 @@ never a fresh `tofu apply`. Stop if the saved plan holds any change the step doe
 find their cause first.
 
 The zone settings and the records never share a plan. `dns.tf` refuses a `specpulse.ai` record unless the zone's
-settings are already live: Bot Fight Mode and JS detections off, and the three entrypoints of `specpulse-zone.tf`
-present. It reads them from Cloudflare at plan time (`local.specpulse_zone_live`). So a plan that would create the
+settings are already live: Bot Fight Mode and JS detections off, and the zone's entrypoints exactly the three of
+`specpulse-zone.tf`. It reads them from Cloudflare at plan time (`local.specpulse_zone_live`). So a plan that would create the
 records together with the settings, or without them, fails, whatever it targets
 (`scripts/tests/cloudflare_dns_guards.py` plans both).
 
@@ -490,10 +490,25 @@ records together with the settings, or without them, fails, whatever it targets
    - on the account, `Account Rulesets` and `Account Filter Lists`, which Cloudflare's Cache Rules API page also
      requires for managing Cache Rules (read 2026-12-14).
 
-   `kubernetes/infra/cloudflare/README.md` and `providers.tf` name the same list. Then the operator checks the zone
-   in the dashboard:
+   `kubernetes/infra/cloudflare/README.md` and `providers.tf` name the same list. Then the operator checks the zone:
    - neither name has a record yet (an existing apex record would collide with the flip's CNAME);
-   - no phase has an entrypoint ruleset (else import it, see the README).
+   - the zone's rulesets, read with the module's token (the zone id is `specpulse.ai`'s in `dns.tf`,
+     `local.edge_zone_ids`):
+
+     ```sh
+     curl -s -H "Authorization: Bearer $CLOUDFLARE_API_TOKEN" \
+       https://api.cloudflare.com/client/v4/zones/d1529cf706dc047f91da5c71abe722f6/rulesets |
+       jq -r '.result[] | "\(.kind) \(.phase) \(.name)"'
+     ```
+
+     Every line is `managed`, Cloudflare's own rulesets. A `zone` line, in any phase, is a STOP. Do not import it to
+     make the plan pass: the module's rulesets declare one rule each, so adopting an entrypoint would delete its other
+     rules. A reviewed migration comes first (its rules carried into the configuration, or removed on purpose by the
+     owner). Read on 2026-12-14: four rulesets, all `managed` (`http_request_sanitize`, the Normalization Ruleset;
+     `http_response_firewall_custom`, the Managed Response Firewall Default; `http_request_firewall_managed`, the
+     Managed Free Ruleset; `ddos_l7`), and no zone entrypoint. So there is nothing to import, and the free plan's one
+     rate-limiting rule is unused. The records refuse to plan while the zone has an entrypoint the module does not
+     declare (below), so a later dashboard change also stops the flip.
 
    Then the settings, on their own:
 

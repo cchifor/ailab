@@ -73,8 +73,12 @@ SpecPulse traffic before cloudflared:
   per client IP and colo, then blocks for 10 s. The match is on the path only, because the free plan has no method or
   host predicate. The path exists on the app host alone.
 
-Each ruleset is its zone's entrypoint for its phase. If the dashboard already created one, the apply fails: import it
-(`tofu import cloudflare_ruleset.<name> zones/<zone_id>/<ruleset_id>`) and never add a second one. Verify each rule
+Each ruleset is its zone's entrypoint for its phase, and declares one rule. If the zone already has an entrypoint in
+that phase, do **not** import it to make the plan pass: adopting it would make the apply delete its other rules. Stop
+for a reviewed migration first (its rules carried into the configuration, or removed on purpose by the owner). Phase
+4, step 2 lists the zone's rulesets before the first apply; on 2026-12-14 the zone had four, all Cloudflare's own
+(kind `managed`), and no zone entrypoint. The records also refuse to plan while the zone has an entrypoint the module
+does not declare (`local.specpulse_zone_live`). Verify each rule
 while both hosts are still `publish: false`, then again from outside after publication
 (`docs/runbooks/specpulse-hosted.md`, phase 4).
 

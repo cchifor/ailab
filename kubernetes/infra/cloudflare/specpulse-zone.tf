@@ -10,9 +10,9 @@
 # Token: besides DNS edit, every one of these, Edit (providers.tf and README.md name each): Bot Management for
 # cloudflare_bot_management, Cache Rules, Config Rules and Zone WAF for the three rulesets (one per phase), and
 # Account Rulesets and Account Filter Lists, which Cloudflare's Cache Rules API page requires. Each ruleset is the
-# zone's ENTRYPOINT for its phase. If the zone already has one (made in the dashboard), creation fails: import it
-# first (`tofu import cloudflare_ruleset.<name> zones/<zone_id>/<ruleset_id>`). Never create a second ruleset in its
-# place.
+# zone's ENTRYPOINT for its phase and declares one rule. If the zone already has an entrypoint (made in the
+# dashboard), do NOT import it: adopting it would make the apply delete its other rules. Stop for a reviewed migration
+# first (phase 4, step 2 lists the zone's rulesets before the first apply; on 2026-12-14 it had no zone entrypoint).
 locals {
   specpulse_zone_id = local.edge_zone_ids["specpulse.ai"]
   # Keycloak (all of auth.specpulse.ai), and the app's sign-in and sign-out routes (cchifor/specpulse
@@ -37,7 +37,9 @@ locals {
   # The edge records in this zone: none until phase 4's flip publishes the two hosts.
   specpulse_records = [for k, r in local.edge_dns.records : k if try(r.zone, local.edge_dns.zone) == "specpulse.ai"]
   # Is what this file sets LIVE on the zone, read from Cloudflare at plan time? Bot Fight Mode and JS detections off,
-  # and the three entrypoints present under the names above. dns.tf refuses a record in the zone without it, so the
+  # and the zone's entrypoints exactly the three above: none missing, and none the module does not declare (one made
+  # in the dashboard could challenge the authentication paths, and importing it would discard its rules). Cloudflare's
+  # own rulesets (kind "managed") are not entrypoints of the zone. dns.tf refuses a record in the zone without it, so the
   # records can be planned only once this file has been applied on its own (phase 4, step 2): a plan that would
   # create them together with these settings, or without them, is refused, whatever it targets. The rules' content
   # is read back by step 3. Only read once the zone has a record, so plans before the flip never call these APIs.
@@ -47,7 +49,7 @@ locals {
   specpulse_zone_live = (length(local.specpulse_records) > 0
     && try(data.cloudflare_bot_management.specpulse_live[0].fight_mode, null) == false
     && try(data.cloudflare_bot_management.specpulse_live[0].enable_js, null) == false
-  && alltrue([for rs in values(local.specpulse_rulesets) : contains(local.specpulse_live_entrypoints, "${rs.phase} ${rs.name}")]))
+  && local.specpulse_live_entrypoints == toset([for rs in values(local.specpulse_rulesets) : "${rs.phase} ${rs.name}"]))
 }
 
 data "cloudflare_bot_management" "specpulse_live" {

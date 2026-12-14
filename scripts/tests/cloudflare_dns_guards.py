@@ -21,6 +21,10 @@ specpulse-zone.tf's specpulse_zone_live), read through the provider's data sourc
                         plan and a plan targeted at the record are refused. This is the plan that would create the
                         records together with the zone settings;
   published-no-ratelimit  everything live but the rate-limiting entrypoint: refused.
+  published-foreign-entrypoint  everything live, plus a zone entrypoint the module does not declare (custom rules
+                        made in the dashboard): refused.
+Every zone mock also carries Cloudflare's own rulesets as read on 2026-12-14 (kind "managed", one of them in phase
+http_request_firewall_managed): they are not the zone's entrypoints and never count.
 """
 from __future__ import annotations
 
@@ -81,9 +85,16 @@ run "targeted" {
 
 
 # What Cloudflare answers about specpulse.ai (specpulse-zone.tf's live check): the module's three entrypoints
-def entrypoint(phase, name):
-    return (f'{{ id = "{phase}-id", kind = "zone", phase = "{phase}", name = "{name}", description = "", '
+def entrypoint(phase, name, kind="zone"):
+    return (f'{{ id = "{phase}-id", kind = "{kind}", phase = "{phase}", name = "{name}", description = "", '
             f'last_updated = "2026-12-14T00:00:00Z", version = "1" }}')
+
+
+# Cloudflare's own rulesets on specpulse.ai, as read on 2026-12-14 (none is an entrypoint of the zone)
+MANAGED = [entrypoint("http_request_sanitize", "Cloudflare Normalization Ruleset", "managed"),
+           entrypoint("http_response_firewall_custom", "Cloudflare Managed Response Firewall Default", "managed"),
+           entrypoint("http_request_firewall_managed", "Cloudflare Managed Free Ruleset", "managed"),
+           entrypoint("ddos_l7", "DDoS L7 ruleset", "managed")]
 
 
 LIVE_ENTRYPOINTS = {"cache": entrypoint("http_request_cache_settings", "specpulse.ai cache settings"),
@@ -91,8 +102,8 @@ LIVE_ENTRYPOINTS = {"cache": entrypoint("http_request_cache_settings", "specpuls
                     "ratelimit": entrypoint("http_ratelimit", "specpulse.ai rate limiting")}
 
 
-def zone_mock(entrypoints=tuple(LIVE_ENTRYPOINTS), fight_mode=False, enable_js=False) -> str:
-    rulesets = ", ".join(LIVE_ENTRYPOINTS[e] for e in entrypoints)
+def zone_mock(entrypoints=tuple(LIVE_ENTRYPOINTS), fight_mode=False, enable_js=False, extra=()) -> str:
+    rulesets = ", ".join(MANAGED + [LIVE_ENTRYPOINTS[e] for e in entrypoints] + list(extra))
     return (f'  mock_data "cloudflare_rulesets" {{\n    defaults = {{ rulesets = [{rulesets}] }}\n  }}\n'
             f'  mock_data "cloudflare_bot_management" {{\n    defaults = {{ fight_mode = {str(fight_mode).lower()}, '
             f'enable_js = {str(enable_js).lower()} }}\n  }}\n')
@@ -222,6 +233,9 @@ def main() -> int:
                         mock=NOT_LIVE, registry_text=text)
         failures += run("published-no-ratelimit", pub, [ZONE_GUARD], PLAN % "", work,
                         mock=zone_mock(entrypoints=("cache", "config")), registry_text=text)
+        failures += run("published-foreign-entrypoint", pub, [ZONE_GUARD], PLAN % "", work,
+                        mock=zone_mock(extra=[entrypoint("http_request_firewall_custom", "default")]),
+                        registry_text=text)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print(f"cloudflare_dns_guards: {'FAILED ' + str(len(failures)) if failures else 'all passed'}")
