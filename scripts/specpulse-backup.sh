@@ -35,13 +35,34 @@ case "$RUN_USER" in 0:*|:*|"") RUN_USER="10001:10001" ;; esac
 HYGIENE=(--rm --log-driver=none --ulimit core=0 --read-only --cap-drop ALL --security-opt no-new-privileges
          --tmpfs /tmp:rw,noexec,nosuid,size=64m --tmpfs /home/sp:rw,noexec,nosuid,size=64m --user "$RUN_USER")
 
-# One exclusive run lock (atomic mkdir): a second run is REFUSED, never raced. The lock records this run's container names;
-# a stale lock is cleared by `drill-down` (which removes ONLY the recorded containers) after the owner has looked at it.
+# One exclusive run lock (atomic mkdir). It records its OWNER (PID plus the process start identity, which defeats PID reuse)
+# and this run's container names. A lock is released only by the invocation that took it; a second run is refused; a live
+# owner is never torn down; the lock of a DEAD owner is recovered explicitly by `drill-down`.
+LOCK_HELD=""
+sp_proc_start() {  # start identity of a process: field 22 of /proc/PID/stat, else ps; empty when unknowable
+  local out
+  if [ -r "/proc/$1/stat" ]; then
+    out="$(sed 's/^.*) //' "/proc/$1/stat" 2>/dev/null | awk '{print $20}')" && [ -n "$out" ] && { printf '%s' "$out"; return 0; }
+  fi
+  ps -o lstart= -p "$1" 2>/dev/null | sed 's/^ *//' | tr -s ' ' || true
+}
+lock_owner_alive() {  # $1 lock dir -> 0 alive, 1 dead (PID gone or reused), 2 unknown (no readable owner)
+  local pid start now
+  [ -r "$1/owner" ] || return 2
+  read -r pid start < "$1/owner" || true
+  [[ "$pid" =~ ^[0-9]+$ ]] || return 2
+  kill -0 "$pid" 2>/dev/null || return 1
+  now="$(sp_proc_start "$pid")"
+  [ -z "$start" ] || [ -z "$now" ] || [ "$start" = "$now" ] || return 1   # same PID, another process
+  return 0
+}
 acquire_run_lock() {
-  mkdir -m 700 "$STATE/run.lock" 2>/dev/null || { echo "FAIL another-run-in-progress (see $STATE/run.lock; drill-down clears a dead run)" >&2; return 1; }
+  mkdir -m 700 "$STATE/run.lock" 2>/dev/null || { echo "FAIL run-in-progress-or-stale-lock (see $STATE/run.lock; drill-down recovers a dead run's lock)" >&2; return 1; }
+  LOCK_HELD=1
+  printf '%s %s\n' "$$" "$(sp_proc_start "$$")" > "$STATE/run.lock/owner"
   printf '%s\n%s\n' "$DEC" "$DC" > "$STATE/run.lock/containers"
 }
-release_run_lock() { rm -rf "$STATE/run.lock" 2>/dev/null || true; }
+release_run_lock() { [ "$LOCK_HELD" = 1 ] || return 0; rm -rf "${STATE:?}/run.lock" 2>/dev/null || true; LOCK_HELD=""; }
 cleanup_run() { stop_decryptor; stop_dataclient; [ -z "${STAGING:-}" ] || rm -rf "$STAGING"; release_run_lock; }
 cred_trap() {  # installed BEFORE any credential-bearing step: the clipboard is cleared and every container removed on any exit
   trap 'clip_clear; cleanup_run' EXIT
@@ -61,7 +82,7 @@ print("\n".join("FAIL " + n for n in bad) if bad else "PASS access")
 sys.exit(1 if bad else 0)'
 }
 
-usage() { echo "usage: $0 build|keygen|baseline|clock-start|stopped BASE FIRST SECOND|check|backup RECIPIENT|upload STAMP|readback STAMP MANIFEST_SHA256|drill STAMP MANIFEST_SHA256|drill-down|keycheck" >&2; exit 2; }
+usage() { echo "usage: $0 build|keygen|baseline|clock-start|stopped BASE FIRST SECOND|check|backup RECIPIENT|upload STAMP|readback STAMP MANIFEST_SHA256|drill STAMP MANIFEST_SHA256|drill-down|finalize|keycheck" >&2; exit 2; }
 
 ensure_net() {
   docker network inspect "$NET" >/dev/null 2>&1 || docker network create --subnet "$SUBNET" "$NET" >/dev/null
@@ -190,6 +211,8 @@ case "$cmd" in
             sp_valid_commit "$sha"
             git -C "$REPO" show "$sha:$LAYERS/install/job.yaml" | run_tooling baseline "$@" ;;
   clock-start) run_tooling clock-start ;;
+  finalize) # ends the cycle so the next baseline can start; refuses while a capture or a drill is active
+            run_tooling finalize ;;
   stopped)  # after BOTH stop commits: the WHOLE-tree raw diff and patch of each stop go to the library, which requires exactly
             # one modified file at unchanged mode, no binary change and only the replica line. The revisions are DERIVED.
             [ $# -eq 3 ] || usage
@@ -322,10 +345,28 @@ case "$cmd" in
               renew_token; dc drill-access </dev/null
               dc drill-verify "$stage" </dev/null
             done ;;
-  drill-down) # removes ONLY the containers a recorded run created, then the drill namespace; clears a dead run's lock
-            if [ -f "$STATE/run.lock/containers" ]; then
-              while read -r c; do case "$c" in sp-dec-*|sp-dc-*) docker rm -f "$c" >/dev/null 2>&1 || true ;; esac; done < "$STATE/run.lock/containers"
+  drill-down) # Tears down a drill. It REFUSES while the lock's owner is alive (a live drill or capture is never killed). The
+            # lock of a DEAD owner is recovered here: it is moved aside atomically, its recorded containers (and only those)
+            # are removed, and this run then takes a fresh lock for the teardown.
+            if [ -d "$STATE/run.lock" ]; then
+              lock_owner_alive "$STATE/run.lock" && rc=0 || rc=$?
+              case "$rc" in
+                0) echo "FAIL run-in-progress (owner $(cut -d' ' -f1 "$STATE/run.lock/owner") is alive)" >&2; exit 1 ;;
+                2) echo "FAIL lock-owner-unknown (inspect $STATE/run.lock, remove it by hand only once no run is active)" >&2; exit 1 ;;
+              esac
+              seen="$(cat "$STATE/run.lock/owner")"
+              stale="$STATE/run.lock.stale-$RUN_ID"
+              mv "$STATE/run.lock" "$stale" 2>/dev/null || { echo "FAIL lock-recovery-raced" >&2; exit 1; }
+              if [ "$(cat "$stale/owner" 2>/dev/null)" != "$seen" ]; then   # we moved a NEWER owner's lock: put it back
+                mv "$stale" "$STATE/run.lock" 2>/dev/null || true
+                echo "FAIL lock-recovery-raced" >&2; exit 1
+              fi
+              while read -r c; do case "$c" in sp-dec-*|sp-dc-*) docker rm -f "$c" >/dev/null 2>&1 || true ;; esac; done < "$stale/containers"
+              rm -rf "$stale"
+              echo "recovered the stale lock of dead owner $seen" >&2
             fi
-            run_tooling drill-down && release_run_lock ;;
+            acquire_run_lock || exit 1
+            trap cleanup_run EXIT; trap 'exit 130' INT TERM HUP
+            run_tooling drill-down ;;
   *) usage ;;
 esac

@@ -448,6 +448,18 @@ if spool_ingest /tmp/p2.age p.age "$(sha256sum /tmp/p.age | cut -d' ' -f1)" 2>/d
                             env=dict(os.environ, SP_BACKUP_IMAGE=TOOLS_IMAGE, SP_BACKUP_SOURCE_ONLY="1", SP_REPO="/w"))
         check("hygiene: the production keygen role prints the identity on stdout and the public key on stderr only",
               "AGE-SECRET-KEY-" in kg.stdout and "AGE-SECRET-KEY-" not in kg.stderr and "age1" in kg.stderr)
+        # the FULL keygen command (not just run_keygen): fake clipboard tool, no STATE, real docker role
+        fakebin = pathlib.Path("/tmp/fakebin")
+        fakebin.mkdir(exist_ok=True)
+        (fakebin / "xclip").write_text('#!/bin/sh\ncase "$*" in *-o*) cat /tmp/clip2;; *) cat > /tmp/clip2;; esac\n')
+        (fakebin / "xclip").chmod(0o755)
+        pathlib.Path("/tmp/clip2").write_text("")
+        full = subprocess.run(["bash", "/w/scripts/specpulse-backup.sh", "keygen"], input="\n", capture_output=True, text=True,
+                              env=dict(os.environ, PATH="/tmp/fakebin:" + os.environ["PATH"], SP_BACKUP_IMAGE=TOOLS_IMAGE,
+                                       SP_REPO="/w", SP_CLIPBOARD_OK="1"))
+        check("keygen: the whole command exits 0 (its cleanup must not touch a lock or STATE it never set)", full.returncode == 0)
+        check("keygen: the identity went to the clipboard and was cleared after the Enter, the public key was printed",
+              pathlib.Path("/tmp/clip2").read_text() == "" and "age1" in full.stderr and "AGE-SECRET-KEY-" not in full.stderr + full.stdout)
         outcome = 0 if all(ok for _, ok in results) else 1
     except Exception:  # noqa: BLE001
         traceback.print_exc()
