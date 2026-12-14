@@ -186,7 +186,7 @@ resource "cloudflare_dns_record" "edge" {
     # Cloudflare at plan time, so a plan that would create the record together with the settings is refused.
     precondition {
       condition     = try(each.value.zone, local.edge_dns.zone) != "specpulse.ai" || local.specpulse_zone_live
-      error_message = "${each.key} is in zone specpulse.ai, whose settings are not live (Bot Fight Mode or JS detections on; the cache, configuration or rate-limiting entrypoint of specpulse-zone.tf missing, or not exactly its one reviewed rule, enabled, as reviewed; or a zone entrypoint it does not declare): apply specpulse-zone.tf on its own first and read it back (docs/runbooks/specpulse-hosted.md, phase 4, steps 2 and 3). A plan that creates this record together with the zone settings is refused."
+      error_message = "${each.key} is in zone specpulse.ai, whose settings are not live, failing: ${join(", ", local.specpulse_live_failing)} (specpulse-zone.tf, local.specpulse_live_checks: Bot Fight Mode, JS detections, the zone's entrypoints, and each entrypoint's one reviewed rule and its parameters). Apply specpulse-zone.tf on its own first and read it back (docs/runbooks/specpulse-hosted.md, phase 4, steps 2 and 3). A plan that creates this record together with the zone settings is refused."
     }
   }
 

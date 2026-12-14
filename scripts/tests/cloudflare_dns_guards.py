@@ -25,7 +25,11 @@ specpulse-zone.tf's specpulse_zone_live), read through the provider's data sourc
                         made in the dashboard): refused.
   published-rule-empty / -disabled / -modified / -extra  the three entrypoints present under their names, but one
                         holds no rule, its rule disabled, the rate limit's threshold changed, or a second rule: each
-                        refused, in the plan and in a plan targeted at the record.
+                        refused, in the plan and in a plan targeted at the record, the refusal naming exactly the
+                        failing checks (local.specpulse_live_checks);
+  published-rule-expression  the rate limit on another path: refused, naming ratelimit_expression;
+  published-not-live-other-record  the zone not live, a plan targeted at a chifor.me record: it succeeds (the
+                        drift blocks a plan of the whole module, and any plan of a specpulse.ai record).
 Every zone mock also carries Cloudflare's own rulesets as read on 2026-12-14 (kind "managed", one of them in phase
 http_request_firewall_managed): they are not the zone's entrypoints and never count.
 
@@ -139,9 +143,10 @@ def ratelimit(requests=5, period=10, mitigation=10, characteristics=("cf.colo.id
             "score_response_header_name": None}
 
 
+RL_EXPR = '(http.request.uri.path eq "/auth/start")'
 REVIEWED_RULES = {"cache": [rule("set_cache_settings", AUTH_PATHS, rid="cache")],
                   "config": [rule("set_config", AUTH_PATHS, rid="config")],
-                  "ratelimit": [rule("block", '(http.request.uri.path eq "/auth/start")', ratelimit(), rid="rl")]}
+                  "ratelimit": [rule("block", RL_EXPR, ratelimit(), rid="rl")]}
 
 
 # Cloudflare's own rulesets on specpulse.ai, as read on 2026-12-14 (none is an entrypoint of the zone)
@@ -327,25 +332,34 @@ def main() -> int:
         failures += run("published-live", pub, [], both, work, registry_text=text)
         failures += run("published-not-live-plan", pub, [ZONE_GUARD], PLAN % "", work, mock=NOT_LIVE,
                         registry_text=text)
-        failures += run("published-not-live-record", pub, [ZONE_GUARD], TARGETED % ("specpulse-ai", ""), work,
+        failures += run("published-not-live-record", pub, [ZONE_GUARD, "bot_fight_mode_off", "entrypoints_exact"],
+                        TARGETED % ("specpulse-ai", ""), work, mock=NOT_LIVE, registry_text=text)
+        # the zone's drift blocks a plan of the whole module, but not one targeted at another zone's record
+        failures += run("published-not-live-other-record", pub, [], TARGETED % ("edge-canary", ""), work,
                         mock=NOT_LIVE, registry_text=text)
-        failures += run("published-no-ratelimit", pub, [ZONE_GUARD], PLAN % "", work,
-                        mock=zone_mock(entrypoints=("cache", "config")), registry_text=text)
-        failures += run("published-foreign-entrypoint", pub, [ZONE_GUARD], PLAN % "", work,
-                        mock=zone_mock(extra=[entrypoint("http_request_firewall_custom", "default")]),
+        failures += run("published-no-ratelimit", pub, [ZONE_GUARD, "entrypoints_exact", "ratelimit_one_rule"],
+                        PLAN % "", work, mock=zone_mock(entrypoints=("cache", "config")), registry_text=text)
+        failures += run("published-foreign-entrypoint", pub, [ZONE_GUARD, "failing: entrypoints_exact ("], PLAN % "",
+                        work, mock=zone_mock(extra=[entrypoint("http_request_firewall_custom", "default")]),
                         registry_text=text)
-        broken = {  # the three entrypoints under their names, one of them not holding exactly its reviewed rule
-            "empty": {"cache": []},
-            "disabled": {"ratelimit": [rule("block", '(http.request.uri.path eq "/auth/start")', ratelimit(),
-                                            enabled=False, rid="rl")]},
-            "modified": {"ratelimit": [rule("block", '(http.request.uri.path eq "/auth/start")', ratelimit(50),
-                                            rid="rl")]},
-            "extra": {"config": REVIEWED_RULES["config"] + [rule("set_config", "(true)", rid="extra")]},
+        # the three entrypoints under their names, one of them not holding exactly its reviewed rule, each named
+        # by its failing checks (all of them, in order)
+        broken = {
+            "empty": ({"cache": []}, "cache_action, cache_enabled, cache_expression, cache_one_rule ("),
+            "disabled": ({"ratelimit": [rule("block", RL_EXPR, ratelimit(), enabled=False, rid="rl")]},
+                         "ratelimit_enabled ("),
+            "modified": ({"ratelimit": [rule("block", RL_EXPR, ratelimit(50), rid="rl")]},
+                         "ratelimit_requests_per_period ("),
+            "extra": ({"config": REVIEWED_RULES["config"] + [rule("set_config", "(true)", rid="extra")]},
+                      "config_one_rule ("),
         }
-        for case, rules in broken.items():  # a failed run skips the next, so the two plans run apart
+        for case, (rules, failing) in broken.items():  # a failed run skips the next, so the two plans run apart
             for kind, runs in (("plan", PLAN % ""), ("record", TARGETED % ("specpulse-ai", ""))):
-                failures += run(f"published-rule-{case}-{kind}", pub, [ZONE_GUARD], runs, work,
+                failures += run(f"published-rule-{case}-{kind}", pub, [ZONE_GUARD, "failing: " + failing], runs, work,
                                 mock=zone_mock(rules=rules), registry_text=text)
+        failures += run("published-rule-expression", pub, [ZONE_GUARD, "failing: ratelimit_expression ("], PLAN % "",
+                        work, mock=zone_mock(rules={"ratelimit": [rule("block", '(http.request.uri.path eq "/auth/go")',
+                                                                       ratelimit(), rid="rl")]}), registry_text=text)
         failures += run("zone-settings", doc, [], ZONE_SETTINGS, work)
         failures += run("ratelimit-disabled", doc, [RATELIMIT_OFF], ZONE_SETTINGS, work, zone_tf=ratelimit_disabled)
     finally:

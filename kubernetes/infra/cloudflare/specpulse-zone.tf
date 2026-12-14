@@ -50,13 +50,14 @@ locals {
   # Is what this file sets LIVE on the zone, read from Cloudflare at plan time? Bot Fight Mode and JS detections off;
   # the zone's entrypoints exactly the three above: none missing, and none the module does not declare (one made in
   # the dashboard could challenge the authentication paths, and importing it would discard its rules); and in each,
-  # exactly its one reviewed rule, enabled, with the reviewed action and expression, the rate limit with the reviewed
-  # period, threshold, mitigation timeout and characteristics. An empty entrypoint, a disabled, changed or extra rule
-  # fails it. Cloudflare's own rulesets (kind "managed") are not entrypoints of the zone. dns.tf refuses a record in
-  # the zone without it, so the records can be planned only once this file has been applied on its own (phase 4,
-  # step 2): a plan that would create them together with these settings, or without them, is refused, whatever it
-  # targets. The rules' other parameters (cache off, the configuration settings) are step 3's readback. Only read
-  # once the zone has a record, so plans before the flip never call these APIs.
+  # exactly its one reviewed rule, enabled, with the reviewed action and expression, and the rate limit's period,
+  # threshold, mitigation timeout and characteristics. An empty entrypoint, a disabled, changed or extra rule fails
+  # it. Cloudflare's own rulesets (kind "managed") are not entrypoints of the zone. dns.tf refuses a record in the
+  # zone without it, so the records can be planned only once this file has been applied on its own (phase 4, step
+  # 2): a plan that would create them together with these settings, or without them, is refused, whatever it
+  # targets. Each check has a name (specpulse_live_checks), and dns.tf's refusal lists the failing ones. The rules'
+  # other parameters (cache off, the configuration settings) are step 3's readback. Only read once the zone has a
+  # record, so plans before the flip never call these APIs.
   specpulse_live_entrypoints = toset([
     for r in try(data.cloudflare_rulesets.specpulse_live[0].rulesets, []) : "${r.phase} ${r.name}" if r.kind == "zone"
   ])
@@ -65,21 +66,40 @@ locals {
     if r.kind == "zone" && r.phase == rs.phase && r.name == rs.name
   ] }
   specpulse_live_rules = { for k, d in data.cloudflare_ruleset.specpulse_live : k => d.rules }
-  specpulse_rules_live = (alltrue([for k, rs in local.specpulse_rulesets : (
-    length(try(local.specpulse_live_rules[k], [])) == 1
-    && try(local.specpulse_live_rules[k][0].enabled, null) == true
-    && try(local.specpulse_live_rules[k][0].action, null) == rs.action
-    && try(local.specpulse_live_rules[k][0].expression, null) == rs.expression
-    )])
-    && try(local.specpulse_live_rules.ratelimit[0].ratelimit.period, null) == local.specpulse_auth_start_limit.period
-    && try(local.specpulse_live_rules.ratelimit[0].ratelimit.requests_per_period, null) == local.specpulse_auth_start_limit.requests
-    && try(local.specpulse_live_rules.ratelimit[0].ratelimit.mitigation_timeout, null) == local.specpulse_auth_start_limit.mitigation
-  && try(sort(local.specpulse_live_rules.ratelimit[0].ratelimit.characteristics), null) == sort(local.specpulse_auth_start_characteristics))
-  specpulse_zone_live = (length(local.specpulse_records) > 0
-    && try(data.cloudflare_bot_management.specpulse_live[0].fight_mode, null) == false
-    && try(data.cloudflare_bot_management.specpulse_live[0].enable_js, null) == false
-    && local.specpulse_live_entrypoints == toset([for rs in values(local.specpulse_rulesets) : "${rs.phase} ${rs.name}"])
-  && local.specpulse_rules_live)
+  specpulse_live_rule  = { for k, rs in local.specpulse_rulesets : k => try(local.specpulse_live_rules[k][0], null) }
+  # Every check by name: true when Cloudflare has what this file sets.
+  specpulse_live_checks = merge(
+    {
+      bot_fight_mode_off = try(data.cloudflare_bot_management.specpulse_live[0].fight_mode, null) == false
+      js_detections_off  = try(data.cloudflare_bot_management.specpulse_live[0].enable_js, null) == false
+      entrypoints_exact  = local.specpulse_live_entrypoints == toset([for rs in values(local.specpulse_rulesets) : "${rs.phase} ${rs.name}"])
+    },
+    merge([for k, rs in local.specpulse_rulesets : {
+      "${k}_one_rule"   = length(try(local.specpulse_live_rules[k], [])) == 1
+      "${k}_enabled"    = try(local.specpulse_live_rule[k].enabled, null) == true
+      "${k}_action"     = try(local.specpulse_live_rule[k].action, null) == rs.action
+      "${k}_expression" = try(local.specpulse_live_rule[k].expression, null) == rs.expression
+    }]...),
+    {
+      ratelimit_period              = try(local.specpulse_live_rule.ratelimit.ratelimit.period, null) == local.specpulse_auth_start_limit.period
+      ratelimit_requests_per_period = try(local.specpulse_live_rule.ratelimit.ratelimit.requests_per_period, null) == local.specpulse_auth_start_limit.requests
+      ratelimit_mitigation_timeout  = try(local.specpulse_live_rule.ratelimit.ratelimit.mitigation_timeout, null) == local.specpulse_auth_start_limit.mitigation
+      ratelimit_characteristics = (try(sort(local.specpulse_live_rule.ratelimit.ratelimit.characteristics), null)
+      == sort(local.specpulse_auth_start_characteristics))
+    },
+  )
+  specpulse_live_failing = sort([for name, ok in local.specpulse_live_checks : name if !ok])
+  specpulse_zone_live    = length(local.specpulse_records) > 0 && length(local.specpulse_live_failing) == 0
+}
+
+# The live check by name, with the failing checks and the live rule of each entrypoint: null until the zone has a
+# record. A plan the check refuses names the failing checks in its error; a plan that passes shows this.
+output "specpulse_zone_live" {
+  value = length(local.specpulse_records) == 0 ? null : {
+    failing = local.specpulse_live_failing
+    checks  = local.specpulse_live_checks
+    rules   = local.specpulse_live_rule
+  }
 }
 
 data "cloudflare_bot_management" "specpulse_live" {

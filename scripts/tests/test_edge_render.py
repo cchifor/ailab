@@ -1080,26 +1080,36 @@ class SpecpulseZoneSettings(unittest.TestCase):
         self.assertIn('data "cloudflare_ruleset" "specpulse_live" {\n'
                       "  for_each = { for k, ids in local.specpulse_live_ids : k => ids[0] if length(ids) == 1 }\n"
                       "  zone_id  = local.specpulse_zone_id\n  id       = each.value\n}", self.tf)
-        for check in ("try(data.cloudflare_bot_management.specpulse_live[0].fight_mode, null) == false",
-                      "try(data.cloudflare_bot_management.specpulse_live[0].enable_js, null) == false",
-                      'local.specpulse_live_entrypoints == toset([for rs in values(local.specpulse_rulesets) : '
+        # every check by name (the refusal lists the failing ones): the zone's switches and entrypoints, and in each
+        # entrypoint its one rule, enabled, with the reviewed action and expression, and the rate limit's parameters.
+        # Compared with the whitespace collapsed, so `tofu fmt`'s alignment does not matter
+        flat = " ".join(self.tf.split())
+        for check in ("bot_fight_mode_off = try(data.cloudflare_bot_management.specpulse_live[0].fight_mode, null) == false",
+                      "js_detections_off = try(data.cloudflare_bot_management.specpulse_live[0].enable_js, null) == false",
+                      'entrypoints_exact = local.specpulse_live_entrypoints == toset([for rs in values(local.specpulse_rulesets) : '
                       '"${rs.phase} ${rs.name}"])',
-                      'if r.kind == "zone"', "&& local.specpulse_rules_live)",
-                      "length(try(local.specpulse_live_rules[k], [])) == 1",
-                      "&& try(local.specpulse_live_rules[k][0].enabled, null) == true",
-                      "&& try(local.specpulse_live_rules[k][0].action, null) == rs.action",
-                      "&& try(local.specpulse_live_rules[k][0].expression, null) == rs.expression",
-                      "try(local.specpulse_live_rules.ratelimit[0].ratelimit.period, null) == "
+                      'if r.kind == "zone"',
+                      '"${k}_one_rule" = length(try(local.specpulse_live_rules[k], [])) == 1',
+                      '"${k}_enabled" = try(local.specpulse_live_rule[k].enabled, null) == true',
+                      '"${k}_action" = try(local.specpulse_live_rule[k].action, null) == rs.action',
+                      '"${k}_expression" = try(local.specpulse_live_rule[k].expression, null) == rs.expression',
+                      "ratelimit_period = try(local.specpulse_live_rule.ratelimit.ratelimit.period, null) == "
                       "local.specpulse_auth_start_limit.period",
-                      "try(local.specpulse_live_rules.ratelimit[0].ratelimit.requests_per_period, null) == "
-                      "local.specpulse_auth_start_limit.requests",
-                      "try(local.specpulse_live_rules.ratelimit[0].ratelimit.mitigation_timeout, null) == "
-                      "local.specpulse_auth_start_limit.mitigation",
-                      "try(sort(local.specpulse_live_rules.ratelimit[0].ratelimit.characteristics), null) == "
-                      "sort(local.specpulse_auth_start_characteristics)"):
-            self.assertIn(check, self.tf)
+                      "ratelimit_requests_per_period = try(local.specpulse_live_rule.ratelimit.ratelimit.requests_per_period, "
+                      "null) == local.specpulse_auth_start_limit.requests",
+                      "ratelimit_mitigation_timeout = try(local.specpulse_live_rule.ratelimit.ratelimit.mitigation_timeout, "
+                      "null) == local.specpulse_auth_start_limit.mitigation",
+                      "ratelimit_characteristics = (try(sort(local.specpulse_live_rule.ratelimit.ratelimit.characteristics), "
+                      "null) == sort(local.specpulse_auth_start_characteristics))",
+                      "specpulse_live_failing = sort([for name, ok in local.specpulse_live_checks : name if !ok])",
+                      "specpulse_zone_live = length(local.specpulse_records) > 0 && "
+                      "length(local.specpulse_live_failing) == 0"):
+            self.assertIn(check, flat)
+        # the refusal names the failing checks
+        self.assertIn('whose settings are not live, failing: ${join(", ", local.specpulse_live_failing)}', dns)
         # no resource reference: a chifor.me record's plan never pulls in this zone's resources
         live = self.tf[self.tf.index("  specpulse_live_entrypoints = "):self.tf.index('data "cloudflare_bot_management"')]
+        self.assertIn('output "specpulse_zone_live" {', live)  # the diagnostics, null until the zone has a record
         self.assertNotRegex(live, r"(?<!data\.)\bcloudflare_(ruleset|bot_management)\.specpulse")
 
     def test_bot_fight_mode_and_js_detections_off(self):

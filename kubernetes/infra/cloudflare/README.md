@@ -85,6 +85,18 @@ does not declare (`local.specpulse_zone_live`). Verify each rule
 while both hosts are still `publish: false`, then again from outside after publication
 (`docs/runbooks/specpulse-hosted.md`, phase 4).
 
+**After the flip, the zone's settings gate every plan of this module.** Once `dns-records.json` has a record in
+`specpulse.ai`, each plan reads the zone's settings from Cloudflare and checks them, by name
+(`local.specpulse_live_checks`). Any drift there blocks plans that have nothing to do with it: a dashboard edit, a
+changed or extra rule, a new entrypoint, Bot Fight Mode back on. Every untargeted plan then fails, `chifor.me`'s
+records included, with `<record> is in zone specpulse.ai, whose settings are not live, failing: <check names>`. A
+plan targeted at a `chifor.me` record does not read the zone, and still runs. To see what failed, read the names
+in the error, then take the runbook's `readback` and compare it with phase 4, step 3's values. A plan that passes
+shows the checks and the live rules as the output `specpulse_zone_live`. To clear the drift, run phase 4, step 2's
+targeted, saved settings plan again: its `tofu show` holds only the settings that drifted. Apply it, then read back
+as in step 3. An entrypoint the module does not declare is not cleared that way: it is a STOP, for a reviewed
+migration (above).
+
 ## DNS
 
 `dns.tf` manages one record per host of the edge registry (ADR 0040): it creates exactly the records in

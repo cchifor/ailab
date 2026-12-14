@@ -516,9 +516,11 @@ settings are already live: Bot Fight Mode and JS detections off, the zone's entr
 `specpulse-zone.tf`, and each holding exactly its one reviewed rule, enabled, with the reviewed action and
 expression, the rate limit with its reviewed period, threshold, timeout and characteristics. It reads them from
 Cloudflare at plan time (`local.specpulse_zone_live`). So a plan that would create the records together with the
-settings, or without them, fails, whatever it targets. `scripts/tests/cloudflare_dns_guards.py` plans both, and an
-empty entrypoint, a disabled, changed or extra rule. The rules' other parameters (cache off, the configuration
-rule's settings) are not in that check: step 3's readback shows them.
+settings, or without them, fails, whatever it targets. Each check has a name (`local.specpulse_live_checks`), and
+the refusal lists the ones that failed: `... whose settings are not live, failing: ratelimit_enabled (...)`.
+`scripts/tests/cloudflare_dns_guards.py` plans both, and an empty entrypoint, a disabled, changed or extra rule. The
+rules' other parameters (cache off, the configuration rule's settings) are not in that check: step 3's readback
+shows them.
 
 1. **Prep merged.** Flux rolls the connectors on the config-revision bump. `rollout status` alone can pass on the
    old Deployment before Flux has applied the merge, and a connector's readiness only proves the tunnel, not its
@@ -699,9 +701,9 @@ rule's settings) are not in that check: step 3's readback shows them.
    The apply runs only on a zone exactly as it was when the plan was made. If `cmp` reports a difference, or the
    apply does not follow the plan within minutes, discard the plan (`rm "$plan_dir/phase4-dns.tfplan"`), find what
    changed, and start again from the first readback. A plan refused with "whose settings are not live" means step 2
-   is not done, or has been undone: go back to it. A read the token is not allowed fails the plan, and never passes
-   it. If the apply stops partway (one record created), roll back with step 7, which removes exactly the records
-   that exist.
+   is not done, or has been undone: its error names the failing checks. Go back to step 2. A read the token is not
+   allowed fails the plan, and never passes it. If the apply stops partway (one record created), roll back with step
+   7, which removes exactly the records that exist.
 6. **From outside the LAN** (a phone hotspot):
    - `curl -sI https://specpulse.ai/` answers 303 to `/login`, on a Cloudflare certificate;
    - `/healthz` gets 404;
@@ -878,6 +880,23 @@ rule's settings) are not in that check: step 3's readback shows them.
    `ailab.io/config-revision` bump, then the policy check of "Pre-drill test sign-in", step 1, which now prints
    `0 []`. Existing customers can still sign in. After the flip they are customers, not test data: removing one is
    the owner's decision, never "Revoking an enrollment that is not the owner's", which applies only before the flip.
+
+**After step 6: the zone's settings gate every plan of the module.** From the flip on, `dns-records.json` has
+records in `specpulse.ai`, so every plan of `kubernetes/infra/cloudflare` reads the zone's settings from
+Cloudflare and checks them (`local.specpulse_live_checks`). Any drift in the zone blocks plans that have nothing to
+do with it: a dashboard edit, a changed or extra rule, a new entrypoint, Bot Fight Mode back on. Every untargeted
+plan of the module then fails, `chifor.me`'s records included, until the drift is undone. A plan targeted at a
+`chifor.me` record does not read the zone, and still runs. To see what failed:
+- the error names the failing checks: `<record> is in zone specpulse.ai, whose settings are not live, failing:
+  <check names> (...)`. A name is the entrypoint and what was compared: `entrypoints_exact`, `bot_fight_mode_off`,
+  `ratelimit_enabled`, `ratelimit_expression`, and so on;
+- `readback "$plan_dir/now.json"` (the preamble above) shows what Cloudflare has, against step 3's values;
+- a plan that passes shows the checks, the failing ones and the live rules as the output `specpulse_zone_live`.
+
+To clear drift in what `specpulse-zone.tf` sets, run step 2's targeted, saved settings plan again. Its `tofu show`
+must hold only the drifted settings, changed back to the reviewed values. Apply that file, then read back as in step
+3. An entrypoint the module does not declare is not cleared that way. It is a STOP, as in step 2: the owner decides,
+then a reviewed migration.
 
 ## Empty-database bootstrap (rebuild from current Git)
 
