@@ -29,7 +29,10 @@
 #   3. its hostnames are exactly the registry's PUBLISHED hosts (none for a `publish: false` host);
 #   4. its default zone and tunnel are this module's, and every record's zone is in local.edge_zone_ids;
 #   5. (per record only) every record has exactly one of the three shapes above, is a published host's,
-#      and is named inside its own zone.
+#      and is named inside its own zone;
+#   6. every record's zone and name are the ones the REGISTRY gives that host (local.edge_expected_names,
+#      derived here, not read from the file): the hashes are self-reported, so without this an artifact
+#      with recomputed hashes could point a published key at an unpublished name.
 # The hashes are self-reported by the file. They catch a stale render and an edit made by hand; they
 # are not a signature. Parity with the renderer itself is enforced by CI's `render.py --check` on every
 # push (it regenerates the file and refuses any difference) and by `just edge-dns-plan/-apply`, which
@@ -61,6 +64,18 @@ locals {
   edge_registry_hosts = [for k, h in yamldecode(local.edge_registry).hosts : k if try(h.publish, true)]
   edge_dns            = jsondecode(file("${path.module}/../../edge/dns-records.json"))
   tunnel_target       = "${var.tunnel_id}.cfargotunnel.com"
+  # Each published host's zone and name, derived HERE from the registry as render.py's zone_of() and fqdn()
+  # derive them (zone: the host's, else the default; name: the host's, else its id; "@" is the zone apex).
+  # Guard 6 holds every record to these, so an artifact that keeps a published key but gives it another name
+  # or zone (an unpublished host's, say) fails, whatever hashes it carries.
+  edge_registry_doc = yamldecode(local.edge_registry)
+  edge_expected_names = {
+    for k, h in local.edge_registry_doc.hosts : k => {
+      zone = try(h.zone, local.edge_registry_doc.zone)
+      fqdn = (try(h.name, k) == "@" ? try(h.zone, local.edge_registry_doc.zone)
+      : "${try(h.name, k)}.${try(h.zone, local.edge_registry_doc.zone)}")
+    } if try(h.publish, true)
+  }
   # Zone name -> Cloudflare zone id (ids are not secrets). The token has DNS edit on every zone of the
   # account (read 2026-12-14), so this map, not the token, is what limits the zones this module writes.
   edge_zone_ids = {
@@ -92,6 +107,12 @@ output "edge_dns_artifact" {
     condition = (local.edge_dns.zone == "chifor.me" && local.edge_dns.tunnel_id == var.tunnel_id
     && alltrue([for r in values(local.edge_dns.records) : contains(keys(local.edge_zone_ids), try(r.zone, local.edge_dns.zone))]))
     error_message = "kubernetes/edge/dns-records.json names another default zone or tunnel than this module (chifor.me, var.tunnel_id), or a zone missing from local.edge_zone_ids."
+  }
+  precondition {
+    condition = alltrue([for k, r in local.edge_dns.records :
+      try(local.edge_expected_names[k].zone, null) == try(r.zone, local.edge_dns.zone)
+    && try(local.edge_expected_names[k].fqdn, null) == try(r.fqdn, "${k}.${local.edge_dns.zone}")])
+    error_message = "kubernetes/edge/dns-records.json names a host differently from kubernetes/edge/hostnames.yaml (its zone or its name): run `just edge-render`."
   }
 }
 
@@ -152,6 +173,12 @@ resource "cloudflare_dns_record" "edge" {
       condition = (try(each.value.fqdn, "${each.key}.${local.edge_dns.zone}") == try(each.value.zone, local.edge_dns.zone)
       || endswith(try(each.value.fqdn, "${each.key}.${local.edge_dns.zone}"), ".${try(each.value.zone, local.edge_dns.zone)}"))
       error_message = "kubernetes/edge/dns-records.json: the name of ${each.key} is not inside its zone."
+    }
+    # guard 6, on the record itself: the zone and the name the registry gives this published host
+    precondition {
+      condition = (try(local.edge_expected_names[each.key].zone, null) == try(each.value.zone, local.edge_dns.zone)
+      && try(local.edge_expected_names[each.key].fqdn, null) == try(each.value.fqdn, "${each.key}.${local.edge_dns.zone}"))
+      error_message = "kubernetes/edge/dns-records.json: ${each.key} is not named as kubernetes/edge/hostnames.yaml names it (zone ${try(local.edge_expected_names[each.key].zone, "none")}, name ${try(local.edge_expected_names[each.key].fqdn, "none")}): run `just edge-render`."
     }
   }
 

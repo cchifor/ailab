@@ -303,6 +303,10 @@ edge-dns-plan *args:
 edge-dns-apply *args:
     python scripts/edge/render.py --check
     tofu -chdir=kubernetes/infra/cloudflare apply {{args}}
+# The record guards refuse a forged dns-records.json (hashes recomputed, a published key renamed): `tofu test` with a
+# mocked provider on a copy of the module, in docker. No credentials; needs network for `tofu init`.
+edge-dns-guards-test:
+    python scripts/tests/cloudflare_dns_guards.py
 
 # Every in-cluster caller of a cluster_access host (router, relay) can reach the edge proxy (live cluster, read-only).
 # Exit 1 lists a BLOCKED caller: give it a grant in kubernetes/apps/apps/edge/proxy/cluster-egress.yaml.

@@ -798,12 +798,14 @@ class DnsRecords(unittest.TestCase):
         self.assertIn('local.edge_dns.binding_sha256 == sha256("${local.edge_registry}\\n${jsonencode(local.edge_dns.records)}")', guard)
         self.assertIn("setsubtract(keys(local.edge_dns.records), local.edge_registry_hosts)", guard)
         self.assertIn("setsubtract(local.edge_registry_hosts, keys(local.edge_dns.records))", guard)
-        self.assertEqual(guard.count("precondition {"), 4)
-        # the same four on every record too: a `-target` plan prunes an output with no resource ancestors
+        self.assertEqual(guard.count("precondition {"), 5)
+        # the same on every record too: a `-target` plan prunes an output with no resource ancestors. Guard 6 is
+        # per record there (each.key, not a loop), test_dns_tf_publishes_only_published_hosts_in_their_zones
         resource = tf[tf.index('resource "cloudflare_dns_record" "edge"'):]
         for line in [ln.strip() for ln in guard.splitlines() if ln.strip().startswith(("condition", "&& length"))]:
-            self.assertIn(line, resource)
-        self.assertEqual(resource.count("precondition {"), 8)
+            if line != "condition = alltrue([for k, r in local.edge_dns.records :":
+                self.assertIn(line, resource)
+        self.assertEqual(resource.count("precondition {"), 9)
         # a direct record needs a DNS-only direct target (read, never managed here)
         self.assertIn('data "cloudflare_dns_records" "apex"', tf)
         self.assertIn("name    = { exact = local.direct_target }", tf)
@@ -831,6 +833,18 @@ class DnsRecords(unittest.TestCase):
         self.assertIn("each.value.content == local.direct_target", resource)
         self.assertIn('try(each.value.fqdn, "${each.key}.${local.edge_dns.zone}") != local.direct_target', resource)
         self.assertNotIn("each.value.content == local.edge_dns.zone", resource)
+        # guard 6: each record's zone and name are the registry's, derived in the module (as zone_of and fqdn),
+        # on the output and on the record; scripts/tests/cloudflare_dns_guards.py runs it against forged artifacts
+        self.assertIn('zone = try(h.zone, local.edge_registry_doc.zone)', tf)
+        self.assertIn('fqdn = (try(h.name, k) == "@" ? try(h.zone, local.edge_registry_doc.zone)', tf)
+        self.assertIn('} if try(h.publish, true)', tf)
+        output = tf[tf.index('output "edge_dns_artifact"'):tf.index('resource "cloudflare_dns_record" "edge"')]
+        self.assertIn("try(local.edge_expected_names[k].fqdn, null) == try(r.fqdn, \"${k}.${local.edge_dns.zone}\")",
+                      output)
+        self.assertIn("try(local.edge_expected_names[each.key].fqdn, null) == try(each.value.fqdn, "
+                      "\"${each.key}.${local.edge_dns.zone}\")", resource)
+        self.assertIn("try(local.edge_expected_names[each.key].zone, null) == try(each.value.zone, local.edge_dns.zone)",
+                      resource)
         reg = committed()
         self.assertEqual(reg["direct_target"], "chifor.me")
         self.assertEqual(set(reg["zones"]) - {"chifor.me", "specpulse.ai"}, set(),

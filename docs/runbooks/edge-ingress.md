@@ -102,8 +102,10 @@ the renderer's own output, not just self-consistent. Its plan FAILS (preconditio
 output `edge_dns_artifact` for an untargeted plan, and on each record, which a `-target` plan keeps) when the file was not rendered
 from the committed registry (a hash of it), when its records are not the ones rendered for that registry
 (a hash over both: a record edited, added or dropped by hand), when its hostnames are not exactly the
-registry's hosts, when it names another zone or tunnel, or when a record has no valid shape. Fix the
-registry and re-render; never edit the JSON.
+registry's hosts, when it names another zone or tunnel, when a record has no valid shape, or when a record's
+zone or name is not the one the registry gives that host (derived in the module, so recomputed hashes do not
+help a renamed record). Fix the registry and re-render; never edit the JSON. `just edge-dns-guards-test` runs
+these guards against forged files (`tofu test` with a mocked provider, in docker, no credentials).
 
 Any registry edit moves both hashes, even one that changes no record (a `lan_dns` flip, a comment):
 `registry_sha256` is over the registry text, and `binding_sha256` over that text plus the records. That
