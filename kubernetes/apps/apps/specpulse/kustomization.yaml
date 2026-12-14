@@ -289,17 +289,22 @@ images:
   #
   # Current deployment and rollback
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
-  # The scheduler reads its schedule from the database. Both images support the Vue pages
+  # The scheduler reads its schedule from the database. The current and previous schema 0022 images support Vue
   # and operational.iteration_weeks. To switch to classic pages, remove SPECPULSE_UI below.
-  # Validation inventory, immutable revisions and offline review tools. Schema 0021 and 0022 are additive.
-  # Verified the registry digest and OCI revision for sha-2e90a8b6090ff6f37eb929bd28fa77e79600a8a2.
+  # #115 keeps the feature-set picker, report scroll positions and dialogs stable.
+  # Verified the registry digest and OCI revision for sha-365ede0cb806fc98115a2b5962fea29214a18d73. Schema stays at 0022.
+  # To roll back #115 when idle, re-pin the previous schema 0022 image without restoring the database.
+  # Previous image from main 2e90a8b, publish run 189525, #113 and #114
+  # sha256:4f91d905baa971dcb606f561cba565147d31d423186141e29f42b2ca1a0dbf87
+  #
+  # Historical rollback before validation inventory and immutable revisions (#113 and #114)
   # Prefer a forward fix. Downgrade requires idle workers, no unsettled calls, empty queues and the verified
   # pre-upgrade schema 0020 backup. Preserve the current database and review later writes before any restore.
   # Restore that backup in maintenance with the previous image (main 7db6768, publish run 188637, schema 0020)
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:4f91d905baa971dcb606f561cba565147d31d423186141e29f42b2ca1a0dbf87 # publish run 189525, main 2e90a8b6090ff6f37eb929bd28fa77e79600a8a2, #113, #114
+    digest: sha256:d1c8efb819e1b26042278c2d9a9bd5027d6fab412b9ed9a4ab690a3214952c8f # publish run 190226, main 365ede0cb806fc98115a2b5962fea29214a18d73, #115
 patches:
   # Enable all built-in Vue pages with SPECPULSE_UI=all on the application container and keep its memory override.
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
