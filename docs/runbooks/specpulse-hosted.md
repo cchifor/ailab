@@ -435,8 +435,10 @@ sign-up.
    owner's. The superseded flow's close step was also the plan's "lowering keeps existing customers" check. This
    flow does not run that check.
 
-**Revoking an enrollment that is not the owner's.** Closing the limit keeps an existing enrollment: that customer can
-still sign in. To take one out:
+**Revoking an enrollment that is not the owner's.** Before the flip only. Until then only phase 3 sources can enroll,
+and every enrollment that is not the owner's is one to take out. From the flip on, sign-up is public: an enrollment
+that is not the owner's is a customer, and this procedure never applies to it. Closing the limit keeps an existing
+enrollment: that customer can still sign in. To take one out:
 1. Disable the account first, so it cannot sign in while you work. Do this for the `sp-login` user and for the customer
    realm's user, with kcadm in the pod (administration path below):
    - disable the user: `update users/<id> -r <realm> -s enabled=false`;
@@ -827,15 +829,31 @@ rule's settings) are not in that check: step 3's readback shows them.
        and address, so if the two colos differ, say so in the evidence: the colos alone also kept the two counters
        apart. Cloudflare picks the colo, and the check does not require the same one;
      - the edge access log shows the phone's address as the client of the phone's requests;
-   - **a new enrollment and a returning sign-in, through Cloudflare** (the phone, not the LAN):
-     - sign up with an owner-controlled Google account that has not enrolled yet. The flow is Google, the broker, the
-       form POST to `/auth/callback`, and the new workspace opens. Then check it as step 2 of "Pre-drill test
-       sign-in" does: a new `sp-<hex>` realm whose only user is linked (`central`) to that Google identity, its
-       `google` link in `sp-login`, and one new `members` row, `ready` (the stage query of "Monitoring: stalled
-       provisioning"). It is the policy's next enrollment and counts against the 25. Remove it afterwards with
-       "Revoking an enrollment" if it should not stay;
-     - sign out, then sign in with the owner's first test account. It opens the owner's existing workspace, and no
-       realm, `members` row or `sp-login` user is added;
+   - **a new enrollment and a returning sign-in, through Cloudflare** (the phone, not the LAN). Sign-up is public
+     from the flip on: other customers may enroll in the same minutes, and their arrivals are evidence of nothing.
+     So every check here is scoped to the controlled test account, its identity, its realm and its membership,
+     never to a count of users, realms or rows:
+     - sign up with an owner-controlled Google account that has not enrolled yet, `$A` below. The flow is Google,
+       the broker, the form POST to `/auth/callback`, and the new workspace opens. Then, with the administration
+       path below:
+       - in `sp-login`, `get users -r sp-login -q email=$A -q exact=true --fields id,username,email` lists exactly
+         one user, and `get users/<id>/federated-identity -r sp-login`, with its id, lists one `google` link whose
+         `userName` is `$A`;
+       - its membership, read in the pod like the stage query of "Monitoring: stalled provisioning": exactly one
+         row, `ready`, whose `customer` is a `sp-<hex>` realm:
+
+         ```sh
+         kubectl --context admin@ai -n specpulse-hosted exec deploy/specpulse-hosted -c provision -- python -c \
+           "import sqlite3,sys;print(sqlite3.connect('file:/control/identity.db?mode=ro',uri=True).execute('select customer,stage from members where broker_sub=?',(sys.argv[1],)).fetchall())" <id>
+         ```
+
+       - in that realm, `get users -r <customer> --fields id,username,email` lists exactly one user, with `$A`, and
+         its `federated-identity` lists one `central` link.
+
+       It is the owner's, one of the 25, and it stays;
+     - sign out, then sign in with the owner's first test account. It opens the workspace it opened before the flip.
+       Its address still has exactly one `sp-login` user (the same query), and that user exactly one `members` row
+       (the same query, with its id): the same `customer`, `ready`;
    - `specpulse.chifor.me` is unchanged (LAN only).
 7. **Rollback**, the same whether both records exist, one, or none (a step 5 apply that stopped partway). Close the
    routes first, then remove exactly the records that exist:
@@ -861,10 +879,11 @@ rule's settings) are not in that check: step 3's readback shows them.
 
    The zone settings can stay.
 
-   Sign-up stays open on the LAN and cluster listeners after the revert: the admission policy is separate. To go
-   back to the restricted phase 3, also close it: `personal_limit = 0`, with no `[domains]`, one SOPS commit with the
+   Sign-up stays open on the LAN and cluster listeners after the revert: the admission policy is separate. To go back
+   to the restricted phase 3, also close it: `personal_limit = 0`, with no `[domains]`, one SOPS commit with the
    `ailab.io/config-revision` bump, then the policy check of "Pre-drill test sign-in", step 1, which now prints
-   `0 []`. Existing customers can still sign in; revoke any that should not ("Revoking an enrollment").
+   `0 []`. Existing customers can still sign in. After the flip they are customers, not test data: removing one is
+   the owner's decision, never "Revoking an enrollment that is not the owner's", which applies only before the flip.
 
 ## Empty-database bootstrap (rebuild from current Git)
 
