@@ -262,9 +262,9 @@ The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-a
    - `kubectl --context admin@ai -n edge logs -l app.kubernetes.io/name=edge-proxy -c caddy --since=10m --tail=-1 | grep -c p3check`
      must print 0.
    - The real form POST is the owner's sign-in, which follows the plan's phase 3 Verify list.
-8. **Owner's test** (see "Pre-drill test sign-in, owner only" below). It covers a fresh Google identity and an existing one, through the real
-   allowlist. Record anything the allowlist refused (a 404 in the edge log on `auth.specpulse.ai`). A missing path is a
-   registry change with its tests, never a wider rule.
+8. **Owner's test** (see "Pre-drill test sign-in, owner only" below). It covers a fresh Google identity and an
+   existing one, through the real allowlist. Record anything the allowlist refused (a 404 in the edge log on
+   `auth.specpulse.ai`). A missing path is a registry change with its tests, never a wider rule.
 
 **The global switches.** `force_tunnel` and `edge_default` are proven by `just edge-test` and are not flipped live for
 this phase. The runtime fixture runs these hosts in three variants:
