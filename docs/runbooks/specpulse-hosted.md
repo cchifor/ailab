@@ -262,9 +262,9 @@ The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-a
    - `kubectl --context admin@ai -n edge logs -l app.kubernetes.io/name=edge-proxy -c caddy --since=10m --tail=-1 | grep -c p3check`
      must print 0.
    - The real form POST is the owner's sign-in, which follows the plan's phase 3 Verify list.
-8. **Owner's test.** It covers a fresh Google identity and an existing one, through the real allowlist. Record
-   anything the allowlist refused (a 404 in the edge log on `auth.specpulse.ai`). A missing path is a registry change
-   with its tests, never a wider rule.
+8. **Owner's test** (see "Pre-drill test sign-in, owner only" below). It covers a fresh Google identity and an existing one, through the real
+   allowlist. Record anything the allowlist refused (a 404 in the edge log on `auth.specpulse.ai`). A missing path is a
+   registry change with its tests, never a wider rule.
 
 **The global switches.** `force_tunnel` and `edge_default` are proven by `just edge-test` and are not flipped live for
 this phase. The runtime fixture runs these hosts in three variants:
@@ -284,6 +284,39 @@ them public.
 - Neither name has a Cloudflare record from the module: `just edge-dns-plan` shows none.
 
 Phase 4 (`publish: true`, tunnel routes, zone settings) is a separate change.
+
+### Pre-drill test sign-in, owner only
+
+Owner decision, 2026-12-14: the owner may sign in on the LAN as soon as phase 3 is live, BEFORE the phase 2.5 restore
+drill. Until the first verified backup, everything created counts as test data, and there are no other users.
+
+**Where the policy lives.** The policy is `policy` (TOML) in the SOPS Secret `specpulse-hosted-keys`,
+`kubernetes/apps/specpulse-hosted/install/specpulse-hosted-keys.sops.yaml`. It is not in the edge registry. Phase 3
+leaves it closed (`personal_limit = 0`, no domains). Opening it is an operator commit: edit the file with `sops` and
+never print it.
+
+**What "owner only" can mean.** The policy has no per-address allowlist for personal (unmanaged Google) accounts.
+`personal_limit` admits the first N new identities in arrival order. A display name or an email suffix has no effect
+(`docs/hosted.md` of cchifor/specpulse, step 4). A managed domain can pin a founding address, but only after the DNS
+challenge and founder authorization of step 4, so it is not used here. Arrival order is therefore the only
+restriction, and every phase 3 source competes for a slot: the LAN tier, including dev-workers and CI runners, and
+the cluster tier.
+
+To keep it to the owner:
+1. Set `personal_limit = 1`, with no `[domains]`. In the SAME commit, bump `ailab.io/config-revision` in
+   `app/deployment.yaml`. Merge, and wait for `web` and `provision` to roll.
+2. The owner signs in at once with the first test account. Check that one customer realm exists:
+   - `/data/workspaces/<realm>` exists, or
+   - `kcadm get realms` lists one `sp-<hex>` realm.
+
+   If the realm is not the owner's, STOP. Set `personal_limit = 0` and treat the realm as test data to remove.
+3. For the second test account: raise to `personal_limit = 2` (and the revision bump) only right before the owner signs
+   in with it, then check the same way.
+4. When the test is done, set `personal_limit` back to `0` (and bump the revision). Existing customers can still sign in,
+   and no new one is admitted. That is also the plan's "lowering keeps existing customers" check.
+
+Sign-up beyond the owner's accounts stays closed. The production policy is the owner's later decision, and the test
+memberships persist into it (plan, phase 3 Verify).
 
 ## Empty-database bootstrap (rebuild from current Git)
 
