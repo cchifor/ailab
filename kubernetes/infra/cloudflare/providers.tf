@@ -11,7 +11,9 @@
 #   Zone (specpulse.ai only) -> Cache Rules     -> Edit   (the cache ruleset, http_request_cache_settings)
 #   Zone (specpulse.ai only) -> Config Rules    -> Edit   (the configuration ruleset, http_config_settings)
 #   Zone (specpulse.ai only) -> Zone WAF        -> Edit   (the rate-limiting ruleset, http_ratelimit)
-#   (Zone Settings is not needed. Cloudflare's Cache Rules API page also lists Account -> Account Rulesets and
+#   Zone (specpulse.ai only) -> Zone Settings   -> Read   (not this module: the runbook's readback reads the
+#                                                         security level, docs/runbooks/specpulse-hosted.md, phase 4)
+#   (Cloudflare's Cache Rules API page also lists Account -> Account Rulesets and
 #   Account Filter Lists -> Edit; the token lacks them, 2026-12-14, and phase 4's settings apply decides: see
 #   docs/runbooks/specpulse-hosted.md, phase 4, step 2.)
 # The Organizations/IdPs/Groups scope is required by the Authelia identity provider in access.tf. It is

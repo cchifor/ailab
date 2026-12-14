@@ -569,9 +569,13 @@ cache rule caching, and the browser check on. Each expression is compared with i
    - on `specpulse.ai`, `Zone WAF` (`cloudflare_ruleset.specpulse_ratelimit`, phase `http_ratelimit`);
    - on `specpulse.ai`, `DNS`, for the flip's two records (step 5).
 
-   The owner granted the four rule and bot permissions on 2026-12-14, with `Zone Settings` as well, which nothing in
-   the module uses. The coordinator read the zone with the token at about 17:1xZ: settings, bot management, the
-   rulesets list and DNS answer 200. That proves read access. Write is proved only by this step's apply.
+   And one read: on `specpulse.ai`, `Zone Settings` `Read`. The module does not use it, but `readback` (above) does:
+   it reads the security level (`/settings/security_level`), which steps 3 and 5 compare. Without it every readback
+   fails, so step 5's plan and apply never run.
+
+   The owner granted the four rule and bot permissions on 2026-12-14, with `Zone Settings` as well. The coordinator
+   read the zone with the token at about 17:1xZ: settings, bot management, the rulesets list and DNS answer 200.
+   That proves read access. Write is proved only by this step's apply.
 
    Cloudflare's Cache Rules API page also lists, on the account, `Account Rulesets` and `Account Filter Lists` (read
    2026-12-14). The token does not have them. If the apply refuses `cloudflare_ruleset.specpulse_cache` for
