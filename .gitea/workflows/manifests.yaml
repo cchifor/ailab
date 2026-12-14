@@ -110,6 +110,11 @@ jobs:
       - name: Renovate config keeps its lookup fixes (single hostRules key, tagless pins off)
         run: python3 -m unittest scripts.tests.test_renovate_config
 
+      # The hosted SpecPulse identity layer's security contract (resource membership, prune protections,
+      # restricted containers, closed ingress, Flux health expression). PyYAML is the runner's system package.
+      - name: Hosted SpecPulse identity layer keeps its security contract
+        run: python3 -m unittest scripts.tests.test_specpulse_hosted_identity
+
       # The S2S Phase 4 probes (scripts/s2s/, docs/runbooks/s2s-identity.md): the in-pod verdict
       # logic against fabricated JWTs and canned gatekeeper answers, then phase4-probes.sh end to end
       # against stub kubectl/curl and a gatekeeper emulator per replica: every mandatory refusal, the
