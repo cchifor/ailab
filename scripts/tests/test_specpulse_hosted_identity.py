@@ -27,6 +27,37 @@ def objects():
     return kust["resources"], out
 
 
+# Phase 1 admits NOBODY to the identity pods (ports 8080 and 9000). Later phases extend this list in their own PRs.
+IDENTITY_INGRESS_ALLOWLIST = []
+
+
+def selects(selector, labels):
+    """True when a pod/endpoint selector matches `labels`; an empty selector matches everything and
+    matchExpressions are treated as matching (the conservative reading for a security check)."""
+    selector = selector or {}
+    if selector.get("matchExpressions"):
+        return True
+    return all(labels.get(k) == v for k, v in (selector.get("matchLabels") or {}).items())
+
+
+def ingress_grants_to(objs, labels):
+    """Every ingress grant, in ANY NetworkPolicy or CiliumNetworkPolicy of `objs`, whose selector matches `labels`.
+    NetworkPolicy grants are additive, so the named `identity` policy alone proves nothing."""
+    grants = []
+    for d in objs:
+        spec = d.get("spec") or {}
+        name = d["metadata"]["name"]
+        if d["kind"] == "NetworkPolicy":
+            if selects(spec.get("podSelector"), labels):
+                grants += [(name, r) for r in spec.get("ingress") or []]
+        elif d["kind"] in ("CiliumNetworkPolicy", "CiliumClusterwideNetworkPolicy"):
+            for rule_spec in [spec] + list(spec.get("specs") or []):
+                if selects(rule_spec.get("endpointSelector"), labels):
+                    grants += [(name, r) for r in rule_spec.get("ingress") or []]
+                    grants += [(name, r) for r in rule_spec.get("ingressDeny") or []]
+    return grants
+
+
 class IdentityLayer(unittest.TestCase):
     def setUp(self):
         self.resources, self.objs = objects()
@@ -77,6 +108,31 @@ class IdentityLayer(unittest.TestCase):
         self.assertIn("-U identity", script)
         self.assertIn("-d identity", script)
         self.assertIn("date +%s", script)
+
+    def identity_labels(self):
+        return self.find("Deployment", "identity")["spec"]["template"]["metadata"]["labels"]
+
+    def test_no_policy_in_the_layer_admits_anyone_to_identity(self):
+        grants = ingress_grants_to([d for _, d in self.objs], self.identity_labels())
+        self.assertEqual([g for g in grants if g[1] not in IDENTITY_INGRESS_ALLOWLIST], [])
+
+    def test_the_ingress_check_catches_an_extra_grant(self):
+        """Negative fixture: a second policy (empty selector, or Cilium) that admits 8080 must fail the check."""
+        labels = self.identity_labels()
+        objs = [d for _, d in self.objs]
+        extra_np = {"kind": "NetworkPolicy", "metadata": {"name": "extra"},
+                    "spec": {"podSelector": {}, "policyTypes": ["Ingress"],
+                             "ingress": [{"ports": [{"port": 8080, "protocol": "TCP"}]}]}}
+        extra_cnp = {"kind": "CiliumNetworkPolicy", "metadata": {"name": "extra-cilium"},
+                     "spec": {"endpointSelector": {"matchLabels": {"app.kubernetes.io/name": "identity"}},
+                              "ingress": [{"fromEntities": ["cluster"]}]}}
+        for extra in (extra_np, extra_cnp):
+            grants = ingress_grants_to(objs + [extra], labels)
+            self.assertEqual([g[0] for g in grants], [extra["metadata"]["name"]], extra["kind"])
+        # A policy that selects other pods (the CNPG instances) is not an identity grant.
+        other = {"kind": "NetworkPolicy", "metadata": {"name": "other"},
+                 "spec": {"podSelector": {"matchLabels": {"cnpg.io/cluster": "x"}}, "ingress": [{}]}}
+        self.assertEqual(ingress_grants_to(objs + [other], labels), [])
 
     def test_identity_ingress_is_empty_and_cnpg_selectors_hold(self):
         ident = self.find("NetworkPolicy", "identity")["spec"]
