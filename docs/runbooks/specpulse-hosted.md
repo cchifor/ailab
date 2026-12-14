@@ -450,6 +450,24 @@ and continue at step 1 above (the revert must be in Git before Keycloak is scale
 completes, steps 4 and 5 apply: the app returns to 1 replica by a commit and `sp-login` must exist before any check). If a real realm exists,
 stop: that is a recovery decision for the owner, not a reset.
 
+## Updating the image
+
+The hosted app and the standalone specpulse.chifor.me (`docs/runbooks/specpulse.md`) run the same
+`registry.chifor.me/specpulse/specpulse` build, from specpulse `main`.
+- **Pins:** change the digest in `app/deployment.yaml` only, in all three places: `prepare`, `web` and `provision`. Update
+  `IMAGE` in `scripts/tests/test_specpulse_hosted_phase2.py` to match.
+- **Never the install Job.** `install/job.yaml` keeps the digest it ran with. It carries the force annotation, so a
+  template edit replaces it, and a replaced Job re-runs the one-time installer against a database that no longer has
+  `sp-install`. A deliberate re-run is a new Job name ("Empty-database bootstrap").
+- **Migrations:** each workspace's `app.db` migrates on its first open after the roll (`provision_storage`). A newer
+  build never runs on an older schema; going back to an older digest after a workspace has migrated needs that
+  workspace restored from before the roll.
+- **Check after the roll:** 2/2 Ready, 0 restarts, `/login` 200 from the LAN, and each workspace's `schema_migrations`
+  ends at the build's last migration after its next open.
+
+2026-12-14: moved from `1a3ff73e` (specpulse `00da414`, migrations to 0020) to `d1c8efb8` (`365ede0`, to 0022). That is
+the standalone's build, so its data can be cloned into the kartra.com workspace without a schema change.
+
 ## Maintenance scale-down (how Flux is kept from undoing it)
 
 A `kubectl scale` is reverted by the next reconciliation. Do it in Git, in this order, each as its own reviewed commit
