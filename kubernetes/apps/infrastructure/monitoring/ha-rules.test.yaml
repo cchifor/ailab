@@ -530,3 +530,48 @@ tests:
       - eval_time: 40m
         alertname: RelayRouterFilesNotReady
         exp_alerts: []
+
+  # sp-identity-pg (2026-12-14, hosted SpecPulse): the same two coverage checks as infra-pg.
+  - interval: 1m
+    name: a Ready sp-identity-pg pod with no CNPG metrics is caught; a missing target pages
+    input_series:
+      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-identity-pg-1"}'
+        values: "1+0x40"
+      - series: 'kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod="sp-identity-pg-2"}'
+        values: "1+0x40"
+      - series: 'cnpg_collector_up{namespace="specpulse-hosted", pod="sp-identity-pg-1"}'
+        values: "1+0x40"
+      - series: 'up{job="specpulse-hosted/sp-identity-pg-metrics", instance="10.244.1.5:9187"}'
+        values: "0+0x40"
+    alert_rule_test:
+      - eval_time: 16m
+        alertname: PostgresMetricsMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              condition: "true"
+              namespace: specpulse-hosted
+              pod: sp-identity-pg-2
+            exp_annotations:
+              summary: "sp-identity-pg-2 is Ready but exports no CNPG metrics"
+              description: >-
+                specpulse-hosted/sp-identity-pg-2 has been Ready for >15m with no cnpg_collector_up series, so
+                PostgresReplicaNotStreaming, PostgresReplicationLagHigh and PostgresMetricsTargetDown
+                are all BLIND for it -- and blind here looks exactly like healthy. Check that the
+                databases/infra-pg-metrics PodMonitor still selects this pod and still carries the
+                release label Prometheus selects on; a monitor whose labels stop matching
+                podMonitorSelector disappears silently, which is the live state of strive-pg
+                (ailab#594).
+      - eval_time: 11m
+        alertname: PostgresMetricsTargetDown
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: specpulse-hosted/sp-identity-pg-metrics
+              instance: "10.244.1.5:9187"
+            exp_annotations:
+              summary: "infra-pg metrics target 10.244.1.5:9187 is down"
+              description: >-
+                The CNPG exporter on 10.244.1.5:9187 has been unscrapeable for >10m, so
+                PostgresReplicaNotStreaming and PostgresReplicationLagHigh are BLIND for that pod. Treat
+                this as loss of replication coverage, not as a metrics nuisance.

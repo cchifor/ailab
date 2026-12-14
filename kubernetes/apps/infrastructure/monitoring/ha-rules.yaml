@@ -121,7 +121,11 @@ spec:
           # both pods read Ready, and NOTHING fires. Comparing the value closes that hole.
           # (codex review of #606.)
           expr: |
-            kube_pod_status_ready{condition="true", namespace="databases", pod=~"infra-pg-[0-9]+"} == 1
+            (
+              kube_pod_status_ready{condition="true", namespace="databases", pod=~"infra-pg-[0-9]+"} == 1
+              or
+              kube_pod_status_ready{condition="true", namespace="specpulse-hosted", pod=~"sp-identity-pg-[0-9]+"} == 1
+            )
               unless on(namespace, pod) (cnpg_collector_up == 1)
           for: 15m
           labels: { severity: warning }
@@ -141,7 +145,7 @@ spec:
           # exporter — failing open, which is the failure mode this group exists to remove. Per-target
           # `up == 0`, NOT a single absent(): one target failing while another still exports would slip
           # past absent() entirely.
-          expr: up{job="databases/infra-pg-metrics"} == 0
+          expr: up{job=~"databases/infra-pg-metrics|specpulse-hosted/sp-identity-pg-metrics"} == 0
           for: 10m
           labels: { severity: warning }
           annotations:
