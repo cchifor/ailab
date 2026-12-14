@@ -1,6 +1,8 @@
 # Implementation review — specpulse-hosted phase 4 — round 2
 
-<!-- codex-impl-review-status: pending -->
+<!-- codex-impl-review-status: finalized -->
+
+<!-- opus: finalized after round 2. The PR review of #2374 then split the flip off this branch: it is the one commit of specpulse-hosted/phase4-flip, on top of the preparation, opened after the preparation merges. -->
 
 <!-- opus: after this review the branch was rebased onto main 961d6aa29 (#2370, #2371), and #2371's launch-value paragraph folded into the owner test (4b1f7d52f); 388b5db38 fixes the members query's placeholder. The commits named below are now: 553734d46 f65507f2c, 6c63d04c5 8576d23c8, 4ba785fc5 70780a0a0, dd3bd8a1b 8dc1e80f0, 7369c50bb 37bcda759, d808f48f0 420652552, b561eb292 70b46c323, e9fe9e94c fd74e81c9, 314eede48 86c451f14, 1f3a89838 5d865c818, 27866f594 386d8658e, 621b9b0ec 5adc737d7, 964cb59d3 24eda76da, b29b5d8ab be2cf7d52, 892946e35 699b05943, b413e96d7 eb927bebd, 300168ae0 328b8631d, 1ed8c12c9 39c7e6c9c; the flip 251e8fa2d is rebuilt last. -->
 
