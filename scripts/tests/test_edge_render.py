@@ -458,16 +458,28 @@ class SpecpulseHosts(unittest.TestCase):
         problems = render.connector_route_problems(reg, ingress)
         self.assertEqual(len([p for p in problems if "router.chifor.me" in p]), 1, problems)
         self.assertIn("-> http://llm-router-edge.llm-router.svc.cluster.local:80", problems[0])
-        # the staged names: an exact route, a wildcard, or a catch-all to anything but a fixed status
+        # the staged names: an exact route, a wildcard, or a catch-all past the proxy (a backend, the proxy's
+        # direct listener, a look-alike of its tunnel Service)
         reg = committed()
-        for rule in ({"hostname": "specpulse.ai", "service": "http://edge-proxy-tunnel.edge.svc.cluster.local:8080"},
+        for rule in ({"hostname": "specpulse.ai", "service": "http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000"},
                      {"hostname": "*.specpulse.ai", "service": "http://x.svc:80"},
-                     {"hostname": "AUTH.specpulse.ai", "service": "http://x.svc:80"},
-                     {"service": "http://edge-proxy-tunnel.edge.svc.cluster.local:8080"}):
+                     {"hostname": "AUTH.specpulse.ai", "service": "http://identity.specpulse-hosted.svc.cluster.local:8080"},
+                     {"hostname": "specpulse.ai", "service": "https://edge-proxy.edge.svc.cluster.local:443"},
+                     {"hostname": "specpulse.ai", "service": "http://edge-proxy-tunnel.edge.svc.cluster.local:8081"},
+                     {"hostname": "specpulse.ai", "service": "http://edge-proxy-tunnel.edge.svc.cluster.local.evil:8080"},
+                     {"service": "http://x.svc:80"}):
             self.assertNotEqual(render.connector_route_problems(reg, ingress[:-1] + [rule]), [], rule)
+        # a fixed status, the proxy's tunnel listener (which answers 404 for an unpublished name: the runtime
+        # fixture's tunnel cases), and another zone's names
         for rule in ({"hostname": "specpulse.ai", "service": "http_status:404"}, {"service": "http_status:404"},
+                     {"hostname": "specpulse.ai", "service": render.TUNNEL_LISTENER},
+                     {"service": render.TUNNEL_LISTENER},
                      {"hostname": "*.chifor.me", "service": "http://x.svc:80"}):
             self.assertEqual(render.connector_route_problems(reg, ingress[:-1] + [rule]), [], rule)
+        self.assertEqual(render.TUNNEL_LISTENER, "http://edge-proxy-tunnel.edge.svc.cluster.local:8080")
+        svc = (ROOT / "kubernetes/apps/apps/edge/proxy/services.yaml").read_text(encoding="utf-8")
+        self.assertIn("name: edge-proxy-tunnel", svc)
+        self.assertIn("{ name: tunnel, port: 8080, targetPort: tunnel, protocol: TCP }", svc)
 
     def test_the_app_health_endpoint_is_refused_first(self):
         h = self.reg["hosts"]["specpulse-ai"]

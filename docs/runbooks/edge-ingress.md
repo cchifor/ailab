@@ -64,7 +64,9 @@ Steps 1-3 work from P2; step 4 needs the gateway reconciler (P3) and the registr
      - a zone id in `kubernetes/infra/cloudflare/dns.tf`;
      - DNS edit for the issuer token on that zone.
    - **Staged, `publish: false`.** The host gets no record and no tunnel route: Caddy's tunnel listener refuses
-     it, and CI refuses a `cloudflared.yaml` rule that routes its name. Publishing it is a later change of its own,
+     it. CI refuses a `cloudflared.yaml` rule that routes its name past the proxy. Such a rule may only answer a
+     fixed status, or go to the proxy's tunnel listener (`edge-proxy-tunnel:8080`), which refuses the name.
+     Publishing it is a later change of its own,
      with two parts. First the connector: a `cloudflared.yaml` rule (and the config-revision bump), and the
      tunnel's DNS for its zone, which `just edge-dns-apply` creates. Then the flip to `publish: true` in the same
      change, the module's plan reviewed first.

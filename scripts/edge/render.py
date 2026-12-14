@@ -478,11 +478,18 @@ def published(reg: dict, name: str) -> bool:
     return reg["hosts"][name].get("publish", True)
 
 
+# The edge proxy's tunnel listener, as cloudflared reaches it (proxy/services.yaml edge-proxy-tunnel): it answers
+# 404 for every name it does not publish (the tunnel listener's @unknown_host), so a route to it keeps the refusal.
+TUNNEL_LISTENER = "http://edge-proxy-tunnel.edge.svc.cluster.local:8080"
+
+
 def connector_route_problems(reg: dict, ingress: list) -> list[str]:
     """The rules of cloudflared's ingress (kubernetes/apps/apps/edge/cloudflared.yaml) that would carry an
-    unpublished host's name to anything but a fixed status: `publish: false` means no tunnel route at all, and
-    the connector routes most names straight to their backends, past the edge proxy's own refusal. A rule covers
-    a name by its exact hostname, by a `*.` wildcard over it, or by having no hostname (a catch-all)."""
+    unpublished host's name past the edge proxy: `publish: false` means no tunnel route, and the connector routes
+    most names straight to their backends, where the proxy's own refusal never runs. A rule may answer an
+    unpublished name with a fixed status, or send it to the proxy's tunnel listener (TUNNEL_LISTENER), which
+    refuses it; anything else is a problem. A rule covers a name by its exact hostname, by a `*.` wildcard over it,
+    or by having no hostname (a catch-all)."""
     def covers(pattern, name):
         if pattern is None:
             return True
@@ -493,7 +500,7 @@ def connector_route_problems(reg: dict, ingress: list) -> list[str]:
     problems = []
     for i, rule in enumerate(ingress or []):
         service = str((rule or {}).get("service", ""))
-        if service.startswith("http_status:"):
+        if service.startswith("http_status:") or service == TUNNEL_LISTENER:
             continue
         for name in unpublished:
             if covers((rule or {}).get("hostname"), name):
