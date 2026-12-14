@@ -4,6 +4,92 @@ Plan: `plans/2026-12-14-specpulse-hosted-signin.md`. Manifests: `kubernetes/apps
 Kustomization `specpulse-hosted-identity`). Namespace `specpulse-hosted`, CNPG cluster `sp-identity-pg` (2 instances,
 10 Gi data+WAL on `qnap-iscsi`, `max_slot_wal_keep_size: 1GB`). Context: `kubectl --context admin@ai -n specpulse-hosted`.
 
+## Layers and rollout order
+
+Flux Kustomizations, each `dependsOn` the previous with `wait: true`: `specpulse-hosted-identity` (namespace, policies,
+CNPG, Keycloak) -> `specpulse-hosted-install` (the generated keys, Job `install-r1`; Flux waits for the Job to
+complete) -> `specpulse-hosted-app` (Google Secret, PVCs, Service, Deployment `specpulse-hosted` with `web` and
+`provision`). No ingress exists: nothing is admitted to the app pod, and Keycloak's 8080 is admitted only to the install
+Job and the app pod. The retirement commit (below) is merged by hand AFTER the Job has succeeded.
+
+Secrets (never printed, never regenerated; names only): `specpulse-hosted-install` (`install`, identity layer),
+`specpulse-hosted-keys` (`policy`, `clients`, `root`, `provision`, install layer), `specpulse-hosted-google`
+(`google_id`, `google_secret`, app layer). Replacing `root` breaks encrypted data and sessions; replacing `clients`
+changes derived client secrets and realm ownership markers: rotation is its own reviewed runbook. A policy change is a
+restart of `web` and `provision` together (`kubectl -n specpulse-hosted rollout restart deploy/specpulse-hosted`); a
+Google credential change a restart of the pod too (one pod holds both containers).
+
+## Empty-database bootstrap (rebuild from current Git)
+
+Current Git no longer carries `KC_BOOTSTRAP_ADMIN_*` (the retirement commit removed it), so a rebuild needs it back,
+with ingress closed (it is always closed until phase 3):
+
+1. Revert the retirement commit in a reviewed PR (it is a single commit touching only `keycloak.yaml`: the two
+   `KC_BOOTSTRAP_ADMIN_*` variables and `KC_LOG_LEVEL`). Keycloak restarts and re-creates `sp-install` on an empty database.
+2. Bump the Job in the same or a following reviewed commit: rename `install-r1` to `install-r2` in
+   `kubernetes/apps/specpulse-hosted/install/job.yaml` (a Job's pod template is immutable; an old finished Job is
+   pruned). The keys and the install credential are the ORIGINAL ones: an interrupted install is retried with them only.
+3. `kubectl --context admin@ai -n specpulse-hosted get job` until `install-r2` shows `Complete`; then
+   `get pods` shows Keycloak Ready and the app pod 2/2.
+4. Re-apply the retirement commit. `sp-install` is NOT recreated afterwards. Rehearse once, separately from a restore.
+
+## Keycloak administration
+
+After the installer runs no human administrator exists: `sp-install` is deleted, `sp-provision` can only create
+realms and manage the ones it made. The console needs a private path, never a public host (the master realm and
+`/admin` are never routed). Two options; decide and test with a complete console login:
+
+- **Option 1 (recommended): port-forward, as the estate Keycloak.** Add `KC_HOSTNAME_ADMIN=http://localhost:8080` to the
+  Deployment (one env line in `identity/keycloak.yaml`, a Keycloak restart), then
+  `kubectl --context admin@ai -n specpulse-hosted port-forward deploy/identity 8080:8080` and open
+  `http://localhost:8080/admin/`. A port-forward enters the pod's network namespace through the kubelet, so it needs no
+  NetworkPolicy grant, no edge host and no TLS; only a person with cluster access can open it. Same shape as
+  `docs/runbooks/keycloak.md`, so the operators already know it.
+- **Option 2: local trusted TLS proxy with private name resolution.** A throwaway local reverse proxy serving
+  `auth.specpulse.ai` with a locally trusted certificate, a hosts-file entry to 127.0.0.1, and the same port-forward
+  upstream; the console then runs at the strict hostname with no env change. More moving parts (a proxy and a trusted CA
+  on the workstation) for no extra isolation; choose it only if a console that must match the public issuer is needed.
+  An admin-tier edge host (ADR 0040) would also work but belongs to phase 3's edge change.
+
+Permanent administration: create a permanent operator, enable MFA on it, then remove the temporary administrator
+below. Do the console work only through the chosen private path.
+
+### Offline `kc.sh bootstrap-admin` recovery
+
+When no administrator exists (always, right after install) or the last one is lost. During a maintenance window, with
+the app pod stopped first so nothing is mid-provisioning (`kubectl -n specpulse-hosted scale deploy/specpulse-hosted
+--replicas=0`):
+
+```sh
+kubectl -n specpulse-hosted exec -it deploy/identity -- /opt/keycloak/bin/kc.sh bootstrap-admin user --username tmp-admin
+```
+
+The command prompts for the password (it is never an argument and never printed); it writes to the database through the
+pod's existing environment. If the extra JVM is too heavy for the pod's 2Gi limit, scale `deploy/identity` to 0 and run
+the same command in a one-off pod that carries the label `app.kubernetes.io/name: identity` (the policy then admits its
+DNS, database and Internet egress; do not give it any other label). Then sign in through the private console path,
+create the permanent MFA-protected operator, delete `tmp-admin`, and scale the app pod back to 1. Not yet proven live:
+the operator tests it after the first rollout.
+
+## Monitoring: stalled provisioning
+
+The worker catches reconciliation errors and keeps running, so readiness cannot see a stalled queue. The stack emits
+exactly these stderr lines (logging is otherwise disabled in-process): `Provisioning deferred <ExceptionType>`
+(provision container, every 2 s while failing), `Workspace polling deferred <Type>` and `Workspace tick failed <Type>`
+(web), `Hosted service unavailable <Type>` (a crash). It exports no metrics (only `/healthz`), and the stage counts
+(`reserved`, `linked`, `ready`) live in a SQLite file on a volume only the app pod can read.
+
+Chosen mechanism: log-based, on the container logs Alloy already ships to Loki (`{namespace="specpulse-hosted",
+container="provision"} |= "Provisioning deferred"`). Why not a metric: scraping needs an ingress grant to the app pod
+(the phase 2 contract is that it has none), and an exporter would add code and a second reader of the registry.
+**Not yet wired:** the estate has no Loki ruler and Alloy's pipeline has no `stage.metrics`; either is a cluster-wide
+change (Alloy is a DaemonSet) to announce to the operator first. Until then, look at the line by hand after any
+Keycloak or Google incident:
+
+```sh
+kubectl -n specpulse-hosted logs deploy/specpulse-hosted -c provision --tail=50
+```
+
 ## Replication alert / failed standby
 
 Nothing re-clones this cluster automatically (the `cnpg-lost-slot-reclone` CronJob targets `infra-pg` only), and a
