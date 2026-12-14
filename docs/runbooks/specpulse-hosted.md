@@ -197,13 +197,28 @@ The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-a
 
 `K` is `kubectl --context admin@ai -n specpulse-hosted`. Record every result in the PR.
 
-1. **Before the merge.**
+1. **Before the merge.** Run each plan from the operator's initialized main checkout (its `_out/`, state and
+   gitignored tfvars exist only there), and record each output in the PR.
    - `just edge-dns-plan` shows no resource change: no `specpulse.ai` record, the chifor.me records at their old
      addresses.
-   - `just plan` and `just agent-nodes-plan` show no machine-config change (`cluster_hosts` is unchanged).
-   - The cert-manager token (`cert-manager/cloudflare-api-token`) must have DNS edit on `specpulse.ai`. If it has not,
-     the first issuance never completes and the two names stay unserved. Nothing else waits on it: `edge-proxy` does
-     not depend on `edge-certificates`, and its pods start without the Secret.
+   - The Talos machine configs are unchanged (`cluster_hosts` is not touched):
+     - `tofu -chdir=kubernetes/infra plan` covers the three control planes;
+     - `just agent-nodes-plan` covers the workers, and it loads `relay-workers.auto.tfvars`.
+
+     Neither plan may change a machine configuration. `just plan` is not this check: it runs in `tofu/` (the Proxmox
+     pool and storage).
+   - The zone is delegated and active. `dig +short NS specpulse.ai @1.1.1.1` must list exactly the two Cloudflare name
+     servers that the dashboard shows for the zone, and the dashboard must show the zone `Active`. If it does not, the
+     DNS-01 challenge cannot be seen and the first issuance never completes.
+   - There are two tokens, and they are not the same one:
+     - The **issuer token** (`cert-manager/cloudflare-api-token`, the DNS-01 solver's) must have DNS edit on
+       `specpulse.ai`. If it has not, the first issuance never completes and the two names stay unserved. Check its
+       permissions in the dashboard; never print it.
+     - The **module token** is the operator's, used by `just edge-dns-plan`. This phase writes nothing in
+       `specpulse.ai`, so it needs nothing new (`kubernetes/infra/cloudflare/README.md`).
+
+     Nothing else waits on the certificate: `edge-proxy` does not depend on `edge-certificates`, and its pods start
+     without the Secret.
 2. **Certificate.** After the merge, Flux applies `edge-certificates` and `edge-proxy` independently. Run
    `kubectl --context admin@ai -n edge rollout status ds/edge-proxy`, and check `*.chifor.me` at once:
    `just edge-smoke` passes for every chifor.me host. Then wait until `kubectl --context admin@ai -n edge get
@@ -215,7 +230,8 @@ The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-a
      Expect Let's Encrypt as the issuer and both names in the SAN.
    - `-servername edge-canary.chifor.me` must still get `*.chifor.me`.
    - In Prometheus, `edge_cert_probe_success{sni=~"(auth[.])?specpulse[.]ai"}` must be 1 for both.
-3. **LAN smoke.** Run `just edge-smoke --host specpulse-ai --host specpulse-ai-auth` from the workstation:
+3. **LAN smoke.** Run the whole `just edge-smoke` from the workstation, and record its output. Every registry host
+   must pass, chifor.me's included. The two new hosts' outcomes are:
    - `/` gets 303 to `/login`;
    - `/healthz` gets 404;
    - `auth /` gets 404;
@@ -223,7 +239,8 @@ The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-a
    - `/admin/master/console/` gets 404;
    - the `sp-login` discovery document gets 200.
 4. **LAN DNS.** `just edge-gateway-plan` must list exactly the two new CNAMEs to `edge-vip.lan`. Then run
-   `just edge-gateway-apply --plan-hash <hash>` and commit `kubernetes/edge/gateway-state.yaml`. Then check:
+   `just edge-gateway-apply --plan-hash <hash>` with that plan's hash, and only that one. Commit the resulting
+   `kubernetes/edge/gateway-state.yaml`. Record the plan, its hash and the commit in the PR. Then check:
    - `nslookup -type=A specpulse.ai 192.168.0.1` answers the VIP, and so does `auth.specpulse.ai`;
    - `-type=AAAA` answers no data.
 5. **From both pods (the cluster tier).**
@@ -242,11 +259,20 @@ The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-a
          except urllib.error.HTTPError as e: print(u, e.code)               # 404 each
      PY
      ```
-   - **Keycloak pod.** `K exec deploy/identity -c keycloak -- cat /etc/hosts` maps `auth.specpulse.ai` to the VIP, and
-     `K exec deploy/identity -c keycloak -- bash -c 'echo > /dev/tcp/auth.specpulse.ai/443 && echo connected'`
-     connects. Keycloak's JVM validates the chain and the hostname on the central broker's token exchange and JWKS
-     fetch: the first customer-realm login in step 8 proves them. After that login,
-     `K logs deploy/identity -c keycloak --since=1h | grep -iE 'pkix|sslhandshake'` must be empty.
+   - **Keycloak pod.**
+     - `K exec deploy/identity -c keycloak -- cat /etc/hosts` maps `auth.specpulse.ai` to the VIP.
+     - `K exec deploy/identity -c keycloak -- bash -c 'echo > /dev/tcp/auth.specpulse.ai/443 && echo connected'`
+       connects.
+     - The edge refuses Keycloak its own master realm. The image has no curl, so use kcadm, a Java client with the
+       JVM's trust store. Run
+       `K exec -it deploy/identity -c keycloak -- /opt/keycloak/bin/kcadm.sh config credentials --config /tmp/p3.cfg --server https://auth.specpulse.ai --realm master --user nobody`
+       and press Enter at the password prompt. The error must name HTTP 404, the edge's answer. A 401 would be
+       Keycloak itself (the master token endpoint reached), and a PKIX or handshake error would be a TLS failure.
+       Then run `K exec deploy/identity -c keycloak -- rm -f /tmp/p3.cfg`. The admin API and the consoles are the
+       same route's 404s (step 6). Not yet run live.
+     - Keycloak's JVM validates the chain and the hostname on the central broker's token exchange and JWKS fetch.
+       The first customer-realm login in step 8 proves them. After that login,
+       `K logs deploy/identity -c keycloak --since=1h | grep -iE 'pkix|sslhandshake'` must be empty.
    - **Audit.** `just edge-callers-audit` lists `specpulse-hosted/identity` and `specpulse-hosted/specpulse-hosted`
      as OK, with 0 blocked.
 6. **Refusals through the VIP**, from the LAN. With `R="--resolve auth.specpulse.ai:443:192.168.0.51"`,
@@ -266,9 +292,23 @@ The routes are in `kubernetes/edge/hostnames.yaml` (`specpulse-ai`, `specpulse-a
    - `kubectl --context admin@ai -n edge logs -l app.kubernetes.io/name=edge-proxy -c caddy --since=10m --tail=-1 | grep -c p3check`
      must print 0.
    - The real form POST is the owner's sign-in, which follows the plan's phase 3 Verify list.
-8. **Owner's test** (see "Pre-drill test sign-in, owner only" below). It covers a fresh Google identity and an
-   existing one, through the real allowlist. Record anything the allowlist refused (a 404 in the edge log on
-   `auth.specpulse.ai`). A missing path is a registry change with its tests, never a wider rule.
+8. **Owner's test** (see "Pre-drill test sign-in, owner only" below). It goes through the real allowlist and covers
+   two broker flows:
+   - a **fresh** Google identity: `sp-login`, then first broker login, then a new customer realm, then the central
+     broker into it;
+   - a **returning** one: the same identity signs in again and lands in its existing realm, with no new realm.
+
+   Record each flow's outcome, and anything the allowlist refused (a 404 in the edge log on `auth.specpulse.ai`). A
+   missing path is a registry change with its tests, never a wider rule.
+
+**Closing phase 3.** The PR records every item below, and phase 3 is not closed while any is missing:
+- the three plans of step 1;
+- the zone's delegation and the issuer token's permission;
+- the full `just edge-smoke` output;
+- the gateway plan, its hash, and the `gateway-state.yaml` commit;
+- the pod checks of step 5;
+- the refusals of steps 6 and 7;
+- both broker flows of step 8, with the realm mapping check of the enrollment section.
 
 **The global switches.** `force_tunnel` and `edge_default` are proven by `just edge-test` and are not flipped live for
 this phase. The runtime fixture runs these hosts in three variants:
@@ -306,18 +346,46 @@ challenge and founder authorization of step 4, so it is not used here. Arrival o
 restriction, and every phase 3 source competes for a slot: the LAN tier, including dev-workers and CI runners, and
 the cluster tier.
 
-To keep it to the owner:
-1. Set `personal_limit = 1`, with no `[domains]`. In the SAME commit, bump `ailab.io/config-revision` in
-   `app/deployment.yaml`. Merge, and wait for `web` and `provision` to roll.
-2. The owner signs in at once with the first test account. Check that one customer realm exists:
-   - `/data/workspaces/<realm>` exists, or
-   - `kcadm get realms` lists one `sp-<hex>` realm.
+**Accepted: a shared-source test window.** No setting can restrict a slot to the owner. The owner accepted that a
+slot opened on the LAN can be taken by any eligible identity that arrives first from a phase 3 source (owner decision,
+2026-12-14 13:49Z). Within that window, three things keep the test to the owner:
+- the window is short;
+- it is announced to nobody, and the names are on no public DNS;
+- the owner checks every enrollment that happens in it, and revokes any that is not theirs.
 
-   If the realm is not the owner's, STOP. Set `personal_limit = 0` and treat the realm as test data to remove.
-3. For the second test account: raise to `personal_limit = 2` (and the revision bump) only right before the owner signs
-   in with it, then check the same way.
-4. When the test is done, set `personal_limit` back to `0` (and bump the revision). Existing customers can still sign in,
-   and no new one is admitted. That is also the plan's "lowering keeps existing customers" check.
+The window opens when a raised `personal_limit` reaches the pods, and it closes when `personal_limit = 0` does.
+
+1. **Open.** Set `personal_limit = 1`, with no `[domains]`. In the SAME commit, bump `ailab.io/config-revision` in
+   `app/deployment.yaml`. Merge, and wait for `web` and `provision` to roll.
+2. **Sign in, then check who holds the slot.** The owner signs in at once with the first test account. The number of
+   realms or workspace directories says nothing about whose they are, so check the identity behind the realm:
+   - In the app, the signed-in account page shows the owner's Google address and the workspace it opened.
+   - In Keycloak, the new `sp-<hex>` realm's only user is linked to the owner's Google identity. This uses the
+     administration path below: `get users -r sp-<hex> --fields username,email,federatedIdentities`. The email is
+     the owner's, and the identity provider link is `central`.
+   - From the other side: in `sp-login`, the owner's user has a `google` link, and no other user was created in the
+     window (`get users -r sp-login --fields username,email,createdTimestamp`).
+
+   If any realm or `sp-login` user is not the owner's, STOP. Set `personal_limit = 0` (with the revision bump), then
+   revoke it (below).
+3. **The second test account.** Raise to `personal_limit = 2`, with the revision bump, only right before the owner
+   signs in with it. Then check it the same way.
+4. **Close.** When the test is done, set `personal_limit` back to `0`, and bump the revision. Existing customers can
+   still sign in, and no new one is admitted. That is also the plan's "lowering keeps existing customers" check. Then
+   repeat the `sp-login` user list: nothing new since the window closed.
+
+**Revoking an enrollment that is not the owner's.** Closing the limit keeps an existing enrollment: that customer can
+still sign in. To take one out:
+1. Disable the account first, so it cannot sign in while you work. Do this for the `sp-login` user and for the customer
+   realm's user, with kcadm in the pod (administration path below):
+   - disable the user: `update users/<id> -r <realm> -s enabled=false`;
+   - end the user's sessions: `create users/<id>/logout -r <realm>`, the admin API's `POST users/{id}/logout`.
+2. Remove the customer and its workspace. Use the app's own deprovisioning if `docs/hosted.md` of cchifor/specpulse
+   offers one. Otherwise this is test data before the first verified backup: delete the `sp-<hex>` realm
+   (`delete realms/sp-<hex>`) and the `sp-login` user, with the app scaled to 0 ("Maintenance scale-down").
+   Then remove the registry's row for that customer and `/data/workspaces/<realm>` as `docs/hosted.md`
+   describes. If it describes neither, STOP and ask the owner.
+3. Record what was removed, and why, in the PR. Not yet run live.
 
 Sign-up beyond the owner's accounts stays closed. The production policy is the owner's later decision, and the test
 memberships persist into it (plan, phase 3 Verify).
@@ -383,19 +451,47 @@ After the installer runs no human administrator exists: `sp-install` is deleted,
 realms and manage the ones it made. The console is reached only through a private path, never a public host (the
 master realm and `/admin` are never routed).
 
-**Boundary.** The install Job and the app pod are admitted to the WHOLE 8080 listener, master realm and admin REST API
-included, and `sp-provision`'s power is limited by Keycloak's roles alone. The boundary is the NetworkPolicy set
-(Keycloak ingress from exactly those two pods) plus who can create pods in this namespace.
+**Boundary.** Three clients are admitted to the WHOLE 8080 listener, the master realm and the admin REST API included:
+- the install Job;
+- the app pod;
+- since phase 3, the edge proxy (`identity-from-edge`).
 
-**No admin console in phase 2.** Phase 2 does not set `KC_HOSTNAME_ADMIN`. The console's login runs at the frontend
-authority `https://auth.specpulse.ai` (confirmed against Keycloak 26.7.5), which phase 2 does not serve, so a
-port-forward cannot complete a console login. The console path is decided and tested in PHASE 3, once
-`auth.specpulse.ai` resolves privately with a valid certificate: the estate Keycloak's pattern, `KC_HOSTNAME_ADMIN` on an
-admin-tier private host with the login at the frontend authority (`docs/runbooks/keycloak.md`).
+`sp-provision`'s power is limited by Keycloak's roles alone. The edge proxy forwards only the allowlisted sign-in
+surface (`kubernetes/edge/hostnames.yaml` `specpulse-ai-auth`): master, `/admin` and the account consoles are 404 at the
+edge, and the edge runtime fixture tests that. So the boundary is three things:
+- the NetworkPolicy set (Keycloak ingress from exactly those three);
+- the edge's allowlist;
+- who can create pods in this namespace or in `edge`.
+
+**No admin console, and phase 3 does not add one (deferred).** No `KC_HOSTNAME_ADMIN` is set. The console's login runs
+in the master realm at the frontend authority `https://auth.specpulse.ai` (confirmed against Keycloak 26.7.5).
+Phase 3's allowlist refuses the master realm there, so neither a port-forward nor the edge can complete a console
+login. That is deliberate: the staged allowlist stays closed.
+
+A private console needs three things, none of which phase 3 has:
+- its own admin-tier host;
+- isolated name resolution for it;
+- a trusted certificate for it.
+
+It is deferred to a reviewed change of its own, and the master realm is never opened on `auth.specpulse.ai` to get
+one.
+
+**Administration until then: kcadm inside the Keycloak pod.** This is the estate pattern (`docs/runbooks/keycloak.md`
+"kcadm"), and it never crosses the edge. kcadm talks to the pod's own `http://localhost:8080`. The credential is an
+administrator that the offline recovery below created. Its password is typed at kcadm's prompt on an attached
+terminal (`exec -it`), so it is never an argument:
+
+```sh
+K exec -it deploy/identity -c keycloak -- bash -c 'C=/tmp/kc-$$.cfg; trap "rm -f $C" EXIT
+  /opt/keycloak/bin/kcadm.sh config credentials --config $C --server http://localhost:8080 --realm master --user tmp-admin &&
+  exec bash'   # then: /opt/keycloak/bin/kcadm.sh get realms --config $C --fields realm ; exit when done
+```
+
+Not yet proven live.
 
 **There is NO administrator after install.** `install-rN` deletes `sp-install` as part of its run, so from the Job's
 completion onward no administrator exists until the offline `bootstrap-admin` recovery below has been run. That
-recovery is the ONLY administration path in phase 2; the console is phase 3.
+recovery, followed by kcadm in the pod (above), is the ONLY administration path, in phase 2 and in phase 3.
 
 **No secret in any argv.** Nowhere in this runbook is a secret expanded into a command's arguments, inside a pod
 included (`--secret "$VAR"` lands in `/proc/<pid>/cmdline`). Where a credential is unavoidable it is read from a
@@ -449,9 +545,9 @@ one is replaced.
    ```
 3. Resume (above): `identity` first and wait for Ready (this restart is what makes the new account usable: restart
    Keycloak explicitly even if nothing seemed to change), then the app pod.
-4. `tmp-admin` is the account the phase 3 console will use: there is no console in phase 2, and the master realm
-   is reachable only from the install Job and the app pod. At the phase 3 console create the permanent
-   MFA-protected operator, sign in as it, and delete `tmp-admin`. Not yet proven live.
+4. Use `tmp-admin` with kcadm in the pod (above), and only there: there is no console. When the task is done, delete it
+   (`delete users/<id> -r master` from the same session, as itself, last). The next task runs this recovery again.
+   An account that stays around is the one thing the boundary above does not cover. Not yet proven live.
 
 ## Monitoring: stalled provisioning
 
