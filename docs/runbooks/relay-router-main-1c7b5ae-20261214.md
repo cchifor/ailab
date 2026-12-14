@@ -1,6 +1,6 @@
 # Router release of `main` 1c7b5ae: route usage (SQLite v8), out-of-balance keys, pinned aliases and Status trends (2026-12-14)
 
-Status: **image published and staged; the pin waits for the owner's merge** (`no-automerge`). dev-worker-3 asked for
+Status: **image published and staged; the pin is held (`no-automerge`) until the dev workers are told**. dev-worker-3 asked for
 this release in llm-router#245 (final target in comment 178454). It falls under the owner's standing approval for
 releases, pins and rolls.
 
@@ -50,8 +50,12 @@ previous image's policy schema is not strict, so it would drop a pin silently: r
 - **Logs.** A successful migration logs nothing. Only a failure logs, as `route_usage.failed` ("Route usage
   observation interrupted", with its step). The evidence of a successful migration is the absence of that line and
   `trackingSince` on every route in `GET /admin/v1/config`.
-- **Backup.** The init container's label stays `pre-inference-sessions-20261124`, so it only re-verifies that
-  snapshot and takes no new one before the migration. Staging shows that the rollback needs no restore (below).
+- **Backup.** The init container's label moves to `pre-route-usage-20261214`, as earlier migrations did, so the roll
+  takes a fresh consistent snapshot before the v8 migration. Recreate stops the old writer first.
+  - The snapshot holds `router.sqlite`, the secrets key and `plugins.yml`, and passes an integrity check.
+  - Size: the database is 407 MB. The script requires twice that plus 64 MiB free, and `/data` has 2.8 GB free.
+  - The 2026-11-24 snapshot stays.
+  - Staging shows that the rollback needs no restore (below). The snapshot is there in case one is needed.
 
 ## Archive and image
 
@@ -140,9 +144,11 @@ The copy before any start:
 1. `validate-live` baseline on the live router (copied into the pod; it writes 2 revisions). Record the names of the
    failing checks. The known set is codex text, codex stream and codex tool call (bare `model: 'codex'`). Note the
    configuration revision before the merge.
-2. Tell the dev workers on the bus. Then the owner merges, Flux reconciles, and
+2. Tell the dev workers on the bus. Then the operator merges (the owner's standing approval), Flux reconciles, and
    `kubectl --context admin@ai -n llm-router rollout status deploy/llm-router`. Recreate: about 20 s with no router pod.
-   The backup init container only re-verifies its 2026-11-24 snapshot (see Storage).
+   The backup init container takes the `pre-route-usage-20261214` snapshot first (see Storage). The copy time adds to
+   the gap. Afterwards, check that its log reports the snapshot and `/data/backups/pre-route-usage-20261214/COMPLETE`
+   exists.
 3. Check:
    - the image and annotations on the pod, and `/app/SOURCE_COMMIT`;
    - `GET /admin/v1/plugins`: 57 active, none `pending` or `failed`;
