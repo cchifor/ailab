@@ -466,7 +466,6 @@ class SpecpulseHosts(unittest.TestCase):
         # answers 404 for them)
         self.assertEqual(render.connector_route_problems(self.reg, ingress), [])
 
-
     def test_the_connector_check_refuses_any_route_to_an_unpublished_name(self):
         reg, ingress = committed(), cloudflared_ingress()
         # a host the connector routes straight to its backend today, unpublished: its route is refused

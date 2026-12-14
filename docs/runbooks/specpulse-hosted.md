@@ -325,7 +325,9 @@ them public.
 - The live `:8080` site lists neither name in its known hosts: read the Caddyfile from the `edge-proxy-caddy-*`
   ConfigMap that `kubectl --context admin@ai -n edge get ds edge-proxy -o yaml` mounts. Below `http://:8080 {`, the
   `@unknown_host` line has no `specpulse.ai` entry.
-- `kubernetes/apps/apps/edge/cloudflared.yaml` has no rule for either name; its catch-all answers `http_status:404`.
+- `kubernetes/apps/apps/edge/cloudflared.yaml` has no rule that carries either name past the proxy. Phase 4's prep
+  routes both to the proxy's tunnel listener (`edge-proxy-tunnel:8080`), and that listener answers 404 for them while
+  they are unpublished. CI's connector check (`render.connector_route_problems`) refuses any other route.
 - Neither name has a Cloudflare record from the module: `just edge-dns-plan` shows none.
 
 Phase 4 (`publish: true`, tunnel routes, zone settings) is a separate change (below).
