@@ -119,3 +119,5 @@ The existing `specpulse` namespace and host; the estate Keycloak (`id.chifor.me`
 
 Phase 1-2: delete the Flux Kustomization (prune removes the namespace's objects; the CNPG PVCs go with the Cluster).
 Nothing else references them. Phase 3-4: revert the registry change and re-render; `tofu apply` removes the DNS records.
+
+<!-- codex-review-status: pending -->
