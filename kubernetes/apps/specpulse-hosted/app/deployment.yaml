@@ -33,7 +33,7 @@ spec:
         # D5: mounted Secret updates never reach running processes. Bump this in the SAME commit as any edit to the
         # policy (specpulse-hosted-keys) or the Google credential (specpulse-hosted-google): the changed pod template
         # makes Flux restart web and provision together. Not a secret; a plain counter.
-        ailab.io/config-revision: "1"
+        ailab.io/config-revision: "2"
     spec:
       automountServiceAccountToken: false
       # Phase 3 (plan D6/D8): the web container reaches its public authority (token exchange, JWKS, userinfo) and its own
