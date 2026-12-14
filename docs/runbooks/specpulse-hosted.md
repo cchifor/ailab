@@ -716,23 +716,36 @@ rule's settings) are not in that check: step 3's readback shows them.
    - **no cache, with positive evidence.** Three identical GETs of each authentication URL, on both hosts:
 
      ```sh
+     nocache() {  # nocache <url> <type>: three GETs; each must be a 200 of that type, with a body, not cached or challenged
+       for i in 1 2 3; do
+         curl -s -o /dev/null -w '{"code":"%{http_code}","size":%{size_download},"type":"%{content_type}","h":%{header_json}}' "$1" |
+           jq -r --arg u "$1" --arg t "$2" '(.h["cf-cache-status"][0] // "none" | ascii_upcase) as $c | [
+             if .code == "200" then empty else "status \(.code)" end,
+             if (.type | startswith($t)) then empty else "type \(.type)" end,
+             if .size > 0 then empty else "no body" end,
+             if $c == "DYNAMIC" or $c == "BYPASS" then empty else "cf-cache-status \($c)" end,
+             if .h.age then "age \(.h.age[0])" else empty end,
+             if .h["cf-mitigated"] then "cf-mitigated \(.h["cf-mitigated"][0])" else empty end
+           ] | (if length == 0 then "ok  " else "FAIL" end) + " \($u) \(join(", "))"'
+       done
+     }
      css=$(curl -s https://auth.specpulse.ai/realms/sp-login/protocol/openid-connect/auth | grep -o '/resources/[^"]*\.css' | head -1)
-     for u in https://specpulse.ai/login https://specpulse.ai/signup \
-       https://auth.specpulse.ai/realms/sp-login/.well-known/openid-configuration \
-       https://auth.specpulse.ai/realms/sp-login/protocol/openid-connect/certs "https://auth.specpulse.ai$css"; do
-       for i in 1 2 3; do echo "$u $(curl -s -o /dev/null -D - "$u" | tr -d '\r' |
-         grep -iE '^(HTTP/|cf-cache-status|age|cf-mitigated):' | tr '\n' ' ')"; done
-     done
+     nocache https://specpulse.ai/login text/html
+     nocache https://specpulse.ai/signup text/html
+     nocache https://auth.specpulse.ai/realms/sp-login/.well-known/openid-configuration application/json
+     nocache https://auth.specpulse.ai/realms/sp-login/protocol/openid-connect/certs application/json
+     nocache "https://auth.specpulse.ai${css:?no theme stylesheet found: a STOP}" text/css
      ```
 
-     The bare authorization endpoint renders Keycloak's themed error page, which links the theme's stylesheet. If
-     `css` comes back empty, take a `/resources/` URL from the browser's network panel during the sign-in below.
-     The stylesheet matters most: Cloudflare caches `.css` by default, so only the cache rule keeps it out.
+     The bare authorization endpoint renders Keycloak's themed error page, which links the theme's stylesheet (on the
+     LAN on 2026-12-14: `200`, `text/css`, about 1.5 MB). The stylesheet matters most: Cloudflare caches `.css` by
+     default, so only the cache rule keeps it out. So an empty `css` is a STOP, not a skipped check.
 
-     Every response must show `cf-cache-status` `DYNAMIC` or `BYPASS`, no `Age` header, and no `cf-mitigated`. Any
-     other status means the response was eligible for the cache: `MISS` on the first GET, or `HIT`, `EXPIRED`,
-     `STALE`, `REVALIDATED` or `UPDATING` on a repeat. That is a STOP. Security > Events then shows no event (no
-     challenge, no managed rule) for these requests;
+     Every line must be `ok`: status `200`, the content type named, a body, `cf-cache-status` `DYNAMIC` or `BYPASS`,
+     no `Age` header and no `cf-mitigated`. A `FAIL` names what was wrong. Any other cache status means the response
+     was eligible for the cache: `MISS` on the first GET, or `HIT`, `EXPIRED`, `STALE`, `REVALIDATED` or `UPDATING`
+     on a repeat. That is a STOP. The checks need curl 7.84 or later (`%{header_json}`, `%header{}`). Security >
+     Events then shows no event (no challenge, no managed rule) for these requests;
    - **no challenge on any hop of a sign-in, scripted.** A start with a fresh client for each intent, followed hop by
      hop to Google's authorization URL, which it does not request; then the callback from a fresh client, with a
      made-up state:
