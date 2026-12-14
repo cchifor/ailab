@@ -105,8 +105,8 @@ spec:
       labels:
         app: llm-router
       annotations:
-        chifor.me/source-commit: 1c7b5ae655f293b6d5c506ed903c647ac7436999
-        chifor.me/release: router-0.1.0-20261214-main-1c7b5ae
+        chifor.me/source-commit: e78edaeba262f54f693384e08e3b454bd96f858c
+        chifor.me/release: router-0.1.0-20261214-main-e78edae
     spec:
       automountServiceAccountToken: false # the router needs no API access
       tolerations:
@@ -124,10 +124,10 @@ spec:
       # later restarts never overwrite it. Retain this backup while init is present.
       initContainers:
         - name: backup-before-inference-sessions
-          image: registry.chifor.me/llm-router/router@sha256:b55093e303df8102aa3c53e69045ad7dc2daf4950e0d7c98c94cd48553d35bc6
+          image: registry.chifor.me/llm-router/router@sha256:58ff0598778b6e73b22d739dd6b4315d0f1ed3ffa95629bd4d53fdca62b4f427
           command: [node, /app/deploy/backup-router.mjs]
           env:
-            - {name: ROUTER_BACKUP_LABEL, value: pre-route-usage-20261214}
+            - {name: ROUTER_BACKUP_LABEL, value: pre-route-lifecycle-20261214}
           resources:
             requests: {cpu: 100m, memory: 128Mi}
             limits: {cpu: "1", memory: 512Mi}
@@ -140,17 +140,17 @@ spec:
             - {name: tmp, mountPath: /tmp}
       containers:
         - name: router
-          # llm-router main 1c7b5ae (the merge of #239): the live 6934f67 plus #229 and #236 (Status trends), #231 (protocol
-          # capture), #238, #241 (test), #235 (pinned aliases; new API accounts default to exposeModels false), #237 (billing
-          # refusals take the key out of routing, rechecked after 15 min, 1 h, then every 6 h) and #239 (route usage).
-          # Storage migration: SQLite user_version 7 to 8, five new route_usage tables and a run sidecar
-          # /data/router.sqlite-run-<uuid>; existing tables are untouched. Relay publication 190446; archive
-          # sha256:93f2af552e9d4b6efdabe8f7e7175715d46c83690cc26aac0659a921be5c0d22; see relay-router-main-1c7b5ae-20261214.md.
+          # llm-router main e78edae (the merge of #253): the live 1c7b5ae plus #242 (prepaid balances), #240 (route callers,
+          # console data per signed-in identity), #247 (balance on Status), #248 (route lifecycle: review, archive, restore),
+          # #251 (Status page cache) and #253 (Claude plan-limit headers kept on native Messages replies).
+          # Storage migration: SQLite user_version 8 to 9, three new balance tables; existing tables are untouched.
+          # Relay publication 190798; archive
+          # sha256:efe95df740155948bdb929e678877261cbcb1f60c732e73d60ff13d9d5c8b487; see relay-router-main-e78edae-20261214.md.
           # Rollback: revert this change (the previous image
-          # registry.chifor.me/llm-router/router@sha256:376f22817018e375adedaa64f9d6d4e328c0c501781329675a807b272a2a67bf, source 6934f67).
-          # Staged: the previous image starts and serves on the v8 data and sets user_version back to 7; no restore is needed.
-          # Restore any pinned route (#235 targetModel) first: the previous image drops the field.
-          image: registry.chifor.me/llm-router/router@sha256:b55093e303df8102aa3c53e69045ad7dc2daf4950e0d7c98c94cd48553d35bc6
+          # registry.chifor.me/llm-router/router@sha256:b55093e303df8102aa3c53e69045ad7dc2daf4950e0d7c98c94cd48553d35bc6, source 1c7b5ae).
+          # Staged: the previous image starts and serves on the v9 data, which stays at user_version 9; no restore is needed.
+          # Restore any route archived since the roll (#248) first: the previous image drops the archived field.
+          image: registry.chifor.me/llm-router/router@sha256:58ff0598778b6e73b22d739dd6b4315d0f1ed3ffa95629bd4d53fdca62b4f427
           imagePullPolicy: IfNotPresent
           workingDir: /app
           command: [node, dist/apps/router/main.js]
