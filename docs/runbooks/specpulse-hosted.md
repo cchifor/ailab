@@ -524,6 +524,33 @@ records together with the settings, or without them, fails, whatever it targets
    - Bot Fight Mode and JS detections are off;
    - the cache rule and the configuration rule are on the authentication paths;
    - the rate limit is `/auth/start` at 5 per 10 s per IP, blocking for 10 s.
+
+   Then take stock of what else can challenge a request. The configuration rule turns off Browser Integrity Check
+   and lowers the security level on the authentication paths. It does not exempt them from a rule whose own action
+   is a challenge. STOP if one of these applies to the authentication paths:
+   - Security > Settings: Under Attack mode is on;
+   - a zone entrypoint besides the module's three (step 2's list, read again): custom rules, a managed-rules
+     deployment or override, another rate limit. The records refuse to plan while one exists;
+   - a Page Rule, or an IP Access rule (Security > WAF > Tools), that challenges.
+
+   Two of Cloudflare's rulesets run on a free zone without any zone entrypoint. Neither is exempted:
+   - The **Managed Free Ruleset** (`http_request_firewall_managed`) is deployed on every free zone. Its rules match
+     exploit payloads: Log4J in the URI and headers, Shellshock, and common WordPress exploits (Cloudflare's
+     announcement, "WAF for everyone"). A sign-in request carries none of them. Cloudflare does not document each
+     rule's action, so whether one challenges rather than blocks is not established here. A free zone can disable
+     the ruleset or narrow its filter, but only through its own `http_request_firewall_managed` entrypoint. That
+     would take over Cloudflare's deployment, and it would remove the exploit protection from Keycloak, the most
+     exposed surface. It is not done.
+   - **HTTP DDoS attack protection** (`ddos_l7`) is always on, and it can challenge while it detects an attack.
+     Without Enterprise's Advanced DDoS Protection, a zone gets one override, which applies to all traffic and takes
+     no expression (Cloudflare's HTTP DDoS managed ruleset page, read 2026-12-14). So the free plan cannot exempt
+     the authentication paths, and the protection is not lowered zone-wide. The accepted residual: sign-in can fail
+     while such an attack lasts.
+
+   The evidence is step 6, from outside: no challenge on any authentication path, and Security > Events shows no
+   event for the test requests. A challenge or a managed-rule event on an authentication path is a STOP before the
+   flip, and a rollback (step 7) after it. The fix is then a reviewed change to the zone, never an unreviewed
+   dashboard edit. For example, the managed ruleset scoped to skip the one rule that matched.
 4. **Gates for the flip commit**, all of them:
    - phase 3 verified, and the owner's test done (above);
    - no backup gate. Owner decision, 2026-12-14, in the operator session: "Public now". The flip does NOT wait for
@@ -559,7 +586,7 @@ records together with the settings, or without them, fails, whatever it targets
    - on `auth.specpulse.ai`, `/realms/master/.well-known/openid-configuration` and `/admin/master/console/` get 404,
      and the `sp-login` discovery document gets 200 with issuer `https://auth.specpulse.ai/realms/sp-login`;
    - on the authentication paths `cf-cache-status` is never `HIT`, and no challenge appears (no `cf-mitigated`
-     header);
+     header). Security > Events then shows no event (no challenge, no managed rule) for these requests;
    - seven POSTs to `/auth/start` within 10 s from one address: the 6th or 7th gets Cloudflare's 429. Repeat with
      `intent=signin` and with `intent=signup`;
    - another address is still served (per-client attribution), and the edge access log shows the phone's address as
