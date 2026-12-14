@@ -4,6 +4,7 @@ test_manifest_paths.py proves the path is discovered and builds; it would still 
 Google Secret, lost a prune protection, exposed port 9000 or weakened a container's security context.
 PyYAML is the runner's system package, as for the other manifest tests.
 """
+import copy
 import pathlib
 import unittest
 
@@ -27,8 +28,11 @@ def objects():
     return kust["resources"], out
 
 
-# Phase 1 admits NOBODY to the identity pods (ports 8080 and 9000). Later phases extend this list in their own PRs.
-IDENTITY_INGRESS_ALLOWLIST = []
+# The identity layer admits only the edge proxy (phase 3), on 8080 (never 9000). The install and app layers add their
+# own grants (test_specpulse_hosted_phase2.py checks all layers together). Later phases extend this list in their PRs.
+EDGE_PROXY_SOURCE = {"namespaceSelector": {"matchLabels": {"kubernetes.io/metadata.name": "edge"}},
+                     "podSelector": {"matchLabels": {"app.kubernetes.io/name": "edge-proxy"}}}
+IDENTITY_INGRESS_ALLOWLIST = [{"from": [EDGE_PROXY_SOURCE], "ports": [{"protocol": "TCP", "port": 8080}]}]
 
 
 def selects(selector, labels):
@@ -113,9 +117,23 @@ class IdentityLayer(unittest.TestCase):
     def identity_labels(self):
         return self.find("Deployment", "identity")["spec"]["template"]["metadata"]["labels"]
 
-    def test_no_policy_in_the_layer_admits_anyone_to_identity(self):
+    def extra_grants(self, objs):
+        return [g[0] for g in ingress_grants_to(objs, self.identity_labels()) if g[1] not in IDENTITY_INGRESS_ALLOWLIST]
+
+    def test_no_policy_in_the_layer_admits_anyone_but_the_edge_proxy_to_identity(self):
         grants = ingress_grants_to([d for _, d in self.objs], self.identity_labels())
         self.assertEqual([g for g in grants if g[1] not in IDENTITY_INGRESS_ALLOWLIST], [])
+        self.assertEqual([g[0] for g in grants], ["identity-from-edge"])
+
+    def test_the_edge_grant_needs_the_namespace_the_pod_label_and_port_8080(self):
+        objs = [d for _, d in self.objs]
+        for mutate in (lambda r: r["from"][0].pop("podSelector"), lambda r: r["from"][0].pop("namespaceSelector"),
+                       lambda r: r["ports"][0].update(port=9000), lambda r: r.pop("ports"),
+                       lambda r: r["from"][0]["podSelector"]["matchLabels"].update({"app.kubernetes.io/name": "x"})):
+            changed = copy.deepcopy(objs)
+            pol = next(d for d in changed if d["metadata"]["name"] == "identity-from-edge")
+            mutate(pol["spec"]["ingress"][0])
+            self.assertEqual(self.extra_grants(changed), ["identity-from-edge"])
 
     def test_the_ingress_check_catches_an_extra_grant(self):
         """Negative fixture: a second policy (empty selector, or Cilium) that admits 8080 must fail the check."""
@@ -128,20 +146,19 @@ class IdentityLayer(unittest.TestCase):
                      "spec": {"endpointSelector": {"matchLabels": {"app.kubernetes.io/name": "identity"}},
                               "ingress": [{"fromEntities": ["cluster"]}]}}
         for extra in (extra_np, extra_cnp):
-            grants = ingress_grants_to(objs + [extra], labels)
-            self.assertEqual([g[0] for g in grants], [extra["metadata"]["name"]], extra["kind"])
+            self.assertEqual(self.extra_grants(objs + [extra]), [extra["metadata"]["name"]], extra["kind"])
         # Multi-rule form: top-level `specs` only, no `spec`.
         extra_specs = {"kind": "CiliumNetworkPolicy", "metadata": {"name": "extra-specs"},
                        "specs": [{"endpointSelector": {"matchLabels": {"app.kubernetes.io/name": "identity"}},
                                   "ingress": [{"fromEntities": ["cluster"]}]}]}
-        self.assertEqual([g[0] for g in ingress_grants_to(objs + [extra_specs], labels)], ["extra-specs"])
+        self.assertEqual(self.extra_grants(objs + [extra_specs]), ["extra-specs"])
         extra_clusterwide = {"kind": "CiliumClusterwideNetworkPolicy", "metadata": {"name": "extra-cw"},
                              "specs": [{"endpointSelector": {}, "ingress": [{"fromEntities": ["world"]}]}]}
-        self.assertEqual([g[0] for g in ingress_grants_to(objs + [extra_clusterwide], labels)], ["extra-cw"])
+        self.assertEqual(self.extra_grants(objs + [extra_clusterwide]), ["extra-cw"])
         # A policy that selects other pods (the CNPG instances) is not an identity grant.
         other = {"kind": "NetworkPolicy", "metadata": {"name": "other"},
                  "spec": {"podSelector": {"matchLabels": {"cnpg.io/cluster": "x"}}, "ingress": [{}]}}
-        self.assertEqual(ingress_grants_to(objs + [other], labels), [])
+        self.assertEqual(ingress_grants_to(objs + [other], labels), ingress_grants_to(objs, labels))
 
     def test_identity_ingress_is_empty_and_cnpg_selectors_hold(self):
         ident = self.find("NetworkPolicy", "identity")["spec"]

@@ -11,8 +11,8 @@ spec:
   podSelector: {}
   policyTypes: [Ingress, Egress]
 ---
-# Keycloak. Ingress 8080 from NOBODY yet (so nothing reaches the bootstrap client); the install Job, the app pod and
-# the edge proxy are admitted by later phases. 9000 is admitted to nobody. Egress: DNS, the database, and the
+# Keycloak. Ingress 8080 from NOBODY in this policy; the install Job and the app pod are admitted by the later
+# layers, the edge proxy by identity-from-edge below (phase 3). 9000 is admitted to nobody. Egress: DNS, the database, and the
 # Internet for Google's token, userinfo and JWKS endpoints. The exception list is the estate's special-purpose set
 # (apps/dsh/networkpolicy.yaml), not RFC1918 alone: 100.64.0.0/10 is the tailnet, and a pod reached the subnet router
 # at 100.64.0.1:443 there. IPv4 only on purpose: v6 egress stays default-denied.
@@ -59,6 +59,56 @@ spec:
               - 198.18.0.0/15 # benchmarking (RFC 2544)
       ports:
         - { protocol: TCP, port: 443 }
+---
+# Phase 3 (plan D6/D7): the edge proxy, auth.specpulse.ai's only way in. Namespace AND pod label, as the other
+# edge-fronted backends (apps/keycloak/network-policy.yaml); the proxy forwards only the sign-in surface of realms
+# sp-login and sp-<32 hex> (kubernetes/edge/hostnames.yaml specpulse-ai-auth), so master, the admin and account
+# consoles stay unreachable through it even though this grant is the whole 8080 listener. Here, not in a later
+# layer: the edge proxy does not depend on any specpulse-hosted layer.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: identity-from-edge
+  namespace: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: identity
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: edge
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: edge-proxy
+      ports:
+        - { protocol: TCP, port: 8080 }
+---
+# Keycloak to its public authority through the edge (keycloak.yaml hostAliases: auth.specpulse.ai -> the VIP). Cilium
+# translates the VIP in-cluster, so the traffic is egress to the edge-proxy pods on 8443, exactly the shape of
+# apps/edge/proxy/cluster-egress.yaml. DNS is already granted by the `identity` policy.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: identity-to-edge
+  namespace: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: identity
+  policyTypes: [Egress]
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: edge
+          podSelector:
+            matchLabels:
+              app.kubernetes.io/name: edge-proxy
+      ports:
+        - { protocol: TCP, port: 8443 }
 ---
 # sp-identity-pg instances (and the initdb and join pods, which carry the same label). Ingress: 5432 from Keycloak
 # and from each other (replication, pg_basebackup), 8000 (instance manager status) from the CNPG operator, 9187

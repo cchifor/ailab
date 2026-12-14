@@ -1,6 +1,7 @@
 # Keycloak for hosted SpecPulse (plan D4): the stack's own `compose.hosted.yaml` environment, hostname strict and
-# final from the first start (no DNS or public TLS is needed to start). Single replica, no ingress: nothing admits
-# port 8080 yet (networkpolicies.yaml). `KC_BOOTSTRAP_ADMIN_*` is retired: install-r1 succeeded and `sp-install` is gone.
+# final from the first start (no DNS or public TLS is needed to start). Single replica. Port 8080 is admitted to the
+# install Job, the app pod and the edge proxy (phase 3), each by its own grant (networkpolicies.yaml and the later
+# layers'); 9000 to nobody. `KC_BOOTSTRAP_ADMIN_*` is retired: install-r1 succeeded and `sp-install` is gone.
 # A rebuild on an empty database reverts the retirement commit first (docs/runbooks/specpulse-hosted.md).
 #
 # Cold-start budget: the init wait ends at a 600s wall-clock deadline (CNPG initdb plus the standby join); one attempt
@@ -32,6 +33,14 @@ spec:
         app.kubernetes.io/part-of: specpulse-hosted
     spec:
       automountServiceAccountToken: false
+      # Phase 3 (plan D6/D8): Keycloak's own calls to its public authority (the central broker's token, JWKS and
+      # userinfo calls to realm sp-login) go to the edge VIP, not to public DNS, while auth.specpulse.ai has no public
+      # record (publish: false). No node pins the name (no cluster_dns): only the pods that alias it. Cilium turns the
+      # connect to the VIP into one to an edge-proxy pod on 8443 (egress grant identity-to-edge), whose certificate
+      # for the name is the public one (Let's Encrypt). The VIP is kubernetes/edge/hostnames.yaml `vip`.
+      hostAliases:
+        - ip: 192.168.0.51
+          hostnames: [auth.specpulse.ai]
       securityContext:
         runAsNonRoot: true
         runAsUser: 1000

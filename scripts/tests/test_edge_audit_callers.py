@@ -213,6 +213,34 @@ class Audit(unittest.TestCase):
                 A.main([])
         self.assertEqual(cm.exception.code, 2)
 
+    def test_the_committed_hosted_specpulse_pods_reach_the_edge(self):
+        """The manifests as committed (kubernetes/apps/specpulse-hosted): both pods alias the alias-only names to the VIP
+        and are granted edge-proxy:8443; the install Job names auth.specpulse.ai nowhere it would resolve to the VIP."""
+        import json
+        import yaml
+        root = pathlib.Path(__file__).resolve().parents[2]
+        lan = json.loads((root / "kubernetes/edge/lan-hosts.json").read_text(encoding="utf-8"))
+        alias_only = [h for h in lan["cluster_access_hosts"] if h not in lan["cluster_hosts"]]
+        self.assertEqual(sorted(alias_only), ["auth.specpulse.ai", "specpulse.ai"])
+        objs = []
+        for layer in ("identity", "install", "app"):
+            d = root / "kubernetes/apps/specpulse-hosted" / layer
+            for res in yaml.safe_load((d / "kustomization.yaml").read_text(encoding="utf-8"))["resources"]:
+                objs += [o for o in yaml.safe_load_all((d / res).read_text(encoding="utf-8")) if o]
+        workloads = [o for o in objs if o["kind"] in ("Deployment", "Job")]
+        netpols = [o for o in objs if o["kind"] == "NetworkPolicy"]
+        cilium = [o for o in objs if o["kind"].startswith("Cilium")]
+        configmaps = [o for o in objs if o["kind"] == "ConfigMap"]
+
+        def run(pols):
+            return {(r[2], r[3]): r[4] for r in A.audit(workloads, configmaps, pols, lan["cluster_hosts"], cilium,
+                                                         alias_only=alias_only, vip=lan["vip"])}
+        rows = run(netpols)
+        self.assertEqual(rows, {("identity", "auth.specpulse.ai"): "OK", ("specpulse-hosted", "auth.specpulse.ai"): "OK",
+                                ("specpulse-hosted", "specpulse.ai"): "OK"})
+        without = [p for p in netpols if not p["metadata"]["name"].endswith("-to-edge")]
+        self.assertEqual(set(run(without).values()), {"BLOCKED"})
+
     def test_ignore_file_is_parsed(self):
         ignore = A.load_ignore()
         self.assertIn("keycloak/keycloak", ignore)
