@@ -945,14 +945,17 @@ def variant_forced(reg):
     return r
 
 
-def variant_published(reg):
-    """Phase 4 ahead of its flip: both specpulse.ai names published, still pinned to the tunnel."""
+def variant_flipped(reg):
+    """Both specpulse.ai names in the other publication state, still pinned to the tunnel. Before phase 4's flip that
+    is the flip (published); once the flip is committed it is the flip's rollback (unpublished), which must bring
+    back the tunnel listener's 404s. So both states are tested whichever is committed."""
     r = copy.deepcopy(reg)
+    published = render.published(reg, "specpulse-ai")
     for hid in ("specpulse-ai", "specpulse-ai-auth"):
-        r["hosts"][hid]["publish"] = True
+        r["hosts"][hid]["publish"] = not published
     errors = render.validate(r)
     if errors:
-        raise RuntimeError(f"published variant invalid: {errors}")
+        raise RuntimeError(f"flipped variant invalid: {errors}")
     return r
 
 
@@ -1318,11 +1321,12 @@ def main() -> int:
         print("edge runtime fixture: edge_default direct under force_tunnel")
         fx.start_proxy(variant_forced(reg))
         failures += run_suite(fx, "forced", suite_forced(variant_forced(reg)))
-        if not render.published(reg, "specpulse-ai"):
-            print("edge runtime fixture: specpulse.ai and auth.specpulse.ai published (phase 4 ahead of its flip)")
-            fx.start_proxy(variant_published(reg))
-            failures += run_suite(fx, "published", suite_specpulse(variant_published(reg))
-                                  + suite_specpulse_pinned(variant_published(reg), "p"))
+        flipped = variant_flipped(reg)
+        print("edge runtime fixture: specpulse.ai and auth.specpulse.ai " + (
+            "published (phase 4 ahead of its flip)" if render.published(flipped, "specpulse-ai")
+            else "unpublished again (the flip's rollback)"))
+        fx.start_proxy(flipped)
+        failures += run_suite(fx, "flipped", suite_specpulse(flipped) + suite_specpulse_pinned(flipped, "p"))
         print("edge runtime fixture: failures (auth service and upstreams down) and log redaction")
         fx.start_proxy(reg)
         docker("stop", f"{P}-auth")

@@ -457,7 +457,8 @@ They count against the 25: after the test, the `members` table holds exactly the
 Phase 4 lands as several commits. The prep commits are:
 - the cloudflared routes for both names, to `edge-proxy-tunnel:8080`;
 - `kubernetes/infra/cloudflare/specpulse-zone.tf`;
-- the runtime fixture's published variant.
+- the runtime fixture's flipped variant: the two names in the other publication state, so the suite runs the
+  published state before the flip and the unpublished one (the rollback) after it.
 
 They change nothing reachable: both hosts stay `publish: false`. The LAST commit flips `publish: true` (`edge:
 tunnel` is unchanged) and regenerates `dns-records.json` and the Caddyfile. Merge it only when the gates below pass.
