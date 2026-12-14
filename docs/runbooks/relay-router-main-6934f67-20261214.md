@@ -54,7 +54,8 @@ and concurrency 8 >= 2.
 - **What a refused check costs.** One HTTPS request that the provider refuses before any inference (Anthropic 400, or
   an OpenAI 429 `insufficient_quota`). It bills no tokens. The check also:
   - holds one of the account's 8 admission slots while it runs, and never takes the last free one;
-  - writes no journal row, no traffic figure, no log line and no configuration revision (all checked in staging);
+  - writes no log line and no configuration revision (checked in staging), and no journal row or traffic figure (it
+    does not go through the engine);
   - makes the chat brief show a red "key check failing" item for the account. The two spent Anthropic keys therefore
     add about 2,500-2,900 refused requests a day, and two red brief items, until the monthly top-up. A check that
     answers costs at most 32 output tokens.
@@ -66,14 +67,14 @@ and concurrency 8 >= 2.
     therefore go on until a restart, which is another Recreate.
   - Set through `ROUTER_PLUGIN_CONFIG` (`"usage":{"manualKeyChecks":true}`), it applies from the first start and is
     never saved. The previous image started with it too.
-  - The live image cannot take it: its usage plugin has no settings.
+  - On the live image it does nothing: that usage plugin has no such setting.
   - **Recommendation: decide before the roll.** If the owner does not want about 2,500-2,900 refused requests a day and
     the two red items, add `"usage":{"manualKeyChecks":true}` to `ROUTER_PLUGIN_CONFIG` in this PR before merging. Then
     no automatic check is ever sent, and Check now still works. This PR leaves it out: automatic checks are what
     llm-router#228 asked for, and a refused check bills nothing. Setting it after the roll needs a restart to take
     effect.
 - **#219's resync at start writes nothing.** The copy stayed at revision 2956 through the first start, a second start
-  and 4 minutes of key checks. The audit has no `pools.synced` or `pools.sync_failed`, and the smart-pools settings
+  and about 5 minutes of key checks. The audit has no `pools.synced` or `pools.sync_failed`, and the smart-pools settings
   revision did not change. That matches the 2026-12-13 staging, where the first pool sync wrote nothing.
 - **Rollback.** The previous image accepts everything this one writes. It starts on the same data with 57 plugins
   active, smart-pools not pending, the same revision and the same `plugins.yml`, with or without `manualKeyChecks`. Nothing
