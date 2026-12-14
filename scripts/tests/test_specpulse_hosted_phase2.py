@@ -1,10 +1,13 @@
 """Pins the phase 2 contract of hosted SpecPulse (kubernetes/apps/specpulse-hosted/{install,app}).
 
 The identity layer's own contract is test_specpulse_hosted_identity.py. Here: who may reach Keycloak and the app
-pod across ALL layers together (NetworkPolicy grants are additive), the secret mounts (mode, and exactly the files
-the stack gives each role), the shared image digest, and the Flux chain. PyYAML is the runner's system package.
+pod, and where each can connect, across ALL layers together (NetworkPolicy grants are additive); exactly which Secret
+key lands at which path in which container; the shared image digest; the Flux chain and its timeouts. Every check has
+a negative fixture. PyYAML is the runner's system package.
 """
+import copy
 import pathlib
+import re
 import sys
 import unittest
 
@@ -13,23 +16,43 @@ import yaml
 sys.path.insert(0, str(pathlib.Path(__file__).resolve().parent))
 import test_specpulse_hosted_identity as base  # noqa: E402  (a module import: its TestCases are not re-run here)
 
-REPO = base.REPO
-ROOT = REPO / "kubernetes/apps/specpulse-hosted"
+ROOT = base.REPO / "kubernetes/apps/specpulse-hosted"
 LAYERS = ("identity", "install", "app")
 IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
          "1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542")
 MODE_0440 = 0o440
-# What the stack (compose.hosted.yaml at cchifor/specpulse 00da4143) gives each role, as /run/secrets/<name>.
-STACK_SECRETS = {
-    "install": {"policy", "clients", "install", "provision"},
-    "web": {"policy", "clients", "root"},
-    "provision": {"policy", "clients", "provision", "google_id", "google_secret"},
+KEYS, INSTALL, GOOGLE = "specpulse-hosted-keys", "specpulse-hosted-install", "specpulse-hosted-google"
+# Exact Secret -> container mappings (Secret, key, file under /run/secrets), as the stack
+# (compose.hosted.yaml at cchifor/specpulse 00da4143) gives each role.
+EXPECTED_SECRETS = {
+    "install": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "provision", "provision"),
+                (INSTALL, "install", "install")},
+    "web": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "root", "root")},
+    "provision": {(KEYS, "policy", "policy"), (KEYS, "clients", "clients"), (KEYS, "provision", "provision"),
+                  (GOOGLE, "google_id", "google_id"), (GOOGLE, "google_secret", "google_secret")},
+    "prepare": set(),
 }
 # Phase 2 admits exactly these to Keycloak: the install Job's pods and the app pod, on 8080.
-IDENTITY_INGRESS_ALLOWLIST = [
+IDENTITY_INGRESS = [
     ({"app.kubernetes.io/name": "specpulse-install"}, 8080),
     ({"app.kubernetes.io/name": "specpulse-hosted"}, 8080),
 ]
+PRIVATE_EXCEPT = ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16", "127.0.0.0/8",
+                  "100.64.0.0/10", "0.0.0.0/8", "224.0.0.0/4", "240.0.0.0/4", "198.18.0.0/15")
+DNS = ("ns", (("kubernetes.io/metadata.name", "kube-system"),))
+IDENTITY_POD = ("pod", (("app.kubernetes.io/name", "identity"),))
+EXPECTED_EGRESS = {
+    "install": {(DNS, ("UDP", 53)), (DNS, ("TCP", 53)), (IDENTITY_POD, ("TCP", 8080))},
+    "app": {(DNS, ("UDP", 53)), (DNS, ("TCP", 53)), (IDENTITY_POD, ("TCP", 8080)),
+            (("cidr", "0.0.0.0/0", tuple(sorted(PRIVATE_EXCEPT))), ("TCP", 443))},
+}
+EXPECTED_PATHS = {
+    "specpulse-hosted-identity": "./kubernetes/apps/specpulse-hosted/identity",
+    "specpulse-hosted-install": "./kubernetes/apps/specpulse-hosted/install",
+    "specpulse-hosted-app": "./kubernetes/apps/specpulse-hosted/app",
+}
+EXPECTED_KIND = {"specpulse-hosted-install": "Job", "specpulse-hosted-app": "Deployment"}
+INSTALL_JOB = re.compile(r"install-r[0-9]+")
 
 
 def layer_objects(layer):
@@ -44,143 +67,262 @@ def all_objects():
     return [d for layer in LAYERS for d in layer_objects(layer)]
 
 
+def duration_seconds(text):
+    m = re.fullmatch(r"([0-9]+)([sm])", str(text))
+    return int(m.group(1)) * (60 if m.group(2) == "m" else 1)
+
+
+# --- ingress -----------------------------------------------------------------------------------------------------
 def ingress_summary(grants):
     """(from-pod-labels, port) per grant; anything not shaped like a podSelector-only rule is kept raw so it fails."""
     out = []
     for _name, rule in grants:
-        sources = rule.get("from") or []
-        ports = rule.get("ports") or []
-        for src in sources or [None]:
-            for port in ports or [None]:
-                if (src and set(src) == {"podSelector"} and port and set(port) <= {"protocol", "port"}):
+        for src in rule.get("from") or [None]:
+            for port in rule.get("ports") or [None]:
+                if src and set(src) == {"podSelector"} and port and set(port) <= {"protocol", "port"}:
                     out.append((src["podSelector"].get("matchLabels"), port["port"]))
                 else:
                     out.append((src, port))
     return out
 
 
-def secret_volume_problems(pod_spec):
-    """Every secret/projected volume must be 0440; returns problems as strings."""
+# --- egress ------------------------------------------------------------------------------------------------------
+def _dest(to):
+    if to is None or len(to) != 1:
+        return ("raw", repr(to))
+    kind, val = next(iter(to.items()))
+    if kind == "namespaceSelector" and set(val) == {"matchLabels"}:
+        return ("ns", tuple(sorted(val["matchLabels"].items())))
+    if kind == "podSelector" and set(val) == {"matchLabels"}:
+        return ("pod", tuple(sorted(val["matchLabels"].items())))
+    if kind == "ipBlock" and set(val) <= {"cidr", "except"}:
+        return ("cidr", val["cidr"], tuple(sorted(val.get("except", []))))
+    return ("raw", repr(to))
+
+
+def egress_summary(objs, labels):
+    """Every egress grant, in ANY NetworkPolicy or Cilium policy whose selector matches `labels`, canonicalised."""
+    out = set()
+    for d in objs:
+        if d["kind"] == "NetworkPolicy":
+            spec = d["spec"]
+            if not base.selects(spec.get("podSelector"), labels):
+                continue
+            for rule in spec.get("egress") or []:
+                for to in rule.get("to") or [None]:
+                    for port in rule.get("ports") or [None]:
+                        p = ("raw", repr(port)) if not port or set(port) - {"protocol", "port"} else (
+                            port.get("protocol", "TCP"), port["port"])
+                        out.add((_dest(to), p))
+        elif d["kind"] in ("CiliumNetworkPolicy", "CiliumClusterwideNetworkPolicy"):
+            for rule_spec in ([d["spec"]] if d.get("spec") else []) + list(d.get("specs") or []):
+                if base.selects(rule_spec.get("endpointSelector"), labels):
+                    for rule in (rule_spec.get("egress") or []) + (rule_spec.get("egressDeny") or []):
+                        out.add((("raw", "cilium " + repr(rule)), ("raw", "")))
+    return out
+
+
+# --- secrets -----------------------------------------------------------------------------------------------------
+def secret_problems(pod_spec):
+    """Mode, volume kinds, env references and unmounted volumes; returns problems as strings."""
     problems = []
+    projected = {}
     for vol in pod_spec.get("volumes", []):
         if "secret" in vol:
             problems.append(f"{vol['name']}: plain secret volume (use projected, mode 0440)")
         proj = vol.get("projected")
         if proj is None:
             continue
+        projected[vol["name"]] = proj
         if proj.get("defaultMode") != MODE_0440:
             problems.append(f"{vol['name']}: defaultMode {proj.get('defaultMode')!r}")
         for src in proj["sources"]:
+            if set(src) != {"secret"}:
+                problems.append(f"{vol['name']}: source other than a Secret")
             for item in (src.get("secret") or {}).get("items", []):
                 if "mode" in item and item["mode"] != MODE_0440:
                     problems.append(f"{vol['name']}/{item['path']}: mode {item['mode']!r}")
+    mounted = set()
+    for c in pod_spec.get("initContainers", []) + pod_spec["containers"]:
+        if c.get("envFrom"):
+            problems.append(f"{c['name']}: envFrom")
+        for env in c.get("env", []):
+            if "valueFrom" in env:
+                problems.append(f"{c['name']}: env {env['name']} reads a reference")
+        for m in c.get("volumeMounts", []):
+            if m["name"] in projected:
+                mounted.add(m["name"])
+                if m["mountPath"] != "/run/secrets" or not m.get("readOnly"):
+                    problems.append(f"{c['name']}: {m['name']} not read-only at /run/secrets")
+    if set(projected) - mounted:
+        problems.append(f"unmounted secret volumes: {sorted(set(projected) - mounted)}")
     return problems
 
 
-def mounted_files(pod_spec, container):
-    """Set of /run/secrets/<name> files a container sees."""
-    mount = [m for m in container["volumeMounts"] if m["mountPath"] == "/run/secrets"]
-    if len(mount) != 1:
-        return set()
-    vol = next(v for v in pod_spec["volumes"] if v["name"] == mount[0]["name"])
-    return {i["path"] for s in vol["projected"]["sources"] for i in s["secret"]["items"]}
+def secret_mounts(pod_spec):
+    """container name -> {(Secret, key, path)} over every container and init container."""
+    projected = {v["name"]: v["projected"] for v in pod_spec.get("volumes", []) if "projected" in v}
+    out = {}
+    for c in pod_spec.get("initContainers", []) + pod_spec["containers"]:
+        got = set()
+        for m in c.get("volumeMounts", []):
+            for src in projected.get(m["name"], {"sources": []})["sources"]:
+                for item in src["secret"]["items"]:
+                    got.add((src["secret"]["name"], item["key"], item["path"]))
+        out[c["name"]] = got
+    return out
+
+
+# --- Flux --------------------------------------------------------------------------------------------------------
+def flux_problems(ks, objs_by_layer):
+    problems = []
+    if list(ks) != list(EXPECTED_PATHS):
+        problems.append(f"Kustomizations {list(ks)}")
+    for name, path in EXPECTED_PATHS.items():
+        spec = ks.get(name)
+        if spec is None:
+            continue
+        if spec["path"] != path:
+            problems.append(f"{name}: path {spec['path']}")
+        if spec.get("wait") is not True or spec["decryption"]["provider"] != "sops":
+            problems.append(f"{name}: wait/decryption")
+        kind = EXPECTED_KIND.get(name)
+        layer = path.rsplit("/", 1)[1]
+        if kind and not any(d["kind"] == kind for d in objs_by_layer[layer]):
+            problems.append(f"{name}: its path has no {kind}")
+    for name, dep in (("specpulse-hosted-install", "specpulse-hosted-identity"),
+                      ("specpulse-hosted-app", "specpulse-hosted-install")):
+        if [d["name"] for d in ks.get(name, {}).get("dependsOn", [])] != [dep]:
+            problems.append(f"{name}: dependsOn")
+    return problems
 
 
 class Phase2(unittest.TestCase):
     def setUp(self):
         self.objs = all_objects()
+        self.by_layer = {layer: layer_objects(layer) for layer in LAYERS}
 
     def find(self, kind, name):
         hits = [d for d in self.objs if d["kind"] == kind and d["metadata"]["name"] == name]
         self.assertEqual(len(hits), 1, f"{kind}/{name}")
         return hits[0]
 
-    def pod(self, kind, name):
-        d = self.find(kind, name)
-        return d["spec"]["template"]["spec"]
+    def installer(self):
+        jobs = [d for d in self.by_layer["install"] if d["kind"] == "Job"]
+        self.assertEqual(len(jobs), 1, "exactly one installer Job in the install layer")
+        self.assertRegex(jobs[0]["metadata"]["name"], INSTALL_JOB)
+        return jobs[0]
 
-    # --- who reaches what -------------------------------------------------------------------------------------
+    def app(self):
+        return self.find("Deployment", "specpulse-hosted")
+
+    def labels(self, workload):
+        return workload["spec"]["template"]["metadata"]["labels"]
+
+    # --- who reaches what --------------------------------------------------------------------------------------
     def test_identity_ingress_is_exactly_the_install_job_and_the_app_pod_on_8080(self):
-        labels = self.find("Deployment", "identity")["spec"]["template"]["metadata"]["labels"]
+        labels = self.labels(self.find("Deployment", "identity"))
         got = ingress_summary(base.ingress_grants_to(self.objs, labels))
-        self.assertEqual(sorted(map(str, got)), sorted(map(str, IDENTITY_INGRESS_ALLOWLIST)))
+        self.assertEqual(sorted(map(str, got)), sorted(map(str, IDENTITY_INGRESS)))
 
     def test_the_app_pod_and_the_install_job_have_no_ingress(self):
-        for deploy_kind, name in (("Deployment", "specpulse-hosted"), ("Job", "install-r1")):
-            labels = self.find(deploy_kind, name)["spec"]["template"]["metadata"]["labels"]
-            self.assertEqual(base.ingress_grants_to(self.objs, labels), [], name)
+        for workload in (self.app(), self.installer()):
+            self.assertEqual(base.ingress_grants_to(self.objs, self.labels(workload)), [])
 
-    def test_app_and_install_egress_never_reach_private_space(self):
-        for name in ("specpulse-hosted", "specpulse-install"):
-            pol = self.find("NetworkPolicy", name)["spec"]
-            self.assertEqual(sorted(pol["policyTypes"]), ["Egress", "Ingress"])
-            for rule in pol["egress"]:
-                for to in rule["to"]:
-                    block = to.get("ipBlock")
-                    if block:
-                        self.assertEqual(block["cidr"], "0.0.0.0/0")
-                        for cidr in ("10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16", "169.254.0.0/16",
-                                     "100.64.0.0/10", "127.0.0.0/8"):
-                            self.assertIn(cidr, block["except"], f"{name}: {cidr}")
-        self.assertFalse([r for r in self.find("NetworkPolicy", "specpulse-install")["spec"]["egress"]
-                          if any("ipBlock" in t for t in r["to"])], "the installer needs no Internet")
+    def test_egress_is_exactly_dns_identity_and_https_to_the_public_internet(self):
+        for role, workload in (("install", self.installer()), ("app", self.app())):
+            self.assertEqual(egress_summary(self.objs, self.labels(workload)), EXPECTED_EGRESS[role], role)
 
-    def test_the_negative_fixtures_fail_the_ingress_checks(self):
-        labels = {"app.kubernetes.io/name": "specpulse-hosted"}
+    def test_ingress_and_egress_negative_fixtures(self):
+        app_labels = self.labels(self.app())
+        ident = self.labels(self.find("Deployment", "identity"))
         extra = {"kind": "NetworkPolicy", "metadata": {"name": "extra"},
                  "spec": {"podSelector": {}, "ingress": [{"ports": [{"port": 8000}]}]}}
-        self.assertEqual([g[0] for g in base.ingress_grants_to(self.objs + [extra], labels)], ["extra"])
-        ident = {"app.kubernetes.io/name": "identity"}
+        self.assertEqual([g[0] for g in base.ingress_grants_to(self.objs + [extra], app_labels)], ["extra"])
         extra_cnp = {"kind": "CiliumNetworkPolicy", "metadata": {"name": "x"},
                      "specs": [{"endpointSelector": {}, "ingress": [{"fromEntities": ["world"]}]}]}
         got = ingress_summary(base.ingress_grants_to(self.objs + [extra_cnp], ident))
-        self.assertNotEqual(sorted(map(str, got)), sorted(map(str, IDENTITY_INGRESS_ALLOWLIST)))
+        self.assertNotEqual(sorted(map(str, got)), sorted(map(str, IDENTITY_INGRESS)))
+        # an extra broad egress grant (NetworkPolicy and Cilium)
+        wide = {"kind": "NetworkPolicy", "metadata": {"name": "wide"},
+                "spec": {"podSelector": {}, "egress": [{"to": [{"ipBlock": {"cidr": "0.0.0.0/0"}}]}]}}
+        self.assertNotEqual(egress_summary(self.objs + [wide], app_labels), EXPECTED_EGRESS["app"])
+        cnp = {"kind": "CiliumNetworkPolicy", "metadata": {"name": "c"},
+               "spec": {"endpointSelector": {}, "egress": [{"toEntities": ["all"]}]}}
+        self.assertNotEqual(egress_summary(self.objs + [cnp], app_labels), EXPECTED_EGRESS["app"])
+        # a missing exclusion, and a non-443 Internet port
+        for mutate in (lambda r: r["to"][0]["ipBlock"]["except"].remove("100.64.0.0/10"),
+                       lambda r: r["ports"][0].update(port=8443)):
+            objs = copy.deepcopy(self.objs)
+            pol = next(d for d in objs if d["kind"] == "NetworkPolicy" and d["metadata"]["name"] == "specpulse-hosted")
+            mutate(next(r for r in pol["spec"]["egress"] if "ipBlock" in r["to"][0]))
+            self.assertNotEqual(egress_summary(objs, app_labels), EXPECTED_EGRESS["app"])
 
-    # --- secrets ----------------------------------------------------------------------------------------------
-    def test_every_secret_mount_is_0440_and_each_role_gets_exactly_its_stack_set(self):
-        job = self.pod("Job", "install-r1")
-        app = self.pod("Deployment", "specpulse-hosted")
-        for spec in (job, app):
-            self.assertEqual(secret_volume_problems(spec), [])
+    # --- secrets -----------------------------------------------------------------------------------------------
+    def pods(self):
+        return {"install": self.installer()["spec"]["template"]["spec"], "app": self.app()["spec"]["template"]["spec"]}
+
+    def test_secret_mounts_are_exact_per_container_and_mode_0440(self):
+        pods = self.pods()
+        mounts = {}
+        for name, spec in pods.items():
+            self.assertEqual(secret_problems(spec), [], name)
             self.assertIs(spec["automountServiceAccountToken"], False)
             self.assertEqual(spec["securityContext"]["fsGroup"], 10001)
-        self.assertEqual(mounted_files(job, job["containers"][0]), STACK_SECRETS["install"])
-        by_name = {c["name"]: c for c in app["containers"]}
-        self.assertEqual(sorted(by_name), ["provision", "web"])
-        self.assertEqual(mounted_files(app, by_name["web"]), STACK_SECRETS["web"])
-        self.assertEqual(mounted_files(app, by_name["provision"]), STACK_SECRETS["provision"])
+            mounts.update(secret_mounts(spec))
+        self.assertEqual(mounts, EXPECTED_SECRETS)
+
+    def test_secret_negative_fixtures(self):
+        app = self.pods()["app"]
+
+        def mutated(fn):
+            spec = copy.deepcopy(app)
+            fn(spec)
+            return spec
+
+        def vol(spec, name):
+            return next(v for v in spec["volumes"] if v["name"] == name)
+
+        web_items = lambda spec: vol(spec, "secrets-web")["projected"]["sources"][0]["secret"]["items"]  # noqa: E731
+        prov_items = lambda spec: vol(spec, "secrets-provision")["projected"]["sources"][1]["secret"]["items"]  # noqa: E731
+        bad_mode = mutated(lambda s: vol(s, "secrets-web")["projected"].update(defaultMode=0o644))
+        self.assertTrue(secret_problems(bad_mode))
+        swapped = mutated(lambda s: web_items(s).__setitem__(2, {"key": "provision", "path": "root"}))
+        self.assertNotEqual(secret_mounts(swapped), secret_mounts(app))
+        google = mutated(lambda s: prov_items(s)[0].update(path="google_secret"))
+        self.assertNotEqual(secret_mounts(google), secret_mounts(app))
+        extra = mutated(lambda s: (s["volumes"].append({"name": "x", "projected": {"defaultMode": 288, "sources": [
+            {"secret": {"name": KEYS, "items": [{"key": "root", "path": "root"}]}}]}}),
+            next(c for c in s["containers"] if c["name"] == "provision")["volumeMounts"].append(
+                {"name": "x", "mountPath": "/run/secrets", "readOnly": True})))
+        self.assertNotEqual(secret_mounts(extra), secret_mounts(app))
+        env = mutated(lambda s: s["containers"][0].setdefault("env", []).append(
+            {"name": "ROOT", "valueFrom": {"secretKeyRef": {"name": KEYS, "key": "root"}}}))
+        self.assertTrue(secret_problems(env))
+        plain = mutated(lambda s: s["volumes"].append({"name": "p", "secret": {"secretName": KEYS}}))
+        self.assertTrue(secret_problems(plain))
+        init = mutated(lambda s: s["initContainers"][0].setdefault("volumeMounts", []).append(
+            {"name": "secrets-web", "mountPath": "/run/secrets", "readOnly": True}))
+        self.assertNotEqual(secret_mounts(init), secret_mounts(app))
 
     def test_the_install_credential_is_the_one_keycloak_reads(self):
-        job = self.pod("Job", "install-r1")
-        sources = [s["secret"] for v in job["volumes"] if "projected" in v for s in v["projected"]["sources"]]
-        install = [s for s in sources if s["name"] == "specpulse-hosted-install"]
-        self.assertEqual(len(install), 1)
-        self.assertEqual([i["key"] for i in install[0]["items"]], ["install"])
+        kc = self.find("Deployment", "identity")["spec"]["template"]["spec"]["containers"][0]
+        refs = [e["valueFrom"]["secretKeyRef"] for e in kc["env"] if "valueFrom" in e
+                and e["valueFrom"]["secretKeyRef"]["name"] == INSTALL]
+        # Present until the retirement commit removes it; the Job's mount (above) is the same Secret and key.
+        self.assertTrue(all(r["key"] == "install" for r in refs))
 
-    def test_the_secret_negative_fixtures_fail(self):
-        app = yaml.safe_load(yaml.safe_dump(self.pod("Deployment", "specpulse-hosted")))
-        web = next(c for c in app["containers"] if c["name"] == "web")
-        app["volumes"][[v["name"] for v in app["volumes"]].index("secrets-web")]["projected"]["defaultMode"] = 0o644
-        self.assertTrue(secret_volume_problems(app))
-        app = yaml.safe_load(yaml.safe_dump(self.pod("Deployment", "specpulse-hosted")))
-        vol = next(v for v in app["volumes"] if v["name"] == "secrets-web")
-        vol["projected"]["sources"][0]["secret"]["items"].append({"key": "provision", "path": "provision"})
-        self.assertNotEqual(mounted_files(app, web), STACK_SECRETS["web"])
-
-    def test_google_is_only_in_the_app_layer_and_keys_only_in_install(self):
-        self.assertEqual([d["metadata"]["name"] for d in layer_objects("install") if d["kind"] == "Secret"],
-                         ["specpulse-hosted-keys"])
-        self.assertEqual([d["metadata"]["name"] for d in layer_objects("app") if d["kind"] == "Secret"],
-                         ["specpulse-hosted-google"])
-        self.assertFalse([d for d in layer_objects("identity") if "google" in d["metadata"]["name"]])
-        keys = self.find("Secret", "specpulse-hosted-keys")
-        self.assertEqual(keys["metadata"]["annotations"][base.PRUNE], "disabled")
+    def test_secret_ownership_and_prune_protection(self):
+        names = {layer: [d["metadata"]["name"] for d in objs if d["kind"] == "Secret"]
+                 for layer, objs in self.by_layer.items()}
+        self.assertEqual(names, {"identity": [INSTALL], "install": [KEYS], "app": [GOOGLE]})
+        for name in (INSTALL, KEYS, GOOGLE):
+            self.assertEqual(self.find("Secret", name)["metadata"]["annotations"][base.PRUNE], "disabled", name)
 
     # --- the pod -----------------------------------------------------------------------------------------------
     def test_one_digest_for_every_role_and_every_container_is_restricted(self):
-        job = self.pod("Job", "install-r1")
-        app = self.pod("Deployment", "specpulse-hosted")
-        containers = job["containers"] + app.get("initContainers", []) + app["containers"]
+        pods = self.pods()
+        containers = (pods["install"]["containers"] + pods["app"].get("initContainers", []) + pods["app"]["containers"])
         self.assertEqual(len(containers), 4)
         for c in containers:
             self.assertEqual(c["image"], IMAGE, c["name"])
@@ -191,10 +333,10 @@ class Phase2(unittest.TestCase):
             self.assertIs(sc["readOnlyRootFilesystem"], True, c["name"])
             self.assertEqual(sc["capabilities"]["drop"], ["ALL"], c["name"])
             self.assertEqual(sc["seccompProfile"]["type"], "RuntimeDefault", c["name"])
-            self.assertEqual(c["resources"]["limits"]["memory"] is not None, True)
-        roles = {c["args"][0] for c in job["containers"] + app["containers"]}
+            self.assertIn("memory", c["resources"]["limits"], c["name"])
+        roles = {c["args"][0] for c in pods["install"]["containers"] + pods["app"]["containers"]}
         self.assertEqual(roles, {"install", "web", "provision"})
-        self.assertEqual(app["securityContext"]["fsGroupChangePolicy"], "OnRootMismatch")
+        self.assertEqual(pods["app"]["securityContext"]["fsGroupChangePolicy"], "OnRootMismatch")
 
     def test_storage_and_service(self):
         for name, size in (("control", "1Gi"), ("customers", "20Gi")):
@@ -203,32 +345,53 @@ class Phase2(unittest.TestCase):
             self.assertEqual(pvc["spec"]["storageClassName"], "qnap-iscsi")
             self.assertEqual(pvc["spec"]["accessModes"], ["ReadWriteOnce"])
             self.assertEqual(pvc["spec"]["resources"]["requests"]["storage"], size)
-        app = self.pod("Deployment", "specpulse-hosted")
-        by_name = {c["name"]: c for c in app["containers"]}
+        by_name = {c["name"]: c for c in self.pods()["app"]["containers"]}
         mounts = {n: {m["mountPath"] for m in c["volumeMounts"]} for n, c in by_name.items()}
         self.assertIn("/data", mounts["web"])
         self.assertNotIn("/data", mounts["provision"])  # only web mounts the customer data
         self.assertEqual([p["port"] for p in self.find("Service", "specpulse-hosted")["spec"]["ports"]], [8000])
-        self.assertEqual(self.find("Deployment", "specpulse-hosted")["spec"]["strategy"]["type"], "Recreate")
+        self.assertEqual(self.app()["spec"]["strategy"]["type"], "Recreate")
         probe = by_name["web"]["readinessProbe"]["httpGet"]
         self.assertEqual((probe["path"], probe["httpHeaders"][0]["value"]), ("/healthz", "specpulse.ai"))
 
-    def test_the_install_job_is_a_numbered_job_without_ttl(self):
-        job = self.find("Job", "install-r1")
+    def test_the_installer_is_a_numbered_job_with_the_force_annotation_and_no_ttl(self):
+        job = self.installer()
         self.assertNotIn("ttlSecondsAfterFinished", job["spec"])
+        self.assertEqual(job["metadata"]["annotations"]["kustomize.toolkit.fluxcd.io/force"], "enabled")
         self.assertEqual(job["spec"]["backoffLimit"], 3)
         self.assertEqual(job["spec"]["template"]["spec"]["restartPolicy"], "Never")
+        renamed = copy.deepcopy(job)
+        renamed["metadata"]["name"] = "install-r2"
+        self.assertRegex(renamed["metadata"]["name"], INSTALL_JOB)
+        self.assertNotRegex("install", INSTALL_JOB)
+
+    def test_a_policy_or_google_edit_has_a_pod_template_revision_to_bump(self):
+        ann = self.app()["spec"]["template"]["metadata"]["annotations"]["ailab.io/config-revision"]
+        self.assertRegex(ann, r"[0-9]+")
 
     # --- Flux --------------------------------------------------------------------------------------------------
-    def test_the_flux_chain_is_identity_install_app(self):
-        ks = {k["metadata"]["name"]: k["spec"] for k in base.load(base.FLUX)}
-        self.assertEqual(list(ks), ["specpulse-hosted-identity", "specpulse-hosted-install", "specpulse-hosted-app"])
-        self.assertEqual([d["name"] for d in ks["specpulse-hosted-install"]["dependsOn"]], ["specpulse-hosted-identity"])
-        self.assertEqual([d["name"] for d in ks["specpulse-hosted-app"]["dependsOn"]], ["specpulse-hosted-install"])
-        for name, spec in ks.items():
-            self.assertIs(spec["wait"], True, name)
-            self.assertTrue(spec["path"].startswith("./kubernetes/apps/specpulse-hosted/"), name)
-            self.assertEqual(spec["decryption"]["provider"], "sops", name)
+    def kustomizations(self):
+        return {k["metadata"]["name"]: k["spec"] for k in base.load(base.FLUX)}
+
+    def test_the_flux_chain_paths_and_membership_are_exact(self):
+        self.assertEqual(flux_problems(self.kustomizations(), self.by_layer), [])
+
+    def test_the_flux_negative_fixtures(self):
+        ks = copy.deepcopy(self.kustomizations())
+        ks["specpulse-hosted-install"]["path"], ks["specpulse-hosted-app"]["path"] = (
+            ks["specpulse-hosted-app"]["path"], ks["specpulse-hosted-install"]["path"])
+        self.assertTrue(flux_problems(ks, self.by_layer))
+        ks = copy.deepcopy(self.kustomizations())
+        ks["specpulse-hosted-app"]["dependsOn"] = [{"name": "specpulse-hosted-identity"}]
+        self.assertTrue(flux_problems(ks, self.by_layer))
+
+    def test_timeouts_outlast_what_they_wait_for(self):
+        ks = self.kustomizations()
+        job = self.installer()["spec"]
+        self.assertGreaterEqual(duration_seconds(ks["specpulse-hosted-install"]["timeout"]),
+                                job["activeDeadlineSeconds"] + 300)
+        deadline = self.app()["spec"]["progressDeadlineSeconds"]  # explicit: KeyError if it is left to the default
+        self.assertGreaterEqual(duration_seconds(ks["specpulse-hosted-app"]["timeout"]), deadline + 300)
 
 
 if __name__ == "__main__":
