@@ -19,7 +19,7 @@ import yaml
 REPO = pathlib.Path(__file__).resolve().parents[2]
 PKG = REPO / "scripts" / "specpulse_backup"
 sys.path.insert(0, str(PKG.parent))
-from specpulse_backup import capture, inventory, kube, lib, passthru, stream, verify  # noqa: E402
+from specpulse_backup import capture, inventory, kube, lib, passthru, stream, verify, watch  # noqa: E402
 
 IDENTITY_SQL = """
 CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at TEXT);
@@ -897,6 +897,51 @@ class TemplatePolicyTests(unittest.TestCase):
     def test_recipients_file_is_absent_or_exactly_one_valid_public_recipient(self):
         path = REPO / "kubernetes/apps/specpulse-hosted/backup/recipients.txt"
         self.assertEqual(lib.recipients_file_state(path.read_text() if path.exists() else None), [])
+
+
+class WatchReaderTests(unittest.TestCase):
+    """The real event reader over a stand-in stream process."""
+
+    def ev(self, typ, name, uid, role=None, ann=None):
+        import json
+        labels = {"cnpg.io/instanceRole": role} if role else {}
+        return json.dumps({"type": typ, "object": {"metadata": {"name": name, "uid": uid, "labels": labels,
+                                                                  "annotations": ann or {}, "ownerReferences": []}}})
+
+    def run_watch(self, lines, tail="exec sleep 30", wait=None):
+        import shlex
+        w = watch.Watch(["sh", "-c", "printf '%%s\\n' %s; %s" % (" ".join(shlex.quote(x) for x in lines), tail)])
+        w.start()
+        ok = w.wait_for(wait or (lambda e: True), 5)
+        events, healthy = w.stop()
+        return ok, events, healthy
+
+    def test_initial_objects_and_barrier_are_seen_and_a_live_stream_is_healthy(self):
+        lines = [self.ev("ADDED", "sp-identity-pg-1", "u1", "primary"), self.ev("ADDED", "install-r1-x", "u-inst"),
+                 self.ev("MODIFIED", "sp-backup-copy", "u-copy", ann={"ailab.io/barrier": "tok"})]
+        ok, events, healthy = self.run_watch(lines, wait=lambda e: e["object"]["metadata"]["annotations"].get("ailab.io/barrier") == "tok")
+        self.assertTrue(ok)
+        self.assertTrue(healthy)
+        evs = [watch.pod_event(e) for e in events]
+        self.assertEqual([e["name"] for e in evs], ["sp-identity-pg-1", "install-r1-x", "sp-backup-copy"])
+        # the completed installer's initial ADDED event is admitted by its recorded UID, a stranger is not
+        pg = {"sp-identity-pg-1": "u1"}
+        self.assertEqual(lib.evaluate_watch(evs, {"u-copy", "u-inst"}, "sp-identity-pg-1", pg, True, True, healthy), [])
+        self.assertEqual(lib.evaluate_watch(evs, {"u-copy"}, "sp-identity-pg-1", pg, True, True, healthy), ["transient-writer"])
+
+    def test_error_event_truncated_line_and_dead_stream_are_unhealthy(self):
+        for tail, lines in (("exec sleep 30", [self.ev("ADDED", "a", "u"), '{"type":"ERROR","object":{}}']),
+                            ("printf '{\\\"type\\\":'; exec sleep 30", [self.ev("ADDED", "a", "u")]),
+                            ("exit 0", [self.ev("ADDED", "a", "u")])):
+            ok, events, healthy = self.run_watch(lines, tail=tail, wait=lambda e: False)
+            self.assertFalse(ok)
+            self.assertFalse(healthy, (tail, lines))
+
+    def test_a_stream_that_never_synchronises_times_out(self):
+        w = watch.Watch(["sh", "-c", "exec sleep 30"])
+        w.start()
+        self.assertFalse(w.wait_for(lambda e: True, 1))
+        w.stop()
 
 
 class CliEndToEndTests(unittest.TestCase):
