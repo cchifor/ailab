@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.22.3-release-188777
-        chifor.me/source-commit: bb0828ee15409d55af03457a6553f7ded276ecd3
+        chifor.me/release: relay-0.23.0-release-189476
+        chifor.me/source-commit: fedd4687362d3aacded633e9044544a0dbd94cf7
         backup.velero.io/backup-volumes: data,dumps
     spec:
       automountServiceAccountToken: false
@@ -134,6 +134,13 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
+      # Rollback from v0.23.0: re-pin v0.22.3 control plane
+      #   sha256:fe88cfa59c7f3923fd88141c9270c8c61a518da3f87a7ff348a04b563d36001e, together with v0.22.1's release file
+      #   and signed images (ailab 7084f4de component blobs, release.json fb42e1d161077a4f1efcfe5d88c771415cb7c528).
+      #   Restore minClusterTool 0.21.0 if 0.23.0 was chosen. Same schema 116, no migration, no restore point needed.
+      #   No rotation fence: both releases know rotation. Existing environments retain their frozen releases.
+      #   The journal/provenance fixes and the cluster tool's release gate are absent in the old worker/tool builds.
+      # Older rollback notes below apply only when going back further:
       # Rollback from v0.22.3: IMAGE-ONLY re-pin of v0.22.2
       #   sha256:75fb777db3e3d4cdc3f02eb2652138d2f488d3f0c98bfbaac0aa335a3653f31a. Same schema 116, no migration,
       #   no restore point needed, no rotation fence; release file and signed worker images stay v0.22.1's.
@@ -540,18 +547,20 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.22.3, source bb0828ee15409d55af03457a6553f7ded276ecd3.
-      # release v0.22.3 / run 188777; schema 116 unchanged (no migration; rollback above). Hub only: live Kubernetes
-      # agents count as running in Saved work, restore checks, worker phase and the running metric (relay #935).
-      # Includes B2 restore nits (#933) and the fenced-lease comment and test (#937). No runtime, instructions or
-      # renderer change: renderer 6, minClusterTool 0.21.0 and seeded instructions revision 4 stay. This fix needs no
-      # re-pairing, but B2 restore, like the B0/B1 git remote and workspace archives, still needs a runtime of
-      # 0.22.0 or later: a pairing made on v0.22.1, or an environment revised to it and applied with
-      # `relay-connector cluster verify --apply`. Release file and images: v0.22.1. This migrate init
+      # Relay v0.23.0, source fedd4687362d3aacded633e9044544a0dbd94cf7.
+      # release v0.23.0 / run 189476; schema 116 unchanged (no migration; rollback above). Full signed release:
+      # holder journal lock release (#927), provenance clock pairing (#934), and the cluster tool's release gate
+      # (minimum tool version and proxy pre-pull, #938); `cluster prepull` and `--accept-proxy-outage` for GitOps.
+      # Renderer 6 and seeded instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
+      # Release file and worker images: v0.23.0. Existing environments keep their frozen definitions until revised.
+      # Pair or revise only after the post-roll check passes, and only with relay-connector 0.23.0 or later
+      # (checksum-verified from the release): 0.21.x/0.22.x ignore minClusterTool and roll a changed proxy without
+      # pre-pull (hub-side check: relay #940). Apply with `relay-connector cluster verify --apply`.
+      # This migrate init
       # container needs no cluster release; the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
-      # egress-proxy, worker-runtime-pi) SIGNED 2026-12-13 13:55Z at v0.22.1, all four verified by the active key (receipts ailab #2336#issuecomment-175829 and relay #930#issuecomment-175831); the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:fe88cfa59c7f3923fd88141c9270c8c61a518da3f87a7ff348a04b563d36001e
+      # egress-proxy, worker-runtime-pi) SIGNED SIGNED 2026-12-14 13:21Z at v0.23.0, all four verified by the active key (receipts ailab #2124#issuecomment-178066 and relay #939#issuecomment-178067); acceptance part 1 PASS 11/11 on worker-runtime-pi sha256:7e4906e2 (runsc on relay-worker-1, run 189476, report.jsonl sha256 973bd0c6); the control plane is not signed.
+      - image: registry.chifor.me/relay/control-plane@sha256:0158d8c439a0860d474de4fb054f4a403c345de8e6a4589d9ef3d51407967f47
         workingDir: /app
         envFrom:
         - secretRef:
@@ -603,18 +612,20 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.22.3, source bb0828ee15409d55af03457a6553f7ded276ecd3.
-      # release v0.22.3 / run 188777; schema 116 unchanged (no migration; rollback above). Hub only: live Kubernetes
-      # agents count as running in Saved work, restore checks, worker phase and the running metric (relay #935).
-      # Includes B2 restore nits (#933) and the fenced-lease comment and test (#937). No runtime, instructions or
-      # renderer change: renderer 6, minClusterTool 0.21.0 and seeded instructions revision 4 stay. This fix needs no
-      # re-pairing, but B2 restore, like the B0/B1 git remote and workspace archives, still needs a runtime of
-      # 0.22.0 or later: a pairing made on v0.22.1, or an environment revised to it and applied with
-      # `relay-connector cluster verify --apply`. Release file and images: v0.22.1. Kubernetes environments
+      # Relay v0.23.0, source fedd4687362d3aacded633e9044544a0dbd94cf7.
+      # release v0.23.0 / run 189476; schema 116 unchanged (no migration; rollback above). Full signed release:
+      # holder journal lock release (#927), provenance clock pairing (#934), and the cluster tool's release gate
+      # (minimum tool version and proxy pre-pull, #938); `cluster prepull` and `--accept-proxy-outage` for GitOps.
+      # Renderer 6 and seeded instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
+      # Release file and worker images: v0.23.0. Existing environments keep their frozen definitions until revised.
+      # Pair or revise only after the post-roll check passes, and only with relay-connector 0.23.0 or later
+      # (checksum-verified from the release): 0.21.x/0.22.x ignore minClusterTool and roll a changed proxy without
+      # pre-pull (hub-side check: relay #940). Apply with `relay-connector cluster verify --apply`.
+      # Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
-      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-13 13:55Z at v0.22.1, all four verified by the active key (receipts ailab #2336#issuecomment-175829 and relay #930#issuecomment-175831);
+      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED SIGNED 2026-12-14 13:21Z at v0.23.0, all four verified by the active key (receipts ailab #2124#issuecomment-178066 and relay #939#issuecomment-178067); acceptance part 1 PASS 11/11 on worker-runtime-pi sha256:7e4906e2 (runsc on relay-worker-1, run 189476, report.jsonl sha256 973bd0c6);
       # the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:fe88cfa59c7f3923fd88141c9270c8c61a518da3f87a7ff348a04b563d36001e
+      - image: registry.chifor.me/relay/control-plane@sha256:0158d8c439a0860d474de4fb054f4a403c345de8e6a4589d9ef3d51407967f47
         workingDir: /app
         envFrom:
         - secretRef:
