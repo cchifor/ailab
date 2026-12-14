@@ -51,7 +51,8 @@ def ingress_grants_to(objs, labels):
             if selects(spec.get("podSelector"), labels):
                 grants += [(name, r) for r in spec.get("ingress") or []]
         elif d["kind"] in ("CiliumNetworkPolicy", "CiliumClusterwideNetworkPolicy"):
-            for rule_spec in [spec] + list(spec.get("specs") or []):
+            # `specs` (multi-rule form) is a top-level sibling of `spec`, not a child of it.
+            for rule_spec in ([d["spec"]] if d.get("spec") else []) + list(d.get("specs") or []):
                 if selects(rule_spec.get("endpointSelector"), labels):
                     grants += [(name, r) for r in rule_spec.get("ingress") or []]
                     grants += [(name, r) for r in rule_spec.get("ingressDeny") or []]
@@ -129,6 +130,14 @@ class IdentityLayer(unittest.TestCase):
         for extra in (extra_np, extra_cnp):
             grants = ingress_grants_to(objs + [extra], labels)
             self.assertEqual([g[0] for g in grants], [extra["metadata"]["name"]], extra["kind"])
+        # Multi-rule form: top-level `specs` only, no `spec`.
+        extra_specs = {"kind": "CiliumNetworkPolicy", "metadata": {"name": "extra-specs"},
+                       "specs": [{"endpointSelector": {"matchLabels": {"app.kubernetes.io/name": "identity"}},
+                                  "ingress": [{"fromEntities": ["cluster"]}]}]}
+        self.assertEqual([g[0] for g in ingress_grants_to(objs + [extra_specs], labels)], ["extra-specs"])
+        extra_clusterwide = {"kind": "CiliumClusterwideNetworkPolicy", "metadata": {"name": "extra-cw"},
+                             "specs": [{"endpointSelector": {}, "ingress": [{"fromEntities": ["world"]}]}]}
+        self.assertEqual([g[0] for g in ingress_grants_to(objs + [extra_clusterwide], labels)], ["extra-cw"])
         # A policy that selects other pods (the CNPG instances) is not an identity grant.
         other = {"kind": "NetworkPolicy", "metadata": {"name": "other"},
                  "spec": {"podSelector": {"matchLabels": {"cnpg.io/cluster": "x"}}, "ingress": [{}]}}
