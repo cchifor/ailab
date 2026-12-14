@@ -353,7 +353,8 @@ def main():
         drive.mkdir()
         for f in final.iterdir():
             (drive / f.name).write_bytes(f.read_bytes())
-        (drive / "pg.age").write_bytes((drive / "pg.age").read_bytes()[:-1] + b"\x00")
+        import faults
+        (drive / "pg.age").write_bytes(faults.flip_last_bit((drive / "pg.age").read_bytes()))
         files = {n: (len((drive / n).read_bytes()), hashlib.sha256((drive / n).read_bytes()).hexdigest()) for n in manifest["artifacts"]}
         check("fault: a corrupt Drive object fails against the manifest though the workstation original is perfect",
               lib.check_downloaded(manifest, files) == ["artifact-mismatch"] and lib.check_readback_listing([f.name for f in drive.iterdir()]) == [])

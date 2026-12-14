@@ -737,6 +737,20 @@ class LibTests(unittest.TestCase):
         self.assertEqual(lib.check_drill_role(wider), ["role-verbs"])
 
 
+class RehearsalFaultTests(unittest.TestCase):
+    def test_the_drive_corruption_always_changes_the_object(self):
+        import importlib.util
+        spec = importlib.util.spec_from_file_location("sp_faults", REPO / "scripts/tests/specpulse-backup-rehearsal/faults.py")
+        faults = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(faults)
+        for last in range(256):  # the old "set the last byte to zero" was a no-op for last == 0
+            data = bytes([7, 8, last])
+            self.assertNotEqual(faults.flip_last_bit(data), data, last)
+        self.assertNotIn('+ b"\\x00"', (REPO / "scripts/tests/specpulse-backup-rehearsal/rehearsal.py").read_text())
+        with self.assertRaises(ValueError):
+            faults.flip_last_bit(b"")
+
+
 class BarrierAndDescribeTests(unittest.TestCase):
     def test_isolation_fails_when_the_data_pod_reaches_a_target_the_control_cannot(self):
         data = "control-loopback PASS\nlive-identity OPEN\napiserver BLOCKED\ndns-tcp BLOCKED\npublic BLOCKED\ndns-udp BLOCKED\n"
