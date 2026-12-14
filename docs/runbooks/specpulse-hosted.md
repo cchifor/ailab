@@ -833,12 +833,12 @@ rule's settings) are not in that check: step 3's readback shows them.
        - in `sp-login`, `get users -r sp-login -q email=$A -q exact=true --fields id,username,email` lists exactly
          one user, and `get users/<id>/federated-identity -r sp-login`, with its id, lists one `google` link whose
          `userName` is `$A`;
-       - its membership, read in the pod like the stage query of "Monitoring: stalled provisioning": exactly one
-         row, `ready`, whose `customer` is a `sp-<hex>` realm:
+       - its membership, read in the pod like the stage query of "Monitoring: stalled provisioning", with `ID` set
+         to that user's id: exactly one row, `ready`, whose `customer` is a `sp-<hex>` realm:
 
          ```sh
          kubectl --context admin@ai -n specpulse-hosted exec deploy/specpulse-hosted -c provision -- python -c \
-           "import sqlite3,sys;print(sqlite3.connect('file:/control/identity.db?mode=ro',uri=True).execute('select customer,stage from members where broker_sub=?',(sys.argv[1],)).fetchall())" <id>
+           "import sqlite3,sys;print(sqlite3.connect('file:/control/identity.db?mode=ro',uri=True).execute('select customer,stage from members where broker_sub=?',(sys.argv[1],)).fetchall())" "$ID"
          ```
 
        - in that realm, `get users -r <customer> --fields id,username,email` lists exactly one user, with `$A`, and
@@ -847,7 +847,7 @@ rule's settings) are not in that check: step 3's readback shows them.
        It is the owner's, one of the 25, and it stays;
      - sign out, then sign in with the owner's first test account. It opens the workspace it opened before the flip.
        Its address still has exactly one `sp-login` user (the same query), and that user exactly one `members` row
-       (the same query, with its id): the same `customer`, `ready`;
+       (the same query, `ID` set to its id): the same `customer`, `ready`;
    - `specpulse.chifor.me` is unchanged (LAN only).
 7. **Rollback**, the same whether both records exist, one, or none (a step 5 apply that stopped partway). Close the
    routes first, then remove exactly the records that exist:
