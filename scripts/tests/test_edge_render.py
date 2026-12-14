@@ -55,6 +55,14 @@ def raw():
         return yaml.safe_load(f)
 
 
+def cloudflared_ingress():
+    """The connector's ingress rules as committed (cloudflared.yaml, ConfigMap cloudflared-config)."""
+    docs = yaml.safe_load_all((ROOT / "kubernetes/apps/apps/edge/cloudflared.yaml").read_text(encoding="utf-8"))
+    cm = next(d for d in docs if isinstance(d, dict) and d.get("kind") == "ConfigMap"
+              and d["metadata"]["name"] == "cloudflared-config")
+    return yaml.safe_load(cm["data"]["config.yaml"])["ingress"]
+
+
 def zoned(reg, hid="ex-apex", zone="example.net", name="@", cert_dir="/certs-example", **fields):
     """`reg` with a second zone and a public tunnel host in it (a copy of router, without the cluster tier)."""
     reg["zones"].setdefault(zone, {"cert_dir": cert_dir, "certificate": cert_dir.strip("/")})
@@ -436,6 +444,25 @@ class SpecpulseHosts(unittest.TestCase):
     def test_cloudflared_has_no_route_for_them(self):
         text = (ROOT / "kubernetes/apps/apps/edge/cloudflared.yaml").read_text(encoding="utf-8")
         self.assertNotIn("specpulse.ai", text)
+        self.assertEqual(render.connector_route_problems(self.reg, cloudflared_ingress()), [])
+
+    def test_the_connector_check_refuses_any_route_to_an_unpublished_name(self):
+        reg, ingress = committed(), cloudflared_ingress()
+        # a host the connector routes straight to its backend today, unpublished: its route is refused
+        reg["hosts"]["router"]["publish"] = False
+        problems = render.connector_route_problems(reg, ingress)
+        self.assertEqual(len([p for p in problems if "router.chifor.me" in p]), 1, problems)
+        self.assertIn("-> http://llm-router-edge.llm-router.svc.cluster.local:80", problems[0])
+        # the staged names: an exact route, a wildcard, or a catch-all to anything but a fixed status
+        reg = committed()
+        for rule in ({"hostname": "specpulse.ai", "service": "http://edge-proxy-tunnel.edge.svc.cluster.local:8080"},
+                     {"hostname": "*.specpulse.ai", "service": "http://x.svc:80"},
+                     {"hostname": "AUTH.specpulse.ai", "service": "http://x.svc:80"},
+                     {"service": "http://edge-proxy-tunnel.edge.svc.cluster.local:8080"}):
+            self.assertNotEqual(render.connector_route_problems(reg, ingress[:-1] + [rule]), [], rule)
+        for rule in ({"hostname": "specpulse.ai", "service": "http_status:404"}, {"service": "http_status:404"},
+                     {"hostname": "*.chifor.me", "service": "http://x.svc:80"}):
+            self.assertEqual(render.connector_route_problems(reg, ingress[:-1] + [rule]), [], rule)
 
     def test_the_app_health_endpoint_is_refused_first(self):
         h = self.reg["hosts"]["specpulse-ai"]

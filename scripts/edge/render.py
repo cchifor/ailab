@@ -476,6 +476,30 @@ def published(reg: dict, name: str) -> bool:
     return reg["hosts"][name].get("publish", True)
 
 
+def connector_route_problems(reg: dict, ingress: list) -> list[str]:
+    """The rules of cloudflared's ingress (kubernetes/apps/apps/edge/cloudflared.yaml) that would carry an
+    unpublished host's name to anything but a fixed status: `publish: false` means no tunnel route at all, and
+    the connector routes most names straight to their backends, past the edge proxy's own refusal. A rule covers
+    a name by its exact hostname, by a `*.` wildcard over it, or by having no hostname (a catch-all)."""
+    def covers(pattern, name):
+        if pattern is None:
+            return True
+        pattern = str(pattern).lower()
+        return name == pattern or (pattern.startswith("*.") and name.endswith(pattern[1:]))
+
+    unpublished = sorted(fqdn(reg, n) for n in reg["hosts"] if not published(reg, n))
+    problems = []
+    for i, rule in enumerate(ingress or []):
+        service = str((rule or {}).get("service", ""))
+        if service.startswith("http_status:"):
+            continue
+        for name in unpublished:
+            if covers((rule or {}).get("hostname"), name):
+                problems.append(f"ingress rule {i} ({(rule or {}).get('hostname') or 'catch-all'} -> {service}) "
+                                f"routes {name}, which is `publish: false`")
+    return problems
+
+
 def load(path: pathlib.Path = REGISTRY, text: str | None = None) -> dict:
     """The validated registry. With `text`, that exact text (main() hashes the same snapshot)."""
     reg = load_yaml_text(text) if text is not None else load_yaml(path)
