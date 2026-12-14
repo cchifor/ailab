@@ -1,7 +1,7 @@
 # Keycloak for hosted SpecPulse (plan D4): the stack's own `compose.hosted.yaml` environment, hostname strict and
 # final from the first start (no DNS or public TLS is needed to start). Single replica, no ingress: nothing admits
-# port 8080 yet (networkpolicies.yaml). `KC_BOOTSTRAP_ADMIN_*` is retired by a later commit once the phase 2 install
-# Job has run (plan, "Bootstrap retirement").
+# port 8080 yet (networkpolicies.yaml). `KC_BOOTSTRAP_ADMIN_*` is retired: install-r1 succeeded and `sp-install` is gone.
+# A rebuild on an empty database reverts the retirement commit first (docs/runbooks/specpulse-hosted.md).
 #
 # Cold-start budget: the init wait ends at a 600s wall-clock deadline (CNPG initdb plus the standby join); one attempt
 # is bounded by -t 2 and followed by a 2s sleep, so it ends by ~605s even against a blackholed address. The
@@ -88,13 +88,7 @@ spec:
             # not see a lost database after a switchover. Port 9000 stays private (not in the Service, no ingress grant).
             - { name: KC_METRICS_ENABLED, value: "true" }
             - { name: KC_HTTP_ACCESS_LOG_ENABLED, value: "false" }
-            # info for phase 1: no traffic yet, and the operator needs the startup lines (migration, bootstrap client,
-            # hostname and proxy warnings). The phase 2 bootstrap-retirement commit sets it back to error, as the stack runs it.
-            - { name: KC_LOG_LEVEL, value: info }
-            - { name: KC_BOOTSTRAP_ADMIN_CLIENT_ID, value: sp-install }
-            - name: KC_BOOTSTRAP_ADMIN_CLIENT_SECRET
-              valueFrom:
-                secretKeyRef: { name: specpulse-hosted-install, key: install }
+            - { name: KC_LOG_LEVEL, value: error } # as the stack runs it
           ports:
             - { name: http, containerPort: 8080, protocol: TCP }
             - { name: management, containerPort: 9000, protocol: TCP }

@@ -79,9 +79,13 @@ All commands use `kubectl --context admin@ai -n specpulse-hosted` (written `K` b
    K exec deploy/specpulse-hosted -c web -- stat -c '%a %u:%g %n' /data /control
    ```
 
-   Expected: owner `0`, group `10001`, the setgid bit set, and "other" NOT writable (at most `r-x`), for both roots.
-   The Trident `qnap-iscsi` volumes were observed at `2775 0:10001` (2026-12-14), so the root's own mode is tolerated
-   within that rule; a `2777` root, or any other owner or group, is a STOP. `lost+found` on the volume, if present, is root-owned and ignored. Then everything the app created, audited by a
+   Expected: owner `0:10001`, the setgid bit set, group `rwx`, and "other" NOT writable (at most `r-x`), for both
+   roots. The kubelet's `fsGroup` handling ORs `0660`, `0110` and setgid into the mode the filesystem was created
+   with, so the exact value depends on the storage driver: on `qnap-iscsi` (ext4 root 0755) it is `2775 0:10001` for
+   both roots (observed at the first rollout, 2026-12-14). A `2777` root, or any other owner or group, is a STOP.
+   The mount roots are seen only by this pod's containers, all uid 10001; what must be owner-only is everything
+   inside, which the audit below checks.
+   `lost+found` on the volume, if present, is root-owned and ignored. Then everything the app created, audited by a
    command that prints ONLY violations, so empty output is the pass:
 
    ```sh

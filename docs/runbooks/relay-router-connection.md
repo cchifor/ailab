@@ -142,16 +142,39 @@ stop or destroy, no live 300-second lease, superseded by a redemption retry, or 
 
 Change the ceiling in Git, then roll it out in this order:
 
-1. After the merge, wait until the generated `relay-router-files` Secret's `trust.json` contains `"maxKeys": 48`
-   (force an ExternalSecret refresh annotation if it lags). Read only the `maxKeys` field; never print the whole
-   Secret.
-2. Then restart the Router (announce it first): `kubectl --context admin@ai -n llm-router delete pod -l app=llm-router`.
-   The Router is a single replica with strategy `Recreate`, and deleting the pod leaves the template unchanged, so
-   Flux has nothing to revert. Do NOT use `kubectl rollout restart`: Flux reverts it with a second rollout.
-3. Verify the running Router enforces 48, not just the mounted file: Relay's revise preview for an environment no
-   longer shows `router_key_capacity_exceeded` (and/or read the ceiling through the relay-keys plugin). The Router
-   reads trust only at startup, so a projected-Secret update after the restart would show 48 in the file while the
-   process still enforces 24.
+1. After the merge, wait until the generated Secret `llm-router/llm-router-relay-trust` has the new value in its
+   `trust.json` (the only key; for example `"maxKeys": 48`). Read only that field, never the whole Secret. If it
+   lags, force a refresh:
+   `kubectl --context admin@ai -n llm-router annotate externalsecret llm-router-relay-trust force-sync="$(date +%s)" --overwrite`.
+   (`relay/relay-router-files` is a different Secret: it holds the two private signer keys and the escrow token, and
+   no `trust.json`.)
+2. Decide whether a restart is needed. A running container's subPath file is bound to one inode at container start
+   and never changes, so its bytes are exactly the trust the running process read. Compare the sha256 of
+   `/run/llm-router-relay-keys/trust.json` inside the pod with the Secret's `trust.json`:
+   - **equal:** the process already runs this trust (for example after an unplanned restart, or a rollout that never
+     got as far as the kubelet). Do not restart; go to step 4.
+   - **different:** wait until the kubelet has replaced the file behind the mount, which means
+     `stat -c %h /run/llm-router-relay-keys/trust.json` reads `0` inside the pod. That takes up to about 2 minutes (the
+     kubelet's sync period plus its Secret cache). If it still reads `1` after 5 minutes, the gate has failed: stop and
+     find out why the kubelet has not projected the Secret. A restart before the projection binds the old bytes again.
+3. Then restart the Router in place (announce it first) with SIGTERM to its PID 1 inside the container, exactly as
+   [the Router runbook](llm-router.md) ("To restart the router") describes. The kubelet restarts the container in the
+   same pod and re-binds the subPath to the current Secret (tested 2026-12-14 on k8s v1.35.9). Do NOT use
+   `kubectl delete pod`: the ReplicaSet creates the replacement at once, outside the Deployment's `Recreate`
+   strategy, while the old pod drains for up to `terminationGracePeriodSeconds` (60). Both pods then mount the same
+   `ReadWriteOnce` PVC `llm-router-data` (RWO admits every pod on one node), so two routers would share one SQLite
+   database (`kubernetes/apps/apps/llm-router/router.yaml`; [the Router runbook](llm-router.md), "Not `kubectl delete
+   pod`"). Do NOT use `kubectl rollout restart`: Flux reverts it with a second rollout.
+4. Verify the running Router, not only the mounted file:
+   - inside the pod, the file's sha256 equals the Secret's `trust.json`. After a restart, `stat -c %h` also reads `1`.
+     Without one (step 2's "equal" case), a detached inode (`0`) with matching bytes is fine: the bytes are what the
+     running process read, and a projection never relinks a running container's inode.
+   - Relay's own read of the Router's grants shows the new value: on the hub DB (read-only),
+     `router_key_budgets.max_keys` / `max_lifetime_seconds` with a `read_at` after the Router was Ready. The hub refreshes
+     about every 5 minutes and keeps the last value when a read fails, so a stale value there means the hub still
+     mints with the old one.
+
+   The Router reads trust only at startup, so a file that shows the new value proves nothing about the process.
 
 Inspect existing key occupancy before issuance or rotation. Review these bounds against the researcher pool's lifetime before step 6. The pool
 inference policy's grant (`routes`, `access`, `lifetimeSeconds`) must be a subset of this ceiling.
