@@ -79,8 +79,9 @@ All commands use `kubectl --context admin@ai -n specpulse-hosted` (written `K` b
    K exec deploy/specpulse-hosted -c web -- stat -c '%a %u:%g %n' /data /control
    ```
 
-   Expected exactly `2770 0:10001 /data` and `2770 0:10001 /control` (group 10001 with setgid, from `fsGroup`).
-   `lost+found` on the volume, if present, is root-owned and ignored. Then everything the app created, audited by a
+   Expected: owner `0`, group `10001`, the setgid bit set, and "other" NOT writable (at most `r-x`), for both roots.
+   The Trident `qnap-iscsi` volumes were observed at `2775 0:10001` (2026-12-14), so the root's own mode is tolerated
+   within that rule; a `2777` root, or any other owner or group, is a STOP. `lost+found` on the volume, if present, is root-owned and ignored. Then everything the app created, audited by a
    command that prints ONLY violations, so empty output is the pass:
 
    ```sh
