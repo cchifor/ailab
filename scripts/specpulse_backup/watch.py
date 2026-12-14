@@ -81,3 +81,11 @@ def pod_event(obj):
     return {"uid": md.get("uid"), "name": md.get("name", ""), "role": md.get("labels", {}).get("cnpg.io/instanceRole"),
             "owners": ["%s/%s" % (o.get("kind"), o.get("name")) for o in md.get("ownerReferences", [])],
             "barrier": md.get("annotations", {}).get("ailab.io/barrier"), "type": obj.get("type")}
+
+
+def cluster_event(obj):
+    """The CNPG Cluster fields lib.evaluate_cluster_watch reads, from a raw watch event."""
+    o = obj.get("object", {})
+    st = o.get("status", {})
+    return {"uid": o.get("metadata", {}).get("uid"), "current": st.get("currentPrimary"), "target": st.get("targetPrimary"),
+            "type": obj.get("type")}

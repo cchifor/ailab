@@ -43,14 +43,19 @@ def sha256_file(path):
 
 
 def _write_all(fd, data, deadline):
-    """Write everything to a pipe, never blocking past the deadline (a stalled age cannot hold the outage open)."""
+    """Write everything to a NON-BLOCKING pipe, never past the deadline: a writable select result does not guarantee a
+    blocking write would finish, so a stalled age cannot hold the outage open."""
+    os.set_blocking(fd, False)
     view = memoryview(data)
     while view:
         if time.time() > deadline:
             raise CaptureError("deadline")
-        if not select.select([], [fd], [], 1.0)[1]:
+        if not select.select([], [fd], [], 0.5)[1]:
             continue
-        n = os.write(fd, view[:65536])
+        try:
+            n = os.write(fd, view[:65536])
+        except BlockingIOError:
+            continue
         view = view[n:]
 
 

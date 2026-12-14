@@ -13,6 +13,7 @@ import os
 import pathlib
 import re
 import shlex
+import signal
 import subprocess
 import sys
 import tarfile
@@ -29,6 +30,9 @@ RUN_DIR = STATE / "run"
 MANIFEST_TMP = pathlib.Path(os.environ.get("SP_MANIFEST_TMP", "/tmp/manifest.json"))  # tmpfs in the data-client container
 DRILL = lib.DRILL_NAMESPACE
 NS = lib.NAMESPACE
+STAGE_LIMIT = int(os.environ.get("SP_STAGE_LIMIT", "540"))
+DC_CMDS = {"drill-access", "drill-hash", "drill-feed", "drill-secret", "drill-verify", "drill-nonempty"}
+DC_POD_CMDS = {"drill-feed", "drill-secret", "drill-verify"}
 PREFLIGHT_GAP = int(os.environ.get("SP_PREFLIGHT_GAP", "20"))
 
 
@@ -64,8 +68,23 @@ def render(name, **subs):
     return text
 
 
-def sh(argv, timeout, **kw):
-    """Every external call is bounded by the caller's remaining budget."""
+_BUDGET = {"deadline": None}
+
+
+def remaining():
+    """Seconds left in the outage budget, or None when no budget is running."""
+    d = _BUDGET["deadline"]
+    return None if d is None else d - time.time()
+
+
+def sh(argv, timeout, budget=True, **kw):
+    """Every external call is bounded by its own limit AND the one remaining-deadline calculation (cleanup passes
+    budget=False: it runs inside the resume reserve)."""
+    left = remaining() if budget else None
+    if left is not None:
+        if left <= 0:
+            raise lib.Refusal("outage-budget-exhausted")
+        timeout = min(timeout, left)
     return subprocess.run(argv, timeout=max(1, int(timeout)), **kw)
 
 
@@ -77,16 +96,41 @@ def expected_cluster():
 
 
 def bound_kube(context=lib.CONTEXT):
-    """A Kube whose cluster identity matches the INDEPENDENTLY committed one, not whatever the context happens to select."""
-    k = kube.Kube(context=context)
+    """A Kube whose cluster identity matches the INDEPENDENTLY committed one, and whose kubeconfig verifies TLS over HTTPS.
+    Checked before anything is read or written."""
+    k = kube.Kube(context=context, remaining=remaining)
+    codes = lib.check_kubeconfig(k.kubeconfig())
+    if codes:
+        raise lib.Refusal(codes[0])
     if k.cluster_identity() != expected_cluster():
         raise lib.Refusal("wrong-cluster")
     return k
 
 
+def delete_by_uid(k, path, uid, ns=None):
+    """DELETE with a UID precondition: removes only the object this run created."""
+    opts = RUN_DIR / ("delete-%s.json" % uuid.uuid4().hex)
+    opts.parent.mkdir(parents=True, exist_ok=True)
+    opts.write_text(json.dumps({"kind": "DeleteOptions", "apiVersion": "v1", "preconditions": {"uid": uid}}))
+    try:
+        return sh(["kubectl", "--context", k.context, "delete", "--raw", path, "-f", str(opts)], 60, budget=False,
+                  capture_output=True)
+    finally:
+        opts.unlink(missing_ok=True)
+
+
 def apply(k, text, ns=None, timeout=60):
     argv = ["kubectl", "--context", k.context] + (["-n", ns] if ns else []) + ["apply", "-f", "-"]
     sh(argv, timeout, input=text.encode(), check=True, capture_output=True)
+
+
+def create_exclusive(k, text, ns=None, timeout=60):
+    """`create` (never apply): an existing object of that name is an error, never adopted. Returns the created object."""
+    argv = ["kubectl", "--context", k.context] + (["-n", ns] if ns else []) + ["create", "-f", "-", "-o", "json"]
+    made = sh(argv, timeout, input=text.encode(), capture_output=True)
+    if made.returncode:
+        raise lib.Refusal("already-exists" if b"AlreadyExists" in made.stderr else "create-failed")
+    return json.loads(made.stdout)
 
 
 def tools_tar():
@@ -125,44 +169,82 @@ def cmd_revisions(args):
     return 0
 
 
+def _ready(pod):
+    return any(c.get("type") == "Ready" and c.get("status") == "True" for c in pod["status"].get("conditions", []))
+
+
+def _settled(dep):
+    st, md = dep.get("status", {}), dep["metadata"]
+    want = dep["spec"].get("replicas")
+    return (st.get("observedGeneration") == md.get("generation") and want is not None and
+            st.get("replicas") == want and st.get("readyReplicas") == want and st.get("updatedReplicas") == want)
+
+
 def cmd_baseline(args):
     """Before the FIRST stop commit. stdin: the install layer's job.yaml at the applied install revision. Refuses anything
-    incomplete: every running image resolved to a digest, the claims bound, the installer Job complete."""
+    incomplete or rolling: the full ready stack (web AND provision, Keycloak, the CNPG instances) with controller-owned,
+    Ready pods, settled Deployments whose desired and running configuration revisions agree, digest-pinned images, the
+    claims bound, the installer Job Complete. It never supersedes a run that is in progress."""
     import yaml
+    if (RUN_DIR / "baseline.json").exists() and not args.supersede:
+        return fail(["run-in-progress (use --supersede after drill-down to start over)"])
     k = bound_kube()
+    kcfg = lib.check_kubeconfig(k.kubeconfig())
+    if kcfg:
+        return fail(kcfg)
     job = lib.installer_job_name(list(yaml.safe_load_all(sys.stdin.read())))
     snap = k.collect(job)
     pods = k.json("get", "pods")["items"]
+    deps = {d["metadata"]["name"]: d for d in k.json("get", "deployments")["items"]}
     images, bad = {}, []
     for p in pods:
+        if p["status"].get("phase") != "Running":
+            continue
+        if not _ready(p):
+            bad.append("pod-not-ready")
+        if not p["metadata"].get("ownerReferences"):
+            bad.append("pod-not-controller-owned")
         for cs in p["status"].get("containerStatuses", []):
             ref = image_id(cs)
             images["%s/%s" % (p["metadata"]["name"], cs["name"])] = ref
-            if "@sha256:" not in ref:
+            if not re.search(r"@sha256:[0-9a-f]{64}$", ref):
                 bad.append("image-unresolved")
-    by = lambda prefix, container: [v for key, v in images.items() if key.startswith(prefix) and key.endswith("/" + container)]  # noqa: E731
-    app, kc, pg = by("specpulse-hosted-", "web"), by("identity-", "keycloak"), by("sp-identity-pg-", "postgres")
-    if len(app) != 1 or len(kc) != 1 or not pg:
+    def by(prefix, container):
+        return [v for key, v in images.items() if key.startswith(prefix) and key.endswith("/" + container)]
+    app, prov = by("specpulse-hosted-", "web"), by("specpulse-hosted-", "provision")
+    kc, pg = by("identity-", "keycloak"), by("sp-identity-pg-", "postgres")
+    if len(app) != 1 or len(prov) != 1 or len(kc) != 1 or len(pg) < 1:
         bad.append("running-stack-incomplete")
-    dep = k.json("get", "deployment", "specpulse-hosted")
-    config_rev = dep["spec"]["template"]["metadata"].get("annotations", {}).get("ailab.io/config-revision")
-    if not config_rev:
-        bad.append("config-revision-missing")
-    if not snap["installer_complete"]:
+    for name in ("specpulse-hosted", "identity"):
+        if name not in deps or not _settled(deps[name]):
+            bad.append("rollout-not-settled:" + name)
+    config_rev = None
+    if "specpulse-hosted" in deps:
+        want = deps["specpulse-hosted"]["spec"]["template"]["metadata"].get("annotations", {}).get("ailab.io/config-revision")
+        config_rev = want
+        running = {p["metadata"].get("annotations", {}).get("ailab.io/config-revision") for p in pods
+                   if p["metadata"]["name"].startswith("specpulse-hosted-") and p["status"].get("phase") == "Running"}
+        if not want or running != {want}:
+            bad.append("config-revision-mismatch")
+    if not snap["job"]["complete"]:
         bad.append("installer-not-complete")
-    if set(snap["claims_pv"]) != set(lib.CLAIMS) or not all(snap["claims_pv"].values()):
+    if set(snap["claims"]) != set(lib.CLAIMS) or any(c["phase"] != "Bound" or c["claim_ref_uid"] != c["pvc_uid"]
+                                                      for c in snap["claims"].values()):
         bad.append("claims-not-bound")
     if not all(snap["flux"].get(ks) for ks in lib.FLUX_KUSTOMIZATIONS):
         bad.append("revisions-missing")
     if bad:
         return fail(sorted(set(bad)))
-    base = {"run_id": uuid.uuid4().hex, "installer_job": job, "revisions": {ks: snap["flux"][ks] for ks in lib.FLUX_KUSTOMIZATIONS},
-            "images": images, "app_image": app[0], "keycloak_image": kc[0],
-            "pg_images": {key.split("/")[0]: v for key, v in images.items() if key.startswith("sp-identity-pg-") and key.endswith("/postgres")},
-            "config_revision": config_rev, "cluster": snap["cluster_id"], "pvs": snap["claims_pv"],
+    pg_images = {key.split("/")[0]: v for key, v in images.items()
+                 if key.startswith("sp-identity-pg-") and key.endswith("/postgres")}
+    base = {"run_id": uuid.uuid4().hex, "installer_job": job, "installer_job_uid": snap["job"]["uid"],
+            "revisions": {ks: snap["flux"][ks] for ks in lib.FLUX_KUSTOMIZATIONS},
+            "images": images, "app_image": app[0], "keycloak_image": kc[0], "pg_images": pg_images,
+            "config_revision": config_rev, "cluster": snap["cluster_id"], "cluster_uid": snap["cluster"]["uid"],
+            "claims": {n: {key: c[key] for key in ("pvc_uid", "pv", "pv_uid")} for n, c in snap["claims"].items()},
             "installer_pod_uids": [p["uid"] for p in snap["pods"] if p["job"] == job],
             "pg_uids": {p["name"]: p["uid"] for p in snap["pods"] if lib.PG_POD_RE.match(p["name"])}}
-    for stale in ("stopped.json", "clock.json", "copy.json"):
+    for stale in ("stopped.json", "clock.json", "copy.json", "drill.json"):
         (RUN_DIR / stale).unlink(missing_ok=True)
     write_json(RUN_DIR / "baseline.json", base)
     say("PASS baseline-recorded")
@@ -246,7 +328,7 @@ PG_FACTS = {
     "clients": "select r.name||'/'||c.client_id from client c join realm r on r.id=c.realm_id order by 1",
     "redirects": "select r.name||'/'||c.client_id||' '||u.value from redirect_uris u join client c on c.id=u.client_id "
                  "join realm r on r.id=c.realm_id order by 1",
-    "brokers": "select r.name||'/'||i.provider_alias||' '||i.enabled from identity_provider i "
+    "brokers": "select r.name||'/'||i.provider_alias||' '||i.provider_id||' '||i.enabled from identity_provider i "
                "join realm r on r.id=i.realm_id order by 1",
 }
 
@@ -261,6 +343,8 @@ def pg_facts(k, pod, container="postgres", ns=NS, extra=("-h", "/controller/run"
     facts = {name: psql_lines(k, pod, container, sql, extra, ns, timeout) for name, sql in PG_FACTS.items()}
     facts["counts"] = sorted(psql_lines(k, pod, container, PG_COUNTS_SQL, extra, ns, timeout))
     facts["sp_install_absent"] = not any(c.endswith("/sp-install") for c in facts["clients"])
+    size = psql_lines(k, pod, container, "select pg_database_size('identity')", extra, ns, timeout)
+    facts["pg_bytes"] = int(size[0]) if size else 0
     return facts
 
 
@@ -292,129 +376,193 @@ def pod_watch_path(rv):
     return "/api/v1/namespaces/%s/pods?watch=1&resourceVersion=%s&allowWatchBookmarks=true&timeoutSeconds=7200" % (NS, rv)
 
 
+def cluster_watch_path():
+    # no resourceVersion: the stream OPENS with the current state (an ADDED event), which is the synchronisation proof
+    return ("/apis/postgresql.cnpg.io/v1/namespaces/%s/clusters?watch=1&fieldSelector=metadata.name%%3D%s"
+            "&allowWatchBookmarks=true&timeoutSeconds=7200" % (NS, lib.CLUSTER_NAME))
+
+
+def release_copy_pod(k, uid, pvs):
+    """UID-preconditioned delete of OUR copy pod, then confirmation that it is gone and both claims are released."""
+    if not uid:
+        return True
+    delete_by_uid(k, "/api/v1/namespaces/%s/pods/sp-backup-copy" % NS, uid)
+    for _ in range(60):
+        gone = sh(k.argv("get", "pod", "sp-backup-copy", "-o", "jsonpath={.metadata.uid}"), 30, budget=False, capture_output=True)
+        held = [a for a in k.json("get", "volumeattachments.storage.k8s.io", ns=NS)["items"]
+                if a["spec"]["source"].get("persistentVolumeName") in pvs]
+        absent = ((gone.returncode != 0 and b"NotFound" in gone.stderr)
+                  or (gone.returncode == 0 and gone.stdout.decode().strip() != uid))  # a failed GET is not absence
+        if absent and not held:
+            return True
+        time.sleep(2)
+    return False
+
+
 def cmd_backup(args):
     k = bound_kube()
     stamp = lib.validate_stamp(args.stamp)
     recipient = lib.check_recipients(sys.stdin.read(), args.confirm_recipient)
     base, revs = load_run()
+    stopped = read_json(RUN_DIR / "stopped.json")
+    sops = dict(x.split("=", 1) for x in args.sops_rev)
+    codes = lib.check_sops_records(sops, stopped["second"])
+    if codes:
+        return fail(codes)
     clock = load_clock(base)
     sets = STATE / "sets"
     staging, final = sets / (".staging-" + stamp), sets / stamp
     sets.mkdir(parents=True, exist_ok=True, mode=0o700)
     run = {"copy_pod_uid": None, "copy_node": None, "pg_uid": None}
-    copy_applied, w = False, None
+    w = cw = None
+    pvs = {c["pv"] for c in base["claims"].values()}
     deadline = clock + lib.OUTAGE_BUDGET - lib.RESUME_RESERVE
-
-    def rem():
-        return deadline - time.time()
+    _BUDGET["deadline"] = deadline
+    rem = lambda: deadline - time.time()  # noqa: E731
 
     try:
         with capture.SetLock(sets):
-            lib.capture_allowance(clock, time.time())
-            codes, snap = preflight(k, base, revs, None)
-            if codes:
-                return fail(codes)
-            primary = snap["primary"]["current"]
-            run["pg_uid"] = snap["primary"]["uid"]
-            pg_image = base["pg_images"].get(primary)
-            if not pg_image or any(c["status"].get("imageID") is None for c in []):
-                return fail(["primary-image-unbound"])
-            live_pg = [image_id(cs) for p in k.json("get", "pods")["items"] if p["metadata"]["name"] == primary
-                       for cs in p["status"].get("containerStatuses", []) if cs["name"] == "postgres"]
-            if live_pg != [pg_image]:
-                return fail(["primary-image-changed"])
-            # the watch starts from the snapshot resourceVersion, BEFORE the copy pod exists
-            w = watch.Watch(k.watch_argv(pod_watch_path(snap["pod_list_rv"])))
-            w.start()
-            apply(k, render("copy-pod.yaml", DEADLINE=int(rem()), RUN=stamp, APP_IMAGE=base["app_image"]), NS)
-            copy_applied = True
-            if not w.wait_for(lambda e: e["object"]["metadata"].get("name") == "sp-backup-copy" and e["type"] == "ADDED", 60):
-                return fail(["watch-not-synced"])
-            wait_pod(k, "sp-backup-copy", NS, min(180, int(rem())))
-            pod = k.json("get", "pod", "sp-backup-copy")
-            run.update(copy_pod_uid=pod["metadata"]["uid"], copy_node=pod["spec"]["nodeName"])
-            write_json(RUN_DIR / "copy.json", run)
-            codes = lib.check_quiesced(k.collect(base["installer_job"]), base, run, revs)
-            if codes:
-                return fail(codes)
-            ship_tools(k, "sp-backup-copy", "copy", "/scratch/tools", NS, rem())
-            audit1 = json.loads(sh(podjob(k, "audit", "/control", "/data"), rem(), capture_output=True, check=True).stdout)
-            codes = audit_codes(audit1)
-            if codes:
-                return fail(codes)
-            inv = json.loads(sh(podjob(k, "inventory", "/control", "/data"), rem(), capture_output=True, check=True).stdout)
-            if inv["alias"]:
-                return fail(["alias-" + c for c in sorted(set(inv["alias"]))])
-            if any(e["t"] == "x" or (e["u"], e["g"]) != (10001, 10001) for v in inv["inventory"].values() for e in v):
-                return fail(["entry-owner-or-type"])
-            described = json.loads(sh(podjob(k, "describe", "/control", "/data"), rem(), capture_output=True, check=True).stdout)
-            if described["missing_workspaces"]:
-                return fail(["workspace-missing-at-capture"])
-            facts = pg_facts(k, primary, timeout=rem())
-            codes = lib.check_pg_facts(facts)
-            if codes:
-                return fail(codes)
-            artifacts = {}
-            for name, argv in (("pg", producer(k, primary, "postgres", "pg_dump -Fc --no-acl -h /controller/run -U postgres identity")),
-                               ("control", podjob(k, "tar", "/control")), ("customers", podjob(k, "tar", "/data"))):
+            try:
                 lib.capture_allowance(clock, time.time())
-                rec = capture.capture_stream(argv, recipient, staging, name, deadline)
-                artifacts[rec.pop("name")] = rec
-            # source metadata audited AGAIN before anything is published
-            audit2 = json.loads(sh(podjob(k, "audit", "/control", "/data"), rem(), capture_output=True, check=True).stdout)
-            codes = audit_codes(audit2) + (["source-metadata-changed"] if audit2 != audit1 else [])
-            # end barrier: a write to our own pod must come back through the watch before it is stopped
-            token = uuid.uuid4().hex
-            sh(k.argv("annotate", "pod", "sp-backup-copy", "ailab.io/barrier=" + token, "--overwrite"), 30, check=True, capture_output=True)
-            reached = w.wait_for(lambda e: e["object"]["metadata"].get("annotations", {}).get("ailab.io/barrier") == token, 60)
-            events, healthy = w.stop()
-            w = None
-            allowed = {run["copy_pod_uid"], *base["installer_pod_uids"]}
-            codes += lib.evaluate_watch([watch.pod_event(e) for e in events], allowed, primary, base["pg_uids"], True, reached, healthy)
-            codes += lib.check_quiesced(k.collect(base["installer_job"]), base, run, revs)
-            if codes:
-                return fail(sorted(set(codes)))
-            sh(k.argv("delete", "pod", "sp-backup-copy", "--wait=true", "--timeout=120s"), 150, check=True, capture_output=True)
-            copy_applied = False
-            manifest = lib.build_manifest(stamp, recipient, artifacts, {
-                "baseline": base, "stopped": revs, "inventory": inv["inventory"], "dbs": described["dbs"],
-                "expected_workspaces": described["expected_workspaces"], "pg": facts, "roots": inv["roots"],
-                "sops": dict(s.split("=", 1) for s in args.sops_rev), "cnpg_image": pg_image,
-                "app_image": base["app_image"], "keycloak_image": base["keycloak_image"]})
-            proc = sh(["age", "-r", recipient, "-o", str(staging / "manifest.age")], 60, input=lib.json_compact(manifest), capture_output=True)
-            if proc.returncode:
-                return fail(["manifest-encrypt"])
-            codes = capture.verify_public(staging, artifacts)  # public-key only: this NEVER decrypts
-            if codes:
-                return fail(codes)
-            capture.publish(staging, final)
-            digest, _ = capture.sha256_file(final / "manifest.age")
-            say("PASS captured %s" % stamp, "MANIFEST-SHA256 %s" % digest,
-                "UNVERIFIED until the Drive read-back and a drill pass. Resume now: Keycloak first, then the app.")
-            return 0
+                codes, snap = preflight(k, base, revs, None)
+                if codes:
+                    return fail(codes)
+                primary = snap["primary"]["current"]
+                run["pg_uid"] = snap["primary"]["uid"]
+                pg_image = base["pg_images"].get(primary)
+                live_pg = [image_id(cs) for p in k.json("get", "pods")["items"] if p["metadata"]["name"] == primary
+                           for cs in p["status"].get("containerStatuses", []) if cs["name"] == "postgres"]
+                if not pg_image or live_pg != [pg_image]:
+                    return fail(["primary-image-changed"])
+                # both watches are live and SYNCHRONISED before the copy pod exists
+                cw = watch.Watch(k.watch_argv(cluster_watch_path()))
+                cw.start()
+                if not cw.wait_for(lambda e: e.get("type") == "ADDED", 60):
+                    return fail(["cluster-watch-not-synced"])
+                w = watch.Watch(k.watch_argv(pod_watch_path(snap["pod_list_rv"])))
+                w.start()
+                # the deny policy FIRST, then the pod, created exclusively; its UID is persisted at once
+                pod_text, netpol_text = render("copy-pod.yaml", DEADLINE=int(rem()), RUN=stamp, APP_IMAGE=base["app_image"]).split("\n---\n", 1)
+                apply(k, netpol_text, NS)
+                made = create_exclusive(k, pod_text, NS)
+                run["copy_pod_uid"] = made["metadata"]["uid"]
+                write_json(RUN_DIR / "copy.json", {"pod_uid": run["copy_pod_uid"], "pvs": sorted(pvs)})
+                uid = run["copy_pod_uid"]
+                if not w.wait_for(lambda e: e["type"] == "ADDED" and e["object"]["metadata"].get("uid") == uid, 60):
+                    return fail(["watch-not-synced"])
+                wait_pod(k, "sp-backup-copy", NS, min(180, int(rem())))
+                run["copy_node"] = k.json("get", "pod", "sp-backup-copy")["spec"]["nodeName"]
+                codes = lib.check_quiesced(k.collect(base["installer_job"]), base, run, revs)
+                if codes:
+                    return fail(codes)
+                ship_tools(k, "sp-backup-copy", "copy", "/scratch/tools", NS, rem())
+                audit1 = json.loads(sh(podjob(k, "audit", "/control", "/data"), rem(), capture_output=True, check=True).stdout)
+                codes = audit_codes(audit1)
+                if codes:
+                    return fail(codes)
+                inv = json.loads(sh(podjob(k, "inventory", "/control", "/data"), rem(), capture_output=True, check=True).stdout)
+                if inv["alias"]:
+                    return fail(["alias-" + c for c in sorted(set(inv["alias"]))])
+                if any(e["t"] == "x" or (e["u"], e["g"]) != (10001, 10001) for v in inv["inventory"].values() for e in v):
+                    return fail(["entry-owner-type-or-hardlink"])
+                described = json.loads(sh(podjob(k, "describe", "/control", "/data"), rem(), capture_output=True, check=True).stdout)
+                if described["missing_workspaces"]:
+                    return fail(["workspace-missing-at-capture"])
+                facts = pg_facts(k, primary, timeout=rem())
+                codes = lib.check_pg_facts(facts)
+                if codes:
+                    return fail(codes)
+                artifacts = {}
+                for name, argv in (("pg", producer(k, primary, "postgres", "pg_dump -Fc --no-acl -h /controller/run -U postgres identity")),
+                                   ("control", podjob(k, "tar", "/control")), ("customers", podjob(k, "tar", "/data"))):
+                    lib.capture_allowance(clock, time.time())
+                    rec = capture.capture_stream(argv, recipient, staging, name, deadline)
+                    artifacts[rec.pop("name")] = rec
+                # source metadata audited AGAIN before anything is published: roots AND every entry
+                audit2 = json.loads(sh(podjob(k, "audit", "/control", "/data"), rem(), capture_output=True, check=True).stdout)
+                inv2 = json.loads(sh(podjob(k, "inventory", "/control", "/data"), rem(), capture_output=True, check=True).stdout)
+                codes = audit_codes(audit2) + (["source-metadata-changed"] if audit2 != audit1 or inv2["inventory"] != inv["inventory"] else [])
+                # end barrier: a write to our own pod must come back through the pod watch before it is stopped
+                token = uuid.uuid4().hex
+                sh(k.argv("annotate", "pod", "sp-backup-copy", "ailab.io/barrier=" + token, "--overwrite"), 30, check=True, capture_output=True)
+                reached = w.wait_for(lambda e: e["object"]["metadata"].get("annotations", {}).get("ailab.io/barrier") == token, 60)
+                events, healthy = w.stop()
+                w = None
+                cevents, chealthy = cw.stop()
+                cw = None
+                allowed = {run["copy_pod_uid"], *base["installer_pod_uids"]}
+                codes += lib.evaluate_watch([watch.pod_event(e) for e in events], allowed, primary, base["pg_uids"], True, reached, healthy)
+                codes += lib.evaluate_cluster_watch([watch.cluster_event(e) for e in cevents], base["cluster_uid"], primary, True, chealthy)
+                codes += lib.check_quiesced(k.collect(base["installer_job"]), base, run, revs)
+                if codes:
+                    return fail(sorted(set(codes)))
+                if not release_copy_pod(k, run["copy_pod_uid"], pvs):
+                    return fail(["copy-pod-cleanup-unconfirmed"])
+                run["copy_pod_uid"] = None
+                manifest = lib.build_manifest(stamp, recipient, artifacts, {
+                    "baseline": base, "stopped": revs, "inventory": inv["inventory"], "dbs": described["dbs"],
+                    "expected_workspaces": described["expected_workspaces"], "pg": facts, "roots": inv["roots"],
+                    "sops": sops, "cnpg_image": pg_image, "app_image": base["app_image"],
+                    "keycloak_image": base["keycloak_image"]})
+                codes = lib.validate_manifest(manifest)
+                if codes:
+                    return fail(codes)
+                proc = sh(["age", "-r", recipient, "-o", str(staging / "manifest.age")], 60, input=lib.json_compact(manifest), capture_output=True)
+                if proc.returncode:
+                    return fail(["manifest-encrypt"])
+                codes = capture.verify_public(staging, artifacts)  # public-key only: this NEVER decrypts
+                if codes:
+                    return fail(codes)
+                capture.publish(staging, final)
+                digest, _ = capture.sha256_file(final / "manifest.age")
+                say("PASS captured %s" % stamp, "MANIFEST-SHA256 %s" % digest,
+                    "UNVERIFIED until the Drive read-back and a drill pass. Resume now: Keycloak first, then the app.")
+                return 0
+            finally:
+                # cleanup keeps the run lock and runs outside the budget (it is inside the resume reserve)
+                for watcher in (w, cw):
+                    if watcher is not None:
+                        watcher.stop()
+                _BUDGET["deadline"] = None
+                if run["copy_pod_uid"] and not release_copy_pod(k, run["copy_pod_uid"], pvs):
+                    say("FAIL copy-pod-cleanup-unconfirmed")
+                (RUN_DIR / "copy.json").unlink(missing_ok=True)
     except (lib.Refusal, capture.CaptureError, subprocess.TimeoutExpired) as exc:
         return fail([str(exc) if not isinstance(exc, subprocess.TimeoutExpired) else "timeout"])
     finally:
-        if w is not None:
-            w.stop()
-        if copy_applied:
-            sh(k.argv("delete", "pod", "sp-backup-copy", "--wait=true", "--timeout=120s"), 150, capture_output=True)
-        (RUN_DIR / "copy.json").unlink(missing_ok=True)
+        _BUDGET["deadline"] = None
+
+
+OFFSITE_NS = "backup-offsite"
+OFFSITE_WAIT = 14400 + 300  # the leg's own activeDeadlineSeconds plus slack: one consistent deadline
 
 
 def cmd_offsite_job(args):
-    """Start the unscheduled off-site leg for one stamp in the identity-checked context and wait, bounded, for the verdict."""
+    """Start the unscheduled off-site leg for EXACTLY this stamp (SP_STAMP in the Job's environment: the leg refuses unless
+    that generation is eligible and present at the destination) and wait for the Job's own terminal conditions. A retry gets
+    a new Job name; the Job's UID is tracked so another run's Job is never mistaken for ours."""
     k = bound_kube()
-    name = "rclone-specpulse-" + lib.validate_stamp(args.stamp).lower()
-    sh(["kubectl", "--context", k.context, "-n", "backup-offsite", "create", "job", name, "--from=cronjob/rclone-specpulse"], 60,
-       check=True, capture_output=True)
-    for _ in range(180):
-        st = k.json("get", "job", name, ns="backup-offsite").get("status", {})
-        if st.get("succeeded"):
-            say("PASS offsite-leg")
+    stamp = lib.validate_stamp(args.stamp)
+    cron = k.json("get", "cronjob", "rclone-specpulse", ns=OFFSITE_NS)
+    tmpl = json.loads(json.dumps(cron["spec"]["jobTemplate"]))
+    for c in tmpl["spec"]["template"]["spec"]["containers"]:
+        c.setdefault("env", []).append({"name": "SP_STAMP", "value": stamp})
+    name = "rclone-specpulse-%s-%s" % (stamp.lower(), uuid.uuid4().hex[:6])
+    job = {"apiVersion": "batch/v1", "kind": "Job", "metadata": {"name": name, "namespace": OFFSITE_NS,
+           "labels": {"ailab.io/purpose": "specpulse-offsite"}}, "spec": tmpl["spec"]}
+    made = create_exclusive(k, json.dumps(job), OFFSITE_NS)
+    uid = made["metadata"]["uid"]
+    end = time.time() + OFFSITE_WAIT
+    while time.time() < end:
+        cur = k.json("get", "job", name, ns=OFFSITE_NS)
+        if cur["metadata"]["uid"] != uid:
+            return fail(["offsite-job-replaced"])
+        conds = {c["type"]: c["status"] for c in cur.get("status", {}).get("conditions", [])}
+        if conds.get("Complete") == "True":
+            say("PASS offsite-leg %s" % stamp)
             return 0
-        if st.get("failed"):
-            return fail(["offsite-leg-failed"])
+        if conds.get("Failed") == "True":  # the Job's own terminal verdict, not a failed-pod count
+            return fail(["offsite-leg-failed (retry: run the recipe again; it creates a new Job)"])
         time.sleep(10)
     return fail(["offsite-leg-timeout"])
 
@@ -466,17 +614,24 @@ def probe_targets(k):
         return k.text("get", "svc", svc, "-o", "jsonpath={.spec.clusterIP}", ns=ns)
     dns = ip("kube-system", "kube-dns")
     return [("live-identity", ip(NS, "identity"), 8080), ("apiserver", ip("default", "kubernetes"), 443),
-            ("dns-tcp", dns, 53), ("public", "1.1.1.1", 443), ("google", "142.250.74.46", 443)], dns
+            ("dns-tcp", dns, 53), ("public", "1.1.1.1", 443)], dns
 
 
-def isolation_verdicts(output):
-    """Lines of 'name VERDICT' -> PASS/FAIL/INCONCLUSIVE lines. Only a loopback-controlled run with a drop (timeout) is a pass."""
-    got = {p[0]: p[1] for p in (ln.split() for ln in output.splitlines()) if len(p) == 2}
-    out = ["%s isolation:control-loopback" % ("PASS" if got.get("control-loopback") == "PASS" else "INCONCLUSIVE")]
-    for name in ("live-identity", "apiserver", "dns-tcp", "public", "google", "dns-udp"):
-        verdict = {"BLOCKED": "PASS", "OPEN": "FAIL", "REACHED": "FAIL"}.get(got.get(name), "INCONCLUSIVE")
-        out.append("%s isolation:%s" % (verdict, name))
-    return out
+def run_probe(k, pod, container, targets, dns):
+    out = sh(k.exec_argv(pod, container, ["python", "-I", "-c", PROBE_SCRIPT % (targets, dns)], ns=DRILL, stdin=False), 120,
+             capture_output=True)
+    return out.returncode, out.stdout.decode()
+
+
+def verify_drill_objects(k, rec, with_pod=True):
+    """The namespace is the one THIS run created (UID), and so is the pod (UID and run annotation), before any writable exec."""
+    if k.text("get", "namespace", DRILL, "-o", "jsonpath={.metadata.uid}") != rec["namespace_uid"]:
+        raise lib.Refusal("namespace-of-another-run")
+    if with_pod:
+        pod = k.json("get", "pod", "drill", ns=DRILL)
+        if (pod["metadata"]["uid"] != rec.get("pod_uid")
+                or pod["metadata"].get("annotations", {}).get("ailab.io/backup-run") != rec["run"]):
+            raise lib.Refusal("drill-pod-of-another-run")
 
 
 def cmd_drill_up(args):
@@ -484,8 +639,11 @@ def cmd_drill_up(args):
     k = bound_kube()
     stamp = lib.validate_stamp(args.stamp)
     manifest = json.loads(sys.stdin.read())
-    if manifest.get("stamp") != stamp:
-        return fail(["manifest-stamp"])
+    codes = lib.validate_manifest(manifest)
+    if not codes and manifest.get("stamp") != stamp:
+        codes = ["manifest-stamp"]
+    if codes:
+        return fail(codes)
     src = STATE / "readback" / stamp
     names = [p.name for p in src.iterdir()] if src.is_dir() else []
     codes = lib.check_readback_listing(names)
@@ -504,39 +662,56 @@ def cmd_drill_up(args):
     base = manifest["baseline"]
     if base["cluster"] != expected_cluster():
         return fail(["manifest-cluster-mismatch"])
-    run_id = "%s-%d" % (stamp, int(time.time()))
-    # exclusive create: AlreadyExists or any other failure is a refusal, never an adoption
-    ns_text, rest = render("drill-namespace.yaml", RUN=run_id).split("\n---\n", 1)
-    made = sh(["kubectl", "--context", k.context, "create", "-f", "-", "-o", "json"], 60, input=ns_text.encode(), capture_output=True)
-    if made.returncode:
-        return fail(["drill-namespace-exists" if b"AlreadyExists" in made.stderr else "drill-namespace-create-failed"])
-    ns_uid = json.loads(made.stdout)["metadata"]["uid"]
-    write_json(RUN_DIR / "drill.json", {"run": run_id, "stamp": stamp, "namespace_uid": ns_uid, "cluster": base["cluster"]})
-    apply(k, rest)
+    # size the WHOLE pod before creating anything: real quantity parsing, some node must fit memory and ephemeral storage
     inv = manifest["inventory"]
+    mib = 2**20
     big = sum(e.get("s", 0) for e in inv["customers"] if e["t"] == "f")
     ctl = sum(e.get("s", 0) for e in inv["control"] if e["t"] == "f")
-    mib = 2**20
-    pg_mib = max(256, int(manifest["artifacts"]["pg.age"]["plain_bytes"] * 6 / mib) + 256)
+    pg_mib = max(512, int(manifest["pg"].get("pg_bytes", 0) * 3 / mib) + 512)  # database, indexes and WAL headroom
     cust_mem = big < 256 * mib
     cust_mib = max(256, int(big * 2 / mib) + 256)
     ctl_mib = max(64, int(ctl * 2 / mib) + 64)
     verify_mem = 512 + ctl_mib + 64 + (cust_mib if cust_mem else 0)
-    nodes = k.json("get", "nodes", ns="default")["items"]
-    alloc = max((int(re.sub(r"\D", "", n["status"]["allocatable"].get("ephemeral-storage", "0")) or 0) for n in nodes), default=0)
-    if not cust_mem and cust_mib * mib > alloc * 0.5:
-        return fail(["customers-volume-exceeds-node-storage"])
-    apply(k, render("drill-pod.yaml", RUN=run_id, DEADLINE=7200, CNPG_IMAGE=manifest["cnpg_image"],
-                    APP_IMAGE=manifest["app_image"], KEYCLOAK_IMAGE=manifest["keycloak_image"],
-                    CUSTOMERS_MEDIUM="Memory" if cust_mem else "", CUSTOMERS_LIMIT="%dMi" % cust_mib,
-                    PG_LIMIT="%dMi" % pg_mib, PG_MEM="%dMi" % (pg_mib + 1024), CONTROL_LIMIT="%dMi" % ctl_mib,
-                    VERIFY_MEM="%dMi" % verify_mem, EPHEMERAL="%dMi" % (0 if cust_mem else cust_mib + 256) if not cust_mem else "64Mi"), DRILL)
+    pg_mem = pg_mib + 1024
+    kc_mem, app_mem = 2048 + 256, 1024
+    need_mem = (pg_mem + verify_mem + kc_mem + app_mem + 128 + 64 + 256 + 8) * mib
+    need_eph = 0 if cust_mem else (cust_mib + 256) * mib
+    nodes = [{"memory": n["status"]["allocatable"].get("memory", "0"),
+              "ephemeral": n["status"]["allocatable"].get("ephemeral-storage", "0"),
+              "schedulable": not n["spec"].get("unschedulable")}
+             for n in k.json("get", "nodes", ns="default")["items"]]
+    codes = lib.check_resources(nodes, need_mem, need_eph)
+    if codes:
+        return fail(codes)
+    run_id = "%s-%d" % (stamp, int(time.time()))
+    # exclusive create: AlreadyExists or any other failure is a refusal, never an adoption
+    ns_text, rest = render("drill-namespace.yaml", RUN=run_id).split("\n---\n", 1)
+    try:
+        ns_uid = create_exclusive(k, ns_text)["metadata"]["uid"]
+    except lib.Refusal as exc:
+        return fail(["drill-namespace-exists" if str(exc) == "already-exists" else "drill-namespace-create-failed"])
+    rec = {"run": run_id, "stamp": stamp, "namespace_uid": ns_uid, "cluster": base["cluster"], "pod_uid": None}
+    write_json(RUN_DIR / "drill.json", rec)
+    apply(k, rest)
+    pod_text, control_text = render(
+        "drill-pod.yaml", RUN=run_id, DEADLINE=7200, CNPG_IMAGE=manifest["cnpg_image"], APP_IMAGE=manifest["app_image"],
+        KEYCLOAK_IMAGE=manifest["keycloak_image"], CUSTOMERS_MEDIUM="Memory" if cust_mem else "",
+        CUSTOMERS_LIMIT="%dMi" % cust_mib, PG_LIMIT="%dMi" % pg_mib, PG_MEM="%dMi" % pg_mem, CONTROL_LIMIT="%dMi" % ctl_mib,
+        VERIFY_MEM="%dMi" % verify_mem, EPHEMERAL="64Mi" if cust_mem else "%dMi" % (cust_mib + 256)).split("\n---\n", 1)
+    rec["pod_uid"] = create_exclusive(k, pod_text, DRILL)["metadata"]["uid"]
+    write_json(RUN_DIR / "drill.json", rec)  # recorded at once: every later writable exec is checked against it
+    create_exclusive(k, control_text, DRILL)
     wait_pod(k, "drill", DRILL, 300)
+    wait_pod(k, "control", DRILL, 300)
+    verify_drill_objects(k, rec)
     ship_tools(k, "drill", "verify", "/tmp/tools", DRILL)
     for _ in range(60):
         if sh(k.exec_argv("drill", "postgres", ["pg_isready", "-h", "/pgdata"], ns=DRILL, stdin=False), 30, capture_output=True).returncode == 0:
             break
         time.sleep(2)
+    else:
+        return fail(["drill-postgres-not-ready"])
+    verify_drill_objects(k, rec)
     sh(k.exec_argv("drill", "postgres", ["psql", "-h", "/pgdata", "-U", "drill_admin", "-d", "postgres", "-c",
                                          "create role identity login nosuperuser", "-c",
                                          "create database identity owner identity"], ns=DRILL, stdin=False), 60,
@@ -545,31 +720,35 @@ def cmd_drill_up(args):
     return 0
 
 
+def cmd_drill_uid(args):
+    """The pod UID this run created, for the data client to check before every exec."""
+    bound_kube()
+    rec = read_json(RUN_DIR / "drill.json")
+    if not rec.get("pod_uid"):
+        return fail(["drill-pod-not-recorded"])
+    say(rec["pod_uid"])
+    return 0
+
+
 def cmd_drill_probe(args):
-    """From the ACTUAL data pod, before any secret or archive: denial must be proven, never inferred from errors."""
+    """From the ACTUAL data pod, before any secret or archive: denial must be PROVEN. A timeout counts only where the control
+    pod (policy allows it to egress) reached the same target; everything else is INCONCLUSIVE, never a pass."""
     k = bound_kube()
     rec = read_json(RUN_DIR / "drill.json")
-    got = k.text("get", "namespace", DRILL, "-o", "jsonpath={.metadata.uid}")
-    if got != rec["namespace_uid"]:
-        return fail(["namespace-of-another-run"])
+    verify_drill_objects(k, rec)
     targets, dns = probe_targets(k)
-    out = sh(k.exec_argv("drill", "verify", ["python", "-I", "-c", PROBE_SCRIPT % (targets, dns)], ns=DRILL, stdin=False), 120,
-             capture_output=True)
-    lines = isolation_verdicts(out.stdout.decode())
-    cep = k.json("get", "ciliumendpoints.cilium.io", "drill", ns=DRILL)
-    pol = cep.get("status", {}).get("policy", {})
-    enforcing = bool(pol.get("ingress", {}).get("enforcing")) and bool(pol.get("egress", {}).get("enforcing"))
-    lines.append("%s isolation:cilium-enforcing" % ("PASS" if enforcing else "INCONCLUSIVE"))
+    d_rc, d_out = run_probe(k, "drill", "verify", targets, dns)
+    c_rc, c_out = run_probe(k, "control", "probe", targets, dns)
+    lines = lib.isolation_verdicts(d_out, c_out, d_rc, c_rc)
     say(*lines)
-    return 0 if all(ln.startswith("PASS") for ln in lines) else 1
+    return 0 if lines[-1].startswith("PASS") else 1
 
 
 def cmd_drill_token(args):
-    """A ~10 min drill-scoped credential, as a kubeconfig on stdout, for the namespace this run created (UID checked)."""
+    """A ~10 min drill-scoped credential, as a kubeconfig on stdout, for the namespace AND pod this run created."""
     k = bound_kube()
     rec = read_json(RUN_DIR / "drill.json")
-    if k.text("get", "namespace", DRILL, "-o", "jsonpath={.metadata.uid}") != rec["namespace_uid"]:
-        raise lib.Refusal("namespace-of-another-run")
+    verify_drill_objects(k, rec, with_pod=bool(rec.get("pod_uid")))
     token = k.text("create", "token", "drill-client", "--duration=10m", ns=DRILL)
 
     def view(path):
@@ -625,12 +804,23 @@ def load_manifest():
     return json.loads(MANIFEST_TMP.read_text())
 
 
-def cmd_drill_access(args):
-    """SelfSubjectAccessReviews with the REAL token: drill exec allowed, live exec forbidden. Anything else fails."""
-    k = kube.Kube(context="drill")
+def dc_check_pod():
+    """The data client sends plaintext only to the pod THIS run created: its UID comes from the admin side, out of band."""
+    want = os.environ.get("SP_DRILL_POD_UID", "")
+    if not want:
+        raise lib.Refusal("drill-pod-uid-not-set")
+    got = sh(["kubectl", "--context", "drill", "-n", DRILL, "get", "pod", "drill", "-o", "jsonpath={.metadata.uid}"], 30,
+             capture_output=True)
+    if got.returncode or got.stdout.decode().strip() != want:
+        raise lib.Refusal("drill-pod-of-another-run")
 
+
+def cmd_drill_access(args):
+    """SelfSubjectAccessReviews with the REAL token: exec on the pods SUBRESOURCE allowed in the drill namespace and
+    forbidden in the live one. Anything else, including a failed or ambiguous answer, fails."""
     def can_i(ns):
-        out = sh(["kubectl", "--context", k.context, "auth", "can-i", "create", "pods/exec", "-n", ns], 30, capture_output=True)
+        out = sh(["kubectl", "--context", "drill", "auth", "can-i", "create", "pods", "--subresource=exec", "-n", ns], 30,
+                 capture_output=True)
         return out.stdout.decode().strip()
 
     codes = lib.check_access_answers(can_i(DRILL), can_i(NS))
@@ -642,8 +832,12 @@ def cmd_drill_access(args):
 
 def cmd_drill_manifest(args):
     data = sys.stdin.buffer.read()
-    if json.loads(data).get("stamp") != lib.validate_stamp(args.stamp):
-        return fail(["manifest-stamp"])
+    m = json.loads(data)
+    codes = lib.validate_manifest(m)
+    if not codes and m.get("stamp") != lib.validate_stamp(args.stamp):
+        codes = ["manifest-stamp"]
+    if codes:
+        return fail(codes)
     MANIFEST_TMP.write_bytes(data)
     os.chmod(MANIFEST_TMP, 0o600)
     say("PASS manifest-loaded")
@@ -661,10 +855,12 @@ def cmd_drill_expect(args):
 
 def cmd_drill_sops(args):
     """The recorded SOPS records (name, applied commit, blob) for the wrapper to recover and decrypt."""
-    for name, rec in sorted(load_manifest().get("sops", {}).items()):
+    recs = load_manifest().get("sops", {})
+    codes = lib.check_sops_records(recs, None)
+    if codes:
+        return fail(codes)
+    for name, rec in sorted(recs.items()):
         commit, _, blob = rec.partition(":")
-        if not (lib.SHA_RE.match(commit) and lib.SHA_RE.match(blob)):
-            return fail(["sops-record-malformed"])
         say("%s %s %s" % (name, commit, blob))
     return 0
 
@@ -729,9 +925,18 @@ class Stage(Exception):
     """A drill stage failed: carries the FAIL lines; the caller stops before any later stage (above all before a gate)."""
 
 
+STAGES = ("inventory", "sqlite", "pg", "keycloak", "keycloak-ready", "app")
+KC_PROBE = ("import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9000/health/ready',"
+            "timeout=3).status==200 else 1)")
+
+
 def cmd_drill_verify(args):
+    """ONE stage per invocation, so the wrapper renews the credential between stages. A stage runs only if the previous one
+    left its marker in the pod's memory-backed /gate, and writes its own marker only on success: a failure anywhere means no
+    later gate can be released."""
     k = kube.Kube(context="drill")
     manifest = load_manifest()
+    stage = args.stage
 
     def pod(container, cmd, data=None, timeout=120):
         return sh(k.exec_argv("drill", container, cmd, ns=DRILL, stdin=data is not None), timeout, input=data, capture_output=True)
@@ -742,44 +947,52 @@ def cmd_drill_verify(args):
         say("PASS " + name)
 
     try:
-        # 1. exact filesystem inventory BEFORE any WAL recovery (the only place it is compared)
-        r = pod("verify", ["python", "-I", "/tmp/tools/podjob.py", "inventory", "/control", "/data"], timeout=600)
-        need(r.returncode == 0, "inventory-readable")
-        inv = json.loads(r.stdout)
-        for vol in ("control", "customers"):
-            need(not lib.compare_inventory(manifest["inventory"][vol], inv["inventory"][vol]), "inventory-" + vol)
-        # 2. the owner's SQLite checks, ticket invalidation included
-        r = pod("verify", ["python", "-I", "/tmp/tools/verify.py", "/control", "/data"],
-                json.dumps({"dbs": manifest["dbs"], "expected_workspaces": manifest["expected_workspaces"]}).encode(), 600)
-        lines = [ln for ln in r.stdout.decode().splitlines() if SAFE_LINE.match(ln)]
-        say(*lines)
-        need(r.returncode == 0 and bool(lines) and all(ln.startswith("PASS") for ln in lines), "sqlite-checks")
-        # 3. PostgreSQL as the application role: equality AND the required facts, independently
-        got = pg_facts(k, "drill", "postgres", DRILL, ("-h", "/pgdata", "-U", "identity"))
-        for name in ("counts", "realms", "clients", "redirects", "brokers"):
-            need(got[name] == manifest["pg"][name], "pg-" + name)
-        need(not lib.check_pg_facts(got), "pg-required-facts")
-        # 4. START gate, in order: Keycloak only after every check above passed, the app only once Keycloak is ready
-        need(pod("verify", ["sh", "-c", "touch /gate/keycloak"]).returncode == 0, "keycloak-released")
-        probe = ("import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:9000/health/ready',"
-                 "timeout=3).status==200 else 1)")
-        ready = False
-        for _ in range(120):
-            if pod("verify", ["python", "-I", "-c", probe]).returncode == 0:
-                ready = True
-                break
-            time.sleep(3)
-        need(ready, "keycloak-ready")
-        need(pod("verify", ["sh", "-c", "cat > /gate/app_health.py"], (PKG / "app_health.py").read_bytes()).returncode == 0, "app-health-delivered")
-        need(pod("verify", ["sh", "-c", "touch /gate/app"]).returncode == 0, "app-released")
-        verdict = b""
-        for _ in range(90):
-            r = pod("verify", ["sh", "-c", "cat /gate/app-health 2>/dev/null || true"])
-            verdict = r.stdout.strip()
-            if verdict in (b"PASS", b"FAIL"):
-                break
-            time.sleep(2)
-        need(verdict == b"PASS", "app-health")
+        idx = STAGES.index(stage)
+        if idx and pod("verify", ["test", "-e", "/gate/ok-" + STAGES[idx - 1]]).returncode != 0:
+            raise Stage("FAIL previous-stage-not-passed:" + STAGES[idx - 1])
+        if stage == "inventory":  # exact filesystem inventory BEFORE any WAL recovery (the only place it is compared)
+            r = pod("verify", ["python", "-I", "/tmp/tools/podjob.py", "inventory", "/control", "/data"], timeout=480)
+            need(r.returncode == 0, "inventory-readable")
+            inv = json.loads(r.stdout)
+            for vol in ("control", "customers"):
+                need(not lib.compare_inventory(manifest["inventory"][vol], inv["inventory"][vol]), "inventory-" + vol)
+        elif stage == "sqlite":  # the owner's SQLite checks, ticket invalidation included
+            r = pod("verify", ["python", "-I", "/tmp/tools/verify.py", "/control", "/data"],
+                    json.dumps({"dbs": manifest["dbs"], "expected_workspaces": manifest["expected_workspaces"]}).encode(), 480)
+            lines = [ln for ln in r.stdout.decode().splitlines() if SAFE_LINE.match(ln)]
+            say(*lines)
+            need(r.returncode == 0 and bool(lines) and all(ln.startswith("PASS") for ln in lines), "sqlite-checks")
+        elif stage == "pg":  # PostgreSQL as the application role: equality AND the required facts, independently
+            got = pg_facts(k, "drill", "postgres", DRILL, ("-h", "/pgdata", "-U", "identity"), timeout=120)
+            for name in ("counts", "realms", "clients", "redirects", "brokers"):
+                need(got[name] == manifest["pg"][name], "pg-" + name)
+            need(not lib.check_pg_facts(got), "pg-required-facts")
+        elif stage == "keycloak":  # Keycloak only after every check above passed
+            need(pod("verify", ["sh", "-c", "touch /gate/keycloak"]).returncode == 0, "keycloak-released")
+        elif stage == "keycloak-ready":
+            ready = False
+            for _ in range(100):
+                if pod("verify", ["python", "-I", "-c", KC_PROBE]).returncode == 0:
+                    ready = True
+                    break
+                time.sleep(3)
+            need(ready, "keycloak-ready")
+        elif stage == "app":  # the app only once Keycloak is ready; the verdict comes back by exec, and the exec must succeed
+            need(pod("verify", ["sh", "-c", "cat > /gate/app_health.py"], (PKG / "app_health.py").read_bytes()).returncode == 0,
+                 "app-health-delivered")
+            need(pod("verify", ["sh", "-c", "touch /gate/app"]).returncode == 0, "app-released")
+            verdict, rc, broken = b"", 1, 0
+            for _ in range(90):
+                r = pod("verify", ["sh", "-c", "cat /gate/app-health"])
+                rc, verdict = r.returncode, r.stdout.strip()
+                if rc == 0 and verdict in (b"PASS", b"FAIL"):
+                    break
+                broken = broken + 1 if rc else 0  # a verdict transport that keeps failing is a failure, not a wait
+                if broken >= 3:
+                    break
+                time.sleep(2)
+            need(rc == 0 and verdict == b"PASS", "app-health")
+        need(pod("verify", ["sh", "-c", "touch /gate/ok-" + stage]).returncode == 0, "stage-recorded:" + stage)
     except Stage as stop:
         say(str(stop))
         return 1
@@ -800,7 +1013,7 @@ def main(argv=None):
         return s
 
     add("check", cmd_check, no_wait={"action": "store_true"})
-    add("baseline", cmd_baseline)
+    add("baseline", cmd_baseline, supersede={"action": "store_true"})
     add("clock-start", cmd_clock_start)
     add("revisions", cmd_revisions)
     add("stopped", cmd_stopped, "base", "first", "second")
@@ -818,9 +1031,16 @@ def main(argv=None):
     add("drill-feed", cmd_drill_feed, "artifact")
     add("drill-secret", cmd_drill_secret, "name")
     add("drill-nonempty", cmd_drill_nonempty, "name")
-    add("drill-verify", cmd_drill_verify)
+    add("drill-verify", cmd_drill_verify, "stage")
+    add("drill-uid", cmd_drill_uid)
     args = p.parse_args(argv)
     try:
+        if args.cmd in DC_CMDS:
+            # a data-client stage never outlives the ten-minute credential: it is cut and the wrapper renews and retries
+            signal.signal(signal.SIGALRM, lambda *_: (_ for _ in ()).throw(subprocess.TimeoutExpired("stage", STAGE_LIMIT)))
+            signal.alarm(STAGE_LIMIT)
+        if args.cmd in DC_POD_CMDS:
+            dc_check_pod()
         return args.fn(args)
     except (lib.Refusal, capture.CaptureError) as exc:
         return fail([str(exc)])

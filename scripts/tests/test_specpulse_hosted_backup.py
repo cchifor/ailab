@@ -347,11 +347,25 @@ class PassthruTests(unittest.TestCase):
 
 PUB = "age1" + "q" * 58
 PUB2 = "age1" + "p" * 58
+def good_manifest():
+    sha = "2" * 40
+    art = {"bytes": 10, "sha256": "a" * 64, "plain_bytes": 8, "plain_sha256": "b" * 64}
+    img = "reg/x@sha256:" + "c" * 64
+    return {"stamp": "20261214T101500Z", "recipient": "age1" + "q" * 58,
+            "artifacts": {n: dict(art) for n in ("pg.age", "control.age", "customers.age")},
+            "cnpg_image": img, "app_image": img, "keycloak_image": img,
+            "inventory": {"control": [], "customers": []}, "dbs": {}, "expected_workspaces": [],
+            "pg": {"realms": [], "clients": [], "redirects": [], "brokers": [], "counts": []}, "baseline": {"cluster": "cid"},
+            "sops": {n: "%s:%s" % (sha, "3" * 40) for n in ("keys", "install", "google")}}
+
+
 REVS = {ks: "main@sha1:%040d" % i for i, ks in enumerate(lib.FLUX_KUSTOMIZATIONS)}
-BASE = {"installer_job": "install-r1", "installer_pod_uids": ["u-inst"], "cluster": "cid",
-        "pvs": {"control": "pv-c", "customers": "pv-d"}, "pg_uids": {"sp-identity-pg-1": "u-pg1", "sp-identity-pg-2": "u-pg2"}}
+CLAIMS_B = {"control": {"pvc_uid": "pvc-c", "pv": "pv-c", "pv_uid": "pvu-c"}, "customers": {"pvc_uid": "pvc-d", "pv": "pv-d", "pv_uid": "pvu-d"}}
+BASE = {"installer_job": "install-r1", "installer_job_uid": "job-uid", "installer_pod_uids": ["u-inst"], "cluster": "cid",
+        "cluster_uid": "cl-uid", "claims": CLAIMS_B,
+        "pg_uids": {"sp-identity-pg-1": "u-pg1", "sp-identity-pg-2": "u-pg2"}}
 PGLAB = {"cnpg.io/cluster": "sp-identity-pg"}
-PGOWN = ["Cluster/sp-identity-pg"]
+PGOWN = [("Cluster", "sp-identity-pg", "cl-uid")]
 
 
 def good_snap():
@@ -360,21 +374,25 @@ def good_snap():
         "deployments": {"specpulse-hosted": 0, "identity": 0},
         "flux": dict(REVS),
         "pods": [
-            {"uid": "u-pg1", "name": "sp-identity-pg-1", "phase": "Running", "labels": PGLAB, "claims": [], "job": None, "owners": PGOWN},
-            {"uid": "u-pg2", "name": "sp-identity-pg-2", "phase": "Running", "labels": PGLAB, "claims": [], "job": None, "owners": PGOWN},
-            {"uid": "u-inst", "name": "install-r1-x", "phase": "Succeeded", "labels": {}, "claims": [], "job": "install-r1"},
+            {"uid": "u-pg1", "name": "sp-identity-pg-1", "phase": "Running", "labels": PGLAB, "claims": [], "job": None, "owner_refs": PGOWN},
+            {"uid": "u-pg2", "name": "sp-identity-pg-2", "phase": "Running", "labels": PGLAB, "claims": [], "job": None, "owner_refs": PGOWN},
+            {"uid": "u-inst", "name": "install-r1-x", "phase": "Succeeded", "labels": {}, "claims": [], "job": "install-r1",
+             "owner_refs": [("Job", "install-r1", "job-uid")]},
         ],
-        "attachments": [], "claims_pv": {"control": "pv-c", "customers": "pv-d"},
+        "attachments": [],
+        "claims": {n: dict(c, phase="Bound", claim_ref_uid=c["pvc_uid"]) for n, c in CLAIMS_B.items()},
+        "cluster": {"uid": "cl-uid", "current": "sp-identity-pg-1", "target": "sp-identity-pg-1"},
         "primary": {"current": "sp-identity-pg-1", "target": "sp-identity-pg-1", "uid": "u-pg1", "in_recovery": False},
-        "sessions": 0, "installer_complete": True,
+        "sessions": 0, "job": {"uid": "job-uid", "complete": True},
     }
 
 
 def with_copy_pod(snap, node="n1"):
     snap = copy.deepcopy(snap)
     snap["pods"].append({"uid": "u-copy", "name": "sp-backup-copy", "phase": "Running", "node": node,
-                         "labels": dict(lib.COPY_LABEL), "claims": ["control", "customers"], "job": None})
-    snap["attachments"] = [{"pv": "pv-c", "node": node}, {"pv": "pv-d", "node": node}]
+                         "labels": dict(lib.COPY_LABEL), "claims": ["control", "customers"], "job": None, "owner_refs": []})
+    snap["attachments"] = [{"pv": "pv-c", "node": node, "attached": True, "terminating": False},
+                           {"pv": "pv-d", "node": node, "attached": True, "terminating": False}]
     return snap
 
 
@@ -416,16 +434,26 @@ class LibTests(unittest.TestCase):
 
     def test_stop_commits_are_derived_never_observed(self):
         f1, f2 = lib.STOP_FILES
-        d = lambda f, a="1", b="0": "--- a/%s\n+++ b/%s\n@@ -1 +1 @@\n-  replicas: %s\n+  replicas: %s\n" % (f, f, a, b)  # noqa: E731
         sha1, sha2, base_sha = "1" * 40, "2" * 40, "0" * 40
+        raw = lambda f, mode="100644", st="M": ":%s %s %s %s %s\t%s\n" % (mode, mode, "a" * 40, "b" * 40, st, f)  # noqa: E731
+        patch = lambda f, a="1", b="0": "--- a/%s\n+++ b/%s\n@@ -1 +1 @@\n-  replicas: %s\n+  replicas: %s\n" % (f, f, a, b)  # noqa: E731
+        d = lambda f, **kw: raw(f) + lib.PATCH_MARK + patch(f, **kw)  # noqa: E731
         base = {"revisions": {ks: "main@sha1:" + base_sha for ks in lib.FLUX_KUSTOMIZATIONS}}
         codes, derived = lib.derive_stopped(base, sha1, sha2, d(f1), d(f2))
         self.assertEqual((codes, set(derived.values())), ([], {"main@sha1:" + sha2}))
         self.assertIn("first-stop-not-app-replicas-only", lib.derive_stopped(base, sha1, sha2, d(f2), d(f2))[0])
         self.assertIn("first-stop-not-app-replicas-only", lib.derive_stopped(base, sha1, sha2, d(f1) + "+  image: x\n", d(f2))[0])
-        self.assertIn("second-stop-not-keycloak-replicas-only", lib.derive_stopped(base, sha1, sha2, d(f1), d(f2, "1", "2"))[0])
+        self.assertIn("second-stop-not-keycloak-replicas-only", lib.derive_stopped(base, sha1, sha2, d(f1), d(f2, a="1", b="2"))[0])
         self.assertIn("stop-shas", lib.derive_stopped(base, sha1, sha1, d(f1), d(f2))[0])
         self.assertIn("baseline-revisions-unusable", lib.derive_stopped({"revisions": {}}, sha1, sha2, d(f1), d(f2))[0])
+        # the WHOLE tree is considered: an unrelated Flux Kustomization edit, a rename-only or mode-only or binary change
+        other = raw("kubernetes/apps/clusters/ai/specpulse-hosted.yaml")
+        self.assertIn("first-stop-not-app-replicas-only", lib.derive_stopped(base, sha1, sha2, raw(f1) + other + lib.PATCH_MARK + patch(f1), d(f2))[0])
+        rename = ":100644 100644 %s %s R100\t%s\n" % ("a" * 40, "b" * 40, f1)
+        self.assertIn("first-stop-not-app-replicas-only", lib.derive_stopped(base, sha1, sha2, rename + lib.PATCH_MARK + patch(f1), d(f2))[0])
+        modechg = ":100644 100755 %s %s M\t%s\n" % ("a" * 40, "b" * 40, f1)
+        self.assertIn("first-stop-not-app-replicas-only", lib.derive_stopped(base, sha1, sha2, modechg + lib.PATCH_MARK + patch(f1), d(f2))[0])
+        self.assertIn("first-stop-not-app-replicas-only", lib.derive_stopped(base, sha1, sha2, raw(f1) + lib.PATCH_MARK + "Binary files a/x and b/x differ\n", d(f2))[0])
 
     def test_sops_revisions_come_from_the_applied_layers(self):
         applied = {ks: "main@sha1:" + str(i) * 40 for i, ks in enumerate(lib.FLUX_KUSTOMIZATIONS)}
@@ -437,16 +465,47 @@ class LibTests(unittest.TestCase):
 
     def test_required_keycloak_facts_are_enforced_independently(self):
         good = {"realms": ["master", "sp-login"], "clients": ["master/sp-provision", "sp-login/sp-login"],
-                "redirects": ["sp-login/sp-login " + lib.CALLBACK], "brokers": ["sp-login/google true"]}
+                "redirects": ["sp-login/sp-login " + lib.CALLBACK], "brokers": ["sp-login/google google true"]}
         self.assertEqual(lib.check_pg_facts(good), [])
         cases = {"required-realm-missing": dict(good, realms=["master"]),
                  "sp-provision-missing": dict(good, clients=["sp-login/sp-login"]),
                  "sp-install-present": dict(good, clients=good["clients"] + ["master/sp-install"]),
                  "callback-list": dict(good, redirects=["sp-login/sp-login https://evil.example/cb"]),
-                 "google-broker-not-enabled": dict(good, brokers=["sp-login/google false"])}
+                 "google-broker-not-enabled": dict(good, brokers=["sp-login/google google false"]),
+                 "google-broker-wrong-provider": dict(good, brokers=["sp-login/google oidc true"])}  # another provider, same alias
         for code, facts in cases.items():
             self.assertIn(code, lib.check_pg_facts(facts), code)
         self.assertIn("callback-list", lib.check_pg_facts(dict(good, redirects=good["redirects"] + ["sp-login/sp-login https://x/y"])))
+
+    def test_sops_records_are_exactly_three_valid_and_at_the_stopped_revision(self):
+        sha = "2" * 40
+        good = {n: "%s:%s" % (sha, "3" * 40) for n in ("keys", "install", "google")}
+        self.assertEqual(lib.check_sops_records(good, sha), [])
+        self.assertEqual(lib.check_sops_records({k: v for k, v in good.items() if k != "google"}, sha), ["sops-records-not-exactly-three"])
+        self.assertEqual(lib.check_sops_records(dict(good, extra=good["keys"]), sha), ["sops-records-not-exactly-three"])
+        self.assertEqual(lib.check_sops_records(dict(good, google="1" * 40 + ":" + "3" * 40), sha), ["sops-record-not-at-stopped-revision:google"])
+        self.assertEqual(lib.check_sops_records(dict(good, google="short"), sha), ["sops-record-malformed:google"])
+
+    def test_manifest_schema_is_complete_before_any_field_is_used(self):
+        m = good_manifest()
+        self.assertEqual(lib.validate_manifest(m), [])
+        for mutate, code in ((lambda x: x.pop("sops"), "manifest-sops"), (lambda x: x["artifacts"].pop("pg.age"), "manifest-artifacts"),
+                             (lambda x: x.update(app_image="evil:latest"), "manifest-image:app_image"),
+                             (lambda x: x["sops"].pop("google"), "manifest-sops"), (lambda x: x.update(stamp="x"), "manifest-stamp"),
+                             (lambda x: x["artifacts"]["pg.age"].update(sha256="zz"), "manifest-artifact-record"),
+                             (lambda x: x.update(inventory={"control": []}), "manifest-inventory")):
+            bad = copy.deepcopy(m)
+            mutate(bad)
+            self.assertIn(code, lib.validate_manifest(bad), code)
+        self.assertEqual(lib.validate_manifest([]), ["manifest-not-an-object"])
+
+    def test_kubeconfig_must_be_https_with_verification_on(self):
+        ok = {"clusters": [{"cluster": {"server": "https://10.0.0.1:6443"}}]}
+        self.assertEqual(lib.check_kubeconfig(ok), [])
+        self.assertIn("kubeconfig-tls-verification-disabled", lib.check_kubeconfig(
+            {"clusters": [{"cluster": {"server": "https://x", "insecure-skip-tls-verify": True}}]}))
+        self.assertIn("kubeconfig-not-https", lib.check_kubeconfig({"clusters": [{"cluster": {"server": "http://x"}}]}))
+        self.assertEqual(lib.check_kubeconfig({}), ["kubeconfig-unreadable"])
 
     def test_readback_must_be_one_complete_generation_and_token_scope_is_exact(self):
         full = ["manifest.age", "pg.age", "control.age", "customers.age", "COMPLETE"]
@@ -468,14 +527,12 @@ class LibTests(unittest.TestCase):
         self.assertEqual(lib.check_quiesced(good_snap(), BASE, None, REVS), [])
         self.assertEqual(lib.check_quiesced(with_copy_pod(good_snap()), BASE, RUN, REVS), [])
 
-    def test_completed_installer_of_a_later_revision_is_allowed_only_by_name(self):
+    def test_completed_installer_of_a_later_revision_is_allowed_only_by_name_and_uid(self):
         snap = good_snap()
         snap["pods"][2]["job"] = "install-r2"
-        self.assertEqual(lib.check_quiesced(snap, BASE, None, REVS), ["unexpected-pod"])
+        snap["pods"][2]["owner_refs"] = [("Job", "install-r2", "job-uid")]
+        self.assertIn("unexpected-pod", lib.check_quiesced(snap, BASE, None, REVS))
         self.assertEqual(lib.check_quiesced(snap, dict(BASE, installer_job="install-r2"), None, REVS), [])
-        snap["installer_complete"] = False
-        self.assertIn("unexpected-pod", lib.check_quiesced(snap, dict(BASE, installer_job="install-r2"), None, REVS))
-        snap["installer_complete"] = True
         snap["pods"][2]["uid"] = "u-impostor"  # same job name, a pod the baseline never saw
         self.assertIn("unexpected-pod", lib.check_quiesced(snap, dict(BASE, installer_job="install-r2"), None, REVS))
 
@@ -492,60 +549,125 @@ class LibTests(unittest.TestCase):
         self.assertIn("primary-unsettled", mutate(lambda s: s["primary"].update(in_recovery=True)))
         self.assertIn("foreign-identity-session", mutate(lambda s: s.update(sessions=1)))
         self.assertIn("primary-replaced", mutate(lambda s: s["primary"].update(uid="u-other"), run=RUN))
-        self.assertIn("attachment-other-node", mutate(lambda s: s["attachments"].append({"pv": "pv-c", "node": "n2"}), run=RUN))
+        self.assertIn("attachment-other-node", mutate(lambda s: s["attachments"].append({"pv": "pv-c", "node": "n2", "attached": True, "terminating": False}), run=RUN))
         self.assertIn("copy-pod-moved", mutate(lambda s: s["pods"][-1].update(node="n2"), run=RUN))
         self.assertIn("copy-pod-label", mutate(lambda s: s["pods"][-1]["labels"].clear(), run=RUN))
 
     def test_active_bootstrap_admin_pod_is_a_writer(self):
         snap = good_snap()
         snap["pods"].append({"uid": "u-kc", "name": "kc-bootstrap-admin", "phase": "Running",
-                             "labels": {"app.kubernetes.io/name": "identity"}, "claims": [], "job": None})
+                             "labels": {"app.kubernetes.io/name": "identity"}, "claims": [], "job": None, "owner_refs": []})
         self.assertEqual(lib.check_quiesced(snap, BASE, None, REVS), ["unexpected-pod"])
 
     def test_terminating_or_same_node_writer_naming_a_claim_is_refused(self):
         snap = with_copy_pod(good_snap())
         snap["pods"].append({"uid": "u-w", "name": "specpulse-hosted-old", "phase": "Running", "node": "n1",
-                             "terminating": True, "labels": {}, "claims": ["customers"], "job": None})
+                             "terminating": True, "labels": {}, "claims": ["customers"], "job": None, "owner_refs": []})
         codes = lib.check_quiesced(snap, BASE, RUN, REVS)
         self.assertIn("unexpected-pod", codes)
         self.assertIn("writer-names-claim", codes)
 
     def test_attachment_before_the_copy_pod_exists_is_refused(self):
         snap = good_snap()
-        snap["attachments"] = [{"pv": "pv-c", "node": "n1"}]
+        snap["attachments"] = [{"pv": "pv-c", "node": "n1", "attached": True, "terminating": False}]
         self.assertEqual(lib.check_quiesced(snap, BASE, None, REVS), ["attachment-before-copy-pod"])
 
     def test_claims_attachments_and_impostor_db_pods_are_refused(self):
         run = RUN
         snap = with_copy_pod(good_snap())
-        snap["claims_pv"] = {"control": "pv-c"}
+        del snap["claims"]["customers"]
         self.assertIn("claims-not-exactly-two", lib.check_quiesced(snap, BASE, run, REVS))
         snap = with_copy_pod(good_snap())
-        snap["claims_pv"]["customers"] = "pv-other"
+        snap["claims"]["customers"]["pv"] = "pv-other"
         self.assertIn("claim-pv-changed", lib.check_quiesced(snap, BASE, run, REVS))
+        snap = with_copy_pod(good_snap())
+        snap["claims"]["control"]["pvc_uid"] = "pvc-recreated"  # same names, a different PVC object
+        codes = lib.check_quiesced(snap, BASE, run, REVS)
+        self.assertIn("claim-pv-changed", codes)
+        self.assertIn("claim-binding-stale", codes)
+        for field, value, code in (("phase", "Pending", "claim-not-bound"), ("pv_uid", "", "claim-not-bound"),
+                                   ("claim_ref_uid", "someone-else", "claim-binding-stale")):
+            snap = with_copy_pod(good_snap())
+            snap["claims"]["control"][field] = value
+            self.assertIn(code, lib.check_quiesced(snap, BASE, run, REVS), field)
         snap = with_copy_pod(good_snap())
         snap["attachments"] = snap["attachments"][:1]
         self.assertIn("attachments-not-exactly-two", lib.check_quiesced(snap, BASE, run, REVS))
+        for patch_ in ({"attached": False}, {"terminating": True}):  # pending / failed attach, or a deletion in flight
+            snap = with_copy_pod(good_snap())
+            snap["attachments"][0].update(patch_)
+            self.assertIn("attachment-not-attached", lib.check_quiesced(snap, BASE, run, REVS), patch_)
         snap = with_copy_pod(good_snap())
         snap["pods"][-1]["claims"] = ["control"]
         self.assertIn("copy-pod-claims", lib.check_quiesced(snap, BASE, run, REVS))
-        # a pod that merely LOOKS like a CNPG instance: right name, no ownership or label
+        # a pod that merely LOOKS like a CNPG instance: right name and label, but no controller UID or no recorded instance UID
         snap = good_snap()
-        snap["pods"].append({"uid": "u-fake", "name": "sp-identity-pg-9", "phase": "Running", "labels": {}, "claims": [],
-                             "job": None, "owners": []})
+        snap["pods"].append({"uid": "u-fake", "name": "sp-identity-pg-9", "phase": "Running", "labels": PGLAB, "claims": [],
+                             "job": None, "owner_refs": PGOWN})
+        self.assertIn("unexpected-pod", lib.check_quiesced(snap, BASE, None, REVS))  # a UID the baseline never recorded
+        snap = good_snap()
+        snap["pods"][1]["owner_refs"] = [("Cluster", "sp-identity-pg", "forged-uid")]
         self.assertIn("unexpected-pod", lib.check_quiesced(snap, BASE, None, REVS))
         snap = good_snap()
         snap["cluster_id"] = "other"
         self.assertIn("wrong-cluster", lib.check_quiesced(snap, BASE, None, REVS))
+        snap = good_snap()
+        snap["cluster"]["uid"] = "replaced-cluster"
+        self.assertIn("cnpg-cluster-unverified", lib.check_quiesced(snap, BASE, None, REVS))
+
+    def test_the_installer_job_must_be_complete_even_when_its_pod_is_gone(self):
+        snap = good_snap()
+        snap["pods"] = [p for p in snap["pods"] if p["job"] is None]  # the Job's pod was garbage-collected
+        self.assertEqual(lib.check_quiesced(snap, BASE, None, REVS), [])
+        snap["job"]["complete"] = False  # an incomplete Job with NO pod left must not pass
+        self.assertIn("installer-not-complete", lib.check_quiesced(snap, BASE, None, REVS))
+        snap = good_snap()
+        snap["job"]["uid"] = "a-recreated-job"
+        self.assertIn("installer-not-complete", lib.check_quiesced(snap, BASE, None, REVS))
+        self.assertIn("unexpected-pod", lib.check_quiesced(snap, BASE, None, REVS))
 
     def test_the_two_samples_must_agree_on_identities(self):
         a, b = good_snap(), good_snap()
         self.assertEqual(lib.stable_between(a, b), [])
         b["primary"]["uid"] = "u-new"
-        b["claims_pv"]["control"] = "pv-z"
+        b["claims"]["control"]["pv_uid"] = "pv-z"
         b["pods"] = b["pods"][:2]
         self.assertEqual(sorted(lib.stable_between(a, b)),
                          ["claims-changed-between-samples", "pod-set-changed-between-samples", "primary-changed-between-samples"])
+
+    def test_cluster_watch_catches_a_transition_the_pod_labels_never_showed(self):
+        ev = lambda uid="cl-uid", cur="sp-identity-pg-1", tgt="sp-identity-pg-1": {"uid": uid, "current": cur, "target": tgt}  # noqa: E731
+        ok = lambda evs, synced=True, healthy=True: lib.evaluate_cluster_watch(evs, "cl-uid", "sp-identity-pg-1", synced, healthy)  # noqa: E731
+        self.assertEqual(ok([ev(), ev()]), [])
+        self.assertEqual(ok([ev(), ev(tgt="sp-identity-pg-2")]), ["primary-transition"])  # targetPrimary moved, labels unchanged
+        self.assertEqual(ok([ev(), ev(cur="sp-identity-pg-2", tgt="sp-identity-pg-2"), ev()]), ["primary-transition"])  # failover and back
+        self.assertEqual(ok([ev(uid="other")]), ["cluster-replaced"])
+        self.assertEqual(ok([ev()], synced=False), ["cluster-watch-not-synced"])
+        self.assertEqual(ok([ev()], healthy=False), ["cluster-watch-gap"])
+
+    def test_resource_quantities_are_parsed_as_kubernetes_does(self):
+        q = lib.parse_quantity
+        self.assertEqual((q("100Gi"), q("512Mi"), q("1k"), q("2G"), q("1500m"), q("1e3"), q("0"), q("128974848")),
+                         (100 * 2**30, 512 * 2**20, 1000, 2 * 10**9, 1, 1000, 0, 128974848))
+        for bad in ("", "Gi", "12XB", "-1", "1 Gi"):
+            with self.assertRaises(lib.Refusal, msg=bad):
+                q(bad)
+        node = {"memory": "64Gi", "ephemeral": "400Gi"}  # realistic Ki/Gi values: NOT bytes
+        self.assertEqual(lib.check_resources([node], 8 * 2**30, 50 * 2**30), [])
+        self.assertEqual(lib.check_resources([node], 8 * 2**30, 500 * 2**30), ["no-node-fits-the-drill-pod"])
+        self.assertEqual(lib.check_resources([dict(node, schedulable=False)], 1, 1), ["no-node-fits-the-drill-pod"])
+
+    def test_isolation_needs_a_positive_control_and_a_clean_probe(self):
+        data = "control-loopback PASS\nlive-identity BLOCKED\napiserver BLOCKED\ndns-tcp BLOCKED\npublic BLOCKED\ndns-udp BLOCKED\n"
+        ctl = "control-loopback PASS\nlive-identity BLOCKED\napiserver OPEN\ndns-tcp OPEN\npublic OPEN\ndns-udp OPEN\n"
+        out = lib.isolation_verdicts(data, ctl, 0, 0)
+        self.assertIn("INCONCLUSIVE isolation:live-identity", out)  # the control could not reach it either: no proof
+        self.assertTrue(all(ln.startswith("PASS") for ln in out if "live-identity" not in ln), out)
+        self.assertEqual(lib.isolation_verdicts(data, ctl, 1, 0)[0], "INCONCLUSIVE isolation:probes-ran")  # failed probe exec
+        self.assertTrue(all(ln.startswith("INCONCLUSIVE") for ln in lib.isolation_verdicts(data, ctl, 1, 0)))
+        self.assertIn("FAIL isolation:public", lib.isolation_verdicts(data.replace("public BLOCKED", "public OPEN"), ctl, 0, 0))
+        self.assertIn("INCONCLUSIVE isolation:public", lib.isolation_verdicts(data, ctl.replace("public OPEN", "public BLOCKED"), 0, 0))
+        self.assertIn("INCONCLUSIVE isolation:apiserver", lib.isolation_verdicts(data.replace("apiserver BLOCKED", "apiserver ERR"), ctl, 0, 0))
 
     def test_a_writer_that_vanishes_before_the_final_sample_still_fails(self):
         pg = {"sp-identity-pg-1": "u-pg1", "sp-identity-pg-2": "u-pg2"}
@@ -627,27 +749,61 @@ class KubeTests(unittest.TestCase):
             "deployments": {"items": [{"metadata": {"name": "identity"}, "spec": {"replicas": 0}},
                                       {"metadata": {"name": "specpulse-hosted"}, "spec": {"replicas": 0}}]},
             "pods": {"items": [{"metadata": {"uid": "u1", "name": "install-r2-abc", "labels": {},
-                                             "ownerReferences": [{"kind": "Job", "name": "install-r2"}]},
+                                             "ownerReferences": [{"kind": "Job", "name": "install-r2", "uid": "ju"}]},
                                 "status": {"phase": "Succeeded"}, "spec": {"nodeName": "n1", "volumes": []}},
                                {"metadata": {"uid": "u2", "name": "sp-identity-pg-1", "deletionTimestamp": "t"},
                                 "status": {"phase": "Running"},
                                 "spec": {"volumes": [{"persistentVolumeClaim": {"claimName": "sp-identity-pg-1"}}]}}]},
             "flux": {"items": [{"metadata": {"name": "specpulse-hosted-app"}, "status": {"lastAppliedRevision": "r"}}]},
-            "pvcs": {"items": [{"metadata": {"name": "control"}, "spec": {"volumeName": "pv-c"}},
-                               {"metadata": {"name": "customers"}, "spec": {"volumeName": "pv-d"}},
+            "pvcs": {"items": [{"metadata": {"name": "control", "uid": "pc"}, "spec": {"volumeName": "pv-c"}, "status": {"phase": "Bound"}},
+                               {"metadata": {"name": "customers", "uid": "pd"}, "spec": {"volumeName": "pv-d"}, "status": {"phase": "Pending"}},
                                {"metadata": {"name": "other"}, "spec": {"volumeName": "pv-x"}}]},
-            "attachments": {"items": [{"spec": {"source": {"persistentVolumeName": "pv-c"}, "nodeName": "n1"}},
-                                      {"spec": {"source": {"persistentVolumeName": "pv-x"}, "nodeName": "n2"}}]},
-            "cluster": {"status": {"currentPrimary": "sp-identity-pg-1", "targetPrimary": "sp-identity-pg-1"}},
+            "pvs": {"items": [{"metadata": {"name": "pv-c", "uid": "pvc1"}, "spec": {"claimRef": {"uid": "pc"}}},
+                              {"metadata": {"name": "pv-d", "uid": "pvd1"}, "spec": {"claimRef": {"uid": "stale"}}}]},
+            "attachments": {"items": [{"metadata": {}, "spec": {"source": {"persistentVolumeName": "pv-c"}, "nodeName": "n1"},
+                                       "status": {"attached": False}},
+                                      {"metadata": {"deletionTimestamp": "t"}, "spec": {"source": {"persistentVolumeName": "pv-d"}, "nodeName": "n1"},
+                                       "status": {"attached": True}},
+                                      {"metadata": {}, "spec": {"source": {"persistentVolumeName": "pv-x"}, "nodeName": "n2"}}]},
+            "cluster": {"metadata": {"uid": "cl", "resourceVersion": "7"},
+                        "status": {"currentPrimary": "sp-identity-pg-1", "targetPrimary": "sp-identity-pg-1"}},
             "primary_uid": "u2", "in_recovery": False, "sessions": 0,
-            "installer_job": {"status": {"succeeded": 1}},
+            "installer_job": {"metadata": {"uid": "ju"}, "status": {"succeeded": 1, "conditions": [{"type": "Complete", "status": "True"}]}},
         }
         snap = kube.build_snapshot(raw)
-        self.assertEqual(snap["claims_pv"], {"control": "pv-c", "customers": "pv-d"})
-        self.assertEqual(snap["attachments"], [{"pv": "pv-c", "node": "n1"}])
+        self.assertEqual(snap["claims"]["control"], {"pvc_uid": "pc", "pv": "pv-c", "phase": "Bound", "pv_uid": "pvc1", "claim_ref_uid": "pc"})
+        self.assertEqual(snap["claims"]["customers"]["phase"], "Pending")  # a populated volumeName is NOT proof of binding
+        self.assertEqual(snap["claims"]["customers"]["claim_ref_uid"], "stale")
+        self.assertEqual(snap["attachments"], [{"pv": "pv-c", "node": "n1", "attached": False, "terminating": False},
+                                               {"pv": "pv-d", "node": "n1", "attached": True, "terminating": True}])
         self.assertTrue(snap["pods"][1]["terminating"])
         self.assertEqual(snap["pods"][0]["job"], "install-r2")
-        self.assertTrue(snap["installer_complete"])
+        self.assertEqual(snap["pods"][0]["owner_refs"], [("Job", "install-r2", "ju")])
+        self.assertEqual(snap["job"], {"uid": "ju", "complete": True})
+        self.assertEqual(snap["cluster"], {"uid": "cl", "current": "sp-identity-pg-1", "target": "sp-identity-pg-1"})
+        raw["installer_job"]["status"] = {"succeeded": 1}  # a succeeded count without the Complete condition is not Complete
+        self.assertFalse(kube.build_snapshot(raw)["job"]["complete"])
+
+    def test_every_kubectl_call_is_clamped_to_the_remaining_outage_budget(self):
+        seen = []
+
+        class Done:
+            stdout = b"{}"
+
+        def runner(argv, **kw):
+            seen.append(kw["timeout"])
+            return Done()
+
+        left = [100.0]
+        k = kube.Kube(runner=runner, remaining=lambda: left[0])
+        k.json("get", "pods")
+        left[0] = 7.4
+        k.text("get", "pods")
+        k.json("get", "pods")
+        self.assertEqual(seen, [60, 7, 7])  # several consecutive slow calls never exceed what is left
+        left[0] = 0
+        with self.assertRaises(lib.Refusal):
+            k.json("get", "pods")
 
 
 def have(tool):
@@ -839,7 +995,10 @@ class TemplatePolicyTests(unittest.TestCase):
             self.assertNotIn("@sha256:", (PKG / "templates" / name).read_text(), name)
 
     def test_drill_namespace_denies_everything_and_scopes_the_data_client(self):
-        ns, deny, sa, role, binding = self.docs("drill-namespace.yaml")
+        ns, deny, sa, role, binding, allow = self.docs("drill-namespace.yaml")
+        # the ONLY egress allowance selects the data-less control pod, never the data pod
+        self.assertEqual(allow["spec"]["podSelector"]["matchLabels"], {"ailab.io/purpose": "specpulse-restore-drill-control"})
+        self.assertEqual(allow["spec"]["policyTypes"], ["Egress"])
         self.assertEqual(ns["metadata"]["labels"]["pod-security.kubernetes.io/enforce"], "restricted")
         self.assertEqual(deny["spec"], {"podSelector": {}, "policyTypes": ["Ingress", "Egress"]})
         self.assertFalse(sa["automountServiceAccountToken"])
@@ -847,7 +1006,10 @@ class TemplatePolicyTests(unittest.TestCase):
         self.assertEqual(binding["subjects"][0]["namespace"], "sp-restore-drill")
 
     def test_drill_pod_gates_containers_and_keeps_data_off_the_network_and_secrets(self):
-        (pod,) = self.docs("drill-pod.yaml")
+        pod, control = self.docs("drill-pod.yaml")
+        self.assertEqual([c["name"] for c in control["spec"]["containers"]], ["probe"])
+        self.assertNotIn("volumeMounts", control["spec"]["containers"][0])  # the control pod carries no data
+        self.assertIn("KC_METRICS_ENABLED", (PKG / "templates/drill-pod.yaml").read_text())
         spec = pod["spec"]
         names = [c["name"] for c in spec["containers"]]
         self.assertEqual(names, ["postgres", "verify", "keycloak", "app"])
@@ -945,13 +1107,13 @@ class WatchReaderTests(unittest.TestCase):
 
 
 class CliEndToEndTests(unittest.TestCase):
-    """The real cli driven against a stateful fake kubectl: baseline, derived stop revisions, the two-sample preflight,
-    cluster binding, and the drill-down and access decisions. No cluster is touched."""
+    """The real cli driven against a stateful, STRICT fake kubectl: baseline, derived stop revisions, the two-sample
+    preflight, cluster and kubeconfig binding, exclusive creation, the authorization arguments, and the ordering of the
+    drill stages. No cluster is touched."""
 
     SHA0, SHA1, SHA2 = "0" * 40, "1" * 40, "2" * 40
 
     def setUp(self):
-        import json
         self.tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25cli-"))
         self.addCleanup(shutil.rmtree, self.tmp, True)
         bindir = self.tmp / "bin"
@@ -960,78 +1122,110 @@ class CliEndToEndTests(unittest.TestCase):
         stub.write_text("#!/bin/sh\nexec %s %s \"$@\"\n" % (sys.executable, REPO / "scripts/tests/kubectl_stub.py"))
         stub.chmod(0o755)
         self.state_path = self.tmp / "stub.json"
+        dep = lambda name, extra=None: {"metadata": {"name": name, "generation": 3}, "spec": dict({"replicas": 1}, **(extra or {})),  # noqa: E731
+                                        "status": {"observedGeneration": 3, "replicas": 1, "readyReplicas": 1, "updatedReplicas": 1}}
+        app_dep = dep("specpulse-hosted", {"template": {"metadata": {"annotations": {"ailab.io/config-revision": "r1"}}}})
         self.state = {
-            "context": "admin@ai", "cluster_id": "cid", "drill_ns": None, "can_i": {},
-            "deployments": {"items": [{"metadata": {"name": "specpulse-hosted"}, "spec": {"replicas": 1,
-                            "template": {"metadata": {"annotations": {"ailab.io/config-revision": "r1"}}}}},
-                            {"metadata": {"name": "identity"}, "spec": {"replicas": 1}}]},
-            "pods": {"metadata": {"resourceVersion": "9"}, "items": [
-                self.pod("specpulse-hosted-a", "web", "app@sha256:" + "a" * 64, owner=("ReplicaSet", "rs")),
-                self.pod("identity-a", "keycloak", "kc@sha256:" + "b" * 64, owner=("ReplicaSet", "rs2")),
-                self.pod("sp-identity-pg-1", "postgres", "pg@sha256:" + "c" * 64, owner=("Cluster", "sp-identity-pg"),
-                         labels={"cnpg.io/cluster": "sp-identity-pg"}),
-                self.pod("install-r1-x", "install", "app@sha256:" + "a" * 64, owner=("Job", "install-r1"), phase="Succeeded")]},
-            "pvcs": None, "pvc": {"items": [{"metadata": {"name": "control"}, "spec": {"volumeName": "pv-c"}},
-                                            {"metadata": {"name": "customers"}, "spec": {"volumeName": "pv-d"}}]},
-            "volumeattachments.storage.k8s.io": {"items": []},
-            "flux": {"items": [{"metadata": {"name": ks}, "status": {"lastAppliedRevision": "main@sha1:" + self.SHA0}}
-                               for ks in lib.FLUX_KUSTOMIZATIONS]},
-            "cnpg": {"metadata": {"resourceVersion": "5"}, "status": {"currentPrimary": "sp-identity-pg-1", "targetPrimary": "sp-identity-pg-1"}},
-            "job": {"status": {"succeeded": 1}},
+            "context": "admin@ai", "cluster_id": "cid", "namespaces": {}, "can_i": {}, "drill_pod_uid": "uid-Pod-sp-restore-drill-drill",
+            "resources": {
+                "deployments": {"items": [app_dep, dep("identity")]},
+                "pods": {"metadata": {"resourceVersion": "9"}, "items": [
+                    self.pod("specpulse-hosted-a", [("web", "a"), ("provision", "a")], ("ReplicaSet", "rs", "rs-uid"), ann={"ailab.io/config-revision": "r1"}),
+                    self.pod("identity-a", [("keycloak", "b")], ("ReplicaSet", "rs2", "rs2-uid")),
+                    self.pod("sp-identity-pg-1", [("postgres", "c")], ("Cluster", "sp-identity-pg", "cl-uid"), labels={"cnpg.io/cluster": "sp-identity-pg"}),
+                    self.pod("install-r1-x", [("install", "a")], ("Job", "install-r1", "job-uid"), phase="Succeeded")]},
+                "pvc": {"items": [{"metadata": {"name": n, "uid": "pvc-" + n}, "spec": {"volumeName": "pv-" + n}, "status": {"phase": "Bound"}}
+                                  for n in ("control", "customers")]},
+                "pv": {"items": [{"metadata": {"name": "pv-" + n, "uid": "pvu-" + n}, "spec": {"claimRef": {"uid": "pvc-" + n}}}
+                                 for n in ("control", "customers")]},
+                "volumeattachments": {"items": []},
+                "flux": {"items": [{"metadata": {"name": ks}, "status": {"lastAppliedRevision": "main@sha1:" + self.SHA0}}
+                                   for ks in lib.FLUX_KUSTOMIZATIONS]},
+                "cnpg": {"metadata": {"uid": "cl-uid", "resourceVersion": "5"},
+                         "status": {"currentPrimary": "sp-identity-pg-1", "targetPrimary": "sp-identity-pg-1"}},
+                "jobs": {"items": [{"metadata": {"name": "install-r1", "uid": "job-uid"},
+                                    "status": {"conditions": [{"type": "Complete", "status": "True"}]}}]},
+                "nodes": {"items": [{"status": {"allocatable": {"memory": "64Gi", "ephemeral-storage": "400Gi"}}, "spec": {}}]},
+                "cronjobs": {"items": []},
+            },
         }
         self.save()
         self.env = dict(os.environ, PATH="%s:%s" % (bindir, os.environ["PATH"]), SP_STUB_STATE=str(self.state_path),
-                        SP_STATE=str(self.tmp / "state"), SP_EXPECTED_CLUSTER="cid", SP_PREFLIGHT_GAP="0")
-        self.json = json
+                        SP_STATE=str(self.tmp / "state"), SP_EXPECTED_CLUSTER="cid", SP_PREFLIGHT_GAP="0",
+                        SP_DRILL_POD_UID="uid-Pod-sp-restore-drill-drill")
 
-    def pod(self, name, container, image_id, owner, labels=None, phase="Running"):
-        return {"metadata": {"uid": "u-" + name, "name": name, "labels": labels or {}, "ownerReferences": [{"kind": owner[0], "name": owner[1]}]},
-                "status": {"phase": phase, "containerStatuses": [{"name": container, "imageID": "docker-pullable://" + image_id}]},
+    def pod(self, name, containers, owner, labels=None, phase="Running", ann=None):
+        return {"metadata": {"uid": "u-" + name, "name": name, "labels": labels or {}, "annotations": ann or {},
+                             "ownerReferences": [{"kind": owner[0], "name": owner[1], "uid": owner[2]}]},
+                "status": {"phase": phase, "conditions": [{"type": "Ready", "status": "True"}],
+                           "containerStatuses": [{"name": c, "imageID": "docker-pullable://img/%s@sha256:%s" % (c, d * 64)} for c, d in containers]},
                 "spec": {"nodeName": "n1", "volumes": []}}
 
     def save(self):
         import json
         self.state_path.write_text(json.dumps(self.state))
 
-    def cli(self, *argv, stdin=""):
+    def reload(self):
+        import json
+        return json.loads(self.state_path.read_text())
+
+    def cli(self, *argv, stdin="", env=None):
         import subprocess
         code = ("import sys; sys.path.insert(0, %r); from specpulse_backup import cli; cli.RUN_DIR = cli.pathlib.Path(%r); "
-                "sys.exit(cli.main(sys.argv[1:]))" % (str(PKG.parent), str(self.tmp / "run")))
+                "cli.STATE = cli.pathlib.Path(%r); sys.exit(cli.main(sys.argv[1:]))" % (str(PKG.parent), str(self.tmp / "run"), str(self.tmp / "state")))
         res = subprocess.run([sys.executable, "-c", code, *argv], input=stdin, capture_output=True, text=True,
-                             env=self.env)
+                             env=dict(self.env, **(env or {})))
         return res.returncode, res.stdout.strip().splitlines()
 
-    def baseline(self):
+    def baseline(self, *extra):
         job = "apiVersion: batch/v1\nkind: Job\nmetadata:\n  name: install-r1\n"
-        return self.cli("baseline", stdin=job)
+        return self.cli("baseline", *extra, stdin=job)
 
     def stop(self):
         f1, f2 = lib.STOP_FILES
-        d = lambda f: "--- a/%s\n+++ b/%s\n@@ -1 +1 @@\n-  replicas: 1\n+  replicas: 0\n" % (f, f)  # noqa: E731
-        self.state["deployments"]["items"][0]["spec"]["replicas"] = 0
-        self.state["deployments"]["items"][1]["spec"]["replicas"] = 0
-        self.state["pods"]["items"] = [p for p in self.state["pods"]["items"] if p["metadata"]["name"] in ("sp-identity-pg-1", "install-r1-x")]
-        for item in self.state["flux"]["items"]:
+        d = lambda f: ":100644 100644 %s %s M\t%s\n%s--- a/%s\n+++ b/%s\n@@ -1 +1 @@\n-  replicas: 1\n+  replicas: 0\n" % (  # noqa: E731
+            "a" * 40, "b" * 40, f, lib.PATCH_MARK, f, f)
+        st = self.reload()
+        for item in st["resources"]["deployments"]["items"]:
+            item["spec"]["replicas"] = 0
+        st["resources"]["pods"]["items"] = [p for p in st["resources"]["pods"]["items"] if p["metadata"]["name"] in ("sp-identity-pg-1", "install-r1-x")]
+        for item in st["resources"]["flux"]["items"]:
             item["status"]["lastAppliedRevision"] = "main@sha1:" + self.SHA2
+        self.state = st
         self.save()
         return self.cli("stopped", self.SHA0, self.SHA1, self.SHA2, stdin=d(f1) + "\n=====\n" + d(f2))
 
     def test_baseline_stop_check_happy_path_then_a_late_writer_fails(self):
         self.assertEqual(self.baseline(), (0, ["PASS baseline-recorded"]))
+        self.assertEqual(self.baseline()[1][0].split()[0], "FAIL")  # a run in progress is never silently superseded
         self.assertEqual(self.cli("clock-start"), (0, ["PASS clock-started"]))
         self.assertEqual(self.cli("clock-start")[1], ["FAIL clock-already-started"])  # never silently reset
         self.assertEqual(self.cli("check")[1], ["FAIL stopped-revisions-not-derived"])  # nothing derived yet
         self.assertEqual(self.stop(), (0, ["PASS stop-commits-derived"]))
         self.assertEqual(self.cli("check"), (0, ["PASS quiesced"]))
-        # a writer appears: the app pod naming a claim
-        late = self.pod("specpulse-hosted-late", "web", "app@sha256:" + "a" * 64, ("ReplicaSet", "rs"))
+        late = self.pod("specpulse-hosted-late", [("web", "a")], ("ReplicaSet", "rs", "rs-uid"))
         late["spec"]["volumes"] = [{"persistentVolumeClaim": {"claimName": "customers"}}]
-        self.state["pods"]["items"].append(late)
+        self.state["resources"]["pods"]["items"].append(late)
         self.save()
         rc, out = self.cli("check")
         self.assertEqual(rc, 1)
         self.assertIn("FAIL writer-names-claim", out)
         self.assertIn("FAIL unexpected-pod", out)
+
+    def test_baseline_refuses_an_incomplete_or_rolling_stack(self):
+        for mutate, code in (
+                (lambda st: st["resources"]["pods"]["items"][0]["status"]["containerStatuses"].pop(1), "running-stack-incomplete"),
+                (lambda st: st["resources"]["deployments"]["items"][1]["status"].update(updatedReplicas=0), "rollout-not-settled:identity"),
+                (lambda st: st["resources"]["pods"]["items"][1]["status"].update(conditions=[]), "pod-not-ready"),
+                (lambda st: st["resources"]["pods"]["items"][0]["metadata"]["annotations"].update({"ailab.io/config-revision": "old"}), "config-revision-mismatch"),
+                (lambda st: st["resources"]["jobs"]["items"][0]["status"].update(conditions=[]), "installer-not-complete"),
+                (lambda st: st["resources"]["pvc"]["items"][0]["status"].update(phase="Pending"), "claims-not-bound")):
+            self.setUp()
+            mutate(self.state)
+            self.save()
+            rc, out = self.baseline()
+            self.assertEqual(rc, 1, code)
+            self.assertIn("FAIL " + code, out)
 
     def test_stopped_refuses_a_diff_that_changes_more_than_replicas(self):
         self.baseline()
@@ -1042,43 +1236,149 @@ class CliEndToEndTests(unittest.TestCase):
         self.assertIn("FAIL first-stop-not-app-replicas-only", out)
         self.assertEqual(self.cli("stopped", self.SHA1, self.SHA1, self.SHA2, stdin="")[1], ["FAIL diff-base-is-not-the-recorded-baseline"])
 
-    def test_wrong_cluster_is_refused_before_anything_is_read(self):
+    def test_wrong_cluster_and_insecure_kubeconfig_are_refused_before_anything_is_read(self):
         self.env["SP_EXPECTED_CLUSTER"] = "someone-else"
         self.assertEqual(self.baseline()[1], ["FAIL wrong-cluster"])
-        calls = self.json.loads(self.state_path.read_text())["calls"]
-        self.assertTrue(all(c[3:5] == ["namespace", "kube-system"] or c[2:4] == ["get", "namespace"] or "kube-system" in c for c in calls), calls)
+        calls = self.reload()["calls"]
+        self.assertTrue(all("kube-system" in c or "config" in c for c in calls), calls)
+        self.setUp()
+        self.state["kubeconfig"] = {"clusters": [{"cluster": {"server": "https://x", "insecure-skip-tls-verify": True}}]}
+        self.save()
+        self.assertEqual(self.baseline()[1], ["FAIL kubeconfig-tls-verification-disabled"])
+        self.assertFalse(any("get" in c and "kube-system" in c for c in self.reload()["calls"]))  # refused BEFORE contacting the API
 
     def test_drill_down_distinguishes_absent_from_unreadable_and_foreign(self):
+        self.state["resources"]["pv"] = {"items": []}
+        self.save()
         self.assertEqual(self.cli("drill-down"), (0, ["PASS drill-down", "PASS no-pv-left"]))
-        self.state["drill_ns"] = "ERROR"
+        self.state["namespaces"]["sp-restore-drill"] = "ERROR"
         self.save()
         self.assertEqual(self.cli("drill-down")[1], ["FAIL namespace-state-unknown"])  # a failed GET is not absence
-        self.state["drill_ns"] = "some-uid"
+        self.state["namespaces"]["sp-restore-drill"] = "some-uid"
         self.save()
         self.assertEqual(self.cli("drill-down")[1], ["FAIL namespace-of-another-run"])  # no record of creating it
-        self.assertFalse(any("delete" in c for c in self.json.loads(self.state_path.read_text()).get("calls", [])))
-        self.state["drill_ns"] = None
-        self.state["pvs"] = [{"metadata": {"uid": "pv-uid"}, "spec": {"claimRef": {"namespace": "sp-restore-drill", "name": "x"},
-                                                                         "csi": {"volumeHandle": "h"}}}]
+        self.assertFalse(any("delete" in c for c in self.reload().get("calls", [])))
+        self.state["namespaces"]["sp-restore-drill"] = None
+        self.state["resources"]["pv"] = {"items": [{"metadata": {"uid": "pv-uid"}, "spec": {"claimRef": {"namespace": "sp-restore-drill", "name": "x"},
+                                                                                           "csi": {"volumeHandle": "h"}}}]}
         self.save()
         rc, out = self.cli("drill-down")  # storage left behind is REPORTED, never deleted
         self.assertEqual(rc, 1)
         self.assertTrue(out[0].startswith("FAIL storage-left"))
 
-    def test_the_drill_credential_is_checked_with_the_real_token_answers(self):
-        env_calls = {"sp-restore-drill": "yes", "specpulse-hosted": "no"}
-        self.state["can_i"] = env_calls
-        self.save()
-        # the data-client context is named `drill`; the stub only answers when the pinned context matches
+    def test_the_exec_subresource_is_what_the_credential_check_asks_about(self):
         self.state["context"] = "drill"
+        self.state["can_i"] = {"sp-restore-drill": "yes", "specpulse-hosted": "no"}
         self.save()
         self.assertEqual(self.cli("drill-access"), (0, ["PASS token-scope"]))
+        asked = [c for c in self.reload()["calls"] if "can-i" in c]
+        self.assertEqual(len(asked), 2)
+        for call in asked:
+            self.assertEqual(call[call.index("can-i"):call.index("can-i") + 5], ["can-i", "create", "pods", "--subresource=exec", "-n"])
         self.state["can_i"] = {"sp-restore-drill": "yes", "specpulse-hosted": "yes"}
         self.save()
         self.assertIn("FAIL live-exec-not-forbidden", self.cli("drill-access")[1])
         self.state["can_i"] = {"sp-restore-drill": "yes"}  # ambiguous (empty) answer for the live namespace
         self.save()
         self.assertIn("FAIL live-exec-not-forbidden", self.cli("drill-access")[1])
+        self.state["can_i"] = {"specpulse-hosted": "no"}  # drill exec NOT allowed
+        self.save()
+        self.assertIn("FAIL drill-exec-not-allowed", self.cli("drill-access")[1])
+
+    def test_the_data_client_refuses_a_pod_that_is_not_the_one_this_run_created(self):
+        self.state["context"] = "drill"
+        self.state["drill_pod_uid"] = "someone-elses"
+        self.save()
+        self.cli("drill-manifest", "20261214T101500Z", stdin="{}", env={"SP_MANIFEST_TMP": str(self.tmp / "m.json")})
+        for cmd in (("drill-verify", "inventory"), ("drill-secret", "root"), ("drill-feed", "pg")):
+            self.assertEqual(self.cli(*cmd, env={"SP_MANIFEST_TMP": str(self.tmp / "m.json")})[1], ["FAIL drill-pod-of-another-run"], cmd)
+        self.assertFalse(any("exec" in c for c in self.reload()["calls"]))  # nothing was sent anywhere
+        self.state["drill_pod_uid"] = ""
+        self.save()
+        self.assertEqual(self.cli("drill-verify", "inventory", env={"SP_DRILL_POD_UID": ""})[1], ["FAIL drill-pod-uid-not-set"])
+
+    def drill_manifest_env(self):
+        m = good_manifest()
+        path = self.tmp / "m.json"
+        import json
+        path.write_text(json.dumps(m))
+        return {"SP_MANIFEST_TMP": str(path)}
+
+    def test_a_failed_drill_stage_stops_every_later_gate(self):
+        self.state["context"] = "drill"
+        self.save()
+        env = self.drill_manifest_env()
+        # no earlier stage left its marker: the keycloak gate refuses and never touches /gate/keycloak
+        self.state["exec_rc"] = {"/gate/ok-pg": 1}
+        self.save()
+        rc, out = self.cli("drill-verify", "keycloak", env=env)
+        self.assertEqual((rc, out), (1, ["FAIL previous-stage-not-passed:pg"]))
+        self.assertFalse(any("touch" in " ".join(c) and "/gate/keycloak" in " ".join(c) for c in self.reload()["calls"]))
+        # the app stage after a keycloak that never became ready: no release, no verdict read
+        self.state["exec_rc"] = {"/gate/ok-keycloak-ready": 1}
+        self.save()
+        rc, out = self.cli("drill-verify", "app", env=env)
+        self.assertEqual((rc, out), (1, ["FAIL previous-stage-not-passed:keycloak-ready"]))
+        calls = [" ".join(c) for c in self.reload()["calls"]]
+        self.assertFalse(any("/gate/app" in c and "touch" in c for c in calls))
+
+    def test_the_app_verdict_needs_a_successful_exec_and_a_pass_byte_string(self):
+        self.state["context"] = "drill"
+        env = self.drill_manifest_env()
+        self.state["exec_out"] = {"cat /gate/app-health": "PASS"}
+        self.state["exec_rc"] = {"cat /gate/app-health": 1}  # the exec FAILED although it carried valid output
+        self.save()
+        rc, out = self.cli("drill-verify", "app", env=dict(env, SP_STAGE_LIMIT="60"))
+        self.assertEqual(rc, 1)
+        self.assertIn("FAIL app-health", out)
+        self.state["exec_rc"] = {}
+        self.save()
+        rc, out = self.cli("drill-verify", "app", env=env)
+        self.assertEqual(rc, 0, out)
+
+    def test_exclusive_creation_refuses_an_existing_namespace_and_never_adopts_it(self):
+        self.state["existing"] = {"Namespace//sp-restore-drill": "foreign-uid"}
+        self.save()
+        import json
+        m = good_manifest()
+        stamp = m["stamp"]
+        rb = self.tmp / "state" / "readback" / stamp
+        rb.mkdir(parents=True)
+        for n in ("manifest.age", "pg.age", "control.age", "customers.age", "COMPLETE"):
+            (rb / n).write_bytes(b"x")
+        import hashlib
+        for n in m["artifacts"]:
+            m["artifacts"][n].update(bytes=1, sha256=hashlib.sha256(b"x").hexdigest())
+        m["baseline"]["cluster"] = "cid"
+        rc, out = self.cli("drill-up", stamp, stdin=json.dumps(m))
+        self.assertEqual((rc, out), (1, ["FAIL drill-namespace-exists"]))
+        self.assertEqual(self.reload().get("created", []), [])  # nothing of ours was created, nothing deleted
+        self.assertFalse(any("delete" in c for c in self.reload()["calls"]))
+
+    def test_drill_pod_gets_its_uid_recorded_and_is_checked_before_a_token_is_issued(self):
+        self.state["resources"]["nodes"] = {"items": [{"status": {"allocatable": {"memory": "4Mi", "ephemeral-storage": "1Gi"}}, "spec": {}}]}
+        self.save()
+        import json
+        m = good_manifest()
+        rb = self.tmp / "state" / "readback" / m["stamp"]
+        rb.mkdir(parents=True)
+        import hashlib
+        for n in ("manifest.age", "pg.age", "control.age", "customers.age", "COMPLETE"):
+            (rb / n).write_bytes(b"x")
+        for n in m["artifacts"]:
+            m["artifacts"][n].update(bytes=1, sha256=hashlib.sha256(b"x").hexdigest())
+        # nothing fits the drill pod: refused BEFORE anything is created
+        rc, out = self.cli("drill-up", m["stamp"], stdin=json.dumps(m))
+        self.assertEqual((rc, out), (1, ["FAIL no-node-fits-the-drill-pod"]))
+        self.assertEqual(self.reload().get("created", []), [])
+        # a token request for a run whose pod UID differs is refused
+        self.setUp()
+        (self.tmp / "run").mkdir(parents=True, exist_ok=True)
+        (self.tmp / "run" / "drill.json").write_text(json.dumps({"run": "r", "namespace_uid": "ns1", "pod_uid": "pod1", "cluster": "cid"}))
+        self.state["namespaces"]["sp-restore-drill"] = "ns1"
+        self.state["resources"]["pods"]["items"].append({"metadata": {"name": "drill", "uid": "other", "annotations": {"ailab.io/backup-run": "r"}}, "status": {}, "spec": {}})
+        self.save()
+        self.assertEqual(self.cli("drill-token")[1], ["FAIL drill-pod-of-another-run"])
 
 
 class ContainerHygieneTests(unittest.TestCase):

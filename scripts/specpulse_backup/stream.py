@@ -71,7 +71,7 @@ def feed_stream(src, argv, rec):
     try:
         proc.stdin.close()
     except OSError:
-        pass
+        codes.append("consumer-stdin-close")
     if proc.wait() != 0:
         codes.append("consumer-failed")
     if broken:

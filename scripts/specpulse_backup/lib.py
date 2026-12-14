@@ -101,9 +101,24 @@ def _diff_changes(diff_text):
     return out
 
 
+PATCH_MARK = "\n--PATCH--\n"
+RAW_RE = re.compile(r"^:(\d{6}) (\d{6}) [0-9a-f]{40} [0-9a-f]{40} M\t(.+)$")
+
+
 def stop_diff_valid(diff_text, expected_file):
-    """One stop commit: ONLY `replicas: 1 -> 0` on the one expected Deployment file."""
-    changes = {f: c for f, c in _diff_changes(diff_text).items() if c}
+    """One stop commit. diff_text = `git diff --raw` of the WHOLE tree, the marker, then the patch. Exactly one changed path
+    in the whole repository, a plain modification (no rename, mode change, binary or other type), and in the patch ONLY
+    `replicas: 1 -> 0`."""
+    raw, _, patch = diff_text.partition(PATCH_MARK)
+    rows = [ln for ln in raw.splitlines() if ln.strip()]
+    if len(rows) != 1:
+        return False
+    m = RAW_RE.match(rows[0])
+    if not m or m.group(1) != m.group(2) or m.group(3) != expected_file:
+        return False
+    if "Binary files" in patch or "GIT binary patch" in patch:
+        return False
+    changes = {f: c for f, c in _diff_changes(patch).items() if c}
     if list(changes) != [expected_file]:
         return False
     lines = changes[expected_file]
@@ -142,13 +157,31 @@ def sops_revisions(applied):
     return out
 
 
+def _claim_codes(snap, baseline, bad):
+    claims = snap.get("claims") or {}
+    if set(claims) != set(CLAIMS):
+        bad.append("claims-not-exactly-two")
+        return
+    for name, c in claims.items():
+        if c.get("phase") != "Bound" or not c.get("pv") or not c.get("pvc_uid") or not c.get("pv_uid"):
+            bad.append("claim-not-bound")
+        elif c.get("claim_ref_uid") != c["pvc_uid"]:
+            bad.append("claim-binding-stale")
+    want = baseline.get("claims")
+    if want:
+        got = {n: {k: c.get(k) for k in ("pvc_uid", "pv", "pv_uid")} for n, c in claims.items()}
+        if got != want:
+            bad.append("claim-pv-changed")
+
+
 def check_quiesced(snap, baseline, run, expected_revs):
     """Violation codes for a cluster snapshot; empty means quiesced.
 
-    snap: {"context","cluster_id","deployments","flux","claims_pv": {claim: pv},
-           "pods": [{"uid","name","phase","terminating","labels","claims","job","node","owners":[kind/name]}],
-           "attachments": [{"pv","node"}], "primary": {"current","target","uid","in_recovery"}, "sessions", "installer_complete"}
-    baseline: {"installer_job","installer_pod_uids","pvs": {claim: pv}, "cluster","pg_uids": {name: uid}}
+    snap: {"context","cluster_id","deployments","flux","claims": {name: {pvc_uid, pv, pv_uid, phase, claim_ref_uid}},
+           "pods": [{"uid","name","phase","terminating","labels","claims","job","node","owner_refs":[(kind,name,uid)]}],
+           "attachments": [{"pv","node","attached","terminating"}], "cluster": {"uid","current","target"},
+           "primary": {"current","target","uid","in_recovery"}, "sessions", "job": {"uid","complete"}}
+    baseline: {"installer_job","installer_job_uid","installer_pod_uids","claims","cluster","cluster_uid","pg_uids"}
     run: None before the copy pod exists, else {"copy_pod_uid","copy_node","pg_uid"}.
     """
     bad = []
@@ -162,11 +195,13 @@ def check_quiesced(snap, baseline, run, expected_revs):
     for ks in FLUX_KUSTOMIZATIONS:
         if not expected_revs.get(ks) or snap["flux"].get(ks) != expected_revs[ks]:
             bad.append("revision-drift:" + ks)
-    # exactly the two source claims, bound to the PVs recorded at baseline
-    if set(snap["claims_pv"]) != set(CLAIMS) or not all(snap["claims_pv"].values()):
-        bad.append("claims-not-exactly-two")
-    elif baseline.get("pvs") and snap["claims_pv"] != baseline["pvs"]:
-        bad.append("claim-pv-changed")
+    _claim_codes(snap, baseline, bad)
+    cl = snap.get("cluster") or {}
+    if not cl.get("uid") or (baseline.get("cluster_uid") and cl["uid"] != baseline["cluster_uid"]):
+        bad.append("cnpg-cluster-unverified")
+    job = snap.get("job") or {}
+    if not job.get("complete") or not job.get("uid") or job["uid"] != baseline.get("installer_job_uid"):
+        bad.append("installer-not-complete")
     claims = set(CLAIMS)
     copy_uid = run.get("copy_pod_uid") if run else None
     copy_seen = False
@@ -185,23 +220,26 @@ def check_quiesced(snap, baseline, run, expected_revs):
             continue
         if names & claims:
             bad.append("writer-names-claim")
-        owned_pg = (PG_POD_RE.match(pod["name"]) and ("Cluster/" + CLUSTER_NAME) in pod.get("owners", [])
-                    and labels.get("cnpg.io/cluster") == CLUSTER_NAME
-                    and baseline.get("pg_uids", {}).get(pod["name"]) in (None, uid))
-        if owned_pg:
+        refs = pod.get("owner_refs", [])
+        if (PG_POD_RE.match(pod["name"]) and labels.get("cnpg.io/cluster") == CLUSTER_NAME
+                and ("Cluster", CLUSTER_NAME, cl.get("uid")) in [tuple(r) for r in refs]
+                and baseline.get("pg_uids", {}).get(pod["name"]) == uid):
             continue
-        if (pod.get("job") == baseline["installer_job"] and pod["phase"] == "Succeeded" and snap.get("installer_complete")
+        if (pod.get("job") == baseline["installer_job"] and pod["phase"] == "Succeeded"
+                and ("Job", baseline["installer_job"], job.get("uid")) in [tuple(r) for r in refs]
                 and uid in baseline.get("installer_pod_uids", [])):
             continue
         bad.append("unexpected-pod")
     pg = snap["primary"]
-    if not (pg["current"] and pg["current"] == pg["target"] and pg["in_recovery"] is False):
+    if not (pg["current"] and pg["current"] == pg["target"] and pg["in_recovery"] is False and pg.get("uid")):
         bad.append("primary-unsettled")
     if run and run.get("pg_uid") and pg["uid"] != run["pg_uid"]:
         bad.append("primary-replaced")
+    if baseline.get("pg_uids") and baseline["pg_uids"].get(pg["current"]) != pg.get("uid"):
+        bad.append("primary-not-recorded")
     if snap.get("sessions", 0) != 0:
         bad.append("foreign-identity-session")
-    pvs = set(snap["claims_pv"].values())
+    pvs = {c.get("pv") for c in (snap.get("claims") or {}).values()}
     mine = [a for a in snap["attachments"] if a["pv"] in pvs]
     if not run or not copy_uid:
         if mine:
@@ -211,6 +249,8 @@ def check_quiesced(snap, baseline, run, expected_revs):
             bad.append("copy-pod-missing")
         if {a["pv"] for a in mine} != pvs or len(mine) != len(pvs):
             bad.append("attachments-not-exactly-two")
+        if any(not a.get("attached") or a.get("terminating") for a in mine):
+            bad.append("attachment-not-attached")
         if any(a["node"] != run.get("copy_node") for a in mine):
             bad.append("attachment-other-node")
     return sorted(set(bad))
@@ -219,13 +259,29 @@ def check_quiesced(snap, baseline, run, expected_revs):
 def stable_between(first, second):
     """Identities that must not move between the two preflight samples."""
     bad = []
-    if first["primary"]["uid"] != second["primary"]["uid"]:
+    if first["primary"]["uid"] != second["primary"]["uid"] or first.get("cluster") != second.get("cluster"):
         bad.append("primary-changed-between-samples")
-    if first["claims_pv"] != second["claims_pv"]:
+    if first.get("claims") != second.get("claims"):
         bad.append("claims-changed-between-samples")
     if sorted(p["uid"] for p in first["pods"]) != sorted(p["uid"] for p in second["pods"]):
         bad.append("pod-set-changed-between-samples")
     return bad
+
+
+def evaluate_cluster_watch(events, cluster_uid, primary, synced, stream_ok):
+    """The CNPG Cluster watch, from its initial state (the first ADDED) to the end barrier. Every event must carry the
+    recorded Cluster UID and show currentPrimary == targetPrimary == the recorded primary, whatever the pod labels say."""
+    bad = []
+    if not synced:
+        bad.append("cluster-watch-not-synced")
+    if not stream_ok:
+        bad.append("cluster-watch-gap")
+    for ev in events:
+        if ev.get("uid") != cluster_uid:
+            bad.append("cluster-replaced")
+        elif ev.get("current") != primary or ev.get("target") != primary:
+            bad.append("primary-transition")
+    return sorted(set(bad))
 
 
 def evaluate_watch(events, allowed_uids, primary_name, pg_uids, synced, barrier_reached, stream_ok):
@@ -349,7 +405,7 @@ def compare_inventory(captured, extracted, audited_roots=()):
         a, b = cap[p], got[p]
         if p in audited_roots:
             continue
-        keys = ("t", "m", "u", "g")
+        keys = ("t", "m", "u", "g", "x")
         if a["t"] == "f":
             keys += ("s", "h")
         elif a["t"] == "l":
@@ -363,7 +419,8 @@ def compare_inventory(captured, extracted, audited_roots=()):
 
 def check_pg_facts(facts):
     """Required Keycloak facts, enforced on their own at capture AND restore (equality with the source would accept the same
-    defect on both sides). facts: {"realms","clients","redirects","brokers"} as `psql -At` lines."""
+    defect on both sides). facts: {"realms","clients","redirects","brokers"} as `psql -At` lines; brokers are
+    `realm/alias provider enabled`."""
     bad = []
     realms, clients = set(facts["realms"]), set(facts["clients"])
     if not {"master", "sp-login"} <= realms:
@@ -376,10 +433,9 @@ def check_pg_facts(facts):
         bad.append("sp-login-client-missing")
     if sorted(r for r in facts["redirects"] if r.startswith("sp-login/sp-login ")) != ["sp-login/sp-login " + CALLBACK]:
         bad.append("callback-list")
-    if "sp-login/google true" not in facts["brokers"]:
-        bad.append("google-broker-not-enabled")
-    if [b for b in facts["brokers"] if b.startswith("sp-login/google ")] != ["sp-login/google true"]:
-        bad.append("google-broker-ambiguous")
+    google = [b for b in facts["brokers"] if b.startswith("sp-login/google ")]
+    if google != ["sp-login/google google true"]:
+        bad.append("google-broker-not-enabled" if not google or google[0].endswith(" false") else "google-broker-wrong-provider")
     return sorted(set(bad))
 
 
@@ -449,3 +505,135 @@ def check_access_answers(drill_exec, live_exec):
 
 def json_compact(obj):
     return json.dumps(obj, sort_keys=True, separators=(",", ":")).encode()
+
+
+_QTY = re.compile(r"^([0-9]+(?:\.[0-9]+)?|\.[0-9]+)(?:([KMGTPE]i)|([numkMGTPE])|[eE]([+-]?[0-9]+))?$")
+_BIN = {"Ki": 2**10, "Mi": 2**20, "Gi": 2**30, "Ti": 2**40, "Pi": 2**50, "Ei": 2**60}
+_DEC = {"n": 1e-9, "u": 1e-6, "m": 1e-3, "k": 1e3, "M": 1e6, "G": 1e9, "T": 1e12, "P": 1e15, "E": 1e18}
+
+
+def parse_quantity(text):
+    """A Kubernetes resource quantity in base units (bytes for storage and memory). Raises Refusal on anything else."""
+    m = _QTY.match(str(text).strip())
+    if not m:
+        raise Refusal("bad-quantity")
+    num = float(m.group(1))
+    if m.group(2):
+        return int(num * _BIN[m.group(2)])
+    if m.group(3):
+        return int(num * _DEC[m.group(3)])
+    if m.group(4):
+        return int(num * 10 ** int(m.group(4)))
+    return int(num)
+
+
+def check_resources(nodes, need_memory, need_ephemeral):
+    """nodes: [{"memory","ephemeral","schedulable"}] allocatable quantities. Some one schedulable node must fit the whole
+    drill pod; otherwise refuse before creating anything."""
+    for n in nodes:
+        if n.get("schedulable", True) and parse_quantity(n["memory"]) >= need_memory and \
+                parse_quantity(n.get("ephemeral", "0")) >= need_ephemeral:
+            return []
+    return ["no-node-fits-the-drill-pod"]
+
+
+def check_sops_records(records, stopped_sha):
+    """The exact three SOPS records, each `commit:blob`, at the verified stopped revision."""
+    bad = []
+    if not isinstance(records, dict) or set(records) != set(SOPS_FILES):
+        return ["sops-records-not-exactly-three"]
+    for name, rec in records.items():
+        commit, _, blob = str(rec).partition(":")
+        if not (SHA_RE.match(commit) and SHA_RE.match(blob)):
+            bad.append("sops-record-malformed:" + name)
+        elif stopped_sha and commit != stopped_sha:
+            bad.append("sops-record-not-at-stopped-revision:" + name)
+    return sorted(set(bad))
+
+
+_DIGEST_REF = re.compile(r"^[a-z0-9./_-]+(?::[A-Za-z0-9._-]+)?@sha256:[0-9a-f]{64}$")
+_ART = ("pg.age", "control.age", "customers.age")
+
+
+def validate_manifest(m):
+    """The complete schema of the decrypted manifest, before ANY field is used."""
+    bad = []
+    if not isinstance(m, dict):
+        return ["manifest-not-an-object"]
+    try:
+        validate_stamp(m.get("stamp"))
+    except Refusal:
+        bad.append("manifest-stamp")
+    if not AGE_RE.match(str(m.get("recipient", ""))):
+        bad.append("manifest-recipient")
+    arts = m.get("artifacts")
+    if not isinstance(arts, dict) or set(arts) != set(_ART):
+        bad.append("manifest-artifacts")
+    else:
+        for rec in arts.values():
+            ok = (isinstance(rec, dict) and re.match(r"^[0-9a-f]{64}$", str(rec.get("sha256", ""))) and
+                  re.match(r"^[0-9a-f]{64}$", str(rec.get("plain_sha256", ""))) and
+                  all(isinstance(rec.get(k), int) and rec[k] >= 0 for k in ("bytes", "plain_bytes")))
+            if not ok:
+                bad.append("manifest-artifact-record")
+    for key in ("cnpg_image", "app_image", "keycloak_image"):
+        if not _DIGEST_REF.match(str(m.get(key, ""))):
+            bad.append("manifest-image:" + key)
+    inv = m.get("inventory")
+    if not isinstance(inv, dict) or set(inv) != {"control", "customers"} or not all(isinstance(v, list) for v in inv.values()):
+        bad.append("manifest-inventory")
+    if not isinstance(m.get("dbs"), dict) or not isinstance(m.get("expected_workspaces"), list):
+        bad.append("manifest-databases")
+    pg = m.get("pg")
+    if not isinstance(pg, dict) or not {"realms", "clients", "redirects", "brokers", "counts"} <= set(pg):
+        bad.append("manifest-pg")
+    base = m.get("baseline")
+    if not isinstance(base, dict) or not base.get("cluster"):
+        bad.append("manifest-baseline")
+    sops = m.get("sops")
+    if not isinstance(sops, dict) or set(sops) != set(SOPS_FILES):
+        bad.append("manifest-sops")
+    else:
+        bad += check_sops_records(sops, None)
+    return sorted(set(bad))
+
+
+def check_kubeconfig(view):
+    """The minified kubeconfig (`kubectl config view --minify -o json`): a verified HTTPS API server only."""
+    try:
+        cluster = view["clusters"][0]["cluster"]
+    except (KeyError, IndexError, TypeError):
+        return ["kubeconfig-unreadable"]
+    bad = []
+    if not str(cluster.get("server", "")).startswith("https://"):
+        bad.append("kubeconfig-not-https")
+    if cluster.get("insecure-skip-tls-verify"):
+        bad.append("kubeconfig-tls-verification-disabled")
+    return bad
+
+
+PROBE_TARGETS = ("live-identity", "apiserver", "dns-tcp", "public", "dns-udp")
+
+
+def isolation_verdicts(data, control, data_rc, control_rc):
+    """PASS/FAIL/INCONCLUSIVE lines from the probe run inside the gated data pod and inside a control pod that policy allows
+    to reach the same targets. A timeout is a denial ONLY where the control reached the target (positive control); a failed
+    probe exec, a missing loopback control or an unreachable target is INCONCLUSIVE, never a pass."""
+    def parse(text):
+        return {p[0]: p[1] for p in (ln.split() for ln in text.splitlines()) if len(p) == 2}
+
+    d, c = parse(data), parse(control)
+    out = []
+    ok_probe = data_rc == 0 and control_rc == 0 and d.get("control-loopback") == "PASS" and c.get("control-loopback") == "PASS"
+    out.append("%s isolation:probes-ran" % ("PASS" if ok_probe else "INCONCLUSIVE"))
+    for t in PROBE_TARGETS:
+        if not ok_probe or c.get(t) != "OPEN":
+            verdict = "INCONCLUSIVE"  # no positive control: a timeout could be anything
+        elif d.get(t) == "BLOCKED":
+            verdict = "PASS"
+        elif d.get(t) in ("OPEN", "REACHED"):
+            verdict = "FAIL"
+        else:
+            verdict = "INCONCLUSIVE"
+        out.append("%s isolation:%s" % (verdict, t))
+    return out

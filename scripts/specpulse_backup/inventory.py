@@ -34,12 +34,18 @@ def inventory(root):
             rel = os.path.relpath(full, root)
             st = os.lstat(full)
             entry = {"p": rel, "m": stat.S_IMODE(st.st_mode), "u": st.st_uid, "g": st.st_gid}
+            try:  # extended attributes (POSIX ACLs are system.posix_acl_* xattrs): recorded by NAME, compared after restore
+                entry["x"] = sorted(os.listxattr(full, follow_symlinks=False))
+            except (OSError, AttributeError):
+                entry["x"] = []
             if stat.S_ISDIR(st.st_mode):
                 entry["t"] = "d"
             elif stat.S_ISLNK(st.st_mode):
                 entry["t"], entry["l"] = "l", os.readlink(full)
             elif stat.S_ISREG(st.st_mode):
                 entry["t"], entry["s"], entry["h"] = "f", st.st_size, _hash(full)
+                if st.st_nlink > 1:
+                    entry["t"] = "x"  # a hard link: GNU tar would encode a hard-link member, which the drill rejects
             else:
                 entry["t"] = "x"  # special file: the capture refuses these
             out.append(entry)
