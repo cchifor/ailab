@@ -1,0 +1,46 @@
+# The install Job's grants on top of the identity layer's default deny. NetworkPolicy grants are additive: the
+# identity layer admits nobody to Keycloak, this layer adds the Job's pods and nothing else.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: identity-from-install
+  namespace: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: identity
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: specpulse-install
+      ports:
+        - { protocol: TCP, port: 8080 }
+---
+# The installer talks to http://identity:8080 (hardcoded in the stack) and nothing else. No ingress.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: specpulse-install
+  namespace: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: specpulse-install
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: identity
+      ports:
+        - { protocol: TCP, port: 8080 }

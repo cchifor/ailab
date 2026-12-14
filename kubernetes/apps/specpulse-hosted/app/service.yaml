@@ -1,0 +1,14 @@
+# The app pod's only port. Nothing is admitted to it yet (networkpolicies.yaml); the edge proxy is phase 3.
+apiVersion: v1
+kind: Service
+metadata:
+  name: specpulse-hosted
+  namespace: specpulse-hosted
+  labels:
+    app.kubernetes.io/name: specpulse-hosted
+    app.kubernetes.io/part-of: specpulse-hosted
+spec:
+  selector:
+    app.kubernetes.io/name: specpulse-hosted
+  ports:
+    - { name: http, port: 8000, targetPort: http, protocol: TCP }

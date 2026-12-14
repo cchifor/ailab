@@ -1,0 +1,33 @@
+# Stored data: pruning is disabled, and qnap-iscsi is Retain, so a deleted claim leaves its LUN behind (inventory it,
+# do not orphan it: docs/runbooks/specpulse-hosted.md). RWO: the pod is Recreate, never two at once.
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: control
+  namespace: specpulse-hosted
+  labels:
+    app.kubernetes.io/part-of: specpulse-hosted
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: qnap-iscsi
+  resources:
+    requests:
+      storage: 1Gi # /control: the identity registry (SQLite), shared by web and provision
+---
+apiVersion: v1
+kind: PersistentVolumeClaim
+metadata:
+  name: customers
+  namespace: specpulse-hosted
+  labels:
+    app.kubernetes.io/part-of: specpulse-hosted
+  annotations:
+    kustomize.toolkit.fluxcd.io/prune: disabled
+spec:
+  accessModes: [ReadWriteOnce]
+  storageClassName: qnap-iscsi
+  resources:
+    requests:
+      storage: 20Gi # /data: one workspace directory per customer; web only

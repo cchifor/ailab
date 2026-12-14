@@ -4,6 +4,345 @@ Plan: `plans/2026-12-14-specpulse-hosted-signin.md`. Manifests: `kubernetes/apps
 Kustomization `specpulse-hosted-identity`). Namespace `specpulse-hosted`, CNPG cluster `sp-identity-pg` (2 instances,
 10 Gi data+WAL on `qnap-iscsi`, `max_slot_wal_keep_size: 1GB`). Context: `kubectl --context admin@ai -n specpulse-hosted`.
 
+## Layers and rollout order
+
+Flux Kustomizations, each `dependsOn` the previous with `wait: true`: `specpulse-hosted-identity` (namespace, policies,
+CNPG, Keycloak) -> `specpulse-hosted-install` (the generated keys, Job `install-rN`; Flux waits for the Job to
+complete) -> `specpulse-hosted-app` (Google Secret, PVCs, Service, Deployment `specpulse-hosted` with `web` and
+`provision`). No ingress exists: nothing is admitted to the app pod, and Keycloak's 8080 is admitted only to the install
+Job and the app pod. The retirement commit (below) is merged by hand AFTER the Job has succeeded AND the pre-retirement
+checks pass.
+
+Secrets (never printed, never regenerated; names only): `specpulse-hosted-install` (`install`, identity layer),
+`specpulse-hosted-keys` (`policy`, `clients`, `root`, `provision`, install layer), `specpulse-hosted-google`
+(`google_id`, `google_secret`, app layer). All three are prune-disabled. Replacing `root` breaks encrypted data and
+sessions; replacing `clients` changes derived client secrets and realm ownership markers: rotation is its own reviewed
+runbook.
+
+**A policy or Google credential change needs a restart that a mounted-Secret update does not do** (the processes read
+the files once at start). So the Deployment's pod template carries `ailab.io/config-revision` (a plain counter,
+`app/deployment.yaml`): **bump it in the SAME commit** as any edit to `specpulse-hosted-keys` (policy) or
+`specpulse-hosted-google`. Flux then rolls `web` and `provision` together even if nobody restarts anything by hand. A
+manual `rollout restart` is only a stopgap: Flux reverts it to the template (one rollout becomes two).
+`scripts/tests/test_specpulse_hosted_phase2.py` checks that the annotation exists; it cannot see that you bumped it.
+
+## Phase 2 rollout checklist (run live, in this order)
+
+All commands use `kubectl --context admin@ai -n specpulse-hosted` (written `K` below). Record the results in the PR.
+
+1. **Fresh start, both containers at once** (first start on empty `control`: concurrent registry initialisation, WAL
+   locks): `K get pods -w` until the app pod is 2/2 Ready; then
+   `K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*].status.containerStatuses[*]}{.name}={.restartCount}{"\n"}{end}'`
+   shows `web=0` and `provision=0`; `K logs deploy/specpulse-hosted -c provision` and `-c web` contain no
+   `Hosted service unavailable`. `K get job` shows the installer `Complete`.
+2. **Forged forwarded headers from the app pod change nothing (plan D4).** The provision container has python and is
+   admitted to `identity:8080`:
+
+   ```sh
+   K exec -i deploy/specpulse-hosted -c provision -- python - <<'PY'
+   import json, urllib.request as u
+   H = {"X-Forwarded-Host": "evil.example", "X-Forwarded-Proto": "http", "X-Forwarded-Port": "1",
+        "X-Forwarded-For": "203.0.113.9", "Forwarded": "host=evil.example;proto=http"}
+   for realm in ("master", "sp-login"):
+       d = json.load(u.urlopen(u.Request(f"http://identity:8080/realms/{realm}/.well-known/openid-configuration", headers=H), timeout=10))
+       print(realm, d["issuer"], d["authorization_endpoint"])
+   PY
+   ```
+
+   Both lines show `https://auth.specpulse.ai/...` and nothing containing `evil.example`; the same output without the
+   headers. (`sp-login` exists once the worker has started.) The redirect URIs are unchanged: pre-retirement check 2.
+3. **Pre-retirement checks** (below), then merge the retirement commit, then the same checks again after Keycloak restarts.
+4. **One controlled reschedule, data persists.** Write a unique, non-secret sentinel into both volumes first (the web
+   container runs as uid 10001 and mounts both; the stack never lists `/control` or `/data` itself: the registry is
+   the one file `/control/identity.db`, and workspaces are reached only by their validated `sp-<32 hex>` name under
+   `/data/workspaces`, so a stray dotfile at either root is inert):
+
+   ```sh
+   ID=$(python -c "import uuid;print(uuid.uuid4())")
+   K exec deploy/specpulse-hosted -c web -- sh -c "echo $ID > /control/.ailab-sentinel && echo $ID > /data/.ailab-sentinel"
+   ```
+
+   Then record
+   `K exec deploy/specpulse-hosted -c provision -- python -c "import sqlite3;db=sqlite3.connect('file:/control/identity.db?mode=ro',uri=True);print(db.execute('select count(*) from customers').fetchone(), db.execute('select stage,count(*) from members group by stage').fetchall())"`;
+   `K delete pod -l app.kubernetes.io/name=specpulse-hosted`; wait for 2/2 Ready (the RWO volumes reattach, Recreate);
+   the same query prints the same result; restart counts are 0 again; `K get pvc` shows both `Bound`; both sentinels
+   survived and match, then delete them:
+
+   ```sh
+   K exec deploy/specpulse-hosted -c web -- sh -c "cat /control/.ailab-sentinel /data/.ailab-sentinel"   # two lines, both $ID
+   K exec deploy/specpulse-hosted -c web -- rm -f /control/.ailab-sentinel /data/.ailab-sentinel
+   ```
+5. **Owner-only modes after the remount.** Two parts. First the mount roots, which are the filesystem's and the
+   fsGroup's, not the app's:
+
+   ```sh
+   K exec deploy/specpulse-hosted -c web -- stat -c '%a %u:%g %n' /data /control
+   ```
+
+   Expected exactly `2770 0:10001 /data` and `2770 0:10001 /control` (group 10001 with setgid, from `fsGroup`).
+   `lost+found` on the volume, if present, is root-owned and ignored. Then everything the app created, audited by a
+   command that prints ONLY violations, so empty output is the pass:
+
+   ```sh
+   K exec deploy/specpulse-hosted -c web -- find /data /control -mindepth 1 \
+     \( -path /data/lost+found -o -path /control/lost+found \) -prune -o \
+     \( \( -type d ! -perm 2700 ! -perm 0700 \) -o \( -type f ! -perm 0600 \) -o \( ! -type d ! -type f \) \
+        -o ! -uid 10001 -o ! -gid 10001 \) -printf '%m %u:%g %y %p\n'
+   ```
+
+   Pass condition: every app-owned directory (`/data/home`, `/data/workspaces`, each workspace directory) is `2700` or
+   `0700` and owned `10001:10001` (the setgid bit is inherited from the root and expected); every app-owned file
+   (`identity.db`, `app.db`, `seats.toml`, the `api-key` file, credential files) is `0600` and owned `10001:10001`;
+   anything else printed is a STOP. The closed policy admits no customer, so no `/data/workspaces/<realm>` exists yet:
+   repeat both parts on the first real workspace of the phase 3 test before accepting it.
+
+## Pre-retirement checks (before the retirement commit, and again after it)
+
+Job success and pod readiness do not prove the bootstrap client is gone: the installer accepts a 401 for `sp-install`
+and then checks the worker's grant. Verify each independently. None of these prints a credential.
+
+1. **`sp-install` is absent (primary proof, no secret involved).** A read-only count on the CNPG primary over its local
+   socket. Read the primary first, and look at the schema before trusting the query (Keycloak 26 creates lower-case
+   `client(client_id, realm_id)` and `realm(id, name)` through Liquibase):
+
+   ```sh
+   P=$(K get cluster sp-identity-pg -o jsonpath='{.status.currentPrimary}')
+   K exec $P -c postgres -- psql -U postgres -d identity -c '\d client' | grep -E 'client_id|realm_id'
+   K exec $P -c postgres -- psql -U postgres -d identity -Atc "select count(*) from client c join realm r on r.id = c.realm_id where r.name = 'master' and c.client_id = 'sp-install';"
+   K exec $P -c postgres -- psql -U postgres -d identity -Atc "select count(*) from client c join realm r on r.id = c.realm_id where r.name = 'master' and c.client_id = 'sp-provision';"
+   ```
+
+   Expected `0` for `sp-install` and `1` for `sp-provision`. Anything else: STOP, do not retire.
+   Secondary check, **token rejection** (it also proves the credential no longer works): a one-off pod labelled as the
+   installer (so it gets exactly the installer's policy: DNS and `identity:8080`) presents the install credential and
+   prints only the HTTP status:
+
+   ```sh
+   IMG=$(K get deploy specpulse-hosted -o jsonpath='{.spec.template.spec.containers[?(@.name=="web")].image}')
+   cat <<'YAML' | sed "s|IMAGE_FROM_LIVE|$IMG|" | K apply -f -
+   apiVersion: v1
+   kind: Pod
+   metadata: {name: install-check, labels: {app.kubernetes.io/name: specpulse-install}}
+   spec:
+     restartPolicy: Never
+     automountServiceAccountToken: false
+     securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, fsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+     containers:
+       - name: check
+         image: IMAGE_FROM_LIVE
+         command: ["python", "-c"]
+         args:
+           - |
+             import urllib.request as u, urllib.parse as p, urllib.error as e
+             s = open("/run/secrets/install").read().strip()
+             d = p.urlencode({"grant_type": "client_credentials", "client_id": "sp-install", "client_secret": s}).encode()
+             try:
+                 print("status", u.urlopen("http://identity:8080/realms/master/protocol/openid-connect/token", d, timeout=10).status)
+             except e.HTTPError as x:
+                 print("status", x.code)
+         securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+         volumeMounts: [{name: s, mountPath: /run/secrets, readOnly: true}]
+     volumes:
+       - name: s
+         projected: {defaultMode: 288, sources: [{secret: {name: specpulse-hosted-install, items: [{key: install, path: install}]}}]}
+   YAML
+   K wait --for=jsonpath='{.status.phase}'=Succeeded pod/install-check --timeout=120s; K logs install-check; K delete pod install-check
+   ```
+
+   Expected `status 401` (a `200` means `sp-install` still exists: STOP, do not retire). A 401 alone is not proof of
+   absence (a client with another secret also answers 401): the SQL count above is.
+2. **`sp-provision` exists and holds `create-realm`; `sp-login` has the broker, the app client and the exact callback:**
+
+   ```sh
+   K exec -i deploy/specpulse-hosted -c provision -- python - <<'PY'
+   import base64, json, urllib.parse as p, urllib.request as u
+   B = "http://identity:8080"
+   s = open("/run/secrets/provision").read().strip()
+   d = p.urlencode({"grant_type": "client_credentials", "client_id": "sp-provision", "client_secret": s}).encode()
+   tok = json.load(u.urlopen(B + "/realms/master/protocol/openid-connect/token", d, timeout=10))["access_token"]
+   claims = json.loads(base64.urlsafe_b64decode(tok.split(".")[1] + "=="))
+   print("create-realm:", "create-realm" in claims.get("realm_access", {}).get("roles", []))
+   def get(path):
+       return json.load(u.urlopen(u.Request(B + "/admin/realms" + path, headers={"Authorization": "Bearer " + tok}), timeout=10))
+   idp = get("/sp-login/identity-provider/instances/google")
+   print("broker google enabled:", idp["enabled"], "clientId length:", len(idp["config"]["clientId"]))
+   for c in get("/sp-login/clients"):
+       if not c["clientId"].startswith(("account", "admin-cli", "broker", "realm-management", "security-admin-console")):
+           print("client", c["clientId"], c["redirectUris"], c["redirectUris"] == ["https://specpulse.ai/auth/callback"])
+   PY
+   ```
+
+   Expected: `create-realm: True`, the broker enabled with a clientId length of 72, and exactly one app client whose
+   redirect list is `['https://specpulse.ai/auth/callback']` (`True`). Also confirm in the Google console that the one
+   redirect URI is `https://auth.specpulse.ai/realms/sp-login/broker/google/endpoint`.
+3. Merge the retirement commit; Keycloak restarts; repeat 1 and 2. `sp-install` must still answer `401` (it is not
+   recreated), and `create-realm` and the `sp-login` output are unchanged.
+
+## Empty-database bootstrap (rebuild from current Git)
+
+Current Git no longer carries `KC_BOOTSTRAP_ADMIN_*` (the retirement commit removed it), and Keycloak creates its
+bootstrap client only on the FIRST start against an empty database: a start without the variables initialises `master`
+with no `sp-install`, and adding the variables afterwards does nothing.
+
+**This is for an empty identity database only.** If the `control` or `customers` volumes still hold data, the registry
+maps customers to realms that the empty database does not have: that is a restore of the matched set (phase 2.5), not
+this procedure. Do not point retained volumes at a freshly initialised Keycloak.
+
+**First-start gate.** The reverted manifest must already be what Flux reconciles BEFORE Keycloak can first start on the
+empty database:
+
+1. Open and merge the PR that reverts the retirement commit (one commit, only `keycloak.yaml`: it restores
+   `KC_BOOTSTRAP_ADMIN_*` and `KC_LOG_LEVEL=info`). Confirm Flux has it:
+   `kubectl --context admin@ai -n flux-system get kustomization specpulse-hosted-identity -o jsonpath='{.status.lastAppliedRevision}'`
+   names the merge commit, and `K get deploy identity -o yaml | grep KC_BOOTSTRAP_ADMIN_CLIENT_ID` finds it. While
+   rebuilding, keep Keycloak at zero replicas in Git (below) until this is true and the database is empty.
+2. Only then let Keycloak start (replicas back to 1), and watch the first start: `K logs deploy/identity` shows the
+   migration and no error.
+3. Bump the Job: rename `install-r1` to `install-r2` in `kubernetes/apps/specpulse-hosted/install/job.yaml` (reviewed
+   commit; the force annotation replaces an edited immutable Job, so never edit `install-r1` in place). The keys and
+   the install credential are the ORIGINAL ones: an interrupted install is retried with them only.
+4. `K get job` until `install-r2` is `Complete`.
+5. If the app pod was scaled down for the rebuild or the reset, restore it to 1 replica by a commit (resume order in
+   "Maintenance scale-down"), wait for 2/2 Ready, and wait for the worker to create `sp-login`
+   (`K exec $P -c postgres -- psql -U postgres -d identity -Atc "select count(*) from realm where name='sp-login'"`
+   becomes `1`; the worker needs the app pod up). Only then run the pre-retirement checks; then re-apply the retirement
+   commit.
+
+**Already initialised without `sp-install`** (Keycloak started from retired Git on the empty database; check 1 cannot
+run because no install client exists, and the Job fails on 401): confirm the database holds nothing of value
+(`K exec <primary> -c postgres -- psql -U postgres -d identity -c "select name from realm"` lists only `master`, no
+`sp-` realm), then reset it. Scale Keycloak to 0 in Git (see "Maintenance scale-down"), then:
+
+```sh
+K exec <primary> -c postgres -- psql -U postgres -d identity -c "DROP SCHEMA public CASCADE; CREATE SCHEMA public AUTHORIZATION identity;"
+```
+
+and continue at step 1 above (the revert must be in Git before Keycloak is scaled back up; after the replacement Job
+completes, steps 4 and 5 apply: the app returns to 1 replica by a commit and `sp-login` must exist before any check). If a real realm exists,
+stop: that is a recovery decision for the owner, not a reset.
+
+## Maintenance scale-down (how Flux is kept from undoing it)
+
+A `kubectl scale` is reverted by the next reconciliation. Do it in Git, in this order, each as its own reviewed commit
+that Flux applies and you verify (`K get pods`):
+
+1. `replicas: 0` on `Deployment/specpulse-hosted` (`app/deployment.yaml`): nothing may be mid-provisioning.
+2. `replicas: 0` on `Deployment/identity` (`identity/keycloak.yaml`).
+
+Resume in the reverse order, again by commit: `identity` to 1 and wait for Ready (`K rollout status deploy/identity`),
+then `specpulse-hosted` to 1 and wait for 2/2 Ready. Do NOT use `suspend: true` for this: a suspended Kustomization
+ignores later replica changes in Git. Keep the window short; the install layer's Job is untouched.
+
+## Keycloak administration
+
+After the installer runs no human administrator exists: `sp-install` is deleted, `sp-provision` can only create
+realms and manage the ones it made. The console is reached only through a private path, never a public host (the
+master realm and `/admin` are never routed).
+
+**Boundary.** The install Job and the app pod are admitted to the WHOLE 8080 listener, master realm and admin REST API
+included, and `sp-provision`'s power is limited by Keycloak's roles alone. The boundary is the NetworkPolicy set
+(Keycloak ingress from exactly those two pods) plus who can create pods in this namespace.
+
+**No admin console in phase 2.** Phase 2 does not set `KC_HOSTNAME_ADMIN`. The console's login runs at the frontend
+authority `https://auth.specpulse.ai` (confirmed against Keycloak 26.7.5), which phase 2 does not serve, so a
+port-forward cannot complete a console login. The console path is decided and tested in PHASE 3, once
+`auth.specpulse.ai` resolves privately with a valid certificate: the estate Keycloak's pattern, `KC_HOSTNAME_ADMIN` on an
+admin-tier private host with the login at the frontend authority (`docs/runbooks/keycloak.md`).
+
+**There is NO administrator after install.** `install-rN` deletes `sp-install` as part of its run, so from the Job's
+completion onward no administrator exists until the offline `bootstrap-admin` recovery below has been run. That
+recovery is the ONLY administration path in phase 2; the console is phase 3.
+
+**No secret in any argv.** Nowhere in this runbook is a secret expanded into a command's arguments, inside a pod
+included (`--secret "$VAR"` lands in `/proc/<pid>/cmdline`). Where a credential is unavoidable it is read from a
+mounted file or sent in an HTTP body built from a file, as the pre-retirement token-rejection check does, or typed at a
+prompt on an attached terminal, as the recovery does.
+
+### Administrator recovery: `kc.sh bootstrap-admin` (offline)
+
+`bootstrap-admin` requires every Keycloak node to be stopped, so the PRIMARY procedure is an isolated one-off pod with
+the server scaled to zero. It is how the first human administrator is created after install (always) and how a lost
+one is replaced.
+
+1. Maintenance scale-down (above): the app pod, then `identity`, to 0 replicas by commits. Verify no Keycloak pod runs:
+   `K get pods -l app.kubernetes.io/name=identity` is empty.
+2. Run the one-off pod. It keeps the pinned image, the database settings and a restricted security context. Its label
+   `app.kubernetes.io/name: identity` gives it the Keycloak pod's policy (DNS, the database, nothing inbound); the
+   Service `identity` selects the same label, so it stays unused while nothing else runs. The command prompts for the
+   password on the attached terminal (never an argument, never printed):
+
+   ```sh
+   IMG=$(K get deploy identity -o jsonpath='{.spec.template.spec.containers[?(@.name=="keycloak")].image}')
+   cat <<'YAML' | sed "s|IMAGE_FROM_LIVE|$IMG|" | K apply -f -
+   apiVersion: v1
+   kind: Pod
+   metadata: {name: kc-bootstrap-admin, labels: {app.kubernetes.io/name: identity}}
+   spec:
+     restartPolicy: Never
+     automountServiceAccountToken: false
+     securityContext: {runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
+     containers:
+       - name: kc
+         image: IMAGE_FROM_LIVE
+         args: ["bootstrap-admin", "user", "--username", "tmp-admin"]
+         stdin: true
+         tty: true
+         env:
+           - {name: KC_DB, value: postgres}
+           - {name: KC_DB_URL, value: "jdbc:postgresql://sp-identity-pg-rw:5432/identity"}
+           - {name: KC_DB_USERNAME, value: identity}
+           - name: KC_DB_PASSWORD
+             valueFrom: {secretKeyRef: {name: sp-identity-pg-app, key: password}}
+           - {name: KC_HOSTNAME, value: "https://auth.specpulse.ai"}
+         securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, runAsNonRoot: true, runAsUser: 1000, seccompProfile: {type: RuntimeDefault}}
+         resources: {requests: {cpu: 250m, memory: 512Mi}, limits: {memory: 1Gi}}
+         volumeMounts: [{name: tmp, mountPath: /tmp}]
+     volumes: [{name: tmp, emptyDir: {}}]
+   YAML
+   K attach -it kc-bootstrap-admin      # enter the password twice when asked
+   K get pod kc-bootstrap-admin -o jsonpath='{.status.containerStatuses[0].state.terminated.exitCode}'   # 0
+   K delete pod kc-bootstrap-admin
+   ```
+3. Resume (above): `identity` first and wait for Ready (this restart is what makes the new account usable: restart
+   Keycloak explicitly even if nothing seemed to change), then the app pod.
+4. `tmp-admin` is the account the phase 3 console will use: there is no console in phase 2, and the master realm
+   is reachable only from the install Job and the app pod. At the phase 3 console create the permanent
+   MFA-protected operator, sign in as it, and delete `tmp-admin`. Not yet proven live.
+
+## Monitoring: stalled provisioning
+
+The worker catches reconciliation errors and keeps running, so readiness cannot see a stalled queue. The stack
+logs almost nothing (logging is disabled in-process) and emits exactly these stderr lines: `Provisioning deferred
+<ExceptionType>` (provision container), `Workspace polling deferred <Type>` and `Workspace tick failed <Type>` (web),
+`Hosted service unavailable <Type>` (a crash). Cadence: a failing enrollment is pushed back 30 seconds (`retry_after`)
+and retried then; the 2-second sleep belongs to the outer loop that prints the line. So expect at most one
+`Provisioning deferred` line per failed attempt (about one per 30 s per stuck enrollment, more with several), and NO line
+while every enrollment is waiting out its 30 s: silence does not prove progress. The stack exports no metrics (only
+`/healthz`), and the stages live in a SQLite file on a volume only the app pod can read.
+
+Chosen mechanism: log-based, on the container logs Alloy already ships to Loki (`{namespace="specpulse-hosted",
+container="provision"} |= "Provisioning deferred"`). Why not a metric: scraping needs an ingress grant to the app pod
+(the phase 2 contract is that it has none), and an exporter would add code and a second reader of the registry.
+
+**Not wired in the phase 2 PR, and a GATE BEFORE PHASE 4 (public):** the estate has no Loki ruler and Alloy's pipeline
+has no `stage.metrics`; either is a cluster-wide change (Alloy is a DaemonSet), so the stalled-provisioning alert is a
+separate PR that must merge before `publish: true`. Until then, check by hand after any Keycloak or Google incident
+and before any sign-in test:
+
+```sh
+kubectl -n specpulse-hosted logs deploy/specpulse-hosted -c provision --tail=100 | grep "Provisioning deferred"
+```
+
+and read the enrollment stages from inside the pod (the registry is SQLite on `/control`; read-only, never edit):
+
+```sh
+kubectl -n specpulse-hosted exec deploy/specpulse-hosted -c provision -- python -c \
+  "import sqlite3;print(sqlite3.connect('file:/control/identity.db?mode=ro',uri=True).execute('select stage,count(*) from members group by stage').fetchall())"
+```
+
+Healthy is every row `ready` or `disabled` (both are valid stages: `disabled` is a deliberately disabled membership).
+`reserved` or `linked` that stays past a few minutes means the worker is stuck.
+
 ## Replication alert / failed standby
 
 Nothing re-clones this cluster automatically (the `cnpg-lost-slot-reclone` CronJob targets `infra-pg` only), and a

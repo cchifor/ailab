@@ -31,3 +31,50 @@ spec:
     provider: sops
     secretRef:
       name: sops-age
+---
+# Phase 2a: the generated keys, the install Job's grants and the Job. `wait: true` waits for the Job to complete, so
+# `specpulse-hosted-app` never starts before Keycloak holds sp-provision. A re-run is a new Job name (install-rN).
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: specpulse-hosted-install
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 20m # the Job's activeDeadlineSeconds is 900s: Flux must outlast it to report a terminal Job (5m margin)
+  dependsOn:
+    - name: specpulse-hosted-identity
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/specpulse-hosted/install
+  prune: true # the keys Secret carries the prune-disabled annotation; an old install-rN Job is meant to be pruned
+  wait: true
+  decryption:
+    provider: sops
+    secretRef:
+      name: sops-age
+---
+# Phase 2b: the app (web + provision), its PVCs, Service and policies. The PVCs and the keys are prune-disabled.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: specpulse-hosted-app
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 20m # above the Deployment's progressDeadlineSeconds (900s): two qnap-iscsi volumes, the image pull, first start
+  dependsOn:
+    - name: specpulse-hosted-install
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/specpulse-hosted/app
+  prune: true
+  wait: true
+  decryption:
+    provider: sops
+    secretRef:
+      name: sops-age

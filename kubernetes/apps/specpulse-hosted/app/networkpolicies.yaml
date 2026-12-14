@@ -1,0 +1,71 @@
+# The app pod's grants on top of the identity layer's default deny. Ingress: NOBODY (the edge proxy is phase 3).
+# Egress: DNS, Keycloak's private Service, and the Internet for tenant-set repositories and model endpoints, with the
+# private, link-local, tailnet and special-purpose ranges excepted (as the identity pods; apps/dsh/networkpolicy.yaml
+# has the reasoning). IPv4 only on purpose: v6 egress stays default-denied. Port 443 only.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: specpulse-hosted
+  namespace: specpulse-hosted
+  labels:
+    app.kubernetes.io/name: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: specpulse-hosted
+  policyTypes: [Ingress, Egress]
+  ingress: []
+  egress:
+    - to:
+        - namespaceSelector:
+            matchLabels:
+              kubernetes.io/metadata.name: kube-system
+      ports:
+        - { protocol: UDP, port: 53 }
+        - { protocol: TCP, port: 53 }
+    - to:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: identity
+      ports:
+        - { protocol: TCP, port: 8080 }
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except:
+              - 10.0.0.0/8
+              - 172.16.0.0/12
+              - 192.168.0.0/16
+              - 169.254.0.0/16
+              - 127.0.0.0/8
+              - 100.64.0.0/10 # CGNAT = Tailscale
+              - 0.0.0.0/8
+              - 224.0.0.0/4 # multicast
+              - 240.0.0.0/4 # reserved
+              - 198.18.0.0/15 # benchmarking (RFC 2544)
+      ports:
+        - { protocol: TCP, port: 443 }
+---
+# Keycloak's 8080 from the app pod. Only the provision container's realm administration uses the private Service
+# (http://identity:8080). The web container's token exchange and JWKS fetch use the PUBLIC authority
+# (https://auth.specpulse.ai, hosted/oidc.py), so web still needs the trusted HTTPS route to the authority that
+# phase 3 adds (hostAliases plus egress to the edge proxy); nothing here provides it. This grant admits the pod to the
+# WHOLE 8080 listener, master realm and admin REST API included. Added here, not in the identity layer, so a later
+# layer's grant never has to exist before its pod does.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: identity-from-app
+  namespace: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: identity
+  policyTypes: [Ingress]
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: specpulse-hosted
+      ports:
+        - { protocol: TCP, port: 8080 }
