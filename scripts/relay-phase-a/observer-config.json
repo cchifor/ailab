@@ -162,6 +162,11 @@
     "release": "v0.22.2",
     "imageDigest": "sha256:75fb777db3e3d4cdc3f02eb2652138d2f488d3f0c98bfbaac0aa335a3653f31a",
     "source": "bb75f885a4d93e8cd92eb9ff0ec6f64dced22de2"
+   },
+   {
+    "release": "v0.22.3",
+    "imageDigest": "sha256:fe88cfa59c7f3923fd88141c9270c8c61a518da3f87a7ff348a04b563d36001e",
+    "source": "bb0828ee15409d55af03457a6553f7ded276ecd3"
    }
   ]
  },
