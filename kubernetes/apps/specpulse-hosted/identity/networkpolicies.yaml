@@ -13,8 +13,9 @@ spec:
 ---
 # Keycloak. Ingress 8080 from NOBODY yet (so nothing reaches the bootstrap client); the install Job, the app pod and
 # the edge proxy are admitted by later phases. 9000 is admitted to nobody. Egress: DNS, the database, and the
-# Internet for Google's token, userinfo and JWKS endpoints (everything private and link-local excepted, as the
-# existing specpulse policy).
+# Internet for Google's token, userinfo and JWKS endpoints. The exception list is the estate's special-purpose set
+# (apps/dsh/networkpolicy.yaml), not RFC1918 alone: 100.64.0.0/10 is the tailnet, and a pod reached the subnet router
+# at 100.64.0.1:443 there. IPv4 only on purpose: v6 egress stays default-denied.
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
@@ -50,6 +51,12 @@ spec:
               - 172.16.0.0/12
               - 192.168.0.0/16
               - 169.254.0.0/16
+              - 127.0.0.0/8
+              - 100.64.0.0/10 # CGNAT = Tailscale (see above)
+              - 0.0.0.0/8
+              - 224.0.0.0/4 # multicast
+              - 240.0.0.0/4 # reserved
+              - 198.18.0.0/15 # benchmarking (RFC 2544)
       ports:
         - { protocol: TCP, port: 443 }
 ---
