@@ -135,8 +135,10 @@ The registry had three limits:
   - `cluster_access` still only admits the pod CIDR on the direct listener.
   - `cluster_dns` (needs `cluster_access`) lists the name in `lan-hosts.json` `cluster_hosts`, which the Talos
     modules read. `router` and `relay` carry both, so both Talos plans are unchanged.
-  - A `cluster_access` host without `cluster_dns` is reached only by pods whose `hostAliases` map it to the VIP, and
-    that are granted egress to edge-proxy TCP 8443.
+  - A `cluster_access` host without `cluster_dns` resolves to the VIP only in pods whose `hostAliases` map it there.
+    That is how its callers resolve it, and it is not an access boundary. Any pod that may send to edge-proxy TCP
+    8443 and sends the name is admitted, as for every `cluster_access` host. Hosted SpecPulse's app pod aliases
+    both of its names; its Keycloak pod aliases `auth.specpulse.ai`.
   - `lan-hosts.json` `cluster_access_hosts` lists every cluster-admitted name for `just edge-callers-audit`. The audit
     counts an alias-only name only where a pod aliases it to the VIP.
 - **Certificates.** The direct listener holds one cert-manager Certificate per zone. No other zone's certificate can

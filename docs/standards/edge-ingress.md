@@ -154,8 +154,10 @@ Source trust is decided by the **TCP peer only**, never by a header. There are t
   hosts (not private, no `restricted_paths`): the host must authenticate every request itself.
   **Admission is not resolution.** Hosts with `cluster_dns: true` (`router`, `relay`) are listed as
   `cluster_hosts` in `kubernetes/edge/lan-hosts.json`, which the Talos node host entries read, so every pod
-  resolves them to the VIP. A `cluster_access` host without `cluster_dns` is reached only by pods whose
-  `hostAliases` map it to the VIP. Each caller in a namespace that restricts egress needs a grant to edge-proxy
+  resolves them to the VIP. A `cluster_access` host without `cluster_dns` resolves to the VIP only in pods whose
+  `hostAliases` map it there. That is how its callers resolve it, and it is not an access boundary. Admission is
+  by the pod CIDR, so any pod that may send to edge-proxy and sends the name (SNI and Host) is admitted; the host's
+  own authentication is the boundary. Each caller in a namespace that restricts egress needs a grant to edge-proxy
   TCP 8443. `just edge-callers-audit` checks every name in `cluster_access_hosts`.
 
 The registry (`trusted_sources`, `admin_sources`, `cluster_sources`) holds the lists, and the renderer turns each tier

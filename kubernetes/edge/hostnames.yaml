@@ -22,8 +22,9 @@
 #                 besides the LAN; default false. Only for auth: native, non-access_gated, non-admin hosts
 #                 (no private host, no restricted_paths); the tunnel listener is unaffected (standard 5.3)
 #   cluster_dns   true pins the name to the vip for EVERY pod: listed as cluster_hosts in lan-hosts.json, which
-#                 the Talos node host entries read; default false, needs cluster_access. Without it a
-#                 cluster_access host is reached only by pods that alias it to the vip (hostAliases)
+#                 the Talos node host entries read; default false, needs cluster_access. Without it no node pins
+#                 the name: a pod resolves it to the vip only by its own hostAliases. That is resolution, not
+#                 admission: any pod in the pod CIDR that sends the name to the vip is admitted
 #   lan_dns       the gateway serves a local A record -> vip (set once the LAN smoke passed)
 #   backend       url, or respond for a fixed answer; tls_insecure_skip_verify, tls_ca,
 #                 tls_server_name, host_header; forwarded_port (adds X-Forwarded-Port: 443); no_store
@@ -373,12 +374,14 @@ hosts:
     backend: { respond: "edge-canary ok peer={remote_host}" }
     smoke: { status: 200 }
 
-  # ---- private (LAN admin tier and the owner's VM only), the application's own login ----------
+  # ---- public, zone specpulse.ai, the application's own login (tunnel-only) ----------------------
   # Hosted SpecPulse (plans/2026-12-14-specpulse-hosted-signin.md, D6-D8): the app and its Keycloak, STAGED
-  # unpublished (publish: false: no Cloudflare record, no tunnel route) until phase 4. Meanwhile the LAN tier and
-  # the two specpulse-hosted pods, which alias both names to the vip (hostAliases; cluster_access without
-  # cluster_dns, so no node pins them), reach them on the direct listener; the internet does not. Tunnel-only by
-  # name (render.py TUNNEL_ONLY). Unrelated to `specpulse` (specpulse.chifor.me), the older private deployment.
+  # unpublished (publish: false: no Cloudflare record, no tunnel route) until phase 4. Meanwhile the LAN tier and the
+  # cluster tier reach them on the direct listener; the internet does not. The cluster tier is the whole pod CIDR.
+  # No node pins the names (cluster_access without cluster_dns), so a pod resolves them to the vip only by its own
+  # hostAliases: the app pod aliases both names, the Keycloak pod auth.specpulse.ai. That is how the two callers
+  # resolve them, not an access boundary: both hosts authenticate every request themselves. Tunnel-only by name
+  # (render.py TUNNEL_ONLY). Unrelated to `specpulse` (specpulse.chifor.me), the older private deployment.
   specpulse-ai:
     zone: specpulse.ai
     name: "@"
@@ -387,7 +390,7 @@ hosts:
     publish: false
     auth: native # the app's own sign-in, through auth.specpulse.ai
     access_gated: false
-    cluster_access: true # the app and Keycloak pods (hostAliases to the vip)
+    cluster_access: true # the cluster tier; the app pod resolves the name by hostAliases
     lan_dns: true
     uri_guard: true
     backend: { url: "http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000", forwarded_port: true, no_store: true }
@@ -406,7 +409,7 @@ hosts:
     publish: false
     auth: native # Keycloak; only the sign-in surface of realms sp-login and sp-<32 hex>
     access_gated: false
-    cluster_access: true # the app and Keycloak pods (hostAliases to the vip): discovery, token, certs, userinfo
+    cluster_access: true # the cluster tier; the app and Keycloak pods resolve it by hostAliases: discovery, token, certs, userinfo
     lan_dns: true
     uri_guard: true
     backend: { url: "http://identity.specpulse-hosted.svc.cluster.local:8080", forwarded_port: true, no_store: true }
@@ -428,6 +431,8 @@ hosts:
       - { path: /realms/master/.well-known/openid-configuration, status: 404 }
       - { path: /admin/master/console/, status: 404 }
       - { path: /realms/sp-login/.well-known/openid-configuration, status: 200 }
+
+  # ---- private (LAN admin tier and the owner's VM only), the application's own login ----------
   specpulse:
     exposure: private
     auth: native # specpulse's own login (owner decision 2026-11-26: private, the app's login, no Authelia)
