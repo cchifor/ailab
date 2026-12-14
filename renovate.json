@@ -136,6 +136,12 @@
       "addLabels": ["no-automerge"]
     },
     {
+      "description": "Hosted SpecPulse app (kubernetes/apps/specpulse-hosted/): the specpulse image is a tagless digest pin, moved by hand to a revision whose Publish run, OCI revision label and compose.hosted.yaml were re-read against the plan (plan phase 2 gate), and each role (install, web, provision) must carry the SAME digest. Never proposed by Renovate. Scoped by path, so the standalone specpulse (kustomize images, not read by Renovate) is untouched.",
+      "matchFileNames": ["kubernetes/apps/specpulse-hosted/**"],
+      "matchPackageNames": ["registry.chifor.me/specpulse/specpulse"],
+      "enabled": false
+    },
+    {
       "description": "Keep the sp-identity-pg operand image out of the infra-pg group: its upgrades are its own PRs (see the rule above).",
       "matchFileNames": ["kubernetes/apps/specpulse-hosted/**"],
       "matchPackageNames": ["/^ghcr\\.io\\/cloudnative-pg\\/postgresql(-[a-z0-9]+)?$/"],

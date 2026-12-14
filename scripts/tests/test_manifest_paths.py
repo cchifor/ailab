@@ -118,6 +118,9 @@ EXPECTED_LOCAL_PATHS = frozenset(
         # 2026-12-14 - hosted SpecPulse, phase 1: its own namespace, CNPG cluster and Keycloak, independent of
         # `apps` and `databases` (plans/2026-12-14-specpulse-hosted-signin.md, D3). Added deliberately.
         "./kubernetes/apps/specpulse-hosted/identity",
+        # 2026-12-14 - hosted SpecPulse, phase 2: the install Job (after identity) and the app (after install).
+        "./kubernetes/apps/specpulse-hosted/install",
+        "./kubernetes/apps/specpulse-hosted/app",
     }
 )
 
