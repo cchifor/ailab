@@ -538,7 +538,23 @@ rule's settings) are not in that check: step 3's readback shows them.
 
      Two pods, both `Running` with the commit's revision; the two names route to
      `http://edge-proxy-tunnel.edge.svc.cluster.local:8080`;
-   - then `$K rollout status deploy/cloudflared`. The tunnel listener still answers 404 for both names.
+   - then `$K rollout status deploy/cloudflared`. The tunnel listener still answers 404 for both names;
+   - each connector LOADED the new routes. cloudflared reads its configuration only at start and does not log its
+     ingress rules (checked on 2026.12.0, the pinned version), so the ConfigMap and the annotation do not prove what
+     a connector runs. Each one serves the configuration it runs at `/config` on its metrics port:
+
+     ```sh
+     for p in $($K get pods -l app.kubernetes.io/name=cloudflared -o name); do
+       $K port-forward "$p" 12000:2000 >/dev/null & pf=$!; sleep 2
+       echo "$p $(curl -s http://127.0.0.1:12000/config | jq -c '[.config.ingress[] |
+         select(.hostname == "specpulse.ai" or .hostname == "auth.specpulse.ai") | "\(.hostname) \(.service)"]')"
+       kill "$pf"; wait "$pf" 2>/dev/null
+     done
+     ```
+
+     Each of the two pods prints both names, each to `http://edge-proxy-tunnel.edge.svc.cluster.local:8080`. A pod
+     that prints `[]`, or nothing, runs another configuration: STOP, and find why the revision bump did not replace
+     it.
 2. **Zone settings.** The owner gives the token every permission `specpulse-zone.tf` needs, each `Edit`:
    - on `specpulse.ai`, `Bot Management` (`cloudflare_bot_management.specpulse`; the API's PUT accepts only Bot
      Management Write, not Zone Settings);
