@@ -464,8 +464,12 @@ tunnel` is unchanged) and regenerates `dns-records.json` and the Caddyfile. Merg
 
 **Cloudflare plans in this phase** (steps 2, 5 and 7) are targeted and saved. Run them in
 `kubernetes/infra/cloudflare` of the operator's initialized main checkout, after `python scripts/edge/render.py
---check`. Plan with the step's `-target`s and `-out=<file>`, read `tofu show <file>`, and apply exactly that file
-(`tofu apply <file>`), never a fresh `tofu apply`. Stop if the saved plan holds any change the step does not name.
+--check`, with the module's production inputs exported first: `docs/runbooks/edge-ingress.md`, "Applying" (the
+`TF_VAR_*trueswarm*` inputs, the client secret never printed). Without them the defaults plan changes to the live
+Trueswarm Access resources, and a records plan pulls the Access applications in (`depends_on`). Plan with the
+step's `-target`s and `-out=<file>`, read `tofu show <file>`, and apply exactly that file (`tofu apply <file>`),
+never a fresh `tofu apply`. Stop if the saved plan holds any change the step does not name, unrelated ones included:
+find their cause first.
 
 The zone settings and the records never share a plan. `dns.tf` refuses a `specpulse.ai` record unless the zone's
 settings are already live: Bot Fight Mode and JS detections off, and the three entrypoints of `specpulse-zone.tf`
