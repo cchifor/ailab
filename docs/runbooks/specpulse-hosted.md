@@ -336,8 +336,17 @@ drill. Until the first verified backup, everything created counts as test data, 
 
 **Where the policy lives.** The policy is `policy` (TOML) in the SOPS Secret `specpulse-hosted-keys`,
 `kubernetes/apps/specpulse-hosted/install/specpulse-hosted-keys.sops.yaml`. It is not in the edge registry. Phase 3
-leaves it closed (`personal_limit = 0`, no domains). Opening it is an operator commit: edit the file with `sops` and
+shipped it closed (`personal_limit = 0`, no domains). Changing it is an operator commit: edit the file with `sops` and
 never print it.
+
+**The launch value.** Owner decision, 2026-12-14 ("Activate sign up as well"): personal sign-up opens with the launch.
+Since #2371 the policy is `personal_limit = 25`, with no domains. The owner test below then runs at 25, not at 1 and 2,
+and it must finish before phase 4 publishes the names. Until then the edge itself admits only phase 3 sources, the LAN
+and cluster tiers of `trusted_sources`. Any other source gets the edge's 403, whatever name it found (certificate
+transparency logs the names). Phase 3 step 6 checks that 403 from the WAN address. So this is an access control at
+the edge, not only the absent public DNS. Steps 1
+and 3 (raising the limit) are already done by #2371. Step 4 ("Close") does not apply to the launch: sign-up stays open.
+The checks of step 2, and the revocation path, apply unchanged.
 
 **What "owner only" can mean.** The policy has no per-address allowlist for personal (unmanaged Google) accounts.
 `personal_limit` admits the first N new identities in arrival order. A display name or an email suffix has no effect
