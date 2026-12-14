@@ -677,6 +677,68 @@ class Certificates(unittest.TestCase):
         self.assertEqual(set(m.group(1).split("|")), {z["certificate"] for z in self.reg["zones"].values()})
 
 
+class SmokeOutput(unittest.TestCase):
+    """smoke.py prints no query or fragment of a smoke path or a redirect, and still asserts on the whole value."""
+
+    def run_smoke(self, location, path, contains):
+        import contextlib
+        import io
+        from unittest import mock
+        import smoke
+
+        class Resp:
+            status = 302
+
+            def read(self, n):
+                return b""
+
+            def getheader(self, k):
+                return location if k == "Location" else None
+
+        class Conn:
+            def __init__(self, *a, **kw):
+                pass
+
+            def request(self, *a, **kw):
+                self.path = a[1]
+
+            def getresponse(self):
+                return Resp()
+
+            def close(self):
+                pass
+
+        reg = committed()
+        reg["hosts"] = {"router": dict(reg["hosts"]["router"], smoke=[{"status": 302, "path": path,
+                                                                       "location_contains": contains}])}
+        out = io.StringIO()
+        with mock.patch.object(smoke, "PinnedHTTPS", Conn), mock.patch.object(smoke.render, "load", lambda: reg), \
+                contextlib.redirect_stdout(out):
+            smoke.main(["--insecure"])
+        return out.getvalue()
+
+    def test_no_query_or_fragment_is_printed(self):
+        loc = "https://auth.example/realms/x/protocol/openid-connect/auth?state=SMOKE-STATE-1a2b&code=SMOKE-CODE-3c4d#frag=SMOKE-FRAG-5e6f"
+        out = self.run_smoke(loc, "/auth/ready?token=SMOKE-PATH-7a8b#x=SMOKE-PFRAG-9c0d", "code=SMOKE-CODE-3c4d")
+        for sentinel in ("SMOKE-STATE", "SMOKE-CODE", "SMOKE-FRAG", "SMOKE-PATH", "SMOKE-PFRAG"):
+            self.assertNotIn(sentinel, out)
+        self.assertIn("ok   router.chifor.me/auth/ready?…", out)  # the assertion saw the whole Location
+        self.assertIn("-> https://auth.example/realms/x/protocol/openid-connect/auth?…", out)
+        # a failing assertion prints the cut Location too (the expected fragment is the committed registry's)
+        out = self.run_smoke(loc, "/p?token=SMOKE-PATH-7a8b", "code=SMOKE-OTHER-1111")
+        self.assertIn("FAIL router.chifor.me/p?…", out)
+        self.assertIn("[Location 'https://auth.example/realms/x/protocol/openid-connect/auth?…' lacks", out)
+        for sentinel in ("SMOKE-STATE", "SMOKE-CODE", "SMOKE-FRAG", "SMOKE-PATH"):
+            self.assertNotIn(sentinel, out)
+
+    def test_shown(self):
+        import smoke
+        self.assertEqual(smoke.shown("/a/b"), "/a/b")
+        self.assertEqual(smoke.shown("/a?b=1#c"), "/a?…")
+        self.assertEqual(smoke.shown("/a#c?d"), "/a?…")
+        self.assertEqual(smoke.shown("https://x/y"), "https://x/y")
+
+
 class EffectiveMode(unittest.TestCase):
     def test_default_follows_edge_default(self):
         reg = committed()
