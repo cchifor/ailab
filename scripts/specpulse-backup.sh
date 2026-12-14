@@ -28,6 +28,7 @@ RUN_ID="$(date -u +%Y%m%dT%H%M%S)-$$-${RANDOM}${RANDOM}"
 STAGING=""; STAGING_MADE=""
 DC="sp-dc-$RUN_ID"          # unique per run: a second run can never reuse or remove this run's containers
 DEC="sp-dec-$RUN_ID"
+TOOL="sp-tool-$RUN_ID"       # the admin tooling container (the capture runs in it): named, so a recovery can find and prove it gone
 # The containers run as the INVOKING user (the state and kubeconfig are 0700/owner-only on the host); root falls back to 10001.
 RUN_USER="${SP_RUN_USER:-$(id -u):$(id -g)}"
 case "$RUN_USER" in 0:*|:*|"") RUN_USER="10001:10001" ;; esac
@@ -87,7 +88,7 @@ acquire_unlocked() {  # the caller holds the guard
   mkdir -m 700 "$STATE/run.lock" 2>/dev/null || { echo "FAIL run-in-progress-or-stale-lock (see $STATE/run.lock; drill-down recovers a dead run's lock)" >&2; return 1; }
   LOCK_HELD=1
   printf '%s %s\n' "$$" "$(sp_proc_start "$$")" > "$STATE/run.lock/owner"
-  printf '%s\n%s\n' "$DEC" "$DC" > "$STATE/run.lock/containers"
+  printf '%s\n%s\n%s\n' "$DEC" "$DC" "$TOOL" > "$STATE/run.lock/containers"
 }
 acquire_run_lock() {
   local rc=0
@@ -106,7 +107,7 @@ release_run_lock() {
 # Stale-lock recovery, entirely under the guard: liveness, the owner record, the move-aside and the fresh acquire are one step
 # no other acquire, release or recovery can interleave with. Returns 0 when this run now holds a fresh lock.
 recover_and_acquire() {
-  local rc=0 seen stale c
+  local rc=0 seen stale c st
   guard_take || return 1
   if [ -d "$STATE/run.lock" ]; then
     lock_owner_alive "$STATE/run.lock" && rc=0 || rc=$?
@@ -115,9 +116,16 @@ recover_and_acquire() {
       2) echo "FAIL lock-owner-unknown (inspect $STATE/run.lock, remove it by hand only once no run is active)" >&2; guard_drop; return 1 ;;
     esac
     seen="$(cat "$STATE/run.lock/owner")"
+    # BEFORE any state mutation: every container the dead run recorded must be provably gone (absent or exited). A capture can
+    # outlive its killed wrapper, and clearing its records under it would corrupt the set it is still writing.
+    while read -r c; do
+      case "$c" in sp-dec-*|sp-dc-*|sp-tool-*) ;; *) continue ;; esac
+      docker rm -f "$c" >/dev/null 2>&1 || true
+      st="$(docker inspect -f '{{.State.Status}}' "$c" 2>/dev/null)" || st=""
+      case "$st" in ""|exited|created|dead) ;; *) echo "FAIL recorded-container-still-running:$c" >&2; guard_drop; return 1 ;; esac
+    done < "$STATE/run.lock/containers"
     stale="$STATE/run.lock.stale-$RUN_ID"
     mv "$STATE/run.lock" "$stale" 2>/dev/null || { echo "FAIL lock-recovery-raced" >&2; guard_drop; return 1; }
-    while read -r c; do case "$c" in sp-dec-*|sp-dc-*) docker rm -f "$c" >/dev/null 2>&1 || true ;; esac; done < "$stale/containers"
     rm -rf "$stale"
     echo "recovered the stale lock of dead owner $seen" >&2
   fi
@@ -167,7 +175,7 @@ run_keygen() {
 run_tooling() {
   ensure_net
   [ -s "$CLUSTER_ID_FILE" ] || { echo "FAIL no-committed-cluster-id" >&2; return 1; }
-  docker run -i "${HYGIENE[@]}" --network "$NET" -v "$(sp_hostpath "$KUBECONFIG_HOST"):/kube/config:ro" -e KUBECONFIG=/kube/config \
+  docker run -i --name "$TOOL" "${HYGIENE[@]}" --network "$NET" -v "$(sp_hostpath "$KUBECONFIG_HOST"):/kube/config:ro" -e KUBECONFIG=/kube/config \
     -e "SP_EXPECTED_CLUSTER=$(tr -d '[:space:]' < "$CLUSTER_ID_FILE")" -e SP_STATE=/state \
     -v "$STATE_MOUNT:/state" "$IMAGE" python -I -m specpulse_backup.cli "$@"
 }

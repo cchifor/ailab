@@ -1824,6 +1824,44 @@ class WrapperLockAndKeygenTests(unittest.TestCase):
         rc, out, err = self.run_wrapper("finalize")
         self.assertEqual(rc, 0, err)
 
+    def test_recovery_proves_the_killed_runs_tooling_container_is_gone_before_any_state_mutation(self):
+        """Finding: the capture ran in an unnamed container that could outlive its killed wrapper while recovery cleared its
+        records. The tooling container is named per run, recorded in the lock, and must be absent or exited before recovery."""
+        alive = self.tmp / "alive"
+        alive.mkdir()
+        (self.bin / "docker").write_text(
+            "#!/bin/sh\necho \"$@\" >> %(log)s\nn=\"$2\"\ncase \"$1\" in\n"
+            " rm) [ -e %(alive)s/stubborn ] || rm -f \"%(alive)s/$3\";;\n"
+            " inspect) [ -e \"%(alive)s/$4\" ] && echo running || exit 1;;\n"
+            " run) echo 'PASS drill-down'; echo 'PASS no-pv-left';;\nesac\nexit 0\n" % {"log": self.log, "alive": alive})
+        (self.bin / "docker").chmod(0o755)
+        self.state.mkdir(mode=0o700)
+        lock = self.state / "run.lock"
+
+        def dead_run():
+            shutil.rmtree(lock, ignore_errors=True)
+            lock.mkdir(mode=0o700)
+            (lock / "owner").write_text("999999 123")
+            (lock / "containers").write_text("sp-dec-OLD\nsp-dc-OLD\nsp-tool-OLD\n")
+        # a capture still running in the dead wrapper's tooling container: recovery removes it, proves it gone, then proceeds
+        dead_run()
+        (alive / "sp-tool-OLD").write_text("")
+        rc, out, err = self.run_wrapper("drill-down")
+        self.assertEqual(rc, 0, err)
+        self.assertFalse((alive / "sp-tool-OLD").exists())
+        # one that cannot be stopped: recovery refuses and the dead run's lock and records are left exactly as they were
+        dead_run()
+        (alive / "sp-tool-OLD").write_text("")
+        (alive / "stubborn").write_text("")
+        rc, out, err = self.run_wrapper("drill-down")
+        self.assertNotEqual(rc, 0)
+        self.assertIn("FAIL recorded-container-still-running:sp-tool-OLD", err)
+        self.assertEqual((lock / "owner").read_text(), "999999 123")
+        # the wrapper names its tooling container and records it in the lock
+        text = (REPO / "scripts/specpulse-backup.sh").read_text()
+        self.assertIn('docker run -i --name "$TOOL"', text)
+        self.assertIn('"$DEC" "$DC" "$TOOL" > "$STATE/run.lock/containers"', text)
+
     def test_two_simultaneous_recoveries_of_one_dead_owner_never_touch_each_others_live_lock(self):
         import subprocess
         self.state.mkdir(mode=0o700)
