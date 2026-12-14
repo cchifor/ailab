@@ -56,7 +56,7 @@ HOST_KEYS = {"exposure", "edge", "auth", "authelia_group", "access_gated", "lan_
              "cluster_dns", "zone", "name", "publish"}
 REQUIRED_HOST_KEYS = {"exposure", "auth", "access_gated", "lan_dns", "backend", "smoke"}
 BACKEND_KEYS = {"url", "respond", "tls_insecure_skip_verify", "tls_ca", "tls_server_name", "host_header",
-                "forwarded_port"}
+                "forwarded_port", "no_store"}
 SMOKE_KEYS = {"status", "status_any", "location_contains", "path"}
 ZONE_KEYS = {"cert_dir", "certificate"}
 # A host id: the stable key of a host (Caddy matcher names, dns-records.json keys, OpenTofu resource addresses).
@@ -343,6 +343,8 @@ def validate(reg: dict) -> list[str]:
                 errors.append(f"{where}.backend.forwarded_port: must be a bool, not {b['forwarded_port']!r}")
             if b.get("forwarded_port") and "respond" in b:
                 errors.append(f"{where}.backend.forwarded_port: needs an upstream url")
+            if "no_store" in b and not isinstance(b["no_store"], bool):
+                errors.append(f"{where}.backend.no_store: must be a bool, not {b['no_store']!r}")
             for k in ("tls_ca", "tls_server_name", "host_header"):
                 if k in b and not (isinstance(b[k], str) and SAFE_TOKEN.match(b[k])):
                     errors.append(f"{where}.backend.{k}: {b[k]!r} is not a plain token")
@@ -655,6 +657,11 @@ def _host_body(reg, name, listener, profile):
     out = ["\t\t\troute {"]
     add = out.append
 
+    # 0. a sign-in host's answers are never stored, the edge's own refusals included: a deferred `?` header sets
+    #    Cache-Control only where the response has none, so an upstream's own policy (no-store, private, a static
+    #    asset's max-age) passes unchanged
+    if b.get("no_store"):
+        add('\t\t\t\theader ?Cache-Control "no-store"')
     # 1. who may reach the host at all on this listener: admin surfaces (private hosts, Access-gated
     #    hosts still in the tunnel) the admin tier; other tunnel-mode hosts the LAN tier
     if listener == "direct" and (mode == "private" or (mode == "tunnel" and h["access_gated"])):

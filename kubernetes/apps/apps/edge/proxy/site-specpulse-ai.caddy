@@ -32,6 +32,7 @@ https://specpulse.ai:8443, https://auth.specpulse.ai:8443 {
 		header -Server
 		handle @h_specpulse_ai {
 			route {
+				header ?Cache-Control "no-store"
 				respond @not_lan_or_cluster 403
 				respond @uri_unsafe 404
 				handle @rt_specpulse_ai_0 {
@@ -47,6 +48,7 @@ https://specpulse.ai:8443, https://auth.specpulse.ai:8443 {
 		}
 		handle @h_specpulse_ai_auth {
 			route {
+				header ?Cache-Control "no-store"
 				respond @not_lan_or_cluster 403
 				respond @uri_unsafe 404
 				handle @rt_specpulse_ai_auth_0 {

@@ -26,7 +26,8 @@
 #                 cluster_access host is reached only by pods that alias it to the vip (hostAliases)
 #   lan_dns       the gateway serves a local A record -> vip (set once the LAN smoke passed)
 #   backend       url, or respond for a fixed answer; tls_insecure_skip_verify, tls_ca,
-#                 tls_server_name, host_header; forwarded_port (adds X-Forwarded-Port: 443)
+#                 tls_server_name, host_header; forwarded_port (adds X-Forwarded-Port: 443); no_store
+#                 (a response without Cache-Control gets `Cache-Control: no-store`; an upstream's own is kept)
 #   uri_guard     refuse dot segments, ';' and encoded dots/slashes/backslashes/percents in the raw path
 #   routes        ordered path rules; the first match wins: {match: {path_regexp: ...}, to: default|"404"|<url>}
 #                 ("404" answers at the edge; path_regexp sees the decoded path with repeated slashes merged)
@@ -389,7 +390,7 @@ hosts:
     cluster_access: true # the app and Keycloak pods (hostAliases to the vip)
     lan_dns: true
     uri_guard: true
-    backend: { url: "http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000", forwarded_port: true }
+    backend: { url: "http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000", forwarded_port: true, no_store: true }
     routes:
       # the app's health endpoint is the kubelet's, never the edge's: answered 404 here, before the app
       - { match: { path_regexp: "(?i)^/healthz(/.*)?$" }, to: "404" }
@@ -408,7 +409,7 @@ hosts:
     cluster_access: true # the app and Keycloak pods (hostAliases to the vip): discovery, token, certs, userinfo
     lan_dns: true
     uri_guard: true
-    backend: { url: "http://identity.specpulse-hosted.svc.cluster.local:8080", forwarded_port: true }
+    backend: { url: "http://identity.specpulse-hosted.svc.cluster.local:8080", forwarded_port: true, no_store: true }
     # An anchored allowlist; everything else is 404 at the edge: master, the admin and account consoles, other
     # brokers, management, health and metrics. Paths are matched decoded, repeated slashes merged; uri_guard has
     # refused dot segments and encoded separators first.

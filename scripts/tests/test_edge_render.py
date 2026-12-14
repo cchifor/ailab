@@ -340,6 +340,11 @@ class ZonesAndPublish(unittest.TestCase):
         reg["hosts"]["edge-canary"]["backend"]["forwarded_port"] = True
         self.assert_rejected(reg, "forwarded_port: needs an upstream url")
 
+    def test_no_store_is_typed(self):
+        reg = raw()
+        reg["hosts"]["router"]["backend"]["no_store"] = "yes"
+        self.assert_rejected(reg, "no_store: must be a bool")
+
     def test_smoke_lists(self):
         reg = raw()
         reg["hosts"]["router"]["smoke"] = [{"status": 200}, {"path": "/healthz?x=1", "status": 404}]
@@ -419,7 +424,7 @@ class SpecpulseHosts(unittest.TestCase):
                              {"exposure": "public", "edge": "tunnel", "auth": "native", "access_gated": False,
                               "cluster_access": True, "cluster_dns": None, "lan_dns": True, "publish": False,
                               "uri_guard": True}, hid)
-            self.assertEqual(h["backend"], {"url": url, "forwarded_port": True}, hid)
+            self.assertEqual(h["backend"], {"url": url, "forwarded_port": True, "no_store": True}, hid)
             self.assertNotIn("restricted_paths", h)
 
     def test_unpublished_in_every_switch_position(self):
@@ -1238,6 +1243,17 @@ class Rendering(unittest.TestCase):
         self.assertEqual(body.count("reverse_proxy"), body.count("header_up X-Forwarded-Port 443"))
         self.assertGreater(body.count("reverse_proxy"), 1)
         self.assertNotIn("X-Forwarded-Port", "\n".join(render._host_body(committed(), "id", "direct", None)))
+
+    def test_no_store_comes_first_and_keeps_the_upstreams_own(self):
+        # first in the host's route, before the source and path refusals, so the edge's own 403 and 404 carry it;
+        # `?` (deferred, only where the response has none) keeps an upstream's own Cache-Control
+        for hid in ("specpulse-ai", "specpulse-ai-auth"):
+            body = render._host_body(self.reg, hid, "direct", None)
+            self.assertEqual(body[1], '\t\t\t\theader ?Cache-Control "no-store"', hid)
+            self.assertEqual(sum("Cache-Control" in ln for ln in body), 1, hid)
+        hosts = [h for h, v in self.reg["hosts"].items() if v["backend"].get("no_store")]
+        self.assertEqual(sorted(hosts), ["specpulse-ai", "specpulse-ai-auth"])
+        self.assertNotIn("Cache-Control", "\n".join(render._host_body(self.reg, "router", "direct", None)))
 
     def test_log_redaction(self):
         # twice each: the site access logs AND the default logger, which carries http.log.error

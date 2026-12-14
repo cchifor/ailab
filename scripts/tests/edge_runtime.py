@@ -404,10 +404,37 @@ def signin_kept(res, backend=None, host=None, client=None):
         errs.append(f"Location changed: {res['headers'].get('location')}")
     if not any(REPLY_SENTINELS[2] in v for v in res["headers"].get("set-cookie", [])):
         errs.append(f"Set-Cookie changed: {res['headers'].get('set-cookie')}")
-    cache = res["headers"].get("cache-control", []) + res["headers"].get("age", [])
-    if cache:
-        errs.append(f"the edge added caching headers: {cache}")
+    errs += cache_policy(res, host)
     return errs
+
+
+NO_STORE_HOSTS = set()  # the names of the hosts with backend no_store in the registry; main() fills it
+
+
+def cache_policy(res, host, upstream=None):
+    """The Cache-Control the client got: the upstream's own, unchanged, when it sent one; else `no-store` on a
+    sign-in host (backend no_store) and nothing elsewhere. Never an Age (nothing in between stored it)."""
+    got = res["headers"].get("cache-control", [])
+    want = [upstream] if upstream else (["no-store"] if host in NO_STORE_HOSTS else [])
+    errs = [] if got == want else [f"Cache-Control {got} != {want}"]
+    if res["headers"].get("age"):
+        errs.append(f"an Age header: {res['headers']['age']}")
+    return errs
+
+
+def seq(res):
+    return (res.get("headers") or {}).get("x-test-seq", [None])[0]
+
+
+def cached(res, host, upstream=None, status=200, backend=None):
+    """A plain answer: its status (and backend), and the Cache-Control cache_policy() wants."""
+    return expect(res, status, backend) + cache_policy(res, host, upstream)
+
+
+def distinct_answers(results, ids):
+    """Each request reached the backend: every answer has its own X-Test-Seq (none was replayed or stored)."""
+    seqs = [seq(results.get(i, {})) for i in ids]
+    return [] if None not in seqs and len(set(seqs)) == len(seqs) else [f"X-Test-Seq {seqs}: not one per request"]
 
 
 def expect(res, status, backend=None, client=None, absent=(), present=None, location=None, sni=None):
@@ -514,6 +541,24 @@ def suite_specpulse(reg):
                            "redirect_uri=https%3A%2F%2Fspecpulse.ai%2Fauth%2Fcallback&response_mode=form_post&state=s"),
          lambda r: expect(r, 200, idp) + target_kept(r, "/realms/sp-login/protocol/openid-connect/auth?client_id=sp&"
                                                     "redirect_uri=https%3A%2F%2Fspecpulse.ai%2Fauth%2Fcallback&response_mode=form_post&state=s")),
+        # the cache policy: no-store where the upstream set none, the edge's own refusals included; an
+        # upstream's own Cache-Control unchanged (no-store, and a static asset's max-age); nothing on other hosts
+        ("trusted", direct("sp-cache-default", SP, "/app"), lambda r: cached(r, SP, backend=app)),
+        ("trusted", direct("sp-cache-nostore", SP, "/app", headers=[["X-Test-Reply", "no-store"]]),
+         lambda r: cached(r, SP, "no-store", backend=app)),
+        ("trusted", direct("spa-cache-default", SPA, DISCOVERY), lambda r: cached(r, SPA, backend=idp)),
+        ("trusted", direct("spa-cache-nostore", SPA, "/realms/sp-login/protocol/openid-connect/token",
+                           headers=[["X-Test-Reply", "no-store"]]), lambda r: cached(r, SPA, "no-store", backend=idp)),
+        ("trusted", direct("spa-cache-asset", SPA, "/resources/x/login/sp/css/login.css",
+                           headers=[["X-Test-Reply", "cacheable"]]),
+         lambda r: cached(r, SPA, "public, max-age=3600", backend=idp)),
+        ("trusted", direct("sp-cache-edge404", SP, "/healthz"), lambda r: not_backend(r, 404) + cache_policy(r, SP)),
+        ("trusted", direct("spa-cache-edge404", SPA, "/admin/"), lambda r: not_backend(r, 404) + cache_policy(r, SPA)),
+        ("untrusted", direct("sp-cache-edge403", SP), lambda r: not_backend(r, 403) + cache_policy(r, SP)),
+        ("trusted", direct("router-cache-none", "router.chifor.me"),
+         lambda r: cached(r, "router.chifor.me", backend=reg["hosts"]["router"]["backend"]["url"])),
+        ("trusted", direct("router-cache-upstream", "router.chifor.me", headers=[["X-Test-Reply", "cacheable"]]),
+         lambda r: cached(r, "router.chifor.me", "public, max-age=3600")),
         # the unpublished names are unknown on the tunnel listener, before any client check
         ("tunnel", tunnel("sp-tun", SP), lambda r: not_backend(r, 404)),
         ("tunnel", tunnel("spa-tun", SPA, DISCOVERY), lambda r: not_backend(r, 404)),
@@ -800,14 +845,16 @@ def suite_forced(reg):
     ]
 
 
-def run_suite(fx, label, suite):
+def run_suite(fx, label, suite, groups=()):
+    """Run each case from its source; then each group check, (name, check over {id: result})."""
     by_source = {}
     for src, case, chk in suite:
         by_source.setdefault(src, []).append((case, chk))
-    failures = []
+    failures, every = [], {}
     for src, items in by_source.items():
         results = fx.request(src, [c for c, _ in items])
         got = {r["id"]: r for r in results}
+        every.update(got)
         for case, chk in items:
             res = got.get(case["id"], {"error": "no result"})
             errs = chk(res)
@@ -815,7 +862,33 @@ def run_suite(fx, label, suite):
                   ("" if not errs else f": {'; '.join(errs)}"))
             if errs:
                 failures.append(case["id"])
+    for name, chk in groups:
+        errs = chk(every)
+        print(f"  {'ok  ' if not errs else 'FAIL'} [{label}] {name}" + ("" if not errs else f": {'; '.join(errs)}"))
+        if errs:
+            failures.append(name)
     return failures
+
+
+def specpulse_groups():
+    """Identical sign-in callbacks, and identical token requests, each reached the backend (suite_specpulse_repeats)."""
+    return [("every identical callback reached the app", lambda got: distinct_answers(got, [f"sp-repeat-{i}" for i in range(3)])),
+            ("every identical token request reached Keycloak",
+             lambda got: distinct_answers(got, [f"spa-repeat-{i}" for i in range(3)])),
+            ("every identical GET reached the app", lambda got: distinct_answers(got, [f"sp-repeat-get-{i}" for i in range(3)]))]
+
+
+def suite_specpulse_repeats(reg):
+    """The same callback three times, the same token request three times, the same GET three times: no answer may
+    come from anywhere but the backend."""
+    app, idp = reg["hosts"]["specpulse-ai"]["backend"]["url"], reg["hosts"]["specpulse-ai-auth"]["backend"]["url"]
+    T = CLIENT_IP["trusted"]
+    cases = [("trusted", signin_post(f"sp-repeat-{i}", SP), lambda r: signin_kept(r, app, SP, T)) for i in range(3)]
+    cases += [("trusted", signin_post(f"spa-repeat-{i}", SPA, "/realms/sp-login/protocol/openid-connect/token"),
+               lambda r: signin_kept(r, idp, SPA, T)) for i in range(3)]
+    cases += [("trusted", direct(f"sp-repeat-get-{i}", SP, "/auth/ready?state=same&code=same"),
+               lambda r: cached(r, SP, backend=app)) for i in range(3)]
+    return cases
 
 
 def check(label, ok, detail=""):
@@ -1062,6 +1135,7 @@ def main() -> int:
 
     probe_image()  # a missing or unpinned cert-probe image fails here, before any container starts
     reg = render.load()
+    NO_STORE_HOSTS.update(render.fqdn(reg, h) for h, v in reg["hosts"].items() if v["backend"].get("no_store"))
     work = pathlib.Path(tempfile.mkdtemp(prefix=f"{P}-"))
     fx = Fixture(work, reg)
     failures = []
@@ -1071,6 +1145,7 @@ def main() -> int:
         fx.start_proxy(reg)
         failures += run_suite(fx, "committed", suite_committed(reg))
         failures += run_suite(fx, "specpulse", suite_specpulse(reg))
+        failures += run_suite(fx, "specpulse", suite_specpulse_repeats(reg), specpulse_groups())
         print("edge runtime fixture: edge_default direct, a private host, vault /admin private")
         fx.start_proxy(variant_direct(reg))
         failures += run_suite(fx, "direct", suite_direct(variant_direct(reg)))

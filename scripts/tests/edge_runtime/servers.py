@@ -9,6 +9,8 @@ can assert exactly which headers, request body (and which TLS server name) reach
 X-Test-Backend names the upstream the proxy chose. `X-Test-Reply: oauth` makes the echo answer 303
 with a Location and a Set-Cookie carrying fixed sentinels (REPLY_SENTINELS), the shape of a sign-in
 callback's answer, so the harness can assert they reach the client and never the proxy's logs.
+`X-Test-Reply: no-store` / `cacheable` answer with that Cache-Control, and every answer carries
+X-Test-Seq, a per-server counter, so two identical requests are seen to reach the backend twice.
 
 The auth stand-in answers by the request's `X-Test-Auth` header:
   allow -> 200 with Remote-* identity headers. Remote-Name carries what the auth service itself
@@ -26,7 +28,11 @@ SNI = {}
 REPLY_SENTINELS = ["SENTINEL-LOC-4b1d", "SENTINEL-STATE-8e2f", "SENTINEL-SETCOOKIE-6a0c"]
 REPLIES = {"oauth": (303, [("Location", f"https://app.example/auth/ready?code={REPLY_SENTINELS[0]}"
                                         f"&state={REPLY_SENTINELS[1]}"),
-                           ("Set-Cookie", f"sp_session={REPLY_SENTINELS[2]}; Path=/; Secure; HttpOnly")])}
+                           ("Set-Cookie", f"sp_session={REPLY_SENTINELS[2]}; Path=/; Secure; HttpOnly")]),
+           # an upstream's own cache policy: the proxy must pass it unchanged
+           "no-store": (200, [("Cache-Control", "no-store")]),
+           "cacheable": (200, [("Cache-Control", "public, max-age=3600")])}
+SEQ = [0]  # every answer carries X-Test-Seq, one more each time: two answers alike were two requests
 
 
 class Echo(BaseHTTPRequestHandler):
@@ -40,9 +46,11 @@ class Echo(BaseHTTPRequestHandler):
                            "headers": [[k, v] for k, v in self.headers.items()],
                            "body": received.decode(errors="replace")}).encode()
         status, extra = REPLIES.get(self.headers.get("X-Test-Reply"), (200, []))
+        SEQ[0] += 1
         self.send_response(status)
         for k, v in extra:
             self.send_header(k, v)
+        self.send_header("X-Test-Seq", str(SEQ[0]))
         self.send_header("Content-Type", "application/json")
         self.send_header("Content-Length", str(len(body)))
         self.end_headers()
