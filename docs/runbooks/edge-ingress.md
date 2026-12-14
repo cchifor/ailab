@@ -338,31 +338,50 @@ The issuer's Cloudflare token (`cert-manager/cloudflare-api-token`) needs DNS ed
 That is the issuer's own token, not the OpenTofu module's. If issuance is stuck, `kubectl --context admin@ai -n edge
 describe challenge` names the failing step. Fix it. Nothing else waits on it.
 
-**Taking a zone's certificate out (rollback).** Remove the consumers first, then the Certificate. Each step is a
-commit that CI checks:
-1. Phase 4 only: the flip back to `publish: false` (the Cloudflare records, then the tunnel routes). See the
-   specpulse-hosted runbook.
-2. The zone's hosts in `kubernetes/edge/hostnames.yaml`, then `just edge-render`. This removes the site file, the LAN
-   DNS entries and the cluster-access names. Then apply the gateway plan (`--only dns`), since the LAN names are the
-   gateway's.
-3. The pods that alias the names to the VIP (`hostAliases`), and their egress grants to the edge proxy.
-4. The pair in `daemonset.yaml`: its `CERT_PAIRS` entry, its volume and mount, its `PROBE_SNIS` names, and the
-   `kustomization.yaml` site file entry. Also its name in the `EdgeCertExpiringSoon` regex.
-5. The Certificate from `kubernetes/apps/apps/edge/certificates` (Flux prunes it). cert-manager leaves the Secret, so
-   delete it by hand once no pod mounts it.
+**Taking a zone's certificate out (rollback).** First the consumers, in ONE commit that builds and passes CI on its
+own. Then, in a later commit, the Certificate. The zone's registry entries, generated files, ConfigMap entries, mounts,
+probe names, aliases and tests are coupled: CI checks each against the others. Removing them in separate commits
+leaves a commit that cannot build. For example, the site file would be gone while `proxy/kustomization.yaml` still
+lists it. Or the tests would still pin the zone's hostAliases and its import pointer.
 
-Steps 2 to 4 roll the DaemonSet, and the new pods have no staged copy. Until step 2 has rolled out, a pod still serves
-its last staged copy for the zone.
+1. **Phase 4 only, first:** the flip back to `publish: false`, as its own commit (the Cloudflare records, then the
+   tunnel routes). See the specpulse-hosted runbook.
+2. **The rollback commit.** All of these together:
+   - the zone's hosts and its `zones` entry out of `kubernetes/edge/hostnames.yaml`, then `just edge-render`. This
+     deletes the site file and regenerates the Caddyfile, `dns-records.json` and `lan-hosts.json`;
+   - the site file's entry in `kubernetes/apps/apps/edge/proxy/kustomization.yaml` (`configMapGenerator`);
+   - the pair in `daemonset.yaml`: its `CERT_PAIRS` entry, its volume and mount, and its `PROBE_SNIS` names;
+   - its name in the `EdgeCertExpiringSoon` regex, and in that rule's test;
+   - the pods that alias the names to the VIP (`hostAliases`), their egress grants to the edge proxy, and the
+     backends' ingress grants from it;
+   - any cloudflared rule for the names;
+   - the tests that pin the zone:
+     - `scripts/tests/test_edge_render.py`: the zone's host class, its site and pointer cases, and the cloudflared
+       cases;
+     - the runtime fixture's suites for the zone;
+     - the app's own edge and hostAliases checks (for specpulse.ai, `test_specpulse_hosted_identity.py` and
+       `test_specpulse_hosted_phase2.py`).
 
-After each step has rolled out, check that the wildcard is still served, before you take the next step:
-- `just edge-smoke` passes for every chifor.me host;
-- `openssl s_client -connect 192.168.0.51:443 -servername edge-canary.chifor.me </dev/null 2>/dev/null | openssl x509 -noout -subject`
-  names `*.chifor.me`;
-- `edge_cert_files_not_loaded{certificate="edge-wildcard"}` is 0 on every pod.
+   Keep the Certificate. Its layer is independent, and once its pair is out of `CERT_PAIRS` nothing reads it. On
+   that commit, run `python3 scripts/edge/render.py --check`, the unit suites, `just edge-test`, rules-lint and
+   manifest-lint (in docker). Merge it, and wait for `ds/edge-proxy` to roll. Then apply the gateway plan
+   (`--only dns`), since the LAN names are the gateway's.
+3. **Verify the rollout**, before anything else:
+   - `just edge-smoke` passes for every remaining host;
+   - `openssl s_client -connect 192.168.0.51:443 -servername edge-canary.chifor.me </dev/null 2>/dev/null | openssl x509 -noout -subject`
+     names `*.chifor.me`;
+   - `edge_cert_files_not_loaded{certificate="edge-wildcard"}` is 0 on every pod;
+   - no pod mounts the zone's Secret:
+     `kubectl --context admin@ai -n edge get ds edge-proxy -o yaml | grep <secret>` finds nothing.
+4. **A later commit:** the Certificate out of `kubernetes/apps/apps/edge/certificates` (Flux prunes it).
+   cert-manager leaves the Secret, so delete it by hand.
+
+Until step 2 has rolled out, a pod still serves its last staged copy for the zone. A pod rolled by step 2 has neither
+the site nor the mount.
 
 The runtime fixture (`just edge-test`) proves the states that a pod can pass through in between. A zone's pair is
-missing or broken, or a pod starts without its Secret, and in each the wildcard is still served and renewed. The
-fixture does not run the commit sequence itself.
+missing, broken or for other names, or a pod starts without its Secret, and in each the wildcard is still served and
+renewed. The fixture does not run the commit sequence itself.
 
 ## Inventory notes
 
