@@ -1,0 +1,79 @@
+# The one-time installer (stack: `python -m specpulse.hosted install`). On a fresh database it creates the durable
+# sp-provision account, proves control of it, verifies the create-realm grant on a fresh token, removes the temporary
+# sp-install account and verifies both again. Idempotent upstream for fresh, repeated and interrupted runs; an
+# interrupted install is retried with the ORIGINAL credentials only (these Secrets are never regenerated).
+#
+# A Job's pod template is immutable, so a re-run is a NEW Job: bump the suffix by hand (install-r2) in a reviewed
+# commit (docs/runbooks/specpulse-hosted.md, "Empty-database bootstrap"). No ttlSecondsAfterFinished: a deleted
+# finished Job would be recreated, and so re-run, by Flux.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: install-r1
+  namespace: specpulse-hosted
+  labels:
+    app.kubernetes.io/name: specpulse-install
+    app.kubernetes.io/part-of: specpulse-hosted
+spec:
+  backoffLimit: 3
+  activeDeadlineSeconds: 900 # a hung installer must fail the Flux wait, not stall it
+  template:
+    metadata:
+      labels:
+        app.kubernetes.io/name: specpulse-install
+        app.kubernetes.io/part-of: specpulse-hosted
+    spec:
+      restartPolicy: Never
+      automountServiceAccountToken: false
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001 # a root-owned 0400 file is unreadable to uid 10001; the projected files are 0440 group 10001
+        seccompProfile:
+          type: RuntimeDefault
+      containers:
+        - name: install
+          image: registry.chifor.me/specpulse/specpulse@sha256:1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542
+          command: ["python", "-m", "specpulse.hosted"]
+          args: ["install"]
+          env:
+            - { name: SP_ORIGIN, value: "https://specpulse.ai" }
+            - { name: SP_AUTHORITY, value: "https://auth.specpulse.ai" }
+            - { name: SPECPULSE_UI, value: all }
+            - { name: HOME, value: /tmp } # the image's /data/home does not exist on a read-only root
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: [ALL]
+            readOnlyRootFilesystem: true
+            runAsNonRoot: true
+            runAsUser: 10001
+            runAsGroup: 10001
+            seccompProfile:
+              type: RuntimeDefault
+          resources:
+            requests: { cpu: 50m, memory: 128Mi }
+            limits: { memory: 256Mi }
+          volumeMounts:
+            - { name: secrets, mountPath: /run/secrets, readOnly: true }
+            - { name: tmp, mountPath: /tmp }
+      volumes:
+        - name: tmp
+          emptyDir: {}
+        # Exactly the stack's installer set: policy clients install provision. `install` is the Keycloak bootstrap
+        # credential from the identity layer (the same Secret and key Keycloak reads), not a copy.
+        - name: secrets
+          projected:
+            defaultMode: 288 # 0440, decimal on purpose: YAML parsers disagree on a leading-zero octal
+            sources:
+              - secret:
+                  name: specpulse-hosted-keys
+                  items:
+                    - { key: policy, path: policy }
+                    - { key: clients, path: clients }
+                    - { key: provision, path: provision }
+              - secret:
+                  name: specpulse-hosted-install
+                  items:
+                    - { key: install, path: install }
