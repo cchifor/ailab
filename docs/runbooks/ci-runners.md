@@ -337,14 +337,21 @@ delete `/home/runner/act-runner/.runner` on the VM → `just gitea-runners`. Ret
     status or output: an id that is gone counts in `last_reaped`, one still there is logged
     `FAILED (still present: <id>)`, and if the listing itself fails nothing is counted and the journal says
     the outcome is unknown. A half-removed unit is judged afresh, fail closed, on the next tick. The run
-    has one deadline, 50 s from its start (the wrapper kills it at 60 s): a unit is started only with 20 s
-    left, the `rm` gets what is left minus 5 s for the listing (kept as `deadline` if that is under 5 s), and
-    the ordinary removals stop at the same deadline, leaving the last 10 s for the state file and the
-    beacon. Every container k3d owns (label `app=k3d` or any `k3d.cluster` label, whatever its name now is)
+    has one deadline, 50 s from its start (the wrapper kills it at 60 s), and EVERY external call (docker,
+    journalctl, systemctl, logger) gets what is left of it or is refused, a refusal counting as a failed call
+    (nothing is removed on one). A unit is started only with 20 s left (units skipped for that are logged in one
+    line), its final check keeps 10 s unspent for the `rm` and the listing (a check that cannot fit is kept as
+    `deadline`), the `rm` gets what is left minus 5 s for the listing (`deadline` if that is under 5 s), the
+    ordinary removals stop at the same deadline, and the optional adoption probe is skipped with under 5 s left,
+    leaving the last 10 s for the log lines, the state file and the beacon. If the wrapper still kills the run, no
+    `rm` has started during a final check, dockerd finishes an `rm` already in flight, and the next tick
+    re-snapshots and judges what is left afresh. A unit of more than 50 containers (one `docker rm` removes at
+    most 50 at once) is kept whole as `too_large`, never removed in pieces.
+    Every container k3d owns (label `app=k3d` or any `k3d.cluster` label, whatever its name now is)
     and its anonymous volumes are kept out of the ordinary removal path, also one whose unit was refused (the
     two snapshots differed); only a container with the label and a `k3d-` name is ever removed by the k3d
     path. `last_k3d_kept{reason=...}` counts the units a tick found and did not remove
-    (`in_use`, `snapshot_mismatch`, `deadline`, or a final-check reason such as `foreign_endpoint`,
+    (`in_use`, `snapshot_mismatch`, `deadline`, `too_large`, or a final-check reason such as `foreign_endpoint`,
     `too_young`): a stale `ep-<id>` endpoint on a cluster's network, or a member created and never started,
     keep a unit every tick, and a count that stays above 0 is that leftover.
     Not on a host with a co-located GitHub agent (`gitea_runner_cleanup_peer_services` other than `none`):

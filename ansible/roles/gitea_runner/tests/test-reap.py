@@ -13,8 +13,10 @@ import importlib.util
 import json
 import os
 import re
+import subprocess
 import tempfile
 import unittest
+from collections import namedtuple
 from pathlib import Path
 from unittest import mock
 
@@ -63,6 +65,11 @@ import json, os, sys
 d = os.environ["FX"]; a = sys.argv[1:]
 open(os.path.join(d, "docker.log"), "a").write(" ".join(a) + "\n")
 fx = json.load(open(os.path.join(d, "docker.json")))
+def save(): json.dump(fx, open(os.path.join(d, "docker.json"), "w"))
+# rm_slow ids: dockerd is still removing them when the CLI is killed. They stay listed for the first `ps` after
+# the rm (the reaper's re-list), and are gone from the next docker call on (the next tick).
+if fx.get("dying") and fx.get("dying_seen"):
+    fx["containers"] = [c for c in fx["containers"] if c["Id"] not in fx["dying"]]; fx["dying"] = []; save()
 def out(x): print(json.dumps(x))
 def labelled(c, f):
     k, _, v = f.partition("=")
@@ -72,6 +79,7 @@ if a[:1] == ["ps"] and fx.get("ps_fail"): sys.exit(1)
 if a[:1] == ["ps"]:
     fl = [a[i + 1][len("label="):] for i, x in enumerate(a) if x == "--filter" and a[i + 1].startswith("label=")]
     print("\n".join(c["Id"] for c in fx["containers"] if all(labelled(c, f) for f in fl)))
+    if fx.get("dying") and not fl: fx["dying_seen"] = True; save()
 elif a[:1] == ["inspect"]:
     if fx.get("inspect_fail"): sys.exit(1)
     out([c for c in fx["containers"] if c["Id"] in a[1:]])
@@ -79,7 +87,9 @@ elif a[:1] == ["rm"]:
     # one call, many ids: the ids not in rm_fail are removed (as docker does), the call exits 1 if any failed
     ids = [i for i in a[1:] if not i.startswith("-")]
     bad = [i for i in ids if i in fx.get("rm_fail", [])]
-    fx["containers"] = [c for c in fx["containers"] if c["Id"] not in ids or c["Id"] in bad]
+    slow = [i for i in ids if i in fx.get("rm_slow", [])]
+    fx["containers"] = [c for c in fx["containers"] if c["Id"] not in ids or c["Id"] in bad or c["Id"] in slow]
+    if slow: fx["dying"], fx["dying_seen"] = slow, False
     if fx.get("ps_fail_after_rm"): fx["ps_fail"] = True
     json.dump(fx, open(os.path.join(d, "docker.json"), "w"))
     if bad or fx.get("rm_exit_all"): sys.exit(1)
@@ -139,11 +149,12 @@ class Fx:
                 "__CURSOR": cursor or f"s=1;i={int(boot_s)}"}
 
     def docker(self, containers=(), networks=(), volumes=(), inspect_fail=False, then=None, rm_fail=(),
-               rm_exit_all=False, ps_fail_after_rm=False):
+               rm_exit_all=False, ps_fail_after_rm=False, rm_slow=()):
         (self.root / "docker.json").write_text(json.dumps(
             {"containers": list(containers), "networks": list(networks), "volumes": list(volumes),
              "inspect_fail": inspect_fail, "then": then, "rm_fail": list(rm_fail),
-             "rm_exit_all": rm_exit_all, "ps_fail_after_rm": ps_fail_after_rm}))
+             "rm_exit_all": rm_exit_all, "ps_fail_after_rm": ps_fail_after_rm,
+             "rm_slow": list(rm_slow)}))
 
     def env(self, **over):
         e = {"FX": str(self.root), "GITEA_RECLAIM_ENV_FILE": "/nonexistent",
@@ -226,6 +237,63 @@ def anon(name):
 
 def anon_vol(name, created):
     return {"Name": name, "CreatedAt": iso(created), "Labels": {"com.docker.volume.anonymous": ""}}
+
+
+Call = namedtuple("Call", "name args timeout left final")
+
+
+class Traced:
+    """A controlled monotonic clock and ONE ordered trace of everything the reaper spawns (docker, logger,
+    journalctl: they all go through mod._exec). `cost(name, args, in_final_check)` is how many fake seconds a call
+    takes; a call that costs more than its timeout is killed at its timeout (TimeoutExpired), like the real CLI.
+    An `rm` that times out is still carried out by the fake dockerd (the CLI dying does not undo it)."""
+
+    def __init__(self, mod, cost=None):
+        self.t, self.trace, self.mod = 5000.0, [], mod
+        self.cost = cost or (lambda name, args, final: 0.0)
+        self.final = False
+        self.start = self.t
+        real, orig_final = mod._exec, mod.k3d_final_check
+        mod.mono, mod.T0 = (lambda: self.t), self.t
+
+        def final(*a, **kw):
+            self.final = True
+            try:
+                return orig_final(*a, **kw)
+            finally:
+                self.final = False
+
+        def ex(argv, timeout):
+            name, args = os.path.basename(argv[0]), tuple(argv[1:])
+            self.trace.append(Call(name, args, timeout, mod.time_left(), self.final))
+            c = self.cost(name, args, self.final)
+            if c > timeout:
+                self.t += timeout
+                if name == "docker" and args[:1] == ("rm",):
+                    real(argv, 60)
+                raise subprocess.TimeoutExpired(argv, timeout)
+            self.t += c
+            return real(argv, 60)
+        mod.k3d_final_check, mod._exec = final, ex
+
+    def labels(self):
+        out = []
+        for c in self.trace:
+            a = c.args
+            if c.name == "logger":
+                out.append("log")
+            elif c.name != "docker":
+                out.append(c.name)
+            elif a[:1] == ("ps",):
+                out.append("ps:filter" if "--filter" in a else "ps")
+            elif a[:2] == ("network", "inspect"):
+                out.append("network inspect")
+            else:
+                out.append(a[0])
+        return out
+
+    def elapsed(self):
+        return self.t - self.start
 
 
 class Base(unittest.TestCase):
@@ -765,19 +833,46 @@ class K3dTests(Base):
         mod, env = self.fx.load()
         real, timeouts = mod.run, []
 
-        def timing_out(argv, timeout=15):
-            out = real(argv, timeout=timeout)
+        tr = Traced(mod)
+        real_ex = mod._exec
+
+        def ex(argv, timeout):
             if argv[1] == "rm":
                 timeouts.append(timeout)
-                return None
-            return out
-        mod.run = timing_out
+                real_ex(argv, timeout)
+                raise subprocess.TimeoutExpired(argv, timeout)
+            return real_ex(argv, timeout)
+        mod._exec = ex
         with mock.patch.dict(os.environ, env), mock.patch("os.kill", side_effect=AssertionError):
             mod.main()
         self.assertNotIn("FAILED", self.fx.text("logger.log"))
         self.assertIn('gitea_runner_reap_last_reaped{kind="container"} 3', self.fx.prom())
         self.assertEqual(len(timeouts), 1)
         self.assertTrue(5 <= timeouts[0] <= 45, timeouts)
+
+    def test_a_cli_killed_while_dockerd_still_removes_counts_only_what_is_gone(self):
+        # the rm times out with a0 still being removed: the re-list still shows it, so it is FAILED and not
+        # counted; it is not retried by a second rm in this tick; by the next tick dockerd is done, and nothing
+        # is removed twice
+        self.half(rm_slow=["a0"])
+        mod, env = self.fx.load()
+        tr = Traced(mod, cost=lambda name, args, final: 99 if args[:1] == ("rm",) else 0.0)
+        with mock.patch.dict(os.environ, env), mock.patch("os.kill", side_effect=AssertionError):
+            mod.main()
+        self.assertEqual(self.removals(), ["rm -f -v a0 lb s0"])
+        self.assertEqual(tr.labels().count("rm"), 1)
+        failed = [l for l in self.fx.text("logger.log").splitlines() if "FAILED" in l]
+        self.assertEqual(len(failed), 1)
+        self.assertIn("k3d-half-agent-0", failed[0])
+        self.assertIn('gitea_runner_reap_last_reaped{kind="container"} 2', self.fx.prom())
+        rm_call = [c for c in tr.trace if c.args[:1] == ("rm",)][0]
+        self.assertTrue(5 <= rm_call.timeout <= 45, rm_call.timeout)
+        (self.fx.root / "state.json").unlink()
+        (self.fx.root / "logger.log").unlink()
+        self.fx.run()
+        self.assertEqual(self.removals(), ["rm -f -v a0 lb s0"], "nothing is removed twice")
+        self.assertNotIn("FAILED", self.fx.text("logger.log"))
+        self.assertIn('gitea_runner_reap_last_reaped{kind="container"} 0', self.fx.prom())
 
     def test_a_failed_relist_counts_nothing_and_says_so(self):
         self.half(ps_fail_after_rm=True)
@@ -787,6 +882,109 @@ class K3dTests(Base):
         self.assertIn("removal outcome unknown", log)
         self.assertNotIn("reap k3d leftover container", log)
         self.assertIn('gitea_runner_reap_last_reaped{kind="container"} 0', self.fx.prom())
+
+    def run_traced(self, tr_cost=None, **over):
+        mod, env = self.fx.load(**over)
+        tr = Traced(mod, cost=tr_cost)
+        with mock.patch.dict(os.environ, env), mock.patch("os.kill", side_effect=AssertionError):
+            mod.main()
+        return mod, tr
+
+    def test_nothing_runs_between_the_last_final_check_read_and_the_rm(self):
+        # the exact order of every external call of a removed cluster: ... ps(filter) -> network inspect ->
+        # inspect -> rm -> ps, with NO logger or other call between the last read and the rm, and exactly one
+        # unfiltered full-id listing after it
+        self.half()
+        mod, tr = self.run_traced()
+        seq = tr.labels()
+        self.assertEqual(seq.count("rm"), 1)
+        i = seq.index("rm")
+        self.assertEqual(seq[i - 3:i + 2], ["ps:filter", "network inspect", "inspect", "rm", "ps"], seq)
+        after = [c for c in tr.trace[i + 1:] if c.name == "docker"]
+        self.assertEqual([c.args for c in after], [("ps", "-aq", "--no-trunc")], "ONE unfiltered listing after the rm")
+        self.assertEqual(tr.trace[i].args, ("rm", "-f", "-v", "a0", "lb", "s0"))
+        self.assertEqual(seq[i + 2:], ["log"] * 3 + seq[i + 2 + 3:])   # the per-container log lines come after it
+        # every call's timeout stays within what was left of the pass when it started (a log line may use the
+        # 5 s grace past the deadline), the final check's within the part kept for the rm and the re-list
+        for c in tr.trace:
+            self.assertLessEqual(c.timeout, c.left + (mod.LOG_GRACE_SEC if c.name == "logger" else 0) + 1e-6, c)
+            if c.final:
+                self.assertLessEqual(c.timeout, c.left - mod.FINAL_RESERVE_SEC + 1e-6, c)
+        self.assertLessEqual(tr.trace[i].timeout, tr.trace[i].left - mod.K3D_RELIST_SEC + 1e-6)
+        self.assertLessEqual(tr.trace[i + 1].timeout, mod.K3D_RELIST_SEC)
+
+    def test_a_slow_final_check_is_refused_and_state_and_beacon_are_still_written(self):
+        # each read of the final check takes 9.9 s of a 35 s pass: the third has only 5.2 s of its share left,
+        # is cut, and the unit is kept (deadline): no rm, and the run still writes its state and beacon
+        self.half()
+        mod, tr = self.run_traced(lambda name, args, final: 9.9 if final else 0.0, GITEA_REAP_DEADLINE_SEC="35")
+        self.assertNotIn("rm", tr.labels())
+        self.assertEqual(self.removals(), [])
+        self.assertIn('last_k3d_kept{reason="deadline"} 1', self.fx.prom())
+        self.assertIn("gitea_runner_reap_last_run_seconds", self.fx.prom())
+        self.assertIn("last_pass", self.fx.state())
+        final_calls = [c for c in tr.trace if c.final]
+        self.assertEqual(len(final_calls), 3)
+        for c in final_calls:
+            self.assertLessEqual(c.timeout, c.left - mod.FINAL_RESERVE_SEC + 1e-6, c)
+        self.assertLessEqual(tr.elapsed(), 35 + mod.LOG_GRACE_SEC)
+
+    def test_a_slow_logger_cannot_push_the_pass_past_its_deadline(self):
+        # twelve registries, each unit ending in a log line that takes as long as it is allowed: the pass
+        # still stops starting units at 20 s left, logs the skipped ones in ONE line, and finishes by 55 s
+        self.fx.docker(containers=[ctr(f"r{n:02d}", f"k3d-reg-{n:02d}", 30_000, 30_000, labels=k3d()) for n in range(12)])
+        mod, tr = self.run_traced(lambda name, args, final: 99 if name == "logger" else 0.0)
+        self.assertEqual(len(self.removals()), 11)
+        self.assertIn('last_k3d_kept{reason="deadline"} 1', self.fx.prom())
+        self.assertIn("gitea_runner_reap_last_run_seconds", self.fx.prom())
+        self.assertIn("last_pass", self.fx.state())
+        self.assertLessEqual(tr.elapsed(), mod.DEADLINE_SEC + mod.LOG_GRACE_SEC + 1e-6)
+        for c in tr.trace:
+            if c.name == "logger":
+                self.assertLessEqual(c.timeout, mod.LOG_TIMEOUT_SEC)
+        self.assertEqual(len([c for c in tr.trace if c.name == "logger" and "lack of time" in c.args[-1]]), 1)
+
+    def test_units_skipped_for_lack_of_time_are_logged_in_one_line(self):
+        self.fx.docker(containers=[ctr(f"r{n}", f"k3d-reg-{n}", 30_000, 30_000, labels=k3d()) for n in range(3)])
+        self.spend(35)
+        self.assertEqual(self.removals(), [])
+        lines = [l for l in self.fx.text("logger.log").splitlines() if "lack of time" in l]
+        self.assertEqual(len(lines), 1)
+        for n in range(3):
+            self.assertIn(f"k3d container k3d-reg-{n}", lines[0])
+        self.assertIn('last_k3d_kept{reason="deadline"} 3', self.fx.prom())
+
+    def test_a_refused_call_is_a_failed_call_never_a_removal(self):
+        # with the pass out of time every docker call is refused (nothing is spawned), so no inventory, no
+        # removal; the journal and logger are refused too, and the run still ends normally
+        self.half()
+        mod, env = self.fx.load()
+        mod.T0 -= 60
+        spawned = []
+        mod._exec = lambda argv, timeout: spawned.append(argv) or self.fail("a call was spawned past the deadline")
+        with mock.patch.dict(os.environ, env), mock.patch("os.kill", side_effect=AssertionError):
+            mod.main()
+        self.assertEqual(spawned, [])
+        self.assertIn("gitea_runner_reap_last_run_seconds", self.fx.prom())
+
+    def cluster_of(self, n):
+        c = "big"
+        return [ctr(f"m{i:02d}", f"k3d-{c}-agent-{i}", 30_000, 30_000, labels=k3d(c, "agent")) for i in range(n)]
+
+    def test_a_group_of_fifty_goes_in_one_call_and_fifty_one_is_kept(self):
+        self.fx.docker(containers=self.cluster_of(50))
+        self.fx.run()
+        self.assertEqual(self.removals(), ["rm -f -v " + " ".join(f"m{i:02d}" for i in range(50))])
+        self.assertIn('gitea_runner_reap_last_reaped{kind="container"} 50', self.fx.prom())
+        for mode in ("log", "enforce"):
+            with self.subTest(mode=mode):
+                for f in ("state.json", "docker.log", "logger.log"):
+                    (self.fx.root / f).unlink(missing_ok=True)
+                self.fx.docker(containers=self.cluster_of(51))
+                self.fx.run(GITEA_REAP_MODE=mode)
+                self.assertEqual(self.removals(), [], "never removed in pieces, nor by the generic path")
+                self.assertIn('last_k3d_kept{reason="too_large"} 1', self.fx.prom())
+                self.assertIn("kept: 51 containers is more than the 50", self.fx.text("logger.log"))
 
     def spend(self, seconds, after_snapshot=2, **over):
         """Run with `seconds` of the pass's deadline used up once the n-th snapshot is taken (T0 moves back)."""
@@ -808,7 +1006,7 @@ class K3dTests(Base):
         self.spend(35)    # 15 s left of 50: under K3D_UNIT_MIN_SEC
         self.assertEqual(self.removals(), [])
         self.assertIn('last_k3d_kept{reason="deadline"} 1', self.fx.prom())
-        self.assertIn("too little for its final check", self.fx.text("logger.log"))
+        self.assertIn("kept for lack of time (1;", self.fx.text("logger.log"))
         self.assertIn("gitea_runner_reap_last_run_seconds", self.fx.prom())      # beacon still written
         self.assertIn("last_pass", self.fx.state())                              # state still written
 
@@ -832,10 +1030,10 @@ class K3dTests(Base):
         mod, env = self.fx.load()
         real, timeouts = mod.run, []
 
-        def spy(argv, timeout=15):
+        def spy(argv, timeout=15, **kw):
             if argv[1] == "rm":
-                timeouts.append(timeout)
-            return real(argv, timeout=timeout)
+                timeouts.append(min(timeout, mod.time_left() - kw.get("reserve", 0)))
+            return real(argv, timeout=timeout, **kw)
         mod.run = spy
         orig, calls = mod.docker_snapshot, []
 
