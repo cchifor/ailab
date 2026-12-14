@@ -234,6 +234,59 @@ Resume in the reverse order, again by commit: `identity` to 1 and wait for Ready
 then `specpulse-hosted` to 1 and wait for 2/2 Ready. Do NOT use `suspend: true` for this: a suspended Kustomization
 ignores later replica changes in Git. Keep the window short; the install layer's Job is untouched.
 
+## Offline backup and restore drill (phase 2.5)
+
+Design and reasons: `plans/2026-12-14-specpulse-hosted-phase25-backup-plan.md`. A backup is ONE matched set: the
+Keycloak database dump, the `control` and `customers` volumes copied offline, and a manifest binding them to the exact
+images and Git revisions. It is taken only with every writer stopped, encrypted to one age public key, kept on the
+workstation outside any worktree, and copied to Drive. It is UNVERIFIED until the Drive read-back and a drill pass.
+The set is secret-bearing (realm signing keys, possibly the Google broker secret, customer repositories): Tier C.
+
+Before the first backup the owner generates the key: `just sp-backup-keygen` (network-disabled container, the private
+identity goes only to the clipboard, then into the password manager entry; clipboard history and cloud sync must be off,
+the recipe refuses otherwise). Commit the public recipient as `kubernetes/apps/specpulse-hosted/backup/recipients.txt`
+(exactly one key; absent = the recipes refuse). Keep every earlier private key until the sets it protects have expired.
+Never put the key in OpenBao, CI, a transcript or argv.
+
+**Capture (one outage, budget 90 min, the recipe's own timeout inside it):**
+
+1. `just sp-backup-baseline` BEFORE any stop commit (image IDs, revisions, the installer Job name resolved from the
+   applied install revision, never assumed to be `install-r1`).
+2. Stop by commits, as in "Maintenance scale-down": app to 0 and applied; confirm `web` and `provision` exited and no
+   provisioning was in progress; then Keycloak to 0. `just sp-backup-check --start-clock` starts the clock;
+   `just sp-backup-stopped <baseline-sha>` proves the stop commits changed only replica counts.
+3. `just sp-backup <confirmed-public-key>`. It refuses unless the preconditions hold (twice, 20 s apart; again at the
+   end): both Deployments at 0; applied revisions as derived; no pod but the CNPG instances, the completed installer's
+   pod and its own copy pod (admitted by UID); no `identity` session; the primary settled; no volume attachment from
+   anyone else. It copies, never opens the source SQLite, verifies each stream's digest and byte count before age, and
+   publishes atomically. It prints the manifest SHA-256: RECORD IT in the password-manager entry, keyed by the stamp.
+4. Resume immediately (Keycloak Ready first, then the app), then run the post-resume checks (Keycloak Ready, app 2/2,
+   worker health). Upload, read-back and the drill are OFF the outage path.
+
+A stranded copy pod (the recipe died): `kubectl --context admin@ai -n specpulse-hosted delete pod sp-backup-copy
+--wait` and confirm `kubectl get volumeattachments` no longer lists the two PVs before resuming.
+
+**Drill (any time, after the outage):** `just sp-restore-drill <stamp> <manifest-sha256>` with the identity on the
+clipboard and `SP_SOPS_AGE_KEY` pointing at the estate age identity. It creates `sp-restore-drill` (refuses an existing
+one), proves isolation with direct-address probes, restores into a plain PostgreSQL pod (non-superuser `identity` owner)
+and memory-backed volumes, runs the owner's SQLite checks, the exact inventory comparison, PostgreSQL fact checks, then
+releases Keycloak and the app health gate in order. Output is PASS/FAIL lines only. `just sp-restore-drill-down` removes
+the namespace; any PV left behind is reported and NEVER deleted by the recipe (investigate by claimRef, UID and handle).
+Record a non-sensitive acceptance line keyed by stamp and digest. `just sp-backup-rehearsal` runs the whole path locally in
+Docker with fault injection.
+
+**Disaster recovery (the real restore, not the drill):** replace the lost PVCs and CNPG cluster with ingress, Keycloak,
+the installer and the app all held at zero; initdb a fresh cluster (owner `identity`; CNPG generates a NEW
+`sp-identity-pg-app` password, which Keycloak picks up from the Secret); `pg_restore --role=identity -O -x -e` into it;
+extract both archives as uid 10001 into the new volumes; only then resume Keycloak, then the app. The empty-database
+bootstrap and the bootstrap-admin procedure in this runbook are NOT recovery of populated data. The matched SOPS Secrets
+are taken from Git at the revisions in the manifest and decrypted with the estate identity; none is regenerated.
+
+**Residuals:** the identity is on the clipboard during a drill; one site holds the NAS and the workstation, so Drive is the
+only off-site copy; the recovery point is the last ACCEPTED run; Windows paging and host egress are uncontrolled; the SOPS
+age key is not escrowed by this work. The recurring schedule and its alerts are a PHASE 4 PREREQUISITE (before DNS
+publication) and are not built here.
+
 ## Keycloak administration
 
 After the installer runs no human administrator exists: `sp-install` is deleted, `sp-provision` can only create

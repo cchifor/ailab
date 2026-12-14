@@ -1,0 +1,132 @@
+# The restore-drill pod (phase 2.5, D7): ONE pod, containers on loopback, GATED IN ORDER by release files under /gate
+# (memory-backed). Nothing starts on empty or half-restored data: postgres runs first and idle; `keycloak` waits for
+# /gate/keycloak, `app` for /gate/app, and the recipe writes each only after the previous stage passed.
+# No Secret object carries data: the recipe streams plaintext in with `kubectl exec` into the memory-backed volumes.
+# Placeholders: __RUN__, __DEADLINE__, __CNPG_IMAGE__ (the manifest's resolved digest), __CUSTOMERS_MEDIUM__ ("Memory"
+# or ""), __CUSTOMERS_LIMIT__, __PG_LIMIT__.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: drill
+  namespace: sp-restore-drill
+  labels:
+    ailab.io/purpose: specpulse-restore-drill
+  annotations:
+    ailab.io/backup-run: "__RUN__"
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  activeDeadlineSeconds: __DEADLINE__
+  securityContext:
+    runAsNonRoot: true
+    fsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: postgres
+      image: __CNPG_IMAGE__
+      # A bootstrap administrator separate from the application role. `identity` is NOT a superuser and owns the
+      # database, so the restore and the access checks run as the role CNPG creates. Statements, COPY context and error
+      # text are not logged (Alloy tails pod stdout independently of kubectl).
+      command:
+        - bash
+        - -c
+        - |
+          set -eu
+          initdb -D /pgdata/data -U drill_admin --auth-local=trust --auth-host=trust >/dev/null
+          exec postgres -D /pgdata/data -c listen_addresses=127.0.0.1 -c unix_socket_directories=/pgdata \
+            -c log_statement=none -c log_min_error_statement=panic -c log_min_messages=panic \
+            -c log_error_verbosity=terse -c log_connections=off -c log_disconnections=off
+      securityContext: &restricted
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+        runAsNonRoot: true
+        runAsUser: 26
+        runAsGroup: 26
+        seccompProfile:
+          type: RuntimeDefault
+      resources:
+        requests: { cpu: 250m, memory: 1Gi }
+        limits: { memory: 2Gi }
+      volumeMounts:
+        - { name: pgdata, mountPath: /pgdata }
+    - name: verify
+      image: registry.chifor.me/specpulse/specpulse@sha256:1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542
+      command: ["python", "-I", "-c", "import time; time.sleep(__DEADLINE__)"]
+      securityContext:
+        <<: *restricted
+        runAsUser: 10001
+        runAsGroup: 10001
+        readOnlyRootFilesystem: true
+      resources:
+        requests: { cpu: 100m, memory: 512Mi }
+        limits: { memory: 1Gi }
+      volumeMounts: &appmounts
+        - { name: gate, mountPath: /gate }
+        - { name: control, mountPath: /control }
+        - { name: customers, mountPath: /data }
+        - { name: secrets-web, mountPath: /run/secrets }
+        - { name: tmp, mountPath: /tmp }
+    - name: keycloak
+      image: quay.io/keycloak/keycloak:26.7.5@sha256:37dbaf6f0722c9ec246335f36e1ef8b2e6cb960f7c27e0d8c615121a3d475a85
+      command:
+        - bash
+        - -c
+        - |
+          until [ -e /gate/keycloak ]; do sleep 1; done
+          exec /opt/keycloak/bin/kc.sh start
+      env:
+        - { name: KC_DB, value: postgres }
+        - { name: KC_DB_URL, value: "jdbc:postgresql://127.0.0.1:5432/identity" }
+        - { name: KC_DB_USERNAME, value: identity }
+        - { name: KC_DB_PASSWORD, value: loopback-trust } # not a secret: trust auth on 127.0.0.1 inside a no-network pod
+        - { name: KC_HOSTNAME, value: "https://auth.specpulse.ai" }
+        - { name: KC_HOSTNAME_STRICT, value: "true" }
+        - { name: KC_HTTP_ENABLED, value: "true" }
+        - { name: KC_HEALTH_ENABLED, value: "true" }
+        - { name: KC_HTTP_ACCESS_LOG_ENABLED, value: "false" }
+        - { name: KC_LOG_LEVEL, value: error }
+      securityContext:
+        <<: *restricted
+        runAsUser: 1000
+        runAsGroup: 1000
+      resources:
+        requests: { cpu: 500m, memory: 1Gi }
+        limits: { memory: 2Gi }
+      volumeMounts:
+        - { name: gate, mountPath: /gate, readOnly: true }
+        - { name: tmp-kc, mountPath: /tmp }
+    - name: app
+      image: registry.chifor.me/specpulse/specpulse@sha256:1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542
+      # The start gate (parent plan): hosted_app(..., scheduled=False). No worker, no installer, no scheduler.
+      command:
+        - python
+        - -I
+        - -c
+        - |
+          import os, time
+          while not os.path.exists("/gate/app"):
+              time.sleep(1)
+          import sys; os.execv(sys.executable, [sys.executable, "-I", "/gate/app_health.py"])
+      env:
+        - { name: SP_ORIGIN, value: "https://specpulse.ai" }
+        - { name: SP_AUTHORITY, value: "https://auth.specpulse.ai" }
+        - { name: SPECPULSE_UI, value: all }
+        - { name: HOME, value: /data/home }
+      securityContext:
+        <<: *restricted
+        runAsUser: 10001
+        runAsGroup: 10001
+      resources:
+        requests: { cpu: 100m, memory: 512Mi }
+        limits: { memory: 1Gi }
+      volumeMounts: *appmounts
+  volumes:
+    - { name: gate, emptyDir: { medium: Memory, sizeLimit: 8Mi } }
+    - { name: pgdata, emptyDir: { medium: Memory, sizeLimit: __PG_LIMIT__ } }
+    - { name: control, emptyDir: { medium: Memory, sizeLimit: 128Mi } }
+    - { name: customers, emptyDir: { medium: "__CUSTOMERS_MEDIUM__", sizeLimit: __CUSTOMERS_LIMIT__ } }
+    - { name: secrets-web, emptyDir: { medium: Memory, sizeLimit: 1Mi } }
+    - { name: tmp, emptyDir: { medium: Memory, sizeLimit: 64Mi } }
+    - { name: tmp-kc, emptyDir: { medium: Memory, sizeLimit: 256Mi } }

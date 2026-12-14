@@ -329,3 +329,45 @@ edge-gateway-plan *args:
 
 edge-gateway-apply *args:
     python scripts/edge/gateway.py apply {{args}}
+
+# Hosted SpecPulse offline backup and restore drill (phase 2.5; docs/runbooks/specpulse-hosted.md "Offline backup and
+# restore drill"). The host runs only docker, git and this script; every tool runs in the pinned tooling image. READ-ONLY on
+# the cluster except the one-off copy pod (sp-backup) and the drill namespace (sp-restore-drill). Never scales, commits,
+# merges or touches Flux: the stop and resume steps are reviewed Git commits. The recipes fail closed without
+# kubernetes/apps/specpulse-hosted/backup/recipients.txt (the owner generates the key: `just sp-backup-keygen`).
+sp-backup-build:
+    bash scripts/specpulse-backup.sh build
+
+# Generates the age keypair in a network-disabled container; the private identity goes ONLY to the clipboard (paste it
+# into the password manager, then Enter), the public recipient is printed.
+sp-backup-keygen:
+    bash scripts/specpulse-backup.sh keygen
+
+# BEFORE the first stop commit: records image IDs, revisions and the installer Job resolved from the applied revision.
+sp-backup-baseline:
+    bash scripts/specpulse-backup.sh baseline
+
+# AFTER both stop commits: only replica counts may differ since BASE_SHA; records the stopped revisions.
+sp-backup-stopped base_sha:
+    bash scripts/specpulse-backup.sh stopped {{base_sha}}
+
+# Read-only quiesce preconditions; `--start-clock` at the first stop starts the 90 min outage budget.
+sp-backup-check *args:
+    bash scripts/specpulse-backup.sh check {{args}}
+
+# Capture the matched, encrypted set (public key only; never decrypts). RECIPIENT is the independently confirmed public key.
+sp-backup recipient:
+    bash scripts/specpulse-backup.sh backup {{recipient}}
+
+# Restore drill into the isolated namespace. MANIFEST_SHA256 is the digest the owner recorded for this STAMP. Needs the key
+# on the clipboard and SP_SOPS_AGE_KEY (path of the estate age identity, read-only, network-disabled container).
+sp-restore-drill stamp manifest_sha256:
+    bash scripts/specpulse-backup.sh drill {{stamp}} {{manifest_sha256}}
+
+# Removes the drill namespace and reports (never deletes) any PV it left.
+sp-restore-drill-down:
+    bash scripts/specpulse-backup.sh drill-down
+
+# Local Docker rehearsal with fault injection (no cluster, no key, no Drive).
+sp-backup-rehearsal:
+    bash scripts/tests/specpulse-backup-rehearsal.sh

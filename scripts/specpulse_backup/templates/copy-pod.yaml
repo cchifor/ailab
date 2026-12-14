@@ -1,0 +1,64 @@
+# One-off copy pod (phase 2.5, D3). NOT in any Flux path: the recipe applies it by hand, after the quiesce checks, and
+# deletes it on every exit. Placeholders: __DEADLINE__ (seconds, from the outage clock), __RUN__ (run id).
+# The label is DEDICATED: it matches no app, installer, identity or CNPG grant, so no additive allow applies to it.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: sp-backup-copy
+  namespace: specpulse-hosted
+  labels:
+    ailab.io/purpose: specpulse-backup-copy
+  annotations:
+    ailab.io/backup-run: "__RUN__"
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  activeDeadlineSeconds: __DEADLINE__
+  terminationGracePeriodSeconds: 5
+  # No fsGroup: nothing recursive runs on the claims. The mount roots are 0:10001 and group-readable (2775 observed).
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: copy
+      image: registry.chifor.me/specpulse/specpulse@sha256:1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542
+      command: ["python", "-I", "-c", "import time; time.sleep(__DEADLINE__)"]
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      resources:
+        requests: { cpu: 100m, memory: 256Mi, ephemeral-storage: 64Mi }
+        limits: { cpu: "1", memory: 1Gi, ephemeral-storage: 256Mi }
+      volumeMounts:
+        - { name: control, mountPath: /control, readOnly: true }
+        - { name: customers, mountPath: /data, readOnly: true }
+        - { name: scratch, mountPath: /scratch } # memory-backed: the disposable copy for schema_migrations and counts
+  volumes:
+    - name: control
+      persistentVolumeClaim: { claimName: control, readOnly: true }
+    - name: customers
+      persistentVolumeClaim: { claimName: customers, readOnly: true }
+    - name: scratch
+      emptyDir: { medium: Memory, sizeLimit: 512Mi }
+---
+# No ingress and no egress for the copy pod. (kubectl exec does not use the pod network.)
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: sp-backup-copy-deny
+  namespace: specpulse-hosted
+spec:
+  podSelector:
+    matchLabels:
+      ailab.io/purpose: specpulse-backup-copy
+  policyTypes: [Ingress, Egress]
