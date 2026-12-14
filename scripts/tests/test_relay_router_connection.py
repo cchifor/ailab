@@ -292,7 +292,15 @@ class RouterTrust(unittest.TestCase):
         # api: the researcher (the worker budget refuses subscription transports); subscription: the
         # canary's codex-2 and claude routes; local: its LAN qwen route. Nothing else.
         self.assertEqual(ceiling["access"], ["api", "subscription", "local"])
-        self.assertEqual(ceiling["maxLifetimeSeconds"], 86400)
+        # TEMPORARY 1500 for one key-rotation test window; the restore PR puts 86400 back. Plan:
+        # plans/2026-12-14-relay-router-key-rotation-evidence-plan.md
+        # Tripwire: the temporary value must not outlive its window. From 2026-12-16 (UTC) this fails until the
+        # restore PR puts 86400 back (and removes these lines with the pin).
+        import datetime
+        self.assertLessEqual(datetime.datetime.now(datetime.timezone.utc).date(), datetime.date(2026, 12, 15),
+                             "maxLifetimeSeconds is still the temporary 1500 of the 2026-12-14 Router key-rotation "
+                             "test: merge the restore PR (back to 86400)")
+        self.assertEqual(ceiling["maxLifetimeSeconds"], 1500)
         # 48 = 24 agent slots x 2 keys (held + successor), with no other live keys (owner,
         # 2026-12-13); capacity = floor((maxKeys - other live keys) / 2). See the manifest comment.
         self.assertEqual(ceiling["maxKeys"], 48)
