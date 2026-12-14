@@ -129,9 +129,9 @@
       "allowedVersions": "/^16\\./"
     },
     {
-      "description": "Hosted SpecPulse identity (kubernetes/apps/specpulse-hosted/): Keycloak and the sp-identity-pg operand image are upgraded by hand, never automerged. Keycloak migrates its schema on upgrade and the plan (plans/2026-12-14-specpulse-hosted-signin.md, Rollback) requires a matched offline backup first; the PostgreSQL image is the stored identity data. Scoped by path, so the same image names elsewhere keep their rules, and the cluster leaves the infra-pg group (its own PRs; the 17.x hold still applies by package name). The Keycloak pin carries a tag next to the digest on purpose: a tagless digest gives Renovate nothing to follow (see the tagless-pin rules above).",
+      "description": "Hosted SpecPulse identity (kubernetes/apps/specpulse-hosted/): Keycloak, the sp-identity-pg operand image and the wait-for-db init container (docker.io/library/postgres, a pg_isready client only, held here so other postgres groups never edit this directory) are upgraded by hand, never automerged. Keycloak migrates its schema on upgrade and the plan (plans/2026-12-14-specpulse-hosted-signin.md, Rollback) requires a matched offline backup first; the PostgreSQL image is the stored identity data. Scoped by path, so the same image names elsewhere keep their rules, and the cluster leaves the infra-pg group (its own PRs; the 17.x hold still applies by package name). The Keycloak pin carries a tag next to the digest on purpose: a tagless digest gives Renovate nothing to follow (see the tagless-pin rules above).",
       "matchFileNames": ["kubernetes/apps/specpulse-hosted/**"],
-      "matchPackageNames": ["quay.io/keycloak/keycloak", "/^ghcr\\.io\\/cloudnative-pg\\/postgresql(-[a-z0-9]+)?$/"],
+      "matchPackageNames": ["quay.io/keycloak/keycloak", "/^ghcr\\.io\\/cloudnative-pg\\/postgresql(-[a-z0-9]+)?$/", "docker.io/library/postgres", "postgres"],
       "automerge": false,
       "addLabels": ["no-automerge"]
     },
