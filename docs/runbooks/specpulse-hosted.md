@@ -477,9 +477,21 @@ settings are already live: Bot Fight Mode and JS detections off, and the zone's 
 records together with the settings, or without them, fails, whatever it targets
 (`scripts/tests/cloudflare_dns_guards.py` plans both).
 
-1. **Prep merged.** Flux rolls the connectors on the config-revision bump. Run
-   `kubectl --context admin@ai -n edge rollout status deploy/cloudflared`. The tunnel listener still answers 404 for
-   both names.
+1. **Prep merged.** Flux rolls the connectors on the config-revision bump. `rollout status` alone can pass on the
+   old Deployment before Flux has applied the merge, and a connector's readiness only proves the tunnel, not its
+   routes. So, in order:
+   - `flux --context admin@ai get kustomizations apps` shows the merge commit as its applied revision;
+   - both connector pods carry the new `chifor.me/config-revision`, and the ConfigMap holds the new routes:
+
+     ```sh
+     K="kubectl --context admin@ai -n edge"
+     $K get pods -l app.kubernetes.io/name=cloudflared -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.annotations.chifor\.me/config-revision} {.status.phase}{"\n"}{end}'
+     $K get configmap cloudflared-config -o jsonpath='{.data.config\.yaml}' | grep -A1 specpulse
+     ```
+
+     Two pods, both `Running` with the commit's revision; the two names route to
+     `http://edge-proxy-tunnel.edge.svc.cluster.local:8080`;
+   - then `$K rollout status deploy/cloudflared`. The tunnel listener still answers 404 for both names.
 2. **Zone settings.** The owner gives the token every permission `specpulse-zone.tf` needs, each `Edit`:
    - on `specpulse.ai`, `Bot Management` (`cloudflare_bot_management.specpulse`; the API's PUT accepts only Bot
      Management Write, not Zone Settings);
@@ -570,8 +582,20 @@ records together with the settings, or without them, fails, whatever it targets
 
    Public sign-up never runs without the `/auth/start` rate limit. The zone settings are applied and read back
    before the flip, so this already holds.
-5. **Flip, proxy first.** Merge the flip commit and wait for `edge-proxy` to roll: the tunnel listener now serves both
-   names. Then the two records:
+5. **Flip, proxy first.** Merge the flip commit and wait until EVERY proxy pod runs the flipped config, before any
+   record exists:
+   - `flux --context admin@ai get kustomizations edge-proxy` shows the flip commit as its applied revision;
+   - every pod mounts the DaemonSet's current Caddyfile ConfigMap (its name carries the content hash) and is Ready:
+
+     ```sh
+     $K get ds edge-proxy -o jsonpath='{.spec.template.spec.volumes[?(@.name=="caddyfile")].configMap.name}{"\n"}'
+     $K get pods -l app.kubernetes.io/name=edge-proxy -o jsonpath='{range .items[*]}{.metadata.name} {.spec.volumes[?(@.name=="caddyfile")].configMap.name} {.status.containerStatuses[?(@.name=="caddy")].ready}{"\n"}{end}'
+     $K rollout status ds/edge-proxy
+     ```
+
+     Every pod names the DaemonSet's ConfigMap, and is `true`.
+
+   The tunnel listener now serves both names. Then the two records:
 
    ```sh
    tofu plan '-target=cloudflare_dns_record.edge["specpulse-ai"]' '-target=cloudflare_dns_record.edge["specpulse-ai-auth"]' -out=phase4-dns.tfplan
