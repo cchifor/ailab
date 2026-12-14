@@ -72,11 +72,29 @@ All commands use `kubectl --context admin@ai -n specpulse-hosted` (written `K` b
    K exec deploy/specpulse-hosted -c web -- sh -c "cat /control/.ailab-sentinel /data/.ailab-sentinel"   # two lines, both $ID
    K exec deploy/specpulse-hosted -c web -- rm -f /control/.ailab-sentinel /data/.ailab-sentinel
    ```
-5. **Owner-only modes after the remount.**
-   `K exec deploy/specpulse-hosted -c web -- find /data /control -maxdepth 3 -printf '%m %U:%G %p\n'`: `/data/home` is
-   `700`, files the app created under `/control` are `600`, nothing is group- or world-writable. The closed policy admits
-   no customer, so no `/data/workspaces/<realm>` exists yet: repeat this on the first real workspace of the phase 3 test
-   (directories `700`; `app.db`, `seats.toml` and `api-key` `600`) before accepting it.
+5. **Owner-only modes after the remount.** Two parts. First the mount roots, which are the filesystem's and the
+   fsGroup's, not the app's:
+
+   ```sh
+   K exec deploy/specpulse-hosted -c web -- stat -c '%a %u:%g %n' /data /control
+   ```
+
+   Expected exactly `2770 0:10001 /data` and `2770 0:10001 /control` (group 10001 with setgid, from `fsGroup`).
+   `lost+found` on the volume, if present, is root-owned and ignored. Then everything the app created, audited by a
+   command that prints ONLY violations, so empty output is the pass:
+
+   ```sh
+   K exec deploy/specpulse-hosted -c web -- find /data /control -mindepth 1 \
+     \( -path /data/lost+found -o -path /control/lost+found \) -prune -o \
+     \( \( -type d ! -perm 2700 ! -perm 0700 \) -o \( -type f ! -perm 0600 \) -o \( ! -type d ! -type f \) \
+        -o ! -uid 10001 -o ! -gid 10001 \) -printf '%m %u:%g %y %p\n'
+   ```
+
+   Pass condition: every app-owned directory (`/data/home`, `/data/workspaces`, each workspace directory) is `2700` or
+   `0700` and owned `10001:10001` (the setgid bit is inherited from the root and expected); every app-owned file
+   (`identity.db`, `app.db`, `seats.toml`, the `api-key` file, credential files) is `0600` and owned `10001:10001`;
+   anything else printed is a STOP. The closed policy admits no customer, so no `/data/workspaces/<realm>` exists yet:
+   repeat both parts on the first real workspace of the phase 3 test before accepting it.
 
 ## Pre-retirement checks (before the retirement commit, and again after it)
 
