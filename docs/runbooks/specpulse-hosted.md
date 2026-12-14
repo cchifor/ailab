@@ -299,6 +299,13 @@ run `just sp-backup-recover-capture`: it recovers the dead run lock, proves the 
 records belong to ONE capture (matching token), removes them and the partial `.staging-*` directory, and refuses otherwise.
 Then `just sp-backup-finalize` and a new baseline work.
 
+**Drill memory ceiling.** The drill pod is memory-backed throughout (decrypted repositories and SQLite never reach node-local
+storage), sized from the manifest inventory: the customers volume is twice the archived bytes plus 256 MiB, and the pod's
+memory limit covers it. A drill whose total would exceed `SP_DRILL_MEM_CEILING_MIB` (default 32768, 32 GiB) is REFUSED with
+`FAIL drill-exceeds-memory-ceiling` before anything is created; there is no disk fallback. When you hit it, either raise the
+ceiling for a node that really has the memory (`SP_DRILL_MEM_CEILING_MIB=<n> just sp-restore-drill ...`; the node-fit check
+still applies) or restore that set by the disaster-recovery procedure on a node sized for it.
+
 **Ending a cycle.** After the resume (and after `just sp-restore-drill-down` if a drill ran) run `just sp-backup-finalize`: it
 archives the cycle's records (`baseline.json`, `stopped.json`, `clock.json`) under the state's `run/archive/<run id>/` so the
 next `just sp-backup-baseline` can start. It refuses while a capture is active (`copy.json`) or a drill is (`drill.json`, which

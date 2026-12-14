@@ -2,8 +2,7 @@
 # (memory-backed). Nothing starts on empty or half-restored data: postgres runs first and idle; `keycloak` waits for
 # /gate/keycloak, `app` for /gate/app, and the recipe writes each only after the previous stage passed.
 # No Secret object carries data: the recipe streams plaintext in with `kubectl exec` into the memory-backed volumes.
-# Placeholders: __RUN__, __DEADLINE__, __CNPG_IMAGE__ (the manifest's resolved digest), __CUSTOMERS_MEDIUM__ ("Memory"
-# or ""), __CUSTOMERS_LIMIT__, __PG_LIMIT__, __PG_MEM__, __CONTROL_LIMIT__, __VERIFY_MEM__, __EPHEMERAL__, __APP_IMAGE__ and
+# Placeholders: __RUN__, __DEADLINE__, __CNPG_IMAGE__ (the manifest's resolved digest), __CUSTOMERS_LIMIT__, __PG_LIMIT__, __PG_MEM__, __CONTROL_LIMIT__, __VERIFY_MEM__, __APP_IMAGE__ and
 # __KEYCLOAK_IMAGE__ (both from the manifest: the drill restores with the images the backup was taken under).
 apiVersion: v1
 kind: Pod
@@ -61,8 +60,8 @@ spec:
         runAsGroup: 10001
         readOnlyRootFilesystem: true
       resources:
-        requests: { cpu: 100m, memory: __VERIFY_MEM__, ephemeral-storage: __EPHEMERAL__ }
-        limits: { memory: __VERIFY_MEM__, ephemeral-storage: __EPHEMERAL__ }
+        requests: { cpu: 100m, memory: __VERIFY_MEM__, ephemeral-storage: 64Mi }
+        limits: { memory: __VERIFY_MEM__, ephemeral-storage: 64Mi }
       volumeMounts: &appmounts
         - { name: gate, mountPath: /gate }
         - { name: control, mountPath: /control }
@@ -128,7 +127,7 @@ spec:
     - { name: gate, emptyDir: { medium: Memory, sizeLimit: 8Mi } }
     - { name: pgdata, emptyDir: { medium: Memory, sizeLimit: __PG_LIMIT__ } }
     - { name: control, emptyDir: { medium: Memory, sizeLimit: __CONTROL_LIMIT__ } }
-    - { name: customers, emptyDir: { medium: "__CUSTOMERS_MEDIUM__", sizeLimit: __CUSTOMERS_LIMIT__ } }
+    - { name: customers, emptyDir: { medium: Memory, sizeLimit: __CUSTOMERS_LIMIT__ } }
     - { name: secrets-web, emptyDir: { medium: Memory, sizeLimit: 1Mi } }
     - { name: tmp, emptyDir: { medium: Memory, sizeLimit: 64Mi } }
     - { name: tmp-kc, emptyDir: { medium: Memory, sizeLimit: 256Mi } }

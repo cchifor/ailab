@@ -529,6 +529,25 @@ def parse_quantity(text):
     return int(num)
 
 
+# The drill pod is ALWAYS memory-backed (decrypted repositories and SQLite never touch node-local storage), so its size is bounded
+# by memory. A drill that would need more than this ceiling is REFUSED, never moved to disk. Override: SP_DRILL_MEM_CEILING_MIB.
+DRILL_MEMORY_CEILING_MIB = 32768
+
+
+def drill_sizing(customers_bytes, control_bytes, pg_bytes, ceiling_mib=DRILL_MEMORY_CEILING_MIB):
+    """(sizes in MiB, refusal codes). Every volume is memory-backed with a sizeLimit from the inventory, and the memory limits
+    are the sum of what the containers and their volumes hold."""
+    mib = 2**20
+    pg = max(512, int(pg_bytes * 3 / mib) + 512)  # database, indexes and WAL headroom
+    cust = max(256, int(customers_bytes * 2 / mib) + 256)
+    ctl = max(64, int(control_bytes * 2 / mib) + 64)
+    verify = 512 + ctl + 64 + cust  # the customers volume is memory: it counts against the verify container
+    pg_mem = pg + 1024
+    total = pg_mem + verify + (2048 + 256) + 1024 + 128 + 64 + 256 + 8
+    sizes = {"pg": pg, "customers": cust, "control": ctl, "verify": verify, "pg_mem": pg_mem, "total": total}
+    return sizes, (["drill-exceeds-memory-ceiling"] if total > ceiling_mib else [])
+
+
 def check_resources(nodes, need_memory, need_ephemeral):
     """nodes: [{"memory","ephemeral","schedulable"}] allocatable quantities. Some one schedulable node must fit the whole
     drill pod; otherwise refuse before creating anything."""

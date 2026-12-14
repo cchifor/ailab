@@ -1111,9 +1111,9 @@ class TemplatePolicyTests(unittest.TestCase):
         for vol in spec["volumes"]:
             self.assertIn("emptyDir", vol, vol["name"])
         by = {v["name"]: v["emptyDir"] for v in spec["volumes"]}
-        for name in ("gate", "pgdata", "control", "secrets-web"):
+        for name in by:  # EVERY volume is memory-backed, whatever the inventory size
             self.assertEqual(by[name]["medium"], "Memory", name)
-        self.assertEqual(by["customers"]["medium"], "__CUSTOMERS_MEDIUM__")
+        self.assertNotIn("__CUSTOMERS_MEDIUM__", text)
         for c in spec["containers"]:
             sc = c["securityContext"]
             self.assertFalse(sc["allowPrivilegeEscalation"], c["name"])
@@ -1124,11 +1124,26 @@ class TemplatePolicyTests(unittest.TestCase):
                          ["__APP_IMAGE__", "__KEYCLOAK_IMAGE__", "__APP_IMAGE__"])
         self.assertTrue(spec["containers"][0]["image"].startswith("__CNPG"))
 
+    def test_a_large_inventory_is_sized_in_memory_or_refused_never_moved_to_disk(self):
+        """Finding: at 256 MiB or more the customers volume silently became disk-backed (decrypted data on node storage)."""
+        gib = 2**30
+        for size in (10 * 2**20, 255 * 2**20, 256 * 2**20, 3 * gib):
+            sizes, codes = lib.drill_sizing(size, 1 * 2**20, 50 * 2**20)
+            self.assertEqual(codes, [], size)
+            self.assertGreaterEqual(sizes["customers"], size * 2 // 2**20)  # the volume holds the data
+            self.assertGreaterEqual(sizes["verify"], sizes["customers"])      # and the container's limit covers the volume
+        sizes, codes = lib.drill_sizing(40 * gib, 2**20, 2**20)
+        self.assertEqual(codes, ["drill-exceeds-memory-ceiling"])
+        self.assertEqual(lib.drill_sizing(40 * gib, 2**20, 2**20, 10**9)[1], [])  # the ceiling is configurable
+        source = (PKG / "cli.py").read_text()
+        self.assertNotIn("cust_mem", source)  # no disk fallback branch
+        self.assertIn("SP_DRILL_MEM_CEILING_MIB", source)
+
     def test_every_placeholder_is_filled_by_the_renderer(self):
         from specpulse_backup import cli
         subs = dict(RUN="r", DEADLINE=1, CNPG_IMAGE="c@sha256:" + "0" * 64, APP_IMAGE="a@sha256:" + "1" * 64,
-                    KEYCLOAK_IMAGE="k@sha256:" + "2" * 64, CUSTOMERS_MEDIUM="Memory", CUSTOMERS_LIMIT="1Mi", PG_LIMIT="1Mi",
-                    PG_MEM="1Mi", CONTROL_LIMIT="1Mi", VERIFY_MEM="1Mi", EPHEMERAL="1Mi")
+                    KEYCLOAK_IMAGE="k@sha256:" + "2" * 64, CUSTOMERS_LIMIT="1Mi", PG_LIMIT="1Mi",
+                    PG_MEM="1Mi", CONTROL_LIMIT="1Mi", VERIFY_MEM="1Mi")
         for name in ("copy-pod.yaml", "drill-pod.yaml", "drill-namespace.yaml"):
             yaml.safe_load_all(cli.render(name, **subs))
         with self.assertRaises(lib.Refusal):

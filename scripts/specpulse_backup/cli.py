@@ -761,15 +761,11 @@ def cmd_drill_up(args):
     mib = 2**20
     big = sum(e.get("s", 0) for e in inv["customers"] if e["t"] == "f")
     ctl = sum(e.get("s", 0) for e in inv["control"] if e["t"] == "f")
-    pg_mib = max(512, int(manifest["pg"].get("pg_bytes", 0) * 3 / mib) + 512)  # database, indexes and WAL headroom
-    cust_mem = big < 256 * mib
-    cust_mib = max(256, int(big * 2 / mib) + 256)
-    ctl_mib = max(64, int(ctl * 2 / mib) + 64)
-    verify_mem = 512 + ctl_mib + 64 + (cust_mib if cust_mem else 0)
-    pg_mem = pg_mib + 1024
-    kc_mem, app_mem = 2048 + 256, 1024
-    need_mem = (pg_mem + verify_mem + kc_mem + app_mem + 128 + 64 + 256 + 8) * mib
-    need_eph = 0 if cust_mem else (cust_mib + 256) * mib
+    sizes, codes = lib.drill_sizing(big, ctl, manifest["pg"].get("pg_bytes", 0),
+                                    int(os.environ.get("SP_DRILL_MEM_CEILING_MIB", lib.DRILL_MEMORY_CEILING_MIB)))
+    if codes:
+        return fail(codes)
+    need_mem, need_eph = sizes["total"] * mib, 0
     nodes = [{"memory": n["status"]["allocatable"].get("memory", "0"),
               "ephemeral": n["status"]["allocatable"].get("ephemeral-storage", "0"),
               "schedulable": not n["spec"].get("unschedulable")}
@@ -789,9 +785,9 @@ def cmd_drill_up(args):
     apply(k, rest)
     pod_text, control_text = render(
         "drill-pod.yaml", RUN=run_id, DEADLINE=7200, CNPG_IMAGE=manifest["cnpg_image"], APP_IMAGE=manifest["app_image"],
-        KEYCLOAK_IMAGE=manifest["keycloak_image"], CUSTOMERS_MEDIUM="Memory" if cust_mem else "",
-        CUSTOMERS_LIMIT="%dMi" % cust_mib, PG_LIMIT="%dMi" % pg_mib, PG_MEM="%dMi" % pg_mem, CONTROL_LIMIT="%dMi" % ctl_mib,
-        VERIFY_MEM="%dMi" % verify_mem, EPHEMERAL="64Mi" if cust_mem else "%dMi" % (cust_mib + 256)).split("\n---\n", 1)
+        KEYCLOAK_IMAGE=manifest["keycloak_image"], CUSTOMERS_LIMIT="%dMi" % sizes["customers"],
+        PG_LIMIT="%dMi" % sizes["pg"], PG_MEM="%dMi" % sizes["pg_mem"], CONTROL_LIMIT="%dMi" % sizes["control"],
+        VERIFY_MEM="%dMi" % sizes["verify"]).split("\n---\n", 1)
     rec["pod_uid"] = create_exclusive(k, pod_text, DRILL)["metadata"]["uid"]
     write_json(RUN_DIR / "drill.json", rec)  # recorded at once: every later writable exec is checked against it
     create_exclusive(k, control_text, DRILL)
