@@ -49,14 +49,22 @@ re-clone ONLY once step 2 proves the standby cannot catch up. Deleting a standby
      otherwise) and check the primary's real state (pod, node, volume). If the candidate is behind, promoting it
      LOSES the difference (Keycloak realms and sessions written since): do it only with the owner's explicit
      acceptance of that data loss. CNPG's own automatic failover is the normal path; do not race it.
-4. Re-clone (only after step 2 proved the standby lost). Re-read the primary immediately before deleting, and delete
-   ONLY the standby's PVC and pod (`--keep-pvc` would keep the stale data directory):
+4. Re-clone (only after step 2 proved the standby lost). Set `STANDBY` to the standby's instance name and run the whole
+   block as is: it re-reads both `currentPrimary` and `targetPrimary` and deletes ONLY the standby's PVC and pod when
+   both are non-empty, equal to each other and different from `STANDBY`; on any difference (a transition in progress)
+   or a failed lookup it prints ABORT and deletes nothing (`--keep-pvc` would keep the stale data directory):
 
    ```sh
-   kubectl -n specpulse-hosted get cluster sp-identity-pg -o jsonpath='{.status.currentPrimary}{"\n"}'   # must NOT be <standby>
-   kubectl -n specpulse-hosted delete pvc sp-identity-pg-N --ignore-not-found --wait=false
-   kubectl -n specpulse-hosted delete pod sp-identity-pg-N --wait=false
-   kubectl -n specpulse-hosted get cluster sp-identity-pg -w   # "Creating a new replica" -> healthy
+   STANDBY=sp-identity-pg-N
+   CUR=$(kubectl -n specpulse-hosted get cluster sp-identity-pg -o jsonpath='{.status.currentPrimary}') || CUR=
+   TGT=$(kubectl -n specpulse-hosted get cluster sp-identity-pg -o jsonpath='{.status.targetPrimary}') || TGT=
+   if [ -n "$STANDBY" ] && [ -n "$CUR" ] && [ "$CUR" = "$TGT" ] && [ "$CUR" != "$STANDBY" ]; then
+     kubectl -n specpulse-hosted delete pvc "$STANDBY" --ignore-not-found --wait=false &&
+     kubectl -n specpulse-hosted delete pod "$STANDBY" --wait=false &&
+     kubectl -n specpulse-hosted get cluster sp-identity-pg -w   # "Creating a new replica" -> healthy
+   else
+     echo "ABORT: currentPrimary='$CUR' targetPrimary='$TGT' standby='$STANDBY' (empty, differing or equal to the standby); nothing deleted" >&2
+   fi
    ```
 5. `qnap-iscsi` reclaims with `Retain`: the old PV stays `Released` and its LUN stays on the NAS. Inventory it, then
    remove it through Trident (a bare `kubectl delete pv` orphans the LUN):
