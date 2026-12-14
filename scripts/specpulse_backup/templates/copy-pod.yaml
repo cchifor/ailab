@@ -1,5 +1,6 @@
 # One-off copy pod (phase 2.5, D3). NOT in any Flux path: the recipe applies it by hand, after the quiesce checks, and
-# deletes it on every exit. Placeholders: __DEADLINE__ (seconds, from the outage clock), __RUN__ (run id).
+# deletes it on every exit. Placeholders: __DEADLINE__ (seconds, from the outage clock), __RUN__ (run id), __APP_IMAGE__ (the running
+# baseline's digest, so the copy tools run on the image under which the data was written).
 # The label is DEDICATED: it matches no app, installer, identity or CNPG grant, so no additive allow applies to it.
 apiVersion: v1
 kind: Pod
@@ -24,7 +25,7 @@ spec:
       type: RuntimeDefault
   containers:
     - name: copy
-      image: registry.chifor.me/specpulse/specpulse@sha256:1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542
+      image: __APP_IMAGE__
       command: ["python", "-I", "-c", "import time; time.sleep(__DEADLINE__)"]
       securityContext:
         allowPrivilegeEscalation: false

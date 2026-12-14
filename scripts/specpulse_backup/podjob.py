@@ -3,6 +3,7 @@ into memory-backed scratch and run with `python -I /scratch/tools/podjob.py <job
 
   tar <root>                        GNU tar of the volume contents, framed by the pass-through (SPDIGEST on stderr)
   inventory <control> <customers>   JSON: the audited roots, the alias check, and the tree inventories (stdout)
+  audit <root>...                   JSON: effective mount flags and root owner/mode of each root
   describe <control> <customers>    JSON: baseline facts from a DISPOSABLE COPY made in /scratch (the source is never opened)
 """
 import json
@@ -41,6 +42,24 @@ def workspace_dbs(customers):
     return ["workspaces/%s/app.db" % d for d in sorted(os.listdir(ws)) if os.path.lexists(os.path.join(ws, d, "app.db"))]
 
 
+def mount_flags(path, mountinfo="/proc/self/mountinfo"):
+    """Effective flags of the mount at `path`, from inside the pod: {"ro": mount options say ro AND super options say ro}."""
+    best = None
+    with open(mountinfo) as f:
+        for line in f:
+            left, _, right = line.partition(" - ")
+            fields, rest = left.split(), right.split()
+            if len(fields) >= 6 and fields[4] == path:
+                best = {"ro": "ro" in fields[5].split(",") and "ro" in (rest[2].split(",") if len(rest) > 2 else [])}
+    return best
+
+
+def job_audit(*roots):
+    """Before any read and again before publication: effective read-only mounts and unchanged root owners and modes."""
+    json.dump({r: {"mount": mount_flags(r), "root": roots_audit(r)} for r in roots}, sys.stdout)
+    return 0
+
+
 def job_inventory(control, customers):
     dbs_c = ["identity.db"]
     dbs_d = workspace_dbs(customers)
@@ -68,15 +87,22 @@ def job_describe(control, customers):
             if os.path.lexists(src):
                 shutil.copyfile(src, str(dst) + suffix, follow_symlinks=False)  # a copy; the source is only read
         result[key] = verify.describe_db(dst)
+    # The registry says which workspaces must exist; one already missing at capture is refused here, not baselined away.
+    conn = verify._open(disp / "control/identity.db")
+    try:
+        expected = verify.provisioned(conn)
+    finally:
+        conn.close()
     shutil.rmtree(disp, ignore_errors=True)
-    json.dump({"dbs": result}, sys.stdout)
+    missing = [c for c in expected if "customers/workspaces/%s/app.db" % c not in result]
+    json.dump({"dbs": result, "expected_workspaces": expected, "missing_workspaces": len(missing)}, sys.stdout)
     return 0
 
 
 if __name__ == "__main__":
     job, args = sys.argv[1], sys.argv[2:]
     try:
-        sys.exit({"tar": job_tar, "inventory": job_inventory, "describe": job_describe}[job](*args))
+        sys.exit({"tar": job_tar, "inventory": job_inventory, "describe": job_describe, "audit": job_audit}[job](*args))
     except Exception:  # noqa: BLE001 - only a code leaves
         sys.stderr.write("podjob failed: %s\n" % job)
         sys.exit(1)

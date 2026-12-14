@@ -18,7 +18,7 @@ import yaml
 REPO = pathlib.Path(__file__).resolve().parents[2]
 PKG = REPO / "scripts" / "specpulse_backup"
 sys.path.insert(0, str(PKG.parent))
-from specpulse_backup import capture, inventory, kube, lib, passthru, verify  # noqa: E402
+from specpulse_backup import capture, inventory, kube, lib, passthru, stream, verify  # noqa: E402
 
 IDENTITY_SQL = """
 CREATE TABLE schema_migrations (name TEXT PRIMARY KEY, applied_at TEXT);
@@ -59,7 +59,12 @@ def make_workspace(path):
 
 
 def baseline_of(roots, keys):
-    return {"dbs": {k: verify.describe_db(verify._db_path(roots, k)) for k in keys}}
+    conn = verify._open(verify._db_path(roots, verify.IDENTITY))
+    try:
+        expected = verify.provisioned(conn)
+    finally:
+        conn.close()
+    return {"dbs": {k: verify.describe_db(verify._db_path(roots, k)) for k in keys}, "expected_workspaces": expected}
 
 
 class Volumes(unittest.TestCase):
@@ -119,7 +124,7 @@ class VerifierTests(Volumes):
         conn.execute("PRAGMA journal_mode=WAL")
         conn.execute("PRAGMA wal_autocheckpoint=0")
         conn.execute("INSERT INTO customers VALUES (?, 'w.example','L',1)", (WS1,))
-        conn.execute("INSERT INTO members VALUES ('s','b',?,1,NULL,'ready',0)", (WS1,))
+        conn.execute("INSERT INTO members VALUES ('s','b',?,1,NULL,'reserved',0)", (WS1,))
         conn.commit()
         self.assertTrue(os.path.getsize(str(src) + "-wal") > 0)
         for p in self.control.glob("identity.db*"):
@@ -135,7 +140,7 @@ class VerifierTests(Volumes):
         disp.mkdir()
         for p in self.control.glob("identity.db*"):
             shutil.copy(p, disp / p.name)
-        base = {"dbs": {verify.IDENTITY: verify.describe_db(disp / "identity.db")}}
+        base = {"dbs": {verify.IDENTITY: verify.describe_db(disp / "identity.db")}, "expected_workspaces": []}
         self.assertEqual(base["dbs"][verify.IDENTITY]["counts"]["customers"], 1)
         self.assertEqual(self.failed(self.run_verify(base)), [])
 
@@ -162,9 +167,28 @@ class VerifierTests(Volumes):
         disp.mkdir()
         for p in self.control.glob("identity.db*"):
             shutil.copy(p, disp / p.name)
-        base = {"dbs": {verify.IDENTITY: verify.describe_db(disp / "identity.db")}}
+        base = {"dbs": {verify.IDENTITY: verify.describe_db(disp / "identity.db")}, "expected_workspaces": []}
         self.assertEqual(base["dbs"][verify.IDENTITY]["counts"]["tickets"], 400)
         self.assertEqual(self.failed(self.run_verify(base)), [])
+
+    def test_a_provisioned_workspace_missing_is_a_failure_not_a_vanished_check(self):
+        base = self.baseline()
+        self.assertEqual(base["expected_workspaces"], [WS1])
+        shutil.rmtree(self.customers / "workspaces" / WS1)
+        (self.customers / "workspaces").mkdir(exist_ok=True)
+        failed = self.failed(self.run_verify(base))
+        self.assertIn("expected-workspaces-present", failed)
+
+    def test_mount_flags_read_the_effective_options(self):
+        from specpulse_backup import podjob
+        mi = self.tmp / "mountinfo"
+        mi.write_text("30 1 0:10 / /control ro,relatime shared:1 - ext4 /dev/x ro,errors=remount-ro\n"
+                      "31 1 0:11 / /data rw,relatime shared:2 - ext4 /dev/y rw\n"
+                      "32 1 0:12 / /mixed ro,relatime shared:3 - ext4 /dev/z rw\n")
+        self.assertEqual(podjob.mount_flags("/control", str(mi)), {"ro": True})
+        self.assertEqual(podjob.mount_flags("/data", str(mi)), {"ro": False})
+        self.assertEqual(podjob.mount_flags("/mixed", str(mi)), {"ro": False})
+        self.assertIsNone(podjob.mount_flags("/nowhere", str(mi)))
 
     def test_corrupt_page_fails(self):
         base = self.baseline()
@@ -323,17 +347,20 @@ class PassthruTests(unittest.TestCase):
 PUB = "age1" + "q" * 58
 PUB2 = "age1" + "p" * 58
 REVS = {ks: "main@sha1:%040d" % i for i, ks in enumerate(lib.FLUX_KUSTOMIZATIONS)}
-BASE = {"installer_job": "install-r1"}
+BASE = {"installer_job": "install-r1", "installer_pod_uids": ["u-inst"], "cluster": "cid",
+        "pvs": {"control": "pv-c", "customers": "pv-d"}, "pg_uids": {"sp-identity-pg-1": "u-pg1", "sp-identity-pg-2": "u-pg2"}}
+PGLAB = {"cnpg.io/cluster": "sp-identity-pg"}
+PGOWN = ["Cluster/sp-identity-pg"]
 
 
 def good_snap():
     return {
-        "context": "admin@ai",
+        "context": "admin@ai", "cluster_id": "cid",
         "deployments": {"specpulse-hosted": 0, "identity": 0},
         "flux": dict(REVS),
         "pods": [
-            {"uid": "u-pg1", "name": "sp-identity-pg-1", "phase": "Running", "labels": {}, "claims": [], "job": None},
-            {"uid": "u-pg2", "name": "sp-identity-pg-2", "phase": "Running", "labels": {}, "claims": [], "job": None},
+            {"uid": "u-pg1", "name": "sp-identity-pg-1", "phase": "Running", "labels": PGLAB, "claims": [], "job": None, "owners": PGOWN},
+            {"uid": "u-pg2", "name": "sp-identity-pg-2", "phase": "Running", "labels": PGLAB, "claims": [], "job": None, "owners": PGOWN},
             {"uid": "u-inst", "name": "install-r1-x", "phase": "Succeeded", "labels": {}, "claims": [], "job": "install-r1"},
         ],
         "attachments": [], "claims_pv": {"control": "pv-c", "customers": "pv-d"},
@@ -386,11 +413,55 @@ class LibTests(unittest.TestCase):
         with self.assertRaises(lib.Refusal):
             lib.installer_job_name(docs + [{"kind": "Job", "metadata": {"name": "install-r3"}}])
 
-    def test_stop_commits_may_change_only_replicas(self):
-        ok = "--- a/x\n+++ b/x\n@@ -1 +1 @@\n-  replicas: 1\n+  replicas: 0\n"
-        self.assertTrue(lib.replicas_only(ok))
-        self.assertFalse(lib.replicas_only(ok + "+  image: other\n"))
-        self.assertFalse(lib.replicas_only(""))
+    def test_stop_commits_are_derived_never_observed(self):
+        f1, f2 = lib.STOP_FILES
+        d = lambda f, a="1", b="0": "--- a/%s\n+++ b/%s\n@@ -1 +1 @@\n-  replicas: %s\n+  replicas: %s\n" % (f, f, a, b)  # noqa: E731
+        sha1, sha2, base_sha = "1" * 40, "2" * 40, "0" * 40
+        base = {"revisions": {ks: "main@sha1:" + base_sha for ks in lib.FLUX_KUSTOMIZATIONS}}
+        codes, derived = lib.derive_stopped(base, sha1, sha2, d(f1), d(f2))
+        self.assertEqual((codes, set(derived.values())), ([], {"main@sha1:" + sha2}))
+        self.assertIn("first-stop-not-app-replicas-only", lib.derive_stopped(base, sha1, sha2, d(f2), d(f2))[0])
+        self.assertIn("first-stop-not-app-replicas-only", lib.derive_stopped(base, sha1, sha2, d(f1) + "+  image: x\n", d(f2))[0])
+        self.assertIn("second-stop-not-keycloak-replicas-only", lib.derive_stopped(base, sha1, sha2, d(f1), d(f2, "1", "2"))[0])
+        self.assertIn("stop-shas", lib.derive_stopped(base, sha1, sha1, d(f1), d(f2))[0])
+        self.assertIn("baseline-revisions-unusable", lib.derive_stopped({"revisions": {}}, sha1, sha2, d(f1), d(f2))[0])
+
+    def test_sops_revisions_come_from_the_applied_layers(self):
+        applied = {ks: "main@sha1:" + str(i) * 40 for i, ks in enumerate(lib.FLUX_KUSTOMIZATIONS)}
+        got = lib.sops_revisions(applied)
+        self.assertEqual(set(got), {"keys", "install", "google"})
+        self.assertEqual(got["google"][0], "2" * 40)
+        with self.assertRaises(lib.Refusal):
+            lib.sops_revisions({})
+
+    def test_required_keycloak_facts_are_enforced_independently(self):
+        good = {"realms": ["master", "sp-login"], "clients": ["master/sp-provision", "sp-login/sp-login"],
+                "redirects": ["sp-login/sp-login " + lib.CALLBACK], "brokers": ["sp-login/google true"]}
+        self.assertEqual(lib.check_pg_facts(good), [])
+        cases = {"required-realm-missing": dict(good, realms=["master"]),
+                 "sp-provision-missing": dict(good, clients=["sp-login/sp-login"]),
+                 "sp-install-present": dict(good, clients=good["clients"] + ["master/sp-install"]),
+                 "callback-list": dict(good, redirects=["sp-login/sp-login https://evil.example/cb"]),
+                 "google-broker-not-enabled": dict(good, brokers=["sp-login/google false"])}
+        for code, facts in cases.items():
+            self.assertIn(code, lib.check_pg_facts(facts), code)
+        self.assertIn("callback-list", lib.check_pg_facts(dict(good, redirects=good["redirects"] + ["sp-login/sp-login https://x/y"])))
+
+    def test_readback_must_be_one_complete_generation_and_token_scope_is_exact(self):
+        full = ["manifest.age", "pg.age", "control.age", "customers.age", "COMPLETE"]
+        self.assertEqual(lib.check_readback_listing(full), [])
+        self.assertIn("readback-no-marker", lib.check_readback_listing(full[:-1]))
+        self.assertIn("readback-missing-object", lib.check_readback_listing(full[1:]))
+        self.assertIn("readback-unexpected-object", lib.check_readback_listing(full + ["x"]))
+        self.assertEqual(lib.check_access_answers("yes", "no"), [])
+        for drill, live in (("no", "no"), ("yes", "yes"), ("", ""), ("yes", "Warning: no")):
+            self.assertTrue(lib.check_access_answers(drill, live), (drill, live))
+
+    def test_the_committed_recipient_file_state(self):
+        self.assertEqual(lib.recipients_file_state(None), [])
+        self.assertEqual(lib.recipients_file_state("# note\n%s\n" % PUB), [])
+        self.assertEqual(lib.recipients_file_state("%s\n%s\n" % (PUB, PUB2)), ["recipient-count"])
+        self.assertEqual(lib.recipients_file_state("junk\n"), ["recipient-malformed"])
 
     def test_good_snapshots_pass_before_and_during_the_copy(self):
         self.assertEqual(lib.check_quiesced(good_snap(), BASE, None, REVS), [])
@@ -400,9 +471,12 @@ class LibTests(unittest.TestCase):
         snap = good_snap()
         snap["pods"][2]["job"] = "install-r2"
         self.assertEqual(lib.check_quiesced(snap, BASE, None, REVS), ["unexpected-pod"])
-        self.assertEqual(lib.check_quiesced(snap, {"installer_job": "install-r2"}, None, REVS), [])
+        self.assertEqual(lib.check_quiesced(snap, dict(BASE, installer_job="install-r2"), None, REVS), [])
         snap["installer_complete"] = False
-        self.assertIn("unexpected-pod", lib.check_quiesced(snap, {"installer_job": "install-r2"}, None, REVS))
+        self.assertIn("unexpected-pod", lib.check_quiesced(snap, dict(BASE, installer_job="install-r2"), None, REVS))
+        snap["installer_complete"] = True
+        snap["pods"][2]["uid"] = "u-impostor"  # same job name, a pod the baseline never saw
+        self.assertIn("unexpected-pod", lib.check_quiesced(snap, dict(BASE, installer_job="install-r2"), None, REVS))
 
     def test_each_precondition_fails_with_its_code(self):
         def mutate(fn, run=None, base=None):
@@ -440,16 +514,51 @@ class LibTests(unittest.TestCase):
         snap["attachments"] = [{"pv": "pv-c", "node": "n1"}]
         self.assertEqual(lib.check_quiesced(snap, BASE, None, REVS), ["attachment-before-copy-pod"])
 
+    def test_claims_attachments_and_impostor_db_pods_are_refused(self):
+        run = RUN
+        snap = with_copy_pod(good_snap())
+        snap["claims_pv"] = {"control": "pv-c"}
+        self.assertIn("claims-not-exactly-two", lib.check_quiesced(snap, BASE, run, REVS))
+        snap = with_copy_pod(good_snap())
+        snap["claims_pv"]["customers"] = "pv-other"
+        self.assertIn("claim-pv-changed", lib.check_quiesced(snap, BASE, run, REVS))
+        snap = with_copy_pod(good_snap())
+        snap["attachments"] = snap["attachments"][:1]
+        self.assertIn("attachments-not-exactly-two", lib.check_quiesced(snap, BASE, run, REVS))
+        snap = with_copy_pod(good_snap())
+        snap["pods"][-1]["claims"] = ["control"]
+        self.assertIn("copy-pod-claims", lib.check_quiesced(snap, BASE, run, REVS))
+        # a pod that merely LOOKS like a CNPG instance: right name, no ownership or label
+        snap = good_snap()
+        snap["pods"].append({"uid": "u-fake", "name": "sp-identity-pg-9", "phase": "Running", "labels": {}, "claims": [],
+                             "job": None, "owners": []})
+        self.assertIn("unexpected-pod", lib.check_quiesced(snap, BASE, None, REVS))
+        snap = good_snap()
+        snap["cluster_id"] = "other"
+        self.assertIn("wrong-cluster", lib.check_quiesced(snap, BASE, None, REVS))
+
+    def test_the_two_samples_must_agree_on_identities(self):
+        a, b = good_snap(), good_snap()
+        self.assertEqual(lib.stable_between(a, b), [])
+        b["primary"]["uid"] = "u-new"
+        b["claims_pv"]["control"] = "pv-z"
+        b["pods"] = b["pods"][:2]
+        self.assertEqual(sorted(lib.stable_between(a, b)),
+                         ["claims-changed-between-samples", "pod-set-changed-between-samples", "primary-changed-between-samples"])
+
     def test_a_writer_that_vanishes_before_the_final_sample_still_fails(self):
-        events = [{"kind": "pod", "uid": "u-copy", "name": "sp-backup-copy"},
-                  {"kind": "pod", "uid": "u-pg1", "name": "sp-identity-pg-1"},
-                  {"kind": "pod", "uid": "u-ghost", "name": "specpulse-hosted-zzz"},
-                  {"kind": "primary", "uid": "u-pg1"}]
-        self.assertEqual(lib.evaluate_watch(events, {"u-copy"}, "u-pg1", True), ["transient-writer"])
-        self.assertEqual(lib.evaluate_watch(events[:2] + events[3:], {"u-copy"}, "u-pg1", True), [])
-        self.assertEqual(lib.evaluate_watch(events[:2], {"u-copy"}, "u-pg1", False), ["watch-gap"])
-        self.assertEqual(lib.evaluate_watch([{"kind": "primary", "uid": "u-new"}], set(), "u-pg1", True),
-                         ["primary-transition"])
+        pg = {"sp-identity-pg-1": "u-pg1", "sp-identity-pg-2": "u-pg2"}
+        ev = lambda uid, name, role=None: {"uid": uid, "name": name, "role": role, "owners": []}  # noqa: E731
+        base = [ev("u-copy", "sp-backup-copy"), ev("u-pg1", "sp-identity-pg-1", "primary"), ev("u-pg2", "sp-identity-pg-2", "replica")]
+        run = lambda evs, ok=True: lib.evaluate_watch(evs, {"u-copy", "u-inst"}, "sp-identity-pg-1", pg, True, True, ok)  # noqa: E731
+        self.assertEqual(run(base), [])
+        self.assertEqual(run(base + [ev("u-ghost", "specpulse-hosted-zzz")]), ["transient-writer"])
+        self.assertEqual(run(base, False), ["watch-gap"])
+        # a failover and failback: the replica was primary for a while
+        self.assertEqual(run(base + [ev("u-pg2", "sp-identity-pg-2", "primary")]), ["primary-transition"])
+        self.assertEqual(run([ev("u-new", "sp-identity-pg-3", "replica")]), ["pg-pod-replaced"])
+        self.assertEqual(lib.evaluate_watch(base, {"u-copy"}, "sp-identity-pg-1", pg, False, True, True), ["watch-not-synced"])
+        self.assertEqual(lib.evaluate_watch(base, {"u-copy"}, "sp-identity-pg-1", pg, True, False, True), ["watch-barrier-missing"])
 
     def test_tar_listing_is_validated_before_extraction(self):
         def m(name, t="f", link="", uid=10001):
@@ -469,6 +578,12 @@ class LibTests(unittest.TestCase):
         self.assertIn("link-escape", lib.check_tar_members([m("./l", "l", "../../etc")]))
         self.assertIn("link-escape", lib.check_tar_members([m("./l", "l", "/etc/passwd")]))
         self.assertIn("symlinked-ancestor", lib.check_tar_members([m("./l", "l", "a"), m("./l/x")]))
+        # chained links: a -> . then b -> a/../outside climbs out through the first link's resolution
+        self.assertIn("link-escape", lib.check_tar_members([m("./a", "l", "."), m("./b", "l", "a/../../outside")]))
+        self.assertIn("link-escape", lib.check_tar_members([m("./d", "d"), m("./d/a", "l", ".."), m("./b", "l", "d/a/..")]))
+        self.assertIn("link-cycle", lib.check_tar_members([m("./x", "l", "y"), m("./y", "l", "x")]))
+        self.assertEqual(lib.check_tar_members([m("./d", "d"), m("./d/f"), m("./l", "l", "d/./f")]), [])
+        self.assertIn("duplicate", lib.check_tar_members([m("./a"), m("a")]))  # dot-collapsed names collide
 
     def test_manifest_binds_ciphertext_and_downloads_are_checked_against_it(self):
         arts = {"pg.age": {"bytes": 10, "sha256": "a" * 64}, "control.age": {"bytes": 20, "sha256": "b" * 64}}
@@ -507,7 +622,7 @@ class KubeTests(unittest.TestCase):
 
     def test_snapshot_builder_from_kubectl_json(self):
         raw = {
-            "context": "admin@ai",
+            "context": "admin@ai", "cluster_id": "cid",
             "deployments": {"items": [{"metadata": {"name": "identity"}, "spec": {"replicas": 0}},
                                       {"metadata": {"name": "specpulse-hosted"}, "spec": {"replicas": 0}}]},
             "pods": {"items": [{"metadata": {"uid": "u1", "name": "install-r2-abc", "labels": {},
@@ -532,10 +647,6 @@ class KubeTests(unittest.TestCase):
         self.assertTrue(snap["pods"][1]["terminating"])
         self.assertEqual(snap["pods"][0]["job"], "install-r2")
         self.assertTrue(snap["installer_complete"])
-        self.assertEqual(lib.check_quiesced(snap, {"installer_job": "install-r2"}, None,
-                                            {"specpulse-hosted-app": "r", "specpulse-hosted-identity": None,
-                                             "specpulse-hosted-install": None}),
-                         ["attachment-before-copy-pod"])
 
 
 def have(tool):
@@ -609,32 +720,57 @@ class CaptureTests(unittest.TestCase):
         self.assertEqual(str(cm.exception), "deadline")
         self.assertEqual(self.staged(), [])
 
+    def relay(self, identity, consumer, path, rec, tar=False):
+        """The production stream functions over a real decryptor, as the wrapper pipes them."""
+        import subprocess
+        dec = subprocess.Popen(["age", "-d", "-i", str(identity), str(path)], stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
+        try:
+            codes = stream.feed_stream(dec.stdout, consumer, rec)
+        finally:
+            dec.stdout.close()
+        if dec.wait() != 0:
+            codes.append("decrypt-failed")
+        return sorted(set(codes))
+
     def test_corrupt_last_chunk_fails_even_when_the_consumer_stops_early(self):
         rec = self.cap(self.producer("PT < SRC"))
         path = self.staging / "pg.age"
         raw = bytearray(path.read_bytes())
         raw[-1] ^= 1
         path.write_bytes(bytes(raw))
-        codes = capture.relay_authenticated(["age", "-d", "-i", str(self.idfile)],
-                                            ["sh", "-c", "head -c 5 >/dev/null"], rec["plain_sha256"],
-                                            rec["plain_bytes"], str(path))
+        codes = self.relay(self.idfile, ["sh", "-c", "head -c 5 >/dev/null"], path, rec)
         self.assertIn("decrypt-failed", codes)
-        self.assertIn("plaintext-mismatch", codes)
 
     def test_relay_accepts_a_good_set_and_flags_an_early_stopping_consumer(self):
         rec = self.cap(self.producer("PT < SRC"))
         path = self.staging / "pg.age"
         sink = self.tmp / "sink"
-        ok = capture.relay_authenticated(["age", "-d", "-i", str(self.idfile)], ["sh", "-c", "cat > %s" % sink],
-                                         rec["plain_sha256"], rec["plain_bytes"], str(path))
-        self.assertEqual(ok, [])
+        self.assertEqual(self.relay(self.idfile, ["sh", "-c", "cat > %s" % sink], path, rec), [])
         self.assertEqual(sink.read_bytes(), self.data)
-        early = capture.relay_authenticated(["age", "-d", "-i", str(self.idfile)], ["sh", "-c", "head -c 5 >/dev/null"],
-                                            rec["plain_sha256"], rec["plain_bytes"], str(path))
-        self.assertEqual(early, ["consumer-stopped-early"])
-        wrong = capture.relay_authenticated(["age", "-d", "-i", str(self.other_id)], ["cat"],
-                                            rec["plain_sha256"], rec["plain_bytes"], str(path))
-        self.assertIn("decrypt-failed", wrong)
+        self.assertEqual(self.relay(self.idfile, ["sh", "-c", "head -c 5 >/dev/null"], path, rec), ["consumer-stopped-early"])
+        self.assertIn("decrypt-failed", self.relay(self.other_id, ["cat"], path, rec))
+        # the second pass is bound to the manifest: bytes that differ from the first pass's digest fail
+        self.assertIn("plaintext-mismatch", self.relay(self.idfile, ["cat"], path, dict(rec, plain_sha256="0" * 64)))
+
+    def test_hash_pass_authenticates_everything_and_checks_the_tar_listing(self):
+        import io
+        import subprocess
+        import tarfile
+        buf = io.BytesIO()
+        with tarfile.open(fileobj=buf, mode="w") as tf:
+            d = tarfile.TarInfo("./a")
+            d.type, d.uid, d.gid = tarfile.DIRTYPE, 10001, 10001
+            tf.addfile(d)
+            ln = tarfile.TarInfo("./l")
+            ln.type, ln.linkname, ln.uid, ln.gid = tarfile.SYMTYPE, "../../etc", 10001, 10001
+            tf.addfile(ln)
+        data = buf.getvalue()
+        import hashlib
+        rec = {"plain_sha256": hashlib.sha256(data).hexdigest(), "plain_bytes": len(data)}
+        self.assertEqual(stream.hash_stream(io.BytesIO(data), rec, True), ["link-escape"])
+        self.assertEqual(stream.hash_stream(io.BytesIO(data), dict(rec, plain_bytes=1), False), ["plaintext-mismatch"])
+        self.assertEqual(stream.hash_stream(io.BytesIO(data), rec, False), [])
+        del subprocess
 
     def test_mixed_generation_is_refused_and_the_previous_set_is_kept(self):
         rec1 = self.cap(self.producer("PT < SRC"))
@@ -674,7 +810,7 @@ class TemplatePolicyTests(unittest.TestCase):
             if "persistentVolumeClaim" in vol:
                 self.assertTrue(vol["persistentVolumeClaim"]["readOnly"], vol["name"])
         c = spec["containers"][0]
-        self.assertIn("@sha256:", c["image"])
+        self.assertEqual(c["image"], "__APP_IMAGE__")  # bound to the running baseline's digest at render time
         for m in c["volumeMounts"]:
             if m["name"] in ("control", "customers"):
                 self.assertTrue(m["readOnly"], m["name"])
@@ -695,12 +831,11 @@ class TemplatePolicyTests(unittest.TestCase):
             text = path.read_text()
             self.assertNotIn("specpulse-backup-copy", text, path.name)
 
-    def test_copy_pod_image_is_the_apps_digest(self):
-        app = (REPO / "kubernetes/apps/specpulse-hosted/app/deployment.yaml").read_text()
-        digest = (PKG / "templates/copy-pod.yaml").read_text().split("specpulse@")[1].split()[0]
-        self.assertIn("specpulse@" + digest, app)
-        drill = (PKG / "templates/drill-pod.yaml").read_text()
-        self.assertEqual(drill.count("specpulse@" + digest), 2)
+    def test_pod_templates_pin_no_image_of_their_own(self):
+        # every image is bound to the recorded baseline / manifest at render time, so a restore can never silently use
+        # a different application image than the one the data was written under
+        for name in ("copy-pod.yaml", "drill-pod.yaml"):
+            self.assertNotIn("@sha256:", (PKG / "templates" / name).read_text(), name)
 
     def test_drill_namespace_denies_everything_and_scopes_the_data_client(self):
         ns, deny, sa, role, binding = self.docs("drill-namespace.yaml")
@@ -738,12 +873,19 @@ class TemplatePolicyTests(unittest.TestCase):
             self.assertEqual(sc["capabilities"], {"drop": ["ALL"]}, c["name"])
             self.assertTrue(sc["runAsNonRoot"], c["name"])
             self.assertIn("limits", c["resources"], c["name"])
-        self.assertEqual(spec["containers"][2]["image"].split("@")[0], "quay.io/keycloak/keycloak:26.7.5")
+        self.assertEqual([c["image"] for c in spec["containers"]][1:],
+                         ["__APP_IMAGE__", "__KEYCLOAK_IMAGE__", "__APP_IMAGE__"])
+        self.assertTrue(spec["containers"][0]["image"].startswith("__CNPG"))
 
-    def test_drill_keycloak_matches_the_live_pin(self):
-        live = (REPO / "kubernetes/apps/specpulse-hosted/identity/keycloak.yaml").read_text()
-        pin = [ln for ln in (PKG / "templates/drill-pod.yaml").read_text().splitlines() if "keycloak:26" in ln][0]
-        self.assertIn(pin.split("image:")[1].strip(), live)
+    def test_every_placeholder_is_filled_by_the_renderer(self):
+        from specpulse_backup import cli
+        subs = dict(RUN="r", DEADLINE=1, CNPG_IMAGE="c@sha256:" + "0" * 64, APP_IMAGE="a@sha256:" + "1" * 64,
+                    KEYCLOAK_IMAGE="k@sha256:" + "2" * 64, CUSTOMERS_MEDIUM="Memory", CUSTOMERS_LIMIT="1Mi", PG_LIMIT="1Mi",
+                    PG_MEM="1Mi", CONTROL_LIMIT="1Mi", VERIFY_MEM="1Mi", EPHEMERAL="1Mi")
+        for name in ("copy-pod.yaml", "drill-pod.yaml", "drill-namespace.yaml"):
+            yaml.safe_load_all(cli.render(name, **subs))
+        with self.assertRaises(lib.Refusal):
+            cli.render("drill-pod.yaml", RUN="r")
 
     def test_templates_are_in_no_flux_path(self):
         ks = (REPO / "kubernetes/apps/clusters/ai/specpulse-hosted.yaml").read_text()
@@ -751,8 +893,9 @@ class TemplatePolicyTests(unittest.TestCase):
         self.assertNotIn("backup", yaml.safe_dump([d["spec"]["path"] for d in yaml.safe_load_all(ks) if d]))
         self.assertFalse(list((REPO / "kubernetes/apps/specpulse-hosted").rglob("copy-pod*")))
 
-    def test_recipients_file_is_absent_until_the_owner_generates_the_key(self):
-        self.assertFalse((REPO / "kubernetes/apps/specpulse-hosted/backup/recipients.txt").exists())
+    def test_recipients_file_is_absent_or_exactly_one_valid_public_recipient(self):
+        path = REPO / "kubernetes/apps/specpulse-hosted/backup/recipients.txt"
+        self.assertEqual(lib.recipients_file_state(path.read_text() if path.exists() else None), [])
 
 
 class ContainerHygieneTests(unittest.TestCase):

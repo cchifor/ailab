@@ -16,6 +16,8 @@ import inventory  # noqa: E402
 
 FOUNDER_SQL = ("SELECT 1 FROM customers c LEFT JOIN members m ON m.customer=c.id "
                "GROUP BY c.id HAVING coalesce(sum(m.founder),0)<>1")
+PROVISIONED_SQL = ("SELECT DISTINCT c.id FROM customers c JOIN members m ON m.customer=c.id "
+                   "WHERE m.stage='ready' ORDER BY c.id")
 WORKSPACE_RE = re.compile(r"^sp-[0-9a-f]{32}$")
 IDENTITY = "control/identity.db"
 
@@ -42,6 +44,12 @@ def describe_db(path):
         conn.close()
 
 
+def provisioned(conn):
+    """Customers whose workspace must exist: a member at stage `ready` (workspace creation precedes it). A reserved-only customer legitimately has none, and the
+    empty deployment has no customers at all."""
+    return [r[0] for r in conn.execute(PROVISIONED_SQL)]
+
+
 def _label(dbs, key):
     """Workspace ids are customer identifiers: a check name carries an ordinal, never the id."""
     if key == IDENTITY:
@@ -63,7 +71,9 @@ def verify(roots, baseline):
         results.append((name, bool(ok)))
 
     dbs = baseline["dbs"]
-    check("expected-registry", IDENTITY in dbs)
+    expected = ["customers/workspaces/%s/app.db" % c for c in baseline.get("expected_workspaces", [])]
+    check("expected-registry", IDENTITY in dbs and "expected_workspaces" in baseline)
+    check("expected-workspaces-in-baseline", all(k in dbs for k in expected))
     # Present workspace databases the baseline did not know are a failure too.
     present = set()
     ws_root = os.path.join(roots["customers"], "workspaces")
@@ -79,6 +89,8 @@ def verify(roots, baseline):
         rel = [k.split("/", 1)[1] for k in keys]
         if inventory.alias_violations(roots[volume], rel):
             alias_ok = False
+    check("expected-workspaces-present",
+          all(os.path.lexists(_db_path(roots, k)) for k in expected))
     check("db-and-sidecars-regular-unaliased", alias_ok)
     sizes_ok = alias_ok and all(os.path.getsize(_db_path(roots, k)) > 0 for k in dbs)
     check("databases-non-empty", sizes_ok)
@@ -108,6 +120,9 @@ def verify(roots, baseline):
         conn = _open(path)
         customers = {r[0] for r in conn.execute("SELECT id FROM customers")}
         check("one-founder-per-customer", conn.execute(FOUNDER_SQL).fetchall() == [])
+        now_expected = ["customers/workspaces/%s/app.db" % c for c in provisioned(conn)]
+        check("registry-matches-baseline", now_expected == expected)
+        check("provisioned-workspaces-present", all(k in present for k in now_expected))
         check("workspaces-match-customers",
               all(WORKSPACE_RE.match(k.split("/")[2]) and k.split("/")[2] in customers
                   for k in present))

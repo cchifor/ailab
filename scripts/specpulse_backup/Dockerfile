@@ -9,8 +9,12 @@ RUN apt-get update \
  && rm -rf /var/lib/apt/lists/* \
  && pip install --no-cache-dir pyyaml==6.0.3
 COPY --from=kubectl /bin/kubectl /usr/local/bin/kubectl
-COPY . /opt/specpulse_backup/specpulse_backup/
-ENV PYTHONPATH=/opt/specpulse_backup PYTHONDONTWRITEBYTECODE=1
+# Installed INTO site-packages (root-owned, read-only to the sp user), so `python -I`, which ignores PYTHONPATH and the
+# script directory, imports it. There is deliberately no PYTHONPATH.
+COPY . /usr/local/lib/python3.14/site-packages/specpulse_backup/
+RUN python -I -c "import specpulse_backup.cli, specpulse_backup.keygen, specpulse_backup.podjob, specpulse_backup.verify" \
+ && python -I -m specpulse_backup.cli --help >/dev/null
+ENV PYTHONDONTWRITEBYTECODE=1
 RUN useradd --uid 10001 --create-home sp
 USER 10001
 WORKDIR /home/sp

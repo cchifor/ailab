@@ -9,6 +9,12 @@ import tomllib
 from pathlib import Path
 
 
+def verdict(word):
+    """The drill reads this file with `exec` (the drill role has no pods/log), and it carries nothing but the verdict."""
+    Path("/gate/app-health").write_text(word, encoding="ascii")
+    print("%s app-health" % word, flush=True)
+
+
 def secret(name):
     value = (Path("/run/secrets") / name).read_text(encoding="utf-8").strip()
     if not value:
@@ -37,7 +43,7 @@ def main():
             break
         except Exception:  # noqa: BLE001 - only the verdict leaves
             time.sleep(1)
-    print("%s app-health" % ("PASS" if ok else "FAIL"), flush=True)
+    verdict("PASS" if ok else "FAIL")
     server.should_exit = True
     return 0 if ok else 1
 
@@ -46,5 +52,5 @@ if __name__ == "__main__":
     try:
         sys.exit(main())
     except Exception:  # noqa: BLE001
-        print("FAIL app-health", flush=True)
+        verdict("FAIL")
         sys.exit(1)

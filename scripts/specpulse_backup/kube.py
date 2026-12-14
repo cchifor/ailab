@@ -1,11 +1,13 @@
 """kubectl access for the hosted SpecPulse backup. Every call pins the context, so the workstation's default context
-(a different cluster) can never be used. `build_snapshot` is pure and is what the tests feed; `Kube` is the thin runner."""
+(a different cluster) can never be used, and every call is bounded. `build_snapshot` is pure and is what the tests feed;
+`Kube` is the thin runner."""
 import json
 import subprocess
 
 from . import lib
 
 NS = lib.NAMESPACE
+CALL_TIMEOUT = 60
 
 
 def build_snapshot(raw):
@@ -13,21 +15,23 @@ def build_snapshot(raw):
     scalar facts. Returns the dict lib.check_quiesced consumes."""
     pods = []
     for p in raw["pods"]["items"]:
-        owners = [o for o in p["metadata"].get("ownerReferences", []) if o.get("kind") == "Job"]
+        owners = p["metadata"].get("ownerReferences", [])
+        jobs = [o for o in owners if o.get("kind") == "Job"]
         pods.append({
             "uid": p["metadata"]["uid"], "name": p["metadata"]["name"], "phase": p["status"].get("phase", ""),
             "terminating": bool(p["metadata"].get("deletionTimestamp")), "labels": p["metadata"].get("labels", {}),
             "claims": [v["persistentVolumeClaim"]["claimName"] for v in p["spec"].get("volumes", [])
                        if "persistentVolumeClaim" in v],
-            "job": owners[0]["name"] if owners else None, "node": p["spec"].get("nodeName"),
+            "job": jobs[0]["name"] if jobs else None, "node": p["spec"].get("nodeName"),
+            "owners": ["%s/%s" % (o.get("kind"), o.get("name")) for o in owners],
         })
     claims_pv = {c["metadata"]["name"]: c["spec"].get("volumeName") for c in raw["pvcs"]["items"]
-                 if c["metadata"]["name"] in ("control", "customers")}
+                 if c["metadata"]["name"] in lib.CLAIMS}
     pvs = set(claims_pv.values())
     cluster = raw["cluster"]["status"]
     job = raw.get("installer_job") or {}
     return {
-        "context": raw["context"],
+        "context": raw["context"], "cluster_id": raw["cluster_id"],
         "deployments": {d["metadata"]["name"]: d["spec"].get("replicas") for d in raw["deployments"]["items"]},
         "pods": pods,
         "flux": {k["metadata"]["name"]: k.get("status", {}).get("lastAppliedRevision")
@@ -40,12 +44,14 @@ def build_snapshot(raw):
                     "uid": raw["primary_uid"], "in_recovery": raw["in_recovery"]},
         "sessions": raw["sessions"],
         "installer_complete": (job.get("status", {}).get("succeeded", 0) or 0) >= 1,
+        "pod_list_rv": raw["pods"].get("metadata", {}).get("resourceVersion"),
+        "cluster_rv": raw["cluster"].get("metadata", {}).get("resourceVersion"),
     }
 
 
 class Kube:
-    def __init__(self, context=lib.CONTEXT, runner=subprocess.run):
-        self.context, self.runner = context, runner
+    def __init__(self, context=lib.CONTEXT, runner=subprocess.run, timeout=CALL_TIMEOUT):
+        self.context, self.runner, self.timeout = context, runner, timeout
 
     def argv(self, *args, ns=NS):
         return ["kubectl", "--context", self.context, "-n", ns, *args]
@@ -56,25 +62,31 @@ class Kube:
         return base + list(cmd)
 
     def json(self, *args, ns=NS):
-        out = self.runner(self.argv(*args, "-o", "json", ns=ns), capture_output=True, check=True)
+        out = self.runner(self.argv(*args, "-o", "json", ns=ns), capture_output=True, check=True, timeout=self.timeout)
         return json.loads(out.stdout)
 
     def text(self, *args, ns=NS, **kw):
-        out = self.runner(self.argv(*args, ns=ns), capture_output=True, check=True, **kw)
+        out = self.runner(self.argv(*args, ns=ns), capture_output=True, check=True, timeout=self.timeout, **kw)
         return out.stdout.decode().strip()
 
     def cluster_identity(self):
         """The cluster this context talks to, from the kube-system namespace UID (stable and non-secret)."""
         return self.text("get", "namespace", "kube-system", "-o", "jsonpath={.metadata.uid}", ns="kube-system")
 
+    def watch_argv(self, path):
+        """A raw, bookmarked watch from a list resourceVersion: one JSON event per line."""
+        return ["kubectl", "--context", self.context, "get", "--raw", path]
+
     def collect(self, installer_job):
-        primary = self.json("get", "cluster.postgresql.cnpg.io", "sp-identity-pg")
+        primary = self.json("get", "cluster.postgresql.cnpg.io", lib.CLUSTER_NAME)
         pname = primary["status"]["currentPrimary"]
         puid = self.json("get", "pod", pname)["metadata"]["uid"]
-        psql = lambda q: self.text("exec", pname, "-c", "postgres", "--", "psql", "-U", "postgres", "-d", "postgres",  # noqa: E731
-                                   "-Atqc", q)
+
+        def psql(q):
+            return self.text("exec", pname, "-c", "postgres", "--", "psql", "-U", "postgres", "-d", "postgres", "-Atqc", q)
+
         raw = {
-            "context": self.context,
+            "context": self.context, "cluster_id": self.cluster_identity(),
             "deployments": self.json("get", "deployments"),
             "pods": self.json("get", "pods"),
             "flux": self.json("get", "kustomizations.kustomize.toolkit.fluxcd.io", ns="flux-system"),

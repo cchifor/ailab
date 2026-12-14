@@ -3,7 +3,8 @@
 # /gate/keycloak, `app` for /gate/app, and the recipe writes each only after the previous stage passed.
 # No Secret object carries data: the recipe streams plaintext in with `kubectl exec` into the memory-backed volumes.
 # Placeholders: __RUN__, __DEADLINE__, __CNPG_IMAGE__ (the manifest's resolved digest), __CUSTOMERS_MEDIUM__ ("Memory"
-# or ""), __CUSTOMERS_LIMIT__, __PG_LIMIT__.
+# or ""), __CUSTOMERS_LIMIT__, __PG_LIMIT__, __PG_MEM__, __CONTROL_LIMIT__, __VERIFY_MEM__, __EPHEMERAL__, __APP_IMAGE__ and
+# __KEYCLOAK_IMAGE__ (both from the manifest: the drill restores with the images the backup was taken under).
 apiVersion: v1
 kind: Pod
 metadata:
@@ -47,12 +48,12 @@ spec:
         seccompProfile:
           type: RuntimeDefault
       resources:
-        requests: { cpu: 250m, memory: 1Gi }
-        limits: { memory: 2Gi }
+        requests: { cpu: 250m, memory: __PG_MEM__ }
+        limits: { memory: __PG_MEM__ }
       volumeMounts:
         - { name: pgdata, mountPath: /pgdata }
     - name: verify
-      image: registry.chifor.me/specpulse/specpulse@sha256:1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542
+      image: __APP_IMAGE__
       command: ["python", "-I", "-c", "import time; time.sleep(__DEADLINE__)"]
       securityContext:
         <<: *restricted
@@ -60,8 +61,8 @@ spec:
         runAsGroup: 10001
         readOnlyRootFilesystem: true
       resources:
-        requests: { cpu: 100m, memory: 512Mi }
-        limits: { memory: 1Gi }
+        requests: { cpu: 100m, memory: __VERIFY_MEM__, ephemeral-storage: __EPHEMERAL__ }
+        limits: { memory: __VERIFY_MEM__, ephemeral-storage: __EPHEMERAL__ }
       volumeMounts: &appmounts
         - { name: gate, mountPath: /gate }
         - { name: control, mountPath: /control }
@@ -69,7 +70,7 @@ spec:
         - { name: secrets-web, mountPath: /run/secrets }
         - { name: tmp, mountPath: /tmp }
     - name: keycloak
-      image: quay.io/keycloak/keycloak:26.7.5@sha256:37dbaf6f0722c9ec246335f36e1ef8b2e6cb960f7c27e0d8c615121a3d475a85
+      image: __KEYCLOAK_IMAGE__
       command:
         - bash
         - -c
@@ -98,7 +99,7 @@ spec:
         - { name: gate, mountPath: /gate, readOnly: true }
         - { name: tmp-kc, mountPath: /tmp }
     - name: app
-      image: registry.chifor.me/specpulse/specpulse@sha256:1a3ff73e93835d299431b24d44b477b6fb86c03f1c5d3b5831a4651bbe94b542
+      image: __APP_IMAGE__
       # The start gate (parent plan): hosted_app(..., scheduled=False). No worker, no installer, no scheduler.
       command:
         - python
@@ -125,7 +126,7 @@ spec:
   volumes:
     - { name: gate, emptyDir: { medium: Memory, sizeLimit: 8Mi } }
     - { name: pgdata, emptyDir: { medium: Memory, sizeLimit: __PG_LIMIT__ } }
-    - { name: control, emptyDir: { medium: Memory, sizeLimit: 128Mi } }
+    - { name: control, emptyDir: { medium: Memory, sizeLimit: __CONTROL_LIMIT__ } }
     - { name: customers, emptyDir: { medium: "__CUSTOMERS_MEDIUM__", sizeLimit: __CUSTOMERS_LIMIT__ } }
     - { name: secrets-web, emptyDir: { medium: Memory, sizeLimit: 1Mi } }
     - { name: tmp, emptyDir: { medium: Memory, sizeLimit: 64Mi } }

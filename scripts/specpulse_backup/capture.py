@@ -2,8 +2,7 @@
 
 `capture_stream` runs a producer (a `kubectl exec` of passthru, or in rehearsal `docker exec`), recomputes the digest
 and byte count over the received PLAINTEXT before age sees it, and refuses the artifact on any mismatch, missing frame or
-nonzero status. It holds only the public recipient: it never decrypts. `relay_authenticated` is the drill's side: it
-drains the decryptor to the end so a consumer that stops at an archive boundary cannot hide a bad final age chunk.
+nonzero status. It holds only the public recipient: it never decrypts. Every wait and write is bounded by the caller's deadline.
 """
 import hashlib
 import os
@@ -43,6 +42,27 @@ def sha256_file(path):
             n += len(block)
 
 
+def _write_all(fd, data, deadline):
+    """Write everything to a pipe, never blocking past the deadline (a stalled age cannot hold the outage open)."""
+    view = memoryview(data)
+    while view:
+        if time.time() > deadline:
+            raise CaptureError("deadline")
+        if not select.select([], [fd], [], 1.0)[1]:
+            continue
+        n = os.write(fd, view[:65536])
+        view = view[n:]
+
+
+def _wait(proc, deadline):
+    left = deadline - time.time()
+    try:
+        return proc.wait(timeout=max(left, 0.1))
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        raise CaptureError("deadline") from None
+
+
 def capture_stream(producer_argv, recipient, staging, name, deadline_epoch, age="age"):
     """Returns the artifact record. Deletes the staged file on any failure."""
     staging = pathlib.Path(staging)
@@ -69,11 +89,11 @@ def capture_stream(producer_argv, recipient, staging, name, deadline_epoch, age=
                 break
             h.update(block)
             count += len(block)
-            enc.stdin.write(block)
+            _write_all(enc.stdin.fileno(), block, deadline_epoch)
         enc.stdin.close()
-        remote = prod.wait()
+        remote = _wait(prod, deadline_epoch)
         t.join(timeout=10)
-        age_rc = enc.wait()
+        age_rc = _wait(enc, deadline_epoch)
         if age_rc != 0:
             codes.append("age-status")
         codes += lib.verify_stream(passthru.parse_frame(bytes(err)), h.hexdigest(), count, remote)
@@ -150,39 +170,3 @@ def publish(staging, final):
     marker.write_text("complete\n")
     os.rename(staging, final)
     return final
-
-
-def relay_authenticated(decryptor_argv, consumer_argv, expect_sha, expect_bytes, stdin_file):
-    """Pipe decryptor -> consumer through us. We always drain the decryptor to EOF (age authenticates its final chunk
-    only there), compare the plaintext digest and count with the manifest, and check both exit codes. Returns codes."""
-    codes = []
-    with open(stdin_file, "rb") as src:
-        dec = subprocess.Popen(decryptor_argv, stdin=src, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL)
-        cons = subprocess.Popen(consumer_argv, stdin=subprocess.PIPE, stdout=subprocess.DEVNULL,
-                                stderr=subprocess.DEVNULL)
-        h, n, broken = hashlib.sha256(), 0, False
-        while True:
-            block = dec.stdout.read(CHUNK)
-            if not block:
-                break
-            h.update(block)
-            n += len(block)
-            if not broken:
-                try:
-                    cons.stdin.write(block)
-                except (BrokenPipeError, OSError):
-                    broken = True
-        try:
-            cons.stdin.close()
-        except OSError:
-            pass
-        if dec.wait() != 0:
-            codes.append("decrypt-failed")
-        if cons.wait() != 0:
-            codes.append("consumer-failed")
-        if broken:
-            codes.append("consumer-stopped-early")
-        if (h.hexdigest(), n) != (expect_sha, expect_bytes):
-            codes.append("plaintext-mismatch")
-        dec.stdout.close()
-    return sorted(set(codes))
