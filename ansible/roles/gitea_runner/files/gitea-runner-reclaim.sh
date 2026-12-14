@@ -169,7 +169,9 @@ write_beacon() {
 
 run_reaper() {
   [ -x "$REAP_BIN" ] || return 0
-  # Bounded (and the reaper keeps its own 45s deadline) so a slow docker daemon cannot hold this
+  # Bounded (and the reaper keeps its own 50s deadline, bounding every external call it makes, so its state and beacon
+  # are written before this kills it; if this still kills it, no rm has started during a final check, dockerd finishes an
+  # rm in flight, and the next tick re-snapshots) so a slow docker daemon cannot hold this
   # oneshot past its TimeoutStartSec (120s) together with the reclaim's own docker/find/chown work.
   timeout -k 5 "$REAP_TIMEOUT" "$REAP_BIN" || log "reaper exited rc=$?"
 }

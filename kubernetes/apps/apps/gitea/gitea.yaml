@@ -236,6 +236,13 @@ spec:
           # 3.5 M deletes) that pushed infra-pg's replica past its slot budget on 2026-09-28. The CronJob
           # stays the only thing that deletes runs.
           RUN_RETENTION_DAYS: 0
+          # Gitea fails any task still running this long after it started (cron.stop_endless_tasks, every
+          # 30 min), whatever the runner's own timeout. The default, 3h, equals the runners' old job timeout:
+          # left there, it fails a long job that act_runner still allows. It must be at least the job timeout
+          # (gitea_runner_job_timeout, 4h30m since ailab#2301, for relay's 250-min cluster-e2e-lifecycle job);
+          # 5h is that plus 30 min. Only a task whose runner vanished ever reaches it.
+          # scripts/tests/test_gitea_runner_job_timeout.py keeps it above the job timeout.
+          ENDLESS_TASK_TIMEOUT: 5h
         # Actions artifacts + logs on a LOCAL PVC, not versitygw S3 (W1 of the USB failure-domain
         # plan). Until 2026-09-08 these lived in versitygw on a USB disk attached to the QNAP; when
         # that disk stalled, Gitea could not COLD START, because it opens Actions storage during

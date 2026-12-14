@@ -32,6 +32,31 @@
       back to cancelling in-flight jobs and systemd would reject the unit's timeout, which is the
       zero-log-line CI failure this whole setting exists to prevent.
 
+# The job timeout is read twice: act_runner parses it as a Go duration (config.yaml runner.timeout) and the
+# job-boundary reaper parses the same string for its floor. A value only one of them reads (`4.5h` is valid Go;
+# a bare `16200` is seconds to the reaper but no Go duration) would either break act_runner's config or make
+# the reaper refuse and do nothing. Whole-number h/m/s terms read the same in both. The reaper also refuses a
+# zero timeout (its floor would be the 10-minute grace alone, younger than a live job) and anything over 7 days,
+# so both are refused here first.
+- name: Assert the job timeout is whole h/m/s terms, over zero and at most 7 days (act_runner and the reaper read it)
+  vars:
+    # lookaheads, not backreferences: a `\1` reads differently in plain Jinja and in Ansible's templating
+    gitea_runner_job_timeout_sec: >-
+      {{ (gitea_runner_job_timeout | regex_findall('[0-9]+(?=h)') | first | default(0) | int) * 3600
+      + (gitea_runner_job_timeout | regex_findall('[0-9]+(?=m)') | first | default(0) | int) * 60
+      + (gitea_runner_job_timeout | regex_findall('[0-9]+(?=s)') | first | default(0) | int) }}
+  ansible.builtin.assert:
+    that:
+      - gitea_runner_job_timeout is string
+      - gitea_runner_job_timeout is match('^([0-9]+h)?([0-9]+m)?([0-9]+s)?$')
+      - gitea_runner_job_timeout | length > 0
+      - gitea_runner_job_timeout_sec | int > 0
+      - gitea_runner_job_timeout_sec | int <= 604800
+    fail_msg: >-
+      gitea_runner_job_timeout must be whole-number h/m/s terms such as 4h30m or 270m, above zero and at most
+      168h (got {{ gitea_runner_job_timeout | default('undefined') }}). See the role defaults for what else is
+      coupled to it.
+
 - name: Assert the base host toolchain (Docker) is present
   ansible.builtin.command: docker --version
   register: _gitea_runner_docker

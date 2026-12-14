@@ -85,9 +85,10 @@ spec:
               valueFrom: { secretKeyRef: { name: cloud-power-gitea, key: token } }
             - { name: CLOUD_RUNNER_PREFIX, value: "cloud-ci-" } # ADR 0032 names; the ONLY runners touched
             - { name: DRAIN_POLL_SEC, value: "20" }
-            # act_runner's 3h job timeout + 15 min. Reaching it STALLS the OFF (hosts stay on, the
-            # page says why) rather than powering off over a job that may still be running.
-            - { name: DRAIN_MAX_SEC, value: "11700" }
+            # act_runner's job timeout (4h30m since ailab#2301; was 3h) + 15 min. Reaching it STALLS
+            # the OFF (hosts stay on, the page says why) rather than powering off over a job that may
+            # still be running. scripts/tests/test_gitea_runner_job_timeout.py keeps it above the timeout.
+            - { name: DRAIN_MAX_SEC, value: "17100" }
             # A host that accepted (or may have accepted) the shutdown but is still up after this
             # long -> stalled. > poweroff.target's 30-min JobTimeoutSec, so by then it is not
             # mid-shutdown and CANCEL may safely hand its runners back.

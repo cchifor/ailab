@@ -80,7 +80,8 @@ by `poweroff.target`'s 30-min job timeout.
 3. Shut the nodes down as before (`pve-guests` + the RTC hook), then re-enable each paused runner
    once the hosts have been unreachable for 5 min straight AND Gitea reports it offline, so the pool
    is whole at the next wake with no morning step.
-4. Anything that does not happen in time (3 h 15 min drain, a host still up 40 min after the
+4. Anything that does not happen in time (a drain past the job timeout + 15 min: 4 h 45 min since
+   ailab#2301 raised the job timeout to 4 h 30 min, 3 h 15 min before; a host still up 40 min after the
    shutdown — past `poweroff.target`'s 30-min forced power-off — or no node sent the request) leaves
    the schedule `stalled`: hosts on, runners paused, the page says why; never a forced power-off and
    never a replayed shutdown. CANCEL (or ON) hands the runners back once no host can still be
