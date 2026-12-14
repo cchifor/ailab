@@ -733,6 +733,53 @@ rule's settings) are not in that check: step 3's readback shows them.
      other status means the response was eligible for the cache: `MISS` on the first GET, or `HIT`, `EXPIRED`,
      `STALE`, `REVALIDATED` or `UPDATING` on a repeat. That is a STOP. Security > Events then shows no event (no
      challenge, no managed rule) for these requests;
+   - **no challenge on any hop of a sign-in, scripted.** A start with a fresh client for each intent, followed hop by
+     hop to Google's authorization URL, which it does not request; then the callback from a fresh client, with a
+     made-up state:
+
+     ```sh
+     hop() {  # hop <url> [curl options]: one request of the client in $d, printed without its query string and
+              # never a cookie; sets $code and $next (its Location). Fails on a challenge
+       u=$1; shift
+       r=$(curl -s -b "$d/jar" -c "$d/jar" -o "$d/body" "$@" \
+         -w '{"code":"%{http_code}","next":"%{redirect_url}","h":%{header_json}}' "$u")
+       code=$(printf '%s' "$r" | jq -r .code); next=$(printf '%s' "$r" | jq -r .next)
+       printf '%s' "$r" | jq -r --arg u "${u%%\?*}" '[.code, $u, "cf-mitigated=\(.h["cf-mitigated"][0] // "-")",
+         "cf-ray=\(.h["cf-ray"][0] // "-")", "server=\(.h.server[0] // "-")"] | join(" ")'
+       if printf '%s' "$r" | jq -e '.h["cf-mitigated"]' >/dev/null; then echo "STOP: a challenge"; return 1; fi
+     }
+     hops() (  # hops <intent>: one sign-in start with a fresh client, then every hop to Google's authorization URL
+       d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+       hop https://specpulse.ai/login || exit 1
+       sed -n 's/.*name="csrf_token" value="\([^"]*\)".*/\1/p' "$d/body" | tr -d '\n' > "$d/csrf"
+       hop https://specpulse.ai/auth/start --data-urlencode "csrf_token@$d/csrf" -d "intent=$1" || exit 1
+       grep -q 'url=/auth/go' "$d/body" || { echo "STOP: the start was not accepted"; exit 1; }
+       hop https://specpulse.ai/auth/go || exit 1
+       for i in 1 2 3 4 5 6; do
+         case "$next" in
+           https://accounts.google.com/*) echo "Google's authorization URL reached, not requested"; exit 0;;
+           https://specpulse.ai/* | https://auth.specpulse.ai/*) hop "$next" || exit 1;;
+           *) break;;
+         esac
+       done
+       echo "STOP: no redirect to Google (last: $code ${next%%\?*})"; exit 1
+     )
+     callback() (  # a form POST to /auth/callback from a fresh client, with a made-up state: the app's own 403
+       d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+       hop https://specpulse.ai/auth/callback -d state=made-up -d code=made-up -d iss=made-up || exit 1
+       if [ "$code" = 403 ] && grep -q 'role="alert"' "$d/body"; then echo "the app's own 403"
+       else echo "STOP: not the app's own 403"; exit 1; fi
+     )
+     hops signin && hops signup && callback   # stops at the first STOP
+     ```
+
+     Each hop prints its status, its URL without the query string, and its `cf-mitigated`, `cf-ray` and `server`
+     headers. No query string, cookie or token is printed, and each client's files are removed. For each intent:
+     `/login` 200, `/auth/start` 200, `/auth/go` 303, then Keycloak's redirects on `auth.specpulse.ai` (302 or 303),
+     and "Google's authorization URL reached". The callback prints the app's own 403. A `cf-mitigated` on any hop,
+     or any other STOP, is a STOP of the phase before the flip and a rollback (step 7) after it; Security > Events
+     names the rule. The only refusals from Cloudflare this step expects are the rate limit's intentional `429`s
+     below. The two starts here count in the rate limit's window, so wait 30 s before the bursts;
    - **the rate limit, each intent from a fresh window.** Each start below is a real one: a GET of `/login` for a
      fresh session and its CSRF token, then the POST (the app clears the session on every accepted start). It
      creates no account:
