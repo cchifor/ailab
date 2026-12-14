@@ -32,7 +32,7 @@ rehearsed on this environment's data (restores in an isolated namespace). A stag
 **D2. A dedicated CNPG Cluster `sp-identity-pg`** in namespace `specpulse-hosted`, not a database on `infra-pg`: an
 Internet-facing Keycloak should not share an instance, superuser and failure domain with Gitea, Authelia and the estate
 Keycloak. Both instances are on the QNAP, like the control plane: two instances give a rolling restart and a fast
-failover, not storage availability. No CNPG `Database` CRD (operator 1.24.1). The lost-slot re-clone CronJob targets
+failover, not storage availability. No CNPG `Database` CRD: there is one database, created once by `initdb` (the live operator, 1.30.1, has the CRD). The lost-slot re-clone CronJob targets
 infra-pg only; here the alerts detect a lost slot and the runbook handles it.
 
 **D3. Three Flux Kustomizations of their own,** independent of `apps` and `databases`, in
@@ -105,7 +105,7 @@ Keycloak, the `install` Secret, policies, the identity Kustomization and its man
   `KC_DB_USERNAME=identity`, `KC_DB_PASSWORD` from `sp-identity-pg-app`, `KC_HOSTNAME=https://auth.specpulse.ai`,
   `KC_HOSTNAME_STRICT=true`, `KC_HTTP_ENABLED=true`, `KC_PROXY_HEADERS=xforwarded`,
   `KC_PROXY_TRUSTED_ADDRESSES=10.244.0.0/16`, `KC_HEALTH_ENABLED=true`, `KC_HTTP_ACCESS_LOG_ENABLED=false`,
-  `KC_LOG_LEVEL=error`, `KC_BOOTSTRAP_ADMIN_CLIENT_ID=sp-install`, `KC_BOOTSTRAP_ADMIN_CLIENT_SECRET` from `install`.
+  `KC_LOG_LEVEL=info` (phase 1 only: no traffic, and the operator needs the startup lines; the phase 2 bootstrap-retirement commit sets it back to `error`, as the stack runs it), `KC_BOOTSTRAP_ADMIN_CLIENT_ID=sp-install`, `KC_BOOTSTRAP_ADMIN_CLIENT_SECRET` from `install`.
   An init container waits for `sp-identity-pg-rw:5432` (bounded); a startupProbe, then readiness `/health/ready` and
   liveness `/health/live` on 9000. The init wait plus the startup budget stay inside the Deployment's
   `progressDeadlineSeconds` and the Kustomization timeout, both set explicitly. Service `identity`, port 8080 only.
