@@ -27,6 +27,37 @@ locals {
   # still passes, a loop that floods Keycloak with new logins does not. Several people behind one NAT address
   # share the budget.
   specpulse_auth_start_limit = { requests = 5, period = 10, mitigation = 10 }
+  # The three entrypoints, by phase: the rulesets below take their phase and name from here, and the records' live
+  # check (specpulse_zone_live) looks for exactly these.
+  specpulse_rulesets = {
+    cache     = { phase = "http_request_cache_settings", name = "specpulse.ai cache settings" }
+    config    = { phase = "http_config_settings", name = "specpulse.ai configuration settings" }
+    ratelimit = { phase = "http_ratelimit", name = "specpulse.ai rate limiting" }
+  }
+  # The edge records in this zone: none until phase 4's flip publishes the two hosts.
+  specpulse_records = [for k, r in local.edge_dns.records : k if try(r.zone, local.edge_dns.zone) == "specpulse.ai"]
+  # Is what this file sets LIVE on the zone, read from Cloudflare at plan time? Bot Fight Mode and JS detections off,
+  # and the three entrypoints present under the names above. dns.tf refuses a record in the zone without it, so the
+  # records can be planned only once this file has been applied on its own (phase 4, step 2): a plan that would
+  # create them together with these settings, or without them, is refused, whatever it targets. The rules' content
+  # is read back by step 3. Only read once the zone has a record, so plans before the flip never call these APIs.
+  specpulse_live_entrypoints = toset([
+    for r in try(data.cloudflare_rulesets.specpulse_live[0].rulesets, []) : "${r.phase} ${r.name}" if r.kind == "zone"
+  ])
+  specpulse_zone_live = (length(local.specpulse_records) > 0
+    && try(data.cloudflare_bot_management.specpulse_live[0].fight_mode, null) == false
+    && try(data.cloudflare_bot_management.specpulse_live[0].enable_js, null) == false
+  && alltrue([for rs in values(local.specpulse_rulesets) : contains(local.specpulse_live_entrypoints, "${rs.phase} ${rs.name}")]))
+}
+
+data "cloudflare_bot_management" "specpulse_live" {
+  count   = length(local.specpulse_records) > 0 ? 1 : 0
+  zone_id = local.specpulse_zone_id
+}
+
+data "cloudflare_rulesets" "specpulse_live" {
+  count   = length(local.specpulse_records) > 0 ? 1 : 0
+  zone_id = local.specpulse_zone_id
 }
 
 resource "cloudflare_bot_management" "specpulse" {
@@ -39,10 +70,10 @@ resource "cloudflare_bot_management" "specpulse" {
 
 resource "cloudflare_ruleset" "specpulse_cache" {
   zone_id     = local.specpulse_zone_id
-  name        = "specpulse.ai cache settings"
+  name        = local.specpulse_rulesets.cache.name
   description = "No caching on the authentication paths (Keycloak and the app's sign-in routes)."
   kind        = "zone"
-  phase       = "http_request_cache_settings"
+  phase       = local.specpulse_rulesets.cache.phase
   rules = [{
     ref               = "specpulse_auth_bypass_cache"
     description       = "Authentication paths: bypass the cache"
@@ -55,10 +86,10 @@ resource "cloudflare_ruleset" "specpulse_cache" {
 
 resource "cloudflare_ruleset" "specpulse_config" {
   zone_id     = local.specpulse_zone_id
-  name        = "specpulse.ai configuration settings"
+  name        = local.specpulse_rulesets.config.name
   description = "No challenge and no content rewriting on the authentication paths."
   kind        = "zone"
-  phase       = "http_config_settings"
+  phase       = local.specpulse_rulesets.config.phase
   rules = [{
     ref         = "specpulse_auth_no_challenge"
     description = "Authentication paths: no browser check, lowest security level, no HTML or script rewriting"
@@ -77,10 +108,10 @@ resource "cloudflare_ruleset" "specpulse_config" {
 
 resource "cloudflare_ruleset" "specpulse_ratelimit" {
   zone_id     = local.specpulse_zone_id
-  name        = "specpulse.ai rate limiting"
+  name        = local.specpulse_rulesets.ratelimit.name
   description = "Per-client limit on starting a sign-in or sign-up."
   kind        = "zone"
-  phase       = "http_ratelimit"
+  phase       = local.specpulse_rulesets.ratelimit.phase
   rules = [{
     ref         = "specpulse_auth_start_per_ip"
     description = "POST /auth/start: ${local.specpulse_auth_start_limit.requests} per ${local.specpulse_auth_start_limit.period} s per client IP"

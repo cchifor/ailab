@@ -462,6 +462,17 @@ Phase 4 lands as several commits. The prep commits are:
 They change nothing reachable: both hosts stay `publish: false`. The LAST commit flips `publish: true` (`edge:
 tunnel` is unchanged) and regenerates `dns-records.json` and the Caddyfile. Merge it only when the gates below pass.
 
+**Cloudflare plans in this phase** (steps 2, 5 and 7) are targeted and saved. Run them in
+`kubernetes/infra/cloudflare` of the operator's initialized main checkout, after `python scripts/edge/render.py
+--check`. Plan with the step's `-target`s and `-out=<file>`, read `tofu show <file>`, and apply exactly that file
+(`tofu apply <file>`), never a fresh `tofu apply`. Stop if the saved plan holds any change the step does not name.
+
+The zone settings and the records never share a plan. `dns.tf` refuses a `specpulse.ai` record unless the zone's
+settings are already live: Bot Fight Mode and JS detections off, and the three entrypoints of `specpulse-zone.tf`
+present. It reads them from Cloudflare at plan time (`local.specpulse_zone_live`). So a plan that would create the
+records together with the settings, or without them, fails, whatever it targets
+(`scripts/tests/cloudflare_dns_guards.py` plans both).
+
 1. **Prep merged.** Flux rolls the connectors on the config-revision bump. Run
    `kubectl --context admin@ai -n edge rollout status deploy/cloudflared`. The tunnel listener still answers 404 for
    both names.
@@ -480,8 +491,16 @@ tunnel` is unchanged) and regenerates `dns-records.json` and the Caddyfile. Merg
    - neither name has a record yet (an existing apex record would collide with the flip's CNAME);
    - no phase has an entrypoint ruleset (else import it, see the README).
 
-   `just edge-dns-plan` must show only the `cloudflare_bot_management.specpulse` change and the three
-   `cloudflare_ruleset.specpulse_*` creates, and no DNS change. Then `just edge-dns-apply`.
+   Then the settings, on their own:
+
+   ```sh
+   tofu plan '-target=cloudflare_bot_management.specpulse' '-target=cloudflare_ruleset.specpulse_cache' \
+     '-target=cloudflare_ruleset.specpulse_config' '-target=cloudflare_ruleset.specpulse_ratelimit' -out=phase4-zone.tfplan
+   tofu show phase4-zone.tfplan   # exactly these four creates: 4 to add, 0 to change, 0 to destroy
+   tofu apply phase4-zone.tfplan
+   ```
+
+   If the apply fails partway, fix the cause and plan again: the records cannot be planned until all four are live.
 3. **Read the rules back while unpublished.** Without a record no request reaches them, so read them in the dashboard:
    - Bot Fight Mode and JS detections are off;
    - the cache rule and the configuration rule are on the authentication paths;
@@ -502,8 +521,15 @@ tunnel` is unchanged) and regenerates `dns-records.json` and the Caddyfile. Merg
    Public sign-up never runs without the `/auth/start` rate limit. The zone settings are applied and read back
    before the flip, so this already holds.
 5. **Flip, proxy first.** Merge the flip commit and wait for `edge-proxy` to roll: the tunnel listener now serves both
-   names. Then `just edge-dns-plan` must show exactly two creates, `cloudflare_dns_record.edge["specpulse-ai"]`
-   (`specpulse.ai`) and `["specpulse-ai-auth"]`, both proxied CNAMEs to the tunnel. Then `just edge-dns-apply`.
+   names. Then the two records:
+
+   ```sh
+   tofu plan '-target=cloudflare_dns_record.edge["specpulse-ai"]' '-target=cloudflare_dns_record.edge["specpulse-ai-auth"]' -out=phase4-dns.tfplan
+   tofu show phase4-dns.tfplan    # exactly two creates, both proxied CNAMEs to the tunnel: 2 to add, 0 to change, 0 to destroy
+   tofu apply phase4-dns.tfplan
+   ```
+
+   A plan refused with "whose settings are not live" means step 2 is not done, or has been undone: go back to it.
 6. **From outside the LAN** (a phone hotspot):
    - `curl -sI https://specpulse.ai/` answers 303 to `/login`, on a Cloudflare certificate;
    - `/healthz` gets 404;
@@ -518,7 +544,8 @@ tunnel` is unchanged) and regenerates `dns-records.json` and the Caddyfile. Merg
    - then a real sign-in: Google, the broker, and the form POST to `/auth/callback`;
    - `specpulse.chifor.me` is unchanged (LAN only).
 7. **Rollback.** `git revert` the flip commit and merge it: the proxy answers 404 for both names on the tunnel at
-   once. Then `just edge-dns-apply` removes the two records. The zone settings can stay.
+   once. Then remove the two records with a saved plan, as in step 5: the same two `-target`s,
+   `-out=phase4-rollback.tfplan`, exactly two destroys, then apply that file. The zone settings can stay.
 
 ## Empty-database bootstrap (rebuild from current Git)
 

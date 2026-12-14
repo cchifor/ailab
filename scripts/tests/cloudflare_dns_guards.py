@@ -12,6 +12,15 @@ does. A guard that reads only those hashes passes every forged case; the zone an
   renamed     a published key keeps its record but is named as an unpublished host (edge-canary -> specpulse.ai,
               zone specpulse.ai): inside its zone, a valid shape, hashes recomputed;
   moved       a published key is renamed inside its own zone (edge-canary -> other.chifor.me).
+
+The specpulse.ai records may be planned only once that zone's settings are LIVE (dns.tf's last record guard,
+specpulse-zone.tf's specpulse_zone_live), read through the provider's data sources, which the mock answers here:
+  published-live        both hosts published (the flip, made here if the registry is not flipped yet) and the zone
+                        settings live: the plan succeeds;
+  published-not-live    the same records, the zone as Cloudflare creates it (no entrypoint, Bot Fight Mode on): the
+                        plan and a plan targeted at the record are refused. This is the plan that would create the
+                        records together with the zone settings;
+  published-no-ratelimit  everything live but the rate-limiting entrypoint: refused.
 """
 from __future__ import annotations
 
@@ -31,7 +40,8 @@ EDGE = ROOT / "kubernetes/edge"
 TOFU = "ghcr.io/opentofu/opentofu@sha256:5223c0208298aa2af371ed072cb2401b60823c5508e56060d0b89d60c19a691f"
 
 TEST = """
-mock_provider "cloudflare" {}
+mock_provider "cloudflare" {
+%(mock)s}
 
 # the direct target's A record, DNS-only: what the gateway's DDNS keeps
 override_data {
@@ -51,7 +61,7 @@ variables {
   allow_email           = "owner@example.com"
 }
 
-%s"""
+%(runs)s"""
 
 # The plan as `just edge-dns-plan` makes it: it evaluates the output, whose guards see every record.
 PLAN = """
@@ -69,6 +79,29 @@ run "targeted" {
 %s}
 """
 
+
+# What Cloudflare answers about specpulse.ai (specpulse-zone.tf's live check): the module's three entrypoints
+def entrypoint(phase, name):
+    return (f'{{ id = "{phase}-id", kind = "zone", phase = "{phase}", name = "{name}", description = "", '
+            f'last_updated = "2026-12-14T00:00:00Z", version = "1" }}')
+
+
+LIVE_ENTRYPOINTS = {"cache": entrypoint("http_request_cache_settings", "specpulse.ai cache settings"),
+                    "config": entrypoint("http_config_settings", "specpulse.ai configuration settings"),
+                    "ratelimit": entrypoint("http_ratelimit", "specpulse.ai rate limiting")}
+
+
+def zone_mock(entrypoints=tuple(LIVE_ENTRYPOINTS), fight_mode=False, enable_js=False) -> str:
+    rulesets = ", ".join(LIVE_ENTRYPOINTS[e] for e in entrypoints)
+    return (f'  mock_data "cloudflare_rulesets" {{\n    defaults = {{ rulesets = [{rulesets}] }}\n  }}\n'
+            f'  mock_data "cloudflare_bot_management" {{\n    defaults = {{ fight_mode = {str(fight_mode).lower()}, '
+            f'enable_js = {str(enable_js).lower()} }}\n  }}\n')
+
+
+LIVE = zone_mock()
+# the zone as Cloudflare creates it: no entrypoint, Bot Fight Mode and JS detections on
+NOT_LIVE = zone_mock(entrypoints=(), fight_mode=True, enable_js=True)
+ZONE_GUARD = "is in zone specpulse.ai, whose settings are not live"
 
 # guard 6's two messages (dns.tf), as tofu wraps them; matched with the whitespace collapsed
 ARTIFACT_GUARD = "names a host differently from kubernetes/edge/hostnames.yaml (its zone or its name)"
@@ -89,6 +122,25 @@ def forged(doc: dict, registry_text: str, key: str, **fields) -> dict:
     return doc
 
 
+def published(registry_text: str, doc: dict) -> tuple[str, dict]:
+    """The registry and artifact with specpulse.ai and auth.specpulse.ai published, as phase 4's flip makes them
+    (render.py's record shape and hashes); unchanged if the committed registry is flipped already."""
+    if "specpulse-ai" in doc["records"]:
+        return registry_text, doc
+    # the two hosts are the registry's only `publish: false` ones; the flip sets both true
+    lines = [i for i, ln in enumerate(registry_text.split("\n")) if ln == "    publish: false"]
+    keys = [ln for ln in registry_text.split("\n") if ln in ("  specpulse-ai:", "  specpulse-ai-auth:")]
+    assert len(lines) == 2 and len(keys) == 2, "the published variant assumes the two hosts are the unpublished ones"
+    text = registry_text.replace("\n    publish: false\n", "\n    publish: true\n")
+    doc = json.loads(json.dumps(doc))
+    for hid, fqdn in (("specpulse-ai", "specpulse.ai"), ("specpulse-ai-auth", "auth.specpulse.ai")):
+        doc["records"][hid] = {"mode": "tunnel", "type": "CNAME", "content": f"{doc['tunnel_id']}.cfargotunnel.com",
+                               "proxied": True, "ttl": 1, "zone": "specpulse.ai", "fqdn": fqdn}
+    doc["registry_sha256"] = hashlib.sha256(text.replace("\r", "").encode("utf-8")).hexdigest()
+    doc["binding_sha256"] = binding(text, doc["records"])
+    return text, doc
+
+
 def without_output_guard(dns_tf: str) -> str:
     """dns.tf with the OUTPUT's copy of guard 6 removed: what a plan that prunes the output (a `-target` plan, on
     the versions that prune it) leaves standing, so the record's own copy is tested alone."""
@@ -99,7 +151,7 @@ def without_output_guard(dns_tf: str) -> str:
 
 
 def run(case: str, artifact: dict, expect: list[str], runs: str, work: pathlib.Path,
-        record_guard_only: bool = False) -> list[str]:
+        record_guard_only: bool = False, mock: str = LIVE, registry_text: str | None = None) -> list[str]:
     """`tofu test` of `runs` on a copy of the module with `artifact` as dns-records.json. With `expect`, every run
     must fail, and only with those guard messages; without, every run must pass."""
     tree = work / case
@@ -114,10 +166,13 @@ def run(case: str, artifact: dict, expect: list[str], runs: str, work: pathlib.P
     lock = MODULE / ".terraform.lock.hcl"
     if lock.exists():
         shutil.copy(lock, mod / ".terraform.lock.hcl")
-    shutil.copy(EDGE / "hostnames.yaml", edge / "hostnames.yaml")
+    if registry_text is None:
+        shutil.copy(EDGE / "hostnames.yaml", edge / "hostnames.yaml")
+    else:
+        (edge / "hostnames.yaml").write_bytes(registry_text.encode("utf-8"))
     (edge / "dns-records.json").write_text(json.dumps(artifact, indent=2) + "\n", encoding="utf-8")
     (mod / "tests").mkdir()
-    (mod / "tests" / "guards.tftest.hcl").write_text(TEST % runs, encoding="utf-8")
+    (mod / "tests" / "guards.tftest.hcl").write_text(TEST % {"mock": mock, "runs": runs}, encoding="utf-8")
     env = dict(os.environ, MSYS_NO_PATHCONV="1")
     r = subprocess.run(["docker", "run", "--rm", "-v", f"{tree}:/t", "-w", "/t/kubernetes/infra/cloudflare",
                         "--entrypoint", "sh", TOFU, "-c",
@@ -147,7 +202,7 @@ def main() -> int:
         return 2
     registry_text = (EDGE / "hostnames.yaml").read_bytes().decode("utf-8")
     doc = json.loads((EDGE / "dns-records.json").read_text(encoding="utf-8"))
-    assert "edge-canary" in doc["records"] and "specpulse-ai" not in doc["records"], "the cases assume these"
+    assert "edge-canary" in doc["records"], "the cases assume it"
     work = pathlib.Path(tempfile.mkdtemp(prefix="cf-guards-"))
     failures = []
     try:
@@ -158,6 +213,15 @@ def main() -> int:
             failures += run(f"{case}-plan", bad, [ARTIFACT_GUARD], PLAN % "", work)
             failures += run(f"{case}-record", bad, [RECORD_GUARD], TARGETED % ("edge-canary", ""),
                             work, record_guard_only=True)
+        text, pub = published(registry_text, doc)
+        both = PLAN % "" + TARGETED % ("specpulse-ai", "")
+        failures += run("published-live", pub, [], both, work, registry_text=text)
+        failures += run("published-not-live-plan", pub, [ZONE_GUARD], PLAN % "", work, mock=NOT_LIVE,
+                        registry_text=text)
+        failures += run("published-not-live-record", pub, [ZONE_GUARD], TARGETED % ("specpulse-ai", ""), work,
+                        mock=NOT_LIVE, registry_text=text)
+        failures += run("published-no-ratelimit", pub, [ZONE_GUARD], PLAN % "", work,
+                        mock=zone_mock(entrypoints=("cache", "config")), registry_text=text)
     finally:
         shutil.rmtree(work, ignore_errors=True)
     print(f"cloudflare_dns_guards: {'FAILED ' + str(len(failures)) if failures else 'all passed'}")

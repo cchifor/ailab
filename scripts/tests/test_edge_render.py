@@ -969,7 +969,7 @@ class DnsRecords(unittest.TestCase):
         for line in [ln.strip() for ln in guard.splitlines() if ln.strip().startswith(("condition", "&& length"))]:
             if line != "condition = alltrue([for k, r in local.edge_dns.records :":
                 self.assertIn(line, resource)
-        self.assertEqual(resource.count("precondition {"), 9)
+        self.assertEqual(resource.count("precondition {"), 10)  # the 10th: specpulse.ai records wait for the zone
         # a direct record needs a DNS-only direct target (read, never managed here)
         self.assertIn('data "cloudflare_dns_records" "apex"', tf)
         self.assertIn("name    = { exact = local.direct_target }", tf)
@@ -1049,6 +1049,37 @@ class SpecpulseZoneSettings(unittest.TestCase):
             self.assertRegex(body, r"\n  zone_id\s+= local\.specpulse_zone_id\n", name)
             self.assertNotIn("var.zone_id", body, name)
 
+    def test_each_ruleset_takes_its_phase_and_name_from_the_live_check(self):
+        # the records' live check looks for exactly the entrypoints these rulesets are
+        self.assertIn('cache     = { phase = "http_request_cache_settings", name = "specpulse.ai cache settings" }', self.tf)
+        self.assertIn('config    = { phase = "http_config_settings", name = "specpulse.ai configuration settings" }',
+                      self.tf)
+        self.assertIn('ratelimit = { phase = "http_ratelimit", name = "specpulse.ai rate limiting" }', self.tf)
+        for key, name in (("cache", "specpulse_cache"), ("config", "specpulse_config"), ("ratelimit", "specpulse_ratelimit")):
+            body = self.block("cloudflare_ruleset", name)
+            self.assertIn(f"name        = local.specpulse_rulesets.{key}.name\n", body)
+            self.assertIn(f"phase       = local.specpulse_rulesets.{key}.phase\n", body)
+
+    def test_the_zone_records_wait_for_the_live_settings(self):
+        # dns.tf refuses a specpulse.ai record unless the zone's settings are live, read at plan time; the reads
+        # happen only once the zone has a record (scripts/tests/cloudflare_dns_guards.py plans it both ways)
+        dns = (ROOT / "kubernetes/infra/cloudflare/dns.tf").read_text(encoding="utf-8")
+        self.assertIn('condition     = try(each.value.zone, local.edge_dns.zone) != "specpulse.ai" || '
+                      "local.specpulse_zone_live", dns)
+        for ds in ("cloudflare_bot_management", "cloudflare_rulesets"):
+            start = self.tf.index(f'data "{ds}" "specpulse_live" {{')
+            body = self.tf[start:self.tf.index("\n}\n", start)]
+            self.assertIn("count   = length(local.specpulse_records) > 0 ? 1 : 0", body)
+            self.assertIn("zone_id = local.specpulse_zone_id", body)
+        for check in ("try(data.cloudflare_bot_management.specpulse_live[0].fight_mode, null) == false",
+                      "try(data.cloudflare_bot_management.specpulse_live[0].enable_js, null) == false",
+                      'contains(local.specpulse_live_entrypoints, "${rs.phase} ${rs.name}")',
+                      'if r.kind == "zone"'):
+            self.assertIn(check, self.tf)
+        # no resource reference: a chifor.me record's plan never pulls in this zone's resources
+        live = self.tf[self.tf.index("  specpulse_zone_live = "):self.tf.index('data "cloudflare_bot_management"')]
+        self.assertNotRegex(live, r"(?<!data\.)\bcloudflare_(ruleset|bot_management)\.specpulse")
+
     def test_bot_fight_mode_and_js_detections_off(self):
         body = self.block("cloudflare_bot_management", "specpulse")
         self.assertRegex(body, r"\n  fight_mode = false\n")
@@ -1069,12 +1100,12 @@ class SpecpulseZoneSettings(unittest.TestCase):
 
     def test_no_cache_and_no_challenge_on_the_authentication_paths(self):
         cache = self.block("cloudflare_ruleset", "specpulse_cache")
-        self.assertIn('phase       = "http_request_cache_settings"', cache)
+        self.assertIn("phase       = local.specpulse_rulesets.cache.phase", cache)
         self.assertIn("expression        = local.specpulse_auth_paths", cache)
         self.assertIn('action            = "set_cache_settings"', cache)
         self.assertIn("action_parameters = { cache = false }", cache)
         config = self.block("cloudflare_ruleset", "specpulse_config")
-        self.assertIn('phase       = "http_config_settings"', config)
+        self.assertIn("phase       = local.specpulse_rulesets.config.phase", config)
         self.assertIn("expression  = local.specpulse_auth_paths", config)
         self.assertIn('action      = "set_config"', config)
         for setting in ("bic                      = false", 'security_level           = "essentially_off"',
@@ -1087,7 +1118,7 @@ class SpecpulseZoneSettings(unittest.TestCase):
 
     def test_the_rate_limit_is_free_plan_shaped_and_stated(self):
         rl = self.block("cloudflare_ruleset", "specpulse_ratelimit")
-        self.assertIn('phase       = "http_ratelimit"', rl)
+        self.assertIn("phase       = local.specpulse_rulesets.ratelimit.phase", rl)
         # path only: the free plan has no method or host predicate; /auth/start exists on the app host alone
         self.assertIn('expression  = "(http.request.uri.path eq \\"/auth/start\\")"', rl)
         self.assertIn('action      = "block"', rl)
