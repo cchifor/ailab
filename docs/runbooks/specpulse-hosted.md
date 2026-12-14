@@ -621,11 +621,42 @@ records together with the settings, or without them, fails, whatever it targets
      and the `sp-login` discovery document gets 200 with issuer `https://auth.specpulse.ai/realms/sp-login`;
    - on the authentication paths `cf-cache-status` is never `HIT`, and no challenge appears (no `cf-mitigated`
      header). Security > Events then shows no event (no challenge, no managed rule) for these requests;
-   - seven POSTs to `/auth/start` within 10 s from one address: the 6th or 7th gets Cloudflare's 429. Repeat with
-     `intent=signin` and with `intent=signup`;
-   - another address is still served (per-client attribution), and the edge access log shows the phone's address as
-     the client;
-   - then a real sign-in: Google, the broker, and the form POST to `/auth/callback`;
+   - **the rate limit, each intent from a fresh window.** Each start below is a real one: a GET of `/login` for a
+     fresh session and its CSRF token, then the POST (the app clears the session on every accepted start). It
+     creates no account:
+
+     ```sh
+     start() {  # start <intent> [curl options]: one sign-in start; prints the POST's status
+       intent=$1; shift; jar=$(mktemp)
+       token=$(curl -s "$@" -c "$jar" https://specpulse.ai/login | sed -n 's/.*name="csrf_token" value="\([^"]*\)".*/\1/p')
+       curl -s "$@" -b "$jar" -o /dev/null -w '%{http_code}\n' --data-urlencode "csrf_token=$token" -d "intent=$intent" \
+         https://specpulse.ai/auth/start
+       rm -f "$jar"
+     }
+     for i in 1 2 3 4 5 6 7; do echo "signin $i $(start signin)"; done
+     sleep 30   # the 10 s period and the 10 s block, with margin: the next burst starts from a fresh window
+     for i in 1 2 3 4 5 6 7; do echo "signup $i $(start signup)"; done
+     ```
+
+     In each burst the first five print `200`, the app's own "continuing" page (an accepted start), and the 6th or
+     7th prints Cloudflare's `429`. A burst whose first start is not `200` proves nothing: the window was not fresh,
+     or the start is broken. Wait and run it again, and never count it as a pass;
+   - **while one address is blocked** (within 10 s of a burst's `429`):
+     - from the phone, `/login` answers 200, and a `POST /auth/callback` with no fields gets the app's own 403, not
+       429. The block covers `/auth/start` alone, so a sign-in already under way can finish;
+     - an independent client gets `200` from `start signin`. Use a LAN machine forced through Cloudflare, which
+       arrives from the home's public address: `start signin --resolve specpulse.ai:443:$(dig +short specpulse.ai
+       @1.1.1.1 | head -1)`;
+     - the edge access log shows the phone's address as the client of the phone's requests;
+   - **a new enrollment and a returning sign-in, through Cloudflare** (the phone, not the LAN):
+     - sign up with an owner-controlled Google account that has not enrolled yet. The flow is Google, the broker, the
+       form POST to `/auth/callback`, and the new workspace opens. Then check it as step 2 of "Pre-drill test
+       sign-in" does: a new `sp-<hex>` realm whose only user is linked (`central`) to that Google identity, its
+       `google` link in `sp-login`, and one new `members` row, `ready` (the stage query of "Monitoring: stalled
+       provisioning"). It is the policy's next enrollment and counts against the 25. Remove it afterwards with
+       "Revoking an enrollment" if it should not stay;
+     - sign out, then sign in with the owner's first test account. It opens the owner's existing workspace, and no
+       realm, `members` row or `sp-login` user is added;
    - `specpulse.chifor.me` is unchanged (LAN only).
 7. **Rollback.** `git revert` the flip commit and merge it. The tunnel routes close only once the revert has
    rolled out, not at the merge. So, before touching DNS:
