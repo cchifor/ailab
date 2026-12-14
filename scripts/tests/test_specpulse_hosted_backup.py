@@ -1735,6 +1735,20 @@ class WrapperLockAndKeygenTests(unittest.TestCase):
         res = subprocess.run(["bash", self.WRAP, *argv], capture_output=True, text=True, input=stdin, env=self.env)
         return res.returncode, res.stdout, res.stderr
 
+    def test_an_exported_staging_directory_is_never_deleted_by_any_trap(self):
+        """Finding: cleanup_run did `rm -rf "$STAGING"` and honored a STAGING exported from the environment."""
+        sentinel = self.tmp / "sentinel"
+        sentinel.mkdir()
+        (sentinel / "precious").write_text("x")
+        self.env["STAGING"] = str(sentinel)
+        self.env["STAGING_MADE"] = str(sentinel)  # nor can the ownership marker be forged from outside
+        for argv in (("baseline",), ("keycheck",), ("keygen",), ("clock-start",), ("finalize",)):
+            self.run_wrapper(*argv)
+            self.assertTrue((sentinel / "precious").exists(), argv)
+        text = (REPO / "scripts/specpulse-backup.sh").read_text()
+        self.assertLess(text.index('STAGING=""; STAGING_MADE=""'), text.index("trap cleanup_run EXIT"))
+        self.assertNotIn('rm -rf "$STAGING"; release', text)
+
     def test_a_successful_keygen_exits_zero_and_clears_the_clipboard(self):
         rc, out, err = self.run_wrapper("keygen")
         self.assertEqual(rc, 0, err)  # keygen never sets STATE: its cleanup must not touch a lock it never took

@@ -23,6 +23,9 @@ KUBECONFIG_HOST="${SP_KUBECONFIG:-$HOME/.kube/config}"
 SOPS_IMAGE="ghcr.io/getsops/sops@sha256:c004663671f8443f08bcff4ee2f292468c7ce0faff3098aa3955028cc0d66672"
 RCLONE_IMAGE="rclone/rclone:1.76.1"
 RUN_ID="$(date -u +%Y%m%dT%H%M%S)-$$-${RANDOM}${RANDOM}"
+# Paths a trap may delete start EMPTY here, whatever the environment held: an exported STAGING is never honored. STAGING_MADE is
+# set only by the invocation that created that directory exclusively (mkdir without -p fails on an existing one).
+STAGING=""; STAGING_MADE=""
 DC="sp-dc-$RUN_ID"          # unique per run: a second run can never reuse or remove this run's containers
 DEC="sp-dec-$RUN_ID"
 # The containers run as the INVOKING user (the state and kubeconfig are 0700/owner-only on the host); root falls back to 10001.
@@ -123,7 +126,11 @@ recover_and_acquire() {
   guard_drop
   return "$rc"
 }
-cleanup_run() { stop_decryptor; stop_dataclient; [ -z "${STAGING:-}" ] || rm -rf "$STAGING"; release_run_lock; }
+cleanup_run() { stop_decryptor; stop_dataclient; remove_staging; release_run_lock; }
+remove_staging() {  # only a directory THIS invocation made, and only under the state's readback staging prefix
+  [ -n "$STAGING_MADE" ] && [ "$STAGING_MADE" = "$STAGING" ] || return 0
+  case "$STAGING" in "${STATE:-/nonexistent}"/readback/.staging-*) rm -rf "$STAGING" ;; esac
+}
 # Every cycle-state mutation (baseline, clock-start, stopped, finalize) and every capture takes the SAME exclusive lock, so no
 # two of them interleave and none runs while a capture or a drill owns it.
 cycle_lock() { acquire_run_lock || exit 1; trap cleanup_run EXIT; trap 'exit 130' INT TERM HUP; }
@@ -364,13 +371,14 @@ case "$cmd" in
             trap cleanup_run EXIT; trap 'exit 130' INT TERM HUP
             dest="$STATE/readback/$stamp"
             [ ! -e "$dest" ] || { echo "FAIL readback-dir-exists" >&2; exit 1; }
-            mkdir -m 700 "$STAGING"
+            mkdir -m 700 "$STAGING" || { echo "FAIL readback-staging-exists" >&2; STAGING=""; exit 1; }
+            STAGING_MADE="$STAGING"
             run_rclone -v "$(sp_hostpath "${SP_RCLONE_CONF:?}"):/c/rclone.conf:ro" -v "$STATE_MOUNT/readback/.staging-$stamp-$RUN_ID:/out" "$RCLONE_IMAGE" -c \
               "cp /c/rclone.conf /tmp/rc.conf && RCLONE_CONFIG=/tmp/rc.conf rclone copy gdrive-crypt:specpulse-backups/$stamp /out --immutable"
             got="$(ls -A "$STAGING" | LC_ALL=C sort | tr '\n' ' ')"
             [ "$got" = "COMPLETE control.age customers.age manifest.age pg.age " ] || { echo "FAIL readback-not-one-complete-generation" >&2; exit 1; }
             [ "$(sha256sum "$STAGING/manifest.age" | cut -d' ' -f1)" = "$want" ] || { echo "FAIL readback-manifest-digest" >&2; exit 1; }
-            mv "$STAGING" "$dest"; STAGING=""
+            mv "$STAGING" "$dest"; STAGING=""; STAGING_MADE=""
             echo "PASS readback (every object is checked against the decrypted manifest by the drill)" ;;
   drill)    [ $# -eq 2 ] || usage
             stamp="$1"; want="$2"; sp_valid_stamp "$stamp"; sp_valid_sha256 "$want"
