@@ -467,13 +467,23 @@ class SpecpulseHosts(unittest.TestCase):
                      {"hostname": "specpulse.ai", "service": "https://edge-proxy.edge.svc.cluster.local:443"},
                      {"hostname": "specpulse.ai", "service": "http://edge-proxy-tunnel.edge.svc.cluster.local:8081"},
                      {"hostname": "specpulse.ai", "service": "http://edge-proxy-tunnel.edge.svc.cluster.local.evil:8080"},
-                     {"service": "http://x.svc:80"}):
+                     {"service": "http://x.svc:80"},
+                     # cloudflared's other catch-alls, and names with a trailing dot or in another case
+                     {"hostname": "", "service": "http://x.svc:80"},
+                     {"hostname": "*", "service": "http://x.svc:80"},
+                     {"hostname": " * ", "service": "http://x.svc:80"},
+                     {"hostname": "specpulse.ai.", "service": "http://x.svc:80"},
+                     {"hostname": "Auth.SpecPulse.AI.", "service": "http://x.svc:80"},
+                     {"hostname": "*.specpulse.ai.", "service": "http://x.svc:80"}):
             self.assertNotEqual(render.connector_route_problems(reg, ingress[:-1] + [rule]), [], rule)
         # a fixed status, the proxy's tunnel listener (which answers 404 for an unpublished name: the runtime
         # fixture's tunnel cases), and another zone's names
         for rule in ({"hostname": "specpulse.ai", "service": "http_status:404"}, {"service": "http_status:404"},
                      {"hostname": "specpulse.ai", "service": render.TUNNEL_LISTENER},
                      {"service": render.TUNNEL_LISTENER},
+                     {"hostname": "", "service": "http_status:404"}, {"hostname": "*", "service": render.TUNNEL_LISTENER},
+                     {"hostname": "specpulse.ai.", "service": render.TUNNEL_LISTENER},
+                     {"hostname": "other.specpulse.ai.example", "service": "http://x.svc:80"},
                      {"hostname": "*.chifor.me", "service": "http://x.svc:80"}):
             self.assertEqual(render.connector_route_problems(reg, ingress[:-1] + [rule]), [], rule)
         self.assertEqual(render.TUNNEL_LISTENER, "http://edge-proxy-tunnel.edge.svc.cluster.local:8080")

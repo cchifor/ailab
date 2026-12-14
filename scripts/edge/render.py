@@ -488,12 +488,14 @@ def connector_route_problems(reg: dict, ingress: list) -> list[str]:
     unpublished host's name past the edge proxy: `publish: false` means no tunnel route, and the connector routes
     most names straight to their backends, where the proxy's own refusal never runs. A rule may answer an
     unpublished name with a fixed status, or send it to the proxy's tunnel listener (TUNNEL_LISTENER), which
-    refuses it; anything else is a problem. A rule covers a name by its exact hostname, by a `*.` wildcard over it,
-    or by having no hostname (a catch-all)."""
+    refuses it; anything else is a problem. A rule covers a name as cloudflared matches it: by its exact hostname
+    (case and a trailing dot ignored), by a `*.` wildcard over it (any depth), or as a catch-all, which cloudflared
+    makes of a rule with no hostname, an empty one or `*`."""
     def covers(pattern, name):
-        if pattern is None:
+        pattern = "" if pattern is None else str(pattern).strip().lower().rstrip(".")
+        name = name.lower().rstrip(".")
+        if pattern in ("", "*"):
             return True
-        pattern = str(pattern).lower()
         return name == pattern or (pattern.startswith("*.") and name.endswith(pattern[1:]))
 
     unpublished = sorted(fqdn(reg, n) for n in reg["hosts"] if not published(reg, n))
