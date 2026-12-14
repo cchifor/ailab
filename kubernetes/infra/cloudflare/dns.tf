@@ -5,11 +5,18 @@
 # Caddyfile, so DNS and the proxy cannot disagree about a host.
 #
 #   tunnel   proxied CNAME -> <tunnel>.cfargotunnel.com   (Cloudflare's edge, then cloudflared)
-#   direct   DNS-only CNAME -> the apex chifor.me, whose A record the home gateway's DDNS keeps on
-#            the WAN address (that A record must stay DNS-only). Resolvers see the CNAME and the
-#            apex's A record (Cloudflare flattens only the apex by default). The gateway forwards 443
-#            to the edge proxy's VIP.
+#   direct   DNS-only CNAME -> the direct target chifor.me (local.direct_target, whatever the host's
+#            own zone: a direct host at another zone's apex would otherwise be a CNAME to itself), whose
+#            A record the home gateway's DDNS keeps on the WAN address (that A record must stay
+#            DNS-only). Resolvers see the CNAME and the apex's A record (Cloudflare flattens only the
+#            apex by default). The gateway forwards 443 to the edge proxy's VIP.
 #   private  DNS-only A -> the VIP 192.168.0.51 (resolves anywhere, reachable only on the LAN/VPN)
+#
+# ZONES: a record lives in its host's zone (`zone` in the record, else the registry's default zone
+# chifor.me) and is named by its `fqdn` (else <id>.chifor.me), so the records of hosts that declare
+# neither keep their names and addresses. local.edge_zone_ids maps each zone to its Cloudflare zone id.
+# PUBLISH: a registry host with `publish: false` (a staging state: the edge serves it to its source
+# tiers on the direct listener only) has NO record; guard 3 refuses one, on the output and per record.
 #
 # BLOCKING GUARDS: preconditions, which fail the plan (a `check` block would only warn). The artifact
 # guards run in two places: on the output edge_dns_artifact, which every UNtargeted plan evaluates
@@ -19,9 +26,10 @@
 #      `just edge-render`, which refuses an invalid registry, never reaches Cloudflare);
 #   2. it carries a sha256 over that registry AND its records, recomputed here, so a record edited,
 #      added or dropped by hand fails even with the registry hash intact;
-#   3. its hostnames are exactly the registry's hosts;
-#   4. its zone and tunnel are this module's;
-#   5. (per record only) every record has exactly one of the three shapes above.
+#   3. its hostnames are exactly the registry's PUBLISHED hosts (none for a `publish: false` host);
+#   4. its default zone and tunnel are this module's, and every record's zone is in local.edge_zone_ids;
+#   5. (per record only) every record has exactly one of the three shapes above, is a published host's,
+#      and is named inside its own zone.
 # The hashes are self-reported by the file. They catch a stale render and an edit made by hand; they
 # are not a signature. Parity with the renderer itself is enforced by CI's `render.py --check` on every
 # push (it regenerates the file and refuses any difference) and by `just edge-dns-plan/-apply`, which
@@ -36,22 +44,31 @@
 # before its Access application exists, so the records keep the depends_on below; a partial or
 # failed apply leaves a NEW record absent (fail-safe). The registry refuses to put an Access-gated
 # host in direct mode without Authelia in front (render.py validate()).
-# The apex's own records. Direct hosts are DNS-only CNAMEs to the apex, so they are direct only while it
+# The direct target's own records. Direct hosts are DNS-only CNAMEs to it, so they are direct only while it
 # is DNS-only too: proxied, every direct host would quietly run through Cloudflare again. The gateway's
-# DDNS keeps the apex A record on the WAN address; this module reads it and never manages it.
+# DDNS keeps its A record (the chifor.me apex) on the WAN address; this module reads it and never manages it.
 data "cloudflare_dns_records" "apex" {
   zone_id = var.zone_id
-  name    = { exact = "chifor.me" }
+  name    = { exact = local.direct_target }
 }
 
 locals {
   apex_addresses = [for r in data.cloudflare_dns_records.apex.result : r if contains(["A", "AAAA"], r.type)]
   apex_direct_ok = (length([for r in local.apex_addresses : r if r.type == "A"]) > 0
   && alltrue([for r in local.apex_addresses : !r.proxied]))
-  edge_registry       = replace(file("${path.module}/../../edge/hostnames.yaml"), "\r", "")
-  edge_registry_hosts = keys(yamldecode(local.edge_registry).hosts)
+  edge_registry = replace(file("${path.module}/../../edge/hostnames.yaml"), "\r", "")
+  # the hosts that have a record: every registry host but those with `publish: false`
+  edge_registry_hosts = [for k, h in yamldecode(local.edge_registry).hosts : k if try(h.publish, true)]
   edge_dns            = jsondecode(file("${path.module}/../../edge/dns-records.json"))
   tunnel_target       = "${var.tunnel_id}.cfargotunnel.com"
+  # Zone name -> Cloudflare zone id (ids are not secrets). The token has DNS edit on every zone of the
+  # account (read 2026-12-14), so this map, not the token, is what limits the zones this module writes.
+  edge_zone_ids = {
+    "chifor.me"    = var.zone_id
+    "specpulse.ai" = "d1529cf706dc047f91da5c71abe722f6"
+  }
+  # The direct-mode CNAME target, independent of any host's zone (kubernetes/edge/hostnames.yaml direct_target).
+  direct_target = "chifor.me"
 }
 
 output "edge_dns_artifact" {
@@ -69,19 +86,21 @@ output "edge_dns_artifact" {
   precondition {
     condition = (length(setsubtract(keys(local.edge_dns.records), local.edge_registry_hosts)) == 0
     && length(setsubtract(local.edge_registry_hosts, keys(local.edge_dns.records))) == 0)
-    error_message = "kubernetes/edge/dns-records.json does not hold exactly one record per registry host: run `just edge-render`."
+    error_message = "kubernetes/edge/dns-records.json does not hold exactly one record per published registry host (and none for a `publish: false` one): run `just edge-render`."
   }
   precondition {
-    condition     = local.edge_dns.zone == "chifor.me" && local.edge_dns.tunnel_id == var.tunnel_id
-    error_message = "kubernetes/edge/dns-records.json names another zone or tunnel than this module (chifor.me, var.tunnel_id)."
+    condition = (local.edge_dns.zone == "chifor.me" && local.edge_dns.tunnel_id == var.tunnel_id
+    && alltrue([for r in values(local.edge_dns.records) : contains(keys(local.edge_zone_ids), try(r.zone, local.edge_dns.zone))]))
+    error_message = "kubernetes/edge/dns-records.json names another default zone or tunnel than this module (chifor.me, var.tunnel_id), or a zone missing from local.edge_zone_ids."
   }
 }
 
 resource "cloudflare_dns_record" "edge" {
   for_each = local.edge_dns.records
 
-  zone_id = var.zone_id
-  name    = "${each.key}.${local.edge_dns.zone}"
+  # the host's zone and name; a record without them is <id>.chifor.me in chifor.me, as before zones existed
+  zone_id = local.edge_zone_ids[try(each.value.zone, local.edge_dns.zone)]
+  name    = try(each.value.fqdn, "${each.key}.${local.edge_dns.zone}")
   type    = each.value.type
   content = each.value.content
   ttl     = each.value.ttl
@@ -103,23 +122,36 @@ resource "cloudflare_dns_record" "edge" {
     precondition {
       condition = (length(setsubtract(keys(local.edge_dns.records), local.edge_registry_hosts)) == 0
       && length(setsubtract(local.edge_registry_hosts, keys(local.edge_dns.records))) == 0)
-      error_message = "kubernetes/edge/dns-records.json does not hold exactly one record per registry host: run `just edge-render`."
+      error_message = "kubernetes/edge/dns-records.json does not hold exactly one record per published registry host (and none for a `publish: false` one): run `just edge-render`."
     }
     precondition {
-      condition     = local.edge_dns.zone == "chifor.me" && local.edge_dns.tunnel_id == var.tunnel_id
-      error_message = "kubernetes/edge/dns-records.json names another zone or tunnel than this module (chifor.me, var.tunnel_id)."
+      condition = (local.edge_dns.zone == "chifor.me" && local.edge_dns.tunnel_id == var.tunnel_id
+      && alltrue([for r in values(local.edge_dns.records) : contains(keys(local.edge_zone_ids), try(r.zone, local.edge_dns.zone))]))
+      error_message = "kubernetes/edge/dns-records.json names another default zone or tunnel than this module (chifor.me, var.tunnel_id), or a zone missing from local.edge_zone_ids."
     }
     precondition {
       condition     = each.value.mode != "direct" || local.apex_direct_ok
-      error_message = "${each.key} is direct, a DNS-only CNAME to the apex, but the apex chifor.me has no DNS-only A record (it is missing or proxied), so it would not be direct: fix the apex (the gateway's DDNS) or keep the host in tunnel mode."
+      error_message = "${each.key} is direct, a DNS-only CNAME to ${local.direct_target}, but ${local.direct_target} has no DNS-only A record (it is missing or proxied), so it would not be direct: fix the apex (the gateway's DDNS) or keep the host in tunnel mode."
     }
     precondition {
       condition = (
         (each.value.mode == "tunnel" && each.value.type == "CNAME" && each.value.proxied && each.value.content == local.tunnel_target && each.value.ttl == 1)
-        || (each.value.mode == "direct" && each.value.type == "CNAME" && !each.value.proxied && each.value.content == local.edge_dns.zone)
+        || (each.value.mode == "direct" && each.value.type == "CNAME" && !each.value.proxied && each.value.content == local.direct_target
+        && try(each.value.fqdn, "${each.key}.${local.edge_dns.zone}") != local.direct_target)
         || (each.value.mode == "private" && each.value.type == "A" && !each.value.proxied && each.value.content == local.edge_dns.vip)
       )
       error_message = "kubernetes/edge/dns-records.json: ${each.key} has no valid tunnel, direct or private record shape."
+    }
+    # a record only for a published host, on the record itself: a `-target` plan of one record keeps it
+    precondition {
+      condition     = contains(local.edge_registry_hosts, each.key)
+      error_message = "${each.key} is not a published registry host (absent, or `publish: false`): it must have no Cloudflare record."
+    }
+    # named inside its own zone (the apex, or a name under it)
+    precondition {
+      condition = (try(each.value.fqdn, "${each.key}.${local.edge_dns.zone}") == try(each.value.zone, local.edge_dns.zone)
+      || endswith(try(each.value.fqdn, "${each.key}.${local.edge_dns.zone}"), ".${try(each.value.zone, local.edge_dns.zone)}"))
+      error_message = "kubernetes/edge/dns-records.json: the name of ${each.key} is not inside its zone."
     }
   }
 

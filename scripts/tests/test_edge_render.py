@@ -484,13 +484,38 @@ class DnsRecords(unittest.TestCase):
         resource = tf[tf.index('resource "cloudflare_dns_record" "edge"'):]
         for line in [ln.strip() for ln in guard.splitlines() if ln.strip().startswith(("condition", "&& length"))]:
             self.assertIn(line, resource)
-        self.assertEqual(resource.count("precondition {"), 6)
-        # a direct record needs a DNS-only apex (read, never managed here)
+        self.assertEqual(resource.count("precondition {"), 8)
+        # a direct record needs a DNS-only direct target (read, never managed here)
         self.assertIn('data "cloudflare_dns_records" "apex"', tf)
+        self.assertIn("name    = { exact = local.direct_target }", tf)
         self.assertIn('each.value.mode != "direct" || local.apex_direct_ok', resource)
         # no second implementation of the mode rule, and no warn-only check block
         for word in ("edge_default", "force_tunnel", "check \""):
             self.assertNotIn(word, tf)
+
+    def test_dns_tf_publishes_only_published_hosts_in_their_zones(self):
+        tf = (ROOT / "kubernetes/infra/cloudflare/dns.tf").read_text(encoding="utf-8")
+        resource = tf[tf.index('resource "cloudflare_dns_record" "edge"'):]
+        # the expected set is the published hosts (publish defaults to true, as in render.published)
+        self.assertIn("edge_registry_hosts = [for k, h in yamldecode(local.edge_registry).hosts : k if try(h.publish, true)]",
+                      tf)
+        # and each record checks it itself, so a `-target` plan of an unpublished record fails too
+        self.assertIn("condition     = contains(local.edge_registry_hosts, each.key)", resource)
+        # zones: the module's map, the record's own zone and name, defaulting to what they were before zones
+        self.assertIn('"chifor.me"    = var.zone_id', tf)
+        self.assertIn('"specpulse.ai" = "d1529cf706dc047f91da5c71abe722f6"', tf)
+        self.assertIn("zone_id = local.edge_zone_ids[try(each.value.zone, local.edge_dns.zone)]", resource)
+        self.assertIn('name    = try(each.value.fqdn, "${each.key}.${local.edge_dns.zone}")', resource)
+        self.assertIn("contains(keys(local.edge_zone_ids), try(r.zone, local.edge_dns.zone))", resource)
+        # the direct target is not the zone, and never the record's own name (no CNAME to itself)
+        self.assertIn('direct_target = "chifor.me"', tf)
+        self.assertIn("each.value.content == local.direct_target", resource)
+        self.assertIn('try(each.value.fqdn, "${each.key}.${local.edge_dns.zone}") != local.direct_target', resource)
+        self.assertNotIn("each.value.content == local.edge_dns.zone", resource)
+        reg = committed()
+        self.assertEqual(reg["direct_target"], "chifor.me")
+        self.assertEqual(set(reg["zones"]) - {"chifor.me", "specpulse.ai"}, set(),
+                         "a registry zone with no zone id in dns.tf local.edge_zone_ids")
 
 
 class LanHosts(unittest.TestCase):
