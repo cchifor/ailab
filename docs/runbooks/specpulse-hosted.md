@@ -341,7 +341,10 @@ never print it.
 
 **The launch value.** Owner decision, 2026-12-14 ("Activate sign up as well"): personal sign-up opens with the launch.
 Since #2371 the policy is `personal_limit = 25`, with no domains. The owner test below then runs at 25, not at 1 and 2,
-and it must finish before phase 4 publishes the names: until then only phase 3 sources can reach the sign-in. Steps 1
+and it must finish before phase 4 publishes the names. Until then the edge itself admits only phase 3 sources, the LAN
+and cluster tiers of `trusted_sources`. Any other source gets the edge's 403, whatever name it found (certificate
+transparency logs the names). Phase 3 step 6 checks that 403 from the WAN address. So this is an access control at
+the edge, not only the absent public DNS. Steps 1
 and 3 (raising the limit) are already done by #2371. Step 4 ("Close") does not apply to the launch: sign-up stays open.
 The checks of step 2, and the revocation path, apply unchanged.
 
