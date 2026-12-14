@@ -1,0 +1,30 @@
+# The edge proxy's certificates other than *.chifor.me (kubernetes/apps/apps/edge/certificates; ADR 0040,
+# amendment 2026-12-14): a SEPARATE layer that edge-proxy depends on, so a new certificate has issued (its
+# Certificate Ready, the Secret written) before a DaemonSet that mounts its Secret rolls. A Secret that does not
+# exist yet would hold the new pods in ContainerCreating, and Caddy cannot start without the files its config
+# names.
+#   - ORDER: after apps (the edge namespace) and cert-manager-config (the ClusterIssuer).
+#   - wait: true, so this layer is Ready only once every Certificate here is Ready (kstatus reads its Ready
+#     condition); edge-proxy's dependsOn waits for that.
+#   - COUPLING, accepted: a FIRST issuance that does not complete (the solver's token, the zone's DNS-01) holds
+#     every edge-proxy change behind it until it is fixed or the Certificate is removed from this layer.
+#     A failed renewal does not: cert-manager keeps Ready=True while the stored certificate is valid and matches
+#     its spec, and EdgeCertExpiringSoon fires at 14 days left (docs/runbooks/edge-ingress.md, Certificates).
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: edge-certificates
+  namespace: flux-system
+spec:
+  interval: 1h
+  retryInterval: 2m
+  timeout: 15m # Let's Encrypt DNS-01: the TXT record, its propagation check, then the order (minutes)
+  dependsOn:
+    - name: apps
+    - name: cert-manager-config
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/apps/edge/certificates
+  prune: true
+  wait: true

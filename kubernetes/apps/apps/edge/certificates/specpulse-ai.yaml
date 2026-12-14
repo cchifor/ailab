@@ -1,0 +1,27 @@
+# The certificate the edge proxy serves for the specpulse.ai zone (registry zone specpulse.ai, mounted at
+# /certs-specpulse-ai): its apex and auth.specpulse.ai, the hosted SpecPulse app and its Keycloak
+# (plans/2026-12-14-specpulse-hosted-signin.md, D6). Let's Encrypt through the Cloudflare DNS-01 solver
+# (cert-manager-config/clusterissuers.yaml), as edge-wildcard: no inbound port, and nothing has to be
+# published first. Two names, not a wildcard: the zone has no other host. The cert-reloader sidecar
+# reloads Caddy after a renewal (../proxy/cert-reloader.sh, CERT_PAIRS).
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: specpulse-ai
+  namespace: edge
+  labels:
+    app.kubernetes.io/name: edge-proxy
+    app.kubernetes.io/part-of: edge
+spec:
+  secretName: specpulse-ai-tls
+  dnsNames:
+    - specpulse.ai
+    - auth.specpulse.ai
+  privateKey:
+    algorithm: ECDSA
+    size: 256
+    rotationPolicy: Always
+  issuerRef:
+    name: letsencrypt-cloudflare
+    kind: ClusterIssuer
+    group: cert-manager.io

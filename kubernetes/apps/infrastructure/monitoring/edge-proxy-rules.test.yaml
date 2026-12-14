@@ -136,13 +136,15 @@ tests:
                 Check `kubectl -n edge logs edge-proxy-a -c cert-reloader`.
 
   - interval: 1m
-    name: under 14 days left pages, for the edge certificate only
+    name: under 14 days left pages, for the edge certificates only
     input_series:
       # expiry 13 days after the test's epoch (time() starts at 0); sampled every minute, because a
       # series sampled less often than the 5m lookback goes stale between samples and never holds `for`
       - series: 'certmanager_certificate_expiration_timestamp_seconds{namespace="cert-manager",exported_namespace="edge",name="edge-wildcard"}'
         values: "1123200x180"
       - series: 'certmanager_certificate_expiration_timestamp_seconds{namespace="cert-manager",exported_namespace="edge",name="other"}'
+        values: "1123200x180"
+      - series: 'certmanager_certificate_expiration_timestamp_seconds{namespace="cert-manager",exported_namespace="specpulse-hosted",name="specpulse-ai"}'
         values: "1123200x180"
     alert_rule_test:
       - eval_time: 2h
@@ -156,8 +158,33 @@ tests:
             exp_annotations:
               summary: "edge-wildcard certificate expires in under 14 days"
               description: >-
-                cert-manager has not renewed *.chifor.me (Certificate edge/edge-wildcard; it renews at
-                30 days left). Check the Certificate's events and the Cloudflare DNS-01 solver.
+                cert-manager has not renewed Certificate edge/edge-wildcard (it renews at 30 days
+                left). Check the Certificate's events and the Cloudflare DNS-01 solver.
+
+  - interval: 1m
+    name: each edge certificate pages on its own; the fresh one does not
+    input_series:
+      # specpulse-ai expires 13 days in, edge-wildcard 60 days in
+      - series: 'certmanager_certificate_expiration_timestamp_seconds{namespace="cert-manager",exported_namespace="edge",name="specpulse-ai"}'
+        values: "1123200x180"
+      - series: 'certmanager_certificate_expiration_timestamp_seconds{namespace="cert-manager",exported_namespace="edge",name="edge-wildcard"}'
+        values: "5184000x180"
+      - series: 'certmanager_certificate_expiration_timestamp_seconds{namespace="cert-manager",exported_namespace="edge",name="specpulse-ai-x"}'
+        values: "1123200x180"
+    alert_rule_test:
+      - eval_time: 2h
+        alertname: EdgeCertExpiringSoon
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: edge
+              exported_namespace: edge
+              name: specpulse-ai
+            exp_annotations:
+              summary: "specpulse-ai certificate expires in under 14 days"
+              description: >-
+                cert-manager has not renewed Certificate edge/specpulse-ai (it renews at 30 days
+                left). Check the Certificate's events and the Cloudflare DNS-01 solver.
 
   - interval: 1m
     name: 60 days left does not page
@@ -170,11 +197,13 @@ tests:
         exp_alerts: []
 
   - interval: 1m
-    name: a mounted certificate not loaded for an hour pages, for that pod only
+    name: a mounted certificate not loaded for an hour pages, for that pod and certificate only
     input_series:
-      - series: 'edge_cert_files_not_loaded{job="edge-proxy",source="reloader",pod="edge-proxy-a"}'
+      - series: 'edge_cert_files_not_loaded{job="edge-proxy",source="reloader",pod="edge-proxy-a",certificate="specpulse-ai"}'
         values: "0x5 1x70"
-      - series: 'edge_cert_files_not_loaded{job="edge-proxy",source="reloader",pod="edge-proxy-b"}'
+      - series: 'edge_cert_files_not_loaded{job="edge-proxy",source="reloader",pod="edge-proxy-a",certificate="edge-wildcard"}'
+        values: "0x75"
+      - series: 'edge_cert_files_not_loaded{job="edge-proxy",source="reloader",pod="edge-proxy-b",certificate="specpulse-ai"}'
         values: "0x5 1x10 0x60"
     alert_rule_test:
       - eval_time: 30m
@@ -188,12 +217,13 @@ tests:
               job: edge-proxy
               source: reloader
               pod: edge-proxy-a
+              certificate: specpulse-ai
             exp_annotations:
-              summary: "edge-proxy on edge-proxy-a serves a certificate other than the mounted one"
+              summary: "edge-proxy on edge-proxy-a serves a specpulse-ai certificate other than the mounted one"
               description: >-
-                For an hour the certificate mounted on edge-proxy-a has not been the one Caddy
-                loaded: a renewal is not being served there. See EdgeCertReloadFailing and the
-                cert-reloader container's log.
+                For an hour the specpulse-ai certificate mounted on edge-proxy-a has
+                not been the one Caddy loaded: a renewal is not being served there. See
+                EdgeCertReloadFailing and the cert-reloader container's log.
 
   - interval: 1m
     name: a reloader heartbeat older than 15 minutes pages; a ticking one does not
@@ -253,9 +283,14 @@ tests:
       # still serves one expiring at 13 days (a stale Secret projection); b serves a 60-day one
       - series: 'certmanager_certificate_expiration_timestamp_seconds{namespace="cert-manager",exported_namespace="edge",name="edge-wildcard"}'
         values: "6912000x90"
-      - series: 'edge_cert_served_not_after_seconds{job="edge-proxy",source="probe",pod="edge-proxy-a"}'
+      - series: 'certmanager_certificate_expiration_timestamp_seconds{namespace="cert-manager",exported_namespace="edge",name="specpulse-ai"}'
+        values: "6912000x90"
+      # edge-proxy-a serves specpulse.ai an old certificate but edge-canary.chifor.me a fresh one
+      - series: 'edge_cert_served_not_after_seconds{job="edge-proxy",source="probe",pod="edge-proxy-a",sni="specpulse.ai"}'
         values: "1123200x90"
-      - series: 'edge_cert_served_not_after_seconds{job="edge-proxy",source="probe",pod="edge-proxy-b"}'
+      - series: 'edge_cert_served_not_after_seconds{job="edge-proxy",source="probe",pod="edge-proxy-a",sni="edge-canary.chifor.me"}'
+        values: "5184000x90"
+      - series: 'edge_cert_served_not_after_seconds{job="edge-proxy",source="probe",pod="edge-proxy-b",sni="specpulse.ai"}'
         values: "5184000x90"
     alert_rule_test:
       - eval_time: 30m
@@ -272,21 +307,26 @@ tests:
               job: edge-proxy
               source: probe
               pod: edge-proxy-a
+              sni: specpulse.ai
             exp_annotations:
-              summary: "edge-proxy-a serves a certificate that expires in under 14 days"
+              summary: "edge-proxy-a serves specpulse.ai a certificate that expires in under 14 days"
               description: >-
-                The certificate edge-proxy on edge-proxy-a actually serves expires in under 14
-                days. If EdgeCertExpiringSoon is quiet the Secret was renewed and this pod is not
-                serving it: check EdgeCertNotLoaded, the cert-reloader log and the node's Secret volume.
+                The certificate edge-proxy on edge-proxy-a actually serves for specpulse.ai
+                expires in under 14 days. If EdgeCertExpiringSoon is quiet the Secret was renewed and
+                this pod is not serving it: check EdgeCertNotLoaded, the cert-reloader log and the
+                node's Secret volume.
 
   - interval: 1m
-    name: a failing probe pages after 15m; a succeeding one does not
+    name: a failing probe pages after 15m, for that name only; a succeeding one does not
     input_series:
-      - series: 'edge_cert_probe_success{job="edge-proxy",source="probe",pod="edge-proxy-a"}'
+      # edge-proxy-a: the specpulse.ai probe fails (e.g. answered with the wildcard), edge-canary's succeeds
+      - series: 'edge_cert_probe_success{job="edge-proxy",source="probe",pod="edge-proxy-a",sni="specpulse.ai"}'
         values: "1x3 0x25"
+      - series: 'edge_cert_probe_success{job="edge-proxy",source="probe",pod="edge-proxy-a",sni="edge-canary.chifor.me"}'
+        values: "1x28"
       - series: 'edge_cert_probe_heartbeat_seconds{job="edge-proxy",source="probe",pod="edge-proxy-a"}'
         values: "0+60x28"
-      - series: 'edge_cert_probe_success{job="edge-proxy",source="probe",pod="edge-proxy-b"}'
+      - series: 'edge_cert_probe_success{job="edge-proxy",source="probe",pod="edge-proxy-b",sni="specpulse.ai"}'
         values: "1x28"
       - series: 'edge_cert_probe_heartbeat_seconds{job="edge-proxy",source="probe",pod="edge-proxy-b"}'
         values: "0+60x28"
@@ -302,9 +342,31 @@ tests:
               job: edge-proxy
               source: probe
               pod: edge-proxy-a
+              sni: specpulse.ai
+            exp_annotations:
+              summary: "the served-certificate probe on edge-proxy-a is not answering for specpulse.ai"
+              description: >-
+                The cert-probe sidecar on edge-proxy-a has not read a served certificate covering
+                the name it probes for 15m (Caddy's TLS listener or its certificate selection, the
+                sidecar, or its metrics endpoint), so EdgeCertServedExpiringSoon is blind there.
+
+  - interval: 1m
+    name: a stopped probe pages without a name
+    input_series:
+      - series: 'edge_cert_probe_heartbeat_seconds{job="edge-proxy",source="probe",pod="edge-proxy-a"}'
+        values: "0+60x5 300x30"
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: EdgeCertProbeFailing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: edge-proxy
+              source: probe
+              pod: edge-proxy-a
             exp_annotations:
               summary: "the served-certificate probe on edge-proxy-a is not answering"
               description: >-
-                The cert-probe sidecar on edge-proxy-a has not read the served certificate for
-                15m (Caddy's TLS listener, the sidecar, or its metrics endpoint), so
-                EdgeCertServedExpiringSoon is blind there.
+                The cert-probe sidecar on edge-proxy-a has not read a served certificate covering
+                the name it probes for 15m (Caddy's TLS listener or its certificate selection, the
+                sidecar, or its metrics endpoint), so EdgeCertServedExpiringSoon is blind there.

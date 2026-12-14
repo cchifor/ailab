@@ -96,6 +96,27 @@ def probe_image() -> str:
     return images[0]
 
 
+def daemonset_env(container: str) -> dict:
+    """The env of one edge-proxy container, as daemonset.yaml sets it: the fixture runs the sidecars with it."""
+    for doc in yaml.safe_load_all(DAEMONSET.read_text(encoding="utf-8")):
+        if isinstance(doc, dict) and doc.get("kind") == "DaemonSet":
+            for c in doc["spec"]["template"]["spec"]["containers"]:
+                if c["name"] == container:
+                    return {e["name"]: e["value"] for e in c.get("env") or []}
+    sys.exit(f"daemonset.yaml: no container {container}")
+
+
+def probe_snis() -> list[str]:
+    env = daemonset_env("cert-probe")
+    return (env.get("PROBE_SNIS") or env.get("PROBE_SNI") or "edge-canary.chifor.me").split()
+
+
+def cert_pairs() -> list[tuple[str, str]]:
+    """(certificate, directory) per pair the reloader watches (daemonset.yaml CERT_PAIRS)."""
+    raw = daemonset_env("cert-reloader").get("CERT_PAIRS") or "edge-wildcard=/certs"
+    return [tuple(p.split("=", 1)) for p in raw.split()]
+
+
 def caddy_image() -> str:
     m = re.search(r"image:\s*(caddy:[^\s]+)", DAEMONSET.read_text())
     if not m:
@@ -634,22 +655,46 @@ def wait_for(pred, seconds=20):
 
 
 def check_probe(fx):
-    """The cert-probe sidecar reads the certificate Caddy SERVES (run here in the proxy's network
-    namespace, as in the pod) and reports its expiry; the fixture certificates live 2 days."""
+    """The cert-probe sidecar reads the certificate Caddy SERVES for each name daemonset.yaml lists (run here
+    in the proxy's network namespace, as in the pod) and reports its expiry per name; the fixture
+    certificates live 2 days. A name the served certificate does not cover is a failed probe."""
+    snis = probe_snis()
     docker("run", "-d", *labels(), *user_args(), "--name", f"{P}-probe", "--network", f"container:{P}-proxy",
-           "-e", "PROBE_INTERVAL=2", "-v", f"{PROBE}:/probe.sh:ro", "-v", f"{fx.work / 'config'}:/config",
+           "-e", "PROBE_INTERVAL=2", "-e", f"PROBE_SNIS={' '.join(snis)}",
+           "-v", f"{PROBE}:/probe.sh:ro", "-v", f"{fx.work / 'config'}:/config",
            "--entrypoint", "sh", probe_image(), "/probe.sh")
     path = fx.work / "config" / "reloader" / "probe"
-    ok = wait_for(lambda: path.exists() and "edge_cert_probe_success 1" in path.read_text(), 30)
-    detail = ""
-    if ok:
-        line = [ln for ln in path.read_text().splitlines() if ln.startswith("edge_cert_served_not_after_seconds ")]
-        left = int(line[0].split()[1]) - int(time.time()) if line else -1
-        ok = 86400 < left < 3 * 86400
-        detail = f"served certificate expires in {left} s"
-    failures = check("cert-probe reads the served certificate's expiry", ok, detail)
+    text = lambda: path.read_text() if path.exists() else ""  # noqa: E731
+    failures = []
+    for sni in snis:
+        ok = wait_for(lambda: f'edge_cert_probe_success{{sni="{sni}"}} 1' in text(), 30)
+        detail = ""
+        if ok:
+            line = [ln for ln in text().splitlines()
+                    if ln.startswith(f'edge_cert_served_not_after_seconds{{sni="{sni}"}} ')]
+            left = int(line[0].split()[1]) - int(time.time()) if line else -1
+            ok = 86400 < left < 3 * 86400
+            detail = f"served certificate expires in {left} s"
+        failures += check(f"cert-probe reads the expiry of the certificate served for {sni}", ok, detail)
+    # the exposition format: each family's samples together, after its TYPE line
+    families = [ln.split()[2] for ln in text().splitlines() if ln.startswith("# TYPE ")]
+    failures += check("cert-probe groups each metric family once", len(families) == len(set(families)), str(families))
     return failures + check("/probe-metrics scrapes like Prometheus",
                             *scrape(fx, "/probe-metrics", "edge_cert_probe_success"))
+
+
+def check_probe_refuses_an_uncovered_name(fx):
+    """A probe for a name the served certificate does not cover (here: one no site serves, so the default
+    pair answers) reports 0 and no expiry, never the other certificate's."""
+    (fx.work / "probe-x").mkdir(exist_ok=True)
+    docker("run", "-d", *labels(), *user_args(), "--name", f"{P}-probe-x", "--network", f"container:{P}-proxy",
+           "-e", "PROBE_INTERVAL=2", "-e", "PROBE_SNIS=probe-uncovered.example", "-v", f"{PROBE}:/probe.sh:ro",
+           "-v", f"{fx.work / 'probe-x'}:/config", "--entrypoint", "sh", probe_image(), "/probe.sh")
+    path = fx.work / "probe-x" / "reloader" / "probe"
+    ok = wait_for(lambda: path.exists() and 'edge_cert_probe_success{sni="probe-uncovered.example"} 0' in path.read_text(), 30)
+    ok = ok and "edge_cert_served_not_after_seconds" not in path.read_text()
+    docker("rm", "-f", f"{P}-probe-x", check=False)
+    return check("cert-probe fails a name the served certificate does not cover", ok)
 
 
 def check_reloader(fx):
@@ -661,11 +706,13 @@ def check_reloader(fx):
     fx.make_cert("early", "*.chifor.me")
     for f in ("tls.key", "tls.crt"):
         shutil.copy(fx.work / "early" / f, fx.work / "certs" / f)
-    docker("exec", "-d", "-e", "RELOAD_INTERVAL=1", f"{P}-proxy", "sh", "/reloader.sh")
+    pairs = " ".join(f"{c}={d}" for c, d in cert_pairs())
+    docker("exec", "-d", "-e", "RELOAD_INTERVAL=1", "-e", f"CERT_PAIRS={pairs}", f"{P}-proxy", "sh", "/reloader.sh")
     failures += check("reloader first pass loads a pair that changed before it started",
                       wait_for(lambda: served_fingerprint() not in ("", before)))
-    failures += check("reloader heartbeat and loaded gauge exported",
-                      wait_for(lambda: "edge_cert_files_not_loaded 0" in reloader_metrics(fx)
+    failures += check("reloader heartbeat and a loaded gauge per certificate exported",
+                      wait_for(lambda: all(f'edge_cert_files_not_loaded{{certificate="{c}"}} 0' in reloader_metrics(fx)
+                                           for c, _ in cert_pairs())
                                and "edge_cert_reloader_heartbeat_seconds" in reloader_metrics(fx)))
     failures += check("/reloader-metrics scrapes like Prometheus",
                       *scrape(fx, "/reloader-metrics", "edge_cert_reloader_heartbeat_seconds"))
@@ -674,7 +721,7 @@ def check_reloader(fx):
     fx.make_cert("bad", "*.chifor.me", key_from="certs")
     shutil.copy(fx.work / "bad" / "tls.crt", fx.work / "certs" / "tls.crt")
     failures += check("mismatched pair kept out and flagged",
-                      wait_for(lambda: "edge_cert_files_not_loaded 1" in reloader_metrics(fx)
+                      wait_for(lambda: 'edge_cert_files_not_loaded{certificate="edge-wildcard"} 1' in reloader_metrics(fx)
                                and "edge_cert_invalid_total 0" not in reloader_metrics(fx))
                       and served_fingerprint() == loaded)
     # a malformed pair: garbage PEM
@@ -687,7 +734,7 @@ def check_reloader(fx):
         shutil.copy(fx.work / "good" / f, fx.work / "certs" / f)
     failures += check("valid renewal served after repair",
                       wait_for(lambda: served_fingerprint() not in ("", loaded))
-                      and wait_for(lambda: "edge_cert_files_not_loaded 0" in reloader_metrics(fx)))
+                      and wait_for(lambda: 'edge_cert_files_not_loaded{certificate="edge-wildcard"} 0' in reloader_metrics(fx)))
     return failures
 
 
@@ -732,6 +779,7 @@ def main() -> int:
         failures += check("the access log was exercised with the sign-in callback", '"uri":"/auth/callback"' in text)
         failures += check("the error log was exercised", '"logger":"http.log.error' in text)
         failures += check_probe(fx)
+        failures += check_probe_refuses_an_uncovered_name(fx)
         failures += check_reloader(fx)
     finally:
         if failures:

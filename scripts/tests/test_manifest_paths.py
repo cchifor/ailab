@@ -112,6 +112,9 @@ EXPECTED_LOCAL_PATHS = frozenset(
         "./kubernetes/apps/infrastructure/metallb",
         "./kubernetes/apps/infrastructure/metallb-config",
         "./kubernetes/apps/apps/edge/proxy",
+        # 2026-12-14 - the edge proxy's certificates for the registry's other zones (specpulse.ai), their own
+        # Kustomization that edge-proxy depends on (ADR 0040, amendment 2026-12-14). Added deliberately.
+        "./kubernetes/apps/apps/edge/certificates",
         # 2026-11-20 - the nightly Talos node trim: one CronJob per node, one node at a time
         # (docs/runbooks/node-maintenance.md "Talos node trim (nightly)"). Added deliberately.
         "./kubernetes/apps/node-fstrim",

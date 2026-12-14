@@ -104,11 +104,11 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "edge-proxy on {{ $labels.pod }} serves a certificate other than the mounted one"
+            summary: "edge-proxy on {{ $labels.pod }} serves a {{ $labels.certificate }} certificate other than the mounted one"
             description: >-
-              For an hour the certificate mounted on {{ $labels.pod }} has not been the one Caddy
-              loaded: a renewal is not being served there. See EdgeCertReloadFailing and the
-              cert-reloader container's log.
+              For an hour the {{ $labels.certificate }} certificate mounted on {{ $labels.pod }} has
+              not been the one Caddy loaded: a renewal is not being served there. See
+              EdgeCertReloadFailing and the cert-reloader container's log.
         - alert: EdgeCertReloaderStale
           expr: time() - edge_cert_reloader_heartbeat_seconds{job="edge-proxy"} > 900
           for: 10m
@@ -135,11 +135,12 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "{{ $labels.pod }} serves a certificate that expires in under 14 days"
+            summary: "{{ $labels.pod }} serves {{ $labels.sni }} a certificate that expires in under 14 days"
             description: >-
-              The certificate edge-proxy on {{ $labels.pod }} actually serves expires in under 14
-              days. If EdgeCertExpiringSoon is quiet the Secret was renewed and this pod is not
-              serving it: check EdgeCertNotLoaded, the cert-reloader log and the node's Secret volume.
+              The certificate edge-proxy on {{ $labels.pod }} actually serves for {{ $labels.sni }}
+              expires in under 14 days. If EdgeCertExpiringSoon is quiet the Secret was renewed and
+              this pod is not serving it: check EdgeCertNotLoaded, the cert-reloader log and the
+              node's Secret volume.
         - alert: EdgeCertProbeFailing
           expr: >-
             edge_cert_probe_success{job="edge-proxy"} == 0
@@ -149,21 +150,23 @@ spec:
           labels:
             severity: warning
           annotations:
-            summary: "the served-certificate probe on {{ $labels.pod }} is not answering"
+            summary: "the served-certificate probe on {{ $labels.pod }} is not answering{{ with $labels.sni }} for {{ . }}{{ end }}"
             description: >-
-              The cert-probe sidecar on {{ $labels.pod }} has not read the served certificate for
-              15m (Caddy's TLS listener, the sidecar, or its metrics endpoint), so
-              EdgeCertServedExpiringSoon is blind there.
+              The cert-probe sidecar on {{ $labels.pod }} has not read a served certificate covering
+              the name it probes for 15m (Caddy's TLS listener or its certificate selection, the
+              sidecar, or its metrics endpoint), so EdgeCertServedExpiringSoon is blind there.
+        # One series per certificate the edge serves: edge-wildcard (*.chifor.me) and specpulse-ai
+        # (specpulse.ai, auth.specpulse.ai; apps/edge/certificates). A new registry zone adds its name here.
         - alert: EdgeCertExpiringSoon
           expr: >-
-            certmanager_certificate_expiration_timestamp_seconds{exported_namespace="edge",name="edge-wildcard"}
+            certmanager_certificate_expiration_timestamp_seconds{exported_namespace="edge",name=~"edge-wildcard|specpulse-ai"}
             - time() < 14 * 86400
           for: 1h
           labels:
             severity: warning
             namespace: edge # the series' own namespace is cert-manager's; route this as an edge alert
           annotations:
-            summary: "edge-wildcard certificate expires in under 14 days"
+            summary: "{{ $labels.name }} certificate expires in under 14 days"
             description: >-
-              cert-manager has not renewed *.chifor.me (Certificate edge/edge-wildcard; it renews at
-              30 days left). Check the Certificate's events and the Cloudflare DNS-01 solver.
+              cert-manager has not renewed Certificate edge/{{ $labels.name }} (it renews at 30 days
+              left). Check the Certificate's events and the Cloudflare DNS-01 solver.
