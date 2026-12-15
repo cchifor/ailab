@@ -225,6 +225,16 @@ class RolloutWiringTest(unittest.TestCase):
         self.assertNotIn("dumps", [v["name"] for v in runtime["volumeMounts"]])
         self.assertEqual(runtime["image"], migrate["image"])
 
+    def test_archive_volumes(self):
+        claims = {d["metadata"]["name"]: d for d in yaml.safe_load_all((REPO / "kubernetes/apps/apps/relay/storage.yaml").read_text())}
+        archives, backup = claims["relay-agent-archives"], claims["relay-archive-backup"]
+        self.assertEqual(archives["spec"]["resources"]["requests"]["storage"], "80Gi")
+        self.assertEqual(backup["spec"]["resources"]["requests"]["storage"], "120Gi")
+        for claim in (archives, backup):
+            self.assertEqual(claim["spec"]["storageClassName"], "qnap-iscsi")
+            self.assertEqual(claim["spec"]["accessModes"], ["ReadWriteOnce"])
+            self.assertEqual(claim["metadata"]["annotations"]["kustomize.toolkit.fluxcd.io/prune"], "disabled")
+
 
 if __name__ == "__main__":
     unittest.main()
