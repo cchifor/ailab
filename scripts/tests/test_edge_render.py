@@ -453,7 +453,7 @@ class SpecpulseHosts(unittest.TestCase):
                     block = tunnel[tunnel.index(matcher):]
                     block = block[:block.index("\n\t\t}\n")]
                     self.assertIn(target, block, (matcher, force, default))
-                    self.assertIn('header ?Cache-Control "no-store"', block, (matcher, force, default))
+                    self.assertIn('header >Cache-Control "no-store"', block, (matcher, force, default))
                 site = text[text.index("https://specpulse.ai:8443"):]
                 site = site[:site.index("\n}\n")]
                 self.assertEqual(site.count("respond @not_lan_or_cluster 403"), 2)  # never served to the WAN directly
@@ -1580,12 +1580,12 @@ class Rendering(unittest.TestCase):
         self.assertGreater(body.count("reverse_proxy"), 1)
         self.assertNotIn("X-Forwarded-Port", "\n".join(render._host_body(committed(), "id", "direct", None)))
 
-    def test_no_store_comes_first_and_keeps_the_upstreams_own(self):
+    def test_no_store_comes_first_and_replaces_the_upstreams_own(self):
         # first in the host's route, before the source and path refusals, so the edge's own 403 and 404 carry it;
-        # `?` (deferred, only where the response has none) keeps an upstream's own Cache-Control
+        # `>` (deferred, replacing) overwrites an upstream's own Cache-Control, a cacheable one included
         for hid in ("specpulse-ai", "specpulse-ai-auth"):
             body = render._host_body(self.reg, hid, "direct", None)
-            self.assertEqual(body[1], '\t\t\t\theader ?Cache-Control "no-store"', hid)
+            self.assertEqual(body[1], '\t\t\t\theader >Cache-Control "no-store"', hid)
             self.assertEqual(sum("Cache-Control" in ln for ln in body), 1, hid)
         hosts = [h for h, v in self.reg["hosts"].items() if v["backend"].get("no_store")]
         self.assertEqual(sorted(hosts), ["specpulse-ai", "specpulse-ai-auth"])

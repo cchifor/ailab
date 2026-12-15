@@ -365,7 +365,7 @@ the registry zones' certificates).
      - `scripts/tests/test_edge_render.py`: the `SpecpulseHosts` class and
        `ZonesAndPublish.test_tunnel_only_names_refuse_every_other_edge` go. The class's two connector-check tests
        are generic, so they stay, on an unpublished fixture zone made with `zoned()`. So does
-       `Rendering.test_no_store_comes_first_and_keeps_the_upstreams_own`. Drop the zone's hosts and site from the
+       `Rendering.test_no_store_comes_first_and_replaces_the_upstreams_own`. Drop the zone's hosts and site from the
        lists in `RegistrySchema.test_cluster_access_only_on_native_nongated_nonadmin_hosts`,
        `Rendering.test_cluster_tier_only_on_the_cluster_access_direct_handlers` and
        `Rendering.test_each_zone_gets_its_own_direct_site_and_certificate`;

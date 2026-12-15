@@ -767,7 +767,7 @@ http://:8080 {
 		}
 		handle @h_specpulse_ai {
 			route {
-				header ?Cache-Control "no-store"
+				header >Cache-Control "no-store"
 				respond @uri_unsafe 404
 				handle @rt_specpulse_ai_0 {
 					respond 404
@@ -782,7 +782,7 @@ http://:8080 {
 		}
 		handle @h_specpulse_ai_auth {
 			route {
-				header ?Cache-Control "no-store"
+				header >Cache-Control "no-store"
 				respond @uri_unsafe 404
 				handle @rt_specpulse_ai_auth_0 {
 					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {

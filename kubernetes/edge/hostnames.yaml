@@ -28,7 +28,7 @@
 #   lan_dns       the gateway serves a local A record -> vip (set once the LAN smoke passed)
 #   backend       url, or respond for a fixed answer; tls_insecure_skip_verify, tls_ca,
 #                 tls_server_name, host_header; forwarded_port (adds X-Forwarded-Port: 443); no_store
-#                 (a response without Cache-Control gets `Cache-Control: no-store`; an upstream's own is kept)
+#                 (every response leaves with exactly `Cache-Control: no-store`; an upstream's own is replaced)
 #   uri_guard     refuse dot segments, ';' and encoded dots/slashes/backslashes/percents in the raw path
 #   routes        ordered path rules; the first match wins: {match: {path_regexp: ...}, to: default|"404"|<url>}
 #                 ("404" answers at the edge; path_regexp sees the decoded path with repeated slashes merged)
