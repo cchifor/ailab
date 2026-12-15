@@ -275,8 +275,9 @@ spec:
         #       one is a problem: the HEALTHY "busy and disk < PRESSURE_PCT" skip, and the "defer:
         #       disk >= PRESSURE_PCT and busy" starvation. Measured 7d/5 runners, 952 of 1087 writes
         #       (88%) were the healthy one. It went `pending` on FOUR runners at 62-74% while the sweep
-        #       worked as designed, and alertmanager has no severity route (everything reaches ntfy,
-        #       repeat_interval 4h) — a real page, four times, every four hours.
+        #       worked as designed, and alertmanager had no severity route then (everything reached ntfy,
+        #       repeat_interval 4h) — a real page, four times, every four hours. (Since 2026-12-15 a
+        #       warning goes to the operators' topic ailab-alerts-low, repeating every 24h.)
         #   v2  ... and disk_used_percent >= 75     — an instantaneous threshold restarts the `for: 3h`
         #       clock on every dip, and these disks swing by up to 23 percentage points in a single hour
         #       (measured 3/7/11/14/23 across the five) because #314's prunes reclaim in one step. It

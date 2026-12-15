@@ -6,8 +6,9 @@
 # — each app's HA PR extends it (grafana, authelia) and the infra-pg PR adds InfraPostgresPodCountLow.
 # Listing a workload before it runs >=2 replicas would page from day one.
 #
-# The singleton INVENTORY is a recording rule, NOT an alert: with repeat_interval 4h a permanently-firing
-# info alert would push to the phone 6x/day. Query it in Grafana Explore / dashboards instead; empty
+# The singleton INVENTORY is a recording rule, NOT an alert: a permanently-firing alert would repeat for
+# ever (and since 2026-12-15 an info one reaches no ntfy topic at all). Query it in Grafana Explore /
+# dashboards instead; empty
 # result = every singleton is on the ADR 0016 Tier-B accepted list.
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule

@@ -377,8 +377,8 @@ spec:
         # A NEW OR CHANGED KEEP, seen once (reviewer-claude on #1433). The agent that made the data can
         # write its OWNER.json (c4 has sudo on the workers), so the exemption cannot be prevented - it is
         # made VISIBLE: a kept series that did not exist 3h ago, or whose keep_until changed in the last
-        # 3h, fires for those 3h (repeat_interval is 4h: one push) and clears itself. If no human agreed,
-        # delete the OWNER.json. A scrape gap that spans the 3h-ago sample can repeat the notice.
+        # 3h, fires for those 3h (one push: its topic, ailab-alerts-low, repeats every 24h) and clears
+        # itself. If no human agreed, delete the OWNER.json. A scrape gap that spans the 3h-ago sample can repeat the notice.
         - alert: DevWorkerDataKept
           expr: |
             (
