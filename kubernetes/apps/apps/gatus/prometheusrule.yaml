@@ -1,7 +1,10 @@
 # Alert when a Gatus-monitored endpoint's last check is failing. Replaces log-scraping as the
 # failure signal now that the per-check success logs are silenced (GATUS_LOG_LEVEL=WARN).
-# Routes to ntfy via the existing Alertmanager config (all alerts -> ntfy). release label so the
-# operator's ruleSelector (release=kube-prometheus-stack) discovers it from the gatus namespace.
+# Routes to ntfy via Alertmanager (kube-prometheus-stack.yaml). Every alert in this file reaches the owner's
+# phone topic ailab-alerts: the two criticals, and the three warnings (GatusEndpointDown,
+# VLLMContentProbeMissing, SpecPulseProvisioningSignalMissing), which are among the named warnings that page.
+# A new alert here pages only if it is critical or added to that list. release label so the operator's
+# ruleSelector (release=kube-prometheus-stack) discovers it from the gatus namespace.
 # TWO alerts live here: GatusEndpointDown, the broad derived path over every endpoint, and
 # VLLMContentProbeFailing, which exists precisely because GatusEndpointDown must exclude the vLLM
 # rows and would otherwise leave the 2026-09-10 silent-garbage mode unnotified. Read both comments
@@ -115,8 +118,8 @@ spec:
         #
         # SEVERITY critical, unlike GatusEndpointDown's warning: this is the estate's default chat
         # model serving garbage to Open WebUI, dsh and every agentforge workflow, not one dashboard
-        # row going red. Both route to ntfy identically today (all alerts -> ntfy, per this file's
-        # header), so the label is documentation until routing splits by severity.
+        # row going red. Both reach the phone today: VLLMContentProbeFailing as a critical, GatusEndpointDown
+        # as one of the named warnings that page (kube-prometheus-stack.yaml, since 2026-12-15).
         #
         # COVERED BY THE GATE AS OF 2026-09-10. It was not before: scripts/rules-lint.sh scanned
         # one directory for one filename pattern and this file matched NEITHER, so a critical alert

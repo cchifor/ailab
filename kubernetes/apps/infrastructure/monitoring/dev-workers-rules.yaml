@@ -145,11 +145,11 @@ spec:
               `du -xh --max-depth=2` on the mount. On `/` look in `$HOME` first: agents have parked
               tarballs and evidence trees there (dev-worker-3, 2026-10-09).
         # The EMERGENCY tier, and the one that reaches the owner's phone (2026-12-15). DevWorkerDiskFilling above
-        # stays critical but is routed to the operators' ntfy-low topic (kube-prometheus-stack.yaml): it fired
-        # 7 times in the 7 days to 12-15 (17 pushes) while disk-guard was reclaiming, and no filesystem went
-        # under 5% (lowest: dev-worker-3 /workspace, 5.9%). Under 5% is minutes from 100%, where the agent
-        # cannot run any command, cleanup included (dev-worker-3, 2026-10-01 and 10-06). Same threshold and
-        # window as CIRunnerDiskCritical.
+        # stays critical but is routed to the operators' topic, ailab-alerts-low (receiver ntfy-low,
+        # kube-prometheus-stack.yaml): it fired 7 times in the 7 days to 12-15 (17 pushes), and no filesystem
+        # went under 5% (lowest: dev-worker-3 /workspace, 5.9%). Under 5% leaves little headroom before 100%,
+        # where the agent cannot run any command, cleanup included (dev-worker-3, 2026-10-01 and 10-06). Same
+        # threshold and window as CIRunnerDiskCritical.
         - alert: DevWorkerDiskCritical
           expr: |
             node_filesystem_avail_bytes{job="dev-worker-node",mountpoint=~"/|/workspace"}
@@ -157,11 +157,12 @@ spec:
           for: 5m
           labels: { severity: critical }
           annotations:
-            summary: "Dev worker {{ $labels.instance }} {{ $labels.mountpoint }} <5% free: full within minutes"
+            summary: "Dev worker {{ $labels.instance }} {{ $labels.mountpoint }} under 5% free"
             description: >-
-              {{ $labels.instance }} {{ $labels.mountpoint }} has been under 5% free for 5m, past what
-              dev-worker-disk-guard could reclaim. At 100% the agent on it cannot start any command,
-              cleanup included. Free space by hand now: `sudo cleanup --dry-run`, `docker system df`,
+              {{ $labels.instance }} {{ $labels.mountpoint }} has been under 5% free for 5m, and
+              dev-worker-disk-guard has not brought it back. At 100% the agent on it cannot start any
+              command, cleanup included. Check the guard (`journalctl -u dev-worker-disk-guard -n 60`),
+              then free space by hand: `cleanup --dry-run`, `docker system df`,
               `sudo du -xh --max-depth=2 {{ $labels.mountpoint }} | sort -rh | head` (on `/`, `$HOME`
               first). Runbook: docs/runbooks/dev-workers.md § Disk full.
         # Under disk-guard's 15% trigger for 30m, from node_exporter alone: fires whether the guard is

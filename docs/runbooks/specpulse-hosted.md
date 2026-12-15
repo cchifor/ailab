@@ -1440,8 +1440,9 @@ alert merged, loaded, and seen to fire and to resolve).
   server and every check before it parses the new file, restarts neither, and the pod then crash-loops on the same
   file (seen locally on 2026-12-15). So a rejected reload takes all of Gatus down, not this probe alone.
 - `GatusEndpointDown` excludes the exact pair (group `SpecPulse`, name `sp-deferred`), so a red probe pages once, by
-  the stall alert. Both alerts reach ntfy through Alertmanager like every other rule; the probe has no native Gatus
-  alert.
+  the stall alert. Both alerts reach the owner's phone topic (`ailab-alerts`) through Alertmanager: the stall alert
+  as a critical, the signal-missing one as a named warning (kube-prometheus-stack.yaml). The probe has no native
+  Gatus alert.
 
 Why Gatus: the estate has no Loki ruler and Alloy's pipeline has no `stage.metrics`, and adding either is a
 cluster-wide change (Alloy is a DaemonSet). The probe needs neither: no Loki or Alloy restart, only a ConfigMap

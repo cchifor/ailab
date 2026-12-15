@@ -7,7 +7,9 @@
 # the recorded series are sparse soak-only bursts, which is what makes
 # "k6:*{env=weekly-soak} present" a usable is-the-soak-running gate.
 #
-# Three signals (all route to ntfy via the catch-all Alertmanager route):
+# Three signals. Since 2026-12-15 Alertmanager drops `info` (so K6SoakStarted is visible in Alertmanager
+# and Grafana only), and the two warnings go to the operators' ntfy topic ailab-alerts-low
+# (kube-prometheus-stack.yaml):
 #   K6SoakStarted        info — fires while a soak is streaming; the "first
 #                        run supervised" heads-up + resolves when it ends.
 #   K6SoakErrorRateHigh  the soak's error rate crossed the 5% abort
