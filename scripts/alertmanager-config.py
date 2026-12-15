@@ -25,7 +25,9 @@ The self-test, scripts/tests/test-alertmanager-config.py, runs these refusals fi
 WHAT THIS DOES NOT SEE, and refuses instead: the chart renders `alertmanager.config` through toYaml, merged
 over its own defaults. Values that make the chart or the operator take the config from somewhere else
 (alertmanager.stringConfig or tplConfig; alertmanagerSpec.useExistingSecret, configSecret,
-alertmanagerConfiguration) are refused, so the gate cannot pass on a config Alertmanager does not load.
+alertmanagerConfiguration) are refused, so the gate cannot pass on a config Alertmanager does not load. So are
+the HelmRelease's spec.valuesFrom (Flux merges it over the inline values) and spec.postRenderers (they patch
+the rendered objects).
 This repo's values set every key of `route` and replace `receivers` and `inhibit_rules` (lists replace), so the
 routing amtool sees is the routing the chart renders; the chart adds `global.resolve_timeout` and `templates`.
 Checked 2026-12-15 against `helm template` of chart 86.2.3 (the same 40 cases) and the live config after
@@ -111,13 +113,15 @@ def require_plain_children(lines, start, end, parent_indent, where):
             die(f"{where}: not a plain `key:` line, which this cutter cannot check: {line.strip()[:60]!r}")
 
 
-def refuse_keys(lines, start, end, parent_indent, keys, where):
+ELSEWHERE = "makes the chart or operator take the config from somewhere other than alertmanager.config"
+
+
+def refuse_keys(lines, start, end, parent_indent, keys, where, effect=ELSEWHERE):
     require_plain_children(lines, start, end, parent_indent, where)
     for key in keys:
         if child_keys(lines, start, end, parent_indent, key):
             die(f"`{key}` is set {where}. Refused whatever its value, an explicit default included: this cut does "
-                "not evaluate it, and any other value makes the chart or operator take the config from somewhere "
-                "other than alertmanager.config")
+                f"not evaluate it, and any other value {effect}")
 
 
 # What the receiver summary reads, by path inside one receiver: a "scalar" takes a value, a "map" or a "list" is a
@@ -252,7 +256,11 @@ def main():
     if len(spec) != 1 or not bare_key(lines[spec[0]]):
         die(f"expected exactly one bare `spec:` at column 0, found {len(spec)}")
     s = spec[0]
-    require_plain_children(lines, s + 1, block_end(lines, s, 0), 0, "under spec")
+    # Flux applies valuesFrom over the inline values (a `targetPath: alertmanager.alertmanagerSpec.configSecret`
+    # wins over anything here), and postRenderers patch what the chart rendered: either can make the live config
+    # differ from the cut one without a key below changing (review, 2026-12-15).
+    refuse_keys(lines, s + 1, block_end(lines, s, 0), 0, ("valuesFrom", "postRenderers"), "under spec",
+                "lets Flux override or patch the values this gate checks")
     v, v_ind, v_end = one_block(lines, s + 1, block_end(lines, s, 0), 0, "values", "under spec")
     require_plain_children(lines, v + 1, v_end, v_ind, "under spec.values")
     a, a_ind, a_end = one_block(lines, v + 1, v_end, v_ind, "alertmanager", "under spec.values")

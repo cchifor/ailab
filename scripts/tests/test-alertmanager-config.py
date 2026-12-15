@@ -38,6 +38,12 @@ def before(anchor, text):
 # (name, [(old, new)...], the reason the cutter must give). `old` is a string or a compiled pattern, and must
 # occur exactly once.
 REFUSE = [
+    ("spec.valuesFrom overriding configSecret", [after("  interval: 1h\n", (
+        "  valuesFrom:\n    - kind: ConfigMap\n      name: other-values\n"
+        "      valuesKey: secret-name\n      targetPath: alertmanager.alertmanagerSpec.configSecret\n"))],
+     "`valuesFrom` is set under spec"),
+    ("spec.postRenderers", [after("  interval: 1h\n", (
+        "  postRenderers:\n    - kustomize:\n        patches: []\n"))], "`postRenderers` is set under spec"),
     ("alertmanagerSpec as an inline mapping", [(SPEC_BLOCK, "      alertmanagerSpec: {useExistingSecret: true}\n")],
      "`alertmanagerSpec:` carries an inline value"),
     ("a quoted key under alertmanagerSpec", [after(SPEC, '        "useExistingSecret": true\n')],
