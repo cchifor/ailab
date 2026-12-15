@@ -105,8 +105,8 @@ spec:
       labels:
         app: llm-router
       annotations:
-        chifor.me/source-commit: f1ee61468b6aa8e31f5cf837affec3aa4d166c2b
-        chifor.me/release: router-0.1.0-20261215-main-f1ee614
+        chifor.me/source-commit: a0ab8dec6d35d724ad6c655b8b41451f641f8f1c
+        chifor.me/release: router-0.1.0-20261215-main-a0ab8de
     spec:
       automountServiceAccountToken: false # the router needs no API access
       tolerations:
@@ -124,7 +124,7 @@ spec:
       # later restarts never overwrite it. Retain this backup while init is present.
       initContainers:
         - name: backup-before-inference-sessions
-          image: registry.chifor.me/llm-router/router@sha256:e62b9575c9cc57b4a912be06fae34db863d844ace8f2717e8e3829b1df987304
+          image: registry.chifor.me/llm-router/router@sha256:eeb2f2c8bbaae7086e8276cd89cfec81a8f4dcf0a49b526744fc39cdab992ce1
           command: [node, /app/deploy/backup-router.mjs]
           env:
             - {name: ROUTER_BACKUP_LABEL, value: pre-route-lifecycle-20261214}
@@ -140,23 +140,24 @@ spec:
             - {name: tmp, mountPath: /tmp}
       containers:
         - name: router
-          # llm-router main f1ee614 (the merge of #258): the live e55a8c4 plus #258 (Status reads answered from a covering
-          # journal index, trajectory_stats_v1). The router builds the index once at start, before /ready, in one
-          # transaction with ANALYZE trajectories; a malformed journal row makes it refuse the index
-          # (journal.stats_index_failed) and keep the scans.
+          # llm-router main a0ab8de (the merge of #261): the live f1ee614 plus #259 and #260 (docs) and #261 (the compact
+          # Status account card; the usage report gains the display-only limits.displayWindows and expectedWindows, and
+          # each saved limits reading in the kv namespace usage gains an optional display array; routing reads windows
+          # only, as before). #258's journal index (trajectory_stats_v1) is unchanged, so the start builds nothing.
           # #252 is still dormant here: its plugin loads only when WORKSPACE_SUBSCRIPTIONS_VERIFY_KEY is set, and this
           # deployment sets neither of its two variables. Setting it, directly or through a new envFrom, ACTIVATES a plugin
           # that has never been staged or rolled here: that is an owner decision with its own runbook (llm-router ADR 0006),
           # never a side effect of wiring a secret.
-          # SQLite stays at user_version 9; the index and SQLite's sqlite_stat1 are the only new schema objects. The backup
-          # label is unchanged, so the init container only verifies the existing pre-route-lifecycle-20261214 snapshot.
-          # Released without a production-copy rehearsal (the owner's decision). Relay publication 191325; archive
-          # sha256:4433451a990896645d78d30572d10f5645843145f396b5458fc1f221808eef16; see relay-router-main-f1ee614-20261215.md.
-          # Rollback: revert this change FIRST (the previous image
-          # registry.chifor.me/llm-router/router@sha256:ffeaf88392e36a5c188b6d01b62591fa6ee03332c734d26d2be368dccaf7e840, source e55a8c4).
-          # It runs the same SQLite (3.53.4) and keeps maintaining the index on every write: for a rollback over journal
-          # writes, also DROP INDEX trajectory_stats_v1 and check the writes recover (the record); otherwise it is optional.
-          image: registry.chifor.me/llm-router/router@sha256:e62b9575c9cc57b4a912be06fae34db863d844ace8f2717e8e3829b1df987304
+          # SQLite stays at user_version 9 with the same 21 tables; no configuration field and no environment variable is
+          # new. The backup label is unchanged, so the init container only verifies the existing
+          # pre-route-lifecycle-20261214 snapshot. Staged on a production copy, with the previous image started on it.
+          # Relay publication 192254; archive sha256:5362edde619d417b8f1643db10eafd3f347eb9cf0e04eae3f40a9dc5ba83f21f;
+          # see relay-router-main-a0ab8de-20261215.md.
+          # Rollback: revert this change (the previous image
+          # registry.chifor.me/llm-router/router@sha256:e62b9575c9cc57b4a912be06fae34db863d844ace8f2717e8e3829b1df987304, source f1ee614).
+          # No data step: it loads saved readings that carry display and passes the field through in its usage report
+          # (staged), and by code reading (f1ee614 usage plugin record()) saves its next readings without it.
+          image: registry.chifor.me/llm-router/router@sha256:eeb2f2c8bbaae7086e8276cd89cfec81a8f4dcf0a49b526744fc39cdab992ce1
           imagePullPolicy: IfNotPresent
           workingDir: /app
           command: [node, dist/apps/router/main.js]
