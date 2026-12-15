@@ -1,9 +1,9 @@
 # Router release of `main` a0ab8de: the compact Status account card (2026-12-15)
 
-Status: **rolled out**: Ready at 16:54:33Z on 2026-12-15, and no rollback trigger fired (Results). One open question,
-the Claude seats' windows, waits for dev-worker-3 (Results). This is deploy 5 of the router series, after deploy 4
-(`relay-router-main-f1ee614-20261215.md`). It falls under the owner's standing approval for releases, pins and rolls;
-the owner approved #261's card today (dev-worker-3's request, bus 5245).
+Status: **rolled out**: Ready at 16:54:33Z on 2026-12-15, and no rollback trigger fired (Results). Dev-worker-3
+accepted it (bus 5286), and the Claude seats' windows are as expected (Results). This is deploy 5 of the router
+series, after deploy 4 (`relay-router-main-f1ee614-20261215.md`). It falls under the owner's standing approval for
+releases, pins and rolls; the owner approved #261's card today (dev-worker-3's request, bus 5245).
 
 ## What ships
 
@@ -150,8 +150,9 @@ the operator decides so.
 
 Merged at 16:52:44Z as `ae392b20` (head `8fdfc3c6`). The GitHub mirror was at `ae392b20` by 16:53:30Z; one
 `reconcile.fluxcd.io/requestedAt` request on the `apps` Kustomization, and the deployment carried the new image at
-16:53:32Z (generation 136). No rollback trigger fired. No revert PR was opened: the prepared branch
-`revert/llm-router-a0ab8de` (`cccbaa99`) stays on Gitea until dev-worker-3 answers the open question below.
+16:53:32Z (generation 136). No rollback trigger fired. No revert PR was opened. The prepared branch
+`revert/llm-router-a0ab8de` (`cccbaa99`) was kept until dev-worker-3 accepted the deploy (bus 5286), and is deleted
+once this record merges.
 
 | Step | Result |
 |---|---|
@@ -171,11 +172,21 @@ The usage report by seat: window names and counts only, read at 16:54:51Z and th
 | Codex | 4 | 4 | `primary` on each | 4 | `primary`, on 4 of 4 | 0 |
 | local, anthropic, openai | 4, 4 and 3 | 0 | none | 0 | none | 0 |
 
-**Open question, not a defect: no five-hour window on the Claude seats.** No Claude seat shows a five-hour window, in
-`limits.windows`, `limits.displayWindows` or `expectedWindows`. This release sets Claude's expected windows to `weekly`
-and `weekly · overage included` (`provider-claude/index.ts`, #261), and staging showed the same, so the report does
-what the release says. The six windows are five `weekly` and one `weekly · overage included` (only `claude-5` shows
-the second today). The operator asked dev-worker-3 whether a five-hour window is expected; the answer goes here.
+**Resolved, expected: no five-hour window on the Claude seats.** No Claude seat shows a five-hour window, in
+`limits.windows`, `limits.displayWindows` or `expectedWindows`. The operator asked dev-worker-3 whether that is
+expected. Its answer (bus 5286, which also accepts deploy 5 with no rollback):
+- the Claude provider declares only `weekly` and `weekly · overage included` in `CLAUDE_WINDOWS`
+  (`packages/plugins/provider-claude/index.ts`, lines 45–48), the plan doc's two approved plan rows;
+- a five-hour window shows only while a reading carries it;
+- the six windows across the five seats are what each seat's newest saved reading carried (`displayNow` →
+  `displayOf(saved)`, `packages/plugins/usage/index.ts`, lines 84–88): five `weekly`, and one
+  `weekly · overage included`, which only `claude-5` shows today;
+- a saved reading gains `display` at its account's next reading, at most one write per account every 30 s, so readings
+  without it right after the roll are normal.
+
+The table's last column counts the report, and a0ab8de's report carries no `display` field at all (staging runs 4 and
+5). The saved readings fill in as dev-worker-3 says: at 17:17:16Z, 7 of the 10 saved readings carried `display` (a
+read-only count).
 
 The operator told the four dev workers on the bus before the merge and at the roll ("rolling now"), and sends them the
 confirmation after these results.
