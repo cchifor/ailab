@@ -18,6 +18,9 @@
 #      back, so nothing ever entered CrashLoopBackOff. Nothing in the estate expressed "many
 #      distinct things restarted at the same time".
 #
+# Also here: two restated chart etcd rules (the failed-gRPC pair, the fragmentation ratio) and the ntfy.sh
+# delivery-budget guard (alert-delivery), each with its reason at its group.
+#
 # Fixtures in platform-rules.test.yaml (NOT a resource — promtool only).
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
@@ -137,3 +140,55 @@ spec:
           annotations:
             summary: "etcd cluster has high number of failed grpc requests."
             description: 'etcd cluster "{{ $labels.job }}": {{ $value }}% of unary requests for {{ $labels.grpc_method }} failed on etcd instance {{ $labels.instance }}.'
+    # The chart's etcdDatabaseHighFragmentationRatio, restated (the original is switched off via
+    # defaultRules.disabled in kube-prometheus-stack.yaml). The ratio half is upstream's; the size floor is not.
+    # Upstream arms the ratio only when more than 100 MiB is IN USE. Here in_use is a sawtooth of 98-112 MiB with
+    # a 10-minute compaction period, so it crosses 100 MiB every cycle: 82 firing episodes (median 6 min) in the 7
+    # days to 2026-12-15 while the ratio itself sat at 0.27-0.38 the whole time. Defragmenting does not stick
+    # either: the 2026-12-10 defrag took the file from 357 to 127 MB, it was back over 50% fragmented within ~15 h
+    # and at 330 MB within 5 days. At this size that is the workload's steady state, not a fault.
+    # So the floor is on the FILE, relative to the backend quota: fragmented AND the file is over a quarter of
+    # the quota, i.e. a defrag would give back real headroom. The file has plateaued at ~330-400 MB (the quota is
+    # 2 GiB, so the floor is 512 MiB); etcdDatabaseQuotaLowSpace (critical, 95%) is unchanged behind it. Automating
+    # the defrag is ailab#1501 (needs os:operator, the owner's call). Fixtures in platform-rules.test.yaml.
+    - name: etcd-fragmentation
+      rules:
+        - alert: etcdDatabaseHighFragmentationRatio
+          expr: >-
+            (
+              last_over_time(etcd_mvcc_db_total_size_in_use_in_bytes{job=~".*etcd.*"}[5m])
+                / last_over_time(etcd_mvcc_db_total_size_in_bytes{job=~".*etcd.*"}[5m])
+            ) < 0.5
+            and on (job, instance)
+            (
+              last_over_time(etcd_mvcc_db_total_size_in_bytes{job=~".*etcd.*"}[5m])
+                > on (job, instance) (0.25 * etcd_server_quota_backend_bytes{job=~".*etcd.*"})
+            )
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: "etcd database size in use is less than 50% of the actual allocated storage, and the file is over a quarter of the quota."
+            description: 'etcd cluster "{{ $labels.job }}": database size in use on instance {{ $labels.instance }} is {{ $value | humanizePercentage }} of the actual allocated disk space, and the file is over 25% of the backend quota. Defragment one member at a time, followers first (talosctl -n <cp> -e <cp> etcd defrag; forfeit-leadership on the leader before its turn).'
+            runbook_url: https://etcd.io/docs/v3.5/op-guide/maintenance/#defragmentation
+    # ntfy.yaml sets upstream-base-url: https://ntfy.sh so iOS gets instant delivery. Every message on every topic
+    # then costs one poll request on ntfy.sh, whose anonymous limit is 250 messages per day per visitor (our WAN
+    # address). Past it ntfy.sh answers 429 and the phone gets NO push for the rest of the day, criticals
+    # included, with only a WARN line in the ntfy log. Alertmanager is the main publisher (every webhook receiver
+    # here is ntfy; Gatus and the QNAP publish directly but rarely), so its notification count is the budget
+    # gauge. 150 is 60% of the limit: the page goes out while there is budget left to deliver it. The planned
+    # volume after the 2026-12-15 routing is ~64/day (replayed over the 7 days before it).
+    - name: alert-delivery
+      rules:
+        - alert: NtfyUpstreamBudgetHigh
+          expr: sum(increase(alertmanager_notifications_total{integration="webhook"}[24h])) > 150
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "ntfy published {{ $value | printf \"%.0f\" }} alert messages in 24h; ntfy.sh stops relaying iPhone pushes at 250"
+            description: >-
+              Alertmanager sent {{ $value | printf "%.0f" }} ntfy notifications in the last 24h. With
+              upstream-base-url set, each one is a poll request on ntfy.sh, which allows 250 per day per IP; past
+              that the iPhone gets no push for the rest of the day. Find the noisy group in Alertmanager
+              (alertmanager.chifor.me, or the ntfy-low topic) and fix or route it; check the ntfy log for
+              "Unable to publish poll request" (HTTP 429). A lasting need for more is upstream-access-token
+              (an ntfy.sh account), the owner's call.
