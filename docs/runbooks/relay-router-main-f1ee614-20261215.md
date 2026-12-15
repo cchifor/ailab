@@ -100,13 +100,21 @@ reads and the writes are measured on the live pod (Rollout, Results).
    | `GET /admin/v1/usage` | 0.546 s | 0.011 s | 28,301 |
 
    Then the `validate-live` baseline (copied into the pod's `/tmp`, run with the pod's own token, then removed; it writes
-   2 revisions). Record its failing checks (deploy 3 ended with codex text, codex stream, codex tool call, image
-   generation and assistant image) and, after it, the configuration revision.
-2. Tell the four dev workers on the bus (a heads-up, then "rolling now"). Then merge through the owner gate, let Flux
-   reconcile, and `kubectl --context admin@ai -n llm-router rollout status deploy/llm-router --timeout=300s`.
+   2 revisions). It ran 08:10:59 to 08:12:17Z and failed **codex text, codex stream and codex tool call** only (deploy 3
+   had also failed image generation and assistant image; both now pass on the local qwen-image). The revision after it
+   is **2972**.
+2. Push the prepared revert branch `revert/llm-router-f1ee614`: this PR's head plus one commit that restores deploy 3's
+   pins in `router.yaml`. Tell the four dev workers on the bus (a heads-up, then "rolling now"). Then merge through the
+   owner gate, let Flux reconcile, and `kubectl --context admin@ai -n llm-router rollout status deploy/llm-router
+   --timeout=300s`. Right after the merge, open the revert branch's PR, held with `no-automerge`, so that a rollback is
+   one owner merge once its checks pass; close it when the watch passes.
    **Expected gap: about 58 s with no Ready router pod, plus the index build** (deploy 3: old pod deleted 04:56:43Z, new
-   pod Ready 04:57:41Z; the router took 27 s from its start to Ready). A slow start fails only if the init container
-   fails or the startup probe's 180 s run out. The init log reads `Previously completed router backup verified`.
+   pod Ready 04:57:41Z; the router took 27 s from its start to Ready). The init log reads
+   `Previously completed router backup verified`. A slow start fails only if the init container fails or the startup
+   probe's 180 s run out. **A single startup-probe kill is the rollback point** (the router container restarts without
+   ever answering `/ready`): the build's transaction is lost with the process, so the next start builds from zero
+   again, and it also has to recover the WAL the lost build wrote. Do not wait for a second attempt; use the emergency
+   path under Rollback.
 3. Check:
    - the image and annotations on the pod, and `/app/SOURCE_COMMIT` (f1ee614);
    - `GET /admin/v1/plugins`: 57 active, none `pending` or `failed`;
@@ -115,16 +123,20 @@ reads and the writes are measured on the live pod (Rollout, Results).
      `trajectories`, `user_version` 9, the 20 tables plus `sqlite_stat1`; WAL and free space;
    - `GET /admin/v1/config`: all 33 routes keep `trackingSince` (2026-12-14T19:26:07.560Z), and the revision equals the
      step 1 value; `ls /data` shows exactly one `router.sqlite-run-*`.
-4. Time the three reads again, each alone, as in step 1. dev-worker-3's target is 0.3 s or less for each stats read.
+4. Time the three reads, each alone, as in step 1, right after Ready. The pod has just started (cold page cache, cold
+   JIT), so these figures are recorded but not compared.
 5. `validate-live`: the failing checks must be the set from step 1, or a subset of it.
-6. Watch for 10 minutes: restarts, journal writes, and routed traffic on the accounts that were serving.
+6. Time the three reads again, each alone, now that the pod has served `validate-live`. **These are the figures compared
+   with step 1, repeat against repeat** (and cold against cold, for the record). dev-worker-3's target is 0.3 s or less
+   for each stats read.
+7. Watch for 10 minutes: restarts, journal writes, and routed traffic on the accounts that were serving.
 
 **Rollback triggers.** Roll back (below) on any one of these:
-- the pod is not Ready within the startup budget, the init container fails, fewer than 57 plugins are active, or any
-  plugin is `failed` or `pending`;
+- the router container restarts before its first `/ready` (one startup-probe kill: use the emergency path), the init
+  container fails, fewer than 57 plugins are active, or any plugin is `failed` or `pending`;
 - a `*.failed` storage line or a journal write error, routes without `trackingSince`, or a configuration revision after
   the start that is not the step 1 value (the router writes none at start);
-- both stats reads slower than in step 1 (a regression rather than a missed target);
+- both stats reads slower in step 6 than in step 1, repeat against repeat (a regression rather than a missed target);
 - the `validate-live` failing set is not equal to the step 1 set, and not a subset of it;
 - routed traffic errors on accounts that were serving before the roll: the Codex and Claude seats and the OpenAI API
   keys.
@@ -140,8 +152,24 @@ Revert this change **first**. That restores:
 - the `chifor.me/source-commit` annotation `e55a8c498e53091e48ee084608bfafe4fcef2e9b`;
 - the `chifor.me/release` annotation `router-0.1.0-20261215-main-e55a8c4`.
 
-The previous image keeps maintaining the index (same SQLite, above) and ignores it for reads. The backup label does not
-change and no configuration step is needed.
+The previous image keeps maintaining the index (same SQLite, above) but does not require it: its reads name no index,
+so SQLite's planner may still pick `trajectory_stats_v1`, now that `sqlite_stat1` describes it. Results are the same
+either way. #258's per-write cost (+0.08 to +0.7 ms at p95) stays with the previous image until the index is dropped.
+The backup label does not change and no configuration step is needed.
+
+**Emergency path, when the router is down** (a startup-probe kill, or no Ready pod at all), in seconds and before the
+revert merges. Flux re-applies the Deployment at its next apply (the `apps` Kustomization reconciles every 10 minutes
+and, while unhealthy, retries every minute), and it takes over any field written under a field manager whose name
+starts with `kubectl`. So both commands use another manager:
+1. `kubectl --context admin@ai -n flux-system patch kustomization apps --type=merge -p '{"spec":{"suspend":true}}'
+   --field-manager=relay-runbook`. This pauses Flux for every application under `apps`; tell the operator.
+2. `kubectl --context admin@ai -n llm-router patch deploy llm-router --field-manager=relay-runbook --type=strategic -p`
+   with deploy 3's values: both container images (`backup-before-inference-sessions` and `router`) set to the `ffeaf883…`
+   digest above, and both pod annotations set to the e55a8c4 values above, so that the revert's later apply changes
+   nothing and does not roll the pod a second time.
+3. Merge the revert PR through the owner gate. Then resume with the same patch and `"suspend":false` under the same
+   field manager, ask Flux to reconcile (`reconcile.fluxcd.io/requestedAt` on the GitRepository and on `apps`), and
+   check that `apps` applied the revert and that the Deployment did not roll again.
 
 Then remove the index or not, **by the rollback's cause**:
 - **Journal writes** (a journal write error, a `*.failed` storage line, or writes that got slow): reverting the image
