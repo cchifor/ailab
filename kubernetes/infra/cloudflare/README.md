@@ -127,7 +127,10 @@ property.**
 
 Before P4 (2026-10-27) the resource was `cloudflare_dns_record.tunnel`, fed by `var.tunnel_hostnames`;
 `moved.tf` carries the state across, forward only. Records first created outside Terraform were adopted by
-import blocks, each deleted once adopted (the last, `relay-import.tf`, after P4's apply on 2026-10-27). Read
+import blocks, each deleted once adopted (the last, `relay-import.tf`, after P4's apply on 2026-10-27). The
+site-verification TXT's import block is the exception, and it stays (`specpulse-site-verification-import.tf`):
+once the record is in state the block is a no-op, and a state rebuilt from scratch adopts the live record again
+instead of planning a second one. Read
 `docs/runbooks/edge-ingress.md`, "DNS records and their state", before running an older checkout, a
 targeted apply or a rollback against this state.
 

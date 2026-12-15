@@ -62,6 +62,7 @@ import hashlib
 import json
 import os
 import pathlib
+import re
 import shutil
 import subprocess
 import sys
@@ -342,7 +343,7 @@ def run(case: str, artifact: dict, expect: list[str], runs: str, work: pathlib.P
     for f in sorted(MODULE.glob("*.tf")):
         if f.name.endswith("-import.tf"):
             continue
-        assert not any(ln.startswith("import {") for ln in f.read_text(encoding="utf-8").splitlines()), (
+        assert not re.search(r"(?m)^\s*import\s*\{", f.read_text(encoding="utf-8")), (
             f"{f.name} has an import block: move it to a *-import.tf file")
         shutil.copy(f, mod / f.name)
     if record_guard_only:
