@@ -667,11 +667,12 @@ def _host_body(reg, name, listener, profile):
     out = ["\t\t\troute {"]
     add = out.append
 
-    # 0. a sign-in host's answers are never stored, the edge's own refusals included: a deferred `?` header sets
-    #    Cache-Control only where the response has none, so an upstream's own policy (no-store, private, a static
-    #    asset's max-age) passes unchanged
+    # 0. a sign-in host's answers are never stored, the edge's own refusals included: a deferred `>` header
+    #    REPLACES any Cache-Control the upstream sent, so a cacheable policy (a static asset's max-age, or a
+    #    mislabelled `public`) never reaches a browser or a proxy on the way. The cost is that browsers re-fetch
+    #    these hosts' static assets.
     if b.get("no_store"):
-        add('\t\t\t\theader ?Cache-Control "no-store"')
+        add('\t\t\t\theader >Cache-Control "no-store"')
     # 1. who may reach the host at all on this listener: admin surfaces (private hosts, Access-gated
     #    hosts still in the tunnel) the admin tier; other tunnel-mode hosts the LAN tier
     if listener == "direct" and (mode == "private" or (mode == "tunnel" and h["access_gated"])):

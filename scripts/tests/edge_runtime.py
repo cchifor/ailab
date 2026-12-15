@@ -413,10 +413,10 @@ NO_STORE_HOSTS = set()  # the names of the hosts with backend no_store in the re
 
 
 def cache_policy(res, host, upstream=None):
-    """The Cache-Control the client got: the upstream's own, unchanged, when it sent one; else `no-store` on a
-    sign-in host (backend no_store) and nothing elsewhere. Never an Age (nothing in between stored it)."""
+    """The Cache-Control the client got: exactly `no-store` on a sign-in host (backend no_store), whatever the
+    upstream sent; elsewhere the upstream's own, unchanged, or none. Never an Age (nothing in between stored it)."""
     got = res["headers"].get("cache-control", [])
-    want = [upstream] if upstream else (["no-store"] if host in NO_STORE_HOSTS else [])
+    want = ["no-store"] if host in NO_STORE_HOSTS else ([upstream] if upstream else [])
     errs = [] if got == want else [f"Cache-Control {got} != {want}"]
     if res["headers"].get("age"):
         errs.append(f"an Age header: {res['headers']['age']}")
@@ -542,8 +542,9 @@ DISCOVERY = "/realms/sp-login/.well-known/openid-configuration"
 
 
 def suite_specpulse(reg):
-    """specpulse.ai and auth.specpulse.ai as committed: staged unpublished, LAN and cluster tiers only, their own
-    certificate by SNI, the app's health endpoint refused, Keycloak's anchored allowlist."""
+    """specpulse.ai and auth.specpulse.ai as the registry has them (unpublished in phase 3, published through the
+    tunnel from phase 4): never the WAN on the direct listener, their own certificate by SNI, the app's health
+    endpoint refused, Keycloak's anchored allowlist."""
     app, idp = reg["hosts"]["specpulse-ai"]["backend"]["url"], reg["hosts"]["specpulse-ai-auth"]["backend"]["url"]
     T, C = CLIENT_IP["trusted"], CLIENT_IP["cluster"]
     fwd = lambda host: {"Host": host, "X-Forwarded-Host": host, "X-Forwarded-Port": "443"}  # noqa: E731
@@ -583,8 +584,9 @@ def suite_specpulse(reg):
                            "redirect_uri=https%3A%2F%2Fspecpulse.ai%2Fauth%2Fcallback&response_mode=form_post&state=s"),
          lambda r: expect(r, 200, idp) + target_kept(r, "/realms/sp-login/protocol/openid-connect/auth?client_id=sp&"
                                                     "redirect_uri=https%3A%2F%2Fspecpulse.ai%2Fauth%2Fcallback&response_mode=form_post&state=s")),
-        # the cache policy: no-store where the upstream set none, the edge's own refusals included; an
-        # upstream's own Cache-Control unchanged (no-store, and a static asset's max-age); nothing on other hosts
+        # the cache policy: exactly no-store on both sign-in hosts, the edge's own refusals included, whatever the
+        # upstream sent (none, its own no-store, a static asset's `public, max-age=3600`, which the edge replaces);
+        # other hosts keep the upstream's own unchanged
         ("trusted", direct("sp-cache-default", SP, "/app"), lambda r: cached(r, SP, backend=app)),
         ("trusted", direct("sp-cache-nostore", SP, "/app", headers=[["X-Test-Reply", "no-store"]]),
          lambda r: cached(r, SP, "no-store", backend=app)),
@@ -950,7 +952,7 @@ def suite_direct(reg):
         ("tunnel", tunnel("d-vault-tun", "vault.chifor.me", "/api/sync"), lambda r: expect(r, 200, be("vault"))),
         ("untrusted", direct("d-canary", "edge-canary.chifor.me"),
          lambda r: [] if r.get("status") == 200 and f"peer={U}" in r["body"] else [f"canary {r}"]),
-        # the specpulse.ai names stay pinned to the tunnel and unpublished: still LAN and cluster only
+        # the specpulse.ai names stay pinned to the tunnel: still LAN and cluster only on the direct listener
         *suite_specpulse_pinned(reg, "d"),
     ]
 

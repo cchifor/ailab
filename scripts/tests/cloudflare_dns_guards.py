@@ -9,8 +9,8 @@ access for `tofu init` (it downloads the provider the lock file pins). Run from 
 The hashes in dns-records.json are self-reported, so each forged artifact here recomputes them exactly as render.py
 does. A guard that reads only those hashes passes every forged case; the zone and name guard (guard 6) must fail them:
   committed   the registry and artifact as committed: the plan succeeds (the control: the harness can pass);
-  renamed     a published key keeps its record but is named as an unpublished host (edge-canary -> specpulse.ai,
-              zone specpulse.ai): inside its zone, a valid shape, hashes recomputed;
+  renamed     a published key keeps its record but is named as another zone's host (edge-canary -> specpulse.ai,
+              zone specpulse.ai): inside a known zone, a valid shape, hashes recomputed;
   moved       a published key is renamed inside its own zone (edge-canary -> other.chifor.me).
 
 The specpulse.ai records may be planned only once that zone's settings are LIVE (dns.tf's last record guard,
