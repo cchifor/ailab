@@ -185,9 +185,10 @@ spec:
     # and once more as failed only after its last retry. The failed series may be absent: `or vector(0)`.
     # 150 is 60% of the limit: the page goes out while there is budget left to deliver it. No `for`: a hold
     # would spend the margin in a storm (at 7/min, 15 minutes is the last 100). A 24h sum moves slowly, but it
-    # can hover at 150 and fire and resolve more than once. Each firing is a real near-limit day. It cannot see a 429 itself: ntfy accepting a message says nothing about ntfy.sh accepting
-    # its poll request. That is a WARN line in the ntfy log, and the page that would report it travels the
-    # same failing path, so it is the operator's to check (no Loki ruler here).
+    # can hover at 150 and fire and resolve more than once. Each firing is a real near-limit day.
+    # It cannot see a 429 itself: ntfy accepting a message says nothing about ntfy.sh accepting its poll
+    # request. That is a WARN line in the ntfy log, and the page that would report it travels the same
+    # failing path, so it is the operator's to check (no Loki ruler here).
     # The planned volume after the 2026-12-15 routing is ~64/day (replayed over the 7 days before it).
     # EXPECTED right after that change: the window still holds the old ~158/day, so this fires once and
     # resolves within a few hours as the old traffic leaves the 24h window.

@@ -1593,8 +1593,8 @@ hardening plan behind them: `plans/2026-10-09-dev-worker-disk-hardening-plan.md`
 | Alert | Means | First move |
 |---|---|---|
 | `DevWorkerDiskLow` (warning) | under 15% free for 30m, from node_exporter alone — fires whatever state the guard is in | `journalctl -u dev-worker-disk-guard -n 60` (what it ran; if exhausted, the "largest under" lines) |
-| `DevWorkerDiskFilling` (critical) | under 12% free for 15m. Routed to the operators' ntfy topic `ailab-alerts-low`, not the owner's phone | as above, now; the agent is hours or less from ENOSPC |
-| `DevWorkerDiskCritical` (critical, **the owner's phone**, topic `ailab-alerts`) | under 5% free for 5m on `/` or `/workspace`, and the guard has not brought it back | free space by hand now (steps below); at 100% the agent cannot run any command, cleanup included |
+| `DevWorkerDiskFilling` (critical) | under 12% free for 15m, so little headroom is left (`DevWorkerDiskTimeToFull` is the trend estimate). Routed to the operators' ntfy topic `ailab-alerts-low`, not the owner's phone | as above, now |
+| `DevWorkerDiskCritical` (critical, **the owner's phone**, topic `ailab-alerts`) | under 5% free for 5m on `/` or `/workspace`, and the guard has not brought it back | `journalctl -u dev-worker-disk-guard -n 60`, then free space by hand (steps below); at 100% the agent cannot run any command, cleanup included |
 | `DevWorkerDiskTimeToFull` (warning) | under 25% free and the last 6h's trend reaches zero within 12h; replayed over 15 days it warned before 39 of 41 real <5% episodes, median ~70 min ahead | `sudo du -xh --max-depth=2 <mount> \| sort -rh \| head`, `docker system df` |
 | `DevWorkerInodesLow` (warning) | under 10% (or 200k) free inodes — the guard does not react to inodes | `sudo du -x --inodes --max-depth=3 <mount> \| sort -rn \| head` |
 | `DevWorkerDiskGuardExhausted{mountpoint}` | the guard ran every step and that fs is still under 15%: what is left is outside what it may delete | ask the agent's owner; move bulk data to the NAS (below); grow the disk |

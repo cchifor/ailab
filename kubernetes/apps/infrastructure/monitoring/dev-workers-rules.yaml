@@ -161,7 +161,7 @@ spec:
             description: >-
               {{ $labels.instance }} {{ $labels.mountpoint }} has been under 5% free for 5m, and
               dev-worker-disk-guard has not brought it back. At 100% the agent on it cannot start any
-              command, cleanup included. Check the guard (`journalctl -u dev-worker-disk-guard -n 50`),
+              command, cleanup included. Check the guard (`journalctl -u dev-worker-disk-guard -n 60`),
               then free space by hand: `cleanup --dry-run`, `docker system df`,
               `sudo du -xh --max-depth=2 {{ $labels.mountpoint }} | sort -rh | head` (on `/`, `$HOME`
               first). Runbook: docs/runbooks/dev-workers.md § Disk full.
