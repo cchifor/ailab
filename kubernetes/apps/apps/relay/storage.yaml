@@ -33,7 +33,9 @@ spec:
       storage: 2Gi
 ---
 # Per-agent git repositories (Relay B0, the agent git remote): the hub's RELAY_AGENT_GIT_DIR. 7-day working copies,
-# so not in Velero (backup.velero.io/backup-volumes stays data,dumps). Prune disabled like relay-data.
+# so not in Velero. defaultVolumesToFsBackup ignores the pod's backup.velero.io/backup-volumes list, so the label below
+# is what keeps it out: both Velero resource policies skip ailab.io/velero-skip=always (backup/velero/volume-policy.yaml),
+# with no hub roll. Prune disabled like relay-data.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -41,6 +43,7 @@ metadata:
   namespace: relay
   labels:
     app.kubernetes.io/part-of: relay
+    ailab.io/velero-skip: always
   annotations:
     kustomize.toolkit.fluxcd.io/prune: disabled
 spec:
@@ -54,13 +57,12 @@ spec:
 # Periodic workspace archives of Kubernetes agents (Relay B1): the hub's RELAY_AGENT_ARCHIVE_DIR is this volume's root,
 # and the hub creates its private `store` under it (the fsGroup root is group-writable, so the hub never uses it directly). Archives
 # are secret and kept 7 days after a session ends. The live volume does not match any database dump (archives rotate
-# every 30 minutes), so its backup will be the matched set on relay-archive-backup below. Velero still copies this live
-# volume too, until the matched-set change takes it out: defaultVolumesToFsBackup ignores backup.velero.io/backup-volumes.
-# 80Gi (2026-12-15, was 40Gi per the B1 owner decision), ahead of the quotas the next hub roll sets in relay.yaml: 24 GiB
-# per environment and 48 GiB per tenant, the 2 GiB floor, up to four in-flight uploads' reservations and ext4's reserve.
-# At 40Gi the free-floor check would refuse new archives near 33 GiB, before that cap. Grown online on qnap-iscsi, before
-# that roll, so the roll never waits on storage; a PVC never shrinks, so this cannot be undone. Thin LUN: only written
-# blocks use NAS space (NAS free space checked 2026-12-13: ~4.1 TiB). Prune disabled like relay-data.
+# every 30 minutes), so its backup is the matched set on relay-archive-backup below, and Velero skips this live volume:
+# both resource policies skip ailab.io/velero-skip=always (defaultVolumesToFsBackup ignores backup.velero.io/backup-volumes).
+# 80Gi (2026-12-15, was 40Gi per the B1 owner decision): quotas 24 GiB per environment and 48 GiB per tenant (relay.yaml),
+# the 2 GiB floor, up to four in-flight uploads' reservations and ext4's reserve. At 40Gi the free-floor check refused new
+# archives near 33 GiB, before the cap. Online growth on qnap-iscsi; a PVC never shrinks, so this cannot be undone. Thin
+# LUN: only written blocks use NAS space (NAS free space checked 2026-12-13: ~4.1 TiB). Prune disabled like relay-data.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -68,6 +70,7 @@ metadata:
   namespace: relay
   labels:
     app.kubernetes.io/part-of: relay
+    ailab.io/velero-skip: always
   annotations:
     kustomize.toolkit.fluxcd.io/prune: disabled
 spec:
@@ -78,15 +81,13 @@ spec:
     requests:
       storage: 80Gi
 ---
-# The matched archive set (docs/runbooks/relay.md, "Logical backups"): relay-postgres-dump will publish ONE verified set
-# here each night, a database generation plus every archive file that generation's ready rows name, and delete the previous
-# set only after the new one is complete. Secret like the live archives. 120Gi holds a new set beside the previous one at
-# the 48 GiB tenant cap: 2 x 48 GiB, the database generation, a 1 GiB margin and ext4's reserve; the Job refuses a set that
-# would not fit. Provisioned here, BEFORE anything mounts it: qnap-iscsi binds Immediate and the hub is Recreate, so a
-# claim created in the same apply as the hub's mount would leave the new hub pod waiting on (or failing) provisioning with
-# the old one already gone. Unmounted, so empty and in no backup, until the next hub roll mounts it read-only in the
-# backup-holder (then Velero copies it) and the set writer fills it. Thin LUN: only written blocks use NAS space. Prune
-# disabled like relay-data.
+# The matched archive set (docs/runbooks/relay.md, "Archive sets"): relay-postgres-dump publishes ONE verified set here
+# each night, a database generation plus every archive file that generation's ready rows name, and deletes the previous set
+# only after the new one is complete. Velero copies it through the hub pod's backup-holder (read-only there). Secret like
+# the live archives. 120Gi holds a new set beside the previous one at the 48 GiB tenant cap: 2 x 48 GiB, the database
+# generation, a 1 GiB margin and ext4's reserve; the Job refuses a set that would not fit. Thin LUN: only written blocks use
+# NAS space. Retention matches Relay's 7-day promise: the daily Velero schedule (7 days) carries it, and the weekly
+# (30 days) skips ailab.io/velero-skip=weekly through its own resource policy. Prune disabled like relay-data.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -94,6 +95,7 @@ metadata:
   namespace: relay
   labels:
     app.kubernetes.io/part-of: relay
+    ailab.io/velero-skip: weekly
   annotations:
     kustomize.toolkit.fluxcd.io/prune: disabled
 spec:

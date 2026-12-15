@@ -508,8 +508,11 @@ tests:
         cronjob: relay-postgres-dump
       exp_annotations: &id006
         summary: Relay scheduled backup has no recent successful run
-        description: Inspect the daily coordinated database/artifact backup and its storage. Job success is not
-          restore verification; the named artifact/database restore gate remains required.
+        description: Inspect relay-postgres-dump and its storage. One run publishes the database generation, its
+          plugin artifacts and the matched archive set on relay-archive-backup, or none of them, so a missing, changed
+          or oversized archive fails the whole run and the previous set stays. This fires 26 h 30 min after the last
+          successful run (a 26 h threshold, then 30 min pending), or 30 min after the success metric goes absent, not
+          when a run fails. Job success is not restore verification; the archive restore drill remains required.
 - name: old backup success fires and new success clears
   interval: 1m
   input_series:
@@ -517,6 +520,11 @@ tests:
     values: 1+0x1600 96060+0x50
   alert_rule_test:
   - eval_time: 26h
+    alertname: RelayBackupScheduleStale
+    exp_alerts: []
+  # The stated timing: the 26 h threshold is crossed after 26h00m00s and the 30 min pending follows, so the alert
+  # is still pending at 26h30m and firing one evaluation later.
+  - eval_time: 26h30m
     alertname: RelayBackupScheduleStale
     exp_alerts: []
   - eval_time: 26h32m

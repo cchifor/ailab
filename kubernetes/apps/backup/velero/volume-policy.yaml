@@ -1,6 +1,8 @@
-# Velero resource policy: never fs-back-up emptyDir volumes. Referenced by BOTH schedules in
-# helmrelease.yaml (template.resourcePolicy). Velero validates the reference at backup creation, so
-# this ConfigMap must exist whenever a schedule names it — keep it in the same Kustomization.
+# Velero resource policies. velero-volume-policy is the daily schedule's (and the default for an ad-hoc
+# backup that names it); velero-volume-policy-weekly, below, is the weekly schedule's own: the same rules
+# plus one. Each Schedule names its policy in template.resourcePolicy (helmrelease.yaml); Velero validates
+# the reference at backup creation, so both ConfigMaps must exist whenever a schedule names them — keep
+# them in the same Kustomization, and keep the shared rules identical in both.
 #
 # WHY (2026-09-27). With defaultVolumesToFsBackup: true every pod-mounted volume goes through Kopia,
 # emptyDirs included. The 09-27 daily ran 184 PodVolumeBackups and 141 of them were emptyDirs
@@ -29,6 +31,15 @@
 #      "terminating walsender process due to replication timeout" -> PostgresReplicaNotStreaming.
 # Scoped to cnpg.io/cluster=infra-pg ONLY. strive-pg / trueswarm-pg have no logical dump in this repo,
 # so for them the fs copy is still the only copy -- do not widen this without adding one.
+#
+# ailab.io/velero-skip=always (2026-12-15): Relay's live relay-agent-archives and relay-agent-git. A live
+# archive volume never matches a database dump (archives rotate every 30 minutes, and a restore turns the
+# unmatched rows into failed/file-missing and removes the newer files as orphans). Their backup is the
+# matched set on relay-archive-backup, written by relay-postgres-dump and copied by the daily
+# (docs/runbooks/relay.md, "Archive sets"). A PVC label, not a pod annotation, so no hub roll is needed.
+#
+# ailab.io/velero-skip=weekly, in the weekly policy only: relay-archive-backup. Archives are secret and
+# Relay keeps them 7 days; the daily (7-day TTL) carries the set, the weekly (30 days) must not.
 apiVersion: v1
 kind: ConfigMap
 metadata:
@@ -46,5 +57,40 @@ data:
       - conditions:
           pvcLabels:
             cnpg.io/cluster: infra-pg
+        action:
+          type: skip
+      - conditions:
+          pvcLabels:
+            ailab.io/velero-skip: always
+        action:
+          type: skip
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: velero-volume-policy-weekly
+  namespace: velero
+data:
+  volume-policy.yaml: |
+    version: v1
+    volumePolicies:
+      - conditions:
+          volumeTypes:
+            - emptyDir
+        action:
+          type: skip
+      - conditions:
+          pvcLabels:
+            cnpg.io/cluster: infra-pg
+        action:
+          type: skip
+      - conditions:
+          pvcLabels:
+            ailab.io/velero-skip: always
+        action:
+          type: skip
+      - conditions:
+          pvcLabels:
+            ailab.io/velero-skip: weekly
         action:
           type: skip

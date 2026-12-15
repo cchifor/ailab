@@ -4,7 +4,10 @@
 Run: RELAY_NODE_BIN=/path/to/node python3 scripts/tests/test-relay-backup.py
 Requires PyYAML and Node 22. test-relay-rollout-backup.py also exercises real
 pg_dump/restore and DB roles under the deployment's pinned container images.
+ArchiveSetTest drives archive-set.mjs, the matched archive set, against a real
+publish.mjs generation and fixture archive files in store/ready and store/trash.
 """
+import gzip
 import hashlib
 import json
 import os
@@ -12,14 +15,26 @@ from pathlib import Path
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
+import uuid
 import yaml
 
 REPO = Path(__file__).resolve().parents[2]
 DOCS = list(yaml.safe_load_all((REPO / "kubernetes/apps/apps/relay/backup.yaml").read_text()))
-SCRIPT = next(d for d in DOCS if d["kind"] == "ConfigMap")["data"]["publish.mjs"]
-ROLLOUT_SCRIPT = next(d for d in DOCS if d["kind"] == "ConfigMap")["data"]["rollout-publish.mjs"]
+CONFIG = next(d for d in DOCS if d["kind"] == "ConfigMap")["data"]
+SCRIPT = CONFIG["publish.mjs"]
+ROLLOUT_SCRIPT = CONFIG["rollout-publish.mjs"]
+ARCHIVE_SET_SCRIPT = CONFIG["archive-set.mjs"]
 NODE = os.environ.get("RELAY_NODE_BIN", "node")
+# agent_archives at Relay v0.23.0 (migrations 113-115); archive-set.mjs reads the column list from the COPY header.
+ARCHIVE_COLUMNS = [
+    "tenant_id", "id", "worker_id", "environment_id", "installation_id", "connector_id", "generation", "authority_epoch",
+    "workload_id", "storage_id", "reason", "state", "failure_code", "captured_at", "chunk_bytes", "max_stream_bytes",
+    "received_bytes", "next_chunk", "stream_bytes", "stream_sha256", "stored_bytes", "allowance_bytes", "reserved_bytes",
+    "replaces_archive_id", "begin_digest", "complete_digest", "summary", "created_at", "last_chunk_at", "completed_at",
+    "settled_at", "deleted_at", "deleted_by", "seal_attempts", "next_seal_at",
+]
 
 
 def canonical(value):
@@ -199,6 +214,315 @@ class RolloutPublisherTest(PublisherTest):
         self.assertIn("status: 42", failed.stderr)
 
 
+def sha256(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+class ArchiveSetTest(unittest.TestCase):
+    """archive-set.mjs: one verified matched set per run, published with one rename; every failure keeps the
+    previous set byte for byte and leaves no staging tree."""
+
+    def setUp(self):
+        self.temp = tempfile.TemporaryDirectory(prefix="relay-archive-set-test-")
+        self.root = Path(self.temp.name)
+        self.dumps, self.artifacts, self.sets, self.rows_dir = (self.root / n for n in ("dumps", "artifacts", "set", "rows"))
+        self.store = self.root / "agent-archives" / "store"
+        for path in (self.dumps, self.artifacts, self.sets, self.rows_dir):
+            path.mkdir()
+        for area in ("staging", "sealing", "ready", "trash"):
+            (self.store / area).mkdir(parents=True, mode=0o700)
+        self.publisher = self.root / "publish.mjs"
+        self.publisher.write_text(SCRIPT)
+        self.script = self.root / "archive-set.mjs"
+        self.script.write_text(ARCHIVE_SET_SCRIPT)
+        self.tenant = str(uuid.uuid4())
+        self.rows = []
+
+    def tearDown(self):
+        self.temp.cleanup()
+
+    def archive(self, area="ready", state="ready", size=8192, **overrides):
+        """A gzip'd stream in store/<area> (None: no file) and its agent_archives row."""
+        data = os.urandom(size // 2) + bytes(size - size // 2)
+        body = gzip.compress(data, mtime=0)
+        storage = str(uuid.uuid4())
+        row = {c: None for c in ARCHIVE_COLUMNS}
+        row.update(
+            tenant_id=self.tenant, id=str(uuid.uuid4()), worker_id=str(uuid.uuid4()), environment_id=str(uuid.uuid4()),
+            installation_id=str(uuid.uuid4()), connector_id=str(uuid.uuid4()), generation="1", authority_epoch="1",
+            workload_id=str(uuid.uuid4()), storage_id=storage, reason="periodic", state=state,
+            captured_at="2026-12-15 00:00:00.123+00", chunk_bytes="8388608", max_stream_bytes="1073741824",
+            received_bytes=str(len(data)), next_chunk="1", stream_bytes=str(len(data)), stream_sha256=sha256(data),
+            stored_bytes=str(len(body)) if state == "ready" else "0", allowance_bytes="0", reserved_bytes=str(len(data)),
+            begin_digest="a" * 64, summary=json.dumps({"files": 3, "note": "tab\there\nline \\ slash"}),
+            created_at="2026-12-15 00:00:00+00", seal_attempts="0")
+        row.update(overrides)
+        if area:
+            path = self.store / area / (storage + ".tar.gz")
+            path.write_bytes(body)
+            path.chmod(0o600)
+            old = time.time() - 7200
+            os.utime(path, (old, old))
+        self.rows.append(row)
+        return row, body
+
+    def copy_sql(self, rows=None, columns=ARCHIVE_COLUMNS):
+        """pg_restore --data-only --table=agent_archives output, as PostgreSQL 17.12 writes it."""
+        lines = ["--", "-- PostgreSQL database dump", "--", "", "\\restrict 0123456789abcdef", "",
+                 "-- Dumped from database version 17.12", "-- Dumped by pg_dump version 17.12", "",
+                 "SET statement_timeout = 0;", "SELECT pg_catalog.set_config('search_path', '', false);", "",
+                 "--", "-- Data for Name: agent_archives; Type: TABLE DATA; Schema: public; Owner: relay_migrator", "--", "",
+                 "COPY public.agent_archives (" + ", ".join(columns) + ") FROM stdin;"]
+        for row in self.rows if rows is None else rows:
+            lines.append("\t".join("\\N" if row.get(c) is None else copy_field(row[c]) for c in columns))
+        lines += ["\\.", "", "", "--", "-- PostgreSQL database dump complete", "--", "", "\\unrestrict 0123456789abcdef", ""]
+        return "\n".join(lines)
+
+    def generation(self, uid):
+        """A real database generation from the unchanged publish.mjs, as the artifacts init container writes it."""
+        stage = self.dumps / (".staging-" + uid)
+        stage.mkdir()
+        (stage / "relay.dump").write_bytes(b"archive fixture " + uid.encode())
+        (stage / "relay.toc").write_text("toc fixture\n")
+        (stage / "plugin-states.sql").write_text("COPY public.plugin_states (sha256, manifest, previous) FROM stdin;\n\\.\n")
+        result = subprocess.run([NODE, str(self.publisher)], capture_output=True, text=True,
+                                env={**os.environ, "DUMP_ROOT": str(self.dumps), "ARTIFACT_ROOT": str(self.artifacts), "POD_UID": uid})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        published, = [p for p in self.dumps.iterdir() if p.name.endswith("-" + uid) and not p.name.startswith(".")]
+        # Runs in one second would order by pod UID; give each generation its own later timestamp instead.
+        self.clock = getattr(self, "clock", 0) + 1
+        name = "20261215T%06dZ-%s" % (self.clock, uid)
+        published.rename(self.dumps / name)
+        return name
+
+    def extract(self, uid, generation, sql=None):
+        """What archive-rows.sh leaves in /tmp/archive-rows for this pod."""
+        shutil.rmtree(self.rows_dir)
+        self.rows_dir.mkdir()
+        (self.rows_dir / "agent-archives.sql").write_text(self.copy_sql() if sql is None else sql)
+        (self.rows_dir / "relay.dump.sha256").write_text(sha256((self.dumps / generation / "relay.dump").read_bytes()) + "\n")
+        (self.rows_dir / "generation").write_text(generation + "\n")
+
+    def run_set(self, uid, **env):
+        return subprocess.run([NODE, str(self.script)], capture_output=True, text=True, env={
+            **os.environ, "POD_UID": uid, "DUMP_ROOT": str(self.dumps), "ARCHIVE_ROOT": str(self.store.parent),
+            "SET_ROOT": str(self.sets), "ROWS_DIR": str(self.rows_dir), **env})
+
+    def capture(self, uid, sql=None, **env):
+        generation = self.generation(uid)
+        self.extract(uid, generation, sql)
+        return generation, self.run_set(uid, **env)
+
+    def published(self):
+        return sorted(p.name for p in self.sets.iterdir() if (p / "COMPLETE").is_file() and not p.name.startswith("."))
+
+    def tree(self, path):
+        return {str(p.relative_to(path)): (sha256(p.read_bytes()), p.stat().st_mode & 0o7777, int(p.stat().st_mtime))
+                for p in sorted(path.rglob("*")) if p.is_file()}
+
+    def assert_verified(self, generation):
+        top = self.sets / generation
+        listed = {}
+        for line in (top / "SHA256SUMS").read_text().splitlines():
+            digest, name = line.split("  ")
+            listed[name] = digest
+            self.assertEqual(sha256((top / name).read_bytes()), digest, name)
+        files = {str(p.relative_to(top)) for p in top.rglob("*") if p.is_file()} - {"SHA256SUMS", "COMPLETE"}
+        self.assertEqual(set(listed), files)
+        for line in (top / "db" / "SHA256SUMS").read_text().splitlines():
+            digest, name = line.split("  ")
+            self.assertEqual(sha256((top / "db" / name).read_bytes()), digest, name)
+        manifest = json.loads((top / "archives.json").read_text())
+        self.assertEqual((top / "COMPLETE").read_text(), manifest["createdAt"] + "\n")
+        self.assertEqual(manifest["generation"], generation)
+        self.assertEqual(manifest["dumpSha256"], sha256((top / "db" / "relay.dump").read_bytes()))
+        return manifest
+
+    def assert_kept(self, before, previous):
+        """The run failed, published nothing and left the previous set and no staging tree."""
+        self.assertEqual(self.published(), [previous])
+        self.assertEqual(self.tree(self.sets / previous), before)
+        self.assertEqual([p.name for p in self.sets.iterdir() if p.name.startswith(".staging-")], [])
+
+    def baseline(self):
+        """A first published set, the 'previous set' every failure must keep."""
+        self.archive()
+        previous, result = self.capture("first")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        return previous, self.tree(self.sets / previous)
+
+    def test_each_source_is_copied_verified_and_published_as_one_set(self):
+        ready, ready_body = self.archive("ready")
+        moved, moved_body = self.archive("trash")  # rotated between the dump and the copy
+        self.archive(None, state="deleted", stream_sha256=None, stream_bytes=None)
+        self.archive(None, state="uploading", stream_sha256=None, stream_bytes=None)
+        generation, result = self.capture("both")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("2 archives", result.stdout)
+        self.assertEqual(self.published(), [generation])
+        manifest = self.assert_verified(generation)
+        self.assertEqual((manifest["rows"], manifest["readyRows"], manifest["sources"]), (4, 2, {"ready": 1, "trash": 1}))
+        by_storage = {a["storage_id"]: a for a in manifest["archives"]}
+        self.assertEqual(set(by_storage), {ready["storage_id"], moved["storage_id"]})
+        self.assertEqual(by_storage[moved["storage_id"]]["source"], "trash")
+        self.assertEqual(by_storage[ready["storage_id"]]["stream_sha256"], ready["stream_sha256"])
+        self.assertEqual(by_storage[ready["storage_id"]]["id"], ready["id"])
+        for row, body, area in ((ready, ready_body, "ready"), (moved, moved_body, "trash")):
+            copy = self.sets / generation / "archives" / (row["storage_id"] + ".tar.gz")
+            source = self.store / area / (row["storage_id"] + ".tar.gz")
+            self.assertEqual(copy.read_bytes(), body)
+            self.assertEqual(copy.stat().st_mode & 0o7777, 0o600)
+            self.assertEqual(int(copy.stat().st_mtime), int(source.stat().st_mtime))  # retention's orphan grace reads it
+            self.assertEqual(by_storage[row["storage_id"]]["sha256"], sha256(body))
+        for name in ("relay.dump", "relay.toc", "recovery.json", "SHA256SUMS", "COMPLETE"):
+            self.assertEqual((self.sets / generation / "db" / name).read_bytes(), (self.dumps / generation / name).read_bytes())
+        self.assertEqual([p.name for p in self.sets.iterdir() if p.name.startswith(".")], [])
+
+    def test_next_set_replaces_the_previous_only_after_publication(self):
+        previous, _ = self.baseline()
+        self.archive("ready")
+        generation, result = self.capture("second")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("Removed the previous set " + previous, result.stdout)
+        self.assertEqual(self.published(), [generation])
+        self.assertEqual(self.assert_verified(generation)["readyRows"], 2)
+
+    def test_missing_file_fails_and_keeps_the_previous_set(self):
+        previous, before = self.baseline()
+        self.archive(None)  # ready in the dump, gone from ready and trash (two rotations in the gap)
+        _, result = self.capture("missing")
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Archive file missing for ready row", result.stderr)
+        self.assert_kept(before, previous)
+
+    def test_size_length_digest_and_gzip_mismatches_fail_and_keep_the_previous_set(self):
+        previous, before = self.baseline()
+        cases = {
+            "size": lambda row, path: row.update(stored_bytes=str(int(row["stored_bytes"]) + 1)),
+            "length": lambda row, path: row.update(stream_bytes=str(int(row["stream_bytes"]) - 512)),
+            "digest": lambda row, path: row.update(stream_sha256="0" * 64),
+            "gzip": lambda row, path: path.write_bytes(path.read_bytes()[:10] + bytes(len(path.read_bytes()) - 10)),
+        }
+        for kind, corrupt in cases.items():
+            with self.subTest(kind=kind):
+                self.rows = self.rows[:1]
+                row, _ = self.archive("ready")
+                path = self.store / "ready" / (row["storage_id"] + ".tar.gz")
+                corrupt(row, path)
+                path.chmod(0o600)
+                _, result = self.capture("mismatch-" + kind)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("Archive " + kind + " mismatch: " + row["storage_id"], result.stderr)
+                self.assert_kept(before, previous)
+
+    def test_malformed_copy_sections_and_unsafe_ids_fail_and_keep_the_previous_set(self):
+        previous, before = self.baseline()
+        row, _ = self.archive("ready")
+        good = self.copy_sql()
+        header = "COPY public.agent_archives (" + ", ".join(ARCHIVE_COLUMNS) + ") FROM stdin;"
+        cases = {
+            "no section": (good.replace(header, "-- nothing restored"), "Incomplete archive COPY section"),
+            "truncated": (good[:good.index("\\.\n")].rstrip("\n"), "Incomplete archive COPY section"),
+            "no terminator": (good.replace("\\.\n", ""), "Invalid archive COPY row"),
+            "short row": (good.replace("\t" + row["storage_id"] + "\t", "\t"), "Invalid archive COPY row"),
+            "two sections": (good + "\n" + header + "\n\\.\n", "Duplicate archive COPY section"),
+            "other table": (good.replace("public.agent_archives (", "public.agent_git_access ("), "Unexpected COPY section"),
+            "missing column": (self.copy_sql(columns=[c for c in ARCHIVE_COLUMNS if c != "stream_sha256"]),
+                               "Archive COPY section lacks stream_sha256"),
+            "traversal id": (self.copy_sql(rows=[{**row, "storage_id": "../../../etc/passwd"}]), "Unsafe archive storage id"),
+            "uppercase id": (self.copy_sql(rows=[{**row, "storage_id": row["storage_id"].upper()}]), "Unsafe archive storage id"),
+            "unsafe non-ready id": (self.copy_sql(rows=[row, {**row, "state": "deleted", "storage_id": "x/../y"}]),
+                                    "Unsafe archive storage id"),
+            "duplicate id": (self.copy_sql(rows=[row, {**row, "id": str(uuid.uuid4())}]), "Duplicate archive storage id"),
+            "bad size": (self.copy_sql(rows=[{**row, "stored_bytes": "-1"}]), "Invalid archive stored_bytes"),
+            "null digest": (self.copy_sql(rows=[{**row, "stream_sha256": None}]), "Invalid archive stream_sha256"),
+        }
+        for name, (sql, message) in cases.items():
+            with self.subTest(case=name):
+                _, result = self.capture("malformed-" + name.replace(" ", "-"), sql=sql)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn(message, result.stderr)
+                self.assert_kept(before, previous)
+
+    def test_symlinked_or_hard_linked_archive_files_are_refused(self):
+        previous, before = self.baseline()
+        for kind in ("symlink", "hardlink"):
+            with self.subTest(kind=kind):
+                self.rows = self.rows[:1]
+                row, body = self.archive(None)
+                outside = self.root / (kind + ".tar.gz")
+                outside.write_bytes(body)
+                outside.chmod(0o600)
+                target = self.store / "ready" / (row["storage_id"] + ".tar.gz")
+                (os.symlink if kind == "symlink" else os.link)(outside, target)
+                _, result = self.capture("linked-" + kind)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("ELOOP" if kind == "symlink" else "Unsafe archive file", result.stderr)
+                self.assert_kept(before, previous)
+                target.unlink()
+
+    def test_rows_must_come_from_this_pods_verified_generation(self):
+        previous, before = self.baseline()
+        self.archive("ready")
+        other = self.generation("other-pod")
+        mine = self.generation("mine")
+        self.extract("mine", other)
+        result = self.run_set("mine")
+        self.assertIn("do not come from this pod's generation", result.stderr)
+        self.assert_kept(before, previous)
+        self.extract("mine", mine)
+        (self.rows_dir / "relay.dump.sha256").write_text("0" * 64 + "\n")
+        result = self.run_set("mine")
+        self.assertIn("The copied dump is not the one the rows came from", result.stderr)
+        self.assert_kept(before, previous)
+        self.extract("mine", mine)
+        (self.dumps / mine / "relay.toc").write_text("changed after publication\n")
+        result = self.run_set("mine")
+        self.assertIn("Database generation checksum mismatch", result.stderr)
+        self.assert_kept(before, previous)
+
+    def test_interrupted_publication_then_retry(self):
+        previous, before = self.baseline()
+        # A run killed mid-copy leaves its staging tree: no COMPLETE, a truncated archive copy.
+        dead = self.sets / ".staging-killed"
+        (dead / "archives").mkdir(parents=True)
+        (dead / "archives" / (self.rows[0]["storage_id"] + ".tar.gz")).write_bytes(b"\x1f\x8b partial")
+        self.archive("ready")
+        retried, result = self.capture("retry")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.published(), [retried])
+        self.assert_verified(retried)
+        self.assertTrue(dead.is_dir())  # it could still be a live manual Job's: younger than two deadlines
+        # A run killed after its rename but before the prune leaves two complete sets; the next run keeps only its own.
+        shutil.copytree(self.sets / retried, self.sets / previous)
+        old = time.time() - 3 * 3600
+        os.utime(dead, (old, old))
+        latest, result = self.capture("after")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.published(), [latest])
+        self.assertFalse(dead.exists())  # older than two Job deadlines: a dead pod's
+        self.assertEqual(self.assert_verified(latest)["readyRows"], 2)
+
+    def test_set_that_would_not_fit_beside_the_previous_one_is_refused(self):
+        previous, before = self.baseline()
+        self.archive("ready")
+        _, result = self.capture("too-big", SET_MARGIN_BYTES=str(2 ** 52))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn("Refusing: the new set needs", result.stderr)
+        self.assertIn("The previous set is kept", result.stderr)
+        self.assert_kept(before, previous)
+        retried, result = self.capture("fits")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.published(), [retried])
+
+    def test_a_dump_without_ready_rows_still_publishes_its_database(self):
+        self.archive(None, state="failed", stream_sha256=None, stream_bytes=None, failure_code="store-error")
+        generation, result = self.capture("empty")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        manifest = self.assert_verified(generation)
+        self.assertEqual((manifest["readyRows"], manifest["archives"]), (0, []))
+
+
 class RolloutWiringTest(unittest.TestCase):
     def test_backup_gates_migration_without_exposing_credentials_to_runtime(self):
         docs = list(yaml.safe_load_all((REPO / "kubernetes/apps/apps/relay/relay.yaml").read_text()))
@@ -258,6 +582,61 @@ class RolloutWiringTest(unittest.TestCase):
         affinity = dump["spec"]["jobTemplate"]["spec"]["template"]["spec"]["affinity"]["podAffinity"]
         self.assertEqual(affinity["requiredDuringSchedulingIgnoredDuringExecution"],
                          [{"labelSelector": {"matchLabels": {"app": hub["app"]}}, "topologyKey": "kubernetes.io/hostname"}])
+
+    def test_matched_set_job_wiring(self):
+        cron = next(d for d in DOCS if d["kind"] == "CronJob")
+        self.assertEqual((cron["spec"]["startingDeadlineSeconds"], cron["spec"]["concurrencyPolicy"]), (1800, "Forbid"))
+        job = cron["spec"]["jobTemplate"]["spec"]
+        # 00:15 + 30 min to start + 60 min: the set is still by 01:45, before Velero's 02:00 daily.
+        self.assertEqual((job["activeDeadlineSeconds"], job["backoffLimit"]), (3600, 1))
+        template = job["template"]
+        self.assertEqual(set(template["metadata"]["annotations"]["backup.velero.io/backup-volumes-excludes"].split(",")),
+                         {"dumps", "artifacts", "agent-archives", "archive-backup"})
+        pod = template["spec"]
+        self.assertEqual([c["name"] for c in pod["initContainers"]], ["database", "artifacts", "archive-rows"])
+        self.assertEqual([c["name"] for c in pod["containers"]], ["archives"])
+        database, artifacts, rows = pod["initContainers"]
+        archives, = pod["containers"]
+        self.assertEqual(database["envFrom"], [{"secretRef": {"name": "relay-backup"}}])
+        self.assertEqual(artifacts["command"], ["node", "/scripts/publish.mjs"])
+        self.assertEqual(rows["command"], ["sh", "/scripts/archive-rows.sh"])
+        self.assertEqual(archives["command"], ["node", "/scripts/archive-set.mjs"])
+        self.assertEqual(rows["image"], database["image"])
+        self.assertEqual(archives["image"], artifacts["image"])
+        mounts = lambda c: {m["name"]: (m["mountPath"], m.get("readOnly", False)) for m in c["volumeMounts"]}
+        for container in (artifacts, rows, archives):
+            self.assertNotIn("envFrom", container)  # credential-free: only the database init holds relay-backup
+            self.assertEqual([e["name"] for e in container["env"]], ["POD_UID"])
+            self.assertTrue(container["securityContext"]["readOnlyRootFilesystem"])
+        self.assertEqual(mounts(rows), {"dumps": ("/dumps", True), "scripts": ("/scripts", True), "tmp": ("/tmp", False)})
+        self.assertEqual(mounts(archives), {"dumps": ("/dumps", True), "agent-archives": ("/agent-archives", True),
+                                            "archive-backup": ("/set", False), "scripts": ("/scripts", True),
+                                            "tmp": ("/tmp", False)})
+        claims = {v["name"]: v.get("persistentVolumeClaim", {}).get("claimName") for v in pod["volumes"]}
+        self.assertEqual((claims["agent-archives"], claims["archive-backup"]), ("relay-agent-archives", "relay-archive-backup"))
+        self.assertIn("archive-rows.sh", CONFIG)
+
+    def test_velero_skips_the_live_volumes_and_the_weekly_skips_the_set(self):
+        claims = {d["metadata"]["name"]: d["metadata"]["labels"]
+                  for d in yaml.safe_load_all((REPO / "kubernetes/apps/apps/relay/storage.yaml").read_text())}
+        self.assertEqual(claims["relay-agent-archives"]["ailab.io/velero-skip"], "always")
+        self.assertEqual(claims["relay-agent-git"]["ailab.io/velero-skip"], "always")
+        self.assertEqual(claims["relay-archive-backup"]["ailab.io/velero-skip"], "weekly")
+        for name in ("relay-data", "relay-postgres-dumps", "relay-postgres-data", "relay-releases"):
+            self.assertNotIn("ailab.io/velero-skip", claims.get(name, {}))
+        velero = REPO / "kubernetes/apps/backup/velero"
+        policies = {d["metadata"]["name"]: yaml.safe_load(d["data"]["volume-policy.yaml"])["volumePolicies"]
+                    for d in yaml.safe_load_all((velero / "volume-policy.yaml").read_text())}
+        skipped = lambda name: [p["conditions"] for p in policies[name] if p["action"] == {"type": "skip"}]
+        always, weekly = {"pvcLabels": {"ailab.io/velero-skip": "always"}}, {"pvcLabels": {"ailab.io/velero-skip": "weekly"}}
+        self.assertIn(always, skipped("velero-volume-policy"))
+        self.assertNotIn(weekly, skipped("velero-volume-policy"))
+        self.assertEqual(skipped("velero-volume-policy-weekly"), skipped("velero-volume-policy") + [weekly])
+        schedules = yaml.safe_load((velero / "helmrelease.yaml").read_text())["spec"]["values"]["schedules"]
+        self.assertEqual(schedules["daily"]["template"]["resourcePolicy"], {"kind": "configmap", "name": "velero-volume-policy"})
+        self.assertEqual(schedules["weekly"]["template"]["resourcePolicy"],
+                         {"kind": "configmap", "name": "velero-volume-policy-weekly"})
+        self.assertEqual(schedules["daily"]["template"]["ttl"], "168h")
 
 
 if __name__ == "__main__":

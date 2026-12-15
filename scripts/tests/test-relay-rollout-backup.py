@@ -14,6 +14,8 @@ import time
 import uuid
 import yaml
 
+import gzip
+
 ROOT = Path(__file__).resolve().parents[2]
 MANIFESTS = ROOT / "kubernetes/apps/apps/relay"
 backup = list(yaml.safe_load_all((MANIFESTS / "backup.yaml").read_text()))
@@ -21,6 +23,9 @@ scripts = next(d for d in backup if d["kind"] == "ConfigMap")["data"]
 deployment = next(d for d in yaml.safe_load_all((MANIFESTS / "relay.yaml").read_text()) if d["kind"] == "Deployment")
 database, artifacts, migrate = deployment["spec"]["template"]["spec"]["initContainers"]
 assert [database["name"], artifacts["name"], migrate["name"]] == ["backup-database", "backup-artifacts", "migrate"]
+cron_pod = next(d for d in backup if d["kind"] == "CronJob")["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+archive_rows = next(c for c in cron_pod["initContainers"] if c["name"] == "archive-rows")
+archive_set = next(c for c in cron_pod["containers"] if c["name"] == "archives")
 name = "relay-rollout-backup-test-" + uuid.uuid4().hex[:10]
 fixture_user = f"{os.getuid()}:{os.getgid()}"
 assert os.getuid() != 0, "Run the restricted backup fixture as an unprivileged user"
@@ -58,9 +63,9 @@ with tempfile.TemporaryDirectory(prefix="relay-rollout-backup-") as temporary:
     (plugin / "index.mjs").write_text(source)
     restricted = ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
     mounts = ["-v", f"{temporary / 'dumps'}:/dumps", "-v", f"{temporary / 'scripts'}:/scripts:ro", "-v", f"{temporary / 'tmp'}:/tmp"]
+    # No Docker network: the server has only loopback, and the dump container joins its network namespace.
     try:
-        docker("network", "create", name)
-        docker("run", "-d", "--name", name, "--network", name, "--user", "70:70", *restricted,
+        docker("run", "-d", "--name", name, "--network", "none", "--user", "70:70", *restricted,
                "--tmpfs", "/var/lib/postgresql/data:uid=70,gid=70,mode=0770", "--tmpfs", "/var/run/postgresql:uid=70,gid=70,mode=0770",
                "--tmpfs", "/tmp", "-e", "POSTGRES_HOST_AUTH_METHOD=trust", "-e", "POSTGRES_DB=relay", database["image"])
         for _ in range(60):
@@ -69,17 +74,32 @@ with tempfile.TemporaryDirectory(prefix="relay-rollout-backup-") as temporary:
             time.sleep(0.2)
         else:
             raise RuntimeError("Disposable PostgreSQL did not become ready")
+        # The archive fixture: one ready archive with its file, and one deleted row without one.
+        stream = os.urandom(4096) + bytes(4096)
+        body = gzip.compress(stream, mtime=0)
+        ready_storage, deleted_storage = str(uuid.uuid4()), str(uuid.uuid4())
+        store = temporary / "agent-archives" / "store"
+        for area in ["ready", "trash"]:
+            (store / area).mkdir(parents=True, mode=0o700)
+        (store / "ready" / (ready_storage + ".tar.gz")).write_bytes(body)
+        (store / "ready" / (ready_storage + ".tar.gz")).chmod(0o600)
+        (temporary / "set").mkdir()
         sql("CREATE ROLE relay_backup LOGIN BYPASSRLS; CREATE ROLE relay_migrator LOGIN; "
             "CREATE TABLE plugin_states(sha256 text,manifest jsonb,previous jsonb); "
             "CREATE TABLE preserved(id integer PRIMARY KEY,body text); "
+            "CREATE TABLE agent_archives(tenant_id uuid,id uuid,storage_id uuid UNIQUE,state text,stored_bytes bigint,"
+            "stream_bytes bigint,stream_sha256 text,summary jsonb,captured_at timestamptz); "
             "INSERT INTO preserved VALUES(1,'before migration'),(2,'Unicode λ'); "
             "INSERT INTO plugin_states VALUES('" + sha + "',$manifest$" + canonical + "$manifest$,NULL); "
+            f"INSERT INTO agent_archives VALUES(gen_random_uuid(),gen_random_uuid(),'{ready_storage}','ready',{len(body)},"
+            f"{len(stream)},'{hashlib.sha256(stream).hexdigest()}',$j${{\"note\":\"tab\\there λ\"}}$j$,now()),"
+            f"(gen_random_uuid(),gen_random_uuid(),'{deleted_storage}','deleted',0,NULL,NULL,'{{}}',now()); "
             "GRANT USAGE ON SCHEMA public TO relay_backup; "
             "GRANT SELECT ON ALL TABLES IN SCHEMA public TO relay_backup;")
         assert sql("DELETE FROM preserved;", role="relay_backup", check=False).returncode != 0
         # Execute the exact deployment init command with unprivileged fixture ownership.
-        docker("run", "--rm", "--network", name, "--user", fixture_user, *restricted, *mounts,
-               "-e", "PGHOST=" + name, "-e", "PGUSER=relay_backup", "-e", "PGDATABASE=relay", "-e", "PGCONNECT_TIMEOUT=15",
+        docker("run", "--rm", "--network", "container:" + name, "--user", fixture_user, *restricted, *mounts,
+               "-e", "PGHOST=127.0.0.1", "-e", "PGUSER=relay_backup", "-e", "PGDATABASE=relay", "-e", "PGCONNECT_TIMEOUT=15",
                "-e", "POD_UID=rollout-test", database["image"], *database["command"])
         docker("run", "--rm", "--network", "none", "--user", fixture_user, *restricted, *mounts,
                "-v", f"{temporary / 'artifacts'}:/artifacts:ro", "-e", "POD_UID=rollout-test", artifacts["image"], *artifacts["command"])
@@ -97,15 +117,35 @@ with tempfile.TemporaryDirectory(prefix="relay-rollout-backup-") as temporary:
         docker("run", "--rm", "--network", "none", "--user", fixture_user, *restricted, *mounts,
                "-v", f"{temporary / 'artifacts'}:/artifacts:ro", "-e", "POD_UID=rollout-test", artifacts["image"], *artifacts["command"])
         assert json.loads((temporary / "tmp" / "relay-pre-migration-backup.json").read_text()) == proof
+        # The CronJob's matched archive set on this real dump: archive-rows reads agent_archives from the pod's own
+        # generation with real pg_restore, then archive-set copies and checks the file, both under their own images.
+        docker("run", "--rm", "--network", "none", "--user", fixture_user, *restricted, "-v", f"{temporary / 'dumps'}:/dumps:ro",
+               "-v", f"{temporary / 'scripts'}:/scripts:ro", "-v", f"{temporary / 'tmp'}:/tmp", "-e", "POD_UID=rollout-test",
+               archive_rows["image"], *archive_rows["command"])
+        extracted = (temporary / "tmp" / "archive-rows" / "agent-archives.sql").read_text()
+        assert extracted.count("COPY public.agent_archives (") == 1 and ready_storage in extracted
+        docker("run", "--rm", "--network", "none", "--user", fixture_user, *restricted, "-v", f"{temporary / 'dumps'}:/dumps:ro",
+               "-v", f"{temporary / 'agent-archives'}:/agent-archives:ro", "-v", f"{temporary / 'set'}:/set",
+               "-v", f"{temporary / 'scripts'}:/scripts:ro", "-v", f"{temporary / 'tmp'}:/tmp", "-e", "POD_UID=rollout-test",
+               archive_set["image"], *archive_set["command"])
+        matched = temporary / "set" / proof["generation"]
+        listing = json.loads((matched / "archives.json").read_text())
+        assert [a["storage_id"] for a in listing["archives"]] == [ready_storage] and listing["rows"] == 2
+        assert (matched / "archives" / (ready_storage + ".tar.gz")).read_bytes() == body
+        assert (matched / "db" / "relay.dump").read_bytes() == archive
+        for line in (matched / "SHA256SUMS").read_text().splitlines():
+            digest, member = line.split("  ")
+            assert hashlib.sha256((matched / member).read_bytes()).hexdigest() == digest, member
         # Run the script-level corruption/retention/retry suite under the exact Node image too.
         gate_tests = ROOT / "scripts/tests/test-relay-backup.py"
         with tempfile.TemporaryDirectory(prefix="relay-node-wrapper-") as wrapper_dir:
             wrapper = Path(wrapper_dir) / "node"
             wrapper.write_text("#!/bin/sh\ncase_root=${DUMP_ROOT%/dumps}\nexec docker run --rm --network none --user " + fixture_user +
-                               " --read-only --cap-drop ALL --security-opt no-new-privileges -v \"$case_root:$case_root\" -e DUMP_ROOT -e ARTIFACT_ROOT -e POD_UID -e BACKUP_PUBLISHER -e BACKUP_RECEIPT " + artifacts["image"] + " node \"$@\"\n")
+                               " --read-only --cap-drop ALL --security-opt no-new-privileges -v \"$case_root:$case_root\" -e DUMP_ROOT -e ARTIFACT_ROOT -e POD_UID -e BACKUP_PUBLISHER -e BACKUP_RECEIPT"
+                               " -e ARCHIVE_ROOT -e SET_ROOT -e ROWS_DIR -e SET_MARGIN_BYTES " + artifacts["image"] + " node \"$@\"\n")
             wrapper.chmod(0o700)
-            subprocess.run(["python3", str(gate_tests)], env={**os.environ, "RELAY_NODE_BIN": str(wrapper)}, check=True, timeout=300)
-        print("PASS: restricted pre-migration dump, artifact gate, checksum validation, real restore and retry invariants")
+            subprocess.run(["python3", str(gate_tests)], env={**os.environ, "RELAY_NODE_BIN": str(wrapper)}, check=True, timeout=600)
+        print("PASS: restricted pre-migration dump, artifact gate, checksum validation, real restore, matched archive set"
+              " and retry invariants")
     finally:
         docker("rm", "-f", name, check=False)
-        docker("network", "rm", name, check=False)

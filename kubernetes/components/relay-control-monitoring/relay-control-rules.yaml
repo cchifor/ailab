@@ -125,8 +125,11 @@ spec:
         service: relay
       annotations:
         summary: Relay scheduled backup has no recent successful run
-        description: Inspect the daily coordinated database/artifact backup and its storage. Job success is not
-          restore verification; the named artifact/database restore gate remains required.
+        description: Inspect relay-postgres-dump and its storage. One run publishes the database generation, its
+          plugin artifacts and the matched archive set on relay-archive-backup, or none of them, so a missing, changed
+          or oversized archive fails the whole run and the previous set stays. This fires 26 h 30 min after the last
+          successful run (a 26 h threshold, then 30 min pending), or 30 min after the success metric goes absent, not
+          when a run fails. Job success is not restore verification; the archive restore drill remains required.
     - alert: RelayControlMetricSchemaIncomplete
       expr: up{job="relay-control-plane"} == 1 unless on(job, instance) (count by(job, instance) (count by(__name__,
         job, instance) ({__name__=~"relay_control_(holder_reports_stale|holders_unreported|holder_journal_reports_missing|control_commands_unknown|permission_decisions_unknown|question_answers_unknown|router_credentials_unknown|router_installations_unknown|router_revocations_pending|router_escrow_cleanup_pending|holder_filesystem_reports_missing|holder_filesystems_near_capacity|holder_native_home_reports_missing|holder_native_home_reports_incomplete)",job="relay-control-plane"}))

@@ -231,6 +231,285 @@ data:
     await rm(stage, { recursive: true, force: true });
     execFileSync('sync');
     console.log('Pre-migration recovery generation verified: ' + proof.generation);
+  archive-rows.sh: |
+    #!/bin/sh
+    # The CronJob's agent_archives rows come from THIS pod's own published generation, never a live query.
+    # Credential-free: it only reads the dump volume and writes the shared /tmp for archive-set.mjs.
+    set -eu
+    umask 077
+    case "${POD_UID:-}" in ''|*[!a-zA-Z0-9-]*) echo 'Missing safe pod UID'; exit 1;; esac
+    OUT=/tmp/archive-rows
+    rm -rf "$OUT"
+    mkdir "$OUT"
+    set -- /dumps/20??????T??????Z-"$POD_UID"
+    if [ "$#" != 1 ] || [ ! -f "$1/COMPLETE" ]; then echo 'Expected exactly one completed generation for this pod'; exit 1; fi
+    GEN=$1
+    # The rows must come from the same bytes archive-set.mjs later copies and checks.
+    (cd "$GEN" && sha256sum -c SHA256SUMS >/dev/null) || { echo 'Generation checksum verification failed'; exit 1; }
+    pg_restore --data-only --table=agent_archives --file="$OUT/agent-archives.sql" "$GEN/relay.dump"
+    sha256sum "$GEN/relay.dump" | cut -d ' ' -f 1 > "$OUT/relay.dump.sha256"
+    basename "$GEN" > "$OUT/generation"
+    echo "Extracted agent_archives rows from $(basename "$GEN")"
+  archive-set.mjs: |
+    // The matched archive set (docs/runbooks/relay.md, "Archive sets"): this pod's database generation plus every
+    // archive file its `ready` rows name, verified and published with one rename on relay-archive-backup. It is
+    // credential-free and reads the dump and live archive volumes read-only. A missing file, a malformed COPY
+    // section, an unsafe storage id, a size, length or digest mismatch, or a set that would not fit beside the
+    // previous one fails the run before publication and leaves the previous set untouched.
+    import { constants } from 'node:fs';
+    import { lstat, mkdir, open, readFile, readdir, rename, rm, statfs } from 'node:fs/promises';
+    import { createHash } from 'node:crypto';
+    import { createGunzip } from 'node:zlib';
+    import { pipeline } from 'node:stream/promises';
+    import { Transform, Writable } from 'node:stream';
+    import { execFileSync } from 'node:child_process';
+    import { dirname, join } from 'node:path';
+
+    const uid = process.env.POD_UID ?? '';
+    if (!/^[a-zA-Z0-9-]+$/.test(uid)) throw Error('Missing safe pod UID');
+    const dumps = process.env.DUMP_ROOT ?? '/dumps';
+    const store = join(process.env.ARCHIVE_ROOT ?? '/agent-archives', 'store');
+    const sets = process.env.SET_ROOT ?? '/set';
+    const rowsDir = process.env.ROWS_DIR ?? '/tmp/archive-rows';
+    const margin = Number(process.env.SET_MARGIN_BYTES ?? 1024 ** 3);
+    if (!Number.isSafeInteger(margin) || margin < 0) throw Error('Invalid SET_MARGIN_BYTES');
+    const SET_NAME = /^20[0-9]{6}T[0-9]{6}Z-[a-zA-Z0-9-]+$/;
+    const STORAGE_ID = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/;
+    const UUID = /^[0-9a-fA-F]{8}-(?:[0-9a-fA-F]{4}-){3}[0-9a-fA-F]{12}$/;
+    const HEX64 = /^[0-9a-f]{64}$/;
+    const BYTES = /^[1-9][0-9]{0,14}$/;
+    const REQUIRED = ['tenant_id', 'id', 'storage_id', 'state', 'stored_bytes', 'stream_bytes', 'stream_sha256'];
+    const KEPT = ['tenant_id', 'id', 'worker_id', 'environment_id', 'installation_id', 'storage_id', 'reason', 'captured_at',
+      'stored_bytes', 'stream_bytes', 'stream_sha256'];
+    const STALE_STAGING_MS = 120 * 60000;
+    const stage = join(sets, '.staging-' + uid);
+
+    const decode = value => value.replace(/\\([0-7]{1,3}|x[0-9a-fA-F]{1,2}|.)/g, (_m, c) =>
+      /^[0-7]/.test(c) ? String.fromCharCode(parseInt(c, 8)) :
+      c[0] === 'x' ? String.fromCharCode(parseInt(c.slice(1), 16)) :
+      ({ b: '\b', f: '\f', n: '\n', r: '\r', t: '\t', v: '\v' }[c] ?? c));
+    const NOFOLLOW = constants.O_RDONLY | constants.O_NOFOLLOW | constants.O_NONBLOCK;
+    async function writeAll(file, part, position) {
+      for (let done = 0; done < part.length;) {
+        const { bytesWritten } = await file.write(part, done, part.length - done, position + done);
+        if (!bytesWritten) throw Error('Write made no progress');
+        done += bytesWritten;
+      }
+    }
+    async function durable(path, content) {
+      const file = await open(path, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+      try { await writeAll(file, Buffer.from(content), 0); await file.sync(); } finally { await file.close(); }
+    }
+    async function digest(path) {
+      const file = await open(path, NOFOLLOW);
+      try {
+        const hash = createHash('sha256');
+        for await (const part of file.createReadStream({ autoClose: false })) hash.update(part);
+        return hash.digest('hex');
+      } finally { await file.close(); }
+    }
+    // Exactly one `COPY public.agent_archives (...) FROM stdin;` section with every required column, complete rows
+    // and its terminator; anything else is a malformed extraction.
+    function parseRows(sql) {
+      let columns, inside = false, found = false;
+      const rows = [];
+      for (const line of sql.split('\n')) {
+        if (!inside && line.startsWith('COPY ')) {
+          if (!line.startsWith('COPY public.agent_archives (') || !line.endsWith(') FROM stdin;'))
+            throw Error('Unexpected COPY section');
+          if (found) throw Error('Duplicate archive COPY section');
+          found = inside = true;
+          columns = line.slice(line.indexOf('(') + 1, line.lastIndexOf(')')).split(', ').map(c => c.replace(/^"(.*)"$/, '$1'));
+          if (new Set(columns).size !== columns.length) throw Error('Duplicate archive COPY column');
+          for (const column of REQUIRED) if (!columns.includes(column)) throw Error('Archive COPY section lacks ' + column);
+          continue;
+        }
+        if (!inside) continue;
+        if (line === '\\.') { inside = false; continue; }
+        const fields = line.split('\t');
+        if (fields.length !== columns.length) throw Error('Invalid archive COPY row');
+        rows.push(Object.fromEntries(columns.map((key, i) => [key, fields[i] === '\\N' ? null : decode(fields[i])])));
+      }
+      if (!found || inside) throw Error('Incomplete archive COPY section');
+      return rows;
+    }
+    // The generation's own inventory, as rollout-publish.mjs checks it: fixed names plus the archived plugin hashes.
+    async function inventory(directory) {
+      const complete = (await readFile(join(directory, 'COMPLETE'), 'utf8')).trim();
+      const metadata = JSON.parse(await readFile(join(directory, 'recovery.json'), 'utf8'));
+      if (metadata.formatVersion !== 1 || metadata.createdAt !== complete || !Array.isArray(metadata.artifactHashes))
+        throw Error('Invalid database generation metadata');
+      const required = new Set(['relay.dump', 'relay.toc', 'recovery.json']);
+      for (const hash of metadata.artifactHashes) {
+        if (!HEX64.test(hash)) throw Error('Invalid database generation artifact hash');
+        required.add('plugins/' + hash + '/index.mjs');
+        required.add('plugins/' + hash + '/manifest.json');
+      }
+      const entries = [];
+      for (const line of (await readFile(join(directory, 'SHA256SUMS'), 'utf8')).trim().split('\n')) {
+        const match = /^([0-9a-f]{64})  (.+)$/.exec(line);
+        if (!match || !required.delete(match[2])) throw Error('Unexpected or duplicate database checksum entry');
+        entries.push({ file: match[2], sha256: match[1] });
+      }
+      if (required.size) throw Error('Database checksum inventory is incomplete');
+      return [...entries, { file: 'SHA256SUMS' }, { file: 'COMPLETE' }];
+    }
+    async function copyFile(source, target, expected) {
+      const input = await open(source, NOFOLLOW);
+      try {
+        const info = await input.stat();
+        if (!info.isFile()) throw Error('Unsafe database generation file');
+        await mkdir(dirname(target), { recursive: true, mode: 0o700 });
+        const output = await open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+        const hash = createHash('sha256');
+        let bytes = 0;
+        try {
+          for await (const part of input.createReadStream({ autoClose: false })) {
+            hash.update(part);
+            await writeAll(output, part, bytes);
+            bytes += part.length;
+          }
+          await output.sync();
+        } finally { await output.close(); }
+        const sha256 = hash.digest('hex');
+        if (expected && sha256 !== expected) throw Error('Database generation checksum mismatch: ' + source);
+        return sha256;
+      } finally { await input.close(); }
+    }
+    // Opens store/ready, else store/trash (a rotation in the gap moves the file there before cleanup), never following
+    // a symlink; copies it while checking the gzip size and the uncompressed length and SHA-256 against the row.
+    async function copyArchive(row, target) {
+      let input, source;
+      for (const area of ['ready', 'trash']) {
+        try {
+          input = await open(join(store, area, row.storage_id + '.tar.gz'), NOFOLLOW);
+          source = area;
+          break;
+        } catch (error) { if (error.code !== 'ENOENT') throw error; }
+      }
+      if (!input) throw Error('Archive file missing for ready row ' + row.storage_id);
+      const stored = Number(row.stored_bytes), streamed = Number(row.stream_bytes);
+      const fail = kind => Error('Archive ' + kind + ' mismatch: ' + row.storage_id + ' in ' + source);
+      try {
+        const info = await input.stat();
+        if (!info.isFile() || info.nlink !== 1 || info.uid !== process.getuid()) throw Error('Unsafe archive file ' + row.storage_id);
+        if (info.size !== stored) throw fail('size');
+        const output = await open(target, constants.O_WRONLY | constants.O_CREAT | constants.O_EXCL | constants.O_NOFOLLOW, 0o600);
+        const fileHash = createHash('sha256'), streamHash = createHash('sha256');
+        let bytes = 0, length = 0;
+        try {
+          await pipeline(
+            input.createReadStream({ autoClose: false }),
+            new Transform({ transform(part, _encoding, done) {
+              const at = bytes;
+              bytes += part.length;
+              if (bytes > stored) return done(fail('size'));
+              fileHash.update(part);
+              writeAll(output, part, at).then(() => done(null, part), done);
+            } }),
+            createGunzip(),
+            new Writable({ write(part, _encoding, done) {
+              length += part.length;
+              if (length > streamed) return done(fail('length'));
+              streamHash.update(part);
+              done();
+            } }),
+          ).catch(error => { throw String(error.code).startsWith('Z_') ? fail('gzip') : error; });
+          if (bytes !== stored) throw fail('size');
+          if (length !== streamed) throw fail('length');
+          if (streamHash.digest('hex') !== row.stream_sha256) throw fail('digest');
+          await output.utimes(info.atime, info.mtime);
+          await output.sync();
+        } finally { await output.close(); }
+        const sha256 = fileHash.digest('hex');
+        if (await digest(target) !== sha256) throw Error('Archive copy changed on the backup volume: ' + row.storage_id);
+        return { sha256, source, mtime: info.mtime.toISOString() };
+      } finally { await input.close(); }
+    }
+
+    let generation;
+    try {
+      generation = (await readFile(join(rowsDir, 'generation'), 'utf8')).trim();
+      if (!new RegExp('^20[0-9]{6}T[0-9]{6}Z-' + uid + '$').test(generation))
+        throw Error('The archive rows do not come from this pod\'s generation');
+      const dumpSha256 = (await readFile(join(rowsDir, 'relay.dump.sha256'), 'utf8')).trim();
+      if (!HEX64.test(dumpSha256)) throw Error('Invalid extracted dump digest');
+      const rows = parseRows(await readFile(join(rowsDir, 'agent-archives.sql'), 'utf8'));
+      const seen = new Set(), ready = [];
+      for (const row of rows) {
+        if (typeof row.storage_id !== 'string' || !STORAGE_ID.test(row.storage_id)) throw Error('Unsafe archive storage id');
+        if (seen.has(row.storage_id)) throw Error('Duplicate archive storage id');
+        seen.add(row.storage_id);
+        if (row.state !== 'ready') continue;
+        if (!UUID.test(row.tenant_id ?? '') || !UUID.test(row.id ?? '')) throw Error('Invalid archive identity');
+        for (const key of ['stored_bytes', 'stream_bytes'])
+          if (!BYTES.test(row[key] ?? '')) throw Error('Invalid archive ' + key);
+        if (!HEX64.test(row.stream_sha256 ?? '')) throw Error('Invalid archive stream_sha256');
+        ready.push(row);
+      }
+      ready.sort((a, b) => (a.storage_id < b.storage_id ? -1 : 1));
+      if (ready.length) {
+        for (const dir of [store, join(store, 'ready')]) {
+          const info = await lstat(dir);
+          if (!info.isDirectory() || info.isSymbolicLink()) throw Error('Unsafe archive store directory');
+        }
+        const trash = await lstat(join(store, 'trash')).catch(error => { if (error.code === 'ENOENT') return null; throw error; });
+        if (trash && (!trash.isDirectory() || trash.isSymbolicLink())) throw Error('Unsafe archive store directory');
+      }
+      const database = join(dumps, generation);
+      const files = await inventory(database);
+      const dbBytes = (await Promise.all(files.map(async f => (await lstat(join(database, f.file))).size))).reduce((a, b) => a + b, 0);
+      const archiveBytes = ready.reduce((sum, row) => sum + Number(row.stored_bytes), 0);
+      // A dead pod's staging tree is older than two Job deadlines; a live one (a manual Job) is never touched.
+      for (const entry of await readdir(sets, { withFileTypes: true })) {
+        if (!entry.name.startsWith('.staging-') || entry.name === '.staging-' + uid) continue;
+        if (Date.now() - (await lstat(join(sets, entry.name))).mtimeMs > STALE_STAGING_MS)
+          await rm(join(sets, entry.name), { recursive: true, force: true });
+      }
+      // The previous set stays in place until this one is published, so it must fit beside it.
+      const disk = await statfs(sets);
+      const free = disk.bavail * disk.bsize, need = archiveBytes + dbBytes + margin;
+      if (need > free)
+        throw Error('Refusing: the new set needs ' + need + ' bytes (archives ' + archiveBytes + ', database ' + dbBytes +
+          ', margin ' + margin + ') beside the previous set, and ' + free + ' are free. The previous set is kept');
+      await mkdir(stage, { mode: 0o700 });
+      await mkdir(join(stage, 'archives'), { mode: 0o700 });
+      const sums = [], archives = [], sources = { ready: 0, trash: 0 };
+      for (const row of ready) {
+        const file = 'archives/' + row.storage_id + '.tar.gz';
+        const copied = await copyArchive(row, join(stage, file));
+        sources[copied.source]++;
+        archives.push({ ...Object.fromEntries(KEPT.filter(k => k in row).map(k => [k, row[k]])), file, ...copied });
+        sums.push([file, copied.sha256]);
+      }
+      for (const entry of files) {
+        const sha256 = await copyFile(join(database, entry.file), join(stage, 'db', entry.file), entry.sha256);
+        if (entry.file === 'relay.dump' && sha256 !== dumpSha256) throw Error('The copied dump is not the one the rows came from');
+        sums.push(['db/' + entry.file, sha256]);
+      }
+      const createdAt = new Date().toISOString();
+      const manifest = { formatVersion: 1, createdAt, generation, dumpSha256, rows: rows.length, readyRows: ready.length,
+        storedBytes: archiveBytes, sources, archives };
+      await durable(join(stage, 'archives.json'), JSON.stringify(manifest, null, 2) + '\n');
+      sums.push(['archives.json', await digest(join(stage, 'archives.json'))]);
+      await durable(join(stage, 'SHA256SUMS'), sums.sort((a, b) => (a[0] < b[0] ? -1 : 1)).map(([f, s]) => s + '  ' + f).join('\n') + '\n');
+      await durable(join(stage, 'COMPLETE'), createdAt + '\n');
+      execFileSync('sync');
+      await rename(stage, join(sets, generation));
+      execFileSync('sync');
+      console.log('Published matched archive set ' + generation + ': ' + ready.length + ' archives, ' + archiveBytes +
+        ' bytes (ready ' + sources.ready + ', trash ' + sources.trash + '), ' + rows.length + ' rows');
+    } catch (error) {
+      await rm(stage, { recursive: true, force: true });
+      throw error;
+    }
+    // Only after publication: older sets go; a newer one (a concurrent manual Job) stays.
+    for (const entry of await readdir(sets, { withFileTypes: true })) {
+      if (entry.isDirectory() && SET_NAME.test(entry.name) && entry.name < generation) {
+        await rm(join(sets, entry.name), { recursive: true });
+        console.log('Removed the previous set ' + entry.name);
+      }
+    }
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -243,19 +522,23 @@ spec:
   schedule: 15 0 * * *
   timeZone: Etc/UTC
   concurrencyPolicy: Forbid
-  startingDeadlineSeconds: 3600
+  # The latest start is 00:45 and the Job's deadline is 60 minutes, so the archive set stops changing by 01:45,
+  # before Velero's 02:00 daily copies relay-archive-backup through the hub pod's backup-holder. A failed first
+  # attempt retries once (backoffLimit) inside the same deadline, with a fresh dump.
+  startingDeadlineSeconds: 1800
   successfulJobsHistoryLimit: 3
   failedJobsHistoryLimit: 3
   jobTemplate:
     spec:
       backoffLimit: 1
-      activeDeadlineSeconds: 1800
+      activeDeadlineSeconds: 3600
       template:
         metadata:
           labels:
             app: relay-backup
+          # The hub pod's backup-holder carries the dumps and the set to Velero; this Job's own mounts never go.
           annotations:
-            backup.velero.io/backup-volumes-excludes: dumps,artifacts
+            backup.velero.io/backup-volumes-excludes: dumps,artifacts,agent-archives,archive-backup
         spec:
           restartPolicy: Never
           automountServiceAccountToken: false
@@ -279,12 +562,14 @@ spec:
                   matchLabels:
                     app: relay
                 topologyKey: kubernetes.io/hostname
+          # The matched archive set (docs/runbooks/relay.md, "Archive sets"), after the three init containers below.
+          # Credential-free; the dump and live archive volumes are read-only here.
           containers:
-          - name: artifacts
+          - name: archives
             image: docker.io/library/node:22.23.5-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee
             command:
             - node
-            - /scripts/publish.mjs
+            - /scripts/archive-set.mjs
             securityContext:
               allowPrivilegeEscalation: false
               readOnlyRootFilesystem: true
@@ -306,11 +591,14 @@ spec:
             volumeMounts:
             - name: dumps
               mountPath: /dumps
+              readOnly: true
+            - name: agent-archives
+              mountPath: /agent-archives
+              readOnly: true
+            - name: archive-backup
+              mountPath: /set
             - name: scripts
               mountPath: /scripts
-              readOnly: true
-            - name: artifacts
-              mountPath: /artifacts
               readOnly: true
             - name: tmp
               mountPath: /tmp
@@ -326,6 +614,15 @@ spec:
           - name: artifacts
             persistentVolumeClaim:
               claimName: relay-data
+          - name: agent-archives
+            persistentVolumeClaim:
+              claimName: relay-agent-archives
+          - name: archive-backup
+            persistentVolumeClaim:
+              claimName: relay-archive-backup
+          # database and artifacts are unchanged (artifacts was the only container before the archive set): the
+          # relay-postgres-dumps generations stay database-only and keep serving rollouts. archive-rows then reads
+          # agent_archives from this pod's own generation.
           initContainers:
           - name: database
             image: docker.io/library/postgres:17.12-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
@@ -364,6 +661,72 @@ spec:
             volumeMounts:
             - name: dumps
               mountPath: /dumps
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          - name: artifacts
+            image: docker.io/library/node:22.23.5-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee
+            command:
+            - node
+            - /scripts/publish.mjs
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 100m
+                memory: 128Mi
+              limits:
+                cpu: '1'
+                memory: 512Mi
+            env:
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            volumeMounts:
+            - name: dumps
+              mountPath: /dumps
+            - name: scripts
+              mountPath: /scripts
+              readOnly: true
+            - name: artifacts
+              mountPath: /artifacts
+              readOnly: true
+            - name: tmp
+              mountPath: /tmp
+          - name: archive-rows
+            image: docker.io/library/postgres:17.12-alpine@sha256:f9cf3e1f0066f0eb0c48707d864f0ac5941e9ff454a072077d97a4d278d07d73
+            command:
+            - sh
+            - /scripts/archive-rows.sh
+            securityContext:
+              allowPrivilegeEscalation: false
+              readOnlyRootFilesystem: true
+              capabilities:
+                drop:
+                - ALL
+            resources:
+              requests:
+                cpu: 100m
+                memory: 128Mi
+              limits:
+                cpu: '1'
+                memory: 512Mi
+            env:
+            - name: POD_UID
+              valueFrom:
+                fieldRef:
+                  fieldPath: metadata.uid
+            volumeMounts:
+            - name: dumps
+              mountPath: /dumps
+              readOnly: true
             - name: scripts
               mountPath: /scripts
               readOnly: true

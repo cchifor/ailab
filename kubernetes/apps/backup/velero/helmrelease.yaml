@@ -217,7 +217,7 @@ spec:
           ttl: "168h" # 7 days
           defaultVolumesToFsBackup: true
           snapshotVolumes: false
-          resourcePolicy: { kind: configmap, name: velero-volume-policy } # skip emptyDirs — volume-policy.yaml
+          resourcePolicy: { kind: configmap, name: velero-volume-policy } # skip emptyDirs and labelled PVCs — volume-policy.yaml
           includedNamespaces: ["*"]
           # relay-budget-authority: the independent worker budget ledger must stay out of every app/cluster
           # backup (docs/runbooks/relay-worker-budget-authority.md, activation step 1). Its Flux Kustomization
@@ -242,7 +242,9 @@ spec:
           ttl: "720h" # 30 days
           defaultVolumesToFsBackup: true
           snapshotVolumes: false
-          resourcePolicy: { kind: configmap, name: velero-volume-policy } # skip emptyDirs — volume-policy.yaml
+          # The weekly's OWN policy: the daily's rules plus ailab.io/velero-skip=weekly (Relay's matched archive set,
+          # secret and kept 7 days, stays out of the 30-day chain). volume-policy.yaml.
+          resourcePolicy: { kind: configmap, name: velero-volume-policy-weekly }
           includedNamespaces: ["*"]
           # relay-budget-authority: the independent worker budget ledger must stay out of every app/cluster
           # backup (docs/runbooks/relay-worker-budget-authority.md, activation step 1). Its Flux Kustomization
