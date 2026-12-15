@@ -38,8 +38,10 @@
 # matched set on relay-archive-backup, written by relay-postgres-dump and copied by the daily
 # (docs/runbooks/relay.md, "Archive sets"). A PVC label, not a pod annotation, so no hub roll is needed.
 #
-# ailab.io/velero-skip=weekly, in the weekly policy only: relay-archive-backup. Archives are secret and
-# Relay keeps them 7 days; the daily (7-day TTL) carries the set, the weekly (30 days) must not.
+# ailab.io/velero-skip=weekly, in the weekly policy only: relay-archive-backup. Archives are secret. Relay keeps
+# each one 7 days after its agent's session ends. The daily carries the set with a 7-day TTL from the backup's
+# creation, so a deleted archive stays up to about 7 days in Velero (plus the off-site sync delay). The weekly
+# (30 days) must not carry it.
 apiVersion: v1
 kind: ConfigMap
 metadata:

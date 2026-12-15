@@ -125,11 +125,14 @@ spec:
         service: relay
       annotations:
         summary: Relay scheduled backup has no recent successful run
-        description: Inspect relay-postgres-dump and its storage. One run publishes the database generation, its
-          plugin artifacts and the matched archive set on relay-archive-backup, or none of them, so a missing, changed
-          or oversized archive fails the whole run and the previous set stays. This fires 26 h 30 min after the last
-          successful run (a 26 h threshold, then 30 min pending), or 30 min after the success metric goes absent, not
-          when a run fails. Job success is not restore verification; the archive restore drill remains required.
+        description: Inspect relay-postgres-dump and its storage. A run publishes twice, each with its own atomic
+          rename. First the database generation (dump, plugin artifacts, checksums) goes onto relay-postgres-dumps.
+          Then the matched archive set goes onto relay-archive-backup (its own copy of that generation plus the
+          archive files the generation's ready rows name). A failed archive step leaves the new generation published
+          and the previous set in place, so restore Saved work only from one set and its own db/. This tracks only
+          the CronJob's last successful run. It fires 26 h 30 min after it (a 26 h threshold, then 30 min pending),
+          or 30 min after the success metric goes absent, not when a run fails (KubeJobFailed does). Job success
+          is not restore verification; the archive restore drill remains required.
     - alert: RelayControlMetricSchemaIncomplete
       expr: up{job="relay-control-plane"} == 1 unless on(job, instance) (count by(job, instance) (count by(__name__,
         job, instance) ({__name__=~"relay_control_(holder_reports_stale|holders_unreported|holder_journal_reports_missing|control_commands_unknown|permission_decisions_unknown|question_answers_unknown|router_credentials_unknown|router_installations_unknown|router_revocations_pending|router_escrow_cleanup_pending|holder_filesystem_reports_missing|holder_filesystems_near_capacity|holder_native_home_reports_missing|holder_native_home_reports_incomplete)",job="relay-control-plane"}))

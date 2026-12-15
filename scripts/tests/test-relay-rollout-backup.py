@@ -136,6 +136,29 @@ with tempfile.TemporaryDirectory(prefix="relay-rollout-backup-") as temporary:
         for line in (matched / "SHA256SUMS").read_text().splitlines():
             digest, member = line.split("  ")
             assert hashlib.sha256((matched / member).read_bytes()).hexdigest() == digest, member
+        # One publisher at a time, under the pinned image's flock: a second run waits while another container holds
+        # the set root's lock, then finds this pod's set already published and changes nothing.
+        published = sorted(p.name for p in (temporary / "set").iterdir())
+        assert ".publish.lock" in published, published
+        docker("run", "-d", "--name", name + "-lock", "--network", "none", "--user", fixture_user, *restricted,
+               "-v", f"{temporary / 'set'}:/set", "-v", f"{temporary / 'tmp'}:/tmp", archive_set["image"],
+               "flock", "/set/.publish.lock", "sh", "-c", "touch /tmp/lock-held && sleep 5")
+        for _ in range(100):
+            if (temporary / "tmp" / "lock-held").exists():
+                break
+            time.sleep(0.1)
+        else:
+            raise RuntimeError("The lock holder did not take the lock")
+        started = time.monotonic()
+        second = docker("run", "--rm", "--network", "none", "--user", fixture_user, *restricted, "-v", f"{temporary / 'dumps'}:/dumps:ro",
+                        "-v", f"{temporary / 'agent-archives'}:/agent-archives:ro", "-v", f"{temporary / 'set'}:/set",
+                        "-v", f"{temporary / 'scripts'}:/scripts:ro", "-v", f"{temporary / 'tmp'}:/tmp", "-e", "POD_UID=rollout-test",
+                        archive_set["image"], *archive_set["command"])
+        waited, output = time.monotonic() - started, (second.stdout + second.stderr).decode()
+        assert waited >= 3, f"the second publisher did not wait for the lock ({waited:.1f} s)"
+        assert "getting lock took" in output and "is already published; nothing to do" in output, output
+        assert sorted(p.name for p in (temporary / "set").iterdir()) == published
+        docker("rm", "-f", name + "-lock", check=False)
         # Run the script-level corruption/retention/retry suite under the exact Node image too.
         gate_tests = ROOT / "scripts/tests/test-relay-backup.py"
         with tempfile.TemporaryDirectory(prefix="relay-node-wrapper-") as wrapper_dir:
@@ -145,7 +168,17 @@ with tempfile.TemporaryDirectory(prefix="relay-rollout-backup-") as temporary:
                                " -e ARCHIVE_ROOT -e SET_ROOT -e ROWS_DIR -e SET_MARGIN_BYTES " + artifacts["image"] + " node \"$@\"\n")
             wrapper.chmod(0o700)
             subprocess.run(["python3", str(gate_tests)], env={**os.environ, "RELAY_NODE_BIN": str(wrapper)}, check=True, timeout=600)
-        print("PASS: restricted pre-migration dump, artifact gate, checksum validation, real restore, matched archive set"
-              " and retry invariants")
     finally:
-        docker("rm", "-f", name, check=False)
+        docker("rm", "-f", name, name + "-lock", check=False)
+
+# The restore drill's own container sequence on its local fixture (tmpfs keepers, the credential handoff, Kopia's
+# restore, the set checks, PostgreSQL with the bootstrap roles from Git, pg_restore, the store/ready copy), under
+# the CronJob's pinned images. No cluster access and no network.
+drill = ROOT / "scripts/relay-archive-restore-drill.sh"
+kopia = next(line.split("=", 1)[1] for line in drill.read_text().splitlines() if line.startswith("KOPIA_IMAGE="))
+docker("pull", kopia, timeout=300)
+result = subprocess.run(["bash", str(drill), "--self-test"], capture_output=True, text=True, timeout=600,
+                        env={**os.environ, "DRILL_NODE_IMAGE": archive_set["image"], "DRILL_PG_IMAGE": archive_rows["image"]})
+assert result.returncode == 0 and "SELF-TEST PASSED" in result.stdout, (result.stdout + result.stderr)[-4000:]
+print("PASS: restricted pre-migration dump, artifact gate, checksum validation, real restore, matched archive set,"
+      " its lock and retry invariants, and the restore drill's self-test")

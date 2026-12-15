@@ -35,6 +35,49 @@ ARCHIVE_COLUMNS = [
     "replaces_archive_id", "begin_digest", "complete_digest", "summary", "created_at", "last_chunk_at", "completed_at",
     "settled_at", "deleted_at", "deleted_by", "seal_attempts", "next_seal_at",
 ]
+# Test-only preload (node --require) for archive-set.mjs. It replaces fs/promises functions, then re-syncs the ESM
+# bindings. CAPACITY > 0 makes statfs report a volume of CAPACITY bytes holding what is under the set root. KILL_AT
+# ends the run at one step, as an eviction or a node crash would:
+#   copy     the first archive file created in its staging tree
+#   publish  just before its staging tree is renamed to the set
+#   prune    just after that rename, before the previous set is removed
+#   delete   partway through deleting the previous set, after its rename to .trash-<name>
+FAULTS = r"""
+const fs = require('node:fs'), fsp = require('node:fs/promises'), path = require('node:path');
+const { syncBuiltinESMExports } = require('node:module');
+const CAPACITY = %(capacity)d, KILL_AT = %(kill_at)s, SET = /^20[0-9]{6}T[0-9]{6}Z-/;
+const sets = process.env.SET_ROOT;
+const used = dir => fs.readdirSync(dir, { withFileTypes: true }).reduce((sum, entry) => {
+  const item = path.join(dir, entry.name);
+  return sum + (entry.isDirectory() ? used(item) : entry.isFile() ? fs.lstatSync(item).size : 0);
+}, 0);
+// An immediate exit: no catch or finally runs, as with SIGKILL (which node cannot send itself as a container's PID 1).
+const die = () => process.exit(137);
+const original = { open: fsp.open, rename: fsp.rename, rm: fsp.rm };
+let published = false;
+if (CAPACITY) fsp.statfs = async () => ({ bsize: 1, bavail: Math.max(0, CAPACITY - used(sets)) });
+fsp.open = async (file, ...rest) => {
+  const handle = await original.open(file, ...rest);
+  if (KILL_AT === 'copy' && /\/\.staging-[^/]+\/archives\/[^/]+\.tar\.gz$/.test(String(file))) die();
+  return handle;
+};
+fsp.rename = async (from, to) => {
+  const publishing = path.basename(String(from)).startsWith('.staging-') && SET.test(path.basename(String(to)));
+  if (KILL_AT === 'publish' && publishing) die();
+  await original.rename(from, to);
+  if (publishing) published = true;
+  if (KILL_AT === 'prune' && publishing) die();
+};
+fsp.rm = async (target, options) => {
+  if (KILL_AT === 'delete' && published && path.basename(String(target)).startsWith('.trash-2')) {
+    fs.rmSync(path.join(String(target), 'COMPLETE'));
+    fs.rmSync(path.join(String(target), 'archives'), { recursive: true });
+    die();
+  }
+  return original.rm(target, options);
+};
+syncBuiltinESMExports();
+"""
 
 
 def canonical(value):
@@ -220,7 +263,9 @@ def sha256(data):
 
 class ArchiveSetTest(unittest.TestCase):
     """archive-set.mjs: one verified matched set per run, published with one rename; every failure keeps the
-    previous set byte for byte and leaves no staging tree."""
+    previous set byte for byte and leaves no staging tree, and a run killed at any step is healed by the next. The
+    CronJob runs the script under flock (one publisher at a time); these runs are sequential, and
+    test-relay-rollout-backup.py checks the lock itself under the pinned image."""
 
     def setUp(self):
         self.temp = tempfile.TemporaryDirectory(prefix="relay-archive-set-test-")
@@ -305,15 +350,20 @@ class ArchiveSetTest(unittest.TestCase):
         (self.rows_dir / "relay.dump.sha256").write_text(sha256((self.dumps / generation / "relay.dump").read_bytes()) + "\n")
         (self.rows_dir / "generation").write_text(generation + "\n")
 
-    def run_set(self, uid, **env):
-        return subprocess.run([NODE, str(self.script)], capture_output=True, text=True, env={
+    def run_set(self, uid, capacity=0, kill_at=None, **env):
+        preload = []
+        if capacity or kill_at:
+            faults = self.root / ("faults-" + uid + ".cjs")
+            faults.write_text(FAULTS % {"capacity": capacity, "kill_at": json.dumps(kill_at)})
+            preload = ["--require", str(faults)]
+        return subprocess.run([NODE, *preload, str(self.script)], capture_output=True, text=True, env={
             **os.environ, "POD_UID": uid, "DUMP_ROOT": str(self.dumps), "ARCHIVE_ROOT": str(self.store.parent),
             "SET_ROOT": str(self.sets), "ROWS_DIR": str(self.rows_dir), **env})
 
-    def capture(self, uid, sql=None, **env):
+    def capture(self, uid, sql=None, capacity=0, kill_at=None, **env):
         generation = self.generation(uid)
         self.extract(uid, generation, sql)
-        return generation, self.run_set(uid, **env)
+        return generation, self.run_set(uid, capacity, kill_at, **env)
 
     def published(self):
         return sorted(p.name for p in self.sets.iterdir() if (p / "COMPLETE").is_file() and not p.name.startswith("."))
@@ -346,12 +396,30 @@ class ArchiveSetTest(unittest.TestCase):
         self.assertEqual(self.tree(self.sets / previous), before)
         self.assertEqual([p.name for p in self.sets.iterdir() if p.name.startswith(".staging-")], [])
 
-    def baseline(self):
+    def baseline(self, size=8192):
         """A first published set, the 'previous set' every failure must keep."""
-        self.archive()
+        self.archive(size=size)
         previous, result = self.capture("first")
         self.assertEqual(result.returncode, 0, result.stderr)
         return previous, self.tree(self.sets / previous)
+
+    def entries(self):
+        return sorted(p.name for p in self.sets.iterdir())
+
+    def kill_then_retry(self, step):
+        """Kill a run at `step`, then retry on a volume that holds two sets but not three: the retry must finish what
+        the killed run left and publish, never block on it."""
+        previous, before = self.baseline(size=65536)
+        size = sum(p.stat().st_size for p in (self.sets / previous).rglob("*") if p.is_file())
+        killed, result = self.capture("killed", kill_at=step)
+        self.assertNotEqual(result.returncode, 0, step)
+        left = self.entries()
+        staged = sorted(str(p.relative_to(self.sets)) for p in self.sets.glob(".staging-killed/*"))
+        retried, result = self.capture("retry", capacity=int(2.5 * size), SET_MARGIN_BYTES="0")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.entries(), [retried, "lost+found"])
+        self.assertEqual(self.assert_verified(retried)["readyRows"], 1)
+        return previous, killed, left, staged, result.stdout
 
     def test_each_source_is_copied_verified_and_published_as_one_set(self):
         ready, ready_body = self.archive("ready")
@@ -483,28 +551,69 @@ class ArchiveSetTest(unittest.TestCase):
         self.assertIn("Database generation checksum mismatch", result.stderr)
         self.assert_kept(before, previous)
 
-    def test_interrupted_publication_then_retry(self):
+    def test_killed_mid_copy_then_retry(self):
+        previous, _, left, staged, log = self.kill_then_retry("copy")
+        self.assertEqual((left, staged), ([".staging-killed", previous, "lost+found"], [".staging-killed/archives"]))
+        self.assertIn("Removed .staging-killed, the staging tree of an interrupted run", log)
+
+    def test_killed_before_the_publish_rename_then_retry(self):
+        # A complete staging tree, about one set, beside the previous set: the retry only fits once it is gone.
+        previous, _, left, staged, log = self.kill_then_retry("publish")
+        self.assertEqual(left, [".staging-killed", previous, "lost+found"])
+        self.assertEqual(staged, [".staging-killed/" + n for n in ("COMPLETE", "SHA256SUMS", "archives", "archives.json", "db")])
+        self.assertIn("Removed .staging-killed, the staging tree of an interrupted run", log)
+
+    def test_killed_between_the_rename_and_the_prune_then_retry(self):
+        # Two complete sets on a volume with room for one more set's worth only: without the reconcile, the fit check
+        # would refuse every later run.
+        previous, killed, left, _, log = self.kill_then_retry("prune")
+        self.assertEqual(left, [previous, killed, "lost+found"])
+        self.assertIn("Removed the superseded set " + previous + " (kept " + killed + ")", log)
+        self.assertIn("Removed the previous set " + killed, log)
+
+    def test_killed_partway_through_deleting_the_previous_set_then_retry(self):
+        previous, killed, left, _, log = self.kill_then_retry("delete")
+        self.assertEqual(left, [".trash-" + previous, killed, "lost+found"])  # never a damaged set under its own name
+        self.assertIn("Removed .trash-" + previous + ", a deletion an interrupted run left", log)
+
+    def test_damaged_or_incomplete_newer_sets_are_removed_and_the_newest_usable_kept(self):
         previous, before = self.baseline()
-        # A run killed mid-copy leaves its staging tree: no COMPLETE, a truncated archive copy.
-        dead = self.sets / ".staging-killed"
-        (dead / "archives").mkdir(parents=True)
-        (dead / "archives" / (self.rows[0]["storage_id"] + ".tar.gz")).write_bytes(b"\x1f\x8b partial")
+        damaged = {
+            # The markers disagree: a copied set under another name.
+            "20991231T235959Z-renamed": lambda top: None,
+            # A listed archive is gone.
+            "20991231T235958Z-missing": lambda top: next((top / "archives").iterdir()).unlink(),
+            # No COMPLETE: never published.
+            "20991231T235957Z-incomplete": lambda top: (top / "COMPLETE").unlink(),
+        }
+        for name, damage in damaged.items():
+            shutil.copytree(self.sets / previous, self.sets / name)
+            if name != "20991231T235959Z-renamed":
+                manifest = json.loads((self.sets / name / "archives.json").read_text())
+                (self.sets / name / "archives.json").write_text(json.dumps({**manifest, "generation": name}))
+            damage(self.sets / name)
         self.archive("ready")
-        retried, result = self.capture("retry")
+        generation, result = self.capture("after-damage")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.published(), [retried])
-        self.assert_verified(retried)
-        self.assertTrue(dead.is_dir())  # it could still be a live manual Job's: younger than two deadlines
-        # A run killed after its rename but before the prune leaves two complete sets; the next run keeps only its own.
-        shutil.copytree(self.sets / retried, self.sets / previous)
-        old = time.time() - 3 * 3600
-        os.utime(dead, (old, old))
-        latest, result = self.capture("after")
+        for name in damaged:
+            self.assertIn("Removed " + name + ", an incomplete or damaged set", result.stdout)
+        self.assertIn("Removed the previous set " + previous, result.stdout)
+        self.assertEqual(self.entries(), [generation, "lost+found"])
+
+    def test_an_already_published_or_newer_set_ends_the_run_without_changes(self):
+        self.archive("ready")
+        older = self.generation("older")
+        newer, result = self.capture("newer")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(self.published(), [latest])
-        self.assertFalse(dead.exists())  # older than two Job deadlines: a dead pod's
-        self.assertEqual(sorted(p.name for p in self.sets.iterdir()), [latest, "lost+found"])  # pruned around it
-        self.assertEqual(self.assert_verified(latest)["readyRows"], 2)
+        before = self.tree(self.sets / newer)
+        result = self.run_set("newer")  # the same pod again
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("This pod's set " + newer + " is already published; nothing to do", result.stdout)
+        self.extract("older", older)  # a run whose dump is older than the published set
+        result = self.run_set("older")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("A newer set " + newer + " is already published; nothing to do", result.stdout)
+        self.assertEqual((self.entries(), self.tree(self.sets / newer)), ([newer, "lost+found"], before))
 
     def test_set_that_would_not_fit_beside_the_previous_one_is_refused(self):
         previous, before = self.baseline()
@@ -610,7 +719,9 @@ class RolloutWiringTest(unittest.TestCase):
         self.assertEqual(database["envFrom"], [{"secretRef": {"name": "relay-backup"}}])
         self.assertEqual(artifacts["command"], ["node", "/scripts/publish.mjs"])
         self.assertEqual(rows["command"], ["sh", "/scripts/archive-rows.sh"])
-        self.assertEqual(archives["command"], ["node", "/scripts/archive-set.mjs"])
+        # One publisher at a time: the kernel lock on the set volume's root, released when its holder dies.
+        self.assertEqual(archives["command"], ["flock", "--verbose", "--timeout", "1200", "--conflict-exit-code", "75",
+                                               "/set/.publish.lock", "node", "/scripts/archive-set.mjs"])
         self.assertEqual(rows["image"], database["image"])
         self.assertEqual(archives["image"], artifacts["image"])
         mounts = lambda c: {m["name"]: (m["mountPath"], m.get("readOnly", False)) for m in c["volumeMounts"]}

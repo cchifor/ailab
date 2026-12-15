@@ -256,6 +256,11 @@ data:
     // credential-free and reads the dump and live archive volumes read-only. A missing file, a malformed COPY
     // section, an unsafe storage id, a size, length or digest mismatch, or a set that would not fit beside the
     // previous one fails the run before publication and leaves the previous set untouched.
+    // It runs under flock on <set root>/.publish.lock (the CronJob's command), so no other publisher is live, and the
+    // kernel drops the lock when its holder dies. So it first finishes whatever an interrupted run left: trees under
+    // .trash-* and .staging-* go, the newest usable complete set stays, and every other set goes. Only then does it
+    // check the fit. A set is removed by renaming it to .trash-<name> first: a deletion that stops partway never
+    // leaves a damaged directory under a set's name.
     import { constants } from 'node:fs';
     import { lstat, mkdir, open, readFile, readdir, rename, rm, statfs } from 'node:fs/promises';
     import { createHash } from 'node:crypto';
@@ -281,7 +286,6 @@ data:
     const REQUIRED = ['tenant_id', 'id', 'storage_id', 'state', 'stored_bytes', 'stream_bytes', 'stream_sha256'];
     const KEPT = ['tenant_id', 'id', 'worker_id', 'environment_id', 'installation_id', 'storage_id', 'reason', 'captured_at',
       'stored_bytes', 'stream_bytes', 'stream_sha256'];
-    const STALE_STAGING_MS = 120 * 60000;
     const stage = join(sets, '.staging-' + uid);
 
     const decode = value => value.replace(/\\([0-7]{1,3}|x[0-9a-fA-F]{1,2}|.)/g, (_m, c) =>
@@ -426,10 +430,59 @@ data:
         return { sha256, source, mtime: info.mtime.toISOString() };
       } finally { await input.close(); }
     }
+    // A set worth keeping: COMPLETE, archives.json and SHA256SUMS agree, and every listed file is a regular file, each
+    // archive at its stored size. No hashing: the run that published it verified every byte before its rename.
+    async function usable(name) {
+      const top = join(sets, name);
+      try {
+        const complete = (await readFile(join(top, 'COMPLETE'), 'utf8')).trim();
+        const manifest = JSON.parse(await readFile(join(top, 'archives.json'), 'utf8'));
+        if (manifest.formatVersion !== 1 || manifest.generation !== name || manifest.createdAt !== complete ||
+            !Array.isArray(manifest.archives)) return false;
+        const listed = new Set();
+        for (const line of (await readFile(join(top, 'SHA256SUMS'), 'utf8')).trim().split('\n')) {
+          const match = /^[0-9a-f]{64}  (.+)$/.exec(line);
+          if (!match || listed.has(match[1]) || match[1].split('/').includes('..') ||
+              !(match[1] === 'archives.json' || /^(archives|db)\//.test(match[1]))) return false;
+          listed.add(match[1]);
+          if (!(await lstat(join(top, match[1]))).isFile()) return false;
+        }
+        for (const archive of manifest.archives)
+          if (!listed.has(archive.file) || (await lstat(join(top, archive.file))).size !== Number(archive.stored_bytes)) return false;
+        return listed.has('db/relay.dump') && listed.has('db/COMPLETE');
+      } catch (error) {
+        if (error instanceof SyntaxError || ['ENOENT', 'ENOTDIR', 'ELOOP'].includes(error.code)) return false;
+        throw error;
+      }
+    }
+    async function discard(name, message) {
+      const trash = join(sets, '.trash-' + name);
+      await rename(join(sets, name), trash);
+      await rm(trash, { recursive: true, force: true });
+      console.log(message);
+    }
+    // What an interrupted run can leave, cleaned before the fit check: a deletion that stopped (.trash-*), a copy that
+    // stopped (.staging-*; under the lock none is live), and sets beyond the newest usable one (a run stopped between
+    // its rename and its prune, or a damaged or incomplete set). Returns the set it keeps, if any.
+    async function reconcile() {
+      const entries = await readdir(sets, { withFileTypes: true });
+      for (const entry of entries.filter(e => e.name.startsWith('.trash-'))) {
+        await rm(join(sets, entry.name), { recursive: true, force: true });
+        console.log('Removed ' + entry.name + ', a deletion an interrupted run left');
+      }
+      for (const entry of entries.filter(e => e.name.startsWith('.staging-')))
+        await discard(entry.name, 'Removed ' + entry.name + ', the staging tree of an interrupted run');
+      let kept = null;
+      for (const name of entries.filter(e => e.isDirectory() && SET_NAME.test(e.name)).map(e => e.name).sort().reverse()) {
+        if (!kept && await usable(name)) kept = name;
+        else await discard(name, kept ? 'Removed the superseded set ' + name + ' (kept ' + kept + ')'
+          : 'Removed ' + name + ', an incomplete or damaged set');
+      }
+      return kept;
+    }
 
-    let generation;
-    try {
-      generation = (await readFile(join(rowsDir, 'generation'), 'utf8')).trim();
+    async function publish() {
+      const generation = (await readFile(join(rowsDir, 'generation'), 'utf8')).trim();
       if (!new RegExp('^20[0-9]{6}T[0-9]{6}Z-' + uid + '$').test(generation))
         throw Error('The archive rows do not come from this pod\'s generation');
       const dumpSha256 = (await readFile(join(rowsDir, 'relay.dump.sha256'), 'utf8')).trim();
@@ -460,18 +513,29 @@ data:
       const files = await inventory(database);
       const dbBytes = (await Promise.all(files.map(async f => (await lstat(join(database, f.file))).size))).reduce((a, b) => a + b, 0);
       const archiveBytes = ready.reduce((sum, row) => sum + Number(row.stored_bytes), 0);
-      // A dead pod's staging tree is older than two Job deadlines; a live one (a manual Job) is never touched.
-      for (const entry of await readdir(sets, { withFileTypes: true })) {
-        if (!entry.name.startsWith('.staging-') || entry.name === '.staging-' + uid) continue;
-        if (Date.now() - (await lstat(join(sets, entry.name))).mtimeMs > STALE_STAGING_MS)
-          await rm(join(sets, entry.name), { recursive: true, force: true });
+      const kept = await reconcile();
+      if (kept && kept >= generation) {
+        console.log((kept === generation ? 'This pod\'s set ' : 'A newer set ') + kept + ' is already published; nothing to do');
+        return;
       }
-      // The previous set stays in place until this one is published, so it must fit beside it.
+      // Only the kept set is left, and it stays until this one is published, so the new set must fit beside it.
       const disk = await statfs(sets);
       const free = disk.bavail * disk.bsize, need = archiveBytes + dbBytes + margin;
       if (need > free)
         throw Error('Refusing: the new set needs ' + need + ' bytes (archives ' + archiveBytes + ', database ' + dbBytes +
-          ', margin ' + margin + ') beside the previous set, and ' + free + ' are free. The previous set is kept');
+          ', margin ' + margin + ') beside the kept set ' + (kept ?? '(none)') + ', and ' + free + ' are free. The previous set is kept');
+      try {
+        await stageAndRename(generation, dumpSha256, rows, ready, files, database, archiveBytes);
+      } catch (error) {
+        await rm(stage, { recursive: true, force: true });
+        throw error;
+      }
+      // Only after publication: every other set goes (the reconcile left at most the previous one).
+      for (const entry of await readdir(sets, { withFileTypes: true }))
+        if (entry.isDirectory() && SET_NAME.test(entry.name) && entry.name !== generation)
+          await discard(entry.name, 'Removed the previous set ' + entry.name);
+    }
+    async function stageAndRename(generation, dumpSha256, rows, ready, files, database, archiveBytes) {
       await mkdir(stage, { mode: 0o700 });
       await mkdir(join(stage, 'archives'), { mode: 0o700 });
       const sums = [], archives = [], sources = { ready: 0, trash: 0 };
@@ -499,17 +563,8 @@ data:
       execFileSync('sync');
       console.log('Published matched archive set ' + generation + ': ' + ready.length + ' archives, ' + archiveBytes +
         ' bytes (ready ' + sources.ready + ', trash ' + sources.trash + '), ' + rows.length + ' rows');
-    } catch (error) {
-      await rm(stage, { recursive: true, force: true });
-      throw error;
     }
-    // Only after publication: older sets go; a newer one (a concurrent manual Job) stays.
-    for (const entry of await readdir(sets, { withFileTypes: true })) {
-      if (entry.isDirectory() && SET_NAME.test(entry.name) && entry.name < generation) {
-        await rm(join(sets, entry.name), { recursive: true });
-        console.log('Removed the previous set ' + entry.name);
-      }
-    }
+    await publish();
 ---
 apiVersion: batch/v1
 kind: CronJob
@@ -569,10 +624,21 @@ spec:
                 topologyKey: kubernetes.io/hostname
           # The matched archive set (docs/runbooks/relay.md, "Archive sets"), after the three init containers below.
           # Credential-free; the dump and live archive volumes are read-only here.
+          # One publisher at a time on the set volume: flock on its root's .publish.lock. Every publisher runs on the
+          # hub's node (the podAffinity above) against the same ext4 filesystem, and the kernel releases the lock when
+          # its holder dies, so a retry is never blocked by a killed run. A second publisher (a manual Job) waits up to
+          # 20 minutes, then exits 75 without changing anything.
           containers:
           - name: archives
             image: docker.io/library/node:22.23.5-bookworm-slim@sha256:e9f565d32859f0cbfb52125eafe8be39390f24dac302dc3cdf566e8ba3ab21ee
             command:
+            - flock
+            - --verbose
+            - --timeout
+            - '1200'
+            - --conflict-exit-code
+            - '75'
+            - /set/.publish.lock
             - node
             - /scripts/archive-set.mjs
             securityContext:

@@ -243,7 +243,7 @@ spec:
           defaultVolumesToFsBackup: true
           snapshotVolumes: false
           # The weekly's OWN policy: the daily's rules plus ailab.io/velero-skip=weekly (Relay's matched archive set,
-          # secret and kept 7 days, stays out of the 30-day chain). volume-policy.yaml.
+          # secret, stays out of the 30-day chain; only the daily's 7-day TTL carries it). volume-policy.yaml.
           resourcePolicy: { kind: configmap, name: velero-volume-policy-weekly }
           includedNamespaces: ["*"]
           # relay-budget-authority: the independent worker budget ledger must stay out of every app/cluster

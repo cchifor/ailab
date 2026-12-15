@@ -78,7 +78,7 @@ Each of the four Secret resources is encrypted as a separate SOPS document/file.
 
 ## Logical backups
 
-`relay-postgres-dump` runs at **00:15 UTC daily**, before Velero's 02:00 daily. The database init container writes a `pg_dump -Fc` archive and table of contents. A second, credential-free Node container extracts current and rollback plugin references from that exact archive (not a later live query), copies those source files from the read-only artifact volume, verifies each content hash against the archived manifest, and writes reconstructed manifests, `recovery.json`, checksums, and a `COMPLETE` marker. Only then is the whole generation atomically published. Missing, corrupt, or incompatible plugin files fail the generation. Only successful publication allows pruning; the newest seven completed generations remain. Failed writes keep previous backups. The same run then publishes the matched archive set ("Archive sets" below). The job starts by 00:45 (`startingDeadlineSeconds` 30 minutes), has a 60-minute deadline (`activeDeadlineSeconds`, one retry inside it), so it is finished by 01:45, and is colocated with Relay for its RWO claims. Artifact validation covers current and previous plugin versions; future artifact garbage collection must respect running backup readers, or backups will fail safely until retried.
+`relay-postgres-dump` runs at **00:15 UTC daily**, before Velero's 02:00 daily. The database init container writes a `pg_dump -Fc` archive and table of contents. A second, credential-free Node container extracts current and rollback plugin references from that exact archive (not a later live query), copies those source files from the read-only artifact volume, verifies each content hash against the archived manifest, and writes reconstructed manifests, `recovery.json`, checksums, and a `COMPLETE` marker. Only then is the whole generation atomically published. Missing, corrupt, or incompatible plugin files fail the generation. Only successful publication allows pruning; the newest seven completed generations remain. Failed writes keep previous backups. The same run then publishes the matched archive set ("Archive sets" below), as a second, separate publication: if that step fails, this generation stays published and the previous set stays. The job starts by 00:45 (`startingDeadlineSeconds` 30 minutes), has a 60-minute deadline (`activeDeadlineSeconds`, one retry inside it), so it is finished by 01:45, and is colocated with Relay for its RWO claims. Artifact validation covers current and previous plugin versions; future artifact garbage collection must respect running backup readers, or backups will fail safely until retried.
 
 Relay's `backup-holder` sidecar continuously mounts the dump volume read-only, without credentials, for Velero filesystem backup. Keeping the holder in Relay's pod ensures both RWO volumes relocate together after rescheduling. The live PostgreSQL `database` volume is explicitly excluded from filesystem copying; it is not a consistent backup. Restore uses one completed generation's logical dump and its own `plugins/` tree, the immutable release archive, and the SOPS secrets. A later independent filesystem snapshot of `relay-data` is not required to recover that generation. The roles/bootstrap configuration are recreated from Git; role passwords are not published in dumps.
 
@@ -115,22 +115,60 @@ Layout on `relay-archive-backup` (mounted at `/set` in the Job and `/archive-bac
   COMPLETE                     written last, before the rename
 ```
 
-A missing file (two rotations in the gap), a size, length or digest mismatch, a malformed or duplicated COPY
-section, an unsafe storage id, or a set that does not fit fails the run before publication, and the previous set
-stays untouched. The fit check needs the archives, the database and a 1 GiB margin free **beside** the previous
-set, which is removed only after the new one is published: 120 GiB holds two sets at one tenant's 48 GiB cap. With
-more Saved work than that (several tenants near their caps), the run refuses and keeps the previous set. A run
-stopped between its rename and the prune leaves two sets (the next run keeps only its own). A run killed mid-copy
-leaves `.staging-<pod uid>`, which the next run removes once it is older than two hours.
+Any of these fails the run before publication and leaves the previous set untouched:
 
-The holder mounts the volume read-only, so Velero's **daily** (02:00, 7 days, `velero-volume-policy`) copies the set,
-matching Relay's 7-day keep. The **weekly** (30 days) uses its own `velero-volume-policy-weekly`, which also skips
-`ailab.io/velero-skip: weekly`, so no archive stays in Velero past a week. Both skip the live archive and git volumes.
-`rclone-offsite` copies the Velero bucket to `gdrive-crypt` (an rclone crypt remote: contents, file and directory
-names are encrypted; the Kopia data is encrypted too). Deletions reach Drive, permanently (`--drive-use-trash=false`),
-on the first 04:00 sync after Velero expires the backup and Kopia maintenance (every 24 hours) deletes its data, so an
-archive outlives its week on Drive until then. A sync whose deletions would exceed 100 GiB aborts them
-(`--max-delete-size`) and fails its Job (`KubeJobFailed`).
+- a missing file (two rotations in the gap);
+- a size, length or digest mismatch;
+- a malformed or duplicated COPY section;
+- an unsafe storage id;
+- a set that does not fit.
+
+**Two publications, not one.** The database generation (on `relay-postgres-dumps`) and the matched set (on
+`relay-archive-backup`) are published separately, each atomic on its own volume (one directory's rename). A run that
+fails in the archive step leaves its new database generation published and the previous set in place. A Saved work
+restore therefore uses a set's own `db/`, never a newer `relay-postgres-dumps` generation.
+
+**Interrupted runs heal on the next run.**
+
+- One publisher works on the volume at a time. The `archives` container runs under `flock` on
+  `/set/.publish.lock`. The kernel releases the lock when its holder dies, so a retry never waits on a killed run. A
+  second publisher (a manual Job) waits up to 20 minutes, then exits 75 without changing anything.
+- Under the lock, a run first finishes what an interrupted run left:
+  - it deletes every `.trash-*` tree (a deletion that stopped) and every `.staging-*` tree (a copy that stopped);
+  - it keeps the newest complete set whose `COMPLETE`, `archives.json` and `SHA256SUMS` agree, and whose listed
+    files are all present at their sizes;
+  - it removes every other set: older ones, and newer damaged or incomplete ones.
+- Only then does it check the fit, so a run killed between its rename and its prune (two complete sets) can never
+  block the next one.
+- A set is removed by renaming it to `.trash-<name>` first, so a deletion that stops partway never leaves a damaged
+  directory under a set's name.
+- If this pod's set, or a newer one, is already published, the run ends there and succeeds.
+
+The fit check needs the archives, the database and a 1 GiB margin free **beside** the kept set, which is removed
+only after the new one is published. 120 GiB holds two sets at one tenant's 48 GiB cap. With more Saved work than
+that (several tenants near their caps), the run refuses and keeps the previous set.
+
+**Retention: three clocks, counted from different events.**
+
+- **Relay** keeps an archive for 7 days after its agent's session ends. Its retention sweep then deletes the row
+  and the file. The next nightly set no longer contains it, because a set holds what its own dump's `ready` rows
+  name.
+- **Velero's daily** (02:00, `velero-volume-policy`) copies the set through the holder, with a TTL of 7 days counted
+  from that backup's creation, not from the archive's age. So an archive Relay has deleted stays in the last daily
+  that captured it for **up to about 7 days after the deletion**.
+- **Off-site:** `rclone-offsite` copies the Velero bucket to `gdrive-crypt` (an rclone crypt remote that encrypts
+  contents, file names and directory names; the Kopia data is encrypted too). An expired backup's data leaves
+  Drive, permanently (`--drive-use-trash=false`), on the first 04:00 sync after Kopia maintenance (every 24 hours)
+  deletes it. That adds up to about two days. A sync whose deletions would exceed 100 GiB aborts them
+  (`--max-delete-size`) and fails its Job (`KubeJobFailed`).
+
+The **weekly** (30 days) uses its own `velero-volume-policy-weekly`, which also skips `ailab.io/velero-skip: weekly`,
+so no weekly holds the set. Both policies skip the live archive and git volumes. Weeklies taken before the
+matched-set change copied the live archive volume, and keep those copies until they expire, 30 days after creation.
+
+While publication keeps failing, the previous set stays, and every daily captures it again with a fresh 7-day TTL.
+Its archives, including any Relay has deleted since, then stay recoverable for 7 days after the last such daily.
+`RelayBackupScheduleStale` (below) flags the failing runs after 26 h 30 min.
 
 Archive RPO is one day: a restore returns Saved work as of the 00:15 dump. A failed run raises `KubeJobFailed`, and
 `RelayBackupScheduleStale` fires 26 h 30 min after the last success. Fix the cause, then create a Job from the
@@ -158,7 +196,22 @@ drill host, which needs `kubectl --context admin@ai` (it reads the Velero creden
 scripts/relay-archive-restore-drill.sh                      # dry run: read-only preflight and the plan
 scripts/relay-archive-restore-drill.sh --execute            # capture, then restore and prove
 scripts/relay-archive-restore-drill.sh --execute --from-backup velero-daily-<timestamp>   # no cluster writes
+scripts/relay-archive-restore-drill.sh --self-test          # local fixture only: no cluster, no network
 ```
+
+Each step runs in its own container. Docker's local driver unmounts a tmpfs volume, and drops its contents, when
+the last container using it exits. So a networkless keeper container holds each of the drill's tmpfs volumes
+(work, credentials, initdb) from its creation to cleanup. The credentials' keeper and volume go as soon as Kopia is
+done. `--self-test` runs the restore's container sequence on a tiny fixture with the CronJob's pinned images:
+
+- the keepers and the credential handoff;
+- Kopia restoring a snapshot of a fixture set volume from a local repository;
+- the set checks;
+- PostgreSQL with the bootstrap roles from Git;
+- `pg_restore` and the counts;
+- the `store/ready` copy.
+
+It stops before the hub, which needs a real Relay database. CI runs it in `test-relay-rollout-backup.py`.
 
 The drill:
 
@@ -169,9 +222,9 @@ The drill:
 3. Reads the S3 key and the Kopia repository password into a private tmpfs volume, never printed. It connects
    Kopia `--readonly` on a 10.251.x network (`DRILL_SUBNET`) and restores the snapshot to a tmpfs volume
    (`DRILL_TMPFS_SIZE`, default 16g), then removes the network and the credentials.
-4. Runs `sha256sum -c`, then PostgreSQL 17.12 with the bootstrap roles and `pg_restore` as `relay_migrator`. It
-   checks every table's row count against the dump, ownership, forced RLS and the runtime grants after migrate and
-   bootstrap.
+4. Runs `sha256sum -c` and checks that every archive kept uid 1000, mode 0600 and its recorded mtime. Then it runs
+   PostgreSQL 17.12 with the bootstrap roles and `pg_restore` as `relay_migrator`. It checks every table's row count
+   against the dump, ownership, forced RLS and the runtime grants after migrate and bootstrap.
 5. Copies the archives to `store/ready`, fences with a fresh `generation.json` and starts the pinned hub image
    networkless with `RELAY_AUTH_MODE=local` and a drill-only administrator token.
 
@@ -179,9 +232,11 @@ PROVEN (exit 0) means all of these:
 
 - every `archives.json` row is still `ready` after startup recovery and a retention sweep;
 - each download, after signing in locally, matches `SHA256SUMS`, and its gunzip SHA-256 equals `stream_sha256`;
-- a start with a wrong generation is refused.
+- a start with a wrong generation stops with the hub's own refusal, `Recovery generation unavailable or unfenced`
+  (`restore-fence.js`), not merely a nonzero exit.
 
-FAILED is exit 1. INCONCLUSIVE (exit 2) means the hub did not start without a network, or the set held no archive.
+FAILED is exit 1. INCONCLUSIVE (exit 2) means one of these: the hub did not start without a network; the hub with
+a wrong generation stopped without that refusal; or the set held no archive.
 Every local container, volume and network is removed on exit. Record each run here with the date, backup, set,
 archive count and result. **Drill record:** not yet run. The first run follows the first scheduled set after the
 matched-set change merges.
