@@ -387,6 +387,11 @@ sp-backup-check:
 sp-backup recipient:
     bash scripts/specpulse-backup.sh backup {{quote(recipient)}}
 
+# Ciphertext to the dedicated bucket (bucket-scoped uploader key on the clipboard: access key id, newline, secret), then start
+# the unscheduled off-site leg as printed. Drive read-back with an independent rclone config follows.
+sp-backup-upload stamp:
+    bash scripts/specpulse-backup.sh upload {{quote(stamp)}}
+
 sp-backup-readback stamp manifest_sha256:
     bash scripts/specpulse-backup.sh readback {{quote(stamp)}} {{quote(manifest_sha256)}}
 
@@ -399,3 +404,7 @@ sp-restore-drill stamp manifest_sha256:
 # Removes the drill namespace and reports (never deletes) any PV it left.
 sp-restore-drill-down:
     bash scripts/specpulse-backup.sh drill-down
+
+# Local Docker rehearsal with fault injection (no cluster, no key, no Drive).
+sp-backup-rehearsal:
+    bash scripts/tests/specpulse-backup-rehearsal.sh
