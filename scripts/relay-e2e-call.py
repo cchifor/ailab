@@ -43,7 +43,23 @@ OPs (the allowlist; nothing else is reachable). The installation, channel and ag
                                         name, running flag and sessions (state active/ended, times), per ready archive
                                         its id, reason, capture time and sizes, and its git repository's size and push
                                         times. Ids, names, states, times and sizes only: never a download URL, token
-                                        or file content (the archive/bundle downloads are not reachable from here)
+                                        or file content (the git bundle download is not reachable from here; one
+                                        archive is, through download-archive only)
+    download-archive CLUSTER ARCHIVE --tar-sha256 HEX --until EPOCH
+                                        ONE ready archive that saved-work lists for the pinned installation (else
+                                        nothing is requested): GET /api/clusters/agents/WORKER/archives/ARCHIVE/download
+                                        (admin; v0.23.0 agent-archives/admin.ts), streamed in 1 MiB reads into
+                                        OUT_DIR/DOWNLOAD_PART (created O_EXCL, 0600; the caller mounts a fresh empty
+                                        directory there). The hub sends the sealed .tar.gz (application/gzip,
+                                        Content-Length = storedBytes) and no digest; its row's stream_sha256 is the
+                                        sha256 of the uncompressed tar, so the stream is inflated as it arrives and
+                                        checked against storedBytes, streamBytes and HEX (the caller reads it from the
+                                        row). EPOCH is the absolute time the transfer must end by (the caller derives
+                                        it from the window's deadline); a SIGALRM ends it there even mid-read, and
+                                        each socket wait is capped at the time left. With less than
+                                        DOWNLOAD_MIN_START_S left after sign-in and the listing nothing is requested.
+                                        Any failure deletes the file. Output: ids, byte counts, the file's sha256 and
+                                        the outcome; never the URL, a cookie or content
     stop-agent CLUSTER WORKER --operation-id UUID [--wait-s N]
                                         POST /api/clusters/agents/WORKER/stop {operationId}: the console's
                                         Agents > More > Stop (v0.22.2 web/src/clusters/clusters-api.ts clusterAgentAction
@@ -69,12 +85,19 @@ Output: one JSON object on stdout (IDs, names, states, failure codes; never cook
 from __future__ import annotations
 
 import argparse
+import hashlib
+import http.client
 import importlib.util
 import json
+import os
 import re
+import signal
 import sys
 import time
+import urllib.error
+import urllib.request
 import uuid
+import zlib
 from pathlib import Path
 
 INSTALLATIONS = {  # the only clusters a window may use (scripts/relay-e2e-window.py --cluster)
@@ -109,6 +132,15 @@ RESTORE_REFUSALS = ("restore_source_running", "restore_source_starting", "restor
 SAVED_PAGES = 10  # pages of up to 200 source agents
 DONE_JOB = ("running", "failed", "cancelled")
 POLL_S = 10
+UA = "relay-e2e-call/1 (ailab e2e validation window)"
+SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+OUT_DIR = "/out"  # download-archive's only writable path: relay-e2e-window.py mounts a fresh empty directory here
+DOWNLOAD_PART = "archive.part"  # relay-e2e-window.py ARCHIVE_PART
+DOWNLOAD_CHUNK = 1 << 20  # one read, and the most one inflate step may produce: memory stays bounded
+DOWNLOAD_STALL_S = 60  # one socket read may wait this long (the hub itself cuts a reader below 64 KiB/s per 30 s)
+DOWNLOAD_MAX_S = 1800  # relay-e2e-window.py DOWNLOAD_S: the whole transfer, at most
+DOWNLOAD_MIN_START_S = 60  # less than this left before --until once signed in and listed: the GET is not sent
+CLOCK_SKEW_S = 60  # --until may lie this much further away than DOWNLOAD_MAX_S (host and container clocks)
 
 
 def _admin_call():
@@ -117,7 +149,7 @@ def _admin_call():
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
     m.EXPECTED_NAME = EXPECTED_NAME  # login() checks /api/auth/me against this name and role admin
-    m.UA = "relay-e2e-call/1 (ailab e2e validation window)"
+    m.UA = UA
     return m
 
 
@@ -381,6 +413,238 @@ def saved_work(c, installation: str) -> tuple[int, dict]:
     return 0, {"op": "saved-work", "status": 200, "sources": rows, "truncated": True}
 
 
+def find_archive(c, installation: str, archive_id: str) -> tuple[dict | None, dict]:
+    """The archive as the pinned installation's saved work lists it: its worker and sizes (or None), and the listing.
+    The hub lists only `ready` archives of live sessions of that installation, so an archive of any other
+    installation (the owner's agents included), an unready one and an expired one are never found."""
+    _, listing = saved_work(c, installation)
+    for src in listing.get("sources") or []:
+        for s in src.get("sessions") or []:
+            for a in s.get("archives") or []:
+                if isinstance(a, dict) and a.get("id") == archive_id:
+                    return {"workerId": src.get("workerId"), "storedBytes": a.get("storedBytes"),
+                            "streamBytes": a.get("streamBytes")}, listing
+    return None, listing
+
+
+def _count(v) -> int | None:
+    return v if isinstance(v, int) and not isinstance(v, bool) and v > 0 else None
+
+
+class _Stop(Exception):
+    """A transfer that ended before it verified: the outcome."""
+
+
+class _Alarm(BaseException):
+    """SIGALRM at --until, raised from whatever the main thread is blocked in. A blocking recv included: an exception
+    from the handler ends PEP 475's retry. A BaseException, so no library `except Exception` can swallow it."""
+
+
+def _arm(until: float):
+    """A one-shot SIGALRM at the absolute time `until` (main thread only). Returns the idempotent disarm function. The
+    handler raises only while armed, and only once, so a signal that lands while disarming cannot escape."""
+    armed = [True]
+
+    def on_alarm(_signum, _frame):
+        if armed[0]:
+            armed[0] = False
+            raise _Alarm()
+    old = signal.signal(signal.SIGALRM, on_alarm)
+    signal.setitimer(signal.ITIMER_REAL, max(0.001, until - time.time()))
+
+    def disarm() -> None:
+        armed[0] = False
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        signal.signal(signal.SIGALRM, old)
+    return disarm
+
+
+def _open_download(c, worker: str, archive_id: str, timeout: float = DOWNLOAD_STALL_S):
+    """The download GET on the signed-in session (its in-memory cookie jar; redirects are not followed). Returns the
+    response, or the HTTPError (also a response) for any other status. The URL never leaves this function."""
+    req = urllib.request.Request(f"{c.relay}/api/clusters/agents/{worker}/archives/{archive_id}/download",
+                                 method="GET", headers={"User-Agent": UA, "Accept": "application/gzip",
+                                                        "Accept-Encoding": "identity"})
+    try:
+        return c.opener.open(req, timeout=timeout)
+    except urllib.error.HTTPError as e:
+        return e
+
+
+def _sock_timeout(r):
+    """The response socket's settimeout (http.client's r.fp.raw._sock), so each read can be capped at the time left;
+    None where it is not reachable (the SIGALRM still bounds the transfer)."""
+    return getattr(getattr(getattr(getattr(r, "fp", None), "raw", None), "_sock", None), "settimeout", None)
+
+
+def _transfer(r, f, stored: int, stream: int, tar_sha256: str, deadline: float,
+              limit=None) -> tuple[str, int, str | None, int]:
+    """Copies the response body into f in DOWNLOAD_CHUNK reads, hashing it and inflating it as it arrives (never the
+    whole archive in memory). Returns (outcome, bytes received, the sha256 of the bytes written, tar bytes). Only
+    'verified' means exactly `stored` bytes arrived and inflate to exactly `stream` bytes with sha256 tar_sha256.
+    limit (the socket's settimeout) caps each socket wait at min(DOWNLOAD_STALL_S, the time left); a read that blocks
+    past the deadline anyway (a trickle) is ended by the caller's SIGALRM: outcome timeout."""
+    gz, tar = hashlib.sha256(), hashlib.sha256()
+    inflate = zlib.decompressobj(16 + zlib.MAX_WBITS)  # gzip framing only
+    n = {"got": 0, "tar": 0}
+
+    def inflated(data: bytes) -> None:
+        while True:
+            if inflate.eof:
+                if data or inflate.unused_data:
+                    raise _Stop("trailing-data")
+                return
+            piece = inflate.decompress(data, DOWNLOAD_CHUNK)
+            n["tar"] += len(piece)
+            if n["tar"] > stream:
+                raise _Stop("tar-too-long")
+            tar.update(piece)
+            data = inflate.unconsumed_tail
+            if not data and len(piece) < DOWNLOAD_CHUNK:
+                return  # output not capped by max_length: nothing is pending inside the inflater
+
+    try:
+        while True:
+            left = deadline - time.monotonic()
+            if left <= 0:
+                raise _Stop("timeout")
+            capped = left < DOWNLOAD_STALL_S
+            if limit is not None:
+                try:
+                    limit(min(DOWNLOAD_STALL_S, left))
+                except OSError:
+                    pass
+            try:
+                chunk = r.read(DOWNLOAD_CHUNK)
+            except TimeoutError:  # socket.timeout: a stall, or the deadline when that was the cap
+                raise _Stop("timeout" if capped and limit is not None else "truncated")
+            except (OSError, http.client.HTTPException):  # a reset, a read stalled past DOWNLOAD_STALL_S
+                raise _Stop("truncated")
+            if not chunk:
+                break
+            n["got"] += len(chunk)
+            if n["got"] > stored:
+                raise _Stop("too-long")
+            try:
+                f.write(chunk)
+            except OSError:
+                raise _Stop("write-failed")
+            gz.update(chunk)
+            inflated(chunk)
+        if n["got"] < stored:
+            raise _Stop("truncated")  # the connection ended early (http.client returns b"" short of Content-Length)
+        inflated(b"")
+        if not inflate.eof:
+            raise _Stop("corrupt")  # every byte arrived, but the gzip stream does not end
+        if n["tar"] != stream:
+            raise _Stop("tar-size-mismatch")
+        if tar.hexdigest() != tar_sha256:
+            raise _Stop("digest-mismatch")
+    except _Stop as e:
+        return str(e), n["got"], None, n["tar"]
+    except _Alarm:
+        return "timeout", n["got"], None, n["tar"]
+    except zlib.error:
+        return "corrupt", n["got"], None, n["tar"]
+    return "verified", n["got"], gz.hexdigest(), n["tar"]
+
+
+def _fetch(c, worker: str, archive_id: str, f, stored: int, stream: int, tar_sha256: str, deadline: float,
+           out: dict) -> tuple[str, int, str | None, int]:
+    """The GET, its status and headers, then the transfer into f. Runs under the caller's SIGALRM."""
+    left = deadline - time.monotonic()
+    try:
+        r = _open_download(c, worker, archive_id, timeout=max(0.001, min(DOWNLOAD_STALL_S, left)))
+    except (OSError, http.client.HTTPException) as e:  # URLError is an OSError
+        timed = isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError)
+        return ("timeout" if timed and left < DOWNLOAD_STALL_S else "unreachable"), 0, None, 0
+    try:
+        st = r.code if isinstance(r, urllib.error.HTTPError) else r.status
+        out["status"] = st
+        if st != 200:
+            try:
+                out["error"] = _error(json.loads(r.read(4096)))
+            except (ValueError, OSError, http.client.HTTPException):
+                out["error"] = None
+            return ("busy" if st == 429 else "refused"), 0, None, 0  # 429: the hub's two-admin download cap
+        if r.headers.get_content_type() != "application/gzip":
+            return "not-gzip", 0, None, 0
+        if (r.headers.get("Content-Encoding") or "identity").strip().lower() != "identity":
+            return "encoded", 0, None, 0
+        if r.headers.get("Content-Length") != str(stored):
+            return "size-mismatch", 0, None, 0  # nothing read: the hub would send another size than it lists
+        return _transfer(r, f, stored, stream, tar_sha256, deadline, _sock_timeout(r))
+    finally:
+        r.close()
+
+
+def download_archive(c, installation: str, archive_id: str, tar_sha256: str, until: float,
+                     out_dir: str = OUT_DIR) -> tuple[int, dict]:
+    """ONE archive the pinned installation lists, streamed to out_dir/DOWNLOAD_PART (O_EXCL, 0600), ending by the
+    absolute time `until` (epoch seconds). Nothing is requested for an archive the listing does not show, nor with
+    less than DOWNLOAD_MIN_START_S left once the listing is done. Any outcome but 'verified' deletes the file."""
+    out = {"op": "download-archive", "archiveId": archive_id}
+    found, listing = find_archive(c, installation, archive_id)
+    if found is None:
+        out.update(outcome="not-listed", listStatus=listing.get("status"), error=listing.get("error"))
+        return 1, out
+    worker, stored, stream = found["workerId"], _count(found["storedBytes"]), _count(found["streamBytes"])
+    if not isinstance(worker, str) or not UUID_RE.match(worker) or stored is None or stream is None:
+        out["outcome"] = "listing-malformed"
+        return 1, out
+    out.update(workerId=worker, storedBytes=stored, streamBytes=stream)
+    # Measured now, after sign-in and the listing: their time comes out of the transfer's, not the window's margin.
+    left = until - time.time()
+    if left < DOWNLOAD_MIN_START_S:
+        out["outcome"] = "too-late"
+        return 1, out
+    deadline = time.monotonic() + left
+    part = os.path.join(out_dir, DOWNLOAD_PART)
+    outcome, got, sha, tar_bytes = "write-failed", 0, None, 0
+    try:
+        # never an existing file, never through a link; 0600 from the first byte
+        fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except FileExistsError:
+        out["outcome"] = "exists"  # not ours: left alone
+        return 1, out
+    except OSError:
+        out["outcome"] = "write-failed"
+        return 1, out
+    try:
+        with os.fdopen(fd, "wb") as f:
+            try:  # the umask can only narrow 0600; make it exact where the mount supports it
+                os.fchmod(f.fileno(), 0o600)
+            except (AttributeError, OSError):  # e.g. a Docker Desktop bind mount of a Windows folder
+                pass
+            try:
+                disarm = _arm(until)  # the container itself stops at --until; the host's removal is the backstop
+            except (AttributeError, ValueError, OSError):  # no SIGALRM here, or not the main thread: fail closed
+                outcome = "no-alarm"
+            else:
+                try:
+                    try:
+                        outcome, got, sha, tar_bytes = _fetch(c, worker, archive_id, f, stored, stream, tar_sha256,
+                                                              deadline, out)
+                    finally:
+                        disarm()  # before the fsync here and the host's verification and publication
+                except _Alarm:  # it fired outside _transfer's own handling (the GET, the headers, the close)
+                    disarm()
+                    outcome, sha = "timeout", None
+            if outcome == "verified":
+                f.flush()
+                os.fsync(f.fileno())
+    except OSError:
+        outcome, sha = "write-failed", None
+    finally:
+        if outcome != "verified":
+            try:
+                os.unlink(part)
+            except FileNotFoundError:
+                pass
+    out.update(outcome=outcome, bytes=got, tarBytes=tar_bytes, sha256=sha if outcome == "verified" else None)
+    return (0 if outcome == "verified" else 1), out
+
+
 def _agent_row(c, installation: str, worker: str):
     st, agents = c.api("GET", f"/api/clusters/{installation}/agents")
     return st, next((r for r in items(agents) if r.get("workerId") == worker), None)
@@ -462,6 +726,12 @@ def main() -> int:
     a6.add_argument("worker")
     a6.add_argument("--operation-id", required=True)
     a6.add_argument("--wait-s", type=int, default=300)
+    a7 = sub.add_parser("download-archive")
+    a7.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    a7.add_argument("archive")
+    a7.add_argument("--tar-sha256", required=True, help="the archive row's stream_sha256 (the uncompressed tar's)")
+    a7.add_argument("--until", type=int, required=True, metavar="EPOCH",
+                    help="the absolute time (epoch seconds) the transfer must end by")
     a3 = sub.add_parser("slot-access")
     a3.add_argument("cluster", choices=sorted(INSTALLATIONS))
     a3.add_argument("slot", type=int, choices=list(AGENT_SLOTS))
@@ -486,11 +756,19 @@ def main() -> int:
         p.error("--expect-version must look like 0.22.1")
     if getattr(a, "max_lifetime_s", None) is not None and not 300 <= a.max_lifetime_s <= 604_800:
         p.error("--max-lifetime-s must be 300..604800")
-    for v in (getattr(a, "operation_id", None), getattr(a, "worker", None), getattr(a, "restore_from", None)):
+    for v in (getattr(a, "operation_id", None), getattr(a, "worker", None), getattr(a, "restore_from", None),
+              getattr(a, "archive", None)):
         if v is not None and not UUID_RE.match(v):
             p.error("IDs must be lowercase UUIDs")
     if not 0 <= getattr(a, "wait_s", 0) <= 900:
         p.error("--wait-s must be 0..900")
+    if a.op == "download-archive":
+        if not SHA256_RE.match(a.tar_sha256):
+            p.error("--tar-sha256 must be 64 lowercase hex digits")
+        if not 0 < a.until - time.time() <= DOWNLOAD_MAX_S + CLOCK_SKEW_S:
+            p.error(f"--until must be in the next {DOWNLOAD_MAX_S + CLOCK_SKEW_S} s")
+        if not os.path.isdir(OUT_DIR):
+            p.error(f"download-archive writes only into {OUT_DIR}, which is not mounted")
     password = sys.stdin.readline().rstrip("\r\n")
     if not password:
         p.error("password expected on stdin")
@@ -513,6 +791,8 @@ def main() -> int:
             rc, out = add_agent(c, INSTALLATIONS[a.cluster], a.operation_id, a.wait_s, a.slot, a.restore_from)
         elif a.op == "saved-work":
             rc, out = saved_work(c, INSTALLATIONS[a.cluster])
+        elif a.op == "download-archive":
+            rc, out = download_archive(c, INSTALLATIONS[a.cluster], a.archive, a.tar_sha256, a.until)
         elif a.op == "stop-agent":
             rc, out = stop_agent(c, INSTALLATIONS[a.cluster], a.worker, a.operation_id, a.wait_s)
         elif a.op == "slot-access":
