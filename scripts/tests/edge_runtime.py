@@ -1186,6 +1186,36 @@ def invalid_total(fx):
     return int(m.group(1)) if m else -1
 
 
+def full_pass(fx, seconds=30):
+    """True once the reloader has finished a pass that BEGAN after this call: its heartbeat (written after every
+    pass, at least RELOAD_INTERVAL apart) has changed twice. The pass under way may have begun before the call, and
+    read what the call meant to change; the next one cannot have. An unreadable metrics file is not a change."""
+    beats = set()
+
+    def two_more():
+        m = re.search(r"^edge_cert_reloader_heartbeat_seconds (\d+)$", reloader_metrics(fx), re.M)
+        if m:
+            beats.add(m.group(1))
+        return len(beats) >= 3
+
+    return wait_for(two_more, seconds)
+
+
+def settled_invalid(fx, seconds=60):
+    """edge_cert_invalid_total once it is unchanged across a full reloader pass (None if it never settles): a pass
+    that read a pair before the test changed it counts it late, and a slow mount shows the change late. An unreadable
+    counter (-1: the metrics file mid-write) is not a reading, so two of them are not a stable value."""
+    deadline = time.monotonic() + seconds
+    while time.monotonic() < deadline:
+        before = invalid_total(fx)
+        if before < 0:
+            time.sleep(0.5)
+            continue
+        if full_pass(fx) and invalid_total(fx) == before:
+            return before
+    return None
+
+
 def remove_pair(fx, cert):
     """The Secret deleted, or never created (an optional mount): an empty directory."""
     for f in ("tls.crt", "tls.key"):
@@ -1277,13 +1307,15 @@ def check_reloader(fx, reg):
                           f"(want {kept[:12]})")
         # 3. its Secret gone: the same, and the absence is not an invalid pair
         remove_pair(fx, cert)
-        time.sleep(3)  # let a pass that read the broken pair before the removal finish counting it
-        invalid = re.search(r"^edge_cert_invalid_total (\d+)$", reloader_metrics(fx), re.M).group(1)
+        invalid = settled_invalid(fx)  # not a fixed wait: a pass that read the broken pair may still count it
         w2 = renew(fx, "edge-wildcard", f"while-{cert}-missing")
         failures += check(f"a wildcard renewal is served while the {cert} pair is missing",
-                          wait_for(lambda: served_fingerprint() == w2) and wait_for(lambda: gauge(fx, "edge-wildcard", 0))
+                          invalid is not None
+                          and wait_for(lambda: served_fingerprint() == w2) and wait_for(lambda: gauge(fx, "edge-wildcard", 0))
                           and all(served_fingerprint(n) == kept for n in names) and gauge(fx, cert, 1)
-                          and f"edge_cert_invalid_total {invalid}\n" in reloader_metrics(fx))
+                          and f"edge_cert_invalid_total {invalid}\n" in reloader_metrics(fx),
+                          f"invalid {invalid} -> {invalid_total(fx)}, "
+                          f"wildcard {served_fingerprint()[:12]} (want {w2[:12]})")
         # 4. Caddy restarts (a liveness kill: the pod's emptyDirs survive) with the Secret still missing: it starts
         #    on the staged copy, the site active, and the wildcard as mounted
         docker("restart", "-t", "2", f"{P}-proxy")
