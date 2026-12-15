@@ -74,7 +74,8 @@ class BuildConfTests(unittest.TestCase):
         self.m.OUT, self.m.FINAL = str(tmp / "out" / "rclone.conf.unverified"), str(tmp / "out" / "rclone.conf")
         self.m.ESCROW = str(tmp / "escrow")
         (tmp / "escrow").write_text("# escrow\ncrypt_password: %s\r\ncrypt_salt = '%s'\n" % (PW, SALT))
-        self.m.obscure = lambda v: "OBSCURED-" + base64.urlsafe_b64encode(v[::-1].encode()).decode()
+        # like rclone's (base64url without padding)
+        self.m.obscure = lambda v: "OBSCURED-" + base64.urlsafe_b64encode(v[::-1].encode()).decode().rstrip("=")
 
     def run_main(self, stdin, fn=None):
         with unittest.mock.patch("sys.stdin", io.StringIO(stdin)):
@@ -148,6 +149,55 @@ class BuildConfTests(unittest.TestCase):
         self.assertFalse(os.path.exists(self.m.OUT))
 
 
+FAKE_RCLONE_AUTHORIZE = r'''import os, sys
+assert sys.argv[-1] == "--auth-no-open-browser", sys.argv
+print("Paste the following into your remote machine --->")
+print("eyJ0b2tlbiI6InlhMjkuc2VjcmV0In0")
+print("<---End paste")
+sys.stdout.flush()
+for line in ("NOTICE: Make sure your Redirect URL is set to http://127.0.0.1:53682/ in your custom config.",
+             "NOTICE: Please go to the following link: http://127.0.0.1:53682/auth?state=AbC_d-9xyz",
+             "NOTICE: Please go to the following link: http://127.0.0.1:53682/auth?state=AbC_d-9xyz",
+             "NOTICE: Log in and authorize rclone for access",
+             "DEBUG : exchange answered {\"access_token\":\"ya29.leaked-in-a-log\",\"refresh_token\":\"1//leaked\"}"):
+    sys.stderr.write(line + "\n")
+if os.environ.get("FAKE_DENY"):
+    sys.stderr.write("CRITICAL: Failed to get token: oauth2: access_denied\n")
+    sys.exit(1)
+'''
+
+
+class AuthorizeTests(unittest.TestCase):
+    """authorize.py with a fake `rclone authorize`: the paste block passes through stdout untouched; of rclone's logs only the
+    sign-in link reaches stderr."""
+
+    def run_authorize(self, blob, **env):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp-rbauthz-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "fake.py").write_text(FAKE_RCLONE_AUTHORIZE)
+        code = ("import importlib.util, sys\n"
+                "s = importlib.util.spec_from_file_location('a', %r); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
+                "m.CMD = [sys.executable, %r]\nsys.exit(m.run(%r))\n" % (str(HELPER / "authorize.py"), str(tmp / "fake.py"), blob))
+        return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, env=dict(os.environ, **env))
+
+    def test_only_the_link_reaches_the_terminal_and_the_paste_block_passes_through(self):
+        r = self.run_authorize("eyJzY29wZSI6ImRyaXZlLnJlYWRvbmx5In0")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(r.stdout, "Paste the following into your remote machine --->\neyJ0b2tlbiI6InlhMjkuc2VjcmV0In0\n"
+                                   "<---End paste\n")
+        self.assertEqual(r.stderr.splitlines(), [
+            "Sign-in link (open it in a browser on this machine): http://127.0.0.1:53682/auth?state=AbC_d-9xyz",
+            "PASS authorize-completed"])
+
+    def test_a_refusal_is_a_fixed_code_and_a_bad_blob_runs_nothing(self):
+        r = self.run_authorize("eyJzY29wZSI6ImRyaXZlLnJlYWRvbmx5In0", FAKE_DENY="1")
+        self.assertEqual(r.returncode, 1)
+        self.assertEqual(r.stderr.splitlines()[-1], "FAIL authorize-failed (rclone exit 1; access_denied)")
+        self.assertNotIn("leaked", r.stderr)
+        r = self.run_authorize("a b; touch /tmp/x")
+        self.assertEqual((r.returncode, r.stdout, r.stderr.strip()), (1, "", "FAIL authorize-bad-blob"))
+
+
 class VerifyConfTests(unittest.TestCase):
     """verify_conf.py with rclone and Google's tokeninfo faked: the fake rclone "refreshes" by writing a new access token
     into the tmpfs copy, as the real one does (rehearsed against a fake OAuth provider), and records what it was given."""
@@ -218,20 +268,52 @@ class VerifyConfTests(unittest.TestCase):
             "a stored access token": (conf(token=dict(STORED, access_token="ya29.live-broad-token",
                                                       expiry="2099-01-01T00:00:00Z")), "token-carries-an-access-token"),
             "placeholder not expired": (conf(token=dict(STORED, expiry="2099-01-01T00:00:00Z")), "token-carries-an-access-token"),
-            "no refresh token": (conf(token={"access_token": V.PLACEHOLDER, "expiry": V.EXPIRED}), "token-has-no-refresh-token"),
-            "token not json": (conf(token="not-json"), "token-not-json"),
+            "no refresh token": (conf(token={"access_token": V.PLACEHOLDER, "token_type": "Bearer", "expiry": V.EXPIRED}),
+                                 "token-keys"),
+            "an empty refresh token": (conf(token=dict(STORED, refresh_token="")), "token-has-no-refresh-token"),
+            "a refresh token with spaces": (conf(token=dict(STORED, refresh_token="1//a b")), "token-has-no-refresh-token"),
+            # rclone decodes the token JSON case-INsensitively: a live ACCESS_TOKEN beside the placeholder would be used
+            "a case-variant token key": (conf(token=dict(STORED, ACCESS_TOKEN="ya29.live-broad-token")),
+                                         "token-not-json-or-duplicate-keys"),
+            "a case-variant key alone": (conf(token={"Access_Token": V.PLACEHOLDER, "token_type": "Bearer",
+                                                     "refresh_token": "1//x", "expiry": V.EXPIRED}), "token-keys"),
+            "a duplicate token key": ('{"access_token":"%s","access_token":"ya29.live-broad-token","token_type":"Bearer",'
+                                      '"refresh_token":"1//x","expiry":"%s"}' % (V.PLACEHOLDER, V.EXPIRED),
+                                      "token-not-json-or-duplicate-keys"),
+            "an extra token field": (conf(token=dict(STORED, expires_in="3599")), "token-keys"),
+            "a non-string field": (conf(token=dict(STORED, expiry=0)), "token-keys"),
+            "another token type": (conf(token=dict(STORED, token_type="MAC")), "token-carries-an-access-token"),
+            "token not json": (conf(token="not-json"), "token-not-json-or-duplicate-keys"),
+            "a crypt value with a space": (conf().replace("OBSCURED-PW-VALUE", "OBSCURED PW"), "gdrive-crypt"),
             "a case-variant client key": (conf(gdrive="type = drive\nscope = drive.readonly\nClient_ID = x\n"), "gdrive-keys"),
             "a DEFAULT section": (conf(extra="[DEFAULT]\nclient_id = x\n\n"), "sections"),
             "another remote": (conf() + "\n[other]\ntype = drive\n", "sections"),
             "another crypt remote": (conf(crypt_remote="gdrive:elsewhere"), "gdrive-crypt"),
         }
         for name, (text, why) in cases.items():
+            if text.startswith("{"):
+                text = conf(token=text)
             code, out, calls = self.run_verify(text=text)
             self.assertEqual(code, 1, name)
             self.assertIn("FAIL readback-conf-not-the-readback-shape (%s)" % why, out, name)
             self.assertEqual((self.seen, calls), ([], []), name)  # neither rclone nor Google was asked
             self.assertNotIn("GOCSPX", out, name)
             self.assertNotIn("ya29.live-broad-token", out, name)
+
+    def test_rclone_reads_a_canonical_rendering_never_the_files_text(self):
+        noisy = ("# a comment\n[gdrive]\ntype=drive\n; another\nscope   =   drive.readonly\ntoken = %s\n\n\n[gdrive-crypt]\n"
+                 "type = crypt\nremote = gdrive:ailab-backups\nfilename_encryption = standard\ndirectory_name_encryption = true\n"
+                 "password = OBSCURED-PW-VALUE\npassword2 = OBSCURED-SALT-VALUE\n" % json.dumps(STORED, indent=1).replace("\n", " "))
+        seen = []
+
+        def run():
+            seen.append(self.copy.read_text())
+            return unittest.mock.Mock(returncode=1, stdout="", stderr="")
+        self.src.write_text(noisy)
+        self.v.run_rclone = run
+        captured(lambda: self.v.verify(src=str(self.src)))
+        self.assertEqual(seen, [self.v.canonical(self.v.parse(conf()))])
+        self.assertNotIn("#", seen[0])
 
     def test_a_malformed_config_prints_no_line_of_it(self):
         for text in (conf() + "ya29.secret-in-a-broken-line\n",                       # a ParsingError quotes the line
@@ -276,6 +358,60 @@ class VerifyConfTests(unittest.TestCase):
         code, out, _ = self.run_verify(info=["not", "a", "map"])
         self.assertEqual((code, "FAIL readback-tokeninfo-unexpected" in out), (1, True))
 
+    def test_the_readback_downloads_only_after_verifying_and_prints_fixed_codes(self):
+        copies = []
+
+        def run_copy(stamp, out):
+            copies.append((stamp, out, self.copy.read_text()))
+            return unittest.mock.Mock(returncode=self.copy_rc, stdout="", stderr=self.copy_err)
+        self.v.run_copy = run_copy
+        self.v.SRC = str(self.src)
+        self.copy_rc, self.copy_err = 0, ""
+        code, out, _ = self.run_verify_main(["copy", "20261215T101500Z"])
+        self.assertEqual(code, 0, out)
+        self.assertTrue(out.rstrip().endswith("PASS readback-downloaded"), out)
+        (stamp, dest, used), = copies
+        self.assertEqual((stamp, dest), ("20261215T101500Z", "/out"))
+        self.assertIn(self.NEW, used)  # the download uses the copy holding the token tokeninfo just checked
+        # a failed download: a fixed code, never rclone's text (it can name decrypted objects)
+        copies.clear()
+        self.copy_rc, self.copy_err = 3, "ERROR : customers.age: corrupted on transfer: ya29.leaked"
+        code, out, _ = self.run_verify_main(["copy", "20261215T101500Z"])
+        self.assertEqual(code, 1)
+        self.assertEqual(out.strip().splitlines()[-1], "FAIL readback-download-failed (rclone exit 3; unrecognised)")
+        self.assertNotIn("customers.age", out)
+        # no download when the config does not verify, or the grant is wrong; a bad stamp runs nothing
+        copies.clear()
+        for kwargs, want in (({"refresh": False}, 1), ({"info": {"scope": "https://www.googleapis.com/auth/drive"}}, 3)):
+            code, _, _ = self.run_verify_main(["copy", "20261215T101500Z"], **kwargs)
+            self.assertEqual(code, want, kwargs)
+        code, out, calls = self.run_verify_main(["copy", "20261215T1015Z;rm"])
+        self.assertEqual((code, out.strip(), calls), (1, "FAIL bad-stamp", []))
+        self.assertEqual(copies, [])
+        self.assertEqual(self.run_verify_main(["copy"])[0], 2)
+
+    def run_verify_main(self, argv, **kwargs):
+        orig, self.v.verify = self.v.verify, lambda: orig(src=str(self.src))
+        try:
+            return self.run_verify_with(lambda: self.v.main(argv), **kwargs)
+        finally:
+            self.v.verify = orig
+
+    def run_verify_with(self, fn, info=None, **rclone):
+        self.seen = []
+        self.v.run_rclone = self.fake_rclone(**rclone)
+        calls = []
+
+        def tokeninfo(token):
+            calls.append(token)
+            return info if info is not None else {"scope": self.v.SCOPE, "azp": self.v.RCLONE_CLIENT}
+        self.v.tokeninfo = tokeninfo
+        code, out, err = captured(fn)
+        self.assertEqual(err, "")
+        for secret in SECRETS + (self.NEW,):
+            self.assertNotIn(secret, out)
+        return code, out, calls
+
     def test_tokeninfo_is_asked_by_post_with_the_token_in_a_header_never_a_url(self):
         captured_req = []
 
@@ -308,7 +444,7 @@ fi
 [ "$1" = run ] || exit 0
 vol() { local want="$1" a; shift; for a in "$@"; do case "$a" in *":$want") printf '%s' "${a%":$want"}"; return 0 ;; esac; done; return 1; }
 case "$*" in
-  *"rclone authorize drive"*) printf 'Paste the following into your remote machine --->\nBLOB\n<---End paste\n'; exit 0 ;;
+  *authorize.py*) printf 'Paste the following into your remote machine --->\nBLOB\n<---End paste\n'; exit 0 ;;
   *build_conf.py*) out="$(vol /out "$@")" && esc="$(vol /escrow:ro "$@")" || exit 9
     cat > /dev/null
     case "$esc" in /*) [ -f "$esc" ] || exit 9 ;; *) exit 9 ;; esac
@@ -378,7 +514,7 @@ class ScriptRunTests(unittest.TestCase):
         res, log = self.run_script()  # authorized already: no second sign-in
         self.assertEqual(res.returncode, 1)
         self.assertIn("readback-conf-exists", res.stderr)
-        self.assertNotIn("rclone authorize", log)
+        self.assertNotIn("authorize.py", log)
         res, log = self.run_script("verify", STUB_VERIFY_RC="3")  # re-verifying a published one that turned out wrong
         self.assertEqual(res.returncode, 1)
         self.assertIn("VERIFY %s/rclone.conf" % self.rb, log)
@@ -402,13 +538,13 @@ class ScriptRunTests(unittest.TestCase):
         res, log = self.run_script(SP_CRYPT_ESCROW=str(self.tmp / "missing"))
         self.assertEqual(res.returncode, 1)
         self.assertIn("FAIL escrow-unreadable", res.stderr)
-        self.assertNotIn("rclone authorize", log)
+        self.assertNotIn("authorize.py", log)
 
     def test_the_network_is_this_runs_own(self):
         res, log = self.run_script(STUB_NET="busy")
         self.assertEqual(res.returncode, 1)
         self.assertIn("FAIL network-in-use", res.stderr)
-        self.assertNotIn("rclone authorize", log)
+        self.assertNotIn("authorize.py", log)
         res, log = self.run_script(STUB_NET="stale")
         self.assertEqual(res.returncode, 0, res.stderr)
         self.assertLess(log.index("[network] [rm]"), log.index("[network] [create]"))
@@ -433,14 +569,21 @@ class ScriptContractTests(unittest.TestCase):
         self.assertIn("--network none", lines[0])
         self.assertIn("/escrow:ro", lines[0])
 
-    def test_every_readback_verifies_the_config_in_the_container_that_downloads(self):
+    def test_every_readback_proves_the_config_file_and_verifies_it_in_the_container_that_downloads(self):
         text = BACKUP.read_text()
         readback = text.split("  readback)", 1)[1].split("  drill)", 1)[0]
-        self.assertIn('"$SP_READBACK_IMAGE" -c', readback)
-        self.assertIn('"python3 -I /opt/sp/verify_conf.py && RCLONE_CONFIG=/tmp/rc.conf rclone copy '
-                      'gdrive-crypt:specpulse-backups/$stamp /out --immutable"', readback)
-        self.assertNotIn("RCLONE_IMAGE", readback)
-        self.assertEqual(readback.count("rclone copy"), 1)
+        self.assertIn('conf="$(sp_readback_conf "${SP_RCLONE_CONF:?', readback)
+        self.assertLess(readback.index("sp_readback_conf"), readback.index("acquire_run_lock"))
+        self.assertIn('-v "$(sp_hostpath "$conf"):/c/rclone.conf:ro"', readback)
+        self.assertIn('--entrypoint python3 "$SP_READBACK_IMAGE"', readback)
+        self.assertIn('-I /opt/sp/verify_conf.py copy "$stamp"', readback)
+        for gone in ("RCLONE_IMAGE", "rclone copy", "run_rclone", "SP_RCLONE_CONF}"):
+            self.assertNotIn(gone, readback)
+
+    def test_the_authorization_runs_through_the_filter(self):
+        auth = [ln for ln in self.TEXT.splitlines() if "authorize" in ln and "rclone" in ln and not ln.lstrip().startswith("#")]
+        self.assertEqual(auth, [], "rclone authorize is run only by authorize.py")
+        self.assertIn("exec python3 -I /opt/sp/authorize.py \"$BLOB\"", self.CODE)
 
 
 if __name__ == "__main__":

@@ -39,15 +39,8 @@ HYG=(--rm --log-driver=none --ulimit core=0 --read-only --cap-drop ALL --securit
 mode="${1:-authorize}"
 case "$mode" in authorize|verify) ;; *) echo "usage: $0 [verify]" >&2; exit 2 ;; esac
 dir="$(sp_owner_only_dir "${SP_READBACK_DIR:-$HOME/.sp-readback}")" || exit 1
-# never inside the state directory: compared by filesystem identity (-ef), so a differently cased path cannot slip past
-state="${SP_BACKUP_STATE:-$HOME/.sp-backup}"
-if [ -d "$state" ]; then
-  a="$dir"
-  while [ -n "$a" ] && [ "$a" != / ]; do
-    if [ "$a" -ef "$state" ]; then echo "FAIL readback-dir-inside-the-state-directory" >&2; exit 1; fi
-    a="${a%/*}"
-  done
-fi
+# never inside the state directory (compared by filesystem identity)
+sp_outside_state "$dir" "${SP_BACKUP_STATE:-$HOME/.sp-backup}" || exit 1
 conf="$dir/rclone.conf"
 pending="$dir/rclone.conf.unverified"
 
@@ -106,11 +99,12 @@ done
 blob="$(printf '%s' '{"scope":"drive.readonly"}' | base64 | tr -d '=\n')"
 echo "Open the http://127.0.0.1:${PORT}/auth?state=... link printed below in a browser on THIS machine, sign in with the" \
      "Google account that holds ailab-backups, and allow read-only access. Waiting up to 15 minutes." >&2
-# auth: socat forwards the published port to rclone's loopback listener. rclone logs (the link, progress) go to stderr, the
-# terminal; its stdout, the paste block that holds the token, goes ONLY to the build container's stdin.
+# auth: socat forwards the published port to rclone's loopback listener. authorize.py runs `rclone authorize`: of rclone's
+# logs only the sign-in link reaches the terminal (stderr), and a fixed code if it fails; its stdout, the paste block that
+# holds the token, goes ONLY to the build container's stdin.
 docker run --name "$AUTH" "${HYG[@]}" --network "$NET" -p "127.0.0.1:${PORT}:53683" -e "BLOB=$blob" --entrypoint sh "$IMAGE" -c '
-    socat TCP-LISTEN:53683,fork,reuseaddr TCP:127.0.0.1:53682 &
-    timeout 900 rclone authorize drive "$BLOB" --auth-no-open-browser' |
+    socat TCP-LISTEN:53683,fork,reuseaddr TCP:127.0.0.1:53682 2>/dev/null &
+    exec python3 -I /opt/sp/authorize.py "$BLOB"' |
   docker run -i "${HYG[@]}" --network none -v "$(sp_hostpath "$escrow"):/escrow:ro" \
     -v "$(sp_hostpath "$dir"):/out" --entrypoint python3 "$IMAGE" -I /opt/sp/build_conf.py ||
   { echo "FAIL authorization-not-completed (no config was written unless a PASS line says so)" >&2; exit 1; }

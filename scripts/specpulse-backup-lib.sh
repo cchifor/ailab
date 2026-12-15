@@ -68,7 +68,9 @@ try {
   $CIOIF = [int][System.Security.AccessControl.AceFlags]"ContainerInherit,ObjectInherit"
   $NOPF = [int][System.Security.AccessControl.AceFlags]::NoPropagateInherit
   $FCMASK = [int]$FC
-  $top =[System.IO.Path]::GetFullPath($env:SP_ACL_PATH)
+  $top = [System.IO.Path]::GetFullPath($env:SP_ACL_PATH)
+  # the path bash checked, exactly: GetFullPath would silently drop a trailing dot or space, fold a component or a separator
+  if ($top -cne $env:SP_ACL_PATH) { "state-acl-path-not-canonical"; exit 1 }
   if ($top -notmatch "^[A-Za-z]:[\\]") { "state-acl-not-a-local-path"; exit 1 }
   $drv = [System.IO.DriveInfo]::new($top.Substring(0, 1))
   if ($drv.DriveType -ne [System.IO.DriveType]::Fixed -or @("NTFS", "ReFS") -notcontains $drv.DriveFormat) { "state-acl-not-a-local-ntfs-volume"; exit 1 }
@@ -125,6 +127,9 @@ try {
   $todo.Push($top)
   while ($todo.Count -gt 0) {
     foreach ($e in @([System.IO.Directory]::EnumerateFileSystemEntries($todo.Pop()))) {
+      # a name ending in a dot or a space (possible through \\?\ paths) would be read as a DIFFERENT object by every call below
+      $nm = [System.IO.Path]::GetFileName($e)
+      if ($nm.EndsWith(".") -or $nm.EndsWith(" ")) { "state-acl-descendant-ambiguous-name"; exit 1 }
       $at = [System.IO.File]::GetAttributes($e)
       if ($at -band $RP) { "state-acl-descendant-reparse-point"; exit 1 }
       $isDir = ($at -band $DIR) -ne 0
@@ -155,9 +160,13 @@ try {
 # junction as one) refuses before the Windows form is taken.
 sp_win_owner_only() {
   local p q win raw out rc
-  case "/${1//\\//}/" in */./*|*/../*) sp_fail state-acl-path; return 1 ;; esac
+  # Win32 strips a trailing dot or space from a name, and Git Bash maps such names (and : * ? " < > |) to other characters,
+  # so the two would not name the same object: refused, like `.` and `..`, before any conversion
+  case "/${1//\\//}/" in */./*|*/../*|*./*|*" /"*) sp_fail state-acl-path; return 1 ;; esac
   p="$(cygpath -au "$1" 2>/dev/null)" && [ -n "$p" ] || { sp_fail state-acl-path; return 1; }
   case "$p" in /*) ;; *) sp_fail state-acl-path; return 1 ;; esac
+  case "$p" in *[':*?"<>|']*) sp_fail state-acl-path; return 1 ;; esac
+  if [[ "$p" =~ [[:cntrl:]] ]]; then sp_fail state-acl-path; return 1; fi
   q="$p"
   while [ -n "$q" ] && [ "$q" != / ]; do
     if [ -L "$q" ]; then sp_fail state-acl-reparse-point; return 1; fi
@@ -171,22 +180,24 @@ sp_win_owner_only() {
   out="${raw%$'\n'*}"
   if [ "$rc" = 0 ] && { [ "$out" = $'PASS\r\n' ] || [ "$out" = $'PASS\n' ]; }; then return 0; fi
   out="${out%$'\n'}"; out="${out%$'\r'}"
-  [[ "$out" =~ ^state-acl-[a-z-]+$ ]] || out=state-acl-unverifiable
+  [[ "$out" =~ ^state-acl-[a-z-]+$ ]] || out="state-acl-unverifiable"
   sp_fail "$out"; return 1
 }
 
 # One directory on Linux, checked on its own (a subdirectory can be a separate mount): never a symlink (mkdir and chmod would
 # follow it), created if missing (with its parents when $2 is `parents`), a directory owned by the invoking user, mode 700
-# (repaired by chmod), on a filesystem that enforces modes.
+# (repaired by chmod), on a filesystem that enforces modes. With SP_PROVE_ONLY=1 nothing is created or repaired: it must
+# already be so.
 sp_linux_owner_only() {
   local p="$1"
   [ ! -L "$p" ] || { sp_fail state-symlink; return 1; }
   if [ ! -e "$p" ]; then
+    [ "${SP_PROVE_ONLY:-}" != 1 ] || { sp_fail state-missing; return 1; }
     if [ "${2:-}" = parents ]; then mkdir -p "$p"; else mkdir "$p"; fi || { sp_fail state-not-creatable; return 1; }
   fi
   [ -d "$p" ] && [ ! -L "$p" ] || { sp_fail state-not-a-directory; return 1; }
   [ -O "$p" ] || { sp_fail state-not-owned; return 1; }
-  chmod 700 "$p" || { sp_fail state-chmod; return 1; }
+  if [ "${SP_PROVE_ONLY:-}" != 1 ]; then chmod 700 "$p" || { sp_fail state-chmod; return 1; }; fi
   sp_mode_enforcing_fs "$p" || { sp_fail state-mode-not-enforced-filesystem; return 1; }
   [ "$(stat -c %a "$p" 2>/dev/null)" = 700 ] || { sp_fail state-not-owner-only; return 1; }
 }
@@ -203,9 +214,14 @@ sp_owner_only_dir() {
   if [ "$kind" = windows ]; then
     sp_win_owner_only "$dir" "$@" || return 1
   else
+    # no `.` or `..` component (a logical and a physical walk could disagree), and no trailing slash (`-L dir/` follows
+    # the link); what is checked is what is returned (same filesystem object)
+    case "/$dir/" in */./*|*/../*) sp_fail state-path; return 1 ;; esac
+    while [ "$dir" != / ] && [ "${dir%/}" != "$dir" ]; do dir="${dir%/}"; done
+    [ "$dir" != / ] || { sp_fail state-path; return 1; }
     sp_linux_owner_only "$dir" parents || return 1
   fi
-  real="$(cd "$dir" && pwd -P)" || return 1
+  real="$(cd -P "$dir" && pwd -P)" && [ -n "$real" ] && [ "$real" -ef "$dir" ] || { sp_fail state-path; return 1; }
   [ -O "$dir" ] || { sp_fail state-not-owned; return 1; }
   if inside="$(cd "$dir" && git rev-parse --show-toplevel 2>/dev/null)" && [ -n "$inside" ]; then
     sp_fail state-inside-a-repository; return 1
@@ -215,6 +231,35 @@ sp_owner_only_dir() {
   fi
   for sub in "" "$@"; do [ -w "$dir/$sub" ] || { sp_fail state-not-writable; return 1; }; done
   printf '%s' "$real"
+}
+
+# Refuses when $1 (a physical path) is, or is inside, the state directory $2 (compared by filesystem identity, so another
+# spelling, case or alias of it cannot slip past). An absent state directory contains nothing.
+sp_outside_state() {
+  local a="$1" state="$2"
+  [ -d "$state" ] || return 0
+  while [ -n "$a" ] && [ "$a" != / ]; do
+    if [ "$a" -ef "$state" ]; then sp_fail readback-dir-inside-the-state-directory; return 1; fi
+    a="${a%/*}"
+  done
+}
+
+# The read-back's rclone config, as SP_RCLONE_CONF names it: a regular file (not a link), owned by the invoking user, in a
+# directory PROVED owner-only (as above, but nothing created or repaired: Windows never rewrites a populated directory, and on
+# Linux SP_PROVE_ONLY) that is outside the state directory $2; on Linux the file itself is 600 or 400 (on Windows the proof's
+# walk covers it). Prints its physical path.
+sp_readback_conf() {
+  local conf="$1" state="$2" d
+  case "$conf" in /*) ;; *) sp_fail readback-conf-path; return 1 ;; esac  # POSIX form, absolute: as the helper prints it
+  [ -f "$conf" ] && [ ! -L "$conf" ] || { sp_fail readback-conf-missing; return 1; }
+  d="$(SP_PROVE_ONLY=1 sp_owner_only_dir "${conf%/*}")" || return 1
+  sp_outside_state "$d" "$state" || return 1
+  conf="$d/${conf##*/}"
+  [ -f "$conf" ] && [ ! -L "$conf" ] && [ -O "$conf" ] || { sp_fail readback-conf-not-owned; return 1; }
+  if [ "$(sp_host_kind)" = linux ]; then
+    case "$(stat -c %a "$conf" 2>/dev/null)" in 600|400) ;; *) sp_fail readback-conf-not-owner-only; return 1 ;; esac
+  fi
+  printf '%s' "$conf"
 }
 
 # The read-back helper's image (scripts/specpulse-readback-auth): rclone/rclone with the config builder and verifier. Built by

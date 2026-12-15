@@ -2515,6 +2515,8 @@ class WrapperLibraryTests(unittest.TestCase):
             ("state-acl-unsupported-entry\r\n", 1, "state-acl-unsupported-entry"),
             ("state-acl-descendant-unsupported-entry\r\n", 1, "state-acl-descendant-unsupported-entry"),
             ("state-acl-null-dacl\r\n", 1, "state-acl-null-dacl"),
+            ("state-acl-path-not-canonical\r\n", 1, "state-acl-path-not-canonical"),
+            ("state-acl-descendant-ambiguous-name\r\n", 1, "state-acl-descendant-ambiguous-name"),
             ("state-acl-inherits\r\n", 0, "state-acl-inherits"),     # a token is a refusal whatever the exit status
             ("PASS\r\n", 1, "state-acl-unverifiable"),                # PASS with a failed exit is not a pass
             ("PA\rSS\r\n", 0, "state-acl-unverifiable"),              # exactly PASS and one line end, nothing else
@@ -2559,12 +2561,20 @@ class WrapperLibraryTests(unittest.TestCase):
             self.assertFalse(state.exists(), env)
 
     def test_windows_a_dot_component_refuses_before_any_conversion(self):
-        for path in ("{t}/x/../state", "{t}/./state", "{t}\\x\\..\\state", "C:\\Users\\u\\.\\state", "{t}/state/.."):
+        # and a name ending in a dot or a space, which Win32 would read as another object
+        for path in ("{t}/x/../state", "{t}/./state", "{t}\\x\\..\\state", "C:\\Users\\u\\.\\state", "{t}/state/..",
+                     "{t}/state.", "{t}/x./state", "{t}/state ", "{t}/x /state", "C:\\Users\\u\\state.", "{t}\\x \\state"):
             tmp = self._stubbed(self.WIN)
             res, calls, _ = self._provision(tmp, state=path.format(t=tmp))
             self.assertNotEqual(res.returncode, 0, path)
             self.assertIn("FAIL state-acl-path", res.stderr, path)
             self.assertEqual(calls, [], path)  # not even cygpath ran
+        # characters Git Bash maps to others on NTFS, and control characters: refused before PowerShell
+        for name in ("a:b", "a*b", "a?b", 'a"b', "a<b", "a>b", "a|b", "a\tb"):
+            tmp = self._stubbed(self.WIN)
+            res, calls, _ = self._provision(tmp, state=tmp / name)
+            self.assertIn("FAIL state-acl-path", res.stderr, name)
+            self.assertEqual([c for c in calls if c.startswith("powershell")], [], name)
         tmp = self._stubbed(self.WIN)
         res, _, _ = self._provision(tmp, state=tmp / ".sp-backup")  # a leading dot in a NAME is fine
         self.assertEqual(res.returncode, 0, res.stderr)
@@ -2630,6 +2640,23 @@ class WrapperLibraryTests(unittest.TestCase):
             self.assertIn("FAIL state-symlink", res.stderr, link_at)
             self.assertEqual(oct(elsewhere.stat().st_mode & 0o777), "0o755", link_at)
             self.assertEqual(list(elsewhere.iterdir()), [], link_at)
+        # a symlinked top named with a trailing slash (`-L dir/` follows the link), a `..` or `.` component, the root
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25slash-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "elsewhere").mkdir(mode=0o755)
+        (tmp / "elsewhere").chmod(0o755)
+        (tmp / "state").symlink_to(tmp / "elsewhere")
+        for given, want in (("%s/state/" % tmp, "state-symlink"), ("%s/state//" % tmp, "state-symlink"),
+                            ("%s/x/../state" % tmp, "state-path"), ("%s/./state" % tmp, "state-path"), ("/", "state-path")):
+            res = self.sh("sp_provision_state %s" % shlex_quote(given))
+            self.assertNotEqual(res.returncode, 0, given)
+            self.assertIn("FAIL " + want, res.stderr, given)
+        self.assertEqual(oct((tmp / "elsewhere").stat().st_mode & 0o777), "0o755")
+        self.assertEqual(list((tmp / "elsewhere").iterdir()), [])
+        # a trailing slash on a real directory is fine, and the printed path is that directory
+        res = self.sh("sp_provision_state %s" % shlex_quote("%s/real/" % tmp))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, os.path.realpath(tmp / "real"))
         # a subdirectory that is a file: refused
         tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25sub2-"))
         self.addCleanup(shutil.rmtree, tmp, True)
@@ -2645,6 +2672,48 @@ class WrapperLibraryTests(unittest.TestCase):
         self.assertEqual(res.returncode, 0, res.stderr)
         for sub in ("sets", "readback", "run"):
             self.assertEqual(oct((tmp / "state" / sub).stat().st_mode & 0o777), "0o700", sub)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the Linux checks of the read-back config")
+    def test_the_readback_config_must_sit_owner_only_outside_the_state_and_nothing_is_repaired(self):
+        tmp = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix="sp25rbconf-")))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        state = tmp / "state"
+        state.mkdir(mode=0o700)
+        rb = tmp / "rb"
+        rb.mkdir(mode=0o700)
+        conf = rb / "rclone.conf"
+        conf.write_text("x")
+        conf.chmod(0o600)
+
+        def check(path, st=state):
+            return self.sh("sp_readback_conf %s %s" % (shlex_quote(str(path)), shlex_quote(str(st))))
+        res = check(conf)
+        self.assertEqual((res.returncode, res.stdout), (0, str(conf)), res.stderr)
+        conf.chmod(0o400)
+        self.assertEqual(check(conf).returncode, 0)
+        # a group- or world-readable file, a directory that is not 700 (and stays as it was), a link, a missing file
+        conf.chmod(0o640)
+        self.assertIn("FAIL readback-conf-not-owner-only", check(conf).stderr)
+        conf.chmod(0o600)
+        rb.chmod(0o750)
+        self.assertIn("FAIL state-not-owner-only", check(conf).stderr)
+        self.assertEqual(oct(rb.stat().st_mode & 0o777), "0o750")  # proved, never repaired
+        rb.chmod(0o700)
+        (rb / "link.conf").symlink_to(conf)
+        self.assertIn("FAIL readback-conf-missing", check(rb / "link.conf").stderr)
+        self.assertIn("FAIL readback-conf-missing", check(rb / "nope.conf").stderr)
+        self.assertFalse((tmp / "absent").exists())
+        self.assertIn("FAIL readback-conf-missing", check(tmp / "absent" / "rclone.conf").stderr)
+        self.assertFalse((tmp / "absent").exists())  # nothing created
+        # relative or Windows-form paths, and a config inside the state directory, by path or by an alias of it
+        self.assertIn("FAIL readback-conf-path", check("rb/rclone.conf").stderr)
+        self.assertIn("FAIL readback-conf-path", check("C:\\Users\\u\\rclone.conf").stderr)
+        inside = state / "rclone.conf"
+        inside.write_text("x")
+        inside.chmod(0o600)
+        self.assertIn("FAIL readback-dir-inside-the-state-directory", check(inside).stderr)
+        (tmp / "alias").symlink_to(state)
+        self.assertIn("FAIL readback-dir-inside-the-state-directory", check(inside, tmp / "alias").stderr)
 
     @unittest.skipUnless(have("git"), "git is not in the tooling image")
     def test_sops_records_come_from_the_applied_revisions_not_the_latest_change(self):

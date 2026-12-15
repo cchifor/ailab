@@ -10,14 +10,19 @@ container that then downloads), on a tmpfs COPY of it, never the file itself:
 4. Google's tokeninfo, asked by POST with that token in the Authorization header (never in a URL), must report the scope as
    exactly drive.readonly and the client as rclone's built-in one.
 
-A caller that goes on to use the copy (RCLONE_CONFIG=/tmp/rc.conf) uses the token that was just checked.
+The copy rclone reads is not the file's text but a canonical rendering of the checked values, so no difference between this
+parser and rclone's (comments, continuation lines, case-insensitive JSON keys) can smuggle anything past the check.
 
-Exit 0: verified. Exit 3: the grant itself is wrong (another scope or client): the caller deletes the file, and the owner revokes
-the grant. Exit 1: anything else. Only fixed codes are printed: no token, no config text, no exception message, no listing, no
-tokeninfo body, and of rclone's errors only which known causes appeared."""
+`verify_conf.py copy <stamp>` (the read-back) verifies, then downloads gdrive-crypt:specpulse-backups/<stamp> into /out with
+that copy, so the token used is the one just checked.
+
+Exit 0: verified (and downloaded). Exit 3: the grant itself is wrong (another scope or client): the caller deletes the file,
+and the owner revokes the grant. Exit 1: anything else. Only fixed codes are printed: no token, no config text, no exception
+message, no listing, no tokeninfo body, and of rclone's errors only which known causes appeared."""
 import configparser
 import json
 import os
+import re
 import subprocess
 import sys
 import urllib.error
@@ -32,6 +37,10 @@ EXPIRED = "2000-01-01T00:00:00Z"
 PLACEHOLDER = "none-refresh-first"  # the stored "access token": not a credential; with EXPIRED, rclone refreshes before use
 CRYPT = {"type": "crypt", "remote": "gdrive:ailab-backups", "filename_encryption": "standard",
          "directory_name_encryption": "true"}
+TOKEN_KEYS = {"access_token", "token_type", "refresh_token", "expiry"}
+PLAIN = re.compile(r"[A-Za-z0-9._~/+-]+")  # a refresh token; an obscured crypt value is the base64url subset
+OBSCURED = re.compile(r"[A-Za-z0-9_-]+")
+STAMP = re.compile(r"[0-9]{8}T[0-9]{6}Z")
 KNOWN_RCLONE_CAUSES = (("invalid_grant", "invalid_grant"), ("invalid_client", "invalid_client"),
                        ("unauthorized_client", "unauthorized_client"), ("access_denied", "access_denied"),
                        ("insufficientPermissions", "insufficientPermissions"), ("rateLimitExceeded", "rateLimitExceeded"),
@@ -56,19 +65,46 @@ def shape(cp):
         return "gdrive-keys"
     if (g["type"], g["scope"]) != ("drive", "drive.readonly"):
         return "gdrive-type-or-scope"
-    try:
-        t = json.loads(g["token"])
-    except ValueError:
-        return "token-not-json"
-    if not isinstance(t, dict) or not isinstance(t.get("refresh_token"), str) or not t["refresh_token"]:
+    t = token_of(g["token"])
+    if t is None:
+        return "token-not-json-or-duplicate-keys"
+    if not isinstance(t, dict) or set(t) != TOKEN_KEYS or not all(isinstance(v, str) for v in t.values()):
+        return "token-keys"  # exactly these, case-sensitively: rclone's JSON decoding matches keys case-INsensitively
+    if not PLAIN.fullmatch(t["refresh_token"]):
         return "token-has-no-refresh-token"
-    if t.get("access_token") != PLACEHOLDER or t.get("expiry") != EXPIRED:
+    if t["access_token"] != PLACEHOLDER or t["expiry"] != EXPIRED or t["token_type"] != "Bearer":
         return "token-carries-an-access-token"
     if set(c) != set(CRYPT) | {"password", "password2"} or any(c[k] != v for k, v in CRYPT.items()):
         return "gdrive-crypt"
-    if not (c["password"] and c["password2"]):
+    if not (OBSCURED.fullmatch(c["password"]) and OBSCURED.fullmatch(c["password2"])):
         return "gdrive-crypt"
     return None
+
+
+def _unique(pairs):
+    if len({k.lower() for k, _ in pairs}) != len(pairs):
+        raise ValueError("duplicate key")
+    return dict(pairs)
+
+
+def token_of(text):
+    try:
+        return json.loads(text, object_pairs_hook=_unique)
+    except ValueError:
+        return None
+
+
+def canonical(cp):
+    """The config rclone reads: rendered from the checked values only (call after shape() passed)."""
+    t, c = token_of(cp.get("gdrive", "token")), dict(cp.items("gdrive-crypt"))
+    tok = json.dumps({k: t[k] for k in ("access_token", "token_type", "refresh_token", "expiry")}, separators=(",", ":"))
+    return ("[gdrive]\ntype = drive\nscope = drive.readonly\ntoken = %s\n\n[gdrive-crypt]\ntype = crypt\nremote = %s\n"
+            "filename_encryption = standard\ndirectory_name_encryption = true\npassword = %s\npassword2 = %s\n"
+            % (tok, CRYPT["remote"], c["password"], c["password2"]))
+
+
+def causes(stderr):
+    return ", ".join(sorted({name for pattern, name in KNOWN_RCLONE_CAUSES if pattern in (stderr or "")})) or "unrecognised"
 
 
 def access_token(path):
@@ -93,17 +129,17 @@ def tokeninfo(token):
 def _verify(src, copy):
     with open(src, encoding="utf-8") as f:
         text = f.read()
-    why = shape(parse(text))
+    cp = parse(text)
+    why = shape(cp)
     if why:
         print("FAIL readback-conf-not-the-readback-shape (%s)" % why)
         return 1
     fd = os.open(copy, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
     with os.fdopen(fd, "w", encoding="utf-8") as f:
-        f.write(text)
+        f.write(canonical(cp))
     r = run_rclone()
     if r.returncode != 0:
-        causes = sorted({name for pattern, name in KNOWN_RCLONE_CAUSES if pattern in (r.stderr or "")}) or ["unrecognised"]
-        print("FAIL readback-conf-cannot-list (rclone exit %d; %s)" % (r.returncode, ", ".join(causes)))
+        print("FAIL readback-conf-cannot-list (rclone exit %d; %s)" % (r.returncode, causes(r.stderr)))
         return 1
     if "velero/" not in r.stdout.splitlines():
         print("FAIL readback-conf-crypt-or-account-mismatch (the decrypted listing has no velero/)")
@@ -145,5 +181,41 @@ def verify(src=None, copy=None):
         return 1
 
 
+def run_copy(stamp, out):
+    env = dict(os.environ, RCLONE_CONFIG=COPY)
+    return subprocess.run(["rclone", "copy", "gdrive-crypt:specpulse-backups/" + stamp, out, "--immutable"],
+                          capture_output=True, text=True, env=env)
+
+
+def download(stamp, out="/out"):
+    """The read-back: verify, then download with the verified copy; rclone's output is never printed (it can name decrypted
+    objects), only a fixed code."""
+    if not STAMP.fullmatch(stamp or ""):
+        print("FAIL bad-stamp")
+        return 1
+    rc = verify()
+    if rc:
+        return rc
+    try:
+        r = run_copy(stamp, out)
+    except Exception as e:  # noqa: BLE001 - only the class is printed
+        print("FAIL readback-download-error (%s)" % type(e).__name__)
+        return 1
+    if r.returncode != 0:
+        print("FAIL readback-download-failed (rclone exit %d; %s)" % (r.returncode, causes(r.stderr)))
+        return 1
+    print("PASS readback-downloaded")
+    return 0
+
+
+def main(argv):
+    if not argv:
+        return verify()
+    if len(argv) == 2 and argv[0] == "copy":
+        return download(argv[1])
+    print("FAIL usage (verify_conf.py [copy <stamp>])")
+    return 2
+
+
 if __name__ == "__main__":
-    sys.exit(verify())
+    sys.exit(main(sys.argv[1:]))

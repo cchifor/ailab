@@ -2,7 +2,8 @@
 
 Date: 2026-12-15. Status: implemented (PR #2404). Codex plan review: round 1 REJECT as drafted, round 2 REJECT as drafted
 (the last round); every finding of both and what was done with it is under "Round 1" and "Round 2". Codex implementation
-review round 1: REQUEST-CHANGES, dispositions under "Implementation review, round 1". Parent:
+review round 1: REQUEST-CHANGES; round 2 (the last): REQUEST-CHANGES; dispositions of both under "Implementation review".
+Parent:
 `plans/2026-12-14-specpulse-hosted-phase25-backup-plan.md` (D5: "Sets stay on the workstation OUTSIDE any worktree,
 owner-only").
 
@@ -152,6 +153,42 @@ object. So the bots may merge it (no `no-automerge`).
    unverified; `verify` publishes it later; a second authorize refuses without a sign-in), inside the state directory by
    path and by a symlinked alias (refused before any container), relative and missing escrow, a busy or stale network.
 
+### Implementation review, round 2 (Codex, REQUEST-CHANGES; the last round) and what was done
+
+Its closure of round 1: 1, 4, 6 and 7 closed; 2 open (item 3 below); 3 and 5 partly (items 1, 2 and 6 below).
+
+1. Blocker, Win32 drops a trailing dot or space from a name (and Git Bash maps such names, and `: * ? " < > |`, to other
+   characters), so bash and PowerShell could name different objects: done. Such a component, or one of those characters or a
+   control character, refuses in bash before any conversion. PowerShell refuses unless `GetFullPath` returns exactly the path
+   it was given (`state-acl-path-not-canonical`), and the walk refuses a descendant whose name ends in a dot or a space
+   (`state-acl-descendant-ambiguous-name`, checked before anything reads it). Live: both path forms refuse and create nothing;
+   a real `x.` (made through `\\?\`) beside an owner-only `x` refuses.
+2. Blocker, Linux: `-L dir/` follows the link, and a logical `cd` could resolve `..` differently: done. A `.` or `..`
+   component refuses (`state-path`), trailing slashes are removed before any check, the path is resolved physically
+   (`cd -P`) and must be the same object (`-ef`) as the one checked. Tests: a symlinked top given as `state/` and `state//`
+   refuses and its target is untouched; `x/../state`, `./state` and `/` refuse.
+3. Blocker, the token JSON: rclone decodes it case-insensitively, so a `ACCESS_TOKEN` beside the placeholder would be used:
+   done. Exactly the four keys, case-sensitively, all strings; no two keys equal when lowercased (duplicates too); a refresh
+   token of token characters only; `token_type` Bearer; the obscured crypt values base64url. And rclone never reads the file's
+   text: the tmpfs copy is a canonical rendering of the checked values, so no parser difference (comments, continuation
+   lines, key case) can reach it. Tests for each.
+4. Major, the read-back mounted any `SP_RCLONE_CONF`: done. `sp_readback_conf`: an absolute POSIX path to a regular file
+   (not a link) owned by the user, in a directory PROVED owner-only without creating or repairing anything (Linux
+   `SP_PROVE_ONLY`; on Windows a populated directory is never rewritten), not inside the state directory (by identity), and on
+   Linux the file itself 600 or 400 (on Windows the walk covers it). Checked before the run lock. Tests for each refusal.
+5. Major, rclone's diagnostics reached the terminal: done. `authorize.py` runs `rclone authorize`: its stdout (the paste
+   block) is inherited unread, and of its stderr only the sign-in link is printed, plus a fixed code. Rehearsed offline with
+   the real rclone: the auth container's whole stderr was the link and `PASS authorize-completed`. The read-back's download
+   now runs inside `verify_conf.py copy <stamp>`, which prints only `PASS readback-downloaded` or a fixed code.
+6. Minor, the "raw" descriptor has passed through .NET's normalization (a zero-mask callback entry disappears): not done,
+   recorded as a residual. What that normalization drops cannot grant access: entries with no rights, inherit-only entries on
+   files, entry types the access check ignores. Reading the Win32 descriptor needs compiled P/Invoke in every proof run.
+7. Major, a failed `mktemp` in the live check: done. The base must exist and have the expected name and form, or the
+   check stops before doing anything.
+8. Minor, the live check's assertions: done. The fresh case asserts the exact descriptor (owner, protected, one explicit
+   rule: the user, FullControl, CI|OI, propagation None); each descendant case also snapshots the descendant's descriptor.
+9. Minor, the runbook said macOS: done, Linux and Windows only.
+
 ### Tests
 
 Linux CI (`scripts/tests/test_specpulse_hosted_backup.py`, `WrapperLibraryTests`; PATH stubs for `uname`, `cygpath`,
@@ -168,8 +205,8 @@ Linux CI (`scripts/tests/test_specpulse_hosted_backup.py`, `WrapperLibraryTests`
   though the real mode is 700; ext2/ext3, xfs, btrfs, tmpfs and overlayfs pass. The existing POSIX test is unchanged.
 
 Windows, live (`scripts/tests/specpulse-backup-acl-live.sh`, repeatable, under `$TEMP`, `SP_ACL_LIVE_DOCKER=1` adds the
-bind-mount case). Run 2026-12-15 on the workstation after the implementation review: 31 passed, 0 failed, including the two
-callback-entry cases. Since plan round 2 that includes: a descendant directory
+bind-mount case). Run 2026-12-15 on the workstation after implementation review round 2: 36 passed, 0 failed, including the
+two callback-entry cases and the trailing-dot and trailing-space cases. Since plan round 2 that includes: a descendant directory
 without an inheritable rule refuses, unchanged; a path outside the profile (`C:\`) refuses and creates nothing; and a dot
 component refuses in both path forms. The earlier cases are:
 fresh (top and three subdirectories hold only the user's one rule, protected); a populated proved directory is accepted again
@@ -186,6 +223,8 @@ pass the walk.
 - An Administrator or SYSTEM can take ownership and read. That is equally true of root and `chmod 700`.
 - The proof is at provisioning time, as on POSIX. Between it and a later use, only a principal that can already write the
   user's profile (SYSTEM, Administrators) could swap a path component.
+- The DACL is read through .NET's security model, which drops entries that cannot grant access (implementation review
+  round 2, item 6).
 
 ## Part 2. The read-back's own, read-only Drive authorization
 

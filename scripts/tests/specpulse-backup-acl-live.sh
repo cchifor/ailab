@@ -9,17 +9,27 @@ case "$(uname -s)" in MINGW*|MSYS*|CYGWIN*) ;; *) echo "this check runs only on 
 here="$(cd "$(dirname "$0")" && pwd)"
 # shellcheck source=scripts/specpulse-backup-lib.sh
 . "$here/../specpulse-backup-lib.sh"
-base="$(mktemp -d "${TEMP:-/tmp}/sp-acl-live-XXXXXX")"
+# in mixed form (C:/...), which bash and the Windows programs (git, docker, PowerShell) all read the same way
+base="$(mktemp -d "${TEMP:-/tmp}/sp-acl-live-XXXXXX")" && [ -d "$base" ] && base="$(cygpath -am "$base")" && [ -d "$base" ] ||
+  { echo "cannot create the throwaway base directory; nothing was done" >&2; exit 2; }
+case "$base" in
+  [A-Za-z]:/*/sp-acl-live-??????) ;;
+  *) [ -d "$base" ] && rmdir "$base" 2>/dev/null; echo "unexpected base directory '$base'; nothing was done" >&2; exit 2 ;;
+esac
 pass=0; fail=0
 psh() { powershell.exe -NoProfile -NonInteractive -Command "$1"; }
 w() { cygpath -aw "$1"; }
 # .NET only (no Get-Acl: its module may not load in a Windows PowerShell started from another shell)
 acl() { echo "\$p = '$(w "$1")'; \$a = if ([IO.Directory]::Exists(\$p)) { [IO.Directory]::GetAccessControl(\$p) } else { [IO.File]::GetAccessControl(\$p) }"; }
 sddl() { psh "$(acl "$1"); \$a.GetSecurityDescriptorSddlForm('Access, Owner')" 2>/dev/null | tr -d '\r'; }
-only_me() {  # the DACL is protected and holds one rule, the invoking user's
+only_me() {  # exactly the owner-only descriptor: owned by the user, protected, ONE explicit rule: the user, FullControl, CI|OI
   psh "$(acl "$1"); \$me = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
-      \$r = @(\$a.GetAccessRules(\$true, \$true, [Security.Principal.SecurityIdentifier]))
-      if (\$a.AreAccessRulesProtected -and \$r.Count -eq 1 -and \$r[0].IdentityReference.Value -eq \$me) { 'yes' } else { 'no' }" | tr -d '\r'
+      \$S = [Security.Principal.SecurityIdentifier]; \$r = @(\$a.GetAccessRules(\$true, \$true, \$S))
+      \$raw = [Security.AccessControl.RawSecurityDescriptor]::new(\$a.GetSecurityDescriptorBinaryForm(), 0)
+      if (\$a.GetOwner(\$S).Value -eq \$me -and \$a.AreAccessRulesProtected -and \$raw.DiscretionaryAcl.Count -eq 1 -and \$r.Count -eq 1 -and
+          \$r[0].IdentityReference.Value -eq \$me -and \$r[0].AccessControlType -eq 'Allow' -and \$r[0].FileSystemRights -eq 'FullControl' -and
+          \$r[0].InheritanceFlags -eq 'ContainerInherit, ObjectInherit' -and \$r[0].PropagationFlags -eq 'None' -and -not \$r[0].IsInherited) {
+        'yes' } else { 'no' }" | tr -d '\r'
 }
 # a DACL written through Win32 as given (SDDL, protected), for entry types .NET's rule model does not build; the PowerShell
 # source goes in as -EncodedCommand, so no quoting survives a command line
@@ -39,13 +49,19 @@ expect_pass() {  # name dir subdirs...
   local name="$1" d="$2" out; shift 2
   if out="$(sp_owner_only_dir "$d" "$@" 2>&1)"; then ok "$name"; else bad "$name" "$out"; fi
 }
-expect_refusal() {  # name token dir subdirs...: refuses with that token and leaves the ACL of dir exactly as it was
-  local name="$1" token="$2" d="$3" before out; shift 3
+expect_refusal() {  # name token dir subdirs...: refuses with that token and leaves the ACL of dir, and of $SNAP when set (the
+  # descendant the case is about), exactly as it was
+  local name="$1" token="$2" d="$3" before snap="" out; shift 3
   before="$(sddl "$d")"
   if [ -e "$d" ] && [ -z "$before" ]; then bad "$name" "cannot read the ACL, so 'untouched' is unprovable"; return; fi
+  if [ -n "${SNAP:-}" ]; then
+    snap="$(sddl "$SNAP")"; [ -n "$snap" ] || { bad "$name" "cannot read the descendant's ACL"; return; }
+  fi
   if out="$(sp_owner_only_dir "$d" "$@" 2>&1)"; then bad "$name" "accepted"; return; fi
   case "$out" in *"FAIL $token"*) ;; *) bad "$name" "wrong refusal: $out"; return ;; esac
-  [ "$(sddl "$d")" = "$before" ] && ok "$name" || bad "$name" "the ACL was changed"
+  [ "$(sddl "$d")" = "$before" ] || { bad "$name" "the ACL was changed"; return; }
+  if [ -n "${SNAP:-}" ] && [ "$(sddl "$SNAP")" != "$snap" ]; then bad "$name" "the descendant's ACL was changed"; return; fi
+  ok "$name"
 }
 
 # 1. a fresh directory: created owner-only in one call, with its subdirectories
@@ -73,7 +89,7 @@ expect_refusal populated-not-inheritable state-acl-not-the-owner-only-rule "$bas
 expect_pass desc-setup "$base/desc" sets
 printf x > "$base/desc/sets/leak"
 icacls "$(w "$base/desc/sets/leak")" /grant '*S-1-1-0:(R)' >/dev/null
-expect_refusal descendant-other-principal state-acl-descendant-other-principal "$base/desc" sets
+SNAP="$base/desc/sets/leak" expect_refusal descendant-other-principal state-acl-descendant-other-principal "$base/desc" sets
 # 7. the directory itself, or a component of its path, is a junction: refused before anything is created
 expect_pass junction-target "$base/target"
 psh "New-Item -ItemType Junction -Path '$(w "$base/j")' -Target '$(w "$base/target")'" >/dev/null
@@ -91,7 +107,7 @@ psh "\$p = '$(w "$base/nd/sets/archive")'; \$me = [Security.Principal.WindowsIde
     \$s = New-Object Security.AccessControl.DirectorySecurity; \$s.SetAccessRuleProtection(\$true, \$false)
     \$s.AddAccessRule((New-Object Security.AccessControl.FileSystemAccessRule(\$me, 'FullControl', 'None', 'None', 'Allow')))
     [IO.Directory]::SetAccessControl(\$p, \$s)" >/dev/null
-expect_refusal descendant-not-inheritable state-acl-descendant-not-inheritable "$base/nd" sets
+SNAP="$base/nd/sets/archive" expect_refusal descendant-not-inheritable state-acl-descendant-not-inheritable "$base/nd" sets
 # 10. outside the user's profile (C:\ itself lets any user create folders): refused before anything is created
 out_dir="/c/sp-acl-live-outside-$$"
 expect_refusal outside-the-profile state-acl-outside-the-user-profile "$out_dir"
@@ -104,12 +120,25 @@ expect_refusal dot-component-windows-form state-acl-path "$(w "$base")\\fresh\\.
 expect_pass cb-setup "$base/cb" sets
 printf x > "$base/cb/sets/f"
 if set_raw_dacl "$base/cb/sets/f" "D:P(A;;FA;;;$me_sid)(XA;;FR;;;WD;(Exists WIN://SYSAPPID))"; then
-  expect_refusal descendant-callback-entry state-acl-descendant-unsupported-entry "$base/cb" sets
+  SNAP="$base/cb/sets/f" expect_refusal descendant-callback-entry state-acl-descendant-unsupported-entry "$base/cb" sets
 else bad descendant-callback-entry "setup: could not write the DACL"; fi
 mkdir "$base/cbt"; printf x > "$base/cbt/f"
 if set_raw_dacl "$base/cbt" "D:P(A;OICI;FA;;;$me_sid)(XA;;FR;;;$me_sid;(Exists WIN://SYSAPPID))"; then
   expect_refusal top-callback-entry state-acl-unsupported-entry "$base/cbt"
 else bad top-callback-entry "setup: could not write the DACL"; fi
+# 11c. a name ending in a dot or a space: Win32 would read a different object. In the given path: refused before any
+#      conversion, nothing created. As a descendant (only possible through a \\?\ path): refused, the descendant untouched.
+expect_refusal trailing-dot-in-the-path state-acl-path "$base/td./state"
+expect_refusal trailing-space-in-the-path state-acl-path "$base/ts /state"
+[ ! -e "$base/td." ] && [ ! -e "$base/td" ] && [ ! -e "$base/ts " ] && [ ! -e "$base/ts" ] && ok trailing-name-created-nothing ||
+  bad trailing-name-created-nothing
+expect_pass amb-setup "$base/amb" sets
+amb_win="\\\\?\\$(w "$base/amb/sets")\\x."
+psh "[IO.File]::WriteAllText('$amb_win', 'x')" >/dev/null 2>&1
+if [ "$(psh "if ([IO.File]::Exists('$amb_win')) { 'yes' }" 2>/dev/null | tr -d '\r')" = yes ]; then
+  printf x > "$base/amb/sets/x"   # the object a normalized path would read instead: owner-only, so the old walk passed
+  expect_refusal descendant-ambiguous-name state-acl-descendant-ambiguous-name "$base/amb" sets
+else bad descendant-ambiguous-name "setup: could not create a trailing-dot name"; fi
 # 12. inside a git work tree: refused
 if command -v git >/dev/null 2>&1; then
   git init -q "$base/repo" && out="$(sp_owner_only_dir "$base/repo/state" 2>&1)"
@@ -125,6 +154,7 @@ fi
 
 # cleanup: junctions first (removing the link, never its target), then the tree
 for j in "$base/j" "$base/jin/x"; do psh "if (Test-Path -LiteralPath '$(w "$j")') { [IO.Directory]::Delete('$(w "$j")') }" >/dev/null 2>&1; done
+[ -z "${amb_win:-}" ] || psh "if ([IO.File]::Exists('$amb_win')) { [IO.File]::Delete('$amb_win') }" >/dev/null 2>&1
 rm -rf "$base"
 echo "live ACL check: $pass passed, $fail failed"
 [ "$fail" = 0 ]
