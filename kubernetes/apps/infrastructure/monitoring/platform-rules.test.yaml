@@ -198,6 +198,9 @@ tests:
   # The 2026-12-15 shape that flapped the chart rule 82 times in 7 days: a 330 MiB file, in_use a
   # 98-112 MiB sawtooth (one dip under 100 MiB per 10-minute compaction), quota 2 GiB. Fragmented
   # (ratio ~0.33), but the file is far under a quarter of the quota, so it must stay quiet.
+  # The sawtooth alone would not fire the chart rule either (it never holds over 100 MiB for 10m), so the
+  # second member holds 110 MiB in use against the same 330 MiB file for the whole hour: the chart rule
+  # would page on it from 10m, and this one must not.
   - interval: 1m
     name: the steady-state fragmentation of a small database does not page
     input_series:
@@ -206,6 +209,12 @@ tests:
       - series: 'etcd_mvcc_db_total_size_in_use_in_bytes{job="kube-etcd", instance="192.168.0.41:2381"}'
         values: "102760448 104857600 106954752 109051904 111149056 113246208 115343360 115343360 116391936 117440512 102760448+1048576x9 102760448+1048576x9 102760448+1048576x9 102760448+1048576x9 102760448+1048576x9"
       - series: 'etcd_server_quota_backend_bytes{job="kube-etcd", instance="192.168.0.41:2381"}'
+        values: "2147483648+0x60"
+      - series: 'etcd_mvcc_db_total_size_in_bytes{job="kube-etcd", instance="192.168.0.43:2381"}'
+        values: "346030080+0x60"
+      - series: 'etcd_mvcc_db_total_size_in_use_in_bytes{job="kube-etcd", instance="192.168.0.43:2381"}'
+        values: "115343360+0x60"
+      - series: 'etcd_server_quota_backend_bytes{job="kube-etcd", instance="192.168.0.43:2381"}'
         values: "2147483648+0x60"
     alert_rule_test:
       - eval_time: 45m
@@ -373,7 +382,46 @@ tests:
                 "Unable to publish poll request" (HTTP 429). A lasting need for more is upstream-access-token
                 (an ntfy.sh account), the owner's call.
 
-  # The planned volume (~64/day) stays quiet.
+  # The threshold is strict, and it fires at once, with no pending hold. A counter at 0 for 100 minutes that
+  # then steps up: increase() does not extrapolate below a counter's zero, so the 24h sum is exactly the step.
+  # 150 does not page; 151 pages on the first evaluation after the step (a `for` would leave it pending).
+  - interval: 1m
+    name: exactly 150 does not page
+    input_series:
+      - series: 'alertmanager_notifications_total{integration="webhook", pod="alertmanager-0"}'
+        values: "0x100 150x60"
+    alert_rule_test:
+      - eval_time: 101m
+        alertname: NtfyUpstreamBudgetHigh
+        exp_alerts: []
+      - eval_time: 160m
+        alertname: NtfyUpstreamBudgetHigh
+        exp_alerts: []
+  - interval: 1m
+    name: 151 pages on the first evaluation
+    input_series:
+      - series: 'alertmanager_notifications_total{integration="webhook", pod="alertmanager-0"}'
+        values: "0x100 151x60"
+    alert_rule_test:
+      - eval_time: 100m
+        alertname: NtfyUpstreamBudgetHigh
+        exp_alerts: []
+      - eval_time: 101m
+        alertname: NtfyUpstreamBudgetHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "ntfy published 151 alert messages in 24h; ntfy.sh stops relaying iPhone pushes at 250"
+              description: >-
+                ntfy accepted 151 Alertmanager notifications in the last 24h. With
+                upstream-base-url set, each one is a poll request on ntfy.sh, which allows 250 per day per IP; past
+                that the iPhone gets no push for the rest of the day. Find the noisy group in Alertmanager
+                (alertmanager.chifor.me, or the ailab-alerts-low topic) and fix or route it; check the ntfy log for
+                "Unable to publish poll request" (HTTP 429). A lasting need for more is upstream-access-token
+                (an ntfy.sh account), the owner's call.
+
+  # A day a little over the planned volume (72/day here; ~64/day planned) stays quiet.
   - interval: 1m
     name: the planned ntfy volume does not page
     input_series:
@@ -385,7 +433,7 @@ tests:
         exp_alerts: []
 
   # An Alertmanager restart resets its counter; increase() must count across it, or a pod restart
-  # would hide a busy day. 0.12/min with a reset to 0 at 700m.
+  # would hide a busy day. 0.12/min with a reset to 0 at 701m.
   - interval: 1m
     name: a counter reset does not hide a busy day
     input_series:

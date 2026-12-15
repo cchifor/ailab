@@ -144,9 +144,9 @@ spec:
     # defaultRules.disabled in kube-prometheus-stack.yaml). The ratio half is upstream's; the size floor is not.
     # Upstream arms the ratio only when more than 100 MiB is IN USE. Here in_use is a sawtooth of 98-112 MiB with
     # a 10-minute compaction period, so it crosses 100 MiB every cycle: 82 firing episodes (median 6 min) in the 7
-    # days to 2026-12-15 while the ratio itself sat at 0.27-0.38 the whole time. Defragmenting does not stick
-    # either: the 2026-12-10 defrag took the file from 357 to 127 MB, it was back over 50% fragmented within ~15 h
-    # and at 330 MB within 5 days. At this size that is the workload's steady state, not a fault.
+    # days to 2026-12-15. The ratio sat at 0.27-0.38 for all of that week except the ~15 h after a defrag, which
+    # does not stick: the 2026-12-10 defrag took the file from 357 to 127 MB, it was back over 50% fragmented
+    # within ~15 h and at 330 MB within 5 days. At this size that is the workload's steady state, not a fault.
     # So the floor is on the FILE, relative to the backend quota: fragmented AND the file is over a quarter of
     # the quota, i.e. a defrag would give back real headroom. The file has plateaued at ~330-400 MB (the quota is
     # 2 GiB, so the floor is 512 MiB); etcdDatabaseQuotaLowSpace (critical, 95%) is unchanged behind it. Automating
@@ -183,9 +183,9 @@ spec:
     # notification ntfy refused (or never received: ntfy down) published nothing, so it spent nothing on
     # ntfy.sh (review, 2026-12-15). Retries are not double-counted: Alertmanager counts a notification once,
     # and once more as failed only after its last retry. The failed series may be absent: `or vector(0)`.
-    # 150 is 60% of the limit: the page goes out while there is budget left to deliver it. No `for`: a 24h
-    # increase does not flap, and a hold would spend the margin in a storm (at 7/min, 15 minutes is the
-    # last 100). It cannot see a 429 itself: ntfy accepting a message says nothing about ntfy.sh accepting
+    # 150 is 60% of the limit: the page goes out while there is budget left to deliver it. No `for`: a hold
+    # would spend the margin in a storm (at 7/min, 15 minutes is the last 100). A 24h sum moves slowly, but it
+    # can hover at 150 and fire and resolve more than once. Each firing is a real near-limit day. It cannot see a 429 itself: ntfy accepting a message says nothing about ntfy.sh accepting
     # its poll request. That is a WARN line in the ntfy log, and the page that would report it travels the
     # same failing path, so it is the operator's to check (no Loki ruler here).
     # The planned volume after the 2026-12-15 routing is ~64/day (replayed over the 7 days before it).

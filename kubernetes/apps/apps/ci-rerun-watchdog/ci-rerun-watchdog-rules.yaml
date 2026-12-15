@@ -2,7 +2,8 @@
 # ci-rerun-watchdog-rules.test.yaml, run by scripts/rules-lint.sh (discovery by `kind: PrometheusRule`;
 # the basename is unique repo-wide because its extractor refuses duplicates, and gatus already
 # owns `prometheusrule.yaml`).
-# All alerts route to ntfy today; severity is documentation until routing splits.
+# Routing splits by severity since 2026-12-15 (kube-prometheus-stack.yaml): the two criticals reach the
+# owner's phone (topic ailab-alerts), the warnings go to the operators' topic ailab-alerts-low.
 #
 # Metric names are the ones app.py renders (ci_rerun_watchdog_*); `job="ci-rerun-watchdog"` is
 # pinned by servicemonitor.yaml's relabeling, so the selectors here never depend on a default.

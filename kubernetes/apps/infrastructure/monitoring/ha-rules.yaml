@@ -1,5 +1,6 @@
 # Application-HA guardrails (ADR 0016, issue #100). `release: kube-prometheus-stack` so the operator's
-# ruleSelector picks it up. All alerts route to ntfy (catch-all receiver).
+# ruleSelector picks it up. The criticals reach the owner's phone (ntfy topic ailab-alerts), the warnings
+# the operators' topic ailab-alerts-low (kube-prometheus-stack.yaml, since 2026-12-15).
 #
 # Staging: CriticalWorkloadSingleReplica's regex lists only the workloads that are ALREADY multi-replica
 # — each app's HA PR extends it (grafana, authelia) and the infra-pg PR adds InfraPostgresPodCountLow.

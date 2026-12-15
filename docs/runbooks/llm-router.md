@@ -1987,9 +1987,9 @@ limited, critical). Thresholds come from the incident's and the healthy day's nu
 Since 2026-10-26 the two per-account rules are `warning` for Codex (and every non-Claude provider) and
 `info` for Claude: `pool-claude` routes around one spent Claude account by itself, so the Claude
 warning is the pool's, `LlmRouterClaudePoolHeadroomLow` (fewer than two Claude accounts below 90 % of
-their weekly window for 30 m). `info` alerts reach ntfy only while something in the `llm-router`
-namespace is warning or worse (InfoInhibitor, kube-prometheus-stack.yaml); otherwise they are
-dashboard context.
+their weekly window for 30 m). Since 2026-12-15, `info` alerts do not reach ntfy at all (Alertmanager
+routes `severity=info` to null, kube-prometheus-stack.yaml): they are dashboard and Alertmanager context.
+The per-account `warning`s go to the operators' topic `ailab-alerts-low`, not the owner's phone.
 
 **Reviewer bot (ailab #1322).** A backend overload the router reports is `UpstreamBusy` on
 reviewer-1/2: no park, no tier descent, no ordinary or deadline attempt; its own counter

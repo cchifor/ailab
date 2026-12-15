@@ -638,11 +638,12 @@ tests:
               instance: "192.168.0.10:9100"
               mountpoint: /workspace
             exp_annotations:
-              summary: "Dev worker 192.168.0.10:9100 /workspace <5% free: full within minutes"
+              summary: "Dev worker 192.168.0.10:9100 /workspace under 5% free"
               description: >-
-                192.168.0.10:9100 /workspace has been under 5% free for 5m, past what
-                dev-worker-disk-guard could reclaim. At 100% the agent on it cannot start any command,
-                cleanup included. Free space by hand now: `sudo cleanup --dry-run`, `docker system df`,
+                192.168.0.10:9100 /workspace has been under 5% free for 5m, and
+                dev-worker-disk-guard has not brought it back. At 100% the agent on it cannot start any
+                command, cleanup included. Check the guard (`journalctl -u dev-worker-disk-guard -n 50`),
+                then free space by hand: `cleanup --dry-run`, `docker system df`,
                 `sudo du -xh --max-depth=2 /workspace | sort -rh | head` (on `/`, `$HOME`
                 first). Runbook: docs/runbooks/dev-workers.md § Disk full.
 
@@ -656,6 +657,10 @@ tests:
         values: "6335076761x9 4294967296x2 6335076761x8"
     alert_rule_test:
       - eval_time: 9m
+        alertname: DevWorkerDiskCritical
+        exp_alerts: []
+      # The last minute of the dip (10m-12m under 5%): pending, not firing.
+      - eval_time: 12m
         alertname: DevWorkerDiskCritical
         exp_alerts: []
       - eval_time: 13m
