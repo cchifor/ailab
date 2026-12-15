@@ -1600,6 +1600,31 @@ silenced: the page arriving is part of what is verified.
 5. Record the result here: the date, the start, firing, last-line and resolved times, the two counts of check (a), the
    result of check (b), and who ran it. Until that record exists, the Phase 4 gate is not met.
 
+**Result, 2026-12-15 (the operator): PASS. The Phase 4 alert gate is met.**
+
+- Loaded: Flux applied `ee32406c` (the #2387 merge, 09:52:08Z), Gatus logged no config error, the probe read `1`, and
+  both rules were listed `inactive` with health `ok`. The dry run passed with no Pod Security warning. The test pod
+  ran the live app image `8f9983e2`.
+- Times (UTC). The probe and alert states come from a once-a-minute Prometheus read, so each is "by" that read:
+
+  | Step | Time |
+  |---|---|
+  | Owner told (desktop notification) | 10:05Z |
+  | Pod started | 10:05:15 |
+  | Gatus first red result | 10:06:37 (third line) |
+  | Probe series `0`, alert `pending` | by 10:07:25 |
+  | Alert `firing` | by 10:17:26 |
+  | Alertmanager webhook (ntfy) send | 10:18:00, the first since the start |
+  | Last test line | 10:17:46 |
+  | Pod deleted | 10:18:23 |
+  | Probe series `1`, no alert | by 10:21:33, 3.8 minutes after the last line |
+  | Webhook sends after the resolve | 10:21:00, 10:23:00 (the resolve is one of them; the counter is not per alert) |
+
+- Check (a): Loki held 25 lines of the test pod, and the pod's own count was 25.
+- Check (b): every Gatus result from 10:05:07Z to 10:17:37Z reads `green` (the first three) or `lines`, with no
+  `QUERY FAILED`.
+- `SpecPulseProvisioningSignalMissing` and `GatusEndpointDown` did not appear in `ALERTS` at any read.
+
 ## Replication alert / failed standby
 
 Nothing re-clones this cluster automatically (the `cnpg-lost-slot-reclone` CronJob targets `infra-pg` only), and a
