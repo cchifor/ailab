@@ -326,7 +326,47 @@ tests:
             exp_annotations:
               summary: "ntfy published 173 alert messages in 24h; ntfy.sh stops relaying iPhone pushes at 250"
               description: >-
-                Alertmanager sent 173 ntfy notifications in the last 24h. With
+                ntfy accepted 173 Alertmanager notifications in the last 24h. With
+                upstream-base-url set, each one is a poll request on ntfy.sh, which allows 250 per day per IP; past
+                that the iPhone gets no push for the rest of the day. Find the noisy group in Alertmanager
+                (alertmanager.chifor.me, or the ailab-alerts-low topic) and fix or route it; check the ntfy log for
+                "Unable to publish poll request" (HTTP 429). A lasting need for more is upstream-access-token
+                (an ntfy.sh account), the owner's call.
+
+  # Failed notifications published nothing, so they spent nothing upstream: 173 attempts of which 72 failed
+  # (ntfy down for part of the day) is 101 accepted, under 150. A failed series at 0 subtracts nothing, so
+  # the same 173 attempts with no failure page (the absent failed series is the case above).
+  - interval: 1m
+    name: failed notifications do not count against the budget
+    input_series:
+      - series: 'alertmanager_notifications_total{integration="webhook", pod="alertmanager-0"}'
+        values: "0+0.12x1500"
+      - series: 'alertmanager_notifications_failed_total{integration="webhook", pod="alertmanager-0", reason="serverError"}'
+        values: "0+0.05x1500"
+    alert_rule_test:
+      - eval_time: 1450m
+        alertname: NtfyUpstreamBudgetHigh
+        exp_alerts: []
+  - interval: 1m
+    name: a failed series at zero subtracts nothing
+    input_series:
+      - series: 'alertmanager_notifications_total{integration="webhook", pod="alertmanager-0"}'
+        values: "0+0.12x1500"
+      - series: 'alertmanager_notifications_failed_total{integration="webhook", pod="alertmanager-0", reason="serverError"}'
+        values: "0x1500"
+      # Failures of another integration are not ntfy's and must not be subtracted.
+      - series: 'alertmanager_notifications_failed_total{integration="email", pod="alertmanager-0", reason="other"}'
+        values: "0+1x1500"
+    alert_rule_test:
+      - eval_time: 1450m
+        alertname: NtfyUpstreamBudgetHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "ntfy published 173 alert messages in 24h; ntfy.sh stops relaying iPhone pushes at 250"
+              description: >-
+                ntfy accepted 173 Alertmanager notifications in the last 24h. With
                 upstream-base-url set, each one is a poll request on ntfy.sh, which allows 250 per day per IP; past
                 that the iPhone gets no push for the rest of the day. Find the noisy group in Alertmanager
                 (alertmanager.chifor.me, or the ailab-alerts-low topic) and fix or route it; check the ntfy log for
@@ -360,7 +400,7 @@ tests:
             exp_annotations:
               summary: "ntfy published 173 alert messages in 24h; ntfy.sh stops relaying iPhone pushes at 250"
               description: >-
-                Alertmanager sent 173 ntfy notifications in the last 24h. With
+                ntfy accepted 173 Alertmanager notifications in the last 24h. With
                 upstream-base-url set, each one is a poll request on ntfy.sh, which allows 250 per day per IP; past
                 that the iPhone gets no push for the rest of the day. Find the noisy group in Alertmanager
                 (alertmanager.chifor.me, or the ailab-alerts-low topic) and fix or route it; check the ntfy log for

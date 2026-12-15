@@ -178,23 +178,32 @@ spec:
     # address). Past it ntfy.sh answers 429 and the phone gets NO push for the rest of the day, criticals
     # included, with only a WARN line in the ntfy log. Alertmanager is the main publisher (every webhook receiver
     # here is ntfy; Gatus and the QNAP publish directly but rarely: 0 of the 87 messages in ntfy's cache on
-    # 2026-12-15), so its notification count is the budget gauge: an estimate, low by their share. 150 is
-    # 60% of the limit: the page goes out while there is budget left to deliver it. No `for`: a 24h increase
-    # does not flap, and a hold would spend the margin in a storm (at 7/min, 15 minutes is the last 100).
-    # It cannot see a 429 itself; that is a WARN line in the ntfy log, and the page that would report it
-    # travels the same failing path, so it is the operator's to check (no Loki ruler here).
+    # 2026-12-15), so the notifications ntfy accepted are the budget gauge: an estimate, low by their share.
+    # Accepted = attempted minus failed. alertmanager_notifications_total counts every attempt, and a
+    # notification ntfy refused (or never received: ntfy down) published nothing, so it spent nothing on
+    # ntfy.sh (review, 2026-12-15). Retries are not double-counted: Alertmanager counts a notification once,
+    # and once more as failed only after its last retry. The failed series may be absent: `or vector(0)`.
+    # 150 is 60% of the limit: the page goes out while there is budget left to deliver it. No `for`: a 24h
+    # increase does not flap, and a hold would spend the margin in a storm (at 7/min, 15 minutes is the
+    # last 100). It cannot see a 429 itself: ntfy accepting a message says nothing about ntfy.sh accepting
+    # its poll request. That is a WARN line in the ntfy log, and the page that would report it travels the
+    # same failing path, so it is the operator's to check (no Loki ruler here).
     # The planned volume after the 2026-12-15 routing is ~64/day (replayed over the 7 days before it).
     # EXPECTED right after that change: the window still holds the old ~158/day, so this fires once and
     # resolves within a few hours as the old traffic leaves the 24h window.
     - name: alert-delivery
       rules:
         - alert: NtfyUpstreamBudgetHigh
-          expr: sum(increase(alertmanager_notifications_total{integration="webhook"}[24h])) > 150
+          expr: |
+            (
+              sum(increase(alertmanager_notifications_total{integration="webhook"}[24h]))
+                - (sum(increase(alertmanager_notifications_failed_total{integration="webhook"}[24h])) or vector(0))
+            ) > 150
           labels: { severity: warning }
           annotations:
             summary: "ntfy published {{ $value | printf \"%.0f\" }} alert messages in 24h; ntfy.sh stops relaying iPhone pushes at 250"
             description: >-
-              Alertmanager sent {{ $value | printf "%.0f" }} ntfy notifications in the last 24h. With
+              ntfy accepted {{ $value | printf "%.0f" }} Alertmanager notifications in the last 24h. With
               upstream-base-url set, each one is a poll request on ntfy.sh, which allows 250 per day per IP; past
               that the iPhone gets no push for the rest of the day. Find the noisy group in Alertmanager
               (alertmanager.chifor.me, or the ailab-alerts-low topic) and fix or route it; check the ntfy log for

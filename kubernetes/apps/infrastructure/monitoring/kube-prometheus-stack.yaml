@@ -143,8 +143,9 @@ spec:
               repeat_interval: 4h
             # The warnings that page, by name, in four groups. None of them fired in the 7 days to
             # 2026-12-15, so they cost the phone nothing in steady state. A new warning lands on ntfy-low
-            # until it is added here. Something down: a node, a control-plane etcd member (the CP disks are
-            # on the QNAP, ADR 0043), a user-facing service.
+            # until it is added here, with a case in alertmanager-routes.test.txt (CI runs every case through
+            # amtool: scripts/alertmanager-routes-lint.sh). Something down: a node, a control-plane etcd
+            # member (the CP disks are on the QNAP, ADR 0043), a user-facing service.
             - receiver: ntfy
               matchers: ['severity = "warning"', 'alertname =~ "KubeNodeNotReady|KubeNodeUnreachable|etcdMembersDown|GatusEndpointDown"']
               repeat_interval: 4h

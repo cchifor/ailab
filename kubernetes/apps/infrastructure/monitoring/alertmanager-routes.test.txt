@@ -1,0 +1,63 @@
+# Alertmanager routing cases for kube-prometheus-stack.yaml's alertmanager.config, run by
+# scripts/alertmanager-routes-lint.sh (CI: rules-lint) through `amtool config routes test`. Not a kustomize resource.
+#
+# One case per line: the receiver the label set must reach, then the labels. `#` starts a comment.
+# The receivers: `ntfy` is topic ailab-alerts, the owner's phone. `ntfy-low` is topic ailab-alerts-low, the
+# operators' feed. `null` drops the alert. An alert is first-match: a case that lands on the wrong receiver fails CI.
+# Add a case when you add an alert to the phone routes. Add one too when an alert must stay off the phone.
+
+# Criticals page the phone, whatever the namespace.
+ntfy      alertname=etcdNoLeader severity=critical namespace=kube-system
+ntfy      alertname=VeleroBackupStale severity=critical
+ntfy      alertname=CIRunnerDiskCritical severity=critical namespace=monitoring
+ntfy      alertname=DevWorkerDiskCritical severity=critical namespace=monitoring
+ntfy      alertname=SpecPulseProvisioningStalled severity=critical namespace=specpulse-hosted
+# The one critical routed low: disk-guard is already reclaiming (DevWorkerDiskCritical is its page).
+ntfy-low  alertname=DevWorkerDiskFilling severity=critical namespace=monitoring
+
+# The named warnings that page: something down.
+ntfy      alertname=KubeNodeNotReady severity=warning namespace=kube-system
+ntfy      alertname=KubeNodeUnreachable severity=warning namespace=kube-system
+ntfy      alertname=etcdMembersDown severity=warning namespace=kube-system
+ntfy      alertname=GatusEndpointDown severity=warning namespace=gatus
+# Data at risk.
+ntfy      alertname=ProxmoxNvmeMediaErrors severity=warning namespace=monitoring
+ntfy      alertname=ProxmoxNvmeSmartMetricsStale severity=warning namespace=monitoring
+ntfy      alertname=BackupOffsiteSyncStale severity=warning namespace=monitoring
+ntfy      alertname=VeleroWeeklyBackupStale severity=warning namespace=monitoring
+ntfy      alertname=CNPGBackupFailing severity=warning namespace=databases
+ntfy      alertname=RelayBackupScheduleStale severity=warning namespace=relay
+# Credentials outside their path.
+ntfy      alertname=GiteaOrgAccountHasTokens severity=warning namespace=monitoring
+ntfy      alertname=GiteaOwnerOAuthGrant severity=warning namespace=monitoring
+ntfy      alertname=GiteaOwnerTokenStanding severity=warning namespace=monitoring
+ntfy      alertname=GiteaWorkerBotUnexpectedToken severity=warning namespace=monitoring
+ntfy      alertname=GiteaWorkerBotOutsideSlotList severity=warning namespace=monitoring
+ntfy      alertname=OpenBaoRetiredProvisionerTokenPresent severity=warning namespace=monitoring
+ntfy      alertname=GatekeeperFleetApplyTokenMinted severity=warning namespace=strive
+ntfy      alertname=GatekeeperApiKeyUsed severity=warning namespace=strive
+ntfy      alertname=StriveTestBypassFromEdge severity=warning namespace=strive
+# Blind spots and the ntfy.sh budget.
+ntfy      alertname=VLLMContentProbeMissing severity=warning namespace=gatus
+ntfy      alertname=SpecPulseProvisioningSignalMissing severity=warning namespace=specpulse-hosted
+ntfy      alertname=NtfyUpstreamBudgetHigh severity=warning namespace=monitoring
+
+# A paging name is not enough: the named routes also require severity=warning.
+ntfy-low  alertname=KubeNodeNotReady
+ntfy-low  alertname=KubeNodeNotReady severity=none
+ntfy-low  alertname=GiteaOwnerTokenStandingX severity=warning
+# The 7-day noise leaders of 2026-12-15 stay off the phone.
+ntfy-low  alertname=etcdDatabaseHighFragmentationRatio severity=warning namespace=kube-system
+ntfy-low  alertname=RelayHolderObservationMissing severity=warning namespace=relay
+ntfy-low  alertname=LlmRouterAccountFailing severity=warning namespace=llm-router
+ntfy-low  alertname=CIRunnerDiskPressureSustained severity=warning namespace=monitoring
+ntfy-low  alertname=DevWorkerDiskLow severity=warning namespace=monitoring
+ntfy-low  alertname=ReviewbotMergeBlocked severity=warning namespace=monitoring
+ntfy-low  alertname=SomethingWithoutSeverity
+
+# Dropped: info, and the inhibition-only alerts.
+null      alertname=AiNodeNvmeWearHigh severity=info namespace=monitoring
+null      alertname=KubeNodeNotReady severity=info
+null      alertname=Watchdog severity=none
+null      alertname=InfoInhibitor severity=none
+null      alertname=CloudlabAsleep
