@@ -68,7 +68,22 @@ Those can write to every repository the account reaches, including the GitHub mi
    the same value into the running container: `specpulse secret set github_token --value-file <tmp> --db
    /data/specpulse.db`, with the temp file under `/tmp`, removed at once. Otherwise roll the pod
    (`kubectl -n specpulse rollout restart deploy/specpulse`).
-4. **Revoke the token it replaces** on GitHub, and confirm the old one answers 401. A rotation is complete only then.
+4. **Before revoking:**
+   - Confirm that the hosted kartra.com workspace (specpulse.ai) is outside its Sunday 06:00 UTC schedule, has no run
+     in flight, and that you can do step 5 straight away. Its runs fail from the revocation until step 5 is done.
+   - Then **revoke the token it replaces** on GitHub, and confirm the old one answers 401.
+5. **Repeat the copy in that workspace.** It has its own one-time copy of this token and never reads this Secret.
+   Follow `docs/runbooks/specpulse-hosted.md`, "The kartra.com workspace", "Repeating a copy after a rotation",
+   including its key check. That procedure revokes before it stores, on purpose: once a value is replaced there, the
+   hosted web no longer redacts it, so it must already be worthless.
+
+   A rotation is complete only then.
+
+The same workspace also holds a copy of `router-key`. A rotation of that key must be repeated there too (the same
+section).
+
+The workspace's schedule, Sunday 06:00 UTC, is two hours after this installation's. Both run on the same router route
+and key. Keep the gap if you change either schedule.
 
 Rotation record: 2026-11-27, `e0784b` (personal resource owner, from #2054) was replaced by `310274` (`kartrainc`,
 Contents read-only; #2057). `e0784b` was revoked by the owner the same day; `/user` and both repositories answer 401.
