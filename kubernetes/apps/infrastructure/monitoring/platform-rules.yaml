@@ -197,6 +197,6 @@ spec:
               Alertmanager sent {{ $value | printf "%.0f" }} ntfy notifications in the last 24h. With
               upstream-base-url set, each one is a poll request on ntfy.sh, which allows 250 per day per IP; past
               that the iPhone gets no push for the rest of the day. Find the noisy group in Alertmanager
-              (alertmanager.chifor.me, or the ntfy-low topic) and fix or route it; check the ntfy log for
+              (alertmanager.chifor.me, or the ailab-alerts-low topic) and fix or route it; check the ntfy log for
               "Unable to publish poll request" (HTTP 429). A lasting need for more is upstream-access-token
               (an ntfy.sh account), the owner's call.
