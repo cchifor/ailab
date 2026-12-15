@@ -421,6 +421,34 @@ tests:
                 "Unable to publish poll request" (HTTP 429). A lasting need for more is upstream-access-token
                 (an ntfy.sh account), the owner's call.
 
+  # The subtraction is exact, not just present: 200 attempts with 49 failed is 151 accepted, which pages. A rule
+  # that subtracted too much (the failures twice, or every reason's series without the integration filter)
+  # would stay under 150 and fail this case.
+  - interval: 1m
+    name: 200 attempts with 49 failed pages at 151
+    input_series:
+      - series: 'alertmanager_notifications_total{integration="webhook", pod="alertmanager-0"}'
+        values: "0x100 200x60"
+      - series: 'alertmanager_notifications_failed_total{integration="webhook", pod="alertmanager-0", reason="serverError"}'
+        values: "0x100 49x60"
+      - series: 'alertmanager_notifications_failed_total{integration="email", pod="alertmanager-0", reason="other"}'
+        values: "0x100 30x60"
+    alert_rule_test:
+      - eval_time: 101m
+        alertname: NtfyUpstreamBudgetHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "ntfy published 151 alert messages in 24h; ntfy.sh stops relaying iPhone pushes at 250"
+              description: >-
+                ntfy accepted 151 Alertmanager notifications in the last 24h. With
+                upstream-base-url set, each one is a poll request on ntfy.sh, which allows 250 per day per IP; past
+                that the iPhone gets no push for the rest of the day. Find the noisy group in Alertmanager
+                (alertmanager.chifor.me, or the ailab-alerts-low topic) and fix or route it; check the ntfy log for
+                "Unable to publish poll request" (HTTP 429). A lasting need for more is upstream-access-token
+                (an ntfy.sh account), the owner's call.
+
   # A day a little over the planned volume (72/day here; ~64/day planned) stays quiet.
   - interval: 1m
     name: the planned ntfy volume does not page
