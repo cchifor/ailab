@@ -136,10 +136,12 @@ spec:
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
       # Rollback from v0.24.0: prefer a forward fix. Image-only rollback is not supported on schema 121.
       # Restore the operator's matched pre-roll database dump AND archive volume, taken immediately before
-      # the roll. Record that backup-set ID in the pin PR BEFORE merge. Follow the recovery fencing runbook.
+      # the roll. Record that backup-set ID here and in the pin PR BEFORE merge. Follow the recovery fencing
+      # runbook. Pre-roll backup-set ID (schema 116): PENDING, filled in before merge.
       # Then re-pin both v0.23.0 control-plane images to
       #   sha256:0158d8c439a0860d474de4fb054f4a403c345de8e6a4589d9ef3d51407967f47, together with v0.23.0's release file
-      #   and signed worker images from ailab e28aeb4e (release.json 40abc287dc28e73644278001b72ead667e516c8c).
+      #   and signed worker images from ailab e28aeb4e (release.json 40abc287dc28e73644278001b72ead667e516c8c,
+      #   kustomization.yaml f2b68586dd5c07ca5e5b8ca47451fcc12d7eebf9).
       #   minClusterTool returns to 0.23.0. The v0.23.0 recovery gates require exactly schema 1..116.
       # Older rollback notes below apply only after restoring their matching schema and backup:
       # Rollback from v0.23.0: re-pin v0.22.3 control plane
