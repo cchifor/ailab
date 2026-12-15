@@ -105,8 +105,8 @@ spec:
       labels:
         app: llm-router
       annotations:
-        chifor.me/source-commit: e78edaeba262f54f693384e08e3b454bd96f858c
-        chifor.me/release: router-0.1.0-20261214-main-e78edae
+        chifor.me/source-commit: e55a8c498e53091e48ee084608bfafe4fcef2e9b
+        chifor.me/release: router-0.1.0-20261215-main-e55a8c4
     spec:
       automountServiceAccountToken: false # the router needs no API access
       tolerations:
@@ -124,7 +124,7 @@ spec:
       # later restarts never overwrite it. Retain this backup while init is present.
       initContainers:
         - name: backup-before-inference-sessions
-          image: registry.chifor.me/llm-router/router@sha256:58ff0598778b6e73b22d739dd6b4315d0f1ed3ffa95629bd4d53fdca62b4f427
+          image: registry.chifor.me/llm-router/router@sha256:ffeaf88392e36a5c188b6d01b62591fa6ee03332c734d26d2be368dccaf7e840
           command: [node, /app/deploy/backup-router.mjs]
           env:
             - {name: ROUTER_BACKUP_LABEL, value: pre-route-lifecycle-20261214}
@@ -140,18 +140,21 @@ spec:
             - {name: tmp, mountPath: /tmp}
       containers:
         - name: router
-          # llm-router main e78edae (the merge of #253): the live 1c7b5ae plus #242 (prepaid balances), #240 (route callers,
-          # console data per signed-in identity), #247 (balance on Status), #248 (route lifecycle: review, archive, restore),
-          # #251 (Status page cache) and #253 (Claude plan-limit headers kept on native Messages replies).
-          # Storage migration: SQLite user_version 8 to 9, three new balance tables; existing tables are untouched.
-          # Relay publication 190798; archive
-          # sha256:efe95df740155948bdb929e678877261cbcb1f60c732e73d60ff13d9d5c8b487; see relay-router-main-e78edae-20261214.md.
+          # llm-router main e55a8c4 (the merge of #254): the live e78edae plus #255 (Status statistics read in one pass,
+          # identical reads shared), #252 (workspace subscription setup), #256 (prepared journal write statements) and #254
+          # (Status sections shown as their readings arrive; web assets served precompressed, br or gzip).
+          # #252 is dormant here: its plugin loads only when WORKSPACE_SUBSCRIPTIONS_VERIFY_KEY is set, and this
+          # deployment sets neither of its two variables. Setting it, directly or through a new envFrom, ACTIVATES a plugin
+          # that has never been staged or rolled here: that is an owner decision with its own runbook (llm-router ADR 0006),
+          # never a side effect of wiring a secret.
+          # No storage change: SQLite stays at user_version 9 with the same tables. The backup label is unchanged, so the
+          # init container only verifies the existing pre-route-lifecycle-20261214 snapshot.
+          # Relay publication 191105; archive
+          # sha256:76a79e8bd973473a17ca93cba6440c875963b70c678c2824bca2686acab6e50d; see relay-router-main-e55a8c4-20261215.md.
           # Rollback: revert this change (the previous image
-          # registry.chifor.me/llm-router/router@sha256:b55093e303df8102aa3c53e69045ad7dc2daf4950e0d7c98c94cd48553d35bc6, source 1c7b5ae).
-          # Staged: the previous image starts and serves on the v9 data, which stays at user_version 9; no restore is needed.
-          # First restore any route archived since the roll (#248) and save balancePlans and every accounts[].billingOrg
-          # (#242): the previous image drops all three fields. Write them back after rolling forward again.
-          image: registry.chifor.me/llm-router/router@sha256:58ff0598778b6e73b22d739dd6b4315d0f1ed3ffa95629bd4d53fdca62b4f427
+          # registry.chifor.me/llm-router/router@sha256:58ff0598778b6e73b22d739dd6b4315d0f1ed3ffa95629bd4d53fdca62b4f427, source e78edae).
+          # Staged: the previous image starts and serves on the same data at user_version 9; no database or configuration step.
+          image: registry.chifor.me/llm-router/router@sha256:ffeaf88392e36a5c188b6d01b62591fa6ee03332c734d26d2be368dccaf7e840
           imagePullPolicy: IfNotPresent
           workingDir: /app
           command: [node, dist/apps/router/main.js]
