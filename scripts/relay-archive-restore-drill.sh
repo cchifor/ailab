@@ -81,6 +81,8 @@ say() { printf '%s %s\n' "$(date -u +%H:%M:%SZ)" "$*" >&2; }
 fail() { say "FAILED: $*"; exit 1; }
 inconclusive() { say "INCONCLUSIVE: $*"; exit 2; }
 refuse() { say "REFUSED: $*"; exit 3; }
+# Every Velero resource is named with its group: the cluster also serves backups.postgresql.cnpg.io, and a bare
+# "backup" resolves to CloudNativePG's (test-relay-backup.py pins this).
 # shellcheck disable=SC2086 # KUBECTL is a command with its arguments, split on purpose
 k() { $KUBECTL "$@" | tr -d '\r'; }
 
@@ -116,16 +118,17 @@ else
     refuse "relay-agent-archives lacks ailab.io/velero-skip=always"
   k -n velero get configmap velero-volume-policy -o jsonpath='{.data.volume-policy\.yaml}' | grep -q 'ailab.io/velero-skip: always' ||
     refuse "velero-volume-policy does not skip ailab.io/velero-skip=always"
-  bsl_url=$(k -n velero get backupstoragelocation default -o jsonpath='{.spec.config.s3Url}')
-  BUCKET=$(k -n velero get backupstoragelocation default -o jsonpath='{.spec.objectStorage.bucket}')
-  REGION=$(k -n velero get backupstoragelocation default -o jsonpath='{.spec.config.region}')
-  bsl_prefix=$(k -n velero get backupstoragelocation default -o jsonpath='{.spec.objectStorage.prefix}')
+  bsl_url=$(k -n velero get backupstoragelocations.velero.io default -o jsonpath='{.spec.config.s3Url}')
+  BUCKET=$(k -n velero get backupstoragelocations.velero.io default -o jsonpath='{.spec.objectStorage.bucket}')
+  REGION=$(k -n velero get backupstoragelocations.velero.io default -o jsonpath='{.spec.config.region}')
+  bsl_prefix=$(k -n velero get backupstoragelocations.velero.io default -o jsonpath='{.spec.objectStorage.prefix}')
   ENDPOINT=${bsl_url#*://}
   ENDPOINT=${ENDPOINT%/}
   PREFIX=${bsl_prefix:+${bsl_prefix%/}/}kopia/relay/
   [[ -n $BUCKET && -n $ENDPOINT ]] || refuse "the default BackupStorageLocation has no bucket or s3Url"
   if [[ -n $FROM_BACKUP ]]; then
-    [[ $(k -n velero get backup "$FROM_BACKUP" -o jsonpath='{.status.phase}') == Completed ]] || refuse "backup $FROM_BACKUP is not Completed"
+    [[ $(k -n velero get backups.velero.io "$FROM_BACKUP" -o jsonpath='{.status.phase}') == Completed ]] ||
+      refuse "backup $FROM_BACKUP is not Completed"
   else
     active=$(k -n relay get jobs -o jsonpath='{range .items[?(@.status.active)]}{.metadata.name}{" "}{end}')
     [[ -z $active ]] || refuse "a relay Job is running: $active"
@@ -372,7 +375,7 @@ spec:
 EOF
     deadline=$((SECONDS + 3 * 3600))
     while :; do
-      phase=$(k -n velero get backup "$P" -o jsonpath='{.status.phase}')
+      phase=$(k -n velero get backups.velero.io "$P" -o jsonpath='{.status.phase}')
       case "$phase" in
         Completed) break ;;
         Failed|FailedValidation|PartiallyFailed) fail "Backup $P is $phase" ;;
@@ -386,7 +389,7 @@ EOF
   fi
 
   # -------------------------------------------------------------- the archive-backup snapshot
-  volumes=$(k -n velero get podvolumebackups -l "velero.io/backup-name=$BACKUP" \
+  volumes=$(k -n velero get podvolumebackups.velero.io -l "velero.io/backup-name=$BACKUP" \
     -o jsonpath='{range .items[*]}{.spec.pod.namespace}{" "}{.spec.volume}{" "}{.status.phase}{" "}{.status.snapshotID}{" "}{.status.progress.totalBytes}{"\n"}{end}' | awk '$1 == "relay"')
   say "relay volumes in $BACKUP: $(awk '{printf "%s(%s) ", $2, $3}' <<<"$volumes")"
   awk '$2 == "agent-archives" || $2 == "agent-git"' <<<"$volumes" | grep -q . && fail "the live archive or git volume was copied: the skip rule is not in effect"
