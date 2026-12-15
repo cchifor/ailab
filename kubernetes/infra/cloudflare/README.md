@@ -118,6 +118,12 @@ Zones: a record lives in its host's `zone` (default `chifor.me`) and is named by
 refuses one, also in a `-target` plan. Direct-mode records point at `local.direct_target` (`chifor.me`,
 the name the gateway's DDNS keeps on the WAN address) whatever the host's zone.
 
+Some records serve no edge host, so they are declared outside the registry, each with its reason in its file:
+`registry-dns.tf` (`registry.chifor.me`, the Zot LXC), `relay-probe-dns.tf` (`relay-private-probe.chifor.me`,
+Relay's DNS-rebinding probe) and `specpulse-site-verification.tf`. That last one is the `specpulse.ai` apex TXT
+record that Google Search Console verifies the domain property with. The owner made it in the dashboard
+(2026-12-15), and its import block adopted it. **Removing or changing it un-verifies the property.**
+
 Before P4 (2026-10-27) the resource was `cloudflare_dns_record.tunnel`, fed by `var.tunnel_hostnames`;
 `moved.tf` carries the state across, forward only. Records first created outside Terraform were adopted by
 import blocks, each deleted once adopted (the last, `relay-import.tf`, after P4's apply on 2026-10-27). Read
