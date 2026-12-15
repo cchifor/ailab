@@ -1113,6 +1113,13 @@ Design and reasons: `plans/2026-12-14-specpulse-hosted-phase25-backup-plan.md`. 
 Keycloak database dump, the `control` and `customers` volumes copied offline, and a manifest binding them to the exact
 images and Git revisions. It is taken only with every writer stopped, encrypted to one age public key, kept on the
 workstation outside any worktree, and copied to Drive. It is UNVERIFIED until the Drive read-back and a drill pass.
+The workstation state directory (`SP_BACKUP_STATE`, default `~/.sp-backup`) must be owner-only, and every recipe proves it
+first. On Linux and macOS that is mode 700 (on Linux, only on a filesystem that enforces modes). Under Git Bash on Windows
+the emulated mode is never read: the directory must be inside the user's profile, its NTFS ACL must be protected and hold one
+rule, the invoking user's, inherited by everything inside, and nothing inside may grant anyone else or be a junction
+(`FAIL state-acl-*` names what failed). A missing directory is
+created that way and an empty one is repaired; a populated one is never rewritten. `scripts/tests/specpulse-backup-acl-live.sh`
+checks this on the workstation.
 The set is secret-bearing (realm signing keys, possibly the Google broker secret, customer repositories): Tier C.
 
 Before the first backup the owner generates the key: `just sp-backup-keygen` (network-disabled container, the private
@@ -1154,7 +1161,13 @@ Never put the key in OpenBao, CI, a transcript or argv.
    separate manual step after verification.
    Then `just sp-backup-readback <stamp> <manifest-sha256>` downloads a FRESH copy from Drive into an empty directory with an
    independently recoverable rclone config (`SP_RCLONE_CONF`: Drive authorization and the crypt password/salt, ADR 0010),
-   never the running cluster's Secret or the workstation copy. One-off prerequisites for the owner: the bucket
+   never the running cluster's Secret or the workstation copy. That config is made once, with the owner present, by
+   `SP_CRYPT_ESCROW=<offline escrow file> just sp-readback-auth` (`scripts/specpulse-readback-auth.sh`): a token of its own with scope
+   `drive.readonly` under rclone's built-in OAuth client (not the cluster's client, whose reset in an incident would revoke
+   it), the crypt values from the escrow, published as `~/.sp-readback/rclone.conf` only once verified (the refresh token
+   works, it lists the decrypted backups, and Google reports exactly `drive.readonly` for rclone's client). The owner's only step is one browser sign-in and approval on the
+   printed `http://127.0.0.1:53682/...` link. Attach the file to the password-manager entry; `just sp-readback-auth-verify`
+   re-checks it (run it every few months: Google expires a refresh token unused for six months). One-off prerequisites for the owner: the bucket
    `specpulse-backups` on versitygw, an uploader key and a read-only key scoped to it, and Secret `specpulse-backups-reader`
    (keys `access_key_id`, `secret_access_key`) in `backup-offsite`.
    In place since 2026-12-15. The bucket is owned by the gateway's admin account (no IAM user may create a bucket), and its
