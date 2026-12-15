@@ -1198,9 +1198,10 @@ export SPECPULSE_SECRET_KEY
 
 **Repeating a copy after a rotation:**
 - The token: the root guard first (below; write nothing if it fails), then revoke the old token at GitHub, then step 2
-  again with the corrected key above, then the key check (below). `secret set` replaces the stored value, but the running web stops redacting the old one, so it must be
-  worthless by then. A workspace admin can instead replace it in Settings' credential form, which keeps the old value
-  redacted. `secret-set` from #122 does not rotate: it refuses to replace a readable value, for the same reason.
+  again with the corrected key above, then the key check (below). `secret set` replaces the stored value, but the
+  running web stops redacting the old one, so it must be worthless by then. A workspace admin can instead replace it
+  in Settings' credential form, which keeps the old value redacted. `secret-set` from #122 does not rotate: it refuses
+  to replace a readable value, for the same reason.
 - A first install with #122 deployed (no `github_token` row yet): pipe the value into
   `K exec -i deploy/specpulse-hosted -c web -- python -m specpulse.hosted secret-set "$R" github_token`. It stores it
   under the gateway's own key, prints only `stored github_token (<fingerprint>)`, and then runs the key check itself.
