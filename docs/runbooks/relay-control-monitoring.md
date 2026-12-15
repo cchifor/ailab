@@ -75,10 +75,19 @@ grant Relay API authority; the collector credential works only at the metrics pa
    an approved isolated fault/recovery drill and record both firing and resolution,
    with no prompts or tokens in evidence. Missing targets and a successful HTTP
    response without observation metrics must be detected, not silently green.
-6. Verify the daily `relay-postgres-dump` job's last-success metric. Its 26-hour
-   age threshold plus a 30-minute alert delay detects overdue or absent job success.
-   This establishes scheduling visibility only. Verify a named artifact/database
-   restore separately; successful jobs do not prove recoverability.
+6. Verify the daily `relay-postgres-dump` job's last-success metric. A run publishes
+   twice, each publication atomic on its own volume (one directory's rename). First the
+   database generation (dump, plugin artifacts, checksums) goes onto
+   `relay-postgres-dumps`. Then the matched archive set goes onto `relay-archive-backup`:
+   its own copy of that generation plus the archive files the generation's `ready` rows
+   name. The two are not atomic together. A run that fails in the archive step leaves
+   its new generation published and the previous set in place. So restore Saved work
+   only from one set and its own `db/`, never from a newer `relay-postgres-dumps`
+   generation. `RelayBackupScheduleStale` tracks only the CronJob's last successful run.
+   It fires 26 h 30 min after it (a 26 h threshold, then 30 min pending), or 30 min after
+   the metric goes absent. A failed run alone does not fire it (`KubeJobFailed` does).
+   This establishes scheduling visibility only: the archive restore drill (`relay.md`)
+   proves recoverability.
 
 The rules cover collector failure, stale/missing observations, an incomplete
 critical metric schema, missing holder

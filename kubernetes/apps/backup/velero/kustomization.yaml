@@ -3,5 +3,5 @@ kind: Kustomization
 resources:
   - namespace.yaml
   - secret.sops.yaml # SOPS: versitygw creds for the `velero` bucket (key `cloud`)
-  - volume-policy.yaml # resource policy both schedules reference: skip emptyDir volumes
+  - volume-policy.yaml # the daily's and the weekly's resource policies (emptyDir and labelled-PVC skips)
   - helmrelease.yaml # Velero chart 12.0.3 (CSI data movement -> versitygw) + daily/weekly schedules
