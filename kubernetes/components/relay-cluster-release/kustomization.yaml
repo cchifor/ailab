@@ -1,32 +1,24 @@
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
-# M1-prod Pi-only hub input, validated with Relay v0.23.0's schema and loader.
-# Full signed release: holder journal lock release (#927), provenance clock pairing (#934),
-# and the cluster tool's release gate (minimum tool version and proxy pre-pull, #938).
-# Schema 116 unchanged; no migration. Receipt deployment-images-189476.json.
-# Receipt sha256 5fc79f98958fa881ac00e06108dc6b1dd8c077d403c385d506803c338e5189af; control-plane manifest
-# sha256 78c001649afb23532da9beb632dd1de56cb0e474439bb5f58329705704075601.
-# Pi artifacts changed vs v0.22.1 (sha256 and size only): /etc/relay/container-guard.json,
-# /etc/relay/worker-supervisor.json, /opt/relay/relay-connector, /opt/relay/relay-container-guard,
-# /opt/relay/relay-holder, /opt/relay/relay-terminal-adapter, /opt/relay/relay-worker-bridge; none added.
-# Source fedd4687362d3aacded633e9044544a0dbd94cf7; Pi manifest sha256 7a2ce04e593f2442c8790f228e968960a863e23af9a03dcfabb48b465745b047.
-# Runtime version 0.23.0; runtime digest 503895c76d0e065ecc3e2708bc231b74209c36839fb6ae488aa1469fbc41b5fe.
-# rendererVersion 6 and seeded instructions revision 4 unchanged (checked against the checkout).
-# minClusterTool 0.23.0: explicit operator choice. The v0.23.0 tool enforces the envelope minimum
-# before rendering, pulling or applying. Older tools (0.21.x/0.22.x) ignore this field and would roll a changed
-# proxy without pre-pull: upgrade the operator's relay-connector to 0.23.0 or later, from this release's
-# checksum-verified assets, before the first revise (hub-side check: relay #940).
-# A proxy image change needs pre-pull; GitOps uses `cluster prepull`, or explicit `--accept-proxy-outage`.
-# ClusterRelease.parse, ClusterReleaseFile.parse and fileClusterRelease.current all validate this file.
-# Dry pairings: renderer 6 placed/unplaced and per-slot, renderer 5 fallback; seeded lifetime 604800 s.
-# Existing environments keep their frozen definitions until revised; no automatic worker rollout.
-# Four signed repositories: worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi.
-# This Pi-only file uses the Pi runtime, agent, proxy and canary (= agent); no second harness seed.
-# Rollback: re-pin v0.22.3 control plane sha256:fe88cfa59c7f3923fd88141c9270c8c61a518da3f87a7ff348a04b563d36001e
-# together with v0.22.1's release file and signed images (ailab 7084f4de component blobs).
-# Restore minClusterTool 0.21.0 if 0.23.0 was chosen. Same schema 116; no restore point needed.
-# template.instructionsDigest remains built-in researcher revision 4, sha256 87bc32d84790775dc43b7482152a3d010a648b72813f7739cfe16d42991e5e15.
-# B0/B1 runtime minimums remain 0.22.0; runtime 0.23.0 rotates Router keys (routerKeyRotation 1).
+# Pi-only hub input, validated with Relay v0.24.0's schema and loader.
+# Full signed release: captures preserve Pi conversations, native restore, Capture now and checkpoint controls.
+# Schema 116 -> 121 with migrations 117..121. Keep durable starts OFF.
+# Receipt deployment-images-192979.json; source 7f3b7dbcadf08816dbf77878f42649fcb8b3034f.
+# Pi manifest sha256 c17fe4697c16d1cb97b0f6ed7a9bf797e8ff74a83362f600ef09259016238d77.
+# Runtime version 0.24.0; runtime digest fcecf23013188fa83c5042d6888627e25173567718af16f638edaac74b28af0f.
+# rendererVersion 6; seeded instructions revision 4, read from checkout.
+# minClusterTool 0.23.0: explicit operator choice. Hub admission enforces the minimum.
+# A 0.24.0 minimum requires upgraded tools and fresh verify reports before admitting environments.
+# Policy facts require the new tool; older tools do not report them. GitOps proxy changes need pre-pull.
+# Pi capture recovery 1; Pi version 1.1.0; maximum agent lifetime 604800 s.
+# ClusterRelease.parse, ClusterReleaseFile.parse and fileClusterRelease.current validate this file.
+# Existing environments retain their frozen definitions; pair/revise only after post-roll verification.
+# Sign worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi; canary reuses agent.
+# Forward fix preferred. Real rollback: restore the matched pre-roll database dump AND archive volume,
+# using the operator backup-set ID recorded in the PR before merge. Follow the recovery fencing runbook.
+# Then re-pin v0.23.0 control plane sha256:0158d8c439a0860d474de4fb054f4a403c345de8e6a4589d9ef3d51407967f47
+# and v0.23.0 release file/signed images from ailab e28aeb4e; minimum returns to 0.23.0.
+# v0.23.0 recovery gates require exactly schema 1..116 and reject schema 121.
 # Route/model alias canary-pi-qwen, openai-chat, access local (owner's go, 2026-12-05).
 # Pi only: one release carries one runtime and one harness (Codex later, owner 2026-12-05).
 # Name, four worker slots (+ s00), relay-gvisor worker placement and agent-pool
