@@ -325,15 +325,17 @@ them public.
 - The live `:8080` site lists neither name in its known hosts: read the Caddyfile from the `edge-proxy-caddy-*`
   ConfigMap that `kubectl --context admin@ai -n edge get ds edge-proxy -o yaml` mounts. Below `http://:8080 {`, the
   `@unknown_host` line has no `specpulse.ai` entry.
-- `kubernetes/apps/apps/edge/cloudflared.yaml` has no rule for either name; its catch-all answers `http_status:404`.
+- `kubernetes/apps/apps/edge/cloudflared.yaml` has no rule that carries either name past the proxy. Phase 4's prep
+  routes both to the proxy's tunnel listener (`edge-proxy-tunnel:8080`), and that listener answers 404 for them while
+  they are unpublished. CI's connector check (`render.connector_route_problems`) refuses any other route.
 - Neither name has a Cloudflare record from the module: `just edge-dns-plan` shows none.
 
-Phase 4 (`publish: true`, tunnel routes, zone settings) is a separate change.
+Phase 4 (`publish: true`, tunnel routes, zone settings) is a separate change (below).
 
 ### Pre-drill test sign-in, owner only
 
 Owner decision, 2026-12-14: the owner may sign in on the LAN as soon as phase 3 is live, BEFORE the phase 2.5 restore
-drill. Until the first verified backup, everything created counts as test data, and there are no other users.
+drill. Until the flip there are no other users.
 
 **Where the policy lives.** The policy is `policy` (TOML) in the SOPS Secret `specpulse-hosted-keys`,
 `kubernetes/apps/specpulse-hosted/install/specpulse-hosted-keys.sops.yaml`. It is not in the edge registry. Phase 3
@@ -341,13 +343,14 @@ shipped it closed (`personal_limit = 0`, no domains). Changing it is an operator
 never print it.
 
 **The launch value.** Owner decision, 2026-12-14 ("Activate sign up as well"): personal sign-up opens with the launch.
-Since #2371 the policy is `personal_limit = 25`, with no domains. The owner test below then runs at 25, not at 1 and 2,
-and it must finish before phase 4 publishes the names. Until then the edge itself admits only phase 3 sources, the LAN
-and cluster tiers of `trusted_sources`. Any other source gets the edge's 403, whatever name it found (certificate
+Since #2371 the policy is `personal_limit = 25`, with no domains, a cap that can be raised later. It supersedes this
+section's earlier flow, a test window of `personal_limit = 1`, then `2`, closed at `0`. The owner test below runs at
+25, the owner's LAN test sign-in is the first enrollment, and sign-up stays open through the flip (Phase 4, step 4).
+The test must finish before phase 4 publishes the names. Until then the edge itself admits only phase 3 sources, the
+LAN and cluster tiers of `trusted_sources`. Any other source gets the edge's 403, whatever name it found (certificate
 transparency logs the names). Phase 3 step 6 checks that 403 from the WAN address. So this is an access control at
-the edge, not only the absent public DNS. Steps 1
-and 3 (raising the limit) are already done by #2371. Step 4 ("Close") does not apply to the launch: sign-up stays open.
-The checks of step 2, and the revocation path, apply unchanged.
+the edge, not only the absent public DNS. Opening the policy is #2371's commit, so step 1 below only checks it. No
+step raises the limit or closes it. The checks of step 2, and the revocation path, apply unchanged until the flip.
 
 **Company domains.** Owner decision, 2026-12-14 18:40Z: open company sign-up, starting with the owner's own
 Workspace domain. The owner's first test account was a kartra.com Google Workspace account. The app refuses a managed
@@ -381,14 +384,27 @@ the cluster tier.
 **Accepted: a shared-source test window.** No setting can restrict a slot to the owner. The owner accepted that a
 slot opened on the LAN can be taken by any eligible identity that arrives first from a phase 3 source (owner decision,
 2026-12-14 13:49Z). Within that window, three things keep the test to the owner:
-- the window is short;
-- it is announced to nobody, and the names are on no public DNS;
+- the window lasts only until the flip, when sign-up is public anyway;
+- it is announced to nobody, the names are on no public DNS, and the edge refuses every other source (above);
 - the owner checks every enrollment that happens in it, and revokes any that is not theirs.
 
-The window opens when a raised `personal_limit` reaches the pods, and it closes when `personal_limit = 0` does.
+The window opened when #2371's policy reached the pods. It does not close: at the flip it becomes public sign-up.
 
-1. **Open.** Set `personal_limit = 1`, with no `[domains]`. In the SAME commit, bump `ailab.io/config-revision` in
-   `app/deployment.yaml`. Merge, and wait for `web` and `provision` to roll.
+1. **The production policy, opened by #2371.** #2371 set `personal_limit = 25`, with no `[domains]`, and bumped
+   `ailab.io/config-revision` in `app/deployment.yaml` in the same SOPS commit. Phase 3 shipped the policy closed, so
+   nobody could enroll before #2371 rolled out: until the owner's first sign-in, both lists are empty, `get users -r
+   sp-login --fields id,username` (administration path below) and the `members` table (the stage query in
+   "Monitoring: stalled provisioning"). Check that both containers of the running pod read the policy. Each command
+   prints `25 ['kartra.com']` (`25 []` before #2373), and neither prints the file:
+
+   ```sh
+   K="kubectl --context admin@ai -n specpulse-hosted"
+   $K get pod -l app.kubernetes.io/name=specpulse-hosted -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.annotations.ailab\.io/config-revision}{"\n"}{end}'
+   for c in web provision; do $K exec deploy/specpulse-hosted -c $c -- python -c \
+     "import tomllib; p = tomllib.load(open('/run/secrets/policy', 'rb')); print(p.get('personal_limit'), sorted(p.get('domains', {})))"; done
+   ```
+
+   The pod list shows one pod, carrying the current revision (3, #2373's).
 2. **Sign in, then check who holds the slot.** The owner signs in at once with the first test account. The number of
    realms or workspace directories says nothing about whose they are, so check the identity behind the realm:
    - In the app, the signed-in account page shows the owner's Google address and the workspace it opened.
@@ -408,14 +424,15 @@ The window opens when a raised `personal_limit` reaches the pods, and it closes 
 
    If any realm or `sp-login` user is not the owner's, STOP. Set `personal_limit = 0` (with the revision bump), then
    revoke it (below).
-3. **The second test account.** Raise to `personal_limit = 2`, with the revision bump, only right before the owner
-   signs in with it. Then check it the same way.
-4. **Close.** When the test is done, set `personal_limit` back to `0`, and bump the revision. Existing customers can
-   still sign in, and no new one is admitted. That is also the plan's "lowering keeps existing customers" check. Then
-   repeat the `sp-login` user list: nothing new since the window closed.
+3. **The second test account.** No raise is needed. The owner signs in with it, and it is checked the same way.
+4. **Before the flip,** repeat the `sp-login` user list: every user created since the policy opened is one of the
+   owner's. The superseded flow's close step was also the plan's "lowering keeps existing customers" check. This
+   flow does not run that check.
 
-**Revoking an enrollment that is not the owner's.** Closing the limit keeps an existing enrollment: that customer can
-still sign in. To take one out:
+**Revoking an enrollment that is not the owner's.** Before the flip only. Until then only phase 3 sources can enroll,
+and every enrollment that is not the owner's is one to take out. From the flip on, sign-up is public: an enrollment
+that is not the owner's is a customer, and this procedure never applies to it. Closing the limit keeps an existing
+enrollment: that customer can still sign in. To take one out:
 1. Disable the account first, so it cannot sign in while you work. Do this for the `sp-login` user and for the customer
    realm's user, with kcadm in the pod (administration path below):
    - disable the user: `update users/<id> -r <realm> -s enabled=false`;
@@ -427,8 +444,564 @@ still sign in. To take one out:
    describes. If it describes neither, STOP and ask the owner.
 3. Record what was removed, and why, in the PR. Not yet run live.
 
-Sign-up beyond the owner's accounts stays closed. The production policy is the owner's later decision, and the test
-memberships persist into it (plan, phase 3 Verify).
+The owner's test accounts are the policy's first enrollments, and their memberships persist (plan, phase 3 Verify).
+They count against the 25: after the test, the `members` table holds exactly the owner's rows, all `ready`, and
+`sp-login` exactly the owner's users.
+
+## Phase 4: public (the flip PR merges last, after every gate)
+
+Phase 4 lands as two PRs. The preparation PR (#2374, branch `specpulse-hosted/phase4-public`) carries:
+- the cloudflared routes for both names, to `edge-proxy-tunnel:8080`;
+- `kubernetes/infra/cloudflare/specpulse-zone.tf`;
+- the runtime fixture's flipped variant: the two names in the other publication state, so the suite runs the
+  published state before the flip and the unpublished one (the rollback) after it.
+
+It changes nothing reachable: both hosts stay `publish: false`. The flip PR (branch `specpulse-hosted/phase4-flip`,
+on top of the preparation) holds one commit. It flips `publish: true` (`edge: tunnel` is unchanged) and regenerates
+`dns-records.json` and the Caddyfile. It is opened only once the preparation has merged and steps 1 to 4 pass, and
+merged at step 5. Its rollback is the revert of its merge commit (step 7).
+
+**Cloudflare plans in this phase** (steps 2, 5 and 7) are targeted and saved. Run them in
+`kubernetes/infra/cloudflare` of the operator's initialized main checkout, after `python scripts/edge/render.py
+--check`, with the module's production inputs exported first: `docs/runbooks/edge-ingress.md`, "Applying" (the
+`TF_VAR_*trueswarm*` inputs, the client secret never printed). Without them the defaults plan changes to the live
+Trueswarm Access resources, and a records plan pulls the Access applications in (`depends_on`). Plan with the
+step's `-target`s and `-out`, read `tofu show` of that file, and apply exactly that file, never a fresh `tofu
+apply`. Stop if the saved plan holds any change the step does not name, unrelated ones included: find their cause
+first.
+
+A saved plan holds the module's inputs in plain text, the Trueswarm client secret among them. So the plans go in a
+private directory that is removed when the shell exits, as in `scripts/trueswarm-admin-access.sh`, never in the
+checkout. Never attach a plan, or `tofu show -json` of one, to a PR or an issue: quote its summary line and its
+resource addresses. Run the phase's commands in one bash shell that starts with:
+
+```sh
+umask 077; plan_dir=$(mktemp -d); trap 'rm -rf "$plan_dir"' EXIT
+cf() (  # cf <path>: one GET of the specpulse.ai zone's API, the token on stdin; fails on a non-2xx or success false
+  set -eo pipefail
+  printf 'Authorization: Bearer %s\n' "$CLOUDFLARE_API_TOKEN" |
+    curl -sS --fail-with-body -H @- "https://api.cloudflare.com/client/v4/zones/d1529cf706dc047f91da5c71abe722f6$1" |
+    jq -e 'if .success == true then . else error("Cloudflare: \(.errors)") end'
+)
+readback() (  # readback <file>: what the records' plan depends on, as Cloudflare has it now; fails if any read fails
+  set -o pipefail
+  cf /rulesets | jq -S '[.result[] | {id, kind, phase, name} + if .kind == "zone" then {version} else {} end]
+    | sort_by(.phase, .name)' > "$1" || return 1
+  ids=$(jq -r '.[] | select(.kind == "zone") | .id' "$1") || return 1
+  for id in $ids; do
+    cf "/rulesets/$id" | jq -S '.result | {id, phase, name, version,
+      rules: [.rules[] | {enabled, action, expression, action_parameters, ratelimit}]}' >> "$1" || return 1
+  done
+  cf /bot_management | jq -S '.result | {fight_mode, enable_js}' >> "$1" || return 1
+  cf /settings/security_level | jq -S '.result | {id, value}' >> "$1" || return 1
+  for n in specpulse.ai auth.specpulse.ai; do
+    cf "/dns_records?name=$n" | jq -S --arg n "$n" \
+      '{name: $n, records: [.result[] | {id, type, content, proxied}]}' >> "$1" || return 1
+  done
+)
+```
+
+`cf` keeps the token out of every process's arguments (`printf` is a shell builtin, and curl reads the header from
+stdin), and a read that fails is an error, never an empty list. Never run these with `set -x`. The zone id is
+`specpulse.ai`'s in `dns.tf`, `local.edge_zone_ids`.
+
+`readback` checks each read itself (`|| return 1`), and does not rely on `set -e`: bash ignores `set -e` inside a
+function that runs as part of an `&&` chain, and step 5 runs it in one. So a read that fails in the middle stops it
+with an error, and the chain after it does not run.
+
+**The live readback.** `readback <file>` writes what the records' plan depends on, as Cloudflare has it now: the
+zone's rulesets, each zone entrypoint with its version and rules, Bot Fight Mode and JS detections, the security
+level, and both names' records. Cloudflare's own `managed` rulesets are listed without their version, which
+Cloudflare changes on its own. Step 3 reads it against the reviewed values, as `settled.json`, the reviewed
+baseline. Step 5 takes it again before the records' plan and right before that plan's apply, and each must be
+identical to `settled.json`: the plan and the apply run only if it is.
+
+**Nobody else writes to the zone during publication.** From step 2 to the end of step 6, `specpulse.ai` changes only
+through this phase's saved plans: no dashboard edit, no other token, no other session. The owner agrees to this
+before step 2. A readback proves the zone's state only while nothing else writes to it.
+
+The zone settings and the records never share a plan. `dns.tf` refuses a `specpulse.ai` record unless the zone's
+settings are already live: Bot Fight Mode and JS detections off, the zone's entrypoints exactly the three of
+`specpulse-zone.tf`, and each holding exactly its one reviewed rule, enabled, with the reviewed action, expression
+and parameters: the cache rule's bypass (`cache` false), each of the configuration rule's five settings, and the
+rate limit's period, threshold, timeout and characteristics. And nothing else set that changes what a rule does:
+no other parameter, such as an `ssl` override or a custom response on the rate limit's block
+(`<rule>_params_reviewed_only`); no other rate-limit field, such as counting only the requests that reach the origin,
+or a score (`ratelimit_fields_reviewed_only`); no counting expression other than the rule's own
+(`ratelimit_counting_expression`); no credential check (`<rule>_no_credential_check`); and no rate limit on the
+cache or the configuration rule (`<rule>_no_ratelimit`). Unset is null or empty, and, for the rate limit's optional
+fields, also `false` or `0`: what a provider may return for a field the API leaves out. Out of scope, because none
+of them changes what a rule does to a request: a rule's id, `ref`, description and categories, which are labels,
+and `logging`, which only decides whether a match is logged. If a provider version returns some other value for a
+field that is not set, the check fails closed: the refusal names it, and the step 5 plan stops. That is a STOP, for
+a reviewed change to `specpulse-zone.tf` that admits the value, never a change to the zone. The module reads all
+this from Cloudflare at plan time (`local.specpulse_zone_live`). So a plan that would create the records together
+with the settings, or without them, fails, whatever it targets. Each check has a name (`local.specpulse_live_checks`), and the refusal lists the
+ones that failed: `... whose settings are not live, failing: config_param_bic (...)`.
+`scripts/tests/cloudflare_dns_guards.py` plans both. It also plans an empty entrypoint, and a disabled, changed or
+extra rule. It plans the cache rule caching, the browser check on, and each extra parameter or field above. Each
+expression is compared with its whitespace collapsed.
+
+1. **The preparation PR merged, Flux reconciled, both names unpublished.** The operator's main checkout is at the
+   merge commit, and neither name is published: `jq '[.records[] | select(.zone == "specpulse.ai")] | length'
+   kubernetes/edge/dns-records.json` prints `0`, and `hostnames.yaml` has `publish: false` on both hosts. Flux rolls
+   the connectors on the config-revision bump. `rollout status` alone can pass on the old Deployment before Flux has
+   applied the merge, and a connector's readiness only proves the tunnel, not its routes. So, in order:
+   - `flux --context admin@ai get kustomizations apps` shows the merge commit as its applied revision;
+   - both connector pods carry the new `chifor.me/config-revision`, and the ConfigMap holds the new routes:
+
+     ```sh
+     K="kubectl --context admin@ai -n edge"
+     $K get pods -l app.kubernetes.io/name=cloudflared -o jsonpath='{range .items[*]}{.metadata.name} {.metadata.annotations.chifor\.me/config-revision} {.status.phase}{"\n"}{end}'
+     $K get configmap cloudflared-config -o jsonpath='{.data.config\.yaml}' | grep -A1 specpulse
+     ```
+
+     Two pods, both `Running` with the commit's revision; the two names route to
+     `http://edge-proxy-tunnel.edge.svc.cluster.local:8080`;
+   - then `$K rollout status deploy/cloudflared`. The tunnel listener still answers 404 for both names;
+   - each connector LOADED the new routes. cloudflared reads its configuration only at start and does not log its
+     ingress rules (checked on 2026.12.0, the pinned version), so the ConfigMap and the annotation do not prove what
+     a connector runs. Each one serves the configuration it runs at `/config` on its metrics port:
+
+     ```sh
+     for p in $($K get pods -l app.kubernetes.io/name=cloudflared -o name); do
+       $K port-forward "$p" 12000:2000 >/dev/null & pf=$!; sleep 2
+       echo "$p $(curl -s http://127.0.0.1:12000/config | jq -c '[.config.ingress[] |
+         select(.hostname == "specpulse.ai" or .hostname == "auth.specpulse.ai") | "\(.hostname) \(.service)"]')"
+       kill "$pf"; wait "$pf" 2>/dev/null
+     done
+     ```
+
+     Each of the two pods prints both names, each to `http://edge-proxy-tunnel.edge.svc.cluster.local:8080`. A pod
+     that prints `[]`, or nothing, runs another configuration: STOP, and find why the revision bump did not replace
+     it.
+2. **Zone settings.** The owner gives the token every permission `specpulse-zone.tf` needs, each `Edit`:
+   - on `specpulse.ai`, `Bot Management` (`cloudflare_bot_management.specpulse`; the API's PUT accepts only Bot
+     Management Write, not Zone Settings);
+   - on `specpulse.ai`, `Cache Rules` (`cloudflare_ruleset.specpulse_cache`, phase `http_request_cache_settings`);
+   - on `specpulse.ai`, `Config Rules` (`cloudflare_ruleset.specpulse_config`, phase `http_config_settings`). It is
+     separate from the other rule permissions and easy to omit;
+   - on `specpulse.ai`, `Zone WAF` (`cloudflare_ruleset.specpulse_ratelimit`, phase `http_ratelimit`);
+   - on `specpulse.ai`, `DNS`, for the flip's two records (step 5).
+
+   And one read: on `specpulse.ai`, `Zone Settings` `Read`. The module does not use it, but `readback` (above) does:
+   it reads the security level (`/settings/security_level`), which steps 3 and 5 compare. Without it every readback
+   fails, so step 5's plan and apply never run.
+
+   The owner granted the four rule and bot permissions on 2026-12-14, with `Zone Settings` as well. The coordinator
+   read the zone with the token at about 17:1xZ: settings, bot management, the rulesets list and DNS answer 200.
+   That proves read access. Write is proved only by this step's apply.
+
+   Cloudflare's Cache Rules API page also lists, on the account, `Account Rulesets` and `Account Filter Lists` (read
+   2026-12-14). The token does not have them. If the apply refuses `cloudflare_ruleset.specpulse_cache` for
+   authorization, the owner adds them, and the recovery below plans what is left. A partial apply publishes
+   nothing, because the records do not plan until all four resources are live.
+
+   The token also reaches other zones' settings (chifor.me's answer 200). Nothing depends on that: on `chifor.me`
+   the module needs only `DNS`. `kubernetes/infra/cloudflare/README.md` and `providers.tf` name the same list. Then
+   the operator checks the zone with the module's token, through `cf` (above):
+
+   ```sh
+   for n in specpulse.ai auth.specpulse.ai; do cf "/dns_records?name=$n" | jq -r --arg n "$n" '"records \($n): \(.result | length)"'; done
+   cf /rulesets | jq -r '.result[] | "\(.kind) \(.phase) \(.name)"'
+   ```
+
+   - neither name has a record yet: both `records` lines end in `0` (an existing apex record would collide with the
+     flip's CNAME);
+   - every rulesets line is `managed`, Cloudflare's own rulesets. A `zone` line, in any phase, is a STOP. Do not
+     import it to make the plan pass: the module's rulesets declare one rule each, so adopting an entrypoint would
+     delete its other rules. A reviewed migration comes first (its rules carried into the configuration, or removed
+     on purpose by the owner). Read on 2026-12-14: four rulesets, all `managed` (`http_request_sanitize`, the
+     Normalization Ruleset; `http_response_firewall_custom`, the Managed Response Firewall Default;
+     `http_request_firewall_managed`, the Managed Free Ruleset; `ddos_l7`), and no zone entrypoint. So there is
+     nothing to import, and the free plan's one rate-limiting rule is unused. The records refuse to plan while the
+     zone has an entrypoint the module does not declare (below), so a later dashboard change also stops the flip.
+
+   Then the settings, on their own:
+
+   ```sh
+   tofu plan '-target=cloudflare_bot_management.specpulse' '-target=cloudflare_ruleset.specpulse_cache' \
+     '-target=cloudflare_ruleset.specpulse_config' '-target=cloudflare_ruleset.specpulse_ratelimit' \
+     -out="$plan_dir/phase4-zone.tfplan" &&
+     tofu show "$plan_dir/phase4-zone.tfplan"   # exactly these four creates: 4 to add, 0 to change, 0 to destroy
+   ```
+
+   Read the `tofu show`. Only if it holds exactly those four creates, apply that file:
+
+   ```sh
+   tofu apply "$plan_dir/phase4-zone.tfplan"
+   ```
+
+   **If this apply stops partway** (an authorization error on one ruleset, say), publication stays off: the records
+   do not plan until all four resources are live and as reviewed. Recover on a path of its own, never by applying
+   the same file again or by a fresh untargeted apply:
+   - read both sides: `tofu state list | grep specpulse` and `readback "$plan_dir/partial.json"`;
+   - reconcile each of the three entrypoints. Either Cloudflare has no `zone` entrypoint in its phase and state has
+     no resource for it, or the entrypoint's id is the `id` that `tofu state show` gives for its resource and it
+     holds exactly its reviewed rule (step 3's values). Anything else is a STOP, for the owner to decide: an
+     entrypoint in Cloudflare that is not in state, one whose id is not state's, one whose rules are not the
+     reviewed rule, or a resource marked tainted. Do not import it, and do not plan over it;
+   - bot management is a setting, never absent. If `cloudflare_bot_management.specpulse` is in state, the readback
+     shows `fight_mode` and `enable_js` false, or it is a STOP. If it is not, it is planned with the rest;
+   - fix the cause (the owner adds the missing permission, say), then plan only what is not in state: those
+     resources' `-target`s, `-out="$plan_dir/phase4-zone-rest.tfplan"`. Its `tofu show` holds exactly those creates
+     and nothing else (`N to add, 0 to change, 0 to destroy`). Apply that file;
+   - then step 3 reads all four back.
+3. **Read the rules back while unpublished.** Without a record no request reaches them, so read them from the API:
+   `readback "$plan_dir/settled.json"`, then read the file against the reviewed values:
+   - `fight_mode` and `enable_js` are `false`, and the security level is not `under_attack`;
+   - besides the four `managed` rulesets, exactly three `zone` entrypoints, named as in `specpulse-zone.tf`;
+   - each holds exactly one rule, `"enabled": true`. The cache rule is `set_cache_settings` with `"cache": false`.
+     The configuration rule is `set_config`, with Browser Integrity Check, email obfuscation, Automatic HTTPS
+     Rewrites and Rocket Loader off, and the security level `essentially_off`. Both are on the authentication
+     paths' expression. The rate limit is `block` on `(http.request.uri.path eq "/auth/start")`, 5 requests per 10
+     s per `cf.colo.id` and `ip.src`, blocking for 10 s. Nothing else is set: no other `action_parameters` key (the
+     block has none), no `exposed_credential_check`, no `ratelimit` on the cache or configuration rule, and in the
+     rate limit no `requests_to_origin: true`, no score, and no `counting_expression` other than the rule's own;
+   - neither name has a record.
+
+   Then take stock of what else can challenge a request. The configuration rule turns off Browser Integrity Check
+   and lowers the security level on the authentication paths. It does not exempt them from a rule whose own action
+   is a challenge. STOP if one of these applies to the authentication paths:
+   - Under Attack mode is on (the readback's security level);
+   - a zone entrypoint besides the module's three (the readback): custom rules, a managed-rules
+     deployment or override, another rate limit. The records refuse to plan while one exists;
+   - a Page Rule, or an IP Access rule (Security > WAF > Tools), that challenges.
+
+   Two of Cloudflare's rulesets run on a free zone without any zone entrypoint. Neither is exempted:
+   - The **Managed Free Ruleset** (`http_request_firewall_managed`) is deployed on every free zone. Its rules match
+     exploit payloads: Log4J in the URI and headers, Shellshock, and common WordPress exploits (Cloudflare's
+     announcement, "WAF for everyone"). A sign-in request carries none of them. Cloudflare does not document each
+     rule's action, so whether one challenges rather than blocks is not established here. A free zone can disable
+     the ruleset or narrow its filter, but only through its own `http_request_firewall_managed` entrypoint. That
+     would take over Cloudflare's deployment, and it would remove the exploit protection from Keycloak, the most
+     exposed surface. It is not done.
+   - **HTTP DDoS attack protection** (`ddos_l7`) is always on, and it can challenge while it detects an attack.
+     Without Enterprise's Advanced DDoS Protection, a zone gets one override, which applies to all traffic and takes
+     no expression (Cloudflare's HTTP DDoS managed ruleset page, read 2026-12-14). So the free plan cannot exempt
+     the authentication paths, and the protection is not lowered zone-wide. The accepted residual: sign-in can fail
+     while such an attack lasts.
+
+   The evidence is step 6, from outside: no challenge on any authentication path, and Security > Events shows no
+   event for the test requests. A challenge or a managed-rule event on an authentication path is a STOP before the
+   flip, and a rollback (step 7) after it. The fix is then a reviewed change to the zone, never an unreviewed
+   dashboard edit. For example, the managed ruleset scoped to skip the one rule that matched.
+4. **Gates for the flip PR**, all of them:
+   - the preparation PR merged, and steps 1 to 3 done on it;
+   - phase 3 verified, and the owner's test done (above);
+   - a hard precondition ("Company domains", above): the owner has founded the kartra.com workspace, and the step 2
+     checks of the owner's test pass on it: exactly one founding member, the owner's address, linked to `google`.
+     Until both hold, the flip PR is not opened. A kartra.com workspace founded by anyone else is a STOP;
+   - no backup gate. Owner decision, 2026-12-14, in the operator session: "Public now". The flip does NOT wait for
+     the phase 2.5 restore drill, nor for phase 2.5's backup schedule on the live data. The accepted risk: data
+     created before the first verified backup can be lost;
+   - the Google client out of Testing mode;
+   - the stalled-provisioning alert ("Monitoring: stalled provisioning", below), deployed and verified. Its separate
+     PR is merged, its rule is loaded where it is evaluated, and it has been seen to fire on a `Provisioning
+     deferred` line and to resolve. A healthy web pod and a running worker can coexist with enrollments that never
+     finish, so public sign-up does not open without it;
+   - the production policy in `specpulse-hosted-keys`: `personal_limit = 25`, and in `[domains]` only `"kartra.com"
+     = "*"`. The limit is #2371's SOPS commit, with the `ailab.io/config-revision` bump, merged right after phase 3
+     went live, so the owner's LAN test sign-in was the first enrollment ("Pre-drill test sign-in", above). The
+     domain is #2373's, with config-revision 3. It stays open through the flip, so sign-up opens with the launch. Owner decision, 2026-12-14: "Activate sign up as well". The cap can be raised
+     later;
+   - the zone settings applied and read back (step 3).
+
+   Public sign-up never runs without the `/auth/start` rate limit. The zone settings are applied and read back
+   before the flip, so this already holds.
+
+   Then the flip PR is opened from `specpulse-hosted/phase4-flip`, rebased on main, and its CI and review pass.
+5. **Flip, proxy first.** Merge the flip PR and wait until EVERY proxy pod runs the flipped config, before any
+   record exists:
+   - `flux --context admin@ai get kustomizations edge-proxy` shows the flip PR's merge commit as its applied
+     revision;
+   - every pod mounts the DaemonSet's current Caddyfile ConfigMap (its name carries the content hash) and is Ready:
+
+     ```sh
+     $K get ds edge-proxy -o jsonpath='{.spec.template.spec.volumes[?(@.name=="caddyfile")].configMap.name}{"\n"}'
+     $K get pods -l app.kubernetes.io/name=edge-proxy -o jsonpath='{range .items[*]}{.metadata.name} {.spec.volumes[?(@.name=="caddyfile")].configMap.name} {.status.containerStatuses[?(@.name=="caddy")].ready}{"\n"}{end}'
+     $K rollout status ds/edge-proxy
+     ```
+
+     Every pod names the DaemonSet's ConfigMap, and is `true`.
+
+   The tunnel listener now serves both names. Before planning, update the operator's main checkout to the flip PR's
+   merge commit (`git pull --ff-only`, then `git log -1` names it), and run `python scripts/edge/render.py --check`
+   there. Only the flip's `dns-records.json` has the two names, so `cloudflare_dns_record.edge["specpulse-ai"]`
+   exists in no older checkout, and a plan there targets nothing.
+
+   Then the two records: the readback, the plan, the readback again and
+   the apply, in one sitting and within minutes, while nobody else writes to the zone (above). The plan needs step 3's
+   `settled.json` in `$plan_dir`. If this shell no longer has it (the directory goes with the shell), take it again
+   with `readback "$plan_dir/settled.json"` and read it against step 3's values first. The plan:
+
+   ```sh
+   readback "$plan_dir/dns-plan.json" && cmp "$plan_dir/settled.json" "$plan_dir/dns-plan.json" &&
+     tofu plan '-target=cloudflare_dns_record.edge["specpulse-ai"]' '-target=cloudflare_dns_record.edge["specpulse-ai-auth"]' \
+       -out="$plan_dir/phase4-dns.tfplan" &&
+     tofu show "$plan_dir/phase4-dns.tfplan"   # exactly two creates, both proxied CNAMEs to the tunnel: 2 to add, 0 to change, 0 to destroy
+   ```
+
+   Read the `tofu show`. Only if it holds exactly those two creates, the apply:
+
+   ```sh
+   readback "$plan_dir/dns-apply.json" && cmp "$plan_dir/settled.json" "$plan_dir/dns-apply.json" &&
+     tofu apply "$plan_dir/phase4-dns.tfplan"
+   ```
+
+   Each command runs only if the one before it succeeded. A read that fails, a zone that differs from `settled.json`,
+   or a missing `settled.json` (`cmp` fails on it too) stops the sequence before the plan, and before the apply. So
+   the records are planned and applied only on the zone exactly as step 3 reviewed it. If `cmp` reports a
+   difference, or the apply does not follow the plan within minutes, discard the plan (`rm
+   "$plan_dir/phase4-dns.tfplan"`), find what changed, and start again from the first readback. A plan refused with
+   "whose settings are not live" means step 2 is not done, or has been undone: its error names the failing checks.
+   Go back to step 2. The exception is a check that `settled.json` contradicts: the zone holds the reviewed values,
+   but the provider returns some other value for a field that is not set. That is a STOP, for a reviewed change (the
+   zone paragraph above). A read the token is not allowed fails the plan, and never passes it. If the apply stops partway
+   (one record created), roll back with step 7, which removes exactly the records that exist.
+6. **From outside the LAN** (a phone hotspot):
+   - `curl -sI https://specpulse.ai/` answers 303 to `/login`, on a Cloudflare certificate;
+   - `/healthz` gets 404;
+   - on `auth.specpulse.ai`, `/realms/master/.well-known/openid-configuration` and `/admin/master/console/` get 404,
+     and the `sp-login` discovery document gets 200 with issuer `https://auth.specpulse.ai/realms/sp-login`;
+   - on `auth.specpulse.ai`, the account console and the management endpoints are refused too: `/realms/sp-login/account`,
+     `/admin/`, `/metrics`, `/health` and `/q/metrics` get 404;
+   - **no cache, with positive evidence.** Three identical GETs of each authentication URL, on both hosts:
+
+     ```sh
+     nocache() {  # nocache <url> <type>: three GETs; each must be a 200 of that type, with a body, not cached or challenged
+       for i in 1 2 3; do
+         curl -s -o /dev/null -w '{"code":"%{http_code}","size":%{size_download},"type":"%{content_type}","h":%{header_json}}' "$1" |
+           jq -r --arg u "$1" --arg t "$2" '(.h["cf-cache-status"][0] // "none" | ascii_upcase) as $c | [
+             if .code == "200" then empty else "status \(.code)" end,
+             if (.type | startswith($t)) then empty else "type \(.type)" end,
+             if .size > 0 then empty else "no body" end,
+             if $c == "DYNAMIC" or $c == "BYPASS" then empty else "cf-cache-status \($c)" end,
+             if .h.age then "age \(.h.age[0])" else empty end,
+             if .h["cf-mitigated"] then "cf-mitigated \(.h["cf-mitigated"][0])" else empty end
+           ] | (if length == 0 then "ok  " else "FAIL" end) + " \($u) \(join(", "))"'
+       done
+     }
+     css=$(curl -s https://auth.specpulse.ai/realms/sp-login/protocol/openid-connect/auth | grep -o '/resources/[^"]*\.css' | head -1)
+     nocache https://specpulse.ai/login text/html
+     nocache https://specpulse.ai/signup text/html
+     nocache https://auth.specpulse.ai/realms/sp-login/.well-known/openid-configuration application/json
+     nocache https://auth.specpulse.ai/realms/sp-login/protocol/openid-connect/certs application/json
+     nocache "https://auth.specpulse.ai${css:?no theme stylesheet found: a STOP}" text/css
+     ```
+
+     The bare authorization endpoint renders Keycloak's themed error page, which links the theme's stylesheet (on the
+     LAN on 2026-12-14: `200`, `text/css`, about 1.5 MB). The stylesheet matters most: Cloudflare caches `.css` by
+     default, so only the cache rule keeps it out. So an empty `css` is a STOP, not a skipped check.
+
+     Every line must be `ok`: status `200`, the content type named, a body, `cf-cache-status` `DYNAMIC` or `BYPASS`,
+     no `Age` header and no `cf-mitigated`. A `FAIL` names what was wrong. Any other cache status means the response
+     was eligible for the cache: `MISS` on the first GET, or `HIT`, `EXPIRED`, `STALE`, `REVALIDATED` or `UPDATING`
+     on a repeat. That is a STOP. The checks need curl 7.84 or later (`%{header_json}`, `%header{}`). Security >
+     Events then shows no event (no challenge, no managed rule) for these requests;
+   - **no challenge on any hop of a sign-in, scripted.** A start with a fresh client for each intent, followed hop by
+     hop to Google's authorization URL, which it does not request; then the callback from a fresh client, with a
+     made-up state:
+
+     ```sh
+     hop() {  # hop <url> [curl options]: one request of the client in $d, printed without its query string and
+              # never a cookie; sets $code and $next (its Location). Fails on a challenge
+       u=$1; shift
+       r=$(curl -s -b "$d/jar" -c "$d/jar" -o "$d/body" "$@" \
+         -w '{"code":"%{http_code}","next":"%{redirect_url}","h":%{header_json}}' "$u")
+       code=$(printf '%s' "$r" | jq -r .code); next=$(printf '%s' "$r" | jq -r .next)
+       printf '%s' "$r" | jq -r --arg u "${u%%\?*}" '[.code, $u, "cf-mitigated=\(.h["cf-mitigated"][0] // "-")",
+         "cf-ray=\(.h["cf-ray"][0] // "-")", "server=\(.h.server[0] // "-")"] | join(" ")'
+       if printf '%s' "$r" | jq -e '.h["cf-mitigated"]' >/dev/null; then echo "STOP: a challenge"; return 1; fi
+     }
+     hops() (  # hops <intent>: one sign-in start with a fresh client, then every hop to Google's authorization URL
+       d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+       hop https://specpulse.ai/login || exit 1
+       sed -n 's/.*name="csrf_token" value="\([^"]*\)".*/\1/p' "$d/body" | tr -d '\n' > "$d/csrf"
+       hop https://specpulse.ai/auth/start --data-urlencode "csrf_token@$d/csrf" -d "intent=$1" || exit 1
+       grep -q 'url=/auth/go' "$d/body" || { echo "STOP: the start was not accepted"; exit 1; }
+       hop https://specpulse.ai/auth/go || exit 1
+       for i in 1 2 3 4 5 6; do
+         case "$next" in
+           https://accounts.google.com/*) echo "Google's authorization URL reached, not requested"; exit 0;;
+           https://specpulse.ai/* | https://auth.specpulse.ai/*) hop "$next" || exit 1;;
+           *) break;;
+         esac
+       done
+       echo "STOP: no redirect to Google (last: $code ${next%%\?*})"; exit 1
+     )
+     callback() (  # a form POST to /auth/callback from a fresh client, with a made-up state: the app's own 403
+       d=$(mktemp -d); trap 'rm -rf "$d"' EXIT
+       hop https://specpulse.ai/auth/callback -d state=made-up -d code=made-up -d iss=made-up || exit 1
+       if [ "$code" = 403 ] && grep -q 'role="alert"' "$d/body"; then echo "the app's own 403"
+       else echo "STOP: not the app's own 403"; exit 1; fi
+     )
+     hops signin && hops signup && callback   # stops at the first STOP
+     ```
+
+     Each hop prints its status, its URL without the query string, and its `cf-mitigated`, `cf-ray` and `server`
+     headers. No query string, cookie or token is printed, and each client's files are removed. For each intent:
+     `/login` 200, `/auth/start` 200, `/auth/go` 303, then Keycloak's redirects on `auth.specpulse.ai` (302 or 303),
+     and "Google's authorization URL reached". The callback prints the app's own 403. A `cf-mitigated` on any hop,
+     or any other STOP, is a STOP of the phase before the flip and a rollback (step 7) after it; Security > Events
+     names the rule. The only refusals from Cloudflare this step expects are the rate limit's intentional `429`s
+     below. The two starts here count in the rate limit's window, so wait 30 s before the bursts;
+   - **the rate limit, each intent from a fresh window, and what still works while an address is blocked.** Two
+     clients take part: the phone, and a LAN machine forced through Cloudflare, which arrives from the home's public
+     address. Each defines these two functions first:
+
+     ```sh
+     ts() { date -u +%H:%M:%S.%3N; }   # UTC, to the millisecond (GNU date); both clocks NTP-synchronized
+     start() {  # start <intent> [curl options]: one sign-in start; prints the POST's status, cf-ray and cf-mitigated
+       intent=$1; shift; jar=$(mktemp)
+       curl -s "$@" -c "$jar" https://specpulse.ai/login |
+         sed -n 's/.*name="csrf_token" value="\([^"]*\)".*/\1/p' | tr -d '\n' > "$jar.csrf"
+       curl -s "$@" -b "$jar" -o /dev/null -w '%{http_code} %header{cf-ray} %header{cf-mitigated}\n' \
+         --data-urlencode "csrf_token@$jar.csrf" -d "intent=$intent" https://specpulse.ai/auth/start
+       rm -f "$jar" "$jar.csrf"
+     }
+     ```
+
+     Each start is a real one: a GET of `/login` for a fresh session and its CSRF token, then the POST (the app
+     clears the session on every accepted start). It creates no account. The CSRF token reaches curl from a file
+     (`csrf_token@<file>`), never in its arguments. Each line ends in the response's `cf-ray`, whose suffix is the
+     Cloudflare colo that answered, and a `cf-mitigated` value if Cloudflare challenged instead: a challenge is a STOP.
+
+     The LAN machine starts its loop first, and keeps it running through the phone's first burst. One start every
+     2.5 s or more stays under its own address's limit:
+
+     ```sh
+     ip=$(dig +short specpulse.ai @1.1.1.1 | head -1)
+     for i in $(seq 16); do echo "$(ts) lan $i $(start signin --resolve "specpulse.ai:443:${ip:?no address}")"; sleep 2.5; done
+     ```
+
+     Then, within a few seconds, the phone runs the two bursts. Each burst stops at Cloudflare's first `429`, and the
+     same shell then checks, while that address is blocked, what must still work. Then one more start shows the block
+     still held after them:
+
+     ```sh
+     blocked() {  # blocked <intent>: right after the 429, /login and the callback, then the block again
+       b=$(mktemp)
+       echo "$(ts) blocked /login $(curl -s -o /dev/null -w '%{http_code} %header{cf-ray} %header{cf-mitigated}' https://specpulse.ai/login)"
+       r=$(curl -s -o "$b" -d '' -w '%{http_code} %header{cf-ray} %header{cf-mitigated}' https://specpulse.ai/auth/callback)
+       if grep -q 'role="alert"' "$b"; then echo "$(ts) blocked /auth/callback $r the app's own page"
+       else echo "$(ts) blocked /auth/callback $r STOP: not the app's own page"; fi
+       rm -f "$b"; sleep 5   # the block lasts 10 s from the 429: this start falls late inside it
+       echo "$(ts) still blocked $(start "$1")"
+     }
+     burst() {  # burst <intent>: starts until the first 429 (at most seven), then blocked
+       for i in 1 2 3 4 5 6 7; do
+         r=$(start "$1"); echo "$(ts) $1 $i $r"
+         case $r in 429*) blocked "$1"; return;; esac
+       done
+       echo "STOP: no 429 in seven starts"; return 1
+     }
+     burst signin; sleep 30; burst signup   # 30 s: the period and the block, with margin; the next burst starts fresh
+     ```
+
+     Read the phone's lines, for each burst:
+     - the first five starts print `200`, the app's own "continuing" page (an accepted start), and the 6th or 7th
+       prints Cloudflare's `429`. A burst whose first start is not `200` proves nothing: the window was not fresh, or
+       the start is broken. Wait and run it again, and never count it as a pass;
+     - while blocked, `/login` prints `200`, and the callback (a POST with no fields) `403` with "the app's own page",
+       not `429`. The block covers `/auth/start` alone, so a sign-in already under way can finish;
+     - `still blocked` prints `429`. So the `/login` and callback lines fall inside the block. A `200` there means the
+       block ended sooner than expected: run the burst again.
+
+     Then the LAN machine's lines against the phone's first burst, by time: at least one `lan` line prints `200` with
+     a time at least 1 s after the phone's first `429` and at least 1 s before its `still blocked` line (the margin
+     covers the two clocks). The check passes as "a blocked client does not block another client". A `lan` line
+     with `429` means the loop went faster than its own address's limit: run both again. Record the colo of both
+     clients, the suffix of each `cf-ray`: the phone's `429` and the LAN's `200`. The rate limit counts per colo and
+     address, so if the two colos differ, say so in the evidence: the colos alone also kept the two counters apart.
+     Cloudflare picks the colo, and the check does not require the same one;
+   - the edge access log shows the phone's address as the client of the phone's requests;
+   - **a new enrollment and a returning sign-in, through Cloudflare** (the phone, not the LAN). Sign-up is public
+     from the flip on: other customers may enroll in the same minutes, and their arrivals are evidence of nothing.
+     So every check here is scoped to the controlled test account, its identity, its realm and its membership,
+     never to a count of users, realms or rows:
+     - sign up with an owner-controlled Google account that has not enrolled yet, `$A` below. The flow is Google,
+       the broker, the form POST to `/auth/callback`, and the new workspace opens. Then, with the administration
+       path below:
+       - in `sp-login`, `get users -r sp-login -q email=$A -q exact=true --fields id,username,email` lists exactly
+         one user, and `get users/<id>/federated-identity -r sp-login`, with its id, lists one `google` link whose
+         `userName` is `$A`;
+       - its membership, read in the pod like the stage query of "Monitoring: stalled provisioning", with `ID` set
+         to that user's id: exactly one row, `ready`, whose `customer` is a `sp-<hex>` realm:
+
+         ```sh
+         kubectl --context admin@ai -n specpulse-hosted exec deploy/specpulse-hosted -c provision -- python -c \
+           "import sqlite3,sys;print(sqlite3.connect('file:/control/identity.db?mode=ro',uri=True).execute('select customer,stage from members where broker_sub=?',(sys.argv[1],)).fetchall())" "$ID"
+         ```
+
+       - in that realm, `get users -r <customer> --fields id,username,email` lists exactly one user, with `$A`, and
+         its `federated-identity` lists one `central` link.
+
+       It is the owner's, one of the 25, and it stays;
+     - sign out, then sign in with the owner's first test account. It opens the workspace it opened before the flip.
+       Its address still has exactly one `sp-login` user (the same query), and that user exactly one `members` row
+       (the same query, `ID` set to its id): the same `customer`, `ready`;
+   - `specpulse.chifor.me` is unchanged (LAN only).
+7. **Rollback**, the same whether both records exist, one, or none (a step 5 apply that stopped partway). Close the
+   routes first, then remove exactly the records that exist:
+   - revert the flip PR's merge commit on main, on a branch of its own (`git revert -m 1 <it>`; `git revert <it>` if
+     the PR was squashed), and merge the revert. The tunnel routes close only once the revert has rolled out, not at
+     the merge: `flux --context admin@ai get kustomizations edge-proxy` shows the revert commit as its applied
+     revision, and every proxy pod mounts the DaemonSet's current Caddyfile ConfigMap and is Ready (the commands of
+     step 5);
+   - through Cloudflare, each name that has a record answers 404, because the tunnel listener refuses both names
+     again: `curl -s -o /dev/null -w '%{http_code}\n'` of `https://specpulse.ai/`, and of the `sp-login` discovery
+     URL on `auth.specpulse.ai`;
+   - update the operator's main checkout to the revert's merge commit before any plan: `git fetch`, then `git
+     checkout <the revert's merge commit>` (`git log -1` names it). There, `python scripts/edge/render.py --check`
+     passes, and `jq '[.records[] | select(.zone == "specpulse.ai")] | length' kubernetes/edge/dns-records.json`
+     prints `0`: neither name has a record in the artifact any more. Only that checkout's targeted plan destroys the
+     records. In the flip's checkout the same targets plan no change. With no `specpulse.ai` record, no plan there
+     reads the zone's settings, so the destroy plan does not depend on those reads ("After step 6", below). Once the
+     rollback is done, `git checkout main` and `git pull --ff-only` put the checkout back on main;
+   - take stock, state against Cloudflare: `tofu state list | grep 'cloudflare_dns_record.edge\["specpulse-ai'`, and
+     `readback "$plan_dir/rollback.json"`, whose last two documents are the two names' records. A record in
+     Cloudflare with no resource in state, or one whose id is not the `id` of `tofu state show`, is a STOP: the
+     module did not make it, and the owner decides;
+   - plan the destroy of exactly the records in state, one `-target` each (`cloudflare_dns_record.edge["specpulse-ai"]`,
+     `cloudflare_dns_record.edge["specpulse-ai-auth"]`), with `-out="$plan_dir/phase4-rollback.tfplan"`. Its `tofu
+     show` holds exactly that many destroys and nothing else (`0 to add, 0 to change, N to destroy`). Review it,
+     then apply that file. With no record in state there is nothing to plan;
+   - then each name on its own, `specpulse.ai` and `auth.specpulse.ai`, from a WAN source (a phone hotspot):
+     `dig +short <name> @1.1.1.1` answers nothing once its record is gone (allow the record's TTL, 5 minutes), and
+     `curl -s -o /dev/null -w '%{http_code}\n' --resolve <name>:443:$(dig +short chifor.me @1.1.1.1) https://<name>/`
+     still gets 403, as in phase 3.
+
+   The zone settings can stay.
+
+   Sign-up stays open on the LAN and cluster listeners after the revert: the admission policy is separate. To go back
+   to the restricted phase 3, also close it: `personal_limit = 0`, with no `[domains]`, one SOPS commit with the
+   `ailab.io/config-revision` bump, then the policy check of "Pre-drill test sign-in", step 1, which now prints
+   `0 []`. Existing customers can still sign in. After the flip they are customers, not test data: removing one is
+   the owner's decision, never "Revoking an enrollment that is not the owner's", which applies only before the flip.
+
+**After step 6: the zone's settings gate every plan of the module.** From the flip on, `dns-records.json` has
+records in `specpulse.ai`, so every plan of `kubernetes/infra/cloudflare` reads the zone's settings from
+Cloudflare and checks them (`local.specpulse_live_checks`). Any drift in the zone blocks plans that have nothing to
+do with it: a dashboard edit, a changed or extra rule, a new entrypoint, Bot Fight Mode back on. Every untargeted
+plan of the module then fails, `chifor.me`'s records included, until the drift is undone. A plan targeted at a
+`chifor.me` record still passes under drift, but it reads the zone too. Each record's guard refers to the check, so
+`-target` takes the zone's reads along, and a read that fails fails that plan as well. Its error is then the
+provider's, on `data.cloudflare_bot_management.specpulse_live` or a `cloudflare_ruleset(s)` read, not the refusal.
+Fix the read, not the plan: restore the token's `specpulse.ai` permissions for Bot Management, Cache Rules, Config
+Rules and Zone WAF (step 2's list, `providers.tf`), or plan again once the API answers. Step 7's destroy plan does not depend on those reads. It runs from the revert's
+checkout, which has no `specpulse.ai` record, so no plan there reads the zone's settings. `cloudflare_dns_guards.py`
+plans both cases: `published-read-fails-other-record` and `unpublished-read-fails-other-record`. To see what failed:
+- the error names the failing checks: `<record> is in zone specpulse.ai, whose settings are not live, failing:
+  <check names> (...)`. A name is the entrypoint and what was compared: `entrypoints_exact`, `bot_fight_mode_off`,
+  `ratelimit_enabled`, `ratelimit_expression`, `config_param_bic`, and so on;
+- `readback "$plan_dir/now.json"` (the preamble above) shows what Cloudflare has, against step 3's values;
+- a plan that passes shows the checks, the failing ones and the live rules as the output `specpulse_zone_live`.
+
+To clear drift in what `specpulse-zone.tf` sets, run step 2's targeted, saved settings plan again. Its `tofu show`
+must hold only the drifted settings, changed back to the reviewed values. Apply that file, then read back as in step
+3. An entrypoint the module does not declare is not cleared that way. It is a STOP, as in step 2: the owner decides,
+then a reviewed migration.
 
 ## Empty-database bootstrap (rebuild from current Git)
 
@@ -690,8 +1263,10 @@ The empty-database bootstrap and the bootstrap-admin procedure in this runbook a
 
 **Residuals:** the identity is on the clipboard during a drill; one site holds the NAS and the workstation, so Drive is the
 only off-site copy; the recovery point is the last ACCEPTED run; Windows paging and host egress are uncontrolled; the SOPS
-age key is not escrowed by this work. The recurring schedule and its alerts are a PHASE 4 PREREQUISITE (before DNS
-publication) and are not built here.
+age key is not escrowed by this work. The recurring schedule and its alerts are not built here. The plan made them a
+phase 4 prerequisite, but the owner decided on 2026-12-14 ("Public now", 16:3xZ, in the operator session) that
+publication does not wait for phase 2.5. They follow phase 4, and sign-ups before the first verified backup are at
+risk, as the owner accepted. The record is phase 4, step 4 ("Gates for the flip PR": no backup gate).
 
 ## Keycloak administration
 
@@ -821,7 +1396,7 @@ Chosen mechanism: log-based, on the container logs Alloy already ships to Loki (
 container="provision"} |= "Provisioning deferred"`). Why not a metric: scraping needs an ingress grant to the app pod
 (the phase 2 contract is that it has none), and an exporter would add code and a second reader of the registry.
 
-**Not wired in the phase 2 PR, and a GATE BEFORE PHASE 4 (public):** the estate has no Loki ruler and Alloy's pipeline
+**Not wired in the phase 2 PR, and a GATE BEFORE PHASE 4 (public)** (Phase 4, step 4, lists it): the estate has no Loki ruler and Alloy's pipeline
 has no `stage.metrics`; either is a cluster-wide change (Alloy is a DaemonSet), so the stalled-provisioning alert is a
 separate PR that must merge before `publish: true`. Until then, check by hand after any Keycloak or Google incident
 and before any sign-in test:
