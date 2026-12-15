@@ -555,6 +555,11 @@ spec:
             operator: Equal
             value: agent
             effect: NoSchedule
+          # Required, not preferred. All four claims this pod mounts (relay-postgres-dumps, relay-data,
+          # relay-agent-archives, relay-archive-backup) are ReadWriteOnce, and the hub pod holds them all. Pods on one
+          # node share an RWO volume; on another node the attach fails with Multi-Attach. While the hub is down
+          # (a Recreate roll), this pod waits Pending inside the Job's deadline. Pinned by the holder-mount wiring
+          # test (scripts/tests/test-relay-backup.py).
           affinity:
             podAffinity:
               requiredDuringSchedulingIgnoredDuringExecution:

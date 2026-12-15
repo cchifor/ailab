@@ -229,6 +229,8 @@ class ArchiveSetTest(unittest.TestCase):
         self.store = self.root / "agent-archives" / "store"
         for path in (self.dumps, self.artifacts, self.sets, self.rows_dir):
             path.mkdir()
+        # The set root is a fresh ext4 volume's root, as relay-archive-backup's is: the script must leave lost+found be.
+        (self.sets / "lost+found").mkdir(mode=0o700)
         for area in ("staging", "sealing", "ready", "trash"):
             (self.store / area).mkdir(parents=True, mode=0o700)
         self.publisher = self.root / "publish.mjs"
@@ -501,6 +503,7 @@ class ArchiveSetTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(self.published(), [latest])
         self.assertFalse(dead.exists())  # older than two Job deadlines: a dead pod's
+        self.assertEqual(sorted(p.name for p in self.sets.iterdir()), [latest, "lost+found"])  # pruned around it
         self.assertEqual(self.assert_verified(latest)["readyRows"], 2)
 
     def test_set_that_would_not_fit_beside_the_previous_one_is_refused(self):
@@ -593,6 +596,13 @@ class RolloutWiringTest(unittest.TestCase):
         self.assertEqual(set(template["metadata"]["annotations"]["backup.velero.io/backup-volumes-excludes"].split(",")),
                          {"dumps", "artifacts", "agent-archives", "archive-backup"})
         pod = template["spec"]
+        # The new ext4 root is root:root 0755. fsGroup makes it group-writable for uid 1000 on the first mount (the CSI
+        # driver applies fsGroup to ReadWriteOnce volumes with an fsType), and no container overrides the uid or gid.
+        self.assertEqual(pod["securityContext"], {"runAsNonRoot": True, "runAsUser": 1000, "runAsGroup": 1000, "fsGroup": 1000,
+                                                  "fsGroupChangePolicy": "OnRootMismatch",
+                                                  "seccompProfile": {"type": "RuntimeDefault"}})
+        for container in pod["initContainers"] + pod["containers"]:
+            self.assertFalse({"runAsUser", "runAsGroup", "runAsNonRoot"} & set(container.get("securityContext", {})))
         self.assertEqual([c["name"] for c in pod["initContainers"]], ["database", "artifacts", "archive-rows"])
         self.assertEqual([c["name"] for c in pod["containers"]], ["archives"])
         database, artifacts, rows = pod["initContainers"]

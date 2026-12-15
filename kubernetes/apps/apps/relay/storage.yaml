@@ -60,9 +60,10 @@ spec:
 # every 30 minutes), so its backup is the matched set on relay-archive-backup below, and Velero skips this live volume:
 # both resource policies skip ailab.io/velero-skip=always (defaultVolumesToFsBackup ignores backup.velero.io/backup-volumes).
 # 80Gi (2026-12-15, was 40Gi per the B1 owner decision): quotas 24 GiB per environment and 48 GiB per tenant (relay.yaml),
-# the 2 GiB floor, up to four in-flight uploads' reservations and ext4's reserve. At 40Gi the free-floor check refused new
-# archives near 33 GiB, before the cap. Online growth on qnap-iscsi; a PVC never shrinks, so this cannot be undone. Thin
-# LUN: only written blocks use NAS space (NAS free space checked 2026-12-13: ~4.1 TiB). Prune disabled like relay-data.
+# the 2 GiB floor, up to four in-flight uploads' reservations and ext4's reserve. At 40Gi the free-floor check would refuse
+# new archives near 33 GiB, before the cap. Grown online on qnap-iscsi (#2394, merged before the hub roll that set the
+# quotas); a PVC never shrinks, so this cannot be undone. Thin LUN: only written blocks use NAS space (NAS free space
+# checked 2026-12-13: ~4.1 TiB). Prune disabled like relay-data.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
@@ -87,7 +88,11 @@ spec:
 # the live archives. 120Gi holds a new set beside the previous one at the 48 GiB tenant cap: 2 x 48 GiB, the database
 # generation, a 1 GiB margin and ext4's reserve; the Job refuses a set that would not fit. Thin LUN: only written blocks use
 # NAS space. Retention matches Relay's 7-day promise: the daily Velero schedule (7 days) carries it, and the weekly
-# (30 days) skips ailab.io/velero-skip=weekly through its own resource policy. Prune disabled like relay-data.
+# (30 days) skips ailab.io/velero-skip=weekly through its own resource policy. ReadWriteOnce: the hub holds it for its
+# whole life, so the writer runs on the hub's node (the CronJob's required podAffinity, backup.yaml). The fresh ext4
+# root is root:root 0755 with a 0700 lost+found. Both pods' fsGroup 1000 (OnRootMismatch) makes the root
+# group-writable for uid 1000 on the first mount, and the set writer ignores lost+found. Created by #2394 before the
+# roll that mounts it. Prune disabled like relay-data.
 apiVersion: v1
 kind: PersistentVolumeClaim
 metadata:
