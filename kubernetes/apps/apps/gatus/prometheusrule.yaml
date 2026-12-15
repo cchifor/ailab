@@ -6,9 +6,13 @@
 # VLLMContentProbeFailing, which exists precisely because GatusEndpointDown must exclude the vLLM
 # rows and would otherwise leave the 2026-09-10 silent-garbage mode unnotified. Read both comments
 # together -- the exclusion in one is what makes the other mandatory.
+# The second group, specpulse-provisioning, is the same pattern for the `sp-deferred` probe
+# (a Loki query, not an uptime check): GatusEndpointDown excludes it, and SpecPulseProvisioningStalled
+# and SpecPulseProvisioningSignalMissing page for it instead.
 # Metric and label names verified live against Gatus v5.36.0 (the deployment's pinned image) on
 # 2026-09-10: gatus_results_endpoint_success{group,key,name,type}. Both alerts below match on
-# `name`, and one also on `group`, so those two label names are load-bearing.
+# `name`, and one also on `group`, so those two label names are load-bearing. Re-read on
+# 2026-12-15 against v5.38.0 (the pin since), live and locally: the same four labels.
 apiVersion: monitoring.coreos.com/v1
 kind: PrometheusRule
 metadata:
@@ -42,7 +46,18 @@ spec:
           # The endpoints still exist and still show red on the Gatus dashboard, which is what they
           # are for. Anything added here that is deliberately down part of the day needs the same
           # treatment, and a NEW exclusion needs its own justification on this comment.
-          expr: gatus_results_endpoint_success{name!="vllm-cloud2"} == 0
+          #
+          # `sp-deferred` (group SpecPulse), added 2026-12-15, is excluded because it is not an
+          # uptime check: it goes red on 3 or more `Provisioning deferred` lines in 3 minutes, and
+          # it has its own pair below (SpecPulseProvisioningStalled, critical after 10m, and
+          # SpecPulseProvisioningSignalMissing). Left in here it would page a second time, earlier
+          # (5m) and under a generic title, on what can be a short burst of retries. Excluded as
+          # the exact (group, name) pair, by `unless on (group, name)`, not by name: an endpoint
+          # called sp-deferred in any other group still pages here (review of #2387; a fixture
+          # covers it). The vllm-cloud2 matcher above stays exactly as it was.
+          expr: |
+            (gatus_results_endpoint_success{name!="vllm-cloud2"} == 0)
+              unless on (group, name) gatus_results_endpoint_success{group="SpecPulse", name="sp-deferred"}
           for: 5m
           labels:
             severity: warning
@@ -132,10 +147,10 @@ spec:
               input and will never fire. Check the endpoint still exists in
               kubernetes/apps/apps/gatus/configmap.yaml under EXACTLY that name and group — both
               strings are load-bearing and are matched literally here and in GatusEndpointDown —
-              and check the gatus pod actually accepted its config: `skip-invalid-config-update`
-              keeps the last good config running on a bad edit, so a typo removes the probe
-              SILENTLY and the pod stays Ready. `kubectl --context admin@ai -n gatus logs deploy/gatus`
-              shows the reload error. Until this resolves, cloudlab's
+              and check the gatus pod actually accepted its config: on v5.38.0 a rejected reload
+              stops every check despite `skip-invalid-config-update`, and the pod then crash-loops
+              on the same file. `kubectl --context admin@ai -n gatus logs deploy/gatus` (with
+              `--previous` after a restart) shows the error. Until this resolves, cloudlab's
               VLLMSpecDecodeAcceptanceCollapse is the only remaining signal for that failure mode.
         - alert: VLLMContentProbeFailing
           expr: |
@@ -190,3 +205,79 @@ spec:
               failure on a single response_format request, so check for one before blaming the
               hardware; cloudlab's VLLMSpecDecodeAcceptanceCollapse is the earlier, cheaper signal
               for the same fault. See cloudlab plans/2026-09-10-vllm-svg-fidelity-plan.md.
+    # ── SpecPulse hosted: stalled provisioning (a gate for SpecPulse phase 4) ───────────────────
+    # The sensor is the Gatus endpoint `sp-deferred` (configmap.yaml). It reads 0 while Loki holds
+    # 3 or more `Provisioning deferred` lines from the provision container in the last 3 minutes,
+    # and also when the Loki query itself fails (the probe fails closed; the stall alert is
+    # suppressed only once Gatus's own Loki endpoint has been red for 5m, see its comment). The
+    # latency, and the fire/resolve check that proves it end to end: docs/runbooks/specpulse-hosted.md,
+    # "Monitoring: stalled provisioning". Annotations stay short: ntfy drops a rendered message over
+    # 4 KB.
+    - name: specpulse-provisioning
+      rules:
+        - alert: SpecPulseProvisioningStalled
+          # min(): one value however many Gatus pods are scraped (a rollout can overlap two), and the
+          # alert carries only the labels below. The probe runs every 30 s and is scraped every 60 s,
+          # so 10m is about ten red scrapes in a row: a burst of retries that clears inside 10m does
+          # not page. One stuck enrollment writes a line about every 30 s, 5 or 6 per 3-minute
+          # window, so it holds the probe red for as long as it is stuck.
+          #
+          # A LOKI OUTAGE SUPPRESSES IT, A LOKI BLIP DOES NOT (review of #2387). The probe fails
+          # closed, so a Loki outage longer than 10m would otherwise page critical, titled as a
+          # SpecPulse stall, on top of the Loki endpoint's own pages (its native Gatus alert after
+          # 3 failed probes, about 3m; GatusEndpointDown after 5m). The `unless` drops the stall
+          # alert only once that endpoint, exactly {group="Observability", name="Loki"} in
+          # configmap.yaml, has read 0 at EVERY scrape for 5m: max_over_time over a 5m range is 0
+          # only when all five 1m samples in it are (Prometheus 3 ranges are left-open; live is
+          # v3.12.0). The Loki probe and the scrape both run every 60 s, so one failed probe is one
+          # red sample (two at most if the clocks drift), and even four in a row do not suppress.
+          # Anything shorter leaves the stall's 10m `for:` running (an `unless` match is what would
+          # reset it), so a stall during a flapping Loki still pages on time: the probe reads 0
+          # during each blip too, which keeps it pending. By the fifth red scrape Loki's own native
+          # alert has gone out, so the stall is never hidden without a Loki page. The outer max()
+          # suppresses only when every scraped Gatus pod saw that (a rollout can overlap two); one
+          # green pod fails closed. The trade-off, accepted: during a Loki outage a real stall is
+          # not reported as one (it could not be seen anyway, the sensor reads Loki): one that has
+          # not fired by the fifth red Loki scrape does not fire, and one already firing resolves
+          # then. If it outlasts the outage, `for:` starts again at the first green Loki scrape and
+          # it pages 10m later. Everything else still fails closed: a query that fails while Loki's
+          # /ready is green (a timeout, a 5xx from the querier, a broken query) still pages as a
+          # stall, and with NO Loki series at all (that endpoint renamed or removed) `unless`
+          # removes nothing and the alert still fires. The fixtures pin each case and the 5m window.
+          expr: |
+            min(gatus_results_endpoint_success{group="SpecPulse", name="sp-deferred"}) == 0
+              unless on () (
+                max(max_over_time(gatus_results_endpoint_success{group="Observability", name="Loki"}[5m])) == 0
+              )
+          for: 10m
+          labels:
+            severity: critical
+            namespace: specpulse-hosted
+          annotations:
+            summary: "SpecPulse provisioning may be stalled"
+            description: >-
+              Repeated `Provisioning deferred` lines from the provision container (or a failed Loki
+              query) for 10m. Check the sp-deferred probe, the provision logs and the enrollment
+              stages: docs/runbooks/specpulse-hosted.md, "Monitoring: stalled provisioning".
+        - alert: SpecPulseProvisioningSignalMissing
+          # absent(), as VLLMContentProbeMissing: with no series the alert above can never fire. A
+          # renamed or removed endpoint, Gatus not scraped at all, or a config Gatus rejected on
+          # reload. That last one does NOT keep the old config running here, although
+          # skip-invalid-config-update: true is set (configmap.yaml, and the deployed ConfigMap,
+          # read 2026-12-15): on v5.38.0, run locally, Gatus stops its server and every check
+          # before it parses the new file, logs "The old configuration will continue being used",
+          # and restarts neither. The pod goes dark until the liveness probe restarts it, and that
+          # start panics on the same file: CrashLoopBackOff. 5m covers an ordinary Gatus restart:
+          # the series is back after the first check (30 s) and the next scrape (60 s).
+          expr: absent(gatus_results_endpoint_success{group="SpecPulse", name="sp-deferred"})
+          for: 5m
+          labels:
+            severity: warning
+            namespace: specpulse-hosted
+          annotations:
+            summary: "SpecPulse stalled-provisioning probe has no data, so its alert cannot fire"
+            description: >-
+              gatus_results_endpoint_success{group="SpecPulse", name="sp-deferred"} is absent, so
+              SpecPulseProvisioningStalled cannot fire. Check the endpoint in
+              kubernetes/apps/apps/gatus/configmap.yaml (name and group are matched literally) and
+              the reload errors in `kubectl --context admin@ai -n gatus logs deploy/gatus`.

@@ -1408,24 +1408,197 @@ Chosen mechanism: log-based, on the container logs Alloy already ships to Loki (
 container="provision"} |= "Provisioning deferred"`). Why not a metric: scraping needs an ingress grant to the app pod
 (the phase 2 contract is that it has none), and an exporter would add code and a second reader of the registry.
 
-**Not wired in the phase 2 PR, and a GATE BEFORE PHASE 4 (public)** (Phase 4, step 4, lists it): the estate has no Loki ruler and Alloy's pipeline
-has no `stage.metrics`; either is a cluster-wide change (Alloy is a DaemonSet), so the stalled-provisioning alert is a
-separate PR that must merge before `publish: true`. Until then, check by hand after any Keycloak or Google incident
-and before any sign-in test:
+**What is wired: a Gatus probe of Loki and two alerts.** A gate before Phase 4 (Phase 4, step 4, lists it: the
+alert merged, loaded, and seen to fire and to resolve).
+
+- The Gatus endpoint `sp-deferred`, group `SpecPulse` (`kubernetes/apps/apps/gatus/configmap.yaml`), sends this LogQL
+  to Loki's instant query API (`/loki/api/v1/query`) every 30 s:
+
+  ```
+  sum(count_over_time({namespace="specpulse-hosted",container="provision"} |= "Provisioning deferred" [3m])) >= 3
+  ```
+
+  Its conditions: `[STATUS] == 200`, `[BODY].status == success`, `[BODY].data.resultType == vector` and
+  `len([BODY].data.result) == 0`. Loki answers an empty vector while fewer than 3 such lines landed in the last
+  3 minutes, so the probe is green. Three or more turn it red, and so does a failed query: Loki down, a 5xx, a 400, a
+  timeout, a body of another shape. It fails closed. All of these outcomes were checked on 2026-12-15 against Gatus
+  v5.38.0, the pinned image, run locally: the live Loki and a mock (the comment on the endpoint lists them).
+- `SpecPulseProvisioningStalled`, critical (`kubernetes/apps/apps/gatus/prometheusrule.yaml`):
+  `min(gatus_results_endpoint_success{group="SpecPulse", name="sp-deferred"}) == 0` for 10m, `unless` Gatus's own
+  `Loki` endpoint (group `Observability`) has read 0 at every scrape for the last 5 minutes
+  (`max(max_over_time(...[5m])) == 0`). A shorter Loki failure suppresses nothing.
+- `SpecPulseProvisioningSignalMissing`, warning: that series absent for 5m. A renamed endpoint, no Gatus scrape, or
+  a Gatus config rejected on reload would otherwise leave the first alert with no input. The deployed config sets
+  `skip-invalid-config-update: true`, but on v5.38.0 that does not keep the old config running: Gatus stops its
+  server and every check before it parses the new file, restarts neither, and the pod then crash-loops on the same
+  file (seen locally on 2026-12-15). So a rejected reload takes all of Gatus down, not this probe alone.
+- `GatusEndpointDown` excludes the exact pair (group `SpecPulse`, name `sp-deferred`), so a red probe pages once, by
+  the stall alert. Both alerts reach ntfy through Alertmanager like every other rule; the probe has no native Gatus
+  alert.
+
+Why Gatus: the estate has no Loki ruler and Alloy's pipeline has no `stage.metrics`, and adding either is a
+cluster-wide change (Alloy is a DaemonSet). The probe needs neither: no Loki or Alloy restart, only a ConfigMap
+that Gatus hot-reloads (an invalid one takes Gatus down, above, so run the pinned image locally against an edited
+file first). The scrape (the `gatus` ServiceMonitor), the rule path and ntfy are the ones every other Gatus
+endpoint already uses. Gatus already reaches Loki: its `Loki` endpoint probes `/ready` on the same Service, and
+neither `gatus` nor `monitoring` has a NetworkPolicy. And a query that fails turns the probe red, where a counter that
+stops counting would read as healthy.
+
+What it cannot see. Green means no repeated deferral was seen, not that enrollments progress: there is no line while
+every enrollment waits out its 30 s, and none if Alloy stops shipping the pod's logs. One or two deferrals in
+3 minutes stay under the threshold on purpose. One stuck enrollment writes 5 or 6 lines per 3 minutes, so it holds
+the probe red for as long as it is stuck. Loki down is reported by Gatus's own `Loki` endpoint (native alert after
+3 failed probes, about 3 minutes; `GatusEndpointDown` after 5). Once that endpoint has been red at five scrapes in
+a row (4 to 5 minutes; the Loki probe and the scrape both run every 60 s), the stall alert is suppressed, so by
+then Loki has paged in its own name. A Loki that flaps, red for up to four scrapes at a time, suppresses nothing:
+the stall's 10-minute `for:` keeps running through the blips (the probe reads 0 during them as well) and pages on
+time. The trade-off: a stall during a Loki outage is not reported as one (the sensor cannot read Loki anyway). One
+that has not fired by Loki's fifth red scrape does not fire, one already firing resolves then, and if it outlasts
+the outage it pages 10 minutes after Loki's first green scrape. A query that fails while Loki's `/ready` is green
+(a timeout, a querier error) still pages as a stall, and so does a stall with no `Loki` series at all (that
+endpoint renamed), or with one Gatus pod (of two, in a rollout) still seeing Loki green: the suppression fails
+closed. The promtool fixtures pin each of these and the 5-minute window from both sides. As of 2026-12-15 no line
+from the app pod (`web`,
+`provision`, `prepare`) had reached Loki in 7 days, as expected of a stack that logs only on failure. So the app's own
+stream is unobserved: the test pod below proves the selector with a container of the same name in the same
+namespace, through the same per-node Alloy tail.
+
+Latency, from the rule and the live intervals (probe 30 s, Gatus scrape 60 s, rule evaluation 30 s, Alertmanager
+`group_wait: 30s` and `group_interval: 5m`):
+
+- Page: a stuck enrollment's third line comes about 1 minute after its first. The probe sees it within 30 s, the
+  scrape within 60 s and the rule within 30 s; then come 10 minutes of `for:` and the 30 s `group_wait`. The page
+  reaches ntfy about 11.5 to 13.5 minutes after the first line.
+- Resolve: at one line per 30 s, the window holds fewer than 3 lines about 2 minutes after the last line. Probe,
+  scrape and evaluation add up to 2 minutes more, so Prometheus resolves the alert 2 to 4 minutes after the last line.
+  Alertmanager sends the resolved message at the group's next 5-minute flush: on ntfy, 2 to 9 minutes after the last
+  line.
+
+**When it fires.** On the Gatus page, the `sp-deferred` row's last result says which kind: only the `len(...)`
+condition failing, with a number (`len([BODY].data.result) (1) == 0`), means real deferrals; a failed `[STATUS]`
+or an `(INVALID)` value means the Loki query itself failed. The same result is in Gatus's endpoint status API
+(step 4 below). For real deferrals, `{namespace="specpulse-hosted",container="provision"} |= "Provisioning deferred"` in
+Grafana Explore shows the exception type on each line. Then the hand checks below. Run them by hand as well after any
+Keycloak or Google incident and before any sign-in test:
 
 ```sh
-kubectl -n specpulse-hosted logs deploy/specpulse-hosted -c provision --tail=100 | grep "Provisioning deferred"
+K="kubectl --context admin@ai -n specpulse-hosted"
+$K logs deploy/specpulse-hosted -c provision --tail=100 | grep "Provisioning deferred"
 ```
 
 and read the enrollment stages from inside the pod (the registry is SQLite on `/control`; read-only, never edit):
 
 ```sh
-kubectl -n specpulse-hosted exec deploy/specpulse-hosted -c provision -- python -c \
+$K exec deploy/specpulse-hosted -c provision -- python -c \
   "import sqlite3;print(sqlite3.connect('file:/control/identity.db?mode=ro',uri=True).execute('select stage,count(*) from members group by stage').fetchall())"
 ```
 
 Healthy is every row `ready` or `disabled` (both are valid stages: `disabled` is a deliberately disabled membership).
 `reserved` or `linked` that stays past a few minutes means the worker is stuck.
+
+**Verification after the merge (the Phase 4 gate).** The operator runs it once, after telling the owner. ntfy is NOT
+silenced: the page arriving is part of what is verified.
+
+1. Loaded. `flux --context admin@ai get kustomizations apps` shows the merge commit. Gatus reloads within about
+   2 minutes (the ConfigMap volume sync, then its own 30 s file check), and
+   `kubectl --context admin@ai -n gatus logs deploy/gatus --since=15m` shows no config error. Through a Prometheus
+   port-forward (`svc/kube-prometheus-stack-prometheus` in `monitoring`):
+   - `gatus_results_endpoint_success{group="SpecPulse",name="sp-deferred"}` is `1`;
+   - `/api/v1/rules` lists the group `specpulse-provisioning` with both alerts, `inactive`.
+2. The test pod: a bare pod in `specpulse-hosted` whose container is named `provision`, printing `Provisioning
+   deferred TestStall` to stderr every 30 s. It runs the app's image, read from the live Deployment, restricted like
+   the app, with no service-account token. It has NO `app.kubernetes.io/name` label: no Service selects it and no
+   allow policy applies, so `default-deny` leaves it without network. `activeDeadlineSeconds: 1800` ends it after
+   30 minutes if it is forgotten, well past the 12 to 14 minutes the page takes. Render it, then a server-side dry
+   run, which must pass Pod Security `restricted` without a warning:
+
+   ```sh
+   K="kubectl --context admin@ai -n specpulse-hosted"
+   IMG=$($K get deploy specpulse-hosted -o jsonpath='{.spec.template.spec.containers[?(@.name=="provision")].image}')
+   sed "s|IMAGE_FROM_LIVE|$IMG|" > sp-stall-test.yaml <<'YAML'
+   apiVersion: v1
+   kind: Pod
+   metadata: {name: sp-stall-test}
+   spec:
+     restartPolicy: Never
+     activeDeadlineSeconds: 1800
+     automountServiceAccountToken: false
+     securityContext: {runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+     containers:
+       - name: provision
+         image: IMAGE_FROM_LIVE
+         command:
+           - python
+           - -c
+           - |
+             import sys, time
+             while True:
+                 print("Provisioning deferred TestStall", file=sys.stderr, flush=True)
+                 time.sleep(30)
+         securityContext: {allowPrivilegeEscalation: false, capabilities: {drop: [ALL]}, readOnlyRootFilesystem: true, runAsNonRoot: true, runAsUser: 10001, runAsGroup: 10001, seccompProfile: {type: RuntimeDefault}}
+         resources: {requests: {cpu: 10m, memory: 32Mi}, limits: {cpu: 100m, memory: 64Mi}}
+   YAML
+   grep -c 'image: registry.chifor.me/specpulse/specpulse@sha256:' sp-stall-test.yaml   # 1
+   $K apply --dry-run=server -f sp-stall-test.yaml
+   ```
+
+3. Tell the owner, before the apply: a test of the SpecPulse stalled-provisioning alert, a critical
+   `SpecPulseProvisioningStalled` page expected on ntfy in about 12 to 14 minutes and its resolve later, nothing is
+   wrong. Then start it and record the time (UTC):
+
+   ```sh
+   $K apply -f sp-stall-test.yaml; date -u
+   $K logs sp-stall-test --timestamps     # one line every 30 s
+   ```
+
+4. Watch and record (UTC):
+   - the probe red: the series reads `0` within about 3 minutes of the start, and the row is red on the Gatus page;
+   - `ALERTS{alertname="SpecPulseProvisioningStalled"}` `pending`, then `firing` 10 minutes later;
+   - the firing message on ntfy, `SpecPulseProvisioningStalled (specpulse-hosted)`: record its time.
+
+   The probe fails closed, so a red probe and a page do not by themselves prove that the test lines reached Loki: a
+   Loki query failing through the test would look the same. Before deleting the pod, while the alert fires, run both
+   checks. Each must pass, or the test is not a pass:
+
+   - (a) Loki holds the test pod's lines. The count must equal the pod's own count, or be one less (a line in flight):
+
+     ```sh
+     kubectl --context admin@ai -n monitoring port-forward svc/loki 13100:3100 >/dev/null &
+     curl -sG http://127.0.0.1:13100/loki/api/v1/query --data-urlencode \
+       'query=sum(count_over_time({namespace="specpulse-hosted",container="provision",pod="sp-stall-test"} |= "Provisioning deferred TestStall" [1h]))' \
+       | python3 -c 'import json,sys; r=json.load(sys.stdin)["data"]["result"]; print("loki:", r[0]["value"][1] if r else 0)'
+     $K logs sp-stall-test | grep -c "Provisioning deferred TestStall"
+     ```
+
+     No result, or 0, means the lines never reached Loki, whatever the alert did.
+   - (b) Only the `len(...)` condition failed, in every red result. Gatus v5.38.0's endpoint status API is
+     `GET /api/v1/endpoints/specpulse_sp-deferred/statuses?page=1&pageSize=100` (`specpulse_sp-deferred` is the key
+     Gatus derives from the group and the name; 100 results at 30 s cover the last 50 minutes, oldest first). Each entry of `results[]` has
+     `timestamp` and `conditionResults[]`, whose `condition` and `success` fields are read here:
+
+     ```sh
+     kubectl --context admin@ai -n gatus port-forward svc/gatus 18080:8080 >/dev/null &
+     curl -s 'http://127.0.0.1:18080/api/v1/endpoints/specpulse_sp-deferred/statuses?page=1&pageSize=100' | python3 -c '
+     import json, re, sys
+     for r in json.load(sys.stdin)["results"]:
+         bad = [c["condition"] for c in r["conditionResults"] if not c["success"]]
+         lines = len(bad) == 1 and re.fullmatch(r"len\(\[BODY\]\.data\.result\) \(\d+\) == 0", bad[0])
+         print(r["timestamp"], "green" if not bad else "lines" if lines else "QUERY FAILED: " + ", ".join(bad))'
+     ```
+
+     From the start on, every result reads `green` (before the third line) or `lines`. One `QUERY FAILED` after the
+     start means the Loki query failed during the test: rerun it.
+
+   Then:
+   - delete the pod, `$K delete pod sp-stall-test`, and record the time: this is the last line. If the pod reached its
+     deadline (`DeadlineExceeded`) before the alert fired, the test is NOT a pass: delete the pod and rerun from
+     step 2. Delete a pod that reached its deadline in any case: a failed bare pod left for 15 minutes fires
+     `KubePodNotReady`;
+   - the alert resolved in Prometheus 2 to 4 minutes after the last line, and the resolved message on ntfy within
+     about 9 minutes: record both times;
+   - `SpecPulseProvisioningSignalMissing` and `GatusEndpointDown` stay silent throughout.
+5. Record the result here: the date, the start, firing, last-line and resolved times, the two counts of check (a), the
+   result of check (b), and who ran it. Until that record exists, the Phase 4 gate is not met.
 
 ## Replication alert / failed standby
 
