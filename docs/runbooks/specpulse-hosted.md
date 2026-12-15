@@ -1103,16 +1103,21 @@ run 192774). It is the standalone's build in the same PR.
     then serves. If it can neither write the mark nor remove an earlier one, it does not serve.
   - `secret-set` and `secret-check` refuse a mounted root that does not match the mark.
   - A failed request prints `Request failed <Type> <route>` on the web's stderr.
-- Checked after the roll:
-  - Flux applied `992245d5` at 19:49:30Z.
-  - The pod started at 19:49:20Z: 2/2 Ready, 0 restarts, both containers on `76773348`.
+- Checked after the roll. The times say which event each one records:
+  - `specpulse-hosted-app` began reconciling `992245d5` at 19:48:49Z (its `Progressing` transition).
+  - The new pod's `startTime` was 19:49:20Z: 2/2 Ready, 0 restarts, both containers on `76773348`.
+  - The Kustomization turned Ready at 19:49:30Z, after its health check saw that pod.
   - `secret-check` printed `github_token 310274 readable` and exited 0. That also shows that the mark exists and
     matches.
   - Anonymous `/` answered 303 to `/login`, and the sign-in page 200.
   - The edge logged no 5xx on specpulse.ai or auth.specpulse.ai.
   - The web's stderr had no line, so no `Request failed` and no `Root mark unavailable`.
-- The standalone's Recreate gap gave 7 requests a 502 at the edge, from 19:49:00Z to 19:50:26Z. Its container was
-  Ready at 19:50:42Z.
+- The standalone's roll ran in parallel:
+  - its `apps` Kustomization began at 19:48:17Z;
+  - its new pod's `startTime` was 19:48:22Z;
+  - after the `backup` init container, its app container started at 19:50:42Z.
+
+  In that Recreate gap, 7 requests got a 502 at the edge, the first at 19:49:00Z and the last at 19:50:26Z.
 - One unplanned exec, before the roll: at about 18:45Z, a guard bug in an operator's check script ran `python -m
   specpulse.hosted secret-check <realm>` in the `be42f89` `web` container. That build exits 2 for any command but
   `web`, `provision` and `install`, before it reads anything, so nothing was read or changed.
