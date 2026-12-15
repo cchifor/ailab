@@ -10,7 +10,8 @@
 # every PR, and each one names the receiver its label set must reach.
 #
 # HOW: scripts/alertmanager-config.py (stdlib: the CI runner has no PyYAML) cuts spec.values.alertmanager.config
-# into a plain alertmanager.yaml, failing closed on anything it cannot cut exactly. ONE docker run of the
+# into a plain alertmanager.yaml, failing closed on anything it cannot cut exactly; its self-test
+# (scripts/tests/test-alertmanager-config.py) runs first and proves those refusals. ONE docker run of the
 # Alertmanager image that the cluster runs (v0.33.0, digest-pinned, quay.io not Docker Hub, see rules-lint.sh)
 # checks the config and runs every case. password_file points at a Secret mount that does not exist here:
 # a placeholder file (not a credential) is bind-mounted at that path, because amtool loads the config the way
@@ -48,6 +49,9 @@ if ! command -v docker >/dev/null 2>&1; then
   echo "no docker on the runner — failing closed rather than skipping the gate" >&2
   exit 1
 fi
+
+# The cutter's own refusals first (stdlib, no docker): the forms it cannot read exactly must stay refused.
+"$PY" scripts/tests/test-alertmanager-config.py
 
 # The pull alone is retried, as in rules-lint.sh (a lost containerd lease is a transport flake, not a verdict).
 if ! docker image inspect "$ALERTMANAGER_IMAGE" >/dev/null 2>&1; then
