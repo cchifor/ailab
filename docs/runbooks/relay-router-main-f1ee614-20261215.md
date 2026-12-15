@@ -1,6 +1,6 @@
 # Router release of `main` f1ee614: Status reads from a covering journal index (2026-12-15)
 
-Status: **image published; the pin is held (`no-automerge`) until the dev workers are told**. This is deploy 4 of the
+Status: **rolled out**: Ready at 08:51:56Z on 2026-12-15, and no rollback trigger fired (Results). This is deploy 4 of the
 router series, after deploy 3 (`relay-router-main-e55a8c4-20261215.md`). It falls under the owner's standing approval
 for releases, pins and rolls. **No production-copy rehearsal:** the owner decided at about 07:35Z (through the
 operator) to release #258 straight to production. #258's plan asked for that rehearsal (llm-router
@@ -143,6 +143,33 @@ reads and the writes are measured on the live pod (Rollout, Results).
 
 `journal.stats_index_failed` (a refused install) or `journal.stats_index_missing` is **not** a rollback trigger by
 itself: the router then reads with the scans, as deploy 3 does. Stop and report it with the refusal marker's row id.
+
+## Results (2026-12-15)
+
+Merged at 08:49:50Z as `93a675d6` (head `1b51f551`). Flux applied it at 08:50:36Z. No rollback trigger fired. The held
+revert PR, ailab#2390, was closed without merging after the watch.
+
+| Step | Result |
+|---|---|
+| 2. Roll | Old pod `llm-router-7f5464c4f4-d9wt7` killed at 08:50:36Z, new pod `llm-router-6cc4bdf598-28q6n` Ready at 08:51:56Z: **80 s** with no Ready pod (deploy 3: 58 s). 0 restarts. The init container logged `Previously completed router backup verified`, ran 08:51:26–08:51:27Z and exited 0. The extra 22 s came before the new pod started. One Claude stream (`claude-5`, started 08:48:25Z) was in flight when the old pod got SIGTERM, and the old pod took 20 s to exit. The stream ended `cancelled`, cause `SHUTDOWN`, at 08:50:56.162Z, when the pod exited. In deploy 3 nothing was in flight and the old pod was gone within a second. The other stages took what they took in deploy 3: volume attach 24 s (23 s), image pull 5 s (5 s), init 1 s. |
+| Start and index build | The router container started at 08:51:29Z, listened at 08:51:53.6Z (24.4 s) and was Ready at 08:51:56Z: **27 s from start to Ready, the same as deploy 3**. The startup probe failed 8 times of the 60 allowed, each with connection refused before the listener opened. A successful build logs nothing, so its time cannot be told apart from the rest of the start at this resolution. Its read side, measured afterwards in the pod read-only (09:09Z, 42,014 rows): the validity check took 519 ms (414 ms when repeated), and evaluating the index expression once per row took 547 ms (2,853,906 projected bytes). The sort, the write and `ANALYZE` come on top of that. |
+| 3. Checks | Image `e62b9575…` on both containers (spec and image ID). `/app/SOURCE_COMMIT` and the annotations name f1ee614. 57/57 plugins active, ids digest `68048b47…` (unchanged). 33/33 routes kept `trackingSince` 2026-12-14T19:26:07.560Z, pairs digest `e7c6ab2c…` (unchanged). Revision 2972 (the step 1 value). One run marker, `user_version` 9. **`trajectory_stats_v1` exists**: 1,529 pages, about 6.3 MB. No refusal marker in `kv`. `sqlite_stat1` has rows for the six `trajectories` indexes (42,074 rows each). 21 tables, `sqlite_sequence` and `sqlite_stat1` the internal ones. WAL 6,353,072 bytes (4,544,392 before), `/data` 2,167 MiB free (2,169 before). **No `journal.stats_index_*` line** and no `*.failed` line. The only warning: one `GET /admin/*` answered 401 `UNAUTHORIZED` at 08:51:59Z, 3 s after Ready, from a client without a valid admin credential. |
+| 4. Reads after Ready | Recorded only, in the table below. |
+| 5. `validate-live` | 08:56:33–08:57:50Z. It failed codex text, codex stream and codex tool call, exactly the step 1 set. Image generation and assistant image passed on `qwen-image`. The revision went 2972 → 2974 (its two writes). |
+| 6. Reads after `validate-live` | All under dev-worker-3's 0.3 s target, in the table below. Repeat against repeat, against step 1: `stats?window=24h` 0.708 → **0.124 s**, `stats?hours=24` 0.636 → **0.102 s**. |
+| 7. Watch | **The 10-minute window, 08:58:47–09:08:48Z:** 11 samples, all Ready, 0 restarts. **The journal since Ready, 08:51:56–09:08:48Z:** 139 rows. 133 were complete (`codex` 51, `codex-2` 43, `codex-3` 31, `claude-5` 4, `claude` 1, `qwen-image` 3) and 4 were `validate-live`'s failures (three `MODEL_REQUIRED` on codex, one `UNSUPPORTED_CAPABILITY` refusal). 2 were still open at the sample. No storage error line. **Real traffic came back at once:** 54 real completions from Ready to 08:59:59Z, then 75 from 09:00 to 09:08:48Z, with no real request failed. |
+
+The three Status reads, each alone (one endpoint at a time, cold then repeated at once, 20 s before the next), through a
+port-forward, time to first byte:
+
+| Read | Step 1, deploy 3 (08:05:43Z) | Step 4, after Ready (08:55:43Z) | Step 6, after `validate-live` (08:57:56Z) | Bytes (step 6) |
+|---|---|---|---|---|
+| `GET /admin/v1/stats?window=24h` | 0.790 / 0.708 s | 0.145 / 0.107 s | **0.133 / 0.124 s** | 18,543 |
+| `GET /admin/v1/stats?hours=24` | 0.699 / 0.636 s | 0.118 / 0.098 s | **0.105 / 0.102 s** | 10,978 |
+| `GET /admin/v1/usage` | 0.546 / 0.011 s | 0.100 / 0.013 s | **0.064 / 0.011 s** | 28,086 |
+
+The four dev workers were told on the bus before the merge (heads-up 5192–5195, "rolling now" 5202–5205) and after the
+watch (5207–5210).
 
 ## Rollback
 
