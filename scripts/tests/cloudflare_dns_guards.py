@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Negative tests for the edge record guards of the Cloudflare module (kubernetes/infra/cloudflare/dns.tf), run by
 OpenTofu's own evaluator: `tofu test` with a mocked provider, on a COPY of the module whose kubernetes/edge files are
-replaced per case. No credentials and no Cloudflare API call: the mock answers every read. Needs docker, and network
+replaced per case. The copy leaves out the module's *-import.tf files, which adopt live objects: the mock cannot
+import. No credentials and no Cloudflare API call: the mock answers every read. Needs docker, and network
 access for `tofu init` (it downloads the provider the lock file pins). Run from the repo root:
 
     python3 scripts/tests/cloudflare_dns_guards.py
@@ -335,7 +336,14 @@ def run(case: str, artifact: dict, expect: list[str], runs: str, work: pathlib.P
     mod, edge = tree / "kubernetes/infra/cloudflare", tree / "kubernetes/edge"
     mod.mkdir(parents=True)
     edge.mkdir(parents=True)
-    for f in sorted(MODULE.glob("*.tf")):  # the module's code only: no tfvars, no state, no .terraform
+    # The module's code only: no tfvars, no state, no .terraform, and no *-import.tf. An import block adopts a live
+    # object, and the mocked provider cannot import (OpenTofu panics in its ImportResourceState), so import blocks
+    # live in those files and nowhere else.
+    for f in sorted(MODULE.glob("*.tf")):
+        if f.name.endswith("-import.tf"):
+            continue
+        assert not any(ln.startswith("import {") for ln in f.read_text(encoding="utf-8").splitlines()), (
+            f"{f.name} has an import block: move it to a *-import.tf file")
         shutil.copy(f, mod / f.name)
     if record_guard_only:
         (mod / "dns.tf").write_text(without_output_guard((mod / "dns.tf").read_text(encoding="utf-8")),
