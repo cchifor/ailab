@@ -692,7 +692,7 @@ spec:
         # Archive quotas (Relay server/config.ts agentArchiveSettings: whole bytes, parsed strictly). 24 GiB per
         # environment and 48 GiB per tenant (the defaults are 12 and 24 GiB), so each of the two environments can hold
         # its 24 GiB share; the free floor is the 2 GiB default, set explicitly. relay-agent-archives is 80Gi for these
-        # (storage.yaml): at 40Gi the hub's free-floor check refused new archives near 33 GiB, below the cap.
+        # (storage.yaml): at 40Gi the hub's free-floor check would refuse new archives near 33 GiB, below the cap.
         - name: RELAY_AGENT_ARCHIVE_ENVIRONMENT_MAX_BYTES
           value: '25769803776'
         - name: RELAY_AGENT_ARCHIVE_TENANT_MAX_BYTES
@@ -770,6 +770,11 @@ spec:
             memory: 64Mi
         # Velero copies these through this credential-free holder: the database generations and the matched
         # archive set (relay-archive-backup, written by relay-postgres-dump; storage.yaml). Both read-only here.
+        # Both claims are ReadWriteOnce, and this pod holds them for its whole life, so their writer must run on
+        # this pod's node. That writer is relay-postgres-dump (backup.yaml; for the set, from the matched-set
+        # change on). Its required podAffinity to app=relay on kubernetes.io/hostname pins it here. Pods on one
+        # node share an RWO volume; a pod on another node would fail with Multi-Attach. While this pod is gone
+        # (a Recreate roll), the Job waits Pending.
         volumeMounts:
         - name: dumps
           mountPath: /dumps

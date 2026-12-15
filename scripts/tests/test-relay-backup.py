@@ -251,6 +251,13 @@ class RolloutWiringTest(unittest.TestCase):
         self.assertNotIn("archive-backup", [v["name"] for v in runtime["volumeMounts"]])
         volume = next(v for v in pod["volumes"] if v["name"] == "archive-backup")
         self.assertEqual(volume, {"name": "archive-backup", "persistentVolumeClaim": {"claimName": "relay-archive-backup"}})
+        # The holder's claims are ReadWriteOnce, so their writer, the dump Job, must be pinned to this pod's node.
+        hub = next(d for d in docs if d["kind"] == "Deployment")["spec"]["template"]["metadata"]["labels"]
+        jobs = yaml.safe_load_all((REPO / "kubernetes/apps/apps/relay/backup.yaml").read_text())
+        dump = next(d for d in jobs if d and d["kind"] == "CronJob" and d["metadata"]["name"] == "relay-postgres-dump")
+        affinity = dump["spec"]["jobTemplate"]["spec"]["template"]["spec"]["affinity"]["podAffinity"]
+        self.assertEqual(affinity["requiredDuringSchedulingIgnoredDuringExecution"],
+                         [{"labelSelector": {"matchLabels": {"app": hub["app"]}}, "topologyKey": "kubernetes.io/hostname"}])
 
 
 if __name__ == "__main__":
