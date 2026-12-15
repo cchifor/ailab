@@ -264,6 +264,15 @@ PROVEN (exit 0) means all of these:
 
 FAILED is exit 1, and it outranks INCONCLUSIVE. INCONCLUSIVE (exit 2) means one of these: the hub did not start
 without a network; the hub with a wrong generation stopped without that refusal; or the set held no archive.
+REFUSED (exit 3) means the drill declined to start or to go on, and it proves nothing. Usually the read-only
+preflight caught it, for example:
+- a backup that is not Completed;
+- a relay Job running;
+- the 23:45 to 02:30 UTC window;
+- an image without a digest.
+
+It also refuses a bad option, a snapshot too large for `DRILL_TMPFS_SIZE`, and a set that spans tenants without
+`--tenant`.
 Every local container, volume and network is removed on exit. Record each run here with the date, backup, set,
 archive count and result.
 
@@ -274,8 +283,8 @@ archive count and result.
 
 | Start (UTC) | Tree | Result |
 |---|---|---|
-| 13:53:37Z | main after #2393 | REFUSED (exit 3) at preflight: `Error from server (NotFound): backups.postgresql.cnpg.io "relay-manual-202612151345" not found`. A bare `backup` resolves to CloudNativePG's. Fixed by #2397. |
-| 14:52:28Z | main `36019244` (#2397) | FAILED (exit 1) at the first download: `Download 8ec89bfa-…: HTTP 404`. See below. |
+| 13:53:37Z | #2393 head `1eba73d1` (merged as `b6c75283`); a dry run, without `--execute` | REFUSED (exit 3) at preflight: `Error from server (NotFound): backups.postgresql.cnpg.io "relay-manual-202612151345" not found`. A bare `backup` resolves to CloudNativePG's. Fixed by #2397. |
+| 14:52:28Z | main `36019244` (#2397) | FAILED (exit 1) at the first download: `Download 8ec89bfa-…: HTTP 404`. Fixed by #2400; see below. |
 | 15:04:26Z | #2400 branch `aad3a71e` | PROVEN (exit 0), `20261215150426-7174`: 5 of 5 downloads. |
 | 16:00:47Z | main `83e80698` (#2400) | PROVEN (exit 0), `20261215160047-8995`: 5 of 5 downloads. |
 
@@ -283,10 +292,11 @@ In the 14:52:28Z run the restore, the set checks, the row counts (171 tables), f
 and the fence all passed. The archives and their `agent_archive_sessions` rows were intact; a read-only query on the
 live `relay-postgres-0` found one unexpired `ended` session row for each of the 5. The cause was the drill's hub: it
 ran without `RELAY_INFRASTRUCTURE_INSTALLATIONS=1`, so it never registered the Saved work routes. The 404 was the
-not-found handler's `{"error":"Not found"}` (21 bytes), not the route's `Saved work not found`.
+not-found handler's `{"error":"Not found"}` (21 bytes), not the route's `Saved work not found`. Fixed by #2400: the
+drill's hub now copies the live hub's `RELAY_INFRASTRUCTURE_INSTALLATIONS`.
 
-A negative control at 15:08:16Z reproduced it: the #2400 branch with only the copy of that flag removed. All 5
-downloads returned `HTTP 404, 21 bytes`. Only `[FAIL] route registered` failed; the other 9 predicates passed. The
+A negative control at 15:08:16Z reproduced it. It ran the #2400 branch with one change: the drill's hub started
+without `RELAY_INFRASTRUCTURE_INSTALLATIONS`, as before the fix. All 5 downloads returned `HTTP 404, 21 bytes`. Only `[FAIL] route registered` failed; the other 9 predicates passed. The
 wrong-generation check still ran, and the drill ended FAILED (exit 1).
 
 In both PROVEN runs every download returned HTTP 200 and matched `SHA256SUMS` and `stream_sha256`:
