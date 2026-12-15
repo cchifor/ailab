@@ -1236,40 +1236,71 @@ output with it.
 
 It decrypts every stored secret of the workspace under the gateway's key, read-only, and prints each one's name,
 fingerprint and state, never a value. Every row must print `readable`. One `UNREADABLE` row breaks every signed-in
-page of the workspace (the incident below). Store that secret again under the right key; a restart does not help.
+page of the workspace (the incident below); a restart does not help.
+
+**First, the root guard.** The check reads the mounted `/run/secrets/root`. `secrets-web` is a projected Secret
+volume, updated in place under a running pod, while the web keeps the root it started with. So the check is only
+meaningful if `specpulse-hosted-keys` has not changed since the `web` container started:
+
+```sh
+K get secret specpulse-hosted-keys -o jsonpath='{range .metadata.managedFields[*]}{.time}{"\n"}{end}' | sort | tail -1
+K get pod -l app.kubernetes.io/name=specpulse-hosted \
+  -o jsonpath='{.items[0].status.containerStatuses[?(@.name=="web")].state.running.startedAt}{"\n"}'
+```
+
+The first time must be older than the second. Any change of the Secret counts, not only `root`. If it is newer,
+stop and write nothing: the check could pass under a key the web does not hold, or flag a working row as unreadable,
+and rewriting that row would break it. A root change is a coordinated migration (`docs/hosted.md` in specpulse).
+
+**Then the check**, with each secret that must be there as `NAME=FINGERPRINT` (the six hex characters of the
+value's sha256, from the source). An expected name that is absent prints `MISSING`, one stored with another
+fingerprint prints `WRONG-VALUE`, and both fail it, so an empty store or a write to the wrong workspace cannot pass:
 
 ```sh
 R=sp-1c3d4381c297bf3674e8a2b798ff3e5c
-K exec -i deploy/specpulse-hosted -c web -- python - "$R" <<'EOF'
+K exec -i deploy/specpulse-hosted -c web -- python - "$R" github_token=310274 <<'EOF'
 import sys
 from contextlib import closing
 from pathlib import Path
 from specpulse.db import connect_read_only
 from specpulse.hosted.registry import key
 from specpulse.secrets import SecretStore, fingerprint
-realm = sys.argv[1]
+realm, expected = sys.argv[1], dict(a.split("=", 1) for a in sys.argv[2:])
+if not expected:
+    sys.exit("name at least one NAME=FINGERPRINT that must be stored")
 root = Path("/run/secrets/root").read_text(encoding="utf-8").strip().encode()
 store_key = key(key(root, "workspaces"), "data:" + realm)  # the gateway's two steps
 bad = 0
 with closing(connect_read_only(Path("/data/workspaces") / realm / "app.db")) as db:
     store = SecretStore(db, store_key)
-    for name, stored in db.execute("SELECT name, fingerprint FROM secrets ORDER BY name").fetchall():
+    rows = db.execute("SELECT name, fingerprint FROM secrets ORDER BY name").fetchall()
+    for name, stored in rows:
         try:
             ok = fingerprint(store.get(name)) == stored
         except Exception:
             ok = False
-        bad += not ok
-        print(name, stored, "readable" if ok else "UNREADABLE")
+        wrong = name in expected and expected[name] != stored
+        bad += not ok or wrong
+        print(name, stored, "UNREADABLE" if not ok else "WRONG-VALUE" if wrong else "readable")
+for name in sorted(set(expected) - {name for name, _ in rows}):
+    bad += 1
+    print(name, "-", "MISSING")
 sys.exit(1 if bad else 0)
 EOF
 ```
 
-Once `cchifor/specpulse` #122 is deployed, the same check is
-`K exec deploy/specpulse-hosted -c web -- python -m specpulse.hosted secret-check "$R"`: each row's name, fingerprint
-and `readable`, `mismatch` or `unreadable`; exit 0 only when every row is readable. Both forms read the mounted
-`/run/secrets/root`, which must be the root the web process started with: a Secret volume is updated in place under
-a running pod. `secret-check` and `secret-set` check that themselves, against a mark the web records in its own
-`/tmp` at startup; the snippet above does not. An empty store proves nothing about the key.
+**If a row is `UNREADABLE`** and the root guard holds, it was stored under another key. Store it again under the
+gateway key only if you know its history: it was the first value of that name in the workspace, and you hold the
+same value (the 16:21Z fix below). Otherwise an earlier value may have been overwritten, and making the pages render
+again would show it unredacted: restore the workspace from its restore point instead.
+
+Once `cchifor/specpulse` #122 is deployed, the commands replace both steps. `secret-set` and `secret-check` refuse a
+mounted root that is not the one the running web started with: the web records a one-way mark of it in its own `/tmp`
+at startup. `K exec deploy/specpulse-hosted -c web -- python -m specpulse.hosted secret-check "$R"` prints each row's
+name, fingerprint and `readable`, `mismatch` or `unreadable`, and exits 0 only when every row is readable; it takes no
+expected names, so on an empty store it prints `no stored secrets (this does not test the key)` and exits 0. After a
+`secret-set`, compare the fingerprint on its `stored` line with the source's. `secret-set` repairs an unreadable row
+only when the history above holds and can be proved: the sole row, at secret generation 1.
 
 ### Incident 2026-12-15: every signed-in page returned 500 (15:14Z to 16:21Z)
 
@@ -1283,8 +1314,8 @@ a running pod. `secret-check` and `secret-set` check that themselves, against a 
   failed from then on. Signed-out pages (`/login`, `/auth/start`, `/auth/callback`) worked.
 - 16:16:45: the pod was deleted. The new process was Ready at 16:17:15, and signed-in pages still returned 500.
 - 16:21: the operator stored the row again under the gateway key, with `SecretStore.set` (fingerprint unchanged,
-  `310274`; the generation bump also invalidates any redaction cache). A full-stack in-process check (`hosted_app`,
-  with only `resolve` replaced) gave 200 for `/`, `/settings` and `/api/v1/bootstrap`.
+  `310274`; the hosted web keeps no cached copy of the stored secrets, so the next request used it). A full-stack
+  in-process check (`hosted_app`, with only `resolve` replaced) gave 200 for `/`, `/settings` and `/api/v1/bootstrap`.
 
 **Cause.** The two derivations differ. The gateway's workspace key is `key(key(root, "workspaces"), "data:" + realm)`:
 `gateway.py` builds `Workspaces(path, key(root, "workspaces"), ...)`, and `runtime.Workspaces.get` and its scheduler
