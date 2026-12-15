@@ -1600,6 +1600,40 @@ silenced: the page arriving is part of what is verified.
 5. Record the result here: the date, the start, firing, last-line and resolved times, the two counts of check (a), the
    result of check (b), and who ran it. Until that record exists, the Phase 4 gate is not met.
 
+**Result, 2026-12-15: PASS on the server side; the owner's receipt of the page is still to be confirmed.** Run by the
+operator: the workstation session, Gitea account `workstation-bot`, kubectl context `admin@ai`. The alert fired,
+resolved and was published to the owner's ntfy topic (below). Whether the owner's subscribed device showed it is
+recorded here once the owner confirms; until then, delivery to the recipient is unverified. specpulse.ai went public
+at 11:52Z the same day, on the owner's instruction, without waiting for that confirmation.
+
+- Loaded: Flux applied `ee32406c` (the #2387 merge, 09:52:08Z), Gatus logged no config error, the probe read `1`, and
+  both rules were listed `inactive` with health `ok`. The dry run passed with no Pod Security warning. The test pod
+  ran the live app image `8f9983e2`.
+- Times (UTC). The probe and alert states come from a once-a-minute Prometheus read, so each is "by" that read:
+
+  | Step | Time |
+  |---|---|
+  | Owner told in advance (a heads-up, not the page) | 10:05Z |
+  | Pod started | 10:05:15 |
+  | Gatus first red result | 10:06:37 (third line) |
+  | Probe series `0`, alert `pending` | by 10:07:25 |
+  | Alert `firing` | by 10:17:26 |
+  | **Firing message on ntfy**, `🔥 SpecPulseProvisioningStalled (specpulse-hosted)` | **10:17:39** |
+  | Last test line | 10:17:46 |
+  | Pod deleted | 10:18:23 |
+  | Probe series `1`, no alert | by 10:21:33, 3.8 minutes after the last line |
+  | **Resolved message on ntfy**, `✅ SpecPulseProvisioningStalled (specpulse-hosted)` | **10:22:39**, 4.9 minutes after the last line |
+
+  The two ntfy times are the messages' own timestamps in ntfy's cache (`/var/cache/ntfy/cache.db`, table
+  `messages`, topic `ailab-alerts`, the topic the owner's ntfy app subscribes to), read at 11:28Z. They are the only
+  SpecPulse messages since 10:00Z. Alertmanager's webhook counter (not per alert, 30 s resolution) stepped at 10:18:00,
+  10:21:00 and 10:23:00.
+
+- Check (a): Loki held 25 lines of the test pod, and the pod's own count was 25.
+- Check (b): every Gatus result from 10:05:07Z to 10:17:37Z reads `green` (the first three) or `lines`, with no
+  `QUERY FAILED`.
+- `SpecPulseProvisioningSignalMissing` and `GatusEndpointDown` did not appear in `ALERTS` at any read.
+
 ## Replication alert / failed standby
 
 Nothing re-clones this cluster automatically (the `cnpg-lost-slot-reclone` CronJob targets `infra-pg` only), and a
