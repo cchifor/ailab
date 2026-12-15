@@ -27,6 +27,13 @@ data:
     # very process meant to notice outages, and it would die minutes after the commit rather than
     # at rollout, when nobody is watching. With this set, an invalid update is logged as an error
     # and the last-known-good config keeps running.
+    # NOT SO ON v5.38.0, the pinned image (run locally 2026-12-15, review of #2387): Gatus stops
+    # its web server and every check BEFORE it parses the new file, then logs "The old
+    # configuration will continue being used" and restarts neither. The pod goes dark (no UI, no
+    # /metrics, no native alerts) until the liveness probe on /health restarts it, and that start
+    # panics on the same file: CrashLoopBackOff. So an invalid edit here still takes Gatus down,
+    # a minute or two later than without the flag. Run the pinned image locally against an edited
+    # file before merging it.
     skip-invalid-config-update: true
     storage:
       type: memory
@@ -250,8 +257,8 @@ data:
       # keeps the key and the metric series unique while the `name` label stays inside the existing
       # exclusion -- this change therefore cannot introduce a nightly page even if nothing else in
       # the estate is touched. (The group MUST differ: a duplicate group+name is an invalid config,
-      # and skip-invalid-config-update above would then silently keep the last-known-good file, i.e.
-      # this endpoint would never exist.) The alternative -- a distinct name plus widening that
+      # and on v5.38.0 that takes Gatus down despite skip-invalid-config-update; see the note on
+      # that key above.) The alternative -- a distinct name plus widening that
       # matcher to a regex -- is one line in prometheusrule.yaml and equally valid; it is not taken
       # here only because it splits one guarantee across two files.
       #
@@ -402,6 +409,9 @@ data:
         alerts:
           - type: ntfy
             description: Alertmanager is down - Prometheus may still be evaluating rules but nothing can be delivered. This notification came from Gatus directly.
+      # Name and group are matched literally by SpecPulseProvisioningStalled (prometheusrule.yaml),
+      # which is suppressed while this endpoint is red. Renaming it fails closed: that alert then
+      # pages on a Loki outage too.
       - name: Loki
         group: Observability
         url: http://loki.monitoring.svc.cluster.local:3100/ready
@@ -578,9 +588,10 @@ data:
       #   missing `result` resolves to "(INVALID)", which never equals 0.
       #
       # No native `alerts:` block. Paging is SpecPulseProvisioningStalled (for: 10m) and
-      # SpecPulseProvisioningSignalMissing in prometheusrule.yaml, and GatusEndpointDown excludes this
-      # name. Name and group are matched literally there: renaming either disarms the stall alert
-      # (the signal-missing alert then fires).
+      # SpecPulseProvisioningSignalMissing in prometheusrule.yaml (the stall alert is suppressed
+      # while the Loki endpoint above is red), and GatusEndpointDown excludes this exact group and
+      # name. Both are matched literally there: renaming either disarms the stall alert (the
+      # signal-missing alert then fires).
       - name: sp-deferred
         group: SpecPulse
         url: "http://loki.monitoring.svc.cluster.local:3100/loki/api/v1/query?query=sum%28count_over_time%28%7Bnamespace%3D%22specpulse-hosted%22%2Ccontainer%3D%22provision%22%7D%20%7C%3D%20%22Provisioning%20deferred%22%20%5B3m%5D%29%29%20%3E%3D%203"
