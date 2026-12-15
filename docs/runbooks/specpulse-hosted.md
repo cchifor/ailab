@@ -1157,6 +1157,13 @@ Never put the key in OpenBao, CI, a transcript or argv.
    never the running cluster's Secret or the workstation copy. One-off prerequisites for the owner: the bucket
    `specpulse-backups` on versitygw, an uploader key and a read-only key scoped to it, and Secret `specpulse-backups-reader`
    (keys `access_key_id`, `secret_access_key`) in `backup-offsite`.
+   In place since 2026-12-15. The bucket is owned by the gateway's admin account (no IAM user may create a bucket), and its
+   bucket policy is the only grant: the reader key has `s3:ListBucket` and `s3:GetObject`; the uploader key has those plus
+   `s3:PutObject`, `s3:AbortMultipartUpload` and the two multipart listings. Neither key can delete, change the policy or
+   see any bucket in ListBuckets, and both are refused on every other bucket (all checked live with throwaway objects, the
+   recipes' own rclone commands included). Pruning a generation therefore needs the gateway admin key (`versitygw.env` on
+   the NAS). The uploader key is in the owner's file (key id, secret, then a line naming bucket and endpoint): put ONLY the
+   first two lines on the clipboard, because `sp-backup-upload` refuses anything but exactly two.
 
 A stranded copy pod (the recipe died): `kubectl --context admin@ai -n specpulse-hosted delete pod sp-backup-copy
 --wait` AND delete its deny policy (`kubectl --context admin@ai -n specpulse-hosted delete networkpolicy
