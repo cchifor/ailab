@@ -1095,6 +1095,128 @@ configuration. Before the merge, with no run or job in progress, the restore poi
 `/data/.pre-roll-20261215-8f9983e2` was taken: one workspace, `ok` at `0022_validation_sources`. Going back to
 `d1c8efb8` needs that workspace restored from it.
 
+## The kartra.com workspace: analyses with the standalone's keys
+
+Enabled 2026-12-15, 14:37Z to 14:39Z (owner: "Enable analysis for kartra on specpulse.ai. Use the same keys that are
+used on specpulse.chifor.me"). The workspace is `sp-1c3d4381c297bf3674e8a2b798ff3e5c`, written `<dir>` below for
+`/data/workspaces/sp-1c3d4381c297bf3674e8a2b798ff3e5c`. The clone of the standalone's data left it with no GitHub
+token, no seat and no schedule. Nothing in this section restarts or rolls anything: a scheduled run is a fresh child
+process that reads the workspace's secrets and its seats file each time (`scheduler_process.py` sets
+`SPECPULSE_SEATS_FILE` and `SPECPULSE_SECRET_KEY` for it), and no manifest, Secret, env or image changed.
+
+**Why the operator set it, and not Settings.** The workspace is on the legacy (non-guided) path:
+- it has no `workspace_setup` row, because the clone predates migration 0023, and `connections.initialize` adds that
+  row only to an empty workspace;
+- it has no `workspace_connections` row.
+
+So `connections.ready()` is true, `SecretStore.managed_model()` returns nothing, and the seat comes from the
+workspace's seats file, as in the standalone. The guided Connections flow offers only an Anthropic API key or a router
+workspace subscription (`SP_ROUTER_ORIGIN`, an env change), never a fixed router key.
+
+**What it holds.** The GitHub token and the router key are **one-time copies** of the standalone's
+`specpulse-secrets` values (`kubernetes/apps/apps/specpulse/specpulse-secrets.sops.yaml`):
+
+| Value | Where in the workspace | Copy of | Fingerprint |
+|---|---|---|---|
+| GitHub token | the workspace's encrypted store, `secrets.github_token`, under the workspace key `key(root, "data:<realm>")` (`specpulse.hosted.registry`) | `github-token` | `310274` (sha256 `31027464953c…`, 93 characters, a fine-grained token) |
+| Router key | `<dir>/router-key`, a regular file, 0600, 10001:10001 | `router-key` (the `specpulse-app` router key) | `da0632` (sha256 `da063240bce6…`) |
+
+**A rotation must be repeated for the workspace.** The standalone stores its `github-token` again from the Secret
+on every start; the workspace never does. After rotating `github-token` or `router-key` in `specpulse-secrets`, copy
+the new value into the workspace (below). The token expires on the same date in both apps.
+
+**The seats file**, `<dir>/seats.toml` (0600, 10001:10001). It names files, never a secret. It holds the standalone's
+two tables, with the workspace's key file:
+
+```toml
+[router]
+url = "https://router.chifor.me"
+route = "claude-sub-opus"
+target_model = "opus"
+key_file = "/data/workspaces/sp-1c3d4381c297bf3674e8a2b798ff3e5c/router-key"
+billing = "included"
+
+[router-chat]
+url = "https://router.chifor.me"
+route = "pool-codex"
+target_model = "gpt-6-astra"
+key_file = "/data/workspaces/sp-1c3d4381c297bf3674e8a2b798ff3e5c/router-key"
+billing = "included"
+```
+
+The judge is `[router]` (judgement `seat = "router"`, model `claude-opus-5-5`, no fallback seats). `[router-chat]` is
+provisioned but unused, as in the standalone. The pod reaches `router.chifor.me` at the edge VIP (Talos host entry)
+through `specpulse-hosted-to-edge`.
+
+**The schedule is `0 6 * * 0` (UTC): Sunday 06:00.** That is two hours after the standalone's `0 4 * * 0`. Both runs use
+the same `claude-sub-opus` route and the same key, with concurrency 6 each. Run at the same time, they would double
+the calls against one subscription's limits, and either run could fail. The first fire is 2026-12-20 06:00 UTC: the
+hosted poller recorded `scheduler_state` = (`0 6 * * 0`, `UTC`, since 14:38:56Z). No manual run was started.
+
+**How it was set.** Each setting used the app's own mechanism. Each value moved only through a pipe from the
+standalone pod into the hosted `web` container, inside one shell, and only its fingerprint was printed. In the `web`
+container, the workspace key goes into that shell's environment, never into an argument:
+
+```sh
+R=sp-1c3d4381c297bf3674e8a2b798ff3e5c
+SPECPULSE_SECRET_KEY=$(python -c 'import sys
+from pathlib import Path
+from specpulse.hosted.registry import key
+sys.stdout.write(key(Path("/run/secrets/root").read_text(encoding="utf-8").strip().encode(), "data:" + sys.argv[1]).decode())' "$R")
+export SPECPULSE_SECRET_KEY
+```
+
+1. **Dry checks first, nothing stored.** Both ran in the hosted pod, with the value in memory.
+   - The token: `gitio.preflight.check_connection`, the check behind Settings "Test credentials". It ls-remotes both
+     repositories in a temporary directory. Then the Connections CI check: `GitHub.read` of
+     `/repos/kartrainc/kartra-ai/actions/runs?per_page=1`. Result: both readable, `main` and `develop` found, CI
+     results readable.
+   - The key: `RouterSeat(...).probe("claude-opus-5-5")`, which is `GET /v1/routes`: free, no inference. Result:
+     passed.
+2. **The token:** the standalone's `github_token`, decrypted from its database (read-only), piped into
+   `specpulse secret set github_token --value-file /dev/stdin --db <dir>/app.db`. This is the command the
+   standalone's `github-token` init container runs. It printed `stored github_token (310274)`.
+3. **The key, then the seats file.** `/run/specpulse/keys/router-key` of the standalone was piped into a new
+   `<dir>/router-key`, created with `O_EXCL` and mode 0600. Then `seats.toml` was replaced atomically: a temporary
+   file in the same directory, then `os.replace`. Key first, so no run can see `[router]` without its key. Check
+   (read-only, free probe): `SPECPULSE_SEATS_FILE=<dir>/seats.toml specpulse seat status --db <dir>/app.db --probe`
+   printed `router: usable`, the key file's `da0632`, and `probe router: passed`.
+4. **The schedule, last**, so it cannot fire without a token and a seat:
+   `printf '[operational]\nschedule_cron = "0 6 * * 0"\n' | specpulse profile import --db <dir>/app.db --dry-run -`,
+   then the same command without `--dry-run`. Only the given field changes (`merge_profile`). It printed `The next
+   scheduled run is Sun 20 Dec, 06:00 (UTC)`.
+
+**Repeating a copy after a rotation:**
+- The token: step 2 again. `secret set` replaces the stored value.
+- The key: write the new value to a temporary file in `<dir>` (0600), `os.replace` it over `router-key`, then run
+  the step 3 check.
+- In both cases, compare the new fingerprint with the Secret's: the sha256 of the value, never the value.
+
+**Undo.** None of these steps restarts anything. Do them in this order:
+1. **Schedule off:** the step 4 import with `schedule_cron = ""`. The next scheduler check records `''`.
+2. **Seat off:** replace `seats.toml` atomically with exactly the default that `provision_storage` writes (90 bytes,
+   sha256 `aad1c14da82b55c8…`):
+
+   ```toml
+   [anthropic-api]
+   key_file = "/data/workspaces/sp-1c3d4381c297bf3674e8a2b798ff3e5c/api-key"
+   ```
+
+   Then delete `<dir>/router-key`. The seats file goes first, so no run sees `[router]` without its key. A run then
+   fails closed, because the judgement names `router` and the file has no `[router]` table.
+3. **Token:** it is harmless once the schedule is off. To remove it, call
+   `SecretStore(conn, key).delete("github_token")`, the app's own delete, which Connections "Disconnect" uses. There is
+   no CLI for it.
+
+**Who can spend it.** When this was enabled, the workspace had 1 admin and 3 viewers. A kartra admin can request runs
+and change the schedule and the budget, all on the owner's router key. An admin can also list the repositories the
+token reads (Connections "discover"). A later guided Connections connect in Settings takes over: a verified model
+connection replaces the seats-file seat, and a repository connection replaces this token.
+
+**Residual.** Hosted render-time redaction knows the stored secrets (the token, from step 2) and an `api-key` file,
+not `router-key`. The key is read only in a run's child process, and that process redacts its logs and the model's
+output with it.
+
 ## Maintenance scale-down (how Flux is kept from undoing it)
 
 A `kubectl scale` is reverted by the next reconciliation. Do it in Git, in this order, each as its own reviewed commit
