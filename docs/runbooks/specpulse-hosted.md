@@ -1209,21 +1209,107 @@ export SPECPULSE_SECRET_KEY
   the step 3 check.
 - In both cases, compare the new fingerprint with the Secret's: the sha256 of the value, never the value.
 
-**Undo.** None of these steps restarts anything. Do them in this order:
-1. **Schedule off:** the step 4 import with `schedule_cron = ""`. The next scheduler check records `''`.
-2. **Seat off:** replace `seats.toml` atomically with exactly the default that `provision_storage` writes (90 bytes,
-   sha256 `aad1c14da82b55c8…`):
+**Undo: pause, or revoke.** They are two different undos, and none of their steps restarts anything.
+- **Pausing** stops the scheduled runs and all spending on the owner's router key. It leaves the token in the
+  workspace, and there the token is not harmless. A workspace admin can still list the repositories it reads
+  (Connections "discover"). The admin can also start analyses again on a model connection of their own (Settings,
+  Connections), and those runs fetch with the token.
+- **Revoking** the workspace's access is the pause, then the token's removal. For a revoke, the removal and its check
+  are mandatory.
+
+**The state check** (read-only) is used by the steps below. It prints the recorded schedule, the live run (from the
+run lease, as the scheduler decides it), the pending and started analysis and validation requests, and whether a
+`github_token` row is stored:
+
+```sh
+R=sp-1c3d4381c297bf3674e8a2b798ff3e5c
+K exec -i deploy/specpulse-hosted -c web -- python - "$R" <<'EOF'
+import sys
+from contextlib import closing
+from datetime import UTC, datetime, timedelta
+from pathlib import Path
+from specpulse.db import connect_read_only
+from specpulse.pipeline import lease
+with closing(connect_read_only(Path("/data/workspaces") / sys.argv[1] / "app.db")) as db:
+    row = db.execute("SELECT cron FROM scheduler_state WHERE id = 1").fetchone()
+    print("schedule", repr(row and row[0]))
+    since = lease._stamp(datetime.now(UTC) - timedelta(seconds=lease.STALE_AFTER_S))  # as the scheduler decides
+    live = db.execute("SELECT r.id, r.trigger FROM run_lease l JOIN runs r ON r.id = l.run_id WHERE l.id = 1"
+                      " AND r.status = 'running' AND l.heartbeat_at >= ?", (since,)).fetchall()
+    print("live", ", ".join(f"run {i} ({t})" for i, t in live) or "none")
+    for table in ("run_requests", "validation_requests"):
+        states = db.execute(f"SELECT state, count(*) FROM {table} WHERE state IN ('pending', 'started')"
+                            " GROUP BY state ORDER BY state").fetchall()
+        print(table, ", ".join(f"{s}={n}" for s, n in states) or "none")
+    stored = db.execute("SELECT 1 FROM secrets WHERE name = 'github_token'").fetchone()
+    print("github_token", "stored" if stored else "not stored")
+EOF
+```
+
+**To pause**, in this order:
+1. **Schedule off:** the step 4 import with `schedule_cron = ""`. Then repeat the state check until it prints
+   `schedule ''`: the poller has recorded it. It checks every workspace every 5 seconds.
+2. **Seat off, which is also what stops manual launches.** Replace `seats.toml` atomically with exactly the default
+   that `provision_storage` writes (90 bytes, sha256 `aad1c14da82b55c8…`):
 
    ```toml
    [anthropic-api]
    key_file = "/data/workspaces/sp-1c3d4381c297bf3674e8a2b798ff3e5c/api-key"
    ```
 
-   Then delete `<dir>/router-key`. The seats file goes first, so no run sees `[router]` without its key. A run then
-   fails closed, because the judgement names `router` and the file has no `[router]` table.
-3. **Token:** it is harmless once the schedule is off. To remove it, call
-   `SecretStore(conn, key).delete("github_token")`, the app's own delete, which Connections "Disconnect" uses. There is
-   no CLI for it.
+   The app has no switch that refuses an admin's "Request analysis" on this legacy workspace, and no cancel for a
+   running analysis. A workspace admin can also turn the schedule on again in Settings. The seat is the lever. The
+   scheduler resolves a run's seat before it takes the run lease (`scheduler.py`: `seat_for`, then `run_analysis`).
+   The judgement names `router`, and the default has no `[router]` table. So from here a requested or scheduled run
+   fails before its lease and before any fetch, and uses neither the key nor the token. A request made now stays
+   `pending` and fails again on each check, so it starts as soon as a `[router]` seat returns. Read the state check
+   before ever restoring one.
+3. **Wait for the work in flight.** A run that started before step 2 keeps the seat and the key it loaded, and its
+   child process reads the token. Changing files does not stop it. Repeat the state check until it prints `live none`
+   and neither request table has `started`. A workspace admin can cancel a validation (the Validation page, "Cancel").
+   An analysis has no cancel. Only a pod replacement ends one early, and that stops the analyses of every workspace:
+   it is the owner's decision.
+4. **Then delete `<dir>/router-key`.** No run holds it any more. The pause is complete.
+
+**To revoke the workspace's access**, pause first (steps 1 to 4), then:
+
+5. **Make the token worthless first.** It is also the standalone's token: the same value, `310274`.
+   - Deleting the row ends the hosted web's render-time redaction of it on this workspace's pages, but the value
+     stays valid at GitHub.
+   - Revoking it at GitHub also breaks the standalone's analyses until the standalone has a new token.
+
+   So, in this order:
+   1. rotate the standalone's token (`docs/runbooks/specpulse.md`, "GitHub token");
+   2. revoke the old token at GitHub;
+   3. go on to step 6.
+
+   If the owner keeps the old token valid instead, record that decision with the revoke.
+6. **Delete the row** with the app's own delete, the one Connections "Disconnect" uses. There is no CLI for it. It
+   matches the row by name, so no key check is needed first:
+
+   ```sh
+   K exec -i deploy/specpulse-hosted -c web -- python - "$R" <<'EOF'
+   import sys
+   from contextlib import closing
+   from pathlib import Path
+   from specpulse.db import connect
+   from specpulse.hosted.registry import key
+   from specpulse.secrets import SecretStore
+   realm = sys.argv[1]
+   root = Path("/run/secrets/root").read_text(encoding="utf-8").strip().encode()
+   with closing(connect(Path("/data/workspaces") / realm / "app.db")) as db:
+       SecretStore(db, key(key(root, "workspaces"), "data:" + realm)).delete("github_token")  # commits on its own
+   EOF
+   ```
+
+7. **Check the revoke.** The state check must print `github_token not stored`. It prints nothing for the delete
+   itself, and the delete succeeds even when there was no row. With #122 deployed, `secret-check "$R"` must then list
+   no `github_token` row and exit 0.
+
+Both snippets were drilled in the deployed image (8f9983e2, specpulse be42f89) on a synthetic workspace with no
+network. The state check printed the schedule, a live manual run, and `live none` once its heartbeat was stale. The
+delete bumped the secret generation, as Disconnect does. A realm with no directory fails with `unable to open
+database file`, and creates nothing.
 
 **Who can spend it.** When this was enabled, the workspace had 1 admin and 3 viewers. A kartra admin can request runs
 and change the schedule and the budget, all on the owner's router key. An admin can also list the repositories the
