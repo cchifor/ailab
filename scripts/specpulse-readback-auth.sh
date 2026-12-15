@@ -17,15 +17,16 @@
 #
 # Containers, on a network of this run's own, removed at exit: auth (rclone's callback published on 127.0.0.1 only; no escrow,
 # no output directory); build (no network: the authorize output on stdin, the escrow read-only, writes the unverified file
-# exclusively, prints only lengths); verify (verify_conf.py on a tmpfs copy: the refresh token must work, the DECRYPTED
-# backups must list, and Google must report exactly drive.readonly for rclone's client).
+# exclusively, keeps the refresh token only, prints only lengths); verify (verify_conf.py on a tmpfs copy: the read-back
+# shape, the refresh token must work, the DECRYPTED backups must list, and Google must report exactly drive.readonly for
+# rclone's client). The read-back runs the same verify before every download.
 set -euo pipefail
 export MSYS_NO_PATHCONV=1 MSYS2_ARG_CONV_EXCL='*'
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 # shellcheck source=scripts/specpulse-backup-lib.sh
 . "$HERE/specpulse-backup-lib.sh"
-IMAGE="sp-readback-auth:local"
+IMAGE="$SP_READBACK_IMAGE"
 RUN="$(date -u +%Y%m%dT%H%M%S)-$$"
 NET="sp-readback-auth-net"
 SUBNET="10.251.75.0/24"
@@ -94,6 +95,9 @@ fi
 
 escrow="${SP_CRYPT_ESCROW:?set SP_CRYPT_ESCROW to the offline rclone crypt escrow file (crypt_password, crypt_salt)}"
 [ -f "$escrow" ] && [ -r "$escrow" ] || { echo "FAIL escrow-unreadable" >&2; exit 1; }
+# absolute before the sign-in: docker would take a bare relative name for a named volume
+escrow="$(cd "$(dirname "$escrow")" && pwd -P)/$(basename "$escrow")"
+[ -f "$escrow" ] || { echo "FAIL escrow-unreadable" >&2; exit 1; }
 for f in "$conf" "$pending"; do
   [ ! -e "$f" ] || { echo "FAIL readback-conf-exists ($f): already authorized; '$0 verify' checks it" >&2; exit 1; }
 done

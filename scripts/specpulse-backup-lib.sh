@@ -16,12 +16,12 @@ sp_job_name() {
   echo "rclone-specpulse-$low"
 }
 
-# The host kind, detected once: windows (Git Bash, MSYS2, Cygwin), linux or posix. A failed or empty answer is an error, never
-# a fall-through to the POSIX checks.
+# The host kind, detected once: windows (Git Bash, MSYS2, Cygwin) or linux. Anything else, and a failed or empty answer, is an
+# error: never a fall-through to mode checks whose meaning on that host is unknown.
 sp_host_kind() {
   local s
   s="$(uname -s 2>/dev/null)" && [ -n "$s" ] || return 1
-  case "$s" in MINGW*|MSYS*|CYGWIN*) echo windows ;; Linux) echo linux ;; *) echo posix ;; esac
+  case "$s" in MINGW*|MSYS*|CYGWIN*) echo windows ;; Linux) echo linux ;; *) return 1 ;; esac
 }
 
 # Linux filesystems that ENFORCE modes for other local users. Anything else, including an unknown or unreadable type, is
@@ -44,9 +44,11 @@ sp_mode_enforcing_fs() {
 #   are owner-only too;
 # - each of them must then hold exactly that DACL and be owned by the invoking user;
 # - every existing descendant is walked without following reparse points: each must be owned by the invoking user and hold
-#   no rule for anyone else, and each directory must pass an owner rule on to what is created in it (ContainerInherit and
+#   no entry for anyone else, and each directory must pass an owner rule on to what is created in it (ContainerInherit and
 #   ObjectInherit), or a new file there would get the token's default DACL. Windows lets any user open a file by its full
 #   path when the file's own ACL allows it, whatever the directories above say, so the top alone proves nothing inside.
+# The DACLs are read RAW (every entry, from the binary descriptor): .NET's access-rule view skips entry types it does not
+# model (object and callback entries), so it cannot prove what a DACL holds. An entry that is not a plain one refuses.
 # Not SYSTEM: a SYSTEM caller refuses. Administrators and SYSTEM get no rule.
 # shellcheck disable=SC2016  # PowerShell source: its $ are PowerShell's
 SP_WIN_OWNER_ONLY_PS='
@@ -54,15 +56,19 @@ $ErrorActionPreference = "Stop"
 try {
   $me = [System.Security.Principal.WindowsIdentity]::GetCurrent().User
   if ($me.IsWellKnown([System.Security.Principal.WellKnownSidType]::LocalSystemSid)) { "state-acl-system-caller"; exit 1 }
-  $S = [System.Security.Principal.SecurityIdentifier]
-  $AO = [System.Security.AccessControl.AccessControlSections]"Access,Owner"
+  $AO =[System.Security.AccessControl.AccessControlSections]"Access,Owner"
   $RP = [System.IO.FileAttributes]::ReparsePoint
   $DIR = [System.IO.FileAttributes]::Directory
   $FC = [System.Security.AccessControl.FileSystemRights]::FullControl
   $CIOI = [System.Security.AccessControl.InheritanceFlags]"ContainerInherit,ObjectInherit"
   $NOPROP = [System.Security.AccessControl.PropagationFlags]::None
   $ALLOW = [System.Security.AccessControl.AccessControlType]::Allow
-  $top = [System.IO.Path]::GetFullPath($env:SP_ACL_PATH)
+  $ALLOWED = [System.Security.AccessControl.AceQualifier]::AccessAllowed
+  $PROTECTED = [int][System.Security.AccessControl.ControlFlags]::DiscretionaryAclProtected
+  $CIOIF = [int][System.Security.AccessControl.AceFlags]"ContainerInherit,ObjectInherit"
+  $NOPF = [int][System.Security.AccessControl.AceFlags]::NoPropagateInherit
+  $FCMASK = [int]$FC
+  $top =[System.IO.Path]::GetFullPath($env:SP_ACL_PATH)
   if ($top -notmatch "^[A-Za-z]:[\\]") { "state-acl-not-a-local-path"; exit 1 }
   $drv = [System.IO.DriveInfo]::new($top.Substring(0, 1))
   if ($drv.DriveType -ne [System.IO.DriveType]::Fixed -or @("NTFS", "ReFS") -notcontains $drv.DriveFormat) { "state-acl-not-a-local-ntfs-volume"; exit 1 }
@@ -80,19 +86,27 @@ try {
     $s.AddAccessRule([System.Security.AccessControl.FileSystemAccessRule]::new($me, $FC, $CIOI, $NOPROP, $ALLOW))
     $s
   }
+  function Get-Sd($p, $isDir) {
+    if ($isDir) { $a = [System.IO.Directory]::GetAccessControl($p, $AO) } else { $a = [System.IO.File]::GetAccessControl($p, $AO) }
+    [System.Security.AccessControl.RawSecurityDescriptor]::new($a.GetSecurityDescriptorBinaryForm(), 0)
+  }
+  function Test-Plain($x) { ($x -is [System.Security.AccessControl.CommonAce]) -and -not $x.IsCallback }
   function Test-OwnerOnly($p) {
     $at = Get-Attr $p
     if ($null -eq $at -or -not ($at -band $DIR)) { return "state-acl-not-a-directory" }
     if ($at -band $RP) { return "state-acl-reparse-point" }
-    $a = [System.IO.Directory]::GetAccessControl($p, $AO)
-    if ($a.GetOwner($S).Value -ne $me.Value) { return "state-acl-not-owned" }
-    if (-not $a.AreAccessRulesProtected) { return "state-acl-inherits" }
-    $r = @($a.GetAccessRules($true, $true, $S))
-    foreach ($x in $r) { if ($x.IdentityReference.Value -ne $me.Value) { return "state-acl-other-principal" } }
-    if ($r.Count -ne 1) { return "state-acl-not-the-owner-only-rule" }
-    $x = $r[0]
-    if ($x.IsInherited -or $x.AccessControlType -ne $ALLOW -or $x.FileSystemRights -ne $FC -or $x.InheritanceFlags -ne $CIOI -or
-        $x.PropagationFlags -ne $NOPROP) { return "state-acl-not-the-owner-only-rule" }
+    $sd = Get-Sd $p $true
+    if ($null -eq $sd.Owner -or $sd.Owner.Value -ne $me.Value) { return "state-acl-not-owned" }
+    if (([int]$sd.ControlFlags -band $PROTECTED) -eq 0) { return "state-acl-inherits" }
+    $acl = $sd.DiscretionaryAcl
+    if ($null -eq $acl) { return "state-acl-null-dacl" }
+    foreach ($x in $acl) {
+      if (-not (Test-Plain $x)) { return "state-acl-unsupported-entry" }
+      if ($x.SecurityIdentifier.Value -ne $me.Value) { return "state-acl-other-principal" }
+    }
+    if ($acl.Count -ne 1) { return "state-acl-not-the-owner-only-rule" }
+    $x = $acl[0]
+    if ($x.AceQualifier -ne $ALLOWED -or $x.AccessMask -ne $FCMASK -or [int]$x.AceFlags -ne $CIOIF) { return "state-acl-not-the-owner-only-rule" }
     "PASS"
   }
   $dirs = @($top)
@@ -113,14 +127,20 @@ try {
     foreach ($e in @([System.IO.Directory]::EnumerateFileSystemEntries($todo.Pop()))) {
       $at = [System.IO.File]::GetAttributes($e)
       if ($at -band $RP) { "state-acl-descendant-reparse-point"; exit 1 }
-      if ($at -band $DIR) { $a = [System.IO.Directory]::GetAccessControl($e, $AO); $todo.Push($e) } else { $a = [System.IO.File]::GetAccessControl($e, $AO) }
-      if ($a.GetOwner($S).Value -ne $me.Value) { "state-acl-descendant-not-owned"; exit 1 }
-      $r = @($a.GetAccessRules($true, $true, $S))
-      foreach ($x in $r) { if ($x.IdentityReference.Value -ne $me.Value) { "state-acl-descendant-other-principal"; exit 1 } }
-      if (($at -band $DIR) -and @($r | Where-Object { $_.AccessControlType -eq $ALLOW -and ($_.InheritanceFlags -band $CIOI) -eq $CIOI -and
-          ($_.PropagationFlags -band [System.Security.AccessControl.PropagationFlags]::NoPropagateInherit) -eq 0 }).Count -eq 0) {
-        "state-acl-descendant-not-inheritable"; exit 1
+      $isDir = ($at -band $DIR) -ne 0
+      if ($isDir) { $todo.Push($e) }
+      $sd = Get-Sd $e $isDir
+      if ($null -eq $sd.Owner -or $sd.Owner.Value -ne $me.Value) { "state-acl-descendant-not-owned"; exit 1 }
+      $acl = $sd.DiscretionaryAcl
+      if ($null -eq $acl) { "state-acl-descendant-null-dacl"; exit 1 }
+      $passes = $false
+      foreach ($x in $acl) {
+        if (-not (Test-Plain $x)) { "state-acl-descendant-unsupported-entry"; exit 1 }
+        if ($x.SecurityIdentifier.Value -ne $me.Value) { "state-acl-descendant-other-principal"; exit 1 }
+        $f = [int]$x.AceFlags
+        if ($x.AceQualifier -eq $ALLOWED -and ($f -band $CIOIF) -eq $CIOIF -and ($f -band $NOPF) -eq 0) { $passes = $true }
       }
+      if ($isDir -and -not $passes) { "state-acl-descendant-not-inheritable"; exit 1 }
     }
   }
   "PASS"
@@ -155,36 +175,52 @@ sp_win_owner_only() {
   sp_fail "$out"; return 1
 }
 
+# One directory on Linux, checked on its own (a subdirectory can be a separate mount): never a symlink (mkdir and chmod would
+# follow it), created if missing (with its parents when $2 is `parents`), a directory owned by the invoking user, mode 700
+# (repaired by chmod), on a filesystem that enforces modes.
+sp_linux_owner_only() {
+  local p="$1"
+  [ ! -L "$p" ] || { sp_fail state-symlink; return 1; }
+  if [ ! -e "$p" ]; then
+    if [ "${2:-}" = parents ]; then mkdir -p "$p"; else mkdir "$p"; fi || { sp_fail state-not-creatable; return 1; }
+  fi
+  [ -d "$p" ] && [ ! -L "$p" ] || { sp_fail state-not-a-directory; return 1; }
+  [ -O "$p" ] || { sp_fail state-not-owned; return 1; }
+  chmod 700 "$p" || { sp_fail state-chmod; return 1; }
+  sp_mode_enforcing_fs "$p" || { sp_fail state-mode-not-enforced-filesystem; return 1; }
+  [ "$(stat -c %a "$p" 2>/dev/null)" = 700 ] || { sp_fail state-not-owner-only; return 1; }
+}
+
 # An owner-only directory with the named (lowercase) subdirectories, outside any git work tree, created if missing. Prints its
-# physical path; returns non-zero on any doubt. POSIX: mode 700, repaired by chmod, on a filesystem that enforces modes.
-# Windows: the ACL proof above; chmod and the emulated mode are never used.
+# physical path; returns non-zero on any doubt. Linux: each directory as above. Windows: the ACL proof above; chmod and the
+# emulated mode are never used. Any other host refuses.
 sp_owner_only_dir() {
-  local dir="$1" kind real mode inside sub
+  local dir="$1" kind real inside sub
   shift
   [ -n "$dir" ] || { sp_fail state-unset; return 1; }
   for sub in "$@"; do [[ "$sub" =~ ^[a-z]+$ ]] || { sp_fail state-bad-subdirectory; return 1; }; done
   kind="$(sp_host_kind)" || { sp_fail state-host-unknown; return 1; }
   if [ "$kind" = windows ]; then
     sp_win_owner_only "$dir" "$@" || return 1
-    real="$(cd "$dir" && pwd -P)" || return 1
   else
-    mkdir -p "$dir" || { sp_fail state-not-creatable; return 1; }
-    chmod 700 "$dir" || { sp_fail state-chmod; return 1; }
-    real="$(cd "$dir" && pwd -P)" || return 1
-    if [ "$kind" = linux ] && ! sp_mode_enforcing_fs "$real"; then sp_fail state-mode-not-enforced-filesystem; return 1; fi
-    mode="$(stat -c %a "$dir" 2>/dev/null || stat -f %Lp "$dir")"
-    [ "$mode" = 700 ] || { sp_fail state-not-owner-only; return 1; }
+    sp_linux_owner_only "$dir" parents || return 1
   fi
+  real="$(cd "$dir" && pwd -P)" || return 1
   [ -O "$dir" ] || { sp_fail state-not-owned; return 1; }
   if inside="$(cd "$dir" && git rev-parse --show-toplevel 2>/dev/null)" && [ -n "$inside" ]; then
     sp_fail state-inside-a-repository; return 1
   fi
-  if [ "$kind" != windows ]; then
-    for sub in "$@"; do mkdir -p "$dir/$sub" && chmod 700 "$dir/$sub" || return 1; done
+  if [ "$kind" = linux ]; then
+    for sub in "$@"; do sp_linux_owner_only "$dir/$sub" || return 1; done
   fi
   for sub in "" "$@"; do [ -w "$dir/$sub" ] || { sp_fail state-not-writable; return 1; }; done
   printf '%s' "$real"
 }
+
+# The read-back helper's image (scripts/specpulse-readback-auth): rclone/rclone with the config builder and verifier. Built by
+# the authorization helper and by the read-back, which verifies the config in the same container that downloads.
+# shellcheck disable=SC2034  # used by the scripts that source this library
+SP_READBACK_IMAGE="sp-readback-auth:local"
 
 # The state directory: sets, readback and run inside an owner-only directory.
 sp_provision_state() { sp_owner_only_dir "$1" sets readback run; }

@@ -2468,7 +2468,9 @@ class WrapperLibraryTests(unittest.TestCase):
                               'printf "%b" "${STUB_PS_OUT-PASS\\r\\n}"; exit "${STUB_PS_RC:-0}"',
             "chmod": 'echo "chmod $*" >> LOG; exit 0',
             "stat": 'echo "stat $*" >> LOG\n'
-                    'case "$*" in "-f -c %T "*) [ -n "${STUB_FSTYPE_FAIL:-}" ] && exit 1; printf "%s\\n" "$STUB_FSTYPE" ;;\n'
+                    'case "$*" in "-f -c %T "*) [ -n "${STUB_FSTYPE_FAIL:-}" ] && exit 1\n'
+                    '  [ -n "${STUB_FSTYPE_AT:-}" ] && [ "${!#}" = "$STUB_FSTYPE_AT" ] && { echo v9fs; exit 0; }\n'
+                    '  printf "%s\\n" "$STUB_FSTYPE" ;;\n'
                     '  "-c %a "*) [ -n "${STUB_MODE:-}" ] && { printf "%s\\n" "$STUB_MODE"; exit 0; }; exec STAT "$@" ;;\n'
                     '  *) exec STAT "$@" ;; esac',
             "mkdir": 'echo "mkdir $*" >> LOG; exec MKDIR "$@"',
@@ -2510,6 +2512,9 @@ class WrapperLibraryTests(unittest.TestCase):
             ("state-acl-not-the-owner-only-rule\r\n", 1, "state-acl-not-the-owner-only-rule"),
             ("state-acl-descendant-other-principal\r\n", 1, "state-acl-descendant-other-principal"),
             ("state-acl-reparse-point\r\n", 1, "state-acl-reparse-point"),
+            ("state-acl-unsupported-entry\r\n", 1, "state-acl-unsupported-entry"),
+            ("state-acl-descendant-unsupported-entry\r\n", 1, "state-acl-descendant-unsupported-entry"),
+            ("state-acl-null-dacl\r\n", 1, "state-acl-null-dacl"),
             ("state-acl-inherits\r\n", 0, "state-acl-inherits"),     # a token is a refusal whatever the exit status
             ("PASS\r\n", 1, "state-acl-unverifiable"),                # PASS with a failed exit is not a pass
             ("PA\rSS\r\n", 0, "state-acl-unverifiable"),              # exactly PASS and one line end, nothing else
@@ -2542,7 +2547,10 @@ class WrapperLibraryTests(unittest.TestCase):
         res, calls, _ = self._provision(tmp, STUB_CYGPATH_FAIL="1")
         self.assertIn("FAIL state-acl-path", res.stderr)
         self.assertEqual([c for c in calls if c.startswith("powershell")], [])
-        for env in ({"STUB_UNAME_FAIL": "1"}, {"STUB_UNAME": ""}):  # never a fall-through to the POSIX checks
+        # never a fall-through to mode checks: no answer, or a host that is neither Git Bash/MSYS2/Cygwin nor Linux (the fake
+        # 700 from the stat stub must not be read)
+        for env in ({"STUB_UNAME_FAIL": "1"}, {"STUB_UNAME": ""}, {"STUB_UNAME": "Windows_NT"}, {"STUB_UNAME": "Darwin"},
+                    {"STUB_UNAME": "FreeBSD"}, {"STUB_UNAME": "linux"}):
             tmp = self._stubbed(self.WIN)
             res, calls, state = self._provision(tmp, **env)
             self.assertNotEqual(res.returncode, 0, env)
@@ -2598,6 +2606,45 @@ class WrapperLibraryTests(unittest.TestCase):
             tmp = self._stubbed(["stat"])
             res, _, _ = self._provision(tmp, STUB_FSTYPE=fstype, STUB_MODE="")
             self.assertEqual(res.returncode, 0, (fstype, res.stderr))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the per-directory checks are Linux-only")
+    def test_linux_each_subdirectory_is_checked_on_its_own(self):
+        # a subdirectory on a separate mount that does not enforce modes
+        tmp = self._stubbed(["stat"])
+        state = tmp / "state"
+        res, _, _ = self._provision(tmp, STUB_FSTYPE="ext4", STUB_FSTYPE_AT=str(state / "readback"), STUB_MODE="")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("FAIL state-mode-not-enforced-filesystem", res.stderr)
+        # a symlinked top or subdirectory: refused, and nothing is created or chmodded through it
+        for link_at in ("state", "state/sets"):
+            tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25link-"))
+            self.addCleanup(shutil.rmtree, tmp, True)
+            elsewhere = tmp / "elsewhere"
+            elsewhere.mkdir(mode=0o755)
+            elsewhere.chmod(0o755)
+            if link_at != "state":
+                (tmp / "state").mkdir(mode=0o700)
+            (tmp / link_at).symlink_to(elsewhere)
+            res = self.sh("sp_provision_state %s" % shlex_quote(str(tmp / "state")))
+            self.assertNotEqual(res.returncode, 0, link_at)
+            self.assertIn("FAIL state-symlink", res.stderr, link_at)
+            self.assertEqual(oct(elsewhere.stat().st_mode & 0o777), "0o755", link_at)
+            self.assertEqual(list(elsewhere.iterdir()), [], link_at)
+        # a subdirectory that is a file: refused
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25sub2-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "state").mkdir(mode=0o700)
+        (tmp / "state" / "run").write_text("x")
+        res = self.sh("sp_provision_state %s" % shlex_quote(str(tmp / "state")))
+        self.assertIn("FAIL state-not-a-directory", res.stderr)
+        # every subdirectory's mode is repaired one by one
+        (tmp / "state" / "run").unlink()
+        for sub in ("sets", "readback"):  # created by the refused run; a wrong mode on each
+            (tmp / "state" / sub).chmod(0o755)
+        res = self.sh("sp_provision_state %s" % shlex_quote(str(tmp / "state")))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for sub in ("sets", "readback", "run"):
+            self.assertEqual(oct((tmp / "state" / sub).stat().st_mode & 0o777), "0o700", sub)
 
     @unittest.skipUnless(have("git"), "git is not in the tooling image")
     def test_sops_records_come_from_the_applied_revisions_not_the_latest_change(self):

@@ -418,8 +418,15 @@ case "$cmd" in
             [ ! -e "$dest" ] || { echo "FAIL readback-dir-exists" >&2; exit 1; }
             mkdir -m 700 "$STAGING" || { echo "FAIL readback-staging-exists" >&2; STAGING=""; exit 1; }
             STAGING_MADE="$STAGING"
-            run_rclone -v "$(sp_hostpath "${SP_RCLONE_CONF:?}"):/c/rclone.conf:ro" -v "$STATE_MOUNT/readback/.staging-$stamp-$RUN_ID:/out" "$RCLONE_IMAGE" -c \
-              "cp /c/rclone.conf /tmp/rc.conf && RCLONE_CONFIG=/tmp/rc.conf rclone copy gdrive-crypt:specpulse-backups/$stamp /out --immutable"
+            # The config is verified in the SAME container that downloads (scripts/specpulse-readback-auth/verify_conf.py, on its
+            # tmpfs copy: the shape scripts/specpulse-readback-auth.sh writes, a forced refresh, exactly drive.readonly under
+            # rclone's client), and the download uses that copy: whatever SP_RCLONE_CONF names, the cluster's config included,
+            # nothing is downloaded with a token that was not just checked.
+            docker build -q -t "$SP_READBACK_IMAGE" "$(sp_hostpath "$HERE/specpulse-readback-auth")" >/dev/null ||
+              { echo "FAIL readback-verifier-image" >&2; exit 1; }
+            run_rclone -v "$(sp_hostpath "${SP_RCLONE_CONF:?}"):/c/rclone.conf:ro" -v "$STATE_MOUNT/readback/.staging-$stamp-$RUN_ID:/out" "$SP_READBACK_IMAGE" -c \
+              "python3 -I /opt/sp/verify_conf.py && RCLONE_CONFIG=/tmp/rc.conf rclone copy gdrive-crypt:specpulse-backups/$stamp /out --immutable" ||
+              { echo "FAIL readback-not-verified-or-not-downloaded (a FAIL line above says which)" >&2; exit 1; }
             got="$(ls -A "$STAGING" | LC_ALL=C sort | tr '\n' ' ')"
             [ "$got" = "COMPLETE control.age customers.age manifest.age pg.age " ] || { echo "FAIL readback-not-one-complete-generation" >&2; exit 1; }
             [ "$(sha256sum "$STAGING/manifest.age" | cut -d' ' -f1)" = "$want" ] || { echo "FAIL readback-manifest-digest" >&2; exit 1; }

@@ -4,7 +4,10 @@ Runs in a NETWORK-LESS container. stdin: the stdout of `rclone authorize drive <
 escrow file (`crypt_password` and `crypt_salt`, `key: value` or `key=value`). Writes /out/rclone.conf.unverified exclusively,
 mode 0600 (the caller renames it to rclone.conf only after verify_conf.py passes), and prints only names and lengths. The crypt
 values are stored the way rclone stores them, obscured by `rclone obscure -` (on stdin, never argv). Obscure is reversible,
-so the file is as secret as the plaintext."""
+so the file is as secret as the plaintext.
+
+The authorization's access token is NOT kept: the stored token holds the refresh token and a fixed placeholder marked expired,
+so every use refreshes first, and the refresh token, which verify_conf.py checks, is the only credential in the file."""
 import base64
 import json
 import os
@@ -16,6 +19,7 @@ OUT = "/out/rclone.conf.unverified"
 FINAL = "/out/rclone.conf"
 ESCROW = "/escrow"
 REMOTE = "gdrive:ailab-backups"  # the cluster's gdrive-crypt remote (kubernetes/apps/backup/backup-offsite, ADR 0010)
+PLACEHOLDER, EXPIRED = "none-refresh-first", "2000-01-01T00:00:00Z"  # as verify_conf.py requires
 
 
 def fail(code):
@@ -47,9 +51,10 @@ def token_of(paste):
         t = json.loads(tok)
     except Exception:
         fail("token-not-json")
-    if not (isinstance(t, dict) and t.get("refresh_token") and t.get("access_token")):
+    if not (isinstance(t, dict) and isinstance(t.get("refresh_token"), str) and t["refresh_token"] and t.get("access_token")):
         fail("token-has-no-refresh-token")
-    return json.dumps(t, separators=(",", ":"))
+    return json.dumps({"access_token": PLACEHOLDER, "token_type": "Bearer", "refresh_token": t["refresh_token"],
+                       "expiry": EXPIRED}, separators=(",", ":"))
 
 
 def escrow(path):
@@ -91,10 +96,20 @@ def main():
     os.write(fd, conf.encode())
     os.fsync(fd)
     os.close(fd)
-    print("PASS readback-conf-written (unverified): [gdrive] scope drive.readonly, a token with a refresh token, rclone's own"
+    print("PASS readback-conf-written (unverified): [gdrive] scope drive.readonly, the refresh token only, rclone's own"
           " OAuth client (no client_id); [gdrive-crypt] remote %s, password and password2 from the escrow (%d and %d"
           " characters), obscured" % (REMOTE, len(pw), len(salt)), flush=True)
 
 
+def cli():
+    try:
+        main()
+    except SystemExit:
+        raise
+    except Exception as e:  # noqa: BLE001 - a message could quote the input; only the class is printed
+        print("FAIL build-error (%s)" % type(e).__name__, flush=True)
+        sys.exit(1)
+
+
 if __name__ == "__main__":
-    main()
+    cli()

@@ -1,7 +1,8 @@
 # SpecPulse backup recipes: an owner-only state directory on Windows, and the read-back's own Drive authorization
 
-Date: 2026-12-15. Status: implemented. Codex plan review: round 1 REJECT as drafted, round 2 REJECT as drafted (the last
-round); every finding of both and what was done with it is under "Round 1" and "Round 2". Parent:
+Date: 2026-12-15. Status: implemented (PR #2404). Codex plan review: round 1 REJECT as drafted, round 2 REJECT as drafted
+(the last round); every finding of both and what was done with it is under "Round 1" and "Round 2". Codex implementation
+review round 1: REQUEST-CHANGES, dispositions under "Implementation review, round 1". Parent:
 `plans/2026-12-14-specpulse-hosted-phase25-backup-plan.md` (D5: "Sets stay on the workstation OUTSIDE any worktree,
 owner-only").
 
@@ -28,12 +29,15 @@ drill-down and finalize. The guard is right to refuse, because a mode on that mo
 `sp_owner_only_dir DIR [SUBDIR...]` (subdirectory names `^[a-z]+$`), with `sp_provision_state DIR` =
 `sp_owner_only_dir DIR sets readback run`. Part 2 uses the same function for its own directory.
 
-1. **Host kind, detected once** (`sp_host_kind`): `MINGW*|MSYS*|CYGWIN*` = windows, `Linux` = linux, anything else = posix.
-   If `uname -s` fails or prints nothing, the run refuses (`state-host-unknown`); it never falls through to the POSIX checks.
-2. **POSIX and Linux:** unchanged (`mkdir -p`, `chmod 700`, mode must read 700), plus on Linux a filesystem ALLOWLIST
-   (`stat -f -c %T` in ext2/ext3, ext4, xfs, btrfs, zfs, tmpfs, overlayfs, f2fs, bcachefs). Anything else refuses, including
-   an unknown or unreadable type (`state-mode-not-enforced-filesystem`): WSL's 9p/drvfs view of `C:` (whose `metadata` option
-   stores a 700 the NTFS ACL ignores), Docker Desktop bind-mount filesystems, FUSE, FAT, SMB. macOS is unchanged.
+1. **Host kind, detected once** (`sp_host_kind`): `MINGW*|MSYS*|CYGWIN*` = windows, `Linux` = linux. Anything else
+   (macOS, the BSDs, `Windows_NT`), and a `uname -s` that fails or prints nothing, refuses (`state-host-unknown`): never a
+   fall-through to mode checks whose meaning on that host is unknown.
+2. **Linux, each directory on its own** (the top, then each subdirectory: one can be a separate mount): not a symlink
+   (`state-symlink`; `mkdir` and `chmod` would follow it), created if missing, a directory owned by the invoking user,
+   `chmod 700`, the mode must read 700, and a filesystem ALLOWLIST (`stat -f -c %T` in ext2/ext3, ext4, xfs, btrfs, zfs,
+   tmpfs, overlayfs, f2fs, bcachefs). Anything else refuses, including an unknown or unreadable type
+   (`state-mode-not-enforced-filesystem`): WSL's 9p/drvfs view of `C:` (whose `metadata` option stores a 700 the NTFS ACL
+   ignores), Docker Desktop bind-mount filesystems, FUSE, FAT, SMB.
 3. **Windows: no `mkdir`, `chmod` or `stat` at all.** One `powershell.exe` run (Windows PowerShell 5.1, .NET calls only, no
    cmdlet modules; the recipes already need `powershell.exe` for the clipboard guard). Its stdout is `PASS` or one
    `state-acl-*` token.
@@ -55,7 +59,11 @@ drill-down and finalize. The guard is right to refuse, because a mode on that mo
      DACL change propagates to the whole subtree; an accidental `SP_BACKUP_STATE=$HOME` must not rewrite a profile).
    - **Every existing descendant is walked** (a stack, never following a reparse point; a reparse point anywhere refuses):
      each must be owned by the invoking user and hold no rule for anyone else, inherited or explicit, and each directory
-     must pass an owner rule on to new children (CI and OI). Windows lets any user
+     must pass an owner rule on to new children (CI and OI). Every DACL (the top's, the subdirectories' and the
+     descendants') is read RAW, entry by entry from the binary descriptor: .NET's access-rule view skips entry types it does
+     not model, so it cannot prove what a DACL holds. An entry that is not a plain allow or deny entry (object, callback or
+     unknown) refuses (`state-acl-unsupported-entry`, `state-acl-descendant-unsupported-entry`), as does a null DACL.
+     Windows lets any user
      open a file by its full path when the file's own ACL allows it (traverse checking is bypassed by default), so the top
      directory alone proves nothing about what is inside. The walk runs after creation and repair, so a file dropped in
      between is caught.
@@ -65,8 +73,9 @@ drill-down and finalize. The guard is right to refuse, because a mode on that mo
 4. Unchanged on every host: `-O`, the not-inside-a-repository check, `-w`. On Windows the four directories exist before the
    repository check refuses (POSIX creates the top one before it, too).
 
-Nothing the capture does to the cluster changes: the container side and every recipe step are as before. So the bots may
-merge it (no `no-automerge`).
+Nothing the capture does to the cluster changes: the capture's container side and steps are as before. The only recipe
+step that changes is the read-back, which verifies its config before it downloads, on the workstation, touching no cluster
+object. So the bots may merge it (no `no-automerge`).
 
 ### Round 1 (Codex, REJECT as drafted) and what was done
 
@@ -113,6 +122,36 @@ merge it (no `no-automerge`).
 - Its note that other containers on the network could reach socat: the network is the helper's own. A leftover with
   nothing attached is replaced, one in use refuses, and it is removed at exit.
 
+### Implementation review, round 1 (Codex, REQUEST-CHANGES) and what was done
+
+1. Blocker, a malformed config could print a line of itself (a `configparser` exception quotes it), and regex redaction of
+   rclone's stderr cannot be complete: done. `verify_conf.py` catches everything and prints only the exception class;
+   rclone's stderr is never printed, only which of a fixed list of known causes appeared (`invalid_grant`, `network`, ...)
+   or `unrecognised`. `build_conf.py` does the same. Tests feed secret-bearing malformed input and check stdout and stderr.
+2. Blocker, only the refreshed token was checked, while the published file kept the authorization's access token, and a
+   read-back would use whatever `SP_RCLONE_CONF` named: done. The build keeps the refresh token only (the access token is
+   a fixed placeholder, expired; measured: rclone 1.76.1 then refreshes before any request, and an EMPTY access token does
+   not refresh, so a placeholder it is). The verifier requires exactly that shape: rclone's own client (no `client_id`,
+   `client_secret`, service account or other key, case-sensitive), `drive.readonly`, the crypt remote, sections and nothing
+   else. And every read-back now runs the verifier in the container that downloads, then downloads with the copy it just
+   verified: a config of any other shape (the cluster's included) refuses before any request, and the token used is the one
+   tokeninfo just checked. Tests: a stored live access token beside the refresh token (mismatched grants), the cluster's
+   layout, case-variant keys, a `DEFAULT` section, another remote, another crypt remote.
+3. Major, .NET's `GetAccessRules` skips entry types it does not model: done, the raw read above. Measured on the
+   workstation: a callback entry for Everyone written through Win32 shows up raw as `AccessAllowedCallback` and refuses; a
+   GUID-less object entry is stored by Windows as a plain one, so NTFS cannot hold that case. Live cases: a callback entry
+   on a descendant, and one beside the owner rule on the top.
+4. Major, an unrecognised host fell through to the POSIX checks: done, only Windows and Linux are accepted (above). Tests:
+   `Windows_NT`, `Darwin`, `FreeBSD`, `linux` with a fake 700 refuse and run nothing.
+5. Major, Linux checked only the top, and `mkdir -p`/`chmod` follow symlinks: done, each directory on its own (above).
+   Tests: a symlinked top or subdirectory refuses and nothing changes in the target; a subdirectory on a filesystem that
+   does not enforce modes refuses; a file in a subdirectory's place refuses; a wrong mode on each subdirectory is repaired.
+6. Minor, a relative escrow path: done, resolved to an absolute path before the sign-in.
+7. Minor, the publish-after-verify test was textual: done, replaced by runs of the script against a stub `docker` that
+   plays each container: verified (published, the containers' flags), wrong grant (deleted), transient failure (kept
+   unverified; `verify` publishes it later; a second authorize refuses without a sign-in), inside the state directory by
+   path and by a symlinked alias (refused before any container), relative and missing escrow, a busy or stale network.
+
 ### Tests
 
 Linux CI (`scripts/tests/test_specpulse_hosted_backup.py`, `WrapperLibraryTests`; PATH stubs for `uname`, `cygpath`,
@@ -129,7 +168,8 @@ Linux CI (`scripts/tests/test_specpulse_hosted_backup.py`, `WrapperLibraryTests`
   though the real mode is 700; ext2/ext3, xfs, btrfs, tmpfs and overlayfs pass. The existing POSIX test is unchanged.
 
 Windows, live (`scripts/tests/specpulse-backup-acl-live.sh`, repeatable, under `$TEMP`, `SP_ACL_LIVE_DOCKER=1` adds the
-bind-mount case). Run 2026-12-15 on the workstation: 28 passed, 0 failed. Since round 2 that includes: a descendant directory
+bind-mount case). Run 2026-12-15 on the workstation after the implementation review: 31 passed, 0 failed, including the two
+callback-entry cases. Since plan round 2 that includes: a descendant directory
 without an inheritable rule refuses, unchanged; a path outside the profile (`C:\`) refuses and creates nothing; and a dot
 component refuses in both path forms. The earlier cases are:
 fresh (top and three subdirectories hold only the user's one rule, protected); a populated proved directory is accepted again
@@ -165,22 +205,25 @@ be "never the running cluster's Secret or the workstation copy". So it gets its 
     127.0.0.1:53682 only, so socat forwards a published `127.0.0.1:53682` (host loopback only) to it. rclone's logs (the link)
     go to stderr, the terminal; its stdout (the paste block holding the token) goes only into the next container's stdin.
     No escrow, no output directory.
-  - build: `--network none`; the escrow file read-only; writes `<dir>/rclone.conf` exclusively (`O_EXCL`, 0600): `[gdrive]`
-    (`type = drive`, `scope = drive.readonly`, the token) and `[gdrive-crypt]` (`remote = gdrive:ailab-backups`,
-    `filename_encryption = standard`, `directory_name_encryption = true`, the password and salt obscured by `rclone obscure -`
-    on stdin), the same layout as the cluster's (checked: no `root_folder_id`, no team drive). Prints only lengths and
-    sha256 prefixes.
-  - verify (`verify_conf.py`; also `verify` alone, to re-check and keep the token alive): on a tmpfs copy whose token is
-    marked expired, `rclone lsf gdrive-crypt:` must refresh through the refresh token and list the DECRYPTED `velero/`; the
-    refreshed access token must be new; tokeninfo (POST, token in a header) must report exactly `drive.readonly` and rclone's
-    client. The build's `rclone.conf.unverified` becomes `rclone.conf` only on a pass (see Round 2, item 1).
+  - build: `--network none`; the escrow file read-only (its path made absolute first); writes
+    `<dir>/rclone.conf.unverified` exclusively (`O_EXCL`, 0600): `[gdrive]` (`type = drive`, `scope = drive.readonly`, a
+    token holding the refresh token only, beside a fixed expired placeholder) and `[gdrive-crypt]`
+    (`remote = gdrive:ailab-backups`, `filename_encryption = standard`, `directory_name_encryption = true`, the password and
+    salt obscured by `rclone obscure -` on stdin), the same layout as the cluster's (checked: no `root_folder_id`, no team
+    drive). Prints only lengths.
+  - verify (`verify_conf.py`; also `verify` alone, to re-check and keep the token alive): the file must have exactly the
+    shape the build writes; then on a tmpfs copy `rclone lsf gdrive-crypt:` must refresh through the refresh token and list
+    the DECRYPTED `velero/`; the refreshed access token must be new; tokeninfo (POST, token in a header) must report exactly
+    `drive.readonly` and rclone's client. The build's `rclone.conf.unverified` becomes `rclone.conf` only on a pass (see
+    Round 2, item 1).
   - The network is the helper's own (a leftover with nothing attached is replaced, one in use refuses), removed at exit.
   - `<dir>` = `SP_READBACK_DIR` (default `~/.sp-readback`), proved by `sp_owner_only_dir`, never inside the state directory
     (which the tooling containers mount) or a repository. A second authorize refuses while the file exists.
 - **Where it goes, how it is used:** the owner attaches the file to the password-manager entry. For a read-back it sits in
   that owner-only directory and `SP_RCLONE_CONF=<dir>/rclone.conf just sp-backup-readback <stamp> <manifest-sha256>` mounts it
-  read-only (the recipe copies it to the container's tmpfs and runs `rclone copy gdrive-crypt:specpulse-backups/<stamp>`; the
-  remote names match). Google expires a refresh token unused for six months: run `verify` at least every few months.
+  read-only into the helper's image, where `verify_conf.py` verifies it on the tmpfs copy and only then
+  `rclone copy gdrive-crypt:specpulse-backups/<stamp>` runs with that copy (the remote names match). Google expires a
+  refresh token unused for six months: run `verify` at least every few months (each read-back refreshes it too).
 - **Rehearsed offline** (2026-12-15): the same containers against a fake OAuth provider (the blob's `auth_url`/`token_url`
   pointed at it; nothing reached Google): the link printed on stderr; the request asked for
   `https://www.googleapis.com/auth/drive.readonly` with rclone's client `202264815644.apps.googleusercontent.com`; the
@@ -188,6 +231,8 @@ be "never the running cluster's Secret or the workstation copy". So it gets its 
   the config was written with the expected layout into an ACL-proved directory, which still proved owner-only with the file
   inside; a second build refused. No real sign-in was started.
 - **Tests** (`scripts/tests/test_specpulse_readback_auth.py`): the built config (both paste forms) has no client id, scope
-  `drive.readonly`, the escrowed crypt values obscured, mode 0600, and nothing secret on stdout; an existing file is never
-  replaced; bad input refuses and writes nothing; the script publishes only on 127.0.0.1, asks for and verifies exactly
-  `drive.readonly`, never names the cluster's config, SOPS or kubectl, and gives the escrow only to the network-less build.
+  `drive.readonly`, the refresh token only, the escrowed crypt values obscured, mode 0600, the shape the verifier accepts,
+  and nothing secret on stdout; an existing file is never replaced; bad input refuses and writes nothing; an unexpected
+  error prints only its class. The verifier: the forced refresh, the shape refusals, malformed input, wrong grants, revoked
+  grants and network failures with fixed codes, tokeninfo by POST. The script, run against a stub `docker` (Implementation
+  review, round 1, item 7). And the read-back verifies in the container that downloads.

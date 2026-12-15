@@ -1164,10 +1164,13 @@ Never put the key in OpenBao, CI, a transcript or argv.
    never the running cluster's Secret or the workstation copy. That config is made once, with the owner present, by
    `SP_CRYPT_ESCROW=<offline escrow file> just sp-readback-auth` (`scripts/specpulse-readback-auth.sh`): a token of its own with scope
    `drive.readonly` under rclone's built-in OAuth client (not the cluster's client, whose reset in an incident would revoke
-   it), the crypt values from the escrow, published as `~/.sp-readback/rclone.conf` only once verified (the refresh token
-   works, it lists the decrypted backups, and Google reports exactly `drive.readonly` for rclone's client). The owner's only step is one browser sign-in and approval on the
+   it), the crypt values from the escrow, and the refresh token only (no usable access token is stored). It is published
+   as `~/.sp-readback/rclone.conf` only once verified: the refresh token works, it lists the decrypted backups, and Google
+   reports exactly `drive.readonly` for rclone's client. The owner's only step is one browser sign-in and approval on the
    printed `http://127.0.0.1:53682/...` link. Attach the file to the password-manager entry; `just sp-readback-auth-verify`
-   re-checks it (run it every few months: Google expires a refresh token unused for six months). One-off prerequisites for the owner: the bucket
+   re-checks it (run it every few months: Google expires a refresh token unused for six months). Every read-back runs the
+   same verification in the container that downloads, and downloads with the token it just checked, so any other config
+   (the cluster's included) is refused with `FAIL readback-conf-not-the-readback-shape`. One-off prerequisites for the owner: the bucket
    `specpulse-backups` on versitygw, an uploader key and a read-only key scoped to it, and Secret `specpulse-backups-reader`
    (keys `access_key_id`, `secret_access_key`) in `backup-offsite`.
    In place since 2026-12-15. The bucket is owned by the gateway's admin account (no IAM user may create a bucket), and its
