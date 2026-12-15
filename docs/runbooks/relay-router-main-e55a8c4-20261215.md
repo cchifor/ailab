@@ -170,8 +170,10 @@ downloaded receipt and readback are removed. The pod's `/tmp` copy was removed r
    **Expected gap: at most about 65 s with no Ready router pod**, deploy 2's measured roll (old pod killed 00:48:07Z,
    new pod Ready 00:49:12Z). That roll took a fresh snapshot (27 s). This one only verifies the existing snapshot, which
    re-reads its 330 MiB, so expect less. A slow start is not a failure: it fails only if the init container fails or
-   the startup probe's 180 s run out. The init log must read
-   `Router SQLite backup and associated files verified: pre-route-lifecycle-20261214`.
+   the startup probe's 180 s run out. The init log must read `Previously completed router backup verified`: with the
+   label unchanged and its COMPLETE snapshot present, the init only verifies it. (This step first quoted
+   `Router SQLite backup and associated files verified: pre-route-lifecycle-20261214`, which the init prints only when it
+   takes a new snapshot, as on deploy 2. Corrected after the roll.)
 3. Check:
    - the image and annotations on the pod, and `/app/SOURCE_COMMIT` (e55a8c4);
    - `GET /admin/v1/plugins`: 57 active, none `pending` or `failed`, `workspace-subscriptions` not listed;
@@ -189,8 +191,9 @@ downloaded receipt and readback are removed. The pod's `/tmp` copy was removed r
    - with NO `Accept-Encoding` header;
    - with `Accept-Encoding: identity`.
 
-   Each must come back with no `Content-Encoding`, a `Content-Length` equal to the identity body's length, and the
-   identity body's bytes. Repeat the `br` request after them, and it must still be `br`.
+   Each must come back with no `Content-Encoding` and the identity body's bytes. With `identity`, it must also carry a
+   `Content-Length` equal to the identity body's length. With no `Accept-Encoding` it comes back chunked, with no
+   `Content-Length` (see "Results", below). Repeat the `br` request after them, and it must still be `br`.
 5. Time the Status reads again as in step 1. dev-worker-3's target is under 1 s.
 6. `validate-live`: the failing checks must be the set from step 1, or a subset of it.
 7. Watch the journal for 10 minutes.
@@ -207,6 +210,47 @@ downloaded receipt and readback are removed. The pod's `/tmp` copy was removed r
 - the `validate-live` failing set is not equal to the step 1 set, and not a subset of it;
 - routed traffic errors on accounts that were serving before the roll: the Codex and Claude seats, the local qwen
   servers, and the OpenAI API keys.
+
+## Results (2026-12-15)
+
+Merged at 04:55:27Z as `83f1839d` (head `36d45ed7`). No rollback trigger fired.
+
+| Step | Result |
+|---|---|
+| 2. Roll | Old pod deleted 04:56:43Z, new pod `llm-router-7f5464c4f4-d9wt7` Ready 04:57:41Z: about **58 s** with no Ready pod. 0 restarts. The init logged `Previously completed router backup verified`, ran 04:57:12–04:57:13Z and exited 0. The COMPLETE marker is unchanged (createdAt 2026-12-15T00:49:01.390Z, sha256 `89c98895…`). |
+| 3. Checks | Image `ffeaf883…` on both containers; `/app/SOURCE_COMMIT` e55a8c49. 57/57 plugins active, `workspace-subscriptions` not listed. 0 `WORKSPACE_SUBSCRIPTIONS_*` names in the pod, and `/register/workspace-subscriptions` answers `404 NOT_FOUND`. 33/33 routes kept `trackingSince` 2026-12-14T19:26:07.560Z. Revision 2968 (the step 1 value), one run marker, `user_version` 9, 20 tables. No warning, error or `*.failed` line. |
+| 4. Edge | `br` and `gzip` decode to the identity body, before and after the uncompressed requests; `identity` carries the identity `Content-Length`. With no `Accept-Encoding` the reply is the identity bytes, chunked: see below. |
+| 5. Status reads | Time to first byte, cold then repeat, 02:34Z → 05:04Z: `stats?window=24h` 2.788 → **1.017** s, 2.199 → **0.932** s; `stats?hours=24` 2.222 → **0.836** s, 2.205 → **0.878** s; `usage` 4.332 → **0.731** s, 0.011 → 0.013 s. 5 of 6 under dev-worker-3's 1 s target. |
+| 6. `validate-live` | 05:04:46–05:05:12Z. The same 5 failing checks as the baseline (codex text, codex stream, codex tool call, image generation, assistant image). The revision went 2968 → 2970 (its two writes). |
+| 7. Watch | 05:05:42–05:15:43Z: Ready, 0 restarts. The only failed or deferred requests were `validate-live`'s checks and two qwen-27b `CAPACITY_UNAVAILABLE` deferrals; local qwen had not served since 02:17Z, before the roll. No real routed request arrived in the window (the last was at 04:55:05Z), so the dev workers were asked to report their first calls. |
+
+dev-worker-3 checked independently:
+- postroll 12/12;
+- the #254 bundle strings;
+- Brotli on the public URL (the JS 784 KB → 208 KB as `br`, 244 KB as `gzip`; the CSS 88 KB → 15 KB);
+- the register 404;
+- the Claude and Codex limit gauges intact.
+
+**Chunked replies to clients that send no `Accept-Encoding`.** Found at step 4; not a rollback trigger, because no
+wrong encoding or wrong bytes reach the client.
+
+Through the LAN edge (`curl --resolve router.chifor.me:443:192.168.0.51`, HTTP/2), a request with no
+`Accept-Encoding` for `/`, the JS bundle, the CSS or the markdown worker gets:
+- no `Content-Encoding`;
+- exactly the identity bytes: sha256 equal to the router's own identity body, 827, 784,290, 87,814 and 156,572 B;
+- no `Content-Length`.
+
+Hop by hop, through port-forwards with `Host: router.chifor.me`:
+- **the router pod:** answers no `Accept-Encoding` with `Content-Length` (827 for `/`, 784,290 for the bundle);
+- **the `llm-router-edge` Service:** answers the same request `Transfer-Encoding: chunked`, with the same byte count;
+- **with `identity`:** both hops send `Content-Length`;
+- **with `gzip`:** both pass the router's gzip through, with `Content-Length`.
+
+The cause is Caddy's `reverse_proxy` transport. When the client sends no `Accept-Encoding`, it asks upstream for gzip and
+decodes the reply itself, so it cannot know the length. It appears with this release because #254 is the first image
+that answers gzip; the previous image served identity to everyone. The outer edge-proxy hop is the same kind of Caddy
+proxy and was not tested on its own. Browsers always send `Accept-Encoding`. An optional follow-up, as a reviewed
+edge change: `transport http { compression off }` on the router upstream in both Caddy proxies.
 
 ## Rollback
 
