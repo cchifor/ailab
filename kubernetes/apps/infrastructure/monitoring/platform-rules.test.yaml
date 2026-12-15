@@ -255,6 +255,56 @@ tests:
         alertname: etcdDatabaseHighFragmentationRatio
         exp_alerts: []
 
+  # The floor is strict and per member: a file of exactly a quarter of its quota does not page, and the same
+  # 600 MiB fragmented file pages against a 2 GiB quota but not against a 4 GiB one.
+  - interval: 1m
+    name: the quota floor is strict and is compared per member
+    input_series:
+      - series: 'etcd_mvcc_db_total_size_in_bytes{job="kube-etcd", instance="a:2381"}'
+        values: "536870912+0x30"
+      - series: 'etcd_mvcc_db_total_size_in_use_in_bytes{job="kube-etcd", instance="a:2381"}'
+        values: "104857600+0x30"
+      - series: 'etcd_server_quota_backend_bytes{job="kube-etcd", instance="a:2381"}'
+        values: "2147483648+0x30"
+      - series: 'etcd_mvcc_db_total_size_in_bytes{job="kube-etcd", instance="b:2381"}'
+        values: "629145600+0x30"
+      - series: 'etcd_mvcc_db_total_size_in_use_in_bytes{job="kube-etcd", instance="b:2381"}'
+        values: "209715200+0x30"
+      - series: 'etcd_server_quota_backend_bytes{job="kube-etcd", instance="b:2381"}'
+        values: "4294967296+0x30"
+      - series: 'etcd_mvcc_db_total_size_in_bytes{job="kube-etcd", instance="c:2381"}'
+        values: "629145600+0x30"
+      - series: 'etcd_mvcc_db_total_size_in_use_in_bytes{job="kube-etcd", instance="c:2381"}'
+        values: "209715200+0x30"
+      - series: 'etcd_server_quota_backend_bytes{job="kube-etcd", instance="c:2381"}'
+        values: "2147483648+0x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: etcdDatabaseHighFragmentationRatio
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: kube-etcd
+              instance: "c:2381"
+            exp_annotations:
+              summary: "etcd database size in use is less than 50% of the actual allocated storage, and the file is over a quarter of the quota."
+              description: 'etcd cluster "kube-etcd": database size in use on instance c:2381 is 33.33% of the actual allocated disk space, and the file is over 25% of the backend quota. Defragment one member at a time, followers first (talosctl -n <cp> -e <cp> etcd defrag; forfeit-leadership on the leader before its turn).'
+              runbook_url: https://etcd.io/docs/v3.5/op-guide/maintenance/#defragmentation
+
+  # Without the quota metric the floor has nothing to compare with, so the rule cannot fire: pinned here so
+  # the dependency is a known one, not a surprise (etcdDatabaseQuotaLowSpace has the same one).
+  - interval: 1m
+    name: a member without the quota metric does not page
+    input_series:
+      - series: 'etcd_mvcc_db_total_size_in_bytes{job="kube-etcd", instance="192.168.0.41:2381"}'
+        values: "1073741824+0x30"
+      - series: 'etcd_mvcc_db_total_size_in_use_in_bytes{job="kube-etcd", instance="192.168.0.41:2381"}'
+        values: "209715200+0x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: etcdDatabaseHighFragmentationRatio
+        exp_alerts: []
+
   # ------------------------------------------------------- the ntfy.sh delivery budget
   # Two Alertmanager replicas sharing the sends, 0.10 + 0.02 per minute = 172.8 per 24h: over 150.
   - interval: 1m

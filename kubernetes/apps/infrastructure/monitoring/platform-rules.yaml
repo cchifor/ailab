@@ -151,6 +151,9 @@ spec:
     # the quota, i.e. a defrag would give back real headroom. The file has plateaued at ~330-400 MB (the quota is
     # 2 GiB, so the floor is 512 MiB); etcdDatabaseQuotaLowSpace (critical, 95%) is unchanged behind it. Automating
     # the defrag is ailab#1501 (needs os:operator, the owner's call). Fixtures in platform-rules.test.yaml.
+    # The join is per member on (job, instance): verified 2026-12-15, the three metrics have exactly one series per
+    # member with identical labels. A member without etcd_server_quota_backend_bytes cannot fire this (the same
+    # dependency etcdDatabaseQuotaLowSpace has).
     - name: etcd-fragmentation
       rules:
         - alert: etcdDatabaseHighFragmentationRatio
@@ -174,14 +177,19 @@ spec:
     # then costs one poll request on ntfy.sh, whose anonymous limit is 250 messages per day per visitor (our WAN
     # address). Past it ntfy.sh answers 429 and the phone gets NO push for the rest of the day, criticals
     # included, with only a WARN line in the ntfy log. Alertmanager is the main publisher (every webhook receiver
-    # here is ntfy; Gatus and the QNAP publish directly but rarely), so its notification count is the budget
-    # gauge. 150 is 60% of the limit: the page goes out while there is budget left to deliver it. The planned
-    # volume after the 2026-12-15 routing is ~64/day (replayed over the 7 days before it).
+    # here is ntfy; Gatus and the QNAP publish directly but rarely: 0 of the 87 messages in ntfy's cache on
+    # 2026-12-15), so its notification count is the budget gauge: an estimate, low by their share. 150 is
+    # 60% of the limit: the page goes out while there is budget left to deliver it. No `for`: a 24h increase
+    # does not flap, and a hold would spend the margin in a storm (at 7/min, 15 minutes is the last 100).
+    # It cannot see a 429 itself; that is a WARN line in the ntfy log, and the page that would report it
+    # travels the same failing path, so it is the operator's to check (no Loki ruler here).
+    # The planned volume after the 2026-12-15 routing is ~64/day (replayed over the 7 days before it).
+    # EXPECTED right after that change: the window still holds the old ~158/day, so this fires once and
+    # resolves within a few hours as the old traffic leaves the 24h window.
     - name: alert-delivery
       rules:
         - alert: NtfyUpstreamBudgetHigh
           expr: sum(increase(alertmanager_notifications_total{integration="webhook"}[24h])) > 150
-          for: 15m
           labels: { severity: warning }
           annotations:
             summary: "ntfy published {{ $value | printf \"%.0f\" }} alert messages in 24h; ntfy.sh stops relaying iPhone pushes at 250"

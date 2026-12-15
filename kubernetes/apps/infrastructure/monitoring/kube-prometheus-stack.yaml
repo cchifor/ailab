@@ -105,9 +105,10 @@ spec:
       # went to the one topic the phone subscribes to: 726 pushes in the 7 days to 12-15 (~104/day, max
       # 158), of which the phone list below accounts for 9. Now:
       #   ntfy      -> topic ailab-alerts, THE PHONE: every critical except DevWorkerDiskFilling, plus the
-      #                short list of warnings below. Repeats every 4h while firing.
-      #   ntfy-low  -> topic ailab-alerts-low, everything else (the operators' stream; the owner may
-      #                subscribe with notifications off). Repeats every 24h.
+      #                named warnings below. Repeats every 4h while firing.
+      #   ntfy-low  -> topic ailab-alerts-low, everything else: the operators' stream, read in their
+      #                sweeps (the iOS app cannot mute a topic, so the phone does not subscribe to it).
+      #                Repeats every 24h.
       #   "null"    -> the inhibition-only alerts and every severity=info alert.
       # Nothing is hidden: Alertmanager, Grafana and Prometheus still show all of it.
       # Replayed over the same 7 days: phone 9 messages (1.3/day), low ~62/day.
@@ -134,17 +135,34 @@ spec:
             - receiver: "null"
               matchers: ['severity = "info"']
             # THE PHONE. DevWorkerDiskFilling (<12% free, critical) is the one excluded critical: it was the
-            # only noisy one (17 pushes/7d), disk-guard is already reclaiming at that point, and it is the
-            # operators' to act on (the rule and its severity are unchanged; CIRunnerDiskCritical, <5% and
-            # documented as the paging CI-blackhole tier, stays on the phone).
+            # only noisy one (17 pushes/7d) and disk-guard is already reclaiming at that point. The dev-worker
+            # disk emergency still pages, as DevWorkerDiskCritical (<5%, dev-workers-rules.yaml), the same
+            # tier as CIRunnerDiskCritical (the documented CI-blackhole page).
             - receiver: ntfy
               matchers: ['severity = "critical"', 'alertname != "DevWorkerDiskFilling"']
               repeat_interval: 4h
-            # The warnings that page: a node down, a control-plane etcd member down (the CP disks are on the
-            # QNAP, ADR 0043), a user-facing service down, the drive-failure signal ADR 0042 says to act on,
-            # and the ntfy.sh budget guard. None fired in the 7 days to 2026-12-15.
+            # The warnings that page, by name, in four groups. None of them fired in the 7 days to
+            # 2026-12-15, so they cost the phone nothing in steady state. A new warning lands on ntfy-low
+            # until it is added here. Something down: a node, a control-plane etcd member (the CP disks are
+            # on the QNAP, ADR 0043), a user-facing service.
             - receiver: ntfy
-              matchers: ['alertname =~ "KubeNodeNotReady|KubeNodeUnreachable|etcdMembersDown|GatusEndpointDown|ProxmoxNvmeMediaErrors|NtfyUpstreamBudgetHigh"']
+              matchers: ['severity = "warning"', 'alertname =~ "KubeNodeNotReady|KubeNodeUnreachable|etcdMembersDown|GatusEndpointDown"']
+              repeat_interval: 4h
+            # Data at risk: the drive-failure signals ADR 0042 says to act on, and the backup legs whose
+            # staleness or failure is only a warning.
+            - receiver: ntfy
+              matchers: ['severity = "warning"', 'alertname =~ "ProxmoxNvmeMediaErrors|ProxmoxNvmeSmartMetricsStale|BackupOffsiteSyncStale|VeleroWeeklyBackupStale|CNPGBackupFailing|RelayBackupScheduleStale"']
+              repeat_interval: 4h
+            # Credentials used or held outside their path (the owner's to judge): Gitea standing and
+            # unexpected tokens, a retired OpenBao token back, the fleet-write client minted, a retired API
+            # key or the test bypass seen at the Strive edge.
+            - receiver: ntfy
+              matchers: ['severity = "warning"', 'alertname =~ "GiteaOrgAccountHasTokens|GiteaOwnerOAuthGrant|GiteaOwnerTokenStanding|GiteaWorkerBotUnexpectedToken|GiteaWorkerBotOutsideSlotList|OpenBaoRetiredProvisionerTokenPresent|GatekeeperFleetApplyTokenMinted|GatekeeperApiKeyUsed|StriveTestBypassFromEdge"']
+              repeat_interval: 4h
+            # Blind spots: the input of a critical alert has disappeared, so that alert cannot fire; and the
+            # ntfy.sh budget guard, the one thing that says the phone is about to stop hearing anything.
+            - receiver: ntfy
+              matchers: ['severity = "warning"', 'alertname =~ "VLLMContentProbeMissing|SpecPulseProvisioningSignalMissing|NtfyUpstreamBudgetHigh"']
               repeat_interval: 4h
         # Setting inhibit_rules REPLACES the chart's default list (Helm merges maps, not lists), so the
         # chart's four defaults are restated verbatim first; only the last rule is ours.
