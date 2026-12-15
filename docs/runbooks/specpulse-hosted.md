@@ -1435,7 +1435,10 @@ What it cannot see. Green means no repeated deferral was seen, not that enrollme
 every enrollment waits out its 30 s, and none if Alloy stops shipping the pod's logs. One or two deferrals in
 3 minutes stay under the threshold on purpose. One stuck enrollment writes 5 or 6 lines per 3 minutes, so it holds
 the probe red for as long as it is stuck. Loki down is reported by Gatus's own `Loki` endpoint (native alert, about
-3 minutes) and, after 10 minutes, by the stall alert too.
+3 minutes) and, after 10 minutes, by the stall alert too. As of 2026-12-15 no line from the app pod (`web`,
+`provision`, `prepare`) had reached Loki in 7 days, as expected of a stack that logs only on failure. So the app's own
+stream is unobserved: the test pod below proves the selector with a container of the same name in the same
+namespace, through the same per-node Alloy tail.
 
 Latency, from the rule and the live intervals (probe 30 s, Gatus scrape 60 s, rule evaluation 30 s, Alertmanager
 `group_wait: 30s` and `group_interval: 5m`):
