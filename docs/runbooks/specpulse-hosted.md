@@ -1102,7 +1102,10 @@ used on specpulse.chifor.me"). The workspace is `sp-1c3d4381c297bf3674e8a2b798ff
 `/data/workspaces/sp-1c3d4381c297bf3674e8a2b798ff3e5c`. The clone of the standalone's data left it with no GitHub
 token, no seat and no schedule. Nothing in this section restarts or rolls anything: a scheduled run is a fresh child
 process that reads the workspace's secrets and its seats file each time (`scheduler_process.py` sets
-`SPECPULSE_SEATS_FILE` and `SPECPULSE_SECRET_KEY` for it), and no manifest, Secret, env or image changed.
+`SPECPULSE_SEATS_FILE` and `SPECPULSE_SECRET_KEY` for it), and no manifest, Secret, env or image changed. The web
+process also reads the stored secrets on every signed-in page, so a restart is never needed, and it repairs nothing:
+a secret stored under the wrong key broke every signed-in page of the workspace until it was stored again ("Incident
+2026-12-15" below). Run the key check (below) after every secret write.
 
 **Why the operator set it, and not Settings.** The workspace is on the legacy (non-guided) path:
 - it has no `workspace_setup` row, because the clone predates migration 0023, and `connections.initialize` adds that
@@ -1118,7 +1121,7 @@ workspace subscription (`SP_ROUTER_ORIGIN`, an env change), never a fixed router
 
 | Value | Where in the workspace | Copy of | Fingerprint |
 |---|---|---|---|
-| GitHub token | the workspace's encrypted store, `secrets.github_token`, under the workspace key `key(root, "data:<realm>")` (`specpulse.hosted.registry`) | `github-token` | `310274` (sha256 `31027464953c…`, 93 characters, a fine-grained token) |
+| GitHub token | the workspace's encrypted store, `secrets.github_token`, under the gateway's workspace key `key(key(root, "workspaces"), "data:<realm>")` (`specpulse.hosted.registry.key`; `gateway.py` builds `Workspaces(path, key(root, "workspaces"))`, then `runtime.Workspaces.get`). Stored again under that key at 16:21Z; the 14:38Z write used `key(root, "data:<realm>")` (the incident below) | `github-token` | `310274` (sha256 `31027464953c…`, 93 characters, a fine-grained token) |
 | Router key | `<dir>/router-key`, a regular file, 0600, 10001:10001 | `router-key` (the `specpulse-app` router key) | `da0632` (sha256 `da063240bce6…`) |
 
 **A rotation must be repeated for the workspace.** The standalone stores its `github-token` again from the Secret
@@ -1155,14 +1158,18 @@ hosted poller recorded `scheduler_state` = (`0 6 * * 0`, `UTC`, since 14:38:56Z)
 
 **How it was set.** Each setting used the app's own mechanism. Each value moved only through a pipe from the
 standalone pod into the hosted `web` container, inside one shell, and only its fingerprint was printed. In the `web`
-container, the workspace key goes into that shell's environment, never into an argument:
+container, the workspace key goes into that shell's environment, never into an argument. **This is the corrected
+derivation, the gateway's two steps.** The one run at 14:38Z had `key(root, "data:" + realm)`, one step short, and
+caused the incident below. Once `cchifor/specpulse` #122 is deployed, use its `secret-set` for a first install (below)
+and derive nothing:
 
 ```sh
 R=sp-1c3d4381c297bf3674e8a2b798ff3e5c
 SPECPULSE_SECRET_KEY=$(python -c 'import sys
 from pathlib import Path
 from specpulse.hosted.registry import key
-sys.stdout.write(key(Path("/run/secrets/root").read_text(encoding="utf-8").strip().encode(), "data:" + sys.argv[1]).decode())' "$R")
+root = Path("/run/secrets/root").read_text(encoding="utf-8").strip().encode()
+sys.stdout.write(key(key(root, "workspaces"), "data:" + sys.argv[1]).decode())' "$R")
 export SPECPULSE_SECRET_KEY
 ```
 
@@ -1175,7 +1182,9 @@ export SPECPULSE_SECRET_KEY
      passed.
 2. **The token:** the standalone's `github_token`, decrypted from its database (read-only), piped into
    `specpulse secret set github_token --value-file /dev/stdin --db <dir>/app.db`. This is the command the
-   standalone's `github-token` init container runs. It printed `stored github_token (310274)`.
+   standalone's `github-token` init container runs. It printed `stored github_token (310274)`, but under the
+   one-step key, and its check decrypted with that same key, so it passed. At 16:21Z the operator stored the row again
+   under the gateway key with `SecretStore.set` (the same fingerprint, `310274`).
 3. **The key, then the seats file.** `/run/specpulse/keys/router-key` of the standalone was piped into a new
    `<dir>/router-key`, created with `O_EXCL` and mode 0600. Then `seats.toml` was replaced atomically: a temporary
    file in the same directory, then `os.replace`. Key first, so no run can see `[router]` without its key. Check
@@ -1187,7 +1196,13 @@ export SPECPULSE_SECRET_KEY
    scheduled run is Sun 20 Dec, 06:00 (UTC)`.
 
 **Repeating a copy after a rotation:**
-- The token: step 2 again. `secret set` replaces the stored value.
+- The token: revoke the old token at GitHub first, then step 2 again with the corrected key above, then the key check
+  (below). `secret set` replaces the stored value, but the running web stops redacting the old one, so it must be
+  worthless by then. A workspace admin can instead replace it in Settings' credential form, which keeps the old value
+  redacted. `secret-set` from #122 does not rotate: it refuses to replace a readable value, for the same reason.
+- A first install with #122 deployed (no `github_token` row yet): pipe the value into
+  `K exec -i deploy/specpulse-hosted -c web -- python -m specpulse.hosted secret-set "$R" github_token`. It stores it
+  under the gateway's own key, prints only `stored github_token (<fingerprint>)`, and then runs the key check itself.
 - The key: write the new value to a temporary file in `<dir>` (0600), `os.replace` it over `router-key`, then run
   the step 3 check.
 - In both cases, compare the new fingerprint with the Secret's: the sha256 of the value, never the value.
@@ -1216,6 +1231,114 @@ connection replaces the seats-file seat, and a repository connection replaces th
 **Residual.** Hosted render-time redaction knows the stored secrets (the token, from step 2) and an `api-key` file,
 not `router-key`. The key is read only in a run's child process, and that process redacts its logs and the model's
 output with it.
+
+### The key check: run it after every secret write
+
+It decrypts every stored secret of the workspace under the gateway's key, read-only, and prints each one's name,
+fingerprint and state, never a value. Every row must print `readable`. One `UNREADABLE` row breaks every signed-in
+page of the workspace (the incident below). Store that secret again under the right key; a restart does not help.
+
+```sh
+R=sp-1c3d4381c297bf3674e8a2b798ff3e5c
+K exec -i deploy/specpulse-hosted -c web -- python - "$R" <<'EOF'
+import sys
+from contextlib import closing
+from pathlib import Path
+from specpulse.db import connect_read_only
+from specpulse.hosted.registry import key
+from specpulse.secrets import SecretStore, fingerprint
+realm = sys.argv[1]
+root = Path("/run/secrets/root").read_text(encoding="utf-8").strip().encode()
+store_key = key(key(root, "workspaces"), "data:" + realm)  # the gateway's two steps
+bad = 0
+with closing(connect_read_only(Path("/data/workspaces") / realm / "app.db")) as db:
+    store = SecretStore(db, store_key)
+    for name, stored in db.execute("SELECT name, fingerprint FROM secrets ORDER BY name").fetchall():
+        try:
+            ok = fingerprint(store.get(name)) == stored
+        except Exception:
+            ok = False
+        bad += not ok
+        print(name, stored, "readable" if ok else "UNREADABLE")
+sys.exit(1 if bad else 0)
+EOF
+```
+
+Once `cchifor/specpulse` #122 is deployed, the same check is
+`K exec deploy/specpulse-hosted -c web -- python -m specpulse.hosted secret-check "$R"`: each row's name, fingerprint
+and `readable`, `mismatch` or `unreadable`; exit 0 only when every row is readable. Both forms read the mounted
+`/run/secrets/root`, which must be the root the web process started with. An empty store proves nothing about the
+key.
+
+### Incident 2026-12-15: every signed-in page returned 500 (15:14Z to 16:21Z)
+
+**Timeline (UTC):**
+- 12:19:53: the last successful signed-in page load before the change.
+- ~14:38: step 2 stored `github_token` with `specpulse secret set`, under `key(root, "data:" + realm)`. The CLI ran in
+  a separate `python` process in the `web` container (`kubectl exec`); the web process kept running. Steps 3 and 4
+  followed: the router key file, `seats.toml`, then the schedule import. The poller recorded the schedule at 14:38:56.
+- 15:14:23: the first signed-in request after the change. `GET /`, just after a successful `/auth/callback` 303, and
+  `GET /favicon.ico` got Starlette's plain-text 500 (21 bytes, `Internal Server Error`). Every signed-in request
+  failed from then on. Signed-out pages (`/login`, `/auth/start`, `/auth/callback`) worked.
+- 16:16:45: the pod was deleted. The new process was Ready at 16:17:15, and signed-in pages still returned 500.
+- 16:21: the operator stored the row again under the gateway key, with `SecretStore.set` (fingerprint unchanged,
+  `310274`; the generation bump also invalidates any redaction cache). A full-stack in-process check (`hosted_app`,
+  with only `resolve` replaced) gave 200 for `/`, `/settings` and `/api/v1/bootstrap`.
+
+**Cause.** The two derivations differ. The gateway's workspace key is `key(key(root, "workspaces"), "data:" + realm)`:
+`gateway.py` builds `Workspaces(path, key(root, "workspaces"), ...)`, and `runtime.Workspaces.get` and its scheduler
+poller apply `key(self.root, "data:" + realm)`. The script applied `key(root, "data:" + realm)` to the raw root, so
+the row was encrypted under a key the web app does not have. Every signed-in render builds its redaction set with
+`render.protected()`, which decrypts every stored secret (`SecretStore.values()`), the 404 handler's included. That
+raised `cryptography.fernet.InvalidToken` for every signed-in page and API call. Redaction fails closed by design. The
+signed-out pages render with an empty redaction set, so they worked. The step 2 check, and the operator's first
+in-process test (it built `Workspaces(path, root, ...)` directly), used the same one-step key, so both passed.
+
+**Why nothing showed it.** `specpulse.hosted` calls `logging.disable(logging.CRITICAL)` and runs uvicorn with
+`log_config=None`, so the traceback was dropped: no line in the pod log. Reproduced locally with synthetic data
+(specpulse `be42f89`, the deployed source):
+
+```
+GET /
+  hosted/gateway.py:146 __call__          await target(scope, receive, send)
+  web/pages.py:92 index                   view = dashboard.dashboard_view(
+  web/dashboard.py:526 _chart             aria = redact(f"Completion by week, ...")
+  web/render.py:109 redact_text           return logredact.redact(text, protected(request))
+  web/render.py:96 protected              values.extend(state.secret_store_factory(conn).values())
+  secrets.py:125 values                   return [self._fernet.decrypt(r[0]).decode("utf-8") for r in rows]
+cryptography.fernet.InvalidToken
+GET /favicon.ico (no route: the 404 handler)
+  web/app.py:228 http_error               render.redact_deep(exc.detail, lambda text: render.redact_text(request, text))
+  web/render.py:96 protected              (as above)
+cryptography.fernet.InvalidToken
+```
+
+**Fix:** the live fix was the 16:21Z store under the gateway key. The operator knew the row's history: the clone had
+left the workspace without a token, so the 14:38Z write was a first install and nothing earlier lost its redaction.
+The product fix is `cchifor/specpulse` #122 (open, not yet released or deployed):
+- `python -m specpulse.hosted secret-set REALM NAME`, value on stdin, stores a workspace secret under the gateway's
+  own key, so no key is derived by hand again. It installs a missing secret. It repairs a row like this one only when
+  it can prove that row was the workspace's first and only secret write (the sole row, `secret_generation` 1) and the
+  supplied value is the same. A cloned workspace may carry its source's generation counter, so here it may refuse.
+  It refuses a replacement, a guided workspace, a running analysis, and any store with a row the mounted key cannot
+  read. `secret-check REALM` is the key check.
+- The web writes one stderr line for each exception that escapes a request: `Request failed <ExceptionType> <route
+  template>` (or `unmatched`), never the message, path, query or workspace. Alloy ships it to Loki, like the
+  `Provisioning deferred` line; the probe for it is proposed under "Monitoring: stalled provisioning".
+Until #122 is deployed, use the corrected derivation and the key check above.
+
+**Lessons:**
+- After any out-of-band secret write, decrypt every row under the gateway's key (the key check).
+- A restart is not a diagnostic step for this app: the web keeps no per-process copy of the stored secrets.
+- Test an operator change through the full stack (`hosted_app`), not by building `Workspaces` by hand: the hand-built
+  test repeated the wrong derivation and passed.
+
+**What else could cause it again.** Any write to a workspace's `secrets` under a key other than the gateway's: a
+hand-derived `SPECPULSE_SECRET_KEY` for `specpulse secret set`, or a script calling `SecretStore` with such a key. A
+change of the `root` Secret does the same to every stored row at the web's next start; until then the running web
+keeps its startup root, while a key check or `secret-set` reads the new file. Changes to the seats file, the router
+key file or the schedule (`profile import`) do not touch the redaction set and cannot cause it. A run whose child
+process cannot decrypt the token fails that run only.
 
 ## Maintenance scale-down (how Flux is kept from undoing it)
 
@@ -1557,6 +1680,13 @@ alert merged, loaded, and seen to fire and to resolve).
 - `GatusEndpointDown` excludes the exact pair (group `SpecPulse`, name `sp-deferred`), so a red probe pages once, by
   the stall alert. Both alerts reach ntfy through Alertmanager like every other rule; the probe has no native Gatus
   alert.
+
+**Proposed, not wired: failed requests.** Once `cchifor/specpulse` #122 is deployed, the web also writes
+`Request failed <ExceptionType> <route template>` for each exception that escapes a request (the 2026-12-15
+incident produced none of the lines above). The same mechanism fits: a second Gatus endpoint on
+`sum(count_over_time({namespace="specpulse-hosted",container="web"} |= "Request failed" [5m])) >= 1` and a warning
+rule on it. The line names the failing route template and exception type, so the triage starts from the alert. It is
+a separate change, made after the deploy, with the same fire-and-resolve test as `sp-deferred`.
 
 Why Gatus: the estate has no Loki ruler and Alloy's pipeline has no `stage.metrics`, and adding either is a
 cluster-wide change (Alloy is a DaemonSet). The probe needs neither: no Loki or Alloy restart, only a ConfigMap
