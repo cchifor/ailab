@@ -1600,8 +1600,11 @@ silenced: the page arriving is part of what is verified.
 5. Record the result here: the date, the start, firing, last-line and resolved times, the two counts of check (a), the
    result of check (b), and who ran it. Until that record exists, the Phase 4 gate is not met.
 
-**Result, 2026-12-15: PASS. The Phase 4 alert gate is met.** Run by the operator: the workstation session, Gitea
-account `workstation-bot`, kubectl context `admin@ai`.
+**Result, 2026-12-15: PASS on the server side; the owner's receipt of the page is still to be confirmed.** Run by the
+operator: the workstation session, Gitea account `workstation-bot`, kubectl context `admin@ai`. The alert fired,
+resolved and was published to the owner's ntfy topic (below). Whether the owner's subscribed device showed it is
+recorded here once the owner confirms; until then, delivery to the recipient is unverified. specpulse.ai went public
+at 11:52Z the same day, on the owner's instruction, without waiting for that confirmation.
 
 - Loaded: Flux applied `ee32406c` (the #2387 merge, 09:52:08Z), Gatus logged no config error, the probe read `1`, and
   both rules were listed `inactive` with health `ok`. The dry run passed with no Pod Security warning. The test pod
