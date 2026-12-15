@@ -34,7 +34,7 @@ spec:
       annotations:
         chifor.me/release: relay-0.23.0-release-189476
         chifor.me/source-commit: fedd4687362d3aacded633e9044544a0dbd94cf7
-        backup.velero.io/backup-volumes: data,dumps
+        backup.velero.io/backup-volumes: data,dumps,archive-backup
     spec:
       automountServiceAccountToken: false
       terminationGracePeriodSeconds: 45
@@ -689,6 +689,16 @@ spec:
         # Older images ignore it.
         - name: RELAY_AGENT_ARCHIVE_DIR
           value: /agent-archives
+        # Archive quotas (Relay server/config.ts agentArchiveSettings: whole bytes, parsed strictly). 24 GiB per
+        # environment and 48 GiB per tenant (the defaults are 12 and 24 GiB), so each of the two environments can hold
+        # its 24 GiB share; the free floor is the 2 GiB default, set explicitly. relay-agent-archives is 80Gi for these
+        # (storage.yaml): at 40Gi the hub's free-floor check would refuse new archives near 33 GiB, below the cap.
+        - name: RELAY_AGENT_ARCHIVE_ENVIRONMENT_MAX_BYTES
+          value: '25769803776'
+        - name: RELAY_AGENT_ARCHIVE_TENANT_MAX_BYTES
+          value: '51539607552'
+        - name: RELAY_AGENT_ARCHIVE_FREE_FLOOR_BYTES
+          value: '2147483648'
         securityContext:
           allowPrivilegeEscalation: false
           readOnlyRootFilesystem: true
@@ -758,9 +768,19 @@ spec:
           limits:
             cpu: 100m
             memory: 64Mi
+        # Velero copies these through this credential-free holder: the database generations and the matched
+        # archive set (relay-archive-backup, written by relay-postgres-dump; storage.yaml). Both read-only here.
+        # Both claims are ReadWriteOnce, and this pod holds them for its whole life, so their writer must run on
+        # this pod's node. That writer is relay-postgres-dump (backup.yaml; for the set, from the matched-set
+        # change on). Its required podAffinity to app=relay on kubernetes.io/hostname pins it here. Pods on one
+        # node share an RWO volume; a pod on another node would fail with Multi-Attach. While this pod is gone
+        # (a Recreate roll), the Job waits Pending.
         volumeMounts:
         - name: dumps
           mountPath: /dumps
+          readOnly: true
+        - name: archive-backup
+          mountPath: /archive-backup
           readOnly: true
       volumes:
       - name: data
@@ -777,6 +797,9 @@ spec:
       - name: dumps
         persistentVolumeClaim:
           claimName: relay-postgres-dumps
+      - name: archive-backup
+        persistentVolumeClaim:
+          claimName: relay-archive-backup
       - name: backup-scripts
         configMap:
           name: relay-backup-script
