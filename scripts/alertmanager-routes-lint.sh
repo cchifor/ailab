@@ -82,14 +82,14 @@ chmod 755 "$OUT_DIR"
 printf 'placeholder-not-a-credential\n' > "$OUT_DIR/password"
 
 # Cases: `<receiver> <label=value>...`, and `@receiver <name> <url> <username> <password_file>` (`-` for none);
-# comments and blank lines skipped. Each is checked for shape here, so a typo is an error rather than a case
-# amtool quietly reads some other way.
+# comments (from a `#` at the start or after whitespace) and blank lines skipped. Each is checked for shape
+# here, so a typo is an error rather than a case amtool quietly reads some other way.
 : > "$OUT_DIR/cases"
 : > "$LOG_DIR/receivers.expected"
 n=0
 while IFS= read -r raw || [ -n "$raw" ]; do
-  line="${raw%%#*}"
-  line="$(printf '%s' "$line" | tr -s ' \t' '  ' | sed 's/^ //; s/ $//')"
+  # A comment starts at a `#` that opens the line or follows whitespace, so a `#` inside a URL stays.
+  line="$(printf '%s' "$raw" | sed -E 's/(^|[[:space:]])#.*$//' | tr -s ' \t' '  ' | sed 's/^ //; s/ $//')"
   [ -n "$line" ] || continue
   if [[ "$line" == @receiver\ * ]]; then
     if ! [[ "$line" =~ ^@receiver\ [A-Za-z0-9_-]+\ [^\ ]+\ [^\ ]+\ [^\ ]+$ ]]; then

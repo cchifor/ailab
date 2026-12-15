@@ -1,7 +1,8 @@
 # Alertmanager routing cases for kube-prometheus-stack.yaml's alertmanager.config, run by
 # scripts/alertmanager-routes-lint.sh (CI: rules-lint) through `amtool config routes test`. Not a kustomize resource.
 #
-# One case per line: the receiver the label set must reach, then the labels. `#` starts a comment.
+# One case per line: the receiver the label set must reach, then the labels. A `#` at the start of a line
+# or after whitespace starts a comment (so a `#` inside a URL stays part of it).
 # The receivers: `ntfy` is topic ailab-alerts, the owner's phone. `ntfy-low` is topic ailab-alerts-low, the
 # operators' feed. `null` drops the alert. An alert is first-match: a case that lands on the wrong receiver fails CI.
 # Add a case when you add an alert to the phone routes. Add one too when an alert must stay off the phone.
