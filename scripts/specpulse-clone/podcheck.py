@@ -59,10 +59,11 @@ elif mode == "deploy0":
     print("deployment at 0")
 elif mode == "claims":
     allowed = None if args[0] == "-" else args[0]
-    users = [p["metadata"]["uid"] for p in doc["items"]
+    # every phase counts, conservatively: a finished pod (Succeeded/Failed) is named so the operator can delete it
+    users = [(p["metadata"]["uid"], p["metadata"]["name"], p.get("status", {}).get("phase")) for p in doc["items"]
              if any((v.get("persistentVolumeClaim") or {}).get("claimName") in CLAIMS for v in p["spec"].get("volumes", []))]
-    others = [u for u in users if u != allowed]
-    others and fail(f"{len(others)} other pod(s) mount the app's claims")
+    others = [f"{n} ({ph})" for u, n, ph in users if u != allowed]
+    others and fail(f"{len(others)} other pod(s) mount the app's claims: {', '.join(others)}")
     print(len(users))
 elif mode == "ready-new":
     items = doc["items"]

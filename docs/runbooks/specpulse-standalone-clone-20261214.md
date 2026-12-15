@@ -28,9 +28,9 @@ The source was only read. It keeps running, unchanged, as the owner's instance.
 | Step | Result |
 |---|---|
 | prerequisite | ailab#2375 put both sides on d1c8efb8 (specpulse 365ede0, migrations 0001..0022) |
-| `check` | migrations exact on both sides; source 1320 MiB with WAL; free space enough on both; source quiet; nobody mid-provisioning |
+| `check` | migrations exact on both sides; source 1320 MiB with WAL; free space enough on both (the script enforces 4× the source + 2 GiB on the target: staged, work, sanitized and smoke copies; the plan's step says 3×); source quiet; nobody mid-provisioning |
 | `snapshot` | `VACUUM INTO` 1,310,535,680 B in 12.6 s, source WAL 30 → 30 MiB; the finished copy quiet; digest `1f64d140…` |
-| `scan` | the source's credentials: the key, the session secret and its hex, the stored secret, the key file. Zero matches, physical or logical (zlib-inflated values included) |
+| `scan` | the source's credentials: the key, the session secret and its hex, the stored secret, the key file. Zero matches, physical or logical (zlib-inflated values included, but only up to 64 MiB each: see "The scan's 64 MiB cap" below) |
 | `transfer` | 64 s pod to pod; digest equal; source temp removed |
 | `precheck` | 142 schema objects equal to the workspace's, page size 4096, settings valid, foreign keys ok |
 | `pre-down` | old app pod recorded; nobody mid-provisioning |
@@ -47,6 +47,40 @@ The source was only read. It keeps running, unchanged, as the owner's instance.
 | `helper-down` | the helper deleted; the claims checked free again before #2381 merged |
 
 The window ran about 2 h 10 min, not the planned 35 min. Both Git PRs waited in the night CI queue, which had only the 8 local runners.
+The helper pod's 3 h `activeDeadlineSeconds` was never at risk: the helper was up only from `helper-up` to `helper-down`
+(about 4 min), and the long wait came after it, for the scale-up PR. A run whose helper must stay up across a PR's CI
+would need a longer deadline.
+
+## The scan's 64 MiB cap (found in review, closed 2026-12-15 ~01:36Z)
+
+`scan`'s logical pass inflated each zlib value only up to 64 MiB, and the byte pass cannot see inside compressed data. In
+the installed clone, 180,168 values are zlib. 5 of them inflate past 64 MiB: `validation_revisions.snapshot` for runs
+19–23, at 72,095,164 to 77,327,986 B. Their tails were not scanned on the night.
+
+Closed with the two read-only scripts in `scripts/specpulse-clone/`, which print ids, digests, booleans and sizes only:
+- `over-cap-rows.py`, in the hosted app's `web` container, listed the 5 values with the sha256 of their stored bytes.
+- `over-cap-scan.py`, in the source pod, where the credentials live and never left, found the same stored bytes in each
+  source row. It inflated each in full, with overlapping buffers, and searched it for the night's credential set plus
+  each key-file line on its own: `same stored bytes True`, `complete True` and `credential present False` for all 5.
+  The source's key file is a single line, so the whole-file needle was already the line needle.
+
+The recorded result stands: no source credential is in the clone. `clone.py` now inflates in full (`inflated_has`).
+
+## Changed after the run (review of the record PR; not executed)
+
+The committed tooling is the executed copy plus these fixes. The executed copy is commit `b5dc28bc`.
+- `clone.py`:
+  - inflation in full, 8 MiB at a time with overlap, in place of the 64 MiB cap;
+  - each line of a multi-line key file is also a needle, except PEM armour and comment lines.
+- `run.sh`:
+  - `CLONE_DIR` defaults to the script's own directory;
+  - a failed transfer or a digest mismatch removes the target's `staged.db`;
+  - `helper-up` needs `precheck` and `pre-down`'s records.
+- `podcheck.py`: `claims` names each other pod and its phase.
+
+`test_inflation.py` covers the new inflation on a synthetic database: a needle past 64 MiB, across an 8 MiB boundary, at
+the very end, absent, and in a value that is not zlib. Run it in a `python:3.12` container with
+`python -I scripts/specpulse-clone/test_inflation.py scripts/specpulse-clone`.
 
 ## After (app up)
 

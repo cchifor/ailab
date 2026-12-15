@@ -292,10 +292,32 @@ def present(path, needles):
     return False
 
 
+def inflated_has(v, needles, over):
+    """True if the zlib inflation of v contains a needle. Inflates in full, 8 MiB at a time, each buffer overlapping
+    the previous one by the longest needle less one byte. Not zlib (or corrupt past some output): only the output
+    read so far counts. Until 2026-12-15 this stopped at 64 MiB; see the record, "The scan's 64 MiB cap"."""
+    d, data, tail = zlib.decompressobj(), v, b""
+    try:
+        while True:
+            out = d.decompress(data, 8 << 20)
+            data = d.unconsumed_tail
+            if not data:
+                out += d.flush()
+            buf = tail + out
+            if any(x in buf for x in needles):
+                return True
+            if not data:
+                return False
+            tail = buf[-over:] if over else b""
+    except zlib.error:
+        return False
+
+
 def logical_hits(c, needles):
-    """Values (any table, any column) containing a needle, as stored or after zlib inflation (bounded at 64 MiB), the
+    """Values (any table, any column) containing a needle, as stored or after zlib inflation (in full), the
     application's only compression. Covers values split across overflow pages, which a byte scan can miss."""
     hits = 0
+    over = max(len(x) for x in needles) - 1
     for t in tables(c):
         cols = [r[1] for r in c.execute(f"pragma table_info({qi(t)})")]
         for row in c.execute(f"select {','.join(qi(x) for x in cols)} from {qi(t)}"):
@@ -306,13 +328,8 @@ def logical_hits(c, needles):
                 if any(x in b for x in needles):
                     hits += 1
                     continue
-                if isinstance(v, bytes) and len(v) > 2:
-                    try:
-                        out = zlib.decompressobj().decompress(v, 64 << 20)
-                    except zlib.error:
-                        continue
-                    if any(x in out for x in needles):
-                        hits += 1
+                if isinstance(v, bytes) and len(v) > 2 and inflated_has(v, needles, over):
+                    hits += 1
     return hits
 
 
@@ -323,16 +340,24 @@ def cmd_scan(snapshot):
     real_file(snapshot)
     values, labels, short = [], {}, 0
 
-    def add(label, v):
+    def add(label, v, strict=True):
         nonlocal short
         v = (v or "").strip()
         if not v:
             return
         if len(v) < MIN_SECRET:
-            short += 1
+            short += strict
             return
         values.append(v.encode())
         labels[label] = labels.get(label, 0) + 1
+
+    def add_file(text):
+        """The whole file, and each line of a multi-line one on its own (a key copied without the rest of its file).
+        PEM armour and comment lines are not credentials; a short line is skipped, not refused."""
+        add("key-file", text)
+        body = [x.strip() for x in text.splitlines() if x.strip()]
+        for x in body if len(body) > 1 else []:
+            x.startswith(("-----", "#")) or add("key-file-line", x, strict=False)
 
     key = os.environ.get("SPECPULSE_SECRET_KEY")
     session = os.environ.get("SPECPULSE_SESSION_SECRET")
@@ -345,9 +370,9 @@ def cmd_scan(snapshot):
     for d in KEY_DIRS:
         for f in sorted(d.glob("*")) if d.is_dir() else []:
             if f.is_file() and f.suffix != ".toml":  # seats.toml is configuration (paths, names), not a credential
-                add("key-file", f.read_text(errors="replace"))
+                add_file(f.read_text(errors="replace"))
     if (DATA / "api-key").is_file():
-        add("key-file", (DATA / "api-key").read_text(errors="replace"))
+        add_file((DATA / "api-key").read_text(errors="replace"))
     short and refuse(f"{short} credential value(s) shorter than {MIN_SECRET}: not scanned, decide first")
     # the source keeps its GitHub token in the database and its router key in a file: a scan without both is no scan
     (labels.get("db-secret", 0) >= 1 and labels.get("key-file", 0) >= 1) or refuse(f"expected credentials not found: {labels}")

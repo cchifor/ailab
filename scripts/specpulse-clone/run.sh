@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Clone specpulse.chifor.me's database into the hosted kartra.com workspace. Plan:
 # plans/2026-12-14-specpulse-standalone-clone-plan.md; record: docs/runbooks/specpulse-standalone-clone-20261214.md.
-# Usage (a tools container with kubectl + python3, bash): STAMP=<YYYYmmddTHHMMSSZ> CLONE_DIR=<dir with these files,
-#   writable: step records go to $CLONE_DIR/run-$STAMP> bash $CLONE_DIR/run.sh <step>
-# On 2026-12-14 it ran from a scratch copy mounted at /s/sp3/clone (the default below).
+# Usage (a tools container with kubectl + python3, bash): STAMP=<YYYYmmddTHHMMSSZ> bash <dir>/run.sh <step>
+#   CLONE_DIR defaults to this script's own directory, which must be writable: step records go to $CLONE_DIR/run-$STAMP.
+#   On 2026-12-14 it ran from a scratch copy mounted at /s/sp3/clone.
 #   online (app up):    check | snapshot | scan | transfer | precheck | pre-down
 #   window (app at 0):  wait-down | helper-up | sanitize | smoke | install | status | rollback | helper-down
 #   after (app up):     wait-up | postcheck | cleanup | cleanup-source
@@ -12,7 +12,7 @@
 set -euo pipefail
 [[ "${STAMP:-}" =~ ^20[0-9]{6}T[0-9]{6}Z$ ]] || { echo "REFUSE STAMP must be YYYYmmddTHHMMSSZ" >&2; exit 2; }
 K=(kubectl --context admin@ai)
-D=${CLONE_DIR:-/s/sp3/clone}
+D=${CLONE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 R=$D/run-$STAMP
 REALM=sp-1c3d4381c297bf3674e8a2b798ff3e5c
 WS=/data/workspaces/$REALM
@@ -104,9 +104,11 @@ transfer)
   t0=$(date +%s)
   "${K[@]}" -n $NS_S exec "$SP" -c specpulse -- cat "$SNAP" \
     | "${K[@]}" -n $NS_T exec -i "$TP" -c web -- sh -c "umask 077 && cat > '$STAGE/staged.db'" \
-    || die "transfer stream failed: this STAMP's stage is spent; cleanup-source, then a new STAMP"
+    || { tgt rm "$STAGE/staged.db" || true
+         die "transfer stream failed: the partial staged.db is removed (check: no $STAGE/staged.db); this STAMP's stage is spent; cleanup-source, then a new STAMP"; }
   d1=$(tgt digest "$STAGE/staged.db"); hex64 "$d1" "target digest"
-  [ "$d1" = "$d0" ] || die "digest mismatch after transfer"
+  [ "$d1" = "$d0" ] || { tgt rm "$STAGE/staged.db" || true
+                         die "digest mismatch after transfer: staged.db removed (check: no $STAGE/staged.db); cleanup-source, then a new STAMP"; }
   echo "transferred in $(( $(date +%s) - t0 )) s, digest equal"
   record transfer-ok "$d0"
   src rm "$SNAP" || die "transfer recorded, but the source temp copy remains: run cleanup-source"
@@ -132,7 +134,8 @@ wait-down)
   exclusive -
   ;;
 helper-up)
-  need transfer-ok; exclusive -
+  need precheck-ok; [ -s "$R/old-uid" ] || die "pre-down has not run for this STAMP (wait-up needs its record)"
+  exclusive -
   n=$(kj -n $NS_T get pod --field-selector metadata.name=$HELPER | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["items"]))')
   [ "$n" = 0 ] || die "a helper pod already exists (helper-down, then helper-up)"
   "${K[@]}" apply -f "$D/helper.yaml" || die "helper apply"
