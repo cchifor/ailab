@@ -144,7 +144,9 @@ spec:
           # identical reads shared), #252 (workspace subscription setup), #256 (prepared journal write statements) and #254
           # (Status sections shown as their readings arrive; web assets served precompressed, br or gzip).
           # #252 is dormant here: its plugin loads only when WORKSPACE_SUBSCRIPTIONS_VERIFY_KEY is set, and this
-          # deployment sets neither of its two variables.
+          # deployment sets neither of its two variables. Setting it, directly or through a new envFrom, ACTIVATES a plugin
+          # that has never been staged or rolled here: that is an owner decision with its own runbook (llm-router ADR 0006),
+          # never a side effect of wiring a secret.
           # No storage change: SQLite stays at user_version 9 with the same tables. The backup label is unchanged, so the
           # init container only verifies the existing pre-route-lifecycle-20261214 snapshot.
           # Relay publication 191105; archive

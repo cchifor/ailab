@@ -183,7 +183,14 @@ downloaded receipt and readback are removed. The pod's `/tmp` copy was removed r
    - `ls /data` shows exactly one `router.sqlite-run-*`; the database has `user_version` 9 and the same 20 tables.
 4. The Status page serves the new bundle (`assets/index-CggH85tA.js`). Through the LAN edge
    (`curl --resolve <router host>:443:192.168.0.51`), `/assets/*` answers with `br` for `br` and `gzip` for `gzip`, and
-   the decoded bodies equal the identity body.
+   the decoded bodies equal the identity body. Then check that nothing between the client and the router serves a cached
+   compressed body to a client that did not ask for one. Right after the `br` and `gzip` requests, through the same
+   edge, send `/` (`index.html`, which is not content-hashed) and one asset twice:
+   - with NO `Accept-Encoding` header;
+   - with `Accept-Encoding: identity`.
+
+   Each must come back with no `Content-Encoding`, a `Content-Length` equal to the identity body's length, and the
+   identity body's bytes. Repeat the `br` request after them, and it must still be `br`.
 5. Time the Status reads again as in step 1. dev-worker-3's target is under 1 s.
 6. `validate-live`: the failing checks must be the set from step 1, or a subset of it.
 7. Watch the journal for 10 minutes.
@@ -195,6 +202,8 @@ downloaded receipt and readback are removed. The pod's `/tmp` copy was removed r
 - a `*.failed` storage line, or routes without `trackingSince`;
 - a configuration revision after the start that is not the step 1 value (the router writes none at start);
 - a compressed asset whose decoded body differs from the identity body, or a Status page that does not load;
+- through the edge, a request with no `Accept-Encoding`, or with `identity`, that gets a `Content-Encoding`, a
+  different length or different bytes than the identity body (a cache that ignores `Vary`);
 - the `validate-live` failing set is not equal to the step 1 set, and not a subset of it;
 - routed traffic errors on accounts that were serving before the roll: the Codex and Claude seats, the local qwen
   servers, and the OpenAI API keys.
