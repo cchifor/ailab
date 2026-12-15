@@ -549,3 +549,44 @@ data:
         conditions:
           - "[STATUS] == 200"
           - "[BODY] == ok"
+      # --- SpecPulse (hosted) ---------------------------------------------------------------------
+      # NOT AN UPTIME CHECK: a log-based sensor for stalled provisioning, read from Loki. The hosted
+      # stack's enrollment worker catches its own errors and keeps running, so readiness cannot see a
+      # stalled queue. Its one signal is the stderr line `Provisioning deferred <ExceptionType>` from
+      # the provision container, about one per 30 s per stuck enrollment. The estate has no Loki
+      # ruler and Alloy has no stage.metrics, so this probe turns the LogQL below into a 0/1 gauge,
+      # gatus_results_endpoint_success{group="SpecPulse",name="sp-deferred"}, which the existing
+      # scrape (servicemonitor.yaml) and Alertmanager path already carry. The design, the latency and
+      # the post-merge fire/resolve check: docs/runbooks/specpulse-hosted.md, "Monitoring: stalled
+      # provisioning".
+      #
+      # The query, URL-encoded in `url` (Gatus expands $VAR and ${VAR} in this file; the LogQL has no `$`):
+      #   sum(count_over_time({namespace="specpulse-hosted",container="provision"} |= "Provisioning deferred" [3m])) >= 3
+      # Loki's instant query answers an EMPTY vector unless 3 or more such lines landed in the last
+      # 3 minutes, so healthy is: success, a vector, no samples. Any other answer fails a condition
+      # (Loki down or 5xx, a 400 from a broken query, a timeout, a non-JSON body, another result
+      # type), so the probe fails closed. Green means "no repeated deferral seen", nothing more: there
+      # is no line while every enrollment waits out its 30 s, and none if Alloy stops shipping.
+      #
+      # VERIFIED 2026-12-15 against Gatus v5.38.0 (the image deployment.yaml pins, run locally):
+      # - live Loki (through loki-lan) answered this exact query string with
+      #   {"status":"success","data":{"resultType":"vector","result":[],...}}: all four conditions pass;
+      # - a namespace-wide `>= 0` query returned a 1-element vector: only the len() condition failed
+      #   (len 1). A malformed query got HTTP 400: all four failed;
+      # - against a mock: connection refused, timeout, 503, empty body, non-JSON, status "error",
+      #   resultType matrix or streams, and `result` null or missing all failed. len() of a null or
+      #   missing `result` resolves to "(INVALID)", which never equals 0.
+      #
+      # No native `alerts:` block. Paging is SpecPulseProvisioningStalled (for: 10m) and
+      # SpecPulseProvisioningSignalMissing in prometheusrule.yaml, and GatusEndpointDown excludes this
+      # name. Name and group are matched literally there: renaming either disarms the stall alert
+      # (the signal-missing alert then fires).
+      - name: sp-deferred
+        group: SpecPulse
+        url: "http://loki.monitoring.svc.cluster.local:3100/loki/api/v1/query?query=sum%28count_over_time%28%7Bnamespace%3D%22specpulse-hosted%22%2Ccontainer%3D%22provision%22%7D%20%7C%3D%20%22Provisioning%20deferred%22%20%5B3m%5D%29%29%20%3E%3D%203"
+        interval: 30s
+        conditions:
+          - "[STATUS] == 200"
+          - "[BODY].status == success"
+          - "[BODY].data.resultType == vector"
+          - "len([BODY].data.result) == 0"
