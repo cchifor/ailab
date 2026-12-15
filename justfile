@@ -395,6 +395,15 @@ sp-backup-upload stamp:
 sp-backup-readback stamp manifest_sha256:
     bash scripts/specpulse-backup.sh readback {{quote(stamp)}} {{quote(manifest_sha256)}}
 
+# One-off, with the owner present: the read-back's own READ-ONLY Drive authorization (one browser sign-in on the printed
+# http://127.0.0.1:53682/ link) plus the escrowed crypt values (SP_CRYPT_ESCROW), into ~/.sp-readback/rclone.conf, verified.
+sp-readback-auth:
+    bash scripts/specpulse-readback-auth.sh
+
+# Re-checks that config (it lists the decrypted backups; the scope is exactly drive.readonly). Every few months keeps it alive.
+sp-readback-auth-verify:
+    bash scripts/specpulse-readback-auth.sh verify
+
 # Restore drill into the isolated namespace. MANIFEST_SHA256 is the digest the owner recorded for this STAMP. Needs the key
 # on the clipboard and SP_SOPS_AGE_KEY (path of the estate age identity, read-only, network-disabled container). SP_SPOOL_MIB
 # (optional) overrides the decryptor spool size, which is otherwise derived from the largest artifact.

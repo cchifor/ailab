@@ -411,6 +411,9 @@ case "$cmd" in
             # (SP_RCLONE_CONF: Drive authorization and the crypt password/salt, ADR 0010), validated, then published by rename.
             [ $# -eq 2 ] || usage
             stamp="$1"; want="$2"; sp_valid_stamp "$stamp"; sp_valid_sha256 "$want"
+            # the config file itself: in a directory proved owner-only (not created or repaired here), outside the state
+            conf="$(sp_readback_conf "${SP_RCLONE_CONF:?set SP_RCLONE_CONF to the read-back config (just sp-readback-auth)}" "$STATE")" ||
+              exit 1
             acquire_run_lock || exit 1
             STAGING="$STATE/readback/.staging-$stamp-$RUN_ID"
             trap cleanup_run EXIT; trap 'exit 130' INT TERM HUP
@@ -418,8 +421,17 @@ case "$cmd" in
             [ ! -e "$dest" ] || { echo "FAIL readback-dir-exists" >&2; exit 1; }
             mkdir -m 700 "$STAGING" || { echo "FAIL readback-staging-exists" >&2; STAGING=""; exit 1; }
             STAGING_MADE="$STAGING"
-            run_rclone -v "$(sp_hostpath "${SP_RCLONE_CONF:?}"):/c/rclone.conf:ro" -v "$STATE_MOUNT/readback/.staging-$stamp-$RUN_ID:/out" "$RCLONE_IMAGE" -c \
-              "cp /c/rclone.conf /tmp/rc.conf && RCLONE_CONFIG=/tmp/rc.conf rclone copy gdrive-crypt:specpulse-backups/$stamp /out --immutable"
+            # The config is verified in the SAME container that downloads (`verify_conf.py copy`, scripts/specpulse-readback-auth:
+            # on its tmpfs copy, the shape scripts/specpulse-readback-auth.sh writes, a forced refresh, exactly drive.readonly
+            # under rclone's client), and the download uses that copy: whatever SP_RCLONE_CONF names, the cluster's config
+            # included, nothing is downloaded with a token that was not just checked. Only fixed codes are printed.
+            docker build -q -t "$SP_READBACK_IMAGE" "$(sp_hostpath "$HERE/specpulse-readback-auth")" >/dev/null ||
+              { echo "FAIL readback-verifier-image" >&2; exit 1; }
+            ensure_net
+            docker run "${HYGIENE[@]}" --network "$NET" -v "$(sp_hostpath "$conf"):/c/rclone.conf:ro" \
+              -v "$STATE_MOUNT/readback/.staging-$stamp-$RUN_ID:/out" --entrypoint python3 "$SP_READBACK_IMAGE" \
+              -I /opt/sp/verify_conf.py copy "$stamp" ||
+              { echo "FAIL readback-not-verified-or-not-downloaded (a FAIL line above says which)" >&2; exit 1; }
             got="$(ls -A "$STAGING" | LC_ALL=C sort | tr '\n' ' ')"
             [ "$got" = "COMPLETE control.age customers.age manifest.age pg.age " ] || { echo "FAIL readback-not-one-complete-generation" >&2; exit 1; }
             [ "$(sha256sum "$STAGING/manifest.age" | cut -d' ' -f1)" = "$want" ] || { echo "FAIL readback-manifest-digest" >&2; exit 1; }

@@ -2447,6 +2447,283 @@ class WrapperLibraryTests(unittest.TestCase):
         (tmp / "file").write_text("x")
         self.assertNotEqual(self.sh("sp_provision_state %s" % shlex_quote(str(tmp / "file" / "d"))).returncode, 0)
 
+    # ---- Windows hosts (Git Bash): the emulated mode is never proof; only the ACL proof (a PowerShell run) is. The proof itself
+    # needs real NTFS and is exercised by scripts/tests/specpulse-backup-acl-live.sh; here PATH stubs play Git Bash's uname and
+    # cygpath, a powershell.exe whose answer each case sets, and chmod, stat and mkdir that log every call: chmod does nothing
+    # (as on Git Bash's noacl mount) and stat reports mode 700 (a fake mode that must not be believed).
+    def _stubbed(self, names):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25win-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        b = tmp / "bin"
+        b.mkdir()
+        log = tmp / "calls"
+        log.write_text("")
+        bodies = {
+            "uname": '[ -n "${STUB_UNAME_FAIL:-}" ] && exit 1; printf "%s\\n" "${STUB_UNAME-MINGW64_NT-10.0-26100}"',
+            "cygpath": 'echo "cygpath $*" >> LOG; [ -n "${STUB_CYGPATH_FAIL:-}" ] && exit 1\n'
+                       'p="${!#}"; case "$1" in -au) printf "%s\\n" "$p" ;; -aw) printf "W:%s\\n" "$p" ;; *) exit 2 ;; esac',
+            "powershell.exe": 'echo "powershell SP_ACL_PATH=$SP_ACL_PATH SP_ACL_SUBDIRS=$SP_ACL_SUBDIRS" >> LOG\n'
+                              'if [ -n "${STUB_PS_CREATE:-}" ]; then d="${SP_ACL_PATH#W:}"; MKDIR -p "$d"\n'
+                              '  for s in $SP_ACL_SUBDIRS; do MKDIR -p "$d/$s"; done; fi\n'
+                              'printf "%b" "${STUB_PS_OUT-PASS\\r\\n}"; exit "${STUB_PS_RC:-0}"',
+            "chmod": 'echo "chmod $*" >> LOG; exit 0',
+            "stat": 'echo "stat $*" >> LOG\n'
+                    'case "$*" in "-f -c %T "*) [ -n "${STUB_FSTYPE_FAIL:-}" ] && exit 1\n'
+                    '  [ -n "${STUB_FSTYPE_AT:-}" ] && [ "${!#}" = "$STUB_FSTYPE_AT" ] && { echo v9fs; exit 0; }\n'
+                    '  printf "%s\\n" "$STUB_FSTYPE" ;;\n'
+                    '  "-c %a "*) [ -n "${STUB_MODE:-}" ] && { printf "%s\\n" "$STUB_MODE"; exit 0; }; exec STAT "$@" ;;\n'
+                    '  *) exec STAT "$@" ;; esac',
+            "mkdir": 'echo "mkdir $*" >> LOG; exec MKDIR "$@"',
+        }
+        for name in names:
+            body = bodies[name].replace("LOG", shlex_quote(str(log))).replace("MKDIR", shutil.which("mkdir"))
+            (b / name).write_text("#!/bin/bash\n" + body.replace("STAT", shutil.which("stat")) + "\n")
+            (b / name).chmod(0o755)
+        return tmp
+
+    def _provision(self, tmp, state=None, path_tail=None, **env):
+        state = state or tmp / "state"
+        e = {"PATH": "%s:%s" % (tmp / "bin", path_tail or os.environ["PATH"]), "STUB_PS_CREATE": "1", "STUB_MODE": "700"}
+        e.update(env)
+        res = self.sh("sp_provision_state %s" % shlex_quote(str(state)), e)
+        calls = (tmp / "calls").read_text().splitlines()
+        return res, calls, state
+
+    WIN = ("uname", "cygpath", "powershell.exe", "chmod", "stat", "mkdir")
+
+    def assertNoModeTools(self, calls):
+        self.assertEqual([c for c in calls if c.split()[0] in ("chmod", "stat", "mkdir")], [], "a mode tool ran on Windows")
+
+    def test_windows_state_is_accepted_only_when_the_acl_proof_passes(self):
+        for out in ("PASS\r\n", "PASS\n"):
+            tmp = self._stubbed(self.WIN)
+            res, calls, state = self._provision(tmp, STUB_PS_OUT=out)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            self.assertEqual(res.stdout, os.path.realpath(state))
+            self.assertEqual([c for c in calls if c.startswith("powershell")],
+                             ["powershell SP_ACL_PATH=W:%s SP_ACL_SUBDIRS=sets readback run" % state])
+            self.assertEqual([c for c in calls if c.startswith("cygpath")], ["cygpath -au %s" % state, "cygpath -aw %s" % state])
+            self.assertNoModeTools(calls)
+
+    def test_windows_fake_mode_700_is_refused_unless_the_acl_proof_passes(self):
+        cases = [  # (stdout, exit status, the refusal)
+            ("state-acl-inherits\r\n", 1, "state-acl-inherits"),
+            ("state-acl-other-principal\r\n", 1, "state-acl-other-principal"),
+            ("state-acl-not-the-owner-only-rule\r\n", 1, "state-acl-not-the-owner-only-rule"),
+            ("state-acl-descendant-other-principal\r\n", 1, "state-acl-descendant-other-principal"),
+            ("state-acl-reparse-point\r\n", 1, "state-acl-reparse-point"),
+            ("state-acl-unsupported-entry\r\n", 1, "state-acl-unsupported-entry"),
+            ("state-acl-descendant-unsupported-entry\r\n", 1, "state-acl-descendant-unsupported-entry"),
+            ("state-acl-null-dacl\r\n", 1, "state-acl-null-dacl"),
+            ("state-acl-path-not-canonical\r\n", 1, "state-acl-path-not-canonical"),
+            ("state-acl-descendant-ambiguous-name\r\n", 1, "state-acl-descendant-ambiguous-name"),
+            ("state-acl-inherits\r\n", 0, "state-acl-inherits"),     # a token is a refusal whatever the exit status
+            ("PASS\r\n", 1, "state-acl-unverifiable"),                # PASS with a failed exit is not a pass
+            ("PA\rSS\r\n", 0, "state-acl-unverifiable"),              # exactly PASS and one line end, nothing else
+            ("PASS\r\r\n", 0, "state-acl-unverifiable"),
+            ("PASS\r\n\n", 0, "state-acl-unverifiable"),              # a trailing blank line is not lost and not accepted
+            ("PASS\r\n\r\n", 0, "state-acl-unverifiable"),
+            ("\nPASS\r\n", 0, "state-acl-unverifiable"),
+            ("PASS", 0, "state-acl-unverifiable"),
+            ("PASS\r\nPASS\r\n", 0, "state-acl-unverifiable"),
+            ("WARNING: x\r\nPASS\r\n", 0, "state-acl-unverifiable"),
+            ("OK\r\n", 0, "state-acl-unverifiable"),
+            ("", 0, "state-acl-unverifiable"),
+            ("FAIL state-acl-x; rm -rf /\r\n", 1, "state-acl-unverifiable"),
+            # an unmodeled exception: its .NET type name is reported (no message); nothing else may ride along
+            ("state-acl-error (System.UnauthorizedAccessException)\r\n", 1,
+             "state-acl-error (System.UnauthorizedAccessException)"),
+            ("state-acl-error (System.Management.Automation.RuntimeException)\r\n", 1,
+             "state-acl-error (System.Management.Automation.RuntimeException)"),
+            ("state-acl-error (a b)\r\n", 1, "state-acl-unverifiable"),
+            ("state-acl-error (x); rm -rf /\r\n", 1, "state-acl-unverifiable"),
+            ("state-acl-error ()\r\n", 1, "state-acl-unverifiable"),
+            ("state-acl-inherits (System.X)\r\n", 1, "state-acl-unverifiable"),
+        ]
+        for out, rc, want in cases:
+            tmp = self._stubbed(self.WIN)
+            res, calls, state = self._provision(tmp, STUB_PS_OUT=out, STUB_PS_RC=str(rc))
+            self.assertNotEqual(res.returncode, 0, (out, rc))
+            self.assertIn("FAIL " + want, res.stderr, (out, rc))
+            self.assertEqual(res.stdout, "", (out, rc))
+            self.assertNoModeTools(calls)
+
+    def test_windows_without_powershell_cygpath_or_a_host_answer_refuses(self):
+        tmp = self._stubbed([n for n in self.WIN if n != "powershell.exe"])
+        res, calls, _ = self._provision(tmp, path_tail="/usr/bin:/bin")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("FAIL state-acl-unverifiable", res.stderr)
+        self.assertNoModeTools(calls)
+        tmp = self._stubbed(self.WIN)
+        res, calls, _ = self._provision(tmp, STUB_CYGPATH_FAIL="1")
+        self.assertIn("FAIL state-acl-path", res.stderr)
+        self.assertEqual([c for c in calls if c.startswith("powershell")], [])
+        # never a fall-through to mode checks: no answer, or a host that is neither Git Bash/MSYS2/Cygwin nor Linux (the fake
+        # 700 from the stat stub must not be read)
+        for env in ({"STUB_UNAME_FAIL": "1"}, {"STUB_UNAME": ""}, {"STUB_UNAME": "Windows_NT"}, {"STUB_UNAME": "Darwin"},
+                    {"STUB_UNAME": "FreeBSD"}, {"STUB_UNAME": "linux"}):
+            tmp = self._stubbed(self.WIN)
+            res, calls, state = self._provision(tmp, **env)
+            self.assertNotEqual(res.returncode, 0, env)
+            self.assertIn("FAIL state-host-unknown", res.stderr, env)
+            self.assertEqual(calls, [], env)
+            self.assertFalse(state.exists(), env)
+
+    def test_windows_a_dot_component_refuses_before_any_conversion(self):
+        # and a name ending in a dot or a space, which Win32 would read as another object
+        for path in ("{t}/x/../state", "{t}/./state", "{t}\\x\\..\\state", "C:\\Users\\u\\.\\state", "{t}/state/..",
+                     "{t}/state.", "{t}/x./state", "{t}/state ", "{t}/x /state", "C:\\Users\\u\\state.", "{t}\\x \\state"):
+            tmp = self._stubbed(self.WIN)
+            res, calls, _ = self._provision(tmp, state=path.format(t=tmp))
+            self.assertNotEqual(res.returncode, 0, path)
+            self.assertIn("FAIL state-acl-path", res.stderr, path)
+            self.assertEqual(calls, [], path)  # not even cygpath ran
+        # characters Git Bash maps to others on NTFS, and control characters: refused before PowerShell
+        for name in ("a:b", "a*b", "a?b", 'a"b', "a<b", "a>b", "a|b", "a\tb"):
+            tmp = self._stubbed(self.WIN)
+            res, calls, _ = self._provision(tmp, state=tmp / name)
+            self.assertIn("FAIL state-acl-path", res.stderr, name)
+            self.assertEqual([c for c in calls if c.startswith("powershell")], [], name)
+        tmp = self._stubbed(self.WIN)
+        res, _, _ = self._provision(tmp, state=tmp / ".sp-backup")  # a leading dot in a NAME is fine
+        self.assertEqual(res.returncode, 0, res.stderr)
+
+    def test_windows_a_link_on_the_path_refuses_before_the_proof(self):
+        tmp = self._stubbed(self.WIN)
+        (tmp / "real").mkdir()
+        (tmp / "link").symlink_to(tmp / "real")
+        for state in (tmp / "link", tmp / "link" / "state"):
+            res, calls, _ = self._provision(tmp, state=state)
+            self.assertNotEqual(res.returncode, 0, state)
+            self.assertIn("FAIL state-acl-reparse-point", res.stderr, state)
+            self.assertEqual([c for c in calls if c.startswith("powershell")], [], state)
+        self.assertEqual(list((tmp / "real").iterdir()), [])
+
+    def test_owner_only_dir_takes_only_plain_subdirectory_names(self):
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25sub-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        for bad in ("a b", "../x", "x/y", "", "A"):
+            res = self.sh("sp_owner_only_dir %s %s" % (shlex_quote(str(tmp / "d")), shlex_quote(bad)))
+            self.assertIn("FAIL state-bad-subdirectory", res.stderr, bad)
+            self.assertFalse((tmp / "d").exists(), bad)
+        res = self.sh("sp_owner_only_dir %s" % shlex_quote(str(tmp / "d")))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(oct((tmp / "d").stat().st_mode & 0o777), "0o700")
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the filesystem-type check is Linux-only")
+    def test_linux_state_on_a_filesystem_that_does_not_enforce_modes_is_refused_even_at_700(self):
+        for fstype in ("v9fs", "9p", "fuseblk", "fakeowner", "virtiofs", "vfat", "cifs", "UNKNOWN (0x794c7630)", ""):
+            tmp = self._stubbed(["stat"])
+            res, _, state = self._provision(tmp, STUB_FSTYPE=fstype, STUB_MODE="")
+            self.assertNotEqual(res.returncode, 0, fstype)
+            self.assertIn("FAIL state-mode-not-enforced-filesystem", res.stderr, fstype)
+            self.assertEqual(oct(state.stat().st_mode & 0o777), "0o700", fstype)  # the real mode was 700: still refused
+        tmp = self._stubbed(["stat"])
+        res, _, _ = self._provision(tmp, STUB_FSTYPE_FAIL="1", STUB_MODE="")
+        self.assertIn("FAIL state-mode-not-enforced-filesystem", res.stderr)
+        for fstype in ("ext2/ext3", "xfs", "btrfs", "tmpfs", "overlayfs"):
+            tmp = self._stubbed(["stat"])
+            res, _, _ = self._provision(tmp, STUB_FSTYPE=fstype, STUB_MODE="")
+            self.assertEqual(res.returncode, 0, (fstype, res.stderr))
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the per-directory checks are Linux-only")
+    def test_linux_each_subdirectory_is_checked_on_its_own(self):
+        # a subdirectory on a separate mount that does not enforce modes
+        tmp = self._stubbed(["stat"])
+        state = tmp / "state"
+        res, _, _ = self._provision(tmp, STUB_FSTYPE="ext4", STUB_FSTYPE_AT=str(state / "readback"), STUB_MODE="")
+        self.assertNotEqual(res.returncode, 0)
+        self.assertIn("FAIL state-mode-not-enforced-filesystem", res.stderr)
+        # a symlinked top or subdirectory: refused, and nothing is created or chmodded through it
+        for link_at in ("state", "state/sets"):
+            tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25link-"))
+            self.addCleanup(shutil.rmtree, tmp, True)
+            elsewhere = tmp / "elsewhere"
+            elsewhere.mkdir(mode=0o755)
+            elsewhere.chmod(0o755)
+            if link_at != "state":
+                (tmp / "state").mkdir(mode=0o700)
+            (tmp / link_at).symlink_to(elsewhere)
+            res = self.sh("sp_provision_state %s" % shlex_quote(str(tmp / "state")))
+            self.assertNotEqual(res.returncode, 0, link_at)
+            self.assertIn("FAIL state-symlink", res.stderr, link_at)
+            self.assertEqual(oct(elsewhere.stat().st_mode & 0o777), "0o755", link_at)
+            self.assertEqual(list(elsewhere.iterdir()), [], link_at)
+        # a symlinked top named with a trailing slash (`-L dir/` follows the link), a `..` or `.` component, the root
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25slash-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "elsewhere").mkdir(mode=0o755)
+        (tmp / "elsewhere").chmod(0o755)
+        (tmp / "state").symlink_to(tmp / "elsewhere")
+        for given, want in (("%s/state/" % tmp, "state-symlink"), ("%s/state//" % tmp, "state-symlink"),
+                            ("%s/x/../state" % tmp, "state-path"), ("%s/./state" % tmp, "state-path"), ("/", "state-path")):
+            res = self.sh("sp_provision_state %s" % shlex_quote(given))
+            self.assertNotEqual(res.returncode, 0, given)
+            self.assertIn("FAIL " + want, res.stderr, given)
+        self.assertEqual(oct((tmp / "elsewhere").stat().st_mode & 0o777), "0o755")
+        self.assertEqual(list((tmp / "elsewhere").iterdir()), [])
+        # a trailing slash on a real directory is fine, and the printed path is that directory
+        res = self.sh("sp_provision_state %s" % shlex_quote("%s/real/" % tmp))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        self.assertEqual(res.stdout, os.path.realpath(tmp / "real"))
+        # a subdirectory that is a file: refused
+        tmp = pathlib.Path(tempfile.mkdtemp(prefix="sp25sub2-"))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        (tmp / "state").mkdir(mode=0o700)
+        (tmp / "state" / "run").write_text("x")
+        res = self.sh("sp_provision_state %s" % shlex_quote(str(tmp / "state")))
+        self.assertIn("FAIL state-not-a-directory", res.stderr)
+        # every subdirectory's mode is repaired one by one
+        (tmp / "state" / "run").unlink()
+        for sub in ("sets", "readback"):  # created by the refused run; a wrong mode on each
+            (tmp / "state" / sub).chmod(0o755)
+        res = self.sh("sp_provision_state %s" % shlex_quote(str(tmp / "state")))
+        self.assertEqual(res.returncode, 0, res.stderr)
+        for sub in ("sets", "readback", "run"):
+            self.assertEqual(oct((tmp / "state" / sub).stat().st_mode & 0o777), "0o700", sub)
+
+    @unittest.skipUnless(sys.platform.startswith("linux"), "the Linux checks of the read-back config")
+    def test_the_readback_config_must_sit_owner_only_outside_the_state_and_nothing_is_repaired(self):
+        tmp = pathlib.Path(os.path.realpath(tempfile.mkdtemp(prefix="sp25rbconf-")))
+        self.addCleanup(shutil.rmtree, tmp, True)
+        state = tmp / "state"
+        state.mkdir(mode=0o700)
+        rb = tmp / "rb"
+        rb.mkdir(mode=0o700)
+        conf = rb / "rclone.conf"
+        conf.write_text("x")
+        conf.chmod(0o600)
+
+        def check(path, st=state):
+            return self.sh("sp_readback_conf %s %s" % (shlex_quote(str(path)), shlex_quote(str(st))))
+        res = check(conf)
+        self.assertEqual((res.returncode, res.stdout), (0, str(conf)), res.stderr)
+        conf.chmod(0o400)
+        self.assertEqual(check(conf).returncode, 0)
+        # a group- or world-readable file, a directory that is not 700 (and stays as it was), a link, a missing file
+        conf.chmod(0o640)
+        self.assertIn("FAIL readback-conf-not-owner-only", check(conf).stderr)
+        conf.chmod(0o600)
+        rb.chmod(0o750)
+        self.assertIn("FAIL state-not-owner-only", check(conf).stderr)
+        self.assertEqual(oct(rb.stat().st_mode & 0o777), "0o750")  # proved, never repaired
+        rb.chmod(0o700)
+        (rb / "link.conf").symlink_to(conf)
+        self.assertIn("FAIL readback-conf-missing", check(rb / "link.conf").stderr)
+        self.assertIn("FAIL readback-conf-missing", check(rb / "nope.conf").stderr)
+        self.assertFalse((tmp / "absent").exists())
+        self.assertIn("FAIL readback-conf-missing", check(tmp / "absent" / "rclone.conf").stderr)
+        self.assertFalse((tmp / "absent").exists())  # nothing created
+        # relative or Windows-form paths, and a config inside the state directory, by path or by an alias of it
+        self.assertIn("FAIL readback-conf-path", check("rb/rclone.conf").stderr)
+        self.assertIn("FAIL readback-conf-path", check("C:\\Users\\u\\rclone.conf").stderr)
+        inside = state / "rclone.conf"
+        inside.write_text("x")
+        inside.chmod(0o600)
+        self.assertIn("FAIL readback-dir-inside-the-state-directory", check(inside).stderr)
+        (tmp / "alias").symlink_to(state)
+        self.assertIn("FAIL readback-dir-inside-the-state-directory", check(inside, tmp / "alias").stderr)
+
     @unittest.skipUnless(have("git"), "git is not in the tooling image")
     def test_sops_records_come_from_the_applied_revisions_not_the_latest_change(self):
         import subprocess
