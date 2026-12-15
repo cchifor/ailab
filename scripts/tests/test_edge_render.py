@@ -444,7 +444,16 @@ class SpecpulseHosts(unittest.TestCase):
                 text = render.render_all(reg)
                 start = text.index("http://:8080 {")
                 tunnel = text[start:text.index("\n}\n", start)]
-                self.assertIn("specpulse-hosted", tunnel)  # served on the tunnel listener
+                # served on the tunnel listener: each host's own matcher, routing to its own backend
+                for matcher, target in (("handle @h_specpulse_ai {",
+                                         "reverse_proxy http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000 {"),
+                                        ("handle @h_specpulse_ai_auth {",
+                                         "reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {")):
+                    self.assertEqual(tunnel.count(matcher), 1, (matcher, force, default))
+                    block = tunnel[tunnel.index(matcher):]
+                    block = block[:block.index("\n\t\t}\n")]
+                    self.assertIn(target, block, (matcher, force, default))
+                    self.assertIn('header ?Cache-Control "no-store"', block, (matcher, force, default))
                 site = text[text.index("https://specpulse.ai:8443"):]
                 site = site[:site.index("\n}\n")]
                 self.assertEqual(site.count("respond @not_lan_or_cluster 403"), 2)  # never served to the WAN directly
