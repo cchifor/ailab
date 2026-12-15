@@ -1088,6 +1088,13 @@ the standalone's build, so its data can be cloned into the kartra.com workspace 
 The restore point was taken at 20:31Z, before the merge: `/data/.pre-roll-20261214-d1c8efb8`, one workspace, `ok` at
 `0020_validation_call_outcome`.
 
+2026-12-15: moved from `d1c8efb8` to `8f9983e2` (specpulse `be42f89`, #116 to #120, publish run 191266, migrations to
+0025), the same build as the standalone's at the same time. 0023 to 0025 are additive: new tables, and new columns
+with defaults. 0023 creates a setup row only for a new hosted workspace, so the kartra.com workspace keeps its
+configuration. Before the merge, with no run or job in progress, the restore point
+`/data/.pre-roll-20261215-8f9983e2` was taken: one workspace, `ok` at `0022_validation_sources`. Going back to
+`d1c8efb8` needs that workspace restored from it.
+
 ## Maintenance scale-down (how Flux is kept from undoing it)
 
 A `kubectl scale` is reverted by the next reconciliation. Do it in Git, in this order, each as its own reviewed commit
