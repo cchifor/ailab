@@ -7,6 +7,7 @@ pg_dump/restore and DB roles under the deployment's pinned container images.
 ArchiveSetTest drives archive-set.mjs, the matched archive set, against a real
 publish.mjs generation and fixture archive files in store/ready and store/trash.
 """
+import base64
 import gzip
 import hashlib
 import json
@@ -808,6 +809,73 @@ case "$1 $2" in
   *) echo "docker $*" >> LOGS/rejected.log; echo "fake docker: the dry run must not run $*" >&2; exit 1 ;;
 esac
 """
+# The drill's download, predicate and verdict section ("# Why a download failed" up to the PROVEN summary), sourced
+# with its tools stubbed: local_net prints the download script's lines from ROOT/results, sql and docker exec answer
+# every predicate, and the wrong-generation hub stops at once, with its refusal unless REFUSES=0. ROOT/calls logs them.
+DRILL_VERDICT_HARNESS = r"""set -euo pipefail
+UUID_RE='^[0-9a-f]{8}-([0-9a-f]{4}-){3}[0-9a-f]{12}$'
+TENANT=TENANT_ID GENERATION=fixture ADMIN_TOKEN=fixture NODE_IMAGE=node HUB=hub PG=pg infrastructure=1
+say() { printf '%s\n' "$*" >&2; }
+fail() { say "FAILED: $*"; exit 1; }
+inconclusive() { say "INCONCLUSIVE: $*"; exit 2; }
+local_net() { cat ROOT/results; }
+sql() { cat >/dev/null; echo sql >> ROOT/calls; echo 'pass|stub predicate|1'; }
+work() { echo "work $*" >> ROOT/calls; }
+start_hub() { echo "start_hub $*" >> ROOT/calls; }
+running() { return 1; }
+ready() { return 1; }
+docker() {
+  echo "docker $1" >> ROOT/calls
+  case $1 in
+    exec) cat >/dev/null; echo 1 ;;
+    inspect) echo 1 ;;
+    logs) if [ "$REFUSES" = 1 ]; then echo 'Recovery generation unavailable or unfenced'; fi ;;
+  esac
+}
+source ROOT/segment.sh
+echo "verdict: PROVEN"
+"""
+
+
+# A stand-in for the drill's networkless hub, in the same Node process tree as the download script, so it also runs
+# under test-relay-rollout-backup.py's networkless node wrapper (on the container's loopback). It signs in with
+# fixture-token and sets relay_session. Each archive's download answers ANSWERS[id] = {status, body (base64), cut}. A
+# cut sends the headers and the body's start, then drops the connection. Then it runs download.mjs with its arguments
+# and exits with its code.
+FIXTURE_HUB = r"""import { createServer } from 'node:http';
+import { spawn } from 'node:child_process';
+import { readFileSync } from 'node:fs';
+const [answersPath, script, ...args] = process.argv.slice(2);
+const answers = JSON.parse(readFileSync(answersPath, 'utf8'));
+const server = createServer((req, res) => {
+  const reply = (status, body, headers = {}) => {
+    res.writeHead(status, { 'content-length': body.length, ...headers });
+    res.end(body);
+  };
+  if (req.method === 'POST') {
+    let sent = '';
+    req.on('data', c => (sent += c));
+    req.on('end', () => req.url === '/api/auth/login' && JSON.parse(sent).token === 'fixture-token'
+      ? reply(200, Buffer.from('{"ok":true}'), { 'set-cookie': 'relay_session=fixture; Path=/; HttpOnly' })
+      : reply(401, Buffer.from('{"error":"Invalid sign-in token"}')));
+    return;
+  }
+  if (req.headers.cookie !== 'relay_session=fixture') return reply(401, Buffer.from('{"error":"Sign in required"}'));
+  // /api/clusters/agents/<worker>/archives/<id>/download
+  const answer = answers[req.url.split('/')[6]] ?? { status: 404, body: Buffer.from('{"error":"Not found"}').toString('base64') };
+  const body = Buffer.from(answer.body, 'base64');
+  if (!answer.cut) return reply(answer.status, body);
+  res.writeHead(answer.status, { 'content-length': body.length + 100000 });
+  res.write(body, () => res.socket.destroy());
+});
+server.listen(0, '127.0.0.1', () => {
+  const child = spawn(process.execPath, [script, ...args], {
+    env: { ...process.env, RELAY_ADMIN_TOKEN: 'fixture-token', DRILL_HUB_URL: 'http://127.0.0.1:' + server.address().port },
+    stdio: ['ignore', 'inherit', 'inherit'],
+  });
+  child.on('exit', code => process.exit(code ?? 1));
+});
+"""
 
 
 def kubectl_resources(script):
@@ -839,6 +907,118 @@ class DrillKubectlTest(unittest.TestCase):
         self.assertEqual(len(velero), 7)
         # And it flags the shape that broke: a bare kind after flags, inside a command substitution.
         self.assertEqual(kubectl_resources("""x=$(k -n velero get backup "$FROM_BACKUP" -o name)"""), [(1, "backup")])
+
+    def test_the_drill_hub_runs_with_the_live_saved_work_flag(self):
+        script = DRILL.read_text()
+        # Relay registers the Saved work and download routes only with RELAY_INFRASTRUCTURE_INSTALLATIONS=1 (main.ts,
+        # "if (workerRecovery)"). Without it every download was a 404 on 2026-12-15. The drill copies the live value.
+        loop = script[script.index("live_env=()"):script.index("start_hub() {")]
+        self.assertIn("for name in RELAY_INFRASTRUCTURE_INSTALLATIONS ", loop)
+        start_hub = script[script.index("start_hub() {"):script.index("ready() {")]
+        self.assertIn('${live_env[@]+"${live_env[@]}"}', start_hub)
+
+    def test_the_download_script_tries_every_archive_and_keeps_each_status(self):
+        root = Path(tempfile.mkdtemp(prefix="relay-drill-downloads-"))
+        self.addCleanup(shutil.rmtree, root)
+        tenant, other = str(uuid.uuid4()), str(uuid.uuid4())
+        good = gzip.compress(b"workspace " * 4096)
+        archives, answers, sums = [], {}, []
+        # (status, served body, recorded body, cut): a 404, a good archive, a wrong checksum, a transfer cut short after
+        # the headers, and a body that matches SHA256SUMS but is not gzip. Then one archive of another tenant.
+        cases = [(404, b'{"error":"Not found"}', good, False), (200, good, good, False), (200, good + b"x", good, False),
+                 (200, good[:100], good, True), (200, b"not gzip", b"not gzip", False), (200, good, good, False)]
+        for n, (status, served, recorded, cut) in enumerate(cases):
+            storage = str(uuid.uuid4())
+            row = {"tenant_id": other if n == 5 else tenant, "id": str(uuid.uuid4()), "worker_id": str(uuid.uuid4()),
+                   "environment_id": str(uuid.uuid4()), "storage_id": storage, "file": f"archives/{storage}.tar.gz",
+                   "sha256": hashlib.sha256(recorded).hexdigest(), "stream_bytes": str(len(b"workspace " * 4096)),
+                   "stream_sha256": hashlib.sha256(b"workspace " * 4096).hexdigest()}
+            if n == 1:
+                row["environment_id"] = None  # an empty field mid-line must not shift the ones after it
+            archives.append(row)
+            answers[row["id"]] = {"status": status, "body": base64.b64encode(served).decode(), "cut": cut}
+            sums.append(f"{row['sha256']}  {row['file']}")
+        (root / "archives.json").write_text(json.dumps({"archives": archives}))
+        (root / "SHA256SUMS").write_text("\n".join(sums) + "\n")
+        (root / "answers.json").write_text(json.dumps(answers))
+        (root / "hub.mjs").write_text(FIXTURE_HUB)
+        script = DRILL.read_text()
+        start = script.index("download.mjs\" <<'EOF'\n") + len("download.mjs\" <<'EOF'\n")
+        (root / "download.mjs").write_text(script[start:script.index("\nEOF\n", start) + 1])
+        # DUMP_ROOT tells test-relay-rollout-backup.py's node wrapper which directory to mount: ROOT.
+        result = subprocess.run([NODE, *(str(root / f) for f in ("hub.mjs", "answers.json", "download.mjs", "archives.json",
+                                                                 "SHA256SUMS")), tenant],
+                                capture_output=True, text=True, timeout=60, env={**os.environ, "DUMP_ROOT": str(root / "dumps")})
+        self.assertEqual(result.returncode, 0, result.stderr)
+        lines = [line.split("\x1f") for line in result.stdout.splitlines()]
+        self.assertTrue(all(len(f) == 8 for f in lines), lines)
+        self.assertEqual([(f[0], f[4], f[6]) for f in lines], [
+            (archives[0]["id"], "404", "not downloaded"),
+            (archives[1]["id"], "200", "ok"),
+            (archives[2]["id"], "200", "differs from SHA256SUMS"),
+            (archives[3]["id"], "200", "transfer failed"),
+            (archives[4]["id"], "200", "verify failed"),
+        ])
+        self.assertEqual(lines[0][5:], ["21", "not downloaded", '{"error":"Not found"}'])
+        self.assertEqual(lines[1][1:8], [archives[1]["worker_id"], "", archives[1]["storage_id"], "200", str(len(good)),
+                                        "ok", ""])
+        # The cut transfer keeps the hub's 200 and names the stage that failed, with the error.
+        self.assertTrue(lines[3][7], lines[3])
+
+    def run_download_verdict(self, rows, refuses=True):
+        """The drill's own download, predicate and verdict section, with its tools stubbed: rows are what the
+        download script printed. Returns (exit, stderr, calls)."""
+        root = Path(tempfile.mkdtemp(prefix="relay-drill-verdict-"))
+        self.addCleanup(shutil.rmtree, root)
+        script = DRILL.read_text()
+        (root / "segment.sh").write_text(script[script.index("# Why a download failed"):script.index("cat <<EOF\nPROVEN")])
+        (root / "results").write_text("".join("\x1f".join(r) + "\n" for r in rows))
+        harness = root / "harness.sh"
+        harness.write_text(DRILL_VERDICT_HARNESS.replace("ROOT", str(root)).replace("TENANT_ID", str(uuid.uuid4())))
+        result = subprocess.run(["bash", str(harness)], capture_output=True, text=True, timeout=60,
+                                env={**os.environ, "REFUSES": "1" if refuses else "0"})
+        calls = (root / "calls").read_text().splitlines() if (root / "calls").exists() else []
+        return result, calls
+
+    @staticmethod
+    def download_row(status, verdict, body=""):
+        """One line of download.mjs, as a list: id, worker, environment, storage, status, bytes, verdict, body."""
+        return [str(uuid.uuid4()) for _ in range(4)] + [status, "21", verdict, body]
+
+    def test_every_failed_download_gets_its_predicates_and_the_fence_check_runs_before_the_verdict(self):
+        rows = [self.download_row("404", "not downloaded", '{"error":"Not found"}'), self.download_row("200", "ok"),
+                self.download_row("200", "differs from SHA256SUMS")]
+        result, calls = self.run_download_verdict(rows)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        err = result.stderr
+        # Both failures are explained, the 200 that failed verification too, and the archive after the first failure
+        # was still counted.
+        self.assertEqual(err.count("route registered"), 2, err)
+        self.assertEqual(err.count("[pass] stub predicate: 1"), 2, err)
+        self.assertIn(f"Download {rows[1][0]}: HTTP 200, 21 bytes; matches SHA256SUMS and stream_sha256", err)
+        self.assertIn(f"Download {rows[2][0]}: HTTP 200, 21 bytes; differs from SHA256SUMS", err)
+        # The wrong-generation check ran before the verdict, and the verdict names the failures.
+        self.assertIn("start_hub hub-wrong /work/hub/run/wrong-generation.json", calls)
+        refused = err.index("A start with a wrong generation is refused")
+        self.assertLess(refused, err.index("FAILED: 2 of 3 Saved work downloads failed (predicates above)"))
+        self.assertNotIn("verdict: PROVEN", result.stdout)
+
+    def test_a_download_failure_outranks_an_inconclusive_fence_check_and_all_ok_is_proven(self):
+        result, _ = self.run_download_verdict([self.download_row("0", "request failed", "fetch failed")], refuses=False)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("FAILED: 1 of 1 Saved work downloads failed (predicates above); and the wrong-generation check was "
+                      "inconclusive: the hub with a wrong generation stopped (exit 1) without its refusal", result.stderr)
+        self.assertNotIn("INCONCLUSIVE:", result.stderr)
+        result, _ = self.run_download_verdict([self.download_row("200", "ok")], refuses=False)
+        self.assertEqual(result.returncode, 2, result.stderr)
+        self.assertIn("INCONCLUSIVE: the hub with a wrong generation stopped (exit 1) without its refusal", result.stderr)
+        no_environment = self.download_row("200", "ok")
+        no_environment[2] = ""
+        result, _ = self.run_download_verdict([self.download_row("200", "ok"), no_environment])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn("2 of 2 downloads match SHA256SUMS and stream_sha256", result.stderr)
+        self.assertIn("verdict: PROVEN", result.stdout)
+        self.assertNotIn("route registered", result.stderr)
 
     def dry_run(self, drill):
         root = Path(tempfile.mkdtemp(prefix="relay-drill-"))

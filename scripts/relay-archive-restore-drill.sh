@@ -13,7 +13,8 @@
 #   proven    every archives.json row is still ready after startup recovery and one retention sweep; each
 #             Saved work download matches SHA256SUMS and its gunzip SHA-256 equals stream_sha256; a start
 #             with a wrong generation stops with the hub's own refusal ("Recovery generation unavailable or
-#             unfenced").
+#             unfenced"). Every archive is tried, and a failed download is explained, predicate by predicate of
+#             the hub's download route, from the restored copy.
 #
 # Each step below is its own container. Docker's local driver unmounts a tmpfs volume, dropping its contents,
 # when the last container using it exits. So a networkless keeper container holds every tmpfs volume from its
@@ -152,8 +153,9 @@ DRY RUN: nothing was changed. With --execute this drill would:
   5. sha256sum -c the set and check its archive files' owner, mode and mtime; PostgreSQL 17.12 with the bootstrap
      roles; pg_restore as relay_migrator; per-table counts against the dump, ownership, grants and forced RLS;
   6. copy the archives to store/ready, migrate and bootstrap, fence with a fresh generation.json;
-  7. start the hub networkless (local auth), wait for one retention sweep, check every row is still
-     ready, download each archive and compare SHA256SUMS and stream_sha256;
+  7. start the hub networkless (local auth; the live hub's RELAY_INFRASTRUCTURE_INSTALLATIONS and archive
+     quotas), wait for one retention sweep, check every row is still ready, download EVERY archive and
+     compare SHA256SUMS and stream_sha256; explain each failed download, predicate by predicate;
   8. check a start with a wrong generation stops with the hub's refusal; remove every local container, volume
      and network.
 EOF
@@ -544,14 +546,21 @@ receipt=$(local_net -w /app "${hub_env[@]}" -e DATABASE_URL="postgres://relay_mi
 say "Fence receipt: $receipt"
 
 # ---------------------------------------------------------------- the hub, networkless
-quota_env=()
-for name in RELAY_AGENT_ARCHIVE_ENVIRONMENT_MAX_BYTES RELAY_AGENT_ARCHIVE_TENANT_MAX_BYTES RELAY_AGENT_ARCHIVE_FREE_FLOOR_BYTES; do
+# The live hub's own values for what Saved work depends on. RELAY_INFRASTRUCTURE_INSTALLATIONS=1 is what registers the
+# Saved work and archive download routes (Relay server/main.ts: workerRecovery, then agentArchiveAdminRoutes inside
+# "if (workerRecovery)"). Without it every download is the not-found handler's 404 {"error":"Not found"}, as the first
+# --execute run on 2026-12-15 found. The archive quotas keep retention's view of the store as in production.
+live_env=() infrastructure=""
+for name in RELAY_INFRASTRUCTURE_INSTALLATIONS RELAY_AGENT_ARCHIVE_ENVIRONMENT_MAX_BYTES RELAY_AGENT_ARCHIVE_TENANT_MAX_BYTES \
+  RELAY_AGENT_ARCHIVE_FREE_FLOOR_BYTES; do
   value=$(k -n relay get deploy relay -o jsonpath="{.spec.template.spec.containers[?(@.name==\"relay\")].env[?(@.name==\"$name\")].value}")
-  [[ -z $value ]] || quota_env+=(-e "$name=$value")
+  [[ -z $value ]] || live_env+=(-e "$name=$value")
+  [[ $name != RELAY_INFRASTRUCTURE_INSTALLATIONS ]] || infrastructure=$value
 done
+say "The hub runs with the live hub's RELAY_INFRASTRUCTURE_INSTALLATIONS=${infrastructure:-unset} and archive quotas, local auth, no network"
 start_hub() {
   docker run -d --name "$1" --network "container:$PG" --user 1000:1000 "${restricted[@]}" --tmpfs /tmp -v "$WORK:/work" -w /app \
-    "${hub_env[@]}" ${quota_env[@]+"${quota_env[@]}"} -e DATABASE_URL="postgres://relay_owner:$OWNER_PW@127.0.0.1:5432/relay" \
+    "${hub_env[@]}" ${live_env[@]+"${live_env[@]}"} -e DATABASE_URL="postgres://relay_owner:$OWNER_PW@127.0.0.1:5432/relay" \
     -e RELAY_AUTH_MODE=local -e RELAY_ADMIN_TOKEN="$ADMIN_TOKEN" -e RELAY_HOST=127.0.0.1 -e RELAY_PORT=8788 \
     -e RELAY_URL=http://127.0.0.1:8788 -e RELAY_AGENT_GIT_DIR=/work/hub/agent-git \
     -e RELAY_AGENT_ARCHIVE_DIR=/work/hub/agent-archives -e RELAY_RECOVERY_GENERATION_FILE="$2" \
@@ -585,59 +594,171 @@ read -r not_ready_count not_ready_rows <<<"$(tr '\n' ' ' <<<"$not_ready")"
 ((not_ready_count == 0)) || fail "$not_ready_count archives are no longer ready after recovery and a sweep: $not_ready_rows"
 say "All $READY archive rows are still ready after startup recovery and a retention sweep"
 work sh -c "cat > /work/hub/run/download.mjs" <<'EOF'
-// Sign in with the drill's local administrator token, then download every archive of the tenant and compare.
+// Sign in with the drill's local administrator token, as a restore's operator signs in as a tenant admin, then try
+// EVERY archive of the tenant. One line each, fields separated by \x1f (not whitespace to bash's read, so an empty
+// field stays in place): id, worker, environment, storage id, HTTP status (0 when no response arrived), bytes,
+// verdict ("ok" or why not) and, for an error, the start of the response body or the error.
 import { createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 const [manifestPath, sumsPath, tenant] = process.argv.slice(2);
-const base = 'http://127.0.0.1:8788';
+const base = process.env.DRILL_HUB_URL || 'http://127.0.0.1:8788';  // the URL is for test-relay-backup.py's fixture hub
 const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
 const sums = new Map(readFileSync(sumsPath, 'utf8').trim().split('\n').map(l => l.split('  ').reverse()));
+const flat = s => String(s ?? '').replace(/[\t\r\n\x1f]+/g, ' ').slice(0, 200);
 const login = await fetch(base + '/api/auth/login', {
   method: 'POST', headers: { 'content-type': 'application/json', origin: base },
   body: JSON.stringify({ token: process.env.RELAY_ADMIN_TOKEN }),
 });
-if (!login.ok) throw Error('Sign-in failed: HTTP ' + login.status);
+if (!login.ok) throw Error('Sign-in failed: HTTP ' + login.status + ' ' + flat(await login.text()));
 const cookie = login.headers.getSetCookie().map(c => c.split(';')[0]).find(c => c.startsWith('relay_session='));
 if (!cookie) throw Error('Sign-in set no relay_session cookie');
-let checked = 0;
 for (const a of manifest.archives.filter(x => x.tenant_id === tenant)) {
-  const r = await fetch(base + '/api/clusters/agents/' + a.worker_id + '/archives/' + a.id + '/download', { headers: { cookie } });
-  if (!r.ok) throw Error('Download ' + a.id + ': HTTP ' + r.status);
-  const body = Buffer.from(await r.arrayBuffer());
-  const sha = createHash('sha256').update(body).digest('hex');
-  if (sha !== sums.get(a.file) || sha !== a.sha256) throw Error('Download ' + a.id + ' differs from SHA256SUMS');
-  const stream = gunzipSync(body);
-  if (stream.length !== Number(a.stream_bytes) || createHash('sha256').update(stream).digest('hex') !== a.stream_sha256)
-    throw Error('Download ' + a.id + ': the gunzip stream differs from stream_sha256');
-  checked++;
+  let status = 0, bytes = 0, verdict = 'ok', detail = '', stage = 'request';
+  try {
+    const r = await fetch(base + '/api/clusters/agents/' + a.worker_id + '/archives/' + a.id + '/download', { headers: { cookie } });
+    // The status is the hub's answer as soon as its headers arrive: a transfer cut short still reports it.
+    status = r.status;
+    stage = 'transfer';
+    const body = Buffer.from(await r.arrayBuffer());
+    bytes = body.length;
+    stage = 'verify';
+    if (!r.ok) {
+      verdict = 'not downloaded';
+      detail = flat(body.toString('utf8', 0, 400));
+    } else {
+      const sha = createHash('sha256').update(body).digest('hex');
+      if (sha !== sums.get(a.file) || sha !== a.sha256) verdict = 'differs from SHA256SUMS';
+      else {
+        const stream = gunzipSync(body);
+        if (stream.length !== Number(a.stream_bytes) || createHash('sha256').update(stream).digest('hex') !== a.stream_sha256)
+          verdict = 'the gunzip stream differs from stream_sha256';
+      }
+    }
+  } catch (error) {
+    verdict = stage + ' failed';
+    detail = flat(error.cause?.message ? error.message + ': ' + error.cause.message : error.message);
+  }
+  console.log([a.id, a.worker_id, a.environment_id, a.storage_id, status, bytes, verdict, detail].map(flat).join('\x1f'));
 }
-if (!checked) throw Error('No archive of tenant ' + tenant + ' to download');
-console.log(checked);
 EOF
-downloads=$(local_net -e RELAY_ADMIN_TOKEN="$ADMIN_TOKEN" "$NODE_IMAGE" node /work/hub/run/download.mjs \
-  "/work/restore/$GENERATION/archives.json" "/work/restore/$GENERATION/SHA256SUMS" "$TENANT") || fail "a Saved work download failed"
-say "$downloads downloads match SHA256SUMS and stream_sha256"
+# Why a download failed: each predicate of the hub's download route, in the order the route meets them, checked
+# against the drill's hub and the restored copy, one row each. The route is Relay fedd4687 (the pinned image's
+# org.opencontainers.image.revision):
+#   server/main.ts 321/689/759     registered only when RELAY_INFRASTRUCTURE_INSTALLATIONS=1, else the not-found
+#                                  handler answers 404 {"error":"Not found"}
+#   server/auth.ts                 a signed-in caller (local mode: users.subject 'local:admin' in RELAY_TENANT_ID)
+#   authorized-transaction.ts      actorTenant: an unexpired session and an admin membership, under owner locks
+#   db.ts tenant()                 relay_app with relay.tenant_id = the caller's tenant (forced RLS)
+#   agent-archives/admin.ts 31/306 the archive row JOIN agent_archive_sessions USING (tenant, worker, environment),
+#                                  else 404 "Saved work not found"; deleted or expired 410; not ready 409
+#   agent-archives/store.ts        store/ready/<storage id>.tar.gz, else 410
+download_predicates() {
+  local id=$1 worker=$2 environment=$3 storage=$4 body=$5 value route=pass rls
+  for value in "$id" "$worker" "$environment" "$storage" "$TENANT"; do
+    [[ $value =~ $UUID_RE ]] || { say "    predicates skipped: not a UUID: $value"; return 0; }
+  done
+  [[ $infrastructure == 1 && $body != *'"error":"Not found"'* ]] || route=FAIL
+  say "    [$route] route registered (RELAY_INFRASTRUCTURE_INSTALLATIONS=${infrastructure:-unset}; the route's own 404 says Saved work not found)"
+  # Each docker below has its own stdin: the caller's loop reads the download results from its stdin.
+  { sql || say "    [FAIL] the predicate query failed (psql error above)"; } <<SQL |
+SELECT CASE WHEN coalesce(ok, false) THEN 'pass' ELSE 'FAIL' END || '|' || name || '|' || coalesce(value, 'none') FROM (
+  SELECT 1 AS n, 'caller local:admin has an admin membership in the tenant' AS name, count(*)::text AS value, count(*) = 1 AS ok
+    FROM users u JOIN memberships m ON m.user_id = u.id
+    WHERE u.subject = 'local:admin' AND m.tenant_id = '$TENANT' AND m.role = 'admin'
+  UNION ALL SELECT 2, 'caller has an unexpired login session in the tenant', count(*)::text, count(*) > 0
+    FROM sessions s JOIN users u ON u.id = s.user_id
+    WHERE u.subject = 'local:admin' AND s.tenant_id = '$TENANT' AND s.expires_at > now()
+  UNION ALL SELECT 3, 'archive row (tenant, worker, id)', count(*)::text, count(*) = 1
+    FROM agent_archives WHERE tenant_id = '$TENANT' AND worker_id = '$worker' AND id = '$id'
+  UNION ALL SELECT 4, 'agent_archive_sessions row on (tenant, worker, environment)', count(*)::text, count(*) = 1
+    FROM agent_archive_sessions WHERE tenant_id = '$TENANT' AND worker_id = '$worker' AND environment_id = '$environment'
+  UNION ALL SELECT 5, 'archive state ready', max(state::text), max(state::text) = 'ready'
+    FROM agent_archives WHERE id = '$id'
+  UNION ALL SELECT 6, 'session state not deleted', max(state::text), max(state::text) <> 'deleted'
+    FROM agent_archive_sessions WHERE tenant_id = '$TENANT' AND worker_id = '$worker' AND environment_id = '$environment'
+  UNION ALL SELECT 7, 'session unexpired', coalesce(max(expires_at)::text, 'no expiry'), max(expires_at) IS NULL OR max(expires_at) > now()
+    FROM agent_archive_sessions WHERE tenant_id = '$TENANT' AND worker_id = '$worker' AND environment_id = '$environment'
+) p ORDER BY n;
+SQL
+  while IFS='|' read -r verdict name value; do say "    [$verdict] $name: $value"; done
+  rls=$(docker exec -i "$PG" psql -XAtq -v ON_ERROR_STOP=1 -U relay_app -d relay <<SQL | tail -n 1
+BEGIN READ ONLY;
+SELECT set_config('relay.tenant_id', '$TENANT', true);
+SELECT count(*) FROM agent_archives a JOIN agent_archive_sessions s USING (tenant_id, worker_id, environment_id)
+  LEFT JOIN workers w ON w.tenant_id = a.tenant_id AND w.id = a.worker_id WHERE a.worker_id = '$worker' AND a.id = '$id';
+ROLLBACK;
+SQL
+  ) || rls=error
+  say "    [$([[ $rls == 1 ]] && echo pass || echo FAIL)] the route's query as relay_app with relay.tenant_id set (forced RLS): $rls rows"
+  if work test -f "/work/hub/agent-archives/store/ready/$storage.tar.gz" </dev/null; then
+    say "    [pass] store/ready/$storage.tar.gz present"
+  else
+    say "    [FAIL] store/ready/$storage.tar.gz present: missing"
+  fi
+}
+results=$(local_net -e RELAY_ADMIN_TOKEN="$ADMIN_TOKEN" "$NODE_IMAGE" node /work/hub/run/download.mjs \
+  "/work/restore/$GENERATION/archives.json" "/work/restore/$GENERATION/SHA256SUMS" "$TENANT") ||
+  fail "the download script stopped before trying the archives (sign-in or manifest; its error is above)"
+download_total=0 download_failures=0
+while IFS=$'\x1f' read -r id worker environment storage status bytes verdict body; do
+  [[ -n $id ]] || continue
+  download_total=$((download_total + 1))
+  if [[ $verdict == ok ]]; then
+    say "Download $id: HTTP $status, $bytes bytes; matches SHA256SUMS and stream_sha256"
+    continue
+  fi
+  download_failures=$((download_failures + 1))
+  say "Download $id: HTTP $status, $bytes bytes; $verdict${body:+; $body}"
+  # Every failed download, an HTTP 200 that fails verification included, is checked against the route's predicates.
+  download_predicates "$id" "$worker" "$environment" "$storage" "$body" || true
+done <<<"$results"
+((download_total > 0)) || fail "no archive of tenant $TENANT to download"
+say "$((download_total - download_failures)) of $download_total downloads match SHA256SUMS and stream_sha256"
 
 # ---------------------------------------------------------------- a wrong generation is refused
 # Proof is the hub's own refusal (restore-fence assertRecoveryGeneration), not merely a nonzero exit: a crash, a
 # database error or an OOM kill would also exit nonzero.
+# A failed download no longer ends the drill: this check still runs, and the verdict comes at the end (FAILED
+# outranks INCONCLUSIVE).
 REFUSAL='Recovery generation unavailable or unfenced'
+wrong_failed="" wrong_inconclusive=""
 docker stop -t 30 "$HUB" >/dev/null
 start_hub "$HUB-wrong" /work/hub/run/wrong-generation.json
 for _ in $(seq 30); do
   running "$HUB-wrong" || break
-  ready && fail "the hub started with a wrong generation"
+  if ready; then
+    wrong_failed="the hub started with a wrong generation"
+    break
+  fi
   sleep 2
 done
-running "$HUB-wrong" && fail "the hub with a wrong generation is still running after 60 s"
-wrong_exit=$(docker inspect -f '{{.State.ExitCode}}' "$HUB-wrong")
-((wrong_exit != 0)) || fail "the hub with a wrong generation exited 0"
-if ! docker logs "$HUB-wrong" 2>&1 | grep -qF "$REFUSAL"; then
-  docker logs --tail 20 "$HUB-wrong" >&2 2>&1 || true
-  inconclusive "the hub with a wrong generation stopped (exit $wrong_exit) without its refusal ($REFUSAL); log tail above"
+if [[ -z $wrong_failed ]] && running "$HUB-wrong"; then
+  wrong_failed="the hub with a wrong generation is still running after 60 s"
 fi
-say "A start with a wrong generation is refused (exit $wrong_exit): $REFUSAL"
+if [[ -z $wrong_failed ]]; then
+  wrong_exit=$(docker inspect -f '{{.State.ExitCode}}' "$HUB-wrong")
+  if ((wrong_exit == 0)); then
+    wrong_failed="the hub with a wrong generation exited 0"
+  elif docker logs "$HUB-wrong" 2>&1 | grep -qF "$REFUSAL"; then
+    say "A start with a wrong generation is refused (exit $wrong_exit): $REFUSAL"
+  else
+    docker logs --tail 20 "$HUB-wrong" >&2 2>&1 || true
+    wrong_inconclusive="the hub with a wrong generation stopped (exit $wrong_exit) without its refusal ($REFUSAL); log tail above"
+  fi
+fi
+[[ -z $wrong_failed ]] || say "Wrong generation: $wrong_failed"
+
+problems=()
+((download_failures == 0)) || problems+=("$download_failures of $download_total Saved work downloads failed (predicates above)")
+[[ -z $wrong_failed ]] || problems+=("$wrong_failed")
+if ((${#problems[@]})); then
+  # A FAILED run still says when the wrong-generation check was inconclusive rather than passed.
+  [[ -z $wrong_inconclusive ]] || problems+=("and the wrong-generation check was inconclusive: $wrong_inconclusive")
+  joined=$(printf '%s; ' "${problems[@]}")
+  fail "${joined%; }"
+fi
+[[ -z $wrong_inconclusive ]] || inconclusive "$wrong_inconclusive"
 
 cat <<EOF
 PROVEN: relay archive restore drill $ID
@@ -645,5 +766,6 @@ PROVEN: relay archive restore drill $ID
   set $GENERATION: $ROWS rows, $READY ready archives, tenants $TENANTS
   restore: sha256sum -c, uid 1000, 0600 and mtimes kept, row counts, ownership, $forced_rls forced-RLS tables, grants
   fence: $receipt
-  after startup recovery and a sweep: $READY of $READY ready; $downloads downloads verified; wrong generation refused
+  after startup recovery and a sweep: $READY of $READY ready; $download_total of $download_total downloads verified;
+  wrong generation refused
 EOF
