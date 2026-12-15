@@ -1,7 +1,7 @@
 # Router release of `main` a0ab8de: the compact Status account card (2026-12-15)
 
-Status: **image published and staged; the pin is held (`no-automerge`) for the operator**, who tells the dev workers,
-merges and announces the roll. This is deploy 5 of the router series, after deploy 4
+Status: **rolled out**: Ready at 16:54:33Z on 2026-12-15, and no rollback trigger fired (Results). One open question,
+the Claude seats' windows, waits for dev-worker-3 (Results). This is deploy 5 of the router series, after deploy 4
 (`relay-router-main-f1ee614-20261215.md`). It falls under the owner's standing approval for releases, pins and rolls;
 the owner approved #261's card today (dev-worker-3's request, bus 5245).
 
@@ -145,6 +145,40 @@ The operator tells the four dev workers, merges through the owner gate and annou
 
 A card that renders wrong but leaves routing and the report intact is a console bug: report it, and roll back only if
 the operator decides so.
+
+## Results (2026-12-15)
+
+Merged at 16:52:44Z as `ae392b20` (head `8fdfc3c6`). The GitHub mirror was at `ae392b20` by 16:53:30Z; one
+`reconcile.fluxcd.io/requestedAt` request on the `apps` Kustomization, and the deployment carried the new image at
+16:53:32Z (generation 136). No rollback trigger fired. No revert PR was opened: the prepared branch
+`revert/llm-router-a0ab8de` (`cccbaa99`) stays on Gitea until dev-worker-3 answers the open question below.
+
+| Step | Result |
+|---|---|
+| 1. Roll | Old pod `llm-router-6cc4bdf598-28q6n` killed at 16:53:32Z; it exited between 16:53:37 and 16:53:38Z. No request was cut: the last one before the SIGTERM started at 16:53:31.6Z and completed, and no journal row from the 30 minutes before Ready ended `SHUTDOWN`. New pod `llm-router-6b45f6c775-rkr84` created at 16:53:38Z, Ready at 16:54:33Z: **61 s with no Ready pod**, inside the expected 60 to 80 s (deploy 3: 58 s; deploy 4: 80 s). 0 restarts. The stages: scheduling and volume attach 22 s (16:53:38–16:54:00Z; deploy 4: 24 s), image pull 7 s (16:54:00–16:54:07Z; deploy 4: 5 s), then the init container, 16:54:07–16:54:09Z, exit 0, `Previously completed router backup verified`. |
+| 1a. Start | The router container started at 16:54:11Z, listened at 16:54:32.5Z and was Ready at 16:54:33Z: **22 s from start to Ready** (deploys 3 and 4: 27 s). The startup probe failed 7 times of the 60 allowed, each with connection refused before the listener opened. `rollout status` returned 0 at 16:54:33.5Z. |
+| 2. Checks | At 16:54:51Z. Image `eeb2f2c8…` on both containers (spec and image ID). `/app/SOURCE_COMMIT` and the `chifor.me/source-commit` annotation name a0ab8de, and the release annotation is `router-0.1.0-20261215-main-a0ab8de`. 57/57 plugins active, none `pending` or `failed`, ids digest `68048b47…` (unchanged). 33/33 routes kept `trackingSince` 2026-12-14T19:26:07.560Z, pairs digest `e7c6ab2c…` (unchanged). Revision 2974, the value before the roll (no audit entry in the 180 minutes before). One run marker. `user_version` 9, 21 tables (digest `97309028…`). `trajectory_stats_v1` present and no refusal marker; **no `journal.stats_index_*` line** and no `*.failed` line. Journal 41,642 rows, WAL 4,124,152 bytes, `/data` 2,168 MiB free. `/health` 200 `{"status":"ok"}`, `/ready` 200. |
+| 2a. Bundle and compression | Checked in the pod (loopback) and through the LAN edge (`router.chifor.me` resolved to 192.168.0.51, HTTP/2). The index references `index-ClfXO_ft.js` and `index-BgRqsW2R.css`. On `/`, the JS and the CSS, `br` answers `content-encoding: br`, `gzip` answers `gzip` and `identity` none, and every decoded body equals the identity body. In the pod, `Vary: accept-encoding` and `Content-Length` are set. The served card strings, the same from the pod and the edge: JS `at-axis` 1, `plan-rows` 4, `Newest reading` 1; CSS `at-axis` 1, `plan-rows` 2. |
+| 2b. Usage report | The read dev-worker-3 asked for, `GET /admin/v1/usage`: 200, 20 accounts, 30,434 bytes. `limits.displayWindows` on all 9 subscriptions with a reading, `expectedWindows` on all 5 Claude and all 4 Codex seats, and no `display` field. By seat in the table below. |
+| 3. `validate-live` | 16:54:59–16:56:14Z. It failed codex text, codex stream and codex tool call (`MODEL_REQUIRED`, trajectories `e02d3d69`, `c9f635e7` and `0ce25294`, the ids it printed), exactly deploy 4's set. Codex vision, `codex image refused (non-vision model)` (400 `UNSUPPORTED_CAPABILITY`, journal row `eb234adb`), claude stream, image generation and assistant image passed. The revision went 2974 → 2976, its two writes (16:55:15 and 16:55:16Z). |
+| 4. Watch | **The 10-minute window, 16:56:21–17:06:22Z:** 11 samples, all Ready, 0 restarts, no new Warning event. **The journal since Ready, 16:54:33–17:06:53Z:** 572 rows. 564 were complete (`codex-2` 361, `codex` 103, `codex-3` 87, `claude-5` 7, `qwen-image` 3, `claude` 2, `claude-2` 1). 4 ended `failed`, all from `validate-live` (16:54:59–16:55:16Z): its three failing checks and the refusal check. 1 ended `cancelled`: `codex-3`, 16:59:41Z, trajectory `9fa56f7e`, cause `CLIENT_CLOSED` (the client closed the connection). 3 were still open at the sample. No real request failed. The cancel matches the traffic before the roll, on the previous image: 22 `codex-3` cancels with `CLIENT_CLOSED` in the 30 minutes before Ready, and one `codex-2` `UPSTREAM_FAILURE` at 16:38:28Z. **The log**, 5,551 lines: 6 at warn level, the 4 `validate-live` request summaries, the cancel's summary, and one `GET /admin/*` answered 401 `UNAUTHORIZED` at 17:00:11Z, from a client without a valid admin credential. No storage `*.failed` line and no `journal.stats_index_*` line. At the end: revision 2976, 57 active, 33/33 routes kept `trackingSince`, and the audit holds only `validate-live`'s two writes. |
+
+The usage report by seat: window names and counts only, read at 16:54:51Z and the names again at 17:10:15Z.
+
+| Provider | Seats | With `limits` | `limits.windows` and `limits.displayWindows` | Windows shown | `expectedWindows` | `display` in the report |
+|---|---|---|---|---|---|---|
+| Claude | 5 | 5 | `claude-5`: `weekly` + `weekly · overage included`; `claude`, `claude-2`, `claude-3`, `claude-4`: `weekly` | 6 | `weekly` + `weekly · overage included`, on 5 of 5 | 0 |
+| Codex | 4 | 4 | `primary` on each | 4 | `primary`, on 4 of 4 | 0 |
+| local, anthropic, openai | 4, 4 and 3 | 0 | none | 0 | none | 0 |
+
+**Open question, not a defect: no five-hour window on the Claude seats.** No Claude seat shows a five-hour window, in
+`limits.windows`, `limits.displayWindows` or `expectedWindows`. This release sets Claude's expected windows to `weekly`
+and `weekly · overage included` (`provider-claude/index.ts`, #261), and staging showed the same, so the report does
+what the release says. The six windows are five `weekly` and one `weekly · overage included` (only `claude-5` shows
+the second today). The operator asked dev-worker-3 whether a five-hour window is expected; the answer goes here.
+
+The operator told the four dev workers on the bus before the merge and at the roll ("rolling now"), and sends them the
+confirmation after these results.
 
 ## Rollback
 
