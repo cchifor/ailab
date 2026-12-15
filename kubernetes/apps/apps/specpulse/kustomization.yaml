@@ -291,14 +291,19 @@ images:
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
   # The scheduler reads its schedule from the database. The schema 0022 and 0025 images support Vue and
   # operational.iteration_weeks. To switch to classic pages, remove SPECPULSE_UI below.
-  # be42f89 (#116 to #120) adds migrations 0023_workspace_connections, 0024_validation_scope and 0025_draft_refresh. All
-  # three are additive: new tables, and new columns with defaults. 0023 creates a setup row only for a NEW hosted
-  # workspace, so this installation keeps its configuration. The manifests are unchanged from 365ede0.
-  # Verified the registry digest for sha-be42f89a905d0fa41c2b9121bbaa7b055f50581b (publish run 191266).
-  # Rollback: an older build never runs on a newer schema. Prefer a forward fix. Going back to the schema 0022 image
-  # needs idle workers and the pre-upgrade copy that the `backup` init container writes to /data/backups at this roll,
-  # restored in maintenance. Preserve the current database and review later writes before any restore.
-  # Previous image from main 365ede0, publish run 190226, #115, schema 0022
+  # fa49a87 (#122) changes the hosted gateway only (operator secret commands, a failed-request line, a root mark). For
+  # this installation it moves two shared helpers and nothing else. No migration: the schema stays at 0025, and the
+  # manifests are unchanged from be42f89.
+  # Verified the registry digest and OCI revision for sha-fa49a87f74b00fb552eb2504b24e7cea4c6bf628 (publish run 192774).
+  # Rollback: re-pin the be42f89 image below. It runs schema 0025, so no restore is needed.
+  # Previous image from main be42f89, publish run 191266, #116 to #120, schema 0025
+  # sha256:8f9983e2d77b0ea2bbde60516b5daebdbd9b7d4d91e77785ecf7a33b8392bc13
+  #
+  # be42f89 added migrations 0023_workspace_connections, 0024_validation_scope and 0025_draft_refresh, all additive.
+  # Going back to the schema 0022 image needs idle workers and the pre-upgrade copy that the `backup` init container
+  # wrote to /data/backups at the be42f89 roll, restored in maintenance. Preserve the current database and review later
+  # writes before any restore.
+  # Schema 0022 image from main 365ede0, publish run 190226, #115
   # sha256:d1c8efb819e1b26042278c2d9a9bd5027d6fab412b9ed9a4ab690a3214952c8f
   #
   # Older schema 0022 image from main 2e90a8b, publish run 189525, #113 and #114
@@ -311,7 +316,7 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:8f9983e2d77b0ea2bbde60516b5daebdbd9b7d4d91e77785ecf7a33b8392bc13 # publish run 191266, main be42f89a905d0fa41c2b9121bbaa7b055f50581b, #116 to #120
+    digest: sha256:767733488a07dcfd792bdc519ef9fe972623ef30fd3282cba36a0c45f7b18982 # publish run 192774, main fa49a87f74b00fb552eb2504b24e7cea4c6bf628, #122
 patches:
   # Enable all built-in Vue pages with SPECPULSE_UI=all on the application container and keep its memory override.
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
