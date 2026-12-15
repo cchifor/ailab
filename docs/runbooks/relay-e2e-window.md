@@ -182,13 +182,63 @@ python scripts/relay-e2e-window.py add ailab-k8s-4 --slot 2 --restore-from <work
   the worker id, name, `running`, the repository's size and push times, and each session's state (`active` or
   `ended`) and times with its ready archives (id, reason, capture time, sizes). The hub lists only live
   repositories and `ready` archives, so the answer has no per-item state field beyond the session's. It never
-  prints download links, tokens or file contents; the archive and bundle downloads are not reachable.
+  prints download links, tokens or file contents. The git bundle download is not reachable; one archive is,
+  through `download-archive` (below).
 - `add --restore-from <worker>` is the ordinary Add agent with `restoreFrom {workerId}` in the body (Relay's
   "Continue in a new agent"; the agent name stays the pinned `pw-web-sNN`). The source must have ended. The hub
   refuses with 409 `restore_source_running`, `restore_source_starting`, `restore_nothing_saved` or 404
   `restore_source_not_found`; the output then has `failureCode` and rc is 1, and nothing is retried: wait for the
   source to end (see `stop`) rather than repeating the call. Its operation id includes the source worker, so a
   continue never replays a plain `add` of the same slot.
+
+## Download one agent archive (D0 stage 2 export)
+
+Durable sessions D0 stage 2: an administrator exports one of a test agent's workspace captures, and dev-worker-4
+restores it cold. Use this for that export only. Run it while a window is open, after `saved-work` has listed the
+archive:
+
+```sh
+python scripts/relay-e2e-window.py saved-work ailab-k8s-4                    # pick the archive id (a periodic capture)
+python scripts/relay-e2e-window.py download-archive ailab-k8s-4 <archive-id> --out <new file>
+#   -> {"archiveId": ..., "bytes": ..., "sha256": ..., "outcome": "verified"}
+```
+
+**The archive is sensitive.** It holds the agent's whole workspace, so treat it like a secret:
+- keep it at mode 0600. On a Windows workstation the mode bits do not control access, so keep FILE under your
+  own profile;
+- hand it over on the LAN only. Copy it into a 0700 directory on dev-worker-4
+  (`ssh c4@192.168.0.11 install -d -m 700 d0-restore`, then `scp <file> c4@192.168.0.11:d0-restore/`), and
+  check `sha256sum` there against the printed sha256;
+- delete it on both machines once the restore is done.
+
+What it does:
+- **The hub endpoint.** `GET /api/clusters/agents/<worker>/archives/<archive>/download` (Relay v0.23.0
+  `server/workers/clusters/agent-archives/admin.ts`). It needs an admin session, and allows one download per
+  admin and two across all admins (429 otherwise). It streams the sealed `.tar.gz` (`application/gzip`,
+  `Content-Length` = the archive's stored size) and sends no digest. The hub records the download in
+  `agent_git_access` (operation `archive-download`, with the outcome and bytes sent) and as the audit event
+  `cluster.agent.archive.download`, once Started and once Completed, Interrupted or Failed.
+- **Which archive.** Only one archive is downloaded, and only a `ready` archive on the pinned cluster of an agent
+  that relay-e2e-admin added (a window's test agent, by `cluster_start_jobs.actor_id`). It must also be in the
+  `saved-work` list. Anything else is refused (rc 2) before any request. The row comes from the hub's database
+  (read-only); the list from the API. Outside an open window it refuses with rc 7.
+- **The transfer.** The pinned container streams the archive in 1 MiB reads into a fresh, empty directory next
+  to FILE; that directory is its only writable mount. Nothing holds the whole archive in memory. It inflates the
+  stream as it arrives and checks four things against the hub: the byte count against `Content-Length` and the
+  listed stored size, and the tar size and sha256 against the row's `stream_bytes` and `stream_sha256` (sealing
+  verified those). The workstation then re-hashes the file.
+- **FILE.** It appears only after all of that passes, by a rename that never replaces a file, at mode 0600. A
+  truncated, oversized, corrupt or mismatched transfer leaves no FILE, and the partial file is deleted.
+  `--out` must be a new name in an existing directory: an existing file, directory or link is refused.
+- **Bounds.** The transfer may take at most 30 minutes, and must end 2 minutes before the window's deadline. At
+  least 4 minutes of the window must be left. Each read may stall for at most 60 s, and the hub itself cuts a
+  reader slower than 64 KiB/s. FILE's filesystem must have room for the archive.
+- **Output.** It prints only the archive id, the byte count, the sha256 of FILE (the `.tar.gz`) and the outcome:
+  no URL, cookie or content. Failure outcomes include `truncated`, `digest-mismatch`, `size-mismatch`,
+  `corrupt`, `not-listed`, `busy`, `refused` and `exists`.
+- **Rotation.** Three things end a download early: a newer capture that rotates the archive out, its expiry, and an
+  eviction. The hub cuts its readers first (v0.23.0 `seal.ts`, `retention.ts`). The outcome is then `truncated` and
+  no FILE is left. Download the newest capture, or `stop` the agent first; Stop keeps the saved work.
 
 ## The reaper (the backstop)
 
