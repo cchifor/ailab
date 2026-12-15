@@ -1267,8 +1267,9 @@ EOF
 Once `cchifor/specpulse` #122 is deployed, the same check is
 `K exec deploy/specpulse-hosted -c web -- python -m specpulse.hosted secret-check "$R"`: each row's name, fingerprint
 and `readable`, `mismatch` or `unreadable`; exit 0 only when every row is readable. Both forms read the mounted
-`/run/secrets/root`, which must be the root the web process started with. An empty store proves nothing about the
-key.
+`/run/secrets/root`, which must be the root the web process started with: a Secret volume is updated in place under
+a running pod. `secret-check` and `secret-set` check that themselves, against a mark the web records in its own
+`/tmp` at startup; the snippet above does not. An empty store proves nothing about the key.
 
 ### Incident 2026-12-15: every signed-in page returned 500 (15:14Z to 16:21Z)
 
@@ -1320,8 +1321,8 @@ The product fix is `cchifor/specpulse` #122 (open, not yet released or deployed)
   own key, so no key is derived by hand again. It installs a missing secret. It repairs a row like this one only when
   it can prove that row was the workspace's first and only secret write (the sole row, `secret_generation` 1) and the
   supplied value is the same. A cloned workspace may carry its source's generation counter, so here it may refuse.
-  It refuses a replacement, a guided workspace, a running analysis, and any store with a row the mounted key cannot
-  read. `secret-check REALM` is the key check.
+  It refuses a replacement, a guided workspace, a running analysis, any store with a row the key cannot read, and a
+  mounted root that differs from the one the running web started with. `secret-check REALM` is the key check.
 - The web writes one stderr line for each exception that escapes a request: `Request failed <ExceptionType> <route
   template>` (or `unmatched`), never the message, path, query or workspace. Alloy ships it to Loki, like the
   `Provisioning deferred` line; the probe for it is proposed under "Monitoring: stalled provisioning".
