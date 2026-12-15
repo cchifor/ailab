@@ -29,9 +29,10 @@ Two automation accounts, neither holding any Relay membership at rest (docs/runb
                                                                     while a window is open: ONE ready archive (an id
                                                                     saved-work lists) of an agent this window's admin
                                                                     added, streamed to a temp file beside FILE, verified
-                                                                    (size, and the hub row's tar sha256), then renamed
-                                                                    to FILE (never replacing one), mode 0600. Prints the
-                                                                    id, byte count, sha256 and outcome only
+                                                                    (size, and the hub row's tar sha256), set to 0600,
+                                                                    then published as FILE (never replacing one).
+                                                                    Prints the id, byte count, sha256 and outcome only.
+                                                                    Needs rootful Docker
     python scripts/relay-e2e-window.py stop CLUSTER WORKER [--wait-s N]
                                                                     while a window is open: the console's Stop (ends the
                                                                     agent, KEEPS its saved work; not revoke/remove)
@@ -134,10 +135,13 @@ NS = uuid.UUID("6f0c1a52-6a0e-4c1e-9f55-2c3f0e0e2e2e")  # operation ids derived 
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")  # relay-e2e-call.py takes the same
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 # download-archive: an archive is about 1 GB, which the LAN moves in well under a minute. 30 minutes allows >= 0.6
-# MB/s and is still inside the 45-minute window; the transfer must also end DOWNLOAD_MARGIN_S before the window does.
+# MB/s and is still inside the 45-minute window. The transfer stops at an ABSOLUTE time (--until, epoch seconds) fixed
+# when the window is checked: DOWNLOAD_MARGIN_S before the window's deadline, at most DOWNLOAD_S away. Setup time
+# (the database lookup, OpenBao, sign-in, the listing) comes out of the transfer's time, never out of the margin.
 DOWNLOAD_S = 1800  # relay-e2e-call.py DOWNLOAD_MAX_S
 DOWNLOAD_MARGIN_S = 120
-DOWNLOAD_MIN_S = 120  # less time than this left in the window: refused
+DOWNLOAD_MIN_S = 120  # less transfer time than this left when the container would start: refused
+LOGOUT_GRACE_S = 60  # the container may sign out this long after --until; then it is removed (< DOWNLOAD_MARGIN_S)
 FREE_MARGIN = 64 << 20  # free space FILE's filesystem must keep beyond the archive
 ARCHIVE_PART = "archive.part"  # relay-e2e-call.py DOWNLOAD_PART, in the fresh directory mounted at its OUT_DIR
 KCADM = (
@@ -741,21 +745,22 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
     return rc
 
 
-def window_left() -> float | None:
-    """Seconds until the open window's deadline, or None (logged) when no open window holds the Lease."""
+def window_end() -> float | None:
+    """The open window's deadline (epoch seconds: the Lease expiry, never past the holder's hard end less the
+    cleanup), or None (logged) when no open window holds the Lease."""
     holder, exp, _ = Lease(*lease_tools()).current()
     now = time.time()
     if not (holder.startswith("window-") and now < exp and now < holder_end(holder) - CLEANUP_S):
         log(f"refusing: no open window holds the Lease (holder {holder or None!r})")
         return None
-    return min(exp, holder_end(holder) - CLEANUP_S) - now
+    return min(exp, holder_end(holder) - CLEANUP_S)
 
 
 def in_window_call(*op: str) -> int:
     """One allowlisted relay-e2e-call.py call while a window is open: the Lease's holder is an open window before
     its deadline. It takes nothing; the window's own roles authorize the call, and its close removes every agent
     the admin added (by ID, from the database), these included."""
-    if window_left() is None:
+    if window_end() is None:
         return 7
     c = admin_creds()
     try:
@@ -771,13 +776,15 @@ def archive_rows(archive_id: str) -> list[dict]:
     """The hub's own rows for one archive id (read-only; the key is (tenant_id, id), so exactly one is expected): its
     worker and installation, state, the sealed file's size, and the size and sha256 of the uncompressed tar that
     sealing verified (the API states neither digest). And whether relay-e2e-admin added its agent: only a window's
-    test agent's archive may leave the hub this way."""
+    test agent's archive may leave the hub this way. adminUsers counts the users rows of the pinned subject: anything
+    but exactly 1 is refused (archive_refusal), and no scalar subquery can fail on a second row."""
     out = psql(
         "SELECT coalesce((SELECT json_agg(json_build_object('workerId', a.worker_id, 'installationId', "
         "a.installation_id, 'state', a.state, 'storedBytes', a.stored_bytes, 'streamBytes', a.stream_bytes, "
         "'streamSha256', a.stream_sha256, 'addedByAdmin', EXISTS (SELECT 1 FROM cluster_start_jobs j "
         "WHERE j.tenant_id = a.tenant_id AND j.worker_id = a.worker_id "
-        "AND j.actor_id = (SELECT id FROM users WHERE subject=:'subject')))) "
+        "AND j.actor_id IN (SELECT id FROM users WHERE subject=:'subject')), "
+        "'adminUsers', (SELECT count(*) FROM users WHERE subject=:'subject'))) "
         "FROM agent_archives a WHERE a.id = :'archive')::text, '[]')", archive=archive_id, subject=ADMIN_SUBJECT)
     rows = json.loads(out or "[]")
     return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
@@ -792,6 +799,8 @@ def archive_refusal(row: dict | None, cluster: str) -> str | None:
         return "no such archive"
     if row.get("installationId") != INSTALLATIONS[cluster]:
         return f"the archive is not {cluster}'s"
+    if row.get("adminUsers") != 1:
+        return f"the pinned admin subject matches {row.get('adminUsers')!r} users rows, not exactly 1"
     if row.get("addedByAdmin") is not True:
         return "the archive's agent was not added by relay-e2e-admin (only a window's test agent is exported)"
     if row.get("state") != "ready":
@@ -836,11 +845,14 @@ def verify_part(part: str, archive_id: str, row: dict, res: dict) -> str:
         return "mismatch"
     try:
         st = os.lstat(part)
+        if not stat.S_ISREG(st.st_mode):
+            return "not-a-file"
+        size, digest = sha256_file(part)
     except FileNotFoundError:
         return "missing"
-    if not stat.S_ISREG(st.st_mode):
-        return "not-a-file"
-    size, digest = sha256_file(part)
+    except OSError as e:  # e.g. PermissionError: a file the container wrote under another uid
+        log(f"cannot read the downloaded file ({type(e).__name__}); nothing published")
+        return "unreadable"
     if size != row["storedBytes"]:
         return "size-mismatch"
     if digest != res["sha256"]:
@@ -848,21 +860,51 @@ def verify_part(part: str, archive_id: str, row: dict, res: dict) -> str:
     return "verified"
 
 
-def place(part: str, dest: str) -> None:
-    """part -> dest, never replacing a file (FileExistsError)."""
-    if os.name == "nt":
-        os.rename(part, dest)  # Windows' rename never replaces an existing file
-        return
+def secure(part: str) -> bool:
+    """0600 on the private part file BEFORE it is published, verified where mode bits are the access control (POSIX;
+    on Windows os.chmod only clears the read-only flag)."""
     try:
-        os.link(part, dest)  # atomic, and refuses an existing name
-    except FileExistsError:
-        raise
-    except OSError:  # a filesystem without hard links: rename after a last check (a race this narrow is accepted)
-        if os.path.lexists(dest):
-            raise FileExistsError(dest)
+        os.chmod(part, 0o600)
+        return os.name == "nt" or stat.S_IMODE(os.lstat(part).st_mode) == 0o600
+    except OSError as e:
+        log(f"cannot set mode 0600 on the downloaded file ({type(e).__name__}); nothing published")
+        return False
+
+
+def place(part: str, dest: str) -> None:
+    """Publishes part as dest with a primitive that cannot replace a file: os.link on POSIX (EEXIST if dest exists),
+    os.rename on Windows (it never replaces). There is no fallback: any other failure raises and publishes nothing.
+    This is the last step that can fail; the part's own name is removed afterwards by _cleanup."""
+    if os.name == "nt":
         os.rename(part, dest)
-        return
-    os.unlink(part)
+    else:
+        os.link(part, dest)
+
+
+def docker_refusal() -> str | None:
+    """download-archive's container writes into a host directory as the caller (--user uid:gid). Under rootless Docker
+    or Podman that uid maps to a subordinate uid, which can neither write the 0700 directory nor hand the caller a
+    readable file: refused. A `docker info` that cannot say (Podman's has no SecurityOptions) is refused too."""
+    unknown = ("`docker info` did not report its security options: cannot confirm rootful Docker (rootless Docker "
+               "and Podman are not supported)")
+    try:
+        p = subprocess.run(["docker", "info", "--format", "{{json .SecurityOptions}}"], stdout=subprocess.PIPE,
+                           stderr=subprocess.PIPE, timeout=60)
+    except (OSError, subprocess.TimeoutExpired):
+        return unknown
+    if p.returncode != 0:
+        return unknown
+    try:
+        opts = json.loads(p.stdout.decode("utf-8", "replace").strip() or "null")
+    except ValueError:
+        return unknown
+    if opts is None:
+        opts = []
+    if not isinstance(opts, list):
+        return unknown
+    if any("rootless" in str(o) for o in opts):
+        return "Docker runs rootless: the container's uid would not be yours. Use rootful Docker"
+    return None
 
 
 def _cleanup(tmp: str, part: str) -> None:
@@ -879,65 +921,99 @@ def _cleanup(tmp: str, part: str) -> None:
 
 
 def download_archive(cluster: str, archive_id: str, out: str) -> int:
-    """One archive to FILE. The container streams it into a fresh directory beside FILE (its only writable mount);
-    FILE appears only after the transfer verified, by a rename that never replaces a file, and is mode 0600. Any
-    failure leaves no FILE and deletes the partial one. Prints the archive id, byte count, sha256 and outcome only."""
+    """One archive to FILE. The container streams it into a fresh directory beside FILE (its only writable mount).
+    FILE appears only after the transfer verified and the file is mode 0600, by a link (POSIX) or rename (Windows)
+    that never replaces a file; that publication is the last step that can fail. Any failure leaves no FILE and
+    deletes the partial one. Prints the archive id, byte count, sha256 and outcome only, once, on every path (an
+    exception included: outcome interrupted or failed, then it propagates)."""
     result = {"archiveId": archive_id, "bytes": None, "sha256": None, "outcome": "refused"}
-    left = window_left()
-    if left is None:
-        result["outcome"] = "no-window"
+    try:
+        return _download_archive(cluster, archive_id, out, result)
+    except BaseException as e:
+        result.update(sha256=None, outcome="interrupted" if isinstance(e, KeyboardInterrupt) else "failed")
+        raise
+    finally:
         emit(result)
+
+
+def _download_archive(cluster: str, archive_id: str, out: str, result: dict) -> int:
+    """download_archive's steps; they fill `result` and never print it."""
+    end = window_end()
+    if end is None:
+        result["outcome"] = "no-window"
         return 7
-    budget = int(min(DOWNLOAD_S, left - DOWNLOAD_MARGIN_S))
+    # The absolute cutoff, fixed now from the window's deadline: everything below comes out of the transfer's time.
+    until = int(min(end - DOWNLOAD_MARGIN_S, time.time() + DOWNLOAD_S))
+
+    def short() -> str | None:
+        left = until - time.time()
+        return None if left >= DOWNLOAD_MIN_S else \
+            f"{max(0, int(left))} s of transfer time left before the window's deadline less {DOWNLOAD_MARGIN_S} s " \
+            f"(at least {DOWNLOAD_MIN_S} s needed)"
+
+    def refuse(why: str) -> int:
+        log(f"refusing, nothing downloaded: {why}")
+        return 2
     dest = os.path.abspath(out)
-    why = None if budget >= DOWNLOAD_MIN_S else f"less than {DOWNLOAD_MIN_S + DOWNLOAD_MARGIN_S} s left in the window"
+    why = short()
     row = None
     if why is None:
         rows = archive_rows(archive_id)
         row = rows[0] if len(rows) == 1 else None
         why = ("more than one archive row has this id" if len(rows) > 1 else archive_refusal(row, cluster)) \
-            or out_refusal(out)
+            or out_refusal(out) or docker_refusal()
     if why is None and shutil.disk_usage(os.path.dirname(dest)).free < row["storedBytes"] + FREE_MARGIN:
         why = "not enough free space beside --out"
     if why is not None:
-        log(f"refusing, nothing downloaded: {why}")
-        emit(result)
-        return 2
+        return refuse(why)
     c = admin_creds()
+    why = short()  # the lookups above took time: re-check before the container starts
+    if why is not None:
+        c = None
+        return refuse(why)
     tmp = tempfile.mkdtemp(prefix=".relay-archive-", dir=os.path.dirname(dest))  # 0700 on POSIX
     part = os.path.join(tmp, ARCHIVE_PART)
     rc = 1
     try:
         try:
-            # the transfer ends DOWNLOAD_MARGIN_S before the deadline; sign-in, listing and logout get that margin
+            # The container stops the transfer at `until` and refuses to start it with < 60 s left after sign-in and
+            # the listing; this host removes it LOGOUT_GRACE_S after `until`, still inside the margin.
             crc, res = call(c["username"], c["password"], "download-archive", cluster, archive_id,
-                            "--tar-sha256", row["streamSha256"], "--deadline-s", str(budget),
-                            timeout=budget + DOWNLOAD_MARGIN_S, mount=tmp)
+                            "--tar-sha256", row["streamSha256"], "--until", str(until),
+                            timeout=max(1.0, until + LOGOUT_GRACE_S - time.time()), mount=tmp)
         finally:
             c = None
         outcome = res.get("outcome")
+        if outcome is None and str(res.get("error", "")).startswith("timed out"):
+            outcome = "timeout"  # call() removed the container at the host-side cutoff
         outcome = outcome if isinstance(outcome, str) and re.fullmatch(r"[a-z-]{1,32}", outcome) else "failed"
         got = res.get("bytes")
         result["bytes"] = got if isinstance(got, int) and not isinstance(got, bool) else None
-        if crc in (0, 4) and outcome == "verified":
+        if outcome == "verified" and crc not in (0, 4):
+            outcome = "failed"  # a report that says verified, from a run that did not end as one
+        if outcome == "verified":
             outcome = verify_part(part, archive_id, row, res)
-            if outcome == "verified":
-                try:
-                    place(part, dest)
-                except FileExistsError:
-                    outcome = "exists"
-                else:
-                    os.chmod(dest, 0o600)
-                    result["sha256"] = res["sha256"]
-                    rc = crc
-                    log("archive written (mode 0600). It is a whole agent workspace: hand it over on the LAN only, "
-                        "and delete it after the restore")
-                    if crc == 4:
-                        log("the hub session's logout was not confirmed; `close` deletes it")
+        if outcome == "verified" and not secure(part):
+            outcome = "chmod-failed"
+        if outcome == "verified":
+            try:
+                place(part, dest)  # the last step that can fail
+            except FileExistsError:
+                outcome = "exists"
+            except OSError as e:  # no atomic no-replace publication here: fail closed, nothing published
+                log(f"cannot publish FILE without risking a replace ({type(e).__name__}); nothing published")
+                outcome = "publish-failed"
+            else:
+                result["sha256"] = res["sha256"]
+                rc = crc
         result["outcome"] = outcome
-    finally:
+    finally:  # on Ctrl-C too: call() has removed the container, so nothing writes into tmp any more
         _cleanup(tmp, part)
-    emit(result)
+    if rc in (0, 4):
+        log("archive written (mode 0600). It is a whole agent workspace: hand it over on the LAN only, and delete it "
+            "after the restore")
+        if rc == 4:
+            log("the hub session's logout was not confirmed; `close` deletes it")
     return rc
 
 

@@ -220,22 +220,35 @@ What it does:
   `cluster.agent.archive.download`, once Started and once Completed, Interrupted or Failed.
 - **Which archive.** Only one archive is downloaded, and only a `ready` archive on the pinned cluster of an agent
   that relay-e2e-admin added (a window's test agent, by `cluster_start_jobs.actor_id`). It must also be in the
-  `saved-work` list. Anything else is refused (rc 2) before any request. The row comes from the hub's database
-  (read-only); the list from the API. Outside an open window it refuses with rc 7.
+  `saved-work` list. Anything else is refused (rc 2) before any request. That includes the pinned admin subject
+  matching anything other than exactly one `users` row. The row comes from the hub's database (read-only); the
+  list from the API. Outside an open window it refuses with rc 7.
+- **Rootful Docker only.** The container runs as your uid (`--user uid:gid`) so that the file it writes is yours.
+  Under rootless Docker or Podman that uid maps elsewhere, so it is refused (rc 2): `docker info` must report its
+  security options, without `rootless`. The workstation's Docker Desktop is rootful.
 - **The transfer.** The pinned container streams the archive in 1 MiB reads into a fresh, empty directory next
   to FILE; that directory is its only writable mount. Nothing holds the whole archive in memory. It inflates the
   stream as it arrives and checks four things against the hub: the byte count against `Content-Length` and the
   listed stored size, and the tar size and sha256 against the row's `stream_bytes` and `stream_sha256` (sealing
   verified those). The workstation then re-hashes the file.
-- **FILE.** It appears only after all of that passes, by a rename that never replaces a file, at mode 0600. A
-  truncated, oversized, corrupt or mismatched transfer leaves no FILE, and the partial file is deleted.
-  `--out` must be a new name in an existing directory: an existing file, directory or link is refused.
-- **Bounds.** The transfer may take at most 30 minutes, and must end 2 minutes before the window's deadline. At
-  least 4 minutes of the window must be left. Each read may stall for at most 60 s, and the hub itself cuts a
-  reader slower than 64 KiB/s. FILE's filesystem must have room for the archive.
-- **Output.** It prints only the archive id, the byte count, the sha256 of FILE (the `.tar.gz`) and the outcome:
-  no URL, cookie or content. Failure outcomes include `truncated`, `digest-mismatch`, `size-mismatch`,
-  `corrupt`, `not-listed`, `busy`, `refused` and `exists`.
+- **FILE.** The temp file is set to mode 0600, and the mode is checked, before FILE exists. Publication is the
+  last step that can fail: a hard link on Linux and macOS, a rename on Windows. Both refuse an existing name, so
+  they never replace a file. There is no fallback: a filesystem without hard links fails closed (`publish-failed`)
+  and leaves no FILE. A truncated, oversized, corrupt or mismatched transfer, or a file the workstation cannot
+  read back, leaves no FILE, and the partial file is deleted. `--out` must be a new name in an existing
+  directory: an existing file, directory or link is refused. A name that appears during the transfer is left
+  alone (`exists`).
+- **Bounds.** When it checks the Lease, it fixes an absolute cutoff: 2 minutes before the window's deadline, and
+  at most 30 minutes away. The database lookup, OpenBao, sign-in and the listing come out of the transfer's time,
+  never out of the 2 minutes. It refuses to start the container with less than 2 minutes of transfer time left.
+  The container refuses to send the request with less than 60 s left once it has listed (`too-late`). The
+  workstation removes the container 60 s after the cutoff, still a minute inside the window. Each read may stall
+  for at most 60 s, and the hub itself cuts a reader slower than 64 KiB/s. FILE's filesystem must have room for
+  the archive.
+- **Output.** It prints only the archive id, the byte count, the sha256 of FILE (the `.tar.gz`) and the outcome,
+  on every path: no URL, cookie or content. Failure outcomes include `truncated`, `timeout`, `too-late`,
+  `digest-mismatch`, `size-mismatch`, `corrupt`, `not-listed`, `busy`, `refused`, `exists`, `unreadable`,
+  `chmod-failed` and `publish-failed`.
 - **Rotation.** Three things end a download early: a newer capture that rotates the archive out, its expiry, and an
   eviction. The hub cuts its readers first (v0.23.0 `seal.ts`, `retention.ts`). The outcome is then `truncated` and
   no FILE is left. Download the newest capture, or `stop` the agent first; Stop keeps the saved work.

@@ -45,7 +45,7 @@ OPs (the allowlist; nothing else is reachable). The installation, channel and ag
                                         times. Ids, names, states, times and sizes only: never a download URL, token
                                         or file content (the git bundle download is not reachable from here; one
                                         archive is, through download-archive only)
-    download-archive CLUSTER ARCHIVE --tar-sha256 HEX --deadline-s N
+    download-archive CLUSTER ARCHIVE --tar-sha256 HEX --until EPOCH
                                         ONE ready archive that saved-work lists for the pinned installation (else
                                         nothing is requested): GET /api/clusters/agents/WORKER/archives/ARCHIVE/download
                                         (admin; v0.23.0 agent-archives/admin.ts), streamed in 1 MiB reads into
@@ -54,8 +54,11 @@ OPs (the allowlist; nothing else is reachable). The installation, channel and ag
                                         Content-Length = storedBytes) and no digest; its row's stream_sha256 is the
                                         sha256 of the uncompressed tar, so the stream is inflated as it arrives and
                                         checked against storedBytes, streamBytes and HEX (the caller reads it from the
-                                        row). Any failure deletes the file. Output: ids, byte counts, the file's sha256
-                                        and the outcome; never the URL, a cookie or content
+                                        row). EPOCH is the absolute time the transfer must end by (the caller derives
+                                        it from the window's deadline); with less than DOWNLOAD_MIN_START_S left after
+                                        sign-in and the listing nothing is requested. Any failure deletes the file.
+                                        Output: ids, byte counts, the file's sha256 and the outcome; never the URL, a
+                                        cookie or content
     stop-agent CLUSTER WORKER --operation-id UUID [--wait-s N]
                                         POST /api/clusters/agents/WORKER/stop {operationId}: the console's
                                         Agents > More > Stop (v0.22.2 web/src/clusters/clusters-api.ts clusterAgentAction
@@ -134,6 +137,8 @@ DOWNLOAD_PART = "archive.part"  # relay-e2e-window.py ARCHIVE_PART
 DOWNLOAD_CHUNK = 1 << 20  # one read, and the most one inflate step may produce: memory stays bounded
 DOWNLOAD_STALL_S = 60  # one socket read may wait this long (the hub itself cuts a reader below 64 KiB/s per 30 s)
 DOWNLOAD_MAX_S = 1800  # relay-e2e-window.py DOWNLOAD_S: the whole transfer, at most
+DOWNLOAD_MIN_START_S = 60  # less than this left before --until once signed in and listed: the GET is not sent
+CLOCK_SKEW_S = 60  # --until may lie this much further away than DOWNLOAD_MAX_S (host and container clocks)
 
 
 def _admin_call():
@@ -498,10 +503,11 @@ def _transfer(r, f, stored: int, stream: int, tar_sha256: str, deadline: float) 
     return "verified", n["got"], gz.hexdigest(), n["tar"]
 
 
-def download_archive(c, installation: str, archive_id: str, tar_sha256: str, deadline_s: int,
+def download_archive(c, installation: str, archive_id: str, tar_sha256: str, until: float,
                      out_dir: str = OUT_DIR) -> tuple[int, dict]:
-    """ONE archive the pinned installation lists, streamed to out_dir/DOWNLOAD_PART (O_EXCL, 0600). Nothing is
-    requested for an archive the listing does not show. Any outcome but 'verified' deletes the file."""
+    """ONE archive the pinned installation lists, streamed to out_dir/DOWNLOAD_PART (O_EXCL, 0600), ending by the
+    absolute time `until` (epoch seconds). Nothing is requested for an archive the listing does not show, nor with
+    less than DOWNLOAD_MIN_START_S left once the listing is done. Any outcome but 'verified' deletes the file."""
     out = {"op": "download-archive", "archiveId": archive_id}
     found, listing = find_archive(c, installation, archive_id)
     if found is None:
@@ -512,7 +518,12 @@ def download_archive(c, installation: str, archive_id: str, tar_sha256: str, dea
         out["outcome"] = "listing-malformed"
         return 1, out
     out.update(workerId=worker, storedBytes=stored, streamBytes=stream)
-    deadline = time.monotonic() + deadline_s
+    # Measured now, after sign-in and the listing: their time comes out of the transfer's, not the window's margin.
+    left = until - time.time()
+    if left < DOWNLOAD_MIN_START_S:
+        out["outcome"] = "too-late"
+        return 1, out
+    deadline = time.monotonic() + left
     part = os.path.join(out_dir, DOWNLOAD_PART)
     outcome, got, sha, tar_bytes = "write-failed", 0, None, 0
     try:
@@ -654,7 +665,8 @@ def main() -> int:
     a7.add_argument("cluster", choices=sorted(INSTALLATIONS))
     a7.add_argument("archive")
     a7.add_argument("--tar-sha256", required=True, help="the archive row's stream_sha256 (the uncompressed tar's)")
-    a7.add_argument("--deadline-s", type=int, default=DOWNLOAD_MAX_S)
+    a7.add_argument("--until", type=int, required=True, metavar="EPOCH",
+                    help="the absolute time (epoch seconds) the transfer must end by")
     a3 = sub.add_parser("slot-access")
     a3.add_argument("cluster", choices=sorted(INSTALLATIONS))
     a3.add_argument("slot", type=int, choices=list(AGENT_SLOTS))
@@ -688,8 +700,8 @@ def main() -> int:
     if a.op == "download-archive":
         if not SHA256_RE.match(a.tar_sha256):
             p.error("--tar-sha256 must be 64 lowercase hex digits")
-        if not 60 <= a.deadline_s <= DOWNLOAD_MAX_S:
-            p.error(f"--deadline-s must be 60..{DOWNLOAD_MAX_S}")
+        if not 0 < a.until - time.time() <= DOWNLOAD_MAX_S + CLOCK_SKEW_S:
+            p.error(f"--until must be in the next {DOWNLOAD_MAX_S + CLOCK_SKEW_S} s")
         if not os.path.isdir(OUT_DIR):
             p.error(f"download-archive writes only into {OUT_DIR}, which is not mounted")
     password = sys.stdin.readline().rstrip("\r\n")
@@ -715,7 +727,7 @@ def main() -> int:
         elif a.op == "saved-work":
             rc, out = saved_work(c, INSTALLATIONS[a.cluster])
         elif a.op == "download-archive":
-            rc, out = download_archive(c, INSTALLATIONS[a.cluster], a.archive, a.tar_sha256, a.deadline_s)
+            rc, out = download_archive(c, INSTALLATIONS[a.cluster], a.archive, a.tar_sha256, a.until)
         elif a.op == "stop-agent":
             rc, out = stop_agent(c, INSTALLATIONS[a.cluster], a.worker, a.operation_id, a.wait_s)
         elif a.op == "slot-access":

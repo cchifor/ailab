@@ -814,8 +814,8 @@ class DownloadCall(unittest.TestCase):
         hub = ArchiveHub(self.tar, self.gz if gz is None else gz, mode, listed)
         self.addCleanup(hub.close)
         client = self.c._admin_call().Client(hub.url)
-        rc, out = self.c.download_archive(client, K4, A1, tar_sha256 or hashlib.sha256(self.tar).hexdigest(), 60,
-                                          out_dir=self.out)
+        rc, out = self.c.download_archive(client, K4, A1, tar_sha256 or hashlib.sha256(self.tar).hexdigest(),
+                                          time.time() + 300, out_dir=self.out)
         return hub, rc, out
 
     def test_a_verified_archive_is_the_served_bytes_mode_0600_and_the_output_has_no_url_or_content(self):
@@ -904,15 +904,19 @@ class DownloadCall(unittest.TestCase):
         self.assertEqual(outcome, "timeout")
 
     def test_the_cli_refuses_bad_arguments_before_reading_the_password(self):
-        good = ["download-archive", "ailab-k8s-4", A1, "--tar-sha256", "a" * 64]
-        cases = ((["download-archive", "ailab-k8s-4", "nope", "--tar-sha256", "a" * 64], "lowercase UUIDs"),
-                 (["download-archive", "ailab-k8s-4", A1.upper(), "--tar-sha256", "a" * 64], "lowercase UUIDs"),
-                 (["download-archive", "other", A1, "--tar-sha256", "a" * 64], "invalid choice"),
-                 (["download-archive", "ailab-k8s-4", A1, "--tar-sha256", "A" * 64], "64 lowercase hex"),
-                 (["download-archive", "ailab-k8s-4", A1], "--tar-sha256"),
-                 (good + ["--deadline-s", "10"], "--deadline-s must be"),
-                 (good + ["--deadline-s", "1801"], "--deadline-s must be"),
-                 (good, "not mounted"))
+        now = int(time.time())
+        until = ["--until", str(now + 300)]
+        sha = ["--tar-sha256", "a" * 64]
+        good = ["download-archive", "ailab-k8s-4", A1, *sha]
+        cases = ((["download-archive", "ailab-k8s-4", "nope", *sha, *until], "lowercase UUIDs"),
+                 (["download-archive", "ailab-k8s-4", A1.upper(), *sha, *until], "lowercase UUIDs"),
+                 (["download-archive", "other", A1, *sha, *until], "invalid choice"),
+                 (["download-archive", "ailab-k8s-4", A1, "--tar-sha256", "A" * 64, *until], "64 lowercase hex"),
+                 (["download-archive", "ailab-k8s-4", A1, *until], "--tar-sha256"),
+                 (good, "--until"),
+                 (good + ["--until", str(now - 5)], "--until must be"),  # already past
+                 (good + ["--until", str(now + 1800 + 120)], "--until must be"),  # beyond the 30-minute cap
+                 (good + until, "not mounted"))
         self.c.OUT_DIR = os.path.join(self.out, "not-mounted")
         for argv, why in cases:
             err = io.StringIO()
@@ -923,6 +927,49 @@ class DownloadCall(unittest.TestCase):
             self.assertEqual(e.exception.code, 2, argv)
             self.assertIn(why, err.getvalue(), argv)
             self.assertEqual(stdin.tell(), 0, argv)  # the password was never read
+
+    def slow_listing(self, listing_s, until_in_s):
+        """A listing that takes listing_s (on the module's clock); returns the hub, rc, out and the deadlines given to
+        _transfer, each as seconds left at that moment."""
+        hub = ArchiveHub(self.tar, self.gz)
+        self.addCleanup(hub.close)
+        inner = self.c._admin_call().Client(hub.url)
+        off = [0.0]
+        fake = mock.Mock(wraps=time)
+        fake.time = lambda: time.time() + off[0]
+        fake.monotonic = lambda: time.monotonic() + off[0]
+        patch = mock.patch.object(self.c, "time", fake)
+        patch.start()
+        self.addCleanup(patch.stop)
+
+        class Slow:
+            relay, opener = inner.relay, inner.opener
+
+            def api(self, method, path, payload=None):
+                r = inner.api(method, path, payload)
+                if "/saved-work" in path:
+                    off[0] += listing_s
+                return r
+        seen, real = [], self.c._transfer
+        self.c._transfer = lambda r, f, s, t, h, deadline: (seen.append(deadline - fake.monotonic()),
+                                                            real(r, f, s, t, h, deadline))[1]
+        until = time.time() + until_in_s
+        rc, out = self.c.download_archive(Slow(), K4, A1, hashlib.sha256(self.tar).hexdigest(), until,
+                                          out_dir=self.out)
+        return hub, rc, out, seen, until - fake.time()
+
+    def test_a_slow_listing_comes_out_of_the_transfer_time_not_the_margin(self):
+        _, rc, out, seen, _ = self.slow_listing(listing_s=250, until_in_s=600)
+        self.assertEqual((rc, out["outcome"]), (0, "verified"))
+        (left,) = seen
+        self.assertLess(left, 600 - 250 + 1)  # the transfer may use only what is left of --until after the listing
+        self.assertGreater(left, 600 - 250 - 5)
+
+    def test_too_little_left_after_the_listing_sends_no_download(self):
+        hub, rc, out, seen, _ = self.slow_listing(listing_s=250, until_in_s=300)  # 50 s left < DOWNLOAD_MIN_START_S
+        self.assertEqual((rc, out["outcome"], seen), (1, "too-late", []))
+        self.assertFalse([p for p in hub.paths if "/download" in p])
+        self.assertEqual(os.listdir(self.out), [])
 
 
 class DownloadWindow(unittest.TestCase):
@@ -936,31 +983,37 @@ class DownloadWindow(unittest.TestCase):
         self.tar, self.gz = sample_archive()
         self.row = {"workerId": W1, "installationId": K4, "state": "ready", "storedBytes": len(self.gz),
                     "streamBytes": len(self.tar), "streamSha256": hashlib.sha256(self.tar).hexdigest(),
-                    "addedByAdmin": True}
+                    "addedByAdmin": True, "adminUsers": 1}
         self.rows = []
         w.archive_rows = lambda a: (self.rows.append(a), [dict(self.row)] if a == A1 else [])[1]
         w.lease_tools = lambda: (None, None)
         self.window(1800)
         w.admin_creds = lambda: {"username": "a", "password": "x"}
+        w.docker_refusal = lambda: None  # tested on its own below
         self.real_emit, self.emitted = w.emit, []
         w.emit = self.emitted.append
         self.calls, self.container = [], self.writes
         w.call = self.fake_call
 
     def window(self, left_s):
-        end = int(time.time() + left_s + self.w.CLEANUP_S)
-        self.w.Lease = lambda *_: FakeLease(f"window-abc-{end}", time.time() + left_s)
+        self.end = time.time() + left_s
+        hard = int(self.end + self.w.CLEANUP_S + 1)
+        self.w.Lease = lambda *_: FakeLease(f"window-abc-{hard}", self.end)
 
     def fake_call(self, *a, **k):
         self.calls.append((a[2:], k, sorted(os.listdir(k["mount"]))))
         return self.container(k["mount"])
 
-    def writes(self, mount, data=None, report=None, rc=0):
-        """What the container leaves: the part file it streamed, and its JSON report."""
+    def writes(self, mount, data=None, report=None, rc=0, mode=0o600):
+        """What the container leaves: the part file it streamed (created at `mode`, no chmod), and its JSON report."""
         part = os.path.join(mount, self.w.ARCHIVE_PART)
-        with open(part, "wb") as f:
+        old = os.umask(0)
+        try:
+            fd = os.open(part, os.O_WRONLY | os.O_CREAT | os.O_EXCL, mode)
+        finally:
+            os.umask(old)
+        with os.fdopen(fd, "wb") as f:
             f.write(self.gz if data is None else data)
-        os.chmod(part, 0o600)
         res = {"op": "download-archive", "archiveId": A1, "workerId": W1, "storedBytes": len(self.gz),
                "streamBytes": len(self.tar), "status": 200, "outcome": "verified", "bytes": len(self.gz),
                "tarBytes": len(self.tar), "sha256": hashlib.sha256(self.gz).hexdigest(),
@@ -982,11 +1035,43 @@ class DownloadWindow(unittest.TestCase):
         (op, kw, before), = self.calls
         self.assertEqual(op[:3], ("download-archive", "ailab-k8s-4", A1))
         self.assertEqual(op[op.index("--tar-sha256") + 1], self.row["streamSha256"])  # the hub row's digest
-        self.assertLessEqual(int(op[op.index("--deadline-s") + 1]), self.w.DOWNLOAD_S)
-        self.assertLess(kw["timeout"], 1800 + 600)
-        self.assertEqual(os.path.dirname(kw["mount"]), self.dir)  # beside FILE: the rename stays on one filesystem
+        until = int(op[op.index("--until") + 1])  # absolute: 30 min away at most (this window has 30 min left)
+        self.assertAlmostEqual(until, min(self.end - self.w.DOWNLOAD_MARGIN_S, time.time() + self.w.DOWNLOAD_S),
+                               delta=3)
+        self.assertAlmostEqual(kw["timeout"], until + self.w.LOGOUT_GRACE_S - time.time(), delta=3)
+        self.assertEqual(os.path.dirname(kw["mount"]), self.dir)  # beside FILE: the link stays on one filesystem
         self.assertTrue(os.path.basename(kw["mount"]).startswith(".relay-archive-"))
         self.assertEqual(before, [])  # the container's only writable path was a fresh, empty directory
+
+    def test_the_cutoff_is_the_windows_deadline_less_the_margin_and_setup_time_comes_out_of_the_transfer(self):
+        self.window(600)  # 10 min left: the margin, not the 30-minute cap, bounds the transfer
+        off = [0.0]
+        fake = mock.Mock(wraps=time)
+        fake.time = lambda: time.time() + off[0]
+        patch = mock.patch.object(self.w, "time", fake)
+        patch.start()
+        self.addCleanup(patch.stop)
+        slow_rows = self.w.archive_rows
+
+        def rows(a):
+            off[0] += 300  # a 5-minute database lookup
+            return slow_rows(a)
+        self.w.archive_rows = rows
+        self.assertEqual(self.main(), 0)
+        (op, kw, _), = self.calls
+        until = int(op[op.index("--until") + 1])
+        self.assertAlmostEqual(until, self.end - self.w.DOWNLOAD_MARGIN_S, delta=2)  # fixed before the lookup
+        self.assertAlmostEqual(kw["timeout"], until + self.w.LOGOUT_GRACE_S - fake.time(), delta=2)
+        self.assertLess(fake.time() + kw["timeout"], self.end - self.w.DOWNLOAD_MARGIN_S + self.w.LOGOUT_GRACE_S + 1)
+        # a lookup that leaves less than DOWNLOAD_MIN_S of transfer time: refused before the container starts
+        os.unlink(self.dest)
+        self.calls.clear()
+        off[0] = 0.0
+        self.w.archive_rows = lambda a: (off.__setitem__(0, 600 - 120 - 100), slow_rows(a))[1]
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.main(), 2)
+        self.assertIn("transfer time left", err.getvalue())
+        self.assertEqual((self.calls, os.listdir(self.dir)), ([], []))
 
     def test_refused_outside_a_window(self):
         for holder, exp in (("", 0), (f"close-abc-{int(time.time() + 900)}", time.time() + 600)):
@@ -1030,7 +1115,8 @@ class DownloadWindow(unittest.TestCase):
 
     def test_only_a_ready_archive_of_a_test_agent_on_the_pinned_cluster_is_downloaded(self):
         for change in ({"installationId": "bb258def-09c2-43fd-a206-55f01b21577c"}, {"addedByAdmin": False},
-                       {"state": "sealing"}, {"streamSha256": None}, {"streamBytes": None}, {"storedBytes": 0}):
+                       {"state": "sealing"}, {"streamSha256": None}, {"streamBytes": None}, {"storedBytes": 0},
+                       {"adminUsers": 0}, {"adminUsers": 2}, {"adminUsers": None}):
             saved = dict(self.row)
             self.row.update(change)
             with redirect_stderr(io.StringIO()):
@@ -1051,7 +1137,9 @@ class DownloadWindow(unittest.TestCase):
         self.assertEqual(params, {"archive": A1, "subject": ADMIN_SUBJECT})
         self.assertNotIn(A1, sql)
         self.assertIn("a.id = :'archive'", sql)
-        self.assertIn("j.actor_id = (SELECT id FROM users WHERE subject=:'subject')", sql)
+        self.assertIn("j.actor_id IN (SELECT id FROM users WHERE subject=:'subject')", sql)
+        self.assertIn("'adminUsers', (SELECT count(*) FROM users WHERE subject=:'subject')", sql)
+        self.assertNotIn("= (SELECT", sql)  # no scalar subquery that a second users row could break
 
     def test_a_failed_transfer_leaves_no_file_and_no_temp_directory(self):
         self.container = lambda m: self.writes(m, data=self.gz[:100], rc=1, report={
@@ -1086,6 +1174,105 @@ class DownloadWindow(unittest.TestCase):
             self.assertEqual(f.read(), b"theirs")
         self.assertEqual(os.listdir(self.dir), ["ws.tar.gz"])
 
+    def test_without_atomic_no_replace_publication_nothing_is_published(self):
+        if os.name == "nt":
+            self.skipTest("POSIX publication path")
+        renames = []
+        real_rename = os.rename
+
+        def no_links(src, dst, *a, **k):
+            if os.path.basename(dst) == "ws.tar.gz" and not os.path.lexists(dst):
+                with open(dst, "wb") as f:  # FILE appears between the check and the publication
+                    f.write(b"theirs")
+            raise PermissionError(1, "hard links not supported")
+        for appear in (False, True):
+            self.emitted.clear()
+            link = no_links if appear else mock.Mock(side_effect=PermissionError(1, "hard links not supported"))
+            with mock.patch.object(self.w.os, "link", link), \
+                    mock.patch.object(self.w.os, "rename", lambda *a: (renames.append(a), real_rename(*a))[1]), \
+                    redirect_stderr(io.StringIO()):
+                self.assertEqual(self.main(), 1)
+            self.assertEqual(self.emitted[0]["outcome"], "publish-failed")
+            self.assertEqual(renames, [])  # no rename fallback, so nothing can be replaced
+            if appear:
+                with open(self.dest, "rb") as f:
+                    self.assertEqual(f.read(), b"theirs")
+                self.assertEqual(os.listdir(self.dir), ["ws.tar.gz"])
+            else:
+                self.assertEqual(os.listdir(self.dir), [])
+
+    def test_mode_0600_is_set_and_checked_before_publication(self):
+        self.container = lambda m: self.writes(m, mode=0o644)  # a mount that left the part group/world readable
+        self.assertEqual(self.main(), 0)
+        self.assertEqual(stat.S_IMODE(os.stat(self.dest).st_mode), 0o600)
+        os.unlink(self.dest)
+        for chmod in (mock.Mock(side_effect=PermissionError(1, "not permitted")), mock.Mock()):  # fails, or no effect
+            self.emitted.clear()
+            with mock.patch.object(self.w.os, "chmod", chmod), redirect_stderr(io.StringIO()):
+                self.assertEqual(self.main(), 1)
+            self.assertEqual(self.emitted[0]["outcome"], "chmod-failed")
+            self.assertEqual(os.listdir(self.dir), [])  # neither FILE nor the temp directory
+
+    def test_a_file_this_host_cannot_read_is_a_clean_failure(self):
+        self.w.sha256_file = mock.Mock(side_effect=PermissionError(13, "denied"))
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.main(), 1)
+        self.assertEqual(self.emitted, [{"archiveId": A1, "bytes": len(self.gz), "sha256": None,
+                                         "outcome": "unreadable"}])
+        self.assertIn("cannot read", err.getvalue())
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_a_verified_report_from_a_failed_run_publishes_nothing(self):
+        self.container = lambda m: self.writes(m, rc=2)
+        self.assertEqual(self.main(), 1)
+        self.assertEqual(self.emitted[0]["outcome"], "failed")
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_the_host_side_cutoff_and_ctrl_c_leave_no_file_and_still_print(self):
+        def timed_out(m):
+            self.writes(m, data=self.gz[:100])  # a partial file the removed container left
+            return 1, {"op": "download-archive", "error": "timed out after 1800s"}
+        self.container = timed_out
+        self.assertEqual(self.main(), 1)
+        self.assertEqual(self.emitted, [{"archiveId": A1, "bytes": None, "sha256": None, "outcome": "timeout"}])
+        self.assertEqual(os.listdir(self.dir), [])
+
+        def interrupted(m):
+            self.writes(m)
+            raise KeyboardInterrupt
+        self.container, self.emitted[:] = interrupted, []
+        with self.assertRaises(KeyboardInterrupt):
+            self.main()
+        self.assertEqual(self.emitted, [{"archiveId": A1, "bytes": None, "sha256": None, "outcome": "interrupted"}])
+        self.assertEqual(os.listdir(self.dir), [])
+
+    def test_a_failing_lookup_still_prints_once(self):
+        for broken in ("archive_rows", "admin_creds"):
+            w = load(f"relay_e2e_window_dl_{broken}", ROOT / "scripts" / "relay-e2e-window.py")
+            for name in ("archive_rows", "lease_tools", "Lease", "admin_creds", "docker_refusal", "call"):
+                setattr(w, name, getattr(self.w, name))
+            emitted = []
+            w.emit = emitted.append
+            setattr(w, broken, mock.Mock(side_effect=SystemExit("unreachable")))
+            with self.assertRaises(SystemExit):
+                w.main(["w", "download-archive", "ailab-k8s-4", A1, "--out", self.dest])
+            self.assertEqual(emitted, [{"archiveId": A1, "bytes": None, "sha256": None, "outcome": "failed"}])
+        self.assertEqual((self.calls, os.listdir(self.dir)), ([], []))
+
+    def test_rootless_docker_and_podman_are_refused_before_anything(self):
+        w = load("relay_e2e_window_dl_docker", ROOT / "scripts" / "relay-e2e-window.py")
+        for rc, out, refused in ((0, b'["name=seccomp,profile=builtin"]\n', False), (0, b"null\n", False),
+                                 (0, b'["name=seccomp,profile=builtin","name=rootless"]\n', True),
+                                 (1, b"", True),  # Podman: no SecurityOptions field
+                                 (0, b"not json", True), (0, b'{"a": 1}', True)):
+            with mock.patch.object(w.subprocess, "run", lambda *a, **k: mock.Mock(returncode=rc, stdout=out)):
+                self.assertEqual(w.docker_refusal() is not None, refused, out)
+        self.w.docker_refusal = lambda: "Docker runs rootless"
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.main(), 2)
+        self.assertIn("rootless", err.getvalue())
+        self.assertEqual((self.calls, os.listdir(self.dir)), ([], []))
+
     def test_it_prints_the_id_bytes_sha256_and_outcome_only(self):
         self.w.emit = self.real_emit
         self.container = lambda m: self.writes(m, report={"url": "https://relay.chifor.me" + DOWNLOAD_PATH,
@@ -1106,7 +1293,8 @@ class DownloadWindow(unittest.TestCase):
             try:
                 op = self.calls[-1][0]
                 return c.download_archive(c._admin_call().Client(hub.url), K4, op[2],
-                                          op[op.index("--tar-sha256") + 1], 60, out_dir=mount)
+                                          op[op.index("--tar-sha256") + 1], int(op[op.index("--until") + 1]),
+                                          out_dir=mount)
             finally:
                 hub.close()
         self.container = container
