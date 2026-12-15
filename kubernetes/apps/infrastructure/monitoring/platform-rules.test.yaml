@@ -193,3 +193,216 @@ tests:
                 this is Prometheus, the alerting plane is about to OOM and take every other alert
                 with it — raise the limit in kube-prometheus-stack.yaml rather than waiting for the
                 restart. Check `kubectl -n monitoring top pod` and the container's resources block.
+
+  # ------------------------------------------------------- etcd fragmentation (restated chart rule)
+  # The 2026-12-15 shape that flapped the chart rule 82 times in 7 days: a 330 MiB file, in_use a
+  # 98-112 MiB sawtooth (one dip under 100 MiB per 10-minute compaction), quota 2 GiB. Fragmented
+  # (ratio ~0.33), but the file is far under a quarter of the quota, so it must stay quiet.
+  - interval: 1m
+    name: the steady-state fragmentation of a small database does not page
+    input_series:
+      - series: 'etcd_mvcc_db_total_size_in_bytes{job="kube-etcd", instance="192.168.0.41:2381"}'
+        values: "346030080+0x60"
+      - series: 'etcd_mvcc_db_total_size_in_use_in_bytes{job="kube-etcd", instance="192.168.0.41:2381"}'
+        values: "102760448 104857600 106954752 109051904 111149056 113246208 115343360 115343360 116391936 117440512 102760448+1048576x9 102760448+1048576x9 102760448+1048576x9 102760448+1048576x9 102760448+1048576x9"
+      - series: 'etcd_server_quota_backend_bytes{job="kube-etcd", instance="192.168.0.41:2381"}'
+        values: "2147483648+0x60"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: etcdDatabaseHighFragmentationRatio
+        exp_alerts: []
+
+  # A file past a quarter of the quota that is two-thirds free space: the case the alert is for.
+  # 600 MiB file, 200 MiB in use (ratio 1/3), 2 GiB quota (floor 512 MiB). Pending at 0, firing from 10m.
+  - interval: 1m
+    name: a fragmented file over a quarter of the quota pages
+    input_series:
+      - series: 'etcd_mvcc_db_total_size_in_bytes{job="kube-etcd", instance="192.168.0.42:2381"}'
+        values: "629145600+0x30"
+      - series: 'etcd_mvcc_db_total_size_in_use_in_bytes{job="kube-etcd", instance="192.168.0.42:2381"}'
+        values: "209715200+0x30"
+      - series: 'etcd_server_quota_backend_bytes{job="kube-etcd", instance="192.168.0.42:2381"}'
+        values: "2147483648+0x30"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: etcdDatabaseHighFragmentationRatio
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: etcdDatabaseHighFragmentationRatio
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: kube-etcd
+              instance: "192.168.0.42:2381"
+            exp_annotations:
+              summary: "etcd database size in use is less than 50% of the actual allocated storage, and the file is over a quarter of the quota."
+              description: 'etcd cluster "kube-etcd": database size in use on instance 192.168.0.42:2381 is 33.33% of the actual allocated disk space, and the file is over 25% of the backend quota. Defragment one member at a time, followers first (talosctl -n <cp> -e <cp> etcd defrag; forfeit-leadership on the leader before its turn).'
+              runbook_url: https://etcd.io/docs/v3.5/op-guide/maintenance/#defragmentation
+
+  # A big file that is mostly in use is growth, not fragmentation (etcdExcessiveDatabaseGrowth and
+  # etcdDatabaseQuotaLowSpace own it): 1 GiB file, 900 MiB in use.
+  - interval: 1m
+    name: a large but dense database does not page
+    input_series:
+      - series: 'etcd_mvcc_db_total_size_in_bytes{job="kube-etcd", instance="192.168.0.43:2381"}'
+        values: "1073741824+0x30"
+      - series: 'etcd_mvcc_db_total_size_in_use_in_bytes{job="kube-etcd", instance="192.168.0.43:2381"}'
+        values: "943718400+0x30"
+      - series: 'etcd_server_quota_backend_bytes{job="kube-etcd", instance="192.168.0.43:2381"}'
+        values: "2147483648+0x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: etcdDatabaseHighFragmentationRatio
+        exp_alerts: []
+
+  # The floor is strict and per member: a file of exactly a quarter of its quota does not page, and the same
+  # 600 MiB fragmented file pages against a 2 GiB quota but not against a 4 GiB one.
+  - interval: 1m
+    name: the quota floor is strict and is compared per member
+    input_series:
+      - series: 'etcd_mvcc_db_total_size_in_bytes{job="kube-etcd", instance="a:2381"}'
+        values: "536870912+0x30"
+      - series: 'etcd_mvcc_db_total_size_in_use_in_bytes{job="kube-etcd", instance="a:2381"}'
+        values: "104857600+0x30"
+      - series: 'etcd_server_quota_backend_bytes{job="kube-etcd", instance="a:2381"}'
+        values: "2147483648+0x30"
+      - series: 'etcd_mvcc_db_total_size_in_bytes{job="kube-etcd", instance="b:2381"}'
+        values: "629145600+0x30"
+      - series: 'etcd_mvcc_db_total_size_in_use_in_bytes{job="kube-etcd", instance="b:2381"}'
+        values: "209715200+0x30"
+      - series: 'etcd_server_quota_backend_bytes{job="kube-etcd", instance="b:2381"}'
+        values: "4294967296+0x30"
+      - series: 'etcd_mvcc_db_total_size_in_bytes{job="kube-etcd", instance="c:2381"}'
+        values: "629145600+0x30"
+      - series: 'etcd_mvcc_db_total_size_in_use_in_bytes{job="kube-etcd", instance="c:2381"}'
+        values: "209715200+0x30"
+      - series: 'etcd_server_quota_backend_bytes{job="kube-etcd", instance="c:2381"}'
+        values: "2147483648+0x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: etcdDatabaseHighFragmentationRatio
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: kube-etcd
+              instance: "c:2381"
+            exp_annotations:
+              summary: "etcd database size in use is less than 50% of the actual allocated storage, and the file is over a quarter of the quota."
+              description: 'etcd cluster "kube-etcd": database size in use on instance c:2381 is 33.33% of the actual allocated disk space, and the file is over 25% of the backend quota. Defragment one member at a time, followers first (talosctl -n <cp> -e <cp> etcd defrag; forfeit-leadership on the leader before its turn).'
+              runbook_url: https://etcd.io/docs/v3.5/op-guide/maintenance/#defragmentation
+
+  # Without the quota metric the floor has nothing to compare with, so the rule cannot fire: pinned here so
+  # the dependency is a known one, not a surprise (etcdDatabaseQuotaLowSpace has the same one).
+  - interval: 1m
+    name: a member without the quota metric does not page
+    input_series:
+      - series: 'etcd_mvcc_db_total_size_in_bytes{job="kube-etcd", instance="192.168.0.41:2381"}'
+        values: "1073741824+0x30"
+      - series: 'etcd_mvcc_db_total_size_in_use_in_bytes{job="kube-etcd", instance="192.168.0.41:2381"}'
+        values: "209715200+0x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: etcdDatabaseHighFragmentationRatio
+        exp_alerts: []
+
+  # ------------------------------------------------------- the ntfy.sh delivery budget
+  # Two Alertmanager replicas sharing the sends, 0.10 + 0.02 per minute = 172.8 per 24h: over 150.
+  - interval: 1m
+    name: more than 150 ntfy notifications in 24h pages
+    input_series:
+      - series: 'alertmanager_notifications_total{integration="webhook", pod="alertmanager-0"}'
+        values: "0+0.1x1500"
+      - series: 'alertmanager_notifications_total{integration="webhook", pod="alertmanager-1"}'
+        values: "0+0.02x1500"
+      # A non-webhook integration is not ntfy and must not count.
+      - series: 'alertmanager_notifications_total{integration="email", pod="alertmanager-0"}'
+        values: "0+10x1500"
+    alert_rule_test:
+      - eval_time: 1450m
+        alertname: NtfyUpstreamBudgetHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "ntfy published 173 alert messages in 24h; ntfy.sh stops relaying iPhone pushes at 250"
+              description: >-
+                ntfy accepted 173 Alertmanager notifications in the last 24h. With
+                upstream-base-url set, each one is a poll request on ntfy.sh, which allows 250 per day per IP; past
+                that the iPhone gets no push for the rest of the day. Find the noisy group in Alertmanager
+                (alertmanager.chifor.me, or the ailab-alerts-low topic) and fix or route it; check the ntfy log for
+                "Unable to publish poll request" (HTTP 429). A lasting need for more is upstream-access-token
+                (an ntfy.sh account), the owner's call.
+
+  # Failed notifications published nothing, so they spent nothing upstream: 173 attempts of which 72 failed
+  # (ntfy down for part of the day) is 101 accepted, under 150. A failed series at 0 subtracts nothing, so
+  # the same 173 attempts with no failure page (the absent failed series is the case above).
+  - interval: 1m
+    name: failed notifications do not count against the budget
+    input_series:
+      - series: 'alertmanager_notifications_total{integration="webhook", pod="alertmanager-0"}'
+        values: "0+0.12x1500"
+      - series: 'alertmanager_notifications_failed_total{integration="webhook", pod="alertmanager-0", reason="serverError"}'
+        values: "0+0.05x1500"
+    alert_rule_test:
+      - eval_time: 1450m
+        alertname: NtfyUpstreamBudgetHigh
+        exp_alerts: []
+  - interval: 1m
+    name: a failed series at zero subtracts nothing
+    input_series:
+      - series: 'alertmanager_notifications_total{integration="webhook", pod="alertmanager-0"}'
+        values: "0+0.12x1500"
+      - series: 'alertmanager_notifications_failed_total{integration="webhook", pod="alertmanager-0", reason="serverError"}'
+        values: "0x1500"
+      # Failures of another integration are not ntfy's and must not be subtracted.
+      - series: 'alertmanager_notifications_failed_total{integration="email", pod="alertmanager-0", reason="other"}'
+        values: "0+1x1500"
+    alert_rule_test:
+      - eval_time: 1450m
+        alertname: NtfyUpstreamBudgetHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "ntfy published 173 alert messages in 24h; ntfy.sh stops relaying iPhone pushes at 250"
+              description: >-
+                ntfy accepted 173 Alertmanager notifications in the last 24h. With
+                upstream-base-url set, each one is a poll request on ntfy.sh, which allows 250 per day per IP; past
+                that the iPhone gets no push for the rest of the day. Find the noisy group in Alertmanager
+                (alertmanager.chifor.me, or the ailab-alerts-low topic) and fix or route it; check the ntfy log for
+                "Unable to publish poll request" (HTTP 429). A lasting need for more is upstream-access-token
+                (an ntfy.sh account), the owner's call.
+
+  # The planned volume (~64/day) stays quiet.
+  - interval: 1m
+    name: the planned ntfy volume does not page
+    input_series:
+      - series: 'alertmanager_notifications_total{integration="webhook", pod="alertmanager-0"}'
+        values: "0+0.05x1500"
+    alert_rule_test:
+      - eval_time: 1450m
+        alertname: NtfyUpstreamBudgetHigh
+        exp_alerts: []
+
+  # An Alertmanager restart resets its counter; increase() must count across it, or a pod restart
+  # would hide a busy day. 0.12/min with a reset to 0 at 700m.
+  - interval: 1m
+    name: a counter reset does not hide a busy day
+    input_series:
+      - series: 'alertmanager_notifications_total{integration="webhook", pod="alertmanager-0"}'
+        values: "0+0.12x700 0+0.12x800"
+    alert_rule_test:
+      - eval_time: 1450m
+        alertname: NtfyUpstreamBudgetHigh
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "ntfy published 173 alert messages in 24h; ntfy.sh stops relaying iPhone pushes at 250"
+              description: >-
+                ntfy accepted 173 Alertmanager notifications in the last 24h. With
+                upstream-base-url set, each one is a poll request on ntfy.sh, which allows 250 per day per IP; past
+                that the iPhone gets no push for the rest of the day. Find the noisy group in Alertmanager
+                (alertmanager.chifor.me, or the ailab-alerts-low topic) and fix or route it; check the ntfy log for
+                "Unable to publish poll request" (HTTP 429). A lasting need for more is upstream-access-token
+                (an ntfy.sh account), the owner's call.

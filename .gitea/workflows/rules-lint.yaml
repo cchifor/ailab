@@ -59,3 +59,12 @@ jobs:
         run: |
           set -euo pipefail
           bash scripts/rules-lint.sh
+
+      # The other half of "which alert reaches whom": the Alertmanager route tree in kube-prometheus-stack.yaml,
+      # against monitoring/alertmanager-routes.test.txt (2026-12-15, the phone/low topic split). Same job, so it
+      # needs no aggregation and fails it closed.
+      - name: amtool routes test over the Alertmanager config
+        shell: bash
+        run: |
+          set -euo pipefail
+          bash scripts/alertmanager-routes-lint.sh

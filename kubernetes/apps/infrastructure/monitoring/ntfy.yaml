@@ -1,6 +1,9 @@
-# ntfy — self-hosted push notifications (phone/desktop). Alertmanager routes every alert here
-# (kube-prometheus-stack.yaml receiver `ntfy`); subscribe in the ntfy app to ntfy.chifor.me topic
-# `ailab-alerts` (login as user `ailab`). Auth is deny-all + the seeded `ailab` admin user.
+# ntfy — self-hosted push notifications (phone/desktop). Alertmanager publishes to two topics
+# (kube-prometheus-stack.yaml, receivers `ntfy` and `ntfy-low`): `ailab-alerts` is the phone's (criticals
+# and the named warnings), `ailab-alerts-low` carries the rest, for the operators (not on the iPhone: its
+# ntfy app cannot mute a topic; read it at https://ntfy.chifor.me/ailab-alerts-low). Gatus
+# publishes its native pages to `ailab-alerts` and the QNAP to `qnap-alerts`. Subscribe in the ntfy app to
+# ntfy.chifor.me, logged in as `ailab`. Auth is deny-all + the seeded users below.
 apiVersion: v1
 kind: ConfigMap
 metadata:
