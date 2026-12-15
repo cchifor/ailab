@@ -410,8 +410,9 @@ data:
           - type: ntfy
             description: Alertmanager is down - Prometheus may still be evaluating rules but nothing can be delivered. This notification came from Gatus directly.
       # Name and group are matched literally by SpecPulseProvisioningStalled (prometheusrule.yaml),
-      # which is suppressed while this endpoint is red. Renaming it fails closed: that alert then
-      # pages on a Loki outage too.
+      # which is suppressed once this endpoint has been red at every scrape for 5m (a shorter
+      # failure suppresses nothing). Renaming it fails closed: that alert then pages on a Loki
+      # outage too. The interval is part of that window: 60s, one probe per 60s scrape.
       - name: Loki
         group: Observability
         url: http://loki.monitoring.svc.cluster.local:3100/ready
@@ -589,9 +590,9 @@ data:
       #
       # No native `alerts:` block. Paging is SpecPulseProvisioningStalled (for: 10m) and
       # SpecPulseProvisioningSignalMissing in prometheusrule.yaml (the stall alert is suppressed
-      # while the Loki endpoint above is red), and GatusEndpointDown excludes this exact group and
-      # name. Both are matched literally there: renaming either disarms the stall alert (the
-      # signal-missing alert then fires).
+      # once the Loki endpoint above has been red for 5m), and GatusEndpointDown excludes this
+      # exact group and name. Both are matched literally there: renaming either disarms the stall
+      # alert (the signal-missing alert then fires).
       - name: sp-deferred
         group: SpecPulse
         url: "http://loki.monitoring.svc.cluster.local:3100/loki/api/v1/query?query=sum%28count_over_time%28%7Bnamespace%3D%22specpulse-hosted%22%2Ccontainer%3D%22provision%22%7D%20%7C%3D%20%22Provisioning%20deferred%22%20%5B3m%5D%29%29%20%3E%3D%203"

@@ -19,7 +19,9 @@
 #   4. SpecPulse stalled provisioning (2026-12-15): the `sp-deferred` probe must page only when it
 #      stays red for 10m (a shorter burst must not), its series vanishing must page in its own right,
 #      and GatusEndpointDown must never page for it (but must for a same-named endpoint elsewhere).
-#      Loki down suppresses the stall alert, and only that: no Loki series at all still pages.
+#      Loki red at every scrape for 5m suppresses the stall alert, and only that: a Loki that
+#      flaps (red runs of up to four scrapes) still lets it page on time, and so does no Loki
+#      series at all. The window is pinned from both sides.
 rule_files:
   - prometheusrule.yaml
 
@@ -230,6 +232,118 @@ tests:
         alertname: SpecPulseProvisioningStalled
         exp_alerts: []
       - eval_time: 26m
+        alertname: SpecPulseProvisioningStalled
+        exp_alerts: *sp_stalled
+
+  # The suppression window. Each case starts green so the 5m range never runs off the start of a
+  # series (a range that reaches back past the first sample holds fewer than five).
+  - interval: 1m
+    name: "SpecPulse: a stall during a flapping Loki (one red scrape in three) still pages at 10m"
+    # The review case: each Loki blip used to reset the 10m pending timer, so this never paged.
+    # The probe red from 5m; Loki red at 7m, 10m, 13m, ... Pending from 5m, firing at 15m.
+    input_series:
+      - series: 'gatus_results_endpoint_success{name="sp-deferred", group="SpecPulse"}'
+        values: "1x4 0x30"
+      - series: 'gatus_results_endpoint_success{name="Loki", group="Observability"}'
+        values: "1x4 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0 1 1 0"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: SpecPulseProvisioningStalled
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: SpecPulseProvisioningStalled
+        exp_alerts: *sp_stalled
+      - eval_time: 30m
+        alertname: SpecPulseProvisioningStalled
+        exp_alerts: *sp_stalled
+
+  - interval: 1m
+    name: "SpecPulse: Loki red four scrapes in every five is one short of the window: the stall pages"
+    # Loki red 5m-8m, 10m-13m, ...: no 5m range is all red, so nothing is suppressed. This pins the
+    # window from below: a 4m window would suppress at 8m, 13m, ... and never page. GatusEndpointDown
+    # stays quiet too (no red run reaches its 5m), so the stall alert is the only page here.
+    input_series:
+      - series: 'gatus_results_endpoint_success{name="sp-deferred", group="SpecPulse"}'
+        values: "1x4 0x30"
+      - series: 'gatus_results_endpoint_success{name="Loki", group="Observability"}'
+        values: "1x4 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1 0 0 0 0 1"
+    alert_rule_test:
+      - eval_time: 14m
+        alertname: SpecPulseProvisioningStalled
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: SpecPulseProvisioningStalled
+        exp_alerts: *sp_stalled
+      - eval_time: 30m
+        alertname: GatusEndpointDown
+        exp_alerts: []
+
+  - interval: 1m
+    name: "SpecPulse: the suppression starts at Loki's fifth red scrape, not later"
+    # The probe red from 0m, Loki red from 6m. The stall would fire at 10m, which is Loki's fifth
+    # red scrape (6m-10m), so it is suppressed instead. This pins the window from above: a 6m
+    # window would page at 10m. GatusEndpointDown pages for Loki from 11m.
+    input_series:
+      - series: 'gatus_results_endpoint_success{name="sp-deferred", group="SpecPulse"}'
+        values: "0x40"
+      - series: 'gatus_results_endpoint_success{name="Loki", group="Observability"}'
+        values: "1x5 0x35"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: SpecPulseProvisioningStalled
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: SpecPulseProvisioningStalled
+        exp_alerts: []
+      - eval_time: 11m
+        alertname: GatusEndpointDown
+        exp_alerts: &loki_down
+          - exp_labels: { severity: warning, name: "Loki", group: "Observability" }
+            exp_annotations:
+              summary: "Gatus endpoint Loki (Observability) is failing"
+              description: "Health check 'Loki' in group 'Observability' (key ) has reported failure for 5m."
+
+  - interval: 1m
+    name: "SpecPulse: a Loki outage longer than the window pages for Loki only; after it a stall pages"
+    # Both red 5m-19m (the probe fails closed on the outage). Pending from 5m, dropped at 9m (Loki's
+    # fifth red scrape), so nothing at 15m. Both green 20m-29m; a real stall from 30m pages at 40m.
+    input_series:
+      - series: 'gatus_results_endpoint_success{name="sp-deferred", group="SpecPulse"}'
+        values: "1x4 0x14 1x9 0x15"
+      - series: 'gatus_results_endpoint_success{name="Loki", group="Observability"}'
+        values: "1x4 0x14 1x25"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: SpecPulseProvisioningStalled
+        exp_alerts: []
+      - eval_time: 15m
+        alertname: GatusEndpointDown
+        exp_alerts: *loki_down
+      - eval_time: 25m
+        alertname: SpecPulseProvisioningStalled
+        exp_alerts: []
+      - eval_time: 25m
+        alertname: GatusEndpointDown
+        exp_alerts: []
+      - eval_time: 39m
+        alertname: SpecPulseProvisioningStalled
+        exp_alerts: []
+      - eval_time: 40m
+        alertname: SpecPulseProvisioningStalled
+        exp_alerts: *sp_stalled
+
+  - interval: 1m
+    name: "SpecPulse: with two Gatus pods scraped, one pod's green Loki keeps the stall alert armed"
+    # A rollout overlap, held for the whole case: the suppression needs EVERY pod red for 5m.
+    input_series:
+      - series: 'gatus_results_endpoint_success{name="sp-deferred", group="SpecPulse", pod="gatus-a"}'
+        values: "0x20"
+      - series: 'gatus_results_endpoint_success{name="Loki", group="Observability", pod="gatus-a"}'
+        values: "0x20"
+      - series: 'gatus_results_endpoint_success{name="Loki", group="Observability", pod="gatus-b"}'
+        values: "1x20"
+    alert_rule_test:
+      - eval_time: 10m
         alertname: SpecPulseProvisioningStalled
         exp_alerts: *sp_stalled
 

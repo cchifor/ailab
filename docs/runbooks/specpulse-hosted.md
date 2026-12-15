@@ -1418,7 +1418,8 @@ alert merged, loaded, and seen to fire and to resolve).
   v5.38.0, the pinned image, run locally: the live Loki and a mock (the comment on the endpoint lists them).
 - `SpecPulseProvisioningStalled`, critical (`kubernetes/apps/apps/gatus/prometheusrule.yaml`):
   `min(gatus_results_endpoint_success{group="SpecPulse", name="sp-deferred"}) == 0` for 10m, `unless` Gatus's own
-  `Loki` endpoint (group `Observability`) reads 0.
+  `Loki` endpoint (group `Observability`) has read 0 at every scrape for the last 5 minutes
+  (`max(max_over_time(...[5m])) == 0`). A shorter Loki failure suppresses nothing.
 - `SpecPulseProvisioningSignalMissing`, warning: that series absent for 5m. A renamed endpoint, no Gatus scrape, or
   a Gatus config rejected on reload would otherwise leave the first alert with no input. The deployed config sets
   `skip-invalid-config-update: true`, but on v5.38.0 that does not keep the old config running: Gatus stops its
@@ -1440,11 +1441,17 @@ What it cannot see. Green means no repeated deferral was seen, not that enrollme
 every enrollment waits out its 30 s, and none if Alloy stops shipping the pod's logs. One or two deferrals in
 3 minutes stay under the threshold on purpose. One stuck enrollment writes 5 or 6 lines per 3 minutes, so it holds
 the probe red for as long as it is stuck. Loki down is reported by Gatus's own `Loki` endpoint (native alert after
-about 3 minutes, `GatusEndpointDown` after 5), and while that endpoint is red the stall alert is suppressed. The
-trade-off: a stall during a Loki outage is not reported as one (the sensor cannot read Loki anyway), and if it
-outlasts the outage it pages 10 minutes after Loki is back. A query that fails while Loki's `/ready` is green (a
-timeout, a querier error) still pages as a stall, and so does a stall with no `Loki` series at all (that endpoint
-renamed): the suppression fails closed. As of 2026-12-15 no line from the app pod (`web`,
+3 failed probes, about 3 minutes; `GatusEndpointDown` after 5). Once that endpoint has been red at five scrapes in
+a row (4 to 5 minutes; the Loki probe and the scrape both run every 60 s), the stall alert is suppressed, so by
+then Loki has paged in its own name. A Loki that flaps, red for up to four scrapes at a time, suppresses nothing:
+the stall's 10-minute `for:` keeps running through the blips (the probe reads 0 during them as well) and pages on
+time. The trade-off: a stall during a Loki outage is not reported as one (the sensor cannot read Loki anyway). One
+that has not fired by Loki's fifth red scrape does not fire, one already firing resolves then, and if it outlasts
+the outage it pages 10 minutes after Loki's first green scrape. A query that fails while Loki's `/ready` is green
+(a timeout, a querier error) still pages as a stall, and so does a stall with no `Loki` series at all (that
+endpoint renamed), or with one Gatus pod (of two, in a rollout) still seeing Loki green: the suppression fails
+closed. The promtool fixtures pin each of these and the 5-minute window from both sides. As of 2026-12-15 no line
+from the app pod (`web`,
 `provision`, `prepare`) had reached Loki in 7 days, as expected of a stack that logs only on failure. So the app's own
 stream is unobserved: the test pod below proves the selector with a container of the same name in the same
 namespace, through the same per-node Alloy tail.

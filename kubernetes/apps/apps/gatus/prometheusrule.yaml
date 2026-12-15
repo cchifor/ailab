@@ -209,9 +209,10 @@ spec:
     # The sensor is the Gatus endpoint `sp-deferred` (configmap.yaml). It reads 0 while Loki holds
     # 3 or more `Provisioning deferred` lines from the provision container in the last 3 minutes,
     # and also when the Loki query itself fails (the probe fails closed; the stall alert is
-    # suppressed only while Gatus's own Loki endpoint is down, see its comment). The latency, and the
-    # fire/resolve check that proves it end to end: docs/runbooks/specpulse-hosted.md, "Monitoring:
-    # stalled provisioning". Annotations stay short: ntfy drops a rendered message over 4 KB.
+    # suppressed only once Gatus's own Loki endpoint has been red for 5m, see its comment). The
+    # latency, and the fire/resolve check that proves it end to end: docs/runbooks/specpulse-hosted.md,
+    # "Monitoring: stalled provisioning". Annotations stay short: ntfy drops a rendered message over
+    # 4 KB.
     - name: specpulse-provisioning
       rules:
         - alert: SpecPulseProvisioningStalled
@@ -221,20 +222,33 @@ spec:
           # not page. One stuck enrollment writes a line about every 30 s, 5 or 6 per 3-minute
           # window, so it holds the probe red for as long as it is stuck.
           #
-          # LOKI DOWN SUPPRESSES IT (review of #2387). The probe fails closed, so a Loki outage
-          # longer than 10m would otherwise page critical, titled as a SpecPulse stall, on top of
-          # the Loki endpoint's own pages (its native Gatus alert after about 3m, GatusEndpointDown
-          # after 5m). The `unless` drops the stall alert while that endpoint, exactly
-          # {group="Observability", name="Loki"} in configmap.yaml, reads 0. The trade-off,
-          # accepted: during a Loki outage a real stall is not reported as one (it could not be
-          # seen anyway, the sensor reads Loki); if it outlasts the outage, `for:` starts again when
-          # Loki is back and it pages 10m later. Everything else still fails closed: a query that
-          # fails while Loki's /ready is green (a timeout, a 5xx from the querier, a broken query)
-          # still pages as a stall, and with NO Loki series at all (that endpoint renamed or removed)
-          # `unless` removes nothing and the alert still fires. Fixtures cover all three.
+          # A LOKI OUTAGE SUPPRESSES IT, A LOKI BLIP DOES NOT (review of #2387). The probe fails
+          # closed, so a Loki outage longer than 10m would otherwise page critical, titled as a
+          # SpecPulse stall, on top of the Loki endpoint's own pages (its native Gatus alert after
+          # 3 failed probes, about 3m; GatusEndpointDown after 5m). The `unless` drops the stall
+          # alert only once that endpoint, exactly {group="Observability", name="Loki"} in
+          # configmap.yaml, has read 0 at EVERY scrape for 5m: max_over_time over a 5m range is 0
+          # only when all five 1m samples in it are (Prometheus 3 ranges are left-open; live is
+          # v3.12.0). The Loki probe and the scrape both run every 60 s, so one failed probe is one
+          # red sample (two at most if the clocks drift), and even four in a row do not suppress.
+          # Anything shorter leaves the stall's 10m `for:` running (an `unless` match is what would
+          # reset it), so a stall during a flapping Loki still pages on time: the probe reads 0
+          # during each blip too, which keeps it pending. By the fifth red scrape Loki's own native
+          # alert has gone out, so the stall is never hidden without a Loki page. The outer max()
+          # suppresses only when every scraped Gatus pod saw that (a rollout can overlap two); one
+          # green pod fails closed. The trade-off, accepted: during a Loki outage a real stall is
+          # not reported as one (it could not be seen anyway, the sensor reads Loki): one that has
+          # not fired by the fifth red Loki scrape does not fire, and one already firing resolves
+          # then. If it outlasts the outage, `for:` starts again at the first green Loki scrape and
+          # it pages 10m later. Everything else still fails closed: a query that fails while Loki's
+          # /ready is green (a timeout, a 5xx from the querier, a broken query) still pages as a
+          # stall, and with NO Loki series at all (that endpoint renamed or removed) `unless`
+          # removes nothing and the alert still fires. The fixtures pin each case and the 5m window.
           expr: |
             min(gatus_results_endpoint_success{group="SpecPulse", name="sp-deferred"}) == 0
-              unless on () (min(gatus_results_endpoint_success{group="Observability", name="Loki"}) == 0)
+              unless on () (
+                max(max_over_time(gatus_results_endpoint_success{group="Observability", name="Loki"}[5m])) == 0
+              )
           for: 10m
           labels:
             severity: critical
