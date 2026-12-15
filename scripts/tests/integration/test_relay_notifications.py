@@ -133,6 +133,17 @@ class Notifications(unittest.TestCase):
         cls.native = next(c for c in native["containers"] if c["name"] == "ntfy")
         cls.ntfy_image = cls.native["image"]
         cls.base = named(cls.rendered["ntfy"], "ConfigMap", "ntfy-config")["data"]
+        # The live server.yml sets upstream-base-url (ntfy.yaml): every message makes ntfy POST a poll request
+        # to ntfy.sh keyed by the hash of https://ntfy.chifor.me/<topic>. The fixture server has a network (it
+        # publishes a port) and publishes to ailab-alerts, so with the live setting each run would push "New
+        # message" to the owner's iPhone and spend the estate's ntfy.sh allowance (250/day per IP). Only the
+        # fixture's copy loses the upstream keys; everything the tests check about the base stays as rendered.
+        cls.base = dict(cls.base)
+        cls.base["server.yml"] = "".join(
+            line for line in cls.base["server.yml"].splitlines(keepends=True)
+            if not line.startswith("upstream-"))
+        if any(line.lstrip().startswith("upstream-") for line in cls.base["server.yml"].splitlines()):
+            raise AssertionError("the fixture ntfy config still forwards to an upstream server")
         for image in [cls.node_image, cls.ntfy_image]:
             docker("pull", image, timeout=300)
 

@@ -21,6 +21,15 @@ data:
     cache-file: "/var/cache/ntfy/cache.db"
     cache-duration: "12h"
     attachment-cache-dir: "/var/cache/ntfy/attachments"
+    # iOS instant delivery (the owner's iPhone, 2026-12-15). iOS lets an app run in the background only
+    # for an APNs push, and only ntfy.sh holds the app's APNs key, so for every message this server
+    # POSTs a poll_request to https://ntfy.sh/<sha256 of https://ntfy.chifor.me/<topic>> carrying only
+    # the message id ("New message", X-Poll-ID). The phone wakes and fetches the real message from
+    # THIS server with its own login; nothing else leaves the estate. Every message on every topic
+    # costs one request there, and ntfy.sh's anonymous limit is 250 messages a day per IP: past it the
+    # phone gets nothing until the next day (NtfyUpstreamBudgetHigh pages at 150, platform-rules.yaml).
+    # Forwards log only at debug; a failed one logs WARN "Unable to publish poll request".
+    upstream-base-url: "https://ntfy.sh"
   # Named template for Alertmanager (receiver URL ?template=ailab-alertmanager, kube-prometheus-stack.yaml).
   # BOUNDED BY CONSTRUCTION — every emitted field is truncated: severity 12 B, summary 240 B (newlines
   # flattened), instance/pod 80 B each, title alertname 80 B / namespace 40 B; at most 8 alert lines, then
@@ -87,9 +96,11 @@ spec:
       labels:
         app.kubernetes.io/name: ntfy
       annotations:
-        # subPath mounts never refresh and templates load at startup: bump this whenever
-        # ailab-alertmanager.yml changes so the pod restarts onto the new template.
-        ailab.io/ntfy-template-rev: "2"
+        # subPath mounts never refresh, and ntfy reads server.yml and the templates only at
+        # startup: bump this whenever server.yml OR ailab-alertmanager.yml changes, so the pod
+        # restarts onto them (Recreate: a few seconds without ntfy; Alertmanager retries).
+        # 3 = upstream-base-url (2026-12-15).
+        ailab.io/ntfy-template-rev: "3"
     spec:
       containers:
         - name: ntfy
