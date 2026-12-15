@@ -335,14 +335,29 @@ kubectl --context admin@ai -n relay get cronjob relay-postgres-dump -o json --sh
 kubectl --context admin@ai apply --server-side --dry-run=server --field-manager=kustomize-controller -f <render>
 ```
 
-The fix, applied at about 13:35Z, removed only the stale entry. It was a JSON patch whose `test` op names the
-manager, so Flux became the container's sole owner. Never clear every manager: then nobody owns the container, and
-Flux would not remove it either.
+The fix, applied at about 13:35Z, removed only the stale entry, so Flux became the container's sole owner. Never
+clear every manager: then nobody owns the container, and Flux would not remove it either.
 
-```sh
-kubectl --context admin@ai -n relay patch cronjob relay-postgres-dump --type=json -p \
-  '[{"op":"test","path":"/metadata/managedFields/0/manager","value":"relay-bootstrap"},{"op":"remove","path":"/metadata/managedFields/0"}]'
-```
+1. List the entries with their indexes. One manager can hold several entries (one per operation or subresource),
+   and their order is not guaranteed.
+
+   ```sh
+   kubectl --context admin@ai -n relay get cronjob relay-postgres-dump -o json --show-managed-fields |
+     jq -r '.metadata.managedFields | to_entries[] | "\(.key) \(.value.manager) \(.value.operation) \(.value.time) \(.value.subresource // "-")"'
+   ```
+
+2. Remove the stale entry by its index `N`, testing its manager, operation and timestamp first, so the patch fails
+   if the list has changed. On 2026-12-15 the entry was `0 relay-bootstrap Apply 2026-10-01T19:13:13Z -`.
+
+   ```sh
+   kubectl --context admin@ai -n relay patch cronjob relay-postgres-dump --type=json -p '[
+     {"op":"test","path":"/metadata/managedFields/N/manager","value":"relay-bootstrap"},
+     {"op":"test","path":"/metadata/managedFields/N/operation","value":"Apply"},
+     {"op":"test","path":"/metadata/managedFields/N/time","value":"2026-10-01T19:13:13Z"},
+     {"op":"remove","path":"/metadata/managedFields/N"}]'
+   ```
+
+3. Check that `kustomize-controller` is the only Apply manager left, then let Flux retry (every minute).
 
 ## Recovery
 

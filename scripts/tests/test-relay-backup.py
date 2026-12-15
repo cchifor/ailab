@@ -773,30 +773,39 @@ VELERO_KINDS = {
 }
 KUBECTL_VERBS = {"get", "wait", "create", "delete", "describe", "patch", "label", "annotate", "edit", "apply", "replace", "logs"}
 # A stand-in for the cluster's API in the drill's dry run: it answers only reads ("get"), and resolves an unqualified
-# Velero kind the way the cluster does, to CloudNativePG's backups (NotFound).
+# Velero kind the way the cluster does, to CloudNativePG's backups (NotFound). Every call goes to calls.log, and every
+# refused one also to rejected.log: the test reads both, so a refused call the drill swallows (|| true) still fails it.
 FAKE_KUBECTL = r'''#!/usr/bin/env python3
 import json, sys
 args = sys.argv[1:]
 VELERO = set(json.loads(%(kinds)r))
 answers = json.loads(%(answers)r)
+call = " ".join(args)
+def log(name):
+    with open(%(logs)r + "/" + name, "a") as f:
+        f.write(call + "\n")
+def refuse(message):
+    log("rejected.log")
+    sys.exit(message)
+log("calls.log")
 words = [a for i, a in enumerate(args) if not a.startswith("-") and not (i and args[i - 1] in ("-n", "--context", "-l", "-o"))]
 verb, resource = (words + ["", ""])[:2]
 if verb != "get":
-    sys.exit("fake kubectl: the dry run must only read, not %%s" %% " ".join(args))
+    refuse("fake kubectl: the dry run must only read, not " + call)
 if resource.split(".")[0] in VELERO and not resource.endswith(".velero.io"):
-    sys.exit('Error from server (NotFound): backups.postgresql.cnpg.io "%%s" not found' %% (words[2:] or ["?"])[0])
-call = " ".join(args)
+    refuse('Error from server (NotFound): backups.postgresql.cnpg.io "%%s" not found' %% (words[2:] or ["?"])[0])
 for needles, output in answers:
     if all(n in call for n in needles):
         sys.stdout.write(output)
         sys.exit(0)
-sys.exit("fake kubectl: unexpected call: " + call)
+refuse("fake kubectl: unexpected call: " + call)
 '''
 FAKE_DOCKER = """#!/bin/sh
+echo "docker $*" >> LOGS/calls.log
 case "$1 $2" in
   "info --format") echo 29.0.0 ;;
   "network ls") ;;
-  *) echo "fake docker: the dry run must not run $*" >&2; exit 1 ;;
+  *) echo "docker $*" >> LOGS/rejected.log; echo "fake docker: the dry run must not run $*" >&2; exit 1 ;;
 esac
 """
 
@@ -853,20 +862,29 @@ class DrillKubectlTest(unittest.TestCase):
             (["backupstoragelocations.velero.io default", "prefix"], ""),
             (["backups.velero.io velero-daily-20261215020041", "phase"], "Completed"),
         ]
-        bin_dir = root / "bin"
+        bin_dir, logs = root / "bin", root / "logs"
         bin_dir.mkdir()
+        logs.mkdir()
         kubectl, docker = bin_dir / "kubectl", bin_dir / "docker"
-        kubectl.write_text(FAKE_KUBECTL % {"kinds": json.dumps(sorted(VELERO_KINDS)), "answers": json.dumps(answers)})
-        docker.write_text(FAKE_DOCKER)
+        kubectl.write_text(FAKE_KUBECTL % {"kinds": json.dumps(sorted(VELERO_KINDS)), "answers": json.dumps(answers),
+                                           "logs": str(logs)})
+        docker.write_text(FAKE_DOCKER.replace("LOGS", str(logs)))
         for tool in (kubectl, docker):
             tool.chmod(0o755)
-        return subprocess.run(["bash", str(drill), "--from-backup", "velero-daily-20261215020041"], capture_output=True,
-                              text=True, timeout=60, env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
-                                                          "KUBECTL": str(kubectl)})
+        result = subprocess.run(["bash", str(drill), "--from-backup", "velero-daily-20261215020041"], capture_output=True,
+                                text=True, timeout=60, env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                                                            "KUBECTL": str(kubectl)})
+        read = lambda name: (logs / name).read_text().splitlines() if (logs / name).exists() else []
+        return result, read("calls.log"), read("rejected.log")
 
     def test_the_from_backup_dry_run_preflight_passes_against_an_api_that_rejects_bare_velero_kinds(self):
-        result = self.dry_run(DRILL)
+        result, calls, rejected = self.dry_run(DRILL)
         self.assertEqual(result.returncode, 0, result.stderr)
+        # Every call was a read the fake API answered: none was refused, even one the drill might swallow.
+        self.assertEqual(rejected, [])
+        kubectl_calls = [c for c in calls if not c.startswith("docker ")]
+        self.assertEqual(len(kubectl_calls), 12, calls)
+        self.assertTrue(all(c.split()[2] == "get" for c in kubectl_calls), calls)
         self.assertIn("DRY RUN: nothing was changed", result.stdout)
         self.assertIn("(skipped: --from-backup velero-daily-20261215020041)", result.stdout)
         self.assertIn("repository s3://velero/kopia/relay/ at 192.0.2.10:7070", result.stderr)
@@ -876,10 +894,11 @@ class DrillKubectlTest(unittest.TestCase):
         self.addCleanup(shutil.rmtree, root)
         bare = root / "drill.sh"
         bare.write_text(DRILL.read_text().replace('get backups.velero.io "$FROM_BACKUP"', 'get backup "$FROM_BACKUP"'))
-        result = self.dry_run(bare)
+        result, _, rejected = self.dry_run(bare)
         self.assertEqual(result.returncode, 3, result.stderr)
         self.assertIn('backups.postgresql.cnpg.io "velero-daily-20261215020041" not found', result.stderr)
         self.assertIn("REFUSED: backup velero-daily-20261215020041 is not Completed", result.stderr)
+        self.assertEqual(rejected, ["-n velero get backup velero-daily-20261215020041 -o jsonpath={.status.phase}"])
 
 
 if __name__ == "__main__":
