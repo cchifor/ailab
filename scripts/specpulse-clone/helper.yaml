@@ -1,0 +1,56 @@
+# One-off maintenance pod for the kartra.com clone (PLAN.md). Applied by hand ONLY while Deployment/specpulse-hosted is at
+# replicas 0 (both PVCs are RWO); deleted before the scale-up. Same image, user and restrictions as the app; no network use,
+# no service-account token. The registry is only ever OPENED read-only (mode=ro); its volume is mounted read-write because a
+# WAL database needs its -shm sidecar, and immutable=1 would ignore frames still in the WAL after the app's shutdown.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: specpulse-clone-helper
+  namespace: specpulse-hosted
+  labels:
+    app.kubernetes.io/name: specpulse-clone-helper
+    app.kubernetes.io/part-of: specpulse-hosted
+spec:
+  automountServiceAccountToken: false
+  restartPolicy: Never
+  activeDeadlineSeconds: 10800
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 10001
+    runAsGroup: 10001
+    fsGroup: 10001
+    fsGroupChangePolicy: OnRootMismatch
+    seccompProfile:
+      type: RuntimeDefault
+  containers:
+    - name: helper
+      image: registry.chifor.me/specpulse/specpulse@sha256:d1c8efb819e1b26042278c2d9a9bd5027d6fab412b9ed9a4ab690a3214952c8f
+      command: ["python", "-c", "import time; time.sleep(10800)"]
+      env:
+        - { name: HOME, value: /tmp }
+        - { name: SQLITE_TMPDIR, value: /tmp }
+        - { name: SPECPULSE_UI, value: all }  # as the app's web container: smoke renders the same pages
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities:
+          drop: [ALL]
+        readOnlyRootFilesystem: true
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        seccompProfile:
+          type: RuntimeDefault
+      resources:
+        requests: { cpu: 500m, memory: 1Gi }
+        limits: { cpu: "2", memory: 3Gi }
+      volumeMounts:
+        - { name: control, mountPath: /control }
+        - { name: customers, mountPath: /data }
+        - { name: tmp, mountPath: /tmp }
+  volumes:
+    - name: control
+      persistentVolumeClaim: { claimName: control }
+    - name: customers
+      persistentVolumeClaim: { claimName: customers }
+    - name: tmp
+      emptyDir: { sizeLimit: 4Gi }
