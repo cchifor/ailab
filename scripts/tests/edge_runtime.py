@@ -1048,10 +1048,14 @@ def full_pass(fx, seconds=30):
 
 def settled_invalid(fx, seconds=60):
     """edge_cert_invalid_total once it is unchanged across a full reloader pass (None if it never settles): a pass
-    that read a pair before the test changed it counts it late, and a slow mount shows the change late."""
+    that read a pair before the test changed it counts it late, and a slow mount shows the change late. An unreadable
+    counter (-1: the metrics file mid-write) is not a reading, so two of them are not a stable value."""
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:
         before = invalid_total(fx)
+        if before < 0:
+            time.sleep(0.5)
+            continue
         if full_pass(fx) and invalid_total(fx) == before:
             return before
     return None
