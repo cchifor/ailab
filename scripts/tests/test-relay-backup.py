@@ -235,6 +235,23 @@ class RolloutWiringTest(unittest.TestCase):
             self.assertEqual(claim["spec"]["accessModes"], ["ReadWriteOnce"])
             self.assertEqual(claim["metadata"]["annotations"]["kustomize.toolkit.fluxcd.io/prune"], "disabled")
 
+    def test_archive_quotas_and_holder_mount(self):
+        docs = list(yaml.safe_load_all((REPO / "kubernetes/apps/apps/relay/relay.yaml").read_text()))
+        pod = next(d for d in docs if d["kind"] == "Deployment")["spec"]["template"]["spec"]
+        runtime = next(c for c in pod["containers"] if c["name"] == "relay")
+        env = {e["name"]: e.get("value") for e in runtime["env"]}
+        # Whole bytes, as Relay's strict parser requires: 24 GiB, 48 GiB, 2 GiB.
+        self.assertEqual(env["RELAY_AGENT_ARCHIVE_ENVIRONMENT_MAX_BYTES"], str(24 * 1024 ** 3))
+        self.assertEqual(env["RELAY_AGENT_ARCHIVE_TENANT_MAX_BYTES"], str(48 * 1024 ** 3))
+        self.assertEqual(env["RELAY_AGENT_ARCHIVE_FREE_FLOOR_BYTES"], str(2 * 1024 ** 3))
+        # Only the credential-free holder mounts the set, read-only; the runtime never sees it.
+        holder = next(c for c in pod["containers"] if c["name"] == "backup-holder")
+        self.assertIn({"name": "archive-backup", "mountPath": "/archive-backup", "readOnly": True}, holder["volumeMounts"])
+        self.assertNotIn("envFrom", holder)
+        self.assertNotIn("archive-backup", [v["name"] for v in runtime["volumeMounts"]])
+        volume = next(v for v in pod["volumes"] if v["name"] == "archive-backup")
+        self.assertEqual(volume, {"name": "archive-backup", "persistentVolumeClaim": {"claimName": "relay-archive-backup"}})
+
 
 if __name__ == "__main__":
     unittest.main()
