@@ -1,0 +1,33 @@
+# Read-only, bucket-scoped versitygw key for the unscheduled SpecPulse off-site leg (rclone-specpulse-cronjob.yaml, phase 2.5).
+# The bucket `specpulse-backups` is owned by the gateway's admin account; its bucket policy grants this key s3:ListBucket and
+# s3:GetObject only: it cannot write, delete or change the policy, and ListBuckets shows it no bucket. The uploader key (write,
+# no delete) is held by the owner, never in the cluster. docs/runbooks/specpulse-hosted.md "Offline backup and restore drill".
+apiVersion: v1
+kind: Secret
+metadata:
+    name: specpulse-backups-reader
+    namespace: backup-offsite
+type: Opaque
+stringData:
+    access_key_id: ENC[AES256_GCM,data:Osxrq6alIOpdKl9tuOiSl3RNww8=,iv:/Kmn03UGMRlwCRWHYHXsCf870DMe47EoVt54wNZqL7k=,tag:7bsWLROeGsCxYWAGNfohww==,type:str]
+    secret_access_key: ENC[AES256_GCM,data:zJUvGGjStSZv3UdurZlYCSyE4XIWWIavT0k5qkI9tcVy5AcfXwy9PA==,iv:lF3w/foHpi3UKC6BQkFWdidRZJ7f9GESS5T3VyFUUXo=,tag:TpfRffhSf3ToE4UBp7csOg==,type:str]
+sops:
+    kms: []
+    gcp_kms: []
+    azure_kv: []
+    hc_vault: []
+    age:
+        - recipient: age1g0exjqgq9l52m8g7hqkqelc3kcam4wwlkngzjhn5wv6dzxfjdceqdyfl4t
+          enc: |
+            -----BEGIN AGE ENCRYPTED FILE-----
+            YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBKYUo5SnB4QW9TaFZUTi9X
+            YXBNZHd4YTRxRjJ5RS95cFI3dDVLMEpQaGxZCllueDAzOWhvUUo0aFNYUENMRnNw
+            ZVdBbDFrY1JpNGZZOUc3NnBRWTV4amcKLS0tICtpR3Q3L3NLWHQ5b2o1OUNleUVO
+            VW5SZ3FrNVhrQ0QxRnZUeGVaN1RHUXcK1ju14f+1cmA/f9mVrCG9px6Gi789EbG5
+            5FO3D9KRp85kI9pJFpgbA0xYFGB9PJ/wS2nDeCNKamtAc1hUK37vew==
+            -----END AGE ENCRYPTED FILE-----
+    lastmodified: "2026-12-15T14:32:45Z"
+    mac: ENC[AES256_GCM,data:ToB13AcUDxKZYfmergy3fgBLcZXTWyXrh8O2L2JZwHtu/OGX2eP4MjeaTcP6OEQfFeF08hGZ18Ix/bUIcrgNwOJfoJiCYA8kPbI9AnVvAq8+oAGWSrrF2W7FAE3NCIgkC6FH3y5NHk9tnOfVwFIPkTiswhthNhB/uRcWh9XqeN8=,iv:BXXo6C3+DNPR2D2IdpnXxH9NMwHQs5Fbfi00DVZA/GA=,tag:s/KC7n/1mJ4WZK2ls9zugA==,type:str]
+    pgp: []
+    encrypted_regex: ^(data|stringData)$
+    version: 3.9.4

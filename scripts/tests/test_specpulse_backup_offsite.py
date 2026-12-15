@@ -89,6 +89,17 @@ class SpecpulseOffsiteLegTests(unittest.TestCase):
     def test_listed_in_the_kustomization(self):
         self.assertIn("rclone-specpulse-cronjob.yaml", doc("kustomization.yaml")["resources"])
 
+    def test_the_reader_secret_is_listed_and_every_value_is_encrypted(self):
+        self.assertIn("specpulse-backups-reader.sops.yaml", doc("kustomization.yaml")["resources"])
+        s = doc("specpulse-backups-reader.sops.yaml")
+        self.assertEqual((s["kind"], s["metadata"]["name"], s["metadata"]["namespace"]),
+                         ("Secret", "specpulse-backups-reader", "backup-offsite"))
+        # exactly the two keys the CronJob mounts as files, and no plaintext value
+        items = {i["key"] for v in self.pod["volumes"] if v["name"] == "reader" for i in v["secret"]["items"]}
+        self.assertEqual(set(s["stringData"]), items)
+        self.assertTrue(all(str(v).startswith("ENC[AES256_GCM,") for v in s["stringData"].values()))
+        self.assertNotIn("data", s)
+
 
 if __name__ == "__main__":
     unittest.main()
