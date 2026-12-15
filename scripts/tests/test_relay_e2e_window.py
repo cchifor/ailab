@@ -9,6 +9,7 @@ import io
 import json
 import os
 import shutil
+import signal
 import stat
 import tempfile
 import threading
@@ -754,6 +755,7 @@ class ArchiveHub:
 
     def __init__(self, tar, gz, mode="ok", listed=True):
         self.tar, self.gz, self.mode, self.listed, self.paths = tar, gz, mode, listed, []
+        self.stop = threading.Event()
         hub = self
 
         class H(http.server.BaseHTTPRequestHandler):
@@ -789,6 +791,20 @@ class ArchiveHub:
                 extra = [("Content-Encoding", "br")] if hub.mode == "encoded" else []
                 if hub.mode == "truncate":
                     data = data[:len(data) // 2]  # then the connection closes (HTTP/1.0), short of Content-Length
+                if hub.mode == "stall":  # no headers at all for 30 s
+                    if hub.stop.wait(30):
+                        return
+                if hub.mode == "trickle":  # the headers, then one byte every 2 s: no read ever stalls 60 s
+                    self.reply(200, b"", "application/gzip", length)
+                    for b in data:
+                        try:
+                            self.wfile.write(bytes([b]))
+                            self.wfile.flush()
+                        except OSError:
+                            return  # the client went away
+                        if hub.stop.wait(2):
+                            return
+                    return
                 self.reply(200, data, "application/gzip", length, extra)
 
         self.srv = http.server.ThreadingHTTPServer(("127.0.0.1", 0), H)
@@ -796,6 +812,7 @@ class ArchiveHub:
         self.url = f"http://127.0.0.1:{self.srv.server_address[1]}"
 
     def close(self):
+        self.stop.set()
         self.srv.shutdown()
         self.srv.server_close()
 
@@ -831,6 +848,42 @@ class DownloadCall(unittest.TestCase):
         self.assertNotIn("http", text)
         self.assertNotIn("/download", text)
         self.assertEqual([p for p in hub.paths if "/download" in p], [DOWNLOAD_PATH])
+
+    def run_until(self, mode, until_in_s):
+        """download_archive against a hub in `mode`, with --until until_in_s away; returns rc, out and the seconds
+        between --until and the return."""
+        self.c.DOWNLOAD_MIN_START_S = 1
+        hub = ArchiveHub(self.tar, self.gz, mode)
+        self.addCleanup(hub.close)
+        socks, real = [], self.c._sock_timeout
+        self.c._sock_timeout = lambda r: (socks.append(real(r)), socks[-1])[1]
+        before = (signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL))
+        until = time.time() + until_in_s
+        rc, out = self.c.download_archive(self.c._admin_call().Client(hub.url), K4, A1,
+                                          hashlib.sha256(self.tar).hexdigest(), until, out_dir=self.out)
+        late = time.time() - until
+        self.assertEqual((signal.getsignal(signal.SIGALRM), signal.getitimer(signal.ITIMER_REAL)), before)  # disarmed
+        return rc, out, late, socks
+
+    def test_a_trickling_transfer_stops_at_until_not_at_the_next_read(self):
+        # one byte every 2 s: each recv returns long before a 60 s stall, and r.read(1 MiB) never returns, so the
+        # between-reads check alone would run for weeks; the SIGALRM ends it at --until
+        rc, out, late, socks = self.run_until("trickle", 5)
+        self.assertEqual((rc, out["outcome"], out["sha256"]), (1, "timeout", None))
+        self.assertLess(abs(late), 1.0)
+        self.assertEqual(os.listdir(self.out), [])  # the part is gone
+        self.assertTrue(socks and socks[0] is not None)  # the real socket's read timeout was reachable and capped
+
+    def test_a_hub_that_never_answers_stops_at_until(self):
+        rc, out, late, _ = self.run_until("stall", 3)
+        self.assertEqual((rc, out["outcome"]), (1, "timeout"))
+        self.assertLess(abs(late), 1.0)
+        self.assertEqual(os.listdir(self.out), [])
+
+    def test_a_verified_transfer_disarms_the_alarm_before_returning(self):
+        rc, out, late, _ = self.run_until("ok", 30)
+        self.assertEqual((rc, out["outcome"]), (0, "verified"))
+        self.assertLess(late, 0)
 
     def test_a_truncated_transfer_leaves_no_file(self):
         _, rc, out = self.run_hub("truncate")
@@ -951,8 +1004,8 @@ class DownloadCall(unittest.TestCase):
                     off[0] += listing_s
                 return r
         seen, real = [], self.c._transfer
-        self.c._transfer = lambda r, f, s, t, h, deadline: (seen.append(deadline - fake.monotonic()),
-                                                            real(r, f, s, t, h, deadline))[1]
+        self.c._transfer = lambda r, f, s, t, h, deadline, *rest: (seen.append(deadline - fake.monotonic()),
+                                                                   real(r, f, s, t, h, deadline, *rest))[1]
         until = time.time() + until_in_s
         rc, out = self.c.download_archive(Slow(), K4, A1, hashlib.sha256(self.tar).hexdigest(), until,
                                           out_dir=self.out)
@@ -1306,6 +1359,27 @@ class DownloadWindow(unittest.TestCase):
         self.assertEqual(self.main(), 1)
         self.assertEqual(self.emitted[-1]["outcome"], "truncated")
         self.assertEqual(os.listdir(self.dir), [])
+
+    def test_a_trickle_ends_at_the_windows_cutoff_with_no_file_and_no_temp_directory(self):
+        c = load("relay_e2e_call_dl_trickle", ROOT / "scripts" / "relay-e2e-call.py")
+        c.DOWNLOAD_MIN_START_S = 1
+        self.w.DOWNLOAD_MIN_S = 1
+        self.window(self.w.DOWNLOAD_MARGIN_S + 5)  # the cutoff is 5 s away
+        hub = ArchiveHub(self.tar, self.gz, "trickle")
+        self.addCleanup(hub.close)
+        seen = {}
+
+        def container(mount):
+            op = self.calls[-1][0]
+            seen["until"] = int(op[op.index("--until") + 1])
+            return c.download_archive(c._admin_call().Client(hub.url), K4, op[2], op[op.index("--tar-sha256") + 1],
+                                      seen["until"], out_dir=mount)
+        self.container = container
+        with redirect_stderr(io.StringIO()):
+            self.assertEqual(self.main(), 1)
+        self.assertLess(abs(time.time() - seen["until"]), 1.5)  # --until is whole seconds
+        self.assertEqual(self.emitted, [{"archiveId": A1, "bytes": 0, "sha256": None, "outcome": "timeout"}])
+        self.assertEqual(os.listdir(self.dir), [])  # neither FILE nor the temp directory
 
     def test_call_mounts_only_the_fresh_directory_and_runs_as_the_caller(self):
         w = load("relay_e2e_window_dl_call", ROOT / "scripts" / "relay-e2e-window.py")

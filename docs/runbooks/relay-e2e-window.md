@@ -241,10 +241,12 @@ What it does:
 - **Bounds.** When it checks the Lease, it fixes an absolute cutoff: 2 minutes before the window's deadline, and
   at most 30 minutes away. The database lookup, OpenBao, sign-in and the listing come out of the transfer's time,
   never out of the 2 minutes. It refuses to start the container with less than 2 minutes of transfer time left.
-  The container refuses to send the request with less than 60 s left once it has listed (`too-late`). The
-  workstation removes the container 60 s after the cutoff, still a minute inside the window. Each read may stall
-  for at most 60 s, and the hub itself cuts a reader slower than 64 KiB/s. FILE's filesystem must have room for
-  the archive.
+  The container refuses to send the request with less than 60 s left once it has listed (`too-late`).
+  The container itself stops at the cutoff (`--until`). A SIGALRM ends the transfer there, even in the middle of
+  a read that a trickling connection keeps alive (`timeout`). It is disarmed before the file is synced and
+  published. Each socket wait is capped at 60 s or the time left, whichever is less. The workstation removes the
+  container 60 s after the cutoff, still a minute inside the window, as the backstop. The hub itself cuts a
+  reader slower than 64 KiB/s. FILE's filesystem must have room for the archive.
 - **Output.** It prints only the archive id, the byte count, the sha256 of FILE (the `.tar.gz`) and the outcome,
   on every path: no URL, cookie or content. Failure outcomes include `truncated`, `timeout`, `too-late`,
   `digest-mismatch`, `size-mismatch`, `corrupt`, `not-listed`, `busy`, `refused`, `exists`, `unreadable`,
