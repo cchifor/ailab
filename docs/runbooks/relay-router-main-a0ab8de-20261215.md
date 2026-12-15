@@ -35,10 +35,16 @@ and `assets/index-BgRqsW2R.css` (were `index-CggH85tA.js` and `index-rDhgxSbm.cs
   `status` and the other fields it knows;
 - `publicLimits` strips `seat` and `statusObservedAt` only, so its `GET /admin/v1/usage` passes a saved `display` through
   as `limits.display` until that account's next reading. Its console does not read the field;
-- its next reading for an account saves a new object without `display`. a0ab8de rebuilds `display` from such a reading
-  (`before.display ?? displayOf(before)`).
+- its next reading for an account saves a new object without `display`. This is from reading the code, not from
+  staging: in f1ee614's `packages/plugins/usage/index.ts`, the usage service's `record()` builds the saved reading as
+  `{ ...observation, ...status, seat }` (line 345) from the incoming reading. `steadied()` spreads that new reading, not
+  the saved one (line 30), and a windowless reply copies back only `windows`, `observedAt` and `source` (lines 347–351).
+  `persist()` then writes that object to the kv table (`putKv`, line 316). a0ab8de rebuilds `display` from such a
+  reading (`before.display ?? displayOf(before)`).
 
-So a rollback needs no data step. Staging shows each point.
+So a rollback needs no data step. Staging (run 3 below) shows the first three points: the previous image loads readings
+that carry `display`, its usage report answers 200 and passes the field through, and nothing logs an error. Staging had
+no egress, so the previous image took no new reading there: the fourth point rests on the code reading above.
 
 ## Storage
 
@@ -98,9 +104,8 @@ volume:
 |---|---|---|
 | 1. a0ab8de (the archive) on the copy | 1.20 s | 57/57 plugins (ids digest `68048b47…`, as live), revision 2974, 33/33 routes kept `trackingSince` 2026-12-14T19:26:07.560Z (pairs digest `e7c6ab2c…`). `/`, the JS, the CSS and the worker: `br` and `gzip` decode to the identity body, `Vary: accept-encoding`, `identity` carries `Content-Length`. The served JS and CSS carry `at-axis`, `plan-rows` and `Newest reading`. `GET /admin/v1/usage`: 20 accounts; the 9 configured subscriptions with a reading carry `limits.displayWindows` (claude-5 two windows, the others one), built from readings that have no `display` yet; `expectedWindows` is `weekly` + `weekly · overage included` on every Claude seat and `primary` on every Codex seat; no `display` field in the report. Clean stop; the readings were not rewritten |
 | 2. `display` written | | Every saved reading with windows (10) given the `display` that a0ab8de saves with a reading, computed by the archive's own `displayAfter` (no reading can reach a router with no egress) |
-| 3. **Rollback: e62b9575** on that data | 1.83 s | 57/57 plugins, revision 2974, 33/33 routes kept `trackingSince` (same digest). Its own bundle (`index-CggH85tA.js`, no card strings) with `br`, `gzip` and `identity` as before. `GET /admin/v1/usage` answers 200 with every reading, each passing its saved `display` through as `limits.display`, and no `displayWindows` or `expectedWindows`. No warning or error line beyond the staging one (worker budget configuration absent). The 10 readings still carry `display` after its stop |
+| 3. **Rollback: e62b9575** on that data | 1.83 s | 57/57 plugins, revision 2974, 33/33 routes kept `trackingSince` (same digest). Its own bundle (`index-CggH85tA.js`, no card strings) with `br`, `gzip` and `identity` as before. `GET /admin/v1/usage` answers 200 with every reading, each passing its saved `display` through as `limits.display`, and no `displayWindows` or `expectedWindows`. No warning or error line beyond the staging one (worker budget configuration absent). With no egress it took no new reading, so the 10 readings still carry `display` after its stop: this run does not exercise its save path |
 | 4. **Forward again: a0ab8de** | 1.31 s | 57/57, revision 2974, the clocks kept. Every subscription's `displayWindows` read from the saved `display`; no `display` in the report |
-
 | 5. **The published image** `eeb2f2c8…` on that data | 1.63 s | `/app/SOURCE_COMMIT` a0ab8de, 57/57, revision 2974, the clocks kept. The same compression, served card strings and usage report as runs 1 and 4: `displayWindows` and `expectedWindows` on all 9 subscriptions with a reading, no `display` |
 
 Runs 1, 2 and 4 used the archive in the pinned runtime, before the image was published; run 5 the image itself. Every
@@ -149,7 +154,9 @@ Revert this change. That restores:
 - the `chifor.me/source-commit` annotation `f1ee61468b6aa8e31f5cf837affec3aa4d166c2b`;
 - the `chifor.me/release` annotation `router-0.1.0-20261215-main-f1ee614`.
 
-No data step: the previous image loads readings that carry `display`, passes the field through in its usage report
-until each account's next reading, and then saves readings without it (staging, run 3). The backup label does not
+No data step. Staged (run 3): the previous image loads readings that carry `display`, its usage report answers 200 and
+passes the field through, and nothing logs an error. By code reading only (f1ee614's `record()` in
+`packages/plugins/usage/index.ts`, line 345, persisted by `persist()`; staging had no egress, so it took no reading):
+the previous image saves an account's next reading without `display`, so the field lasts until then. The backup label does not
 change and no configuration step is needed. The prepared revert branch `revert/llm-router-a0ab8de` is this PR's head
 plus one commit that restores the three values above in `router.yaml`.

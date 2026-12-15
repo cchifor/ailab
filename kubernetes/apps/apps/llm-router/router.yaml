@@ -150,12 +150,13 @@ spec:
           # never a side effect of wiring a secret.
           # SQLite stays at user_version 9 with the same 21 tables; no configuration field and no environment variable is
           # new. The backup label is unchanged, so the init container only verifies the existing
-          # pre-route-lifecycle-20261214 snapshot. Staged on a production copy, rollback rehearsed. Relay publication
-          # 192254; archive sha256:5362edde619d417b8f1643db10eafd3f347eb9cf0e04eae3f40a9dc5ba83f21f; see
-          # relay-router-main-a0ab8de-20261215.md.
+          # pre-route-lifecycle-20261214 snapshot. Staged on a production copy, with the previous image started on it.
+          # Relay publication 192254; archive sha256:5362edde619d417b8f1643db10eafd3f347eb9cf0e04eae3f40a9dc5ba83f21f;
+          # see relay-router-main-a0ab8de-20261215.md.
           # Rollback: revert this change (the previous image
           # registry.chifor.me/llm-router/router@sha256:e62b9575c9cc57b4a912be06fae34db863d844ace8f2717e8e3829b1df987304, source f1ee614).
-          # No data step: it loads saved readings that carry display and saves its next readings without it (staged).
+          # No data step: it loads saved readings that carry display and passes the field through in its usage report
+          # (staged), and by code reading (f1ee614 usage plugin record()) saves its next readings without it.
           image: registry.chifor.me/llm-router/router@sha256:eeb2f2c8bbaae7086e8276cd89cfec81a8f4dcf0a49b526744fc39cdab992ce1
           imagePullPolicy: IfNotPresent
           workingDir: /app
