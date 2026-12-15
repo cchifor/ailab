@@ -74,13 +74,26 @@ The committed tooling is the executed copy plus these fixes. The executed copy i
   - each line of a multi-line key file is also a needle, except PEM armour and comment lines.
 - `run.sh`:
   - `CLONE_DIR` defaults to the script's own directory;
-  - a failed transfer or a digest mismatch removes the target's `staged.db`;
+  - a failed transfer removes the target's `staged.db`. One EXIT trap covers every exit between staging and the
+    `transfer-ok` record: a stream failure, a failed or malformed digest read, a mismatch, a signal. It keeps the step
+    lock's release. If the removal itself fails, the step says so and points to the new `cleanup-target` step, which
+    refuses once `transfer-ok` exists;
   - `helper-up` needs `precheck` and `pre-down`'s records.
 - `podcheck.py`: `claims` names each other pod and its phase.
 
 `test_inflation.py` covers the new inflation on a synthetic database: a needle past 64 MiB, across an 8 MiB boundary, at
 the very end, absent, and in a value that is not zlib. Run it in a `python:3.12` container with
 `python -I scripts/specpulse-clone/test_inflation.py scripts/specpulse-clone`.
+
+`test_transfer.sh` runs the `transfer` step against a fake `kubectl` (36 checks; same container,
+`bash scripts/specpulse-clone/test_transfer.sh scripts/specpulse-clone`). It covers:
+- four failure points, each one: the target copy removed, no `transfer-ok`, the lock released, the source copy kept for
+  `cleanup-source`;
+- a failed removal: reported, with `cleanup-target`;
+- success;
+- `cleanup-target`'s guard.
+
+Two mutants each fail it: one without the cleanup trap, and one whose trap drops the lock release.
 
 ## After (app up)
 

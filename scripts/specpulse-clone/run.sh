@@ -6,7 +6,7 @@
 #   On 2026-12-14 it ran from a scratch copy mounted at /s/sp3/clone.
 #   online (app up):    check | snapshot | scan | transfer | precheck | pre-down
 #   window (app at 0):  wait-down | helper-up | sanitize | smoke | install | status | rollback | helper-down
-#   after (app up):     wait-up | postcheck | cleanup | cleanup-source
+#   after (app up):     wait-up | postcheck | cleanup | cleanup-source | cleanup-target (a failed transfer only)
 # The scale-down and scale-up are reviewed Git commits (runbook "Maintenance scale-down"), not steps here.
 # Each step requires the previous one's record in $R (bound to the snapshot digest d0); one step runs at a time.
 set -euo pipefail
@@ -101,16 +101,23 @@ transfer)
   size=$(src size "$SNAP"); [[ "$size" =~ ^[0-9]+$ ]] || die "size"
   tgt free /data $((4 * size + (2 << 30)))
   "${K[@]}" -n $NS_T exec "$TP" -c web -- python -c "import os; os.umask(0o077); os.mkdir('$STAGE', 0o700)" || die "stage exists or cannot be made"
+  # From here until transfer-ok is recorded, ANY exit (a die, a set -e failure, a signal) must not leave the unsanitized
+  # copy on the hosted volume: one trap removes it and says whether the removal was confirmed.
+  ok=0
+  drop_staged() {
+    if tgt rm "$STAGE/staged.db" >&2; then echo "transfer failed: the target's staged.db is removed; this STAMP is spent: cleanup-source, then a new STAMP" >&2
+    else echo "transfer failed AND the removal of the target's staged.db is NOT confirmed: run cleanup-target for this STAMP now, then cleanup-source" >&2; fi
+  }
+  trap '[ "$ok" = 1 ] || drop_staged; rmdir "$R/lock"' EXIT  # keeps the step lock's release (top of file)
   t0=$(date +%s)
   "${K[@]}" -n $NS_S exec "$SP" -c specpulse -- cat "$SNAP" \
     | "${K[@]}" -n $NS_T exec -i "$TP" -c web -- sh -c "umask 077 && cat > '$STAGE/staged.db'" \
-    || { tgt rm "$STAGE/staged.db" || true
-         die "transfer stream failed: the partial staged.db is removed (check: no $STAGE/staged.db); this STAMP's stage is spent; cleanup-source, then a new STAMP"; }
+    || die "transfer stream failed"
   d1=$(tgt digest "$STAGE/staged.db"); hex64 "$d1" "target digest"
-  [ "$d1" = "$d0" ] || { tgt rm "$STAGE/staged.db" || true
-                         die "digest mismatch after transfer: staged.db removed (check: no $STAGE/staged.db); cleanup-source, then a new STAMP"; }
+  [ "$d1" = "$d0" ] || die "digest mismatch after transfer"
   echo "transferred in $(( $(date +%s) - t0 )) s, digest equal"
   record transfer-ok "$d0"
+  ok=1; trap 'rmdir "$R/lock"' EXIT
   src rm "$SNAP" || die "transfer recorded, but the source temp copy remains: run cleanup-source"
   echo "TRANSFER OK (source temp removed)"
   ;;
@@ -186,6 +193,10 @@ postcheck)
 cleanup) tgt_pod; tgt cleanup "$STAGE" ;;
 cleanup-source)  # after a failed snapshot/scan/transfer: the source temp copy
   src_pod; src rm "$SNAP"
+  ;;
+cleanup-target)  # after a failed transfer whose own removal was not confirmed: the target's unsanitized staged.db
+  [ ! -s "$R/transfer-ok" ] || die "transfer-ok is recorded: staged.db is this run's input (cleanup, after postcheck)"
+  tgt_pod; tgt rm "$STAGE/staged.db"
   ;;
 *) die "unknown step $step" ;;
 esac

@@ -1,0 +1,100 @@
+#!/usr/bin/env bash
+# run.sh's transfer step against a fake kubectl: every failure after staging removes the target's staged.db (or says
+# it could not), the step lock is always released, transfer-ok only on success; cleanup-target's guard.
+# Run in a python:3.12 container: bash test_transfer.sh <dir of run.sh, clone.py, podcheck.py>
+set -uo pipefail
+SRC=$1
+W=$(mktemp -d); mkdir -p "$W/bin" "$W/clone"; cp "$SRC"/run.sh "$SRC"/clone.py "$SRC"/podcheck.py "$W/clone/"
+D0=$(printf 'a%.0s' $(seq 64))
+WANT=sha256:d1c8efb819e1b26042278c2d9a9bd5027d6fab412b9ed9a4ab690a3214952c8f
+cat > "$W/bin/kubectl" <<EOF
+#!/usr/bin/env bash
+# fake: SCEN=ok|digest-fails|digest-bad|digest-mismatch|stream-fails, RM=ok|fails; logs to \$FAKELOG
+ns=; args=("\$@")
+for ((i=0; i<\${#args[@]}; i++)); do [ "\${args[i]}" = -n ] && ns=\${args[i+1]}; done
+pod() { # \$1 containers (json list) \$2 inits (json list)
+  printf '{"metadata":{"name":"p-%s","uid":"u-%s"},"spec":{"containers":%s,"initContainers":%s},"status":{"phase":"Running","containerStatuses":%s,"initContainerStatuses":%s}}' \
+    "\$ns" "\$ns" "\$(python3 -c "import json,sys; print(json.dumps([{'name':n,'image':'r@$WANT'} for n in json.loads(sys.argv[1])]))" "\$1")" \
+    "\$(python3 -c "import json,sys; print(json.dumps([{'name':n,'image':'r@$WANT'} for n in json.loads(sys.argv[1])]))" "\$2")" \
+    "\$(python3 -c "import json,sys; print(json.dumps([{'name':n,'imageID':'x@$WANT','ready':True} for n in json.loads(sys.argv[1])]))" "\$1")" \
+    "\$(python3 -c "import json,sys; print(json.dumps([{'name':n,'imageID':'x@$WANT'} for n in json.loads(sys.argv[1])]))" "\$2")"
+}
+if [[ " \$* " == *" get pod "* ]]; then
+  if [ "\$ns" = specpulse ]; then p=\$(pod '["specpulse"]' '[]'); else p=\$(pod '["web","provision"]' '["prepare"]'); fi
+  if [[ " \$* " == *" -l "* ]]; then printf '{"items":[%s]}' "\$p"; else printf '%s' "\$p"; fi
+  exit 0
+fi
+# exec: the command after --
+for ((i=0; i<\${#args[@]}; i++)); do [ "\${args[i]}" = -- ] && break; done
+cmd=("\${args[@]:i+1}")
+case "\${cmd[0]} \${cmd[1]:-}" in
+  "python -c") exit 0 ;;                                   # mkdir of the stage
+  "cat "*) echo snapshot-bytes; exit 0 ;;                  # the source stream
+  "sh -c") cat > /dev/null; [ "\$SCEN" = stream-fails ] && exit 1; exit 0 ;;
+  "python -")
+    cat > /dev/null
+    case "\${cmd[2]}" in
+      size) echo 1000 ;;
+      free) echo free ok ;;
+      digest)
+        case "\$SCEN" in
+          digest-fails) echo "error: connection lost" >&2; exit 1 ;;
+          digest-bad) echo "not-a-digest" ;;
+          digest-mismatch) printf 'b%.0s' \$(seq 64); echo ;;
+          *) echo "$D0" ;;
+        esac ;;
+      rm) echo "RM \$ns \${cmd[3]}" >> "\$FAKELOG"; [ "\$RM" = fails ] && { echo "error: rm" >&2; exit 1; }; echo removed ;;
+      *) echo "unexpected clone.py command \${cmd[2]}" >&2; exit 9 ;;
+    esac ;;
+  *) echo "unexpected exec \${cmd[*]}" >&2; exit 9 ;;
+esac
+EOF
+chmod +x "$W/bin/kubectl"
+export PATH="$W/bin:$PATH"
+
+fails=0
+run() { # scen rm step -> sets OUT, RC; fresh records per case
+  local scen=$1 rm=$2 step=$3 stamp=20261215T0000${4}Z
+  R=$W/clone/run-$stamp; mkdir -p "$R"; printf '%s' "$D0" > "$R/d0"; printf '%s' "$D0" > "$R/scan-ok"
+  [ "${5:-}" = with-transfer-ok ] && printf '%s' "$D0" > "$R/transfer-ok"
+  export FAKELOG=$W/log-$stamp; : > "$FAKELOG"
+  OUT=$(SCEN=$scen RM=$rm STAMP=$stamp bash "$W/clone/run.sh" "$step" 2>&1); RC=$?
+}
+expect() { # name condition...
+  local name=$1; shift
+  if "$@"; then echo "PASS $name"; else echo "FAIL $name"; echo "$OUT" | sed 's/^/    | /'; fails=$((fails + 1)); fi
+}
+has() { grep -q -- "$1" <<< "$OUT"; }
+rm_target() { grep -q "^RM specpulse-hosted /data/.clone-.*/staged.db$" "$FAKELOG"; }
+rm_source() { grep -q "^RM specpulse /data/.clone-.*\.db$" "$FAKELOG"; }
+nolock() { [ ! -e "$R/lock" ]; }
+no_ok() { [ ! -e "$R/transfer-ok" ]; }
+
+n=10
+for s in digest-fails digest-bad digest-mismatch stream-fails; do
+  n=$((n + 1)); run "$s" ok transfer "$n"  # one STAMP (and record directory) per case
+  expect "$s: exit non-zero" test "$RC" -ne 0
+  expect "$s: target staged.db removed" rm_target
+  expect "$s: says removed" has "the target's staged.db is removed"
+  expect "$s: no transfer-ok" no_ok
+  expect "$s: lock released" nolock
+  expect "$s: source copy kept (cleanup-source)" bash -c "! grep -q '^RM specpulse /' '$FAKELOG'"
+done
+run digest-fails fails transfer 41
+expect "rm fails: exit non-zero" test "$RC" -ne 0
+expect "rm fails: says NOT confirmed + cleanup-target" has "NOT confirmed: run cleanup-target"
+expect "rm fails: lock released" nolock
+run ok ok transfer 42
+expect "ok: exit 0" test "$RC" -eq 0
+expect "ok: transfer-ok recorded" test -s "$R/transfer-ok"
+expect "ok: target NOT removed" bash -c "! grep -q '^RM specpulse-hosted' '$FAKELOG'"
+expect "ok: source temp removed" rm_source
+expect "ok: lock released" nolock
+run ok ok cleanup-target 43 with-transfer-ok
+expect "cleanup-target refuses after transfer-ok" test "$RC" -ne 0
+expect "cleanup-target: nothing removed" bash -c "! grep -q '^RM' '$FAKELOG'"
+run ok ok cleanup-target 44
+expect "cleanup-target removes staged.db" rm_target
+expect "cleanup-target exit 0" test "$RC" -eq 0
+echo; [ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAILED"
+exit "$fails"
