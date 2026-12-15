@@ -1,0 +1,202 @@
+#!/usr/bin/env bash
+# Clone specpulse.chifor.me's database into the hosted kartra.com workspace. Plan:
+# plans/2026-12-14-specpulse-standalone-clone-plan.md; record: docs/runbooks/specpulse-standalone-clone-20261214.md.
+# Usage (a tools container with kubectl + python3, bash): STAMP=<YYYYmmddTHHMMSSZ> bash <dir>/run.sh <step>
+#   CLONE_DIR defaults to this script's own directory, which must be writable: step records go to $CLONE_DIR/run-$STAMP.
+#   On 2026-12-14 it ran from a scratch copy mounted at /s/sp3/clone.
+#   online (app up):    check | snapshot | scan | transfer | precheck | pre-down
+#   window (app at 0):  wait-down | helper-up | sanitize | smoke | install | status | rollback | helper-down
+#   after (app up):     wait-up | postcheck | cleanup | cleanup-source | cleanup-target (a failed transfer only)
+# The scale-down and scale-up are reviewed Git commits (runbook "Maintenance scale-down"), not steps here.
+# Each step requires the previous one's record in $R (bound to the snapshot digest d0); one step runs at a time.
+set -euo pipefail
+[[ "${STAMP:-}" =~ ^20[0-9]{6}T[0-9]{6}Z$ ]] || { echo "REFUSE STAMP must be YYYYmmddTHHMMSSZ" >&2; exit 2; }
+K=(kubectl --context admin@ai)
+D=${CLONE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
+R=$D/run-$STAMP
+REALM=sp-1c3d4381c297bf3674e8a2b798ff3e5c
+WS=/data/workspaces/$REALM
+SNAP=/data/.clone-$STAMP.db
+STAGE=/data/.clone-$STAMP
+NS_S=specpulse NS_T=specpulse-hosted
+L_S=app.kubernetes.io/name=specpulse L_T=app.kubernetes.io/name=specpulse-hosted
+HELPER=specpulse-clone-helper
+
+die() { echo "FAIL $*" >&2; exit 1; }
+hex64() { [[ "$1" =~ ^[0-9a-f]{64}$ ]] || die "$2 is not a sha256"; }
+need() { [ -s "$R/$1" ] || die "step '$1' has not passed for this STAMP"; [ "$(cat "$R/$1")" = "$(cat "$R/d0")" ] || die "record $1 is for another snapshot"; }
+record() { printf '%s' "$2" > "$R/$1.tmp" && mv "$R/$1.tmp" "$R/$1"; }
+
+mkdir -p -m 700 "$R"
+mkdir "$R/lock" 2>/dev/null || die "another step holds $R/lock (remove it only if no step is running)"
+trap 'rmdir "$R/lock"' EXIT
+
+kj() { local out; out=$("${K[@]}" "$@" -o json) || die "kubectl $*"; printf '%s' "$out"; }
+# one pod by label: Running, not deleting, every listed container ready (restarts noted), all on d1c8efb8 -> "name uid"
+one_pod() {
+  local ns=$1 lbl=$2 cs=$3 inits=$4 list name uid
+  list=$(kj -n "$ns" get pod -l "$lbl")
+  name=$(printf '%s' "$list" | python3 -c 'import json,sys; i=json.load(sys.stdin)["items"]; print(i[0]["metadata"]["name"] if len(i)==1 else "")')
+  [ -n "$name" ] || die "want exactly one $ns pod"
+  uid=$(kj -n "$ns" get pod "$name" | python3 "$D/podcheck.py" pod "$cs" "$inits") || die "$ns pod $name"
+  echo "$name $uid"
+}
+src_pod() { read -r SP SP_UID < <(one_pod $NS_S $L_S specpulse -); [ -n "${SP:-}" ] || die "source pod"; }
+tgt_pod() { read -r TP TP_UID < <(one_pod $NS_T $L_T web,provision prepare); [ -n "${TP:-}" ] || die "target pod"; }
+# the window: Deployment desired 0 and observed, no app pod, nobody but the helper (if given) mounts the claims
+exclusive() {
+  local allowed=${1:--} n
+  kj -n $NS_T get deploy specpulse-hosted | python3 "$D/podcheck.py" deploy0 >/dev/null || die "deployment not at 0"
+  n=$(kj -n $NS_T get pod -l $L_T | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["items"]))') || die "app pod listing"
+  [ "$n" = 0 ] || die "$n app pod(s) exist"
+  kj -n $NS_T get pod | python3 "$D/podcheck.py" claims "$allowed" >/dev/null || die "claims in use"
+}
+helper_ok() {
+  local uid
+  uid=$(kj -n $NS_T get pod $HELPER | python3 "$D/podcheck.py" pod helper -) || die "helper pod"
+  [ "$uid" = "$(cat "$R/helper-uid")" ] || die "helper pod was replaced"
+  exclusive "$uid"
+}
+# clone.py on stdin: py <ns> <pod> <container> <command> [args...]
+py() { local ns=$1 pod=$2 c=$3; shift 3; "${K[@]}" -n "$ns" exec -i "$pod" -c "$c" -- python - "$@" < "$D/clone.py"; }
+src() { py $NS_S "$SP" specpulse "$@"; }
+tgt() { py $NS_T "$TP" web "$@"; }
+hlp() { helper_ok; py $NS_T $HELPER helper "$@"; }
+
+step=${1:?step}
+case "$step" in
+check)
+  src_pod; tgt_pod
+  src migcheck /data/specpulse.db
+  tgt migcheck $WS/app.db
+  size=$(src size /data/specpulse.db); [[ "$size" =~ ^[0-9]+$ ]] || die "size"
+  src free /data $((size + (1 << 30)))
+  tgt free /data $((4 * size + (2 << 30)))  # staged + work + sanitized + smoke copy
+  src gate /data/specpulse.db live
+  tgt pending
+  echo "CHECK OK (source $((size >> 20)) MiB with WAL)"
+  ;;
+snapshot)
+  src_pod
+  [ ! -e "$R/d0" ] || die "this STAMP already has a snapshot"
+  src gate /data/specpulse.db live
+  out=$(src snapshot /data/specpulse.db "$SNAP") || { echo "$out"; die "snapshot"; }
+  echo "$out"
+  d0=$(sed -n 's/^digest //p' <<< "$out"); hex64 "$d0" "snapshot digest"
+  src gate "$SNAP" file
+  [ "$(src digest "$SNAP")" = "$d0" ] || die "snapshot digest changed"
+  record d0 "$d0"
+  echo "SNAPSHOT OK $d0"
+  ;;
+scan)
+  src_pod; [ -s "$R/d0" ] || die "no snapshot"
+  [ "$(src digest "$SNAP")" = "$(cat "$R/d0")" ] || die "snapshot digest changed"
+  src scan "$SNAP"
+  record scan-ok "$(cat "$R/d0")"
+  echo "SCAN OK"
+  ;;
+transfer)
+  need scan-ok; src_pod; tgt_pod
+  d0=$(cat "$R/d0")
+  size=$(src size "$SNAP"); [[ "$size" =~ ^[0-9]+$ ]] || die "size"
+  tgt free /data $((4 * size + (2 << 30)))
+  "${K[@]}" -n $NS_T exec "$TP" -c web -- python -c "import os; os.umask(0o077); os.mkdir('$STAGE', 0o700)" || die "stage exists or cannot be made"
+  # From here until transfer-ok is recorded, ANY exit (a die, a set -e failure, a signal) must not leave the unsanitized
+  # copy on the hosted volume: one trap removes it and says whether the removal was confirmed.
+  ok=0
+  drop_staged() {
+    if tgt rm "$STAGE/staged.db" >&2; then echo "transfer failed: the target's staged.db is removed; this STAMP is spent: cleanup-source, then a new STAMP" >&2
+    else echo "transfer failed AND the removal of the target's staged.db is NOT confirmed: run cleanup-target for this STAMP now, then cleanup-source" >&2; fi
+  }
+  trap '[ "$ok" = 1 ] || drop_staged; rmdir "$R/lock"' EXIT  # keeps the step lock's release (top of file)
+  t0=$(date +%s)
+  "${K[@]}" -n $NS_S exec "$SP" -c specpulse -- cat "$SNAP" \
+    | "${K[@]}" -n $NS_T exec -i "$TP" -c web -- sh -c "umask 077 && cat > '$STAGE/staged.db'" \
+    || die "transfer stream failed"
+  d1=$(tgt digest "$STAGE/staged.db"); hex64 "$d1" "target digest"
+  [ "$d1" = "$d0" ] || die "digest mismatch after transfer"
+  echo "transferred in $(( $(date +%s) - t0 )) s, digest equal"
+  record transfer-ok "$d0"
+  ok=1; trap 'rmdir "$R/lock"' EXIT
+  src rm "$SNAP" || die "transfer recorded, but the source temp copy remains: run cleanup-source"
+  echo "TRANSFER OK (source temp removed)"
+  ;;
+precheck)  # online, read-only: everything sanitize checks before its first write
+  need transfer-ok; tgt_pod
+  tgt precheck "$STAGE" "$(cat "$R/d0")"
+  record precheck-ok "$(cat "$R/d0")"
+  ;;
+pre-down)  # just before merging the scale-down: record the running pod; nothing may be mid-provisioning
+  need precheck-ok; tgt_pod
+  tgt pending
+  record old-uid "$TP_UID"
+  echo "PRE-DOWN OK: old app pod $TP"
+  ;;
+wait-down)
+  for _ in $(seq 180); do
+    # a subshell: exclusive's die is an exit, which must end only this probe, not the loop
+    if (exclusive -) 2>/dev/null; then echo "DOWN: deployment at 0, no pod mounts the claims"; exit 0; fi
+    sleep 5
+  done
+  exclusive -
+  ;;
+helper-up)
+  need precheck-ok; [ -s "$R/old-uid" ] || die "pre-down has not run for this STAMP (wait-up needs its record)"
+  exclusive -
+  n=$(kj -n $NS_T get pod --field-selector metadata.name=$HELPER | python3 -c 'import json,sys; print(len(json.load(sys.stdin)["items"]))')
+  [ "$n" = 0 ] || die "a helper pod already exists (helper-down, then helper-up)"
+  "${K[@]}" apply -f "$D/helper.yaml" || die "helper apply"
+  # two iSCSI attaches and possibly an image pull on a new node
+  "${K[@]}" -n $NS_T wait --for=condition=Ready "pod/$HELPER" --timeout=600s || die "helper not ready in 600 s: helper-down, then helper-up"
+  uid=$(kj -n $NS_T get pod $HELPER | python3 "$D/podcheck.py" pod helper -) || die "helper pod"
+  record helper-uid "$uid"
+  exclusive "$uid"
+  echo "HELPER UP"
+  ;;
+sanitize) need transfer-ok; hlp pending; hlp sanitize "$STAGE/staged.db" "$STAGE/sanitized.db" "$STAGE/manifest.json" "$(cat "$R/d0")" ;;
+smoke)    need transfer-ok; hlp smoke "$STAGE" ;;
+install)  need transfer-ok; hlp pending; hlp install "$STAGE" ;;
+status)   # read-only: through the helper while it exists, else through the running app's web container
+  if [ -s "$R/helper-uid" ] && "${K[@]}" -n $NS_T get pod $HELPER >/dev/null 2>&1; then hlp status "$STAGE"
+  else tgt_pod; tgt status "$STAGE"; fi ;;
+rollback) hlp rollback "$STAGE" ;;
+helper-down)
+  "${K[@]}" -n $NS_T delete pod $HELPER --wait=true --timeout=120s
+  echo "HELPER DOWN"
+  ;;
+wait-up)
+  old=$(cat "$R/old-uid"); [ -n "$old" ] || die "no old uid"
+  for _ in $(seq 180); do
+    if res=$(kj -n $NS_T get pod -l $L_T | python3 "$D/podcheck.py" ready-new "$old" 2>/dev/null); then
+      record new-pod "$res"
+      echo "UP: new pod uid ${res%% *}, 2/2 ready, web 0 restarts, d1c8efb8, started ${res##* }"; exit 0
+    fi
+    sleep 5
+  done
+  kj -n $NS_T get pod -l $L_T | python3 "$D/podcheck.py" ready-new "$old"
+  ;;
+postcheck)
+  tgt_pod
+  uid= started=
+  read -r uid started < "$R/new-pod" || true  # record writes no trailing newline, so read returns 1 at EOF
+  [ -n "$uid" ] && [ -n "$started" ] || die "no new-pod record (wait-up)"
+  [ "$uid" = "$TP_UID" ] || die "not the pod wait-up saw"
+  sleep 30  # the poll loop ticks every ready workspace every 5 s
+  tgt postcheck "$STAGE" "$started"
+  code=$(curl -s -o /dev/null -w '%{http_code}' --resolve specpulse.ai:443:192.168.0.51 https://specpulse.ai/login) || die "curl"
+  [ "$code" = 200 ] || die "LAN /login $code"
+  logs=$("${K[@]}" -n $NS_T logs "$TP" -c web) || die "log retrieval"
+  n=$(printf '%s\n' "$logs" | grep -c -E 'Workspace tick failed|Workspace polling deferred|Traceback' || true)
+  [ "$n" = 0 ] || die "web log has $n tick/poll failure line(s) since start"
+  echo "POSTCHECK OK: LAN /login 200, no tick/poll failure lines (the owner's signed-in look is the last check)"
+  ;;
+cleanup) tgt_pod; tgt cleanup "$STAGE" ;;
+cleanup-source)  # after a failed snapshot/scan/transfer: the source temp copy
+  src_pod; src rm "$SNAP"
+  ;;
+cleanup-target)  # after a failed transfer whose own removal was not confirmed: the target's unsanitized staged.db
+  [ ! -s "$R/transfer-ok" ] || die "transfer-ok is recorded: staged.db is this run's input (cleanup, after postcheck)"
+  tgt_pod; tgt rm "$STAGE/staged.db"
+  ;;
+*) die "unknown step $step" ;;
+esac
