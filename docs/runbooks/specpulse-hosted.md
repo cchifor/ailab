@@ -1161,7 +1161,8 @@ standalone pod into the hosted `web` container, inside one shell, and only its f
 container, the workspace key goes into that shell's environment, never into an argument. **This is the corrected
 derivation, the gateway's two steps.** The one run at 14:38Z had `key(root, "data:" + realm)`, one step short, and
 caused the incident below. Once `cchifor/specpulse` #122 is deployed, use its `secret-set` for a first install (below)
-and derive nothing:
+and derive nothing. Until then, **run the root guard first** ("The key check", below), and derive or write nothing if
+it fails: a key derived from a mounted root the web does not hold reproduces the incident.
 
 ```sh
 R=sp-1c3d4381c297bf3674e8a2b798ff3e5c
@@ -1196,8 +1197,8 @@ export SPECPULSE_SECRET_KEY
    scheduled run is Sun 20 Dec, 06:00 (UTC)`.
 
 **Repeating a copy after a rotation:**
-- The token: revoke the old token at GitHub first, then step 2 again with the corrected key above, then the key check
-  (below). `secret set` replaces the stored value, but the running web stops redacting the old one, so it must be
+- The token: the root guard first (below; write nothing if it fails), then revoke the old token at GitHub, then step 2
+  again with the corrected key above, then the key check (below). `secret set` replaces the stored value, but the running web stops redacting the old one, so it must be
   worthless by then. A workspace admin can instead replace it in Settings' credential form, which keeps the old value
   redacted. `secret-set` from #122 does not rotate: it refuses to replace a readable value, for the same reason.
 - A first install with #122 deployed (no `github_token` row yet): pipe the value into
