@@ -760,5 +760,146 @@ class RolloutWiringTest(unittest.TestCase):
         self.assertEqual(schedules["daily"]["template"]["ttl"], "168h")
 
 
+DRILL = REPO / "scripts/relay-archive-restore-drill.sh"
+# Velero's kinds, plural, singular and short. The cluster also serves backups.postgresql.cnpg.io, and kubectl resolves
+# a bare "backup" to CloudNativePG's: the drill's first --from-backup run refused on 2026-12-15 with
+# 'Error from server (NotFound): backups.postgresql.cnpg.io "relay-manual-202612151345" not found'.
+VELERO_KINDS = {
+    "backup", "backups", "restore", "restores", "schedule", "schedules", "backupstoragelocation", "backupstoragelocations",
+    "bsl", "volumesnapshotlocation", "volumesnapshotlocations", "vsl", "podvolumebackup", "podvolumebackups",
+    "podvolumerestore", "podvolumerestores", "backuprepository", "backuprepositories", "deletebackuprequest",
+    "deletebackuprequests", "downloadrequest", "downloadrequests", "serverstatusrequest", "serverstatusrequests", "ssr",
+    "dataupload", "datauploads", "datadownload", "datadownloads",
+}
+KUBECTL_VERBS = {"get", "wait", "create", "delete", "describe", "patch", "label", "annotate", "edit", "apply", "replace", "logs"}
+# A stand-in for the cluster's API in the drill's dry run: it answers only reads ("get"), and resolves an unqualified
+# Velero kind the way the cluster does, to CloudNativePG's backups (NotFound). Every call goes to calls.log, and every
+# refused one also to rejected.log: the test reads both, so a refused call the drill swallows (|| true) still fails it.
+FAKE_KUBECTL = r'''#!/usr/bin/env python3
+import json, sys
+args = sys.argv[1:]
+VELERO = set(json.loads(%(kinds)r))
+answers = json.loads(%(answers)r)
+call = " ".join(args)
+def log(name):
+    with open(%(logs)r + "/" + name, "a") as f:
+        f.write(call + "\n")
+def refuse(message):
+    log("rejected.log")
+    sys.exit(message)
+log("calls.log")
+words = [a for i, a in enumerate(args) if not a.startswith("-") and not (i and args[i - 1] in ("-n", "--context", "-l", "-o"))]
+verb, resource = (words + ["", ""])[:2]
+if verb != "get":
+    refuse("fake kubectl: the dry run must only read, not " + call)
+if resource.split(".")[0] in VELERO and not resource.endswith(".velero.io"):
+    refuse('Error from server (NotFound): backups.postgresql.cnpg.io "%%s" not found' %% (words[2:] or ["?"])[0])
+for needles, output in answers:
+    if all(n in call for n in needles):
+        sys.stdout.write(output)
+        sys.exit(0)
+refuse("fake kubectl: unexpected call: " + call)
+'''
+FAKE_DOCKER = """#!/bin/sh
+echo "docker $*" >> LOGS/calls.log
+case "$1 $2" in
+  "info --format") echo 29.0.0 ;;
+  "network ls") ;;
+  *) echo "docker $*" >> LOGS/rejected.log; echo "fake docker: the dry run must not run $*" >&2; exit 1 ;;
+esac
+"""
+
+
+def kubectl_resources(script):
+    """(line number, resource) for every kubectl call (the drill's k helper, kubectl, $KUBECTL) with a verb."""
+    found = []
+    for number, line in enumerate(script.splitlines(), 1):
+        words = line.replace("$(", " ").replace("(", " ").split()
+        for i, word in enumerate(words):
+            if word not in ("k", "kubectl", "$KUBECTL"):
+                continue
+            j = i + 1
+            while j < len(words) and words[j].startswith("-"):
+                j += 1 if "=" in words[j] else 2  # -n velero, --context admin@ai, --context=admin@ai
+            if j + 1 < len(words) and words[j] in KUBECTL_VERBS and not words[j + 1].startswith("-"):
+                for resource in words[j + 1].strip("'\"").split(","):
+                    found.append((number, resource.split("/")[0]))
+    return found
+
+
+class DrillKubectlTest(unittest.TestCase):
+    def test_every_velero_resource_the_drill_names_is_qualified(self):
+        resources = kubectl_resources(DRILL.read_text())
+        velero = [(n, r) for n, r in resources if r.split(".")[0].lower() in VELERO_KINDS]
+        unqualified = [(n, r) for n, r in velero if not r.endswith(".velero.io")]
+        self.assertEqual(unqualified, [], "name Velero kinds with their group, e.g. backups.velero.io")
+        # The parser sees the drill's calls: the BackupStorageLocation (4), the Backup (2) and the PodVolumeBackups.
+        self.assertEqual(sorted({r for _, r in velero}),
+                         ["backups.velero.io", "backupstoragelocations.velero.io", "podvolumebackups.velero.io"])
+        self.assertEqual(len(velero), 7)
+        # And it flags the shape that broke: a bare kind after flags, inside a command substitution.
+        self.assertEqual(kubectl_resources("""x=$(k -n velero get backup "$FROM_BACKUP" -o name)"""), [(1, "backup")])
+
+    def dry_run(self, drill):
+        root = Path(tempfile.mkdtemp(prefix="relay-drill-"))
+        self.addCleanup(shutil.rmtree, root)
+        pod = next(d for d in DOCS if d["kind"] == "CronJob")["spec"]["jobTemplate"]["spec"]["template"]["spec"]
+        node = next(c for c in pod["containers"] if c["name"] == "archives")["image"]
+        postgres = next(c for c in pod["initContainers"] if c["name"] == "database")["image"]
+        policy = next(d for d in yaml.safe_load_all((REPO / "kubernetes/apps/backup/velero/volume-policy.yaml").read_text())
+                      if d["metadata"]["name"] == "velero-volume-policy")["data"]["volume-policy.yaml"]
+        answers = [
+            (["cronjob relay-postgres-dump", "containers[*].name"], "archives"),
+            (["cronjob relay-postgres-dump", 'containers[?(@.name=="archives")].image'], node),
+            (["cronjob relay-postgres-dump", 'initContainers[?(@.name=="database")].image'], postgres),
+            (["deploy relay", 'containers[?(@.name=="relay")].image'], "registry.example/relay/control-plane@sha256:" + "0" * 64),
+            (["pvc relay-archive-backup", "velero-skip"], "weekly"),
+            (["pvc relay-agent-archives", "velero-skip"], "always"),
+            (["configmap velero-volume-policy", "volume-policy"], policy),
+            (["backupstoragelocations.velero.io default", "s3Url"], "https://192.0.2.10:7070"),
+            (["backupstoragelocations.velero.io default", "bucket"], "velero"),
+            (["backupstoragelocations.velero.io default", "region"], "us-east-1"),
+            (["backupstoragelocations.velero.io default", "prefix"], ""),
+            (["backups.velero.io velero-daily-20261215020041", "phase"], "Completed"),
+        ]
+        bin_dir, logs = root / "bin", root / "logs"
+        bin_dir.mkdir()
+        logs.mkdir()
+        kubectl, docker = bin_dir / "kubectl", bin_dir / "docker"
+        kubectl.write_text(FAKE_KUBECTL % {"kinds": json.dumps(sorted(VELERO_KINDS)), "answers": json.dumps(answers),
+                                           "logs": str(logs)})
+        docker.write_text(FAKE_DOCKER.replace("LOGS", str(logs)))
+        for tool in (kubectl, docker):
+            tool.chmod(0o755)
+        result = subprocess.run(["bash", str(drill), "--from-backup", "velero-daily-20261215020041"], capture_output=True,
+                                text=True, timeout=60, env={**os.environ, "PATH": f"{bin_dir}:{os.environ['PATH']}",
+                                                            "KUBECTL": str(kubectl)})
+        read = lambda name: (logs / name).read_text().splitlines() if (logs / name).exists() else []
+        return result, read("calls.log"), read("rejected.log")
+
+    def test_the_from_backup_dry_run_preflight_passes_against_an_api_that_rejects_bare_velero_kinds(self):
+        result, calls, rejected = self.dry_run(DRILL)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        # Every call was a read the fake API answered: none was refused, even one the drill might swallow.
+        self.assertEqual(rejected, [])
+        kubectl_calls = [c for c in calls if not c.startswith("docker ")]
+        self.assertEqual(len(kubectl_calls), 12, calls)
+        self.assertTrue(all(c.split()[2] == "get" for c in kubectl_calls), calls)
+        self.assertIn("DRY RUN: nothing was changed", result.stdout)
+        self.assertIn("(skipped: --from-backup velero-daily-20261215020041)", result.stdout)
+        self.assertIn("repository s3://velero/kopia/relay/ at 192.0.2.10:7070", result.stderr)
+
+    def test_the_fake_api_reproduces_the_bare_backup_refusal(self):
+        root = Path(tempfile.mkdtemp(prefix="relay-drill-bare-"))
+        self.addCleanup(shutil.rmtree, root)
+        bare = root / "drill.sh"
+        bare.write_text(DRILL.read_text().replace('get backups.velero.io "$FROM_BACKUP"', 'get backup "$FROM_BACKUP"'))
+        result, _, rejected = self.dry_run(bare)
+        self.assertEqual(result.returncode, 3, result.stderr)
+        self.assertIn('backups.postgresql.cnpg.io "velero-daily-20261215020041" not found', result.stderr)
+        self.assertIn("REFUSED: backup velero-daily-20261215020041 is not Completed", result.stderr)
+        self.assertEqual(rejected, ["-n velero get backup velero-daily-20261215020041 -o jsonpath={.status.phase}"])
+
+
 if __name__ == "__main__":
     unittest.main()

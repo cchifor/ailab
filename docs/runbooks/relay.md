@@ -213,6 +213,12 @@ done. `--self-test` runs the restore's container sequence on a tiny fixture with
 
 It stops before the hub, which needs a real Relay database. CI runs it in `test-relay-rollout-backup.py`.
 
+The drill names every Velero resource with its group (`backups.velero.io`, `podvolumebackups.velero.io`,
+`backupstoragelocations.velero.io`). The cluster also serves `backups.postgresql.cnpg.io`, and a bare `backup`
+resolves to it. So the first `--from-backup` run (2026-12-15) refused with `Error from server (NotFound):
+backups.postgresql.cnpg.io "relay-manual-202612151345" not found`. `test-relay-backup.py` pins this. Qualify Velero
+kinds in your own `kubectl` commands too.
+
 The drill:
 
 1. Creates a Job from `relay-postgres-dump` and reads the published set from its log. It refuses while a relay Job
@@ -304,6 +310,54 @@ digest-pinned PostgreSQL and Node images: read-only roots, dropped capabilities,
 read-only backup-role enforcement, real dump/restore with migrator ownership,
 plugin hashes, publication retry, corruption rejection and retention. The
 always-on `manifests` workflow runs it before a deployment change can merge.
+
+### Troubleshooting backup changes
+
+**Before removing a container from a Flux-owned object, check `managedFields` for a second Apply manager.** Flux
+applies with server-side apply as `kustomize-controller`. Another Apply manager that still owns fields of a container
+keeps them after Flux drops that container. Flux's server-side dry-run then fails, and the whole Kustomization (here
+`apps`) stops applying until the ownership is fixed.
+
+The matched-set change (#2393) moved `artifacts` from the `relay-postgres-dump` CronJob's containers to its init
+containers. A `relay-bootstrap` Apply of 2026-10-01T19:13:13Z still owned the old container's command, env, name,
+resources, securityContext and volumeMounts, but not its image. So from 13:30:36Z on 2026-12-15, `apps` failed every
+minute with:
+
+```text
+CronJob/relay/relay-postgres-dump dry-run failed (Invalid): CronJob.batch "relay-postgres-dump" is invalid: [spec.jobTemplate.spec.template.spec.containers[0].image: Required value, spec.jobTemplate.spec.template.spec.initContainers[1].name: Duplicate value: "artifacts"]
+```
+
+Before merging such a change, list the Apply managers, or reproduce Flux's check:
+
+```sh
+kubectl --context admin@ai -n relay get cronjob relay-postgres-dump -o json --show-managed-fields |
+  jq -r '.metadata.managedFields[] | select(.operation == "Apply") | .manager'
+kubectl --context admin@ai apply --server-side --dry-run=server --field-manager=kustomize-controller -f <render>
+```
+
+The fix, applied at about 13:35Z, removed only the stale entry, so Flux became the container's sole owner. Never
+clear every manager: then nobody owns the container, and Flux would not remove it either.
+
+1. List the entries with their indexes. One manager can hold several entries (one per operation or subresource),
+   and their order is not guaranteed.
+
+   ```sh
+   kubectl --context admin@ai -n relay get cronjob relay-postgres-dump -o json --show-managed-fields |
+     jq -r '.metadata.managedFields | to_entries[] | "\(.key) \(.value.manager) \(.value.operation) \(.value.time) \(.value.subresource // "-")"'
+   ```
+
+2. Remove the stale entry by its index `N`, testing its manager, operation and timestamp first, so the patch fails
+   if the list has changed. On 2026-12-15 the entry was `0 relay-bootstrap Apply 2026-10-01T19:13:13Z -`.
+
+   ```sh
+   kubectl --context admin@ai -n relay patch cronjob relay-postgres-dump --type=json -p '[
+     {"op":"test","path":"/metadata/managedFields/N/manager","value":"relay-bootstrap"},
+     {"op":"test","path":"/metadata/managedFields/N/operation","value":"Apply"},
+     {"op":"test","path":"/metadata/managedFields/N/time","value":"2026-10-01T19:13:13Z"},
+     {"op":"remove","path":"/metadata/managedFields/N"}]'
+   ```
+
+3. Check that `kustomize-controller` is the only Apply manager left, then let Flux retry (every minute).
 
 ## Recovery
 
