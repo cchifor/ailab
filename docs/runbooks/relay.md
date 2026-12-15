@@ -232,17 +232,36 @@ The drill:
    PostgreSQL 17.12 with the bootstrap roles and `pg_restore` as `relay_migrator`. It checks every table's row count
    against the dump, ownership, forced RLS and the runtime grants after migrate and bootstrap.
 5. Copies the archives to `store/ready`, fences with a fresh `generation.json` and starts the pinned hub image
-   networkless with `RELAY_AUTH_MODE=local` and a drill-only administrator token.
+   networkless with `RELAY_AUTH_MODE=local` and a drill-only administrator token. It copies the live hub's
+   `RELAY_INFRASTRUCTURE_INSTALLATIONS` and archive quotas. The hub registers the Saved work routes, the
+   download included, only when `RELAY_INFRASTRUCTURE_INSTALLATIONS=1`; without it every download is the
+   not-found handler's `404 {"error":"Not found"}`.
+
+The caller is the kind a real restore uses: a tenant administrator, that is, a user with an `admin` membership in
+`RELAY_TENANT_ID` and an unexpired session. A real restore signs in through OIDC; the drill signs in as `local:admin`
+(`bootstrap`). The download route checks, in order:
+
+1. the route is registered (`RELAY_INFRASTRUCTURE_INSTALLATIONS=1`);
+2. a `relay_session` cookie for an unexpired session with a membership (401 otherwise);
+3. the `admin` role (403), re-read under the owner's locks (`actorTenant`);
+4. the archive row on (worker, id) joined to `agent_archive_sessions` on (tenant, worker, environment), read as
+   `relay_app` with `relay.tenant_id` set, so forced RLS applies (404 `Saved work not found`);
+5. the archive and the session are not deleted and the session is unexpired (410), and the archive is `ready` (409);
+6. `store/ready/<storage_id>.tar.gz` exists (410).
+
+The drill tries every archive and prints each one's HTTP status and bytes. For a failed download it checks each of
+those predicates against its hub and the restored copy, one `[pass]` or `[FAIL]` line each. Then it finishes the
+wrong-generation check and fails at the end.
 
 PROVEN (exit 0) means all of these:
 
 - every `archives.json` row is still `ready` after startup recovery and a retention sweep;
-- each download, after signing in locally, matches `SHA256SUMS`, and its gunzip SHA-256 equals `stream_sha256`;
+- every download, after signing in locally, matches `SHA256SUMS`, and its gunzip SHA-256 equals `stream_sha256`;
 - a start with a wrong generation stops with the hub's own refusal, `Recovery generation unavailable or unfenced`
   (`restore-fence.js`), not merely a nonzero exit.
 
-FAILED is exit 1. INCONCLUSIVE (exit 2) means one of these: the hub did not start without a network; the hub with
-a wrong generation stopped without that refusal; or the set held no archive.
+FAILED is exit 1, and it outranks INCONCLUSIVE. INCONCLUSIVE (exit 2) means one of these: the hub did not start
+without a network; the hub with a wrong generation stopped without that refusal; or the set held no archive.
 Every local container, volume and network is removed on exit. Record each run here with the date, backup, set,
 archive count and result. **Drill record:** not yet run. The first run follows the first scheduled set after the
 matched-set change merges.

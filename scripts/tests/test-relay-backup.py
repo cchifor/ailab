@@ -840,6 +840,18 @@ class DrillKubectlTest(unittest.TestCase):
         # And it flags the shape that broke: a bare kind after flags, inside a command substitution.
         self.assertEqual(kubectl_resources("""x=$(k -n velero get backup "$FROM_BACKUP" -o name)"""), [(1, "backup")])
 
+    def test_the_drill_hub_registers_saved_work_and_tries_every_archive(self):
+        script = DRILL.read_text()
+        # Relay registers the Saved work and download routes only with RELAY_INFRASTRUCTURE_INSTALLATIONS=1 (main.ts,
+        # "if (workerRecovery)"). Without it every download was a 404 on 2026-12-15. The drill copies the live value.
+        loop = script[script.index("live_env=()"):script.index("start_hub() {")]
+        self.assertIn("for name in RELAY_INFRASTRUCTURE_INSTALLATIONS ", loop)
+        self.assertIn('${live_env[@]+"${live_env[@]}"}', script)
+        # Every archive is tried, and one failure does not end the run before the others and the fence check.
+        downloads = script[script.index("download.mjs\" <<'EOF'"):script.index("# Why a download failed")]
+        self.assertNotIn("throw Error('Download", downloads)
+        self.assertIn('fail "${joined%; }"', script)
+
     def dry_run(self, drill):
         root = Path(tempfile.mkdtemp(prefix="relay-drill-"))
         self.addCleanup(shutil.rmtree, root)
