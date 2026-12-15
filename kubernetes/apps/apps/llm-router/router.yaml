@@ -154,7 +154,8 @@ spec:
           # sha256:4433451a990896645d78d30572d10f5645843145f396b5458fc1f221808eef16; see relay-router-main-f1ee614-20261215.md.
           # Rollback: revert this change FIRST (the previous image
           # registry.chifor.me/llm-router/router@sha256:ffeaf88392e36a5c188b6d01b62591fa6ee03332c734d26d2be368dccaf7e840, source e55a8c4).
-          # It runs the same SQLite (3.53.4) and keeps maintaining the index; then optionally DROP INDEX trajectory_stats_v1.
+          # It runs the same SQLite (3.53.4) and keeps maintaining the index on every write: for a rollback over journal
+          # writes, also DROP INDEX trajectory_stats_v1 and check the writes recover (the record); otherwise it is optional.
           image: registry.chifor.me/llm-router/router@sha256:e62b9575c9cc57b4a912be06fae34db863d844ace8f2717e8e3829b1df987304
           imagePullPolicy: IfNotPresent
           workingDir: /app

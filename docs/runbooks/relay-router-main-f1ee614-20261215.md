@@ -141,6 +141,15 @@ Revert this change **first**. That restores:
 - the `chifor.me/release` annotation `router-0.1.0-20261215-main-e55a8c4`.
 
 The previous image keeps maintaining the index (same SQLite, above) and ignores it for reads. The backup label does not
-change and no configuration step is needed. Then, **optionally**, remove the index with `DROP INDEX trajectory_stats_v1`
-on the pod's database. SQLite removes that index's `sqlite_stat1` row with it; the rows `ANALYZE` wrote for the older
-journal indexes stay and only inform the query planner.
+change and no configuration step is needed.
+
+Then remove the index or not, **by the rollback's cause**:
+- **Journal writes** (a journal write error, a `*.failed` storage line, or writes that got slow): reverting the image
+  does not help, because the previous image still evaluates the index expression on every write. **Drop the index**:
+  in the router pod, open `/data/router.sqlite` with `node:sqlite` (WAL mode, beside the running router) and run
+  `DROP INDEX IF EXISTS trajectory_stats_v1`. Then check that new journal rows complete and that no storage error line
+  follows, before calling the rollback done.
+- **Anything else** (startup, plugins, reads, `validate-live`, routed traffic): dropping the index is optional.
+
+SQLite removes the index's `sqlite_stat1` row with it; the rows `ANALYZE` wrote for the older journal indexes stay and
+only inform the query planner. Rolling forward again rebuilds the index at start.
