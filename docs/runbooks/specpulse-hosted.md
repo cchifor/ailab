@@ -1095,6 +1095,28 @@ configuration. Before the merge, with no run or job in progress, the restore poi
 `/data/.pre-roll-20261215-8f9983e2` was taken: one workspace, `ok` at `0022_validation_sources`. Going back to
 `d1c8efb8` needs that workspace restored from it.
 
+2026-12-15, 19:47Z (#2411, merge `992245d5`): moved from `8f9983e2` to `76773348` (specpulse `fa49a87`, #122, publish
+run 192774). It is the standalone's build in the same PR.
+- No migration: the schema stays at 0025, so no restore point was taken. Going back is a re-pin of `8f9983e2`.
+- New in this build:
+  - The `web` binds its port, then writes the root mark (`/tmp/specpulse-root-mark`, on the `tmp-web` emptyDir),
+    then serves. If it can neither write the mark nor remove an earlier one, it does not serve.
+  - `secret-set` and `secret-check` refuse a mounted root that does not match the mark.
+  - A failed request prints `Request failed <Type> <route>` on the web's stderr.
+- Checked after the roll:
+  - Flux applied `992245d5` at 19:49:30Z.
+  - The pod started at 19:49:20Z: 2/2 Ready, 0 restarts, both containers on `76773348`.
+  - `secret-check` printed `github_token 310274 readable` and exited 0. That also shows that the mark exists and
+    matches.
+  - Anonymous `/` answered 303 to `/login`, and the sign-in page 200.
+  - The edge logged no 5xx on specpulse.ai or auth.specpulse.ai.
+  - The web's stderr had no line, so no `Request failed` and no `Root mark unavailable`.
+- The standalone's Recreate gap gave 7 requests a 502 at the edge, from 19:49:00Z to 19:50:26Z. Its container was
+  Ready at 19:50:42Z.
+- One unplanned exec, before the roll: at about 18:45Z, a guard bug in an operator's check script ran `python -m
+  specpulse.hosted secret-check <realm>` in the `be42f89` `web` container. That build exits 2 for any command but
+  `web`, `provision` and `install`, before it reads anything, so nothing was read or changed.
+
 ## The kartra.com workspace: analyses with the standalone's keys
 
 Enabled 2026-12-15, 14:37Z to 14:39Z (owner: "Enable analysis for kartra on specpulse.ai. Use the same keys that are
@@ -1205,8 +1227,9 @@ export SPECPULSE_SECRET_KEY
 - A first install with #122 deployed (no `github_token` row yet): pipe the value into
   `K exec -i deploy/specpulse-hosted -c web -- python -m specpulse.hosted secret-set "$R" github_token`. It stores it
   under the gateway's own key, prints only `stored github_token (<fingerprint>)`, and then runs the key check itself.
-- The key: write the new value to a temporary file in `<dir>` (0600), `os.replace` it over `router-key`, then run
-  the step 3 check.
+- The key: write the new value to a temporary file in `<dir>`, mode 0600 and owner 10001:10001, as the original
+  was. Writing it from the `web` container gives the owner, because the container runs as 10001. Create the file with
+  `O_EXCL` and mode 0600, as step 3 did. Then `os.replace` it over `router-key`, and run the step 3 check.
 - In both cases, compare the new fingerprint with the Secret's: the sha256 of the value, never the value.
 
 **Undo: pause, or revoke.** They are two different undos, and none of their steps restarts anything.
@@ -1249,7 +1272,9 @@ EOF
 **To pause**, in this order:
 1. **Schedule off:** the step 4 import with `schedule_cron = ""`. Then repeat the state check until it prints
    `schedule ''`: the poller has recorded it. It checks every workspace every 5 seconds.
-2. **Seat off, which is also what stops manual launches.** Replace `seats.toml` atomically with exactly the default
+2. **Seat off, which also stops manual launches on the owner's key.** It does not stop a run on a model connection
+   that an admin adds in Settings. Only removing the token stops that (the revoke, below). Replace `seats.toml`
+   atomically with exactly the default
    that `provision_storage` writes (90 bytes, sha256 `aad1c14da82b55c8…`):
 
    ```toml

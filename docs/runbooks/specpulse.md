@@ -70,6 +70,14 @@ Those can write to every repository the account reaches, including the GitHub mi
    (`kubectl -n specpulse rollout restart deploy/specpulse`).
 4. **Revoke the token it replaces** on GitHub, and confirm the old one answers 401. A rotation is complete only then.
 
+**The hosted kartra.com workspace holds copies.** Since 2026-12-15, the kartra.com workspace on specpulse.ai has
+one-time copies of this token and of `router-key`. It never reads this Secret. A rotation of either value must be
+repeated there. The order is in `docs/runbooks/specpulse-hosted.md`, "The kartra.com workspace", "Repeating a copy
+after a rotation". Revoking the old token at GitHub breaks that workspace's runs until it holds the new one.
+
+Its schedule, Sunday 06:00 UTC, is two hours after this installation's. Both run on the same router route and key.
+Keep the gap if you change either schedule.
+
 Rotation record: 2026-11-27, `e0784b` (personal resource owner, from #2054) was replaced by `310274` (`kartrainc`,
 Contents read-only; #2057). `e0784b` was revoked by the owner the same day; `/user` and both repositories answer 401.
 
