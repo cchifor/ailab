@@ -1167,7 +1167,10 @@ Never put the key in OpenBao, CI, a transcript or argv.
    `drive.readonly` under rclone's built-in OAuth client (not the cluster's client, whose reset in an incident would revoke
    it), the crypt values from the escrow, and the refresh token only (no usable access token is stored). It is published
    as `~/.sp-readback/rclone.conf` only once verified: the refresh token works, it lists the decrypted backups, and Google
-   reports exactly `drive.readonly` for rclone's client. The owner's only step is one browser sign-in and approval on the
+   reports exactly `drive.readonly` for rclone's client. If Google reports another grant, the file is kept unused and what it
+   reported (the scope names and the client id) is printed: a wider or another client's grant is deleted and revoked at
+   https://myaccount.google.com/permissions before authorizing again; a correct one means the check misread the answer
+   (report it; no second sign-in). The owner's only step is one browser sign-in and approval on the
    printed `http://127.0.0.1:53682/...` link. Attach the file to the password-manager entry; `just sp-readback-auth-verify`
    re-checks it (run it every few months: Google expires a refresh token unused for six months). Every read-back first
    requires `SP_RCLONE_CONF` to be an absolute path (as the helper prints it) to a file the user owns in an owner-only

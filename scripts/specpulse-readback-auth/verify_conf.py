@@ -16,9 +16,10 @@ parser and rclone's (comments, continuation lines, case-insensitive JSON keys) c
 `verify_conf.py copy <stamp>` (the read-back) verifies, then downloads gdrive-crypt:specpulse-backups/<stamp> into /out with
 that copy, so the token used is the one just checked.
 
-Exit 0: verified (and downloaded). Exit 3: the grant itself is wrong (another scope or client): the caller deletes the file,
-and the owner revokes the grant. Exit 1: anything else. Only fixed codes are printed: no token, no config text, no exception
-message, no listing, no tokeninfo body, and of rclone's errors only which known causes appeared."""
+Exit 0: verified (and downloaded). Exit 3: Google reports another grant (another scope or client; the scope names and the
+client id it reported are printed, as they are public identifiers): the caller keeps the file unused, so a misread answer
+costs no second sign-in. Exit 1: anything else. Only fixed codes are printed: no token, no config text, no exception
+message, no listing, no other tokeninfo field, and of rclone's errors only which known causes appeared."""
 import configparser
 import json
 import os
@@ -119,6 +120,11 @@ def run_rclone():
                           env=env, timeout=300)
 
 
+def _public(v):
+    v = v if isinstance(v, str) else ""
+    return v[:120] if re.fullmatch(r"[A-Za-z0-9._:/-]+", v) else "<%d other characters>" % len(v)
+
+
 def tokeninfo(token):
     req = urllib.request.Request(TOKENINFO, data=b"", method="POST", headers={
         "Authorization": "Bearer " + token, "Content-Type": "application/x-www-form-urlencoded"})
@@ -163,11 +169,12 @@ def _verify(src, copy):
         return 1
     scopes = sorted(str(info.get("scope", "")).split())
     client = info.get("azp") or info.get("aud")
-    if scopes != [SCOPE]:
-        print("FAIL readback-token-scope-is-not-exactly-drive.readonly (%d scopes)" % len(scopes))
-        return 3
-    if client != RCLONE_CLIENT:
-        print("FAIL readback-token-client-is-not-rclones-built-in-client")
+    if scopes != [SCOPE] or client != RCLONE_CLIENT:
+        # what Google reported, so a wrong grant can be told from a misread answer: scope names and the client id are
+        # public identifiers, not credentials (shown only in a fixed character set, at most 8 scopes)
+        print("FAIL readback-token-grant-is-not-drive.readonly-for-rclones-client: scopes %s; client (%s) %s" % (
+            ", ".join(_public(s) for s in scopes[:8]) or "none", "azp" if info.get("azp") else "aud",
+            "rclone's built-in" if client == RCLONE_CLIENT else _public(client)))
         return 3
     print("PASS readback-token-scope-is-exactly-drive.readonly, client rclone's built-in")
     return 0

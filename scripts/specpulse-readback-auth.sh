@@ -45,21 +45,38 @@ conf="$dir/rclone.conf"
 pending="$dir/rclone.conf.unverified"
 
 docker build -q -t "$IMAGE" "$(sp_hostpath "$HERE/specpulse-readback-auth")" >/dev/null
-# the network holds only this run's containers: a leftover with nothing attached is replaced, one in use refuses
-if docker network inspect "$NET" >/dev/null 2>&1; then
-  [ "$(docker network inspect -f '{{len .Containers}}' "$NET")" = 0 ] && docker network rm "$NET" >/dev/null ||
-    { echo "FAIL network-in-use ($NET has containers attached; is another run active?)" >&2; exit 1; }
-fi
-trap 'docker rm -f "$AUTH" >/dev/null 2>&1 || true; docker network rm "$NET" >/dev/null 2>&1 || true' EXIT
+# The network holds only this run's containers, and only the run that made it removes it (its labels name the run). A
+# leftover is removed only if nothing is attached AND the run that made it is gone (a run between its containers has none
+# attached); anything else refuses.
+host="$(hostname 2>/dev/null || echo unknown)"
+made_net=0
+trap 'docker rm -f "$AUTH" >/dev/null 2>&1 || true; [ "$made_net" != 1 ] || docker network rm "$NET" >/dev/null 2>&1 || true' EXIT
 trap 'exit 130' INT TERM HUP
-docker network create --subnet "$SUBNET" "$NET" >/dev/null
+if docker network inspect "$NET" >/dev/null 2>&1; then
+  read -r n by_host by_pid _ < <(docker network inspect \
+    -f '{{len .Containers}} {{or (index .Labels "sp.run-host") "-"}} {{or (index .Labels "sp.run-pid") "-"}}' "$NET") || true
+  gone=0
+  if [ "${by_pid:--}" = - ]; then gone=1
+  elif [ "$by_host" = "$host" ] && [[ "$by_pid" =~ ^[0-9]+$ ]] && ! kill -0 "$by_pid" 2>/dev/null; then gone=1; fi
+  [ "${n:-}" = 0 ] && [ "$gone" = 1 ] && docker network rm "$NET" >/dev/null ||
+    { echo "FAIL network-in-use ($NET belongs to a run that is still active, or has containers attached)" >&2; exit 1; }
+fi
+docker network create --subnet "$SUBNET" --label "sp.run-host=$host" --label "sp.run-pid=$$" "$NET" >/dev/null
+made_net=1
 
-# 0 = verified, 3 = the grant itself is wrong (another scope or client), anything else = not verified (kept for a retry)
+# 0 = verified, 3 = Google reports another grant (another scope or client), anything else = not verified; never published
+# unless 0, and never deleted here (a misread answer must not cost the owner a second sign-in)
 verify_file() {
   docker run "${HYG[@]}" --network "$NET" -v "$(sp_hostpath "$1"):/c/rclone.conf:ro" --entrypoint python3 "$IMAGE" \
     -I /opt/sp/verify_conf.py
 }
-# verifies the pending file and only then publishes it under its final name; a wrong grant is deleted
+wrong_grant() {
+  echo "FAIL Google reports a grant other than drive.readonly for rclone's own client (what it reported is printed above)." \
+       "$1 is kept and is never used. If that grant really is wider or another client's: delete $1, remove rclone's" \
+       "access at https://myaccount.google.com/permissions, and authorize again. If what it reported IS drive.readonly for" \
+       "client 202264815644.apps.googleusercontent.com, the check misread Google's answer: report it; do not authorize again." >&2
+}
+# verifies the pending file and only then publishes it under its final name
 settle() {
   local rc=0
   verify_file "$pending" || rc=$?
@@ -67,10 +84,7 @@ settle() {
     0) mv -n "$pending" "$conf" && [ ! -e "$pending" ] || { echo "FAIL readback-conf-not-published" >&2; exit 1; }
        echo "Done. Attach $conf to the password manager entry. Read-back:" \
             "SP_RCLONE_CONF=$conf just sp-backup-readback <stamp> <manifest-sha256>" >&2 ;;
-    3) rm -f "$pending"
-       echo "FAIL the grant is not the read-only one this needs, so the config was deleted. Remove rclone's access at" \
-            "https://myaccount.google.com/permissions, then authorize again." >&2
-       exit 1 ;;
+    3) wrong_grant "$pending"; exit 1 ;;
     *) echo "FAIL $pending is NOT verified and is not used. Retry with '$0 verify'; if it keeps failing, delete it and" \
             "authorize again." >&2
        exit 1 ;;
@@ -82,7 +96,7 @@ if [ "$mode" = verify ]; then
   [ -f "$conf" ] || { echo "FAIL no-readback-conf ($conf)" >&2; exit 1; }
   rc=0; verify_file "$conf" || rc=$?
   [ "$rc" = 0 ] && exit 0
-  [ "$rc" = 3 ] && echo "FAIL the grant is not the read-only one: delete $conf and remove rclone's access at https://myaccount.google.com/permissions" >&2
+  [ "$rc" != 3 ] || wrong_grant "$conf"
   exit 1
 fi
 
@@ -99,12 +113,11 @@ done
 blob="$(printf '%s' '{"scope":"drive.readonly"}' | base64 | tr -d '=\n')"
 echo "Open the http://127.0.0.1:${PORT}/auth?state=... link printed below in a browser on THIS machine, sign in with the" \
      "Google account that holds ailab-backups, and allow read-only access. Waiting up to 15 minutes." >&2
-# auth: socat forwards the published port to rclone's loopback listener. authorize.py runs `rclone authorize`: of rclone's
-# logs only the sign-in link reaches the terminal (stderr), and a fixed code if it fails; its stdout, the paste block that
-# holds the token, goes ONLY to the build container's stdin.
-docker run --name "$AUTH" "${HYG[@]}" --network "$NET" -p "127.0.0.1:${PORT}:53683" -e "BLOB=$blob" --entrypoint sh "$IMAGE" -c '
-    socat TCP-LISTEN:53683,fork,reuseaddr TCP:127.0.0.1:53682 2>/dev/null &
-    exec python3 -I /opt/sp/authorize.py "$BLOB"' |
+# auth: authorize.py forwards the published port (53683) to rclone's loopback listener and runs `rclone authorize`: of
+# rclone's logs only the sign-in link reaches the terminal (stderr), and a fixed code if it fails; its stdout, the paste
+# block that holds the token, goes ONLY to the build container's stdin. (The blob is the requested scope, not a secret.)
+docker run --name "$AUTH" "${HYG[@]}" --network "$NET" -p "127.0.0.1:${PORT}:53683" --entrypoint python3 "$IMAGE" \
+    -I /opt/sp/authorize.py "$blob" |
   docker run -i "${HYG[@]}" --network none -v "$(sp_hostpath "$escrow"):/escrow:ro" \
     -v "$(sp_hostpath "$dir"):/out" --entrypoint python3 "$IMAGE" -I /opt/sp/build_conf.py ||
   { echo "FAIL authorization-not-completed (no config was written unless a PASS line says so)" >&2; exit 1; }

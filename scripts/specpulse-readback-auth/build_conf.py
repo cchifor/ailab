@@ -72,7 +72,10 @@ def escrow(path):
 
 
 def obscure(v):
-    r = subprocess.run(["rclone", "obscure", "-"], input=(v + "\n").encode(), capture_output=True)
+    # exactly the value on stdin, no line end (rclone reads the first line; nothing then depends on how it trims one)
+    if "\n" in v or "\r" in v:
+        fail("escrow-value-has-a-line-break")
+    r = subprocess.run(["rclone", "obscure", "-"], input=v.encode(), capture_output=True)
     out = r.stdout.decode().strip()
     if r.returncode != 0 or not out or v in out:
         fail("obscure-failed")

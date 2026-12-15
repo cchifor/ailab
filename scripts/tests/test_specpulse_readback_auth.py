@@ -140,6 +140,29 @@ class BuildConfTests(unittest.TestCase):
             self.assertIn("FAIL " + want, out)
             self.assertFalse(os.path.exists(self.m.OUT))
 
+    def test_the_crypt_values_reach_rclone_obscure_exactly(self):
+        b = load("build_conf")
+        seen = []
+
+        def fake_run(argv, input=None, capture_output=None):
+            seen.append((argv, input))
+            return unittest.mock.Mock(returncode=0, stdout=b"OBSCURED\n")
+        with unittest.mock.patch.object(b.subprocess, "run", fake_run):
+            self.assertEqual(b.obscure(PW), "OBSCURED")
+        self.assertEqual(seen, [(["rclone", "obscure", "-"], PW.encode())])  # on stdin, not argv, and no line end added
+        for bad in ("a\nb", "a\rb"):
+            code, out, _ = captured(lambda: b.obscure(bad))
+            self.assertEqual((code, out.strip()), (1, "FAIL escrow-value-has-a-line-break"))
+
+    @unittest.skipUnless(shutil.which("rclone"), "needs the pinned rclone (run in the helper image)")
+    def test_the_obscured_values_reveal_to_the_escrowed_ones_with_the_real_rclone(self):
+        b = load("build_conf")
+        for v in (PW, SALT, "Zx9-" * 10, "a b'c\"d=e"):  # fake values only: reveal takes its input on argv
+            o = b.obscure(v)
+            self.assertNotIn(v, o)
+            r = subprocess.run(["rclone", "reveal", o], capture_output=True, text=True, timeout=60)
+            self.assertEqual((r.returncode, r.stdout), (0, v + "\n"), v)
+
     def test_an_unexpected_error_prints_only_its_class(self):
         pathlib.Path(self.m.ESCROW).write_bytes(b"crypt_password: \xff" + PW.encode() + b"\n")  # undecodable escrow
         code, out, err = self.run_main(paste(json.dumps(AUTHORIZED)), fn=self.m.cli)
@@ -177,7 +200,8 @@ class AuthorizeTests(unittest.TestCase):
         (tmp / "fake.py").write_text(FAKE_RCLONE_AUTHORIZE)
         code = ("import importlib.util, sys\n"
                 "s = importlib.util.spec_from_file_location('a', %r); m = importlib.util.module_from_spec(s); s.loader.exec_module(m)\n"
-                "m.CMD = [sys.executable, %r]\nsys.exit(m.run(%r))\n" % (str(HELPER / "authorize.py"), str(tmp / "fake.py"), blob))
+                "m.CMD = [sys.executable, %r]\nm.LISTEN = None\nsys.exit(m.run(%r))\n"
+                % (str(HELPER / "authorize.py"), str(tmp / "fake.py"), blob))
         return subprocess.run([sys.executable, "-c", code], capture_output=True, text=True, timeout=60, env=dict(os.environ, **env))
 
     def test_only_the_link_reaches_the_terminal_and_the_paste_block_passes_through(self):
@@ -196,6 +220,52 @@ class AuthorizeTests(unittest.TestCase):
         self.assertNotIn("leaked", r.stderr)
         r = self.run_authorize("a b; touch /tmp/x")
         self.assertEqual((r.returncode, r.stdout, r.stderr.strip()), (1, "", "FAIL authorize-bad-blob"))
+
+    def test_the_forwarder_relays_each_connection_byte_for_byte(self):
+        import socket
+        import threading
+        a = load("authorize")
+        target = socket.create_server(("127.0.0.1", 0))
+        self.addCleanup(target.close)
+        got = []
+
+        def callback_server():  # stands in for rclone's listener: reads a request, answers, closes
+            for _ in range(2):
+                c, _ = target.accept()
+                with c:
+                    buf = b""
+                    while not buf.endswith(b"\r\n\r\n"):
+                        chunk = c.recv(4096)
+                        if not chunk:
+                            break
+                        buf += chunk
+                    got.append(buf)
+                    c.sendall(b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nsuccess" + bytes(range(256)))
+        threading.Thread(target=callback_server, daemon=True).start()
+        srv = a.forward(("127.0.0.1", 0), target.getsockname())
+        self.addCleanup(srv.close)
+        for path in (b"/auth?state=AbC", b"/?state=AbC&code=4/0Ax"):
+            req = b"GET " + path + b" HTTP/1.1\r\nHost: 127.0.0.1:53682\r\n\r\n"
+            with socket.create_connection(srv.getsockname(), timeout=10) as c:
+                c.sendall(req)
+                c.shutdown(socket.SHUT_WR)
+                resp = b""
+                while True:
+                    chunk = c.recv(4096)
+                    if not chunk:
+                        break
+                    resp += chunk
+            self.assertEqual(got[-1], req)
+            self.assertEqual(resp, b"HTTP/1.1 200 OK\r\nContent-Length: 7\r\n\r\nsuccess" + bytes(range(256)))
+        # nothing listening behind it (rclone not started yet, or gone): the connection is closed, the forwarder lives on
+        dead = socket.create_server(("127.0.0.1", 0))
+        port = dead.getsockname()
+        dead.close()
+        srv2 = a.forward(("127.0.0.1", 0), port)
+        self.addCleanup(srv2.close)
+        for _ in range(2):
+            with socket.create_connection(srv2.getsockname(), timeout=15) as c:
+                self.assertEqual(c.recv(10), b"")
 
 
 class VerifyConfTests(unittest.TestCase):
@@ -332,6 +402,16 @@ class VerifyConfTests(unittest.TestCase):
                      {"scope": self.v.SCOPE, "azp": "123-other.apps.googleusercontent.com"}):
             code, out, _ = self.run_verify(info=info)
             self.assertEqual(code, 3, (info, out))
+        # what Google reported is printed (public identifiers), so a misread answer can be told from a wrong grant; only in
+        # a fixed character set, and never the token
+        code, out, _ = self.run_verify(info={"scope": "https://www.googleapis.com/auth/drive", "aud": "9-x.apps.googleusercontent.com"})
+        self.assertEqual(out.strip().splitlines()[-1], "FAIL readback-token-grant-is-not-drive.readonly-for-rclones-client: "
+                         "scopes https://www.googleapis.com/auth/drive; client (aud) 9-x.apps.googleusercontent.com")
+        code, out, _ = self.run_verify(info={"scope": self.v.SCOPE + " x\x1b[2Jy", "azp": self.v.RCLONE_CLIENT})
+        self.assertEqual(out.strip().splitlines()[-1], "FAIL readback-token-grant-is-not-drive.readonly-for-rclones-client: "
+                         "scopes %s, <6 other characters>; client (azp) rclone's built-in" % self.v.SCOPE)
+        code, out, _ = self.run_verify(info={"scope": "", "azp": ["not", "a", "string"]})
+        self.assertIn("scopes none; client (azp) <0 other characters>", out)
 
     def test_an_unexercised_refresh_a_revoked_grant_or_wrong_crypt_is_not_verified(self):
         code, out, calls = self.run_verify(refresh=False)
@@ -439,7 +519,15 @@ class VerifyConfTests(unittest.TestCase):
 DOCKER_STUB = r'''#!/bin/bash
 { printf 'docker'; printf ' [%s]' "$@"; printf '\n'; } >> "$STUB_LOG"
 if [ "$1" = network ] && [ "$2" = inspect ]; then
-  case "${STUB_NET:-}" in stale) [ "$3" = -f ] && echo 0; exit 0 ;; busy) [ "$3" = -f ] && echo 1; exit 0 ;; *) exit 1 ;; esac
+  # -f prints: <containers attached> <sp.run-host or -> <sp.run-pid or ->
+  case "${STUB_NET:-}" in
+    stale) [ "$3" = -f ] && echo "0 - -"; exit 0 ;;                     # an unlabelled leftover, nothing attached
+    dead) [ "$3" = -f ] && echo "0 $(hostname) 999999999"; exit 0 ;;    # its run is gone
+    live) [ "$3" = -f ] && echo "0 $(hostname) $STUB_LIVE_PID"; exit 0 ;;  # its run is alive, between its containers
+    elsewhere) [ "$3" = -f ] && echo "0 another-host 1"; exit 0 ;;      # made on another host: cannot tell, refuse
+    busy) [ "$3" = -f ] && echo "1 - -"; exit 0 ;;
+    *) exit 1 ;;
+  esac
 fi
 [ "$1" = run ] || exit 0
 vol() { local want="$1" a; shift; for a in "$@"; do case "$a" in *":$want") printf '%s' "${a%":$want"}"; return 0 ;; esac; done; return 1; }
@@ -496,11 +584,15 @@ class ScriptRunTests(unittest.TestCase):
         self.assertIn("[%s:/escrow:ro]" % (self.tmp / "escrow"), build[0])
         self.assertIn("Done.", res.stderr)
 
-    def test_a_wrong_grant_is_deleted_and_nothing_is_published(self):
+    def test_a_wrong_grant_is_never_published_and_kept_for_the_owner_to_judge(self):
+        # never deleted here: if Google's answer was misread, the owner does not sign in again
         res, _ = self.run_script(STUB_VERIFY_RC="3")
         self.assertEqual(res.returncode, 1)
-        self.assertEqual(self.files(), [])
+        self.assertEqual(self.files(), ["rclone.conf.unverified"])
         self.assertIn("https://myaccount.google.com/permissions", res.stderr)
+        self.assertIn("do not authorize again", res.stderr)
+        res, _ = self.run_script("verify", STUB_VERIFY_RC="3")
+        self.assertEqual((res.returncode, self.files()), (1, ["rclone.conf.unverified"]))
 
     def test_an_unverified_config_stays_unpublished_until_verify_passes(self):
         res, _ = self.run_script(STUB_VERIFY_RC="1")
@@ -541,13 +633,25 @@ class ScriptRunTests(unittest.TestCase):
         self.assertNotIn("authorize.py", log)
 
     def test_the_network_is_this_runs_own(self):
-        res, log = self.run_script(STUB_NET="busy")
-        self.assertEqual(res.returncode, 1)
-        self.assertIn("FAIL network-in-use", res.stderr)
-        self.assertNotIn("authorize.py", log)
-        res, log = self.run_script(STUB_NET="stale")
-        self.assertEqual(res.returncode, 0, res.stderr)
-        self.assertLess(log.index("[network] [rm]"), log.index("[network] [create]"))
+        # in use, or made by a run that is still alive (between its containers it has none attached), or on another host
+        for mode in ("busy", "live", "elsewhere"):
+            res, log = self.run_script(STUB_NET=mode, STUB_LIVE_PID=str(os.getpid()))  # this test process: alive
+            self.assertEqual(res.returncode, 1, mode)
+            self.assertIn("FAIL network-in-use", res.stderr, mode)
+            self.assertNotIn("authorize.py", log, mode)
+            self.assertNotIn("[network] [rm]", log, mode)  # neither now nor by the exit trap: it is not this run's
+            self.assertNotIn("[network] [create]", log, mode)
+            shutil.rmtree(self.rb, True)
+        for mode in ("stale", "dead"):
+            res, log = self.run_script(STUB_NET=mode)
+            self.assertEqual(res.returncode, 0, (mode, res.stderr))
+            rm = [i for i, ln in enumerate(log.splitlines()) if ln.startswith("docker [network] [rm]")]
+            create, = [i for i, ln in enumerate(log.splitlines()) if ln.startswith("docker [network] [create]")]
+            self.assertEqual(len(rm), 2, mode)  # the leftover, then this run's own at exit
+            self.assertLess(rm[0], create)
+            self.assertLess(create, rm[1])
+            self.assertIn("[--label] [sp.run-pid=", log.splitlines()[create])
+            shutil.rmtree(self.rb, True)
 
 
 class ScriptContractTests(unittest.TestCase):
@@ -583,7 +687,17 @@ class ScriptContractTests(unittest.TestCase):
     def test_the_authorization_runs_through_the_filter(self):
         auth = [ln for ln in self.TEXT.splitlines() if "authorize" in ln and "rclone" in ln and not ln.lstrip().startswith("#")]
         self.assertEqual(auth, [], "rclone authorize is run only by authorize.py")
-        self.assertIn("exec python3 -I /opt/sp/authorize.py \"$BLOB\"", self.CODE)
+        self.assertIn('--entrypoint python3 "$IMAGE" \\\n    -I /opt/sp/authorize.py "$blob" |', self.CODE)
+        self.assertNotIn("socat", self.CODE)
+
+    def test_the_image_is_pinned_by_digest_and_runs_no_package_manager(self):
+        lines = [ln for ln in (HELPER / "Dockerfile").read_text().splitlines() if ln and not ln.startswith("#")]
+        froms = [ln for ln in lines if ln.startswith("FROM ")]
+        self.assertEqual(len(froms), 2)
+        for ln in froms:
+            self.assertRegex(ln, r"^FROM [a-z0-9./-]+:[0-9][A-Za-z0-9.-]*@sha256:[0-9a-f]{64}( AS [a-z]+)?$")
+        self.assertIn("rclone/rclone:1.76.1@", froms[0])
+        self.assertEqual([ln.split()[0] for ln in lines], ["FROM", "FROM", "COPY", "COPY"])  # no RUN
 
 
 if __name__ == "__main__":

@@ -2530,6 +2530,15 @@ class WrapperLibraryTests(unittest.TestCase):
             ("OK\r\n", 0, "state-acl-unverifiable"),
             ("", 0, "state-acl-unverifiable"),
             ("FAIL state-acl-x; rm -rf /\r\n", 1, "state-acl-unverifiable"),
+            # an unmodeled exception: its .NET type name is reported (no message); nothing else may ride along
+            ("state-acl-error (System.UnauthorizedAccessException)\r\n", 1,
+             "state-acl-error (System.UnauthorizedAccessException)"),
+            ("state-acl-error (System.Management.Automation.RuntimeException)\r\n", 1,
+             "state-acl-error (System.Management.Automation.RuntimeException)"),
+            ("state-acl-error (a b)\r\n", 1, "state-acl-unverifiable"),
+            ("state-acl-error (x); rm -rf /\r\n", 1, "state-acl-unverifiable"),
+            ("state-acl-error ()\r\n", 1, "state-acl-unverifiable"),
+            ("state-acl-inherits (System.X)\r\n", 1, "state-acl-unverifiable"),
         ]
         for out, rc, want in cases:
             tmp = self._stubbed(self.WIN)

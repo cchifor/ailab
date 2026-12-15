@@ -99,9 +99,9 @@ object. So the bots may merge it (no `no-automerge`).
 ### Round 2 (Codex, REJECT as drafted; it found the round-1 blockers "substantially closed") and what was done
 
 1. High, an unverified config was usable at once: done. The build writes `rclone.conf.unverified`; only a passing verify
-   renames it to `rclone.conf`. A wrong grant (another scope or client, verify exit 3) deletes it and tells the owner to
-   remove rclone's access at https://myaccount.google.com/permissions. Any other failure keeps it under the unverified name
-   for `verify` to retry.
+   renames it to `rclone.conf`. A wrong grant (another scope or client, verify exit 3) tells the owner to remove rclone's
+   access at https://myaccount.google.com/permissions. Any other failure keeps it under the unverified name for `verify` to
+   retry. (Since the PR review: a wrong grant is kept too, unused, with what Google reported; see "PR review bots".)
 2. High, the scope check covered only the current access token: done. `verify_conf.py` marks the tmpfs copy's token
    expired, so rclone must refresh through the refresh token. The refreshed access token must differ from the old one; real
    rclone 1.76.1 writes it back to its config copy (rehearsed offline against a fake provider). That token is the one
@@ -120,8 +120,9 @@ object. So the bots may merge it (no `no-automerge`).
 - Its condition on the parent-chain residual ("overrides explicitly require equally trusted parents") is now enforced on
   Windows: the directory must be strictly inside the user's profile (`state-acl-outside-the-user-profile`, checked before
   anything is created).
-- Its note that other containers on the network could reach socat: the network is the helper's own. A leftover with
-  nothing attached is replaced, one in use refuses, and it is removed at exit.
+- Its note that other containers on the network could reach the forwarder (then socat): the network is the helper's own,
+  labelled with the run that made it. Only that run removes it; a leftover is removed only if nothing is attached and its
+  run is gone; anything else refuses.
 
 ### Implementation review, round 1 (Codex, REQUEST-CHANGES) and what was done
 
@@ -149,7 +150,8 @@ object. So the bots may merge it (no `no-automerge`).
    does not enforce modes refuses; a file in a subdirectory's place refuses; a wrong mode on each subdirectory is repaired.
 6. Minor, a relative escrow path: done, resolved to an absolute path before the sign-in.
 7. Minor, the publish-after-verify test was textual: done, replaced by runs of the script against a stub `docker` that
-   plays each container: verified (published, the containers' flags), wrong grant (deleted), transient failure (kept
+   plays each container: verified (published, the containers' flags), wrong grant (deleted; kept since the PR review),
+   transient failure (kept
    unverified; `verify` publishes it later; a second authorize refuses without a sign-in), inside the state directory by
    path and by a symlinked alias (refused before any container), relative and missing escrow, a busy or stale network.
 
@@ -188,6 +190,34 @@ Its closure of round 1: 1, 4, 6 and 7 closed; 2 open (item 3 below); 3 and 5 par
 8. Minor, the live check's assertions: done. The fresh case asserts the exact descriptor (owner, protected, one explicit
    rule: the user, FullControl, CI|OI, propagation None); each descendant case also snapshots the descendant's descriptor.
 9. Minor, the runbook said macOS: done, Linux and Windows only.
+
+### PR review bots (reviewer-codex, reviewer-claude) and what was done
+
+At 573a344bb, besides findings the Codex round 2 also raised (the Linux path, the live check's `mktemp`), and at fad3667ec
+(reviewer-codex APPROVED, with a nit):
+
+1. The crypt values went to `rclone obscure -` with a line end, and the builder's tests stub `obscure`: done. The value
+   alone is sent (a value holding a line break refuses), a test pins the exact stdin, and a test in the helper image
+   round-trips fake values through the real rclone's `reveal`. The offline rehearsal built a config from a fake escrow and
+   both values revealed to it byte for byte. (rclone reads the first line of stdin, so the old form was also correct;
+   nothing now depends on that.)
+2. tokeninfo has never been observed live, and a mismatch deleted the fresh config: done. A mismatch (verify exit 3) now
+   keeps the file, never published or used, and prints what Google reported: the scope names and the client id (public
+   identifiers, in a fixed character set). The message tells the owner how to tell a wrong grant (delete, revoke,
+   authorize again) from a misread answer (report it; no second sign-in).
+3. The read-back built its image from a tag-pinned base and unpinned `apk` packages, in the container that holds the
+   token and the crypt keys: done. Both bases are pinned by digest and nothing is installed: the pinned rclone binary on
+   the pinned python. socat is replaced by a byte-for-byte forwarder in `authorize.py` (unit-tested, and rehearsed offline
+   through the real `127.0.0.1` publish). The read-back still needs Docker Hub for the two bases if they are not cached, as
+   the earlier `rclone/rclone:1.76.1` did.
+4. The fixed network name let a second run remove a first run's network: done. The network carries the creating run's
+   host and PID; only the run that made it removes it at exit, and a leftover is removed only if nothing is attached and
+   that run is gone (`kill -0`), else the run refuses. The subnet stays fixed in 10.251.x (a Docker pool must never land in
+   192.168), so two runs cannot coexist; the second refuses.
+5. Every PowerShell exception was `state-acl-error`: done. It is now `state-acl-error (<.NET type name>)`, no message; the
+   bash side accepts only that form (anything else is `state-acl-unverifiable`). Checked on the workstation:
+   `state-acl-error (System.Management.Automation.MethodInvocationException)`.
+6. The repository check used a logical `cd`: done, `cd -P` on the checked path.
 
 ### Tests
 
@@ -238,12 +268,13 @@ be "never the running cluster's Secret or the workstation copy". So it gets its 
   Fallback, only if Google ever blocks rclone's client: a Desktop-app OAuth client in a SEPARATE Google Cloud project, Drive
   API enabled, consent screen in production (a "Testing" client's refresh tokens expire after 7 days).
 - **Scope `drive.readonly`.** The read-back only downloads.
-- **Helper `scripts/specpulse-readback-auth.sh`** (image `scripts/specpulse-readback-auth/`: pinned `rclone/rclone:1.76.1` plus
-  socat and python3; `build_conf.py`). Three containers, the same hygiene flags as the recipes:
-  - auth: `rclone authorize drive <blob {"scope":"drive.readonly"}> --auth-no-open-browser`. rclone listens on the container's
-    127.0.0.1:53682 only, so socat forwards a published `127.0.0.1:53682` (host loopback only) to it. rclone's logs (the link)
-    go to stderr, the terminal; its stdout (the paste block holding the token) goes only into the next container's stdin.
-    No escrow, no output directory.
+- **Helper `scripts/specpulse-readback-auth.sh`** (image `scripts/specpulse-readback-auth/`: the `rclone/rclone:1.76.1`
+  binary on `python:3.14-alpine`, both pinned by digest, no package manager; `authorize.py`, `build_conf.py`,
+  `verify_conf.py`). Three containers, the same hygiene flags as the recipes:
+  - auth: `authorize.py` runs `rclone authorize drive <blob {"scope":"drive.readonly"}> --auth-no-open-browser`. rclone
+    listens on the container's 127.0.0.1:53682 only, so authorize.py's forwarder relays a published `127.0.0.1:53682` (host
+    loopback only) to it, byte for byte. Of rclone's logs only the link reaches the terminal; its stdout (the paste block
+    holding the token) goes only into the next container's stdin. No escrow, no output directory.
   - build: `--network none`; the escrow file read-only (its path made absolute first); writes
     `<dir>/rclone.conf.unverified` exclusively (`O_EXCL`, 0600): `[gdrive]` (`type = drive`, `scope = drive.readonly`, a
     token holding the refresh token only, beside a fixed expired placeholder) and `[gdrive-crypt]`

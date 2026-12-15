@@ -149,7 +149,7 @@ try {
     }
   }
   "PASS"
-} catch { "state-acl-error"; exit 1 }'
+} catch { "state-acl-error (" + $_.Exception.GetType().FullName + ")"; exit 1 }'
 
 # Runs that proof for $1 and the subdirectories named in $2.. Only a zero exit AND a stdout of exactly `PASS` and one line end
 # (CRLF or LF) passes; the exit status is appended after the output, so no trailing line is lost to the command substitution.
@@ -180,7 +180,9 @@ sp_win_owner_only() {
   out="${raw%$'\n'*}"
   if [ "$rc" = 0 ] && { [ "$out" = $'PASS\r\n' ] || [ "$out" = $'PASS\n' ]; }; then return 0; fi
   out="${out%$'\n'}"; out="${out%$'\r'}"
-  [[ "$out" =~ ^state-acl-[a-z-]+$ ]] || out="state-acl-unverifiable"
+  # a token, or state-acl-error with the .NET exception's type name (no message) so an unmodeled failure is diagnosable
+  [[ "$out" =~ ^state-acl-[a-z-]+$ || "$out" =~ ^state-acl-error\ \([A-Za-z][A-Za-z0-9_.+]{0,199}\)$ ]] ||
+    out="state-acl-unverifiable"
   sp_fail "$out"; return 1
 }
 
@@ -223,7 +225,7 @@ sp_owner_only_dir() {
   fi
   real="$(cd -P "$dir" && pwd -P)" && [ -n "$real" ] && [ "$real" -ef "$dir" ] || { sp_fail state-path; return 1; }
   [ -O "$dir" ] || { sp_fail state-not-owned; return 1; }
-  if inside="$(cd "$dir" && git rev-parse --show-toplevel 2>/dev/null)" && [ -n "$inside" ]; then
+  if inside="$(cd -P "$real" && git rev-parse --show-toplevel 2>/dev/null)" && [ -n "$inside" ]; then
     sp_fail state-inside-a-repository; return 1
   fi
   if [ "$kind" = linux ]; then
