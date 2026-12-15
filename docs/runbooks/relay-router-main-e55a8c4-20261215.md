@@ -192,8 +192,9 @@ downloaded receipt and readback are removed. The pod's `/tmp` copy was removed r
    - with `Accept-Encoding: identity`.
 
    Each must come back with no `Content-Encoding` and the identity body's bytes. With `identity`, it must also carry a
-   `Content-Length` equal to the identity body's length. With no `Accept-Encoding` it comes back chunked, with no
-   `Content-Length` (see "Results", below). Repeat the `br` request after them, and it must still be `br`.
+   `Content-Length` equal to the identity body's length. With no `Accept-Encoding`, an absent `Content-Length` is
+   expected and valid (see "Results", below): over HTTP/2 the body simply ends with the stream, and over HTTP/1.1 it is
+   sent `Transfer-Encoding: chunked`. Repeat the `br` request after them, and it must still be `br`.
 5. Time the Status reads again as in step 1. dev-worker-3's target is under 1 s.
 6. `validate-live`: the failing checks must be the set from step 1, or a subset of it.
 7. Watch the journal for 10 minutes.
@@ -219,10 +220,10 @@ Merged at 04:55:27Z as `83f1839d` (head `36d45ed7`). No rollback trigger fired.
 |---|---|
 | 2. Roll | Old pod deleted 04:56:43Z, new pod `llm-router-7f5464c4f4-d9wt7` Ready 04:57:41Z: about **58 s** with no Ready pod. 0 restarts. The init logged `Previously completed router backup verified`, ran 04:57:12–04:57:13Z and exited 0. The COMPLETE marker is unchanged (createdAt 2026-12-15T00:49:01.390Z, sha256 `89c98895…`). |
 | 3. Checks | Image `ffeaf883…` on both containers; `/app/SOURCE_COMMIT` e55a8c49. 57/57 plugins active, `workspace-subscriptions` not listed. 0 `WORKSPACE_SUBSCRIPTIONS_*` names in the pod, and `/register/workspace-subscriptions` answers `404 NOT_FOUND`. 33/33 routes kept `trackingSince` 2026-12-14T19:26:07.560Z. Revision 2968 (the step 1 value), one run marker, `user_version` 9, 20 tables. No warning, error or `*.failed` line. |
-| 4. Edge | `br` and `gzip` decode to the identity body, before and after the uncompressed requests; `identity` carries the identity `Content-Length`. With no `Accept-Encoding` the reply is the identity bytes, chunked: see below. |
+| 4. Edge | `br` and `gzip` decode to the identity body, before and after the uncompressed requests; `identity` carries the identity `Content-Length`. With no `Accept-Encoding` the reply is the identity bytes without a `Content-Length`: see below. |
 | 5. Status reads | Time to first byte, cold then repeat, 02:34Z → 05:04Z: `stats?window=24h` 2.788 → **1.017** s, 2.199 → **0.932** s; `stats?hours=24` 2.222 → **0.836** s, 2.205 → **0.878** s; `usage` 4.332 → **0.731** s, 0.011 → 0.013 s. 5 of 6 under dev-worker-3's 1 s target. |
 | 6. `validate-live` | 05:04:46–05:05:12Z. The same 5 failing checks as the baseline (codex text, codex stream, codex tool call, image generation, assistant image). The revision went 2968 → 2970 (its two writes). |
-| 7. Watch | 05:05:42–05:15:43Z: Ready, 0 restarts. The only failed or deferred requests were `validate-live`'s checks and two qwen-27b `CAPACITY_UNAVAILABLE` deferrals; local qwen had not served since 02:17Z, before the roll. No real routed request arrived in the window (the last was at 04:55:05Z), so the dev workers were asked to report their first calls. |
+| 7. Watch | **The 10-minute window, 05:05:42–05:15:43Z:** Ready, 0 restarts. One qwen-27b `CAPACITY_UNAVAILABLE` deferral (05:14:15Z), and no other routed request. **The journal since Ready, 04:57:41–05:16:00Z, by minute:** the 6 `validate-live` checks (05:04:46–05:05:12Z) and two qwen-27b deferrals (05:04:15Z and 05:14:15Z); local qwen had not served since 02:17Z, before the roll. The last real request before the roll finished at 04:55:05Z. **First real traffic after the roll:** from 05:16Z, once the dev workers were asked to resume; by 05:19:02Z, 102 complete (Claude `fable`, and Codex on `codex`, `codex-2` and `codex-3`), 3 open, 0 failed. |
 
 dev-worker-3 checked independently:
 - postroll 12/12;
@@ -231,8 +232,9 @@ dev-worker-3 checked independently:
 - the register 404;
 - the Claude and Codex limit gauges intact.
 
-**Chunked replies to clients that send no `Accept-Encoding`.** Found at step 4; not a rollback trigger, because no
-wrong encoding or wrong bytes reach the client.
+**No `Content-Length` for clients that send no `Accept-Encoding`.** Found at step 4. It is not a rollback trigger,
+because no wrong encoding or wrong bytes reach the client. Over HTTP/2 a missing `Content-Length` is simply a body
+that ends with its stream. Only the HTTP/1.1 hop below shows `Transfer-Encoding: chunked`.
 
 Through the LAN edge (`curl --resolve router.chifor.me:443:192.168.0.51`, HTTP/2), a request with no
 `Accept-Encoding` for `/`, the JS bundle, the CSS or the markdown worker gets:
@@ -240,7 +242,7 @@ Through the LAN edge (`curl --resolve router.chifor.me:443:192.168.0.51`, HTTP/2
 - exactly the identity bytes: sha256 equal to the router's own identity body, 827, 784,290, 87,814 and 156,572 B;
 - no `Content-Length`.
 
-Hop by hop, through port-forwards with `Host: router.chifor.me`:
+Hop by hop, through port-forwards (HTTP/1.1) with `Host: router.chifor.me`:
 - **the router pod:** answers no `Accept-Encoding` with `Content-Length` (827 for `/`, 784,290 for the bundle);
 - **the `llm-router-edge` Service:** answers the same request `Transfer-Encoding: chunked`, with the same byte count;
 - **with `identity`:** both hops send `Content-Length`;
