@@ -249,9 +249,11 @@ The caller is the kind a real restore uses: a tenant administrator, that is, a u
 5. the archive and the session are not deleted and the session is unexpired (410), and the archive is `ready` (409);
 6. `store/ready/<storage_id>.tar.gz` exists (410).
 
-The drill tries every archive and prints each one's HTTP status and bytes. For a failed download it checks each of
-those predicates against its hub and the restored copy, one `[pass]` or `[FAIL]` line each. Then it finishes the
-wrong-generation check and fails at the end.
+The drill tries every archive and prints each one's HTTP status and bytes. The status is kept when a transfer is cut
+short, and a failure names its stage: request, transfer or verify. For every failed download, an HTTP 200 that fails
+verification included, it checks each of those predicates against its hub and the restored copy, one `[pass]` or
+`[FAIL]` line each. Then it finishes the wrong-generation check and fails at the end, noting that check if it was
+inconclusive.
 
 PROVEN (exit 0) means all of these:
 

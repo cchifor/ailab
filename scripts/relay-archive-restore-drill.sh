@@ -595,16 +595,17 @@ read -r not_ready_count not_ready_rows <<<"$(tr '\n' ' ' <<<"$not_ready")"
 say "All $READY archive rows are still ready after startup recovery and a retention sweep"
 work sh -c "cat > /work/hub/run/download.mjs" <<'EOF'
 // Sign in with the drill's local administrator token, as a restore's operator signs in as a tenant admin, then try
-// EVERY archive of the tenant. One tab-separated line each: id, worker, environment, storage id, HTTP status, bytes,
-// verdict ("ok" or why not) and, for an error, the start of the response body.
+// EVERY archive of the tenant. One line each, fields separated by \x1f (not whitespace to bash's read, so an empty
+// field stays in place): id, worker, environment, storage id, HTTP status (0 when no response arrived), bytes,
+// verdict ("ok" or why not) and, for an error, the start of the response body or the error.
 import { createHash } from 'node:crypto';
 import { gunzipSync } from 'node:zlib';
 import { readFileSync } from 'node:fs';
 const [manifestPath, sumsPath, tenant] = process.argv.slice(2);
-const base = 'http://127.0.0.1:8788';
+const base = process.env.DRILL_HUB_URL || 'http://127.0.0.1:8788';  // the URL is for test-relay-backup.py's fixture hub
 const manifest = JSON.parse(readFileSync(manifestPath, 'utf8'));
 const sums = new Map(readFileSync(sumsPath, 'utf8').trim().split('\n').map(l => l.split('  ').reverse()));
-const flat = s => String(s).replace(/[\t\r\n]+/g, ' ').slice(0, 200);
+const flat = s => String(s ?? '').replace(/[\t\r\n\x1f]+/g, ' ').slice(0, 200);
 const login = await fetch(base + '/api/auth/login', {
   method: 'POST', headers: { 'content-type': 'application/json', origin: base },
   body: JSON.stringify({ token: process.env.RELAY_ADMIN_TOKEN }),
@@ -613,12 +614,15 @@ if (!login.ok) throw Error('Sign-in failed: HTTP ' + login.status + ' ' + flat(a
 const cookie = login.headers.getSetCookie().map(c => c.split(';')[0]).find(c => c.startsWith('relay_session='));
 if (!cookie) throw Error('Sign-in set no relay_session cookie');
 for (const a of manifest.archives.filter(x => x.tenant_id === tenant)) {
-  let status = 0, bytes = 0, verdict = 'ok', detail = '';
+  let status = 0, bytes = 0, verdict = 'ok', detail = '', stage = 'request';
   try {
     const r = await fetch(base + '/api/clusters/agents/' + a.worker_id + '/archives/' + a.id + '/download', { headers: { cookie } });
-    const body = Buffer.from(await r.arrayBuffer());
+    // The status is the hub's answer as soon as its headers arrive: a transfer cut short still reports it.
     status = r.status;
+    stage = 'transfer';
+    const body = Buffer.from(await r.arrayBuffer());
     bytes = body.length;
+    stage = 'verify';
     if (!r.ok) {
       verdict = 'not downloaded';
       detail = flat(body.toString('utf8', 0, 400));
@@ -632,10 +636,10 @@ for (const a of manifest.archives.filter(x => x.tenant_id === tenant)) {
       }
     }
   } catch (error) {
-    verdict = 'request failed';
-    detail = flat(error.message);
+    verdict = stage + ' failed';
+    detail = flat(error.cause?.message ? error.message + ': ' + error.cause.message : error.message);
   }
-  console.log([a.id, a.worker_id, a.environment_id, a.storage_id, status, bytes, verdict, detail].join('\t'));
+  console.log([a.id, a.worker_id, a.environment_id, a.storage_id, status, bytes, verdict, detail].map(flat).join('\x1f'));
 }
 EOF
 # Why a download failed: each predicate of the hub's download route, in the order the route meets them, checked
@@ -697,7 +701,7 @@ results=$(local_net -e RELAY_ADMIN_TOKEN="$ADMIN_TOKEN" "$NODE_IMAGE" node /work
   "/work/restore/$GENERATION/archives.json" "/work/restore/$GENERATION/SHA256SUMS" "$TENANT") ||
   fail "the download script stopped before trying the archives (sign-in or manifest; its error is above)"
 download_total=0 download_failures=0
-while IFS=$'\t' read -r id worker environment storage status bytes verdict body; do
+while IFS=$'\x1f' read -r id worker environment storage status bytes verdict body; do
   [[ -n $id ]] || continue
   download_total=$((download_total + 1))
   if [[ $verdict == ok ]]; then
@@ -705,8 +709,9 @@ while IFS=$'\t' read -r id worker environment storage status bytes verdict body;
     continue
   fi
   download_failures=$((download_failures + 1))
-  say "Download $id: HTTP $status, $bytes bytes; $verdict${body:+; response $body}"
-  [[ $status == 200 ]] || download_predicates "$id" "$worker" "$environment" "$storage" "$body"
+  say "Download $id: HTTP $status, $bytes bytes; $verdict${body:+; $body}"
+  # Every failed download, an HTTP 200 that fails verification included, is checked against the route's predicates.
+  download_predicates "$id" "$worker" "$environment" "$storage" "$body" || true
 done <<<"$results"
 ((download_total > 0)) || fail "no archive of tenant $TENANT to download"
 say "$((download_total - download_failures)) of $download_total downloads match SHA256SUMS and stream_sha256"
@@ -748,6 +753,8 @@ problems=()
 ((download_failures == 0)) || problems+=("$download_failures of $download_total Saved work downloads failed (predicates above)")
 [[ -z $wrong_failed ]] || problems+=("$wrong_failed")
 if ((${#problems[@]})); then
+  # A FAILED run still says when the wrong-generation check was inconclusive rather than passed.
+  [[ -z $wrong_inconclusive ]] || problems+=("and the wrong-generation check was inconclusive: $wrong_inconclusive")
   joined=$(printf '%s; ' "${problems[@]}")
   fail "${joined%; }"
 fi
