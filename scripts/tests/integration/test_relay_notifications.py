@@ -142,7 +142,8 @@ class Notifications(unittest.TestCase):
         cls.base["server.yml"] = "".join(
             line for line in cls.base["server.yml"].splitlines(keepends=True)
             if not line.startswith("upstream-"))
-        if any(line.lstrip().startswith("upstream-") for line in cls.base["server.yml"].splitlines()):
+        # Checked on the parsed YAML, so a quoted or reindented key cannot slip past the line filter above.
+        if any(str(key).startswith("upstream-") for key in yaml.safe_load(cls.base["server.yml"])):
             raise AssertionError("the fixture ntfy config still forwards to an upstream server")
         for image in [cls.node_image, cls.ntfy_image]:
             docker("pull", image, timeout=300)
