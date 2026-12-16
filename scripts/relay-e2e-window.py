@@ -89,6 +89,12 @@ status, slots, saved-work, download-archive and revoke (the emergency path) neve
 labelled (CALL_LABEL): open and revise refuse while one runs (a killed command's), and close waits for them, then
 stops the rest, before it takes the Lease.
 
+ONE designated workstation runs windows (the lock above is per workstation). Every Lease holder this tool writes
+carries the first 8 hex of this workstation's id (~/.relay-e2e-window/workstation-id, made on first use), and every
+command that reads or takes the Lease (open, close, revise and every op) refuses with rc 7, sending and taking
+nothing, a window or close holder of another workstation, live or expired: clearing one is a human step. revoke (the
+emergency path) is unchanged.
+
 Exit codes: 0 done; 1 a step failed; 2 refused before any authority; 3 revoke NOT confirmed (an account may still
 hold a role: run `revoke` NOW); 7 the Lease is held by someone else, another command holds the workstation lock, or
 a call container still runs.
@@ -168,8 +174,14 @@ DOWNLOAD_MIN_S = 120  # less transfer time than this left when the container wou
 LOGOUT_GRACE_S = 60  # the container may sign out this long after --until; then it is removed (< DOWNLOAD_MARGIN_S)
 FREE_MARGIN = 64 << 20  # free space FILE's filesystem must keep beyond the archive
 ARCHIVE_PART = "archive.part"  # relay-e2e-call.py DOWNLOAD_PART, in the fresh directory mounted at its OUT_DIR
-# A window's holder names the installation `open` bound it to (its first 8 hex digits; unique among INSTALLATIONS).
-HOLDER_RE = re.compile(r"^window-([0-9a-f]{8})-[0-9a-f]{12}-\d+$")
+# A window's holder names the installation `open` bound it to (its first 8 hex digits; unique among INSTALLATIONS)
+# and, like a close's, the workstation that took it: window-<inst8>-<ws8><hex4>-<end>, close-<ws8><hex4>-<end>
+# (<ws8>: the first 8 hex of this workstation's id, WORKSTATION_FILE). ONE designated workstation runs windows:
+# every command that reads or takes the Lease refuses (rc 7) a window or close holder of another workstation, or an
+# untagged one an older tool wrote, live or expired (foreign_holder); clearing that is a human step.
+HOLDER_RE = re.compile(r"^window-([0-9a-f]{8})-([0-9a-f]{8})[0-9a-f]{4}-\d+$")
+CLOSE_HOLDER_RE = re.compile(r"^close-([0-9a-f]{8})[0-9a-f]{4}-\d+$")
+WORKSTATION_RE = re.compile(r"^[0-9a-f]{16}$")
 POLL_S = 10  # remove's database poll
 PSQL_TIMEOUT_S = 120  # one database read, at most (wait_removed caps it at the time left)
 PREVIEW_MAX_BYTES = 64 << 10  # a restore-preview FILE is a few KiB
@@ -188,9 +200,11 @@ PREVIEW_MAX_BYTES = 64 << 10  # a restore-preview FILE is a few KiB
 #                proves it absent or is itself ambiguous);
 #                previews {installation/worker/archive: [sha256]}: the FILEs restore-preview --out wrote (add --preview
 #                refuses any other). Read-modified-written only under the lock.
+#   workstation-id  this workstation's id (WORKSTATION_FILE): its first 8 hex tag every Lease holder this tool writes.
 STATE_DIR = Path.home() / ".relay-e2e-window"  # tests relocate it (the lock and the state together), nothing else
 STATE_FILE = "state.json"
 LOCK_FILE = "window.lock"
+WORKSTATION_FILE = "workstation-id"  # 16 random hex, made on first use under the lock (0600): the Lease holders' tag
 LEGACY_PENDING_FILE = "pending-captures.json"  # an earlier draft's record: never used live; refused, not imported
 # Every call container carries CALL_LABEL and a name from its holder and op. The workstation lock dies with a killed
 # command, its authenticated container does not: open and revise refuse while one runs, and close waits for them (at
@@ -473,10 +487,12 @@ def admin_edited_slots() -> list[dict]:
         "m AS (SELECT installation_id::text AS i, slot, max(created_at) AS at FROM cluster_slot_search_operations "
         "WHERE actor_id = (SELECT id FROM a) GROUP BY 1, 2) "
         "SELECT coalesce(json_agg(json_build_object('installationId', m.i, 'slot', m.slot, 'stillTheAdmins', "
+        # NULL-safe (IS DISTINCT FROM): an edit with no actor is someone else's, never the admin's
         "NOT EXISTS (SELECT 1 FROM cluster_slot_search_operations s WHERE s.installation_id::text = m.i "
-        "AND s.slot = m.slot AND s.actor_id <> (SELECT id FROM a) AND s.created_at > m.at) AND "
+        "AND s.slot = m.slot AND s.actor_id IS DISTINCT FROM (SELECT id FROM a) AND s.created_at > m.at) AND "
         "NOT EXISTS (SELECT 1 FROM cluster_egress_operations e WHERE e.installation_id::text = m.i "
-        "AND e.actor_id <> (SELECT id FROM a) AND e.created_at > m.at)) ORDER BY m.i, m.slot), '[]') FROM m",
+        "AND e.actor_id IS DISTINCT FROM (SELECT id FROM a) AND e.created_at > m.at)) ORDER BY m.i, m.slot), '[]') "
+        "FROM m",
         subject=ADMIN_SUBJECT)
     return json.loads(out or "[]")
 
@@ -510,6 +526,63 @@ def holder_end(holder: str) -> float:
         return 0.0
 
 
+def holder_workstation(holder: str) -> str | None:
+    """The workstation tag (8 hex) of a window or close holder this tool writes, or None (untagged, or another kind)."""
+    m = HOLDER_RE.fullmatch(holder or "")
+    if m:
+        return m.group(2)
+    m = CLOSE_HOLDER_RE.fullmatch(holder or "")
+    return m.group(1) if m else None
+
+
+def foreign_holder(holder: str, tag: str) -> str | None:
+    """Why the Lease's holder is not this workstation's to read or take (rc 7, nothing sent, nothing taken): a window
+    or close holder tagged with another workstation, or one with no tag (an older relay-e2e-window.py), live or
+    expired. None for this workstation's, for the reaper's (another kind) and for no holder. Only one workstation
+    runs windows; a holder from elsewhere is cleared by hand, never adopted."""
+    if not holder or not holder.startswith(("window-", "close-")):
+        return None
+    t = holder_workstation(holder)
+    if t == tag:
+        return None
+    who = f"workstation {t}" if t else "an untagged holder (an older relay-e2e-window.py)"
+    return (f"the Lease holder {holder!r} is {who}, not this workstation ({tag}); only one workstation runs e2e "
+            "windows, so nothing is sent or taken. If no command runs there and the holder has expired (the reaper "
+            "has then revoked both accounts), clear it by hand: "
+            f"`kubectl --context admin@ai -n relay delete lease {LEASE}`")
+
+
+def workstation_tag() -> str:
+    """The first 8 hex of this workstation's id (state_dir()/WORKSTATION_FILE). The id is made on first use (16
+    random hex), under the workstation lock, mode 0600, written atomically. Unreadable or malformed: fail closed."""
+    path = state_dir() / WORKSTATION_FILE
+
+    def read() -> str | None:
+        try:
+            v = path.read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as e:
+            raise SystemExit(f"relay-e2e-window: cannot read {path} ({type(e).__name__}): fix it; a new id would make "
+                             "this workstation's own window foreign")
+        if not WORKSTATION_RE.fullmatch(v):
+            raise SystemExit(f"relay-e2e-window: {path} is malformed (16 hex expected): fix it; a new id would make "
+                             "this workstation's own window foreign")
+        return v
+    v = read()
+    if v is None:
+        with workstation_lock(STATE_LOCK_WAIT_S):
+            v = read()
+            if v is None:
+                v = secrets.token_hex(8)
+                tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                with os.fdopen(fd, "w", encoding="ascii") as f:
+                    f.write(v + "\n")
+                os.replace(tmp, path)
+    return v[:8]
+
+
 class Lease:
     def __init__(self, ros, o):
         self.ros, self.o = ros, o
@@ -520,10 +593,13 @@ class Lease:
 
     def take(self, me: str, expires_at: float, adopt_window: bool = False) -> bool:
         """Conditional on resourceVersion. Takes an absent, released or expired Lease; with adopt_window also a
-        live one held by an OPEN window (close takes over from open). Never another close or the reaper."""
+        live one held by an OPEN window (close takes over from open). Never another close or the reaper, and never a
+        holder of another workstation than me's (foreign_holder, on the very read the write is conditioned on)."""
         try:
             holder, _, cur = self.current()
             now = time.time()
+            if foreign_holder(holder, holder_workstation(me) or ""):
+                return False
             if cur is None:
                 self.o.kubectl(["create", "-f", "-"], stdin=self.ros._lease_doc(me, expires_at, now), timeout=30)
             elif self.ros._lease_expired(cur, now) or (adopt_window and holder.startswith("window-")):
@@ -885,16 +961,27 @@ def open_window(expect_release: str, minutes: int, add_delay_s: int = 120, clust
     if why:
         log(f"refusing: {why}")
         return 7
+    tag = workstation_tag()
+    lease = Lease(*lease_tools())
+    try:
+        holder, _, _ = lease.current()
+    except BaseException as e:  # noqa: BLE001
+        log(f"refusing: cannot read the Lease ({type(e).__name__})")
+        return 7
+    why = foreign_holder(holder, tag)
+    if why:  # never take over another workstation's holder, not even an expired one
+        log(f"refusing: {why}")
+        return 7
     try:
         facts = preflight(expect_release, cluster)
         c = admin_creds()
     except Refused as e:
         log(f"refused: {e}")
         return 2
-    lease = Lease(*lease_tools())
     deadline = time.time() + minutes * 60
-    # The holder binds the window to this installation: every 2a op, add and stop act only on it (holder_cluster).
-    me = f"window-{INSTALLATIONS[cluster][:8]}-{secrets.token_hex(6)}-{int(deadline + CLEANUP_S)}"
+    # The holder binds the window to this installation (every 2a op, add and stop act only on it: holder_cluster)
+    # and to this workstation (foreign_holder).
+    me = f"window-{INSTALLATIONS[cluster][:8]}-{tag}{secrets.token_hex(2)}-{int(deadline + CLEANUP_S)}"
     set_holder(me)
     if not lease.take(me, deadline):
         log("refusing: the Lease is held (another window, a close or the reaper)")
@@ -947,18 +1034,34 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
     still holds the Lease. Order: the tester, the agents (by ID), the admin last, Keycloak SSO, the Lease. It first
     waits (at most LOCK_WAIT_S) for any other command of this tool to finish, then (at most CALL_DRAIN_S) for any call
     container a killed command left, and stops the rest: none runs while it takes the Lease. If docker cannot list or
-    stop them, close goes on (its revokes end their authority) and exits 1 at least."""
+    stop them, close goes on (its revokes end their authority) and exits 1 at least. A holder of another workstation
+    (or an untagged one), live or expired, is refused (rc 7) before anything, and again on the read before the take:
+    nothing is taken, nothing revoked; the emergency `revoke` stays the path that needs no Lease."""
+    tag = workstation_tag()
+    lease = lease or Lease(*lease_tools())
+
+    def read():
+        try:
+            holder, exp, _ = lease.current()
+        except BaseException as e:  # noqa: BLE001
+            log(f"cannot read the Lease ({type(e).__name__}); not closing (run `revoke` if a role must go NOW)")
+            return None
+        why = foreign_holder(holder, tag)
+        if why:
+            log(f"refusing, not closing: {why}")
+            return None
+        return holder, exp
+    if read() is None:
+        return 7
     drained = drain_calls()
     if not drained:
         log(f"a relay-e2e call container may still run (`docker ps --filter label={CALL_LABEL}`); close goes on: "
             "its revokes end that container's authority")
-    lease = lease or Lease(*lease_tools())
-    now = time.time()
-    try:
-        holder, exp, _ = lease.current()
-    except BaseException as e:  # noqa: BLE001
-        log(f"cannot read the Lease ({type(e).__name__}); not closing (run `revoke` if a role must go NOW)")
+    got = read()
+    if got is None:
         return 7
+    holder, exp = got
+    now = time.time()
     live = holder and now < exp
     if live and holder.startswith("window-") and (adopt is None or holder == adopt):
         end = min(now + CLEANUP_S, holder_end(holder))  # never past the window's hard end, however often run
@@ -971,7 +1074,7 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
         log("the window's hard end has passed: the reaper revokes both accounts within 5 min of the Lease "
             "expiring; run `close` again after that to remove the agents")
         return 7
-    me = f"close-{secrets.token_hex(6)}-{int(end)}"
+    me = f"close-{tag}{secrets.token_hex(2)}-{int(end)}"
     if not lease.take(me, end, adopt_window=True):
         log("could not take the Lease (a race); not closing; retry")
         return 7
@@ -1117,8 +1220,13 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
 def window_end() -> float | None:
     """The open window's deadline (epoch seconds: the Lease expiry, never past the holder's hard end less the
     cleanup), or None (logged) when no open window holds the Lease."""
+    tag = workstation_tag()
     holder, exp, _ = Lease(*lease_tools()).current()
     now = time.time()
+    why = foreign_holder(holder, tag)
+    if why:
+        log(f"refusing: {why}")
+        return None
     if not (holder.startswith("window-") and now < exp and now < holder_end(holder) - CLEANUP_S):
         log(f"refusing: no open window holds the Lease (holder {holder or None!r})")
         return None
@@ -1396,8 +1504,9 @@ class Window(NamedTuple):
 
 
 def holder_cluster(holder: str) -> str | None:
-    """The cluster a window's holder names (`open` writes window-<installation8>-<hex>-<hard end>), or None: another
-    kind of holder, an older tool's window-<hex>-<end>, or a prefix that is not exactly one pinned installation's."""
+    """The cluster a window's holder names (`open` writes window-<installation8>-<ws8><hex4>-<hard end>), or None:
+    another kind of holder, an older tool's window-<hex>-<end>, or a prefix that is not exactly one pinned
+    installation's."""
     m = HOLDER_RE.match(holder or "")
     if not m:
         return None
@@ -1407,9 +1516,14 @@ def holder_cluster(holder: str) -> str | None:
 
 def bound_window() -> Window | None:
     """The open window holding the Lease (as window_end judges it) and the installation it is bound to, from ONE read
-    of the Lease; None (logged) otherwise."""
+    of the Lease; None (logged) otherwise, and for another workstation's holder (foreign_holder)."""
+    tag = workstation_tag()
     holder, exp, _ = Lease(*lease_tools()).current()
     now = time.time()
+    why = foreign_holder(holder, tag)
+    if why:
+        log(f"refusing, nothing sent: {why}")
+        return None
     if not (holder.startswith("window-") and now < exp and now < holder_end(holder) - CLEANUP_S):
         log(f"refusing: no open window holds the Lease (holder {holder or None!r})")
         return None
@@ -1487,9 +1601,12 @@ def worker_rows(worker: str, timeout: float = PSQL_TIMEOUT_S) -> list[dict]:
         "'createdByAdmin', EXISTS (SELECT 1 FROM cluster_start_jobs j WHERE j.tenant_id = w.tenant_id "
         "AND j.worker_id = w.id AND j.installation_id = w.installation_id AND j.actor_id IN (SELECT id FROM a) "
         "AND j.approved_by IN (SELECT id FROM a)), "
+        # NULL-safe: a start job with no actor, approver or installation counts as another's (NOT IN and <> would
+        # yield NULL there, and EXISTS would skip that job)
         "'otherStartJobs', EXISTS (SELECT 1 FROM cluster_start_jobs j WHERE j.tenant_id = w.tenant_id "
-        "AND j.worker_id = w.id AND (j.actor_id NOT IN (SELECT id FROM a) OR j.approved_by NOT IN (SELECT id FROM a) "
-        "OR j.installation_id <> w.installation_id)), "
+        "AND j.worker_id = w.id AND (NOT EXISTS (SELECT 1 FROM a WHERE a.id = j.actor_id) "
+        "OR NOT EXISTS (SELECT 1 FROM a WHERE a.id = j.approved_by) "
+        "OR j.installation_id IS DISTINCT FROM w.installation_id)), "
         "'undone', (" + UNDONE + "), 'adminUsers', (SELECT count(*) FROM a))) "
         "FROM workers w WHERE w.id = :'worker')::text, '[]')", _timeout=timeout, worker=worker, subject=ADMIN_SUBJECT))
 
@@ -2059,7 +2176,9 @@ def status() -> int:
                     or b"{}")
     src = psql("SELECT coalesce(string_agg(prosrc, ''), '') FROM pg_proc WHERE proname = 'relay_e2e_reap'")
     emit({
-        "lease": {"holder": holder or None, "expiresAt": exp or None, "live": bool(holder) and time.time() < exp},
+        "lease": {"holder": holder or None, "expiresAt": exp or None, "live": bool(holder) and time.time() < exp,
+                  # read only: status reports another workstation's holder (every other command refuses it)
+                  "foreignWorkstation": foreign_holder(holder, workstation_tag()) is not None},
         "admin": {"counts": counts(ADMIN_SUBJECT), "role": role_of(ADMIN_SUBJECT)},
         "tester": {"counts": counts(TESTER_SUBJECT), "role": role_of(TESTER_SUBJECT)},
         "agentsNotDeleted": undone_agents(),
