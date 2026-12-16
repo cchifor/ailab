@@ -19,10 +19,12 @@ Two automation accounts, neither holding any Relay membership at rest (docs/runb
     python scripts/relay-e2e-window.py slot CLUSTER N PRESET        while a window is open: one agent slot's access,
                                                                     a SLOT_PRESETS name (relay-e2e-call.py)
     python scripts/relay-e2e-window.py slots CLUSTER                while a window is open: every slot's access
-    python scripts/relay-e2e-window.py add CLUSTER --slot N [--restore-from WORKER]
+    python scripts/relay-e2e-window.py add CLUSTER --slot N [--restore-from WORKER [--preview FILE]]
+                                           [--capture-interval-s N]
                                                                     while a window is open: agent pw-web-sNN in slot N;
                                                                     with --restore-from, Continue in a new agent from that
-                                                                    ENDED agent's saved work (B2)
+                                                                    ENDED agent's saved work (B2); with --preview, exactly
+                                                                    the selection restore-preview wrote to FILE (2a)
     python scripts/relay-e2e-window.py saved-work CLUSTER           while a window is open: every source agent's saved
                                                                     work (ids, states, times, sizes only)
     python scripts/relay-e2e-window.py download-archive CLUSTER ARCHIVE --out FILE
@@ -35,7 +37,8 @@ Two automation accounts, neither holding any Relay membership at rest (docs/runb
                                                                     Needs rootful Docker
     python scripts/relay-e2e-window.py stop CLUSTER WORKER [--wait-s N]
                                                                     while a window is open: the console's Stop (ends the
-                                                                    agent, KEEPS its saved work; not revoke/remove)
+                                                                    agent, KEEPS its saved work; not revoke/remove) of an
+                                                                    agent relay-e2e-admin added (the database decides)
     python scripts/relay-e2e-window.py revise CLUSTER --expect-version X.Y.Z [--release current|keep|applied]
                                     [--max-lifetime-s N] [--preview-only]
                                                                     while a window is open: the admin-approved definition
@@ -44,6 +47,15 @@ Two automation accounts, neither holding any Relay membership at rest (docs/runb
                                                                     refuses on a blocking refusal or a target other than
                                                                     X.Y.Z; --preview-only stops after the preview. Then
                                                                     run `relay-connector cluster verify --apply`
+  Acceptance 2a (Relay v0.24.0; docs/runbooks/relay-e2e-window.md "Acceptance 2a ops"), while a window is open, on the
+  installation `open` bound it to, and only for an agent relay-e2e-admin added (the hub database says so):
+    python scripts/relay-e2e-window.py capture-now WORKER            one on-demand capture; prints its id FIRST (a
+                                                                    pending one of that worker is re-sent, same id)
+    python scripts/relay-e2e-window.py captures WORKER [--archive ID]
+    python scripts/relay-e2e-window.py restore-preview WORKER --archive ID --out FILE [--mode native|files-only]
+    python scripts/relay-e2e-window.py pin WORKER ARCHIVE             a manual pin (never a system pin)
+    python scripts/relay-e2e-window.py unpin WORKER ARCHIVE PIN       only a manual pin relay-e2e-admin made
+    python scripts/relay-e2e-window.py remove WORKER [--wait-s N]     the console's Remove, then waits for the database
     python scripts/relay-e2e-window.py close                        removes the agents, then resets each slot the
                                                                     admin widened whose edit is still the latest to
                                                                     relay-only, then revokes. An egress edit by anyone
@@ -57,7 +69,8 @@ Two automation accounts, neither holding any Relay membership at rest (docs/runb
 
 open: preflight (the pinned accounts, the reaper's function naming both, the reaper's last success, the release live
 and rolled out, a ready cluster with a free agent slot, no agent of an earlier window short of deleted, both accounts
-at 0/0) -> take the fenced Lease `relay-e2e-window` until the deadline (holder window-<hex>-<deadline + 15 min>) ->
+at 0/0) -> take the fenced Lease `relay-e2e-window` until the deadline (holder
+window-<installation8>-<hex>-<deadline + 15 min>: the installation it is bound to) ->
 admin for relay-e2e-admin -> operator for the tester -> after --add-delay-s (dev-worker-4 signs in and watches) add
 pw-validate-1 and wait for it to run. Every step re-checks that it still holds the Lease.
 close (also after a crash, any time later): take the Lease under its own holder (from an open window, never past its
@@ -70,8 +83,21 @@ If the workstation dies inside a window, the Lease expires at the deadline and t
 (relay/relay-e2e-reaper, every 5 min) deletes both accounts' memberships and sessions. The agent then loses its
 authority (approver_invalid); its row and workspace stay until the next `close`, which removes them.
 
+The workstation lock (~/.relay-e2e-window/window.lock, one fixed path per user): open, close, revise, slot and every
+2a command hold it for their whole run, so none of them interleave; close waits for it, the others refuse at once.
+status, slots, saved-work, download-archive and revoke (the emergency path) never take it. Every call container is
+labelled (CALL_LABEL): open and revise refuse while one runs (a killed command's), and close waits for them, then
+stops the rest, before it takes the Lease.
+
+ONE designated workstation runs windows (the lock above is per workstation). Every Lease holder this tool writes
+carries the first 8 hex of this workstation's id (~/.relay-e2e-window/workstation-id, made on first use), and every
+command that reads or takes the Lease (open, close, revise and every op) refuses with rc 7, sending and taking
+nothing, a window or close holder of another workstation, live or expired: clearing one is a human step. revoke (the
+emergency path) is unchanged.
+
 Exit codes: 0 done; 1 a step failed; 2 refused before any authority; 3 revoke NOT confirmed (an account may still
-hold a role: run `revoke` NOW); 7 the Lease is held by someone else.
+hold a role: run `revoke` NOW); 7 the Lease is held by someone else, another command holds the workstation lock, or
+a call container still runs.
 Secrets travel only through stdin pipes and the file sops manages; nothing is printed or written to disk. The one
 exception is download-archive's FILE: the agent workspace it was asked for (0600; docs/runbooks/relay-e2e-window.md).
 """
@@ -79,6 +105,8 @@ from __future__ import annotations
 
 import argparse
 import calendar
+import contextlib
+import functools
 import hashlib
 import importlib.util
 import json
@@ -90,9 +118,11 @@ import stat
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import uuid
 from pathlib import Path
+from typing import NamedTuple
 
 HERE = Path(__file__).resolve().parent
 CTX = ["kubectl", "--context", "admin@ai"]
@@ -144,6 +174,63 @@ DOWNLOAD_MIN_S = 120  # less transfer time than this left when the container wou
 LOGOUT_GRACE_S = 60  # the container may sign out this long after --until; then it is removed (< DOWNLOAD_MARGIN_S)
 FREE_MARGIN = 64 << 20  # free space FILE's filesystem must keep beyond the archive
 ARCHIVE_PART = "archive.part"  # relay-e2e-call.py DOWNLOAD_PART, in the fresh directory mounted at its OUT_DIR
+# A window's holder names the installation `open` bound it to (its first 8 hex digits; unique among INSTALLATIONS)
+# and, like a close's, the workstation that took it: window-<inst8>-<ws8><hex4>-<end>, close-<ws8><hex4>-<end>
+# (<ws8>: the first 8 hex of this workstation's id, WORKSTATION_FILE). ONE designated workstation runs windows:
+# every command that reads or takes the Lease refuses (rc 7) a window or close holder of another workstation, or an
+# untagged one an older tool wrote, live or expired (foreign_holder); clearing that is a human step.
+HOLDER_RE = re.compile(r"^window-([0-9a-f]{8})-([0-9a-f]{8})[0-9a-f]{4}-\d+$")
+CLOSE_HOLDER_RE = re.compile(r"^close-([0-9a-f]{8})[0-9a-f]{4}-\d+$")
+WORKSTATION_RE = re.compile(r"^[0-9a-f]{16}$")
+POLL_S = 10  # remove's database poll
+PSQL_TIMEOUT_S = 120  # one database read, at most (wait_removed caps it at the time left)
+PREVIEW_MAX_BYTES = 64 << 10  # a restore-preview FILE is a few KiB
+# The private state directory: ONE fixed path per workstation user (no environment override, so every shell and
+# every run of this tool meets the same lock and the same state), 0700:
+#   window.lock  the workstation lock. open, close, revise, slot and every 2a command (add, stop, capture-now,
+#                captures, restore-preview, pin, unpin, remove) hold it for their whole run, so no two of them
+#                interleave: only this tool creates window-* and close-* holders, so a close can no longer take the
+#                Lease over between a command's Lease check and its write. close waits for it (LOCK_WAIT_S); every
+#                other command refuses at once (rc 7). An OS lock on byte 0 (fcntl.flock / msvcrt.locking LK_NBLCK):
+#                it dies with its process, so a crashed command leaves no stale holder. A killed command's CONTAINER
+#                can outlive it: see CALL_LABEL. Lease EXPIRY is the container's: every write carries --until = the
+#                window's deadline less WRITE_MARGIN_S, checked immediately before the HTTP write.
+#   state.json   pendingCaptures {worker: archiveId}: capture-now dispatches with no definite answer (capture-now of
+#                that worker first queries that id, and re-sends the SAME id, never a new one, only when the query
+#                proves it absent or is itself ambiguous);
+#                previews {installation/worker/archive: [sha256]}: the FILEs restore-preview --out wrote (add --preview
+#                refuses any other). Read-modified-written only under the lock.
+#   workstation-id  this workstation's id (WORKSTATION_FILE): its first 8 hex tag every Lease holder this tool writes.
+STATE_DIR = Path.home() / ".relay-e2e-window"  # tests relocate it (the lock and the state together), nothing else
+STATE_FILE = "state.json"
+LOCK_FILE = "window.lock"
+WORKSTATION_FILE = "workstation-id"  # 16 random hex, made on first use under the lock (0600): the Lease holders' tag
+LEGACY_PENDING_FILE = "pending-captures.json"  # an earlier draft's record: never used live; refused, not imported
+# Every call container carries CALL_LABEL and a name from its holder and op. The workstation lock dies with a killed
+# command, its authenticated container does not: open and revise refuse while one runs, and close waits for them (at
+# most CALL_DRAIN_S), then stops the rest, before it takes the Lease.
+CALL_LABEL = "ailab.relay-e2e-call=1"
+CALL_DRAIN_S = 120
+CALL_POLL_S = 2.0
+LOCK_WAIT_S = 1800  # close waits this long for a running command (remove's container and wait: < 1600 s)
+LOCK_POLL_S = 1.0
+STATE_LOCK_WAIT_S = 30  # a state write outside a command (never in this tool's own flows)
+WRITE_MARGIN_S = 60  # a write's --until: this long before the window's deadline (and so the Lease's end)
+PREVIEWS_KEPT = 16  # recorded FILE digests per (installation, worker, archive)
+# capture-now: the hub's refusals that prove the capture does not exist, from the v0.24.0 source. requestAdminCapture
+# (agent-archives/admin.ts:38-98) runs in ONE transaction: it looks the id up first (an id it already has, of that
+# worker and on-demand, is answered with that capture: admin.ts:51-56), then throws capture_not_running (admin.ts:78)
+# or, in queueCapture (controls.ts:63-154), capture_unsupported (:84), capture_ending (:97), capture_busy (:110) or
+# rate_limited (:123), each BEFORE the INSERT (:125). Those four codes therefore prove the id absent, a re-sent one
+# included. A fresh id was never sent before, so for it the refusals thrown before the lookup also settle it:
+# rate_limited (the worker mutex's wait, store.ts:123, or controls.ts:123), the auth codes, and REQUEST_FAILED (the
+# body check, admin.ts:101-104). 408, an uncoded 429 (the global limiter, main.ts:189), any 5xx, a malformed or
+# mismatched 200 and no answer prove nothing: the id stays pending.
+CAPTURE_ID_ABSENT = frozenset({"capture_not_running", "capture_unsupported", "capture_ending", "capture_busy"})
+CAPTURE_NOT_CREATED = CAPTURE_ID_ABSENT | {"rate_limited", "FORBIDDEN", "UNAUTHENTICATED", "ORIGIN_DENIED",
+                                           "REQUEST_FAILED"}
+# The only container stderr this host forwards: the call script's own argument refusals (argparse), sanitized.
+ARGPARSE_ERROR_RE = re.compile(r"^relay-e2e-call\.py(?: [a-z-]+)?: error: ")
 KCADM = (
     'K=/opt/keycloak/bin/kcadm.sh; C=/tmp/kcadm-$$.cfg; trap "rm -f $C" EXIT; '
     '$K config credentials --config $C --server http://localhost:8080 --realm master '
@@ -172,15 +259,29 @@ def emit(obj) -> None:
 
 
 # ---------------------------------------------------------------- bounded subprocesses
-def run(args, stdin: bytes | None = None, check=True, timeout: float = 120) -> bytes:
+class ToolFailed(SystemExit):
+    """A subprocess failed. Its message names the tool and the exit code (or the timeout) only: never its stderr,
+    which can echo what it was given (a psql error quotes a value, a kubectl error a request)."""
+
+
+def run(args, stdin: bytes | None = None, check=True, timeout: float = 120, what: str | None = None) -> bytes:
+    what = what or os.path.basename(str(args[0]))
     try:
-        p = subprocess.run(args, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE, timeout=timeout)
+        p = subprocess.run(args, input=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                           timeout=max(0.001, timeout))
     except subprocess.TimeoutExpired:
-        raise SystemExit(f"relay-e2e-window: {' '.join(args[:6])} ... timed out after {timeout:.0f}s")
+        raise ToolFailed(f"relay-e2e-window: {what} timed out after {timeout:.0f}s")
+    except OSError as e:
+        raise ToolFailed(f"relay-e2e-window: {what} could not start ({type(e).__name__})")
     if check and p.returncode != 0:
-        raise SystemExit(f"relay-e2e-window: {' '.join(args[:6])} ... failed ({p.returncode}): "
-                         f"{p.stderr.decode('utf-8', 'replace').strip()[-300:]}")
+        raise ToolFailed(f"relay-e2e-window: {what} failed (exit {p.returncode})")
     return p.stdout
+
+
+def failure(e: BaseException) -> str:
+    """What a log line may say about a failure: this tool's own SystemExit text (a ToolFailed names the tool and its
+    exit code; the others are literals here), else only the exception's type (its text may quote what it parsed)."""
+    return f"{type(e).__name__}: {e}" if isinstance(e, SystemExit) else type(e).__name__
 
 
 def breakglass() -> bytes:
@@ -191,20 +292,20 @@ def breakglass() -> bytes:
 
 def bao(script: str, payload: bytes = b"") -> bytes:
     return run(CTX + ["-n", "openbao", "exec", "-i", "openbao-0", "--", "sh", "-c", BAO + script],
-               breakglass() + b"\n" + payload)
+               breakglass() + b"\n" + payload, what="bao")
 
 
 def kc(*args, stdin: bytes | None = None) -> bytes:
     return run(CTX + ["-n", "keycloak", "exec", "-i", "deploy/keycloak", "-c", "keycloak", "--",
-                      "sh", "-c", KCADM, "kc", *args], stdin)
+                      "sh", "-c", KCADM, "kc", *args], stdin, what="kcadm")
 
 
-def psql(sql: str, **params: str) -> str:
+def psql(sql: str, _timeout: float = PSQL_TIMEOUT_S, **params: str) -> str:
     """SQL on stdin; values only as psql variables (`:'name'`), never interpolated into it."""
     var = [a for k, v in params.items() for a in ("-v", f"{k}={v}")]
     return run(CTX + ["-n", "relay", "exec", "-i", "relay-postgres-0", "-c", "postgres", "--",
                       "psql", "-X", "-U", "postgres", "-d", "relay", "-v", "ON_ERROR_STOP=1", *var, "-tA"],
-               sql.encode()).decode().strip()
+               sql.encode(), timeout=_timeout, what="psql").decode().strip()
 
 
 def _json_tail(raw: bytes):
@@ -285,6 +386,20 @@ def _viewer_tools():
     return m
 
 
+_CALL = []
+
+
+def call_tools():
+    """relay-e2e-call.py as a module (stdlib only, no side effects on import): its shape checks, the preview view and
+    safe_text, so the host checks FILE and the container's answers by the same rules the container applies."""
+    if not _CALL:
+        spec = importlib.util.spec_from_file_location("relay_e2e_call_tools", HERE / "relay-e2e-call.py")
+        m = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(m)
+        _CALL.append(m)
+    return _CALL[0]
+
+
 def shim(path: str) -> int:
     """Run BY `sops edit` as $EDITOR: the seed first, then Keycloak. A Keycloak refusal exits non-zero and sops
     discards the buffer, so nothing changes (the viewer's shim, relay-viewer-provision.py, verified this)."""
@@ -327,7 +442,7 @@ def revoke(subject: str) -> str:
 
 def grant(subject: str, name: str, role: str) -> None:
     run(CTX + ["-n", "relay", "exec", "deploy/relay", "-c", "relay", "--", "node", "dist/scripts/member.js",
-               "--subject", subject, "--name", name, "--role", role])
+               "--subject", subject, "--name", name, "--role", role], what="member.js")
     got = role_of(subject)
     if got != role:
         raise SystemExit(f"relay-e2e-window: {name} reads back role {got!r}, not {role!r}")
@@ -372,10 +487,12 @@ def admin_edited_slots() -> list[dict]:
         "m AS (SELECT installation_id::text AS i, slot, max(created_at) AS at FROM cluster_slot_search_operations "
         "WHERE actor_id = (SELECT id FROM a) GROUP BY 1, 2) "
         "SELECT coalesce(json_agg(json_build_object('installationId', m.i, 'slot', m.slot, 'stillTheAdmins', "
+        # NULL-safe (IS DISTINCT FROM): an edit with no actor is someone else's, never the admin's
         "NOT EXISTS (SELECT 1 FROM cluster_slot_search_operations s WHERE s.installation_id::text = m.i "
-        "AND s.slot = m.slot AND s.actor_id <> (SELECT id FROM a) AND s.created_at > m.at) AND "
+        "AND s.slot = m.slot AND s.actor_id IS DISTINCT FROM (SELECT id FROM a) AND s.created_at > m.at) AND "
         "NOT EXISTS (SELECT 1 FROM cluster_egress_operations e WHERE e.installation_id::text = m.i "
-        "AND e.actor_id <> (SELECT id FROM a) AND e.created_at > m.at)) ORDER BY m.i, m.slot), '[]') FROM m",
+        "AND e.actor_id IS DISTINCT FROM (SELECT id FROM a) AND e.created_at > m.at)) ORDER BY m.i, m.slot), '[]') "
+        "FROM m",
         subject=ADMIN_SUBJECT)
     return json.loads(out or "[]")
 
@@ -409,6 +526,63 @@ def holder_end(holder: str) -> float:
         return 0.0
 
 
+def holder_workstation(holder: str) -> str | None:
+    """The workstation tag (8 hex) of a window or close holder this tool writes, or None (untagged, or another kind)."""
+    m = HOLDER_RE.fullmatch(holder or "")
+    if m:
+        return m.group(2)
+    m = CLOSE_HOLDER_RE.fullmatch(holder or "")
+    return m.group(1) if m else None
+
+
+def foreign_holder(holder: str, tag: str) -> str | None:
+    """Why the Lease's holder is not this workstation's to read or take (rc 7, nothing sent, nothing taken): a window
+    or close holder tagged with another workstation, or one with no tag (an older relay-e2e-window.py), live or
+    expired. None for this workstation's, for the reaper's (another kind) and for no holder. Only one workstation
+    runs windows; a holder from elsewhere is cleared by hand, never adopted."""
+    if not holder or not holder.startswith(("window-", "close-")):
+        return None
+    t = holder_workstation(holder)
+    if t == tag:
+        return None
+    who = f"workstation {t}" if t else "an untagged holder (an older relay-e2e-window.py)"
+    return (f"the Lease holder {holder!r} is {who}, not this workstation ({tag}); only one workstation runs e2e "
+            "windows, so nothing is sent or taken. If no command runs there and the holder has expired (the reaper "
+            "has then revoked both accounts), clear it by hand: "
+            f"`kubectl --context admin@ai -n relay delete lease {LEASE}`")
+
+
+def workstation_tag() -> str:
+    """The first 8 hex of this workstation's id (state_dir()/WORKSTATION_FILE). The id is made on first use (16
+    random hex), under the workstation lock, mode 0600, written atomically. Unreadable or malformed: fail closed."""
+    path = state_dir() / WORKSTATION_FILE
+
+    def read() -> str | None:
+        try:
+            v = path.read_text(encoding="ascii").strip()
+        except FileNotFoundError:
+            return None
+        except (OSError, ValueError) as e:
+            raise SystemExit(f"relay-e2e-window: cannot read {path} ({type(e).__name__}): fix it; a new id would make "
+                             "this workstation's own window foreign")
+        if not WORKSTATION_RE.fullmatch(v):
+            raise SystemExit(f"relay-e2e-window: {path} is malformed (16 hex expected): fix it; a new id would make "
+                             "this workstation's own window foreign")
+        return v
+    v = read()
+    if v is None:
+        with workstation_lock(STATE_LOCK_WAIT_S):
+            v = read()
+            if v is None:
+                v = secrets.token_hex(8)
+                tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+                fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+                with os.fdopen(fd, "w", encoding="ascii") as f:
+                    f.write(v + "\n")
+                os.replace(tmp, path)
+    return v[:8]
+
+
 class Lease:
     def __init__(self, ros, o):
         self.ros, self.o = ros, o
@@ -419,10 +593,13 @@ class Lease:
 
     def take(self, me: str, expires_at: float, adopt_window: bool = False) -> bool:
         """Conditional on resourceVersion. Takes an absent, released or expired Lease; with adopt_window also a
-        live one held by an OPEN window (close takes over from open). Never another close or the reaper."""
+        live one held by an OPEN window (close takes over from open). Never another close or the reaper, and never a
+        holder of another workstation than me's (foreign_holder, on the very read the write is conditioned on)."""
         try:
             holder, _, cur = self.current()
             now = time.time()
+            if foreign_holder(holder, holder_workstation(me) or ""):
+                return False
             if cur is None:
                 self.o.kubectl(["create", "-f", "-"], stdin=self.ros._lease_doc(me, expires_at, now), timeout=30)
             elif self.ros._lease_expired(cur, now) or (adopt_window and holder.startswith("window-")):
@@ -451,15 +628,84 @@ class Lease:
 
 
 # ---------------------------------------------------------------- the admin calls
+_HOLDER = {"id": None}  # the holder the running command acts under (open's, close's, or the bound window's)
+
+
+def set_holder(holder: str | None) -> None:
+    _HOLDER["id"] = holder
+
+
+def container_name(op: str) -> str:
+    """relay-e2e-<op>-<holder>-<hex6>: `docker ps` names the window and the op of a call container that outlived a
+    killed command (every one also carries CALL_LABEL, which is what open, revise and close look for)."""
+    holder = re.sub(r"[^a-z0-9-]", "", str(_HOLDER["id"] or "noholder"))[:64] or "noholder"
+    return f"relay-e2e-{re.sub(r'[^a-z-]', '', op)[:24]}-{holder}-{secrets.token_hex(3)}"
+
+
+def call_containers() -> list[str]:
+    """The ids of the call containers that run now (CALL_LABEL). Raises ToolFailed when docker cannot say."""
+    out = run(["docker", "ps", "-q", "--filter", f"label={CALL_LABEL}"], timeout=60, what="docker ps")
+    return [x for x in out.decode("ascii", "replace").split() if re.fullmatch(r"[0-9a-f]{12,64}", x)]
+
+
+def calls_running() -> str | None:
+    """Why open or revise must not start: a call container still runs (a killed command's), or docker cannot say."""
+    try:
+        ids = call_containers()
+    except SystemExit as e:
+        return f"cannot list the relay-e2e call containers ({failure(e)})"
+    return (f"{len(ids)} relay-e2e call container(s) still run (a killed command's): wait for them, or run `close`"
+            if ids else None)
+
+
+def drain_calls(wait_s: float | None = None) -> bool:
+    """close, before it takes the Lease: wait (at most CALL_DRAIN_S) for every call container to exit, then
+    `docker stop` the rest. True when none runs any more."""
+    deadline = time.monotonic() + (CALL_DRAIN_S if wait_s is None else wait_s)
+    said = False
+    while True:
+        try:
+            ids = call_containers()
+        except SystemExit as e:
+            log(f"cannot list the relay-e2e call containers ({failure(e)})")
+            return False
+        if not ids:
+            return True
+        if time.monotonic() >= deadline:
+            break
+        if not said:
+            log(f"{len(ids)} relay-e2e call container(s) still run (a killed command's): waiting up to "
+                f"{CALL_DRAIN_S if wait_s is None else wait_s:.0f} s before stopping them")
+            said = True
+        time.sleep(CALL_POLL_S)
+    log(f"stopping {len(ids)} relay-e2e call container(s) that outlived the wait")
+    try:
+        run(["docker", "stop", "-t", "10", *ids], timeout=120, what="docker stop")
+    except SystemExit as e:
+        log(f"docker stop failed ({failure(e)})")
+    try:
+        return not call_containers()
+    except SystemExit as e:
+        log(f"cannot list the relay-e2e call containers ({failure(e)})")
+        return False
+
+
 def call(username: str, password: str, *op: str, timeout: float = 600, mount: str | None = None) -> tuple[int, dict]:
     """mount (download-archive only): one fresh, empty host directory, the container's only writable path (its
-    OUT_DIR). On a POSIX host the container runs as this user, so the file it writes there is the caller's."""
-    container = "relay-e2e-" + secrets.token_hex(6)
+    OUT_DIR). On a POSIX host the container runs as this user, so the file it writes there is the caller's.
+    A write op (relay-e2e-call.py WRITE_OPS) without --until is refused here, before any container starts. Of the
+    container's stderr only the call script's own argument refusals are forwarded (sanitized); any other line is
+    withheld and counted (a traceback could quote what the hub answered)."""
+    if op and op[0] in call_tools().WRITE_OPS and "--until" not in op:
+        log(f"refusing, nothing sent: {op[0]} is a write and needs --until (the window's deadline)")
+        return 2, {"op": op[0], "sent": False, "error": "a write needs --until: nothing sent"}
+    container = container_name(op[0])
     out = []
     if mount is not None:
         out = ["-v", f"{mount}:/out"] + (["--user", f"{os.getuid()}:{os.getgid()}"] if hasattr(os, "getuid") else [])
     try:
-        p = subprocess.run(["docker", "run", "--rm", "-i", "--name", container, "--network", "bridge", *out,
+        p = subprocess.run(["docker", "run", "--rm", "-i", "--name", container, "--label", CALL_LABEL,
+                            "--network", "bridge", *out,
                             "-v", f"{HERE}:/tool:ro", IMAGE, "python3", "-I", "/tool/relay-e2e-call.py",
                             "--username", username, *op],
                            input=(password + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -470,14 +716,18 @@ def call(username: str, password: str, *op: str, timeout: float = 600, mount: st
     except BaseException:  # Ctrl-C: the container must not outlive this process (nor keep writing into the mount)
         run(["docker", "rm", "-f", container], check=False, timeout=75)
         raise
-    try:
-        sys.stderr.write(p.stderr.decode("utf-8", "replace"))
-    except (OSError, ValueError):
-        pass
+    lines = p.stderr.decode("utf-8", "replace").splitlines()
+    shown = [call_tools().safe_text(line, 300) for line in lines if ARGPARSE_ERROR_RE.match(line)]
+    for line in shown:
+        log(f"container: {line}")
+    if len(lines) > len(shown):
+        log(f"the container wrote {len(lines) - len(shown)} other stderr line(s): withheld")
     try:
         out = json.loads(p.stdout.decode().strip().splitlines()[-1])
     except (ValueError, IndexError):
-        out = {"op": op[0], "error": "no JSON result"}
+        out = {"op": op[0], "error": f"no JSON result (exit {p.returncode})"}
+    if not isinstance(out, dict):
+        out = {"op": op[0], "error": f"no JSON object (exit {p.returncode})"}
     return p.returncode, out
 
 
@@ -532,21 +782,207 @@ def preflight(expect_release: str, cluster: str) -> dict:
     return facts
 
 
+# ---------------------------------------------------------------- the workstation lock and the private state
+class LockBusy(Exception):
+    """Another relay-e2e-window command holds the workstation lock."""
+
+
+_LOCK = {"owner": None, "depth": 0}  # this process's hold: reentrant in the thread that took it (open runs close)
+
+
+def state_dir() -> Path:
+    """The one directory of the workstation lock AND the state (STATE_DIR): they never split."""
+    return Path(STATE_DIR)
+
+
+def _try_lock(fd: int) -> bool:
+    """One non-blocking attempt at an exclusive OS lock on the open lock file (byte 0 on Windows)."""
+    if os.name == "nt":
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)  # locking past the end of the file is allowed
+            return True
+        except OSError:
+            return False
+    import fcntl
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return True
+    except OSError:
+        return False
+
+
+def _unlock(fd: int) -> None:
+    if os.name == "nt":
+        import msvcrt
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    else:
+        import fcntl
+        fcntl.flock(fd, fcntl.LOCK_UN)
+
+
+@contextlib.contextmanager
+def workstation_lock(wait_s: float = 0.0):
+    """The workstation lock (state_dir()/LOCK_FILE), held until the block ends; reentrant in the thread that holds it.
+    Raises LockBusy after wait_s (0: at once). The OS releases it when the process ends, however it ends."""
+    me = threading.get_ident()
+    if _LOCK["owner"] == me:
+        _LOCK["depth"] += 1
+        try:
+            yield
+        finally:
+            _LOCK["depth"] -= 1
+        return
+    d = state_dir()
+    d.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path = d / LOCK_FILE
+    fd = os.open(path, os.O_RDWR | os.O_CREAT | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    try:
+        deadline, said = time.monotonic() + wait_s, False
+        while not _try_lock(fd):
+            if time.monotonic() >= deadline:
+                raise LockBusy(f"another relay-e2e-window command holds the workstation lock ({path}); nothing done: "
+                               "retry when it has finished")
+            if not said:
+                log(f"waiting up to {wait_s:.0f} s for the workstation lock (another relay-e2e-window command runs)")
+                said = True
+            time.sleep(LOCK_POLL_S)
+        _LOCK.update(owner=me, depth=1)
+        try:
+            yield
+        finally:
+            _LOCK.update(owner=None, depth=0)
+            _unlock(fd)
+    finally:
+        os.close(fd)
+
+
+def locked(wait_s: float = 0.0):
+    """The command runs holding the workstation lock; if another command holds it: rc 7, nothing done."""
+    def deco(fn):
+        @functools.wraps(fn)
+        def run_locked(*a, **k):
+            try:
+                with workstation_lock(wait_s if not callable(wait_s) else wait_s()):
+                    return fn(*a, **k)
+            except LockBusy as e:
+                log(f"refusing: {e}")
+                return 7
+        return run_locked
+    return deco
+
+
+def _empty_state() -> dict:
+    return {"pendingCaptures": {}, "previews": {}}
+
+
+def read_state() -> dict:
+    """state.json, validated. Missing: empty. Unreadable or malformed: fail closed (no capture-now, no add --preview)."""
+    path = state_dir() / STATE_FILE
+    legacy = state_dir() / LEGACY_PENDING_FILE
+    if legacy.exists():
+        raise SystemExit(f"relay-e2e-window: {legacy} is an earlier draft's record (that draft never ran live), which "
+                         "this version does not read: note any capture id it names, delete it, then query each such id "
+                         "with `captures WORKER --archive ID`")
+    try:
+        d = json.loads(path.read_text(encoding="utf-8"))
+    except FileNotFoundError:
+        return _empty_state()
+    except (OSError, ValueError) as e:
+        raise SystemExit(f"relay-e2e-window: cannot read {path} ({type(e).__name__}): query each capture id it names "
+                         "with `captures`, then fix or remove it")
+    pend = d.get("pendingCaptures") if isinstance(d, dict) else None
+    prev = d.get("previews") if isinstance(d, dict) else None
+    ok = (isinstance(pend, dict) and isinstance(prev, dict)
+          and all(isinstance(k, str) and UUID_RE.match(k) and isinstance(v, str) and UUID_RE.match(v)
+                  for k, v in pend.items())
+          and all(isinstance(k, str) and isinstance(v, list) and all(isinstance(x, str) and SHA256_RE.match(x)
+                                                                      for x in v) for k, v in prev.items()))
+    if not ok:
+        raise SystemExit(f"relay-e2e-window: {path} is malformed: query each capture id it names with `captures`, "
+                         "then fix or remove it")
+    return {"pendingCaptures": dict(pend), "previews": {k: list(v) for k, v in prev.items()}}
+
+
+def update_state(fn):
+    """fn(state) under the workstation lock (this command's own, or taken here), then the state written atomically (a
+    temp file, then os.replace): no read-modify-write of another command can interleave and lose a record."""
+    with workstation_lock(STATE_LOCK_WAIT_S):
+        d = read_state()
+        result = fn(d)
+        path = state_dir() / STATE_FILE
+        tmp = path.with_name(f"{path.name}.{os.getpid()}.{threading.get_ident()}.tmp")
+        tmp.write_text(json.dumps(d, indent=1, sort_keys=True), encoding="utf-8")
+        os.replace(tmp, path)
+        return result
+
+
+def pending_captures() -> dict:
+    """{worker: archiveId} of capture-now dispatches with no definite answer."""
+    return read_state()["pendingCaptures"]
+
+
+def set_pending(worker: str, archive: str) -> None:
+    update_state(lambda d: d["pendingCaptures"].__setitem__(worker, archive))
+
+
+def clear_pending(worker: str, archive: str) -> None:
+    def drop(d):
+        if d["pendingCaptures"].get(worker) == archive:
+            del d["pendingCaptures"][worker]
+    update_state(drop)
+
+
+def preview_key(installation: str, worker: str, archive: str) -> str:
+    return f"{installation}/{worker}/{archive}"
+
+
+def record_preview(key: str, digest: str) -> None:
+    def add(d):
+        kept = [x for x in d["previews"].get(key, []) if x != digest]
+        d["previews"][key] = (kept + [digest])[-PREVIEWS_KEPT:]
+    update_state(add)
+
+
+def preview_recorded(key: str, digest: str) -> bool:
+    return digest in read_state()["previews"].get(key, [])
+
+
 # ---------------------------------------------------------------- open / close
+@locked()
 def open_window(expect_release: str, minutes: int, add_delay_s: int = 120, cluster: str = DEFAULT_CLUSTER,
                 add: bool = True) -> int:
     if not 10 <= minutes <= MAX_MINUTES or not 0 <= add_delay_s <= 600:
         log(f"--minutes must be 10..{MAX_MINUTES} and --add-delay-s 0..600")
         return 2
+    why = calls_running()
+    if why:
+        log(f"refusing: {why}")
+        return 7
+    tag = workstation_tag()
+    lease = Lease(*lease_tools())
+    try:
+        holder, _, _ = lease.current()
+    except BaseException as e:  # noqa: BLE001
+        log(f"refusing: cannot read the Lease ({type(e).__name__})")
+        return 7
+    why = foreign_holder(holder, tag)
+    if why:  # never take over another workstation's holder, not even an expired one
+        log(f"refusing: {why}")
+        return 7
     try:
         facts = preflight(expect_release, cluster)
         c = admin_creds()
     except Refused as e:
         log(f"refused: {e}")
         return 2
-    lease = Lease(*lease_tools())
     deadline = time.time() + minutes * 60
-    me = f"window-{secrets.token_hex(6)}-{int(deadline + CLEANUP_S)}"
+    # The holder binds the window to this installation (every 2a op, add and stop act only on it: holder_cluster)
+    # and to this workstation (foreign_holder).
+    me = f"window-{INSTALLATIONS[cluster][:8]}-{tag}{secrets.token_hex(2)}-{int(deadline + CLEANUP_S)}"
+    set_holder(me)
     if not lease.take(me, deadline):
         log("refusing: the Lease is held (another window, a close or the reaper)")
         return 7
@@ -573,7 +1009,8 @@ def open_window(expect_release: str, minutes: int, add_delay_s: int = 120, clust
         time.sleep(add_delay_s)
         owned()
         op_id = str(uuid.uuid5(NS, me + "/add"))
-        rc, out = call(c["username"], c["password"], "add-agent", cluster, "--operation-id", op_id, "--wait-s", "420")
+        rc, out = call(c["username"], c["password"], "add-agent", cluster, "--operation-id", op_id, "--wait-s", "420",
+                       "--until", str(int(deadline - WRITE_MARGIN_S)))
         result["add"] = out
         if rc != 0:
             raise SystemExit(f"add-agent did not reach running (rc {rc})")
@@ -583,7 +1020,7 @@ def open_window(expect_release: str, minutes: int, add_delay_s: int = 120, clust
         return 0
     except BaseException as e:  # noqa: BLE001 - any failure after the Lease (Ctrl-C, a broken pipe): close first
         c = None
-        log(f"open failed ({type(e).__name__}: {e}); closing the window")
+        log(f"open failed ({failure(e)}); closing the window")
         rc = close_window(lease=lease, adopt=me)
         emit(result)
         return rc if rc in (3, 7) else 1
@@ -591,16 +1028,40 @@ def open_window(expect_release: str, minutes: int, add_delay_s: int = 120, clust
         c = None
 
 
+@locked(lambda: LOCK_WAIT_S)
 def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
     """Every step runs even when an earlier one fails, and each grant or revoke first re-checks that this close
-    still holds the Lease. Order: the tester, the agents (by ID), the admin last, Keycloak SSO, the Lease."""
+    still holds the Lease. Order: the tester, the agents (by ID), the admin last, Keycloak SSO, the Lease. It first
+    waits (at most LOCK_WAIT_S) for any other command of this tool to finish, then (at most CALL_DRAIN_S) for any call
+    container a killed command left, and stops the rest: none runs while it takes the Lease. If docker cannot list or
+    stop them, close goes on (its revokes end their authority) and exits 1 at least. A holder of another workstation
+    (or an untagged one), live or expired, is refused (rc 7) before anything, and again on the read before the take:
+    nothing is taken, nothing revoked; the emergency `revoke` stays the path that needs no Lease."""
+    tag = workstation_tag()
     lease = lease or Lease(*lease_tools())
-    now = time.time()
-    try:
-        holder, exp, _ = lease.current()
-    except BaseException as e:  # noqa: BLE001
-        log(f"cannot read the Lease ({type(e).__name__}); not closing (run `revoke` if a role must go NOW)")
+
+    def read():
+        try:
+            holder, exp, _ = lease.current()
+        except BaseException as e:  # noqa: BLE001
+            log(f"cannot read the Lease ({type(e).__name__}); not closing (run `revoke` if a role must go NOW)")
+            return None
+        why = foreign_holder(holder, tag)
+        if why:
+            log(f"refusing, not closing: {why}")
+            return None
+        return holder, exp
+    if read() is None:
         return 7
+    drained = drain_calls()
+    if not drained:
+        log(f"a relay-e2e call container may still run (`docker ps --filter label={CALL_LABEL}`); close goes on: "
+            "its revokes end that container's authority")
+    got = read()
+    if got is None:
+        return 7
+    holder, exp = got
+    now = time.time()
     live = holder and now < exp
     if live and holder.startswith("window-") and (adopt is None or holder == adopt):
         end = min(now + CLEANUP_S, holder_end(holder))  # never past the window's hard end, however often run
@@ -613,11 +1074,12 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
         log("the window's hard end has passed: the reaper revokes both accounts within 5 min of the Lease "
             "expiring; run `close` again after that to remove the agents")
         return 7
-    me = f"close-{secrets.token_hex(6)}-{int(end)}"
+    me = f"close-{tag}{secrets.token_hex(2)}-{int(end)}"
     if not lease.take(me, end, adopt_window=True):
         log("could not take the Lease (a race); not closing; retry")
         return 7
-    rc = 0
+    set_holder(me)
+    rc = 0 if drained else 1
     report: dict = {"holder": me}
 
     def step(name, fn):
@@ -629,7 +1091,7 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
         try:
             return fn()
         except BaseException as e:  # noqa: BLE001 - report it and go on to the next step
-            log(f"{name} failed: {type(e).__name__}: {e}")
+            log(f"{name} failed: {failure(e)}")
             rc = rc or 1
             return None
 
@@ -732,6 +1194,16 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
     if any(r.get("op") == "slot-access" for r in report["slotsReset"] or []):
         log("slot access set back to Relay only: the proxy narrows once the tool applies it "
             "(relay-connector cluster verify --apply on that cluster); run it now")
+    # Read only, and never released here: the manual pins relay-e2e-admin still holds (`pin`), for a human to release
+    # (`unpin`, in a window) or keep. A pin outlives the window by design; it is listed so it is not forgotten.
+    try:
+        report["manualPinsHeld"] = admin_manual_pins()
+        if report["manualPinsHeld"]:
+            log(f"{len(report['manualPinsHeld'])} manual pin(s) relay-e2e-admin made are still held (manualPinsHeld): "
+                "release each with `unpin WORKER ARCHIVE PIN` in a window, or keep it on purpose")
+    except BaseException as e:  # noqa: BLE001 - a listing must not stop the revokes
+        report["manualPinsHeld"] = None
+        log(f"manual pin listing failed: {type(e).__name__}")
     # 4. the admin last: nothing it approved may outlive the window
     report["admin"] = step("admin revoke", lambda: revoke(ADMIN_SUBJECT))
     if report["admin"] != REVOKED and rc != 7:
@@ -748,11 +1220,17 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
 def window_end() -> float | None:
     """The open window's deadline (epoch seconds: the Lease expiry, never past the holder's hard end less the
     cleanup), or None (logged) when no open window holds the Lease."""
+    tag = workstation_tag()
     holder, exp, _ = Lease(*lease_tools()).current()
     now = time.time()
+    why = foreign_holder(holder, tag)
+    if why:
+        log(f"refusing: {why}")
+        return None
     if not (holder.startswith("window-") and now < exp and now < holder_end(holder) - CLEANUP_S):
         log(f"refusing: no open window holds the Lease (holder {holder or None!r})")
         return None
+    set_holder(holder)
     return min(exp, holder_end(holder) - CLEANUP_S)
 
 
@@ -780,14 +1258,14 @@ def archive_rows(archive_id: str) -> list[dict]:
     but exactly 1 is refused (archive_refusal), and no scalar subquery can fail on a second row."""
     out = psql(
         "SELECT coalesce((SELECT json_agg(json_build_object('workerId', a.worker_id, 'installationId', "
-        "a.installation_id, 'state', a.state, 'storedBytes', a.stored_bytes, 'streamBytes', a.stream_bytes, "
+        "a.installation_id, 'state', a.state, 'reason', a.reason, 'storedBytes', a.stored_bytes, "
+        "'streamBytes', a.stream_bytes, "
         "'streamSha256', a.stream_sha256, 'addedByAdmin', EXISTS (SELECT 1 FROM cluster_start_jobs j "
         "WHERE j.tenant_id = a.tenant_id AND j.worker_id = a.worker_id "
         "AND j.actor_id IN (SELECT id FROM users WHERE subject=:'subject')), "
         "'adminUsers', (SELECT count(*) FROM users WHERE subject=:'subject'))) "
         "FROM agent_archives a WHERE a.id = :'archive')::text, '[]')", archive=archive_id, subject=ADMIN_SUBJECT)
-    rows = json.loads(out or "[]")
-    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+    return _rows(out)
 
 
 def _bytes(v) -> bool:
@@ -1017,12 +1495,672 @@ def _download_archive(cluster: str, archive_id: str, out: str, result: dict) -> 
     return rc
 
 
+# ---------------------------------------------------------------- acceptance 2a (Relay v0.24.0): bound, owned ops
+class Window(NamedTuple):
+    holder: str
+    cluster: str
+    installation: str
+    deadline: float
+
+
+def holder_cluster(holder: str) -> str | None:
+    """The cluster a window's holder names (`open` writes window-<installation8>-<ws8><hex4>-<hard end>), or None:
+    another kind of holder, an older tool's window-<hex>-<end>, or a prefix that is not exactly one pinned
+    installation's."""
+    m = HOLDER_RE.match(holder or "")
+    if not m:
+        return None
+    names = [k for k, v in INSTALLATIONS.items() if v.startswith(m.group(1))]
+    return names[0] if len(names) == 1 else None
+
+
+def bound_window() -> Window | None:
+    """The open window holding the Lease (as window_end judges it) and the installation it is bound to, from ONE read
+    of the Lease; None (logged) otherwise, and for another workstation's holder (foreign_holder)."""
+    tag = workstation_tag()
+    holder, exp, _ = Lease(*lease_tools()).current()
+    now = time.time()
+    why = foreign_holder(holder, tag)
+    if why:
+        log(f"refusing, nothing sent: {why}")
+        return None
+    if not (holder.startswith("window-") and now < exp and now < holder_end(holder) - CLEANUP_S):
+        log(f"refusing: no open window holds the Lease (holder {holder or None!r})")
+        return None
+    cluster = holder_cluster(holder)
+    if cluster is None:
+        log("refusing: the open window is bound to no pinned installation (an older relay-e2e-window.py opened it?): "
+            "close it and open a new one")
+        return None
+    set_holder(holder)
+    return Window(holder, cluster, INSTALLATIONS[cluster], min(exp, holder_end(holder) - CLEANUP_S))
+
+
+def still_bound(win: Window) -> bool:
+    """Checked immediately before every write: the Lease is still this window's holder, unexpired, before the
+    window's deadline. A takeover (another window, a close, the reaper) or an expiry ends the window's writes."""
+    try:
+        holder, exp, _ = Lease(*lease_tools()).current()
+    except BaseException:  # noqa: BLE001 - cannot tell: not this window's
+        return False
+    now = time.time()
+    return holder == win.holder and now < exp and now < win.deadline
+
+
+def bound_call(win: Window, *op: str, write: bool = False) -> tuple[int, dict]:
+    """One relay-e2e-call.py op on the window's installation. A write is started only when still_bound holds right
+    before the container starts (after OpenBao), and carries --until = the window's deadline (never past the Lease's
+    expiry) less WRITE_MARGIN_S: the container sends nothing at or after it, the check immediately before its HTTP
+    write. A takeover cannot come between (the caller holds the workstation lock, and only this tool takes the Lease
+    from a window); an expiry is what --until covers."""
+    c = admin_creds()
+    try:
+        if write:
+            until = int(win.deadline - WRITE_MARGIN_S)
+            if not still_bound(win):
+                log("refusing, nothing sent: the Lease is no longer this window's (taken over, or expired)")
+                return 7, {"op": op[0], "sent": False, "error": "the Lease is no longer this window's: nothing sent"}
+            if time.time() >= until:
+                log(f"refusing, nothing sent: less than {WRITE_MARGIN_S} s left in the window")
+                return 7, {"op": op[0], "sent": False, "error": "the window is ending: nothing sent"}
+            op = (*op, "--until", str(until))
+        return call(c["username"], c["password"], *op)
+    finally:
+        c = None
+
+
+def refuse_op(why: str) -> int:
+    log(f"refusing, nothing sent: {why}")
+    return 2
+
+
+def say(obj) -> None:
+    """One compact JSON line on stdout, flushed at once (capture-now's id, before anything is sent). Raises when it
+    cannot be printed (a closed pipe): the caller then sends nothing."""
+    print(json.dumps(obj), flush=True)
+
+
+def _rows(out: str) -> list[dict]:
+    try:
+        rows = json.loads(out or "[]")
+    except ValueError:
+        raise SystemExit("relay-e2e-window: the database answer is not JSON") from None
+    return [r for r in rows if isinstance(r, dict)] if isinstance(rows, list) else []
+
+
+def worker_rows(worker: str, timeout: float = PSQL_TIMEOUT_S) -> list[dict]:
+    """The hub's rows for one worker id (read-only; the key is (tenant_id, id), so exactly one is expected): its
+    installation; whether relay-e2e-admin created it, i.e. a start job of it on its installation whose creator AND
+    grant approver (cluster_start_jobs.actor_id, approved_by: v0.24.0 migrations/096_cluster_environments.sql:142,
+    both the adding admin, start-jobs.ts:411) are the pinned admin's users row; whether any other start job names it;
+    whether it is not yet fully deleted (UNDONE). adminUsers as in archive_rows."""
+    return _rows(psql(
+        "WITH a AS (SELECT id FROM users WHERE subject=:'subject') "
+        "SELECT coalesce((SELECT json_agg(json_build_object('workerId', w.id, 'installationId', w.installation_id, "
+        "'removed', w.removed_at IS NOT NULL, "
+        "'createdByAdmin', EXISTS (SELECT 1 FROM cluster_start_jobs j WHERE j.tenant_id = w.tenant_id "
+        "AND j.worker_id = w.id AND j.installation_id = w.installation_id AND j.actor_id IN (SELECT id FROM a) "
+        "AND j.approved_by IN (SELECT id FROM a)), "
+        # NULL-safe: a start job with no actor, approver or installation counts as another's (NOT IN and <> would
+        # yield NULL there, and EXISTS would skip that job)
+        "'otherStartJobs', EXISTS (SELECT 1 FROM cluster_start_jobs j WHERE j.tenant_id = w.tenant_id "
+        "AND j.worker_id = w.id AND (NOT EXISTS (SELECT 1 FROM a WHERE a.id = j.actor_id) "
+        "OR NOT EXISTS (SELECT 1 FROM a WHERE a.id = j.approved_by) "
+        "OR j.installation_id IS DISTINCT FROM w.installation_id)), "
+        "'undone', (" + UNDONE + "), 'adminUsers', (SELECT count(*) FROM a))) "
+        "FROM workers w WHERE w.id = :'worker')::text, '[]')", _timeout=timeout, worker=worker, subject=ADMIN_SUBJECT))
+
+
+def pin_rows(pin: str) -> list[dict]:
+    """The hub's rows for one pin id (read-only): its archive, kind, whether relay-e2e-admin made it
+    (agent_archive_pins.created_by, the actor's users id as text: v0.24.0 migrations/118_agent_archive_pins.sql:14,
+    agent-archives/admin.ts:173), whether it is released, and its archive's worker and installation."""
+    return _rows(psql(
+        "WITH a AS (SELECT id::text AS id FROM users WHERE subject=:'subject') "
+        "SELECT coalesce((SELECT json_agg(json_build_object('pinId', p.id, 'archiveId', p.archive_id, 'kind', p.kind, "
+        "'createdByAdmin', p.created_by IN (SELECT id FROM a), 'released', p.released_at IS NOT NULL, "
+        "'workerId', r.worker_id, 'installationId', r.installation_id, 'adminUsers', (SELECT count(*) FROM a))) "
+        "FROM agent_archive_pins p JOIN agent_archives r ON r.tenant_id = p.tenant_id AND r.id = p.archive_id "
+        "WHERE p.id = :'pin')::text, '[]')", pin=pin, subject=ADMIN_SUBJECT))
+
+
+def archive_manual_pins(archive: str) -> list[dict]:
+    """The archive's manual pins still held (at most one: agent_archive_pins_single), and whether relay-e2e-admin made
+    each. The hub answers a pin request with an existing manual pin, whoever made it (admin.ts:167)."""
+    return _rows(psql(
+        "WITH a AS (SELECT id::text AS id FROM users WHERE subject=:'subject') "
+        "SELECT coalesce((SELECT json_agg(json_build_object('pinId', p.id, 'createdByAdmin', "
+        "p.created_by IN (SELECT id FROM a)) ORDER BY p.created_at, p.id) FROM agent_archive_pins p "
+        "WHERE p.archive_id = :'archive' AND p.kind = 'manual' AND p.released_at IS NULL)::text, '[]')",
+        archive=archive, subject=ADMIN_SUBJECT))
+
+
+def admin_manual_pins() -> list[dict]:
+    """Every manual pin relay-e2e-admin made that is still held (close lists them; it never releases one)."""
+    return _rows(psql(
+        "WITH a AS (SELECT id::text AS id FROM users WHERE subject=:'subject') "
+        "SELECT coalesce((SELECT json_agg(json_build_object('pinId', p.id, 'archiveId', p.archive_id, "
+        "'workerId', r.worker_id, 'installationId', r.installation_id) ORDER BY p.created_at, p.id) "
+        "FROM agent_archive_pins p JOIN agent_archives r ON r.tenant_id = p.tenant_id AND r.id = p.archive_id "
+        "WHERE p.kind = 'manual' AND p.released_at IS NULL AND p.created_by IN (SELECT id FROM a))::text, '[]')",
+        subject=ADMIN_SUBJECT))
+
+
+def owned_row(worker: str, win: Window) -> tuple[str | None, dict | None]:
+    """(why not, the row): a worker is this tool's only when the hub database shows relay-e2e-admin added it on the
+    window's installation and nobody else's start job names it. Any window's (B2 restores across two), never the
+    owner's agents on the same cluster."""
+    rows = worker_rows(worker)
+    if len(rows) != 1:
+        return ("no such worker" if not rows else "more than one worker row has this id"), None
+    r = rows[0]
+    if r.get("installationId") != win.installation:
+        return f"the worker is not on {win.cluster}, the installation this window is bound to", r
+    if r.get("adminUsers") != 1:
+        return f"the pinned admin subject matches {r.get('adminUsers')!r} users rows, not exactly 1", r
+    if r.get("createdByAdmin") is not True:
+        return "relay-e2e-admin did not add this worker (the owner's, or another account's): not this tool's", r
+    if r.get("otherStartJobs") is not False:
+        return "another account's start job names this worker", r
+    return None, r
+
+
+def archive_row(archive: str, worker: str, win: Window) -> tuple[str | None, dict | None]:
+    """(why not, the row): the archive must be that worker's, on the window's installation (the hub database)."""
+    rows = archive_rows(archive)
+    if len(rows) != 1:
+        return ("no such archive" if not rows else "more than one archive row has this id"), None
+    r = rows[0]
+    if r.get("workerId") != worker:
+        return "the archive is not that worker's", r
+    if r.get("installationId") != win.installation:
+        return f"the archive is not {win.cluster}'s", r
+    return None, r
+
+
+def pin_refusal(pin: str, worker: str, archive: str, win: Window) -> tuple[str | None, dict | None]:
+    """(why not, the row): a pin this tool may release is a MANUAL pin relay-e2e-admin made, on exactly that
+    (installation, worker, archive). A final, restore or session pin is system-owned and never released here."""
+    rows = pin_rows(pin)
+    if len(rows) != 1:
+        return ("no such pin" if not rows else "more than one pin row has this id"), None
+    r = rows[0]
+    if r.get("adminUsers") != 1:
+        return f"the pinned admin subject matches {r.get('adminUsers')!r} users rows, not exactly 1", r
+    if r.get("kind") != "manual":
+        return f"a {r.get('kind')!r} pin is system-owned: this tool never releases one", r
+    if r.get("createdByAdmin") is not True:
+        return "another account made this pin: not this tool's to release", r
+    if (r.get("archiveId"), r.get("workerId"), r.get("installationId")) != (archive, worker, win.installation):
+        return "the pin is not on that (installation, worker, archive)", r
+    return None, r
+
+
+ARCHIVE_STATES = ("admitting", "uploading", "sealing", "ready", "failed", "interrupted", "refused", "deleted")
+ARCHIVE_REASONS = ("periodic", "warn", "final", "on-demand")  # migrations/121_capture_controls.sql:17
+
+
+def archive_row_view(r: dict) -> dict:
+    """The database row's state, reason, sizes and tar digest, each checked for its shape."""
+    t = call_tools()
+    return {"state": t._enum(r.get("state"), ARCHIVE_STATES), "reason": t._enum(r.get("reason"), ARCHIVE_REASONS),
+            "storedBytes": t._nat(r.get("storedBytes")), "streamBytes": t._nat(r.get("streamBytes")),
+            "streamSha256": t._match(r.get("streamSha256"), SHA256_RE)}
+
+
+def _status(out: dict) -> int | None:
+    st = out.get("status")
+    return st if isinstance(st, int) and not isinstance(st, bool) else None
+
+
+def _hub_code(out: dict) -> str | None:
+    err = out.get("error")
+    return err.get("code") if isinstance(err, dict) else None
+
+
+def definite(rc: int, out: dict) -> bool:
+    """A write's outcome is known (pin, unpin, remove): nothing was sent; a 2xx the container accepted (rc 0: rc 4,
+    the sign-out unconfirmed, is not); or a coded 4xx refusal (not 408 or 429, not "unknown"). Anything else (a
+    timeout, no answer, a 5xx, an uncoded refusal) is ambiguous: query before anything is sent again."""
+    if out.get("sent") is False:
+        return True
+    st = _status(out)
+    if out.get("sent") is not True or st is None:
+        return False
+    if 200 <= st < 300:
+        return rc == 0
+    return 400 <= st < 500 and st not in (408, 429) and _hub_code(out) not in (None, "unknown")
+
+
+def capture_answers(rc: int, out: dict, archive_id: str) -> bool:
+    """The container's answer for archive_id is the hub's, validated: rc 0 (rc 4, the sign-out unconfirmed, is not),
+    a 2xx, and a capture view that relay-e2e-call.py capture_answer (the one check the POST and the GET share) accepts
+    for exactly that id: a known outcome."""
+    st = _status(out)
+    return rc == 0 and st is not None and 200 <= st < 300 \
+        and call_tools().capture_answer(out.get("capture"), archive_id)[1] is None
+
+
+def capture_settled(rc: int, out: dict, archive_id: str, resend: bool) -> bool:
+    """Whether capture-now's pending id may be cleared: ONLY a validated 2xx carrying this archiveId (capture_answers),
+    or a refusal that proves the capture does not exist (CAPTURE_ID_ABSENT; for a fresh id also CAPTURE_NOT_CREATED).
+    Nothing sent settles a fresh id (it was never sent) but not a re-sent one. rc 4, 408, an uncoded 429, 5xx, a
+    malformed or mismatched 2xx, a missing or unknown outcome and no answer stay pending."""
+    if out.get("sent") is False:
+        return not resend
+    st = _status(out)
+    if out.get("sent") is not True or st is None:
+        return False
+    if 200 <= st < 300:
+        return capture_answers(rc, out, archive_id)
+    if not 400 <= st < 500 or st == 408:
+        return False
+    code = _hub_code(out)
+    if st == 429 and code != "rate_limited":
+        return False
+    return code in (CAPTURE_ID_ABSENT if resend else CAPTURE_NOT_CREATED)
+
+
+@locked()
+def add_in_window(cluster: str, slot: int, restore_from: str | None, preview: str | None,
+                  capture_interval: int | None) -> int:
+    """Add agent on the window's installation. --restore-from: a worker relay-e2e-admin added (the database). --preview:
+    FILE must be byte for byte a file restore-preview --out wrote on this workstation for that (installation, worker,
+    archive) (its sha256 recorded in the private state), and still re-validate, unblocked; the container then
+    fetches a FRESH preview and sends nothing unless it equals FILE field for field. Operation ids derive from the
+    window: a plain add and a legacy continue keep theirs; a preview restore's names the archive, sha256 and mode."""
+    win = bound_window()
+    if win is None:
+        return 7
+    if cluster != win.cluster:
+        return refuse_op(f"this window is bound to {win.cluster}, not {cluster}")
+    extra, args, doc = "", [], None
+    if restore_from is not None:
+        why, _ = owned_row(restore_from, win)
+        if why:
+            return refuse_op(f"--restore-from: {why}")
+        extra = f"/restore/{restore_from}"
+        args += ["--restore-from", restore_from]
+    if preview is not None:
+        t = call_tools()
+        doc, digest, why = load_preview(preview)
+        if why is None and not (isinstance(doc, dict) and t._uuid(doc.get("archiveId"))):
+            why = "FILE is not a restore-preview output"
+        if why is None and not preview_recorded(preview_key(win.installation, restore_from, doc["archiveId"]), digest):
+            why = ("FILE is not a file `restore-preview --out` wrote on this workstation for that worker and archive "
+                   "(edited, or another's): run restore-preview again")
+        why = why or t.preview_file_refusal(doc, win.installation, restore_from)
+        if why:
+            return refuse_op(why)
+        why, _ = archive_row(doc["archiveId"], restore_from, win)
+        if why:
+            return refuse_op(f"FILE's archive: {why}")
+        sha = doc["selection"]["sha256"]
+        extra += f"/archive/{doc['archiveId']}/sha256/{sha}/mode/{doc['mode']}"
+        args += ["--restore-archive", doc["archiveId"], "--restore-sha256", sha, "--restore-omissions",
+                 doc["acceptedOmissions"], "--restore-mode", doc["mode"], "--preview-digest", t.view_digest(doc)]
+    if capture_interval is not None:
+        args += ["--capture-interval-s", str(capture_interval)]
+    # Derived from the window and the slot: a retry replays the same Add agent instead of adding a second agent. A
+    # changed --capture-interval-s keeps the id, so the hub refuses it (409 operation_conflict) rather than adding.
+    op_id = str(uuid.uuid5(NS, f"{win.holder}/add/{cluster}/{slot}{extra}"))
+    rc, out = bound_call(win, "add-agent", cluster, "--operation-id", op_id, "--slot", str(slot), "--wait-s", "420",
+                         *args, write=True)
+    fresh = out.get("preview")
+    if doc is not None and isinstance(fresh, dict) and fresh != doc:
+        out["differs"] = sorted(k for k in doc if doc.get(k) != fresh.get(k))
+    emit(out)
+    return rc
+
+
+def load_preview(path: str) -> tuple[object, str | None, str | None]:
+    """(FILE's JSON, the sha256 of its bytes, why not usable)."""
+    try:
+        with open(path, "rb") as f:
+            raw = f.read(PREVIEW_MAX_BYTES + 1)
+    except OSError as e:
+        return None, None, f"cannot read FILE ({type(e).__name__})"
+    if len(raw) > PREVIEW_MAX_BYTES:
+        return None, None, "FILE is larger than any restore-preview output"
+    try:
+        return json.loads(raw.decode("utf-8")), hashlib.sha256(raw).hexdigest(), None
+    except ValueError:
+        return None, None, "FILE is not JSON"
+
+
+@locked()
+def stop_in_window(cluster: str, worker: str, wait_s: int) -> int:
+    win = bound_window()
+    if win is None:
+        return 7
+    if cluster != win.cluster:
+        return refuse_op(f"this window is bound to {win.cluster}, not {cluster}")
+    why, _ = owned_row(worker, win)
+    if why:
+        return refuse_op(why)
+    # Derived from the window and the agent: a retry replays the same Stop (the hub records it by operation id).
+    op_id = str(uuid.uuid5(NS, f"{win.holder}/stop/{cluster}/{worker}"))
+    rc, out = bound_call(win, "stop-agent", cluster, worker, "--operation-id", op_id, "--wait-s", str(wait_s),
+                         write=True)
+    emit(out)
+    return rc
+
+
+def query_capture(win: Window, worker: str, archive_id: str) -> tuple[str, dict]:
+    """A pending capture id, queried with the hub's single-capture GET (read only; agent-archives/admin.ts:578-591):
+    "exists"     a validated answer for exactly that id (capture_answers)
+    "absent"     404: the hub has no on-demand capture of that id for this worker (admin.ts:586-587)
+    "refused"    another coded refusal of the read itself (4xx, not 408 or 429)
+    "ambiguous"  anything else (a timeout, 408, 429, 5xx, a malformed answer, a missing or unknown outcome)"""
+    rc, out = bound_call(win, "captures", win.cluster, worker, "--archive", archive_id)
+    st = _status(out)
+    if capture_answers(rc, out, archive_id):
+        return "exists", out
+    if st == 404:
+        return "absent", out
+    if st is not None and 400 <= st < 500 and st not in (408, 429):
+        return "refused", out
+    return "ambiguous", out
+
+
+@locked()
+def capture_now_in_window(worker: str) -> int:
+    """ONE on-demand capture, under the workstation lock (so the pending check and the reservation are one step). A
+    fresh archiveId is made here, recorded, and printed BEFORE anything is sent; if it cannot be printed nothing is
+    sent. When an earlier capture-now of this worker is still pending (no definite answer), that id is QUERIED first
+    (query_capture): a validated answer settles it and nothing is sent; only when the query proves it absent, or is
+    itself ambiguous, is THAT id re-sent, never a new one (the hub answers an id it already has with that capture,
+    agent-archives/admin.ts:51-56, and creates it if the first request never arrived). A refused query sends nothing.
+    Only a validated answer for the id, or a refusal proving it absent (capture_settled), clears the record."""
+    win = bound_window()
+    if win is None:
+        return 7
+    why, _ = owned_row(worker, win)
+    if why:
+        return refuse_op(why)
+    prior = pending_captures().get(worker)
+    if prior is not None:
+        state, q = query_capture(win, worker, prior)
+        found = {"op": "capture-now", "workerId": worker, "archiveId": prior, "sent": False, "query": state,
+                 "queryStatus": _status(q), **({"capture": q["capture"]} if "capture" in q else {})}
+        if state == "exists":
+            clear_pending(worker, prior)
+            log(f"the pending capture {prior} exists: no longer pending, nothing sent (capture-now again makes a new one)")
+            emit(dict(found, resolved=True))
+            return 0
+        if state == "refused":
+            log(f"the query of the pending capture {prior} was refused: it stays pending, nothing sent")
+            emit(dict(found, pending=True, error=q.get("error")))
+            return 1
+        log(f"the pending capture {prior}: the query found it {'absent' if state == 'absent' else 'not confirmed'}; "
+            "re-sending that SAME id (the hub is idempotent on it, so this never starts a second capture)")
+    resend = prior is not None
+    archive_id = prior if resend else str(uuid.uuid4())
+    if not resend:
+        set_pending(worker, archive_id)
+    try:
+        say({"op": "capture-now", "workerId": worker, "archiveId": archive_id, "dispatch": "next",
+             **({"resend": True} if resend else {})})
+    except (OSError, ValueError) as e:  # a closed pipe: the id would be lost, so nothing is sent
+        if not resend:
+            clear_pending(worker, archive_id)
+        log(f"cannot print the capture id ({type(e).__name__}): nothing sent")
+        return 1
+    rc, out = bound_call(win, "capture-now", win.cluster, worker, "--archive-id", archive_id, write=True)
+    if resend:
+        out["resend"] = True
+    if capture_settled(rc, out, archive_id, resend):
+        clear_pending(worker, archive_id)
+    else:
+        out["ambiguous"] = True
+        log(f"AMBIGUOUS: capture {archive_id} may or may not exist. Run `capture-now {worker}` again (it queries this "
+            "id first, and re-sends it only if the hub does not confirm it); no new capture id is made for this worker "
+            "until then")
+        rc = rc or 1  # a 200 that does not validate is no success
+    emit(out)
+    return rc
+
+
+@locked()
+def captures_in_window(worker: str, archive: str | None) -> int:
+    """Read only. With --archive: that capture (the hub's outcome and the database row's state, sizes and digest). A
+    pending capture-now id is cleared only by the hub's validated answer for it; a database with no such row yet is
+    NOT proof the request never arrived (it may still be in flight), so the id stays pending."""
+    win = bound_window()
+    if win is None:
+        return 7
+    why, _ = owned_row(worker, win)
+    if why:
+        return refuse_op(why)
+    row = None
+    if archive is not None:
+        why, row = archive_row(archive, worker, win)
+        if why == "no such archive":
+            pending = pending_captures().get(worker) == archive
+            if pending:
+                log("the hub's database has no such capture yet; that is not proof the request never arrived, so it "
+                    f"stays pending: `capture-now {worker}` queries the hub for it, and re-sends the same id if absent")
+            emit({"op": "captures", "workerId": worker, "archiveId": archive, "found": False, "pending": pending})
+            return 1
+        if why:
+            return refuse_op(why)
+    rc, out = bound_call(win, "captures", win.cluster, worker, *(["--archive", archive] if archive else []))
+    if row is not None:
+        out["row"] = archive_row_view(row)
+        if pending_captures().get(worker) == archive:
+            if capture_answers(rc, out, archive):
+                clear_pending(worker, archive)
+                log("the hub has that capture: no longer pending; capture-now makes a new id again")
+            else:
+                out["pending"] = True
+    emit(out)
+    return rc
+
+
+PREVIEW_BODY_KEYS = ("selection", "acceptedOmissions", "nativeCompatible", "prepares", "piVersion")
+
+
+@locked()
+def restore_preview_in_window(worker: str, archive: str, out_path: str | None, mode: str) -> int:
+    """Read only. The selection exactly as the hub froze it, re-validated here (preview_view, for this installation,
+    worker, archive and mode): only the view this host rebuilt is printed or written. With --out, that view written
+    to a NEW file (0600) for `add --preview`, only when it is unblocked and the container's view re-validates to it;
+    the file's sha256 is then recorded in the private state, under the lock, for that (installation, worker,
+    archive): add --preview takes no other file."""
+    win = bound_window()
+    if win is None:
+        return 7
+    why, _ = owned_row(worker, win)
+    why = why or archive_row(archive, worker, win)[0]
+    if why:
+        return refuse_op(why)
+    t = call_tools()
+    rc, out = bound_call(win, "restore-preview", win.cluster, worker, "--archive", archive, "--mode", mode)
+    pv = out.get("preview")
+    if isinstance(pv, dict):
+        view = t.preview_view({k: pv.get(k) for k in PREVIEW_BODY_KEYS}, win.installation, worker, archive, mode,
+                              digested=True)
+        if pv.get("selection") is None and isinstance(pv.get("blocking"), list) \
+                and "selection_malformed" in pv["blocking"]:
+            # the container dropped a malformed selection whole: keep its reason (the rebuild sees only no selection)
+            view["blocking"] = ["selection_malformed" if b == "no_selection" else b for b in view["blocking"]]
+        out["preview"] = view
+        if rc in (0, 4):
+            why = "the container's view is not this one" if view != pv else None
+            why = why or t.preview_file_refusal(view, win.installation, worker)
+            if why:
+                out["error"] = f"the preview does not re-validate ({why}): no FILE written"
+                rc = 1
+            elif out_path is not None:
+                data = (json.dumps(view, indent=1, sort_keys=True) + "\n").encode()
+                why = write_new(out_path, data)
+                out["out"] = "written" if why is None else f"not written ({why})"
+                if why is None:
+                    try:
+                        record_preview(preview_key(win.installation, worker, archive), hashlib.sha256(data).hexdigest())
+                    except SystemExit as e:
+                        log(f"{failure(e)}: FILE was written but not recorded, so add --preview refuses it")
+                        out["out"] = "written, not recorded (add --preview refuses it)"
+                        why = "not recorded"
+                rc = rc if why is None else 1
+        elif view["blocking"]:
+            log("the selection is blocked (" + ", ".join(view["blocking"]) + "): no FILE written")
+    emit(out)
+    return rc
+
+
+def write_new(path: str, data: bytes) -> str | None:
+    """A NEW file (never an existing name, never through a link), mode 0600; the reason when it is not written."""
+    try:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
+    except FileExistsError:
+        return "exists"
+    except OSError as e:
+        return type(e).__name__
+    with os.fdopen(fd, "wb") as f:
+        f.write(data)
+    return None
+
+
+@locked()
+def pin_in_window(worker: str, archive: str) -> int:
+    """A manual pin on an archive of a worker relay-e2e-admin added. It queries the database first, so it is never a
+    blind retry: this account's manual pin there already is the answer (nothing sent); another account's is refused
+    (the hub would answer with it). The pin the hub returns is checked in the database before it is called ours."""
+    win = bound_window()
+    if win is None:
+        return 7
+    why, _ = owned_row(worker, win)
+    why = why or archive_row(archive, worker, win)[0]
+    if why:
+        return refuse_op(why)
+    held = archive_manual_pins(archive)
+    ours = [p for p in held if p.get("createdByAdmin") is True]
+    if ours:
+        log("this account's manual pin is already on the archive: nothing sent")
+        emit({"op": "pin", "workerId": worker, "archiveId": archive, "sent": False, "alreadyPinned": True,
+              "pin": {"id": call_tools()._uuid(ours[0].get("pinId")), "kind": "manual"}, "ours": True})
+        return 0
+    if held:
+        return refuse_op("the archive already holds another account's manual pin (the hub would answer with it): "
+                         "not this tool's")
+    rc, out = bound_call(win, "pin", win.cluster, worker, archive, write=True)
+    pid = out["pin"].get("id") if isinstance(out.get("pin"), dict) else None
+    if pid:
+        why, _ = pin_refusal(pid, worker, archive, win)
+        out["ours"] = why is None
+        if why:
+            log(f"the hub answered with a pin this tool may not release ({why})")
+            rc = 1 if rc in (0, 4) else rc
+    if not definite(rc, out):
+        log(f"AMBIGUOUS: the pin may or may not exist. Run `pin {worker} {archive}` again: it reads the database first "
+            "and sends nothing when this account's manual pin is there")
+    emit(out)
+    return rc
+
+
+@locked()
+def unpin_in_window(worker: str, archive: str, pin: str) -> int:
+    """Release one pin: only a manual pin relay-e2e-admin made on that (installation, worker, archive), by the
+    database. A released pin is reported and nothing is sent."""
+    win = bound_window()
+    if win is None:
+        return 7
+    why, _ = owned_row(worker, win)
+    why = why or archive_row(archive, worker, win)[0]
+    if why:
+        return refuse_op(why)
+    why, r = pin_refusal(pin, worker, archive, win)
+    if why:
+        return refuse_op(why)
+    if r.get("released") is True:
+        log("the pin is already released: nothing sent")
+        emit({"op": "unpin", "workerId": worker, "archiveId": archive, "pinId": pin, "sent": False, "released": True,
+              "alreadyReleased": True})
+        return 0
+    rc, out = bound_call(win, "unpin", win.cluster, worker, archive, pin, write=True)
+    if not definite(rc, out):
+        log(f"AMBIGUOUS: run `unpin {worker} {archive} {pin}` again: it reads the pin first and sends nothing once it "
+            "is released")
+    emit(out)
+    return rc
+
+
+def wait_removed(worker: str, wait_s: float, clock=time.monotonic, sleep=time.sleep) -> bool:
+    """Until the database's UNDONE predicate is false for the worker (Relay's own "deleted"), within wait_s: the
+    deadline is checked before AND after each read, each read's timeout is capped at the time left, and an answer
+    that arrives at or after the deadline counts as a timeout, whatever it says."""
+    deadline = clock() + wait_s
+    while True:
+        left = deadline - clock()
+        if left <= 0:
+            return False
+        try:
+            rows = worker_rows(worker, timeout=min(PSQL_TIMEOUT_S, left))
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - a failed read is not a confirmation: keep polling
+            log(f"database read failed ({failure(e)}); polling on")
+            rows = []
+        if clock() >= deadline:
+            return False
+        if len(rows) == 1 and rows[0].get("undone") is False:
+            return True
+        left = deadline - clock()
+        if left <= 0:
+            return False
+        sleep(min(POLL_S, left))
+
+
+@locked()
+def remove_in_window(worker: str, wait_s: int) -> int:
+    """The console's Remove of a worker relay-e2e-admin added, then a bounded poll of the database: done only when
+    UNDONE is false for it. A queued removal, an operation in state unknown or a delisted agent is not done."""
+    win = bound_window()
+    if win is None:
+        return 7
+    why, row = owned_row(worker, win)
+    if why:
+        return refuse_op(why)
+    result: dict = {"op": "remove", "workerId": worker}
+    if row.get("undone") is False:
+        log("the worker is already fully deleted: nothing sent")
+        emit(dict(result, sent=False, done=True))
+        return 0
+    # Derived from the window and the agent: a retry replays the same Remove.
+    op_id = str(uuid.uuid5(NS, f"{win.holder}/remove/{win.cluster}/{worker}"))
+    rc, out = bound_call(win, "remove-agent", win.cluster, worker, "--operation-id", op_id, write=True)
+    result.update(sent=out.get("sent"), call=out)
+    if rc not in (0, 4):
+        if not definite(rc, out):
+            log("AMBIGUOUS: run `remove` again: the same operation id replays the same Remove")
+        emit(dict(result, done=False))
+        return rc
+    result["done"] = done = wait_removed(worker, wait_s)
+    if not done:
+        log("not fully deleted yet (the database's UNDONE still holds): run `remove` again, or `close`")
+    emit(result)
+    return rc if done else 1
+
+
+@locked()
+def slot_in_window(cluster: str, n: int, preset: str) -> int:
+    """One slot's access. A FRESH operation id every time: a slot edit sets an absolute state, so a retry is simply
+    the same edit again. A derived id would make a later identical edit a replay of an earlier one (relay-only,
+    web-full, relay-only again: the last would be answered from the first's record and leave the slot on web-full)."""
+    return in_window_call("slot-access", cluster, str(n), preset, "--operation-id", str(uuid.uuid4()))
+
+
+@locked()
 def revise_in_window(cluster: str, release: str, expect_version: str, max_lifetime_s: int | None,
                      preview_only: bool) -> int:
     """The preview, then (unless preview_only) the approval of exactly that preview, both through the pinned container
     while a window is open. The approval call re-reads the preview itself and refuses without sending anything on a
     blocking refusal or another target version. A FRESH operation id: a replay of an earlier approval's id would be
-    answered from its record. close does not undo a revise (it resets only slots the admin edited)."""
+    answered from its record. close does not undo a revise (it resets only slots the admin edited). It refuses (rc 7)
+    while a call container runs (a killed command's)."""
+    why = calls_running()
+    if why:
+        log(f"refusing: {why}")
+        return 7
     extra = ["--release", release] + (["--max-lifetime-s", str(max_lifetime_s)] if max_lifetime_s is not None else [])
     rc = in_window_call("revise-preview", cluster, *extra)
     if rc != 0 or preview_only:
@@ -1038,7 +2176,9 @@ def status() -> int:
                     or b"{}")
     src = psql("SELECT coalesce(string_agg(prosrc, ''), '') FROM pg_proc WHERE proname = 'relay_e2e_reap'")
     emit({
-        "lease": {"holder": holder or None, "expiresAt": exp or None, "live": bool(holder) and time.time() < exp},
+        "lease": {"holder": holder or None, "expiresAt": exp or None, "live": bool(holder) and time.time() < exp,
+                  # read only: status reports another workstation's holder (every other command refuses it)
+                  "foreignWorkstation": foreign_holder(holder, workstation_tag()) is not None},
         "admin": {"counts": counts(ADMIN_SUBJECT), "role": role_of(ADMIN_SUBJECT)},
         "tester": {"counts": counts(TESTER_SUBJECT), "role": role_of(TESTER_SUBJECT)},
         "agentsNotDeleted": undone_agents(),
@@ -1088,10 +2228,37 @@ def main(argv: list[str]) -> int:
     ps.add_argument("preset", choices=SLOT_PRESETS)
     pl = sub.add_parser("slots")
     pl.add_argument("cluster", choices=sorted(INSTALLATIONS))
-    pd = sub.add_parser("add")
+    pd = sub.add_parser("add", help="Add agent (on the window's installation)")
     pd.add_argument("cluster", choices=sorted(INSTALLATIONS))
     pd.add_argument("--slot", type=int, required=True, choices=range(1, 5))
-    pd.add_argument("--restore-from", metavar="WORKER", default=None)
+    pd.add_argument("--restore-from", metavar="WORKER", default=None,
+                    help="continue an ENDED agent relay-e2e-admin added (the database decides)")
+    pd.add_argument("--preview", metavar="FILE", default=None,
+                    help="with --restore-from: exactly the selection `restore-preview --out FILE` wrote")
+    cap_lo, cap_hi = call_tools().CAPTURE_INTERVAL
+    pd.add_argument("--capture-interval-s", type=int, default=None, metavar="N",
+                    help=f"captureIntervalSeconds, {cap_lo}..{cap_hi} (Relay v0.24.0; the hub takes no lifetime here: "
+                         "the agent keeps the environment definition's)")
+    p2 = sub.add_parser("capture-now", help="one on-demand capture of WORKER; its archiveId is printed first")
+    p2.add_argument("worker")
+    p3 = sub.add_parser("captures", help="read only: WORKER's capture status, or one capture's outcome")
+    p3.add_argument("worker")
+    p3.add_argument("--archive", metavar="ID", default=None)
+    p4 = sub.add_parser("restore-preview", help="read only: the selection a restore from WORKER would freeze")
+    p4.add_argument("worker")
+    p4.add_argument("--archive", metavar="ID", required=True)
+    p4.add_argument("--out", metavar="FILE", default=None, help="a new file: the preview, for `add --preview`")
+    p4.add_argument("--mode", choices=call_tools().RESTORE_MODES, default="native")
+    p5 = sub.add_parser("pin", help="a manual pin on ARCHIVE of WORKER")
+    p5.add_argument("worker")
+    p5.add_argument("archive")
+    p6 = sub.add_parser("unpin", help="release PIN: only a manual pin relay-e2e-admin made")
+    p6.add_argument("worker")
+    p6.add_argument("archive")
+    p6.add_argument("pin")
+    p7 = sub.add_parser("remove", help="the console's Remove of WORKER, then wait until the database shows it deleted")
+    p7.add_argument("worker")
+    p7.add_argument("--wait-s", type=int, default=300)
     pw = sub.add_parser("saved-work")
     pw.add_argument("cluster", choices=sorted(INSTALLATIONS))
     pg = sub.add_parser("download-archive")
@@ -1121,23 +2288,42 @@ def main(argv: list[str]) -> int:
             p.error("--expect-release must look like relay-0.20.1")
         return open_window(a.expect_release, a.minutes, a.add_delay_s, a.cluster, add=not a.no_agent)
     if a.cmd == "slot":
-        # A FRESH operation id every time: a slot edit sets an absolute state, so a retry is simply the same edit
-        # again. A derived id would make a later identical edit a replay of an earlier one (relay-only, web-full,
-        # relay-only again: the last would be answered from the first's record and leave the slot on web-full).
-        return in_window_call("slot-access", a.cluster, str(a.n), a.preset, "--operation-id", str(uuid.uuid4()))
+        return slot_in_window(a.cluster, a.n, a.preset)
     if a.cmd == "slots":
         return in_window_call("slot-state", a.cluster)
+    if a.cmd in ("capture-now", "captures", "restore-preview", "pin", "unpin", "remove"):
+        for name in ("worker", "archive", "pin"):
+            v = getattr(a, name, None)
+            if v is not None and not UUID_RE.match(v):
+                p.error(f"{name.upper()} must be a lowercase UUID")
+    if a.cmd == "remove" and not 0 <= a.wait_s <= 900:
+        p.error("--wait-s must be 0..900")
     if a.cmd == "add":
         if a.restore_from is not None and not UUID_RE.match(a.restore_from):
             p.error("--restore-from must be a lowercase UUID")
-        # Derived from the window and the slot: a retry replays the same Add agent instead of adding a second agent.
-        holder, _, _ = Lease(*lease_tools()).current()
+        if a.preview is not None and a.restore_from is None:
+            p.error("--preview needs --restore-from (the worker the preview is of)")
+        if a.capture_interval_s is not None and not cap_lo <= a.capture_interval_s <= cap_hi:
+            p.error(f"--capture-interval-s must be {cap_lo}..{cap_hi}")
         # A continue is a different request from a plain Add agent: its id names the source too, so it never
         # collides with (or replays) the plain one. A plain add keeps the id it always had.
-        extra = f"/restore/{a.restore_from}" if a.restore_from else ""
-        op_id = str(uuid.uuid5(NS, f"{holder}/add/{a.cluster}/{a.slot}{extra}"))
-        return in_window_call("add-agent", a.cluster, "--operation-id", op_id, "--slot", str(a.slot),
-                              "--wait-s", "420", *(["--restore-from", a.restore_from] if a.restore_from else []))
+        return add_in_window(a.cluster, a.slot, a.restore_from, a.preview, a.capture_interval_s)
+    if a.cmd == "capture-now":
+        return capture_now_in_window(a.worker)
+    if a.cmd == "captures":
+        return captures_in_window(a.worker, a.archive)
+    if a.cmd == "restore-preview":
+        if a.out is not None:
+            why = out_refusal(a.out)
+            if why:
+                p.error(why)
+        return restore_preview_in_window(a.worker, a.archive, a.out, a.mode)
+    if a.cmd == "pin":
+        return pin_in_window(a.worker, a.archive)
+    if a.cmd == "unpin":
+        return unpin_in_window(a.worker, a.archive, a.pin)
+    if a.cmd == "remove":
+        return remove_in_window(a.worker, a.wait_s)
     if a.cmd == "saved-work":
         return in_window_call("saved-work", a.cluster)
     if a.cmd == "download-archive":
@@ -1152,10 +2338,7 @@ def main(argv: list[str]) -> int:
             p.error("WORKER must be a lowercase UUID")
         if not 0 <= a.wait_s <= 900:
             p.error("--wait-s must be 0..900")
-        # Derived from the window and the agent: a retry replays the same Stop (the hub records it by operation id).
-        holder, _, _ = Lease(*lease_tools()).current()
-        op_id = str(uuid.uuid5(NS, f"{holder}/stop/{a.cluster}/{a.worker}"))
-        return in_window_call("stop-agent", a.cluster, a.worker, "--operation-id", op_id, "--wait-s", str(a.wait_s))
+        return stop_in_window(a.cluster, a.worker, a.wait_s)
     if a.cmd == "revise":
         if not re.fullmatch(r"\d+\.\d+\.\d+", a.expect_version):
             p.error("--expect-version must look like 0.22.1")
@@ -1166,7 +2349,10 @@ def main(argv: list[str]) -> int:
         return close_window()
     if a.cmd == "status":
         return status()
-    return revoke_all()
+    if a.cmd == "revoke":
+        return revoke_all()
+    p.error(f"unknown command {a.cmd!r}")  # never reached through argparse; no command falls through to a revoke
+    return 2
 
 
 if __name__ == "__main__":

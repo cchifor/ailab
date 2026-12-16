@@ -58,8 +58,12 @@ python scripts/relay-e2e-window.py status       # any time
 - both accounts are at 0 memberships and 0 sessions.
 
 It then takes the fenced Lease `relay-e2e-window` until the deadline, at most 45 minutes, with no
-extensions. Its holder name, `window-<hex>-<hard end>`, carries the window's hard end: the deadline plus
-15 minutes for cleanup. Before each step it re-checks that it still holds the Lease. Then, in order:
+extensions. Its holder name, `window-<installation8>-<ws8><hex4>-<hard end>`, carries the installation the
+window is bound to (the first 8 hex digits of its id), this workstation's tag (see "One designated
+workstation" below) and the window's hard end: the deadline plus 15 minutes for cleanup. `add`, `stop` and the
+2a ops act only on that installation. A holder an older tool wrote has no workstation tag, so every command
+refuses it, `close` and `open` included; clear it by hand as that section says. Before each step
+it re-checks that it still holds the Lease. Then, in order:
 1. it makes relay-e2e-admin admin;
 2. it makes the tester operator, then waits `--add-delay-s` (default 120 s) while dev-worker-4 signs in
    and opens the Fleet page, so it sees the row go from Starting to Running;
@@ -80,7 +84,8 @@ replaces k8s-3, pin it and move `DEFAULT_CLUSTER` in the same reviewed change.
 that runs the release's runtime and has a free slot.
 
 **close** may run at any time later, including after a crash. It takes the Lease under its own holder,
-`close-<hex>-<end>`:
+`close-<ws8><hex4>-<end>`:
+- It refuses (rc 7) a holder of another workstation, live or expired, and touches nothing.
 - From an open window it takes over, but never past that window's hard end, however often `close` runs.
 - From a free or expired Lease it holds it for at most 15 minutes.
 - It refuses (rc 7) while another close or the reaper holds the Lease. Run it again.
@@ -98,7 +103,9 @@ Lease; once it does not, the holder that took it over owns the roles. The steps:
      own "deleted": no operation in state `unknown`, and either a succeeded stop/destroy or a destroyed
      environment. `removed_at` is only set when removal is queued, and the agent list API is capped at
      200 rows, so neither proves deletion.
-3. It revokes relay-e2e-admin last.
+3. It lists the manual pins relay-e2e-admin made that are still held (`manualPinsHeld`, read from the
+   database) and releases none of them: a pin outlives the window on purpose. Then it revokes
+   relay-e2e-admin last.
 4. It ends both accounts' Keycloak SSO sessions and releases the Lease.
 
 Every revoke works from the pinned subjects, so it needs neither Keycloak nor OpenBao. `revoke` (no
@@ -110,7 +117,8 @@ agents, for at most 15 minutes plus the same reaper margin.
 
 Exit codes:
 - 3: a revoke was not confirmed. Run `revoke` NOW.
-- 7: the Lease is not this run's. Retry later; the holder or the reaper finishes.
+- 7: the Lease is not this run's, or another relay-e2e-window command holds the workstation lock. Retry
+  later; the holder or the reaper finishes.
 - 1: a step failed, for example agents not yet fully deleted. Run `close` again.
 
 **Spend.** The flow makes one model turn ("PONG") through the agent's Router key. Cluster Router keys
@@ -173,8 +181,10 @@ python scripts/relay-e2e-window.py add ailab-k8s-4 --slot 2 --restore-from <work
   `/api/clusters/agents/:workerId/stop`, `lifecycle.ts` `clusterAgentAction` -> `workers.stop`). It deletes the
   Pod and bootstrap Secret and ends the lease, and removes neither the worker nor its saved work. It is NOT
   `revoke` (withdraws the grant, then removes the worker and deletes its workspace) and never `remove`; neither is
-  reachable from the tools except `revoke-agent`, which `close` uses. The tool refuses, sending nothing, for a
-  worker the pinned installation's agent list does not show. It then polls (`--wait-s`, default 300) until the
+  reachable from the tools except `revoke-agent`, which `close` uses, and the 2a `remove` (below). The tool
+  refuses, sending nothing, for a worker relay-e2e-admin did not add (the hub database decides, as for the 2a
+  ops), for a cluster other than the one the window is bound to, and for a worker the pinned installation's
+  agent list does not show. It then polls (`--wait-s`, default 300) until the
   agent is `terminated` or `deleted`, and prints its state, lease expiry, whether the lease is still live and
   the end reason; rc 1 if it is not ended in time. The operation id is derived from the window and the agent, so a
   retry replays the same Stop.
@@ -185,7 +195,8 @@ python scripts/relay-e2e-window.py add ailab-k8s-4 --slot 2 --restore-from <work
   prints download links, tokens or file contents. The git bundle download is not reachable; one archive is,
   through `download-archive` (below).
 - `add --restore-from <worker>` is the ordinary Add agent with `restoreFrom {workerId}` in the body (Relay's
-  "Continue in a new agent"; the agent name stays the pinned `pw-web-sNN`). The source must have ended. The hub
+  "Continue in a new agent"; the agent name stays the pinned `pw-web-sNN`). The source must be an agent
+  relay-e2e-admin added (any window's) and must have ended. The hub
   refuses with 409 `restore_source_running`, `restore_source_starting`, `restore_nothing_saved` or 404
   `restore_source_not_found`; the output then has `failureCode` and rc is 1, and nothing is retried: wait for the
   source to end (see `stop`) rather than repeating the call. Its operation id includes the source worker, so a
@@ -254,6 +265,188 @@ What it does:
 - **Rotation.** Three things end a download early: a newer capture that rotates the archive out, its expiry, and an
   eviction. The hub cuts its readers first (v0.23.0 `seal.ts`, `retention.ts`). The outcome is then `truncated` and
   no FILE is left. Download the newest capture, or `stop` the agent first; Stop keeps the saved work.
+
+## Acceptance 2a ops
+
+Relay v0.24.0 adds on-demand captures, a restore preview, an explicit restore selection, manual pins and the
+capture interval. The window drives them as relay-e2e-admin. It never uses relay-operator or the owner's
+browser. Run each op while a window is open:
+
+```sh
+python scripts/relay-e2e-window.py add ailab-k8s-4 --slot 1 --capture-interval-s 900   # a test agent, captured every 15 min
+python scripts/relay-e2e-window.py capture-now <worker>                  # prints {"archiveId": ...} FIRST, then the outcome
+python scripts/relay-e2e-window.py captures <worker> [--archive <id>]    # read only
+python scripts/relay-e2e-window.py stop ailab-k8s-4 <worker>
+python scripts/relay-e2e-window.py restore-preview <worker> --archive <id> --out <new file> [--mode native|files-only]
+python scripts/relay-e2e-window.py add ailab-k8s-4 --slot 2 --restore-from <worker> --preview <that file>
+python scripts/relay-e2e-window.py pin <worker> <archive>                # prints the pin id
+python scripts/relay-e2e-window.py unpin <worker> <archive> <pin>
+python scripts/relay-e2e-window.py remove <worker> [--wait-s 300]
+```
+
+**What binds every op:**
+- **The workstation lock.** `open`, `close`, `revise`, `slot` and every op below hold one lock for their whole
+  run: `~/.relay-e2e-window/window.lock`. That is one fixed path per workstation user, and nothing in the
+  environment moves it. The pending captures and the recorded previews (`state.json`) live in the same directory
+  (0700), so the lock and the state never split. It is an OS file lock: `flock` on Linux and macOS;
+  `msvcrt.locking` with `LK_NBLCK` on byte 0 on Windows, which `close` retries in a bounded loop. The OS releases
+  it when the process ends, however it ends. `close` waits for it, at most 30 minutes; any other command refuses
+  at once with rc 7 and does nothing. Only this tool takes the Lease from a window, so no `close` can take it over
+  between an op's Lease check and its write. `status`, `slots`, `saved-work`, `download-archive` and `revoke`
+  (the emergency path) never take the lock.
+- **The call containers.** A killed command releases the lock, but its signed-in container can run on. So every
+  call container carries the label `ailab.relay-e2e-call=1` and the name
+  `relay-e2e-<op>-<holder>-<random>`; `docker ps --filter label=ailab.relay-e2e-call=1` lists them. `open` and
+  `revise` refuse with rc 7 while one runs, or when `docker ps` fails. `close` first waits for them to exit (at
+  most 120 s, `CALL_DRAIN_S`), then runs `docker stop` on the rest, and lists them again, all before it takes the
+  Lease. If docker cannot list or stop them, `close` goes on (its revokes end their authority) and exits 1 at
+  least.
+- **One designated workstation.** The workstation lock is per workstation, so there is no lock between two
+  machines. Instead, windows run from ONE workstation. This holds because only this workstation has the
+  relay-e2e-admin credential (through OpenBao) and the kubeconfig that can write the Lease.
+  - On first use the tool makes a random workstation id (16 hex) in `~/.relay-e2e-window/workstation-id`, under
+    the lock, mode 0600. Do not delete or edit that file while a window is open: a new id makes this workstation's
+    own window look foreign.
+  - Every holder it writes carries the id's first 8 hex: `window-<installation8>-<ws8><hex4>-<end>` and
+    `close-<ws8><hex4>-<end>`.
+  - Every command that reads or takes the Lease refuses with rc 7, and sends and takes nothing, when the holder is a
+    window or close holder of another workstation, or an untagged one that an older tool wrote. This covers
+    `open`, `close`, `revise`, `slots`, `saved-work`, `download-archive` and every 2a op. It applies to a live
+    holder and to an expired one too.
+  - Clearing such a holder is a human step. Do it only after checking that no command runs on the other machine:
+    `kubectl --context admin@ai -n relay delete lease relay-e2e-window`.
+  - `status` shows `foreignWorkstation` and refuses nothing. The emergency `revoke` needs no Lease and is
+    unchanged.
+  - Expiry needs no second workstation. The in-cluster reaper revokes both accounts within 5 minutes of the Lease
+    expiring, and every write carries `--until` (the deadline less 60 s), so a stalled workstation's container
+    sends nothing late.
+- **The window.** Each op acts on the installation the window is bound to. `capture-now`, `captures`,
+  `restore-preview`, `pin`, `unpin` and `remove` take no cluster argument; `add` and `stop` refuse any other
+  cluster. The Lease is checked again right before each write, after OpenBao. The container gets `--until`: the
+  window's deadline less 60 s (`WRITE_MARGIN_S`). The call tool requires `--until` for every write, and checks it
+  again immediately before the HTTP write, after its sign-in and its pre-write reads: at or after it, nothing is
+  sent (rc 1, `sent: false`). That covers a Lease that expires mid-op. A Lease that another window holds, or less
+  than 60 s left, stops the write with rc 7, and nothing is sent. Operation ids derive from the window.
+- **Ownership, from the hub's database.** A worker is this tool's only if relay-e2e-admin added it on that
+  installation, and no other start job names it. That means a `cluster_start_jobs` row whose `actor_id` and
+  `approved_by` are both the pinned admin's `users` row (v0.24.0 `migrations/096_cluster_environments.sql:142`,
+  set by `start-jobs.ts:411`). This is a read-only psql read, like `close`'s. An agent from an earlier window
+  counts. The owner's agents on the same cluster never count. An archive must be that worker's, on that
+  installation (`agent_archives.worker_id`, `installation_id`). Anything else is refused with rc 2, and nothing
+  is sent.
+- **Output.** The output contains only checked fields. An identifier is printed only in the hub's exact format:
+  UUIDs as UUIDs, slots as `relay-<8 hex>-sNN`, a start job's failure code only from the code allowlist, and an
+  archive failure code only in its database format (`^[a-z-]{1,32}$`). A value the hub defines as opaque text is
+  never printed, only as `sha256:<first 12 hex>`: the recovery's session id and session path (their v0.24.0 format
+  is still checked), and an agent name other than this tool's own (`pw-validate-1`, `pw-web-sNN`). A Relay
+  credential (43 base64url characters) fits the session id's format, so it reaches stdout and a `--out` file
+  only as that digest. The older ops follow the same rule: `revise` (digests, image refs and release versions in
+  their contract formats), `slots` (slot names, modes, and hosts in the egress host format; any other host prints
+  as `malformed`), `saved-work` (worker and archive ids as UUIDs, names as above) and `me` (this account's own
+  name; any other as its digest). A refused answer prints only `{"code": ...}`, for a code on an allowlist of the 302 codes the
+  v0.24.0 server source sends (every op, `revise`, `saved-work` and `download-archive` included). Any other
+  answer prints `{"code": "unknown", "status": N}`. No hub text is printed: no message, details, URL, token,
+  file contents or user ids. Sign-in, sign-out and exception text is printed with URLs and credentials withheld,
+  and the whole value of a `Cookie`, `Set-Cookie` or `Authorization` header is withheld. Of the container's
+  stderr, only the call tool's own argument refusals are forwarded; other lines are counted and withheld. A
+  failed subprocess (psql, kubectl, bao) is reported by its name and exit code only, never its stderr.
+- **No blind retries.** A write that got no definite answer is reported as ambiguous. That covers a timeout, a
+  408, an uncoded 429, a 5xx, a 2xx that does not validate or names another object, an uncoded refusal, an
+  answer whose sign-out is unconfirmed (rc 4), and no answer at all. Query before you run it again; each op says
+  how below.
+
+**The ops:**
+- `add --capture-interval-s N` sets `captureIntervalSeconds`: 900..2147483647 s, default 1800
+  (`packages/contracts/worker-archive.ts:9`, `start-jobs.ts:674`). The hub refuses 409 `capture_unsupported` for a
+  runtime without capture recovery. Add takes no lifetime: `AddClusterAgent` is a strict object without one
+  (`packages/contracts/clusters.ts:797`), so the agent keeps the environment definition's lifetime. A different
+  interval on the same slot keeps the operation id, so the hub refuses it (409 `operation_conflict`) instead of
+  adding a second agent.
+- `capture-now` makes the capture's archive id on the workstation. Under the lock, it records the id as
+  pending in `state.json` (in the private state directory) and prints it, flushed, before it sends anything. If
+  the id cannot be printed (a closed pipe), it sends nothing and drops the reservation. Then it sends exactly one
+  `POST /api/clusters/agents/<worker>/captures {archiveId}` (`agent-archives/admin.ts:559`; at most 30 per
+  minute).
+- **A repeat POST with the same archiveId is idempotent** in v0.24.0. `requestAdminCapture` first loads the id:
+  if it is this worker's on-demand capture, the hub answers that capture's outcome and creates nothing
+  (`agent-archives/admin.ts:51-56`). `queueCapture` checks the id again inside its transaction
+  (`controls.ts:69-82`), and every refusal comes before its INSERT (`controls.ts:125`).
+- So when a capture-now of a worker is still pending, the next `capture-now <worker>` first QUERIES that id with
+  the single-capture GET (`admin.ts:579`, read only). If the hub answers it, with a known outcome, the id clears
+  and nothing is sent (`"resolved": true`). A 404 proves it absent, because the GET answers 404 for a missing
+  capture (`admin.ts:586-587`). If the query proves it absent, or is itself ambiguous (a timeout, 408, 429, 5xx, a
+  malformed answer), the same id is re-sent (`"resend": true`), never a new one. It creates the capture if the
+  first request never arrived, and answers it if it did. Any other refused query (401, 403, 400) sends nothing,
+  and the id stays pending (rc 1).
+- The pending id clears only on a validated answer that names it, or on a refusal that proves the capture does not
+  exist: 409 `capture_not_running`, `capture_unsupported`, `capture_ending` or `capture_busy`, all thrown after the
+  id's lookup. A validated answer is rc 0, a 2xx, and that id with a known `outcome`. The POST and the GET share
+  this one check. A matching id with a missing or unknown `outcome` is a failure (nonzero rc). An rc 4 (the
+  answer arrived, the sign-out is unconfirmed) does not clear it either.
+- For a fresh id, a coded refusal before the lookup also clears it: 429 `rate_limited`, 401, 403, or 400
+  `REQUEST_FAILED`. For a re-sent id it does not, because the worker mutex's 429 `rate_limited`
+  (`agent-archives/store.ts:123`) comes before the lookup.
+- `captures <worker> --archive <id>` reads one capture. An empty database read is NOT proof that the request
+  never arrived (it may still be in flight), so the id stays pending (`"pending": true`, rc 1). With a row, the
+  hub's outcome and the row's state, size and digest are printed, and the hub's validated answer for that id
+  clears it.
+- An earlier draft of this tool kept pending ids in `pending-captures.json`. That draft never ran live. If the
+  file exists, every command that reads the state refuses with a message, and the file is not imported. Note any
+  id it names, delete it, then query each id with `captures <worker> --archive <id>`.
+- `captures` reads `GET .../captures` (`admin.ts:592`): the latest capture time, whether a final capture is
+  confirmed, the runtime's capability and interval, whether it runs, and the latest on-demand request. With
+  `--archive` it reads one on-demand capture's outcome (`admin.ts:579`).
+- `restore-preview` reads `GET /api/clusters/environments/<installation>/agents/<worker>/restore-preview?archiveId=`
+  (`admin.ts:662`). It prints, and writes to a NEW file (mode 0600), the installation and worker ids, the
+  archive, the mode and the complete v0.24.0 selection: `archiveId`, `sha256`, `capturedAt`, `bytes`, the
+  omissions (counts and withheld-corrupt ordinals), the recovery (Pi version, the session path's and session id's
+  `sha256:` digests, capture kind) and `usable` (`packages/contracts/worker-restore.ts:31`). It also has `acceptedOmissions`, `nativeCompatible`,
+  `prepares`, `piVersion` and `blocking`. `blocking` lists `no_selection`, `selection_malformed`,
+  `archive_mismatch`, `omissions_digest_missing`, `not_prepared` or `native_incompatible`. The workstation
+  rebuilds that view from the container's answer and prints or writes only its own rebuild (a selection the
+  container dropped as malformed stays `selection_malformed`, not `no_selection`). A blocked
+  selection, or one that is not of its shape, writes no file (rc 1). When it writes the file, it records the
+  file's sha256 in `state.json`, under the lock, for that installation, worker and archive (the last 16 per
+  archive).
+- `add --restore-from <worker> --preview <file>` first refuses any file whose sha256 is not recorded for that
+  installation, worker and archive. A copy, or a valid edit from one mode to the other, is refused: the
+  files-only view of a native preview still validates. Then it refuses unless the file is exactly a
+  `restore-preview` output: of this installation and worker, not edited, and not blocked. The container then fetches a FRESH
+  preview on its own session and sends nothing unless that preview equals the file field for field. The output
+  then names the fields that differ (`differs`); run `restore-preview` again. The body is `restoreFrom {workerId,
+  archiveId, sha256, acceptedOmissions, mode}`, and the hub re-checks it under its locks
+  (`restore-selection.ts:72`: 409 `restore_capture_unavailable`, `restore_capture_changed`,
+  `restore_incompatible`). The operation id includes the archive, the sha256 and the mode. A plain
+  `--restore-from` without `--preview` keeps its behaviour and its operation id.
+- `pin` places a manual pin (`POST .../archives/<archive>/pins`, `admin.ts:699`). It reads the database first.
+  If this account's manual pin is already on the archive, it prints that pin and sends nothing. If another
+  account's manual pin is there, it refuses, because the hub answers a pin request with the existing manual pin,
+  whoever made it (`admin.ts:167`). After the POST it checks in the database that the pin it got back is
+  relay-e2e-admin's (`ours`). After an ambiguous outcome, run `pin` again: it reads before it sends.
+- `unpin` releases one pin (`DELETE .../pins/<pin>`, `admin.ts:711`). It releases only a pin of kind `manual`
+  that relay-e2e-admin made (`agent_archive_pins.created_by`, `kind`; `migrations/118_agent_archive_pins.sql`),
+  on exactly that installation, worker and archive. It never releases a `final`, `restore` or `session` pin:
+  those are system-owned, and the hub refuses them too with 409 `archive_system_pin` (`admin.ts:150`). The admin
+  also creates `restore` pins when it adds a restore (`restore-selection.ts:123`); they are not releasable. A pin
+  that is already released is reported, and nothing is sent.
+- `remove` is the console's Remove (`POST /api/clusters/agents/<worker>/remove {operationId}`, `routes.ts:648` ->
+  `lifecycle.ts:587`; the workspace is deleted). It is done only when the database shows the worker fully
+  deleted, by the same predicate `close` uses. It polls that predicate for at most `--wait-s` (default 300, max
+  900): each read's timeout is capped at the time left, and an answer that arrives after the bound counts as not
+  done. A queued removal, an operation in state `unknown`, or an agent missing from the list is not done (rc 1).
+  Run `remove` again: the same operation id replays the same Remove. A worker that is already deleted is reported,
+  and nothing is sent.
+
+**Saved archives are never deleted.** No op calls the hub's archive delete
+(`DELETE /api/clusters/agents/<worker>/archives/<archive>`, `admin.ts:723`). Archives expire under the hub's own
+retention.
+
+**Cleanup order** (before `close`, in the same window):
+1. `unpin` each manual pin you placed. `close` lists the ones still held (`manualPinsHeld`) but never releases
+   them.
+2. `remove` each worker you added that you no longer need. `close` revokes any agent relay-e2e-admin added that
+   is still not fully deleted, as before.
+3. `close`.
 
 ## The reaper (the backstop)
 
