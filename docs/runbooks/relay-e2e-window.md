@@ -478,7 +478,8 @@ the sha256 of both scripts, so a receipt names the tool that made it), `window`,
 (the database's own clock for the snapshot shown). An op that may send something also prints:
 - `request`: the complete persisted record (id, body, status, times, send count, the first response);
 - `sent` and `resend`: whether THIS run sent it, and whether that was a re-send of an earlier id. `sent` is null when
-  that is not known (a container that timed out); false always has evidence;
+  that is not known (a container that timed out, or any failure after the sign-in that the op itself did not report);
+  false always has evidence;
 - `accepted`: true, false, or null for "not known";
 - `outcome`, `done` and `waitedS`;
 - `session` and `accounting`: the database's view, and its exact decimals as strings (`runningSecondsTotal`,
@@ -544,11 +545,12 @@ statement is read-only and selects no secret.
   worker's own UNDONE: only `delete-session` (or `close`) ends a session, and only the purge predicate says done.
 - `pin` and `unpin` of a durable worker's archive need the WHOLE session to be ours, in one snapshot right before the
   write, with the archive and the pin in it.
-- **The order before a write.** For `suspend`, `stop`, `delete-session`, `pin` and `unpin`, and for the session Deletes,
-  fences and pin releases of `close`, the tool gets its authority and credentials first. Then it reads ownership, state
-  and bindings once more, then checks the Lease, then starts the container. If anything changed, nothing is sent
-  (a command exits 2 with `sent: false`). `resume` has no such last read; the hub itself refuses one whose session is
-  no longer Suspended.
+- **The order before a write.** For `suspend`, `stop`, `delete-session`, `resume`, `pin` and `unpin`, and for the session
+  Deletes, fences and pin releases of `close`, the tool gets its authority and credentials first. Then it reads
+  ownership, state and bindings once more, then checks the Lease, then starts the container. If anything changed, nothing
+  is sent (a command exits 2 with `sent: false`). For `resume` that last read is the Suspended evidence, the final
+  archive and its source worker, and for an attempt that was never sent every rule of a new one. A retry of an uncertain
+  attempt it stops keeps its id and stays uncertain (exit 1).
 - `resume CLUSTER SESSION --preview FILE [--capture-interval-s N] [--new-attempt] [--wait-s 420] [--ready-wait-s 300]
   [--slot SLOT] [--restore-from WORKER]` adds the successor `pw-web-sNN-aK` in the session's held slot, restoring
   the session's final archive natively (`POST /api/clusters/<inst>/agents`, `sessionId` set). FILE must be a file
@@ -601,8 +603,9 @@ schema: a file that does not validate is refused whole, and nothing that would n
 
 **`close` with sessions.** Right after the tester's revoke, before any legacy cleanup can use up the time, `close`:
 1. with `--release-own-manual-pins` only: releases each manual pin relay-e2e-admin made on an archive of a worker or
-   session that is wholly its own, re-reading the pin in one snapshot immediately before each release. Without the
-   flag, pins are listed (`manualPinsHeld`, and `blockers` on the session), never released.
+   session that is wholly its own, re-reading the pin in one snapshot immediately before each release. A pin whose
+   session does not resolve on that installation, or whose worker names two, is never its own. Without the flag, pins
+   are listed (`manualPinsHeld`, and `blockers` on the session), never released.
 2. sends Delete for every owned session that is not Deleting or Deleted, each re-validated in one snapshot right before
    the write (an uncertain id is re-sent as itself). A Resuming session is given `RESUME_SETTLE_S` (300 s) to settle,
    then FENCED with `revoke-agent` on its current worker (the hub returns it to Suspended with `resume_failed`, where
@@ -612,7 +615,9 @@ schema: a file that does not validate is refused whole, and nothing that would n
    deleted too. Both stop at the Lease end less 180 s. The report names `sessions.notPurged`, `fencedNotPurged` and
    `sessions.problems`, each rc 1. `not-rescanned` means the time ran out before that last enumeration: nothing is known
    to be left, but nothing proves it either. An accepted purge continues on its own after the admin role is revoked (the
-   sweeper is system-driven), so a later `close` or `session --wait-for deleted` simply finishes watching.
+   sweeper is system-driven), so a later `close` or `session --wait-for deleted` simply finishes watching. A worker
+   counts as durable when its own row OR any start job of it names a session, or when the two disagree. One that is
+   still not deleted after the purge is listed (`durableWorkersLeft`, rc 1) and left for a human.
 4. leaves a slot whose session still holds its carrier as it is (`heldCarrier`, rc 1).
 
 Every write of a close (revoke-agent, slot-access, session Delete, unpin) carries `--until` = the close's Lease end
@@ -629,7 +634,8 @@ less 15 s; the legacy agent wait is capped at the same end less 180 s.
 - **A short gap remains between our last read and the hub's own check.** After the last read of ownership and state, the
   container still starts and signs in before it sends: seconds, and at most its 180 s limit (600 s for `pin` and
   `unpin`). Another administrator who resumes the session, or adds a worker to it, inside that gap is not seen, and the
-  hub then accepts our Delete. Nothing locks other administrators out: do not work on a window's sessions by hand.
+  hub then accepts our Delete (or our Resume, while the session is still Suspended). Nothing locks other administrators
+  out: do not work on a window's sessions by hand.
 - **The fence for a stuck Resume has never been seen live.** It is written from the hub's source.
 
 **Hub codes.** `HUB_CODES` in `relay-e2e-call.py` now includes the v0.25 codes (`session_state_conflict`,
