@@ -578,7 +578,7 @@ spec:
       # This migrate init
       # container needs no cluster release; the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
-      # egress-proxy, worker-runtime-pi) PENDING (the operator's SIGNED text for v0.25.0); the control plane is not signed.
+      # egress-proxy, worker-runtime-pi) SIGNED 2026-12-16 05:37Z at v0.25.0, all four verified by the active key (receipt relay #960#issuecomment-182666); acceptance part 1 PASS on worker-runtime-pi sha256:3a23a2eac994, runsc on relay-worker-1, run 193260, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 0d00946b8e114db7e4faa91aa58a789eb0e5e58cdbcd3191eb4de5643aa83c51; the control plane is not signed.
       # session-release-floor refuses an image below the installed schema (below 122 once >= 118): no image-only rollback.
       - image: registry.chifor.me/relay/control-plane@sha256:da80454370426176dee6411ce962195b0f8706fd52f7481ea7d610522de2493c
         workingDir: /app
@@ -685,7 +685,7 @@ spec:
       # Pair/revise only after post-roll verification; meet the minimum and pre-pull proxy changes.
       # Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
-      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) PENDING (the operator's SIGNED text for v0.25.0);
+      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-16 05:37Z at v0.25.0, all four verified by the active key (receipt relay #960#issuecomment-182666); acceptance part 1 PASS on worker-runtime-pi sha256:3a23a2eac994, runsc on relay-worker-1, run 193260, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 0d00946b8e114db7e4faa91aa58a789eb0e5e58cdbcd3191eb4de5643aa83c51;
       # the control plane is not signed.
       - image: registry.chifor.me/relay/control-plane@sha256:da80454370426176dee6411ce962195b0f8706fd52f7481ea7d610522de2493c
         workingDir: /app
