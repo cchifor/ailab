@@ -1522,9 +1522,10 @@ def enumerate_sessions(names: dict) -> dict:
     sessions independently. The FULL purge predicate (purge_why_not, the ledgers included) is the only thing that
     excludes a session: no state value and no cheap flag does, so a Deleted session that still has a pin, a restore, a
     repository or a reservation is listed. Of the sessions with anything left, one wholly the admin's is `owned`. One
-    the admin's jobs or workers name but that is not wholly its own (mixed), or that has no session row there
-    (unresolvable), and an installation that cannot be read, are PROBLEMS: reported, never silently dropped, and the
-    caller never reports success over one. Another account's sessions are neither."""
+    that a start job the admin CREATED names, or its worker does, but that is not wholly its own (mixed; unapproved: the
+    admin did not approve such a job), or that has no session row there (unresolvable), and an installation that cannot be
+    read, are PROBLEMS: reported, never silently dropped, and the caller never reports success over one. Another account's
+    sessions are neither, even when the admin approved a job of theirs."""
     t, owned, problems = call_tools(), [], []
     for inst, cluster in names.items():
         def problem(sid, why, inst=inst, cluster=cluster):
@@ -1542,8 +1543,9 @@ def enumerate_sessions(names: dict) -> dict:
                 owned.append({"cluster": cluster, "installation": inst, "sessionId": r["sessionId"],
                               "state": _enum_or_unknown(r.get("state"), t.LOGICAL_SESSION_STATES),
                               "slot": t._slot(r.get("slot"))})
-            elif r["myJobs"] or r["adminWorkers"]:
-                problem(r["sessionId"], "mixed" if r["adminUsers"] == 1 else "admin-not-unique")
+            elif r["actorJobs"] or r["adminWorkers"]:
+                problem(r["sessionId"], "admin-not-unique" if r["adminUsers"] != 1 else
+                        "unapproved" if r["actorJobs"] > r["myJobs"] else "mixed")
         for o in d["orphans"]:
             problem(_id(o), "unresolvable")
     return {"owned": owned, "problems": problems}
@@ -3232,10 +3234,15 @@ def _ts(expr: str) -> str:
     return "to_char(" + expr + " AT TIME ZONE 'UTC', 'YYYY-MM-DD\"T\"HH24:MI:SS.US\"Z\"')"
 
 
+def _made(j: str) -> str:
+    """relay-e2e-admin created the start job `j`, whoever approved it: to FIND what a window may have left behind, never
+    to permit a write (_mine)."""
+    return f"EXISTS (SELECT 1 FROM adm WHERE adm.id = {j}.actor_id)"
+
+
 def _mine(j: str) -> str:
     """The start job `j` is relay-e2e-admin's by BOTH its creator and its grant approver (NULL-safe: EXISTS)."""
-    return (f"(EXISTS (SELECT 1 FROM adm WHERE adm.id = {j}.actor_id) AND "
-            f"EXISTS (SELECT 1 FROM adm WHERE adm.id = {j}.approved_by))")
+    return f"({_made(j)} AND EXISTS (SELECT 1 FROM adm WHERE adm.id = {j}.approved_by))"
 
 
 def _foreign_worker(w: str) -> str:
@@ -3373,8 +3380,8 @@ READ_SQL["session"] = (
 READ_SQL["candidates"] = (
     "WITH " + _ADM + ", "
     # (the rows are wrapped below: observedAt is the database's clock)
-    "cj AS (SELECT j.logical_session_id AS sid, " + _mine("j") + " AS mine FROM cluster_start_jobs j "
-    "WHERE j.tenant_id = " + _T + " AND j.logical_session_id IS NOT NULL) "
+    "cj AS (SELECT j.logical_session_id AS sid, " + _mine("j") + " AS mine, " + _made("j") + " AS made "
+    "FROM cluster_start_jobs j WHERE j.tenant_id = " + _T + " AND j.logical_session_id IS NOT NULL) "
     "SELECT json_build_object('observedAt', " + _ts("clock_timestamp()") + ", 'rows', "
     "coalesce(json_agg(json_build_object('sessionId', s.id, 'installationId', s.installation_id, "
     "'state', s.state, 'slot', s.slot, "
@@ -3390,20 +3397,22 @@ READ_SQL["candidates"] = (
     "w.removed_at IS NULL)), "
     "'myJobs', (SELECT count(1) FROM cj WHERE cj.sid = s.id AND cj.mine), "
     "'foreignJobs', (SELECT count(1) FROM cj WHERE cj.sid = s.id AND NOT cj.mine), "
+    # actorJobs, adminWorkers and the orphans only FIND sessions: by the creator alone (_made)
+    "'actorJobs', (SELECT count(1) FROM cj WHERE cj.sid = s.id AND cj.made), "
     "'workers', (SELECT count(1) FROM workers w WHERE w.tenant_id = " + _T + " AND w.logical_session_id = s.id), "
     "'adminWorkers', (SELECT count(1) FROM workers w WHERE w.tenant_id = " + _T + " AND "
     "w.logical_session_id = s.id AND EXISTS (SELECT 1 FROM cluster_start_jobs j WHERE j.tenant_id = " + _T + " AND "
-    "j.worker_id = w.id AND " + _mine("j") + ")), "
+    "j.worker_id = w.id AND " + _made("j") + ")), "
     "'foreignWorkers', (SELECT count(1) FROM workers w WHERE w.tenant_id = " + _T + " AND "
     "w.logical_session_id = s.id AND " + _foreign_worker("w") + "), "
     "'adminUsers', (SELECT count(1) FROM adm)) ORDER BY s.created_at, s.id), '[]'::json), "
     # sessions the admin's jobs or workers name that this installation has no row for: never silently dropped
     "'orphans', (SELECT coalesce(json_agg(x.sid), '[]'::json) FROM (SELECT j.logical_session_id AS sid "
     "FROM cluster_start_jobs j WHERE j.tenant_id = " + _T + " AND j.installation_id = :'inst'::uuid AND "
-    + _mine("j") + " AND j.logical_session_id IS NOT NULL UNION SELECT w.logical_session_id AS sid FROM workers w "
+    + _made("j") + " AND j.logical_session_id IS NOT NULL UNION SELECT w.logical_session_id AS sid FROM workers w "
     "WHERE w.tenant_id = " + _T + " AND w.installation_id = :'inst'::uuid AND w.logical_session_id IS NOT NULL AND "
     "EXISTS (SELECT 1 FROM cluster_start_jobs j WHERE j.tenant_id = " + _T + " AND j.worker_id = w.id AND "
-    + _mine("j") + ")) x WHERE NOT EXISTS (SELECT 1 FROM cluster_sessions cs WHERE cs.tenant_id = " + _T + " AND "
+    + _made("j") + ")) x WHERE NOT EXISTS (SELECT 1 FROM cluster_sessions cs WHERE cs.tenant_id = " + _T + " AND "
     "cs.id = x.sid AND cs.installation_id = :'inst'::uuid)))::text "
     "FROM cluster_sessions s WHERE s.tenant_id = " + _T + " AND s.installation_id = :'inst'::uuid")
 
@@ -3486,8 +3495,8 @@ def candidates_full(installation: str) -> dict:
     orphans = d.get("orphans") if isinstance(d, dict) else None
     if not (isinstance(rows, list) and isinstance(orphans, list) and all(
             isinstance(r, dict) and _uuid_s(r.get("sessionId")) and isinstance(r.get("purge"), dict)
-            and all(_nat0(r.get(k)) for k in ("myJobs", "foreignJobs", "workers", "adminWorkers", "foreignWorkers",
-                                              "adminUsers")) for r in rows)):
+            and all(_nat0(r.get(k)) for k in ("myJobs", "foreignJobs", "actorJobs", "workers", "adminWorkers",
+                                              "foreignWorkers", "adminUsers")) for r in rows)):
         raise SystemExit("relay-e2e-window: the session enumeration answer is malformed")
     return {"rows": rows, "orphans": orphans, "observedAt": _iso(d.get("observedAt"))}
 
@@ -4517,10 +4526,11 @@ def new_attempt_refusal(win: Window, session: str, snap: dict, doc: dict, digest
 
 def resume_recheck(win: Window, session: str, slot: str, a: dict, doc: dict, digest: str, never_sent: bool) -> str | None:
     """bound_call's recheck for a Resume, after the credentials: the session is still wholly the admin's, still strictly
-    Suspended, in the slot and with the final archive and source worker attempt `a` names; and, for an attempt that was
-    never sent, FILE still passes every rule of a new one. An uncertain attempt whose session is not Suspended is not sent
-    again: had it been applied, its start job (committed with the Resuming state, start-jobs.ts:892-957) would have
-    settled it before this; it keeps its id and its uncertainty either way."""
+    Suspended, in the slot and with the final archive, source worker and current worker attempt `a` names (a Resume that
+    failed in between leaves the same final archive under another current worker, and native-ready compares the successor's
+    predecessor); and, for an attempt that was never sent, FILE still passes every rule of a new one. An uncertain attempt
+    that no longer fits is not sent again: had it been applied, its start job (committed with the Resuming state,
+    start-jobs.ts:892-957) would have settled it before this; it keeps its id and its uncertainty either way."""
     why, now = own_session(session, win)
     if why:
         return why
@@ -4528,8 +4538,9 @@ def resume_recheck(win: Window, session: str, slot: str, a: dict, doc: dict, dig
     if why:
         return why if never_sent else f"the session is not Suspended ({why})"
     f = now["final"]
-    if (now["session"].get("slot"), f.get("id"), f.get("workerId")) != (slot, a["archiveId"], a["sourceWorkerId"]):
-        return "the session's slot, final archive or its worker is no longer what the attempt names"
+    if (now["session"].get("slot"), f.get("id"), f.get("workerId"), now["session"].get("currentWorkerId")) != (
+            slot, a["archiveId"], a["sourceWorkerId"], a["predecessorWorkerId"]):
+        return "the session's slot, current worker, final archive or its worker is no longer what the attempt names"
     return None
 
 
@@ -4538,12 +4549,13 @@ def resume_in_window(cluster: str, session: str, preview: str, interval: int, ne
                      ready_wait_s: int, slot: str | None, restore_from: str | None) -> int:
     """R6. Every existing attempt is reconciled with the hub's start jobs BEFORE any state precheck. An open attempt
     (reserved, uncertain, accepted) is continued with the SAME id, FILE and stored body (a body that no longer equals
-    the rebuilt one is never re-sent); only a conclusively unsent (reserved) one may be replaced, by another FILE, with a
-    new id and name. A new attempt K = the persisted sequence + 1 needs new_attempt_refusal to be None and, after an
-    ended attempt, --new-attempt. After the credentials, ownership, the Suspended evidence and the attempt's bindings are
-    read once more (resume_recheck). The container fetches a fresh preview and sends nothing unless it equals FILE; it
-    always runs with --wait-s 0 (the HTTP acceptance only). The host then polls the database: the start job running,
-    then this attempt's native-ready (native_ready_why_not), each with its own observation time."""
+    the rebuilt one is never re-sent); only a conclusively unsent (reserved) one may be replaced, for another FILE or
+    another current worker than it names, with a new id and name. A new attempt K = the persisted sequence + 1 needs
+    new_attempt_refusal to be None and, after an ended attempt, --new-attempt. After the credentials, ownership, the
+    Suspended evidence and the attempt's bindings are read once more (resume_recheck). The container fetches a fresh
+    preview and sends nothing unless it equals FILE; it always runs with --wait-s 0 (the HTTP acceptance only). The host
+    then polls the database: the start job running, then this attempt's native-ready (native_ready_why_not), each with
+    its own observation time."""
     win = bound_window()
     if win is None:
         return 7
@@ -4567,7 +4579,9 @@ def resume_in_window(cluster: str, session: str, preview: str, interval: int, ne
     attempts = reconcile_attempts(ref, snap)
     a = next((x for x in reversed(attempts) if x["status"] in OPEN_ATTEMPT), None)
     replaced = None
-    if a is not None and a["previewSha256"] != digest:
+    # never sent, and the current worker it names is an earlier one: resume_recheck would refuse it in every run
+    stale = a is not None and a["status"] == "reserved" and a["predecessorWorkerId"] != s.get("currentWorkerId")
+    if a is not None and (stale or a["previewSha256"] != digest):
         if a["status"] != "reserved":
             return refuse_op(f"FILE is not the preview attempt {a['n']} was made with, and that attempt is "
                              f"{a['status']}: it may have been applied, so nothing replaces it")
@@ -4777,8 +4791,9 @@ def revise_in_window(cluster: str, release: str, expect_version: str, max_lifeti
 
 
 def status() -> int:
-    """Read only. Exit 1 when the durable sessions could not be fully accounted for (sessionsUnclassified: a mixed or
-    unresolvable one, or an installation that could not be read), or the state file could not: never a silent gap."""
+    """Read only. Exit 1 when the durable sessions could not be fully accounted for (sessionsUnclassified: a mixed,
+    unapproved or unresolvable one, or an installation that could not be read), or the state file could not: never a
+    silent gap."""
     lease = Lease(*lease_tools())
     holder, exp, _ = lease.current()
     cj = json.loads(run(CTX + ["-n", "relay", "get", "cronjob", REAPER_CRONJOB, "-o", "json", "--ignore-not-found"])

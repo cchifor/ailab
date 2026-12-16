@@ -112,6 +112,16 @@ def resumed_snap(attempt_op, **kw):
     return s
 
 
+def failed_resume():
+    """Suspended again after another Resume (the console's) failed before its admission: the same final archive and
+    carrier, no second run, but its worker is the current one (migrations/117:90, on the workers INSERT)."""
+    s = resumed_snap(OP2, restores=[])
+    s["session"].update(state="suspended", suspendedAt=T0, deleteAfter=GRACE_END, suspendCutoff=CUTOFF)
+    s["workers"][1]["environmentId"], s["jobs"][1]["state"] = None, "failed"
+    s["runs"].pop()
+    return s
+
+
 def mutated(snap, path, value):
     s = copy.deepcopy(snap)
     cur = s
@@ -142,6 +152,28 @@ def mixed(snap):
     s["jobs"].append({"id": "b3333333-3333-4333-8333-333333333333", "workerId": None, "state": "queued",
                       "operationId": "f3333333-3333-4333-8333-333333333333", "byAdmin": False, "installationId": K4,
                       "createdAt": T0})
+    return s
+
+
+def late_session():
+    """A session an interrupted Add committed: a start job, and no worker (its approval was refused). The job is wholly the
+    admin's all the same: Relay v0.25.1 writes approved_by, NOT NULL, from the creator in the job's own INSERT
+    (start-jobs.ts:495-497) and never again. The worker id is derived, and stored with it before the worker exists."""
+    late = as_session(mutated(running_snap(), ("session", "state"), "starting"), S2, SLOT2)
+    late.update(workers=[], runs=[], purge=zero_purge())
+    late["session"].update(carrier=None, currentWorkerId=None)
+    late["jobs"][0].update(workerId=W2, state="queued")
+    return late
+
+
+def unapproved(snap):
+    """The same, its start jobs created by the admin but not approved by it (approved_by NULL or another account): no hub
+    writes that today. `madeByAdmin` is what FakeDB counts by; no statement returns it."""
+    s = copy.deepcopy(snap)
+    for j in s["jobs"]:
+        j.update(byAdmin=False, madeByAdmin=True)
+    for w in s["workers"]:
+        w.update(createdByAdmin=False, otherStartJobs=True, madeByAdmin=True)
     return s
 
 
@@ -197,7 +229,8 @@ class FakeDB:
                 "unsettled": s["state"] != "deleted" or s["carrier"] is not None or s["finalArchiveId"] is not None
                 or any(not w["removed"] for w in workers),
                 "myJobs": sum(1 for j in jobs if j["byAdmin"]), "foreignJobs": sum(1 for j in jobs if not j["byAdmin"]),
-                "workers": len(workers), "adminWorkers": sum(1 for w in workers if w["createdByAdmin"]),
+                "actorJobs": sum(1 for j in jobs if j.get("madeByAdmin", j["byAdmin"])), "workers": len(workers),
+                "adminWorkers": sum(1 for w in workers if w.get("madeByAdmin", w["createdByAdmin"])),
                 "foreignWorkers": sum(1 for w in workers if not w["createdByAdmin"] or w["otherStartJobs"]),
                 "adminUsers": snap["adminUsers"]}
 
@@ -592,6 +625,19 @@ class Sql(Quiet):
             self.assertIn(jobs, ledger["liveRestores"], name)
             self.assertIn("OR x.owner_id IN (", ledger["livePins"], name)
             self.assertIn(jobs, ledger["livePins"], name)
+
+    def test_what_the_admin_created_is_found_whoever_approved_it(self):
+        """Ownership (creator AND approver) permits a write; it must not decide what `open` and `close` get to see."""
+        sql, snap = self.w.READ_SQL["candidates"], self.w.READ_SQL["session"]
+        made = "EXISTS (SELECT 1 FROM adm WHERE adm.id = j.actor_id)"
+        mine = f"({made} AND EXISTS (SELECT 1 FROM adm WHERE adm.id = j.approved_by))"
+        self.assertIn(f", {mine} AS mine, {made} AS made FROM cluster_start_jobs j ", sql)
+        self.assertEqual((snap.count(mine), snap.count(made)), (3, 3))  # what a write needs is as strict as before
+        self.assertIn("'actorJobs', (SELECT count(1) FROM cj WHERE cj.sid = s.id AND cj.made)", sql)
+        for start, end, n in (("'adminWorkers', ", "'foreignWorkers', ", 1),
+                              ("'orphans', ", "FROM cluster_sessions s ", 2)):
+            part = sql[sql.index(start):sql.index(end)]
+            self.assertEqual((part.count(made), part.count("approved_by")), (n, 0), start)
 
     def test_the_tenant_lookup_is_the_only_statement_without_the_predicate_and_returns_ids_only(self):
         self.assertNotIn(":'tenant'", self.w.READ_SQL["tenant"])
@@ -1069,8 +1115,10 @@ class Round2(Round2Case):
         moved = suspended_snap()
         moved["session"]["finalArchiveId"] = moved["final"]["id"] = moved["archives"][0]["id"] = other
         moved["pins"][0]["archiveId"] = other
-        self.assertIsNone(self.w.suspended_why_not(moved))
+        resumed = failed_resume()
+        self.assertIsNone(self.w.suspended_why_not(moved) or self.w.suspended_why_not(resumed))
         changes = {"another account's job": mixed(suspended_snap()), "another final archive": moved,
+                   "another current worker": resumed,
                    "not Suspended": mutated(suspended_snap(), ("session", "state"), "deleting"),
                    "not strictly Suspended": mutated(suspended_snap(), ("final", "sealed"), False)}
         for name, then in changes.items():
@@ -1097,6 +1145,25 @@ class Round2(Round2Case):
             self.assertEqual(self.resume(), 1, name)
             self.assertEqual((len(self.calls), self.attempts()), (1, first), name)
             self.assertOutput("resume", sent=False, accepted=None, outcome="uncertain")
+
+    def test_an_unsent_resume_of_an_earlier_current_worker_is_replaced(self):
+        """The same final archive, so the same FILE: the stale attempt would otherwise refuse every later run."""
+        self.answers["add-agent"] = (1, {"op": "add-agent", "sent": False, "error": "login-failed"})
+        self.assertEqual(self.resume(), 1)
+        self.snaps = [failed_resume()]
+        self.assertEqual(self.resume(), 1)
+        self.assertEqual([(a["status"], a["firstResponse"], a["predecessorWorkerId"]) for a in self.attempts()],
+                         [("lost", {"unsent": True}, W1), ("reserved", None, W2)])
+        old, new = self.attempts()
+        self.assertEqual([self.arg(c, "--operation-id") for c in self.calls], [old["operationId"], new["operationId"]])
+        self.setUp()  # one that may have been sent is neither replaced nor sent again
+        self.answers["add-agent"] = (1, {"op": "add-agent", "sent": None, "error": "timed out"})
+        self.assertEqual(self.resume(), 1)
+        self.sender_gone()
+        first, self.snaps = self.attempts(), [failed_resume()]
+        self.assertEqual(self.resume(), 1)
+        self.assertEqual((len(self.calls), self.attempts()), (1, first))
+        self.assertOutput("resume", sent=False, accepted=None, outcome="uncertain")
 
     def test_a_reserved_resume_needs_every_rule_of_a_new_one(self):
         """An attempt an earlier run reserved and never sent: FILE is no longer this session's recorded final preview."""
@@ -1493,7 +1560,7 @@ class TwoBClose(Quiet):
 
     def test_a_late_admission_is_found_by_the_rescan_and_deleted_finding_2(self):
         """A start job that committed after the first scan: a session with a job and NO worker yet."""
-        late = self.late_session()
+        late = late_session()
         self.snaps = sending(suspended_snap(), purged_snap())
 
         def on_read(name, p):
@@ -1508,20 +1575,14 @@ class TwoBClose(Quiet):
         self.assertEqual(self.report["sessions"]["owned"], 2)
         self.assertGreaterEqual(self.db.reads.count("candidates"), 2 * 3)  # two installations: scan, rescan, and again
 
-    def late_session(self):
-        """A session an interrupted Add committed: a start job, and no worker (its approval was refused)."""
-        late = as_session(mutated(running_snap(), ("session", "state"), "starting"), S2, SLOT2)
-        late.update(workers=[], runs=[], purge=zero_purge())
-        late["session"].update(carrier=None, currentWorkerId=None)
-        late["jobs"][0].update(workerId=None, state="queued")
-        return late
-
     def test_an_add_that_commits_until_the_admins_revoke_is_found_after_it_finding_18(self):
         """The hub holds the membership row until an admin transaction commits, so the revoke waits for an interrupted
         Add: whatever it left is there once the revoke is confirmed, and only then is "nothing left" true."""
         for name, commit, owned_, problems in (
-                ("an owned one", lambda: self.db.sessions.update({S2: [self.late_session()]}), [S2], []),
-                ("a mixed one", lambda: self.db.sessions.update({S2: [mixed(self.late_session())]}), [], ["mixed"]),
+                ("an owned one", lambda: self.db.sessions.update({S2: [late_session()]}), [S2], []),
+                ("a mixed one", lambda: self.db.sessions.update({S2: [mixed(late_session())]}), [], ["mixed"]),
+                ("an unapproved one", lambda: self.db.sessions.update({S2: [unapproved(late_session())]}), [],
+                 ["unapproved"]),
                 ("not readable", lambda: self.db.fail.update(candidates=True), [], ["enumeration-failed"] * 2)):
             self.setUp()
             self.snaps = [purged_snap()]
@@ -1841,6 +1902,20 @@ class OpenAndStatus(TwoB):
             self.refused(snap["session"]["state"])
         self.db.sessions = {S: [as_session(suspended_snap(), S, "relay-bb258def-s01", K3)]}
         self.refused("on the other pinned installation")
+
+    def test_a_session_the_admin_created_is_found_whoever_approved_it(self):
+        """Found by its creator alone, and then a problem: it is written to only when the admin approved it too."""
+        late = late_session()
+        only_approved = mutated(late, ("jobs", 0, "byAdmin"), False)  # by another account: its session, not a leftover
+        for name, snap, why in (("no worker yet", unapproved(late), ["unapproved"]), ("only approved", only_approved, []),
+                                ("another account's job too", mixed(unapproved(late)), ["unapproved"]),
+                                ("its worker alone", mutated(unapproved(running_snap()), ("jobs",), []), ["mixed"])):
+            self.db.sessions = {"x": [snap]}
+            self.assertEqual(self.w.status(), 1 if why else 0, name)
+            out = self.emitted[-1]
+            self.assertEqual((out["sessionsNotPurged"], [p["why"] for p in out["sessionsUnclassified"]]), ([], why), name)
+            if why:
+                self.refused(name)
 
     def test_open_refuses_a_deleted_session_with_anything_left_finding_3(self):
         for key in LEDGERS:
