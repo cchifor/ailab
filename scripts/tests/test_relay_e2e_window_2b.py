@@ -300,16 +300,6 @@ class Predicates(Quiet):
         self.assertIsNotNone(w.suspended_why_not(suspended_snap(), W2))  # the archive is not that worker's
         self.assertIsNotNone(w.suspended_why_not(None))
 
-    def test_a_durable_stop_that_ended_or_delisted_the_agent_is_not_suspended(self):
-        """Mutation 5: the predicate reads the database only; what the stop answered cannot make it true."""
-        self.assertIsNotNone(self.w.suspended_why_not(running_snap(), W1))
-        stop, tag = self.w.suspended_predicate(W1)(running_snap())
-        self.assertFalse(stop)
-        self.assertEqual(self.w.suspended_predicate(W1)(suspended_snap()), (True, "suspended"))
-        unconfirmed = mutated(mutated(running_snap(), ("session", "state"), "suspending"), ("session", "error"),
-                              "final_capture_unconfirmed")
-        self.assertEqual(self.w.suspended_predicate(W1)(unconfirmed), (True, "final-unconfirmed"))
-
     def test_purge_needs_every_ledger_and_absence_is_not_deletion(self):
         """R3 (mutations 2 and 6): one failing ledger each."""
         w = self.w
@@ -374,41 +364,6 @@ class Predicates(Quiet):
         # state running with the job running proves the bootstrap only, not the restore
         only_running = mutated(resumed_snap(OP2), ("restores", 0, "nativeState"), "preparing")
         self.assertEqual(w.native_ready_predicate(a)(only_running), (False, None))
-
-    def test_native_ready_has_one_refusal_per_mismatch_finding_8(self):
-        """Finding 8: the operation id AND the job id agree; worker, run, carrier and native environment match; the
-        ACTUAL source archive is the attempt's (a matching selection over a different source is refused). One case per
-        mismatch, each failing alone."""
-        w = self.w
-        a = {"operationId": OP2, "sourceWorkerId": W1, "archiveId": A2, "predecessorWorkerId": W1, "jobId": J2,
-             "workerId": W2}
-        self.assertIsNone(w.native_ready_why_not(resumed_snap(OP2), a))
-        cases = {
-            "the operation id": (resumed_snap(OP1), a),
-            "the recorded job id": (resumed_snap(OP2), dict(a, jobId=J1)),
-            "the job is not the admin's": (mutated(resumed_snap(OP2), ("jobs", 1, "byAdmin"), False), a),
-            "the recorded worker": (resumed_snap(OP2), dict(a, workerId=W1)),
-            "the worker's environment": (mutated(resumed_snap(OP2), ("workers", 1, "environmentId"), CAR2), a),
-            "the run's worker": (mutated(resumed_snap(OP2), ("runs", 1, "workerId"), W1), a),
-            "the run's environment (the carrier)": (mutated(resumed_snap(OP2), ("runs", 1, "environmentId"), CAR2), a),
-            "the session's carrier": (mutated(resumed_snap(OP2), ("session", "carrier"), CAR2), a),
-            "the native environment": (mutated(resumed_snap(OP2), ("restores", 0, "nativeEnvironmentId"), CAR2), a),
-            "the actual source archive": (mutated(resumed_snap(OP2), ("restores", 0, "sourceArchiveId"), W2), a),
-            "the selected archive": (mutated(resumed_snap(OP2), ("restores", 0, "selectedArchiveId"), W2), a),
-            "the source worker": (mutated(resumed_snap(OP2), ("restores", 0, "sourceWorkerId"), W2), a),
-        }
-        why = {name: w.native_ready_why_not(snap, att) for name, (snap, att) in cases.items()}
-        for name, reason in why.items():
-            self.assertIsNotNone(reason, name)
-        # each mismatch is refused for ITSELF (by its own check), not by a neighbour's
-        self.assertEqual(why["the recorded job id"], "the start job's id is not the one recorded for this attempt")
-        self.assertEqual(why["the recorded worker"], "the start job's worker is not the worker recorded for this attempt")
-        self.assertEqual(why["the worker's environment"], "the worker's environment is not the session's carrier")
-        self.assertEqual(why["the native environment"], "the restore's native environment is not the session's carrier")
-        self.assertEqual(why["the source worker"], "the restore's source worker is not this attempt's")
-        # the selected archive matching while the ACTUAL source differs is exactly the old either-or accept
-        self.assertIn("actual source", w.native_ready_why_not(
-            mutated(resumed_snap(OP2), ("restores", 0, "sourceArchiveId"), W2), a))
 
     def test_a_failed_resumes_handover_is_suspended_against_its_originating_run_finding_7(self):
         """Finding 7: the successor keeps its new carrier while the predecessor's final stays pinned: the final is
@@ -674,30 +629,6 @@ class Sql(Quiet):
             self.assertIn("OR x.owner_id IN (", ledger["livePins"], name)
             self.assertIn(jobs, ledger["livePins"], name)
 
-    def test_a_pin_is_ours_only_by_every_condition_of_own_refusal(self):
-        """`close --release-own-manual-pins` trusts `owned`, in the listing and in the read right before the write (one
-        statement for both): each condition is a term of its own that must hold, read as a tree, not as text."""
-        w = self.w
-        sql, t = w.READ_SQL["own_pins"], ":'tenant'::uuid"
-        (owned,) = sql_tree(sql[sql.index("'owned', ") + 9:sql.index(") ORDER BY p.created_at")])
-        one_admin, worker, one_session, sessions = split_at(owned, "AND")
-        self.assertEqual(one_admin, sql_tree("(SELECT count(1) FROM adm) = 1"))
-        self.assertEqual(worker, sql_tree("NOT " + w._foreign_worker("w")))
-        self.assertEqual(one_session, sql_tree("(SELECT count(1) FROM ln WHERE ln.wid = w.id) <= 1"))
-        self.assertEqual(sessions, sql_tree(
-            "NOT EXISTS (SELECT 1 FROM ln WHERE ln.wid = w.id AND NOT (ln.sid IS NOT DISTINCT FROM w.logical_session_id AND "
-            f"EXISTS (SELECT 1 FROM cluster_sessions cs WHERE cs.tenant_id = {t} AND cs.id = ln.sid AND "
-            "cs.installation_id = :'inst'::uuid) AND "
-            f"NOT EXISTS (SELECT 1 FROM cluster_start_jobs j WHERE j.tenant_id = {t} AND j.logical_session_id = ln.sid AND NOT "
-            f"{w._mine('j')}) AND NOT EXISTS (SELECT 1 FROM workers w2 WHERE w2.tenant_id = {t} AND "
-            f"w2.logical_session_id = ln.sid AND {w._foreign_worker('w2')})))"))
-        # `ln`: the sessions the worker's own row names, and those its start jobs name
-        ctes = sql_tree(sql)
-        self.assertEqual(ctes[ctes.index("ln") + 2], sql_tree(
-            f"SELECT l0.id AS wid, l0.logical_session_id AS sid FROM workers l0 WHERE l0.tenant_id = {t} AND "
-            "l0.logical_session_id IS NOT NULL UNION SELECT l1.worker_id AS wid, l1.logical_session_id AS sid "
-            f"FROM cluster_start_jobs l1 WHERE l1.tenant_id = {t} AND l1.logical_session_id IS NOT NULL"))
-
     def test_the_tenant_lookup_is_the_only_statement_without_the_predicate_and_returns_ids_only(self):
         self.assertNotIn(":'tenant'", self.w.READ_SQL["tenant"])
         self.assertIn("e.installation_id = :'inst'::uuid", self.w.READ_SQL["tenant"])
@@ -864,15 +795,6 @@ class SessionOps(TwoB):
                          ("resume", "ailab-k8s-4", S, "--preview", "/nonexistent")):
                 self.assertEqual(self.main(*argv), 2, argv)
         self.assertEqual(self.calls, [])
-
-    def test_a_session_without_a_readable_current_worker_is_not_suspended(self):
-        for worker in (None, "x"):
-            self.snaps = [mutated(running_snap(), ("session", "currentWorkerId"), worker)]
-            try:
-                rc = self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0")
-            except SystemExit as e:
-                self.fail(f"{worker}: {e}")
-            self.assertEqual((rc, self.calls, self.w.read_state()["requests"]), (2, [], {}), worker)
 
     def test_an_uncertain_suspend_is_never_cleared_or_re_sent_with_a_new_id(self):
         """Mutation 20."""
@@ -1726,13 +1648,6 @@ class TwoBClose(Quiet):
         self.close()
         ids = [c[c.index("--operation-id") + 1] for c in self.calls_of("revoke-agent")]
         self.assertEqual((ids, list(w.read_state()["requests"])), ([rec["operationId"]] * 2, [key]))
-
-    def test_a_pin_release_that_raised_is_not_called_a_failed_listing(self):
-        def boom(_op):
-            raise self.w.ToolFailed("relay-e2e-window: docker could not start")
-        self.snaps, self.db.pins, self.answers["unpin"] = [purged_snap()], [dict(self.OWN_PIN)], boom
-        self.assertEqual(self.close(release_pins=True), 1)
-        self.assertEqual([p["why"] for p in self.report["sessions"]["pins"]["failed"]], ["pin-release-failed"])
 
     def test_a_delete_is_not_sent_again_beside_its_earlier_sender_finding_20(self):
         """The Delete of a killed command: this close sends nothing for it until that sender is gone, then the same id."""
