@@ -47,12 +47,29 @@ has nothing to import. Staging confirms it.
 database the previous image closed. This release would not need one for its schema. It is taken because deploy 6's snapshot
 (`pre-status-rollups-20261216`) predates the `status_coverage` table: a restore from it would restart the floor at the time
 of the restore. Keeping the old label instead would skip the capture and shorten the gap by about 25 s.
-- Space at 14:19Z: the database is 388.2 MiB, the script requires twice that plus 64 MiB (840.4 MiB), and `/data` has
-  1,838 MiB free of 4,956. The last snapshot took 325 MiB, so about 1,510 MiB stay free.
-- The five older snapshots stay, all `COMPLETE`: `pre-worker-budgets-20261109`, `pre-inference-sessions-20261124`,
-  `pre-route-usage-20261214`, `pre-route-lifecycle-20261214` and `pre-status-rollups-20261216`. Nothing prunes them: at this
-  size, three more fresh snapshots fit after this one, the last with about 20 MiB to spare.
+- Space at 14:45Z: the database is 388.2 MiB (the same size as at deploy 4), the script requires twice that plus 64 MiB
+  (840.4 MiB), and `/data` has 1,838 MiB free of 4,956. The last three snapshots took 325 to 337 MiB, so about 1,500 MiB
+  stay free after this one.
+- The five older snapshots stay, all `COMPLETE`. Nothing prunes them.
 - The new image's `deploy/backup-router.mjs` is byte-identical to the live image's (sha256 `63be6a39b3ce7e58…`).
+
+**Action for the owner, before the next label change: decide which old snapshots to delete.** After this roll, two more
+label changes fit. A third fits only if every snapshot stays under 332 MiB, and the one after that does not. The check runs
+after Recreate has stopped the old pod, so a label change that fails it leaves **no router running** until the label is
+reverted. Nothing here deletes a snapshot. The candidates, oldest first, each row adding to the one above:
+
+| Delete | Frees in total | Label changes that then fit after this roll |
+|---|---|---|
+| nothing | 0 | 2, perhaps 3 |
+| `pre-worker-budgets-20261109` (298.1 MiB) | 298 MiB | 3 |
+| and `pre-inference-sessions-20261124` (154.8 MiB) | 453 MiB | 4 |
+| and `pre-route-usage-20261214` (337.2 MiB) | 790 MiB | 5 |
+| and `pre-route-lifecycle-20261214` (329.5 MiB) | 1,120 MiB | 6 |
+
+The first two are three to five weeks old. `llm-router-worker-budgets-rollout.md` keeps `pre-worker-budgets-20261109` "until
+a newer consistent generation and retention decision exist": newer ones exist, so only the decision is open.
+`pre-route-lifecycle-20261214` is the label that a rollback past deploy 6 names, so keep it until this roll has stood. Keep
+`pre-status-rollups-20261216`, which this change's rollback names, and the new one.
 
 ## Archive and image
 
@@ -122,7 +139,8 @@ No `*.failed` storage line.
 started. The new image consumed the old run's marker, logged one `journal.rollup_failed` warning (step `interrupted`) and
 moved the floor to the next full hour, 15:00Z. Until that hour the flagged reads answered `coveredFrom: null` with the
 unclipped figures, which Status shows as **History incomplete**. So if the old pod is killed at the roll (grace period
-overrun, OOM, node loss), the dates below move to the next full hour after the new start.
+overrun, OOM, node loss), the floor becomes the next full hour after the new start, and the 24 h window is complete 23 hours
+after that hour. dev-worker-3 confirmed that this is the intended behaviour.
 
 **A new database** (empty volume): `raw_floor` 0, `coveredFrom` 1970-01-01, as dev-worker-3 said. Production does not take
 this path.
@@ -137,9 +155,25 @@ cards' weekly figures come from the usage report as before. Status only stops co
 
 - **The default 24 h window reads "since Wed 12:33".** Requests counts only from then, so it shows far fewer requests than
   before the roll. Errors shows the number of failures in place of the error rate. Bars that start before Wed 13:00 stay
-  blank. This ends at **Thu 12:00 (10:00Z)**, when the 24 h window, which starts on the hour, no longer reaches back past
-  the floor. That is 33 minutes before dev-worker-3's estimate of about Thu 10:33Z.
+  blank. This ends at **Thu 12:00 (10:00Z)**.
 - **30m, 1h and 3h look as before.** 6h reads "since Wed 12:33" until Wed 18:30 (16:30Z), and 12h until Thu 00:30 (22:30Z).
+- **Why Thu 10:00Z, and neither 10:33Z nor 11:00Z.** The server starts a window at
+  `Math.floor(until / bucketMs) * bucketMs - (STATS_BUCKETS - 1) * bucketMs`
+  (llm-router cbf55fd, `packages/modules/stats/index.ts` line 11; `STATS_BUCKETS` is 24). It rounds the request time
+  *down* to a bucket and goes back **23** buckets, not 24, because the last bucket is the running one. So the start is "24
+  hours ago" rounded **up** to the next bucket, and the window covers 23 to 24 hours. Status drops the caption as soon as
+  `coveredFrom` is not later than that start (`apps/web/pages/status/history.ts` line 18). Worked example, 24 h: at Thu
+  09:59Z the start is 09:00Z minus 23 hours, Wed 10:00Z, still before the floor. At Thu 10:00Z it is 10:00Z minus 23 hours,
+  Wed 11:00Z, after the floor. Going back 24 buckets would give 11:00Z. Staged: the 24 h request of run 1, at 14:34:28Z,
+  answered `since` 2026-12-15T15:00:00.000Z, not 14:00Z. The published image's own `windowBounds`, evaluated for every second
+  against the floor 10:33:18.090Z:
+
+  | Window | Bucket | First request without the caption | The window start then | The window start one second earlier |
+  |---|---|---|---|---|
+  | 6h | 15 min | Wed 16:30:00Z | Wed 10:45Z | Wed 10:30Z, before the floor |
+  | 12h | 30 min | Wed 22:30:00Z | Wed 11:00Z | Wed 10:30Z, before the floor |
+  | 24h | 1 h | Thu 10:00:00Z | Wed 11:00Z | Wed 10:00Z, before the floor |
+
 - **7 d stays partial** until the weekly rollups (B1) ship: the journal keeps about 30 hours. It first reads "since Wed
   12:33". From about Thu 18:00 (16:00Z), evictions reach the floor and its date moves forward with the oldest kept request.
 - **24 h needs the journal to hold 24 hours.** It held 29.4 hours at 14:20Z, with 34,425 requests in the last 24 hours. The
@@ -153,23 +187,30 @@ cards' weekly figures come from the usage report as before. Status only stops co
 The operator tells the four dev workers, merges through the owner gate and announces the roll. Before the merge, read
 production's floor (`raw_floor` of the `account` row in `status_coverage`, read-only) and the configuration revision. Then:
 1. Flux reconciles and rolls the router. **First wait until the Deployment carries this change.** Until Flux applies it,
-   `rollout status` reports deploy 6's finished rollout as a success. Poll every 10 s, for at most 10 minutes, until the pod
-   template's `chifor.me/source-commit` is cbf55fd. Check it again after the loop: `rollout status` runs only if it matches,
-   and otherwise the block prints `TIMEOUT` and returns nonzero:
+   `rollout status` reports deploy 6's finished rollout as a success. The block polls the pod template's
+   `chifor.me/source-commit` against a wall-clock deadline and checks it once more after the loop. `rollout status` runs
+   only if it matches. Otherwise the block prints `TIMEOUT` and returns nonzero, always within 10 minutes: no new poll
+   starts after 540 s, and `timeout` ends each poll after 15 s even when the API server does not answer. `--request-timeout`
+   alone does not bound a poll, because `kubectl` retries its discovery request: against a server that never answers, one
+   `get` with `--request-timeout=10s` took 50 s. Tested at full length with a `kubectl` that hangs, and with the real one
+   against such a server: `TIMEOUT` and exit 1 after 565 s. A wrong commit gives the same after 540 s, the right one runs
+   `rollout status`, and a `rollout status` that hangs ends with 124 after 330 s:
    ```sh
    want=cbf55fdbf2f0d25674f7e361917922ddfcb4b665
+   end=$(($(date +%s) + 540))
    pinned() {
-     [ "$(kubectl --context admin@ai -n llm-router get deploy llm-router \
+     [ "$(timeout 15 kubectl --context admin@ai -n llm-router --request-timeout=10s get deploy llm-router \
        -o jsonpath='{.spec.template.metadata.annotations.chifor\.me/source-commit}')" = "$want" ]
    }
-   for i in $(seq 60); do pinned && break; sleep 10; done
+   while [ "$(date +%s)" -lt "$end" ]; do pinned && break; sleep 10; done
    if pinned; then
-     kubectl --context admin@ai -n llm-router rollout status deploy/llm-router --timeout=300s
+     timeout 330 kubectl --context admin@ai -n llm-router --request-timeout=310s rollout status deploy/llm-router --timeout=300s
    else
-     echo "TIMEOUT: after 10 minutes the Deployment does not carry $want"; false
+     echo "TIMEOUT: in 10 minutes the Deployment did not carry $want, or the API server did not answer"; false
    fi
    ```
-   A `TIMEOUT` is a stop: Flux has not applied the change, so report it and check nothing else. **Expected gap: about 65 to
+   A `TIMEOUT` is a stop: report it and check nothing else. Any other nonzero result means the change is applied but the
+   rollout did not finish in time (124 if `kubectl` itself hung): go to the rollback triggers. **Expected gap: about 65 to
    100 s with no Ready router pod**, with the fresh snapshot. Deploy 6, which also took one, had 76 s: 25 s of volume attach,
    8 s of image pull, 28 s of snapshot and 8 s from start to Ready. Expect **start to Ready** of about 8 s, without deploy
    6's first-time DDL and import. The startup probe allows 180 s. The init log reads `Router SQLite backup and associated
@@ -179,10 +220,17 @@ production's floor (`raw_floor` of the `account` row in `status_coverage`, read-
    - `GET /admin/v1/plugins`: 57 active, none `pending` or `failed`;
    - `GET /admin/v1/config`: the revision equals the value before the roll, and all 33 routes keep `trackingSince`
      (2026-12-14T19:26:07.560Z);
-   - the log: no `*.failed` storage line. One `journal.rollup_failed` with step `interrupted` means the old pod was killed;
-   - the floor equals the value before the roll, or is the next full hour after an unclean stop; `user_version` 9, 23 tables;
+   - how the old pod stopped: after a clean stop the floor equals the value before the roll. After an unclean one it is the
+     next full hour, and the new pod logged the one expected `journal.rollup_failed` (below);
+   - the log: no other `*.failed` storage line. `user_version` 9, 23 tables;
    - dev-worker-3's checks, as in Staging: the two flagged windows, the two refusals, the flagless 24 h without
-     `coveredFrom`, and the two bundle strings. Status reads "since Wed 12:33" on 24 h.
+     `coveredFrom`, and the two bundle strings. Status reads "since Wed 12:33" on 24 h;
+   - the covered count, while the 24 h answer has a `coveredFrom` later than its `since`: the flagless total minus the flagged
+     one equals the kept requests that started in between. Count them read-only in the pod's database, with the two values
+     from the answer: `SELECT count(*) FROM trajectories WHERE started_at >= <since> AND started_at < <coveredFrom>`. Staging
+     had 33,327 − 8,494 = 24,833 in run 1 and 34,847 − 10,014 = 24,833 in run 6, and production holds exactly 24,833
+     requests for those two times. Read the two answers and the count back to back: live requests that arrive in between
+     shift the difference by a few.
 3. `validate-live`: the failing checks must be deploy 5's set (codex text, codex stream, codex tool call), or a subset.
    Deploy 6 did not run it.
 4. Watch for 10 minutes: restarts, journal writes, routed traffic on the accounts that were serving, and `df /data`.
@@ -190,15 +238,31 @@ production's floor (`raw_floor` of the `account` row in `status_coverage`, read-
 **Rollback triggers.** Roll back (below) on any one of these:
 - the init container fails, the router container restarts before its first `/ready`, fewer than 57 plugins are active, or
   any plugin is `failed` or `pending`;
-- a `*.failed` storage line other than `journal.rollup_failed`, or a journal write error; routes without `trackingSince`, or
-  a configuration revision after the start that is not the value before the roll;
-- `GET /admin/v1/usage` or the Status reads failing, the flagless `stats` answer carrying `coveredFrom`, or its figures
-  dropping to the covered count;
+- a `*.failed` storage line (`journal.rollup_failed` has its own rule below) or a journal write error; routes without
+  `trackingSince`, or a configuration revision after the start that is not the value before the roll;
+- `GET /admin/v1/usage` or the Status reads failing, or the flagless `stats` answer carrying `coveredFrom`;
+- **the flagged total still counts requests from before the floor.** Judge it only when both hold: the flagged answer's
+  `coveredFrom` is a number later than its `since`, and the journal still keeps requests that started between the two
+  (the count in step 2). Then the flagged total must be lower than the flagless one by that count. If it is not, one side is
+  wrong. The flagged side is the one this release changes: `readStats` clips only that path
+  (`packages/adapters/sqlite/stats.mjs` lines 161 and 189), so a flagged total that includes the older requests means the
+  clip failed, and Status presents unverified figures as covered. A flagless total that has lost them would mean the clip
+  reached the callers that did not ask for it, which is a trigger too;
 - the `validate-live` failing set is not equal to deploy 5's, and not a subset of it;
 - routed traffic errors on accounts that were serving before the roll.
 
-A floor that moved, "since Wed 12:33" on the Status page, or **History incomplete** after an unclean stop are **not** rollback
-triggers: they are the expected readings above. A rollback hides them but does not restore any history.
+**Equal totals are not a trigger by themselves.** They are right when `coveredFrom` is null (after an unclean stop the
+answer is unclipped on purpose), when `coveredFrom` is not later than `since` (every window once its time above has passed),
+and when the journal keeps no request between the two.
+
+**`journal.rollup_failed`.** Exactly one is expected, and only after an unclean stop: step `interrupted`, logged once as the
+new pod starts, with the floor on the next full hour. Anything else is a failure to investigate before the roll is called
+done: a second one, `interrupted` after a clean stop, or any other step (`projection`, `maintenance`, `read`, `recording`,
+`expiry`, `capacity`). Stop and report it with its step and time. `recording` also moves the floor, because a request was
+not recorded.
+
+**Expected readings, not rollback triggers:** "since Wed 12:33" on Status until the times above, and after an unclean stop the
+floor on the next full hour with **History incomplete** until then. A rollback hides them but does not restore any history.
 
 ## Rollback
 
@@ -209,8 +273,22 @@ Revert this change. That restores:
 - the `chifor.me/release` annotation `router-0.1.0-20261216-main-a0de901`;
 - the backup label `pre-status-rollups-20261216`, whose snapshot is complete, so the init container only verifies it.
 
-After the revert merges, run Rollout step 1's block with `want=a0de90131f6ad13aa43aa97bb364c925800842a5`: `rollout status`
-runs only once the Deployment carries the revert, and a `TIMEOUT` returns nonzero.
+After the revert merges, run Rollout step 1's block for the previous commit. Only `want` differs, and the deadlines are the
+same:
+```sh
+want=a0de90131f6ad13aa43aa97bb364c925800842a5
+end=$(($(date +%s) + 540))
+pinned() {
+  [ "$(timeout 15 kubectl --context admin@ai -n llm-router --request-timeout=10s get deploy llm-router \
+    -o jsonpath='{.spec.template.metadata.annotations.chifor\.me/source-commit}')" = "$want" ]
+}
+while [ "$(date +%s)" -lt "$end" ]; do pinned && break; sleep 10; done
+if pinned; then
+  timeout 330 kubectl --context admin@ai -n llm-router --request-timeout=310s rollout status deploy/llm-router --timeout=300s
+else
+  echo "TIMEOUT: in 10 minutes the Deployment did not carry $want, or the API server did not answer"; false
+fi
+```
 
 No data step (staged, runs 2 and 4). Both images use the same tables, claims and floor, so no import or gap follows. The
 previous image ignores `coveredOnly=1`. A tab that still has the new page then shows **History incomplete** on 7 d and its
