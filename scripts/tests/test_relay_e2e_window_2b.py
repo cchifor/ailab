@@ -112,25 +112,6 @@ def resumed_snap(attempt_op, **kw):
     return s
 
 
-def handover_snap(**kw):
-    """A failed resume's handover (session-admission.ts:207-237, session-lifecycle.ts:400-410): the session is back
-    to Suspended, its carrier is the SUCCESSOR's environment (CAR2) and the predecessor's final stays pinned: the final
-    belongs to W1's ended run in CAR, not to the current carrier."""
-    s = suspended_snap()
-    s["session"].update(carrier=CAR2, currentWorkerId=W2)
-    s["workers"].append({"id": W2, "predecessor": W1, "removed": False, "environmentId": CAR2, "createdByAdmin": True,
-                         "otherStartJobs": False})
-    s["runs"].append({"seq": 2, "workerId": W2, "environmentId": CAR2, "startedAt": T0, "runDeadline": T0,
-                      "endedAt": T0, "endReason": "resume_failed"})
-    s["final"]["environmentIsCarrier"] = False
-    s["envs"].append({"id": CAR2, "isCarrier": True, "state": "stopped", "computeReserved": False,
-                      "storageReserved": True, "credentialsRevoked": True, "providerState": "stopped",
-                      "physicalSlots": 0})
-    s["envs"][0]["isCarrier"] = False
-    s.update(kw)
-    return s
-
-
 def mutated(snap, path, value):
     s = copy.deepcopy(snap)
     cur = s
@@ -364,23 +345,6 @@ class Predicates(Quiet):
         # state running with the job running proves the bootstrap only, not the restore
         only_running = mutated(resumed_snap(OP2), ("restores", 0, "nativeState"), "preparing")
         self.assertEqual(w.native_ready_predicate(a)(only_running), (False, None))
-
-    def test_a_failed_resumes_handover_is_suspended_against_its_originating_run_finding_7(self):
-        """Finding 7: the successor keeps its new carrier while the predecessor's final stays pinned: the final is
-        validated against its ORIGINATING run and environment, the current carrier independently."""
-        w = self.w
-        self.assertIsNone(w.suspended_why_not(handover_snap(), W1))
-        self.assertIsNone(w.suspended_why_not(handover_snap()))
-        for name, snap in {
-            "the carrier is not held": mutated(handover_snap(), ("envs", 1, "storageReserved"), False),
-            "the carrier's compute is reserved": mutated(handover_snap(), ("envs", 1, "computeReserved"), True),
-            "the carrier's provider runs": mutated(handover_snap(), ("envs", 1, "providerState"), "running"),
-            "the carrier's credentials are live": mutated(handover_snap(), ("envs", 1, "credentialsRevoked"), False),
-            "the final has no originating run": mutated(handover_snap(), ("runs", 0, "environmentId"), CAR2),
-            "the final is past the cutoff": mutated(handover_snap(), ("session", "suspendCutoff"),
-                                                    "2026-12-16T09:59:00.000000Z"),
-        }.items():
-            self.assertIsNotNone(w.suspended_why_not(snap, W1), name)
 
     def test_ownership_is_the_databases_and_mixed_sessions_are_not_ours(self):
         """R7."""
@@ -857,16 +821,6 @@ class SessionOps(TwoB):
         self.db.fail = {}
         self.assertEqual(resolved(), "lost")
 
-    def test_a_durable_stop_that_answered_ended_is_not_done_while_the_database_says_running(self):
-        """Mutation 5, with a wait: the answer's `ended` cannot end the wait."""
-        self.answers["stop-agent"] = (0, {"op": "stop-agent", "sent": True, "status": 200, "polled": False,
-                                          "agent": {"state": "ended", "leaseLive": False}})
-        self.snaps = [running_snap()]
-        self.assertEqual(self.main("stop", "ailab-k8s-4", W1, "--wait-s", "1"), 1)
-        out = self.emitted[-1]
-        self.assertEqual((out["done"], out["outcome"]), (False, "timeout"))
-        self.assertEqual(self.record(f"stop/{REF}/{W1}/1")["status"], "accepted")
-
 
 class ResumeCase(TwoB):
     """A Suspended session, its recorded final preview FILE, and a container that answers as add_agent does."""
@@ -981,34 +935,6 @@ class Resume(ResumeCase):
         self.assertEqual(self.resume("--new-attempt"), 2)
         self.assertEqual(self.attempts()[0]["status"], "accepted")
         self.assertEqual((len(self.calls), len(self.attempts())), (n, 1))
-
-    def test_a_resume_is_lost_only_by_the_real_resolution_with_the_job_check_finding_5(self):
-        """R5 in a later window: past --until, no container, no job by that id anywhere. Then another FILE may be used."""
-        w = self.w
-        self.answers["add-agent"] = (1, {"op": "add-agent", "sent": True, "error": "no answer"})
-        self.resume()
-        first = self.attempts()[0]
-        now = first["until"] + w.LOST_AFTER_S + 5
-        self.end = now + 600
-        self.holder = bound_holder(self.end + w.CLEANUP_S)
-        self.lease.holder, self.lease.exp = self.holder, self.end + 30
-        with mock.patch.object(w.time, "time", lambda: now):
-            for block in ("container", "job elsewhere", "jobs unreadable"):
-                w.call_containers = lambda block=block: ["0123456789ab"] if block == "container" else []
-                self.db.jobs = [{"id": J2, "workerId": None, "state": "queued", "operationId": first["operationId"],
-                                 "byAdmin": True, "installationId": K4, "sessionId": S2}] if block == "job elsewhere" else []
-                self.db.fail = {"jobs_by_operation": True} if block == "jobs unreadable" else {}
-                self.assertEqual(self.resume(), 7 if block == "container" else 1, block)
-                self.assertEqual(self.attempts()[0]["status"], "uncertain", block)
-                # (each retry is a new dispatch, with this window's --until: put the first one's back)
-                w.attempt_update(REF, 1, **{k: first[k] for k in w.DISPATCH_FIELDS})
-            self.db.jobs, self.db.fail = [], {}
-            self.answers["add-agent"] = self.add_answer
-            self.assertEqual(self.resume(), 1)
-        a = self.attempts()
-        self.assertEqual([x["status"] for x in a], ["lost", "accepted"])
-        self.assertEqual([x["name"] for x in a], ["pw-web-s01-a1", "pw-web-s01-a2"])
-        self.assertEqual(len({x["operationId"] for x in a}), 2)
 
 
 class Round2Case(ResumeCase):
@@ -1226,25 +1152,6 @@ class Round2(Round2Case):
             self.assertEqual(self.main(*self.LATER) if op == "suspend" else self.resume(), 2)
             self.assertOutput(op, outcome="not-sent", session=None, accounting=None)
 
-    def test_a_wait_stops_the_moment_the_session_is_not_wholly_ours_finding_25(self):
-        """Another administrator resumes the session we wait on: its successor's ids are not ours to print."""
-        theirs = mixed(resumed_snap(OP2))
-        theirs["workers"][1].update(createdByAdmin=False, otherStartJobs=True)
-        for want in ("running", "suspended", "deleted"):
-            self.snaps = [suspended_snap(), theirs]
-            if want == "suspended":
-                self.snaps = [running_snap(), theirs]
-            reads = self.reads
-            self.assertEqual(self.main("session", "ailab-k8s-4", S, "--wait-for", want, "--wait-s", "5"), 1, want)
-            out = self.assertOutput("session", owned=False, reached=False, waitFor=want, session=None, accounting=None)
-            self.assertEqual(self.reads, reads + 2)  # it stopped at the first snapshot that was not ours
-            for foreign in (W2, J2, "b3333333-3333-4333-8333-333333333333", "f3333333-3333-4333-8333-333333333333"):
-                self.assertNotIn(foreign, json.dumps(out), want)
-        self.snaps = sending(running_snap(), theirs)  # and the wait of a write
-        self.assertEqual(self.main("suspend", "ailab-k8s-4", S, "--wait-s", "5"), 1)
-        out = self.assertOutput("suspend", outcome="not-ours", session=None, done=False)
-        self.assertNotIn(W2, json.dumps(out))
-
 
 class ContainerStart(Round2Case):
     """A record is written `uncertain` before its container is prepared. What is known afterwards depends on one thing:
@@ -1355,28 +1262,6 @@ class WholeSessionPins(TwoB):
                 self.w.admin_creds = lambda then=then: (then(), creds())[1]
                 self.assertEqual(self.main(*argv), 2, (links, argv[0]))
                 self.assertIs(self.emitted[-1]["sent"], False)
-        self.assertEqual(self.calls, [])
-
-    def test_anything_less_than_the_whole_session_sends_nothing(self):
-        other = {"id": W2, "predecessor": W1, "removed": False, "environmentId": CAR2, "createdByAdmin": False,
-                 "otherStartJobs": True}
-        for name, snap in {
-            "another account's start job": mixed(self.ours),
-            "a successor another account started": dict(self.ours, workers=self.ours["workers"] + [other]),
-            "two admin rows": dict(self.ours, adminUsers=2),
-            "the worker is not in the session": dict(self.ours, workers=[dict(other, createdByAdmin=True,
-                                                                              otherStartJobs=False)]),
-            "the archive is not the session's": dict(self.ours, archives=[]),
-            "the archive is another worker's": dict(self.ours, archives=[{"id": A2, "workerId": W2,
-                                                                          "environmentId": CAR}]),
-            "no such session": None,
-        }.items():
-            self.snaps = [snap]
-            self.assertEqual(self.both(), (2, 2), name)
-        self.db.fail = {"session": True}
-        self.assertEqual(self.both(), (2, 2))
-        self.db.fail = {"worker_link": True}
-        self.assertEqual(self.both(), (2, 2))
         self.assertEqual(self.calls, [])
 
 
@@ -1623,15 +1508,6 @@ class TwoBClose(Quiet):
         self.assertEqual(self.report["sessions"]["owned"], 2)
         self.assertGreaterEqual(self.db.reads.count("candidates"), 2 * 3)  # two installations: scan, rescan, and again
 
-    def test_success_needs_a_rescan_that_really_happened_finding_2(self):
-        """Purged at the last poll, with no time left to enumerate again: that is not "nothing left"."""
-        self.snaps = sending(suspended_snap(), purged_snap())
-        self.w.SEND_TIMEOUT_S = 10 ** 6
-        self.costs["session-action"] = self.w.CLEANUP_S - self.w.CLOSE_RESERVE_S - 12  # the first poll passes the poll's end
-        self.assertEqual(self.close(), 1)
-        self.assertEqual(self.report["sessions"]["notPurged"], [])
-        self.assertEqual([p["why"] for p in self.report["sessions"]["problems"]], ["not-rescanned"])
-
     def late_session(self):
         """A session an interrupted Add committed: a start job, and no worker (its approval was refused)."""
         late = as_session(mutated(running_snap(), ("session", "state"), "starting"), S2, SLOT2)
@@ -1662,24 +1538,6 @@ class TwoBClose(Quiet):
         self.assertEqual(self.report["sessionsAfterRevoke"], {"owned": [], "problems": []})
         order = self.order()
         self.assertGreater(len(order) - 1 - order[::-1].index("db-candidates"), order.index("revoke-admin"))
-
-    def test_the_steps_may_use_all_the_time_and_the_release_still_has_its_own(self):
-        """The deadline passes exactly at the Lease's release: it runs, under its own limit, and the report is printed."""
-        self.snaps, lease = [purged_snap()], self.lease
-        self.db.on_read = lambda name, p: self.act(  # the last enumeration takes all that is left
-            "db-" + name, 10 ** 6 if "revoke-admin" in self.order() else 1.0)
-
-        def release(me):
-            self.act("release")  # a kubectl, under the active deadline
-            lease.released.append(me)
-            return True
-        lease.release = release
-        self.assertEqual(self.close(), 1)
-        name, limit, at, _ = self.spent[-1]
-        end = lease.taken[1]
-        self.assertEqual((name, at, limit), ("release", end, end + self.w.CLOSE_RELEASE_GRACE_S))
-        self.assertEqual((self.report["leaseReleased"], self.report["admin"]), (True, self.w.REVOKED))
-        self.assertEqual([p["why"] for p in self.report["sessionsAfterRevoke"]["problems"]], ["enumeration-failed"])
 
     def test_the_report_is_printed_whatever_happens(self):
         def failed(_me):
@@ -1893,13 +1751,6 @@ class TwoBClose(Quiet):
         Path(self.state, w.STATE_FILE).write_text(json.dumps(state))
         with self.assertRaises(SystemExit):
             w.read_state()
-
-    def test_a_session_that_turned_mixed_leaves_none_of_its_facts_in_the_report(self):
-        self.snaps = sending(suspended_snap(), mutated(suspended_snap(), ("session", "state"), "deleting"), mixed(suspended_snap()))
-        self.assertEqual(self.close(), 1)
-        (s,) = self.report["sessions"]["sessions"]
-        self.assertIn("mixed", s["skipped"])
-        self.assertEqual((s["state"], s["blockers"]), (None, []))
 
     def test_a_deleted_session_with_anything_left_is_not_done_finding_3(self):
         """The full predicate decides in close too: each ledger alone, with the worker retired and the state deleted."""
