@@ -10,7 +10,7 @@ closes. The password alone grants nothing: the identity holds no membership at r
 
 OPs (the allowlist; nothing else is reachable). The installation, channel and agent name are pinned here:
     me                                  the signed-in actor (must be admin, under EXPECTED_NAME)
-    add-agent CLUSTER --operation-id UUID [--slot N] [--restore-from WORKER]
+    add-agent CLUSTER --operation-id UUID --until EPOCH [--slot N] [--restore-from WORKER]
                                         POST /api/clusters/INSTALLATION/agents {AGENT_NAME, CHANNEL}, then poll the
                                         installation's start jobs (one session) until that job is running, failed
                                         or cancelled, or --wait-s passes. With --slot N (1..4) the agent is
@@ -60,7 +60,7 @@ OPs (the allowlist; nothing else is reachable). The installation, channel and ag
                                         DOWNLOAD_MIN_START_S left after sign-in and the listing nothing is requested.
                                         Any failure deletes the file. Output: ids, byte counts, the file's sha256 and
                                         the outcome; never the URL, a cookie or content
-    stop-agent CLUSTER WORKER --operation-id UUID [--wait-s N]
+    stop-agent CLUSTER WORKER --operation-id UUID --until EPOCH [--wait-s N]
                                         POST /api/clusters/agents/WORKER/stop {operationId}: the console's
                                         Agents > More > Stop (v0.22.2 web/src/clusters/clusters-api.ts clusterAgentAction
                                         -> server/workers/clusters/routes.ts "stop" -> lifecycle.ts clusterAgentAction
@@ -73,8 +73,9 @@ OPs (the allowlist; nothing else is reachable). The installation, channel and ag
                                         agent list until it is ended (terminated or deleted) or --wait-s passes, and
                                         reports the state, lease expiry and whether the lease is still live
 Acceptance 2a (Relay v0.24.0; relay-e2e-window.py checks the window, the worker's and archive's ownership in the hub
-database and the Lease before it starts any of these; every write takes --until EPOCH, the window's deadline, and is
-not sent at or after it):
+database and the Lease before it starts any of these, under its workstation lock; every WRITE_OPS op, add-agent and
+stop-agent included, REQUIRES --until EPOCH, the window's deadline less WRITE_MARGIN_S, and nothing is sent at or
+after it: the check runs immediately before the HTTP write, after any read the op makes first):
     add-agent ... [--capture-interval-s N] [--restore-from WORKER --restore-archive ID --restore-sha256 HEX
                --restore-omissions HEX --restore-mode native|files-only --preview-digest HEX]
                                         captureIntervalSeconds N (900..2147483647, packages/contracts/worker-archive.ts:9).
@@ -96,8 +97,10 @@ not sent at or after it):
     remove-agent CLUSTER WORKER --operation-id UUID --until EPOCH
                                         POST /api/clusters/agents/WORKER/remove {operationId} (routes.ts:648); the window
                                         confirms the deletion from the database
-Every value printed is whitelisted AND checked for its shape (ids, enums, times, sizes, digests); a refused answer is
-reduced to its code, and only a code the hub is known to send (HUB_CODES). No op prints a message, URL or token.
+Every value printed is whitelisted AND checked for its shape (ids, enums, times, sizes, digests); a free-form
+identifier (a session id or path component, a name, a failure code) is also refused when it is credential-shaped.
+A refused answer of ANY op (revise, saved-work and download-archive included) is reduced to its code when the v0.24.0
+source sends it (HUB_CODES), else {"code": "unknown", "status": N}. No op prints a message, URL or token.
 CLUSTER is a name in INSTALLATIONS; nothing else is accepted.
 
 Unlike relay-admin-call.py (relay-operator), this identity DOES approve a grant: Add agent records the person who
@@ -157,19 +160,83 @@ RESTORE_REFUSALS = ("restore_source_running", "restore_source_starting", "restor
                      "restore_source_not_found",
                      # v0.24.0 agent-archives/restore-selection.ts checkSelectionApproval: an explicit selection
                      "restore_capture_unavailable", "restore_capture_changed", "restore_incompatible")
-# The codes the v0.24.0 routes these ops reach send (server/auth.ts, errors.ts, workers/clusters/start-jobs.ts,
-# lifecycle.ts, workers/service.ts, agent-archives/{admin,controls,pins,restore-selection,service}.ts). A refused
-# answer prints its code only when it is one of these; anything else reads "unrecognized", never the value.
+# Every error code the v0.24.0 server source (server/**/*.ts at 7f3b7dbc, tests excluded) throws or sets: the code
+# argument of HttpError, TemporarilyUnavailable and requireValue (and their defaults REQUEST_FAILED, NOT_FOUND), of the
+# conflict()-style helpers, RateLimited's rate_limited, and the revise preview's blocking and warning rows. A refused
+# answer of ANY op prints its code only when it is one of these, and otherwise {"code": "unknown", "status": N}: no
+# message, error text or detail the hub sends is ever printed.
 HUB_CODES = frozenset({
-    "FORBIDDEN", "UNAUTHENTICATED", "ORIGIN_DENIED", "REQUEST_FAILED", "rate_limited", "not_found",
-    "invalid_request", "operation_conflict", "operation_reused", "revision_conflict", "grant_revoked",
-    "grant_unavailable", "kill_switch", "installation_revoked", "worker_conflict", "worker_exists", "worker_limit",
-    "budget_exhausted", "deadline_reached",
-    "slot_not_found", "slot_busy", "slot_disabled", "no_slot_with_access", "slot_access_changed",
-    "slot_access_differs", "template_not_available", "cluster_paused", "cluster_not_ready",
-    "router_lifetime_ceiling", "definition_not_applied", "slot_enabled", *RESTORE_REFUSALS,
-    "capture_unsupported", "capture_not_running", "capture_ending", "capture_busy", "archives_unavailable",
-    "archive_not_found", "archive_system_pin", "archive_pinned",
+    "CHANGED", "CLAIMED", "EMAIL_UNVERIFIED", "ERR_GATE_SELFTEST_OUTPUT", "EVENT_GAP", "FEATURE_UNAVAILABLE",
+    "FORBIDDEN", "NOT_FOUND", "NOT_OPEN", "ORIGIN_DENIED", "PLUGIN_UNAVAILABLE", "REQUEST_FAILED",
+    "ROUTER_UNAVAILABLE", "SLOW_DOWN", "UNAUTHENTICATED", "UNAVAILABLE", "USER_CHANGED", "action_not_granted",
+    "activation_required", "activity_access_changed", "activity_busy", "activity_count_overflow",
+    "activity_timeout", "agent_config_stale", "agent_upgrade_required", "approver_invalid",
+    "archive_authority_refused", "archive_body_deadline", "archive_chunk_length", "archive_invalid_request",
+    "archive_not_found", "archive_pinned", "archive_public_path", "archive_recovery_required",
+    "archive_recovery_unsupported", "archive_size_cap", "archive_system_pin", "archive_unavailable",
+    "archives_unavailable", "authority_expired", "authority_unavailable", "bootstrap_binding_mismatch",
+    "bootstrap_evidence_refused", "bootstrap_evidence_unavailable", "bootstrap_exists", "bootstrap_revoked",
+    "bootstrap_unavailable", "budget_exhausted", "budget_unavailable", "build_cancelled", "bus_off",
+    "bus_read_timeout", "cancelled", "candidate_challenge_expired", "capture_busy", "capture_ending",
+    "capture_not_requested", "capture_not_running", "capture_unsupported", "changed", "check_in_progress",
+    "claim_limit", "claim_rate", "claim_role", "claim_tenant", "cluster_binding_mismatch",
+    "cluster_binding_superseded", "cluster_liveness_failed", "cluster_not_ready", "cluster_paused",
+    "cluster_release_unavailable", "cluster_router_refusal_unrecorded", "cluster_router_sweep_stalled",
+    "cluster_start_job_failed", "connect_code_required", "connect_policy_limits_required", "connect_quota",
+    "copy_failed", "counter_replayed", "creation_policy_exhausted", "creation_policy_expiry",
+    "creation_policy_invalid", "creation_policy_unavailable", "deadline_reached", "definition_draining",
+    "definition_not_applied", "digest_mismatch", "digest_unknown", "disclosure_required", "drain_conflict",
+    "durable_start_unavailable", "enrollment_consumed", "epoch_exhausted", "escrow_conflict", "fence_mismatch",
+    "fence_required", "git_failed", "git_not_allowed", "git_unavailable", "grant_revoked", "grant_unavailable",
+    "harness_change", "harness_unavailable", "import_failed", "incarnation_mismatch", "incarnation_reused",
+    "inference_binding_refused", "inference_meter_unavailable", "installation_authority_lost",
+    "installation_exists", "installation_revoked", "installation_unauthenticated", "instructions_runtime_required",
+    "instructions_unavailable", "internal_unavailable", "invalid_cursor", "invalid_public_key", "invalid_request",
+    "invalid_response", "invalid_session_period", "job_cancelled", "kill_switch", "label_reserved", "label_taken",
+    "lease_expired", "lease_unavailable", "lifetime_needs_renderer_5", "lifetime_reached",
+    "management_credential_invalid", "management_scope_denied", "management_worker_limit", "name_reserved",
+    "name_taken", "needs_click", "network_change_needs_drain", "no_recipients", "no_slot_with_access", "not_found",
+    "nothing_to_retry", "nothing_to_revert", "operation_binding_mismatch", "operation_conflict",
+    "operation_mismatch", "operation_reused", "operations_unsettled", "origin_denied", "owner_not_member",
+    "pairing_not_found", "pod_failed", "policy_changed", "pool_binding_stale", "pool_revision_invalid",
+    "pool_revision_not_additive", "pool_revision_not_resize", "pool_revision_not_revised", "predecessor_limit",
+    "private_probe_unconfigured", "profile_changed", "protected_bootstrap_required", "provenance_bootstrap_held",
+    "provider_identity_mismatch", "provider_response_invalid", "provider_unavailable", "provider_unsupported",
+    "proxy_roll", "public_suffix_list_unavailable", "queued_starts_retry", "quota_exceeded", "rate_limited",
+    "recipient_unavailable", "recovery_generation_unavailable", "recovery_required", "relay_environment_host",
+    "release_changed", "release_downgrade", "remote_conflict", "remote_denied", "remote_missing",
+    "remote_unavailable", "render_failed", "renderer_capped_by_pairing_tool", "renderer_downgrade",
+    "renderer_unavailable", "renderer_upgrade_path", "reply_unavailable", "request_approved", "request_exists",
+    "request_expired", "request_state", "rerender_failed", "restore_capacity", "restore_capture_changed",
+    "restore_capture_unavailable", "restore_incompatible", "restore_invalid_request", "restore_nothing_saved",
+    "restore_source_not_found", "restore_source_running", "restore_source_starting", "resume_in_progress",
+    "retained_purge_unavailable", "retained_replacement_unavailable", "retained_stop_required",
+    "retained_transfer_unsupported", "retry_limit", "retry_unsettled", "reveal_unavailable", "revert_tool_applied",
+    "revert_unavailable", "revision_conflict", "revision_not_verified", "revision_unchanged", "revoked",
+    "router_grant_denied", "router_key_budget", "router_key_budget_unknown", "router_key_budget_unread",
+    "router_key_capacity", "router_key_capacity_exceeded", "router_key_limit", "router_lifetime_ceiling",
+    "router_unavailable", "runtime_digest_without_image", "runtime_hub_ca_mismatch", "runtime_hub_mismatch",
+    "runtime_original_unavailable", "runtime_unavailable", "scope_changed", "search_disabled", "search_failed",
+    "search_not_allowed", "search_timeout", "search_unavailable", "session_admission_conflict",
+    "session_cap_increase_forbidden", "session_purge_required", "session_replacement_unavailable",
+    "session_worker_mismatch", "slot_access_changed", "slot_access_differs", "slot_busy", "slot_disabled",
+    "slot_egress_required", "slot_egress_unavailable", "slot_enabled", "slot_mismatch", "slot_not_found",
+    "slots_not_empty", "slow_down", "stale_challenge", "stale_incarnation", "team_needs_project",
+    "template_archived", "template_available", "template_exists", "template_invalid", "template_limit",
+    "template_not_available", "template_pin_missing", "template_seeded", "template_too_large",
+    "too_many_recipients", "tool_unauthenticated", "unauthenticated", "unavailable", "unsupported",
+    "unsupported_media_type", "view_required", "vm_phase_unavailable", "vm_trial_unavailable",
+    "worker_access_target_changed", "worker_access_unavailable", "worker_accounting_invariant",
+    "worker_budget_authority_unavailable", "worker_budget_ledger_unavailable", "worker_budget_observer_unavailable",
+    "worker_candidate_pending", "worker_candidate_unavailable", "worker_conflict", "worker_exists",
+    "worker_inference_unavailable", "worker_instructions_unavailable", "worker_limit",
+    "worker_ordinary_canary_request_invalid", "worker_ordinary_canary_unavailable", "worker_profile_unavailable",
+    "worker_provenance_authority_unavailable", "worker_provenance_unavailable", "worker_qualification_unavailable",
+    "worker_runtime_sessions_unavailable", "worker_session_authority_unavailable",
+    "worker_source_authority_unavailable", "worker_source_unavailable", "worker_unavailable",
+    "worker_vm_qualification_unavailable", "worker_vm_source_unavailable", "workspace_accounting_unavailable",
+    "workspace_ledger_conflict", "workspace_ledger_invalid", "workspace_ledger_unavailable", "workspace_name",
+    "workspace_required",
 })
 CAPTURE_INTERVAL = (900, 2_147_483_647)  # v0.24.0 packages/contracts/worker-archive.ts:9 CaptureIntervalSeconds
 RESTORE_MODES = ("native", "files-only")  # v0.24.0 packages/contracts/clusters.ts:837
@@ -194,12 +261,23 @@ FAILURE_CODE_RE = re.compile(r"^[a-z-]{1,32}$")  # agent_archives.failure_code's
 JOB_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
 NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 SLOT_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
-# Withheld from any free text this tool forwards (a sign-in failure, an exception): URLs, bearer and key=value
-# credentials (`Authorization: Bearer X`, `"access_token": "X"` too), and long opaque runs.
-UNSAFE_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S*"
+# Withheld from any free text this tool forwards (a sign-in failure, an exception): the WHOLE value of a Cookie,
+# Set-Cookie or Authorization header (to the end of the line), URLs, bearer and key=value credentials
+# (`"access_token": "X"` too), and long opaque runs.
+UNSAFE_RE = re.compile(r"\b(?:set-cookie|cookie|proxy-authorization|authorization)\b[\"']?\s*[:=][^\r\n]*"
+                       r"|[A-Za-z][A-Za-z0-9+.-]*://\S*"
                        r"|[^\s=&;,'\"]*(?:token|cookie|session|secret|passw|key|auth|code|state|sig)[^\s=&;,'\"]*"
                        r"[\"']?\s*[=:]\s*[\"']?(?:(?:bearer|basic)\s+)?[^\s&;,'\"]+"
                        r"|\b(?:bearer|basic)\s+\S+|[A-Za-z0-9_+-]{40,}={0,2}", re.I)
+# A value the hub's own format admits can still be a credential (an ArchiveRecovery.sessionId of `ghp_` and 36
+# characters matches its [a-zA-Z0-9_-]{1,128}): every free-form identifier this tool prints (session ids and path
+# components, agent and slot names, failure codes) is refused when it carries a known token prefix or an opaque run
+# (20+ letters and digits mixing upper case, lower case and digits, or any 40+). UUIDs, hex digests, dates, Pi's
+# session file names and slot names have neither.
+SECRET_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9])(?:gh[pousr]_|github_pat_|glpat-|gldt-|glrt-|xox[abeprs]-|xapp-|sk-|"
+                              r"sk_(?:live|test)_|[pr]k_(?:live|test)_|AKIA|ASIA|AIza|ya29\.|npm_|pypi-|hf_|"
+                              r"dop_v1_|shp(?:at|ca|pa|ss)_|eyJ)[A-Za-z0-9_.+/=-]{8,}")
+OPAQUE_RUN_RE = re.compile(r"[A-Za-z0-9]{20,}")
 OUT_DIR = "/out"  # download-archive's only writable path: relay-e2e-window.py mounts a fresh empty directory here
 DOWNLOAD_PART = "archive.part"  # relay-e2e-window.py ARCHIVE_PART
 DOWNLOAD_CHUNK = 1 << 20  # one read, and the most one inflate step may produce: memory stays bounded
@@ -259,20 +337,39 @@ def _ms(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else None
 
 
+def credential_shaped(v: str) -> bool:
+    """A known token prefix, or an opaque run (SECRET_PREFIX_RE, OPAQUE_RUN_RE)."""
+    if SECRET_PREFIX_RE.search(v):
+        return True
+    return any(len(r) >= 40 or (re.search("[A-Z]", r) and re.search("[a-z]", r) and re.search("[0-9]", r))
+               for r in OPAQUE_RUN_RE.findall(v))
+
+
+def _ident(v, rx):
+    """A free-form identifier: of the hub's format rx, and not credential-shaped; else None."""
+    return v if _match(v, rx) is not None and not credential_shaped(v) else None
+
+
 def safe_text(s, limit: int = 300) -> str:
-    """Free text (a sign-in failure, an exception, the container's stderr) with URLs and credentials withheld."""
+    """Free text (a sign-in failure, an exception) with header values, URLs and credentials withheld."""
     return UNSAFE_RE.sub("<withheld>", str(s))[:limit]
 
 
-def _code(body) -> dict:
-    """A refused answer reduced to its code, and only a code HUB_CODES lists: never the body, its message or details.
-    Any other code reads "unrecognized"; none at all null."""
+def _known(c) -> str:
+    return c if isinstance(c, str) and c in HUB_CODES else "unknown"
+
+
+def _refusal(body, status) -> dict:
+    """A refused answer of any op reduced to its code, and only a code HUB_CODES lists; anything else (no code, another
+    one, no JSON body) is {"code": "unknown", "status": N}. Never the body, its message, error text or details."""
     c = body.get("code") if isinstance(body, dict) else None
-    return {"code": c if isinstance(c, str) and c in HUB_CODES else (None if c is None else "unrecognized")}
+    if _known(c) != "unknown":
+        return {"code": c}
+    return {"code": "unknown", "status": status if isinstance(status, int) and not isinstance(status, bool) else None}
 
 
-AGENT_CHECKS = {"workerId": _uuid, "grantId": _uuid, "channelId": _uuid, "name": lambda v: _match(v, NAME_RE),
-                "slot": lambda v: _match(v, SLOT_RE), "state": lambda v: _enum(v, AGENT_STATES),
+AGENT_CHECKS = {"workerId": _uuid, "grantId": _uuid, "channelId": _uuid, "name": lambda v: _ident(v, NAME_RE),
+                "slot": lambda v: _ident(v, SLOT_RE), "state": lambda v: _enum(v, AGENT_STATES),
                 "authorityWithdrawnAt": _ms, "deletedAt": _ms, "leaseExpiresAt": _ms, "absoluteExpiresAt": _ms,
                 "endReason": lambda v: _enum(v, END_REASONS),
                 "pendingOperationIds": lambda v: [x for x in v if _uuid(x)] if isinstance(v, list) else None}
@@ -290,10 +387,10 @@ def job_view(job) -> dict | None:
     f = job.get("failure")
     return {"jobId": _uuid(job.get("jobId")), "installationId": _uuid(job.get("installationId")),
             "workerId": _uuid(job.get("workerId")), "grantId": _uuid(job.get("grantId")),
-            "channelId": _uuid(job.get("channelId")), "name": _match(job.get("name"), NAME_RE),
+            "channelId": _uuid(job.get("channelId")), "name": _ident(job.get("name"), NAME_RE),
             "state": _enum(job.get("state"), JOB_STATES), "attempt": _nat(job.get("attempt")),
-            "slot": _match(job.get("slot"), SLOT_RE), "requestedSlot": _match(job.get("requestedSlot"), SLOT_RE),
-            "failure": {"code": _match(f.get("code"), JOB_CODE_RE)} if isinstance(f, dict) else None,
+            "slot": _ident(job.get("slot"), SLOT_RE), "requestedSlot": _ident(job.get("requestedSlot"), SLOT_RE),
+            "failure": {"code": _ident(f.get("code"), JOB_CODE_RE)} if isinstance(f, dict) else None,
             "createdAt": _ms(job.get("createdAt")), "updatedAt": _ms(job.get("updatedAt")),
             "templateId": _uuid(job.get("templateId"))}
 
@@ -303,7 +400,7 @@ def capture_view(o) -> dict | None:
     if not isinstance(o, dict) or not _uuid(o.get("archiveId")):
         return None
     return {"archiveId": o["archiveId"], "outcome": _enum(o.get("outcome"), CAPTURE_OUTCOMES),
-            "code": _match(o.get("code"), FAILURE_CODE_RE), "requestedAt": _match(o.get("requestedAt"), ISO_RE),
+            "code": _ident(o.get("code"), FAILURE_CODE_RE), "requestedAt": _match(o.get("requestedAt"), ISO_RE),
             "capturedAt": _match(o.get("capturedAt"), ISO_RE),
             "recoveryStatus": _enum(o.get("recoveryStatus"), RECOVERY_STATUSES), "available": _bool(o.get("available"))}
 
@@ -351,19 +448,21 @@ def _omissions(o) -> dict | None:
 
 
 def _session_path(v):
-    """ArchiveRecovery.sessionPath's own rule (harness/pi/sessions/..., .jsonl, no empty, . or .. component), and a
-    plain character set: no ':', '?', '=' or space, so no URL or credential fits."""
+    """ArchiveRecovery.sessionPath's own rule (harness/pi/sessions/..., .jsonl, no empty, . or .. component), a
+    plain character set per component (no ':', '?', '=' or space, so no URL fits) and no credential-shaped component."""
     if not isinstance(v, str) or len(v) > 4096 or not v.startswith("harness/pi/sessions/") or not v.endswith(".jsonl"):
         return None
     parts = v.split("/")
-    return v if all(PATH_PART_RE.match(p) and p not in (".", "..") for p in parts) else None
+    return v if all(_ident(p, PATH_PART_RE) and p not in (".", "..") for p in parts) else None
 
 
 def _recovery(r) -> dict | None:
+    """ArchiveRecovery (worker-archive.ts:43), checked BEFORE any view is built from it: a credential-shaped session id
+    or path component makes it None, so the selection is refused (selection_malformed) and never printed or written."""
     if not isinstance(r, dict) or set(r) != set(RECOVERY_KEYS):
         return None
     out = {"piVersion": _match(r["piVersion"], SEMVER_RE), "sessionPath": _session_path(r["sessionPath"]),
-           "sessionId": _match(r["sessionId"], SESSION_ID_RE),
+           "sessionId": _ident(r["sessionId"], SESSION_ID_RE),
            "captureKind": _enum(r["captureKind"], ("stopped", "best-effort"))}
     bad = (out["piVersion"] is None or out["captureKind"] is None
            or (r["sessionPath"] is not None and out["sessionPath"] is None)
@@ -461,9 +560,14 @@ def _late(until: float | None) -> bool:
     return until is not None and time.time() >= until
 
 
-def _send(c, out: dict, method: str, path: str, payload: dict | None = None):
-    """The one write of an op: marks it sent, never retries, and turns a failure to get an answer into an ambiguous
-    outcome (sent, no status: the request may have reached the hub). Returns (status, body), or None."""
+def _send(c, out: dict, method: str, path: str, payload: dict | None = None, until: float | None = None):
+    """The one write of an op. Immediately before it: at or after `until` (the window's deadline less the window's
+    margin, relay-e2e-window.py WRITE_MARGIN_S) nothing is sent (sent stays false), whatever reads came before. Then
+    it marks the op sent, never retries, and turns a failure to get an answer into an ambiguous outcome (sent, no
+    status: the request may have reached the hub). Returns (status, body), or None."""
+    if _late(until):
+        out["error"] = LATE
+        return None
     out["sent"] = True
     try:
         return c.api(method, path, payload)
@@ -511,7 +615,8 @@ def add_agent(c, installation: str, op_id: str, wait_s: int, slot: int | None = 
         # on this session, right before the POST (the hub re-checks it under its locks: restore-selection.ts:72).
         st, pv = c.api("GET", _restore_preview_path(installation, restore_from, restore["archiveId"]))
         if st != 200 or not isinstance(pv, dict):
-            out.update(previewStatus=st, error="the fresh restore preview failed: nothing sent", previewError=_code(pv))
+            out.update(previewStatus=st, error="the fresh restore preview failed: nothing sent",
+                       previewError=_refusal(pv, st))
             return 1, out
         fresh = preview_view(pv, installation, restore_from, restore["archiveId"], restore["mode"])
         out.update(previewStatus=st, preview=fresh)
@@ -528,16 +633,13 @@ def add_agent(c, installation: str, op_id: str, wait_s: int, slot: int | None = 
         body["restoreFrom"] = {"workerId": restore_from, "archiveId": sel["archiveId"], "sha256": sel["sha256"],
                                "acceptedOmissions": fresh["acceptedOmissions"], "mode": fresh["mode"]}
         out["restoreArchive"] = sel["archiveId"]
-    if _late(until):
-        out["error"] = LATE
-        return 1, out
-    r = _send(c, out, "POST", f"/api/clusters/{installation}/agents", body)
+    r = _send(c, out, "POST", f"/api/clusters/{installation}/agents", body, until)
     if r is None:
         return 1, out
     st, job = r
     out["status"] = st
     if st not in (200, 202) or not isinstance(job, dict) or not UUID_RE.match(str(job.get("jobId", ""))):
-        out["error"] = _code(job)
+        out["error"] = _refusal(job, st)
         if restore_from is not None:
             # A refused continue: the code is the result (409/404 restore_*); never retried here.
             out.update(failureCode=out["error"]["code"], knownRefusal=out["error"]["code"] in RESTORE_REFUSALS)
@@ -574,13 +676,13 @@ def slot_access(c, installation: str, n: int, preset: str, op_id: str) -> tuple[
                    {"operationId": str(uuid.uuid5(base, "search")), "enabled": want["search"]})
     out = {"op": "slot-access", "slot": slot, "preset": preset, "searchStatus": st1}
     if st1 != 200:
-        out["error"] = _code(s)
+        out["error"] = _refusal(s, st1)
         return 1, out
     st2, e = c.api("PUT", f"/api/clusters/{installation}/slots/{slot}/egress",
                    {"operationId": str(uuid.uuid5(base, "egress")), "mode": want["mode"], "hosts": want["hosts"]})
     out["egressStatus"] = st2
     if st2 != 200:
-        out.update(searchApplied=True, error=_code(e))
+        out.update(searchApplied=True, error=_refusal(e, st2))
         return 1, out
     return 0, out
 
@@ -607,7 +709,7 @@ def revoke_agent(c, worker: str, op_id: str) -> tuple[int, dict]:
     st, view = c.api("POST", f"/api/clusters/agents/{worker}/revoke", {"operationId": op_id})
     out = {"op": "revoke-agent", "status": st, "agent": agent_view(view)}
     if st != 200:
-        out["error"] = _code(view)
+        out["error"] = _refusal(view, st)
         return 1, out
     if not isinstance(view, dict) or view.get("workerId") != worker:
         out["error"] = "the answer is not this agent"
@@ -629,22 +731,9 @@ def _side(side) -> dict | None:
 
 
 def _coded(rows) -> list:
-    return [pick(r, ("code", "message")) for r in rows or [] if isinstance(r, dict)]
-
-
-ERROR_FIELDS = ("code", "message", "error")
-
-
-ERROR_CODE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
-
-
-def _error(body) -> dict | None:
-    """A refused answer (revise, saved-work, download-archive), reduced to its code and message: never the whole body.
-    The code must be code-shaped, and the text has URLs and credentials withheld (safe_text)."""
-    if not isinstance(body, dict):
-        return None
-    return {"code": _match(body.get("code"), ERROR_CODE_RE),
-            **{k: None if body.get(k) is None else safe_text(body[k]) for k in ("message", "error")}}
+    """The preview's warning and blocking rows, each reduced to its code (HUB_CODES, else "unknown"): never its
+    message, which is the hub's free text."""
+    return [{"code": _known(r.get("code"))} for r in rows or [] if isinstance(r, dict)]
 
 
 def preview_summary(pv: dict) -> dict:
@@ -677,7 +766,7 @@ def revise_preview(c, installation: str, release: str, max_lifetime_s: int | Non
     st, pv = c.api("GET", _preview_path(installation, release, max_lifetime_s))
     out = {"op": "revise-preview", "status": st}
     if st != 200 or not isinstance(pv, dict):
-        out["error"] = _error(pv)
+        out["error"] = _refusal(pv, st)
         return 1, out
     if pv.get("installationId") != installation:
         out["error"] = "the preview is not the pinned installation"
@@ -724,7 +813,7 @@ def revise(c, installation: str, op_id: str, release: str, expect_version: str,
     st, ans = c.api("POST", f"/api/clusters/{installation}/revision", body)
     out["reviseStatus"] = st
     if st != 200 or not isinstance(ans, dict):
-        out["error"] = _error(ans)
+        out["error"] = _refusal(ans, st)
         return 1, out
     out["approved"] = pick(ans, REVISE_ANSWER_FIELDS)
     if ans.get("installationId") != installation or ans.get("state") != "approved":
@@ -760,7 +849,7 @@ def saved_work(c, installation: str) -> tuple[int, dict]:
         path = f"/api/clusters/environments/{installation}/saved-work?limit=200" + (f"&after={after}" if after else "")
         st, page = c.api("GET", path)
         if st != 200 or not isinstance(page, dict):
-            return 1, {"op": "saved-work", "status": st, "error": _error(page)}
+            return 1, {"op": "saved-work", "status": st, "error": _refusal(page, st)}
         rows += saved_work_summary(page)
         after = page.get("next")
         if after is None:
@@ -922,9 +1011,10 @@ def _fetch(c, worker: str, archive_id: str, f, stored: int, stream: int, tar_sha
         out["status"] = st
         if st != 200:
             try:
-                out["error"] = _error(json.loads(r.read(4096)))
+                body = json.loads(r.read(4096))
             except (ValueError, OSError, http.client.HTTPException):
-                out["error"] = None
+                body = None
+            out["error"] = _refusal(body, st)
             return ("busy" if st == 429 else "refused"), 0, None, 0  # 429: the hub's two-admin download cap
         if r.headers.get_content_type() != "application/gzip":
             return "not-gzip", 0, None, 0
@@ -1023,16 +1113,13 @@ def stop_agent(c, installation: str, worker: str, op_id: str, wait_s: int,
     if st != 200 or row is None:
         out.update(status=st, error="the agent is not listed for the pinned installation, nothing sent")
         return 1, out
-    if _late(until):
-        out["error"] = LATE
-        return 1, out
-    r = _send(c, out, "POST", f"/api/clusters/agents/{worker}/stop", {"operationId": op_id})
+    r = _send(c, out, "POST", f"/api/clusters/agents/{worker}/stop", {"operationId": op_id}, until)
     if r is None:
         return 1, out
     st, view = r
     out["status"] = st
     if st != 200 or not isinstance(view, dict):
-        out["error"] = _code(view)
+        out["error"] = _refusal(view, st)
         return 1, out
     if view.get("workerId") != worker:
         out["error"] = "the answer is not this agent"
@@ -1080,16 +1167,13 @@ def capture_now(c, worker: str, archive_id: str, until: float | None) -> tuple[i
     """Capture now: ONE POST of the caller's archive id (the hub answers an id it already has with that capture's
     outcome, admin.ts:51), never retried. The output says whether it was sent and, when the hub answered, its status."""
     out = {"op": "capture-now", "workerId": worker, "archiveId": archive_id, "sent": False}
-    if _late(until):
-        out["error"] = LATE
-        return 1, out
-    r = _send(c, out, "POST", f"/api/clusters/agents/{worker}/captures", {"archiveId": archive_id})
+    r = _send(c, out, "POST", f"/api/clusters/agents/{worker}/captures", {"archiveId": archive_id}, until)
     if r is None:
         return 1, out
     st, body = r
     out["status"] = st
     if st != 200 or not isinstance(body, dict):
-        out["error"] = _code(body)
+        out["error"] = _refusal(body, st)
         return 1, out
     out["capture"] = view = capture_view(body)
     if view is None or view["archiveId"] != archive_id:
@@ -1104,7 +1188,7 @@ def captures(c, worker: str, archive: str | None) -> tuple[int, dict]:
         st, body = c.api("GET", f"/api/clusters/agents/{worker}/captures/{archive}")
         out = {"op": "captures", "workerId": worker, "archiveId": archive, "status": st}
         if st != 200 or not isinstance(body, dict):
-            out["error"] = _code(body)
+            out["error"] = _refusal(body, st)
             return 1, out
         out["capture"] = view = capture_view(body)
         if view is None or view["archiveId"] != archive:
@@ -1114,7 +1198,7 @@ def captures(c, worker: str, archive: str | None) -> tuple[int, dict]:
     st, body = c.api("GET", f"/api/clusters/agents/{worker}/captures")
     out = {"op": "captures", "workerId": worker, "status": st}
     if st != 200 or not isinstance(body, dict):
-        out["error"] = _code(body)
+        out["error"] = _refusal(body, st)
         return 1, out
     out["captures"] = capture_status_view(body)
     return 0, out
@@ -1126,7 +1210,7 @@ def restore_preview(c, installation: str, worker: str, archive: str, mode: str) 
     st, body = c.api("GET", _restore_preview_path(installation, worker, archive))
     out = {"op": "restore-preview", "status": st}
     if st != 200 or not isinstance(body, dict):
-        out["error"] = _code(body)
+        out["error"] = _refusal(body, st)
         return 1, out
     out["preview"] = view = preview_view(body, installation, worker, archive, mode)
     return (1 if view["blocking"] else 0), out
@@ -1136,16 +1220,13 @@ def pin(c, worker: str, archive: str, until: float | None) -> tuple[int, dict]:
     """A manual pin (admin.ts:699 -> changeManualPin): the hub answers an existing manual pin of the archive with it,
     whoever made it, so the window reads the pin's creator from the database before and after."""
     out = {"op": "pin", "workerId": worker, "archiveId": archive, "sent": False}
-    if _late(until):
-        out["error"] = LATE
-        return 1, out
-    r = _send(c, out, "POST", f"/api/clusters/agents/{worker}/archives/{archive}/pins", {})
+    r = _send(c, out, "POST", f"/api/clusters/agents/{worker}/archives/{archive}/pins", {}, until)
     if r is None:
         return 1, out
     st, body = r
     out["status"] = st
     if st != 200 or not isinstance(body, dict):
-        out["error"] = _code(body)
+        out["error"] = _refusal(body, st)
         return 1, out
     out["pin"] = view = pin_view(body.get("pin"))
     if view is None or view["kind"] != "manual":
@@ -1157,16 +1238,13 @@ def pin(c, worker: str, archive: str, until: float | None) -> tuple[int, dict]:
 def unpin(c, worker: str, archive: str, pin_id: str, until: float | None) -> tuple[int, dict]:
     """Release one manual pin (admin.ts:711; the hub refuses a final, restore or session pin, 409 archive_system_pin)."""
     out = {"op": "unpin", "workerId": worker, "archiveId": archive, "pinId": pin_id, "sent": False}
-    if _late(until):
-        out["error"] = LATE
-        return 1, out
-    r = _send(c, out, "DELETE", f"/api/clusters/agents/{worker}/archives/{archive}/pins/{pin_id}")
+    r = _send(c, out, "DELETE", f"/api/clusters/agents/{worker}/archives/{archive}/pins/{pin_id}", None, until)
     if r is None:
         return 1, out
     st, body = r
     out["status"] = st
     if st != 200 or not isinstance(body, dict):
-        out["error"] = _code(body)
+        out["error"] = _refusal(body, st)
         return 1, out
     out["released"] = _bool(body.get("released"))
     return (0 if out["released"] is True else 1), out
@@ -1176,16 +1254,13 @@ def remove_agent(c, worker: str, op_id: str, until: float | None) -> tuple[int, 
     """The console's Remove (routes.ts:648 -> lifecycle.ts clusterAgentAction "remove": workers.remove, workspace
     deleted). Only the POST: the window confirms the deletion from the database (the agent list proves nothing)."""
     out = {"op": "remove-agent", "workerId": worker, "sent": False}
-    if _late(until):
-        out["error"] = LATE
-        return 1, out
-    r = _send(c, out, "POST", f"/api/clusters/agents/{worker}/remove", {"operationId": op_id})
+    r = _send(c, out, "POST", f"/api/clusters/agents/{worker}/remove", {"operationId": op_id}, until)
     if r is None:
         return 1, out
     st, view = r
     out.update(status=st, agent=agent_view(view))
     if st != 200 or not isinstance(view, dict):
-        out["error"] = _code(view)
+        out["error"] = _refusal(view, st)
         return 1, out
     if view.get("workerId") != worker:
         out["error"] = "the answer is not this agent"
@@ -1224,8 +1299,6 @@ def main() -> int:
     a6.add_argument("worker")
     a6.add_argument("--operation-id", required=True)
     a6.add_argument("--wait-s", type=int, default=300)
-    for parser in (a1, a6):
-        parser.add_argument("--until", type=int, default=None, metavar="EPOCH", help="the window's deadline")
     b1 = sub.add_parser("capture-now")
     b1.add_argument("cluster", choices=sorted(INSTALLATIONS))
     b1.add_argument("worker")
@@ -1252,8 +1325,9 @@ def main() -> int:
     b6.add_argument("cluster", choices=sorted(INSTALLATIONS))
     b6.add_argument("worker")
     b6.add_argument("--operation-id", required=True)
-    for parser in (b1, b4, b5, b6):
-        parser.add_argument("--until", type=int, required=True, metavar="EPOCH", help="the window's deadline")
+    for parser in (a1, a6, b1, b4, b5, b6):  # every WRITE_OPS op: nothing is sent at or after it
+        parser.add_argument("--until", type=int, required=True, metavar="EPOCH",
+                            help="the window's deadline less its margin (relay-e2e-window.py WRITE_MARGIN_S)")
     a7 = sub.add_parser("download-archive")
     a7.add_argument("cluster", choices=sorted(INSTALLATIONS))
     a7.add_argument("archive")
@@ -1305,7 +1379,7 @@ def main() -> int:
             restore = {"archiveId": a.restore_archive, "sha256": a.restore_sha256,
                        "acceptedOmissions": a.restore_omissions, "mode": a.restore_mode,
                        "previewDigest": a.preview_digest}
-    if a.op in WRITE_OPS and a.until is not None and not 0 < a.until - time.time() <= MAX_UNTIL_S:
+    if a.op in WRITE_OPS and not 0 < a.until - time.time() <= MAX_UNTIL_S:
         p.error(f"--until (the window's deadline) must be in the next {MAX_UNTIL_S} s: {LATE}")
     if a.op == "download-archive":
         if not SHA256_RE.match(a.tar_sha256):
@@ -1333,7 +1407,7 @@ def main() -> int:
         elif a.op == "agents":
             st, agents = c.api("GET", f"/api/clusters/{INSTALLATIONS[a.cluster]}/agents")
             rc, out = (0 if st == 200 else 1), {"op": "agents", "status": st,
-                                                "agents": [pick(r, AGENT_FIELDS) for r in items(agents)]}
+                                                "agents": [agent_view(r) for r in items(agents)]}
         elif a.op == "add-agent":
             rc, out = add_agent(c, INSTALLATIONS[a.cluster], a.operation_id, a.wait_s, a.slot, a.restore_from,
                                 a.capture_interval_s, restore, a.until)
