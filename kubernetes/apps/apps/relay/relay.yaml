@@ -753,6 +753,14 @@ spec:
         # Relay B0 (v0.22.0): per-agent git repositories on the relay-agent-git volume; older images ignore it.
         - name: RELAY_AGENT_GIT_DIR
           value: /agent-git
+        # Per-repository Git cap, 3 GiB (the 1 GiB default is the same as the 1 GiB workspace archive cap). A native
+        # restore unpacks the whole selected archive into the successor's repository under this cap, plus 8 MiB + 1/16
+        # margin and any copied source repository (Relay agent-git/restore.ts:283-288, ledger.ts:292-322), so at 1 GiB
+        # any final above ~956 MiB could be captured but never restored natively (2a STOP, 2026-12-16). It also bounds
+        # pushes (ledger.ts:271/388); the 8 GiB environment and 16 GiB tenant Git caps (defaults) still bound the
+        # 20Gi relay-agent-git volume. Mitigation until v0.25.2 gives restores their own budget.
+        - name: RELAY_AGENT_GIT_REPO_MAX_BYTES
+          value: '3221225472'
         # Relay B1 (v0.22.0): workspace archives. The value is the relay-agent-archives volume root; the hub creates its
         # private 0700 store under it (join(dir, "store"), one level), never using the group-writable root directly.
         # Older images ignore it.
