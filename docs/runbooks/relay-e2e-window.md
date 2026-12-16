@@ -59,7 +59,7 @@ python scripts/relay-e2e-window.py status       # any time
   as taken ones, and a slot an agent and a carrier both hold counts once;
 - no agent added by an earlier window is short of fully deleted;
 - no durable session of an earlier window, on any pinned cluster, is short of purged, and none is mixed,
-  unresolvable or unreadable ("Acceptance 2b ops" below);
+  unapproved, unresolvable or unreadable ("Acceptance 2b ops" below);
 - both accounts are at 0 memberships and 0 sessions.
 
 It then takes the fenced Lease `relay-e2e-window` until the deadline, at most 45 minutes, with no
@@ -565,15 +565,21 @@ statement is read-only and selects no secret.
   or nothing is sent. The container always runs with `--wait-s 0` (HTTP acceptance only, rc 0, `polled: false`); the
   host then polls the database for the job `running` (`--wait-s`) and then this attempt's native-ready
   (`--ready-wait-s`). `jobRunningAt` and `nativeReadyAt` are those two observations. After a failed or refused attempt,
-  `--new-attempt` makes attempt K+1. While any Delete, Suspend or Stop of the session is uncertain, `resume` refuses
-  (rc 2) and sends nothing: that request could still arrive and end the successor.
+  `--new-attempt` makes attempt K+1. When another Resume failed in between (Suspended again with the same final archive,
+  but another current worker), an attempt made before it is not sent any more: one that never was sent is replaced by
+  attempt K+1, an uncertain one stays uncertain. While any Delete, Suspend or Stop of the session is uncertain, `resume`
+  refuses (rc 2) and sends nothing: that request could still arrive and end the successor.
 - `add` prints the new worker's linkage (`logicalSessionId`, null when there is none; `jobLinkage`; `runCount`), with
   `linkageRead: false` when it could not be read, and records a durable worker's session (`windowSessions`).
 - `open` refuses (rc 2) while an owned session of an earlier window is not purged, or while one cannot be classified:
   run `close` first. `status` adds `sessionsNotPurged`, `uncertainRequests` and `sessionsUnclassified`, and exits 1 when
   the last is not empty. An unclassified session is `mixed` (another account's job or worker names it too),
-  `unresolvable` (a job or worker of ours names a session that is not there) or `enumeration-failed`. The tool never
-  touches one: look at it by hand.
+  `unapproved` (relay-e2e-admin created a start job of it but is not its approver), `unresolvable` (a job or worker of
+  ours names a session that is not there), `admin-not-unique` (the admin has more than one `users` row) or
+  `enumeration-failed`. The tool never touches one: look at it by hand. For an `unapproved` one, wait first: Relay fails a
+  start without a grant after 2 minutes and then deletes its session by itself; one that is still listed, a Relay
+  administrator deletes in the console. None is expected: Relay v0.25 stores the creator as the approver. A session that
+  the admin only approved is its creator's, and is not listed.
 
 **Operation ids are the tool's.** The tool mints and persists every id and successor name in `state.json` (version 2),
 prints the id before the container starts, and never accepts `--operation-id` or `--name`. The state has an exact
