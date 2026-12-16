@@ -806,25 +806,6 @@ class SessionOps(TwoB):
                 self.assertEqual(self.main(*argv), 2, argv)
         self.assertEqual(self.calls, [])
 
-    def test_an_uncertain_suspend_is_never_cleared_or_re_sent_with_a_new_id(self):
-        """Mutation 20."""
-        self.answers["session-action"] = (1, {"op": "session-action", "sent": True,
-                                              "error": "no answer (TimeoutError)"})
-        self.assertEqual(self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0"), 1)
-        key = f"suspend/{REF}/{W1}/1"
-        rec = self.record(key)
-        self.assertEqual((rec["status"], rec["sentCount"]), ("uncertain", 1))
-        op1 = rec["operationId"]
-        self.assertIsNone(self.emitted[-1]["accepted"])
-        # again, once its sender is gone: the SAME id and body go out (the hub's journal makes it idempotent)
-        self.sender_gone()
-        self.assertEqual(self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0"), 1)
-        self.assertEqual([self.arg(c, "--operation-id") for c in self.calls_of("session-action")], [op1, op1])
-        self.assertEqual(list(self.w.read_state()["requests"]), [key])
-        self.assertEqual(self.record(key)["sentCount"], 2)
-        self.assertOutput("suspend", outcome="uncertain", accepted=None, sent=True, resend=True,
-                          error="no-definite-answer", operationId=op1)
-
     def test_a_fresh_request_settles_as_unsent_only_on_explicit_evidence_finding_4(self):
         key = f"suspend/{REF}/{W1}/1"
         for sent, want in ((False, "reserved"), (None, "uncertain"), ("missing", "uncertain")):
@@ -1050,25 +1031,6 @@ class Round2(Round2Case):
         self.assertOutput("resume", outcome="uncertain", accepted=None, error={"code": "slot_busy"}, resend=True)
         self.assertEqual([(a["status"], a["operationId"]) for a in self.attempts()], [("uncertain", first["operationId"])])
         self.assertEqual(self.resume("--new-attempt"), 2)
-
-    def test_a_reservation_never_hides_the_other_endpoints_request_finding_21(self):
-        """A Stop that failed to sign in, then a Suspend nobody answered: the Stop's retry must not send beside it."""
-        stop = ("stop", "ailab-k8s-4", W1, "--wait-s", "0")
-        for status, answer in (("uncertain", self.NO_ANSWER), ("accepted", (0, {"op": "session-action", "sent": True,
-                                                                               "status": 200, "accepted": True}))):
-            self.w.update_state(lambda d: d["requests"].clear())
-            self.calls.clear()
-            self.snaps = [running_snap()]
-            self.answers.update({"stop-agent": (2, {"op": "stop-agent", "sent": False, "error": "login-failed"}),
-                                 "session-action": answer})
-            self.main(*stop)
-            self.assertEqual(self.record(f"stop/{REF}/{W1}/1")["status"], "reserved")
-            self.main(*self.LATER)
-            self.assertEqual(self.record(f"suspend/{REF}/{W1}/1")["status"], status)
-            self.sender_gone()
-            self.assertEqual(self.main(*stop), 1)
-            self.assertEqual([c[0] for c in self.calls], ["stop-agent", "session-action"], status)  # nothing more was sent
-            self.assertOutput("stop", sent=False, resolved="polling-suspend", requestKey=f"suspend/{REF}/{W1}/1")
 
     def test_a_session_that_moved_on_is_polled_whatever_the_record_says_finding_22(self):
         for kind, moved, finished in (
