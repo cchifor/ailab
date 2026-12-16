@@ -25,17 +25,23 @@ import yaml
 
 ROOT = Path(__file__).resolve().parents[2]
 REAPER = ROOT / "kubernetes" / "apps" / "apps" / "relay" / "operator-reaper"
-# The window's private state (its workstation lock, state.json) lives in a throwaway directory for every test here,
-# never in a real ~/.relay-e2e-window; TwoAWindow gives each test its own.
-os.environ["RELAY_E2E_STATE_DIR"] = tempfile.mkdtemp(prefix="relay-e2e-state-")
+# The window's private state directory (its workstation lock AND state.json, which never split) is relocated for every
+# test here to a throwaway directory, never a real ~/.relay-e2e-window; TwoAWindow gives each test its own.
+TEST_STATE_DIR = Path(tempfile.mkdtemp(prefix="relay-e2e-state-"))
 ADMIN_SUBJECT = "https://id.chifor.me/realms/relay|5690197d-9bee-48aa-8ca3-a6c8e526bca1"
 TESTER_SUBJECT = "https://id.chifor.me/realms/relay|a5ec54fd-e714-4ebb-a239-719534e11775"
+# Relay's own credential format (provenance-identity.ts:61-68: 43 base64url characters), split by underscores into
+# runs of 12, 15 and 14: it fits the recovery session id's format.
+RELAY_CRED = "Ab3dEf6hIj9K_mN0pQr3sT6vW9xY_z2bC5eF8hJ1kM4"
+assert len(RELAY_CRED) == 43 and [len(r) for r in RELAY_CRED.split("_")] == [12, 15, 14]
 
 
-def load(name, path):
+def load(name, path, raw=False):
     spec = importlib.util.spec_from_file_location(name, path)
     m = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(m)
+    if hasattr(m, "STATE_DIR") and not raw:
+        m.STATE_DIR = TEST_STATE_DIR
     return m
 
 
@@ -89,6 +95,8 @@ class Close(unittest.TestCase):
         w.emit = lambda obj: None
         w.admin_edited_slots = lambda: []
         w.admin_manual_pins = lambda: []
+        if not getattr(self, "real_docker_ps", False):
+            w.call_containers = lambda: []  # docker: no call container runs
 
     def order(self):
         return [e[0] if e[0] != "revoke" else ("revoke-admin" if e[1] == ADMIN_SUBJECT else "revoke-tester")
@@ -417,6 +425,7 @@ class InWindow(unittest.TestCase):
         self.w.call = lambda *a, **k: (self.calls.append(a[2:]), (0, {"op": a[2]}))[1]
         self.w.emit = lambda obj: None
         self.w.worker_rows = lambda worker: [owned(worker)]
+        self.w.call_containers = lambda: []  # docker: no call container runs
 
     def with_holder(self, holder, exp):
         self.w.Lease = lambda *_: FakeLease(holder, exp)
@@ -566,6 +575,79 @@ class Revise(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertNotIn("maxLifetimeSeconds", self.sent[0][1])
         self.assertNotIn("maxLifetimeSeconds", self.sent[1][2])
+
+    def test_the_preview_prints_each_field_only_in_the_hubs_format(self):
+        good = self.c.preview_summary(preview())
+        self.assertEqual(good["to"]["images"]["agent"], f"registry/agent@sha256:{'e' * 64}")
+        self.assertEqual((good["to"]["rendererVersion"], good["to"]["releaseDigest"]), ("7", H["rel"]))
+        pv = preview()
+        pv["minClusterTool"] = RELAY_CRED
+        pv["to"]["images"]["agent"] = RELAY_CRED + "@sha256:" + "e" * 64
+        pv["to"]["roles"]["proxy"]["version"] = RELAY_CRED
+        pv["to"]["rendererVersion"] = RELAY_CRED
+        pv["from"]["releaseDigest"] = RELAY_CRED
+        pv["definitionRevision"] = RELAY_CRED
+        p = self.c.preview_summary(pv)
+        self.assertEqual((p["minClusterTool"], p["to"]["images"]["agent"], p["to"]["versions"]["proxy"],
+                          p["to"]["rendererVersion"], p["from"]["releaseDigest"], p["definitionRevision"]),
+                         (None,) * 6)
+        self.assertNotIn(RELAY_CRED, json.dumps(p))
+        pv = preview(pool=RELAY_CRED)  # a malformed pool digest still refuses (it is not read as "no pool")
+        rc, out = self.c.revise(self.client(pv), K4, OP, "current", "0.22.1", None)
+        self.assertEqual((rc, len(self.sent)), (1, 1))
+        self.assertIn("pool digest is malformed", out["error"])
+        self.assertNotIn(RELAY_CRED, json.dumps(out))
+        self.sent.clear()
+        rc, out = self.c.revise(self.client(preview(), post=(200, {"installationId": K4, "state": "approved",
+                                                                   "definitionRevision": 4, "replayed": RELAY_CRED})),
+                                K4, OP, "current", "0.22.1", None)
+        self.assertEqual((rc, out["approved"]), (0, {"installationId": K4, "state": "approved",
+                                                     "definitionRevision": 4, "replayed": None}))
+
+    def test_slot_state_saved_work_and_me_print_only_formats_or_digests(self):
+        d = "sha256:" + hashlib.sha256(RELAY_CRED.encode()).hexdigest()[:12]
+
+        class C:
+            def api(self, method, path, payload=None):
+                if path.endswith("/slot-egress"):
+                    return 200, {"applied": True, "perSlot": True, "definitionRevision": 3,
+                                 "publicSuffixList": {"available": True, "source": RELAY_CRED},
+                                 "slots": [{"slot": "relay-cc741145-s01", "mode": "listed",
+                                            "hosts": ["hnrss.org", "*.wikipedia.org", RELAY_CRED],
+                                            "checkPending": False, "access": RELAY_CRED},
+                                           {"slot": RELAY_CRED, "mode": RELAY_CRED, "hosts": [],
+                                            "checkPending": RELAY_CRED}]}
+                if path.endswith("/search"):
+                    return 200, {"configured": True, "slots": [{"slot": "relay-cc741145-s01", "enabled": False}]}
+                if "/saved-work" in path:
+                    return 200, {"items": [{"workerId": W1, "name": RELAY_CRED, "running": False,
+                                            "repository": {"sizeBytes": 10, "pushCount": 1, "lastPushAt": 5,
+                                                           "expiresAt": RELAY_CRED},
+                                            "sessions": [{"state": "ended", "endedAt": 1, "expiresAt": None,
+                                                          "lastCapturedAt": 2, "environmentId": RELAY_CRED,
+                                                          "archives": [{"id": A2, "reason": "on-demand",
+                                                                        "capturedAt": 3, "storedBytes": 4,
+                                                                        "streamBytes": 5, "partial": False},
+                                                                       {"id": RELAY_CRED, "reason": RELAY_CRED}]}]}],
+                                 "next": None}
+                raise AssertionError(path)
+        rc, out = self.c.slot_state(C(), K4)
+        self.assertEqual(rc, 0)
+        s1, s2 = out["slots"]
+        self.assertEqual(s1, {"slot": "relay-cc741145-s01", "mode": "listed",
+                              "hosts": ["hnrss.org", "*.wikipedia.org", "malformed"], "checkPending": False,
+                              "search": False})
+        self.assertEqual((s2["slot"], s2["mode"], s2["checkPending"]), (None, None, None))
+        self.assertNotIn(RELAY_CRED, json.dumps(out))
+        rc, out = self.c.saved_work(C(), K4)
+        self.assertEqual(rc, 0, out)
+        (row,) = out["sources"]
+        self.assertEqual((row["workerId"], row["name"], row["repository"]["expiresAt"]), (W1, d, None))
+        a1, a2 = row["sessions"][0]["archives"]
+        self.assertEqual(a1, {"id": A2, "reason": "on-demand", "capturedAt": 3, "storedBytes": 4, "streamBytes": 5,
+                              "partial": False})
+        self.assertEqual((a2["id"], a2["reason"]), (None, None))
+        self.assertNotIn(RELAY_CRED, json.dumps(out))
 
 
 class ReviseInWindow(InWindow):
@@ -1607,6 +1689,19 @@ class TwoACall(unittest.TestCase):
                                      self.until)
         self.assertEqual(rc, 1)  # an answer for another capture
 
+    def test_the_post_and_the_single_capture_get_share_one_answer_check(self):
+        no_outcome = {k: v for k, v in self.outcome().items() if k != "outcome"}
+        for body, ok in ((self.outcome(), True), (self.outcome(outcome="saved"), True),
+                         (no_outcome, False), (self.outcome(outcome="done"), False), (self.outcome(outcome=None), False),
+                         (self.outcome(archiveId=OP), False), ({"outcome": "queued"}, False)):
+            for run in (lambda cl: self.c.capture_now(cl, W1, A2, self.until),
+                        lambda cl: self.c.captures(cl, W1, A2)):
+                rc, out = run(B2Client({("POST", "/api"): [(200, body)], ("GET", "/api"): [(200, body)]}))
+                self.assertEqual((rc, out["status"]), (0 if ok else 1, 200), body)  # HTTP 200, the id matching
+                if not ok:
+                    self.assertIn("error", out)
+            self.assertEqual(self.c.capture_answer(body, A2)[1] is None, ok, body)
+
     def test_capture_now_without_an_answer_is_ambiguous_and_never_retried(self):
         sent = []
 
@@ -1687,7 +1782,11 @@ class TwoACall(unittest.TestCase):
         pv = out["preview"]
         self.assertEqual(set(pv), set(self.c.PREVIEW_KEYS))
         self.assertEqual((pv["installationId"], pv["workerId"], pv["archiveId"], pv["mode"]), (K4, W1, A2, "native"))
-        self.assertEqual(pv["selection"], hub_selection())  # every RestoreSelection field, as the hub froze it
+        sel = hub_selection()  # every RestoreSelection field, as the hub froze it; the opaque two only as digests
+        rec = sel["recovery"]
+        sel["recovery"] = dict(rec, sessionPath=self.digest(rec["sessionPath"]), sessionId=self.digest(rec["sessionId"]))
+        self.assertEqual(pv["selection"], sel)
+        self.assertRegex(pv["selection"]["recovery"]["sessionId"], r"^sha256:[0-9a-f]{12}$")
         self.assertEqual((pv["acceptedOmissions"], pv["nativeCompatible"], pv["prepares"], pv["piVersion"],
                           pv["blocking"]), (OMIT, True, True, "0.70.2", []))
         self.assertIsNone(self.c.preview_file_refusal(pv, K4, W1))
@@ -1865,41 +1964,83 @@ class TwoACall(unittest.TestCase):
         self.assertEqual(self.c.safe_text("first line\nCookie: a=1; b=2\nlast line"),
                          "first line\n<withheld>\nlast line")  # to the end of that line only
 
-    GHP = "ghp_" + "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5"  # a GitHub token's shape: ghp_ and 36 characters
+    @staticmethod
+    def digest(v):
+        return "sha256:" + hashlib.sha256(v.encode()).hexdigest()[:12]
 
-    def test_credential_shaped_identifiers_are_refused(self):
-        self.assertEqual(len(self.GHP), 40)
-        for bad in (self.GHP, "ghp_" + "a" * 36, "x_ghp_" + "a" * 20, "github_pat_" + "a" * 30, "glpat-" + "a" * 20,
-                    "sk-" + "a" * 20, "xoxb-" + "1" * 20, "AKIA" + "A" * 16, "eyJhbGciOiJIUzI1NiJ9",
-                    "Ab1" * 7, "a" * 40):
-            self.assertTrue(self.c.credential_shaped(bad), bad)
-            self.assertIsNone(self.c._ident(bad, self.c.SESSION_ID_RE), bad)
-        for good in (A2, "s1", "original", "native-session", "2026-12-16T10-00-00-000Z_" + A2, "--workspace--",
-                     "pw-web-s01", "relay-cc741145-s01", "task-abcdefghijkl", "capture-busy", "lifetime_reached"):
-            self.assertFalse(self.c.credential_shaped(good), good)
+    def assertNoCred(self, text):
+        for part in (RELAY_CRED, *RELAY_CRED.split("_"), RELAY_CRED.lower()):
+            self.assertNotIn(part, text)
 
-    def test_a_credential_shaped_session_id_or_path_never_reaches_stdout(self):
+    def test_identifiers_print_only_in_the_hubs_exact_format(self):
+        c = self.c
+        # UUIDs as UUIDs (exactly: not even a trailing newline)
+        self.assertEqual((c._uuid(A2), c._uuid(A2.upper()), c._uuid(RELAY_CRED), c._uuid(A2 + "\n")),
+                         (A2, None, None, None))
+        self.assertIsNone(c._slot("relay-cc741145-s01\n"))
+        # slots only as the hub makes them (relay-<inst8>-sNN)
+        self.assertEqual([c._slot(s) for s in ("relay-cc741145-s01", "relay-cc741145-s1", RELAY_CRED.lower(),
+                                               "a" * 40, "relay-CC741145-s01")], ["relay-cc741145-s01"] + [None] * 4)
+        # an agent name as is only when this tool gave it; any other (the hub's names are any text) as its digest
+        self.assertEqual([c._name(n) for n in ("pw-validate-1", "pw-web-s02")], ["pw-validate-1", "pw-web-s02"])
+        for n in (RELAY_CRED, "researcher-2", "pw-web-s01 ", "pw-web-s01\n", "a" * 64):
+            self.assertEqual(c._name(n), self.digest(n), n)
+        self.assertEqual([c._name(n) for n in ("", "a" * 65, 3, None)], [None] * 4)
+        # a job failure code from HUB_CODES only; an archive failure code in its CHECK format only
+        self.assertEqual([c._job_code(x) for x in ("pod_failed", RELAY_CRED, None)], ["pod_failed", "unknown", None])
+        self.assertEqual([c._match(x, c.FAILURE_CODE_RE) for x in ("capture-removed", RELAY_CRED, "ab_cd")],
+                         ["capture-removed", None, None])
+        # the opaque recovery fields: only their digests, the hub's format still checked
+        self.assertEqual(c._session_id(RELAY_CRED), self.digest(RELAY_CRED))
+        self.assertIsNone(c._session_id("has space"))
+        path = f"harness/pi/sessions/{RELAY_CRED}/{RELAY_CRED}.jsonl"
+        self.assertEqual(c._session_path(path), self.digest(path))
+        for bad in ("harness/pi/sessions/a\\b.jsonl", "harness/pi/sessions/../x.jsonl", "harness/pi/sessions//x.jsonl",
+                    "harness/pi/sessions/x\x01.jsonl", "harness/pi/x.jsonl", "harness/pi/sessions/x.json"):
+            self.assertIsNone(c._session_path(bad), bad)
+        # a view's digests re-validate as digests, and only digests
+        self.assertEqual(c._session_id(self.digest("s1"), digested=True), self.digest("s1"))
+        self.assertIsNone(c._session_id(RELAY_CRED, digested=True))
+        self.assertIsNone(c._session_path(path, digested=True))
+
+    def test_a_relay_credential_in_a_session_id_path_or_name_never_reaches_stdout(self):
         rec = hub_selection()["recovery"]
-        for recovery in (dict(rec, sessionId=self.GHP),
-                         dict(rec, sessionPath=f"harness/pi/sessions/{self.GHP}/s1.jsonl"),
-                         dict(rec, sessionPath=f"harness/pi/sessions/s1/{self.GHP}.jsonl")):
+        for recovery in (dict(rec, sessionId=RELAY_CRED), dict(rec, sessionPath=f"harness/pi/sessions/{RELAY_CRED}/s1.jsonl"),
+                         dict(rec, sessionPath=f"harness/pi/sessions/s1/{RELAY_CRED}.jsonl")):
             body = hub_preview(selection=hub_selection(recovery=recovery))
             pv = self.c.preview_view(body, K4, W1, A2, "native")
-            self.assertEqual((pv["selection"], pv["blocking"]), (None, ["selection_malformed"]))
+            self.assertEqual(pv["blocking"], [])  # of the hub's format: usable, and printed as digests only
+            self.assertIsNone(self.c.preview_file_refusal(pv, K4, W1))  # a FILE of it re-validates
             routes = {("GET", f"/api/clusters/environments/{K4}/agents/{W1}/restore-preview"): [(200, body)]}
             out = io.StringIO()
             with mock.patch.object(self.c, "_admin_call", lambda: FakeAdmin(routes)), \
                     mock.patch.object(self.c.sys, "argv", ["c", "--username", "u", "restore-preview", "ailab-k8s-4",
                                                            W1, "--archive", A2]), \
                     mock.patch.object(self.c.sys, "stdin", io.StringIO("pw\n")), redirect_stdout(out):
-                self.assertEqual(self.c.main(), 1)
-            self.assertNotIn("ghp_", out.getvalue())
-            self.assertIn("selection_malformed", out.getvalue())
-        agent = {"workerId": W1, "name": self.GHP, "slot": self.GHP.lower(), "state": "running"}
-        self.assertEqual((self.c.agent_view(agent)["name"], self.c.agent_view(agent)["slot"]), (None, None))
-        job = {"jobId": W2, "name": self.GHP, "failure": {"code": "ghp_" + "a" * 36}}
-        self.assertEqual((self.c.job_view(job)["name"], self.c.job_view(job)["failure"]), (None, {"code": None}))
-        self.assertIsNone(self.c.capture_view(self.outcome(code="sk-" + "a" * 20))["code"])
+                self.assertEqual(self.c.main(), 0)
+            self.assertNoCred(out.getvalue())
+            self.assertIn("sha256:", out.getvalue())
+        agent = {"workerId": W1, "name": RELAY_CRED, "slot": RELAY_CRED, "state": "running"}
+        self.assertEqual((self.c.agent_view(agent)["name"], self.c.agent_view(agent)["slot"]),
+                         (self.digest(RELAY_CRED), None))
+        job = {"jobId": W2, "name": RELAY_CRED, "requestedSlot": RELAY_CRED, "failure": {"code": RELAY_CRED}}
+        jv = self.c.job_view(job)
+        self.assertEqual((jv["name"], jv["requestedSlot"], jv["failure"]),
+                         (self.digest(RELAY_CRED), None, {"code": "unknown"}))
+        self.assertIsNone(self.c.capture_view(self.outcome(code=RELAY_CRED))["code"])
+        summary = self.c.preview_summary({"runningAgents": [{"name": RELAY_CRED, "slot": RELAY_CRED, "deadline": 1},
+                                                            {"name": "pw-web-s01", "slot": "relay-cc741145-s01",
+                                                             "deadline": RELAY_CRED}]})
+        self.assertEqual(summary["runningAgents"], [{"name": self.digest(RELAY_CRED), "slot": None, "deadline": 1},
+                                                    {"name": "pw-web-s01", "slot": "relay-cc741145-s01",
+                                                     "deadline": None}])
+        self.assertNoCred(json.dumps([agent and self.c.agent_view(agent), jv, summary]))
+        # me: this account's own name as is, any other as its digest
+        for name, want in ((self.c.EXPECTED_NAME, self.c.EXPECTED_NAME), (RELAY_CRED, self.digest(RELAY_CRED))):
+            rc, out = self.run_main(["me"], FakeAdmin({("GET", "/api/auth/me"): [(200, {"name": name, "role": "admin",
+                                                                                        "email": RELAY_CRED})]}))
+            self.assertEqual((rc, out["me"]), (0, {"name": want, "role": "admin"}))
+            self.assertNoCred(json.dumps(out))
 
     def run_main(self, argv, fake, stdin="pw\n"):
         out = io.StringIO()
@@ -2040,9 +2181,6 @@ class TwoAWindow(unittest.TestCase):
         self.held = []
         self.state = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.state, True)
-        env = mock.patch.dict(os.environ, {w.STATE_DIR_ENV: self.state})
-        env.start()
-        self.addCleanup(env.stop)
         quiet = redirect_stderr(io.StringIO())
         quiet.__enter__()
         self.addCleanup(quiet.__exit__, None, None, None)
@@ -2054,7 +2192,9 @@ class TwoAWindow(unittest.TestCase):
 
     def wire(self, w):
         """The fakes, on this test's module or on a second copy of it (another process: its own lock handle, the same
-        state directory)."""
+        state directory: the lock and the state move together)."""
+        w.STATE_DIR = Path(self.state)
+        w.call_containers = lambda: []  # docker: no call container runs
         w.lease_tools = lambda: (None, None)
         w.admin_creds = lambda: {"username": "a", "password": "x"}
 
@@ -2220,8 +2360,11 @@ class TwoAWindow(unittest.TestCase):
         settled = self.w.capture_settled
         ok = {"op": "capture-now", "sent": True, "status": 200, "capture": {"archiveId": A2, "outcome": "saved"}}
         self.assertTrue(settled(0, ok, A2, False))
-        self.assertTrue(settled(4, ok, A2, True))  # only the sign-out is unconfirmed: the answer is known
+        for resend in (False, True):  # a successful-looking rc 4 (the sign-out unconfirmed) never settles it
+            self.assertFalse(settled(4, ok, A2, resend))
         self.assertFalse(settled(1, ok, A2, False))
+        for cap in ({"archiveId": A2}, {"archiveId": A2, "outcome": None}, {"archiveId": A2, "outcome": "done"}):
+            self.assertFalse(settled(0, dict(ok, capture=cap), A2, False), cap)  # the id matches, the outcome not
         for rc, out in self.AMBIGUOUS:
             out = dict(out, capture=dict(out["capture"], archiveId=OP)) if "capture" in out else out
             for resend in (False, True):
@@ -2246,9 +2389,9 @@ class TwoAWindow(unittest.TestCase):
         d = self.w.definite
         self.assertTrue(d(1, {"sent": False}))
         self.assertTrue(d(0, {"sent": True, "status": 200}))
-        self.assertTrue(d(4, {"sent": True, "status": 201}))  # only the sign-out unconfirmed
         self.assertTrue(d(1, {"sent": True, "status": 409, "error": {"code": "worker_conflict"}}))
         for rc, out in ((1, {"sent": True, "status": 200}), (1, {"sent": None, "status": 200}),
+                        (4, {"sent": True, "status": 201}),  # the sign-out unconfirmed: not definite
                         (1, {"sent": True, "status": 408, "error": {"code": "worker_conflict"}}),
                         (1, {"sent": True, "status": 429, "error": {"code": "rate_limited"}}),
                         (1, {"sent": True, "status": 409, "error": {"code": "unknown", "status": 409}}),
@@ -2257,28 +2400,113 @@ class TwoAWindow(unittest.TestCase):
                         (1, {"sent": True, "status": True}), (1, {"sent": True, "error": "timed out"})):
             self.assertFalse(d(rc, out), out)
 
-    def test_an_ambiguous_capture_now_is_re_sent_with_the_same_id_never_a_new_one(self):
+    def kinds(self, start=0):
+        return [c[0] for c in self.calls[start:]]
+
+    def test_an_ambiguous_capture_now_is_queried_then_re_sent_with_the_same_id_never_a_new_one(self):
         for answer in self.AMBIGUOUS:
             self.calls.clear()
             self.said.clear()
             self.answers["capture-now"] = answer
-            self.assertEqual(self.main("capture-now", W1), answer[0], answer)
+            self.assertNotEqual(self.main("capture-now", W1), 0, answer)
             aid = self.arg(self.calls[0], "--archive-id")
             self.assertEqual(self.w.pending_captures(), {W1: aid}, answer)
             self.assertTrue(self.emitted[-1]["ambiguous"])
-            # the next capture-now of that worker re-sends THAT id; a still ambiguous answer keeps it
-            self.assertEqual(self.main("capture-now", W1), answer[0])
-            self.assertEqual(self.arg(self.calls[1], "--archive-id"), aid)
+            # the next capture-now of that worker QUERIES that id first; the query proves nothing (the default
+            # answer has no capture), so THAT id is re-sent; a still ambiguous answer keeps it
+            self.assertNotEqual(self.main("capture-now", W1), 0)
+            self.assertEqual(self.kinds(1), ["captures", "capture-now"])
+            self.assertEqual(self.calls[1], ("captures", "ailab-k8s-4", W1, "--archive", aid))
+            self.assertEqual(self.arg(self.calls[2], "--archive-id"), aid)
             self.assertEqual(self.said[-1], {"op": "capture-now", "workerId": W1, "archiveId": aid,
                                              "dispatch": "next", "resend": True})
             self.assertEqual(self.w.pending_captures(), {W1: aid})
-            # a definite answer for it settles it; the capture-now after that makes a new id
+            # a definite answer for it settles it; the capture-now after that makes a new id, with no query
             self.answers["capture-now"] = self.captured
             self.assertEqual(self.main("capture-now", W1), 0)
-            self.assertEqual((self.arg(self.calls[2], "--archive-id"), self.emitted[-1]["resend"]), (aid, True))
+            self.assertEqual(self.kinds(3), ["captures", "capture-now"])
+            self.assertEqual((self.arg(self.calls[4], "--archive-id"), self.emitted[-1]["resend"]), (aid, True))
             self.assertEqual(self.w.pending_captures(), {})
             self.assertEqual(self.main("capture-now", W1), 0)
-            self.assertNotEqual(self.arg(self.calls[3], "--archive-id"), aid)
+            self.assertEqual(self.kinds(5), ["capture-now"])
+            self.assertNotEqual(self.arg(self.calls[5], "--archive-id"), aid)
+
+    def pending_capture(self):
+        """A capture-now whose answer was ambiguous: its id stays pending."""
+        self.calls.clear()
+        self.answers["capture-now"] = self.AMBIGUOUS[0]
+        self.main("capture-now", W1)
+        self.calls.clear()
+        return self.w.pending_captures()[W1]
+
+    def got(self, outcome="saved", rc=0, **extra):
+        """The single-capture GET's answer for the id it was asked about."""
+        def answer(op):
+            cap = {"archiveId": self.arg(op, "--archive"), **({} if outcome is ... else {"outcome": outcome})}
+            return rc, {"op": "captures", "status": 200, "capture": cap, **extra}
+        return answer
+
+    def test_a_pending_capture_the_query_confirms_is_settled_and_nothing_is_sent(self):
+        aid = self.pending_capture()
+        self.answers["captures"] = self.got("saved")
+        self.answers["capture-now"] = self.captured  # never called
+        self.assertEqual(self.main("capture-now", W1), 0)
+        self.assertEqual(self.kinds(), ["captures"])
+        self.assertFalse([s for s in self.said if s.get("resend")])  # no re-send announced, none sent
+        self.assertEqual((self.emitted[-1]["resolved"], self.emitted[-1]["sent"], self.emitted[-1]["query"],
+                          self.emitted[-1]["archiveId"]), (True, False, "exists", aid))
+        self.assertEqual(self.w.pending_captures(), {})
+
+    def test_a_pending_capture_the_query_proves_absent_is_re_sent_with_its_own_id(self):
+        aid = self.pending_capture()
+        self.answers["captures"] = (1, {"op": "captures", "status": 404, "error": {"code": "REQUEST_FAILED"}})
+        self.answers["capture-now"] = self.captured
+        self.assertEqual(self.main("capture-now", W1), 0)
+        self.assertEqual(self.kinds(), ["captures", "capture-now"])
+        self.assertEqual(self.arg(self.calls[1], "--archive-id"), aid)
+        self.assertEqual(self.w.pending_captures(), {})
+
+    def test_a_refused_query_sends_nothing_and_keeps_the_id_pending(self):
+        aid = self.pending_capture()
+        for st, code in ((403, "FORBIDDEN"), (401, "UNAUTHENTICATED"), (400, "REQUEST_FAILED")):
+            self.calls.clear()
+            self.answers["captures"] = (1, {"op": "captures", "status": st, "error": {"code": code}})
+            self.assertEqual(self.main("capture-now", W1), 1)
+            self.assertEqual(self.kinds(), ["captures"])
+            self.assertTrue(self.emitted[-1]["pending"])
+            self.assertEqual(self.w.pending_captures(), {W1: aid})
+
+    def test_an_ambiguous_query_re_sends_the_same_id(self):
+        aid = self.pending_capture()
+        self.answers["capture-now"] = self.AMBIGUOUS[0]  # the re-send stays ambiguous: the id stays pending
+        for answer in ((1, {"op": "captures", "error": "timed out after 600s"}),
+                       (1, {"op": "captures", "status": 502, "error": {"code": "unknown", "status": 502}}),
+                       (1, {"op": "captures", "status": 408, "error": {"code": "unknown", "status": 408}}),
+                       (1, {"op": "captures", "status": 429, "error": {"code": "rate_limited"}}),
+                       self.got(outcome=..., rc=1, error="the answer has no known outcome"),  # no outcome
+                       self.got(outcome="done", rc=1),  # an unknown outcome
+                       self.got(outcome=None, rc=0),  # a container that let it through
+                       self.got("saved", rc=4)):  # a valid answer, the sign-out unconfirmed: not a confirmation
+            self.calls.clear()
+            self.answers["captures"] = answer
+            self.assertNotEqual(self.main("capture-now", W1), 0)
+            self.assertEqual(self.kinds(), ["captures", "capture-now"])
+            self.assertEqual(self.arg(self.calls[1], "--archive-id"), aid)
+            self.assertEqual(self.w.pending_captures(), {W1: aid})
+
+    def test_a_successful_looking_rc_4_or_an_outcome_less_answer_keeps_the_reservation(self):
+        def answer(rc, outcome):
+            def a(op):
+                cap = {"archiveId": self.arg(op, "--archive-id"), **({} if outcome is ... else {"outcome": outcome})}
+                return rc, {"op": "capture-now", "sent": True, "status": 200, "capture": cap}
+            return a
+        for rc, outcome in ((4, "queued"), (0, ...), (0, None), (0, "done"), (1, ...)):
+            self.w.clear_pending(W1, self.w.pending_captures().get(W1, ""))
+            self.calls.clear()
+            self.answers["capture-now"] = answer(rc, outcome)
+            self.assertNotEqual(self.main("capture-now", W1), 0, (rc, outcome))
+            self.assertEqual(self.w.pending_captures(), {W1: self.arg(self.calls[0], "--archive-id")}, (rc, outcome))
+            self.assertTrue(self.emitted[-1]["ambiguous"])
 
     def test_a_re_sent_id_refused_before_the_hubs_lookup_stays_pending(self):
         self.answers["capture-now"] = self.AMBIGUOUS[0]
@@ -2319,7 +2547,10 @@ class TwoAWindow(unittest.TestCase):
         self.archives[aid] = [archive_row()]
         for answer in ((1, {"op": "captures", "status": 502, "error": {"code": "unknown", "status": 502}}),
                        (1, {"op": "captures", "status": 200, "capture": {"archiveId": OP}}),
-                       (1, {"op": "captures", "error": "timed out after 600s"})):
+                       (1, {"op": "captures", "error": "timed out after 600s"}),
+                       (0, {"op": "captures", "status": 200, "capture": {"archiveId": aid}}),  # no outcome
+                       (0, {"op": "captures", "status": 200, "capture": {"archiveId": aid, "outcome": "done"}}),
+                       (4, {"op": "captures", "status": 200, "capture": {"archiveId": aid, "outcome": "saved"}})):
             self.answers["captures"] = answer
             self.main("captures", W1, "--archive", aid)
             self.assertTrue(self.emitted[-1]["pending"], answer)
@@ -2345,7 +2576,8 @@ class TwoAWindow(unittest.TestCase):
         self.w.say = self.real_say
         with mock.patch.object(self.w.sys, "stdout", Broken()):
             self.assertEqual(self.main("capture-now", W1), 1)
-        self.assertEqual((len(self.calls), self.w.pending_captures()), (1, {W1: aid}))
+        # the query ran (it sends nothing); the re-send was not dispatched
+        self.assertEqual((self.kinds(), self.w.pending_captures()), (["capture-now", "captures"], {W1: aid}))
 
     def test_an_unreadable_or_malformed_state_fails_closed(self):
         for text in ("{not json", "[]", json.dumps({"pendingCaptures": {W1: "tok3n"}, "previews": {}}),
@@ -2355,6 +2587,22 @@ class TwoAWindow(unittest.TestCase):
                 self.main("capture-now", W1)
             self.assertNotIn("tok3n", str(e.exception.code))
         self.assertEqual(self.calls, [])
+
+    def test_an_earlier_drafts_pending_file_is_refused_not_imported(self):
+        legacy = Path(self.state, self.w.LEGACY_PENDING_FILE)
+        legacy.write_text(json.dumps({W1: A2}))
+        for argv in (("capture-now", W1), ("captures", W1, "--archive", A2)):
+            with self.assertRaises(SystemExit) as e:
+                self.main(*argv)
+            self.assertIn("earlier draft", str(e.exception.code))
+            self.assertIn("delete it", str(e.exception.code))
+            if argv[0] == "capture-now":
+                self.assertEqual(self.calls, [])  # nothing sent
+        self.assertEqual(legacy.read_text(), json.dumps({W1: A2}))  # left as is
+        self.assertFalse(Path(self.state, self.w.STATE_FILE).exists())  # and nothing imported
+        legacy.unlink()
+        self.answers["capture-now"] = self.captured
+        self.assertEqual(self.main("capture-now", W1), 0)
 
     def other_process(self):
         """A second copy of the window module: another process on this workstation (its own lock handle)."""
@@ -2459,7 +2707,8 @@ class TwoAWindow(unittest.TestCase):
         good = json.loads(Path(path).read_text())
         # a valid mode-to-mode edit: the files-only view of the same answer re-validates to itself, so only its
         # unrecorded digest refuses it (the container's fresh files-only preview would equal it)
-        files_only = self.t.preview_view({k: good[k] for k in self.w.PREVIEW_BODY_KEYS}, K4, W1, A2, "files-only")
+        files_only = self.t.preview_view({k: good[k] for k in self.w.PREVIEW_BODY_KEYS}, K4, W1, A2, "files-only",
+                                         digested=True)
         self.assertIsNone(self.t.preview_file_refusal(files_only, K4, W1))
         add = ("add", "ailab-k8s-4", "--slot", "1", "--restore-from", W1, "--preview")
         for doc, name in ((files_only, "edited.json"), (good, "copy.json")):  # the same view, other bytes
@@ -2467,7 +2716,8 @@ class TwoAWindow(unittest.TestCase):
             p = os.path.join(self.state, name)
             Path(p).write_bytes(raw)
             self.assertEqual(self.main(*add, p), 2, name)
-        Path(path).write_text(Path(path).read_text().replace('"native"', '"files-only"'))  # edited in place
+        orig = Path(path).read_bytes()
+        Path(path).write_bytes(orig.replace(b'"native"', b'"files-only"'))  # edited in place
         self.assertEqual(self.main(*add, path), 2)
         # another worker's or installation's record does not admit it either
         p = self.write_preview(good, "elsewhere.json", record=False)
@@ -2476,7 +2726,7 @@ class TwoAWindow(unittest.TestCase):
         self.assertEqual(self.main(*add, p), 2)
         self.assertEqual([c[0] for c in self.calls], ["restore-preview"])  # nothing sent
         # the file as written passes (restore it, byte for byte)
-        Path(path).write_text(json.dumps(good, indent=1, sort_keys=True) + "\n")
+        Path(path).write_bytes(orig)
         self.assertEqual(self.main(*add, path), 0)
         self.assertEqual((self.calls[-1][0], self.arg(self.calls[-1], "--restore-mode")), ("add-agent", "native"))
 
@@ -2489,17 +2739,50 @@ class TwoAWindow(unittest.TestCase):
         self.assertFalse(os.path.exists(path))
         self.assertEqual(self.emitted[-1]["preview"], ans["preview"])
         self.assertNotIn("evil", json.dumps(self.emitted[-1]))
-        # a credential-shaped session id in what the container answered: refused here too, never printed or written
-        ghp = "ghp_" + "aB3dE5gH7jK9mN1pQ3sT5vW7yZ9bC1dE3fG5"
-        sel = json.loads(json.dumps(ans["preview"]["selection"]))
-        sel["recovery"]["sessionId"] = ghp
-        self.answers["restore-preview"] = (0, dict(ans, preview=dict(ans["preview"], selection=sel)))
-        path = os.path.join(self.state, "pv-ghp.json")
-        self.assertEqual(self.main("restore-preview", W1, "--archive", A2, "--out", path), 1)
-        self.assertFalse(os.path.exists(path))
-        self.assertEqual(self.emitted[-1]["preview"]["blocking"][0], "selection_malformed")
-        self.assertNotIn("ghp_", json.dumps(self.emitted[-1]))
+        # a raw (not digested) session id or path in what the container answered: refused here too, never printed
+        # or written
+        for field, raw in (("sessionId", RELAY_CRED), ("sessionPath", f"harness/pi/sessions/{RELAY_CRED}.jsonl")):
+            sel = json.loads(json.dumps(ans["preview"]["selection"]))
+            sel["recovery"][field] = raw
+            self.answers["restore-preview"] = (0, dict(ans, preview=dict(ans["preview"], selection=sel)))
+            path = os.path.join(self.state, f"pv-raw-{field}.json")
+            self.assertEqual(self.main("restore-preview", W1, "--archive", A2, "--out", path), 1)
+            self.assertFalse(os.path.exists(path))
+            self.assertEqual(self.emitted[-1]["preview"]["blocking"][0], "selection_malformed")
+            for part in (RELAY_CRED, *RELAY_CRED.split("_")):
+                self.assertNotIn(part, json.dumps(self.emitted[-1]))
         self.assertEqual(self.w.read_state()["previews"], {})
+
+    def test_a_relay_credential_shaped_session_id_reaches_the_out_file_only_as_its_digest(self):
+        rec = hub_selection()["recovery"]
+        recovery = dict(rec, sessionId=RELAY_CRED, sessionPath=f"harness/pi/sessions/{RELAY_CRED}/{RELAY_CRED}.jsonl")
+        self.answers["restore-preview"] = self.preview_answer(selection=hub_selection(recovery=recovery))
+        path = os.path.join(self.state, "pv-cred.json")
+        self.assertEqual(self.main("restore-preview", W1, "--archive", A2, "--out", path), 0)
+        for text in (Path(path).read_text(), json.dumps(self.emitted)):
+            for part in (RELAY_CRED, *RELAY_CRED.split("_")):
+                self.assertNotIn(part, text)
+        doc = json.loads(Path(path).read_text())
+        self.assertEqual(doc["selection"]["recovery"]["sessionId"],
+                         "sha256:" + hashlib.sha256(RELAY_CRED.encode()).hexdigest()[:12])
+        self.assertRegex(doc["selection"]["recovery"]["sessionPath"], r"^sha256:[0-9a-f]{12}$")
+        # and add takes that file (it re-validates as digests)
+        self.assertEqual(self.main("add", "ailab-k8s-4", "--slot", "1", "--restore-from", W1, "--preview", path), 0)
+        self.assertEqual(self.calls[-1][0], "add-agent")
+
+    def test_a_malformed_selection_the_container_dropped_keeps_its_reason(self):
+        body = hub_preview(selection=hub_selection(extra=1))
+        view = self.t.preview_view(body, K4, W1, A2, "native")
+        self.assertEqual((view["selection"], view["blocking"]), (None, ["selection_malformed"]))
+        self.answers["restore-preview"] = (1, {"op": "restore-preview", "status": 200, "preview": view})
+        self.assertEqual(self.main("restore-preview", W1, "--archive", A2), 1)
+        self.assertEqual(self.emitted[-1]["preview"]["blocking"], ["selection_malformed"])  # not no_selection
+        self.assertNotIn("error", self.emitted[-1])  # the view rebuilt to itself
+        # a genuinely absent selection stays no_selection
+        view = self.t.preview_view(hub_preview(selection=None), K4, W1, A2, "native")
+        self.answers["restore-preview"] = (1, {"op": "restore-preview", "status": 200, "preview": view})
+        self.main("restore-preview", W1, "--archive", A2)
+        self.assertIn("no_selection", self.emitted[-1]["preview"]["blocking"])
 
     def test_preview_records_are_bounded(self):
         key = self.w.preview_key(K4, W1, A2)
@@ -2796,6 +3079,142 @@ class TwoAWindow(unittest.TestCase):
         self.assertEqual(self.w.holder_cluster(bound_holder(1, "bb258def")), "ailab-k8s-3")
         for h in ("", "window-abcdefabcdef-1", bound_holder(1, "deadbeef"), "close-x-1", bound_holder(1) + "x"):
             self.assertIsNone(self.w.holder_cluster(h), h)
+
+
+class FakeDocker:
+    """docker as the window runs it: `ps` lists the call containers that run (exiting on their own after exit_after
+    listings, if set), `stop` stops them, `run` is one call. Every argv is recorded, and each ps, stop and run is also
+    appended to events (to order it against the Lease)."""
+
+    def __init__(self, events, running=(), exit_after=None, ps_fails=False, stop_fails=False):
+        self.events, self.running, self.exit_after = events, list(running), exit_after
+        self.ps_fails, self.stop_fails, self.argv, self.ps = ps_fails, stop_fails, [], 0
+
+    def __call__(self, args, **kw):
+        self.argv.append(list(args))
+        if args[:2] == ["docker", "ps"]:
+            self.events.append(("ps",))
+            self.ps += 1
+            if self.ps_fails:
+                return mock.Mock(returncode=1, stdout=b"", stderr=b"Cannot connect to the Docker daemon")
+            if self.exit_after is not None and self.ps > self.exit_after:
+                self.running = []
+            return mock.Mock(returncode=0, stdout="".join(i + "\n" for i in self.running).encode(), stderr=b"")
+        if args[:2] == ["docker", "stop"]:
+            self.events.append(("stop",))
+            if not self.stop_fails:
+                self.running = [i for i in self.running if i not in args]
+            return mock.Mock(returncode=1 if self.stop_fails else 0, stdout=b"", stderr=b"")
+        if args[:2] == ["docker", "run"]:
+            self.events.append(("run",))
+            return mock.Mock(returncode=0, stdout=b'{"op": "x"}\n', stderr=b"")
+        raise AssertionError(f"unexpected {args}")
+
+
+class CallContainers(unittest.TestCase):
+    """A killed command releases the workstation lock, but its authenticated call container runs on: every container
+    is labelled; open and revise refuse while one runs; close waits for them (bounded), then stops the rest, before it
+    takes the Lease. docker is a fake here."""
+    real_docker_ps = True  # Close.setUp keeps the real call_containers (it runs the fake docker)
+    LIVE = "a" * 12
+
+    def setUp(self):
+        Close.setUp(self)
+        w = self.w
+        w.CALL_POLL_S, w.CALL_DRAIN_S = 0.01, 0.3
+        take = self.lease.take
+        self.lease.take = lambda *a, **k: (self.events.append(("take",)), take(*a, **k))[1]
+        quiet = redirect_stderr(io.StringIO())
+        self.err = quiet.__enter__()
+        self.addCleanup(quiet.__exit__, None, None, None)
+
+    def docker(self, **kw):
+        fake = FakeDocker(self.events, **kw)
+        p = mock.patch.object(self.w.subprocess, "run", fake)
+        p.start()
+        self.addCleanup(p.stop)
+        return fake
+
+    def kinds(self):
+        return [e[0] for e in self.events]
+
+    def test_every_call_container_carries_the_label_and_a_name_from_its_holder_and_op(self):
+        w = load("relay_e2e_window_label", ROOT / "scripts" / "relay-e2e-window.py")
+        self.assertEqual(w.CALL_LABEL, "ailab.relay-e2e-call=1")
+        fake = self.docker()
+        holder = bound_holder(1765900000)
+        w.set_holder(holder)
+        w.call("u", "pw", "captures", "ailab-k8s-4", W1)
+        w.call("u", "pw", "capture-now", "ailab-k8s-4", W1, "--archive-id", A2, "--until", "1")
+        w.set_holder(None)
+        w.call("u", "pw", "slots", "ailab-k8s-4")
+        names = []
+        for argv in fake.argv:
+            self.assertEqual(argv[:2], ["docker", "run"])
+            self.assertEqual(argv[argv.index("--label") + 1], "ailab.relay-e2e-call=1")
+            names.append(argv[argv.index("--name") + 1])
+        self.assertRegex(names[0], rf"^relay-e2e-captures-{holder}-[0-9a-f]{{6}}$")
+        self.assertRegex(names[1], rf"^relay-e2e-capture-now-{holder}-[0-9a-f]{{6}}$")
+        self.assertRegex(names[2], r"^relay-e2e-slots-noholder-[0-9a-f]{6}$")
+        self.assertEqual(len(set(names)), 3)
+
+    def test_close_waits_for_a_running_call_container_before_it_takes_the_lease(self):
+        fake = self.docker(running=[self.LIVE], exit_after=3)
+        self.assertEqual(self.w.close_window(), 0)
+        self.assertEqual(fake.argv[0], ["docker", "ps", "-q", "--filter", "label=ailab.relay-e2e-call=1"])
+        k = self.kinds()
+        self.assertEqual(k[:5], ["ps", "ps", "ps", "ps", "take"])  # it exited on its own: nothing stopped
+        self.assertNotIn("stop", k)
+
+    def test_close_stops_a_call_container_that_outlives_the_wait_before_it_takes_the_lease(self):
+        fake = self.docker(running=[self.LIVE, "b" * 64])
+        start = time.monotonic()
+        self.assertEqual(self.w.close_window(), 0)
+        self.assertLess(time.monotonic() - start, 5)  # bounded
+        self.assertIn(["docker", "stop", "-t", "10", self.LIVE, "b" * 64], fake.argv)
+        k = self.kinds()
+        self.assertLess(k.index("stop"), k.index("take"))
+        self.assertEqual(k[k.index("stop") + 1], "ps")  # and confirmed gone before the Lease
+        self.assertIn("revoke", k)
+
+    def test_close_goes_on_when_docker_cannot_list_or_stop_them_and_says_so(self):
+        for kw in ({"ps_fails": True}, {"running": [self.LIVE], "stop_fails": True}):
+            self.events.clear()
+            self.lease.holder, self.lease.exp = f"window-abc-{int(time.time() + 2000)}", time.time() + 1000
+            self.undone = [[dict(AGENT)], []]
+            self.docker(**kw)
+            self.assertEqual(self.w.close_window(), 1, kw)  # its revokes end the container's authority
+            k = self.kinds()
+            self.assertIn("take", k)
+            self.assertEqual(k.count("revoke"), 2, kw)
+            self.assertIn("label=ailab.relay-e2e-call=1", self.err.getvalue())
+
+    def test_open_and_revise_refuse_while_a_call_container_runs_or_docker_cannot_say(self):
+        w = self.w
+        w.preflight = lambda *a: (_ for _ in ()).throw(w.Refused("preflight reached"))
+        for kw in ({"running": [self.LIVE]}, {"ps_fails": True}):
+            self.events.clear()
+            self.docker(**kw)
+            self.assertEqual(w.open_window("0.24.0", 30), 7, kw)
+            self.assertEqual(w.revise_in_window("ailab-k8s-4", "current", "0.24.0", None, True), 7, kw)
+            self.assertEqual(set(self.kinds()), {"ps"}, kw)  # no Lease, no call
+        self.docker()  # none runs: open goes on to its preflight, revise to its call
+        self.assertEqual(w.open_window("0.24.0", 30), 2)
+        self.assertIn("preflight reached", self.err.getvalue())
+
+    def test_the_lock_and_the_state_have_one_fixed_path_per_user(self):
+        src = (ROOT / "scripts" / "relay-e2e-window.py").read_text()
+        self.assertNotIn("RELAY_E2E_STATE_DIR", src)
+        with mock.patch.dict(os.environ, {"RELAY_E2E_STATE_DIR": tempfile.gettempdir()}):
+            m = load("relay_e2e_window_paths", ROOT / "scripts" / "relay-e2e-window.py", raw=True)
+        self.assertEqual(m.state_dir(), Path.home() / ".relay-e2e-window")  # the environment moves nothing
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        m.STATE_DIR = d  # a test relocates the lock and the state together
+        m.set_pending(W1, A2)
+        with m.workstation_lock():
+            self.assertEqual(sorted(os.listdir(d)), sorted([m.LOCK_FILE, m.STATE_FILE]))
+        self.assertEqual(m.pending_captures(), {W1: A2})
 
 
 class Reaper(unittest.TestCase):
