@@ -1619,10 +1619,10 @@ def release_own_pins(names: dict, still, end: float, call_fn) -> dict:
 
 def close_request(kind: str, ref: str, worker: str | None, args: tuple, snap: dict, holder: str, write,
                   until: int) -> tuple[dict, bool]:
-    """close's Delete of one session (its session_ref), or the fence of its stuck `worker`: (the record, whether this call decided it). An
-    open record is resolved first and its SAME id re-sent (R5), but not while its earlier sender may still run
-    (sender_may_run): then nothing is sent and the caller comes back at its next poll. The send is one persisted dispatch
-    (send_request)."""
+    """close's Delete of one session (its session_ref), or the fence of its stuck `worker`: (the record, whether this
+    call decided it). An open record is resolved first and its SAME id re-sent (R5), but not while its earlier sender may
+    still run (sender_may_run): then nothing is sent and the caller comes back at its next poll. The send is one persisted
+    dispatch (send_request)."""
     key = rec = None
     open_ = [kv for kv in request_chain(ref, kind, worker) if kv[1]["status"] in OPEN_STATUSES]
     if open_:
@@ -2516,7 +2516,7 @@ def worker_rows(worker: str, timeout: float = PSQL_TIMEOUT_S) -> list[dict]:
         "AND j.worker_id = w.id AND j.installation_id = w.installation_id AND j.actor_id IN (SELECT id FROM a) "
         "AND j.approved_by IN (SELECT id FROM a)), "
         "'otherStartJobs', " + OTHER_START_JOBS + ", "
-        "'undone', (" + UNDONE + "),'adminUsers', (SELECT count(*) FROM a))) "
+        "'undone', (" + UNDONE + "), 'adminUsers', (SELECT count(*) FROM a))) "
         "FROM workers w WHERE w.id = :'worker')::text, '[]')", _timeout=timeout, worker=worker, subject=ADMIN_SUBJECT))
 
 
@@ -3419,7 +3419,8 @@ READ_SQL["own_pins"] = (
     "'installationId', ar.installation_id, 'sessionId', (SELECT min(ln.sid::text) FROM ln WHERE ln.wid = w.id), "
     "'owned', ((SELECT count(1) FROM adm) = 1 AND NOT " + _foreign_worker("w") + " AND "
     "(SELECT count(1) FROM ln WHERE ln.wid = w.id) <= 1 AND NOT EXISTS (SELECT 1 FROM ln WHERE ln.wid = w.id AND NOT ("
-    "ln.sid IS NOT DISTINCT FROM w.logical_session_id AND EXISTS (SELECT 1 FROM cluster_sessions cs WHERE cs.tenant_id = " + _T + " AND cs.id = ln.sid AND "
+    "ln.sid IS NOT DISTINCT FROM w.logical_session_id AND EXISTS (SELECT 1 FROM cluster_sessions cs "
+    "WHERE cs.tenant_id = " + _T + " AND cs.id = ln.sid AND "
     "cs.installation_id = :'inst'::uuid) AND NOT EXISTS (SELECT 1 FROM cluster_start_jobs j WHERE j.tenant_id = " + _T
     + " AND j.logical_session_id = ln.sid AND NOT " + _mine("j") + ") AND NOT EXISTS "
     "(SELECT 1 FROM workers w2 WHERE w2.tenant_id = " + _T + " AND w2.logical_session_id = ln.sid "
@@ -4117,9 +4118,9 @@ def send_request(key: str, rec: dict, session: str, args_fn, send_fn, until: flo
                  must_print: bool = True) -> tuple[dict, int, dict]:
     """Dispatch ONE persisted request. Order (R5): the record exists (reserved), its line is printed (`say`), the
     record is marked uncertain with its --until, THEN the container is prepared and started: if this tool dies in between,
-    the record says `uncertain`. A failure it survives before the start is `sent: false` (not_started). A closed pipe drops a never-sent
-    reservation and sends nothing, except for close (must_print false): its ids are in the state file, and a lost
-    terminal must not leave a session behind. Explicitly nothing sent: the record is what it was. A validated
+    the record says `uncertain`. A failure it survives before the start is `sent: false` (not_started). A closed pipe
+    drops a never-sent reservation and sends nothing, except for close (must_print false): its ids are in the state file,
+    and a lost terminal must not leave a session behind. Explicitly nothing sent: the record is what it was. A validated
     {accepted} is `accepted`. A coded refusal this request's handler throws (applicable_refusal) is `refused`, but only
     for a record's FIRST dispatch: the refusal of a retry says nothing about an earlier dispatch, so a record that was
     uncertain stays so until the journal or proven_lost settles it. Everything else is `uncertain` (never a new id).
