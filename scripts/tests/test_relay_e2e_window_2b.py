@@ -35,6 +35,7 @@ CUTOFF = "2026-12-16T10:05:00.000000Z"  # the Suspend's cutoff: the final was ca
 GRACE_END = "2026-12-16T10:05:00.000004Z"  # suspended_at + graceSeconds (300), a second clock reading of one UPDATE
 SECRET = "Ab3dEf6hIj9K_mN0pQr3sT6vW9xY_z2bC5eF8hJ1kM4"
 TENANT = "d1111111-1111-4111-8111-111111111111"
+RELEASE = "relay-1.2.3"  # no real release: --expect-release names it, nothing in the tool does
 HOLDER = "window-cc741145-abcdefabcdef-1797431744"  # a holder this tool writes (bound_holder's form)
 LEDGERS = ("openRuns", "archivesLive", "reposLive", "pushesPending", "archiveSessionsLive", "livePins",
            "liveRestores", "reservations", "workersLive")
@@ -147,6 +148,12 @@ def as_session(snap, sid, slot=SLOT, inst=K4):
     for p in s["pins"]:
         p["sessionId"] = sid
     return s
+
+
+def sending(first, *then):
+    """The snapshots of a run that sends: the first is read twice, for the decision, and after the credentials for the
+    recheck right before the dispatch (finding 23)."""
+    return [first, first, *then]
 
 
 def mixed(snap):
@@ -460,7 +467,7 @@ class Predicates(Quiet):
             w.update_state(lambda d: d["requests"].clear())
             w.request_reserve(f"delete/{S}/1", "delete", OP2, HOLDER)
             if status != "reserved":
-                w.request_update(f"delete/{S}/1", status=status)
+                w.request_update(f"delete/{S}/1", status=status, until=2, dispatchedAt=1)
             self.assertEqual(w.deletion_cause(expired), "unknown", status)
         w.update_state(lambda d: d["requests"].clear())
         w.request_reserve(f"delete/{S2}/1", "delete", OP2, HOLDER)  # another session's does not
@@ -753,6 +760,20 @@ class Sql(Quiet):
         for why, sql in bad.items():
             self.assertTrue(tenant_violations(sql, T), why)
 
+    def test_the_ledgers_count_a_restore_whose_worker_was_never_created_finding_19(self):
+        """An Add that restores commits its job, its restore and its pin (on another agent's archive) before the approval
+        that creates the worker. Both statements find them by the JOB's worker id, and the pin by its owner."""
+        for name, session in (("session", ":'session'::uuid"), ("candidates", "s.id")):
+            sql = self.w.READ_SQL[name]
+            ledger = {k: sql[sql.index(f"'{k}', ", sql.index("'openRuns', ")):].split(", '", 1)[0] + sql[sql.index(
+                f"'{k}', ", sql.index("'openRuns', ")):][:900] for k in ("liveRestores", "livePins")}
+            jobs = ("SELECT lj.worker_id FROM cluster_start_jobs lj WHERE lj.tenant_id = :'tenant'::uuid AND "
+                    f"lj.logical_session_id = {session})")
+            self.assertRegex(ledger["liveRestores"], r"FROM agent_restores x WHERE [^A]+AND x\.worker_id IN \(")
+            self.assertIn(jobs, ledger["liveRestores"], name)
+            self.assertIn("OR x.owner_id IN (", ledger["livePins"], name)
+            self.assertIn(jobs, ledger["livePins"], name)
+
     def test_the_tenant_lookup_is_the_only_statement_without_the_predicate_and_returns_ids_only(self):
         self.assertNotIn(":'tenant'", self.w.READ_SQL["tenant"])
         self.assertIn("e.installation_id = :'inst'::uuid", self.w.READ_SQL["tenant"])
@@ -1008,9 +1029,10 @@ EXACT_KEYS = {
                           "workerId", "jobState", "jobRunningAt", "nativeState", "nativeReadyAt", "nativeReadyWhyNot"},
 }
 REQUEST_RECORD = {"key", "kind", "operationId", "body", "holder", "createdAt", "sentCount", "status", "firstResponse",
-                  "settledAt", "until", "superseded"}
+                  "settledAt", "until", "dispatchedAt", "superseded"}
 ATTEMPT_RECORD = {"n", "operationId", "name", "body", "previewSha256", "sourceWorkerId", "archiveId", "holder", "status",
-                  "jobId", "workerId", "firstResponse", "until", "predecessorWorkerId", "sentCount", "superseded"}
+                  "jobId", "workerId", "firstResponse", "until", "dispatchedAt", "predecessorWorkerId", "sentCount",
+                  "superseded"}
 ACCOUNTING = {"runCount", "openRuns", "runningSecondsTotal", "closedSumSeconds", "sessionCapSeconds", "tenantCapSeconds",
               "graceSeconds"}
 
@@ -1087,6 +1109,14 @@ class TwoB(Quiet):
     def record(self, key):
         return self.w.read_state()["requests"][key]
 
+    def sender_gone(self):
+        """Time passes: every dispatch so far is older than its container's timeout plus one HTTP timeout."""
+        def age(d):
+            for r in [*d["requests"].values(), *(a for x in d["resumes"].values() for a in x["attempts"])]:
+                if r["dispatchedAt"] is not None:
+                    r["dispatchedAt"] -= self.w.SEND_TIMEOUT_S + self.w.HTTP_TIMEOUT_S + 1
+        self.w.update_state(age)
+
 
 class SessionOps(TwoB):
     def test_suspend_is_done_only_when_the_database_says_suspended(self):
@@ -1152,12 +1182,12 @@ class SessionOps(TwoB):
     def test_a_zero_wait_suspend_reads_the_committed_state_once_after_acceptance_finding_16(self):
         suspending = mutated(running_snap(), ("session", "state"), "suspending")
         suspending["observedAt"] = "2026-12-16T10:00:07.000000Z"
-        self.snaps = [running_snap(), suspending, suspended_snap()]
+        self.snaps = sending(running_snap(), suspending, suspended_snap())
         self.assertEqual(self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0"), 1)
         out = self.assertOutput("suspend", accepted=True, done=False, outcome="timeout",
                                 observedAt="2026-12-16T10:00:07.000000Z")
         self.assertEqual(out["session"]["state"], "suspending")  # what the database committed, not what was sent
-        self.assertEqual(self.reads, 2)  # the ownership snapshot, then exactly one observation
+        self.assertEqual(self.reads, 3)  # the decision, the recheck before the send, then exactly one observation
         # one that finds it Suspended already is done
         self.snaps = [suspended_snap()]
         self.assertEqual(self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0"), 0)
@@ -1232,7 +1262,8 @@ class SessionOps(TwoB):
         self.assertEqual((rec["status"], rec["sentCount"]), ("uncertain", 1))
         op1 = rec["operationId"]
         self.assertIsNone(self.emitted[-1]["accepted"])
-        # again: the SAME id and body go out (the hub's journal makes it idempotent)
+        # again, once its sender is gone: the SAME id and body go out (the hub's journal makes it idempotent)
+        self.sender_gone()
         self.assertEqual(self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0"), 1)
         self.assertEqual([self.arg(c, "--operation-id") for c in self.calls_of("session-action")], [op1, op1])
         self.assertEqual(list(self.w.read_state()["requests"]), [key])
@@ -1263,6 +1294,9 @@ class SessionOps(TwoB):
                                       "error": {"code": "session_purge_required"}}),
             "that id was used": (1, {"op": "session-action", "sent": True, "status": 409, "accepted": False,
                                      "error": {"code": "operation_conflict"}}),
+            "its own refusal, of the RETRY (finding 20)": (1, {"op": "session-action", "sent": True, "status": 409,
+                                                               "accepted": False, "error": {
+                                                                   "code": "suspended_cap_reached"}}),
             "a 200 that does not say accepted": (1, {"op": "session-action", "sent": True, "status": 200,
                                                      "accepted": False, "error": "the answer does not say accepted"}),
             "accepted, the sign-out unconfirmed": (4, {"op": "session-action", "sent": True, "status": 200,
@@ -1272,6 +1306,7 @@ class SessionOps(TwoB):
             self.w.update_state(lambda d: d["requests"].clear())
             self.answers["session-action"] = (1, {"op": "session-action", "sent": True, "error": "no answer"})
             self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0")
+            self.sender_gone()
             first = self.record(key)
             self.assertEqual(first["status"], "uncertain")
             self.answers["session-action"] = answer
@@ -1281,7 +1316,7 @@ class SessionOps(TwoB):
             self.assertEqual(list(self.w.read_state()["requests"]), [key], name)
             self.assertIsNone(self.assertOutput("suspend", outcome="uncertain", done=False)["accepted"], name)
             if answer[1].get("sent") is False:  # this retry never left: the count and the --until are the first send's
-                self.assertEqual((rec["sentCount"], rec["until"]), (1, first["until"]), name)
+                self.assertEqual(rec, first, name)
 
     def test_a_fresh_request_settles_as_unsent_only_on_explicit_evidence_finding_4(self):
         key = f"suspend/{S}/{W1}/1"
@@ -1452,10 +1487,12 @@ class SessionOps(TwoB):
         want = str(self.w.uuid.uuid5(self.w.NS, f"{self.holder}/stop/ailab-k8s-4/{W1}"))  # the id a Stop always had
         rec = self.record(f"stop/{S}/{W1}/1")
         self.assertEqual((rec["operationId"], rec["status"]), (want, "uncertain"))
+        self.sender_gone()
         self.main("stop", "ailab-k8s-4", W1, "--wait-s", "0")  # a retry replays the same Stop, through the same endpoint
         self.assertEqual([self.arg(c, "--operation-id") for c in self.calls_of("stop-agent")], [want] * 2)
         self.assertEqual(self.calls_of("session-action"), [])
-        # refused (that names the worker: only a Stop's code): the next attempt has another derived id
+        # a fresh one refused (that names the worker: only a Stop's code): the next attempt has another derived id
+        self.w.update_state(lambda d: d["requests"].clear())
         self.answers["stop-agent"] = (1, {"op": "stop-agent", "sent": True, "status": 409,
                                           "error": {"code": "session_worker_mismatch"}})
         self.main("stop", "ailab-k8s-4", W1, "--wait-s", "0")
@@ -1536,7 +1573,7 @@ class SessionOps(TwoB):
 
     def test_delete_is_done_only_when_the_purge_holds(self):
         """Mutations 2 and 6."""
-        self.snaps = [suspended_snap(), mutated(purged_snap(), ("purge", "livePins"), 1)]
+        self.snaps = sending(suspended_snap(), mutated(purged_snap(), ("purge", "livePins"), 1))
         self.assertEqual(self.main("delete-session", "ailab-k8s-4", S, "--wait-s", "0"), 1)
         self.assertFalse(self.emitted[-1]["done"])
         self.assertEqual(self.record(f"delete/{S}/1")["status"], "accepted")
@@ -1610,7 +1647,7 @@ class SessionOps(TwoB):
         self.answers["session-action"] = (1, {"op": "session-action", "sent": True, "error": "no answer"})
         self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0")  # uncertain, and nothing can come of it after the purge
         del self.answers["session-action"]
-        self.snaps = [suspended_snap(), purged_snap()]
+        self.snaps = sending(suspended_snap(), purged_snap())
         self.assertEqual(self.main("delete-session", "ailab-k8s-4", S, "--wait-s", "1"), 0)
         s, d = self.record(f"suspend/{S}/{W1}/1"), self.record(f"delete/{S}/1")
         self.assertEqual((s["status"], s["superseded"]), ("uncertain", True))  # its own status stays honest
@@ -1826,7 +1863,9 @@ class SessionsAndSession(TwoB):
             self.assertEqual([p for p in SECRET.split("_") if p in text], [], path)
 
 
-class Resume(TwoB):
+class ResumeCase(TwoB):
+    """A Suspended session, its recorded final preview FILE, and a container that answers as add_agent does."""
+
     def setUp(self):
         super().setUp()
         self.view = self.t.preview_view(hub_preview(), K4, W1, A2, "native")
@@ -1882,6 +1921,8 @@ class Resume(TwoB):
         return self.main("resume", "ailab-k8s-4", S, "--preview", path or self.path, "--wait-s", wait, "--ready-wait-s",
                          ready, *extra)
 
+
+class Resume(ResumeCase):
     def test_a_resume_is_dispatched_with_wait_0_and_the_tools_own_names_and_ids(self):
         self.assertEqual(self.resume(), 1)  # accepted, not ready
         call = self.calls_of("add-agent")[0]
@@ -2034,6 +2075,7 @@ class Resume(TwoB):
         # the state is no longer suspended (the hub applied it): the attempt is still continued, not refused
         self.answers["add-agent"] = self.add_answer
         self.snaps = [mutated(suspended_snap(), ("session", "state"), "resuming")]
+        self.sender_gone()
         self.assertEqual(self.resume(), 1)
         calls = self.calls_of("add-agent")
         self.assertEqual([self.arg(c, "--operation-id") for c in calls], [a["operationId"]] * 2)
@@ -2107,6 +2149,7 @@ class Resume(TwoB):
         for other in ({"byAdmin": False, "sessionId": S}, {"byAdmin": True, "sessionId": S2}):
             self.db.jobs = [dict({"id": J2, "workerId": W2, "state": "queued", "operationId": op, "installationId": K4},
                                  **other)]
+            self.sender_gone()
             self.assertEqual(self.resume(), 1)
             self.assertOutput("resume", outcome="uncertain", error="refusal-not-reconciled", resend=True)
 
@@ -2140,6 +2183,7 @@ class Resume(TwoB):
             self.assertEqual(self.resume(), 1, name)
             self.assertEqual(self.attempts()[0]["status"], "uncertain", name)
             self.assertOutput("resume", outcome="uncertain", accepted=None, done=False)
+            self.sender_gone()
             first = self.attempts()[0]
             self.answers["add-agent"] = (2, {"op": "add-agent", "sent": False, "error": "login-failed"})
             self.assertEqual(self.resume(), 1, name)  # this retry never left; the first one may have landed
@@ -2166,10 +2210,10 @@ class Resume(TwoB):
                 self.db.jobs = [{"id": J2, "workerId": None, "state": "queued", "operationId": first["operationId"],
                                  "byAdmin": True, "installationId": K4, "sessionId": S2}] if block == "job elsewhere" else []
                 self.db.fail = {"jobs_by_operation": True} if block == "jobs unreadable" else {}
-                self.assertEqual(self.resume(), 1, block)
+                self.assertEqual(self.resume(), 7 if block == "container" else 1, block)
                 self.assertEqual(self.attempts()[0]["status"], "uncertain", block)
-                # (each retry is a new dispatch with this window's --until: put the first one's back)
-                w.attempt_update(S, 1, until=first["until"], sentCount=1)
+                # (each retry is a new dispatch, with this window's --until: put the first one's back)
+                w.attempt_update(S, 1, **{k: first[k] for k in w.DISPATCH_FIELDS})
             self.db.jobs, self.db.fail = [], {}
             self.answers["add-agent"] = self.add_answer
             self.assertEqual(self.resume(), 1)
@@ -2212,6 +2256,183 @@ class Resume(TwoB):
         self.w.say = mock.Mock(side_effect=BrokenPipeError())
         self.assertEqual(self.resume(), 1)
         self.assertEqual((self.calls, self.w.read_state()["resumes"]), ([], {}))
+
+
+class Round2(ResumeCase):
+    """Review round 2, findings 20 to 26: the window's commands (close's are in TwoBClose)."""
+    LATER = ("suspend", "ailab-k8s-4", S, "--wait-s", "0")
+    NO_ANSWER = (1, {"op": "session-action", "error": "timed out after 180s", "sent": None})
+
+    def uncertain(self, kind="suspend"):
+        """One request of `kind` whose container never answered, and the record it left."""
+        self.answers.update({"session-action": self.NO_ANSWER, "stop-agent": self.NO_ANSWER})
+        self.snaps = [suspended_snap() if kind == "delete" else running_snap()]
+        argv = {"suspend": self.LATER, "stop": ("stop", "ailab-k8s-4", W1, "--wait-s", "0"),
+                "delete": ("delete-session", "ailab-k8s-4", S, "--wait-s", "0")}[kind]
+        self.assertEqual(self.main(*argv), 1)
+        key = f"delete/{S}/1" if kind == "delete" else f"{kind}/{S}/{W1}/1"
+        self.assertEqual(self.record(key)["status"], "uncertain")
+        return argv, key
+
+    def test_a_retry_waits_until_its_earlier_sender_is_gone_finding_20(self):
+        """A killed host leaves a container that can still send: nothing is re-sent, or replaced, beside it."""
+        w = self.w
+        argv, key = self.uncertain()
+        rec, n = self.record(key), len(self.calls)
+        del self.answers["session-action"]
+        self.assertEqual(self.main(*argv), 7)  # too young: its request may still be on its way
+        self.assertOutput("suspend", sent=False, accepted=None, outcome="uncertain", error="earlier-sender-may-run")
+        self.sender_gone()
+        aged = self.record(key)
+        w.call_containers = lambda: ["0123456789ab"]
+        self.assertEqual(self.main(*argv), 7)  # old enough, but a call container still runs
+        w.call_containers = mock.Mock(side_effect=SystemExit("docker failed"))
+        self.assertEqual(self.main(*argv), 7)  # docker cannot say
+        self.assertEqual((len(self.calls), self.record(key), rec["operationId"]), (n, aged, aged["operationId"]))
+        w.call_containers = lambda: []
+        self.main(*argv)
+        self.assertEqual([self.arg(c, "--operation-id") for c in self.calls_of("session-action")], [rec["operationId"]] * 2)
+        self.assertEqual(w.SEND_TIMEOUT_S + w.HTTP_TIMEOUT_S, 210)
+        self.assertIn(f"timeout={w.HTTP_TIMEOUT_S})", (ROOT / "scripts" / "relay-admin-call.py").read_text())
+
+    def test_a_retrys_refusal_never_settles_the_earlier_dispatch_finding_20(self):
+        argv, key = self.uncertain()
+        self.sender_gone()
+        self.answers["session-action"] = (1, {"op": "session-action", "sent": True, "status": 409, "accepted": False,
+                                              "error": {"code": "suspended_cap_reached"}})
+        self.assertEqual(self.main(*argv), 1)
+        self.assertOutput("suspend", outcome="uncertain", accepted=None, status=409, error={"code": "suspended_cap_reached"})
+        self.assertEqual((self.record(key)["status"], list(self.w.read_state()["requests"])), ("uncertain", [key]))
+
+    def test_a_resume_retry_follows_the_same_two_rules_finding_20(self):
+        self.answers["add-agent"] = (1, {"op": "add-agent", "sent": None, "error": "timed out"})
+        self.assertEqual(self.resume(), 1)
+        first, n = self.attempts()[0], len(self.calls)
+        self.answers["add-agent"] = (1, {"op": "add-agent", "sent": True, "status": 409, "error": {"code": "slot_busy"}})
+        self.assertEqual(self.resume(), 7)
+        self.assertOutput("resume", sent=False, outcome="uncertain", error="earlier-sender-may-run")
+        self.assertEqual((len(self.calls), self.attempts()), (n, [first]))
+        self.sender_gone()
+        self.assertEqual(self.resume(), 1)  # sent, refused, no start job: the FIRST dispatch is still not settled
+        self.assertOutput("resume", outcome="uncertain", accepted=None, error={"code": "slot_busy"}, resend=True)
+        self.assertEqual([(a["status"], a["operationId"]) for a in self.attempts()], [("uncertain", first["operationId"])])
+        self.assertEqual(self.resume("--new-attempt"), 2)
+
+    def test_a_reservation_never_hides_the_other_endpoints_request_finding_21(self):
+        """A Stop that failed to sign in, then a Suspend nobody answered: the Stop's retry must not send beside it."""
+        stop = ("stop", "ailab-k8s-4", W1, "--wait-s", "0")
+        for status, answer in (("uncertain", self.NO_ANSWER), ("accepted", (0, {"op": "session-action", "sent": True,
+                                                                               "status": 200, "accepted": True}))):
+            self.w.update_state(lambda d: d["requests"].clear())
+            self.calls.clear()
+            self.snaps = [running_snap()]
+            self.answers.update({"stop-agent": (2, {"op": "stop-agent", "sent": False, "error": "login-failed"}),
+                                 "session-action": answer})
+            self.main(*stop)
+            self.assertEqual(self.record(f"stop/{S}/{W1}/1")["status"], "reserved")
+            self.main(*self.LATER)
+            self.assertEqual(self.record(f"suspend/{S}/{W1}/1")["status"], status)
+            self.sender_gone()
+            self.assertEqual(self.main(*stop), 1)
+            self.assertEqual([c[0] for c in self.calls], ["stop-agent", "session-action"], status)  # nothing more was sent
+            self.assertOutput("stop", sent=False, resolved="polling-suspend", requestKey=f"suspend/{S}/{W1}/1")
+
+    def test_a_session_that_moved_on_is_polled_whatever_the_record_says_finding_22(self):
+        for kind, moved, finished in (
+                ("delete", mutated(suspended_snap(), ("session", "state"), "deleting"), purged_snap()),
+                ("delete", mutated(purged_snap(), ("purge", "reposLive"), 1), purged_snap()),
+                ("suspend", mutated(running_snap(), ("session", "state"), "suspending"), suspended_snap()),
+                ("suspend", mutated(running_snap(), ("session", "state"), "deleting"), None),
+                ("stop", mutated(running_snap(), ("session", "state"), "suspending"), suspended_snap())):
+            self.w.update_state(lambda d: d["requests"].clear())
+            argv, key = self.uncertain(kind)
+            self.sender_gone()
+            n, rec = len(self.calls), self.record(key)
+            self.snaps = [moved]  # and no journal row of ours: this request never arrived, or not yet
+            self.assertEqual(self.main(*argv), 1, kind)
+            op = "delete-session" if kind == "delete" else kind
+            self.assertOutput(op, sent=False, accepted=None, resolved="already-underway", requestKey=key)
+            self.assertEqual((len(self.calls), self.record(key)), (n, rec), (kind, moved["session"]["state"]))
+            if finished:  # the database ends it, still without a send
+                self.snaps = [finished]
+                self.assertEqual(self.main(*argv), 0)
+                self.assertOutput(op, done=True, sent=False, accepted=None)
+                self.assertEqual(len(self.calls), n)
+
+    def during_credentials(self, change):
+        """Another administrator acts while this host fetches its credentials (OpenBao, seconds): after every check that
+        came before them."""
+        real = self.w.admin_creds
+        self.w.admin_creds = lambda: (change(), real())[1]
+
+    def test_a_request_is_rechecked_after_the_credentials_finding_23(self):
+        for argv, kind, before, then in (
+                (("delete-session", "ailab-k8s-4", S), "delete", suspended_snap(), mixed(resumed_snap(OP2))),
+                (("delete-session", "ailab-k8s-4", S), "delete", suspended_snap(),
+                 mutated(suspended_snap(), ("session", "state"), "deleting")),
+                (self.LATER[:3], "suspend", running_snap(), mixed(running_snap())),
+                (self.LATER[:3], "suspend", running_snap(), resumed_snap(OP2)),  # another current worker now
+                (("stop", "ailab-k8s-4", W1), "stop", running_snap(), mixed(running_snap()))):
+            self.setUp()
+            self.snaps = [before]
+            self.during_credentials(lambda then=then: setattr(self, "snaps", [then]))
+            self.assertNotEqual(self.main(*argv, "--wait-s", "0"), 0, (kind, then["session"]["state"]))
+            self.assertEqual(self.calls, [], kind)
+            (rec,) = self.w.read_state()["requests"].values()
+            self.assertEqual((rec["status"], rec["sentCount"]), ("reserved", 0))  # never sent, and it says so
+            self.assertOutput("delete-session" if kind == "delete" else kind, sent=False, outcome="not-sent")
+
+    def test_resume_refuses_beside_an_uncertain_request_finding_24(self):
+        """A Delete or Suspend still on its way would end the successor this Resume makes."""
+        for kind in ("delete", "suspend", "stop"):
+            self.w.update_state(lambda d: d["requests"].clear())
+            argv, key = self.uncertain(kind)
+            self.snaps = [suspended_snap()]
+            n, op = len(self.calls), self.record(key)["operationId"]
+            self.assertEqual(self.resume(), 2, kind)
+            self.assertEqual((len(self.calls), self.attempts()), (n, []), kind)
+            self.assertEqual(self.record(key)["status"], "uncertain")
+        # the hub's journal settles it: the Resume goes on
+        self.snaps = [mutated(suspended_snap(), ("journal",), [{"operationId": op, "action": "suspend", "byAdmin": True,
+                                                                "createdAt": T0}])]
+        self.assertEqual(self.resume(), 1)
+        self.assertEqual(len(self.calls_of("add-agent")), 1)
+
+    def test_a_wait_stops_the_moment_the_session_is_not_wholly_ours_finding_25(self):
+        """Another administrator resumes the session we wait on: its successor's ids are not ours to print."""
+        theirs = mixed(resumed_snap(OP2))
+        theirs["workers"][1].update(createdByAdmin=False, otherStartJobs=True)
+        for want in ("running", "suspended", "deleted"):
+            self.snaps = [suspended_snap(), theirs]
+            if want == "suspended":
+                self.snaps = [running_snap(), theirs]
+            reads = self.reads
+            self.assertEqual(self.main("session", "ailab-k8s-4", S, "--wait-for", want, "--wait-s", "5"), 1, want)
+            out = self.assertOutput("session", owned=False, reached=False, waitFor=want, session=None, accounting=None)
+            self.assertEqual(self.reads, reads + 2)  # it stopped at the first snapshot that was not ours
+            for foreign in (W2, J2, "b3333333-3333-4333-8333-333333333333", "f3333333-3333-4333-8333-333333333333"):
+                self.assertNotIn(foreign, json.dumps(out), want)
+        self.snaps = sending(running_snap(), theirs)  # and the wait of a write
+        self.assertEqual(self.main("suspend", "ailab-k8s-4", S, "--wait-s", "5"), 1)
+        out = self.assertOutput("suspend", outcome="not-ours", session=None, done=False)
+        self.assertNotIn(W2, json.dumps(out))
+
+    def test_sent_is_null_when_it_is_not_known_finding_26(self):
+        """A container that timed out, or answered no JSON, may have sent: the receipt never says it did not."""
+        for answer in ((1, {"op": "x", "error": "timed out after 180s"}), (1, {"op": "x", "sent": None, "error": "?"}),
+                       (1, {"op": "x", "sent": "no", "error": "?"})):
+            self.w.update_state(lambda d: (d["requests"].clear(), d["resumes"].clear()))
+            self.answers.update({"session-action": answer, "stop-agent": answer, "add-agent": answer})
+            self.snaps = [running_snap()]
+            self.main(*self.LATER)
+            self.assertIsNone(self.assertOutput("suspend", outcome="uncertain")["sent"])
+            self.w.update_state(lambda d: d["requests"].clear())
+            self.main("stop", "ailab-k8s-4", W1, "--wait-s", "0")
+            self.assertIsNone(self.assertOutput("stop", outcome="uncertain")["sent"])
+            self.w.update_state(lambda d: d["requests"].clear())
+            self.snaps = [suspended_snap()]
+            self.resume()
+            self.assertIsNone(self.assertOutput("resume", outcome="uncertain")["sent"])
 
 
 class AddLinkage(TwoB):
@@ -2288,13 +2509,29 @@ class WholeSessionPins(TwoB):
         self.assertEqual(self.both(), (0, 0))
         self.assertEqual([c[0] for c in self.calls], ["pin", "unpin"])
 
-    def test_the_snapshot_is_the_last_read_before_the_write(self):
+    def test_the_snapshot_is_the_last_read_before_the_write_finding_23(self):
+        """The credentials (OpenBao, seconds) first, then the one snapshot, then the Lease, then the container."""
         order = []
         self.db.on_read = lambda name, p: order.append(name)
-        real = self.w.call
-        self.w.call = lambda *a, **k: (order.append("call"), real(*a, **k))[1]
+        creds, call, current = self.w.admin_creds, self.w.call, self.lease.current
+        self.w.admin_creds = lambda: (order.append("creds"), creds())[1]
+        self.w.call = lambda *a, **k: (order.append("call"), call(*a, **k))[1]
+        self.lease.current = lambda: (order.append("lease"), current())[1]
         self.both()
-        self.assertEqual(order, ["worker_link", "session", "call"] * 2)
+        self.assertEqual(order, ["lease", "creds", "worker_link", "session", "lease", "call"] * 2)
+
+    def test_a_session_that_turns_mixed_while_the_credentials_are_read_is_not_written_to_finding_23(self):
+        creds = self.w.admin_creds
+        for links, then in (({W1: S}, lambda: setattr(self, "snaps", [mixed(self.ours)])),
+                            ({W1: None}, lambda: setattr(self.w, "worker_rows", lambda worker, **_k: [
+                                owned(worker, otherStartJobs=True)]))):  # a legacy worker, by its own rules
+            for argv in (("pin", W1, A2), ("unpin", W1, A2, self.MANUAL["id"])):
+                self.db.links, self.snaps = links, [self.ours]
+                self.w.worker_rows = lambda worker, **_k: [owned(worker)]
+                self.w.admin_creds = lambda then=then: (then(), creds())[1]
+                self.assertEqual(self.main(*argv), 2, (links, argv[0]))
+                self.assertIs(self.emitted[-1]["sent"], False)
+        self.assertEqual(self.calls, [])
 
     def test_anything_less_than_the_whole_session_sends_nothing(self):
         other = {"id": W2, "predecessor": W1, "removed": False, "environmentId": CAR2, "createdByAdmin": False,
@@ -2374,14 +2611,15 @@ class State(Quiet):
         """One valid record of every kind."""
         a = {"n": 1, "operationId": OP1, "name": "pw-web-s01-a1", "previewSha256": "1" * 64, "sourceWorkerId": W1,
              "archiveId": A2, "holder": HOLDER, "status": "accepted", "jobId": J2, "workerId": W2,
-             "firstResponse": {"status": 202, "jobId": J2}, "until": 1797431744, "predecessorWorkerId": W1, "sentCount": 1,
+             "firstResponse": {"status": 202, "jobId": J2}, "until": 1797431744, "dispatchedAt": 1797431000.5,
+             "predecessorWorkerId": W1, "sentCount": 1,
              "superseded": False, "body": {
                  "operationId": OP1, "name": "pw-web-s01-a1", "channelId": TENANT, "slot": SLOT, "sessionId": S,
                  "captureIntervalSeconds": 900, "restoreFrom": {"workerId": W1, "archiveId": A2, "sha256": "2" * 64,
                                                                 "acceptedOmissions": "3" * 64, "mode": "native"}}}
         r = {"kind": "suspend", "operationId": OP2, "body": {"operationId": OP2}, "holder": HOLDER, "createdAt": 1.5,
              "sentCount": 1, "status": "refused", "firstResponse": {"status": 409, "code": "session_state_conflict"},
-             "settledAt": 2.5, "until": 3, "superseded": False}
+             "settledAt": 2.5, "until": 3, "dispatchedAt": 2.0, "superseded": False}
         return {"version": 2, "pendingCaptures": {W1: A2}, "previews": {f"{K4}/{W1}/{A2}": ["1" * 64]},
                 "requests": {self.KEY: r}, "resumes": {S: {"attempts": [a]}},
                 "sessionFinals": {S: {"archiveId": A2, "sourceWorkerId": W1, "previewSha256": "1" * 64}},
@@ -2441,7 +2679,8 @@ class State(Quiet):
                           (a + ("body", "slot"), "relay-cc741145-s00"), (a + ("status",), "settled"),
                           (r + ("status",), "ready"), (r + ("firstResponse",), {"status": 409}),
                           (r + ("firstResponse",), {"status": 409, "code": "NOT_A_CODE"}),
-                          (r + ("firstResponse",), {"accepted": False, "status": 200}), (("version",), 1)):
+                          (r + ("firstResponse",), {"accepted": False, "status": 200}), (r + ("dispatchedAt",), None),
+                          (r + ("until",), None), (a + ("dispatchedAt",), None), (("version",), 1)):
             self.rejected(mutated(good, at, wrong), (at, wrong))
         for key in (f"suspend/{S}/1", f"suspend/{S}/{W1}/0", f"suspend/{S}/{W1}/01", f"delete/{S}/{W1}/1", f"suspend/{S}/x/1",
                     f"suspend/{S}/{W1}/1\n", SECRET):
@@ -2451,7 +2690,8 @@ class State(Quiet):
         w = self.w
         w.request_reserve(self.KEY, "suspend", OP1, HOLDER)
         before = Path(self.dir, w.STATE_FILE).read_bytes()
-        for fields in ({"firstResponse": {"status": 409, "code": SECRET}}, {"status": "nonsense"}, {"until": "x"}):
+        for fields in ({"firstResponse": {"status": 409, "code": SECRET}}, {"status": "nonsense"}, {"until": "x"},
+                       {"status": "uncertain"}):  # uncertain without the times its sender is judged by
             with self.assertRaises(SystemExit):
                 w.request_update(self.KEY, **fields)
             self.assertEqual(Path(self.dir, w.STATE_FILE).read_bytes(), before)
@@ -2590,8 +2830,8 @@ class TwoBClose(Quiet):
         self.events.append((name,))
         self.now += took
 
-    def call(self, _u, _p, *op, **_k):
-        self.act("call:" + op[0], self.costs.get(op[0], 5.0))
+    def call(self, _u, _p, *op, timeout=600, **_k):
+        self.act("call:" + op[0], min(timeout, self.costs.get(op[0], 5.0)))
         self.calls.append(op)
         a = self.answers.get(op[0], (0, {"op": op[0], "sent": True, "status": 200, "accepted": True}))
         return a(op) if callable(a) else a
@@ -2618,7 +2858,7 @@ class TwoBClose(Quiet):
         self.answers["slot-state"] = (0, copy.deepcopy(self.WIDE))
         self.db.pins = [dict(self.OWN_PIN)]
         self.role = ""
-        self.snaps = [suspended_snap(), mutated(suspended_snap(), ("session", "state"), "deleting"), purged_snap()]
+        self.snaps = sending(suspended_snap(), mutated(suspended_snap(), ("session", "state"), "deleting"), purged_snap())
 
     WRITES = ("grant", "revoke-tester", "revoke-admin", "sso", "call:session-action", "call:revoke-agent",
               "call:slot-access", "call:unpin")
@@ -2631,9 +2871,11 @@ class TwoBClose(Quiet):
         for name in self.WRITES + ("mine", "role", "creds", "undone", "edited", "pins", "sleep", "call:slot-state",
                                    "db-candidates", "db-session", "db-own_pins"):
             self.assertIn(name, done)  # the case covers every kind of thing a close does
+        revoked = next(at for name, _, at, _ in self.spent if name == "revoke-admin")
+        self.assertEqual({name for name, _, at, _ in self.spent if at > revoked}, {"mine", "sso", "db-candidates"})
         for name, limit, at, took in self.spent:
             self.assertIsNotNone(limit, name)
-            if name in ("revoke-tester", "revoke-admin", "sso"):
+            if name in ("revoke-tester", "revoke-admin", "sso") or name == "db-candidates" and at > revoked:
                 self.assertEqual(limit, end, name)
             elif name != "mine":  # the work keeps the last CLOSE_FINAL_S for the revokes
                 self.assertEqual(limit, end - self.w.CLOSE_FINAL_S, name)
@@ -2667,7 +2909,7 @@ class TwoBClose(Quiet):
 
     def test_the_session_deletes_go_out_before_any_legacy_cleanup_finding_1(self):
         self.everything()
-        self.db.sessions[S2] = [as_session(suspended_snap(), S2, SLOT2), as_session(purged_snap(), S2, SLOT2)]
+        self.db.sessions[S2] = sending(as_session(suspended_snap(), S2, SLOT2), as_session(purged_snap(), S2, SLOT2))
         self.assertEqual(self.close(), 0)
         order = self.order()
         deletes = [i for i, e in enumerate(order) if e == "call:session-action"]
@@ -2675,14 +2917,17 @@ class TwoBClose(Quiet):
         self.assertLess(max(deletes), min(order.index(e) for e in ("undone", "call:revoke-agent", "edited")))
 
     def test_a_container_that_hangs_ends_at_the_deadline_and_the_roles_still_go_finding_1(self):
-        """Deadline expiry: the first Delete never returns. Nothing else is started, nothing is called done, and the
-        time kept for it revokes the admin before the Lease ends."""
+        """Deadline expiry: no container ever returns. A Delete is given SEND_TIMEOUT_S, the legacy revoke what is left;
+        nothing else is started, nothing is called done, and the time kept for it revokes the admin before the Lease
+        ends."""
         self.everything()
         self.db.sessions[S2] = [as_session(suspended_snap(), S2, SLOT2)]
-        self.costs["session-action"] = 10 ** 6
+        self.costs.update({"session-action": 10 ** 6, "revoke-agent": 10 ** 6})
         self.answers["session-action"] = (1, {"op": "session-action", "error": "timed out"})
         self.assertEqual(self.close(), 1)
-        self.assertEqual([c[0] for c in self.calls], ["session-action"])
+        self.assertEqual([c[0] for c in self.calls], ["session-action", "session-action", "revoke-agent"])
+        took = [t for name, _, _, t in self.spent if name == "call:session-action"]
+        self.assertEqual(took, [self.w.SEND_TIMEOUT_S] * 2)
         end = self.lease.taken[1]
         revoked = [at + took for name, _, at, took in self.spent if name == "revoke-admin"]
         self.assertEqual(len(revoked), 1, "the admin's role was never revoked")
@@ -2697,20 +2942,20 @@ class TwoBClose(Quiet):
     def test_no_write_starts_at_or_after_its_until_finding_1(self):
         w, end = self.w, self.now + 900
         sent = []
-        closer = w.SessionCloser({K4: "ailab-k8s-4"}, lambda: True, end, lambda *a: sent.append(a) or (0, {}), HOLDER,
-                                 lambda: sent.append("prepare"))
+        closer = w.SessionCloser({K4: "ailab-k8s-4"}, lambda: True, end, lambda *a, recheck: sent.append(a) or (0, {}),
+                                 HOLDER, lambda: sent.append("prepare"))
         self.now = float(int(end) - w.CLOSE_UNTIL_MARGIN_S)
         self.assertFalse(closer.ready())
-        rc, out = closer.write(("session-action",))
+        rc, out = closer.write(("session-action",), lambda: None)
         self.assertEqual((sent, rc, out.get("sent")), ([], 7, False))
         self.now -= 1
         self.assertTrue(closer.ready())
-        closer.write(("session-action",))
+        closer.write(("session-action",), lambda: None)
         self.assertEqual(sent[1], ("session-action", "--until", str(int(end) - w.CLOSE_UNTIL_MARGIN_S)))
 
     def test_close_deletes_an_owned_session_and_waits_for_the_purge(self):
         """Mutation 1: without the session step the session would be left."""
-        self.snaps = [suspended_snap(), mutated(suspended_snap(), ("session", "state"), "deleting"), purged_snap()]
+        self.snaps = sending(suspended_snap(), mutated(suspended_snap(), ("session", "state"), "deleting"), purged_snap())
         self.assertEqual(self.close(), 0)
         deletes = self.calls_of("session-action")
         self.assertEqual(len(deletes), 1)
@@ -2736,17 +2981,14 @@ class TwoBClose(Quiet):
 
     def test_a_late_admission_is_found_by_the_rescan_and_deleted_finding_2(self):
         """A start job that committed after the first scan: a session with a job and NO worker yet."""
-        late = as_session(mutated(running_snap(), ("session", "state"), "starting"), S2, SLOT2)
-        late.update(workers=[], runs=[], purge=zero_purge())
-        late["session"].update(carrier=None, currentWorkerId=None)
-        late["jobs"][0].update(workerId=None, state="queued")
-        self.snaps = [suspended_snap(), purged_snap()]
+        late = self.late_session()
+        self.snaps = sending(suspended_snap(), purged_snap())
 
         def on_read(name, p):
             self.act("db-" + name)
             if name == "session" and self.calls and S2 not in self.db.sessions:  # after the first Delete went out
                 gone = as_session(purged_snap(), S2, SLOT2)
-                self.db.sessions[S2] = [late, gone]
+                self.db.sessions[S2] = sending(late, gone)
         self.db.on_read = on_read
         self.assertEqual(self.close(), 0)
         self.assertEqual([c[2] for c in self.calls_of("session-action")], [S, S2])
@@ -2756,11 +2998,86 @@ class TwoBClose(Quiet):
 
     def test_success_needs_a_rescan_that_really_happened_finding_2(self):
         """Purged at the last poll, with no time left to enumerate again: that is not "nothing left"."""
-        self.snaps = [suspended_snap(), purged_snap()]
+        self.snaps = sending(suspended_snap(), purged_snap())
+        self.w.SEND_TIMEOUT_S = 10 ** 6
         self.costs["session-action"] = self.w.CLEANUP_S - self.w.CLOSE_RESERVE_S - 12  # the first poll passes the poll's end
         self.assertEqual(self.close(), 1)
         self.assertEqual(self.report["sessions"]["notPurged"], [])
         self.assertEqual([p["why"] for p in self.report["sessions"]["problems"]], ["not-rescanned"])
+
+    def late_session(self):
+        """A session an interrupted Add committed: a start job, and no worker (its approval was refused)."""
+        late = as_session(mutated(running_snap(), ("session", "state"), "starting"), S2, SLOT2)
+        late.update(workers=[], runs=[], purge=zero_purge())
+        late["session"].update(carrier=None, currentWorkerId=None)
+        late["jobs"][0].update(workerId=None, state="queued")
+        return late
+
+    def test_an_add_that_commits_until_the_admins_revoke_is_found_after_it_finding_18(self):
+        """The hub holds the membership row until an admin transaction commits, so the revoke waits for an interrupted
+        Add: whatever it left is there once the revoke is confirmed, and only then is "nothing left" true."""
+        for name, commit, owned_, problems in (
+                ("an owned one", lambda: self.db.sessions.update({S2: [self.late_session()]}), [S2], []),
+                ("a mixed one", lambda: self.db.sessions.update({S2: [mixed(self.late_session())]}), [], ["mixed"]),
+                ("not readable", lambda: self.db.fail.update(candidates=True), [], ["enumeration-failed"] * 2)):
+            self.setUp()
+            self.snaps = [purged_snap()]
+            real = self.w.revoke
+            self.w.revoke = lambda s, commit=commit, real=real: (commit() if s == self.w.ADMIN_SUBJECT else None, real(s))[1]
+            self.assertEqual(self.close(), 1, name)
+            found = self.report["sessionsAfterRevoke"]
+            self.assertEqual([s["sessionId"] for s in found["owned"]], owned_, name)
+            self.assertEqual([p["why"] for p in found["problems"]], problems, name)
+            self.assertEqual(self.calls, [], name)  # nothing is written: the access is gone
+        self.setUp()
+        self.snaps = [purged_snap()]
+        self.assertEqual(self.close(), 0)  # nothing late: an empty enumeration, and it ran after the revoke
+        self.assertEqual(self.report["sessionsAfterRevoke"], {"owned": [], "problems": []})
+        order = self.order()
+        self.assertGreater(len(order) - 1 - order[::-1].index("db-candidates"), order.index("revoke-admin"))
+
+    def test_without_a_confirmed_revoke_the_last_enumeration_claims_nothing(self):
+        self.snaps = [purged_snap()]
+        self.w.revoke = lambda s: "1 memberships, 0 sessions"
+        self.assertEqual(self.close(), 3)
+        self.assertNotIn("sessionsAfterRevoke", self.report)
+
+    def test_a_delete_is_not_sent_again_beside_its_earlier_sender_finding_20(self):
+        """The Delete of a killed command: this close sends nothing for it until that sender is gone, then the same id."""
+        w, key, sent_at = self.w, f"delete/{S}/1", self.now - 30
+        w.request_reserve(key, "delete", OP1, HOLDER)
+        w.request_update(key, status="uncertain", sentCount=1, until=self.now + 600, dispatchedAt=sent_at)
+
+        def answer(op):
+            self.snaps = [purged_snap()]
+            return 0, {"op": "session-action", "sent": True, "status": 200, "accepted": True}
+        self.answers["session-action"] = answer
+        self.assertEqual(self.close(), 0)
+        (started,) = [at for name, _, at, _ in self.spent if name == "call:session-action"]
+        self.assertGreater(started, sent_at + w.SEND_TIMEOUT_S + w.HTTP_TIMEOUT_S)
+        self.assertIn(OP1, self.calls_of("session-action")[0])
+
+    def test_everything_is_read_again_after_the_credentials_finding_23(self):
+        """Another administrator resumes the session, or moves the pin, while this host gets its role and credentials."""
+        changes = {"call:session-action": lambda: setattr(self, "snaps", [mixed(resumed_snap(OP2))]),
+                   "call:unpin": lambda: self.db.pins.__setitem__(0, dict(self.OWN_PIN, owned=False))}
+        for write, change in changes.items():
+            self.setUp()
+            self.snaps = [suspended_snap()]
+            self.db.pins = [dict(self.OWN_PIN)]
+            real = self.w.admin_creds
+            self.w.admin_creds = lambda real=real, change=change: (real(), change())[0]
+            self.assertEqual(self.close(release_pins=write == "call:unpin"), 1)
+            self.assertNotIn(write, self.order())
+        self.assertEqual(self.report["sessions"]["pins"]["skipped"][0]["why"], "changed or released since listed")
+        # and when nothing changed: credentials, the read, the Lease, the container, with nothing between them
+        self.setUp()
+        self.everything()
+        self.assertEqual(self.close(release_pins=True), 0)
+        order = self.order()
+        for write, read in (("call:session-action", "db-session"), ("call:unpin", "db-own_pins")):
+            at = order.index(write)
+            self.assertEqual(order[at - 3:at], ["creds", read, "mine"], write)
 
     def test_mixed_unresolvable_and_unreadable_sessions_are_reported_and_fail_the_close_finding_2(self):
         for name, arrange, why, sid in (
@@ -2808,21 +3125,21 @@ class TwoBClose(Quiet):
             self.assertEqual(self.calls, [], key)  # a Delete of a Deleted session does nothing: only watched
 
     def test_a_failed_resumes_handover_is_deleted_like_any_other_finding_7(self):
-        self.snaps = [handover_snap(), purged_snap()]
+        self.snaps = sending(handover_snap(), purged_snap())
         self.assertEqual(self.close(), 0)
         self.assertEqual(len(self.calls_of("session-action")), 1)
 
     def test_one_sessions_failure_does_not_stop_the_others(self):
         real = self.db.q_session
         self.db.q_session = lambda p: {"session": "broken"} if p["session"] == S else real(p)
-        self.db.sessions[S2] = [as_session(suspended_snap(), S2, SLOT2), as_session(purged_snap(), S2, SLOT2)]
+        self.db.sessions[S2] = sending(as_session(suspended_snap(), S2, SLOT2), as_session(purged_snap(), S2, SLOT2))
         self.assertEqual(self.close(), 1)
         self.assertEqual([c[2] for c in self.calls_of("session-action")], [S2])
         self.assertEqual(self.report["sessions"]["notPurged"], [S])
 
     def test_a_closed_terminal_does_not_stop_a_closes_deletes(self):
         self.w.say = mock.Mock(side_effect=BrokenPipeError())
-        self.snaps = [suspended_snap(), purged_snap()]
+        self.snaps = sending(suspended_snap(), purged_snap())
         self.assertEqual(self.close(), 0)
         self.assertEqual(len(self.calls_of("session-action")), 1)
 
@@ -2838,7 +3155,7 @@ class TwoBClose(Quiet):
         self.assertIsNone(self.report["manualPinsHeld"])
         # the release's own listing fails: reported, exit 1, and the session Deletes still go out first
         self.setUp()
-        self.snaps = [suspended_snap(), purged_snap()]
+        self.snaps = sending(suspended_snap(), purged_snap())
         self.db.fail = {"own_pins": True}
         self.assertEqual(self.close(release_pins=True), 1)
         self.assertEqual({p["why"] for p in self.report["sessions"]["pins"]["failed"]}, {"pin-listing-failed"})
@@ -2847,14 +3164,14 @@ class TwoBClose(Quiet):
     def test_the_session_step_never_revokes_a_durable_worker_on_the_legacy_path(self):
         self.undone = [[{"workerId": W1, "name": "pw-web-s01", "installationId": K4, "removed": False,
                          "logicalSessionId": S}], []]
-        self.snaps = [suspended_snap(), purged_snap()]
+        self.snaps = sending(suspended_snap(), purged_snap())
         self.close()
         self.assertEqual(self.calls_of("revoke-agent"), [])
         self.assertEqual(self.report["durableWorkersNotRevoked"], 1)
 
     def test_a_session_not_purged_is_reported_and_rc_is_1(self):
         stuck = mutated(mutated(suspended_snap(), ("session", "state"), "deleting"), ("purge", "livePins"), 1)
-        self.snaps = [suspended_snap(), stuck]
+        self.snaps = sending(suspended_snap(), stuck)
         self.assertEqual(self.close(), 1)
         self.assertEqual(self.report["sessions"]["notPurged"], [S])
         self.assertTrue(self.report["sessions"]["sessions"][0]["blockers"])
@@ -2882,7 +3199,7 @@ class TwoBClose(Quiet):
     def test_a_pin_is_never_released_without_the_flag(self):
         """Mutation 3."""
         self.db.pins = [dict(self.OWN_PIN)]
-        self.snaps = [suspended_snap(), purged_snap()]
+        self.snaps = sending(suspended_snap(), purged_snap())
         self.close()
         self.assertEqual(self.calls_of("unpin"), [])
         self.assertNotIn("own_pins", self.db.reads)
@@ -2891,7 +3208,7 @@ class TwoBClose(Quiet):
     def test_the_flag_releases_only_pins_that_are_still_the_admins_in_a_fresh_snapshot(self):
         """R1."""
         self.db.pins = [dict(self.OWN_PIN)]
-        self.snaps = [suspended_snap(), purged_snap()]
+        self.snaps = sending(suspended_snap(), purged_snap())
         self.assertEqual(self.close(release_pins=True), 0)
         unpins = self.calls_of("unpin")
         self.assertEqual(len(unpins), 1)
@@ -2905,7 +3222,7 @@ class TwoBClose(Quiet):
         # the pin is on a mixed session: skipped
         self.calls.clear()
         self.db.pins = [dict(self.OWN_PIN, owned=False)]
-        self.snaps = [suspended_snap(), purged_snap()]
+        self.snaps = sending(suspended_snap(), purged_snap())
         self.new_lease()
         self.close(release_pins=True)
         self.assertEqual(self.calls_of("unpin"), [])
@@ -2919,7 +3236,7 @@ class TwoBClose(Quiet):
             self.setUp()
             seq = [[pin], then]
             self.db.q_own_pins = lambda p, seq=seq: [] if p["inst"] != K4 else seq.pop(0) if len(seq) > 1 else seq[0]
-            self.snaps = [suspended_snap(), purged_snap()]
+            self.snaps = sending(suspended_snap(), purged_snap())
             self.close(release_pins=True)
             self.assertEqual(self.calls_of("unpin"), [], name)
             self.assertEqual(self.report["sessions"]["pins"]["skipped"][0]["why"], "changed or released since listed")
@@ -2933,7 +3250,7 @@ class TwoBClose(Quiet):
         resuming, back = self.resuming(), handover_snap()
 
         def answer(op):
-            self.snaps = [resuming, back, purged_snap()]
+            self.snaps = [resuming, *sending(back, purged_snap())]
             return 0, {"op": "revoke-agent", "sent": True, "status": 200}
         self.snaps = [resuming]
         self.answers["revoke-agent"] = answer
@@ -2951,7 +3268,7 @@ class TwoBClose(Quiet):
                         "error": {"code": "resume_in_progress"}}),
                    (0, {"op": "session-action", "sent": True, "status": 200, "accepted": True})]
         self.answers["session-action"] = lambda op: answers.pop(0)
-        self.snaps = [suspended_snap(), self.resuming(), handover_snap(), purged_snap()]
+        self.snaps = sending(suspended_snap(), self.resuming(), *sending(handover_snap(), purged_snap()))
         self.assertEqual(self.close(), 0)
         self.assertEqual({k: v["status"] for k, v in self.w.read_state()["requests"].items()},
                          {f"delete/{S}/1": "refused", f"delete/{S}/2": "settled"})
@@ -3070,7 +3387,11 @@ class Bounded(Quiet):
             return types.SimpleNamespace(returncode=0, stdout=b"", stderr=b"")
         with mock.patch.object(w.subprocess, "run", ran), w.deadline(self.now + 50):
             rc, out = w.call("u", "p", "agents", "ailab-k8s-4")
-        self.assertEqual((rc, "sent" in out), (1, False))  # whether a write left is not known: never "not sent"
+        self.assertEqual((rc, "sent" in out), (1, False))  # a read
+        with mock.patch.object(w.subprocess, "run", ran), w.deadline(self.now + 50):
+            rc, out = w.call("u", "p", "pin", "ailab-k8s-4", "--until", "9")
+        self.assertEqual((rc, out.get("sent", "missing")), (1, None))  # a write: whether it left is not known, never "not sent" (26)
+        del self.ran[2:]
         self.assertEqual(self.ran, [(["docker", "run", "--rm"], 50), (["docker", "rm", "-f"], w.KILL_CONTAINER_CLOSE_S)])
         self.assertLess(w.KILL_CONTAINER_CLOSE_S, w.CLOSE_FINAL_S)  # out of the time kept for the revokes
 
@@ -3093,7 +3414,7 @@ class OpenAndStatus(TwoB):
         self.lease.holder, self.lease.exp = "", 0
 
     def open(self):
-        return self.w.open_window("relay-0.25.0", 30, add=False)
+        return self.w.open_window(RELEASE, 30, add=False)
 
     def refused(self, name=None):
         self.assertEqual(self.open(), 2, name)
@@ -3156,7 +3477,7 @@ class OpenAndStatus(TwoB):
         w = self.w
         for k in (f"suspend/{S}/{W1}/1", f"delete/{S2}/1"):
             w.request_reserve(k, k.split("/")[0], OP1, HOLDER)
-            w.request_update(k, status="uncertain")
+            w.request_update(k, status="uncertain", until=2, dispatchedAt=1)
         self.db.sessions = {}
         self.assertEqual(w.status(), 0)
         self.assertEqual(self.emitted[-1]["uncertainRequests"], [f"delete/{S2}/1", f"suspend/{S}/{W1}/1"])
@@ -3166,27 +3487,46 @@ class OpenAndStatus(TwoB):
         Path(self.state, w.STATE_FILE).write_text("{")
         self.assertEqual(w.status(), 1)
 
-    def test_the_preflight_counts_held_carriers_apart_from_workers_finding_14(self):
-        """A Suspended session has no live worker, yet its carrier holds a slot."""
+    def test_the_preflight_counts_taken_slots_among_the_usable_ones_findings_14_27(self):
+        """A Suspended session has no live agent, yet its carrier holds a slot; one that is draining or off counts neither
+        as a slot nor as taken; a slot an agent and a carrier both hold is one."""
         w = load("relay_e2e_window_2b_preflight", ROOT / "scripts" / "relay-e2e-window.py")
         now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
         w.kc_user_id = lambda e: w.ADMIN_UID if e == w.ADMIN_EMAIL else w.TESTER_UID
         w.run = lambda args, *a, **k: json.dumps({"status": {"lastSuccessfulTime": now}, "spec": {}} if "cronjob" in args else {
-            "spec": {"replicas": 1, "template": {"metadata": {"annotations": {"chifor.me/release": "relay-0.25.1-x"}}}},
+            "spec": {"replicas": 1, "template": {"metadata": {"annotations": {"chifor.me/release": RELEASE + "-x"}}}},
             "metadata": {"generation": 1}, "status": {"observedGeneration": 1, "updatedReplicas": 1,
                                                       "availableReplicas": 1}}).encode()
         w.undone_agents, w.counts = lambda: [], lambda s: w.REVOKED
-        slots = []
-        w.psql = lambda sql, **p: f"'{w.ADMIN_SUBJECT}' '{w.TESTER_SUBJECT}'" if "pg_proc" in sql else slots[0]
-        for answer, ok in (("active,false,ready,4,1,2", True), ("active,false,ready,4,1,3", False),
-                           ("active,false,ready,4,4,0", False), ("active,false,ready,4,0,4", False)):
-            slots[:] = [answer]
-            if not ok:
-                with self.assertRaises(w.Refused, msg=answer):
-                    w.preflight("relay-0.25.1", "ailab-k8s-4")
+        rows = []
+        w.psql = lambda sql, **p: f"'{w.ADMIN_SUBJECT}' '{w.TESTER_SUBJECT}'" if "pg_proc" in sql else rows[0]
+
+        def slot(open_=True, agent=False, carrier=False):
+            return {"open": open_, "agent": agent, "carrier": carrier}
+        free, agent, carrier, both = slot(), slot(agent=True), slot(carrier=True), slot(agent=True, carrier=True)
+        off = slot(open_=False, carrier=True)  # s04: draining, and a Suspended session's carrier still holds it
+        good = {"lifecycle": "active", "paused": False, "readiness": "ready", "unplaced": 0}
+        for slots, unplaced, want in (
+                ([agent, carrier, free, off], 0, (3, 1, 1)),  # the review's case: 2 of 3 usable taken, s03 is free
+                ([agent, carrier, carrier, free], 0, (4, 1, 2)), ([both, free], 0, (2, 1, 0)), ([agent, free, free], 1, (3, 2, 0)),
+                ([agent, carrier, off], 0, None), ([carrier] * 4, 0, None), ([agent] * 4, 0, None), ([agent, free], 1, None),
+                ([off], 0, None), ([], 0, None)):
+            rows[:] = [json.dumps(dict(good, slots=slots, unplaced=unplaced))]
+            if want is None:
+                with self.assertRaises(w.Refused, msg=(slots, unplaced)):
+                    w.preflight(RELEASE, "ailab-k8s-4")
                 continue
-            inst = w.preflight("relay-0.25.1", "ailab-k8s-4")["installation"]
-            self.assertEqual((inst["agentSlots"], inst["slotsHeld"], inst["carriersHeld"]), (4, 1, 2))
+            try:
+                inst = w.preflight(RELEASE, "ailab-k8s-4")["installation"]
+            except w.Refused as e:
+                self.fail(f"{slots}: {e}")
+            self.assertEqual((inst["agentSlots"], inst["slotsHeld"], inst["carriersHeld"]), want)
+        for bad in ("", "null", "{}", json.dumps(dict(good, slots=None)), json.dumps(dict(good, slots=[free], paused=True)),
+                    json.dumps(dict(good, slots=[free], lifecycle="revoked")),
+                    json.dumps(dict(good, slots=[free], readiness=""))):
+            rows[:] = [bad]
+            with self.assertRaises(w.Refused, msg=bad):
+                w.preflight(RELEASE, "ailab-k8s-4")
 
 
 class Digest(Quiet):
