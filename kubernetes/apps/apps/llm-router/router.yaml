@@ -105,8 +105,8 @@ spec:
       labels:
         app: llm-router
       annotations:
-        chifor.me/source-commit: a0ab8dec6d35d724ad6c655b8b41451f641f8f1c
-        chifor.me/release: router-0.1.0-20261215-main-a0ab8de
+        chifor.me/source-commit: a0de90131f6ad13aa43aa97bb364c925800842a5
+        chifor.me/release: router-0.1.0-20261216-main-a0de901
     spec:
       automountServiceAccountToken: false # the router needs no API access
       tolerations:
@@ -122,12 +122,14 @@ spec:
       # Recreate stops the previous writer before this consistent backup runs.
       # The pinned script verifies an existing COMPLETE snapshot and exits 0;
       # later restarts never overwrite it. Retain this backup while init is present.
+      # The label moves to pre-status-rollups-20261216 for #271's DDL (deploy 6), so the roll takes a fresh snapshot of
+      # the database the previous image closed, before the new router opens it; the older snapshots stay.
       initContainers:
         - name: backup-before-inference-sessions
-          image: registry.chifor.me/llm-router/router@sha256:eeb2f2c8bbaae7086e8276cd89cfec81a8f4dcf0a49b526744fc39cdab992ce1
+          image: registry.chifor.me/llm-router/router@sha256:3d1029455c123b631f57506fa232c38eec8960e44f56ef0967be41c414eba98c
           command: [node, /app/deploy/backup-router.mjs]
           env:
-            - {name: ROUTER_BACKUP_LABEL, value: pre-route-lifecycle-20261214}
+            - {name: ROUTER_BACKUP_LABEL, value: pre-status-rollups-20261216}
           resources:
             requests: {cpu: 100m, memory: 128Mi}
             limits: {cpu: "1", memory: 512Mi}
@@ -140,24 +142,25 @@ spec:
             - {name: tmp, mountPath: /tmp}
       containers:
         - name: router
-          # llm-router main a0ab8de (the merge of #261): the live f1ee614 plus #259 and #260 (docs) and #261 (the compact
-          # Status account card; the usage report gains the display-only limits.displayWindows and expectedWindows, and
-          # each saved limits reading in the kv namespace usage gains an optional display array; routing reads windows
-          # only, as before). #258's journal index (trajectory_stats_v1) is unchanged, so the start builds nothing.
+          # llm-router main a0de901 (the merge of #277): the live a0ab8de plus 15 PRs, #262-#269 and #271-#277, mostly the
+          # Status console. Server side: #271 hourly account rollups. On open the SQLite worker installs idempotent,
+          # additive DDL (tables status_account_hours and status_coverage, a status_claims column on trajectories, the
+          # partial indexes trajectory_account_pending and trajectory_open_starts, the trigger trajectory_status_delete),
+          # and a background reconciler imports the retained journal after the router is Ready. #269 expires captured
+          # payloads in indexed batches at startup and hourly. #265 adds store queue and service metrics.
           # #252 is still dormant here: its plugin loads only when WORKSPACE_SUBSCRIPTIONS_VERIFY_KEY is set, and this
           # deployment sets neither of its two variables. Setting it, directly or through a new envFrom, ACTIVATES a plugin
           # that has never been staged or rolled here: that is an owner decision with its own runbook (llm-router ADR 0006),
           # never a side effect of wiring a secret.
-          # SQLite stays at user_version 9 with the same 21 tables; no configuration field and no environment variable is
-          # new. The backup label is unchanged, so the init container only verifies the existing
-          # pre-route-lifecycle-20261214 snapshot. Staged on a production copy, with the previous image started on it.
-          # Relay publication 192254; archive sha256:5362edde619d417b8f1643db10eafd3f347eb9cf0e04eae3f40a9dc5ba83f21f;
-          # see relay-router-main-a0ab8de-20261215.md.
+          # SQLite stays at user_version 9 (21 tables become 23); no configuration field and no environment variable is
+          # new. Staged on a production-size copy, journal kept: forward, a second start, rollback, forward again.
+          # Relay publication 193544; archive sha256:34ee081acc23a435a2385eb65f4dc6b61c6e6d6e7fb78b4d210101409d608aa1;
+          # see relay-router-main-a0de901-20261216.md.
           # Rollback: revert this change (the previous image
-          # registry.chifor.me/llm-router/router@sha256:e62b9575c9cc57b4a912be06fae34db863d844ace8f2717e8e3829b1df987304, source f1ee614).
-          # No data step: it loads saved readings that carry display and passes the field through in its usage report
-          # (staged), and by code reading (f1ee614 usage plugin record()) saves its next readings without it.
-          image: registry.chifor.me/llm-router/router@sha256:eeb2f2c8bbaae7086e8276cd89cfec81a8f4dcf0a49b526744fc39cdab992ce1
+          # registry.chifor.me/llm-router/router@sha256:eeb2f2c8bbaae7086e8276cd89cfec81a8f4dcf0a49b526744fc39cdab992ce1, source a0ab8de).
+          # No data step (staged): the previous image starts and serves on the new tables, keeps the delete trigger,
+          # and leaves claims empty on the rows it writes; the next start of this image imports them.
+          image: registry.chifor.me/llm-router/router@sha256:3d1029455c123b631f57506fa232c38eec8960e44f56ef0967be41c414eba98c
           imagePullPolicy: IfNotPresent
           workingDir: /app
           command: [node, dist/apps/router/main.js]
