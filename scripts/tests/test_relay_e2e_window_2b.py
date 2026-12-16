@@ -1,6 +1,7 @@
 """Tests for the acceptance-2b ops of the e2e window (Relay v0.25 durable sessions): scripts/relay-e2e-window.py and
 scripts/relay-e2e-call.py. Everything runs against fakes: a scripted session database (the snapshot a READ_SQL
 statement returns), a scripted container (`call`), a fake Lease. No cluster, hub, psql or forge is touched."""
+import ast
 import copy
 import hashlib
 import io
@@ -13,7 +14,7 @@ import threading
 import time
 import types
 import unittest
-from contextlib import redirect_stderr
+from contextlib import redirect_stderr, redirect_stdout
 from pathlib import Path
 from unittest import mock
 
@@ -111,6 +112,13 @@ def resumed_snap(attempt_op, **kw):
                       "mode": "native", "state": "ready", "nativeState": "native-ready",
                       "nativeEnvironmentId": CAR}]
     s.update(kw)
+    return s
+
+
+def later_final():
+    """Strictly Suspended too, with a later final of the same worker: another archive, everything else as before."""
+    s, other = suspended_snap(), "a7777777-7777-4777-8777-777777777777"
+    s["session"]["finalArchiveId"] = s["final"]["id"] = s["archives"][0]["id"] = s["pins"][0]["archiveId"] = other
     return s
 
 
@@ -323,7 +331,10 @@ class Predicates(Quiet):
             "another session's pin": mutated(suspended_snap(), ("pins", 0, "sessionId"), S2),
             "pin on another archive": mutated(suspended_snap(), ("pins", 0, "archiveId"), W2),
             "pin expires": mutated(suspended_snap(), ("pins", 0, "expiresAt"), T0),
-            "open run": mutated(suspended_snap(), ("runs", 0, "endedAt"), None),
+            # the originating run has ended, and another one is open; or only the ledger counts one
+            "open run": mutated(suspended_snap(), ("runs",), suspended_snap()["runs"] + [
+                dict(running_snap()["runs"][0], seq=2, workerId=W2)]),
+            "open run, by the ledger": mutated(suspended_snap(), ("purge", "openRuns"), 1),
             "compute reserved": mutated(suspended_snap(), ("envs", 0, "computeReserved"), True),
             "storage released": mutated(suspended_snap(), ("envs", 0, "storageReserved"), False),
             "credentials live": mutated(suspended_snap(), ("envs", 0, "credentialsRevoked"), False),
@@ -432,18 +443,21 @@ class Predicates(Quiet):
             "the selected archive": (mutated(resumed_snap(OP2), ("restores", 0, "selectedArchiveId"), W2), a),
             "the source worker": (mutated(resumed_snap(OP2), ("restores", 0, "sourceWorkerId"), W2), a),
         }
-        why = {name: w.native_ready_why_not(snap, att) for name, (snap, att) in cases.items()}
-        for name, reason in why.items():
-            self.assertIsNotNone(reason, name)
-        # each mismatch is refused for ITSELF (by its own check), not by a neighbour's
-        self.assertEqual(why["the recorded job id"], "the start job's id is not the one recorded for this attempt")
-        self.assertEqual(why["the recorded worker"], "the start job's worker is not the worker recorded for this attempt")
-        self.assertEqual(why["the worker's environment"], "the worker's environment is not the session's carrier")
-        self.assertEqual(why["the native environment"], "the restore's native environment is not the session's carrier")
-        self.assertEqual(why["the source worker"], "the restore's source worker is not this attempt's")
-        # the selected archive matching while the ACTUAL source differs is exactly the old either-or accept
-        self.assertIn("actual source", w.native_ready_why_not(
-            mutated(resumed_snap(OP2), ("restores", 0, "sourceArchiveId"), W2), a))
+        # each mismatch is refused for ITSELF (by its own check), not by a neighbour's. The selected archive matching while
+        # the ACTUAL source differs is exactly the old either-or accept
+        run, archive = ("there is not exactly one open run, of this worker, in the carrier environment",
+                        "the restore's actual source or selected archive is not this attempt's archive")
+        self.assertEqual({name: w.native_ready_why_not(snap, att) for name, (snap, att) in cases.items()}, {
+            "the operation id": "no start job of this attempt",
+            "the recorded job id": "the start job's id is not the one recorded for this attempt",
+            "the job is not the admin's": "the start job is not relay-e2e-admin's",
+            "the recorded worker": "the start job's worker is not the worker recorded for this attempt",
+            "the worker's environment": "the worker's environment is not the session's carrier",
+            "the run's worker": run, "the run's environment (the carrier)": run,
+            "the session's carrier": "the worker's environment is not the session's carrier",
+            "the native environment": "the restore's native environment is not the session's carrier",
+            "the actual source archive": archive, "the selected archive": archive,
+            "the source worker": "the restore's source worker is not this attempt's"})
 
     def test_a_failed_resumes_handover_is_suspended_against_its_originating_run_finding_7(self):
         """Finding 7: the successor keeps its new carrier while the predecessor's final stays pinned: the final is
@@ -862,12 +876,10 @@ class Sql(Quiet):
 
     def test_numerics_and_names_are_exact_text_or_digests(self):
         sql = self.w.READ_SQL["session"]
-        for col in ("running_seconds_total", "running_cap_seconds"):
-            self.assertRegex(sql, rf"s\.{col}::text|s0\.{col}")
         self.assertIn("'runningSecondsTotal', s.running_seconds_total::text", sql)
         self.assertIn("'sessionCapSeconds', s.running_cap_seconds::text", sql)
-        self.assertIn("'nameDigest', encode(sha256(", sql)
-        self.assertNotRegex(sql, r"'name',\s*s\.name")
+        self.assertIn("'nameDigest', encode(sha256(convert_to(s.name, 'UTF8')), 'hex')", sql)
+        self.assertEqual(re.findall(r"\b\w+\.name\b", sql), ["s0.name", "s.name"])  # the CTE's column, and that digest
 
     def test_psql_read_runs_one_read_only_repeatable_read_snapshot_with_the_tenant_set(self):
         w, seen = self.w, {}
@@ -937,9 +949,13 @@ class HubCodes(Quiet):
             self.assertIsNone(w.applicable_refusal("suspend", dict(good, sent=sent)), sent)
 
     def test_the_old_codes_are_all_still_there(self):
-        t = load("relay_e2e_call_codes2", ROOT / "scripts" / "relay-e2e-call.py").__dict__
-        self.assertTrue(set(t["HUB_CODES_V025"]) <= set(t["HUB_CODES"]))
-        self.assertGreater(len(t["HUB_CODES"]), 302)
+        """The allowlist is the v0.24 literal of the source and the v0.25 additions, and nothing else."""
+        path = ROOT / "scripts" / "relay-e2e-call.py"
+        t = load("relay_e2e_call_codes2", path).__dict__
+        old = next(ast.literal_eval(n.value.args[0]) for n in ast.parse(path.read_text(encoding="utf-8")).body
+                   if isinstance(n, ast.Assign) and n.targets[0].id == "HUB_CODES")
+        self.assertEqual(old & t["HUB_CODES_V025"], set())
+        self.assertEqual(t["HUB_CODES"], old | t["HUB_CODES_V025"])
 
     def test_the_session_state_enum_is_the_hubs(self):
         t = load("relay_e2e_call_enum", ROOT / "scripts" / "relay-e2e-call.py").__dict__
@@ -1012,9 +1028,8 @@ class TwoBCall(Quiet):
         bad = dict(item, state="exploding", remainingSeconds=1.5, capSeconds="1e3", error="x" * 80)
         rc, out = self.t.sessions(self.Client((200, {"enabled": True, "items": [bad]})), K4)
         row = out["sessions"][0]
-        self.assertIsNone(row["state"])
-        self.assertIsNone(row["remainingSeconds"])
-        self.assertTrue(row["inexact"])
+        self.assertEqual([row[k] for k in ("state", "remainingSeconds", "capSeconds", "error")], [None] * 4)
+        self.assertEqual(row["inexact"], ["remainingSeconds"])
         self.assertFalse(self.t.session_item_ok(row))  # and the window publishes nothing of a list with it
 
     def test_a_malformed_list_item_is_kept_as_null_never_dropped_finding_11(self):
@@ -1075,7 +1090,7 @@ class TwoBCall(Quiet):
                               until=None, session_id=S, attempt=2)
         self.assertEqual((rc, out["polled"]), (0, False))
         body = sent[-1][2]
-        self.assertEqual((body["name"], body["sessionId"], body["slot"]), ("pw-web-s01-a2", S, SLOT))
+        self.assertEqual([body.get(k) for k in ("name", "sessionId", "slot")], ["pw-web-s01-a2", S, SLOT])
         self.assertEqual(out["sentBody"], body)
         with self.assertRaises(ValueError):
             t.add_agent(c, K4, OP2, 0, slot=1, restore_from=None, session_id=S)  # no native restore
@@ -1083,8 +1098,27 @@ class TwoBCall(Quiet):
             t.add_agent(c, K4, OP2, 0, slot=None, attempt=2)
 
     def test_the_new_ops_are_in_the_write_set_and_need_until(self):
-        for op in ("session-action", "revoke-agent", "slot-access"):
+        until = str(int(time.time()) + 600)
+        for op, *args in (("session-action", "ailab-k8s-4", S, "--action", "delete", "--operation-id", OP1),
+                          ("revoke-agent", "ailab-k8s-4", W1, "--operation-id", OP1),
+                          ("slot-access", "ailab-k8s-4", "1", "relay-only", "--operation-id", OP1)):
             self.assertIn(op, self.t.WRITE_OPS)
+            for given in ((), ("--until", str(int(time.time()) - 1)), ("--until", until)):
+                fake = mock.Mock(Fail=SystemExit, logout=lambda c: ("no session", True))
+                fake.Client.return_value.api.return_value = (200, {"accepted": True, "workerId": W1})
+                self.t._admin_call = lambda fake=fake: fake
+                with mock.patch("sys.argv", ["x", "--username", "u", op, *args, *given]), mock.patch(
+                        "sys.stdin", io.StringIO("pw\n")), redirect_stdout(io.StringIO()), redirect_stderr(
+                        io.StringIO()) as err:
+                    if until in given:  # the same command with a valid one signs in and sends
+                        self.assertEqual(self.t.main(), 0, op)
+                        self.assertTrue(fake.Client.return_value.api.called, op)
+                        continue
+                    with self.assertRaises(SystemExit) as cm:
+                        self.t.main()
+                self.assertEqual(cm.exception.code, 2, (op, given))
+                self.assertIn("--until", err.getvalue().splitlines()[-1], (op, given))
+                self.assertEqual((fake.login.called, fake.Client.called), (False, False), (op, given))
 
     def test_the_names_the_tool_makes_are_its_own(self):
         for name in ("pw-web-s01", "pw-web-s04-a12", "pw-validate-1"):
@@ -1201,10 +1235,12 @@ class TwoB(Quiet):
 
 class SessionOps(TwoB):
     def test_suspend_is_done_only_when_the_database_says_suspended(self):
-        self.snaps = [running_snap(), running_snap(), suspended_snap()]
+        self.snaps = sending(running_snap(), running_snap(), mutated(running_snap(), ("session", "state"), "suspending"),
+                             suspended_snap())
         self.assertEqual(self.main("suspend", "ailab-k8s-4", S, "--wait-s", "5"), 0)
         out = self.emitted[-1]
         self.assertEqual((out["done"], out["accepted"], out["outcome"]), (True, True, "suspended"))
+        self.assertEqual(self.reads, 5)  # accepted, and then watched: still running, suspending, suspended
         call = self.calls_of("session-action")[0]
         self.assertEqual((self.arg(call, "--action"), call[1], call[2]), ("suspend", "ailab-k8s-4", S))
         self.assertEqual(int(self.arg(call, "--until")), int(self.end - self.w.WRITE_MARGIN_S))
@@ -1218,11 +1254,19 @@ class SessionOps(TwoB):
         kinds = [o[0] for o in self.order]
         self.assertLess(kinds.index("say"), kinds.index("call"))
         self.assertEqual(self.said[0]["operationId"], self.arg(self.calls_of("session-action")[0], "--operation-id"))
-        # a closed pipe: nothing is sent and the reservation is dropped
-        self.calls.clear()
-        self.w.say = mock.Mock(side_effect=BrokenPipeError())
+        # a closed pipe, for a session with no request yet (an accepted one would only be polled): reserved, not printed,
+        # so nothing is sent and the reservation is dropped
+        self.setUp()
+        seen = []
+
+        def closed(obj):
+            seen.append((obj["operationId"], [r["operationId"] for r in self.w.read_state()["requests"].values()]))
+            raise BrokenPipeError
+        self.w.say = closed
         self.assertEqual(self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0"), 1)
-        self.assertEqual(self.calls, [])
+        ((op, reserved),) = seen
+        self.assertEqual(reserved, [op])
+        self.assertEqual((self.calls, self.w.read_state()["requests"]), ([], {}))
 
     def test_accepted_is_never_suspended(self):
         """Mutation 4."""
@@ -1284,6 +1328,9 @@ class SessionOps(TwoB):
                          (out["requestKey"], "suspend", "settled", 1, self.holder))
         self.assertEqual(req["body"], {"operationId": out["operationId"]})
         self.assertEqual(req["firstResponse"], {"accepted": True, "status": 200})
+        self.assertLessEqual(req["createdAt"], req["dispatchedAt"])
+        self.assertIsNotNone(req["settledAt"])
+        self.assertLessEqual(req["dispatchedAt"], req["settledAt"])
         self.assertEqual(out["accounting"], {
             "runCount": 1, "openRuns": 0, "runningSecondsTotal": "12.500000", "closedSumSeconds": "0.000000",
             "sessionCapSeconds": "3600.000000", "tenantCapSeconds": "7200.000000", "graceSeconds": 300})
@@ -1303,8 +1350,12 @@ class SessionOps(TwoB):
 
     def test_a_session_read_that_fails_refuses(self):
         self.w.session_snapshot = mock.Mock(side_effect=SystemExit("psql failed"))
-        self.assertEqual(self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0"), 2)
-        self.assertEqual(self.calls, [])
+        for argv in (("suspend", "ailab-k8s-4", S), ("delete-session", "ailab-k8s-4", S), ("stop", "ailab-k8s-4", W1)):
+            try:
+                self.assertEqual(self.main(*argv, "--wait-s", "0"), 2, argv)
+            except SystemExit:
+                self.fail(f"{argv[0]} gave no answer")
+        self.assertEqual((self.calls, self.w.session_snapshot.call_count), ([], 3))
 
     def test_every_new_op_is_bound_to_the_windows_installation(self):
         for argv in (("sessions", "ailab-k8s-3"), ("session", "ailab-k8s-3", S), ("suspend", "ailab-k8s-3", S),
@@ -1391,6 +1442,10 @@ class SessionOps(TwoB):
                                                      "accepted": False, "error": "the answer does not say accepted"}),
             "accepted, the sign-out unconfirmed": (4, {"op": "session-action", "sent": True, "status": 200,
                                                        "accepted": True}),
+            # exit 0 is not enough either: each of the three facts alone is missing
+            "exit 0, not accepted": (0, {"op": "session-action", "sent": True, "status": 200, "accepted": False}),
+            "exit 0, not known to be sent": (0, {"op": "session-action", "sent": None, "status": 200, "accepted": True}),
+            "exit 0, another status": (0, {"op": "session-action", "sent": True, "status": 202, "accepted": True}),
         }
         for name, answer in proves_nothing.items():
             self.w.update_state(lambda d: d["requests"].clear())
@@ -1400,7 +1455,9 @@ class SessionOps(TwoB):
             first = self.record(key)
             self.assertEqual(first["status"], "uncertain")
             self.answers["session-action"] = answer
+            n = len(self.calls)
             self.assertNotEqual(self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0"), 0, name)
+            self.assertEqual(len(self.calls), n + 1, name)  # the retry did go out, and got that answer
             rec = self.record(key)
             self.assertEqual((rec["status"], rec["operationId"]), ("uncertain", first["operationId"]), name)
             self.assertEqual(list(self.w.read_state()["requests"]), [key], name)
@@ -1422,8 +1479,12 @@ class SessionOps(TwoB):
         self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0")
         op1 = self.record(f"suspend/{REF}/{W1}/1")["operationId"]
         n = len(self.calls)
-        self.snaps = [mutated(mutated(running_snap(), ("session", "state"), "suspending"), ("journal",),
-                              [{"operationId": op1, "action": "suspend", "byAdmin": True, "createdAt": T0}])]
+        row = {"operationId": OP1, "action": "suspend", "byAdmin": True, "createdAt": T0}  # a Suspend of the admin's, not this
+        suspending = mutated(running_snap(journal=[row]), ("session", "state"), "suspending")
+        self.snaps = [suspending]
+        self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0")
+        self.assertEqual(self.record(f"suspend/{REF}/{W1}/1")["status"], "uncertain")
+        self.snaps = [dict(suspending, journal=[row, dict(row, operationId=op1)])]
         self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0")
         self.assertEqual(len(self.calls), n)  # the journal proves it applied
         self.assertEqual(self.record(f"suspend/{REF}/{W1}/1")["status"], "accepted")
@@ -1433,7 +1494,8 @@ class SessionOps(TwoB):
         self.answers["session-action"] = (1, {"op": "session-action", "sent": True, "error": "no answer"})
         self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0")
         self.snaps = [suspended_snap()]  # moved, but no journal row of ours
-        self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0")
+        self.assertEqual(self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0"), 0)
+        self.assertOutput("suspend", done=True, outcome="suspended", accepted=None)  # the outcome is there; whose, is not known
         self.assertEqual(self.record(f"suspend/{REF}/{W1}/1")["status"], "uncertain")
 
     def uncertain_suspend(self):
@@ -1588,7 +1650,12 @@ class SessionOps(TwoB):
         self.main("stop", "ailab-k8s-4", W1, "--wait-s", "0")
         self.assertOutput("stop", outcome="refused", error={"code": "session_worker_mismatch"})
         self.main("stop", "ailab-k8s-4", W1, "--wait-s", "0")
-        self.assertNotEqual(self.record(f"stop/{REF}/{W1}/2")["operationId"], want)
+        second = self.record(f"stop/{REF}/{W1}/2")["operationId"]
+        self.assertNotEqual(second, want)
+        # a Suspend of that worker never gets a Stop's id: the hub would take it for a replay of the Stop
+        self.w.update_state(lambda d: d["requests"].clear())
+        self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0")
+        self.assertNotIn(self.record(f"suspend/{REF}/{W1}/1")["operationId"], (want, second))
 
     def test_a_durable_stop_is_a_suspend_with_its_own_journal_and_done_only_when_suspended(self):
         """Mutation 5."""
@@ -1701,10 +1768,11 @@ class SessionOps(TwoB):
         """An accepted delete is the hub's: a later run only watches the database."""
         self.snaps = [suspended_snap()]
         self.main("delete-session", "ailab-k8s-4", S, "--wait-s", "0")
-        n = len(self.calls)
-        self.snaps = [mutated(purged_snap(), ("session", "state"), "deleting")]
-        self.main("delete-session", "ailab-k8s-4", S, "--wait-s", "0")
-        self.assertEqual(len(self.calls), n)
+        for then in (suspended_snap(), mutated(purged_snap(), ("session", "state"), "deleting")):  # not begun yet, or begun
+            self.snaps = [then]
+            self.assertEqual(self.main("delete-session", "ailab-k8s-4", S, "--wait-s", "0"), 1)
+            self.assertOutput("delete-session", sent=False, accepted=True, resolved="accepted", outcome="timeout")
+        self.assertEqual(len(self.calls), 1)
 
     def test_delete_during_an_automatic_deleting_sends_nothing_and_attributes_it_finding_9(self):
         """The GRACE case: a Delete now would put a request of ours beside the expiry and spoil its evidence."""
@@ -1829,14 +1897,16 @@ class SessionsAndSession(TwoB):
         self.snaps = [suspended_snap()]
         self.db.sessions.update({S2: [foreign], self.HIDDEN: [as_session(suspended_snap(), self.HIDDEN)],
                                  self.GONE: [as_session(purged_snap(), self.GONE)]})
+        listed = self.item(S2, slot=SLOT2, remainingSeconds="77.000000", archiveId=PIN)
+        theirs = (S2, W2, "77.000000", SLOT2, PIN)
+        self.assertEqual([x for x in theirs if x not in json.dumps(listed)], [])  # the container did hand them over
         self.answers["sessions"] = (0, {"op": "sessions", "status": 200, "enabled": True, "truncated": False,
-                                        "sessions": [self.item(S), self.item(S2, remainingSeconds="77.000000")]})
+                                        "sessions": [self.item(S), listed]})
         self.assertEqual(self.main("sessions", "ailab-k8s-4"), 0)
         out = self.assertOutput("sessions", sessions=[self.item(S)], foreign=1, unlisted=[self.HIDDEN],
                                 installationId=K4, observedAt=T0, status=200, enabled=True, error=None)
         text = json.dumps(out)  # (absence from the list is not deletion: the unlisted one is named, the purged one not)
-        for hidden in (S2, W2, "77.000000", SLOT2, self.GONE, "pw-web-s01"):
-            self.assertNotIn(hidden, text)
+        self.assertEqual([x for x in (*theirs, self.GONE) if x in text], [])
 
     def test_sessions_fails_closed_on_a_malformed_item_finding_11(self):
         good = self.item(S)
@@ -1942,28 +2012,57 @@ class SessionsAndSession(TwoB):
         self.snaps = [suspended_snap()]
         self.assertEqual(self.main("session", "ailab-k8s-4", S, "--wait-for", "suspended", "--wait-s", "1"), 0)
 
+    def test_wait_for_running_and_native_ready_are_two_things(self):
+        """Running needs its one open run; native-ready needs this tool's last attempt, and without one says so at once."""
+        ready = ("session", "ailab-k8s-4", S, "--wait-s", "1", "--wait-for", "native-ready")
+        for snap, reached in ((running_snap(), True), (suspended_snap(), False),
+                              (mutated(running_snap(), ("runs", 0, "endedAt"), T0), False)):
+            self.snaps = [snap]
+            self.assertEqual(self.main(*ready[:-1], "running"), 0 if reached else 1)
+            self.assertOutput("session", waitFor="running", reached=reached)
+        self.snaps = [resumed_snap(OP2)]
+        self.assertEqual(self.main(*ready), 1)
+        self.assertOutput("session", waitFor="native-ready", reached=False, attempts=[])
+
     def test_a_wait_never_outlives_its_bound(self):
         self.snaps = [running_snap()]
         t0 = time.monotonic()
-        self.main("session", "ailab-k8s-4", S, "--wait-for", "suspended", "--wait-s", "1")
-        self.assertLess(time.monotonic() - t0, 5)
+        self.assertEqual(self.main("session", "ailab-k8s-4", S, "--wait-for", "suspended", "--wait-s", "1"), 1)
+        took = time.monotonic() - t0
+        self.assertTrue(0.9 < took < 5, took)  # it did wait, and no longer than that
+        self.assertGreater(self.reads, 2)
+        self.assertOutput("session", waitFor="suspended", reached=False)
+        # an answer that arrives after it is no answer, whatever it says
+        self.snaps, n = [running_snap(), suspended_snap()], self.reads
+        self.db.on_read = lambda name, p: time.sleep(1.1) if self.reads == n + 2 else None
+        self.assertEqual(self.main("session", "ailab-k8s-4", S, "--wait-for", "suspended", "--wait-s", "1"), 1)
+        self.assertOutput("session", waitFor="suspended", reached=False)
+        self.assertEqual(self.reads, n + 2)
 
     def test_bad_arguments_are_refused_by_the_parser(self):
-        for argv in (("session", "ailab-k8s-4", "not-a-uuid"), ("suspend", "ailab-k8s-4", S, "--wait-s", "901"),
-                     ("delete-session", "ailab-k8s-4", S, "--wait-s", "-1"), ("session", "ailab-k8s-4", S,
-                                                                               "--wait-for", "nonsense"),
-                     ("suspend", "ailab-k8s-4", S, "--operation-id", OP), ("resume", "ailab-k8s-4", S, "--preview",
-                                                                          "f", "--name", "x"),
-                     ("resume", "ailab-k8s-4", S, "--preview", "f", "--operation-id", OP)):
-            with self.assertRaises(SystemExit, msg=argv), redirect_stderr(io.StringIO()):
+        for argv, about in ((("session", "ailab-k8s-4", "not-a-uuid"), "SESSION"),
+                            (("suspend", "ailab-k8s-4", S, "--wait-s", "901"), "--wait-s"),
+                            (("delete-session", "ailab-k8s-4", S, "--wait-s", "-1"), "--wait-s"),
+                            (("session", "ailab-k8s-4", S, "--wait-for", "nonsense"), "--wait-for"),
+                            (("suspend", "ailab-k8s-4", S, "--operation-id", OP), "--operation-id"),
+                            (("resume", "ailab-k8s-4", S, "--preview", "f", "--name", "x"), "--name"),
+                            (("resume", "ailab-k8s-4", S, "--preview", "f", "--operation-id", OP), "--operation-id")):
+            with self.assertRaises(SystemExit, msg=argv) as cm, redirect_stderr(io.StringIO()) as err:
                 self.main(*argv)
+            self.assertEqual(cm.exception.code, 2, argv)
+            self.assertIn(about, err.getvalue().splitlines()[-1], argv)  # refused for that argument, not for another reason
+        self.assertEqual((self.calls, self.emitted, self.reads), ([], [], 0))
 
     def test_help_lists_every_new_op(self):
+        def shown(*argv):
+            with self.assertRaises(SystemExit) as cm, redirect_stdout(io.StringIO()) as out:
+                self.main(*argv, "--help")
+            self.assertEqual(cm.exception.code, 0, argv)
+            return out.getvalue()
+        ops = re.search(r"\{([a-z0-9,-]+)\}", shown()).group(1).split(",")
         for op in ("sessions", "session", "suspend", "delete-session", "resume"):
-            with self.assertRaises(SystemExit) as cm, redirect_stderr(io.StringIO()), mock.patch("sys.stdout",
-                                                                                                  io.StringIO()):
-                self.main(op, "--help")
-            self.assertEqual(cm.exception.code, 0, op)
+            self.assertIn(op, ops)
+            self.assertRegex(shown(op), rf"^usage: .*\b{op}\b")
 
     def test_credential_shaped_values_never_reach_the_output(self):
         """Every text field of the snapshot, one at a time: none reaches stdout or stderr, whole or in part."""
@@ -1973,20 +2072,25 @@ class SessionsAndSession(TwoB):
                     yield from paths(x, (*at, k))
                 elif isinstance(x, str):
                     yield (*at, k)
-        base = handover_snap()
-        base["journal"] = [{"operationId": OP1, "action": "suspend", "byAdmin": True, "createdAt": T0}]
-        base["restores"] = resumed_snap(OP2)["restores"]
-        found = list(paths(base))
-        self.assertGreater(len(found), 40)
-        for path in found:
-            self.emitted.clear()
-            self.snaps = [mutated(base, path, SECRET)]
-            with redirect_stderr(io.StringIO()) as err:
-                self.main("session", "ailab-k8s-4", S)
-                self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0")
-                self.main("delete-session", "ailab-k8s-4", S, "--wait-s", "0")
-            text = json.dumps(self.emitted) + err.getvalue()
-            self.assertEqual([p for p in SECRET.split("_") if p in text], [], path)
+        more = {"journal": [{"operationId": OP1, "action": "suspend", "byAdmin": True, "createdAt": T0}],
+                "restores": resumed_snap(OP2)["restores"]}
+        for op, base in (("delete-session", handover_snap(**more)), ("suspend", running_snap(**more))):
+            found, sent = list(paths(base)), 0
+            self.assertGreater(len(found), 20)
+            for path in found:
+                for seen in (self.emitted, self.said, self.calls):
+                    seen.clear()
+                self.w.update_state(lambda d: d["requests"].clear())  # so that each one would send, and print its id first
+                self.snaps = [mutated(base, path, SECRET)]
+                with redirect_stderr(io.StringIO()) as err, redirect_stdout(io.StringIO()) as printed:
+                    self.main("session", "ailab-k8s-4", S)
+                    self.main(op, "ailab-k8s-4", S, "--wait-s", "0")
+                self.assertTrue(self.emitted, path)
+                self.assertEqual(len(self.said), len(self.calls), path)
+                sent += len(self.said)
+                text = json.dumps([self.emitted, self.said]) + err.getvalue() + printed.getvalue()
+                self.assertEqual([p for p in SECRET.split("_") if p in text], [], (op, path))
+            self.assertGreater(sent, 5, op)  # `say` is reached with such a value in the snapshot, and not just once
 
 
 class ResumeCase(TwoB):
@@ -2117,6 +2221,14 @@ class Resume(ResumeCase):
                          ("ready", S, seq[0]))
         self.assertEqual(set(out["accounting"]), ACCOUNTING)
         self.assertEqual(self.attempts()[0]["status"], "ready")
+        # `session --wait-for native-ready` decides it for that same attempt
+        wait = ("session", "ailab-k8s-4", S, "--wait-s", "1", "--wait-for", "native-ready")
+        self.assertEqual(self.main(*wait), 0)
+        self.assertOutput("session", waitFor="native-ready", reached=True, nativeReady={"ready": True, "whyNot": None})
+        self.snaps = [mutated(resumed_snap(seq[0]), ("restores", 0, "nativeState"), "preparing")]
+        self.assertEqual(self.main(*wait), 1)
+        self.assertOutput("session", waitFor="native-ready", reached=False,
+                          nativeReady={"ready": False, "whyNot": "native state preparing"})
 
     def test_a_failed_attempt_is_reported_and_needs_new_attempt(self):
         self.after_send(lambda op: mutated(resumed_snap(op), ("jobs", 1, "state"), "failed"))
@@ -2135,6 +2247,20 @@ class Resume(ResumeCase):
         self.assertEqual([x["name"] for x in a], ["pw-web-s01-a1", "pw-web-s01-a2"])
         self.assertNotEqual(a[0]["operationId"], a[1]["operationId"])
         self.assertEqual((a[1]["sourceWorkerId"], a[1]["predecessorWorkerId"]), (W1, W2))
+
+    def test_a_resume_with_a_good_file_needs_the_windows_cluster_and_a_session_of_ours(self):
+        """With a FILE that cannot be read, `resume` refuses whatever else holds: here only the cluster, or whose it is."""
+        self.assertEqual(self.main("resume", "ailab-k8s-3", S, "--preview", self.path, "--wait-s", "0", "--ready-wait-s",
+                                   "0"), 2)
+        for snap in (None, mixed(suspended_snap()), mutated(suspended_snap(), ("workers", 0, "otherStartJobs"), True),
+                     mutated(suspended_snap(), ("adminUsers",), 2),
+                     mutated(suspended_snap(), ("session", "installationId"), K3)):
+            self.snaps = [snap]
+            self.assertEqual(self.resume(), 2)
+        self.assertEqual((self.calls, self.attempts(), self.emitted), ([], [], []))
+        self.snaps = [suspended_snap()]
+        self.assertEqual(self.resume(), 1)  # the same FILE, with both
+        self.assertEqual(len(self.calls), 1)
 
     def test_the_source_is_the_final_archives_worker_never_current_worker_id(self):
         """Mutation 11."""
@@ -2296,7 +2422,8 @@ class Resume(ResumeCase):
         self.snaps = [mutated(mutated(resumed_snap(a["operationId"]), ("jobs", 1, "state"), "queued"),
                               ("session", "state"), "resuming")]
         self.assertEqual(self.resume("--new-attempt"), 2)
-        self.assertEqual(self.attempts()[0]["status"], "accepted")
+        self.assertEqual((self.attempts()[0]["status"], self.attempts()[0]["firstResponse"]),  # the first answer stays
+                         ("accepted", {"status": 409, "code": "slot_busy"}))
         self.assertEqual((len(self.calls), len(self.attempts())), (n, 1))
 
     def test_every_ambiguous_answer_leaves_the_attempt_uncertain_finding_4(self):
@@ -2309,10 +2436,14 @@ class Resume(ResumeCase):
             "429": (1, {"op": "add-agent", "sent": True, "status": 429, "error": {"code": "rate_limited"}}),
             "that id was used": (1, {"op": "add-agent", "sent": True, "status": 409,
                                      "error": {"code": "operation_conflict"}}),
-            "a 202 without its job": (0, {"op": "add-agent", "sent": True, "status": 202, "job": None}),
+            "a 202 without its job": (0, {"job": None}), "a 202 without its worker": (0, {"job": {"jobId": J2}}),
+            "a 202 without its job's id": (0, {"job": {"workerId": W2}}), "accepted, the sign-out unconfirmed": (4, {}),
+            "a 202 that does not say it was sent": (0, {"sent": None}),
         }.items():
             self.w.update_state(lambda d: d["resumes"].clear())
-            self.answers["add-agent"] = answer
+            # (a 202: the full answer add_agent gives, its body the one that was sent, but for that one thing)
+            self.answers["add-agent"] = answer if "op" in answer[1] else lambda op, answer=answer: (
+                answer[0], {**self.add_answer(op)[1], **answer[1]})
             self.assertEqual(self.resume(), 1, name)
             self.assertEqual(self.attempts()[0]["status"], "uncertain", name)
             self.assertOutput("resume", outcome="uncertain", accepted=None, done=False)
@@ -2388,6 +2519,7 @@ class Resume(ResumeCase):
     def test_a_closed_pipe_drops_the_never_sent_attempt(self):
         self.w.say = mock.Mock(side_effect=BrokenPipeError())
         self.assertEqual(self.resume(), 1)
+        self.w.say.assert_called_once()
         self.assertEqual((self.calls, self.w.read_state()["resumes"]), ([], {}))
 
 
@@ -2519,11 +2651,7 @@ class Round2(Round2Case):
 
     def test_a_resume_is_rechecked_after_the_credentials(self):
         """Mixed while still Suspended: neither the container's fresh preview nor the hub's state check would notice."""
-        other = "a7777777-7777-4777-8777-777777777777"  # a later final: another archive, everything else as before
-        moved = suspended_snap()
-        moved["session"]["finalArchiveId"] = moved["final"]["id"] = moved["archives"][0]["id"] = other
-        moved["pins"][0]["archiveId"] = other
-        resumed = failed_resume()
+        moved, resumed = later_final(), failed_resume()
         self.assertIsNone(self.w.suspended_why_not(moved) or self.w.suspended_why_not(resumed))
         changes = {"another account's job": mixed(suspended_snap()), "another final archive": moved,
                    "another current worker": resumed,
@@ -2631,6 +2759,8 @@ class Round2(Round2Case):
         """Another administrator resumes the session we wait on: its successor's ids are not ours to print."""
         theirs = mixed(resumed_snap(OP2))
         theirs["workers"][1].update(createdByAdmin=False, otherStartJobs=True)
+        foreign = [theirs["workers"][1]["id"], *(j[k] for j in theirs["jobs"][1:] for k in ("id", "operationId"))]
+        self.assertEqual(len(set(foreign)), 5)  # the successor, its job and the other account's job: all in `theirs`
         for want in ("running", "suspended", "deleted"):
             self.snaps = [suspended_snap(), theirs]
             if want == "suspended":
@@ -2639,12 +2769,11 @@ class Round2(Round2Case):
             self.assertEqual(self.main("session", "ailab-k8s-4", S, "--wait-for", want, "--wait-s", "5"), 1, want)
             out = self.assertOutput("session", owned=False, reached=False, waitFor=want, session=None, accounting=None)
             self.assertEqual(self.reads, reads + 2)  # it stopped at the first snapshot that was not ours
-            for foreign in (W2, J2, "b3333333-3333-4333-8333-333333333333", "f3333333-3333-4333-8333-333333333333"):
-                self.assertNotIn(foreign, json.dumps(out), want)
+            self.assertEqual([x for x in foreign if x in json.dumps(out)], [], want)
         self.snaps = sending(running_snap(), theirs)  # and the wait of a write
         self.assertEqual(self.main("suspend", "ailab-k8s-4", S, "--wait-s", "5"), 1)
         out = self.assertOutput("suspend", outcome="not-ours", session=None, done=False)
-        self.assertNotIn(W2, json.dumps(out))
+        self.assertEqual([x for x in foreign if x in json.dumps(out)], [])
 
     def test_sent_is_null_when_it_is_not_known_finding_26(self):
         """A container that timed out, or answered no JSON, may have sent: the receipt never says it did not."""
@@ -2886,11 +3015,14 @@ class RestorePreviewFinal(TwoB):
         path = os.path.join(self.state, "pv.json")
         self.assertEqual(self.main("restore-preview", W1, "--archive", A2, "--out", path), 0)
         sha = hashlib.sha256(Path(path).read_bytes()).hexdigest()
-        self.assertEqual(self.w.read_state()["sessionFinals"][REF], {"archiveId": A2, "sourceWorkerId": W1,
-                                                                    "previewSha256": sha})
+        self.assertEqual(self.w.read_state()["sessionFinals"], {REF: {"archiveId": A2, "sourceWorkerId": W1,
+                                                                      "previewSha256": sha}})
 
     def test_a_running_session_or_another_archive_records_nothing(self):
-        for snap in (running_snap(), mutated(suspended_snap(), ("session", "finalArchiveId"), W2)):
+        running = resumed_snap(OP2)  # resumed: A2 is still its final archive, and only its state is in the way
+        self.assertEqual(running["session"]["finalArchiveId"], A2)
+        self.assertIsNone(self.w.suspended_why_not(later_final(), W1))  # only the archive is not the one asked for
+        for snap in (running_snap(), running, later_final(), mixed(suspended_snap())):  # the last: not ours
             self.snaps = [snap]
             path = os.path.join(self.state, f"pv-{self.reads}.json")
             self.assertEqual(self.main("restore-preview", W1, "--archive", A2, "--out", path), 0)
@@ -2957,6 +3089,13 @@ class State(Quiet):
                 for k, x in (v.items() if isinstance(v, dict) else enumerate(v)):
                     yield from nodes(x, (*at, k))
         for at, v in nodes(good):
+            if at and isinstance(v, (dict, list)):
+                for wrong in (None, SECRET, [] if isinstance(v, dict) else {}):
+                    self.rejected(mutated(good, at, wrong), (at, wrong))
+            if len(at) == 1 and isinstance(v, dict):  # a map: the same value under a key that is no id of this tool's
+                for k, x in v.items():
+                    for key in (k + "\n", "x" + k):
+                        self.rejected(mutated(good, at, {key: x}), (at, key))
             if isinstance(v, dict):
                 self.rejected(mutated({"s": good}, ("s", *at, "extra"), SECRET)["s"], (at, "a key more"))
                 for k in v:
@@ -2969,6 +3108,8 @@ class State(Quiet):
                         self.rejected(less["s"], (at, k, "a key less"))
             elif at:
                 for wrong in (SECRET, {}, [SECRET], True if not isinstance(v, bool) else "yes"):
+                    self.rejected(mutated(good, at, wrong), (at, wrong))
+                for wrong in (-1, float("inf")) if isinstance(v, (int, float)) and not isinstance(v, bool) else ():
                     self.rejected(mutated(good, at, wrong), (at, wrong))
                 if isinstance(v, str):  # a value with something after it, and one `$` alone would let through
                     self.rejected(mutated(good, at, v + "\n"), (at, "newline"))
@@ -2985,9 +3126,21 @@ class State(Quiet):
                           (a + ("body", "slot"), "relay-cc741145-s00"), (a + ("status",), "settled"),
                           (r + ("status",), "ready"), (r + ("firstResponse",), {"status": 409}),
                           (r + ("firstResponse",), {"status": 409, "code": "NOT_A_CODE"}),
+                          (r + ("firstResponse",), {"status": 503, "code": "session_state_conflict"}),
+                          (r + ("firstResponse",), {"status": 99, "code": "session_state_conflict"}),
                           (r + ("firstResponse",), {"accepted": False, "status": 200}), (r + ("dispatchedAt",), None),
                           (r + ("until",), None), (a + ("dispatchedAt",), None), (("version",), 1)):
             self.rejected(mutated(good, at, wrong), (at, wrong))
+        # and wrong in both of the places that must agree: the value itself is checked, not only that they do
+        source = a + ("body", "restoreFrom")
+        for one, other, wrong in ((a + ("name",), a + ("body", "name"), "pw-web-s01-a2"),
+                                  (a + ("name",), a + ("body", "name"), "other-a1"),
+                                  (a + ("operationId",), a + ("body", "operationId"), "x"),
+                                  (a + ("sourceWorkerId",), source + ("workerId",), "x"),
+                                  (a + ("archiveId",), source + ("archiveId",), "x"),
+                                  (r + ("operationId",), r + ("body", "operationId"), "x")):
+            self.rejected(mutated(mutated(good, one, wrong), other, wrong), (one, wrong, "in both"))
+        self.rejected(mutated(good, ("resumes", REF, "attempts"), []), "no attempt at all")
         for key in (f"suspend/{REF}/1", f"suspend/{REF}/{W1}/0", f"suspend/{REF}/{W1}/01", f"delete/{REF}/{W1}/1", f"suspend/{REF}/x/1",
                     f"suspend/{REF}/{W1}/1\n", SECRET):
             self.rejected(dict(good, requests={key: good["requests"][self.KEY]}), key)
@@ -3053,20 +3206,28 @@ class State(Quiet):
 
     def test_a_record_round_trips_and_a_settled_record_is_pruned(self):
         w = self.w
-        w.request_reserve(f"suspend/{REF}/{W1}/1", "suspend", OP1, HOLDER)
-        self.assertEqual(w.read_state()["requests"][f"suspend/{REF}/{W1}/1"]["status"], "reserved")
-        for i in range(w.SETTLED_KEPT + 3):
-            k = f"delete/{REF}/{i + 1}"
-            w.request_reserve(k, "delete", OP1, HOLDER)
+
+        def settled(k, kind):
+            w.request_reserve(k, kind, OP1, HOLDER)
+            w.request_update(k, status="uncertain", sentCount=1, until=3, dispatchedAt=2)
+            w.request_update(k, status="accepted", firstResponse={"accepted": True, "status": 200})
             w.request_update(k, status="settled")
-        kept = [k for k in w.read_state()["requests"] if k.startswith("delete/")]
-        self.assertEqual(len(kept), w.SETTLED_KEPT)
-        self.assertIn(f"suspend/{REF}/{W1}/1", w.read_state()["requests"])  # an open record is never pruned
+        # the two oldest: an open Delete, and a settled record of another kind
+        w.request_reserve(f"delete/{REF}/1", "delete", OP1, HOLDER)
+        self.assertEqual(w.read_state()["requests"][f"delete/{REF}/1"]["status"], "reserved")
+        settled(f"suspend/{REF}/{W1}/1", "suspend")
+        last = w.SETTLED_KEPT + 4
+        for i in range(2, last + 1):
+            settled(f"delete/{REF}/{i}", "delete")
+        # the newest SETTLED_KEPT of the kind stay; an open record, and another kind's, are not counted among them
+        self.assertEqual(set(w.read_state()["requests"]), {f"delete/{REF}/1", f"suspend/{REF}/{W1}/1"} | {
+            f"delete/{REF}/{i}" for i in range(last - w.SETTLED_KEPT + 1, last + 1)})
 
     def test_a_key_is_never_replaced(self):
         self.w.request_reserve(f"delete/{REF}/1", "delete", OP1, HOLDER)
         with self.assertRaises(SystemExit):
             self.w.request_reserve(f"delete/{REF}/1", "delete", OP2, HOLDER)
+        self.assertEqual(self.w.read_state()["requests"][f"delete/{REF}/1"]["operationId"], OP1)
 
     def test_a_name_is_printed_only_when_this_tool_made_it_finding_12(self):
         """The 2a cleanup and status paths too: undone_agents is what open, close and status print."""
@@ -3103,6 +3264,18 @@ class State(Quiet):
                     setattr(db, "q_" + name, lambda p, answer=answer: answer)
                     with self.assertRaises(SystemExit, msg=(name, answer)):
                         read()
+        # an enumeration is refused for one value of one row: every count decides whose the session is
+        row = db.row(suspended_snap())
+        db.q_candidates = lambda p: {"rows": rows, "orphans": []}
+        rows = [row]
+        self.assertEqual(w.candidates_full(K4)["rows"], rows)
+        counts = ("myJobs", "foreignJobs", "actorJobs", "workers", "adminWorkers", "foreignWorkers", "adminUsers")
+        for bad in [*(dict(row, **{k: v}) for k in counts for v in (None, -1, "1", True)),
+                    *({x: v for x, v in row.items() if x != k} for k in (*counts, "sessionId", "purge")),
+                    dict(row, sessionId="x"), dict(row, purge=None), 1]:
+            rows = [row, bad]
+            with self.assertRaises(SystemExit, msg=bad):
+                w.candidates_full(K4)
 
 
 class ClockLease(FakeLease):
@@ -3644,6 +3817,17 @@ class TwoBClose(Quiet):
         self.assertIn("mixed", s["skipped"])
         self.assertEqual((s["state"], s["blockers"]), (None, []))
 
+    def test_a_session_that_moved_on_during_the_credentials_is_not_deleted_by_close(self):
+        """Still the admin's, but Deleting by now (the grace, or an administrator): a Delete would change nothing and put a
+        request of ours beside what did it. The record says it was never sent, and ends with the purge."""
+        real = self.w.admin_creds
+        self.w.admin_creds = lambda: (real(), setattr(self, "snaps", [
+            mutated(suspended_snap(), ("session", "state"), "deleting")] * 2 + [purged_snap()]))[0]
+        self.assertEqual(self.close(), 0)
+        self.assertEqual((self.calls, self.report["sessions"]["notPurged"]), ([], []))
+        rec = self.w.read_state()["requests"][f"delete/{REF}/1"]
+        self.assertEqual([rec[k] for k in (*self.w.DISPATCH_FIELDS, "firstResponse")], ["settled", 0, None, None, None])
+
     def test_only_a_session_with_nothing_left_is_no_problem_however_mixed(self):
         self.snaps = [mixed(purged_snap())]
         self.assertEqual(self.close(), 0)
@@ -3674,17 +3858,27 @@ class TwoBClose(Quiet):
         self.assertEqual(len(self.calls_of("session-action")), 1)
 
     def test_one_sessions_failure_does_not_stop_the_others(self):
-        real = self.db.q_session
-        self.db.q_session = lambda p: {"session": "broken"} if p["session"] == S else real(p)
-        self.db.sessions[S2] = sending(as_session(suspended_snap(), S2, SLOT2), as_session(purged_snap(), S2, SLOT2))
-        self.assertEqual(self.close(), 1)
-        self.assertEqual([c[2] for c in self.calls_of("session-action")], [S2])
-        self.assertEqual(self.report["sessions"]["notPurged"], [S])
+        for failing, sent in (("its read", [S2]), ("its Delete", [S, S2])):
+            self.setUp()
+            real = self.db.q_session
+            if failing == "its read":
+                self.db.q_session = lambda p, real=real: {"session": "broken"} if p["session"] == S else real(p)
+
+            def answer(op):
+                if op[2] == S:
+                    raise RuntimeError("whatever it is")
+                return 0, {"op": "session-action", "sent": True, "status": 200, "accepted": True}
+            self.answers["session-action"] = answer
+            self.db.sessions[S2] = sending(as_session(suspended_snap(), S2, SLOT2), as_session(purged_snap(), S2, SLOT2))
+            self.assertEqual(self.close(), 1, failing)
+            self.assertEqual([c[2] for c in self.calls_of("session-action")], sent, failing)
+            self.assertEqual(self.report["sessions"]["notPurged"], [S], failing)
 
     def test_a_closed_terminal_does_not_stop_a_closes_deletes(self):
         self.w.say = mock.Mock(side_effect=BrokenPipeError())
         self.snaps = sending(suspended_snap(), purged_snap())
         self.assertEqual(self.close(), 0)
+        self.w.say.assert_called_once()
         self.assertEqual(len(self.calls_of("session-action")), 1)
 
     def test_a_remaining_manual_pin_or_a_failed_listing_fails_the_close_finding_13(self):
@@ -3862,6 +4056,7 @@ class TwoBClose(Quiet):
         self.assertLessEqual(end, start + self.w.CLEANUP_S)
         last = max(at + took for name, _, at, took in self.spent if name == "undone")
         self.assertLessEqual(last, end - self.w.CLOSE_RESERVE_S + 2)  # the wait leaves the rest its reserve
+        self.assertGreater(last, end - self.w.CLOSE_RESERVE_S - 12)  # and it did use what it may
         self.assertLess(self.now, end)
         self.assertEqual(self.report["admin"], self.w.REVOKED)
 
@@ -3935,8 +4130,7 @@ class Bounded(Quiet):
         with mock.patch.object(w.subprocess, "run", ran), w.deadline(self.now + 50):
             rc, out = w.call("u", "p", "pin", "ailab-k8s-4", "--until", "9")
         self.assertEqual((rc, out.get("sent", "missing")), (1, None))  # a write: whether it left is not known, never "not sent" (26)
-        del self.ran[2:]
-        self.assertEqual(self.ran, [(["docker", "run", "--rm"], 50), (["docker", "rm", "-f"], w.KILL_CONTAINER_CLOSE_S)])
+        self.assertEqual(self.ran, [(["docker", "run", "--rm"], 50), (["docker", "rm", "-f"], w.KILL_CONTAINER_CLOSE_S)] * 2)
         self.assertLess(w.KILL_CONTAINER_CLOSE_S, w.CLOSE_FINAL_S)  # out of the time kept for the revokes
 
 
