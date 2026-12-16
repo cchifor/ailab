@@ -1650,6 +1650,10 @@ def main() -> int:
         m.login(c, a.username, password)
         password = ""
         stage = "op"
+        if a.op in WRITE_OPS:
+            # Signed in: `false` was true only until here. Whatever leaves the op now, Ctrl-C included, may leave after a
+            # write of it: not known, until the op's own answer replaces this one.
+            out["sent"] = None
         if a.op == "me":
             st, me = c.api("GET", "/api/auth/me")
             name = me.get("name") if isinstance(me, dict) else None
@@ -1704,9 +1708,8 @@ def main() -> int:
         out, rc = dict(out, error="login-failed" if stage == "login" else "call-failed"), 2
     except Exception as e:  # noqa: BLE001 - its type only. Each write op reports its own send; one that escapes it
         out, rc = dict(out, error=f"failed ({type(e).__name__})"), 1  # is not known to be unsent: say so
-        if a.op in WRITE_OPS:
-            out.update(sent=None, error=f"failed ({type(e).__name__}): whether the write was sent is unknown; "
-                                        "query before any retry")
+        if a.op in WRITE_OPS and stage == "op":
+            out["error"] += ": whether the write was sent is unknown; query before any retry"
     finally:
         try:
             msg, closed = m.logout(c)

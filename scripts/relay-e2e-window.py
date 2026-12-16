@@ -567,12 +567,20 @@ UNDONE = (
 )
 
 
+AMBIGUOUS_LINK = "ambiguous"  # undone_agents: the worker names more than one session, or its linkage cannot be read
+
+
 def undone_agents() -> list[dict]:
-    """Every agent relay-e2e-admin added that is not fully deleted: the ONLY agents close may touch (by ID)."""
+    """Every agent relay-e2e-admin added that is not fully deleted: the ONLY agents close may touch (by ID).
+    logicalSessionId is decided by the same rule as everywhere (session_of): the session the worker's row OR any start
+    job of it names, AMBIGUOUS_LINK when they do not name one, null only when each says none. Only a null one is a legacy
+    agent, for close's revoke-agent and its teardown wait."""
     out = psql(
         "SELECT coalesce(json_agg(json_build_object('workerId', w.id, 'name', w.name, 'jobId', j.id, "
         "'installationId', w.installation_id, 'removed', w.removed_at IS NOT NULL, "
-        "'logicalSessionId', w.logical_session_id) ORDER BY j.created_at), '[]') "
+        "'logicalSessionId', w.logical_session_id, 'jobs', (SELECT coalesce(json_agg(json_build_object("
+        "'sessionId', lj.logical_session_id)), '[]'::json) FROM cluster_start_jobs lj WHERE lj.tenant_id = w.tenant_id "
+        "AND lj.worker_id = w.id)) ORDER BY j.created_at), '[]') "
         "FROM cluster_start_jobs j JOIN workers w ON w.id = j.worker_id AND w.tenant_id = j.tenant_id "
         "WHERE j.actor_id = (SELECT id FROM users WHERE subject=:'subject') AND (" + UNDONE + ")",
         subject=ADMIN_SUBJECT)
@@ -580,6 +588,11 @@ def undone_agents() -> list[dict]:
     for r in rows:  # a name is printed only when this tool made it (it can be anything the hub's database holds)
         if "name" in r:
             r["name"] = safe_name(r["name"])
+        try:
+            r["logicalSessionId"] = session_of(r, r.get("installationId"))
+        except (Exception, SystemExit):  # noqa: BLE001 - not known to be a legacy agent: never treated as one
+            r["logicalSessionId"] = AMBIGUOUS_LINK
+        r.pop("jobs", None)
     return rows
 
 
@@ -1832,8 +1845,9 @@ def _close_held(lease: Lease, me: str, end: float, rc: int, release_pins: bool) 
         closer.dispatch()
         return True
     step("session dispatch", sessions_dispatch)
-    # 2. every agent relay-e2e-admin added that is not fully deleted, by ID. A durable session's workers are NOT here:
-    #    revoking one only withdraws its grant (lifecycle.ts:645-665); the session step below ends them by Delete.
+    # 2. every agent relay-e2e-admin added that is not fully deleted, by ID. A durable session's workers are NOT here,
+    #    nor one whose linkage is ambiguous: revoking one only withdraws its grant (lifecycle.ts:645-665); the session step
+    #    below ends them by Delete, and 2c reports what that leaves.
     all_agents = step("agent lookup", undone_agents)
     agents = [a for a in all_agents if not a.get("logicalSessionId")] if all_agents is not None else None
     report["agentsBefore"] = agents
@@ -1891,6 +1905,18 @@ def _close_held(lease: Lease, me: str, end: float, rc: int, release_pins: bool) 
     report["sessions"] = step("session step", sessions_finish)
     if report["sessions"] is None:  # neither phase answered: the sessions are unknown, never "none"
         rc = rc or 1
+    # 2c. read only: a worker that step 2 left to the session step and that is still not deleted. A purge ends the workers
+    #     whose own row names the session; one that only a start job ties to it, or an ambiguous one, stays for a human.
+    #     Not read when step 2 saw no such worker and no session is ours: an enumeration problem is exit 1 by itself.
+    if all_agents is not None and len(all_agents) == len(agents) and not closer.ent:
+        report["durableWorkersLeft"] = []
+    else:
+        report["durableWorkersLeft"] = step("durable worker check",
+                                            lambda: [a for a in undone_agents() if a.get("logicalSessionId")])
+    if report["durableWorkersLeft"] != []:
+        rc = rc or 1
+        log("workers tied to a durable session (or ambiguous) are not fully deleted (durableWorkersLeft): `close` never "
+            "revokes them by the legacy path; run `close` again once their session is purged, or look at them by hand")
     # 3. slot access back to Relay only, search off, on every agent slot the admin edited whose edit is still the
     #    latest: a window that widened a slot must not leave it widened, and a slot someone else changed since is
     #    left alone (reported). After the agents, so no slot is occupied. The reaper cannot do this (slot access is
@@ -3289,17 +3315,23 @@ READ_SQL["candidates"] = (
     "cs.id = x.sid AND cs.installation_id = :'inst'::uuid)))::text "
     "FROM cluster_sessions s WHERE s.tenant_id = " + _T + " AND s.installation_id = :'inst'::uuid")
 
+# `owned` is own_refusal's rule, decided in the same snapshot as the pin: exactly one admin users row; the archive's worker
+# wholly the admin's; and, for each session its row OR a start job of it names (session_of: at most one), that session's row
+# on this installation, with every job and worker of it the admin's.
 READ_SQL["own_pins"] = (
-    "WITH " + _ADM + " "
+    "WITH " + _ADM + ", "
+    "ln AS (SELECT l0.id AS wid, l0.logical_session_id AS sid FROM workers l0 WHERE l0.tenant_id = " + _T + " AND "
+    "l0.logical_session_id IS NOT NULL UNION SELECT l1.worker_id AS wid, l1.logical_session_id AS sid "
+    "FROM cluster_start_jobs l1 WHERE l1.tenant_id = " + _T + " AND l1.logical_session_id IS NOT NULL) "
     "SELECT coalesce(json_agg(json_build_object('pinId', p.id, 'archiveId', p.archive_id, 'workerId', ar.worker_id, "
-    "'installationId', ar.installation_id, 'sessionId', w.logical_session_id, "
-    "'owned', CASE WHEN w.logical_session_id IS NULL THEN "
-    "(EXISTS (SELECT 1 FROM cluster_start_jobs j WHERE j.tenant_id = " + _T + " AND j.worker_id = w.id AND "
-    + _mine("j") + ") AND NOT " + _foreign_worker("w") + ") ELSE "
-    "(NOT EXISTS (SELECT 1 FROM cluster_start_jobs j WHERE j.tenant_id = " + _T + " AND "
-    "j.logical_session_id = w.logical_session_id AND NOT " + _mine("j") + ") AND NOT EXISTS "
-    "(SELECT 1 FROM workers w2 WHERE w2.tenant_id = " + _T + " AND w2.logical_session_id = w.logical_session_id "
-    "AND " + _foreign_worker("w2") + ")) END) ORDER BY p.created_at, p.id), '[]'::json)::text "
+    "'installationId', ar.installation_id, 'sessionId', (SELECT min(ln.sid::text) FROM ln WHERE ln.wid = w.id), "
+    "'owned', ((SELECT count(1) FROM adm) = 1 AND NOT " + _foreign_worker("w") + " AND "
+    "(SELECT count(1) FROM ln WHERE ln.wid = w.id) <= 1 AND NOT EXISTS (SELECT 1 FROM ln WHERE ln.wid = w.id AND NOT ("
+    "EXISTS (SELECT 1 FROM cluster_sessions cs WHERE cs.tenant_id = " + _T + " AND cs.id = ln.sid AND "
+    "cs.installation_id = :'inst'::uuid) AND NOT EXISTS (SELECT 1 FROM cluster_start_jobs j WHERE j.tenant_id = " + _T
+    + " AND j.logical_session_id = ln.sid AND NOT " + _mine("j") + ") AND NOT EXISTS "
+    "(SELECT 1 FROM workers w2 WHERE w2.tenant_id = " + _T + " AND w2.logical_session_id = ln.sid "
+    "AND " + _foreign_worker("w2") + "))))) ORDER BY p.created_at, p.id), '[]'::json)::text "
     "FROM agent_archive_pins p JOIN agent_archives ar ON ar.tenant_id = p.tenant_id AND ar.id = p.archive_id "
     "JOIN workers w ON w.tenant_id = ar.tenant_id AND w.id = ar.worker_id "
     "WHERE p.tenant_id = " + _T + " AND ar.installation_id = :'inst'::uuid AND p.kind = 'manual' "
@@ -3386,7 +3418,8 @@ def db_list(name: str, installation: str, **params: str) -> list[dict]:
 
 def own_manual_pins(installation: str) -> list[dict]:
     """Every unreleased MANUAL pin relay-e2e-admin made on the installation, and whether its worker's session (or the
-    legacy worker itself) is wholly the admin's."""
+    legacy worker itself) is wholly the admin's, by own_refusal's conditions. The listing of a release and the read right
+    before it are both this one."""
     return db_list("own_pins", installation)
 
 
@@ -4372,6 +4405,24 @@ def new_attempt_refusal(win: Window, session: str, snap: dict, doc: dict, digest
         None if doc.get("mode") == "native" else "FILE is not a native preview")
 
 
+def resume_recheck(win: Window, session: str, slot: str, a: dict, doc: dict, digest: str, never_sent: bool) -> str | None:
+    """bound_call's recheck for a Resume, after the credentials: the session is still wholly the admin's, still strictly
+    Suspended, in the slot and with the final archive and source worker attempt `a` names; and, for an attempt that was
+    never sent, FILE still passes every rule of a new one. An uncertain attempt whose session is not Suspended is not sent
+    again: had it been applied, its start job (committed with the Resuming state, start-jobs.ts:892-957) would have
+    settled it before this; it keeps its id and its uncertainty either way."""
+    why, now = own_session(session, win)
+    if why:
+        return why
+    why = new_attempt_refusal(win, session, now, doc, digest) if never_sent else suspended_why_not(now)
+    if why:
+        return why if never_sent else f"the session is not Suspended ({why})"
+    f = now["final"]
+    if (now["session"].get("slot"), f.get("id"), f.get("workerId")) != (slot, a["archiveId"], a["sourceWorkerId"]):
+        return "the session's slot, final archive or its worker is no longer what the attempt names"
+    return None
+
+
 @locked()
 def resume_in_window(cluster: str, session: str, preview: str, interval: int, new_attempt: bool, wait_s: int,
                      ready_wait_s: int, slot: str | None, restore_from: str | None) -> int:
@@ -4379,7 +4430,8 @@ def resume_in_window(cluster: str, session: str, preview: str, interval: int, ne
     (reserved, uncertain, accepted) is continued with the SAME id, FILE and stored body (a body that no longer equals
     the rebuilt one is never re-sent); only a conclusively unsent (reserved) one may be replaced, by another FILE, with a
     new id and name. A new attempt K = the persisted sequence + 1 needs new_attempt_refusal to be None and, after an
-    ended attempt, --new-attempt. The container fetches a fresh preview and sends nothing unless it equals FILE; it
+    ended attempt, --new-attempt. After the credentials, ownership, the Suspended evidence and the attempt's bindings are
+    read once more (resume_recheck). The container fetches a fresh preview and sends nothing unless it equals FILE; it
     always runs with --wait-s 0 (the HTTP acceptance only). The host then polls the database: the start job running,
     then this attempt's native-ready (native_ready_why_not), each with its own observation time."""
     win = bound_window()
@@ -4492,6 +4544,7 @@ def resume_in_window(cluster: str, session: str, preview: str, interval: int, ne
             "--restore-sha256", doc["selection"]["sha256"], "--restore-omissions", doc["acceptedOmissions"],
             "--restore-mode", "native", "--preview-digest", t.view_digest(doc), "--session-id", session,
             "--name-kind", "successor", "--attempt", str(a["n"]), "--capture-interval-s", str(interval), write=True,
+            recheck=lambda: resume_recheck(win, session, s["slot"], a, doc, digest, before["status"] == "reserved"),
             timeout=SEND_TIMEOUT_S)
         _sent_out(out, res)
         out["replayed"] = t._bool(res.get("replayed"))

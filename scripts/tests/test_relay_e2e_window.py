@@ -2165,6 +2165,42 @@ class TwoACall(unittest.TestCase):
         self.assertIn("query before any retry", out["error"])
         self.assertNoLeak(out)
 
+    def test_only_a_failed_sign_in_proves_that_nothing_was_sent(self):
+        """Whatever leaves an op after one of its writes (Fail, any other error, Ctrl-C) says `sent: null`, never false:
+        the window would take false as proof, and forget the dispatch."""
+        until = ["--until", str(int(time.time() + 600))]
+        slot = ["slot-access", "ailab-k8s-4", "1", "relay-only", "--operation-id", OP, *until]
+        path = f"/api/clusters/{K4}/slots/relay-cc741145-s01"
+        for boom in (FakeAdmin.Fail("tok3n"), ConnectionError("tok3n"), KeyboardInterrupt()):
+            fake, out = FakeAdmin({("PUT", f"{path}/search"): [(200, {})]}), io.StringIO()
+            answer = fake.client.api
+
+            def api(method, p, payload=None, fake=fake, answer=answer, boom=boom):
+                if p.endswith("/egress"):  # the second write: the first one was applied
+                    fake.client.sent.append((method, p, payload))
+                    raise boom
+                return answer(method, p, payload)
+            fake.client.api = api
+            with mock.patch.object(self.c, "_admin_call", lambda fake=fake: fake), redirect_stdout(out), \
+                    mock.patch.object(self.c.sys, "argv", ["c", "--username", "u", *slot]), \
+                    mock.patch.object(self.c.sys, "stdin", io.StringIO("pw\n")):
+                try:
+                    self.assertNotEqual(self.c.main(), 0)
+                except KeyboardInterrupt:
+                    pass
+            self.assertEqual([s[:2] for s in fake.client.sent], [("PUT", f"{path}/search"), ("PUT", f"{path}/egress")])
+            got = json.loads(out.getvalue())
+            self.assertIsNone(got["sent"], boom)
+            self.assertNoLeak(got)
+        # the sign-in failed, whatever way: nothing of the op ran, and that is proof
+        for fail in (FakeAdmin.Fail("tok3n"), ConnectionError("tok3n")):
+            fake = FakeAdmin({})
+            fake.login = mock.Mock(side_effect=fail)
+            rc, got = self.run_main(slot, fake)
+            self.assertNotEqual(rc, 0)
+            self.assertEqual((got["sent"], fake.client.sent), (False, []), fail)
+            self.assertNoLeak(got)
+
 
 class SeqLease(FakeLease):
     """A Lease that changes (another holder, or an expiry) after `after` reads: between the window check and the

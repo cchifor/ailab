@@ -667,6 +667,30 @@ class Sql(Quiet):
             self.assertIn("OR x.owner_id IN (", ledger["livePins"], name)
             self.assertIn(jobs, ledger["livePins"], name)
 
+    def test_a_pin_is_ours_only_by_every_condition_of_own_refusal(self):
+        """`close --release-own-manual-pins` trusts `owned`, in the listing and in the read right before the write (one
+        statement for both): each condition is a term of its own that must hold, read as a tree, not as text."""
+        w = self.w
+        sql, t = w.READ_SQL["own_pins"], ":'tenant'::uuid"
+        (owned,) = sql_tree(sql[sql.index("'owned', ") + 9:sql.index(") ORDER BY p.created_at")])
+        one_admin, worker, one_session, sessions = split_at(owned, "AND")
+        self.assertEqual(one_admin, sql_tree("(SELECT count(1) FROM adm) = 1"))
+        self.assertEqual(worker, sql_tree("NOT " + w._foreign_worker("w")))
+        self.assertEqual(one_session, sql_tree("(SELECT count(1) FROM ln WHERE ln.wid = w.id) <= 1"))
+        self.assertEqual(sessions, sql_tree(
+            "NOT EXISTS (SELECT 1 FROM ln WHERE ln.wid = w.id AND NOT ("
+            f"EXISTS (SELECT 1 FROM cluster_sessions cs WHERE cs.tenant_id = {t} AND cs.id = ln.sid AND "
+            "cs.installation_id = :'inst'::uuid) AND "
+            f"NOT EXISTS (SELECT 1 FROM cluster_start_jobs j WHERE j.tenant_id = {t} AND j.logical_session_id = ln.sid AND NOT "
+            f"{w._mine('j')}) AND NOT EXISTS (SELECT 1 FROM workers w2 WHERE w2.tenant_id = {t} AND "
+            f"w2.logical_session_id = ln.sid AND {w._foreign_worker('w2')})))"))
+        # `ln`: the sessions the worker's own row names, and those its start jobs name
+        ctes = sql_tree(sql)
+        self.assertEqual(ctes[ctes.index("ln") + 2], sql_tree(
+            f"SELECT l0.id AS wid, l0.logical_session_id AS sid FROM workers l0 WHERE l0.tenant_id = {t} AND "
+            "l0.logical_session_id IS NOT NULL UNION SELECT l1.worker_id AS wid, l1.logical_session_id AS sid "
+            f"FROM cluster_start_jobs l1 WHERE l1.tenant_id = {t} AND l1.logical_session_id IS NOT NULL"))
+
     def test_the_tenant_lookup_is_the_only_statement_without_the_predicate_and_returns_ids_only(self):
         self.assertNotIn(":'tenant'", self.w.READ_SQL["tenant"])
         self.assertIn("e.installation_id = :'inst'::uuid", self.w.READ_SQL["tenant"])
@@ -985,6 +1009,28 @@ class Resume(ResumeCase):
         self.assertEqual(len(self.calls), n)
         self.assertEqual(out["request"]["status"], "accepted")
 
+    def test_an_uncertain_attempt_is_resolved_before_the_state_precheck_and_resent_with_the_same_id_and_body(self):
+        """R6."""
+        self.answers["add-agent"] = (1, {"op": "add-agent", "sent": True, "error": "no answer"})
+        self.assertEqual(self.resume(), 1)
+        a = self.w.read_state()["resumes"][S]["attempts"][0]
+        self.assertEqual(a["status"], "uncertain")
+        # Resuming, with no start job of ours: not our Resume (the hub commits the job with that state). The attempt is
+        # still continued, not refused; but nothing is sent into that state, and it keeps its id and its uncertainty
+        self.answers["add-agent"] = self.add_answer
+        self.snaps = [mutated(suspended_snap(), ("session", "state"), "resuming")]
+        self.sender_gone()
+        aged = self.attempts()
+        self.assertEqual(self.resume(), 1)
+        self.assertEqual((len(self.calls_of("add-agent")), self.attempts()), (1, aged))
+        self.assertOutput("resume", outcome="uncertain", sent=False, accepted=None, operationId=a["operationId"])
+        # Suspended again: the same id and body go out
+        self.snaps = [suspended_snap()]
+        self.assertEqual(self.resume(), 1)
+        calls = self.calls_of("add-agent")
+        self.assertEqual([self.arg(c, "--operation-id") for c in calls], [a["operationId"]] * 2)
+        self.assertEqual(len(self.w.read_state()["resumes"][S]["attempts"]), 1)
+
     def test_a_job_that_commits_after_a_refusal_reopens_the_attempt_before_another_is_allowed_finding_5(self):
         self.answers["add-agent"] = (1, {"op": "add-agent", "sent": True, "status": 409,
                                          "error": {"code": "slot_busy", "status": 409}})
@@ -1151,6 +1197,50 @@ class Round2(ResumeCase):
             self.assertEqual((rec["status"], rec["sentCount"]), ("reserved", 0))  # never sent, and it says so
             self.assertOutput("delete-session" if kind == "delete" else kind, sent=False, outcome="not-sent")
 
+    def test_a_resume_is_rechecked_after_the_credentials(self):
+        """Mixed while still Suspended: neither the container's fresh preview nor the hub's state check would notice."""
+        other = "a7777777-7777-4777-8777-777777777777"  # a later final: another archive, everything else as before
+        moved = suspended_snap()
+        moved["session"]["finalArchiveId"] = moved["final"]["id"] = moved["archives"][0]["id"] = other
+        moved["pins"][0]["archiveId"] = other
+        self.assertIsNone(self.w.suspended_why_not(moved))
+        changes = {"another account's job": mixed(suspended_snap()), "another final archive": moved,
+                   "not Suspended": mutated(suspended_snap(), ("session", "state"), "deleting"),
+                   "not strictly Suspended": mutated(suspended_snap(), ("final", "sealed"), False)}
+        for name, then in changes.items():
+            self.setUp()
+            creds = self.w.admin_creds
+            self.during_credentials(lambda then=then: setattr(self, "snaps", [then]))
+            self.assertEqual(self.resume(), 2, name)
+            self.assertEqual(self.calls, [], name)
+            (a,) = self.attempts()
+            self.assertEqual((a["status"], a["sentCount"], a["until"]), ("reserved", 0, None), name)
+            self.assertOutput("resume", sent=False, accepted=False, outcome="not-sent")
+            self.w.admin_creds, self.snaps = creds, [suspended_snap()]  # as it was: the SAME id goes out now
+            self.assertEqual(self.resume(), 1, name)
+            self.assertEqual(self.arg(self.calls[0], "--operation-id"), a["operationId"], name)
+        # a retry: refused the same way, and the first dispatch's id, times and uncertainty stay
+        self.setUp()
+        self.answers["add-agent"] = (1, {"op": "add-agent", "sent": None, "error": "timed out"})
+        self.assertEqual(self.resume(), 1)
+        self.sender_gone()
+        first, creds = self.attempts(), self.w.admin_creds
+        for name, then in changes.items():
+            self.w.admin_creds, self.snaps = creds, [suspended_snap()]
+            self.during_credentials(lambda then=then: setattr(self, "snaps", [then]))
+            self.assertEqual(self.resume(), 1, name)
+            self.assertEqual((len(self.calls), self.attempts()), (1, first), name)
+            self.assertOutput("resume", sent=False, accepted=None, outcome="uncertain")
+
+    def test_a_reserved_resume_needs_every_rule_of_a_new_one(self):
+        """An attempt an earlier run reserved and never sent: FILE is no longer this session's recorded final preview."""
+        self.answers["add-agent"] = (1, {"op": "add-agent", "sent": False, "error": "login-failed"})
+        self.assertEqual(self.resume(), 1)
+        n = len(self.calls)
+        self.w.update_state(lambda d: d["sessionFinals"].clear())
+        self.assertEqual(self.resume(), 2)
+        self.assertEqual((len(self.calls), self.attempts()[0]["status"]), (n, "reserved"))
+
     def test_resume_refuses_beside_an_uncertain_request_finding_24(self):
         """A Delete or Suspend still on its way would end the successor this Resume makes."""
         for kind in ("delete", "suspend", "stop"):
@@ -1284,6 +1374,7 @@ class TwoBClose(Quiet):
         w.lease_tools = lambda: (None, None)
         w.Lease = lambda *_: self.lease
         self.undone, self.role, self.edited, self.held_pins = [], "admin", [], []
+        self.real_undone = w.undone_agents
         w.undone_agents = lambda: (self.act("undone"), copy.deepcopy(self.undone.pop(0) if len(self.undone) > 1 else
                                                                      self.undone[0] if self.undone else []))[1]
         w.revoke = lambda s: (self.act("revoke-admin" if s == w.ADMIN_SUBJECT else "revoke-tester"), w.REVOKED)[1]
@@ -1576,6 +1667,29 @@ class TwoBClose(Quiet):
             self.assertIn((why, sid), [(p["why"], p["sessionId"]) for p in problems], name)
             self.assertEqual(self.calls, [], name)  # and it is never touched
             self.assertIn("revoke-admin", self.order(), name)
+
+    def test_a_worker_only_its_start_job_ties_to_a_session_is_never_a_legacy_agent(self):
+        """The real undone_agents: the same linkage rule as session_of. Such a worker is neither revoked nor waited for by
+        the legacy path; it is reported, and the close exits 1 even when its session is purged."""
+        row = {"workerId": W2, "name": "pw-web-s01", "jobId": J1, "installationId": K4, "removed": False}
+        for name, sessions, orphans, link, shown in (
+                ("a mixed session", {S: [mixed(suspended_snap())]}, [], (None, [{"sessionId": S}]), S),
+                ("a session that does not resolve", {}, [S2], (None, [{"sessionId": S2}]), S2),
+                ("a purged session of ours", {S: [purged_snap()]}, [], (None, [{"sessionId": S}]), S),
+                ("two sessions", {S: [purged_snap()]}, [], (S, [{"sessionId": S2}]), "ambiguous"),
+                ("linkage that was not read", {}, [], (None, None), "ambiguous"),
+                ("its own row alone", {S: [purged_snap()]}, [], (S, [{"sessionId": None}]), S)):
+            self.setUp()
+            self.db.sessions, self.db.orphans, asked = sessions, orphans, []
+            self.w.psql = lambda sql, *_a, link=link, asked=asked, **_p: (asked.append(sql), json.dumps(
+                [dict(row, logicalSessionId=link[0], jobs=link[1])]))[1] if "'jobId', j.id" in sql else json.dumps([TENANT])
+            self.w.undone_agents = lambda: (self.act("undone"), self.real_undone())[1]
+            self.assertEqual(self.close(), 1, name)
+            self.assertEqual(self.calls_of("revoke-agent"), [], name)
+            self.assertEqual((self.report["agentsBefore"], self.report["agentsAfter"], self.report["durableWorkersNotRevoked"]),
+                             ([], [], 1), name)
+            self.assertEqual([(a["workerId"], a["logicalSessionId"]) for a in self.report["durableWorkersLeft"]], [(W2, shown)])
+            self.assertIn("FROM cluster_start_jobs lj WHERE lj.tenant_id = w.tenant_id AND lj.worker_id = w.id", asked[0])
 
     def test_a_deleted_session_with_anything_left_is_not_done_finding_3(self):
         """The full predicate decides in close too: each ledger alone, with the worker retired and the state deleted."""
