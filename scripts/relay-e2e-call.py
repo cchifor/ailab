@@ -703,8 +703,7 @@ def add_agent(c, installation: str, op_id: str, wait_s: int, slot: int | None = 
         out["restoreArchive"] = sel["archiveId"]
         if session_id is not None:
             body["sessionId"] = session_id  # SESSION_SOURCES: v0.25 clusters.ts AddClusterAgent.sessionId
-    if session_id is not None:
-        out["sentBody"] = body  # a resume: the window compares it with the body it stored
+    out["sentBody"] = body  # the window compares a resume's with the body it stored, and prints it as the request
     r = _send(c, out, "POST", f"/api/clusters/{installation}/agents", body, until)
     if r is None:
         return 1, out
@@ -1224,7 +1223,8 @@ def download_archive(c, installation: str, archive_id: str, tar_sha256: str, unt
 LOGICAL_SESSION_STATES = ("starting", "running", "suspending", "suspended", "resuming", "deleting", "deleted")
 SESSION_ERRORS = ("final_capture_unconfirmed", "resume_failed", "start_failed", "purge_waiting_for_capture_or_pin")
 SESSION_END_REASONS = ("administrator_suspend", "administrator_delete", "lifetime_reached", "grace_expired",
-                       "suspended_cap_reached", "authority_lost", "session_deleted", "resume_failed")
+                       "suspended_cap_reached", "authority_lost", "session_deleted", "resume_failed",
+                       "admission_failed")  # a session's and a run's (the last: session-admission.ts:132)
 SESSION_ACTIONS = ("suspend", "delete")
 # session-lifecycle.ts:174: only Suspend (and Resume, session-admission.ts:36) call assertSessionsEnabled, which throws
 # 409 durable_start_unavailable (sessions.ts:19-26). The list never refuses: it answers enabled=false. Delete does not
@@ -1240,9 +1240,21 @@ def _decimal(v):
     return v if isinstance(v, str) and DECIMAL_RE.fullmatch(v) else None
 
 
+SESSION_ITEM_KEYS = ("sessionId", "name", "state", "error", "slot", "workerId", "sourceWorkerId", "archiveId",
+                     "capturedAt", "held", "deleteAfter", "remainingSeconds", "capSeconds", "inexact")
+
+
+def session_item_ok(v) -> bool:
+    """A session_item view with its identity whole: exactly its keys, an id, a known state, a slot and a name digest.
+    The window publishes nothing of a list with one that is not (relay-e2e-window.py sessions)."""
+    return (isinstance(v, dict) and set(v) == set(SESSION_ITEM_KEYS) and _uuid(v["sessionId"]) is not None
+            and _enum(v["state"], LOGICAL_SESSION_STATES) is not None and _slot(v["slot"]) is not None
+            and _match(v["name"], DIGEST_RE) is not None)
+
+
 def session_item(it) -> dict | None:
     """ClusterSessionView (cluster-sessions.ts:1-15), each field checked; unknown keys dropped. The session name is the
-    hub's free text: only its digest is printed."""
+    hub's free text: only its digest is printed. None for an item that has no session id."""
     if not isinstance(it, dict) or not _uuid(it.get("id")):
         return None
     inexact = sorted(k for k in ("remainingSeconds", "capSeconds")
@@ -1264,10 +1276,11 @@ def sessions(c, installation: str) -> tuple[int, dict]:
         out["error"] = _refusal(body, st)
         out["disabled"] = out["error"]["code"] in SESSIONS_DISABLED_CODES
         return 1, out
-    rows = [r for r in body.get("items") or [] if isinstance(r, dict)] if isinstance(body.get("items"), list) else None
-    if rows is None or not isinstance(body.get("enabled"), bool):
+    rows = body.get("items")
+    if not isinstance(rows, list) or not isinstance(body.get("enabled"), bool):
         out["error"] = "the answer is not a session list"
         return 1, out
+    # an item that is no session view stays in the list as null: the window refuses the whole list for it
     out.update(enabled=body["enabled"], truncated=len(rows) >= LIST_MAX, sessions=[session_item(r) for r in rows])
     return 0, out
 
@@ -1629,9 +1642,11 @@ def main() -> int:
     rc, out = 1, {"op": a.op}
     if a.op in WRITE_OPS:
         out["sent"] = False
+    stage = "login"
     try:
         m.login(c, a.username, password)
         password = ""
+        stage = "op"
         if a.op == "me":
             st, me = c.api("GET", "/api/auth/me")
             name = me.get("name") if isinstance(me, dict) else None
@@ -1681,8 +1696,9 @@ def main() -> int:
             rc, out = remove_agent(c, a.worker, a.operation_id, a.until)
         else:  # never reached through argparse; no op falls through to a write
             rc, out = 2, {"op": a.op, "error": "unknown op: nothing sent"}
-    except m.Fail as e:
-        out, rc = dict(out, error=safe_text(e)), 2
+    except m.Fail:
+        # a FIXED category only: the failure's text (a login page's, a hub answer's) is never forwarded
+        out, rc = dict(out, error="login-failed" if stage == "login" else "call-failed"), 2
     except Exception as e:  # noqa: BLE001 - its type only. Each write op reports its own send; one that escapes it
         out, rc = dict(out, error=f"failed ({type(e).__name__})"), 1  # is not known to be unsent: say so
         if a.op in WRITE_OPS:

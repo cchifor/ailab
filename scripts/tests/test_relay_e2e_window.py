@@ -99,7 +99,7 @@ class Close(unittest.TestCase):
         w.emit = lambda obj: None
         w.admin_edited_slots = lambda: []
         w.admin_manual_pins = lambda: []
-        w.owned_logical_sessions = lambda names: []
+        w.enumerate_sessions = lambda names: {"owned": [], "problems": []}
         w.held_session_slots = lambda names: set()
         if not getattr(self, "real_docker_ps", False):
             w.call_containers = lambda: []  # docker: no call container runs
@@ -222,7 +222,7 @@ class Close(unittest.TestCase):
         reports = []
         self.w.admin_manual_pins = lambda: held
         self.w.emit = reports.append
-        self.assertEqual(self.w.close_window(), 0)
+        self.assertEqual(self.w.close_window(), 1)  # a pin the window leaves behind is exit 1 at least (#13)
         self.assertEqual(reports[-1]["manualPinsHeld"], held)
         self.assertFalse([e for e in self.events if e[0] == "call" and e[1] == "unpin"])
         self.assertEqual(self.order(), ["revoke-tester", "undone", "grant", "call", "undone", "revoke-admin",
@@ -234,7 +234,7 @@ class Close(unittest.TestCase):
         reports = []
         self.w.admin_manual_pins = boom
         self.w.emit = reports.append
-        self.assertEqual(self.w.close_window(), 0)
+        self.assertEqual(self.w.close_window(), 1)  # a listing that failed is exit 1 at least (#13)
         self.assertIsNone(reports[-1]["manualPinsHeld"])
         self.assertIn(("revoke", ADMIN_SUBJECT), self.events)
 
@@ -869,6 +869,8 @@ class B2Restore(unittest.TestCase):
         self.assertNotIn("restoreFrom", out)
         rc, out = self.c.add_agent(B2Client({("POST", "/api"): [(409, {"code": "x", "y": 1})]}), K4, OP, 0, 1)
         self.assertEqual(out, {"op": "add-agent", "sent": True, "status": 409,
+                               "sentBody": {"operationId": OP, "name": "pw-web-s01", "channelId": self.c.CHANNEL,
+                                            "slot": self.c.slot_name(K4, 1)},  # the complete request, as sent
                                "error": {"code": "unknown", "status": 409}})
         rc, out = self.c.add_agent(B2Client({("POST", "/api"): [(409, {"code": "slot_busy", "message": "m"})]}),
                                    K4, OP, 0, 1)
@@ -2221,7 +2223,7 @@ class TwoAWindow(unittest.TestCase):
         w.say = lambda obj: (self.said.append(obj), self.order.append(("say", obj["archiveId"])))
         w.worker_rows = lambda worker, **_k: self.rows.get(worker, [])
         w.session_link = lambda worker, inst: None  # the 2a tests are of legacy (non-durable) workers
-        w.owned_logical_sessions = lambda names: []
+        w.enumerate_sessions = lambda names: {"owned": [], "problems": []}
         w.held_session_slots = lambda names: set()
         w.archive_rows = lambda a: self.archives.get(a, [])
         w.pin_rows = lambda p: self.pins.get(p, [])
