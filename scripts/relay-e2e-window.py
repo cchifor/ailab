@@ -4935,7 +4935,7 @@ def main(argv: list[str]) -> int:
     pse.add_argument("--wait-for", choices=SESSION_WAIT_FOR, default=None,
                      help="deleted waits for the PURGE, never for the state alone")
     pse.add_argument("--wait-s", type=int, default=300, help="0..900, default 300; 0: decided by the first read alone")
-    psu =sub.add_parser("suspend", help="Suspend a running session (accepted is not done: waits for the database's "
+    psu = sub.add_parser("suspend", help="Suspend a running session (accepted is not done: waits for the database's "
                                          "Suspended)")
     psu.add_argument("cluster", choices=sorted(INSTALLATIONS))
     psu.add_argument("session")
