@@ -72,6 +72,7 @@ class FakeLease:
 
     def release(self, me):
         self.released.append(me)
+        return True
 
 
 AGENT = {"workerId": "11111111-1111-4111-8111-111111111111", "name": "pw-validate-1",
@@ -99,6 +100,8 @@ class Close(unittest.TestCase):
         w.emit = lambda obj: None
         w.admin_edited_slots = lambda: []
         w.admin_manual_pins = lambda: []
+        w.enumerate_sessions = lambda names: {"owned": [], "problems": []}
+        w.held_session_slots = lambda names: set()
         if not getattr(self, "real_docker_ps", False):
             w.call_containers = lambda: []  # docker: no call container runs
 
@@ -220,7 +223,7 @@ class Close(unittest.TestCase):
         reports = []
         self.w.admin_manual_pins = lambda: held
         self.w.emit = reports.append
-        self.assertEqual(self.w.close_window(), 0)
+        self.assertEqual(self.w.close_window(), 1)  # a pin the window leaves behind is exit 1 at least (#13)
         self.assertEqual(reports[-1]["manualPinsHeld"], held)
         self.assertFalse([e for e in self.events if e[0] == "call" and e[1] == "unpin"])
         self.assertEqual(self.order(), ["revoke-tester", "undone", "grant", "call", "undone", "revoke-admin",
@@ -232,7 +235,7 @@ class Close(unittest.TestCase):
         reports = []
         self.w.admin_manual_pins = boom
         self.w.emit = reports.append
-        self.assertEqual(self.w.close_window(), 0)
+        self.assertEqual(self.w.close_window(), 1)  # a listing that failed is exit 1 at least (#13)
         self.assertIsNone(reports[-1]["manualPinsHeld"])
         self.assertIn(("revoke", ADMIN_SUBJECT), self.events)
 
@@ -434,6 +437,7 @@ class InWindow(unittest.TestCase):
         self.w.call = lambda *a, **k: (self.calls.append(a[2:]), (0, {"op": a[2]}))[1]
         self.w.emit = lambda obj: None
         self.w.worker_rows = lambda worker: [owned(worker)]
+        self.w.session_link = lambda worker, inst: None
         self.w.call_containers = lambda: []  # docker: no call container runs
 
     def with_holder(self, holder, exp):
@@ -866,6 +870,8 @@ class B2Restore(unittest.TestCase):
         self.assertNotIn("restoreFrom", out)
         rc, out = self.c.add_agent(B2Client({("POST", "/api"): [(409, {"code": "x", "y": 1})]}), K4, OP, 0, 1)
         self.assertEqual(out, {"op": "add-agent", "sent": True, "status": 409,
+                               "sentBody": {"operationId": OP, "name": "pw-web-s01", "channelId": self.c.CHANNEL,
+                                            "slot": self.c.slot_name(K4, 1)},  # the complete request, as sent
                                "error": {"code": "unknown", "status": 409}})
         rc, out = self.c.add_agent(B2Client({("POST", "/api"): [(409, {"code": "slot_busy", "message": "m"})]}),
                                    K4, OP, 0, 1)
@@ -2160,6 +2166,42 @@ class TwoACall(unittest.TestCase):
         self.assertIn("query before any retry", out["error"])
         self.assertNoLeak(out)
 
+    def test_only_a_failed_sign_in_proves_that_nothing_was_sent(self):
+        """Whatever leaves an op after one of its writes (Fail, any other error, Ctrl-C) says `sent: null`, never false:
+        the window would take false as proof, and forget the dispatch."""
+        until = ["--until", str(int(time.time() + 600))]
+        slot = ["slot-access", "ailab-k8s-4", "1", "relay-only", "--operation-id", OP, *until]
+        path = f"/api/clusters/{K4}/slots/relay-cc741145-s01"
+        for boom in (FakeAdmin.Fail("tok3n"), ConnectionError("tok3n"), KeyboardInterrupt()):
+            fake, out = FakeAdmin({("PUT", f"{path}/search"): [(200, {})]}), io.StringIO()
+            answer = fake.client.api
+
+            def api(method, p, payload=None, fake=fake, answer=answer, boom=boom):
+                if p.endswith("/egress"):  # the second write: the first one was applied
+                    fake.client.sent.append((method, p, payload))
+                    raise boom
+                return answer(method, p, payload)
+            fake.client.api = api
+            with mock.patch.object(self.c, "_admin_call", lambda fake=fake: fake), redirect_stdout(out), \
+                    mock.patch.object(self.c.sys, "argv", ["c", "--username", "u", *slot]), \
+                    mock.patch.object(self.c.sys, "stdin", io.StringIO("pw\n")):
+                try:
+                    self.assertNotEqual(self.c.main(), 0)
+                except KeyboardInterrupt:
+                    pass
+            self.assertEqual([s[:2] for s in fake.client.sent], [("PUT", f"{path}/search"), ("PUT", f"{path}/egress")])
+            got = json.loads(out.getvalue())
+            self.assertIsNone(got["sent"], boom)
+            self.assertNoLeak(got)
+        # the sign-in failed, whatever way: nothing of the op ran, and that is proof
+        for fail in (FakeAdmin.Fail("tok3n"), ConnectionError("tok3n")):
+            fake = FakeAdmin({})
+            fake.login = mock.Mock(side_effect=fail)
+            rc, got = self.run_main(slot, fake)
+            self.assertNotEqual(rc, 0)
+            self.assertEqual((got["sent"], fake.client.sent), (False, []), fail)
+            self.assertNoLeak(got)
+
 
 class SeqLease(FakeLease):
     """A Lease that changes (another holder, or an expiry) after `after` reads: between the window check and the
@@ -2217,6 +2259,9 @@ class TwoAWindow(unittest.TestCase):
         w.emit = self.emitted.append
         w.say = lambda obj: (self.said.append(obj), self.order.append(("say", obj["archiveId"])))
         w.worker_rows = lambda worker, **_k: self.rows.get(worker, [])
+        w.session_link = lambda worker, inst: None  # the 2a tests are of legacy (non-durable) workers
+        w.enumerate_sessions = lambda names: {"owned": [], "problems": []}
+        w.held_session_slots = lambda names: set()
         w.archive_rows = lambda a: self.archives.get(a, [])
         w.pin_rows = lambda p: self.pins.get(p, [])
         w.archive_manual_pins = lambda a: self.held
@@ -2292,12 +2337,15 @@ class TwoAWindow(unittest.TestCase):
         for op in (("add-agent", "ailab-k8s-4", "--operation-id", OP),
                    ("stop-agent", "ailab-k8s-4", W1, "--operation-id", OP),
                    ("capture-now", "ailab-k8s-4", W1, "--archive-id", A2), ("pin", "ailab-k8s-4", W1, A2),
-                   ("unpin", "ailab-k8s-4", W1, A2, P1), ("remove-agent", "ailab-k8s-4", W1, "--operation-id", OP)):
+                   ("unpin", "ailab-k8s-4", W1, A2, P1), ("remove-agent", "ailab-k8s-4", W1, "--operation-id", OP),
+                   ("session-action", "ailab-k8s-4", W1, "--action", "suspend", "--operation-id", OP),
+                   ("revoke-agent", "ailab-k8s-4", W1, "--operation-id", OP),
+                   ("slot-access", "ailab-k8s-4", "1", "relay-only", "--operation-id", OP)):
             with mock.patch.object(w.subprocess, "run") as run:
                 rc, out = w.call("u", "pw", *op)
             self.assertEqual((rc, out["sent"], run.called), (2, False, False), op)
         self.assertEqual(set(self.t.WRITE_OPS), {"add-agent", "stop-agent", "capture-now", "pin", "unpin",
-                                                 "remove-agent"})
+                                                 "remove-agent", "session-action", "revoke-agent", "slot-access"})
 
     def test_add_and_stop_act_only_on_the_bound_installation(self):
         for argv in (("add", "ailab-k8s-3", "--slot", "1"), ("stop", "ailab-k8s-3", W1)):
@@ -2440,6 +2488,19 @@ class TwoAWindow(unittest.TestCase):
             self.assertEqual(self.main("capture-now", W1), 0)
             self.assertEqual(self.kinds(5), ["capture-now"])
             self.assertNotEqual(self.arg(self.calls[5], "--archive-id"), aid)
+
+    def test_a_capture_that_failed_before_its_container_started_is_not_pending(self):
+        """Its id is recorded before the credentials are read: a failure there is proof that a FRESH id was never sent; an
+        earlier id, sent before, stays pending."""
+        creds = self.w.admin_creds
+        self.w.admin_creds = mock.Mock(side_effect=self.w.ToolFailed("relay-e2e-window: bao timed out after 120s"))
+        self.assertNotEqual(self.main("capture-now", W1), 0)
+        self.assertEqual((self.w.pending_captures(), self.calls, self.emitted[-1]["sent"]), ({}, [], False))
+        self.w.admin_creds = creds
+        aid = self.pending_capture()
+        self.w.admin_creds = mock.Mock(side_effect=[creds(), self.w.ToolFailed("bao")])  # the query's, then the write's
+        self.assertNotEqual(self.main("capture-now", W1), 0)
+        self.assertEqual((self.w.pending_captures(), self.kinds(0), self.emitted[-1]["sent"]), ({W1: aid}, ["captures"], False))
 
     def pending_capture(self):
         """A capture-now whose answer was ambiguous: its id stays pending."""

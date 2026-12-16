@@ -53,8 +53,13 @@ python scripts/relay-e2e-window.py status       # any time
 - the cluster (`--cluster`, default ailab-k8s-3) is active, not paused, ready, and has a free agent slot.
   This check is best effort; Relay's own admission also counts physical and storage reservations, and
   refuses cleanly. Agent slots are the definition's `s01`..`s04`; `s00` is the canary slot. Every agent
-  that is not fully deleted holds one: a failed start that was never removed, or a pending teardown;
+  that is not fully deleted holds one: a failed start that was never removed, or a pending teardown.
+  A Suspended durable session has no live agent, but its carrier still holds a slot: it is counted apart
+  (`carriersHeld`, beside `slotsHeld`). Only slots that are enabled and not draining count, both as slots and
+  as taken ones, and a slot an agent and a carrier both hold counts once;
 - no agent added by an earlier window is short of fully deleted;
+- no durable session of an earlier window, on any pinned cluster, is short of purged, and none is mixed,
+  unapproved, unresolvable or unreadable ("Acceptance 2b ops" below);
 - both accounts are at 0 memberships and 0 sessions.
 
 It then takes the fenced Lease `relay-e2e-window` until the deadline, at most 45 minutes, with no
@@ -92,21 +97,33 @@ that runs the release's runtime and has a free slot.
 - It also refuses once a window's hard end is less than a minute away. The reaper then revokes both
   accounts within 5 minutes of the Lease expiring; run `close` after that to finish the agents.
 
-Every step runs even if an earlier one fails. Each step first re-checks that this close still holds the
-Lease; once it does not, the holder that took it over owns the roles. The steps:
-1. It revokes the tester (memberships and sessions, so dev-worker-4's browser session dies with it).
+Every step runs even if an earlier one fails. The Lease is re-checked right before every grant and write;
+once this close no longer holds it, the holder that took it over owns the roles. One absolute deadline, the
+Lease's end, caps every command, call container and sleep of a close. The steps other than the revokes stop
+60 s before it, so that a call that hangs cannot use up the time the admin's revoke needs. Only the Lease's own
+release, after everything, has a limit of its own (30 s). The report is printed whatever happens; `aborted` in it
+means that it is not complete. The steps:
+1. It revokes the tester (memberships and sessions, so dev-worker-4's browser session dies with it), and
+   sends the Delete of every durable session that is wholly relay-e2e-admin's ("`close` with sessions" below).
 2. It finds every agent whose start job relay-e2e-admin added (`cluster_start_jobs.actor_id`; never by
-   name) and that is not fully deleted.
+   name), that belongs to no durable session, that no other account's start job names (`stop` and `remove` refuse
+   such an agent too), and that is not fully deleted. The others are listed (`durableWorkersLeft`, exit 1).
    - An agent whose removal is not queued yet gets `revoke`, by ID: the grant is withdrawn, then the
      agent is removed and its workspace deleted.
    - Then it waits up to 5 minutes until the database shows each agent fully deleted. That is Relay's
      own "deleted": no operation in state `unknown`, and either a succeeded stop/destroy or a destroyed
      environment. `removed_at` is only set when removal is queued, and the agent list API is capped at
      200 rows, so neither proves deletion.
-3. It lists the manual pins relay-e2e-admin made that are still held (`manualPinsHeld`, read from the
-   database) and releases none of them: a pin outlives the window on purpose. Then it revokes
-   relay-e2e-admin last.
-4. It ends both accounts' Keycloak SSO sessions and releases the Lease.
+3. It waits until each durable session is purged, enumerates them once more, and resets the slots the admin
+   widened. It lists the manual pins relay-e2e-admin made that are still held (`manualPinsHeld`, each with the
+   session it blocks, read from the database) and releases none of them unless `--release-own-manual-pins`
+   says so: a pin outlives the window on purpose. A pin still held, or a listing that failed, is exit 1.
+   Then it revokes relay-e2e-admin last.
+4. It ends both accounts' Keycloak SSO sessions, enumerates the durable sessions a last time (read only,
+   `sessionsAfterRevoke`), and releases the Lease (`leaseReleased`; a release that failed is exit 1, and the Lease
+   then expires on its own). An Add that was interrupted earlier can still commit until the
+   admin's revoke; the hub makes that revoke wait for it, so this last read finds it. Anything found is exit 1, and
+   the next `close` deletes it.
 
 Every revoke works from the pinned subjects, so it needs neither Keycloak nor OpenBao. `revoke` (no
 Lease check) needs only kubectl.
@@ -119,7 +136,9 @@ Exit codes:
 - 3: a revoke was not confirmed. Run `revoke` NOW.
 - 7: the Lease is not this run's, or another relay-e2e-window command holds the workstation lock. Retry
   later; the holder or the reaper finishes.
-- 1: a step failed, for example agents not yet fully deleted. Run `close` again.
+- 1: a step failed or something is left: agents not yet fully deleted, a session not purged or not classified, a
+  manual pin still held, a widened slot. The report names it. Run `close` again: it continues from the database
+  and its own records.
 
 **Spend.** The flow makes one model turn ("PONG") through the agent's Router key. Cluster Router keys
 have no token cap, so keep the prompt to one turn. Report anything beyond that.
@@ -292,8 +311,8 @@ python scripts/relay-e2e-window.py remove <worker> [--wait-s 300]
   `msvcrt.locking` with `LK_NBLCK` on byte 0 on Windows, which `close` retries in a bounded loop. The OS releases
   it when the process ends, however it ends. `close` waits for it, at most 30 minutes; any other command refuses
   at once with rc 7 and does nothing. Only this tool takes the Lease from a window, so no `close` can take it over
-  between an op's Lease check and its write. `status`, `slots`, `saved-work`, `download-archive` and `revoke`
-  (the emergency path) never take the lock.
+  between an op's Lease check and its write. `status`, `slots`, `saved-work`, `download-archive`, `sessions`,
+  `session` and `revoke` (the emergency path) never take the lock.
 - **The call containers.** A killed command releases the lock, but its signed-in container can run on. So every
   call container carries the label `ailab.relay-e2e-call=1` and the name
   `relay-e2e-<op>-<holder>-<random>`; `docker ps --filter label=ailab.relay-e2e-call=1` lists them. `open` and
@@ -346,8 +365,10 @@ python scripts/relay-e2e-window.py remove <worker> [--wait-s 300]
   name; any other as its digest). A refused answer prints only `{"code": ...}`, for a code on an allowlist of the 302 codes the
   v0.24.0 server source sends (every op, `revise`, `saved-work` and `download-archive` included). Any other
   answer prints `{"code": "unknown", "status": N}`. No hub text is printed: no message, details, URL, token,
-  file contents or user ids. Sign-in, sign-out and exception text is printed with URLs and credentials withheld,
-  and the whole value of a `Cookie`, `Set-Cookie` or `Authorization` header is withheld. Of the container's
+  file contents or user ids. A failed sign-in prints only `login-failed`, and another failed call `call-failed`.
+  Sign-out text is printed with URLs and credentials withheld,
+  and the whole value of a `Cookie`, `Set-Cookie` or `Authorization` header is withheld. `open`, `close` and
+  `status` print an agent's name only when this tool gave it; any other name is its digest. Of the container's
   stderr, only the call tool's own argument refusals are forwarded; other lines are counted and withheld. A
   failed subprocess (psql, kubectl, bao) is reported by its name and exit code only, never its stderr.
 - **No blind retries.** A write that got no definite answer is reported as ambiguous. That covers a timeout, a
@@ -442,11 +463,209 @@ python scripts/relay-e2e-window.py remove <worker> [--wait-s 300]
 retention.
 
 **Cleanup order** (before `close`, in the same window):
-1. `unpin` each manual pin you placed. `close` lists the ones still held (`manualPinsHeld`) but never releases
-   them.
+1. `unpin` each manual pin you placed. `close` lists the ones still held (`manualPinsHeld`) and exits 1; it
+   releases them only with `--release-own-manual-pins`.
 2. `remove` each worker you added that you no longer need. `close` revokes any agent relay-e2e-admin added that
    is still not fully deleted, as before.
 3. `close`.
+
+## Acceptance 2b ops (Relay v0.25 durable sessions)
+
+Written against `release/v0.25` (commit `fef114bb59f9`); the table, column and route citations are in the comment
+above `READ_SQL` in `relay-e2e-window.py`. Nothing here has run live: the first run of each op is the first real test
+of the hub's answers (the predicates fail closed, so a surprise reads as "not done", never as done).
+
+Every 2b op takes the CLUSTER positional and refuses (rc 2, nothing sent) when it is not the cluster the open window
+is bound to. A refusal before anything is sent is one line on stderr; every other run prints one JSON object with
+exactly the same keys each time, `null` where a key does not apply. It starts with `op`, `tool` (the first 12 hex of
+the sha256 of both scripts, so a receipt names the tool that made it), `window`, `installationId` and `observedAt`
+(the database's own clock for the snapshot shown). An op that may send something also prints:
+- `request`: the complete persisted record (id, body, status, times, send count, the first response);
+- `sent` and `resend`: whether THIS run sent it, and whether that was a re-send of an earlier id. `sent` is null when
+  that is not known (a container that timed out, or any failure after the sign-in that the op itself did not report);
+  false always has evidence;
+- `accepted`: true, false, or null for "not known";
+- `outcome`, `done` and `waitedS`;
+- `session` and `accounting`: the database's view, and its exact decimals as strings (`runningSecondsTotal`,
+  `closedSumSeconds`, the session's and the tenant's cap, the grace).
+
+A name is a digest, a UUID is checked for its shape, and a value outside its enum prints `unknown`.
+
+**Ownership is the database's, job first.** A logical session is this tool's only when every start job that names it
+AND every worker of it was created and approved by relay-e2e-admin (exactly one `users` row), on the window's
+installation. Any other job or worker (a mixed session), or nothing naming it, refuses. Every read statement is a fixed,
+reviewed SELECT in one `REPEATABLE READ READ ONLY` snapshot, run as `postgres` (which bypasses FORCE RLS), so every
+table it reads carries its own `tenant_id = :'tenant'` predicate. The tests check that table by table, and that each
+statement is read-only and selects no secret.
+
+**Accepted is never done.** A 2xx is only an acceptance. A transition is done when the database says so:
+- Suspended: the final archive is the session's, `ready`, `recovery_status usable`, `reason final`, `captureKind
+  stopped`, sealed in authority, at its environment's generation and epoch. It was captured during the ended run it
+  came from and no later than the suspend cutoff, and an unreleased `session` pin of this session (no expiry) holds
+  it. No run is open, and the current carrier is held with compute released, credentials revoked and the provider
+  stopped (the hub's own trigger, `migrations/122:80-90`). After a failed Resume the carrier is the successor's while
+  the final is still its predecessor's: that is Suspended too, and another Resume can use it. A state value, an
+  accepted request or an ended or delisted agent is not Suspended.
+- Purged (`delete-session`, `session --wait-for deleted`): state `deleted` with `deleted_at`, no carrier, no final
+  archive, no open run, no unreleased pin of any kind on a session archive, no live restore reservation, no live
+  archive, repository or tombstone-less archive session, no pending git push, storage and compute released, no physical
+  slot, every worker removed. The state value alone, a missing list entry, a revoked grant, or the legacy UNDONE flag
+  is not a purge. `open`, `status` and `close` use this same predicate for every session, Deleted ones included.
+- Native-ready (`resume`): this attempt's start job, by its operation id and its job id, is `running`; its worker is the
+  session's current one, with the previous worker as predecessor; exactly one run is open, that worker's, in the
+  carrier; and that worker's `agent_restores` row is native, with the attempt's source worker, its archive as the actual
+  AND the selected source, prepared in the carrier, with `native_state = native-ready`. A running job proves bootstrap
+  only.
+
+**Ops**
+- `sessions CLUSTER` reads the hub's list (viewer list: no cursor, 200 at most, Deleted omitted, and an `enabled:
+  false` answer when the switch is off) without the workstation lock. It prints the sessions the database says are
+  ours, and only a COUNT of the others (`foreign`). `unlisted` names owned sessions that are not purged and that the
+  list omits: absence from the list is never deletion. A malformed item fails the whole list (rc 1): nothing of it is
+  printed.
+- `session CLUSTER SESSION [--worker W] [--wait-for suspended|running|native-ready|deleted --wait-s N]` is read only,
+  takes no lock, and prints every predicate from ONE snapshot (`suspended`/`suspendedWhyNot`, `purged`/`purgeWhyNot`,
+  `blockers`, the complete attempts and requests). `--wait-for deleted` waits for the purge. A bounded wait: a read
+  that arrives after the bound counts as a timeout. Every poll checks ownership again: once the session is no longer
+  wholly ours, the wait stops (rc 1, `owned: false`) and prints nothing more of it. The waits of `suspend`, `stop`,
+  `delete-session` and `resume` do the same (`outcome: not-ours`): their output then holds our own request only.
+- `session CLUSTER --worker WORKER` looks the worker's session up. `lookup` is its linkage: `logicalSessionId`, each
+  start job with the session that one names, and `runCount`. With the sessions switch OFF that is the evidence: a null
+  `logicalSessionId`, jobs that name no session, and 0 runs.
+- `suspend CLUSTER SESSION [--wait-s N]` (default 780, max 900) and `delete-session CLUSTER SESSION [--wait-s N]`
+  (default 300) send the console's request once (`POST /api/clusters/sessions/<id>/suspend|delete {operationId}`) and
+  then poll the database. `--wait-s 0` still reads the committed state once after the acceptance.
+  - A session already Suspending, Deleting or Deleted is only polled, and nothing is sent, whatever our own record says: a
+    request now would spoil the evidence of what started it.
+  - Suspend needs a running session. Delete is sent in any other state. The hub refuses it while the session is
+    Resuming, and that 409 `resume_in_progress` is the recorded answer (rc 1).
+  - `deletionCause` is `grace_expired` only with all of its evidence: the hub's end reason, a deadline that is the
+    Suspend plus its frozen grace, no Delete by anyone in the hub's journal, and no Delete record of any status on this
+    workstation. Otherwise it is `unknown`.
+- `stop CLUSTER WORKER` of a durable worker is also a session Suspend (`lifecycle.ts:610-623`, one shared journal), but
+  through its own endpoint, with its own record and the id a Stop always derives. `suspend` and `stop` read both records
+  first. The stronger one decides (accepted, then uncertain, then never sent), and neither command replays the other's:
+  it only polls it. A worker that is not the session's current one is refused.
+- `remove WORKER` of a durable worker is the hub's 409 `session_purge_required`, so it never short-circuits on the
+  worker's own UNDONE: only `delete-session` (or `close`) ends a session, and only the purge predicate says done.
+- `pin` and `unpin` of a durable worker's archive need the WHOLE session to be ours, in one snapshot right before the
+  write, with the archive and the pin in it.
+- **The order before a write.** For `suspend`, `stop`, `delete-session`, `resume`, `pin` and `unpin`, and for the session
+  Deletes, fences and pin releases of `close`, the tool gets its authority and credentials first. Then it reads
+  ownership, state and bindings once more, then checks the Lease, then starts the container. If anything changed, nothing
+  is sent (a command exits 2 with `sent: false`). For `resume` that last read is the Suspended evidence, the final
+  archive and its source worker, and for an attempt that was never sent every rule of a new one. A retry of an uncertain
+  attempt it stops keeps its id and stays uncertain (exit 1).
+- `resume CLUSTER SESSION --preview FILE [--capture-interval-s N] [--new-attempt] [--wait-s 420] [--ready-wait-s 300]
+  [--slot SLOT] [--restore-from WORKER]` adds the successor `pw-web-sNN-aK` in the session's held slot, restoring
+  the session's final archive natively (`POST /api/clusters/<inst>/agents`, `sessionId` set). FILE must be a file
+  `restore-preview --out` wrote on this workstation for the suspended session's FINAL archive and that archive's worker
+  (that op records it in `sessionFinals`); the container then fetches a fresh preview and sends nothing unless it equals
+  FILE. `--slot` and `--restore-from` are optional assertions: each must equal what the tool derives from the database
+  or nothing is sent. The container always runs with `--wait-s 0` (HTTP acceptance only, rc 0, `polled: false`); the
+  host then polls the database for the job `running` (`--wait-s`) and then this attempt's native-ready
+  (`--ready-wait-s`). `jobRunningAt` and `nativeReadyAt` are those two observations. After a failed or refused attempt,
+  `--new-attempt` makes attempt K+1. When another Resume failed in between (Suspended again with the same final archive,
+  but another current worker), an attempt made before it is not sent any more: one that never was sent is replaced by
+  attempt K+1, an uncertain one stays uncertain. While any Delete, Suspend or Stop of the session is uncertain, `resume`
+  refuses (rc 2) and sends nothing: that request could still arrive and end the successor.
+- `add` prints the new worker's linkage (`logicalSessionId`, null when there is none; `jobLinkage`; `runCount`), with
+  `linkageRead: false` when it could not be read, and records a durable worker's session (`windowSessions`).
+- `open` refuses (rc 2) while an owned session of an earlier window is not purged, or while one cannot be classified:
+  run `close` first. `status` adds `sessionsNotPurged`, `uncertainRequests` and `sessionsUnclassified`, and exits 1 when
+  the last is not empty. An unclassified session is `mixed` (another account's job or worker names it too),
+  `unapproved` (relay-e2e-admin created a start job of it but is not its approver), `unresolvable` (a job or worker of
+  ours names a session that is not there), `admin-not-unique` (the admin has more than one `users` row) or
+  `enumeration-failed`. The tool never touches one: look at it by hand. For an `unapproved` one, wait first: Relay fails a
+  start without a grant after 2 minutes and then deletes its session by itself; one that is still listed, a Relay
+  administrator deletes in the console. None is expected: Relay v0.25 stores the creator as the approver. A session that
+  the admin only approved is its creator's, and is not listed.
+
+**Operation ids are the tool's.** The tool mints and persists every id and successor name in `state.json` (version 2),
+prints the id before the container starts, and never accepts `--operation-id` or `--name`. The state has an exact
+schema: a file that does not validate is refused whole, and nothing that would not validate is written. A version 1 file
+(pending captures and previews only) is read as it is. A copy of the tool from before version 2 does not know the new
+records, and its next write drops them without a word: do not run one while `status` lists `uncertainRequests`.
+
+| Status | Meaning | The next run |
+|---|---|---|
+| `reserved` | never sent | sends it, same id |
+| `uncertain` | sent, or perhaps sent; no definite answer. Written before the container starts, so it survives a crash | re-sends the SAME id and body, once its earlier sender is gone (rc 7 until then), if the session still waits for it |
+| `accepted` | the hub accepted it, by its answer, its journal or a start job | only polls |
+| `refused` | its first dispatch got a coded refusal that this request's own handler throws | a new id |
+| `lost` | proven never applied | a new id |
+| `settled` (a resume: `ready` or `failed`) | the database shows the outcome | nothing, or a new request |
+
+- A re-send is safe: the hub answers an id it already has as a replay (`session-lifecycle.ts:178-190`).
+- **The earlier sender is gone** once its dispatch is more than 210 s old (its container's 180 s limit plus the client's
+  30 s HTTP timeout) and no call container runs. A killed command's container can go on and send, so until then nothing is
+  re-sent beside it and nothing replaces it. `close` waits for the same before it re-sends a Delete.
+- A failure before the call container starts (OpenBao, the database, the Lease, the deadline, no docker) proves that
+  nothing was sent: `sent: false`, and the record is what it was before. From the moment docker is started, every failure
+  leaves it `uncertain`, with `sent: null`.
+- Only explicit evidence settles an uncertain record. A journal row or a start job with its id makes it `accepted`. An
+  unknown code, a failed sign-in, a 401 or 403, a timeout, a 5xx, a retry that was never sent, or the session's state
+  moving settles nothing. Nor does a retry's own refusal: it says nothing about the earlier dispatch.
+- `lost` needs all of these: it is 120 s past its `--until`, its sender is gone, and the hub has no journal row and no
+  start job with its id.
+- **A refused Resume can still have been applied.** Relay commits the start job before it approves the grant
+  (`start-jobs.ts:949-958`), so a 409 such as `worker_limit` can leave one. The tool reads the start jobs by the exact
+  operation id before it records a refusal, and again before it allows another attempt.
+- A Resume attempt that was certainly never sent (a changed preview, for example) is replaced when you give another
+  FILE: run `restore-preview` again and pass the new file. An uncertain one is never replaced.
+- The record keys are `suspend/<installation>/<session>/<worker>/<n>` (the same for `stop` and `fence`) and
+  `delete/<installation>/<session>/<n>`: a session id alone is unique only within one tenant. A successor worker starts
+  its own chain. The first response of a record never changes. When a session is purged, what
+  was still open for it is marked `superseded`, with its own status unchanged.
+
+**`close` with sessions.** Right after the tester's revoke, before any legacy cleanup can use up the time, `close`:
+1. with `--release-own-manual-pins` only: releases each manual pin relay-e2e-admin made on an archive of a worker or
+   session that is wholly its own. Immediately before each release the pin must be unchanged and must pass the very rule
+   that `unpin` applies. So a pin is never its own when its session does not resolve on that installation, when its
+   worker names two sessions, or when only a start job ties the worker to the session. Without the flag, pins
+   are listed (`manualPinsHeld`, and `blockers` on the session), never released.
+2. sends Delete for every owned session that is not Deleting or Deleted, each re-validated in one snapshot right before
+   the write (an uncertain id is re-sent as itself). A Resuming session is given `RESUME_SETTLE_S` (300 s) to settle,
+   then FENCED with `revoke-agent` on its current worker (the hub returns it to Suspended with `resume_failed`, where
+   Delete is accepted; from the source, not seen live), then deleted. Nothing is forced. A fence is sent once per stuck
+   worker per close and has a record like a Delete (a `fence/` key): `status` lists one that got no
+   definite answer, and the next `close` re-sends the same id. The hub's session journal holds no revoke, so a fence is
+   never `lost`; it stays as its answer left it until the session is purged.
+3. after the legacy agents (a durable worker is never revoked by that path: revoking only withdraws its grant), polls
+   the purge predicate until every session is purged, then enumerates once more, so that a session admitted late is
+   deleted too. Both stop at the Lease end less 180 s. The report names `sessions.notPurged`, `fencedNotPurged` and
+   `sessions.problems`, each rc 1. `not-rescanned` means the time ran out before that last enumeration: nothing is known
+   to be left, but nothing proves it either. An accepted purge continues on its own after the admin role is revoked (the
+   sweeper is system-driven), so a later `close` or `session --wait-for deleted` simply finishes watching. A worker
+   counts as durable when its own row OR any start job of it names a session, or when the two disagree. One that is
+   still not deleted after the purge is listed (`durableWorkersLeft`, rc 1) and left for a human.
+4. leaves a slot whose session still holds its carrier as it is (`heldCarrier`, rc 1).
+
+Every write of a close (revoke-agent, slot-access, session Delete, unpin) carries `--until` = the close's Lease end
+less 15 s; the legacy agent wait is capped at the same end less 180 s.
+
+**Known limits**
+- **`lost` cannot be reached inside the window that sent the request.** `--until` is the window's deadline less 60 s, and
+  `lost` needs 120 s more. Until then an uncertain request is re-sent with its own id or only watched, and it keeps
+  `resume` from running. `close` deletes the session either way.
+- **A manual pin you keep on purpose makes every `close` exit 1.** The pin is named in `manualPinsHeld`.
+- **An ambiguous Delete is re-sent by the next `close`,** not within the same one while the session's state stays as it
+  is.
+- **`revise` has no `--until` and no second Lease check.** This is older than the 2b ops.
+- **A short gap remains between our last read and the hub's own check.** After the last read of ownership and state, the
+  container still starts and signs in before it sends: seconds, and at most its 180 s limit (600 s for `pin` and
+  `unpin`). Another administrator who resumes the session, or adds a worker to it, inside that gap is not seen, and the
+  hub then accepts our Delete (or our Resume, while the session is still Suspended). Nothing locks other administrators
+  out: do not work on a window's sessions by hand.
+- **The fence for a stuck Resume has never been seen live.** It is written from the hub's source.
+
+**Hub codes.** `HUB_CODES` in `relay-e2e-call.py` now includes the v0.25 codes (`session_state_conflict`,
+`suspended_cap_reached`, `session_capture_required`, `session_deletion_due`, `session_resume_required`,
+`session_slot_mismatch`, `session_purge_required`, ...); a test requires the ones these ops depend on.
+
+**Cleanup order for a durable window**: `delete-session` each session you created (or let `close` do it, with
+`--release-own-manual-pins` if you pinned an archive of it), then `close`, then `open` of the next window will find no
+leftover.
 
 ## The reaper (the backstop)
 
@@ -462,6 +681,11 @@ memberships and nothing else. Their subjects are literals there.
 It takes the Lease only when no live window holds it, so it never revokes inside a window. Outside a
 window it enforces "no membership at rest". After a crash, the agent loses its authority once the
 admin is reaped (`approver_invalid`); its row and workspace remain until the next `close`.
+
+The reaper never deletes a durable session: it removes the roles only, so a crashed window can leave a session
+holding its carrier and slot (and a Suspended session keeps its final archive and `session` pin until its
+`delete_after`). The next `open` refuses while such a session is not purged; `close` (after the reaper has run, or
+at once) deletes and purges it. A Delete the hub already accepted does not need the admin role to finish.
 
 Alerts: `RelayE2eReaperStale` and `RelayE2eReaperFailing` (`operator-reaper/alerts.yaml`). Re-run
 `python scripts/relay-operator-reaper-setup.py` after any change to `setup.sql`, and after any
