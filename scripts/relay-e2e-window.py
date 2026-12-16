@@ -1375,8 +1375,9 @@ def close_sessions(sessions: list[dict], still, end: float, call_fn, holder: str
                                        str(uuid.uuid5(NS, wk + "/revoke"))))
                         e["fenced"] = rc == 0
                 continue
-            if st in ("deleting", "deleted"):
-                continue
+            if st in ("deleting", "deleted") or e.get("triedState") == st:
+                continue  # one dispatch per state per close: a poll never re-sends an uncertain id every few seconds
+            e["triedState"] = st
             rec = delete_via(s["sessionId"], s["cluster"], snap, holder, write, until)
             e["delete"] = rec["status"]
     sweep(True)
@@ -2753,7 +2754,7 @@ READ_SQL["session"] = (
     "'sourceWorkerId', r.source_worker_id, 'sourceArchiveId', r.source_archive_id, "
     "'selectedArchiveId', r.selected_archive_id, 'mode', r.requested_mode, 'state', r.state, "
     "'nativeState', r.native_state, 'nativeEnvironmentId', r.native_environment_id) "
-    "ORDER BY r.created_at, r.worker_id), '[]'::json) FROM agent_restores r WHERE r.tenant_id = " + _T + " AND "
+    "ORDER BY r.worker_id), '[]'::json) FROM agent_restores r WHERE r.tenant_id = " + _T + " AND "
     "r.worker_id IN (SELECT id FROM sw)), "
     "'journal', (SELECT coalesce(json_agg(json_build_object('operationId', o.operation_id, 'action', o.action, "
     "'byAdmin', EXISTS (SELECT 1 FROM adm WHERE adm.id = o.actor_id), 'createdAt', " + _ts("o.created_at") + ") "
@@ -2961,8 +2962,9 @@ def suspended_why_not(snap: dict | None, expect_worker: str | None = None) -> st
         return "a run is still open"
     carrier = next((e for e in snap.get("envs") or [] if e.get("isCarrier")), None)
     if not s.get("carrier") or not carrier or carrier.get("storageReserved") is not True \
-            or carrier.get("computeReserved") is not False:
-        return "the carrier is not held with its compute released"
+            or carrier.get("computeReserved") is not False or carrier.get("credentialsRevoked") is not True \
+            or carrier.get("providerState") not in ("absent", "stopped"):
+        return "the carrier is not held, with its compute released, its credentials revoked and its provider stopped"
     return None
 
 
@@ -3564,6 +3566,12 @@ def resume_in_window(cluster: str, session: str, preview: str, interval: int, ne
     if why:
         return refuse_op(why)
     a = None
+    # the optional assertions are checked against what the tool derives, on every path
+    if slot is not None and slot != s.get("slot"):
+        return refuse_op(f"--slot {slot} is not the session's held slot")
+    derived = open_[-1]["sourceWorkerId"] if open_ else (snap.get("final") or {}).get("workerId")
+    if restore_from is not None and restore_from != derived:
+        return refuse_op("--restore-from is not the final archive's source worker")
     if open_:
         a = open_[-1]
         if a["previewSha256"] != digest:
@@ -3597,10 +3605,6 @@ def resume_in_window(cluster: str, session: str, preview: str, interval: int, ne
         m = OWN_SLOT_RE.match(s.get("slot") or "")
         if not m or m.group(1) != win.installation[:8]:
             return refuse_op("the session's slot is not one of this installation's agent slots")
-        if slot is not None and slot != s["slot"]:
-            return refuse_op(f"--slot {slot} is not the session's held slot")
-        if restore_from is not None and restore_from != f["workerId"]:
-            return refuse_op("--restore-from is not the final archive's source worker")
         n = len(attempts) + 1
         if n > 99:
             return refuse_op("too many attempts")
