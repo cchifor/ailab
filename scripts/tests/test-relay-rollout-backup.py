@@ -27,6 +27,11 @@ init_containers = deployment["spec"]["template"]["spec"]["initContainers"]
 release = deployment["spec"]["template"]["metadata"]["annotations"]["chifor.me/release"]
 version = re.fullmatch(r"relay-(\d+)\.(\d+)\.(\d+)-release-\d+", release)
 assert version, release
+# The image is pinned by digest: tie it to the annotation through the observer's release receipts, so a stale
+# annotation cannot make the gate optional for a newer image.
+receipts = json.loads((ROOT / "scripts/relay-phase-a/observer-config.json").read_text())["hub"]["receipts"]
+image_releases = [r["release"] for r in receipts if r["imageDigest"] == init_containers[-1]["image"].split("@", 1)[1]]
+assert image_releases == ["v" + ".".join(version.groups())], (image_releases, release)
 floor_required = (int(version[1]), int(version[2])) >= (0, 25)
 assert [c["name"] for c in init_containers] == [
     "backup-database", "backup-artifacts", *(["session-release-floor"] if floor_required else []), "migrate"], \
