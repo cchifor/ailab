@@ -289,13 +289,16 @@ images:
   #
   # Current deployment and rollback
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
-  # The scheduler reads its schedule from the database. The schema 0022 and 0025 images support Vue and
-  # operational.iteration_weeks. To switch to classic pages, remove SPECPULSE_UI below.
-  # fa49a87 (#122) changes the hosted gateway only (operator secret commands, a failed-request line, a root mark). For
-  # this installation it moves two shared helpers and nothing else. No migration: the schema stays at 0025, and the
-  # manifests are unchanged from be42f89.
-  # Verified the registry digest and OCI revision for sha-fa49a87f74b00fb552eb2504b24e7cea4c6bf628 (publish run 192774).
-  # Rollback: re-pin the be42f89 image below. It runs schema 0025, so no restore is needed.
+  # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
+  # Standalone workspace UI and validation updates (#123 to #125). The manifests and seats are unchanged.
+  # Registry index and Linux amd64 revision verified for main 5e07a5038aff932e6e7769c08484d279a29cb804, publish run 193016.
+  # The backup init container checks a pre-upgrade copy before 0026_page_access and 0027_monthly_budget.
+  # Existing spending limits remain in force. The monthly limit starts inactive.
+  # Prefer a forward fix. Never run the previous image against schema 0027. A downgrade needs maintenance,
+  # idle workers, empty queues and no unsettled calls. Preserve the current database, review later writes
+  # and restore the checked pre-upgrade schema 0025 backup from /data/backups before using the older image.
+  # Previous schema 0025 image from main fa49a87f74b00fb552eb2504b24e7cea4c6bf628, publish run 192774, #122
+  # sha256:767733488a07dcfd792bdc519ef9fe972623ef30fd3282cba36a0c45f7b18982
   # Previous image from main be42f89, publish run 191266, #116 to #120, schema 0025
   # sha256:8f9983e2d77b0ea2bbde60516b5daebdbd9b7d4d91e77785ecf7a33b8392bc13
   #
@@ -316,7 +319,7 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:767733488a07dcfd792bdc519ef9fe972623ef30fd3282cba36a0c45f7b18982 # publish run 192774, main fa49a87f74b00fb552eb2504b24e7cea4c6bf628, #122
+    digest: sha256:8537fdef30c66dd4c2b22532e73736195a93c9ada21f1df55881fda19d4c2405 # publish run 193016, main 5e07a5038aff932e6e7769c08484d279a29cb804, #123 to #125
 patches:
   # Enable all built-in Vue pages with SPECPULSE_UI=all on the application container and keep its memory override.
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
