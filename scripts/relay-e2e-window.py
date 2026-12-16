@@ -228,9 +228,10 @@ PREVIEW_MAX_BYTES = 64 << 10  # a restore-preview FILE is a few KiB
 #                that worker first queries that id, and re-sends the SAME id, never a new one, only when the query
 #                proves it absent or is itself ambiguous);
 #                previews {installation/worker/archive: [sha256]}: the FILEs restore-preview --out wrote (add --preview
-#                refuses any other). Version 2 (2b): requests (suspend, stop, delete: one record per id), resumes (the
-#                attempts of each session), sessionFinals (which FILE is which session's final) and windowSessions (the
-#                sessions a window's adds made). Each has an exact schema (_v2_ok): a file that does not validate is
+#                refuses any other). Version 2 (2b): requests (suspend, stop, delete, fence: one record per id), resumes
+#                (the attempts of each session), sessionFinals (which FILE is which session's final), all kept under
+#                installation/session (session_ref), and windowSessions (the sessions a window's adds made, under its
+#                holder, which names the installation). Each has an exact schema (_v2_ok): a file that does not validate is
 #                refused whole, and a change that would not is never written. Read-modified-written only under the lock.
 #   workstation-id  this workstation's id (WORKSTATION_FILE): its first 8 hex tag every Lease holder this tool writes.
 STATE_DIR = Path.home() / ".relay-e2e-window"  # tests relocate it (the lock and the state together), nothing else
@@ -567,22 +568,32 @@ UNDONE = (
 )
 
 
+# Whether another account's start job names the worker `w` (`a`: the admin's users row). The ONE text of that rule, for the
+# commands (worker_rows, owned_row) and for close (undone_agents). NULL-safe: a start job with no actor, approver or
+# installation counts as another's (NOT IN and <> would yield NULL there, and EXISTS would skip that job).
+OTHER_START_JOBS = (
+    "EXISTS (SELECT 1 FROM cluster_start_jobs j WHERE j.tenant_id = w.tenant_id "
+    "AND j.worker_id = w.id AND (NOT EXISTS (SELECT 1 FROM a WHERE a.id = j.actor_id) "
+    "OR NOT EXISTS (SELECT 1 FROM a WHERE a.id = j.approved_by) "
+    "OR j.installation_id IS DISTINCT FROM w.installation_id))"
+)
 AMBIGUOUS_LINK = "ambiguous"  # undone_agents: the worker names more than one session, or its linkage cannot be read
 
 
 def undone_agents() -> list[dict]:
     """Every agent relay-e2e-admin added that is not fully deleted: the ONLY agents close may touch (by ID).
     logicalSessionId is decided by the same rule as everywhere (session_of): the session the worker's row OR any start
-    job of it names, AMBIGUOUS_LINK when they do not name one, null only when each says none. Only a null one is a legacy
-    agent, for close's revoke-agent and its teardown wait."""
+    job of it names, AMBIGUOUS_LINK when they do not name one, null only when each says none. `mixed`: another account's
+    start job names the worker too, so `stop` and `remove` refuse it (owned_row). See legacy_agent."""
     out = psql(
+        "WITH a AS (SELECT id FROM users WHERE subject=:'subject') "
         "SELECT coalesce(json_agg(json_build_object('workerId', w.id, 'name', w.name, 'jobId', j.id, "
         "'installationId', w.installation_id, 'removed', w.removed_at IS NOT NULL, "
         "'logicalSessionId', w.logical_session_id, 'jobs', (SELECT coalesce(json_agg(json_build_object("
         "'sessionId', lj.logical_session_id)), '[]'::json) FROM cluster_start_jobs lj WHERE lj.tenant_id = w.tenant_id "
-        "AND lj.worker_id = w.id)) ORDER BY j.created_at), '[]') "
+        "AND lj.worker_id = w.id), 'otherStartJobs', " + OTHER_START_JOBS + ") ORDER BY j.created_at), '[]') "
         "FROM cluster_start_jobs j JOIN workers w ON w.id = j.worker_id AND w.tenant_id = j.tenant_id "
-        "WHERE j.actor_id = (SELECT id FROM users WHERE subject=:'subject') AND (" + UNDONE + ")",
+        "WHERE j.actor_id IN (SELECT id FROM a) AND (" + UNDONE + ")",
         subject=ADMIN_SUBJECT)
     rows = strict_rows(out, "agent lookup")
     for r in rows:  # a name is printed only when this tool made it (it can be anything the hub's database holds)
@@ -593,7 +604,14 @@ def undone_agents() -> list[dict]:
         except (Exception, SystemExit):  # noqa: BLE001 - not known to be a legacy agent: never treated as one
             r["logicalSessionId"] = AMBIGUOUS_LINK
         r.pop("jobs", None)
+        r["mixed"] = r.pop("otherStartJobs", None) is not False
     return rows
+
+
+def legacy_agent(a: dict) -> bool:
+    """Whether close may revoke this agent by ID, and wait for its teardown: no durable session is tied to it, and it is
+    wholly relay-e2e-admin's. Any other one is reported, and left to the session step or to a human."""
+    return not a.get("logicalSessionId") and not a.get("mixed")
 
 
 def strict_rows(out: str, what: str) -> list[dict]:
@@ -1081,7 +1099,9 @@ ATTEMPT_KEYS = frozenset({"n", "operationId", "name", "body", "previewSha256", "
 DISPATCH_FIELDS = ("status", "sentCount", "until", "dispatchedAt")  # what a dispatch sets, and an unsent one restores
 BODY_KEYS = frozenset({"operationId", "name", "channelId", "slot", "restoreFrom", "sessionId", "captureIntervalSeconds"})
 RESTORE_FROM_KEYS = frozenset({"workerId", "archiveId", "sha256", "acceptedOmissions", "mode"})
-REQUEST_KEY_RE = re.compile(rf"(suspend|stop|fence)/{UUID}/{UUID}/[1-9][0-9]{{0,2}}|(delete)/{UUID}/[1-9][0-9]{{0,2}}")
+SESSION_REF_RE = re.compile(rf"{UUID}/{UUID}")  # session_ref
+REQUEST_KEY_RE = re.compile(rf"(suspend|stop|fence)/{UUID}/{UUID}/{UUID}/[1-9][0-9]{{0,2}}|"
+                            rf"(delete)/{UUID}/{UUID}/[1-9][0-9]{{0,2}}")
 PREVIEW_KEY_RE = re.compile(rf"{UUID}/{UUID}/{UUID}")
 FINAL_KEYS = frozenset({"archiveId", "sourceWorkerId", "previewSha256"})
 # The only first responses this tool records: a 2xx acceptance, one the database proved, a coded refusal, a start job,
@@ -1163,10 +1183,11 @@ def _v2_ok(d) -> bool:
             and all(isinstance(d[k], dict) for k in ("requests", "resumes", "sessionFinals", "windowSessions"))):
         return False
     return (all(_request_ok(k, v) for k, v in d["requests"].items())
-            and all(_uuid_s(k) and isinstance(v, dict) and set(v) == {"attempts"} and isinstance(v["attempts"], list)
-                    and v["attempts"] and all(_attempt_ok(k, i + 1, a) for i, a in enumerate(v["attempts"]))
+            and all(_full(SESSION_REF_RE, k) and isinstance(v, dict) and set(v) == {"attempts"}
+                    and isinstance(v["attempts"], list) and v["attempts"]
+                    and all(_attempt_ok(k.split("/")[1], i + 1, a) for i, a in enumerate(v["attempts"]))
                     for k, v in d["resumes"].items())
-            and all(_uuid_s(k) and _final_ok(v) for k, v in d["sessionFinals"].items())
+            and all(_full(SESSION_REF_RE, k) and _final_ok(v) for k, v in d["sessionFinals"].items())
             and all(_holder_ok(k) and isinstance(v, list) and v and all(_uuid_s(x) for x in v)
                     for k, v in d["windowSessions"].items()))
 
@@ -1243,16 +1264,23 @@ def preview_recorded(key: str, digest: str) -> bool:
 
 
 # ---- 2b records (state version 2): every one is written under the workstation lock, BEFORE what it describes
-def request_key(kind: str, session: str, worker_or_n, n=None) -> str:
-    """<kind>/<session>/<worker>/<n> (a Suspend, a durable Stop or a fence of that worker) and delete/<session>/<n>."""
-    return f"delete/{session}/{worker_or_n}" if kind == "delete" else f"{kind}/{session}/{worker_or_n}/{n}"
+def session_ref(installation: str, session: str) -> str:
+    """<installation>/<session>: what every record of a session is kept under. A session id alone is not one session: the
+    hub's key is (tenant_id, id) (migrations/117:42), and this file spans every pinned installation."""
+    return f"{installation}/{session}"
 
 
-def requests_of(session: str, kind: str | None = None) -> dict:
+def request_key(kind: str, ref: str, worker_or_n, n=None) -> str:
+    """<kind>/<ref>/<worker>/<n> (a Suspend, a durable Stop or a fence of that worker) and delete/<ref>/<n>, with the
+    session's session_ref."""
+    return f"delete/{ref}/{worker_or_n}" if kind == "delete" else f"{kind}/{ref}/{worker_or_n}/{n}"
+
+
+def requests_of(ref: str, kind: str | None = None) -> dict:
     """The persisted requests of one logical session (keys, records): a Suspend and a durable Stop each have their own
     chain (suspend/ and stop/): they are different endpoints with different derived ids."""
     return {k: v for k, v in read_state()["requests"].items()
-            if k.startswith(tuple(f"{p}/{session}/" for p in (REQUEST_KINDS if kind is None else (kind,))))}
+            if k.startswith(tuple(f"{p}/{ref}/" for p in (REQUEST_KINDS if kind is None else (kind,))))}
 
 
 def request_reserve(key: str, kind: str, op_id: str, holder: str) -> dict:
@@ -1301,22 +1329,22 @@ def _prune(d: dict) -> None:
             del d["requests"][k]
 
 
-def resume_attempts(session: str) -> list[dict]:
-    return read_state()["resumes"].get(session, {}).get("attempts", [])
+def resume_attempts(ref: str) -> list[dict]:
+    return read_state()["resumes"].get(ref, {}).get("attempts", [])
 
 
-def attempt_add(session: str, rec: dict) -> None:
+def attempt_add(ref: str, rec: dict) -> None:
     def add(d):
-        a = d["resumes"].setdefault(session, {"attempts": []})["attempts"]
+        a = d["resumes"].setdefault(ref, {"attempts": []})["attempts"]
         if rec["n"] != len(a) + 1:
             raise SystemExit("relay-e2e-window: resume attempt numbers are sequential")
         a.append(rec)
     update_state(add)
 
 
-def attempt_update(session: str, n: int, **fields) -> dict:
+def attempt_update(ref: str, n: int, **fields) -> dict:
     def upd(d):
-        a = d["resumes"][session]["attempts"][n - 1]
+        a = d["resumes"][ref]["attempts"][n - 1]
         if a.get("firstResponse") is not None:
             fields.pop("firstResponse", None)
         a.update(fields)
@@ -1324,39 +1352,39 @@ def attempt_update(session: str, n: int, **fields) -> dict:
     return update_state(upd)
 
 
-def attempt_drop(session: str, n: int) -> None:
+def attempt_drop(ref: str, n: int) -> None:
     """Drop a never-sent reserved LAST attempt (its line could not be printed)."""
     def drop(d):
-        a = d["resumes"].get(session, {}).get("attempts", [])
+        a = d["resumes"].get(ref, {}).get("attempts", [])
         if len(a) == n and a[-1]["status"] == "reserved":
             a.pop()
             if not a:
-                del d["resumes"][session]
+                del d["resumes"][ref]
     update_state(drop)
 
 
-def supersede(session: str) -> None:
+def supersede(ref: str) -> None:
     """The database shows the session purged: its open Delete is settled, and every other request or attempt of it that
     is still open is marked superseded. That says only that nothing can come of it any more; its own status (an
     uncertain one included) is left as it was."""
     def mark(d):
         for k, r in d["requests"].items():
-            if k.split("/")[1] == session and r["status"] in OPEN_STATUSES:
+            if k.split("/", 1)[1].startswith(ref + "/") and r["status"] in OPEN_STATUSES:
                 if r["kind"] == "delete":
                     r.update(status="settled", settledAt=time.time())
                 else:
                     r["superseded"] = True
-        for a in d["resumes"].get(session, {}).get("attempts", []):
+        for a in d["resumes"].get(ref, {}).get("attempts", []):
             if a["status"] in OPEN_ATTEMPT:
                 a["superseded"] = True
     d = read_state()
-    if requests_of(session) or d["resumes"].get(session):
+    if requests_of(ref) or d["resumes"].get(ref):
         update_state(mark)
 
 
-def record_final(session: str, archive: str, source: str, digest: str) -> None:
+def record_final(ref: str, archive: str, source: str, digest: str) -> None:
     update_state(lambda d: d["sessionFinals"].__setitem__(
-        session, {"archiveId": archive, "sourceWorkerId": source, "previewSha256": digest}))
+        ref, {"archiveId": archive, "sourceWorkerId": source, "previewSha256": digest}))
 
 
 def window_session_add(holder: str, session: str) -> None:
@@ -1515,8 +1543,8 @@ def _snap_or_none(sid: str, inst: str) -> dict | None:
 
 def release_own_pins(names: dict, still, end: float, call_fn) -> dict:
     """R1, opt-in (`close --release-own-manual-pins`): release the MANUAL pins relay-e2e-admin made on archives whose
-    worker (or whole session) is wholly the admin's. Each pin is re-read in one database snapshot immediately before
-    its release, and released only if it is still unreleased, still the admin's and still on that worker and archive.
+    worker (or whole session) is wholly the admin's. The listing's `owned` only filters: immediately before each release
+    the pin must still be exactly what was listed, and then pass whole_session_refusal, the very rule `unpin` applies.
     A pin of any other kind, another account's, or on a mixed session is never released. An installation whose pins
     cannot be listed is a failure (reported), and never stops the rest: the session Deletes come right after."""
     until = int(end - CLOSE_UNTIL_MARGIN_S)
@@ -1537,16 +1565,18 @@ def release_own_pins(names: dict, still, end: float, call_fn) -> dict:
             if not still() or time.time() >= until:
                 res["failed"].append(dict(ident, why="the close is ending"))
                 continue
-            changed = []
+            stopped = []
 
-            def recheck(p=p, inst=inst, changed=changed) -> str | None:
-                """After the credentials, right before the write (admin_call): the pin is still exactly what was listed."""
-                cur = next((x for x in own_manual_pins(inst) if x.get("pinId") == p.get("pinId")), None)
+            def recheck(p=p, win=Window("", cluster, inst, end), stopped=stopped) -> str | None:
+                """After the credentials, right before the write (admin_call)."""
+                cur = next((x for x in own_manual_pins(win.installation) if x.get("pinId") == p.get("pinId")), None)
                 if cur is None or cur.get("owned") is not True or any(
                         cur.get(k) != p.get(k) for k in ("archiveId", "workerId", "sessionId", "installationId")):
-                    changed.append(True)
-                    return "the pin changed or was released since it was listed"
-                return None
+                    stopped.append("changed or released since listed")
+                else:
+                    why = whole_session_refusal(win, str(p["workerId"]), str(p["archiveId"]), str(p["pinId"]))
+                    stopped.extend(["not this tool's now: " + why] if why else [])
+                return stopped[0] if stopped else None
             try:
                 rc, _ = call_fn("unpin", cluster, str(p["workerId"]), str(p["archiveId"]), str(p["pinId"]),
                                 "--until", str(until), recheck=recheck)
@@ -1554,32 +1584,33 @@ def release_own_pins(names: dict, still, end: float, call_fn) -> dict:
                 log(f"{cluster}: the manual pin was not released ({failure(e)})")
                 res["failed"].append(dict(ident, why="pin-release-failed"))
                 continue
-            if changed:
-                res["skipped"].append(dict(ident, why="changed or released since listed"))
+            if stopped:
+                res["skipped"].append(dict(ident, why=stopped[0]))
             else:
                 (res["released"] if rc in (0, 4) else res["failed"]).append(dict(ident, rc=rc))
     return res
 
 
-def close_request(kind: str, sid: str, worker: str | None, args: tuple, snap: dict, holder: str, write,
+def close_request(kind: str, ref: str, worker: str | None, args: tuple, snap: dict, holder: str, write,
                   until: int) -> tuple[dict, bool]:
-    """close's Delete of one session, or the fence of its stuck `worker`: (the record, whether this call decided it). An
+    """close's Delete of one session (its session_ref), or the fence of its stuck `worker`: (the record, whether this call decided it). An
     open record is resolved first and its SAME id re-sent (R5), but not while its earlier sender may still run
     (sender_may_run): then nothing is sent and the caller comes back at its next poll. The send is one persisted dispatch
     (send_request)."""
     key = rec = None
-    open_ = [kv for kv in request_chain(sid, kind, worker) if kv[1]["status"] in OPEN_STATUSES]
+    open_ = [kv for kv in request_chain(ref, kind, worker) if kv[1]["status"] in OPEN_STATUSES]
     if open_:
         key, rec = open_[-1]
         rec = resolve_request(key, rec, snap)
         if rec["status"] == "lost":
             key = rec = None
     if rec is None:
-        key, rec = new_request(sid, kind, worker, holder)
+        key, rec = new_request(ref, kind, worker, holder)
     if rec["status"] == "uncertain" and sender_may_run(rec):
         return request_view(key, rec), False
     if rec["status"] in ("reserved", "uncertain"):
-        rec, _, _ = send_request(key, rec, sid, lambda op: (*args, "--operation-id", op), write, until, must_print=False)
+        rec, _, _ = send_request(key, rec, ref.split("/")[1], lambda op: (*args, "--operation-id", op), write, until,
+                                 must_print=False)
     return request_view(key, rec), True
 
 
@@ -1600,7 +1631,7 @@ class SessionCloser:
         self.names, self.still, self.call_fn, self.holder, self.prepare = names, still, call_fn, holder, prepare
         self.until = int(end - CLOSE_UNTIL_MARGIN_S)
         self.poll_end = end - CLOSE_RESERVE_S
-        self.ent: dict[str, dict] = {}
+        self.ent: dict[str, dict] = {}  # by session_ref: a session id alone can exist on two installations
         self.problems: list[dict] = []
 
     def ready(self) -> bool:
@@ -1629,9 +1660,9 @@ class SessionCloser:
         """Enumerate: the owned sessions not seen yet join, and the problems are the latest ones. True when any joined."""
         res = enumerate_sessions(self.names)
         self.problems = list(res["problems"])
-        new = [s for s in res["owned"] if s["sessionId"] not in self.ent]
+        new = [s for s in res["owned"] if session_ref(s["installation"], s["sessionId"]) not in self.ent]
         for s in new:
-            self.ent[s["sessionId"]] = {
+            self.ent[session_ref(s["installation"], s["sessionId"])] = {
                 "sessionId": s["sessionId"], "cluster": s["cluster"], "installation": s["installation"],
                 "state": s["state"], "purged": False, "fenced": False, "skipped": None, "error": None, "delete": None,
                 "fence": None, "blockers": [], "resumingSince": None, "triedState": None, "triedFence": None}
@@ -1676,19 +1707,19 @@ class SessionCloser:
 
     def one(self, e: dict) -> None:
         sid, inst = e["sessionId"], e["installation"]
-        snap = _snap_or_none(sid, inst)
+        ref, snap = session_ref(inst, sid), _snap_or_none(sid, inst)
         if snap is None:
             return
         why = own_refusal(snap, inst)
-        if why:
-            e["skipped"] = "not this tool's now: " + why
+        if why:  # and nothing of it is reported any more, not even what an earlier poll read
+            e.update(skipped="not this tool's now: " + why, state=None, blockers=[])
             return
         st = snap["session"].get("state")
         e["state"] = _enum_or_unknown(st, call_tools().LOGICAL_SESSION_STATES)
         e["blockers"] = blockers(snap)
         if not purge_why_not(snap):
             e["purged"] = True
-            supersede(sid)
+            supersede(ref)
             return
         if st == "resuming":
             e["triedState"] = None  # it moved: whatever state it settles in is dispatched anew
@@ -1699,7 +1730,7 @@ class SessionCloser:
                 return
             e["triedFence"] = wk  # one per stuck worker per close, whatever came of it, as with the Delete below
             e["fence"], decided = close_request(
-                "fence", sid, wk, ("revoke-agent", e["cluster"], wk), snap, self.holder, lambda args: self.write(
+                "fence", ref, wk, ("revoke-agent", e["cluster"], wk), snap, self.holder, lambda args: self.write(
                     args, lambda: self.recheck(e, lambda s: (s.get("state"), s.get("currentWorkerId")) == ("resuming", wk))),
                 self.until)
             e["fenced"] = e["fence"]["status"] == "accepted"
@@ -1712,7 +1743,7 @@ class SessionCloser:
             return
         e["triedState"] = st
         e["delete"], decided = close_request(
-            "delete", sid, None, ("session-action", e["cluster"], sid, "--action", "delete"), snap, self.holder,
+            "delete", ref, None, ("session-action", e["cluster"], sid, "--action", "delete"), snap, self.holder,
             lambda args: self.write(args, lambda: self.recheck(
                 e, lambda s: s.get("state") not in ("resuming", "deleting", "deleted"))), self.until)
         if not decided:
@@ -1876,9 +1907,10 @@ def _close_steps(lease: Lease, me: str, end: float, rc: int, release_pins: bool,
     step("session dispatch", sessions_dispatch)
     # 2. every agent relay-e2e-admin added that is not fully deleted, by ID. A durable session's workers are NOT here,
     #    nor one whose linkage is ambiguous: revoking one only withdraws its grant (lifecycle.ts:645-665); the session step
-    #    below ends them by Delete, and 2c reports what that leaves.
+    #    below ends them by Delete. Nor is an agent another account's start job names too (legacy_agent): `stop` and
+    #    `remove` refuse it as well. 2c reports what that leaves.
     all_agents = step("agent lookup", undone_agents)
-    agents = [a for a in all_agents if not a.get("logicalSessionId")] if all_agents is not None else None
+    agents = [a for a in all_agents if legacy_agent(a)] if all_agents is not None else None
     report["agentsBefore"] = agents
     report["durableWorkersNotRevoked"] = len(all_agents) - len(agents) if all_agents is not None else None
     if agents and any(not a.get("removed") for a in agents):
@@ -1907,7 +1939,7 @@ def _close_steps(lease: Lease, me: str, end: float, rc: int, release_pins: bool,
             wait_end = min(time.time() + TEARDOWN_WAIT_S, end - CLOSE_RESERVE_S)  # never past the close's own end
 
             def legacy():
-                return [a for a in undone_agents() if not a.get("logicalSessionId")]
+                return [a for a in undone_agents() if legacy_agent(a)]
             left = legacy()
             while left and time.time() < wait_end and still():
                 nap(min(10, wait_end - time.time()))
@@ -1941,11 +1973,12 @@ def _close_steps(lease: Lease, me: str, end: float, rc: int, release_pins: bool,
         report["durableWorkersLeft"] = []
     else:
         report["durableWorkersLeft"] = step("durable worker check",
-                                            lambda: [a for a in undone_agents() if a.get("logicalSessionId")])
+                                            lambda: [a for a in undone_agents() if not legacy_agent(a)])
     if report["durableWorkersLeft"] != []:
         rc = rc or 1
-        log("workers tied to a durable session (or ambiguous) are not fully deleted (durableWorkersLeft): `close` never "
-            "revokes them by the legacy path; run `close` again once their session is purged, or look at them by hand")
+        log("workers tied to a durable session (or ambiguous), or named by another account's start job too, are not fully "
+            "deleted (durableWorkersLeft): `close` never revokes them by the legacy path; run `close` again once their "
+            "session is purged, or look at them by hand")
     # 3. slot access back to Relay only, search off, on every agent slot the admin edited whose edit is still the
     #    latest: a window that widened a slot must not leave it widened, and a slot someone else changed since is
     #    left alone (reported). After the agents, so no slot is occupied. The reaper cannot do this (slot access is
@@ -2444,13 +2477,8 @@ def worker_rows(worker: str, timeout: float = PSQL_TIMEOUT_S) -> list[dict]:
         "'createdByAdmin', EXISTS (SELECT 1 FROM cluster_start_jobs j WHERE j.tenant_id = w.tenant_id "
         "AND j.worker_id = w.id AND j.installation_id = w.installation_id AND j.actor_id IN (SELECT id FROM a) "
         "AND j.approved_by IN (SELECT id FROM a)), "
-        # NULL-safe: a start job with no actor, approver or installation counts as another's (NOT IN and <> would
-        # yield NULL there, and EXISTS would skip that job)
-        "'otherStartJobs', EXISTS (SELECT 1 FROM cluster_start_jobs j WHERE j.tenant_id = w.tenant_id "
-        "AND j.worker_id = w.id AND (NOT EXISTS (SELECT 1 FROM a WHERE a.id = j.actor_id) "
-        "OR NOT EXISTS (SELECT 1 FROM a WHERE a.id = j.approved_by) "
-        "OR j.installation_id IS DISTINCT FROM w.installation_id)), "
-        "'undone', (" + UNDONE + "), 'adminUsers', (SELECT count(*) FROM a))) "
+        "'otherStartJobs', " + OTHER_START_JOBS + ", "
+        "'undone',(" + UNDONE + "), 'adminUsers', (SELECT count(*) FROM a))) "
         "FROM workers w WHERE w.id = :'worker')::text, '[]')", _timeout=timeout, worker=worker, subject=ADMIN_SUBJECT))
 
 
@@ -2902,7 +2930,7 @@ def record_session_final(win: Window, worker: str, archive: str, sha: str) -> No
         why, snap = own_session(sid, win)
         if why or suspended_why_not(snap, worker) is not None or snap["session"].get("finalArchiveId") != archive:
             return
-        record_final(sid, archive, worker, sha)
+        record_final(session_ref(win.installation, sid), archive, worker, sha)
     except (Exception, SystemExit) as e:  # noqa: BLE001
         log(f"the session final was not recorded ({failure(e)}); resume would refuse FILE")
 
@@ -2921,21 +2949,22 @@ def write_new(path: str, data: bytes) -> str | None:
 
 
 def whole_session_refusal(win: Window, worker: str, archive: str, pin: str | None = None) -> str | None:
-    """bound_call's recheck for pin and unpin. A worker of a durable session is the tool's to pin or unpin on only when
-    the WHOLE session is: ONE snapshot, read after the credentials and right before the write, shows every worker and job
-    of the session the admin's, the archive that worker's own (and among the session's archives), and (for an unpin) the
-    pin a manual, unreleased pin of the admin's on exactly that archive. A legacy worker (no session) is read again by
-    the same rules as before: owned_row, archive_row and pin_refusal."""
+    """The ONE rule of every pin and unpin, read after the credentials and right before the write: the recheck of `pin`
+    and `unpin`, and of each pin `close` releases. The worker, the archive and the pin are this tool's (owned_row,
+    archive_row, pin_refusal). And when the worker belongs to a durable session, the WHOLE session is: ONE snapshot, the
+    last read, shows every worker and job of it the admin's, the worker and the archive among the session's own (one that
+    only a start job ties to the session is not), and (for an unpin) the pin a manual, unreleased pin of the admin's on
+    exactly that archive."""
     try:
-        sid = session_link(worker, win.installation)
-        if sid is None:
-            why = owned_row(worker, win)[0] or archive_row(archive, worker, win)[0]
-            if why is None and pin is not None:
-                why, r = pin_refusal(pin, worker, archive, win)
-                why = why or ("the pin is released already" if r.get("released") is True else None)
-            return why
+        why = owned_row(worker, win)[0] or archive_row(archive, worker, win)[0]
+        if why is None and pin is not None:
+            why, r = pin_refusal(pin, worker, archive, win)
+            why = why or ("the pin is released already" if r.get("released") is True else None)
+        sid = None if why else session_link(worker, win.installation)
     except (Exception, SystemExit) as e:  # noqa: BLE001
         return f"the worker, its session, the archive or the pin could not be read again ({failure(e)})"
+    if why or sid is None:
+        return why
     why, snap = own_session(sid, win)
     if why:
         return f"the worker's session is not wholly relay-e2e-admin's: {why}"
@@ -3340,9 +3369,9 @@ READ_SQL["candidates"] = (
     "cs.id = x.sid AND cs.installation_id = :'inst'::uuid)))::text "
     "FROM cluster_sessions s WHERE s.tenant_id = " + _T + " AND s.installation_id = :'inst'::uuid")
 
-# `owned` is own_refusal's rule, decided in the same snapshot as the pin: exactly one admin users row; the archive's worker
-# wholly the admin's; and, for each session its row OR a start job of it names (session_of: at most one), that session's row
-# on this installation, with every job and worker of it the admin's.
+# `owned` filters close's listing (whole_session_refusal decides, right before the write): exactly one admin users row; the
+# archive's worker wholly the admin's; and, for each session its row OR a start job of it names (session_of: at most one),
+# the worker's OWN row naming it, that session's row on this installation, and every job and worker of it the admin's.
 READ_SQL["own_pins"] = (
     "WITH " + _ADM + ", "
     "ln AS (SELECT l0.id AS wid, l0.logical_session_id AS sid FROM workers l0 WHERE l0.tenant_id = " + _T + " AND "
@@ -3352,7 +3381,7 @@ READ_SQL["own_pins"] = (
     "'installationId', ar.installation_id, 'sessionId', (SELECT min(ln.sid::text) FROM ln WHERE ln.wid = w.id), "
     "'owned', ((SELECT count(1) FROM adm) = 1 AND NOT " + _foreign_worker("w") + " AND "
     "(SELECT count(1) FROM ln WHERE ln.wid = w.id) <= 1 AND NOT EXISTS (SELECT 1 FROM ln WHERE ln.wid = w.id AND NOT ("
-    "EXISTS (SELECT 1 FROM cluster_sessions cs WHERE cs.tenant_id = " + _T + " AND cs.id = ln.sid AND "
+    "ln.sid IS NOT DISTINCT FROM w.logical_session_id AND EXISTS (SELECT 1 FROM cluster_sessions cs WHERE cs.tenant_id = " + _T + " AND cs.id = ln.sid AND "
     "cs.installation_id = :'inst'::uuid) AND NOT EXISTS (SELECT 1 FROM cluster_start_jobs j WHERE j.tenant_id = " + _T
     + " AND j.logical_session_id = ln.sid AND NOT " + _mine("j") + ") AND NOT EXISTS "
     "(SELECT 1 FROM workers w2 WHERE w2.tenant_id = " + _T + " AND w2.logical_session_id = ln.sid "
@@ -3608,7 +3637,7 @@ def deletion_cause(snap: dict | None) -> str | None:
     if s.get("endReason") == "grace_expired" and None not in times and _nat0(grace) \
             and abs(times[1] - times[0] - grace) < 1 \
             and isinstance(snap.get("journal"), list) and not any(o.get("action") != "suspend" for o in snap["journal"]) \
-            and not requests_of(s.get("sessionId"), "delete"):
+            and not requests_of(session_ref(s.get("installationId"), s.get("sessionId")), "delete"):
         return "grace_expired"
     return "unknown"
 
@@ -3704,6 +3733,14 @@ def attempt_failure(snap: dict | None, a: dict) -> str | None:
 
 # ---- bounded database waits
 NOT_OURS = "not-ours"  # wait_session's tag, and an output's outcome: another account's job or worker joined the session
+SESSION_FACTS = ("session", "accounting", "runSeq", "jobState", "jobRunningAt", "nativeState", "nativeReadyAt",
+                 "nativeReadyWhyNot")  # what an output says about the session itself (its own request stays)
+
+
+def forget_session(out: dict) -> None:
+    """Null every SESSION_FACTS of an output, whichever snapshot it came from: once the session is not wholly the admin's,
+    nothing of it is printed, not even what was read while it still was."""
+    out.update({k: None for k in SESSION_FACTS if k in out})
 
 
 def wait_session(session: str, installation: str, predicate, wait_s: float, cap_epoch: float | None = None,
@@ -3950,12 +3987,12 @@ def _n_of(key: str) -> int:
     return int(key.rsplit("/", 1)[1])
 
 
-def request_chain(session: str, kind: str, worker: str | None = None) -> list[tuple[str, dict]]:
+def request_chain(ref: str, kind: str, worker: str | None = None) -> list[tuple[str, dict]]:
     """The persisted requests of one KIND for one session, oldest first; a suspend, stop or fence chain belongs to ONE
     worker (the session's current worker at that time): a successor worker starts its own chain at attempt 1."""
-    items = requests_of(session, kind).items()
+    items = requests_of(ref, kind).items()
     if kind != "delete" and worker is not None:
-        items = [(k, v) for k, v in items if k.split("/")[2] == worker]
+        items = [(k, v) for k, v in items if k.split("/")[-2] == worker]
     return sorted(items, key=lambda kv: _n_of(kv[0]))
 
 
@@ -4075,13 +4112,13 @@ def send_request(key: str, rec: dict, session: str, args_fn, send_fn, until: flo
     return rec, rc, out
 
 
-def new_request(session: str, kind: str, worker: str | None, holder: str, cluster: str | None = None) -> tuple[str, dict]:
+def new_request(ref: str, kind: str, worker: str | None, holder: str, cluster: str | None = None) -> tuple[str, dict]:
     """The next numbered record of this kind (and worker), reserved. A durable Stop keeps the id a Stop always had,
     derived from the window and the agent; a fence's is the one close always gave a revoke of that agent; a Suspend's and
     a Delete's are random. A later attempt (after a refused or lost one) gets another id of the same kind."""
-    chain = request_chain(session, kind, worker)
+    chain = request_chain(ref, kind, worker)
     n = _n_of(chain[-1][0]) + 1 if chain else 1
-    key = request_key(kind, session, worker, n) if kind != "delete" else request_key("delete", session, n)
+    key = request_key(kind, ref, worker, n) if kind != "delete" else request_key("delete", ref, n)
     op = str(uuid.uuid5(NS, stop_seed(holder, cluster, worker) + (f"/{n}" if n > 1 else ""))) if kind == "stop" \
         else str(uuid.uuid5(NS, worker + "/revoke")) if kind == "fence" else str(uuid.uuid4())
     return key, request_reserve(key, kind, op, holder)
@@ -4116,7 +4153,7 @@ def run_request(win: Window, session: str, kind: str, worker: str | None, wait_s
     on (or is already moving) is polled, never sent to. Ownership, state and worker are read once more after the
     credentials, right before the dispatch (bound_call's recheck, and the gap it leaves)."""
     op_name = "delete-session" if kind == "delete" else kind
-    s = snap["session"]
+    s, ref = snap["session"], session_ref(win.installation, session)
     state, current, until = s.get("state"), s.get("currentWorkerId"), int(win.deadline - WRITE_MARGIN_S)
     out = head(op_name, win, observed_at(snap))
     out.update(sessionId=session, sent=False, resend=False, accepted=None, done=False, accounting=accounting_of(snap))
@@ -4149,13 +4186,13 @@ def run_request(win: Window, session: str, kind: str, worker: str | None, wait_s
         if rec is not None and rec["status"] == "accepted":
             request_update(key, status="settled")
         if kind == "delete":
-            supersede(session)
+            supersede(ref)
         request_out(key, read_state()["requests"][key] if rec is not None else None)
         return fin(0)
 
     live = []
     for chain in ((kind,) if kind == "delete" else (kind, "stop" if kind == "suspend" else "suspend")):
-        for k, r in request_chain(session, chain, own_worker):
+        for k, r in request_chain(ref, chain, own_worker):
             if r["status"] in OPEN_STATUSES:
                 r = resolve_request(k, r, snap)
                 if r["status"] in OPEN_STATUSES:
@@ -4202,7 +4239,7 @@ def run_request(win: Window, session: str, kind: str, worker: str | None, wait_s
             out.update(outcome="uncertain", error="earlier-sender-may-run")
             return fin(7)
         if rec is None:
-            key, rec = new_request(session, kind, own_worker, win.holder, win.cluster)
+            key, rec = new_request(ref, kind, own_worker, win.holder, win.cluster)
         out["resend"] = rec["sentCount"] > 0
         what = ("stop-agent", win.cluster, worker, "--wait-s", "0", "--durable") if kind == "stop" else \
             ("session-action", win.cluster, session, "--action", kind)
@@ -4210,6 +4247,7 @@ def run_request(win: Window, session: str, kind: str, worker: str | None, wait_s
         def recheck() -> str | None:
             why, now = own_session(session, win)
             if why:
+                forget_session(out)
                 return why
             st, cur = now["session"].get("state"), now["session"].get("currentWorkerId")
             if st in ("deleting", "deleted") if kind == "delete" else (st, cur) != ("running", worker):
@@ -4237,6 +4275,8 @@ def run_request(win: Window, session: str, kind: str, worker: str | None, wait_s
     if ok and tag == want:
         return done(last)
     facts(last)
+    if tag == NOT_OURS:
+        forget_session(out)
     out["outcome"] = tag if ok else "timeout"
     log("accepted is not done: the database does not yet show "
         + ("the purge" if kind == "delete" else "Suspended") + "; run the same command again to keep waiting")
@@ -4319,7 +4359,8 @@ def session_in_window(cluster: str, session: str | None, worker: str | None, wai
         out.update(owned=False, ownRefusal=why)
         emit_op("session", out)
         return 2
-    attempts = resume_attempts(session)
+    ref = session_ref(win.installation, session)
+    attempts = resume_attempts(ref)
     last = attempts[-1] if attempts else None
 
     def tag(s):
@@ -4349,10 +4390,10 @@ def session_in_window(cluster: str, session: str | None, worker: str | None, wai
     out.update(owned=True, ownRefusal=None, session=session_view(snap), suspended=sw is None, suspendedWhyNot=sw,
                purged=not pw, purgeWhyNot=pw, blockers=blockers(snap), deletionCause=deletion_cause(snap),
                attempts=[attempt_view(a) for a in attempts],
-               requests=[request_view(k, v) for k, v in sorted(requests_of(session).items())],
+               requests=[request_view(k, v) for k, v in sorted(requests_of(ref).items())],
                nativeReady=(None if not last else {"ready": native_ready_why_not(snap, last) is None,
                                                   "whyNot": native_ready_why_not(snap, last)}),
-               sessionFinal=read_state()["sessionFinals"].get(session), accounting=accounting_of(snap))
+               sessionFinal=read_state()["sessionFinals"].get(ref), accounting=accounting_of(snap))
     emit_op("session", out)
     return 0 if (reached is not False) else 1
 
@@ -4396,22 +4437,22 @@ def resume_body(session: str, slot: str, a: dict, preview_doc: dict, interval: i
             "sessionId": session, "captureIntervalSeconds": interval}
 
 
-def reconcile_attempts(session: str, snap: dict) -> list[dict]:
+def reconcile_attempts(ref: str, snap: dict) -> list[dict]:
     """R5 and R6, before anything is refused, re-sent, replaced or added: every attempt not known to have been applied is
     compared with the hub's start jobs by its EXACT operation id. A job IS the proof that it was applied, whatever the
     answer said: Relay commits the Resume job before it approves the grant (start-jobs.ts:949-958), so a refusal, or a
     commit that came late, can leave one, and that attempt is open again (accepted). An uncertain attempt with no job
     becomes `lost` only when proven_lost holds."""
-    for a in resume_attempts(session):
+    for a in resume_attempts(ref):
         if a["status"] not in ("reserved", "uncertain", "refused", "lost"):
             continue
         job = attempt_job(snap, a)
         if job is not None:
-            attempt_update(session, a["n"], status="accepted", jobId=job.get("id"), workerId=job.get("workerId"),
+            attempt_update(ref, a["n"], status="accepted", jobId=job.get("id"), workerId=job.get("workerId"),
                            firstResponse={"accepted": True, "via": "job"})
         elif proven_lost(a, snap):
-            attempt_update(session, a["n"], status="lost")
-    return resume_attempts(session)
+            attempt_update(ref, a["n"], status="lost")
+    return resume_attempts(ref)
 
 
 def new_attempt_refusal(win: Window, session: str, snap: dict, doc: dict, digest: str) -> str | None:
@@ -4424,8 +4465,8 @@ def new_attempt_refusal(win: Window, session: str, snap: dict, doc: dict, digest
     if not preview_recorded(preview_key(win.installation, f["workerId"], f["id"]), digest):
         return ("FILE is not a file `restore-preview --out` wrote on this workstation for the session's final archive: "
                 "run restore-preview of the suspended worker again")
-    if read_state()["sessionFinals"].get(session) != {"archiveId": f["id"], "sourceWorkerId": f["workerId"],
-                                                      "previewSha256": digest}:
+    if read_state()["sessionFinals"].get(session_ref(win.installation, session)) != {
+            "archiveId": f["id"], "sourceWorkerId": f["workerId"], "previewSha256": digest}:
         return ("FILE was not recorded as THIS session's final preview (restore-preview of the session's suspended "
                 "worker, after Suspended)")
     if doc.get("archiveId") != f["id"]:
@@ -4482,7 +4523,8 @@ def resume_in_window(cluster: str, session: str, preview: str, interval: int, ne
         return refuse_op(why)
     if slot is not None and slot != s["slot"]:
         return refuse_op("--slot is not the session's held slot")
-    attempts = reconcile_attempts(session, snap)
+    ref = session_ref(win.installation, session)
+    attempts = reconcile_attempts(ref, snap)
     a = next((x for x in reversed(attempts) if x["status"] in OPEN_ATTEMPT), None)
     replaced = None
     if a is not None and a["previewSha256"] != digest:
@@ -4502,7 +4544,7 @@ def resume_in_window(cluster: str, session: str, preview: str, interval: int, ne
             return 7
         # A Delete or Suspend that may still be on its way would end the successor this Resume makes: settle it first. (A
         # fence would not: it only withdraws the grant of the worker it names, lifecycle.ts:645-665.)
-        waiting = [k for k, r in sorted(requests_of(session).items())
+        waiting = [k for k, r in sorted(requests_of(ref).items())
                    if r["kind"] != "fence" and resolve_request(k, r, snap)["status"] == "uncertain"]
         if waiting:
             return refuse_op(f"an earlier request of this session is uncertain ({', '.join(waiting)}) and could still end the "
@@ -4522,20 +4564,20 @@ def resume_in_window(cluster: str, session: str, preview: str, interval: int, ne
         if n > 99:
             return refuse_op("too many attempts")
         if replaced is not None:
-            attempt_update(session, replaced["n"], status="lost", firstResponse={"unsent": True})
+            attempt_update(ref, replaced["n"], status="lost", firstResponse={"unsent": True})
         f = snap["final"]
         a = {"n": n, "operationId": str(uuid.uuid4()), "name": f"pw-web-s{int(m.group(2)):02d}-a{n}", "body": None,
              "previewSha256": digest, "sourceWorkerId": f["workerId"], "archiveId": f["id"], "holder": win.holder,
              "status": "reserved", "jobId": None, "workerId": None, "firstResponse": None, "until": None,
              "dispatchedAt": None, "predecessorWorkerId": s.get("currentWorkerId"), "sentCount": 0, "superseded": False}
         a["body"] = resume_body(session, s["slot"], a, doc, interval)
-        attempt_add(session, a)
+        attempt_add(ref, a)
     out.update(operationId=a["operationId"], name=a["name"], attempt=a["n"], sourceWorkerId=a["sourceWorkerId"],
                archiveId=a["archiveId"], slot=s["slot"], jobId=a["jobId"], workerId=a["workerId"])
 
     def update(**fields) -> None:
         nonlocal a
-        a = attempt_update(session, a["n"], **fields)
+        a = attempt_update(ref, a["n"], **fields)
 
     def fin(rc: int) -> int:
         out.update(request=attempt_view(a), jobId=a["jobId"], workerId=a["workerId"])
@@ -4562,10 +4604,16 @@ def resume_in_window(cluster: str, session: str, preview: str, interval: int, ne
                 say({"op": "resume", "sessionId": session, "operationId": a["operationId"], "name": a["name"],
                      "attempt": a["n"], "dispatch": "next"})
             except (OSError, ValueError) as e:
-                attempt_drop(session, a["n"])
+                attempt_drop(ref, a["n"])
                 log(f"cannot print the operation id ({type(e).__name__}): nothing sent")
                 return 1
         before = {k: a[k] for k in DISPATCH_FIELDS}
+
+        def recheck() -> str | None:
+            why = resume_recheck(win, session, s["slot"], a, doc, digest, before["status"] == "reserved")
+            if why:
+                forget_session(out)  # what was read before it is not true any more, or not ours to print
+            return why
         out["resend"] = a["sentCount"] > 0
         update(status="uncertain", sentCount=a["sentCount"] + 1, until=until, dispatchedAt=time.time())
         rc, res = bound_call(
@@ -4574,8 +4622,7 @@ def resume_in_window(cluster: str, session: str, preview: str, interval: int, ne
             "--restore-sha256", doc["selection"]["sha256"], "--restore-omissions", doc["acceptedOmissions"],
             "--restore-mode", "native", "--preview-digest", t.view_digest(doc), "--session-id", session,
             "--name-kind", "successor", "--attempt", str(a["n"]), "--capture-interval-s", str(interval), write=True,
-            recheck=lambda: resume_recheck(win, session, s["slot"], a, doc, digest, before["status"] == "reserved"),
-            timeout=SEND_TIMEOUT_S)
+            recheck=recheck, timeout=SEND_TIMEOUT_S)
         _sent_out(out, res)
         out["replayed"] = t._bool(res.get("replayed"))
         fresh, st = res.get("preview"), _status(res)
@@ -4639,7 +4686,7 @@ def resume_in_window(cluster: str, session: str, preview: str, interval: int, ne
     if ok and tag == "running":
         out["jobRunningAt"] = observed_at(last)
         ok, seen, more, tag = wait(native_ready_predicate(a), ready_wait_s)
-        last, waited, outcome = seen or last, waited + more, tag if ok else "timeout"
+        last, waited, outcome = None if tag == NOT_OURS else seen or last, waited + more, tag if ok else "timeout"
         if outcome == "ready":
             out["nativeReadyAt"] = observed_at(last)
     out.update(waitedS=round(waited, 1), done=outcome == "ready", outcome=outcome, session=session_view(last))
@@ -4650,6 +4697,8 @@ def resume_in_window(cluster: str, session: str, preview: str, interval: int, ne
                    jobState=_enum_or_unknown(j.get("state"), JOB_STATES),
                    nativeState=_enum_or_unknown(r.get("nativeState"), NATIVE_STATES),
                    nativeReadyWhyNot=native_ready_why_not(last, a))
+    if tag == NOT_OURS:  # in either phase
+        forget_session(out)
     if outcome == "ready":
         update(status="ready")
     elif outcome == "failed":
