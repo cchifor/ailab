@@ -19,8 +19,8 @@ kind: Component
 # Forward fix preferred. Real rollback: restore the matched pre-roll schema-121 database and archive set.
 # Record its verified backup-set ID here and in the PR before merge. Follow the recovery fencing runbook.
 # Pre-roll backup-set ID (schema 121): 20261216T133254Z-0111c63d-0827-43b5-82d8-3f1393b5c35a
-# Set verified 13:33Z (job relay-postgres-dump-manual-v0251-1332, COMPLETE, 0 bad sums); on the volume until the
-# 12-17 00:15Z nightly, then in the Velero 12-17 02:00Z daily backup and its rclone-crypt copy.
+# Set verified 13:33Z (job relay-postgres-dump-manual-v0251-1332, COMPLETE, 0 bad sums); on the volume until the 12-17 00:15Z
+# nightly replaces it, then only in Velero backup relay-preroll-v0251-20261216 (TTL to 2027-01-15); never velero-daily-20261217*.
 # Rollback v0.24.0 run 192979, ailab bb9e0ded80c80dec8b036e4af99d81aa5f46c73f.
 # Control plane registry.chifor.me/relay/control-plane@sha256:b2cb9a709b012891c3e8a6e6bda15522adadcfcf1ac4eb0e7a951fa7a1d1c3d2.
 # Only while durable starts were never activated: stop the hub, suspend Flux, restore that set,

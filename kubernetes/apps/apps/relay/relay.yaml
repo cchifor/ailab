@@ -137,8 +137,8 @@ spec:
       # Rollback from v0.25.1: prefer a forward fix. Restore the matched pre-roll schema-121 backup set.
       # Operator verifies its database dump AND archive volume immediately before merge; record its ID here and
       # in the PR. Pre-roll backup-set ID (schema 121): 20261216T133254Z-0111c63d-0827-43b5-82d8-3f1393b5c35a
-      # Set verified 13:33Z (job relay-postgres-dump-manual-v0251-1332, COMPLETE, 0 bad sums); on the volume until the
-      # 12-17 00:15Z nightly, then in the Velero 12-17 02:00Z daily backup and its rclone-crypt copy.
+      # Set verified 13:33Z (job relay-postgres-dump-manual-v0251-1332, COMPLETE, 0 bad sums); on the volume until the 12-17 00:15Z
+      # nightly replaces it, then only in Velero backup relay-preroll-v0251-20261216 (TTL to 2027-01-15); never velero-daily-20261217*.
       # Keep services stopped and follow recovery fencing. Restore v0.24.0 release file and signed images from
       # ailab bb9e0ded80c80dec8b036e4af99d81aa5f46c73f (run 192979).
       # Control plane sha256:b2cb9a709b012891c3e8a6e6bda15522adadcfcf1ac4eb0e7a951fa7a1d1c3d2.
