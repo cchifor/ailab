@@ -106,7 +106,8 @@ means that it is not complete. The steps:
 1. It revokes the tester (memberships and sessions, so dev-worker-4's browser session dies with it), and
    sends the Delete of every durable session that is wholly relay-e2e-admin's ("`close` with sessions" below).
 2. It finds every agent whose start job relay-e2e-admin added (`cluster_start_jobs.actor_id`; never by
-   name), that belongs to no durable session, and that is not fully deleted.
+   name), that belongs to no durable session, that no other account's start job names (`stop` and `remove` refuse
+   such an agent too), and that is not fully deleted. The others are listed (`durableWorkersLeft`, exit 1).
    - An agent whose removal is not queued yet gets `revoke`, by ID: the grant is withdrawn, then the
      agent is removed and its workspace deleted.
    - Then it waits up to 5 minutes until the database shows each agent fully deleted. That is Relay's
@@ -526,7 +527,8 @@ statement is read-only and selects no secret.
   takes no lock, and prints every predicate from ONE snapshot (`suspended`/`suspendedWhyNot`, `purged`/`purgeWhyNot`,
   `blockers`, the complete attempts and requests). `--wait-for deleted` waits for the purge. A bounded wait: a read
   that arrives after the bound counts as a timeout. Every poll checks ownership again: once the session is no longer
-  wholly ours, the wait stops (rc 1, `owned: false`) and prints nothing more of it.
+  wholly ours, the wait stops (rc 1, `owned: false`) and prints nothing more of it. The waits of `suspend`, `stop`,
+  `delete-session` and `resume` do the same (`outcome: not-ours`): their output then holds our own request only.
 - `session CLUSTER --worker WORKER` looks the worker's session up. `lookup` is its linkage: `logicalSessionId`, each
   start job with the session that one names, and `runCount`. With the sessions switch OFF that is the evidence: a null
   `logicalSessionId`, jobs that name no session, and 0 runs.
@@ -575,7 +577,9 @@ statement is read-only and selects no secret.
 
 **Operation ids are the tool's.** The tool mints and persists every id and successor name in `state.json` (version 2),
 prints the id before the container starts, and never accepts `--operation-id` or `--name`. The state has an exact
-schema: a file that does not validate is refused whole, and nothing that would not validate is written.
+schema: a file that does not validate is refused whole, and nothing that would not validate is written. A version 1 file
+(pending captures and previews only) is read as it is. A copy of the tool from before version 2 does not know the new
+records, and its next write drops them without a word: do not run one while `status` lists `uncertainRequests`.
 
 | Status | Meaning | The next run |
 |---|---|---|
@@ -600,20 +604,22 @@ schema: a file that does not validate is refused whole, and nothing that would n
   operation id before it records a refusal, and again before it allows another attempt.
 - A Resume attempt that was certainly never sent (a changed preview, for example) is replaced when you give another
   FILE: run `restore-preview` again and pass the new file. An uncertain one is never replaced.
-- The record keys are `suspend/<session>/<worker>/<n>`, `stop/<session>/<worker>/<n>` and `delete/<session>/<n>`: a
-  successor worker starts its own chain. The first response of a record never changes. When a session is purged, what
+- The record keys are `suspend/<installation>/<session>/<worker>/<n>` (the same for `stop` and `fence`) and
+  `delete/<installation>/<session>/<n>`: a session id alone is unique only within one tenant. A successor worker starts
+  its own chain. The first response of a record never changes. When a session is purged, what
   was still open for it is marked `superseded`, with its own status unchanged.
 
 **`close` with sessions.** Right after the tester's revoke, before any legacy cleanup can use up the time, `close`:
 1. with `--release-own-manual-pins` only: releases each manual pin relay-e2e-admin made on an archive of a worker or
-   session that is wholly its own, re-reading the pin in one snapshot immediately before each release. A pin whose
-   session does not resolve on that installation, or whose worker names two, is never its own. Without the flag, pins
+   session that is wholly its own. Immediately before each release the pin must be unchanged and must pass the very rule
+   that `unpin` applies. So a pin is never its own when its session does not resolve on that installation, when its
+   worker names two sessions, or when only a start job ties the worker to the session. Without the flag, pins
    are listed (`manualPinsHeld`, and `blockers` on the session), never released.
 2. sends Delete for every owned session that is not Deleting or Deleted, each re-validated in one snapshot right before
    the write (an uncertain id is re-sent as itself). A Resuming session is given `RESUME_SETTLE_S` (300 s) to settle,
    then FENCED with `revoke-agent` on its current worker (the hub returns it to Suspended with `resume_failed`, where
    Delete is accepted; from the source, not seen live), then deleted. Nothing is forced. A fence is sent once per stuck
-   worker per close and has a record like a Delete (`fence/<session>/<worker>/1`): `status` lists one that got no
+   worker per close and has a record like a Delete (a `fence/` key): `status` lists one that got no
    definite answer, and the next `close` re-sends the same id. The hub's session journal holds no revoke, so a fence is
    never `lost`; it stays as its answer left it until the session is purged.
 3. after the legacy agents (a durable worker is never revoked by that path: revoking only withdraws its grant), polls
