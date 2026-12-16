@@ -28,6 +28,10 @@ REAPER = ROOT / "kubernetes" / "apps" / "apps" / "relay" / "operator-reaper"
 # The window's private state directory (its workstation lock AND state.json, which never split) is relocated for every
 # test here to a throwaway directory, never a real ~/.relay-e2e-window; TwoAWindow gives each test its own.
 TEST_STATE_DIR = Path(tempfile.mkdtemp(prefix="relay-e2e-state-"))
+# This workstation's id there (the holders bound_holder and close_holder write carry its first 8 hex); TwoAWindow seeds
+# its own directories the same way, and a second workstation gets WS_B.
+WS_A, WS_B = "abcdefab01234567", "1234567801234567"
+(TEST_STATE_DIR / "workstation-id").write_text(WS_A + "\n")
 ADMIN_SUBJECT = "https://id.chifor.me/realms/relay|5690197d-9bee-48aa-8ca3-a6c8e526bca1"
 TESTER_SUBJECT = "https://id.chifor.me/realms/relay|a5ec54fd-e714-4ebb-a239-719534e11775"
 # Relay's own credential format (provenance-identity.ts:61-68: 43 base64url characters), split by underscores into
@@ -79,7 +83,7 @@ class Close(unittest.TestCase):
         self.w = load("relay_e2e_window", ROOT / "scripts" / "relay-e2e-window.py")
         w, ev = self.w, []
         self.events = ev
-        self.lease = FakeLease(f"window-abc-{int(time.time() + 2000)}", time.time() + 1000)
+        self.lease = FakeLease(bound_holder(time.time() + 2000, "bb258def"), time.time() + 1000)
         w.lease_tools = lambda: (None, None)
         w.Lease = lambda *_: self.lease
         w.TEARDOWN_WAIT_S = 0
@@ -165,17 +169,17 @@ class Close(unittest.TestCase):
 
     def test_close_never_holds_past_the_windows_hard_end(self):
         hard_end = int(time.time() + 300)
-        self.lease.holder = f"window-abc-{hard_end}"
+        self.lease.holder = bound_holder(hard_end)
         self.w.close_window()
         self.assertLessEqual(self.lease.taken[1], hard_end)
 
     def test_after_the_hard_end_close_waits_for_the_reaper(self):
-        self.lease.holder = f"window-abc-{int(time.time() + 30)}"
+        self.lease.holder = bound_holder(time.time() + 30)
         self.assertEqual(self.w.close_window(), 7)
         self.assertEqual(self.events, [])
 
     def test_another_close_or_the_reaper_holding_it_refuses_before_anything(self):
-        for h in (f"close-xyz-{int(time.time() + 900)}", "reaper-pod"):
+        for h in (close_holder(time.time() + 900), "reaper-pod"):
             self.lease.holder = h
             self.assertEqual(self.w.close_window(), 7)
         self.assertEqual(self.events, [])
@@ -413,7 +417,12 @@ def owned(worker, **kw):
 
 def bound_holder(end, inst8="cc741145"):
     """A holder `open` writes: the window bound to the installation whose id starts with inst8."""
-    return f"window-{inst8}-abcdefabcdef-{int(end)}"
+    return f"window-{inst8}-abcdefabcdef-{int(end)}"  # workstation tag abcdefab: WS_A's
+
+
+def close_holder(end, ws8="abcdefab"):
+    """A holder `close` writes, from the workstation whose id starts with ws8."""
+    return f"close-{ws8}cdef-{int(end)}"
 
 
 class InWindow(unittest.TestCase):
@@ -435,7 +444,7 @@ class InWindow(unittest.TestCase):
 
     def test_a_call_runs_only_inside_an_open_window(self):
         end = int(time.time() + 600 + self.w.CLEANUP_S)
-        self.with_holder(f"window-abc-{end}", time.time() + 600)
+        self.with_holder(bound_holder(end), time.time() + 600)
         self.assertEqual(self.w.in_window_call("slot-state", "ailab-k8s-4"), 0)
         self.assertEqual(self.calls, [("slot-state", "ailab-k8s-4")])
 
@@ -658,7 +667,7 @@ class ReviseInWindow(InWindow):
 
     def test_revise_previews_then_approves_with_a_fresh_operation_id(self):
         end = int(time.time() + 600 + self.w.CLEANUP_S)
-        self.with_holder(f"window-abc-{end}", time.time() + 600)
+        self.with_holder(bound_holder(end), time.time() + 600)
         for _ in range(2):
             self.assertEqual(self.w.main(["w", "revise", "ailab-k8s-4", "--expect-version", "0.22.1"]), 0)
         self.assertEqual([c[0] for c in self.calls], ["revise-preview", "revise"] * 2)
@@ -668,7 +677,7 @@ class ReviseInWindow(InWindow):
 
     def test_preview_only_never_approves_and_a_failed_preview_stops(self):
         end = int(time.time() + 600 + self.w.CLEANUP_S)
-        self.with_holder(f"window-abc-{end}", time.time() + 600)
+        self.with_holder(bound_holder(end), time.time() + 600)
         self.assertEqual(self.w.main(["w", "revise", "ailab-k8s-4", "--expect-version", "0.22.1",
                                       "--preview-only"]), 0)
         self.assertEqual([c[0] for c in self.calls], ["revise-preview"])
@@ -1249,7 +1258,7 @@ class DownloadWindow(unittest.TestCase):
     def window(self, left_s):
         self.end = time.time() + left_s
         hard = int(self.end + self.w.CLEANUP_S + 1)
-        self.w.Lease = lambda *_: FakeLease(f"window-abc-{hard}", self.end)
+        self.w.Lease = lambda *_: FakeLease(bound_holder(hard), self.end)
 
     def fake_call(self, *a, **k):
         self.calls.append((a[2:], k, sorted(os.listdir(k["mount"]))))
@@ -2181,6 +2190,7 @@ class TwoAWindow(unittest.TestCase):
         self.held = []
         self.state = tempfile.mkdtemp()
         self.addCleanup(shutil.rmtree, self.state, True)
+        Path(self.state, "workstation-id").write_text(WS_A + "\n")  # this workstation: bound_holder's tag
         quiet = redirect_stderr(io.StringIO())
         quiet.__enter__()
         self.addCleanup(quiet.__exit__, None, None, None)
@@ -2246,7 +2256,7 @@ class TwoAWindow(unittest.TestCase):
         self.assertEqual(self.calls, [])
 
     def test_a_lease_taken_over_or_expired_before_the_write_sends_nothing(self):
-        other = self.holder.replace("abcdefabcdef", "123456123456")  # another window, same installation
+        other = self.holder.replace("abcdefabcdef", "abcdefab3456")  # another window, same installation and workstation
         for then in ((other, self.end + 30), (self.holder, time.time() - 1)):
             for argv in self.WRITES:
                 self.lease = SeqLease(self.holder, self.end + 30, then)
@@ -2308,7 +2318,7 @@ class TwoAWindow(unittest.TestCase):
 
     def test_a_previous_windows_agent_is_still_this_tools(self):
         # The database decides, not the window: an agent added in an earlier window (B2 restores across two) counts.
-        self.lease.holder = bound_holder(self.end + self.w.CLEANUP_S).replace("abcdefabcdef", "0f0f0f0f0f0f")
+        self.lease.holder = bound_holder(self.end + self.w.CLEANUP_S).replace("abcdefabcdef", "abcdefab0f0f")
         self.assertEqual(self.main("captures", W1), 0)
         self.assertEqual(self.main("add", "ailab-k8s-4", "--slot", "2", "--restore-from", W1), 0)
         self.assertEqual([c[0] for c in self.calls], ["captures", "add-agent"])
@@ -2660,6 +2670,155 @@ class TwoAWindow(unittest.TestCase):
         for t in threads:
             t.join(30)
         self.assertEqual(self.w.pending_captures(), dict(pairs))
+
+    def other_workstation(self):
+        """Workstation B: its own state directory and workstation id (WS_B), its own docker inventory (none runs), and
+        the SAME Lease as this test's workstation A. Anything B would do past a refusal is recorded in b_events."""
+        d = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, d, True)
+        Path(d, "workstation-id").write_text(WS_B + "\n")
+        b = load("relay_e2e_window_2a_ws_b", ROOT / "scripts" / "relay-e2e-window.py")
+        self.b_events = ev = []
+        b.STATE_DIR = Path(d)
+        b.call_containers = lambda: ev.append(("docker ps",)) or []
+        b.run = lambda args, *a, **k: ev.append(("run", args[:2])) or b""
+        b.lease_tools = lambda: (None, None)
+        b.Lease = lambda *_: self.lease
+        b.LOCK_POLL_S = 0.01
+        for name in ("preflight", "admin_creds", "grant", "revoke", "end_sso", "undone_agents", "worker_rows",
+                     "archive_rows", "pin_rows", "call", "counts", "role_of", "admin_edited_slots",
+                     "admin_manual_pins"):
+            setattr(b, name, lambda *a, _n=name, **k: (_ for _ in ()).throw(AssertionError(f"B ran {_n}")))
+        return b
+
+    def test_a_second_workstation_never_reads_past_or_takes_a_live_windows_lease(self):
+        b = self.other_workstation()
+        entered, release, rcs, sent = threading.Event(), threading.Event(), [], []
+
+        def paused(op):  # A's write container: A passed its final host check (still_bound), the write is next
+            entered.set()
+            release.wait(10)
+            sent.append((time.time(), int(self.arg(op, "--until"))))
+            return self.captured(op)
+        self.answers["capture-now"] = paused
+        t = threading.Thread(target=lambda: rcs.append(self.main("capture-now", W1)))
+        t.start()
+        self.addCleanup(t.join, 10)  # (LIFO: released first) a failed assertion leaves no thread behind
+        self.addCleanup(release.set)
+        self.assertTrue(entered.wait(10))
+        before = (self.lease.holder, self.lease.exp, self.lease.taken)
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(b.close_window(), 7)  # refused before anything: no docker, no revoke, no take
+            self.assertEqual(b.open_window("0.24.0", 30, add=False), 7)
+            self.assertEqual(b.revise_in_window("ailab-k8s-4", "current", "0.24.0", None, True), 7)
+            for argv in self.WRITES + self.READS:
+                self.assertEqual(b.main(["w", *argv]), 7, argv)
+        self.assertEqual((self.lease.holder, self.lease.exp, self.lease.taken), before)  # the Lease untouched
+        self.assertEqual([e for e in self.b_events if e != ("docker ps",)], [])  # B sent and took nothing
+        self.assertIn("workstation abcdefab, not this workstation (12345678)", err.getvalue())
+        release.set()
+        t.join(10)
+        self.assertEqual(rcs, [0])  # A's write went through
+        (at, until), = sent
+        self.assertLess(at, until)  # within its deadline
+        self.assertLessEqual(until, self.end - self.w.WRITE_MARGIN_S + 1)
+        self.assertEqual(self.w.pending_captures(), {})
+
+    def test_another_workstations_or_an_untagged_holder_is_refused_even_expired(self):
+        b = self.other_workstation()
+        w = self.w
+        w.drain_calls = lambda *a, **k: self.fail("drain before the Lease check")
+        w.preflight = lambda *a: self.fail("preflight past a foreign holder")
+        untagged = (f"window-abcdefabcdef-{int(self.end + w.CLEANUP_S)}",  # an older tool's, bound to nothing
+                    f"window-cc741145-{int(self.end + w.CLEANUP_S)}", f"close-abcdef-{int(self.end)}")
+        cases = [(b, self.holder), (b, close_holder(self.end)),  # A's, seen from B
+                 (w, bound_holder(self.end + w.CLEANUP_S).replace("abcdefab", "12345678")),  # B's, seen from A
+                 (w, close_holder(self.end, "12345678"))] + [(m, h) for h in untagged for m in (w, b)]
+        for m, holder in cases:
+            for exp in (self.end + 30, time.time() - 5):  # live, and expired
+                self.lease = FakeLease(holder, exp)
+                with redirect_stderr(io.StringIO()) as err:
+                    self.assertEqual(m.close_window(), 7, (holder, exp))
+                    self.assertEqual(m.open_window("0.24.0", 30, add=False), 7, (holder, exp))
+                    self.assertEqual(m.main(["w", "pin", W1, A2]), 7, (holder, exp))
+                self.assertEqual((self.lease.holder, self.lease.taken), (holder, None), (holder, exp))
+                self.assertIn(f"kubectl --context admin@ai -n relay delete lease {w.LEASE}", err.getvalue())
+        self.assertEqual(self.calls, [])
+
+    def test_this_workstations_holders_carry_its_tag(self):
+        w = self.w
+        for name in ("grant", "revoke"):
+            setattr(w, name, lambda *a, **k: None)
+        w.counts = w.role_of = lambda *a: ""
+        w.preflight = lambda *a: {}
+        self.lease = FakeLease("", 0)
+        self.assertEqual(w.open_window("0.24.0", 30, add=False), 0)
+        opened = self.lease.holder
+        self.assertRegex(opened, r"^window-cc741145-abcdefab[0-9a-f]{4}-\d+$")
+        self.assertEqual((w.holder_workstation(opened), w.holder_cluster(opened)), ("abcdefab", "ailab-k8s-4"))
+        self.lease.holder, self.lease.exp = "reaper-pod", time.time() - 5  # the reaper's, expired: not foreign
+        w.undone_agents = w.admin_edited_slots = w.admin_manual_pins = lambda: []
+        w.end_sso = lambda uid: None
+        w.revoke = lambda s: w.REVOKED
+        self.assertEqual(w.close_window(), 0)
+        self.assertRegex(self.lease.taken[0], r"^close-abcdefab[0-9a-f]{4}-\d+$")
+
+    def test_the_lease_take_itself_never_takes_another_workstations_holder(self):
+        w = load("relay_e2e_window_take", ROOT / "scripts" / "relay-e2e-window.py")  # the real Lease class
+
+        class Ros:
+            def __init__(self, holder):
+                self.cur = {"metadata": {"resourceVersion": "7"}, "h": holder}
+
+            def _lease_get(self, o):
+                return self.cur
+
+            def _lease_holder(self, cur):
+                return cur["h"]
+
+            def _lease_exp(self, cur):
+                return time.time() - 5
+
+            def _lease_expired(self, cur, now):
+                return True
+
+            def _lease_doc(self, *a):
+                return b"{}"
+
+        class O:
+            def __init__(self):
+                self.calls = []
+
+            def kubectl(self, args, stdin=None, timeout=60):
+                self.calls.append(args[0])
+        me = bound_holder(time.time() + 2000)
+        for holder, takes in ((bound_holder(1).replace("abcdefab", "12345678"), False),
+                              (close_holder(1, "12345678"), False), ("window-abcdefabcdef-1", False),
+                              (bound_holder(1), True), (close_holder(1), True), ("reaper-pod", True)):
+            o = O()
+            w.Lease(Ros(holder), o).take(me, time.time() + 600, adopt_window=True)
+            self.assertEqual(o.calls, ["replace"] if takes else [], holder)  # an expired holder: replaced, if ours
+
+    def test_the_workstation_id_is_made_once_0600_and_fails_closed(self):
+        d = Path(tempfile.mkdtemp())
+        self.addCleanup(shutil.rmtree, d, True)
+        m = load("relay_e2e_window_wsid", ROOT / "scripts" / "relay-e2e-window.py", raw=True)
+        m.STATE_DIR = d
+        tag = m.workstation_tag()
+        raw = (d / m.WORKSTATION_FILE).read_text().strip()
+        self.assertRegex(raw, r"^[0-9a-f]{16}$")
+        self.assertEqual(tag, raw[:8])
+        if hasattr(os, "getuid"):
+            self.assertEqual(stat.S_IMODE(os.stat(d / m.WORKSTATION_FILE).st_mode), 0o600)
+        other = load("relay_e2e_window_wsid_2", ROOT / "scripts" / "relay-e2e-window.py", raw=True)
+        other.STATE_DIR = d
+        self.assertEqual(other.workstation_tag(), tag)  # the same id, every command
+        self.assertEqual(sorted(os.listdir(d)), sorted([m.LOCK_FILE, m.WORKSTATION_FILE]))  # no temp file left
+        for bad in ("", "xyz", raw.upper(), raw + "0"):
+            (d / m.WORKSTATION_FILE).write_text(bad)
+            with self.assertRaises(SystemExit):
+                m.workstation_tag()
+            self.assertEqual((d / m.WORKSTATION_FILE).read_text(), bad)  # never replaced by a new id
 
     def preview_answer(self, **kw):
         view = self.t.preview_view(hub_preview(**kw), K4, W1, A2, "native")
@@ -3045,6 +3204,24 @@ class TwoAWindow(unittest.TestCase):
         self.assertTrue(w.wait_removed(W1, 30, clock, sleep))
         self.assertEqual(reads, [10])  # and never above a read's own bound
 
+    def test_a_start_job_or_edit_with_null_columns_counts_as_someone_elses(self):
+        w = load("relay_e2e_window_nullsafe", ROOT / "scripts" / "relay-e2e-window.py")
+        sent = []
+        w.psql = lambda sql, **params: (sent.append(sql), "[]")[1]
+        w.worker_rows(W1)
+        w.admin_edited_slots()
+        rows_sql, slots_sql = sent
+        other = rows_sql[rows_sql.index("'otherStartJobs'"):rows_sql.index("'undone'")]
+        # NULL-safe: NOT IN or <> give NULL for a NULL actor_id, approved_by or installation_id, and EXISTS then
+        # skips that job; NOT EXISTS and IS DISTINCT FROM count it as another start job
+        self.assertIn("NOT EXISTS (SELECT 1 FROM a WHERE a.id = j.actor_id)", other)
+        self.assertIn("NOT EXISTS (SELECT 1 FROM a WHERE a.id = j.approved_by)", other)
+        self.assertIn("j.installation_id IS DISTINCT FROM w.installation_id", other)
+        self.assertEqual(slots_sql.count("actor_id IS DISTINCT FROM (SELECT id FROM a)"), 2)
+        for sql in (rows_sql, slots_sql):
+            self.assertNotIn("NOT IN", sql)
+            self.assertNotRegex(sql, r"actor_id <>|approved_by <>|installation_id <>")
+
     def test_the_ownership_queries_pass_values_as_separate_psql_variables(self):
         w = load("relay_e2e_window_argv", ROOT / "scripts" / "relay-e2e-window.py")
         seen = []
@@ -3180,7 +3357,7 @@ class CallContainers(unittest.TestCase):
     def test_close_goes_on_when_docker_cannot_list_or_stop_them_and_says_so(self):
         for kw in ({"ps_fails": True}, {"running": [self.LIVE], "stop_fails": True}):
             self.events.clear()
-            self.lease.holder, self.lease.exp = f"window-abc-{int(time.time() + 2000)}", time.time() + 1000
+            self.lease.holder, self.lease.exp = bound_holder(time.time() + 2000), time.time() + 1000
             self.undone = [[dict(AGENT)], []]
             self.docker(**kw)
             self.assertEqual(self.w.close_window(), 1, kw)  # its revokes end the container's authority
