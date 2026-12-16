@@ -96,8 +96,8 @@ session that is wholly this identity's -> revoke every legacy agent it added tha
 (cluster_start_jobs.actor_id), then wait until the database shows each one fully deleted -> wait until each session is
 PURGED, then enumerate once more -> reset the slots -> relay-e2e-admin to 0/0 -> Keycloak SSO ended for both -> enumerate
 a last time, read only (an interrupted Add can commit until that revoke) -> release the Lease. ONE absolute deadline,
-the Lease's end, caps everything it runs. The Lease is checked right before every grant and write; a successor that took
-it owns the roles.
+the Lease's end, caps everything it runs but that release (30 s of its own). The report is printed whatever happens. The
+Lease is checked right before every grant and write; a successor that took it owns the roles.
 
 If the workstation dies inside a window, the Lease expires at the deadline and the in-cluster reaper
 (relay/relay-e2e-reaper, every 5 min) deletes both accounts' memberships and login sessions. The agent then loses its
@@ -763,11 +763,9 @@ class Lease:
         except BaseException:  # noqa: BLE001
             return False
 
-    def release(self, me: str) -> None:
-        try:
-            self.ros.lease_release(self.o, me)
-        except BaseException as e:  # noqa: BLE001 - it expires on its own
-            log(f"Lease release failed ({type(e).__name__}); it expires on its own")
+    def release(self, me: str) -> bool:
+        """Whether it was released: False when it is no longer me's. A failure RAISES: close reports it."""
+        return self.ros.lease_release(self.o, me)
 
 
 # ---------------------------------------------------------------- the admin calls
@@ -1061,7 +1059,7 @@ def _uuid_s(v) -> bool:
     return _full(UUID_RE, v)
 
 
-REQUEST_KINDS = ("suspend", "stop", "delete")
+REQUEST_KINDS = ("suspend", "stop", "delete", "fence")  # fence: close's revoke-agent of a session's stuck worker
 # reserved: persisted and (about to be) printed, never sent. uncertain: dispatched, no definite answer (it survives a
 # crash: it is written BEFORE the container starts). accepted: a validated 2xx (NOT done). refused: a coded 4xx.
 # settled: the outcome the database proves. lost: proven NOT applied (R5), the only other state that allows a new id.
@@ -1083,7 +1081,7 @@ ATTEMPT_KEYS = frozenset({"n", "operationId", "name", "body", "previewSha256", "
 DISPATCH_FIELDS = ("status", "sentCount", "until", "dispatchedAt")  # what a dispatch sets, and an unsent one restores
 BODY_KEYS = frozenset({"operationId", "name", "channelId", "slot", "restoreFrom", "sessionId", "captureIntervalSeconds"})
 RESTORE_FROM_KEYS = frozenset({"workerId", "archiveId", "sha256", "acceptedOmissions", "mode"})
-REQUEST_KEY_RE = re.compile(rf"(suspend|stop)/{UUID}/{UUID}/[1-9][0-9]{{0,2}}|(delete)/{UUID}/[1-9][0-9]{{0,2}}")
+REQUEST_KEY_RE = re.compile(rf"(suspend|stop|fence)/{UUID}/{UUID}/[1-9][0-9]{{0,2}}|(delete)/{UUID}/[1-9][0-9]{{0,2}}")
 PREVIEW_KEY_RE = re.compile(rf"{UUID}/{UUID}/{UUID}")
 FINAL_KEYS = frozenset({"archiveId", "sourceWorkerId", "previewSha256"})
 # The only first responses this tool records: a 2xx acceptance, one the database proved, a coded refusal, a start job,
@@ -1246,17 +1244,15 @@ def preview_recorded(key: str, digest: str) -> bool:
 
 # ---- 2b records (state version 2): every one is written under the workstation lock, BEFORE what it describes
 def request_key(kind: str, session: str, worker_or_n, n=None) -> str:
-    """suspend/<session>/<worker>/<n> (a Suspend or a durable Stop of that worker) and delete/<session>/<n>."""
-    return f"{kind}/{session}/{worker_or_n}/{n}" if kind in ("suspend", "stop") else f"delete/{session}/{worker_or_n}"
+    """<kind>/<session>/<worker>/<n> (a Suspend, a durable Stop or a fence of that worker) and delete/<session>/<n>."""
+    return f"delete/{session}/{worker_or_n}" if kind == "delete" else f"{kind}/{session}/{worker_or_n}/{n}"
 
 
 def requests_of(session: str, kind: str | None = None) -> dict:
     """The persisted requests of one logical session (keys, records): a Suspend and a durable Stop each have their own
     chain (suspend/ and stop/): they are different endpoints with different derived ids."""
-    pre = {"suspend": ("suspend/",), "stop": ("stop/",), "delete": ("delete/",),
-           None: ("suspend/", "stop/", "delete/")}[kind]
     return {k: v for k, v in read_state()["requests"].items()
-            if k.startswith(tuple(f"{p}{session}/" for p in pre))}
+            if k.startswith(tuple(f"{p}/{session}/" for p in (REQUEST_KINDS if kind is None else (kind,))))}
 
 
 def request_reserve(key: str, kind: str, op_id: str, holder: str) -> dict:
@@ -1465,6 +1461,7 @@ def open_window(expect_release: str, minutes: int, add_delay_s: int = 120, clust
 
 CLOSE_UNTIL_MARGIN_S = 15  # every close write carries --until = the close's absolute end less this (R2)
 CLOSE_FINAL_S = 60  # the close's work steps stop this long before its end: the admin revoke and the SSO logout need it
+CLOSE_RELEASE_GRACE_S = 30  # the Lease's release, after every step: its own limit, even when the close's end has passed
 
 
 def enumerate_sessions(names: dict) -> dict:
@@ -1555,7 +1552,7 @@ def release_own_pins(names: dict, still, end: float, call_fn) -> dict:
                                 "--until", str(until), recheck=recheck)
             except (Exception, SystemExit) as e:  # noqa: BLE001 - the other pins, and the session Deletes, go on
                 log(f"{cluster}: the manual pin was not released ({failure(e)})")
-                res["failed"].append(dict(ident, why="pin-listing-failed"))
+                res["failed"].append(dict(ident, why="pin-release-failed"))
                 continue
             if changed:
                 res["skipped"].append(dict(ident, why="changed or released since listed"))
@@ -1564,24 +1561,25 @@ def release_own_pins(names: dict, still, end: float, call_fn) -> dict:
     return res
 
 
-def delete_via(sid: str, cluster: str, snap: dict, holder: str, write, until: int) -> tuple[dict, bool]:
-    """close's Delete of one session: (the record, whether this call decided it). An open record is resolved first and
-    its SAME id re-sent (R5), but not while its earlier sender may still run (sender_may_run): then nothing is sent and
-    the caller comes back at its next poll. The send is one persisted dispatch (send_request)."""
+def close_request(kind: str, sid: str, worker: str | None, args: tuple, snap: dict, holder: str, write,
+                  until: int) -> tuple[dict, bool]:
+    """close's Delete of one session, or the fence of its stuck `worker`: (the record, whether this call decided it). An
+    open record is resolved first and its SAME id re-sent (R5), but not while its earlier sender may still run
+    (sender_may_run): then nothing is sent and the caller comes back at its next poll. The send is one persisted dispatch
+    (send_request)."""
     key = rec = None
-    open_ = [kv for kv in request_chain(sid, "delete") if kv[1]["status"] in OPEN_STATUSES]
+    open_ = [kv for kv in request_chain(sid, kind, worker) if kv[1]["status"] in OPEN_STATUSES]
     if open_:
         key, rec = open_[-1]
         rec = resolve_request(key, rec, snap)
         if rec["status"] == "lost":
             key = rec = None
     if rec is None:
-        key, rec = new_request(sid, "delete", None, holder)
+        key, rec = new_request(sid, kind, worker, holder)
     if rec["status"] == "uncertain" and sender_may_run(rec):
         return request_view(key, rec), False
     if rec["status"] in ("reserved", "uncertain"):
-        rec, _, _ = send_request(key, rec, sid, lambda op: ("session-action", cluster, sid, "--action", "delete",
-                                                            "--operation-id", op), write, until, must_print=False)
+        rec, _, _ = send_request(key, rec, sid, lambda op: (*args, "--operation-id", op), write, until, must_print=False)
     return request_view(key, rec), True
 
 
@@ -1592,7 +1590,8 @@ class SessionCloser:
     after the first scan) is dispatched and polled too, and a close with no time left for that rescan says so.
     Each session is re-validated in one snapshot right before its write. A Resuming one is given RESUME_SETTLE_S to
     settle, then is FENCED (revoke-agent on its current worker: the hub returns it to Suspended/resume_failed, where it
-    accepts a Delete), then deleted. Nothing is forced. Before each write: the Lease, the absolute deadline and the
+    accepts a Delete), then deleted. Nothing is forced. A Delete is dispatched once per state, a fence once per stuck
+    worker, each a persisted record: a poll never sends either again. Before each write: the Lease, the absolute deadline and the
     admin's role (ready); then call_fn takes the credentials, reads the session once more (recheck: ownership and
     state), checks the Lease, and starts the container. What remains is bound_call's gap. One session's failure never
     stops the others."""
@@ -1623,7 +1622,7 @@ class SessionCloser:
         snap = _snap_or_none(e["sessionId"], e["installation"])
         why = own_refusal(snap, e["installation"]) or (None if allowed(snap["session"]) else "the session moved on")
         if why:
-            e["triedState"] = None
+            e["triedState"] = e["triedFence"] = None
         return why
 
     def scan(self) -> bool:
@@ -1635,7 +1634,7 @@ class SessionCloser:
             self.ent[s["sessionId"]] = {
                 "sessionId": s["sessionId"], "cluster": s["cluster"], "installation": s["installation"],
                 "state": s["state"], "purged": False, "fenced": False, "skipped": None, "error": None, "delete": None,
-                "blockers": [], "resumingSince": None, "triedState": None}
+                "fence": None, "blockers": [], "resumingSince": None, "triedState": None, "triedFence": None}
         return bool(new)
 
     def dispatch(self) -> None:
@@ -1661,7 +1660,7 @@ class SessionCloser:
             # Out of time (or of the Lease) before the closing rescan: "nothing left" was never established.
             self.problems = [{"cluster": None, "installation": None, "sessionId": None, "why": "not-rescanned"}]
         left = [e for e in self.ent.values() if not e["purged"]]
-        shown = ("sessionId", "cluster", "state", "purged", "fenced", "skipped", "error", "delete", "blockers")
+        shown = ("sessionId", "cluster", "state", "purged", "fenced", "skipped", "error", "delete", "fence", "blockers")
         return {"sessions": [{k: e[k] for k in shown} for e in self.ent.values()],
                 "notPurged": [e["sessionId"] for e in left],
                 "fencedNotPurged": [e["sessionId"] for e in left if e["fenced"]], "problems": self.problems}
@@ -1694,21 +1693,27 @@ class SessionCloser:
         if st == "resuming":
             e["triedState"] = None  # it moved: whatever state it settles in is dispatched anew
             e["resumingSince"] = e["resumingSince"] or time.time()
-            if time.time() - e["resumingSince"] >= RESUME_SETTLE_S and not e["fenced"]:
-                wk = snap["session"].get("currentWorkerId")
-                if _uuid_s(wk) and any(w.get("id") == wk for w in snap.get("workers") or []) and self.ready():
-                    rc, _ = self.write(("revoke-agent", e["cluster"], wk, "--operation-id",
-                                        str(uuid.uuid5(NS, wk + "/revoke"))), lambda: self.recheck(
-                                            e, lambda s: (s.get("state"), s.get("currentWorkerId")) == ("resuming", wk)))
-                    e["fenced"] = rc == 0
+            wk = snap["session"].get("currentWorkerId")
+            if time.time() - e["resumingSince"] < RESUME_SETTLE_S or e["triedFence"] == wk or not _uuid_s(wk) \
+                    or not any(w.get("id") == wk for w in snap.get("workers") or []) or not self.ready():
+                return
+            e["triedFence"] = wk  # one per stuck worker per close, whatever came of it, as with the Delete below
+            e["fence"], decided = close_request(
+                "fence", sid, wk, ("revoke-agent", e["cluster"], wk), snap, self.holder, lambda args: self.write(
+                    args, lambda: self.recheck(e, lambda s: (s.get("state"), s.get("currentWorkerId")) == ("resuming", wk))),
+                self.until)
+            e["fenced"] = e["fence"]["status"] == "accepted"
+            if not decided:
+                e["triedFence"] = None
             return
         if st in ("deleting", "deleted") or e["triedState"] == st:
             return  # one dispatch per state per close: a poll never re-sends an uncertain id every few seconds
         if not self.ready():
             return
         e["triedState"] = st
-        e["delete"], decided = delete_via(
-            sid, e["cluster"], snap, self.holder, lambda args: self.write(args, lambda: self.recheck(
+        e["delete"], decided = close_request(
+            "delete", sid, None, ("session-action", e["cluster"], sid, "--action", "delete"), snap, self.holder,
+            lambda args: self.write(args, lambda: self.recheck(
                 e, lambda s: s.get("state") not in ("resuming", "deleting", "deleted"))), self.until)
         if not decided:
             e["triedState"] = None
@@ -1772,8 +1777,32 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None, release
 
 
 def _close_held(lease: Lease, me: str, end: float, rc: int, release_pins: bool) -> int:
-    """close_window's steps, once it holds the Lease (as `me`, until `end`), all under the deadline `end`."""
-    report: dict = {"holder": me}
+    """close_window's steps, once it holds the Lease (as `me`, until `end`), then the Lease's release. The report is
+    printed WHATEVER happens, with what is known so far: it names what the close leaves behind. The release has a short
+    limit of its own, because the steps may use all the time there is; the Lease is past its end then, and the release
+    is conditional on still being its holder."""
+    report: dict = {"holder": me, "leaseReleased": False}
+    try:
+        rc = _close_steps(lease, me, end, rc, release_pins, report)
+        try:
+            with deadline(time.time() + CLOSE_RELEASE_GRACE_S):
+                report["leaseReleased"] = lease.release(me) is True
+        except (Exception, SystemExit) as e:  # noqa: BLE001 - reported, and it expires on its own
+            log(f"the Lease release failed ({failure(e)}); it expires on its own")
+        if not report["leaseReleased"]:
+            rc = rc or 1
+    except BaseException as e:  # noqa: BLE001 - Ctrl-C between two steps, or a bug: the report says it is not complete
+        report["aborted"] = type(e).__name__
+        raise
+    finally:
+        emit(report)
+        if rc == 3 or "aborted" in report and report.get("admin") != REVOKED:
+            log("REVOKE NOT CONFIRMED: run `relay-e2e-window.py revoke` NOW")
+    return rc
+
+
+def _close_steps(lease: Lease, me: str, end: float, rc: int, release_pins: bool, report: dict) -> int:
+    """Every step of a close, all under the deadline `end`; each writes what it found into `report` at once."""
     work_end = end - CLOSE_FINAL_S  # R2: the work steps end here; the revokes keep the rest of the close
     until_close = int(end - CLOSE_UNTIL_MARGIN_S)  # R2: and every write carries this --until
     names = {v: k for k, v in INSTALLATIONS.items()}
@@ -2010,10 +2039,6 @@ def _close_held(lease: Lease, me: str, end: float, rc: int, release_pins: bool) 
             log(f"after the admin's revoke: {len(found['owned'])} durable session(s) are not purged "
                 f"({', '.join(s['sessionId'] for s in found['owned'])}) and {len(found['problems'])} problem(s) remain "
                 "(sessionsAfterRevoke): run `close` again")
-    lease.release(me)
-    emit(report)
-    if rc == 3:
-        log("REVOKE NOT CONFIRMED: run `relay-e2e-window.py revoke` NOW")
     return rc
 
 
@@ -3926,10 +3951,10 @@ def _n_of(key: str) -> int:
 
 
 def request_chain(session: str, kind: str, worker: str | None = None) -> list[tuple[str, dict]]:
-    """The persisted requests of one KIND for one session, oldest first; a suspend or stop chain belongs to ONE worker
-    (the session's current worker at that time): a successor worker starts its own chain at attempt 1."""
+    """The persisted requests of one KIND for one session, oldest first; a suspend, stop or fence chain belongs to ONE
+    worker (the session's current worker at that time): a successor worker starts its own chain at attempt 1."""
     items = requests_of(session, kind).items()
-    if kind in ("suspend", "stop") and worker is not None:
+    if kind != "delete" and worker is not None:
         items = [(k, v) for k, v in items if k.split("/")[2] == worker]
     return sorted(items, key=lambda kv: _n_of(kv[0]))
 
@@ -3960,7 +3985,7 @@ def applicable_refusal(kind: str, out: dict) -> str | None:
     """The code of a definite, validated refusal that applies to a `kind` request, else None."""
     st, code = _status(out), _hub_code(out)
     if out.get("sent") is True and st is not None and 400 <= st < 500 and st not in (401, 403, 408, 429) \
-            and code in REFUSAL_CODES[kind]:
+            and code in REFUSAL_CODES.get(kind, ()):  # none settles a fence: its record stays uncertain
         return code
     return None
 
@@ -4003,8 +4028,10 @@ def proven_lost(rec: dict, snap: dict | None, now: float | None = None) -> bool:
 
 def resolve_request(key: str, rec: dict, snap: dict | None, now: float | None = None) -> dict:
     """R5: settle an open record from the database, never from state movement. A journal row for our id means applied
-    (accepted); proven_lost means never applied. Only then (or after a coded refusal) may a new id be used."""
-    if rec["status"] not in ("uncertain", "reserved"):
+    (accepted); proven_lost means never applied. Only then (or after a coded refusal) may a new id be used. A fence has
+    neither evidence: the hub's session journal records no revoke, so its absence there proves nothing, and the record
+    stays as its answer left it until the session is purged (supersede). Its id is derived, so a re-send is a replay."""
+    if rec["kind"] == "fence" or rec["status"] not in ("uncertain", "reserved"):
         return rec
     if journal_has(snap, rec["operationId"]):
         return request_update(key, status="accepted", firstResponse={"accepted": True, "via": "journal"})
@@ -4039,7 +4066,7 @@ def send_request(key: str, rec: dict, session: str, args_fn, send_fn, until: flo
         # because an earlier send may have landed. A missing or null `sent` is not such evidence.
         return request_update(key, **before), rc, out
     st = _status(out)
-    if rc == 0 and out.get("sent") is True and out.get("accepted", rec["kind"] == "stop") is True and st == 200:
+    if rc == 0 and out.get("sent") is True and out.get("accepted", rec["kind"] in ("stop", "fence")) is True and st == 200:
         rec = request_update(key, status="accepted", firstResponse={"accepted": True, "status": 200})
     elif before["status"] == "reserved":
         code = applicable_refusal(rec["kind"], out)
@@ -4050,13 +4077,13 @@ def send_request(key: str, rec: dict, session: str, args_fn, send_fn, until: flo
 
 def new_request(session: str, kind: str, worker: str | None, holder: str, cluster: str | None = None) -> tuple[str, dict]:
     """The next numbered record of this kind (and worker), reserved. A durable Stop keeps the id a Stop always had,
-    derived from the window and the agent; a Suspend's and a Delete's are random. A later attempt (after a refused or
-    lost one) gets another id of the same kind."""
+    derived from the window and the agent; a fence's is the one close always gave a revoke of that agent; a Suspend's and
+    a Delete's are random. A later attempt (after a refused or lost one) gets another id of the same kind."""
     chain = request_chain(session, kind, worker)
     n = _n_of(chain[-1][0]) + 1 if chain else 1
     key = request_key(kind, session, worker, n) if kind != "delete" else request_key("delete", session, n)
     op = str(uuid.uuid5(NS, stop_seed(holder, cluster, worker) + (f"/{n}" if n > 1 else ""))) if kind == "stop" \
-        else str(uuid.uuid4())
+        else str(uuid.uuid5(NS, worker + "/revoke")) if kind == "fence" else str(uuid.uuid4())
     return key, request_reserve(key, kind, op, holder)
 
 
@@ -4341,7 +4368,9 @@ def suspend_in_window(cluster: str, session: str, wait_s: int) -> int:
     if why:
         return refuse_op(why)
     worker = snap["session"].get("currentWorkerId")
-    return run_request(win, session, "suspend", worker if _uuid_s(worker) else None, wait_s, snap)
+    if not _uuid_s(worker):  # a request is recorded for exactly one worker (request_key)
+        return refuse_op("the session names no current worker, or not a readable one: there is nothing to suspend")
+    return run_request(win, session, "suspend", worker, wait_s, snap)
 
 
 @locked()
@@ -4471,9 +4500,10 @@ def resume_in_window(cluster: str, session: str, preview: str, interval: int, ne
         if time.time() >= until:
             log("refusing, nothing sent: the window is ending")
             return 7
-        # A Delete or Suspend that may still be on its way would end the successor this Resume makes: settle it first.
+        # A Delete or Suspend that may still be on its way would end the successor this Resume makes: settle it first. (A
+        # fence would not: it only withdraws the grant of the worker it names, lifecycle.ts:645-665.)
         waiting = [k for k, r in sorted(requests_of(session).items())
-                   if resolve_request(k, r, snap)["status"] == "uncertain"]
+                   if r["kind"] != "fence" and resolve_request(k, r, snap)["status"] == "uncertain"]
         if waiting:
             return refuse_op(f"an earlier request of this session is uncertain ({', '.join(waiting)}) and could still end the "
                              "successor: only the hub's journal, or proof that it was lost, settles it (`close` deletes the "

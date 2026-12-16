@@ -858,6 +858,15 @@ class SessionOps(TwoB):
                 self.assertEqual(self.main(*argv), 2, argv)
         self.assertEqual(self.calls, [])
 
+    def test_a_session_without_a_readable_current_worker_is_not_suspended(self):
+        for worker in (None, "x"):
+            self.snaps = [mutated(running_snap(), ("session", "currentWorkerId"), worker)]
+            try:
+                rc = self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0")
+            except SystemExit as e:
+                self.fail(f"{worker}: {e}")
+            self.assertEqual((rc, self.calls, self.w.read_state()["requests"]), (2, [], {}), worker)
+
     def test_an_uncertain_suspend_is_never_cleared_or_re_sent_with_a_new_id(self):
         """Mutation 20."""
         self.answers["session-action"] = (1, {"op": "session-action", "sent": True,
@@ -1609,6 +1618,78 @@ class TwoBClose(Quiet):
         self.assertEqual(self.report["sessionsAfterRevoke"], {"owned": [], "problems": []})
         order = self.order()
         self.assertGreater(len(order) - 1 - order[::-1].index("db-candidates"), order.index("revoke-admin"))
+
+    def test_the_steps_may_use_all_the_time_and_the_release_still_has_its_own(self):
+        """The deadline passes exactly at the Lease's release: it runs, under its own limit, and the report is printed."""
+        self.snaps, lease = [purged_snap()], self.lease
+        self.db.on_read = lambda name, p: self.act(  # the last enumeration takes all that is left
+            "db-" + name, 10 ** 6 if "revoke-admin" in self.order() else 1.0)
+
+        def release(me):
+            self.act("release")  # a kubectl, under the active deadline
+            lease.released.append(me)
+            return True
+        lease.release = release
+        self.assertEqual(self.close(), 1)
+        name, limit, at, _ = self.spent[-1]
+        end = lease.taken[1]
+        self.assertEqual((name, at, limit), ("release", end, end + self.w.CLOSE_RELEASE_GRACE_S))
+        self.assertEqual((self.report["leaseReleased"], self.report["admin"]), (True, self.w.REVOKED))
+        self.assertEqual([p["why"] for p in self.report["sessionsAfterRevoke"]["problems"]], ["enumeration-failed"])
+
+    def test_the_report_is_printed_whatever_happens(self):
+        def failed(_me):
+            raise self.w.ToolFailed("relay-e2e-window: kubectl timed out after 30s")
+        for release in (failed, lambda _me: False):  # it failed; or the Lease was not this close's any more
+            self.setUp()
+            self.snaps, self.lease.release = [purged_snap()], release
+            self.assertEqual(self.w.close_window(), 1)
+            self.assertIs(self.report["leaseReleased"], False)
+            self.assertEqual((self.report["admin"], self.report["sessions"]["notPurged"]), (self.w.REVOKED, []))
+        # Ctrl-C between two steps: what is known so far, and that it is not all
+        self.setUp()
+        self.report, self.w.SessionCloser = {}, mock.Mock(side_effect=KeyboardInterrupt())
+        with self.assertRaises(KeyboardInterrupt):
+            self.w.close_window()
+        self.assertEqual([self.report.get(k) for k in ("aborted", "tester", "leaseReleased")],
+                         ["KeyboardInterrupt", self.w.REVOKED, False])
+        # the real Lease says so instead of hiding it
+        w = load("relay_e2e_window_2b_lease", ROOT / "scripts" / "relay-e2e-window.py")
+        with self.assertRaises(w.ToolFailed):
+            w.Lease(mock.Mock(lease_release=mock.Mock(side_effect=w.ToolFailed("x"))), None).release("me")
+
+    def test_a_fence_is_dispatched_once_and_journalled(self):
+        """No answer, or nothing sent: no poll of this close fences that worker again, and `status` names the record."""
+        stuck = mutated(resumed_snap(OP2), ("session", "state"), "resuming")
+        key = f"fence/{S}/{W2}/1"
+        for answer, cost, status in (((7, {"op": "revoke-agent", "sent": False, "error": "the Lease"}), 5.0, "reserved"),
+                                     ((1, {"op": "revoke-agent", "sent": None, "error": "timed out"}), 10 ** 6, "uncertain")):
+            self.setUp()
+            self.snaps, self.answers["revoke-agent"], self.costs["revoke-agent"] = [stuck], answer, cost
+            self.assertEqual(self.close(), 1)
+            self.assertEqual(len(self.calls_of("revoke-agent")), 1, status)
+            rec = self.w.read_state()["requests"][key]
+            self.assertEqual((rec["kind"], rec["status"]), ("fence", status))
+            (shown,) = self.report["sessions"]["sessions"]
+            self.assertEqual((shown["fenced"], shown["fence"]["key"], set(shown["fence"])), (False, key, REQUEST_RECORD))
+        w, psql = self.w, self.w.psql
+        w.psql = lambda sql, *a, **p: "" if "pg_proc" in sql else psql(sql, *a, **p)
+        w.run, w.counts = lambda *_a, **_k: b"{}", lambda s: {}
+        self.assertEqual(w.status(), 0)
+        self.assertEqual(self.report["uncertainRequests"], [key])
+        # a later close, long after: the SAME record and id (the hub journals no revoke, so it is never called lost)
+        self.now += 600
+        self.new_lease()
+        self.close()
+        ids = [c[c.index("--operation-id") + 1] for c in self.calls_of("revoke-agent")]
+        self.assertEqual((ids, list(w.read_state()["requests"])), ([rec["operationId"]] * 2, [key]))
+
+    def test_a_pin_release_that_raised_is_not_called_a_failed_listing(self):
+        def boom(_op):
+            raise self.w.ToolFailed("relay-e2e-window: docker could not start")
+        self.snaps, self.db.pins, self.answers["unpin"] = [purged_snap()], [dict(self.OWN_PIN)], boom
+        self.assertEqual(self.close(release_pins=True), 1)
+        self.assertEqual([p["why"] for p in self.report["sessions"]["pins"]["failed"]], ["pin-release-failed"])
 
     def test_a_delete_is_not_sent_again_beside_its_earlier_sender_finding_20(self):
         """The Delete of a killed command: this close sends nothing for it until that sender is gone, then the same id."""

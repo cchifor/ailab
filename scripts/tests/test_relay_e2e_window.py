@@ -72,6 +72,7 @@ class FakeLease:
 
     def release(self, me):
         self.released.append(me)
+        return True
 
 
 AGENT = {"workerId": "11111111-1111-4111-8111-111111111111", "name": "pw-validate-1",
