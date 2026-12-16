@@ -58,10 +58,11 @@ python scripts/relay-e2e-window.py status       # any time
 - both accounts are at 0 memberships and 0 sessions.
 
 It then takes the fenced Lease `relay-e2e-window` until the deadline, at most 45 minutes, with no
-extensions. Its holder name, `window-<installation8>-<hex>-<hard end>`, carries the installation the window
-is bound to (the first 8 hex digits of its id) and the window's hard end: the deadline plus 15 minutes for
-cleanup. `add`, `stop` and the 2a ops act only on that installation; a window an older tool opened
-(`window-<hex>-<hard end>`) is bound to none, so they refuse it: close it and open a new one. Before each step
+extensions. Its holder name, `window-<installation8>-<ws8><hex4>-<hard end>`, carries the installation the
+window is bound to (the first 8 hex digits of its id), this workstation's tag (see "One designated
+workstation" below) and the window's hard end: the deadline plus 15 minutes for cleanup. `add`, `stop` and the
+2a ops act only on that installation. A holder an older tool wrote has no workstation tag, so every command
+refuses it, `close` and `open` included; clear it by hand as that section says. Before each step
 it re-checks that it still holds the Lease. Then, in order:
 1. it makes relay-e2e-admin admin;
 2. it makes the tester operator, then waits `--add-delay-s` (default 120 s) while dev-worker-4 signs in
@@ -83,7 +84,8 @@ replaces k8s-3, pin it and move `DEFAULT_CLUSTER` in the same reviewed change.
 that runs the release's runtime and has a free slot.
 
 **close** may run at any time later, including after a crash. It takes the Lease under its own holder,
-`close-<hex>-<end>`:
+`close-<ws8><hex4>-<end>`:
+- It refuses (rc 7) a holder of another workstation, live or expired, and touches nothing.
 - From an open window it takes over, but never past that window's hard end, however often `close` runs.
 - From a free or expired Lease it holds it for at most 15 minutes.
 - It refuses (rc 7) while another close or the reaper holds the Lease. Run it again.
@@ -299,6 +301,25 @@ python scripts/relay-e2e-window.py remove <worker> [--wait-s 300]
   most 120 s, `CALL_DRAIN_S`), then runs `docker stop` on the rest, and lists them again, all before it takes the
   Lease. If docker cannot list or stop them, `close` goes on (its revokes end their authority) and exits 1 at
   least.
+- **One designated workstation.** The workstation lock is per workstation, so there is no lock between two
+  machines. Instead, windows run from ONE workstation. This holds because only this workstation has the
+  relay-e2e-admin credential (through OpenBao) and the kubeconfig that can write the Lease.
+  - On first use the tool makes a random workstation id (16 hex) in `~/.relay-e2e-window/workstation-id`, under
+    the lock, mode 0600. Do not delete or edit that file while a window is open: a new id makes this workstation's
+    own window look foreign.
+  - Every holder it writes carries the id's first 8 hex: `window-<installation8>-<ws8><hex4>-<end>` and
+    `close-<ws8><hex4>-<end>`.
+  - Every command that reads or takes the Lease refuses with rc 7, and sends and takes nothing, when the holder is a
+    window or close holder of another workstation, or an untagged one that an older tool wrote. This covers
+    `open`, `close`, `revise`, `slots`, `saved-work`, `download-archive` and every 2a op. It applies to a live
+    holder and to an expired one too.
+  - Clearing such a holder is a human step. Do it only after checking that no command runs on the other machine:
+    `kubectl --context admin@ai -n relay delete lease relay-e2e-window`.
+  - `status` shows `foreignWorkstation` and refuses nothing. The emergency `revoke` needs no Lease and is
+    unchanged.
+  - Expiry needs no second workstation. The in-cluster reaper revokes both accounts within 5 minutes of the Lease
+    expiring, and every write carries `--until` (the deadline less 60 s), so a stalled workstation's container
+    sends nothing late.
 - **The window.** Each op acts on the installation the window is bound to. `capture-now`, `captures`,
   `restore-preview`, `pin`, `unpin` and `remove` take no cluster argument; `add` and `stop` refuse any other
   cluster. The Lease is checked again right before each write, after OpenBao. The container gets `--until`: the
