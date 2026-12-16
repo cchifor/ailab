@@ -1,33 +1,25 @@
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
-# Pi-only hub input, validated with Relay v0.24.0's schema and loader.
-# Full signed release: captures preserve Pi conversations, native restore, Capture now and checkpoint controls.
-# Schema 116 -> 121 with migrations 117..121. Keep durable starts OFF.
-# Receipt deployment-images-192979.json; source 7f3b7dbcadf08816dbf77878f42649fcb8b3034f.
-# Receipt sha256 da57ab1fea0ddc1e2529c02f412dec4c95f83947f623495fd75451e9a41afb19.
-# Control-plane manifest sha256 069d68ee9d17759bf1ddc7fe4f7277c597b1c3afcdf63f16b525fad880189d8c.
-# Pi manifest sha256 c17fe4697c16d1cb97b0f6ed7a9bf797e8ff74a83362f600ef09259016238d77.
-# Runtime version 0.24.0; runtime digest fcecf23013188fa83c5042d6888627e25173567718af16f638edaac74b28af0f.
+# Pi-only hub input, validated with Relay v0.25.0's schema and loader.
+# Full signed release: durable Pi sessions (OFF) and Linux self-service connect with a code.
+# Schema 121 -> 123 with migrations 122..123. PostgreSQL >=14 is required by migration 122.
+# Receipt deployment-images-193260.json; source fef114bb59f9520cd99620ec45020d9ed5003486.
+# Pi manifest sha256 3ab7d41348ceec8dbfbdcd491a7bc76a257bbf6ebace1ac977edabf67af51b0c.
+# Runtime version 0.25.0; runtime digest c25c3bc72c23da67903f56a59a8931a6b1b874797dee53e7828c5764c3c77437.
 # rendererVersion 6; seeded instructions revision 4, read from checkout.
 # minClusterTool 0.23.0: explicit operator choice. Hub admission enforces the minimum.
-# A 0.24.0 minimum requires upgraded tools and fresh verify reports before admitting environments.
-# Policy facts require the new tool; older tools do not report them. GitOps proxy changes need pre-pull.
-# At minimum 0.23.0 the policy report is advisory: raising the minimum to 0.24.0 is what enforces it.
-# Pi capture recovery 1; Pi version 1.1.0; maximum agent lifetime 604800 s.
+# Linux connect uses the new host connector; no new cluster tool minimum is required by this flow.
 # ClusterRelease.parse, ClusterReleaseFile.parse and fileClusterRelease.current validate this file.
 # Existing environments retain their frozen definitions; pair/revise only after post-roll verification.
 # Sign worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi; canary reuses agent.
-# Forward fix preferred. Real rollback: restore the matched pre-roll database dump AND archive volume,
-# using the operator backup-set ID recorded below before merge. Follow the recovery fencing runbook.
-# Pre-roll backup-set ID (schema 116): 20261216T001505Z-657efe66-2f01-4fcd-8ba1-bf4a4b78d5e9
-# (job relay-postgres-dump-29956335, 2026-12-16 00:15Z; verified by the operator, schema 1..116).
-# The volume keeps only the newest set: after the 2026-12-17 00:15Z nightly, restore this set from
-# Velero's 2026-12-16 02:00Z daily (7-day TTL, to about 12-23) or its rclone-crypt copy.
-# Then re-pin v0.23.0 control plane sha256:0158d8c439a0860d474de4fb054f4a403c345de8e6a4589d9ef3d51407967f47
-# and v0.23.0 release file/signed images from ailab e28aeb4e (release.json blob
-# 40abc287dc28e73644278001b72ead667e516c8c, kustomization.yaml blob f2b68586dd5c07ca5e5b8ca47451fcc12d7eebf9);
-# minimum returns to 0.23.0.
-# v0.23.0 recovery gates require exactly schema 1..116 and reject schema 121.
+# Forward fix preferred. Real rollback: restore the matched pre-roll schema-121 database and archive set.
+# Record its verified backup-set ID here and in the PR before merge. Follow the recovery fencing runbook.
+# Pre-roll backup-set ID (schema 121): PENDING
+# Rollback v0.24.0 run 192979, ailab abfba92c1ad7d197e4f8a951a662b11ce1b49336.
+# Control plane registry.chifor.me/relay/control-plane@sha256:b2cb9a709b012891c3e8a6e6bda15522adadcfcf1ac4eb0e7a951fa7a1d1c3d2.
+# Only while durable starts were never activated: restore that set, verify schema 1..121, then revert the
+# whole pin together (release file, signed images, control plane, observer config, session-release-floor).
+# Never roll back an image alone: the release-floor gate fails closed on a v0.24.0 image.
 # Route/model alias canary-pi-qwen, openai-chat, access local (owner's go, 2026-12-05).
 # Pi only: one release carries one runtime and one harness (Codex later, owner 2026-12-05).
 # Name, four worker slots (+ s00), relay-gvisor worker placement and agent-pool
