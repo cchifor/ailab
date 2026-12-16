@@ -10,6 +10,11 @@ closes. The password alone grants nothing: the identity holds no membership at r
 
 OPs (the allowlist; nothing else is reachable). The installation, channel and agent name are pinned here:
     me                                  the signed-in actor (must be admin, under EXPECTED_NAME)
+    sessions CLUSTER                    GET the durable sessions (v0.25, viewer list; names as digests)
+    session-action CLUSTER SESSION --action suspend|delete --operation-id UUID --until EPOCH
+                                        ONE POST of a session Suspend or Delete; {accepted} is never "done"
+    add-agent ... --session-id S --name-kind successor --attempt K   a Resume (native restore of the session's final)
+    (revoke-agent and slot-access now also need --until: every write is bounded)
     add-agent CLUSTER --operation-id UUID --until EPOCH [--slot N] [--restore-from WORKER]
                                         POST /api/clusters/INSTALLATION/agents {AGENT_NAME, CHANNEL}, then poll the
                                         installation's start jobs (one session) until that job is running, failed

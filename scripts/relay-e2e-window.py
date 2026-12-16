@@ -95,6 +95,13 @@ command that reads or takes the Lease (open, close, revise and every op) refuses
 nothing, a window or close holder of another workstation, live or expired: clearing one is a human step. revoke (the
 emergency path) is unchanged.
 
+Acceptance 2b (Relay v0.25 durable sessions): sessions, session (read only, no lock), suspend, delete-session and
+resume take CLUSTER first, like the 2a ops, and the tool mints and persists every operation id and successor name
+(no --operation-id, no --name). Ownership is the hub database's (job first); "accepted" is never "done": only the
+database predicates (Suspended, purged, native-ready) complete a transition. `close` deletes and purges every owned
+session (and, with --release-own-manual-pins, releases the admin's own manual pins), `open` refuses while one is not
+purged. docs/runbooks/relay-e2e-window.md, "Acceptance 2b ops".
+
 Exit codes: 0 done; 1 a step failed; 2 refused before any authority; 3 revoke NOT confirmed (an account may still
 hold a role: run `revoke` NOW); 7 the Lease is held by someone else, another command holds the workstation lock, or
 a call container still runs.
