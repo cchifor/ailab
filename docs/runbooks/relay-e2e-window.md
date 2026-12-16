@@ -284,12 +284,21 @@ python scripts/relay-e2e-window.py remove <worker> [--wait-s 300]
 
 **What binds every op:**
 - **The workstation lock.** `open`, `close`, `revise`, `slot` and every op below hold one lock for their whole
-  run: `window.lock` in the private state directory (`~/.relay-e2e-window`, 0700; override it with
-  `RELAY_E2E_STATE_DIR`). It is an OS file lock (`flock` on Linux and macOS, `msvcrt.locking` on Windows), so
-  the OS releases it when the process ends, however it ends. `close` waits for it, at most 30 minutes; any other
-  command refuses at once with rc 7 and does nothing. Only this tool takes the Lease from a window, so no
-  `close` can take it over between an op's Lease check and its write. `status`, `slots`, `saved-work`,
-  `download-archive` and `revoke` (the emergency path) never take the lock.
+  run: `~/.relay-e2e-window/window.lock`. That is one fixed path per workstation user, and nothing in the
+  environment moves it. The pending captures and the recorded previews (`state.json`) live in the same directory
+  (0700), so the lock and the state never split. It is an OS file lock: `flock` on Linux and macOS;
+  `msvcrt.locking` with `LK_NBLCK` on byte 0 on Windows, which `close` retries in a bounded loop. The OS releases
+  it when the process ends, however it ends. `close` waits for it, at most 30 minutes; any other command refuses
+  at once with rc 7 and does nothing. Only this tool takes the Lease from a window, so no `close` can take it over
+  between an op's Lease check and its write. `status`, `slots`, `saved-work`, `download-archive` and `revoke`
+  (the emergency path) never take the lock.
+- **The call containers.** A killed command releases the lock, but its signed-in container can run on. So every
+  call container carries the label `ailab.relay-e2e-call=1` and the name
+  `relay-e2e-<op>-<holder>-<random>`; `docker ps --filter label=ailab.relay-e2e-call=1` lists them. `open` and
+  `revise` refuse with rc 7 while one runs, or when `docker ps` fails. `close` first waits for them to exit (at
+  most 120 s, `CALL_DRAIN_S`), then runs `docker stop` on the rest, and lists them again, all before it takes the
+  Lease. If docker cannot list or stop them, `close` goes on (its revokes end their authority) and exits 1 at
+  least.
 - **The window.** Each op acts on the installation the window is bound to. `capture-now`, `captures`,
   `restore-preview`, `pin`, `unpin` and `remove` take no cluster argument; `add` and `stop` refuse any other
   cluster. The Lease is checked again right before each write, after OpenBao. The container gets `--until`: the
@@ -304,10 +313,16 @@ python scripts/relay-e2e-window.py remove <worker> [--wait-s 300]
   counts. The owner's agents on the same cluster never count. An archive must be that worker's, on that
   installation (`agent_archives.worker_id`, `installation_id`). Anything else is refused with rc 2, and nothing
   is sent.
-- **Output.** The output contains only checked fields. Each id or path component is checked against its exact
-  format (UUIDs as UUIDs, session ids and path components against the v0.24.0 contract), and a credential-shaped
-  value (`ghp_...`, `sk-...`, a JWT, a long opaque run) is refused before any view is built: it is never printed
-  or written. A refused answer prints only `{"code": ...}`, for a code on an allowlist of the 302 codes the
+- **Output.** The output contains only checked fields. An identifier is printed only in the hub's exact format:
+  UUIDs as UUIDs, slots as `relay-<8 hex>-sNN`, a start job's failure code only from the code allowlist, and an
+  archive failure code only in its database format (`^[a-z-]{1,32}$`). A value the hub defines as opaque text is
+  never printed, only as `sha256:<first 12 hex>`: the recovery's session id and session path (their v0.24.0 format
+  is still checked), and an agent name other than this tool's own (`pw-validate-1`, `pw-web-sNN`). A Relay
+  credential (43 base64url characters) fits the session id's format, so it reaches stdout and a `--out` file
+  only as that digest. The older ops follow the same rule: `revise` (digests, image refs and release versions in
+  their contract formats), `slots` (slot names, modes, and hosts in the egress host format; any other host prints
+  as `malformed`), `saved-work` (worker and archive ids as UUIDs, names as above) and `me` (this account's own
+  name; any other as its digest). A refused answer prints only `{"code": ...}`, for a code on an allowlist of the 302 codes the
   v0.24.0 server source sends (every op, `revise`, `saved-work` and `download-archive` included). Any other
   answer prints `{"code": "unknown", "status": N}`. No hub text is printed: no message, details, URL, token,
   file contents or user ids. Sign-in, sign-out and exception text is printed with URLs and credentials withheld,
@@ -315,8 +330,9 @@ python scripts/relay-e2e-window.py remove <worker> [--wait-s 300]
   stderr, only the call tool's own argument refusals are forwarded; other lines are counted and withheld. A
   failed subprocess (psql, kubectl, bao) is reported by its name and exit code only, never its stderr.
 - **No blind retries.** A write that got no definite answer is reported as ambiguous. That covers a timeout, a
-  408, an uncoded 429, a 5xx, a 2xx that does not validate or names another object, an uncoded refusal, and no
-  answer at all. Query before you run it again; each op says how below.
+  408, an uncoded 429, a 5xx, a 2xx that does not validate or names another object, an uncoded refusal, an
+  answer whose sign-out is unconfirmed (rc 4), and no answer at all. Query before you run it again; each op says
+  how below.
 
 **The ops:**
 - `add --capture-interval-s N` sets `captureIntervalSeconds`: 900..2147483647 s, default 1800
@@ -334,12 +350,18 @@ python scripts/relay-e2e-window.py remove <worker> [--wait-s 300]
   if it is this worker's on-demand capture, the hub answers that capture's outcome and creates nothing
   (`agent-archives/admin.ts:51-56`). `queueCapture` checks the id again inside its transaction
   (`controls.ts:69-82`), and every refusal comes before its INSERT (`controls.ts:125`).
-- So when a capture-now of a worker is still pending, the next `capture-now <worker>` re-sends THAT id
-  (`"resend": true`), never a new one. It creates the capture if the first request never arrived, and answers it
-  if it did.
-- The pending id clears only on a validated 2xx that names it, or on a refusal that proves the capture does not
+- So when a capture-now of a worker is still pending, the next `capture-now <worker>` first QUERIES that id with
+  the single-capture GET (`admin.ts:579`, read only). If the hub answers it, with a known outcome, the id clears
+  and nothing is sent (`"resolved": true`). A 404 proves it absent, because the GET answers 404 for a missing
+  capture (`admin.ts:586-587`). If the query proves it absent, or is itself ambiguous (a timeout, 408, 429, 5xx, a
+  malformed answer), the same id is re-sent (`"resend": true`), never a new one. It creates the capture if the
+  first request never arrived, and answers it if it did. Any other refused query (401, 403, 400) sends nothing,
+  and the id stays pending (rc 1).
+- The pending id clears only on a validated answer that names it, or on a refusal that proves the capture does not
   exist: 409 `capture_not_running`, `capture_unsupported`, `capture_ending` or `capture_busy`, all thrown after the
-  id's lookup.
+  id's lookup. A validated answer is rc 0, a 2xx, and that id with a known `outcome`. The POST and the GET share
+  this one check. A matching id with a missing or unknown `outcome` is a failure (nonzero rc). An rc 4 (the
+  answer arrived, the sign-out is unconfirmed) does not clear it either.
 - For a fresh id, a coded refusal before the lookup also clears it: 429 `rate_limited`, 401, 403, or 400
   `REQUEST_FAILED`. For a re-sent id it does not, because the worker mutex's 429 `rate_limited`
   (`agent-archives/store.ts:123`) comes before the lookup.
@@ -347,17 +369,21 @@ python scripts/relay-e2e-window.py remove <worker> [--wait-s 300]
   never arrived (it may still be in flight), so the id stays pending (`"pending": true`, rc 1). With a row, the
   hub's outcome and the row's state, size and digest are printed, and the hub's validated answer for that id
   clears it.
+- An earlier draft of this tool kept pending ids in `pending-captures.json`. That draft never ran live. If the
+  file exists, every command that reads the state refuses with a message, and the file is not imported. Note any
+  id it names, delete it, then query each id with `captures <worker> --archive <id>`.
 - `captures` reads `GET .../captures` (`admin.ts:592`): the latest capture time, whether a final capture is
   confirmed, the runtime's capability and interval, whether it runs, and the latest on-demand request. With
   `--archive` it reads one on-demand capture's outcome (`admin.ts:579`).
 - `restore-preview` reads `GET /api/clusters/environments/<installation>/agents/<worker>/restore-preview?archiveId=`
   (`admin.ts:662`). It prints, and writes to a NEW file (mode 0600), the installation and worker ids, the
   archive, the mode and the complete v0.24.0 selection: `archiveId`, `sha256`, `capturedAt`, `bytes`, the
-  omissions (counts and withheld-corrupt ordinals), the recovery (Pi version, session path and id, capture kind)
-  and `usable` (`packages/contracts/worker-restore.ts:31`). It also has `acceptedOmissions`, `nativeCompatible`,
+  omissions (counts and withheld-corrupt ordinals), the recovery (Pi version, the session path's and session id's
+  `sha256:` digests, capture kind) and `usable` (`packages/contracts/worker-restore.ts:31`). It also has `acceptedOmissions`, `nativeCompatible`,
   `prepares`, `piVersion` and `blocking`. `blocking` lists `no_selection`, `selection_malformed`,
   `archive_mismatch`, `omissions_digest_missing`, `not_prepared` or `native_incompatible`. The workstation
-  rebuilds that view from the container's answer and prints or writes only its own rebuild. A blocked
+  rebuilds that view from the container's answer and prints or writes only its own rebuild (a selection the
+  container dropped as malformed stays `selection_malformed`, not `no_selection`). A blocked
   selection, or one that is not of its shape, writes no file (rc 1). When it writes the file, it records the
   file's sha256 in `state.json`, under the lock, for that installation, worker and archive (the last 16 per
   archive).
