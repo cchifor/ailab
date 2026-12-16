@@ -26,6 +26,7 @@ kind: Component
 # whole pin together (release file, signed images, control plane, observer config, session-release-floor).
 # Never edit migration rows, down-migrate or falsify the candidate schema.
 # Never roll back an image alone: the release-floor gate fails closed on a v0.24.0 image.
+# After activation: set RELAY_DURABLE_STARTS to 0 and roll forward on v0.25.x; never restore the 121 set then.
 # Route/model alias canary-pi-qwen, openai-chat, access local (owner's go, 2026-12-05).
 # Pi only: one release carries one runtime and one harness (Codex later, owner 2026-12-05).
 # Name, four worker slots (+ s00), relay-gvisor worker placement and agent-pool

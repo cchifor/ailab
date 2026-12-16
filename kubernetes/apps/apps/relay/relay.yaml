@@ -142,6 +142,7 @@ spec:
       # Control plane sha256:b2cb9a709b012891c3e8a6e6bda15522adadcfcf1ac4eb0e7a951fa7a1d1c3d2.
       # Only while durable starts were never activated: stop the hub, suspend Flux, restore that set, verify 1..121,
       # then revert this whole pin incl. session-release-floor and observer config. Never roll back the image alone: the gate fails closed.
+      # After activation: set RELAY_DURABLE_STARTS to 0 and roll forward on v0.25.x; never restore the 121 set then.
       # Stop if schema is not exactly 1..121. Never down-migrate, edit rows or falsify candidate schema.
       # Rollback from v0.24.0: prefer a forward fix. Image-only rollback is not supported on schema 121.
       # Restore the operator's matched pre-roll database dump AND archive volume, taken immediately before
