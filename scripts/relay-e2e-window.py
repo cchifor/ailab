@@ -4432,7 +4432,10 @@ def session_in_window(cluster: str, session: str | None, worker: str | None, wai
         return True, None
     reached = None
     if wait_for:
-        ok, got, waited, t = wait_session(session, win.installation, tag, wait_s, cap_epoch=win.deadline)
+        ok, t = tag(snap)  # the first read decides it when it can: with --wait-s 0 it is the only one
+        got, waited = snap, 0.0
+        if not ok and wait_s > 0:
+            ok, got, waited, t = wait_session(session, win.installation, tag, wait_s, cap_epoch=win.deadline)
         if t == NOT_OURS:  # nothing of the session is printed any more, not even what was ours before
             out.update(owned=False, ownRefusal="it is no longer wholly relay-e2e-admin's", waitFor=wait_for, reached=False,
                        waitedS=round(waited, 1))
@@ -4931,8 +4934,8 @@ def main(argv: list[str]) -> int:
                                                     "SESSION, the worker whose session is looked up")
     pse.add_argument("--wait-for", choices=SESSION_WAIT_FOR, default=None,
                      help="deleted waits for the PURGE, never for the state alone")
-    pse.add_argument("--wait-s", type=int, default=300)
-    psu = sub.add_parser("suspend", help="Suspend a running session (accepted is not done: waits for the database's "
+    pse.add_argument("--wait-s", type=int, default=300, help="0..900, default 300; 0: decided by the first read alone")
+    psu =sub.add_parser("suspend", help="Suspend a running session (accepted is not done: waits for the database's "
                                          "Suspended)")
     psu.add_argument("cluster", choices=sorted(INSTALLATIONS))
     psu.add_argument("session")

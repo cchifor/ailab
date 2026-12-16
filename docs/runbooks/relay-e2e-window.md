@@ -526,7 +526,7 @@ statement is read-only and selects no secret.
 - `session CLUSTER SESSION [--worker W] [--wait-for suspended|running|native-ready|deleted --wait-s N]` is read only,
   takes no lock, and prints every predicate from ONE snapshot (`suspended`/`suspendedWhyNot`, `purged`/`purgeWhyNot`,
   `blockers`, the complete attempts and requests). `--wait-for deleted` waits for the purge. A bounded wait: a read
-  that arrives after the bound counts as a timeout. Every poll checks ownership again: once the session is no longer
+  that arrives after the bound counts as a timeout, and `--wait-s 0` is decided by the first read alone. Every poll checks ownership again: once the session is no longer
   wholly ours, the wait stops (rc 1, `owned: false`) and prints nothing more of it. The waits of `suspend`, `stop`,
   `delete-session` and `resume` do the same (`outcome: not-ours`): their output then holds our own request only.
 - `session CLUSTER --worker WORKER` looks the worker's session up. `lookup` is its linkage: `logicalSessionId`, each

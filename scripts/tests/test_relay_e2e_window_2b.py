@@ -1317,6 +1317,17 @@ class SessionOps(TwoB):
         self.snaps = [suspended_snap()]
         self.assertEqual(self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0"), 0)
 
+    def test_a_zero_wait_of_a_write_is_one_read_after_it(self):
+        for argv, first, done in ((("suspend", "ailab-k8s-4", S), running_snap(), suspended_snap()),
+                                  (("stop", "ailab-k8s-4", W1), running_snap(), suspended_snap()),
+                                  (("delete-session", "ailab-k8s-4", S), suspended_snap(), purged_snap())):
+            for then, later, rc in ((done, first, 0), (first, done, 1)):
+                self.setUp()
+                self.snaps = sending(first, then, later)
+                self.assertEqual(self.main(*argv, "--wait-s", "0"), rc, (argv[0], rc))
+                self.assertOutput(argv[0], sent=True, accepted=True, done=rc == 0)
+                self.assertEqual(self.reads, 3, (argv[0], rc))  # the decision, the recheck, and exactly one after it
+
     def test_a_request_output_is_the_complete_record_and_the_accounting_finding_16(self):
         self.snaps = [running_snap(), running_snap(), suspended_snap()]
         self.assertEqual(self.main("suspend", "ailab-k8s-4", S, "--wait-s", "5"), 0)
@@ -2024,6 +2035,17 @@ class SessionsAndSession(TwoB):
         self.assertEqual(self.main(*ready), 1)
         self.assertOutput("session", waitFor="native-ready", reached=False, attempts=[])
 
+    def test_a_zero_wait_is_decided_by_the_first_read(self):
+        """`--wait-s 0` asks whether it is there now: from the one snapshot that every other fact of the answer is from."""
+        for want, there, not_there in (("suspended", suspended_snap(), running_snap()),
+                                       ("running", running_snap(), suspended_snap()),
+                                       ("deleted", purged_snap(), mutated(purged_snap(), ("purge", "livePins"), 1))):
+            for snap, later, reached in ((there, not_there, True), (not_there, there, False)):
+                self.snaps, n = [snap, later], self.reads
+                rc = self.main("session", "ailab-k8s-4", S, "--wait-for", want, "--wait-s", "0")
+                self.assertEqual((rc, self.reads - n), (0 if reached else 1, 1), (want, reached))
+                self.assertOutput("session", waitFor=want, reached=reached, waitedS=0.0)
+
     def test_a_wait_never_outlives_its_bound(self):
         self.snaps = [running_snap()]
         t0 = time.monotonic()
@@ -2222,13 +2244,21 @@ class Resume(ResumeCase):
         self.assertEqual(set(out["accounting"]), ACCOUNTING)
         self.assertEqual(self.attempts()[0]["status"], "ready")
         # `session --wait-for native-ready` decides it for that same attempt
-        wait = ("session", "ailab-k8s-4", S, "--wait-s", "1", "--wait-for", "native-ready")
-        self.assertEqual(self.main(*wait), 0)
-        self.assertOutput("session", waitFor="native-ready", reached=True, nativeReady={"ready": True, "whyNot": None})
-        self.snaps = [mutated(resumed_snap(seq[0]), ("restores", 0, "nativeState"), "preparing")]
-        self.assertEqual(self.main(*wait), 1)
-        self.assertOutput("session", waitFor="native-ready", reached=False,
-                          nativeReady={"ready": False, "whyNot": "native state preparing"})
+        for wait_s in ("0", "1"):
+            wait = ("session", "ailab-k8s-4", S, "--wait-s", wait_s, "--wait-for", "native-ready")
+            self.snaps = [resumed_snap(seq[0])]
+            self.assertEqual(self.main(*wait), 0, wait_s)
+            self.assertOutput("session", waitFor="native-ready", reached=True, nativeReady={"ready": True, "whyNot": None})
+            self.snaps = [mutated(resumed_snap(seq[0]), ("restores", 0, "nativeState"), "preparing")]
+            self.assertEqual(self.main(*wait), 1, wait_s)
+            self.assertOutput("session", waitFor="native-ready", reached=False,
+                              nativeReady={"ready": False, "whyNot": "native state preparing"})
+
+    def test_a_resume_with_two_zero_waits_reads_once_for_each_after_it(self):
+        self.after_send(resumed_snap)
+        self.assertEqual(self.resume(wait="0", ready="0"), 0)
+        self.assertOutput("resume", done=True, outcome="ready", jobState="running", nativeState="native-ready")
+        self.assertEqual(self.reads, 4)  # the decision, the recheck, the start job running, native-ready
 
     def test_a_failed_attempt_is_reported_and_needs_new_attempt(self):
         self.after_send(lambda op: mutated(resumed_snap(op), ("jobs", 1, "state"), "failed"))
