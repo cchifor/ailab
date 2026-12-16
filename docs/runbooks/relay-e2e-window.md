@@ -594,7 +594,7 @@ records, and its next write drops them without a word: do not run one while `sta
 | `accepted` | the hub accepted it, by its answer, its journal or a start job | only polls |
 | `refused` | its first dispatch got a coded refusal that this request's own handler throws | a new id |
 | `lost` | proven never applied | a new id |
-| `settled` (a resume: `ready` or `failed`) | the database shows the outcome | nothing, or a new request |
+| `settled` (a resume: `ready` or `failed`) | the database shows the outcome. With `sentCount` 0 it was not this request: a Delete that was never sent, of a session someone else purged | nothing, or a new request |
 
 - A re-send is safe: the hub answers an id it already has as a replay (`session-lifecycle.ts:178-190`).
 - **The earlier sender is gone** once its dispatch is more than 210 s old (its container's 180 s limit plus the client's

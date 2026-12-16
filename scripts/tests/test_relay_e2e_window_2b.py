@@ -503,11 +503,15 @@ class Predicates(Quiet):
             self.assertEqual(w.deletion_cause(snap), "unknown", name)
         for snap in (None, suspended_snap(), running_snap()):
             self.assertIsNone(w.deletion_cause(snap))
-        for status in w.REQUEST_STATUSES:  # any Delete record of ours taints it, even one that was never sent
+        sent, yes = {"until": 2, "dispatchedAt": 1, "sentCount": 1}, {"firstResponse": {"accepted": True, "status": 200}}
+        records = {"reserved": {}, "uncertain": sent, "accepted": {**sent, **yes}, "settled": {**sent, **yes}, "lost": sent,
+                   "refused": {**sent, "firstResponse": {"status": 409, "code": "resume_in_progress"}}}
+        self.assertEqual(set(records), set(w.REQUEST_STATUSES))
+        for status, fields in [*records.items(), ("settled", {})]:
+            # any Delete record of ours taints it, even one that was never sent (reserved, or settled by another's purge)
             w.update_state(lambda d: d["requests"].clear())
             w.request_reserve(f"delete/{REF}/1", "delete", OP2, HOLDER)
-            if status != "reserved":
-                w.request_update(f"delete/{REF}/1", status=status, until=2, dispatchedAt=1)
+            w.request_update(f"delete/{REF}/1", status=status, **fields)
             self.assertEqual(w.deletion_cause(expired), "unknown", status)
         w.update_state(lambda d: d["requests"].clear())
         w.request_reserve(f"delete/{K4}/{S2}/1", "delete", OP2, HOLDER)  # another session's does not
@@ -1739,6 +1743,42 @@ class SessionOps(TwoB):
         self.assertEqual((s["status"], s["superseded"]), ("uncertain", True))  # its own status stays honest
         self.assertEqual((d["status"], d["superseded"]), ("settled", False))
 
+    def test_a_delete_that_was_never_sent_is_settled_when_someone_else_purged_the_session(self):
+        """The one settled record with no dispatch and no answer: the sign-in failed, then an administrator's Delete (or
+        the grace) purged the session. `settled` says that the outcome is there, not whose it is: sentCount 0 does."""
+        self.answers["session-action"] = (2, {"op": "session-action", "sent": False, "error": "login-failed"})
+        self.snaps = [suspended_snap()]
+        self.assertEqual(self.main("delete-session", "ailab-k8s-4", S, "--wait-s", "0"), 2)
+        rec = self.record(f"delete/{REF}/1")
+        self.assertEqual(rec["status"], "reserved")
+        self.snaps = [purged_snap()]
+        self.assertEqual(self.main("delete-session", "ailab-k8s-4", S, "--wait-s", "0"), 0)
+        self.assertOutput("delete-session", done=True, sent=False, accepted=None, request=None, deletionCause="unknown")
+        now = self.record(f"delete/{REF}/1")
+        self.assertEqual(now, dict(rec, status="settled", settledAt=now["settledAt"]))
+        self.assertEqual((now["sentCount"], now["until"], now["dispatchedAt"], now["firstResponse"]), (0, None, None, None))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_stop_in_the_journal_is_applied_though_this_state_file_never_sent_it(self):
+        """A Stop's id is derived from the window and the agent: one that was sent before the state file was lost is in the
+        journal under the very id of the new reservation."""
+        stop = ("stop", "ailab-k8s-4", W1, "--wait-s", "0")
+        self.main(*stop)
+        key, op = f"stop/{REF}/{W1}/1", self.arg(self.calls[0], "--operation-id")
+        Path(self.state, self.w.STATE_FILE).unlink()
+        self.answers["stop-agent"] = (2, {"op": "stop-agent", "sent": False, "error": "login-failed"})
+        self.main(*stop)
+        self.assertEqual((self.record(key)["status"], self.record(key)["operationId"]), ("reserved", op))
+        row = {"operationId": op, "action": "suspend", "byAdmin": True, "createdAt": T0}
+        self.snaps = [mutated(running_snap(journal=[row]), ("session", "state"), "suspending")]
+        self.main(*stop)
+        rec = self.record(key)
+        self.assertEqual((rec["status"], rec["firstResponse"], rec["sentCount"], rec["dispatchedAt"]),
+                         ("accepted", {"accepted": True, "via": "journal"}, 0, None))
+        self.snaps = [suspended_snap(journal=[row])]
+        self.assertEqual(self.main(*stop), 0)
+        self.assertEqual((self.record(key)["status"], len(self.calls)), ("settled", 2))
+
     def test_an_absent_session_is_never_deleted(self):
         self.snaps = [None]
         self.assertEqual(self.main("delete-session", "ailab-k8s-4", S, "--wait-s", "0"), 2)
@@ -2952,6 +2992,55 @@ class State(Quiet):
                     f"suspend/{REF}/{W1}/1\n", SECRET):
             self.rejected(dict(good, requests={key: good["requests"][self.KEY]}), key)
 
+    def test_a_status_has_the_dispatch_and_the_answer_it_is_written_with(self):
+        """No path of the tool writes the first list: a record that claims an outcome without the dispatch or the answer it
+        would rest on. The second is what the tool does write, never-sent records included."""
+        good, unsent = self.full_state(), {"until": None, "dispatchedAt": None, "sentCount": 0}
+        yes, code = {"accepted": True, "status": 200}, {"status": 409, "code": "session_state_conflict"}
+        journal, job = {"accepted": True, "via": "journal"}, {"accepted": True, "via": "job"}
+
+        def state(at, fields):
+            s = copy.deepcopy(good)
+            cur = s
+            for k in at:
+                cur = cur[k]
+            cur.update(fields)
+            return s
+        request, attempt = ("requests", self.KEY), ("resumes", REF, "attempts", 0)
+        bad = [(at, {"status": status, "firstResponse": first, **more})
+               for at, ended in ((request, "settled"), (attempt, "ready")) for status, first, more in (
+                   (ended, yes, {"dispatchedAt": None}), ("accepted", yes, {"dispatchedAt": None}),
+                   (ended, yes, unsent), ("accepted", yes, unsent), ("refused", code, unsent),
+                   (ended, yes, {**unsent, "sentCount": 1}), (ended, yes, {"sentCount": 0}),
+                   (ended, None, {}), (ended, None, unsent), ("accepted", None, {}), ("accepted", None, unsent),
+                   ("refused", None, {}), ("refused", yes, {}), ("refused", journal, {}), ("refused", None, unsent),
+                   ("uncertain", None, unsent), ("lost", None, unsent), ("reserved", None, {}), ("reserved", yes, unsent),
+                   ("reserved", journal, unsent))]
+        for at, fields in [*bad, (attempt, {"status": "failed", "firstResponse": None})]:
+            self.rejected(state(at, fields), (at, fields))
+        a_delete = dict(good, requests={f"delete/{REF}/1": dict(good["requests"][self.KEY], kind="delete")})
+        kept = [state(at, fields) for at, fields in (
+                (request, {"status": "reserved", "firstResponse": None, **unsent}), (request, {"status": "refused"}),
+                *((request, {"status": x, "firstResponse": None}) for x in ("uncertain", "lost")),
+                *((request, {"status": x, "firstResponse": yes}) for x in ("accepted", "settled")),
+                # never sent by this file's account, but the journal, or a start job, has the id: that is the proof
+                (request, {"status": "accepted", "firstResponse": journal, **unsent}),
+                (request, {"status": "settled", "firstResponse": journal, **unsent}),
+                (attempt, {"status": "accepted", "firstResponse": job, **unsent}), (attempt, {"status": "ready"}),
+                (attempt, {"status": "failed"}), (attempt, {"status": "reserved", "firstResponse": None, **unsent}),
+                (attempt, {"status": "lost", "firstResponse": {"unsent": True}, **unsent}),
+                (attempt, {"status": "accepted", "firstResponse": {"unsent": True}, **unsent}),
+                (attempt, {"status": "accepted", "firstResponse": {"status": 409, "code": "worker_limit"}}))]
+        # and a Delete whose session someone else purged: settled, with no answer, sent or not
+        kept += [mutated(a_delete, ("requests",), {k: dict(r, status="settled", firstResponse=None, **more) for k, r in
+                                                  a_delete["requests"].items()}) for more in ({}, unsent)]
+        for want in kept:
+            Path(self.dir, self.w.STATE_FILE).write_text(json.dumps(want))
+            try:
+                self.assertEqual(self.w.read_state(), want)
+            except SystemExit:
+                self.fail(f"refused: {want['requests']} {want['resumes']}")
+
     def test_a_record_that_does_not_validate_is_never_written(self):
         w = self.w
         w.request_reserve(self.KEY, "suspend", OP1, HOLDER)
@@ -3946,7 +4035,7 @@ class OpenAndStatus(TwoB):
         w = self.w
         for k in (f"suspend/{REF}/{W1}/1", f"delete/{K4}/{S2}/1"):
             w.request_reserve(k, k.split("/")[0], OP1, HOLDER)
-            w.request_update(k, status="uncertain", until=2, dispatchedAt=1)
+            w.request_update(k, status="uncertain", until=2, dispatchedAt=1, sentCount=1)
         self.db.sessions = {}
         self.assertEqual(w.status(), 0)
         self.assertEqual(self.emitted[-1]["uncertainRequests"], [f"delete/{K4}/{S2}/1", f"suspend/{REF}/{W1}/1"])

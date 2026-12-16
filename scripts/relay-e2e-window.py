@@ -1162,9 +1162,17 @@ def _request_ok(key: str, r) -> bool:
 
 
 def _dispatch_ok(r: dict) -> bool:
-    """Both times of a dispatch or neither; an uncertain record always has them (sender_may_run and `lost` need them)."""
-    return _opt(_num, r["until"]) and _opt(_num, r["dispatchedAt"]) and (r["until"] is None) == (r["dispatchedAt"] is None) \
-        and (r["status"] != "uncertain" or r["until"] is not None)
+    """The record was sent (sentCount) exactly when it has both times of a dispatch (an unsent one restores all of them:
+    DISPATCH_FIELDS), an HTTP answer needs a dispatch, and the status has the evidence the tool writes it with. Two kinds
+    of ended record were never sent: one the database alone proves (`via`: a Stop's id is derived, so a lost state file's
+    Stop can be in the journal), and a Delete whose session someone else purged (supersede settles it, with no answer)."""
+    sent, first = r["sentCount"] > 0, r["firstResponse"] or {}
+    if not (_opt(_num, r["until"]) and _opt(_num, r["dispatchedAt"])
+            and (r["until"] is not None) == (r["dispatchedAt"] is not None) == sent) or "status" in first and not sent:
+        return False
+    return {"reserved": not sent and not first, "uncertain": sent, "refused": "code" in first,
+            "lost": sent or "unsent" in first, "settled": bool(first) or r.get("kind") == "delete"}.get(
+                r["status"], bool(first))  # accepted; an attempt's ready and failed, which follow it
 
 
 def _body_ok(b, session: str, a: dict) -> bool:
