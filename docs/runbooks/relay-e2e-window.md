@@ -58,8 +58,11 @@ python scripts/relay-e2e-window.py status       # any time
 - both accounts are at 0 memberships and 0 sessions.
 
 It then takes the fenced Lease `relay-e2e-window` until the deadline, at most 45 minutes, with no
-extensions. Its holder name, `window-<hex>-<hard end>`, carries the window's hard end: the deadline plus
-15 minutes for cleanup. Before each step it re-checks that it still holds the Lease. Then, in order:
+extensions. Its holder name, `window-<installation8>-<hex>-<hard end>`, carries the installation the window
+is bound to (the first 8 hex digits of its id) and the window's hard end: the deadline plus 15 minutes for
+cleanup. `add`, `stop` and the 2a ops act only on that installation; a window an older tool opened
+(`window-<hex>-<hard end>`) is bound to none, so they refuse it: close it and open a new one. Before each step
+it re-checks that it still holds the Lease. Then, in order:
 1. it makes relay-e2e-admin admin;
 2. it makes the tester operator, then waits `--add-delay-s` (default 120 s) while dev-worker-4 signs in
    and opens the Fleet page, so it sees the row go from Starting to Running;
@@ -98,7 +101,9 @@ Lease; once it does not, the holder that took it over owns the roles. The steps:
      own "deleted": no operation in state `unknown`, and either a succeeded stop/destroy or a destroyed
      environment. `removed_at` is only set when removal is queued, and the agent list API is capped at
      200 rows, so neither proves deletion.
-3. It revokes relay-e2e-admin last.
+3. It lists the manual pins relay-e2e-admin made that are still held (`manualPinsHeld`, read from the
+   database) and releases none of them: a pin outlives the window on purpose. Then it revokes
+   relay-e2e-admin last.
 4. It ends both accounts' Keycloak SSO sessions and releases the Lease.
 
 Every revoke works from the pinned subjects, so it needs neither Keycloak nor OpenBao. `revoke` (no
@@ -173,8 +178,10 @@ python scripts/relay-e2e-window.py add ailab-k8s-4 --slot 2 --restore-from <work
   `/api/clusters/agents/:workerId/stop`, `lifecycle.ts` `clusterAgentAction` -> `workers.stop`). It deletes the
   Pod and bootstrap Secret and ends the lease, and removes neither the worker nor its saved work. It is NOT
   `revoke` (withdraws the grant, then removes the worker and deletes its workspace) and never `remove`; neither is
-  reachable from the tools except `revoke-agent`, which `close` uses. The tool refuses, sending nothing, for a
-  worker the pinned installation's agent list does not show. It then polls (`--wait-s`, default 300) until the
+  reachable from the tools except `revoke-agent`, which `close` uses, and the 2a `remove` (below). The tool
+  refuses, sending nothing, for a worker relay-e2e-admin did not add (the hub database decides, as for the 2a
+  ops), for a cluster other than the one the window is bound to, and for a worker the pinned installation's
+  agent list does not show. It then polls (`--wait-s`, default 300) until the
   agent is `terminated` or `deleted`, and prints its state, lease expiry, whether the lease is still live and
   the end reason; rc 1 if it is not ended in time. The operation id is derived from the window and the agent, so a
   retry replays the same Stop.
@@ -185,7 +192,8 @@ python scripts/relay-e2e-window.py add ailab-k8s-4 --slot 2 --restore-from <work
   prints download links, tokens or file contents. The git bundle download is not reachable; one archive is,
   through `download-archive` (below).
 - `add --restore-from <worker>` is the ordinary Add agent with `restoreFrom {workerId}` in the body (Relay's
-  "Continue in a new agent"; the agent name stays the pinned `pw-web-sNN`). The source must have ended. The hub
+  "Continue in a new agent"; the agent name stays the pinned `pw-web-sNN`). The source must be an agent
+  relay-e2e-admin added (any window's) and must have ended. The hub
   refuses with 409 `restore_source_running`, `restore_source_starting`, `restore_nothing_saved` or 404
   `restore_source_not_found`; the output then has `failureCode` and rc is 1, and nothing is retried: wait for the
   source to end (see `stop`) rather than repeating the call. Its operation id includes the source worker, so a
@@ -254,6 +262,107 @@ What it does:
 - **Rotation.** Three things end a download early: a newer capture that rotates the archive out, its expiry, and an
   eviction. The hub cuts its readers first (v0.23.0 `seal.ts`, `retention.ts`). The outcome is then `truncated` and
   no FILE is left. Download the newest capture, or `stop` the agent first; Stop keeps the saved work.
+
+## Acceptance 2a ops
+
+Relay v0.24.0 adds on-demand captures, a restore preview, an explicit restore selection, manual pins and the
+capture interval. The window drives them as relay-e2e-admin. It never uses relay-operator or the owner's
+browser. Run each op while a window is open:
+
+```sh
+python scripts/relay-e2e-window.py add ailab-k8s-4 --slot 1 --capture-interval-s 900   # a test agent, captured every 15 min
+python scripts/relay-e2e-window.py capture-now <worker>                  # prints {"archiveId": ...} FIRST, then the outcome
+python scripts/relay-e2e-window.py captures <worker> [--archive <id>]    # read only
+python scripts/relay-e2e-window.py stop ailab-k8s-4 <worker>
+python scripts/relay-e2e-window.py restore-preview <worker> --archive <id> --out <new file> [--mode native|files-only]
+python scripts/relay-e2e-window.py add ailab-k8s-4 --slot 2 --restore-from <worker> --preview <that file>
+python scripts/relay-e2e-window.py pin <worker> <archive>                # prints the pin id
+python scripts/relay-e2e-window.py unpin <worker> <archive> <pin>
+python scripts/relay-e2e-window.py remove <worker> [--wait-s 300]
+```
+
+**What binds every op:**
+- **The window.** Each op acts on the installation the window is bound to. `capture-now`, `captures`,
+  `restore-preview`, `pin`, `unpin` and `remove` take no cluster argument; `add` and `stop` refuse any other
+  cluster. The Lease is checked again right before each write, after OpenBao, and the container gets the window's
+  deadline (`--until`). The container sends nothing at or after the deadline. A Lease that another window took
+  over, a close, or an expiry stops the write with rc 7, and nothing is sent. Operation ids derive from the window.
+- **Ownership, from the hub's database.** A worker is this tool's only if relay-e2e-admin added it on that
+  installation, and no other start job names it. That means a `cluster_start_jobs` row whose `actor_id` and
+  `approved_by` are both the pinned admin's `users` row (v0.24.0 `migrations/096_cluster_environments.sql:142`,
+  set by `start-jobs.ts:411`). This is a read-only psql read, like `close`'s. An agent from an earlier window
+  counts. The owner's agents on the same cluster never count. An archive must be that worker's, on that
+  installation (`agent_archives.worker_id`, `installation_id`). Anything else is refused with rc 2, and nothing
+  is sent.
+- **Output.** The output contains only checked fields. A refused answer prints its `code`, and only a code the
+  v0.24.0 routes send; any other code reads `unrecognized`. It never prints a message, details, a URL, a token,
+  file contents or user ids. Sign-in, sign-out, exception and container stderr text is printed with URLs and
+  credentials withheld.
+- **No blind retries.** A write that got no definite answer is reported as ambiguous: a timeout, a 5xx, rc 4 (the
+  sign-out was not confirmed) or no answer at all. Query before you run it again; each op says how below.
+
+**The ops:**
+- `add --capture-interval-s N` sets `captureIntervalSeconds`: 900..2147483647 s, default 1800
+  (`packages/contracts/worker-archive.ts:9`, `start-jobs.ts:674`). The hub refuses 409 `capture_unsupported` for a
+  runtime without capture recovery. Add takes no lifetime: `AddClusterAgent` is a strict object without one
+  (`packages/contracts/clusters.ts:797`), so the agent keeps the environment definition's lifetime. A different
+  interval on the same slot keeps the operation id, so the hub refuses it (409 `operation_conflict`) instead of
+  adding a second agent.
+- `capture-now` makes the capture's archive id on the workstation. It records the id under
+  `~/.relay-e2e-window/pending-captures.json` (override it with `RELAY_E2E_STATE_DIR`) and prints it, flushed,
+  before it sends anything. Then it sends exactly one `POST /api/clusters/agents/<worker>/captures {archiveId}`
+  (`agent-archives/admin.ts:559`; at most 30 per minute). The hub answers an id it already has with that capture's
+  outcome (`admin.ts:51`). On an ambiguous outcome the record stays, and `capture-now` refuses for that worker
+  until `captures <worker> --archive <id>` has resolved it. If the database has no such archive, that capture
+  never reached the hub; if it has one, the hub's outcome and the row's state, size and digest are printed. The
+  hub's refusals include 409 `capture_not_running`, `capture_ending` and `capture_busy`, and 429 `rate_limited`.
+- `captures` reads `GET .../captures` (`admin.ts:592`): the latest capture time, whether a final capture is
+  confirmed, the runtime's capability and interval, whether it runs, and the latest on-demand request. With
+  `--archive` it reads one on-demand capture's outcome (`admin.ts:579`).
+- `restore-preview` reads `GET /api/clusters/environments/<installation>/agents/<worker>/restore-preview?archiveId=`
+  (`admin.ts:662`). It prints, and writes to a NEW file (mode 0600), the installation and worker ids, the
+  archive, the mode and the complete v0.24.0 selection: `archiveId`, `sha256`, `capturedAt`, `bytes`, the
+  omissions (counts and withheld-corrupt ordinals), the recovery (Pi version, session path and id, capture kind)
+  and `usable` (`packages/contracts/worker-restore.ts:31`). It also has `acceptedOmissions`, `nativeCompatible`,
+  `prepares`, `piVersion` and `blocking`. `blocking` lists `no_selection`, `selection_malformed`,
+  `archive_mismatch`, `omissions_digest_missing`, `not_prepared` or `native_incompatible`. A blocked selection,
+  or one that is not of its shape, writes no file (rc 1).
+- `add --restore-from <worker> --preview <file>` refuses unless the file is exactly a `restore-preview`
+  output: of this installation and worker, not edited, and not blocked. The container then fetches a FRESH
+  preview on its own session and sends nothing unless that preview equals the file field for field. The output
+  then names the fields that differ (`differs`); run `restore-preview` again. The body is `restoreFrom {workerId,
+  archiveId, sha256, acceptedOmissions, mode}`, and the hub re-checks it under its locks
+  (`restore-selection.ts:72`: 409 `restore_capture_unavailable`, `restore_capture_changed`,
+  `restore_incompatible`). The operation id includes the archive, the sha256 and the mode. A plain
+  `--restore-from` without `--preview` keeps its behaviour and its operation id.
+- `pin` places a manual pin (`POST .../archives/<archive>/pins`, `admin.ts:699`). It reads the database first.
+  If this account's manual pin is already on the archive, it prints that pin and sends nothing. If another
+  account's manual pin is there, it refuses, because the hub answers a pin request with the existing manual pin,
+  whoever made it (`admin.ts:167`). After the POST it checks in the database that the pin it got back is
+  relay-e2e-admin's (`ours`). After an ambiguous outcome, run `pin` again: it reads before it sends.
+- `unpin` releases one pin (`DELETE .../pins/<pin>`, `admin.ts:711`). It releases only a pin of kind `manual`
+  that relay-e2e-admin made (`agent_archive_pins.created_by`, `kind`; `migrations/118_agent_archive_pins.sql`),
+  on exactly that installation, worker and archive. It never releases a `final`, `restore` or `session` pin:
+  those are system-owned, and the hub refuses them too with 409 `archive_system_pin` (`admin.ts:150`). The admin
+  also creates `restore` pins when it adds a restore (`restore-selection.ts:123`); they are not releasable. A pin
+  that is already released is reported, and nothing is sent.
+- `remove` is the console's Remove (`POST /api/clusters/agents/<worker>/remove {operationId}`, `routes.ts:648` ->
+  `lifecycle.ts:587`; the workspace is deleted). It is done only when the database shows the worker fully
+  deleted, by the same predicate `close` uses. It polls that predicate for at most `--wait-s` (default 300, max
+  900). A queued removal, an operation in state `unknown`, or an agent missing from the list is not done (rc 1).
+  Run `remove` again: the same operation id replays the same Remove. A worker that is already deleted is reported,
+  and nothing is sent.
+
+**Saved archives are never deleted.** No op calls the hub's archive delete
+(`DELETE /api/clusters/agents/<worker>/archives/<archive>`, `admin.ts:723`). Archives expire under the hub's own
+retention.
+
+**Cleanup order** (before `close`, in the same window):
+1. `unpin` each manual pin you placed. `close` lists the ones still held (`manualPinsHeld`) but never releases
+   them.
+2. `remove` each worker you added that you no longer need. `close` revokes any agent relay-e2e-admin added that
+   is still not fully deleted, as before.
+3. `close`.
 
 ## The reaper (the backstop)
 
