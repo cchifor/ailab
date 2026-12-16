@@ -53,9 +53,10 @@ python scripts/relay-e2e-window.py status       # any time
 - the cluster (`--cluster`, default ailab-k8s-3) is active, not paused, ready, and has a free agent slot.
   This check is best effort; Relay's own admission also counts physical and storage reservations, and
   refuses cleanly. Agent slots are the definition's `s01`..`s04`; `s00` is the canary slot. Every agent
-  that is not fully deleted holds one: a failed start that was never removed, or a pending teardown;
+  that is not fully deleted holds one: a failed start that was never removed, or a pending teardown.
   A Suspended durable session has no live agent, but its carrier still holds a slot: it is counted apart
-  (`carriersHeld`, beside `slotsHeld`);
+  (`carriersHeld`, beside `slotsHeld`). Only slots that are enabled and not draining count, both as slots and
+  as taken ones, and a slot an agent and a carrier both hold counts once;
 - no agent added by an earlier window is short of fully deleted;
 - no durable session of an earlier window, on any pinned cluster, is short of purged, and none is mixed,
   unresolvable or unreadable ("Acceptance 2b ops" below);
@@ -115,7 +116,10 @@ Lease's end, caps every command, call container and sleep of a close. The steps 
    session it blocks, read from the database) and releases none of them unless `--release-own-manual-pins`
    says so: a pin outlives the window on purpose. A pin still held, or a listing that failed, is exit 1.
    Then it revokes relay-e2e-admin last.
-4. It ends both accounts' Keycloak SSO sessions and releases the Lease.
+4. It ends both accounts' Keycloak SSO sessions, enumerates the durable sessions a last time (read only,
+   `sessionsAfterRevoke`), and releases the Lease. An Add that was interrupted earlier can still commit until the
+   admin's revoke; the hub makes that revoke wait for it, so this last read finds it. Anything found is exit 1, and
+   the next `close` deletes it.
 
 Every revoke works from the pinned subjects, so it needs neither Keycloak nor OpenBao. `revoke` (no
 Lease check) needs only kubectl.
@@ -473,7 +477,8 @@ exactly the same keys each time, `null` where a key does not apply. It starts wi
 the sha256 of both scripts, so a receipt names the tool that made it), `window`, `installationId` and `observedAt`
 (the database's own clock for the snapshot shown). An op that may send something also prints:
 - `request`: the complete persisted record (id, body, status, times, send count, the first response);
-- `sent` and `resend`: whether THIS run sent it, and whether that was a re-send of an earlier id;
+- `sent` and `resend`: whether THIS run sent it, and whether that was a re-send of an earlier id. `sent` is null when
+  that is not known (a container that timed out); false always has evidence;
 - `accepted`: true, false, or null for "not known";
 - `outcome`, `done` and `waitedS`;
 - `session` and `accounting`: the database's view, and its exact decimals as strings (`runningSecondsTotal`,
@@ -516,14 +521,15 @@ statement is read-only and selects no secret.
 - `session CLUSTER SESSION [--worker W] [--wait-for suspended|running|native-ready|deleted --wait-s N]` is read only,
   takes no lock, and prints every predicate from ONE snapshot (`suspended`/`suspendedWhyNot`, `purged`/`purgeWhyNot`,
   `blockers`, the complete attempts and requests). `--wait-for deleted` waits for the purge. A bounded wait: a read
-  that arrives after the bound counts as a timeout.
+  that arrives after the bound counts as a timeout. Every poll checks ownership again: once the session is no longer
+  wholly ours, the wait stops (rc 1, `owned: false`) and prints nothing more of it.
 - `session CLUSTER --worker WORKER` looks the worker's session up. `lookup` is its linkage: `logicalSessionId`, each
   start job with the session that one names, and `runCount`. With the sessions switch OFF that is the evidence: a null
   `logicalSessionId`, jobs that name no session, and 0 runs.
 - `suspend CLUSTER SESSION [--wait-s N]` (default 780, max 900) and `delete-session CLUSTER SESSION [--wait-s N]`
   (default 300) send the console's request once (`POST /api/clusters/sessions/<id>/suspend|delete {operationId}`) and
   then poll the database. `--wait-s 0` still reads the committed state once after the acceptance.
-  - A session already Suspending, or already Deleting without a request of ours, is only polled, and nothing is sent: a
+  - A session already Suspending, Deleting or Deleted is only polled, and nothing is sent, whatever our own record says: a
     request now would spoil the evidence of what started it.
   - Suspend needs a running session. Delete is sent in any other state. The hub refuses it while the session is
     Resuming, and that 409 `resume_in_progress` is the recorded answer (rc 1).
@@ -531,12 +537,18 @@ statement is read-only and selects no secret.
     Suspend plus its frozen grace, no Delete by anyone in the hub's journal, and no Delete record of any status on this
     workstation. Otherwise it is `unknown`.
 - `stop CLUSTER WORKER` of a durable worker is also a session Suspend (`lifecycle.ts:610-623`, one shared journal), but
-  through its own endpoint, with its own record and the id a Stop always derives. `suspend` and `stop` never replay each
-  other's record: each only polls it. A worker that is not the session's current one is refused.
+  through its own endpoint, with its own record and the id a Stop always derives. `suspend` and `stop` read both records
+  first. The stronger one decides (accepted, then uncertain, then never sent), and neither command replays the other's:
+  it only polls it. A worker that is not the session's current one is refused.
 - `remove WORKER` of a durable worker is the hub's 409 `session_purge_required`, so it never short-circuits on the
   worker's own UNDONE: only `delete-session` (or `close`) ends a session, and only the purge predicate says done.
 - `pin` and `unpin` of a durable worker's archive need the WHOLE session to be ours, in one snapshot right before the
   write, with the archive and the pin in it.
+- **The order before a write.** For `suspend`, `stop`, `delete-session`, `pin` and `unpin`, and for the session Deletes,
+  fences and pin releases of `close`, the tool gets its authority and credentials first. Then it reads ownership, state
+  and bindings once more, then checks the Lease, then starts the container. If anything changed, nothing is sent
+  (a command exits 2 with `sent: false`). `resume` has no such last read; the hub itself refuses one whose session is
+  no longer Suspended.
 - `resume CLUSTER SESSION --preview FILE [--capture-interval-s N] [--new-attempt] [--wait-s 420] [--ready-wait-s 300]
   [--slot SLOT] [--restore-from WORKER]` adds the successor `pw-web-sNN-aK` in the session's held slot, restoring
   the session's final archive natively (`POST /api/clusters/<inst>/agents`, `sessionId` set). FILE must be a file
@@ -546,7 +558,8 @@ statement is read-only and selects no secret.
   or nothing is sent. The container always runs with `--wait-s 0` (HTTP acceptance only, rc 0, `polled: false`); the
   host then polls the database for the job `running` (`--wait-s`) and then this attempt's native-ready
   (`--ready-wait-s`). `jobRunningAt` and `nativeReadyAt` are those two observations. After a failed or refused attempt,
-  `--new-attempt` makes attempt K+1.
+  `--new-attempt` makes attempt K+1. While any Delete, Suspend or Stop of the session is uncertain, `resume` refuses
+  (rc 2) and sends nothing: that request could still arrive and end the successor.
 - `add` prints the new worker's linkage (`logicalSessionId`, null when there is none; `jobLinkage`; `runCount`), with
   `linkageRead: false` when it could not be read, and records a durable worker's session (`windowSessions`).
 - `open` refuses (rc 2) while an owned session of an earlier window is not purged, or while one cannot be classified:
@@ -562,18 +575,21 @@ schema: a file that does not validate is refused whole, and nothing that would n
 | Status | Meaning | The next run |
 |---|---|---|
 | `reserved` | never sent | sends it, same id |
-| `uncertain` | sent, or perhaps sent; no definite answer. Written before the container starts, so it survives a crash | re-sends the SAME id and body |
+| `uncertain` | sent, or perhaps sent; no definite answer. Written before the container starts, so it survives a crash | re-sends the SAME id and body, once its earlier sender is gone (rc 7 until then), if the session still waits for it |
 | `accepted` | the hub accepted it, by its answer, its journal or a start job | only polls |
-| `refused` | a coded refusal that this request's own handler throws | a new id |
+| `refused` | its first dispatch got a coded refusal that this request's own handler throws | a new id |
 | `lost` | proven never applied | a new id |
 | `settled` (a resume: `ready` or `failed`) | the database shows the outcome | nothing, or a new request |
 
 - A re-send is safe: the hub answers an id it already has as a replay (`session-lifecycle.ts:178-190`).
-- Only explicit evidence settles an uncertain record. A journal row or a start job with its id makes it `accepted`. A
-  refusal that proves it was not applied makes it `refused`. An unknown code, a failed sign-in, a 401 or 403, a timeout,
-  a 5xx, a retry that was never sent, or the session's state moving settles nothing.
-- `lost` needs all of these: it is 120 s past its `--until`, no call container runs, and the hub has no journal row and
-  no start job with its id.
+- **The earlier sender is gone** once its dispatch is more than 210 s old (its container's 180 s limit plus the client's
+  30 s HTTP timeout) and no call container runs. A killed command's container can go on and send, so until then nothing is
+  re-sent beside it and nothing replaces it. `close` waits for the same before it re-sends a Delete.
+- Only explicit evidence settles an uncertain record. A journal row or a start job with its id makes it `accepted`. An
+  unknown code, a failed sign-in, a 401 or 403, a timeout, a 5xx, a retry that was never sent, or the session's state
+  moving settles nothing. Nor does a retry's own refusal: it says nothing about the earlier dispatch.
+- `lost` needs all of these: it is 120 s past its `--until`, its sender is gone, and the hub has no journal row and no
+  start job with its id.
 - **A refused Resume can still have been applied.** Relay commits the start job before it approves the grant
   (`start-jobs.ts:949-958`), so a 409 such as `worker_limit` can leave one. The tool reads the start jobs by the exact
   operation id before it records a refusal, and again before it allows another attempt.
@@ -601,6 +617,20 @@ schema: a file that does not validate is refused whole, and nothing that would n
 
 Every write of a close (revoke-agent, slot-access, session Delete, unpin) carries `--until` = the close's Lease end
 less 15 s; the legacy agent wait is capped at the same end less 180 s.
+
+**Known limits**
+- **`lost` cannot be reached inside the window that sent the request.** `--until` is the window's deadline less 60 s, and
+  `lost` needs 120 s more. Until then an uncertain request is re-sent with its own id or only watched, and it keeps
+  `resume` from running. `close` deletes the session either way.
+- **A manual pin you keep on purpose makes every `close` exit 1.** The pin is named in `manualPinsHeld`.
+- **An ambiguous Delete is re-sent by the next `close`,** not within the same one while the session's state stays as it
+  is.
+- **`revise` has no `--until` and no second Lease check.** This is older than the 2b ops.
+- **A short gap remains between our last read and the hub's own check.** After the last read of ownership and state, the
+  container still starts and signs in before it sends: seconds, and at most its 180 s limit (600 s for `pin` and
+  `unpin`). Another administrator who resumes the session, or adds a worker to it, inside that gap is not seen, and the
+  hub then accepts our Delete. Nothing locks other administrators out: do not work on a window's sessions by hand.
+- **The fence for a stuck Resume has never been seen live.** It is written from the hub's source.
 
 **Hub codes.** `HUB_CODES` in `relay-e2e-call.py` now includes the v0.25 codes (`session_state_conflict`,
 `suspended_cap_reached`, `session_capture_required`, `session_deletion_due`, `session_resume_required`,
