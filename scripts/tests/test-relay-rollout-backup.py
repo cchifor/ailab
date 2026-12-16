@@ -21,8 +21,12 @@ MANIFESTS = ROOT / "kubernetes/apps/apps/relay"
 backup = list(yaml.safe_load_all((MANIFESTS / "backup.yaml").read_text()))
 scripts = next(d for d in backup if d["kind"] == "ConfigMap")["data"]
 deployment = next(d for d in yaml.safe_load_all((MANIFESTS / "relay.yaml").read_text()) if d["kind"] == "Deployment")
-database, artifacts, migrate = deployment["spec"]["template"]["spec"]["initContainers"]
-assert [database["name"], artifacts["name"], migrate["name"]] == ["backup-database", "backup-artifacts", "migrate"]
+init_containers = deployment["spec"]["template"]["spec"]["initContainers"]
+# Relay v0.25.0 adds the session-release-floor gate after the backups and before migrate.
+assert [c["name"] for c in init_containers] in (
+    ["backup-database", "backup-artifacts", "migrate"],
+    ["backup-database", "backup-artifacts", "session-release-floor", "migrate"]), [c["name"] for c in init_containers]
+database, artifacts, migrate = init_containers[0], init_containers[1], init_containers[-1]
 cron_pod = next(d for d in backup if d["kind"] == "CronJob")["spec"]["jobTemplate"]["spec"]["template"]["spec"]
 archive_rows = next(c for c in cron_pod["initContainers"] if c["name"] == "archive-rows")
 archive_set = next(c for c in cron_pod["containers"] if c["name"] == "archives")

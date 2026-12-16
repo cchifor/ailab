@@ -645,8 +645,18 @@ class RolloutWiringTest(unittest.TestCase):
         pod = deployment["spec"]["template"]["spec"]
         self.assertEqual(pod["securityContext"]["runAsUser"], 1000)
         self.assertFalse(pod["automountServiceAccountToken"])
-        self.assertEqual([c["name"] for c in pod["initContainers"]], ["backup-database", "backup-artifacts", "migrate"])
-        database, artifacts, migrate = pod["initContainers"]
+        # Relay v0.25.0 adds the session-release-floor gate after the backups and before migrate.
+        self.assertIn([c["name"] for c in pod["initContainers"]], (
+            ["backup-database", "backup-artifacts", "migrate"],
+            ["backup-database", "backup-artifacts", "session-release-floor", "migrate"]))
+        database, artifacts, migrate = pod["initContainers"][0], pod["initContainers"][1], pod["initContainers"][-1]
+        floor = next((c for c in pod["initContainers"] if c["name"] == "session-release-floor"), None)
+        if floor is not None:
+            # The gate runs the same pinned image with migrate's owner connection, never the runtime's secrets.
+            self.assertEqual(floor["image"], migrate["image"])
+            self.assertEqual(floor["command"], ["node", "dist/scripts/check-session-release-floor.js"])
+            self.assertEqual(floor["envFrom"], migrate["envFrom"])
+            self.assertIn({"name": "tmp", "mountPath": "/tmp"}, floor["volumeMounts"])
         self.assertEqual(database["envFrom"], [{"secretRef": {"name": "relay-backup"}}])
         self.assertNotIn("envFrom", artifacts)
         self.assertTrue(next(v for v in artifacts["volumeMounts"] if v["name"] == "data")["readOnly"])
