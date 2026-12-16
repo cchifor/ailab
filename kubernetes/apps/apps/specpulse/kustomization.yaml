@@ -293,10 +293,10 @@ images:
   # WebKit picker focus fix (#126) from main 516eb3a22bbde953d8e1f2341122a08ede9972fc, publish run 193165.
   # Verified the index digest and Linux amd64 revision. No migrations or chart changes.
   # To undo just this patch, re-pin the previous schema 0027 image below after checking for active work.
-  # sha256:8537fdef30c66dd4c2b22532e73736195a93c9ada21f1df55881fda19d4c2405
   #
-  # Standalone workspace UI and validation updates (#123 to #125). The manifests and seats are unchanged.
+  # Previous schema 0027 image with the workspace UI and validation updates (#123 to #125).
   # Registry index and Linux amd64 revision verified for main 5e07a5038aff932e6e7769c08484d279a29cb804, publish run 193016.
+  # sha256:8537fdef30c66dd4c2b22532e73736195a93c9ada21f1df55881fda19d4c2405
   # The backup init container checks a pre-upgrade copy before 0026_page_access and 0027_monthly_budget.
   # Existing spending limits remain in force. The monthly limit starts inactive.
   # Prefer a forward fix. Never run a schema 0025 image against schema 0027. A downgrade needs maintenance,
@@ -325,7 +325,7 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:e4f9d75d814801083617b22e9008f95b1807876dbc6435b92ab932ac5b21fdff # publish run 193165, main 516eb3a22bbde953d8e1f2341122a08ede9972fc, #126
+    digest: sha256:e4f9d75d814801083617b22e9008f95b1807876dbc6435b92ab932ac5b21fdff # publish run 193165, main 516eb3a22bbde953d8e1f2341122a08ede9972fc, #126, schema 0027
 patches:
   # Enable all built-in Vue pages with SPECPULSE_UI=all on the application container and keep its memory override.
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
