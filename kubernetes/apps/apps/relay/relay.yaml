@@ -137,7 +137,10 @@ spec:
       # Rollback from v0.24.0: prefer a forward fix. Image-only rollback is not supported on schema 121.
       # Restore the operator's matched pre-roll database dump AND archive volume, taken immediately before
       # the roll. Record that backup-set ID here and in the pin PR BEFORE merge. Follow the recovery fencing
-      # runbook. Pre-roll backup-set ID (schema 116): PENDING, filled in before merge.
+      # runbook. Pre-roll backup-set ID (schema 116): 20261216T001505Z-657efe66-2f01-4fcd-8ba1-bf4a4b78d5e9
+      # (job relay-postgres-dump-29956335, 2026-12-16 00:15Z; verified by the operator, schema 1..116).
+      # The volume keeps only the newest set: after the 2026-12-17 00:15Z nightly, restore this set from
+      # Velero's 2026-12-16 02:00Z daily (7-day TTL, to about 12-23) or its rclone-crypt copy.
       # Then re-pin both v0.23.0 control-plane images to
       #   sha256:0158d8c439a0860d474de4fb054f4a403c345de8e6a4589d9ef3d51407967f47, together with v0.23.0's release file
       #   and signed worker images from ailab e28aeb4e (release.json 40abc287dc28e73644278001b72ead667e516c8c,
@@ -569,7 +572,7 @@ spec:
       # This migrate init
       # container needs no cluster release; the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
-      # egress-proxy, worker-runtime-pi) PENDING (the operator's SIGNED text for v0.24.0); the control plane is not signed.
+      # egress-proxy, worker-runtime-pi) SIGNED 2026-12-15 23:32Z at v0.24.0, all four verified by the active key (receipts ailab #2416#issuecomment-182385 and relay #959#issuecomment-182387); acceptance part 1 PASS on worker-runtime-pi sha256:f5a1db9c984f, runsc on relay-worker-1, run 192979, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 3c4ca06933011e4dbbdfd669ded02599f49bf6d57ea7960ab5962b6a48635de5; the control plane is not signed.
       - image: registry.chifor.me/relay/control-plane@sha256:b2cb9a709b012891c3e8a6e6bda15522adadcfcf1ac4eb0e7a951fa7a1d1c3d2
         workingDir: /app
         envFrom:
@@ -633,7 +636,7 @@ spec:
       # Forward fix preferred; restore the matched pre-roll backup before re-pinning v0.23.0.
       # Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
-      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) PENDING (the operator's SIGNED text for v0.24.0);
+      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-15 23:32Z at v0.24.0, all four verified by the active key (receipts ailab #2416#issuecomment-182385 and relay #959#issuecomment-182387); acceptance part 1 PASS on worker-runtime-pi sha256:f5a1db9c984f, runsc on relay-worker-1, run 192979, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 3c4ca06933011e4dbbdfd669ded02599f49bf6d57ea7960ab5962b6a48635de5;
       # the control plane is not signed.
       - image: registry.chifor.me/relay/control-plane@sha256:b2cb9a709b012891c3e8a6e6bda15522adadcfcf1ac4eb0e7a951fa7a1d1c3d2
         workingDir: /app
