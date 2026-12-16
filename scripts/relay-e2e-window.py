@@ -1165,14 +1165,18 @@ def _dispatch_ok(r: dict) -> bool:
     """The record was sent (sentCount) exactly when it has both times of a dispatch (an unsent one restores all of them:
     DISPATCH_FIELDS), an HTTP answer needs a dispatch, and the status has the evidence the tool writes it with. Two kinds
     of ended record were never sent: one the database alone proves (`via`: a Stop's id is derived, so a lost state file's
-    Stop can be in the journal), and a Delete whose session someone else purged (supersede settles it, with no answer)."""
-    sent, first = r["sentCount"] > 0, r["firstResponse"] or {}
+    Stop can be in the journal), and a Delete whose session someone else purged (supersede settles it, with no answer).
+    Uncertain and `lost` are the opposite of an answer: only a record without one becomes either (proven_lost), and only a
+    `lost` one lets a new id be used. An attempt alone can be lost unsent (replaced), and one that a start job reopened
+    keeps its earlier first response."""
+    sent, first, request = r["sentCount"] > 0, r["firstResponse"] or {}, "kind" in r
     if not (_opt(_num, r["until"]) and _opt(_num, r["dispatchedAt"])
             and (r["until"] is not None) == (r["dispatchedAt"] is not None) == sent) or "status" in first and not sent:
         return False
-    return {"reserved": not sent and not first, "uncertain": sent, "refused": "code" in first,
-            "lost": sent or "unsent" in first, "settled": bool(first) or r.get("kind") == "delete"}.get(
-                r["status"], bool(first))  # accepted; an attempt's ready and failed, which follow it
+    applied = "accepted" in first if request else bool(first)  # accepted; an attempt's ready and failed, which follow it
+    return {"reserved": not sent and not first, "uncertain": sent and not first, "refused": "code" in first,
+            "lost": not first if sent else "unsent" in first and not request,
+            "settled": applied or not first and r.get("kind") == "delete"}.get(r["status"], applied)
 
 
 def _body_ok(b, session: str, a: dict) -> bool:

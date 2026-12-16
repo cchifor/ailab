@@ -3198,13 +3198,21 @@ class State(Quiet):
                    (ended, None, {}), (ended, None, unsent), ("accepted", None, {}), ("accepted", None, unsent),
                    ("refused", None, {}), ("refused", yes, {}), ("refused", journal, {}), ("refused", None, unsent),
                    ("uncertain", None, unsent), ("lost", None, unsent), ("reserved", None, {}), ("reserved", yes, unsent),
-                   ("reserved", journal, unsent))]
+                   ("reserved", journal, unsent),
+                   # an answer, or the database's proof, is the opposite of lost (a new id) and of uncertain (no answer)
+                   *((status, first, {}) for status in ("lost", "uncertain") for first in (yes, journal, job, code)),
+                   ("lost", journal, unsent), ("lost", {"unsent": True}, {}))]
+        # what only an attempt has: the `unsent` of a replaced one, and an earlier answer under a start job that reopened it
+        bad += [(request, {"status": "lost", "firstResponse": {"unsent": True}, **unsent}), *(
+            (request, {"status": status, "firstResponse": first, **more}) for status in ("accepted", "settled")
+            for first, more in ((code, {}), ({"unsent": True}, unsent)))]
         for at, fields in [*bad, (attempt, {"status": "failed", "firstResponse": None})]:
             self.rejected(state(at, fields), (at, fields))
         a_delete = dict(good, requests={f"delete/{REF}/1": dict(good["requests"][self.KEY], kind="delete")})
+        self.rejected(mutated(a_delete, ("requests", f"delete/{REF}/1", "status"), "settled"), "a refused Delete, settled")
         kept = [state(at, fields) for at, fields in (
                 (request, {"status": "reserved", "firstResponse": None, **unsent}), (request, {"status": "refused"}),
-                *((request, {"status": x, "firstResponse": None}) for x in ("uncertain", "lost")),
+                *((at, {"status": x, "firstResponse": None}) for at in (request, attempt) for x in ("uncertain", "lost")),
                 *((request, {"status": x, "firstResponse": yes}) for x in ("accepted", "settled")),
                 # never sent by this file's account, but the journal, or a start job, has the id: that is the proof
                 (request, {"status": "accepted", "firstResponse": journal, **unsent}),
