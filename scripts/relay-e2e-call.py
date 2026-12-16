@@ -237,6 +237,20 @@ HUB_CODES = frozenset({
     "workspace_ledger_conflict", "workspace_ledger_invalid", "workspace_ledger_unavailable", "workspace_name",
     "workspace_required",
 })
+# Regenerated for v0.25 (release/v0.25, fef114bb59f9, server/**/*.ts, tests excluded): every code above is still
+# present there (none removed), and these are new, or class-defined codes (super(status, message, "code") of a subclass,
+# `HttpError` defaults) the v0.24.0 extraction missed. session_cap_reached is thrown by v0.24.0 too, through
+# SessionCapReached's super(409, ..., "session_cap_reached") (server/workers/clusters/sessions.ts:10-18).
+HUB_CODES_V025 = frozenset({
+    "GATEWAY_DENIED", "GATEWAY_UNAVAILABLE", "admin_approved_access", "busy", "cluster_tool_outdated",
+    "invalid_session_end", "invalid_suspended_cap", "issuance_disabled", "member_paused", "member_removed",
+    "network_profile_unavailable", "not_owner", "previously_decided", "self_approval_refused",
+    "self_approve_available", "session_cap_reached", "session_capture_required", "session_deletion_due",
+    "session_resume_required", "session_slot_mismatch", "session_slots_held", "session_state_conflict",
+    "suspended_cap_reached", "template_digest_mismatch", "worker_authority_unreachable",
+    "worker_provenance_required",
+})
+HUB_CODES = HUB_CODES | HUB_CODES_V025
 CAPTURE_INTERVAL = (900, 2_147_483_647)  # v0.24.0 packages/contracts/worker-archive.ts:9 CaptureIntervalSeconds
 RESTORE_MODES = ("native", "files-only")  # v0.24.0 packages/contracts/clusters.ts:837
 PIN_KINDS = ("final", "manual", "restore", "session")  # v0.24.0 migrations/118_agent_archive_pins.sql:12
@@ -264,7 +278,8 @@ SEMVER_RE = re.compile(r"^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$")
 SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")  # worker-archive.ts:59-62 ArchiveRecovery.sessionId
 SESSION_PATH_BAD_RE = re.compile(r"[\x00-\x1f\\]")  # worker-archive.ts:55
 FAILURE_CODE_RE = re.compile(r"^[a-z-]{1,32}$")  # agent_archives.failure_code's CHECK (migrations/113)
-OWN_NAME_RE = re.compile(r"^(?:pw-validate-1|pw-web-s[0-9]{2})$")  # AGENT_NAME and add_agent's pw-web-sNN
+# AGENT_NAME, add_agent's pw-web-sNN and a resume's successor pw-web-sNN-aK (K = the persisted attempt number)
+OWN_NAME_RE = re.compile(r"^(?:pw-validate-1|pw-web-s[0-9]{2}(?:-a[0-9]{1,2})?)$")
 SLOT_NAME_RE = re.compile(r"^relay-[0-9a-f]{8}-s[0-9]{2}$")  # cluster-pairing.ts:47
 DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{12}$")  # what opaque() prints
 # The revise preview's and the slot and saved-work views' formats (packages/contracts/clusters.ts, agent-git.ts)
@@ -629,13 +644,22 @@ def _restore_preview_path(installation: str, worker: str, archive: str) -> str:
 
 def add_agent(c, installation: str, op_id: str, wait_s: int, slot: int | None = None,
               restore_from: str | None = None, capture_interval: int | None = None, restore: dict | None = None,
-              until: float | None = None) -> tuple[int, dict]:
+              until: float | None = None, session_id: str | None = None, attempt: int | None = None) -> tuple[int, dict]:
     """restore (with restore_from only): FILE's archiveId, sha256, acceptedOmissions, mode and previewDigest. The hub
     takes no lifetime here: AddClusterAgent is a strictObject without one (v0.24.0 packages/contracts/clusters.ts:797),
-    so the agent's lifetime is the environment definition's."""
-    name = AGENT_NAME if slot is None else f"pw-web-s{slot:02d}"
+    so the agent's lifetime is the environment definition's.
+    session_id (2b, Resume): AddClusterAgent.sessionId, only with a native restore (all five restore arguments);
+    attempt K (with a slot) names the successor pw-web-sNN-aK, so each attempt has a name this tool recognises.
+    wait_s 0: the first answer is returned as the acceptance (rc 0, polled false): nothing polls the start job.
+    Every send reports the body it sent as sentBody (the window compares it with the one it stored)."""
+    if attempt is not None and slot is None:
+        raise ValueError("a successor name needs a slot")
+    name = AGENT_NAME if slot is None else (f"pw-web-s{slot:02d}" if attempt is None else
+                                            f"pw-web-s{slot:02d}-a{attempt}")
     body = {"operationId": op_id, "name": name, "channelId": CHANNEL}
     out: dict = {"op": "add-agent", "sent": False}
+    if session_id is not None and (restore is None or restore.get("mode") != "native" or not UUID_RE.match(session_id)):
+        raise ValueError("sessionId needs a native preview restore")
     if slot is not None:
         body["slot"] = slot_name(installation, slot)
     if capture_interval is not None:
@@ -672,6 +696,10 @@ def add_agent(c, installation: str, op_id: str, wait_s: int, slot: int | None = 
         body["restoreFrom"] = {"workerId": restore_from, "archiveId": sel["archiveId"], "sha256": sel["sha256"],
                                "acceptedOmissions": fresh["acceptedOmissions"], "mode": fresh["mode"]}
         out["restoreArchive"] = sel["archiveId"]
+        if session_id is not None:
+            body["sessionId"] = session_id  # SESSION_SOURCES: v0.25 clusters.ts AddClusterAgent.sessionId
+    if session_id is not None:
+        out["sentBody"] = body  # a resume: the window compares it with the body it stored
     r = _send(c, out, "POST", f"/api/clusters/{installation}/agents", body, until)
     if r is None:
         return 1, out
@@ -688,6 +716,9 @@ def add_agent(c, installation: str, op_id: str, wait_s: int, slot: int | None = 
             (slot is not None and job.get("requestedSlot") != body["slot"]):
         out["error"] = "the job is not the pinned installation and name"
         return 1, out
+    if wait_s == 0:  # the HTTP acceptance only: the caller observes the job and the session itself
+        out["polled"] = False
+        return 0, out
     deadline = time.monotonic() + wait_s
     cur = job
     while cur.get("state") not in DONE_JOB and time.monotonic() < deadline:
@@ -704,18 +735,26 @@ def add_agent(c, installation: str, op_id: str, wait_s: int, slot: int | None = 
     return (0 if cur.get("state") == "running" else 1), out
 
 
-def slot_access(c, installation: str, n: int, preset: str, op_id: str) -> tuple[int, dict]:
+def slot_access(c, installation: str, n: int, preset: str, op_id: str, until: float | None = None) -> tuple[int, dict]:
     """Search first, then egress: two requests, each with its own operation id derived from the one given. Search
     first because the hub records every search edit (a no-op too) with its slot, so its operation log is a complete
     record of the slots this tool touched: relay-e2e-window.py close resets from it. A refused search edit changes
     nothing; a refused egress edit after it leaves the slot half set (searchApplied): run the same preset again."""
     slot, want = slot_name(installation, n), SLOT_PRESETS[preset]
     base = uuid.UUID(op_id)
+    out = {"op": "slot-access", "slot": slot, "preset": preset, "sent": False}
+    if _late(until):  # R2: every write of a close carries --until, checked right before the request
+        out["error"] = LATE
+        return 1, out
+    out["sent"] = True
     st1, s = c.api("PUT", f"/api/clusters/{installation}/slots/{slot}/search",
                    {"operationId": str(uuid.uuid5(base, "search")), "enabled": want["search"]})
-    out = {"op": "slot-access", "slot": slot, "preset": preset, "searchStatus": st1}
+    out["searchStatus"] = st1
     if st1 != 200:
         out["error"] = _refusal(s, st1)
+        return 1, out
+    if _late(until):
+        out.update(searchApplied=True, error=LATE)
         return 1, out
     st2, e = c.api("PUT", f"/api/clusters/{installation}/slots/{slot}/egress",
                    {"operationId": str(uuid.uuid5(base, "egress")), "mode": want["mode"], "hosts": want["hosts"]})
@@ -749,11 +788,15 @@ def slot_state(c, installation: str) -> tuple[int, dict]:
     return (0 if ok else 1), out
 
 
-def revoke_agent(c, worker: str, op_id: str) -> tuple[int, dict]:
+def revoke_agent(c, worker: str, op_id: str, until: float | None = None) -> tuple[int, dict]:
     """Only the POST. The caller (relay-e2e-window.py) confirms the teardown from the database: the agent list is
-    capped at 200 rows, so a worker missing from it proves nothing."""
-    st, view = c.api("POST", f"/api/clusters/agents/{worker}/revoke", {"operationId": op_id})
-    out = {"op": "revoke-agent", "status": st, "agent": agent_view(view)}
+    capped at 200 rows, so a worker missing from it proves nothing. Nothing is sent at or after `until` (R2)."""
+    out = {"op": "revoke-agent", "sent": False}
+    r = _send(c, out, "POST", f"/api/clusters/agents/{worker}/revoke", {"operationId": op_id}, until)
+    if r is None:
+        return 1, out
+    st, view = r
+    out.update(status=st, agent=agent_view(view))
     if st != 200:
         out["error"] = _refusal(view, st)
         return 1, out
@@ -1164,6 +1207,91 @@ def download_archive(c, installation: str, archive_id: str, tar_sha256: str, unt
     return (0 if outcome == "verified" else 1), out
 
 
+# ---------------------------------------------------------------- acceptance 2b (Relay v0.25): logical sessions
+# Every constant here is from the v0.25 tree (release/v0.25, fef114bb59f9), not from memory:
+#   states      migrations/117_cluster_sessions.sql:25 (122 keeps them)
+#   errors      server/workers/clusters/session-lifecycle.ts transition_error: :467 final_capture_unconfirmed, :384 and
+#               :407 resume_failed / start_failed, :626 purge_waiting_for_capture_or_pin
+#   end reasons session-lifecycle.ts :137 suspended_cap_reached, :151 administrator_suspend / lifetime_reached,
+#               :205 administrator_delete, :472 and :501 grace_expired, :457 authority_lost, :518 session_deleted
+#   list shape  session-lifecycle.ts:42-79 and packages/contracts/cluster-sessions.ts:1-19 ({enabled, items}; at most 200
+#               items; Deleted sessions are omitted; remainingSeconds and capSeconds are numeric(20,6) STRINGS)
+LOGICAL_SESSION_STATES = ("starting", "running", "suspending", "suspended", "resuming", "deleting", "deleted")
+SESSION_ERRORS = ("final_capture_unconfirmed", "resume_failed", "start_failed", "purge_waiting_for_capture_or_pin")
+SESSION_END_REASONS = ("administrator_suspend", "administrator_delete", "lifetime_reached", "grace_expired",
+                       "suspended_cap_reached", "authority_lost", "session_deleted", "resume_failed")
+SESSION_ACTIONS = ("suspend", "delete")
+# session-lifecycle.ts:174: only Suspend (and Resume, session-admission.ts:36) call assertSessionsEnabled, which throws
+# 409 durable_start_unavailable (sessions.ts:19-26). The list never refuses: it answers enabled=false. Delete does not
+# check the switch (session-lifecycle.ts:173-224), so it stays available when the switch is OFF.
+SESSIONS_DISABLED_CODES = ("durable_start_unavailable",)
+DECIMAL_RE = re.compile(r"^-?\d{1,14}(\.\d{1,6})?$")
+LIST_MAX = 200  # session-lifecycle.ts:52 LIMIT 200: a list of exactly this many may be truncated
+
+
+def _decimal(v):
+    """A decimal only as the exact string the hub sends (numeric(20,6) through pg); a JSON number is never trusted (a
+    float would round it): None, and the caller marks the field inexact. The database text is authoritative."""
+    return v if isinstance(v, str) and DECIMAL_RE.fullmatch(v) else None
+
+
+def session_item(it) -> dict | None:
+    """ClusterSessionView (cluster-sessions.ts:1-15), each field checked; unknown keys dropped. The session name is the
+    hub's free text: only its digest is printed."""
+    if not isinstance(it, dict) or not _uuid(it.get("id")):
+        return None
+    inexact = sorted(k for k in ("remainingSeconds", "capSeconds")
+                     if isinstance(it.get(k), (int, float)) and not isinstance(it.get(k), bool))
+    return {"sessionId": it["id"], "name": opaque(it.get("name")), "state": _enum(it.get("state"), LOGICAL_SESSION_STATES),
+            "error": _enum(it.get("error"), SESSION_ERRORS), "slot": _slot(it.get("slot")),
+            "workerId": _uuid(it.get("workerId")), "sourceWorkerId": _uuid(it.get("sourceWorkerId")),
+            "archiveId": _uuid(it.get("archiveId")), "capturedAt": _ms(it.get("capturedAt")),
+            "held": _bool(it.get("held")), "deleteAfter": _ms(it.get("deleteAfter")),
+            "remainingSeconds": _decimal(it.get("remainingSeconds")), "capSeconds": _decimal(it.get("capSeconds")),
+            "inexact": inexact}
+
+
+def sessions(c, installation: str) -> tuple[int, dict]:
+    """Read only: GET /api/clusters/environments/INSTALLATION/sessions (routes.ts:426-433, viewer)."""
+    st, body = c.api("GET", f"/api/clusters/environments/{installation}/sessions")
+    out: dict = {"op": "sessions", "status": st}
+    if st != 200 or not isinstance(body, dict):
+        out["error"] = _refusal(body, st)
+        out["disabled"] = out["error"]["code"] in SESSIONS_DISABLED_CODES
+        return 1, out
+    rows = [r for r in body.get("items") or [] if isinstance(r, dict)] if isinstance(body.get("items"), list) else None
+    if rows is None or not isinstance(body.get("enabled"), bool):
+        out["error"] = "the answer is not a session list"
+        return 1, out
+    out.update(enabled=body["enabled"], truncated=len(rows) >= LIST_MAX, sessions=[session_item(r) for r in rows])
+    return 0, out
+
+
+def session_action(c, installation: str, session: str, action: str, op_id: str, until: float | None) -> tuple[int, dict]:
+    """ONE POST /api/clusters/sessions/SESSION/(suspend|delete) {operationId} (routes.ts:434-445, admin; the body is a
+    strictObject, session-lifecycle.ts:40), never retried, no polling. The hub answers {accepted: true} for a new request
+    AND for a replay of the same id (the journal cluster_session_operations, :178-190); the same id for another session
+    or action is 409 operation_conflict. ACCEPTED IS NOT DONE: the caller reads the database. The session is not
+    checked against the installation here (the route has none): the window checks it in the database first."""
+    if action not in SESSION_ACTIONS:
+        raise ValueError("action must be suspend or delete")
+    out: dict = {"op": "session-action", "sessionId": session, "action": action, "operationId": op_id, "sent": False}
+    r = _send(c, out, "POST", f"/api/clusters/sessions/{session}/{action}", {"operationId": op_id}, until)
+    if r is None:
+        return 1, out
+    st, body = r
+    out["status"] = st
+    if st != 200 or not isinstance(body, dict):
+        out["error"] = _refusal(body, st)
+        out["accepted"] = False
+        return 1, out
+    out["accepted"] = body.get("accepted") is True
+    if not out["accepted"]:
+        out["error"] = "the answer does not say accepted"
+        return 1, out
+    return 0, out
+
+
 def _agent_row(c, installation: str, worker: str):
     st, agents = c.api("GET", f"/api/clusters/{installation}/agents")
     return st, next((r for r in items(agents) if r.get("workerId") == worker), None)
@@ -1175,7 +1303,7 @@ def _stop_view(row: dict) -> dict:
 
 
 def stop_agent(c, installation: str, worker: str, op_id: str, wait_s: int,
-               until: float | None = None) -> tuple[int, dict]:
+               until: float | None = None, durable: bool = False) -> tuple[int, dict]:
     """Stop (not revoke, not remove): ends the agent and keeps its saved work. Only an agent of the pinned
     installation is sent; the console's own request, then a bounded poll of the agent list."""
     out = {"op": "stop-agent", "worker": worker, "sent": False}
@@ -1195,6 +1323,10 @@ def stop_agent(c, installation: str, worker: str, op_id: str, wait_s: int,
         out["error"] = "the answer is not this agent"
         return 1, out
     cur = view
+    if wait_s == 0 and durable:  # the HTTP acceptance only (a durable worker's Stop is a Suspend: the caller reads the database)
+        out["agent"] = _stop_view(cur)
+        out["polled"] = False
+        return 0, out
     deadline = time.monotonic() + wait_s
     # The POST's own answer may already be ended (a state seen before the deadline counts).
     ended = cur.get("state") in ENDED_STATES
@@ -1338,7 +1470,8 @@ def remove_agent(c, worker: str, op_id: str, until: float | None) -> tuple[int, 
     return 0, out
 
 
-WRITE_OPS = ("add-agent", "stop-agent", "capture-now", "pin", "unpin", "remove-agent")
+WRITE_OPS = ("add-agent", "stop-agent", "capture-now", "pin", "unpin", "remove-agent", "session-action",
+             "revoke-agent", "slot-access")
 
 
 def main() -> int:
@@ -1362,6 +1495,11 @@ def main() -> int:
     a1.add_argument("--restore-omissions", metavar="HEX", default=None, help="the preview's acceptedOmissions")
     a1.add_argument("--restore-mode", choices=RESTORE_MODES, default=None)
     a1.add_argument("--preview-digest", metavar="HEX", default=None, help="view_digest of FILE")
+    a1.add_argument("--session-id", metavar="SESSION", default=None,
+                    help="2b Resume: AddClusterAgent.sessionId; only with all five restore arguments, mode native")
+    a1.add_argument("--name-kind", choices=("successor",), default=None,
+                    help="successor: the agent is named pw-web-sNN-aK (needs --slot and --attempt)")
+    a1.add_argument("--attempt", type=int, default=None, metavar="K", help="the resume attempt number, 1..99")
     a5 = sub.add_parser("saved-work")
     a5.add_argument("cluster", choices=sorted(INSTALLATIONS))
     a6 = sub.add_parser("stop-agent")
@@ -1369,6 +1507,9 @@ def main() -> int:
     a6.add_argument("worker")
     a6.add_argument("--operation-id", required=True)
     a6.add_argument("--wait-s", type=int, default=300)
+    a6.add_argument("--durable", action="store_true",
+                    help="the worker is a durable session's: its Stop is a Suspend, so --wait-s 0 is the HTTP "
+                         "acceptance only and the window reads the database")
     b1 = sub.add_parser("capture-now")
     b1.add_argument("cluster", choices=sorted(INSTALLATIONS))
     b1.add_argument("worker")
@@ -1415,6 +1556,16 @@ def main() -> int:
     a2.add_argument("cluster", choices=sorted(INSTALLATIONS))
     a2.add_argument("worker")
     a2.add_argument("--operation-id", required=True)
+    s1 = sub.add_parser("sessions", help="read only: the installation's logical sessions (the hub's list)")
+    s1.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    s2 = sub.add_parser("session-action", help="ONE Suspend or Delete POST of a logical session (never retried)")
+    s2.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    s2.add_argument("session")
+    s2.add_argument("--action", choices=SESSION_ACTIONS, required=True)
+    s2.add_argument("--operation-id", required=True)
+    for parser in (a3, a2, s2):  # slot-access and revoke-agent are close's writes: also bounded (R2)
+        parser.add_argument("--until", type=int, required=True, metavar="EPOCH",
+                            help="the window's (or close's) deadline less its margin")
     for name in ("revise-preview", "revise"):
         r = sub.add_parser(name)
         r.add_argument("cluster", choices=sorted(INSTALLATIONS))
@@ -1430,7 +1581,7 @@ def main() -> int:
         p.error("--max-lifetime-s must be 300..604800")
     for v in (getattr(a, "operation_id", None), getattr(a, "worker", None), getattr(a, "restore_from", None),
               getattr(a, "archive", None), getattr(a, "archive_id", None), getattr(a, "pin", None),
-              getattr(a, "restore_archive", None)):
+              getattr(a, "restore_archive", None), getattr(a, "session", None), getattr(a, "session_id", None)):
         if v is not None and not UUID_RE.match(v):
             p.error("IDs must be lowercase UUIDs")
     if not 0 <= getattr(a, "wait_s", 0) <= 900:
@@ -1449,6 +1600,12 @@ def main() -> int:
             restore = {"archiveId": a.restore_archive, "sha256": a.restore_sha256,
                        "acceptedOmissions": a.restore_omissions, "mode": a.restore_mode,
                        "previewDigest": a.preview_digest}
+        if a.session_id is not None and (restore is None or a.restore_mode != "native"):
+            p.error("--session-id needs a preview restore with --restore-mode native")
+        if (a.name_kind is None) != (a.attempt is None):
+            p.error("--name-kind successor and --attempt K go together")
+        if a.name_kind is not None and (a.slot is None or not 1 <= a.attempt <= 99):
+            p.error("a successor name needs --slot and --attempt 1..99")
     if a.op in WRITE_OPS and not 0 < a.until - time.time() <= MAX_UNTIL_S:
         p.error(f"--until (the window's deadline) must be in the next {MAX_UNTIL_S} s: {LATE}")
     if a.op == "download-archive":
@@ -1482,15 +1639,20 @@ def main() -> int:
                                                 "agents": [agent_view(r) for r in items(agents)]}
         elif a.op == "add-agent":
             rc, out = add_agent(c, INSTALLATIONS[a.cluster], a.operation_id, a.wait_s, a.slot, a.restore_from,
-                                a.capture_interval_s, restore, a.until)
+                                a.capture_interval_s, restore, a.until, a.session_id, a.attempt)
+        elif a.op == "sessions":
+            rc, out = sessions(c, INSTALLATIONS[a.cluster])
+        elif a.op == "session-action":
+            rc, out = session_action(c, INSTALLATIONS[a.cluster], a.session, a.action, a.operation_id, a.until)
         elif a.op == "saved-work":
             rc, out = saved_work(c, INSTALLATIONS[a.cluster])
         elif a.op == "download-archive":
             rc, out = download_archive(c, INSTALLATIONS[a.cluster], a.archive, a.tar_sha256, a.until)
         elif a.op == "stop-agent":
-            rc, out = stop_agent(c, INSTALLATIONS[a.cluster], a.worker, a.operation_id, a.wait_s, a.until)
+            rc, out = stop_agent(c, INSTALLATIONS[a.cluster], a.worker, a.operation_id, a.wait_s, a.until,
+                                 a.durable)
         elif a.op == "slot-access":
-            rc, out = slot_access(c, INSTALLATIONS[a.cluster], a.slot, a.preset, a.operation_id)
+            rc, out = slot_access(c, INSTALLATIONS[a.cluster], a.slot, a.preset, a.operation_id, a.until)
         elif a.op == "slot-state":
             rc, out = slot_state(c, INSTALLATIONS[a.cluster])
         elif a.op == "revise-preview":
@@ -1499,7 +1661,7 @@ def main() -> int:
             rc, out = revise(c, INSTALLATIONS[a.cluster], a.operation_id, a.release, a.expect_version,
                              a.max_lifetime_s)
         elif a.op == "revoke-agent":
-            rc, out = revoke_agent(c, a.worker, a.operation_id)
+            rc, out = revoke_agent(c, a.worker, a.operation_id, a.until)
         elif a.op == "capture-now":
             rc, out = capture_now(c, a.worker, a.archive_id, a.until)
         elif a.op == "captures":

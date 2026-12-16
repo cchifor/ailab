@@ -99,6 +99,8 @@ class Close(unittest.TestCase):
         w.emit = lambda obj: None
         w.admin_edited_slots = lambda: []
         w.admin_manual_pins = lambda: []
+        w.owned_logical_sessions = lambda names: []
+        w.held_session_slots = lambda names: set()
         if not getattr(self, "real_docker_ps", False):
             w.call_containers = lambda: []  # docker: no call container runs
 
@@ -434,6 +436,7 @@ class InWindow(unittest.TestCase):
         self.w.call = lambda *a, **k: (self.calls.append(a[2:]), (0, {"op": a[2]}))[1]
         self.w.emit = lambda obj: None
         self.w.worker_rows = lambda worker: [owned(worker)]
+        self.w.session_link = lambda worker, inst: None
         self.w.call_containers = lambda: []  # docker: no call container runs
 
     def with_holder(self, holder, exp):
@@ -2217,6 +2220,9 @@ class TwoAWindow(unittest.TestCase):
         w.emit = self.emitted.append
         w.say = lambda obj: (self.said.append(obj), self.order.append(("say", obj["archiveId"])))
         w.worker_rows = lambda worker, **_k: self.rows.get(worker, [])
+        w.session_link = lambda worker, inst: None  # the 2a tests are of legacy (non-durable) workers
+        w.owned_logical_sessions = lambda names: []
+        w.held_session_slots = lambda names: set()
         w.archive_rows = lambda a: self.archives.get(a, [])
         w.pin_rows = lambda p: self.pins.get(p, [])
         w.archive_manual_pins = lambda a: self.held
@@ -2292,12 +2298,15 @@ class TwoAWindow(unittest.TestCase):
         for op in (("add-agent", "ailab-k8s-4", "--operation-id", OP),
                    ("stop-agent", "ailab-k8s-4", W1, "--operation-id", OP),
                    ("capture-now", "ailab-k8s-4", W1, "--archive-id", A2), ("pin", "ailab-k8s-4", W1, A2),
-                   ("unpin", "ailab-k8s-4", W1, A2, P1), ("remove-agent", "ailab-k8s-4", W1, "--operation-id", OP)):
+                   ("unpin", "ailab-k8s-4", W1, A2, P1), ("remove-agent", "ailab-k8s-4", W1, "--operation-id", OP),
+                   ("session-action", "ailab-k8s-4", W1, "--action", "suspend", "--operation-id", OP),
+                   ("revoke-agent", "ailab-k8s-4", W1, "--operation-id", OP),
+                   ("slot-access", "ailab-k8s-4", "1", "relay-only", "--operation-id", OP)):
             with mock.patch.object(w.subprocess, "run") as run:
                 rc, out = w.call("u", "pw", *op)
             self.assertEqual((rc, out["sent"], run.called), (2, False, False), op)
         self.assertEqual(set(self.t.WRITE_OPS), {"add-agent", "stop-agent", "capture-now", "pin", "unpin",
-                                                 "remove-agent"})
+                                                 "remove-agent", "session-action", "revoke-agent", "slot-access"})
 
     def test_add_and_stop_act_only_on_the_bound_installation(self):
         for argv in (("add", "ailab-k8s-3", "--slot", "1"), ("stop", "ailab-k8s-3", W1)):
