@@ -2489,6 +2489,19 @@ class TwoAWindow(unittest.TestCase):
             self.assertEqual(self.kinds(5), ["capture-now"])
             self.assertNotEqual(self.arg(self.calls[5], "--archive-id"), aid)
 
+    def test_a_capture_that_failed_before_its_container_started_is_not_pending(self):
+        """Its id is recorded before the credentials are read: a failure there is proof that a FRESH id was never sent; an
+        earlier id, sent before, stays pending."""
+        creds = self.w.admin_creds
+        self.w.admin_creds = mock.Mock(side_effect=self.w.ToolFailed("relay-e2e-window: bao timed out after 120s"))
+        self.assertNotEqual(self.main("capture-now", W1), 0)
+        self.assertEqual((self.w.pending_captures(), self.calls, self.emitted[-1]["sent"]), ({}, [], False))
+        self.w.admin_creds = creds
+        aid = self.pending_capture()
+        self.w.admin_creds = mock.Mock(side_effect=[creds(), self.w.ToolFailed("bao")])  # the query's, then the write's
+        self.assertNotEqual(self.main("capture-now", W1), 0)
+        self.assertEqual((self.w.pending_captures(), self.kinds(0), self.emitted[-1]["sent"]), ({W1: aid}, ["captures"], False))
+
     def pending_capture(self):
         """A capture-now whose answer was ambiguous: its id stays pending."""
         self.calls.clear()

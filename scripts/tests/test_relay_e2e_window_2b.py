@@ -720,7 +720,7 @@ class TwoB(Quiet):
             self.order.append(("call", op[0]))
             a = self.answers.get(op[0], (0, {"op": op[0], "sent": True, "status": 200, "accepted": True}))
             return a(op) if callable(a) else a
-        w.call = call
+        self.real_call, w.call = w.call, call
         w.emit = self.emitted.append
         w.say = lambda obj: (self.said.append(obj), self.order.append(("say", obj.get("operationId"))))
         w.worker_rows = lambda worker, **_k: [owned(worker)]
@@ -1001,7 +1001,7 @@ class Resume(ResumeCase):
                 self.assertEqual(self.resume(), 7 if block == "container" else 1, block)
                 self.assertEqual(self.attempts()[0]["status"], "uncertain", block)
                 # (each retry is a new dispatch, with this window's --until: put the first one's back)
-                w.attempt_update(REF, 1,**{k: first[k] for k in w.DISPATCH_FIELDS})
+                w.attempt_update(REF, 1, **{k: first[k] for k in w.DISPATCH_FIELDS})
             self.db.jobs, self.db.fail = [], {}
             self.answers["add-agent"] = self.add_answer
             self.assertEqual(self.resume(), 1)
@@ -1011,7 +1011,15 @@ class Resume(ResumeCase):
         self.assertEqual(len({x["operationId"] for x in a}), 2)
 
 
-class Round2(ResumeCase):
+class Round2Case(ResumeCase):
+    def during_credentials(self, change):
+        """Another administrator acts while this host fetches its credentials (OpenBao, seconds): after every check that
+        came before them."""
+        real = self.w.admin_creds
+        self.w.admin_creds = lambda: (change(), real())[1]
+
+
+class Round2(Round2Case):
     """Review round 2, findings 20 to 26: the window's commands (close's are in TwoBClose)."""
     LATER = ("suspend", "ailab-k8s-4", S, "--wait-s", "0")
     NO_ANSWER = (1, {"op": "session-action", "error": "timed out after 180s", "sent": None})
@@ -1111,12 +1119,6 @@ class Round2(ResumeCase):
                 self.assertEqual(self.main(*argv), 0)
                 self.assertOutput(op, done=True, sent=False, accepted=None)
                 self.assertEqual(len(self.calls), n)
-
-    def during_credentials(self, change):
-        """Another administrator acts while this host fetches its credentials (OpenBao, seconds): after every check that
-        came before them."""
-        real = self.w.admin_creds
-        self.w.admin_creds = lambda: (change(), real())[1]
 
     def test_a_request_is_rechecked_after_the_credentials_finding_23(self):
         for argv, kind, before, then in (
@@ -1242,6 +1244,83 @@ class Round2(ResumeCase):
         self.assertEqual(self.main("suspend", "ailab-k8s-4", S, "--wait-s", "5"), 1)
         out = self.assertOutput("suspend", outcome="not-ours", session=None, done=False)
         self.assertNotIn(W2, json.dumps(out))
+
+
+class ContainerStart(Round2Case):
+    """A record is written `uncertain` before its container is prepared. What is known afterwards depends on one thing:
+    whether docker was started. Both dispatching paths: send_request (suspend, stop, delete-session) and resume."""
+    OPS = ("suspend", "stop", "delete-session", "resume")
+
+    def dispatch(self, op, escapes=()):
+        """The command's exit code: it always gives an answer, unless what it raises is expected to escape."""
+        self.snaps = [running_snap() if op in ("suspend", "stop") else suspended_snap()]
+        try:
+            return self.resume() if op == "resume" else self.main(op, "ailab-k8s-4", W1 if op == "stop" else S, "--wait-s", "0")
+        except escapes:
+            raise
+        except BaseException as e:  # noqa: BLE001
+            self.fail(f"{op} gave no answer: {type(e).__name__} {e}")
+
+    def rec(self, op):
+        return self.attempts()[0] if op == "resume" else next(iter(self.w.read_state()["requests"].values()))
+
+    def failing(self, e=None):
+        def fail(*_a, **_k):
+            raise e or self.w.ToolFailed("relay-e2e-window: it timed out after 60s")
+        return fail
+
+    def before_the_start(self):
+        """Each step between the record and the container, made to fail (what comes before the record still works)."""
+        w = self.w
+        return {
+            "OpenBao": lambda: setattr(w, "admin_creds", self.failing()),
+            "Ctrl-C at OpenBao": lambda: setattr(w, "admin_creds", self.failing(KeyboardInterrupt())),
+            "the database": lambda: self.during_credentials(lambda: self.db.fail.update(session=True)),
+            "the Lease": lambda: self.during_credentials(lambda: setattr(self.lease, "current", self.failing())),
+            "the deadline": lambda: (setattr(w, "call", self.real_call), self.during_credentials(
+                lambda: w._DEADLINE.update(end=time.time() - 1))),
+            "no docker": lambda: setattr(w, "call", self.real_call)}
+
+    def test_a_failure_before_the_container_starts_proves_that_nothing_was_sent(self):
+        for op in self.OPS:
+            for name in self.before_the_start():
+                self.setUp()
+                self.before_the_start()[name]()
+                with mock.patch.object(self.w.subprocess, "run", side_effect=FileNotFoundError(2, "docker")) as ran:
+                    self.assertNotEqual(self.dispatch(op), 0, (op, name))
+                self.assertEqual((ran.called, self.calls), (name == "no docker", []), (op, name))
+                rec = self.rec(op)
+                self.assertEqual([rec[k] for k in self.w.DISPATCH_FIELDS], ["reserved", 0, None, None], (op, name))
+                self.assertOutput(op, sent=False, accepted=False, outcome="not-sent")
+            # an earlier dispatch that may have landed is not undone by it
+            self.setUp()
+            answer = (1, {"op": op, "sent": None, "error": "timed out"})
+            self.answers.update({"session-action": answer, "stop-agent": answer, "add-agent": answer})
+            self.dispatch(op)
+            self.sender_gone()
+            first, self.w.admin_creds = self.rec(op), self.failing()
+            self.assertNotEqual(self.dispatch(op), 0, op)
+            self.assertEqual((self.rec(op), first["status"], len(self.calls)), (first, "uncertain", 1), op)
+
+    def test_a_failure_once_docker_was_started_stays_uncertain(self):
+        for op in self.OPS:
+            for boom in (OSError("a broken pipe"), self.w.subprocess.TimeoutExpired("docker", 180), KeyboardInterrupt()):
+                self.setUp()
+                w, seen, creds = self.w, [], self.w.admin_creds
+                w.call = self.real_call
+                w.admin_creds = lambda: (seen.append(self.rec(op)["status"]), creds())[1]
+
+                def ran(args, boom=boom, **_k):  # `docker run`, and then the `docker rm` of what it may have left
+                    raise boom if args[1] == "run" else w.subprocess.TimeoutExpired("docker", 20)
+                with mock.patch.object(w.subprocess, "run", ran):
+                    if isinstance(boom, KeyboardInterrupt):
+                        self.assertRaises(KeyboardInterrupt, self.dispatch, op, KeyboardInterrupt)
+                    else:
+                        self.assertNotEqual(self.dispatch(op), 0, op)
+                        self.assertOutput(op, sent=None, accepted=None, outcome="uncertain")
+                rec = self.rec(op)
+                self.assertEqual((rec["status"], rec["sentCount"]), ("uncertain", 1), (op, boom))
+                self.assertEqual(seen, ["uncertain"], op)  # on disk before any of it: a tool that dies there left that
 
 
 class WholeSessionPins(TwoB):
@@ -1622,6 +1701,22 @@ class TwoBClose(Quiet):
         w = load("relay_e2e_window_2b_lease", ROOT / "scripts" / "relay-e2e-window.py")
         with self.assertRaises(w.ToolFailed):
             w.Lease(mock.Mock(lease_release=mock.Mock(side_effect=w.ToolFailed("x"))), None).release("me")
+
+    def test_a_close_write_that_failed_before_its_container_is_not_called_uncertain(self):
+        """The credentials fail once, for the Delete: its record is `reserved` again, and the next close sends that id."""
+        w, creds = self.w, self.w.admin_creds
+
+        def fail():
+            raise w.ToolFailed("relay-e2e-window: bao timed out after 120s")
+        self.db.pins, w.admin_creds = [dict(self.OWN_PIN)], fail
+        self.assertEqual(self.close(release_pins=True), 1)
+        rec = w.read_state()["requests"][f"delete/{REF}/1"]
+        self.assertEqual(([rec[k] for k in w.DISPATCH_FIELDS], self.calls), (["reserved", 0, None, None], []))
+        self.assertEqual([p["why"] for p in self.report["sessions"]["pins"]["failed"]], ["pin-release-not-sent"])
+        self.db.pins, w.admin_creds, self.snaps = [], creds, sending(suspended_snap(), purged_snap())
+        self.new_lease()
+        self.assertEqual(self.close(), 0)
+        self.assertIn(rec["operationId"], self.calls_of("session-action")[0])
 
     def test_a_fence_is_dispatched_once_and_journalled(self):
         """No answer, or nothing sent: no poll of this close fences that worker again, and `status` names the record."""

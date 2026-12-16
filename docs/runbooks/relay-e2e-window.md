@@ -594,6 +594,9 @@ records, and its next write drops them without a word: do not run one while `sta
 - **The earlier sender is gone** once its dispatch is more than 210 s old (its container's 180 s limit plus the client's
   30 s HTTP timeout) and no call container runs. A killed command's container can go on and send, so until then nothing is
   re-sent beside it and nothing replaces it. `close` waits for the same before it re-sends a Delete.
+- A failure before the call container starts (OpenBao, the database, the Lease, the deadline, no docker) proves that
+  nothing was sent: `sent: false`, and the record is what it was before. From the moment docker is started, every failure
+  leaves it `uncertain`, with `sent: null`.
 - Only explicit evidence settles an uncertain record. A journal row or a start job with its id makes it `accepted`. An
   unknown code, a failed sign-in, a 401 or 403, a timeout, a 5xx, a retry that was never sent, or the session's state
   moving settles nothing. Nor does a retry's own refusal: it says nothing about the earlier dispatch.

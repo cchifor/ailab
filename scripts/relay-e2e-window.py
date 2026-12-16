@@ -593,7 +593,7 @@ def undone_agents() -> list[dict]:
         "'sessionId', lj.logical_session_id)), '[]'::json) FROM cluster_start_jobs lj WHERE lj.tenant_id = w.tenant_id "
         "AND lj.worker_id = w.id), 'otherStartJobs', " + OTHER_START_JOBS + ") ORDER BY j.created_at), '[]') "
         "FROM cluster_start_jobs j JOIN workers w ON w.id = j.worker_id AND w.tenant_id = j.tenant_id "
-        "WHERE j.actor_id IN (SELECT id FROM a) AND (" + UNDONE + ")",
+        "WHERE j.actor_id = (SELECT id FROM a) AND (" + UNDONE + ")",  # `=`: an error with two such users rows
         subject=ADMIN_SUBJECT)
     rows = strict_rows(out, "agent lookup")
     for r in rows:  # a name is printed only when this tool made it (it can be anything the hub's database holds)
@@ -849,18 +849,32 @@ def drain_calls(wait_s: float | None = None) -> bool:
         return False
 
 
+def not_started(op: str, e: BaseException) -> tuple[int, dict]:
+    """The result of a write that failed BEFORE its container was started (OpenBao, the database, the Lease, the
+    deadline, no docker; Ctrl-C there too): proof that nothing was sent, so what was recorded for it can be undone. Used
+    only where that is certain: call() up to its docker process, and what bound_call and admin_call do before call()."""
+    log(f"{op}: nothing sent: it failed before its container started ({failure(e)})")
+    return 1, {"op": op, "sent": False, "error": "it failed before the container started: nothing sent"}
+
+
 def call(username: str, password: str, *op: str, timeout: float = 600, mount: str | None = None) -> tuple[int, dict]:
     """mount (download-archive only): one fresh, empty host directory, the container's only writable path (its
     OUT_DIR). On a POSIX host the container runs as this user, so the file it writes there is the caller's.
     A write op (relay-e2e-call.py WRITE_OPS) without --until is refused here, before any container starts. Of the
     container's stderr only the call script's own argument refusals are forwarded (sanitized); any other line is
     withheld and counted (a traceback could quote what the hub answered). A write whose container gave no answer about
-    it (a timeout, no JSON) says `sent: null`: not known. False is only ever evidence that nothing was sent."""
+    it (a timeout, no JSON, any failure once docker was started) says `sent: null`: not known. False is only ever
+    evidence that nothing was sent. So a write always gets an answer here, except for Ctrl-C after the start."""
     write = bool(op) and op[0] in call_tools().WRITE_OPS
     if write and "--until" not in op:
         log(f"refusing, nothing sent: {op[0]} is a write and needs --until (the window's deadline)")
         return 2, {"op": op[0], "sent": False, "error": "a write needs --until: nothing sent"}
-    timeout = capped(timeout)  # a close's calls end with the close (R2): never the full 600 s past its deadline
+    try:
+        timeout = capped(timeout)  # a close's calls end with the close (R2): never the full 600 s past its deadline
+    except ToolFailed as e:
+        if not write:
+            raise
+        return not_started(op[0], e)
     container = container_name(op[0])
     out = []
     if mount is not None:
@@ -872,12 +886,22 @@ def call(username: str, password: str, *op: str, timeout: float = 600, mount: st
                             "--username", username, *op],
                            input=(password + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
                            timeout=timeout)
-    except subprocess.TimeoutExpired:
-        kill_container(container)
-        return 1, {"op": op[0], "error": f"timed out after {timeout:.0f}s", **({"sent": None} if write else {})}
-    except BaseException:  # Ctrl-C: the container must not outlive this process (nor keep writing into the mount)
-        kill_container(container)
-        raise
+    except FileNotFoundError as e:  # there is no docker to execute: no process was ever started
+        if not write:
+            raise ToolFailed(f"relay-e2e-window: docker could not start ({type(e).__name__})") from None
+        return not_started(op[0], e)
+    except BaseException as e:  # a timeout, Ctrl-C: the container must not outlive this call (nor write into the mount)
+        try:
+            kill_container(container)
+        except (Exception, SystemExit) as k:
+            if not write:
+                raise
+            log(f"the call container may still run ({failure(k)})")  # sender_may_run looks for it
+        if isinstance(e, subprocess.TimeoutExpired):
+            return 1, {"op": op[0], "error": f"timed out after {timeout:.0f}s", **({"sent": None} if write else {})}
+        if not write or not isinstance(e, Exception):
+            raise
+        return 1, {"op": op[0], "sent": None, "error": f"failed ({type(e).__name__}) after docker was started"}
     lines = p.stderr.decode("utf-8", "replace").splitlines()
     shown = [call_tools().safe_text(line, 300) for line in lines if ARGPARSE_ERROR_RE.match(line)]
     for line in shown:
@@ -1578,14 +1602,16 @@ def release_own_pins(names: dict, still, end: float, call_fn) -> dict:
                     stopped.extend(["not this tool's now: " + why] if why else [])
                 return stopped[0] if stopped else None
             try:
-                rc, _ = call_fn("unpin", cluster, str(p["workerId"]), str(p["archiveId"]), str(p["pinId"]),
-                                "--until", str(until), recheck=recheck)
+                rc, out = call_fn("unpin", cluster, str(p["workerId"]), str(p["archiveId"]), str(p["pinId"]),
+                                  "--until", str(until), recheck=recheck)
             except (Exception, SystemExit) as e:  # noqa: BLE001 - the other pins, and the session Deletes, go on
                 log(f"{cluster}: the manual pin was not released ({failure(e)})")
                 res["failed"].append(dict(ident, why="pin-release-failed"))
                 continue
             if stopped:
                 res["skipped"].append(dict(ident, why=stopped[0]))
+            elif out.get("sent") is False:
+                res["failed"].append(dict(ident, rc=rc, why="pin-release-not-sent"))
             else:
                 (res["released"] if rc in (0, 4) else res["failed"]).append(dict(ident, rc=rc))
     return res
@@ -1869,15 +1895,20 @@ def _close_steps(lease: Lease, me: str, end: float, rc: int, release_pins: bool,
 
     def admin_call(*args, recheck):
         """One write as the admin, in bound_call's order: the credentials, the recheck of what is written to, the Lease,
-        the container. Nothing slow stands between the last two reads and its start; its own sign-in does come after."""
-        c = admin_creds()
+        the container. Nothing slow stands between the last two reads and its start; its own sign-in does come after. As
+        there, a failure before call() is an answer (not_started), never an exception."""
+        c = None
         try:
-            why = recheck()
-            if why:
-                log(f"{args[0]}: nothing sent: {why}")
-                return 2, {"op": args[0], "sent": False, "error": "it changed since it was first read: nothing sent"}
-            if not still():
-                return 7, {"op": args[0], "sent": False, "error": "the Lease is no longer this close's: nothing sent"}
+            try:
+                c = admin_creds()
+                why = recheck()
+                if why:
+                    log(f"{args[0]}: nothing sent: {why}")
+                    return 2, {"op": args[0], "sent": False, "error": "it changed since it was first read: nothing sent"}
+                if not still():
+                    return 7, {"op": args[0], "sent": False, "error": "the Lease is no longer this close's: nothing sent"}
+            except BaseException as e:  # noqa: BLE001 - whatever it was, call() was not reached
+                return not_started(args[0], e)
             return call(c["username"], c["password"], *args, timeout=SEND_TIMEOUT_S)
         finally:
             c = None
@@ -2424,22 +2455,29 @@ def bound_call(win: Window, *op: str, write: bool = False, recheck=None, timeout
     recheck() -> why not, or None: the ownership, state and bindings the write relies on, read AFTER the credentials and
     right before the Lease check, with nothing slow after it on this host. A gap REMAINS between that read and the hub's
     own check: the container starts and signs in first (seconds; at most `timeout`). Another administrator can change the
-    object in it, and the hub checks only what its own handler checks. This tool does not lock other administrators out."""
-    c = admin_creds()
+    object in it, and the hub checks only what its own handler checks. This tool does not lock other administrators out.
+    A write never raises before its container starts: any failure there is an answer (`sent: false`, not_started)."""
+    c = None
     try:
-        if write:
-            until = int(win.deadline - WRITE_MARGIN_S)
-            why = recheck() if recheck is not None else None
-            if why:
-                log(f"refusing, nothing sent: {why}")
-                return 2, {"op": op[0], "sent": False, "error": "it changed since it was first read: nothing sent"}
-            if not still_bound(win):
-                log("refusing, nothing sent: the Lease is no longer this window's (taken over, or expired)")
-                return 7, {"op": op[0], "sent": False, "error": "the Lease is no longer this window's: nothing sent"}
-            if time.time() >= until:
-                log(f"refusing, nothing sent: less than {WRITE_MARGIN_S} s left in the window")
-                return 7, {"op": op[0], "sent": False, "error": "the window is ending: nothing sent"}
-            op = (*op, "--until", str(until))
+        try:
+            c = admin_creds()
+            if write:
+                until = int(win.deadline - WRITE_MARGIN_S)
+                why = recheck() if recheck is not None else None
+                if why:
+                    log(f"refusing, nothing sent: {why}")
+                    return 2, {"op": op[0], "sent": False, "error": "it changed since it was first read: nothing sent"}
+                if not still_bound(win):
+                    log("refusing, nothing sent: the Lease is no longer this window's (taken over, or expired)")
+                    return 7, {"op": op[0], "sent": False, "error": "the Lease is no longer this window's: nothing sent"}
+                if time.time() >= until:
+                    log(f"refusing, nothing sent: less than {WRITE_MARGIN_S} s left in the window")
+                    return 7, {"op": op[0], "sent": False, "error": "the window is ending: nothing sent"}
+                op = (*op, "--until", str(until))
+        except BaseException as e:  # noqa: BLE001 - whatever it was, call() was not reached
+            if not write:
+                raise
+            return not_started(op[0], e)
         return call(c["username"], c["password"], *op, timeout=timeout)
     finally:
         c = None
@@ -2478,7 +2516,7 @@ def worker_rows(worker: str, timeout: float = PSQL_TIMEOUT_S) -> list[dict]:
         "AND j.worker_id = w.id AND j.installation_id = w.installation_id AND j.actor_id IN (SELECT id FROM a) "
         "AND j.approved_by IN (SELECT id FROM a)), "
         "'otherStartJobs', " + OTHER_START_JOBS + ", "
-        "'undone',(" + UNDONE + "), 'adminUsers', (SELECT count(*) FROM a))) "
+        "'undone', (" + UNDONE + "),'adminUsers', (SELECT count(*) FROM a))) "
         "FROM workers w WHERE w.id = :'worker')::text, '[]')", _timeout=timeout, worker=worker, subject=ADMIN_SUBJECT))
 
 
@@ -4078,7 +4116,8 @@ def resolve_request(key: str, rec: dict, snap: dict | None, now: float | None = 
 def send_request(key: str, rec: dict, session: str, args_fn, send_fn, until: float,
                  must_print: bool = True) -> tuple[dict, int, dict]:
     """Dispatch ONE persisted request. Order (R5): the record exists (reserved), its line is printed (`say`), the
-    record is marked uncertain with its --until, THEN the container starts. A closed pipe drops a never-sent
+    record is marked uncertain with its --until, THEN the container is prepared and started: if this tool dies in between,
+    the record says `uncertain`. A failure it survives before the start is `sent: false` (not_started). A closed pipe drops a never-sent
     reservation and sends nothing, except for close (must_print false): its ids are in the state file, and a lost
     terminal must not leave a session behind. Explicitly nothing sent: the record is what it was. A validated
     {accepted} is `accepted`. A coded refusal this request's handler throws (applicable_refusal) is `refused`, but only
@@ -4094,9 +4133,9 @@ def send_request(key: str, rec: dict, session: str, args_fn, send_fn, until: flo
             if must_print:
                 request_drop(key)
                 return rec, 1, {"sent": False}
-    before = {k: rec[k] for k in DISPATCH_FIELDS}
+    before, args = {k: rec[k] for k in DISPATCH_FIELDS}, args_fn(op)
     rec = request_update(key, status="uncertain", sentCount=rec["sentCount"] + 1, until=until, dispatchedAt=time.time())
-    rc, out = send_fn(args_fn(op))
+    rc, out = send_fn(args)
     if out.get("sent") is False:
         # EXPLICIT evidence that nothing was sent this time (the container's own refusal, the Lease or the deadline): the
         # record is exactly what it was. A never-sent one is reserved again; one that was already uncertain stays so,
@@ -4615,14 +4654,13 @@ def resume_in_window(cluster: str, session: str, preview: str, interval: int, ne
                 forget_session(out)  # what was read before it is not true any more, or not ours to print
             return why
         out["resend"] = a["sentCount"] > 0
-        update(status="uncertain", sentCount=a["sentCount"] + 1, until=until, dispatchedAt=time.time())
-        rc, res = bound_call(
-            win, "add-agent", cluster, "--operation-id", a["operationId"], "--slot", m.group(2), "--wait-s", "0",
-            "--restore-from", a["sourceWorkerId"], "--restore-archive", a["archiveId"],
-            "--restore-sha256", doc["selection"]["sha256"], "--restore-omissions", doc["acceptedOmissions"],
-            "--restore-mode", "native", "--preview-digest", t.view_digest(doc), "--session-id", session,
-            "--name-kind", "successor", "--attempt", str(a["n"]), "--capture-interval-s", str(interval), write=True,
-            recheck=recheck, timeout=SEND_TIMEOUT_S)
+        args = ("add-agent", cluster, "--operation-id", a["operationId"], "--slot", m.group(2), "--wait-s", "0",
+                "--restore-from", a["sourceWorkerId"], "--restore-archive", a["archiveId"],
+                "--restore-sha256", doc["selection"]["sha256"], "--restore-omissions", doc["acceptedOmissions"],
+                "--restore-mode", "native", "--preview-digest", t.view_digest(doc), "--session-id", session,
+                "--name-kind", "successor", "--attempt", str(a["n"]), "--capture-interval-s", str(interval))
+        update(status="uncertain", sentCount=a["sentCount"] + 1, until=until, dispatchedAt=time.time())  # as send_request
+        rc, res = bound_call(win, *args, write=True, recheck=recheck, timeout=SEND_TIMEOUT_S)
         _sent_out(out, res)
         out["replayed"] = t._bool(res.get("replayed"))
         fresh, st = res.get("preview"), _status(res)
