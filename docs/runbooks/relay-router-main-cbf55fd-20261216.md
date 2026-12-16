@@ -224,13 +224,24 @@ production's floor (`raw_floor` of the `account` row in `status_coverage`, read-
      next full hour, and the new pod logged the one expected `journal.rollup_failed` (below);
    - the log: no other `*.failed` storage line. `user_version` 9, 23 tables;
    - dev-worker-3's checks, as in Staging: the two flagged windows, the two refusals, the flagless 24 h without
-     `coveredFrom`, and the two bundle strings. Status reads "since Wed 12:33" on 24 h;
-   - the covered count, while the 24 h answer has a `coveredFrom` later than its `since`: the flagless total minus the flagged
-     one equals the kept requests that started in between. Count them read-only in the pod's database, with the two values
-     from the answer: `SELECT count(*) FROM trajectories WHERE started_at >= <since> AND started_at < <coveredFrom>`. Staging
-     had 33,327 − 8,494 = 24,833 in run 1 and 34,847 − 10,014 = 24,833 in run 6, and production holds exactly 24,833
-     requests for those two times. Read the two answers and the count back to back: live requests that arrive in between
-     shift the difference by a few.
+     `coveredFrom`, and the two bundle strings. The covered check below judges their totals, not one pair of reads. Status
+     reads "since Wed 12:33" on 24 h;
+   - **the covered check**, while the flagged 24 h answer has a numeric `coveredFrom` later than its `since`. Live requests
+     keep arriving, so one pair of reads proves nothing. Take a *bracket*, back to back: the flagless 24 h total (U1), the
+     flagged one (F) and the flagless one again (U2). Count the older requests that the journal still keeps (O), read-only, with
+     the two times from the flagged answer:
+     `SELECT count(*) FROM trajectories WHERE started_at >= <since> AND started_at < <coveredFrom>`.
+     - Take the bracket again if `since`, `coveredFrom` or O changed on the way (a new hour, an eviction), or if O is not
+       more than twice U2 − U1.
+     - It **passes** when F lies between U1 − O and U2 − O. A healthy router always passes, however many requests arrive,
+       because every total only grows. One passing bracket settles the check.
+     - It **fails** when F lies outside that range by more than U2 − U1, the requests that arrived meanwhile. Anything between
+       settles nothing: take another.
+     - The check fails only when **three brackets in a row** fail.
+
+     Staged with 12 requests a second: a right answer passed on the first bracket, and a single wrong read failed one bracket
+     and passed the next. A flagged total that still counted the older requests missed by 23,053 in all three brackets, with 3
+     or 4 requests arriving in each.
 3. `validate-live`: the failing checks must be deploy 5's set (codex text, codex stream, codex tool call), or a subset.
    Deploy 6 did not run it.
 4. Watch for 10 minutes: restarts, journal writes, routed traffic on the accounts that were serving, and `df /data`.
@@ -241,10 +252,8 @@ production's floor (`raw_floor` of the `account` row in `status_coverage`, read-
 - a `*.failed` storage line (`journal.rollup_failed` has its own rule below) or a journal write error; routes without
   `trackingSince`, or a configuration revision after the start that is not the value before the roll;
 - `GET /admin/v1/usage` or the Status reads failing, or the flagless `stats` answer carrying `coveredFrom`;
-- **the flagged total still counts requests from before the floor.** Judge it only when both hold: the flagged answer's
-  `coveredFrom` is a number later than its `since`, and the journal still keeps requests that started between the two
-  (the count in step 2). Then the flagged total must be lower than the flagless one by that count. If it is not, one side is
-  wrong. The flagged side is the one this release changes: `readStats` clips only that path
+- **the covered check of step 2 fails**, by that rule and no other. Then one side is wrong. The flagged side is the one this
+  release changes: `readStats` clips only that path
   (`packages/adapters/sqlite/stats.mjs` lines 161 and 189), so a flagged total that includes the older requests means the
   clip failed, and Status presents unverified figures as covered. A flagless total that has lost them would mean the clip
   reached the callers that did not ask for it, which is a trigger too;
