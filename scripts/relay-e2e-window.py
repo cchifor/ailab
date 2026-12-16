@@ -1162,9 +1162,21 @@ def _request_ok(key: str, r) -> bool:
 
 
 def _dispatch_ok(r: dict) -> bool:
-    """Both times of a dispatch or neither; an uncertain record always has them (sender_may_run and `lost` need them)."""
-    return _opt(_num, r["until"]) and _opt(_num, r["dispatchedAt"]) and (r["until"] is None) == (r["dispatchedAt"] is None) \
-        and (r["status"] != "uncertain" or r["until"] is not None)
+    """The record was sent (sentCount) exactly when it has both times of a dispatch (an unsent one restores all of them:
+    DISPATCH_FIELDS), an HTTP answer needs a dispatch, and the status has the evidence the tool writes it with. Two kinds
+    of ended record were never sent: one the database alone proves (`via`: a Stop's id is derived, so a lost state file's
+    Stop can be in the journal), and a Delete whose session someone else purged (supersede settles it, with no answer).
+    Uncertain and `lost` are the opposite of an answer: only a record without one becomes either (proven_lost), and only a
+    `lost` one lets a new id be used. An attempt alone can be lost unsent (replaced), and one that a start job reopened
+    keeps its earlier first response."""
+    sent, first, request = r["sentCount"] > 0, r["firstResponse"] or {}, "kind" in r
+    if not (_opt(_num, r["until"]) and _opt(_num, r["dispatchedAt"])
+            and (r["until"] is not None) == (r["dispatchedAt"] is not None) == sent) or "status" in first and not sent:
+        return False
+    applied = "accepted" in first if request else bool(first)  # accepted; an attempt's ready and failed, which follow it
+    return {"reserved": not sent and not first, "uncertain": sent and not first, "refused": "code" in first,
+            "lost": not first if sent else "unsent" in first and not request,
+            "settled": applied or not first and r.get("kind") == "delete"}.get(r["status"], applied)
 
 
 def _body_ok(b, session: str, a: dict) -> bool:
@@ -4401,6 +4413,7 @@ def session_in_window(cluster: str, session: str | None, worker: str | None, wai
             out.update(owned=True, lookup=lookup, waitFor=wait_for, reached=None if wait_for is None else False)
             emit_op("session", out)
             return 0 if wait_for is None else 1  # there is no session to wait for
+    t0, budget = time.monotonic(), min(wait_s, win.deadline - time.time())  # --wait-s: from before the session's first read
     why, snap = own_session(session, win)
     out = head("session", win, observed_at(snap))
     out["lookup"] = lookup
@@ -4424,7 +4437,15 @@ def session_in_window(cluster: str, session: str | None, worker: str | None, wai
         return True, None
     reached = None
     if wait_for:
-        ok, got, waited, t = wait_session(session, win.installation, tag, wait_s, cap_epoch=win.deadline)
+        # The first read decides it when it can. With --wait-s 0 it is the only one, however long it took; else it is inside
+        # the bound like every other: one that arrives late is a timeout (its facts are printed), and the polls get the rest.
+        ok, t = tag(snap)
+        got, waited = snap, time.monotonic() - t0 if wait_s > 0 else 0.0
+        if wait_s > 0 and waited >= budget:
+            ok = False
+        elif wait_s > 0 and not ok:
+            ok, got, more, t = wait_session(session, win.installation, tag, budget - waited, cap_epoch=win.deadline)
+            waited += more
         if t == NOT_OURS:  # nothing of the session is printed any more, not even what was ours before
             out.update(owned=False, ownRefusal="it is no longer wholly relay-e2e-admin's", waitFor=wait_for, reached=False,
                        waitedS=round(waited, 1))
@@ -4923,7 +4944,7 @@ def main(argv: list[str]) -> int:
                                                     "SESSION, the worker whose session is looked up")
     pse.add_argument("--wait-for", choices=SESSION_WAIT_FOR, default=None,
                      help="deleted waits for the PURGE, never for the state alone")
-    pse.add_argument("--wait-s", type=int, default=300)
+    pse.add_argument("--wait-s", type=int, default=300, help="0..900, default 300; 0: decided by the first read alone")
     psu = sub.add_parser("suspend", help="Suspend a running session (accepted is not done: waits for the database's "
                                          "Suspended)")
     psu.add_argument("cluster", choices=sorted(INSTALLATIONS))

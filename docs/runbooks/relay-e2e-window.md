@@ -526,7 +526,8 @@ statement is read-only and selects no secret.
 - `session CLUSTER SESSION [--worker W] [--wait-for suspended|running|native-ready|deleted --wait-s N]` is read only,
   takes no lock, and prints every predicate from ONE snapshot (`suspended`/`suspendedWhyNot`, `purged`/`purgeWhyNot`,
   `blockers`, the complete attempts and requests). `--wait-for deleted` waits for the purge. A bounded wait: a read
-  that arrives after the bound counts as a timeout. Every poll checks ownership again: once the session is no longer
+  that arrives after the bound counts as a timeout, the first one included (the bound starts before it); `--wait-s 0` has
+  none, and is decided by the first read alone. Every poll checks ownership again: once the session is no longer
   wholly ours, the wait stops (rc 1, `owned: false`) and prints nothing more of it. The waits of `suspend`, `stop`,
   `delete-session` and `resume` do the same (`outcome: not-ours`): their output then holds our own request only.
 - `session CLUSTER --worker WORKER` looks the worker's session up. `lookup` is its linkage: `logicalSessionId`, each
@@ -594,7 +595,7 @@ records, and its next write drops them without a word: do not run one while `sta
 | `accepted` | the hub accepted it, by its answer, its journal or a start job | only polls |
 | `refused` | its first dispatch got a coded refusal that this request's own handler throws | a new id |
 | `lost` | proven never applied | a new id |
-| `settled` (a resume: `ready` or `failed`) | the database shows the outcome | nothing, or a new request |
+| `settled` (a resume: `ready` or `failed`) | the database shows the outcome. With `sentCount` 0 it was not this request: a Delete that was never sent, of a session someone else purged | nothing, or a new request |
 
 - A re-send is safe: the hub answers an id it already has as a replay (`session-lifecycle.ts:178-190`).
 - **The earlier sender is gone** once its dispatch is more than 210 s old (its container's 180 s limit plus the client's
