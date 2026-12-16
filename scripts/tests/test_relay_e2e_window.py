@@ -1,6 +1,7 @@
 """Tests for the e2e validation window (scripts/relay-e2e-window.py, scripts/relay-e2e-call.py) and its reaper
 (kubernetes/apps/apps/relay/operator-reaper/e2e-reaper.yaml): the close order and its never-stop-early contract
 against fakes, the call script's parsing, and the reaper manifest's safety properties."""
+import argparse
 import gzip
 import hashlib
 import http.server
@@ -15,6 +16,7 @@ import tempfile
 import threading
 import time
 import unittest
+import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from unittest import mock
 from pathlib import Path
@@ -83,6 +85,7 @@ class Close(unittest.TestCase):
         w.end_sso = lambda uid: ev.append(("sso", uid))
         w.emit = lambda obj: None
         w.admin_edited_slots = lambda: []
+        w.admin_manual_pins = lambda: []
 
     def order(self):
         return [e[0] if e[0] != "revoke" else ("revoke-admin" if e[1] == ADMIN_SUBJECT else "revoke-tester")
@@ -195,6 +198,28 @@ class Close(unittest.TestCase):
         self.assertEqual(self.w.close_window(), 1)
         self.assertFalse([e for e in self.events if e[0] == "call"])
         self.assertEqual(self.order()[-3:], ["revoke-admin", "sso", "sso"])
+
+    def test_close_lists_the_manual_pins_still_held_and_never_releases_one(self):
+        held = [{"pinId": "77777777-7777-4777-8777-777777777777", "archiveId": "6666abcd-6666-4666-8666-6666666666ef",
+                 "workerId": AGENT["workerId"], "installationId": AGENT["installationId"]}]
+        reports = []
+        self.w.admin_manual_pins = lambda: held
+        self.w.emit = reports.append
+        self.assertEqual(self.w.close_window(), 0)
+        self.assertEqual(reports[-1]["manualPinsHeld"], held)
+        self.assertFalse([e for e in self.events if e[0] == "call" and e[1] == "unpin"])
+        self.assertEqual(self.order(), ["revoke-tester", "undone", "grant", "call", "undone", "revoke-admin",
+                                        "sso", "sso"])  # the same close: one listing more, nothing else
+
+    def test_a_failed_pin_listing_does_not_stop_the_revokes(self):
+        def boom():
+            raise SystemExit("psql failed")
+        reports = []
+        self.w.admin_manual_pins = boom
+        self.w.emit = reports.append
+        self.assertEqual(self.w.close_window(), 0)
+        self.assertIsNone(reports[-1]["manualPinsHeld"])
+        self.assertIn(("revoke", ADMIN_SUBJECT), self.events)
 
 
 class CallScript(unittest.TestCase):
@@ -314,6 +339,17 @@ class CallScript(unittest.TestCase):
         self.assertIn("error", out)
 
 
+def owned(worker, **kw):
+    """worker_rows' row for an agent relay-e2e-admin added on ailab-k8s-4 (any window's)."""
+    return dict({"workerId": worker, "installationId": "cc741145-f21b-4254-bda5-a901a23fff55", "removed": False,
+                 "createdByAdmin": True, "otherStartJobs": False, "undone": True, "adminUsers": 1}, **kw)
+
+
+def bound_holder(end, inst8="cc741145"):
+    """A holder `open` writes: the window bound to the installation whose id starts with inst8."""
+    return f"window-{inst8}-abcdefabcdef-{int(end)}"
+
+
 class InWindow(unittest.TestCase):
     def setUp(self):
         self.w = load("relay_e2e_window_inwin", ROOT / "scripts" / "relay-e2e-window.py")
@@ -322,9 +358,13 @@ class InWindow(unittest.TestCase):
         self.w.admin_creds = lambda: {"username": "a", "password": "x"}
         self.w.call = lambda *a, **k: (self.calls.append(a[2:]), (0, {"op": a[2]}))[1]
         self.w.emit = lambda obj: None
+        self.w.worker_rows = lambda worker: [owned(worker)]
 
     def with_holder(self, holder, exp):
         self.w.Lease = lambda *_: FakeLease(holder, exp)
+
+    def bound(self):
+        self.with_holder(bound_holder(time.time() + 600 + self.w.CLEANUP_S), time.time() + 600)
 
     def test_a_call_runs_only_inside_an_open_window(self):
         end = int(time.time() + 600 + self.w.CLEANUP_S)
@@ -333,8 +373,7 @@ class InWindow(unittest.TestCase):
         self.assertEqual(self.calls, [("slot-state", "ailab-k8s-4")])
 
     def test_each_slot_edit_gets_a_fresh_operation_id_but_add_replays(self):
-        end = int(time.time() + 600 + self.w.CLEANUP_S)
-        self.with_holder(f"window-abc-{end}", time.time() + 600)
+        self.bound()
         for argv in (["w", "slot", "ailab-k8s-4", "1", "relay-only"], ["w", "slot", "ailab-k8s-4", "1", "relay-only"],
                      ["w", "add", "ailab-k8s-4", "--slot", "1"], ["w", "add", "ailab-k8s-4", "--slot", "1"]):
             self.assertEqual(self.w.main(argv), 0)
@@ -653,7 +692,7 @@ class B2Restore(unittest.TestCase):
         self.assertEqual((rc, out["status"], out["error"]["code"]), (1, 409, "operation_conflict"))
         self.assertNotIn("stack", json.dumps(out))
 
-    def test_add_agent_without_restore_has_no_restore_field_and_keeps_its_error_shape(self):
+    def test_add_agent_without_restore_has_no_restore_field_and_reduces_its_error_to_a_known_code(self):
         job = {"jobId": W2, "installationId": K4, "name": "pw-web-s01", "state": "running", "requestedSlot":
                self.c.slot_name(K4, 1)}
         cl = B2Client({("POST", "/api"): [(202, job)]})
@@ -662,7 +701,10 @@ class B2Restore(unittest.TestCase):
         self.assertNotIn("restoreFrom", cl.sent[0][2])
         self.assertNotIn("restoreFrom", out)
         rc, out = self.c.add_agent(B2Client({("POST", "/api"): [(409, {"code": "x", "y": 1})]}), K4, OP, 0, 1)
-        self.assertEqual(out, {"op": "add-agent", "status": 409, "error": {"code": "x", "y": 1}})
+        self.assertEqual(out, {"op": "add-agent", "sent": True, "status": 409, "error": {"code": "unrecognized"}})
+        rc, out = self.c.add_agent(B2Client({("POST", "/api"): [(409, {"code": "slot_busy", "message": "m"})]}),
+                                   K4, OP, 0, 1)
+        self.assertEqual(out["error"], {"code": "slot_busy"})
 
     def test_add_agent_restore_from_sends_restore_from(self):
         job = {"jobId": W2, "installationId": K4, "name": "pw-web-s02", "state": "running", "requestedSlot":
@@ -697,8 +739,7 @@ class B2Restore(unittest.TestCase):
 
 class B2InWindow(InWindow):
     def open_window(self):
-        end = int(time.time() + 600 + self.w.CLEANUP_S)
-        self.with_holder(f"window-abc-{end}", time.time() + 600)
+        self.bound()
 
     def test_stop_saved_work_and_restore_run_only_in_a_window(self):
         self.with_holder("", 0)
@@ -1403,6 +1444,822 @@ class DownloadWindow(unittest.TestCase):
         c = load("relay_e2e_call_dl_pins", ROOT / "scripts" / "relay-e2e-call.py")
         self.assertEqual((c.DOWNLOAD_PART, c.DOWNLOAD_MAX_S), (self.w.ARCHIVE_PART, self.w.DOWNLOAD_S))
         self.assertEqual(c.OUT_DIR, "/out")
+
+
+# ---------------------------------------------------------------- acceptance 2a (Relay v0.24.0)
+K3 = "bb258def-09c2-43fd-a206-55f01b21577c"
+A2 = "6666abcd-6666-4666-8666-6666666666ef"
+P1 = "77777777-7777-4777-8777-777777777777"
+SEL_SHA = "e" * 64
+OMIT = "f" * 64
+LEAKS = ("https://", "evil.example", "Bearer", "tok3n", "s3cr3t")
+LEAKY = {"code": "https://evil.example/cb?token=tok3n", "error": "Bearer tok3n", "message": "password=s3cr3t",
+         "details": [{"url": "https://evil.example"}]}
+
+
+def hub_selection(**kw):
+    """A RestoreSelection (v0.24.0 packages/contracts/worker-restore.ts:31) as the hub answers it."""
+    return dict({"archiveId": A2, "sha256": SEL_SHA, "capturedAt": 1765900000000, "bytes": 4096,
+                 "omissions": {"counts": {"entries": 3, "withheld": 0, "redacted": 1, "trimmed": 0, "partial": False},
+                               "withheldCorrupt": []},
+                 "recovery": {"piVersion": "0.70.2", "sessionPath": "harness/pi/sessions/s1/2026-12-16.jsonl",
+                              "sessionId": "s1", "captureKind": "stopped"},
+                 "usable": True}, **kw)
+
+
+def hub_preview(**kw):
+    """The restore-preview answer (agent-archives/admin.ts:687)."""
+    return dict({"selection": hub_selection(), "acceptedOmissions": OMIT, "nativeCompatible": True, "prepares": True,
+                 "piVersion": "0.70.2"}, **kw)
+
+
+def archive_row(**kw):
+    """archive_rows' row: an on-demand capture of W1 on ailab-k8s-4."""
+    return dict({"workerId": W1, "installationId": K4, "state": "ready", "reason": "on-demand", "storedBytes": 3000,
+                 "streamBytes": 4096, "streamSha256": SEL_SHA, "addedByAdmin": True, "adminUsers": 1}, **kw)
+
+
+def pin_row(**kw):
+    """pin_rows' row: relay-e2e-admin's manual pin P1 on A2 of W1 on ailab-k8s-4."""
+    return dict({"pinId": P1, "archiveId": A2, "kind": "manual", "createdByAdmin": True, "released": False,
+                 "workerId": W1, "installationId": K4, "adminUsers": 1}, **kw)
+
+
+class FakeAdmin:
+    """relay-admin-call.py as relay-e2e-call.py main uses it: Client, login, logout, Fail."""
+
+    class Fail(Exception):
+        pass
+
+    def __init__(self, routes, logout=("signed out", True), login_error=None):
+        self.client = B2Client(routes)
+        self.Client = lambda relay: self.client
+        self._logout, self.login_error = logout, login_error
+
+    def login(self, c, username, password):
+        if self.login_error:
+            raise self.Fail(self.login_error)
+
+    def logout(self, c):
+        return self._logout
+
+
+class TwoACall(unittest.TestCase):
+    """relay-e2e-call.py's 2a ops against a mocked hub: the exact requests, whitelisted output, no retries."""
+
+    def setUp(self):
+        self.c = load("relay_e2e_call_2a", ROOT / "scripts" / "relay-e2e-call.py")
+        self.until = time.time() + 600
+
+    def assertNoLeak(self, out):
+        s = out if isinstance(out, str) else json.dumps(out)
+        for bad in LEAKS:
+            self.assertNotIn(bad, s)
+
+    def outcome(self, **kw):
+        return dict({"archiveId": A2, "outcome": "queued", "code": None, "requestedAt": "2026-12-16T10:00:00.000Z",
+                     "capturedAt": None, "recoveryStatus": "unknown"}, **kw)
+
+    def test_capture_now_sends_one_post_of_the_given_id(self):
+        cl = B2Client({("POST", f"/api/clusters/agents/{W1}/captures"): [(200, self.outcome(token="tok3n"))]})
+        rc, out = self.c.capture_now(cl, W1, A2, self.until)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(cl.sent, [("POST", f"/api/clusters/agents/{W1}/captures", {"archiveId": A2})])
+        self.assertEqual(out["capture"], dict(self.outcome(), available=None))
+        self.assertEqual((out["sent"], out["status"]), (True, 200))
+        self.assertNoLeak(out)
+        rc, out = self.c.capture_now(B2Client({("POST", "/api"): [(200, self.outcome(archiveId=OP))]}), W1, A2,
+                                     self.until)
+        self.assertEqual(rc, 1)  # an answer for another capture
+
+    def test_capture_now_without_an_answer_is_ambiguous_and_never_retried(self):
+        sent = []
+
+        class Dead:
+            def api(self, *a):
+                sent.append(a)
+                raise TimeoutError("read timed out https://relay.chifor.me/api?token=tok3n")
+        rc, out = self.c.capture_now(Dead(), W1, A2, self.until)
+        self.assertEqual((rc, len(sent), out["sent"]), (1, 1, True))
+        self.assertNotIn("status", out)
+        self.assertIn("query before any retry", out["error"])
+        self.assertNoLeak(out)
+
+    def test_a_write_past_the_deadline_sends_nothing(self):
+        cl, late = B2Client({}), time.time() - 1
+        for rc, out in (self.c.capture_now(cl, W1, A2, late), self.c.pin(cl, W1, A2, late),
+                        self.c.unpin(cl, W1, A2, P1, late), self.c.remove_agent(cl, W1, OP, late),
+                        self.c.add_agent(cl, K4, OP, 0, 1, until=late)):
+            self.assertEqual((rc, out["sent"], out["error"]), (1, False, self.c.LATE))
+        self.assertEqual(cl.sent, [])
+        cl = B2Client({("GET", f"/api/clusters/{K4}/agents"): [(200, {"items": [{"workerId": W1}]})]})
+        rc, out = self.c.stop_agent(cl, K4, W1, OP, 0, until=late)
+        self.assertEqual((rc, out["sent"], [m for m, _, _ in cl.sent]), (1, False, ["GET"]))
+
+    def test_captures_reads_the_status_or_one_capture(self):
+        status = {"latestCapturedAt": 1765900000000, "finalConfirmed": False, "capable": True,
+                  "captureIntervalSeconds": 1800, "running": True, "request": self.outcome(code="https://evil.example"),
+                  "url": "https://evil.example"}
+        saved = self.outcome(outcome="saved", capturedAt="2026-12-16T10:01:00Z", recoveryStatus="usable",
+                             available=True)
+        cl = B2Client({("GET", f"/api/clusters/agents/{W1}/captures/{A2}"): [(200, saved)],
+                       ("GET", f"/api/clusters/agents/{W1}/captures"): [(200, status)]})
+        rc, out = self.c.captures(cl, W1, None)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(out["captures"], {"latestCapturedAt": 1765900000000, "finalConfirmed": False,
+                                           "capable": True, "captureIntervalSeconds": 1800, "running": True,
+                                           "request": dict(self.outcome(), available=None)})
+        self.assertNoLeak(out)
+        rc, out = self.c.captures(cl, W1, A2)
+        self.assertEqual((rc, out["capture"]["outcome"], out["capture"]["available"]), (0, "saved", True))
+        self.assertEqual(cl.sent, [("GET", f"/api/clusters/agents/{W1}/captures", None),
+                                   ("GET", f"/api/clusters/agents/{W1}/captures/{A2}", None)])
+
+    def test_restore_preview_keeps_the_complete_selection_schema(self):
+        cl = B2Client({("GET", f"/api/clusters/environments/{K4}/agents/{W1}/restore-preview"): [(200, hub_preview())]})
+        rc, out = self.c.restore_preview(cl, K4, W1, A2, "native")
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(cl.sent, [("GET", f"/api/clusters/environments/{K4}/agents/{W1}/restore-preview"
+                                           f"?archiveId={A2}", None)])
+        pv = out["preview"]
+        self.assertEqual(set(pv), set(self.c.PREVIEW_KEYS))
+        self.assertEqual((pv["installationId"], pv["workerId"], pv["archiveId"], pv["mode"]), (K4, W1, A2, "native"))
+        self.assertEqual(pv["selection"], hub_selection())  # every RestoreSelection field, as the hub froze it
+        self.assertEqual((pv["acceptedOmissions"], pv["nativeCompatible"], pv["prepares"], pv["piVersion"],
+                          pv["blocking"]), (OMIT, True, True, "0.70.2", []))
+        self.assertIsNone(self.c.preview_file_refusal(pv, K4, W1))
+
+    def test_restore_preview_names_each_blocking_refusal(self):
+        leaky_path = dict(hub_selection()["recovery"], sessionPath="https://evil.example/x?token=tok3n")
+        cases = ((hub_preview(selection=None, acceptedOmissions=None, nativeCompatible=False), "native",
+                  ["no_selection", "omissions_digest_missing", "native_incompatible"]),
+                 (hub_preview(prepares=False), "files-only", ["not_prepared"]),
+                 (hub_preview(nativeCompatible=False), "native", ["native_incompatible"]),
+                 (hub_preview(nativeCompatible=False), "files-only", []),
+                 (hub_preview(selection=hub_selection(archiveId=OP)), "native", ["archive_mismatch"]),
+                 (hub_preview(selection=hub_selection(extra=1)), "native", ["selection_malformed"]),
+                 (hub_preview(selection=hub_selection(recovery=leaky_path)), "native", ["selection_malformed"]),
+                 (hub_preview(acceptedOmissions="tok3n"), "native", ["omissions_digest_missing"]))
+        for body, mode, blocking in cases:
+            pv = self.c.preview_view(body, K4, W1, A2, mode)
+            self.assertEqual(pv["blocking"], blocking, body)
+            self.assertNoLeak(pv)
+            rc, out = self.c.restore_preview(B2Client({("GET", "/api"): [(200, body)]}), K4, W1, A2, mode)
+            self.assertEqual(rc, 1 if blocking else 0, body)
+
+    def test_a_preview_file_must_be_an_unedited_unblocked_view_of_this_worker(self):
+        good = self.c.preview_view(hub_preview(), K4, W1, A2, "native")
+        self.assertIsNone(self.c.preview_file_refusal(good, K4, W1))
+
+        def edited(**kw):
+            d = json.loads(json.dumps(good))
+            d.update(kw)
+            return d
+        no_sha = {k: v for k, v in good["selection"].items() if k != "sha256"}
+        cases = (({k: v for k, v in good.items() if k != "selection"}, "lacks selection"),
+                 (edited(note="x"), "never writes"),
+                 (edited(installationId=K3), "another installation"),
+                 (edited(workerId=W2), "another worker"),
+                 (edited(mode="fast"), "malformed"),
+                 (edited(selection=no_sha), "lacks a sha256"),
+                 (edited(acceptedOmissions=None), "lacks acceptedOmissions"),
+                 (edited(selection=dict(good["selection"], bytes=10)), "edited"),  # below the schema's 1024
+                 (edited(blocking=["not_prepared"]), "edited"),
+                 (edited(prepares=False), "edited"),  # blocking no longer says what it would
+                 (self.c.preview_view(hub_preview(prepares=False), K4, W1, A2, "native"), "blocked"),
+                 ([], "not a restore-preview"))
+        for doc, why in cases:
+            self.assertIn(why, self.c.preview_file_refusal(doc, K4, W1) or "", doc)
+
+    def restore(self, view):
+        return {"archiveId": view["archiveId"], "sha256": view["selection"]["sha256"],
+                "acceptedOmissions": view["acceptedOmissions"], "mode": view["mode"],
+                "previewDigest": self.c.view_digest(view)}
+
+    def test_add_with_a_preview_restores_exactly_the_files_selection(self):
+        view = self.c.preview_view(hub_preview(), K4, W1, A2, "native")
+        job = {"jobId": W2, "installationId": K4, "name": "pw-web-s01", "state": "running",
+               "requestedSlot": "relay-cc741145-s01"}
+        cl = B2Client({("GET", "/api/clusters/environments/"): [(200, hub_preview())],
+                       ("POST", f"/api/clusters/{K4}/agents"): [(202, job)]})
+        rc, out = self.c.add_agent(cl, K4, OP, 0, 1, W1, 900, self.restore(view), self.until)
+        self.assertEqual(rc, 0, out)
+        (m1, p1, _), (m2, p2, body) = cl.sent  # a fresh preview, then the one POST
+        self.assertEqual((m1, m2), ("GET", "POST"))
+        self.assertEqual(p1, f"/api/clusters/environments/{K4}/agents/{W1}/restore-preview?archiveId={A2}")
+        self.assertEqual(body["restoreFrom"], {"workerId": W1, "archiveId": A2, "sha256": SEL_SHA,
+                                               "acceptedOmissions": OMIT, "mode": "native"})
+        self.assertEqual(set(body), {"operationId", "name", "channelId", "slot", "captureIntervalSeconds",
+                                     "restoreFrom"})  # no lifetime: AddClusterAgent has none (clusters.ts:797)
+        self.assertEqual(body["captureIntervalSeconds"], 900)
+        self.assertEqual((out["preview"], out["restoreArchive"]), (view, A2))
+
+    def test_add_with_a_stale_or_blocked_preview_sends_nothing(self):
+        view = self.c.preview_view(hub_preview(), K4, W1, A2, "native")
+        cases = ((200, hub_preview(selection=hub_selection(sha256="d" * 64))),  # another capture is frozen now
+                 (200, hub_preview(acceptedOmissions="c" * 64)),  # the omissions changed
+                 (200, hub_preview(selection=hub_selection(bytes=8192))),  # any field: the digest differs
+                 (200, hub_preview(prepares=False)),  # blocked now
+                 (200, hub_preview(selection=None)),
+                 (404, LEAKY))
+        for st, body in cases:
+            cl = B2Client({("GET", "/api/clusters/environments/"): [(st, body)]})
+            rc, out = self.c.add_agent(cl, K4, OP, 0, 1, W1, None, self.restore(view), self.until)
+            self.assertEqual((rc, out["sent"], len(cl.sent)), (1, False, 1), body)
+            self.assertIn("nothing sent", out["error"])
+            self.assertNoLeak(out)
+
+    def test_add_takes_a_capture_interval_in_range_only(self):
+        self.assertEqual(self.c.CAPTURE_INTERVAL, (900, 2147483647))  # worker-archive.ts:9
+        for bad in (899, 2 ** 31, True):
+            with self.assertRaises(ValueError):
+                self.c.add_agent(B2Client({}), K4, OP, 0, 1, capture_interval=bad)
+
+    def test_pin_posts_an_empty_body_and_prints_a_manual_pin_without_user_ids(self):
+        pin = {"id": P1, "kind": "manual", "createdAt": 1, "expiresAt": None, "createdBy": "tok3n"}
+        path = f"/api/clusters/agents/{W1}/archives/{A2}/pins"
+        cl = B2Client({("POST", path): [(200, {"pin": pin})]})
+        rc, out = self.c.pin(cl, W1, A2, self.until)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(cl.sent, [("POST", path, {})])
+        self.assertEqual(out["pin"], {"id": P1, "kind": "manual", "createdAt": 1, "expiresAt": None})
+        self.assertNoLeak(out)
+        for kind in ("final", "restore", "session", "other"):
+            rc, out = self.c.pin(B2Client({("POST", "/api"): [(200, {"pin": dict(pin, kind=kind)})]}), W1, A2,
+                                 self.until)
+            self.assertEqual(rc, 1, kind)
+
+    def test_unpin_deletes_one_pin_and_reports_the_hubs_refusal_code(self):
+        path = f"/api/clusters/agents/{W1}/archives/{A2}/pins/{P1}"
+        cl = B2Client({("DELETE", path): [(200, {"released": True})]})
+        rc, out = self.c.unpin(cl, W1, A2, P1, self.until)
+        self.assertEqual((rc, out["released"], cl.sent), (0, True, [("DELETE", path, None)]))
+        cl = B2Client({("DELETE", path): [(409, {"code": "archive_system_pin", "error": "The final pin is ..."})]})
+        rc, out = self.c.unpin(cl, W1, A2, P1, self.until)
+        self.assertEqual((rc, out["error"]), (1, {"code": "archive_system_pin"}))
+
+    def test_remove_posts_the_consoles_remove_with_the_operation_id(self):
+        view = {"workerId": W1, "name": "pw-web-s01", "state": "stopping", "pendingOperationIds": [OP, "tok3n"],
+                "cloneUrl": "https://evil.example"}
+        path = f"/api/clusters/agents/{W1}/remove"
+        cl = B2Client({("POST", path): [(200, view)]})
+        rc, out = self.c.remove_agent(cl, W1, OP, self.until)
+        self.assertEqual(rc, 0, out)
+        self.assertEqual(cl.sent, [("POST", path, {"operationId": OP})])
+        self.assertEqual((out["agent"]["state"], out["agent"]["pendingOperationIds"]), ("stopping", [OP]))
+        self.assertNoLeak(out)
+        rc, out = self.c.remove_agent(B2Client({("POST", "/api"): [(200, dict(view, workerId=W2))]}), W1, OP,
+                                      self.until)
+        self.assertEqual(rc, 1)
+
+    def test_refused_answers_print_a_known_code_only(self):
+        ops = (lambda cl: self.c.capture_now(cl, W1, A2, self.until), lambda cl: self.c.captures(cl, W1, None),
+               lambda cl: self.c.captures(cl, W1, A2), lambda cl: self.c.restore_preview(cl, K4, W1, A2, "native"),
+               lambda cl: self.c.pin(cl, W1, A2, self.until), lambda cl: self.c.unpin(cl, W1, A2, P1, self.until),
+               lambda cl: self.c.remove_agent(cl, W1, OP, self.until),
+               lambda cl: self.c.add_agent(cl, K4, OP, 0, 1, until=self.until),
+               lambda cl: self.c.add_agent(cl, K4, OP, 0, 1, W1, until=self.until),
+               lambda cl: self.c.revoke_agent(cl, W1, OP))
+        for st in (400, 409, 500):
+            for op in ops:
+                rc, out = op(B2Client({(m, "/api"): [(st, LEAKY)] for m in ("GET", "POST", "DELETE")}))
+                self.assertEqual((rc, out["error"]), (1, {"code": "unrecognized"}))
+                self.assertNoLeak(out)
+        self.assertEqual(self.c._code({"error": "Invalid request", "details": [1]}), {"code": None})
+        self.assertEqual(self.c._code("junk"), {"code": None})
+        self.assertEqual(self.c._code({"code": "capture_busy", "error": "x"}), {"code": "capture_busy"})
+        # the older ops' refusals (revise, saved-work, download-archive) keep their shape, sanitized
+        self.assertEqual(self.c._error(LEAKY), {"code": None, "message": "<withheld>", "error": "<withheld>"})
+        self.assertEqual(self.c._error({"code": "digest_mismatch", "message": "m"}),
+                         {"code": "digest_mismatch", "message": "m", "error": None})
+
+    def test_safe_text_withholds_urls_and_credentials(self):
+        for s in ("sign-in failed at https://id.chifor.me/realms/relay/protocol?code=tok3n&state=s3cr3t",
+                  "Authorization: Bearer tok3n", "bearer tok3n", "password=s3cr3t", 'body {"access_token": "tok3n"}',
+                  "session_token: tok3n", "x " + "A1b2" * 12):
+            out = self.c.safe_text(s)
+            self.assertIn("<withheld>", out, s)
+            self.assertNoLeak(out)
+            self.assertNotIn("A1b2A1b2", out)
+        self.assertEqual(self.c.safe_text("login failed (403)"), "login failed (403)")
+
+    def run_main(self, argv, fake, stdin="pw\n"):
+        out = io.StringIO()
+        with mock.patch.object(self.c, "_admin_call", lambda: fake), \
+                mock.patch.object(self.c.sys, "argv", ["c", "--username", "u", *argv]), \
+                mock.patch.object(self.c.sys, "stdin", io.StringIO(stdin)), redirect_stdout(out):
+            rc = self.c.main()
+        return rc, json.loads(out.getvalue().strip().splitlines()[-1])
+
+    def test_every_2a_op_through_the_call_cli(self):
+        until = ["--until", str(int(time.time() + 600))]
+        status = {"latestCapturedAt": None, "finalConfirmed": False, "capable": True, "captureIntervalSeconds": 1800,
+                  "running": True, "request": None}
+        base = f"/api/clusters/agents/{W1}"
+        routes = {("POST", f"{base}/captures"): [(200, self.outcome())],
+                  ("GET", f"{base}/captures/{A2}"): [(200, self.outcome())],
+                  ("GET", f"{base}/captures"): [(200, status)],
+                  ("GET", f"/api/clusters/environments/{K4}/agents/{W1}/restore-preview"): [(200, hub_preview())],
+                  ("POST", f"{base}/archives/{A2}/pins"): [(200, {"pin": {"id": P1, "kind": "manual"}})],
+                  ("DELETE", f"{base}/archives/{A2}/pins/{P1}"): [(200, {"released": True})],
+                  ("POST", f"{base}/remove"): [(200, {"workerId": W1, "state": "stopping"})],
+                  ("POST", f"/api/clusters/{K4}/agents"): [(202, {"jobId": W2, "installationId": K4,
+                                                                  "name": "pw-web-s01", "state": "running",
+                                                                  "requestedSlot": "relay-cc741145-s01"})]}
+        view = self.c.preview_view(hub_preview(), K4, W1, A2, "native")
+        preview = (f"/api/clusters/environments/{K4}/agents/{W1}/restore-preview?archiveId={A2}")
+        cases = ((["capture-now", "ailab-k8s-4", W1, "--archive-id", A2, *until], [("POST", f"{base}/captures")]),
+                 (["captures", "ailab-k8s-4", W1], [("GET", f"{base}/captures")]),
+                 (["captures", "ailab-k8s-4", W1, "--archive", A2], [("GET", f"{base}/captures/{A2}")]),
+                 (["restore-preview", "ailab-k8s-4", W1, "--archive", A2], [("GET", preview)]),
+                 (["restore-preview", "ailab-k8s-4", W1, "--archive", A2, "--mode", "files-only"], [("GET", preview)]),
+                 (["pin", "ailab-k8s-4", W1, A2, *until], [("POST", f"{base}/archives/{A2}/pins")]),
+                 (["unpin", "ailab-k8s-4", W1, A2, P1, *until], [("DELETE", f"{base}/archives/{A2}/pins/{P1}")]),
+                 (["remove-agent", "ailab-k8s-4", W1, "--operation-id", OP, *until], [("POST", f"{base}/remove")]),
+                 (["add-agent", "ailab-k8s-4", "--operation-id", OP, "--wait-s", "0", "--slot", "1",
+                   "--capture-interval-s", "900", "--restore-from", W1, "--restore-archive", A2, "--restore-sha256",
+                   SEL_SHA, "--restore-omissions", OMIT, "--restore-mode", "native", "--preview-digest",
+                   self.c.view_digest(view), *until], [("GET", preview), ("POST", f"/api/clusters/{K4}/agents")]))
+        for argv, want in cases:
+            fake = FakeAdmin(routes)
+            rc, out = self.run_main(argv, fake)
+            self.assertEqual(rc, 0, (argv, out))
+            self.assertEqual([s[:2] for s in fake.client.sent], want, argv)
+            self.assertEqual((out["op"], out["logout"]), (argv[0], "signed out"))
+
+    def test_the_call_cli_refuses_bad_2a_arguments_before_reading_the_password(self):
+        now = int(time.time())
+        add = ["add-agent", "ailab-k8s-4", "--operation-id", OP]
+        cases = ((["capture-now", "ailab-k8s-4", W1, "--archive-id", A2], "--until"),
+                 (["capture-now", "ailab-k8s-4", W1, "--archive-id", A2, "--until", str(now - 5)], "--until"),
+                 (["pin", "ailab-k8s-4", W1, A2, "--until", str(now + 4000)], "--until"),
+                 (["pin", "ailab-k8s-4", W1, A2.upper(), "--until", str(now + 60)], "lowercase UUIDs"),
+                 (["unpin", "ailab-k8s-4", W1, A2, "nope", "--until", str(now + 60)], "lowercase UUIDs"),
+                 (["remove-agent", "ailab-k8s-4", W1, "--operation-id", OP], "--until"),
+                 (["restore-preview", "ailab-k8s-4", W1], "--archive"),
+                 (["restore-preview", "ailab-k8s-4", W1, "--archive", A2, "--mode", "fast"], "invalid choice"),
+                 (add + ["--capture-interval-s", "899"], "900..2147483647"),
+                 (add + ["--restore-archive", A2], "a preview restore needs"),
+                 (add + ["--restore-from", W1, "--restore-archive", A2, "--restore-sha256", "A" * 64,
+                         "--restore-omissions", OMIT, "--restore-mode", "native", "--preview-digest", OMIT],
+                  "64 lowercase hex"),
+                 (add + ["--until", str(now + 4000)], "--until"),
+                 (["revoke-all", "ailab-k8s-4"], "invalid choice"))
+        for argv, why in cases:
+            err = io.StringIO()
+            with mock.patch.object(self.c.sys, "argv", ["c", "--username", "u", *argv]), \
+                    mock.patch.object(self.c.sys, "stdin", io.StringIO("pw\n")) as stdin, \
+                    self.assertRaises(SystemExit) as e, redirect_stderr(err):
+                self.c.main()
+            self.assertEqual(e.exception.code, 2, argv)
+            self.assertIn(why, err.getvalue(), argv)
+            self.assertEqual(stdin.tell(), 0, argv)  # the password was never read
+
+    def test_an_op_argparse_would_never_pass_reaches_no_write(self):
+        fake = FakeAdmin({})
+        ns = argparse.Namespace(op="revoke-all", relay="r", username="u")
+        with mock.patch.object(self.c.argparse.ArgumentParser, "parse_args", lambda *_a, **_k: ns):
+            rc, out = self.run_main([], fake)
+        self.assertEqual((rc, fake.client.sent), (2, []))
+        self.assertIn("unknown op", out["error"])
+
+    def test_sign_in_sign_out_and_failure_text_is_sanitized(self):
+        fake = FakeAdmin({}, login_error="login failed: https://id.chifor.me/cb?code=tok3n&state=s3cr3t")
+        rc, out = self.run_main(["captures", "ailab-k8s-4", W1], fake)
+        self.assertEqual(rc, 2)
+        self.assertNoLeak(out)
+        fake = FakeAdmin({("GET", "/api"): [(200, {})]},
+                         logout=("logout answered 500 at https://relay.chifor.me/x?token=tok3n", False))
+        rc, out = self.run_main(["captures", "ailab-k8s-4", W1], fake)
+        self.assertEqual(rc, 4)
+        self.assertNoLeak(out)
+
+        def boom(_c):
+            raise ConnectionError("https://relay.chifor.me tok3n")
+        fake = FakeAdmin({})
+        fake.logout = boom
+        with mock.patch.object(self.c, "pin", side_effect=RuntimeError("https://evil.example tok3n")):
+            rc, out = self.run_main(["pin", "ailab-k8s-4", W1, A2, "--until", str(int(time.time() + 600))], fake)
+        self.assertEqual(rc, 1)
+        self.assertIsNone(out["sent"])  # it escaped the op's own send: not known to be unsent
+        self.assertIn("query before any retry", out["error"])
+        self.assertNoLeak(out)
+
+
+class SeqLease(FakeLease):
+    """A Lease that changes (another holder, or an expiry) after `after` reads: between the window check and the
+    write's own check."""
+
+    def __init__(self, holder, exp, then, after=1):
+        super().__init__(holder, exp)
+        self.then, self.after, self.reads = then, after, 0
+
+    def current(self):
+        self.reads += 1
+        if self.reads > self.after:
+            self.holder, self.exp = self.then
+        return super().current()
+
+
+class TwoAWindow(unittest.TestCase):
+    """relay-e2e-window.py's 2a commands: window binding, database ownership, the requests passed to the container."""
+
+    def setUp(self):
+        w = self.w = load("relay_e2e_window_2a", ROOT / "scripts" / "relay-e2e-window.py")
+        self.t = w.call_tools()
+        self.real_say = w.say
+        self.calls, self.answers, self.emitted, self.said, self.order = [], {}, [], [], []
+        w.lease_tools = lambda: (None, None)
+        w.admin_creds = lambda: {"username": "a", "password": "x"}
+
+        def call(_user, _pw, *op, **_k):
+            self.calls.append(op)
+            self.order.append(("call", op[0]))
+            a = self.answers.get(op[0], (0, {"op": op[0], "sent": True, "status": 200}))
+            return a(op) if callable(a) else a
+        w.call = call
+        w.emit = self.emitted.append
+        w.say = lambda obj: (self.said.append(obj), self.order.append(("say", obj["archiveId"])))
+        self.rows = {W1: [owned(W1)]}
+        w.worker_rows = lambda worker: self.rows.get(worker, [])
+        self.archives = {A2: [archive_row()]}
+        w.archive_rows = lambda a: self.archives.get(a, [])
+        self.pins = {P1: [pin_row()]}
+        w.pin_rows = lambda p: self.pins.get(p, [])
+        self.held = []
+        w.archive_manual_pins = lambda a: self.held
+        self.state = tempfile.mkdtemp()
+        self.addCleanup(shutil.rmtree, self.state, True)
+        env = mock.patch.dict(os.environ, {w.STATE_DIR_ENV: self.state})
+        env.start()
+        self.addCleanup(env.stop)
+        quiet = redirect_stderr(io.StringIO())
+        quiet.__enter__()
+        self.addCleanup(quiet.__exit__, None, None, None)
+        self.end = time.time() + 600
+        self.holder = bound_holder(self.end + w.CLEANUP_S)
+        self.lease = FakeLease(self.holder, self.end + 30)
+        w.Lease = lambda *_: self.lease
+
+    def main(self, *argv):
+        return self.w.main(["w", *argv])
+
+    def arg(self, op, flag):
+        return op[op.index(flag) + 1]
+
+    WRITES = (("capture-now", W1), ("pin", W1, A2), ("unpin", W1, A2, P1), ("remove", W1, "--wait-s", "0"),
+              ("add", "ailab-k8s-4", "--slot", "1"), ("stop", "ailab-k8s-4", W1))
+    READS = (("captures", W1), ("captures", W1, "--archive", A2), ("restore-preview", W1, "--archive", A2),
+             ("add", "ailab-k8s-4", "--slot", "1", "--restore-from", W1))
+
+    def test_no_open_window_or_no_bound_installation_sends_nothing(self):
+        for holder in ("", "reaper-pod", f"close-xyz-{int(self.end)}",
+                       f"window-abcdefabcdef-{int(self.end + self.w.CLEANUP_S)}",  # an older tool's: bound to nothing
+                       bound_holder(self.end + self.w.CLEANUP_S, "deadbeef")):  # no pinned installation
+            self.lease.holder = holder
+            for argv in self.WRITES + self.READS:
+                self.assertEqual(self.main(*argv), 7, (holder, argv))
+        self.lease.holder, self.lease.exp = self.holder, time.time() - 1  # the Lease expired
+        for argv in self.WRITES + self.READS:
+            self.assertEqual(self.main(*argv), 7, argv)
+        self.lease.holder, self.lease.exp = bound_holder(time.time() - 1 + self.w.CLEANUP_S), self.end  # past deadline
+        for argv in self.WRITES + self.READS:
+            self.assertEqual(self.main(*argv), 7, argv)
+        self.assertEqual(self.calls, [])
+
+    def test_a_lease_taken_over_or_expired_before_the_write_sends_nothing(self):
+        other = self.holder.replace("abcdefabcdef", "123456123456")  # another window, same installation
+        for then in ((other, self.end + 30), (self.holder, time.time() - 1)):
+            for argv in self.WRITES:
+                self.lease = SeqLease(self.holder, self.end + 30, then)
+                self.assertEqual(self.main(*argv), 7, (then, argv))
+                self.assertIs(self.emitted[-1]["sent"], False, argv)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.w.pending_captures(), {})  # a capture-now that sent nothing is not pending
+
+    def test_each_write_carries_the_windows_deadline_and_the_bound_cluster(self):
+        for argv in self.WRITES:
+            self.main(*argv)
+        self.assertEqual([c[0] for c in self.calls], ["capture-now", "pin", "unpin", "remove-agent", "add-agent",
+                                                      "stop-agent"])
+        for op in self.calls:
+            self.assertEqual((op[1], self.arg(op, "--until")), ("ailab-k8s-4", str(int(self.end))), op)
+        self.calls.clear()
+        for argv in self.READS[:3]:
+            self.assertEqual(self.main(*argv), 0, argv)
+        self.assertTrue(all("--until" not in op for op in self.calls))
+
+    def test_add_and_stop_act_only_on_the_bound_installation(self):
+        for argv in (("add", "ailab-k8s-3", "--slot", "1"), ("stop", "ailab-k8s-3", W1)):
+            self.assertEqual(self.main(*argv), 2, argv)
+        self.assertEqual(self.calls, [])
+
+    def test_an_agent_relay_e2e_admin_did_not_add_is_refused(self):
+        ops = (("capture-now", W1), ("captures", W1), ("restore-preview", W1, "--archive", A2), ("pin", W1, A2),
+               ("unpin", W1, A2, P1), ("remove", W1), ("stop", "ailab-k8s-4", W1),
+               ("add", "ailab-k8s-4", "--slot", "1", "--restore-from", W1))
+        for rows in ([], [owned(W1, createdByAdmin=False)],  # the owner's agent on the same cluster
+                     [owned(W1, otherStartJobs=True)], [owned(W1, installationId=K3)], [owned(W1, adminUsers=0)],
+                     [owned(W1, adminUsers=2)], [owned(W1), owned(W1)], [owned(W1, createdByAdmin=None)]):
+            self.rows[W1] = rows
+            for argv in ops:
+                self.assertEqual(self.main(*argv), 2, (rows, argv))
+        self.assertEqual(self.calls, [])
+
+    def test_a_previous_windows_agent_is_still_this_tools(self):
+        # The database decides, not the window: an agent added in an earlier window (B2 restores across two) counts.
+        self.lease.holder = bound_holder(self.end + self.w.CLEANUP_S).replace("abcdefabcdef", "0f0f0f0f0f0f")
+        self.assertEqual(self.main("captures", W1), 0)
+        self.assertEqual(self.main("add", "ailab-k8s-4", "--slot", "2", "--restore-from", W1), 0)
+        self.assertEqual([c[0] for c in self.calls], ["captures", "add-agent"])
+
+    def test_another_workers_or_installations_archive_is_refused(self):
+        for rows in ([archive_row(workerId=W2)], [archive_row(installationId=K3)], [archive_row(), archive_row()]):
+            self.archives[A2] = rows
+            for argv in (("restore-preview", W1, "--archive", A2), ("pin", W1, A2), ("unpin", W1, A2, P1),
+                         ("captures", W1, "--archive", A2)):
+                self.assertEqual(self.main(*argv), 2, (rows, argv))
+        self.archives[A2] = []
+        for argv in (("restore-preview", W1, "--archive", A2), ("pin", W1, A2), ("unpin", W1, A2, P1)):
+            self.assertEqual(self.main(*argv), 2, argv)
+        self.assertEqual(self.calls, [])
+
+    def test_capture_now_prints_its_id_first_and_sends_exactly_one_capture(self):
+        self.answers["capture-now"] = lambda op: (0, {"op": "capture-now", "sent": True, "status": 200,
+                                                      "capture": {"archiveId": self.arg(op, "--archive-id")}})
+        self.assertEqual(self.main("capture-now", W1), 0)
+        (op,) = self.calls
+        aid = self.arg(op, "--archive-id")
+        self.assertTrue(self.w.UUID_RE.match(aid))
+        self.assertEqual(self.order, [("say", aid), ("call", "capture-now")])  # printed before it was sent
+        self.assertEqual(self.said, [{"op": "capture-now", "workerId": W1, "archiveId": aid, "dispatch": "next"}])
+        self.assertEqual(self.w.pending_captures(), {})  # a definite answer
+        self.assertEqual(self.main("capture-now", W1), 0)
+        self.assertNotEqual(self.arg(self.calls[1], "--archive-id"), aid)  # the next capture is a new one
+        out = io.StringIO()
+        with redirect_stdout(out):
+            self.real_say({"archiveId": aid})
+        self.assertEqual(out.getvalue(), json.dumps({"archiveId": aid}) + "\n")  # one line
+
+    def test_an_ambiguous_capture_now_is_queried_before_any_new_capture(self):
+        for answer in ((1, {"op": "capture-now", "error": "timed out after 600s"}),  # the container timed out
+                       (4, {"op": "capture-now", "sent": True, "status": 200}),  # the sign-out unconfirmed
+                       (1, {"op": "capture-now", "sent": True, "error": "no answer (TimeoutError): ..."}),
+                       (1, {"op": "capture-now", "sent": True, "status": 502}),
+                       (1, {"op": "capture-now", "sent": None, "error": "failed (RuntimeError): ..."}),
+                       (1, {"op": "capture-now", "error": "no JSON result"})):
+            self.calls.clear()
+            self.answers["capture-now"] = answer
+            self.assertEqual(self.main("capture-now", W1), answer[0], answer)
+            aid = self.arg(self.calls[0], "--archive-id")
+            self.assertEqual(self.w.pending_captures(), {W1: aid})
+            self.assertTrue(self.emitted[-1]["ambiguous"])
+            self.assertEqual(self.main("capture-now", W1), 2)  # refused: query that id first
+            self.assertEqual(len(self.calls), 1)
+            # the database has no such capture: that dispatch never reached the hub
+            self.assertEqual(self.main("captures", W1, "--archive", aid), 1)
+            self.assertEqual(self.emitted[-1], {"op": "captures", "workerId": W1, "archiveId": aid, "found": False})
+            self.assertEqual(self.w.pending_captures(), {})
+            self.assertEqual(len(self.calls), 1)  # resolved from the database alone
+
+    def test_a_capture_the_database_has_resolves_the_pending_record(self):
+        self.answers["capture-now"] = (1, {"op": "capture-now", "error": "timed out after 600s"})
+        self.main("capture-now", W1)
+        aid = self.arg(self.calls[0], "--archive-id")
+        self.archives[aid] = [archive_row(state="sealing", streamSha256="tok3n")]
+        self.answers["captures"] = (0, {"op": "captures", "status": 200, "capture": {"archiveId": aid}})
+        self.assertEqual(self.main("captures", W1, "--archive", aid), 0)
+        self.assertEqual(self.calls[-1], ("captures", "ailab-k8s-4", W1, "--archive", aid))
+        self.assertEqual(self.emitted[-1]["row"], {"state": "sealing", "reason": "on-demand", "storedBytes": 3000,
+                                                   "streamBytes": 4096, "streamSha256": None})
+        self.assertEqual(self.w.pending_captures(), {})
+
+    def test_an_unreadable_pending_record_fails_closed(self):
+        Path(self.state, self.w.PENDING_FILE).write_text("{not json")
+        with self.assertRaises(SystemExit):
+            self.main("capture-now", W1)
+        self.assertEqual(self.calls, [])
+
+    def preview_answer(self, **kw):
+        view = self.t.preview_view(hub_preview(**kw), K4, W1, A2, "native")
+        return (1 if view["blocking"] else 0), {"op": "restore-preview", "status": 200, "preview": view}
+
+    def test_restore_preview_writes_the_view_for_add_to_a_new_file(self):
+        self.answers["restore-preview"] = self.preview_answer()
+        path = os.path.join(self.state, "pv.json")
+        self.assertEqual(self.main("restore-preview", W1, "--archive", A2, "--out", path), 0)
+        self.assertEqual(self.calls, [("restore-preview", "ailab-k8s-4", W1, "--archive", A2, "--mode", "native")])
+        doc = json.loads(Path(path).read_text())
+        self.assertEqual(doc, self.answers["restore-preview"][1]["preview"])
+        self.assertEqual((doc["installationId"], doc["workerId"], set(doc["selection"])),
+                         (K4, W1, set(self.t.SELECTION_KEYS)))
+        self.assertEqual(self.emitted[-1]["out"], "written")
+        if hasattr(os, "getuid"):
+            self.assertEqual(stat.S_IMODE(os.stat(path).st_mode), 0o600)
+        with self.assertRaises(SystemExit):  # an existing --out is refused before anything is asked
+            self.main("restore-preview", W1, "--archive", A2, "--out", path)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_a_blocked_or_non_revalidating_preview_writes_no_file(self):
+        for i, answer in enumerate((self.preview_answer(prepares=False),
+                                    (0, {"op": "restore-preview", "status": 200, "preview": {"installationId": K4}}))):
+            path = os.path.join(self.state, f"pv-{i}.json")
+            self.answers["restore-preview"] = answer
+            self.assertEqual(self.main("restore-preview", W1, "--archive", A2, "--out", path), 1)
+            self.assertFalse(os.path.exists(path))
+
+    def write_preview(self, doc, name):
+        path = os.path.join(self.state, name)
+        Path(path).write_text(json.dumps(doc))
+        return path
+
+    def test_add_with_a_preview_passes_the_files_selection_under_its_own_operation_id(self):
+        doc = self.preview_answer()[1]["preview"]
+        path = self.write_preview(doc, "pv.json")
+        base = ("add", "ailab-k8s-4", "--slot", "1")
+        for argv in (base, base + ("--restore-from", W1), base + ("--restore-from", W1, "--preview", path),
+                     base + ("--restore-from", W1, "--preview", path)):
+            self.assertEqual(self.main(*argv), 0, argv)
+        ids = [self.arg(c, "--operation-id") for c in self.calls]
+        ns, h = self.w.NS, self.holder
+        self.assertEqual(ids[0], str(uuid.uuid5(ns, f"{h}/add/ailab-k8s-4/1")))  # unchanged
+        self.assertEqual(ids[1], str(uuid.uuid5(ns, f"{h}/add/ailab-k8s-4/1/restore/{W1}")))  # legacy: unchanged
+        self.assertEqual(ids[2], str(uuid.uuid5(ns, f"{h}/add/ailab-k8s-4/1/restore/{W1}/archive/{A2}/sha256/"
+                                                    f"{SEL_SHA}/mode/native")))
+        self.assertEqual(ids[2], ids[3])  # a retry replays
+        op = self.calls[2]
+        self.assertEqual(tuple(self.arg(op, f) for f in ("--restore-from", "--restore-archive", "--restore-sha256",
+                                                          "--restore-omissions", "--restore-mode", "--preview-digest",
+                                                          "--until")),
+                         (W1, A2, SEL_SHA, OMIT, "native", self.t.view_digest(doc), str(int(self.end))))
+        self.assertNotIn("--restore-archive", self.calls[1])
+
+    def test_add_refuses_an_edited_blocked_or_foreign_preview_and_sends_nothing(self):
+        good = self.preview_answer()[1]["preview"]
+
+        def edited(**kw):
+            d = json.loads(json.dumps(good))
+            d.update(kw)
+            return d
+        add = ("add", "ailab-k8s-4", "--slot", "1", "--restore-from", W1, "--preview")
+        docs = (edited(selection=dict(good["selection"], bytes=5)), edited(note=1), edited(workerId=W2),
+                edited(installationId=K3), self.preview_answer(prepares=False)[1]["preview"],
+                edited(blocking=["not_prepared"]), {k: v for k, v in good.items() if k != "acceptedOmissions"})
+        for i, doc in enumerate(docs):
+            self.assertEqual(self.main(*add, self.write_preview(doc, f"bad-{i}.json")), 2, doc)
+        for i, raw in enumerate((b"not json", b"[" * (70 << 10))):
+            path = os.path.join(self.state, f"raw-{i}.json")
+            Path(path).write_bytes(raw)
+            self.assertEqual(self.main(*add, path), 2)
+        self.assertEqual(self.main(*add, os.path.join(self.state, "missing.json")), 2)
+        self.archives[A2] = [archive_row(workerId=W2)]  # FILE's archive is not that worker's
+        self.assertEqual(self.main(*add, self.write_preview(good, "good.json")), 2)
+        self.assertEqual(self.calls, [])
+        with self.assertRaises(SystemExit):
+            self.main("add", "ailab-k8s-4", "--slot", "1", "--preview", self.write_preview(good, "g2.json"))
+
+    def test_a_stale_preview_names_the_fields_the_hub_changed(self):
+        good = self.preview_answer()[1]["preview"]
+        fresh = self.t.preview_view(hub_preview(selection=hub_selection(sha256="d" * 64)), K4, W1, A2, "native")
+        self.answers["add-agent"] = (1, {"op": "add-agent", "sent": False, "preview": fresh,
+                                         "error": "the hub's selection differs from FILE (stale or edited)"})
+        self.assertEqual(self.main("add", "ailab-k8s-4", "--slot", "1", "--restore-from", W1, "--preview",
+                                   self.write_preview(good, "pv.json")), 1)
+        self.assertEqual(self.emitted[-1]["differs"], ["selection"])
+
+    def test_add_passes_a_capture_interval_in_range_only(self):
+        self.assertEqual(self.main("add", "ailab-k8s-4", "--slot", "1", "--capture-interval-s", "900"), 0)
+        self.assertEqual(self.arg(self.calls[0], "--capture-interval-s"), "900")
+        for bad in ("899", "2147483648"):
+            with self.assertRaises(SystemExit):
+                self.main("add", "ailab-k8s-4", "--slot", "1", "--capture-interval-s", bad)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_pin_reads_the_database_before_it_sends(self):
+        self.held = [{"pinId": P1, "createdByAdmin": True}]  # this account's manual pin is there: the answer
+        self.assertEqual(self.main("pin", W1, A2), 0)
+        self.assertEqual((self.calls, self.emitted[-1]["pin"], self.emitted[-1]["sent"]),
+                         ([], {"id": P1, "kind": "manual"}, False))
+        self.held = [{"pinId": P1, "createdByAdmin": False}]  # another account's: the hub would answer with it
+        self.assertEqual(self.main("pin", W1, A2), 2)
+        self.assertEqual(self.calls, [])
+        self.held = []
+        self.answers["pin"] = (0, {"op": "pin", "sent": True, "status": 200, "pin": {"id": P1, "kind": "manual"}})
+        self.assertEqual(self.main("pin", W1, A2), 0)
+        self.assertEqual(self.calls, [("pin", "ailab-k8s-4", W1, A2, "--until", str(int(self.end)))])
+        self.assertTrue(self.emitted[-1]["ours"])
+        self.pins[P1] = [pin_row(createdByAdmin=False)]  # the hub answered with a pin this tool did not make
+        self.assertEqual(self.main("pin", W1, A2), 1)
+        self.assertFalse(self.emitted[-1]["ours"])
+
+    def test_an_ambiguous_pin_is_resolved_by_the_database_not_a_blind_retry(self):
+        self.answers["pin"] = (1, {"op": "pin", "error": "timed out after 600s"})
+        self.assertEqual(self.main("pin", W1, A2), 1)
+        self.held = [{"pinId": P1, "createdByAdmin": True}]  # it did reach the hub
+        self.assertEqual(self.main("pin", W1, A2), 0)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_unpin_releases_only_the_admins_manual_pin_on_that_tuple(self):
+        for rows in ([], [pin_row(kind="final")], [pin_row(kind="restore")], [pin_row(kind="session")],
+                     [pin_row(createdByAdmin=False)],  # an existing foreign pin
+                     [pin_row(archiveId=OP)], [pin_row(workerId=W2)], [pin_row(installationId=K3)],  # swapped tuples
+                     [pin_row(adminUsers=2)], [pin_row(), pin_row()]):
+            self.pins[P1] = rows
+            self.assertEqual(self.main("unpin", W1, A2, P1), 2, rows)
+        self.pins[P1] = [pin_row()]
+        self.rows[W2] = [owned(W2)]
+        self.assertEqual(self.main("unpin", W2, A2, P1), 2)  # another of this tool's workers: A2 is not its archive
+        self.assertEqual(self.calls, [])
+        self.pins[P1] = [pin_row(released=True)]
+        self.assertEqual(self.main("unpin", W1, A2, P1), 0)
+        self.assertEqual((self.calls, self.emitted[-1]["alreadyReleased"]), ([], True))
+        self.pins[P1] = [pin_row()]
+        self.answers["unpin"] = (0, {"op": "unpin", "sent": True, "status": 200, "released": True})
+        self.assertEqual(self.main("unpin", W1, A2, P1), 0)
+        self.assertEqual(self.calls, [("unpin", "ailab-k8s-4", W1, A2, P1, "--until", str(int(self.end)))])
+
+    def remove_with(self, rows, answer=None, wait="30"):
+        seq = list(rows)
+
+        def worker_rows(_worker):
+            r = seq.pop(0) if len(seq) > 1 else seq[0]
+            if isinstance(r, BaseException):
+                raise r
+            return [r]
+        self.w.worker_rows = worker_rows
+        self.w.POLL_S = 0
+        if answer is not None:
+            self.answers["remove-agent"] = answer
+        return self.main("remove", W1, "--wait-s", wait)
+
+    def test_remove_is_done_when_the_database_shows_the_agent_deleted(self):
+        queued = owned(W1, removed=True)  # removed_at set, the environment not yet destroyed
+        gone = owned(W1, removed=True, undone=False)
+        self.assertEqual(self.remove_with([owned(W1), queued, queued, SystemExit("psql failed"), gone]), 0)
+        self.assertTrue(self.emitted[-1]["done"])
+        (op,) = self.calls
+        self.assertEqual(op[:3], ("remove-agent", "ailab-k8s-4", W1))
+        self.assertEqual(self.arg(op, "--operation-id"),
+                         str(uuid.uuid5(self.w.NS, f"{self.holder}/remove/ailab-k8s-4/{W1}")))
+
+    def test_a_queued_unknown_delisted_or_timed_out_removal_is_not_done(self):
+        listed_deleted = (0, {"op": "remove-agent", "sent": True, "status": 200,
+                              "agent": {"workerId": W1, "state": "deleted"}})
+        for rows, answer in (([owned(W1), owned(W1, removed=True)], None),  # queued
+                             ([owned(W1), owned(W1, removed=True, undone=True)], None),  # an operation in unknown
+                             ([owned(W1), owned(W1)], listed_deleted),  # the answer or the list proves nothing
+                             ([owned(W1), SystemExit("psql failed")], None)):  # no read is no confirmation
+            self.calls.clear()
+            self.assertEqual(self.remove_with(rows, answer, wait="0"), 1, rows)  # --wait-s 0: the bound is reached
+            self.assertFalse(self.emitted[-1]["done"])
+            self.assertEqual(len(self.calls), 1)
+        with self.assertRaises(SystemExit):
+            self.main("remove", W1, "--wait-s", "901")
+
+    def test_a_refused_remove_is_not_polled_and_a_deleted_agent_not_removed_again(self):
+        polls = []
+        self.answers["remove-agent"] = (1, {"op": "remove-agent", "sent": True, "status": 409,
+                                            "error": {"code": "worker_conflict"}})
+        self.w.worker_rows = lambda w: (polls.append(w), [owned(W1)])[1]
+        self.assertEqual(self.main("remove", W1), 1)
+        self.assertEqual((len(polls), self.emitted[-1]["done"]), (1, False))
+        self.calls.clear()
+        self.w.worker_rows = lambda w: [owned(W1, removed=True, undone=False)]
+        self.assertEqual(self.main("remove", W1), 0)
+        self.assertEqual((self.calls, self.emitted[-1]["sent"]), ([], False))
+
+    def test_window_dispatch_is_explicit(self):
+        called = []
+        self.w.revoke_all = lambda: called.append("revoke") or 0
+        with self.assertRaises(SystemExit) as e:
+            self.main("revoke-everything")
+        self.assertEqual(e.exception.code, 2)
+        ns = argparse.Namespace(cmd="bogus")
+        with mock.patch.object(self.w.argparse.ArgumentParser, "parse_args", lambda *_a, **_k: ns), \
+                self.assertRaises(SystemExit) as e:
+            self.main("bogus")
+        self.assertEqual((e.exception.code, called, self.calls), (2, [], []))  # never a revoke by default
+        self.assertEqual(self.main("revoke"), 0)
+        self.assertEqual(called, ["revoke"])
+
+    def test_the_containers_stderr_is_sanitized(self):
+        w = load("relay_e2e_window_stderr", ROOT / "scripts" / "relay-e2e-window.py")
+        done = w.subprocess.CompletedProcess(args=[], returncode=0, stdout=b'{"op": "captures"}\n',
+                                             stderr=b"login https://relay.chifor.me/cb?code=tok3n\n"
+                                                    b"Authorization: Bearer tok3n\nplain line\n")
+        err = io.StringIO()
+        with mock.patch.object(w.subprocess, "run", return_value=done), redirect_stderr(err):
+            rc, out = w.call("u", "pw", "captures", "ailab-k8s-4", W1)
+        self.assertEqual((rc, out), (0, {"op": "captures"}))
+        self.assertIn("plain line", err.getvalue())
+        for bad in LEAKS:
+            self.assertNotIn(bad, err.getvalue())
+
+    def test_holder_cluster_maps_only_a_bound_holder(self):
+        self.assertEqual(self.w.holder_cluster(bound_holder(1)), "ailab-k8s-4")
+        self.assertEqual(self.w.holder_cluster(bound_holder(1, "bb258def")), "ailab-k8s-3")
+        for h in ("", "window-abcdefabcdef-1", bound_holder(1, "deadbeef"), "close-x-1", bound_holder(1) + "x"):
+            self.assertIsNone(self.w.holder_cluster(h), h)
 
 
 class Reaper(unittest.TestCase):
