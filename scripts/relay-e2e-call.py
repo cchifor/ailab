@@ -10,7 +10,8 @@ closes. The password alone grants nothing: the identity holds no membership at r
 
 OPs (the allowlist; nothing else is reachable). The installation, channel and agent name are pinned here:
     me                                  the signed-in actor (must be admin, under EXPECTED_NAME)
-    sessions CLUSTER                    GET the durable sessions (v0.25, viewer list; names as digests)
+    sessions CLUSTER                    GET the durable sessions (v0.25, viewer list; names as digests; an item that is no
+                                        session view stays as null, and the window then publishes nothing of the list)
     session-action CLUSTER SESSION --action suspend|delete --operation-id UUID --until EPOCH
                                         ONE POST of a session Suspend or Delete; {accepted} is never "done"
     add-agent ... --session-id S --name-kind successor --attempt K   a Resume (native restore of the session's final)
@@ -106,7 +107,8 @@ Every value printed is whitelisted AND checked for its shape (ids, enums, times,
 printed only in the hub's exact format (UUIDs as UUIDs, relay-<inst8>-sNN slots, coded failures); an opaque one (the
 recovery's session id and path, an agent name this tool did not give) only as `sha256:<first 12 hex>` of it.
 A refused answer of ANY op (revise, saved-work and download-archive included) is reduced to its code when the v0.24.0
-source sends it (HUB_CODES), else {"code": "unknown", "status": N}. No op prints a message, URL or token.
+source sends it (HUB_CODES), else {"code": "unknown", "status": N}. No op prints a message, URL or token. A failed
+sign-in prints "login-failed", another failed call "call-failed": never the text of either.
 CLUSTER is a name in INSTALLATIONS; nothing else is accepted.
 
 Unlike relay-admin-call.py (relay-operator), this identity DOES approve a grant: Add agent records the person who
@@ -298,7 +300,8 @@ EGRESS_HOST_RE = re.compile(r"^(?:\*\.)?(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a
 # (clusters.ts:163-169 EgressHost, and SlotEgressHost's `*.` wildcard: clusters.ts:186-190)
 ARCHIVE_REASONS = ("periodic", "warn", "final", "on-demand")  # agent-git.ts:34
 SESSION_STATES = ("active", "ended")  # agent-git.ts:53
-# Withheld from any free text this tool forwards (a sign-in failure, an exception): the WHOLE value of a Cookie,
+# Withheld from any free text this tool forwards (the sign-out report, the window's copy of an argument refusal; a
+# sign-in or call failure is only ever a fixed category, "login-failed" or "call-failed"): the WHOLE value of a Cookie,
 # Set-Cookie or Authorization header (to the end of the line), URLs, bearer and key=value credentials
 # (`"access_token": "X"` too), and long opaque runs.
 UNSAFE_RE = re.compile(r"\b(?:set-cookie|cookie|proxy-authorization|authorization)\b[\"']?\s*[:=][^\r\n]*"
@@ -384,7 +387,7 @@ def _job_code(v) -> str | None:
 
 
 def safe_text(s, limit: int = 300) -> str:
-    """Free text (a sign-in failure, an exception) with header values, URLs and credentials withheld."""
+    """Free text with header values, URLs and credentials withheld."""
     return UNSAFE_RE.sub("<withheld>", str(s))[:limit]
 
 

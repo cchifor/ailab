@@ -56,36 +56,57 @@ Two automation accounts, neither holding any Relay membership at rest (docs/runb
     python scripts/relay-e2e-window.py pin WORKER ARCHIVE             a manual pin (never a system pin)
     python scripts/relay-e2e-window.py unpin WORKER ARCHIVE PIN       only a manual pin relay-e2e-admin made
     python scripts/relay-e2e-window.py remove WORKER [--wait-s N]     the console's Remove, then waits for the database
-    python scripts/relay-e2e-window.py close                        removes the agents, then resets each slot the
+  Acceptance 2b (Relay v0.25 durable sessions; "Acceptance 2b ops" there), while a window is open. CLUSTER comes first.
+  Only a session whose every start job and worker is relay-e2e-admin's. "accepted" is never "done": rc 0 only when the
+  DATABASE shows the transition. The tool mints, persists and prints every operation id and successor name:
+    python scripts/relay-e2e-window.py sessions CLUSTER              read only, no lock: the owned sessions' views, and a
+                                                                    count of everyone else's
+    python scripts/relay-e2e-window.py session CLUSTER SESSION|--worker WORKER
+                                           [--wait-for suspended|running|native-ready|deleted --wait-s N]
+                                                                    read only, no lock: every predicate from one snapshot
+    python scripts/relay-e2e-window.py suspend CLUSTER SESSION [--wait-s N]
+    python scripts/relay-e2e-window.py delete-session CLUSTER SESSION [--wait-s N]
+                                                                    done only when PURGED
+    python scripts/relay-e2e-window.py resume CLUSTER SESSION --preview FILE [--capture-interval-s N] [--new-attempt]
+                                           [--wait-s N] [--ready-wait-s N] [--slot SLOT] [--restore-from WORKER]
+                                                                    done only when THIS attempt is native-ready
+    python scripts/relay-e2e-window.py close [--release-own-manual-pins]
+                                                                    deletes and purges the durable sessions, removes the
+                                                                    agents, then resets each slot the
                                                                     admin widened whose edit is still the latest to
                                                                     relay-only, then revokes. An egress edit by anyone
                                                                     else on that installation since (egress operations
                                                                     name no slot) leaves the slots alone: close exits
                                                                     1. After a reset, run `relay-connector cluster
-                                                                    verify --apply` so the proxy narrows
+                                                                    verify --apply` so the proxy narrows. Run it again
+                                                                    whenever it exits 1: it continues from the database
     python scripts/relay-e2e-window.py status
     python scripts/relay-e2e-window.py revoke                       emergency: both accounts to 0 memberships,
                                                                     0 sessions, Keycloak SSO ended (no Lease check)
 
 open: preflight (the pinned accounts, the reaper's function naming both, the reaper's last success, the release live
-and rolled out, a ready cluster with a free agent slot, no agent of an earlier window short of deleted, both accounts
-at 0/0) -> take the fenced Lease `relay-e2e-window` until the deadline (holder
-window-<installation8>-<hex>-<deadline + 15 min>: the installation it is bound to) ->
-admin for relay-e2e-admin -> operator for the tester -> after --add-delay-s (dev-worker-4 signs in and watches) add
+and rolled out, a ready cluster with a free agent slot, no agent of an earlier window short of deleted, no durable
+session of one short of purged or that cannot be classified, both accounts at 0/0) -> take the fenced Lease
+`relay-e2e-window` until the deadline (holder window-<installation8>-<hex>-<deadline + 15 min>: the installation it is
+bound to) -> admin for relay-e2e-admin -> operator for the tester -> after --add-delay-s (dev-worker-4 signs in and watches) add
 pw-validate-1 and wait for it to run. Every step re-checks that it still holds the Lease.
 close (also after a crash, any time later): take the Lease under its own holder (from an open window, never past its
-hard end; never from another close or the reaper) -> tester to 0/0 (its browser sessions die) -> revoke every agent
-this identity added that is still live, BY ID (cluster_start_jobs.actor_id), then wait until the database shows each
-one fully deleted -> relay-e2e-admin to 0/0 -> Keycloak SSO ended for both -> release the Lease. Every step re-checks
-the Lease first; a successor that took it owns the roles.
+hard end; never from another close or the reaper) -> tester to 0/0 (its browser sessions die) -> Delete every durable
+session that is wholly this identity's -> revoke every legacy agent it added that is still live, BY ID
+(cluster_start_jobs.actor_id), then wait until the database shows each one fully deleted -> wait until each session is
+PURGED, then enumerate once more -> reset the slots -> relay-e2e-admin to 0/0 -> Keycloak SSO ended for both -> release
+the Lease. ONE absolute deadline, the Lease's end, caps everything it runs. The Lease is checked right before every
+grant and write; a successor that took it owns the roles.
 
 If the workstation dies inside a window, the Lease expires at the deadline and the in-cluster reaper
-(relay/relay-e2e-reaper, every 5 min) deletes both accounts' memberships and sessions. The agent then loses its
-authority (approver_invalid); its row and workspace stay until the next `close`, which removes them.
+(relay/relay-e2e-reaper, every 5 min) deletes both accounts' memberships and login sessions. The agent then loses its
+authority (approver_invalid); its row and workspace, and every durable session with its slot, stay until the next
+`close`, which removes them.
 
-The workstation lock (~/.relay-e2e-window/window.lock, one fixed path per user): open, close, revise, slot and every
-2a command hold it for their whole run, so none of them interleave; close waits for it, the others refuse at once.
-status, slots, saved-work, download-archive and revoke (the emergency path) never take it. Every call container is
+The workstation lock (~/.relay-e2e-window/window.lock, one fixed path per user): open, close, revise, slot, every 2a
+command, suspend, delete-session and resume hold it for their whole run, so none of them interleave; close waits for
+it, the others refuse at once. status, slots, saved-work, download-archive, sessions, session and revoke (the
+emergency path) never take it. Every call container is
 labelled (CALL_LABEL): open and revise refuse while one runs (a killed command's), and close waits for them, then
 stops the rest, before it takes the Lease.
 
@@ -95,16 +116,15 @@ command that reads or takes the Lease (open, close, revise and every op) refuses
 nothing, a window or close holder of another workstation, live or expired: clearing one is a human step. revoke (the
 emergency path) is unchanged.
 
-Acceptance 2b (Relay v0.25 durable sessions): sessions, session (read only, no lock), suspend, delete-session and
-resume take CLUSTER first, like the 2a ops, and the tool mints and persists every operation id and successor name
-(no --operation-id, no --name). Ownership is the hub database's (job first); "accepted" is never "done": only the
-database predicates (Suspended, purged, native-ready) complete a transition. `close` deletes and purges every owned
-session (and, with --release-own-manual-pins, releases the admin's own manual pins), `open` refuses while one is not
-purged. docs/runbooks/relay-e2e-window.md, "Acceptance 2b ops".
+Durable sessions: an uncertain request (no definite answer) stays uncertain until the hub's own journal or start jobs
+settle it, and a re-run sends the SAME id and body; only a refusal, or proof that it was never applied, allows another
+id. A stop of a durable worker is a session Suspend with its own record. docs/runbooks/relay-e2e-window.md,
+"Acceptance 2b ops".
 
-Exit codes: 0 done; 1 a step failed; 2 refused before any authority; 3 revoke NOT confirmed (an account may still
-hold a role: run `revoke` NOW); 7 the Lease is held by someone else, another command holds the workstation lock, or
-a call container still runs.
+Exit codes: 0 done; 1 a step failed, a transition is not done yet, or something is left behind (close: a session not
+purged or not classified, a manual pin still held, a widened slot); 2 refused before any authority; 3 revoke NOT
+confirmed (an account may still hold a role: run `revoke` NOW); 7 the Lease is held by someone else, another command
+holds the workstation lock, or a call container still runs.
 Secrets travel only through stdin pipes and the file sops manages; nothing is printed or written to disk. The one
 exception is download-archive's FILE: the agent workspace it was asked for (0600; docs/runbooks/relay-e2e-window.md).
 """
@@ -194,10 +214,10 @@ PSQL_TIMEOUT_S = 120  # one database read, at most (wait_removed caps it at the 
 PREVIEW_MAX_BYTES = 64 << 10  # a restore-preview FILE is a few KiB
 # The private state directory: ONE fixed path per workstation user (no environment override, so every shell and
 # every run of this tool meets the same lock and the same state), 0700:
-#   window.lock  the workstation lock. open, close, revise, slot and every 2a command (add, stop, capture-now,
-#                captures, restore-preview, pin, unpin, remove) hold it for their whole run, so no two of them
-#                interleave: only this tool creates window-* and close-* holders, so a close can no longer take the
-#                Lease over between a command's Lease check and its write. close waits for it (LOCK_WAIT_S); every
+#   window.lock  the workstation lock. open, close, revise, slot, every 2a command (add, stop, capture-now, captures,
+#                restore-preview, pin, unpin, remove), suspend, delete-session and resume hold it for their whole run,
+#                so no two of them interleave: only this tool creates window-* and close-* holders, so a close can no
+#                longer take the Lease over between a command's Lease check and its write. close waits for it (LOCK_WAIT_S); every
 #                other command refuses at once (rc 7). An OS lock on byte 0 (fcntl.flock / msvcrt.locking LK_NBLCK):
 #                it dies with its process, so a crashed command leaves no stale holder. A killed command's CONTAINER
 #                can outlive it: see CALL_LABEL. Lease EXPIRY is the container's: every write carries --until = the
@@ -206,7 +226,10 @@ PREVIEW_MAX_BYTES = 64 << 10  # a restore-preview FILE is a few KiB
 #                that worker first queries that id, and re-sends the SAME id, never a new one, only when the query
 #                proves it absent or is itself ambiguous);
 #                previews {installation/worker/archive: [sha256]}: the FILEs restore-preview --out wrote (add --preview
-#                refuses any other). Read-modified-written only under the lock.
+#                refuses any other). Version 2 (2b): requests (suspend, stop, delete: one record per id), resumes (the
+#                attempts of each session), sessionFinals (which FILE is which session's final) and windowSessions (the
+#                sessions a window's adds made). Each has an exact schema (_v2_ok): a file that does not validate is
+#                refused whole, and a change that would not is never written. Read-modified-written only under the lock.
 #   workstation-id  this workstation's id (WORKSTATION_FILE): its first 8 hex tag every Lease holder this tool writes.
 STATE_DIR = Path.home() / ".relay-e2e-window"  # tests relocate it (the lock and the state together), nothing else
 STATE_FILE = "state.json"
@@ -1240,7 +1263,7 @@ def request_drop(key: str) -> None:
 
 def _prune(d: dict) -> None:
     for kind in REQUEST_KINDS:
-        done = sorted((k for k, v in d["requests"].items() if v["kind"] == kind and v["status"] in ("refused", "settled", "lost")),
+        done = sorted((k for k, v in d["requests"].items() if v["kind"] == kind and v["status"] not in OPEN_STATUSES),
                       key=lambda k: d["requests"][k]["createdAt"])
         for k in done[:-SETTLED_KEPT]:
             del d["requests"][k]
@@ -1634,11 +1657,12 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None, release
     """Every step runs even when an earlier one fails, and each grant or revoke first re-checks that this close
     still holds the Lease. Order: the tester, the durable sessions' Deletes, the legacy agents (by ID), the sessions'
     purge (with a rescan), the slots, the admin last, Keycloak SSO, the Lease: all under ONE absolute deadline, the
-    Lease's end. It first waits (at most LOCK_WAIT_S) for any other command of this tool to finish, then (at most CALL_DRAIN_S) for any call
-    container a killed command left, and stops the rest: none runs while it takes the Lease. If docker cannot list or
-    stop them, close goes on (its revokes end their authority) and exits 1 at least. A holder of another workstation
-    (or an untagged one), live or expired, is refused (rc 7) before anything, and again on the read before the take:
-    nothing is taken, nothing revoked; the emergency `revoke` stays the path that needs no Lease."""
+    Lease's end. It first waits (at most LOCK_WAIT_S) for any other command of this tool to finish, then (at most
+    CALL_DRAIN_S) for any call container a killed command left, and stops the rest: none runs while it takes the Lease.
+    If docker cannot list or stop them, close goes on (its revokes end their authority) and exits 1 at least. A holder
+    of another workstation (or an untagged one), live or expired, is refused (rc 7) before anything, and again on the
+    read before the take: nothing is taken, nothing revoked; the emergency `revoke` stays the path that needs no
+    Lease."""
     tag = workstation_tag()
     lease = lease or Lease(*lease_tools())
 
@@ -2980,10 +3004,9 @@ def remove_in_window(worker: str, wait_s: int) -> int:
 # :201). That is the source's behaviour; no live run has seen it (UNCHECKED live).
 TOOL_FILES = ("relay-e2e-window.py", "relay-e2e-call.py")
 SESSION_POLL_S = 5  # wait_session's database poll
-RESUME_SETTLE_S = 300  # close: how long a Resuming or starting session may take to settle before it is fenced
+RESUME_SETTLE_S = 300  # close: how long a Resuming session may take to settle before it is fenced (Delete takes any other)
 CLOSE_RESERVE_S = 180  # close keeps this much of its Lease for the slot reset, the pin listing and the admin revoke
 LOST_AFTER_S = 120  # an uncertain request is `lost` only this long after its --until (R5)
-JOURNAL_IDEMPOTENT = {"suspend": True, "delete": True}  # session-lifecycle.ts:178-190, see above
 SUSPEND_WAIT_S, DELETE_WAIT_S, RESUME_JOB_WAIT_S, RESUME_READY_WAIT_S = 780, 300, 420, 300
 JOB_STATES = ("queued", "approved", "admitting", "starting", "running", "retrying", "failed", "cancelled")
 NATIVE_STATES = ("preparing", "native-ready", "files-only-ready", "failed")
@@ -3596,10 +3619,6 @@ def suspended_predicate(expect_worker: str | None):
 
 def purged_predicate(snap):
     return (True, "purged") if not purge_why_not(snap) else (False, None)
-
-
-def deleted_predicate(snap):
-    return (True, "deleted") if snap["session"].get("state") == "deleted" else (False, None)
 
 
 def native_ready_predicate(a: dict):

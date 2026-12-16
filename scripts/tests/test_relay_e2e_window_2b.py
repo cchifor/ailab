@@ -919,8 +919,8 @@ class TwoBCall(Quiet):
         good = {"id": S, "name": "x", "state": "running", "slot": SLOT}
         for junk in ("junk", None, 7, [], {}, {"id": "nope"}):
             rc, out = self.t.sessions(self.Client((200, {"enabled": True, "items": [good, junk]})), K4)
-            self.assertEqual((rc, len(out["sessions"]), out["sessions"][1]), (0, 2, None), junk)
-            self.assertTrue(self.t.session_item_ok(out["sessions"][0]))
+            self.assertEqual((rc, [self.t.session_item_ok(x) for x in out["sessions"]]), (0, [True, False]), junk)
+            self.assertIsNone(out["sessions"][1], junk)
         for body in ({"enabled": True}, {"enabled": True, "items": {}}, {"enabled": "yes", "items": []}, []):
             rc, out = self.t.sessions(self.Client((200, body)), K4)
             self.assertEqual((rc, "sessions" in out), (1, False), body)
@@ -1878,8 +1878,8 @@ class Resume(TwoB):
             body["captureIntervalSeconds"] = int(self.arg(op, "--capture-interval-s"))
         return body
 
-    def resume(self, *extra, wait="0", ready="0"):
-        return self.main("resume", "ailab-k8s-4", S, "--preview", self.path, "--wait-s", wait, "--ready-wait-s",
+    def resume(self, *extra, wait="0", ready="0", path=None):
+        return self.main("resume", "ailab-k8s-4", S, "--preview", path or self.path, "--wait-s", wait, "--ready-wait-s",
                          ready, *extra)
 
     def test_a_resume_is_dispatched_with_wait_0_and_the_tools_own_names_and_ids(self):
@@ -1994,10 +1994,10 @@ class Resume(TwoB):
         other = os.path.join(self.state, "other.json")
         Path(other).write_text(json.dumps(self.view, indent=3))  # other bytes: not recorded
         for path in (other, "/nonexistent", self.state):
-            self.assertEqual(self.main("resume", "ailab-k8s-4", S, "--preview", path), 2, path)
+            self.assertEqual(self.resume(path=path), 2, path)
         # recorded as the session's final but not a file restore-preview wrote (an edited copy)
         self.w.record_final(S, A2, W1, hashlib.sha256(Path(other).read_bytes()).hexdigest())
-        self.assertEqual(self.main("resume", "ailab-k8s-4", S, "--preview", other), 2)
+        self.assertEqual(self.resume(path=other), 2)
         # recorded but not recorded as THIS session's final
         self.w.update_state(lambda d: d["sessionFinals"].clear())
         self.assertEqual(self.resume(), 2)
@@ -2011,7 +2011,7 @@ class Resume(TwoB):
         sha = hashlib.sha256(Path(p).read_bytes()).hexdigest()
         self.w.record_preview(self.w.preview_key(K4, W1, A2), sha)
         self.w.record_final(S, A2, W1, sha)
-        self.assertEqual(self.main("resume", "ailab-k8s-4", S, "--preview", p), 2)
+        self.assertEqual(self.resume(path=p), 2)
         self.assertEqual(self.calls, [])
 
     def test_the_container_is_told_the_digest_so_a_stale_preview_sends_nothing(self):
@@ -2145,7 +2145,7 @@ class Resume(TwoB):
             self.assertEqual(self.resume(), 1, name)  # this retry never left; the first one may have landed
             self.assertEqual(self.attempts(), [first], name)
             self.assertOutput("resume", outcome="uncertain", accepted=None, sent=False)
-            self.assertEqual(self.main("resume", "ailab-k8s-4", S, "--preview", self.new_preview()), 2, name)
+            self.assertEqual(self.resume(path=self.new_preview()), 2, name)
             self.assertEqual(self.resume("--new-attempt"), 2, name)  # nothing replaces it
             self.assertEqual(self.attempts(), [first], name)
             self.w.record_final(S, A2, W1, self.sha)
@@ -2193,7 +2193,7 @@ class Resume(TwoB):
         self.assertOutput("resume", outcome="not-sent", error="preview-differs", differs=["piVersion"])
         self.answers["add-agent"] = self.add_answer
         path = self.new_preview()
-        self.assertEqual(self.main("resume", "ailab-k8s-4", S, "--preview", path, "--wait-s", "0"), 1)
+        self.assertEqual(self.resume(path=path), 1)
         a = self.attempts()
         self.assertEqual([(x["status"], x["name"]) for x in a], [("lost", "pw-web-s01-a1"), ("accepted", "pw-web-s01-a2")])
         self.assertEqual(a[0]["firstResponse"], {"unsent": True})
@@ -2518,7 +2518,10 @@ class ClockLease(FakeLease):
         self.case = case
 
     def mine(self, me):
-        self.case.act("mine", cost=0.2)
+        try:
+            self.case.act("mine", cost=0.2)
+        except SystemExit:  # as the real one: a read that fails (here, one after the deadline) is "not mine"
+            return False
         self.checks += 1
         if self.lose_after is not None and self.checks > self.lose_after:
             self.case.events.append(("lease-lost",))
@@ -2681,9 +2684,10 @@ class TwoBClose(Quiet):
         self.assertEqual(self.close(), 1)
         self.assertEqual([c[0] for c in self.calls], ["session-action"])
         end = self.lease.taken[1]
-        revoked = next(at + took for name, _, at, took in self.spent if name == "revoke-admin")
-        self.assertLessEqual(end - self.w.CLOSE_FINAL_S, revoked)
-        self.assertLess(revoked, end)
+        revoked = [at + took for name, _, at, took in self.spent if name == "revoke-admin"]
+        self.assertEqual(len(revoked), 1, "the admin's role was never revoked")
+        self.assertLessEqual(end - self.w.CLOSE_FINAL_S, revoked[0])
+        self.assertLess(revoked[0], end)
         self.assertEqual(self.report["admin"], self.w.REVOKED)
         self.assertEqual(set(self.report["sessions"]["notPurged"]), {S, S2})
         self.assertEqual([p["why"] for p in self.report["sessions"]["problems"]], ["not-rescanned"])
@@ -2697,8 +2701,8 @@ class TwoBClose(Quiet):
                                  lambda: sent.append("prepare"))
         self.now = float(int(end) - w.CLOSE_UNTIL_MARGIN_S)
         self.assertFalse(closer.ready())
-        self.assertEqual(closer.write(("session-action",))[1]["sent"], False)
-        self.assertEqual(sent, [])
+        rc, out = closer.write(("session-action",))
+        self.assertEqual((sent, rc, out.get("sent")), ([], 7, False))
         self.now -= 1
         self.assertTrue(closer.ready())
         closer.write(("session-action",))
