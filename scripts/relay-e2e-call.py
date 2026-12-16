@@ -97,8 +97,9 @@ after it: the check runs immediately before the HTTP write, after any read the o
     remove-agent CLUSTER WORKER --operation-id UUID --until EPOCH
                                         POST /api/clusters/agents/WORKER/remove {operationId} (routes.ts:648); the window
                                         confirms the deletion from the database
-Every value printed is whitelisted AND checked for its shape (ids, enums, times, sizes, digests); a free-form
-identifier (a session id or path component, a name, a failure code) is also refused when it is credential-shaped.
+Every value printed is whitelisted AND checked for its shape (ids, enums, times, sizes, digests). An identifier is
+printed only in the hub's exact format (UUIDs as UUIDs, relay-<inst8>-sNN slots, coded failures); an opaque one (the
+recovery's session id and path, an agent name this tool did not give) only as `sha256:<first 12 hex>` of it.
 A refused answer of ANY op (revise, saved-work and download-archive included) is reduced to its code when the v0.24.0
 source sends it (HUB_CODES), else {"code": "unknown", "status": N}. No op prints a message, URL or token.
 CLUSTER is a name in INSTALLATIONS; nothing else is accepted.
@@ -147,13 +148,11 @@ EXPECTED_NAME = "relay-e2e-admin (automation)"
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
 JOB_FIELDS = ("jobId", "installationId", "workerId", "grantId", "channelId", "name", "state", "attempt", "slot",
               "requestedSlot", "failure", "createdAt", "updatedAt", "templateId")
-SLOT_FIELDS = ("slot", "mode", "hosts", "checkPending")
 AGENT_FIELDS = ("workerId", "name", "grantId", "slot", "channelId", "state", "authorityWithdrawnAt", "deletedAt",
                 "pendingOperationIds")
 REVISE_RELEASES = ("current", "keep", "applied")
 VERSION_RE = re.compile(r"^\d+\.\d+\.\d+$")
 REVISE_ROLES = ("agent", "runtime", "proxy", "canary")
-REVISE_ANSWER_FIELDS = ("installationId", "state", "definitionRevision", "replayed")
 STOP_FIELDS = AGENT_FIELDS + ("leaseExpiresAt", "absoluteExpiresAt", "endReason")
 ENDED_STATES = ("terminated", "deleted")  # lifecycle.ts agentState: no live lease and the authority withdrawn
 RESTORE_REFUSALS = ("restore_source_running", "restore_source_starting", "restore_nothing_saved",
@@ -255,12 +254,30 @@ UA = "relay-e2e-call/1 (ailab e2e validation window)"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
 ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$")
 SEMVER_RE = re.compile(r"^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$")
-SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")  # worker-archive.ts ArchiveRecovery.sessionId
-PATH_PART_RE = re.compile(r"^[A-Za-z0-9_.@+-]{1,255}$")
+# Identifiers are printed only in the hub's exact format, and a value the hub defines as opaque (no UUID) never is:
+#   UUIDs as UUIDs; slot names as the hub makes them (relay-<inst8>-sNN: infrastructure-protocol/cluster-pairing.ts:47);
+#   an archive failure code in its CHECK format (^[a-z-]{1,32}$: migrations/113_agent_archives.sql:25, lower case and
+#   hyphens only); a job failure code only from HUB_CODES; an agent name only when it is one this tool gives
+#   (AGENT_NAME, pw-web-sNN). The hub's own agent name (any text, AddClusterAgent: clusters.ts:800) and the recovery's
+#   session id and path (worker-archive.ts:48-62) are opaque: only `sha256:<first 12 hex>` of them is printed.
+# (A 43-character base64url credential, Relay's own format, fits [a-zA-Z0-9_-]{1,128}, the session id's format.)
+SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")  # worker-archive.ts:59-62 ArchiveRecovery.sessionId
+SESSION_PATH_BAD_RE = re.compile(r"[\x00-\x1f\\]")  # worker-archive.ts:55
 FAILURE_CODE_RE = re.compile(r"^[a-z-]{1,32}$")  # agent_archives.failure_code's CHECK (migrations/113)
-JOB_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
-NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
-SLOT_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+OWN_NAME_RE = re.compile(r"^(?:pw-validate-1|pw-web-s[0-9]{2})$")  # AGENT_NAME and add_agent's pw-web-sNN
+SLOT_NAME_RE = re.compile(r"^relay-[0-9a-f]{8}-s[0-9]{2}$")  # cluster-pairing.ts:47
+DIGEST_RE = re.compile(r"^sha256:[0-9a-f]{12}$")  # what opaque() prints
+# The revise preview's and the slot and saved-work views' formats (packages/contracts/clusters.ts, agent-git.ts)
+IMAGE_REF_RE = re.compile(r"^[a-z0-9][a-z0-9._/:-]*@sha256:[a-f0-9]{64}$")  # clusters.ts:30-33 (at most 512)
+RELEASE_VERSION_RE = re.compile(r"^v\d+\.\d+\.\d+([-+][0-9A-Za-z.-]+)?$")  # clusters.ts:426
+COMMIT_RE = re.compile(r"^[a-f0-9]{40}$")  # clusters.ts:427
+RENDERER_RE = re.compile(r"^[1-9][0-9]{0,8}$")  # clusters.ts:120
+REVISE_KINDS = ("definition-only", "pool", "policy", "revert")  # clusters.ts:1263-1264
+SLOT_MODES = ("relay", "listed", "internet")  # clusters.ts:197
+EGRESS_HOST_RE = re.compile(r"^(?:\*\.)?(?=.{4,253}$)([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]([a-z0-9-]{0,61}[a-z0-9])?$")
+# (clusters.ts:163-169 EgressHost, and SlotEgressHost's `*.` wildcard: clusters.ts:186-190)
+ARCHIVE_REASONS = ("periodic", "warn", "final", "on-demand")  # agent-git.ts:34
+SESSION_STATES = ("active", "ended")  # agent-git.ts:53
 # Withheld from any free text this tool forwards (a sign-in failure, an exception): the WHOLE value of a Cookie,
 # Set-Cookie or Authorization header (to the end of the line), URLs, bearer and key=value credentials
 # (`"access_token": "X"` too), and long opaque runs.
@@ -269,15 +286,6 @@ UNSAFE_RE = re.compile(r"\b(?:set-cookie|cookie|proxy-authorization|authorizatio
                        r"|[^\s=&;,'\"]*(?:token|cookie|session|secret|passw|key|auth|code|state|sig)[^\s=&;,'\"]*"
                        r"[\"']?\s*[=:]\s*[\"']?(?:(?:bearer|basic)\s+)?[^\s&;,'\"]+"
                        r"|\b(?:bearer|basic)\s+\S+|[A-Za-z0-9_+-]{40,}={0,2}", re.I)
-# A value the hub's own format admits can still be a credential (an ArchiveRecovery.sessionId of `ghp_` and 36
-# characters matches its [a-zA-Z0-9_-]{1,128}): every free-form identifier this tool prints (session ids and path
-# components, agent and slot names, failure codes) is refused when it carries a known token prefix or an opaque run
-# (20+ letters and digits mixing upper case, lower case and digits, or any 40+). UUIDs, hex digests, dates, Pi's
-# session file names and slot names have neither.
-SECRET_PREFIX_RE = re.compile(r"(?<![A-Za-z0-9])(?:gh[pousr]_|github_pat_|glpat-|gldt-|glrt-|xox[abeprs]-|xapp-|sk-|"
-                              r"sk_(?:live|test)_|[pr]k_(?:live|test)_|AKIA|ASIA|AIza|ya29\.|npm_|pypi-|hf_|"
-                              r"dop_v1_|shp(?:at|ca|pa|ss)_|eyJ)[A-Za-z0-9_.+/=-]{8,}")
-OPAQUE_RUN_RE = re.compile(r"[A-Za-z0-9]{20,}")
 OUT_DIR = "/out"  # download-archive's only writable path: relay-e2e-window.py mounts a fresh empty directory here
 DOWNLOAD_PART = "archive.part"  # relay-e2e-window.py ARCHIVE_PART
 DOWNLOAD_CHUNK = 1 << 20  # one read, and the most one inflate step may produce: memory stays bounded
@@ -297,10 +305,6 @@ def _admin_call():
     return m
 
 
-def pick(o, fields):
-    return {k: o.get(k) for k in fields} if isinstance(o, dict) else None
-
-
 def items(o) -> list:
     """Both list routes answer {"items": [...]} (lifecycle.ts listClusterAgents, listStartJobs)."""
     rows = o.get("items") if isinstance(o, dict) else None
@@ -313,7 +317,7 @@ def find_job(jobs, job_id):
 
 # ---------------------------------------------------------------- typed whitelists: a value of the wrong shape is None
 def _match(v, rx):
-    return v if isinstance(v, str) and rx.match(v) else None
+    return v if isinstance(v, str) and rx.fullmatch(v) else None  # fullmatch: no trailing newline either
 
 
 def _uuid(v):
@@ -337,17 +341,26 @@ def _ms(v):
     return v if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else None
 
 
-def credential_shaped(v: str) -> bool:
-    """A known token prefix, or an opaque run (SECRET_PREFIX_RE, OPAQUE_RUN_RE)."""
-    if SECRET_PREFIX_RE.search(v):
-        return True
-    return any(len(r) >= 40 or (re.search("[A-Z]", r) and re.search("[a-z]", r) and re.search("[0-9]", r))
-               for r in OPAQUE_RUN_RE.findall(v))
+def opaque(v) -> str | None:
+    """An opaque value the hub defines (not a UUID): never printed, only `sha256:<first 12 hex>` of it."""
+    return "sha256:" + hashlib.sha256(v.encode("utf-8", "surrogatepass")).hexdigest()[:12] if isinstance(v, str) \
+        else None
 
 
-def _ident(v, rx):
-    """A free-form identifier: of the hub's format rx, and not credential-shaped; else None."""
-    return v if _match(v, rx) is not None and not credential_shaped(v) else None
+def _name(v) -> str | None:
+    """An agent name: as is when it is one this tool gives, else its digest (the hub's names are any text)."""
+    if not isinstance(v, str) or not 1 <= len(v) <= 64:
+        return None
+    return v if OWN_NAME_RE.fullmatch(v) else opaque(v)
+
+
+def _slot(v) -> str | None:
+    return _match(v, SLOT_NAME_RE)
+
+
+def _job_code(v) -> str | None:
+    """A start job's failure code: only a code HUB_CODES lists ("unknown" otherwise), never the hub's free string."""
+    return None if v is None else _known(v)
 
 
 def safe_text(s, limit: int = 300) -> str:
@@ -368,8 +381,8 @@ def _refusal(body, status) -> dict:
     return {"code": "unknown", "status": status if isinstance(status, int) and not isinstance(status, bool) else None}
 
 
-AGENT_CHECKS = {"workerId": _uuid, "grantId": _uuid, "channelId": _uuid, "name": lambda v: _ident(v, NAME_RE),
-                "slot": lambda v: _ident(v, SLOT_RE), "state": lambda v: _enum(v, AGENT_STATES),
+AGENT_CHECKS = {"workerId": _uuid, "grantId": _uuid, "channelId": _uuid, "name": _name,
+                "slot": _slot, "state": lambda v: _enum(v, AGENT_STATES),
                 "authorityWithdrawnAt": _ms, "deletedAt": _ms, "leaseExpiresAt": _ms, "absoluteExpiresAt": _ms,
                 "endReason": lambda v: _enum(v, END_REASONS),
                 "pendingOperationIds": lambda v: [x for x in v if _uuid(x)] if isinstance(v, list) else None}
@@ -387,10 +400,10 @@ def job_view(job) -> dict | None:
     f = job.get("failure")
     return {"jobId": _uuid(job.get("jobId")), "installationId": _uuid(job.get("installationId")),
             "workerId": _uuid(job.get("workerId")), "grantId": _uuid(job.get("grantId")),
-            "channelId": _uuid(job.get("channelId")), "name": _ident(job.get("name"), NAME_RE),
+            "channelId": _uuid(job.get("channelId")), "name": _name(job.get("name")),
             "state": _enum(job.get("state"), JOB_STATES), "attempt": _nat(job.get("attempt")),
-            "slot": _ident(job.get("slot"), SLOT_RE), "requestedSlot": _ident(job.get("requestedSlot"), SLOT_RE),
-            "failure": {"code": _ident(f.get("code"), JOB_CODE_RE)} if isinstance(f, dict) else None,
+            "slot": _slot(job.get("slot")), "requestedSlot": _slot(job.get("requestedSlot")),
+            "failure": {"code": _job_code(f.get("code"))} if isinstance(f, dict) else None,
             "createdAt": _ms(job.get("createdAt")), "updatedAt": _ms(job.get("updatedAt")),
             "templateId": _uuid(job.get("templateId"))}
 
@@ -400,9 +413,22 @@ def capture_view(o) -> dict | None:
     if not isinstance(o, dict) or not _uuid(o.get("archiveId")):
         return None
     return {"archiveId": o["archiveId"], "outcome": _enum(o.get("outcome"), CAPTURE_OUTCOMES),
-            "code": _ident(o.get("code"), FAILURE_CODE_RE), "requestedAt": _match(o.get("requestedAt"), ISO_RE),
+            "code": _match(o.get("code"), FAILURE_CODE_RE), "requestedAt": _match(o.get("requestedAt"), ISO_RE),
             "capturedAt": _match(o.get("capturedAt"), ISO_RE),
             "recoveryStatus": _enum(o.get("recoveryStatus"), RECOVERY_STATUSES), "available": _bool(o.get("available"))}
+
+
+def capture_answer(o, archive_id: str) -> tuple[dict | None, str | None]:
+    """(the view, why it is no answer for archive_id): the ONE check of a capture answer, shared by the POST
+    (capture-now), the single-capture GET (captures --archive) and relay-e2e-window.py. It answers for archive_id
+    only when it is a CaptureOutcome of exactly that id with a known outcome; a matching id with a missing or unknown
+    outcome is not an answer (nonzero rc; the window keeps the id pending)."""
+    view = capture_view(o)
+    if view is None or view["archiveId"] != archive_id:
+        return view, "the answer is not this capture"
+    if view["outcome"] is None:
+        return view, "the answer has no known outcome"
+    return view, None
 
 
 def capture_status_view(o) -> dict | None:
@@ -447,22 +473,31 @@ def _omissions(o) -> dict | None:
     return {"counts": {k: c[k] for k in sorted(c)}, "withheldCorrupt": list(wc)}
 
 
-def _session_path(v):
-    """ArchiveRecovery.sessionPath's own rule (harness/pi/sessions/..., .jsonl, no empty, . or .. component), a
-    plain character set per component (no ':', '?', '=' or space, so no URL fits) and no credential-shaped component."""
-    if not isinstance(v, str) or len(v) > 4096 or not v.startswith("harness/pi/sessions/") or not v.endswith(".jsonl"):
+def _session_path(v, digested: bool = False):
+    """ArchiveRecovery.sessionPath, checked by its own rule (worker-archive.ts:48-58: harness/pi/sessions/..., .jsonl,
+    no control character or backslash, no empty, . or .. component) and printed only as its digest. digested: v is
+    a view's value (relay-e2e-window.py and add --preview re-validate a view), which must be a digest."""
+    if digested:
+        return _match(v, DIGEST_RE)
+    if not isinstance(v, str) or len(v) > 4096 or not v.startswith("harness/pi/sessions/") or not v.endswith(".jsonl") \
+            or SESSION_PATH_BAD_RE.search(v) or not all(p and p not in (".", "..") for p in v.split("/")):
         return None
-    parts = v.split("/")
-    return v if all(_ident(p, PATH_PART_RE) and p not in (".", "..") for p in parts) else None
+    return opaque(v)
 
 
-def _recovery(r) -> dict | None:
-    """ArchiveRecovery (worker-archive.ts:43), checked BEFORE any view is built from it: a credential-shaped session id
-    or path component makes it None, so the selection is refused (selection_malformed) and never printed or written."""
+def _session_id(v, digested: bool = False):
+    """ArchiveRecovery.sessionId (worker-archive.ts:59-62), checked by its format and printed only as its digest: an
+    opaque value whose format a 43-character base64url credential fits."""
+    return _match(v, DIGEST_RE) if digested else opaque(_match(v, SESSION_ID_RE))
+
+
+def _recovery(r, digested: bool = False) -> dict | None:
+    """ArchiveRecovery (worker-archive.ts:43), checked BEFORE any view is built from it. The session id and path are
+    opaque: the view has only their digests (opaque()), so neither reaches stdout or a FILE."""
     if not isinstance(r, dict) or set(r) != set(RECOVERY_KEYS):
         return None
-    out = {"piVersion": _match(r["piVersion"], SEMVER_RE), "sessionPath": _session_path(r["sessionPath"]),
-           "sessionId": _ident(r["sessionId"], SESSION_ID_RE),
+    out = {"piVersion": _match(r["piVersion"], SEMVER_RE), "sessionPath": _session_path(r["sessionPath"], digested),
+           "sessionId": _session_id(r["sessionId"], digested),
            "captureKind": _enum(r["captureKind"], ("stopped", "best-effort"))}
     bad = (out["piVersion"] is None or out["captureKind"] is None
            or (r["sessionPath"] is not None and out["sessionPath"] is None)
@@ -470,9 +505,10 @@ def _recovery(r) -> dict | None:
     return None if bad else out
 
 
-def selection_view(s) -> dict | None:
+def selection_view(s, digested: bool = False) -> dict | None:
     """RestoreSelection (worker-restore.ts:31), every field checked; None when any is not of its shape (the whole
-    selection is then refused, never partly copied)."""
+    selection is then refused, never partly copied). digested: s is a view's selection (its session id and path
+    already digests)."""
     if not isinstance(s, dict) or set(s) != set(SELECTION_KEYS):
         return None
     b = s["bytes"]
@@ -480,13 +516,14 @@ def selection_view(s) -> dict | None:
            "capturedAt": s["capturedAt"] if _nat(s["capturedAt"]) else None,
            "bytes": b if _nat(b) is not None and 1024 <= b <= ARCHIVE_MAX_BYTES else None,
            "omissions": _omissions(s["omissions"]),
-           "recovery": None if s["recovery"] is None else _recovery(s["recovery"]), "usable": _bool(s["usable"])}
+           "recovery": None if s["recovery"] is None else _recovery(s["recovery"], digested),
+           "usable": _bool(s["usable"])}
     bad = any(out[k] is None for k in SELECTION_KEYS if k != "recovery") \
         or (s["recovery"] is not None and out["recovery"] is None)
     return None if bad else out
 
 
-def preview_view(body: dict, installation: str, worker: str, archive: str, mode: str) -> dict:
+def preview_view(body: dict, installation: str, worker: str, archive: str, mode: str, digested: bool = False) -> dict:
     """The restore-preview answer (agent-archives/admin.ts:687: selection, acceptedOmissions, nativeCompatible,
     prepares, piVersion), checked, with what it is a preview of and the refusals that block a launch from it:
       no_selection             the hub froze nothing for this archive (not ready, not retained, not this worker's)
@@ -494,9 +531,10 @@ def preview_view(body: dict, installation: str, worker: str, archive: str, mode:
       archive_mismatch         the hub froze another capture than the one asked for
       omissions_digest_missing no acceptedOmissions to approve (the launch would be 409 restore_capture_changed)
       not_prepared             the release cannot prepare a restore (409 restore_incompatible for any mode)
-      native_incompatible      mode native, and the hub says the capture's Pi history is not compatible"""
+      native_incompatible      mode native, and the hub says the capture's Pi history is not compatible
+    digested: body is a view's fields (re-validating a view, whose session id and path are digests)."""
     raw = body.get("selection") if isinstance(body, dict) else None
-    sel = selection_view(raw)
+    sel = selection_view(raw, digested)
     view = {"installationId": installation, "workerId": worker, "archiveId": archive, "mode": mode, "selection": sel,
             "acceptedOmissions": _match(body.get("acceptedOmissions"), SHA256_RE) if isinstance(body, dict) else None,
             "nativeCompatible": _bool(body.get("nativeCompatible")) if isinstance(body, dict) else None,
@@ -548,7 +586,8 @@ def preview_file_refusal(doc, installation: str, worker: str) -> str | None:
     if doc["acceptedOmissions"] is None:
         return "FILE lacks acceptedOmissions"
     rebuilt = preview_view({k: doc[k] for k in ("selection", "acceptedOmissions", "nativeCompatible", "prepares",
-                                                "piVersion")}, installation, worker, doc["archiveId"], doc["mode"])
+                                                "piVersion")}, installation, worker, doc["archiveId"], doc["mode"],
+                           digested=True)
     if rebuilt != doc:
         return "FILE was edited or is malformed (it does not re-validate to itself)"
     if doc["blocking"]:
@@ -694,11 +733,18 @@ def slot_state(c, installation: str) -> tuple[int, dict]:
     out = {"op": "slot-state", "status": [st1, st2]}
     if ok:
         search = {r.get("slot"): r.get("enabled") for r in s.get("slots") or [] if isinstance(r, dict)}
-        out.update({"applied": e.get("applied"), "perSlot": e.get("perSlot"),
-                    "definitionRevision": e.get("definitionRevision"),
-                    "publicSuffixListAvailable": (e.get("publicSuffixList") or {}).get("available"),
-                    "searchConfigured": s.get("configured"),
-                    "slots": [dict(pick(r, SLOT_FIELDS), search=search.get(r.get("slot")))
+        psl = e.get("publicSuffixList")
+
+        def hosts(v):  # a host not of the hub's format is "malformed" (still a listed host: close resets the slot)
+            return [h if _match(h, EGRESS_HOST_RE) else "malformed" for h in v] if isinstance(v, list) else None
+        # ClusterSlotEgressView (clusters.ts:1158): every field of its format
+        out.update({"applied": _bool(e.get("applied")), "perSlot": _bool(e.get("perSlot")),
+                    "definitionRevision": _nat(e.get("definitionRevision")),
+                    "publicSuffixListAvailable": _bool(psl.get("available")) if isinstance(psl, dict) else None,
+                    "searchConfigured": _bool(s.get("configured")),
+                    "slots": [{"slot": _slot(r.get("slot")), "mode": _enum(r.get("mode"), SLOT_MODES),
+                               "hosts": hosts(r.get("hosts")), "checkPending": _bool(r.get("checkPending")),
+                               "search": _bool(search.get(r.get("slot")))}
                               for r in e.get("slots") or [] if isinstance(r, dict)]})
     return (0 if ok else 1), out
 
@@ -723,11 +769,21 @@ def _side(side) -> dict | None:
     if not isinstance(side, dict):
         return None
     roles, images = side.get("roles"), side.get("images")
-    return {"releaseDigest": side.get("releaseDigest"), "rendererVersion": side.get("rendererVersion"),
-            "maxLifetimeSeconds": side.get("maxLifetimeSeconds"),
-            "versions": {r: (roles.get(r) or {}).get("version") if isinstance(roles, dict) else None
-                         for r in REVISE_ROLES},
-            "images": {r: images.get(r) if isinstance(images, dict) else None for r in REVISE_ROLES}}
+    roles = roles if isinstance(roles, dict) else {}
+    images = images if isinstance(images, dict) else {}
+
+    def version(r):
+        role = roles.get(r)
+        return _match(role.get("version"), RELEASE_VERSION_RE) if isinstance(role, dict) else None
+
+    def image(r):
+        v = images.get(r)
+        return _match(v, IMAGE_REF_RE) if isinstance(v, str) and len(v) <= 512 else None
+    return {"releaseDigest": _match(side.get("releaseDigest"), SHA256_RE),
+            "rendererVersion": _match(side.get("rendererVersion"), RENDERER_RE),
+            "maxLifetimeSeconds": _nat(side.get("maxLifetimeSeconds")),
+            "versions": {r: version(r) for r in REVISE_ROLES},
+            "images": {r: image(r) for r in REVISE_ROLES}}
 
 
 def _coded(rows) -> list:
@@ -740,15 +796,20 @@ def preview_summary(pv: dict) -> dict:
     """The preview's safe fields: what an approval creates, both sides, the digests it must echo, what it changes
     (kind, network, running agents) and every warning and blocking refusal."""
     net = pv.get("network")
-    return {"installationId": pv.get("installationId"), "definitionRevision": pv.get("definitionRevision"),
-            "kind": pv.get("kind"), "from": _side(pv.get("from")), "to": _side(pv.get("to")),
-            "inputDigest": pv.get("inputDigest"), "outputDigest": pv.get("outputDigest"),
-            "poolDigest": pv.get("poolDigest"), "minClusterTool": pv.get("minClusterTool"),
-            "networkChanged": net.get("changed") if isinstance(net, dict) else None,
-            "runningAgents": [pick(r, ("name", "slot", "deadline")) for r in pv.get("runningAgents") or []
-                              if isinstance(r, dict)],
-            "appliedDefinitionRevision": pv.get("appliedDefinitionRevision"),
-            "verifiedDefinitionRevision": pv.get("verifiedDefinitionRevision"),
+    pool = pv.get("poolDigest")
+    return {"installationId": _uuid(pv.get("installationId")), "definitionRevision": _nat(pv.get("definitionRevision")),
+            "kind": _enum(pv.get("kind"), REVISE_KINDS), "from": _side(pv.get("from")), "to": _side(pv.get("to")),
+            "inputDigest": _match(pv.get("inputDigest"), SHA256_RE),
+            "outputDigest": _match(pv.get("outputDigest"), SHA256_RE),
+            # null when the approval creates no pool revision; a malformed one is kept apart, so revise refuses it
+            "poolDigest": None if pool is None else (_match(pool, SHA256_RE) or "malformed"),
+            "minClusterTool": _match(pv.get("minClusterTool"), SEMVER_RE),
+            "networkChanged": _bool(net.get("changed")) if isinstance(net, dict) else None,
+            "runningAgents": [{"name": _name(r.get("name")), "slot": _slot(r.get("slot")),
+                               "deadline": _ms(r.get("deadline"))}  # clusters.ts:1300-1304
+                              for r in pv.get("runningAgents") or [] if isinstance(r, dict)],
+            "appliedDefinitionRevision": _nat(pv.get("appliedDefinitionRevision")),
+            "verifiedDefinitionRevision": _nat(pv.get("verifiedDefinitionRevision")),
             "warnings": _coded(pv.get("warnings")), "blocking": _coded(pv.get("blocking")),
             # the raw shape, so a blocking field that is not a list (or holds a non-object) still refuses
             "blockingWellFormed": isinstance(pv.get("blocking"), list)
@@ -815,7 +876,8 @@ def revise(c, installation: str, op_id: str, release: str, expect_version: str,
     if st != 200 or not isinstance(ans, dict):
         out["error"] = _refusal(ans, st)
         return 1, out
-    out["approved"] = pick(ans, REVISE_ANSWER_FIELDS)
+    out["approved"] = {"installationId": _uuid(ans.get("installationId")), "state": _enum(ans.get("state"), ("approved",)),
+                       "definitionRevision": _nat(ans.get("definitionRevision")), "replayed": _bool(ans.get("replayed"))}
     if ans.get("installationId") != installation or ans.get("state") != "approved":
         out["error"] = "the answer is not an approval of this installation"
         return 1, out
@@ -823,20 +885,28 @@ def revise(c, installation: str, op_id: str, release: str, expect_version: str,
 
 
 def _archive(a) -> dict | None:
-    return pick(a, ("id", "reason", "capturedAt", "storedBytes", "streamBytes", "partial")) \
-        if isinstance(a, dict) else None
+    """SavedArchive (agent-git.ts:29): its id (a UUID), reason, time and sizes."""
+    if not isinstance(a, dict):
+        return None
+    return {"id": _uuid(a.get("id")), "reason": _enum(a.get("reason"), ARCHIVE_REASONS),
+            "capturedAt": _ms(a.get("capturedAt")), "storedBytes": _nat(a.get("storedBytes")),
+            "streamBytes": _nat(a.get("streamBytes")), "partial": _bool(a.get("partial"))}
 
 
 def saved_work_summary(page: dict) -> list:
-    """SavedWorkPage.items reduced to ids, names, states, times and sizes (nothing else is copied)."""
+    """SavedWorkPage.items (agent-git.ts:59) reduced to ids, names, states, times and sizes, each of its format
+    (nothing else is copied; an agent name as _name gives it)."""
     rows = []
     for it in items(page):
         repo = it.get("repository")
         rows.append({
-            "workerId": it.get("workerId"), "name": it.get("name"), "running": it.get("running"),
-            "repository": pick(repo, ("sizeBytes", "pushCount", "lastPushAt", "expiresAt")),
-            "sessions": [dict(pick(s, ("state", "endedAt", "expiresAt", "lastCapturedAt")),
-                              archives=[_archive(a) for a in s.get("archives") or []])
+            "workerId": _uuid(it.get("workerId")), "name": _name(it.get("name")), "running": _bool(it.get("running")),
+            "repository": {"sizeBytes": _nat(repo.get("sizeBytes")), "pushCount": _nat(repo.get("pushCount")),
+                           "lastPushAt": _ms(repo.get("lastPushAt")), "expiresAt": _ms(repo.get("expiresAt"))}
+            if isinstance(repo, dict) else None,
+            "sessions": [{"state": _enum(s.get("state"), SESSION_STATES), "endedAt": _ms(s.get("endedAt")),
+                          "expiresAt": _ms(s.get("expiresAt")), "lastCapturedAt": _ms(s.get("lastCapturedAt")),
+                          "archives": [_archive(a) for a in s.get("archives") or []]}
                          for s in it.get("sessions") or [] if isinstance(s, dict)]})
     return rows
 
@@ -1175,9 +1245,9 @@ def capture_now(c, worker: str, archive_id: str, until: float | None) -> tuple[i
     if st != 200 or not isinstance(body, dict):
         out["error"] = _refusal(body, st)
         return 1, out
-    out["capture"] = view = capture_view(body)
-    if view is None or view["archiveId"] != archive_id:
-        out["error"] = "the answer is not this capture"
+    out["capture"], why = capture_answer(body, archive_id)
+    if why:
+        out["error"] = why
         return 1, out
     return 0, out
 
@@ -1190,9 +1260,9 @@ def captures(c, worker: str, archive: str | None) -> tuple[int, dict]:
         if st != 200 or not isinstance(body, dict):
             out["error"] = _refusal(body, st)
             return 1, out
-        out["capture"] = view = capture_view(body)
-        if view is None or view["archiveId"] != archive:
-            out["error"] = "the answer is not this capture"
+        out["capture"], why = capture_answer(body, archive)
+        if why:
+            out["error"] = why
             return 1, out
         return 0, out
     st, body = c.api("GET", f"/api/clusters/agents/{worker}/captures")
@@ -1402,8 +1472,10 @@ def main() -> int:
         password = ""
         if a.op == "me":
             st, me = c.api("GET", "/api/auth/me")
-            rc, out = (0 if st == 200 else 1), {"op": "me", "status": st,
-                                                "me": pick(me, ("name", "role"))}
+            name = me.get("name") if isinstance(me, dict) else None
+            rc, out = (0 if st == 200 else 1), {"op": "me", "status": st, "me": {
+                "name": name if name == EXPECTED_NAME else opaque(name),  # this account's own name, else a digest
+                "role": _enum(me.get("role"), ("viewer", "operator", "admin")) if isinstance(me, dict) else None}}
         elif a.op == "agents":
             st, agents = c.api("GET", f"/api/clusters/{INSTALLATIONS[a.cluster]}/agents")
             rc, out = (0 if st == 200 else 1), {"op": "agents", "status": st,
