@@ -2061,6 +2061,43 @@ class SessionsAndSession(TwoB):
         self.assertOutput("session", waitFor="suspended", reached=False)
         self.assertEqual(self.reads, n + 2)
 
+    def test_the_first_read_is_inside_the_bound_too(self):
+        """The bound starts before it: a match that arrives late is a timeout, and the polling gets only what is left."""
+        wait = ("session", "ailab-k8s-4", S, "--wait-for", "suspended", "--wait-s")
+        real, polls = self.w.wait_session, []
+        self.w.wait_session = lambda *a, **k: (polls.append(a[3]), real(*a, **k))[1]
+
+        def first_read_takes(seconds):
+            polls.clear()
+            n = self.reads
+            self.db.on_read = lambda name, p: time.sleep(seconds) if name == "session" and self.reads == n + 1 else None
+        self.snaps = [suspended_snap()]
+        first_read_takes(1.1)
+        self.assertEqual(self.main(*wait, "1"), 1)
+        self.assertGreaterEqual(self.assertOutput("session", waitFor="suspended", reached=False)["waitedS"], 1.1)
+        self.assertEqual((self.reads, polls), (1, []))
+        first_read_takes(0.3)  # in time
+        self.assertEqual(self.main(*wait, "5"), 0)
+        self.assertOutput("session", waitFor="suspended", reached=True)
+        # in time for --wait-s, but the window has ended
+        self.w.bound_window = lambda: self.w.Window(self.holder, "ailab-k8s-4", K4, time.time() + 0.2)
+        first_read_takes(0.4)
+        self.assertEqual(self.main(*wait, "5"), 1)
+        self.assertOutput("session", waitFor="suspended", reached=False)
+        self.assertEqual(polls, [])
+        self.w.bound_window = lambda: self.w.Window(self.holder, "ailab-k8s-4", K4, self.end)
+        self.snaps = [running_snap(), suspended_snap()]  # no match yet: the rest of the 5 s, not another 5
+        first_read_takes(0.6)
+        self.assertEqual(self.main(*wait, "5"), 0)
+        self.assertEqual(len(polls), 1)
+        self.assertTrue(4 < polls[0] <= 4.4, polls)
+        self.assertGreaterEqual(self.assertOutput("session", reached=True)["waitedS"], 0.6)
+        # --wait-s 0 has no bound: however long its one read takes, that read is the answer
+        self.snaps = [suspended_snap()]
+        first_read_takes(0.3)
+        self.assertEqual(self.main(*wait, "0"), 0)
+        self.assertOutput("session", waitFor="suspended", reached=True, waitedS=0.0)
+
     def test_bad_arguments_are_refused_by_the_parser(self):
         for argv, about in ((("session", "ailab-k8s-4", "not-a-uuid"), "SESSION"),
                             (("suspend", "ailab-k8s-4", S, "--wait-s", "901"), "--wait-s"),

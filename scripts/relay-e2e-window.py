@@ -4413,6 +4413,7 @@ def session_in_window(cluster: str, session: str | None, worker: str | None, wai
             out.update(owned=True, lookup=lookup, waitFor=wait_for, reached=None if wait_for is None else False)
             emit_op("session", out)
             return 0 if wait_for is None else 1  # there is no session to wait for
+    t0, budget = time.monotonic(), min(wait_s, win.deadline - time.time())  # --wait-s: from before the session's first read
     why, snap = own_session(session, win)
     out = head("session", win, observed_at(snap))
     out["lookup"] = lookup
@@ -4436,10 +4437,15 @@ def session_in_window(cluster: str, session: str | None, worker: str | None, wai
         return True, None
     reached = None
     if wait_for:
-        ok, t = tag(snap)  # the first read decides it when it can: with --wait-s 0 it is the only one
-        got, waited = snap, 0.0
-        if not ok and wait_s > 0:
-            ok, got, waited, t = wait_session(session, win.installation, tag, wait_s, cap_epoch=win.deadline)
+        # The first read decides it when it can. With --wait-s 0 it is the only one, however long it took; else it is inside
+        # the bound like every other: one that arrives late is a timeout (its facts are printed), and the polls get the rest.
+        ok, t = tag(snap)
+        got, waited = snap, time.monotonic() - t0 if wait_s > 0 else 0.0
+        if wait_s > 0 and waited >= budget:
+            ok = False
+        elif wait_s > 0 and not ok:
+            ok, got, more, t = wait_session(session, win.installation, tag, budget - waited, cap_epoch=win.deadline)
+            waited += more
         if t == NOT_OURS:  # nothing of the session is printed any more, not even what was ours before
             out.update(owned=False, ownRefusal="it is no longer wholly relay-e2e-admin's", waitFor=wait_for, reached=False,
                        waitedS=round(waited, 1))
