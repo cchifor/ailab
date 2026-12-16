@@ -13,6 +13,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import subprocess
 import tempfile
@@ -645,17 +646,24 @@ class RolloutWiringTest(unittest.TestCase):
         pod = deployment["spec"]["template"]["spec"]
         self.assertEqual(pod["securityContext"]["runAsUser"], 1000)
         self.assertFalse(pod["automountServiceAccountToken"])
-        # Relay v0.25.0 adds the session-release-floor gate after the backups and before migrate.
-        self.assertIn([c["name"] for c in pod["initContainers"]], (
-            ["backup-database", "backup-artifacts", "migrate"],
-            ["backup-database", "backup-artifacts", "session-release-floor", "migrate"]))
+        # From Relay v0.25.0 the session-release-floor gate is mandatory, after the backups and before migrate.
+        release = deployment["spec"]["template"]["metadata"]["annotations"]["chifor.me/release"]
+        version = re.fullmatch(r"relay-(\d+)\.(\d+)\.(\d+)-release-\d+", release)
+        self.assertIsNotNone(version, release)
+        floor_required = (int(version[1]), int(version[2])) >= (0, 25)
+        self.assertEqual([c["name"] for c in pod["initContainers"]],
+                         ["backup-database", "backup-artifacts", *(["session-release-floor"] if floor_required else []), "migrate"])
         database, artifacts, migrate = pod["initContainers"][0], pod["initContainers"][1], pod["initContainers"][-1]
-        floor = next((c for c in pod["initContainers"] if c["name"] == "session-release-floor"), None)
-        if floor is not None:
-            # The gate runs the same pinned image with migrate's owner connection, never the runtime's secrets.
+        if floor_required:
+            floor = pod["initContainers"][2]
+            # The gate runs the same pinned image with the owner connection, never the runtime's secrets, and is
+            # hardened exactly like migrate.
             self.assertEqual(floor["image"], migrate["image"])
             self.assertEqual(floor["command"], ["node", "dist/scripts/check-session-release-floor.js"])
-            self.assertEqual(floor["envFrom"], migrate["envFrom"])
+            self.assertEqual(floor["envFrom"], [{"secretRef": {"name": "relay-migrations"}}])
+            self.assertEqual(floor["securityContext"], migrate["securityContext"])
+            self.assertEqual(floor["securityContext"], {"allowPrivilegeEscalation": False, "readOnlyRootFilesystem": True,
+                                                        "capabilities": {"drop": ["ALL"]}})
             self.assertIn({"name": "tmp", "mountPath": "/tmp"}, floor["volumeMounts"])
         self.assertEqual(database["envFrom"], [{"secretRef": {"name": "relay-backup"}}])
         self.assertNotIn("envFrom", artifacts)

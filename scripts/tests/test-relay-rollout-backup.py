@@ -8,6 +8,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import re
 import subprocess
 import tempfile
 import time
@@ -22,10 +23,14 @@ backup = list(yaml.safe_load_all((MANIFESTS / "backup.yaml").read_text()))
 scripts = next(d for d in backup if d["kind"] == "ConfigMap")["data"]
 deployment = next(d for d in yaml.safe_load_all((MANIFESTS / "relay.yaml").read_text()) if d["kind"] == "Deployment")
 init_containers = deployment["spec"]["template"]["spec"]["initContainers"]
-# Relay v0.25.0 adds the session-release-floor gate after the backups and before migrate.
-assert [c["name"] for c in init_containers] in (
-    ["backup-database", "backup-artifacts", "migrate"],
-    ["backup-database", "backup-artifacts", "session-release-floor", "migrate"]), [c["name"] for c in init_containers]
+# From Relay v0.25.0 the session-release-floor gate is mandatory, after the backups and before migrate.
+release = deployment["spec"]["template"]["metadata"]["annotations"]["chifor.me/release"]
+version = re.fullmatch(r"relay-(\d+)\.(\d+)\.(\d+)-release-\d+", release)
+assert version, release
+floor_required = (int(version[1]), int(version[2])) >= (0, 25)
+assert [c["name"] for c in init_containers] == [
+    "backup-database", "backup-artifacts", *(["session-release-floor"] if floor_required else []), "migrate"], \
+    [c["name"] for c in init_containers]
 database, artifacts, migrate = init_containers[0], init_containers[1], init_containers[-1]
 cron_pod = next(d for d in backup if d["kind"] == "CronJob")["spec"]["jobTemplate"]["spec"]["template"]["spec"]
 archive_rows = next(c for c in cron_pod["initContainers"] if c["name"] == "archive-rows")
