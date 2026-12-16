@@ -100,7 +100,9 @@ that runs the release's runtime and has a free slot.
 Every step runs even if an earlier one fails. The Lease is re-checked right before every grant and write;
 once this close no longer holds it, the holder that took it over owns the roles. One absolute deadline, the
 Lease's end, caps every command, call container and sleep of a close. The steps other than the revokes stop
-60 s before it, so that a call that hangs cannot use up the time the admin's revoke needs. The steps:
+60 s before it, so that a call that hangs cannot use up the time the admin's revoke needs. Only the Lease's own
+release, after everything, has a limit of its own (30 s). The report is printed whatever happens; `aborted` in it
+means that it is not complete. The steps:
 1. It revokes the tester (memberships and sessions, so dev-worker-4's browser session dies with it), and
    sends the Delete of every durable session that is wholly relay-e2e-admin's ("`close` with sessions" below).
 2. It finds every agent whose start job relay-e2e-admin added (`cluster_start_jobs.actor_id`; never by
@@ -117,7 +119,8 @@ Lease's end, caps every command, call container and sleep of a close. The steps 
    says so: a pin outlives the window on purpose. A pin still held, or a listing that failed, is exit 1.
    Then it revokes relay-e2e-admin last.
 4. It ends both accounts' Keycloak SSO sessions, enumerates the durable sessions a last time (read only,
-   `sessionsAfterRevoke`), and releases the Lease. An Add that was interrupted earlier can still commit until the
+   `sessionsAfterRevoke`), and releases the Lease (`leaseReleased`; a release that failed is exit 1, and the Lease
+   then expires on its own). An Add that was interrupted earlier can still commit until the
    admin's revoke; the hub makes that revoke wait for it, so this last read finds it. Anything found is exit 1, and
    the next `close` deletes it.
 
@@ -609,7 +612,10 @@ schema: a file that does not validate is refused whole, and nothing that would n
 2. sends Delete for every owned session that is not Deleting or Deleted, each re-validated in one snapshot right before
    the write (an uncertain id is re-sent as itself). A Resuming session is given `RESUME_SETTLE_S` (300 s) to settle,
    then FENCED with `revoke-agent` on its current worker (the hub returns it to Suspended with `resume_failed`, where
-   Delete is accepted; from the source, not seen live), then deleted. Nothing is forced.
+   Delete is accepted; from the source, not seen live), then deleted. Nothing is forced. A fence is sent once per stuck
+   worker per close and has a record like a Delete (`fence/<session>/<worker>/1`): `status` lists one that got no
+   definite answer, and the next `close` re-sends the same id. The hub's session journal holds no revoke, so a fence is
+   never `lost`; it stays as its answer left it until the session is purged.
 3. after the legacy agents (a durable worker is never revoked by that path: revoking only withdraws its grant), polls
    the purge predicate until every session is purged, then enumerates once more, so that a session admitted late is
    deleted too. Both stop at the Lease end less 180 s. The report names `sessions.notPurged`, `fencedNotPurged` and
