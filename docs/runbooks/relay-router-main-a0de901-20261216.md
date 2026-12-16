@@ -170,15 +170,23 @@ snapshot's.
 The operator tells the four dev workers, merges through the owner gate and announces the roll. Then:
 1. Flux reconciles and rolls the router. **First wait until the Deployment carries this change.** Until Flux applies
    it, `rollout status` reports deploy 5's finished rollout as a success. Poll every 10 s, for at most 10 minutes, until
-   the pod template's `chifor.me/source-commit` is a0de901, and stop if it never is:
+   the pod template's `chifor.me/source-commit` is a0de901. Check it again after the loop: `rollout status` runs only
+   if it matches, and otherwise the block prints `TIMEOUT` and returns nonzero:
    ```sh
-   for i in $(seq 60); do
-     c=$(kubectl --context admin@ai -n llm-router get deploy llm-router \
-       -o jsonpath='{.spec.template.metadata.annotations.chifor\.me/source-commit}')
-     [ "$c" = a0de90131f6ad13aa43aa97bb364c925800842a5 ] && break; sleep 10
-   done
+   want=a0de90131f6ad13aa43aa97bb364c925800842a5
+   pinned() {
+     [ "$(kubectl --context admin@ai -n llm-router get deploy llm-router \
+       -o jsonpath='{.spec.template.metadata.annotations.chifor\.me/source-commit}')" = "$want" ]
+   }
+   for i in $(seq 60); do pinned && break; sleep 10; done
+   if pinned; then
+     kubectl --context admin@ai -n llm-router rollout status deploy/llm-router --timeout=300s
+   else
+     echo "TIMEOUT: after 10 minutes the Deployment does not carry $want"; false
+   fi
    ```
-   Then `kubectl --context admin@ai -n llm-router rollout status deploy/llm-router --timeout=300s`. **Expected gap: about 65 to 100 s with no Ready router pod.** Deploy 2, which also took a fresh
+   A `TIMEOUT` is a stop: Flux has not applied the change, so report it and check nothing else. **Expected gap: about
+   65 to 100 s with no Ready router pod.** Deploy 2, which also took a fresh
    snapshot (27 s), had 65 s. Deploy 5 only verified one and had 61 s, 22 s of it scheduling and volume attach. The
    init log reads `Router SQLite backup and associated files verified: pre-status-rollups-20261216`, and
    `/data/backups/pre-status-rollups-20261216/COMPLETE` exists. **Start to Ready:** deploy 5 took 22 s, deploys 3 and
@@ -227,8 +235,8 @@ Revert this change. That restores:
 - the `chifor.me/release` annotation `router-0.1.0-20261215-main-a0ab8de`;
 - the backup label `pre-route-lifecycle-20261214`, whose snapshot is complete, so the init container only verifies it.
 
-After the revert merges, wait as in Rollout step 1, for `chifor.me/source-commit` =
-`a0ab8dec6d35d724ad6c655b8b41451f641f8f1c`, before `rollout status`.
+After the revert merges, run Rollout step 1's block with `want=a0ab8dec6d35d724ad6c655b8b41451f641f8f1c`:
+`rollout status` runs only once the Deployment carries the revert, and a `TIMEOUT` returns nonzero.
 
 No data step (staged, runs 3, 4, 8 and 9). The previous image starts and serves on a database that this image touched.
 It ignores the new tables and indexes, runs the delete trigger when it evicts, and leaves `status_claims` empty on the
