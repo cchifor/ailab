@@ -72,6 +72,32 @@ OPs (the allowlist; nothing else is reachable). The installation, channel and ag
                                         the pinned installation's agents first (else nothing is sent). Then polls the
                                         agent list until it is ended (terminated or deleted) or --wait-s passes, and
                                         reports the state, lease expiry and whether the lease is still live
+Acceptance 2a (Relay v0.24.0; relay-e2e-window.py checks the window, the worker's and archive's ownership in the hub
+database and the Lease before it starts any of these; every write takes --until EPOCH, the window's deadline, and is
+not sent at or after it):
+    add-agent ... [--capture-interval-s N] [--restore-from WORKER --restore-archive ID --restore-sha256 HEX
+               --restore-omissions HEX --restore-mode native|files-only --preview-digest HEX]
+                                        captureIntervalSeconds N (900..2147483647, packages/contracts/worker-archive.ts:9).
+                                        With --preview-digest: GET a FRESH restore preview first and send nothing unless
+                                        its safe view hashes to HEX (the FILE restore-preview wrote) and it has no blocking
+                                        refusal; then restoreFrom {workerId, archiveId, sha256, acceptedOmissions, mode}
+    capture-now CLUSTER WORKER --archive-id ID --until EPOCH
+                                        POST /api/clusters/agents/WORKER/captures {archiveId} (agent-archives/admin.ts:559):
+                                        ONE request, never retried; the id comes from the caller, which printed it first
+    captures CLUSTER WORKER [--archive ID]
+                                        GET .../captures (admin.ts:592) or .../captures/ID (admin.ts:579)
+    restore-preview CLUSTER WORKER --archive ID [--mode native|files-only]
+                                        GET /api/clusters/environments/INSTALLATION/agents/WORKER/restore-preview?archiveId=
+                                        (admin.ts:662): the selection exactly as the hub froze it, and the blocking refusals
+    pin CLUSTER WORKER ARCHIVE --until EPOCH
+                                        POST /api/clusters/agents/WORKER/archives/ARCHIVE/pins {} (admin.ts:699)
+    unpin CLUSTER WORKER ARCHIVE PIN --until EPOCH
+                                        DELETE .../pins/PIN (admin.ts:711); the hub releases manual pins only
+    remove-agent CLUSTER WORKER --operation-id UUID --until EPOCH
+                                        POST /api/clusters/agents/WORKER/remove {operationId} (routes.ts:648); the window
+                                        confirms the deletion from the database
+Every value printed is whitelisted AND checked for its shape (ids, enums, times, sizes, digests); a refused answer is
+reduced to its code, and only a code the hub is known to send (HUB_CODES). No op prints a message, URL or token.
 CLUSTER is a name in INSTALLATIONS; nothing else is accepted.
 
 Unlike relay-admin-call.py (relay-operator), this identity DOES approve a grant: Add agent records the person who
@@ -128,12 +154,52 @@ REVISE_ANSWER_FIELDS = ("installationId", "state", "definitionRevision", "replay
 STOP_FIELDS = AGENT_FIELDS + ("leaseExpiresAt", "absoluteExpiresAt", "endReason")
 ENDED_STATES = ("terminated", "deleted")  # lifecycle.ts agentState: no live lease and the authority withdrawn
 RESTORE_REFUSALS = ("restore_source_running", "restore_source_starting", "restore_nothing_saved",
-                     "restore_source_not_found")
+                     "restore_source_not_found",
+                     # v0.24.0 agent-archives/restore-selection.ts checkSelectionApproval: an explicit selection
+                     "restore_capture_unavailable", "restore_capture_changed", "restore_incompatible")
+# The codes the v0.24.0 routes these ops reach send (server/auth.ts, errors.ts, workers/clusters/start-jobs.ts,
+# lifecycle.ts, workers/service.ts, agent-archives/{admin,controls,pins,restore-selection,service}.ts). A refused
+# answer prints its code only when it is one of these; anything else reads "unrecognized", never the value.
+HUB_CODES = frozenset({
+    "FORBIDDEN", "UNAUTHENTICATED", "ORIGIN_DENIED", "REQUEST_FAILED", "rate_limited", "not_found",
+    "invalid_request", "operation_conflict", "operation_reused", "revision_conflict", "grant_revoked",
+    "grant_unavailable", "kill_switch", "installation_revoked", "worker_conflict", "worker_exists", "worker_limit",
+    "budget_exhausted", "deadline_reached",
+    "slot_not_found", "slot_busy", "slot_disabled", "no_slot_with_access", "slot_access_changed",
+    "slot_access_differs", "template_not_available", "cluster_paused", "cluster_not_ready",
+    "router_lifetime_ceiling", "definition_not_applied", "slot_enabled", *RESTORE_REFUSALS,
+    "capture_unsupported", "capture_not_running", "capture_ending", "capture_busy", "archives_unavailable",
+    "archive_not_found", "archive_system_pin", "archive_pinned",
+})
+CAPTURE_INTERVAL = (900, 2_147_483_647)  # v0.24.0 packages/contracts/worker-archive.ts:9 CaptureIntervalSeconds
+RESTORE_MODES = ("native", "files-only")  # v0.24.0 packages/contracts/clusters.ts:837
+PIN_KINDS = ("final", "manual", "restore", "session")  # v0.24.0 migrations/118_agent_archive_pins.sql:12
+CAPTURE_OUTCOMES = ("queued", "capturing", "sealing", "saved", "refused", "failed")  # worker-archive.ts:13
+RECOVERY_STATUSES = ("unknown", "usable", "unusable")
+AGENT_STATES = ("starting", "running", "stopping", "terminated", "deleted", "unknown")  # clusters.ts:882
+END_REASONS = ("lifetime_reached", "lease_expired", "pod_failed", "router_grant_denied", "router_key_limit")
+JOB_STATES = ("queued", "approved", "admitting", "starting", "running", "retrying", "failed", "cancelled")
+MAX_UNTIL_S = 45 * 60 + 60  # --until (a window's deadline) lies at most a 45-minute window (and clock skew) away
+LATE = "the window's deadline has passed: nothing sent"
 SAVED_PAGES = 10  # pages of up to 200 source agents
 DONE_JOB = ("running", "failed", "cancelled")
 POLL_S = 10
 UA = "relay-e2e-call/1 (ailab e2e validation window)"
 SHA256_RE = re.compile(r"^[0-9a-f]{64}$")
+ISO_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?Z$")
+SEMVER_RE = re.compile(r"^[0-9]{1,9}\.[0-9]{1,9}\.[0-9]{1,9}$")
+SESSION_ID_RE = re.compile(r"^[a-zA-Z0-9_-]{1,128}$")  # worker-archive.ts ArchiveRecovery.sessionId
+PATH_PART_RE = re.compile(r"^[A-Za-z0-9_.@+-]{1,255}$")
+FAILURE_CODE_RE = re.compile(r"^[a-z-]{1,32}$")  # agent_archives.failure_code's CHECK (migrations/113)
+JOB_CODE_RE = re.compile(r"^[a-z][a-z0-9_]{0,63}$")
+NAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
+SLOT_RE = re.compile(r"^[a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?$")
+# Withheld from any free text this tool forwards (a sign-in failure, an exception): URLs, bearer and key=value
+# credentials (`Authorization: Bearer X`, `"access_token": "X"` too), and long opaque runs.
+UNSAFE_RE = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*://\S*"
+                       r"|[^\s=&;,'\"]*(?:token|cookie|session|secret|passw|key|auth|code|state|sig)[^\s=&;,'\"]*"
+                       r"[\"']?\s*[=:]\s*[\"']?(?:(?:bearer|basic)\s+)?[^\s&;,'\"]+"
+                       r"|\b(?:bearer|basic)\s+\S+|[A-Za-z0-9_+-]{40,}={0,2}", re.I)
 OUT_DIR = "/out"  # download-archive's only writable path: relay-e2e-window.py mounts a fresh empty directory here
 DOWNLOAD_PART = "archive.part"  # relay-e2e-window.py ARCHIVE_PART
 DOWNLOAD_CHUNK = 1 << 20  # one read, and the most one inflate step may produce: memory stays bounded
@@ -167,6 +233,245 @@ def find_job(jobs, job_id):
     return next((j for j in items(jobs) if j.get("jobId") == job_id), None)
 
 
+# ---------------------------------------------------------------- typed whitelists: a value of the wrong shape is None
+def _match(v, rx):
+    return v if isinstance(v, str) and rx.match(v) else None
+
+
+def _uuid(v):
+    return _match(v, UUID_RE)
+
+
+def _enum(v, allowed):
+    return v if isinstance(v, str) and v in allowed else None
+
+
+def _bool(v):
+    return v if isinstance(v, bool) else None
+
+
+def _nat(v):
+    return v if isinstance(v, int) and not isinstance(v, bool) and v >= 0 else None
+
+
+def _ms(v):
+    """A time in Unix ms (the hub's views), or None."""
+    return v if isinstance(v, (int, float)) and not isinstance(v, bool) and v >= 0 else None
+
+
+def safe_text(s, limit: int = 300) -> str:
+    """Free text (a sign-in failure, an exception, the container's stderr) with URLs and credentials withheld."""
+    return UNSAFE_RE.sub("<withheld>", str(s))[:limit]
+
+
+def _code(body) -> dict:
+    """A refused answer reduced to its code, and only a code HUB_CODES lists: never the body, its message or details.
+    Any other code reads "unrecognized"; none at all null."""
+    c = body.get("code") if isinstance(body, dict) else None
+    return {"code": c if isinstance(c, str) and c in HUB_CODES else (None if c is None else "unrecognized")}
+
+
+AGENT_CHECKS = {"workerId": _uuid, "grantId": _uuid, "channelId": _uuid, "name": lambda v: _match(v, NAME_RE),
+                "slot": lambda v: _match(v, SLOT_RE), "state": lambda v: _enum(v, AGENT_STATES),
+                "authorityWithdrawnAt": _ms, "deletedAt": _ms, "leaseExpiresAt": _ms, "absoluteExpiresAt": _ms,
+                "endReason": lambda v: _enum(v, END_REASONS),
+                "pendingOperationIds": lambda v: [x for x in v if _uuid(x)] if isinstance(v, list) else None}
+
+
+def agent_view(row, fields=AGENT_FIELDS) -> dict | None:
+    """ClusterAgentView (clusters.ts:900) reduced to `fields`, each checked for its shape."""
+    return {k: AGENT_CHECKS[k](row.get(k)) for k in fields} if isinstance(row, dict) else None
+
+
+def job_view(job) -> dict | None:
+    """ClusterStartJobView (clusters.ts:856) reduced to JOB_FIELDS; a failure keeps its code only."""
+    if not isinstance(job, dict):
+        return None
+    f = job.get("failure")
+    return {"jobId": _uuid(job.get("jobId")), "installationId": _uuid(job.get("installationId")),
+            "workerId": _uuid(job.get("workerId")), "grantId": _uuid(job.get("grantId")),
+            "channelId": _uuid(job.get("channelId")), "name": _match(job.get("name"), NAME_RE),
+            "state": _enum(job.get("state"), JOB_STATES), "attempt": _nat(job.get("attempt")),
+            "slot": _match(job.get("slot"), SLOT_RE), "requestedSlot": _match(job.get("requestedSlot"), SLOT_RE),
+            "failure": {"code": _match(f.get("code"), JOB_CODE_RE)} if isinstance(f, dict) else None,
+            "createdAt": _ms(job.get("createdAt")), "updatedAt": _ms(job.get("updatedAt")),
+            "templateId": _uuid(job.get("templateId"))}
+
+
+def capture_view(o) -> dict | None:
+    """CaptureOutcome (packages/contracts/worker-archive.ts:11), checked field by field; None without its id."""
+    if not isinstance(o, dict) or not _uuid(o.get("archiveId")):
+        return None
+    return {"archiveId": o["archiveId"], "outcome": _enum(o.get("outcome"), CAPTURE_OUTCOMES),
+            "code": _match(o.get("code"), FAILURE_CODE_RE), "requestedAt": _match(o.get("requestedAt"), ISO_RE),
+            "capturedAt": _match(o.get("capturedAt"), ISO_RE),
+            "recoveryStatus": _enum(o.get("recoveryStatus"), RECOVERY_STATUSES), "available": _bool(o.get("available"))}
+
+
+def capture_status_view(o) -> dict | None:
+    """GET .../captures (agent-archives/admin.ts:622): the latest capture time, whether a final is confirmed, the
+    runtime's capability and interval, whether it runs, and the latest on-demand request."""
+    if not isinstance(o, dict):
+        return None
+    return {"latestCapturedAt": _ms(o.get("latestCapturedAt")), "finalConfirmed": _bool(o.get("finalConfirmed")),
+            "capable": _bool(o.get("capable")), "captureIntervalSeconds": _nat(o.get("captureIntervalSeconds")),
+            "running": _bool(o.get("running")), "request": capture_view(o.get("request"))}
+
+
+def pin_view(p) -> dict | None:
+    """SavedArchivePin (packages/contracts/agent-git.ts:21) without its user ids (the window reads ownership from the
+    database); None without a well-formed id and kind."""
+    if not isinstance(p, dict) or not _uuid(p.get("id")) or _enum(p.get("kind"), PIN_KINDS) is None:
+        return None
+    return {"id": p["id"], "kind": p["kind"], "createdAt": _ms(p.get("createdAt")), "expiresAt": _ms(p.get("expiresAt"))}
+
+
+# ---------------------------------------------------------------- the restore preview (v0.24.0 RestorePreview)
+COUNTS_REQUIRED = ("entries", "withheld", "redacted", "trimmed", "partial")  # worker-archive.ts:149 ArchiveSummary
+COUNTS_OPTIONAL = ("skipped", "unreadable", "changedWhileRead", "skippedPanes", "routerTokensDropped")
+SELECTION_KEYS = ("archiveId", "sha256", "capturedAt", "bytes", "omissions", "recovery", "usable")  # worker-restore.ts:31
+RECOVERY_KEYS = ("piVersion", "sessionPath", "sessionId", "captureKind")  # worker-archive.ts:43 ArchiveRecovery
+PREVIEW_KEYS = ("installationId", "workerId", "archiveId", "mode", "selection", "acceptedOmissions",
+                "nativeCompatible", "prepares", "piVersion", "blocking")
+ARCHIVE_MAX_BYTES = 1024 ** 3
+
+
+def _omissions(o) -> dict | None:
+    """ArchiveSummary: the bounded counters and withheld-corrupt ordinals the capture recorded (never paths)."""
+    if not isinstance(o, dict) or set(o) != {"counts", "withheldCorrupt"}:
+        return None
+    c, wc = o["counts"], o["withheldCorrupt"]
+    if not isinstance(c, dict) or not set(COUNTS_REQUIRED) <= set(c) <= set(COUNTS_REQUIRED + COUNTS_OPTIONAL):
+        return None
+    if any((_bool(v) if k == "partial" else _nat(v)) is None for k, v in c.items()):
+        return None
+    if not isinstance(wc, list) or len(wc) > 256 or any(_nat(x) is None for x in wc) or len(set(wc)) != len(wc):
+        return None
+    return {"counts": {k: c[k] for k in sorted(c)}, "withheldCorrupt": list(wc)}
+
+
+def _session_path(v):
+    """ArchiveRecovery.sessionPath's own rule (harness/pi/sessions/..., .jsonl, no empty, . or .. component), and a
+    plain character set: no ':', '?', '=' or space, so no URL or credential fits."""
+    if not isinstance(v, str) or len(v) > 4096 or not v.startswith("harness/pi/sessions/") or not v.endswith(".jsonl"):
+        return None
+    parts = v.split("/")
+    return v if all(PATH_PART_RE.match(p) and p not in (".", "..") for p in parts) else None
+
+
+def _recovery(r) -> dict | None:
+    if not isinstance(r, dict) or set(r) != set(RECOVERY_KEYS):
+        return None
+    out = {"piVersion": _match(r["piVersion"], SEMVER_RE), "sessionPath": _session_path(r["sessionPath"]),
+           "sessionId": _match(r["sessionId"], SESSION_ID_RE),
+           "captureKind": _enum(r["captureKind"], ("stopped", "best-effort"))}
+    bad = (out["piVersion"] is None or out["captureKind"] is None
+           or (r["sessionPath"] is not None and out["sessionPath"] is None)
+           or (r["sessionId"] is not None and out["sessionId"] is None))
+    return None if bad else out
+
+
+def selection_view(s) -> dict | None:
+    """RestoreSelection (worker-restore.ts:31), every field checked; None when any is not of its shape (the whole
+    selection is then refused, never partly copied)."""
+    if not isinstance(s, dict) or set(s) != set(SELECTION_KEYS):
+        return None
+    b = s["bytes"]
+    out = {"archiveId": _uuid(s["archiveId"]), "sha256": _match(s["sha256"], SHA256_RE),
+           "capturedAt": s["capturedAt"] if _nat(s["capturedAt"]) else None,
+           "bytes": b if _nat(b) is not None and 1024 <= b <= ARCHIVE_MAX_BYTES else None,
+           "omissions": _omissions(s["omissions"]),
+           "recovery": None if s["recovery"] is None else _recovery(s["recovery"]), "usable": _bool(s["usable"])}
+    bad = any(out[k] is None for k in SELECTION_KEYS if k != "recovery") \
+        or (s["recovery"] is not None and out["recovery"] is None)
+    return None if bad else out
+
+
+def preview_view(body: dict, installation: str, worker: str, archive: str, mode: str) -> dict:
+    """The restore-preview answer (agent-archives/admin.ts:687: selection, acceptedOmissions, nativeCompatible,
+    prepares, piVersion), checked, with what it is a preview of and the refusals that block a launch from it:
+      no_selection             the hub froze nothing for this archive (not ready, not retained, not this worker's)
+      selection_malformed      a selection field is not of its shape
+      archive_mismatch         the hub froze another capture than the one asked for
+      omissions_digest_missing no acceptedOmissions to approve (the launch would be 409 restore_capture_changed)
+      not_prepared             the release cannot prepare a restore (409 restore_incompatible for any mode)
+      native_incompatible      mode native, and the hub says the capture's Pi history is not compatible"""
+    raw = body.get("selection") if isinstance(body, dict) else None
+    sel = selection_view(raw)
+    view = {"installationId": installation, "workerId": worker, "archiveId": archive, "mode": mode, "selection": sel,
+            "acceptedOmissions": _match(body.get("acceptedOmissions"), SHA256_RE) if isinstance(body, dict) else None,
+            "nativeCompatible": _bool(body.get("nativeCompatible")) if isinstance(body, dict) else None,
+            "prepares": _bool(body.get("prepares")) if isinstance(body, dict) else None,
+            "piVersion": _match(body.get("piVersion"), SEMVER_RE) if isinstance(body, dict) else None}
+    blocking = []
+    if raw is None:
+        blocking.append("no_selection")
+    elif sel is None:
+        blocking.append("selection_malformed")
+    elif sel["archiveId"] != archive:
+        blocking.append("archive_mismatch")
+    if view["acceptedOmissions"] is None:
+        blocking.append("omissions_digest_missing")
+    if view["prepares"] is not True:
+        blocking.append("not_prepared")
+    if mode == "native" and view["nativeCompatible"] is not True:
+        blocking.append("native_incompatible")
+    view["blocking"] = blocking
+    return view
+
+
+def view_digest(view: dict) -> str:
+    """The sha256 of a preview view's canonical JSON: two views are equal field for field iff their digests are."""
+    return hashlib.sha256(json.dumps(view, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
+def preview_file_refusal(doc, installation: str, worker: str) -> str | None:
+    """FILE (what restore-preview wrote) is usable for a launch only when it is exactly a view preview_view produces
+    (re-validating it gives it back unchanged: no field edited, added or dropped), of this installation and worker,
+    with no blocking refusal."""
+    if not isinstance(doc, dict):
+        return "FILE is not a restore-preview output"
+    missing = [k for k in PREVIEW_KEYS if k not in doc]
+    if missing:
+        return "FILE lacks " + ", ".join(missing)
+    if set(doc) != set(PREVIEW_KEYS):
+        return "FILE has fields restore-preview never writes"
+    if doc["installationId"] != installation:
+        return "FILE is a preview of another installation"
+    if doc["workerId"] != worker:
+        return "FILE is a preview of another worker than --restore-from"
+    if _uuid(doc["archiveId"]) is None or _enum(doc["mode"], RESTORE_MODES) is None:
+        return "FILE's archiveId or mode is malformed"
+    sel = doc["selection"]
+    for k, why in (("archiveId", "an archiveId"), ("sha256", "a sha256")):
+        if not isinstance(sel, dict) or sel.get(k) is None:
+            return f"FILE's selection lacks {why}"
+    if doc["acceptedOmissions"] is None:
+        return "FILE lacks acceptedOmissions"
+    rebuilt = preview_view({k: doc[k] for k in ("selection", "acceptedOmissions", "nativeCompatible", "prepares",
+                                                "piVersion")}, installation, worker, doc["archiveId"], doc["mode"])
+    if rebuilt != doc:
+        return "FILE was edited or is malformed (it does not re-validate to itself)"
+    if doc["blocking"]:
+        return "FILE's selection is blocked: " + ", ".join(doc["blocking"])
+    return None
+
+
+def _late(until: float | None) -> bool:
+    return until is not None and time.time() >= until
+
+
+def _send(c, out: dict, method: str, path: str, payload: dict | None = None):
+    """The one write of an op: marks it sent, never retries, and turns a failure to get an answer into an ambiguous
+    outcome (sent, no status: the request may have reached the hub). Returns (status, body), or None."""
+    out["sent"] = True
+    try:
+        return c.api(method, path, payload)
+    except Exception as e:  # noqa: BLE001 - a reset or a timeout after the request left: no blind retry
+        out["error"] = f"no answer ({type(e).__name__}): the request may have reached the hub; query before any retry"
+        return None
+
+
 def slot_name(installation: str, n: int) -> str:
     """The namespace-named agent slot N of an installation (relay-<inst8>-sNN), the name the slot routes take."""
     if n not in AGENT_SLOTS:
@@ -174,27 +479,70 @@ def slot_name(installation: str, n: int) -> str:
     return f"relay-{installation[:8]}-s{n:02d}"
 
 
+def _restore_preview_path(installation: str, worker: str, archive: str) -> str:
+    """agent-archives/admin.ts:662 (admin): the selection a launch from `worker` would freeze, for `archive`."""
+    return f"/api/clusters/environments/{installation}/agents/{worker}/restore-preview?archiveId={archive}"
+
+
 def add_agent(c, installation: str, op_id: str, wait_s: int, slot: int | None = None,
-              restore_from: str | None = None) -> tuple[int, dict]:
+              restore_from: str | None = None, capture_interval: int | None = None, restore: dict | None = None,
+              until: float | None = None) -> tuple[int, dict]:
+    """restore (with restore_from only): FILE's archiveId, sha256, acceptedOmissions, mode and previewDigest. The hub
+    takes no lifetime here: AddClusterAgent is a strictObject without one (v0.24.0 packages/contracts/clusters.ts:797),
+    so the agent's lifetime is the environment definition's."""
     name = AGENT_NAME if slot is None else f"pw-web-s{slot:02d}"
     body = {"operationId": op_id, "name": name, "channelId": CHANNEL}
+    out: dict = {"op": "add-agent", "sent": False}
     if slot is not None:
         body["slot"] = slot_name(installation, slot)
+    if capture_interval is not None:
+        if isinstance(capture_interval, bool) or not CAPTURE_INTERVAL[0] <= capture_interval <= CAPTURE_INTERVAL[1]:
+            raise ValueError(f"capture_interval must be {CAPTURE_INTERVAL[0]}..{CAPTURE_INTERVAL[1]}")
+        body["captureIntervalSeconds"] = capture_interval
+    if restore is not None and restore_from is None:
+        raise ValueError("a preview restore needs restore_from")
     if restore_from is not None:
         if not UUID_RE.match(restore_from):
             raise ValueError("restore_from must be a lowercase UUID")
         body["restoreFrom"] = {"workerId": restore_from}
-    st, job = c.api("POST", f"/api/clusters/{installation}/agents", body)
+        out["restoreFrom"] = restore_from
+    if restore is not None:
+        # The selection the launch approves is FILE's, and only while the hub still freezes exactly it: a FRESH preview,
+        # on this session, right before the POST (the hub re-checks it under its locks: restore-selection.ts:72).
+        st, pv = c.api("GET", _restore_preview_path(installation, restore_from, restore["archiveId"]))
+        if st != 200 or not isinstance(pv, dict):
+            out.update(previewStatus=st, error="the fresh restore preview failed: nothing sent", previewError=_code(pv))
+            return 1, out
+        fresh = preview_view(pv, installation, restore_from, restore["archiveId"], restore["mode"])
+        out.update(previewStatus=st, preview=fresh)
+        if fresh["blocking"]:
+            out["error"] = "the fresh restore preview is blocked (" + ", ".join(fresh["blocking"]) + "): nothing sent"
+            return 1, out
+        sel = fresh["selection"]
+        if view_digest(fresh) != restore["previewDigest"] or (sel["archiveId"], sel["sha256"],
+                                                              fresh["acceptedOmissions"]) != (
+                restore["archiveId"], restore["sha256"], restore["acceptedOmissions"]):
+            out["error"] = ("the hub's selection differs from FILE (stale or edited): run restore-preview again; "
+                            "nothing sent")
+            return 1, out
+        body["restoreFrom"] = {"workerId": restore_from, "archiveId": sel["archiveId"], "sha256": sel["sha256"],
+                               "acceptedOmissions": fresh["acceptedOmissions"], "mode": fresh["mode"]}
+        out["restoreArchive"] = sel["archiveId"]
+    if _late(until):
+        out["error"] = LATE
+        return 1, out
+    r = _send(c, out, "POST", f"/api/clusters/{installation}/agents", body)
+    if r is None:
+        return 1, out
+    st, job = r
+    out["status"] = st
     if st not in (200, 202) or not isinstance(job, dict) or not UUID_RE.match(str(job.get("jobId", ""))):
+        out["error"] = _code(job)
         if restore_from is not None:
             # A refused continue: the code is the result (409/404 restore_*); never retried here.
-            code = job.get("code") if isinstance(job, dict) else None
-            return 1, {"op": "add-agent", "status": st, "restoreFrom": restore_from, "failureCode": code,
-                       "knownRefusal": code in RESTORE_REFUSALS, "error": _error(job)}
-        return 1, {"op": "add-agent", "status": st, "error": job if isinstance(job, dict) else None}
-    out = {"op": "add-agent", "status": st, "replayed": job.get("replayed"), "job": pick(job, JOB_FIELDS)}
-    if restore_from is not None:
-        out["restoreFrom"] = restore_from
+            out.update(failureCode=out["error"]["code"], knownRefusal=out["error"]["code"] in RESTORE_REFUSALS)
+        return 1, out
+    out.update(replayed=_bool(job.get("replayed")), job=job_view(job))
     if job.get("installationId") != installation or job.get("name") != name or \
             (slot is not None and job.get("requestedSlot") != body["slot"]):
         out["error"] = "the job is not the pinned installation and name"
@@ -203,11 +551,15 @@ def add_agent(c, installation: str, op_id: str, wait_s: int, slot: int | None = 
     cur = job
     while cur.get("state") not in DONE_JOB and time.monotonic() < deadline:
         time.sleep(POLL_S)
-        st, jobs = c.api("GET", f"/api/clusters/{installation}/start-jobs")
+        try:
+            st, jobs = c.api("GET", f"/api/clusters/{installation}/start-jobs")
+        except Exception as e:  # noqa: BLE001 - the agent was added; report what was seen
+            out["pollError"] = type(e).__name__
+            break
         found = find_job(jobs, job["jobId"]) if st == 200 else None
         if found:
             cur = found
-    out["job"] = pick(cur, JOB_FIELDS)
+    out["job"] = job_view(cur)
     return (0 if cur.get("state") == "running" else 1), out
 
 
@@ -222,13 +574,13 @@ def slot_access(c, installation: str, n: int, preset: str, op_id: str) -> tuple[
                    {"operationId": str(uuid.uuid5(base, "search")), "enabled": want["search"]})
     out = {"op": "slot-access", "slot": slot, "preset": preset, "searchStatus": st1}
     if st1 != 200:
-        out["error"] = s if isinstance(s, dict) else None
+        out["error"] = _code(s)
         return 1, out
     st2, e = c.api("PUT", f"/api/clusters/{installation}/slots/{slot}/egress",
                    {"operationId": str(uuid.uuid5(base, "egress")), "mode": want["mode"], "hosts": want["hosts"]})
     out["egressStatus"] = st2
     if st2 != 200:
-        out.update(searchApplied=True, error=e if isinstance(e, dict) else None)
+        out.update(searchApplied=True, error=_code(e))
         return 1, out
     return 0, out
 
@@ -253,9 +605,9 @@ def revoke_agent(c, worker: str, op_id: str) -> tuple[int, dict]:
     """Only the POST. The caller (relay-e2e-window.py) confirms the teardown from the database: the agent list is
     capped at 200 rows, so a worker missing from it proves nothing."""
     st, view = c.api("POST", f"/api/clusters/agents/{worker}/revoke", {"operationId": op_id})
-    out = {"op": "revoke-agent", "status": st, "agent": pick(view, AGENT_FIELDS)}
+    out = {"op": "revoke-agent", "status": st, "agent": agent_view(view)}
     if st != 200:
-        out["error"] = view if isinstance(view, dict) else None
+        out["error"] = _code(view)
         return 1, out
     if not isinstance(view, dict) or view.get("workerId") != worker:
         out["error"] = "the answer is not this agent"
@@ -283,9 +635,16 @@ def _coded(rows) -> list:
 ERROR_FIELDS = ("code", "message", "error")
 
 
+ERROR_CODE_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_]{0,63}$")
+
+
 def _error(body) -> dict | None:
-    """A refused answer, reduced to its code and message: never the whole body."""
-    return pick(body, ERROR_FIELDS) if isinstance(body, dict) else None
+    """A refused answer (revise, saved-work, download-archive), reduced to its code and message: never the whole body.
+    The code must be code-shaped, and the text has URLs and credentials withheld (safe_text)."""
+    if not isinstance(body, dict):
+        return None
+    return {"code": _match(body.get("code"), ERROR_CODE_RE),
+            **{k: None if body.get(k) is None else safe_text(body[k]) for k in ("message", "error")}}
 
 
 def preview_summary(pv: dict) -> dict:
@@ -651,22 +1010,29 @@ def _agent_row(c, installation: str, worker: str):
 
 
 def _stop_view(row: dict) -> dict:
-    exp = row.get("leaseExpiresAt")
-    return dict(pick(row, STOP_FIELDS), leaseLive=isinstance(exp, (int, float)) and exp > time.time() * 1000)
+    exp = _ms(row.get("leaseExpiresAt"))
+    return dict(agent_view(row, STOP_FIELDS), leaseLive=exp is not None and exp > time.time() * 1000)
 
 
-def stop_agent(c, installation: str, worker: str, op_id: str, wait_s: int) -> tuple[int, dict]:
+def stop_agent(c, installation: str, worker: str, op_id: str, wait_s: int,
+               until: float | None = None) -> tuple[int, dict]:
     """Stop (not revoke, not remove): ends the agent and keeps its saved work. Only an agent of the pinned
     installation is sent; the console's own request, then a bounded poll of the agent list."""
-    out = {"op": "stop-agent", "worker": worker}
+    out = {"op": "stop-agent", "worker": worker, "sent": False}
     st, row = _agent_row(c, installation, worker)
     if st != 200 or row is None:
         out.update(status=st, error="the agent is not listed for the pinned installation, nothing sent")
         return 1, out
-    st, view = c.api("POST", f"/api/clusters/agents/{worker}/stop", {"operationId": op_id})
+    if _late(until):
+        out["error"] = LATE
+        return 1, out
+    r = _send(c, out, "POST", f"/api/clusters/agents/{worker}/stop", {"operationId": op_id})
+    if r is None:
+        return 1, out
+    st, view = r
     out["status"] = st
     if st != 200 or not isinstance(view, dict):
-        out["error"] = _error(view)
+        out["error"] = _code(view)
         return 1, out
     if view.get("workerId") != worker:
         out["error"] = "the answer is not this agent"
@@ -683,7 +1049,11 @@ def stop_agent(c, installation: str, worker: str, op_id: str, wait_s: int) -> tu
         time.sleep(min(POLL_S, remaining))
         if time.monotonic() >= deadline:
             break  # a state observed after the deadline is a timeout
-        last, found = _agent_row(c, installation, worker)
+        try:
+            last, found = _agent_row(c, installation, worker)
+        except Exception as e:  # noqa: BLE001 - the stop was sent; report what was seen
+            out["pollError"] = type(e).__name__
+            break
         if time.monotonic() > deadline:
             break  # the answer arrived past the deadline: a timeout, whatever it says
         if last == 200 and found is None:
@@ -705,6 +1075,127 @@ def stop_agent(c, installation: str, worker: str, op_id: str, wait_s: int) -> tu
     return (0 if ended else 1), out
 
 
+# ---------------------------------------------------------------- acceptance 2a (Relay v0.24.0)
+def capture_now(c, worker: str, archive_id: str, until: float | None) -> tuple[int, dict]:
+    """Capture now: ONE POST of the caller's archive id (the hub answers an id it already has with that capture's
+    outcome, admin.ts:51), never retried. The output says whether it was sent and, when the hub answered, its status."""
+    out = {"op": "capture-now", "workerId": worker, "archiveId": archive_id, "sent": False}
+    if _late(until):
+        out["error"] = LATE
+        return 1, out
+    r = _send(c, out, "POST", f"/api/clusters/agents/{worker}/captures", {"archiveId": archive_id})
+    if r is None:
+        return 1, out
+    st, body = r
+    out["status"] = st
+    if st != 200 or not isinstance(body, dict):
+        out["error"] = _code(body)
+        return 1, out
+    out["capture"] = view = capture_view(body)
+    if view is None or view["archiveId"] != archive_id:
+        out["error"] = "the answer is not this capture"
+        return 1, out
+    return 0, out
+
+
+def captures(c, worker: str, archive: str | None) -> tuple[int, dict]:
+    """Read only: the worker's capture status (admin.ts:592), or one on-demand capture's outcome (admin.ts:579)."""
+    if archive is not None:
+        st, body = c.api("GET", f"/api/clusters/agents/{worker}/captures/{archive}")
+        out = {"op": "captures", "workerId": worker, "archiveId": archive, "status": st}
+        if st != 200 or not isinstance(body, dict):
+            out["error"] = _code(body)
+            return 1, out
+        out["capture"] = view = capture_view(body)
+        if view is None or view["archiveId"] != archive:
+            out["error"] = "the answer is not this capture"
+            return 1, out
+        return 0, out
+    st, body = c.api("GET", f"/api/clusters/agents/{worker}/captures")
+    out = {"op": "captures", "workerId": worker, "status": st}
+    if st != 200 or not isinstance(body, dict):
+        out["error"] = _code(body)
+        return 1, out
+    out["captures"] = capture_status_view(body)
+    return 0, out
+
+
+def restore_preview(c, installation: str, worker: str, archive: str, mode: str) -> tuple[int, dict]:
+    """Read only: the selection a launch from `worker` would freeze for `archive`, as preview_view checks it. rc 1
+    when it lists a blocking refusal (the window writes no FILE then)."""
+    st, body = c.api("GET", _restore_preview_path(installation, worker, archive))
+    out = {"op": "restore-preview", "status": st}
+    if st != 200 or not isinstance(body, dict):
+        out["error"] = _code(body)
+        return 1, out
+    out["preview"] = view = preview_view(body, installation, worker, archive, mode)
+    return (1 if view["blocking"] else 0), out
+
+
+def pin(c, worker: str, archive: str, until: float | None) -> tuple[int, dict]:
+    """A manual pin (admin.ts:699 -> changeManualPin): the hub answers an existing manual pin of the archive with it,
+    whoever made it, so the window reads the pin's creator from the database before and after."""
+    out = {"op": "pin", "workerId": worker, "archiveId": archive, "sent": False}
+    if _late(until):
+        out["error"] = LATE
+        return 1, out
+    r = _send(c, out, "POST", f"/api/clusters/agents/{worker}/archives/{archive}/pins", {})
+    if r is None:
+        return 1, out
+    st, body = r
+    out["status"] = st
+    if st != 200 or not isinstance(body, dict):
+        out["error"] = _code(body)
+        return 1, out
+    out["pin"] = view = pin_view(body.get("pin"))
+    if view is None or view["kind"] != "manual":
+        out["error"] = "the answer is not a manual pin"
+        return 1, out
+    return 0, out
+
+
+def unpin(c, worker: str, archive: str, pin_id: str, until: float | None) -> tuple[int, dict]:
+    """Release one manual pin (admin.ts:711; the hub refuses a final, restore or session pin, 409 archive_system_pin)."""
+    out = {"op": "unpin", "workerId": worker, "archiveId": archive, "pinId": pin_id, "sent": False}
+    if _late(until):
+        out["error"] = LATE
+        return 1, out
+    r = _send(c, out, "DELETE", f"/api/clusters/agents/{worker}/archives/{archive}/pins/{pin_id}")
+    if r is None:
+        return 1, out
+    st, body = r
+    out["status"] = st
+    if st != 200 or not isinstance(body, dict):
+        out["error"] = _code(body)
+        return 1, out
+    out["released"] = _bool(body.get("released"))
+    return (0 if out["released"] is True else 1), out
+
+
+def remove_agent(c, worker: str, op_id: str, until: float | None) -> tuple[int, dict]:
+    """The console's Remove (routes.ts:648 -> lifecycle.ts clusterAgentAction "remove": workers.remove, workspace
+    deleted). Only the POST: the window confirms the deletion from the database (the agent list proves nothing)."""
+    out = {"op": "remove-agent", "workerId": worker, "sent": False}
+    if _late(until):
+        out["error"] = LATE
+        return 1, out
+    r = _send(c, out, "POST", f"/api/clusters/agents/{worker}/remove", {"operationId": op_id})
+    if r is None:
+        return 1, out
+    st, view = r
+    out.update(status=st, agent=agent_view(view))
+    if st != 200 or not isinstance(view, dict):
+        out["error"] = _code(view)
+        return 1, out
+    if view.get("workerId") != worker:
+        out["error"] = "the answer is not this agent"
+        return 1, out
+    return 0, out
+
+
+WRITE_OPS = ("add-agent", "stop-agent", "capture-now", "pin", "unpin", "remove-agent")
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--relay", default="https://relay.chifor.me")
@@ -719,6 +1210,13 @@ def main() -> int:
     a1.add_argument("--wait-s", type=int, default=420)
     a1.add_argument("--slot", type=int, choices=list(AGENT_SLOTS))
     a1.add_argument("--restore-from", metavar="WORKER", default=None)
+    a1.add_argument("--capture-interval-s", type=int, default=None, metavar="N",
+                    help=f"captureIntervalSeconds, {CAPTURE_INTERVAL[0]}..{CAPTURE_INTERVAL[1]}")
+    a1.add_argument("--restore-archive", metavar="ID", default=None)
+    a1.add_argument("--restore-sha256", metavar="HEX", default=None)
+    a1.add_argument("--restore-omissions", metavar="HEX", default=None, help="the preview's acceptedOmissions")
+    a1.add_argument("--restore-mode", choices=RESTORE_MODES, default=None)
+    a1.add_argument("--preview-digest", metavar="HEX", default=None, help="view_digest of FILE")
     a5 = sub.add_parser("saved-work")
     a5.add_argument("cluster", choices=sorted(INSTALLATIONS))
     a6 = sub.add_parser("stop-agent")
@@ -726,6 +1224,36 @@ def main() -> int:
     a6.add_argument("worker")
     a6.add_argument("--operation-id", required=True)
     a6.add_argument("--wait-s", type=int, default=300)
+    for parser in (a1, a6):
+        parser.add_argument("--until", type=int, default=None, metavar="EPOCH", help="the window's deadline")
+    b1 = sub.add_parser("capture-now")
+    b1.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    b1.add_argument("worker")
+    b1.add_argument("--archive-id", required=True)
+    b2 = sub.add_parser("captures")
+    b2.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    b2.add_argument("worker")
+    b2.add_argument("--archive", default=None)
+    b3 = sub.add_parser("restore-preview")
+    b3.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    b3.add_argument("worker")
+    b3.add_argument("--archive", required=True)
+    b3.add_argument("--mode", choices=RESTORE_MODES, default="native")
+    b4 = sub.add_parser("pin")
+    b4.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    b4.add_argument("worker")
+    b4.add_argument("archive")
+    b5 = sub.add_parser("unpin")
+    b5.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    b5.add_argument("worker")
+    b5.add_argument("archive")
+    b5.add_argument("pin")
+    b6 = sub.add_parser("remove-agent")
+    b6.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    b6.add_argument("worker")
+    b6.add_argument("--operation-id", required=True)
+    for parser in (b1, b4, b5, b6):
+        parser.add_argument("--until", type=int, required=True, metavar="EPOCH", help="the window's deadline")
     a7 = sub.add_parser("download-archive")
     a7.add_argument("cluster", choices=sorted(INSTALLATIONS))
     a7.add_argument("archive")
@@ -757,11 +1285,28 @@ def main() -> int:
     if getattr(a, "max_lifetime_s", None) is not None and not 300 <= a.max_lifetime_s <= 604_800:
         p.error("--max-lifetime-s must be 300..604800")
     for v in (getattr(a, "operation_id", None), getattr(a, "worker", None), getattr(a, "restore_from", None),
-              getattr(a, "archive", None)):
+              getattr(a, "archive", None), getattr(a, "archive_id", None), getattr(a, "pin", None),
+              getattr(a, "restore_archive", None)):
         if v is not None and not UUID_RE.match(v):
             p.error("IDs must be lowercase UUIDs")
     if not 0 <= getattr(a, "wait_s", 0) <= 900:
         p.error("--wait-s must be 0..900")
+    restore = None
+    if a.op == "add-agent":
+        if a.capture_interval_s is not None and not CAPTURE_INTERVAL[0] <= a.capture_interval_s <= CAPTURE_INTERVAL[1]:
+            p.error(f"--capture-interval-s must be {CAPTURE_INTERVAL[0]}..{CAPTURE_INTERVAL[1]}")
+        given = [a.restore_archive, a.restore_sha256, a.restore_omissions, a.restore_mode, a.preview_digest]
+        if any(v is not None for v in given):
+            if a.restore_from is None or any(v is None for v in given):
+                p.error("a preview restore needs --restore-from and all of --restore-archive, --restore-sha256, "
+                        "--restore-omissions, --restore-mode and --preview-digest")
+            if not all(SHA256_RE.match(v) for v in (a.restore_sha256, a.restore_omissions, a.preview_digest)):
+                p.error("--restore-sha256, --restore-omissions and --preview-digest must be 64 lowercase hex digits")
+            restore = {"archiveId": a.restore_archive, "sha256": a.restore_sha256,
+                       "acceptedOmissions": a.restore_omissions, "mode": a.restore_mode,
+                       "previewDigest": a.preview_digest}
+    if a.op in WRITE_OPS and a.until is not None and not 0 < a.until - time.time() <= MAX_UNTIL_S:
+        p.error(f"--until (the window's deadline) must be in the next {MAX_UNTIL_S} s: {LATE}")
     if a.op == "download-archive":
         if not SHA256_RE.match(a.tar_sha256):
             p.error("--tar-sha256 must be 64 lowercase hex digits")
@@ -776,6 +1321,8 @@ def main() -> int:
     m = _admin_call()
     c = m.Client(a.relay)
     rc, out = 1, {"op": a.op}
+    if a.op in WRITE_OPS:
+        out["sent"] = False
     try:
         m.login(c, a.username, password)
         password = ""
@@ -788,13 +1335,14 @@ def main() -> int:
             rc, out = (0 if st == 200 else 1), {"op": "agents", "status": st,
                                                 "agents": [pick(r, AGENT_FIELDS) for r in items(agents)]}
         elif a.op == "add-agent":
-            rc, out = add_agent(c, INSTALLATIONS[a.cluster], a.operation_id, a.wait_s, a.slot, a.restore_from)
+            rc, out = add_agent(c, INSTALLATIONS[a.cluster], a.operation_id, a.wait_s, a.slot, a.restore_from,
+                                a.capture_interval_s, restore, a.until)
         elif a.op == "saved-work":
             rc, out = saved_work(c, INSTALLATIONS[a.cluster])
         elif a.op == "download-archive":
             rc, out = download_archive(c, INSTALLATIONS[a.cluster], a.archive, a.tar_sha256, a.until)
         elif a.op == "stop-agent":
-            rc, out = stop_agent(c, INSTALLATIONS[a.cluster], a.worker, a.operation_id, a.wait_s)
+            rc, out = stop_agent(c, INSTALLATIONS[a.cluster], a.worker, a.operation_id, a.wait_s, a.until)
         elif a.op == "slot-access":
             rc, out = slot_access(c, INSTALLATIONS[a.cluster], a.slot, a.preset, a.operation_id)
         elif a.op == "slot-state":
@@ -804,13 +1352,35 @@ def main() -> int:
         elif a.op == "revise":
             rc, out = revise(c, INSTALLATIONS[a.cluster], a.operation_id, a.release, a.expect_version,
                              a.max_lifetime_s)
-        else:
+        elif a.op == "revoke-agent":
             rc, out = revoke_agent(c, a.worker, a.operation_id)
+        elif a.op == "capture-now":
+            rc, out = capture_now(c, a.worker, a.archive_id, a.until)
+        elif a.op == "captures":
+            rc, out = captures(c, a.worker, a.archive)
+        elif a.op == "restore-preview":
+            rc, out = restore_preview(c, INSTALLATIONS[a.cluster], a.worker, a.archive, a.mode)
+        elif a.op == "pin":
+            rc, out = pin(c, a.worker, a.archive, a.until)
+        elif a.op == "unpin":
+            rc, out = unpin(c, a.worker, a.archive, a.pin, a.until)
+        elif a.op == "remove-agent":
+            rc, out = remove_agent(c, a.worker, a.operation_id, a.until)
+        else:  # never reached through argparse; no op falls through to a write
+            rc, out = 2, {"op": a.op, "error": "unknown op: nothing sent"}
     except m.Fail as e:
-        out, rc = {"op": a.op, "error": str(e)}, 2
+        out, rc = dict(out, error=safe_text(e)), 2
+    except Exception as e:  # noqa: BLE001 - its type only. Each write op reports its own send; one that escapes it
+        out, rc = dict(out, error=f"failed ({type(e).__name__})"), 1  # is not known to be unsent: say so
+        if a.op in WRITE_OPS:
+            out.update(sent=None, error=f"failed ({type(e).__name__}): whether the write was sent is unknown; "
+                                        "query before any retry")
     finally:
-        msg, closed = m.logout(c)
-        out["logout"] = msg
+        try:
+            msg, closed = m.logout(c)
+        except Exception as e:  # noqa: BLE001 - the window's DB revoke still deletes the session
+            msg, closed = f"logout failed ({type(e).__name__})", False
+        out["logout"] = safe_text(msg)
         if not closed:
             rc = rc or 4  # the window's DB revoke still deletes the session; the caller must know
         print(json.dumps(out))
