@@ -58,7 +58,8 @@ window, about 7 days after the roll, the account figures are read from the journ
 
 **Backup.** The init container's label moves to `pre-status-rollups-20261216`, as on deploy 1, so the roll takes a
 fresh consistent snapshot of the database the previous image closed, before the new router opens it. Recreate stops the
-old writer first.
+old writer first. The init container keeps its historical name, `backup-before-inference-sessions`, because older
+runbooks and log commands name it; a comment in `router.yaml` says so.
 - The snapshot holds `router.sqlite`, the secrets key and `plugins.yml`, and passes an integrity check.
 - Space at 09:19Z: the database is 388.2 MiB, the script requires twice that plus 64 MiB (840.4 MiB), and `/data` has
   2,166 MiB free of 4,956. After the snapshot, about 1,800 MiB stay free.
@@ -120,6 +121,37 @@ images**, in this order on the same volume:
 | 4. **Forward again** | 3d102945 | 2.29 s | **The reconciler re-imported after the older build ran**: the 300 unclaimed rows were claimed within about 2 s of the container start. The coverage stayed `ready`, with no unclaimed eviction (the evicted rows had been claimed) |
 | 5. A second first start, on run 0's copy | 3d102945 | 2.11 s | The import took 23.2 s, with the same exact parity. The store metrics show 143 `expireCaptures` calls: **#269's paged expiry ran through the journal** |
 
+**A rollback during the import**, on a second copy taken at 09:52:02Z the same way (42,363 rows, 5 open, budget
+267,794,510 bytes). The import claims the newest rows first, so a rollback before it finishes leaves the oldest rows
+unclaimed, and the old build evicts the oldest rows first. These runs exercise the trigger's unclaimed branch:
+
+| Run | Image | Ready (from process start) | Result |
+|---|---|---|---|
+| 6. The previous image's start and clean stop | eeb2f2c8 | 2.85 s | As run 0 |
+| 7. Forward, stopped 3 s after Ready | 3d102945 | 2.66 s | A clean stop (0.74 s) part-way: 9,475 rows claimed, 32,888 pending, the coverage `importing` (revision 0) and covered from 10:00Z |
+| 8. **Rollback** | eeb2f2c8 | 2.00 s | Serves as in run 3. 900 rows written; one save evicted the 100 oldest rows, **none of them ever claimed**. The trigger set `unclaimed_evicted` to 2026-12-14T20:21:12.277Z, the newest of their starts. The raw floor (the install time) and the coverage did not move |
+| 9. **Forward again** | 3d102945 | 1.68 s | The import claimed the 33,688 pending rows, 15.5 s from the container start, and published `ready` (revision 1). The coverage stayed at 10:00Z, because the evicted rows predate it. **Per hour, the rollups equal the journal in all 38 hours** (42,192 requests, 16 errors): the 100 evicted rows are in neither |
+
+**A rollback long enough to evict its own rows: UNSTAGED.** The previous image evicts the oldest terminal rows first,
+100 at a time (a0ab8de `packages/adapters/sqlite/trajectory-writes.mjs` lines 9-10, as in this image), so it reaches the rows it wrote itself, which are never claimed and
+start after the coverage bound, only once it has cycled the whole journal. At today's traffic that is about 37 hours
+(the copy spans 2026-12-14T20:11Z to 2026-12-16T09:23Z). Staging it needs about 256 MiB of writes, or a smaller
+budget, which is not a setting. What the code does then (`packages/adapters/sqlite/account-rollups.mjs`):
+- the trigger (lines 85-91) sets `unclaimed_evicted` to the latest start among the deleted rows without the account
+  bit, and the raw floor past every deleted row;
+- a read (lines 292-300) takes its proof bound at least at the whole hour after `unclaimed_evicted`. A 7-day read
+  whose window starts before that hour is answered from the journal, with `coveredFrom` at that hour;
+- when the next import finishes, `ready` (lines 156-158 and 255-257) moves `covered_from` permanently to that hour.
+
+So it is a gap, not a reset and not a counter. Those rows are never counted. The coverage starts again at the hour
+after the newest of them, and full 7-day account figures return 7 days after that hour. A shorter rollback evicts only
+rows the new image had claimed (run 3) or rows from before the coverage bound (run 8), and the coverage does not move.
+
+**The parity check after any rollback.** Once nothing is pending, every hour after the oldest retained terminal row's
+hour must equal the journal exactly, whatever the rollback's length. Eviction cannot have touched those hours.
+Earlier hours may show more in the rollups (rows claimed, then evicted: run 3) and never less. Rows evicted unclaimed
+are missing from both. The totals are equal only while no claimed row has been evicted since its claim.
+
 Every run logged only the staging warning (worker budget configuration absent) and, where rows were written, their
 `INVALID_REQUEST` lines. No `journal.rollup_failed`, `journal.capture_expiry_failed`, `journal.purge_failed`,
 `journal.recovery_failed`, `route_usage.failed` or `journal.stats_index_*` line. Clean stops took 0.6 to 0.9 s.
@@ -136,8 +168,17 @@ snapshot's.
 ## Rollout
 
 The operator tells the four dev workers, merges through the owner gate and announces the roll. Then:
-1. Flux reconciles and rolls the router: `kubectl --context admin@ai -n llm-router rollout status deploy/llm-router
-   --timeout=300s`. **Expected gap: about 65 to 100 s with no Ready router pod.** Deploy 2, which also took a fresh
+1. Flux reconciles and rolls the router. **First wait until the Deployment carries this change.** Until Flux applies
+   it, `rollout status` reports deploy 5's finished rollout as a success. Poll every 10 s, for at most 10 minutes, until
+   the pod template's `chifor.me/source-commit` is a0de901, and stop if it never is:
+   ```sh
+   for i in $(seq 60); do
+     c=$(kubectl --context admin@ai -n llm-router get deploy llm-router \
+       -o jsonpath='{.spec.template.metadata.annotations.chifor\.me/source-commit}')
+     [ "$c" = a0de90131f6ad13aa43aa97bb364c925800842a5 ] && break; sleep 10
+   done
+   ```
+   Then `kubectl --context admin@ai -n llm-router rollout status deploy/llm-router --timeout=300s`. **Expected gap: about 65 to 100 s with no Ready router pod.** Deploy 2, which also took a fresh
    snapshot (27 s), had 65 s. Deploy 5 only verified one and had 61 s, 22 s of it scheduling and volume attach. The
    init log reads `Router SQLite backup and associated files verified: pre-status-rollups-20261216`, and
    `/data/backups/pre-status-rollups-20261216/COMPLETE` exists. **Start to Ready:** deploy 5 took 22 s, deploys 3 and
@@ -152,14 +193,16 @@ The operator tells the four dev workers, merges through the owner gate and annou
      value before the roll; `ls /data` shows exactly one `router.sqlite-run-*`;
    - `user_version` 9, 23 tables, the trigger and the two indexes present;
    - the import, read-only: the `account` coverage row reaches `ready` with no pending row. Staging took 20 to 23 s;
-     on the node, with traffic, allow minutes. Then the `status_account_hours` requests and errors equal the journal's
-     terminal rows with an account, plus any such rows evicted since they were claimed (the rollups keep them);
+     on the node, with traffic, allow minutes. Then, per hour, the `status_account_hours` requests and errors equal
+     the journal's terminal rows with an account in every hour after the oldest retained terminal row's hour, and are
+     no lower in earlier hours (the rollups keep rows evicted after their claim; see Staging, the parity check);
    - the served bundle is `index-C5_BHvDJ.js`, and `br`/`gzip` decode to the identity body;
    - `GET /admin/v1/usage` answers 200 with `coveredFrom`.
 3. `validate-live`: the failing checks must be deploy 5's set (codex text, codex stream, codex tool call), or a subset.
-4. Watch for 10 minutes: restarts, journal writes, and routed traffic on the accounts that were serving. During the
-   import, also the new `llm_router_store_queue_wait_seconds` and `llm_router_store_service_seconds`, and the etcd
-   latency alerts (the import's writes go to the QNAP, which holds the control-plane disks).
+4. Watch for 10 minutes: restarts, journal writes, routed traffic on the accounts that were serving, `df /data` and
+   the size of `/data/router.sqlite-wal` (4.5 MiB before the roll). During the import, also the new
+   `llm_router_store_queue_wait_seconds` and `llm_router_store_service_seconds`, and the etcd latency alerts (the
+   import's writes go to the QNAP, which holds the control-plane disks).
 
 **Rollback triggers.** Roll back (below) on any one of these:
 - the init container fails, the router container restarts before its first `/ready`, fewer than 57 plugins are active,
@@ -184,8 +227,20 @@ Revert this change. That restores:
 - the `chifor.me/release` annotation `router-0.1.0-20261215-main-a0ab8de`;
 - the backup label `pre-route-lifecycle-20261214`, whose snapshot is complete, so the init container only verifies it.
 
-No data step (staged, runs 3 and 4). The previous image starts and serves on a database that this image touched. It
-ignores the new tables and indexes, runs the delete trigger when it evicts, and leaves `status_claims` empty on the rows
-it writes. A later start of this image imports those rows. The `pre-status-rollups-20261216` snapshot is there in case
-a restore is ever needed; a restore is an owner decision, not part of the rollback. The prepared revert branch
-`revert/llm-router-a0de901` is this PR's head plus one commit that restores the four values above in `router.yaml`.
+After the revert merges, wait as in Rollout step 1, for `chifor.me/source-commit` =
+`a0ab8dec6d35d724ad6c655b8b41451f641f8f1c`, before `rollout status`.
+
+No data step (staged, runs 3, 4, 8 and 9). The previous image starts and serves on a database that this image touched.
+It ignores the new tables and indexes, runs the delete trigger when it evicts, and leaves `status_claims` empty on the
+rows it writes. A later start of this image imports those rows. A rollback longer than about 37 hours leaves a gap in
+the account coverage (Staging, UNSTAGED); routing and the journal are unaffected. The `pre-status-rollups-20261216`
+snapshot is there in case a restore is ever needed; a restore is an owner decision, not part of the rollback. The
+prepared revert branch `revert/llm-router-a0de901` is this PR's head plus one commit that restores the four values
+above in `router.yaml`.
+
+**Before judging a later forward start**, check how this image's pod stopped at the rollback. After a clean close its
+log ends with `llm-router: drained in … ms`, and it has removed its `account-run:` row from `status_coverage`. Check
+with a read-only `SELECT count(*) FROM status_coverage WHERE family LIKE 'account-run:%'` on the rollback pod: 0
+expected. If the pod was killed instead (grace period, OOM, node loss), the row stays. The next start of this image
+then consumes it and logs `journal.rollup_failed` with step `interrupted`, moving the coverage to the next hour. That
+warning is the expected trace of the old stop, not a new failure.

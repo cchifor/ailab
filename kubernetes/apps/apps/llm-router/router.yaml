@@ -124,6 +124,8 @@ spec:
       # later restarts never overwrite it. Retain this backup while init is present.
       # The label moves to pre-status-rollups-20261216 for #271's DDL (deploy 6), so the roll takes a fresh snapshot of
       # the database the previous image closed, before the new router opens it; the older snapshots stay.
+      # The container name is historical (it dates from the 2026-11-24 inference-sessions migration) and is kept:
+      # runbooks and log commands name it. It backs up before every label, not only that one.
       initContainers:
         - name: backup-before-inference-sessions
           image: registry.chifor.me/llm-router/router@sha256:3d1029455c123b631f57506fa232c38eec8960e44f56ef0967be41c414eba98c
