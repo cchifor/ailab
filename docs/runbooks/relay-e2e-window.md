@@ -115,7 +115,8 @@ agents, for at most 15 minutes plus the same reaper margin.
 
 Exit codes:
 - 3: a revoke was not confirmed. Run `revoke` NOW.
-- 7: the Lease is not this run's. Retry later; the holder or the reaper finishes.
+- 7: the Lease is not this run's, or another relay-e2e-window command holds the workstation lock. Retry
+  later; the holder or the reaper finishes.
 - 1: a step failed, for example agents not yet fully deleted. Run `close` again.
 
 **Spend.** The flow makes one model turn ("PONG") through the agent's Router key. Cluster Router keys
@@ -282,11 +283,20 @@ python scripts/relay-e2e-window.py remove <worker> [--wait-s 300]
 ```
 
 **What binds every op:**
+- **The workstation lock.** `open`, `close`, `revise`, `slot` and every op below hold one lock for their whole
+  run: `window.lock` in the private state directory (`~/.relay-e2e-window`, 0700; override it with
+  `RELAY_E2E_STATE_DIR`). It is an OS file lock (`flock` on Linux and macOS, `msvcrt.locking` on Windows), so
+  the OS releases it when the process ends, however it ends. `close` waits for it, at most 30 minutes; any other
+  command refuses at once with rc 7 and does nothing. Only this tool takes the Lease from a window, so no
+  `close` can take it over between an op's Lease check and its write. `status`, `slots`, `saved-work`,
+  `download-archive` and `revoke` (the emergency path) never take the lock.
 - **The window.** Each op acts on the installation the window is bound to. `capture-now`, `captures`,
   `restore-preview`, `pin`, `unpin` and `remove` take no cluster argument; `add` and `stop` refuse any other
-  cluster. The Lease is checked again right before each write, after OpenBao, and the container gets the window's
-  deadline (`--until`). The container sends nothing at or after the deadline. A Lease that another window took
-  over, a close, or an expiry stops the write with rc 7, and nothing is sent. Operation ids derive from the window.
+  cluster. The Lease is checked again right before each write, after OpenBao. The container gets `--until`: the
+  window's deadline less 60 s (`WRITE_MARGIN_S`). The call tool requires `--until` for every write, and checks it
+  again immediately before the HTTP write, after its sign-in and its pre-write reads: at or after it, nothing is
+  sent (rc 1, `sent: false`). That covers a Lease that expires mid-op. A Lease that another window holds, or less
+  than 60 s left, stops the write with rc 7, and nothing is sent. Operation ids derive from the window.
 - **Ownership, from the hub's database.** A worker is this tool's only if relay-e2e-admin added it on that
   installation, and no other start job names it. That means a `cluster_start_jobs` row whose `actor_id` and
   `approved_by` are both the pinned admin's `users` row (v0.24.0 `migrations/096_cluster_environments.sql:142`,
@@ -294,12 +304,19 @@ python scripts/relay-e2e-window.py remove <worker> [--wait-s 300]
   counts. The owner's agents on the same cluster never count. An archive must be that worker's, on that
   installation (`agent_archives.worker_id`, `installation_id`). Anything else is refused with rc 2, and nothing
   is sent.
-- **Output.** The output contains only checked fields. A refused answer prints its `code`, and only a code the
-  v0.24.0 routes send; any other code reads `unrecognized`. It never prints a message, details, a URL, a token,
-  file contents or user ids. Sign-in, sign-out, exception and container stderr text is printed with URLs and
-  credentials withheld.
-- **No blind retries.** A write that got no definite answer is reported as ambiguous: a timeout, a 5xx, rc 4 (the
-  sign-out was not confirmed) or no answer at all. Query before you run it again; each op says how below.
+- **Output.** The output contains only checked fields. Each id or path component is checked against its exact
+  format (UUIDs as UUIDs, session ids and path components against the v0.24.0 contract), and a credential-shaped
+  value (`ghp_...`, `sk-...`, a JWT, a long opaque run) is refused before any view is built: it is never printed
+  or written. A refused answer prints only `{"code": ...}`, for a code on an allowlist of the 302 codes the
+  v0.24.0 server source sends (every op, `revise`, `saved-work` and `download-archive` included). Any other
+  answer prints `{"code": "unknown", "status": N}`. No hub text is printed: no message, details, URL, token,
+  file contents or user ids. Sign-in, sign-out and exception text is printed with URLs and credentials withheld,
+  and the whole value of a `Cookie`, `Set-Cookie` or `Authorization` header is withheld. Of the container's
+  stderr, only the call tool's own argument refusals are forwarded; other lines are counted and withheld. A
+  failed subprocess (psql, kubectl, bao) is reported by its name and exit code only, never its stderr.
+- **No blind retries.** A write that got no definite answer is reported as ambiguous. That covers a timeout, a
+  408, an uncoded 429, a 5xx, a 2xx that does not validate or names another object, an uncoded refusal, and no
+  answer at all. Query before you run it again; each op says how below.
 
 **The ops:**
 - `add --capture-interval-s N` sets `captureIntervalSeconds`: 900..2147483647 s, default 1800
@@ -308,14 +325,28 @@ python scripts/relay-e2e-window.py remove <worker> [--wait-s 300]
   (`packages/contracts/clusters.ts:797`), so the agent keeps the environment definition's lifetime. A different
   interval on the same slot keeps the operation id, so the hub refuses it (409 `operation_conflict`) instead of
   adding a second agent.
-- `capture-now` makes the capture's archive id on the workstation. It records the id under
-  `~/.relay-e2e-window/pending-captures.json` (override it with `RELAY_E2E_STATE_DIR`) and prints it, flushed,
-  before it sends anything. Then it sends exactly one `POST /api/clusters/agents/<worker>/captures {archiveId}`
-  (`agent-archives/admin.ts:559`; at most 30 per minute). The hub answers an id it already has with that capture's
-  outcome (`admin.ts:51`). On an ambiguous outcome the record stays, and `capture-now` refuses for that worker
-  until `captures <worker> --archive <id>` has resolved it. If the database has no such archive, that capture
-  never reached the hub; if it has one, the hub's outcome and the row's state, size and digest are printed. The
-  hub's refusals include 409 `capture_not_running`, `capture_ending` and `capture_busy`, and 429 `rate_limited`.
+- `capture-now` makes the capture's archive id on the workstation. Under the lock, it records the id as
+  pending in `state.json` (in the private state directory) and prints it, flushed, before it sends anything. If
+  the id cannot be printed (a closed pipe), it sends nothing and drops the reservation. Then it sends exactly one
+  `POST /api/clusters/agents/<worker>/captures {archiveId}` (`agent-archives/admin.ts:559`; at most 30 per
+  minute).
+- **A repeat POST with the same archiveId is idempotent** in v0.24.0. `requestAdminCapture` first loads the id:
+  if it is this worker's on-demand capture, the hub answers that capture's outcome and creates nothing
+  (`agent-archives/admin.ts:51-56`). `queueCapture` checks the id again inside its transaction
+  (`controls.ts:69-82`), and every refusal comes before its INSERT (`controls.ts:125`).
+- So when a capture-now of a worker is still pending, the next `capture-now <worker>` re-sends THAT id
+  (`"resend": true`), never a new one. It creates the capture if the first request never arrived, and answers it
+  if it did.
+- The pending id clears only on a validated 2xx that names it, or on a refusal that proves the capture does not
+  exist: 409 `capture_not_running`, `capture_unsupported`, `capture_ending` or `capture_busy`, all thrown after the
+  id's lookup.
+- For a fresh id, a coded refusal before the lookup also clears it: 429 `rate_limited`, 401, 403, or 400
+  `REQUEST_FAILED`. For a re-sent id it does not, because the worker mutex's 429 `rate_limited`
+  (`agent-archives/store.ts:123`) comes before the lookup.
+- `captures <worker> --archive <id>` reads one capture. An empty database read is NOT proof that the request
+  never arrived (it may still be in flight), so the id stays pending (`"pending": true`, rc 1). With a row, the
+  hub's outcome and the row's state, size and digest are printed, and the hub's validated answer for that id
+  clears it.
 - `captures` reads `GET .../captures` (`admin.ts:592`): the latest capture time, whether a final capture is
   confirmed, the runtime's capability and interval, whether it runs, and the latest on-demand request. With
   `--archive` it reads one on-demand capture's outcome (`admin.ts:579`).
@@ -325,10 +356,15 @@ python scripts/relay-e2e-window.py remove <worker> [--wait-s 300]
   omissions (counts and withheld-corrupt ordinals), the recovery (Pi version, session path and id, capture kind)
   and `usable` (`packages/contracts/worker-restore.ts:31`). It also has `acceptedOmissions`, `nativeCompatible`,
   `prepares`, `piVersion` and `blocking`. `blocking` lists `no_selection`, `selection_malformed`,
-  `archive_mismatch`, `omissions_digest_missing`, `not_prepared` or `native_incompatible`. A blocked selection,
-  or one that is not of its shape, writes no file (rc 1).
-- `add --restore-from <worker> --preview <file>` refuses unless the file is exactly a `restore-preview`
-  output: of this installation and worker, not edited, and not blocked. The container then fetches a FRESH
+  `archive_mismatch`, `omissions_digest_missing`, `not_prepared` or `native_incompatible`. The workstation
+  rebuilds that view from the container's answer and prints or writes only its own rebuild. A blocked
+  selection, or one that is not of its shape, writes no file (rc 1). When it writes the file, it records the
+  file's sha256 in `state.json`, under the lock, for that installation, worker and archive (the last 16 per
+  archive).
+- `add --restore-from <worker> --preview <file>` first refuses any file whose sha256 is not recorded for that
+  installation, worker and archive. A copy, or a valid edit from one mode to the other, is refused: the
+  files-only view of a native preview still validates. Then it refuses unless the file is exactly a
+  `restore-preview` output: of this installation and worker, not edited, and not blocked. The container then fetches a FRESH
   preview on its own session and sends nothing unless that preview equals the file field for field. The output
   then names the fields that differ (`differs`); run `restore-preview` again. The body is `restoreFrom {workerId,
   archiveId, sha256, acceptedOmissions, mode}`, and the hub re-checks it under its locks
@@ -349,7 +385,8 @@ python scripts/relay-e2e-window.py remove <worker> [--wait-s 300]
 - `remove` is the console's Remove (`POST /api/clusters/agents/<worker>/remove {operationId}`, `routes.ts:648` ->
   `lifecycle.ts:587`; the workspace is deleted). It is done only when the database shows the worker fully
   deleted, by the same predicate `close` uses. It polls that predicate for at most `--wait-s` (default 300, max
-  900). A queued removal, an operation in state `unknown`, or an agent missing from the list is not done (rc 1).
+  900): each read's timeout is capped at the time left, and an answer that arrives after the bound counts as not
+  done. A queued removal, an operation in state `unknown`, or an agent missing from the list is not done (rc 1).
   Run `remove` again: the same operation id replays the same Remove. A worker that is already deleted is reported,
   and nothing is sent.
 
