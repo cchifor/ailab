@@ -83,12 +83,15 @@ If the workstation dies inside a window, the Lease expires at the deadline and t
 (relay/relay-e2e-reaper, every 5 min) deletes both accounts' memberships and sessions. The agent then loses its
 authority (approver_invalid); its row and workspace stay until the next `close`, which removes them.
 
-The workstation lock (STATE_DIR_ENV/window.lock): open, close, revise, slot and every 2a command hold it for their
-whole run, so none of them interleave; close waits for it, the others refuse at once. status, slots, saved-work,
-download-archive and revoke (the emergency path) never take it.
+The workstation lock (~/.relay-e2e-window/window.lock, one fixed path per user): open, close, revise, slot and every
+2a command hold it for their whole run, so none of them interleave; close waits for it, the others refuse at once.
+status, slots, saved-work, download-archive and revoke (the emergency path) never take it. Every call container is
+labelled (CALL_LABEL): open and revise refuse while one runs (a killed command's), and close waits for them, then
+stops the rest, before it takes the Lease.
 
 Exit codes: 0 done; 1 a step failed; 2 refused before any authority; 3 revoke NOT confirmed (an account may still
-hold a role: run `revoke` NOW); 7 the Lease is held by someone else, or another command holds the workstation lock.
+hold a role: run `revoke` NOW); 7 the Lease is held by someone else, another command holds the workstation lock, or
+a call container still runs.
 Secrets travel only through stdin pipes and the file sops manages; nothing is printed or written to disk. The one
 exception is download-archive's FILE: the agent workspace it was asked for (0600; docs/runbooks/relay-e2e-window.md).
 """
@@ -170,21 +173,31 @@ HOLDER_RE = re.compile(r"^window-([0-9a-f]{8})-[0-9a-f]{12}-\d+$")
 POLL_S = 10  # remove's database poll
 PSQL_TIMEOUT_S = 120  # one database read, at most (wait_removed caps it at the time left)
 PREVIEW_MAX_BYTES = 64 << 10  # a restore-preview FILE is a few KiB
-# The private state directory (outside the repository; RELAY_E2E_STATE_DIR overrides it), 0700:
+# The private state directory: ONE fixed path per workstation user (no environment override, so every shell and
+# every run of this tool meets the same lock and the same state), 0700:
 #   window.lock  the workstation lock. open, close, revise, slot and every 2a command (add, stop, capture-now,
 #                captures, restore-preview, pin, unpin, remove) hold it for their whole run, so no two of them
 #                interleave: only this tool creates window-* and close-* holders, so a close can no longer take the
 #                Lease over between a command's Lease check and its write. close waits for it (LOCK_WAIT_S); every
-#                other command refuses at once (rc 7). An OS lock (fcntl / msvcrt): it dies with its process, so a
-#                crashed command leaves no stale holder. Lease EXPIRY is the container's: every write carries
-#                --until = the window's deadline less WRITE_MARGIN_S, checked immediately before the HTTP write.
+#                other command refuses at once (rc 7). An OS lock on byte 0 (fcntl.flock / msvcrt.locking LK_NBLCK):
+#                it dies with its process, so a crashed command leaves no stale holder. A killed command's CONTAINER
+#                can outlive it: see CALL_LABEL. Lease EXPIRY is the container's: every write carries --until = the
+#                window's deadline less WRITE_MARGIN_S, checked immediately before the HTTP write.
 #   state.json   pendingCaptures {worker: archiveId}: capture-now dispatches with no definite answer (capture-now of
-#                that worker re-sends the SAME id, never a new one); previews {installation/worker/archive: [sha256]}:
-#                the FILEs restore-preview --out wrote (add --preview refuses any other). Read-modified-written only
-#                under the lock.
-STATE_DIR_ENV = "RELAY_E2E_STATE_DIR"
+#                that worker first queries that id, and re-sends the SAME id, never a new one, only when the query
+#                proves it absent or is itself ambiguous);
+#                previews {installation/worker/archive: [sha256]}: the FILEs restore-preview --out wrote (add --preview
+#                refuses any other). Read-modified-written only under the lock.
+STATE_DIR = Path.home() / ".relay-e2e-window"  # tests relocate it (the lock and the state together), nothing else
 STATE_FILE = "state.json"
 LOCK_FILE = "window.lock"
+LEGACY_PENDING_FILE = "pending-captures.json"  # an earlier draft's record: never used live; refused, not imported
+# Every call container carries CALL_LABEL and a name from its holder and op. The workstation lock dies with a killed
+# command, its authenticated container does not: open and revise refuse while one runs, and close waits for them (at
+# most CALL_DRAIN_S), then stops the rest, before it takes the Lease.
+CALL_LABEL = "ailab.relay-e2e-call=1"
+CALL_DRAIN_S = 120
+CALL_POLL_S = 2.0
 LOCK_WAIT_S = 1800  # close waits this long for a running command (remove's container and wait: < 1600 s)
 LOCK_POLL_S = 1.0
 STATE_LOCK_WAIT_S = 30  # a state write outside a command (never in this tool's own flows)
@@ -539,6 +552,68 @@ class Lease:
 
 
 # ---------------------------------------------------------------- the admin calls
+_HOLDER = {"id": None}  # the holder the running command acts under (open's, close's, or the bound window's)
+
+
+def set_holder(holder: str | None) -> None:
+    _HOLDER["id"] = holder
+
+
+def container_name(op: str) -> str:
+    """relay-e2e-<op>-<holder>-<hex6>: `docker ps` names the window and the op of a call container that outlived a
+    killed command (every one also carries CALL_LABEL, which is what open, revise and close look for)."""
+    holder = re.sub(r"[^a-z0-9-]", "", str(_HOLDER["id"] or "noholder"))[:64] or "noholder"
+    return f"relay-e2e-{re.sub(r'[^a-z-]', '', op)[:24]}-{holder}-{secrets.token_hex(3)}"
+
+
+def call_containers() -> list[str]:
+    """The ids of the call containers that run now (CALL_LABEL). Raises ToolFailed when docker cannot say."""
+    out = run(["docker", "ps", "-q", "--filter", f"label={CALL_LABEL}"], timeout=60, what="docker ps")
+    return [x for x in out.decode("ascii", "replace").split() if re.fullmatch(r"[0-9a-f]{12,64}", x)]
+
+
+def calls_running() -> str | None:
+    """Why open or revise must not start: a call container still runs (a killed command's), or docker cannot say."""
+    try:
+        ids = call_containers()
+    except SystemExit as e:
+        return f"cannot list the relay-e2e call containers ({failure(e)})"
+    return (f"{len(ids)} relay-e2e call container(s) still run (a killed command's): wait for them, or run `close`"
+            if ids else None)
+
+
+def drain_calls(wait_s: float | None = None) -> bool:
+    """close, before it takes the Lease: wait (at most CALL_DRAIN_S) for every call container to exit, then
+    `docker stop` the rest. True when none runs any more."""
+    deadline = time.monotonic() + (CALL_DRAIN_S if wait_s is None else wait_s)
+    said = False
+    while True:
+        try:
+            ids = call_containers()
+        except SystemExit as e:
+            log(f"cannot list the relay-e2e call containers ({failure(e)})")
+            return False
+        if not ids:
+            return True
+        if time.monotonic() >= deadline:
+            break
+        if not said:
+            log(f"{len(ids)} relay-e2e call container(s) still run (a killed command's): waiting up to "
+                f"{CALL_DRAIN_S if wait_s is None else wait_s:.0f} s before stopping them")
+            said = True
+        time.sleep(CALL_POLL_S)
+    log(f"stopping {len(ids)} relay-e2e call container(s) that outlived the wait")
+    try:
+        run(["docker", "stop", "-t", "10", *ids], timeout=120, what="docker stop")
+    except SystemExit as e:
+        log(f"docker stop failed ({failure(e)})")
+    try:
+        return not call_containers()
+    except SystemExit as e:
+        log(f"cannot list the relay-e2e call containers ({failure(e)})")
+        return False
+
+
 def call(username: str, password: str, *op: str, timeout: float = 600, mount: str | None = None) -> tuple[int, dict]:
     """mount (download-archive only): one fresh, empty host directory, the container's only writable path (its
     OUT_DIR). On a POSIX host the container runs as this user, so the file it writes there is the caller's.
@@ -548,12 +623,13 @@ def call(username: str, password: str, *op: str, timeout: float = 600, mount: st
     if op and op[0] in call_tools().WRITE_OPS and "--until" not in op:
         log(f"refusing, nothing sent: {op[0]} is a write and needs --until (the window's deadline)")
         return 2, {"op": op[0], "sent": False, "error": "a write needs --until: nothing sent"}
-    container = "relay-e2e-" + secrets.token_hex(6)
+    container = container_name(op[0])
     out = []
     if mount is not None:
         out = ["-v", f"{mount}:/out"] + (["--user", f"{os.getuid()}:{os.getgid()}"] if hasattr(os, "getuid") else [])
     try:
-        p = subprocess.run(["docker", "run", "--rm", "-i", "--name", container, "--network", "bridge", *out,
+        p = subprocess.run(["docker", "run", "--rm", "-i", "--name", container, "--label", CALL_LABEL,
+                            "--network", "bridge", *out,
                             "-v", f"{HERE}:/tool:ro", IMAGE, "python3", "-I", "/tool/relay-e2e-call.py",
                             "--username", username, *op],
                            input=(password + "\n").encode(), stdout=subprocess.PIPE, stderr=subprocess.PIPE,
@@ -639,7 +715,8 @@ _LOCK = {"owner": None, "depth": 0}  # this process's hold: reentrant in the thr
 
 
 def state_dir() -> Path:
-    return Path(os.environ.get(STATE_DIR_ENV) or (Path.home() / ".relay-e2e-window"))
+    """The one directory of the workstation lock AND the state (STATE_DIR): they never split."""
+    return Path(STATE_DIR)
 
 
 def _try_lock(fd: int) -> bool:
@@ -728,6 +805,11 @@ def _empty_state() -> dict:
 def read_state() -> dict:
     """state.json, validated. Missing: empty. Unreadable or malformed: fail closed (no capture-now, no add --preview)."""
     path = state_dir() / STATE_FILE
+    legacy = state_dir() / LEGACY_PENDING_FILE
+    if legacy.exists():
+        raise SystemExit(f"relay-e2e-window: {legacy} is an earlier draft's record (that draft never ran live), which "
+                         "this version does not read: note any capture id it names, delete it, then query each such id "
+                         "with `captures WORKER --archive ID`")
     try:
         d = json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -799,6 +881,10 @@ def open_window(expect_release: str, minutes: int, add_delay_s: int = 120, clust
     if not 10 <= minutes <= MAX_MINUTES or not 0 <= add_delay_s <= 600:
         log(f"--minutes must be 10..{MAX_MINUTES} and --add-delay-s 0..600")
         return 2
+    why = calls_running()
+    if why:
+        log(f"refusing: {why}")
+        return 7
     try:
         facts = preflight(expect_release, cluster)
         c = admin_creds()
@@ -809,6 +895,7 @@ def open_window(expect_release: str, minutes: int, add_delay_s: int = 120, clust
     deadline = time.time() + minutes * 60
     # The holder binds the window to this installation: every 2a op, add and stop act only on it (holder_cluster).
     me = f"window-{INSTALLATIONS[cluster][:8]}-{secrets.token_hex(6)}-{int(deadline + CLEANUP_S)}"
+    set_holder(me)
     if not lease.take(me, deadline):
         log("refusing: the Lease is held (another window, a close or the reaper)")
         return 7
@@ -858,7 +945,13 @@ def open_window(expect_release: str, minutes: int, add_delay_s: int = 120, clust
 def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
     """Every step runs even when an earlier one fails, and each grant or revoke first re-checks that this close
     still holds the Lease. Order: the tester, the agents (by ID), the admin last, Keycloak SSO, the Lease. It first
-    waits (at most LOCK_WAIT_S) for any other command of this tool to finish: none runs while it takes the Lease."""
+    waits (at most LOCK_WAIT_S) for any other command of this tool to finish, then (at most CALL_DRAIN_S) for any call
+    container a killed command left, and stops the rest: none runs while it takes the Lease. If docker cannot list or
+    stop them, close goes on (its revokes end their authority) and exits 1 at least."""
+    drained = drain_calls()
+    if not drained:
+        log(f"a relay-e2e call container may still run (`docker ps --filter label={CALL_LABEL}`); close goes on: "
+            "its revokes end that container's authority")
     lease = lease or Lease(*lease_tools())
     now = time.time()
     try:
@@ -882,7 +975,8 @@ def close_window(lease: "Lease | None" = None, adopt: str | None = None) -> int:
     if not lease.take(me, end, adopt_window=True):
         log("could not take the Lease (a race); not closing; retry")
         return 7
-    rc = 0
+    set_holder(me)
+    rc = 0 if drained else 1
     report: dict = {"holder": me}
 
     def step(name, fn):
@@ -1028,6 +1122,7 @@ def window_end() -> float | None:
     if not (holder.startswith("window-") and now < exp and now < holder_end(holder) - CLEANUP_S):
         log(f"refusing: no open window holds the Lease (holder {holder or None!r})")
         return None
+    set_holder(holder)
     return min(exp, holder_end(holder) - CLEANUP_S)
 
 
@@ -1323,6 +1418,7 @@ def bound_window() -> Window | None:
         log("refusing: the open window is bound to no pinned installation (an older relay-e2e-window.py opened it?): "
             "close it and open a new one")
         return None
+    set_holder(holder)
     return Window(holder, cluster, INSTALLATIONS[cluster], min(exp, holder_end(holder) - CLEANUP_S))
 
 
@@ -1506,33 +1602,40 @@ def _hub_code(out: dict) -> str | None:
 
 
 def definite(rc: int, out: dict) -> bool:
-    """A write's outcome is known (pin, unpin, remove): nothing was sent; a 2xx the container accepted (rc 0, or 4: the
-    sign-out alone unconfirmed); or a coded 4xx refusal (not 408 or 429, not "unknown"). Anything else (a timeout, no
-    answer, a 5xx, an uncoded refusal) is ambiguous: query before anything is sent again."""
+    """A write's outcome is known (pin, unpin, remove): nothing was sent; a 2xx the container accepted (rc 0: rc 4,
+    the sign-out unconfirmed, is not); or a coded 4xx refusal (not 408 or 429, not "unknown"). Anything else (a
+    timeout, no answer, a 5xx, an uncoded refusal) is ambiguous: query before anything is sent again."""
     if out.get("sent") is False:
         return True
     st = _status(out)
     if out.get("sent") is not True or st is None:
         return False
     if 200 <= st < 300:
-        return rc in (0, 4)
+        return rc == 0
     return 400 <= st < 500 and st not in (408, 429) and _hub_code(out) not in (None, "unknown")
 
 
+def capture_answers(rc: int, out: dict, archive_id: str) -> bool:
+    """The container's answer for archive_id is the hub's, validated: rc 0 (rc 4, the sign-out unconfirmed, is not),
+    a 2xx, and a capture view that relay-e2e-call.py capture_answer (the one check the POST and the GET share) accepts
+    for exactly that id: a known outcome."""
+    st = _status(out)
+    return rc == 0 and st is not None and 200 <= st < 300 \
+        and call_tools().capture_answer(out.get("capture"), archive_id)[1] is None
+
+
 def capture_settled(rc: int, out: dict, archive_id: str, resend: bool) -> bool:
-    """Whether capture-now's pending id may be cleared: ONLY a validated 2xx carrying this archiveId, or a refusal that
-    proves the capture does not exist (CAPTURE_ID_ABSENT; for a fresh id also CAPTURE_NOT_CREATED). Nothing sent
-    settles a fresh id (it was never sent) but not a re-sent one. 408, an uncoded 429, 5xx, a malformed or mismatched
-    2xx and no answer stay pending."""
+    """Whether capture-now's pending id may be cleared: ONLY a validated 2xx carrying this archiveId (capture_answers),
+    or a refusal that proves the capture does not exist (CAPTURE_ID_ABSENT; for a fresh id also CAPTURE_NOT_CREATED).
+    Nothing sent settles a fresh id (it was never sent) but not a re-sent one. rc 4, 408, an uncoded 429, 5xx, a
+    malformed or mismatched 2xx, a missing or unknown outcome and no answer stay pending."""
     if out.get("sent") is False:
         return not resend
     st = _status(out)
     if out.get("sent") is not True or st is None:
         return False
     if 200 <= st < 300:
-        cap = out.get("capture")
-        return rc in (0, 4) and isinstance(cap, dict) and cap.get("archiveId") == archive_id \
-            and cap.get("outcome") in call_tools().CAPTURE_OUTCOMES
+        return capture_answers(rc, out, archive_id)
     if not 400 <= st < 500 or st == 408:
         return False
     code = _hub_code(out)
@@ -1626,13 +1729,32 @@ def stop_in_window(cluster: str, worker: str, wait_s: int) -> int:
     return rc
 
 
+def query_capture(win: Window, worker: str, archive_id: str) -> tuple[str, dict]:
+    """A pending capture id, queried with the hub's single-capture GET (read only; agent-archives/admin.ts:578-591):
+    "exists"     a validated answer for exactly that id (capture_answers)
+    "absent"     404: the hub has no on-demand capture of that id for this worker (admin.ts:586-587)
+    "refused"    another coded refusal of the read itself (4xx, not 408 or 429)
+    "ambiguous"  anything else (a timeout, 408, 429, 5xx, a malformed answer, a missing or unknown outcome)"""
+    rc, out = bound_call(win, "captures", win.cluster, worker, "--archive", archive_id)
+    st = _status(out)
+    if capture_answers(rc, out, archive_id):
+        return "exists", out
+    if st == 404:
+        return "absent", out
+    if st is not None and 400 <= st < 500 and st not in (408, 429):
+        return "refused", out
+    return "ambiguous", out
+
+
 @locked()
 def capture_now_in_window(worker: str) -> int:
     """ONE on-demand capture, under the workstation lock (so the pending check and the reservation are one step). A
     fresh archiveId is made here, recorded, and printed BEFORE anything is sent; if it cannot be printed nothing is
-    sent. When an earlier capture-now of this worker is still pending (no definite answer), THAT id is re-sent, never a
-    new one: the hub answers an id it already has with that capture (agent-archives/admin.ts:51-56), and creates it if
-    the first request never arrived. Only capture_settled clears the record."""
+    sent. When an earlier capture-now of this worker is still pending (no definite answer), that id is QUERIED first
+    (query_capture): a validated answer settles it and nothing is sent; only when the query proves it absent, or is
+    itself ambiguous, is THAT id re-sent, never a new one (the hub answers an id it already has with that capture,
+    agent-archives/admin.ts:51-56, and creates it if the first request never arrived). A refused query sends nothing.
+    Only a validated answer for the id, or a refusal proving it absent (capture_settled), clears the record."""
     win = bound_window()
     if win is None:
         return 7
@@ -1640,6 +1762,21 @@ def capture_now_in_window(worker: str) -> int:
     if why:
         return refuse_op(why)
     prior = pending_captures().get(worker)
+    if prior is not None:
+        state, q = query_capture(win, worker, prior)
+        found = {"op": "capture-now", "workerId": worker, "archiveId": prior, "sent": False, "query": state,
+                 "queryStatus": _status(q), **({"capture": q["capture"]} if "capture" in q else {})}
+        if state == "exists":
+            clear_pending(worker, prior)
+            log(f"the pending capture {prior} exists: no longer pending, nothing sent (capture-now again makes a new one)")
+            emit(dict(found, resolved=True))
+            return 0
+        if state == "refused":
+            log(f"the query of the pending capture {prior} was refused: it stays pending, nothing sent")
+            emit(dict(found, pending=True, error=q.get("error")))
+            return 1
+        log(f"the pending capture {prior}: the query found it {'absent' if state == 'absent' else 'not confirmed'}; "
+            "re-sending that SAME id (the hub is idempotent on it, so this never starts a second capture)")
     resend = prior is not None
     archive_id = prior if resend else str(uuid.uuid4())
     if not resend:
@@ -1652,9 +1789,6 @@ def capture_now_in_window(worker: str) -> int:
             clear_pending(worker, archive_id)
         log(f"cannot print the capture id ({type(e).__name__}): nothing sent")
         return 1
-    if resend:
-        log(f"re-sending the pending capture id {archive_id} (no definite answer yet): the hub answers an id it already "
-            "has with that capture, so this never starts a second one")
     rc, out = bound_call(win, "capture-now", win.cluster, worker, "--archive-id", archive_id, write=True)
     if resend:
         out["resend"] = True
@@ -1662,8 +1796,10 @@ def capture_now_in_window(worker: str) -> int:
         clear_pending(worker, archive_id)
     else:
         out["ambiguous"] = True
-        log(f"AMBIGUOUS: capture {archive_id} may or may not exist. Run `capture-now {worker}` again (it re-sends this "
-            f"id) or `captures {worker} --archive {archive_id}`; no new capture id is made for this worker until then")
+        log(f"AMBIGUOUS: capture {archive_id} may or may not exist. Run `capture-now {worker}` again (it queries this "
+            "id first, and re-sends it only if the hub does not confirm it); no new capture id is made for this worker "
+            "until then")
+        rc = rc or 1  # a 200 that does not validate is no success
     emit(out)
     return rc
 
@@ -1686,7 +1822,7 @@ def captures_in_window(worker: str, archive: str | None) -> int:
             pending = pending_captures().get(worker) == archive
             if pending:
                 log("the hub's database has no such capture yet; that is not proof the request never arrived, so it "
-                    f"stays pending: `capture-now {worker}` re-sends the same id")
+                    f"stays pending: `capture-now {worker}` queries the hub for it, and re-sends the same id if absent")
             emit({"op": "captures", "workerId": worker, "archiveId": archive, "found": False, "pending": pending})
             return 1
         if why:
@@ -1694,9 +1830,8 @@ def captures_in_window(worker: str, archive: str | None) -> int:
     rc, out = bound_call(win, "captures", win.cluster, worker, *(["--archive", archive] if archive else []))
     if row is not None:
         out["row"] = archive_row_view(row)
-        cap = out.get("capture")
         if pending_captures().get(worker) == archive:
-            if rc in (0, 4) and _status(out) == 200 and isinstance(cap, dict) and cap.get("archiveId") == archive:
+            if capture_answers(rc, out, archive):
                 clear_pending(worker, archive)
                 log("the hub has that capture: no longer pending; capture-now makes a new id again")
             else:
@@ -1726,7 +1861,12 @@ def restore_preview_in_window(worker: str, archive: str, out_path: str | None, m
     rc, out = bound_call(win, "restore-preview", win.cluster, worker, "--archive", archive, "--mode", mode)
     pv = out.get("preview")
     if isinstance(pv, dict):
-        view = t.preview_view({k: pv.get(k) for k in PREVIEW_BODY_KEYS}, win.installation, worker, archive, mode)
+        view = t.preview_view({k: pv.get(k) for k in PREVIEW_BODY_KEYS}, win.installation, worker, archive, mode,
+                              digested=True)
+        if pv.get("selection") is None and isinstance(pv.get("blocking"), list) \
+                and "selection_malformed" in pv["blocking"]:
+            # the container dropped a malformed selection whole: keep its reason (the rebuild sees only no selection)
+            view["blocking"] = ["selection_malformed" if b == "no_selection" else b for b in view["blocking"]]
         out["preview"] = view
         if rc in (0, 4):
             why = "the container's view is not this one" if view != pv else None
@@ -1898,7 +2038,12 @@ def revise_in_window(cluster: str, release: str, expect_version: str, max_lifeti
     """The preview, then (unless preview_only) the approval of exactly that preview, both through the pinned container
     while a window is open. The approval call re-reads the preview itself and refuses without sending anything on a
     blocking refusal or another target version. A FRESH operation id: a replay of an earlier approval's id would be
-    answered from its record. close does not undo a revise (it resets only slots the admin edited)."""
+    answered from its record. close does not undo a revise (it resets only slots the admin edited). It refuses (rc 7)
+    while a call container runs (a killed command's)."""
+    why = calls_running()
+    if why:
+        log(f"refusing: {why}")
+        return 7
     extra = ["--release", release] + (["--max-lifetime-s", str(max_lifetime_s)] if max_lifetime_s is not None else [])
     rc = in_window_call("revise-preview", cluster, *extra)
     if rc != 0 or preview_only:
