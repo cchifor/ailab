@@ -750,6 +750,16 @@ class SessionOps(TwoB):
         self.assertTrue(self.emitted[-1]["done"])
         self.assertEqual(len(self.calls_of("stop-agent")), 1)  # the accepted record was honoured, not re-sent
 
+    def test_a_durable_stop_that_answered_ended_is_not_done_while_the_database_says_running(self):
+        """Mutation 5, with a wait: the answer's `ended` cannot end the wait."""
+        self.answers["stop-agent"] = (0, {"op": "stop-agent", "sent": True, "status": 200, "polled": False,
+                                          "agent": {"state": "ended", "leaseLive": False}})
+        self.snaps = [running_snap()]
+        self.assertEqual(self.main("stop", "ailab-k8s-4", W1, "--wait-s", "1"), 1)
+        out = self.emitted[-1]
+        self.assertEqual((out["done"], out["outcome"]), (False, "timeout"))
+        self.assertEqual(self.record(f"suspend/{S}/{W1}/1")["status"], "accepted")
+
     def test_a_durable_stop_honours_an_existing_suspend_record(self):
         self.snaps = [running_snap()]
         self.main("suspend", "ailab-k8s-4", S, "--wait-s", "0")
@@ -1081,6 +1091,9 @@ class Resume(TwoB):
         Path(other).write_text(json.dumps(self.view, indent=3))  # other bytes: not recorded
         for path in (other, "/nonexistent", self.state):
             self.assertEqual(self.main("resume", "ailab-k8s-4", S, "--preview", path), 2, path)
+        # recorded as the session's final but not a file restore-preview wrote (an edited copy)
+        self.w.record_final(S, A2, W1, hashlib.sha256(Path(other).read_bytes()).hexdigest())
+        self.assertEqual(self.main("resume", "ailab-k8s-4", S, "--preview", other), 2)
         # recorded but not recorded as THIS session's final
         self.w.update_state(lambda d: d["sessionFinals"].clear())
         self.assertEqual(self.resume(), 2)
@@ -1401,14 +1414,22 @@ class TwoBClose(unittest.TestCase):
 
     def test_a_pin_that_changed_between_the_listing_and_its_release_is_not_released(self):
         pin = {"pinId": PIN, "archiveId": A2, "workerId": W1, "installationId": K4, "owned": True}
-        seq = [[pin], [dict(pin, owned=False)]]
-        self.w.own_manual_pins = lambda inst: seq.pop(0) if len(seq) > 1 else seq[0]
+        def scripted(seq):
+            def read(inst):
+                if inst != K4:
+                    return []
+                return seq.pop(0) if len(seq) > 1 else seq[0]
+            return read
+        self.w.own_manual_pins = scripted([[pin], [dict(pin, owned=False)]])
         self.snaps = [suspended_snap(), purged_snap()]
         self.w.close_window(release_pins=True)
         self.assertEqual(self.calls_of("unpin"), [])
-        seq2 = [[pin], []]
         self.lease.holder, self.lease.exp = bound_holder(time.time() + 2000), time.time() + 1000
-        self.w.own_manual_pins = lambda inst: seq2.pop(0) if len(seq2) > 1 else seq2[0]
+        self.w.own_manual_pins = scripted([[pin], []])  # released by someone else in between
+        self.w.close_window(release_pins=True)
+        self.assertEqual(self.calls_of("unpin"), [])
+        self.lease.holder, self.lease.exp = bound_holder(time.time() + 2000), time.time() + 1000
+        self.w.own_manual_pins = scripted([[pin], [dict(pin, workerId=W2)]])  # moved to another worker
         self.w.close_window(release_pins=True)
         self.assertEqual(self.calls_of("unpin"), [])
 
