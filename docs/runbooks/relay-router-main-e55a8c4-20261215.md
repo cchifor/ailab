@@ -52,7 +52,7 @@ dormant.
 **Backup.** The init container's label stays `pre-route-lifecycle-20261214`. That snapshot exists and is complete (taken
 at deploy 2's roll: `router.sqlite` 345,468,928 bytes, 330 MiB with its files), so `backup-router.mjs` only re-hashes
 it, runs an integrity check and exits 0. It takes no new snapshot and needs no new space. `/data` has 2,171 MiB free of
-4,956. The four snapshots stay.
+4,956. The four snapshots stayed at this roll; the two oldest were deleted on 2026-12-16 with the owner's approval.
 
 ## Archive and image
 

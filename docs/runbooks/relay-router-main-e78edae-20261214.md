@@ -54,9 +54,9 @@ every account's `billingOrg` (see Rollback).
   - Space, measured in the live pod at 21:04Z: the script needs `statfs(/data)` free space of twice the database plus
     64 MiB. The database is 388.2 MiB, so it needs 840.4 MiB; 2,499.9 MiB are free on the 5 GiB volume, which leaves
     1,659.5 MiB. The new snapshot will take about 340-390 MiB.
-  - `/data/backups` keeps its three snapshots: `pre-worker-budgets-20261109` (298.1 MiB),
-    `pre-inference-sessions-20261124` (154.8 MiB) and deploy 1's `pre-route-usage-20261214` (337.2 MiB). None is
-    removed.
+  - `/data/backups` kept its three snapshots at this roll: `pre-worker-budgets-20261109` (298.1 MiB),
+    `pre-inference-sessions-20261124` (154.8 MiB) and deploy 1's `pre-route-usage-20261214` (337.2 MiB). The first two
+    were deleted on 2026-12-16 with the owner's approval.
 
 ## Archive and image
 

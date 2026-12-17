@@ -1,9 +1,32 @@
 # Router release of `main` cbf55fd: a seven-day Status window and covered statistics (2026-12-16)
 
-Status: **image published and staged; the pin is held (`no-automerge`) for the operator**, who tells the dev workers,
-merges and announces the roll. This is deploy 7 of the router series, after deploy 6
+Status: **rolled on 2026-12-16 at 15:53Z; every check passed and no rollback trigger was met** (ailab #2426, merge
+`2014d0149a5d8ffaab96714a8a596108fa365832`). This is deploy 7 of the router series, after deploy 6
 (`relay-router-main-a0de901-20261216.md`). It falls under the owner's standing approval for releases, pins and rolls;
 dev-worker-3 asked for it (bus 5496).
+
+## Results
+
+- **Gap: 75 s with no Ready router pod**, from the stop of the old pod at 15:53:53Z to Ready at 15:55:08Z. 27 s of it was the fresh
+  snapshot with its checks (15:54:29 to 15:54:56Z; 323.0 MiB). From start to Ready: 9 s. No request was cut.
+- **The old pod stopped cleanly.** The floor stayed 2026-12-16T10:33:18.090Z, the 33 route clocks and the schema did not change, and
+  there was nothing to import.
+- **The covered check passed** at 15:55:12Z and again at 16:05:47Z. In the 10-minute watch: 0 restarts, 142
+  requests complete, 2 cancelled by their client, none failed.
+- **The configuration revision can rise without anybody changing anything.** It went to 2982 at 14:31Z, before the roll (claude-2), and
+  to 2983 on 2026-12-17 at 01:27Z (claude-3). Both were the router's own `account.health_changed`. Step 2 and the rollback triggers
+  below now allow that.
+- **The 24-hour reading, on 2026-12-17 at 10:00:08Z: partial, by 19 minutes.** The window started at 11:00Z the day before, and the
+  figures are verified from 11:19:12Z, so Status reads "since Wed 13:19" (Bucharest). 6 h and 12 h were complete. 7 d was partial, as
+  expected. The flagged and the flagless total were equal (42,628). That does not make the window complete: both count only what the
+  journal still holds, from 11:19:12Z on. It means that no unverified request is left in it.
+- **This record's forecast for Thursday 10:00Z was wrong, because the journal holds less than it assumed.** In its 256 MiB the journal
+  held 29.4 hours before the roll, 23.6 hours on 2026-12-17 at 05:49Z, 22.8 at 06:47Z and 22.7 at 10:00Z. Evictions passed the old
+  floor (10:33:18Z) that morning, not at 16:00Z, and the floor now moves with them.
+- **What that means for Status.** A 24 h window needs 23 hours of journal at the start of an hour and almost 24 at its end. At this
+  traffic the journal does not hold that, so 24 h can read "since ..." on an ordinary day. The figures it shows are right. Nothing in
+  this release has to be fixed. A complete 24 h needs either the hourly totals of llm-router #285, once Status reads them, or a larger
+  journal.
 
 ## What ships
 
@@ -50,13 +73,17 @@ of the restore. Keeping the old label instead would skip the capture and shorten
 - Space at 14:45Z: the database is 388.2 MiB (the same size as at deploy 4), the script requires twice that plus 64 MiB
   (840.4 MiB), and `/data` has 1,838 MiB free of 4,956. The last three snapshots took 325 to 337 MiB, so about 1,500 MiB
   stay free after this one.
-- The five older snapshots stay, all `COMPLETE`. Nothing prunes them.
+- The five older snapshots stayed at this roll, all `COMPLETE`. Nothing prunes them. Two were deleted afterwards (below).
 - The new image's `deploy/backup-router.mjs` is byte-identical to the live image's (sha256 `63be6a39b3ce7e58…`).
 
-**Action for the owner, before the next label change: decide which old snapshots to delete.** After this roll, two more
-label changes fit. A third fits only if every snapshot stays under 332 MiB, and the one after that does not. The check runs
-after Recreate has stopped the old pod, so a label change that fails it leaves **no router running** until the label is
-reverted. Nothing here deletes a snapshot. The candidates, oldest first, each row adding to the one above:
+**Decided 2026-12-16: the two oldest snapshots are deleted.** The owner approved it, and the operator deleted
+`pre-worker-budgets-20261109` and `pre-inference-sessions-20261124` at 19:13Z. Read back on 2026-12-17 at 01:59Z,
+`/data/backups` holds four snapshots, all `COMPLETE`: `pre-route-usage-20261214`, `pre-route-lifecycle-20261214`,
+`pre-status-rollups-20261216` and `pre-covered-stats-20261216`. `/data` has 1,966 MiB free, so four more label changes fit
+at today's sizes. The check runs after Recreate has stopped the old pod, so a label change that fails it leaves **no router
+running** until the label is reverted.
+
+What follows is the choice as it stood before that decision. The candidates, oldest first, each row adding to the one above:
 
 | Delete | Frees in total | Label changes that then fit after this roll |
 |---|---|---|
@@ -66,9 +93,8 @@ reverted. Nothing here deletes a snapshot. The candidates, oldest first, each ro
 | and `pre-route-usage-20261214` (337.2 MiB) | 790 MiB | 5 |
 | and `pre-route-lifecycle-20261214` (329.5 MiB) | 1,120 MiB | 6 |
 
-The first two are three to five weeks old. `llm-router-worker-budgets-rollout.md` keeps `pre-worker-budgets-20261109` "until
-a newer consistent generation and retention decision exist": newer ones exist, so only the decision is open.
-`pre-route-lifecycle-20261214` is the label that a rollback past deploy 6 names, so keep it until this roll has stood. Keep
+The first two were three to five weeks old. `llm-router-worker-budgets-rollout.md` kept `pre-worker-budgets-20261109` "until
+a newer consistent generation and retention decision exist", and both exist now. `pre-route-lifecycle-20261214` is the label that a rollback past deploy 6 names, so keep it until this roll has stood. Keep
 `pre-status-rollups-20261216`, which this change's rollback names, and the new one.
 
 ## Archive and image
@@ -149,6 +175,9 @@ The staging volumes, network, token and configuration copy were removed afterwar
 
 ## What people will see right after the roll
 
+*Written before the roll. The end of the 24 h caption and the date on which evictions reach the floor came out differently: see
+"Results".*
+
 Times are Europe/Bucharest with UTC in brackets. They assume a clean stop of the old pod, so the floor stays Wed 12:33
 (10:33Z). The roll deletes nothing: the journal keeps its earlier requests, Activity still lists them, and the account
 cards' weekly figures come from the usage report as before. Status only stops counting what it cannot vouch for.
@@ -218,10 +247,16 @@ production's floor (`raw_floor` of the `account` row in `status_coverage`, read-
 2. Check:
    - the image and annotations on the pod, and `/app/SOURCE_COMMIT` (cbf55fd); restarts 0;
    - `GET /admin/v1/plugins`: 57 active, none `pending` or `failed`;
-   - `GET /admin/v1/config`: the revision equals the value before the roll, and all 33 routes keep `trackingSince`
-     (2026-12-14T19:26:07.560Z);
-   - how the old pod stopped: after a clean stop the floor equals the value before the roll. After an unclean one it is the
-     next full hour, and the new pod logged the one expected `journal.rollup_failed` (below);
+   - `GET /admin/v1/config`: the revision equals the value read before the roll. A higher one is fine only when `audit` explains every
+     step of the difference with the router's own `account.health_changed` (a seat's cooldown starting or ending);
+   - how the old pod stopped. Compare the floor with the value that was read before the roll, and with the time of that reading:
+     - *equal, or later but still before that time:* a clean stop. Evictions move the floor forward, to about the start of the oldest
+       kept request. All 33 routes keep `trackingSince` (2026-12-14T19:26:07.560Z);
+     - *a full hour after that time:* an unclean stop. The route clocks start again, and the new pod logged the one expected
+       `journal.rollup_failed` (below);
+
+     *These two points were amended after the roll, for later rolls. The roll itself was checked against the plain rule: revision and
+     floor unchanged. Both were;*
    - the log: no other `*.failed` storage line. `user_version` 9, 23 tables;
    - dev-worker-3's checks, as in Staging: the two flagged windows, the two refusals, the flagless 24 h without
      `coveredFrom`, and the two bundle strings. The covered check below judges their totals, not one pair of reads. Status
@@ -250,7 +285,8 @@ production's floor (`raw_floor` of the `account` row in `status_coverage`, read-
 - the init container fails, the router container restarts before its first `/ready`, fewer than 57 plugins are active, or
   any plugin is `failed` or `pending`;
 - a `*.failed` storage line (`journal.rollup_failed` has its own rule below) or a journal write error; routes without
-  `trackingSince`, or a configuration revision after the start that is not the value before the roll;
+  `trackingSince` after a clean stop, or a configuration revision that fails step 2's rule: lower than the value before the roll, or
+  higher without `audit` explaining every step (*amended after the roll, as in step 2*);
 - `GET /admin/v1/usage` or the Status reads failing, or the flagless `stats` answer carrying `coveredFrom`;
 - **the covered check of step 2 fails**, by that rule and no other. Then one side is wrong. The flagged side is the one this
   release changes: `readStats` clips only that path

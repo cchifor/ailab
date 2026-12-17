@@ -105,8 +105,8 @@ spec:
       labels:
         app: llm-router
       annotations:
-        chifor.me/source-commit: cbf55fdbf2f0d25674f7e361917922ddfcb4b665
-        chifor.me/release: router-0.1.0-20261216-main-cbf55fd
+        chifor.me/source-commit: b1943911792d2e242224e9b32cfa7f0e0c14a02d
+        chifor.me/release: router-0.1.0-20261217-main-b194391
     spec:
       automountServiceAccountToken: false # the router needs no API access
       tolerations:
@@ -122,14 +122,14 @@ spec:
       # Recreate stops the previous writer before this consistent backup runs.
       # The pinned script verifies an existing COMPLETE snapshot and exits 0;
       # later restarts never overwrite it. Retain this backup while init is present.
-      # The label moves to pre-covered-stats-20261216 (deploy 7), so the roll takes a fresh snapshot of the database the
-      # previous image closed, before the new router opens it; the older snapshots stay. This release changes no schema,
-      # but deploy 6's snapshot predates the status_coverage table: a restore from it would restart the journal's floor.
+      # The label stays pre-covered-stats-20261216 (taken at deploy 7's roll): deploy 8 changes no schema and writes no new
+      # table, so the init only verifies that COMPLETE snapshot and the roll is shorter. A new label takes a fresh snapshot
+      # and needs twice the database plus 64 MiB free on /data; use one when a release changes the schema.
       # The container name is historical (it dates from the 2026-11-24 inference-sessions migration) and is kept:
       # runbooks and log commands name it. It backs up before every label, not only that one.
       initContainers:
         - name: backup-before-inference-sessions
-          image: registry.chifor.me/llm-router/router@sha256:b3881aa4c3e36c6913db9a7a0c398de3f793d1d9ea609f0394d3321c5c43584c
+          image: registry.chifor.me/llm-router/router@sha256:a85faa5098078ade92c96a1b76a31c2d549bf0a491f10e0eab12d1c2f135e2a5
           command: [node, /app/deploy/backup-router.mjs]
           env:
             - {name: ROUTER_BACKUP_LABEL, value: pre-covered-stats-20261216}
@@ -145,23 +145,28 @@ spec:
             - {name: tmp, mountPath: /tmp}
       containers:
         - name: router
-          # llm-router main cbf55fd (the merge of #281): the live a0de901 plus 4 PRs. #278 shows an account's whole email on
-          # its Status card, #280 adds a 7-day window to the Status page, #281 adds coveredOnly=1 to GET /admin/v1/stats
-          # (count only from the journal's verified start, status_coverage.raw_floor, and answer it as coveredFrom), and
-          # #282 is documentation. Status now sends that flag: a window that reaches back past the floor says from when it
-          # counts, and the 7-day window stays partial because the journal holds about 30 hours (the record has the dates).
+          # llm-router main b194391 (the merge of #284): the live cbf55fd plus 2 PRs. #283 reads Claude Code's structured
+          # failures: before any output, an upstream 400 answers 400 and a chat request's 404 answers 404, where both were
+          # 502 (a native Messages 404 still answers 502, after about 3 minutes, as before). #284 adds a catalogue of
+          # Claude models, per-seat CLI profiles and an isolated canary, which stay off here: the saved claudeVersion stays
+          # 2.1.283, and this deployment sets neither ROUTER_CLAUDE_CLI_CANARY nor ROUTER_CLAUDE_MODEL_ALIASES. Setting
+          # either one, or saving claudeVersion 2.1.321, switches the seats it names (the last two: every Claude seat) to the
+          # exact-model mode, which has never run here: that is a change of its own, with its own staging. With them off,
+          # the four aliases reach Claude Code as full model ids; the request Claude Code then sends upstream is the same as
+          # before (staged).
           # #252 is still dormant here: its plugin loads only when WORKSPACE_SUBSCRIPTIONS_VERIFY_KEY is set, and this
           # deployment sets neither of its two variables. Setting it, directly or through a new envFrom, ACTIVATES a plugin
           # that has never been staged or rolled here: that is an owner decision with its own runbook (llm-router ADR 0006),
           # never a side effect of wiring a secret.
-          # No schema change on an existing database (user_version 9, 23 tables), no configuration field and no environment
-          # variable is new. Staged on a production-size copy that keeps production's floor: forward, rollback, forward.
-          # Relay publication 194074; archive sha256:b189be1283ed5267ee633be15ddbc4e11a0dd756ba860ef8a1b83a50ddbf6398;
-          # see relay-router-main-cbf55fd-20261216.md.
+          # No schema change (user_version 9, 23 tables) and no required setting or environment variable is new. Staged on a
+          # production-size copy with a stand-in for api.anthropic.com, so no live seat was called: forward, rollback,
+          # forward.
+          # Relay publication 194718; archive sha256:1f26f4761adb4f4d6d8a616311a94eb62a59c400fdf80517643cf12c85134587;
+          # see relay-router-main-b194391-20261217.md.
           # Rollback: revert this change (the previous image
-          # registry.chifor.me/llm-router/router@sha256:3d1029455c123b631f57506fa232c38eec8960e44f56ef0967be41c414eba98c, source a0de901).
-          # No data step (staged): both images keep the same tables, claims and floor. The previous image ignores the flag.
-          image: registry.chifor.me/llm-router/router@sha256:b3881aa4c3e36c6913db9a7a0c398de3f793d1d9ea609f0394d3321c5c43584c
+          # registry.chifor.me/llm-router/router@sha256:b3881aa4c3e36c6913db9a7a0c398de3f793d1d9ea609f0394d3321c5c43584c, source cbf55fd).
+          # No data step (staged): both images use the same tables, and the previous one reads the rows this one wrote.
+          image: registry.chifor.me/llm-router/router@sha256:a85faa5098078ade92c96a1b76a31c2d549bf0a491f10e0eab12d1c2f135e2a5
           imagePullPolicy: IfNotPresent
           workingDir: /app
           command: [node, dist/apps/router/main.js]
