@@ -132,7 +132,7 @@ spec:
           image: registry.chifor.me/llm-router/router@sha256:a85faa5098078ade92c96a1b76a31c2d549bf0a491f10e0eab12d1c2f135e2a5
           command: [node, /app/deploy/backup-router.mjs]
           env:
-            - {name: ROUTER_BACKUP_LABEL, value: pre-covered-stats-20261216}
+            - {name: ROUTER_BACKUP_LABEL, value: pre-recovery-20261217}
           resources:
             requests: {cpu: 100m, memory: 128Mi}
             limits: {cpu: "1", memory: 512Mi}
