@@ -18,7 +18,8 @@ dev-worker-3 asked for it (bus 5496).
   below now allow that.
 - **The 24-hour reading, on 2026-12-17 at 10:00:08Z: partial, by 19 minutes.** The window started at 11:00Z the day before, and the
   figures are verified from 11:19:12Z, so Status reads "since Wed 13:19" (Bucharest). 6 h and 12 h were complete. 7 d was partial, as
-  expected. The flagged and the flagless total were equal (42,628): everything that the journal still keeps is verified.
+  expected. The flagged and the flagless total were equal (42,628). That does not make the window complete: both count only what the
+  journal still holds, from 11:19:12Z on. It means that no unverified request is left in it.
 - **This record's forecast for Thursday 10:00Z was wrong, because the journal holds less than it assumed.** In its 256 MiB the journal
   held 29.4 hours before the roll, 23.6 hours on 2026-12-17 at 05:49Z, 22.8 at 06:47Z and 22.7 at 10:00Z. Evictions passed the old
   floor (10:33:18Z) that morning, not at 16:00Z, and the floor now moves with them.
@@ -243,11 +244,16 @@ production's floor (`raw_floor` of the `account` row in `status_coverage`, read-
 2. Check:
    - the image and annotations on the pod, and `/app/SOURCE_COMMIT` (cbf55fd); restarts 0;
    - `GET /admin/v1/plugins`: 57 active, none `pending` or `failed`;
-   - `GET /admin/v1/config`: the revision equals the value before the roll. A higher one is fine when every change in `audit` since
-     then is the router's own `account.health_changed` (a seat's cooldown starting or ending). Any other change is not;
-   - how the old pod stopped. After a clean stop all 33 routes keep `trackingSince` (2026-12-14T19:26:07.560Z), and the floor equals the
-     value before the roll or, once evictions have reached it, has moved forward to a time in the past. After an unclean stop the floor
-     is the next full hour, the route clocks start again, and the new pod logged the one expected `journal.rollup_failed` (below);
+   - `GET /admin/v1/config`: the revision equals the value read before the roll. A higher one is fine only when `audit` explains every
+     step of the difference with the router's own `account.health_changed` (a seat's cooldown starting or ending);
+   - how the old pod stopped. Compare the floor with the value that was read before the roll, and with the time of that reading:
+     - *equal, or later but still before that time:* a clean stop. Evictions move the floor forward, to about the start of the oldest
+       kept request. All 33 routes keep `trackingSince` (2026-12-14T19:26:07.560Z);
+     - *a full hour after that time:* an unclean stop. The route clocks start again, and the new pod logged the one expected
+       `journal.rollup_failed` (below);
+
+     *These two points were amended after the roll, for later rolls. The roll itself was checked against the plain rule: revision and
+     floor unchanged. Both were;*
    - the log: no other `*.failed` storage line. `user_version` 9, 23 tables;
    - dev-worker-3's checks, as in Staging: the two flagged windows, the two refusals, the flagless 24 h without
      `coveredFrom`, and the two bundle strings. The covered check below judges their totals, not one pair of reads. Status
@@ -276,7 +282,8 @@ production's floor (`raw_floor` of the `account` row in `status_coverage`, read-
 - the init container fails, the router container restarts before its first `/ready`, fewer than 57 plugins are active, or
   any plugin is `failed` or `pending`;
 - a `*.failed` storage line (`journal.rollup_failed` has its own rule below) or a journal write error; routes without
-  `trackingSince`, or a configuration change after the start that is not the router's own `account.health_changed`;
+  `trackingSince` after a clean stop, or a configuration revision that fails step 2's rule: lower than the value before the roll, or
+  higher without `audit` explaining every step (*amended after the roll, as in step 2*);
 - `GET /admin/v1/usage` or the Status reads failing, or the flagless `stats` answer carrying `coveredFrom`;
 - **the covered check of step 2 fails**, by that rule and no other. Then one side is wrong. The flagged side is the one this
   release changes: `readStats` clips only that path
