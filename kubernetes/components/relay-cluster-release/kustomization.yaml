@@ -30,8 +30,8 @@ kind: Component
 # For a feature rollback set RELAY_DURABLE_STARTS to 0 separately and fix forward. Follow recovery fencing
 # for data damage. Verify the matched database dump AND archive volume immediately before merge.
 # Record the ID, independent retention and expiry here and in the PR before merge.
-# Pre-roll backup-set ID (schema 123): PENDING — operator takes it right before merge
-# Independent pre-roll retention: PENDING — operator takes it right before merge
+# Pre-roll backup-set ID (schema 123): 20261217T204532Z-38efcb78-67a1-442d-86ad-d0353b76a294
+# Independent pre-roll retention: set verified 20:46Z (job relay-postgres-dump-manual-v0253-2045, COMPLETE, 0 bad sums, 24 archives, 4,026,004,550 stored bytes, dump sha256 4bcfb010bbadd3525469d0a22f28d7993d4cc03703869cd20d70eec9b4888eff, SHA256SUMS set cdf70ec0b9dac49c2fdadefc247429ae820264d6b74daefa48204c74d19c63c8 / db d0074ec6d3932f0107473d8a53348e68fc3862825273a7f0b48c01e8e50cdd13, live schema 1..123 contiguous at 20:47:00Z); in Velero backup relay-preroll-v0253-20261217 (ttl 720h; merge only once it is Completed)
 # Historical, the only recovery point below schema 123: v0.25.1 pre-roll set (schema 121)
 # 20261216T133254Z-0111c63d-0827-43b5-82d8-3f1393b5c35a, verified 2026-12-16 13:33Z (job
 # relay-postgres-dump-manual-v0251-1332, COMPLETE, 0 bad sums), in Velero backup relay-preroll-v0251-20261216
