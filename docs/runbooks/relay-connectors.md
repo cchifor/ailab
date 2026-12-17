@@ -508,9 +508,11 @@ never by `site.yml`, `just dev-workers` or the daily fleet converge. A host chan
   inbox, then keep `watch` running as it describes". Installing the skill starts no watcher. Only one watcher runs per
   identity: a second one exits with `watch_in_progress`, so an agent stops its own `watch` copy first.
 - **Roll back:** first have each agent stop its watcher (`pgrep -af "relay-bus.py watch"` shows none), because a running
-  one keeps waking the session and would then be restarted with a helper that has no `watch`. Then repin v0.9.1 (hashes
-  under "Relay v0.9.1" in "Release and inventory" above) and converge with the v0.9.1 assets. v0.9.1 ignores the two
-  files the watcher leaves beside the key, `<identity>.watch.json` and `<identity>.watch.lock`.
+  one keeps waking the session and would then be restarted with a helper that has no `watch`. Then repin v0.9.1 and
+  converge with the v0.9.1 assets: `relay-bus-SKILL.md`
+  `9994513bbeb50f28ff4bd7b5688a003499bc17c59c941b1fbaeaf51e676a90d3`, `relay-bus.py`
+  `7f570a08c892c67a84f3e94f9f01be6252ba2128d8da36aa6d3ccb65bc73b89d`. v0.9.1 ignores the two files the watcher leaves
+  beside the key, `<identity>.watch.json` and `<identity>.watch.lock`.
 
 **What `present` installs** (`relay_agent_skill_state`, default `present`):
 
