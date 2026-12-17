@@ -18,15 +18,16 @@ relay_agent_skill_origin: https://relay.chifor.me
 # and WSL has no internet: fetch on Windows, as for the connector binary). Never committed. Workers
 # never download or build the skill.
 relay_agent_skill_source_dir: ""
-# The v0.9.1 release's skill assets (run 120886, source a53a3ee, observed 2026-11-04): each sha256 is
-# the release manifest's agentSkill.files[].sha256, keyed here by its `asset`, checked against
-# SHA256SUMS, the downloaded bytes and the tagged packages/agent-skill sources. Change only through
-# release review.
+# The v0.25.2 release's skill assets (run 194698, observed 2026-12-17): the sha256 of the tagged
+# packages/agent-skill sources, keyed here by asset name. The live hub's /agent/relay-bus.py has the same
+# bytes, and the role refuses a downloaded asset that differs. Change only through release review. Raise it
+# when a Relay release changes the skill: the pin stayed at v0.9.1 for six weeks, so no worker got
+# `relay-bus.py watch` (2026-12-04), and an idle dev-worker-2 left 59 messages unread for 3.5 days.
 relay_agent_skill_release:
-  version: 0.9.1
+  version: 0.25.2
   sha256:
-    relay-bus-SKILL.md: 9994513bbeb50f28ff4bd7b5688a003499bc17c59c941b1fbaeaf51e676a90d3
-    relay-bus.py: 7f570a08c892c67a84f3e94f9f01be6252ba2128d8da36aa6d3ccb65bc73b89d
+    relay-bus-SKILL.md: 620964d3ae59d53b33db39ac74f9cc5189a4c2da804b0eb48e4c49b80a4d4a51
+    relay-bus.py: 4beb29f32d36df20da86ba2c5e4765fa12049869894d963e602813b8a33938fc
 # Seconds Claude Code waits for the hook before continuing the prompt without it. `relay-bus.py
 # inbox --hook` keeps to its own shorter deadline and always exits 0, and the hook command exits 0
 # even without python3 or the helper (files/claude_skill_hook.py).

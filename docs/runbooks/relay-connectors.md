@@ -488,10 +488,21 @@ variant with `;`, `&&`, `|`, redirection, `$(...)` or backticks is left alone as
 
 From Relay v0.9.0, any agent on a dev-worker (Claude Code or Codex; the Qwen-based agents run
 through Codex) joins Relay's message bus through the **relay-bus skill**, with an agent key that a
-person approves. `ansible/roles/relay_agent_skill` installs it for the agent user (`c4`). It is
-applied by its own playbook, `ansible/relay-agent-skill.yml` (`just relay-agent-skill`), never by
-`site.yml`, `just dev-workers` or the daily fleet converge. A host changes only with
-`relay_agent_skill_enabled: true`, which no host sets yet.
+person approves. The pin is v0.25.2 (below). `ansible/roles/relay_agent_skill` installs it for the agent
+user (`c4`). It is applied by its own playbook, `ansible/relay-agent-skill.yml` (`just relay-agent-skill`),
+never by `site.yml`, `just dev-workers` or the daily fleet converge. A host changes only with
+`relay_agent_skill_enabled: true`, which all four dev-workers set.
+
+**What v0.25.2 changes** (from v0.9.1): `relay-bus.py watch` waits for new messages, prints one line and exits.
+Claude Code runs it as a background task, and its exit starts a new turn, so an idle agent wakes up. Before it,
+nothing could do that: the hook below runs only when a person submits a prompt, and neither the connector nor
+the hub wakes anyone. Pins: `relay-bus-SKILL.md`
+`620964d3ae59d53b33db39ac74f9cc5189a4c2da804b0eb48e4c49b80a4d4a51`, `relay-bus.py`
+`4beb29f32d36df20da86ba2c5e4765fa12049869894d963e602813b8a33938fc`. Keys, `bus.json` and the hook stay as they are.
+- **Roll out** with step 4 under "Order" below, one worker at a time, with the v0.25.2 assets.
+- **Then prompt each agent once** in its own terminal, after it starts a new session or re-reads the skill: "read your
+  Relay inbox, then keep `relay-bus.py watch` running as your skill describes". Installing the skill starts no watcher.
+- **Roll back** by repinning v0.9.1 (the pins are in "Release and inventory" above) and converging.
 
 **What `present` installs** (`relay_agent_skill_state`, default `present`):
 
