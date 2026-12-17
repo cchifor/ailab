@@ -1672,7 +1672,8 @@ Since 2026-12-17 it also trims npm's download cache, for each `/home/<user>` (`~
   entry names. At most once an hour, as the user, and only on a cache that belongs to that user.
 - **Waits** while an npm that can see this cache is running, because the verify also empties the cache's `tmp/`. An
   attached `npm run`/`npx` counts for its first hour, an npm that cannot be inspected always. The step is then deferred
-  (`reason="npm-busy"`) and the next tick retries. An install that starts during the step itself (seconds) is not protected.
+  (`reason="npm-busy"`) and the next tick retries; that wait never hides EXHAUSTED. An install that starts during the
+  step itself (seconds) is not protected.
 - **Fails loudly** if a later npm moves the cache library it uses (`<npm>/node_modules/cacache`):
   `DevWorkerDiskGuardFailing`.
 - **Not covered:** uv's cache (`~/.cache/uv`) and caches an agent keeps elsewhere (`~/.cache/test-runner`). By hand, as

@@ -29,7 +29,8 @@ only their roots on a still-short fs (a full / does not cost /workspace a worktr
                    older than --image-days. Compose stacks and named volumes are never touched.
   4. npm-cache     npm's download cache, /home/<user>/.npm/_cacache: index entries older than
                    --npm-cache-days go (to npm a package without one is simply not cached), then npm's own
-                   cache verify deletes the downloads no index entry names. Waits while npm runs.
+                   cache verify deletes the downloads no index entry names. Waits while npm runs; that
+                   wait never hides an exhausted disk.
   5. worktrees     `cleanup --worktrees` (only with --worktrees-remove): whole linked worktrees that
                    are clean and merged, idle --merged-days; or stale, idle 30 days on a remote.
   6. deps          `cleanup --deps --deps-days N`: node_modules / .venv / Rust target in worktrees
@@ -82,7 +83,8 @@ From the last COMPLETED run, kept in /var/lib/dev-worker-disk-guard/state.json a
 heartbeat of the next run (a heartbeat used to reset them to 0 mid-run, so an alert with `for:`
 never held through a ladder longer than one scrape): _last_completed_timestamp_seconds,
 _exhausted{mountpoint} (1 = every step ran and that fs is still under --low: eligible reclaim was not
-enough, a human has to look; never set when a step was deferred or failed), _failed_steps, and
+enough, a human has to look; never set when a docker or cleanup step was deferred, or a step failed),
+_failed_steps, and
 _deferred_since_timestamp_seconds{reason} while a deferral lasts across runs. _state_known 0 = no
 trustworthy completed result yet (first run, unreadable state): unknown, not healthy. Also
 _free_ratio{mountpoint}, and with --archive-dir _archive_bytes, _archive_max_bytes,
@@ -347,6 +349,7 @@ def guard(opts, measure=free_ratio, avail=free_bytes, run=None, log=print, busy=
     log("disk-guard: under {}% free: {} — reclaiming toward {}%".format(
         opts.low, ", ".join(f"{p} {ratios[p] * 100:.1f}%" for p in low), opts.target))
     progress(m)
+    held = False        # a docker step or a cleanup had to wait: its reclaim is still to come
 
     def satisfied():
         return all(measure(p) >= opts.target / 100 for p in low)
@@ -367,7 +370,7 @@ def guard(opts, measure=free_ratio, avail=free_bytes, run=None, log=print, busy=
             what = busy()
             if what and measure(opts.docker_fs) >= opts.critical / 100:
                 log(f"disk-guard: {step.name} deferred, docker is busy: {what}")
-                m["deferred"] = 1
+                m["deferred"], held = 1, True
                 m["deferred_reason"] = "docker-busy"
                 continue
             if what:
@@ -392,7 +395,7 @@ def guard(opts, measure=free_ratio, avail=free_bytes, run=None, log=print, busy=
             touch(opts.full_prune_stamp, time.time())
         if rc == LOCKED:
             log(f"disk-guard: {step.name} deferred, another cleanup run holds its lock")
-            m["deferred"] = 1
+            m["deferred"], held = 1, True
             m.setdefault("deferred_reason", "cleanup-lock")
             continue
         if rc == NPM_BUSY:
@@ -414,9 +417,10 @@ def guard(opts, measure=free_ratio, avail=free_bytes, run=None, log=print, busy=
     distinct = [p for i, p in enumerate(watched) if not any(same(p, q) for q in watched[:i])]
     m["reclaimed_bytes"] = max(0, sum(avail(p) - before[p] for p in distinct))
     # Exhausted = the whole ladder really ran and it was not enough. A deferred or failed step means
-    # reclaim did NOT get its chance: that is DevWorkerDiskGuardFailing's story, not "live work".
+    # reclaim did NOT get its chance: that is DevWorkerDiskGuardFailing's story, not "live work". Except a
+    # wait for npm: one npm that never ends must not silence the alert that asks for a human.
     still = [p for p in low if after[p] < opts.low / 100]
-    if not opts.dry_run and not m["deferred"] and not m["failed_steps"] and still:
+    if not opts.dry_run and not held and not m["failed_steps"] and still:
         m["exhausted"] = 1
         log("disk-guard: EXHAUSTED — every step ran, eligible reclaim was not enough: {} {} still "
             "under {}% free and needs a human".format(
@@ -646,8 +650,10 @@ def npm_using(cache, proc="/proc"):
             with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
                 # npm sets process.title, so its whole command line may be one argument.
                 words = f.read().decode(errors="replace").replace("\0", " ").split()
-        except OSError:
+        except (FileNotFoundError, ProcessLookupError):
             continue                        # exited
+        except OSError as e:
+            return f"unknown: {e}"          # alive and unreadable: it may be npm
         verb = npm_verb(words)
         if verb is None:
             continue
@@ -665,7 +671,8 @@ def npm_using(cache, proc="/proc"):
 
 
 def npm_verb(words):
-    """The npm subcommand of a command line ("" when it has none yet), or None when it is not npm."""
+    """The npm subcommand of a command line ("" when it has none yet), or None when it is not npm. A run
+    verb wins wherever it stands: in `npm -w web run dev` the first plain word is an option's value."""
     if words and os.path.basename(words[0]) in ("node", "nodejs"):
         words = words[1:]
     name = os.path.basename(words[0]) if words else ""
@@ -673,7 +680,8 @@ def npm_verb(words):
         return "exec"
     if name not in ("npm", "npm-cli.js"):
         return None
-    return next((w for w in words[1:] if not w.startswith("-")), "")
+    plain = [w for w in words[1:] if not w.startswith("-")]
+    return next((w for w in plain if w in NPM_RUN_VERBS), plain[0] if plain else "")
 
 
 def trim_npm_caches(caches, days, dry_run=False, log=print, busy=npm_using, npm=None, node=None,
@@ -707,6 +715,8 @@ def trim_npm_caches(caches, days, dry_run=False, log=print, busy=npm_using, npm=
                 **as_owner(owner.st_uid, owner.st_gid))
         except (OSError, subprocess.SubprocessError) as e:
             log(f"  npm-cache: {cache}: {type(e).__name__}")
+            if isinstance(e, subprocess.TimeoutExpired) and not dry_run:
+                touch(mark, now)            # too big for the budget: not again on the next tick
             rc = 1
             continue
         if r.returncode != 0:

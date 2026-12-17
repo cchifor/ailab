@@ -8,7 +8,8 @@ The guard's contract, pinned here:
     never costs /workspace a worktree.
   * The whole-worktree step exists only with --worktrees-remove (the role's prune mode).
   * Every step ran cleanly and a fs is still under --low → exhausted=1 (the alert's signal). A
-    deferred or failed step is never "exhausted": reclaim did not get its chance.
+    failed step, or a deferred docker or cleanup step, is never "exhausted": reclaim did not get its
+    chance. A wait for npm does not hide it.
   * --dry-run runs nothing.
   * While a docker client builds/pulls, docker steps wait (a prune's containerd GC kills in-flight
     pulls) — unless the docker fs is under --critical. `run`/`create`/`up` count only while young.
@@ -568,6 +569,8 @@ class NpmCacheTest(NpmCase):
         t0 = time.monotonic()
         self.assertEqual(self.trim(budget=1)[0], 1)
         self.assertLess(time.monotonic() - t0, 15)
+        self.trim(budget=1)                 # a trim too big for the budget is not retried every tick
+        self.assertEqual(len(self.runs()), 1)
 
     def test_finds_the_cache_behind_a_symlinked_npm_dir(self):
         self.give_to_the_user()
@@ -608,10 +611,13 @@ class NpmCacheTest(NpmCase):
         d, _ = self.guard({"/": 0.05, "/workspace": 0.60})
         self.assertNotIn("npm-cache", d.ran)
 
-    def test_a_running_npm_is_a_deferral_never_exhausted(self):
+    def test_a_running_npm_is_a_deferral_that_does_not_hide_an_exhausted_disk(self):
         _, m = self.guard({"/": 0.40, "/workspace": 0.02}, rc={"npm-cache": dg.NPM_BUSY})
         self.assertEqual((m["deferred"], m["deferred_reason"], m["exhausted"], m["failed_steps"]),
-                         (1, "npm-busy", 0, 0))
+                         (1, "npm-busy", 1, 0))
+        _, m = self.guard({"/": 0.40, "/workspace": 0.02},
+                          rc={"npm-cache": dg.NPM_BUSY, "deps": dg.LOCKED})
+        self.assertEqual(m["exhausted"], 0)     # a cleanup that still has its turn to come does
 
     def using(self, argv, age, root="/", stat_text=None):
         ticks = os.sysconf("SC_CLK_TCK")
@@ -632,6 +638,8 @@ class NpmCacheTest(NpmCase):
         self.assertTrue(self.using(["npm exec vitest run"], 1200))          # may still be downloading
         self.assertTrue(self.using(["node", "/usr/bin/npx", "tsc"], 60))
         self.assertFalse(self.using(["npm exec vitest run"], 7200))         # attached, not installing
+        self.assertFalse(self.using(["node", "/usr/bin/npm", "-w", "web", "run", "dev"], 7200))
+        self.assertTrue(self.using(["node", "/usr/bin/npm", "--prefix", "web", "ci"], 7200))
         self.assertFalse(self.using(["npm ci"], 60, root=str(self.homes)))  # a container without this cache
         self.assertFalse(self.using(["node", "/home/c4/.npm-global/bin/codex", "exec"], 60))
 
@@ -643,6 +651,10 @@ class NpmCacheTest(NpmCase):
         self.assertEqual(self.using(["npm ci"], 60, root=str(blocked)), "npm ci")
         self.assertTrue(self.using(["npm exec vitest run"], 7200, stat_text="10 (npm) garbage"))
         self.assertIn("unknown", dg.npm_using(self.cache, str(self.top / "no-proc")))
+        proc = self.top / "proc"            # alive, but its command line cannot be read
+        (proc / "10" / "cmdline").mkdir(parents=True)
+        (proc / "uptime").write_text("100000.00 1.00\n")
+        self.assertIn("unknown", dg.npm_using(self.cache, str(proc)))
 
 
 @unittest.skipUnless(os.name == "posix", "POSIX only")
