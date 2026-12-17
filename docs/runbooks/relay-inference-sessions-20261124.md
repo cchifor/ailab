@@ -118,8 +118,10 @@ verifies the existing `COMPLETE` manifest, file checksums and SQLite integrity o
 subsequent starts, then exits successfully without overwriting anything. Its
 [publication test](https://git.chifor.me/cchifor/relay/src/commit/b0336729fbd9915379246df3e64b616197736642/deploy/ci/test-backup.mjs)
 qualifies repeated runs, preservation of historical snapshots, and corruption
-refusal. Keep the completed snapshot while this init container is configured;
-remove the init block through a reviewed change before retiring that snapshot.
+refusal. Keep the completed snapshot while an init container names its label. None
+has since 2026-12-14, when the label moved on, and the operator deleted this snapshot
+on 2026-12-16 (19:13Z) with the owner's approval. A revert to a composition that still
+names this label does not fail: the init finds no snapshot and takes a fresh one.
 This backup shares the live PVC. It protects against application-level corruption,
 not PVC loss; independent off-volume recovery remains the estate backup procedure.
 The [pinned publisher](https://git.chifor.me/cchifor/relay/src/commit/b0336729fbd9915379246df3e64b616197736642/deploy/ci/publish.py)
