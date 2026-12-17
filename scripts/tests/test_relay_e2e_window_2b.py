@@ -216,6 +216,7 @@ class FakeDB:
     def __init__(self, w):
         self.w, self.sessions, self.links, self.jobs, self.pins = w, {}, {}, [], []
         self.orphans, self.fail, self.reads, self.on_read = [], {}, [], None
+        self.settings = {}
         self.names = {sql: name for name, sql in w.READ_SQL.items()}
         w._TENANTS.clear()
         w.psql_read, w.psql = self.read, self.psql
@@ -278,6 +279,10 @@ class FakeDB:
         sid = self.links[p["worker"]]
         return [{"workerId": p["worker"], "installationId": K4, "observedAt": T0, "logicalSessionId": sid,
                  "jobs": [{"id": J1, "state": "running", "sessionId": sid}], "runs": 1 if sid else 0}]
+
+    def q_session_settings(self, p):
+        return {"observedAt": T0, "settings": self.settings.get(p["inst"], {"graceSeconds": 604800, "suspendedCap": None}),
+                "defaults": p["inst"] not in self.settings}
 
 
 class Quiet(unittest.TestCase):
@@ -738,7 +743,8 @@ class Sql(Quiet):
     TENANT_TABLES = ("cluster_sessions", "workers", "agent_archives", "agent_archive_pins", "agent_restores",
                      "cluster_start_jobs", "cluster_session_runs", "cluster_session_operations",
                      "agent_environments", "worker_physical_slots", "agent_git_repositories", "agent_git_pushes",
-                     "agent_archive_sessions", "worker_environments", "cluster_session_tenant_settings")
+                     "agent_archive_sessions", "worker_environments", "cluster_session_tenant_settings",
+                     "cluster_session_installation_settings")
 
     def test_every_statement_is_one_select_without_writes_or_stars_or_secrets(self):
         for name, sql in self.w.READ_SQL.items():
@@ -3474,6 +3480,41 @@ class TwoBClose(Quiet):
     WRITES = ("grant", "revoke-tester", "revoke-admin", "sso", "call:session-action", "call:revoke-agent",
               "call:slot-access", "call:unpin")
 
+    def test_close_warns_and_exits_one_over_unrestored_settings_but_still_revokes(self):
+        self.snaps = [purged_snap()]
+        saved = {"installationId": K4, "original": {"graceSeconds": 604800, "suspendedCap": None},
+                 "defaults": True, "last": {"graceSeconds": 120, "suspendedCap": None}, "dirty": True}
+        self.w.pr2_update(lambda d: d["settings"].__setitem__(HOLDER, saved))
+        self.assertEqual(self.close(), 1)
+        self.assertEqual(self.report["sessionSettingsLeft"], [dict(window=HOLDER, **saved)])
+        self.assertEqual((self.report["admin"], self.report["tester"]), (self.w.REVOKED, self.w.REVOKED))
+        self.assertTrue(self.w.pr2_state()["settings"][HOLDER]["dirty"])
+
+    def test_close_deletes_work_unexpectedly_accepted_by_either_probe(self):
+        for op in ("resume-probe", "add-capacity-probe"):
+            self.setUp()
+            view = self.w.call_tools().preview_view(hub_preview(), K4, W1, A2, "native")
+            path = Path(self.state, "probe-preview.json")
+            path.write_text(json.dumps(view))
+            digest = hashlib.sha256(path.read_bytes()).hexdigest()
+            self.w.record_preview(self.w.preview_key(K4, W1, A2), digest)
+            self.w.record_final(REF, A2, W1, digest)
+            def accepted(args):
+                r = next(iter(self.w.pr2_state()["requests"].values()))
+                self.snaps = [resumed_snap(r["operationId"])]
+                return 0, {"sent": True, "status": 202, "sentBody": r["body"], "job": {"jobId": J2, "workerId": W2}}
+            self.answers["add-agent"] = accepted
+            extra = (S, "--restore-from", W1, "--preview", str(path), "--expect-code", "session_state_conflict") \
+                if op == "resume-probe" else ()
+            self.assertEqual(self.w.main(["w", op, "ailab-k8s-4", *extra, "--slot", "1", "--capture-interval-s", "900"]), 1)
+            def deleted(args):
+                self.snaps = [purged_snap()]
+                return 0, {"sent": True, "status": 200, "accepted": True}
+            self.answers["session-action"] = deleted
+            self.assertEqual(self.close(), 0)
+            self.assertEqual(len(self.calls_of("session-action")), 1)
+            self.assertEqual(self.report["sessionsAfterRevoke"], {"owned": [], "problems": []})
+
     def test_one_absolute_deadline_caps_everything_close_runs_or_sleeps_finding_1(self):
         self.everything()
         self.assertEqual(self.close(release_pins=True), 0)
@@ -4354,6 +4395,403 @@ class OpenAndStatus(TwoB):
             rows[:] = [bad]
             with self.assertRaises(w.Refused, msg=bad):
                 w.preflight(RELEASE, "ailab-k8s-4")
+
+
+class PR2Settings(TwoB):
+    def setUp(self):
+        super().setUp()
+        self.original = {"graceSeconds": 604800, "suspendedCap": None}
+        self.changed = {"graceSeconds": 120, "suspendedCap": 2}
+        self.answers["session-settings"] = self.store_settings
+
+    def store_settings(self, args):
+        r = max(self.w.pr2_state()["requests"].values(), key=lambda r: r["n"])
+        self.assertEqual((r["status"], r["sentCount"]), ("uncertain", 1))
+        self.assertEqual(self.w.pr2_state()["settings"][self.holder]["original"], self.original)
+        self.assertTrue(self.w.pr2_state()["settings"][self.holder]["dirty"])
+        cap = self.arg(args, "--suspended-cap")
+        body = {"graceSeconds": int(self.arg(args, "--grace-seconds")), "suspendedCap": None if cap == "null" else int(cap)}
+        self.db.settings[K4] = body
+        return 0, {"sent": True, "status": 200, "accepted": True, "settings": body}
+
+    def settings(self, action="set", grace="120", cap="2"):
+        return self.main("session-settings", action, "ailab-k8s-4", *(
+            ["--grace-seconds", grace, "--suspended-cap", cap] if action == "set" else []))
+
+    def output(self):
+        out = self.emitted[-1]
+        self.assertEqual(set(out), {"op", "tool", "window", "installationId", "observedAt", "operationId", "request",
+            "sent", "accepted", "status", "error", "outcome", "done", "action", "settings", "original", "defaults",
+            "readBack", "restored"})
+        self.assertEqual((out["window"], out["installationId"], out["tool"]), (self.holder, K4, self.w.tool_digest()))
+        return out
+
+    def test_get_uses_tenant_database_defaults_and_sends_nothing(self):
+        self.assertEqual(self.settings("get"), 0)
+        out = self.output()
+        self.assertEqual((out["settings"], out["defaults"], out["observedAt"]), (self.original, True, T0))
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.w.pr2_state(), {"settings": {}, "requests": {}})
+        self.db.settings[K4] = self.original
+        self.assertEqual(self.settings("get"), 0)
+        self.assertFalse(self.output()["defaults"])  # an explicit default-valued row is different from no row
+
+    def test_set_journals_before_dispatch_reads_back_and_keeps_first_original(self):
+        self.assertEqual(self.settings(), 0)
+        out = self.output()
+        self.assertEqual((out["sent"], out["accepted"], out["readBack"], out["settings"]), (True, True, True, self.changed))
+        self.assertEqual(out["request"]["body"], self.changed)  # strict HTTP body has no operationId
+        self.assertEqual(self.said[0]["operationId"], out["operationId"])
+        self.assertEqual(self.settings(grace="200"), 0)
+        self.assertEqual(self.w.pr2_state()["settings"][self.holder]["original"], self.original)
+
+    def test_restore_reads_back_original_values_and_clears_leftover(self):
+        self.assertEqual(self.settings(), 0)
+        self.assertEqual(self.settings("restore"), 0)
+        out = self.output()
+        self.assertEqual((out["settings"], out["restored"], out["readBack"]), (self.original, True, True))
+        self.assertFalse(out["defaults"])  # product has no row-delete API; effective defaults are restored
+        self.assertFalse(self.w.pr2_state()["settings"][self.holder]["dirty"])
+        self.assertEqual(len(self.calls), 2)
+        self.assertEqual(self.settings("restore"), 0)
+        self.assertEqual(len(self.calls), 2)
+        self.assertFalse(self.output()["sent"])
+
+    def test_local_limits_missing_original_and_wrong_window_send_nothing(self):
+        for grace, cap in (("-1", "null"), ("2592001", "null"), ("120", "16"), ("120", "-1"), ("120", SECRET)):
+            with self.subTest(grace=grace, cap=cap):
+                self.assertEqual(self.settings(grace=grace, cap=cap), 2)
+                self.assertEqual(self.output()["error"], "local-refusal")
+                self.assertNotIn(SECRET, json.dumps(self.output()))
+        self.assertEqual(self.settings("restore"), 2)
+        self.assertEqual(self.main("session-settings", "get", "ailab-k8s-3"), 2)
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.w.pr2_state()["requests"], {})
+
+    def test_boundary_settings_and_explicit_null(self):
+        for grace, cap in (("0", "0"), ("2592000", "15"), ("120", "null")):
+            self.assertEqual(self.settings(grace=grace, cap=cap), 0)
+            self.assertTrue(self.output()["readBack"])
+
+    def test_off_switch_and_invalid_suspended_cap_are_checked_errors(self):
+        for code in ("durable_start_unavailable", "invalid_suspended_cap"):
+            self.setUp()
+            self.answers["session-settings"] = (1, {"sent": True, "status": 409, "error": {"code": code, "message": SECRET}})
+            self.assertEqual(self.settings(), 1)
+            out = self.output()
+            self.assertEqual((out["status"], out["accepted"], out["error"]), (409, False, {"code": code}))
+            self.assertFalse(self.w.pr2_state()["settings"][self.holder]["dirty"])
+            self.assertNotIn(SECRET, json.dumps(out))
+
+    def test_readback_mismatch_is_not_success_and_is_left_for_restore(self):
+        self.answers["session-settings"] = (0, {"sent": True, "status": 200, "accepted": True})
+        self.assertEqual(self.settings(), 1)
+        out = self.output()
+        self.assertEqual((out["accepted"], out["readBack"], out["error"]), (True, False, "read-back-mismatch"))
+        self.assertEqual(self.settings(), 1)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_failed_or_malformed_reads_fail_closed_and_never_expose_db_text(self):
+        self.db.fail["session_settings"] = True
+        self.assertEqual(self.settings(), 2)
+        self.assertEqual(self.calls, [])
+        self.db.fail.clear()
+        self.db.settings[K4] = {"graceSeconds": SECRET, "suspendedCap": None}
+        self.assertEqual(self.settings(), 2)
+        self.assertNotIn(SECRET, json.dumps(self.output()))
+
+    def test_readback_failure_keeps_original_and_dirty_state(self):
+        def accepted(args):
+            result = self.store_settings(args)
+            self.db.fail["session_settings"] = True
+            return result
+        self.answers["session-settings"] = accepted
+        self.assertEqual(self.settings(), 1)
+        self.assertEqual(self.output()["error"], "read-back-failed")
+        self.assertTrue(self.w.pr2_state()["settings"][self.holder]["dirty"])
+
+    def test_uncertain_send_is_never_resent_or_replaced_even_if_readback_matches(self):
+        def uncertain(args):
+            self.store_settings(args)
+            return 1, {"sent": None, "error": SECRET}
+        self.answers["session-settings"] = uncertain
+        self.assertEqual(self.settings(), 1)
+        first = self.output()
+        self.assertTrue(first["readBack"])
+        self.assertIsNone(first["accepted"])
+        self.assertFalse(first["done"])
+        for action in ("set", "restore"):
+            self.assertEqual(self.settings(action), 7)
+        self.assertEqual(self.settings(grace="200"), 7)
+        self.assertEqual(len(self.calls), 1)
+        r = next(iter(self.w.pr2_state()["requests"].values()))
+        self.w.once_update(r, dispatchedAt=time.time() - 10000, until=time.time() - 10000)
+        self.assertEqual(self.settings(), 1)
+        self.assertEqual(len(self.calls), 1)
+        self.answers["session-settings"] = self.store_settings
+        self.assertEqual(self.settings("restore"), 0)  # explicit compensation after sender gone
+        self.assertEqual(len(self.calls), 2)
+
+    def test_external_change_and_lease_takeover_prevent_writes(self):
+        self.assertEqual(self.settings(), 0)
+        self.db.settings[K4] = {"graceSeconds": 17, "suspendedCap": 1}
+        self.assertEqual(self.settings("restore"), 2)
+        self.assertEqual(len(self.calls), 1)
+        self.db.settings[K4] = self.changed
+        self.w.admin_creds = lambda: (setattr(self.lease, "holder", "reaper"), {"username": "a", "password": "x"})[1]
+        self.assertEqual(self.settings("restore"), 7)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_uncertain_restore_can_finish_by_read_after_sender_is_gone_without_a_resend(self):
+        self.assertEqual(self.settings(), 0)
+        def uncertain(args):
+            self.store_settings(args)
+            return 1, {"sent": None}
+        self.answers["session-settings"] = uncertain
+        self.assertEqual(self.settings("restore"), 1)
+        self.assertEqual(self.settings("restore"), 7)
+        r = max(self.w.pr2_state()["requests"].values(), key=lambda r: r["n"])
+        self.w.once_update(r, dispatchedAt=time.time() - 10000, until=time.time() - 10000)
+        self.assertEqual(self.settings("restore"), 0)
+        out = self.output()
+        self.assertEqual((out["sent"], out["accepted"], out["restored"], out["outcome"]),
+                         (False, None, True, "restored-by-read"))
+        self.assertEqual(len(self.calls), 2)
+
+    def test_new_window_can_restore_leftovers_without_replacing_the_original(self):
+        self.assertEqual(self.settings(), 0)
+        old = self.holder
+        self.end += 60
+        self.holder = bound_holder(self.end + self.w.CLEANUP_S)
+        self.lease = FakeLease(self.holder, self.end + 30)
+        self.assertEqual(self.settings(), 2)
+        self.answers["session-settings"] = (0, {"sent": True, "status": 200, "accepted": True})
+        self.db.on_read = lambda name, p: self.db.settings.update({K4: self.original}) if (
+            name == "session_settings" and len(self.calls) == 2) else None
+        self.assertEqual(self.settings("restore"), 0)
+        self.assertFalse(self.w.pr2_state()["settings"][old]["dirty"])
+
+    def test_journal_rejects_malformed_records_before_any_new_dispatch(self):
+        self.assertEqual(self.settings(), 0)
+        good = self.w.read_state()
+        key = self.emitted[-1]["operationId"]
+        path = Path(self.state, self.w.STATE_FILE)
+        for field, value in (("body", {"graceSeconds": SECRET, "suspendedCap": None}), ("sentCount", 2),
+                             ("httpCode", SECRET), ("jobId", W1), ("installationId", K3), ("operationId", OP1)):
+            broken = copy.deepcopy(good)
+            broken["pr2"]["requests"][key][field] = value
+            path.write_text(json.dumps(broken))
+            with self.assertRaises(SystemExit) as cm:
+                self.w.read_state()
+            self.assertNotIn(SECRET, str(cm.exception))
+        path.write_text(json.dumps(good))
+        self.assertEqual(len(self.calls), 1)
+
+    def test_clock_step_cannot_hide_an_uncertain_write_behind_an_older_acceptance(self):
+        self.assertEqual(self.settings(), 0)
+        with mock.patch.object(self.w.time, "time", return_value=time.time() - 10):
+            self.answers["session-settings"] = (1, {"sent": None})
+            self.assertEqual(self.settings(grace="200"), 1)
+        self.assertEqual(self.settings(grace="300"), 7)
+        self.assertEqual(len(self.calls), 2)
+
+
+class PR2Cap(TwoB):
+    def cap(self, seconds="1", session=S):
+        return self.main("session-cap", "ailab-k8s-4", session, "--seconds", seconds)
+
+    def test_owned_cap_is_lowered_once_then_read_back(self):
+        self.snaps = [running_snap(), running_snap(), mutated(running_snap(), ("session", "sessionCapSeconds"), "1.000000")]
+        self.assertEqual(self.cap(), 0)
+        out = self.emitted[-1]
+        self.assertEqual(set(out), _HEAD | {"operationId", "request", "sent", "accepted", "status", "error", "outcome",
+                                          "done", "sessionId", "seconds", "readBack", "session", "accounting"})
+        self.assertEqual((out["sent"], out["accepted"], out["readBack"], out["seconds"]), (True, True, True, 1))
+        self.assertEqual(out["request"]["body"], {"seconds": 1})
+        self.assertEqual(self.cap(), 0)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_cap_ownership_limits_and_readback_mismatch(self):
+        for seconds in ("0", "-1", "9007199254740992", "3601"):
+            self.assertEqual(self.cap(seconds), 2)
+        self.snaps = [mixed(running_snap())]
+        self.assertEqual(self.cap(), 2)
+        self.assertEqual(self.calls, [])
+        self.snaps = [running_snap()]
+        self.assertEqual(self.cap(), 1)
+        self.assertEqual(self.emitted[-1]["error"], "read-back-mismatch")
+
+    def test_cap_uncertainty_never_resends_or_changes_body(self):
+        self.answers["session-cap"] = (1, {"sent": True, "status": 503, "error": SECRET})
+        self.assertEqual(self.cap(), 1)
+        self.assertEqual(self.cap(), 7)
+        self.assertEqual(self.cap("2"), 2)
+        self.assertEqual(len(self.calls), 1)
+        self.assertNotIn(SECRET, json.dumps(self.emitted))
+
+    def test_cap_off_switch_refusal(self):
+        self.answers["session-cap"] = (1, {"sent": True, "status": 409, "error": {"code": "durable_start_unavailable"}})
+        self.assertEqual(self.cap(), 1)
+        self.assertFalse(self.emitted[-1]["accepted"])
+        self.assertEqual(self.emitted[-1]["error"], {"code": "durable_start_unavailable"})
+
+
+class PR2Probes(ResumeCase):
+    def probe(self, op="resume-probe", code="session_state_conflict", slot="1"):
+        args = (S, "--restore-from", W1, "--preview", self.path, "--expect-code", code) if op == "resume-probe" else ()
+        return self.main(op, "ailab-k8s-4", *args, "--slot", slot, "--capture-interval-s", "900")
+
+    def test_each_probe_reports_expected_refusal_and_never_resends(self):
+        for op, code in (("resume-probe", "session_state_conflict"), ("resume-probe", "session_cap_reached"),
+                         ("add-capacity-probe", "slot_busy")):
+            self.setUp()
+            self.snaps = [mutated(suspended_snap(), ("session", "state"), "deleting")]
+            self.answers["add-agent"] = (1, {"sent": True, "status": 409, "error": {"code": code, "message": SECRET}})
+            self.assertEqual(self.probe(op, code), 0)
+            out = self.emitted[-1]
+            self.assertEqual(set(out), _HEAD | {"operationId", "request", "sent", "accepted", "status", "error", "outcome",
+                "done", "sessionId", "expectCode", "actualCode", "expectedRefusal", "name", "slot", "jobId", "workerId"})
+            self.assertEqual((out["status"], out["actualCode"], out["expectedRefusal"]), (409, code, True))
+            self.assertEqual(out["request"]["sentCount"], 1)
+            self.assertNotIn(SECRET, json.dumps(out))
+            self.assertEqual(self.arg(self.calls[0], "--wait-s"), "0")
+            if op == "add-capacity-probe":
+                self.assertNotIn("sessionId", out["request"]["body"])
+                self.assertNotIn("restoreFrom", out["request"]["body"])
+                self.assertNotEqual(out["name"], "pw-web-s01")
+            self.assertEqual(self.probe(op, code), 0)
+            self.assertEqual(len(self.calls), 1)
+
+    def test_each_unexpected_acceptance_is_loud_and_owned(self):
+        for op in ("resume-probe", "add-capacity-probe"):
+            self.setUp()
+            def accepted(args):
+                r = next(iter(self.w.pr2_state()["requests"].values()))
+                self.db.jobs = [{"operationId": r["operationId"], "id": J2, "workerId": W2, "byAdmin": True,
+                                 "installationId": K4, "sessionId": S, "state": "queued"}]
+                return 0, {"sent": True, "status": 202, "sentBody": r["body"], "job": self.job}
+            self.answers["add-agent"] = accepted
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                self.assertEqual(self.probe(op), 1)
+            out = self.emitted[-1]
+            self.assertEqual((out["accepted"], out["outcome"], out["expectedRefusal"]), (True, "unexpected-acceptance", False))
+            self.assertIn("UNEXPECTED ACCEPTANCE", stderr.getvalue())
+            self.assertIn(S, self.w.read_state()["windowSessions"][self.holder])
+            self.assertEqual(out["workerId"], W2)
+            self.assertEqual(self.probe(op), 1)
+            self.assertEqual(len(self.calls), 1)
+
+    def test_coded_refusal_with_a_committed_job_is_unexpected_acceptance(self):
+        def late(args):
+            self.db.jobs = [{"operationId": self.arg(args, "--operation-id"), "id": J2, "workerId": W2,
+                             "byAdmin": True, "installationId": K4, "sessionId": S, "state": "failed"}]
+            return 1, {"sent": True, "status": 409, "error": {"code": "worker_limit"}}
+        self.answers["add-agent"] = late
+        self.assertEqual(self.probe(), 1)
+        self.assertEqual(self.emitted[-1]["outcome"], "unexpected-acceptance")
+
+    def test_probe_invalid_and_foreign_preview_never_send(self):
+        self.assertEqual(self.probe(code=SECRET), 2)
+        self.assertEqual(self.probe(slot="5"), 2)
+        self.assertEqual(self.probe("add-capacity-probe", slot="0"), 2)
+        self.snaps = [mixed(suspended_snap())]
+        self.assertEqual(self.probe(), 2)
+        self.snaps = [suspended_snap()]
+        Path(self.path).write_text(json.dumps(dict(self.view, workerId=W2)))
+        self.assertEqual(self.probe(), 2)
+        self.assertEqual(self.calls, [])
+
+    def test_each_uncertain_probe_never_resends(self):
+        for op in ("resume-probe", "add-capacity-probe"):
+            self.setUp()
+            self.answers["add-agent"] = (1, {"sent": True, "error": SECRET})
+            self.assertEqual(self.probe(op), 1)
+            self.assertEqual(self.probe(op), 7)
+            self.assertEqual(len(self.calls), 1)
+            self.assertNotIn(SECRET, json.dumps(self.emitted))
+
+    def test_late_job_resolves_an_uncertain_probe_without_resending(self):
+        self.answers["add-agent"] = (1, {"sent": None})
+        self.assertEqual(self.probe(), 1)
+        r = next(iter(self.w.pr2_state()["requests"].values()))
+        self.db.jobs = [{"operationId": r["operationId"], "id": J2, "workerId": W2, "byAdmin": True,
+                         "installationId": K4, "sessionId": S, "state": "queued"}]
+        self.assertEqual(self.probe(), 1)
+        out = self.emitted[-1]
+        self.assertEqual((out["sent"], out["accepted"], out["outcome"]), (False, True, "unexpected-acceptance"))
+        self.assertEqual(out["jobId"], J2)
+        self.assertEqual(len(self.calls), 1)
+
+    def test_unknown_or_wrong_codes_do_not_pass_and_failed_job_reads_are_uncertain(self):
+        for code in (SECRET, "slot_busy"):
+            self.setUp()
+            self.answers["add-agent"] = (1, {"sent": True, "status": 409, "error": {"code": code}})
+            self.assertEqual(self.probe(), 1)
+            self.assertFalse(self.emitted[-1]["expectedRefusal"])
+            self.assertNotIn(SECRET, json.dumps(self.emitted[-1]))
+        self.setUp()
+        self.db.fail["jobs_by_operation"] = True
+        self.answers["add-agent"] = (1, {"sent": True, "status": 409, "error": {"code": "session_state_conflict"}})
+        self.assertEqual(self.probe(), 1)
+        self.assertEqual(self.emitted[-1]["request"]["status"], "uncertain")
+
+
+class PR2Call(Quiet):
+    def setUp(self):
+        super().setUp()
+        self.t = load("relay_pr2_call", ROOT / "scripts" / "relay-e2e-call.py")
+
+    def test_strict_settings_and_cap_post_paths_and_bodies(self):
+        for session, body, path in ((None, {"graceSeconds": 120, "suspendedCap": None},
+                                     f"/api/clusters/environments/{K4}/session-settings"),
+                                    (S, {"seconds": 1}, f"/api/clusters/sessions/{S}/cap")):
+            c = TwoBCall.Client((200, body))
+            rc, out = self.t.session_setting_write(c, K4, body, time.time() + 10, session)
+            self.assertEqual((rc, out["accepted"]), (0, True))
+            self.assertEqual(c.sent, [("POST", path, body)])
+            self.assertNotIn("operationId", c.sent[0][2])
+
+    def test_settings_and_cap_validate_refuse_timeout_and_expire_without_retry(self):
+        for session, body in ((None, {"graceSeconds": 120, "suspendedCap": None}), (S, {"seconds": 1})):
+            for answer in ((409, {"code": "durable_start_unavailable", "message": SECRET}),
+                           (409, {"code": "invalid_suspended_cap", "message": SECRET}),
+                           (200, {**body, "extra": SECRET}), TimeoutError(SECRET)):
+                c = TwoBCall.Client(answer)
+                rc, out = self.t.session_setting_write(c, K4, body, None, session)
+                self.assertEqual(rc, 1)
+                self.assertEqual(len(c.sent), 1)
+                self.assertNotIn(SECRET, json.dumps(out))
+            c = TwoBCall.Client((200, body))
+            rc, out = self.t.session_setting_write(c, K4, body, time.time() - 1, session)
+            self.assertEqual((rc, out["sent"], c.sent), (1, False, []))
+        for body in ({"graceSeconds": True, "suspendedCap": None}, {"graceSeconds": 0, "suspendedCap": 16},
+                     {"graceSeconds": -1, "suspendedCap": None}):
+            with self.assertRaises(ValueError):
+                self.t.session_setting_write(TwoBCall.Client(None), K4, body, None)
+
+    def test_new_write_cli_requires_until_before_login_and_dispatches_exact_bodies(self):
+        for op, args, body in (("session-settings", ["--grace-seconds", "120", "--suspended-cap", "null"],
+                               {"graceSeconds": 120, "suspendedCap": None}),
+                              ("session-cap", [S, "--seconds", "1"], {"seconds": 1})):
+            for until in (None, time.time() - 10, time.time() + 600):
+                fake = mock.Mock(Fail=SystemExit, logout=lambda c: ("no session", True))
+                fake.Client.return_value.api.return_value = (200, body)
+                self.t._admin_call = lambda: fake
+                argv = ["c", "--username", "u", op, "ailab-k8s-4", *args]
+                if until is not None:
+                    argv += ["--until", str(int(until))]
+                with mock.patch("sys.argv", argv), mock.patch("sys.stdin", io.StringIO("test-password\n")), \
+                        redirect_stdout(io.StringIO()):
+                    if until is None or until < time.time():
+                        with self.assertRaises(SystemExit) as cm:
+                            self.t.main()
+                        self.assertEqual(cm.exception.code, 2)
+                        self.assertFalse(fake.login.called)
+                        continue
+                    self.assertEqual(self.t.main(), 0)
+                    fake.login.assert_called_once()
+                    self.assertEqual(fake.Client.return_value.api.call_args.args[2], body)
 
 
 class Digest(Quiet):

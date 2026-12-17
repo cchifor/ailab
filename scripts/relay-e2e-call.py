@@ -1313,6 +1313,45 @@ def session_action(c, installation: str, session: str, action: str, op_id: str, 
     return 0, out
 
 
+def settings_body_ok(body) -> bool:
+    return (isinstance(body, dict) and set(body) == {"graceSeconds", "suspendedCap"}
+            and _nat(body["graceSeconds"]) is not None and body["graceSeconds"] <= 2592000
+            and (body["suspendedCap"] is None or
+                 _nat(body["suspendedCap"]) is not None and body["suspendedCap"] <= 15))
+
+
+def cap_body_ok(body) -> bool:
+    return (isinstance(body, dict) and set(body) == {"seconds"}
+            and _nat(body["seconds"]) is not None and 0 < body["seconds"] <= 9007199254740991)
+
+
+def session_setting_write(c, installation: str, body: dict, until: float | None,
+                          session: str | None = None) -> tuple[int, dict]:
+    """One strict settings/cap POST. These endpoints take NO operationId and offer no replay journal."""
+    op = "session-cap" if session is not None else "session-settings"
+    if not (cap_body_ok(body) if session is not None else settings_body_ok(body)):
+        raise ValueError("invalid session cap or settings")
+    if session is not None and not _uuid(session):
+        raise ValueError("session must be a lowercase UUID")
+    path = f"/api/clusters/sessions/{session}/cap" if session else \
+        f"/api/clusters/environments/{installation}/session-settings"
+    out = {"op": op, "sent": False, "accepted": None}
+    r = _send(c, out, "POST", path, body, until)
+    if r is None:
+        return 1, out
+    st, answer = r
+    out["status"] = st
+    valid = cap_body_ok(answer) if session is not None else settings_body_ok(answer)
+    if st == 200 and valid and answer == body:
+        out.update(accepted=True, **({"seconds": answer["seconds"]} if session else {"settings": answer}))
+        return 0, out
+    if 400 <= st < 500:
+        out.update(accepted=False, error=_refusal(answer, st))
+    else:
+        out["error"] = "no validated acceptance"
+    return 1, out
+
+
 def _agent_row(c, installation: str, worker: str):
     st, agents = c.api("GET", f"/api/clusters/{installation}/agents")
     return st, next((r for r in items(agents) if r.get("workerId") == worker), None)
@@ -1492,7 +1531,7 @@ def remove_agent(c, worker: str, op_id: str, until: float | None) -> tuple[int, 
 
 
 WRITE_OPS = ("add-agent", "stop-agent", "capture-now", "pin", "unpin", "remove-agent", "session-action",
-             "revoke-agent", "slot-access")
+             "revoke-agent", "slot-access", "session-settings", "session-cap")
 
 
 def main() -> int:
@@ -1584,7 +1623,15 @@ def main() -> int:
     s2.add_argument("session")
     s2.add_argument("--action", choices=SESSION_ACTIONS, required=True)
     s2.add_argument("--operation-id", required=True)
-    for parser in (a3, a2, s2):  # slot-access and revoke-agent are close's writes: also bounded (R2)
+    ss = sub.add_parser("session-settings", help="ONE strict installation settings POST (no HTTP read or retry)")
+    ss.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    ss.add_argument("--grace-seconds", type=int, required=True)
+    ss.add_argument("--suspended-cap", required=True)
+    sc = sub.add_parser("session-cap", help="ONE lowering of an owned session's running cap (no retry)")
+    sc.add_argument("cluster", choices=sorted(INSTALLATIONS))
+    sc.add_argument("session")
+    sc.add_argument("--seconds", type=int, required=True)
+    for parser in (a3, a2, s2, ss, sc):  # slot-access and revoke-agent are close's writes: also bounded (R2)
         parser.add_argument("--until", type=int, required=True, metavar="EPOCH",
                             help="the window's (or close's) deadline less its margin")
     for name in ("revise-preview", "revise"):
@@ -1596,6 +1643,16 @@ def main() -> int:
             r.add_argument("--operation-id", required=True)
             r.add_argument("--expect-version", required=True)
     a = p.parse_args()
+    if a.op == "session-settings":
+        try:
+            settings = {"graceSeconds": a.grace_seconds,
+                        "suspendedCap": None if a.suspended_cap == "null" else int(a.suspended_cap)}
+        except ValueError:
+            p.error("--suspended-cap must be 0..15 or null")
+        if not settings_body_ok(settings):
+            p.error("--grace-seconds must be 0..2592000; --suspended-cap must be 0..15 or null")
+    if a.op == "session-cap" and not cap_body_ok({"seconds": a.seconds}):
+        p.error("--seconds must be a positive safe integer")
     if getattr(a, "expect_version", None) is not None and not VERSION_RE.match(a.expect_version):
         p.error("--expect-version must look like 0.22.1")
     if getattr(a, "max_lifetime_s", None) is not None and not 300 <= a.max_lifetime_s <= 604_800:
@@ -1671,6 +1728,10 @@ def main() -> int:
             rc, out = sessions(c, INSTALLATIONS[a.cluster])
         elif a.op == "session-action":
             rc, out = session_action(c, INSTALLATIONS[a.cluster], a.session, a.action, a.operation_id, a.until)
+        elif a.op == "session-settings":
+            rc, out = session_setting_write(c, INSTALLATIONS[a.cluster], settings, a.until)
+        elif a.op == "session-cap":
+            rc, out = session_setting_write(c, INSTALLATIONS[a.cluster], {"seconds": a.seconds}, a.until, a.session)
         elif a.op == "saved-work":
             rc, out = saved_work(c, INSTALLATIONS[a.cluster])
         elif a.op == "download-archive":

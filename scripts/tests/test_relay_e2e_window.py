@@ -2340,12 +2340,15 @@ class TwoAWindow(unittest.TestCase):
                    ("unpin", "ailab-k8s-4", W1, A2, P1), ("remove-agent", "ailab-k8s-4", W1, "--operation-id", OP),
                    ("session-action", "ailab-k8s-4", W1, "--action", "suspend", "--operation-id", OP),
                    ("revoke-agent", "ailab-k8s-4", W1, "--operation-id", OP),
-                   ("slot-access", "ailab-k8s-4", "1", "relay-only", "--operation-id", OP)):
+                   ("slot-access", "ailab-k8s-4", "1", "relay-only", "--operation-id", OP),
+                   ("session-settings", "ailab-k8s-4", "--grace-seconds", "120", "--suspended-cap", "null"),
+                   ("session-cap", "ailab-k8s-4", W1, "--seconds", "1")):
             with mock.patch.object(w.subprocess, "run") as run:
                 rc, out = w.call("u", "pw", *op)
             self.assertEqual((rc, out["sent"], run.called), (2, False, False), op)
         self.assertEqual(set(self.t.WRITE_OPS), {"add-agent", "stop-agent", "capture-now", "pin", "unpin",
-                                                 "remove-agent", "session-action", "revoke-agent", "slot-access"})
+                                                 "remove-agent", "session-action", "revoke-agent", "slot-access",
+                                                 "session-settings", "session-cap"})
 
     def test_add_and_stop_act_only_on_the_bound_installation(self):
         for argv in (("add", "ailab-k8s-3", "--slot", "1"), ("stop", "ailab-k8s-3", W1)):
