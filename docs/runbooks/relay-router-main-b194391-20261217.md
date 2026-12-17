@@ -233,15 +233,23 @@ After the merge:
 3. Watch for 10 minutes: restarts, the log rule, the two run-slot counts, routed traffic on the accounts that were serving, and
    `df /data`.
 
-**Zombies or `CLAUDE_BUSY`: restart the pod, do not roll back.** Both images have this weakness, so a rollback would only cost a
+**Zombies or `CLAUDE_BUSY`: restart the router, do not roll back.** Both images have this weakness, so a rollback would only cost a
 second gap.
 - Zombies stay above 0: some of the 8 run slots are lost until a restart. Claude requests still work. Report it, and restart at a
   quiet time.
 - `CLAUDE_BUSY` **and** zombies: the slots are running out. Restart now.
 - `CLAUDE_BUSY` without zombies: 8 Claude runs were active at once, which is load. Do nothing.
 
-To restart, delete the pod: `kubectl --context admin@ai -n llm-router delete pod <pod>`. Its ReplicaSet starts a new one with the
-same image, after the usual gap. Do not use `rollout restart`: Flux removes its annotation again, which causes a second gap.
+**To restart, change the pod template through Git**, so that the Deployment's `Recreate` strategy stops the old router, waits until it
+is gone, and only then starts the new pod. Two routers must never have `/data` open at the same time.
+1. In a pull request, add `chifor.me/restarted-at: "<the UTC time>"` to the pod template's annotations in `router.yaml`, or
+   change it. The operator merges it through the owner gate. Other providers keep serving meanwhile.
+2. Wait with step 1's block, with `want` set to that time and `restarted-at` in place of `source-commit` in the `jsonpath`. Expect
+   one gap like the one above.
+
+Do not delete the pod: its ReplicaSet starts the replacement at once, while the old router can still be writing to the same
+`/data` for up to 60 s. Do not use `rollout restart` either: it respects `Recreate`, but Flux then removes its annotation, which
+causes a second gap.
 
 **On the day: Claude capacity.** At 2026-12-17T02:00Z four of the five Claude seats were at a weekly or Fable limit, and the
 fifth, claude-5 (63 % of its week used), had just refused a Fable request. The first week to start again is claude-4's, on
@@ -256,7 +264,8 @@ themselves.
 - an attempt on a Claude alias whose `claudeLaunch` names another model than the table above, or a version other than 2.1.283;
 - an alias answering 404 `MODEL_NOT_FOUND`, or `MODEL_NOT_AVAILABLE` on a model that answered before the roll;
 - `GET /admin/v1/usage` or the Status reads failing;
-- routed traffic errors on accounts that were serving before the roll, other than usage limits.
+- routed traffic errors on accounts that were serving before the roll, other than usage limits and `CLAUDE_BUSY` (step 3 has its
+  own answer for that one).
 
 **`journal.rollup_failed`.** Exactly one is expected, and only after an unclean stop: step `interrupted`, logged once as the
 new pod starts, with the floor on the next full hour. Anything else is a failure to investigate before the roll is called
@@ -278,7 +287,9 @@ line, `ROUTER_BACKUP_LABEL` `pre-recovery-20261217`.
    decision.
 2. The operator opens the pull request from that branch and merges it through the owner gate. That needs no further decision by the
    owner, because it only adds a snapshot. It needs 840.4 MiB free on `/data` (1,966 MiB were free on 2026-12-17).
-3. The source commit does not change, so wait for the label instead:
+3. The source commit does not change, so wait for the label instead. Flux can take about 6 minutes to apply this, because its
+   `apps` layer first waits up to 5 minutes for the failed Deployment (`wait: true`, `timeout: 5m`). The block's 9 minutes cover
+   that:
    ```sh
    want=pre-recovery-20261217
    end=$(($(date +%s) + 540))
@@ -313,8 +324,12 @@ Revert this change. That restores:
 - the `chifor.me/source-commit` annotation `cbf55fdbf2f0d25674f7e361917922ddfcb4b665`;
 - the `chifor.me/release` annotation `router-0.1.0-20261216-main-cbf55fd`.
 
-The backup label does not change, so a revert cannot get past a failed snapshot (the section above). After the revert merges, run Rollout step 1's block for the previous commit. Only `want`
-differs, and the deadlines are the same:
+The backup label does not change, so a revert cannot get past a failed snapshot (the section above). **After a recovery, a rollback
+must keep the fresh label**, or the failed snapshot blocks the router again. The prepared revert branch does: merged after the
+recovery branch, it restores the images and annotations and leaves `pre-recovery-20261217` (tested). If the router is down when
+the revert merges, Flux can take about 6 minutes to apply it, as above.
+
+After the revert merges, run Rollout step 1's block for the previous commit. Only `want` differs, and the deadlines are the same:
 ```sh
 want=cbf55fdbf2f0d25674f7e361917922ddfcb4b665
 end=$(($(date +%s) + 540))
