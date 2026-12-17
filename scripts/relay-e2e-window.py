@@ -5262,8 +5262,16 @@ def probe_in_window(op: str, cluster: str, slot: int, interval: int, session=Non
                and r["body"]["slot"] == t.slot_name(win.installation, slot)]
     r = max(records, key=lambda r: r["n"], default=None)
     if r is None:
-        names = [a["name"] for v in read_state()["resumes"].values() for a in v["attempts"]]
-        names += [r["body"].get("name", "") for r in pr2_state()["requests"].values()]
+        try:
+            active = {session_ref(win.installation, s["sessionId"]) for s in candidates_full(win.installation)["rows"]
+                      if s["installationId"] == win.installation and s.get("unsettled") is not False}
+        except (Exception, SystemExit) as e:
+            return pr2_refuse(op, out, f"cannot enumerate active sessions ({failure(e)})")
+        # Retained history spans installations and finished windows. Only live/held sessions' successors and this
+        # window's reserved probe names consume suffixes; a journaled request above always keeps its original name.
+        names = [a["name"] for ref, v in read_state()["resumes"].items() if ref in active for a in v["attempts"]]
+        names += [r["body"].get("name", "") for r in pr2_state()["requests"].values()
+                  if r["installationId"] == win.installation and r["holder"] == win.holder]
         n = max([int(m.group(1)) for name in names if
                  (m := re.fullmatch(rf"pw-web-s{slot:02d}-a([1-9][0-9]?)", name))] or [0]) + 1
         if n > 99:

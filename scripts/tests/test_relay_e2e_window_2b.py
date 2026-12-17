@@ -4896,9 +4896,109 @@ class PR2Cap(TwoB):
 
 
 class PR2Probes(ResumeCase):
-    def probe(self, op="resume-probe", code="session_state_conflict", slot="1"):
+    def probe(self, op="resume-probe", code="session_state_conflict", slot="1", interval="900"):
         args = (S, "--restore-from", W1, "--preview", self.path, "--expect-code", code) if op == "resume-probe" else ()
-        return self.main(op, "ailab-k8s-4", *args, "--slot", slot, "--capture-interval-s", "900")
+        return self.main(op, "ailab-k8s-4", *args, "--slot", slot, "--capture-interval-s", interval)
+
+    def seed_resume_names(self, count, inst=K4, session=S, slot=1):
+        template = State().full_state()["resumes"][REF]["attempts"][0]
+        attempts = []
+        for n in range(1, count + 1):
+            a = copy.deepcopy(template)
+            a.update(n=n, operationId=str(self.w.uuid.uuid4()), name=f"pw-web-s{slot:02d}-a{n}",
+                     holder=bound_holder(time.time() - 600, inst[:8]), status="refused",
+                     firstResponse={"status": 409, "code": "session_state_conflict"}, jobId=None, workerId=None)
+            a["body"].update(operationId=a["operationId"], name=a["name"], sessionId=session,
+                             slot=self.t.slot_name(inst, slot))
+            attempts.append(a)
+        self.w.update_state(lambda d: d["resumes"].__setitem__(self.w.session_ref(inst, session),
+                                                            {"attempts": attempts}))
+
+    def seed_probe_name(self, n, inst=K4, holder=None, status="refused", slot=1):
+        win = self.w.Window(holder or self.holder, "ailab-k8s-4" if inst == K4 else "ailab-k8s-3", inst, self.end)
+        body = dict(operationId=str(self.w.uuid.uuid4()), name=f"pw-web-s{slot:02d}-a{n}", channelId=self.t.CHANNEL,
+                    slot=self.t.slot_name(inst, slot), captureIntervalSeconds=900)
+        r = self.w.once_request(win, "add-capacity-probe", body, expect="slot_busy")
+        return self.w.once_update(r, status=status, sentCount=1, until=time.time() - 600,
+                                 dispatchedAt=time.time() - 700,
+                                 firstResponse={"status": 409, "code": "slot_busy"} if status == "refused" else None,
+                                 httpStatus=409 if status == "refused" else None,
+                                 httpCode="slot_busy" if status == "refused" else None)
+
+    def test_probe_names_ignore_other_installations_and_finished_windows(self):
+        for inst in (K3, K4):
+            for status in ("refused", "uncertain"):
+                with self.subTest(inst=inst, status=status):
+                    self.setUp()
+                    old = bound_holder(time.time() - 600, inst[:8])
+                    self.seed_probe_name(99, inst=inst, holder=old, status=status)
+                    self.answers["add-agent"] = (1, {"sent": True, "status": 409,
+                                                    "error": {"code": "session_state_conflict"}})
+                    self.assertEqual(self.probe(), 0)
+                    self.assertEqual(self.emitted[-1]["name"], "pw-web-s01-a1")
+                    self.assertEqual(len(self.calls), 1)
+
+    def test_probe_names_ignore_foreign_and_finished_session_attempts(self):
+        for inst, snap in ((K3, suspended_snap()), (K4, purged_snap()), (K4, None)):
+            with self.subTest(inst=inst, missing=snap is None):
+                self.setUp()
+                self.seed_resume_names(99, inst=inst, session=S2)
+                self.db.sessions[(inst, S2)] = [as_session(snap, S2, inst=inst) if snap else None]
+                self.answers["add-agent"] = (1, {"sent": True, "status": 409,
+                                                "error": {"code": "session_state_conflict"}})
+                self.assertEqual(self.probe(), 0)
+                self.assertEqual(self.emitted[-1]["name"], "pw-web-s01-a1")
+
+    def test_probe_names_include_live_and_held_session_attempts(self):
+        for snap, window_n in ((running_snap(), 2), (suspended_snap(), 7),
+                               (mutated(purged_snap(), ("session", "carrier"), CAR), 2)):
+            with self.subTest(state=snap["session"]["state"]):
+                self.setUp()
+                self.seed_resume_names(3, session=S2)
+                self.db.sessions[S2] = [as_session(snap, S2)]
+                self.seed_resume_names(99, session=S, slot=2)
+                self.seed_probe_name(window_n)
+                self.seed_probe_name(99, slot=2)
+                self.answers["add-agent"] = (1, {"sent": True, "status": 409,
+                                                "error": {"code": "session_state_conflict"}})
+                self.assertEqual(self.probe(), 0)
+                self.assertEqual(self.emitted[-1]["name"], f"pw-web-s01-a{max(3, window_n) + 1}")
+
+    def test_probe_names_refuse_active_set_exhaustion(self):
+        for source in ("session", "window"):
+            with self.subTest(source=source):
+                self.setUp()
+                if source == "session":
+                    self.seed_resume_names(99)
+                else:
+                    for n in range(1, 100):
+                        self.seed_probe_name(n)
+                before = self.w.read_state()
+                self.assertEqual(self.probe(), 2)
+                self.assertEqual(self.emitted[-1]["error"], "local-refusal")
+                self.assertEqual(self.calls, [])
+                self.assertEqual(self.w.read_state(), before)
+
+    def test_journaled_probe_reuses_name_even_after_active_set_is_exhausted(self):
+        self.answers["add-agent"] = (1, {"sent": True, "status": 409, "error": {"code": "session_state_conflict"}})
+        self.assertEqual(self.probe(), 0)
+        first = self.emitted[-1]
+        self.seed_resume_names(99)
+        self.db.fail["candidates"] = True  # reuse needs no fresh allocation, even if enumeration is unavailable
+        self.assertEqual(self.probe(), 0)
+        self.assertEqual((self.emitted[-1]["name"], self.emitted[-1]["operationId"]),
+                         (first["name"], first["operationId"]))
+        self.assertEqual(self.probe(interval="901"), 2)
+        self.assertEqual(self.probe(code="session_cap_reached"), 2)
+        self.assertEqual(len(self.calls), 1)
+        self.assertEqual(len(self.w.pr2_state()["requests"]), 1)
+
+    def test_probe_names_refuse_when_active_sessions_cannot_be_read(self):
+        self.db.fail["candidates"] = True
+        self.assertEqual(self.probe(), 2)
+        self.assertEqual(self.emitted[-1]["error"], "local-refusal")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.w.pr2_state()["requests"], {})
 
     def test_each_probe_reports_expected_refusal_and_never_resends(self):
         for op, code in (("resume-probe", "session_state_conflict"), ("resume-probe", "session_cap_reached"),
