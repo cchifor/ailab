@@ -217,6 +217,7 @@ class FakeDB:
         self.w, self.sessions, self.links, self.jobs, self.pins = w, {}, {}, [], []
         self.orphans, self.fail, self.reads, self.on_read = [], {}, [], None
         self.settings = {}
+        self.agent_slots = 4
         self.names = {sql: name for name, sql in w.READ_SQL.items()}
         w._TENANTS.clear()
         w.psql_read, w.psql = self.read, self.psql
@@ -282,7 +283,7 @@ class FakeDB:
 
     def q_session_settings(self, p):
         return {"observedAt": T0, "settings": self.settings.get(p["inst"], {"graceSeconds": 604800, "suspendedCap": None}),
-                "defaults": p["inst"] not in self.settings}
+                "defaults": p["inst"] not in self.settings, "slots": self.agent_slots}
 
 
 class Quiet(unittest.TestCase):
@@ -744,7 +745,7 @@ class Sql(Quiet):
                      "cluster_start_jobs", "cluster_session_runs", "cluster_session_operations",
                      "agent_environments", "worker_physical_slots", "agent_git_repositories", "agent_git_pushes",
                      "agent_archive_sessions", "worker_environments", "cluster_session_tenant_settings",
-                     "cluster_session_installation_settings")
+                     "cluster_session_installation_settings", "cluster_slots")
 
     def test_every_statement_is_one_select_without_writes_or_stars_or_secrets(self):
         for name, sql in self.w.READ_SQL.items():
@@ -4469,6 +4470,7 @@ class PR2Settings(TwoB):
         self.assertEqual(self.w.pr2_state()["requests"], {})
 
     def test_boundary_settings_and_explicit_null(self):
+        self.db.agent_slots = 16
         for grace, cap in (("0", "0"), ("2592000", "15"), ("120", "null")):
             self.assertEqual(self.settings(grace=grace, cap=cap), 0)
             self.assertTrue(self.output()["readBack"])
@@ -4482,6 +4484,110 @@ class PR2Settings(TwoB):
             self.assertEqual((out["status"], out["accepted"], out["error"]), (409, False, {"code": code}))
             self.assertFalse(self.w.pr2_state()["settings"][self.holder]["dirty"])
             self.assertNotIn(SECRET, json.dumps(out))
+
+    def test_refused_second_set_preserves_applied_value_for_later_set_and_restore(self):
+        for code in ("invalid_suspended_cap", "durable_start_unavailable"):
+            for action in ("set", "restore"):
+                with self.subTest(code=code, action=action):
+                    self.setUp()
+                    self.assertEqual(self.settings(), 0)
+                    self.answers["session-settings"] = (1, {"sent": True, "status": 409, "error": {"code": code}})
+                    self.assertEqual(self.settings(grace="200"), 1)
+                    saved = self.w.pr2_state()["settings"][self.holder]
+                    self.assertEqual(saved["last"], self.changed)
+                    self.assertTrue(saved["dirty"])
+                    self.answers["session-settings"] = self.store_settings
+                    self.assertEqual(self.settings(action, grace="300"), 0)
+                    self.assertEqual(len(self.calls), 3)
+                    self.assertEqual(self.db.settings[K4], self.original if action == "restore" else
+                                     {"graceSeconds": 300, "suspendedCap": 2})
+
+    def test_lost_second_set_preserves_applied_value_for_restore(self):
+        self.assertEqual(self.settings(), 0)
+        self.answers["session-settings"] = (1, {"sent": None})
+        self.assertEqual(self.settings(grace="200"), 1)
+        r = self.output()["request"]
+        self.assertEqual(self.w.pr2_state()["settings"][self.holder]["last"], self.changed)
+        self.assertEqual(self.settings(grace="300"), 7)
+        self.w.once_update(r, dispatchedAt=time.time() - 10000, until=time.time() - 10000)
+        self.answers["session-settings"] = self.store_settings
+        self.assertEqual(self.settings("restore"), 0)
+        self.assertEqual(len(self.calls), 3)
+        self.assertEqual(self.db.settings[K4], self.original)
+
+    def test_four_slot_installation_refuses_cap_four_before_reserving(self):
+        self.assertEqual(self.settings(cap="4"), 2)
+        self.assertEqual(self.output()["error"], "local-refusal")
+        self.assertEqual(self.calls, [])
+        self.assertEqual(self.w.pr2_state(), {"settings": {}, "requests": {}})
+
+    def test_slot_count_uses_product_agent_and_draining_predicates(self):
+        sql = self.w.READ_SQL["session_settings"]
+        self.assertIn("FROM cluster_slots cs", sql)
+        self.assertIn("cs.installation_id = :'inst'::uuid", sql)
+        self.assertIn("cs.slot_index > 0 AND NOT cs.draining", sql)
+        self.assertNotIn("cs.state", sql)  # disabled slots still count in setSessionGrace
+
+    def test_slot_cap_boundaries_include_zero_and_null(self):
+        for slots in (0, 1, 2, 4, 16):
+            with self.subTest(slots=slots):
+                self.setUp()
+                self.db.agent_slots = slots
+                limit = max(0, slots - 1)
+                self.assertEqual(self.settings(cap=str(limit)), 0)
+                self.assertEqual(self.settings(cap=str(limit + 1)), 2)
+                self.assertEqual(len(self.calls), 1)
+                self.assertEqual(len(self.w.pr2_state()["requests"]), 1)
+                self.assertEqual(self.settings(cap="null"), 0)
+                self.assertEqual(len(self.calls), 2)
+
+    def test_malformed_slot_count_refuses_before_reserving(self):
+        for slots in (None, -1, True, "4", 4.5):
+            with self.subTest(slots=slots):
+                self.db.agent_slots = slots
+                self.assertEqual(self.settings(), 2)
+                self.assertEqual(self.calls, [])
+                self.assertEqual(self.w.pr2_state(), {"settings": {}, "requests": {}})
+
+    def test_slot_bound_is_rechecked_before_dispatch(self):
+        self.w.admin_creds = lambda: (setattr(self.db, "agent_slots", 2), {"username": "a", "password": "x"})[1]
+        self.assertEqual(self.settings(cap="2"), 2)
+        self.assertEqual(self.calls, [])
+        self.assertFalse(self.output()["sent"])
+        r = self.output()["request"]
+        self.assertEqual((r["status"], r["sentCount"]), ("reserved", 0))
+
+    def test_second_set_readback_mismatch_keeps_applied_value(self):
+        self.assertEqual(self.settings(), 0)
+        self.answers["session-settings"] = (0, {"sent": True, "status": 200, "accepted": True})
+        self.assertEqual(self.settings(grace="200"), 1)
+        self.assertEqual(self.output()["error"], "read-back-mismatch")
+        self.assertEqual(self.w.pr2_state()["settings"][self.holder]["last"], self.changed)
+        self.answers["session-settings"] = self.store_settings
+        self.assertEqual(self.settings("restore"), 0)
+        self.assertEqual(self.db.settings[K4], self.original)
+
+    def test_failed_readback_keeps_applied_value_until_later_verification(self):
+        for uncertain in (False, True):
+            with self.subTest(uncertain=uncertain):
+                self.setUp()
+                self.assertEqual(self.settings(), 0)
+                def apply_without_readback(args):
+                    self.assertEqual(self.w.pr2_state()["settings"][self.holder]["last"], self.changed)
+                    result = self.store_settings(args)
+                    self.db.fail["session_settings"] = True
+                    return (1, {"sent": None}) if uncertain else result
+                self.answers["session-settings"] = apply_without_readback
+                self.assertEqual(self.settings(grace="200"), 1)
+                self.assertEqual(self.output()["error"], "read-back-failed")
+                self.assertEqual(self.w.pr2_state()["settings"][self.holder]["last"], self.changed)
+                r = self.output()["request"]
+                self.w.once_update(r, dispatchedAt=time.time() - 10000, until=time.time() - 10000)
+                self.db.fail.clear()
+                self.answers["session-settings"] = self.store_settings
+                self.assertEqual(self.settings("restore"), 0)
+                self.assertEqual(self.db.settings[K4], self.original)
+                self.assertEqual(len(self.calls), 3)
 
     def test_readback_mismatch_is_not_success_and_is_left_for_restore(self):
         self.answers["session-settings"] = (0, {"sent": True, "status": 200, "accepted": True})
@@ -4557,6 +4663,81 @@ class PR2Settings(TwoB):
         self.assertEqual((out["sent"], out["accepted"], out["restored"], out["outcome"]),
                          (False, None, True, "restored-by-read"))
         self.assertEqual(len(self.calls), 2)
+
+    def test_reconciled_restore_allows_sets_in_same_and_new_window(self):
+        for new_window in (False, True):
+            with self.subTest(new_window=new_window):
+                self.setUp()
+                self.assertEqual(self.settings(), 0)
+                def uncertain(args):
+                    self.store_settings(args)
+                    return 1, {"sent": None}
+                self.answers["session-settings"] = uncertain
+                self.assertEqual(self.settings("restore"), 1)
+                r = self.output()["request"]
+                self.w.once_update(r, dispatchedAt=time.time() - 10000, until=time.time() - 10000)
+                self.assertEqual(self.settings("restore"), 0)
+                recovered = self.w.pr2_state()["requests"][r["operationId"]]
+                self.assertEqual(recovered["status"], "reconciled")
+                self.assertIsNone(recovered["firstResponse"])
+                self.assertIsNotNone(recovered["settledAt"])
+                self.assertIsNone(self.output()["accepted"])
+                self.assertEqual(self.settings("restore"), 0)
+                self.assertEqual(len(self.calls), 2)
+                if new_window:
+                    self.end += 60
+                    self.holder = bound_holder(self.end + self.w.CLEANUP_S)
+                    self.lease = FakeLease(self.holder, self.end + 30)
+                self.answers["session-settings"] = self.store_settings
+                self.assertEqual(self.settings(), 0)
+                self.assertEqual(len(self.calls), 3)
+                self.assertNotEqual(self.output()["operationId"], r["operationId"])
+                self.assertEqual(self.w.pr2_state()["requests"][r["operationId"]], recovered)
+
+    def test_uncertain_restore_requires_verified_originals_and_sender_expiry(self):
+        self.assertEqual(self.settings(), 0)
+        self.answers["session-settings"] = (1, {"sent": None})
+        self.assertEqual(self.settings("restore"), 1)
+        r = self.output()["request"]
+        self.w.once_update(r, dispatchedAt=time.time() - 10000)
+        self.assertEqual(self.settings("restore"), 7)  # --until plus the late-send margin has not elapsed
+        self.w.once_update(r, until=time.time() - 10000)
+        self.assertEqual(self.settings("restore"), 1)  # original values have not been restored
+        self.db.fail["session_settings"] = True
+        self.assertEqual(self.settings("restore"), 2)
+        self.db.fail.clear()
+        self.assertEqual(self.w.pr2_state()["requests"][r["operationId"]]["status"], "uncertain")
+        self.assertTrue(self.w.pr2_state()["settings"][self.holder]["dirty"])
+        self.db.settings[K4] = self.original
+        self.assertEqual(self.settings("restore"), 0)
+        self.assertEqual(len(self.calls), 2)
+        recovered = self.w.pr2_state()["requests"][r["operationId"]]
+        for changes in ({"settledAt": None}, {"firstResponse": {"accepted": True, "status": 200}},
+                        {"kind": "session-settings-set"}, {"sentCount": 0, "until": None, "dispatchedAt": None}):
+            with self.subTest(changes=changes):
+                with self.assertRaises(SystemExit):
+                    self.w.once_update(recovered, **changes)
+                self.assertEqual(self.w.pr2_state()["requests"][r["operationId"]], recovered)
+
+    def test_new_window_can_reconcile_uncertain_restore_and_then_set(self):
+        self.assertEqual(self.settings(), 0)
+        def uncertain(args):
+            self.store_settings(args)
+            return 1, {"sent": None}
+        self.answers["session-settings"] = uncertain
+        self.assertEqual(self.settings("restore"), 1)
+        r = self.output()["request"]
+        self.w.once_update(r, dispatchedAt=time.time() - 10000, until=time.time() - 10000)
+        old = self.holder
+        self.end += 60
+        self.holder = bound_holder(self.end + self.w.CLEANUP_S)
+        self.lease = FakeLease(self.holder, self.end + 30)
+        self.assertEqual(self.settings("restore"), 0)
+        self.assertFalse(self.w.pr2_state()["settings"][old]["dirty"])
+        self.assertEqual(self.w.pr2_state()["settings"][old]["last"], self.original)
+        self.answers["session-settings"] = self.store_settings
+        self.assertEqual(self.settings(), 0)
+        self.assertEqual(len(self.calls), 3)
 
     def test_new_window_can_restore_leftovers_without_replacing_the_original(self):
         self.assertEqual(self.settings(), 0)

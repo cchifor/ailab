@@ -1184,7 +1184,7 @@ def _dispatch_ok(r: dict) -> bool:
     Stop can be in the journal), and a Delete whose session someone else purged (supersede settles it, with no answer).
     Uncertain and `lost` are the opposite of an answer: only a record without one becomes either (proven_lost), and only a
     `lost` one lets a new id be used. An attempt alone can be lost unsent (replaced), and one that a start job reopened
-    keeps its earlier first response."""
+    keeps its earlier first response. A reconciled settings restore proves the final value, never HTTP acceptance."""
     sent, first, request = r["sentCount"] > 0, r["firstResponse"] or {}, "kind" in r
     if not (_opt(_num, r["until"]) and _opt(_num, r["dispatchedAt"])
             and (r["until"] is not None) == (r["dispatchedAt"] is not None) == sent) or "status" in first and not sent:
@@ -1192,6 +1192,7 @@ def _dispatch_ok(r: dict) -> bool:
     applied = "accepted" in first if request else bool(first)  # accepted; an attempt's ready and failed, which follow it
     return {"reserved": not sent and not first, "uncertain": sent and not first, "refused": "code" in first,
             "lost": not first if sent else "unsent" in first and not request,
+            "reconciled": sent and not first and r.get("kind") == "session-settings-restore" and _num(r["settledAt"]),
             "settled": applied or not first and r.get("kind") == "delete"}.get(r["status"], applied)
 
 
@@ -3499,6 +3500,8 @@ READ_SQL["worker_link"] = (
 READ_SQL["session_settings"] = (
     "SELECT json_build_object('observedAt', " + _ts("clock_timestamp()") + ", 'settings', "
     "json_build_object('graceSeconds', coalesce(s.grace_seconds,604800), 'suspendedCap', s.suspended_cap), "
+    "'slots', (SELECT count(*) FROM cluster_slots cs WHERE cs.tenant_id = " + _T + " AND "
+    "cs.installation_id = :'inst'::uuid AND cs.slot_index > 0 AND NOT cs.draining), "
     "'defaults', s.installation_id IS NULL)::text FROM (SELECT 1) seed LEFT JOIN "
     "cluster_session_installation_settings s ON s.tenant_id = " + _T + " AND s.installation_id = :'inst'::uuid")
 
@@ -4838,7 +4841,7 @@ def once_ok(key, r) -> bool:
             and r["kind"] in ONCE_KINDS and _full(HOLDER_RE, r["holder"])
             and r["installationId"] == INSTALLATIONS.get(holder_cluster(r["holder"]))
             and _opt(_uuid_s, r["sessionId"]) and _num(r["createdAt"]) and r["sentCount"] in (0, 1)
-            and type(r["sentCount"]) is int and r["status"] in ("reserved", "uncertain", "accepted", "refused")
+            and type(r["sentCount"]) is int and r["status"] in ("reserved", "uncertain", "accepted", "refused", "reconciled")
             and _first_ok(r["firstResponse"]) and _opt(_num, r["settledAt"])
             and _opt(lambda x: _nat0(x) and 100 <= x <= 599, r["httpStatus"])
             and _opt(lambda x: isinstance(x, str) and x in call_tools().HUB_CODES | {"unknown"}, r["httpCode"])
@@ -5027,11 +5030,19 @@ def pr2_refuse(op: str, out: dict, why: str, rc: int = 2) -> int:
 
 def settings_read(installation: str) -> dict:
     d = db_read("session_settings", installation)
-    if not (isinstance(d, dict) and set(d) == {"settings", "defaults", "observedAt"}
+    if not (isinstance(d, dict) and set(d) == {"settings", "defaults", "observedAt", "slots"}
             and call_tools().settings_body_ok(d["settings"]) and type(d["defaults"]) is bool
-            and _iso(d["observedAt"]) and (not d["defaults"] or d["settings"] == DEFAULT_SETTINGS)):
+            and _nat0(d["slots"]) and _iso(d["observedAt"])
+            and (not d["defaults"] or d["settings"] == DEFAULT_SETTINGS)):
         raise ValueError("malformed settings snapshot")
     return d
+
+
+def settings_cap_refusal(body: dict, snapshot: dict) -> str | None:
+    limit = max(0, snapshot["slots"] - 1)
+    if body["suspendedCap"] is not None and body["suspendedCap"] > limit:
+        return f"--suspended-cap must be at most {limit} for this installation ({snapshot['slots']} non-draining agent slots)"
+    return None
 
 
 def session_settings_in_window(action: str, cluster: str, grace=None, cap=None) -> int:
@@ -5054,6 +5065,8 @@ def session_settings_in_window(action: str, cluster: str, grace=None, cap=None) 
         out.update(done=True, readBack=True, outcome="read")
         emit_op(op, out)
         return 0
+    if action == "set" and (why := settings_cap_refusal(body, before)):
+        return pr2_refuse(op, out, why)
     state = pr2_state()
     owner = win.holder
     pending = [h for h, s in state["settings"].items() if s["installationId"] == win.installation and s["dirty"]]
@@ -5075,31 +5088,45 @@ def session_settings_in_window(action: str, cluster: str, grace=None, cap=None) 
     records = [r for r in state["requests"].values() if r["installationId"] == win.installation
                and r["kind"].startswith("session-settings-")]
     last = max(records, key=lambda r: r["n"], default=None)
-    if last and last["status"] == "uncertain":
+    if last and last["status"] in ("accepted", "uncertain") and before["settings"] == last["body"]:
+        # A previous read-back may have failed (or the process died). This read verifies its pending body;
+        # it does not prove HTTP acceptance or permit replacing an uncertain send.
+        saved["last"] = before["settings"]
+        pr2_update(lambda d: d["settings"][owner].update(last=saved["last"]))
+    if last and last["status"] in ("uncertain", "reconciled"):
         # A restore is a compensating write, only after the earlier sender cannot send again and the value agrees.
-        active = sender_may_run(last) or time.time() <= last["until"] + LOST_AFTER_S
+        active = last["status"] == "uncertain" and (sender_may_run(last) or time.time() <= last["until"] + LOST_AFTER_S)
         if action == "restore" and last["kind"] == kind and not active and before["settings"] == body:
-            pr2_update(lambda d: d["settings"][owner].update(dirty=False))
+            def reconcile(d):
+                rec = d["requests"][last["operationId"]]
+                rec.update(status="reconciled", settledAt=rec["settledAt"] or time.time())
+                d["settings"][owner].update(last=body, dirty=False)
+                return dict(rec)
+            last = pr2_update(reconcile)
             out.update(operationId=last["operationId"], request=last, readBack=True, restored=True, done=True,
                        outcome="restored-by-read")  # final state proved; HTTP acceptance is still unknown
             emit_op(op, out)
             return 0
-        if action != "restore" or last["kind"] == kind or active:
+        if last["status"] == "uncertain" and (action != "restore" or last["kind"] == kind or active):
             out.update(operationId=last["operationId"], request=last, outcome="uncertain", error="earlier-send-uncertain")
             emit_op(op, out)
             return 7 if active else 1
     if before["settings"] not in (saved["original"], saved["last"]):
         return pr2_refuse(op, out, "settings changed outside this window: refusing to overwrite them")
+    if why := settings_cap_refusal(body, before):
+        return pr2_refuse(op, out, why)
     r = last if last and last["holder"] == win.holder and last["kind"] == kind and last["body"] == body else None
     if r is None:
         r = once_request(win, kind, body)
-    def mark(d):
-        d["settings"][owner].update(last=body, dirty=True)  # before dispatch, including a crash
-    pr2_update(mark)
+    # Persist cleanup responsibility before dispatch, including a crash. The request keeps the pending body;
+    # settings.last remains the last value verified by a database read, even if this write is refused or lost.
+    pr2_update(lambda d: d["settings"][owner].update(dirty=True))
     # The timestamp necessarily changes between snapshots; compare only the stored settings and row/default status.
     def unchanged():
         fresh = settings_read(win.installation)
-        return None if all(fresh[k] == before[k] for k in ("settings", "defaults")) else "settings changed before the write"
+        if any(fresh[k] != before[k] for k in ("settings", "defaults")):
+            return "settings changed before the write"
+        return settings_cap_refusal(body, fresh)
     args = (op, cluster, "--grace-seconds", str(body["graceSeconds"]), "--suspended-cap",
             "null" if body["suspendedCap"] is None else str(body["suspendedCap"]))
     r, rc = once_send(win, r, args, unchanged, out)
@@ -5109,7 +5136,11 @@ def session_settings_in_window(action: str, cluster: str, grace=None, cap=None) 
         out.update(observedAt=after["observedAt"], settings=after["settings"], defaults=after["defaults"],
                    readBack=after["settings"] == body)
         clean = after["settings"] == saved["original"] and r["status"] != "uncertain"
-        pr2_update(lambda d: d["settings"][owner].update(dirty=not clean))
+        def verified(d):
+            d["settings"][owner]["dirty"] = not clean
+            if out["readBack"] and r["status"] in ("accepted", "uncertain"):
+                d["settings"][owner]["last"] = body
+        pr2_update(verified)
         out["restored"] = clean
     except (Exception, SystemExit) as e:
         log(f"settings read-back failed ({failure(e)})")
@@ -5438,7 +5469,8 @@ def main(argv: list[str]) -> int:
     ss = sub.add_parser("session-settings", help="read, change or restore installation session settings",
                         description="Read the database's settings and defaults flag. Set saves originals on first use; "
                         "set/restore send once and read back. Restore before close (leftovers make close exit 1). "
-                        "Uncertain writes are never resent; restore can recover an earlier window's originals.")
+                        "Uncertain writes are never resent; restore can recover an earlier window's originals. "
+                        "Verified restore recovery allows later sets without claiming HTTP acceptance.")
     ss_sub = ss.add_subparsers(dest="settings_action", required=True)
     for action in ("get", "set", "restore"):
         sp = ss_sub.add_parser(action, help={"get": "read only: current settings and whether the row is absent",
@@ -5446,7 +5478,8 @@ def main(argv: list[str]) -> int:
         sp.add_argument("cluster", choices=sorted(INSTALLATIONS), metavar="ENV")
         if action == "set":
             sp.add_argument("--grace-seconds", type=int, required=True, metavar="N", help="0..2592000; future suspensions")
-            sp.add_argument("--suspended-cap", required=True, metavar="N|null", help="0..15 or null; hub also checks slots minus one")
+            sp.add_argument("--suspended-cap", required=True, metavar="N|null",
+                            help="0..15 or null; checked locally against max(0, non-draining agent slots minus one)")
     sc = sub.add_parser("session-cap", help="lower one owned session's cumulative running cap; read back",
                         description="Send one cap-lowering request for a wholly-owned session; rc 0 only after database "
                         "read-back matches. An uncertain request is never resent or replaced.")
