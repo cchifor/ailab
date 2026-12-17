@@ -62,6 +62,19 @@ tests:
         exp_alerts: []
 
   - interval: 1m
+    name: ICMP drops do not fire (2026-12-17, the series as recorded - no source label, six packets at a time)
+    input_series:
+      - series: 'hubble_drop_total{reason="POLICY_DENIED", protocol="ICMPv4", destination="edge/edge-proxy-296w8"}'
+        values: "_x2 6+0x8 12+0x15"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: EdgeDirectCallerDropped
+        exp_alerts: []
+      - eval_time: 13m
+        alertname: EdgeDirectCallerDropped
+        exp_alerts: []
+
+  - interval: 1m
     name: a scrape target down for 15m fires; a healthy one does not
     input_series:
       - series: 'up{job="hubble-metrics", instance="192.168.0.41:9965"}'

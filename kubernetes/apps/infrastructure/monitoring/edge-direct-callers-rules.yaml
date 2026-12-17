@@ -25,15 +25,17 @@ spec:
         # increase() ignores a series' first sample, so the second arm catches a series that is NEW in the last
         # 10m (its first drops); the first arm catches drops on a series that already existed. Either way it
         # fires within a scrape of the drop, and resolves 10m after the drops stop.
+        # Not ICMP: a ping or an ICMP error towards the pod is no refused call. On 2026-12-17 six ICMPv4 packets with
+        # no source label fired this twice (05:33Z, 08:28Z), with an empty caller name.
         - alert: EdgeDirectCallerDropped
           expr: |
             sum by (source) (
-              increase(hubble_drop_total{reason="POLICY_DENIED", destination=~"edge/edge-proxy-.+"}[10m])
+              increase(hubble_drop_total{reason="POLICY_DENIED", protocol!~"ICMP.*", destination=~"edge/edge-proxy-.+"}[10m])
             ) > 0
             or
             sum by (source) (
-              hubble_drop_total{reason="POLICY_DENIED", destination=~"edge/edge-proxy-.+"}
-                unless hubble_drop_total{reason="POLICY_DENIED", destination=~"edge/edge-proxy-.+"} offset 10m
+              hubble_drop_total{reason="POLICY_DENIED", protocol!~"ICMP.*", destination=~"edge/edge-proxy-.+"}
+                unless hubble_drop_total{reason="POLICY_DENIED", protocol!~"ICMP.*", destination=~"edge/edge-proxy-.+"} offset 10m
             ) > 0
           labels: { severity: warning }
           annotations:
