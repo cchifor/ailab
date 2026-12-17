@@ -4502,6 +4502,32 @@ class PR2Settings(TwoB):
                     self.assertEqual(self.db.settings[K4], self.original if action == "restore" else
                                      {"graceSeconds": 300, "suspendedCap": 2})
 
+    def test_refused_settings_retry_uses_fresh_operation_and_preserves_refusal(self):
+        for action in ("set", "restore"):
+            for code in ("durable_start_unavailable", "invalid_suspended_cap"):
+                with self.subTest(action=action, code=code):
+                    self.setUp()
+                    self.assertEqual(self.settings(), 0)
+                    self.answers["session-settings"] = (1, {"sent": True, "status": 409, "error": {"code": code}})
+                    self.assertEqual(self.settings(action, grace="200"), 1)
+                    refused = self.output()["request"]
+                    self.assertEqual((refused["status"], refused["sentCount"]), ("refused", 1))
+                    self.assertEqual(self.db.settings[K4], self.changed)
+                    self.answers["session-settings"] = self.store_settings
+                    self.assertEqual(self.settings(action, grace="200"), 0)
+                    retried = self.output()["request"]
+                    self.assertNotEqual(retried["operationId"], refused["operationId"])
+                    self.assertGreater(retried["n"], refused["n"])
+                    self.assertEqual(retried["body"], refused["body"])
+                    self.assertEqual((retried["status"], retried["sentCount"]), ("accepted", 1))
+                    self.assertEqual(self.w.pr2_state()["requests"][refused["operationId"]], refused)
+                    self.assertEqual(len(self.calls), 3)
+                    expected = self.original if action == "restore" else {"graceSeconds": 200, "suspendedCap": 2}
+                    self.assertEqual(self.db.settings[K4], expected)
+                    self.assertEqual(self.w.pr2_state()["settings"][self.holder]["dirty"], action == "set")
+                    self.assertEqual(self.settings(action, grace="200"), 0)
+                    self.assertEqual(len(self.calls), 3)  # the accepted retry is still never resent
+
     def test_lost_second_set_preserves_applied_value_for_restore(self):
         self.assertEqual(self.settings(), 0)
         self.answers["session-settings"] = (1, {"sent": None})
@@ -4556,6 +4582,58 @@ class PR2Settings(TwoB):
         self.assertFalse(self.output()["sent"])
         r = self.output()["request"]
         self.assertEqual((r["status"], r["sentCount"]), ("reserved", 0))
+
+    def test_set_refuses_unrestorable_original_until_slots_return(self):
+        for previously_changed in (False, True):
+            with self.subTest(previously_changed=previously_changed):
+                self.setUp()
+                self.original = {"graceSeconds": 604800, "suspendedCap": 3}
+                self.db.settings[K4] = self.original
+                if previously_changed:
+                    self.assertEqual(self.settings(cap="1"), 0)
+                else:
+                    self.assertEqual(self.settings("get"), 0)
+                self.db.agent_slots = 2
+                before = self.w.pr2_state()
+                applied = copy.deepcopy(self.db.settings[K4])
+                for cap in ("1", "null"):
+                    with redirect_stderr(io.StringIO()) as err:
+                        self.assertEqual(self.settings(grace="200", cap=cap), 2)
+                    self.assertIn("recorded original", err.getvalue())
+                    self.assertIn("suspendedCap 3", err.getvalue())
+                    self.assertIn("2 non-draining agent slots", err.getvalue())
+                    self.assertIn("restore is impossible until slots return", err.getvalue())
+                    self.assertIn("do not change settings now", err.getvalue())
+                    self.assertEqual(self.output()["error"], "local-refusal")
+                    self.assertFalse(self.output()["sent"])
+                    self.assertEqual(self.db.settings[K4], applied)
+                    self.assertEqual(self.w.pr2_state()["requests"], before["requests"])
+                    self.assertEqual(len(self.calls), int(previously_changed))
+                saved = self.w.pr2_state()["settings"][self.holder]
+                self.assertEqual(saved["original"], self.original)
+                self.assertEqual(saved["dirty"], previously_changed)
+                self.db.agent_slots = 4
+                self.assertEqual(self.settings(grace="200", cap="1"), 0)
+                self.assertEqual(self.settings("restore"), 0)
+                self.assertEqual(self.db.settings[K4], self.original)
+                self.assertFalse(self.w.pr2_state()["settings"][self.holder]["dirty"])
+
+    def test_original_restorability_is_rechecked_before_dispatch(self):
+        self.original = {"graceSeconds": 604800, "suspendedCap": 3}
+        self.db.settings[K4] = self.original
+        self.assertEqual(self.settings(cap="1"), 0)
+        self.w.admin_creds = lambda: (setattr(self.db, "agent_slots", 2), {"username": "a", "password": "x"})[1]
+        with redirect_stderr(io.StringIO()) as err:
+            self.assertEqual(self.settings(grace="200", cap="1"), 2)
+        self.assertIn("restore is impossible until slots return", err.getvalue())
+        self.assertEqual(len(self.calls), 1)
+        self.assertFalse(self.output()["sent"])
+        r = self.output()["request"]
+        self.assertEqual((r["status"], r["sentCount"]), ("reserved", 0))
+        self.assertEqual(self.db.settings[K4], {"graceSeconds": 120, "suspendedCap": 1})
+        saved = self.w.pr2_state()["settings"][self.holder]
+        self.assertEqual(saved["original"], self.original)
+        self.assertTrue(saved["dirty"])
 
     def test_second_set_readback_mismatch_keeps_applied_value(self):
         self.assertEqual(self.settings(), 0)

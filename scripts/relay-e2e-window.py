@@ -5045,6 +5045,14 @@ def settings_cap_refusal(body: dict, snapshot: dict) -> str | None:
     return None
 
 
+def settings_original_refusal(original: dict, snapshot: dict) -> str | None:
+    if settings_cap_refusal(original, snapshot):
+        return (f"recorded original suspendedCap {original['suspendedCap']} cannot be restored with "
+                f"{snapshot['slots']} non-draining agent slots; restore is impossible until slots return, "
+                "so do not change settings now")
+    return None
+
+
 def session_settings_in_window(action: str, cluster: str, grace=None, cap=None) -> int:
     win = bound_window()
     if win is None:
@@ -5115,7 +5123,11 @@ def session_settings_in_window(action: str, cluster: str, grace=None, cap=None) 
         return pr2_refuse(op, out, "settings changed outside this window: refusing to overwrite them")
     if why := settings_cap_refusal(body, before):
         return pr2_refuse(op, out, why)
-    r = last if last and last["holder"] == win.holder and last["kind"] == kind and last["body"] == body else None
+    if action == "set" and (why := settings_original_refusal(saved["original"], before)):
+        return pr2_refuse(op, out, why)
+    # A definite refusal applied nothing: retry with a fresh operation, preserving the refused record.
+    r = last if (last and last["status"] != "refused" and last["holder"] == win.holder
+                 and last["kind"] == kind and last["body"] == body) else None
     if r is None:
         r = once_request(win, kind, body)
     # Persist cleanup responsibility before dispatch, including a crash. The request keeps the pending body;
@@ -5126,6 +5138,8 @@ def session_settings_in_window(action: str, cluster: str, grace=None, cap=None) 
         fresh = settings_read(win.installation)
         if any(fresh[k] != before[k] for k in ("settings", "defaults")):
             return "settings changed before the write"
+        if action == "set" and (why := settings_original_refusal(saved["original"], fresh)):
+            return why
         return settings_cap_refusal(body, fresh)
     args = (op, cluster, "--grace-seconds", str(body["graceSeconds"]), "--suspended-cap",
             "null" if body["suspendedCap"] is None else str(body["suspendedCap"]))
