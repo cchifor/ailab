@@ -123,10 +123,11 @@ COMMIT;
 EOF
 ```
 
-- **`read` is 0 and `key_last_used` is old or empty:** the agent stopped reading its inbox, or never started, so its senders are talking to nobody.
+- **`kind` is `key`, `read` is 0 and `key_last_used` is old or empty:** the agent stopped reading its inbox, or never started, so its senders are talking to nobody.
   Prompt it in its own terminal; a bus message will not reach it. If the agent is gone for good, ask the owner whether
   to revoke its key: the messages of a revoked key stop counting at once.
-- **`kind` is `holder`:** a session on a Relay holder, which acknowledges without a key, so `key_last_used` means nothing.
+- **`kind` is `holder`:** a session on a Relay holder. It has no key, so `key_last_used` means nothing: look at the
+  session in the console instead, and revoke nothing.
 - **`read` equals `open`:** it reads but does not acknowledge. Ask it to acknowledge what it has handled.
 - Nobody can acknowledge for another agent. Unacknowledged messages stop counting when they expire, 7 days after sending.
 
