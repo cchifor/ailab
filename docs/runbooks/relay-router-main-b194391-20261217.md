@@ -153,7 +153,7 @@ lines are exported (`packages/plugins/telemetry/plugin-logs.ts`).
 - The stand-in caused it by answering instantly. With answers after 100 ms or more, none of 36 runs left a zombie. The runs above
   waited 500 ms.
 - Production does not show it: after 10 hours of real traffic on the live image, at 2026-12-17T02:24Z, there were 0 zombies and no
-  `CLAUDE_BUSY`. The post-roll check prints the zombie count.
+  `CLAUDE_BUSY`. Rollout steps 2 and 3 check both, and say what to do.
 - The fix belongs in llm-router (count a group of zombies as gone, or collect them) or in this Deployment (a process 1 that
   collects them). It is not part of this change.
 
@@ -168,7 +168,18 @@ router fault (502). Activity shows an administrator which Claude version and mod
 
 The operator tells the four dev workers, merges through the owner gate and announces the roll. Shortly before the merge, save
 the state to compare with: the configuration revision, the floor (`raw_floor` of the `account` row in `status_coverage`), and the
-five seats' usage readings. Then:
+five seats' usage readings.
+
+**Then verify the kept snapshot, while the old router still serves.** The new pod's init container runs the same check after the
+old pod has stopped, and a failure there leaves no router running. The snapshot exists, so the helper only reads it:
+```sh
+kubectl --context admin@ai -n llm-router exec deploy/llm-router -c router -- sh -c \
+  'test -f /data/backups/pre-covered-stats-20261216/COMPLETE && ROUTER_BACKUP_LABEL=pre-covered-stats-20261216 node /app/deploy/backup-router.mjs'
+```
+It must print `Previously completed router backup verified` and exit 0, as it did in production on 2026-12-17 at 02:38Z (2 s).
+**Otherwise do not merge.** Put a fresh label in this pull request first, as under "The kept snapshot fails its check" below.
+
+After the merge:
 1. Flux reconciles and rolls the router. **First wait until the Deployment carries this change.** Until Flux applies it,
    `rollout status` reports deploy 7's finished rollout as a success. The block is deploy 7's, with this commit: it polls the
    pod template's `chifor.me/source-commit` against a wall-clock deadline, checks it once more after the loop, and runs
@@ -212,8 +223,25 @@ five seats' usage readings. Then:
    - `claude-fable-9-9` on `pool-claude`: 400 `MODEL_NOT_SUPPORTED`, no attempt, no seat and so no Claude process;
    - the usage readings of `claude` to `claude-5`: the same reading shows the same windows, a newer one still has the weekly
      window, and no probe has failed;
-   - the served bundle contains `claudeOverrideError`.
-3. Watch for 10 minutes: restarts, the log rule, routed traffic on the accounts that were serving, and `df /data`.
+   - the served bundle contains `claudeOverrideError`;
+   - **Claude run slots**: no zombie process in the pod and no `CLAUDE_BUSY` in its log ("Found while staging" above). Both
+     commands must print 0:
+     ```sh
+     kubectl --context admin@ai -n llm-router exec deploy/llm-router -c router -- sh -c 'cat /proc/[0-9]*/stat 2>/dev/null | grep -c ") Z "; true'
+     kubectl --context admin@ai -n llm-router logs deploy/llm-router -c router | grep -c CLAUDE_BUSY
+     ```
+3. Watch for 10 minutes: restarts, the log rule, the two run-slot counts, routed traffic on the accounts that were serving, and
+   `df /data`.
+
+**Zombies or `CLAUDE_BUSY`: restart the pod, do not roll back.** Both images have this weakness, so a rollback would only cost a
+second gap.
+- Zombies stay above 0: some of the 8 run slots are lost until a restart. Claude requests still work. Report it, and restart at a
+  quiet time.
+- `CLAUDE_BUSY` **and** zombies: the slots are running out. Restart now.
+- `CLAUDE_BUSY` without zombies: 8 Claude runs were active at once, which is load. Do nothing.
+
+To restart, delete the pod: `kubectl --context admin@ai -n llm-router delete pod <pod>`. Its ReplicaSet starts a new one with the
+same image, after the usual gap. Do not use `rollout restart`: Flux removes its annotation again, which causes a second gap.
 
 **On the day: Claude capacity.** At 2026-12-17T02:00Z four of the five Claude seats were at a weekly or Fable limit, and the
 fifth, claude-5 (63 % of its week used), had just refused a Fable request. The first week to start again is claude-4's, on
@@ -221,8 +249,8 @@ fifth, claude-5 (63 % of its week used), had just refused a Fable request. The f
 themselves.
 
 **Rollback triggers.** Roll back (below) on any one of these:
-- the init container fails, the router container restarts before its first `/ready`, fewer than 57 plugins are active, or
-  any plugin is `failed` or `pending`;
+- the init container fails **for any reason other than the kept snapshot** (next section), the router container restarts before
+  its first `/ready`, fewer than 57 plugins are active, or any plugin is `failed` or `pending`;
 - a `*.failed` storage line (`journal.rollup_failed` has its own rule below) or a journal write error; routes without
   `trackingSince`; a configuration change after the start that is not the router's own `account.health_changed`;
 - an attempt on a Claude alias whose `claudeLaunch` names another model than the table above, or a version other than 2.1.283;
@@ -234,6 +262,49 @@ themselves.
 new pod starts, with the floor on the next full hour. Anything else is a failure to investigate before the roll is called
 done: a second one, `interrupted` after a clean stop, or any other step. Stop and report it with its step and time.
 
+## The kept snapshot fails its check
+
+**A rollback does not help here.** Both images run the same helper on the same label, so the previous image fails on the same
+snapshot, and no router runs. Read the init log first:
+`kubectl --context admin@ai -n llm-router logs <pod> -c backup-before-inference-sessions`. It is this case when the log shows one of:
+- `Backup checksum mismatch`, `Backup integrity check failed`, `Invalid backup manifest`, `Invalid backup filename`, or a JSON
+  `SyntaxError` (a damaged `COMPLETE`);
+- `ENOTEMPTY` on `/data/backups/pre-covered-stats-20261216`: `COMPLETE` or one of the files is missing.
+
+**The recovery is a fresh label.** The helper then takes a new snapshot of the database that the old pod closed, next to the
+failed one, which it does not open. The branch `recover/llm-router-b194391-label` is prepared: this pull request's head plus one
+line, `ROUTER_BACKUP_LABEL` `pre-recovery-20261217`.
+1. Leave the failed snapshot as it is: do not delete, repair or rename it. It is evidence, and what happens to it is the owner's
+   decision.
+2. The operator opens the pull request from that branch and merges it through the owner gate. That needs no further decision by the
+   owner, because it only adds a snapshot. It needs 840.4 MiB free on `/data` (1,966 MiB were free on 2026-12-17).
+3. The source commit does not change, so wait for the label instead:
+   ```sh
+   want=pre-recovery-20261217
+   end=$(($(date +%s) + 540))
+   pinned() {
+     [ "$(timeout 15 kubectl --context admin@ai -n llm-router --request-timeout=10s get deploy llm-router \
+       -o jsonpath='{.spec.template.spec.initContainers[0].env[?(@.name=="ROUTER_BACKUP_LABEL")].value}')" = "$want" ]
+   }
+   while [ "$(date +%s)" -lt "$end" ]; do pinned && break; sleep 10; done
+   if pinned; then
+     timeout 330 kubectl --context admin@ai -n llm-router --request-timeout=310s rollout status deploy/llm-router --timeout=300s
+   else
+     echo "TIMEOUT: in 10 minutes the Deployment did not carry $want, or the API server did not answer"; false
+   fi
+   ```
+4. Then go on with Rollout step 2. The init log reads `Router SQLite backup and associated files verified: pre-recovery-20261217`.
+   Tell the owner about the failed snapshot.
+
+**If the fresh snapshot fails too, stop.** `Insufficient backup space` means that space must be freed. An integrity failure of a
+fresh copy means that the live database itself may be damaged. Do not try a third label, and do not remove the init container:
+keep everything as it is, and ask the owner, with the init log. A restore, a deletion and a start without a backup are the owner's
+decisions.
+
+Staged on a copy, with one byte of the snapshot changed: the pre-merge command, the new image and the previous image all failed
+with `Backup checksum mismatch`. With the fresh label the init captured, a second start verified it, the router was Ready in
+1.63 s, and the failed snapshot was byte-identical afterwards. With `COMPLETE` missing, both images failed with `ENOTEMPTY`.
+
 ## Rollback
 
 Revert this change. That restores:
@@ -242,7 +313,7 @@ Revert this change. That restores:
 - the `chifor.me/source-commit` annotation `cbf55fdbf2f0d25674f7e361917922ddfcb4b665`;
 - the `chifor.me/release` annotation `router-0.1.0-20261216-main-cbf55fd`.
 
-The backup label does not change. After the revert merges, run Rollout step 1's block for the previous commit. Only `want`
+The backup label does not change, so a revert cannot get past a failed snapshot (the section above). After the revert merges, run Rollout step 1's block for the previous commit. Only `want`
 differs, and the deadlines are the same:
 ```sh
 want=cbf55fdbf2f0d25674f7e361917922ddfcb4b665
@@ -259,6 +330,6 @@ else
 fi
 ```
 
-No data step (staged, run s2). Both images use the same tables and floor, so no import or gap in the history follows. The
+No data step (staged, run 2). Both images use the same tables and floor, so no import or gap in the history follows. The
 previous image reads the attempts the new one recorded, with the launch shown as redacted. The prepared revert branch
 `revert/llm-router-b194391` is this PR's head plus one commit that restores the values above in `router.yaml`.
