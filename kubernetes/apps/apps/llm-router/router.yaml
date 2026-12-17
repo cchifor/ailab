@@ -107,6 +107,8 @@ spec:
       annotations:
         chifor.me/source-commit: a3234ecd600a0d8f549a500deb275994d318a3ba
         chifor.me/release: router-0.1.0-20261217-main-a3234ec
+        # Also exclude temporary plaintext from ad hoc backups without the scheduled emptyDir policy.
+        backup.velero.io/backup-volumes-excludes: claude-session-shm,claude-replay
     spec:
       automountServiceAccountToken: false # the router needs no API access
       tolerations:
@@ -200,6 +202,14 @@ spec:
               value: "9464"
             - name: ROUTER_DATABASE
               value: /data/router.sqlite
+            # Router only. A missing ring permits replay. Enable storage separately
+            # in the saved provider-claude settings after ESO sync and rollout.
+            - name: ROUTER_SESSION_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: llm-router-sessions
+                  key: session-key
+                  optional: true
             - name: ROUTER_WEB_ROOT
               value: /app/dist/web
             # SIGTERM drain: in-flight requests get this long, the watchdog exits at + 17 s; keep that
@@ -361,17 +371,15 @@ spec:
           # on Linux), and each Claude Code run adds ~210 MiB (Claude Code 2.1.281, sdk-resume). The pod runs at most
           # provider-claude `maxRunning` runs at once: llm-router #102, default 2. The value is NOT in this file; it is
           # a live plugin setting in /data/plugins.yml (admin API), set to 8 once this limit had rolled out, and
-          # reverting this file does not reset it. Worst case at 8: 310 + 512 + 8 x 210 = ~2.5 GiB, ~70% of 3584Mi.
-          # The setting accepts up to 32, but this limit holds 8 at ~70% and ~13 at 100%: keep maxRunning <= 8 here, and
-          # raise the limit first for more (limit >= (822 + N x 210) / 0.7 MiB).
-          # Even at 2 runs the worst case (~1.2 GiB) filled ~97% of the old 1280Mi, so never go back below 2Gi; lower
-          # the setting BEFORE lowering this limit. Request 2560Mi: the 8-run worst case, reserved on the node so other
-          # pods cannot overcommit it (one replica and Recreate do not prevent that); keep it in step with maxRunning.
+          # reverting this file does not reset it. Reserve 24Mi shm and 4Mi replay scratch per run.
+          # 310 + 512 + 8 x (210 + 24 + 4) = 2726Mi. Budget 2800Mi (~2.73 GiB) of 3584Mi.
+          # The CLI estimate predates 8Mi seeds. Check peak RSS, tmpfs and WAL usage
+          # and resize both emptyDirs and pod resources before raising maxRunning above 8.
           # CPU 4: eight Claude Code start-ups at once.
           resources:
             requests:
               cpu: 100m
-              memory: 2560Mi
+              memory: 2800Mi
             limits:
               cpu: "4"
               memory: 3584Mi
@@ -388,7 +396,15 @@ spec:
               mountPath: /data # SQLite file + WAL/SHM sidecars
             - name: tmp
               mountPath: /tmp
+            - name: claude-session-shm
+              mountPath: /dev/shm
+            - name: claude-replay
+              mountPath: /run/llm-router-replay
       volumes:
+        - name: claude-session-shm
+          emptyDir: { medium: Memory, sizeLimit: 192Mi }
+        - name: claude-replay
+          emptyDir: { medium: Memory, sizeLimit: 32Mi }
         - name: data
           persistentVolumeClaim:
             claimName: llm-router-data

@@ -1,0 +1,72 @@
+# The operator owns the versioned document and recovery copies. The
+# openbao-router-sessions-provision Job owns only the ESO reader policy and login.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: router-sessions-eso
+  namespace: llm-router
+  labels:
+    app.kubernetes.io/part-of: llm-router
+    app.kubernetes.io/component: credential
+automountServiceAccountToken: false
+---
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: router-sessions-openbao-ca
+  namespace: llm-router
+  labels:
+    app.kubernetes.io/part-of: llm-router
+spec:
+  secretName: router-sessions-openbao-tls
+  duration: 8760h
+  renewBefore: 720h
+  commonName: openbao-ca-ref
+  dnsNames: ["openbao-ca-ref.llm-router.svc"]
+  privateKey: { algorithm: ECDSA, size: 256 }
+  issuerRef: { name: ailab-ca, kind: ClusterIssuer, group: cert-manager.io }
+---
+apiVersion: external-secrets.io/v1
+kind: SecretStore
+metadata:
+  name: router-sessions-store
+  namespace: llm-router
+  labels:
+    app.kubernetes.io/part-of: llm-router
+spec:
+  provider:
+    vault:
+      server: https://openbao.openbao.svc:8200
+      path: af
+      version: v2
+      auth:
+        kubernetes:
+          mountPath: kubernetes
+          role: af-app-router-sessions
+          serviceAccountRef: { name: router-sessions-eso }
+      caProvider: { type: Secret, name: router-sessions-openbao-tls, key: ca.crt }
+---
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: llm-router-sessions
+  namespace: llm-router
+  labels:
+    app.kubernetes.io/part-of: llm-router
+spec:
+  # A refresh updates the Secret. Restart the singleton to reload its environment.
+  refreshInterval: 1h
+  secretStoreRef: { name: router-sessions-store, kind: SecretStore }
+  target:
+    name: llm-router-sessions
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      mergePolicy: Merge # retain the single data mapping alongside the template labels
+      metadata:
+        labels:
+          app.kubernetes.io/part-of: llm-router
+          velero.io/exclude-from-backup: "true"
+  data:
+    - secretKey: session-key
+      remoteRef: { key: llm-router/claude-sessions, property: session_key }
