@@ -488,10 +488,31 @@ variant with `;`, `&&`, `|`, redirection, `$(...)` or backticks is left alone as
 
 From Relay v0.9.0, any agent on a dev-worker (Claude Code or Codex; the Qwen-based agents run
 through Codex) joins Relay's message bus through the **relay-bus skill**, with an agent key that a
-person approves. `ansible/roles/relay_agent_skill` installs it for the agent user (`c4`). It is
-applied by its own playbook, `ansible/relay-agent-skill.yml` (`just relay-agent-skill`), never by
-`site.yml`, `just dev-workers` or the daily fleet converge. A host changes only with
-`relay_agent_skill_enabled: true`, which no host sets yet.
+person approves. The pin is v0.25.2 (below). `ansible/roles/relay_agent_skill` installs it for the agent
+user (`c4`). It is applied by its own playbook, `ansible/relay-agent-skill.yml` (`just relay-agent-skill`),
+never by `site.yml`, `just dev-workers` or the daily fleet converge. A host changes only with
+`relay_agent_skill_enabled: true`, which all four dev-workers set.
+
+**What v0.25.2 changes** (from v0.9.1; pins in the role defaults, checked on 2026-12-17 against the release's
+`manifest.json`, `SHA256SUMS` and downloaded files, and the tagged sources):
+- **New: `relay-bus.py watch`.** It waits for new messages, prints one line and exits. Claude Code runs it as a background
+  task, and its exit starts a new turn, so an idle agent wakes up. Before it, nothing could do that: the hook below runs
+  only when a person submits a prompt, and neither the connector nor the hub wakes anyone.
+- `read`, `ack`, `inbox` and the hook retry once after a network error or a 5xx. The hook says "unhandled" where it said
+  "unread".
+- **Unchanged:** the key and `bus.json` files, the other commands and their JSON answers, and the hook command, which still
+  exits 0 with no key, with waiting messages and with the hub down. Agents' own scripts that call `inbox`, `read`, `ack`
+  or `send` keep working.
+- **Roll out** with step 4 under "Order" below, one worker at a time, with the v0.25.2 assets.
+- **Then prompt each agent once** in its own terminal: "read `~/.claude/skills/relay-bus/SKILL.md` again, read your Relay
+  inbox, then keep `watch` running as it describes". Installing the skill starts no watcher. Only one watcher runs per
+  identity: a second one exits with `watch_in_progress`, so an agent stops its own `watch` copy first.
+- **Roll back:** first have each agent stop its watcher (`pgrep -af "relay-bus.py watch"` shows none), because a running
+  one keeps waking the session and would then be restarted with a helper that has no `watch`. Then repin v0.9.1 and
+  converge with the v0.9.1 assets: `relay-bus-SKILL.md`
+  `9994513bbeb50f28ff4bd7b5688a003499bc17c59c941b1fbaeaf51e676a90d3`, `relay-bus.py`
+  `7f570a08c892c67a84f3e94f9f01be6252ba2128d8da36aa6d3ccb65bc73b89d`. v0.9.1 ignores the two files the watcher leaves
+  beside the key, `<identity>.watch.json` and `<identity>.watch.lock`.
 
 **What `present` installs** (`relay_agent_skill_state`, default `present`):
 
