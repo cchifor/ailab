@@ -1633,7 +1633,8 @@ in ~100 exhausted hours).
 **Automatic, under pressure: `dev-worker-disk-guard`** (`ansible/roles/dev_worker/files/disk-guard`,
 timer every 5 min, since 2026-10-06). When `/` or `/workspace` is under 15% free it walks a ladder —
 unused build cache → unreferenced anonymous volumes → stopped non-compose containers (>24h) and
-images unused 3+ days → merged idle worktrees → deps of worktrees idle 3+ days — and stops at 25%.
+images unused 3+ days → npm downloads older than 7 days → merged idle worktrees → deps of worktrees idle 3+
+days — and stops at 25%.
 Each step runs only while its own filesystem is still short (a full `/` searches `/home` only, never
 costs `/workspace` a worktree). Docker steps wait while a docker client is building/pulling, or has
 been starting a container for <10 min (a prune's containerd GC kills in-flight pulls, measured on the
@@ -1662,6 +1663,21 @@ Since 2026-10-09 the guard also:
   fires when it stays over the cap for 2h.
 - names the filesystem that is still low when it ends **EXHAUSTED**, and logs its largest
   directories (`largest under …`, du depth 2) once an hour per filesystem.
+
+Since 2026-12-17 it also trims npm's download cache, for each `/home/<user>` (`~/.npm/_cacache`):
+- **Why:** npm never expires it. dev-worker-1 fell to 3.5% free and the guard reported EXHAUSTED while 10 GB of old
+  downloads sat there. What had filled the disk was 17 merged worktrees (20 GB) and one e2e stack within a day.
+- **Removes** index entries older than `dev_worker_disk_guard_npm_cache_days` (7), counted from when npm last fetched or
+  revalidated them. To npm such a package is just not cached. Then npm's own cache verify deletes the downloads that no
+  entry names. At most once an hour, as the user, and only on a cache that belongs to that user.
+- **Waits** while an npm that can see this cache is running, because the verify also empties the cache's `tmp/`. An
+  attached `npm run`/`npx` counts for its first hour, an npm that cannot be inspected always. The step is then deferred
+  (`reason="npm-busy"`) and the next tick retries; that wait never hides EXHAUSTED. An install that starts during the
+  step itself (seconds) is not protected.
+- **Fails loudly** if a later npm moves the cache library it uses (`<npm>/node_modules/cacache`):
+  `DevWorkerDiskGuardFailing`.
+- **Not covered:** uv's cache (`~/.cache/uv`) and caches an agent keeps elsewhere (`~/.cache/test-runner`). By hand, as
+  the user: `uv cache prune`.
 
 Since 2026-11-12 (`plans/2026-11-12-dev-worker-cleanup-gc-reflog-and-link-guard-plan.md`), the worktree
 and deps steps (`cleanup --worktrees` / `--deps`):

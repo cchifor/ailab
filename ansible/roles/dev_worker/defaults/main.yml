@@ -518,7 +518,7 @@ dev_worker_worktree_prune_merged_days: 3
 
 # disk-guard (tasks/disk_guard.yml): every interval, if / or /workspace is under `low` percent
 # free, reclaim regenerable things (build cache, anonymous volumes, stopped non-compose containers
-# and unused images, merged worktrees, idle deps) until `target` percent. Docker steps wait while a
+# and unused images, old npm downloads, merged worktrees, idle deps) until `target` percent. Docker steps wait while a
 # docker client is pulling/building unless the disk is under `critical`. The image/deps thresholds
 # are tighter than the daily timers' because they only apply under pressure (merged worktrees go
 # after 1 idle day there; the stale-worktree threshold is dev_worker_worktree_prune_days for both).
@@ -529,6 +529,8 @@ dev_worker_disk_guard_target: 25
 dev_worker_disk_guard_critical: 5
 dev_worker_disk_guard_image_days: 3
 dev_worker_disk_guard_deps_days: 3
+# npm never expires its download cache (~/.npm/_cacache): entries older than this many days go.
+dev_worker_disk_guard_npm_cache_days: 7
 
 # Daily trim of /workspace and / (tasks/fstrim.yml, tag fstrim). Both disks are thin LVs on the host's
 # local-lvm, discard=on, on the host's one QLC NVMe (shared with its CI runners, agent node and LXCs; the Talos
