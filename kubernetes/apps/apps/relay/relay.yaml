@@ -147,7 +147,8 @@ spec:
       # for data damage. Verify the matched database dump AND archive volume immediately before merge.
       # Record the ID, independent retention and expiry here and in the PR before merge.
       # Pre-roll backup-set ID (schema 123): 20261217T204532Z-38efcb78-67a1-442d-86ad-d0353b76a294
-      # Independent pre-roll retention: set verified 20:46Z (job relay-postgres-dump-manual-v0253-2045, COMPLETE, 0 bad sums, 24 archives, 4,026,004,550 stored bytes, dump sha256 4bcfb010bbadd3525469d0a22f28d7993d4cc03703869cd20d70eec9b4888eff, SHA256SUMS set cdf70ec0b9dac49c2fdadefc247429ae820264d6b74daefa48204c74d19c63c8 / db d0074ec6d3932f0107473d8a53348e68fc3862825273a7f0b48c01e8e50cdd13, live schema 1..123 contiguous at 20:47:00Z); in Velero backup relay-preroll-v0253-20261217 (ttl 720h; merge only once it is Completed)
+      # Independent pre-roll retention: set verified 20:46Z (job relay-postgres-dump-manual-v0253-2045, COMPLETE, 0 bad sums, 24 archives, 4,026,004,550 stored bytes, dump sha256 4bcfb010bbadd3525469d0a22f28d7993d4cc03703869cd20d70eec9b4888eff, SHA256SUMS set cdf70ec0b9dac49c2fdadefc247429ae820264d6b74daefa48204c74d19c63c8 / db d0074ec6d3932f0107473d8a53348e68fc3862825273a7f0b48c01e8e50cdd13, live schema 1..123 contiguous at 20:47:00Z); in Velero backup relay-preroll-v0253-20261217 (ttl 720h, expiring about 2027-01-16, so it survives the nightly replacement; merge only once it is Completed)
+      # Historical, pre-activation (schema 123): v0.25.2 pre-roll set 20261217T035812Z-50eab654-6dc1-4030-8ed7-c98f4d04202f, set verified 03:59Z (job relay-postgres-dump-manual-v0252-0358, COMPLETE, 0 bad sums, 14 archives, 2,981,655,591 stored bytes, dump sha256 a31040f2f114e7f869420509722b015dbd308e2eed5cf91da1e11d1de1372260, SHA256SUMS aac0591517b1beb313c6e02e5be6ea79daf7935af4da77767b18ec50de800d90, live schema 1..123); on relay-archive-backup until the 12-18 00:15Z nightly replaces it, then in Velero backup relay-preroll-v0252-20261217 (Completed 04:00:23Z, 560/560 items, 0 errors, archive volume 2,994,516,741 of 2,994,516,741 bytes, expires 2027-01-16T03:59:55Z); never velero-daily-20261218* Taken before durable starts were activated (ailab #2439): never restore it over live durable sessions; it stays listed only so recovery fencing can locate it.
       # Historical, the only recovery point below schema 123: v0.25.1 pre-roll set (schema 121)
       # 20261216T133254Z-0111c63d-0827-43b5-82d8-3f1393b5c35a, verified 2026-12-16 13:33Z (job
       # relay-postgres-dump-manual-v0251-1332, COMPLETE, 0 bad sums), in Velero backup relay-preroll-v0251-20261216
@@ -593,7 +594,7 @@ spec:
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
       # egress-proxy, worker-runtime-pi) SIGNED 2026-12-17 19:56Z at v0.25.3 (relay #979#issuecomment-186751).
       # All four independently verified with the active key (cosign v2.6.5).
-      # Acceptance part 1: acceptance part 1 PASS on worker-runtime-pi sha256:682c12f7bb46, runsc on relay-worker-1, run 195626, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 c5dee8d373c74ee9b2dd8f4169cd544123dd6cfbfd88641290474d247316102e (operator, 2026-12-17 19:56Z, receipt relay #979 comment 186751).
+      # Acceptance part 1 PASS on worker-runtime-pi sha256:682c12f7bb46, runsc on relay-worker-1, run 195626, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 c5dee8d373c74ee9b2dd8f4169cd544123dd6cfbfd88641290474d247316102e (operator, 2026-12-17 19:56Z, receipt relay #979 comment 186751).
       # The control plane is not signed.
       # Init 1, session-release-floor: refuses an image below the installed schema (below 122 once >= 118), so no
       # image-only rollback. Init 2, migrate: the pinned image's migrations and bootstrap, gated on the backup marker.
@@ -706,7 +707,7 @@ spec:
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
       # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-17 19:56Z at v0.25.3 (relay #979#issuecomment-186751).
       # All four independently verified with the active key (cosign v2.6.5).
-      # Acceptance part 1: acceptance part 1 PASS on worker-runtime-pi sha256:682c12f7bb46, runsc on relay-worker-1, run 195626, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 c5dee8d373c74ee9b2dd8f4169cd544123dd6cfbfd88641290474d247316102e (operator, 2026-12-17 19:56Z, receipt relay #979 comment 186751).
+      # Acceptance part 1 PASS on worker-runtime-pi sha256:682c12f7bb46, runsc on relay-worker-1, run 195626, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 c5dee8d373c74ee9b2dd8f4169cd544123dd6cfbfd88641290474d247316102e (operator, 2026-12-17 19:56Z, receipt relay #979 comment 186751).
       # The control plane is not signed.
       - image: registry.chifor.me/relay/control-plane@sha256:ba879493c9059ee41030e4b4e587a3970657c23490d51a43ce7eed45cdb61cc4
         workingDir: /app
