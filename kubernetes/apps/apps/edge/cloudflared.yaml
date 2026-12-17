@@ -252,7 +252,7 @@ spec:
           # with a server-side dry run as kustomize-controller). Only nodes that already ran a connector
           # hold the image; a replica rescheduled elsewhere still pulls once, since there is no
           # node-level registry mirror.
-          image: cloudflare/cloudflared:2026.12.1@sha256:f982e967f083fdb1c6da08954f21e839e117c269f914ec84bfb364f944788cc7
+          image: cloudflare/cloudflared:2026.12.2@sha256:1984c699f48667554b8249e4f4953bf3d217ec20a9f6974a3770fb79712087e4
           imagePullPolicy: IfNotPresent
           args: ["tunnel", "--config", "/etc/cloudflared/config/config.yaml", "run"]
           ports:
