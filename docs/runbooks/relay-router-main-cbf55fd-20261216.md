@@ -50,13 +50,17 @@ of the restore. Keeping the old label instead would skip the capture and shorten
 - Space at 14:45Z: the database is 388.2 MiB (the same size as at deploy 4), the script requires twice that plus 64 MiB
   (840.4 MiB), and `/data` has 1,838 MiB free of 4,956. The last three snapshots took 325 to 337 MiB, so about 1,500 MiB
   stay free after this one.
-- The five older snapshots stay, all `COMPLETE`. Nothing prunes them.
+- The five older snapshots stayed at this roll, all `COMPLETE`. Nothing prunes them. Two were deleted afterwards (below).
 - The new image's `deploy/backup-router.mjs` is byte-identical to the live image's (sha256 `63be6a39b3ce7e58…`).
 
-**Action for the owner, before the next label change: decide which old snapshots to delete.** After this roll, two more
-label changes fit. A third fits only if every snapshot stays under 332 MiB, and the one after that does not. The check runs
-after Recreate has stopped the old pod, so a label change that fails it leaves **no router running** until the label is
-reverted. Nothing here deletes a snapshot. The candidates, oldest first, each row adding to the one above:
+**Decided 2026-12-16: the two oldest snapshots are deleted.** The owner approved it, and the operator deleted
+`pre-worker-budgets-20261109` and `pre-inference-sessions-20261124` at 19:13Z. Read back on 2026-12-17 at 01:59Z,
+`/data/backups` holds four snapshots, all `COMPLETE`: `pre-route-usage-20261214`, `pre-route-lifecycle-20261214`,
+`pre-status-rollups-20261216` and `pre-covered-stats-20261216`. `/data` has 1,966 MiB free, so four more label changes fit
+at today's sizes. The check runs after Recreate has stopped the old pod, so a label change that fails it leaves **no router
+running** until the label is reverted.
+
+What follows is the choice as it stood before that decision. The candidates, oldest first, each row adding to the one above:
 
 | Delete | Frees in total | Label changes that then fit after this roll |
 |---|---|---|
@@ -66,9 +70,8 @@ reverted. Nothing here deletes a snapshot. The candidates, oldest first, each ro
 | and `pre-route-usage-20261214` (337.2 MiB) | 790 MiB | 5 |
 | and `pre-route-lifecycle-20261214` (329.5 MiB) | 1,120 MiB | 6 |
 
-The first two are three to five weeks old. `llm-router-worker-budgets-rollout.md` keeps `pre-worker-budgets-20261109` "until
-a newer consistent generation and retention decision exist": newer ones exist, so only the decision is open.
-`pre-route-lifecycle-20261214` is the label that a rollback past deploy 6 names, so keep it until this roll has stood. Keep
+The first two were three to five weeks old. `llm-router-worker-budgets-rollout.md` kept `pre-worker-budgets-20261109` "until
+a newer consistent generation and retention decision exist", and both exist now. `pre-route-lifecycle-20261214` is the label that a rollback past deploy 6 names, so keep it until this roll has stood. Keep
 `pre-status-rollups-20261216`, which this change's rollback names, and the new one.
 
 ## Archive and image

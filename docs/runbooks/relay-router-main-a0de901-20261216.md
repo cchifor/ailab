@@ -63,8 +63,9 @@ runbooks and log commands name it; a comment in `router.yaml` says so.
 - The snapshot holds `router.sqlite`, the secrets key and `plugins.yml`, and passes an integrity check.
 - Space at 09:19Z: the database is 388.2 MiB, the script requires twice that plus 64 MiB (840.4 MiB), and `/data` has
   2,166 MiB free of 4,956. After the snapshot, about 1,800 MiB stay free.
-- The four older snapshots stay: `pre-worker-budgets-20261109`, `pre-inference-sessions-20261124`,
-  `pre-route-usage-20261214` and `pre-route-lifecycle-20261214`, all `COMPLETE`.
+- The four older snapshots stayed at this roll: `pre-worker-budgets-20261109`, `pre-inference-sessions-20261124`,
+  `pre-route-usage-20261214` and `pre-route-lifecycle-20261214`, all `COMPLETE`. The first two were deleted later, on
+  2026-12-16 at 19:13Z, with the owner's approval.
 - The new image's `deploy/backup-router.mjs` is byte-identical to the live image's (sha256 `63be6a39b3ce7e58…`).
 
 ## Archive and image

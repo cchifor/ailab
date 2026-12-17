@@ -56,7 +56,7 @@ previous image's policy schema is not strict, so it would drop a pin silently: r
   takes a fresh consistent snapshot before the v8 migration. Recreate stops the old writer first.
   - The snapshot holds `router.sqlite`, the secrets key and `plugins.yml`, and passes an integrity check.
   - Size: the database is 407 MB. The script requires twice that plus 64 MiB free, and `/data` has 2.8 GB free.
-  - The 2026-11-24 snapshot stays.
+  - The 2026-11-24 snapshot stayed at this roll. It was deleted on 2026-12-16 with the owner's approval.
   - Staging shows that the rollback needs no restore (below). The snapshot is there in case one is needed.
 
 ## Archive and image

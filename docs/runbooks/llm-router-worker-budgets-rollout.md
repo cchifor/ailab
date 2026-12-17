@@ -74,8 +74,12 @@ The new pod `llm-router-7b59474cd8-k84xb` was Ready by 09:20:37Z with zero resta
 both init and application ran the pinned `61100143…` image and source 737d447b.
 The Recreate replacement gap was about two minutes.
 
-The retained generation is `/data/backups/pre-worker-budgets-20261109`.
-Its accepted COMPLETE SHA-256 is
+**This backup no longer exists.** The generation was
+`/data/backups/pre-worker-budgets-20261109`. The operator deleted it on 2026-12-16
+(19:13Z) with the owner's approval, as the retention rule below allows: four newer
+COMPLETE snapshots exist. The rest of this document describes the rollout as it ran,
+and its instructions to keep or recheck this backup no longer apply. Its accepted
+COMPLETE SHA-256 was
 `283d5f6bdcc98646615668ed9353fbdfce481af903542d2ce8a6d1483ce237df`, with first
 capture `createdAt: 2026-11-10T09:19:31.786Z`. The SQLite copy is 312,598,528 bytes.
 Free space after capture was 1,535,778,816 bytes. The operator verified matching
@@ -229,7 +233,7 @@ pod retaining the init even when it has the same image. The removal does not
 delete or rewrite `/data/backups/pre-worker-budgets-20261109` or its data PVC.
 Have the operator confirm the original COMPLETE hash and `createdAt` still match
 after cleanup. Retain the backup until a newer consistent generation and retention
-decision exist. Worker authority remains disabled throughout both compositions.
+decision exist (both did on 2026-12-16, when it was deleted). Worker authority remains disabled throughout both compositions.
 
 ### Backup verification failure after application startup, before cleanup
 
