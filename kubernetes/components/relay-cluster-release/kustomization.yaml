@@ -1,34 +1,28 @@
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
-# Pi-only hub input, validated with Relay v0.25.1's schema and loader.
-# Fix: Stop/Remove/lifetime finals were lost; holder guard check by /proc/1/status; pre-begin failure reported.
+# Pi-only hub input, validated with Relay v0.25.2's schema and loader.
+# Fix: Native restore: dedicated Git budget, start-job-aware sweeper and safe harness-home creation (#964-#966; see reviewed FIX_PRS for #968).
 # Full signed release: durable Pi sessions (OFF) and Linux self-service connect with a code.
-# Schema 121 -> 123 with migrations 122..123. PostgreSQL >=14 is required by migration 122.
-# Receipt deployment-images-193769.json; source cb83d1fb63a0e8e786edf76265c10fa9d08162a2.
-# Receipt sha256 df49149fe0765fa74da88fee40f08d738fe271996d73c3a5c3d48ce6bd6800d5.
-# Control-plane manifest sha256 18d078ecb500598c117fd5c022593efd0de53853bbb9457cc71dfbce4e45a3c4.
-# Pi manifest sha256 49863683869afe5dce9c812d22890e3503dc66e52e2fd9a097c775f0010c8d6d.
-# Runtime version 0.25.1; runtime digest ea1ce90b0fe3de9783787cf61e549f49dada843e9ec730a23a6e496f68985fe3.
+# Schema remains 1..123; no new migration. PostgreSQL >=14 remains required.
+# Receipt deployment-images-194698.json; source 2955e9544d445441c9937b3e15af03bdfea2a303.
+# Pi manifest sha256 1c13cc96ab0e3a37a715f148073eeb2e59f7e034f0a4ae7bd97952a25969a0bc.
+# Runtime version 0.25.2; runtime digest f7f32a8946d44b33618f3c35a986e1c641e33ba0e0f9d0310f784fc4a88384b1.
 # rendererVersion 6; seeded instructions revision 4, read from checkout.
 # minClusterTool 0.23.0: explicit operator choice. Hub admission enforces the minimum.
 # Linux connect uses the new host connector; no new cluster tool minimum is required by this flow.
-# Pi capture recovery 1; Pi version 1.1.0; maximum agent lifetime 604800 s (unchanged from v0.24.0).
 # ClusterRelease.parse, ClusterReleaseFile.parse and fileClusterRelease.current validate this file.
 # Existing environments retain their frozen definitions; pair/revise only after post-roll verification.
 # Sign worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi; canary reuses agent.
-# Forward fix preferred. Real rollback: restore the matched pre-roll schema-121 database and archive set.
+# Forward fix preferred. Real rollback: restore the matched pre-roll schema-123 database and archive set.
 # Record its verified backup-set ID here and in the PR before merge. Follow the recovery fencing runbook.
-# Pre-roll backup-set ID (schema 121): 20261216T133254Z-0111c63d-0827-43b5-82d8-3f1393b5c35a
-# Set verified 13:33Z (job relay-postgres-dump-manual-v0251-1332, COMPLETE, 0 bad sums); on the volume until the 12-17 00:15Z
-# nightly replaces it, then only in Velero backup relay-preroll-v0251-20261216 (TTL to 2027-01-15); never velero-daily-20261217*.
-# Rollback v0.24.0 run 192979, ailab bb9e0ded80c80dec8b036e4af99d81aa5f46c73f.
-# Control plane registry.chifor.me/relay/control-plane@sha256:b2cb9a709b012891c3e8a6e6bda15522adadcfcf1ac4eb0e7a951fa7a1d1c3d2.
-# Only while durable starts were never activated: stop the hub, suspend Flux, restore that set,
-# verify schema 1..121 (stop if different), then revert the
-# whole pin together (release file, signed images, control plane, observer config, session-release-floor).
+# Pre-roll backup-set ID (schema 123): PENDING
+# Rollback v0.25.1 run 193769, ailab e1f20f6986cc60b34b04381c8c5c2229dcc98318.
+# Control plane registry.chifor.me/relay/control-plane@sha256:cf2f213c781677553612e11a89b7f6301a0e3a1920c9399ee5bd7ccb8efeb237.
+# Only while durable starts were never activated: stop the hub, suspend Flux; restore that set,
+# verify schema 1..123 (stop if different), then revert the
+# whole pin together (release file, signed images, control plane, observer config); retain the release floor.
 # Never edit migration rows, down-migrate or falsify the candidate schema.
-# Never roll back an image alone: the release-floor gate fails closed on a v0.24.0 image.
-# After activation: set RELAY_DURABLE_STARTS to 0 and roll forward on v0.25.x; never restore the 121 set then.
+# Never roll back an image alone: retain the v0.25.1 release-floor gate; candidate and installed schema are both 123.
 # Route/model alias canary-pi-qwen, openai-chat, access local (owner's go, 2026-12-05).
 # Pi only: one release carries one runtime and one harness (Codex later, owner 2026-12-05).
 # Name, four worker slots (+ s00), relay-gvisor worker placement and agent-pool
