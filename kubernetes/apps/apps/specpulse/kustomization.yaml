@@ -290,10 +290,10 @@ images:
   # Current deployment and rollback
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
   # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
-  # Keep long help clear of its button (#133) from main b689ae996406eb06ccd0990d7189bedc37246dcd, publish run 195136.
+  # Poll trusted booking evidence when configured (#134) from main 55d3b54ac9144cdf9d2812e5230b43a9eb242fb1, publish run 195382.
   # Verified the registry index and Linux amd64 revision. Schema 0027 and chart are unchanged.
   # Confirm idle workers before rolling back to the previous schema 0027 image.
-  # sha256:0b7f618a5a34c0cd8068cbae8b0880d9e51190e6d4f0d21746f654aba0d6a531
+  # sha256:51f74429ad14343eeda54437363676e51b33fb77350183366b469173b0009b10
   #
   # Report fixes (#129) and verification updates from main 827d0d10246c3bab5b30a5fdc3058e7c7476394e, publish run 194364.
   # Verified the registry index and Linux amd64 revision. Schema 0027 and chart are unchanged.
@@ -340,7 +340,7 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:51f74429ad14343eeda54437363676e51b33fb77350183366b469173b0009b10 # publish run 195136, main b689ae996406eb06ccd0990d7189bedc37246dcd, #133, schema 0027
+    digest: sha256:925be9034af177304bbad78060984a308744b2710b8eb0a534f1798b45cb96f5 # publish run 195382, main 55d3b54ac9144cdf9d2812e5230b43a9eb242fb1, #134, schema 0027
 patches:
   # Enable all built-in Vue pages with SPECPULSE_UI=all on the application container and keep its memory override.
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
