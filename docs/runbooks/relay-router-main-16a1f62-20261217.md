@@ -59,7 +59,7 @@ settings, gets an explicit `subscriptionsOnly: false`. That is what it did befor
 that did not delay the start (Ready in 1.6 s, as deploy 8). Production then has 30 tables, from 23.
 
 **The import runs in the background while the router answers.** It reads the journal newest first, 24 rows at a time, on the one
-SQLite worker. Staged: 42,853 rows in 24 s on an idle router and 35 s under load. The new tables take 0.4 MiB, far below their 64 MiB
+SQLite worker. Staged: about 42,900 rows in 24 to 28 s on an idle router and 35 to 56 s under load. The new tables take 0.4 MiB, far below their 64 MiB
 limit.
 
 **The triggers stay after a rollback, and that is intended.** The previous image ignores the new tables. Its requests are imported
@@ -117,6 +117,12 @@ accounts, 57 plugins. The baseline is deploy 8's image, run on the copy first.
 | 7. `SIGKILL` 6 s into the import, under load | 1f63f102 | 1.57 s | 36,085 rows still to import |
 | 8. Deploy 8 over the half-finished import, with work | a85faa50 | 1.55 s | Serves as before. It logs the one expected `interrupted` |
 | 9. Forward again | 1f63f102 | 1.62 s | The rest imported in 21 s. The tables claim no history before the next full hour |
+
+**Staged again at 10:04Z on a fresh copy, because production had changed.** That morning the journal's evictions reached the coverage
+floor, so this roll happens while they delete requests at the floor all the time. Steps 1 to 6 and the rehearsal of the roll gave the
+same results: the configuration identical in both rollbacks, and 0 wrong counts. The import took 28 s idle and 50 s under load. In a
+harder run, about 12 MiB of the oldest requests were evicted during the import, across an hour boundary: it took 56 s, with 0 wrong
+counts, also after a rollback and a second start.
 
 **Requests during the import are not slower.** Median and 95th percentile in milliseconds, over the first 40 s:
 
@@ -197,19 +203,22 @@ After the merge:
    - `GET /admin/v1/plugins`: 57 active, none `pending` or `failed`;
    - every account, route, managed pool and plugin setting, and the offered models, exactly as before the roll. The one exception is
      `api-anthropic`, which now has the explicit `subscriptionsOnly: false`;
-   - the configuration revision equals the value before the roll, or every change since is the router's own
-     `account.health_changed`;
+   - the configuration revision equals the value read before the roll. A higher one is fine only when `audit` explains every step of
+     the difference with the router's own `account.health_changed`;
    - `user_version` 9, the seven new tables, no table lost; `defaultsEpoch` `0`, and no `legacyCompositionPending` left;
    - `api-anthropic` on, with `subscriptionsOnly` `false`;
-   - **the background import has finished.** It needs about half a minute after the start, and the router answers meanwhile. Repeat
+   - **the background import has finished.** It needs half a minute to a minute after the start, and the router answers meanwhile. Repeat
      this read-only command until it prints epoch `0`, four times `ready` and (almost) nothing left; a few rows that just finished
      are normal:
      ```sh
      kubectl --context admin@ai -n llm-router exec deploy/llm-router -c router -- node -e \
        "const d=new (require('node:sqlite').DatabaseSync)('/data/router.sqlite',{readOnly:true});console.log('epoch',d.prepare(\"SELECT value FROM kv WHERE ns='kernel' AND key='defaultsEpoch'\").get()?.value,d.prepare(\"SELECT group_concat(family||' '||phase,', ') f FROM status_coverage WHERE family NOT LIKE 'account-run%'\").get().f,'left',d.prepare(\"SELECT count(*) n FROM trajectories WHERE status!='open' AND (coalesce(status_claims,0)&14)!=14\").get().n)"
      ```
-   - how the old pod stopped: after a clean stop the floor and all 33 route clocks are as before. After an unclean stop the floor is
-     the next full hour, the clocks start again, and the new pod logged the one expected `journal.rollup_failed` (below);
+   - how the old pod stopped. Compare the floor with the value that was read before the roll, and with the time of that reading:
+     - *equal, or later but still before that time:* a clean stop. Evictions move the floor forward all the time, to about the start of
+       the oldest kept request. All 33 route clocks are as before;
+     - *a full hour after that time:* an unclean stop. The clocks start again, and the new pod logged the one expected
+       `journal.rollup_failed` (below);
    - the saved `claudeVersion` is 2.1.283, and neither `ROUTER_CLAUDE_CLI_CANARY` nor `ROUTER_CLAUDE_MODEL_ALIASES` is in the pod;
    - `claude-fable-9-9` on `pool-claude`: 400 `MODEL_NOT_SUPPORTED`. The usage readings of `claude` to `claude-5` are present and no
      probe has failed;
@@ -218,8 +227,9 @@ After the merge:
    - the zombie count, with the command in "Claude run slots".
 3. Watch for 10 minutes: restarts, the log rule, the zombie count, routed traffic on the accounts that were serving, `/data`.
 4. Once, after the watch, the operator recounts production's new tables from the journal, read-only and in one read transaction, so
-   that live requests do not disturb it. Every covered hour must match. It reads the whole journal, so do not repeat it without a
-   reason. A mismatch is not a rollback trigger, because nothing reads the tables yet: report it to dev-worker-3.
+   that live requests do not disturb it. Every covered hour that the journal still holds completely must match. Earlier hours count
+   more than the journal has, because the tables keep requests that the journal has evicted: that is their purpose. It reads the
+   whole journal, so do not repeat it without a reason. A mismatch is not a rollback trigger, because nothing reads the tables yet: report it to dev-worker-3.
 
 **Claude run slots.** Two things to look for. Both have the same answer: restart the router through a pod-template change, as deploy 8's
 record describes. Do not roll back for either: deploy 8 leaves the same zombies and also loses a run slot with them. Never delete the
@@ -239,9 +249,10 @@ pod.
   plugin is `failed` or `pending`;
 - an account, route, pool, plugin setting or offered model that differs from before the roll, that nobody changed, and that is not the
   exception in step 2;
-- `defaultsEpoch` anything but `0`;
+- `defaultsEpoch` anything but `0`, or a configuration revision that fails step 2's rule: lower than the value before the roll, or
+  higher without `audit` explaining every step;
 - a `*.failed` storage line (`journal.rollup_failed` has its own rule below) or a journal write error; routes without
-  `trackingSince`;
+  `trackingSince` after a clean stop;
 - the stats, usage or Status reads failing, or the import not finished after 10 minutes while requests are slow;
 - routed traffic errors on accounts that were serving before the roll, other than usage limits.
 

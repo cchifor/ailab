@@ -4,9 +4,8 @@ Status: **image published and staged; the pin is held (`no-automerge`) for the o
 merges and announces the roll. This is deploy 8 of the router series, after deploy 7
 (`relay-router-main-cbf55fd-20261216.md`). It falls under the owner's standing approval for releases, pins and rolls.
 
-**When: on 2026-12-17 after about 10:40Z**, after the first complete 24-hour Status reading of deploy 7 (due from 10:00Z). A
-roll before that reading would not spoil it if the old pod stops cleanly, but an unclean stop would move the journal's
-floor and delay the reading by a day.
+**When: on 2026-12-17 after about 10:40Z**, after the 24-hour Status reading of deploy 7. That reading was taken at 10:00Z. It is
+partial, because of the journal's size (deploy 7's record), so this roll waits for nothing more.
 
 ## What ships
 
@@ -207,11 +206,13 @@ After the merge:
 2. Check:
    - the image on both containers, the annotations, `/app/SOURCE_COMMIT` (b194391), restarts 0, `/health` and `/ready` 200;
    - `GET /admin/v1/plugins`: 57 active, none `pending` or `failed`;
-   - the configuration revision equals the value before the roll. A higher one is fine when every change in `audit` since then
-     is the router's own `account.health_changed` (a seat's cooldown starting or ending). Any other change is not;
-   - how the old pod stopped: after a clean stop the floor equals the value before the roll, and all 33 routes keep
-     `trackingSince`. After an unclean stop the floor is the next full hour, the route clocks start again, and the new pod
-     logged the one expected `journal.rollup_failed` (below);
+   - the configuration revision equals the value read before the roll. A higher one is fine only when `audit` explains every step of
+     the difference with the router's own `account.health_changed` (a seat's cooldown starting or ending);
+   - how the old pod stopped. Compare the floor with the value that was read before the roll, and with the time of that reading
+     (*amended on 2026-12-17: since that morning the journal's evictions move the floor all the time*):
+     - *equal, or later but still before that time:* a clean stop. All 33 routes keep `trackingSince`;
+     - *a full hour after that time:* an unclean stop. The route clocks start again, and the new pod logged the one expected
+       `journal.rollup_failed` (below);
    - `user_version` 9, 23 tables, nothing pending;
    - the log: no line at level error or fatal, no `claude.*` event at warning or above, no other `*.failed` storage line;
    - the saved `claudeVersion` is 2.1.283, neither of the two variables is in the pod, and `GET /admin/v1/status` has no
@@ -260,7 +261,8 @@ themselves.
 - the init container fails **for any reason other than the kept snapshot** (next section), the router container restarts before
   its first `/ready`, fewer than 57 plugins are active, or any plugin is `failed` or `pending`;
 - a `*.failed` storage line (`journal.rollup_failed` has its own rule below) or a journal write error; routes without
-  `trackingSince`; a configuration change after the start that is not the router's own `account.health_changed`;
+  `trackingSince` after a clean stop; a configuration revision that fails step 2's rule: lower than the value before the roll, or higher
+  without `audit` explaining every step;
 - an attempt on a Claude alias whose `claudeLaunch` names another model than the table above, or a version other than 2.1.283;
 - an alias answering 404 `MODEL_NOT_FOUND`, or `MODEL_NOT_AVAILABLE` on a model that answered before the roll;
 - `GET /admin/v1/usage` or the Status reads failing;

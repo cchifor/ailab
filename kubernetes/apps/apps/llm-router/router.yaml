@@ -159,7 +159,7 @@ spec:
           # that has never been staged or rolled here: that is an owner decision with its own runbook (llm-router ADR 0006),
           # never a side effect of wiring a secret.
           # The first start adds the tables in place (user_version stays 9) and fills them from the journal in the background,
-          # in about 25 to 35 s, while the router answers. No required setting or environment variable is new. Staged on a
+          # in half a minute to a minute, while the router answers. No required setting or environment variable is new. Staged on a
           # production-size copy with a stand-in for api.anthropic.com, so no live seat was called: forward, two rollbacks,
           # a kill during the import, and forward again, with the new tables recounted independently each time.
           # Relay publication 194940; archive sha256:62ac91ff2c753cf64c96d3614b71f79c42fa87da4f842406ecaa4868b2d2d038;
