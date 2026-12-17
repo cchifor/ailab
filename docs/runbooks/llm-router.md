@@ -877,6 +877,10 @@ Nothing else changes, and nothing uses the pools until a pointer or key is moved
   transport changes.
 - **To enable Claude tools:** set the `provider-claude` plugin setting `transport` to `sdk-resume`. Use the router's
   plugin settings editor, or `GET`/`PATCH /admin/v1/plugins/provider-claude/config` (the `transport` value).
+  - **Since release a3234ec (2026-12-17), do not save `provider-claude` in the settings editor** while an older image is
+    still the way back. Every save there adds `sessionStorage`, and an older image then refuses the whole entry: its pod is
+    Ready, and every Claude seat answers 429. Use `claude_settings` from `relay-router-main-a3234ec-20261217.md`, which also
+    removes the new keys before a rollback.
   - This is a global change for every Claude client. It is the owner's decision, recorded as pending on 2026-10-11.
   - After the change, re-run the smoke (`SMOKE_POOL=pool-mixed`) before setting `pool-mixed` to `enabled: true`.
 - **Smoke cleanup.** The smoke creates a temporary pool `pool-mixed-smoke` (with its managed route of the same name) and
