@@ -69,7 +69,7 @@ _STAMPS = tempfile.TemporaryDirectory()
 def opts(*extra, same_fs=layout):
     stamp = tempfile.mktemp(dir=_STAMPS.name)       # a fresh, absent stamp: the full prune is due
     o = dg.parse_args(["--watch", "/", "--watch", "/workspace", "--docker-fs", "/workspace",
-                       "--full-prune-stamp", stamp, *extra])
+                       "--full-prune-stamp", stamp, "--homes", _STAMPS.name, *extra])
     o.same_fs = same_fs
     return o
 
@@ -263,6 +263,8 @@ class GuardTest(unittest.TestCase):
             dg.parse_args(["--critical", "20", "--low", "15"])
         with self.assertRaises(SystemExit):
             dg.parse_args(["--watch", "/", "--docker-fs", "/workspace"])
+        with self.assertRaises(SystemExit):
+            dg.parse_args(["--npm-cache-days", "0"])
 
     def test_prom_render_and_atomic_write(self):
         m = {"triggered": 1, "steps_run": 2, "failed_steps": 0, "reclaimed_bytes": 5,
@@ -481,6 +483,158 @@ class CodexReleasesTest(unittest.TestCase):
         self.prune(remove=lambda p, u, g: seen.append((u, g)) or rm(p, u, g))
         st = os.lstat(self.rel)
         self.assertEqual(set(seen), {(st.st_uid, st.st_gid)})
+
+
+ROOT = hasattr(os, "geteuid") and os.geteuid() == 0
+NOBODY = 65534
+
+
+@unittest.skipUnless(os.name == "posix", "POSIX only")
+class NpmCacheTest(unittest.TestCase):
+    """Step 4. On 2026-12-17 dev-worker-1 fell to 3.5% free and the guard reported EXHAUSTED while
+    10 GB of old npm downloads sat in ~/.npm."""
+
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.top = pathlib.Path(os.path.realpath(self.tmp.name))
+        self.real = self.top / "workspace" / "c4" / ".npm"      # ~/.npm -> /workspace/c4/.npm
+        self.cache = str(self.real / "_cacache")
+        index = self.real / "_cacache" / "index-v5" / "ab" / "cd"
+        index.mkdir(parents=True)
+        self.download = self.real / "_cacache" / "content-v2" / "sha512" / "old"
+        self.download.parent.mkdir(parents=True)
+        self.homes = self.top / "home"
+        (self.homes / "c4").mkdir(parents=True)
+        (self.homes / "c4" / ".npm").symlink_to(self.real)
+        self.old, self.new = index / "old", index / "new"
+        for f, days in ((self.old, 7.5), (self.new, 6.5), (self.download, 30)):
+            f.write_bytes(b"x")
+            when = time.time() - days * 86400
+            os.utime(f, (when, when))
+        self.calls, self.npm = self.top / "npm-calls", self.top / "npm"
+        self.fake_npm('echo "Content garbage-collected: 3 (9 bytes)"')
+        if ROOT:            # as in production: root runs the step, the cache belongs to a user
+            self.top.chmod(0o755)
+            for p in [self.top, *self.top.rglob("*")]:
+                os.chown(p, NOBODY, NOBODY, follow_symlinks=False)
+
+    def tearDown(self):
+        self.tmp.cleanup()
+
+    def fake_npm(self, then):
+        self.npm.write_text(f'#!/bin/sh\necho "$(id -u) $@" >> {self.calls}\n{then}\n')
+        self.npm.chmod(0o755)
+
+    def trim(self, busy="", npm=None, **kw):
+        logs = []
+        rc = dg.trim_npm_caches(dg.npm_caches(str(self.homes)), 7, log=logs.append,
+                                busy=lambda cache: busy, npm=str(npm or self.npm),
+                                stamp=str(self.top / "stamp"), **kw)
+        return rc, logs
+
+    def verified(self):
+        return self.calls.read_text().splitlines() if self.calls.exists() else []
+
+    def test_drops_old_index_entries_and_lets_npm_collect_the_downloads(self):
+        rc, logs = self.trim()
+        self.assertEqual((rc, self.old.exists(), self.new.exists()), (0, False, True))
+        self.assertTrue(self.download.exists())     # only npm itself deletes downloads
+        self.assertEqual(self.verified(), [f"{NOBODY if ROOT else os.geteuid()} cache verify --cache {self.real}"])
+        self.assertIn("dropped 1 index entries over 7 days old", logs[0])
+        self.assertIn("Content garbage-collected: 3", logs[1])
+
+    def test_a_cache_in_use_is_not_verified_and_the_next_tick_retries(self):
+        self.assertEqual((self.trim(busy="npm ci")[0], self.verified()), (dg.NPM_BUSY, []))
+        self.assertTrue(self.download.exists())
+        self.assertEqual((self.trim()[0], len(self.verified())), (0, 1))    # nothing old is left, still due
+
+    def test_verify_runs_at_most_once_an_hour(self):
+        self.trim()
+        self.trim()
+        self.assertEqual(len(self.verified()), 1)
+
+    def test_a_failed_verify_is_a_failed_step_and_is_retried(self):
+        self.fake_npm("exit 3")
+        rc, logs = self.trim()
+        self.assertEqual(rc, 1)
+        self.assertIn("npm cache verify exit 3", logs[-1])
+        self.fake_npm("exit 0")
+        self.assertEqual((self.trim()[0], len(self.verified())), (0, 2))
+
+    def test_the_budget_covers_the_whole_step(self):
+        self.fake_npm("exec sleep 30")
+        t0 = time.monotonic()
+        self.assertEqual(self.trim(budget=1)[0], 1)
+        self.assertLess(time.monotonic() - t0, 15)
+
+    def test_dry_run_changes_nothing(self):
+        rc, logs = self.trim(dry_run=True)
+        self.assertEqual((rc, self.old.exists(), self.verified()), (0, True, []))
+        self.assertIn("would drop 1 index entries", logs[0])
+
+    def test_finds_the_cache_behind_a_symlinked_npm_dir(self):
+        self.assertEqual(list(dg.npm_caches(str(self.homes))), [self.cache])
+
+    def test_never_follows_a_link_into_other_files(self):
+        project = self.top / "workspace" / "project"
+        (project / "index-v5").mkdir(parents=True)
+        os.rename(self.cache, str(self.real / "away"))
+        (self.real / "_cacache").symlink_to(project)
+        self.assertEqual(dg.npm_caches(str(self.homes)), {})
+
+    @unittest.skipUnless(ROOT, "needs two owners")
+    def test_a_cache_of_another_user_is_not_this_homes_cache(self):
+        os.chown(self.cache, 12345, 12345)
+        self.assertEqual(dg.npm_caches(str(self.homes)), {})
+        os.chown(self.cache, 0, 0)
+        os.chown(self.homes / "c4", 0, 0)
+        self.assertEqual(dg.npm_caches(str(self.homes)), {})    # never as root
+
+    def guard(self, free, **kw):
+        d = Disk(free, **kw)
+        o = opts("--homes", str(self.homes),
+                 same_fs=lambda a, b: layout("/workspace" if a == self.cache else a, b))
+        return d, dg.guard(o, d.measure, d.avail, d.run, quiet, idle)
+
+    def test_the_step_runs_before_any_worktree_is_touched(self):
+        d, _ = self.guard({"/": 0.40, "/workspace": 0.02})
+        self.assertEqual(d.ran, ["build-cache", "anon-volumes", "docker", "npm-cache", "deps"])
+        self.assertEqual(d.roots["npm-cache"], (self.cache,))
+
+    def test_a_full_root_disk_does_not_cost_a_cache_on_workspace(self):
+        d, _ = self.guard({"/": 0.05, "/workspace": 0.60})
+        self.assertNotIn("npm-cache", d.ran)
+
+    def test_a_running_npm_is_a_deferral_never_exhausted(self):
+        _, m = self.guard({"/": 0.40, "/workspace": 0.02}, rc={"npm-cache": dg.NPM_BUSY})
+        self.assertEqual((m["deferred"], m["deferred_reason"], m["exhausted"], m["failed_steps"]),
+                         (1, "npm-busy", 0, 0))
+
+    def test_which_npm_commands_count_as_using_the_cache(self):
+        ticks = os.sysconf("SC_CLK_TCK")
+
+        def using(argv, age, root="/"):
+            with tempfile.TemporaryDirectory() as d:
+                pid = pathlib.Path(d) / "10"
+                pid.mkdir()
+                (pathlib.Path(d) / "uptime").write_text("100000.00 1.00\n")
+                (pid / "root").symlink_to(root)
+                (pid / "cmdline").write_bytes(b"".join(a.encode() + bytes([0]) for a in argv))
+                rest = ["S"] + ["0"] * 18 + [str(int((100000 - age) * ticks))] + ["0"] * 10
+                (pid / "stat").write_text("10 (npm) " + " ".join(rest))
+                return dg.npm_using(self.cache, d)
+
+        self.assertEqual(using(["npm ci"], 9000), "npm ci")             # an install never ages out
+        self.assertTrue(using(["node", "/usr/bin/npm", "ci"], 5))       # before npm sets its title
+        self.assertTrue(using(["npm"], 1))                              # no subcommand known yet
+        self.assertTrue(using(["npm exec vitest run"], 1200))           # may still be downloading
+        self.assertTrue(using(["node", "/usr/bin/npx", "tsc"], 60))
+        self.assertFalse(using(["npm exec vitest run"], 7200))          # attached, not installing
+        self.assertFalse(using(["npm ci"], 60, root=str(self.homes)))   # a container without this cache
+        self.assertFalse(using(["node", "/home/c4/.npm-global/bin/codex", "exec"], 60))
+
+    def test_an_unreadable_proc_counts_as_in_use(self):
+        self.assertIn("unknown", dg.npm_using(self.cache, str(self.top / "no-proc")))
 
 
 class ArchiveTrimTest(unittest.TestCase):

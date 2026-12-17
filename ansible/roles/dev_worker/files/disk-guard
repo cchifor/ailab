@@ -27,9 +27,12 @@ only their roots on a still-short fs (a full / does not cost /workspace a worktr
   3. docker        `cleanup --y --keep-stacks`: stopped containers that are not part of a compose
                    stack and finished --stopped-hours ago, images no surviving container uses and
                    older than --image-days. Compose stacks and named volumes are never touched.
-  4. worktrees     `cleanup --worktrees` (only with --worktrees-remove): whole linked worktrees that
+  4. npm-cache     npm's download cache, /home/<user>/.npm/_cacache: index entries nothing has written for
+                   --npm-cache-days go (to npm a package without one is simply not cached), then
+                   `npm cache verify` deletes the downloads no index entry names. Waits while npm runs.
+  5. worktrees     `cleanup --worktrees` (only with --worktrees-remove): whole linked worktrees that
                    are clean and merged, idle --merged-days; or stale, idle 30 days on a remote.
-  5. deps          `cleanup --deps --deps-days N`: node_modules / .venv / Rust target in worktrees
+  6. deps          `cleanup --deps --deps-days N`: node_modules / .venv / Rust target in worktrees
                    nothing has touched for N days and nothing is using.
 Steps 1-2 run under cleanup's lock (flock), the one every reclaim entrypoint shares: a step whose lock
 is held is deferred, never run concurrently with another prune. Step 1's all-cache `-af` runs at most
@@ -47,8 +50,8 @@ inside it failed ~3x as often — gitea-runner-cleanup.sh). So while a docker cl
 pulling or starting something (starting = a `run`/`create`/`up` younger than 10 min, 60 min with
 `--build`; a container attached for hours is not pulling anything), the docker steps wait — unless the docker
 filesystem is under --critical percent free, where one failed build beats ENOSPC failing everything.
-Steps 4-5 do not touch docker and are not gated.
-Steps 3-5 reuse `cleanup` (same role), which re-scans before removing and takes its own lock; when
+Steps 4-6 do not touch docker and are not gated.
+Steps 3, 5 and 6 reuse `cleanup` (same role), which re-scans before removing and takes its own lock; when
 the daily timer holds that lock the step counts as deferred (not run) and the next tick retries.
 
 The archive cap (--archive-dir, --archive-max-gb, GB = 10^9 bytes), on EVERY run, low disk or not:
@@ -63,8 +66,8 @@ hard-linked from several entries is counted once, and only removing its last ent
 it. The scan gives up after ARCHIVE_SCAN_BUDGET seconds, removes nothing that run and reports
 archive_scan_timeout=1 (same alert). Nothing outside that directory is ever removed by the cap.
 
-Every removal by this tool itself (a codex release, an archive entry) runs `rm -rf` as the owner of
-that entry, and never as root: a root-owned entry is left alone, and so is a codex install reached
+Every removal by this tool itself (a codex release, an archive entry, npm cache files) runs as the owner
+of that entry, and never as root: a root-owned entry is left alone, and so is a codex install reached
 through a symlink. Those directories are user-writable; a symlink swapped in mid-run can then only
 reach what that user could remove anyway.
 
@@ -104,7 +107,7 @@ from dataclasses import dataclass, replace
 
 CLEANUP = "/usr/local/bin/cleanup"
 LOCK = "/run/lock/dev-worker-disk-guard.lock"
-# cleanup's own lock, shared by every reclaim entrypoint: cleanup itself (this guard's steps 3-5, the
+# cleanup's own lock, shared by every reclaim entrypoint: cleanup itself (this guard's steps 3, 5, 6, the
 # daily deps/worktree timer, a person), this guard's direct docker prunes (steps 1-2, through flock)
 # and the daily buildx/volume prune unit. Held = the step is deferred, never run concurrently.
 CLEANUP_LOCK = "/run/lock/dev-worker-cleanup.lock"
@@ -136,11 +139,20 @@ ARCHIVE_SCAN_BUDGET = 120   # seconds
 # Codex's app-server daemon, per user: current -> releases/<ver>, one release per auto-update.
 CODEX_DAEMON = ".codex/packages/app-server-daemon"
 CODEX_HOMES = ("/home",)            # /home/<user>/.codex (root's own is never pruned: see remove_as_owner)
+# npm's download cache, per home. It only grows: npm never expires it (dev-worker-1 held 11 GB on
+# 2026-12-17, 10 GB of it over a week old, while this guard reported EXHAUSTED at 3.5% free).
+NPM_CACHE = ".npm/_cacache"
+NPM_BUDGET = 900    # seconds for the whole step, all homes together
+# `npm cache verify` re-hashes every download it keeps, so it runs at most once per FULL_PRUNE_EVERY.
+# A run that had to wait or failed leaves no stamp: the next tick verifies again.
+NPM_VERIFY_STAMP = "/run/dev-worker-disk-guard.npm-verify"
 # A release dir or archive entry modified this recently may still be being written: never removed.
 YOUNG = 3600        # seconds
 # run_step's answer when `cleanup` refused because another run (the daily timer) holds its lock: the
 # step did not run, so it is a deferral, not a step that ran and failed.
 LOCKED = -1
+# ...and when npm was running. Not a value subprocess can return (-N = killed by signal N).
+NPM_BUSY = -1000
 
 # A docker client doing one of these has a pull or build in flight for as long as it runs.
 # Basenames, so /usr/bin/docker and the buildx/compose plugins all match.
@@ -156,6 +168,10 @@ START_WINDOW = 600  # seconds
 BUILD_START_WINDOW = 3600  # seconds
 # Where the walk steps (worktrees, deps) look; each is only searched while its filesystem is short.
 WALK_ROOTS = ("/workspace", "/home")
+# npm verbs that run a program and stay attached for as long as it lives. They use the cache only while
+# starting; every other npm command counts as using it for as long as it runs.
+NPM_RUN_VERBS = frozenset({"exec", "x", "run", "run-script", "start", "test", "t"})
+NPM_RUN_WINDOW = 3600   # seconds
 
 
 @dataclass(frozen=True)
@@ -205,6 +221,12 @@ def ladder(opts):
                               "--stopped-hours", str(opts.stopped_hours),
                               "--cache-keep-gb", "0"), 1800),
     ]
+    caches = npm_caches(opts.homes)
+    if caches:
+        steps.append(Step("npm-cache", False, (), NPM_BUDGET,
+                          fn=lambda roots: trim_npm_caches({c: caches[c] for c in roots},
+                                                           opts.npm_cache_days, dry_run=opts.dry_run),
+                          search=tuple(caches)))
     if opts.worktrees_remove:
         steps.append(Step("worktrees", False, (opts.cleanup, "--y", "--no-docker", "--worktrees",
                                                "--merged-days", str(opts.merged_days),
@@ -352,6 +374,11 @@ def guard(opts, measure=free_ratio, avail=free_bytes, run=None, log=print, busy=
             m["deferred"] = 1
             m.setdefault("deferred_reason", "cleanup-lock")
             continue
+        if rc == NPM_BUSY:
+            log(f"disk-guard: {step.name} deferred, npm is running")
+            m["deferred"] = 1
+            m.setdefault("deferred_reason", "npm-busy")
+            continue
         m["steps_run"] += 1
         if rc != 0:
             m["failed_steps"] += 1
@@ -457,6 +484,11 @@ def run_step(step):
     return r.returncode
 
 
+def as_owner(uid, gid):
+    """subprocess arguments that run a command as `uid`, without root's groups."""
+    return {} if os.geteuid() == uid else {"user": uid, "group": gid, "extra_groups": []}
+
+
 def remove_as_owner(path, uid, gid):
     """`rm -rf` one entry as its owner `uid`, NEVER as root (uid 0 is refused). The callers remove
     entries of user-writable directories: run as root, a symlink the user swaps in between the check
@@ -466,7 +498,7 @@ def remove_as_owner(path, uid, gid):
         print(f"disk-guard: {path} is owned by root; not removed (removals never run as root)",
               file=sys.stderr)
         return False
-    kw = {} if os.geteuid() == uid else {"user": uid, "group": gid, "extra_groups": []}
+    kw = as_owner(uid, gid)
     cmds = [["rm", "-rf", "--one-file-system", "--", path]]
     if os.path.isdir(path) and not os.path.islink(path):
         # Even its owner cannot empty a directory without u+w (or enter one without u+x): a Go module
@@ -558,6 +590,112 @@ def running_exes(proc="/proc"):
         except OSError:
             continue        # exited, or a kernel thread
     return exes
+
+
+def npm_caches(homes):
+    """{real path of a user's npm cache: the stat of that user's home}. ~/.npm may be a symlink (the
+    workers keep it on /workspace, so the filesystem it costs is the target's), but the cache must be a
+    real directory that belongs to the home's own user: a link to anyone else's files is not followed."""
+    found = {}
+    for home in sorted(glob.glob(os.path.join(homes, "*"))):
+        cache = os.path.realpath(os.path.join(home, NPM_CACHE))
+        try:
+            owner, st = os.stat(home), os.lstat(cache)
+        except OSError:
+            continue
+        if (os.path.basename(cache) == "_cacache" and stat.S_ISDIR(st.st_mode)
+                and st.st_uid == owner.st_uid != 0 and os.path.isdir(os.path.join(cache, "index-v5"))):
+            found[cache] = owner
+    return found
+
+
+def npm_using(cache, proc="/proc"):
+    """The npm command that may be using `cache` now, or "". One in another mount namespace counts when
+    it sees this cache at the same path (a service with PrivateTmp, a container that mounts it); one
+    that only runs a program counts for its first NPM_RUN_WINDOW."""
+    try:
+        here = os.stat(cache)
+        pids = [d for d in os.listdir(proc) if d.isdigit()]
+        with open(os.path.join(proc, "uptime")) as f:
+            uptime = float(f.read().split()[0])
+    except (OSError, ValueError, IndexError) as e:
+        return f"unknown: {e}"              # cannot tell: treat the cache as in use
+    for pid in pids:
+        try:
+            with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
+                # npm sets process.title, so its whole command line may be one argument.
+                words = f.read().decode(errors="replace").replace("\0", " ").split()
+            verb = npm_verb(words)
+            if verb is None or not os.path.samestat(here, os.stat(os.path.join(proc, pid, "root") + cache)):
+                continue
+            if verb in NPM_RUN_VERBS and uptime - started_at(proc, pid) > NPM_RUN_WINDOW:
+                continue
+        except (OSError, ValueError, IndexError):
+            continue                        # exited mid-read, or it does not see this cache
+        return " ".join(words)[:120]
+    return ""
+
+
+def npm_verb(words):
+    """The npm subcommand of a command line ("" when it has none yet), or None when it is not npm."""
+    if words and os.path.basename(words[0]) in ("node", "nodejs"):
+        words = words[1:]
+    name = os.path.basename(words[0]) if words else ""
+    if name in ("npx", "npx-cli.js"):
+        return "exec"
+    if name not in ("npm", "npm-cli.js"):
+        return None
+    return next((w for w in words[1:] if not w.startswith("-")), "")
+
+
+def trim_npm_caches(caches, days, dry_run=False, log=print, busy=npm_using, npm="npm",
+                    stamp=NPM_VERIFY_STAMP, budget=NPM_BUDGET):
+    """Step 4, for each cache in `caches` (see npm_caches), as the home's user, never as root.
+
+    Index first, downloads second: an index entry that is gone is a cache miss at any moment, also
+    beside a running install, while a download that is gone under a living entry is an error in npm.
+    `npm cache verify` then deletes the downloads no entry names. It also empties the cache's tmp/,
+    where a running install writes, so it waits while npm uses this cache.
+    Returns 1 when a command failed, else NPM_BUSY when a verify had to wait, else 0."""
+    deadline = time.monotonic() + budget
+    rc, waiting = 0, False
+    for cache, owner in caches.items():
+        def run(*cmd):
+            return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
+                                  timeout=max(1, deadline - time.monotonic()), cwd="/", check=False,
+                                  env={"HOME": os.path.dirname(cache),
+                                       "PATH": "/usr/local/bin:/usr/bin:/bin"},
+                                  **as_owner(owner.st_uid, owner.st_gid))
+        try:
+            # -mmin: -mtime +7 means eight days. -delete before -printf: counts only what went.
+            r = run("find", os.path.join(cache, "index-v5"), "-xdev", "-type", "f",
+                    "-mmin", f"+{days * 1440}", *([] if dry_run else ["-delete"]), "-printf", ".")
+            log(f"  npm-cache: {cache}: {'would drop' if dry_run else 'dropped'} {len(r.stdout)} "
+                f"index entries over {days} days old")
+            if r.returncode != 0:
+                log(f"  npm-cache: find exit {r.returncode}: {r.stderr.strip()[-300:]}")
+                rc = 1
+            mark = f"{stamp}.{owner.st_uid}"
+            if dry_run or not full_prune_due(mark, time.time()):
+                continue
+            what = busy(cache)              # after the find, right before the verify
+            if what:
+                log(f"  npm-cache: {cache}: verify waits for a running npm: {what}")
+                waiting = True
+                continue
+            r = run(npm, "cache", "verify", "--cache", os.path.dirname(cache))
+            for line in r.stdout.splitlines():
+                if "garbage-collected" in line:
+                    log(f"  npm-cache: {line.strip()}")
+            if r.returncode != 0:
+                log(f"  npm-cache: npm cache verify exit {r.returncode}: {r.stderr.strip()[-300:]}")
+                rc = 1
+            else:
+                touch(mark, time.time())
+        except (OSError, subprocess.SubprocessError) as e:
+            log(f"  npm-cache: {cache}: {e}")
+            rc = 1
+    return rc or (NPM_BUSY if waiting else 0)
 
 
 def codex_daemon_dirs(roots):
@@ -989,6 +1127,9 @@ def parse_args(argv):
     p.add_argument("--image-days", type=int, default=3)
     p.add_argument("--stopped-hours", type=int, default=24)
     p.add_argument("--deps-days", type=int, default=3)
+    p.add_argument("--npm-cache-days", type=int, default=7,
+                   help="npm cache index entries not written for this many days go (default 7)")
+    p.add_argument("--homes", default="/home", help=argparse.SUPPRESS)
     p.add_argument("--merged-days", type=int, default=1)
     p.add_argument("--worktree-days", type=int, default=30)
     p.add_argument("--worktrees-remove", action="store_true",
@@ -1017,6 +1158,8 @@ def parse_args(argv):
         p.error("need 0 < --critical < --low < --target < 100")
     if a.docker_fs not in a.watch:
         p.error("--docker-fs must be one of the --watch paths")
+    if a.npm_cache_days < 1:
+        p.error("--npm-cache-days must be at least 1")
     if a.archive_max_gb <= 0:
         p.error("--archive-max-gb must be positive")
     return a
