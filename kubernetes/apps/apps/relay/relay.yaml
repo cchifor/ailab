@@ -709,6 +709,8 @@ spec:
         env:
         - name: NODE_ENV
           value: production
+        - name: RELAY_DURABLE_STARTS
+          value: '1'
         # Browser sign-in through the ailab Keycloak (ADR 0038, docs/runbooks/keycloak.md). Rollback =
         # `local` (the administrator-token sign-in; RELAY_ADMIN_TOKEN stays in relay-secrets).
         # OIDC_CLIENT_SECRET comes from relay-secrets and MUST equal Keycloak's `relay` client secret.
