@@ -96,6 +96,14 @@ the roll and in a rollback.
 network with no way out, with one dummy token. The database was a **production-size copy** taken on 2026-12-17 at 11:16:23Z: 42,496
 journal rows, 33 routes, 20 accounts, 57 plugins. Deploy 9's published image ran on it first and is the baseline.
 
+**Every result in this record comes from the test container, none from production.** One staging script did reach production that day, from
+11:41Z to 11:43Z (deploy 9's record, "After the roll"). What that run printed was thrown away.
+- The steps in the two tables below and the switches' checks ran before it, from 11:17Z to 11:36Z. They never used `kubectl`: they ran
+  inside the test container, through Docker.
+- The record's own commands ran after it, from 11:44Z to 12:05Z: the check at the top, `claude_settings`, the count and the purge, the plugin count and
+  the repair. The scripts then had no kubeconfig, and checked before each step that their commands reached the test container. These runs
+  also repeated every row of the second table and every switch, with the same results.
+
 **One limit differs from production.** The workstation was short of memory that day, so the router had 1,536 MiB and 2 CPUs, where
 production has 3,584 MiB and 4. It used at most 665 MiB, and nothing was killed. Compare the start times only with each other.
 
@@ -212,8 +220,8 @@ requests are still served. Report the step and the time to dev-worker-3.
 ## The settings command
 
 One command for the `provider-claude` settings, for "Rollback" and for "Later". It reads the live values, applies the change, leaves
-out `sessionStorage` when it is off, so that a save never writes it, and then reads the settings again. `null` removes a key. The admin
-token stays inside the pod.
+out `sessionStorage` when it is off, so that a save never writes it, and then reads the entry in `/data/plugins.yml`. That file is what the
+next image loads; the API also shows defaults that are not saved. `null` removes a key. The admin token stays inside the pod.
 ```sh
 claude_settings() {
   kubectl --context admin@ai -n llm-router exec deploy/llm-router -c router -- node -e '
@@ -230,12 +238,12 @@ claude_settings() {
       const put = await fetch(url, { method: "PATCH", body: JSON.stringify({ values }),
         headers: { ...headers, "if-match": got.headers.get("etag") } });
       if (!put.ok) stop(1, "NOT SAVED: HTTP", put.status, await put.text());
-      const now = await (await fetch(url, { headers })).json();
-      const read = { ...now.values };
-      if (!read.sessionStorage) delete read.sessionStorage;
+      const file = require("yaml").parse(require("fs").readFileSync("/data/plugins.yml", "utf8"));
+      const saved = file.plugins.find((p) => p.name === "provider-claude").config;
       const flat = (o) => JSON.stringify(Object.entries(o).sort());
-      if (flat(read) !== flat(values)) stop(1, "NOT SAVED as sent. The router now has", JSON.stringify(read));
-      console.log("saved:", JSON.stringify(read));
+      if (flat(saved) !== flat(values)) stop(1, "NOT SAVED as sent. The file has", JSON.stringify(saved));
+      console.log("saved:", JSON.stringify(saved));
+      const now = await (await fetch(url, { headers })).json();
       if (!now.active) stop(2, "SAVED, BUT THE PLUGIN IS NOT ACTIVE");
     })().catch((error) => stop(1, "FAILED:", error.message));' "$1"
 }
@@ -247,10 +255,11 @@ Deploy 9's own procedure for new installations has a step that re-saves `provide
 
 ## Rollback
 
-1. **Read the saved entry** with the command at the top of this record. If it holds one of the new keys, remove them all and read it again:
+1. **Read the saved entry** with the command at the top of this record. If it holds one of the new keys, remove them all:
    ```sh
    claude_settings '{"sessionStorage":null,"thinking":null,"contextManagement":null,"promptCache":null,"clientHints":"drop"}'
    ```
+   Then read the entry again with the command at the top. **Do not merge the revert before it shows only the five old fields.**
 2. **Revert this change.** That restores:
    - the router and backup-init image
      `registry.chifor.me/llm-router/router@sha256:1f63f102ca5061bd7bb84dd8b8daa0060052eedae9f5760d2b697ddf34c65c2b`;
