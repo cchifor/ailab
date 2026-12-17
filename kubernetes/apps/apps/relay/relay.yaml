@@ -709,7 +709,7 @@ spec:
         env:
         - name: NODE_ENV
           value: production
-        # Durable Pi sessions (docs/runbooks/durable-sessions.md, "Activation and rollback"). HUB-WIDE: every capable
+        # Durable Pi sessions (relay docs/runbooks/durable-sessions.md at v0.25.2, "Activation and rollback"). HUB-WIDE: every capable
         # Pi Add (a signed release with piCaptureRecovery 1) starts a durable, suspendable and resumable session.
         # Removing this entry (or 0) refuses only NEW durable admissions, Resume and admin Suspend. It does NOT stop
         # the sweeper's suspensions, expiries and purges; suspended sessions stay pinned and charged and can no longer
