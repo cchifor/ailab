@@ -27,9 +27,9 @@ only their roots on a still-short fs (a full / does not cost /workspace a worktr
   3. docker        `cleanup --y --keep-stacks`: stopped containers that are not part of a compose
                    stack and finished --stopped-hours ago, images no surviving container uses and
                    older than --image-days. Compose stacks and named volumes are never touched.
-  4. npm-cache     npm's download cache, /home/<user>/.npm/_cacache: index entries nothing has written for
-                   --npm-cache-days go (to npm a package without one is simply not cached), then
-                   `npm cache verify` deletes the downloads no index entry names. Waits while npm runs.
+  4. npm-cache     npm's download cache, /home/<user>/.npm/_cacache: index entries older than
+                   --npm-cache-days go (to npm a package without one is simply not cached), then npm's own
+                   cache verify deletes the downloads no index entry names. Waits while npm runs.
   5. worktrees     `cleanup --worktrees` (only with --worktrees-remove): whole linked worktrees that
                    are clean and merged, idle --merged-days; or stale, idle 30 days on a remote.
   6. deps          `cleanup --deps --deps-days N`: node_modules / .venv / Rust target in worktrees
@@ -98,6 +98,7 @@ import argparse
 import glob
 import json
 import os
+import shutil
 import stat
 import subprocess
 import sys
@@ -143,9 +144,29 @@ CODEX_HOMES = ("/home",)            # /home/<user>/.codex (root's own is never p
 # 2026-12-17, 10 GB of it over a week old, while this guard reported EXHAUSTED at 3.5% free).
 NPM_CACHE = ".npm/_cacache"
 NPM_BUDGET = 900    # seconds for the whole step, all homes together
-# `npm cache verify` re-hashes every download it keeps, so it runs at most once per FULL_PRUNE_EVERY.
-# A run that had to wait or failed leaves no stamp: the next tick verifies again.
-NPM_VERIFY_STAMP = "/run/dev-worker-disk-guard.npm-verify"
+# The verify re-hashes every download it keeps, so the step runs at most once per FULL_PRUNE_EVERY. A run
+# that had to wait or failed leaves no stamp: the next tick tries again.
+NPM_TRIM_STAMP = "/run/dev-worker-disk-guard.npm-trim"
+SYSTEM_PATH = "/usr/local/bin:/usr/bin:/bin"
+# Through npm's own cache library. Age is the entry's `time` (when npm last fetched or revalidated it), not
+# the file's mtime: verify rewrites every index file it keeps, and keeps `time`. Entries first: an entry
+# that is gone is a cache miss at any moment, a download that is gone under a living entry is an npm error,
+# so a trim that is killed half-way leaves a cache npm can use.
+NPM_TRIM_JS = """
+const [lib, cache, before, dry] = process.argv.slice(1)
+const c = require(lib)
+;(async () => {
+  let n = 0
+  for (const e of Object.values(await c.ls(cache))) {
+    if (!(e.time < Number(before))) continue
+    n++
+    if (!dry) await c.rm.entry(cache, e.key, { removeFully: true })
+  }
+  if (dry) return console.log(`would drop ${n} index entries`)
+  const s = await c.verify(cache)
+  console.log(`dropped ${n} index entries, freed ${(s.reclaimedSize / 1e9).toFixed(2)} GB`)
+})().catch(e => { console.error(e); process.exit(1) })
+"""
 # A release dir or archive entry modified this recently may still be being written: never removed.
 YOUNG = 3600        # seconds
 # run_step's answer when `cleanup` refused because another run (the daily timer) holds its lock: the
@@ -612,26 +633,33 @@ def npm_caches(homes):
 def npm_using(cache, proc="/proc"):
     """The npm command that may be using `cache` now, or "". One in another mount namespace counts when
     it sees this cache at the same path (a service with PrivateTmp, a container that mounts it); one
-    that only runs a program counts for its first NPM_RUN_WINDOW."""
+    that only runs a program counts for its first NPM_RUN_WINDOW. What cannot be told counts as using."""
     try:
         here = os.stat(cache)
         pids = [d for d in os.listdir(proc) if d.isdigit()]
         with open(os.path.join(proc, "uptime")) as f:
             uptime = float(f.read().split()[0])
     except (OSError, ValueError, IndexError) as e:
-        return f"unknown: {e}"              # cannot tell: treat the cache as in use
+        return f"unknown: {e}"
     for pid in pids:
         try:
             with open(os.path.join(proc, pid, "cmdline"), "rb") as f:
                 # npm sets process.title, so its whole command line may be one argument.
                 words = f.read().decode(errors="replace").replace("\0", " ").split()
-            verb = npm_verb(words)
-            if verb is None or not os.path.samestat(here, os.stat(os.path.join(proc, pid, "root") + cache)):
+        except OSError:
+            continue                        # exited
+        verb = npm_verb(words)
+        if verb is None:
+            continue
+        try:
+            if not os.path.samestat(here, os.stat(os.path.join(proc, pid, "root") + cache)):
                 continue
             if verb in NPM_RUN_VERBS and uptime - started_at(proc, pid) > NPM_RUN_WINDOW:
                 continue
+        except (FileNotFoundError, NotADirectoryError, ProcessLookupError):
+            continue                        # it has no such cache, or it exited
         except (OSError, ValueError, IndexError):
-            continue                        # exited mid-read, or it does not see this cache
+            pass                            # npm, and no telling what it uses: it counts
         return " ".join(words)[:120]
     return ""
 
@@ -648,53 +676,46 @@ def npm_verb(words):
     return next((w for w in words[1:] if not w.startswith("-")), "")
 
 
-def trim_npm_caches(caches, days, dry_run=False, log=print, busy=npm_using, npm="npm",
-                    stamp=NPM_VERIFY_STAMP, budget=NPM_BUDGET):
-    """Step 4, for each cache in `caches` (see npm_caches), as the home's user, never as root.
-
-    Index first, downloads second: an index entry that is gone is a cache miss at any moment, also
-    beside a running install, while a download that is gone under a living entry is an error in npm.
-    `npm cache verify` then deletes the downloads no entry names. It also empties the cache's tmp/,
-    where a running install writes, so it waits while npm uses this cache.
-    Returns 1 when a command failed, else NPM_BUSY when a verify had to wait, else 0."""
+def trim_npm_caches(caches, days, dry_run=False, log=print, busy=npm_using, npm=None, node=None,
+                    stamp=NPM_TRIM_STAMP, budget=NPM_BUDGET, now=None):
+    """Step 4, for each cache in `caches` (see npm_caches): NPM_TRIM_JS, as the home's user, never as
+    root. The verify in it also empties the cache's tmp/, where a running install writes, so the step
+    waits while npm uses this cache. Returns 1 when a command failed, else NPM_BUSY when it had to wait,
+    else 0."""
+    now = time.time() if now is None else now
     deadline = time.monotonic() + budget
+    cli = os.path.realpath(npm or shutil.which("npm", path=SYSTEM_PATH) or "/usr/bin/npm")
+    lib = os.path.join(os.path.dirname(os.path.dirname(cli)), "node_modules", "cacache")
+    node = node or shutil.which("node", path=SYSTEM_PATH) or "node"
     rc, waiting = 0, False
     for cache, owner in caches.items():
-        def run(*cmd):
-            return subprocess.run(cmd, stdin=subprocess.DEVNULL, capture_output=True, text=True,
-                                  timeout=max(1, deadline - time.monotonic()), cwd="/", check=False,
-                                  env={"HOME": os.path.dirname(cache),
-                                       "PATH": "/usr/local/bin:/usr/bin:/bin"},
-                                  **as_owner(owner.st_uid, owner.st_gid))
-        try:
-            # -mmin: -mtime +7 means eight days. -delete before -printf: counts only what went.
-            r = run("find", os.path.join(cache, "index-v5"), "-xdev", "-type", "f",
-                    "-mmin", f"+{days * 1440}", *([] if dry_run else ["-delete"]), "-printf", ".")
-            log(f"  npm-cache: {cache}: {'would drop' if dry_run else 'dropped'} {len(r.stdout)} "
-                f"index entries over {days} days old")
-            if r.returncode != 0:
-                log(f"  npm-cache: find exit {r.returncode}: {r.stderr.strip()[-300:]}")
-                rc = 1
-            mark = f"{stamp}.{owner.st_uid}"
-            if dry_run or not full_prune_due(mark, time.time()):
+        mark = f"{stamp}.{owner.st_uid}"
+        if not dry_run:
+            if not full_prune_due(mark, now):
                 continue
-            what = busy(cache)              # after the find, right before the verify
+            what = busy(cache)
             if what:
-                log(f"  npm-cache: {cache}: verify waits for a running npm: {what}")
+                log(f"  npm-cache: {cache}: waits for a running npm: {what}")
                 waiting = True
                 continue
-            r = run(npm, "cache", "verify", "--cache", os.path.dirname(cache))
-            for line in r.stdout.splitlines():
-                if "garbage-collected" in line:
-                    log(f"  npm-cache: {line.strip()}")
-            if r.returncode != 0:
-                log(f"  npm-cache: npm cache verify exit {r.returncode}: {r.stderr.strip()[-300:]}")
-                rc = 1
-            else:
-                touch(mark, time.time())
+        try:
+            r = subprocess.run(
+                [node, "-e", NPM_TRIM_JS, lib, cache, str(int((now - days * 86400) * 1000)),
+                 *(["dry"] if dry_run else [])],
+                stdin=subprocess.DEVNULL, capture_output=True, text=True, check=False, cwd="/",
+                timeout=max(1, deadline - time.monotonic()), env={"HOME": "/", "PATH": SYSTEM_PATH},
+                **as_owner(owner.st_uid, owner.st_gid))
         except (OSError, subprocess.SubprocessError) as e:
-            log(f"  npm-cache: {cache}: {e}")
+            log(f"  npm-cache: {cache}: {type(e).__name__}")
             rc = 1
+            continue
+        if r.returncode != 0:
+            log(f"  npm-cache: {cache}: exit {r.returncode}: {r.stderr.strip()[-300:]}")
+            rc = 1
+            continue
+        log(f"  npm-cache: {cache}: {r.stdout.strip()[:200]} (older than {days} days)")
+        if not dry_run:
+            touch(mark, now)
     return rc or (NPM_BUSY if waiting else 0)
 
 
@@ -1128,7 +1149,7 @@ def parse_args(argv):
     p.add_argument("--stopped-hours", type=int, default=24)
     p.add_argument("--deps-days", type=int, default=3)
     p.add_argument("--npm-cache-days", type=int, default=7,
-                   help="npm cache index entries not written for this many days go (default 7)")
+                   help="npm cache entries older than this many days go (default 7)")
     p.add_argument("--homes", default="/home", help=argparse.SUPPRESS)
     p.add_argument("--merged-days", type=int, default=1)
     p.add_argument("--worktree-days", type=int, default=30)

@@ -529,7 +529,7 @@ dev_worker_disk_guard_target: 25
 dev_worker_disk_guard_critical: 5
 dev_worker_disk_guard_image_days: 3
 dev_worker_disk_guard_deps_days: 3
-# npm never expires its download cache (~/.npm/_cacache): index entries not written for this many days go.
+# npm never expires its download cache (~/.npm/_cacache): entries older than this many days go.
 dev_worker_disk_guard_npm_cache_days: 7
 
 # Daily trim of /workspace and / (tasks/fstrim.yml, tag fstrim). Both disks are thin LVs on the host's

@@ -1667,12 +1667,14 @@ Since 2026-10-09 the guard also:
 Since 2026-12-17 it also trims npm's download cache, for each `/home/<user>` (`~/.npm/_cacache`):
 - **Why:** npm never expires it. dev-worker-1 fell to 3.5% free and the guard reported EXHAUSTED while 10 GB of old
   downloads sat there. What had filled the disk was 17 merged worktrees (20 GB) and one e2e stack within a day.
-- **Removes** index entries that nothing has written for `dev_worker_disk_guard_npm_cache_days` (7). To npm such a
-  package is just not cached. Then `npm cache verify`, at most once an hour, deletes the downloads that no entry names.
-  All of it runs as the user, and only on a cache that belongs to that user.
-- **Waits** with the verify while an npm that can see this cache is running, because `npm cache verify` also empties the
-  cache's `tmp/`. An attached `npm run`/`npx` counts for its first hour. The step is then deferred (`reason="npm-busy"`)
-  and the next tick retries. An install that starts during the verify itself (seconds) is not protected.
+- **Removes** index entries older than `dev_worker_disk_guard_npm_cache_days` (7), counted from when npm last fetched or
+  revalidated them. To npm such a package is just not cached. Then npm's own cache verify deletes the downloads that no
+  entry names. At most once an hour, as the user, and only on a cache that belongs to that user.
+- **Waits** while an npm that can see this cache is running, because the verify also empties the cache's `tmp/`. An
+  attached `npm run`/`npx` counts for its first hour, an npm that cannot be inspected always. The step is then deferred
+  (`reason="npm-busy"`) and the next tick retries. An install that starts during the step itself (seconds) is not protected.
+- **Fails loudly** if a later npm moves the cache library it uses (`<npm>/node_modules/cacache`):
+  `DevWorkerDiskGuardFailing`.
 - **Not covered:** uv's cache (`~/.cache/uv`) and caches an agent keeps elsewhere (`~/.cache/test-runner`). By hand, as
   the user: `uv cache prune`.
 
