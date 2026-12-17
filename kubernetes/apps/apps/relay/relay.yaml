@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.25.1-release-193769
-        chifor.me/source-commit: cb83d1fb63a0e8e786edf76265c10fa9d08162a2
+        chifor.me/release: relay-0.25.2-release-194698
+        chifor.me/source-commit: 2955e9544d445441c9937b3e15af03bdfea2a303
         backup.velero.io/backup-volumes: data,dumps,archive-backup
     spec:
       automountServiceAccountToken: false
@@ -134,18 +134,23 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
-      # Rollback from v0.25.1: prefer a forward fix. Restore the matched pre-roll schema-121 backup set.
-      # Operator verifies its database dump AND archive volume immediately before merge; record its ID here and
-      # in the PR. Pre-roll backup-set ID (schema 121): 20261216T133254Z-0111c63d-0827-43b5-82d8-3f1393b5c35a
-      # Set verified 13:33Z (job relay-postgres-dump-manual-v0251-1332, COMPLETE, 0 bad sums); on the volume until the 12-17 00:15Z
-      # nightly replaces it, then only in Velero backup relay-preroll-v0251-20261216 (TTL to 2027-01-15); never velero-daily-20261217*.
-      # Keep services stopped and follow recovery fencing. Restore v0.24.0 release file and signed images from
-      # ailab bb9e0ded80c80dec8b036e4af99d81aa5f46c73f (run 192979).
-      # Control plane sha256:b2cb9a709b012891c3e8a6e6bda15522adadcfcf1ac4eb0e7a951fa7a1d1c3d2.
-      # Only while durable starts were never activated: stop the hub, suspend Flux, restore that set, verify 1..121,
-      # then revert this whole pin incl. session-release-floor and observer config. Never roll back the image alone: the gate fails closed.
-      # After activation: set RELAY_DURABLE_STARTS to 0 and roll forward on v0.25.x; never restore the 121 set then.
-      # Stop if schema is not exactly 1..121. Never down-migrate, edit rows or falsify candidate schema.
+      # Rollback from v0.25.2: prefer a forward fix. The schema is the same (1..123), so the rollback is a revert of the
+      # whole pin to v0.25.1 WITHOUT a restore: release file, signed images, control plane and observer config from
+      # ailab e1f20f6986cc60b34b04381c8c5c2229dcc98318 (run 193769), control plane sha256:cf2f213c781677553612e11a89b7f6301a0e3a1920c9399ee5bd7ccb8efeb237,
+      # retaining the release-floor wiring (v0.25.1 is schema 123, so the floor admits it). Never roll back an image alone.
+      # Archive format is unchanged. Verify schema 1..123 before and after; stop if different.
+      # Restore the matched pre-roll schema-123 set below ONLY for confirmed data damage and only while durable starts were
+      # never activated: stop the hub, suspend Flux, follow recovery fencing, restore the set, verify 1..123, then revert.
+      # After activation: set RELAY_DURABLE_STARTS to 0 and fix forward on v0.25.x; never restore the 123 set then.
+      # Operator verifies its database dump AND archive volume immediately before merge; record its ID here and in the PR.
+      # Pre-roll backup-set ID (schema 123): 20261217T035812Z-50eab654-6dc1-4030-8ed7-c98f4d04202f
+      # Independent pre-roll retention: set verified 03:59Z (job relay-postgres-dump-manual-v0252-0358, COMPLETE, 0 bad sums, 14 archives, 2,981,655,591 stored bytes, dump sha256 a31040f2f114e7f869420509722b015dbd308e2eed5cf91da1e11d1de1372260, SHA256SUMS aac0591517b1beb313c6e02e5be6ea79daf7935af4da77767b18ec50de800d90, live schema 1..123); on relay-archive-backup until the 12-18 00:15Z nightly replaces it, then in Velero backup relay-preroll-v0252-20261217 (Completed 04:00:23Z, 560/560 items, 0 errors, archive volume 2,994,516,741 of 2,994,516,741 bytes, expires 2027-01-16T03:59:55Z); never velero-daily-20261218*
+      # Never down-migrate, edit migration rows or falsify the candidate schema.
+      # Historical, the only recovery point below schema 123: v0.25.1 pre-roll set (schema 121)
+      # 20261216T133254Z-0111c63d-0827-43b5-82d8-3f1393b5c35a, verified 2026-12-16 13:33Z (job
+      # relay-postgres-dump-manual-v0251-1332, COMPLETE, 0 bad sums), in Velero backup relay-preroll-v0251-20261216
+      # (TTL to 2027-01-15); its rollback target was v0.24.0 run 192979, ailab bb9e0ded80c80dec8b036e4af99d81aa5f46c73f,
+      # control plane sha256:b2cb9a709b012891c3e8a6e6bda15522adadcfcf1ac4eb0e7a951fa7a1d1c3d2.
       # Rollback from v0.24.0: prefer a forward fix. Image-only rollback is not supported on schema 121.
       # Restore the operator's matched pre-roll database dump AND archive volume, taken immediately before
       # the roll. Record that backup-set ID here and in the pin PR BEFORE merge. Follow the recovery fencing
@@ -572,21 +577,22 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.25.1, source cb83d1fb63a0e8e786edf76265c10fa9d08162a2.
-      # release v0.25.1 / run 193769; schema 121 -> 123 (migrations 122..123; PostgreSQL >=14).
-      # Fix: Stop/Remove/lifetime finals were lost; holder guard check by /proc/1/status; pre-begin failure reported.
+      # Relay v0.25.2, source 2955e9544d445441c9937b3e15af03bdfea2a303.
+      # release v0.25.2 / run 194698; schema 1..123 unchanged (no migration; PostgreSQL >=14).
+      # Fix: native restore: own Git restore budget (#964), start-job-aware sweeper (#965), safe harness-home creation (#966),
+      # restore order logs (#968), omitted-mode approval (#971), capacity preview only for native capture (#972).
       # Full signed release: durable Pi sessions and Linux self-service connect with a code.
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts stays OFF. Activation is a separate operator-approved pin after acceptance.
-      # Release file and signed worker images: v0.25.1. Existing environments stay frozen until revised.
+      # Release file and signed worker images: v0.25.2. Existing environments stay frozen until revised.
       # Pair/revise only after post-roll verification; meet the minimum and pre-pull proxy changes.
       # The two init containers below (session-release-floor, then migrate) need no cluster release;
       # the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
-      # egress-proxy, worker-runtime-pi) SIGNED 2026-12-16 13:31Z at v0.25.1, all four verified by the active key (receipts relay #963#issuecomment-183550 and ailab #2425#issuecomment-183551); acceptance part 1 PASS on worker-runtime-pi sha256:483afbb59793, runsc on relay-worker-1, run 193769, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 510972a0741fe55c68f78c4e2f1337cf1839baad5c1084d525166a02e62fe9bc; the control plane is not signed.
+      # egress-proxy, worker-runtime-pi) SIGNED 2026-12-17 03:48Z at v0.25.2, all four verified by the active key (receipt relay #970#issuecomment-185408); acceptance part 1 PASS on worker-runtime-pi sha256:313d419f94ca, runsc on relay-worker-1, run 194698, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 19f1877efa9edc8c7ad81b79d25a16e7f609f9ccfa34955487b28ad34f9fe903; the control plane is not signed.
       # Init 1, session-release-floor: refuses an image below the installed schema (below 122 once >= 118), so no
       # image-only rollback. Init 2, migrate: the pinned image's migrations and bootstrap, gated on the backup marker.
-      - image: registry.chifor.me/relay/control-plane@sha256:cf2f213c781677553612e11a89b7f6301a0e3a1920c9399ee5bd7ccb8efeb237
+      - image: registry.chifor.me/relay/control-plane@sha256:7ede0eb96ed7388a30147f3fb743cb3b6b68ef3c803f4b497679ccb89862e2f7
         workingDir: /app
         envFrom:
         - secretRef:
@@ -630,7 +636,7 @@ spec:
           limits:
             cpu: '1'
             memory: 512Mi
-      - image: registry.chifor.me/relay/control-plane@sha256:cf2f213c781677553612e11a89b7f6301a0e3a1920c9399ee5bd7ccb8efeb237
+      - image: registry.chifor.me/relay/control-plane@sha256:7ede0eb96ed7388a30147f3fb743cb3b6b68ef3c803f4b497679ccb89862e2f7
         workingDir: /app
         envFrom:
         - secretRef:
@@ -682,19 +688,20 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.25.1, source cb83d1fb63a0e8e786edf76265c10fa9d08162a2.
-      # release v0.25.1 / run 193769; schema 121 -> 123 (migrations 122..123; PostgreSQL >=14).
-      # Fix: Stop/Remove/lifetime finals were lost; holder guard check by /proc/1/status; pre-begin failure reported.
+      # Relay v0.25.2, source 2955e9544d445441c9937b3e15af03bdfea2a303.
+      # release v0.25.2 / run 194698; schema 1..123 unchanged (no migration; PostgreSQL >=14).
+      # Fix: native restore: own Git restore budget (#964), start-job-aware sweeper (#965), safe harness-home creation (#966),
+      # restore order logs (#968), omitted-mode approval (#971), capacity preview only for native capture (#972).
       # Full signed release: durable Pi sessions and Linux self-service connect with a code.
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts stays OFF. Activation is a separate operator-approved pin after acceptance.
-      # Release file and signed worker images: v0.25.1. Existing environments stay frozen until revised.
+      # Release file and signed worker images: v0.25.2. Existing environments stay frozen until revised.
       # Pair/revise only after post-roll verification; meet the minimum and pre-pull proxy changes.
       # Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
-      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-16 13:31Z at v0.25.1, all four verified by the active key (receipts relay #963#issuecomment-183550 and ailab #2425#issuecomment-183551); acceptance part 1 PASS on worker-runtime-pi sha256:483afbb59793, runsc on relay-worker-1, run 193769, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 510972a0741fe55c68f78c4e2f1337cf1839baad5c1084d525166a02e62fe9bc;
+      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-17 03:48Z at v0.25.2, all four verified by the active key (receipt relay #970#issuecomment-185408); acceptance part 1 PASS on worker-runtime-pi sha256:313d419f94ca, runsc on relay-worker-1, run 194698, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 19f1877efa9edc8c7ad81b79d25a16e7f609f9ccfa34955487b28ad34f9fe903;
       # the control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:cf2f213c781677553612e11a89b7f6301a0e3a1920c9399ee5bd7ccb8efeb237
+      - image: registry.chifor.me/relay/control-plane@sha256:7ede0eb96ed7388a30147f3fb743cb3b6b68ef3c803f4b497679ccb89862e2f7
         workingDir: /app
         envFrom:
         - secretRef:
