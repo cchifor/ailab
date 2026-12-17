@@ -105,8 +105,8 @@ spec:
       labels:
         app: llm-router
       annotations:
-        chifor.me/source-commit: a3234ecd600a0d8f549a500deb275994d318a3ba
-        chifor.me/release: router-0.1.0-20261217-main-a3234ec
+        chifor.me/source-commit: 16a1f62815ecd7b790f603da9c8b8d284cc23a10
+        chifor.me/release: router-0.1.0-20261217-main-16a1f62
     spec:
       automountServiceAccountToken: false # the router needs no API access
       tolerations:
@@ -122,15 +122,14 @@ spec:
       # Recreate stops the previous writer before this consistent backup runs.
       # The pinned script verifies an existing COMPLETE snapshot and exits 0;
       # later restarts never overwrite it. Retain this backup while init is present.
-      # The label stays pre-status-hours-20261217, from deploy 9, which added seven tables. Deploy 10 changes no schema, so the init
-      # container only verifies that snapshot. A new label needs twice the database plus 64 MiB free on /data, and the pinned
-      # script copies the whole database: once Claude session storage is on, do not change the label before the script leaves
-      # the encrypted session rows out (llm-router ADR 0008).
+      # The label moves to pre-status-hours-20261217 (deploy 9): this release adds seven tables and twelve triggers on first
+      # start, so the roll takes a fresh snapshot of the database the previous image closed, before the new router opens it.
+      # A new label needs twice the database plus 64 MiB free on /data. Keep the label when a release changes no schema.
       # The container name is historical (it dates from the 2026-11-24 inference-sessions migration) and is kept:
       # runbooks and log commands name it. It backs up before every label, not only that one.
       initContainers:
         - name: backup-before-inference-sessions
-          image: registry.chifor.me/llm-router/router@sha256:ad238e872f8875956d87b91aa563ac0fe7bf6315fef2007c24bd1edfeff18758
+          image: registry.chifor.me/llm-router/router@sha256:1f63f102ca5061bd7bb84dd8b8daa0060052eedae9f5760d2b697ddf34c65c2b
           command: [node, /app/deploy/backup-router.mjs]
           env:
             - {name: ROUTER_BACKUP_LABEL, value: pre-status-hours-20261217}
@@ -146,12 +145,11 @@ spec:
             - {name: tmp, mountPath: /tmp}
       containers:
         - name: router
-          # llm-router main a3234ec (the merge of #292): the live 16a1f62 plus 6 PRs. Nothing changes for callers at the roll. Two
-          # features ship switched OFF, because this installation has defaults epoch 0: #290, thinking, context edits and
-          # prompt caching on native Messages, and #292 with #294, encrypted Claude session storage. The second also reads an
-          # optional ROUTER_SESSION_KEY. It is not set here, and the router starts and serves without it. #289 is a Status
-          # reader on deploy 9's hourly tables that no setting turns on yet, and #293 its labels; Status still reads the
-          # journal. #295 changes tests. Each switch is a change of its own: see "Later" in the record.
+          # llm-router main 16a1f62 (the merge of #291): the live b194391 plus 4 PRs. #285 writes hourly totals per route
+          # name, caller and latency into new tables; Status still reads the journal. #287 adds an installation defaults
+          # epoch: this installation gets epoch 0, which keeps every default it had (Claude tools by default are for new
+          # installations only). #291 gives a Claude run slot back after a fast exit, and answers an upstream 400 or 404 on
+          # native Messages at once, where a 404 took about 3 minutes and ended in 502. #288 changes a test.
           # #284's Claude catalogue, CLI profiles and canary stay off here, as in deploy 8: the saved claudeVersion stays
           # 2.1.283, and this deployment sets neither ROUTER_CLAUDE_CLI_CANARY nor ROUTER_CLAUDE_MODEL_ALIASES. Setting
           # either one, or saving claudeVersion 2.1.321, switches the seats it names (the last two: every Claude seat) to the
@@ -160,16 +158,17 @@ spec:
           # deployment sets neither of its two variables. Setting it, directly or through a new envFrom, ACTIVATES a plugin
           # that has never been staged or rolled here: that is an owner decision with its own runbook (llm-router ADR 0006),
           # never a side effect of wiring a secret.
-          # No schema change (user_version stays 9), and nothing new on /data while the switches are off. Staged on a
-          # production-size copy with a stand-in for api.anthropic.com, so no live seat was called: forward, rollback and
-          # forward again, with evictions, and each switch on and off.
-          # Relay publication 195263; archive sha256:944f7d8d70ed0d775fe042d3328ef265b827a4dd39358902c507e23a87b019ec;
-          # see relay-router-main-a3234ec-20261217.md.
+          # The first start adds the tables in place (user_version stays 9) and fills them from the journal in the background,
+          # in half a minute to a minute, while the router answers. No required setting or environment variable is new. Staged on a
+          # production-size copy with a stand-in for api.anthropic.com, so no live seat was called: forward, two rollbacks,
+          # a kill during the import, and forward again, with the new tables recounted independently each time.
+          # Relay publication 194940; archive sha256:62ac91ff2c753cf64c96d3614b71f79c42fa87da4f842406ecaa4868b2d2d038;
+          # see relay-router-main-16a1f62-20261217.md.
           # Rollback: revert this change (the previous image
-          # registry.chifor.me/llm-router/router@sha256:1f63f102ca5061bd7bb84dd8b8daa0060052eedae9f5760d2b697ddf34c65c2b, source 16a1f62).
-          # ONE CHECK FIRST, in the record: if anybody saved the provider-claude settings on this release, even without a
-          # change, the previous image refuses that entry, and every Claude seat is out while the pod looks healthy.
-          image: registry.chifor.me/llm-router/router@sha256:ad238e872f8875956d87b91aa563ac0fe7bf6315fef2007c24bd1edfeff18758
+          # registry.chifor.me/llm-router/router@sha256:a85faa5098078ade92c96a1b76a31c2d549bf0a491f10e0eab12d1c2f135e2a5, source b194391).
+          # No data step (staged): the previous image ignores the new tables. One check first, in the record: the
+          # api-anthropic setting subscriptionsOnly must be false, because the previous image ignores that restriction.
+          image: registry.chifor.me/llm-router/router@sha256:1f63f102ca5061bd7bb84dd8b8daa0060052eedae9f5760d2b697ddf34c65c2b
           imagePullPolicy: IfNotPresent
           workingDir: /app
           command: [node, dist/apps/router/main.js]
