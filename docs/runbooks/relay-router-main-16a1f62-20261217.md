@@ -1,14 +1,16 @@
 # Router release of `main` 16a1f62: run slots freed after fast exits, hourly name and caller totals (2026-12-17)
 
-**Rolling back at night? A plain revert is enough, with one check first.** While this release still runs:
+**Rolling back at night? A plain revert is enough, with one check first.** Read one saved setting. This also works when the router does
+not answer, as long as its container runs:
 ```sh
-kubectl --context admin@ai -n llm-router exec deploy/llm-router -c router -- node -e \
-  "fetch('http://127.0.0.1:8787/admin/v1/plugins/api-anthropic/config',{headers:{authorization:'Bearer '+process.env.ROUTER_ADMIN_TOKEN}}).then(r=>r.json()).then(j=>console.log('subscriptionsOnly',j.values.subscriptionsOnly))"
+kubectl --context admin@ai -n llm-router exec deploy/llm-router -c router -- \
+  sed -n '/name: api-anthropic/,/^  - id:/p' /data/plugins.yml
 ```
-- `subscriptionsOnly false`: merge `revert/llm-router-16a1f62` and follow "Rollback". **No settings need to be saved first and no data
-  needs to be changed.** Staged with and without that step: the result is identical.
-- `subscriptionsOnly true`: read "Rollback" before you revert, because the previous image ignores that restriction.
-- The router does not answer: revert at once.
+- `subscriptionsOnly: false`: merge `revert/llm-router-16a1f62` and follow "Rollback". **No settings need to be saved first and no
+  data needs to be changed.** Staged with and without that step: the result is identical.
+- `subscriptionsOnly: true`: read "Rollback" before you revert. The previous image ignores that restriction, so native Messages could
+  reach paid API accounts again.
+- **No container runs, so the setting cannot be read:** do not assume `false`. Ask the owner before the revert.
 
 Status: **image published and staged; the pin is held (`no-automerge`) for the operator**, who tells the dev workers,
 merges and announces the roll. This is deploy 9 of the router series. It goes **on top of deploy 8**
@@ -68,6 +70,13 @@ database that deploy 8 closed. The snapshot of deploy 7 stays and is what a roll
 - `/data` had 1,966 MiB free of 4,956 on 2026-12-17 at 02:48Z. The new snapshot needs 840.4 MiB free and takes about 325 MiB. After it,
   five snapshots are kept, and three more label changes fit.
 - The new image's `deploy/backup-router.mjs` is byte-identical to the live image's (sha256 `63be6a39b3ce7e58…`).
+- **A capture that fails or is killed does not use up its label.** The helper writes into a hidden directory,
+  `/data/backups/.pre-status-hours-20261217-*`, and renames it only when it is complete. An error removes that directory; a kill
+  leaves it. Staged with a kill in the middle: the revert's init verified the old snapshot, and a second roll with the same new label
+  took its snapshot. What the kill left takes up to 325 MiB. Leave it there, tell the owner, and check the free space again before the
+  next roll.
+- If this release is rolled back and rolled again later, the same label only verifies the first snapshot. Take a new label then, so
+  that the snapshot is of the database as it is at that time.
 
 ## Archive and image
 
@@ -123,8 +132,8 @@ accounts, 57 plugins. The baseline is deploy 8's image, run on the copy first.
 
 **The run-slot leak.** With a stand-in that answers at once, eight runs on deploy 8 each took 10 s and kept their slot, and then every
 Claude request ended in `CLAUDE_BUSY`. This release answered 40 of 40 such runs, each in under 0.7 s, with a Messages 404 in about
-0.43 s. Some zombie processes stay until the pod restarts (73 after those 40 runs). They hold no slot any more. Production had none
-after 10 hours of traffic, because real answers are not that fast.
+0.43 s. Zombie processes still stay until the pod restarts (73 after those 40 runs). They hold no slot any more, but they add up: see
+"Claude run slots" below. Production had none after 14 hours of traffic, because real answers are not that fast.
 
 **The new tables were recounted independently** after every run of this release, from the journal, with plain JSON parsing and none of
 the router's SQL. In every hour that a table claims to cover, every key matched: 0 wrong of 124 (names), 136 (callers) and about 3,860
@@ -204,15 +213,26 @@ After the merge:
    - the saved `claudeVersion` is 2.1.283, and neither `ROUTER_CLAUDE_CLI_CANARY` nor `ROUTER_CLAUDE_MODEL_ALIASES` is in the pod;
    - `claude-fable-9-9` on `pool-claude`: 400 `MODEL_NOT_SUPPORTED`. The usage readings of `claude` to `claude-5` are present and no
      probe has failed;
-   - the log: no line at level error or fatal, no `claude.*` event at warning or above, no other `*.failed` storage line.
-3. Watch for 10 minutes: restarts, the log rule, routed traffic on the accounts that were serving, `/data`.
+   - the log: no line at level error or fatal, no `claude.*` event at warning or above, no other `*.failed` storage line. One exception:
+     `claude.run_unreaped` is not a failure of the roll and has its own answer ("Claude run slots" below);
+   - the zombie count, with the command in "Claude run slots".
+3. Watch for 10 minutes: restarts, the log rule, the zombie count, routed traffic on the accounts that were serving, `/data`.
 4. Once, after the watch, the operator recounts production's new tables from the journal, read-only and in one read transaction, so
    that live requests do not disturb it. Every covered hour must match. It reads the whole journal, so do not repeat it without a
    reason. A mismatch is not a rollback trigger, because nothing reads the tables yet: report it to dev-worker-3.
 
-**Claude run slots.** Zombie processes in the pod are harmless since this release: a fast exit still leaves some, but their slot is
-given back. A slot that is really held now logs `claude.run_unreaped`. If that happens, restart the router through a pod-template
-change, as deploy 8's record describes. Do not roll back for it: deploy 8 holds slots more easily. Never delete the pod.
+**Claude run slots.** Two things to look for. Both have the same answer: restart the router through a pod-template change, as deploy 8's
+record describes. Do not roll back for either: deploy 8 leaves the same zombies and also loses a run slot with them. Never delete the
+pod.
+- **`claude.run_unreaped` in the log:** one of the 8 run slots is held until a restart. Restart at a quiet time, or at once when
+  `CLAUDE_BUSY` appears.
+- **Zombie processes.** A fast exit still leaves up to three, because process 1 of the container (`node`) does not collect them. They
+  hold no slot, but each keeps a process id until the pod restarts. **Restart at 1,000 or more.** Nothing else limits them: the pod has
+  no process limit, and the node allows 126,976 threads in all (read 2026-12-17). This prints the count:
+  ```sh
+  kubectl --context admin@ai -n llm-router exec deploy/llm-router -c router -- sh -c 'cat /proc/[0-9]*/stat 2>/dev/null | grep -c ") Z "; true'
+  ```
+  It was 0 in production after 14 hours. If it grows in normal use, the cure is a process 1 that collects them, in a change of its own.
 
 **Rollback triggers.** Roll back (below) on any one of these:
 - the init container fails, the router container restarts before its first `/ready`, fewer than 57 plugins are active, or any
@@ -234,12 +254,12 @@ Step `recording` also means that a request was not recorded, and it moves the fl
 
 ## Rollback
 
-**Check one setting first, while this release still runs**, with the command at the top of this record: the `api-anthropic` setting
-`subscriptionsOnly` must be `false`. If somebody has turned it on, the previous image ignores it, and native Messages requests can
-reach paid API accounts again. Staged: with the setting on, this release tried no API account for `pool-claude-api`, and deploy 8 on
+**Check one setting first**, with the command at the top of this record: the `api-anthropic` setting `subscriptionsOnly` must be `false`.
+If somebody has turned it on, the previous image ignores it, and native Messages requests can reach paid API accounts again. If it
+cannot be read, treat it as on. Staged: with the setting on, this release tried no API account for `pool-claude-api`, and deploy 8 on
 the same data tried one. In that case, before the revert, do one of these:
-- turn `api-anthropic` off on the Plugins page. That stops native Messages for everyone, and it holds across the rollback: on
-  deploy 8 the plugin stayed off, `/v1/messages` answered 404, and Chat still worked (staged);
+- turn `api-anthropic` off on the Plugins page, if the router answers. That stops native Messages for everyone, and it holds across the
+  rollback: on deploy 8 the plugin stayed off, `/v1/messages` answered 404, and Chat still worked (staged);
 - or get the owner's agreement to lift the restriction.
 
 **Nothing else has to be saved or changed.** dev-worker-3's procedure also re-saves the settings of `smart-pools`,
