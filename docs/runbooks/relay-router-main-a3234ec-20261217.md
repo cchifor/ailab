@@ -12,8 +12,13 @@ kubectl --context admin@ai -n llm-router exec deploy/llm-router -c router -- \
   "Rollback".
 - **Also `sessionStorage`, `thinking`, `contextManagement`, `promptCache` or `clientHints: keep`:** remove them first, with the command in
   "Rollback". `false` does not help: the key itself is refused.
-- **No container runs, so the entry cannot be read:** revert, then look at `provider-claude` as "Rollback" describes. It can be repaired on the
-  previous image without another restart.
+- **No output, or no container runs:** the check has failed. That does not mean that the entry is clean. If the revert cannot wait, do it, and
+  run "Rollback", step 4: its command fails if the entry was refused. The entry can be repaired on the previous image without another
+  restart.
+
+**Was session storage ever switched on** ("Later", step 4)? Then encrypted checkpoints are still in the database, also when the entry above is
+clean. They do not disturb the previous image, so an urgent revert need not wait for them. Remove them before or after it: "Later",
+step 4, "Way back".
 
 Status: **image published and staged; the pin is held (`no-automerge`) for the operator**, who tells the dev workers,
 merges and announces the roll. This is deploy 10 of the router series. It goes **on top of deploy 9**
@@ -130,7 +135,8 @@ The staging volumes, network, token, certificates and configuration copy were re
 The operator tells the four dev workers, merges through the owner gate and announces the roll. **Before the merge**, all of this must
 hold, or do not merge:
 - **the image has been rebuilt on another machine and compared.** The archive was built on a workstation whose memory may be faulty.
-  dev-worker-3 compares the published image with its own build of a3234ec, as for deploys 8 and 9. On any difference, stop;
+  dev-worker-3 compares the published image with its own build of a3234ec, as for deploys 8 and 9. The result is a comment on this
+  change's PR, ailab #2443. No comment, or any difference: stop;
 - the live router is deploy 9: its `/app/SOURCE_COMMIT` is 16a1f62, and its import has finished;
 - the state to compare with is saved: accounts, routes, plugin settings, offered models, the configuration revision, the schema, the
   floor, the route clocks and the five Claude seats' usage readings;
@@ -164,7 +170,7 @@ After the merge:
    kept its label, had 76 s). The init log reads `Previously completed router backup verified`.
 2. Check:
    - the image on both containers, the annotations, `/app/SOURCE_COMMIT` (a3234ec), restarts 0, `/health` and `/ready` 200;
-   - `GET /admin/v1/plugins`: **57 active**, none `pending` or `failed`;
+   - `GET /admin/v1/plugins`: **57 active**, none `pending` or `failed`. The command in "Rollback", step 4, checks it;
    - every account, route, managed pool and plugin setting, and the offered models, exactly as before the roll. The one addition is
      `sessionStorage: false` in the values that `provider-claude` shows;
    - the new switches are off: `sessionStorage` false, no `thinking`, `contextManagement` or `promptCache`, and `clientHints` `drop`;
@@ -206,26 +212,36 @@ requests are still served. Report the step and the time to dev-worker-3.
 ## The settings command
 
 One command for the `provider-claude` settings, for "Rollback" and for "Later". It reads the live values, applies the change, leaves
-out `sessionStorage` when it is off, so that a save never writes it, and prints what is saved and active. `null` removes a key. The admin
+out `sessionStorage` when it is off, so that a save never writes it, and then reads the settings again. `null` removes a key. The admin
 token stays inside the pod.
 ```sh
 claude_settings() {
   kubectl --context admin@ai -n llm-router exec deploy/llm-router -c router -- node -e '
     const url = "http://127.0.0.1:8787/admin/v1/plugins/provider-claude/config";
     const headers = { authorization: "Bearer " + process.env.ROUTER_ADMIN_TOKEN, "content-type": "application/json" };
+    const stop = (code, ...text) => { console.log(...text); process.exit(code); };
     (async () => {
-      const got = await fetch(url, { headers }), { values } = await got.json();
+      const got = await fetch(url, { headers });
+      if (!got.ok) stop(1, "NOT SAVED: cannot read the settings, HTTP", got.status);
+      const { values } = await got.json();
       Object.assign(values, JSON.parse(process.argv[1]));
       if (!values.sessionStorage) delete values.sessionStorage;
       for (const key of Object.keys(values)) if (values[key] === null) delete values[key];
       const put = await fetch(url, { method: "PATCH", body: JSON.stringify({ values }),
         headers: { ...headers, "if-match": got.headers.get("etag") } });
-      const { active } = await (await fetch(url, { headers })).json();
-      console.log("HTTP", put.status, "\nsaved ", JSON.stringify(values), "\nactive", JSON.stringify(active));
-      process.exitCode = put.status === 200 && active ? 0 : 1;
-    })();' "$1"
+      if (!put.ok) stop(1, "NOT SAVED: HTTP", put.status, await put.text());
+      const now = await (await fetch(url, { headers })).json();
+      const read = { ...now.values };
+      if (!read.sessionStorage) delete read.sessionStorage;
+      const flat = (o) => JSON.stringify(Object.entries(o).sort());
+      if (flat(read) !== flat(values)) stop(1, "NOT SAVED as sent. The router now has", JSON.stringify(read));
+      console.log("saved:", JSON.stringify(read));
+      if (!now.active) stop(2, "SAVED, BUT THE PLUGIN IS NOT ACTIVE");
+    })().catch((error) => stop(1, "FAILED:", error.message));' "$1"
 }
 ```
+**Exit code 0:** saved and active. **1:** not saved, with the reason. Nothing after it may go on. **2:** saved, but the plugin is not active. That
+happens only on deploy 9 over a refused entry ("Rollback").
 **Do not save these settings on the router's settings page while deploy 9 is still the way back:** the page writes `sessionStorage: false`.
 Deploy 9's own procedure for new installations has a step that re-saves `provider-claude`. Skip that step here, for the same reason.
 
@@ -235,7 +251,6 @@ Deploy 9's own procedure for new installations has a step that re-saves `provide
    ```sh
    claude_settings '{"sessionStorage":null,"thinking":null,"contextManagement":null,"promptCache":null,"clientHints":"drop"}'
    ```
-   If session storage was ever on, do "Later", step 4, "Way back" first.
 2. **Revert this change.** That restores:
    - the router and backup-init image
      `registry.chifor.me/llm-router/router@sha256:1f63f102ca5061bd7bb84dd8b8daa0060052eedae9f5760d2b697ddf34c65c2b`;
@@ -258,11 +273,21 @@ Deploy 9's own procedure for new installations has a step that re-saves `provide
      echo "TIMEOUT: in 10 minutes the Deployment did not carry $want, or the API server did not answer"; false
    fi
    ```
-4. **Count the plugins: 57 must be active.** `/ready` and the log do not show a refused entry. Then compare accounts, routes, pools and
-   settings with the saved state.
+4. **Count the plugins: 57 must be active. The rollback is not done while this command fails.** `/ready`, the log and step 3 do not show a
+   refused entry:
+   ```sh
+   kubectl --context admin@ai -n llm-router exec deploy/llm-router -c router -- node -e '
+     const headers = { authorization: "Bearer " + process.env.ROUTER_ADMIN_TOKEN };
+     fetch("http://127.0.0.1:8787/admin/v1/plugins", { headers }).then((r) => r.json()).then((list) => {
+       const all = list.plugins ?? list, out = all.filter((p) => p.state !== "active").map((p) => p.id + " " + p.state);
+       console.log(all.length - out.length, "of", all.length, "plugins active.", out.join(", "));
+       process.exitCode = out.length || all.length < 57 ? 1 : 0;
+     });'
+   ```
+   Then compare accounts, routes, pools and settings with the saved state.
 
-**If `provider-claude` is `pending` on deploy 9**, the entry still held a new key. Repair it there, without a restart: run
-`claude_settings` as in step 1 (it ends with exit code 1, because the plugin is not active yet), then switch the plugin off and on:
+**If it says `provider-claude pending`**, the entry still held a new key. Repair it there, without a restart: run `claude_settings` as in
+step 1. It must end with exit code 2, saved but not active. Then switch the plugin off and on, and run step 4's command again:
 ```sh
 kubectl --context admin@ai -n llm-router exec deploy/llm-router -c router -- node -e '
   const url = "http://127.0.0.1:8787/admin/v1/plugins";
@@ -359,22 +384,39 @@ again:
 
 **Way back.**
 - *Off on this release:* `claude_settings '{"sessionStorage":null}'`, live. Conversations go on from the client's history (staged).
-- *Before a rollback to deploy 9:* switch it off, let running requests finish, and delete the stored checkpoints. They are useless to
-  deploy 9, and it never removes them. Keep every other row: the receipts are what stops a turn from running twice.
-  ```sh
-  kubectl --context admin@ai -n llm-router exec deploy/llm-router -c router -- node -e '
-    const { DatabaseSync } = require("node:sqlite"), db = new DatabaseSync("/data/router.sqlite");
-    const names = ["claude-session-index-v1", "claude-session-data-v1"];
-    db.exec("PRAGMA busy_timeout=5000");
-    console.log("deleted", db.prepare("DELETE FROM kv WHERE ns IN (?, ?)").run(...names).changes);
-    console.log("left", db.prepare("SELECT count(*) n FROM kv WHERE ns IN (?, ?)").get(...names).n);'
-  ```
-  Remove the key's projection from `router.yaml` in the same change as the image.
+- *For a rollback to deploy 9:* switch it off and let running requests finish. The stored checkpoints should go too, because deploy 9
+  cannot use them and never removes them. That can be done before or after the rollback (staged on both images). **This deletes
+  production data. It needs its own go from the operator, after a count.** It is not covered by the go for the rollback. Take no snapshot
+  of these rows first: it would keep the encrypted conversations for months. The router holds no copy of them in memory.
+  1. Count them, read-only, and give the operator the number:
+     ```sh
+     kubectl --context admin@ai -n llm-router exec deploy/llm-router -c router -- node -e '
+       const { DatabaseSync } = require("node:sqlite"), db = new DatabaseSync("/data/router.sqlite", { readOnly: true });
+       const count = (ns) => db.prepare("SELECT count(*) n FROM kv WHERE ns = ?").get(ns).n;
+       const index = count("claude-session-index-v1"), data = count("claude-session-data-v1");
+       console.log("stored", index, "index rows and", data, "data rows, total", index + data);'
+     ```
+  2. **Only after the go:** put the approved total in place of `COUNT`. If the number of rows has changed since, or `COUNT` is still there,
+     nothing is deleted. Then count again. Every other row stays: the receipts are what stops a turn from running twice.
+     ```sh
+     kubectl --context admin@ai -n llm-router exec deploy/llm-router -c router -- node -e '
+       const { DatabaseSync } = require("node:sqlite"), db = new DatabaseSync("/data/router.sqlite");
+       const names = ["claude-session-index-v1", "claude-session-data-v1"], approved = Number(process.argv[1]);
+       db.exec("PRAGMA busy_timeout=5000");
+       db.exec("BEGIN IMMEDIATE");
+       const { changes } = db.prepare("DELETE FROM kv WHERE ns IN (?, ?)").run(...names);
+       db.exec(changes === approved ? "COMMIT" : "ROLLBACK");
+       console.log(changes === approved ? "deleted " + changes : "nothing deleted: found " + changes + ", approved " + approved);' COUNT
+     ```
+  3. Remove the key's projection from `router.yaml` in the same change as the image.
 - *On deploy 9*, a coordinated conversation whose last turn ran with storage on gets 409 `SESSION_CONFIGURATION_CHANGED`. It goes on when
   its client asks for reconstruction (`x-router-recovery: reconstruct`). If it had one turn on this release after the switch-off, it goes on
   without that. All three were staged.
 
 ## Found while staging, for dev-worker-3
+
+Until both are fixed in llm-router, only this record's commands protect a rollback: the check at the top and "Rollback", step 4. The fixes are
+not a condition for this roll: the roll itself saves nothing, and the check costs one command. They should come before "Later", step 1.
 
 - `sessionStorage` is written by every save at epoch 0. The other three controls are left out of the editor's values on purpose, so that a
   save does not add a key that an older image refuses. `sessionStorage` should do the same.

@@ -155,6 +155,21 @@ explicit `subscriptionsOnly: false` and the wording in `/v1/routes`.
 
 The staging volumes, network, token, certificates and configuration copy were removed afterwards.
 
+## After the roll: two seconds without Claude, not caused by this release
+
+This release went live on 2026-12-17 at 11:41:27Z (ailab #2436). During the watch, **the Claude provider was switched off from
+11:42:38.354Z to 11:42:40.407Z. That was a staging error in the preparation of deploy 10, not an effect of this roll.** A staging script
+ran its commands with the real `kubectl` against production, instead of against its test container.
+
+- **What it changed:** it switched the plugin `provider-claude` off and on again. The audit has four entries for it, with the actor
+  `administrator`: `plugin.change_requested` and `plugin.changed`, twice each. No Claude request arrived in those two seconds.
+- **What it tried without effect:** it saved `provider-claude` settings. Some saves failed, the others repeated the saved values, and one
+  with a key that this release does not know was refused with 400. A DELETE for two `kv` namespaces that this release does not have
+  matched no rows.
+- **Checked afterwards, twice:** 57 of 57 plugins active, the saved and the active settings equal, `pool-claude` with 5 of 5 targets, the
+  configuration revision still 2984. Nothing had to be repaired.
+- Staging scripts now have no access to the cluster, and a test proves it.
+
 ## What people will see right after the roll
 
 Nothing different in normal use. Status shows the same figures. A request for a model that a Claude seat does not have says so at once
