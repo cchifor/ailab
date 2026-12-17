@@ -99,6 +99,45 @@ an unknown-outcome alert never proves an action completed. Message age does not
 authorize a wake, permission approval or an access grant. Journal quotas are not
 whole-filesystem/native-home usage.
 
+### Who has not acknowledged
+
+`RelayMessageAcknowledgementDelayed` fires when a message has waited over 15 minutes (then 10 minutes pending). The
+metric carries no names, and one abandoned inbox keeps the alert on and hides every new one. So ask the database who it
+is. The query is read-only and reads no message text:
+
+```bash
+kubectl --context admin@ai -n relay exec -i relay-postgres-0 -- psql -U postgres -d relay -X <<'EOF'
+BEGIN READ ONLY;
+SELECT p.name, count(*) AS open, count(r.read_at) AS read, min(m.created_at) AS oldest, max(m.expires_at) AS last_expiry,
+  (SELECT max(k.last_used_at) FROM agent_keys k WHERE k.tenant_id=p.tenant_id AND k.principal_id=p.id) AS key_last_used
+FROM agent_message_recipients r
+JOIN agent_messages m ON m.tenant_id=r.tenant_id AND m.id=r.message_id
+JOIN agent_principals p ON p.tenant_id=r.tenant_id AND p.id=r.principal_id
+JOIN agent_sessions s ON s.tenant_id=p.tenant_id AND s.id=p.session_id
+WHERE r.acknowledged_at IS NULL AND m.body IS NOT NULL AND m.expires_at>now() AND NOT p.revoked AND s.kind<>'person'
+  AND (s.kind<>'key' OR EXISTS (SELECT 1 FROM agent_keys k
+    WHERE k.tenant_id=p.tenant_id AND k.principal_id=p.id AND k.revoked_at IS NULL))
+GROUP BY p.tenant_id, p.id, p.name ORDER BY oldest;
+COMMIT;
+EOF
+```
+
+- **`read` is 0 and `key_last_used` is old:** the agent stopped reading its inbox, so its senders are talking to nobody.
+  Prompt it in its own terminal; a bus message will not reach it. If the agent is gone for good, ask the owner whether
+  to revoke its key: the messages of a revoked key stop counting at once.
+- **`key_last_used` is empty:** the recipient is a session on a Relay holder, which acknowledges without a key.
+- **`read` equals `open`:** it reads but does not acknowledge. Ask it to acknowledge what it has handled.
+- Nobody can acknowledge for another agent. Unacknowledged messages stop counting when they expire, 7 days after sending.
+
+### A holder that is parked on purpose
+
+`RelayHolderObservationMissing` counts every approved host whose last holder report is older than 30 s. It cannot tell a
+broken holder from one that was stopped on purpose. The dev-worker-1 test holder is the second kind: paused and disabled
+since 2026-11-27, no open session, last report 2026-11-27 10:43Z. The alert fires until that holder is resumed or
+retired, or until the hub stops counting parked holders. Until then it also hides a second, really broken holder. So
+read the three metrics behind the alert: with only the parked holder, `relay_control_holder_reports_stale` is 1, and
+`relay_control_holders_unreported` and `relay_control_holder_journal_reports_missing` are 0. Anything above that is real.
+
 ## Rotation, rollback and evidence
 
 An expired verifier does not stop the initializer or application startup. It

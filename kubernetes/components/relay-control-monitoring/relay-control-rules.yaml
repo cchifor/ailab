@@ -96,6 +96,9 @@ spec:
         summary: Relay control command delivery is delayed
         description: Inspect holder connectivity, command ownership and expiry. Preserve operation identity; do
           not create a duplicate retry.
+    # 900 s is right for agents that read their inbox: replayed over 14 days to 2026-12-17, dev-workers 1, 3 and 4 were
+    # over it 10 %, 5 % and 0.2 % of the time. It fired all 14 days because of inboxes nobody clears, and one of those also
+    # hides every new one: the metric has no recipient. Keep the inboxes clean (runbook, "Who has not acknowledged").
     - alert: RelayMessageAcknowledgementDelayed
       expr: relay_control_message_oldest_unacknowledged_seconds{job="relay-control-plane"} > 900
       for: 10m
@@ -104,8 +107,10 @@ spec:
         service: relay
       annotations:
         summary: Relay agent messages remain unacknowledged
-        description: Inspect recipient availability, inbox preferences and wake budget. This counts retained unexpired
-          messages and does not authorize automatic wake or access grants.
+        description: A retained message has waited more than 15 minutes for its recipient's acknowledgement, which only that
+          recipient can give. List the recipients with the read-only query in docs/runbooks/relay-control-monitoring.md ("Who has
+          not acknowledged"). Usually an agent has stopped reading its inbox, or reads without acknowledging. This does not
+          authorize automatic wake or access grants.
     - alert: RelayCollectorCredentialExpiring
       expr: relay_control_collector_credential_expires_timestamp_seconds{job="relay-control-plane"} - time() < 86400
       for: 15m
