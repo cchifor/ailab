@@ -453,8 +453,10 @@ tests:
         instance: relay:80
       exp_annotations:
         summary: Relay agent messages remain unacknowledged
-        description: Inspect recipient availability, inbox preferences and wake budget. This counts retained unexpired
-          messages and does not authorize automatic wake or access grants.
+        description: A retained message has waited more than 15 minutes for its recipient's acknowledgement, which only that
+          recipient can give. List the recipients with the read-only query in docs/runbooks/relay-control-monitoring.md ("Who has
+          not acknowledged"). Usually an agent has stopped reading its inbox, or reads without acknowledging. This does not
+          authorize automatic wake or access grants.
   - eval_time: 25m
     alertname: RelayMessageAcknowledgementDelayed
     exp_alerts: []
