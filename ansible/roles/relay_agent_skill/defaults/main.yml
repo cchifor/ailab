@@ -18,11 +18,10 @@ relay_agent_skill_origin: https://relay.chifor.me
 # and WSL has no internet: fetch on Windows, as for the connector binary). Never committed. Workers
 # never download or build the skill.
 relay_agent_skill_source_dir: ""
-# The v0.25.2 release's skill assets (run 194698, observed 2026-12-17): the sha256 of the tagged
-# packages/agent-skill sources, keyed here by asset name. The live hub's /agent/relay-bus.py has the same
-# bytes, and the role refuses a downloaded asset that differs. Change only through release review. Raise it
-# when a Relay release changes the skill: the pin stayed at v0.9.1 for six weeks, so no worker got
-# `relay-bus.py watch` (2026-12-04), and an idle dev-worker-2 left 59 messages unread for 3.5 days.
+# The v0.25.2 release's skill assets (run 194698, source 2955e954, observed 2026-12-17): each sha256 is
+# the release manifest's agentSkill.files[].sha256, keyed here by its `asset`, checked against
+# SHA256SUMS, the downloaded bytes and the tagged packages/agent-skill sources. Change only through
+# release review, and raise it whenever a Relay release changes packages/agent-skill: nothing else does.
 relay_agent_skill_release:
   version: 0.25.2
   sha256:
