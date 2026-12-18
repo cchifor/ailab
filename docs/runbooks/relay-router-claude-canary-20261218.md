@@ -275,3 +275,30 @@ The router refuses to remove a route while a key uses it (`packages/plugins/smar
 2. `GET /admin/v1/plugins/smart-pools/config` for current values and a fresh ETag. Delete only
    `claude-4-canary` from `.values.pools` and `PATCH` the complete edited values with `If-Match`.
    After sync, verify that `GET /admin/v1/pools` and `GET /admin/v1/config` no longer list the route.
+
+## Step 6: every seat on 2.1.321
+
+**Owner decision, 2026-12-18 ~12:45Z:** move all five Claude seats to CLI 2.1.321 (plan step 6). The canary binding
+becomes redundant and goes; the saved pin carries every seat.
+
+1. **Save the pin first.** `GET /admin/v1/plugins/subscription-login/config` (expect `source: plugin`, no
+   `claudeCommand`, `claudeVersion: "2.1.283"`; production's `ROUTER_PLUGIN_CONFIG` has no subscription-login entry).
+   `PATCH` the same path with `If-Match` and the complete values, changing only `"claudeVersion": "2.1.321"`.
+   Expect `values` 2.1.321, `active` 2.1.283, `pending: true`: subscription-login saves take effect on restart
+   (llm-router `packages/plugins/subscription-login/index.ts:77`). Validation passes for every seat under
+   `sdk-resume`, since a 2.1.321 pin resolves to an exact SDK profile (`packages/modules/claude-models/index.ts:151–160`,
+   `packages/adapters/claude-sdk/index.ts:237–257`). No binary check runs and nothing installs at save time; the
+   2.1.321 binary in `/data/tools/` is shared by all seats.
+2. **Then merge this change.** It removes `ROUTER_CLAUDE_CLI_CANARY`. Its roll is the one restart (about 75 s gap)
+   that makes the saved pin active on all seats.
+3. **Verify** (plan step 7): `values` and `active.claudeVersion` both 2.1.321 with `pending: false`; no
+   `claudeOverrideError` on Status and no `claude.invalid_overrides` in the log; `POST /admin/v1/usage/refresh`
+   with `{"accountId":"<seat>","force":true}` for each of `claude`, `claude-2`, `claude-3`, `claude-4` and
+   `claude-5`, each in `probed` with `probe.ok: true`; then one `fable` request per seat through temporary
+   single-seat pools (and `sonnet`, `opus`, `haiku` once), reading `claudeLaunch` (expected `claude-fable-5-2`,
+   `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-haiku-5-5` on 2.1.321). Remove the pools afterwards: key routes
+   first, then the pools.
+
+**Way back.** Save `claudeVersion: "2.1.283"` the same way and restart. Confirm first that the 2.1.283 binary is
+still cached in `/data/tools/_anthropic-ai_claude-code_2.1.283/`. To keep only `claude-4` on 2.1.321, restore the
+binding in Git instead.
