@@ -33,7 +33,9 @@ still stamps `user_version` 9. Init verifies the existing snapshot on both the r
 - **Only `shadow` and `rollup`** install the disposable cache in `packages/adapters/sqlite/status-slots.mjs`.
   It adds `status_map_slots(bit, h, owner, data)` with primary key `(bit, h)` and six invalidation triggers
   (insert, update and delete on each of `status_principal_hours` and `status_duration_hours`). Journal mode
-  removes any such triggers and clears recognized cache rows and reservations. It creates no cache.
+  creates no cache. Its cleanup (removing such triggers and clearing recognized cache rows and reservations) only
+  has work to do when an earlier `shadow` or `rollup` enablement left those artifacts behind. Production has never
+  run either mode, so for the production database as it stands nothing changes and init only verifies the snapshot.
 
 ## Archive and image
 
@@ -107,11 +109,14 @@ identical and each integrity check passed. The old worker read back a sample pro
 
 ## Pod resources
 
-The memory request rises from 2560Mi to **2816Mi**; the limit stays 3584Mi and the CPU request and limit are
-unchanged. #308 runs at most one automatic Claude seat check per pod, outside `maxRunning`, so the sizing becomes
-`822 + N × 210 + 210` MiB (one probe) for N = `maxRunning`. At the live `maxRunning` of 8 that is 310 + 512 +
-9 × 210 = 2712 MiB, about 76% of the limit and above the old 2560Mi request. 2816Mi covers it with a little margin,
-so the reservation says what the pod may really need. The operator chose this on 2026-12-18. The node then had
+The memory request rises from 2560Mi to **2816Mi** and the limit from 3584Mi to **4096Mi**; the CPU request and
+limit are unchanged. #308 runs at most one automatic Claude seat check per pod, outside `maxRunning`, so the rule
+becomes: sizing = `822 + (N + 1) × 210` MiB for N = `maxRunning`; request ≥ sizing; limit ≥ sizing / 0.7. At the
+live `maxRunning` of 8 the sizing is 310 + 512 + 9 × 210 = 2712 MiB, above the old 2560Mi request, and 2712 / 0.7
+≈ 3874 MiB, above the old 3584Mi limit. 2816Mi covers the sizing with a little margin, so the reservation says what
+the pod may really need, and 4096Mi keeps the worst case at about 66 % of the limit. With 4096Mi the 0.7 rule allows
+at most `maxRunning` 8; at 100 % the limit holds about 14 runs ((4096 − 822 − 210) / 210). The operator chose both
+values on 2026-12-18. The node then had
 room: talos-agent-node-1 had about 15.1 GiB allocatable and 3,222 Mi requested across 13 pods (2,560 Mi of it
 the router), with 3,471 Mi in use (22%); the router pod itself used about 467 Mi. The sizing rule is also in
 `router.yaml` beside the request and in [the runbook](llm-router.md).
@@ -159,8 +164,9 @@ automatic success log event.
 the Recreate rollout. The revert restores both images to
 `registry.chifor.me/llm-router/router@sha256:01390ab0122bc440242d68573502bdaf49a7f601dce2cbf115014308c2fd34f5`,
 `chifor.me/source-commit` to `c0ba2db7db645b1a0eeb3f5026f93c54534b90f0` and `chifor.me/release` to
-`router-0.1.0-20261217-main-c0ba2db`. Reverting the whole commit also returns the memory request to 2560Mi, which
-is enough for deploy 11 (no automatic check); keeping 2816Mi would be harmless too.
+`router-0.1.0-20261217-main-c0ba2db`. Reverting the whole commit also returns the memory request to 2560Mi and the
+limit to 3584Mi, which is the sizing deploy 11 was run with (no automatic check); keeping 2816Mi and 4096Mi would be
+harmless too.
 
 - Leave the v9 database, journal, hourly rows, claims, coverage and retention state in place. Deploy 11 continues
   the same hourly writes and expiry (`packages/adapters/sqlite/account-rollups.mjs` and `status-hours.mjs`).

@@ -159,7 +159,8 @@ spec:
           # that has never been staged or rolled here: that is an owner decision with its own runbook (llm-router ADR 0006),
           # never a side effect of wiring a secret.
           # Relay packaging 45ff22c2237d, archive sha256:17efa8c8b2a85e3a7420dde2e1027eb227022c6e597ed72446c041cbe0d7e7e8.
-          # Two local builds matched. See relay-router-main-6b77f83-20261218.md for the startup smoke, probe checks
+          # Two local builds matched, and Relay run 196400 published the same manifest (receipt
+          # deployment-images-196400.json). See relay-router-main-6b77f83-20261218.md for the startup smoke, probe checks
           # and rollback. No cluster rehearsal, ailab end-to-end test or production-copy rehearsal of the weekly reader.
           # Reverting this journal-mode pin restores c0ba2db on both containers without a database or settings change
           # (registry.chifor.me/llm-router/router@sha256:01390ab0122bc440242d68573502bdaf49a7f601dce2cbf115014308c2fd34f5).
@@ -355,18 +356,19 @@ spec:
           # on Linux), and each Claude Code run adds ~210 MiB (Claude Code 2.1.281, sdk-resume). The live provider-claude
           # setting maxRunning in /data/plugins.yml caps requests and manual checks (default 2, set to 8 via admin API).
           # Reverting the manifest leaves it set. Since deploy 12 one extra process runs #308's automatic seat check,
-          # outside maxRunning. Sizing: 822 + N x 210 + 210 (one probe) MiB for N = maxRunning; with 8 slots,
-          # 310 + 512 + 9 x 210 = 2712 MiB, about 76% of 3584Mi. The request is 2816Mi (was 2560Mi; raised with
-          # deploy 12, operator 2026-12-18) so the reservation covers that worst case with a little margin.
-          # Keep maxRunning <= 8 here. Before raising it to N, set the request to at least 822 + (N + 1) x 210 MiB
-          # and the limit to that divided by 0.7. Lower the setting before lowering the limit. Never go below 2Gi.
+          # outside maxRunning. The rule: sizing = 822 + (N + 1) x 210 MiB for N = maxRunning (the +1 is that probe);
+          # request >= sizing; limit >= sizing / 0.7. At N = 8: sizing 2712 MiB, so the request is 2816Mi and the
+          # limit 4096Mi (>= 3874), 2712 / 4096 = about 66%; both raised with deploy 12 (operator, 2026-12-18; they
+          # were 2560Mi and 3584Mi). 4096Mi holds about 14 runs at 100% ((4096 - 822 - 210) / 210). Keep
+          # maxRunning <= 8 here: the 0.7 rule allows at most 8 with this limit. Before raising it, raise the
+          # request and limit first. Lower the setting before lowering the limit. Never go below 2Gi.
           resources:
             requests:
               cpu: 100m
               memory: 2816Mi
             limits:
               cpu: "4"
-              memory: 3584Mi
+              memory: 4096Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true
