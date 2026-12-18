@@ -24,8 +24,8 @@ kind: Component
 # After rollback #983 returns: no admin Suspend or Stop of a running durable session; no running-cap lowering.
 # Preserve release-floor wiring, signed images, release file and observer configuration together; never revert an
 # image alone, and let pending final uploads, seals and session transitions settle before reverting.
-# Pre-roll backup-set ID (schema 123): PENDING
-# Independent pre-roll retention: PENDING
+# Pre-roll backup-set ID (schema 123): 20261218T224231Z-22d276e4-427a-4f5c-a7d1-24cca7c90ce7
+# Independent pre-roll retention: set verified 22:45Z (job relay-postgres-dump-manual-v0254-2242, 22:42:26-22:43:21Z exit 0, COMPLETE, 0 bad sums, 31 rows / 24 archives, 4,026,004,550 stored bytes, dump sha256 5684ca30c51b3f78d5caf718027225de785ceebe146732920d9a186bc08e83b4, SHA256SUMS set 56abb3d5c589ea1648ca9cb9b8ff59fe7447a7a73ed359857657016383290cf9 / db 7f921ca075ae7eee8853e147895804c453f73fd493ba53663fd9f295ab3fe93e, live schema 1..123 contiguous, hub on v0.25.3); on relay-archive-backup until the 2026-12-19 00:15Z nightly replaces it, then in Velero backup relay-preroll-v0254-20261218 (Completed 2026-12-18T22:44:55Z, 564/564 items, 0 errors, archive volume 4,039,825,395 bytes, dumps 174,984,462 bytes, expires 2027-01-17T22:44:23Z)
 # Rollback v0.25.3 run 195626, ailab #2451 (7a35e0574b9cd5e1da026b03c3a176d8469007e1).
 # Control plane registry.chifor.me/relay/control-plane@sha256:ba879493c9059ee41030e4b4e587a3970657c23490d51a43ce7eed45cdb61cc4.
 # Durable starts may stay ON: v0.25.3 ran with them ON. If durable sessions themselves are the problem,
