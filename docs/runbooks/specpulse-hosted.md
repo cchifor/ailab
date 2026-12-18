@@ -1122,6 +1122,22 @@ run 192774). It is the standalone's build in the same PR.
   specpulse.hosted secret-check <realm>` in the `be42f89` `web` container. That build exits 2 for any command but
   `web`, `provision` and `install`, before it reads anything, so nothing was read or changed.
 
+2026-12-18 (owner: "release the latest specpulse version (the one that runs in specpulse.chifor.me) to
+specpulse.ai"): moved from `76773348` to `85cf3cb1` (specpulse `51db230b`, #123 to #140, publish run 196708), the
+standalone's build since its 0028 upgrade that day.
+- Migrations 0026 to 0028 run on each workspace's next open:
+  - 0026 `page_access`, empty.
+  - 0027 the monthly API budget. It starts inactive and records the past billed calls.
+  - 0028 model accounts and the token ledger. The ceiling starts at no limit. The legacy seat is kept: the
+    kartra.com workspace's judgement seat is `router`, so the `router` method stays enabled and its seats file is
+    still used. That workspace has no `workspace_connections` row, so no account is imported.
+- `src/specpulse/hosted` and `compose.hosted.yaml` are unchanged between the two builds, so the env and the Secrets stay as
+  they are. `SP_ROUTER_ORIGIN` stays unset here: setting it would offer router route discovery to every workspace
+  admin of the public app. That would be a separate decision.
+- The restore point is taken before the merge, as above: `/data/.pre-roll-20261218-85cf3cb1`. Going back to
+  `76773348` needs the workspace restored from it, plus reconciling any usage recorded since (0028's note in specpulse
+  `docs/hosted.md`).
+
 ## The kartra.com workspace: analyses with the standalone's keys
 
 Enabled 2026-12-15, 14:37Z to 14:39Z (owner: "Enable analysis for kartra on specpulse.ai. Use the same keys that are
