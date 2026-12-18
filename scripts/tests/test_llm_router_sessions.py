@@ -1,4 +1,4 @@
-"""Check the Claude checkpoint key references without reading or creating a key."""
+"""Check the Claude checkpoint key and management-keys references without reading or creating a key."""
 
 import json
 from pathlib import Path
@@ -24,10 +24,10 @@ class RouterSessions(unittest.TestCase):
                          ["router-sessions.yaml"])
 
     def test_single_reader_and_document(self):
-        sa, cert, store, secret = yaml.safe_load_all((ROUTER / "sessions/router-sessions.yaml").read_text())
-        self.assertEqual([d["kind"] for d in (sa, cert, store, secret)],
-                         ["ServiceAccount", "Certificate", "SecretStore", "ExternalSecret"])
-        for obj in (sa, cert, store, secret):
+        sa, cert, store, secret, keys = yaml.safe_load_all((ROUTER / "sessions/router-sessions.yaml").read_text())
+        self.assertEqual([d["kind"] for d in (sa, cert, store, secret, keys)],
+                         ["ServiceAccount", "Certificate", "SecretStore", "ExternalSecret", "ExternalSecret"])
+        for obj in (sa, cert, store, secret, keys):
             self.assertEqual(obj["metadata"]["namespace"], "llm-router")
         self.assertFalse(sa["automountServiceAccountToken"])
         vault = store["spec"]["provider"]["vault"]
@@ -59,11 +59,44 @@ class RouterSessions(unittest.TestCase):
         self.assertIn('token_policies="$name"', script)
         policies = re.findall(r"bao policy write (\S+) - <<'EOF'\n(.*?)\nEOF", script, re.S)
         grant = 'path "af/data/llm-router/claude-sessions" { capabilities = ["read"] }'
-        self.assertEqual(policies, [(auth["role"], grant)])
-        self.assertIn("DESIRED='" + grant.replace(" ", "") + "'", script)
+        keys_grant = 'path "af/data/llm-router/management-keys" { capabilities = ["read"] }'
+        # Exactly the two documents this store projects, read-only, nothing else.
+        self.assertEqual(policies, [(auth["role"], grant + "\n" + keys_grant)])
+        self.assertEqual(sorted(d["remoteRef"]["key"] for es in (secret, keys) for d in es["spec"]["data"]),
+                         ["llm-router/claude-sessions", "llm-router/management-keys"])
+        # The drift guard: the reviewed previous form is BASELINE, the heredoc is DESIRED.
+        self.assertIn("BASELINE='" + grant.replace(" ", "") + "'", script)
+        self.assertIn("DESIRED='" + (grant + keys_grant).replace(" ", "") + "'", script)
         self.assertIn(f'bound_service_account_names={sa["metadata"]["name"]} ', script)
         self.assertIn("bound_service_account_namespaces=llm-router ", script)
         self.assertIn('bound_service_account_namespace_selector=""', script)
+
+    def test_management_keys_projection(self):
+        *_, store, _, keys = yaml.safe_load_all((ROUTER / "sessions/router-sessions.yaml").read_text())
+        spec = keys["spec"]
+        self.assertEqual(keys["metadata"]["name"], "llm-router-management-keys")
+        self.assertEqual(spec["secretStoreRef"], {"name": store["metadata"]["name"], "kind": "SecretStore"})
+        self.assertNotIn("dataFrom", spec)
+        self.assertEqual(spec["data"], [{"secretKey": "dw3", "remoteRef": {
+            "key": "llm-router/management-keys", "property": "dev_worker_3_mcp"}}])
+        target = spec["target"]
+        self.assertEqual((target["name"], target["creationPolicy"]), ("llm-router-management-keys", "Owner"))
+        template = target["template"]
+        # Replace: the Secret holds ONLY the templated file, never the raw token under `dw3`.
+        self.assertEqual((template["engineVersion"], template["mergePolicy"]), ("v2", "Replace"))
+        self.assertEqual(list(template["data"]), ["keys.json"])
+        self.assertEqual(template["metadata"]["labels"]["velero.io/exclude-from-backup"], "true")
+        body = template["data"]["keys.json"]
+        self.assertIn('regexMatch "^[0-9a-f]{64}$" .dw3', body)
+        self.assertIn("{{ .dw3 | toJson }}", body)
+        # Render as ESO would for a valid value, then check what the router's validateKeys checks.
+        token = "0123456789abcdef" * 4
+        rendered = re.sub(r"\{\{-? if .*?\{\{ end -?\}\}\s*", "", body, flags=re.S).replace("{{ .dw3 | toJson }}", json.dumps(token))
+        principals = json.loads(rendered)
+        self.assertEqual(principals, [{"token": token, "principal": {
+            "id": "dev-worker-3-mcp", "namespace": "default", "role": "operator",
+            "access": ["local", "api", "subscription"]}}])
+        self.assertRegex(principals[0]["principal"]["id"], r"^[a-zA-Z0-9._:-]{1,128}$")
 
     def test_only_router_gets_the_key_and_memory_volumes(self):
         deployment, = (d for d in yaml.safe_load_all((ROUTER / "router.yaml").read_text()) if d["kind"] == "Deployment")
