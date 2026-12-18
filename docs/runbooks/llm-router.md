@@ -1606,7 +1606,7 @@ too").
     and 32Mi at `/run/llm-router-replay`, or 224 MiB in total. The rule is `sizing = 822 + (N + 1) × 210 + 224` MiB
     for N = `maxRunning` (the +1 is that check). Keep `request ≥ sizing` and `limit ≥ sizing / 0.7`.
     At N = 8 the sizing is 2936 MiB and 2936 / 0.7 ≈ 4194 MiB. The **3072Mi request and 4352Mi limit**
-    (proposed with #2437, operator to confirm) put the worst case at about 67.5 % of the limit.
+    (operator decision, 2026-12-18) put the worst case at about 67.5 % of the limit.
     At 100 % the limit holds about 14 runs ((4352 − 822 − 210 − 224) / 210). The 0.7 rule allows at most N = 8.
     Before raising `maxRunning`, check peak RSS, tmpfs and WAL usage, resize both volumes (24 MiB and 4 MiB per run)
     and raise the request and the limit by the same rule using the new tmpfs total.

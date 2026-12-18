@@ -369,7 +369,7 @@ spec:
           # outside maxRunning. Both tmpfs volumes count against pod memory (192Mi /dev/shm + 32Mi /run/llm-router-replay).
           # With #2437, sizing = 822 + (N + 1) x 210 + 224 MiB for N = maxRunning (the +1 is that probe).
           # Keep request >= sizing and limit >= sizing / 0.7. At N = 8 the sizing is 2936 MiB and 2936 / 0.7 ≈ 4194 MiB.
-          # Request 3072Mi and limit 4352Mi (proposed with #2437, operator to confirm) replace deploy 12's 2816Mi and
+          # Request 3072Mi and limit 4352Mi (operator decision, 2026-12-18) replace deploy 12's 2816Mi and
           # 4096Mi. The worst case uses about 67.5% of the limit. At 100%, (4352 - 822 - 210 - 224) / 210 ≈ 14 runs.
           # Keep maxRunning <= 8 here. The 0.7 rule allows at most N = 8 with this limit. Before raising it, check
           # peak RSS, tmpfs and WAL usage, resize both emptyDirs and raise the request and limit by the same rule.
