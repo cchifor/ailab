@@ -70,7 +70,8 @@ SMOKE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*$")
 # Names whose edge is the tunnel and nothing else (plans/2026-12-14-specpulse-hosted-signin.md, D7): their only
 # rate limit is Cloudflare's, so `edge: direct`, `edge: default` (a later `edge_default: direct` would serve the WAN)
 # and `exposure: private` are refused. Keyed by FQDN, so a renamed id cannot step around it.
-TUNNEL_ONLY = {"specpulse.ai", "auth.specpulse.ai"}
+SPEC_PULSE_IDENTITY = "auth.specpulse.ai"
+TUNNEL_ONLY = {"specpulse.ai", SPEC_PULSE_IDENTITY}
 # Values interpolated into the Caddyfile: no whitespace, quotes, braces or backticks.
 SAFE_TOKEN = re.compile(r"^[A-Za-z0-9._:/-]+$")
 # A fixed response body: words, '=', and the {remote_host} placeholder only.
@@ -696,6 +697,11 @@ def _documents():
     return lines
 
 
+def _identity_host(reg, name):
+    # Keep identity semantics across a record or registry id rename. The FQDN also pins tunnel-only access.
+    return name == "specpulse-ai-auth" or fqdn(reg, name) == SPEC_PULSE_IDENTITY
+
+
 def _availability(reg, names, listener, profile):
     """Match the failure by original Host. Only a public proxy branch can show a planned window."""
     opted = [n for n in names if reg["hosts"][n].get("unavailable_page")]
@@ -705,11 +711,11 @@ def _availability(reg, names, listener, profile):
     for name in opted:
         h = reg["hosts"][name]
         key = _ident(name)
-        auth = fqdn(reg, name) == "auth.specpulse.ai"
+        auth = _identity_host(reg, name)
         out += [f"\t@document_{key} {{", f"\t\theader_regexp Accept `{_HTML_RANGE}`",
                 "\t\tnot header X-SpecPulse-Navigate *", "\t\tnot path /api /api/* /static/* /runs/live"]
         if auth:
-            out.append("\t\tnot path */.well-known/openid-configuration */token */certs */userinfo")
+            out.append("\t\tnot path /resources/* */.well-known/openid-configuration */token */certs */userinfo")
         out += ["\t}"]
         if h["exposure"] == "public":
             for mode in ("window", "marker"):
@@ -742,7 +748,7 @@ def _answers(reg):
     out = _documents()
     for name in opted:
         key = _ident(name)
-        auth = fqdn(reg, name) == "auth.specpulse.ai"
+        auth = _identity_host(reg, name)
         reason = "temporarily_unavailable" if auth else "busy"
         for mode, body in (("planned", "maintenance"), ("outage", "unavailable")):
             if mode == "planned" and reg["hosts"][name]["exposure"] != "public":

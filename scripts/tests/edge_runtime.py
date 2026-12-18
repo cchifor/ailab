@@ -970,27 +970,33 @@ def availability(fx, reg):
     machine = [DISCOVERY] + ["/realms/sp-login/protocol/openid-connect/" + x for x in ("certs", "token", "userinfo")]
     bypass = [("trusted", direct("admin", SP), ok), ("cluster", direct("cluster", SP), ok),
               ("trusted", direct("private", PRIVATE_SP), lambda r: expect(r, 200, reg["hosts"]["specpulse"]["backend"]["url"]))]
-    public = []
     for i, path in enumerate(machine):
         method = "POST" if path.endswith("/token") else "GET"
         bypass.append(("cluster", dict(direct(f"internal-{i}", SPA, path), method=method), lambda r: expect(r, 200, auth)))
-        public.append(("tunnel", dict(tunnel(f"machine-{i}", SPA, path, headers=BROWSER), method=method), identity))
-    for path in ("/realms/sp-login/login-actions/authenticate", "/realms/sp-login/broker/google/endpoint"):
-        public.append(("tunnel", tunnel(path, SPA, path, headers=BROWSER), lambda r: unavailable(r, SPA, True, scheduled)))
-    scheduled = True
+
+    def identity_cases(scheduled):
+        cases = []
+        for i, path in enumerate([*machine, "/resources/example/login/style.css"]):
+            method = "POST" if path.endswith("/token") else "GET"
+            req = dict(tunnel(f"machine-{i}", SPA, path, headers=BROWSER), method=method)
+            cases.append(("tunnel", req, functools.partial(unavailable, host=SPA, planned=scheduled)))
+        for path in ("/realms/sp-login/login-actions/authenticate", "/realms/sp-login/broker/google/endpoint"):
+            cases.append(("tunnel", tunnel(path, SPA, path, headers=BROWSER),
+                          functools.partial(unavailable, host=SPA, html=True, planned=scheduled)))
+        return cases
+
     failures += run_suite(fx, "bypass", bypass)
     seq = lambda: int(fx.request("trusted", [direct("seq", SP)])[0]["headers"]["x-test-seq"][0])
     before = seq()
-    failures += run_suite(fx, "scheduled", unavailable_cases(reg, True) + public)
+    failures += run_suite(fx, "scheduled", unavailable_cases(reg, True) + identity_cases(True))
     failures += check("no backend traffic during maintenance", seq() == before + 1)
     project()
     failures += run_suite(fx, "reopen", [("tunnel", login, ok), ("tunnel", discovery, lambda r: expect(r, 200, auth))])
 
     # Same generated routes with a refused port and fixture-only Caddy errors.
-    scheduled = False
     fx.start_proxy(reg, faults=True)
     failures += counted(fx, "refused port", login, lambda r: unavailable(r, SP, True, refresh=True), "502")
-    failures += run_suite(fx, "outage", unavailable_cases(reg, False) + public + [
+    failures += run_suite(fx, "outage", unavailable_cases(reg, False) + identity_cases(False) + [
         ("tunnel", tunnel(f"synthetic-{n}", SP, f"/fixture-{n}", headers=BROWSER),
          lambda r: unavailable(r, SP, True, refresh=True)) for n in (503, 504)])
     for code in (503, 504):

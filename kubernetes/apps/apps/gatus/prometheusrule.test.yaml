@@ -29,6 +29,26 @@ evaluation_interval: 1m
 
 tests:
   - interval: 1m
+    name: SpecPulse public login pages after five minutes, even during a planned window
+    input_series:
+      - series: 'gatus_results_endpoint_success{name="SpecPulse", group="Infrastructure", key="infrastructure_specpulse"}'
+        values: "0+0x10 1+0x5"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: GatusEndpointDown
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: GatusEndpointDown
+        exp_alerts:
+          - exp_labels: { severity: warning, name: "SpecPulse", group: "Infrastructure", key: "infrastructure_specpulse" }
+            exp_annotations:
+              summary: "Gatus endpoint SpecPulse (Infrastructure) is failing"
+              description: "Health check 'SpecPulse' in group 'Infrastructure' (key infrastructure_specpulse) has reported failure for 5m."
+      - eval_time: 12m
+        alertname: GatusEndpointDown
+        exp_alerts: []
+
+  - interval: 1m
     name: the nightly power-off pages from neither vLLM alert
     input_series:
       - series: 'gatus_results_endpoint_success{name="vllm-cloud2", group="AI (content)"}'

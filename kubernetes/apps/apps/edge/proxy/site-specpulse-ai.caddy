@@ -47,7 +47,7 @@ https://specpulse.ai:8443, https://auth.specpulse.ai:8443 {
 		header_regexp Accept `(?i)^(?:(?:[^,\x22]|"(?:[^"\\]|\\.)*")*,)*\s*text/html\s*(?:;\s*(?:(?:[a-pr-z0-9_-][a-z0-9_-]*|q[a-z0-9_-]+)\s*=\s*(?:"(?:[^"\\]|\\.)*"|[^,;\x22]+)|q\s*=\s*(?:1(?:\.0{0,3})?|0\.(?:[1-9][0-9]{0,2}|0[1-9][0-9]?|00[1-9])))\s*)*(?:,|$)`
 		not header X-SpecPulse-Navigate *
 		not path /api /api/* /static/* /runs/live
-		not path */.well-known/openid-configuration */token */certs */userinfo
+		not path /resources/* */.well-known/openid-configuration */token */certs */userinfo
 	}
 	@window_specpulse_ai_auth {
 		file {

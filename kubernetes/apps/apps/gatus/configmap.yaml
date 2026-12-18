@@ -422,7 +422,8 @@ data:
           - type: ntfy
             description: Loki is down - log ingestion and log-based investigation are unavailable
       # --- Infrastructure ---
-      # Public DNS and Cloudflare. No host alias or cluster bypass. Planned windows page too.
+      # Public DNS and Cloudflare. GatusEndpointDown (prometheusrule.yaml) pages after 5m,
+      # including planned windows. A native ntfy alert here would duplicate that notification.
       - name: SpecPulse
         group: Infrastructure
         url: https://specpulse.ai/login

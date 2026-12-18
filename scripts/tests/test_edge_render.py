@@ -1656,6 +1656,15 @@ class AvailabilityTests(unittest.TestCase):
                     self.assertEqual(render._host_body(actual, name, side, None),
                                      render._host_body(plain, name, side, None))
 
+    def test_identity_role_survives_record_or_id_rename(self):
+        reg = committed()
+        auth = reg["hosts"]["specpulse-ai-auth"]
+        reg["hosts"]["renamed"] = dict(auth)
+        auth["name"] = "accounts"
+        self.assertTrue(render._identity_host(reg, "renamed"))
+        self.assertTrue(render._identity_host(reg, "specpulse-ai-auth"))
+        self.assertFalse(render._identity_host(reg, "specpulse-ai"))
+
     def test_page_bytes_and_sources(self):
         root = render.OUTPUT.parent / "pages"
         manifest = json.loads((root / "SOURCES").read_text())

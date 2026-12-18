@@ -1568,11 +1568,10 @@ check_public specpulse.ai "$APP_IP" text/html /login
 check_public specpulse.ai "$APP_IP" application/json /login
 check_public auth.specpulse.ai "$AUTH_IP" text/html /realms/sp-login/protocol/openid-connect/auth
 check_public auth.specpulse.ai "$AUTH_IP" application/json /realms/sp-login/.well-known/openid-configuration
-```sh
-curl -sS -D >(grep -Ei '^(HTTP/|cf-ray:|content-security-policy:|cache-control:|retry-after:|refresh:|content-type:)' >&2) --resolve "specpulse.ai:443:$APP_IP" -H 'Accept: text/html' https://specpulse.ai/login
-curl -sS -D >(grep -Ei '^(HTTP/|cf-ray:|content-security-policy:|cache-control:|retry-after:|refresh:|content-type:)' >&2) --resolve "specpulse.ai:443:$APP_IP" -H 'Accept: application/json' https://specpulse.ai/login
-curl -sS -D >(grep -Ei '^(HTTP/|cf-ray:|content-security-policy:|cache-control:|retry-after:|refresh:|content-type:)' >&2) --resolve "auth.specpulse.ai:443:$AUTH_IP" -H 'Accept: text/html' https://auth.specpulse.ai/realms/sp-login/protocol/openid-connect/auth
-curl -sS -D >(grep -Ei '^(HTTP/|cf-ray:|content-security-policy:|cache-control:|retry-after:|refresh:|content-type:)' >&2) --resolve "auth.specpulse.ai:443:$AUTH_IP" https://auth.specpulse.ai/realms/sp-login/.well-known/openid-configuration
+# Once identity is back, confirm the issuer without printing the discovery document.
+curl -fsS --max-time 10 --resolve "auth.specpulse.ai:443:$AUTH_IP" \
+  https://auth.specpulse.ai/realms/sp-login/.well-known/openid-configuration |
+  jq -e '.issuer == "https://auth.specpulse.ai/realms/sp-login"'
 ```
 
 An enabled host must give 503, `Retry-After: 60`, no-store, the page CSP and the scheduled
