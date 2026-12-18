@@ -1,0 +1,21 @@
+# Like relay-budget-credentials, this retries if apps has yet to create the namespace.
+# A missing operator-owned document leaves the ExternalSecret unready. The router
+# can replay without it, so neither apps nor its dependants wait for this projection.
+apiVersion: kustomize.toolkit.fluxcd.io/v1
+kind: Kustomization
+metadata:
+  name: llm-router-sessions
+  namespace: flux-system
+spec:
+  interval: 10m
+  retryInterval: 2m
+  timeout: 5m
+  dependsOn:
+    - name: external-secrets
+    - name: cert-manager-config
+  sourceRef:
+    kind: GitRepository
+    name: flux-system
+  path: ./kubernetes/apps/apps/llm-router/sessions
+  prune: true
+  wait: false

@@ -8,6 +8,8 @@ kind: Kustomization
 #   * Secret llm-router-auth (key admin-token, >= 24 chars) — the pod fails
 #     its startup gate until it exists (fail closed, no default credentials).
 #   * The "edge" namespace label and the Cloudflare tunnel in edge-connector.
+#   * The optional llm-router-sessions Secret comes from sessions/ via its own
+#     Flux Kustomization so an unprovisioned key cannot block the apps layer.
 resources:
   - router.yaml
   - retirement-transport.yaml

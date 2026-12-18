@@ -55,6 +55,8 @@ EXPECTED_LOCAL_PATHS = frozenset(
     {
         "./kubernetes/apps/infrastructure/agentforge-runtimeclasses",
         "./kubernetes/apps/apps",
+        # Optional session key delivery must not gate the shared apps reconciliation.
+        "./kubernetes/apps/apps/llm-router/sessions",
         "./kubernetes/apps/backup",
         "./kubernetes/apps/infrastructure/cert-manager-config",
         "./kubernetes/apps/databases",
