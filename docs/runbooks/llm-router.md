@@ -877,10 +877,15 @@ Nothing else changes, and nothing uses the pools until a pointer or key is moved
   transport changes.
 - **To enable Claude tools:** set the `provider-claude` plugin setting `transport` to `sdk-resume`. Use the router's
   plugin settings editor, or `GET`/`PATCH /admin/v1/plugins/provider-claude/config` (the `transport` value).
-  - **Since release a3234ec (2026-12-17), do not save `provider-claude` in the settings editor** while an older image is
-    still the way back. Every save there adds `sessionStorage`, and an older image then refuses the whole entry: its pod is
-    Ready, and every Claude seat answers 429. Use `claude_settings` from `relay-router-main-a3234ec-20261217.md`, which also
-    removes the new keys before a rollback.
+  - **From c0ba2db (deploy 11), editor saves of `provider-claude` are safe again for rollback to `16a1f62` (deploy 9)**
+    on epoch 0 while `sessionStorage`, `thinking`, `contextManagement` and `promptCache` are off and `clientHints` is
+    not `keep`. The editor omits each switch while off and saves it when on. **Before starting deploy 9**, check
+    [the saved entry](relay-router-main-c0ba2db-20261218.md#rollback). Remove any of those four keys, even if false,
+    and change `clientHints: keep` back to `drop`. Otherwise deploy 9 refuses the entry and every Claude seat answers
+    429 even with the pod Ready.
+  - **Deploy 10 (`a3234ec`) reads every save from c0ba2db.** Its own editor still writes `sessionStorage: false`
+    on an unchanged save with storage off. On deploy 10 use [`claude_settings`](relay-router-main-a3234ec-20261217.md#the-settings-command)
+    if deploy 9 is still the way back.
   - This is a global change for every Claude client. It is the owner's decision, recorded as pending on 2026-10-11.
   - After the change, re-run the smoke (`SMOKE_POOL=pool-mixed`) before setting `pool-mixed` to `enabled: true`.
 - **Smoke cleanup.** The smoke creates a temporary pool `pool-mixed-smoke` (with its managed route of the same name) and
