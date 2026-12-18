@@ -44,9 +44,13 @@ still stamps `user_version` 9. Init verifies the existing snapshot on both the r
   `sha256:9e4ccf1b234fd8499f63cfbbc713937cef1345f1d65ab1c4de3a73016a0e16f6`.
 - **Relay packaging** `packaging/router-main-6b77f83-20261218` at
   `45ff22c2237d77c54b907c6465437c58ed7224b4`, BuildKit v0.33.0.
-  Verify the CI publication against these digests on Relay release `v0.2.0`. The archive asset ID is
-  `ASSET_ID_PLACEHOLDER` and the run receipt is `deployment-images-RUN_ID_PLACEHOLDER.json`,
-  SHA-256 `RECEIPT_SHA256_PLACEHOLDER`.
+- **CI publication:** Relay run 196400 (#6476) on `45ff22c2`, completed with success at 09:36:31Z on
+  2026-12-18, tag `parity-45ff22c2237d-196400`. Receipt `deployment-images-196400.json` on Relay release `v0.2.0`
+  (asset 2027, SHA-256 `7adf3b9ca9145e02d37efd38fa0818c8c003645447c05473867adc2ed88fa729`) gives `router.pinned` and `manifestDigest` 49276e03…43bdb. The run built, loaded
+  (containerd store) and published that exact manifest; its production smoke and backup test passed.
+- **Independent check from dev-worker-3** before this PR: the attached archive (asset 2025, 32,538,752 bytes)
+  hashes to `17efa8c8…7e7e8` and its `.sha256` (asset 2026) to `637d241b…`, both byte-identical to the build
+  here; an anonymous registry read of the manifest hashes to 49276e03…43bdb.
 
 **Two independent linux/amd64 builds on dev-worker-3** used fresh exports, dependency stores and BuildKit
 daemons on 2026-12-18. Both produced identical archives, manifests, configs, compressed layers and layer diff IDs.
