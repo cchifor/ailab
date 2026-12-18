@@ -8,6 +8,11 @@ import sys
 live, snap, host = (json.load(open(p)) for p in sys.argv[1:4])
 bad = []
 RUNS = [str(i) for i in range(24, 30)]
+WANT = {str(i) for i in range(1, 30)}
+for name, d in (("standalone", live), ("snapshot", snap), ("hosted", host)):
+    ids = set(d["runs"])
+    if ids != WANT:
+        bad.append(f"{name} run ids: missing {sorted(WANT - ids, key=int)}, unexpected {sorted(ids - WANT, key=int)}")
 if host["count"] != 29:
     bad.append(f"hosted run count {host['count']}")
 if snap["count"] != 29 or live["count"] != 29:

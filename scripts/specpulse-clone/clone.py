@@ -296,9 +296,10 @@ def cmd_snapshot(src, dst, deadline_s="900"):
                   "the app kept writing (restarts)" if seen["restarts"] > SNAP_RESTARTS else None)
         if reason:
             raise Stop(reason)
-    kept = False
+    kept = created = False
     try:  # any failure (a bound, disk full, ...) removes the partial copy: the live app shares this volume
         fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True  # only a file this call created is ever removed (O_EXCL lost to another invocation: not ours)
         os.close(fd)
         d = sqlite3.connect(dst, isolation_level=None)
         try:
@@ -313,7 +314,7 @@ def cmd_snapshot(src, dst, deadline_s="900"):
         no_sidecars(dst)
         kept = True
     finally:
-        if not kept:
+        if created and not kept:
             for s in ("",) + SIDECARS:
                 Path(dst + s).unlink(missing_ok=True)
     w1 = wal.stat().st_size if wal.exists() else 0

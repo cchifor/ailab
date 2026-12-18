@@ -14,8 +14,8 @@ fields.
 - **Plan and review trail:** `plans/2026-12-18-specpulse-kartra-refresh-plan.md`. Codex reviewed the plan and the
   implementation: round 1 BLOCK (9 findings), round 2 APPROVE WITH FIXES (4 findings, all fixed). A synthetic
   rehearsal in the real image passed 37 of 37, including the negative variants.
-- **Tooling, as executed:** `scripts/specpulse-clone/` at this PR's head. The two changes made during the window are
-  listed under "Changed during the window".
+- **Tooling, as executed:** `scripts/specpulse-clone/` at commit `6e032d1a`, which includes the two changes made
+  during the window ("Changed during the window"). Two review fixes came after it ("Changed after the run").
 
 ## 1. The release (ailab#2465)
 
@@ -123,6 +123,15 @@ the scheduler reads the cron in UTC+2. The next fire is Sunday 2026-12-20 at 06:
   and counts only. Usage: run `runs-collect.py` in a SpecPulse container, with
   `kubectl exec -i <pod> -c <container> -- python - live|immutable <db> [queue] < runs-collect.py > <side>.json`, once
   per side. Then, anywhere with Python 3, run `python3 -I runs-compare.py live.json staged.json hosted.json`.
+
+## Changed after the run (review of the record PR; not executed)
+
+The executed copy is commit `6e032d1a`. Since then:
+- `clone.py` `cmd_snapshot`: on a failure, the cleanup removes the destination only if this call created it. Before,
+  losing the `O_EXCL` create to another invocation would have removed that invocation's file. `run.sh`'s step lock
+  and its "this STAMP already has a snapshot" check already kept two snapshots from running at once.
+- `runs-compare.py`: each side's run ids must be exactly 1 to 29. Before, 29 agreeing runs with a gap (1 to 28 and 30)
+  would have passed. Tested on the window's real files (pass) and on that mutant (fail, exit 1).
 
 ## Findings
 
