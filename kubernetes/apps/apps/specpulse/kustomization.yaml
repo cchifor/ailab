@@ -13,8 +13,8 @@ images:
   # specpulse/specpulse:sha-<40 hex>; the digest of that tag is pinned here.
   # Data: the 2026-11 backfill cleared and rebuilt the collected data (five as-of runs, done 2026-11-29), and its
   # pre-clear restore points were deleted the same day with the owner's approval, so no pre-backfill data exists to
-  # restore. Every migration below is additive, so a rollback is a RE-PIN that keeps the current data. A database restore
-  # is for a data problem only: Velero (specpulse-postbackfill-20261129, the daily and weekly backups) or /data/backups.
+  # restore. The older compatibility notes below are historical. See the current rollback instructions by the pin.
+  # Historical Velero reference: specpulse-postbackfill-20261129. Other backups: daily, weekly and /data/backups.
   #
   # Historical migration and compatibility notes through #106. Current rollback instructions are by the image below.
   # Migrations since the older targets, all additive (an older db.migrate() applies pending migrations only and never
@@ -290,9 +290,23 @@ images:
   # Current deployment and rollback
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
   # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
+  # Model accounts and token spending (#139), main 8322368e4dfdcc5f2682a645d613d5430ca542ec, publish run 196511.
+  # Schema 0028 preserves the current seat and imports retained usage. The new token limit starts inactive.
+  # SP_ROUTER_ORIGIN enables route discovery for scoped keys. The shared subscription bridge remains off.
+  # This standalone overlay uses the same Router origin as the seats below. The image transformer updates
+  # all four images: prepare, backup, github-token and the server. Hosted uses a separate overlay.
+  # The existing backup init in manifests.yaml runs /opt/specpulse/scripts/backup.sh before the server migrates.
+  # Before merging this release, require an additional online SQLite backup from the idle schema 0027 pod at
+  # /data/backups/pre-model-accounts-0027-20261218.db (specpulse backup, owner-only, verify quick_check and
+  # schema). This fixed name is outside the specpulse-YYYYMMDDTHHMMSSZ.db rotation and survives restarts.
+  # Record the backup init log path too. Use its newer checked schema 0027 copy if still retained, otherwise
+  # use the fixed copy after reconciling later changes. In maintenance, stage a copy as /data/restore.db.
+  # Prefer a forward fix. To downgrade, stop all schedulers in maintenance, preserve subsequent writes and
+  # restore the checked pre-upgrade schema 0027 backup before starting the previous image. Do not just re-pin.
+  # Previous image sha256:5306f19f55f13b4f7f27a556b5afa596b6cb38955ec2d8ac699dde61d814d0d1
   # Coordinate model retries and separate run diagnostics (#136) from main 930261d6b063c49b2df33ccc2c01351ce5863aec, publish run 195630.
   # Verified the registry index and Linux amd64 revision. Schema 0027, chart and adapter configuration are unchanged.
-  # Confirm idle workers before rolling back to the previous schema 0027 image.
+  # Earlier schema 0027 images for reference.
   # Poll trusted booking evidence when configured (#134) from main 55d3b54ac9144cdf9d2812e5230b43a9eb242fb1, publish run 195382.
   # sha256:925be9034af177304bbad78060984a308744b2710b8eb0a534f1798b45cb96f5
   #
@@ -347,7 +361,7 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:5306f19f55f13b4f7f27a556b5afa596b6cb38955ec2d8ac699dde61d814d0d1 # publish run 195630, main 930261d6b063c49b2df33ccc2c01351ce5863aec, #136, schema 0027
+    digest: sha256:e445116c81de5f23090f5dec74f9be0b425dd280942919e39ef3b644fc0c924a # publish run 196511, main 8322368e4dfdcc5f2682a645d613d5430ca542ec, #139, schema 0028
 patches:
   # Enable all built-in Vue pages with SPECPULSE_UI=all on the application container and keep its memory override.
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
@@ -372,6 +386,8 @@ patches:
             containers:
               - name: specpulse
                 env:
+                  - name: SP_ROUTER_ORIGIN
+                    value: https://router.chifor.me
                   - name: SPECPULSE_UI
                     value: all
                 resources:
