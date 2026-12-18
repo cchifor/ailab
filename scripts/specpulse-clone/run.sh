@@ -16,6 +16,7 @@ D=${CLONE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 R=$D/run-$STAMP
 REALM=sp-1c3d4381c297bf3674e8a2b798ff3e5c
 WS=/data/workspaces/$REALM
+BASE_DB=/data/.pre-roll-20261215-8f9983e2/$REALM.db  # clone.py BASE (the refresh's three-way base)
 SNAP=/data/.clone-$STAMP.db
 STAGE=/data/.clone-$STAMP
 NS_S=specpulse NS_T=specpulse-hosted
@@ -32,7 +33,7 @@ mkdir "$R/lock" 2>/dev/null || die "another step holds $R/lock (remove it only i
 trap 'rmdir "$R/lock"' EXIT
 
 kj() { local out; out=$("${K[@]}" "$@" -o json) || die "kubectl $*"; printf '%s' "$out"; }
-# one pod by label: Running, not deleting, every listed container ready (restarts noted), all on d1c8efb8 -> "name uid"
+# one pod by label: Running, not deleting, every listed container ready (restarts noted), all on podcheck.py's WANT -> "name uid"
 one_pod() {
   local ns=$1 lbl=$2 cs=$3 inits=$4 list name uid
   list=$(kj -n "$ns" get pod -l "$lbl")
@@ -71,9 +72,11 @@ check)
   tgt migcheck $WS/app.db
   size=$(src size /data/specpulse.db); [[ "$size" =~ ^[0-9]+$ ]] || die "size"
   src free /data $((size + (1 << 30)))
-  tgt free /data $((4 * size + (2 << 30)))  # staged + work + sanitized + smoke copy
+  bsize=$(tgt size "$BASE_DB"); [[ "$bsize" =~ ^[0-9]+$ ]] || die "base size"
+  tgt free /data $((4 * size + bsize + (2 << 30)))  # staged + work + sanitized + smoke copy + precheck's migrated base
   src gate /data/specpulse.db live
   tgt pending
+  tgt base
   echo "CHECK OK (source $((size >> 20)) MiB with WAL)"
   ;;
 snapshot)
@@ -169,7 +172,7 @@ wait-up)
   for _ in $(seq 180); do
     if res=$(kj -n $NS_T get pod -l $L_T | python3 "$D/podcheck.py" ready-new "$old" 2>/dev/null); then
       record new-pod "$res"
-      echo "UP: new pod uid ${res%% *}, 2/2 ready, web 0 restarts, d1c8efb8, started ${res##* }"; exit 0
+      echo "UP: new pod uid ${res%% *}, 2/2 ready, web 0 restarts, on the pinned image, started ${res##* }"; exit 0
     fi
     sleep 5
   done
@@ -186,9 +189,18 @@ postcheck)
   code=$(curl -s -o /dev/null -w '%{http_code}' --resolve specpulse.ai:443:192.168.0.51 https://specpulse.ai/login) || die "curl"
   [ "$code" = 200 ] || die "LAN /login $code"
   logs=$("${K[@]}" -n $NS_T logs "$TP" -c web) || die "log retrieval"
-  n=$(printf '%s\n' "$logs" | grep -c -E 'Workspace tick failed|Workspace polling deferred|Traceback' || true)
-  [ "$n" = 0 ] || die "web log has $n tick/poll failure line(s) since start"
-  echo "POSTCHECK OK: LAN /login 200, no tick/poll failure lines (the owner's signed-in look is the last check)"
+  n=$(printf '%s\n' "$logs" | grep -c -E 'Workspace tick failed|Workspace polling deferred|Traceback|Request failed' || true)
+  [ "$n" = 0 ] || die "web log has $n tick/poll/request failure line(s) since start"
+  # the carried secrets under the gateway's real key (an unreadable row would break every signed-in page), then the
+  # carried seat: a free GET /v1/routes with the workspace's own seats file and key file
+  sc=$("${K[@]}" -n $NS_T exec "$TP" -c web -- python -m specpulse.hosted secret-check "$REALM") || { echo "$sc"; die "secret-check"; }
+  echo "$sc"
+  grep -q "^github_token ${SECRET_FP:-310274} readable" <<< "$sc" || die "github_token is not readable with its fingerprint"
+  # its exit also covers the diagnostic `claude doctor`; the router seat's own probe line is the check
+  probe=$("${K[@]}" -n $NS_T exec "$TP" -c web -- env SPECPULSE_SEATS_FILE="$WS/seats.toml" specpulse seat status --db "$WS/app.db" --probe 2>&1) || true
+  printf '%s\n' "$probe" | grep -E '^(router|probe router)[: ]' || true
+  grep -q "^probe router: passed" <<< "$probe" || die "the router seat's probe did not pass"
+  echo "POSTCHECK OK: LAN /login 200, no failure lines, secrets readable, seat probe passed (the owner's signed-in look is the last check)"
   ;;
 cleanup) tgt_pod; tgt cleanup "$STAGE" ;;
 cleanup-source)  # after a failed snapshot/scan/transfer: the source temp copy
