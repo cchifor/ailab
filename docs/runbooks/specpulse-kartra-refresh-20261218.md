@@ -120,8 +120,14 @@ Run 25 has only its logs (35) and stages (6).
 **The workspace's queue after the window.** 0 running runs, 0 lease rows, 0 open requests of any kind, 0 open jobs,
 0 agent calls in flight, 0 held token reservations. The schedule was `0 6 * * 0` in the workspace's timezone, UTC, so
 the next fire would have been Sunday 2026-12-20 at 06:00Z. The first version of this record said 04:00Z, in UTC+2,
-which was wrong. The 12-13 fire at 04:00Z came from the app's default cron, `0 4 * * 0`, not from this schedule.
-The owner paused the schedule at 17:16Z ("After the record", below).
+which was wrong. It had inferred UTC+2 from the last `schedule_fires` row (12-13, 04:00Z, run 13). The evidence, read
+at 17:15Z in the app's `web` container:
+- `load_settings` gave `operational.timezone = "UTC"`;
+- the app's `scheduler.next_fire("0 6 * * 0", "UTC", now)` returned `2026-12-20 06:00:00+00:00`.
+
+That 12-13 row is the standalone's own fire, copied with its data. 04:00Z fits the app's default cron, `0 4 * * 0`
+(`config.py`, default timezone UTC), but the standalone's cron on that day is not recorded here. The owner paused the
+schedule at 17:16Z ("After the record", below).
 
 ## Changed during the window (executed)
 
@@ -167,15 +173,21 @@ The executed copy is commit `6e032d1a`. Since then:
   its stored `github_token`, its judgement row (seat `router`) and its `page_access` (Validation `off`). Concurrency is
   3, the source's, as the plan said; the owner accepted it.
 - **No run is scheduled.** The owner paused the schedule (below). Turning it back on is the owner's decision.
-- **No rollback copy is left.** The owner deleted the stage and both restore points (below). Undoing this refresh
-  would now take a new clone.
-- **A later refresh needs a new base:** a copy of the workspace as installed today, for example the next roll's
-  restore point. The three-way check compares against it.
+- **The pre-refresh workspace can no longer be restored from `/data`.** Its only copy there, `before/app.db` (runs 1
+  to 23, as the workspace was before 15:55Z), was deleted with the stage (below). A new clone from the standalone
+  would repeat this refresh, not undo it. A volume backup outside `/data` may still hold it; none was checked here.
+- **A later refresh needs a new base:** a copy of the workspace as installed today. No such copy exists now. The next
+  roll's restore point serves only if the workspace has not changed by then: the schedule is paused, but manual runs
+  and edits are still possible. Taking a copy before the workspace changes is the safe option.
+- `app.db` is 2,394,669,056 B, against about 1.3 GB before the refresh. That is the standalone's data for 29 runs
+  (806,797 CI cases against 313,580 for 23 runs), vacuumed in `sanitize`; it is not a fault.
 - The standalone is untouched and still serving.
 
 ## After the record: the owner's decisions (2026-12-18, about 17:12Z)
 
-**"Delete all three now."** Deleted at 17:14Z, in the app's `web` container. Before each delete, the script checked
+**"Delete all three now."** Deleted at 17:14Z, in the app's `web` container, by a Python script run with
+`kubectl exec -i ... -- python -` (scratch, not committed): `os.lstat`, then `shutil.rmtree`, for each path. Before
+each delete, the script checked
 that the path resolved to itself directly under `/data`, was a real directory and not a symlink or a mount, and did not
 hold the live `app.db`:
 - `/data/.clone-20261218T152000Z/`: 5 files, 1,298,889,874 B (`before/app.db` and its digest, the manifest, the state,
@@ -191,7 +203,24 @@ Afterwards, `/data` holds `home/`, `lost+found/` and `workspaces/`, with 16,662 
 run and wrote nothing. It redacts its output with the workspace's secret key, which only the hosted runtime derives.
 The UI's settings save (`settings_page._save`) runs this sequence: `BEGIN IMMEDIATE`, `load_settings`, change the
 field, `validate_settings` and `validate_sources`, `save_settings`, commit. It was run in the pod with the app's own
-functions and no SQL. Validation reported no problems. Result:
+functions and no SQL. The scripts were the operator's scratch copies and are not committed. Run as
+`kubectl exec -i <app pod> -c web -- python - /data/workspaces/<customer>/app.db`, the sequence was:
+
+```python
+conn = specpulse.db.connect(Path(db))
+conn.execute("BEGIN IMMEDIATE")
+old = load_settings(conn)
+new = replace(old, operational=replace(old.operational, schedule_cron=""))
+problems = validate_settings(new) + validate_sources(new)   # empty, so:
+save_settings(conn, new); conn.commit()                       # any exception: rollback
+```
+
+After `save_settings`, the UI save also stores the posted page access, budgets and theme (none were part of this
+change). It then builds the flash notices and commits. It writes no audit or actor row, so this path skipped nothing
+the UI would have stored. **To reverse:** set the schedule back to the custom cron `0 6 * * 0`, timezone UTC, in the
+workspace's Settings and save. The normal UI save is enough.
+
+Result (validation reported no problems):
 - `operational.schedule_cron` is `''`, and there is no next fire. The scheduler recorded `''` at 17:16:10Z.
 - Of the settings classes, only operational changed, and only in `schedule_cron`. The judgement row's json digest
   `08de8492865f`, the judgement epoch and the approved epoch `8701d65fd496` (one approvals row) are unchanged.
