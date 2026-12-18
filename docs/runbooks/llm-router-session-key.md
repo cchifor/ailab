@@ -26,11 +26,19 @@ Run every block below in a bash with `set -o pipefail` (as above). Accept a chec
 ## 1. Generate inside OpenBao and write the live path
 
 **First time only.** After a vault wipe, never run this step: it would create a new key that differs from the escrow
-and make every existing checkpoint unreadable. Use [After a vault wipe](#after-a-vault-wipe) instead. The block
-refuses by itself if an escrowed key exists, or if it cannot confirm that none does.
+and make every existing checkpoint unreadable. Wait for the estate Job's `estate provision complete`, then use
+[After a vault wipe](#after-a-vault-wipe). The block refuses by itself if the seed file in this checkout already holds
+`llm-router-sessions.json` (key names are plain text in a sops file, so this works even on an empty vault), if an
+escrowed key exists in OpenBao, or if it cannot confirm that none does. Run it from the root of a current main
+checkout.
 
 ```bash
 ( set -euo pipefail
+  seeds=kubernetes/apps/infrastructure/security/openbao/estate-seeds.sops.yaml
+  [ -f "$seeds" ] || { echo "refusing: run from the root of a current main checkout" >&2; exit 1; }
+  if grep -qE '^[[:space:]]+llm-router-sessions\.json:' "$seeds"; then
+    echo "refusing: the estate seed already holds llm-router-sessions.json (see After a vault wipe)" >&2; exit 1
+  fi
   if BAO_TOKEN="$(bt)" bao kv metadata get -mount=af estate/llm-router-sessions >/dev/null 2>&1; then
     echo "refusing: af/estate/llm-router-sessions exists; this step is first-time only (see After a vault wipe)" >&2; exit 1
   fi
