@@ -986,6 +986,10 @@ def cmd_smoke(stage):
     X = sqlite3.connect(copy, isolation_level=None)
     X.execute("delete from secrets")
     X.close()
+    # A page the workspace set to 'off' answers 404 to everyone, admins included (specpulse web/page_access.py). A
+    # required page set exactly 'off' must answer 404; any other mode keeps the strict 200. 2026-12-18: the owner turned
+    # Validation off on specpulse.ai before the window and kept it ("Keep it off, continue").
+    off = {"/" + page for page, mode in ro(copy).execute("select page, mode from page_access") if mode == "off"}
     ready, founder = registry_members()
     hashlib.sha256(founder.encode()).hexdigest() == m["founder_sha"] or refuse("founder changed")
     u = ro(copy).execute("select id, session_epoch from users where username = ?", (founder,)).fetchone()
@@ -1049,13 +1053,16 @@ def cmd_smoke(stage):
     # strict for the pages that matter (200 and the body its type promises) and /login (404); every other route only
     # has to answer without an exception and below 500 (a guard's 404 or a redirect is data-dependent, not a fault)
     for p, (s, body, ctype) in sorted(res.items()):
+        note = ""
         if p in SMOKE_EXPECT:
             ok = s == SMOKE_EXPECT[p]
+        elif p in SMOKE_REQUIRED and p in off:
+            ok, note = s == 404, " (page_access off: 404 expected)"
         elif p in SMOKE_REQUIRED:
             ok = s == 200 and body_ok(body, ctype)
         else:
             ok = isinstance(s, int) and s < 500
-        print(f"  {p} {s} {ctype or '-'} {'ok' if ok else 'FAIL'}")
+        print(f"  {p} {s} {ctype or '-'} {'ok' if ok else 'FAIL'}{note}")
         ok or problems.append(p)
 
     class NoRun:

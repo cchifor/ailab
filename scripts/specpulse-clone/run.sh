@@ -196,6 +196,11 @@ postcheck)
   sc=$("${K[@]}" -n $NS_T exec "$TP" -c web -- python -m specpulse.hosted secret-check "$REALM") || { echo "$sc"; die "secret-check"; }
   echo "$sc"
   grep -q "^github_token ${SECRET_FP:-310274} readable" <<< "$sc" || die "github_token is not readable with its fingerprint"
+  # NO_SEAT_PROBE=1 skips the seat probe (the 2026-12-18 window: the owner asked that nothing reach a model seat)
+  if [ "${NO_SEAT_PROBE:-}" = 1 ]; then
+    echo "POSTCHECK OK: LAN /login 200, no failure lines, secrets readable; seat probe SKIPPED (NO_SEAT_PROBE=1) (the owner's signed-in look is the last check)"
+    exit 0
+  fi
   # its exit also covers the diagnostic `claude doctor`; the router seat's own probe line is the check
   probe=$("${K[@]}" -n $NS_T exec "$TP" -c web -- env SPECPULSE_SEATS_FILE="$WS/seats.toml" specpulse seat status --db "$WS/app.db" --probe 2>&1) || true
   printf '%s\n' "$probe" | grep -E '^(router|probe router)[: ]' || true
