@@ -296,9 +296,11 @@ images:
   # This standalone overlay uses the same Router origin as the seats below. The image transformer updates
   # all four images: prepare, backup, github-token and the server. Hosted uses a separate overlay.
   # The existing backup init in manifests.yaml runs /opt/specpulse/scripts/backup.sh before the server migrates.
-  # Record the checked path from the replacement pod's backup log (copied to or unchanged since):
-  # /data/backups/specpulse-YYYYMMDDTHHMMSSZ.db (UTC). Verify schema 0027 and preserve this copy before
-  # the five-copy rotation expires it. In maintenance, stage a copy as /data/restore.db per the runbook.
+  # Before merging this release, require an additional online SQLite backup from the idle schema 0027 pod at
+  # /data/backups/pre-model-accounts-0027-20261218.db (specpulse backup, owner-only, verify quick_check and
+  # schema). This fixed name is outside the specpulse-YYYYMMDDTHHMMSSZ.db rotation and survives restarts.
+  # Record the backup init log path too. Use its newer checked schema 0027 copy if still retained, otherwise
+  # use the fixed copy after reconciling later changes. In maintenance, stage a copy as /data/restore.db.
   # Prefer a forward fix. To downgrade, stop all schedulers in maintenance, preserve subsequent writes and
   # restore the checked pre-upgrade schema 0027 backup before starting the previous image. Do not just re-pin.
   # Previous image sha256:5306f19f55f13b4f7f27a556b5afa596b6cb38955ec2d8ac699dde61d814d0d1
