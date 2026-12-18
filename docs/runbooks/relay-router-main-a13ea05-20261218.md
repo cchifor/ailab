@@ -45,10 +45,12 @@ tables, session data and usage readings. No new setting, plugin or environment v
   `sha256:f2f9ac06e6b4a8d2671c7a142f9b3600b338e03c4fb6d956b35ac06f9ab67151`.
 - **Relay packaging** `packaging/router-main-a13ea05-20261218` at
   `f0f3ddea0de003081941b93d561d8ead3286f1d3`, BuildKit v0.33.0, Node 26.10.0.
-- **CI publication check before merge** — verify Relay run `CI_RUN_ID_TBD` on that commit and its
-  `deployment-images-CI_RUN_ID_TBD.json` receipt on Relay release 75. Compare `router.pinned` and
-  `manifestDigest` with the expected pin. Hash the release archive and the registry manifest independently.
-  Hold the roll on any mismatch. The values above come from local builds.
+- **CI publication: verified 2026-12-18 21:17Z.** Relay run 197185 (deploy-images, dispatched 21:13:26Z on
+  `f0f3ddea0de0`, completed success) published `registry.chifor.me/llm-router/router@sha256:df3839e8…976a`.
+  Release 75 assets: archive 2028 (32,545,971 bytes, SHA-256 `6b18455c…cb65`, hashed here), `.sha256` 2029 and receipt
+  `deployment-images-197185.json` 2030, whose `router.pinned` and `manifestDigest` equal the pin. The registry
+  manifest hashed here independently is the same `df3839e8…976a`. Evidence:
+  `/workspace/archive/llmr-deploy13-20261218/publish-check/` on dev-worker-3.
 
 **Two independent linux/amd64 builds on dev-worker-3** used fresh exports, dependency stores and BuildKit
 daemons on 2026-12-18. Archives, manifests, configs, all nine compressed layers and their diff IDs matched.

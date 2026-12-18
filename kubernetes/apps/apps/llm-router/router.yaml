@@ -162,7 +162,7 @@ spec:
           # that has never been staged or rolled here: that is an owner decision with its own runbook (llm-router ADR 0006),
           # never a side effect of wiring a secret.
           # Relay packaging f0f3ddea0de0, archive sha256:6b18455c22ce8112f7e6b2832f5f435db9782c0bc9268f17884fc323aba4cb65.
-          # Two local builds matched. Verify the pin against Relay receipt deployment-images-CI_RUN_ID_TBD.json.
+          # Two local builds matched; Relay run 197185 published the same digest (receipt deployment-images-197185.json).
           # See relay-router-main-a13ea05-20261218.md for the offline startup smoke, rollout checks and rollback.
           # Before reverting to 6b77f83, remove any defaultModel fields saved since the roll and verify route sync.
           # Revert both containers to registry.chifor.me/llm-router/router@sha256:49276e0373834f7c9f8aa1a41794d631c2d92537e276ce296b903f5704043bdb.
