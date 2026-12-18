@@ -1054,17 +1054,38 @@ The hosted app and the standalone specpulse.chifor.me (`docs/runbooks/specpulse.
   open after the roll migrates it, and there is no way back without this copy. `<label>` is the date and the new
   digest prefix, e.g. `20261214-d1c8efb8`:
 
+  Use the SQLite online backup API. In the 0028 image SQLite 3.40.1 fails on
+  `VACUUM INTO` because `token_spend.amount` is a generated column. Check that the
+  workspace writers and provisioning are idle and the data volume has room for all copies.
+  Substitute the label and the **old** last migration before running.
+
   ```sh
-  K exec deploy/specpulse-hosted -c web -- python -c "
-  import pathlib, sqlite3
-  out = pathlib.Path('/data/.pre-roll-<label>'); out.mkdir(mode=0o700)
-  for ws in sorted(pathlib.Path('/data/workspaces').glob('sp-*')):
-      dst = out / (ws.name + '.db')
-      sqlite3.connect(ws / 'app.db').execute('VACUUM INTO ?', (str(dst),))
-      c = sqlite3.connect(dst)
-      print(ws.name, c.execute('pragma integrity_check').fetchone()[0],
-            c.execute('select max(name) from schema_migrations').fetchone()[0])
-  "
+  K exec -i deploy/specpulse-hosted -c web -- python -I - '<label>' '0028_model_accounts' <<'PY'
+  from contextlib import closing
+  import os, pathlib, re, sqlite3, sys
+
+  label, expected = sys.argv[1:]
+  if not re.fullmatch(r"[0-9]{8}-[0-9a-f]{8}", label):
+      raise SystemExit("Check the backup label")
+  os.umask(0o077)
+  out = pathlib.Path("/data/.pre-roll-" + label)
+  out.mkdir(mode=0o700)
+  out.chmod(0o700)
+  workspaces = sorted(pathlib.Path("/data/workspaces").glob("sp-*"))
+  for i, ws in enumerate(workspaces, 1):
+      src = ws / "app.db"
+      if ws.is_symlink() or src.is_symlink() or not src.is_file():
+          raise SystemExit("Check the workspace database")
+      dst = out / (ws.name + ".db")
+      with closing(sqlite3.connect(src.as_uri() + "?mode=ro", uri=True)) as db, closing(sqlite3.connect(dst)) as copy:
+          db.backup(copy, pages=512)
+      with closing(sqlite3.connect(dst.as_uri() + "?mode=ro", uri=True)) as copy:
+          migration = copy.execute("SELECT max(name) FROM schema_migrations").fetchone()[0]
+          if migration != expected or copy.execute("PRAGMA integrity_check").fetchall() != [("ok",)]:
+              raise SystemExit("Invalid restore point")
+          print(i, "ok", migration)
+  print("Verified workspace copies", len(workspaces))
+  PY
   ```
 
   Each workspace must print `ok` and the old build's last migration, or don't roll. The copy is a dotfile directory
@@ -1595,6 +1616,25 @@ the temporary-unavailability text or JSON, retry hint, CSP and no-store, followe
 200. Record the result here. If no 503 is seen, retry on the next roll or approved window.
 Keep the LAN fallback even if Cloudflare substitutes a response and report that result to the
 owner. Never stop the service just to test it.
+
+### 2026-12-18 release verification (UTC)
+
+- Edge #2474 (`a4ed5311`). Relay queued the four workers’ advance notices at 18:40:45–46,
+  rollout notices at 18:52:15–16 and the all-clear at 19:00:52–53. The Relay E2E lease was clear.
+  All three replacement pods served both staged names with matching certificates, zero restarts and
+  both markers absent. The full LAN smoke passed. Both login pages answered 200 in 86 paired samples.
+  The Gatus reload retained all 24 prior endpoints and added the public login check. The new probe
+  passed both conditions. No live maintenance switch was exercised.
+- App #2475 (`670324b5`). SpecPulse #143 (`ca442a44`), publish run 197044, image digest prefix
+  `ca70b60e` on both installations. The schema remained at 0028. The hosted restore point
+  `/data/.pre-roll-20261218-ca70b60e` passed integrity, migration and token ledger checks using
+  the online backup API above. The hosted web and provisioning containers reached 2/2 Ready
+  with zero restarts. Public identity discovery passed and anonymous home returned 303 to login.
+- During the ordinary Recreate roll, paired public `/login` requests used a Cloudflare address
+  with `--resolve`. From 19:03:12 to 19:03:45 we observed 22 HTML and 22 JSON 503s with a Cloudflare
+  ray. Every body matched the unavailable page or busy JSON byte for byte. The CSP, no-store
+  and 60-second retry hint survived. Only HTML had the 60-second refresh. Both requests returned
+  fresh 200s at 19:03:47. This is an observation of this roll, with markers off.
 
 ## Offline backup and restore drill (phase 2.5)
 
