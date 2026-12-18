@@ -150,11 +150,20 @@ refused was not observed here; treat every smart pool as unavailable until the p
 
 **If `a13ea05` cannot serve the admin PATCH** (crash loop, or the pin was reverted before cleanup):
 - Prefer rolling forward to `a13ea05` and clearing the fields through the API as below.
-- Otherwise remove them offline. Scale the Deployment to 0 and wait for the pod to exit (the journal
-  worker drains on SIGTERM). Mount the router's PVC in a one-off pod. Copy `/data/plugins.yml` aside, delete
-  only the `defaultModel:` lines under the `smart-pools` entry's `pools`, and diff against the copy. Remove the
-  pod, then apply the deploy 12 pin and scale back to 1. Check that `smart-pools` is active, the pools carry no
-  `defaultModel` and the pool routes answer.
+- Otherwise remove them offline, in this order, so that the first router pod to start is deploy 12 on the
+  cleaned file (the same freeze as relay.md's database swap):
+  1. **Freeze Flux:** `flux suspend kustomization apps -n flux-system --context admin@ai`. Otherwise it can
+     restore `replicas: 1` while the one-off pod holds the RWO volume or the file is half edited.
+  2. `kubectl --context admin@ai -n llm-router scale deploy/llm-router --replicas=0`, and wait until no router
+     pod remains (the journal worker drains on SIGTERM).
+  3. Mount PVC `llm-router-data` in a one-off pod. Copy `/data/plugins.yml` aside, delete only the
+     `defaultModel:` lines under the `smart-pools` entry's `pools`, and diff against the copy. Delete the pod
+     and wait until the volume is released.
+  4. Merge the deploy 12 pin revert while Flux is still suspended.
+  5. **Resume:** `flux resume kustomization apps -n flux-system --context admin@ai`. Flux applies the deploy 12
+     manifest with `replicas: 1`, so the first pod is deploy 12 on the cleaned file.
+  6. Check that `smart-pools` is active in `plugins.startup`, the pools carry no `defaultModel` and the pool
+     routes answer.
 
 1. Get the latest `/admin/v1/plugins/smart-pools/config` and its ETag. PATCH the same path with
    `If-Match` and the full `values.pools` array, omitting the new keys. Preserve all other fields.
