@@ -408,8 +408,11 @@ spec:
               mountPath: /run/llm-router-keys
               readOnly: true
       volumes:
-        # ESO's llm-router-management-keys (sessions/router-sessions.yaml). Not optional: without the Secret the pod
-        # waits in ContainerCreating rather than starting without the principals. 0440 + fsGroup 1000: uid 1000 reads it.
+        # ESO's llm-router-management-keys (sessions/router-sessions.yaml). Not optional: without the Secret or its
+        # keys.json the pod waits in ContainerCreating, and under Recreate the old pod is already gone, so that is an
+        # outage. 0440 + fsGroup 1000: uid 1000 reads it. No subPath: an ESO refresh updates the file under a running
+        # router that read it at start-up, so the file can be AHEAD of the router and a new value takes effect at the
+        # next restart, planned or not (eviction, drain). Check the Secret before any change reaches OpenBao.
         - name: management-keys
           secret:
             secretName: llm-router-management-keys
