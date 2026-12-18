@@ -1,0 +1,9 @@
+{
+  "repository": "cchifor/specpulse",
+  "commit": "ca442a446e508851d8884f0d03e2fa18ef992476",
+  "sha256": {
+    "maintenance.html": "4b373496c6597017c441b4b2e3cbb91e619254c93720c4c55e944c382f2b27af",
+    "unavailable.html": "c4c81a0765f26f37d00ec1018de78b2415ec8ad9cdc2ebd99ca5146bceab99ae",
+    "navigation-cases.json": "c497a0670f138c8545981d096c274c1d7e6bcda61a514db47e3c07b67e15e5b0"
+  }
+}

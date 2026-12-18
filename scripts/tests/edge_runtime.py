@@ -247,7 +247,7 @@ class Fixture:
         import ssl
         return hashlib.sha256(ssl.PEM_cert_to_DER_cert((self.work / subdir / "tls.crt").read_text())).hexdigest()
 
-    def start_proxy(self, reg: dict, reloader: bool = True):
+    def start_proxy(self, reg: dict, reloader: bool = True, faults: bool = False):
         """A fresh proxy (a new pod: its staged copies start empty) on the config rendered from `reg`: the Caddyfile
         and the site files in /etc/caddy, as the ConfigMap mounts them. With `reloader`, cert-reloader.sh runs beside
         Caddy as in the pod, and this returns once it has loaded the base pair and staged and activated every other
@@ -257,13 +257,20 @@ class Fixture:
         for d in (etc, staged):
             shutil.rmtree(d, ignore_errors=True)
             d.mkdir()
-        (etc / "Caddyfile").write_text(render.render(reg, PROFILE), encoding="utf-8")
+        def config(text):
+            if not faults:
+                return text
+            return text.replace("reverse_proxy http://echo:8080 {",
+                                "error /fixture-503 503\nerror /fixture-504 504\nreverse_proxy http://127.0.0.1:1 {")
+
+        (etc / "Caddyfile").write_text(config(render.render(reg, PROFILE)), encoding="utf-8", newline="\n")
         self.sites = render.render_sites(reg, PROFILE)
         for name, text in self.sites.items():
-            (etc / name).write_text(text, encoding="utf-8")
+            (etc / name).write_text(config(text), encoding="utf-8", newline="\n")
         docker("create", *labels(), *user_args(), "--name", f"{P}-proxy", "--network", f"{P}-trusted",
                "--ip", PROXY_IP["trusted"], "--network-alias", "edgeproxy",
                "-e", "XDG_DATA_HOME=/config/data", "-e", "XDG_CONFIG_HOME=/config",
+               "--tmpfs", "/etc/edge-maintenance:mode=1777",
                "-v", f"{etc}:/etc/caddy:ro", "-v", f"{staged}:{render.STAGED_DIR}",
                *[a for subdir, mount, _ in self.zone_certs.values() for a in ("-v", f"{self.work / subdir}:{mount}:ro")],
                "-v", f"{self.work / 'config'}:/config",
@@ -842,6 +849,168 @@ def sentinel_cases(reg):
     ]
 
 
+PAGES = render.OUTPUT.parent / "pages"
+BROWSER = [["Accept", "text/html"]]
+PRIVATE_SP = "specpulse.chifor.me"
+APP_KEY, AUTH_KEY = "specpulse-ai", "specpulse-ai-auth"
+
+
+def unavailable(r, host, html=False, planned=False, refresh=False, head=False):
+    """Check the wire response, including the body of machine errors (also JSON, like the echo)."""
+    import base64
+    import hashlib
+    page = (PAGES / ("maintenance.html" if planned else "unavailable.html")).read_text(encoding="utf-8")
+    style, = re.findall(r"<style>(.*?)</style>", page, re.S)
+    sha = base64.b64encode(hashlib.sha256(style.encode()).digest()).decode()
+    reason = "temporarily_unavailable" if host == SPA else "busy"
+    want = {"content-type": ["text/html; charset=utf-8" if html else "application/json"],
+            "cache-control": ["no-store"], "retry-after": ["60"], "x-content-type-options": ["nosniff"],
+            "referrer-policy": ["no-referrer"], "refresh": ["60"] if refresh else [],
+            "content-security-policy": [f"default-src 'none'; style-src 'sha256-{sha}'; base-uri 'none'; "
+                                        "form-action 'none'; frame-ancestors 'none'"],
+            "server": [], "age": [], "content-range": [], "location": [], "x-test-seq": []}
+    h = r.get("headers", {})
+    problems = [f"{k}={h.get(k)}" for k, v in want.items() if h.get(k, []) != v]
+    if r.get("status") != 503:
+        problems.append(f"status {r.get('status', r.get('error'))}")
+    if r.get("body") != ("" if head else page if html else json.dumps({"error": reason})):
+        problems.append("wrong body")
+    return problems
+
+
+def project(*keys):
+    """Kubelet projects key symlinks through an atomically replaced ..data link."""
+    docker("exec", f"{P}-proxy", "sh", "-ec", """
+        cd /etc/edge-maintenance
+        next=$(mktemp -d ..projection.XXXXXX)
+        for key do touch "$next/$key"; done
+        ln -s "$next" ..tmp
+        mv -Tf ..tmp ..data
+        for key do test -L "$key" || ln -s "..data/$key" "$key"; done
+        for key in specpulse-ai specpulse-ai-auth; do test -e "$key" || rm -f "$key"; done
+    """, "project", *keys)
+
+
+def failures_count():
+    # EdgeUpstreamErrors sums the histogram _count series by server, code=~"5..".
+    metrics = docker("exec", f"{P}-proxy", "wget", "-qO-", "http://localhost:9180/metrics").stdout
+    totals = {}
+    for line in metrics.splitlines():
+        if line.startswith("caddy_http_request_duration_seconds_count{"):
+            labels = dict(re.findall(r'(\w+)="([^"]*)"', line))
+            if re.fullmatch("5..", labels["code"]):
+                key = (labels["server"], labels["code"])
+                totals[key] = totals.get(key, 0) + float(line.split()[-1])
+    return totals
+
+
+def counted(fx, label, request, check_reply, code):
+    before = failures_count()
+    failures = run_suite(fx, label, [("tunnel", request, check_reply)])
+    after = failures_count()
+    delta = {k: v - before.get(k, 0) for k, v in after.items() if v != before.get(k, 0)}
+    return failures + check(label + " 5xx counter", delta == {("tunnel", code): 1}, str(delta))
+
+
+def unavailable_cases(reg, planned):
+    cases = json.loads((PAGES / "navigation-cases.json").read_text())
+    cases += [dict(method="GET", path="/", headers=BROWSER + [h], edge=True)
+              for h in (["Range", "bytes=99999-"], ["If-None-Match", "*"])]
+    cases.append(dict(method="GET", path="/", headers=BROWSER + [["X-SpecPulse-Navigate", ""]], edge=False))
+    result = []
+    for src, fn, host in [("automation", direct, SP), ("tunnel", tunnel, SP), ("trusted", direct, PRIVATE_SP)]:
+        if planned and host == PRIVATE_SP:
+            continue
+        for i, c in enumerate(cases):
+            nav = c["edge"] and c["method"] in ("GET", "HEAD") and not c["path"].startswith("/auth/")
+            req = dict(fn(f"{host}-{i}", host, c["path"], headers=c["headers"]), method=c["method"])
+            result.append((src, req, functools.partial(unavailable, host=host, html=c["edge"], planned=planned,
+                                                       refresh=nav, head=c["method"] == "HEAD")))
+    # Reuse every path refusal from the ordinary suite, but send from a peer without a bypass.
+    for _, req, chk in suite_specpulse(reg):
+        if req["id"].startswith(("sp-health-", "sp-guard-", "spa-no-", "spa-guard-")):
+            result.append(("automation", req, chk))
+            result.append(("tunnel", tunnel(req["id"], req["host"], req["target"]), chk))
+    result.extend([
+        ("untrusted", direct("wan", SP), lambda r: not_backend(r, 403)),
+        ("excluded", direct("excluded", SPA, DISCOVERY), lambda r: not_backend(r, 403)),
+        ("automation", direct("private", PRIVATE_SP), lambda r: not_backend(r, 403)),
+        ("tunnel", tunnel("private", PRIVATE_SP), lambda r: not_backend(r, 404)),
+        ("untrusted", direct("wrong-sni", SP, sni="router.chifor.me"), lambda r: not_backend(r, 403)),
+        ("automation", direct("host-not-sni", SP, sni="router.chifor.me", headers=BROWSER),
+         lambda r: unavailable(r, SP, True, planned, refresh=True)),
+    ])
+    return result
+
+
+def availability(fx, reg):
+    app = reg["hosts"][APP_KEY]["backend"]["url"]
+    auth = reg["hosts"][AUTH_KEY]["backend"]["url"]
+    login = tunnel("document", SP, "/login", headers=BROWSER)
+    discovery = tunnel("discovery", SPA, DISCOVERY, headers=BROWSER)
+    planned = functools.partial(unavailable, host=SP, html=True, planned=True, refresh=True)
+    identity = functools.partial(unavailable, host=SPA, planned=True)
+    ok = lambda r: expect(r, 200, app)
+    failures = counted(fx, "app 503", tunnel("upstream", SP, headers=[["X-Test-Reply", "503"]]),
+                       lambda r: expect(r, 503, app), "503")
+    failures += run_suite(fx, "upstream", [
+        ("trusted", direct(f"app-{n}", SP, headers=BROWSER + [["X-Test-Reply", str(n)]]),
+         lambda r, n=n: expect(r, n, app)) for n in (502, 503, 504)] + [
+        ("trusted", direct("reset", SP, headers=BROWSER + [["X-Test-Reply", "reset"]]),
+         lambda r: unavailable(r, SP, True, refresh=True)),
+        ("trusted", direct("interrupted", SP, headers=BROWSER + [["X-Test-Reply", "interrupt"]]),
+         lambda r: [] if r.get("status") == 200 and r["body"] == "x" * 32768 else ["changed interrupted reply"])])
+    project(APP_KEY)
+    failures += counted(fx, "scheduled", login, planned, "503")
+    failures += run_suite(fx, "app only", [("tunnel", discovery, lambda r: expect(r, 200, auth))])
+    project(AUTH_KEY)
+    failures += run_suite(fx, "auth only", [("tunnel", discovery, identity), ("tunnel", login, ok)])
+    project()
+    project(APP_KEY, AUTH_KEY)
+    machine = [DISCOVERY] + ["/realms/sp-login/protocol/openid-connect/" + x for x in ("certs", "token", "userinfo")]
+    bypass = [("trusted", direct("admin", SP), ok), ("cluster", direct("cluster", SP), ok),
+              ("trusted", direct("private", PRIVATE_SP), lambda r: expect(r, 200, reg["hosts"]["specpulse"]["backend"]["url"]))]
+    for i, path in enumerate(machine):
+        method = "POST" if path.endswith("/token") else "GET"
+        bypass.append(("cluster", dict(direct(f"internal-{i}", SPA, path), method=method), lambda r: expect(r, 200, auth)))
+
+    def identity_cases(scheduled):
+        cases = []
+        for i, path in enumerate([*machine, "/resources/example/login/style.css"]):
+            method = "POST" if path.endswith("/token") else "GET"
+            req = dict(tunnel(f"machine-{i}", SPA, path, headers=BROWSER), method=method)
+            cases.append(("tunnel", req, functools.partial(unavailable, host=SPA, planned=scheduled)))
+        for path in ("/realms/sp-login/login-actions/authenticate", "/realms/sp-login/broker/google/endpoint"):
+            cases.append(("tunnel", tunnel(path, SPA, path, headers=BROWSER),
+                          functools.partial(unavailable, host=SPA, html=True, planned=scheduled)))
+        return cases
+
+    failures += run_suite(fx, "bypass", bypass)
+    seq = lambda: int(fx.request("trusted", [direct("seq", SP)])[0]["headers"]["x-test-seq"][0])
+    before = seq()
+    failures += run_suite(fx, "scheduled", unavailable_cases(reg, True) + identity_cases(True))
+    failures += check("no backend traffic during maintenance", seq() == before + 1)
+    project()
+    failures += run_suite(fx, "reopen", [("tunnel", login, ok), ("tunnel", discovery, lambda r: expect(r, 200, auth))])
+
+    # Same generated routes with a refused port and fixture-only Caddy errors.
+    fx.start_proxy(reg, faults=True)
+    failures += counted(fx, "refused port", login, lambda r: unavailable(r, SP, True, refresh=True), "502")
+    failures += check("connection refusal keeps the upstream target and safe cause",
+                      handled_logged(fx.logs(), SP, cause="refused", target="127.0.0.1:1"))
+    failures += run_suite(fx, "outage", unavailable_cases(reg, False) + identity_cases(False) + [
+        ("tunnel", tunnel(f"synthetic-{n}", SP, f"/fixture-{n}", headers=BROWSER),
+         lambda r: unavailable(r, SP, True, refresh=True)) for n in (503, 504)])
+    for code in (503, 504):
+        failures += check(f"synthetic error {code} reached the error route", handled_logged(fx.logs(), SP, original=code))
+    project(APP_KEY, AUTH_KEY)
+    failures += run_suite(fx, "offline bypass", [
+        ("trusted", direct("admin", SP, headers=BROWSER), planned),
+        ("cluster", direct("cluster", SPA, machine[0], headers=BROWSER), identity),
+        ("cluster", direct("internal", SP, headers=BROWSER), planned)])
+    return failures
+
+
 def failure_cases():
     """The same credentials on failing requests: Caddy writes error logs (forward-auth unreachable, upstream
     unreachable), with the sign-in data on one of them."""
@@ -860,10 +1029,10 @@ def failure_cases():
         ("trusted", signin_post("log-signin-fail", "router.chifor.me"), lambda r: expect(r, 502)),
         # the new hosts' failing callbacks: query, Referer, cookie and body sentinels on an upstream error
         ("trusted", signin_post("log-signin-fail-sp", SP, f"/auth/callback?state={SENTINELS[3]}"),
-         lambda r: expect(r, 502)),
+         lambda r: unavailable(r, SP)),
         ("cluster", signin_post("log-signin-fail-spa", SPA,
                                 f"/realms/sp-login/protocol/openid-connect/token?code={SENTINELS[3]}"),
-         lambda r: expect(r, 502)),
+         lambda r: unavailable(r, SPA)),
     ]
 
 
@@ -875,14 +1044,14 @@ def sp_tunnel_log_cases(reg, failing=False):
     cases = [(SP, "specpulse-ai", f"/auth/callback?state={SENTINELS[3]}"),
              (SPA, "specpulse-ai-auth", f"/realms/sp-login/broker/google/endpoint?code={SENTINELS[3]}")]
     return [("tunnel", signin_post(f"log-tun-{key}{'-fail' if failing else ''}", host, target, listener="tunnel"),
-             (lambda r: expect(r, 502)) if failing else
+             (lambda r, host=host: unavailable(r, host)) if failing else
              (lambda r, host=host, key=key: signin_kept(r, reg["hosts"][key]["backend"]["url"], host, W)))
             for host, key, target in cases]
 
 
 def check_sp_tunnel_logs(fx, reg):
     """On the proxy running now, which publishes both SpecPulse hosts: their sign-in requests through the tunnel,
-    answered and failing, leave no sentinel in its logs, and reach both its access and error logs. The proxy's
+    answered and failing, leave no sentinel in its logs, and reach its access log. The proxy's
     logs hold every request of its stage, so the stage's other tunnel callbacks are covered too."""
     failures = run_suite(fx, "tunnel-logs", sp_tunnel_log_cases(reg))
     docker("stop", f"{P}-echo")
@@ -898,8 +1067,8 @@ def check_sp_tunnel_logs(fx, reg):
     failures += check("the access log has both hosts' tunnel sign-in requests, the query redacted",
                       all(tunnel_logged(text, host, target.split("?")[0]) for host, target in
                           ((c["host"], c["target"]) for _, c, _ in sp_tunnel_log_cases(reg))))
-    failures += check("the error log has both hosts' failing tunnel sign-in requests",
-                      all(error_logged(text, host) for host in (SP, SPA)))
+    failures += check("the access log has both hosts' handled tunnel failures",
+                      all(handled_logged(text, host) for host in (SP, SPA)))
     return failures
 
 
@@ -1067,14 +1236,18 @@ def tunnel_logged(text, host, path):
     return False
 
 
-def error_logged(text, host):
-    """Some error-log entry is a request to `host` (Caddy's JSON log, one entry per line)."""
+def handled_logged(text, host, status=503, original=502, cause=None, target=None):
+    """The filtered access log has the original failure and final response for `host` (Caddy's JSON log, one entry per line)."""
     for line in text.splitlines():
         try:
             entry = json.loads(line)
         except ValueError:
             continue
-        if str(entry.get("logger", "")).startswith("http.log.error") and (entry.get("request") or {}).get("host") == host:
+        if (str(entry.get("logger", "")).startswith("http.log.access") and entry.get("status") == status
+                and entry.get("upstream_error") == original and (entry.get("request") or {}).get("host") == host
+                and entry.get("upstream_cause") in {"dns", "refused", "timeout", "disconnected", "tls", "no_upstreams", "other"}
+                and (not cause or entry.get("upstream_cause") == cause)
+                and (not target or entry.get("upstream_target") == target)):
             return True
     return False
 
@@ -1402,6 +1575,7 @@ def main() -> int:
         failures += run_suite(fx, "specpulse", suite_specpulse_repeats(reg), specpulse_groups())
         if render.published(reg, "specpulse-ai"):  # after the flip; before it, the flipped variant below
             failures += check_sp_tunnel_logs(fx, reg)
+            failures += availability(fx, reg)
         print("edge runtime fixture: edge_default direct, a private host, vault /admin private")
         fx.start_proxy(variant_direct(reg))
         failures += run_suite(fx, "direct", suite_direct(variant_direct(reg)))
@@ -1416,14 +1590,18 @@ def main() -> int:
         failures += run_suite(fx, "flipped", suite_specpulse(flipped) + suite_specpulse_pinned(flipped, "p"))
         if render.published(flipped, "specpulse-ai"):
             failures += check_sp_tunnel_logs(fx, flipped)
+            failures += availability(fx, flipped)
         print("edge runtime fixture: failures (auth service and upstreams down) and log redaction")
         fx.start_proxy(reg)
         docker("stop", f"{P}-auth")
         docker("stop", f"{P}-echo")
-        failures += run_suite(fx, "fail", failure_cases())
+        retry = direct("restart", SP, "/login", headers=BROWSER)
+        failures += run_suite(fx, "fail", failure_cases() + [
+            ("trusted", retry, lambda r: unavailable(r, SP, True, refresh=True))])
         docker("start", f"{P}-echo")
         time.sleep(1)
-        failures += run_suite(fx, "logs", sentinel_cases(reg))
+        failures += run_suite(fx, "logs", sentinel_cases(reg) + [
+            ("trusted", retry, lambda r: expect(r, 200, reg["hosts"][APP_KEY]["backend"]["url"]))])
         text = fx.logs()
         failures += check("the echo's reply sentinels are the fixture's",
                           all(s in (SUPPORT / "servers.py").read_text(encoding="utf-8") for s in REPLY_SENTINELS))
@@ -1431,9 +1609,11 @@ def main() -> int:
         failures += check("no credential, query or sign-in sentinel in the access or error log", not leaked,
                           f"leaked {leaked}" if leaked else "")
         failures += check("the access log was exercised with the sign-in callback", '"uri":"/auth/callback"' in text)
-        failures += check("the error log was exercised", '"logger":"http.log.error' in text)
-        failures += check("the error log was exercised by both new hosts' failing callbacks",
-                          all(error_logged(text, host) for host in (SP, SPA)))
+        failures += check("forward auth and unrelated proxy failures remain visible as 502",
+                          handled_logged(text, "dsh.chifor.me", 502, target="auth:9091")
+                          and handled_logged(text, "router.chifor.me", 502, target="echo:8080"))
+        failures += check("both hosts logged their handled callbacks",
+                          all(handled_logged(text, host) for host in (SP, SPA)))
         failures += check_probe(fx)
         failures += check_probe_refuses_an_uncovered_name(fx)
         failures += check_reloader(fx, reg)

@@ -116,6 +116,7 @@ spec:
           volumeMounts:
             - { name: caddyfile, mountPath: /etc/caddy, readOnly: true }
             - { name: certs, mountPath: /certs, readOnly: true }
+            - { name: maintenance, mountPath: /etc/edge-maintenance, readOnly: true }
             - { name: certs-staged, mountPath: /certs-staged, readOnly: true }
             - { name: openbao-ca, mountPath: /openbao-ca, readOnly: true }
             - { name: data, mountPath: /data }
@@ -171,6 +172,10 @@ spec:
             - { name: caddyfile, mountPath: /etc/caddy, readOnly: true }
             - { name: config, mountPath: /config }
       volumes:
+        - name: maintenance
+          configMap:
+            name: edge-maintenance
+            optional: true
         - name: caddyfile
           configMap:
             name: edge-proxy-caddy # configMapGenerator: a config change rolls the DaemonSet

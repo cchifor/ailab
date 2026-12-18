@@ -19,6 +19,7 @@ ranges swapped for a docker fixture (scripts/tests/edge_runtime.sh); production 
 from __future__ import annotations
 
 import argparse
+import base64
 import hashlib
 import ipaddress
 import json
@@ -54,7 +55,7 @@ TOP_KEYS = {"version", "zone", "zones", "direct_target", "edge_default", "force_
             "trusted_sources", "admin_sources", "cluster_sources", "tunnel_trusted_proxies", "hosts"}
 HOST_KEYS = {"exposure", "edge", "auth", "authelia_group", "access_gated", "lan_dns", "backend",
              "uri_guard", "routes", "routes_default", "restricted_paths", "smoke", "cluster_access",
-             "cluster_dns", "zone", "name", "publish"}
+             "cluster_dns", "zone", "name", "publish", "unavailable_page"}
 REQUIRED_HOST_KEYS = {"exposure", "auth", "access_gated", "lan_dns", "backend", "smoke"}
 BACKEND_KEYS = {"url", "respond", "tls_insecure_skip_verify", "tls_ca", "tls_server_name", "host_header",
                 "forwarded_port", "no_store"}
@@ -69,7 +70,8 @@ SMOKE_PATH_RE = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]*$")
 # Names whose edge is the tunnel and nothing else (plans/2026-12-14-specpulse-hosted-signin.md, D7): their only
 # rate limit is Cloudflare's, so `edge: direct`, `edge: default` (a later `edge_default: direct` would serve the WAN)
 # and `exposure: private` are refused. Keyed by FQDN, so a renamed id cannot step around it.
-TUNNEL_ONLY = {"specpulse.ai", "auth.specpulse.ai"}
+SPEC_PULSE_IDENTITY = "auth.specpulse.ai"
+TUNNEL_ONLY = {"specpulse.ai", SPEC_PULSE_IDENTITY}
 # Values interpolated into the Caddyfile: no whitespace, quotes, braces or backticks.
 SAFE_TOKEN = re.compile(r"^[A-Za-z0-9._:/-]+$")
 # A fixed response body: words, '=', and the {remote_host} placeholder only.
@@ -300,6 +302,10 @@ def validate(reg: dict) -> list[str]:
                 and effective_mode(reg, name) == "direct"):
             errors.append(f"{where}: access_gated host cannot be direct without auth authelia "
                           "(Cloudflare Access is its only per-person gate)")
+        if "unavailable_page" in h:
+            if (h["unavailable_page"] != "specpulse" or h["auth"] != "native" or h["access_gated"]
+                    or h.get("restricted_paths") or not isinstance(h["backend"], dict) or not h["backend"].get("url")):
+                errors.append(f"{where}.unavailable_page requires specpulse, native auth, no gate or restrictions and url")
         if "cluster_access" in h:
             if not isinstance(h["cluster_access"], bool):
                 errors.append(f"{where}.cluster_access: must be a bool")
@@ -659,6 +665,123 @@ def _proxy(url, backend, profile, indent):
     return lines
 
 
+# Media ranges are independent, including across repeated Accept fields. Parameters other
+# than q cannot promote q=0 to a document request. Keep in sync with navigation-cases.json.
+_QUOTED = r'"(?:[^"\\]|\\.)*"'
+_MEDIA_PARAM = rf"(?:[a-pr-z0-9_-][a-z0-9_-]*|q[a-z0-9_-]+)\s*=\s*(?:{_QUOTED}|[^,;\x22]+)"
+_POSITIVE_Q = r"q\s*=\s*(?:1(?:\.0{0,3})?|0\.(?:[1-9][0-9]{0,2}|0[1-9][0-9]?|00[1-9]))"
+_HTML_RANGE = rf"(?i)^(?:(?:[^,\x22]|{_QUOTED})*,)*\s*text/html\s*(?:;\s*(?:{_MEDIA_PARAM}|{_POSITIVE_Q})\s*)*(?:,|$)"
+_MARKER_ROOT = "/etc/edge-maintenance"
+
+
+def check_markers(reg, manifest):
+    allowed = {n for n, h in reg["hosts"].items() if h.get("unavailable_page") and h["exposure"] == "public"}
+    data = manifest.get("data") or {}
+    if manifest.get("binaryData") or not isinstance(data, dict) or set(data) - allowed:
+        raise RegistryError("edge-maintenance keys must be opted-in public host ids")
+
+
+def _documents():
+    """Only immutable page bodies go into the hashed Caddyfile. The marker is a directory mount."""
+    lines = []
+    for name in ("maintenance", "unavailable"):
+        body = (OUTPUT.parent / "pages" / (name + ".html")).read_text(encoding="utf-8")
+        style, = re.findall(r"<style>(.*?)</style>", body, re.DOTALL)
+        digest = base64.b64encode(hashlib.sha256(style.encode()).digest()).decode()
+        csp = (f"default-src 'none'; style-src 'sha256-{digest}'; base-uri 'none'; "
+               "form-action 'none'; frame-ancestors 'none'")
+        lines += [f"(policy_{name}) {{", f'\theader Content-Security-Policy "{csp}"', "}", f"(sp_{name}) {{",
+                  '\theader Content-Type "text/html; charset=utf-8"', "\trespond 503 {", "\t\tbody <<PAGE"]
+        lines.extend("\t" + line if line else "" for line in body.split("\n"))
+        lines += ["\tPAGE", "\t}", "}", ""]
+    return lines
+
+
+def _identity_host(reg, name):
+    # Keep identity semantics across a record or registry id rename. The FQDN also pins tunnel-only access.
+    return name == "specpulse-ai-auth" or fqdn(reg, name) == SPEC_PULSE_IDENTITY
+
+
+def _availability(reg, names, listener, profile):
+    """Match the failure by original Host. Only a public proxy branch can show a planned window."""
+    opted = [n for n in names if reg["hosts"][n].get("unavailable_page")]
+    if not opted:
+        return []
+    out = ["\t@sp_refresh {", "\t\tmethod GET HEAD", "\t\tnot path /auth/*", "\t}"]
+    for name in opted:
+        h = reg["hosts"][name]
+        key = _ident(name)
+        auth = _identity_host(reg, name)
+        out += [f"\t@document_{key} {{", f"\t\theader_regexp Accept `{_HTML_RANGE}`",
+                "\t\tnot header X-SpecPulse-Navigate *", "\t\tnot path /api /api/* /static/* /runs/live"]
+        if auth:
+            out.append("\t\tnot path /resources/* */.well-known/openid-configuration */token */certs */userinfo")
+        out += ["\t}"]
+        if h["exposure"] == "public":
+            for mode in ("window", "marker"):
+                out += [f"\t@{mode}_{key} {{", "\t\tfile {", f"\t\t\troot {_MARKER_ROOT}",
+                        f"\t\t\ttry_files {name}", "\t\t}"]
+                if mode == "window" and listener == "direct":
+                    _, bypass = source_tiers(reg, profile)
+                    if h.get("cluster_access"):
+                        bypass = [*bypass, *cluster_tier(reg, profile)]
+                    out.append("\t\tnot remote_ip " + " ".join(map(str, bypass)))
+                out.append("\t}")
+    # Caddy moves HTTP errors to debug once a server has error routes, even on fall-through.
+    # Preserve the original status in the filtered access log, without turning debug on.
+    out += ["\thandle_errors 502 503 504 {", "\t\troute {",
+            # Never log raw error text. It can contain a URL, query data or credentials.
+            "\t\t\tmap {err.message} {edge_failure} {",
+            "\t\t\t\t~(?i)lookup|no.such.host|server.misbehaving dns",
+            "\t\t\t\t~(?i)connection.refused refused",
+            "\t\t\t\t~(?i)timeout|timed.out|deadline.exceeded timeout",
+            "\t\t\t\t~(?i)reset|EOF|broken.pipe disconnected",
+            "\t\t\t\t~(?i)tls|x509|certificate tls",
+            "\t\t\t\t~(?i)no.upstreams no_upstreams",
+            "\t\t\t\tdefault other",
+            "\t\t\t}",
+            "\t\t\tlog_append upstream_error {err.status_code}",
+            "\t\t\tlog_append upstream_cause {edge_failure}",
+            "\t\t\tlog_append upstream_target {http.reverse_proxy.upstream.hostport}"]
+    for name in opted:
+        key = _ident(name)
+        out.append(f"\t\t\troute @h_{key} {{")
+        if reg["hosts"][name]["exposure"] == "public":
+            out += [f"\t\t\t\troute @marker_{key} {{", f"\t\t\t\t\timport planned_{key}", "\t\t\t\t}"]
+        out += [f"\t\t\t\timport outage_{key}", "\t\t\t}"]
+    out += ["\t\t}", "\t}"]
+    return out
+
+
+def _answers(reg):
+    opted = [n for n, h in sorted(reg["hosts"].items()) if h.get("unavailable_page")]
+    if not opted:
+        return []
+    out = _documents()
+    for name in opted:
+        key = _ident(name)
+        auth = _identity_host(reg, name)
+        reason = "temporarily_unavailable" if auth else "busy"
+        for mode, body in (("planned", "maintenance"), ("outage", "unavailable")):
+            if mode == "planned" and reg["hosts"][name]["exposure"] != "public":
+                continue
+            out += [f"({mode}_{key}) {{", f"\timport policy_{body}", "\theader -Server", "\theader Retry-After 60",
+                    "\theader Cache-Control no-store", "\theader X-Content-Type-Options nosniff",
+                    "\theader Referrer-Policy no-referrer", f"\troute @document_{key} {{"]
+            if not auth:
+                out.append("\t\theader @sp_refresh Refresh 60")
+            out += [f"\t\timport sp_{body}", "\t}", "\theader Content-Type application/json",
+                    f'\trespond `{{"error": "{reason}"}}` 503', "}", ""]
+    return out
+
+
+def _window(host, name, indent):
+    if host.get("unavailable_page") and host["exposure"] == "public":
+        pad, key = "\t" * indent, _ident(name)
+        return [f"{pad}route @window_{key} {{", f"{pad}\timport planned_{key}", pad + "}"]
+    return []
+
+
 def _host_body(reg, name, listener, profile):
     """The ordered handlers for one host on one listener (inside its handle block)."""
     h = reg["hosts"][name]
@@ -706,15 +829,18 @@ def _host_body(reg, name, listener, profile):
             else:
                 url = b["url"] if r["to"] == "default" else r["to"]
                 be = b if r["to"] == "default" else {"url": url}
+                out.extend(_window(h, name, 5))
                 out.extend(_proxy(url, be, profile, 5))
             add("\t\t\t\t}")
         add("\t\t\t\thandle {")
         if h["routes_default"] == "404":
             add("\t\t\t\t\trespond 404")
         else:
+            out.extend(_window(h, name, 5))
             out.extend(_proxy(b["url"], b, profile, 5))
         add("\t\t\t\t}")
     else:
+        out.extend(_window(h, name, 4))
         out.extend(_proxy(b["url"], b, profile, 4))
     add("\t\t\t}")
     return out
@@ -749,6 +875,7 @@ def _direct_site(reg, address, pair, names, lan, admin, profile):
     o = [f"{address} {{", f"\ttls {pair[0]} {pair[1]}", "\timport edge_log"]
     cluster = cluster_tier(reg, profile) if any(reg["hosts"][n].get("cluster_access") for n in names) else None
     o.extend(_site_matchers(reg, names, lan, admin, cluster))
+    o.extend(_availability(reg, names, "direct", profile))
     o.append("\troute {")
     for hdr in STRIP_ALWAYS + STRIP_DIRECT:
         o.append(f"\t\trequest_header -{hdr}")
@@ -869,6 +996,7 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("}")
     w("")
 
+    o.extend(_answers(reg))
     # :8443 direct, the default zone: the catch-all site (`https://:8443`: no SNI, or a name no active site lists,
     # gets its pair, and an unknown Host its 404), reading its pair from its Secret mount as it always has.
     z = reg["zones"][reg["zone"]]
@@ -891,6 +1019,7 @@ def render(reg: dict, profile: dict | None = None) -> str:
     w("http://:8080 {")
     w("\timport edge_log")
     o.extend(_site_matchers(reg, public, lan, admin))
+    o.extend(_availability(reg, public, "tunnel", profile))
     w("\t@unknown_host not host " + " ".join(fqdn(reg, n) for n in public))
     w("\t@cf_client_bad expression `{client_ip} == {remote_host}`")
     w(f"\t@cf_client_shape not vars_regexp {{http.request.header.CF-Connecting-IP}} `{CF_IP_SHAPE}`")
@@ -1014,6 +1143,7 @@ def main(argv=None) -> int:
         # rendered, so an editor saving the file mid-render cannot pair old records with a new hash.
         registry_text = args.registry.read_bytes().decode("utf-8")
         reg = load(args.registry, registry_text)
+        check_markers(reg, load_yaml(OUTPUT.parent / "maintenance.yaml"))
     except RegistryError as e:
         print(f"edge registry invalid:\n{e}", file=sys.stderr)
         return 1

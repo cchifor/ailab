@@ -5,6 +5,7 @@ kind: Kustomization
 resources:
   - certificate.yaml
   - daemonset.yaml
+  - maintenance.yaml
   - services.yaml
   - networkpolicy.yaml
   # Egress grants for the in-cluster callers of the cluster_access hosts (ADR 0040 amendment 2026-12-08).

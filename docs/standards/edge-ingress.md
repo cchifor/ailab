@@ -77,6 +77,45 @@ Validation MUST reject:
 A parity test MUST hold every backend equal to the routing it replaced (the frozen 2026-10-27
 cloudflared ingress), except for differences listed in the test with a reason.
 
+### 3.1 SpecPulse availability
+
+`unavailable_page: specpulse` opts a native, ungated URL backend without restricted paths into a
+host-scoped fallback. It covers both hosted names and the private standalone. Refusals, health
+filters and the identity allowlist run first. A Caddy 502, 503 or 504 before upstream headers
+becomes a non-cacheable 503 with a 60-second retry hint. An upstream response keeps its original
+status and body. A stalled or interrupted response and failure of Caddy, the tunnel or Cloudflare
+are outside this guarantee.
+
+Document requests accepting HTML receive a self-contained page, including form submissions.
+Only GET and HEAD documents on the app outside `/auth/*` refresh automatically. Other requests,
+including API calls, static files, live run streams, in-app navigation and identity machine
+endpoints, get JSON. Caddy 2.11.9 records a refused upstream as 502 in the duration histogram
+even when the access log and visitor see 503. Maintenance and app 503s count as 503. Both count
+toward EdgeUpstreamErrors. The public login probe covers a quiet host.
+
+With error routes configured, Caddy moves its standard HTTP error entries to debug even on
+fall-through. For both listeners use the filtered access log. The numeric `upstream_error` field
+records the original 502, 503 or 504 alongside the final `status`, including unrelated proxies and
+forward-auth failures. `upstream_target` names the selected host and port when available.
+`upstream_cause` classifies DNS, refusal, timeout, disconnection, TLS and no-upstream failures.
+Unrecognized errors appear as `other`. Raw error text is deliberately omitted because it can
+contain sign-in URLs. A scheduled response or an app's own 503 has no upstream error fields.
+
+The Caddyfile embeds the pages and their CSP hashes. To update them, run the SpecPulse package,
+error-page and browser tests on the source commit. For each file in `kubernetes/apps/apps/edge/proxy/pages/SOURCES`,
+copy `git show <commit>:src/specpulse/web/error_pages/<file>` byte for byte, verify SHA-256 against
+that blob and update the pin and hashes together. Run `python3 scripts/edge/render.py`, its
+`--check`, the edge renderer tests and `python3 scripts/tests/edge_runtime.py`. A page change rolls
+the shared proxy. Notify all four dev workers at least ten minutes before merging, outside Relay
+windows. Verify the DaemonSet, staged sites and certificates on every pod and run the complete
+LAN smoke.
+
+The optional `edge-maintenance` ConfigMap is mounted whole and outside the pod template hash.
+Only opted-in public host IDs are valid keys. A marker edit updates running proxies in place.
+Follow [the hosted window procedure](../runbooks/specpulse-hosted.md#maintenance-scale-down-how-flux-is-kept-from-undoing-it)
+for convergence and recovery. Remove active keys and verify recovery before reverting the feature
+PR. A feature rollback costs another shared proxy roll.
+
 ## 4. What each mode means
 
 | | DNS (Cloudflare) | Direct listener (:443) | Tunnel listener |

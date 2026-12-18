@@ -4,7 +4,10 @@
 
 What Caddy then DOES with the rendered config is tested by scripts/tests/edge_runtime.py (docker).
 """
+import base64
 import copy
+import hashlib
+import json
 import pathlib
 import re
 import sys
@@ -1419,7 +1422,7 @@ class Rendering(unittest.TestCase):
 
     def test_tunnel_client_address_checks_come_first(self):
         tunnel = self.site("http://:8080 {")
-        route = tunnel[tunnel.index("\troute {"):]
+        route = tunnel[tunnel.index("\n\troute {") + 1:]
         first = [ln.strip() for ln in route.splitlines()[1:7]]
         self.assertEqual(first, ["respond @unknown_host 404", "respond @cf_client_shape 400", "respond @cf_client_bad 400",
                                  "respond @cf_client_multi 400", "respond @cf_visitor_missing 400",
@@ -1631,6 +1634,96 @@ class Rendering(unittest.TestCase):
         snippet = self.text[self.text.index("(edge_authelia) {"):]
         snippet = snippet[:snippet.index("\n}\n")]
         self.assertIn("header_up CF-Connecting-IP {client_ip}", snippet)
+
+
+class AvailabilityTests(unittest.TestCase):
+    def test_only_eligible_hosts(self):
+        actual = committed()
+        self.assertEqual({name for name, h in actual["hosts"].items() if h.get("unavailable_page")},
+                         {"specpulse", "specpulse-ai", "specpulse-ai-auth"})
+        for patch in ({"unavailable_page": True}, {"unavailable_page": "unknown"}, {"auth": "none"},
+                      {"access_gated": True}, {"restricted_paths": [{"path_regexp": "^/a", "exposure": "private"}]},
+                      {"backend": {"respond": "ok"}}):
+            reg = raw()
+            reg["hosts"]["specpulse-ai"].update(patch)
+            self.assertTrue(any("unavailable_page" in s for s in render.validate(reg)), patch)
+        plain = copy.deepcopy(actual)
+        for h in plain["hosts"].values():
+            h.pop("unavailable_page", None)
+        for name, h in actual["hosts"].items():
+            if not h.get("unavailable_page"):
+                for side in ("direct", "tunnel"):
+                    self.assertEqual(render._host_body(actual, name, side, None),
+                                     render._host_body(plain, name, side, None))
+
+    def test_identity_role_survives_record_or_id_rename(self):
+        reg = committed()
+        auth = reg["hosts"]["specpulse-ai-auth"]
+        reg["hosts"]["renamed"] = dict(auth)
+        auth["name"] = "accounts"
+        self.assertTrue(render._identity_host(reg, "renamed"))
+        self.assertTrue(render._identity_host(reg, "specpulse-ai-auth"))
+        self.assertFalse(render._identity_host(reg, "specpulse-ai"))
+
+    def test_page_bytes_and_sources(self):
+        root = render.OUTPUT.parent / "pages"
+        manifest = json.loads((root / "SOURCES").read_text())
+        self.assertRegex(manifest["commit"], "^[a-f0-9]{40}$")
+        self.assertEqual(set(manifest["sha256"]), {"maintenance.html", "unavailable.html", "navigation-cases.json"})
+        self.assertEqual({p.name for p in root.iterdir()}, {"SOURCES", *manifest["sha256"]})
+        config = render.render(committed())
+        for name, digest in manifest["sha256"].items():
+            data = (root / name).read_bytes()
+            self.assertEqual(hashlib.sha256(data).hexdigest(), digest)
+            if name.endswith(".html"):
+                embedded = "\n".join("\t" + line if line else "" for line in data.decode().split("\n"))
+                self.assertIn(embedded, config)
+                style, = re.findall(b"<style>(.*?)</style>", data, re.S)
+                self.assertIn("sha256-" + base64.b64encode(hashlib.sha256(style).digest()).decode(), config)
+
+    def test_marker_projection(self):
+        import shutil
+        import subprocess
+        import tempfile
+
+        folder = render.OUTPUT.parent
+        target = yaml.safe_load((folder / "maintenance.yaml").read_text())
+        self.assertEqual((target["metadata"]["namespace"], target["metadata"]["name"]), ("edge", "edge-maintenance"))
+        render.check_markers(committed(), target)
+        pod = yaml.safe_load((folder / "daemonset.yaml").read_text())["spec"]["template"]["spec"]
+        volume, = [v for v in pod["volumes"] if v.get("configMap", {}).get("name") == "edge-maintenance"]
+        self.assertEqual(volume["configMap"], {"name": "edge-maintenance", "optional": True})
+        caddy, = [c for c in pod["containers"] if c["name"] == "caddy"]
+        mount, = [m for m in caddy["volumeMounts"] if m["name"] == volume["name"]]
+        self.assertEqual(mount, {"name": volume["name"], "mountPath": "/etc/edge-maintenance", "readOnly": True})
+        cmd = ["kustomize", "build"] if shutil.which("kustomize") else ["kubectl", "kustomize"]
+        if not shutil.which(cmd[0]):
+            self.skipTest("local Kustomize comparison needs kustomize or kubectl")
+
+        with tempfile.TemporaryDirectory() as tmp:
+            tree = shutil.copytree(folder, pathlib.Path(tmp) / "proxy")
+
+            def build():
+                resources = list(yaml.safe_load_all(subprocess.check_output([*cmd, str(tree)])))
+                cm, = [d for d in resources if d["kind"] == "ConfigMap" and d["metadata"]["name"] == "edge-maintenance"]
+                self.assertEqual(cm["metadata"]["namespace"], "edge")
+                ds, = [d for d in resources if d["kind"] == "DaemonSet"]
+                return ds["spec"]["template"], cm.get("data") or {}
+
+            before, keys = build()
+            target["data"] = {} if keys else {"specpulse-ai": ""}
+            (tree / "maintenance.yaml").write_text(yaml.safe_dump(target))
+            after, changed = build()
+            self.assertNotEqual(keys, changed)
+            self.assertEqual(before, after)
+
+    def test_maintenance_keys(self):
+        for name in ("specpulse", "router", "unknown"):
+            with self.assertRaises(render.RegistryError):
+                render.check_markers(committed(), {"data": {name: ""}})
+        render.check_markers(committed(), {"data": {"specpulse-ai": "", "specpulse-ai-auth": ""}})
+        with self.assertRaises(render.RegistryError):
+            render.check_markers(committed(), {"binaryData": {"unknown": "eA=="}})
 
 
 if __name__ == "__main__":

@@ -19,7 +19,7 @@ Owner decisions (2026-11-26, operator session):
 | Secret | `specpulse-secrets.sops.yaml` (SOPS/age): `secret-key` (Fernet; it must stay the same for the life of the database), `session-secret`, `router-key`, and optionally `github-token`. |
 | Router key | `key_f01d078c1542`, route `claude-sub-opus` only, 90 days. It is separate from the controller's key `specpulse`. |
 | Image | `registry.chifor.me/specpulse/specpulse`, pushed by specpulse's `publish.yml` as `sha-<40 hex>` with the scoped push user `specpulse-ci` (`specpulse/**`; docs/runbooks/registry-cache.md). |
-| Edge | The `specpulse` entry in `kubernetes/edge/hostnames.yaml` (`exposure: private`, `auth: native`). The Caddy route admits the admin tier only. |
+| Edge | The `specpulse` entry in `kubernetes/edge/hostnames.yaml` (`exposure: private`, `auth: native`). The Caddy route admits the admin tier only. During Recreate or chart maintenance, admitted clients get the temporary HTML or JSON 503. The hosted maintenance switch has no effect here. |
 | Data | PVC `specpulse-data`, 25Gi, `qnap-iscsi` (RWO, Retain). It holds the database, clones and `/data/backups`. Velero file-system backup runs daily; the pod's pre-backup hook writes an app-consistent copy first. |
 
 ## Update to a new specpulse release

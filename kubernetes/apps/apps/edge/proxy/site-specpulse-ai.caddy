@@ -21,6 +21,75 @@ https://specpulse.ai:8443, https://auth.specpulse.ai:8443 {
 	@rt_specpulse_ai_auth_4 path_regexp `^/realms/sp-[0-9a-f]{32}/broker/central/(login|endpoint|endpoint/logout_response)$`
 	@rt_specpulse_ai_auth_5 path_regexp `^/realms/(sp-login|sp-[0-9a-f]{32})/broker/after-first-broker-login$`
 	@rt_specpulse_ai_auth_6 path_regexp `^/resources/`
+	@sp_refresh {
+		method GET HEAD
+		not path /auth/*
+	}
+	@document_specpulse_ai {
+		header_regexp Accept `(?i)^(?:(?:[^,\x22]|"(?:[^"\\]|\\.)*")*,)*\s*text/html\s*(?:;\s*(?:(?:[a-pr-z0-9_-][a-z0-9_-]*|q[a-z0-9_-]+)\s*=\s*(?:"(?:[^"\\]|\\.)*"|[^,;\x22]+)|q\s*=\s*(?:1(?:\.0{0,3})?|0\.(?:[1-9][0-9]{0,2}|0[1-9][0-9]?|00[1-9])))\s*)*(?:,|$)`
+		not header X-SpecPulse-Navigate *
+		not path /api /api/* /static/* /runs/live
+	}
+	@window_specpulse_ai {
+		file {
+			root /etc/edge-maintenance
+			try_files specpulse-ai
+		}
+		not remote_ip 192.168.0.38/32 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24 10.244.0.0/16
+	}
+	@marker_specpulse_ai {
+		file {
+			root /etc/edge-maintenance
+			try_files specpulse-ai
+		}
+	}
+	@document_specpulse_ai_auth {
+		header_regexp Accept `(?i)^(?:(?:[^,\x22]|"(?:[^"\\]|\\.)*")*,)*\s*text/html\s*(?:;\s*(?:(?:[a-pr-z0-9_-][a-z0-9_-]*|q[a-z0-9_-]+)\s*=\s*(?:"(?:[^"\\]|\\.)*"|[^,;\x22]+)|q\s*=\s*(?:1(?:\.0{0,3})?|0\.(?:[1-9][0-9]{0,2}|0[1-9][0-9]?|00[1-9])))\s*)*(?:,|$)`
+		not header X-SpecPulse-Navigate *
+		not path /api /api/* /static/* /runs/live
+		not path /resources/* */.well-known/openid-configuration */token */certs */userinfo
+	}
+	@window_specpulse_ai_auth {
+		file {
+			root /etc/edge-maintenance
+			try_files specpulse-ai-auth
+		}
+		not remote_ip 192.168.0.38/32 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24 10.244.0.0/16
+	}
+	@marker_specpulse_ai_auth {
+		file {
+			root /etc/edge-maintenance
+			try_files specpulse-ai-auth
+		}
+	}
+	handle_errors 502 503 504 {
+		route {
+			map {err.message} {edge_failure} {
+				~(?i)lookup|no.such.host|server.misbehaving dns
+				~(?i)connection.refused refused
+				~(?i)timeout|timed.out|deadline.exceeded timeout
+				~(?i)reset|EOF|broken.pipe disconnected
+				~(?i)tls|x509|certificate tls
+				~(?i)no.upstreams no_upstreams
+				default other
+			}
+			log_append upstream_error {err.status_code}
+			log_append upstream_cause {edge_failure}
+			log_append upstream_target {http.reverse_proxy.upstream.hostport}
+			route @h_specpulse_ai {
+				route @marker_specpulse_ai {
+					import planned_specpulse_ai
+				}
+				import outage_specpulse_ai
+			}
+			route @h_specpulse_ai_auth {
+				route @marker_specpulse_ai_auth {
+					import planned_specpulse_ai_auth
+				}
+				import outage_specpulse_ai_auth
+			}
+		}
+	}
 	route {
 		request_header -Forwarded
 		request_header -X-Forwarded-*
@@ -39,6 +108,9 @@ https://specpulse.ai:8443, https://auth.specpulse.ai:8443 {
 					respond 404
 				}
 				handle {
+					route @window_specpulse_ai {
+						import planned_specpulse_ai
+					}
 					reverse_proxy http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000 {
 						import edge_upstream
 						header_up X-Forwarded-Port 443
@@ -52,42 +124,63 @@ https://specpulse.ai:8443, https://auth.specpulse.ai:8443 {
 				respond @not_lan_or_cluster 403
 				respond @uri_unsafe 404
 				handle @rt_specpulse_ai_auth_0 {
+					route @window_specpulse_ai_auth {
+						import planned_specpulse_ai_auth
+					}
 					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
 						import edge_upstream
 						header_up X-Forwarded-Port 443
 					}
 				}
 				handle @rt_specpulse_ai_auth_1 {
+					route @window_specpulse_ai_auth {
+						import planned_specpulse_ai_auth
+					}
 					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
 						import edge_upstream
 						header_up X-Forwarded-Port 443
 					}
 				}
 				handle @rt_specpulse_ai_auth_2 {
+					route @window_specpulse_ai_auth {
+						import planned_specpulse_ai_auth
+					}
 					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
 						import edge_upstream
 						header_up X-Forwarded-Port 443
 					}
 				}
 				handle @rt_specpulse_ai_auth_3 {
+					route @window_specpulse_ai_auth {
+						import planned_specpulse_ai_auth
+					}
 					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
 						import edge_upstream
 						header_up X-Forwarded-Port 443
 					}
 				}
 				handle @rt_specpulse_ai_auth_4 {
+					route @window_specpulse_ai_auth {
+						import planned_specpulse_ai_auth
+					}
 					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
 						import edge_upstream
 						header_up X-Forwarded-Port 443
 					}
 				}
 				handle @rt_specpulse_ai_auth_5 {
+					route @window_specpulse_ai_auth {
+						import planned_specpulse_ai_auth
+					}
 					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
 						import edge_upstream
 						header_up X-Forwarded-Port 443
 					}
 				}
 				handle @rt_specpulse_ai_auth_6 {
+					route @window_specpulse_ai_auth {
+						import planned_specpulse_ai_auth
+					}
 					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
 						import edge_upstream
 						header_up X-Forwarded-Port 443

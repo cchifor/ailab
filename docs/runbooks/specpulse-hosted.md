@@ -1508,15 +1508,93 @@ process cannot decrypt the token fails that run only.
 
 ## Maintenance scale-down (how Flux is kept from undoing it)
 
-A `kubectl scale` is reverted by the next reconciliation. Do it in Git, in this order, each as its own reviewed commit
-that Flux applies and you verify (`K get pods`):
+Use reviewed Git commits throughout. Flux reconciles manual scale changes. An approved window
+uses the following sequence. Routine image updates leave the markers off.
 
-1. `replicas: 0` on `Deployment/specpulse-hosted` (`app/deployment.yaml`): nothing may be mid-provisioning.
-2. `replicas: 0` on `Deployment/identity` (`identity/keycloak.yaml`).
+1. In `kubernetes/apps/apps/edge/proxy/maintenance.yaml` change only `data`. Use
+   `{specpulse-ai: ""}` for an app-only stop or `{specpulse-ai: "", specpulse-ai-auth: ""}`
+   for a window including identity. Prepare the off change in advance. Key presence, including
+   an empty value, activates the page. Verify convergence below before proceeding.
+2. For offline backup, wait for `edge-proxy`, `specpulse-hosted-identity`, `specpulse-hosted-install`
+   and `specpulse-hosted-app` to be Ready at the **same marker revision**, then take
+   `just sp-backup-baseline`. Keep main clear until the first stop commit. The diff from the
+   baseline must contain exactly the one replica line.
+3. Confirm no provisioning is running. Stop the app with its own `replicas: 0` commit in
+   `app/deployment.yaml`. Verify the old pod and writers are gone. If required, stop identity in
+   a second replica-only commit in `identity/keycloak.yaml`. Reconcile the Git source and affected
+   Kustomizations after each merge, in dependency order (identity, install, app). Check Ready and
+   `lastAppliedRevision`. Leave the install Job and suspension flags alone. Verify volume ownership
+   and writer shutdown before offline work.
+4. Resume with separate replica-only commits in reverse order. Wait for identity readiness before
+   starting the app. Keep **all** markers until the app is 2/2 Ready, its worker is healthy and
+   sign-in works through the admin LAN bypass. Reserve clone tooling's postcheck for the clone
+   procedure with matching image pins.
+5. Remove every key together (`data: {}`) in a forward commit. Verify convergence again, including
+   public login and identity discovery.
 
-Resume in the reverse order, again by commit: `identity` to 1 and wait for Ready (`K rollout status deploy/identity`),
-then `specpulse-hosted` to 1 and wait for 2/2 Ready. Do NOT use `suspend: true` for this: a suspended Kustomization
-ignores later replica changes in Git. Keep the window short; the install layer's Job is untouched.
+The switch changes what visitors see. Schedulers keep running and admitted writers can still
+write. Admin VLAN peers (including other devices) and the two hosts' allowed cluster callers
+continue to the normal sign-in and backend routes. If the backend is down they see the scheduled
+page too. The tunnel has no bypass. The Gatus login check pages after five minutes, including
+during planned windows. Expect that page and check for recovery.
+
+### Check the marker in both directions
+
+Reconcile the source and `edge-proxy`. Allow at most five minutes from reconcile. Confirm the
+`apps` dependency and `edge-proxy` are Ready and the latter applied the intended revision.
+Compare the desired and Ready DaemonSet counts with the pod list. Run the following on **every**
+current pod and re-list if the membership changed. Require a successful exec and the expected
+state of **both** keys. Missing output or transport errors leave the state unknown.
+
+```sh
+kubectl -n flux-system get kustomization apps edge-proxy
+kubectl -n edge get ds edge-proxy
+kubectl -n edge get pods -l app.kubernetes.io/name=edge-proxy
+kubectl -n edge exec <pod> -c caddy -- sh -ec '
+  for key in specpulse-ai specpulse-ai-auth; do
+    if test -e "/etc/edge-maintenance/$key"; then echo "$key on"; else echo "$key off"; fi
+  done'
+```
+
+Resolve each host with public DNS. Use its own Cloudflare A record. Confirm the Cloudflare
+ray and repeat the same requests on recovery. Filter cookies and login forms out of the output.
+
+```bash
+check_public() {
+  curl -sS --max-time 10 --resolve "$1:443:$2" -H "Accept: $3" -i "https://$1$4" |
+    grep -Ei '^(HTTP/|cf-ray:|content-security-policy:|cache-control:|retry-after:|refresh:|content-type:)|^\{"error":|<title>SpecPulse is'
+}
+check_public specpulse.ai "$APP_IP" text/html /login
+check_public specpulse.ai "$APP_IP" application/json /login
+check_public auth.specpulse.ai "$AUTH_IP" text/html /realms/sp-login/protocol/openid-connect/auth
+check_public auth.specpulse.ai "$AUTH_IP" application/json /realms/sp-login/.well-known/openid-configuration
+# Once identity is back, confirm the issuer without printing the discovery document.
+curl -fsS --max-time 10 --resolve "auth.specpulse.ai:443:$AUTH_IP" \
+  https://auth.specpulse.ai/realms/sp-login/.well-known/openid-configuration |
+  jq -e '.issuer == "https://auth.specpulse.ai/realms/sp-login"'
+```
+
+An enabled host must give 503, `Retry-After: 60`, no-store, the page CSP and the scheduled
+maintenance wording for HTML. Check JSON for `busy` on the app and `temporarily_unavailable` on
+discovery. Only the app document refreshes. An unmarked, healthy app serves login with 200 and
+an unmarked identity serves discovery with 200 and the expected issuer. Verify that neither
+returns a cached maintenance page. The bare identity authorization URL lacks client parameters
+and may return a client error when running.
+
+If enabling fails, remove the keys in a **new commit** and complete the full off check before
+proceeding with automatic fallback alone. If disabling fails, hold the window, unblock Flux,
+remove the keys again in a forward commit and repeat all checks. If the optional ConfigMap
+itself must be removed, include its resource reference and update the renderer and projection
+test for that absence in the same recovery PR. **Never revert marker-off.** A revert turns the
+page back on.
+
+### Public acceptance during an ordinary release
+
+While the app rolls, repeat the two public login requests above with markers off. Check 503,
+the temporary-unavailability text or JSON, retry hint, CSP and no-store, followed by a fresh
+200. Record the result here. If no 503 is seen, retry on the next roll or approved window.
+Keep the LAN fallback even if Cloudflare substitutes a response and report that result to the
+owner. Never stop the service just to test it.
 
 ## Offline backup and restore drill (phase 2.5)
 
@@ -1544,7 +1622,8 @@ Never put the key in OpenBao, CI, a transcript or argv.
 
 **Capture (one outage, budget 90 min, the recipe's own timeout inside it):**
 
-1. `just sp-backup-baseline` BEFORE any stop commit (image IDs, revisions, the installer Job name resolved from the
+1. After marker convergence and the four-revision check in Maintenance scale-down, run
+   `just sp-backup-baseline` BEFORE any stop commit (image IDs, revisions, the installer Job name resolved from the
    applied install revision, never assumed to be `install-r1`).
 2. Stop by commits, as in "Maintenance scale-down": app to 0 and applied; confirm `web` and `provision` exited and no
    provisioning was in progress; then Keycloak to 0. `just sp-backup-clock-start` starts the outage clock at the FIRST stop

@@ -1,0 +1,7 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: edge-maintenance
+  namespace: edge
+# Key presence switches public traffic. Keep this empty between planned windows.
+data: {}
