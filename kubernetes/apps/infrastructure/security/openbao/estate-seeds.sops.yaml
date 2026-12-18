@@ -46,6 +46,7 @@ stringData:
     oauth.json: ENC[AES256_GCM,data:2u7moB+/AIwWhyvFccHBT7tXQHV631AdEUbyr8W4l9x7kZP3QYSyjlKlvFmni0dQVWgkaOyMXqsAjhXYpb6LkL0DmF6owOzegZxZW+c59hX6fTMqYIgWrPGQLyYkt+a671kNwdzK/tzHB8IJ5gyTa7u64YEKpp+9o5mJYb0UjQO0MzkxKa2RZ66uosxS8OgGhoMKa0w2CX7UoOS1L53X4l91BYfLxJc6RAy5A3sGAwwvtT//7ODp3P2fxPgYSqhsZl6IoOiBAnqqXxrPjr3gZ4FoaLTVcqzV/Tfre/o/Yfn8zqY4mXl5QKObInFXbSc8tYU5Id3RuTe6ov+nJzRkkYOeiBPPKFntZCZSKqk33w==,iv:OKAS2gdVlqUlY1WXv4JPYJUUXnVz/q+SuAYElQMdFJw=,tag:bHvx1qq5qXu8rxOVmvcqyQ==,type:str]
     unifi.json: ENC[AES256_GCM,data:xjwMCRqMlkapB68DT2nc7RMYWiAMVFLZ2YDkdKfySOp3yEnYBcWh/KGi0hamZ6TffA==,iv:9Y5vChlVUPVfKPlKSWlr5LLZeIk241KmLKVcDlI0HSA=,tag:BR6Q7q4fxC3HC7hopIp/1w==,type:str]
     strive-fleet.json: ENC[AES256_GCM,data:xuzSXqcKoVOfHDTCDNq34tQ1t2gYHdAJNxCtK5R5BqU8G/sVqmQ3pCoQuGk3Cnx72ujPJx3uGJoGu/KlJlmLIf0AWgl42+AjYgaFu1+VJujqU9ZNkPEBXZL3yF7OCe4D1PEppQRbM60zneRmr1YXPlsmGzZSuwaYxX+6MaPr+QFeIsaeo7OnoAIsdx680KyIGZ5qnJc/PZ/HJbFh6wg6WUeybF6nghYHz5LZ07yZ0M1Af3BjxQ==,iv:lKECIg5dWRWMJhu1hLXy2lxKjR0aJ8HNYTzBVz23KBQ=,tag:4LRv5nnXApYKl4PEDa/n1g==,type:str]
+    llm-router-sessions.json: ENC[AES256_GCM,data:e2+evOva9z1lK+72OYN29QGDiCJ0+FkY6k8rba6V4O+K1qjtiLG9XAqKMEXn0U/kGQ+a6ni9LvNb8kiVcXJ9WDbUkXNG/raV6E/ncnUSzJldhY4=,iv:PAfJ+CHopQU46Fu6ZSZ+6SZ10FigfUzu6LezF50C1bs=,tag:H7frKTnt9o/3U8NvZflD0w==,type:str]
 sops:
     kms: []
     gcp_kms: []
@@ -61,8 +62,8 @@ sops:
             RWwyaTdTNlhQY1JBZ1Q5MEVnWG9mZFUKO6F/sjG+CBqaiRMnZnjE/msNCElulyn8
             Vez6vlRn5I3liJzbuzJ6cgMkTgszx7iXD2hsJrlkHviEEBYegfPZXA==
             -----END AGE ENCRYPTED FILE-----
-    lastmodified: "2026-12-04T16:48:57Z"
-    mac: ENC[AES256_GCM,data:LM3MFc/9GD4XAIXw+xsaqQWT7n7bmH7rxfnVkMtXHEHvFN4eYfkALFezXg9L+SPDdpqSLTgdTi4UsdkitLOZ+fteMC7o8ndbYVTK5wVQR/pSEFyzwMLs603kgJ77Y3p71M3SlbiaAcsQQGeDonopDZA8fA9hbZkYgsURvRJS078=,iv:3xCiYcW/O/gddgn4UuIgfy6lYOJfxNQWUj//Z6IGA7E=,tag:CpVVIORVcnrzeIlocCXuTw==,type:str]
+    lastmodified: "2026-12-18T13:48:27Z"
+    mac: ENC[AES256_GCM,data:T5wRSvWBNJi6S6CeEKeRrwyAtGzOjOhVWR6WaxH/ga5+Swxv9bH2OhMRj7JWFjPletUXRjmU5M57qWWXE/GZylF0UdqJRDMjQXRBUAzus4rgTm500++CMy1k8tNoSFxwzTQAQ6k63ZnAGMZa40Sj0UF1jWj2vWuc2r4jDBl08Yk=,iv:z/EUhVaNUhgbXAa47O+tqFFJm2ifQro8u3dkW+pagjE=,tag:Obb5leVkIYA2Ir6bPjl3Tw==,type:str]
     pgp: []
     encrypted_regex: ^(data|stringData)$
     version: 3.9.4
