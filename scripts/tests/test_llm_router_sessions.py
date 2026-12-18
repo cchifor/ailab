@@ -129,3 +129,23 @@ class RouterSessions(unittest.TestCase):
             self.assertIn(mount["name"], excluded)
             self.assertNotIn(mount["name"], init)
             self.assertEqual(volumes[mount["name"]]["emptyDir"], {"medium": "Memory", "sizeLimit": size})
+
+    def test_router_reads_the_management_keys_file(self):
+        deployment, = (d for d in yaml.safe_load_all((ROUTER / "router.yaml").read_text()) if d["kind"] == "Deployment")
+        pod = deployment["spec"]["template"]["spec"]
+        router, = pod["containers"]
+        *_, keys = yaml.safe_load_all((ROUTER / "sessions/router-sessions.yaml").read_text())
+        volume, = (v for v in pod["volumes"] if v["name"] == "management-keys")
+        # The ESO target, only keys.json, group-readable for the router's fsGroup, and required.
+        self.assertEqual(volume["secret"], {"secretName": keys["spec"]["target"]["name"], "defaultMode": 0o440,
+                                            "optional": False, "items": [{"key": "keys.json", "path": "keys.json"}]})
+        self.assertEqual((pod["securityContext"]["runAsUser"], pod["securityContext"]["fsGroup"]), (1000, 1000))
+        mount, = (m for m in router["volumeMounts"] if m["name"] == "management-keys")
+        self.assertEqual(mount, {"name": "management-keys", "mountPath": "/run/llm-router-keys", "readOnly": True})
+        env = {e["name"]: e for e in router["env"]}
+        self.assertEqual(env["ROUTER_KEYS_FILE"], {"name": "ROUTER_KEYS_FILE",
+                                                   "value": mount["mountPath"] + "/keys.json"})
+        # The init container (pre-start backup) neither mounts nor names the file.
+        init = json.dumps(pod["initContainers"])
+        self.assertNotIn("management-keys", init)
+        self.assertNotIn("ROUTER_KEYS_FILE", init)
