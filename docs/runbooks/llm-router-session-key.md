@@ -13,20 +13,33 @@ an inline environment prefix, never exported or echoed, as in the estate reading
 Use that page's TLS setup (`BAO_ADDR`, `BAO_TLS_SERVER_NAME`) for every `bao` command here.
 
 ```bash
+set -o pipefail
 bt() { kubectl --context admin@ai -n openbao get secret openbao-breakglass-token -o jsonpath='{.data.root_token}' | base64 -d; }
-h()  { tr -d '\n' | sha256sum | cut -c1-16; }   # a hash prefix, the only form a value is ever compared in
+# A hash prefix, the only form a value is ever compared in. It fails, printing NOT-A-KEY, unless its input is exactly
+# 64 lowercase hex digits, so a failed or empty read can never produce a matching prefix.
+h() { local v; v="$(cat)" || return 1; v="${v%$'\n'}"
+      if [[ "$v" =~ ^[0-9a-f]{64}$ ]]; then printf '%s' "$v" | sha256sum | cut -c1-16; else echo NOT-A-KEY; return 1; fi; }
 ```
+
+Run every block below in a bash with `set -o pipefail` (as above). Accept a check only if each command exits 0.
 
 ## 1. Generate inside OpenBao and write the live path
 
 ```bash
-BAO_TOKEN="$(bt)" sh -c 'bao write -field=random_bytes sys/tools/random/32 format=hex | tr -d "\n" \
-  | bao kv put -mount=af -cas=0 llm-router/claude-sessions session_key=- >/dev/null'
+( set -euo pipefail
+  k="$(BAO_TOKEN="$(bt)" bao write -field=random_bytes sys/tools/random/32 format=hex)"
+  k="${k%$'\n'}"
+  [[ "$k" =~ ^[0-9a-f]{64}$ ]] || { echo "refusing: generation failed or returned no 64-hex value" >&2; exit 1; }
+  printf '%s' "$k" | BAO_TOKEN="$(bt)" bao kv put -mount=af -cas=0 llm-router/claude-sessions session_key=- >/dev/null
+  echo "written"
+)
 ```
 
-- `sys/tools/random/32 format=hex` returns 32 random bytes as 64 hex digits from OpenBao itself.
+- `sys/tools/random/32 format=hex` returns 32 random bytes as 64 hex digits from OpenBao itself. The value is held
+  in a variable of this subshell only, checked before anything is written, and handed to `bao` on stdin by `printf`,
+  a shell builtin, so it reaches no argv. The subshell ends with it.
 - `session_key=-` reads the value from stdin. `-cas=0` refuses if the path already exists, so a key that is in use is
-  never overwritten. On refusal, stop: rotation is its own change (below).
+  never overwritten. On refusal, stop: rotation is its own change (below). Without `written`, nothing was stored.
 - Check the shape and record only the version, never the value:
 
   ```bash
@@ -114,7 +127,7 @@ kubectl --context admin@ai -n openbao logs job/openbao-estate-provision | tail -
 
 ## 3. Verify by hash only
 
-All three prefixes must be equal:
+Each command must exit 0 and print a 16-hex prefix (never `NOT-A-KEY`), and the three prefixes must be equal:
 
 ```bash
 BAO_TOKEN="$(bt)" bao kv get -mount=af -field=session_key llm-router/claude-sessions | h
@@ -140,13 +153,22 @@ sops --config .sops.yaml -d --extract '["stringData"]["llm-router-sessions.json"
 
 ## After a vault wipe
 
-The estate Job restores `af/estate/llm-router-sessions` only. Copy it back to the live path, then check the hashes as
-in step 3:
+The estate Job restores `af/estate/llm-router-sessions` only. Copy it back to the live path, create-only, then check
+the hashes as in step 3:
 
 ```bash
-BAO_TOKEN="$(bt)" sh -c 'bao kv get -mount=af -field=session_key estate/llm-router-sessions | tr -d "\n" \
-  | bao kv put -mount=af llm-router/claude-sessions session_key=- >/dev/null'
+( set -euo pipefail
+  k="$(BAO_TOKEN="$(bt)" bao kv get -mount=af -field=session_key estate/llm-router-sessions)"
+  k="${k%$'\n'}"
+  [[ "$k" =~ ^[0-9a-f]{64}$ ]] || { echo "refusing: the escrow read failed or is not a 64-hex key" >&2; exit 1; }
+  printf '%s' "$k" | BAO_TOKEN="$(bt)" bao kv put -mount=af -cas=0 llm-router/claude-sessions session_key=- >/dev/null
+  echo "restored"
+)
 ```
+
+If `-cas=0` refuses, the live path already exists (restored or recreated earlier): do not overwrite it. Compare the
+two hash prefixes as in step 3; if they differ, stop and treat it as a rotation decision, since overwriting would make
+checkpoints written with the live key unreadable.
 
 ## Rotation and removal
 
