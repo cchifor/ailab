@@ -290,18 +290,25 @@ images:
   # Current deployment and rollback
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
   # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
+  # Remove a configured workspace model and space settings controls (#140), main 51db230b719449e6cc3b886303962b2114344f46, publish run 196708.
+  # Schema 0028, chart, host credentials and route configuration are unchanged.
+  # To roll back, wait for an idle workspace and re-pin #139 from main 8322368e4dfdcc5f2682a645d613d5430ca542ec.
+  # sha256:e445116c81de5f23090f5dec74f9be0b425dd280942919e39ef3b644fc0c924a
+  # The previous release honors a disconnected binding. Rolling back does not reconnect a removed account.
+  #
+  # Historical upgrade to schema 0028
   # Model accounts and token spending (#139), main 8322368e4dfdcc5f2682a645d613d5430ca542ec, publish run 196511.
   # Schema 0028 preserves the current seat and imports retained usage. The new token limit starts inactive.
   # SP_ROUTER_ORIGIN enables route discovery for scoped keys. The shared subscription bridge remains off.
   # This standalone overlay uses the same Router origin as the seats below. The image transformer updates
   # all four images: prepare, backup, github-token and the server. Hosted uses a separate overlay.
   # The existing backup init in manifests.yaml runs /opt/specpulse/scripts/backup.sh before the server migrates.
-  # Before merging this release, require an additional online SQLite backup from the idle schema 0027 pod at
+  # The upgrade used an additional online SQLite backup from the idle schema 0027 pod at
   # /data/backups/pre-model-accounts-0027-20261218.db (specpulse backup, owner-only, verify quick_check and
   # schema). This fixed name is outside the specpulse-YYYYMMDDTHHMMSSZ.db rotation and survives restarts.
-  # Record the backup init log path too. Use its newer checked schema 0027 copy if still retained, otherwise
+  # For a downgrade to schema 0027 use the checked init copy from that upgrade if still retained, otherwise
   # use the fixed copy after reconciling later changes. In maintenance, stage a copy as /data/restore.db.
-  # Prefer a forward fix. To downgrade, stop all schedulers in maintenance, preserve subsequent writes and
+  # For a downgrade to #136, stop all schedulers in maintenance, preserve subsequent writes and
   # restore the checked pre-upgrade schema 0027 backup before starting the previous image. Do not just re-pin.
   # Previous image sha256:5306f19f55f13b4f7f27a556b5afa596b6cb38955ec2d8ac699dde61d814d0d1
   # Coordinate model retries and separate run diagnostics (#136) from main 930261d6b063c49b2df33ccc2c01351ce5863aec, publish run 195630.
@@ -361,7 +368,7 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:e445116c81de5f23090f5dec74f9be0b425dd280942919e39ef3b644fc0c924a # publish run 196511, main 8322368e4dfdcc5f2682a645d613d5430ca542ec, #139, schema 0028
+    digest: sha256:85cf3cb1a242b33c0e2b083b8d0c1e2eb572149c173f6b85c78c2a76b094a73d # publish run 196708, main 51db230b719449e6cc3b886303962b2114344f46, #140, schema 0028
 patches:
   # Enable all built-in Vue pages with SPECPULSE_UI=all on the application container and keep its memory override.
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
