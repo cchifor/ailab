@@ -118,8 +118,10 @@ compares the run tables' contents after it.
 Run 25 has only its logs (35) and stages (6).
 
 **The workspace's queue after the window.** 0 running runs, 0 lease rows, 0 open requests of any kind, 0 open jobs,
-0 agent calls in flight, 0 held token reservations. The schedule is `0 6 * * 0`. The last fire, 12-13, was at 04:00Z:
-the scheduler reads the cron in UTC+2. The next fire is Sunday 2026-12-20 at 06:00 owner time (04:00Z).
+0 agent calls in flight, 0 held token reservations. The schedule was `0 6 * * 0` in the workspace's timezone, UTC, so
+the next fire would have been Sunday 2026-12-20 at 06:00Z. The first version of this record said 04:00Z, in UTC+2,
+which was wrong. The 12-13 fire at 04:00Z came from the app's default cron, `0 4 * * 0`, not from this schedule.
+The owner paused the schedule at 17:16Z ("After the record", below).
 
 ## Changed during the window (executed)
 
@@ -162,17 +164,35 @@ The executed copy is commit `6e032d1a`. Since then:
 ## State left, and what is the owner's
 
 - The workspace holds the standalone's data as of 15:20Z (runs 1 to 29), with its own users (11; the founder is admin),
-  its stored `github_token`, its judgement row (seat `router`), its `page_access` (Validation `off`) and its schedule.
-  Concurrency is 3, the source's, as the plan said; the owner accepted it.
-- **The schedule will start a run on Sunday 2026-12-20 at 04:00Z.** Nothing else will. To stop it, clear the schedule
-  in the workspace's settings before then.
-- A rollback is no longer automatic, because the app has opened the clone since. `before/app.db` is the workspace
-  before this refresh (runs 1 to 23, migrations to 0028). Restoring it would discard what was done since. That is an
-  owner decision.
-- **Deletes, for the owner** (each about 1.3 GB on the hosted `/data`; 13 GB free of 20 GB):
-  - `/data/.clone-20261218T152000Z/`: `before/app.db`, the manifest, the state and `smoke-ok`;
-  - `/data/.pre-roll-20261218-85cf3cb1/`: #2465's restore point, from before the roll;
-  - `/data/.pre-roll-20261215-8f9983e2/`: the first clone's database, the base of this refresh's three-way check. It
-    is not the base for a later refresh: that one needs a copy of the workspace as installed today, for example the
-    next roll's restore point. `before/app.db` is not that base either: it is the workspace before this refresh.
+  its stored `github_token`, its judgement row (seat `router`) and its `page_access` (Validation `off`). Concurrency is
+  3, the source's, as the plan said; the owner accepted it.
+- **No run is scheduled.** The owner paused the schedule (below). Turning it back on is the owner's decision.
+- **No rollback copy is left.** The owner deleted the stage and both restore points (below). Undoing this refresh
+  would now take a new clone.
+- **A later refresh needs a new base:** a copy of the workspace as installed today, for example the next roll's
+  restore point. The three-way check compares against it.
 - The standalone is untouched and still serving.
+
+## After the record: the owner's decisions (2026-12-18, about 17:12Z)
+
+**"Delete all three now."** Deleted at 17:14Z, in the app's `web` container. Before each delete, the script checked
+that the path resolved to itself directly under `/data`, was a real directory and not a symlink or a mount, and did not
+hold the live `app.db`:
+- `/data/.clone-20261218T152000Z/`: 5 files, 1,298,889,874 B (`before/app.db` and its digest, the manifest, the state,
+  `smoke-ok`);
+- `/data/.pre-roll-20261218-85cf3cb1/`: 1 file, 1,296,089,088 B (#2465's restore point);
+- `/data/.pre-roll-20261215-8f9983e2/`: 1 file, 1,296,060,416 B (the first clone's database, this refresh's base).
+
+Afterwards, `/data` holds `home/`, `lost+found/` and `workspaces/`, with 16,662 MiB free of 19,986 MiB. The live
+`app.db` kept its inode (262152) and size (2,394,669,056 B), integrity ok, 29 runs. Both containers were ready with
+0 restarts, LAN `/login` answered 200, and the logs had no failure lines.
+
+**"Pause it" (the weekly schedule).** Cleared at 17:16:09Z. The CLI path, `specpulse profile import`, refused its dry
+run and wrote nothing. It redacts its output with the workspace's secret key, which only the hosted runtime derives.
+The UI's settings save (`settings_page._save`) runs this sequence: `BEGIN IMMEDIATE`, `load_settings`, change the
+field, `validate_settings` and `validate_sources`, `save_settings`, commit. It was run in the pod with the app's own
+functions and no SQL. Validation reported no problems. Result:
+- `operational.schedule_cron` is `''`, and there is no next fire. The scheduler recorded `''` at 17:16:10Z.
+- Of the settings classes, only operational changed, and only in `schedule_cron`. The judgement row's json digest
+  `08de8492865f`, the judgement epoch and the approved epoch `8701d65fd496` (one approvals row) are unchanged.
+- Nothing was queued: 0 running runs, lease rows, open requests, open jobs or started schedule fires.
