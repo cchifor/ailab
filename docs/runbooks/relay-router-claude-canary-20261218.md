@@ -275,3 +275,58 @@ The router refuses to remove a route while a key uses it (`packages/plugins/smar
 2. `GET /admin/v1/plugins/smart-pools/config` for current values and a fresh ETag. Delete only
    `claude-4-canary` from `.values.pools` and `PATCH` the complete edited values with `If-Match`.
    After sync, verify that `GET /admin/v1/pools` and `GET /admin/v1/config` no longer list the route.
+
+## Step 6: every seat on 2.1.321
+
+**Owner decision, 2026-12-18 ~12:45Z:** move all five Claude seats to CLI 2.1.321 (plan step 6). The canary binding
+becomes redundant and goes; the saved pin carries every seat.
+
+1. **Save the pin first.** `GET /admin/v1/plugins/subscription-login/config` (expect `source: plugin`, no
+   `claudeCommand`, `claudeVersion: "2.1.283"`; production's `ROUTER_PLUGIN_CONFIG` has no subscription-login entry).
+   `PATCH` the same path with `If-Match` and the complete values, changing only `"claudeVersion": "2.1.321"`.
+   Expect `values` 2.1.321, `active` 2.1.283, `pending: true`: subscription-login saves take effect on restart
+   (llm-router `packages/plugins/subscription-login/index.ts:77`). Validation passes for every seat under
+   `sdk-resume`, since a 2.1.321 pin resolves to an exact SDK profile (`packages/modules/claude-models/index.ts:151–160`,
+   `packages/adapters/claude-sdk/index.ts:237–257`). No binary check runs and nothing installs at save time; the
+   2.1.321 binary in `/data/tools/` is shared by all seats.
+   **Pending window:** while `pending: true`, any unplanned restart (crash, node drain, eviction) activates 2.1.321
+   on every seat before the announced roll. Keep the window between the save and the merge short.
+2. **Merge gate, then merge this change.** Immediately before merging, re-`GET` the subscription-login config and
+   require `values.claudeVersion: "2.1.321"` with `pending: true` and `active` 2.1.283; post that output on the PR.
+   If `values` is not 2.1.321 (the PATCH failed, for example on a stale ETag), do not merge: the restart would put
+   every seat, `claude-4` included, on 2.1.283. If `active` is already 2.1.321 (an unplanned restart happened), the
+   merge only removes the redundant binding; merge, and run step 3 now. The merge removes
+   `ROUTER_CLAUDE_CLI_CANARY`; its roll is the one restart (about 75 s gap) that makes the saved pin active.
+3. **Verify** (plan step 7): `values` and `active.claudeVersion` both 2.1.321 with `pending: false`; no
+   `claudeOverrideError` on Status and no `claude.invalid_overrides` in the log; `POST /admin/v1/usage/refresh`
+   with `{"accountId":"<seat>","force":true}` for each of `claude`, `claude-2`, `claude-3`, `claude-4` and
+   `claude-5`, each in `probed` with `probe.ok: true`; then one `fable` request per seat through temporary
+   single-seat pools (and `sonnet`, `opus`, `haiku` once), reading `claudeLaunch` (expected `claude-fable-5-2`,
+   `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-haiku-5-5` on 2.1.321). Remove the pools afterwards: key routes
+   first, then the pools. Watch Claude traffic for 20 minutes from the log store.
+
+**Stop conditions.**
+- **All-seat way back, at once:** after the roll `active` is not 2.1.321 or `pending` is still true; any
+  `claudeOverrideError` or `claude.invalid_overrides`; any `CLI_INSTALL_FAILED`; `claudeLaunch` versions or models
+  other than expected on two or more seats; Claude 404 `MODEL_NOT_AVAILABLE` or 5xx responses on two or more seats
+  in the watch (the morning's baseline since deploy 12 is zero non-2xx Claude responses).
+- **One seat, investigate first:** a single seat whose forced probe is not `probe.ok: true`, or whose requests fail
+  while the others serve. That points at its subscription (sign-in, quota, Fable 5.2 access), not at the CLI. Take
+  that seat out of `pool-claude` (exclude it) while you look; roll back all seats only if the cause is the CLI.
+
+**Way back.** Both versions were cached with matching `--version` at 12:48Z on 2026-12-18; check again first:
+`/data/tools/_anthropic-ai_claude-code_2.1.283/` and its `claude --version`.
+- **All seats back to 2.1.283:** save `claudeVersion: "2.1.283"` the same way (expect `pending: true`), then
+  restart: `kubectl --context admin@ai -n llm-router rollout restart deploy/llm-router` (the single Recreate replica:
+  another ~75 s gap; announce it). End state: `values` and `active` both 2.1.283, `pending: false`; a forced usage
+  check per seat with `probe.ok: true` and a `claudeLaunch` of 2.1.283.
+- **Back to the canary only (`claude-4` on 2.1.321, the rest on 2.1.283):** this needs **both** changes, in this
+  order. First save `claudeVersion: "2.1.283"` (expect `pending: true`), then merge the restore of
+  `ROUTER_CLAUDE_CLI_CANARY=claude-4=2.1.321` in Git; that rollout is the restart that activates both. Restoring the
+  binding alone leaves every seat on the 2.1.321 pin. Verify per seat: `claude-4` launches on 2.1.321, every other
+  seat on 2.1.283.
+- **If the 2.1.283 binary is gone:** the router reinstalls any pinned version on first use (`CliInstaller.ensure`,
+  `packages/plugins/subscription-login/cli.ts:249–270`), from npm, as the canary's 2.1.321 was. Right after the
+  rollback restart, pre-warm with a forced usage check on one seat and require `probe.ok: true` and the directory
+  present before traffic. If that install fails (`failed`, generic "the check failed"), every seat fails its requests
+  with 503 `CLI_INSTALL_FAILED`, without fallback: save `claudeVersion: "2.1.321"` again (still cached) and restart.
