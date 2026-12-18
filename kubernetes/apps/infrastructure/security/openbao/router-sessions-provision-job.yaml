@@ -1,5 +1,7 @@
-# Only the ESO reader for llm-router/claude-sessions. The operator owns the KV v2
-# document, rotation and escrow. A vault rebuild restores access rules only.
+# Only the ESO reader for llm-router/claude-sessions and llm-router/management-keys
+# (the ROUTER_KEYS_FILE principals, docs/runbooks/llm-router.md "Management principals").
+# The operator owns both KV v2 documents, rotation and escrow. A vault rebuild restores
+# access rules only.
 # Like relay-budget-provision, this needs the breakglass reference to manage
 # policies and auth roles. Removing the Job does not revoke either object.
 apiVersion: v1
@@ -25,7 +27,7 @@ data:
       sed -e 's/^[[:space:]]*#.*$//' | tr -d '[:space:]'
     }
     BASELINE='path"af/data/llm-router/claude-sessions"{capabilities=["read"]}'
-    DESIRED='path"af/data/llm-router/claude-sessions"{capabilities=["read"]}'
+    DESIRED='path"af/data/llm-router/claude-sessions"{capabilities=["read"]}path"af/data/llm-router/management-keys"{capabilities=["read"]}'
     policies="$(bao policy list -format=json)"
     if printf '%s\n' "$policies" | grep -q "\"$name\""; then
       previous="$(bao policy read "$name")"
@@ -36,9 +38,10 @@ data:
       fi
     fi
 
-    # ESO reads one property through remoteRef. It needs no list or metadata access.
+    # ESO reads one property per document through remoteRef. It needs no list or metadata access.
     bao policy write af-app-router-sessions - <<'EOF'
     path "af/data/llm-router/claude-sessions" { capabilities = ["read"] }
+    path "af/data/llm-router/management-keys" { capabilities = ["read"] }
     EOF
     written="$(bao policy read "$name")"
     [ "$(printf '%s\n' "$written" | normalise)" = "$DESIRED" ] || {

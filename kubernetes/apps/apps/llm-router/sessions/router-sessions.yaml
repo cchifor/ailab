@@ -70,3 +70,43 @@ spec:
   data:
     - secretKey: session-key
       remoteRef: { key: llm-router/claude-sessions, property: session_key }
+---
+# The router's ROUTER_KEYS_FILE: extra management principals, read ONCE at router startup
+# (llm-router apps/router/main.ts; validateKeys in packages/kernel/http.ts refuses a malformed file
+# and the router then does not start). Owner decision 2026-12-18: dev-worker-3 gets an OPERATOR
+# in namespace `default` for the router MCP (/admin/mcp): read tools plus paid route tests;
+# configuration stays administrator-only. The token lives in OpenBao af/llm-router/management-keys
+# (dev_worker_3_mcp) and, for dev-worker-3's `cred exec`, af/dev-workers/dev-worker-3
+# (llm_router_mcp_token). Not escrowed: revocable and re-mintable. docs/runbooks/llm-router.md,
+# "Management principals". Only the templated keys.json lands in the Secret (mergePolicy Replace).
+apiVersion: external-secrets.io/v1
+kind: ExternalSecret
+metadata:
+  name: llm-router-management-keys
+  namespace: llm-router
+  labels:
+    app.kubernetes.io/part-of: llm-router
+spec:
+  # A refresh updates the Secret. The router reads the file only at startup: restart it to apply.
+  refreshInterval: 1h
+  secretStoreRef: { name: router-sessions-store, kind: SecretStore }
+  target:
+    name: llm-router-management-keys
+    creationPolicy: Owner
+    template:
+      engineVersion: v2
+      mergePolicy: Replace
+      metadata:
+        labels:
+          app.kubernetes.io/part-of: llm-router
+          velero.io/exclude-from-backup: "true"
+      # Exactly one key: no raw `dw3` key in the Secret. A value that is not 64 lowercase hex fails the
+      # render: the ExternalSecret goes unready and an existing Secret stays as it was. With no Secret yet
+      # (first sync, a rebuilt namespace) there is none, and a router that mounts it does not start.
+      data:
+        keys.json: |
+          {{- if not (regexMatch "^[0-9a-f]{64}$" .dw3) }}{{ fail "dev_worker_3_mcp is not 64 lowercase hex" }}{{ end -}}
+          [{"token":{{ .dw3 | toJson }},"principal":{"id":"dev-worker-3-mcp","namespace":"default","role":"operator","access":["local","api","subscription"]}}]
+  data:
+    - secretKey: dw3
+      remoteRef: { key: llm-router/management-keys, property: dev_worker_3_mcp }

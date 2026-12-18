@@ -1,4 +1,4 @@
-"""Check the Claude checkpoint key references without reading or creating a key."""
+"""Check the Claude checkpoint key and management-keys references without reading or creating a key."""
 
 import json
 from pathlib import Path
@@ -24,10 +24,10 @@ class RouterSessions(unittest.TestCase):
                          ["router-sessions.yaml"])
 
     def test_single_reader_and_document(self):
-        sa, cert, store, secret = yaml.safe_load_all((ROUTER / "sessions/router-sessions.yaml").read_text())
-        self.assertEqual([d["kind"] for d in (sa, cert, store, secret)],
-                         ["ServiceAccount", "Certificate", "SecretStore", "ExternalSecret"])
-        for obj in (sa, cert, store, secret):
+        sa, cert, store, secret, keys = yaml.safe_load_all((ROUTER / "sessions/router-sessions.yaml").read_text())
+        self.assertEqual([d["kind"] for d in (sa, cert, store, secret, keys)],
+                         ["ServiceAccount", "Certificate", "SecretStore", "ExternalSecret", "ExternalSecret"])
+        for obj in (sa, cert, store, secret, keys):
             self.assertEqual(obj["metadata"]["namespace"], "llm-router")
         self.assertFalse(sa["automountServiceAccountToken"])
         vault = store["spec"]["provider"]["vault"]
@@ -59,11 +59,52 @@ class RouterSessions(unittest.TestCase):
         self.assertIn('token_policies="$name"', script)
         policies = re.findall(r"bao policy write (\S+) - <<'EOF'\n(.*?)\nEOF", script, re.S)
         grant = 'path "af/data/llm-router/claude-sessions" { capabilities = ["read"] }'
-        self.assertEqual(policies, [(auth["role"], grant)])
-        self.assertIn("DESIRED='" + grant.replace(" ", "") + "'", script)
+        keys_grant = 'path "af/data/llm-router/management-keys" { capabilities = ["read"] }'
+        # Exactly the two documents this store projects, read-only, nothing else.
+        self.assertEqual(policies, [(auth["role"], grant + "\n" + keys_grant)])
+        self.assertEqual(sorted(d["remoteRef"]["key"] for es in (secret, keys) for d in es["spec"]["data"]),
+                         ["llm-router/claude-sessions", "llm-router/management-keys"])
+        # The drift guard: the reviewed previous form is BASELINE, the heredoc is DESIRED.
+        self.assertIn("BASELINE='" + grant.replace(" ", "") + "'", script)
+        self.assertIn("DESIRED='" + (grant + keys_grant).replace(" ", "") + "'", script)
         self.assertIn(f'bound_service_account_names={sa["metadata"]["name"]} ', script)
         self.assertIn("bound_service_account_namespaces=llm-router ", script)
         self.assertIn('bound_service_account_namespace_selector=""', script)
+
+    def test_management_keys_projection(self):
+        *_, store, _, keys = yaml.safe_load_all((ROUTER / "sessions/router-sessions.yaml").read_text())
+        spec = keys["spec"]
+        self.assertEqual(keys["metadata"]["name"], "llm-router-management-keys")
+        self.assertEqual(spec["secretStoreRef"], {"name": store["metadata"]["name"], "kind": "SecretStore"})
+        self.assertNotIn("dataFrom", spec)
+        self.assertEqual(spec["data"], [{"secretKey": "dw3", "remoteRef": {
+            "key": "llm-router/management-keys", "property": "dev_worker_3_mcp"}}])
+        target = spec["target"]
+        self.assertEqual((target["name"], target["creationPolicy"]), ("llm-router-management-keys", "Owner"))
+        template = target["template"]
+        # Replace: the Secret holds ONLY the templated file, never the raw token under `dw3`.
+        self.assertEqual((template["engineVersion"], template["mergePolicy"]), ("v2", "Replace"))
+        self.assertEqual(list(template["data"]), ["keys.json"])
+        self.assertEqual(template["metadata"]["labels"]["velero.io/exclude-from-backup"], "true")
+        body = template["data"]["keys.json"]
+        # The template is exactly a refusal guard and one JSON line. CI has no Go template engine, so the guard is
+        # pinned verbatim (dropping `not`, the `fail` or a delimiter fails here) and its pattern is evaluated below;
+        # the real ESO render is checked on the cluster after merge (runbook llm-router.md § Management principals).
+        guard, line = body.rstrip("\n").split("\n")
+        self.assertEqual(guard, '{{- if not (regexMatch "^[0-9a-f]{64}$" .dw3) }}'
+                                '{{ fail "dev_worker_3_mcp is not 64 lowercase hex" }}{{ end -}}')
+        pattern = re.fullmatch(r'\{\{- if not \(regexMatch "(.+?)" \.dw3\) \}\}.*', guard).group(1)
+        token = "0123456789abcdef" * 4
+        self.assertRegex(token, pattern)
+        for bad in (token.upper(), token[:-1], token + "0", "g" + token[1:], " " + token[1:], token[:-1] + "\n", ""):
+            self.assertNotRegex(bad, pattern, repr(bad))
+        # With the guard passing, render the line as ESO would and check what the router's validateKeys checks.
+        self.assertEqual(line.count("{{"), 1)
+        principals = json.loads(line.replace("{{ .dw3 | toJson }}", json.dumps(token)))
+        self.assertEqual(principals, [{"token": token, "principal": {
+            "id": "dev-worker-3-mcp", "namespace": "default", "role": "operator",
+            "access": ["local", "api", "subscription"]}}])
+        self.assertRegex(principals[0]["principal"]["id"], r"^[a-zA-Z0-9._:-]{1,128}$")
 
     def test_only_router_gets_the_key_and_memory_volumes(self):
         deployment, = (d for d in yaml.safe_load_all((ROUTER / "router.yaml").read_text()) if d["kind"] == "Deployment")
