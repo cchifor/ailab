@@ -70,6 +70,20 @@ Two automation accounts, neither holding any Relay membership at rest (docs/runb
     python scripts/relay-e2e-window.py resume CLUSTER SESSION --preview FILE [--capture-interval-s N] [--new-attempt]
                                            [--wait-s N] [--ready-wait-s N] [--slot SLOT] [--restore-from WORKER]
                                                                     done only when THIS attempt is native-ready
+    python scripts/relay-e2e-window.py session-settings get CLUSTER
+    python scripts/relay-e2e-window.py session-settings set CLUSTER --grace-seconds N --suspended-cap N|null
+    python scripts/relay-e2e-window.py session-settings restore CLUSTER
+                                                                    read settings from the database; save originals on
+                                                                    first set, send once and read back. Restore before
+                                                                    close; close warns and exits 1 over leftovers.
+    python scripts/relay-e2e-window.py session-cap CLUSTER SESSION --seconds S
+                                                                    lower an owned session's running cap; read it back
+    python scripts/relay-e2e-window.py resume-probe CLUSTER SESSION --slot N --capture-interval-s N
+                                           --restore-from WORKER --preview FILE --expect-code CODE
+    python scripts/relay-e2e-window.py add-capacity-probe CLUSTER --slot N --capture-interval-s N
+                                                                    one refusal probe (Add expects slot_busy); rc 0 only
+                                                                    for the expected refusal. Unexpected work is owned
+                                                                    and close cleans it up. No dispatched PR2 op is resent.
     python scripts/relay-e2e-window.py close [--release-own-manual-pins]
                                                                     deletes and purges the durable sessions, removes the
                                                                     agents, then resets each slot the
@@ -106,7 +120,8 @@ authority (approver_invalid); its row and workspace, and every durable session w
 
 The workstation lock (~/.relay-e2e-window/window.lock, one fixed path per user): open, close, revise, slot, every 2a
 command, suspend, delete-session and resume hold it for their whole run, so none of them interleave; close waits for
-it, the others refuse at once. status, slots, saved-work, download-archive, sessions, session and revoke (the
+it, the others refuse at once. session-settings set/restore, session-cap and both refusal probes also hold it;
+session-settings get is read only and takes no lock. status, slots, saved-work, download-archive, sessions, session and revoke (the
 emergency path) never take it. Every call container is
 labelled (CALL_LABEL): open and revise refuse while one runs (a killed command's), and close waits for them, then
 stops the rest, before it takes the Lease.
@@ -135,6 +150,7 @@ from __future__ import annotations
 import argparse
 import calendar
 import contextlib
+import decimal
 import functools
 import hashlib
 import importlib.util
@@ -1168,7 +1184,7 @@ def _dispatch_ok(r: dict) -> bool:
     Stop can be in the journal), and a Delete whose session someone else purged (supersede settles it, with no answer).
     Uncertain and `lost` are the opposite of an answer: only a record without one becomes either (proven_lost), and only a
     `lost` one lets a new id be used. An attempt alone can be lost unsent (replaced), and one that a start job reopened
-    keeps its earlier first response."""
+    keeps its earlier first response. A reconciled settings restore proves the final value, never HTTP acceptance."""
     sent, first, request = r["sentCount"] > 0, r["firstResponse"] or {}, "kind" in r
     if not (_opt(_num, r["until"]) and _opt(_num, r["dispatchedAt"])
             and (r["until"] is not None) == (r["dispatchedAt"] is not None) == sent) or "status" in first and not sent:
@@ -1176,6 +1192,7 @@ def _dispatch_ok(r: dict) -> bool:
     applied = "accepted" in first if request else bool(first)  # accepted; an attempt's ready and failed, which follow it
     return {"reserved": not sent and not first, "uncertain": sent and not first, "refused": "code" in first,
             "lost": not first if sent else "unsent" in first and not request,
+            "reconciled": sent and not first and r.get("kind") == "session-settings-restore" and _num(r["settledAt"]),
             "settled": applied or not first and r.get("kind") == "delete"}.get(r["status"], applied)
 
 
@@ -1215,7 +1232,8 @@ def _v1_ok(d) -> bool:
 
 
 def _v2_ok(d) -> bool:
-    if not (_v1_ok(d) and d.get("version") == 2 and set(d) == set(_empty_state())
+    if not (_v1_ok(d) and d.get("version") == 2 and set(d) in (set(_empty_state()), set(_empty_state()) | {"pr2"})
+            and ("pr2" not in d or pr2_state_ok(d["pr2"]))
             and all(isinstance(d[k], dict) for k in ("requests", "resumes", "sessionFinals", "windowSessions"))):
         return False
     return (all(_request_ok(k, v) for k, v in d["requests"].items())
@@ -2098,6 +2116,16 @@ def _close_steps(lease: Lease, me: str, end: float, rc: int, release_pins: bool,
         rc = rc or 1
         log(f"manual pin listing failed: {type(e).__name__}")
     # 4. the admin last: nothing it approved may outlive the window
+    # Continue revokes over leftovers, as for manual pins; keep originals for recovery in a later window.
+    try:
+        report["sessionSettingsLeft"] = [dict(window=h, **s) for h, s in pr2_state()["settings"].items() if s["dirty"]]
+        if report["sessionSettingsLeft"]:
+            rc = rc or 1
+            log("UNRESTORED SESSION SETTINGS: restore the recorded originals in a window; close leaves them recorded")
+    except (Exception, SystemExit) as e:
+        report["sessionSettingsLeft"] = None
+        rc = rc or 1
+        log(f"cannot check settings leftovers ({failure(e)})")
     report["admin"] = step("admin revoke", lambda: revoke(ADMIN_SUBJECT), limit=end)
     if report["admin"] != REVOKED and rc != 7:
         rc = 3
@@ -3468,6 +3496,15 @@ READ_SQL["worker_link"] = (
     "r.worker_id = w.id))), '[]'::json)::text FROM workers w WHERE w.tenant_id = " + _T + " AND "
     "w.id = :'worker'::uuid")
 
+# No HTTP GET exists for these settings. Missing row means the product's defaults, not a read failure.
+READ_SQL["session_settings"] = (
+    "SELECT json_build_object('observedAt', " + _ts("clock_timestamp()") + ", 'settings', "
+    "json_build_object('graceSeconds', coalesce(s.grace_seconds,604800), 'suspendedCap', s.suspended_cap), "
+    "'slots', (SELECT count(*) FROM cluster_slots cs WHERE cs.tenant_id = " + _T + " AND "
+    "cs.installation_id = :'inst'::uuid AND cs.slot_index > 0 AND NOT cs.draining), "
+    "'defaults', s.installation_id IS NULL)::text FROM (SELECT 1) seed LEFT JOIN "
+    "cluster_session_installation_settings s ON s.tenant_id = " + _T + " AND s.installation_id = :'inst'::uuid")
+
 _TENANTS: dict[str, str] = {}
 
 
@@ -4783,6 +4820,492 @@ def resume_in_window(cluster: str, session: str, preview: str, interval: int, ne
     return fin(0 if outcome == "ready" else 1)
 
 
+# ---- PR2: strict settings/cap writes and one-shot refusal probes
+# Optional extension of v2: old state files remain readable. These records are never pruned: an uncertain settings
+# write has no server operation journal, and a probe must never silently become another launch on a later invocation.
+ONCE_KINDS = ("session-settings-set", "session-settings-restore", "session-cap", "resume-probe", "add-capacity-probe")
+ONCE_KEYS = REQUEST_KEYS | {"n", "installationId", "sessionId", "expectCode", "httpStatus", "httpCode", "jobId", "workerId"}
+DEFAULT_SETTINGS = {"graceSeconds": 604800, "suspendedCap": None}
+PR2_COMMON = SESSION_HEAD_KEYS + ("operationId", "request", "sent", "accepted", "status", "error", "outcome", "done")
+OUTPUT_KEYS.update({
+    "session-settings": frozenset(PR2_COMMON + ("action", "settings", "original", "defaults", "readBack", "restored")),
+    "session-cap": frozenset(PR2_COMMON + ("sessionId", "seconds", "readBack", "session", "accounting")),
+    **{op: frozenset(PR2_COMMON + ("sessionId", "expectCode", "actualCode", "expectedRefusal", "name", "slot",
+                                  "jobId", "workerId")) for op in ("resume-probe", "add-capacity-probe")},
+})
+
+
+def once_ok(key, r) -> bool:
+    if not (isinstance(r, dict) and set(r) == ONCE_KEYS and _uuid_s(key) and r["operationId"] == key
+            and _nat0(r["n"]) and r["n"] > 0
+            and r["kind"] in ONCE_KINDS and _full(HOLDER_RE, r["holder"])
+            and r["installationId"] == INSTALLATIONS.get(holder_cluster(r["holder"]))
+            and _opt(_uuid_s, r["sessionId"]) and _num(r["createdAt"]) and r["sentCount"] in (0, 1)
+            and type(r["sentCount"]) is int and r["status"] in ("reserved", "uncertain", "accepted", "refused", "reconciled")
+            and _first_ok(r["firstResponse"]) and _opt(_num, r["settledAt"])
+            and _opt(lambda x: _nat0(x) and 100 <= x <= 599, r["httpStatus"])
+            and _opt(lambda x: isinstance(x, str) and x in call_tools().HUB_CODES | {"unknown"}, r["httpCode"])
+            and _opt(_uuid_s, r["jobId"]) and _opt(_uuid_s, r["workerId"])
+            and (r["sentCount"] == 1 or all(r[k] is None for k in ("httpStatus", "httpCode", "jobId", "workerId")))
+            and _dispatch_ok(dict(r, firstResponse={"accepted": True, "via": "job"})
+                             if r["status"] == "accepted" and r["jobId"] and r["kind"].endswith("-probe") else r)
+            and r["superseded"] is False):
+        return False
+    b, kind, t = r["body"], r["kind"], call_tools()
+    if kind.startswith("session-settings-"):
+        return (r["sessionId"] is None and r["expectCode"] is None and t.settings_body_ok(b)
+                and r["jobId"] is None and r["workerId"] is None)
+    if kind == "session-cap":
+        return (_uuid_s(r["sessionId"]) and r["expectCode"] is None and t.cap_body_ok(b)
+                and r["jobId"] is None and r["workerId"] is None)
+    if not (isinstance(b, dict) and _uuid_s(b.get("channelId")) and b.get("operationId") == key
+            and _full(NAME_RE, b.get("name")) and _full(OWN_SLOT_RE, b.get("slot"))
+            and b["slot"].startswith(f"relay-{r['installationId'][:8]}-")
+            and _nat0(b.get("captureIntervalSeconds"))
+            and t.CAPTURE_INTERVAL[0] <= b["captureIntervalSeconds"] <= t.CAPTURE_INTERVAL[1]):
+        return False
+    if not re.fullmatch(rf"pw-web-s{b['slot'][-2:]}-a[1-9][0-9]?", b["name"]):
+        return False
+    if kind == "add-capacity-probe":
+        return (set(b) == {"operationId", "name", "channelId", "slot", "captureIntervalSeconds"}
+                and r["sessionId"] is None and r["expectCode"] == "slot_busy")
+    rf = b.get("restoreFrom")
+    return (_uuid_s(r["sessionId"]) and r["expectCode"] in REFUSAL_CODES["resume"] and isinstance(rf, dict)
+            and _uuid_s(rf.get("workerId")) and _uuid_s(rf.get("archiveId"))
+            and _body_ok(b, r["sessionId"], {"operationId": key, "name": b["name"],
+                                           "sourceWorkerId": rf["workerId"], "archiveId": rf["archiveId"]}))
+
+
+def pr2_state_ok(d) -> bool:
+    if not (isinstance(d, dict) and set(d) == {"settings", "requests"}
+            and isinstance(d["settings"], dict) and isinstance(d["requests"], dict)):
+        return False
+    return (all(once_ok(k, v) for k, v in d["requests"].items())
+        and len({r["n"] for r in d["requests"].values()}) == len(d["requests"]) and all(
+        _full(HOLDER_RE, k) and isinstance(v, dict)
+        and set(v) == {"installationId", "original", "defaults", "last", "dirty"}
+        and v["installationId"] == INSTALLATIONS.get(holder_cluster(k))
+        and call_tools().settings_body_ok(v["original"]) and call_tools().settings_body_ok(v["last"])
+        and type(v["defaults"]) is bool and type(v["dirty"]) is bool
+        and (not v["defaults"] or v["original"] == DEFAULT_SETTINGS) for k, v in d["settings"].items()))
+
+
+def pr2_state() -> dict:
+    return read_state().get("pr2", {"settings": {}, "requests": {}})
+
+
+def pr2_update(fn):
+    return update_state(lambda d: fn(d.setdefault("pr2", {"settings": {}, "requests": {}})))
+
+
+def once_update(r: dict, **fields) -> dict:
+    def upd(d):
+        rec = d["requests"][r["operationId"]]
+        if rec["firstResponse"] is not None:
+            fields.pop("firstResponse", None)
+        rec.update(fields)
+        if rec["status"] == "refused" and rec["settledAt"] is None:
+            rec["settledAt"] = time.time()
+        return dict(rec)
+    return pr2_update(upd)
+
+
+def once_records(win: Window, kind: str, session: str | None = None) -> list[dict]:
+    return [r for r in pr2_state()["requests"].values() if r["installationId"] == win.installation
+            and r["kind"] == kind and r["sessionId"] == session]
+
+
+def once_request(win: Window, kind: str, body: dict, session: str | None = None,
+                 expect: str | None = None) -> dict:
+    op = body.get("operationId") or str(uuid.uuid4())
+    r = dict(kind=kind, operationId=op, body=body, holder=win.holder, installationId=win.installation,
+             sessionId=session, expectCode=expect, createdAt=time.time(), sentCount=0, status="reserved",
+             firstResponse=None, settledAt=None, until=None, dispatchedAt=None, superseded=False,
+             httpStatus=None, httpCode=None, jobId=None, workerId=None)
+    def reserve(d):
+        if op in d["requests"]:
+            raise SystemExit("relay-e2e-window: this operation id is already recorded")
+        # Ordering cannot depend on the wall clock (or JSON's sorted UUID keys): a clock step must never hide an
+        # uncertain request behind an older accepted one and thereby permit a replacement dispatch.
+        r["n"] = max((x["n"] for x in d["requests"].values()), default=0) + 1
+        d["requests"][op] = r
+    pr2_update(reserve)
+    return r
+
+
+def probe_jobs(win: Window, r: dict, out: dict) -> list[dict] | None:
+    """The job committed by this operation, even if its HTTP response was lost or refused after grant approval."""
+    try:
+        jobs = jobs_by_operation(win.installation, r["operationId"])
+        if any(j.get("byAdmin") is not True or j.get("installationId") != win.installation
+               or not _uuid_s(j.get("id")) or not _uuid_s(j.get("workerId"))
+               or not _opt(_uuid_s, j.get("sessionId"))
+               or r["sessionId"] is not None and j.get("sessionId") != r["sessionId"] for j in jobs):
+            raise ValueError("unclassified job")
+        for j in jobs:
+            if j.get("sessionId"):
+                window_session_add(win.holder, j["sessionId"])
+        if jobs:
+            out.update(jobId=jobs[0]["id"], workerId=jobs[0]["workerId"])
+        return jobs
+    except (Exception, SystemExit) as e:
+        log(f"cannot reconcile probe jobs ({failure(e)}); close enumerates owned resources")
+        return None
+
+
+def once_send(win: Window, r: dict, args, recheck, out: dict) -> tuple[dict, int]:
+    """Never resend a dispatched PR2 request, even after the sender has gone. No absent journal proves a settings
+    write lost. Probes deliberately test a refusal: retrying later could create work under changed conditions."""
+    out.update(operationId=r["operationId"], sent=False)
+    probe = r["kind"].endswith("-probe")
+    if r["status"] != "reserved":
+        if probe:
+            out.update(jobId=r["jobId"], workerId=r["workerId"])
+            if probe_jobs(win, r, out):
+                r = once_update(r, status="accepted", jobId=out["jobId"], workerId=out["workerId"],
+                                firstResponse={"accepted": True, "via": "job"})
+        out.update(status=r["httpStatus"], accepted=True if r["status"] == "accepted" else
+                   False if r["status"] == "refused" else None, outcome=r["status"])
+        if r["httpCode"]:
+            out["error"] = {"code": r["httpCode"]}
+        return r, 7 if r["status"] == "uncertain" and sender_may_run(r) else 1
+    try:
+        say({"op": "request", "kind": r["kind"], "operationId": r["operationId"], "dispatch": "next"})
+    except (OSError, ValueError):
+        out.update(error="not-sent", outcome="not-sent")
+        return r, 1
+    r = once_update(r, status="uncertain", sentCount=1, until=int(win.deadline - WRITE_MARGIN_S),
+                    dispatchedAt=time.time())
+    rc, res = bound_call(win, *args, write=True, recheck=recheck, timeout=SEND_TIMEOUT_S)
+    _sent_out(out, res)
+    if res.get("sent") is False:
+        r = once_update(r, status="reserved", sentCount=0, until=None, dispatchedAt=None)
+        out.update(accepted=False, outcome="not-sent")
+        return r, rc or 1
+    st, code = _status(res), _hub_code(res)
+    r = once_update(r, httpStatus=st if st is not None and 100 <= st <= 599 else None,
+                    httpCode=call_tools()._known(code) if code is not None else None)
+    job = res.get("job") if isinstance(res.get("job"), dict) else {}
+    accepted = (res.get("sent") is True and st in (200, 202) and rc == 0 and
+                (res.get("sentBody") == r["body"] and _uuid_s(job.get("jobId")) and _uuid_s(job.get("workerId"))
+                 if probe else st == 200 and res.get("accepted") is True))
+    # A probe's grant approval may fail AFTER committing a start job. The database, by this exact id, wins.
+    if probe:
+        jobs = probe_jobs(win, r, out)
+        if jobs:
+            accepted = True
+        if not out.get("jobId"):
+            out.update(jobId=_id(job.get("jobId")), workerId=_id(job.get("workerId")))
+        r = once_update(r, jobId=out["jobId"], workerId=out["workerId"])
+        if accepted and r["sessionId"]:
+            window_session_add(win.holder, r["sessionId"])
+    if accepted:
+        first = {"accepted": True, "status": st} if st in (200, 202) else {"accepted": True, "via": "job"}
+        r = once_update(r, status="accepted", firstResponse=first)
+        out.update(accepted=True, outcome="accepted")
+    elif (st is not None and 400 <= st < 500 and st not in (401, 403, 408, 429)
+          and code in PR2_REFUSAL_CODES[r["kind"]] and (not probe or jobs == [])):
+        r = once_update(r, status="refused", firstResponse={"status": st, "code": code})
+        out.update(accepted=False, outcome="refused")
+    else:
+        out.update(accepted=None, outcome="uncertain")
+    return r, rc or 1
+
+
+PR2_REFUSAL_CODES = {
+    "session-settings-set": frozenset(("durable_start_unavailable", "invalid_suspended_cap")),
+    "session-settings-restore": frozenset(("durable_start_unavailable", "invalid_suspended_cap")),
+    "session-cap": frozenset(("durable_start_unavailable", "session_cap_increase_forbidden", "suspended_cap_reached")),
+    "resume-probe": REFUSAL_CODES["resume"],
+    "add-capacity-probe": REFUSAL_CODES["resume"] | {"session_slots_held", "session_admission_conflict"},
+}
+
+
+def pr2_refuse(op: str, out: dict, why: str, rc: int = 2) -> int:
+    log(f"refusing, nothing sent: {call_tools().safe_text(why)}")
+    out.update(sent=False, accepted=False, done=False, error="local-refusal", outcome="not-sent")
+    emit_op(op, out)
+    return rc
+
+
+def settings_read(installation: str) -> dict:
+    d = db_read("session_settings", installation)
+    if not (isinstance(d, dict) and set(d) == {"settings", "defaults", "observedAt", "slots"}
+            and call_tools().settings_body_ok(d["settings"]) and type(d["defaults"]) is bool
+            and _nat0(d["slots"]) and _iso(d["observedAt"])
+            and (not d["defaults"] or d["settings"] == DEFAULT_SETTINGS)):
+        raise ValueError("malformed settings snapshot")
+    return d
+
+
+def settings_cap_refusal(body: dict, snapshot: dict) -> str | None:
+    limit = max(0, snapshot["slots"] - 1)
+    if body["suspendedCap"] is not None and body["suspendedCap"] > limit:
+        return f"--suspended-cap must be at most {limit} for this installation ({snapshot['slots']} non-draining agent slots)"
+    return None
+
+
+def settings_original_refusal(original: dict, snapshot: dict) -> str | None:
+    if settings_cap_refusal(original, snapshot):
+        return (f"recorded original suspendedCap {original['suspendedCap']} cannot be restored with "
+                f"{snapshot['slots']} non-draining agent slots; restore is impossible until slots return, "
+                "so do not change settings now")
+    return None
+
+
+def session_settings_in_window(action: str, cluster: str, grace=None, cap=None) -> int:
+    win = bound_window()
+    if win is None:
+        return 7
+    op, out = "session-settings", head("session-settings", win)
+    out.update(action=action, sent=False, accepted=None, done=False, restored=False)
+    if cluster != win.cluster:
+        return pr2_refuse(op, out, f"this window is bound to {win.cluster}")
+    body = {"graceSeconds": grace, "suspendedCap": cap}
+    if action == "set" and not call_tools().settings_body_ok(body):
+        return pr2_refuse(op, out, "--grace-seconds must be 0..2592000; --suspended-cap must be 0..15 or null")
+    try:
+        before = settings_read(win.installation)
+    except (Exception, SystemExit) as e:
+        return pr2_refuse(op, out, f"the settings read failed ({failure(e)})")
+    out.update(observedAt=before["observedAt"], settings=before["settings"], defaults=before["defaults"])
+    if action == "get":
+        out.update(done=True, readBack=True, outcome="read")
+        emit_op(op, out)
+        return 0
+    if action == "set" and (why := settings_cap_refusal(body, before)):
+        return pr2_refuse(op, out, why)
+    state = pr2_state()
+    owner = win.holder
+    pending = [h for h, s in state["settings"].items() if s["installationId"] == win.installation and s["dirty"]]
+    if pending and pending != [owner]:
+        if action != "restore" or len(pending) != 1:
+            return pr2_refuse(op, out, "an earlier window has unrestored settings: restore those first")
+        owner = pending[0]  # recovery after close/reaper; the original is never silently replaced
+    saved = state["settings"].get(owner)
+    if action == "restore" and saved is None:
+        return pr2_refuse(op, out, "no original settings were recorded for this window")
+    if saved is None:
+        saved = dict(installationId=win.installation, original=before["settings"], defaults=before["defaults"],
+                     last=before["settings"], dirty=False)
+        pr2_update(lambda d: d["settings"].__setitem__(owner, saved))
+    out["original"] = saved["original"]
+    if action == "restore":
+        body = saved["original"]
+    kind = f"session-settings-{action}"
+    records = [r for r in state["requests"].values() if r["installationId"] == win.installation
+               and r["kind"].startswith("session-settings-")]
+    last = max(records, key=lambda r: r["n"], default=None)
+    if last and last["status"] in ("accepted", "uncertain") and before["settings"] == last["body"]:
+        # A previous read-back may have failed (or the process died). This read verifies its pending body;
+        # it does not prove HTTP acceptance or permit replacing an uncertain send.
+        saved["last"] = before["settings"]
+        pr2_update(lambda d: d["settings"][owner].update(last=saved["last"]))
+    if last and last["status"] in ("uncertain", "reconciled"):
+        # A restore is a compensating write, only after the earlier sender cannot send again and the value agrees.
+        active = last["status"] == "uncertain" and (sender_may_run(last) or time.time() <= last["until"] + LOST_AFTER_S)
+        if action == "restore" and last["kind"] == kind and not active and before["settings"] == body:
+            def reconcile(d):
+                rec = d["requests"][last["operationId"]]
+                rec.update(status="reconciled", settledAt=rec["settledAt"] or time.time())
+                d["settings"][owner].update(last=body, dirty=False)
+                return dict(rec)
+            last = pr2_update(reconcile)
+            out.update(operationId=last["operationId"], request=last, readBack=True, restored=True, done=True,
+                       outcome="restored-by-read")  # final state proved; HTTP acceptance is still unknown
+            emit_op(op, out)
+            return 0
+        if last["status"] == "uncertain" and (action != "restore" or last["kind"] == kind or active):
+            out.update(operationId=last["operationId"], request=last, outcome="uncertain", error="earlier-send-uncertain")
+            emit_op(op, out)
+            return 7 if active else 1
+    if before["settings"] not in (saved["original"], saved["last"]):
+        return pr2_refuse(op, out, "settings changed outside this window: refusing to overwrite them")
+    if why := settings_cap_refusal(body, before):
+        return pr2_refuse(op, out, why)
+    if action == "set" and (why := settings_original_refusal(saved["original"], before)):
+        return pr2_refuse(op, out, why)
+    # A definite refusal applied nothing: retry with a fresh operation, preserving the refused record.
+    r = last if (last and last["status"] != "refused" and last["holder"] == win.holder
+                 and last["kind"] == kind and last["body"] == body) else None
+    if r is None:
+        r = once_request(win, kind, body)
+    # Persist cleanup responsibility before dispatch, including a crash. The request keeps the pending body;
+    # settings.last remains the last value verified by a database read, even if this write is refused or lost.
+    pr2_update(lambda d: d["settings"][owner].update(dirty=True))
+    # The timestamp necessarily changes between snapshots; compare only the stored settings and row/default status.
+    def unchanged():
+        fresh = settings_read(win.installation)
+        if any(fresh[k] != before[k] for k in ("settings", "defaults")):
+            return "settings changed before the write"
+        if action == "set" and (why := settings_original_refusal(saved["original"], fresh)):
+            return why
+        return settings_cap_refusal(body, fresh)
+    args = (op, cluster, "--grace-seconds", str(body["graceSeconds"]), "--suspended-cap",
+            "null" if body["suspendedCap"] is None else str(body["suspendedCap"]))
+    r, rc = once_send(win, r, args, unchanged, out)
+    out["request"] = r
+    try:
+        after = settings_read(win.installation)
+        out.update(observedAt=after["observedAt"], settings=after["settings"], defaults=after["defaults"],
+                   readBack=after["settings"] == body)
+        clean = after["settings"] == saved["original"] and r["status"] != "uncertain"
+        def verified(d):
+            d["settings"][owner]["dirty"] = not clean
+            if out["readBack"] and r["status"] in ("accepted", "uncertain"):
+                d["settings"][owner]["last"] = body
+        pr2_update(verified)
+        out["restored"] = clean
+    except (Exception, SystemExit) as e:
+        log(f"settings read-back failed ({failure(e)})")
+        out.update(settings=None, defaults=None, observedAt=None, readBack=None, error="read-back-failed")
+    out["done"] = r["status"] == "accepted" and out.get("readBack") is True
+    if r["status"] == "accepted" and out.get("readBack") is False:
+        out.update(error="read-back-mismatch", outcome="read-back-mismatch")
+    emit_op(op, out)
+    return 0 if out["done"] else rc
+
+
+def cap_lowering_refusal(snap: dict, seconds: int) -> str | None:
+    for value in (snap["session"].get("sessionCapSeconds"), snap.get("tenantCapSeconds")):
+        if value is not None:
+            if _dec(value) is None:
+                return "the database cap cannot be read"
+            if decimal.Decimal(value) < seconds:
+                return "--seconds would increase the effective running cap"
+    return None  # the hub also checks the configured global cap, which this snapshot does not contain
+
+
+@locked()
+def session_cap_in_window(cluster: str, session: str, seconds: int) -> int:
+    win = bound_window()
+    if win is None:
+        return 7
+    op, out, body = "session-cap", head("session-cap", win), {"seconds": seconds}
+    out.update(sessionId=_id(session), seconds=seconds if call_tools().cap_body_ok(body) else None, done=False)
+    if cluster != win.cluster or not _uuid_s(session) or not call_tools().cap_body_ok(body):
+        return pr2_refuse(op, out, "requires the bound environment, a session UUID and positive safe-integer seconds")
+    why, snap = own_session(session, win)
+    if why:
+        return pr2_refuse(op, out, why)
+    out["observedAt"] = observed_at(snap)
+    records = once_records(win, op, session)
+    last = max(records, key=lambda r: r["n"], default=None)
+    if last and last["status"] == "uncertain" and last["body"] != body:
+        return pr2_refuse(op, out, "an earlier cap write is uncertain; it cannot be replaced")
+    if (last is None or last["body"] != body or last["status"] == "reserved") and (why := cap_lowering_refusal(snap, seconds)):
+        return pr2_refuse(op, out, why)
+    r = last if last and last["body"] == body else once_request(win, op, body, session)
+    def recheck():
+        why, now = own_session(session, win)
+        return why or cap_lowering_refusal(now, seconds)
+    r, rc = once_send(win, r, (op, cluster, session, "--seconds", str(seconds)),
+                      recheck, out)
+    out["request"] = r
+    why, after = own_session(session, win)
+    if why:
+        out.update(readBack=None, error="read-back-failed", observedAt=None)
+    else:
+        value = _dec(after["session"].get("sessionCapSeconds"))
+        out.update(session=session_view(after), accounting=accounting_of(after), observedAt=observed_at(after),
+                   readBack=value is not None and decimal.Decimal(value) == seconds)
+    out["done"] = r["status"] == "accepted" and out.get("readBack") is True
+    if r["status"] == "accepted" and out.get("readBack") is False:
+        out.update(error="read-back-mismatch", outcome="read-back-mismatch")
+    emit_op(op, out)
+    return 0 if out["done"] else rc
+
+
+def probe_preview(win: Window, session: str, source: str, doc: dict, digest: str) -> str | None:
+    why, snap = own_session(session, win)
+    if why:
+        return why
+    if read_state()["sessionFinals"].get(session_ref(win.installation, session)) != {
+            "archiveId": doc.get("archiveId"), "sourceWorkerId": source, "previewSha256": digest}:
+        return "FILE is not the recorded final preview of this session"
+    if not preview_recorded(preview_key(win.installation, source, doc.get("archiveId")), digest):
+        return "FILE is not a recorded restore-preview output"
+    why = call_tools().preview_file_refusal(doc, win.installation, source)
+    if why or doc.get("mode") != "native":
+        return why or "FILE is not a native preview"
+    # The deleted/deleting state is deliberately NOT prechecked: it is the refusal being measured. The source must
+    # still be a wholly-owned member of this session, and the archive must remain readable and owned.
+    if source not in {w.get("id") for w in snap.get("workers") or []}:
+        return "the source worker is not in this session"
+    return archive_row(doc["archiveId"], source, win)[0]
+
+
+@locked()
+def probe_in_window(op: str, cluster: str, slot: int, interval: int, session=None, source=None, preview=None,
+                    expect="slot_busy") -> int:
+    win = bound_window()
+    if win is None:
+        return 7
+    out = head(op, win)
+    out.update(sessionId=_id(session), expectCode=expect if expect in PR2_REFUSAL_CODES[op] else None, done=False)
+    t = call_tools()
+    if (cluster != win.cluster or slot not in range(1, 5) or type(slot) is not int
+            or type(interval) is not int or not t.CAPTURE_INTERVAL[0] <= interval <= t.CAPTURE_INTERVAL[1]
+            or expect not in PR2_REFUSAL_CODES[op]):
+        return pr2_refuse(op, out, "invalid environment, slot, capture interval or expected refusal code")
+    doc, digest = None, None
+    if op == "resume-probe":
+        if not _uuid_s(session) or not _uuid_s(source):
+            return pr2_refuse(op, out, "SESSION and --restore-from must be lowercase UUIDs")
+        doc, digest, why = load_preview(preview)
+        if why or not isinstance(doc, dict):
+            return pr2_refuse(op, out, why or "FILE is not a restore-preview output")
+        why = probe_preview(win, session, source, doc, digest)
+        if why:
+            return pr2_refuse(op, out, why)
+    records = [r for r in once_records(win, op, session) if r["holder"] == win.holder
+               and r["body"]["slot"] == t.slot_name(win.installation, slot)]
+    r = max(records, key=lambda r: r["n"], default=None)
+    if r is None:
+        try:
+            active = {session_ref(win.installation, s["sessionId"]) for s in candidates_full(win.installation)["rows"]
+                      if s["installationId"] == win.installation and s.get("unsettled") is not False}
+        except (Exception, SystemExit) as e:
+            return pr2_refuse(op, out, f"cannot enumerate active sessions ({failure(e)})")
+        # Retained history spans installations and finished windows. Only live/held sessions' successors and this
+        # window's reserved probe names consume suffixes; a journaled request above always keeps its original name.
+        names = [a["name"] for ref, v in read_state()["resumes"].items() if ref in active for a in v["attempts"]]
+        names += [r["body"].get("name", "") for r in pr2_state()["requests"].values()
+                  if r["installationId"] == win.installation and r["holder"] == win.holder]
+        n = max([int(m.group(1)) for name in names if
+                 (m := re.fullmatch(rf"pw-web-s{slot:02d}-a([1-9][0-9]?)", name))] or [0]) + 1
+        if n > 99:
+            return pr2_refuse(op, out, "too many probe/successor names in this slot")
+        body = dict(operationId=str(uuid.uuid4()), name=f"pw-web-s{slot:02d}-a{n}", channelId=t.CHANNEL,
+                    slot=t.slot_name(win.installation, slot), captureIntervalSeconds=interval)
+        if doc is not None:
+            body = resume_body(session, body["slot"], dict(body, sourceWorkerId=source, archiveId=doc["archiveId"]),
+                               doc, interval)
+        r = once_request(win, op, body, session, expect)
+    body = r["body"]
+    if (r["expectCode"] != expect or body["captureIntervalSeconds"] != interval or doc is not None and
+            body != resume_body(session, body["slot"], dict(body, sourceWorkerId=source, archiveId=doc["archiveId"]),
+                                doc, interval)):
+        return pr2_refuse(op, out, "the probe is already journaled with different arguments")
+    out.update(name=body["name"], slot=body["slot"])
+    args = ["add-agent", cluster, "--operation-id", r["operationId"], "--slot", str(slot), "--wait-s", "0",
+            "--name-kind", "successor", "--attempt", body["name"].rsplit("a", 1)[1],
+            "--capture-interval-s", str(interval)]
+    if doc is not None:
+        args += ["--session-id", session, "--restore-from", source, "--restore-archive", doc["archiveId"],
+                 "--restore-sha256", doc["selection"]["sha256"], "--restore-omissions", doc["acceptedOmissions"],
+                 "--restore-mode", "native", "--preview-digest", t.view_digest(doc)]
+    r, rc = once_send(win, r, args, lambda: probe_preview(win, session, source, doc, digest) if doc else None, out)
+    out.update(request=r, actualCode=r["httpCode"], observedAt=time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()))
+    out["expectedRefusal"] = r["status"] == "refused" and out["actualCode"] == expect
+    out["done"] = out["expectedRefusal"]
+    if r["status"] == "accepted":
+        out.update(outcome="unexpected-acceptance", error="unexpected-acceptance")
+        log("UNEXPECTED ACCEPTANCE: the refusal probe created work; close must clean up the owned resources")
+    emit_op(op, out)
+    return 0 if out["done"] else rc
+
+
 @locked()
 def slot_in_window(cluster: str, n: int, preset: str) -> int:
     """One slot's access. A FRESH operation id every time: a slot edit sets an absolute state, so a retry is simply
@@ -4965,6 +5488,40 @@ def main(argv: list[str]) -> int:
     prs.add_argument("--ready-wait-s", type=int, default=RESUME_READY_WAIT_S, help="native-ready, 0..600")
     prs.add_argument("--slot", default=None, help="an assertion: must equal the session's held slot")
     prs.add_argument("--restore-from", default=None, help="an assertion: must equal the final archive's worker")
+    ss = sub.add_parser("session-settings", help="read, change or restore installation session settings",
+                        description="Read the database's settings and defaults flag. Set saves originals on first use; "
+                        "set/restore send once and read back. Restore before close (leftovers make close exit 1). "
+                        "Uncertain writes are never resent; restore can recover an earlier window's originals. "
+                        "Verified restore recovery allows later sets without claiming HTTP acceptance.")
+    ss_sub = ss.add_subparsers(dest="settings_action", required=True)
+    for action in ("get", "set", "restore"):
+        sp = ss_sub.add_parser(action, help={"get": "read only: current settings and whether the row is absent",
+            "set": "save originals, send once, then read back", "restore": "restore recorded originals and read back"}[action])
+        sp.add_argument("cluster", choices=sorted(INSTALLATIONS), metavar="ENV")
+        if action == "set":
+            sp.add_argument("--grace-seconds", type=int, required=True, metavar="N", help="0..2592000; future suspensions")
+            sp.add_argument("--suspended-cap", required=True, metavar="N|null",
+                            help="0..15 or null; checked locally against max(0, non-draining agent slots minus one)")
+    sc = sub.add_parser("session-cap", help="lower one owned session's cumulative running cap; read back",
+                        description="Send one cap-lowering request for a wholly-owned session; rc 0 only after database "
+                        "read-back matches. An uncertain request is never resent or replaced.")
+    sc.add_argument("cluster", choices=sorted(INSTALLATIONS), metavar="ENV")
+    sc.add_argument("session", metavar="SESSION")
+    sc.add_argument("--seconds", type=int, required=True, metavar="S", help="positive safe integer; hub enforces lowering only")
+    for name in ("resume-probe", "add-capacity-probe"):
+        pp = sub.add_parser(name, help="send one expected refusal; unexpected work is cleaned by close",
+            description="Send once; rc 0 only for the expected coded refusal. Print actual status/code. Unexpected "
+            "acceptance exits 1 and leaves owned work for close. Re-running observes the journal, never resends." +
+            (" Requires this session's recorded native final preview; state conflicts are checked by the hub."
+             if name == "resume-probe" else " Ordinary Add with a distinct tool-owned name and id; expects slot_busy."))
+        pp.add_argument("cluster", choices=sorted(INSTALLATIONS), metavar="ENV")
+        if name == "resume-probe":
+            pp.add_argument("session", metavar="SESSION")
+            pp.add_argument("--restore-from", required=True, metavar="WORKER")
+            pp.add_argument("--preview", required=True, metavar="FILE")
+            pp.add_argument("--expect-code", required=True, metavar="CODE", help="a known Resume refusal code")
+        pp.add_argument("--slot", type=int, required=True, metavar="N", help="agent slot number, 1..4")
+        pp.add_argument("--capture-interval-s", type=int, default=cap_lo, metavar="N", help=f"{cap_lo}..{cap_hi}")
     pc = sub.add_parser("close")
     pc.add_argument("--release-own-manual-pins", action="store_true",
                     help="also release the manual pins relay-e2e-admin made on archives of wholly-its-own workers or "
@@ -5064,6 +5621,24 @@ def main(argv: list[str]) -> int:
             p.error(f"--capture-interval-s must be {cap_lo}..{cap_hi}")
         return resume_in_window(a.cluster, a.session, a.preview, a.capture_interval_s, a.new_attempt, a.wait_s,
                                 a.ready_wait_s, a.slot, a.restore_from)
+    if a.cmd == "session-settings":
+        cap = getattr(a, "suspended_cap", None)
+        if cap is not None and cap != "null":
+            try:
+                cap = int(cap)
+            except ValueError:
+                cap = -1  # the operation emits a checked local refusal
+        else:
+            cap = None
+        fn = session_settings_in_window if a.settings_action == "get" else locked()(session_settings_in_window)
+        return fn(a.settings_action, a.cluster, getattr(a, "grace_seconds", None), cap)
+    if a.cmd == "session-cap":
+        return session_cap_in_window(a.cluster, a.session, a.seconds)
+    if a.cmd == "resume-probe":
+        return probe_in_window(a.cmd, a.cluster, a.slot, a.capture_interval_s, a.session, a.restore_from,
+                               a.preview, a.expect_code)
+    if a.cmd == "add-capacity-probe":
+        return probe_in_window(a.cmd, a.cluster, a.slot, a.capture_interval_s)
     if a.cmd == "close":
         return close_window(release_pins=a.release_own_manual_pins)
     if a.cmd == "status":

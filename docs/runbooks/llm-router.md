@@ -877,10 +877,15 @@ Nothing else changes, and nothing uses the pools until a pointer or key is moved
   transport changes.
 - **To enable Claude tools:** set the `provider-claude` plugin setting `transport` to `sdk-resume`. Use the router's
   plugin settings editor, or `GET`/`PATCH /admin/v1/plugins/provider-claude/config` (the `transport` value).
-  - **Since release a3234ec (2026-12-17), do not save `provider-claude` in the settings editor** while an older image is
-    still the way back. Every save there adds `sessionStorage`, and an older image then refuses the whole entry: its pod is
-    Ready, and every Claude seat answers 429. Use `claude_settings` from `relay-router-main-a3234ec-20261217.md`, which also
-    removes the new keys before a rollback.
+  - **From c0ba2db (deploy 11), editor saves of `provider-claude` are safe again for rollback to `16a1f62` (deploy 9)**
+    on epoch 0 while `sessionStorage`, `thinking`, `contextManagement` and `promptCache` are off and `clientHints` is
+    not `keep`. The editor omits each switch while off and saves it when on. **Before starting deploy 9**, check
+    [the saved entry](relay-router-main-c0ba2db-20261218.md#rollback). Remove any of those four keys, even if false,
+    and change `clientHints: keep` back to `drop`. Otherwise deploy 9 refuses the entry and every Claude seat answers
+    429 even with the pod Ready.
+  - **Deploy 10 (`a3234ec`) reads every save from c0ba2db.** Its own editor still writes `sessionStorage: false`
+    on an unchanged save with storage off. On deploy 10 use [`claude_settings`](relay-router-main-a3234ec-20261217.md#the-settings-command)
+    if deploy 9 is still the way back.
   - This is a global change for every Claude client. It is the owner's decision, recorded as pending on 2026-10-11.
   - After the change, re-run the smoke (`SMOKE_POOL=pool-mixed`) before setting `pool-mixed` to `enabled: true`.
 - **Smoke cleanup.** The smoke creates a temporary pool `pool-mixed-smoke` (with its managed route of the same name) and
@@ -1582,9 +1587,9 @@ too").
   - Worst case at 8 runs: 310 + 512 (Assistant image jobs) + 8 × 210 ≈ 2.5 GiB, about 70 % of the limit.
   - **The old 1280Mi was already too small.** At the old cap of 2, the worst case (310 + 512 + 2 × 210 ≈ 1.2 GiB)
     filled about 97 % of it. Never go back below 2Gi, whatever the cap.
-  - The request is 2560Mi, the 8-run worst case, reserved on the node.
+  - The request was 2560Mi, the 8-run worst case, reserved on the node. **From deploy 12 it is 2816Mi**
+    (see below).
     - One replica with `Recreate` does not stop other pods from overcommitting the node; a request does.
-    - Keep the request in step with `maxRunning`: `822 + N × 210` MiB.
   - The agent nodes have 16 GiB at about 20 % used.
 
 **After the rollout** (live setting): `maxRunning` 2 → 8.
@@ -1592,11 +1597,17 @@ too").
   it.
 - Set it only once the pod with the 3584Mi limit is running.
 - Before ever lowering the limit, lower the setting first.
-- **The ceiling is the memory, not the schema.** The setting accepts 1-32, but 3584Mi holds 8 runs at about 70 % and
-  about 13 at 100 % ((3584 − 310 − 512) / 210).
+- **The ceiling is the memory, not the schema.** The setting accepts 1-32. From deploy 12 the limit is 4096Mi,
+  which holds 8 runs plus the automatic check at about 66 % and about 14 runs at 100 % ((4096 − 822 − 210) / 210).
+  (Until deploy 12: 3584Mi, 8 runs at about 70 %, about 13 at 100 %.)
   - Keep `maxRunning` at 8 or below with this limit. An OOM kill drops every request in flight on the single
     `Recreate` replica.
-  - For more runs, raise the limit first, to at least `(822 + N × 210) / 0.7` MiB for N runs, then the setting.
+  - **From [deploy 12](relay-router-main-6b77f83-20261218.md#pod-resources)**, `maxRunning` caps requests and manual
+    checks. One automatic Claude seat check can run alongside them. **The rule:** sizing = `822 + (N + 1) × 210` MiB
+    for N = `maxRunning` (the +1 is that check); the request is at least the sizing; the limit is at least the sizing
+    divided by 0.7. At N = 8 the sizing is 2712 MiB, so the request is **2816Mi** (was 2560Mi) and the limit
+    **4096Mi** (was 3584Mi; ≥ 3874), about 66 % at the worst case. With 4096Mi the 0.7 rule allows at most N = 8.
+    Before raising `maxRunning`, raise the request and the limit by the same rule.
 
 **Rolled out 2026-10-13.** ailab PR #1311 merged as `2237b6dd`.
 - **Rollout:** Flux applied it at 16:35 UTC.

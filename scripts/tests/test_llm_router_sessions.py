@@ -73,8 +73,8 @@ class RouterSessions(unittest.TestCase):
         router, = pod["containers"]
         self.assertEqual(router["name"], "router")
         self.assertTrue(router["securityContext"]["readOnlyRootFilesystem"])
-        self.assertEqual(router["resources"]["requests"]["memory"], "2800Mi")
-        self.assertEqual(router["resources"]["limits"]["memory"], "3584Mi")
+        self.assertEqual(router["resources"]["requests"]["memory"], "2816Mi")
+        self.assertEqual(router["resources"]["limits"]["memory"], "4096Mi")
         env = {e["name"]: e for e in router["env"]}
         self.assertEqual(env["ROUTER_SESSION_KEY"]["valueFrom"], {"secretKeyRef": {
             "name": "llm-router-sessions", "key": "session-key", "optional": True}})
