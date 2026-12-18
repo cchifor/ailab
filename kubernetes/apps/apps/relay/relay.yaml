@@ -595,7 +595,7 @@ spec:
       # The two init containers below (session-release-floor, then migrate) need no cluster release;
       # the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
-      # egress-proxy, worker-runtime-pi) PENDING (the operator's SIGNED text for v0.25.4);
+      # egress-proxy, worker-runtime-pi) SIGNED 2026-12-18 22:41Z at v0.25.4 (relay #985#issuecomment-187979); all four independently verified with the active key (cosign v2.6.5); Acceptance part 1 PASS on worker-runtime-pi sha256:2706a2d40132, runsc on relay-worker-1, run 197178, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 2e983861bfe5af60308391f3187cc5ca6ad243eda4c6b2cfcb0592bf8e5eeca1 (operator, 2026-12-18 22:41Z, receipt relay #985 comment 187979);
       # The control plane is not signed.
       # Init 1, session-release-floor: refuses an image below the installed schema (below 122 once >= 118), so no
       # image-only rollback. Init 2, migrate: the pinned image's migrations and bootstrap, gated on the backup marker.
@@ -706,7 +706,7 @@ spec:
       # Pair/revise only after post-roll verification; meet the minimum and pre-pull proxy changes.
       # Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
-      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) PENDING (the operator's SIGNED text for v0.25.4);
+      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-18 22:41Z at v0.25.4 (relay #985#issuecomment-187979); all four independently verified with the active key (cosign v2.6.5); Acceptance part 1 PASS on worker-runtime-pi sha256:2706a2d40132, runsc on relay-worker-1, run 197178, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 2e983861bfe5af60308391f3187cc5ca6ad243eda4c6b2cfcb0592bf8e5eeca1 (operator, 2026-12-18 22:41Z, receipt relay #985 comment 187979);
       # The control plane is not signed.
       - image: registry.chifor.me/relay/control-plane@sha256:497d9e743360480fecd303b18b4cdbeed0c18415a7e1f9e300a7874e444544bb
         workingDir: /app
