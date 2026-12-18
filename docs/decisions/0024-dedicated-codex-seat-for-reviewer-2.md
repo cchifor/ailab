@@ -1,8 +1,11 @@
 # ADR 0024 — reviewer-2 gets more Codex capacity; review volume is not cut to fit one seat
 
-> **SUPERSEDED FOR REVIEWS 2026-10-26.** reviewer-2 reviews through llm-router only (seat `r`,
-> `pool-codex`); seats a-c and their users are removed. Seat d survives only as the LiteLLM `chatgpt/`
+> **SUPERSEDED FOR REVIEWS 2026-10-26.** reviewer-2 reviews through llm-router only (seat `r`).
+> Seats a-c and their users are removed. Seat d survives only as the LiteLLM `chatgpt/`
 > login, owned and renewed by the `dsh_codex_publisher` role (ADR 0026 amendment, dsh.md).
+> The [2026-12-18 routing change](../runbooks/llm-router.md#reviewer-routes-2026-10-13)
+> selects `pool-codex` directly. Reviewbot asks for the latest Astra (`gpt-6.3-astra`),
+> then the latest Luna (`gpt-6-luna`) if Astra is unavailable.
 
 > **AMENDED 2026-09-16, same day, before any seat was bought.** This ADR originally decided on a
 > *dedicated* seat, reasoning that the reviewer was starved by sharing one with the AgentForge
@@ -61,11 +64,9 @@ The park path introduced between the two episodes works, and Episode B is the pr
 throughout, `NRestarts=0`, no operator action, full recovery. **The remaining problem is purely
 capacity.**
 
-**The limit is ACCOUNT-scoped, so no fallback can rescue it.** `reviewbot.py` states this at
-L697-698 and L968; `llm_fallback_model` is `""` for codex and the fallback block in `_run_llm()`
-lives in the claude branch only. A fallback model billed to the same seat shares a budget that is
-already gone — configuring one would reintroduce the doomed-fallback loop the parking logic exists
-to remove.
+**The September CLI limit applied to the entire account.** At the time Codex had an empty
+`llm_fallback_model` and only the Claude branch of `_run_llm()` supported fallback. Trying
+another model on the same exhausted login would have spent the same depleted budget.
 
 **The blast radius is estate-wide, not persona-local.** `merge_personas: [claude, codex]` on BOTH
 hosts, so a parked codex halts every automerge: during Episode B the *healthy* reviewer-1 logged

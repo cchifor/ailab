@@ -3,7 +3,8 @@
 The ordinary reviewer reads one PR diff and refuses excessive input. The optional
 complete-snapshot lane handles one large PR without opening a PR for each file group,
 increasing the model input limit or treating incomplete review as approval. It is
-**off by default**. This change does not enable it for Forge or deploy either reviewer.
+**off by default**. The reviewer group opts in `cchifor/forge`. For an existing deployment,
+see [Changing a model profile](#changing-a-model-profile).
 
 ## Evidence and boundaries
 
@@ -88,6 +89,37 @@ satisfy the new gate.
    reviews and the protected Forge quality result. Source completion, local tests or
    a ready handshake are not final acceptance. Let the reviewers own the normal merge.
 
+## Changing a model profile
+
+`review_chunk_adapter.policy()` hashes both profiles and the epoch. Changing the Codex
+profile to `[astra, luna]` changes the policy for **both** reviewers. Keep the existing
+nonempty `pr_reviewer_chunk_review_policy_epoch` and protocol version. Old receipts remain
+on disk but cannot count toward the new snapshot. The seat's `route` and `models` map
+are outside the hash. For a future map-only change, advance the epoch on both hosts if
+the change requires fresh receipts.
+
+1. Choose a quiet window before the daily converge. Check open, non-draft Forge PRs for
+   reviews still in progress. On **each** host inspect `/var/lib/reviewbot/state.sqlite`
+   read-only using this query.
+
+   ```sql
+   SELECT repo, pr, head_sha, state FROM jobs
+   WHERE state IN ('running', 'posting')
+      OR (repo = 'cchifor/forge' AND state IN ('queued', 'retry', 'quarantined'));
+   ```
+
+   Wait for both workers to be idle and for queued or retrying Forge work to finish.
+   The queue includes jobs between parts and jobs waiting for a peer. Investigate any
+   quarantined publication against Gitea before proceeding. Restarting during a chunk
+   POST can itself cause an ambiguous-publication quarantine.
+2. From `ansible/` converge both hosts together with `ansible-playbook reviewers.yml -t reviewbot`.
+   Keep the Forge opt-in. Confirm identical profiles and epoch in both `/etc/reviewbot/config.json`
+   files. Each host's local model settings must match its own profile.
+3. Reconciliation can requeue completed v2 jobs on still-open heads when the policy changes.
+   Expect fresh matching ready reviews, all parts and final integration under the new policy.
+   Confirm both final reviews before relying on the verdict. For a profile rollback, repeat
+   these checks and converge both hosts with the previous profile and matching host settings.
+
 ## Failure, recovery and rollback
 
 If base, head, target or policy changes, old parts cannot qualify the new snapshot.
@@ -108,7 +140,7 @@ audit; they are at most 32 MiB each plus bounded results, but repeated revised l
 accumulate. Monitor the state filesystem. Do not delete live or ambiguous-job receipts;
 any future retention tool must account for their jobs explicitly.
 
-Rollback removes the repository opt-in from both hosts and preserves the receipt
+Rolling back the entire lane removes the repository opt-in from both hosts and preserves the receipt
 database. V2 reviews have no legacy clean marker, so the old reviewer cannot inherit
 their approval verdict. A too-large PR returns to an explicit review-size refusal.
 Keep branch protection intact. Changing approval identities, bypassing protected status
