@@ -60,17 +60,21 @@ FIRST_COUNTS = json.loads(os.environ["CLONE_FIRST_COUNTS"]) if os.environ.get("C
 WS_FILES = {"app.db", "app.db-wal", "app.db-shm", "seats.toml", "router-key"}
 # Tables in which the hosted's own writes are expected, and what the refresh does with them: users, secrets,
 # secret_generation, model_plugins, page_access and settings (the judgement row, two operational fields) are carried;
-# scheduler_state is rebuilt by the scheduler; schema_migrations differ only in applied_at; the budget rows and the two
-# spend ledgers are derived by migrations 0027/0028 from agent_calls, and the source's (a superset) are kept. A hosted
-# write in any OTHER table stops the refresh: dropping it is an owner decision.
+# scheduler_state is rebuilt by the scheduler; schema_migrations differ only in applied_at; the two budget rows are
+# derived by migrations 0027/0028 and the source's are kept. The spend ledgers are NOT here: the workspace's rows must be
+# the source's, row for row (spend_writes adds the call coverage). A hosted write in any OTHER table stops the refresh:
+# dropping it is an owner decision.
 HOSTED_OWNED_OK = {"users", "secrets", "secret_generation", "scheduler_state", "settings", "schema_migrations",
-                   "model_plugins", "page_access", "api_budget", "token_budget", "api_spend", "token_spend"}
+                   "model_plugins", "page_access", "api_budget", "token_budget"}  # not the spend ledgers (codex r2)
 # The source's own bindings (its credentials, seats, runs in flight, guided connections and accounts): never copied.
 SOURCE_ONLY = ("secrets", "seat_parks", "run_lease", "scheduler_state", "workspace_connections", "connection_audit",
                "model_accounts", "pending_route_removals")
 # Carried whole from the workspace into the clone.
 CARRIED = ("users", "secrets", "model_plugins", "page_access")
 OPERATIONAL_CARRY = ("schedule_cron", "contributors_visibility")
+# Tables without a run column whose rows a run records: (the recording table, the key columns it shares). A source row
+# missing from the workspace and B counts as the hosted's deletion only if one of the first clone's runs used it.
+USED_BY_RUN = {"requirement_versions": ("run_requirement_status", ("req_key", "version_hash"))}
 # Must be empty in the workspace: a guided setup, connection or account would change its seat path (legacy seats file).
 TARGET_EMPTY = ("workspace_setup", "workspace_connections", "model_accounts", "pending_route_removals")
 # The only tables whose row counts the transformation may change.
@@ -539,6 +543,12 @@ def _window(values):
     return any(WINDOW_FROM < s <= BASE_TAKEN for s in (_ts(v) for v in values) if s)
 
 
+def _old(values):
+    """Every timestamp of the row is from before the first clone's snapshot (and it has one): it existed then."""
+    ts = [s for s in (_ts(v) for v in values) if s]
+    return bool(ts) and max(ts) <= WINDOW_FROM
+
+
 def _digest(values):
     return hashlib.sha256(repr(tuple(values)).encode()).digest()[:16]
 
@@ -553,16 +563,29 @@ def hosted_writes(H, S, B):
     against the source's and B's. Returns ({table: Counter}, [refusals]): a hosted write or deletion outside
     HOSTED_OWNED_OK is a refusal."""
     report, bad = {}, []
+    # the first clone's last run: a row that references a later run cannot have been in it, whatever its timestamps
+    # (commit times are timestamps too)
+    run_max = B.execute("select coalesce(max(id), 0) from runs").fetchone()[0]
     for t in tables(H):
         info = H.execute(f"pragma table_info({qi(t)})").fetchall()
         cols = [r[1] for r in info]
         pk = [r[1] for r in sorted(info, key=lambda r: r[5]) if r[5] > 0]
         cnt, n = Counter(), len(pk)
         sel = ",".join(qi(x) for x in pk + cols)
+        run_cols = [cols.index(r[3]) for r in H.execute(f"pragma foreign_key_list({qi(t)})") if r[2] == "runs"]
+
+        def is_old(row):
+            return _old(row) and not any(isinstance(row[i], int) and row[i] > run_max for i in run_cols)
         if n:
-            def keyed(c):
-                return {r[:n]: _digest(r[n:]) for r in c.execute(f"select {sel} from {qi(t)}")}
-            sk, bk = keyed(S), keyed(B)
+            def keyed(c, old=None):
+                out = {}
+                for r in c.execute(f"select {sel} from {qi(t)}"):
+                    out[r[:n]] = _digest(r[n:])
+                    if old is not None and is_old(r[n:]):
+                        old.add(r[:n])
+                return out
+            s_old = set()
+            sk, bk = keyed(S, s_old), keyed(B)
             seen = set()
             for r in H.execute(f"select {sel} from {qi(t)}"):
                 k, row = r[:n], r[n:]
@@ -577,17 +600,29 @@ def hosted_writes(H, S, B):
                 else:
                     cnt["hosted write"] += 1
             cnt["hosted deletion"] += sum(1 for k in bk if k not in seen and k in sk)
+            # a source row that neither the workspace nor B has, though all its timestamps predate the first clone's
+            # snapshot: it was in the first clone unless the source wrote it later with old timestamps. Ambiguous.
+            missing = [k for k in s_old if k not in seen and k not in bk]
+            if missing and t in USED_BY_RUN:  # no run column: in the first clone only if one of its runs used the row
+                ref, kc = USED_BY_RUN[t]
+                used = set(S.execute(f"select distinct {','.join(qi(x) for x in kc)} from {qi(ref)} where run_id <= ?",
+                                     (run_max,)))
+                missing = [k for k in missing if k in used]
+            cnt["old source row missing"] += len(missing)
         else:
-            def multi(c, win=None):
+            def multi(c, win=None, old=None):
                 m = Counter()
                 for r in c.execute(f"select {sel} from {qi(t)}"):
                     d = _digest(r)
                     m[d] += 1
                     if win is not None and _window(r):
                         win.add(d)
+                    if old is not None and is_old(r):
+                        old.add(d)
                 return m
-            win = set()
-            hm, sm, bm = multi(H, win), multi(S), multi(B)
+            win, s_old = set(), set()
+            hm, sm, bm = multi(H, win), multi(S, old=s_old), multi(B)
+            cnt["old source row missing"] += sum(sm[d] for d in s_old if d not in hm and d not in bm)
             for d in set(hm) | set(bm):
                 h, s, b = hm[d], sm[d], bm[d]
                 if h == s:
@@ -602,6 +637,8 @@ def hosted_writes(H, S, B):
         report[t] = cnt
         if t not in HOSTED_OWNED_OK:
             own = cnt["hosted write"] + cnt["hosted window write"] + cnt["hosted deletion"]
+            if t not in SOURCE_ONLY:  # the clone does not keep the source's rows there: nothing comes back
+                own += cnt["old source row missing"]
             own and bad.append(f"{t}: {own}")
     return report, bad
 
@@ -610,15 +647,22 @@ def settings_writes(H, S, B):
     """HOSTED_OWNED_OK covers the settings ROWS; their fields are checked here, on the effective settings (missing
     fields filled with the defaults, as the app reads them). Every judgement field is carried (the row is). Of the
     other classes only OPERATIONAL_CARRY is carried: a field the workspace changed since B, to a value that is not the
-    source's, would be lost. Returns the refusals (class.field names)."""
+    source's, would be lost. If B's row of a class was itself saved in the window (a timestamp after the first clone's
+    snapshot), B's own values may be the hosted's too: then any non-carried field that differs from the source's is
+    refused. Returns the refusals (class.field names)."""
     import dataclasses
     from specpulse import config
     eff = [config.load_settings(c) for c in (H, S, B)]
+    cols = [r[1] for r in B.execute("pragma table_info(settings)")]
+    b_window = {r[cols.index("class")] for r in B.execute(f"select {','.join(qi(x) for x in cols)} from settings")
+                if _window(r)}
     bad = []
     for cls in sorted(SETTINGS_CLASSES - {"judgement"}):
         h, s, b = (dataclasses.asdict(getattr(e, cls)) for e in eff)
         for f in sorted(h):
-            if not (cls == "operational" and f in OPERATIONAL_CARRY) and h[f] != b.get(f) and h[f] != s.get(f):
+            if cls == "operational" and f in OPERATIONAL_CARRY or h[f] == s.get(f):
+                continue
+            if h[f] != b.get(f) or cls in b_window:
                 bad.append(f"{cls}.{f}")
     return bad
 
@@ -729,10 +773,12 @@ def cmd_precheck(stage, want):
     errors and refuse(f"settings validation: {len(errors)} error(s)")
     settings_report(c, carry)
     t0 = time.monotonic()
-    needles = source_names(c)
-    hits = logical_hits(c, needles, skip=SOURCE_ONLY) if needles else 0
-    hits and refuse(f"the source's binding or account name is in {hits} value(s) the clone keeps")
-    print(f"source binding/account names outside the cleared tables: 0 of {len(needles)} ({time.monotonic() - t0:.0f} s)")
+    bindings, names = source_names(c)
+    needles = bindings + names + source_values(c)
+    hits = logical_hits(c, needles, skip=SOURCE_ONLY + ("users",)) if needles else 0
+    hits and refuse(f"a source binding, account name, password hash or ciphertext is in {hits} value(s) the clone keeps")
+    print(f"source bindings, account names, password hashes and ciphertexts outside the cleared tables: 0 hits for "
+          f"{len(needles)} needles, stored or inflated ({time.monotonic() - t0:.0f} s)")
     b = ro(make_base(stage), immutable=True)
     print("base migrated:", migrations(b)[-1], "| first-clone counts", first_counts(b))
     t = ro(WS / "app.db")
@@ -762,11 +808,19 @@ def source_bindings(c):
 
 
 def source_names(c):
-    """The source's guided connection bindings and account secret names (not secrets, but the source's own), as
-    needles; short ones are not usable needles and are left to the table clearing."""
-    v = [r[0] for r in c.execute("select binding from workspace_connections")]
-    v += [r[0] for r in c.execute("select secret_name from model_accounts")]
-    return [x.encode() for x in v if isinstance(x, str) and len(x) >= MIN_SECRET]
+    """The source's guided connection bindings and its account secret names (not secrets, but the source's own), as
+    needles: (bindings, secret names). Short ones are not usable needles and are left to the table clearing."""
+    def usable(sql):
+        return [x.encode() for (x,) in c.execute(sql) if isinstance(x, str) and len(x) >= MIN_SECRET]
+    return usable("select binding from workspace_connections"), usable("select secret_name from model_accounts")
+
+
+def source_values(c):
+    """The source's password hashes and stored ciphertexts, as needles (the plaintexts are scan's)."""
+    v = [r[0] for r in c.execute("select password_hash from users where length(password_hash) > 0")]
+    v += [r[0] for r in c.execute("select ciphertext from secrets")]
+    v = [bytes(x) if isinstance(x, (bytes, memoryview)) else str(x).encode() for x in v]
+    return [x for x in v if len(x) >= MIN_SECRET]
 
 
 def settings_report(c, carry):
@@ -829,7 +883,8 @@ def cmd_sanitize(staged, sanitized, manifest, want):
     carried_names = {r[0] for r in carry["secrets"][1]}
     # the source's guided connection binding and account secret names (precheck scanned them logically on the staged
     # copy outside the cleared tables); a name the workspace carries itself is not the source's
-    gone += [x for x in source_names(S) if x.decode() not in carried_names]
+    bindings, names = source_names(S)
+    gone += bindings + [x for x in names if x.decode() not in carried_names]
     before = counts(S)
     S.execute("begin immediate")
     try:

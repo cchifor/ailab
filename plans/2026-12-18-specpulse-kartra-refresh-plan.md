@@ -68,8 +68,18 @@ It refuses on any hosted write the refresh would drop.
     hosted's;
   - B must still hold the first clone's recorded counts: 23 runs, 11,453 requirements and 313,580 CI cases.
 
+  - (codex round 2) a source row that neither the workspace nor B has is counted as a deletion when all its timestamps
+    predate that snapshot. Two kinds of row are excluded: a row that references a run after the first clone's last
+    (23), and a `requirement_versions` row that none of runs 1 to 23 used. Commit times are timestamps too. Without
+    these two exclusions the real data showed 2,917 rows from runs 24 to 29; with them it shows none;
+  - (codex round 2) if B's own settings row of a class was saved in the window, every non-carried field of that class
+    that differs from the source's is refused.
+
   An edit in that window that kept every timestamp and every count cannot be seen. Only the founder could sign in then:
   the next member arrived 12-15 11:58Z. No copy of the installed first clone is left to compare with.
+- (codex round 2) The spend ledgers are not in `HOSTED_OWNED_OK`: the workspace's rows must be the source's, row for row.
+- (codex round 2) precheck's logical scan also covers the source's password hashes and ciphertexts, outside `users` and
+  the cleared tables.
 - **Refused for the source:** a guided setup row, a monthly API limit or a token ceiling.
 - **The source's names.** precheck scans the staged copy logically (stored or zlib-inflated values, overflow pages
   included) for the source's connection binding and account secret name. The scan skips only the tables that are
