@@ -26,7 +26,8 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 SNI = {}
 REPLY_SENTINELS = ["SENTINEL-LOC-4b1d", "SENTINEL-STATE-8e2f", "SENTINEL-SETCOOKIE-6a0c"]
-REPLIES = {"oauth": (303, [("Location", f"https://app.example/auth/ready?code={REPLY_SENTINELS[0]}"
+REPLIES = {**{str(n): (n, []) for n in (502, 503, 504)},
+           "oauth": (303, [("Location", f"https://app.example/auth/ready?code={REPLY_SENTINELS[0]}"
                                         f"&state={REPLY_SENTINELS[1]}"),
                            ("Set-Cookie", f"sp_session={REPLY_SENTINELS[2]}; Path=/; Secure; HttpOnly")]),
            # an upstream's own cache policy: the proxy must pass it unchanged
@@ -45,7 +46,19 @@ class Echo(BaseHTTPRequestHandler):
         body = json.dumps({"method": self.command, "target": self.path, "sni": sni,
                            "headers": [[k, v] for k, v in self.headers.items()],
                            "body": received.decode(errors="replace")}).encode()
-        status, extra = REPLIES.get(self.headers.get("X-Test-Reply"), (200, []))
+        reply = self.headers.get("X-Test-Reply")
+        if reply == "reset":
+            self.close_connection = True
+            return
+        if reply == "interrupt":
+            self.send_response(200)
+            self.send_header("Content-Length", "65536")
+            self.end_headers()
+            self.wfile.write(b"x" * 32768)
+            self.wfile.flush()
+            self.close_connection = True
+            return
+        status, extra = REPLIES.get(reply, (200, []))
         SEQ[0] += 1
         self.send_response(status)
         for k, v in extra:

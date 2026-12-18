@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>SpecPulse is down for scheduled maintenance</title>
+<style>
+:root { --bg: #f6f7fb; --surface: #fff; --edge: #e3e6ee; --ink: #171d30; --sub: #475168; --accent: #6744df }
+@media (prefers-color-scheme: dark) {
+  :root { --bg: #101320; --surface: #1a2030; --edge: #333a50; --ink: #fafaff; --sub: #d0d5e6; --accent: #b4a1ff }
+}
+body { margin: 0; min-height: 100vh; display: grid; place-items: center; color: var(--ink);
+  background: radial-gradient(ellipse at 18% 68%, #8868ff12, transparent 56%), var(--bg);
+  font: 1rem/1.6 system-ui, sans-serif }
+main { margin: 18px; max-width: 32rem; padding: clamp(22px, 5vw, 48px); background: var(--surface);
+  border: 1px solid var(--edge); border-radius: 22px; box-shadow: 0 16px 48px #18144109 }
+header { display: flex; align-items: center; gap: 10px; font-size: 21px; font-weight: 700; letter-spacing: -.8px }
+svg { background: linear-gradient(135deg, #a488ff, #6243f4); border-radius: 30%; stroke: white;
+  stroke-width: 3; fill: none; stroke-linejoin: round; stroke-linecap: round }
+h1 { margin: 1em 0 .45em; font-size: clamp(1.55rem, 4vw, 2.25rem); letter-spacing: -.04em;
+  line-height: 1.16; text-wrap: balance; overflow-wrap: anywhere }
+p { margin: 0; color: var(--sub) }
+section { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--edge); font-size: .92rem }
+section p + p { margin-top: 10px }
+strong { color: var(--accent) }
+</style>
+</head>
+<body>
+<main>
+<header><svg width="35" height="35" viewBox="0 0 40 40" aria-hidden="true">
+  <path d="M5.5 21h7L17 9l6 22 4.5-13 2 3h5"></path>
+</svg>SpecPulse</header>
+<h1>SpecPulse is down for scheduled maintenance</h1>
+<p>Please try again in a minute.</p>
+<section>
+  <p><strong>If you were saving something,</strong> check whether it was saved before you try again.</p>
+  <p><strong>If you were signing in,</strong> open SpecPulse again and sign in.</p>
+</section>
+</main>
+</body>
+</html>

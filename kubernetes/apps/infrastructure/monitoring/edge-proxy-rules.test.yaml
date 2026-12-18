@@ -81,11 +81,13 @@ tests:
   - interval: 1m
     name: a listener failing a third of its requests pages; a quiet failing listener and a healthy one do not
     input_series:
-      # direct: 60 requests/min, 20 of them 502
+      # direct: 60 requests/min, 10 handled proxy errors (counted as 502) plus 10 maintenance/app 503s
       - series: 'caddy_http_request_duration_seconds_count{job="edge-proxy",code="200",server="direct"}'
         values: "0+40x40"
       - series: 'caddy_http_request_duration_seconds_count{job="edge-proxy",code="502",server="direct"}'
-        values: "0+20x40"
+        values: "0+10x40"
+      - series: 'caddy_http_request_duration_seconds_count{job="edge-proxy",code="503",server="direct"}'
+        values: "0+10x40"
       # tunnel: 100 % failing but 1 request per 10 minutes: below the volume gate
       - series: 'caddy_http_request_duration_seconds_count{job="edge-proxy",code="502",server="tunnel"}'
         values: "0+0.1x40"
@@ -103,7 +105,7 @@ tests:
               summary: "edge listener direct: over 20 % of requests fail with 5xx"
               description: >-
                 More than a fifth of the requests through the edge proxy's direct listener
-                have answered 5xx for 15m (502 = backend unreachable or Authelia down). Gated on at least
+                have answered 5xx for 15m (502/503: backend unreachable, maintenance, Authelia down or an app 503). Gated on at least
                 20 requests per 10m. The access log names the hosts.
 
   - interval: 1m

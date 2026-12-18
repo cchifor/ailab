@@ -95,6 +95,185 @@
 	}
 }
 
+(policy_maintenance) {
+	header Content-Security-Policy "default-src 'none'; style-src 'sha256-p9XH4u9dtTpgHM6LmXS3WjmsOdLzZ8A9sQIiEGpmtlA='; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+}
+(sp_maintenance) {
+	header Content-Type "text/html; charset=utf-8"
+	respond 503 {
+		body <<PAGE
+	<!doctype html>
+	<html lang="en">
+	<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>SpecPulse is down for scheduled maintenance</title>
+	<style>
+	:root { --bg: #f6f7fb; --surface: #fff; --edge: #e3e6ee; --ink: #171d30; --sub: #475168; --accent: #6744df }
+	@media (prefers-color-scheme: dark) {
+	  :root { --bg: #101320; --surface: #1a2030; --edge: #333a50; --ink: #fafaff; --sub: #d0d5e6; --accent: #b4a1ff }
+	}
+	body { margin: 0; min-height: 100vh; display: grid; place-items: center; color: var(--ink);
+	  background: radial-gradient(ellipse at 18% 68%, #8868ff12, transparent 56%), var(--bg);
+	  font: 1rem/1.6 system-ui, sans-serif }
+	main { margin: 18px; max-width: 32rem; padding: clamp(22px, 5vw, 48px); background: var(--surface);
+	  border: 1px solid var(--edge); border-radius: 22px; box-shadow: 0 16px 48px #18144109 }
+	header { display: flex; align-items: center; gap: 10px; font-size: 21px; font-weight: 700; letter-spacing: -.8px }
+	svg { background: linear-gradient(135deg, #a488ff, #6243f4); border-radius: 30%; stroke: white;
+	  stroke-width: 3; fill: none; stroke-linejoin: round; stroke-linecap: round }
+	h1 { margin: 1em 0 .45em; font-size: clamp(1.55rem, 4vw, 2.25rem); letter-spacing: -.04em;
+	  line-height: 1.16; text-wrap: balance; overflow-wrap: anywhere }
+	p { margin: 0; color: var(--sub) }
+	section { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--edge); font-size: .92rem }
+	section p + p { margin-top: 10px }
+	strong { color: var(--accent) }
+	</style>
+	</head>
+	<body>
+	<main>
+	<header><svg width="35" height="35" viewBox="0 0 40 40" aria-hidden="true">
+	  <path d="M5.5 21h7L17 9l6 22 4.5-13 2 3h5"></path>
+	</svg>SpecPulse</header>
+	<h1>SpecPulse is down for scheduled maintenance</h1>
+	<p>Please try again in a minute.</p>
+	<section>
+	  <p><strong>If you were saving something,</strong> check whether it was saved before you try again.</p>
+	  <p><strong>If you were signing in,</strong> open SpecPulse again and sign in.</p>
+	</section>
+	</main>
+	</body>
+	</html>
+
+	PAGE
+	}
+}
+
+(policy_unavailable) {
+	header Content-Security-Policy "default-src 'none'; style-src 'sha256-p9XH4u9dtTpgHM6LmXS3WjmsOdLzZ8A9sQIiEGpmtlA='; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+}
+(sp_unavailable) {
+	header Content-Type "text/html; charset=utf-8"
+	respond 503 {
+		body <<PAGE
+	<!doctype html>
+	<html lang="en">
+	<head>
+	<meta charset="utf-8">
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<title>SpecPulse is temporarily unavailable</title>
+	<style>
+	:root { --bg: #f6f7fb; --surface: #fff; --edge: #e3e6ee; --ink: #171d30; --sub: #475168; --accent: #6744df }
+	@media (prefers-color-scheme: dark) {
+	  :root { --bg: #101320; --surface: #1a2030; --edge: #333a50; --ink: #fafaff; --sub: #d0d5e6; --accent: #b4a1ff }
+	}
+	body { margin: 0; min-height: 100vh; display: grid; place-items: center; color: var(--ink);
+	  background: radial-gradient(ellipse at 18% 68%, #8868ff12, transparent 56%), var(--bg);
+	  font: 1rem/1.6 system-ui, sans-serif }
+	main { margin: 18px; max-width: 32rem; padding: clamp(22px, 5vw, 48px); background: var(--surface);
+	  border: 1px solid var(--edge); border-radius: 22px; box-shadow: 0 16px 48px #18144109 }
+	header { display: flex; align-items: center; gap: 10px; font-size: 21px; font-weight: 700; letter-spacing: -.8px }
+	svg { background: linear-gradient(135deg, #a488ff, #6243f4); border-radius: 30%; stroke: white;
+	  stroke-width: 3; fill: none; stroke-linejoin: round; stroke-linecap: round }
+	h1 { margin: 1em 0 .45em; font-size: clamp(1.55rem, 4vw, 2.25rem); letter-spacing: -.04em;
+	  line-height: 1.16; text-wrap: balance; overflow-wrap: anywhere }
+	p { margin: 0; color: var(--sub) }
+	section { margin-top: 24px; padding-top: 20px; border-top: 1px solid var(--edge); font-size: .92rem }
+	section p + p { margin-top: 10px }
+	strong { color: var(--accent) }
+	</style>
+	</head>
+	<body>
+	<main>
+	<header><svg width="35" height="35" viewBox="0 0 40 40" aria-hidden="true">
+	  <path d="M5.5 21h7L17 9l6 22 4.5-13 2 3h5"></path>
+	</svg>SpecPulse</header>
+	<h1>SpecPulse is temporarily unavailable</h1>
+	<p>Please try again in a minute.</p>
+	<section>
+	  <p><strong>If you were saving something,</strong> check whether it was saved before you try again.</p>
+	  <p><strong>If you were signing in,</strong> open SpecPulse again and sign in.</p>
+	</section>
+	</main>
+	</body>
+	</html>
+
+	PAGE
+	}
+}
+
+(outage_specpulse) {
+	import policy_unavailable
+	header -Server
+	header Retry-After 60
+	header Cache-Control no-store
+	header X-Content-Type-Options nosniff
+	header Referrer-Policy no-referrer
+	route @document_specpulse {
+		header @sp_refresh Refresh 60
+		import sp_unavailable
+	}
+	header Content-Type application/json
+	respond `{"error": "busy"}` 503
+}
+
+(planned_specpulse_ai) {
+	import policy_maintenance
+	header -Server
+	header Retry-After 60
+	header Cache-Control no-store
+	header X-Content-Type-Options nosniff
+	header Referrer-Policy no-referrer
+	route @document_specpulse_ai {
+		header @sp_refresh Refresh 60
+		import sp_maintenance
+	}
+	header Content-Type application/json
+	respond `{"error": "busy"}` 503
+}
+
+(outage_specpulse_ai) {
+	import policy_unavailable
+	header -Server
+	header Retry-After 60
+	header Cache-Control no-store
+	header X-Content-Type-Options nosniff
+	header Referrer-Policy no-referrer
+	route @document_specpulse_ai {
+		header @sp_refresh Refresh 60
+		import sp_unavailable
+	}
+	header Content-Type application/json
+	respond `{"error": "busy"}` 503
+}
+
+(planned_specpulse_ai_auth) {
+	import policy_maintenance
+	header -Server
+	header Retry-After 60
+	header Cache-Control no-store
+	header X-Content-Type-Options nosniff
+	header Referrer-Policy no-referrer
+	route @document_specpulse_ai_auth {
+		import sp_maintenance
+	}
+	header Content-Type application/json
+	respond `{"error": "temporarily_unavailable"}` 503
+}
+
+(outage_specpulse_ai_auth) {
+	import policy_unavailable
+	header -Server
+	header Retry-After 60
+	header Cache-Control no-store
+	header X-Content-Type-Options nosniff
+	header Referrer-Policy no-referrer
+	route @document_specpulse_ai_auth {
+		import sp_unavailable
+	}
+	header Content-Type application/json
+	respond `{"error": "temporarily_unavailable"}` 503
+}
+
 # The base pair's names: cert-reloader.sh loads a new base pair only if it covers every one.
 # base-names: alertmanager.chifor.me api.chifor.me chat.chifor.me dsh.chifor.me dw1.chifor.me dw2.chifor.me dw3.chifor.me dw4.chifor.me edge-canary.chifor.me git.chifor.me grafana.chifor.me home.chifor.me hubble.chifor.me id.chifor.me k8s.chifor.me muse.chifor.me ntfy.chifor.me openbao.chifor.me pi.chifor.me prometheus.chifor.me proxmox.chifor.me qnap.chifor.me relay.chifor.me router.chifor.me search.chifor.me specpulse.chifor.me sso.chifor.me status.chifor.me trueswarm.chifor.me vault.chifor.me
 https://:8443 {
@@ -142,6 +321,23 @@ https://:8443 {
 	@rp_vault_0_not_admin {
 		path_regexp `(?i)^/+admin(/|$)`
 		not remote_ip 192.168.0.38/32 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24
+	}
+	@sp_refresh {
+		method GET HEAD
+		not path /auth/*
+	}
+	@document_specpulse {
+		header_regexp Accept `(?i)^(?:(?:[^,\x22]|"(?:[^"\\]|\\.)*")*,)*\s*text/html\s*(?:;\s*(?:(?:[a-pr-z0-9_-][a-z0-9_-]*|q[a-z0-9_-]+)\s*=\s*(?:"(?:[^"\\]|\\.)*"|[^,;\x22]+)|q\s*=\s*(?:1(?:\.0{0,3})?|0\.(?:[1-9][0-9]{0,2}|0[1-9][0-9]?|00[1-9])))\s*)*(?:,|$)`
+		not header X-SpecPulse-Navigate *
+		not path /api /api/* /static/* /runs/live
+	}
+	handle_errors 502 503 504 {
+		route {
+			log_append upstream_error {err.status_code}
+			route @h_specpulse {
+				import outage_specpulse
+			}
+		}
 	}
 	route {
 		request_header -Forwarded
@@ -517,6 +713,62 @@ http://:8080 {
 		path_regexp `(?i)^/+admin(/|$)`
 		not remote_ip 192.168.0.38/32 192.168.0.53/32 192.168.0.54/31 192.168.0.56/29 192.168.0.64/26 192.168.0.128/25 192.168.1.0/24 192.168.50.0/24 192.168.99.0/24
 	}
+	@sp_refresh {
+		method GET HEAD
+		not path /auth/*
+	}
+	@document_specpulse_ai {
+		header_regexp Accept `(?i)^(?:(?:[^,\x22]|"(?:[^"\\]|\\.)*")*,)*\s*text/html\s*(?:;\s*(?:(?:[a-pr-z0-9_-][a-z0-9_-]*|q[a-z0-9_-]+)\s*=\s*(?:"(?:[^"\\]|\\.)*"|[^,;\x22]+)|q\s*=\s*(?:1(?:\.0{0,3})?|0\.(?:[1-9][0-9]{0,2}|0[1-9][0-9]?|00[1-9])))\s*)*(?:,|$)`
+		not header X-SpecPulse-Navigate *
+		not path /api /api/* /static/* /runs/live
+	}
+	@window_specpulse_ai {
+		file {
+			root /etc/edge-maintenance
+			try_files specpulse-ai
+		}
+	}
+	@marker_specpulse_ai {
+		file {
+			root /etc/edge-maintenance
+			try_files specpulse-ai
+		}
+	}
+	@document_specpulse_ai_auth {
+		header_regexp Accept `(?i)^(?:(?:[^,\x22]|"(?:[^"\\]|\\.)*")*,)*\s*text/html\s*(?:;\s*(?:(?:[a-pr-z0-9_-][a-z0-9_-]*|q[a-z0-9_-]+)\s*=\s*(?:"(?:[^"\\]|\\.)*"|[^,;\x22]+)|q\s*=\s*(?:1(?:\.0{0,3})?|0\.(?:[1-9][0-9]{0,2}|0[1-9][0-9]?|00[1-9])))\s*)*(?:,|$)`
+		not header X-SpecPulse-Navigate *
+		not path /api /api/* /static/* /runs/live
+		not path */.well-known/openid-configuration */token */certs */userinfo
+	}
+	@window_specpulse_ai_auth {
+		file {
+			root /etc/edge-maintenance
+			try_files specpulse-ai-auth
+		}
+	}
+	@marker_specpulse_ai_auth {
+		file {
+			root /etc/edge-maintenance
+			try_files specpulse-ai-auth
+		}
+	}
+	handle_errors 502 503 504 {
+		route {
+			log_append upstream_error {err.status_code}
+			route @h_specpulse_ai {
+				route @marker_specpulse_ai {
+					import planned_specpulse_ai
+				}
+				import outage_specpulse_ai
+			}
+			route @h_specpulse_ai_auth {
+				route @marker_specpulse_ai_auth {
+					import planned_specpulse_ai_auth
+				}
+				import outage_specpulse_ai_auth
+			}
+		}
+	}
 	@unknown_host not host alertmanager.chifor.me api.chifor.me chat.chifor.me dsh.chifor.me dw1.chifor.me dw2.chifor.me dw3.chifor.me dw4.chifor.me edge-canary.chifor.me git.chifor.me grafana.chifor.me home.chifor.me hubble.chifor.me id.chifor.me k8s.chifor.me muse.chifor.me ntfy.chifor.me openbao.chifor.me pi.chifor.me prometheus.chifor.me proxmox.chifor.me qnap.chifor.me relay.chifor.me router.chifor.me search.chifor.me specpulse.ai auth.specpulse.ai sso.chifor.me status.chifor.me trueswarm.chifor.me vault.chifor.me
 	@cf_client_bad expression `{client_ip} == {remote_host}`
 	@cf_client_shape not vars_regexp {http.request.header.CF-Connecting-IP} `^(([0-9]{1,3}\.){3}[0-9]{1,3}|[0-9A-Fa-f]*:[0-9A-Fa-f]*:[0-9A-Fa-f:.]*)$`
@@ -773,6 +1025,9 @@ http://:8080 {
 					respond 404
 				}
 				handle {
+					route @window_specpulse_ai {
+						import planned_specpulse_ai
+					}
 					reverse_proxy http://specpulse-hosted.specpulse-hosted.svc.cluster.local:8000 {
 						import edge_upstream
 						header_up X-Forwarded-Port 443
@@ -785,42 +1040,63 @@ http://:8080 {
 				header >Cache-Control "no-store"
 				respond @uri_unsafe 404
 				handle @rt_specpulse_ai_auth_0 {
+					route @window_specpulse_ai_auth {
+						import planned_specpulse_ai_auth
+					}
 					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
 						import edge_upstream
 						header_up X-Forwarded-Port 443
 					}
 				}
 				handle @rt_specpulse_ai_auth_1 {
+					route @window_specpulse_ai_auth {
+						import planned_specpulse_ai_auth
+					}
 					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
 						import edge_upstream
 						header_up X-Forwarded-Port 443
 					}
 				}
 				handle @rt_specpulse_ai_auth_2 {
+					route @window_specpulse_ai_auth {
+						import planned_specpulse_ai_auth
+					}
 					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
 						import edge_upstream
 						header_up X-Forwarded-Port 443
 					}
 				}
 				handle @rt_specpulse_ai_auth_3 {
+					route @window_specpulse_ai_auth {
+						import planned_specpulse_ai_auth
+					}
 					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
 						import edge_upstream
 						header_up X-Forwarded-Port 443
 					}
 				}
 				handle @rt_specpulse_ai_auth_4 {
+					route @window_specpulse_ai_auth {
+						import planned_specpulse_ai_auth
+					}
 					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
 						import edge_upstream
 						header_up X-Forwarded-Port 443
 					}
 				}
 				handle @rt_specpulse_ai_auth_5 {
+					route @window_specpulse_ai_auth {
+						import planned_specpulse_ai_auth
+					}
 					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
 						import edge_upstream
 						header_up X-Forwarded-Port 443
 					}
 				}
 				handle @rt_specpulse_ai_auth_6 {
+					route @window_specpulse_ai_auth {
+						import planned_specpulse_ai_auth
+					}
 					reverse_proxy http://identity.specpulse-hosted.svc.cluster.local:8080 {
 						import edge_upstream
 						header_up X-Forwarded-Port 443

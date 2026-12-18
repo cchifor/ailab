@@ -385,6 +385,7 @@ hosts:
   # resolve them, not an access boundary: both hosts authenticate every request themselves. Tunnel-only by name
   # (render.py TUNNEL_ONLY). Unrelated to `specpulse` (specpulse.chifor.me), the older private deployment.
   specpulse-ai:
+    unavailable_page: specpulse
     zone: specpulse.ai
     name: "@"
     exposure: public
@@ -404,6 +405,7 @@ hosts:
       - { path: /, status: 303, location_contains: /login } # anonymous / redirects to the sign-in page
       - { path: /healthz, status: 404 }
   specpulse-ai-auth:
+    unavailable_page: specpulse
     zone: specpulse.ai
     name: auth
     exposure: public
@@ -436,6 +438,7 @@ hosts:
 
   # ---- private (LAN admin tier and the owner's VM only), the application's own login ----------
   specpulse:
+    unavailable_page: specpulse
     exposure: private
     auth: native # specpulse's own login (owner decision 2026-11-26: private, the app's login, no Authelia)
     access_gated: false

@@ -422,6 +422,16 @@ data:
           - type: ntfy
             description: Loki is down - log ingestion and log-based investigation are unavailable
       # --- Infrastructure ---
+      # Public DNS and Cloudflare. No host alias or cluster bypass. Planned windows page too.
+      - name: SpecPulse
+        group: Infrastructure
+        url: https://specpulse.ai/login
+        interval: 30s
+        client:
+          ignore-redirect: true
+        conditions:
+          - "[STATUS] == 200"
+          - "[IP] != 192.168.0.51" # fail on the private edge VIP even if the LAN login works
       - name: Authelia (SSO)
         group: Infrastructure
         url: http://authelia.auth.svc.cluster.local:9091/api/health

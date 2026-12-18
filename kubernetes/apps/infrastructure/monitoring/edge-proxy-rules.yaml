@@ -83,7 +83,7 @@ spec:
             summary: "edge listener {{ $labels.server }}: over 20 % of requests fail with 5xx"
             description: >-
               More than a fifth of the requests through the edge proxy's {{ $labels.server }} listener
-              have answered 5xx for 15m (502 = backend unreachable or Authelia down). Gated on at least
+              have answered 5xx for 15m (502/503: backend unreachable, maintenance, Authelia down or an app 503). Gated on at least
               20 requests per 10m. The access log names the hosts.
         - alert: EdgeCertReloadFailing
           expr: >-
