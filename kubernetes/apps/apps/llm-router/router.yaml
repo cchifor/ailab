@@ -151,11 +151,12 @@ spec:
           # llm-router main 6b77f83 (deploy 12) adds eight merges to c0ba2db. After a Claude subscription stalls,
           # #308 can refresh its limits in the background. One automatic probe per pod runs outside maxRunning
           # with a 20 s deadline. Weekly Status reads stay on the journal (ROUTER_STATS_READ_MODE unset).
-          # Deploy 12 changed no saved settings and left ROUTER_SESSION_KEY unset. #2437 adds the optional reference below.
-          # #284's Claude catalogue, CLI profiles and canary stay off here, as in deploy 8: the saved claudeVersion stays
-          # 2.1.283, and this deployment sets neither ROUTER_CLAUDE_CLI_CANARY nor ROUTER_CLAUDE_MODEL_ALIASES. Setting
-          # either one, or saving claudeVersion 2.1.321, switches the seats it names (the last two: every Claude seat) to the
-          # exact-model mode, which has never run here: that is a change of its own, with its own staging.
+          # Deploy 12 changed no saved settings; #2437 adds the optional ROUTER_SESSION_KEY reference below.
+          # The Claude CLI version comes solely from the saved subscription-login claudeVersion (expected 2.1.321 on
+          # every seat since plan step 6, owner decision 2026-12-18, after the claude-4 canary of ailab #2459). This
+          # deployment sets no ROUTER_CLAUDE_CLI_CANARY and no ROUTER_CLAUDE_MODEL_ALIASES. Way back: save
+          # claudeVersion 2.1.283 and restart; to return to the claude-4 canary only, save 2.1.283 AND restore the
+          # binding (the binding alone leaves every seat on the 2.1.321 pin). relay-router-claude-canary-20261218.md, "Step 6".
           # #252 is still dormant here: its plugin loads only when WORKSPACE_SUBSCRIPTIONS_VERIFY_KEY is set, and this
           # deployment sets neither of its two variables. Setting it, directly or through a new envFrom, ACTIVATES a plugin
           # that has never been staged or rolled here: that is an owner decision with its own runbook (llm-router ADR 0006),
