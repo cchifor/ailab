@@ -1,9 +1,8 @@
-# Draft rollout for the consolidated Forge bounded-review lane.
-# Merging this reviewed PR records the opt-in; activation is a separate operator step that
-# converges both reviewer hosts after human examination. The no-automerge label protects this PR
-# until that review is complete.
+# Shared Forge bounded-review settings. Converge both hosts together after owner review.
 pr_reviewer_chunk_review_repos:
   - cchifor/forge
+# policy() hashes both profiles as well as this epoch. A profile edit already invalidates
+# both hosts' receipts. See docs/runbooks/bounded-pr-reviews.md before converging.
 pr_reviewer_chunk_review_policy_epoch: forge-304-20261011T230723Z
 pr_reviewer_chunk_review_profiles:
   claude:
@@ -14,11 +13,10 @@ pr_reviewer_chunk_review_profiles:
     # Fable or Opus only - no sonnet rung (owner, 2026-10-26); must equal reviewer-1's
     # pr_reviewer_llm_models or review_chunk_adapter.policy() refuses the lane.
     llm_models: [fable, opus]
-  # Empty llm_models and fallback intentionally select the role's legacy single-pin mode:
-  # llm_model is the primary pin and an empty fallback means no secondary model.
+  # Match reviewer-2's tiers. The seat maps them to the concrete router model IDs.
   codex:
     llm_kind: codex
-    llm_model: gpt-6.3-astra
-    llm_fallback_model: ""
+    llm_model: astra
+    llm_fallback_model: luna
     llm_effort: medium
-    llm_models: []
+    llm_models: [astra, luna]

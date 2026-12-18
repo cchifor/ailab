@@ -189,8 +189,8 @@ model (and its rollback route `fallback-codex` lists it), and finish the host-by
 that run. After it, see "Codex upgrades and the
 app-server daemon". The reviewer VMs have their own floor, managed separately and not moved with this
 one: `reviewer_codex_version` in `reviewers.yml` (its probe/upgrade tasks carry the `reviewbot` tag, so
-the documented `-t reviewbot` rollout includes them), and reviewer-2's review model is
-`pr_reviewer_llm_model` in its host_vars.
+the documented `-t reviewbot` rollout includes them). Reviewer-2 selects its review models
+through `pr_reviewer_llm_models` and the router seat's `models` map in its host_vars.
 
 **Codex's managed sandbox needs a bubblewrap AppArmor profile** (`tasks/codex_sandbox.yml`, tags
 `codex` / `codex-sandbox`). Ubuntu 24.04 sets `kernel.apparmor_restrict_unprivileged_userns=1`, so
@@ -716,16 +716,9 @@ reviewer-1 (.24, claude persona) and reviewer-2 (.25, codex persona) — **vmid 
 ai-node3, 2 vCPU / 4 GiB FIXED, tofu module kubernetes/infra/reviewers, guest config
 ansible/reviewers.yml (deliberately minimal: node + LLM CLIs, node_exporter, ufw, pr_reviewer
 role — no docker/tmux/toolchains). Migrated off dev-worker-2/-3 2026-09-02 so reviews never
-contend with feature work. Claude auth (~/.claude) was seeded once from the old hosts and is
-NOT ansible-managed — a subscription re-login is manual; since 2026-09-18 the persona's reviews
-run on three seat tokens instead (§ "Seats on reviewer-1" below), and c4's own login stays for
-`claude auth status` only. Codex auth on reviewer-2 is, since
-2026-09-12, rendered by the bao agent from the estate's ONE shared login (`pr_reviewer_enable_openbao`;
-docs/runbooks/openbao-dev-workers.md § "The shared codex login") — never `codex login` there.
-**Still true as of 2026-09-16, and it is what exhausts:** sharing one seat with the dev agents is
-why the codex persona was quota-blocked 20h21m of one 32h span. ADR 0024 decides to give the
-reviewer its own seat — that seat is NOT provisioned yet, so this paragraph describes the live
-state, not a superseded one. Org webhooks 38/39 point at
+contend with feature work. Since 2026-10-26 both reviewers authenticate to llm-router using
+their own keys (see "Router seats" below). The remaining Codex login on reviewer-2 belongs
+to the LiteLLM publisher. Org webhooks 38/39 point at
 .24/.25:8477; scrape via monitoring/reviewers-node.yaml (job=reviewer-node); the AI Lab Fleet
 dashboard "PR Reviewers" row reads the reviewbot_* textfile metrics. Tofu state: applied from
 the session scratchpad clone — hand the tfstate to the main checkout and verify a no-op plan
@@ -1016,21 +1009,21 @@ cchifor/llm-router) instead of a CLI login: an entry in `pr_reviewer_llm_seats` 
 
 | persona | seat | key | route | state |
 |---|---|---|---|---|
-| codex (reviewer-2) | `r` | `key_4fdbe2b833fe` | `codex-reviewer` (pointer to the API smart pool `pool-codex-api` since 2026-11-19, `openai-2` excluded; `pool-codex` before), reached as the key's default route: the seat sends the tier name `gpt-6-astra` | **serving** since 2026-10-13; the ONLY seat since 2026-10-26 |
+| codex (reviewer-2) | `r` | `key_4fdbe2b833fe` | `X-Router-Route: pool-codex` with `gpt-6.3-astra` then `gpt-6-luna` in `model` | Only seat since 2026-10-26. See the [pool cutover](llm-router.md#reviewer-routes-2026-10-13) before converging. |
 | claude (reviewer-1) | `r` | `key_f856495c9b0c` (expires 2027-01-05) | the smart pool `pool-claude` in `X-Router-Route` (seat `route`), the tier's model in `model` (seat `models`): `fable`, then `opus`; never `sonnet` | **serving** since 2026-10-26 (`claude-reviewer` 2026-10-13..26); the ONLY seat since 2026-10-26 |
 
 **Router only since 2026-10-26 (owner request).** Each persona has seat `r` and nothing else, so a
 router outage pauses reviews - losslessly: the queue is kept and `ReviewbotStalled` fires after
-1 h - and, since merges need both personas, merges with them. There is no subscription fallback.
-The router balances the accounts for both personas: `pool-claude` has five Claude accounts.
-`pool-codex-api` has the OpenAI API accounts minus `openai-2`, so two (`openai`, `openai-3`), fewer than the four
-subscription seats reviewer-2 had (llm-router.md § "Reviewer routes"). **Renew the keys before they expire** (`key_f856495c9b0c`
+1 h - and, since merges need both personas, merges with them. Neither host falls back to a local CLI.
+The router balances the accounts for both personas. `pool-codex` uses three subscription accounts
+(`codex`, `codex-2`, `codex-3`). **Renew the keys before they expire** (`key_f856495c9b0c`
 2027-01-05): a 401 parks seat `r` for 6 h and the persona stops.
 
-Both routes: llm-router.md § "Reviewer routes (2026-10-13)". Until 2026-10-13 reviewer-2 used
-`key_d7adf31fb93e` on the `codex` route (round-robin gpt-6-luna + 3x gpt-6-astra, seat
-`models: { gpt-6-astra: codex }`); that key stays valid for rollback. reviewer-1 asked for the
-ladder's own names (`fable`, `opus`, `sonnet`) with no `model`.
+Reviewer-2's ladder is `[astra, luna]`. Its primary and fallback pins use the same tier names,
+so `reviewbot_llm_primary_model_info` reports `astra`. The router journal shows which concrete
+model served the review. The Codex profile in `group_vars/reviewers.yml` must match reviewer-2
+including the ladder, pins and medium effort. Follow the [Forge policy change checks](bounded-pr-reviews.md#changing-a-model-profile)
+before deploying profile changes to both hosts.
 
 How it behaves - the existing park machinery, unchanged:
 
@@ -1040,8 +1033,13 @@ How it behaves - the existing park machinery, unchanged:
   login (`seat 'r' login unusable (...)` in the journal). Re-mint the key (below).
 - **403 `ROUTE_NOT_ALLOWED` / 404 `MODEL_NOT_FOUND`**: that (seat, tier) pair parks 6 h; nothing
   else does. A 403 without the router's code (Cloudflare's 1010 page) is an ordinary failure.
-- **429 reason `busy`**: waited out in place (Retry-After, at most 6 x 30 s). Any other 429 parks
-  the seat until Retry-After (else 15 min) and the review moves to the subscription seats.
+- **429** with reason `busy` gets retries in place first (Retry-After, at most 6 × 30 s).
+  Any 429 still standing after that (a non-busy one, or a busy one that outlasted its retries)
+  parks the requested tier until Retry-After (default 15 min). A provider-wide overload without a
+  429 (`UpstreamBusy`) is different: no park, no descent, the job is deferred. Tier-level
+  parking applies only to seats with a `route` or a `models` map of distinct models
+  (`router_tiers_distinct`); any other router seat parks whole. With time left, the same review can try Luna after Astra or Opus after Fable.
+  If both tiers are parked, the job waits. The primary is preferred again as soon as its park expires.
 - **5xx / 504 / a stream error chunk / a truncated answer**: an ordinary failure, no park.
 - **Output cap (`max_tokens`; reviewer-1 seat `r`: `{ fable: 40000 }` since 2026-10-27).** Sent with every review
   of the tiers it names (a plain int caps every tier). A review that reaches it ends with `finish_reason=length`,
@@ -1055,9 +1053,8 @@ How it behaves - the existing park machinery, unchanged:
   The router honours it only after llm-router #125 is released **and** the Claude accounts allow output caps
   (`capabilities.maxOutputTokens: true`). Until then it drops the cap and lists it in `x-router-ignored-params`,
   so the setting is harmless before that.
-- The usage poller never probes a router seat (no window to read); the router's own console shows
-  its usage per key. **Keep the subscription seats configured on reviewer-2**: the hourly probe
-  is what refreshes the seat logins dsh and LiteLLM read (dsh.md § Codex subscriptions).
+- The router console shows usage per key. The reviewbot usage poller is off on both hosts.
+  The separate `dsh_codex_publisher` role handles the LiteLLM login on reviewer-2.
 
 **Minting / rotating a key** - never print it; the router's helper writes it to a 0600 file:
 
@@ -1093,9 +1090,8 @@ and the ladder is `[fable, opus]` (owner: reviews on Fable or Opus only, never `
 - **A non-busy 429 parks the tier, not the seat** (`router_tiers_distinct`, opt-in: only a seat with
   `route` or a `models` map whose tiers differ): no pool account can
   serve `fable` right now, so `(r, fable)` parks until `Retry-After` and the same review asks `opus`.
-  Both tiers parked on `r` and a-c → the job waits, lossless, with the queue intact; it is never
-  reviewed on a smaller model. `active_choice` is tier-major, so `fable` is asked again the moment its
-  park lapses.
+  If both tiers on `r` are parked, the job waits in the queue. `active_choice` prefers `fable`
+  again as soon as its park lapses.
 - **Why the change.** The 2026-10-13 route below died silently: once `pool-claude`'s targets became
   `*` (between config revisions 1765 and 1778), a request that names a route carries no model for a
   `*` target (`model_unspecified`). claude-5 reached its weekly wall at 2026-10-26 04:56Z and every
@@ -1147,11 +1143,10 @@ What one route for every tier meant (still true of any seat with a single `model
   - The response header `x-router-route` says `claude-reviewer` (claude-5) or `pool-claude`
     (fallback).
 
-**Deploying a reviewer-2 key and seat change together:** `-t reviewbot` writes the config, then the
-key (read per call), and restarts at the end of the play. A router call that starts between the key
-task and the restart pairs the new key with the old seat. With 2026-10-13's key that is 400
-`MODEL_NOT_SUPPORTED`: an ordinary failure, not a park. So deploy while reviewer-2 is idle
-(`reviewbot_job_running{persona="codex"} == 0`).
+**Deploying reviewer-2's route change.** Grant the existing key access to `pool-codex` before
+convergence and keep its old default until the first verified pool review. The
+[reviewer routes runbook](llm-router.md#reviewer-routes-2026-10-13) gives the two key updates
+and rollback order.
 
 ### When a persona is parked on a subscription rate limit
 
@@ -1198,13 +1193,10 @@ Measured behaviour, so you know what normal looks like: the 2026-09-15 codex epi
 **46 parks over 11h36m**, held 7 PRs, consumed zero attempts, quarantined nothing, and on recovery
 drained the whole queue in **~60 seconds**, auto-merging 4 PRs.
 
-What DOES need a human is the recurrence. The limit is account-scoped, so no fallback model can
-rescue it (a fallback on the same seat shares the spent budget — `reviewbot.py` L697-698, and the
-codex branch has no fallback path at all). If parks recur on a roughly daily cadence, the answer is
-quota, not code: see **ADR 0024**, which records the decision to give reviewer-2 its own Codex seat
-rather than cut review coverage. Note the refusal text's `try again at <date>` is misleading — what
-actually reopens is a rolling window hours out, measured recovering at ~06:17–06:20 UTC on two
-consecutive days against a message naming Sep 21.
+The September incident involved a single CLI account (ADR 0024). For recurring limits today,
+check the router journal for the affected tier and available pool accounts. The Codex reviewer
+can continue on Luna while Astra is parked. If the pool has no capacity for either model,
+the queue waits for a tier to reopen.
 
 While a persona is parked, **automerge stops estate-wide** — merging needs every persona in
 `merge_personas` clean at the current head, so the healthy reviewer logs `codex=no review` holds

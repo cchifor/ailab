@@ -18,7 +18,7 @@ import unittest
 from unittest import mock
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
-from test_reviewbot import load  # noqa: E402
+from test_reviewbot import load, reviewer_config  # noqa: E402
 
 REVIEW = {"summary": "looks fine", "findings": []}
 
@@ -149,6 +149,23 @@ class RouterSeatTest(unittest.TestCase):
         hdrs = {k.lower(): v for k, v in req["headers"].items()}
         self.assertEqual(hdrs.get("x-router-route"), "pool-claude")
         self.assertEqual(req["body"]["model"], "fable")
+
+    def test_reviewer_2_retries_astra_on_luna_in_the_same_pool(self):
+        cfg = reviewer_config("reviewer-2")
+        seat, = cfg["llm_seats"]
+        self.assertEqual("https://router.chifor.me", seat["router_url"])
+        self.assertEqual("/etc/reviewbot/router-key", seat["key_file"])
+        seat.update(router_url=self.url, key_file=str(self.key))
+        m = load(self.tmp.name, **cfg)
+        Router.script = [refusal(429, "CAPACITY_UNAVAILABLE", retry_after=600),
+                         (200, {}, sse_answer(json.dumps(REVIEW)))]
+        self.assertEqual(REVIEW, m.run_llm("t", "d", "diff"))
+        self.assertEqual(["gpt-6.3-astra", "gpt-6-luna"], [r["body"]["model"] for r in Router.seen])
+        for req in Router.seen:
+            headers = {k.lower(): v for k, v in req["headers"].items()}
+            self.assertEqual("pool-codex", headers.get("x-router-route"))
+        self.assertEqual(("r", "luna"), m.active_choice())
+        self.assertEqual(("r", "astra"), m.active_choice(now=m.model_parked_until("r", "astra")))
 
     # ── an output cap the seat asks the router to pass on (max_tokens) ───────────────
     # fable runaways on workbricks streamed ~530 s into Claude Code's 64000-token default

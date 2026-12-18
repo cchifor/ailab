@@ -1106,9 +1106,7 @@ class CodexLimitParkTest(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        # llm_fallback_model is deliberately empty: _run_llm's fallback branch is claude-only,
-        # so for codex the park is the ONLY thing between a spent window and a quarantine.
-        # Matches host_vars/reviewer-2.yml, which sets no fallback.
+        # Reproduce the legacy single-pin Codex CLI incident. Today's router seat has a ladder.
         self.m = load(self.tmp.name, llm_kind="codex", llm_model="gpt-6.3-astra",
                       llm_fallback_model="", llm_timeout_s=600, llm_sudo_user="")
         self.addCleanup(setattr, self.m, "RATE_LIMITED_UNTIL", 0.0)
@@ -4766,6 +4764,52 @@ def _ladder_module(tmp, **overrides):
                llm_sudo_user="", llm_seats=CLAUDE_SEATS, usage_poll_s=0)
     cfg.update(overrides)
     return load(tmp, **cfg)
+
+
+def reviewer_config(host):
+    """Render the shipped config with role defaults, reviewer group vars and host overrides."""
+    import jinja2
+
+    ansible = ROOT / "ansible"
+    role = ansible / "roles" / "pr_reviewer"
+    values = {}
+    for path in (role / "defaults/main.yml", ansible / "group_vars/reviewers.yml",
+                 ansible / "host_vars" / f"{host}.yml"):
+        values.update(AllowlistDefaultsTest._strict_yaml(path.read_text(encoding="utf-8")))
+    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    env.filters["to_json"] = json.dumps
+    # Ansible expands the nested key path before the seat list reaches to_json.
+    for seat in values["pr_reviewer_llm_seats"]:
+        seat["key_file"] = env.from_string(seat["key_file"]).render(values)
+    template = env.from_string((role / "templates/config.json.j2").read_text(encoding="utf-8"))
+    rendered = template.render(values)
+    # This helper expands only the seat key path; any other templated value would reach the config as
+    # literal Jinja, so fail loudly instead of testing an unrendered value.
+    assert "{{" not in rendered and "{%" not in rendered, "reviewer_config left a template expression unrendered"
+    return json.loads(rendered)
+
+
+class ReviewerRoutingTest(unittest.TestCase):
+    def test_both_hosts_share_the_forge_policy_and_report_their_primary_tier(self):
+        policies = []
+        for host, persona, tiers in (("reviewer-1", "claude", ["fable", "opus"]),
+                                     ("reviewer-2", "codex", ["astra", "luna"])):
+            with tempfile.TemporaryDirectory() as tmp:
+                cfg = reviewer_config(host)
+                self.assertEqual(persona, cfg["persona"])
+                self.assertEqual("medium", cfg["llm_effort"])
+                self.assertEqual(tiers, cfg["llm_models"])
+                self.assertEqual(tiers, [cfg["llm_model"], cfg["llm_fallback_model"]])
+                self.assertIn("cchifor/forge", cfg["chunk_review_repos"])
+                self.assertTrue(cfg["chunk_review_policy_epoch"])
+                bot = load(tmp, **cfg)
+                # policy() also refuses a local profile that differs from this host.
+                policies.append(bot.chunk_call("policy"))
+                self.assertEqual(["r"], [s["name"] for s in bot.SEATS])
+                self.assertEqual(f"pool-{persona}", bot.router_header_route("r"))
+                self.assertIn(f'reviewbot_llm_primary_model_info{{persona="{persona}",model="{tiers[0]}"}}',
+                              _exported(bot))
+        self.assertEqual(policies[0], policies[1])
 
 
 class ModelLadderTest(unittest.TestCase):

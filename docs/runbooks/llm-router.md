@@ -1409,6 +1409,58 @@ Nothing else changes: no schema change, no new setting. The `codex` concurrency 
 
 ## Reviewer routes (2026-10-13)
 
+### Codex reviewer on the subscription pool (2026-12-18 rollout)
+
+Reviewer-2's only seat, `r`, sends `X-Router-Route: pool-codex` on streamed
+`POST /v1/chat/completions` requests. The bot chooses the model and the smart pool chooses
+among `codex`, `codex-2` and `codex-3`. At router config 2990 (2026-12-18) the pool's `allow` list and all
+three accounts' `allowedModels` list both IDs; step 0 below re-checks before any converge. This replaces the
+`codex-reviewer` pointer to `codex-reviewer-failover` and drops its last API account, `openai-2`.
+
+| Tier in reviewbot | Latest model sent in the request body | When used |
+|---|---|---|
+| `astra` | `gpt-6.3-astra` | First choice whenever available |
+| `luna` | `gpt-6-luna` | Fallback on the same pool |
+
+A non-busy 429 parks just the requested tier. The same review can try Luna within its remaining
+time budget. If both tiers are parked, work waits in the queue. Astra takes priority again when
+its park expires. A busy 429 gets retries in place first. A provider-wide overload
+(`UpstreamBusy`) defers the job without switching tiers.
+
+Until llm-router deploys latest-family aliases, keep the concrete IDs in the seat's `models` map
+in `ansible/host_vars/reviewer-2.yml`. Check the pool allowlist and each account before changing
+an ID. Once the pool serves both aliases, use `{astra: astra, luna: luna}` or remove the map.
+Keep `route: pool-codex` and the tier names in the ladder, pins and Forge profile.
+
+**Operator rollout.** The daily converge takes main, so arrange steps 0 and 1 before merge (the PR carries
+`no-automerge` until the operator merges it).
+
+0. Read back from `GET /admin/v1/config` and the smart-pools settings that `pool-codex`'s `allow` list and the
+   `allowedModels` of `codex`, `codex-2` and `codex-3` contain both `gpt-6.3-astra` and `gpt-6-luna`, and that no
+   account lists either in `disabledModels`. Why: on 2026-12-13 every review failed `400 MODEL_NOT_SUPPORTED` until
+   the route listed the new model, and that refusal is an ordinary failure: it neither parks the tier nor falls back
+   to Luna.
+1. As router administrator, `PATCH /admin/v1/keys/key_4fdbe2b833fe` with
+   `{"routes":["codex-reviewer","pool-codex"],"defaultRoute":"codex-reviewer"}`.
+   Read back both grants and the old default. The old bot still uses that default.
+2. Follow the [Forge policy change checks](bounded-pr-reviews.md#changing-a-model-profile)
+   on both hosts. From `ansible/` run `ansible-playbook reviewers.yml -t reviewbot` for both.
+3. On reviewer-2 find the first new `reviewed …` line in `journalctl -u reviewbot` for a review
+   that ran the model. Exclude skips and carried verdicts. Match the time to a completed
+   request in `GET /admin/v1/trajectories?principal=key:key_4fdbe2b833fe`.
+   Verify `pool-codex`, the subscription account and the actual model. The bot's primary
+   metric says `astra` even when Luna served a review.
+4. Only after that verification, PATCH the same key with
+   `{"routes":["pool-codex"],"defaultRoute":"pool-codex"}`. Read it back. The operator can
+   then retire `codex-reviewer` and `codex-reviewer-failover` (router plan v2 target 29).
+
+**Rollback.** Before the second PATCH, revert the reviewer change and converge both hosts
+after the same Forge checks. After the second PATCH, first restore any removed routes
+(target before pointer), then restore the two grants and old default from step 1 before
+reverting and converging.
+
+### Earlier Codex routing (superseded)
+
 > **reviewer-codex moved to the OpenAI API accounts on 2026-11-19** (owner request). Config revision 2499 repointed
 > the pointer `codex-reviewer` from `pool-codex` to `pool-codex-api`. The key (`key_4fdbe2b833fe`) and the seat did
 > not change: the seat still sends `gpt-6-astra` and reaches the pointer as the key's default route.
@@ -1435,6 +1487,8 @@ Nothing else changes: no schema change, no new setting. The `codex` concurrency 
 > - **Cost:** reviews are now billed per token on the API accounts, not drawn from subscription windows.
 > - **Rollback:** repoint `codex-reviewer` back to `pool-codex` (full `PUT /admin/v1/config` with `If-Match`, or the
 >   chat's `/point`).
+
+### Claude reviewer on the smart pool
 
 > **reviewer-claude left `claude-reviewer` on 2026-10-26.** It now sends `X-Router-Route: pool-claude` with the
 > tier's model in `model` (`fable`, then `opus`; owner: never `sonnet` or lower for reviews). See dev-workers.md
@@ -1465,6 +1519,8 @@ Nothing else changes: no schema change, no new setting. The `codex` concurrency 
 >      whole document and `If-Match: N`. A 409 means someone wrote in between: start again from step 2.
 >   4. `GET /admin/v1/config` again: revision N+1, `claude-reviewer` present, every other route and account
 >      identical to step 2.
+
+### Original routes and rollback (2026-10-13, historical)
 
 **Why.** At the owner's request, the PR reviewer bots get routes of their own: `codex-reviewer` on the Codex smart
 pool, and `claude-reviewer` on claude-5, falling back to the Claude smart pool when claude-5 fails.
@@ -1695,8 +1751,7 @@ on the Activity page.
   - **Cost:** the route term reads each row's JSON. A search that matches nothing scans the whole journal: ~0.48 s on
     41k rows (2026-10-13), once per 10 s refresh while a search is active. That is about what the `route` filter
     already cost.
-- **So, for the reviewers:** search `reviewer`, `claude-reviewer` or `codex-reviewer`, or pick them under Source or
-  Route.
+- For the reviewers, use Source to select the reviewer keys. Route alone also includes other pool clients.
 
 **Image.**
 - Archive `router-0.1.0-20261013-activity-search.tar.gz`, SHA-256
@@ -1754,8 +1809,7 @@ Nothing else is needed: there is no schema change and no new setting, and `maxRu
   - A click ticks or unticks a value, and the menu stays open for more.
   - Values of one field are alternatives; different fields all apply.
   - The chip names the first two values and then `+N`; its title lists all of them.
-  - For the reviewers: Source → tick `reviewer-codex …` and `reviewer-claude …`, or Route → `codex-reviewer` and
-    `claude-reviewer`.
+  - For the reviewers, tick `reviewer-codex …` and `reviewer-claude …` under Source.
 - **Remembered.** The search, sort, filters, density and hidden columns are kept in the browser's localStorage
   (`router.activity.query`, `.hidden`, `.density`).
   - A reload, or signing out and in, finds the table as it was left. Sign-out does not clear storage.
@@ -2024,7 +2078,7 @@ incident, so a third attempt mostly adds load and quota burn. Revisit once the f
 - `GET /admin/v1/metrics` answers text with `llm_router_requests_total`; after a minute Prometheus has
   `up{job="llm-router"} == 1` (port-forward `svc/kube-prometheus-stack-prometheus 9090` and query).
 - A model-mode overload before output now journals `retry.scheduled` (filter Activity by
-  `codex-reviewer` and look at a failed row's events).
+  the reviewer-codex key under Source and look at a failed row's events).
 - `conversation.rekey_skipped` appears only while the provider-wide share is high.
 - Rollback: the previous digest and annotations (`e86536b0…` / `599ad796…` /
   `router-0.1.0-20261014-activity-datetime`) AND drop `ROUTER_METRICS_PORT` with the `metrics`
