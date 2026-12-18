@@ -151,7 +151,7 @@ spec:
           # llm-router main 6b77f83 (deploy 12) adds eight merges to c0ba2db. After a Claude subscription stalls,
           # #308 can refresh its limits in the background. One automatic probe per pod runs outside maxRunning
           # with a 20 s deadline. Weekly Status reads stay on the journal (ROUTER_STATS_READ_MODE unset).
-          # This pin changes no saved settings and leaves ROUTER_SESSION_KEY unset.
+          # Deploy 12 changed no saved settings and left ROUTER_SESSION_KEY unset. #2437 adds the optional reference below.
           # #284's Claude catalogue, CLI profiles and canary stay off here, as in deploy 8: the saved claudeVersion stays
           # 2.1.283, and this deployment sets neither ROUTER_CLAUDE_CLI_CANARY nor ROUTER_CLAUDE_MODEL_ALIASES. Setting
           # either one, or saving claudeVersion 2.1.321, switches the seats it names (the last two: every Claude seat) to the
@@ -366,19 +366,21 @@ spec:
           # on Linux), and each Claude Code run adds ~210 MiB (Claude Code 2.1.281, sdk-resume). The live provider-claude
           # setting maxRunning in /data/plugins.yml caps requests and manual checks (default 2, set to 8 via admin API).
           # Reverting the manifest leaves it set. Since deploy 12 one extra process runs #308's automatic seat check,
-          # outside maxRunning. The rule: sizing = 822 + (N + 1) x 210 MiB for N = maxRunning (the +1 is that probe);
-          # request >= sizing; limit >= sizing / 0.7. At N = 8: sizing 2712 MiB, so the request is 2816Mi and the
-          # limit 4096Mi (>= 3874), 2712 / 4096 = about 66%; both raised with deploy 12 (operator, 2026-12-18; they
-          # were 2560Mi and 3584Mi). 4096Mi holds about 14 runs at 100% ((4096 - 822 - 210) / 210). Keep
-          # maxRunning <= 8 here: the 0.7 rule allows at most 8 with this limit. Before raising it, raise the
-          # request and limit first. Lower the setting before lowering the limit. Never go below 2Gi.
+          # outside maxRunning. Both tmpfs volumes count against pod memory (192Mi /dev/shm + 32Mi /run/llm-router-replay).
+          # With #2437, sizing = 822 + (N + 1) x 210 + 224 MiB for N = maxRunning (the +1 is that probe).
+          # Keep request >= sizing and limit >= sizing / 0.7. At N = 8 the sizing is 2936 MiB and 2936 / 0.7 ≈ 4194 MiB.
+          # Request 3072Mi and limit 4352Mi (proposed with #2437, operator to confirm) replace deploy 12's 2816Mi and
+          # 4096Mi. The worst case uses about 67.5% of the limit. At 100%, (4352 - 822 - 210 - 224) / 210 ≈ 14 runs.
+          # Keep maxRunning <= 8 here. The 0.7 rule allows at most N = 8 with this limit. Before raising it, check
+          # peak RSS, tmpfs and WAL usage, resize both emptyDirs and raise the request and limit by the same rule.
+          # Lower the setting before lowering the limit. Never go below 2Gi.
           resources:
             requests:
               cpu: 100m
-              memory: 2816Mi
+              memory: 3072Mi
             limits:
               cpu: "4"
-              memory: 4096Mi
+              memory: 4352Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

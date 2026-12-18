@@ -25,7 +25,7 @@ Manifests: `kubernetes/apps/apps/llm-router/` (wired into the apps Kustomization
 
 - One replica, `Recreate`; non-root UID/GID 1000, restricted Pod Security, dropped capabilities, no service-account token, read-only root filesystem, `/tmp` emptyDir.
 - The application OCI image is pinned by digest in `router.yaml`; its CI receipt records the unchanged Node 26.10.0 base digest used for this release.
-- Requests 100m CPU/384Mi memory; limits 2 CPU/1280Mi memory (Assistant image jobs: see the comment in router.yaml). May schedule on the existing `dedicated=agent` worker pool; no existing taints, cordons or workloads were changed.
+- The router requests 100m CPU and has a 4 CPU limit. See the [Claude run cap](#claude-run-cap-release-2026-10-13) for the memory request and limit, including session tmpfs. The pod may schedule on the existing `dedicated=agent` worker pool.
 - `llm-router-data`: 5Gi RWO `qnap-iscsi`, mounted at `/data`, SQLite `/data/router.sqlite`. **Never move WAL onto NFS.**
 - `router-releases`: 2Gi RWX `nfs-csi`, retained for legacy release archives and rollback only. It is no longer mounted into the live router. The CI-built OCI image carries application code and frozen production dependencies; there is no dependency install at startup.
 - NetworkPolicy admits :8787 only from the `llm-router-edge` pods (cloudflared reaches the router through them). Egress permits cluster DNS, public HTTPS (RFC1918 excluded), seat hosts in the namespace on :8791, and the mgmt LAN `192.168.0.0/24` on the model-server ports only (8080, 8081, 18020, 11434, 1234, 8000; 8082 was dropped with the retired ailab llama-swap LXCs, 2026-12-08, ADR 0044).
@@ -1587,27 +1587,29 @@ too").
   - Worst case at 8 runs: 310 + 512 (Assistant image jobs) + 8 × 210 ≈ 2.5 GiB, about 70 % of the limit.
   - **The old 1280Mi was already too small.** At the old cap of 2, the worst case (310 + 512 + 2 × 210 ≈ 1.2 GiB)
     filled about 97 % of it. Never go back below 2Gi, whatever the cap.
-  - The request was 2560Mi, the 8-run worst case, reserved on the node. **From deploy 12 it is 2816Mi**
-    (see below).
+  - The request was 2560Mi, the 8-run worst case, reserved on the node. Deploy 12 raised it to 2816Mi
+    before the session volumes (see below).
     - One replica with `Recreate` does not stop other pods from overcommitting the node; a request does.
   - The agent nodes have 16 GiB at about 20 % used.
 
 **After the rollout** (live setting): `maxRunning` 2 → 8.
 - The value lives in `/data/plugins.yml` (admin API), not in `router.yaml`, and reverting the manifest does not reset
   it.
-- Set it only once the pod with the 3584Mi limit is running.
+- Raise it only once the pod with the required memory request and limit is running.
 - Before ever lowering the limit, lower the setting first.
-- **The ceiling is the memory, not the schema.** The setting accepts 1-32. From deploy 12 the limit is 4096Mi,
-  which holds 8 runs plus the automatic check at about 66 % and about 14 runs at 100 % ((4096 − 822 − 210) / 210).
-  (Until deploy 12: 3584Mi, 8 runs at about 70 %, about 13 at 100 %.)
-  - Keep `maxRunning` at 8 or below with this limit. An OOM kill drops every request in flight on the single
-    `Recreate` replica.
+- **Memory limits the run count.** The setting accepts 1-32. Keep `maxRunning` at 8 or below with these resources.
+  An OOM kill drops every request in flight on the single `Recreate` replica.
   - **From [deploy 12](relay-router-main-6b77f83-20261218.md#pod-resources)**, `maxRunning` caps requests and manual
-    checks. One automatic Claude seat check can run alongside them. **The rule:** sizing = `822 + (N + 1) × 210` MiB
-    for N = `maxRunning` (the +1 is that check); the request is at least the sizing; the limit is at least the sizing
-    divided by 0.7. At N = 8 the sizing is 2712 MiB, so the request is **2816Mi** (was 2560Mi) and the limit
-    **4096Mi** (was 3584Mi; ≥ 3874), about 66 % at the worst case. With 4096Mi the 0.7 rule allows at most N = 8.
-    Before raising `maxRunning`, raise the request and the limit by the same rule.
+    checks. One automatic Claude seat check (#308) can run alongside them. At eight runs before the session volumes,
+    deploy 12 sized for 2712 MiB with a 2816Mi request and a 4096Mi limit (about 66 % at the worst case).
+  - **With #2437**, both memory-backed `emptyDir` volumes count against pod memory. Allow 192Mi at `/dev/shm`
+    and 32Mi at `/run/llm-router-replay`, or 224 MiB in total. The rule is `sizing = 822 + (N + 1) × 210 + 224` MiB
+    for N = `maxRunning` (the +1 is that check). Keep `request ≥ sizing` and `limit ≥ sizing / 0.7`.
+    At N = 8 the sizing is 2936 MiB and 2936 / 0.7 ≈ 4194 MiB. The **3072Mi request and 4352Mi limit**
+    (proposed with #2437, operator to confirm) put the worst case at about 67.5 % of the limit.
+    At 100 % the limit holds about 14 runs ((4352 − 822 − 210 − 224) / 210). The 0.7 rule allows at most N = 8.
+    Before raising `maxRunning`, check peak RSS, tmpfs and WAL usage, resize both volumes (24 MiB and 4 MiB per run)
+    and raise the request and the limit by the same rule using the new tmpfs total.
 
 **Rolled out 2026-10-13.** ailab PR #1311 merged as `2237b6dd`.
 - **Rollout:** Flux applied it at 16:35 UTC.
