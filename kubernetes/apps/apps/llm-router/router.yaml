@@ -150,6 +150,8 @@ spec:
         - name: router
           # llm-router main a13ea05 (deploy 13) adds #313 and four docs merges to 6b77f83. A smart pool can
           # opt into defaultModel and Codex family aliases. This pin sets no defaults and changes no saved settings.
+          # #308 still refreshes limits in the background: one automatic probe per pod runs outside maxRunning with a
+          # 20 s deadline: the +1 in the memory sizing below.
           # Weekly Status reads stay on the journal (ROUTER_STATS_READ_MODE unset). Keep #2437's optional
           # ROUTER_SESSION_KEY reference and the session tmpfs mounts.
           # The Claude CLI version comes solely from the saved subscription-login claudeVersion (expected 2.1.321 on

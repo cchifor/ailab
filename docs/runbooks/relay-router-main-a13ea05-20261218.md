@@ -50,7 +50,9 @@ tables, session data and usage readings. No new setting, plugin or environment v
   Release 75 assets: archive 2028 (32,545,971 bytes, SHA-256 `6b18455c…cb65`, hashed here), `.sha256` 2029 and receipt
   `deployment-images-197185.json` 2030, whose `router.pinned` and `manifestDigest` equal the pin. The registry
   manifest hashed here independently is the same `df3839e8…976a`. Evidence:
-  `/workspace/archive/llmr-deploy13-20261218/publish-check/` on dev-worker-3.
+  `/workspace/archive/llmr-deploy13-20261218/publish-check/` on dev-worker-3. The durable record is on Relay
+  release 75: the archive (asset 2028), its `.sha256` (2029) and the receipt `deployment-images-197185.json`
+  (2030), which pins the same digest.
 
 **Two independent linux/amd64 builds on dev-worker-3** used fresh exports, dependency stores and BuildKit
 daemons on 2026-12-18. Archives, manifests, configs, all nine compressed layers and their diff IDs matched.
@@ -100,6 +102,10 @@ A separate local check ran the SQLite workers from `6b77f83`, `a13ea05` and `6b7
 on one disposable database using llm-router's `scripts/status-writer-fixtures.mjs` and Node 24.22.0.
 Each wrote a synthetic request and read back all requests so far. All 72 schema entries stayed identical,
 each integrity check passed and the old worker read the sample usage observation written by the new one.
+The workers use Node's bundled `node:sqlite`, so this host check ran a different SQLite engine than the image.
+It tests the two releases' schema and worker code, which is what changes here. In production both images run
+the same runtime (the pinned Node 26.10.0 base above), so a rollback never changes the engine, and the in-image
+startup smoke above opened the production-shaped database on that runtime.
 
 ## Pod resources
 
@@ -131,6 +137,24 @@ See the [Claude run cap](llm-router.md#claude-run-cap-release-2026-10-13).
 first remove `defaultModel` from each affected pool while `a13ea05` is running. Deploy 12's strict
 `PoolSchema` in `packages/plugins/smart-pools/pools.ts` rejects the field. Reverting Git leaves saved
 settings on the volume.
+
+**What deploy 12 does with a saved `defaultModel`:** observed on 2026-12-18 in an offline boot of the deploy 12 archive
+(`--network none`, Node v26.10.0, the production-shaped fixture with `defaultModel: luna` on pool-codex and
+`defaultModel: opus` on pool-claude saved in `/data/plugins.yml`). It refuses the whole `smart-pools` plugin:
+`plugin.refused` `smart-pools` `invalid_config` (`pools.0` / `pools.1`: "Unrecognized configuration field."),
+`plugins.startup` "53 of 57 saved plugins active" with `refused: ["smart-pools"]`, and `GET /admin/v1/plugins`
+shows it `pending`. **`/health` and `/ready` still answer 200, so a rollback in this state looks healthy:** check
+`plugins.startup` for that refusal after any downgrade. Removing only the two lines offline and booting again gave
+54 of 57 with `smart-pools` active. The fixture has no Codex seats, so how pool routes answer while the plugin is
+refused was not observed here; treat every smart pool as unavailable until the plugin is active.
+
+**If `a13ea05` cannot serve the admin PATCH** (crash loop, or the pin was reverted before cleanup):
+- Prefer rolling forward to `a13ea05` and clearing the fields through the API as below.
+- Otherwise remove them offline. Scale the Deployment to 0 and wait for the pod to exit (the journal
+  worker drains on SIGTERM). Mount the router's PVC in a one-off pod. Copy `/data/plugins.yml` aside, delete
+  only the `defaultModel:` lines under the `smart-pools` entry's `pools`, and diff against the copy. Remove the
+  pod, then apply the deploy 12 pin and scale back to 1. Check that `smart-pools` is active, the pools carry no
+  `defaultModel` and the pool routes answer.
 
 1. Get the latest `/admin/v1/plugins/smart-pools/config` and its ETag. PATCH the same path with
    `If-Match` and the full `values.pools` array, omitting the new keys. Preserve all other fields.
