@@ -61,9 +61,10 @@ WS_FILES = {"app.db", "app.db-wal", "app.db-shm", "seats.toml", "router-key"}
 # Tables in which the hosted's own writes are expected, and what the refresh does with them: users, secrets,
 # secret_generation, model_plugins, page_access and settings (the judgement row, two operational fields) are carried;
 # scheduler_state is rebuilt by the scheduler; schema_migrations differ only in applied_at; the two budget rows are
-# derived by migrations 0027/0028 and the source's are kept. The spend ledgers are NOT here: the workspace's rows must be
-# the source's, row for row (spend_writes adds the call coverage). A hosted write in any OTHER table stops the refresh:
-# dropping it is an owner decision.
+# derived by migrations 0027/0028 and the source's are kept. The spend ledgers are NOT here: a ledger row the workspace
+# inserted, edited or deleted since B stops the refresh (row for row, three-way). A row the workspace never touched
+# follows the source, which may have moved it: the source's ledgers are kept (spend_writes adds the call coverage).
+# A hosted write in any OTHER table stops the refresh: dropping it is an owner decision.
 HOSTED_OWNED_OK = {"users", "secrets", "secret_generation", "scheduler_state", "settings", "schema_migrations",
                    "model_plugins", "page_access", "api_budget", "token_budget"}  # not the spend ledgers (codex r2)
 # The source's own bindings (its credentials, seats, runs in flight, guided connections and accounts): never copied.
@@ -606,6 +607,8 @@ def hosted_writes(H, S, B):
             missing = [k for k in s_old if k not in seen and k not in bk]
             if missing and t in USED_BY_RUN:  # no run column: in the first clone only if one of its runs used the row
                 ref, kc = USED_BY_RUN[t]
+                # the filter matches primary-key tuples against kc tuples: any other key shape would empty it silently
+                tuple(pk) == kc or refuse(f"{t}: primary key {pk} is not {list(kc)}; USED_BY_RUN cannot filter it")
                 used = set(S.execute(f"select distinct {','.join(qi(x) for x in kc)} from {qi(ref)} where run_id <= ?",
                                      (run_max,)))
                 missing = [k for k in missing if k in used]

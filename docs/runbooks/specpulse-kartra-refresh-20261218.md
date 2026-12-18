@@ -13,7 +13,10 @@ fields.
 - **Target:** customer `sp-1c3d4381c297bf3674e8a2b798ff3e5c` (kartra.com), `/data/workspaces/<customer>/app.db`.
 - **Plan and review trail:** `plans/2026-12-18-specpulse-kartra-refresh-plan.md`. Codex reviewed the plan and the
   implementation: round 1 BLOCK (9 findings), round 2 APPROVE WITH FIXES (4 findings, all fixed). A synthetic
-  rehearsal in the real image passed 37 of 37, including the negative variants.
+  rehearsal in the real image passed 37 of 37, including the negative variants. Its harness lived in the operator's
+  scratch space and is not committed, so that result cannot be rerun from the repo. The changes made during the
+  window and after it have no committed test either. Their evidence is the production run and, for
+  `runs-compare.py`, the mutant test described below.
 - **Tooling, as executed:** `scripts/specpulse-clone/` at commit `6e032d1a`, which includes the two changes made
   during the window ("Changed during the window"). Two review fixes came after it ("Changed after the run").
 
@@ -94,10 +97,14 @@ it reverts only #2466's `replicas: 0`.
 | runs check | 16:22:40Z OK (below) |
 | `cleanup` | 16:23:07Z: the staged, work, sanitized, base and smoke copies removed; `before/`, `manifest.json`, `state.json` and `smoke-ok` kept |
 
-**The runs check.** The owner asked (about 15:53Z) for runs 24 to 29 to be verified explicitly.
-`runs-collect.py` read each run's row and, for every table that refers to `runs` (directly, or through one table that
-does: 89 relations), the row count per run. It read the standalone (live), the snapshot (`staged.db`) and the installed
-workspace. `runs-compare.py` compared them: runs 1 to 29 are identical on all three, row and every count.
+**The runs check.** The owner asked (about 15:53Z) for runs 24 to 29 to be verified explicitly. `runs-collect.py`
+read three copies: the standalone (live), the snapshot (`staged.db`) and the installed workspace. From each it read
+five `runs` columns (id, trigger, status, started_at, finished_at), and the row count per run for every table that
+refers to `runs`, directly or through one table that does: 89 relations. It found no composite foreign key. It does
+not follow a second-level relation whose parent has no single-column key. `runs-compare.py` compared them: on all
+three, runs 1 to 29 have the same five columns and the same per-run counts. It compares counts, not the dependents'
+row contents. The transformation writes only the cleared and carried tables and the settings rows, but no check
+compares the run tables' contents after it.
 
 | Run | Trigger | Status | Started (Z) | Finished (Z) | requirements | run_validation_cases | run_test_evidence | jobs created | agent_calls |
 |---|---|---|---|---|---|---|---|---|---|
@@ -131,7 +138,15 @@ The executed copy is commit `6e032d1a`. Since then:
   losing the `O_EXCL` create to another invocation would have removed that invocation's file. `run.sh`'s step lock
   and its "this STAMP already has a snapshot" check already kept two snapshots from running at once.
 - `runs-compare.py`: each side's run ids must be exactly 1 to 29. Before, 29 agreeing runs with a gap (1 to 28 and 30)
-  would have passed. Tested on the window's real files (pass) and on that mutant (fail, exit 1).
+  would have passed. Tested on the window's real files (pass) and on that mutant (fail, exit 1). The test is not
+  committed, because those files hold production ids and counts.
+- `clone.py` `hosted_writes`: the `USED_BY_RUN` filter refuses unless the table's primary key is exactly the shared
+  columns, in order. Any other key shape would have emptied the "old source row missing" list without a word. In the
+  executed run the key matched: `requirement_versions`' primary key is `(req_key, version_hash)` on both sides (read
+  afterwards from the workspace and the standalone). So its 330 rows were cleared by a real match, not by the empty
+  filter.
+- The plan and `clone.py`'s comment now state the ledger rule as the code applies it. A ledger row the workspace
+  inserted, edited or deleted since B is refused. A row it never touched follows the source.
 
 ## Findings
 

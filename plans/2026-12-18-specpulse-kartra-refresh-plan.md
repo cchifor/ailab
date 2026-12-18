@@ -77,7 +77,9 @@ It refuses on any hosted write the refresh would drop.
 
   An edit in that window that kept every timestamp and every count cannot be seen. Only the founder could sign in then:
   the next member arrived 12-15 11:58Z. No copy of the installed first clone is left to compare with.
-- (codex round 2) The spend ledgers are not in `HOSTED_OWNED_OK`: the workspace's rows must be the source's, row for row.
+- (codex round 2) The spend ledgers are not in `HOSTED_OWNED_OK`: a ledger row the workspace inserted, edited or
+  deleted since B is refused, row for row. A row the workspace never touched follows the source, whose ledgers are kept
+  (below).
 - (codex round 2) precheck's logical scan also covers the source's password hashes and ciphertexts, outside `users` and
   the cleared tables.
 - **Refused for the source:** a guided setup row, a monthly API limit or a token ceiling.
@@ -112,8 +114,8 @@ NULL), and precheck refuses if the workspace has one.
 - the workspace has `workspace_setup`, `workspace_connections`, `model_accounts` or `pending_route_removals` rows;
 - a source run request or `token_spend` row is bound to a model account (none are);
 - a hosted write in a table outside `HOSTED_OWNED_OK`. That set is `users`, `secrets`, `secret_generation`,
-  `scheduler_state`, `settings`, `schema_migrations`, `model_plugins`, `page_access`, `api_budget`, `token_budget`,
-  `api_spend` and `token_spend`.
+  `scheduler_state`, `settings`, `schema_migrations`, `model_plugins`, `page_access`, `api_budget` and
+  `token_budget`. The spend ledgers are not in it (codex round 2).
 
 **The gone-check:** it now also covers the source's guided connection binding and its account's secret name, besides
 the password hashes and the secrets' ciphertext. It excludes names that are carried.
