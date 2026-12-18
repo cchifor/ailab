@@ -232,6 +232,11 @@ spec:
                 secretKeyRef:
                   name: llm-router-auth
                   key: admin-token
+            # Extra management principals (dev-worker-3's operator MCP credential, owner 2026-12-18), read ONCE at
+            # start-up: a malformed file stops the router. Change it only after the one-off validateKeys check in
+            # runbook llm-router.md § Management principals, and restart to apply. Router container only.
+            - name: ROUTER_KEYS_FILE
+              value: /run/llm-router-keys/keys.json
             # Browser sign-in through Keycloak (llm-router#121; runbook "Keycloak sign-in"). Realm llm-router at
             # id.chifor.me (its own realm, ADR 0038); sessions and memberships in the router_auth DB on infra-pg.
             # Neither PostgreSQL nor the issuer is needed for the router to start or for bearer traffic (llm-router
@@ -399,7 +404,22 @@ spec:
               mountPath: /dev/shm
             - name: claude-replay
               mountPath: /run/llm-router-replay
+            - name: management-keys
+              mountPath: /run/llm-router-keys
+              readOnly: true
       volumes:
+        # ESO's llm-router-management-keys (sessions/router-sessions.yaml). Not optional: without the Secret or its
+        # keys.json the pod waits in ContainerCreating, and under Recreate the old pod is already gone, so that is an
+        # outage. 0440 + fsGroup 1000: uid 1000 reads it. No subPath: an ESO refresh updates the file under a running
+        # router that read it at start-up, so the file can be AHEAD of the router and a new value takes effect at the
+        # next restart, planned or not (eviction, drain). Check the Secret before any change reaches OpenBao.
+        - name: management-keys
+          secret:
+            secretName: llm-router-management-keys
+            defaultMode: 0440
+            optional: false
+            items:
+              - { key: keys.json, path: keys.json }
         - name: claude-session-shm
           emptyDir: { medium: Memory, sizeLimit: 192Mi }
         - name: claude-replay

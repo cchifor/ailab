@@ -11,6 +11,13 @@ import yaml
 APPS = Path(__file__).resolve().parents[2] / "kubernetes/apps"
 ROUTER = APPS / "apps/llm-router"
 OPENBAO = APPS / "infrastructure/security/openbao"
+MANAGEMENT_KEYS = "llm-router-management-keys"
+
+
+def sessions_docs(kind, name=None):
+    """The documents of router-sessions.yaml with this kind (and name), whatever their position."""
+    docs = yaml.safe_load_all((ROUTER / "sessions/router-sessions.yaml").read_text())
+    return [d for d in docs if d and d["kind"] == kind and name in (None, d["metadata"]["name"])]
 
 
 class RouterSessions(unittest.TestCase):
@@ -72,15 +79,15 @@ class RouterSessions(unittest.TestCase):
         self.assertIn('bound_service_account_namespace_selector=""', script)
 
     def test_management_keys_projection(self):
-        *_, store, _, keys = yaml.safe_load_all((ROUTER / "sessions/router-sessions.yaml").read_text())
+        store, = sessions_docs("SecretStore")
+        keys, = sessions_docs("ExternalSecret", MANAGEMENT_KEYS)
         spec = keys["spec"]
-        self.assertEqual(keys["metadata"]["name"], "llm-router-management-keys")
         self.assertEqual(spec["secretStoreRef"], {"name": store["metadata"]["name"], "kind": "SecretStore"})
         self.assertNotIn("dataFrom", spec)
         self.assertEqual(spec["data"], [{"secretKey": "dw3", "remoteRef": {
             "key": "llm-router/management-keys", "property": "dev_worker_3_mcp"}}])
         target = spec["target"]
-        self.assertEqual((target["name"], target["creationPolicy"]), ("llm-router-management-keys", "Owner"))
+        self.assertEqual((target["name"], target["creationPolicy"]), (MANAGEMENT_KEYS, "Owner"))
         template = target["template"]
         # Replace: the Secret holds ONLY the templated file, never the raw token under `dw3`.
         self.assertEqual((template["engineVersion"], template["mergePolicy"]), ("v2", "Replace"))
@@ -129,3 +136,25 @@ class RouterSessions(unittest.TestCase):
             self.assertIn(mount["name"], excluded)
             self.assertNotIn(mount["name"], init)
             self.assertEqual(volumes[mount["name"]]["emptyDir"], {"medium": "Memory", "sizeLimit": size})
+
+    def test_router_reads_the_management_keys_file(self):
+        deployment, = (d for d in yaml.safe_load_all((ROUTER / "router.yaml").read_text()) if d["kind"] == "Deployment")
+        pod = deployment["spec"]["template"]["spec"]
+        router, = pod["containers"]
+        keys, = sessions_docs("ExternalSecret", MANAGEMENT_KEYS)
+        volume, = (v for v in pod["volumes"] if v["name"] == "management-keys")
+        # The ESO target and the one key its template renders (mergePolicy Replace: the Secret holds only that key),
+        # group-readable for the router's fsGroup, and required. Under Recreate a missing Secret or key is an outage.
+        rendered, = keys["spec"]["target"]["template"]["data"]
+        self.assertEqual(volume["secret"], {"secretName": keys["spec"]["target"]["name"], "defaultMode": 0o440,
+                                            "optional": False, "items": [{"key": rendered, "path": "keys.json"}]})
+        self.assertEqual((pod["securityContext"]["runAsUser"], pod["securityContext"]["fsGroup"]), (1000, 1000))
+        mount, = (m for m in router["volumeMounts"] if m["name"] == "management-keys")
+        self.assertEqual(mount, {"name": "management-keys", "mountPath": "/run/llm-router-keys", "readOnly": True})
+        env = {e["name"]: e for e in router["env"]}
+        self.assertEqual(env["ROUTER_KEYS_FILE"], {"name": "ROUTER_KEYS_FILE",
+                                                   "value": mount["mountPath"] + "/keys.json"})
+        # The init container (pre-start backup) neither mounts nor names the file.
+        init = json.dumps(pod["initContainers"])
+        self.assertNotIn("management-keys", init)
+        self.assertNotIn("ROUTER_KEYS_FILE", init)

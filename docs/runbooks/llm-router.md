@@ -2312,9 +2312,9 @@ MCP endpoint `/admin/mcp`. A management credential other than the administrator 
 a valid namespace, role admin/operator/viewer/client, access a non-empty subset of local/api/subscription). **A
 malformed or unreadable file stops the router from starting.**
 
-> **Status: delivered, NOT active yet.** The Secret exists, but the router does not mount it or set `ROUTER_KEYS_FILE`
-> until the follow-up deployment change, so the bearer below gets 401 today. The bullets marked *(after activation)*
-> describe the router once that change has rolled out.
+> **Status: active.** `router.yaml` mounts the Secret read-only at `/run/llm-router-keys` (router container only;
+> `defaultMode` 0440, fsGroup 1000, not optional) and sets `ROUTER_KEYS_FILE=/run/llm-router-keys/keys.json`
+> (ailab #2471; the delivery and the reader policy came in #2467).
 
 - **What exists.** Owner decision 2026-12-18: `dev-worker-3-mcp`, role `operator`, namespace `default` (every live route,
   account, pool and key is in `default`), access all three kinds, no route list, for dev-worker-3's route audit over
@@ -2323,13 +2323,13 @@ malformed or unreadable file stops the router from starting.**
   the configuration tools for it at all, so configuration changes go to an administrator, not through this
   credential (llm-router `packages/plugins/mcp/index.ts`, `defaultAgentPolicy`). Administrator-only reads stay closed
   to it: API keys and their usage, bindings, secrets, model probes, the audit log and the configuration history.
-- **(after activation) What else the bearer does.** It is also a valid `/v1` inference bearer on every route in `default`: `test_route`
+- **What else the bearer does.** It is also a valid `/v1` inference bearer on every route in `default`: `test_route`
   runs as the caller, so a route list would break the paid tests the operator role was chosen for. The journal names
   it `dev-worker-3-mcp`. dev-worker-3 keeps its ordinary client key for its own inference.
 - **Custody.** The token was generated inside `openbao-0` (`sys/tools/random`, 32 bytes as 64 hex digits), never on a
   disk or in a transcript. Canonical copy: OpenBao `af/llm-router/management-keys`, field `dev_worker_3_mcp`, which ESO
   (`llm-router-management-keys`, reader policy `af-app-router-sessions`) templates into Secret
-  `llm-router-management-keys`, key `keys.json` (mounted read-only into the router container after activation).
+  `llm-router-management-keys`, key `keys.json`, mounted read-only into the router container.
   dev-worker-3's copy:
   `af/dev-workers/dev-worker-3`, field `llm_router_mcp_token`, used only through `cred exec` (the daily
   `openbao-devworker-provision` Job seed-patches, so an unseeded field survives). That document's other readers
@@ -2340,16 +2340,21 @@ malformed or unreadable file stops the router from starting.**
   below on the new Secret; (3) restart the router (10-minute notice to the dev-workers, outside Relay windows): the old
   token stops working; (4) copy the canonical value into dev-worker-3's field (CAS-bound patch, inside `openbao-0`) and
   compare the two hash prefixes. dev-worker-3's MCP access is down only between (3) and (4).
-- **(after activation) Revoke or roll back.** Remove the router's `ROUTER_KEYS_FILE` env and volume (revert the PR that
-  added them) and restart; check that the old bearer now gets 401 on `/admin/mcp`. Then remove the ExternalSecret, delete both
-  OpenBao fields (`kv metadata delete` the canonical document; `kv patch` cannot drop a field, so rewrite dev-worker-3's
-  document without it, CAS-bound), and narrow the `af-app-router-sessions` policy back (the drift guard: the
-  two-path form becomes BASELINE, the one-path form DESIRED; re-run the Job). To drop only one principal while
-  keeping the file, remove it from the template and restart.
-- **(after activation) The router starts only with this Secret.** The volume is not optional: if the Secret is missing (a rebuilt
+- **Roll back (reversible).** Revert ailab #2471 (one router restart, with the usual notice) and check that the
+  bearer now gets 401 on `/admin/mcp`. STOP there: the Secret, the OpenBao copies and the reader policy stay, so a
+  re-apply of #2471 (after the check below) brings the principal back without re-provisioning.
+- **Revoke (permanent).** First the rollback above. Then remove the ExternalSecret and delete both OpenBao copies
+  (`kv metadata delete` the canonical document; `kv patch` cannot drop a field, so rewrite dev-worker-3's document
+  without it, CAS-bound). Last, narrow the `af-app-router-sessions` policy back (the drift guard: the two-path form
+  becomes BASELINE and the one-path form DESIRED; re-run the Job). To drop only one principal while keeping the file,
+  remove it from the template, run the check below, and restart.
+- **The router starts only with this Secret.** The volume is not optional: if the Secret is missing (a rebuilt
   namespace, an OpenBao rebuild with no `management-keys` document), the router pod waits in `ContainerCreating`.
   Recovery: mint a new value with the custody steps above, `force-sync` the ExternalSecret, run the check below, then
-  start the router; or, to start the router at once, revert the env and volume and add them back later.
+  start the router; or, to start the router at once, revert #2471 and re-apply it later. The mount has no `subPath`, so
+  an ExternalSecret refresh updates the file under a running router that read it at start-up: the file can be ahead of
+  the router, and a new value takes effect at the next restart, planned or not (eviction, drain). So run the check
+  below as soon as a change to the canonical value has synced, not only before a planned restart.
 - **First sync.** The ExternalSecret stays unready (403 from OpenBao) until the `openbao-router-sessions-provision` Job
   has re-run with the two-path policy: delete the completed Job, reconcile Kustomization `openbao`, wait for the Job,
   then `force-sync` the ExternalSecret. `llm-router-sessions` has `wait: false`, so nothing else waits on it.
