@@ -105,8 +105,8 @@ spec:
       labels:
         app: llm-router
       annotations:
-        chifor.me/source-commit: c0ba2db7db645b1a0eeb3f5026f93c54534b90f0
-        chifor.me/release: router-0.1.0-20261217-main-c0ba2db
+        chifor.me/source-commit: 6b77f839acd2dbcbf3529b0598b03710896d5039
+        chifor.me/release: router-0.1.0-20261217-main-6b77f83
     spec:
       automountServiceAccountToken: false # the router needs no API access
       tolerations:
@@ -122,15 +122,15 @@ spec:
       # Recreate stops the previous writer before this consistent backup runs.
       # The pinned script verifies an existing COMPLETE snapshot and exits 0;
       # later restarts never overwrite it. Retain this backup while init is present.
-      # The label stays pre-status-hours-20261217, from deploy 9. Deploys 10 and 11 leave the SQLite schema unchanged,
-      # so init only verifies that snapshot. A new label needs twice the database plus 64 MiB free on /data, and the pinned
-      # script copies the whole database: once Claude session storage is on, do not change the label before the script leaves
-      # the encrypted session rows out (llm-router ADR 0008).
+      # Keep deploy 9's pre-status-hours-20261217. SQLite user_version stays 9. In journal mode deploy 12 adds
+      # neither the optional status_map_slots table nor its six triggers. Init verifies the existing snapshot.
+      # A new label needs twice the database size plus 64 MiB free on /data. The script copies the whole database.
+      # Once Claude session storage is on, keep the label until the script omits encrypted sessions (llm-router ADR 0008).
       # The container name is historical (it dates from the 2026-11-24 inference-sessions migration) and is kept:
       # runbooks and log commands name it. It backs up before every label, not only that one.
       initContainers:
         - name: backup-before-inference-sessions
-          image: registry.chifor.me/llm-router/router@sha256:01390ab0122bc440242d68573502bdaf49a7f601dce2cbf115014308c2fd34f5
+          image: registry.chifor.me/llm-router/router@sha256:49276e0373834f7c9f8aa1a41794d631c2d92537e276ce296b903f5704043bdb
           command: [node, /app/deploy/backup-router.mjs]
           env:
             - {name: ROUTER_BACKUP_LABEL, value: pre-status-hours-20261217}
@@ -146,10 +146,10 @@ spec:
             - {name: tmp, mountPath: /tmp}
       containers:
         - name: router
-          # llm-router main c0ba2db (deploy 11) adds two fixes to a3234ec. #297 logs plugin.refused with a reason for
-          # each refused entry at startup. The plugins.startup summary lists refused and disabled entries separately.
-          # #296 omits sessionStorage, thinking, contextManagement and promptCache from provider-claude saves while
-          # they are off on defaults epoch 0. This pin changes no settings and leaves ROUTER_SESSION_KEY unset.
+          # llm-router main 6b77f83 (deploy 12) adds eight merges to c0ba2db. After a Claude subscription stalls,
+          # #308 can refresh its limits in the background. One automatic probe per pod runs outside maxRunning
+          # with a 20 s deadline. Weekly Status reads stay on the journal (ROUTER_STATS_READ_MODE unset).
+          # This pin changes no saved settings and leaves ROUTER_SESSION_KEY unset.
           # #284's Claude catalogue, CLI profiles and canary stay off here, as in deploy 8: the saved claudeVersion stays
           # 2.1.283, and this deployment sets neither ROUTER_CLAUDE_CLI_CANARY nor ROUTER_CLAUDE_MODEL_ALIASES. Setting
           # either one, or saving claudeVersion 2.1.321, switches the seats it names (the last two: every Claude seat) to the
@@ -158,13 +158,13 @@ spec:
           # deployment sets neither of its two variables. Setting it, directly or through a new envFrom, ACTIVATES a plugin
           # that has never been staged or rolled here: that is an owner decision with its own runbook (llm-router ADR 0006),
           # never a side effect of wiring a secret.
-          # Relay publication 196241, archive sha256:191df62954734694420e9fee5daa0e35ce55435fd3a548dccebc40fc968375b3.
-          # Two independent builds matched CI. See relay-router-main-c0ba2db-20261218.md for the startup smoke
-          # and what to compare after the roll. No cluster rehearsal or ailab end-to-end test.
-          # Reverting this pin restores a3234ec on both containers
-          # (registry.chifor.me/llm-router/router@sha256:ad238e872f8875956d87b91aa563ac0fe7bf6315fef2007c24bd1edfeff18758).
-          # a3234ec reads every provider-claude save from c0ba2db. Check the saved keys before going back to 16a1f62.
-          image: registry.chifor.me/llm-router/router@sha256:01390ab0122bc440242d68573502bdaf49a7f601dce2cbf115014308c2fd34f5
+          # Relay packaging 45ff22c2237d, archive sha256:17efa8c8b2a85e3a7420dde2e1027eb227022c6e597ed72446c041cbe0d7e7e8.
+          # Two local builds matched, and Relay run 196400 published the same manifest (receipt
+          # deployment-images-196400.json). See relay-router-main-6b77f83-20261218.md for the startup smoke, probe checks
+          # and rollback. No cluster rehearsal, ailab end-to-end test or production-copy rehearsal of the weekly reader.
+          # Reverting this journal-mode pin restores c0ba2db on both containers without a database or settings change
+          # (registry.chifor.me/llm-router/router@sha256:01390ab0122bc440242d68573502bdaf49a7f601dce2cbf115014308c2fd34f5).
+          image: registry.chifor.me/llm-router/router@sha256:49276e0373834f7c9f8aa1a41794d631c2d92537e276ce296b903f5704043bdb
           imagePullPolicy: IfNotPresent
           workingDir: /app
           command: [node, dist/apps/router/main.js]
@@ -353,23 +353,22 @@ spec:
             failureThreshold: 3
           # Memory: the router process runs at ~310 MiB (measured 2026-10-13); image jobs in the Assistant add at most
           # 512 MiB at their maximum sizes (llm-router tests/image-memory.test.ts, enforced ceiling; measured 341-419 MiB
-          # on Linux), and each Claude Code run adds ~210 MiB (Claude Code 2.1.281, sdk-resume). The pod runs at most
-          # provider-claude `maxRunning` runs at once: llm-router #102, default 2. The value is NOT in this file; it is
-          # a live plugin setting in /data/plugins.yml (admin API), set to 8 once this limit had rolled out, and
-          # reverting this file does not reset it. Worst case at 8: 310 + 512 + 8 x 210 = ~2.5 GiB, ~70% of 3584Mi.
-          # The setting accepts up to 32, but this limit holds 8 at ~70% and ~13 at 100%: keep maxRunning <= 8 here, and
-          # raise the limit first for more (limit >= (822 + N x 210) / 0.7 MiB).
-          # Even at 2 runs the worst case (~1.2 GiB) filled ~97% of the old 1280Mi, so never go back below 2Gi; lower
-          # the setting BEFORE lowering this limit. Request 2560Mi: the 8-run worst case, reserved on the node so other
-          # pods cannot overcommit it (one replica and Recreate do not prevent that); keep it in step with maxRunning.
-          # CPU 4: eight Claude Code start-ups at once.
+          # on Linux), and each Claude Code run adds ~210 MiB (Claude Code 2.1.281, sdk-resume). The live provider-claude
+          # setting maxRunning in /data/plugins.yml caps requests and manual checks (default 2, set to 8 via admin API).
+          # Reverting the manifest leaves it set. Since deploy 12 one extra process runs #308's automatic seat check,
+          # outside maxRunning. The rule: sizing = 822 + (N + 1) x 210 MiB for N = maxRunning (the +1 is that probe);
+          # request >= sizing; limit >= sizing / 0.7. At N = 8: sizing 2712 MiB, so the request is 2816Mi and the
+          # limit 4096Mi (>= 3874), 2712 / 4096 = about 66%; both raised with deploy 12 (operator, 2026-12-18; they
+          # were 2560Mi and 3584Mi). 4096Mi holds about 14 runs at 100% ((4096 - 822 - 210) / 210). Keep
+          # maxRunning <= 8 here: the 0.7 rule allows at most 8 with this limit. Before raising it, raise the
+          # request and limit first. Lower the setting before lowering the limit. Never go below 2Gi.
           resources:
             requests:
               cpu: 100m
-              memory: 2560Mi
+              memory: 2816Mi
             limits:
               cpu: "4"
-              memory: 3584Mi
+              memory: 4096Mi
           securityContext:
             allowPrivilegeEscalation: false
             readOnlyRootFilesystem: true

@@ -1587,9 +1587,9 @@ too").
   - Worst case at 8 runs: 310 + 512 (Assistant image jobs) + 8 × 210 ≈ 2.5 GiB, about 70 % of the limit.
   - **The old 1280Mi was already too small.** At the old cap of 2, the worst case (310 + 512 + 2 × 210 ≈ 1.2 GiB)
     filled about 97 % of it. Never go back below 2Gi, whatever the cap.
-  - The request is 2560Mi, the 8-run worst case, reserved on the node.
+  - The request was 2560Mi, the 8-run worst case, reserved on the node. **From deploy 12 it is 2816Mi**
+    (see below).
     - One replica with `Recreate` does not stop other pods from overcommitting the node; a request does.
-    - Keep the request in step with `maxRunning`: `822 + N × 210` MiB.
   - The agent nodes have 16 GiB at about 20 % used.
 
 **After the rollout** (live setting): `maxRunning` 2 → 8.
@@ -1597,11 +1597,17 @@ too").
   it.
 - Set it only once the pod with the 3584Mi limit is running.
 - Before ever lowering the limit, lower the setting first.
-- **The ceiling is the memory, not the schema.** The setting accepts 1-32, but 3584Mi holds 8 runs at about 70 % and
-  about 13 at 100 % ((3584 − 310 − 512) / 210).
+- **The ceiling is the memory, not the schema.** The setting accepts 1-32. From deploy 12 the limit is 4096Mi,
+  which holds 8 runs plus the automatic check at about 66 % and about 14 runs at 100 % ((4096 − 822 − 210) / 210).
+  (Until deploy 12: 3584Mi, 8 runs at about 70 %, about 13 at 100 %.)
   - Keep `maxRunning` at 8 or below with this limit. An OOM kill drops every request in flight on the single
     `Recreate` replica.
-  - For more runs, raise the limit first, to at least `(822 + N × 210) / 0.7` MiB for N runs, then the setting.
+  - **From [deploy 12](relay-router-main-6b77f83-20261218.md#pod-resources)**, `maxRunning` caps requests and manual
+    checks. One automatic Claude seat check can run alongside them. **The rule:** sizing = `822 + (N + 1) × 210` MiB
+    for N = `maxRunning` (the +1 is that check); the request is at least the sizing; the limit is at least the sizing
+    divided by 0.7. At N = 8 the sizing is 2712 MiB, so the request is **2816Mi** (was 2560Mi) and the limit
+    **4096Mi** (was 3584Mi; ≥ 3874), about 66 % at the worst case. With 4096Mi the 0.7 rule allows at most N = 8.
+    Before raising `maxRunning`, raise the request and the limit by the same rule.
 
 **Rolled out 2026-10-13.** ailab PR #1311 merged as `2237b6dd`.
 - **Rollout:** Flux applied it at 16:35 UTC.
