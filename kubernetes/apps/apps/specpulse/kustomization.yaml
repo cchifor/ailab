@@ -380,6 +380,8 @@ patches:
                   requests:
                     memory: 1Gi
   # Block storage for the SQLite database: Trident iSCSI, ReadWriteOnce, Retain, honours fsGroup.
+  # Size 25Gi (owner decision 2026-12-18). The next checked backup exceeds the remaining free space.
+  # Grow the volume before replacing the pod so the init container can finish without removing backups.
   # Size 15Gi (owner decision 2026-12-09): the chart's 5Gi filled up. The DB is ~570 MiB, and /data/backups holds the
   # five rotating copies (~500 MB each) plus two hand-made 2026-12-01 pre-rebuild copies. The startup backup writes a
   # full new copy BEFORE pruning, so the volume needs room for DB + KEEP copies + one more. At 5Gi that failed closed
@@ -393,7 +395,7 @@ patches:
         value: qnap-iscsi
       - op: replace
         path: /spec/resources/requests/storage
-        value: 15Gi
+        value: 25Gi
   # The Router seat: the public origin (pods reach it over the NetworkPolicy's 443 egress; it resolves to Cloudflare
   # public addresses, outside the policy's private-range exclusions). [router] is the Messages seat on claude-sub-opus;
   # [router-chat] (specpulse ADR 0012) is the Chat Completions seat on pool-codex, PROVISIONED for the astra profile
