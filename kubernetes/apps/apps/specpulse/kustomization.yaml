@@ -14,7 +14,7 @@ images:
   # Data: the 2026-11 backfill cleared and rebuilt the collected data (five as-of runs, done 2026-11-29), and its
   # pre-clear restore points were deleted the same day with the owner's approval, so no pre-backfill data exists to
   # restore. The older compatibility notes below are historical. See the current rollback instructions by the pin.
-  # Backup sources include Velero daily and weekly backups and /data/backups.
+  # Historical Velero reference: specpulse-postbackfill-20261129. Other backups: daily, weekly and /data/backups.
   #
   # Historical migration and compatibility notes through #106. Current rollback instructions are by the image below.
   # Migrations since the older targets, all additive (an older db.migrate() applies pending migrations only and never
@@ -293,6 +293,12 @@ images:
   # Model accounts and token spending (#139), main 8322368e4dfdcc5f2682a645d613d5430ca542ec, publish run 196511.
   # Schema 0028 preserves the current seat and imports retained usage. The new token limit starts inactive.
   # SP_ROUTER_ORIGIN enables route discovery for scoped keys. The shared subscription bridge remains off.
+  # This standalone overlay uses the same Router origin as the seats below. The image transformer updates
+  # all four images: prepare, backup, github-token and the server. Hosted uses a separate overlay.
+  # The existing backup init in manifests.yaml runs /opt/specpulse/scripts/backup.sh before the server migrates.
+  # Record the checked path from the replacement pod's backup log (copied to or unchanged since):
+  # /data/backups/specpulse-YYYYMMDDTHHMMSSZ.db (UTC). Verify schema 0027 and preserve this copy before
+  # the five-copy rotation expires it. In maintenance, stage a copy as /data/restore.db per the runbook.
   # Prefer a forward fix. To downgrade, stop all schedulers in maintenance, preserve subsequent writes and
   # restore the checked pre-upgrade schema 0027 backup before starting the previous image. Do not just re-pin.
   # Previous image sha256:5306f19f55f13b4f7f27a556b5afa596b6cb38955ec2d8ac699dde61d814d0d1
