@@ -1,6 +1,11 @@
 """Clone the standalone specpulse.chifor.me database into the hosted kartra.com workspace
 (plans/2026-12-14-specpulse-standalone-clone-plan.md; record docs/runbooks/specpulse-standalone-clone-20261214.md).
 
+2026-12-18, the REFRESH (plans/2026-12-18-specpulse-kartra-refresh-plan.md): the workspace already holds the first
+clone and its own hosted state. The clone replaces the data again; the hosted state is checked (hosted_writes, a
+three-way comparison with BASE) and carried: the users, the stored secrets, the plugin and page settings, the judgement
+settings row, and the operational schedule and contributor visibility. The first run's executed copy is commit 476d64a1.
+
 One file, fed on stdin:  kubectl exec -i <pod> -- python - <command> [args...] < clone.py
 Every command fails closed (nonzero exit) and prints only counts, digests, booleans, table and route names, and exception
 TYPES. Never row contents, repository names, settings values or secret values.
@@ -22,9 +27,9 @@ import shutil
 import sqlite3
 import stat
 import sys
-import threading
 import time
 import zlib
+from collections import Counter
 from pathlib import Path
 
 os.umask(0o077)
@@ -39,15 +44,47 @@ KEY_DIRS = (ROOT / "run/specpulse/keys", ROOT / "mnt/github-token")
 STAMP = r"20\d{6}T\d{6}Z"
 SNAP_RE = re.compile(re.escape(str(DATA)) + rf"/\.clone-{STAMP}\.db")
 STAGE_RE = re.compile(re.escape(str(DATA)) + rf"/\.clone-{STAMP}")
-# Tables an untouched hosted workspace may hold rows in. Anything else means it is in use: refuse.
-TARGET_ALLOWED = {"scheduler_state", "schema_migrations", "secret_generation", "unclear_restoration", "users"}
-# Files a workspace directory may hold (no api-key: the clone must not inherit or find a seat credential).
-WS_FILES = {"app.db", "app.db-wal", "app.db-shm", "seats.toml"}
+# The refresh's three-way base: the workspace's restore point from before its 2026-12-15 roll (07:28Z, schema 0022). The
+# first clone's app came up at 00:56Z, so B holds the hosted's writes of 00:56-07:28Z: a row there that carries a
+# timestamp after the first clone's snapshot (STAMP 20261214T215130Z) is counted as the hosted's (WINDOW_FROM..BASE_TAKEN).
+# precheck migrates a COPY of BASE to this image's schema (stage/base.db) so all three compare over the same columns.
+BASE = DATA / ".pre-roll-20261215-8f9983e2" / f"{REALM}.db"
+WINDOW_FROM = "2026-12-14T21:51:30"
+BASE_TAKEN = "2026-12-15T07:29:00"
+# The first clone as installed (record docs/runbooks/specpulse-standalone-clone-20261214.md): BASE must still hold these
+# counts, so nothing was added to or removed from them in the window. CLONE_FIRST_COUNTS is for the rehearsal only.
+FIRST_COUNTS = json.loads(os.environ["CLONE_FIRST_COUNTS"]) if os.environ.get("CLONE_ROOT") and os.environ.get(
+    "CLONE_FIRST_COUNTS") else {"runs": 23, "requirements": 11453, "ci_cases": 313580}
+# Files a workspace directory may hold. seats.toml and router-key are the hosted analyses' seat (runbook "The kartra.com
+# workspace: analyses with the standalone's keys"); the refresh replaces app.db only. No api-key.
+WS_FILES = {"app.db", "app.db-wal", "app.db-shm", "seats.toml", "router-key"}
+# Tables in which the hosted's own writes are expected, and what the refresh does with them: users, secrets,
+# secret_generation, model_plugins, page_access and settings (the judgement row, two operational fields) are carried;
+# scheduler_state is rebuilt by the scheduler; schema_migrations differ only in applied_at; the two budget rows are
+# derived by migrations 0027/0028 and the source's are kept. The spend ledgers are NOT here: a ledger row the workspace
+# inserted, edited or deleted since B stops the refresh (row for row, three-way). A row the workspace never touched
+# follows the source, which may have moved it: the source's ledgers are kept (spend_writes adds the call coverage).
+# A hosted write in any OTHER table stops the refresh: dropping it is an owner decision.
+HOSTED_OWNED_OK = {"users", "secrets", "secret_generation", "scheduler_state", "settings", "schema_migrations",
+                   "model_plugins", "page_access", "api_budget", "token_budget"}  # not the spend ledgers (codex r2)
+# The source's own bindings (its credentials, seats, runs in flight, guided connections and accounts): never copied.
+SOURCE_ONLY = ("secrets", "seat_parks", "run_lease", "scheduler_state", "workspace_connections", "connection_audit",
+               "model_accounts", "pending_route_removals")
+# Carried whole from the workspace into the clone.
+CARRIED = ("users", "secrets", "model_plugins", "page_access")
+OPERATIONAL_CARRY = ("schedule_cron", "contributors_visibility")
+# Tables without a run column whose rows a run records: (the recording table, the key columns it shares). A source row
+# missing from the workspace and B counts as the hosted's deletion only if one of the first clone's runs used it.
+USED_BY_RUN = {"requirement_versions": ("run_requirement_status", ("req_key", "version_hash"))}
+# Must be empty in the workspace: a guided setup, connection or account would change its seat path (legacy seats file).
+TARGET_EMPTY = ("workspace_setup", "workspace_connections", "model_accounts", "pending_route_removals")
 # The only tables whose row counts the transformation may change.
-CLEARED = {"users", "secrets", "seat_parks", "run_lease", "scheduler_state"}
+CLEARED = set(SOURCE_ONLY) | set(CARRIED)
 SETTINGS_CLASSES = {"judgement", "operational", "retrieval", "scoring", "sources"}
 REQUEST_TABLES = ("run_requests", "validation_requests", "insight_requests", "test_review_requests")
-TERMINAL_JOBS = ("done", "failed", "superseded")
+# Terminal job states: everything outside the app's own open set (migration 0004's jobs_active index: queued, deferred,
+# reserved, sent, received). 2026-12-18: the source has 2 'cancelled' jobs (a requirement no longer queued).
+TERMINAL_JOBS = ("done", "failed", "superseded", "cancelled", "lost")
 SIDECARS = ("-wal", "-shm", "-journal")
 MIN_SECRET = 12
 # smoke: every parameterless GET route must answer 200, except these (the inner app has no /login in hosted mode)
@@ -168,12 +205,14 @@ def quiet(c, *, integrity):
             k and p.append(f"{t} pending/started {k}")
         k = n("select count(*) from schedule_fires where state = 'started'")
         k and p.append(f"schedule_fires started {k}")
-        k = n("select count(*) from jobs where state not in (?, ?, ?)", *TERMINAL_JOBS)
+        k = n(f"select count(*) from jobs where state not in ({','.join('?' * len(TERMINAL_JOBS))})", *TERMINAL_JOBS)
         k and p.append(f"non-terminal jobs {k}")
         k = n("select count(*) from validation_calls where settled = 0")
         k and p.append(f"unsettled validation calls {k}")
         k = n("select count(*) from agent_calls where state in ('prepared', 'sent')")
         k and p.append(f"agent calls in flight {k}")
+        k = n("select count(*) from token_spend where state = 'held'")  # 0028: a dispatched call's reservation
+        k and p.append(f"token reservations held {k}")
         if migrations(c) != image_migrations():
             p.append("migration set differs from this image's")
         if integrity:
@@ -220,9 +259,17 @@ def cmd_size(path):
     print(db_bytes(path))
 
 
+SNAP_STEP_PAGES = 131072  # 512 MiB at 4 KiB pages: the source read lock is held for one step at a time
+SNAP_RESTARTS = 5
+
+
 def cmd_snapshot(src, dst, deadline_s="900"):
-    """VACUUM INTO from a mode=ro connection, watched: free space, WAL growth and time are bounded; a stopped copy is
-    removed. mode=ro may create the source's -shm/-wal if absent (the running app has them open already)."""
+    """SQLite's online backup API from a mode=ro connection: the method of the app's own `specpulse backup`. (2026-12-18:
+    VACUUM INTO from a read-only connection fails on migration 0028's token_spend with SQLite 3.40.1, "table
+    vacuum_db.token_spend has 14 columns but 15 values were supplied"; from a read-write connection it works, and
+    sanitize's VACUUM INTO runs on its own read-write work copy.) The copy is consistent: a write by the app between two
+    steps restarts it from the first page. Bounded between steps: free space, the source WAL, time, restarts; a stopped
+    copy is removed. mode=ro may create the source's -shm/-wal if absent (the running app has them open already)."""
     SNAP_RE.fullmatch(dst) or refuse("snapshot path")
     os.path.lexists(dst) and refuse("snapshot exists")
     size = db_bytes(src)
@@ -230,43 +277,50 @@ def cmd_snapshot(src, dst, deadline_s="900"):
     wal = Path(src + "-wal")
     w0 = wal.stat().st_size if wal.exists() else 0
     c = ro(src)
-    why, done = [], threading.Event()
-
-    def watch():
-        t0 = time.monotonic()
-        while not done.wait(2):
-            w = wal.stat().st_size if wal.exists() else 0
-            reason = ("free space below 1 GiB" if free_bytes(DATA) < (1 << 30) else
-                      "source WAL above 2 GiB" if w > (2 << 30) else
-                      "deadline" if time.monotonic() - t0 > float(deadline_s) else None)
-            if reason:
-                why.append(reason)
-                c.interrupt()
-                return
-    t = threading.Thread(target=watch, daemon=True)
-    t.start()
     t0 = time.monotonic()
-    kept = False
-    try:  # any failure (watchdog, disk full, ...) removes the partial copy: the live app shares this volume
+    seen = {"left": None, "restarts": 0, "steps": 0}
+
+    class Stop(Exception):
+        pass
+
+    def progress(status, remaining, _total):
+        seen["steps"] += 1
+        if status in (0, 101):  # SQLITE_OK / SQLITE_DONE: a step that copied (BUSY/LOCKED retries are not counted)
+            # a step that did not lower `remaining` started again from the first page
+            if seen["left"] is not None and remaining >= seen["left"] and remaining > 0:
+                seen["restarts"] += 1
+            seen["left"] = remaining
+        w = wal.stat().st_size if wal.exists() else 0
+        reason = ("free space below 1 GiB" if free_bytes(DATA) < (1 << 30) else
+                  "source WAL above 2 GiB" if w > (2 << 30) else
+                  "deadline" if time.monotonic() - t0 > float(deadline_s) else
+                  "the app kept writing (restarts)" if seen["restarts"] > SNAP_RESTARTS else None)
+        if reason:
+            raise Stop(reason)
+    kept = created = False
+    try:  # any failure (a bound, disk full, ...) removes the partial copy: the live app shares this volume
+        fd = os.open(dst, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        created = True  # only a file this call created is ever removed (O_EXCL lost to another invocation: not ours)
+        os.close(fd)
+        d = sqlite3.connect(dst, isolation_level=None)
         try:
-            c.execute("VACUUM INTO ?", (dst,))
-        except sqlite3.OperationalError:
-            if not why:
-                raise
+            c.backup(d, pages=SNAP_STEP_PAGES, progress=progress)
+        except Stop as e:
+            refuse(f"snapshot stopped: {e}; partial copy removed")
         finally:
-            done.set()
-            t.join()
+            d.close()
             c.close()
-        why and refuse("snapshot stopped: " + why[0] + "; partial copy removed")
         os.chmod(dst, 0o600)
         real_file(dst)
+        no_sidecars(dst)
         kept = True
     finally:
-        if not kept:
+        if created and not kept:
             for s in ("",) + SIDECARS:
                 Path(dst + s).unlink(missing_ok=True)
     w1 = wal.stat().st_size if wal.exists() else 0
-    print(f"snapshot {Path(dst).stat().st_size} B in {time.monotonic() - t0:.1f} s | source wal {w0 >> 20} -> {w1 >> 20} MiB")
+    print(f"snapshot {Path(dst).stat().st_size} B in {time.monotonic() - t0:.1f} s ({seen['steps']} steps, "
+          f"{seen['restarts']} restarts) | source wal {w0 >> 20} -> {w1 >> 20} MiB")
     print("digest", sha256(dst))
 
 
@@ -313,12 +367,12 @@ def inflated_has(v, needles, over):
         return False
 
 
-def logical_hits(c, needles):
+def logical_hits(c, needles, skip=()):
     """Values (any table, any column) containing a needle, as stored or after zlib inflation (in full), the
     application's only compression. Covers values split across overflow pages, which a byte scan can miss."""
     hits = 0
     over = max(len(x) for x in needles) - 1
-    for t in tables(c):
+    for t in (x for x in tables(c) if x not in skip):
         cols = [r[1] for r in c.execute(f"pragma table_info({qi(t)})")]
         for row in c.execute(f"select {','.join(qi(x) for x in cols)} from {qi(t)}"):
             for v in row:
@@ -396,6 +450,18 @@ def registry_members():
     return ready, founder
 
 
+def cmd_base():
+    """Target, read-only: the three-way base exists as a plain file, opens immutable, is intact and holds this realm's
+    workspace (the founder row)."""
+    real_file(BASE)
+    b = ro(BASE, immutable=True)
+    b.execute("pragma quick_check").fetchone()[0] == "ok" or refuse("base quick_check")
+    ready, founder = registry_members()
+    b.execute("select count(*) from users where username = ?", (founder,)).fetchone()[0] == 1 or refuse("base has no founder row")
+    print("base ok |", Path(BASE).stat().st_size >> 20, "MiB | last migration", migrations(b)[-1], "| first-clone counts",
+          first_counts(b))
+
+
 def cmd_pending():
     """The runbook's scale-down precondition: nothing mid-provisioning, in ANY customer."""
     k = ro(REGISTRY).execute("select count(*) from members where stage in ('reserved', 'linked')").fetchone()[0]
@@ -415,10 +481,18 @@ def checkpoint_workspace():
     no_sidecars(WS / "app.db")
 
 
+def table_rows(c, t):
+    """Columns and every row of t, in key order (the carried tables are small)."""
+    cols = [r[1] for r in c.execute(f"pragma table_info({qi(t)})")]
+    return cols, c.execute(f"select {','.join(qi(x) for x in cols)} from {qi(t)} order by 1").fetchall()
+
+
 def target_state(ready, founder, live=False):
-    """The workspace: only its hosted users, every one a ready member, the founder an admin; the expected files.
-    Offline (checkpointed) by default; live=True is precheck's online read beside the running app.
-    Returns users columns, rows, their digest, secret_generation, page size, schema."""
+    """The workspace: only its hosted users, every one a ready member, the founder an admin; the expected files; no
+    guided setup, connection or account; no spending limit of its own. Offline (checkpointed) by default; live=True is
+    precheck's online read beside the running app. Returns users columns, rows, their digest, secret_generation, page
+    size, schema, and the carried state: {table: (cols, rows)} for CARRIED but users, the judgement settings row and the
+    operational fields."""
     st = os.lstat(WS)
     (stat.S_ISDIR(st.st_mode) and st.st_uid == os.getuid()) or refuse("workspace directory: not a plain directory of the app user")
     extra = sorted(set(os.listdir(WS)) - WS_FILES)
@@ -427,20 +501,248 @@ def target_state(ready, founder, live=False):
     # offline and just checkpointed: immutable, as a plain mode=ro open would recreate -wal/-shm.
     # live: a normal read-only reader beside the app, which holds the sidecars open already.
     t = ro(WS / "app.db", immutable=not live)
-    c = counts(t)
-    data = sorted(k for k, n in c.items() if n and k not in TARGET_ALLOWED)
-    data and refuse(f"workspace holds data in {data}")
+    t.execute("begin")
     migrations(t) == image_migrations() or refuse("workspace migration set")
+    for name in TARGET_EMPTY:
+        t.execute(f"select count(*) from {qi(name)}").fetchone()[0] == 0 or refuse(f"the workspace has {name} rows")
+    t.execute("select count(*) from api_budget where limit_cents is not null").fetchone()[0] == 0 or refuse("the workspace has a monthly API limit")
+    t.execute("select count(*) from token_budget where ceiling is not null").fetchone()[0] == 0 or refuse("the workspace has a token ceiling")
     cols = [r[1] for r in t.execute("pragma table_info(users)")]
     rows = t.execute(f"select {','.join(qi(x) for x in cols)} from users order by id").fetchall()
     for u in (dict(zip(cols, r)) for r in rows):
         (u["password_hash"] == b"" and u["username"] in ready) or refuse("a workspace user is not a ready hosted member")
     [dict(zip(cols, r))["role"] for r in rows if dict(zip(cols, r))["username"] == founder] == ["admin"] or refuse("founder row / role")
     g = t.execute("select n from secret_generation where id = 1").fetchone()
+    carry = {name: table_rows(t, name) for name in CARRIED if name != "users"}
+    scols = [r[1] for r in t.execute("pragma table_info(settings)")]
+    jrow = t.execute(f"select {','.join(qi(x) for x in scols)} from settings where class = 'judgement'").fetchall()
+    len(jrow) == 1 or refuse("workspace judgement settings row")
+    carry["judgement"] = (scols, jrow)
+    op = t.execute("select json from settings where class = 'operational'").fetchall()
+    len(op) == 1 or refuse("workspace operational settings row")
+    op = json.loads(op[0][0])
+    all(f in op for f in OPERATIONAL_CARRY) or refuse("workspace operational fields")
+    carry["operational"] = {f: op[f] for f in OPERATIONAL_CARRY}
     out = cols, rows, hashlib.sha256(repr(rows).encode()).hexdigest(), (g[0] if g else 0), \
-        t.execute("pragma page_size").fetchone()[0], schema(t)
+        t.execute("pragma page_size").fetchone()[0], schema(t), carry
+    t.execute("commit")
     t.close()
     return out
+
+
+def carry_digest(carry):
+    return hashlib.sha256(repr(sorted((k, repr(v)) for k, v in carry.items())).encode()).hexdigest()
+
+
+def _ts(v):
+    """'YYYY-MM-DDTHH:MM:SS' of an ISO-looking string, else None."""
+    if isinstance(v, str) and re.match(r"\d{4}-\d\d-\d\d[T ]\d\d:\d\d:\d\d", v):
+        return v[:10] + "T" + v[11:19]
+    return None
+
+
+def _window(values):
+    return any(WINDOW_FROM < s <= BASE_TAKEN for s in (_ts(v) for v in values) if s)
+
+
+def _old(values):
+    """Every timestamp of the row is from before the first clone's snapshot (and it has one): it existed then."""
+    ts = [s for s in (_ts(v) for v in values) if s]
+    return bool(ts) and max(ts) <= WINDOW_FROM
+
+
+def _digest(values):
+    return hashlib.sha256(repr(tuple(values)).encode()).digest()[:16]
+
+
+def hosted_writes(H, S, B):
+    """Read-only three-way check over ONE schema: the workspace now (H), the source copy (S), the workspace before its own
+    writes (B, migrated to this schema). A keyed row of H is unchanged by the refresh if it equals the source's; the
+    source's to replace if it equals B's (the hosted has not written it since B); otherwise the hosted's own write. A row
+    equal to B's but carrying a timestamp in the window before B (WINDOW_FROM..BASE_TAKEN) may be the hosted's too. Keys
+    of B that the workspace no longer has while the source does are hosted deletions. Tables without a primary key
+    (whose rowids VACUUM may renumber) are compared as multisets of rows: per distinct row, the workspace's multiplicity
+    against the source's and B's. Returns ({table: Counter}, [refusals]): a hosted write or deletion outside
+    HOSTED_OWNED_OK is a refusal."""
+    report, bad = {}, []
+    # the first clone's last run: a row that references a later run cannot have been in it, whatever its timestamps
+    # (commit times are timestamps too)
+    run_max = B.execute("select coalesce(max(id), 0) from runs").fetchone()[0]
+    for t in tables(H):
+        info = H.execute(f"pragma table_info({qi(t)})").fetchall()
+        cols = [r[1] for r in info]
+        pk = [r[1] for r in sorted(info, key=lambda r: r[5]) if r[5] > 0]
+        cnt, n = Counter(), len(pk)
+        sel = ",".join(qi(x) for x in pk + cols)
+        run_cols = [cols.index(r[3]) for r in H.execute(f"pragma foreign_key_list({qi(t)})") if r[2] == "runs"]
+
+        def is_old(row):
+            return _old(row) and not any(isinstance(row[i], int) and row[i] > run_max for i in run_cols)
+        if n:
+            def keyed(c, old=None):
+                out = {}
+                for r in c.execute(f"select {sel} from {qi(t)}"):
+                    out[r[:n]] = _digest(r[n:])
+                    if old is not None and is_old(r[n:]):
+                        old.add(r[:n])
+                return out
+            s_old = set()
+            sk, bk = keyed(S, s_old), keyed(B)
+            seen = set()
+            for r in H.execute(f"select {sel} from {qi(t)}"):
+                k, row = r[:n], r[n:]
+                seen.add(k)
+                d = _digest(row)
+                if sk.get(k) == d:
+                    cnt["same"] += 1
+                elif bk.get(k) == d and not _window(row):
+                    cnt["source moved" if k in sk else "dropped by the source"] += 1
+                elif bk.get(k) == d:
+                    cnt["hosted window write"] += 1
+                else:
+                    cnt["hosted write"] += 1
+            cnt["hosted deletion"] += sum(1 for k in bk if k not in seen and k in sk)
+            # a source row that neither the workspace nor B has, though all its timestamps predate the first clone's
+            # snapshot: it was in the first clone unless the source wrote it later with old timestamps. Ambiguous.
+            missing = [k for k in s_old if k not in seen and k not in bk]
+            if missing and t in USED_BY_RUN:  # no run column: in the first clone only if one of its runs used the row
+                ref, kc = USED_BY_RUN[t]
+                # the filter matches primary-key tuples against kc tuples: any other key shape would empty it silently
+                tuple(pk) == kc or refuse(f"{t}: primary key {pk} is not {list(kc)}; USED_BY_RUN cannot filter it")
+                used = set(S.execute(f"select distinct {','.join(qi(x) for x in kc)} from {qi(ref)} where run_id <= ?",
+                                     (run_max,)))
+                missing = [k for k in missing if k in used]
+            cnt["old source row missing"] += len(missing)
+        else:
+            def multi(c, win=None, old=None):
+                m = Counter()
+                for r in c.execute(f"select {sel} from {qi(t)}"):
+                    d = _digest(r)
+                    m[d] += 1
+                    if win is not None and _window(r):
+                        win.add(d)
+                    if old is not None and is_old(r):
+                        old.add(d)
+                return m
+            win, s_old = set(), set()
+            hm, sm, bm = multi(H, win), multi(S, old=s_old), multi(B)
+            cnt["old source row missing"] += sum(sm[d] for d in s_old if d not in hm and d not in bm)
+            for d in set(hm) | set(bm):
+                h, s, b = hm[d], sm[d], bm[d]
+                if h == s:
+                    cnt["same"] += h
+                elif h == b and d not in win:
+                    cnt["source moved"] += h
+                elif h == b:
+                    cnt["hosted window write"] += h
+                else:
+                    cnt["hosted write" if h > b else "hosted deletion"] += abs(h - b)
+        cnt = Counter({k: v for k, v in cnt.items() if v})
+        report[t] = cnt
+        if t not in HOSTED_OWNED_OK:
+            own = cnt["hosted write"] + cnt["hosted window write"] + cnt["hosted deletion"]
+            if t not in SOURCE_ONLY:  # the clone does not keep the source's rows there: nothing comes back
+                own += cnt["old source row missing"]
+            own and bad.append(f"{t}: {own}")
+    return report, bad
+
+
+def settings_writes(H, S, B):
+    """HOSTED_OWNED_OK covers the settings ROWS; their fields are checked here, on the effective settings (missing
+    fields filled with the defaults, as the app reads them). Every judgement field is carried (the row is). Of the
+    other classes only OPERATIONAL_CARRY is carried: a field the workspace changed since B, to a value that is not the
+    source's, would be lost. If B's row of a class was itself saved in the window (a timestamp after the first clone's
+    snapshot), B's own values may be the hosted's too: then any non-carried field that differs from the source's is
+    refused. Returns the refusals (class.field names)."""
+    import dataclasses
+    from specpulse import config
+    eff = [config.load_settings(c) for c in (H, S, B)]
+    cols = [r[1] for r in B.execute("pragma table_info(settings)")]
+    b_window = {r[cols.index("class")] for r in B.execute(f"select {','.join(qi(x) for x in cols)} from settings")
+                if _window(r)}
+    bad = []
+    for cls in sorted(SETTINGS_CLASSES - {"judgement"}):
+        h, s, b = (dataclasses.asdict(getattr(e, cls)) for e in eff)
+        for f in sorted(h):
+            if cls == "operational" and f in OPERATIONAL_CARRY or h[f] == s.get(f):
+                continue
+            if h[f] != b.get(f) or cls in b_window:
+                bad.append(f"{cls}.{f}")
+    return bad
+
+
+def spend_writes(H, S):
+    """The source's ledgers replace the workspace's: every workspace spend row must belong to a call the source has."""
+    bad = []
+    for t in ("api_spend", "token_spend"):
+        hs = {r[0] for r in H.execute(f"select call_id from {qi(t)} where call_id is not null")}
+        ss = {r[0] for r in S.execute(f"select call_id from {qi(t)} where call_id is not null")}
+        hn = H.execute(f"select count(*) from {qi(t)} where call_id is null").fetchone()[0]
+        sn = S.execute(f"select count(*) from {qi(t)} where call_id is null").fetchone()[0]
+        (hs <= ss and hn <= sn) or bad.append(f"{t}: {len(hs - ss)} call(s) and {hn} unlinked row(s) not in the source's")
+    return bad
+
+
+def first_counts(b):
+    """BASE still holds the first clone's counts (record of 2026-12-14): nothing added or removed in the window."""
+    got = {t: b.execute(f"select count(*) from {qi(t)}").fetchone()[0] for t in FIRST_COUNTS}
+    got == FIRST_COUNTS or refuse(f"BASE counts {got} are not the first clone's {FIRST_COUNTS}")
+    return got
+
+
+def make_base(stage):
+    """Target, read-only on BASE: a copy in the stage, migrated to this image's schema with the app's own migrate (and
+    the hosted's post-migration initialize, as the runtime does). Its digest goes to stage/base.sha256 for sanitize."""
+    real_file(BASE)
+    first_counts(ro(BASE, immutable=True))
+    out = stage / "base.db"
+    for s in ("",) + SIDECARS:
+        Path(str(out) + s).unlink(missing_ok=True)
+    (stage / "base.sha256").unlink(missing_ok=True)
+    free_bytes(DATA) >= 2 * Path(BASE).stat().st_size + (1 << 30) or refuse("free space for the base copy")
+    shutil.copyfile(BASE, out)
+    os.chmod(out, 0o600)
+    from specpulse import connections
+    from specpulse.db import connect, migrate
+    db = connect(out)
+    migrate(db)
+    connections.initialize(db)
+    db.execute("pragma wal_checkpoint(TRUNCATE)")
+    db.execute("pragma journal_mode = delete")
+    db.close()
+    no_sidecars(out)
+    write_durable(stage / "base.sha256", sha256(out))
+    return out
+
+
+def open_base(stage):
+    """sanitize: precheck's migrated base copy, unchanged since (digest)."""
+    out = stage / "base.db"
+    real_file(out)
+    no_sidecars(out)
+    sha256(out) == (stage / "base.sha256").read_text().strip() or refuse("base.db is not precheck's")
+    return ro(out, immutable=True)
+
+
+def print_writes(report):
+    for t, cnt in sorted(report.items()):
+        if cnt and (set(cnt) - {"same", "source moved", "dropped by the source"} or t in HOSTED_OWNED_OK and set(cnt) != {"same"}):
+            print(f"  {t}: " + ", ".join(f"{k} {v}" for k, v in sorted(cnt.items())))
+    moved = sum(c["source moved"] for c in report.values())
+    dropped = sum(c["dropped by the source"] for c in report.values())
+    print(f"  elsewhere: rows the source changed since {moved}, dropped by the source {dropped}")
+
+
+def check_writes(H, S, B):
+    """hosted_writes, settings_writes and spend_writes against the migrated base B; refuses on any hosted write the
+    refresh would drop. Returns the report."""
+    schema(B) == schema(H) or refuse("the migrated base's schema is not the workspace's")
+    report, bad = hosted_writes(H, S, B)
+    print_writes(report)
+    bad += [f"settings field {f}" for f in settings_writes(H, S, B)]
+    bad += spend_writes(H, S)
+    bad and refuse("the workspace has hosted writes that the refresh would drop: " + "; ".join(bad))
+    return report
 
 
 def cmd_precheck(stage, want):
@@ -456,7 +758,7 @@ def cmd_precheck(stage, want):
     no_sidecars(staged)
     sha256(staged) == want or refuse("staged copy digest is not the snapshot's")
     ready, founder = registry_members()
-    _c, rows, _d, _g, page, target_schema = target_state(ready, founder, live=True)
+    _c, rows, _d, _g, page, target_schema, carry = target_state(ready, founder, live=True)
     c = ro(staged, immutable=True)
     p = quiet(c, integrity=False)  # the snapshot's integrity was checked in the source pod (gate file)
     p and refuse("staged copy not quiet: " + "; ".join(p))
@@ -468,13 +770,73 @@ def cmd_precheck(stage, want):
     c.execute("select count(*) from settings where class = 'operational'").fetchone()[0] == 1 or refuse("operational row")
     c.execute("select count(*) from secret_generation where id = 1").fetchone()[0] == 1 or refuse("secret_generation row")
     c.execute("pragma foreign_key_check").fetchall() and refuse("foreign keys in the snapshot")
+    source_bindings(c)
     from specpulse import config
     settings = config.load_settings(c)
     errors = config.validate_settings(settings) + config.validate_sources(settings)
     errors and refuse(f"settings validation: {len(errors)} error(s)")
+    settings_report(c, carry)
+    t0 = time.monotonic()
+    bindings, names = source_names(c)
+    needles = bindings + names + source_values(c)
+    hits = logical_hits(c, needles, skip=SOURCE_ONLY + ("users",)) if needles else 0
+    hits and refuse(f"a source binding, account name, password hash or ciphertext is in {hits} value(s) the clone keeps")
+    print(f"source bindings, account names, password hashes and ciphertexts outside the cleared tables: 0 hits for "
+          f"{len(needles)} needles, stored or inflated ({time.monotonic() - t0:.0f} s)")
+    b = ro(make_base(stage), immutable=True)
+    print("base migrated:", migrations(b)[-1], "| first-clone counts", first_counts(b))
+    t = ro(WS / "app.db")
+    t.execute("begin")
+    try:
+        print("hosted writes (three-way, against the migrated BASE):")
+        check_writes(t, c, b)
+    finally:
+        t.execute("commit")
+        t.close()
+    b.close()
     c.close()
-    print(f"PRECHECK OK | workspace users {len(rows)} | schema objects {len(target_schema)} equal | page {page} | "
-          f"settings valid | foreign keys ok")
+    print(f"PRECHECK OK | workspace users {len(rows)} | carried secrets {len(carry['secrets'][1])} | schema objects "
+          f"{len(target_schema)} equal | page {page} | settings valid | foreign keys ok")
+
+
+def source_bindings(c):
+    """The source's account references that the refresh does not carry must be unused by the data that it does; no
+    guided setup and no spending limit of its own (they would arrive in the workspace as they are)."""
+    for sql, why in (("select count(*) from run_requests where model_account is not null or account_actor is not null",
+                      "run requests bound to a model account"),
+                     ("select count(*) from token_spend where account_id is not null", "token spend bound to an account"),
+                     ("select count(*) from workspace_setup", "a guided setup row"),
+                     ("select count(*) from api_budget where limit_cents is not null", "a monthly API limit"),
+                     ("select count(*) from token_budget where ceiling is not null", "a token ceiling")):
+        c.execute(sql).fetchone()[0] == 0 or refuse(f"the source has {why}")
+
+
+def source_names(c):
+    """The source's guided connection bindings and its account secret names (not secrets, but the source's own), as
+    needles: (bindings, secret names). Short ones are not usable needles and are left to the table clearing."""
+    def usable(sql):
+        return [x.encode() for (x,) in c.execute(sql) if isinstance(x, str) and len(x) >= MIN_SECRET]
+    return usable("select binding from workspace_connections"), usable("select secret_name from model_accounts")
+
+
+def source_values(c):
+    """The source's password hashes and stored ciphertexts, as needles (the plaintexts are scan's)."""
+    v = [r[0] for r in c.execute("select password_hash from users where length(password_hash) > 0")]
+    v += [r[0] for r in c.execute("select ciphertext from secrets")]
+    v = [bytes(x) if isinstance(x, (bytes, memoryview)) else str(x).encode() for x in v]
+    return [x for x in v if len(x) >= MIN_SECRET]
+
+
+def settings_report(c, carry):
+    """Field NAMES only: which source settings fields the carried hosted values replace."""
+    sj = json.loads(c.execute("select json from settings where class = 'judgement'").fetchone()[0])
+    cols, rows = carry["judgement"]
+    hj = json.loads(dict(zip(cols, rows[0]))["json"])
+    so = json.loads(c.execute("select json from settings where class = 'operational'").fetchone()[0])
+    print("settings: judgement row carried from the workspace; source fields it differs in:",
+          sorted(k for k in set(sj) | set(hj) if sj.get(k) != hj.get(k)))
+    print("settings: operational from the source, but", list(OPERATIONAL_CARRY), "carried; the carried ones differ:",
+          sorted(k for k in OPERATIONAL_CARRY if so.get(k) != carry["operational"][k]))
 
 
 def cmd_sanitize(staged, sanitized, manifest, want):
@@ -491,7 +853,7 @@ def cmd_sanitize(staged, sanitized, manifest, want):
     sha256(staged) == want or refuse("staged copy digest is not the snapshot's")
     ready, founder = registry_members()
     checkpoint_workspace()
-    ucols, urows, users_digest, target_gen, page, target_schema = target_state(ready, founder)
+    ucols, urows, users_digest, target_gen, page, target_schema, carry = target_state(ready, founder)
     target_digest = sha256(WS / "app.db")
 
     work = str(stage / "work.db")
@@ -507,6 +869,13 @@ def cmd_sanitize(staged, sanitized, manifest, want):
         refuse(f"schema differs from the workspace's: {sorted(k for k in a.keys() | b.keys() if a.get(k) != b.get(k))}")
     c.execute("pragma page_size").fetchone()[0] == page or refuse("page sizes differ")
     {r[0] for r in c.execute("select class from settings")} == SETTINGS_CLASSES or refuse("settings classes")
+    source_bindings(c)
+    # offline, on the checkpointed workspace: no hosted write may have appeared outside HOSTED_OWNED_OK since precheck
+    print("hosted writes (three-way, against the migrated BASE), offline:")
+    t, b = ro(WS / "app.db", immutable=True), open_base(stage)
+    check_writes(t, c, b)
+    t.close()
+    b.close()
     c.close()
 
     S = sqlite3.connect(work, isolation_level=None)
@@ -515,18 +884,29 @@ def cmd_sanitize(staged, sanitized, manifest, want):
     gone = [r[0] for r in S.execute("select password_hash from users where length(password_hash) > 0")]
     gone += [r[0] for r in S.execute("select ciphertext from secrets")]
     gone = [bytes(g) if isinstance(g, (bytes, memoryview)) else str(g).encode() for g in gone]
+    carried_names = {r[0] for r in carry["secrets"][1]}
+    # the source's guided connection binding and account secret names (precheck scanned them logically on the staged
+    # copy outside the cleared tables); a name the workspace carries itself is not the source's
+    bindings, names = source_names(S)
+    gone += bindings + [x for x in names if x.decode() not in carried_names]
     before = counts(S)
     S.execute("begin immediate")
     try:
         S.execute("delete from users")
         S.executemany(f"insert into users({','.join(qi(x) for x in ucols)}) values({','.join('?' * len(ucols))})", urows)
-        for t in ("secrets", "seat_parks", "run_lease", "scheduler_state"):
-            S.execute(f"delete from {t}")
+        for name in SOURCE_ONLY:
+            S.execute(f"delete from {qi(name)}")
+        for name in ("secrets", "model_plugins", "page_access"):
+            cols, rows = carry[name]
+            S.execute(f"delete from {qi(name)}")
+            S.executemany(f"insert into {qi(name)}({','.join(qi(x) for x in cols)}) values({','.join('?' * len(cols))})", rows)
+        cols, rows = carry["judgement"]
+        S.execute("delete from settings where class = 'judgement'").rowcount == 1 or refuse("judgement row")
+        S.executemany(f"insert into settings({','.join(qi(x) for x in cols)}) values({','.join('?' * len(cols))})", rows)
         ops = S.execute("select json from settings where class = 'operational'").fetchall()
         len(ops) == 1 or refuse(f"operational settings rows {len(ops)}")
         op = json.loads(ops[0][0])
-        op["schedule_cron"] = ""
-        op["contributors_visibility"] = "admins"
+        op.update(carry["operational"])
         S.execute("update settings set json = ? where class = 'operational'", (json.dumps(op),)).rowcount == 1 or refuse("op update")
         g = S.execute("select n from secret_generation where id = 1").fetchone()
         g or refuse("secret_generation row")
@@ -542,10 +922,14 @@ def cmd_sanitize(staged, sanitized, manifest, want):
     S.execute("pragma integrity_check").fetchone()[0] == "ok" or refuse("integrity after transform")
     S.execute("pragma foreign_key_check").fetchall() and refuse("foreign keys")
     S.execute("insert into chunk_fts(chunk_fts) values('integrity-check')")
+    for name in ("secrets", "model_plugins", "page_access"):
+        table_rows(S, name) == carry[name] or refuse(f"{name} not as carried")
+    jcols = carry["judgement"][0]
+    S.execute(f"select {','.join(qi(x) for x in jcols)} from settings where class = 'judgement'").fetchall() == carry["judgement"][1] or refuse("judgement not as carried")
     from specpulse import config
     settings = config.load_settings(S)
     o = settings.operational
-    (o.schedule_cron == "" and o.contributors_visibility == "admins") or refuse("effective settings")
+    all(getattr(o, f) == v for f, v in carry["operational"].items()) or refuse("effective operational settings")
     errors = config.validate_settings(settings) + config.validate_sources(settings)
     errors and refuse(f"settings validation: {len(errors)} error(s)")
     t0 = time.monotonic()
@@ -567,9 +951,11 @@ def cmd_sanitize(staged, sanitized, manifest, want):
     digest = sha256(sanitized)
     write_durable(manifest, json.dumps({
         "stamp_digest": want, "digest": digest, "counts": after, "users": len(urows), "users_digest": users_digest,
-        "target_digest": target_digest, "founder_sha": hashlib.sha256(founder.encode()).hexdigest()}))
+        "target_digest": target_digest, "founder_sha": hashlib.sha256(founder.encode()).hexdigest(),
+        "secrets": sorted(carried_names), "operational": carry["operational"], "carry_digest": carry_digest(carry)}))
     fsync_path(sanitized)
-    print(f"changed {changed} | users {len(urows)} | deleted values checked {len(gone)}: absent")
+    print(f"changed {changed} | users {len(urows)} | carried secrets {sorted(carried_names)} | "
+          f"deleted values checked {len(gone)}: absent")
     print(f"runs {after['runs']} | requirements {after['requirements']} | ci_cases {after['ci_cases']} | "
           f"vacuum {time.monotonic() - t0:.1f} s | size {Path(sanitized).stat().st_size} B")
     print("SANITIZE OK", digest)
@@ -595,7 +981,19 @@ def cmd_smoke(stage):
         shutil.rmtree(root)
     (root / REALM).mkdir(mode=0o700, parents=True)
     copy = root / REALM / "app.db"
-    ro(sanitized, immutable=True).execute("VACUUM INTO ?", (str(copy),))
+    no_sidecars(sanitized)
+    shutil.copyfile(sanitized, copy)  # a byte copy: VACUUM INTO from a read-only connection fails on 0028 (cmd_snapshot)
+    os.chmod(copy, 0o600)
+    # The carried secrets are encrypted under the gateway's workspace key, which this helper does not hold (smoke uses
+    # a random root). Rendering decrypts every stored secret (render.protected), so remove them from THIS throwaway copy;
+    # the real key is checked after the window (run.sh postcheck: secret-check).
+    X = sqlite3.connect(copy, isolation_level=None)
+    X.execute("delete from secrets")
+    X.close()
+    # A page the workspace set to 'off' answers 404 to everyone, admins included (specpulse web/page_access.py). A
+    # required page set exactly 'off' must answer 404; any other mode keeps the strict 200. 2026-12-18: the owner turned
+    # Validation off on specpulse.ai before the window and kept it ("Keep it off, continue").
+    off = {"/" + page for page, mode in ro(copy).execute("select page, mode from page_access") if mode == "off"}
     ready, founder = registry_members()
     hashlib.sha256(founder.encode()).hexdigest() == m["founder_sha"] or refuse("founder changed")
     u = ro(copy).execute("select id, session_epoch from users where username = ?", (founder,)).fetchone()
@@ -659,13 +1057,16 @@ def cmd_smoke(stage):
     # strict for the pages that matter (200 and the body its type promises) and /login (404); every other route only
     # has to answer without an exception and below 500 (a guard's 404 or a redirect is data-dependent, not a fault)
     for p, (s, body, ctype) in sorted(res.items()):
+        note = ""
         if p in SMOKE_EXPECT:
             ok = s == SMOKE_EXPECT[p]
+        elif p in SMOKE_REQUIRED and p in off:
+            ok, note = s == 404, " (page_access off: 404 expected)"
         elif p in SMOKE_REQUIRED:
             ok = s == 200 and body_ok(body, ctype)
         else:
             ok = isinstance(s, int) and s < 500
-        print(f"  {p} {s} {ctype or '-'} {'ok' if ok else 'FAIL'}")
+        print(f"  {p} {s} {ctype or '-'} {'ok' if ok else 'FAIL'}{note}")
         ok or problems.append(p)
 
     class NoRun:
@@ -673,7 +1074,9 @@ def cmd_smoke(stage):
             raise RuntimeError("the scheduler tried to run something")
     tick = Scheduler(copy, NoRun()).tick()
     st = ro(copy).execute("select cron from scheduler_state where id = 1").fetchone()
-    (tick.action == "off" and st is not None and st[0] == "") or problems.append(f"scheduler tick {tick.action}")
+    cron = m["operational"]["schedule_cron"]
+    # the first tick after the scheduler state was cleared records the carried schedule and fires nothing
+    (tick.action == ("idle" if cron else "off") and st is not None and st[0] == cron) or problems.append(f"scheduler tick {tick.action}")
     print("scheduler tick:", tick.action)
     spaces.close()
     shutil.rmtree(root)
@@ -688,10 +1091,11 @@ def invariants(path, m):
     v = ro(path, immutable=True)
     c = counts(v)
     c == m["counts"] or refuse("counts differ from the manifest")
-    (c["secrets"], c["seat_parks"], c["run_lease"], c["scheduler_state"]) == (0, 0, 0, 0) or refuse("cleared tables")
+    all(c[t] == 0 for t in SOURCE_ONLY if t != "secrets") or refuse("cleared tables")
+    sorted(r[0] for r in v.execute("select name from secrets")) == m["secrets"] or refuse("secrets are not the carried ones")
     v.execute("select count(*) from users where length(password_hash) > 0").fetchone()[0] == 0 or refuse("password hashes")
     op = json.loads(v.execute("select json from settings where class = 'operational'").fetchone()[0])
-    (op.get("schedule_cron") == "" and op.get("contributors_visibility") == "admins") or refuse("operational settings")
+    all(op.get(f) == x for f, x in m["operational"].items()) or refuse("operational settings")
     v.execute("pragma integrity_check").fetchone()[0] == "ok" or refuse("integrity")
     v.close()
 
@@ -789,16 +1193,19 @@ def cmd_postcheck(stage, started):
     diff = sorted(t for t in got if got[t] != m["counts"].get(t) and t not in ("users", "scheduler_state"))
     diff and refuse(f"counts differ {diff}")
     got["users"] >= m["users"] or refuse("users lost")
-    (got["secrets"], got["run_lease"], got["seat_parks"]) == (0, 0, 0) or refuse("secrets/lease/parks")
+    (got["run_lease"], got["seat_parks"]) == (0, 0) or refuse("lease/parks")
+    sorted(r[0] for r in c.execute("select name from secrets")) == m["secrets"] or refuse("secrets are not the carried ones")
     ready, founder = registry_members()
     r = c.execute("select role from users where username = ?", (founder,)).fetchone()
     (r is not None and r[0] == "admin") or refuse("founder row")
+    cron = m["operational"]["schedule_cron"]
     st = c.execute("select cron, since from scheduler_state where id = 1").fetchone()
-    (st is not None and st[0] == "") or refuse("scheduler has not ticked with the schedule off")
+    (st is not None and st[0] == cron) or refuse("scheduler has not recorded the carried schedule")
     datetime.fromisoformat(st[1]) >= datetime.fromisoformat(started.replace("Z", "+00:00")) or refuse("scheduler state older than this pod")
     c.execute("pragma integrity_check").fetchone()[0] == "ok" or refuse("integrity")
     c.execute("commit")
-    print(f"runs {got['runs']} | requirements {got['requirements']} | users {got['users']} | scheduler ticked since start, schedule off")
+    print(f"runs {got['runs']} | requirements {got['requirements']} | users {got['users']} | secrets {m['secrets']} | "
+          f"scheduler ticked since start, schedule {cron!r} recorded")
     print("POSTCHECK OK")
 
 
@@ -818,9 +1225,10 @@ def cmd_rm(path):
 def cmd_cleanup(stage):
     """After postcheck: staged.db, work.db and the smoke tree. before/, manifest.json and state.json stay."""
     stage = check_stage(stage)
-    for name in ("staged.db", "work.db"):
+    for name in ("staged.db", "work.db", "base.db"):
         for s in ("",) + SIDECARS:
             (stage / (name + s)).unlink(missing_ok=True)
+    (stage / "base.sha256").unlink(missing_ok=True)
     if os.path.lexists(stage / "smoke"):
         shutil.rmtree(stage / "smoke")
     left = sorted(set(os.listdir(stage)) - {"before", "manifest.json", "state.json", "smoke-ok"})
@@ -829,7 +1237,7 @@ def cmd_cleanup(stage):
 
 
 COMMANDS = {"gate": cmd_gate, "migcheck": cmd_migcheck, "snapshot": cmd_snapshot, "digest": cmd_digest, "free": cmd_free,
-            "size": cmd_size, "scan": cmd_scan, "pending": cmd_pending, "precheck": cmd_precheck,
+            "size": cmd_size, "scan": cmd_scan, "pending": cmd_pending, "base": cmd_base, "precheck": cmd_precheck,
             "sanitize": cmd_sanitize, "smoke": cmd_smoke, "install": cmd_install, "rollback": cmd_rollback,
             "status": cmd_status, "postcheck": cmd_postcheck, "rm": cmd_rm, "cleanup": cmd_cleanup}
 

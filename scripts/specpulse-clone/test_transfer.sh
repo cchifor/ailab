@@ -6,7 +6,7 @@ set -uo pipefail
 SRC=$1
 W=$(mktemp -d); mkdir -p "$W/bin" "$W/clone"; cp "$SRC"/run.sh "$SRC"/clone.py "$SRC"/podcheck.py "$W/clone/"
 D0=$(printf 'a%.0s' $(seq 64))
-WANT=sha256:d1c8efb819e1b26042278c2d9a9bd5027d6fab412b9ed9a4ab690a3214952c8f
+WANT=sha256:85cf3cb1a242b33c0e2b083b8d0c1e2eb572149c173f6b85c78c2a76b094a73d
 cat > "$W/bin/kubectl" <<EOF
 #!/usr/bin/env bash
 # fake: SCEN=ok|digest-fails|digest-bad|digest-mismatch|stream-fails, RM=ok|fails; logs to \$FAKELOG
