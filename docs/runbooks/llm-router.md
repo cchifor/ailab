@@ -25,6 +25,7 @@ Manifests: `kubernetes/apps/apps/llm-router/` (wired into the apps Kustomization
 
 - One replica, `Recreate`; non-root UID/GID 1000, restricted Pod Security, dropped capabilities, no service-account token, read-only root filesystem, `/tmp` emptyDir.
 - The application OCI image is pinned by digest in `router.yaml`; its CI receipt records the unchanged Node 26.10.0 base digest used for this release.
+- [Deploy 13](relay-router-main-a13ea05-20261218.md) (2026-12-18, `a13ea05`) follows [deploy 12](relay-router-main-6b77f83-20261218.md) (`6b77f83`, #2457). Smart pool defaults and Codex family aliases are opt-in. [Clear any saved defaults before reverting](relay-router-main-a13ea05-20261218.md#rollback).
 - The router requests 100m CPU and has a 4 CPU limit. See the [Claude run cap](#claude-run-cap-release-2026-10-13) for the memory request and limit, including session tmpfs. The pod may schedule on the existing `dedicated=agent` worker pool.
 - `llm-router-data`: 5Gi RWO `qnap-iscsi`, mounted at `/data`, SQLite `/data/router.sqlite`. **Never move WAL onto NFS.**
 - `router-releases`: 2Gi RWX `nfs-csi`, retained for legacy release archives and rollback only. It is no longer mounted into the live router. The CI-built OCI image carries application code and frozen production dependencies; there is no dependency install at startup.
