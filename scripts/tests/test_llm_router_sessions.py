@@ -87,12 +87,20 @@ class RouterSessions(unittest.TestCase):
         self.assertEqual(list(template["data"]), ["keys.json"])
         self.assertEqual(template["metadata"]["labels"]["velero.io/exclude-from-backup"], "true")
         body = template["data"]["keys.json"]
-        self.assertIn('regexMatch "^[0-9a-f]{64}$" .dw3', body)
-        self.assertIn("{{ .dw3 | toJson }}", body)
-        # Render as ESO would for a valid value, then check what the router's validateKeys checks.
+        # The template is exactly a refusal guard and one JSON line. CI has no Go template engine, so the guard is
+        # pinned verbatim (dropping `not`, the `fail` or a delimiter fails here) and its pattern is evaluated below;
+        # the real ESO render is checked on the cluster after merge (runbook llm-router.md § Management principals).
+        guard, line = body.rstrip("\n").split("\n")
+        self.assertEqual(guard, '{{- if not (regexMatch "^[0-9a-f]{64}$" .dw3) }}'
+                                '{{ fail "dev_worker_3_mcp is not 64 lowercase hex" }}{{ end -}}')
+        pattern = re.fullmatch(r'\{\{- if not \(regexMatch "(.+?)" \.dw3\) \}\}.*', guard).group(1)
         token = "0123456789abcdef" * 4
-        rendered = re.sub(r"\{\{-? if .*?\{\{ end -?\}\}\s*", "", body, flags=re.S).replace("{{ .dw3 | toJson }}", json.dumps(token))
-        principals = json.loads(rendered)
+        self.assertRegex(token, pattern)
+        for bad in (token.upper(), token[:-1], token + "0", "g" + token[1:], " " + token[1:], token[:-1] + "\n", ""):
+            self.assertNotRegex(bad, pattern, repr(bad))
+        # With the guard passing, render the line as ESO would and check what the router's validateKeys checks.
+        self.assertEqual(line.count("{{"), 1)
+        principals = json.loads(line.replace("{{ .dw3 | toJson }}", json.dumps(token)))
         self.assertEqual(principals, [{"token": token, "principal": {
             "id": "dev-worker-3-mcp", "namespace": "default", "role": "operator",
             "access": ["local", "api", "subscription"]}}])
