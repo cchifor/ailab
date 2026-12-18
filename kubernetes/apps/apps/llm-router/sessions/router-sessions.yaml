@@ -101,7 +101,8 @@ spec:
           app.kubernetes.io/part-of: llm-router
           velero.io/exclude-from-backup: "true"
       # Exactly one key: no raw `dw3` key in the Secret. A value that is not 64 lowercase hex fails the
-      # render (the ExternalSecret goes unready and the existing Secret stays as it was).
+      # render: the ExternalSecret goes unready and an existing Secret stays as it was. With no Secret yet
+      # (first sync, a rebuilt namespace) there is none, and a router that mounts it does not start.
       data:
         keys.json: |
           {{- if not (regexMatch "^[0-9a-f]{64}$" .dw3) }}{{ fail "dev_worker_3_mcp is not 64 lowercase hex" }}{{ end -}}

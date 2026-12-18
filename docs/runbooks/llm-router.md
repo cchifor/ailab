@@ -2335,9 +2335,11 @@ malformed or unreadable file stops the router from starting.**
   `openbao-devworker-provision` Job seed-patches, so an unseeded field survives). That document's other readers
   and writers, the same as for every credential in it, can see this field too. **Not escrowed** in the estate seed:
   it is revocable and re-mintable.
-- **Rotate.** Write a new value to both fields (generate inside `openbao-0`, as above), wait for the ExternalSecret's
-  refresh (or annotate it `force-sync`), check the Secret, then restart the router (10-minute notice to the
-  dev-workers, outside Relay windows). The old token works until that restart.
+- **Rotate.** In this order, so dev-worker-3 never holds a token the router does not: (1) write a new value to the
+  CANONICAL field only (generate inside `openbao-0`, as above); (2) `force-sync` the ExternalSecret and run the check
+  below on the new Secret; (3) restart the router (10-minute notice to the dev-workers, outside Relay windows): the old
+  token stops working; (4) copy the canonical value into dev-worker-3's field (CAS-bound patch, inside `openbao-0`) and
+  compare the two hash prefixes. dev-worker-3's MCP access is down only between (3) and (4).
 - **(after activation) Revoke or roll back.** Remove the router's `ROUTER_KEYS_FILE` env and volume (revert the PR that
   added them) and restart; check that the old bearer now gets 401 on `/admin/mcp`. Then remove the ExternalSecret, delete both
   OpenBao fields (`kv metadata delete` the canonical document; `kv patch` cannot drop a field, so rewrite dev-worker-3's
@@ -2348,6 +2350,9 @@ malformed or unreadable file stops the router from starting.**
   namespace, an OpenBao rebuild with no `management-keys` document), the router pod waits in `ContainerCreating`.
   Recovery: mint a new value with the custody steps above, `force-sync` the ExternalSecret, run the check below, then
   start the router; or, to start the router at once, revert the env and volume and add them back later.
+- **First sync.** The ExternalSecret stays unready (403 from OpenBao) until the `openbao-router-sessions-provision` Job
+  has re-run with the two-path policy: delete the completed Job, reconcile Kustomization `openbao`, wait for the Job,
+  then `force-sync` the ExternalSecret. `llm-router-sessions` has `wait: false`, so nothing else waits on it.
 - **Before any restart that changes the file**, check the rendered Secret in a one-off pod with the router image and the
   router container's security context (uid/gid 1000, fsGroup 1000): it must read the file and pass the image's own
   `validateKeys`. A restart with a bad file is an outage until the change is reverted.
