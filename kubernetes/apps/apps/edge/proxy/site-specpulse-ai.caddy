@@ -64,7 +64,18 @@ https://specpulse.ai:8443, https://auth.specpulse.ai:8443 {
 	}
 	handle_errors 502 503 504 {
 		route {
+			map {err.message} {edge_failure} {
+				~(?i)lookup|no.such.host|server.misbehaving dns
+				~(?i)connection.refused refused
+				~(?i)timeout|timed.out|deadline.exceeded timeout
+				~(?i)reset|EOF|broken.pipe disconnected
+				~(?i)tls|x509|certificate tls
+				~(?i)no.upstreams no_upstreams
+				default other
+			}
 			log_append upstream_error {err.status_code}
+			log_append upstream_cause {edge_failure}
+			log_append upstream_target {http.reverse_proxy.upstream.hostport}
 			route @h_specpulse_ai {
 				route @marker_specpulse_ai {
 					import planned_specpulse_ai

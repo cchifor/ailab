@@ -996,6 +996,8 @@ def availability(fx, reg):
     # Same generated routes with a refused port and fixture-only Caddy errors.
     fx.start_proxy(reg, faults=True)
     failures += counted(fx, "refused port", login, lambda r: unavailable(r, SP, True, refresh=True), "502")
+    failures += check("connection refusal keeps the upstream target and safe cause",
+                      handled_logged(fx.logs(), SP, cause="refused", target="127.0.0.1:1"))
     failures += run_suite(fx, "outage", unavailable_cases(reg, False) + identity_cases(False) + [
         ("tunnel", tunnel(f"synthetic-{n}", SP, f"/fixture-{n}", headers=BROWSER),
          lambda r: unavailable(r, SP, True, refresh=True)) for n in (503, 504)])
@@ -1234,7 +1236,7 @@ def tunnel_logged(text, host, path):
     return False
 
 
-def handled_logged(text, host, status=503, original=502):
+def handled_logged(text, host, status=503, original=502, cause=None, target=None):
     """The filtered access log has the original failure and final response for `host` (Caddy's JSON log, one entry per line)."""
     for line in text.splitlines():
         try:
@@ -1242,7 +1244,10 @@ def handled_logged(text, host, status=503, original=502):
         except ValueError:
             continue
         if (str(entry.get("logger", "")).startswith("http.log.access") and entry.get("status") == status
-                and entry.get("upstream_error") == original and (entry.get("request") or {}).get("host") == host):
+                and entry.get("upstream_error") == original and (entry.get("request") or {}).get("host") == host
+                and entry.get("upstream_cause") in {"dns", "refused", "timeout", "disconnected", "tls", "no_upstreams", "other"}
+                and (not cause or entry.get("upstream_cause") == cause)
+                and (not target or entry.get("upstream_target") == target)):
             return True
     return False
 
@@ -1605,7 +1610,8 @@ def main() -> int:
                           f"leaked {leaked}" if leaked else "")
         failures += check("the access log was exercised with the sign-in callback", '"uri":"/auth/callback"' in text)
         failures += check("forward auth and unrelated proxy failures remain visible as 502",
-                          all(handled_logged(text, host, 502) for host in ("dsh.chifor.me", "router.chifor.me")))
+                          handled_logged(text, "dsh.chifor.me", 502, target="auth:9091")
+                          and handled_logged(text, "router.chifor.me", 502, target="echo:8080"))
         failures += check("both hosts logged their handled callbacks",
                           all(handled_logged(text, host) for host in (SP, SPA)))
         failures += check_probe(fx)

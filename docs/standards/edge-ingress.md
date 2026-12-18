@@ -96,7 +96,10 @@ toward EdgeUpstreamErrors. The public login probe covers a quiet host.
 With error routes configured, Caddy moves its standard HTTP error entries to debug even on
 fall-through. For both listeners use the filtered access log. The numeric `upstream_error` field
 records the original 502, 503 or 504 alongside the final `status`, including unrelated proxies and
-forward-auth failures. A scheduled response or an app's own 503 has no such field.
+forward-auth failures. `upstream_target` names the selected host and port when available.
+`upstream_cause` classifies DNS, refusal, timeout, disconnection, TLS and no-upstream failures.
+Unrecognized errors appear as `other`. Raw error text is deliberately omitted because it can
+contain sign-in URLs. A scheduled response or an app's own 503 has no upstream error fields.
 
 The Caddyfile embeds the pages and their CSP hashes. To update them, run the SpecPulse package,
 error-page and browser tests on the source commit. For each file in `kubernetes/apps/apps/edge/proxy/pages/SOURCES`,

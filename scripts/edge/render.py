@@ -730,7 +730,19 @@ def _availability(reg, names, listener, profile):
     # Caddy moves HTTP errors to debug once a server has error routes, even on fall-through.
     # Preserve the original status in the filtered access log, without turning debug on.
     out += ["\thandle_errors 502 503 504 {", "\t\troute {",
-            "\t\t\tlog_append upstream_error {err.status_code}"]
+            # Never log raw error text. It can contain a URL, query data or credentials.
+            "\t\t\tmap {err.message} {edge_failure} {",
+            "\t\t\t\t~(?i)lookup|no.such.host|server.misbehaving dns",
+            "\t\t\t\t~(?i)connection.refused refused",
+            "\t\t\t\t~(?i)timeout|timed.out|deadline.exceeded timeout",
+            "\t\t\t\t~(?i)reset|EOF|broken.pipe disconnected",
+            "\t\t\t\t~(?i)tls|x509|certificate tls",
+            "\t\t\t\t~(?i)no.upstreams no_upstreams",
+            "\t\t\t\tdefault other",
+            "\t\t\t}",
+            "\t\t\tlog_append upstream_error {err.status_code}",
+            "\t\t\tlog_append upstream_cause {edge_failure}",
+            "\t\t\tlog_append upstream_target {http.reverse_proxy.upstream.hostport}"]
     for name in opted:
         key = _ident(name)
         out.append(f"\t\t\troute @h_{key} {{")
