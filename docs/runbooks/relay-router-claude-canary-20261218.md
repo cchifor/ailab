@@ -299,6 +299,11 @@ becomes redundant and goes; the saved pin carries every seat.
    `claude-sonnet-5-5`, `claude-opus-5-5`, `claude-haiku-5-5` on 2.1.321). Remove the pools afterwards: key routes
    first, then the pools.
 
-**Way back.** Save `claudeVersion: "2.1.283"` the same way and restart. Confirm first that the 2.1.283 binary is
-still cached in `/data/tools/_anthropic-ai_claude-code_2.1.283/`. To keep only `claude-4` on 2.1.321, restore the
-binding in Git instead.
+**Way back.** Confirm first that the 2.1.283 binary is still cached in `/data/tools/_anthropic-ai_claude-code_2.1.283/`.
+- **All seats back to 2.1.283:** save `claudeVersion: "2.1.283"` the same way, then restart. Verify `values` and
+  `active` both 2.1.283 and a `claudeLaunch` of 2.1.283 on a seat.
+- **Back to the canary only (`claude-4` on 2.1.321, the rest on 2.1.283):** this needs **both** changes. The binding
+  overrides only `claude-4`, so restoring it alone leaves every seat on the 2.1.321 pin. First save
+  `claudeVersion: "2.1.283"` (pending until restart), then restore `ROUTER_CLAUDE_CLI_CANARY=claude-4=2.1.321` in Git;
+  that rollout is the restart that activates both. Verify per seat: `claude-4` launches on 2.1.321, every other seat
+  on 2.1.283.
