@@ -25,8 +25,17 @@ Run every block below in a bash with `set -o pipefail` (as above). Accept a chec
 
 ## 1. Generate inside OpenBao and write the live path
 
+**First time only.** After a vault wipe, never run this step: it would create a new key that differs from the escrow
+and make every existing checkpoint unreadable. Use [After a vault wipe](#after-a-vault-wipe) instead. The block
+refuses by itself if an escrowed key exists, or if it cannot confirm that none does.
+
 ```bash
 ( set -euo pipefail
+  if BAO_TOKEN="$(bt)" bao kv metadata get -mount=af estate/llm-router-sessions >/dev/null 2>&1; then
+    echo "refusing: af/estate/llm-router-sessions exists; this step is first-time only (see After a vault wipe)" >&2; exit 1
+  fi
+  err="$(BAO_TOKEN="$(bt)" bao kv metadata get -mount=af estate/llm-router-sessions 2>&1 >/dev/null || true)"
+  case "$err" in *"No value found"*) ;; *) echo "refusing: cannot confirm that no escrowed key exists" >&2; exit 1 ;; esac
   k="$(BAO_TOKEN="$(bt)" bao write -field=random_bytes sys/tools/random/32 format=hex)"
   k="${k%$'\n'}"
   [[ "$k" =~ ^[0-9a-f]{64}$ ]] || { echo "refusing: generation failed or returned no 64-hex value" >&2; exit 1; }
@@ -40,6 +49,8 @@ Run every block below in a bash with `set -o pipefail` (as above). Accept a chec
   a shell builtin, so it reaches no argv. The subshell ends with it.
 - `session_key=-` reads the value from stdin. `-cas=0` refuses if the path already exists, so a key that is in use is
   never overwritten. On refusal, stop: rotation is its own change (below). Without `written`, nothing was stored.
+- The escrow check reads only metadata (versions and times, never a value). Any answer other than OpenBao's
+  `No value found` for that path, such as a TLS or permission error, refuses too.
 - Check the shape and record only the version, never the value:
 
   ```bash
