@@ -20,6 +20,8 @@ journal_ship_enabled: true
 # while Astra is parked. If both park, the job waits. This replaces codex-reviewer and its
 # codex-reviewer-failover target. Allow pool-codex on key_4fdbe2b833fe before convergence
 # (llm-router.md, "Reviewer routes").
+# Before changing an ID, check the pool allowlist and the accounts (llm-router.md, step 0): on 2026-12-13 a
+# model missing from the route failed every review with 400 MODEL_NOT_SUPPORTED, which does not fall back.
 # Latest today means gpt-6.3-astra and gpt-6-luna. Once llm-router serves the latest-family
 # aliases, remove the map or set models: {astra: astra, luna: luna}.
 pr_reviewer_llm_seats:

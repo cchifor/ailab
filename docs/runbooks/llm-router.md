@@ -1413,7 +1413,8 @@ Nothing else changes: no schema change, no new setting. The `codex` concurrency 
 
 Reviewer-2's only seat, `r`, sends `X-Router-Route: pool-codex` on streamed
 `POST /v1/chat/completions` requests. The bot chooses the model and the smart pool chooses
-among `codex`, `codex-2` and `codex-3`. All three serve both models. This replaces the
+among `codex`, `codex-2` and `codex-3`. At router config 2990 (2026-12-18) the pool's `allow` list and all
+three accounts' `allowedModels` list both IDs; step 0 below re-checks before any converge. This replaces the
 `codex-reviewer` pointer to `codex-reviewer-failover` and drops its last API account, `openai-2`.
 
 | Tier in reviewbot | Latest model sent in the request body | When used |
@@ -1431,8 +1432,14 @@ in `ansible/host_vars/reviewer-2.yml`. Check the pool allowlist and each account
 an ID. Once the pool serves both aliases, use `{astra: astra, luna: luna}` or remove the map.
 Keep `route: pool-codex` and the tier names in the ladder, pins and Forge profile.
 
-**Operator rollout.** The daily converge takes main, so arrange the first step before merge.
+**Operator rollout.** The daily converge takes main, so arrange steps 0 and 1 before merge (the PR carries
+`no-automerge` until the operator merges it).
 
+0. Read back from `GET /admin/v1/config` and the smart-pools settings that `pool-codex`'s `allow` list and the
+   `allowedModels` of `codex`, `codex-2` and `codex-3` contain both `gpt-6.3-astra` and `gpt-6-luna`, and that no
+   account lists either in `disabledModels`. Why: on 2026-12-13 every review failed `400 MODEL_NOT_SUPPORTED` until
+   the route listed the new model, and that refusal is an ordinary failure: it neither parks the tier nor falls back
+   to Luna.
 1. As router administrator, `PATCH /admin/v1/keys/key_4fdbe2b833fe` with
    `{"routes":["codex-reviewer","pool-codex"],"defaultRoute":"codex-reviewer"}`.
    Read back both grants and the old default. The old bot still uses that default.

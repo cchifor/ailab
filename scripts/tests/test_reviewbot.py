@@ -4782,7 +4782,11 @@ def reviewer_config(host):
     for seat in values["pr_reviewer_llm_seats"]:
         seat["key_file"] = env.from_string(seat["key_file"]).render(values)
     template = env.from_string((role / "templates/config.json.j2").read_text(encoding="utf-8"))
-    return json.loads(template.render(values))
+    rendered = template.render(values)
+    # This helper expands only the seat key path; any other templated value would reach the config as
+    # literal Jinja, so fail loudly instead of testing an unrendered value.
+    assert "{{" not in rendered and "{%" not in rendered, "reviewer_config left a template expression unrendered"
+    return json.loads(rendered)
 
 
 class ReviewerRoutingTest(unittest.TestCase):

@@ -1034,9 +1034,12 @@ How it behaves - the existing park machinery, unchanged:
 - **403 `ROUTE_NOT_ALLOWED` / 404 `MODEL_NOT_FOUND`**: that (seat, tier) pair parks 6 h; nothing
   else does. A 403 without the router's code (Cloudflare's 1010 page) is an ordinary failure.
 - **429** with reason `busy` gets retries in place first (Retry-After, at most 6 × 30 s).
-  A remaining 429 parks the requested tier until Retry-After (default 15 min). With time left,
-  the same review can try Luna after Astra or Opus after Fable. If both tiers are parked,
-  the job waits. The primary is preferred again as soon as its park expires.
+  Any 429 still standing after that (a non-busy one, or a busy one that outlasted its retries)
+  parks the requested tier until Retry-After (default 15 min). A provider-wide overload without a
+  429 (`UpstreamBusy`) is different: no park, no descent, the job is deferred. Tier-level
+  parking applies only to seats with a `route` or a `models` map of distinct models
+  (`router_tiers_distinct`); any other router seat parks whole. With time left, the same review can try Luna after Astra or Opus after Fable.
+  If both tiers are parked, the job waits. The primary is preferred again as soon as its park expires.
 - **5xx / 504 / a stream error chunk / a truncated answer**: an ordinary failure, no park.
 - **Output cap (`max_tokens`; reviewer-1 seat `r`: `{ fable: 40000 }` since 2026-10-27).** Sent with every review
   of the tiers it names (a plain int caps every tier). A review that reaches it ends with `finish_reason=length`,
