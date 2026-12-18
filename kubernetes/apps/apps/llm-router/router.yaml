@@ -150,10 +150,9 @@ spec:
           # #308 can refresh its limits in the background. One automatic probe per pod runs outside maxRunning
           # with a 20 s deadline. Weekly Status reads stay on the journal (ROUTER_STATS_READ_MODE unset).
           # This pin changes no saved settings and leaves ROUTER_SESSION_KEY unset.
-          # #284's Claude catalogue, CLI profiles and canary stay off here, as in deploy 8: the saved claudeVersion stays
-          # 2.1.283, and this deployment sets neither ROUTER_CLAUDE_CLI_CANARY nor ROUTER_CLAUDE_MODEL_ALIASES. Setting
-          # either one, or saving claudeVersion 2.1.321, switches the seats it names (the last two: every Claude seat) to the
-          # exact-model mode, which has never run here: that is a change of its own, with its own staging.
+          # #284's CLI profiles put claude-4 alone on 2.1.321. This is the first production run of exact-model mode
+          # on any seat here, hence the strict stop conditions. Keep the saved claudeVersion at 2.1.283 and
+          # ROUTER_CLAUDE_MODEL_ALIASES unset. Moving every Claude seat is a separate rollout (plan step 6).
           # #252 is still dormant here: its plugin loads only when WORKSPACE_SUBSCRIPTIONS_VERIFY_KEY is set, and this
           # deployment sets neither of its two variables. Setting it, directly or through a new envFrom, ACTIVATES a plugin
           # that has never been staged or rolled here: that is an owner decision with its own runbook (llm-router ADR 0006),
@@ -208,6 +207,11 @@ spec:
             # image ignores it. Runbook llm-router.md § Model-scoped cooldowns release.
             - name: ROUTER_CLAUDE_MODEL_SCOPED_LIMITS
               value: "1"
+            # Precondition met on 2026-12-18 (option 2). The operator accepted that ordinary pool-claude
+            # traffic placed on claude-4 serves claude-fable-5-2, claude-sonnet-5-5 and claude-haiku-5-5.
+            # See docs/runbooks/relay-router-claude-canary-20261218.md#operator-decision
+            - name: ROUTER_CLAUDE_CLI_CANARY
+              value: "claude-4=2.1.321"
             # A 401 on a router-owned Codex login first tries ONE refresh-token renewal, off the request path, before the
             # account is marked reauth_required (llm-router #215, plan 2026-12-07-credential-recovery). One completed renewal
             # per sign-in per 15 min; a refused renewal marks reauth_required exactly as before. Unset or not "1": a single
