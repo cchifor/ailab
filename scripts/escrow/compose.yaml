@@ -1,8 +1,10 @@
 # Owner-escrow tools. See docs/runbooks/owner-escrow.md. Run from the MAIN checkout (a worktree has no _out/).
-#   ESCROW_DIR  = a private local directory that holds escrow-identity.age, escrow-recipient.txt and the bundles
+#   ESCROW_DIR  = a private local directory: escrow-identity.age, escrow-recipient.txt, the bundles, the README copy
 #   AILAB_MAIN  = the main checkout (default: two levels up)
+#   SSH_DIR     = the workstation's ~/.ssh (bundle only)
 name: ailab-escrow
 services:
+  # mk-escrow.py create|verify, try-pass.py, selftest.py: no network at all
   escrow:
     build: { context: ., target: base }
     image: ailab-escrow:base
@@ -11,18 +13,28 @@ services:
     volumes:
       - ./:/tools:ro
       - ${ESCROW_DIR:?set ESCROW_DIR}:/out
+  # mk-bundle.py: reads the checkout, the SSH key and the cluster
   escrow-k:
     build: { context: ., target: k }
     image: ailab-escrow:k
     stdin_open: true
-    environment:
-      KUBECONFIG: /kube/config
     volumes:
       - ./:/tools:ro
       - ${ESCROW_DIR:?set ESCROW_DIR}:/out
       - ${AILAB_MAIN:-../..}:/src/ailab:ro
-      - ${SSH_DIR:?set SSH_DIR to the workstation's ~/.ssh}:/src/ssh:ro
+      - ${SSH_DIR:-/nonexistent}:/src/ssh:ro
       - ${AILAB_MAIN:-../..}/kubernetes/infra/_out/kubeconfig:/kube/config:ro
+    environment: { KUBECONFIG: /kube/config }
+    networks: [escrow]
+  # upload.sh: only the encrypted outputs (read-only) and the kubeconfig; no checkout, no SSH key
+  escrow-up:
+    image: ailab-escrow:k          # built by the escrow-k service; `docker compose build` first
+    stdin_open: true
+    volumes:
+      - ./:/tools:ro
+      - ${ESCROW_DIR:?set ESCROW_DIR}:/out:ro
+      - ${AILAB_MAIN:-../..}/kubernetes/infra/_out/kubeconfig:/kube/config:ro
+    environment: { KUBECONFIG: /kube/config }
     networks: [escrow]
 networks:
   escrow:
