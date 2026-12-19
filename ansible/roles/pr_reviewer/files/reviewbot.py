@@ -292,7 +292,7 @@ def _meta_int(c, key):
         return 0
 
 
-def api(path, method="GET", body=None, raw=False):
+def api(path, method="GET", body=None, raw=False, *, with_headers=False):
     req = urllib.request.Request(
         CFG["gitea_url"] + "/api/v1" + path,
         data=json.dumps(body).encode() if body is not None else None,
@@ -310,7 +310,8 @@ def api(path, method="GET", body=None, raw=False):
     # before decoding it, and decodes tolerantly - a diff carrying non-UTF-8 bytes (a PDF
     # corpus diffed as text, platform#1074) raised UnicodeDecodeError here, ahead of the size
     # cap, on every attempt until the job quarantined (ReviewbotQuarantined, 2026-09-05).
-    return data if raw else (json.loads(data) if data else {})
+    result = data if raw else (json.loads(data) if data else {})
+    return (result, r.headers) if with_headers else result
 
 
 def posting_disabled():
@@ -2875,25 +2876,73 @@ def open_pulls(repo):
     raise RuntimeError("Open pull request pagination exceeded sweep limit")
 
 
-REVIEW_PAGES_MAX = 1000  # Same request budget as open_pulls and the chunk adapter.
+REVIEW_PAGES_MAX = 200
+_review_page_size = None
+_review_size_lock = threading.Lock()
 
 
 class ReviewPaginationError(ValueError):
-    """The review history could not be read to an empty page."""
+    """The review history could not be verified as complete."""
+
+
+def review_page_size():
+    # The worker and reconciler share one Gitea instance. Cache only a successful read.
+    global _review_page_size
+    with _review_size_lock:
+        if _review_page_size is None:
+            try:
+                settings = api("/settings/api")
+            except (OSError, http.client.HTTPException, ValueError) as e:
+                raise ReviewPaginationError(f"cannot read Gitea API settings: {e}") from e
+            cap = settings.get("max_response_items") if isinstance(settings, dict) else None
+            if type(cap) is not int or cap <= 0:
+                raise ReviewPaginationError("invalid Gitea max_response_items")
+            _review_page_size = min(50, cap)
+        return _review_page_size
 
 
 def iter_reviews(repo, pr, *, max_pages=None):
     """Yield reviews oldest first. Decisions about the latest review must exhaust this iterator."""
     if max_pages is None:
         max_pages = REVIEW_PAGES_MAX
+    size = review_page_size()
+    seen = set()
+    total = None
     for page in range(1, max_pages + 1):
-        batch = api(f"/repos/{repo}/pulls/{pr}/reviews?limit=50&page={page}")
+        where = f"review listing page {page}"
+        try:
+            batch, headers = api(f"/repos/{repo}/pulls/{pr}/reviews?limit=50&page={page}",
+                                 with_headers=True)
+        except (OSError, http.client.HTTPException, ValueError) as e:
+            raise ReviewPaginationError(f"{where} failed: {e}") from e
         if not isinstance(batch, list):
-            raise ReviewPaginationError("review listing is not a list")
-        # Gitea hides private drafts after paging and may cap the requested page size.
-        # Even 49 visible rows can precede a newer objection or verdict.
+            raise ReviewPaginationError(f"{where} is not a list (got {type(batch).__name__})")
+        # HTTPMessage.get() alone would silently accept the first of conflicting totals.
+        counts = [v for k, v in headers.items() if k.lower() == "x-total-count"]
+        count = counts[0] if len(counts) == 1 else None
+        if not isinstance(count, str) or not re.fullmatch(r"[0-9]{1,19}", count):
+            raise ReviewPaginationError(f"{where} has missing or invalid X-Total-Count")
+        page_total = int(count)
+        if total is not None and page_total != total:
+            raise ReviewPaginationError(f"{where} X-Total-Count changed from {total} to {page_total}")
+        total = page_total
+        # Gitea pages raw rows before hiding private drafts. Even an entirely empty
+        # visible page cannot certify completion while raw rows remain.
+        offset = (page - 1) * size
         if not batch:
+            if offset < total:
+                raise ReviewPaginationError(f"{where} empty at raw offset {offset} of {total}")
             return
+        if len(batch) > size or offset + len(batch) > total:
+            raise ReviewPaginationError(
+                f"{where} has {len(batch)} rows at raw offset {offset} of {total} (size {size})")
+        before = len(seen)
+        for rv in batch:
+            if not isinstance(rv, dict) or type(rv.get("id")) is not int:
+                raise ReviewPaginationError(f"{where} has an entry without an integer id")
+            seen.add(rv["id"])
+        if len(seen) == before:
+            raise ReviewPaginationError(f"{where} has no new review ids")
         yield from batch
     raise ReviewPaginationError(f"review listing exceeds {max_pages} pages")
 
@@ -2952,6 +3001,8 @@ def existing_marker(repo, pr, head_sha):
     if chunk_enabled(repo):
         try:
             return chunk_call("existing", repo, pr, head_sha)
+        except ReviewPaginationError:
+            raise
         except ValueError as error:
             log(f"chunk marker lookup {repo}#{pr} refused: {error}")
             return None
@@ -2968,6 +3019,8 @@ def persona_verdicts(repo, pr, head_sha):
     if chunk_enabled(repo):
         try:
             return chunk_call("verdicts", repo, pr, head_sha)
+        except ReviewPaginationError:
+            raise
         except ValueError as error:
             # An incomplete binding is never evidence of a clean review.  Returning an
             # empty set keeps the merge gate closed while allowing the reconciler to heal.
@@ -3360,10 +3413,10 @@ def maybe_merge(repo, pr):
     holding the PR - CI green, author allowlisted, no no-automerge label, owner consent
     satisfied when required - and "no-review"
     for the same hold when every persona short of clean simply has no review at this head
-    yet (a parked seat holds every PR this way at once). The reconciler tallies both into the
-    merge_blocked gauges, so that "sole remaining blocker" reading is what
-    ReviewbotMergeBlocked pages on; only "verdicts" - a posted finding someone can act on -
-    feeds the dependency gauge. Every other outcome returns None."""
+    yet (a parked seat holds every PR this way at once). Returns "review history" when
+    incomplete history prevents a decision. The reconciler counts all three in the
+    merge_blocked gauges. Only "verdicts" feeds the dependency gauge.
+    Every other outcome returns None."""
     if not CFG.get("automerge") or posting_disabled():
         return
     try:
@@ -3462,7 +3515,8 @@ def maybe_merge(repo, pr):
                 return
         log(f"MERGED {repo}#{pr} @ {head[:9]} (all personas clean + CI green)")
     except ReviewPaginationError as e:
-        log(f"merge {repo}#{pr} held: {e}")
+        log(f"merge {repo}#{pr} held: review history: {e}")
+        return "review history"
     except urllib.error.HTTPError as e:
         log(f"merge check {repo}#{pr} failed: {e.code} {e.read().decode()[:150] if e.fp else ''}")
     except Exception as e:
@@ -3547,12 +3601,10 @@ def review_fingerprint(raw):
     return "sha256:" + h.hexdigest()
 
 
-def all_reviews(repo, pr):
-    """Complete carry history, deduplicated and ordered by id in case pages shifted."""
+def all_reviews(repo, pr, *, max_pages=None):
+    """Complete carry and chunk history, deduplicated and ordered by id in case pages shifted."""
     out = {}
-    for rv in iter_reviews(repo, pr, max_pages=CARRY_REVIEW_PAGES_MAX):
-        if not isinstance(rv, dict) or type(rv.get("id")) is not int:
-            raise ValueError("review listing has an entry without an integer id")
+    for rv in iter_reviews(repo, pr, max_pages=max_pages):
         out[rv["id"]] = rv
     return [out[k] for k in sorted(out)]
 
@@ -3608,7 +3660,7 @@ def carry_source(repo, pr, head_sha, fingerprint, raw, coverage):
     # Our account's LATEST review of any kind, not our latest v1 marker: a review this code cannot
     # read (a chunk-lane marker, a future marker version) must stop the carry, not be looked past.
     mine, latest_rv = f"reviewer-{CFG['persona']}", None
-    for rv in all_reviews(repo, pr):
+    for rv in all_reviews(repo, pr, max_pages=CARRY_REVIEW_PAGES_MAX):
         if ((rv.get("user") or {}).get("login") or "") == mine:
             latest_rv = rv
     if latest_rv is None:
@@ -3676,7 +3728,7 @@ def record_rediscovered_carry(job_id, repo, pr, head_sha):
         # The COMPLETE history (all_reviews fails closed): the review being rediscovered is the
         # newest at this head, exactly the one a truncated oldest-first listing would drop
         # (reviewer-claude on ailab#1731).
-        for rv in all_reviews(repo, pr):
+        for rv in all_reviews(repo, pr, max_pages=CARRY_REVIEW_PAGES_MAX):
             m = marker_of(rv)
             if m and m.group(1) == CFG["persona"] and m.group(2) == head_sha:
                 tail = CARRIED_TAIL_RE.search(rv.get("body") or "")
@@ -4595,8 +4647,8 @@ def commit_sweep(results, now, merge_blocked=None):
     snapshot survives intact and the outer handler retries.
 
     `merge_blocked` is {repo: [(pr, head_sha, dependency_finding)]} for the PRs this sweep found
-    held by the verdict gate; dependency_finding is true for a dependency-bot PR held by a
-    posted non-clean verdict (not merely a missing review). RECOMPUTED FROM SCRATCH EVERY
+    held by verdicts or unreadable history. Only a posted non-clean verdict on a dependency-bot
+    PR sets dependency_finding. RECOMPUTED FROM SCRATCH EVERY
     SWEEP rather than accumulated, which is what keeps it from latching the way a cumulative
     counter would: a PR that merges, closes or gets a new head simply stops appearing, with no
     reaper to write. Passing None leaves the gauges untouched (the sweep did not measure them);
@@ -4651,7 +4703,7 @@ def reconciler():
         try:
             # repo -> 0/1, IN MEMORY until the whole sweep succeeds (see commit_sweep).
             results = {}
-            # repo -> [(pr, head_sha, dependency_finding)] held by the verdict gate, same deferred
+            # repo -> [(pr, head_sha, dependency_finding)] held by verdicts or history, same deferred
             # publication.
             blocked = {}
             for repo in CFG["repos"]:
@@ -4680,7 +4732,7 @@ def reconciler():
                         try:
                             marker = existing_marker(repo, number, sha)
                         except ReviewPaginationError as e:
-                            # A permanently over-budget PR must not starve later PRs in this repo.
+                            # A transient read failure or persistent limit holds only this PR.
                             failed = 1
                             log(f"reconcile {repo}#{number} [marker]: {e}")
                             continue
@@ -4690,7 +4742,7 @@ def reconciler():
                         else:
                             op = "merge"
                             gate = maybe_merge(repo, number)
-                            if gate in ("verdicts", "no-review"):
+                            if gate in ("verdicts", "no-review", "review history"):
                                 # The dependency gauge takes only a POSTED finding: a missing
                                 # review is the seat alerts' business, and the dependency
                                 # alert's remedy (read the finding) has nothing to act on.

@@ -22,10 +22,13 @@ empty eligible list holds the PR indefinitely. This applies to ordinary and chun
 waiting logs `owner approval` without paging `ReviewbotMergeBlocked`. `no-automerge` remains
 an absolute hold even with owner approval, and branch protection still applies.
 
-For owner decisions and ordinary persona verdicts, `iter_reviews` reads Gitea reviews
-until an empty page. Gitea can cap the page size or hide private drafts after paging,
-so even a short page can precede a newer decision. If no empty page arrives within
-1,000 requests, reviewbot logs a hold and skips the merge.
+Gitea hides private drafts after paging, so even an empty page can precede a newer
+decision. For owner decisions, persona verdicts and the chunk merge guard, `iter_reviews`
+accepts an empty page only once the raw offset covers `X-Total-Count`. Reviewbot caches
+the page cap from `GET /api/v1/settings/api` until restart. If a read stalls, exceeds
+200 requests or cannot establish completeness, check the `review history` hold in the
+journal and the `ReviewbotMergeBlocked` alert. A failed marker search flags the repository
+sweep and leaves later PRs eligible for reconciliation.
 
 **Owner-only paths (owner decision, 2026-10-31).** A PR that touches a path listed under its
 repository in `owner_approval_paths_by_repo` waits for the same owner approval as a labelled PR,
