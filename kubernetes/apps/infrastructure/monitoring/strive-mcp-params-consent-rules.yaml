@@ -46,17 +46,21 @@ spec:
             description: MCP pod {{ $labels.namespace }}/{{ $labels.pod }} reported an unconfirmed params-consent visibility. Disable MCP_PARAMS_FULL_MAP_CONSENT and investigate params_consent_visibility_unconfirmed. See docs/runbooks/platform-release-rollback.md.
             runbook_url: https://git.chifor.me/cchifor/platform/src/branch/main/docs/runbooks/platform-release-rollback.md
         # An expression over an absent series never fires, so the consent alert above cannot tell "no events"
-        # from "no scrape". `up` == 0 covers a target that is down, absent() one that was never discovered or
-        # vanished.
+        # from "no scrape". `min by (job, namespace) (up) == 0` covers a target that is down, absent(up) one
+        # that was never discovered or vanished, absent(counter) a scrape that is up but no longer exports the
+        # counter. All three branches carry only {job, namespace}, so the alert keeps one identity (and one 15m
+        # `for` clock) when an outage moves from "down" to "absent" or a pod is replaced.
         - alert: McpParamsConsentScrapeMissing
           expr: |
+            min by (job, namespace) (up{job="mcp",namespace="strive-ailab"}) == 0
+            or
             absent(up{job="mcp",namespace="strive-ailab"})
             or
-            up{job="mcp",namespace="strive-ailab"} == 0
+            absent(mcp_params_consent_visibility_unconfirmed_total{job="mcp",namespace="strive-ailab"})
           for: 15m
           labels:
             severity: warning
           annotations:
             summary: The Strive MCP metrics are not being scraped (strive-ailab, job mcp)
-            description: There is no `up` series for job mcp in namespace strive-ailab, or an MCP target reports 0, and it has been so for 15m. While it fires, McpParamsConsentVisibilityUnconfirmed is blind. Check the platform's MCP ServiceMonitor and the Prometheus targets page. See docs/runbooks/platform-release-rollback.md.
+            description: The Strive MCP scrape (job mcp, namespace strive-ailab) is down, absent, or not exporting the counter, and it has been so for 15m. While it fires, McpParamsConsentVisibilityUnconfirmed is blind. Check the platform's MCP ServiceMonitor and the Prometheus targets page. See docs/runbooks/platform-release-rollback.md.
             runbook_url: https://git.chifor.me/cchifor/platform/src/branch/main/docs/runbooks/platform-release-rollback.md
