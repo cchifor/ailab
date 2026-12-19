@@ -919,6 +919,59 @@ request, so no agent restart is needed. A **role** change (`token_period`, the `
 *list*) is stamped into tokens at issuance — a running agent keeps renewing its existing token, so
 restart `openbao-agent` on the workers to force a fresh login that picks it up.
 
+## Reviewer token cap (explicit max TTL, re-auth check)
+
+The `reviewer-1` and `reviewer-2` AppRoles issue periodic 72h tokens with
+`token_explicit_max_ttl=720h` (the KMS rule: no credential lives forever). In OpenBao
+`token_max_ttl` does not cap a periodic token; only `token_explicit_max_ttl` does. When the
+token reaches the cap it can no longer be renewed, and the bao agent re-authenticates with
+its durable secret-id (`remove_secret_id_file_after_reading = false`, as in the pr_reviewer
+agent config), writes the new token to its sink and keeps rendering. Verified 2026-12-19
+with agent 2.5.5 against server 2.6.6 using a 20s period and a 60s cap: four successive
+tokens in about 200 seconds, each issued by a fresh `authenticating`, and the template
+rendered throughout. The dev-worker roles keep periodic tokens without a cap (ADR 0020).
+
+**Rollout (mandatory, once, right after the Job applies).** A policy change also applies to tokens
+that already exist, so an uncapped reviewer token issued before the cap would gain the new grant and
+stay renewable forever. Retire every such token:
+
+1. Confirm the roles: `bao read -format=json auth/approle/role/reviewer-1 | jq '.data | {token_period, token_explicit_max_ttl, token_policies}'`
+   (and `reviewer-2`): expect `259200`, `2592000` and the host's own policy.
+2. Revoke any reviewer token without the cap. Accessor lookups never return the token itself:
+
+   ```bash
+   bao list -format=json auth/token/accessors | jq -r '.[]' | while read -r a; do
+     bao token lookup -accessor -format=json "$a" 2>/dev/null \
+       | jq -r --arg a "$a" 'select((.data.meta.role_name // "") | test("^reviewer-[12]$"))
+                              | select(.data.explicit_max_ttl == 0) | $a'
+   done | while read -r a; do bao token revoke -accessor "$a" && echo "revoked uncapped reviewer token $a"; done
+   ```
+
+   Re-run it: it must print nothing. (On 2026-12-19 no reviewer agent had ever run, and the
+   operator's mint-time test logins were already revoked, so the expected result was none.)
+3. On any reviewer host whose agent was already running, `sudo systemctl restart openbao-agent`
+   so it logs in under the cap, then run the host check below. A host that gets the agent only
+   later (the `pr_reviewer_packaged_secrets_from_openbao` converge) logs in under the cap from the
+   start; check that its `/etc/openbao-agent/secret-id` is present after that converge, since every
+   re-authentication at the cap needs it.
+
+**Check on a reviewer host** after the Job applies (and once after the first 30 days).
+It prints lifetimes only, never the token:
+
+```bash
+sudo sh -c 'BAO_ADDR=https://openbao.lan.chifor.me:30820 BAO_CACERT=/usr/local/share/ca-certificates/ailab-root-ca.crt \
+  BAO_TOKEN="$(cat /run/openbao-agent/token)" /usr/local/bin/bao token lookup -format=json' \
+  | jq '.data | {period, explicit_max_ttl, ttl, creation_time}'
+# expect period 259200 and explicit_max_ttl 2592000 (a token issued before the change shows 0
+# until the agent next authenticates — restart openbao-agent to pick up the cap at once)
+sudo test -s /etc/openbao-agent/secret-id && echo "secret-id present"   # needed for every re-auth
+sudo journalctl -u openbao-agent --since -31d | grep -E 'agent.auth.handler: (authenticating|authentication successful)'
+# after the cap there is a fresh "authenticating" + "authentication successful" pair, no errors
+```
+
+If re-authentication fails (`invalid role or secret ID`), the secret-id was destroyed or the
+vault was wiped: re-mint it with (e) and re-run the playbook for that host.
+
 ## Failure modes
 
 | Symptom | Cause | Action |

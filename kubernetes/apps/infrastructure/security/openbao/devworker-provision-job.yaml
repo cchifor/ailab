@@ -110,16 +110,27 @@ data:
     done
 
     # The two reviewer VMs (inventory/hosts.yml, group reviewers; ansible/reviewers.yml). Same
-    # AppRole shape as a dev worker, but the policy is the codex projection read and NOTHING else: a
-    # reviewer has no `cred`, no per-host subtree, and must not see the rest of the dev-workers KV
-    # (gitea PAT, hypervisor key). The mint ceremony is the same one — docs/runbooks/openbao-dev-workers.md (e).
+    # AppRole shape as a dev worker, but the policy is the codex projection read plus the host's OWN
+    # packaged-reviewer document and NOTHING else: a reviewer has no `cred`, and must not see the rest
+    # of the dev-workers KV (gitea PAT, hypervisor key) or the other reviewer's document.
+    # af/reviewers/<host> holds gitea_pat, webhook_secret and router_key for the packaged reviewer
+    # (roles/pr_reviewer, pr_reviewer_packaged_secrets_from_openbao); the operator writes it, this
+    # Job never seeds it. Exactly the path the role's preflight and agent template read
+    # (`bao read af/data/reviewers/<host>`), so no metadata or list grant.
+    # The mint ceremony is the same one — docs/runbooks/openbao-dev-workers.md (e).
     for host in reviewer-1 reviewer-2; do
       bao policy write "$host" - <<EOF
     ${CODEX_AUTH_GRANT}
+    path "af/data/reviewers/${host}" { capabilities = ["read"] }
     EOF
+      # KMS rule (2026-12-19): a periodic token's lifetime is capped. token_max_ttl does NOT cap a
+      # periodic token in OpenBao; token_explicit_max_ttl does. At the cap the bao agent re-authenticates
+      # with its durable secret-id (remove_secret_id_file_after_reading = false) and re-renders, verified
+      # with agent 2.5.5 / server 2.6.6 — docs/runbooks/openbao-dev-workers.md "Reviewer token cap".
       bao write "auth/approle/role/${host}" \
         token_policies="${host}" \
         token_period=72h \
+        token_explicit_max_ttl=720h \
         secret_id_ttl=0 \
         secret_id_num_uses=0
     done

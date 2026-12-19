@@ -70,7 +70,7 @@ case "$1 $2" in
       *) echo '{"data": {"id": "root"}}' ;;
     esac ;;
   "auth list") echo '{"approle/": {"type": "approle"}}' ;;
-  "policy write") exit 0 ;;
+  "policy write") [ "$4" = "-" ] && cat > "$STATE/policy-$3"; exit 0 ;;   # keep each policy body for assertions
   "token revoke") touch "$STATE/tok-gone-$4"; exit 0 ;;   # a revoked accessor leaves the list
   "policy delete")
     # the fault marker and the "gone" marker belong to dev-worker-6 (the slot with material to
@@ -198,6 +198,20 @@ expect "$out1" "retired KV leaf dev-workers/dev-worker-6/sub1/credential: metada
 expect "$out1" "retired KV dev-workers/dev-worker-6: metadata deleted"
 expect "$out1" "seed dev-worker-6.json names a retired slot; skipped"
 expect "$out1" "devworker provision complete"
+# Reviewer VMs: each policy reads the codex projection and ONLY its own packaged-reviewer document,
+# and each role issues periodic tokens capped by an explicit max TTL (token_max_ttl cannot cap them).
+for host in reviewer-1 reviewer-2; do
+  other=$([ "$host" = reviewer-1 ] && echo reviewer-2 || echo reviewer-1)
+  pol="$(cat "$WORK/state/policy-$host")"
+  expect "$pol" 'path "af/data/dev-workers/codex-auth" { capabilities = ["read"] }'
+  expect "$pol" "path \"af/data/reviewers/$host\" { capabilities = [\"read\"] }"
+  forbid "$pol" "af/data/reviewers/$other"
+  forbid "$pol" "af/metadata/reviewers"
+  [ "$(grep -c '^path ' <<<"$pol")" = 2 ] || { echo "reviewer policy $host has extra grants" >&2; exit 1; }
+  expect "$calls" "bao write auth/approle/role/$host token_policies=$host token_period=72h token_explicit_max_ttl=720h secret_id_ttl=0 secret_id_num_uses=0"
+done
+forbid "$(grep -F 'auth/approle/role/reviewer-' <<<"$calls")" " token_max_ttl="   # reviewers: explicit cap only
+forbid "$calls" "bao write auth/approle/role/dev-worker-1 token_policies=dev-worker-1 token_period=72h token_explicit_max_ttl"
 expect "$out1" "moved fields stripped from dev-workers/dev-worker-3: strive_test_user strive_test_password"
 expect "$out2" "moved fields stripped from dev-workers/dev-worker-3: strive_test_user strive_test_password"
 # field NAMES nulled, nothing else in the body; issued on both runs (idempotent)
