@@ -542,7 +542,8 @@ under `reviewbot_openbao_credentials.<hostname>.{role_id,secret_id}`; then set
 >
 > A fresh encrypt draws a new data key, so EVERY leaf's ciphertext changes and a reviewer cannot tell
 > from the diff that the existing values survived. Compare the decrypted values of main's copy and
-> the new file key by key (names only, nothing is written to disk) and paste the result into the PR.
+> the new file key by key (names only, nothing is written to disk) and paste the result into the PR
+> DESCRIPTION (the review bots read the description, not later comments).
 > Every existing key must read `MATCH`, and only the new block may read `ADDED`:
 >
 > ```bash
