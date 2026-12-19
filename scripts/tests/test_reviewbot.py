@@ -4914,6 +4914,10 @@ def _ladder_module(tmp, **overrides):
     return load(tmp, **cfg)
 
 
+# The checked-in rollout state of both reviewer hosts (group_vars/reviewers.yml).
+CHECKED_IN_MODE = "staged"
+
+
 def reviewer_vars(host):
     """Load role defaults, reviewer group vars and host overrides."""
     import jinja2
@@ -5008,8 +5012,25 @@ class ReviewerModeTest(unittest.TestCase):
                     if self.matches(task.get("when", [])):
                         yield (self.render(unit["name"]), unit.get("enabled"), self.render(unit["state"]))
 
+    def test_checked_in_hosts_are_staged_on_the_pinned_wheel_without_new_secrets(self):
+        package = self.tasks("tasks/packaged.yml")
+        stat, = [t for t in package if t.get("register") == "pr_reviewer_credentials"]
+        fetch, = [t for t in package if t.get("register") == "pr_reviewer_download"]
+        for host in ("reviewer-1", "reviewer-2"):
+            values = reviewer_vars(host)
+            self.assertEqual(CHECKED_IN_MODE, values["pr_reviewer_mode"])
+            self.assertIs(False, values["pr_reviewer_packaged_secrets_from_openbao"])
+            self.assertEqual("b99164a7c294deffa59c7a622692ba1a32b31c4ff0decd6df3f9b266384074ee",
+                             values["pr_reviewer_wheel_sha256"])
+            self.values.update(values, inventory_hostname=host)
+            # Staged checks no credential file up front; only a cache miss makes the helper read the PAT.
+            self.assertFalse(self.matches(stat["when"]))
+            self.assertTrue(self.matches(fetch["when"]))
+        self.assertIn("Pre-seed the wheel cache", (ROOT / "docs/runbooks/dev-workers.md").read_text(encoding="utf-8"))
+
     def test_only_the_selected_service_can_start_or_restart(self):
-        self.assertEqual("legacy", self.values["pr_reviewer_mode"])
+        self.assertEqual(CHECKED_IN_MODE, self.values["pr_reviewer_mode"])
+        self.values["pr_reviewer_mode"] = "legacy"
         old, new = "reviewbot.service", "reviewer.service"
         old_files = ["config.json.j2", "reviewbot.service.j2"]
         new_files = ["config.toml.j2", "reviewer.service.j2"]
@@ -5157,6 +5178,7 @@ class ReviewerModeTest(unittest.TestCase):
 
     def test_seat_shape_and_reservations(self):
         gate = self.seat
+        self.values["pr_reviewer_mode"] = "legacy"
         self.assertFalse(self.matches(gate["when"]))
         seat, = self.values["pr_reviewer_llm_seats"]
         for mode in ("staged", "packaged"):
@@ -5671,8 +5693,12 @@ class ReviewerModeTest(unittest.TestCase):
         for host in ("reviewer-1", "reviewer-2"):
             self.values.update(reviewer_vars(host), inventory_hostname=host)
             self.resolve_codex_login()
-            self.assertEqual("legacy", self.values["pr_reviewer_mode"])
+            self.assertEqual(CHECKED_IN_MODE, self.values["pr_reviewer_mode"])
             self.assertIs(False, self.values["pr_reviewer_packaged_secrets_from_openbao"])
+            for task in (agent, legacy, guard, preflight, self.activation):
+                self.assertFalse(self.matches(task["when"]), task["name"])
+            self.assertTrue(self.matches(prepare["when"]), "staged prepares the packaged install")
+            self.values["pr_reviewer_mode"] = "legacy"
             for task in (agent, legacy, prepare, guard, preflight, self.activation):
                 self.assertFalse(self.matches(task["when"]), task["name"])
             self.assertNotIn("af/data/reviewers/", self.render(source))
@@ -5714,7 +5740,7 @@ class ReviewerModeTest(unittest.TestCase):
             old = reviewer_config(host)
             self.values.update(reviewer_vars(host), inventory_hostname=host, ansible_managed="managed",
                                pr_reviewer_wheel_sha256="a" * 64)
-            self.assertEqual("legacy", self.values["pr_reviewer_mode"])
+            self.assertEqual(CHECKED_IN_MODE, self.values["pr_reviewer_mode"])
             self.values["pr_reviewer_venv"] = self.render(self.values["pr_reviewer_venv"])
             files = self.values["pr_reviewer_credential_files"]
             self.assertEqual({key: "/run/reviewer-secrets/" + key

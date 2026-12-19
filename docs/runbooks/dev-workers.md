@@ -815,6 +815,30 @@ ansible "$host" -b -m shell -a '
   done'
 ```
 
+**Pre-seed the wheel cache (cache warm, no credential).** Staging needs no packaged
+secret when the pinned wheel is already in place: the host helper checks the cache first,
+returns unchanged on a verified hit and never opens the PAT. Staged mode also checks no
+credential file, and `/etc/reviewer/config.toml` validation reads none. This lets a host be
+staged before the OpenBao IaC (steps 1-3) exists. The helper re-verifies the SHA-256 on every
+converge, so a damaged copy fails closed instead of installing.
+
+```bash
+sha=b99164a7c294deffa59c7a622692ba1a32b31c4ff0decd6df3f9b266384074ee
+wheel=reviewer-0.2.0-py3-none-any.whl
+host=reviewer-1  # repeat with reviewer-2; the file must already match $sha locally
+# The wheel and the helper need Python >= 3.11 (requires-python, hashlib.file_digest).
+ansible "$host" -m command -a "/usr/bin/python3 -c 'import sys; print(sys.version); sys.exit(sys.version_info < (3, 11))'"
+ansible "$host" -b -m file -a "path=/opt/reviewer state=directory owner=root group=root mode=0755"
+ansible "$host" -b -m file -a "path=/opt/reviewer/$sha state=directory owner=root group=root mode=0755"
+ansible "$host" -b -m copy -a "src=$wheel dest=/opt/reviewer/$sha/$wheel owner=root group=root mode=0644 checksum=$(sha1sum "$wheel" | cut -d' ' -f1)"
+ansible "$host" -b -m command -a "sha256sum /opt/reviewer/$sha/$wheel"   # must print $sha
+```
+
+`group_vars/reviewers.yml` sets `pr_reviewer_mode: staged` for both hosts. Merge that change
+only after both caches pass the check above; otherwise the next scheduled converge reaches a
+host with neither a cache nor a PAT and fails. Once the change is merged, the `-e
+pr_reviewer_mode=staged` override below is redundant but harmless.
+
 **Stage one idle host at a time** after both pass. Use the same mode override for
 the whole inventory and limit execution to one host. Check the live queue immediately
 before each play. Wait if any job is running or posting. Proceed to reviewer-2 only
