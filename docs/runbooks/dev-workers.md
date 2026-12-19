@@ -1248,7 +1248,9 @@ Use the release's `docs/operations.md` export and recovery rules.
    `test "$(git rev-parse origin/main)" = "${REINSTALL_SHA:?}"`.
    Merge the inventory with
    `pr_reviewer_mode: packaged`, `pr_reviewer_reserved_repos: []` and
-   `pr_reviewer_legacy_removed: false` for both. Leave the legacy chunk list
+   `pr_reviewer_legacy_removed: false` for both. Set `CHECKED_IN_MODE` in
+   `scripts/tests/test_reviewbot.py` to `"packaged"` in the same inventory
+   commit. Leave the legacy chunk list
    intact for rollback. Fetch main again, check out the reviewed merge commit
    and require `test "$(git rev-parse HEAD^1)" = "${REINSTALL_SHA:?}"`.
    If main moved before merge or the first parent differs, abort activation,
