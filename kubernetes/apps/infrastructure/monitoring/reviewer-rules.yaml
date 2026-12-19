@@ -1,0 +1,50 @@
+# The reviewer-node scrape supplies instance (host:9100). The package's own
+# instance label becomes exported_instance. Missing packaged series are normal
+# before cutover and after rollback. ReviewerNodeDown covers a lost node scrape.
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: reviewer
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: packaged-reviewer
+      rules:
+        # Ten nominal 60s intervals allow for jitter and scan time. A completed
+        # sweep can include a failed list, so check the worst repo on each host.
+        - alert: ReviewerDiscoveryStale
+          expr: max by (instance) (reviewer_discovery_age_seconds{job="reviewer-node"}) > 600
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: "Reviewer discovery is stale on {{ $labels.instance }}"
+            description: >-
+              At least one repository has gone over 600s without a successful listing for 10m.
+              Check reviewer_discovery_age_seconds by repo, discovery errors and Gitea throttling.
+        # Five missed exports plus a 10m hold. A failed scrape leaves the old
+        # file intact, including reviewer_up=1 from the last successful request.
+        - alert: ReviewerExporterStale
+          expr: time() - reviewer_export_timestamp_seconds{job="reviewer-node"} > 300
+          for: 10m
+          labels: { severity: warning }
+          annotations:
+            summary: "Reviewer metrics are stale on {{ $labels.instance }}"
+            description: >-
+              The last successful export has been over 300s old for 10m.
+              Check reviewer-metrics.timer, reviewer-metrics.service and reviewer.service on loopback.
+        # v0.3.0 only emits up=1. Use explicit down signals where available,
+        # including the optional systemd collector only on packaged hosts.
+        - alert: ReviewerServiceDown
+          expr: |
+            min by (instance) (
+              reviewer_up{job="reviewer-node"}
+              or node_systemd_unit_state{job="reviewer-node",name="reviewer.service",state="active"}
+            ) == 0
+            and on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+          for: 5m
+          labels: { severity: critical }
+          annotations:
+            summary: "Packaged reviewer is down on {{ $labels.instance }}"
+            description: "Check reviewer.service and its journal before restarting the reviewer."
