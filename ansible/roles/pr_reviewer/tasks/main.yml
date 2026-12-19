@@ -70,7 +70,8 @@
     - name: Require a pinned reviewer wheel before changing either service
       ansible.builtin.assert:
         that:
-          - pr_reviewer_wheel_url is match('^https://[a-zA-Z0-9.:-]+/(?:[a-zA-Z0-9_+.%~-]+/)*reviewer-[a-zA-Z0-9_.+-]+[.]whl$')
+          # Only send the bot PAT to the private reviewer release endpoint.
+          - pr_reviewer_wheel_url is match('^https://git[.]chifor[.]me/cchifor/reviewer/releases/download/[a-zA-Z0-9_.+-]+/reviewer-[a-zA-Z0-9_.+-]+[.]whl$')
           - pr_reviewer_wheel_sha256 is match('^[a-f0-9]{64}$')
         fail_msg: Set pr_reviewer_wheel_url and pr_reviewer_wheel_sha256 to the reviewed release.
       when: pr_reviewer_mode in ['staged', 'packaged']

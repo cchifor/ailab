@@ -4954,7 +4954,8 @@ class ReviewerModeTest(unittest.TestCase):
         import jinja2
 
         self.env = jinja2.Environment(undefined=jinja2.StrictUndefined, trim_blocks=True)
-        self.env.filters.update(to_json=json.dumps, bool=bool, extract=lambda key, mapping: mapping[key],
+        self.env.filters.update(b64decode=lambda value: base64.b64decode(value).decode(),
+                                to_json=json.dumps, bool=bool, extract=lambda key, mapping: mapping[key],
                                 difference=lambda a, b: list(set(a) - set(b)))
         self.env.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
         self.main = self.tasks("tasks/main.yml")
@@ -5043,12 +5044,12 @@ class ReviewerModeTest(unittest.TestCase):
         for selection in ("staged", "packaged"):
             self.values["pr_reviewer_mode"] = selection
             self.assertTrue(self.matches(pin_gate))
-            self.assertFalse(self.matches(pins))
-        self.values.update(pr_reviewer_wheel_url="https://example.org/reviewer-1.0-py3-none-any.whl",
-                           pr_reviewer_wheel_sha256="a" * 64)
-        self.assertTrue(self.matches(pins))
-        self.values["pr_reviewer_wheel_sha256"] = "bad"
-        self.assertFalse(self.matches(pins))
+            self.assertTrue(self.matches(pins))
+            for bad in (dict(pr_reviewer_wheel_url=""), dict(pr_reviewer_wheel_sha256=""),
+                        dict(pr_reviewer_wheel_sha256="bad"),
+                        dict(pr_reviewer_wheel_url="https://example.org/reviewer-1.0-py3-none-any.whl")):
+                with mock.patch.dict(self.values, bad):
+                    self.assertFalse(self.matches(pins))
         self.values.update(groups={"reviewers": ["a", "b"]}, ansible_play_batch=["a", "b"],
                            hostvars={"a": {"pr_reviewer_mode": "packaged"}, "b": {}})
         self.assertFalse(self.matches(mode))
@@ -5194,7 +5195,7 @@ class ReviewerModeTest(unittest.TestCase):
         prepare, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
         stop, = [t for t in self.block if t.get("ansible.builtin.systemd_service", {}).get("state") == "stopped"]
         self.assertLess(self.block.index(prepare), self.block.index(stop))
-        names, check = self.tasks("tasks/packaged.yml")[:2]
+        names, check, require = self.tasks("tasks/packaged.yml")[:3]
         required = {"gitea_pat", "webhook_secret", "router_key"}
         files = {key: "/run/test/" + key for key in required}
         self.values.update(pr_reviewer_mode="packaged", pr_reviewer_credential_files=files)
@@ -5211,13 +5212,47 @@ class ReviewerModeTest(unittest.TestCase):
                 partial = {k: v for k, v in files.items() if k != key}
                 with mock.patch.dict(self.values, pr_reviewer_credential_files=partial):
                     self.assertFalse(self.matches(gate))
+        self.assertTrue(check["no_log"])
+        self.assertFalse(check["ansible.builtin.stat"]["get_checksum"])
+        self.assertEqual("{{ pr_reviewer_credentials.results }}", require["loop"])
+        gate = require["ansible.builtin.assert"]
+        self.values["item"] = dict(item="gitea_pat", stat=dict(isreg=True, size=1))
+        self.assertTrue(self.matches(gate["that"]))
+        self.assertIn(files["gitea_pat"], self.render(gate["fail_msg"]))
         for stat in (dict(exists=False), dict(isreg=False, size=4096), dict(isreg=True, size=0)):
-            self.values[check["register"]] = {"stat": stat}
-            self.assertTrue(self.matches(check["failed_when"]))
-        self.values[check["register"]] = {"stat": dict(isreg=True, size=1)}
-        self.assertFalse(self.matches(check["failed_when"]))
+            self.values["item"]["stat"] = stat
+            self.assertFalse(self.matches(gate["that"]))
         self.values.update(pr_reviewer_mode="staged")
-        self.assertFalse(self.matches(check["when"]))
+        self.assertEqual(["gitea_pat"], self.env.compile_expression(check["loop"][2:-2])(self.values))
+        for task in (check, require):
+            self.assertTrue(self.matches(task["when"]))
+            with mock.patch.dict(self.values, ansible_check_mode=True):
+                self.assertFalse(self.matches(task["when"]))
+
+    def test_private_wheel_uses_the_host_pat_and_the_reviewed_digest(self):
+        package = self.tasks("tasks/packaged.yml")
+        read, = [t for t in package if "ansible.builtin.slurp" in t]
+        fetch, = [t for t in package if "ansible.builtin.get_url" in t]
+        self.assertLess(package.index(read), package.index(fetch))
+        for task in (read, fetch):
+            self.assertTrue(task["no_log"])
+            self.assertNotIn("delegate_to", task)
+            self.assertTrue(self.matches(task["when"]))
+            with mock.patch.dict(self.values, ansible_check_mode=True):
+                self.assertFalse(self.matches(task["when"]))
+        self.values[read["register"]] = {"content": base64.b64encode(b"fixture\n").decode()}
+        get = fetch["ansible.builtin.get_url"]
+        self.assertEqual("token fixture", self.render(get["headers"]["Authorization"]))
+        self.assertIn("Authorization", get["unredirected_headers"])
+        self.assertFalse(get["use_netrc"])
+        for host in ("reviewer-1", "reviewer-2"):
+            self.values.update(reviewer_vars(host))
+            self.assertEqual("https://git.chifor.me/cchifor/reviewer/releases/download/v0.2.0/"
+                             "reviewer-0.2.0-py3-none-any.whl", self.render(get["url"]))
+            self.assertEqual("sha256:b99164a7c294deffa59c7a622692ba1a32b31c4ff0decd6df3f9b266384074ee",
+                             self.render(get["checksum"]))
+            self.values["pr_reviewer_credential_files"]["gitea_pat"] = "/run/test/pat"
+            self.assertEqual("/run/test/pat", self.render(read["ansible.builtin.slurp"]["src"]))
 
     def test_wheel_only_upgrade_validates_unchanged_toml_with_new_python(self):
         prepare, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
@@ -5324,7 +5359,10 @@ class ReviewerModeTest(unittest.TestCase):
             self.assertEqual("legacy", self.values["pr_reviewer_mode"])
             self.values["pr_reviewer_venv"] = self.render(self.values["pr_reviewer_venv"])
             files = self.values["pr_reviewer_credential_files"]
-            files["router_key"] = self.render(files["router_key"])
+            self.assertEqual({key: "/run/reviewer-secrets/" + key
+                              for key in ("gitea_pat", "webhook_secret", "router_key")}, files)
+            self.assertEqual(("/etc/reviewbot/pat", "/etc/reviewbot/webhook-secret", "/etc/reviewbot/router-key"),
+                             (old["pat_file"], old["webhook_secret_file"], old["llm_seats"][0]["key_file"]))
             for mode in ("legacy", "staged", "packaged"):
                 self.values["pr_reviewer_mode"] = mode
                 if mode in ("legacy", "staged"):
@@ -5354,11 +5392,11 @@ class ReviewerModeTest(unittest.TestCase):
                 unit = template("reviewer.service")
                 self.assertIn("ExecStart=/opt/reviewer/" + "a" * 64 + "/bin/reviewer serve --workers 1", unit)
                 self.assertIn("Conflicts=reviewbot.service", unit)
-                for target, source in ((forge["token_file"], old["pat_file"]),
-                                       (forge["webhook_secret_file"], old["webhook_secret_file"]),
-                                       (seat["key_file"], router["key_file"])):
-                    self.assertTrue(target.startswith("/run/credentials/reviewer.service/"))
-                    self.assertIn(f"LoadCredential={pathlib.Path(target).name}:{source}", unit)
+                for name, target in (("gitea_pat", forge["token_file"]),
+                                     ("webhook_secret", forge["webhook_secret_file"]),
+                                     ("router_key", seat["key_file"])):
+                    self.assertEqual("/run/credentials/reviewer.service/" + name, target)
+                    self.assertIn(f"LoadCredential={name}:{files[name]}", unit)
 
 
 class ReviewerRoutingTest(unittest.TestCase):
