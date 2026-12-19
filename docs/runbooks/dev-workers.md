@@ -1165,8 +1165,10 @@ Keep credentials out of evidence, shell history, process arguments and logs.
 
    From the staged ailab checkout root on the workstation, set `ESCROW` to the
    absolute private escrow directory for this window. Set `host` to reviewer-1
-   then reviewer-2 and `target` to its verified `c4` SSH destination. Use Python 3.11+
-   and GNU tar. Repeat in a fresh directory per host. The manifest is canonical
+   then reviewer-2 and `target` to its verified `c4` SSH destination. Verify
+   Python 3.8+ at `/usr/bin/python3` on both hosts for the manifest helper.
+   Use Python 3.8+ on the workstation and GNU tar on all three machines.
+   Repeat in a fresh directory per host. The manifest is canonical
    JSON with relative paths, file SHA-256 values and null for directories.
    Verify it from the extracted archive before recording the two digests.
 

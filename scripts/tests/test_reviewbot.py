@@ -5398,6 +5398,7 @@ class ReviewerModeTest(unittest.TestCase):
         self.assertEqual("/", command["chdir"])
         self.assertIn("/files/legacy-manifest.py", command["stdin"])
         source = (self.role / "files/legacy-manifest.py").read_bytes()
+        self.assertNotIn(b"hashlib.file_digest", source)
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
 
@@ -5425,6 +5426,11 @@ class ReviewerModeTest(unittest.TestCase):
                              {name for name, value in entries.items() if value is not None})
             digest = hashlib.sha256(manifest).hexdigest().encode() + b"\n"
             self.assertEqual(digest, run())
+            large = b"x" * (1024 * 1024) + b"tail"
+            required[0].write_bytes(large)
+            self.assertEqual(hashlib.sha256(large).hexdigest(),
+                             json.loads(run(digest=False))[str(required[0].relative_to(root))])
+            required[0].write_bytes(b"fixture")
             for path in required + extras:
                 with self.subTest(path=path.name):
                     path.write_bytes(b"changed")

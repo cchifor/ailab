@@ -22,8 +22,11 @@ def record(path, entries, *, directory=False):
         for child in path.iterdir():
             record(child, entries, directory=stat.S_ISDIR(child.lstat().st_mode))
     elif not directory and stat.S_ISREG(mode):
+        digest = hashlib.sha256()
         with path.open("rb") as stream:
-            entries[str(path)] = hashlib.file_digest(stream, "sha256").hexdigest()
+            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                digest.update(chunk)
+        entries[str(path)] = digest.hexdigest()
     else:
         raise SystemExit(f"Unexpected legacy file type: {path}")
 
