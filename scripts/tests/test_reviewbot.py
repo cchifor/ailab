@@ -5500,6 +5500,61 @@ class ReviewerModeTest(unittest.TestCase):
         self.values["reviewbot_openbao_credentials"][host] = valid
         self.assertTrue(self.matches(gate))
 
+    def test_openbao_diagnostics_identify_failures_without_values(self):
+        tasks = self.tasks("tasks/openbao.yml")
+        preflight = tasks[1]
+        health = tasks[-1]["block"][0]
+        self.assertNotIn("no_log", health)
+        self.values.update(pr_reviewer_packaged_secrets_from_openbao=True)
+        fields = self.values["pr_reviewer_required_credentials"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            config = root / "agent.hcl"
+            sink = root / "token"
+            bao = root / "bao"
+            bao.write_text('#!/bin/sh\necho "$BAO_TOKEN" >&2\ncat response\nexit "$STATUS"\n')
+            bao.chmod(0o700)
+            config.write_text("codex-auth.ctmpl")
+            sink.write_text("test-sink")
+            values = dict.fromkeys(fields, "test-credential")
+
+            def run(task, message=None, status=0):
+                script = self.render(task["ansible.builtin.shell"])
+                script = script.replace("/etc/openbao-agent/agent.hcl", str(config))
+                script = script.replace("/run/openbao-agent/token", str(sink))
+                script = script.replace("/usr/local/bin/bao", str(bao)).replace("/run/reviewer-secrets", tmp)
+                script = script.replace("sleep 20", "true")
+                stub = ('systemctl() { case "$*" in *is-active*) echo active;; '
+                        '*Timestamp*) echo now;; *) echo 0;; esac; }\n')
+                result = _SUBPROCESS_RUN_AT_IMPORT(["bash", "-c", stub + script], cwd=tmp,
+                                                   env=dict(PATH="/usr/bin:/bin", STATUS=str(status)),
+                                                   text=True, capture_output=True)
+                self.assertNotRegex(result.stdout + result.stderr, "test-sink|test-credential|Traceback")
+                if message:
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertIn(message, result.stderr)
+                else:
+                    self.assertEqual(0, result.returncode, result.stderr)
+
+            run(preflight, "Codex login")
+            config.write_text("fixture")
+            (root / "response").write_text(json.dumps({"data": {"data": values}}))
+            run(preflight)
+            run(preflight, "read failed for af/data/reviewers/a", status=1)
+            for field in fields:
+                (root / "response").write_text(json.dumps({"data": {"data": dict(values, **{field: " "})}}))
+                run(preflight, "field " + field)
+            (root / "response").write_text("test-credential")
+            run(preflight, "Invalid KV v2")
+            sink.write_text("")
+            run(preflight, "Empty " + str(sink))
+            run(health, "gitea_pat missing")
+            (root / "gitea_pat").touch()
+            run(health, "gitea_pat empty")
+            (root / "gitea_pat").write_text("test-credential")
+            (root / "gitea_pat").chmod(0o644)
+            run(health, "gitea_pat requires mode 0600")
+
     def test_packaged_openbao_is_opt_in_on_both_hosts_and_precedes_download(self):
         agent, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
         legacy, = [t for t in self.tasks("tasks/legacy.yml") if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
@@ -5509,7 +5564,7 @@ class ReviewerModeTest(unittest.TestCase):
         tasks = self.tasks("tasks/openbao.yml")
         guard, preflight, bootstrap, account, directory, config, backup = tasks[:7]
         self.assertEqual("openbao_agent", bootstrap["ansible.builtin.import_role"]["name"])
-        self.assertTrue(preflight["no_log"])
+        self.assertNotIn("no_log", preflight)
         self.assertEqual("openbao-agent.hcl.j2", config["ansible.builtin.template"]["src"])
         check, discard = tasks[-1]["block"]
         restart = self.tasks("handlers/main.yml")[-1]

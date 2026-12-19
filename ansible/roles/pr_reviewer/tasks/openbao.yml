@@ -34,19 +34,39 @@
     # Refuse to drop a login that exists on disk but is absent from inventory.
     {% if not pr_reviewer_render_codex_login | bool %}
     if [ -f /etc/openbao-agent/agent.hcl ] && grep -qF codex-auth.ctmpl /etc/openbao-agent/agent.hcl; then
+      echo "/etc/openbao-agent/agent.hcl has a Codex login missing from inventory" >&2
       exit 1
     fi
     {% endif %}
     if systemctl is-active --quiet openbao-agent; then
-      BAO_TOKEN=$(cat /run/openbao-agent/token)
-      test -n "$BAO_TOKEN"
-      export BAO_TOKEN
-      /usr/local/bin/bao read -format=json {{ ('af/data/reviewers/' ~ inventory_hostname) | quote }} |
-        python3 -c '
-    import json, sys
-    data = json.load(sys.stdin)["data"]["data"]
-    sys.exit(0 if all(data[k].strip() for k in sys.argv[1:]) else 1)
-    ' {{ pr_reviewer_required_credentials | join(' ') }}
+      # Keep the sink token and all CLI output on the host. Even an error
+      # response from the server may contain credential material.
+      python3 - {{ ('af/data/reviewers/' ~ inventory_hostname) | quote }} {{ pr_reviewer_required_credentials | join(' ') }} <<'PY'
+    import json, os, subprocess, sys
+    from pathlib import Path
+    path = sys.argv[1]
+    sink = Path("/run/openbao-agent/token")
+    try:
+        token = sink.read_text().strip()
+    except (OSError, UnicodeError):
+        sys.exit(f"Cannot read {sink}")
+    if not token:
+        sys.exit(f"Empty {sink}")
+    try:
+        result = subprocess.run(["/usr/local/bin/bao", "read", "-format=json", path],
+                                env=dict(os.environ, BAO_TOKEN=token), capture_output=True, check=True)
+    except (OSError, ValueError, subprocess.CalledProcessError):
+        sys.exit(f"OpenBao read failed for {path} with the running agent token")
+    try:
+        data = json.loads(result.stdout)["data"]["data"]
+        if not isinstance(data, dict):
+            raise ValueError
+    except (KeyError, TypeError, ValueError):
+        sys.exit(f"Invalid KV v2 response for {path}")
+    for field in sys.argv[2:]:
+        if not isinstance(data.get(field), str) or not data[field].strip():
+            sys.exit(f"{path} field {field} is missing, empty or not a string")
+    PY
     fi
   args:
     executable: /bin/bash
@@ -54,7 +74,6 @@
     BAO_ADDR: "{{ openbao_agent_addr }}"
     BAO_CACERT: /usr/local/share/ca-certificates/ailab-root-ca.crt
   changed_when: false
-  no_log: true
   when: pr_reviewer_packaged_secrets_from_openbao | bool
 
 - name: Install the bao agent (shared openbao_agent role)
@@ -161,7 +180,9 @@
         {% if pr_reviewer_packaged_secrets_from_openbao | bool %}
         {% for field in pr_reviewer_required_credentials %}
         f={{ pr_reviewer_credential_files[field] | quote }}
-        [ -f "$f" ] && [ ! -L "$f" ] && [ -s "$f" ] && [ "$(stat -c '%a %U' "$f")" = "600 root" ] || exit 1
+        [ -f "$f" ] && [ ! -L "$f" ] || { echo "$f missing or not a regular file" >&2; exit 1; }
+        [ -s "$f" ] || { echo "$f empty" >&2; exit 1; }
+        [ "$(stat -c '%a %U' "$f")" = "600 root" ] || { echo "$f requires mode 0600 and owner root" >&2; exit 1; }
         {% endfor %}
         {% endif %}
         {% if pr_reviewer_render_codex_login | bool %}
@@ -170,22 +191,29 @@
         f="/home/{{ pr_reviewer_llm_sudo_user }}/.codex/auth.json"
         [ -s "$f" ] || { echo "$f not rendered" >&2; exit 1; }
         [ "$(stat -c '%a %U' "$f")" = "600 {{ pr_reviewer_llm_sudo_user }}" ] || { echo "$f wrong mode/owner" >&2; exit 1; }
-        python3 - "$f" <<'PY' || { echo "$f is not a usable access-token-only codex login" >&2; exit 1; }
+        python3 - "$f" <<'PY'
         import base64, json, sys, time
-        d = json.load(open(sys.argv[1]))
-        t = d["tokens"]
-        assert d["auth_mode"] == "chatgpt" and t["account_id"] and t["id_token"], "shape"
-        assert t["refresh_token"] == "", "refresh_token must be stripped"
-        p = t["access_token"].split(".")[1]; p += "=" * (-len(p) % 4)
-        left = json.loads(base64.urlsafe_b64decode(p))["exp"] - time.time()
-        assert left > 24 * 3600, f"access_token has only {left/3600:.1f}h left"
+        path = sys.argv[1]
+        try:
+            with open(path) as stream:
+                d = json.load(stream)
+            t = d["tokens"]
+            if d["auth_mode"] != "chatgpt" or not t["account_id"] or not t["id_token"]:
+                sys.exit(f"{path} lacks the required ChatGPT identity")
+            if t["refresh_token"] != "":
+                sys.exit(f"{path} refresh_token must be stripped")
+            p = t["access_token"].split(".")[1]
+            p += "=" * (-len(p) % 4)
+            if not json.loads(base64.urlsafe_b64decode(p))["exp"] > time.time() + 86400:
+                sys.exit(f"{path} access_token needs more than 24 hours remaining")
+        except Exception:
+            sys.exit(f"{path} cannot be read as a valid Codex login")
         PY
         {% endif %}
         echo agent-healthy
       args:
         executable: /bin/bash
       changed_when: false
-      no_log: "{{ pr_reviewer_packaged_secrets_from_openbao | bool }}"
 
     # The render is proven: the pre-agent copy (which carries a refresh_token) must not outlive it.
     - name: Discard the pre-agent login backup
