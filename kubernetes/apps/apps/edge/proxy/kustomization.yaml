@@ -24,8 +24,10 @@ configMapGenerator:
       - cert-reloader.sh
       - cert-probe.sh
 
-# Temporary forward recovery for the hosted maintenance exercise. Remove this
-# patch only in the same commit that clears the keys in maintenance.yaml.
+# Recovery for #2491, tracked in #2492. This forces edge-maintenance data
+# to {} regardless of maintenance.yaml. Both switches stay disabled here.
+# By 2026-12-19 12:00 UTC, clear the source keys and remove this patch
+# and its test block together. Never revert recovery to enable a switch.
 patches:
   - target:
       version: v1

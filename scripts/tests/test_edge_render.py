@@ -1715,6 +1715,8 @@ class AvailabilityTests(unittest.TestCase):
             # exercising the normal toggle in a copy without the override.
             overlay = tree / "kustomization.yaml"
             config = yaml.safe_load(overlay.read_text())
+            self.assertEqual(len(config.get("patches", [])), 1,
+                             "temporary recovery for #2491: remove this test block together with the patch")
             patch, = config.pop("patches")
             self.assertEqual(set(patch), {"target", "patch"})
             self.assertEqual(patch["target"], {
