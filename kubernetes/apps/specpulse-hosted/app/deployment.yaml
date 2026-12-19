@@ -57,7 +57,7 @@ spec:
       initContainers:
         # The image's HOME (/data/home) exists in the image, which a compose named volume inherits and a PVC does not.
         - name: prepare
-          image: registry.chifor.me/specpulse/specpulse@sha256:ca70b60eae0518a7717acb8c4bb4cd277116eca469e9c8f46a8e086fa3e72b85
+          image: registry.chifor.me/specpulse/specpulse@sha256:cfe62ea96fad25317a20e7216cadb10e60da18e71f1f378d777ade98736e1a2d
           command: ["python", "-c", "import os; os.makedirs('/data/home', mode=0o700, exist_ok=True)"]
           securityContext: &restricted
             allowPrivilegeEscalation: false
@@ -76,7 +76,7 @@ spec:
             - { name: customers, mountPath: /data }
       containers:
         - name: web
-          image: registry.chifor.me/specpulse/specpulse@sha256:ca70b60eae0518a7717acb8c4bb4cd277116eca469e9c8f46a8e086fa3e72b85
+          image: registry.chifor.me/specpulse/specpulse@sha256:cfe62ea96fad25317a20e7216cadb10e60da18e71f1f378d777ade98736e1a2d
           command: ["python", "-m", "specpulse.hosted"]
           args: ["web"]
           env:
@@ -112,7 +112,7 @@ spec:
             - { name: customers, mountPath: /data }
             - { name: tmp-web, mountPath: /tmp }
         - name: provision
-          image: registry.chifor.me/specpulse/specpulse@sha256:ca70b60eae0518a7717acb8c4bb4cd277116eca469e9c8f46a8e086fa3e72b85
+          image: registry.chifor.me/specpulse/specpulse@sha256:cfe62ea96fad25317a20e7216cadb10e60da18e71f1f378d777ade98736e1a2d
           command: ["python", "-m", "specpulse.hosted"]
           args: ["provision"]
           env:
