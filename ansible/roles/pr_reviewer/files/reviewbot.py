@@ -2875,18 +2875,27 @@ def open_pulls(repo):
     raise RuntimeError("Open pull request pagination exceeded sweep limit")
 
 
-def iter_reviews(repo, pr):
-    """All reviews, paginated (long-lived PRs exceed one page and Gitea returns
-    oldest-first - unpaginated reads would silently miss the newest markers)."""
-    page = 1
-    while page <= 10:
+REVIEW_PAGES_MAX = 1000  # Same request budget as open_pulls and the chunk adapter.
+
+
+class ReviewPaginationError(ValueError):
+    """The review history could not be read to an empty page."""
+
+
+def iter_reviews(repo, pr, *, max_pages=None):
+    """Yield reviews oldest first. Decisions about the latest review must exhaust this iterator."""
+    if max_pages is None:
+        max_pages = REVIEW_PAGES_MAX
+    for page in range(1, max_pages + 1):
         batch = api(f"/repos/{repo}/pulls/{pr}/reviews?limit=50&page={page}")
+        if not isinstance(batch, list):
+            raise ReviewPaginationError("review listing is not a list")
+        # Gitea hides private drafts after paging and may cap the requested page size.
+        # Even 49 visible rows can precede a newer objection or verdict.
         if not batch:
             return
         yield from batch
-        if len(batch) < 50:
-            return
-        page += 1
+    raise ReviewPaginationError(f"review listing exceeds {max_pages} pages")
 
 
 class _Marker:
@@ -2946,6 +2955,7 @@ def existing_marker(repo, pr, head_sha):
         except ValueError as error:
             log(f"chunk marker lookup {repo}#{pr} refused: {error}")
             return None
+    # A match only suppresses duplicate work. maybe_merge reads the latest verdicts separately.
     for rv in iter_reviews(repo, pr):
         m = marker_of(rv)
         if m and m.group(1) == CFG["persona"] and m.group(2) == head_sha:
@@ -3451,6 +3461,8 @@ def maybe_merge(repo, pr):
                 log(f"merge {repo}#{pr} blocked: {e.code} {msg}")
                 return
         log(f"MERGED {repo}#{pr} @ {head[:9]} (all personas clean + CI green)")
+    except ReviewPaginationError as e:
+        log(f"merge {repo}#{pr} held: {e}")
     except urllib.error.HTTPError as e:
         log(f"merge check {repo}#{pr} failed: {e.code} {e.read().decode()[:150] if e.fp else ''}")
     except Exception as e:
@@ -3536,23 +3548,13 @@ def review_fingerprint(raw):
 
 
 def all_reviews(repo, pr):
-    """EVERY review of the PR, ordered by review id, or an exception. iter_reviews() stops at ten
-    pages and at the first page shorter than 50 - fine for a context read, not for deciding which
-    review is a persona's LATEST word: a newer finding on page 11 (or behind a server-capped page
-    size) would be invisible. Paginates until an empty page, dedupes by id (pages shift while a
-    review lands), and refuses rather than return a truncated history."""
+    """Complete carry history, deduplicated and ordered by id in case pages shifted."""
     out = {}
-    for page in range(1, CARRY_REVIEW_PAGES_MAX + 1):
-        batch = api(f"/repos/{repo}/pulls/{pr}/reviews?limit=50&page={page}")
-        if not isinstance(batch, list):
-            raise ValueError("review listing is not a list")
-        if not batch:
-            return [out[k] for k in sorted(out)]
-        for rv in batch:
-            if not isinstance(rv, dict) or type(rv.get("id")) is not int:
-                raise ValueError("review listing has an entry without an integer id")
-            out[rv["id"]] = rv
-    raise ValueError(f"review listing exceeds {CARRY_REVIEW_PAGES_MAX} pages")
+    for rv in iter_reviews(repo, pr, max_pages=CARRY_REVIEW_PAGES_MAX):
+        if not isinstance(rv, dict) or type(rv.get("id")) is not int:
+            raise ValueError("review listing has an entry without an integer id")
+        out[rv["id"]] = rv
+    return [out[k] for k in sorted(out)]
 
 
 def carry_source(repo, pr, head_sha, fingerprint, raw, coverage):
@@ -4675,7 +4677,14 @@ def reconciler():
                             continue
                         sha = pr["head"]["sha"]
                         op = "marker"
-                        if not existing_marker(repo, number, sha):
+                        try:
+                            marker = existing_marker(repo, number, sha)
+                        except ReviewPaginationError as e:
+                            # A permanently over-budget PR must not starve later PRs in this repo.
+                            failed = 1
+                            log(f"reconcile {repo}#{number} [marker]: {e}")
+                            continue
+                        if not marker:
                             op = "enqueue"
                             enqueue(repo, number, sha, "reconcile")
                         else:

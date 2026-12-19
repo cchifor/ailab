@@ -2162,6 +2162,8 @@ class SizeCapTest(unittest.TestCase):
                 return {"state": "open", "draft": False, "mergeable": True,
                         "user": {"login": "someone"}, "labels": [], "head": {"sha": head}}
             if path.startswith("/repos/o/r/pulls/7/reviews"):
+                if not path.endswith("page=1"):
+                    return []
                 return [{"id": 1, "body": skip, "user": {"login": "reviewer-test"}}]
             if path.endswith("/status"):
                 return {"state": "success"}
@@ -2207,6 +2209,8 @@ class SizeCapTest(unittest.TestCase):
                 return {"state": "open", "draft": False, "mergeable": True,
                         "user": {"login": "someone"}, "labels": [], "head": {"sha": head}}
             if path.startswith("/repos/o/r/pulls/7/reviews"):
+                if not path.endswith("page=1"):
+                    return []
                 return [{"id": 1, "body": f"partial\n\n{marker}",
                          "user": {"login": "reviewer-test"}}]
             if path.endswith("/status"):
@@ -2327,6 +2331,22 @@ class OpenPullPaginationTest(unittest.TestCase):
         with mock.patch.object(self.m, "api", return_value=[_pr(n) for n in range(50)]):
             with self.assertRaisesRegex(RuntimeError, "pagination exceeded"):
                 self.m.open_pulls("o/r")
+
+    def test_over_budget_marker_lookup_holds_only_that_pr_and_flags_the_sweep(self):
+        self.m.REVIEW_PAGES_MAX = 1
+        pages = [[_pr(1), _pr(2)], [], [{"id": 1}], []]
+        with mock.patch.object(self.m, "api", side_effect=pages), \
+                mock.patch.object(self.m, "maybe_merge") as merge, \
+                mock.patch.object(self.m, "enqueue") as enqueue, \
+                mock.patch.object(self.m, "retire_closed_quarantines"), \
+                mock.patch.object(self.m, "commit_sweep") as commit, \
+                mock.patch("time.sleep", side_effect=_StopLoop):
+            with self.assertRaises(_StopLoop):
+                self.m.reconciler()
+        merge.assert_not_called()
+        enqueue.assert_called_once_with("o/r", 2, "a" * 40, "reconcile")
+        self.assertEqual({"o/r": 1}, commit.call_args.args[0])
+        self.assertEqual({}, commit.call_args.kwargs["merge_blocked"])
 
 
 class _FaultyConn:
@@ -2931,6 +2951,8 @@ class MergeBlockedVisibilityTest(unittest.TestCase):
                         "labels": [{"name": n} for n in labels],
                         "head": {"sha": self.head}}
             if path.startswith("/repos/o/r/pulls/7/reviews"):
+                if not path.endswith("page=1"):
+                    return []
                 return [{"id": i, "body": b, "user": {"login": "reviewer-" + p}}
                         for i, (p, b) in enumerate(zip(verdicts, marks))]
             if path.endswith("/status"):
@@ -5328,6 +5350,8 @@ class MergeAuthorScopeTest(unittest.TestCase):
             if path.endswith("/status"):
                 return {"state": "success"}
             if "/reviews" in path:
+                if not path.endswith("page=1"):
+                    return []
                 return [{"id": 1, "body": mark, "user": {"login": "reviewer-test"},
                          "state": "APPROVED", "commit_id": self.head}]
             if "/pulls/" in path:
@@ -5369,6 +5393,8 @@ class OwnerApprovalMergeTest(unittest.TestCase):
                         for i, p in enumerate(("test", "peer"), 1)]
         self.posts = []
         self.ci = "success"
+        self.page_size = 50
+        self.pages_read = []
         self.m.api = self._api
 
     def _approval(self, login="chifor", **overrides):
@@ -5382,7 +5408,10 @@ class OwnerApprovalMergeTest(unittest.TestCase):
         if path == "/repos/o/r/pulls/7":
             return self.pr
         if path.startswith("/repos/o/r/pulls/7/reviews?"):
-            return self.reviews
+            page = int(path.rsplit("page=", 1)[1])
+            self.pages_read.append(page)
+            raw_page = self.reviews[(page - 1) * self.page_size:page * self.page_size]
+            return [rv for rv in raw_page if rv.get("state") != "PENDING"]
         if path == f"/repos/o/r/commits/{self.head}/status":
             return {"state": self.ci}
         self.fail(f"unexpected call: {method} {path}")
@@ -5405,6 +5434,78 @@ class OwnerApprovalMergeTest(unittest.TestCase):
     def test_owner_approval_at_current_head_merges(self):
         self.reviews.append(self._approval())
         self._merged()
+
+    def _hidden_draft_on_first_page(self, first, second):
+        # Gitea pages raw rows, then omits another user's private draft.
+        self.reviews.append(self._approval(id=3, state=first))
+        self.reviews.extend({"id": i, "state": "COMMENT"} for i in range(4, 50))
+        self.reviews.append({"id": 50, "state": "PENDING"})
+        self.reviews.append(self._approval(id=51, state=second))
+
+    def test_owner_objection_after_49_visible_reviews_holds(self):
+        self._hidden_draft_on_first_page("APPROVED", "REQUEST_CHANGES")
+        self._held_for_owner()
+        self.assertEqual([1, 2, 3], self.pages_read)
+
+    def test_owner_approval_after_49_visible_reviews_merges(self):
+        self._hidden_draft_on_first_page("REQUEST_CHANGES", "APPROVED")
+        self._merged()
+        self.assertEqual([1, 2, 3] * 2, self.pages_read)
+
+    def test_capped_pages_include_the_last_persona_verdict(self):
+        self.pr["labels"] = []
+        self.page_size = 2
+        self.reviews.extend({"id": i, "state": "COMMENT"} for i in range(3, 6))
+        self.reviews.append(dict(self.reviews[0], id=6,
+                                 body=self.reviews[0]["body"].replace("clean", "findings")))
+        self.assertEqual("verdicts", self.m.maybe_merge("o/r", 7))
+        self.assertEqual([], self.posts)
+        self.assertEqual([1, 2, 3, 4], self.pages_read)
+
+    def test_marker_after_ten_full_pages_is_found(self):
+        self.reviews = [{"id": i} for i in range(1, 501)] + [dict(self.reviews[0], id=501)]
+        self.assertEqual(501, self.m.existing_marker("o/r", 7, self.head))
+
+    def test_page_budget_holds_even_with_approval_and_clean_verdicts(self):
+        self.m.REVIEW_PAGES_MAX = 2
+        self.page_size = 3
+        self.reviews.extend([self._approval(id=3), {"id": 4, "state": "COMMENT"}])
+        for labels in ([{"name": "owner-approval"}], []):
+            with self.subTest(labels=labels), mock.patch.object(self.m, "log") as log:
+                self.pr["labels"] = labels
+                self.pages_read.clear()
+                self.assertIsNone(self.m.maybe_merge("o/r", 7))
+                self.assertEqual([], self.posts)
+                self.assertEqual([1, 2], self.pages_read)
+                self.assertIn("review listing exceeds 2 pages", log.call_args.args[0])
+
+    def test_malformed_page_cannot_complete_a_clean_history(self):
+        self.pr["labels"] = []
+        with mock.patch.object(self.m, "api", side_effect=[
+                self.pr, {"state": "success"}, self.reviews, {}]) as api, \
+                mock.patch.object(self.m, "log") as log:
+            self.assertIsNone(self.m.maybe_merge("o/r", 7))
+        self.assertEqual(4, api.call_count)
+        log.assert_called_once_with("merge o/r#7 held: review listing is not a list")
+
+    def test_incomplete_approval_lookup_after_405_never_posts_or_retries(self):
+        self.pr["labels"] = []
+        self.reviews[0]["state"] = "COMMENT"
+        self.m.REVIEW_PAGES_MAX = 2
+        short = urllib.error.HTTPError("merge", 405, "x", {}, io.BytesIO(b"needs approvals"))
+        self.addCleanup(short.close)
+
+        def api(path, method="GET", body=None, raw=False):
+            result = self._api(path, method, body, raw)
+            if method == "POST" and len(self.posts) == 1:
+                self.page_size = 1  # The second lookup now needs a third request.
+                raise short
+            return result
+
+        self.m.api = api
+        self.assertIsNone(self.m.maybe_merge("o/r", 7))
+        self.assertEqual([1, 2, 1, 2], self.pages_read)
+        self.assertEqual(["/repos/o/r/pulls/7/merge"], [path for path, _ in self.posts])
 
     def test_old_dismissed_stale_or_non_approval_reviews_hold(self):
         for change in ({"commit_id": "a" * 40}, {"commit_id": None}, {"dismissed": True},
@@ -5533,6 +5634,18 @@ class OwnerApprovalMergeTest(unittest.TestCase):
             guard_ok = True
             self._merged()
             self.assertEqual(mock.call("merge_guard", "o/r", 7, self.head), chunk.call_args)
+
+    def test_chunk_history_overflow_at_verdict_or_final_guard_holds(self):
+        self.m.CFG["chunk_review_repos"] = ["o/r"]
+        self.reviews.append(self._approval())
+        clean = {"test": "clean", "peer": "clean"}
+        overflow = ValueError("Review listing exceeds bound")
+        for stage, results in (("verdicts", [overflow]), ("merge_guard", [clean, overflow])):
+            with self.subTest(stage=stage), \
+                    mock.patch.object(self.m, "chunk_call", side_effect=results) as chunk:
+                self.m.maybe_merge("o/r", 7)
+                self.assertEqual(stage, chunk.call_args.args[0])
+                self.assertEqual([], self.posts)
 
     def test_role_defaults_and_rendered_config_carry_owner_approval_settings(self):
         import jinja2
@@ -5801,7 +5914,7 @@ class OwnerApprovalCarryOverTest(unittest.TestCase):
             if path.startswith("/repos/o/r/pulls/7/reviews?"):
                 if api_error:
                     raise api_error
-                return personas + reviews
+                return personas + reviews if path.endswith("page=1") else []
             if path == f"/repos/o/r/commits/{head}/status":
                 return {"state": "success"}
             if path.startswith("/repos/o/r/issues/7/timeline?"):
@@ -6074,7 +6187,7 @@ class OwnerApprovalPathsTest(unittest.TestCase):
             self.assertTrue(raw)
             return self.diff
         if path.startswith("/repos/o/r/pulls/7/reviews?"):
-            return self.reviews
+            return self.reviews if path.endswith("page=1") else []
         if path == f"/repos/o/r/commits/{self.head}/status":
             return {"state": "success"}
         self.fail(f"unexpected call: {method} {path}")
@@ -6337,6 +6450,8 @@ class MergeAuthorTransitionTest(unittest.TestCase):
             if path.endswith("/status"):
                 return {"state": "success"}
             if "/reviews" in path:
+                if not path.endswith("page=1"):
+                    return []
                 return [{"id": 1, "body": mark, "user": {"login": "reviewer-test"},
                          "state": "APPROVED", "commit_id": self.head}]
             if path.endswith("/pulls/7"):
@@ -6462,6 +6577,8 @@ class ReviewInstanceLineTest(unittest.TestCase):
             if path.endswith("/status"):
                 return {"state": "success"}
             if "/reviews" in path:
+                if not path.endswith("page=1"):
+                    return []
                 return [{"id": 1, "body": "ok\n\n" + self.canon("clean"),
                          "user": {"login": "reviewer-test"}, "state": "COMMENT",
                          "commit_id": self.head}]
@@ -7715,7 +7832,7 @@ class CarryCleanVerdictTest(unittest.TestCase):
         self.assertIsNone(b["diff_digest"])
 
     def test_our_latest_review_is_found_beyond_ten_pages(self):
-        """iter_reviews() stops at ten pages; a newer finding of ours on page 11 must still win."""
+        """A newer finding of ours on page 11 must still win."""
         self._run(self.A, CARRY_DIFF)
         self.reviews += [self._other("reviewer-codex", self.A, "clean", 2000 + i) for i in range(520)]
         self.reviews.append(self._other("reviewer-test", self.X, "findings", 9000))
