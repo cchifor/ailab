@@ -6,6 +6,10 @@ pr_reviewer_enabled: false
 
 # Quote "off" in inventory (YAML also accepts it as boolean false).
 pr_reviewer_mode: legacy
+# Both hosts opt in together, after validation. Each host supplies its own
+# digest from the off-host copy of the stopped, checkpointed state.sqlite.
+pr_reviewer_legacy_removed: false
+pr_reviewer_legacy_archive_sha256: ""
 # group_vars/reviewers.yml pins the release. Each digest gets its own root-owned venv.
 pr_reviewer_wheel_url: ""
 pr_reviewer_wheel_sha256: ""

@@ -101,8 +101,7 @@
       loop:
         - { port: "22", comment: "SSH from LAN" }
         - { port: "9100", comment: "node_exporter scrape from LAN" }
-        # Same comment as pr_reviewer's own rule for this port: with two texts, ufw rewrote the rule on every converge.
-        - { port: "8477", comment: "reviewbot webhook receiver from LAN" }
+        # The pr_reviewer role owns 8477, including its removal after cutover.
 
     - name: Default deny incoming
       community.general.ufw:

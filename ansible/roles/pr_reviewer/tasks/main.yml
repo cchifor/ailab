@@ -17,12 +17,21 @@
       ansible.builtin.assert:
         that:
           - pr_reviewer_mode in ['legacy', 'staged', 'off', 'packaged']
+          - pr_reviewer_legacy_removed is boolean
+          - not pr_reviewer_legacy_removed or pr_reviewer_mode == 'packaged'
+          - >-
+            inventory_hostname not in groups.get('reviewers', []) or
+            groups['reviewers'] | map('extract', hostvars)
+            | map(attribute='pr_reviewer_legacy_removed', default=false)
+            | reject('sameas', pr_reviewer_legacy_removed) | list | length == 0
           - >-
             inventory_hostname not in groups.get('reviewers', []) or
             groups.get('reviewers', []) | map('extract', hostvars)
             | map(attribute='pr_reviewer_mode', default='legacy')
             | reject('equalto', pr_reviewer_mode) | list | length == 0
-        fail_msg: Choose the same reviewer mode on both hosts (legacy, staged, "off" or packaged).
+        fail_msg: >-
+          Choose the same mode and pr_reviewer_legacy_removed boolean on both hosts.
+          Only packaged permits removal. Turn removal off before rollback or reinstall.
       tags: [seats, openbao]
 
     # Check for rollback before per-host staging prerequisites can drop a
@@ -42,7 +51,13 @@
           - groups.get('reviewers', []) | sort == pr_reviewer_expected_hosts | sort
           - pr_reviewer_expected_hosts | difference(ansible_play_batch) | length == 0
           - inventory_hostname in pr_reviewer_expected_hosts
-        fail_msg: Check the reviewers group and converge reviewer-1 and reviewer-2 together.
+          - >-
+            not pr_reviewer_legacy_removed or
+            (pr_reviewer_legacy_archive_sha256 is string and pr_reviewer_legacy_archive_sha256 | length == 64
+             and pr_reviewer_legacy_archive_sha256 is match('^[a-f0-9]{64}$'))
+        fail_msg: >-
+          Converge reviewer-1 and reviewer-2 together. Removal also requires each host's
+          pr_reviewer_legacy_archive_sha256 from its verified off-host archive.
       when: pr_reviewer_mode in ['off', 'packaged']
 
     # A refusal on one host must also prevent the peer from starting reviewbot.
@@ -205,3 +220,14 @@
     - name: Abort the cutover if either reviewer failed activation
       ansible.builtin.fail:
         msg: Check reviewer.service and its loopback listener on both hosts before retrying.
+
+# Outside activation's rescue. A rejected archive must never request a packaged restart.
+- name: Retire reviewbot after both packaged instances passed activation
+  any_errors_fatal: true
+  when:
+    - not ansible_check_mode
+    - pr_reviewer_mode == 'packaged'
+    - pr_reviewer_legacy_removed
+  block:
+    - name: Check both archives before deleting any legacy files
+      ansible.builtin.import_tasks: remove-legacy.yml

@@ -1,0 +1,125 @@
+---
+# The normal stop and activation checks have already run in lockstep. Do not
+# retire either host if its peer dropped out, or if a timer restarted reviewbot.
+- name: Find local reviewbot timers and unit overrides
+  ansible.builtin.find:
+    paths: /etc/systemd/system
+    file_type: any
+    patterns:
+      - reviewbot.timer
+      - reviewbot-*.timer
+      - reviewbot.timer.d
+      - reviewbot-*.timer.d
+      - reviewbot.service.d
+  register: pr_reviewer_legacy_units
+  failed_when: pr_reviewer_legacy_units.skipped_paths | length > 0
+
+- name: Stop and disable legacy timers before checking the frozen state
+  ansible.builtin.systemd_service:
+    name: "{{ item.path | basename }}"
+    state: stopped
+    enabled: false
+  loop: "{{ pr_reviewer_legacy_units.files }}"
+  when: item.path.endswith('.timer')
+
+- name: Confirm reviewbot is still stopped
+  ansible.builtin.systemd_service:
+    name: reviewbot.service
+    daemon_reload: false
+  register: pr_reviewer_legacy_unit
+  failed_when: pr_reviewer_legacy_unit.status.ActiveState not in ['inactive', 'failed']
+
+- name: Inspect the legacy data directory
+  ansible.builtin.stat:
+    path: /var/lib/reviewbot
+  register: pr_reviewer_legacy_dir
+
+- name: Hash the stopped legacy database
+  ansible.builtin.stat:
+    path: /var/lib/reviewbot/state.sqlite
+    checksum_algorithm: sha256
+  register: pr_reviewer_legacy_db
+
+- name: Check for SQLite transactions outside the archived database
+  ansible.builtin.stat:
+    path: "/var/lib/reviewbot/state.sqlite-{{ item }}"
+    get_checksum: false
+  loop: [wal, journal]
+  register: pr_reviewer_legacy_sidecar
+  failed_when: >-
+    pr_reviewer_legacy_sidecar.stat.exists and
+    (not pr_reviewer_legacy_sidecar.stat.isreg or pr_reviewer_legacy_sidecar.stat.size != 0)
+
+- name: Look for a previous removal receipt
+  ansible.builtin.stat:
+    path: /var/lib/reviewbot-removed.sha256
+    checksum_algorithm: sha256
+  register: pr_reviewer_legacy_receipt
+
+- name: Require each frozen database to match its verified off-host archive
+  ansible.builtin.assert:
+    that:
+      - groups['reviewers'] | difference(ansible_play_batch) | length == 0
+      - >-
+        (pr_reviewer_legacy_dir.stat.isdir | default(false) and
+         pr_reviewer_legacy_db.stat.isreg | default(false) and
+         pr_reviewer_legacy_db.stat.size > 0 and
+         pr_reviewer_legacy_db.stat.checksum == pr_reviewer_legacy_archive_sha256)
+        or
+        (not pr_reviewer_legacy_dir.stat.exists and
+         pr_reviewer_legacy_receipt.stat.isreg | default(false) and
+         pr_reviewer_legacy_receipt.stat.checksum == pr_reviewer_legacy_archive_sha256 | hash('sha256'))
+    fail_msg: >-
+      Keep both hosts frozen. Check the stopped database against its off-host archive.
+      Only an already removed directory with a matching removal receipt can skip this check.
+
+- name: Close the legacy webhook port
+  community.general.ufw:
+    delete: true
+    rule: allow
+    from_ip: "{{ pr_reviewer_allow_cidr }}"
+    to_port: "{{ pr_reviewer_port }}"
+    proto: tcp
+
+- name: Remove local legacy timers and drop-ins
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ pr_reviewer_legacy_units.files }}"
+  register: pr_reviewer_legacy_overrides_removed
+
+- name: Remove the legacy service, helpers, credentials and stale metrics
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /etc/systemd/system/reviewbot.service
+    - /usr/local/lib/reviewbot
+    - /etc/reviewbot
+    - /etc/sudoers.d/reviewbot-llm
+    - /var/lib/prometheus/node-exporter/reviewbot.prom
+  register: pr_reviewer_legacy_files_removed
+
+- name: Reload systemd after legacy unit removal
+  ansible.builtin.systemd_service:
+    daemon_reload: true
+  when: >-
+    pr_reviewer_legacy_dir.stat.exists or pr_reviewer_legacy_files_removed.changed
+    or pr_reviewer_legacy_overrides_removed.changed
+
+# Persist before deletion so even an interrupted converge can retry. A receipt
+# never substitutes for the database when the state directory still exists.
+- name: Record the verified archive digest for subsequent converges
+  ansible.builtin.copy:
+    content: "{{ pr_reviewer_legacy_archive_sha256 }}"
+    dest: /var/lib/reviewbot-removed.sha256
+    owner: root
+    group: root
+    mode: "0600"
+  when: pr_reviewer_legacy_dir.stat.exists
+
+- name: Remove the archived legacy state last
+  ansible.builtin.file:
+    path: /var/lib/reviewbot
+    state: absent
+  when: pr_reviewer_legacy_dir.stat.exists

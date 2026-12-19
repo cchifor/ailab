@@ -4967,7 +4967,8 @@ class ReviewerModeTest(unittest.TestCase):
         self.env.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
         self.main = self.tasks("tasks/main.yml")
         self.block = self.main[0]["block"]
-        self.activation = self.main[-1]
+        self.activation = self.main[2]
+        self.env.filters["hash"] = lambda value, name: hashlib.new(name, value.encode()).hexdigest()
         (self.mode, self.fleet, self.rollback, self.mixed, self.pins, self.seat, self.ingress) = [
             t for t in self.block if "ansible.builtin.assert" in t]
         self.values = dict(reviewer_vars("reviewer-1"), **self.main[0]["vars"],
@@ -5280,6 +5281,129 @@ class ReviewerModeTest(unittest.TestCase):
             self.assertEqual(not fleet, self.passes_switch_checks())
         self.values.update(inventory_hostname="worker", ansible_play_batch=["worker"], pr_reviewer_mode="legacy")
         self.assertTrue(self.matches(mode) and self.passes_switch_checks())
+
+    def test_removal_requires_both_hosts_in_packaged_mode_and_the_same_switch(self):
+        gate = self.mode["ansible.builtin.assert"]["that"]
+        fleet = self.fleet["ansible.builtin.assert"]["that"]
+        hosts = self.values["pr_reviewer_expected_hosts"]
+        self.assertIs(False, self.values["pr_reviewer_legacy_removed"])
+        self.assertEqual("", self.values["pr_reviewer_legacy_archive_sha256"])
+        self.values.update(inventory_hostname=hosts[0], ansible_play_batch=hosts, groups={"reviewers": hosts},
+                           hostvars={h: {} for h in hosts}, pr_reviewer_legacy_removed=True)
+        for mode in ("legacy", "staged", "off", "packaged"):
+            self.values.update(pr_reviewer_mode=mode)
+            for peer in self.values["hostvars"].values():
+                peer.update(pr_reviewer_mode=mode, pr_reviewer_legacy_removed=True)
+            self.assertEqual(mode == "packaged", self.matches(gate))
+            with mock.patch.dict(self.values, pr_reviewer_legacy_removed=False):
+                self.assertFalse(self.matches(gate))
+        peer = self.values["hostvars"][hosts[1]]
+        for override in ({"pr_reviewer_mode": "legacy"}, {"pr_reviewer_legacy_removed": False},
+                         {"pr_reviewer_legacy_removed": "true"}):
+            with mock.patch.dict(peer, override):
+                self.assertFalse(self.matches(gate))
+        del peer["pr_reviewer_legacy_removed"]
+        self.assertFalse(self.matches(gate))
+        peer["pr_reviewer_legacy_removed"] = True
+        self.assertTrue(self.matches(gate))
+        for bad in ("", None, 1, "a" * 63, "a" * 65, "z" * 64):
+            with mock.patch.dict(self.values, pr_reviewer_legacy_archive_sha256=bad):
+                self.assertFalse(self.matches(fleet))
+        self.values.update(pr_reviewer_legacy_archive_sha256="b" * 64)
+        self.assertTrue(self.matches(fleet))
+        with mock.patch.dict(self.values, ansible_play_batch=hosts[:1]):
+            self.assertFalse(self.matches(fleet))
+
+    def test_removal_archive_barrier_and_repeat_convergence(self):
+        tasks = self.tasks("tasks/remove-legacy.yml")
+        check, = [t for t in tasks if "ansible.builtin.assert" in t]
+        stats = {t["register"]: t["ansible.builtin.stat"] for t in tasks if "ansible.builtin.stat" in t}
+        db = stats["pr_reviewer_legacy_db"]
+        self.assertEqual("/var/lib/reviewbot/state.sqlite", db["path"])
+        self.assertEqual("sha256", db["checksum_algorithm"])
+        sidecar, = [t for t in tasks if t.get("register") == "pr_reviewer_legacy_sidecar"]
+        self.assertEqual(["wal", "journal"], sidecar["loop"])
+        for stat, unsafe in [({"exists": False}, False), (dict(exists=True, isreg=False), True),
+                             (dict(exists=True, isreg=True, size=1), True),
+                             (dict(exists=True, isreg=True, size=0), False)]:
+            self.values[sidecar["register"]] = {"stat": stat}
+            self.assertEqual(unsafe, self.matches(sidecar["failed_when"]))
+
+        digest = hashlib.sha256(b"frozen").hexdigest()
+        hosts = self.values["pr_reviewer_expected_hosts"]
+        regular = dict(exists=True, isreg=True, size=123, checksum=digest)
+        missing = dict(exists=False)
+        self.values.update(groups={"reviewers": hosts}, ansible_play_batch=hosts,
+                           pr_reviewer_legacy_archive_sha256=digest, pr_reviewer_legacy_db={"stat": regular},
+                           pr_reviewer_legacy_dir={"stat": dict(exists=True, isdir=True)},
+                           pr_reviewer_legacy_receipt={"stat": missing})
+        gate = check["ansible.builtin.assert"]["that"]
+        self.assertTrue(self.matches(gate))
+        with mock.patch.dict(self.values, ansible_play_batch=hosts[:1]):
+            self.assertFalse(self.matches(gate))
+        with mock.patch.dict(self.values, pr_reviewer_legacy_dir={"stat": dict(exists=True, isdir=False)}):
+            self.assertFalse(self.matches(gate))
+        receipt = tasks[-2]["ansible.builtin.copy"]
+        self.assertEqual(stats["pr_reviewer_legacy_receipt"]["path"], receipt["dest"])
+        self.assertEqual("sha256", stats["pr_reviewer_legacy_receipt"]["checksum_algorithm"])
+        self.assertEqual("root", receipt["owner"])
+        self.assertEqual(digest, self.render(receipt["content"]))
+        previous = dict(isreg=True, checksum=hashlib.sha256(digest.encode()).hexdigest())
+        for record in (missing, previous):
+            self.values["pr_reviewer_legacy_receipt"]["stat"] = record
+            for bad in (dict(regular, checksum="a" * 64), dict(regular, size=0), dict(regular, isreg=False), missing):
+                self.values["pr_reviewer_legacy_db"]["stat"] = bad
+                self.assertFalse(self.matches(gate))
+            with mock.patch.dict(self.values, pr_reviewer_legacy_dir={"stat": missing}):
+                self.assertEqual(record == previous, self.matches(gate))
+                self.assertFalse(self.matches(tasks[-1]["when"]))
+                with mock.patch.dict(self.values, pr_reviewer_legacy_archive_sha256="a" * 64):
+                    self.assertFalse(self.matches(gate))
+
+    def test_removal_only_touches_legacy_after_activation(self):
+        retire = self.main[-1]
+        self.assertTrue(retire["any_errors_fatal"])
+        self.assertEqual("remove-legacy.yml", retire["block"][0]["ansible.builtin.import_tasks"])
+        for mode in ("legacy", "staged", "off", "packaged"):
+            for removed in (False, True):
+                self.values.update(pr_reviewer_mode=mode, pr_reviewer_legacy_removed=removed)
+                self.assertEqual(mode == "packaged" and removed, self.matches(retire["when"]))
+                with mock.patch.dict(self.values, ansible_check_mode=True):
+                    self.assertFalse(self.matches(retire["when"]))
+        self.assertFalse(self.matches(self.main[1]["when"]))  # includes the legacy hook and SOPS copies
+        tasks = self.tasks("tasks/remove-legacy.yml")
+        check, = [i for i, t in enumerate(tasks) if "ansible.builtin.assert" in t]
+        self.assertFalse(any("ansible.builtin.file" in t or "community.general.ufw" in t
+                             for t in tasks[:check]))
+        find, timers, service = tasks[:3]
+        self.assertEqual("/etc/systemd/system", find["ansible.builtin.find"]["paths"])
+        self.assertIn("reviewbot.timer", find["ansible.builtin.find"]["patterns"])
+        self.assertIn("reviewbot.timer.d", find["ansible.builtin.find"]["patterns"])
+        self.assertIn("reviewbot.service.d", find["ansible.builtin.find"]["patterns"])
+        self.assertEqual({"name": "{{ item.path | basename }}", "state": "stopped", "enabled": False},
+                         timers["ansible.builtin.systemd_service"])
+        self.assertEqual("reviewbot.service", service["ansible.builtin.systemd_service"]["name"])
+        for state in ("inactive", "active"):
+            self.values[service["register"]] = {"status": {"ActiveState": state}}
+            self.assertEqual(state == "active", self.matches(service["failed_when"]))
+        firewall, overrides, files, reload, receipt, state = tasks[check + 1:]
+        legacy = self.tasks("tasks/legacy.yml")
+        rule, = [t["community.general.ufw"] for t in legacy if "community.general.ufw" in t]
+        rule.pop("comment")
+        self.assertEqual(dict(rule, delete=True), firewall["community.general.ufw"])
+        self.assertEqual("8477", self.render(rule["to_port"]))
+        play, = self.tasks("../../reviewers.yml")
+        self.assertNotIn("8477", str(play["pre_tasks"]))
+        self.assertEqual(receipt["ansible.builtin.copy"]["dest"], legacy[0]["ansible.builtin.file"]["path"])
+        self.assertEqual("absent", legacy[0]["ansible.builtin.file"]["state"])
+        self.assertEqual(timers["loop"], overrides["loop"])
+        self.assertEqual({"path": "{{ item.path }}", "state": "absent"}, overrides["ansible.builtin.file"])
+        self.assertEqual({"path": "{{ item }}", "state": "absent"}, files["ansible.builtin.file"])
+        self.assertCountEqual(["/etc/systemd/system/reviewbot.service", "/usr/local/lib/reviewbot",
+                               "/etc/reviewbot", "/etc/sudoers.d/reviewbot-llm", self.values["pr_reviewer_textfile"]],
+                              files["loop"])
+        self.assertEqual({"daemon_reload": True}, reload["ansible.builtin.systemd_service"])
+        self.assertEqual({"path": "/var/lib/reviewbot", "state": "absent"}, state["ansible.builtin.file"])
 
     def test_leaving_packaged_requires_off_even_without_limit(self):
         hosts = ["reviewer-1", "reviewer-2"]
