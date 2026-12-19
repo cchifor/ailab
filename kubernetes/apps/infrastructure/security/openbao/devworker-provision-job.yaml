@@ -123,9 +123,14 @@ data:
     ${CODEX_AUTH_GRANT}
     path "af/data/reviewers/${host}" { capabilities = ["read"] }
     EOF
+      # KMS rule (2026-12-19): a periodic token's lifetime is capped. token_max_ttl does NOT cap a
+      # periodic token in OpenBao; token_explicit_max_ttl does. At the cap the bao agent re-authenticates
+      # with its durable secret-id (remove_secret_id_file_after_reading = false) and re-renders, verified
+      # with agent 2.5.5 / server 2.6.6 — docs/runbooks/openbao-dev-workers.md "Reviewer token cap".
       bao write "auth/approle/role/${host}" \
         token_policies="${host}" \
         token_period=72h \
+        token_explicit_max_ttl=720h \
         secret_id_ttl=0 \
         secret_id_num_uses=0
     done
