@@ -25,6 +25,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -4954,7 +4955,7 @@ class ReviewerModeTest(unittest.TestCase):
         import jinja2
 
         self.env = jinja2.Environment(undefined=jinja2.StrictUndefined, trim_blocks=True)
-        self.env.filters.update(b64decode=lambda value: base64.b64decode(value).decode(),
+        self.env.filters.update(quote=shlex.quote, b64decode=lambda value: base64.b64decode(value).decode(),
                                 to_json=json.dumps, bool=bool, extract=lambda key, mapping: mapping[key],
                                 difference=lambda a, b: list(set(a) - set(b)))
         self.env.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
@@ -4967,6 +4968,12 @@ class ReviewerModeTest(unittest.TestCase):
                            ansible_check_mode=False, groups={}, hostvars={}, ansible_play_batch=[],
                            inventory_hostname="a", ansible_managed="managed",
                            pr_reviewer_legacy_pat="present", pr_reviewer_legacy_webhook_secret="present")
+
+        self.resolve_codex_login()
+
+    def resolve_codex_login(self):
+        expr = self.values["pr_reviewer_render_codex_login"]
+        self.values["pr_reviewer_render_codex_login"] = self.env.compile_expression(expr[2:-2])(self.values)
 
     def tasks(self, path):
         return AllowlistDefaultsTest._strict_yaml((self.role / path).read_text(encoding="utf-8"))
@@ -5324,6 +5331,7 @@ class ReviewerModeTest(unittest.TestCase):
         host = "reviewer-2"
         self.values.update(reviewer_vars(host), inventory_hostname=host, pr_reviewer_enable_openbao=True,
                            pr_reviewer_llm_sudo_user="codexrun", playbook_dir="/controller")
+        self.resolve_codex_login()
         secrets, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "secrets.yml"]
         self.assertTrue(self.matches(secrets["when"]))
         stat, load = self.tasks("tasks/secrets.yml")
@@ -5338,13 +5346,77 @@ class ReviewerModeTest(unittest.TestCase):
         imported, = [t for t in self.tasks("tasks/legacy.yml") if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
         self.assertTrue(self.matches(imported["when"]))
         self.assertIn("openbao", imported["tags"])
-        agent, _, template, *_ = self.tasks("tasks/openbao.yml")
+        preflight, agent, directory, template, *_ = self.tasks("tasks/openbao.yml")
+        self.assertFalse(self.matches(preflight["when"]))
+        self.assertTrue(self.matches(directory["when"]))
         self.assertEqual("openbao_agent", agent["ansible.builtin.import_role"]["name"])
         self.assertEqual("role", self.render(agent["vars"]["openbao_agent_role_id"]))
         self.assertEqual("dummy", self.render(agent["vars"]["openbao_agent_secret_id"]))
         self.values.update(self.tasks("../openbao_agent/defaults/main.yml"))
         source = self.role / "templates" / template["ansible.builtin.template"]["src"]
-        self.assertIn('destination = "/home/codexrun/.codex/auth.json"', self.render(source.read_text(encoding="utf-8")))
+        hcl = self.render(source.read_text(encoding="utf-8"))
+        self.assertIn('destination = "/home/codexrun/.codex/auth.json"', hcl)
+        self.assertNotIn("af/data/reviewers/", hcl)
+        self.assertNotIn("/run/reviewer-secrets/", hcl)
+        self.assertEqual("OpenBao agent (reviewer codex credential)",
+                         self.render(agent["vars"]["openbao_agent_unit_description"]))
+        self.values["pr_reviewer_packaged_secrets_from_openbao"] = True
+        self.assertFalse(self.matches(imported["when"]))
+        combined = self.render(source.read_text(encoding="utf-8"))
+        self.assertIn('destination = "/home/codexrun/.codex/auth.json"', combined)
+        self.assertEqual(4, combined.count("template {"))
+        self.assertNotIn("codex-auth.ctmpl", self.render(preflight["ansible.builtin.shell"]))
+
+    def test_packaged_openbao_is_opt_in_on_both_hosts_and_precedes_download(self):
+        agent, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
+        legacy, = [t for t in self.tasks("tasks/legacy.yml") if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
+        prepare, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
+        self.assertIn("openbao", agent["tags"])
+        self.assertLess(self.block.index(agent), self.block.index(prepare))
+        tasks = self.tasks("tasks/openbao.yml")
+        preflight, bootstrap, directory, config, backup = tasks[:5]
+        self.assertEqual("openbao_agent", bootstrap["ansible.builtin.import_role"]["name"])
+        self.assertTrue(preflight["no_log"])
+        self.assertEqual("openbao-agent.hcl.j2", config["ansible.builtin.template"]["src"])
+        check, discard = tasks[-1]["block"]
+        restart = self.tasks("handlers/main.yml")[-1]
+        source = (self.role / "templates/openbao-agent.hcl.j2").read_text(encoding="utf-8")
+        self.values.update(self.tasks("../openbao_agent/defaults/main.yml"))
+        for host in ("reviewer-1", "reviewer-2"):
+            self.values.update(reviewer_vars(host), inventory_hostname=host)
+            self.resolve_codex_login()
+            self.assertEqual("legacy", self.values["pr_reviewer_mode"])
+            self.assertIs(False, self.values["pr_reviewer_packaged_secrets_from_openbao"])
+            for task in (agent, legacy, prepare, preflight, self.activation):
+                self.assertFalse(self.matches(task["when"]), task["name"])
+            self.assertNotIn("af/data/reviewers/", self.render(source))
+            self.values["pr_reviewer_packaged_secrets_from_openbao"] = True
+            for mode in ("legacy", "staged", "packaged", "off"):
+                self.values["pr_reviewer_mode"] = mode
+                self.assertEqual(mode != "off", self.matches(agent["when"]))
+                self.assertEqual(mode != "off", self.matches(restart["when"]))
+            self.values["pr_reviewer_mode"] = "legacy"
+            for task in (legacy, directory, backup, discard):
+                self.assertFalse(self.matches(task["when"]), task["name"])
+            self.assertTrue(self.matches(preflight["when"]))
+            probe = self.render(preflight["ansible.builtin.shell"])
+            self.assertIn("af/data/reviewers/" + host, probe)
+            self.assertIn("codex-auth.ctmpl", probe)
+            health = self.render(check["ansible.builtin.shell"])
+            self.assertNotIn(".codex/", health)
+            self.assertIn("600 root", health)
+            hcl = self.render(source)
+            self.assertNotIn("codex-auth.ctmpl", hcl)
+            templates = hcl.split("template {")[1:]
+            self.assertEqual(3, len(templates))
+            for field in ("gitea_pat", "webhook_secret", "router_key"):
+                dest = "/run/reviewer-secrets/" + field
+                self.assertIn(dest, health)
+                stanza, = [t for t in templates if f'"{dest}"' in t]
+                self.assertIn(f'with secret "af/data/reviewers/{host}"', stanza)
+                self.assertIn("{{ .Data.data." + field + " }}", stanza)
+                for key, value in (("perms", '"0600"'), ("backup", "false"), ("error_on_missing_key", "true")):
+                    self.assertRegex(stanza, rf"{key}\s*= {value}")
 
     def test_estate_templates_on_both_hosts(self):
         import tomllib

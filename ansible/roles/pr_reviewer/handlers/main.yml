@@ -7,7 +7,7 @@
     - not ansible_check_mode
     - pr_reviewer_mode in ['legacy', 'staged']
 
-# ---- openbao-agent (the shared codex login, tasks/openbao.yml) -------------------------------------
+# ---- openbao-agent (tasks/openbao.yml) -------------------------------------
 # Uniquely NAMED (dev-workers.yml applies this role next to dev_worker, and a shared name would
 # shadow the worker's handler with this role's conditional copy — openbao_agent/handlers/main.yml),
 # listening to the topics the shared role notifies. tasks/openbao.yml notifies the reviewer name.
@@ -27,5 +27,7 @@
     state: restarted
   when:
     - not ansible_check_mode
-    - pr_reviewer_mode in ['legacy', 'staged']
+    - >-
+      pr_reviewer_mode in ['legacy', 'staged'] or
+      (pr_reviewer_mode == 'packaged' and pr_reviewer_packaged_secrets_from_openbao | bool)
   listen: "openbao-agent: config changed"

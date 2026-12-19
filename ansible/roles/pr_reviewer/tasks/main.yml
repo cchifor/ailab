@@ -111,6 +111,15 @@
         - pr_reviewer_mode == 'packaged'
         - not ansible_check_mode
 
+    # Bootstrap while legacy still owns reviews. On later converges /run must be
+    # populated before the wheel fetch, even if reviewbot is no longer installed.
+    - name: Render packaged credentials with the host's OpenBao agent
+      ansible.builtin.import_tasks: openbao.yml
+      when:
+        - pr_reviewer_mode != 'off'
+        - pr_reviewer_packaged_secrets_from_openbao | bool
+      tags: [openbao]
+
     - name: Prepare the packaged reviewer without starting it
       ansible.builtin.import_tasks: packaged.yml
       when: pr_reviewer_mode in ['staged', 'packaged']
