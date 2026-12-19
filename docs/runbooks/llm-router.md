@@ -543,9 +543,14 @@ lists routes that serve `POST /v1/responses` as a pass-through:
 - **Model names:** a route-scoped key that names a model (the CLI's `gpt-6-astra`) is served by
   the first of its listed routes whose every target serves exactly that model. A route of the
   requested name always wins over that mapping.
-- **Body size:** bodies over 2 MiB, up to 16 MiB (the CLI resends the whole conversation each
-  turn), are admitted before they are read, and only for keys that may use a listed route. At
-  most 8 are received at once.
+- **Body size:** bodies over 2 MiB, up to 32 MiB (the CLI resends the whole conversation each
+  turn, images included; 16 MiB until 2026-12-19, `ROUTER_CODEX_NATIVE_MAX_BODY_MIB` in
+  `router.yaml`), are admitted before they are read, and only for keys that may use a listed route.
+  The 128 MiB body budget (`ROUTER_CODEX_NATIVE_BODY_BUDGET_MIB`) bounds the declared bytes in flight: the large-body
+  pool is 115.2 MiB and one key may hold at most 57.6 MiB, so three 32 MiB bodies fit router-wide and one per key. A
+  second full-size body from the same key gets 429 with Retry-After 5 (a chunked upload reserves the full cap). Parsing
+  and re-serializing add memory beyond the declared bytes (about 0.8 GiB RSS at a saturated budget); see the comment in
+  `router.yaml` before raising the budget.
 
 **The routes and the account.** Six routes, one per model `codex-5` offers: `dw-gpt-6-astra`,
 `dw-gpt-6-sol`, `dw-gpt-6-luna`, `dw-gpt-5.6-sol`, `dw-gpt-5.6-terra` and `dw-gpt-5.6-luna`. Each has:
