@@ -1,0 +1,16 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Export loopback reviewer metrics to node_exporter
+After=reviewer.service
+
+[Service]
+Type=oneshot
+TimeoutStartSec=20s
+DynamicUser=yes
+# reviewers.yml provisions the collector directory group-writable.
+SupplementaryGroups={{ pr_reviewer_user }}
+ProtectSystem=strict
+ProtectHome=yes
+ReadWritePaths=/var/lib/prometheus/node-exporter
+RestrictAddressFamilies=AF_INET
+ExecStart=/usr/bin/python3 -I /opt/reviewer/reviewer-metrics.py

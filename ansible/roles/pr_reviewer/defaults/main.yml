@@ -19,7 +19,7 @@ pr_reviewer_venv: "/opt/reviewer/{{ pr_reviewer_wheel_sha256 }}"
 # Packaged API bearer tokens, as DIGESTS only. The operator generates each token with
 # `reviewer token new --role <read|admin>` (it prints the token once and its sha256) and keeps
 # the token; the host only ever sees {name, role, sha256}. Required for packaged activation
-# (authenticated status, metrics and pause): at least one read and one admin entry, unique names and
+# (authenticated status and pause): at least one read and one admin entry, unique names and
 # unique digests. Rendered into /etc/reviewer/config.toml only in packaged mode; a non-empty list is
 # shape-checked from staged on, so a plaintext token is refused before it reaches a host.
 pr_reviewer_api_tokens: []

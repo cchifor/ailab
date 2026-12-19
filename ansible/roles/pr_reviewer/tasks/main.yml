@@ -237,6 +237,11 @@
       ansible.builtin.fail:
         msg: Check reviewer.service and its loopback listener on both hosts before retrying.
 
+- name: Manage packaged metrics before any legacy removal
+  ansible.builtin.import_tasks: metrics.yml
+  when: not ansible_check_mode
+  any_errors_fatal: "{{ pr_reviewer_mode == 'packaged' }}"
+
 # Outside activation's rescue. A rejected archive must never request a packaged restart.
 - name: Retire reviewbot after both packaged instances passed activation
   any_errors_fatal: true
