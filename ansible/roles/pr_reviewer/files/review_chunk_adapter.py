@@ -78,21 +78,6 @@ def current(bot, value):
     return data
 
 
-def reviews(bot, repo, pr):
-    out = {}
-    for page in range(1, 1001):
-        batch = bot.api(f"/repos/{repo}/pulls/{pr}/reviews?limit=50&page={page}")
-        if not isinstance(batch, list):
-            raise ValueError("Review listing incomplete")
-        if not batch:
-            return [out[key] for key in sorted(out)]
-        for review in batch:
-            if type(review.get("id")) is not int:
-                raise ValueError("Malformed review identity")
-            out[review["id"]] = review
-    raise ValueError("Review listing exceeds bound; refusing partial approval history")
-
-
 def marker(review, value):
     matches = list(MARKER.finditer(review.get("body") or ""))
     if not matches or review.get("dismissed") or review.get("state") == "DISMISSED":
@@ -130,7 +115,7 @@ def marker(review, value):
 
 def latest(bot, value):
     found = {}
-    for review in reviews(bot, value["repo"], value["pr"]):
+    for review in bot.all_reviews(value["repo"], value["pr"]):
         doc = marker(review, value)
         author = (review.get("user") or {}).get("login")
         if review.get("commit_id") == value["head_sha"]:
@@ -314,7 +299,7 @@ def restart_skipped(bot, repo, pr, base, head):
     if (data.get("state") != "open" or data.get("draft")
             or value["base_sha"] != base or value["head_sha"] != head):
         raise ValueError("Expected base/head must equal the current eligible PR")
-    own = [r for r in reviews(bot, repo, pr)
+    own = [r for r in bot.all_reviews(repo, pr)
            if (r.get("user") or {}).get("login") == "reviewer-" + bot.CFG["persona"]
            and r.get("commit_id") == head]
     if not own:

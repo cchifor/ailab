@@ -19,6 +19,7 @@ import copy
 import importlib
 import importlib.util
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -77,6 +78,14 @@ BASE_CFG = {
 def pid(kind):
     """The neutral marker id for a persona kind, pinned here independently of reviewbot.persona_id."""
     return "r-" + hashlib.sha256(kind.encode()).hexdigest()[:8]
+
+
+def _review_page(path, reviews, size=50):
+    """Gitea counts and pages raw rows before filtering out private drafts."""
+    page = int(path.rsplit("page=", 1)[1])
+    rows = reviews[(page - 1) * size:page * size]
+    visible = [rv for rv in rows if rv.get("state") != "PENDING"]
+    return visible, {"X-Total-Count": str(len(reviews))}
 
 
 def load(tmp, **overrides):
@@ -2156,13 +2165,16 @@ class SizeCapTest(unittest.TestCase):
         skip = m.skip_body(head, 123456)
         calls = []
 
-        def api(path, method="GET", body=None, raw=False):
+        def api(path, method="GET", body=None, raw=False, *, with_headers=False):
+            if path == "/settings/api":
+                return {"max_response_items": 50}
             calls.append((method, path))
             if path == "/repos/o/r/pulls/7":
                 return {"state": "open", "draft": False, "mergeable": True,
                         "user": {"login": "someone"}, "labels": [], "head": {"sha": head}}
             if path.startswith("/repos/o/r/pulls/7/reviews"):
-                return [{"id": 1, "body": skip, "user": {"login": "reviewer-test"}}]
+                reviews = [{"id": 1, "body": skip, "user": {"login": "reviewer-test"}}]
+                return _review_page(path, reviews)
             if path.endswith("/status"):
                 return {"state": "success"}
             return {}
@@ -2201,14 +2213,17 @@ class SizeCapTest(unittest.TestCase):
         marker = f"<!-- review-bot:v1 persona=test head={head} verdict=partial -->"
         calls = []
 
-        def api(path, method="GET", body=None, raw=False):
+        def api(path, method="GET", body=None, raw=False, *, with_headers=False):
+            if path == "/settings/api":
+                return {"max_response_items": 50}
             calls.append((method, path))
             if path == "/repos/o/r/pulls/7":
                 return {"state": "open", "draft": False, "mergeable": True,
                         "user": {"login": "someone"}, "labels": [], "head": {"sha": head}}
             if path.startswith("/repos/o/r/pulls/7/reviews"):
-                return [{"id": 1, "body": f"partial\n\n{marker}",
-                         "user": {"login": "reviewer-test"}}]
+                reviews = [{"id": 1, "body": f"partial\n\n{marker}",
+                            "user": {"login": "reviewer-test"}}]
+                return _review_page(path, reviews)
             if path.endswith("/status"):
                 return {"state": "success"}
             return {}
@@ -2242,6 +2257,65 @@ class _StopLoop(Exception):
 def _pr(number, sha="a" * 40, login="human", draft=False):
     return {"number": number, "draft": draft, "user": {"login": login},
             "head": {"sha": sha}}
+
+
+class ReviewPaginationTest(unittest.TestCase):
+    def setUp(self):
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        self.m = load(tmp.name)
+
+    def test_api_reads_headers_and_fetches_the_limit_once_per_traversal(self):
+        def response(data, total=None):
+            r = io.BytesIO(json.dumps(data).encode())
+            r.headers = {} if total is None else {"X-Total-Count": str(total)}
+            return r
+
+        pages = [response({"max_response_items": 100}), response([{"id": 1}], 51),
+                 response([{"id": 51}], 51), response([], 51),
+                 response({"max_response_items": 2}), response([], 0)]
+        with mock.patch.object(self.m.urllib.request, "urlopen", side_effect=pages) as get:
+            self.assertEqual([1, 51], [r["id"] for r in self.m.iter_reviews("o/r", 7)])
+            self.assertEqual([], list(self.m.iter_reviews("o/r", 8)))
+        self.assertEqual([
+            "/api/v1/settings/api",
+            *[f"/api/v1/repos/o/r/pulls/7/reviews?limit=50&page={page}" for page in (1, 2, 3)],
+            "/api/v1/settings/api",
+            "/api/v1/repos/o/r/pulls/8/reviews?limit=50&page=1",
+        ], [call.args[0].selector for call in get.call_args_list])
+
+    def test_settings_failure_holds_and_can_recover(self):
+        for settings in (urllib.error.URLError("offline"), {}, None,
+                         {"max_response_items": True}, {"max_response_items": 0}):
+            with self.subTest(settings=settings), mock.patch.object(
+                    self.m, "api", side_effect=[settings]) as api:
+                with self.assertRaises(self.m.ReviewPaginationError):
+                    list(self.m.iter_reviews("o/r", 7))
+                api.assert_called_once_with("/settings/api")
+        with mock.patch.object(self.m, "api", return_value={"max_response_items": 2}):
+            self.assertEqual(2, self.m.review_page_size())
+
+    def test_missing_invalid_or_inconsistent_total_refuses_history(self):
+        first = ([{"id": 1}], {"X-Total-Count": "2"})
+        with mock.patch.object(self.m, "review_page_size", return_value=2):
+            for pages in ([([], {})], [first, ([], {})], [([], {"X-Total-Count": "-1"})],
+                          [([], {"X-Total-Count": "unknown"})],
+                          [([], {"X-Total-Count": "0", "x-total-count": "5"})],
+                          [first, ([], {"X-Total-Count": "1"})],
+                          [first, ([{"id": 2}], {"X-Total-Count": "2"})]):
+                with self.subTest(pages=pages), mock.patch.object(self.m, "api", side_effect=pages):
+                    with self.assertRaises(self.m.ReviewPaginationError):
+                        list(self.m.iter_reviews("o/r", 7))
+
+    def test_repeated_page_stops_before_yielding_duplicates(self):
+        repeated = ([{"id": 42}], {"X-Total-Count": "100"})
+        with mock.patch.object(self.m, "api", side_effect=[
+                {"max_response_items": 1}, repeated, repeated]) as api:
+            rows = self.m.iter_reviews("o/r", 7)
+            self.assertEqual({"id": 42}, next(rows))
+            with self.assertRaisesRegex(self.m.ReviewPaginationError, "page 2 has no new review ids"):
+                next(rows)
+            self.assertEqual(3, api.call_count)
 
 
 class OpenPullPaginationTest(unittest.TestCase):
@@ -2327,6 +2401,24 @@ class OpenPullPaginationTest(unittest.TestCase):
         with mock.patch.object(self.m, "api", return_value=[_pr(n) for n in range(50)]):
             with self.assertRaisesRegex(RuntimeError, "pagination exceeded"):
                 self.m.open_pulls("o/r")
+
+    def test_over_budget_marker_lookup_holds_only_that_pr_and_flags_the_sweep(self):
+        self.m.REVIEW_PAGES_MAX = 1
+        pages = [[_pr(1), _pr(2)], [], {"max_response_items": 50},
+                 ([{"id": 1}], {"X-Total-Count": "1"}),
+                 {"max_response_items": 50}, ([], {"X-Total-Count": "0"})]
+        with mock.patch.object(self.m, "api", side_effect=pages), \
+                mock.patch.object(self.m, "maybe_merge") as merge, \
+                mock.patch.object(self.m, "enqueue") as enqueue, \
+                mock.patch.object(self.m, "retire_closed_quarantines"), \
+                mock.patch.object(self.m, "commit_sweep") as commit, \
+                mock.patch("time.sleep", side_effect=_StopLoop):
+            with self.assertRaises(_StopLoop):
+                self.m.reconciler()
+        merge.assert_not_called()
+        enqueue.assert_called_once_with("o/r", 2, "a" * 40, "reconcile")
+        self.assertEqual({"o/r": 1}, commit.call_args.args[0])
+        self.assertEqual({}, commit.call_args.kwargs["merge_blocked"])
 
 
 class _FaultyConn:
@@ -2924,15 +3016,18 @@ class MergeBlockedVisibilityTest(unittest.TestCase):
         marks = ["ok\n\n<!-- review-bot:v1 persona=%s head=%s verdict=%s -->" % (p, self.head, v)
                  for p, v in verdicts.items()]
 
-        def api(path, method="GET", body=None, raw=False):
+        def api(path, method="GET", body=None, raw=False, *, with_headers=False):
+            if path == "/settings/api":
+                return {"max_response_items": 50}
             if path == "/repos/o/r/pulls/7":
                 return {"state": "open", "draft": False, "mergeable": True,
                         "user": {"login": author},
                         "labels": [{"name": n} for n in labels],
                         "head": {"sha": self.head}}
             if path.startswith("/repos/o/r/pulls/7/reviews"):
-                return [{"id": i, "body": b, "user": {"login": "reviewer-" + p}}
-                        for i, (p, b) in enumerate(zip(verdicts, marks))]
+                reviews = [{"id": i, "body": b, "user": {"login": "reviewer-" + p}}
+                           for i, (p, b) in enumerate(zip(verdicts, marks), 1)]
+                return _review_page(path, reviews)
             if path.endswith("/status"):
                 return {"state": ci}
             self.fail("unexpected call: %s %s" % (method, path))
@@ -2959,6 +3054,58 @@ class MergeBlockedVisibilityTest(unittest.TestCase):
                  merge_personas=["claude"], persona="claude")
         self._pr_api(m, {"claude": "findings"}, ci="success")
         self.assertEqual("verdicts", m.maybe_merge("o/r", 7))
+
+    def test_marker_found_but_incomplete_verdict_read_is_an_alertable_hold(self):
+        m = load(self.tmp.name, automerge=True, merge_authors=["renovate-bot"],
+                 dependency_authors=["renovate-bot"], merge_personas=["test"])
+        self._pr_api(m, {"test": "clean"})
+        m.REVIEW_PAGES_MAX = 1  # The marker is on page one. A complete read needs page two.
+        m.enqueue("o/r", 7, self.head, "webhook")
+        c = m.db()
+        c.execute("UPDATE jobs SET state='done', updated=?", (real_time.time() - 7200,))
+        c.commit()
+        c.close()
+        with mock.patch.object(m, "open_pulls", return_value=[_pr(7, self.head, "renovate-bot")]), \
+                mock.patch.object(m, "enqueue") as enqueue, \
+                mock.patch.object(m, "commit_sweep", wraps=m.commit_sweep) as commit, \
+                mock.patch("time.sleep", side_effect=_StopLoop):
+            with self.assertRaises(_StopLoop):
+                m.reconciler()
+        enqueue.assert_not_called()
+        self.assertEqual({"o/r": 0}, commit.call_args.args[0])
+        self.assertEqual({"o/r": [(7, self.head, False)]}, commit.call_args.kwargs["merge_blocked"])
+        meta = _meta(m)
+        self.assertEqual("1", meta["merge_blocked_prs"])
+        self.assertGreater(float(meta["merge_blocked_seconds"]), 7000)
+        self.assertEqual("0", meta["merge_blocked_dependency_seconds"])
+
+    def test_transient_verdict_read_fails_without_feeding_blocked_gauges(self):
+        m = load(self.tmp.name, automerge=True, merge_authors=["renovate-bot"],
+                 dependency_authors=["renovate-bot"], merge_personas=["test"])
+        normal_api = self._pr_api(m, {"test": "clean"})
+
+        # The marker is found on page 1. Only the merge check reads page 2.
+        def api(path, *args, **kwargs):
+            if "/reviews?" in path and path.endswith("page=2"):
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            return normal_api(path, *args, **kwargs)
+
+        for result in (OSError("offline"), http.client.HTTPException("truncated"),
+                       urllib.error.HTTPError("u", 502, "bad gateway", {}, None),
+                       ([], {"X-Total-Count": "2"})):
+            with self.subTest(result=result), mock.patch.object(m, "api", side_effect=api) as calls, \
+                    mock.patch.object(m, "open_pulls", return_value=[_pr(7, self.head, "renovate-bot")]), \
+                    mock.patch.object(m, "log") as log, mock.patch("time.sleep", side_effect=_StopLoop):
+                with self.assertRaises(_StopLoop):
+                    m.reconciler()
+                self.assertIn("merge check o/r#7 failed: review listing page 2", log.call_args.args[0])
+                self.assertFalse(any("POST" in call.args for call in calls.call_args_list))
+                meta = _meta(m)
+                self.assertEqual("0", meta["merge_blocked_prs"])
+                self.assertEqual("0", meta["merge_blocked_seconds"])
+                self.assertEqual("0", meta["merge_blocked_dependency_seconds"])
 
     def test_a_held_pr_names_the_persona_that_is_short(self):
         m = load(self.tmp.name, automerge=True, merge_authors=["renovate-bot"],
@@ -5321,15 +5468,18 @@ class MergeAuthorScopeTest(unittest.TestCase):
     def _api(self, author):
         mark = "ok\n\n<!-- review-bot:v1 persona=test head=%s verdict=clean -->" % self.head
 
-        def api(path, method="GET", body=None, raw=False):
+        def api(path, method="GET", body=None, raw=False, *, with_headers=False):
+            if path == "/settings/api":
+                return {"max_response_items": 50}
             if method == "POST" and path.endswith("/merge"):
                 self.merged.append(path)
                 return {}
             if path.endswith("/status"):
                 return {"state": "success"}
             if "/reviews" in path:
-                return [{"id": 1, "body": mark, "user": {"login": "reviewer-test"},
-                         "state": "APPROVED", "commit_id": self.head}]
+                reviews = [{"id": 1, "body": mark, "user": {"login": "reviewer-test"},
+                            "state": "APPROVED", "commit_id": self.head}]
+                return _review_page(path, reviews)
             if "/pulls/" in path:
                 return {"state": "open", "draft": False, "mergeable": True,
                         "user": {"login": author}, "labels": [], "head": {"sha": self.head}}
@@ -5369,20 +5519,26 @@ class OwnerApprovalMergeTest(unittest.TestCase):
                         for i, p in enumerate(("test", "peer"), 1)]
         self.posts = []
         self.ci = "success"
+        self.page_size = 50
+        self.pages_read = []
         self.m.api = self._api
 
     def _approval(self, login="chifor", **overrides):
-        return dict({"user": {"login": login}, "state": "APPROVED",
+        return dict({"id": 3, "user": {"login": login}, "state": "APPROVED",
                      "commit_id": self.head, "dismissed": False, "stale": False}, **overrides)
 
-    def _api(self, path, method="GET", body=None, raw=False):
+    def _api(self, path, method="GET", body=None, raw=False, *, with_headers=False):
+        if path == "/settings/api":
+            return {"max_response_items": self.page_size}
         if method == "POST":
             self.posts.append((path, body))
             return {}
         if path == "/repos/o/r/pulls/7":
             return self.pr
         if path.startswith("/repos/o/r/pulls/7/reviews?"):
-            return self.reviews
+            page = int(path.rsplit("page=", 1)[1])
+            self.pages_read.append(page)
+            return _review_page(path, self.reviews, self.page_size)
         if path == f"/repos/o/r/commits/{self.head}/status":
             return {"state": self.ci}
         self.fail(f"unexpected call: {method} {path}")
@@ -5405,6 +5561,120 @@ class OwnerApprovalMergeTest(unittest.TestCase):
     def test_owner_approval_at_current_head_merges(self):
         self.reviews.append(self._approval())
         self._merged()
+
+    def _hidden_draft_on_first_page(self, first, second):
+        # Gitea pages raw rows, then omits another user's private draft.
+        self.reviews.append(self._approval(id=3, state=first))
+        self.reviews.extend({"id": i, "state": "COMMENT"} for i in range(4, 50))
+        self.reviews.append({"id": 50, "state": "PENDING"})
+        self.reviews.append(self._approval(id=51, state=second))
+
+    def test_owner_objection_after_49_visible_reviews_holds(self):
+        self._hidden_draft_on_first_page("APPROVED", "REQUEST_CHANGES")
+        self._held_for_owner()
+        self.assertEqual([1, 2, 3], self.pages_read)
+
+    def test_lowered_cap_reads_through_hidden_page_to_owner_objection(self):
+        # Warm the same process at 50. Reusing that cap would make page 2 look terminal.
+        self.assertEqual(self.reviews, list(self.m.iter_reviews("o/r", 7)))
+        self.pages_read.clear()
+        self.page_size = 2
+        self.m.CFG["merge_personas"] = ["test"]
+        self.reviews = [self.reviews[0], self._approval(id=2),
+                        {"id": 3, "state": "PENDING"}, {"id": 4, "state": "PENDING"},
+                        self._approval(id=5, state="REQUEST_CHANGES")]
+        self._held_for_owner()
+        self.assertEqual([1, 2, 3, 4], self.pages_read)
+
+    def test_trailing_draft_completes_history_on_second_page(self):
+        self.reviews.append(self._approval())
+        self.reviews.extend({"id": i, "state": "COMMENT"} for i in range(4, 51))
+        self.reviews.append({"id": 51, "state": "PENDING"})
+        self._merged()
+        self.assertEqual([1, 2] * 2, self.pages_read)
+
+    def test_owner_approval_after_49_visible_reviews_merges(self):
+        self._hidden_draft_on_first_page("REQUEST_CHANGES", "APPROVED")
+        self._merged()
+        self.assertEqual([1, 2, 3] * 2, self.pages_read)
+
+    def test_capped_pages_include_the_last_persona_verdict(self):
+        self.pr["labels"] = []
+        self.page_size = 2
+        self.reviews.extend({"id": i, "state": "COMMENT"} for i in range(3, 6))
+        self.reviews.append(dict(self.reviews[0], id=6,
+                                 body=self.reviews[0]["body"].replace("clean", "findings")))
+        self.assertEqual("verdicts", self.m.maybe_merge("o/r", 7))
+        self.assertEqual([], self.posts)
+        self.assertEqual([1, 2, 3, 4], self.pages_read)
+
+    def test_marker_after_ten_full_pages_is_found(self):
+        self.reviews = [{"id": i} for i in range(1, 501)] + [dict(self.reviews[0], id=501)]
+        self.assertEqual(501, self.m.existing_marker("o/r", 7, self.head))
+
+    def test_page_budget_holds_even_with_approval_and_clean_verdicts(self):
+        self.m.REVIEW_PAGES_MAX = 2
+        self.page_size = 3
+        self.reviews.extend([self._approval(id=3), {"id": 4, "state": "COMMENT"}])
+        for labels in ([{"name": "owner-approval"}], []):
+            with self.subTest(labels=labels), mock.patch.object(self.m, "log") as log:
+                self.pr["labels"] = labels
+                self.pages_read.clear()
+                self.assertEqual("review history", self.m.maybe_merge("o/r", 7))
+                self.assertEqual([], self.posts)
+                self.assertEqual([1, 2], self.pages_read)
+                self.assertIn("review listing exceeds 2 pages", log.call_args.args[0])
+
+    def test_settings_outage_cannot_reuse_a_previous_cap(self):
+        self.assertEqual(50, self.m.review_page_size())
+        with mock.patch.object(self.m, "api", side_effect=[
+                self.pr, {"state": "success"}, OSError("offline")]) as api, \
+                mock.patch.object(self.m, "log") as log:
+            self.assertIsNone(self.m.maybe_merge("o/r", 7))
+        self.assertEqual(mock.call("/settings/api"), api.call_args)
+        log.assert_called_once_with("merge check o/r#7 failed: cannot read Gitea API settings: offline")
+
+    def test_invalid_settings_or_inconsistent_page_bounds_hold_the_merge(self):
+        self.pr["labels"] = []
+        first = (self.reviews, {"X-Total-Count": "2"})
+        denied = urllib.error.HTTPError("u", 403, "forbidden", {}, None)
+        for responses in ([{}], [denied], [{"max_response_items": 2}, (self.reviews, {})],
+                          [{"max_response_items": 2}, first, ([{"id": 3}], {"X-Total-Count": "2"})]):
+            with self.subTest(responses=responses), mock.patch.object(
+                    self.m, "api", side_effect=[self.pr, {"state": "success"}, *responses]):
+                self.assertEqual("review history", self.m.maybe_merge("o/r", 7))
+
+    def test_malformed_page_cannot_complete_a_clean_history(self):
+        self.pr["labels"] = []
+        with mock.patch.object(self.m, "api", side_effect=[
+                self.pr, {"state": "success"}, {"max_response_items": 50},
+                (self.reviews, {"X-Total-Count": "2"}), ({}, {"X-Total-Count": "2"})]) as api, \
+                mock.patch.object(self.m, "log") as log:
+            self.assertEqual("review history", self.m.maybe_merge("o/r", 7))
+        self.assertEqual(5, api.call_count)
+        log.assert_called_once_with(
+            "merge o/r#7 held: review history: review listing page 2 is not a list (got dict)")
+
+    def test_incomplete_approval_lookup_after_405_never_posts_or_retries(self):
+        self.pr["labels"] = []
+        self.reviews[0]["state"] = "COMMENT"
+        self.page_size = 2
+        self.m.REVIEW_PAGES_MAX = 2
+        short = urllib.error.HTTPError("merge", 405, "x", {}, io.BytesIO(b"needs approvals"))
+        self.addCleanup(short.close)
+
+        def api(path, method="GET", body=None, raw=False, *, with_headers=False):
+            result = self._api(path, method, body, raw, with_headers=with_headers)
+            if method == "POST" and len(self.posts) == 1:
+                # The second lookup now needs a third request at the same cap.
+                self.reviews.append({"id": 3})
+                raise short
+            return result
+
+        self.m.api = api
+        self.assertEqual("review history", self.m.maybe_merge("o/r", 7))
+        self.assertEqual([1, 2, 1, 2], self.pages_read)
+        self.assertEqual(["/repos/o/r/pulls/7/merge"], [path for path, _ in self.posts])
 
     def test_old_dismissed_stale_or_non_approval_reviews_hold(self):
         for change in ({"commit_id": "a" * 40}, {"commit_id": None}, {"dismissed": True},
@@ -5481,8 +5751,8 @@ class OwnerApprovalMergeTest(unittest.TestCase):
         self._held_for_owner()
 
     def test_any_qualifying_owner_review_is_enough(self):
-        self.reviews.extend([self._approval("stranger"), self._approval(stale=True),
-                             self._approval(), self._approval(state="COMMENT")])
+        self.reviews.extend([self._approval("stranger", id=3), self._approval(stale=True, id=4),
+                             self._approval(id=5), self._approval(state="COMMENT", id=6)])
         self._merged()
 
     def test_waiting_for_owner_is_not_a_verdict_block_even_with_findings_or_missing_reviews(self):
@@ -5533,6 +5803,18 @@ class OwnerApprovalMergeTest(unittest.TestCase):
             guard_ok = True
             self._merged()
             self.assertEqual(mock.call("merge_guard", "o/r", 7, self.head), chunk.call_args)
+
+    def test_chunk_history_overflow_at_verdict_or_final_guard_holds(self):
+        self.m.CFG["chunk_review_repos"] = ["o/r"]
+        self.reviews.append(self._approval())
+        clean = {"test": "clean", "peer": "clean"}
+        overflow = self.m.ReviewPaginationError("review listing exceeds bound")
+        for stage, results in (("verdicts", [overflow]), ("merge_guard", [clean, overflow])):
+            with self.subTest(stage=stage), \
+                    mock.patch.object(self.m, "chunk_call", side_effect=results) as chunk:
+                self.assertEqual("review history", self.m.maybe_merge("o/r", 7))
+                self.assertEqual(stage, chunk.call_args.args[0])
+                self.assertEqual([], self.posts)
 
     def test_role_defaults_and_rendered_config_carry_owner_approval_settings(self):
         import jinja2
@@ -5792,7 +6074,9 @@ class OwnerApprovalCarryOverTest(unittest.TestCase):
                     for i, p in enumerate(("test", "peer"), 1)]
         posts = []
 
-        def api(path, method="GET", body=None, raw=False):
+        def api(path, method="GET", body=None, raw=False, *, with_headers=False):
+            if path == "/settings/api":
+                return {"max_response_items": 50}
             if method == "POST":
                 posts.append((path, body))
                 return {}
@@ -5801,7 +6085,7 @@ class OwnerApprovalCarryOverTest(unittest.TestCase):
             if path.startswith("/repos/o/r/pulls/7/reviews?"):
                 if api_error:
                     raise api_error
-                return personas + reviews
+                return _review_page(path, personas + reviews)
             if path == f"/repos/o/r/commits/{head}/status":
                 return {"state": "success"}
             if path.startswith("/repos/o/r/issues/7/timeline?"):
@@ -5997,7 +6281,8 @@ class OwnerApprovalCarryOverTest(unittest.TestCase):
         head = self.publish(self.merge("main"))
         error = urllib.error.HTTPError("u", 502, "bad gateway", {}, None)
         self.assertEqual([], self._merge_gate(head, [self._owner(self.approved)], api_error=error))
-        self.assertTrue(any("merge check o/r#7 failed: 502" in line for line in self.logs))
+        self.assertTrue(any("merge check o/r#7 failed: review listing page 1 failed: HTTP Error 502" in line
+                            for line in self.logs))
 
     def test_maybe_merge_holds_without_a_base_ref(self):
         head = self.publish(self.merge("main"))
@@ -6060,7 +6345,9 @@ class OwnerApprovalPathsTest(unittest.TestCase):
         return (head + f"index 1111111..2222222 100644\n--- a/{old}\n+++ b/{new}\n"
                        "@@ -1 +1 @@\n-a\n+b\n").encode()
 
-    def _api(self, path, method="GET", body=None, raw=False):
+    def _api(self, path, method="GET", body=None, raw=False, *, with_headers=False):
+        if path == "/settings/api":
+            return {"max_response_items": 50}
         self.calls.append(path)
         if method == "POST":
             self.posts.append((path, body))
@@ -6074,7 +6361,7 @@ class OwnerApprovalPathsTest(unittest.TestCase):
             self.assertTrue(raw)
             return self.diff
         if path.startswith("/repos/o/r/pulls/7/reviews?"):
-            return self.reviews
+            return _review_page(path, self.reviews)
         if path == f"/repos/o/r/commits/{self.head}/status":
             return {"state": "success"}
         self.fail(f"unexpected call: {method} {path}")
@@ -6330,15 +6617,18 @@ class MergeAuthorTransitionTest(unittest.TestCase):
                  merge_authors_by_repo={"o/r": ["dsh"]})
         mark = "ok\n\n<!-- review-bot:v1 persona=test head=%s verdict=clean -->" % self.head
 
-        def api(path, method="GET", body=None, raw=False):
+        def api(path, method="GET", body=None, raw=False, *, with_headers=False):
+            if path == "/settings/api":
+                return {"max_response_items": 50}
             if method == "POST" and path.endswith("/merge"):
                 self.merged.append(path)
                 return {}
             if path.endswith("/status"):
                 return {"state": "success"}
             if "/reviews" in path:
-                return [{"id": 1, "body": mark, "user": {"login": "reviewer-test"},
-                         "state": "APPROVED", "commit_id": self.head}]
+                reviews = [{"id": 1, "body": mark, "user": {"login": "reviewer-test"},
+                            "state": "APPROVED", "commit_id": self.head}]
+                return _review_page(path, reviews)
             if path.endswith("/pulls/7"):
                 return {"state": "open", "draft": False, "mergeable": True,
                         "user": {"login": self.author}, "labels": [], "head": {"sha": self.head}}
@@ -6450,7 +6740,9 @@ class ReviewInstanceLineTest(unittest.TestCase):
                                        io.BytesIO(b"Does not have enough approvals"))
         self.addCleanup(short.close)
 
-        def api(path, method="GET", body=None, raw=False):
+        def api(path, method="GET", body=None, raw=False, *, with_headers=False):
+            if path == "/settings/api":
+                return {"max_response_items": 50}
             if method == "POST" and path.endswith("/merge"):
                 merges.append(path)
                 if len(merges) == 1:
@@ -6462,9 +6754,10 @@ class ReviewInstanceLineTest(unittest.TestCase):
             if path.endswith("/status"):
                 return {"state": "success"}
             if "/reviews" in path:
-                return [{"id": 1, "body": "ok\n\n" + self.canon("clean"),
-                         "user": {"login": "reviewer-test"}, "state": "COMMENT",
-                         "commit_id": self.head}]
+                reviews = [{"id": 1, "body": "ok\n\n" + self.canon("clean"),
+                            "user": {"login": "reviewer-test"}, "state": "COMMENT",
+                            "commit_id": self.head}]
+                return _review_page(path, reviews)
             if path.endswith("/pulls/7"):
                 return {"state": "open", "draft": False, "mergeable": True,
                         "user": {"login": "someone"}, "labels": [], "head": {"sha": self.head}}
@@ -6490,7 +6783,11 @@ class ReviewInstanceLineTest(unittest.TestCase):
                 ([new_peer, new_mine], 3, {"test": "findings", "codex": "clean"}),
                 ([old, new_peer, new_mine], 1, {"test": "findings", "codex": "clean"})):
             with self.subTest(ids=[r["id"] for r in reviews]):
-                self.m.api = lambda path, *a, _r=reviews, **k: _r if "page=1" in path else []
+                def api(path, *, with_headers=False):
+                    if path == "/settings/api":
+                        return {"max_response_items": 50}
+                    return _review_page(path, reviews)
+                self.m.api = api
                 self.assertEqual(want_id, self.m.existing_marker("o/r", 7, self.head))
                 self.assertEqual(want, self.m.persona_verdicts("o/r", 7, self.head))
 
@@ -7195,6 +7492,9 @@ class ChunkAdapterContractTest(unittest.TestCase):
         with mock.patch.object(bot, "chunk_call", side_effect=ValueError("policy drift")):
             self.assertIsNone(bot.existing_marker("o/r", 1, "a" * 40))
             self.assertEqual({}, bot.persona_verdicts("o/r", 1, "a" * 40))
+        with mock.patch.object(bot, "chunk_call", side_effect=bot.ReviewPaginationError("incomplete")):
+            with self.assertRaises(bot.ReviewPaginationError):
+                bot.existing_marker("o/r", 1, "a" * 40)
 
     def test_real_module_dispatches_snapshot_helpers_and_llm(self):
         temporary = tempfile.TemporaryDirectory()
@@ -7224,12 +7524,14 @@ class ChunkAdapterContractTest(unittest.TestCase):
         }
         history = []
 
-        def api(path, method="GET", body=None, raw=False):
+        def api(path, method="GET", body=None, raw=False, *, with_headers=False):
+            if path == "/settings/api":
+                return {"max_response_items": 50}
             prefix = "/repos/o/r/pulls/1"
             if path == prefix and method == "GET":
                 return copy.deepcopy(data)
             if path.startswith(prefix + "/reviews?") and method == "GET":
-                return copy.deepcopy(history) if path.endswith("page=1") else []
+                return _review_page(path, copy.deepcopy(history))
             if path == prefix + "/reviews" and method == "POST":
                 review = dict(body, id=len(history) + 1,
                               user={"login": "reviewer-" + bot.CFG["persona"]},
@@ -7253,6 +7555,10 @@ class ChunkAdapterContractTest(unittest.TestCase):
 
         # chunk_call constructs the production SimpleNamespace from the imported module's
         # globals. These calls therefore check the actual adapter attribute contract.
+        history.append({"id": 1, "state": "PENDING"})
+        self.assertFalse(bot.chunk_call("merge_guard", "o/r", 1, head))
+        with mock.patch.object(bot, "REVIEW_PAGES_MAX", 0), self.assertRaises(bot.ReviewPaginationError):
+            bot.chunk_call("merge_guard", "o/r", 1, head)
         self.assertIsNone(bot.existing_marker("o/r", 1, head))
         self.assertEqual({}, bot.persona_verdicts("o/r", 1, head))
         binding = chunk_adapter.binding(bot.SimpleNamespace(**bot.__dict__), "o/r", 1, data)
@@ -7270,7 +7576,7 @@ class ChunkAdapterContractTest(unittest.TestCase):
                 "merge_base": plan["merge_base"], "raw_sha256": plan["raw_sha256"],
                 "persona": "claude", "stage": "ready"}
         token = base64.urlsafe_b64encode(chunk_adapter.chunks.canonical(peer)).decode().rstrip("=")
-        history.append({"id": 2, "body": "<!-- review-bot:chunks:v1 " + token + " -->",
+        history.append({"id": len(history) + 1, "body": "<!-- review-bot:chunks:v1 " + token + " -->",
                         "commit_id": head, "user": {"login": "reviewer-claude"},
                         "state": "COMMENT"})
         with mock.patch.object(chunk_adapter, "load_plan", return_value=plan):
@@ -7321,7 +7627,9 @@ class CarryCleanVerdictTest(unittest.TestCase):
             self.during_llm = None
         return {"summary": "looks fine", "findings": [dict(f) for f in self.findings]}
 
-    def _api(self, path, method="GET", body=None, raw=False):
+    def _api(self, path, method="GET", body=None, raw=False, *, with_headers=False):
+        if path == "/settings/api":
+            return {"max_response_items": self.page_size}
         if method == "POST" and path == "/repos/o/r/pulls/5/reviews":
             if self.post_fails:
                 raise urllib.error.URLError("timed out")
@@ -7337,8 +7645,7 @@ class CarryCleanVerdictTest(unittest.TestCase):
             self.assertTrue(raw)
             return self.diffs[self.head]
         if path.startswith("/repos/o/r/pulls/5/reviews?"):
-            page = int(re.search(r"page=(\d+)", path).group(1))
-            return self.reviews[(page - 1) * self.page_size: page * self.page_size]
+            return _review_page(path, self.reviews, self.page_size)
         self.fail(f"unexpected call {method} {path}")
 
     def _run(self, head, diff, findings=()):
@@ -7360,6 +7667,44 @@ class CarryCleanVerdictTest(unittest.TestCase):
         return {"id": rid, "body": "x\n\n" + f"<!-- review-bot:v1 persona={login[9:]} head={head} "
                 f"verdict={verdict} -->", "user": {"login": login}, "state": "COMMENT",
                 "commit_id": head}
+
+    def test_lone_private_draft_allows_review_and_post(self):
+        self.reviews.append({"id": 1, "state": "PENDING"})
+        row = self._run(self.A, CARRY_DIFF)
+        self.assertEqual(("done", "clean"), (row["state"], row["verdict"]))
+        self.assertEqual(1, len(self.llm_calls))
+        self.assertEqual(1, len(self.posts))
+
+    def test_incomplete_worker_reads_retry_then_quarantine_without_posting(self):
+        self._load(carry_clean_verdicts=False, max_attempts=2)
+        # With empty history each check makes one request. Fail that same check on both attempts.
+        for head, stage, fail_at in ((self.A, "initial marker", 1), (self.B, "convergence", 2),
+                                     (self.C, "pre-post marker", 3)):
+            with self.subTest(stage=stage):
+                self.llm_calls.clear()
+                checks = 0
+
+                def api(path, *args, **kwargs):
+                    nonlocal checks
+                    if "/reviews?" in path:
+                        checks += 1
+                        if checks == fail_at:
+                            return {}, {"X-Total-Count": "0"}
+                    return self._api(path, *args, **kwargs)
+
+                with mock.patch.object(self.m, "api", side_effect=api):
+                    row = self._run(head, CARRY_DIFF)
+                    self.assertEqual(("retry", 1), (row["state"], row["attempts"]))
+                    self.assertIn("page 1 is not a list", row["note"])
+                    checks = 0
+                    with mock.patch("time.time", return_value=row["next_at"] + 1):
+                        self.assertEqual(row["id"], self.m.worker_once())
+                row = self._row(head)
+                self.assertEqual(("quarantined", 2), (row["state"], row["attempts"]))
+                self.assertIn("page 1 is not a list", row["note"])
+                self.assertIsNone(row["review_id"])
+                self.assertEqual(2 if fail_at == 3 else 0, len(self.llm_calls))
+                self.assertEqual([], self.posts)
 
     # --- the carry --------------------------------------------------------------------------
 
@@ -7542,11 +7887,11 @@ class CarryCleanVerdictTest(unittest.TestCase):
     def test_rediscovery_reads_the_complete_history(self):
         """reviewer-claude on ailab#1731: the review being rediscovered is the newest at its head -
         exactly the one a truncated listing (ten pages, or a server-capped page size) drops."""
+        self.page_size = 30  # B's carried review will be on page 2.
         self._run(self.A, CARRY_DIFF)
         self._run(self.B, CARRY_DIFF)                        # carried; its review is the newest
         b = self._row(self.B)
         self.reviews[:0] = [self._other("reviewer-codex", self.A, "clean", 100 + i) for i in range(40)]
-        self.page_size = 30                                  # B's carried review is on page 2
         db = self.m.db()
         db.execute("UPDATE jobs SET carried_from=NULL WHERE id=?", (b["id"],))
         db.commit()
@@ -7567,12 +7912,12 @@ class CarryCleanVerdictTest(unittest.TestCase):
         c.close()
         api, calls = self.m.api, []
 
-        def flaky(path, method="GET", body=None, raw=False):
+        def flaky(path, method="GET", body=None, raw=False, *, with_headers=False):
             if "/reviews?" in path and method == "GET":
                 calls.append(path)
                 if len(calls) >= 2:                  # rediscovery's own read, and for good
                     raise urllib.error.URLError("reset")
-            return api(path, method, body, raw)
+            return api(path, method, body, raw, with_headers=with_headers)
         self.m.api = flaky
         b = self._run(self.B, CARRY_DIFF)
         self.assertEqual(("done", 0, "unread", None),
@@ -7715,7 +8060,7 @@ class CarryCleanVerdictTest(unittest.TestCase):
         self.assertIsNone(b["diff_digest"])
 
     def test_our_latest_review_is_found_beyond_ten_pages(self):
-        """iter_reviews() stops at ten pages; a newer finding of ours on page 11 must still win."""
+        """A newer finding of ours on page 11 must still win."""
         self._run(self.A, CARRY_DIFF)
         self.reviews += [self._other("reviewer-codex", self.A, "clean", 2000 + i) for i in range(520)]
         self.reviews.append(self._other("reviewer-test", self.X, "findings", 9000))
@@ -7724,9 +8069,9 @@ class CarryCleanVerdictTest(unittest.TestCase):
         self.assertTrue(any(f"latest review is findings at {self.X[:9]}" in line for line in self.logs))
 
     def test_a_server_capped_page_size_does_not_end_the_history_early(self):
-        """Gitea may serve fewer than the 50 asked for; only an EMPTY page is final."""
-        self._run(self.A, CARRY_DIFF)
+        """Gitea may serve fewer than the 50 asked for on intermediate pages."""
         self.page_size = 30
+        self._run(self.A, CARRY_DIFF)
         self.reviews += [self._other("reviewer-codex", self.A, "clean", 2000 + i) for i in range(40)]
         self.reviews.append(self._other("reviewer-test", self.X, "findings", 9000))
         self._run(self.B, CARRY_DIFF)

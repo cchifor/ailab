@@ -530,6 +530,7 @@ class AdapterTests(unittest.TestCase):
                 "state_db": str(database), "gitea_url": "https://git.invalid",
             },
             PAT="dummy-never-used",
+            all_reviews=lambda repo, pr: copy.deepcopy(self.history),
             db=lambda: sqlite3.connect(database),
             db_lock=threading.Lock(),
             posting_disabled=mock.Mock(return_value=False),
@@ -561,8 +562,6 @@ class AdapterTests(unittest.TestCase):
         prefix = f"/repos/{BINDING['repo']}/pulls/{BINDING['pr']}"
         if path == prefix and method == "GET":
             return copy.deepcopy(self.data)
-        if path.startswith(prefix + "/reviews?") and method == "GET":
-            return copy.deepcopy(self.history) if path.endswith("page=1") else []
         if path == prefix + "/reviews" and method == "POST":
             self.posts.append(copy.deepcopy(payload))
             review = dict(payload, id=len(self.history) + 1,
