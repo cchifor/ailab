@@ -697,7 +697,7 @@ tests:
     - exp_labels: *id007
       exp_annotations:
         summary: Relay critical metric schema is incomplete
-        description: A successful scrape omitted a required holder, delivery or cleanup observation. Check release
+        description: A successful scrape omitted a required holder, delivery, cleanup or session observation. Check release
           compatibility; missing series must not look like a healthy zero.
 - name: complete critical schema stays healthy
   interval: 1m
@@ -776,7 +776,7 @@ tests:
         service: relay
       exp_annotations:
         summary: Relay critical metric schema is incomplete
-        description: A successful scrape omitted a required holder, delivery or cleanup observation. Check release
+        description: A successful scrape omitted a required holder, delivery, cleanup or session observation. Check release
           compatibility; missing series must not look like a healthy zero.
 - name: complete critical schema stays healthy with extra label dimensions
   interval: 1m
@@ -1059,7 +1059,7 @@ tests:
         instance: relay:80
       exp_annotations:
         summary: Relay critical metric schema is incomplete
-        description: A successful scrape omitted a required holder, delivery or cleanup observation. Check
+        description: A successful scrape omitted a required holder, delivery, cleanup or session observation. Check
           release compatibility; missing series must not look like a healthy zero.
 - name: missing new series holder_native_home_reports_missing triggers schema alert
   interval: 1m
@@ -1107,7 +1107,7 @@ tests:
         instance: relay:80
       exp_annotations:
         summary: Relay critical metric schema is incomplete
-        description: A successful scrape omitted a required holder, delivery or cleanup observation. Check
+        description: A successful scrape omitted a required holder, delivery, cleanup or session observation. Check
           release compatibility; missing series must not look like a healthy zero.
 - name: missing new series holder_native_home_reports_incomplete triggers schema alert
   interval: 1m
@@ -1151,7 +1151,7 @@ tests:
         instance: relay:80
       exp_annotations:
         summary: Relay critical metric schema is incomplete
-        description: A successful scrape omitted a required holder, delivery or cleanup observation. Check
+        description: A successful scrape omitted a required holder, delivery, cleanup or session observation. Check
           release compatibility; missing series must not look like a healthy zero.
 - name: missing new series holder_filesystems_near_capacity triggers schema alert
   interval: 1m
@@ -1199,7 +1199,7 @@ tests:
         instance: relay:80
       exp_annotations:
         summary: Relay critical metric schema is incomplete
-        description: A successful scrape omitted a required holder, delivery or cleanup observation. Check
+        description: A successful scrape omitted a required holder, delivery, cleanup or session observation. Check
           release compatibility; missing series must not look like a healthy zero.
 - name: simultaneous missing storage observations retain each reason
   interval: 1m
@@ -1307,26 +1307,25 @@ tests:
         instance: relay:80
       exp_annotations:
         summary: Relay critical metric schema is incomplete
-        description: A successful scrape omitted a required holder, delivery or cleanup observation. Check
+        description: A successful scrape omitted a required holder, delivery, cleanup or session observation. Check
           release compatibility; missing series must not look like a healthy zero.
 
-- name: durable session final unconfirmed warns after 2m and clears
+- name: durable session final unconfirmed warns after exactly 2m and clears
   interval: 1m
   input_series:
   - series: relay_control_cluster_sessions_final_unconfirmed{job="relay-control-plane",instance="relay:80"}
     values: 0 0 1 1 1 1 1 0 0 0
   alert_rule_test:
-  - eval_time: 2m
+  - eval_time: 3m
     alertname: RelayDurableSessionFinalUnconfirmed
     exp_alerts: []
-  - eval_time: 5m
+  - eval_time: 4m
     alertname: RelayDurableSessionFinalUnconfirmed
     exp_alerts:
     - exp_labels:
         severity: warning
         service: relay
         job: relay-control-plane
-        instance: relay:80
       exp_annotations:
         summary: A durable Relay session will be deleted without a confirmed final capture
         description: Its final suspend capture could not be confirmed, so it is deleted when its grace period
@@ -1337,3 +1336,25 @@ tests:
   - eval_time: 9m
     alertname: RelayDurableSessionFinalUnconfirmed
     exp_alerts: []
+- name: durable session final unconfirmed alerts once across hub instances
+  interval: 1m
+  input_series:
+  - series: relay_control_cluster_sessions_final_unconfirmed{job="relay-control-plane",instance="relay-a:80"}
+    values: 1+0x6
+  - series: relay_control_cluster_sessions_final_unconfirmed{job="relay-control-plane",instance="relay-b:80"}
+    values: 1+0x6
+  alert_rule_test:
+  - eval_time: 4m
+    alertname: RelayDurableSessionFinalUnconfirmed
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        service: relay
+        job: relay-control-plane
+      exp_annotations:
+        summary: A durable Relay session will be deleted without a confirmed final capture
+        description: Its final suspend capture could not be confirmed, so it is deleted when its grace period
+          ends, as the owner decided. The Activity event cluster.session.final-unconfirmed names the session
+          and its deletion time; relay_control_cluster_sessions_final_unconfirmed_next_delete_seconds is the
+          time to the earliest deletion (0 when overdue). Inspect or export any needed retained checkpoints
+          before then.

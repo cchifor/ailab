@@ -148,7 +148,7 @@ spec:
         service: relay
       annotations:
         summary: Relay critical metric schema is incomplete
-        description: A successful scrape omitted a required holder, delivery or cleanup observation. Check release
+        description: A successful scrape omitted a required holder, delivery, cleanup or session observation. Check release
           compatibility; missing series must not look like a healthy zero.
     # filesystem_missing is EXPECTED until a holder runs on an approved bounded volume (--storage-policy):
     # without one a holder never sends a filesystem sample, and Relay counts every fresh holder with a NULL
@@ -192,7 +192,7 @@ spec:
           restart, so a dead agent alarms again. Check the agent pod and its
           hub_unreachable logs before assuming its slots are free.
     - alert: RelayDurableSessionFinalUnconfirmed
-      expr: relay_control_cluster_sessions_final_unconfirmed{job="relay-control-plane"} > 0
+      expr: max by(job) (relay_control_cluster_sessions_final_unconfirmed{job="relay-control-plane"}) > 0
       for: 2m
       labels:
         severity: warning
