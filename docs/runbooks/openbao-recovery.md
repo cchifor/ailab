@@ -184,9 +184,12 @@ k8s-auth proof).
   item's own labels: `openbao-keys`, `openbao-breakglass-token`, `openbao-operator-provisioner-token`,
   `openbao-bootstrap-token` and `openbao-boot` (the last two exist only during a first bootstrap). Their
   writers are the retired AgentForge image's code or a hand ceremony, so the label comes from the
-  `openbao-backup-exclusion` CronJob (`backup-exclusion.yaml`, every 5 minutes, `patch` on those five names
-  only), and `OpenBaoSecretNotExcludedFromBackup` pages when one of them stays unlabelled for 20 minutes
-  (ADR 0010). Recovery uses the escrows instead: next section.
+  `openbao-backup-exclusion` CronJob (`backup-exclusion.yaml`, every 15 minutes, `patch` on those five names
+  only), and `OpenBaoSecretNotExcludedFromBackup` pages when one of them stays unlabelled for 35 minutes
+  (ADR 0010). `patch` is not label-only by itself: the ValidatingAdmissionPolicy
+  `openbao-backup-exclusion-label-only` denies that ServiceAccount any change but the label, and the read
+  that a patch's answer allows is an accepted residual (whoever can run a pod as it in `openbao` can already
+  mount any Secret there). Recovery uses the escrows instead: next section.
 
 ## Restoring OpenBao without its Secrets in Velero
 
@@ -207,22 +210,32 @@ restore, `talosctl bootstrap --recover-from` in ADR 0010's DR order, is differen
 
 **The order:**
 1. Keep Flux from running the Jobs: `flux suspend kustomization openbao -n flux-system --context admin@ai`.
-   On a cluster rebuilt from nothing, do it before Flux first applies `openbao`.
+   On a cluster rebuilt from nothing, the `openbao` Kustomization waits for `infrastructure`: suspend it as
+   soon as it exists, before it first applies. Then create only its Namespace, so that step 2 has somewhere
+   to write and no Job starts:
+   `kubectl --context admin@ai apply -f kubernetes/apps/infrastructure/security/openbao/namespace.yaml`.
 2. Recreate `openbao-keys`, labelled, before the restore, from the first source that works. Never print it:
    pipe it, as below.
    - **a. The SOPS escrow** `kubernetes/infra/openbao-unseal.sops.yaml` (ceremony step 6 keeps it current;
-     the owner is not needed):
+     both fields matched the live Secret on 2026-12-19; the owner is not needed):
      ```sh
      export SOPS_AGE_KEY_FILE="$(cd "$(git rev-parse --git-common-dir)/.." && pwd -P)/kubernetes/infra/_out/age.agekey"
      sops -d kubernetes/infra/openbao-unseal.sops.yaml \
        | kubectl --context admin@ai label --local -f - velero.io/exclude-from-backup=true -o yaml \
        | kubectl --context admin@ai create -f -
      ```
-     To check, while the vault is still up, that it holds the live key (prints only MATCH or MISMATCH):
+     To check, while the vault is still up, that it holds the live key. It prints MATCH, MISMATCH or ERROR
+     per field and never a value. ERROR means one side could not be read or came back empty, which proves
+     nothing either way:
      ```sh
-     live() { kubectl --context admin@ai -n openbao get secret openbao-keys -o jsonpath="{.data.$1}" | base64 -d | tr -d '\n' | sha256sum; }
-     esc()  { sops -d --extract "[\"stringData\"][\"$1\"]" kubernetes/infra/openbao-unseal.sops.yaml | tr -d '\n' | sha256sum; }
-     for f in unseal_key cluster_id; do [ "$(live $f)" = "$(esc $f)" ] && echo "$f MATCH" || echo "$f MISMATCH"; done
+     check() (
+       set -o pipefail
+       live=$(kubectl --context admin@ai -n openbao get secret openbao-keys -o jsonpath="{.data.$1}" | base64 -d) &&
+         esc=$(sops -d --extract "[\"stringData\"][\"$1\"]" kubernetes/infra/openbao-unseal.sops.yaml) &&
+         [ -n "$live" ] && [ -n "$esc" ] || { echo "$1 ERROR: could not read both sides"; exit 1; }
+       [ "$live" = "$esc" ] && echo "$1 MATCH" || { echo "$1 MISMATCH"; exit 1; }
+     )
+     check unseal_key; check cluster_id
      ```
    - **b. The owner's escrow**, when the workstation and its age key are lost too. **The owner must be
      present**: only they hold its passphrase. In Google Drive, My Drive/ailab-escrow: read
@@ -239,18 +252,21 @@ restore, `talosctl bootstrap --recover-from` in ADR 0010's DR order, is differen
    runs. These are the parameters `openbao-provision` uses on its root path (`bootstrap.py`: an orphan,
    renewable token with the default TTL, policy `agentforge-operator-provisioner`, data key `token`):
    ```sh
+   ( set -o pipefail
    kubectl --context admin@ai -n openbao get secret openbao-breakglass-token -o jsonpath='{.data.root_token}' | base64 -d |
      MSYS_NO_PATHCONV=1 kubectl --context admin@ai -n openbao exec -i openbao-0 -c openbao -- sh -c '
        read -r T; export BAO_TOKEN="$T" BAO_ADDR=https://127.0.0.1:8200 BAO_SKIP_VERIFY=true
        bao token create -orphan -renewable=true -policy=agentforge-operator-provisioner -field=token' |
-     python3 -c 'import json,sys; print(json.dumps({"apiVersion": "v1", "kind": "Secret",
+     python3 -c 'import json, sys; t = sys.stdin.read().strip(); t or sys.exit("no token was minted: nothing created"); print(json.dumps({
+       "apiVersion": "v1", "kind": "Secret",
        "metadata": {"name": "openbao-operator-provisioner-token", "namespace": "openbao",
                     "labels": {"velero.io/exclude-from-backup": "true"}},
-       "stringData": {"token": sys.stdin.read().strip()}}))' |
-     kubectl --context admin@ai create -f -
+       "stringData": {"token": t}}))' |
+     kubectl --context admin@ai create -f - )
    ```
-   The old token is still valid in the restored storage until its TTL ends. Once the new one works
-   (ceremony step 7's `bao token lookup`), revoke the old one by accessor with the breakglass token.
+   A failed mint creates nothing, and the command exits non-zero. The old token is still valid in the
+   restored storage until its TTL ends; so is a token minted by an attempt whose last step failed. Once the
+   new one works (ceremony step 7's `bao token lookup`), revoke those by accessor with the breakglass token.
 6. `flux resume kustomization openbao -n flux-system --context admin@ai`. A Job the restore recreated that
    failed for want of a Secret: delete it and reconcile `openbao`, so Flux recreates it (as in ceremony step
    4). Then verify as in "The bootstrap Jobs" above (`just openbao-status`), and that all five Secrets that

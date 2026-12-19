@@ -1,11 +1,11 @@
 # OpenBao's unseal key and privileged tokens must stay out of Velero (ADR 0010, "OpenBao's root material").
 #
 # security/openbao/backup-exclusion.yaml labels five Secrets of the `openbao` namespace
-# velero.io/exclude-from-backup=true every 5 minutes. Velero skips an item only on its own label, and both schedules
+# velero.io/exclude-from-backup=true every 15 minutes. Velero skips an item only on its own label, and both schedules
 # include the namespace, so a present Secret without the label is copied into the next backup's resource tarball
 # (not Kopia-encrypted) and, at 04:00, into the Drive copy: whoever reads the bucket can unseal a copy of the vault
-# or act with its tokens. This alert fires when one of the five exists without the label for 20 minutes (four
-# labeller runs), whatever the cause: the CronJob failing, a writer replacing the labels, or kube-state-metrics no
+# or act with its tokens. This alert fires when one of the five exists without the label for 35 minutes (two
+# missed labeller runs and a margin), whatever the cause: the CronJob failing, a writer replacing the labels, or kube-state-metrics no
 # longer exporting the label (its metricLabelsAllowlist entry, kube-prometheus-stack.yaml), which reads as missing
 # on every present Secret.
 #
@@ -26,14 +26,14 @@ spec:
             kube_secret_info{namespace="openbao", secret=~"openbao-keys|openbao-breakglass-token|openbao-bootstrap-token|openbao-boot|openbao-operator-provisioner-token"}
               unless on (namespace, secret)
             kube_secret_labels{namespace="openbao", label_velero_io_exclude_from_backup="true"}
-          for: 20m
+          for: 35m
           labels:
             severity: warning
           annotations:
             summary: "openbao/{{ $labels.secret }} is not labelled velero.io/exclude-from-backup=true"
             description: >-
               The Secret openbao/{{ $labels.secret }} holds OpenBao root material (the unseal key or a privileged
-              token), and for 20 minutes it has not carried velero.io/exclude-from-backup=true. The next Velero
+              token), and for 35 minutes it has not carried velero.io/exclude-from-backup=true. The next Velero
               backup (daily 02:00Z, weekly Sunday 03:00Z) will copy it into the bucket, and the 04:00Z sync into
               the Drive copy. Check the openbao-backup-exclusion CronJob's Jobs and logs in ns openbao. If
               kube-state-metrics shows no label_velero_io_exclude_from_backup at all, its metricLabelsAllowlist

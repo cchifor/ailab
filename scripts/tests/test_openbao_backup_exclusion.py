@@ -174,9 +174,9 @@ class ManifestsAgree(unittest.TestCase):
         self.assertEqual(m.group(1).split("|"), NAMES)
         self.assertIn('label_velero_io_exclude_from_backup="true"', expr)
 
-    def test_cronjob_runs_the_script_every_five_minutes_as_its_own_account(self):
+    def test_cronjob_runs_the_script_every_fifteen_minutes_as_its_own_account(self):
         cj = doc("CronJob")
-        self.assertEqual(cj["spec"]["schedule"], "*/5 * * * *")
+        self.assertEqual(cj["spec"]["schedule"], "*/15 * * * *")
         pod = cj["spec"]["jobTemplate"]["spec"]["template"]["spec"]
         self.assertEqual(pod["serviceAccountName"], "openbao-backup-exclusion")
         self.assertEqual(pod["containers"][0]["command"], ["python3", "-u", "/scripts/label.py"])
@@ -193,6 +193,25 @@ class ManifestsAgree(unittest.TestCase):
                                                                      "k8s-app": "kube-dns"}}])
         self.assertEqual(egress[1], {"toEntities": ["kube-apiserver"],
                                      "toPorts": [{"ports": [{"port": "6443", "protocol": "TCP"}]}]})
+
+    def test_admission_policy_makes_the_patch_grant_label_only(self):
+        # `patch` could rewrite data; the policy denies this ServiceAccount every Secret change but the label.
+        # The CEL itself was proven against a real kube-apiserver (the PR records it); this pins its scope.
+        vap = doc("ValidatingAdmissionPolicy")
+        self.assertEqual(vap["spec"]["failurePolicy"], "Fail")
+        mc = vap["spec"]["matchConstraints"]
+        self.assertEqual(mc["namespaceSelector"], {"matchLabels": {"kubernetes.io/metadata.name": "openbao"}})
+        self.assertEqual(mc["resourceRules"], [{"apiGroups": [""], "apiVersions": ["v1"], "operations": ["UPDATE"],
+                                                "resources": ["secrets"]}])
+        self.assertEqual([c["expression"] for c in vap["spec"]["matchConditions"]],
+                         ["request.userInfo.username == 'system:serviceaccount:openbao:openbao-backup-exclusion'"])
+        cel = " ".join(v["expression"] for v in vap["spec"]["validations"])
+        for field in ("object.type", "object.data", "object.immutable", "object.metadata.annotations",
+                      "object.metadata.finalizers", "object.metadata.ownerReferences",
+                      f"'{LABEL}' in object.metadata.labels", f"object.metadata.labels[k] == '{VALUE}'"):
+            self.assertIn(field, cel)
+        binding = doc("ValidatingAdmissionPolicyBinding")
+        self.assertEqual(binding["spec"], {"policyName": vap["metadata"]["name"], "validationActions": ["Deny"]})
 
     def test_kube_state_metrics_exports_the_label(self):
         hr = doc("HelmRelease", KPS)

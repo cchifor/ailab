@@ -13,8 +13,10 @@
 # writes only: the Secrets that already exist would stay unlabelled until their next write, and on a rebuild
 # the `openbao` and `platform-kyverno` Flux Kustomizations both wait only on `infrastructure`, so openbao-init
 # can write the Secrets before any Kyverno policy exists.
-# This CronJob covers both cases. It runs every 5 minutes; the residual is a Secret written in the 5 minutes
-# before a backup (02:00 daily, 03:00 Sunday weekly), which only a first bootstrap does.
+# This CronJob covers both cases. It runs every 15 minutes, like the revoker: each run is a Job and a Pod, so
+# etcd writes on the control-plane disks that live on the QNAP (ADR 0043), and every 5 minutes would be 288 a
+# day for a window that only matters during a first bootstrap. The residual is a Secret written in the 15
+# minutes before a backup (02:00 daily, 03:00 Sunday weekly), which only a first bootstrap does.
 #
 # The names: `openbao-keys` (unseal key + cluster_id), `openbao-breakglass-token` (a never-expiring root
 # token, key root_token), `openbao-bootstrap-token` (the initial root token, deleted by openbao-provision once
@@ -23,12 +25,21 @@
 # operator reconcile token openbao-provision mints; its policy writes the operator roles' policies and seeds).
 # An absent Secret is fine; a present one must end up labelled, or the run fails.
 #
-# Authority: `patch` on those five Secret names (resourceNames), nothing else: no get, list, create or delete,
-# no OpenBao token. Each run sends one label-only JSON merge patch per name and asks for the answer as
-# PartialObjectMetadata, so the response carries metadata, not the Secret's data. It never prints a response
-# body. Egress is default-deny with an allow-list of DNS and the kube-apiserver (CiliumNetworkPolicy below).
+# Authority: `patch` on those five Secret names (resourceNames), nothing else: no list, create or delete, no
+# OpenBao token. `patch` on a Secret is NOT label-only by itself: the API answers a patch with the object, and
+# a patch may rewrite `data`. So:
+# - the WRITE half is closed by the ValidatingAdmissionPolicy below: this ServiceAccount may change nothing on a
+#   Secret except setting velero.io/exclude-from-backup=true (no data, type, immutable, annotation, finalizer,
+#   owner or other label change);
+# - the READ half is an accepted residual: whoever can run a pod as this ServiceAccount in ns `openbao`, or mint
+#   its token, can read these five Secrets through a patch's answer. That is no wider than who can already
+#   read them: in this repo only Flux, cluster admins and the local-path provisioner's cluster-wide pod grant
+#   can create pods or ServiceAccount tokens there, and each can already mount any Secret of the namespace.
+# The script itself sends one label-only JSON merge patch per name and asks for the answer as
+# PartialObjectMetadata, so the Secrets' data never reaches its pod, and it never prints a response body.
+# Egress is default-deny with an allow-list of DNS and the kube-apiserver (CiliumNetworkPolicy below).
 # OpenBaoSecretNotExcludedFromBackup (monitoring/openbao-backup-exclusion-rules.yaml) turns red if a present
-# Secret stays unlabelled for 20 minutes, whatever the reason.
+# Secret stays unlabelled for 35 minutes (two missed runs and a margin), whatever the reason.
 apiVersion: v1
 kind: ServiceAccount
 metadata:
@@ -143,10 +154,10 @@ metadata:
   namespace: openbao
   labels: { app.kubernetes.io/name: openbao-backup-exclusion, app.kubernetes.io/component: backup-exclusion }
 spec:
-  schedule: "*/5 * * * *"
+  schedule: "*/15 * * * *"
   timeZone: Etc/UTC
   concurrencyPolicy: Forbid
-  startingDeadlineSeconds: 240
+  startingDeadlineSeconds: 600
   successfulJobsHistoryLimit: 1
   failedJobsHistoryLimit: 3
   jobTemplate:
@@ -226,3 +237,57 @@ spec:
         - 169.254.169.254/32
         - 169.254.0.0/16
         - ::/0
+---
+# The write half of the authority above: `patch` could rewrite the unseal key or a root token, so this
+# ServiceAccount's updates of a Secret in ns `openbao` may only set velero.io/exclude-from-backup=true. Every
+# other field the patch could reach must be unchanged: data (stringData is already folded into data here),
+# type, immutable, annotations, finalizers, ownerReferences and every other label, none added or removed.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: openbao-backup-exclusion-label-only
+  labels: { app.kubernetes.io/name: openbao-backup-exclusion }
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    namespaceSelector:
+      matchLabels:
+        kubernetes.io/metadata.name: openbao
+    resourceRules:
+      - apiGroups: [""]
+        apiVersions: ["v1"]
+        operations: ["UPDATE"]
+        resources: ["secrets"]
+  matchConditions:
+    - name: the-labeller-only
+      expression: request.userInfo.username == 'system:serviceaccount:openbao:openbao-backup-exclusion'
+  validations:
+    - expression: >-
+        object.type == oldObject.type &&
+        (has(object.data) ? object.data : {}) == (has(oldObject.data) ? oldObject.data : {}) &&
+        (has(object.immutable) && object.immutable) == (has(oldObject.immutable) && oldObject.immutable) &&
+        (has(object.metadata.annotations) ? object.metadata.annotations : {}) ==
+          (has(oldObject.metadata.annotations) ? oldObject.metadata.annotations : {}) &&
+        (has(object.metadata.finalizers) ? object.metadata.finalizers : []) ==
+          (has(oldObject.metadata.finalizers) ? oldObject.metadata.finalizers : []) &&
+        (has(object.metadata.ownerReferences) ? object.metadata.ownerReferences : []) ==
+          (has(oldObject.metadata.ownerReferences) ? oldObject.metadata.ownerReferences : [])
+      message: the openbao-backup-exclusion ServiceAccount may not change a Secret's data, type, annotations, finalizers or owners
+    - expression: >-
+        has(object.metadata.labels) && 'velero.io/exclude-from-backup' in object.metadata.labels &&
+        object.metadata.labels.all(k, k == 'velero.io/exclude-from-backup'
+          ? object.metadata.labels[k] == 'true'
+          : has(oldObject.metadata.labels) && k in oldObject.metadata.labels &&
+            oldObject.metadata.labels[k] == object.metadata.labels[k]) &&
+        (!has(oldObject.metadata.labels) ||
+          oldObject.metadata.labels.all(k, k == 'velero.io/exclude-from-backup' || k in object.metadata.labels))
+      message: the openbao-backup-exclusion ServiceAccount may only set velero.io/exclude-from-backup=true
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: openbao-backup-exclusion-label-only
+  labels: { app.kubernetes.io/name: openbao-backup-exclusion }
+spec:
+  policyName: openbao-backup-exclusion-label-only
+  validationActions: ["Deny"]

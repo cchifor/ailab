@@ -10,26 +10,26 @@ evaluation_interval: 1m
 
 tests:
   - interval: 1m
-    name: an unlabelled openbao-keys fires after 20 minutes; labelled ones and other Secrets stay silent
+    name: an unlabelled openbao-keys fires after 35 minutes; labelled ones and other Secrets stay silent
     input_series:
       - series: 'kube_secret_info{namespace="openbao", secret="openbao-keys"}'
-        values: "1x40"
+        values: "1x60"
       - series: 'kube_secret_labels{namespace="openbao", secret="openbao-keys"}'
-        values: "1x40"
+        values: "1x60"
       - series: 'kube_secret_info{namespace="openbao", secret="openbao-breakglass-token"}'
-        values: "1x40"
+        values: "1x60"
       - series: 'kube_secret_labels{namespace="openbao", secret="openbao-breakglass-token", label_velero_io_exclude_from_backup="true"}'
-        values: "1x40"
+        values: "1x60"
       # Not root material: never part of the alert, labelled or not.
       - series: 'kube_secret_info{namespace="openbao", secret="openbao-tls"}'
-        values: "1x40"
+        values: "1x60"
       - series: 'kube_secret_labels{namespace="openbao", secret="openbao-tls"}'
-        values: "1x40"
+        values: "1x60"
     alert_rule_test:
-      - eval_time: 19m
+      - eval_time: 34m
         alertname: OpenBaoSecretNotExcludedFromBackup
         exp_alerts: []
-      - eval_time: 21m
+      - eval_time: 36m
         alertname: OpenBaoSecretNotExcludedFromBackup
         exp_alerts:
           - exp_labels:
@@ -40,7 +40,7 @@ tests:
               summary: "openbao/openbao-keys is not labelled velero.io/exclude-from-backup=true"
               description: >-
                 The Secret openbao/openbao-keys holds OpenBao root material (the unseal key or a privileged
-                token), and for 20 minutes it has not carried velero.io/exclude-from-backup=true. The next Velero
+                token), and for 35 minutes it has not carried velero.io/exclude-from-backup=true. The next Velero
                 backup (daily 02:00Z, weekly Sunday 03:00Z) will copy it into the bucket, and the 04:00Z sync into
                 the Drive copy. Check the openbao-backup-exclusion CronJob's Jobs and logs in ns openbao. If
                 kube-state-metrics shows no label_velero_io_exclude_from_backup at all, its metricLabelsAllowlist
@@ -49,17 +49,17 @@ tests:
                 Never print the Secret. See docs/runbooks/openbao-recovery.md.
 
   - interval: 1m
-    name: a re-minted bootstrap token the labeller labels within 5 minutes never fires
+    name: a re-minted bootstrap token the labeller labels within 15 minutes never fires
     input_series:
-      # openbao-init writes the root token at 10m; the next labeller run (5-minute schedule) labels it at 14m.
+      # openbao-init writes the root token at 10m; the next labeller run (15-minute schedule) labels it at 24m.
       - series: 'kube_secret_info{namespace="openbao", secret="openbao-bootstrap-token"}'
-        values: "_x10 1x30"
+        values: "_x10 1x50"
       - series: 'kube_secret_labels{namespace="openbao", secret="openbao-bootstrap-token"}'
-        values: "_x10 1x3 _x27"
+        values: "_x10 1x13 _x37"
       - series: 'kube_secret_labels{namespace="openbao", secret="openbao-bootstrap-token", label_velero_io_exclude_from_backup="true"}'
-        values: "_x14 1x26"
+        values: "_x24 1x36"
     alert_rule_test:
-      - eval_time: 40m
+      - eval_time: 60m
         alertname: OpenBaoSecretNotExcludedFromBackup
         exp_alerts: []
 
@@ -67,16 +67,16 @@ tests:
     name: kube-state-metrics losing the label allowlist reads as missing on every present Secret
     input_series:
       - series: 'kube_secret_info{namespace="openbao", secret="openbao-keys"}'
-        values: "1x30"
+        values: "1x45"
       - series: 'kube_secret_info{namespace="openbao", secret="openbao-operator-provisioner-token"}'
-        values: "1x30"
+        values: "1x45"
       # The allowlist is gone: kube_secret_labels carries no label_* at all, whatever the Secrets carry.
       - series: 'kube_secret_labels{namespace="openbao", secret="openbao-keys"}'
-        values: "1x30"
+        values: "1x45"
       - series: 'kube_secret_labels{namespace="openbao", secret="openbao-operator-provisioner-token"}'
-        values: "1x30"
+        values: "1x45"
     alert_rule_test:
-      - eval_time: 25m
+      - eval_time: 40m
         alertname: OpenBaoSecretNotExcludedFromBackup
         exp_alerts:
           - exp_labels:
@@ -87,7 +87,7 @@ tests:
               summary: "openbao/openbao-keys is not labelled velero.io/exclude-from-backup=true"
               description: >-
                 The Secret openbao/openbao-keys holds OpenBao root material (the unseal key or a privileged
-                token), and for 20 minutes it has not carried velero.io/exclude-from-backup=true. The next Velero
+                token), and for 35 minutes it has not carried velero.io/exclude-from-backup=true. The next Velero
                 backup (daily 02:00Z, weekly Sunday 03:00Z) will copy it into the bucket, and the 04:00Z sync into
                 the Drive copy. Check the openbao-backup-exclusion CronJob's Jobs and logs in ns openbao. If
                 kube-state-metrics shows no label_velero_io_exclude_from_backup at all, its metricLabelsAllowlist
@@ -102,7 +102,7 @@ tests:
               summary: "openbao/openbao-operator-provisioner-token is not labelled velero.io/exclude-from-backup=true"
               description: >-
                 The Secret openbao/openbao-operator-provisioner-token holds OpenBao root material (the unseal key or a privileged
-                token), and for 20 minutes it has not carried velero.io/exclude-from-backup=true. The next Velero
+                token), and for 35 minutes it has not carried velero.io/exclude-from-backup=true. The next Velero
                 backup (daily 02:00Z, weekly Sunday 03:00Z) will copy it into the bucket, and the 04:00Z sync into
                 the Drive copy. Check the openbao-backup-exclusion CronJob's Jobs and logs in ns openbao. If
                 kube-state-metrics shows no label_velero_io_exclude_from_backup at all, its metricLabelsAllowlist
