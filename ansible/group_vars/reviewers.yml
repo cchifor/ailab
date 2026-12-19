@@ -5,8 +5,8 @@
 pr_reviewer_mode: staged
 
 # One reviewed release for both personas. Only staged and packaged consume it.
-pr_reviewer_wheel_url: https://git.chifor.me/cchifor/reviewer/releases/download/v0.2.0/reviewer-0.2.0-py3-none-any.whl
-pr_reviewer_wheel_sha256: b99164a7c294deffa59c7a622692ba1a32b31c4ff0decd6df3f9b266384074ee
+pr_reviewer_wheel_url: https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.0/reviewer-0.3.0-py3-none-any.whl
+pr_reviewer_wheel_sha256: e6b44a19c743d5fec297acc2ed470b1350611c5525089eb47110839be3f50f53
 
 # Shared Forge bounded-review settings. Converge both hosts together after owner review.
 pr_reviewer_chunk_review_repos:

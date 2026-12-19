@@ -771,7 +771,7 @@ Use the same `pr_reviewer_mode` on both hosts. Quote `"off"` in YAML.
 | `packaged` | Stopped and disabled | Enabled and running on 127.0.0.1 port 8478 |
 
 **Prepare while both hosts are still in legacy mode.** The owner-reviewed
-`group_vars/reviewers.yml` pins the private v0.2.0 wheel and SHA-256 for both hosts.
+`group_vars/reviewers.yml` pins the private v0.3.0 wheel and SHA-256 for both hosts.
 The host checks its local wheel first. If the file is missing or fails SHA-256
 verification, a host-local helper reads the packaged bot PAT and downloads over
 HTTPS. The PAT stays on the reviewer. git.chifor.me serves the release download
@@ -818,7 +818,7 @@ ansible "$host" -b -m shell -a '
 **Packaged API tokens (before activation).** The packaged API (status, metrics, pause) accepts
 bearer tokens whose SHA-256 digests are listed in `/etc/reviewer/config.toml`. Generate one read and
 one admin token **on the operator workstation** with the same release, for example in a throwaway
-venv: `python3 -m venv /tmp/rv && /tmp/rv/bin/pip install --no-deps <the v0.2.0 wheel> &&
+venv: `python3 -m venv /tmp/rv && /tmp/rv/bin/pip install --no-deps <the v0.3.0 wheel> &&
 /tmp/rv/bin/reviewer token new --role admin` (it prints the token once and its digest). Never run it
 through `ansible -m shell`, whose output and logs would capture the token. Keep each token in OpenBao
 next to the operator's other credentials, never in git or on the host, and put only the digests in
@@ -846,8 +846,8 @@ verified cache nor the PAT fails its converge with a message pointing here (revi
 running, but that host's later tasks wait for the fix).
 
 ```bash
-sha=b99164a7c294deffa59c7a622692ba1a32b31c4ff0decd6df3f9b266384074ee
-wheel=reviewer-0.2.0-py3-none-any.whl
+sha=e6b44a19c743d5fec297acc2ed470b1350611c5525089eb47110839be3f50f53
+wheel=reviewer-0.3.0-py3-none-any.whl
 echo "$sha  $wheel" | sha256sum -c -          # the local copy; stop on FAILED
 host=reviewer-1  # repeat with reviewer-2
 # The wheel and the helper need Python >= 3.11 (requires-python, hashlib.file_digest).
@@ -996,10 +996,13 @@ Keep credentials out of evidence, shell history, process arguments and logs.
 
 #### Before the window
 
-- Pin the owner-reviewed **0.3.0** wheel and SHA-256 in a separate staged change.
-  Update the pre-seed recipe and pin tests with it. The 0.2.0 example above cannot
-  serve this handoff. Verify the wheel, `reviewer --version`, config validation,
-  both legacy units active and both packaged units stopped and disabled.
+- The **0.3.0** wheel and SHA-256 are pinned above (release
+  [v0.3.0](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.0), tag at
+  `96446338b1d4f4c0210338b6cebd81bee920009c`, built reproducibly with
+  `SOURCE_DATE_EPOCH` set to the commit time). Pre-seed it on both hosts with the
+  recipe above, converge staged, then verify the wheel, `reviewer --version` (0.3.0),
+  config validation, both legacy units active and both packaged units stopped and
+  disabled.
 - Verify OpenBao renders on **both** hosts as above. Check each bot can read
   `cchifor/reviewer` and download the private release even on a cold cache.
   Confirm the actual identities and routes (reviewer-1, claude, reviewer-claude

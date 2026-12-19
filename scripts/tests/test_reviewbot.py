@@ -5050,7 +5050,7 @@ class ReviewerModeTest(unittest.TestCase):
         for host in ("reviewer-1", "reviewer-2"):
             values = reviewer_vars(host)
             self.assertIs(CHECKED_IN_OPENBAO[host], values["pr_reviewer_packaged_secrets_from_openbao"])
-            self.assertEqual("b99164a7c294deffa59c7a622692ba1a32b31c4ff0decd6df3f9b266384074ee",
+            self.assertEqual("e6b44a19c743d5fec297acc2ed470b1350611c5525089eb47110839be3f50f53",
                              values["pr_reviewer_wheel_sha256"])
             self.values.update(values, inventory_hostname=host, pr_reviewer_mode="staged")
             # Staged checks no credential file up front; only a cache miss makes the helper read the PAT.
@@ -5894,9 +5894,9 @@ class ReviewerModeTest(unittest.TestCase):
             self.values.update(reviewer_vars(host))
             self.values["pr_reviewer_venv"] = self.render(self.values["pr_reviewer_venv"])
             self.values["pr_reviewer_credential_files"]["gitea_pat"] = "/run/test/pat"
-            name = "reviewer-0.2.0-py3-none-any.whl"
-            url = "https://git.chifor.me/cchifor/reviewer/releases/download/v0.2.0/" + name
-            digest = "b99164a7c294deffa59c7a622692ba1a32b31c4ff0decd6df3f9b266384074ee"
+            name = "reviewer-0.3.0-py3-none-any.whl"
+            url = "https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.0/" + name
+            digest = "e6b44a19c743d5fec297acc2ed470b1350611c5525089eb47110839be3f50f53"
             argv = [self.render(a) for a in fetch["ansible.builtin.command"]["argv"]]
             self.assertEqual(["/usr/bin/python3", "-I", install["ansible.builtin.copy"]["dest"],
                               "/run/test/pat", url, digest, f"/opt/reviewer/{digest}/{name}"], argv)
