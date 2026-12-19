@@ -5403,7 +5403,8 @@ class ReviewerModeTest(unittest.TestCase):
         imported, = [t for t in self.tasks("tasks/legacy.yml") if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
         self.assertTrue(self.matches(imported["when"]))
         self.assertIn("openbao", imported["tags"])
-        preflight, agent, directory, template, *_ = self.tasks("tasks/openbao.yml")
+        guard, preflight, agent, directory, template, *_ = self.tasks("tasks/openbao.yml")
+        self.assertFalse(self.matches(guard["when"]))
         self.assertFalse(self.matches(preflight["when"]))
         self.assertTrue(self.matches(directory["when"]))
         self.assertEqual("openbao_agent", agent["ansible.builtin.import_role"]["name"])
@@ -5424,6 +5425,36 @@ class ReviewerModeTest(unittest.TestCase):
         self.assertEqual(4, combined.count("template {"))
         self.assertNotIn("codex-auth.ctmpl", self.render(preflight["ansible.builtin.shell"]))
 
+    def test_packaged_approle_required_even_with_only_openbao_tag(self):
+        imports = {t["ansible.builtin.import_tasks"]: t for t in self.block if "ansible.builtin.import_tasks" in t}
+        secrets, agent = imports["secrets.yml"], imports["openbao.yml"]
+        self.assertLess(self.block.index(secrets), self.block.index(agent))
+        stat, load = self.tasks("tasks/secrets.yml")
+        guard, _, bootstrap, *_ = self.tasks("tasks/openbao.yml")
+        self.assertIn("ansible.builtin.import_role", bootstrap)
+        for task in (stat, load, agent):
+            self.assertIn("openbao", task["tags"])
+        host = "reviewer-2"
+        self.values.update(inventory_hostname=host, pr_reviewer_packaged_secrets_from_openbao=True)
+        self.values[stat["register"]] = {"stat": {"exists": True}}
+        for mode in ("legacy", "staged", "packaged"):
+            self.values["pr_reviewer_mode"] = mode
+            for task in (secrets, stat, load, agent, guard):
+                self.assertTrue(self.matches(task.get("when", [])), task["name"])
+        valid = dict(role_id="role", secret_id="dummy")
+        gate = guard["ansible.builtin.assert"]["that"]
+        self.assertFalse(self.matches(gate))
+        self.values["reviewbot_openbao_credentials"] = {"reviewer-1": valid}
+        self.assertFalse(self.matches(gate))
+        for field in valid:
+            for bad in (None, "", "  ", 42):
+                self.values["reviewbot_openbao_credentials"][host] = dict(valid, **{field: bad})
+                self.assertFalse(self.matches(gate))
+            self.values["reviewbot_openbao_credentials"][host].pop(field)
+            self.assertFalse(self.matches(gate))
+        self.values["reviewbot_openbao_credentials"][host] = valid
+        self.assertTrue(self.matches(gate))
+
     def test_packaged_openbao_is_opt_in_on_both_hosts_and_precedes_download(self):
         agent, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
         legacy, = [t for t in self.tasks("tasks/legacy.yml") if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
@@ -5431,7 +5462,7 @@ class ReviewerModeTest(unittest.TestCase):
         self.assertIn("openbao", agent["tags"])
         self.assertLess(self.block.index(agent), self.block.index(prepare))
         tasks = self.tasks("tasks/openbao.yml")
-        preflight, bootstrap, directory, config, backup = tasks[:5]
+        guard, preflight, bootstrap, directory, config, backup = tasks[:6]
         self.assertEqual("openbao_agent", bootstrap["ansible.builtin.import_role"]["name"])
         self.assertTrue(preflight["no_log"])
         self.assertEqual("openbao-agent.hcl.j2", config["ansible.builtin.template"]["src"])
@@ -5444,7 +5475,7 @@ class ReviewerModeTest(unittest.TestCase):
             self.resolve_codex_login()
             self.assertEqual("legacy", self.values["pr_reviewer_mode"])
             self.assertIs(False, self.values["pr_reviewer_packaged_secrets_from_openbao"])
-            for task in (agent, legacy, prepare, preflight, self.activation):
+            for task in (agent, legacy, prepare, guard, preflight, self.activation):
                 self.assertFalse(self.matches(task["when"]), task["name"])
             self.assertNotIn("af/data/reviewers/", self.render(source))
             self.values["pr_reviewer_packaged_secrets_from_openbao"] = True

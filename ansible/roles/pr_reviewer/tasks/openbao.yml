@@ -11,6 +11,21 @@
 # Cluster side: the reviewer-N AppRole + policy (devworker-provision-job.yaml) and the secret-id
 # mint (docs/runbooks/openbao-dev-workers.md (e)) — the pair lands in reviewbot.sops.yaml as
 # reviewbot_openbao_credentials.<inventory_hostname>.{role_id,secret_id}.
+
+- name: Require this host's packaged AppRole before changing the agent
+  ansible.builtin.assert:
+    that:
+      - reviewbot_openbao_credentials is defined
+      - reviewbot_openbao_credentials[inventory_hostname] is defined
+      - reviewbot_openbao_credentials[inventory_hostname].role_id is string
+      - reviewbot_openbao_credentials[inventory_hostname].role_id | trim | length > 0
+      - reviewbot_openbao_credentials[inventory_hostname].secret_id is string
+      - reviewbot_openbao_credentials[inventory_hostname].secret_id | trim | length > 0
+    fail_msg: >-
+      Set nonempty role_id and secret_id for reviewbot_openbao_credentials.{{ inventory_hostname }}
+      in reviewbot.sops.yaml before enabling packaged credentials.
+  when: pr_reviewer_packaged_secrets_from_openbao | bool
+
 # A bad template can take every render down. Before changing a running agent,
 # check all fields with its current policy. A new host has no sink until start.
 - name: Verify the running agent can read this host's packaged credentials
