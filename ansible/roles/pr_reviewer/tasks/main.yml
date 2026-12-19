@@ -1,8 +1,8 @@
 ---
-# The reviewers play runs in lockstep. Finish the stop on both hosts before either
-# publisher can start, including on the scheduled and --tags reviewbot paths.
+# Off and packaged are fleet transitions. Legacy and staging can converge
+# independently, including when a peer is unreachable during unit inspection.
 - name: Select a single publisher
-  any_errors_fatal: true
+  any_errors_fatal: "{{ pr_reviewer_mode in ['off', 'packaged'] }}"
   vars:
     pr_reviewer_stop_units:
       legacy: [reviewer.service]
@@ -15,6 +15,7 @@
         that:
           - pr_reviewer_mode in ['legacy', 'staged', 'off', 'packaged']
           - >-
+            inventory_hostname not in groups.get('reviewers', []) or
             groups.get('reviewers', []) | map('extract', hostvars)
             | map(attribute='pr_reviewer_mode', default='legacy')
             | reject('equalto', pr_reviewer_mode) | list | length == 0
@@ -28,6 +29,31 @@
           - pr_reviewer_wheel_sha256 is match('^[a-f0-9]{64}$')
         fail_msg: Set pr_reviewer_wheel_url and pr_reviewer_wheel_sha256 to the reviewed release.
       when: pr_reviewer_mode in ['staged', 'packaged']
+
+    - name: Require one router seat and reviewed reservations
+      ansible.builtin.assert:
+        that:
+          - pr_reviewer_llm_seats is sequence and pr_reviewer_llm_seats is not mapping
+          - pr_reviewer_llm_seats | length == 1
+          - pr_reviewer_llm_seats[0] is mapping
+          - pr_reviewer_llm_seats[0].router_url is string and pr_reviewer_llm_seats[0].router_url | trim | length > 0
+          - pr_reviewer_llm_seats[0].route is string and pr_reviewer_llm_seats[0].route | trim | length > 0
+          - pr_reviewer_llm_seats[0].models is mapping and pr_reviewer_llm_seats[0].models | length > 0
+          - pr_reviewer_reserved_repos | difference(pr_reviewer_repos) | length == 0
+        fail_msg: >-
+          Configure exactly one pr_reviewer_llm_seats entry with router_url, route and a nonempty models map.
+          Every pr_reviewer_reserved_repos entry must appear in pr_reviewer_repos.
+      when: pr_reviewer_mode in ['staged', 'packaged']
+
+    - name: Require a proven webhook path to the packaged loopback listener
+      ansible.builtin.assert:
+        that:
+          - pr_reviewer_packaged_ingress_ready | bool
+          - pr_reviewer_packaged_webhook_url is match('^https://[a-zA-Z0-9.:-]+/webhook/gitea$')
+        fail_msg: >-
+          Prove the TLS proxy to 127.0.0.1:8478 on each host, then set pr_reviewer_packaged_ingress_ready
+          and the per-host pr_reviewer_packaged_webhook_url (https://<host>/webhook/gitea).
+      when: pr_reviewer_mode == 'packaged'
 
     # No state or enablement request. systemd_service returns systemctl show
     # properties even on a fresh VM where LoadState is not-found.
@@ -46,9 +72,19 @@
             | select('match', '^enabled') | list | length < 2
           - pr_reviewer_units.results | selectattr('status.ActiveState', 'equalto', 'active') | list | length < 2
           - >-
-            (pr_reviewer_mode == 'legacy' and pr_reviewer_units.results[1].status.LoadState == 'not-found')
+            pr_reviewer_mode not in ['off', 'packaged']
             or groups.get('reviewers', []) | difference(ansible_play_batch) | length == 0
         fail_msg: Check both reviewer units and converge the reviewer hosts together.
+
+    - name: Load controller secrets for legacy, OpenBao and the org hook checks
+      ansible.builtin.import_tasks: secrets.yml
+      when: pr_reviewer_mode != 'off'
+
+    - name: Verify packaged org webhook before changing either service
+      ansible.builtin.import_tasks: hooks.yml
+      when:
+        - pr_reviewer_mode == 'packaged'
+        - not ansible_check_mode
 
     - name: Prepare the packaged reviewer without starting it
       ansible.builtin.import_tasks: packaged.yml
@@ -74,7 +110,7 @@
         daemon_reload: false
       register: pr_reviewer_stopped
       failed_when: >-
-        pr_reviewer_stopped.status.ActiveState != 'inactive' or
+        pr_reviewer_stopped.status.ActiveState not in ['inactive', 'failed'] or
         (pr_reviewer_stopped.status.LoadState != 'not-found' and
          pr_reviewer_stopped.status.UnitFileState != 'disabled')
       loop: "{{ pr_reviewer_stop_units[pr_reviewer_mode] }}"
@@ -89,9 +125,17 @@
     name: reviewer.service
     enabled: true
     state: >-
-      {{ 'restarted' if pr_reviewer_install.changed or pr_reviewer_config.changed or pr_reviewer_unit.changed
-         else 'started' }}
+      {{ 'restarted' if pr_reviewer_pending.stat.exists else 'started' }}
     daemon_reload: true
   when:
     - not ansible_check_mode
     - pr_reviewer_mode == 'packaged'
+
+- name: Clear the pending restart only after successful activation
+  ansible.builtin.file:
+    path: /etc/reviewer/restart-pending
+    state: absent
+  when:
+    - not ansible_check_mode
+    - pr_reviewer_mode == 'packaged'
+    - pr_reviewer_pending.stat.exists

@@ -19,9 +19,9 @@ url = {{ pr_reviewer_gitea_url | to_json }}
 username = {{ pr_reviewer_bots[pr_reviewer_persona].login | to_json }}
 token_file = "/run/credentials/reviewer.service/gitea_pat"
 webhook_secret_file = "/run/credentials/reviewer.service/webhook_secret"
-coord_repo = {{ (pr_reviewer_coord_owner ~ '/reviewer-coord') | to_json }}
+coord_repo = {{ pr_reviewer_coord_repo | to_json }}
 coord_ref = "main"
-reserved_repos = ["cchifor/forge"]
+reserved_repos = {{ pr_reviewer_reserved_repos | to_json }}
 reserved_login_prefixes = ["reviewer-"]
 required_merge_personas = {{ pr_reviewer_merge_personas | to_json }}
 {% for kind, bot in pr_reviewer_bots.items() %}

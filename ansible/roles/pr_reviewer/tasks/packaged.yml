@@ -52,13 +52,39 @@
     cmd: "/usr/bin/python3 -m venv {{ pr_reviewer_venv }}"
     creates: "{{ pr_reviewer_venv }}/bin/pip"
 
+# Record intent BEFORE writing any artifact a running process would need to
+# reload. A failed peer or an interrupted controller cannot lose the restart.
+- name: Check whether this release needs installing
+  ansible.builtin.stat:
+    path: "{{ pr_reviewer_venv }}/bin/reviewer"
+  register: pr_reviewer_binary
+
+- name: Preview packaged configuration and unit changes
+  ansible.builtin.template:
+    src: "{{ item.src }}"
+    dest: "{{ item.dest }}"
+    mode: "{{ item.mode }}"
+  check_mode: true
+  loop:
+    - { src: config.toml.j2, dest: /etc/reviewer/config.toml, mode: "0640" }
+    - { src: reviewer.service.j2, dest: /etc/systemd/system/reviewer.service, mode: "0644" }
+  register: pr_reviewer_preview
+
+- name: Persist the pending restart before installing changes
+  ansible.builtin.copy:
+    content: "pending\n"
+    dest: /etc/reviewer/restart-pending
+    owner: root
+    group: root
+    mode: "0600"
+  when: not pr_reviewer_binary.stat.exists or pr_reviewer_preview.changed
+
 - name: Install only the verified wheel
   ansible.builtin.command:
     cmd: >-
       {{ pr_reviewer_venv }}/bin/python -m pip install --no-index --no-deps
       {{ pr_reviewer_venv }}/{{ pr_reviewer_wheel_url | basename }}
     creates: "{{ pr_reviewer_venv }}/bin/reviewer"
-  register: pr_reviewer_install
 
 - name: Validate and install reviewer configuration
   ansible.builtin.template:
@@ -70,7 +96,19 @@
     validate: >-
       {{ pr_reviewer_venv }}/bin/python -I -c
       'import sys; from reviewer.config import load; load(sys.argv[1])' %s
-  register: pr_reviewer_config
+
+# template.validate only runs for changed TOML. A new wheel can change
+# the accepted schema even when the configuration is byte-identical.
+- name: Validate installed configuration with the selected release
+  ansible.builtin.command:
+    argv:
+      - "{{ pr_reviewer_venv }}/bin/python"
+      - -I
+      - -c
+      - "import sys; from reviewer.config import load; load(sys.argv[1])"
+      - /etc/reviewer/config.toml
+  changed_when: false
+  when: not ansible_check_mode
 
 - name: Install the packaged reviewer unit
   ansible.builtin.template:
@@ -79,4 +117,9 @@
     owner: root
     group: root
     mode: "0644"
-  register: pr_reviewer_unit
+
+- name: Check for a pending restart including interrupted upgrades
+  ansible.builtin.stat:
+    path: /etc/reviewer/restart-pending
+  register: pr_reviewer_pending
+  when: pr_reviewer_mode == 'packaged'

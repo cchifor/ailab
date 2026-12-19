@@ -780,24 +780,45 @@ ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=staged \
 ansible reviewers -b -m command -a 'systemctl show -p Id,UnitFileState,ActiveState reviewbot.service reviewer.service'
 ```
 
-Check both recaps and confirm only reviewbot is enabled and active. The role validates
-`/etc/reviewer/config.toml` with the wheel in `/opt/reviewer/<sha256>`. Never start a second
-publisher as a test. The next scheduled run uses the settings on main. Keep persistent
-pins and mode together in the owner-reviewed `group_vars/reviewers.yml`.
+Check both recaps and confirm only reviewbot is enabled and active. Each staged or
+packaged converge validates `/etc/reviewer/config.toml` with the selected wheel in
+`/opt/reviewer/<sha256>`, even after a wheel-only upgrade. Each host needs one router
+seat with `router_url`, `route` and a nonempty `models` map. Never start a second publisher
+as a test. The next scheduled run uses the settings on main. Keep persistent pins and
+mode together in the owner-reviewed `group_vars/reviewers.yml`.
+
+Legacy and staged can converge one host at a time. Both `off` and `packaged` require
+every reviewer in the same batch. After an interrupted upgrade, rerun the play with
+the intended settings. Leave `/etc/reviewer/restart-pending` in place. It persists
+through staging and clears when systemd successfully activates the packaged service.
 
 **Keep production on legacy or staged.** Packaged mode reserves `cchifor/forge` and stops
 its legacy worker. It cannot provide Forge chunk reviews. Before a separate owner-approved
 handoff, provision the per-host OpenBao files in place of the reviewbot paths in
 `pr_reviewer_credential_files`, verify both identities and the v2 policy on
 `chifor/reviewer-coord` main (owner `chifor`, automerge off), and reconcile outstanding work.
-Systemd reads the credential files on service start. Restart after rotation.
+The private `pr_reviewer_coord_repo` stays outside org automation. Every entry in
+`pr_reviewer_reserved_repos` must also appear in `pr_reviewer_repos`. Systemd reads the
+credential files on service start. Restart after rotation.
+
+**Webhook prerequisite for packaged mode**
+
+The role leaves `pr_reviewer_packaged_ingress_ready` false and provisions no proxy.
+First configure a TLS proxy on each host that forwards Gitea's `POST /webhook/gitea`
+to `127.0.0.1:8478` with the body and signature intact. Restrict access to Gitea,
+verify the path, and set each host's `pr_reviewer_packaged_webhook_url` to its exact
+`https://<host>/webhook/gitea` URL. Set the readiness flag true only after verification.
+Before stopping reviewbot the controller checks the org for an active hook at that
+URL with all four required pull-request events. The legacy hook opt-out does not
+apply. Verify signed delivery after activation.
 
 **Roll back staging** with `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=legacy`
 and repeat the status check. Restore legacy in the scheduled inventory too. Installed files
 stay in place. If packaged ever ran, suspend scheduled convergence, freeze hooks, drain
-both hosts and converge `off` first. If both units are enabled the role refuses the mixed
-state. Stop and disable both manually after draining. Reconcile pending publications and
-merge results with the legacy queues before restoring legacy service and hooks.
+both hosts and converge `off` first. A disabled unit in `failed` state counts as stopped.
+If both units are enabled the role refuses the mixed state. Stop and disable both
+manually after draining. Reconcile pending publications and merge results with the
+legacy queues before restoring legacy service and hooks.
 
 ### Seats: the codex persona holds several subscriptions
 

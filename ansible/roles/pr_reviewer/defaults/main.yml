@@ -10,7 +10,13 @@ pr_reviewer_mode: legacy
 pr_reviewer_wheel_url: ""
 pr_reviewer_wheel_sha256: ""
 pr_reviewer_venv: "/opt/reviewer/{{ pr_reviewer_wheel_sha256 }}"
-pr_reviewer_coord_owner: chifor
+# The private coordination repo belongs to the owner, outside org hooks and automation.
+pr_reviewer_coord_repo: chifor/reviewer-coord
+# Reserved repos belong to the reviewed org. Forge still needs its legacy chunk protocol.
+pr_reviewer_reserved_repos: [cchifor/forge]
+# Set per host only after proving the TLS proxy forwards Gitea to 127.0.0.1:8478.
+pr_reviewer_packaged_ingress_ready: false
+pr_reviewer_packaged_webhook_url: ""
 pr_reviewer_bots:
   claude: { login: reviewer-claude, user_id: 47 }
   codex: { login: reviewer-codex, user_id: 48 }
@@ -485,7 +491,8 @@ pr_reviewer_allow_cidr: "{{ lan_cidr | default('192.168.0.0/24') }}"
 # Fail the play when the Gitea org-webhook configuration cannot be READ or is wrong.
 # On by default: an unverifiable delivery path is the precise condition that let reviews die
 # unnoticed for 7 days (2026-09-01..08). Set false only to accept that blind spot knowingly.
-# Governs BOTH assertions -- the readable-check and the config-check. It has to: an opt-out
+# Legacy only. Packaged cutover always requires a readable, active hook.
+# Governs BOTH legacy assertions -- the readable-check and the config-check. It has to: an opt-out
 # that silenced only the first would still fail the play on a wrong hook, which is not what
 # "accept the blind spot" means to anyone reading this line.
 pr_reviewer_assert_hook_config: true
