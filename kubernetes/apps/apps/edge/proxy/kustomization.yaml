@@ -23,3 +23,18 @@ configMapGenerator:
       - site-specpulse-ai.caddy
       - cert-reloader.sh
       - cert-probe.sh
+
+# Recovery for #2491, tracked in #2492. This forces edge-maintenance data
+# to {} regardless of maintenance.yaml. Both switches stay disabled here.
+# By 2026-12-19 12:00 UTC, clear the source keys and remove this patch
+# and its test block together. Never revert recovery to enable a switch.
+patches:
+  - target:
+      version: v1
+      kind: ConfigMap
+      name: edge-maintenance
+      namespace: edge
+    patch: |-
+      - op: add
+        path: /data
+        value: {}

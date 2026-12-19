@@ -1710,6 +1710,29 @@ class AvailabilityTests(unittest.TestCase):
                 ds, = [d for d in resources if d["kind"] == "DaemonSet"]
                 return ds["spec"]["template"], cm.get("data") or {}
 
+            # The temporary recovery override must force both keys off even if
+            # the enabling change lands first. Test the actual tree before
+            # exercising the normal toggle in a copy without the override.
+            overlay = tree / "kustomization.yaml"
+            config = yaml.safe_load(overlay.read_text())
+            self.assertEqual(len(config.get("patches", [])), 1,
+                             "temporary recovery for #2491: remove this test block together with the patch")
+            patch, = config.pop("patches")
+            self.assertEqual(set(patch), {"target", "patch"})
+            self.assertEqual(patch["target"], {
+                "version": "v1", "kind": "ConfigMap", "name": "edge-maintenance", "namespace": "edge",
+            })
+            self.assertEqual(yaml.safe_load(patch["patch"]), [{"op": "add", "path": "/data", "value": {}}])
+            template, actual = build()
+            self.assertEqual(actual, {})
+            marker = tree / "maintenance.yaml"
+            enabled = {"specpulse-ai": "", "specpulse-ai-auth": ""}
+            marker.write_text(yaml.safe_dump({**target, "data": enabled}))
+            self.assertEqual(build(), (template, {}))
+            overlay.write_text(yaml.safe_dump(config))
+            self.assertEqual(build(), (template, enabled))
+            marker.write_text(yaml.safe_dump(target))
+
             before, keys = build()
             target["data"] = {} if keys else {"specpulse-ai": ""}
             (tree / "maintenance.yaml").write_text(yaml.safe_dump(target))
