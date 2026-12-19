@@ -2,7 +2,10 @@
 
 **Legacy only.** The [full reviewer cutover](dev-workers.md#full-reviewer-cutover)
 retires this chunk lane on both hosts, including Forge. Packaged reviewer 0.3.0
-uses `multipart_repos` in coordination `policy.json` for large PRs. Keep these
+enables large PRs for all repos via `multipart_default: true` in coordination
+`policy.json`. Only Forge uses strict raw-diff mode via
+`multipart_strict_repos: ["cchifor/forge"]`. Both hosts must run 0.3.0
+before writing either key because older readers reject them. Keep these
 instructions for legacy operations and reinstall. Never use legacy chunk
 receipts or ready comments as packaged approvals.
 

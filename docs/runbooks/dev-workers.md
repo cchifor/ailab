@@ -1008,16 +1008,31 @@ Keep credentials out of evidence, shell history, process arguments and logs.
   separate publisher and all agent grants.
 - Use `reviewer token new --role read` and `reviewer token new --role admin`
   through the protected operator workflow. Store the bearers separately. Set
-  `pr_reviewer_api_read_sha256` and `pr_reviewer_api_admin_sha256` to their distinct
-  lowercase 64-hex digests in the reviewed window inventory. Replace every draft
-  placeholder. Only packaged mode renders these into `[[api.tokens]]`.
+  `pr_reviewer_api_tokens` in the reviewed window inventory to a list of
+  `{name, role, sha256}` entries with unique names and distinct 64-hex digests.
+  Include at least one read and one admin role. Replace every draft placeholder.
+  Staging checks the shape of any populated list. Only packaged mode renders
+  `[[api.tokens]]` and requires both roles.
 - Verify private `chifor/reviewer-coord` outside org automation, owner-only
   `main` (including merge and force push), only the two bots as write collaborators,
-  no hooks, automation or tag restriction. Read back the same root `policy.json`
-  as owner and both bots. Record its commit, digest and epoch. Require v2,
-  `automerge=false`, `multipart_repos=["cchifor/forge"]`, both required kinds,
-  the full existing author, guard and owner-path rules and the reserved login
-  prefix `reviewer-`. Validate with 0.3.0. Keep the epoch stable.
+  no hooks, automation or tag restriction.
+- **Both hosts must run reviewer 0.3.0 before the owner writes either new key**
+  to coordination `policy.json`. Older readers reject them. Run the pinned CLI on
+  each staged host and verify its version and policy read with the old policy
+  first. Keep both packaged daemons stopped until activation. Then enable large
+  PR review for **all** repositories in the v2 policy with these JSON fields.
+
+  ```json
+  {
+    "multipart_default": true,
+    "multipart_strict_repos": ["cchifor/forge"]
+  }
+  ```
+
+  Only Forge uses strict raw-diff mode. Preserve `automerge=false`, both required
+  kinds, all author, guard and owner-path rules, the reserved login prefix
+  `reviewer-` and the epoch. Read back the same root policy as owner and both
+  bots. Validate on both 0.3.0 installations and record commit, digest and epoch.
 - Use the **webhook prerequisite** above. Record both old hook IDs and URLs from
   Gitea, prepare two separate inactive signed packaged hooks, prove TLS and set
   readiness and exact URLs per host. The package can poll, but this role requires
@@ -1171,13 +1186,16 @@ Use the release's `docs/operations.md` export and recovery rules.
    seats, no fences, held rights or unanswered calls. Verify anonymous status
    and read-token administration are denied. Pause stops new claims and merge
    attempts. Let in-flight calls finish. Check authenticated metrics and alerts.
-3. Allow two controlled fresh PRs labelled `no-automerge`, one ordinary and one
-   large multi-file `cchifor/forge` PR that actually requires multiple parts.
-   Require real model work by **each kind on each PR**, complete part coverage
-   and a final verdict on Forge, exactly one submitted final review per kind
-   on each head and no merge. Check the authenticated markers, full head, base
-   and coordination records. Confirm no duplicate calls or posts on redelivery
-   and subsequent successful sweeps. Investigate any extra verdict or missing part.
+3. Open three controlled fresh PRs labelled `no-automerge`. Use a small ordinary
+   PR, a **large PR in an ordinary repository** exercising default multipart
+   mode and a **large `cchifor/forge` PR** exercising strict raw-diff mode.
+   Require multiple parts on both large PRs. Verify the selected mode and full
+   part coverage for each kind in the logs and coordination records. Check
+   strict coverage against the raw Forge diff. Require real model work by
+   **each kind on every PR**, exactly one submitted final review per kind on
+   each head and no merge. Check authenticated markers, full heads and bases.
+   Confirm no duplicate calls or posts on redelivery and subsequent successful
+   sweeps. Investigate any extra verdict, wrong mode or missing part.
 4. **Audit every open PR again before enabling merges.** Re-read both bot histories,
    original and current base, head, complete diff including both rename sides,
    author grants, labels, guarded paths, current clean pair, independent current
