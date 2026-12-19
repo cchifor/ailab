@@ -30,6 +30,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import tarfile
 import tempfile
 import threading
 import time as real_time
@@ -5404,8 +5405,8 @@ class ReviewerModeTest(unittest.TestCase):
         with tempfile.TemporaryDirectory() as tmp:
             root = pathlib.Path(tmp)
 
-            def run(digest=True, ok=True):
-                argv = command["argv"] if digest else command["argv"][:-1]
+            def run(*args, ok=True):
+                argv = command["argv"][:3] + list(args)
                 result = _SUBPROCESS_RUN_AT_IMPORT(argv, input=source, cwd=root, capture_output=True, timeout=10)
                 self.assertEqual(ok, result.returncode == 0, result.stderr)
                 self.assertNotIn(b"Traceback", result.stderr)
@@ -5413,7 +5414,7 @@ class ReviewerModeTest(unittest.TestCase):
 
             units = root / "etc/systemd/system"
             units.mkdir(parents=True)
-            self.assertEqual(b"absent\n", run())
+            run(ok=False)
             lib = root / "usr/local/lib/reviewbot"
             required = [lib / name for name in ("reviewbot.py", "review_chunks.py", "review_chunk_adapter.py")]
             required += [root / "etc/reviewbot/config.json", units / "reviewbot.service"]
@@ -5423,34 +5424,39 @@ class ReviewerModeTest(unittest.TestCase):
             for path in required + extras + [units / "reviewer.service", root / "etc/reviewbot/pat"]:
                 path.parent.mkdir(parents=True, exist_ok=True)
                 path.write_bytes(b"fixture")
-            manifest = run(digest=False)
+            manifest = run()
             entries = json.loads(manifest)
             self.assertEqual({str(p.relative_to(root)) for p in required + extras},
-                             {name for name, value in entries.items() if value is not None})
-            digest = hashlib.sha256(manifest).hexdigest().encode() + b"\n"
-            self.assertEqual(digest, run())
+                             {name for name, value in entries.items() if value["type"] == "file"})
+            self.assertEqual({"type": "file", "mode": required[0].stat().st_mode & 0o7777,
+                              "uid": os.getuid(), "gid": os.getgid(), "sha256": hashlib.sha256(b"fixture").hexdigest()},
+                             entries["usr/local/lib/reviewbot/reviewbot.py"])
+            self.assertEqual("directory", entries["etc/reviewbot"]["type"])
+            with tarfile.open(root / "files.tar", "w") as archive:
+                for name in entries:
+                    archive.add(root / name, arcname=name, recursive=False)
+            self.assertEqual(manifest, run("--tar", "files.tar"))
             large = b"x" * (1024 * 1024) + b"tail"
             required[0].write_bytes(large)
             self.assertEqual(hashlib.sha256(large).hexdigest(),
-                             json.loads(run(digest=False))[str(required[0].relative_to(root))])
+                             json.loads(run())[str(required[0].relative_to(root))]["sha256"])
             required[0].write_bytes(b"fixture")
             for path in required + extras:
                 with self.subTest(path=path.name):
                     path.write_bytes(b"changed")
-                    self.assertNotEqual(digest, run())
+                    self.assertNotEqual(manifest, run())
                     path.unlink()
                     if path in required:
-                        self.assertEqual(b"partial\n", run())
-                        run(digest=False, ok=False)
+                        run(ok=False)
                     else:
-                        self.assertNotEqual(digest, run())
+                        self.assertNotEqual(manifest, run())
                     path.symlink_to(units / "reviewer.service")
                     run(ok=False)
                     path.unlink()
                     path.write_bytes(b"fixture")
-            self.assertEqual(digest, run())
+            self.assertEqual(manifest, run())
             (units / "reviewbot-new.timer").write_bytes(b"fixture")
-            self.assertNotEqual(digest, run())
+            self.assertNotEqual(manifest, run())
 
     def test_removal_archive_barrier_and_repeat_convergence(self):
         tasks = self.tasks("tasks/remove-legacy.yml")
@@ -5469,12 +5475,18 @@ class ReviewerModeTest(unittest.TestCase):
 
         digest = hashlib.sha256(b"frozen").hexdigest()
         manifest = hashlib.sha256(b"files").hexdigest()
+        content = f"{digest}:{manifest}"
+        progress = content + "\nfiles"
+
+        def report(status):
+            return {"stdout": json.dumps({"status": status, "progress": progress})}
+
         hosts = self.values["pr_reviewer_expected_hosts"]
         regular = dict(exists=True, isreg=True, size=123, checksum=digest)
         missing = dict(exists=False)
         self.values.update(groups={"reviewers": hosts}, ansible_play_batch=hosts,
                            pr_reviewer_legacy_archive_sha256=digest, pr_reviewer_legacy_db={"stat": regular},
-                           pr_reviewer_legacy_manifest_sha256=manifest, pr_reviewer_legacy_manifest={"stdout": manifest},
+                           pr_reviewer_legacy_manifest_sha256=manifest, pr_reviewer_legacy_manifest=report("verified"),
                            pr_reviewer_legacy_dir={"stat": dict(exists=True, isdir=True)},
                            pr_reviewer_legacy_progress={"stat": missing},
                            pr_reviewer_legacy_receipt={"stat": missing})
@@ -5484,16 +5496,19 @@ class ReviewerModeTest(unittest.TestCase):
             self.assertFalse(self.matches(gate))
         with mock.patch.dict(self.values, pr_reviewer_legacy_dir={"stat": dict(exists=True, isdir=False)}):
             self.assertFalse(self.matches(gate))
-        content = f"{digest}:{manifest}"
-        previous = dict(exists=True, isreg=True, uid=0, mode="0600", checksum=hashlib.sha256(content.encode()).hexdigest())
-        for key, task in (("pr_reviewer_legacy_progress", tasks[tasks.index(check) + 1]),
-                          ("pr_reviewer_legacy_receipt", tasks[-3])):
+
+        def record(body):
+            return dict(exists=True, isreg=True, uid=0, mode="0600", checksum=hashlib.sha256(body.encode()).hexdigest())
+
+        for key, task, body in (("pr_reviewer_legacy_progress", tasks[tasks.index(check) + 1], progress),
+                                ("pr_reviewer_legacy_receipt", tasks[-3], content)):
+            previous = record(body)
             marker = task["ansible.builtin.copy"]
             self.assertEqual(stats[key]["path"], marker["dest"])
             self.assertEqual("sha256", stats[key]["checksum_algorithm"])
-            self.assertEqual(("root", "0600", content),
+            self.assertEqual(("root", "0600", body),
                              (marker["owner"], marker["mode"], self.render(marker["content"])))
-            with mock.patch.dict(self.values, pr_reviewer_legacy_manifest={"stdout": "absent"},
+            with mock.patch.dict(self.values, pr_reviewer_legacy_manifest=report("absent"),
                                  **{key: {"stat": previous}}):
                 self.assertTrue(self.matches(gate), "a matching record permits finishing leftover state")
                 for bad in (dict(previous, checksum="a" * 64), dict(previous, uid=1),
@@ -5504,20 +5519,20 @@ class ReviewerModeTest(unittest.TestCase):
                 for bad in (dict(regular, checksum="a" * 64), dict(regular, size=0), dict(regular, isreg=False), missing):
                     self.values["pr_reviewer_legacy_db"] = {"stat": bad}
                     self.assertFalse(self.matches(gate))
-        for wrong in ("partial", "absent", "a" * 64, ""):
-            with mock.patch.dict(self.values, pr_reviewer_legacy_manifest={"stdout": wrong}):
+        for wrong in ("partial", "resuming", "absent", "a" * 64, ""):
+            with mock.patch.dict(self.values, pr_reviewer_legacy_manifest=report(wrong)):
                 self.assertFalse(self.matches(gate))
-                self.values["pr_reviewer_legacy_progress"] = {"stat": previous}
-                self.assertEqual(wrong in ("partial", "absent"), self.matches(gate))
-            with mock.patch.dict(self.values, pr_reviewer_legacy_manifest={"stdout": wrong},
+                self.values["pr_reviewer_legacy_progress"] = {"stat": record(progress)}
+                self.assertEqual(wrong in ("resuming", "absent"), self.matches(gate))
+            with mock.patch.dict(self.values, pr_reviewer_legacy_manifest=report(wrong),
                                  pr_reviewer_legacy_receipt={"stat": previous}):
                 self.assertEqual(wrong == "absent", self.matches(gate))
-        for record in (missing, previous):
-            self.values["pr_reviewer_legacy_receipt"]["stat"] = record
+        for receipt in (missing, previous):
+            self.values["pr_reviewer_legacy_receipt"]["stat"] = receipt
             with mock.patch.dict(self.values, pr_reviewer_legacy_dir={"stat": missing}):
                 self.assertFalse(self.matches(gate), "a receipt cannot authorize deletion of reappearing files")
-                with mock.patch.dict(self.values, pr_reviewer_legacy_manifest={"stdout": "absent"}):
-                    self.assertEqual(record == previous, self.matches(gate))
+                with mock.patch.dict(self.values, pr_reviewer_legacy_manifest=report("absent")):
+                    self.assertEqual(receipt == previous, self.matches(gate))
                     self.assertFalse(self.matches(tasks[-2]["when"]))
                     for key in ("pr_reviewer_legacy_archive_sha256", "pr_reviewer_legacy_manifest_sha256"):
                         with mock.patch.dict(self.values, {key: "a" * 64}):
@@ -5540,7 +5555,7 @@ class ReviewerModeTest(unittest.TestCase):
                                  "/usr/local/lib/reviewbot/review_chunks.py", "/usr/local/lib/reviewbot/review_chunk_adapter.py"],
                                 b"fixture")
 
-        def manifest(files):
+        def manifest(files, *, escrow=False, mode=None):
             with tempfile.TemporaryDirectory() as tmp:
                 root = pathlib.Path(tmp)
                 (root / units.lstrip("/")).mkdir(parents=True)
@@ -5548,11 +5563,15 @@ class ReviewerModeTest(unittest.TestCase):
                     dest = root / path.lstrip("/")
                     dest.parent.mkdir(parents=True, exist_ok=True)
                     dest.write_bytes(data)
-                return _SUBPROCESS_RUN_AT_IMPORT(command["argv"], input=source, cwd=root, capture_output=True,
-                                                 timeout=10, check=True).stdout.decode().strip()
+                if mode is not None:
+                    (root / "etc/reviewbot/config.json").chmod(mode)
+                argv = command["argv"][:3] if escrow else [self.render(arg) for arg in command["argv"]]
+                return _SUBPROCESS_RUN_AT_IMPORT(argv, input=source, cwd=root, capture_output=True,
+                                                 timeout=10, check=True).stdout
 
         archive = hashlib.sha256(initial[db]).hexdigest()
-        digest = manifest(initial)
+        original = manifest(initial, escrow=True)
+        digest = hashlib.sha256(original).hexdigest()
         self.values.update(groups={"reviewers": hosts}, ansible_play_batch=hosts,
                            pr_reviewer_legacy_archive_sha256=archive, pr_reviewer_legacy_manifest_sha256=digest)
 
@@ -5592,6 +5611,18 @@ class ReviewerModeTest(unittest.TestCase):
         files = initial.copy()
         for step in converge(files):
             with self.subTest(interrupted_after=step), mock.patch.dict(self.values):
+                if step == units + "reviewbot.service":
+                    progress = "/var/lib/reviewbot-removing.sha256"
+                    self.assertEqual(f"{archive}:{digest}\n".encode() + original.rstrip(), files[progress])
+                    for path, data in (("/etc/reviewbot/config.json", b"modified"),
+                                       (units + "reviewbot-new.timer", b"added"),
+                                       (units + "reviewbot.service.d/.new", b"added"),
+                                       ("/usr/local/lib/reviewbot/new.py", b"added"),
+                                       (progress, files[progress].replace(b'"uid": ', b'"uid": 1'))):
+                        with self.subTest(drift=path), self.assertRaises(subprocess.CalledProcessError):
+                            list(converge({**files, path: data}))
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        manifest(files, mode=0o700)
                 resumed = files.copy()
                 list(converge(resumed))
                 self.assertEqual({"/var/lib/reviewbot-removed.sha256": f"{archive}:{digest}".encode()}, resumed)

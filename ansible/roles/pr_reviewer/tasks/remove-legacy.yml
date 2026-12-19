@@ -54,9 +54,15 @@
     checksum_algorithm: sha256
   register: pr_reviewer_legacy_receipt
 
-- name: Hash the deployed legacy file manifest on this host
+- name: Verify the full deployment or every survivor against the pinned file manifest
   ansible.builtin.command:
-    argv: [/usr/bin/python3, -I, '-', --digest]
+    argv:
+      - /usr/bin/python3
+      - -I
+      - '-'
+      - --check
+      - "{{ pr_reviewer_legacy_archive_sha256 }}"
+      - "{{ pr_reviewer_legacy_manifest_sha256 }}"
     chdir: /
     stdin: "{{ lookup('ansible.builtin.file', role_path ~ '/files/legacy-manifest.py') }}"
   register: pr_reviewer_legacy_manifest
@@ -78,32 +84,35 @@
         (pr_reviewer_legacy_progress.stat.isreg and pr_reviewer_legacy_progress.stat.uid == 0 and
          pr_reviewer_legacy_progress.stat.mode == '0600' and
          pr_reviewer_legacy_progress.stat.checksum ==
-         (pr_reviewer_legacy_archive_sha256 ~ ':' ~ pr_reviewer_legacy_manifest_sha256) | hash('sha256'))
+         (pr_reviewer_legacy_manifest.stdout | from_json).progress | hash('sha256'))
       - >-
         not pr_reviewer_legacy_receipt.stat.exists or
         (pr_reviewer_legacy_receipt.stat.isreg and pr_reviewer_legacy_receipt.stat.uid == 0 and
          pr_reviewer_legacy_receipt.stat.mode == '0600' and
          pr_reviewer_legacy_receipt.stat.checksum ==
          (pr_reviewer_legacy_archive_sha256 ~ ':' ~ pr_reviewer_legacy_manifest_sha256) | hash('sha256')
-         and pr_reviewer_legacy_manifest.stdout == 'absent')
+         and (pr_reviewer_legacy_manifest.stdout | from_json).status == 'absent')
       - >-
         pr_reviewer_legacy_receipt.stat.exists or
         (pr_reviewer_legacy_dir.stat.exists and
-         (pr_reviewer_legacy_manifest.stdout == pr_reviewer_legacy_manifest_sha256 or
+         ((pr_reviewer_legacy_manifest.stdout | from_json).status == 'verified' or
           (pr_reviewer_legacy_progress.stat.exists and
-           pr_reviewer_legacy_manifest.stdout in ['partial', 'absent'])))
+           (pr_reviewer_legacy_manifest.stdout | from_json).status in ['resuming', 'absent'])))
     fail_msg: >-
       Keep both hosts frozen. Compare the database, deployed files and removal
       records with workstation escrow before retrying the full fleet.
 
-- name: Bind removal in progress to both verified digests before any deletion
+- name: Save the complete verified manifest once before any deletion
   ansible.builtin.copy:
-    content: "{{ pr_reviewer_legacy_archive_sha256 }}:{{ pr_reviewer_legacy_manifest_sha256 }}"
+    content: "{{ (pr_reviewer_legacy_manifest.stdout | from_json).progress }}"
     dest: /var/lib/reviewbot-removing.sha256
     owner: root
     group: root
     mode: "0600"
-  when: pr_reviewer_legacy_dir.stat.exists
+  when:
+    - pr_reviewer_legacy_dir.stat.exists
+    - not pr_reviewer_legacy_progress.stat.exists
+    - not pr_reviewer_legacy_receipt.stat.exists
 
 - name: Close the legacy webhook port
   community.general.ufw:
@@ -113,8 +122,6 @@
     to_port: "{{ pr_reviewer_port }}"
     proto: tcp
 
-# Remove required files before optional overrides. Every interrupted prefix
-# then yields the original manifest, "partial" or "absent", never a new digest.
 - name: Remove the legacy service, helpers, credentials and stale metrics
   ansible.builtin.file:
     path: "{{ item }}"

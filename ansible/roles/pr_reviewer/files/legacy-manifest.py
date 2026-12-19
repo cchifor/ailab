@@ -1,9 +1,11 @@
-"""Fingerprint the legacy deployment relative to / or an extracted escrow tree."""
+"""Fingerprint a legacy deployment or verify its survivors against frozen escrow."""
+import argparse
 import hashlib
 import json
 import re
 import stat
 import sys
+import tarfile
 from pathlib import Path
 
 
@@ -11,69 +13,116 @@ LIB = Path("usr/local/lib/reviewbot")
 CONFIG = Path("etc/reviewbot")
 UNITS = Path("etc/systemd/system")
 SERVICE = UNITS / "reviewbot.service"
+PROGRESS = Path("var/lib/reviewbot-removing.sha256")
 REQUIRED = (LIB / "reviewbot.py", LIB / "review_chunks.py", LIB / "review_chunk_adapter.py",
             CONFIG / "config.json", SERVICE)
 
 
-class PartialDeployment(Exception):
-    """Some required files are gone, but the deployment is not absent."""
+def entry(mode, uid, gid, stream=None):
+    value = {"type": "directory", "mode": stat.S_IMODE(mode), "uid": uid, "gid": gid, "sha256": None}
+    if stream is not None:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+            digest.update(chunk)
+        value.update(type="file", sha256=digest.hexdigest())
+    return value
 
 
 def record(path, entries, *, directory=False):
-    mode = path.lstat().st_mode
-    if directory and stat.S_ISDIR(mode):
-        entries[str(path)] = None
+    info = path.lstat()
+    if directory and stat.S_ISDIR(info.st_mode):
+        entries[str(path)] = entry(info.st_mode, info.st_uid, info.st_gid)
         for child in path.iterdir():
+            if path == CONFIG:
+                if child.name in ("pat", "webhook-secret", "router-key"):
+                    continue  # never include separate credentials in workstation escrow
+                if child.name not in ("config.json", "inhibit", "posting-disabled"):
+                    raise SystemExit(f"Unexpected legacy config entry: {child}")
             record(child, entries, directory=stat.S_ISDIR(child.lstat().st_mode))
-    elif not directory and stat.S_ISREG(mode):
-        digest = hashlib.sha256()
+    elif not directory and stat.S_ISREG(info.st_mode):
         with path.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1024 * 1024), b""):
-                digest.update(chunk)
-        entries[str(path)] = digest.hexdigest()
+            entries[str(path)] = entry(info.st_mode, info.st_uid, info.st_gid, stream)
     else:
         raise SystemExit(f"Unexpected legacy file type: {path}")
 
 
-def manifest():
-    extras = [p for p in UNITS.iterdir() if p.name == "reviewbot.service.d" or
-              re.fullmatch(r"reviewbot(?:-.*)?[.]timer(?:[.]d)?", p.name, re.DOTALL)]
-    # A missing required file during retirement is distinct from an absent
-    # deployment. Still reject symlinks and special files anywhere that remains.
-    if not extras and not any(p.is_symlink() or p.exists() for p in (LIB, CONFIG, SERVICE)):
-        return None
-    missing = []
-    for parent in (LIB, CONFIG):
-        if not parent.exists() and not parent.is_symlink():
-            missing.append(parent)
-        elif not stat.S_ISDIR(parent.lstat().st_mode):
-            raise SystemExit(f"Unexpected legacy directory type: {parent}")
+def deployed():
     entries = {}
+    for path in (LIB, CONFIG, SERVICE):
+        if path.exists() or path.is_symlink():
+            record(path, entries, directory=path != SERVICE)
+    for path in UNITS.iterdir():
+        if path.name == "reviewbot.service.d" or re.fullmatch(r"reviewbot(?:-.*)?[.]timer(?:[.]d)?", path.name, re.DOTALL):
+            record(path, entries, directory=path.name.endswith(".d"))
+    return entries
+
+
+def archived(path):
+    # Compare numeric owners and modes in the tar headers. Extracting as the
+    # workstation user would substitute local ownership and apply its umask.
+    entries = {}
+    with tarfile.open(path) as archive:
+        for member in archive:
+            if member.name in entries or not (member.isdir() or member.isfile()):
+                raise SystemExit(f"Unexpected archive member: {member.name}")
+            stream = archive.extractfile(member) if member.isfile() else None
+            entries[member.name] = entry(member.mode, member.uid, member.gid, stream)
+    return entries
+
+
+def encode(entries):
+    return json.dumps(entries, sort_keys=True) + "\n"
+
+
+def require_complete(entries):
     for path in REQUIRED:
-        try:
-            record(path, entries)
-        except FileNotFoundError:
-            missing.append(path)
-    for path in extras:
-        record(path, entries, directory=path.name.endswith(".d"))
-    if missing:
-        raise PartialDeployment(f"Partial legacy deployment, missing {missing[0]}")
-    return (json.dumps(entries, sort_keys=True) + "\n").encode("ascii")
+        if str(path) not in entries or entries[str(path)]["type"] != "file":
+            raise SystemExit(f"Missing required legacy file: {path}")
+
+
+def check(database, expected):
+    header = f"{database}:{expected}\n"
+    if PROGRESS.exists() or PROGRESS.is_symlink():
+        if not stat.S_ISREG(PROGRESS.lstat().st_mode):
+            raise SystemExit("Invalid removal progress file")
+        progress = PROGRESS.read_bytes()
+        body = progress[len(header):] + b"\n"
+        if not progress.startswith(header.encode("ascii")) or hashlib.sha256(body).hexdigest() != expected:
+            raise SystemExit("Removal progress does not match the pinned digests")
+        original = json.loads(body)
+        current = deployed()
+        for path, value in current.items():
+            if original.get(path) != value:
+                raise SystemExit(f"New or changed legacy entry: {path}")
+        status = "resuming"
+    else:
+        original = current = deployed()
+        if current:
+            require_complete(current)
+            if hashlib.sha256(encode(current).encode("ascii")).hexdigest() != expected:
+                raise SystemExit("Legacy manifest does not match workstation escrow")
+        status = "verified"
+
+    print(json.dumps({"status": status if current else "absent",
+                      "progress": header + encode(original).rstrip("\n")}))
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    action = parser.add_mutually_exclusive_group()
+    action.add_argument("--check", nargs=2, metavar=("DATABASE_SHA256", "MANIFEST_SHA256"))
+    action.add_argument("--tar", type=Path)
+    args = parser.parse_args()
+    if args.check:
+        check(*args.check)
+    else:
+        entries = archived(args.tar) if args.tar else deployed()
+        require_complete(entries)
+        sys.stdout.write(encode(entries))
 
 
 if __name__ == "__main__":
     try:
-        data = manifest()
-    except PartialDeployment as error:
-        if sys.argv[1:] == ["--digest"]:
-            print("partial")
-            sys.exit(0)
+        main()
+    except (OSError, ValueError, tarfile.TarError) as error:
         raise SystemExit(str(error))
-    except OSError as error:
-        raise SystemExit(str(error))
-    if sys.argv[1:] == ["--digest"]:
-        print(hashlib.sha256(data).hexdigest() if data else "absent")
-    elif data:
-        sys.stdout.buffer.write(data)
-    else:
-        raise SystemExit("No legacy deployment to archive")

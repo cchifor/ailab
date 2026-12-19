@@ -1156,8 +1156,8 @@ Keep credentials out of evidence, shell history, process arguments and logs.
    logical SQLite backup may have a different digest.
 
 6. Archive the checkpointed database **and deployed files** for each host in
-   workstation escrow. Include `/usr/local/lib/reviewbot/{reviewbot.py,review_chunks.py,review_chunk_adapter.py}`,
-   `/etc/reviewbot/config.json`, and under `/etc/systemd/system` the
+   workstation escrow. Include the `/usr/local/lib/reviewbot` tree,
+   `/etc/reviewbot` with its config and freeze flags, and under `/etc/systemd/system` the
    `reviewbot.service` unit, its drop-ins, `reviewbot.timer`, `reviewbot-*.timer`
    and their drop-ins. The helper lists only these paths, including nested and
    hidden override files. It excludes the separate credentials. Investigate
@@ -1169,8 +1169,9 @@ Keep credentials out of evidence, shell history, process arguments and logs.
    Python 3.8+ at `/usr/bin/python3` on both hosts for the manifest helper.
    Use Python 3.8+ on the workstation and GNU tar on all three machines.
    Repeat in a fresh directory per host. The manifest is canonical
-   JSON with relative paths, file SHA-256 values and null for directories.
-   Verify it from the extracted archive before recording the two digests.
+   JSON keyed by relative path, with type, mode, numeric UID and GID, and
+   SHA-256 for files. Compare it directly with the tar headers and contents
+   before recording the two digests. Extraction can change ownership and mode.
 
    ```bash
    set -euo pipefail
@@ -1183,9 +1184,7 @@ Keep credentials out of evidence, shell history, process arguments and logs.
    for path in json.load(sys.stdin):
        sys.stdout.buffer.write(os.fsencode(path) + b"\0")' < "$d/manifest.json" |
      ssh "$target" 'sudo -n tar -C / -cf - --no-recursion --null -T -' > "$d/files.tar"
-   mkdir "$d/verified"
-   tar -C "$d/verified" -xf "$d/files.tar"
-   (cd "$d/verified" && python3 -I "$helper") | cmp - "$d/manifest.json"
+   python3 -I "$helper" --tar "$d/files.tar" | cmp - "$d/manifest.json"
    ssh "$target" 'sudo -n cat /var/lib/reviewbot/state.sqlite' > "$d/state.sqlite"
    (cd "$d" && sha256sum state.sqlite manifest.json > SHA256SUMS && sha256sum -c SHA256SUMS)
    ```
@@ -1356,17 +1355,22 @@ values for repeat converges. Verify `/var/lib/reviewbot-removing.sha256` is gone
 2. On each host inspect `/var/lib/reviewbot-removing.sha256` (progress) and
    `/var/lib/reviewbot-removed.sha256` (receipt) with `sudo stat` and `sudo cat`
    where present. Each must be a root-owned regular file with mode 0600
-   containing exactly `<database SHA-256>:<manifest SHA-256>` with no newline.
-   From the same reviewed checkout root, repeat for each SSH target.
+   starting with `<database SHA-256>:<manifest SHA-256>`. The receipt ends
+   there with no newline. Progress has a second line containing the original
+   canonical manifest without a trailing newline. A digest-only progress
+   marker cannot authorize a retry. From the same reviewed checkout root,
+   set `db_sha` and `manifest_sha` to the verified digests for each target.
 
    ```bash
-   ssh "${target:?}" 'cd / && sudo -n /usr/bin/python3 -I - --digest' \
-     < ansible/roles/pr_reviewer/files/legacy-manifest.py
+   ssh "${target:?}" "cd / && sudo -n /usr/bin/python3 -I - --check ${db_sha:?} ${manifest_sha:?}" \
+     < ansible/roles/pr_reviewer/files/legacy-manifest.py |
+     python3 -c 'import json, sys; print(json.load(sys.stdin)["status"])'
    ```
 
-   An untouched host needs the original manifest digest. A matching progress
-   marker also permits `partial` or `absent` after the required files start
-   disappearing. A receipt requires `absent`. If `/var/lib/reviewbot` still
+   An untouched host must report `verified`. With progress, require
+   `resuming` or `absent`. The helper checks the saved manifest against escrow
+   and accepts only deletions. Any new entry or change to a surviving entry
+   blocks the retry. A receipt requires `absent`. If `/var/lib/reviewbot` still
    exists, **even with a receipt**, verify
    `sudo sha256sum /var/lib/reviewbot/state.sqlite` against escrow and require
    absent or empty WAL and journal. Missing state requires a matching receipt.
@@ -1414,7 +1418,7 @@ work and the owner has restored both active signed 8477 hooks under the freeze.
 
 For each missing DB, use the same workstation `ESCROW`, `host` and `target`
 mapping as at archive time. Check both hashes against the independent change
-record, verify the extracted files again and inspect a disposable DB restore.
+record, recheck the files with `--tar` and inspect a disposable DB restore.
 Preserve any surviving state or sidecars separately for reconciliation. Never
 overwrite a live or newer DB. With a clean destination and both services off,
 restore as the inventory's legacy service user `c4`.
