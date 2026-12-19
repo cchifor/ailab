@@ -1,0 +1,25 @@
+ailab OWNER ESCROW (no secret is readable in this file)
+
+FILES
+  escrow-identity.age        The escrow private key (an age X25519 identity), encrypted with the OWNER'S PASSPHRASE
+                             (age scrypt). Without the passphrase nothing here can be opened.
+  escrow-recipient.txt       The matching PUBLIC key. Automation encrypts TO it; only the passphrase holder can decrypt.
+  tier0-<UTC time>.tar.age   The tier-0 bundle, encrypted to the escrow recipient. The newest is current.
+  tier0-<UTC time>.names.txt Member names and sizes only.
+  superseded-<UTC time>/     An older escrow, kept until the owner has test-opened the current one. Then deleted.
+
+RECOVER (any machine with the age tool, https://age-encryption.org, e.g. `winget install FiloSottile.age`)
+  age -d -o identity.txt escrow-identity.age            (asks for the passphrase)
+  age -d -i identity.txt -o tier0.tar.gz tier0-<time>.tar.age
+  tar -xzf tier0.tar.gz                                 (MANIFEST.json holds the sha256 of every member)
+  Delete identity.txt and the extracted files when you are done.
+
+WHAT THE BUNDLE HOLDS
+  - files/kubernetes/infra/_out/age.agekey: the SOPS age key. It decrypts every *.sops.yaml in the ailab repo
+    (GitHub mirror github.com/cchifor/ailab), including the Talos secrets bundle and the OpenBao estate seeds.
+  - kubeconfig, talosconfig, the OpenTofu state and tfvars of every local module, .env, the workstation SSH key.
+  - cluster/secrets.json: the OpenBao unseal key and root token, and the Velero repository password.
+  - cluster/openbao-raft-<time>.snap: an OpenBao raft snapshot (restore: docs/runbooks/openbao-recovery.md).
+
+The passphrase itself is held by the owner only (password manager + an offline paper copy).
+How the escrow is made and refreshed: docs/runbooks/owner-escrow.md in the ailab repo.

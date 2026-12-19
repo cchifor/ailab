@@ -1,0 +1,40 @@
+apiVersion: v1
+kind: Pod
+metadata:
+  name: escrow-upload
+  namespace: backup-offsite
+  labels: { app.kubernetes.io/name: escrow-upload }
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 1800
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    fsGroup: 1000
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: rclone
+      image: rclone/rclone:1.76.1
+      command: ["sleep", "1500"]
+      env:
+        - { name: HOME, value: /tmp }
+      volumeMounts:
+        - { name: config, mountPath: /config, readOnly: true }
+        - { name: versitygw-ca, mountPath: /etc/ssl/versitygw, readOnly: true }
+        - { name: cache, mountPath: /tmp }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: ["ALL"] }
+      resources:
+        requests: { cpu: 50m, memory: 64Mi }
+        limits: { memory: 256Mi }
+  volumes:
+    - name: config
+      secret:
+        secretName: rclone-offsite-config
+        items: [{ key: rclone.conf, path: rclone.conf }]
+    - name: versitygw-ca
+      configMap:
+        name: versitygw-ca
+    - name: cache
+      emptyDir: {}

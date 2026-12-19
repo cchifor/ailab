@@ -1,0 +1,31 @@
+# Owner-escrow tools. See docs/runbooks/owner-escrow.md. Run from the MAIN checkout (a worktree has no _out/).
+#   ESCROW_DIR  = a private local directory that holds escrow-identity.age, escrow-recipient.txt and the bundles
+#   AILAB_MAIN  = the main checkout (default: two levels up)
+name: ailab-escrow
+services:
+  escrow:
+    build: { context: ., target: base }
+    image: ailab-escrow:base
+    network_mode: none
+    stdin_open: true
+    volumes:
+      - ./:/tools:ro
+      - ${ESCROW_DIR:?set ESCROW_DIR}:/out
+  escrow-k:
+    build: { context: ., target: k }
+    image: ailab-escrow:k
+    stdin_open: true
+    environment:
+      KUBECONFIG: /kube/config
+    volumes:
+      - ./:/tools:ro
+      - ${ESCROW_DIR:?set ESCROW_DIR}:/out
+      - ${AILAB_MAIN:-../..}:/src/ailab:ro
+      - ${SSH_DIR:?set SSH_DIR to the workstation's ~/.ssh}:/src/ssh:ro
+      - ${AILAB_MAIN:-../..}/kubernetes/infra/_out/kubeconfig:/kube/config:ro
+    networks: [escrow]
+networks:
+  escrow:
+    ipam:
+      config:
+        - subnet: 10.251.233.0/24   # never a 192.168 pool: it would shadow the LAN for every container
