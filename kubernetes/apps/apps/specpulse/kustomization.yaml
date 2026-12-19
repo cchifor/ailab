@@ -292,8 +292,12 @@ images:
   # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
   # Optional Quality report (#149). Schema 0029 adds an opt-in page and its own tables.
   # The backup init runs before migration. Keep the existing chart, volume, seats and scheduler.
-  # To roll back, first disable Quality, wait until idle, then re-pin #147 below.
-  # Do not clear run history with the previous image while Quality snapshots reference those runs.
+  # Rollback: on #149 a workspace admin turns off Quality in Settings > Plugins and saves.
+  # Wait for the run lease and queues to empty, then re-pin #147 below. No database restore is needed.
+  # Verified #147 boots on schema 0029. Its forward-only migrator skips applied files and its
+  # normal pages ignore the additional Quality tables and disabled page permission.
+  # On #147 history clear refuses the unclassified Quality tables before deleting any rows.
+  # Upgrade to a Quality-aware image before clearing history.
   # sha256:e68db491c7b255af21bf2ea619869bb0fd70ae76962514ddde630a3183241d82 (main 8d4ad06e, publish run 198527)
   #
   # Previous release
