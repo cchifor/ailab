@@ -1002,7 +1002,9 @@ Keep credentials out of evidence, shell history, process arguments and logs.
   `SOURCE_DATE_EPOCH` set to the commit time). Pre-seed it on both hosts with the
   recipe above, converge staged, then verify the wheel, `reviewer --version` (0.3.0),
   config validation, both legacy units active and both packaged units stopped and
-  disabled.
+  disabled. Do **not** add `multipart_default` or `multipart_strict_repos` to the
+  coordination policy until **both** hosts report `reviewer --version` 0.3.0: 0.2.0
+  rejects both keys (see "Both hosts must run reviewer 0.3.0" below).
 - Verify OpenBao renders on **both** hosts as above. Check each bot can read
   `cchifor/reviewer` and download the private release even on a cold cache.
   Confirm the actual identities and routes (reviewer-1, claude, reviewer-claude

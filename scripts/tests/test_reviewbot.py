@@ -5052,6 +5052,8 @@ class ReviewerModeTest(unittest.TestCase):
             self.assertIs(CHECKED_IN_OPENBAO[host], values["pr_reviewer_packaged_secrets_from_openbao"])
             self.assertEqual("e6b44a19c743d5fec297acc2ed470b1350611c5525089eb47110839be3f50f53",
                              values["pr_reviewer_wheel_sha256"])
+            self.assertEqual("https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.0/"
+                             "reviewer-0.3.0-py3-none-any.whl", values["pr_reviewer_wheel_url"])
             self.values.update(values, inventory_hostname=host, pr_reviewer_mode="staged")
             # Staged checks no credential file up front; only a cache miss makes the helper read the PAT.
             self.assertFalse(self.matches(stat["when"]))
