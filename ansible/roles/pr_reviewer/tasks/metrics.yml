@@ -2,6 +2,20 @@
 - name: Export packaged metrics to the reviewer node collector
   when: pr_reviewer_mode == 'packaged'
   block:
+    - name: Create a group solely for writing reviewer metrics
+      ansible.builtin.group:
+        name: reviewer-textfile
+        system: true
+
+    # legacy.yml restores the legacy writer group when reviewbot owns reviews.
+    - name: Allow the packaged exporter to replace its textfile
+      ansible.builtin.file:
+        path: /var/lib/prometheus/node-exporter
+        state: directory
+        owner: root
+        group: reviewer-textfile
+        mode: "0775"
+
     - name: Install the loopback metrics exporter
       ansible.builtin.copy:
         src: reviewer-metrics.py

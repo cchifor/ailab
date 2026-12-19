@@ -5245,6 +5245,23 @@ class ReviewerModeTest(unittest.TestCase):
             self.assertEqual(mode == "packaged", self.matches(install["when"]))
             self.assertEqual(mode != "packaged", self.matches(cleanup["when"]))
 
+    def test_metrics_exporter_isolated_from_reviewer(self):
+        install, _ = self.tasks("tasks/metrics.yml")
+        group, directory = install["block"][:2]
+        self.assertEqual("reviewer-textfile", group["ansible.builtin.group"]["name"])
+        self.assertEqual(dict(path="/var/lib/prometheus/node-exporter", state="directory", owner="root",
+                              group="reviewer-textfile", mode="0775"), directory["ansible.builtin.file"])
+        play, = self.tasks("../../reviewers.yml")
+        collector, = [r for r in play["roles"] if r["role"] == "node_exporter"]
+        self.assertNotIn("node_exporter_textfile_dir_group", collector["vars"])
+        service = self.render((self.role / "templates/reviewer-metrics.service.j2").read_text())
+        self.assertNotIn("SupplementaryGroups=" + self.values["pr_reviewer_user"], service)
+        for line in ("DynamicUser=yes", "SupplementaryGroups=reviewer-textfile", "ProtectSystem=strict",
+                     "ReadWritePaths=/var/lib/prometheus/node-exporter", "IPAddressDeny=any",
+                     "IPAddressAllow=127.0.0.1",
+                     "InaccessiblePaths=/etc/reviewer /var/lib/reviewer -/run/reviewer-secrets -/run/credentials"):
+            self.assertIn(line, service.splitlines())
+
     def test_metrics_timer_and_cleanup_on_rollback(self):
         install, cleanup = self.tasks("tasks/metrics.yml")
         timer, service = "reviewer-metrics.timer", "reviewer-metrics.service"

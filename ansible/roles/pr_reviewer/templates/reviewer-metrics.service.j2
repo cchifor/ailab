@@ -7,10 +7,12 @@ After=reviewer.service
 Type=oneshot
 TimeoutStartSec=20s
 DynamicUser=yes
-# reviewers.yml provisions the collector directory group-writable.
-SupplementaryGroups={{ pr_reviewer_user }}
+SupplementaryGroups=reviewer-textfile
 ProtectSystem=strict
 ProtectHome=yes
+InaccessiblePaths=/etc/reviewer /var/lib/reviewer -/run/reviewer-secrets -/run/credentials
 ReadWritePaths=/var/lib/prometheus/node-exporter
 RestrictAddressFamilies=AF_INET
+IPAddressDeny=any
+IPAddressAllow=127.0.0.1
 ExecStart=/usr/bin/python3 -I /opt/reviewer/reviewer-metrics.py
