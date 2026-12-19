@@ -4955,7 +4955,7 @@ class ReviewerModeTest(unittest.TestCase):
         import jinja2
 
         self.env = jinja2.Environment(undefined=jinja2.StrictUndefined, trim_blocks=True)
-        self.env.filters.update(quote=shlex.quote, b64decode=lambda value: base64.b64decode(value).decode(),
+        self.env.filters.update(quote=shlex.quote, basename=os.path.basename, from_json=json.loads,
                                 to_json=json.dumps, bool=bool, extract=lambda key, mapping: mapping[key],
                                 difference=lambda a, b: list(set(a) - set(b)))
         self.env.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
@@ -5219,7 +5219,6 @@ class ReviewerModeTest(unittest.TestCase):
                 partial = {k: v for k, v in files.items() if k != key}
                 with mock.patch.dict(self.values, pr_reviewer_credential_files=partial):
                     self.assertFalse(self.matches(gate))
-        self.assertTrue(check["no_log"])
         self.assertFalse(check["ansible.builtin.stat"]["get_checksum"])
         self.assertEqual("{{ pr_reviewer_credentials.results }}", require["loop"])
         gate = require["ansible.builtin.assert"]
@@ -5229,42 +5228,100 @@ class ReviewerModeTest(unittest.TestCase):
         for stat in (dict(exists=False), dict(isreg=False, size=4096), dict(isreg=True, size=0)):
             self.values["item"]["stat"] = stat
             self.assertFalse(self.matches(gate["that"]))
-        self.values.update(pr_reviewer_mode="staged")
-        self.assertEqual(["gitea_pat"], self.env.compile_expression(check["loop"][2:-2])(self.values))
         for task in (check, require):
-            self.assertTrue(self.matches(task["when"]))
             with mock.patch.dict(self.values, ansible_check_mode=True):
+                self.assertTrue(self.matches(task["when"]))
+            with mock.patch.dict(self.values, pr_reviewer_mode="staged"):
                 self.assertFalse(self.matches(task["when"]))
 
-    def test_private_wheel_uses_the_host_pat_and_the_reviewed_digest(self):
+    def test_wheel_task_passes_only_paths_and_release_pins(self):
         package = self.tasks("tasks/packaged.yml")
-        read, = [t for t in package if "ansible.builtin.slurp" in t]
-        fetch, = [t for t in package if "ansible.builtin.get_url" in t]
-        self.assertLess(package.index(read), package.index(fetch))
-        for task in (read, fetch):
-            self.assertTrue(task["no_log"])
+        self.assertNotRegex(json.dumps(package), r"slurp|get_url|lookup\s*\(|b64decode|Authorization|environment")
+        install, = [t for t in package if t.get("ansible.builtin.copy", {}).get("src") == "fetch-wheel.py"]
+        fetch, = [t for t in package if t.get("register") == "pr_reviewer_download"]
+        self.assertLess(package.index(install), package.index(fetch))
+        for task in (install, fetch):
             self.assertNotIn("delegate_to", task)
             self.assertTrue(self.matches(task["when"]))
             with mock.patch.dict(self.values, ansible_check_mode=True):
                 self.assertFalse(self.matches(task["when"]))
-        self.values[read["register"]] = {"content": base64.b64encode(b"fixture\n").decode()}
-        get = fetch["ansible.builtin.get_url"]
-        self.assertEqual("token fixture", self.render(get["headers"]["Authorization"]))
-        self.assertIn("Authorization", get["unredirected_headers"])
-        self.assertFalse(get["use_netrc"])
         for host in ("reviewer-1", "reviewer-2"):
             self.values.update(reviewer_vars(host))
-            self.assertEqual("https://git.chifor.me/cchifor/reviewer/releases/download/v0.2.0/"
-                             "reviewer-0.2.0-py3-none-any.whl", self.render(get["url"]))
-            self.assertEqual("sha256:b99164a7c294deffa59c7a622692ba1a32b31c4ff0decd6df3f9b266384074ee",
-                             self.render(get["checksum"]))
+            self.values["pr_reviewer_venv"] = self.render(self.values["pr_reviewer_venv"])
             self.values["pr_reviewer_credential_files"]["gitea_pat"] = "/run/test/pat"
-            self.assertEqual("/run/test/pat", self.render(read["ansible.builtin.slurp"]["src"]))
+            name = "reviewer-0.2.0-py3-none-any.whl"
+            url = "https://git.chifor.me/cchifor/reviewer/releases/download/v0.2.0/" + name
+            digest = "b99164a7c294deffa59c7a622692ba1a32b31c4ff0decd6df3f9b266384074ee"
+            argv = [self.render(a) for a in fetch["ansible.builtin.command"]["argv"]]
+            self.assertEqual(["/usr/bin/python3", "-I", install["ansible.builtin.copy"]["dest"],
+                              "/run/test/pat", url, digest, f"/opt/reviewer/{digest}/{name}"], argv)
+        for changed in (True, False):
+            self.values[fetch["register"]] = dict(rc=0, stdout=json.dumps(dict(changed=changed)))
+            self.assertEqual(changed, self.matches(fetch["changed_when"]))
+
+    def test_host_download_verifies_before_replace_and_never_follows_redirects(self):
+        spec = importlib.util.spec_from_file_location("fetch_wheel", self.role / "files/fetch-wheel.py")
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        url = self.values["pr_reviewer_wheel_url"]
+        payload = b"wheel fixture"
+        token = "fixture-only"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("os.chown") as chown, \
+                mock.patch("urllib.request.HTTPSHandler.https_open") as send:
+            pat = pathlib.Path(tmp) / "pat"
+            dest = pathlib.Path(tmp) / "reviewer.whl"
+            dest.write_bytes(b"old")
+            args = [str(pat), url, hashlib.sha256(payload).hexdigest(), str(dest)]
+
+            def run(expected_rc):
+                with mock.patch("sys.stdout", io.StringIO()) as out, mock.patch("sys.stderr", io.StringIO()) as err:
+                    self.assertEqual(expected_rc, helper.main(args))
+                self.assertEqual("", err.getvalue())
+                self.assertNotIn(token, out.getvalue())
+                return json.loads(out.getvalue())
+
+            self.assertIn("gitea_pat", run(1)["error"])
+            pat.write_text(token + "\n")
+            args[1] = url.replace("https:", "http:")
+            self.assertIn("HTTPS", run(1)["error"])
+            send.assert_not_called()
+            args[1] = url
+            for status, body, error in ((302, payload, "redirect"), (307, payload, "redirect"),
+                                        (403, b"", "403"), (200, b"login", "SHA-256"), (200, payload, None)):
+                response = io.BytesIO(body)
+                response.status = response.code = status
+                response.headers = {"Location": "https://other.invalid/" + token}
+                send.reset_mock()
+                send.return_value = response
+                result = run(int(bool(error)))
+                send.assert_called_once()
+                request, = send.call_args.args
+                self.assertEqual(url, request.full_url)
+                self.assertEqual("token " + token, request.unredirected_hdrs["Authorization"])
+                self.assertNotIn("Authorization", request.headers)
+                self.assertFalse(request.get_header("User-agent").startswith("Python-urllib"))
+                self.assertEqual({pat, dest}, set(dest.parent.iterdir()))
+                if error:
+                    self.assertIn(error, result["error"])
+                    self.assertEqual(b"old", dest.read_bytes())
+                else:
+                    self.assertEqual({"changed": True}, result)
+                    self.assertEqual(payload, dest.read_bytes())
+                    self.assertEqual(0o644, dest.stat().st_mode & 0o777)
+                    chown.assert_called_once_with(mock.ANY, 0, 0)
+            pat.unlink()
+            send.reset_mock()
+            self.assertEqual({"changed": False}, run(0))
+            send.assert_not_called()
+            dest.unlink()
+            pat.write_text(token)
+            send.side_effect = ValueError(token)
+            self.assertIn("failed", run(1)["error"])
 
     def test_wheel_only_upgrade_validates_unchanged_toml_with_new_python(self):
         prepare, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
         package = self.tasks("tasks/packaged.yml")
-        validate, = [t for t in package if "-I" in t.get("ansible.builtin.command", {}).get("argv", [])]
+        validate, = [t for t in package if "-c" in t.get("ansible.builtin.command", {}).get("argv", [])]
         self.assertFalse(validate["changed_when"])
         template = (self.role / "templates/config.toml.j2").read_text(encoding="utf-8")
         original = self.render(template)
@@ -5281,7 +5338,7 @@ class ReviewerModeTest(unittest.TestCase):
     def test_interruption_after_preparation_restarts_once_on_retry(self):
         package = self.tasks("tasks/packaged.yml")
         preview, = [t for t in package if t.get("check_mode")]
-        marker, = [t for t in package if "ansible.builtin.copy" in t]
+        marker, = [t for t in package if "content" in t.get("ansible.builtin.copy", {})]
         pending, = [t for t in package if t.get("register") == "pr_reviewer_pending"]
         start, *_, clear = self.activation["block"]
         path = marker["ansible.builtin.copy"]["dest"]

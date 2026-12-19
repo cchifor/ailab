@@ -6,16 +6,15 @@
       - pr_reviewer_required_credentials | difference(pr_reviewer_credential_files | list) | length == 0
     fail_msg: Supply gitea_pat, webhook_secret and router_key in pr_reviewer_credential_files.
 
-- name: Inspect the download PAT and all credentials needed at activation
+- name: Inspect the credentials needed at activation
   ansible.builtin.stat:
     path: "{{ pr_reviewer_credential_files[item] }}"
     get_checksum: false
     get_mime: false
     get_attributes: false
-  loop: "{{ pr_reviewer_required_credentials if pr_reviewer_mode == 'packaged' else ['gitea_pat'] }}"
+  loop: "{{ pr_reviewer_required_credentials }}"
   register: pr_reviewer_credentials
-  no_log: true
-  when: pr_reviewer_mode == 'packaged' or not ansible_check_mode
+  when: pr_reviewer_mode == 'packaged'
 
 - name: Require nonempty regular credential files before installation
   ansible.builtin.assert:
@@ -28,7 +27,7 @@
   loop: "{{ pr_reviewer_credentials.results }}"
   loop_control:
     label: "{{ item.item }}"
-  when: pr_reviewer_mode == 'packaged' or not ansible_check_mode
+  when: pr_reviewer_mode == 'packaged'
 
 - name: Install packaged reviewer prerequisites
   ansible.builtin.apt:
@@ -61,26 +60,27 @@
     - { path: /opt/reviewer, group: root, mode: "0755" }
     - { path: "{{ pr_reviewer_venv }}", group: root, mode: "0755" }
 
-- name: Read the packaged bot PAT on the reviewer host
-  ansible.builtin.slurp:
-    src: "{{ pr_reviewer_credential_files.gitea_pat }}"
-  register: pr_reviewer_download_pat
-  no_log: true
-  when: not ansible_check_mode
-
-- name: Fetch and verify the release wheel
-  ansible.builtin.get_url:
-    url: "{{ pr_reviewer_wheel_url }}"
-    headers:
-      Authorization: "token {{ pr_reviewer_download_pat.content | b64decode | trim }}"
-    unredirected_headers: [Authorization]
-    use_netrc: false
-    checksum: "sha256:{{ pr_reviewer_wheel_sha256 }}"
-    dest: "{{ pr_reviewer_venv }}/{{ pr_reviewer_wheel_url | basename }}"
+- name: Install the host-local wheel downloader
+  ansible.builtin.copy:
+    src: fetch-wheel.py
+    dest: /opt/reviewer/fetch-wheel.py
     owner: root
     group: root
     mode: "0644"
-  no_log: true
+  when: not ansible_check_mode
+
+- name: Fetch and verify the release wheel
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - /opt/reviewer/fetch-wheel.py
+      - "{{ pr_reviewer_credential_files.gitea_pat }}"
+      - "{{ pr_reviewer_wheel_url }}"
+      - "{{ pr_reviewer_wheel_sha256 }}"
+      - "{{ pr_reviewer_venv }}/{{ pr_reviewer_wheel_url | basename }}"
+  register: pr_reviewer_download
+  changed_when: pr_reviewer_download.rc == 0 and (pr_reviewer_download.stdout | from_json).changed
   when: not ansible_check_mode
 
 - name: Create a venv for this release

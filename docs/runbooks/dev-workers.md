@@ -772,8 +772,12 @@ Use the same `pr_reviewer_mode` on both hosts. Quote `"off"` in YAML.
 
 **Prepare while both hosts are still in legacy mode.** The owner-reviewed
 `group_vars/reviewers.yml` pins the private v0.2.0 wheel and SHA-256 for both hosts.
-The reviewer host uses its new packaged bot PAT for the download. Reviewbot keeps
-its SOPS files under `/etc/reviewbot` throughout staging. Leave the hooks alone.
+The host checks its local wheel first. If the file is missing or fails SHA-256
+verification, a host-local helper reads the packaged bot PAT and downloads over
+HTTPS. The PAT stays on the reviewer. The release endpoint must serve the wheel
+directly. A redirect or checksum mismatch fails the play and leaves any previous
+wheel untouched. Reviewbot keeps its SOPS files under `/etc/reviewbot` throughout
+staging. Leave the hooks alone.
 
 1. **Apply the operator IaC first.** Populate OpenBao KV v2
    `af/data/reviewers/<inventory_hostname>` with nonempty `gitea_pat`, `webhook_secret`
@@ -828,7 +832,7 @@ ansible "$host" -b -m command -a 'systemctl show -p Id,UnitFileState,ActiveState
 
 Require a successful recap, `reviewbot.service` enabled and active, and
 `reviewer.service` disabled and inactive. Confirm the wheel checksum and config
-validation tasks succeeded. Staging needs the PAT even before activation. Each staged or
+validation tasks succeeded. The first download needs the PAT. Each staged or
 packaged converge validates `/etc/reviewer/config.toml` with the selected wheel in
 `/opt/reviewer/<sha256>`, even after a wheel-only upgrade. Each host needs one router
 seat with `router_url`, `route` and a nonempty `models` map. Never start a second publisher
