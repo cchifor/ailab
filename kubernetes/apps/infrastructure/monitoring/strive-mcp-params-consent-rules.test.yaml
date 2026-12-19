@@ -1,9 +1,10 @@
 # `promtool test rules` fixtures for strive-mcp-params-consent-rules.yaml. Run by scripts/rules-lint.sh
 # on every PR, after `promtool check rules`.
 #
-# Asserted: silent on a counter that stays at 0, fires (warning) on an increase, silent on a counter
-# reset, and silent when the series first appears above 0 (increase() cannot see a rise from nothing,
-# so that first event is invisible by design; the next increase fires).
+# The counter is pre-initialised at 0 at process start (see the rule file header), so the "starts at 0"
+# cases below are the realistic common case. Asserted: silent on a counter that stays at 0, fires (warning,
+# per namespace/pod) on an increase from 0, fires only for the pod that rose, silent on a counter reset, and
+# silent when a series first appears above 0 (the narrow window of an event before a new pod's first scrape).
 rule_files:
   - strive-mcp-params-consent-rules.yaml
 
@@ -13,7 +14,7 @@ tests:
   - interval: 1m
     name: a counter that stays at 0 does not fire
     input_series:
-      - series: 'mcp_params_consent_visibility_unconfirmed_total{pod="airlock-0"}'
+      - series: 'mcp_params_consent_visibility_unconfirmed_total{namespace="strive-ailab",pod="mcp-0"}'
         values: "0x20"
     alert_rule_test:
       - eval_time: 10m
@@ -23,7 +24,7 @@ tests:
   - interval: 1m
     name: an increase fires at warning, and resolves once the window has passed
     input_series:
-      - series: 'mcp_params_consent_visibility_unconfirmed_total{pod="airlock-0"}'
+      - series: 'mcp_params_consent_visibility_unconfirmed_total{namespace="strive-ailab",pod="mcp-0"}'
         values: "0x5 1 1x20"
     alert_rule_test:
       - eval_time: 4m
@@ -34,9 +35,11 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: warning
+              namespace: strive-ailab
+              pod: mcp-0
             exp_annotations:
               summary: Airlock did not confirm requester-only parameter consent
-              description: Disable MCP_PARAMS_FULL_MAP_CONSENT and investigate params_consent_visibility_unconfirmed. See docs/runbooks/platform-release-rollback.md.
+              description: MCP pod strive-ailab/mcp-0 reported an unconfirmed params-consent visibility. Disable MCP_PARAMS_FULL_MAP_CONSENT and investigate params_consent_visibility_unconfirmed. See docs/runbooks/platform-release-rollback.md.
               runbook_url: https://git.chifor.me/cchifor/platform/src/branch/main/docs/runbooks/platform-release-rollback.md
       - eval_time: 15m
         alertname: McpParamsConsentVisibilityUnconfirmed
@@ -45,7 +48,7 @@ tests:
   - interval: 1m
     name: a counter reset (pod restart) does not fire
     input_series:
-      - series: 'mcp_params_consent_visibility_unconfirmed_total{pod="airlock-0"}'
+      - series: 'mcp_params_consent_visibility_unconfirmed_total{namespace="strive-ailab",pod="mcp-0"}'
         values: "4x5 0x15"
     alert_rule_test:
       - eval_time: 6m
@@ -56,9 +59,9 @@ tests:
         exp_alerts: []
 
   - interval: 1m
-    name: a series first appearing above 0 does not fire (increase() cannot see a rise from nothing)
+    name: a series first appearing above 0 does not fire (narrow window - an event before the pod's first scrape; increase() cannot see a rise from nothing)
     input_series:
-      - series: 'mcp_params_consent_visibility_unconfirmed_total{pod="airlock-0"}'
+      - series: 'mcp_params_consent_visibility_unconfirmed_total{namespace="strive-ailab",pod="mcp-0"}'
         values: "_x5 3x15"
     alert_rule_test:
       - eval_time: 8m
@@ -68,7 +71,7 @@ tests:
   - interval: 1m
     name: a series first appearing above 0 fires on its next increase
     input_series:
-      - series: 'mcp_params_consent_visibility_unconfirmed_total{pod="airlock-0"}'
+      - series: 'mcp_params_consent_visibility_unconfirmed_total{namespace="strive-ailab",pod="mcp-0"}'
         values: "_x5 3x2 4x15"
     alert_rule_test:
       - eval_time: 9m
@@ -76,7 +79,29 @@ tests:
         exp_alerts:
           - exp_labels:
               severity: warning
+              namespace: strive-ailab
+              pod: mcp-0
             exp_annotations:
               summary: Airlock did not confirm requester-only parameter consent
-              description: Disable MCP_PARAMS_FULL_MAP_CONSENT and investigate params_consent_visibility_unconfirmed. See docs/runbooks/platform-release-rollback.md.
+              description: MCP pod strive-ailab/mcp-0 reported an unconfirmed params-consent visibility. Disable MCP_PARAMS_FULL_MAP_CONSENT and investigate params_consent_visibility_unconfirmed. See docs/runbooks/platform-release-rollback.md.
+              runbook_url: https://git.chifor.me/cchifor/platform/src/branch/main/docs/runbooks/platform-release-rollback.md
+
+  - interval: 1m
+    name: two pods, only the one whose counter rose fires
+    input_series:
+      - series: 'mcp_params_consent_visibility_unconfirmed_total{namespace="strive-ailab",pod="mcp-0"}'
+        values: "0x5 1 1x20"
+      - series: 'mcp_params_consent_visibility_unconfirmed_total{namespace="strive-ailab",pod="mcp-1"}'
+        values: "0x26"
+    alert_rule_test:
+      - eval_time: 7m
+        alertname: McpParamsConsentVisibilityUnconfirmed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: strive-ailab
+              pod: mcp-0
+            exp_annotations:
+              summary: Airlock did not confirm requester-only parameter consent
+              description: MCP pod strive-ailab/mcp-0 reported an unconfirmed params-consent visibility. Disable MCP_PARAMS_FULL_MAP_CONSENT and investigate params_consent_visibility_unconfirmed. See docs/runbooks/platform-release-rollback.md.
               runbook_url: https://git.chifor.me/cchifor/platform/src/branch/main/docs/runbooks/platform-release-rollback.md

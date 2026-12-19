@@ -3,15 +3,23 @@
 # deploy/observability/mcp-params-consent-rule.yaml, which ailab does not apply; this file is the copy
 # Prometheus reads.
 #
-# SILENT UNTIL THE SERIES EXISTS: mcp_params_consent_visibility_unconfirmed_total is scraped once the
-# platform's MCP ServiceMonitor ships (a separate platform PR). Until then the series is absent and an
-# expression over an absent series never fires.
+# SILENT UNTIL THE SERIES IS SCRAPED: mcp_params_consent_visibility_unconfirmed_total is scraped once the
+# platform's MCP ServiceMonitor ships (platform #3743, a separate PR). Until then the series is absent and
+# an expression over an absent series never fires.
 #
-# A BRAND-NEW COUNTER SERIES LOSES ITS FIRST EVENT: the counter is created on the first unconfirmed
-# visibility, at value 1 with no earlier sample, and increase() cannot see a rise from nothing (see
-# strive-edge-rules.yaml). The first event a pod ever reports is therefore invisible; the second and
-# later ones fire. Accepted: this is an incident signal. A counter reset on a pod restart is handled by
-# increase() and does not fire.
+# THE COUNTER EXISTS AT 0 FROM PROCESS START: MCP defines it as a label-less prometheus_client Counter at
+# import (services/mcp/src/app/plugins/platform_authoring/approvals.py:35-38, imported at startup through
+# control.py) and exposes it with make_asgi_app() on /metrics (services/mcp/src/app/main.py:146-148).
+# Evidence, read-only through a port-forward to the ailab mcp Service on 2026-12-19 at about 00:55Z:
+#   # TYPE mcp_params_consent_visibility_unconfirmed_total counter
+#   mcp_params_consent_visibility_unconfirmed_total 0.0
+# So increase() sees the first event after a pod start, provided the pod was scraped at 0 at least once
+# before it. The only blind spot is an event before a new pod's first scrape (about one scrape interval
+# after the start). A counter reset on a pod restart is handled by increase() and does not fire.
+#
+# TODO after platform #3743 is live: add an `up{...}` / `absent(up{...})` scrape-health alert like
+# TraefikScrapeMissing in strive-edge-rules.yaml, with the observed job label. Not added now: the MCP
+# `up` series does not exist yet, so the alert would fire at once.
 #
 # SEVERITY warning, and it does NOT page: the alert name is not in any of the named-warning routes of
 # the Alertmanager config (kube-prometheus-stack.yaml), so it lands on ntfy-low. The case is pinned in
@@ -30,10 +38,10 @@ spec:
       interval: 30s
       rules:
         - alert: McpParamsConsentVisibilityUnconfirmed
-          expr: sum(increase(mcp_params_consent_visibility_unconfirmed_total[5m])) > 0
+          expr: sum by (namespace, pod) (increase(mcp_params_consent_visibility_unconfirmed_total{namespace="strive-ailab"}[5m])) > 0
           labels:
             severity: warning
           annotations:
             summary: Airlock did not confirm requester-only parameter consent
-            description: Disable MCP_PARAMS_FULL_MAP_CONSENT and investigate params_consent_visibility_unconfirmed. See docs/runbooks/platform-release-rollback.md.
+            description: MCP pod {{ $labels.namespace }}/{{ $labels.pod }} reported an unconfirmed params-consent visibility. Disable MCP_PARAMS_FULL_MAP_CONSENT and investigate params_consent_visibility_unconfirmed. See docs/runbooks/platform-release-rollback.md.
             runbook_url: https://git.chifor.me/cchifor/platform/src/branch/main/docs/runbooks/platform-release-rollback.md
