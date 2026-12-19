@@ -770,22 +770,70 @@ Use the same `pr_reviewer_mode` on both hosts. Quote `"off"` in YAML.
 | `off` | Stopped and disabled | Stopped and disabled |
 | `packaged` | Stopped and disabled | Enabled and running on 127.0.0.1 port 8478 |
 
-**Stage** after owner review of a release. From `ansible/` on the normal SOPS controller,
-set `WHEEL_URL` to the reviewed HTTPS wheel URL and `SHA256` to its lowercase digest. Run
-both hosts together, outside the daily converge window.
+**Prepare while both hosts are still in legacy mode.** The owner-reviewed
+`group_vars/reviewers.yml` pins the private v0.2.0 wheel and SHA-256 for both hosts.
+The reviewer host uses its new packaged bot PAT for the download. Reviewbot keeps
+its SOPS files under `/etc/reviewbot` throughout staging. Leave the hooks alone.
+
+1. **Apply the operator IaC first.** Populate OpenBao KV v2
+   `af/data/reviewers/<inventory_hostname>` with nonempty `gitea_pat`, `webhook_secret`
+   and `router_key` for that persona. Grant each host's AppRole read access to its
+   own document only within this subtree. Give the bot access to the private release.
+   Bootstrap reviewer-1 and reuse any existing reviewer-2 AppRole. Store each pair
+   under `reviewbot_openbao_credentials.<inventory_hostname>.{role_id,secret_id}`
+   in `ansible/secrets/reviewbot.sops.yaml` using SOPS. Preserve any existing
+   `af/data/dev-workers/codex-auth` grant and login template. Check the live agent
+   against inventory first. The checked-in router-only hosts have no single-seat
+   login configured. Resolve any discrepancy before continuing.
+2. **Enable the render on one host.** Set `pr_reviewer_packaged_secrets_from_openbao: true`
+   in that host's reviewed host vars only after confirming the policy and fields.
+   An unreadable template can stop all renders. From `ansible/` on the SOPS controller,
+   outside scheduled convergence, run the commands below for reviewer-1, then reviewer-2.
+   Keep the flag enabled for subsequent converges. The role checks an active agent's
+   access before changing its configuration.
+3. **Verify all three files** on each host. Require an active agent, nonempty regular
+   files owned by root with mode 0600, and a healthy existing Codex render if configured.
+   Check metadata only. Stop on any failure.
 
 ```bash
-ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=staged \
-  -e "pr_reviewer_wheel_url=$WHEEL_URL" -e "pr_reviewer_wheel_sha256=$SHA256"
-ansible reviewers -b -m command -a 'systemctl show -p Id,UnitFileState,ActiveState reviewbot.service reviewer.service'
+host=reviewer-1  # repeat with reviewer-2
+ansible-playbook reviewers.yml -t openbao --limit "$host"
+ansible "$host" -b -m shell -a '
+  set -eu
+  systemctl is-active openbao-agent.service
+  for name in gitea_pat webhook_secret router_key; do
+    f=/run/reviewer-secrets/$name
+    test -f "$f" && test ! -L "$f" && test -s "$f" || exit 1
+    test "$(stat -c "%U %a" "$f")" = "root 600"
+    echo "$name OK"
+  done'
 ```
 
-Check both recaps and confirm only reviewbot is enabled and active. Each staged or
+**Stage one idle host at a time** after both pass. Use the same mode override for
+the whole inventory and limit execution to one host. Check the live queue immediately
+before each play. Wait if any job is running or posting. Proceed to reviewer-2 only
+after verifying reviewer-1.
+
+```bash
+host=reviewer-1  # repeat with reviewer-2
+ansible "$host" -b -m command -a "python3 -c '
+import sqlite3, sys
+db = sqlite3.connect(\"file:/var/lib/reviewbot/state.sqlite?mode=ro\", uri=True)
+busy = db.execute(\"SELECT count(*) FROM jobs WHERE state IN (?,?)\", (\"running\", \"posting\")).fetchone()[0]
+print(busy)
+sys.exit(busy != 0)'" &&
+  ansible-playbook reviewers.yml -t reviewbot --limit "$host" -e pr_reviewer_mode=staged
+ansible "$host" -b -m command -a 'systemctl show -p Id,UnitFileState,ActiveState reviewbot.service reviewer.service'
+```
+
+Require a successful recap, `reviewbot.service` enabled and active, and
+`reviewer.service` disabled and inactive. Confirm the wheel checksum and config
+validation tasks succeeded. Staging needs the PAT even before activation. Each staged or
 packaged converge validates `/etc/reviewer/config.toml` with the selected wheel in
 `/opt/reviewer/<sha256>`, even after a wheel-only upgrade. Each host needs one router
 seat with `router_url`, `route` and a nonempty `models` map. Never start a second publisher
-as a test. The next scheduled run uses the settings on main. Keep persistent pins and
-mode together in the owner-reviewed `group_vars/reviewers.yml`.
+as a test. To persist staging after both hosts pass, set `pr_reviewer_mode: staged` in
+the owner-reviewed `group_vars/reviewers.yml`. The daily converge reads main.
 
 Legacy and staged can converge one host at a time while the packaged unit is stopped
 and disabled or absent. For `off` and `packaged`, the inventory group `reviewers` must
@@ -801,8 +849,7 @@ the intended settings. Leave the marker in place through staging, failures and r
 
 **Keep production on legacy or staged.** Packaged mode reserves `cchifor/forge` and stops
 its legacy worker. It cannot provide Forge chunk reviews. Before a separate owner-approved
-handoff, provision the per-host OpenBao files in place of the reviewbot paths in
-`pr_reviewer_credential_files`, verify both identities and the v2 policy on
+handoff, verify both identities and the v2 policy on
 `chifor/reviewer-coord` main (owner `chifor`, automerge off), and reconcile outstanding work.
 The private `pr_reviewer_coord_repo` stays outside org automation. Every entry in
 `pr_reviewer_reserved_repos` must also appear in `pr_reviewer_repos`. Both staged and
@@ -823,7 +870,16 @@ apply. Verify signed delivery after activation.
 
 **Roll back staging** with `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=legacy`
 and repeat the status check. Restore legacy in the scheduled inventory too. Installed files
-stay in place.
+stay in place. The packaged credentials can keep rendering independently.
+
+**Undo the OpenBao opt-in** only after returning to legacy. Set the flag false in
+host vars. For a shared agent, rerun the limited `-t openbao` play and verify the
+Codex login still renders before removing the packaged KV grant. For an agent
+dedicated to packaged credentials, disable and stop `openbao-agent.service` manually
+before withdrawing its AppRole. With both render flags off the role leaves it alone.
+Remove the three unused files from `/run/reviewer-secrets/` once their writer has
+stopped. If health verification rolled back a shared agent, correct the cause and
+rerun the Codex-only play promptly to resume login refresh.
 
 **Roll back packaged** through `off` first. If either targeted packaged unit is enabled
 or running, the role refuses both `legacy` and `staged`, even in a full batch. Suspend
