@@ -4916,8 +4916,8 @@ def _ladder_module(tmp, **overrides):
 
 # The checked-in rollout state of both reviewer hosts (group_vars/reviewers.yml, host_vars).
 CHECKED_IN_MODE = "staged"
-# One host at a time: reviewer-1 renders from OpenBao first; reviewer-2 follows once reviewer-1 is verified.
-CHECKED_IN_OPENBAO = {"reviewer-1": True, "reviewer-2": False}
+# Both hosts render packaged credentials from OpenBao (reviewer-1 verified first on 2026-12-19, then reviewer-2).
+CHECKED_IN_OPENBAO = {"reviewer-1": True, "reviewer-2": True}
 
 
 def reviewer_vars(host):
@@ -5065,6 +5065,101 @@ class ReviewerModeTest(unittest.TestCase):
             with mock.patch("sys.stdout", io.StringIO()) as out:
                 self.assertEqual(1, helper.main(args))
             self.assertIn("Pre-seed the wheel cache", json.loads(out.getvalue())["error"])
+
+    def test_reviewer_2_packaged_render_leaves_the_hand_seeded_codex_login_alone(self):
+        # reviewer-2's codex login is hand-seeded: with the packaged render on, no task may back it up,
+        # recreate its account or directory, or template it, and the preflight must refuse an agent
+        # config that still carries a codex login.
+        tasks = self.tasks("tasks/openbao.yml")
+
+        def flat(items, inherited=()):
+            for task in items:
+                conditions = list(inherited) + ([task["when"]] if isinstance(task.get("when"), str)
+                                                 else list(task.get("when", [])))
+                nested = [x for key in ("block", "rescue", "always") for x in task.get(key, [])]
+                if nested:
+                    yield from flat(nested, conditions)
+                else:
+                    yield task, conditions
+
+        def body(task):
+            return json.dumps({k: v for k, v in task.items() if k not in ("name", "when", "tags")})
+
+        guard = next((t for t in tasks if "missing from inventory" in json.dumps(t)), None)
+        self.assertIsNotNone(guard, "preflight codex guard not found")
+        self.values.update(self.tasks("../openbao_agent/defaults/main.yml"))
+        self.values.update(reviewer_vars("reviewer-2"), inventory_hostname="reviewer-2", ansible_check_mode=False)
+        self.resolve_codex_login()
+        self.assertIs(True, self.values["pr_reviewer_packaged_secrets_from_openbao"])
+        self.assertIs(False, bool(self.values["pr_reviewer_render_codex_login"]))
+        touched = 0
+        for task, conditions in flat(tasks):
+            if task is guard or ".codex" not in body(task) and "codex-auth" not in body(task):
+                continue
+            touched += 1
+            name = task.get("name", body(task)[:60])
+            with self.subTest(task=name):
+                self.assertTrue(conditions, "a task touching the codex login must be gated")
+                if not self.matches(conditions):
+                    continue  # never runs on reviewer-2
+                # It runs on reviewer-2 (a shared health check or rollback): once rendered for reviewer-2,
+                # nothing in it may reference the codex login.
+                # Runtime-registered results are irrelevant here: whether a codex path survives depends only
+                # on the inventory-driven {% if %} blocks, so undefined registers render empty.
+                import jinja2
+                lenient = self.env.overlay(undefined=jinja2.ChainableUndefined)
+                for key in ("ansible.builtin.shell", "ansible.builtin.command", "ansible.builtin.copy",
+                            "ansible.builtin.file", "ansible.builtin.template"):
+                    if key in task:
+                        rendered = lenient.from_string(json.dumps(task[key])).render(self.values)
+                        self.assertNotIn(".codex", rendered, name)
+                        self.assertNotIn("codex-auth", rendered, name)
+        self.assertGreaterEqual(touched, 3, "the codex backup, directory and rollback tasks were not found")
+        # The guard itself runs on reviewer-2 and rejects an agent config that still carries a codex login.
+        self.assertTrue(self.matches(guard["when"]))
+        script = self.render(guard["ansible.builtin.shell"])
+        check = script.split("if systemctl is-active")[0]
+        self.assertIn("codex-auth.ctmpl", check)
+        with tempfile.TemporaryDirectory() as tmp:
+            hcl = os.path.join(tmp, "agent.hcl")
+            local = check.replace("/etc/openbao-agent/agent.hcl", hcl)
+
+            def run(fixture):
+                # The fixture is written by the same shell, in a clean environment.
+                setup = "" if fixture is None else f"printf '%s\\n' {shlex.quote(fixture)} > {shlex.quote(hcl)}\n"
+                # The real subprocess.run: many tests here replace it process-wide without restoring it.
+                return _SUBPROCESS_RUN_AT_IMPORT(["/bin/bash", "-c", setup + local], capture_output=True, text=True,
+                                                 timeout=30, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
+
+            self.assertEqual(0, run(None).returncode, "no agent config yet: the check passes")
+            packaged = 'template { source = "/etc/openbao-agent/reviewer-gitea_pat.ctmpl" }'
+            self.assertEqual(0, run(packaged).returncode, "a packaged-only agent config passes")
+            refused = run('template { source = "/etc/openbao-agent/codex-auth.ctmpl" }')
+            self.assertEqual(1, refused.returncode, f"check={local!r} err={refused.stderr!r}")
+            self.assertIn("Codex login missing from inventory", refused.stderr)
+
+    def test_every_openbao_host_has_its_policy_grant_and_bootstrap_pair(self):
+        # A host with the packaged render on needs, on main: its AppRole policy granting exactly its own
+        # af/data/reviewers/<host> document, and its role_id/secret_id pair in reviewbot.sops.yaml (encrypted;
+        # only the key structure is read here). The KV document itself is operator-written and checked on the host.
+        import yaml
+        job = (ROOT / "kubernetes/apps/infrastructure/security/openbao/devworker-provision-job.yaml").read_text(encoding="utf-8")
+        script = next(d for d in yaml.safe_load_all(job) if d and d.get("kind") == "ConfigMap")["data"]
+        script = next(iter(script.values()))
+        loop = script[script.index("for host in reviewer-1 reviewer-2; do"):]
+        loop = loop[:loop.index("done") + 4]
+        self.assertIn('path "af/data/reviewers/${host}" { capabilities = ["read"] }', loop)
+        self.assertIn("token_explicit_max_ttl=720h", loop)
+        sops = yaml.safe_load((ROOT / "ansible/secrets/reviewbot.sops.yaml").read_text(encoding="utf-8"))
+        for host in ("reviewer-1", "reviewer-2"):
+            if not reviewer_vars(host)["pr_reviewer_packaged_secrets_from_openbao"]:
+                continue
+            with self.subTest(host=host):
+                self.assertIn(host, loop.split(";")[0])
+                pair = sops["reviewbot_openbao_credentials"][host]
+                self.assertEqual({"role_id", "secret_id"}, set(pair))
+                for value in pair.values():
+                    self.assertTrue(value.startswith("ENC[AES256_GCM,"), "the bootstrap pair must stay encrypted")
 
     def test_only_the_selected_service_can_start_or_restart(self):
         self.assertEqual(CHECKED_IN_MODE, self.values["pr_reviewer_mode"])
