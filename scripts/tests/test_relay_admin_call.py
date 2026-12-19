@@ -160,6 +160,11 @@ class AgentKeys(unittest.TestCase):
         self.assertIsNone(r(recent, allow=True))
         self.assertIn("--allow-recently-used", r(rac.key_view(key(lastUsedAt=(NOW - 3600) * 1000))))  # epoch ms
         self.assertIsNone(r(rac.key_view(key(lastUsedAt=None))))  # never used
+        for odd in ("yesterday", "", True, {"t": 1}):  # present but unreadable: refused unless explicitly allowed
+            self.assertIn("cannot read the key's lastUsedAt", r(rac.key_view(key(lastUsedAt=odd))), odd)
+            self.assertIsNone(r(rac.key_view(key(lastUsedAt=odd)), allow=True))
+        # the hub's JSON form of a timestamptz (Fastify serializes pg Dates as ISO 8601 with milliseconds and Z)
+        self.assertEqual(rac.epoch_s("2026-12-18T05:55:00.123Z"), 1797573300.123)
         self.assertIsNone(r(rac.key_view(key()), host="host-omega"))
 
     def test_revoke_sends_one_delete_and_decides_by_read_back(self):

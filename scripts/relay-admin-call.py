@@ -226,6 +226,9 @@ def revoke_refusal(key: dict | None, name: str, host: str | None, now: float,
     if key.get("state") == "revoked" or key.get("revokedAt"):
         return "the key is already revoked"
     last = epoch_s(key.get("lastUsedAt"))
+    if not allow_recent and key.get("lastUsedAt") is not None and last is None:  # fail closed on an unknown format
+        return (f"cannot read the key's lastUsedAt {key.get('lastUsedAt')!r}, so recent use cannot be ruled out; "
+                "confirm with its owner, then pass --allow-recently-used")
     if not allow_recent and last is not None and now - last < RECENT_USE_S:
         return (f"the key was used {int((now - last) // 60)} min ago (lastUsedAt {key.get('lastUsedAt')}), within "
                 f"{RECENT_USE_S // 3600} h; confirm with its owner, then pass --allow-recently-used")
