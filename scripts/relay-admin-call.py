@@ -16,11 +16,13 @@ OPs (the allowlist; nothing else is reachable):
     list-agent-keys [--match TEXT]      GET  /api/agent-keys, each key reduced to KEY_FIELDS (the list
                                         never carries a token or its hash); --match keeps keys whose id,
                                         name, principal or host contains TEXT
-    revoke-agent-key ID --expect-name NAME [--expect-host HOST]
+    revoke-agent-key ID --expect-name NAME [--expect-host HOST] [--allow-recently-used]
                                         GET /api/agent-keys: the key must exist, carry exactly NAME (and
-                                        HOST) and not be revoked yet; then DELETE /api/agent-keys/ID (the
-                                        console's Revoke: it closes the key's session, the identity stays
-                                        for history); then GET again: done only when it reads `revoked`
+                                        HOST), not be revoked yet, and not have been used in the last 24 h
+                                        (unless --allow-recently-used); then ONE DELETE /api/agent-keys/ID
+                                        (the console's Revoke: it closes the key's session, the identity
+                                        stays for history); then GET again, whatever the DELETE answered:
+                                        done only when the read-back says `revoked`
 
 Flow: Relay /api/auth/oidc -> Keycloak login form (#kc-form-login) -> Relay /api/auth/callback ->
 relay_session (memory only) -> /api/auth/me must say role admin -> the OP -> POST /api/auth/logout
@@ -39,8 +41,10 @@ import re
 import sys
 import urllib.error
 import urllib.parse
+import time
 import urllib.request
 import uuid
+from datetime import datetime
 from html.parser import HTMLParser
 
 UA = "relay-admin-call/1 (ailab operator automation)"
@@ -52,6 +56,7 @@ UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 # no secret; the projection keeps the output to what picking and checking a key needs.
 KEY_FIELDS = ("id", "name", "prefix", "source", "state", "principalName", "role", "reportedHost",
               "reportedHarness", "createdAt", "activatedAt", "lastUsedAt", "expiresAt", "revokedAt", "revokedBy")
+RECENT_USE_S = 24 * 3600  # revoke-agent-key refuses a key used more recently unless --allow-recently-used
 
 
 class Fail(Exception):
@@ -196,8 +201,22 @@ def key_matches(k: dict, text: str) -> bool:
     return any(t in str(k.get(f) or "").lower() for f in ("id", "name", "principalName", "reportedHost"))
 
 
-def revoke_refusal(key: dict | None, name: str, host: str | None) -> str | None:
-    """Why revoke-agent-key must not send the DELETE, or None. The name (and host) guard a mistyped ID."""
+def epoch_s(v) -> float | None:
+    """A view timestamp (ISO 8601 text, or epoch milliseconds) in epoch seconds; None when absent or unreadable."""
+    if isinstance(v, bool) or v is None:
+        return None
+    if isinstance(v, (int, float)):
+        return v / 1000
+    try:
+        return datetime.fromisoformat(str(v).replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+
+
+def revoke_refusal(key: dict | None, name: str, host: str | None, now: float,
+                   allow_recent: bool = False) -> str | None:
+    """Why revoke-agent-key must not send the DELETE, or None. Name and host guard a mistyped ID; the
+    last-use window guards a key that an agent may still be using (a revoke cannot be undone)."""
     if key is None:
         return "no agent key has this ID"
     if key.get("name") != name:
@@ -206,20 +225,38 @@ def revoke_refusal(key: dict | None, name: str, host: str | None) -> str | None:
         return f"the key's reported host is {key.get('reportedHost')!r}, not {host!r}"
     if key.get("state") == "revoked" or key.get("revokedAt"):
         return "the key is already revoked"
+    last = epoch_s(key.get("lastUsedAt"))
+    if not allow_recent and last is not None and now - last < RECENT_USE_S:
+        return (f"the key was used {int((now - last) // 60)} min ago (lastUsedAt {key.get('lastUsedAt')}), within "
+                f"{RECENT_USE_S // 3600} h; confirm with its owner, then pass --allow-recently-used")
     return None
 
 
-def revoke_key(c: Client, key_id: str, name: str, host: str | None) -> dict:
+def revoke_key(c: Client, key_id: str, name: str, host: str | None, allow_recent: bool = False,
+               now: float | None = None) -> dict:
+    """Refuses before sending (Fail), or sends ONE DELETE and returns a report whose `revoked` is decided by a
+    read-back only: True, False, or None when the read-back failed. It never raises once the DELETE is sent,
+    so the caller always prints what was sent and what is known."""
     before = next((k for k in list_keys(c) if k.get("id") == key_id), None)
-    why = revoke_refusal(before, name, host)
+    why = revoke_refusal(before, name, host, time.time() if now is None else now, allow_recent)
     if why:
         raise Fail(f"revoke-agent-key: refused, nothing sent: {why}")
-    st, out = c.api("DELETE", f"/api/agent-keys/{key_id}")
-    if st != 200 or not isinstance(out, dict) or out.get("keyId") != key_id:
-        raise Fail(f"DELETE /api/agent-keys/{key_id}: HTTP {st}: {redact(out)!r:.200}")
-    after = next((k for k in list_keys(c) if k.get("id") == key_id), None)
-    done = bool(after) and after.get("state") == "revoked" and bool(after.get("revokedAt"))
-    return {"status": st, "revoked": done, "result": redact(out), "before": before, "after": after}
+    report: dict = {"before": before}
+    try:
+        st, out = c.api("DELETE", f"/api/agent-keys/{key_id}")
+        report["delete"] = {"status": st, "body": redact(out)}
+        if st != 200 or not isinstance(out, dict) or out.get("keyId") != key_id:
+            report["delete"]["unexpected"] = True  # reported; the read-back still decides
+    except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the DELETE may have committed
+        report["delete"] = {"status": None, "error": f"{type(e).__name__}: {e}"[:200]}
+    try:
+        after = next((k for k in list_keys(c) if k.get("id") == key_id), None)
+    except Exception as e:  # noqa: BLE001
+        report.update(after=None, revoked=None, readBackError=f"{type(e).__name__}: {e}"[:200])
+        return report
+    report["after"] = after
+    report["revoked"] = bool(after) and after.get("state") == "revoked" and bool(after.get("revokedAt"))
+    return report
 
 
 def main() -> int:
@@ -234,6 +271,7 @@ def main() -> int:
     lk = sub.add_parser("list-agent-keys"); lk.add_argument("--match")
     rk = sub.add_parser("revoke-agent-key"); rk.add_argument("id")
     rk.add_argument("--expect-name", required=True); rk.add_argument("--expect-host")
+    rk.add_argument("--allow-recently-used", action="store_true")
     a = p.parse_args()
     if getattr(a, "id", None) is not None and not UUID_RE.match(a.id):
         p.error("ID must be a lowercase UUID")
@@ -266,10 +304,16 @@ def main() -> int:
             keys = [k for k in list_keys(c) if not a.match or key_matches(k, a.match)]
             print(json.dumps({"status": 200, "count": len(keys), "keys": keys}, indent=1))
         elif a.op == "revoke-agent-key":
-            out = revoke_key(c, a.id, a.expect_name, a.expect_host)
-            print(json.dumps(out, indent=1))
+            out = revoke_key(c, a.id, a.expect_name, a.expect_host, a.allow_recently_used)
+            print(json.dumps(out, indent=1))  # before, the DELETE's answer and the read-back, whatever happened
+            sent = out["delete"].get("status") or out["delete"].get("error")
+            if out["revoked"] is None:
+                raise Fail(f"revoke-agent-key: the DELETE was sent ({sent}) but the read-back failed: state UNKNOWN. "
+                           f"Check with list-agent-keys --match {a.id} (a second revoke-agent-key would refuse a "
+                           "key that is already revoked)")
             if not out["revoked"]:
-                raise Fail("revoke-agent-key: the DELETE answered 200 but the read-back does not show it revoked")
+                raise Fail(f"revoke-agent-key: the DELETE was sent ({sent}) and the read-back does NOT show the key "
+                           "revoked")
         else:
             path = {"me": "/api/auth/me", "list-installations": "/api/infrastructure/installations",
                     "get-installation": f"/api/infrastructure/installations/{getattr(a, 'id', '')}"}[a.op]

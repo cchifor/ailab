@@ -83,83 +83,162 @@ class Arguments(unittest.TestCase):
 
 
 KEY_ID = "7ccc8d7a-0000-4000-8000-000000000001"
+NAME = "kartra-ai workstation (Claude Code)"
+NOW = 1797670000.0  # 2026-12-19T08:46:40Z
+LONG_AGO = "2026-12-09T00:00:00.000Z"
 
 
 def key(**over):
-    k = {"id": KEY_ID, "name": "kartra-ai workstation (Claude Code)", "prefix": "rk_7ccc", "source": "device_grant",
-         "state": "live", "principalName": "kartra-ai workstation (Claude Code)", "role": "agent",
-         "reportedHost": "kartra-ai", "reportedHarness": "claude-code", "createdAt": "2026-12-01T00:00:00Z",
-         "activatedAt": "2026-12-01T00:00:01Z", "lastUsedAt": "2026-12-09T00:00:00Z", "expiresAt": None,
-         "revokedAt": None, "revokedBy": None, "channelIds": ["c1"], "defaultChannelId": "c1"}
+    k = {"id": KEY_ID, "name": NAME, "prefix": "rk_7ccc", "source": "device_grant", "state": "live",
+         "principalName": "principal-zeta", "role": "agent", "reportedHost": "host-omega",
+         "reportedHarness": "claude-code", "createdAt": "2026-12-01T00:00:00Z", "activatedAt": "2026-12-01T00:00:01Z",
+         "lastUsedAt": LONG_AGO, "expiresAt": None, "revokedAt": None, "revokedBy": None, "channelIds": ["c1"],
+         "defaultChannelId": "c1"}
     k.update(over)
     return k
 
 
 class FakeClient:
-    """Answers GET /api/agent-keys from a list and records every call; DELETE marks the key revoked."""
+    """GET /api/agent-keys answers from a list; DELETE answers `delete_status`/`delete_body` and revokes the key
+    only when `commits` (by default: exactly when the status is 200). Every call is recorded."""
 
-    def __init__(self, keys, delete_status=200, revoke_sticks=True):
+    def __init__(self, keys, delete_status=200, delete_body="default", commits=None, delete_raises=False,
+                 read_back_fails=False):
         self.keys, self.calls = keys, []
-        self.delete_status, self.revoke_sticks = delete_status, revoke_sticks
+        self.delete_status, self.delete_body, self.delete_raises = delete_status, delete_body, delete_raises
+        self.commits = (delete_status == 200) if commits is None else commits
+        self.read_back_fails = read_back_fails
 
     def api(self, method, path, payload=None):
         self.calls.append((method, path))
         if method == "GET" and path == "/api/agent-keys":
+            if self.read_back_fails and any(m == "DELETE" for m, _ in self.calls):
+                return 502, None
             return 200, {"keys": [dict(k) for k in self.keys]}
         if method == "DELETE" and path.startswith("/api/agent-keys/"):
             kid = path.rsplit("/", 1)[1]
-            if self.revoke_sticks:
+            if self.commits:
                 for k in self.keys:
                     if k["id"] == kid:
                         k.update(state="revoked", revokedAt="2026-12-19T09:00:00Z", revokedBy="u-op")
-            return self.delete_status, {"keyId": kid, "principalId": "p1", "revoked": True}
+            if self.delete_raises:
+                raise TimeoutError("timed out")
+            body = {"keyId": kid, "principalId": "p1", "revoked": True} if self.delete_body == "default" \
+                else self.delete_body
+            return self.delete_status, body
         raise AssertionError(f"unexpected call {method} {path}")
 
 
+SEQ = [("GET", "/api/agent-keys"), ("DELETE", f"/api/agent-keys/{KEY_ID}"), ("GET", "/api/agent-keys")]
+
+
 class AgentKeys(unittest.TestCase):
+    def revoke(self, c, **kw):
+        return rac.revoke_key(c, KEY_ID, NAME, kw.pop("host", None), now=NOW, **kw)
+
     def test_view_keeps_only_the_listed_fields(self):
         v = rac.key_view(key(tokenHash="HASH-VALUE", token="TOKEN-VALUE"))
         self.assertEqual(set(v), set(rac.KEY_FIELDS))
         for s in ("HASH-VALUE", "TOKEN-VALUE"):
             self.assertNotIn(s, repr(v))
 
-    def test_match_on_id_name_principal_or_host(self):
+    def test_match_on_each_searchable_field(self):
         k = rac.key_view(key())
-        for t in ("7ccc8d7a", "KARTRA", "claude code", "kartra-ai"):
-            self.assertTrue(rac.key_matches(k, t), t)
-        self.assertFalse(rac.key_matches(k, "specpulse"))
+        for t in ("7ccc8d7a", "KARTRA-AI WORKSTATION", "principal-zeta", "host-omega"):
+            self.assertTrue(rac.key_matches(k, t), t)  # each needle occurs in exactly one field
+        for t in ("specpulse", "claude-code", "rk_7ccc"):  # harness and prefix are not searched
+            self.assertFalse(rac.key_matches(k, t), t)
 
     def test_refusals(self):
-        name = "kartra-ai workstation (Claude Code)"
-        self.assertIn("no agent key", rac.revoke_refusal(None, name, None))
-        self.assertIn("not 'other'", rac.revoke_refusal(rac.key_view(key()), "other", None))
-        self.assertIn("reported host", rac.revoke_refusal(rac.key_view(key()), name, "97669703f7cd"))
-        self.assertIn("already revoked", rac.revoke_refusal(rac.key_view(key(state="revoked")), name, None))
-        self.assertIsNone(rac.revoke_refusal(rac.key_view(key()), name, "kartra-ai"))
+        r = lambda k, name=NAME, host=None, allow=False: rac.revoke_refusal(k, name, host, NOW, allow)  # noqa: E731
+        self.assertIn("no agent key", r(None))
+        self.assertIn("not 'other'", r(rac.key_view(key()), "other"))
+        self.assertIn("reported host", r(rac.key_view(key()), host="97669703f7cd"))
+        self.assertIn("already revoked", r(rac.key_view(key(state="revoked"))))
+        recent = rac.key_view(key(lastUsedAt="2026-12-19T08:00:00.000Z"))
+        self.assertIn("--allow-recently-used", r(recent))
+        self.assertIsNone(r(recent, allow=True))
+        self.assertIn("--allow-recently-used", r(rac.key_view(key(lastUsedAt=(NOW - 3600) * 1000))))  # epoch ms
+        self.assertIsNone(r(rac.key_view(key(lastUsedAt=None))))  # never used
+        self.assertIsNone(r(rac.key_view(key()), host="host-omega"))
 
-    def test_revoke_checks_sends_one_delete_and_reads_back(self):
+    def test_revoke_sends_one_delete_and_decides_by_read_back(self):
         c = FakeClient([key(), key(id="ef8660af-0000-4000-8000-000000000002", name="specpulse controller")])
-        out = rac.revoke_key(c, KEY_ID, "kartra-ai workstation (Claude Code)", None)
-        self.assertTrue(out["revoked"])
-        self.assertEqual(c.calls, [("GET", "/api/agent-keys"), ("DELETE", f"/api/agent-keys/{KEY_ID}"),
-                                   ("GET", "/api/agent-keys")])
-        self.assertEqual(out["before"]["state"], "live")
-        self.assertEqual(out["after"]["state"], "revoked")
+        out = self.revoke(c)
+        self.assertIs(out["revoked"], True)
+        self.assertEqual(c.calls, SEQ)
+        self.assertEqual((out["before"]["state"], out["after"]["state"]), ("live", "revoked"))
+        self.assertNotIn("unexpected", out["delete"])
         self.assertEqual(c.keys[1]["state"], "live")  # the other key is untouched
 
-    def test_wrong_name_sends_nothing(self):
-        c = FakeClient([key()])
-        with self.assertRaises(rac.Fail):
-            rac.revoke_key(c, KEY_ID, "Codex", None)
-        self.assertEqual(c.calls, [("GET", "/api/agent-keys")])
+    def test_refusals_send_nothing(self):
+        for c, kw in ((FakeClient([key()]), {"name": "Codex"}),
+                      (FakeClient([key(lastUsedAt="2026-12-19T08:30:00Z")]), {})):
+            with self.assertRaises(rac.Fail):
+                rac.revoke_key(c, KEY_ID, kw.get("name", NAME), None, now=NOW)
+            self.assertEqual(c.calls, [("GET", "/api/agent-keys")])
 
-    def test_failed_delete_and_missing_read_back_are_failures(self):
-        with self.assertRaises(rac.Fail):
-            rac.revoke_key(FakeClient([key()], delete_status=403), KEY_ID,
-                           "kartra-ai workstation (Claude Code)", None)
-        out = rac.revoke_key(FakeClient([key()], revoke_sticks=False), KEY_ID,
-                             "kartra-ai workstation (Claude Code)", None)
-        self.assertFalse(out["revoked"])  # main() turns this into a failure exit
+    def test_refused_delete_reads_back_not_revoked(self):
+        c = FakeClient([key()], delete_status=403, delete_body={"error": "FORBIDDEN"})
+        out = self.revoke(c)
+        self.assertEqual(c.calls, SEQ)
+        self.assertIs(out["revoked"], False)
+        self.assertEqual(out["delete"]["status"], 403)
+        self.assertTrue(out["delete"]["unexpected"])
+        self.assertEqual(out["after"]["state"], "live")
+
+    def test_odd_answer_that_committed_is_reported_revoked(self):
+        for status, body in ((500, None), (204, None), (200, {"ok": True})):
+            c = FakeClient([key()], delete_status=status, delete_body=body, commits=True)
+            out = self.revoke(c)
+            self.assertEqual(c.calls, SEQ)
+            self.assertIs(out["revoked"], True, status)
+            self.assertTrue(out["delete"]["unexpected"])
+
+    def test_transport_error_after_sending_still_reads_back(self):
+        c = FakeClient([key()], delete_raises=True)
+        out = self.revoke(c)
+        self.assertEqual(c.calls, SEQ)
+        self.assertIsNone(out["delete"]["status"])
+        self.assertIn("TimeoutError", out["delete"]["error"])
+        self.assertIs(out["revoked"], True)
+
+    def test_failed_read_back_is_unknown_not_an_exception(self):
+        c = FakeClient([key()], read_back_fails=True)
+        out = self.revoke(c)
+        self.assertEqual(c.calls, SEQ)
+        self.assertIsNone(out["revoked"])
+        self.assertIsNone(out["after"])
+        self.assertIn("502", out["readBackError"])
+        self.assertEqual(out["before"]["state"], "live")  # what was revoked is still reported
+        self.assertEqual(out["delete"]["status"], 200)
+
+
+class RevokeExit(unittest.TestCase):
+    """main(): the report is printed in every case once the DELETE is sent; only a read-back `revoked` is 0."""
+
+    def run_main(self, client):
+        out, err = io.StringIO(), io.StringIO()
+        argv = ["relay-admin-call.py", "--username", "u@x", "revoke-agent-key", KEY_ID, "--expect-name", NAME]
+        with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stdin", io.StringIO("pw\n")), \
+                mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err), \
+                mock.patch.object(rac, "Client", return_value=client), mock.patch.object(rac, "login"), \
+                mock.patch.object(rac, "logout", return_value=("logout 200, /api/auth/me after 401", True)):
+            rc = rac.main()
+        return rc, out.getvalue(), err.getvalue()
+
+    def test_exit_codes(self):
+        rc, out, _ = self.run_main(FakeClient([key()]))
+        self.assertEqual(rc, 0)
+        self.assertIn('"revoked": true', out)
+        rc, out, err = self.run_main(FakeClient([key()], read_back_fails=True))
+        self.assertEqual(rc, 2)
+        self.assertIn('"before"', out)
+        self.assertIn("state UNKNOWN", err)
+        self.assertIn(f"list-agent-keys --match {KEY_ID}", err)
+        rc, out, err = self.run_main(FakeClient([key()], delete_status=403, delete_body=None))
+        self.assertEqual(rc, 2)
+        self.assertIn("does NOT show the key revoked", err)
 
 
 if __name__ == "__main__":

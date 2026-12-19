@@ -1137,11 +1137,15 @@ python scripts/relay-operator.py call list-agent-keys --match 7ccc8d7a
 python scripts/relay-operator.py call revoke-agent-key <key-uuid> --expect-name "<exact name>" [--expect-host <host>]
 ```
 
-`revoke-agent-key` lists the keys, sends the one DELETE, and lists them again. It exits 0 only when the
-read-back shows `revoked` with a `revokedAt`, and it prints the key before and after. Relay's
-`revokedBy` is user `a2d7daaa-…` (relay-operator). Before revoking a key that was used recently, ask
-its owner whether a live session still uses it. A revoked key cannot be restored: a still-needed agent
-asks for a new key through the device grant.
+`revoke-agent-key` lists the keys, sends the one DELETE, and lists them again. Once the DELETE is
+sent, the read-back alone decides the result, whatever the DELETE answered, and the tool always prints the key
+before, the DELETE's answer and the key after. Exit 0 means the read-back shows `revoked` with a
+`revokedAt`. If the read-back itself fails, the state is UNKNOWN: check it with
+`list-agent-keys --match ID`, because a second `revoke-agent-key` would refuse an already revoked key.
+Relay's `revokedBy` is user `a2d7daaa-…` (relay-operator). A key used in the last 24 hours is refused
+with nothing sent. Ask its owner whether a live session still uses it, then pass
+`--allow-recently-used`. A revoked key cannot be restored: a still-needed agent asks for a new key
+through the device grant.
 
 Do not use `relay-e2e-admin` in a validation window for this. That identity's allowlist and its close
 are scoped to the window's test installation and the agents it added, and holding the window would
