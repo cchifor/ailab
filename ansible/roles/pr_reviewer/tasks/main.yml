@@ -239,6 +239,7 @@
 
 - name: Manage packaged metrics before any legacy removal
   ansible.builtin.import_tasks: metrics.yml
+  tags: [reviewbot]
   when: not ansible_check_mode
   any_errors_fatal: "{{ pr_reviewer_mode == 'packaged' }}"
 

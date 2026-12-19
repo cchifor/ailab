@@ -5235,6 +5235,16 @@ class ReviewerModeTest(unittest.TestCase):
         self.values.update(pr_reviewer_mode="packaged", pr_reviewer_pending={"stat": {"exists": False}})
         self.assertEqual([(new, True, "started")] + metrics, list(self.actions(tasks))[-5:])
 
+    def test_reviewbot_tag_selects_metrics_install_and_cleanup(self):
+        metrics, = [task for task in self.main if task.get("ansible.builtin.import_tasks") == "metrics.yml"]
+        self.assertIn("reviewbot", metrics["tags"])
+        self.assertTrue(self.matches(metrics["when"]))
+        install, cleanup = self.tasks("tasks/metrics.yml")
+        for mode in ("legacy", "staged", "off", "packaged"):
+            self.values.update(pr_reviewer_mode=mode)
+            self.assertEqual(mode == "packaged", self.matches(install["when"]))
+            self.assertEqual(mode != "packaged", self.matches(cleanup["when"]))
+
     def test_metrics_timer_and_cleanup_on_rollback(self):
         install, cleanup = self.tasks("tasks/metrics.yml")
         timer, service = "reviewer-metrics.timer", "reviewer-metrics.service"
@@ -5247,22 +5257,24 @@ class ReviewerModeTest(unittest.TestCase):
         self.assertNotIn("LoadCredential", unit(service))
         inspect, stop, remove, reload = cleanup["block"]
         self.assertEqual([timer, service], inspect["loop"])
+        self.assertIn("systemctl show", inspect["ansible.builtin.command"])
+        self.assertFalse(inspect["changed_when"])
+        for rc, stdout, failed in [(0, "loaded", False), (0, "not-found", False), (4, "not-found", False),
+                                   (1, "", True), (0, "", True), (4, "loaded", True)]:
+            self.values[inspect["register"]] = dict(rc=rc, stdout=stdout)
+            self.assertEqual(failed, self.matches(inspect["failed_when"]))
         self.assertEqual("absent", remove["ansible.builtin.file"]["state"])
         self.assertCountEqual(["/etc/systemd/system/" + timer, "/etc/systemd/system/" + service,
                                "/opt/reviewer/reviewer-metrics.py", "/var/lib/prometheus/node-exporter/reviewer.prom"],
                               remove["loop"])
         self.assertTrue(reload["ansible.builtin.systemd_service"]["daemon_reload"])
-        self.values[inspect["register"]] = {"results": [
-            {"item": name, "status": {"LoadState": "loaded"}} for name in inspect["loop"]]}
         self.values.update(item={"item": timer})
         self.assertEqual("False", self.render(stop["ansible.builtin.systemd_service"]["enabled"]))
-        for mode in ("legacy", "staged", "off", "packaged"):
-            self.values.update(pr_reviewer_mode=mode)
-            self.assertEqual(mode == "packaged", self.matches(install["when"]))
-            self.assertEqual(mode != "packaged", self.matches(cleanup["when"]))
-            if mode != "packaged":
-                self.assertEqual([(timer, "stopped"), (service, "stopped")],
-                                 [(name, state) for name, _, state in self.actions([cleanup])])
+        for present in ([], [timer], [service], [timer, service]):
+            self.values[inspect["register"]] = {"results": [
+                {"item": name, "stdout": "loaded" if name in present else "not-found"} for name in inspect["loop"]]}
+            self.assertEqual([(name, "stopped") for name in present],
+                             [(name, state) for name, _, state in self.actions([cleanup])])
 
     def test_metrics_export_replaces_only_on_complete_loopback_scrape(self):
         exporter = _load_probe(self.role / "files/reviewer-metrics.py", "reviewer_metrics")

@@ -38,8 +38,12 @@
   when: pr_reviewer_mode != 'packaged'
   block:
     - name: Inspect the metrics timer and service even after interrupted removal
-      ansible.builtin.systemd_service:
-        name: "{{ item }}"
+      ansible.builtin.command: systemctl show --property=LoadState --value {{ item }}
+      changed_when: false
+      failed_when: >-
+        pr_reviewer_metrics_status.stdout == '' or
+        (pr_reviewer_metrics_status.rc != 0 and
+         not (pr_reviewer_metrics_status.rc == 4 and pr_reviewer_metrics_status.stdout == 'not-found'))
       loop: [reviewer-metrics.timer, reviewer-metrics.service]
       register: pr_reviewer_metrics_status
 
@@ -49,7 +53,7 @@
         state: stopped
         enabled: "{{ false if item.item == 'reviewer-metrics.timer' else omit }}"
       loop: "{{ pr_reviewer_metrics_status.results }}"
-      when: item.status.LoadState != 'not-found'
+      when: item.stdout != 'not-found'
 
     - name: Remove the packaged metrics units, helper and textfile
       ansible.builtin.file:
