@@ -140,15 +140,15 @@ spec:
           is not restore verification; the archive restore drill remains required.
     - alert: RelayControlMetricSchemaIncomplete
       expr: up{job="relay-control-plane"} == 1 unless on(job, instance) (count by(job, instance) (count by(__name__,
-        job, instance) ({__name__=~"relay_control_(holder_reports_stale|holders_unreported|holder_journal_reports_missing|control_commands_unknown|permission_decisions_unknown|question_answers_unknown|router_credentials_unknown|router_installations_unknown|router_revocations_pending|router_escrow_cleanup_pending|holder_filesystem_reports_missing|holder_filesystems_near_capacity|holder_native_home_reports_missing|holder_native_home_reports_incomplete)",job="relay-control-plane"}))
-        == 14)
+        job, instance) ({__name__=~"relay_control_(holder_reports_stale|holders_unreported|holder_journal_reports_missing|control_commands_unknown|permission_decisions_unknown|question_answers_unknown|router_credentials_unknown|router_installations_unknown|router_revocations_pending|router_escrow_cleanup_pending|holder_filesystem_reports_missing|holder_filesystems_near_capacity|holder_native_home_reports_missing|holder_native_home_reports_incomplete|cluster_sessions_final_unconfirmed|cluster_sessions_final_unconfirmed_next_delete_seconds)",job="relay-control-plane"}))
+        == 16)
       for: 5m
       labels:
         severity: warning
         service: relay
       annotations:
         summary: Relay critical metric schema is incomplete
-        description: A successful scrape omitted a required holder, delivery or cleanup observation. Check release
+        description: A successful scrape omitted a required holder, delivery, cleanup or session observation. Check release
           compatibility; missing series must not look like a healthy zero.
     # filesystem_missing is EXPECTED until a holder runs on an approved bounded volume (--storage-policy):
     # without one a holder never sends a filesystem sample, and Relay counts every fresh holder with a NULL
@@ -191,3 +191,16 @@ spec:
           memory, so the rule takes the freshest age across hub instances; after a hub restart it counts from the
           restart, so a dead agent alarms again. Check the agent pod and its
           hub_unreachable logs before assuming its slots are free.
+    - alert: RelayDurableSessionFinalUnconfirmed
+      expr: max by(job) (relay_control_cluster_sessions_final_unconfirmed{job="relay-control-plane"}) > 0
+      for: 2m
+      labels:
+        severity: warning
+        service: relay
+      annotations:
+        summary: A durable Relay session will be deleted without a confirmed final capture
+        description: Its final suspend capture could not be confirmed, so it is deleted when its grace period
+          ends, as the owner decided. The Activity event cluster.session.final-unconfirmed names the session
+          and its deletion time; relay_control_cluster_sessions_final_unconfirmed_next_delete_seconds is the
+          time to the earliest deletion (0 when overdue). Inspect or export any needed retained checkpoints
+          before then.
