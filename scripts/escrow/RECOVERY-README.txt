@@ -8,8 +8,14 @@ FILES
                              folder, and the newest is current.
   tier0-<UTC time>.names.txt Member names and sizes only.
   unverified/                Newer bundles not yet checked with the passphrase. Use one only if the current bundle fails.
-  next-<UTC time>/           A new escrow being put in place (a re-key). If this folder exists, it is the current one.
-  superseded-<UTC time>/     An older escrow, kept until the owner has test-opened the current one. Then deleted.
+  next-<UTC time>/           A new escrow being put in place by a re-key (it may be partial or empty).
+  superseded-<UTC time>*/    Older escrows, kept until the owner has test-opened the current one. Then deleted.
+
+WHICH ONE IS CURRENT
+  The current escrow-recipient.txt equals scripts/escrow/recipient.txt in the ailab repo (GitHub mirror). Normally that
+  is the top folder. If a re-key was interrupted, files can be split across the top folder and next-*/; then just try:
+  a bundle opens only with its own identity, and age says "no identity matched" otherwise, so trying the wrong pair is
+  harmless. Prefer the newest bundle that opens.
 
 RECOVER (any machine with the age tool v1.1 or newer, https://age-encryption.org, e.g. `winget install FiloSottile.age`)
   Work in a private folder that is not synced to any cloud, and delete it afterwards.

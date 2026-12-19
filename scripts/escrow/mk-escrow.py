@@ -13,7 +13,7 @@ import hashlib, math, os, sys
 sys.path.insert(0, "/tools")
 import pyrage  # noqa: E402
 from pyrage import passphrase as pp, x25519  # noqa: E402
-from escrow_common import fail, read_passphrase, refuse  # noqa: E402
+from escrow_common import fail, read_identity_blob, read_passphrase, refuse  # noqa: E402
 
 os.umask(0o077)
 mode = sys.argv[1] if len(sys.argv) > 1 else ""
@@ -56,7 +56,7 @@ if mode == "create":
         fail("written identity differs from memory")
     del secret, back, ident
 else:
-    blob = open(IDF, "rb").read()
+    blob = read_identity_blob(IDF)
     recip = open(RCF).read().strip()
     try:
         back = pp.decrypt(blob, pw)

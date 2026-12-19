@@ -24,7 +24,7 @@ services:
       - ${AILAB_MAIN:-../..}:/src/ailab:ro
       - ${SSH_DIR:-/nonexistent}:/src/ssh:ro
       - ${AILAB_MAIN:-../..}/kubernetes/infra/_out/kubeconfig:/kube/config:ro
-    environment: { KUBECONFIG: /kube/config }
+    environment: { KUBECONFIG: /kube/config, ESCROW_REKEY: "${ESCROW_REKEY:-}" }
     networks: [escrow]
   # upload.sh: only the encrypted outputs (read-only) and the kubeconfig; no checkout, no SSH key
   escrow-up:

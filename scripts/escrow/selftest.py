@@ -103,6 +103,11 @@ with tempfile.TemporaryDirectory() as tmp:
     case("try-pass NO MATCH", rc == 1)
     rc, o = py("try-pass.py", GOOD + " \n")
     case("try-pass refuses what verify would refuse (trailing space)", rc != 0 and "REFUSED" in o)
+    dmg = f"{tmp}/damaged"
+    os.makedirs(dmg)
+    open(f"{dmg}/escrow-identity.age", "wb").write(open(f"{out}/escrow-identity.age", "rb").read()[30:])
+    rc, o = py("try-pass.py", GOOD + "\n", ESCROW_OUT=dmg)
+    case("try-pass reports a damaged identity as FAILED, not NO MATCH", rc != 0 and "FAILED" in o and "NO MATCH" not in o, o)
     recip = open(f"{out}/escrow-recipient.txt").read().strip()
 
     # --- verify-bundle on synthetic bundles
@@ -155,6 +160,10 @@ with tempfile.TemporaryDirectory() as tmp:
     def bundles():
         return sorted(n for n in os.listdir(out) if n.startswith("tier0-") and n.endswith(".tar.age"))
 
+    rc, o = py("mk-bundle.py")
+    case("mk-bundle FAILS when ESCROW_DIR's recipient differs from recipient.txt (no ESCROW_REKEY)",
+         rc != 0 and "recipient.txt" in o and not bundles(), o)
+    ENV["ESCROW_REKEY"] = "1"  # the selftest identity is not the reviewed one
     held = f"{src}/tofu/terraform.tfvars"
     os.rename(held, held + ".away")
     rc, o = py("mk-bundle.py")
@@ -196,6 +205,17 @@ with tempfile.TemporaryDirectory() as tmp:
     case("upload move refuses a digest mismatch", rc != 0 and os.path.isfile(f"{drive}/c.age"), o)
     rc, o = up("sums", "gdrive:ailab-escrow", "nope.age")
     case("upload sums FAILS on a missing file", rc != 0 and "FAILED" in o, o)
+    rc, o = up("sums", "gdrive:ailab-escrow", "c.age", "nope.age")
+    case("upload sums is all-or-nothing (no digest printed when a later read fails)",
+         rc != 0 and not re.search(r"^[0-9a-f]{64}  ", o, re.M), o)
+    rc, local = up("localsums", "c.age")
+    rc2, remote = up("sums", "gdrive:ailab-escrow", "c.age")
+    case("upload localsums equals the Drive digest", rc == 0 and rc2 == 0 and local.strip() == remote.strip(), local + remote)
+    rc, o = up("put", "gdrive:ailab-escrow", "c.age")
+    case("upload put of identical content counts as DONE", rc == 0 and "DONE  gdrive:ailab-escrow/c.age" in o, o)
+    open(f"{out}/c.age", "wb").write(os.urandom(64))
+    rc, o = up("put", "gdrive:ailab-escrow", "c.age")
+    case("upload put refuses to overwrite different content", rc != 0 and "refusing to overwrite" in o, o)
     rc, o = up("put", "gdrive:elsewhere", "a.age")
     case("upload refuses a location outside gdrive:ailab-escrow", rc != 0, o)
 

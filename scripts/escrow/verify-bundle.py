@@ -10,7 +10,9 @@ import hashlib, io, json, os, re, sys, tarfile
 
 sys.path.insert(0, "/tools")
 from pyrage import decrypt, passphrase as pp, x25519  # noqa: E402
-from escrow_common import REQUIRED, check_secrets_json, check_snapshot, fail, read_passphrase  # noqa: E402
+from escrow_common import (  # noqa: E402
+    REQUIRED, check_secrets_json, check_snapshot, fail, read_identity_blob, read_passphrase,
+)
 
 OUT = os.environ.get("ESCROW_OUT", "/out")
 if len(sys.argv) != 2 or not re.fullmatch(r"[A-Za-z0-9._-]+\.tar\.age", sys.argv[1]):
@@ -19,10 +21,11 @@ bundle = sys.argv[1]
 nf = f"{OUT}/{bundle[:-len('.tar.age')]}.names.txt"
 if not os.path.isfile(nf):
     fail(f"{os.path.basename(nf)} is missing; it travels with the bundle")
+blob = read_identity_blob(f"{OUT}/escrow-identity.age")
 pw = read_passphrase()
 recip = open(f"{OUT}/escrow-recipient.txt").read().strip()
 try:
-    ident = x25519.Identity.from_str(pp.decrypt(open(f"{OUT}/escrow-identity.age", "rb").read(), pw).decode())
+    ident = x25519.Identity.from_str(pp.decrypt(blob, pw).decode())
 except Exception:
     fail("the passphrase does not unlock escrow-identity.age")
 del pw

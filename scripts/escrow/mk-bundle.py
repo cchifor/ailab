@@ -26,6 +26,13 @@ def walk_error(e):
 recip = open(f"{OUT}/escrow-recipient.txt").read().strip()
 if not (recip.startswith("age1") and len(recip) == 62):
     fail("escrow-recipient.txt does not hold one age recipient")
+# The reviewed public key in the repo is the reference. A stale or swapped ESCROW_DIR file would encrypt every tier-0
+# secret to the wrong key; only a re-key (before its PR updates recipient.txt) may differ, and must say so.
+repo_recip = open(os.environ.get("ESCROW_REPO_RECIPIENT", "/tools/recipient.txt")).read().strip()
+if recip != repo_recip:
+    if os.environ.get("ESCROW_REKEY") != "1":
+        fail("ESCROW_DIR/escrow-recipient.txt differs from scripts/escrow/recipient.txt (set ESCROW_REKEY=1 only during a re-key)")
+    print("NOTE: re-key: encrypting to ESCROW_DIR's new recipient, not scripts/escrow/recipient.txt")
 rcpt = x25519.Recipient.from_str(recip)
 
 members, sources = {}, {}  # name -> bytes, name -> source path (for the second read)

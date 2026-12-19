@@ -25,10 +25,10 @@ token is scoped to DNS and Access.
 | Tool | Service | Passphrase | Does |
 |---|---|---|---|
 | `mk-escrow.py create\|verify` | `escrow` (no network) | yes | Makes or checks the identity. `create` refuses to overwrite |
-| `try-pass.py` | `escrow` | yes | MATCH or NO MATCH against the identity |
-| `mk-bundle.py` | `escrow-k` (checkout, SSH key, cluster) | **no** | Builds the bundle, encrypted to the public recipient |
+| `try-pass.py` | `escrow` | yes | MATCH or NO MATCH against the identity; FAILED for a damaged identity file |
+| `mk-bundle.py` | `escrow-k` (checkout, SSH key, cluster) | **no** | Builds the bundle, encrypted to the public recipient. Refuses unless `ESCROW_DIR/escrow-recipient.txt` equals the reviewed `scripts/escrow/recipient.txt` (`ESCROW_REKEY=1` during a re-key only) |
 | `verify-bundle.py <bundle>` | `escrow` | yes | Unlocks the identity, decrypts in memory, checks everything |
-| `upload.sh put\|sums\|move` | `escrow-up` (encrypted outputs + kubeconfig only) | no | Drive, through a throwaway rclone pod; sha256 read-back; `move` is resumable and never deletes |
+| `upload.sh localsums\|sums\|put\|move` | `escrow-up` (encrypted outputs + kubeconfig only) | no | Drive, through a throwaway rclone pod; sha256 read-back. `sums` is all-or-nothing, `put` never overwrites, `move` is resumable; nothing deletes |
 | `selftest.py` | `escrow` | dummy | Every tool above with dummy data and kubectl/rclone stubs (`test/`), including refusals, tampering, partial reads and an interrupted move |
 
 `mk-bundle.py` builds the bundle in memory and never writes plaintext to disk. It holds:
@@ -83,17 +83,20 @@ docker compose run --rm -T escrow-up sh /tools/upload.sh put gdrive:ailab-escrow
 
 The top folder holds only verified bundles, and its newest one is current. If the owner is not available to verify,
 stage the bundle in `gdrive:ailab-escrow/unverified` instead (`put gdrive:ailab-escrow/unverified ...`; it is encrypted
-to the same recipient, so it is still useful). Promote it after `verify-bundle.py` passes:
+to the same recipient, so it is still useful). Promote it after `verify-bundle.py` passes. The digests come from the
+LOCAL files that passed, so `move` refuses a Drive copy that differs from what was verified:
 
 ```powershell
-docker compose run --rm -T escrow-up sh /tools/upload.sh sums gdrive:ailab-escrow/unverified tier0-<UTC>.tar.age tier0-<UTC>.names.txt > $env:ESCROW_DIR/promote-<UTC>.sha256
+docker compose run --rm -T escrow-up sh /tools/upload.sh localsums tier0-<UTC>.tar.age tier0-<UTC>.names.txt > $env:ESCROW_DIR/promote-<UTC>.sha256
 docker compose run --rm -T escrow-up sh /tools/upload.sh move gdrive:ailab-escrow/unverified gdrive:ailab-escrow promote-<UTC>.sha256
 ```
 
 ### How `move` works
 
 `move FROM TO SUMSFILE` moves every file listed in `ESCROW_DIR/SUMSFILE` (`<sha256>  <name>` lines, the output of
-`sums`). Before it moves anything, it checks every file, and it refuses:
+`localsums` for files verified locally, or of `sums` for files that are only on Drive). `sums` and `localsums` print
+nothing unless every file was read, so a redirect never leaves a partial list. Before `move` moves anything, it checks
+every file, and it refuses:
 - a file that is at both ends;
 - a digest that differs from the sums file;
 - a file that is at neither end.
@@ -107,6 +110,9 @@ never deletes.
 <clipboard> | docker compose run --rm -T escrow python -I /tools/try-pass.py      # MATCH / NO MATCH only
 ```
 
+FAILED (not NO MATCH) means the local `escrow-identity.age` is damaged or the wrong file. Fetch the Drive copy and
+compare its digest (`upload.sh sums`) before concluding anything about the passphrase.
+
 ## Re-key (lost passphrase, or the owner wants a new one)
 
 The old escrow cannot be opened without its passphrase. The bundle's sources are all still live, so re-keying means
@@ -116,17 +122,25 @@ building a new escrow, not recovering the old one. The new set is staged and ver
    `RECOVERY-README.txt` into `ESCROW_DIR`.
 2. Create, then verify in a separate run (the owner puts the NEW passphrase on the clipboard):
    `<clipboard> | ... escrow python -I /tools/mk-escrow.py create`, then the same with `verify`.
-3. Build the bundle, then run `verify-bundle.py` on it with the new passphrase.
+3. Build the bundle with `ESCROW_REKEY=1` (the repo's `recipient.txt` still names the old key until step 9), then run
+   `verify-bundle.py` on it with the new passphrase.
 4. Stage on Drive: `... escrow-up sh /tools/upload.sh put gdrive:ailab-escrow/next-<UTC> RECOVERY-README.txt escrow-recipient.txt escrow-identity.age tier0-<UTC>.tar.age tier0-<UTC>.names.txt`
-5. Record both sets' digests:
-   - `... upload.sh sums gdrive:ailab-escrow <the old file names> > $env:ESCROW_DIR/old-<UTC>.sha256`
-   - `... upload.sh sums gdrive:ailab-escrow/next-<UTC> <the new file names> > $env:ESCROW_DIR/new-<UTC>.sha256`
-6. Move the old set aside: `... upload.sh move gdrive:ailab-escrow gdrive:ailab-escrow/superseded-<old UTC> old-<UTC>.sha256`
+5. Record the digests. The new set comes from the LOCAL verified files; the old sets exist only on Drive:
+   - `... upload.sh localsums <the new file names> > $env:ESCROW_DIR/new-<UTC>.sha256`
+   - `... upload.sh sums gdrive:ailab-escrow <the old top-level file names> > $env:ESCROW_DIR/old-<UTC>.sha256`
+   - if `unverified/` holds bundles, they are encrypted to the OLD key:
+     `... upload.sh sums gdrive:ailab-escrow/unverified <their names> > $env:ESCROW_DIR/old-unverified-<UTC>.sha256`
+6. Move the old sets aside:
+   - `... upload.sh move gdrive:ailab-escrow gdrive:ailab-escrow/superseded-<old UTC> old-<UTC>.sha256`
+   - `... upload.sh move gdrive:ailab-escrow/unverified gdrive:ailab-escrow/superseded-<old UTC>-unverified old-unverified-<UTC>.sha256`
+     (a location allows one subdirectory level, hence the suffix).
 7. Promote the staged set: `... upload.sh move gdrive:ailab-escrow/next-<UTC> gdrive:ailab-escrow new-<UTC>.sha256`
 
-   If either move is interrupted, run it again. Between steps 6 and 7, recovery uses the `next-<UTC>` folder.
-8. Update `scripts/escrow/recipient.txt` in a PR.
-9. Delete the superseded folder only after the owner has test-opened the new escrow, and with the owner's OK.
+   If a move is interrupted, run the same command again. Until step 7 finishes, the set may be split between folders;
+   recovery then follows the README's rule (try each identity; a bundle opens only with its own).
+8. Run `verify-bundle.py` once more on the local set, then confirm the top folder with `upload.sh sums`.
+9. Update `scripts/escrow/recipient.txt` in a PR. Until it merges, every `mk-bundle.py` run needs `ESCROW_REKEY=1`.
+10. Delete the superseded folders only after the owner has test-opened the new escrow, and with the owner's OK.
 
 History:
 - 2026-12-19 10:49Z: created.

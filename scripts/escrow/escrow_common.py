@@ -53,6 +53,18 @@ def read_passphrase():
     return pw
 
 
+def read_identity_blob(path):
+    """escrow-identity.age, refused unless it looks like an age passphrase (scrypt) file. A damaged or wrong file is
+    reported as FAILED, never as a passphrase mismatch, so nobody re-keys because of a broken local copy."""
+    try:
+        blob = open(path, "rb").read()
+    except OSError:
+        fail(f"cannot read {path}")
+    if not blob.startswith(b"age-encryption.org/v1\n-> scrypt ") or b"\n--- " not in blob[:400]:
+        fail("escrow-identity.age is not an age passphrase file (damaged, truncated or the wrong file)")
+    return blob
+
+
 def check_secrets_json(b):
     """cluster/secrets.json must name every Secret with every required key non-empty. Prints nothing from it."""
     try:
