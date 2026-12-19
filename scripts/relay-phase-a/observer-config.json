@@ -197,6 +197,11 @@
     "release": "v0.25.4",
     "imageDigest": "sha256:497d9e743360480fecd303b18b4cdbeed0c18415a7e1f9e300a7874e444544bb",
     "source": "b32c630dc4937a821e5594516268f34a4ce97653"
+   },
+   {
+    "release": "v0.25.5",
+    "imageDigest": "sha256:6f32e40cc2fcf2770537c58cd6fe8cf32af8f7268d404f1d44e850009af0b591",
+    "source": "7f8050b15b9aea633d2b0a25c2bbdc9727b0afca"
    }
   ]
  },
