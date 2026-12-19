@@ -1,24 +1,25 @@
 """Verify a tier-0 bundle OFFLINE: unlock the escrow identity with the passphrase on STDIN, decrypt the bundle in memory,
 and check it completely. Run in the compose service `escrow` (no network). Writes nothing.
-  usage: verify-bundle.py tier0-<ts>.tar.age        (a file name under ESCROW_DIR)
+  usage: verify-bundle.py tier0-<ts>.tar.age        (a file name under ESCROW_DIR; its .names.txt must be beside it)
 Checks: unique member names; membership == MANIFEST.json + itself; every size and sha256; the manifest's recipient; every
 REQUIRED member present and non-empty; cluster/secrets.json carries every required key; exactly one raft snapshot, and it
-is internally consistent; the names file (if present) matches the manifest.
+is internally consistent; the names file lists exactly the manifest's names and sizes.
 Prints only counts, names and OK, or FAILED with a reason that carries no secret. Never anything about the passphrase.
 """
-import hashlib, io, json, os, sys, tarfile
+import hashlib, io, json, os, re, sys, tarfile
 
 sys.path.insert(0, "/tools")
 from pyrage import decrypt, passphrase as pp, x25519  # noqa: E402
-from escrow_common import REQUIRED, check_secrets_json, check_snapshot, fail  # noqa: E402
+from escrow_common import REQUIRED, check_secrets_json, check_snapshot, fail, read_passphrase  # noqa: E402
 
 OUT = os.environ.get("ESCROW_OUT", "/out")
-if len(sys.argv) != 2 or "/" in sys.argv[1] or not sys.argv[1].endswith(".tar.age"):
+if len(sys.argv) != 2 or not re.fullmatch(r"[A-Za-z0-9._-]+\.tar\.age", sys.argv[1]):
     fail("usage: verify-bundle.py tier0-<ts>.tar.age")
 bundle = sys.argv[1]
-pw = sys.stdin.buffer.read().decode("utf-8", "replace").rstrip("\r\n")
-if not pw or "\n" in pw:
-    fail("stdin must hold the passphrase on one line")
+nf = f"{OUT}/{bundle[:-len('.tar.age')]}.names.txt"
+if not os.path.isfile(nf):
+    fail(f"{os.path.basename(nf)} is missing; it travels with the bundle")
+pw = read_passphrase()
 recip = open(f"{OUT}/escrow-recipient.txt").read().strip()
 try:
     ident = x25519.Identity.from_str(pp.decrypt(open(f"{OUT}/escrow-identity.age", "rb").read(), pw).decode())
@@ -34,15 +35,18 @@ except Exception:
 del ident
 try:
     with tarfile.open(fileobj=io.BytesIO(plain), mode="r:gz") as t:
-        names = t.getnames()
+        mems = t.getmembers()
+        names = [m.name for m in mems]
         if len(names) != len(set(names)):
             fail("duplicate member names in the bundle")
-        got = {m.name: t.extractfile(m).read() for m in t.getmembers() if m.isfile()}
-except tarfile.TarError:
-    fail(f"{bundle} is not a gzip tar after decryption")
+        if not all(m.isfile() for m in mems):
+            fail("the bundle has non-file members")
+        got = {m.name: t.extractfile(m).read() for m in mems}
+except (tarfile.TarError, EOFError, OSError):
+    fail(f"{bundle} is not a complete gzip tar after decryption")
 del plain
-if set(got) != set(names) or "MANIFEST.json" not in got:
-    fail("the bundle has non-file members or no MANIFEST.json")
+if "MANIFEST.json" not in got:
+    fail("the bundle has no MANIFEST.json")
 man = json.loads(got.pop("MANIFEST.json"))
 members = man.get("members", {})
 if man.get("recipient") != recip:
@@ -61,11 +65,14 @@ snaps = [n for n in got if n.startswith("cluster/openbao-raft-") and n.endswith(
 if len(snaps) != 1:
     fail(f"want exactly one raft snapshot, found {len(snaps)}")
 check_snapshot(got[snaps[0]])
-nf = f"{OUT}/{bundle[:-len('.tar.age')]}.names.txt"
-if os.path.isfile(nf):
-    listed = sorted(line.split(None, 1)[1].strip() for line in open(nf) if line.strip())
-    if listed != sorted(members):
-        fail("the names file does not match MANIFEST.json")
+listed = {}
+for line in open(nf):
+    if line.strip():
+        parts = line.split(None, 1)
+        if len(parts) != 2 or not parts[0].isdigit() or parts[1].strip() in listed:
+            fail("the names file has a malformed or repeated line")
+        listed[parts[1].strip()] = int(parts[0])
+if listed != {n: m["size"] for n, m in members.items()}:
+    fail("the names file does not list exactly the manifest's names and sizes")
 print(f"verify-bundle: OK {bundle}: {len(members)} members + MANIFEST.json, created {man.get('created')}, "
-      f"{len(REQUIRED)} required present, raft snapshot consistent"
-      + (", names file matches" if os.path.isfile(nf) else ""))
+      f"{len(REQUIRED)} required present, raft snapshot consistent, names file matches")

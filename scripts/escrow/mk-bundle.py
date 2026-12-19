@@ -15,7 +15,8 @@ from escrow_common import REQUIRED, SECRETS, check_snapshot, check_secrets_json,
 
 os.umask(0o077)
 TS = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
-R, OUT = "/src/ailab", os.environ.get("ESCROW_OUT", "/out")
+R, OUT = os.environ.get("ESCROW_SRC", "/src/ailab"), os.environ.get("ESCROW_OUT", "/out")
+SSH = os.environ.get("ESCROW_SSH", "/src/ssh")
 
 
 def walk_error(e):
@@ -52,12 +53,13 @@ for base in (f"{R}/kubernetes/infra", f"{R}/tofu"):
                 add("files/" + os.path.relpath(p, R), p)
 if os.path.isfile(f"{R}/.env"):
     add("files/.env", f"{R}/.env")
-for n in sorted(os.listdir("/src/ssh")):
+for n in sorted(os.listdir(SSH)):
     if n.startswith("id_") or n == "known_hosts":
-        add(f"files/ssh/{n}", f"/src/ssh/{n}")
+        add(f"files/ssh/{n}", f"{SSH}/{n}")
 
 # --- B. cluster Secrets (kubectl stdout only, memory only; exact UTF-8 or fail, never a lossy decode)
-K = ["kubectl", "--kubeconfig", "/kube/config", "--context", "admin@ai"]
+K = [os.environ.get("ESCROW_KUBECTL", "kubectl"), "--kubeconfig", os.environ.get("KUBECONFIG", "/kube/config"),
+     "--context", "admin@ai"]
 
 
 def read_secrets():
@@ -82,18 +84,18 @@ members["cluster/secrets.json"] = read_secrets()
 check_secrets_json(members["cluster/secrets.json"])
 
 # --- C. a fresh OpenBao raft snapshot. The root token goes to the pod on stdin, never in argv. The pod-side copy sits
-# in RAM (/dev/shm when writable) and is removed on any exit. Errors report only the exit code.
+# in RAM (/dev/shm; the run fails if it is not writable) and is removed on any exit. Errors report only the exit code.
 tok = json.loads(members["cluster/secrets.json"])["openbao/openbao-breakglass-token"]["root_token"].strip()
 script = ('IFS= read -r BAO_TOKEN; export BAO_TOKEN; '
           'export BAO_ADDR=https://openbao-0.openbao-internal.openbao.svc.cluster.local:8200; '
-          'd=/dev/shm; [ -w "$d" ] || d=/tmp; f=$(mktemp -p "$d" snap.XXXXXX) || exit 2; '
+          '[ -d /dev/shm ] && [ -w /dev/shm ] || exit 2; f=$(mktemp -p /dev/shm snap.XXXXXX) || exit 2; '
           'trap \'rm -f "$f"\' EXIT INT TERM; '
           'bao operator raft snapshot save "$f" >/dev/null 2>&1 || exit 3; cat "$f"')
 r = subprocess.run(K + ["-n", "openbao", "exec", "-i", "openbao-0", "-c", "openbao", "--", "sh", "-c", script],
                    input=(tok + "\n").encode(), capture_output=True)
 del tok
 if r.returncode != 0:
-    fail(f"raft snapshot failed (rc={r.returncode}); check `bao operator raft` on openbao-0")
+    fail(f"raft snapshot failed (rc={r.returncode}; 2 = no writable /dev/shm in the pod); check `bao operator raft` on openbao-0")
 snap_names = check_snapshot(r.stdout)
 members[f"cluster/openbao-raft-{TS}.snap"] = r.stdout
 print(f"raft snapshot: {len(r.stdout)} bytes, members {snap_names}, SHA256SUMS verified")

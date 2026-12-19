@@ -1,15 +1,18 @@
 """Shared definitions for the owner-escrow tools (docs/runbooks/owner-escrow.md). No secrets here."""
-import hashlib, io, json, sys, tarfile
+import gzip, hashlib, io, json, sys, tarfile, zlib
 
-# Members every tier-0 bundle MUST hold. A missing or empty one fails both the build and the verification.
+# Members every tier-0 bundle MUST hold: the live tofu modules' state and tfvars, the keys, and the cluster Secrets.
+# A missing or empty one fails both the build and the verification. kubernetes/infra/reviewers is not listed: the
+# reviewer VMs are out of band (CLAUDE.md inventory) and that module has no live state in the main checkout.
+_MODULES = ("kubernetes/infra", "kubernetes/infra/agent-nodes", "kubernetes/infra/cloudflare",
+            "kubernetes/infra/dev-workers", "kubernetes/infra/registry-lxc", "kubernetes/infra/runners", "tofu")
 REQUIRED = [
     "files/kubernetes/infra/_out/age.agekey",
     "files/kubernetes/infra/_out/kubeconfig",
     "files/kubernetes/infra/_out/talosconfig",
-    "files/kubernetes/infra/terraform.tfstate",
-    "files/tofu/terraform.tfstate",
-    *(f"files/kubernetes/infra/{m}/terraform.tfstate"
-      for m in ("agent-nodes", "cloudflare", "dev-workers", "registry-lxc", "runners")),
+    *(f"files/{m}/terraform.tfstate" for m in _MODULES),
+    *(f"files/{m}/terraform.tfvars" for m in _MODULES),
+    "files/kubernetes/infra/agent-nodes/relay-workers.auto.tfvars",
     "files/ssh/id_ed25519",
     "files/ssh/id_ed25519.pub",
     "cluster/secrets.json",
@@ -28,6 +31,28 @@ def fail(msg):
     sys.exit(f"FAILED: {msg}")
 
 
+def refuse(msg):
+    sys.exit(f"REFUSED: {msg}")
+
+
+def read_passphrase():
+    """The passphrase from STDIN: one line of printable ASCII without surrounding whitespace, or a refusal.
+    Every tool that takes the passphrase uses this, so they all accept exactly the same bytes. Prints nothing."""
+    raw = sys.stdin.buffer.read()
+    try:
+        pw = raw.decode("ascii")
+    except UnicodeDecodeError:
+        refuse("the passphrase must be printable ASCII only")
+    pw = pw.rstrip("\r\n")
+    if not pw or "\n" in pw or "\r" in pw:
+        refuse("stdin must hold exactly one non-empty line")
+    if not all(32 <= ord(c) < 127 for c in pw):
+        refuse("the passphrase must be printable ASCII only")
+    if pw != pw.strip():
+        refuse("the passphrase starts or ends with whitespace (a copy/paste artefact?); remove it and retry")
+    return pw
+
+
 def check_secrets_json(b):
     """cluster/secrets.json must name every Secret with every required key non-empty. Prints nothing from it."""
     try:
@@ -42,15 +67,20 @@ def check_secrets_json(b):
 
 
 def check_snapshot(snap):
-    """An OpenBao raft snapshot: exactly the four members, SHA256SUMS covering meta.json and state.bin, hashes equal."""
+    """An OpenBao raft snapshot: a complete gzip stream (CRC and footer), exactly the four members, each a non-empty
+    regular file, SHA256SUMS covering exactly meta.json and state.bin, and the hashes equal."""
     try:
-        t = tarfile.open(fileobj=io.BytesIO(snap), mode="r:gz")
-    except tarfile.TarError:
-        fail("the raft snapshot is not a gzip tar")
-    with t:
-        names = t.getnames()
+        gzip.decompress(snap)
+    except (OSError, EOFError, zlib.error):
+        fail("the raft snapshot is not a complete gzip stream")
+    with tarfile.open(fileobj=io.BytesIO(snap), mode="r:gz") as t:
+        mems = t.getmembers()
+        names = [m.name for m in mems]
         if len(names) != len(set(names)) or set(names) != SNAP_MEMBERS:
             fail(f"raft snapshot members {sorted(names)}, want {sorted(SNAP_MEMBERS)}")
+        for m in mems:
+            if not m.isfile() or m.size == 0:
+                fail(f"raft snapshot member {m.name} is not a non-empty regular file")
         sums = {}
         for line in t.extractfile("SHA256SUMS").read().decode("ascii", "replace").splitlines():
             if not line.strip():
