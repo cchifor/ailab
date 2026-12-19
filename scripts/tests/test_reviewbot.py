@@ -4914,8 +4914,9 @@ def _ladder_module(tmp, **overrides):
     return load(tmp, **cfg)
 
 
-# The checked-in rollout state of both reviewer hosts (group_vars/reviewers.yml).
+# The checked-in rollout state of both reviewer hosts (group_vars/reviewers.yml, host_vars).
 CHECKED_IN_MODE = "staged"
+CHECKED_IN_OPENBAO = True
 
 
 def reviewer_vars(host):
@@ -5012,14 +5013,14 @@ class ReviewerModeTest(unittest.TestCase):
                     if self.matches(task.get("when", [])):
                         yield (self.render(unit["name"]), unit.get("enabled"), self.render(unit["state"]))
 
-    def test_checked_in_hosts_are_staged_on_the_pinned_wheel_without_new_secrets(self):
+    def test_checked_in_hosts_are_staged_on_the_pinned_wheel(self):
         package = self.tasks("tasks/packaged.yml")
         stat, = [t for t in package if t.get("register") == "pr_reviewer_credentials"]
         fetch, = [t for t in package if t.get("register") == "pr_reviewer_download"]
         for host in ("reviewer-1", "reviewer-2"):
             values = reviewer_vars(host)
             self.assertEqual(CHECKED_IN_MODE, values["pr_reviewer_mode"])
-            self.assertIs(False, values["pr_reviewer_packaged_secrets_from_openbao"])
+            self.assertIs(CHECKED_IN_OPENBAO, values["pr_reviewer_packaged_secrets_from_openbao"])
             self.assertEqual("b99164a7c294deffa59c7a622692ba1a32b31c4ff0decd6df3f9b266384074ee",
                              values["pr_reviewer_wheel_sha256"])
             self.values.update(values, inventory_hostname=host)
@@ -5066,7 +5067,8 @@ class ReviewerModeTest(unittest.TestCase):
 
     def test_only_the_selected_service_can_start_or_restart(self):
         self.assertEqual(CHECKED_IN_MODE, self.values["pr_reviewer_mode"])
-        self.values["pr_reviewer_mode"] = "legacy"
+        # Service selection only: the OpenBao render (and its agent restart) is covered elsewhere.
+        self.values.update(pr_reviewer_mode="legacy", pr_reviewer_packaged_secrets_from_openbao=False)
         old, new = "reviewbot.service", "reviewer.service"
         old_files = ["config.json.j2", "reviewbot.service.j2"]
         new_files = ["config.toml.j2", "reviewer.service.j2"]
@@ -5542,8 +5544,10 @@ class ReviewerModeTest(unittest.TestCase):
 
     def test_openbao_tag_loads_approle_and_renders_the_imported_agent(self):
         host = "reviewer-2"
+        # The Codex-only legacy render, so the packaged-credentials render is off in this scenario.
         self.values.update(reviewer_vars(host), inventory_hostname=host, pr_reviewer_enable_openbao=True,
-                           pr_reviewer_llm_sudo_user="codexrun", playbook_dir="/controller")
+                           pr_reviewer_llm_sudo_user="codexrun", playbook_dir="/controller",
+                           pr_reviewer_packaged_secrets_from_openbao=False)
         self.resolve_codex_login()
         secrets, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "secrets.yml"]
         self.assertTrue(self.matches(secrets["when"]))
@@ -5730,7 +5734,15 @@ class ReviewerModeTest(unittest.TestCase):
             self.values.update(reviewer_vars(host), inventory_hostname=host)
             self.resolve_codex_login()
             self.assertEqual(CHECKED_IN_MODE, self.values["pr_reviewer_mode"])
-            self.assertIs(False, self.values["pr_reviewer_packaged_secrets_from_openbao"])
+            self.assertIs(CHECKED_IN_OPENBAO, self.values["pr_reviewer_packaged_secrets_from_openbao"])
+            # Checked in: staged with the render on, so the agent, guard and preflight run and prepare
+            # the packaged install; the Codex-only legacy render and activation stay off.
+            for task in (agent, guard, preflight, prepare):
+                self.assertTrue(self.matches(task["when"]), task["name"])
+            for task in (legacy, self.activation):
+                self.assertFalse(self.matches(task["when"]), task["name"])
+            # The opt-in itself: with the flag off nothing OpenBao runs.
+            self.values["pr_reviewer_packaged_secrets_from_openbao"] = False
             for task in (agent, legacy, guard, preflight, self.activation):
                 self.assertFalse(self.matches(task["when"]), task["name"])
             self.assertTrue(self.matches(prepare["when"]), "staged prepares the packaged install")
