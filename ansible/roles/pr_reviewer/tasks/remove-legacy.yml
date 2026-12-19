@@ -14,13 +14,6 @@
   register: pr_reviewer_legacy_units
   failed_when: pr_reviewer_legacy_units.skipped_paths | length > 0
 
-- name: Stop legacy timers before checking the frozen state
-  ansible.builtin.systemd_service:
-    name: "{{ item.path | basename }}"
-    state: stopped
-  loop: "{{ pr_reviewer_legacy_units.files }}"
-  when: item.path.endswith('.timer')
-
 - name: Confirm reviewbot is still stopped
   ansible.builtin.systemd_service:
     name: reviewbot.service
@@ -82,13 +75,6 @@
     fail_msg: >-
       Keep both hosts frozen. Compare the database and deployed files with workstation escrow.
       Only a fully removed deployment with a matching receipt can skip these checks.
-
-- name: Disable legacy timers only after verifying both archives
-  ansible.builtin.systemd_service:
-    name: "{{ item.path | basename }}"
-    enabled: false
-  loop: "{{ pr_reviewer_legacy_units.files }}"
-  when: item.path.endswith('.timer')
 
 - name: Close the legacy webhook port
   community.general.ufw:

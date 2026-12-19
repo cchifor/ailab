@@ -1082,10 +1082,44 @@ Keep credentials out of evidence, shell history, process arguments and logs.
    ```
 
 3. Confirm both hosts have no running or posting jobs and no outstanding calls.
-   Run `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off`
+   **Discover every legacy timer on both hosts before changing any enablement.**
+   A timer can start even a disabled service. From the staged checkout root,
+   set `host` to reviewer-1 then reviewer-2 and `target` to its verified `c4`
+   SSH destination. Save each host's original timer names, enablement and
+   active states in private escrow for rollback, including an empty list.
+
+   ```bash
+   set -euo pipefail
+   umask 077
+   d=${ESCROW:?}/${host:?}
+   mkdir -m 700 "$d"
+   ssh "${target:?}" 'sudo -n bash -s' < ansible/roles/pr_reviewer/files/legacy-timers.sh > "$d/timers"
+   while IFS= read -r timer; do
+     ssh -n "$target" sudo -n systemctl show -p Id -p ActiveState -p UnitFileState -p Triggers -- "$timer"
+   done < "$d/timers" > "$d/timers.before"
+   ```
+
+   Cross-check against `systemctl list-timers --all`, `systemctl list-unit-files --type=timer`
+   and `systemctl show reviewbot.service -p TriggeredBy`. Include `reviewbot.timer`,
+   **all** `reviewbot-*.timer` units and any other timer that starts reviewbot.
+   Resolve unexpected units or indirect triggers before continuing. Once both
+   records are complete, stop and disable every listed timer on **both** hosts
+   (repeat with the same host and target mapping).
+
+   ```bash
+   while IFS= read -r timer; do
+     ssh -n "$target" sudo -n systemctl disable --now -- "$timer"
+     ssh -n "$target" sudo -n systemctl show -p Id -p ActiveState -p UnitFileState -- "$timer"
+   done < "${ESCROW:?}/${host:?}/timers"
+   ```
+
+   Require every timer inactive and disabled. Recheck the drain, then from
+   `ansible/` run `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off`
    in one batch. Verify both units disabled and inactive with PID 0 on each host,
    ports 8477 and 8478 quiet and no restart timers. Keep **all** publishers stopped
-   through both exports. A legacy restart can turn posting into queued and lose
+   through both exports. Both off and packaged repeat the timer stop and
+   disablement before stopping reviewbot, even when removal is deferred.
+   A legacy restart can turn posting into queued and lose
    evidence. If either restarts, stop and reconstruct possible sends from earlier
    copies, journals and Gitea before continuing.
 4. Reconcile the frozen open heads against both job histories and every page of
@@ -1098,8 +1132,8 @@ Keep credentials out of evidence, shell history, process arguments and logs.
    head if the package cannot recognize them.
 5. On each host preserve the stopped `/var/lib/reviewbot/state.sqlite`, its
    `-wal`, `-shm` and journal if present, plus redacted journals, **off-host**
-   in the protected workstation escrow area. Create separate directories for
-   each host under the window directory and record its kind. Verify file hashes
+   in the protected workstation escrow area. Use the separate directories
+   created for each host above and record its kind. Verify file hashes
    on the destination. SQLite does not identify its bot. Then checkpoint the stopped
    source as the legacy service user on **each** host, keeping the original archive.
 
@@ -1380,6 +1414,9 @@ ansible-playbook reviewers.yml -t reviewbot \
 Verify both recaps, legacy code, config, unit, firewall, flags, ownership and
 startup recovery. Confirm only legacy is active and inspect both queues.
 Persist the same legacy settings and disabled merges in reviewed main inventory.
+Only after reconciliation, restore each host's timer enablement from its
+`timers.before` record. Enable only previously enabled units and start only
+previously active timers. Check for catch-up runs and verify both states.
 Clear only the window's flags together. Verify signed delivery, successful sweeps,
 Forge handling and no duplicate reviews before the owner restores legacy merges.
 Resume scheduled convergence only with the verified rollback inventory on main.
