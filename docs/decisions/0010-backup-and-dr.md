@@ -156,3 +156,27 @@ belong together because they share one failure mode — *the label is not where 
 `VeleroBackupPartiallyFailing` is the compensating control for the first. The second is benign today
 (the claim is captured, its data is not, and the data is scratch) but it is an inconsistency that
 should be closed in the owning repo rather than carried here.
+
+### OpenBao's root material is not in Velero (2026-12-19)
+
+Both schedules include the `openbao` namespace, and Velero's resource tarballs are not Kopia-encrypted: a
+copy of the unseal key next to the vault's storage, on the NAS bucket and in its Drive copy, would let anyone
+with that bucket unseal the vault and act as root. So the five Secrets that hold OpenBao's unseal key or a
+privileged token (`openbao-keys`, `openbao-breakglass-token`, `openbao-operator-provisioner-token`, and,
+during a first bootstrap only, `openbao-bootstrap-token` and `openbao-boot`) carry
+`velero.io/exclude-from-backup=true`, which Velero honours on each item's own labels. Their writers are the
+retired AgentForge image's code or a hand ceremony, so no manifest can carry the label: the
+`openbao-backup-exclusion` CronJob (`security/openbao/backup-exclusion.yaml`) patches it onto them every 15
+minutes, and `OpenBaoSecretNotExcludedFromBackup` pages when one stays unlabelled for 35 minutes, which also
+covers kube-state-metrics losing the label. The CronJob's `patch` grant on those five names is not label-only
+by itself: a ValidatingAdmissionPolicy denies its ServiceAccount every change but that label, and the read
+that a patch's answer allows stays an accepted residual, no wider than who can already run pods in
+`openbao`. The other residual is a Secret written in the 15 minutes before a backup, which only a first
+bootstrap does. Recovery uses the escrows instead of Velero: the SOPS copy of `openbao-keys`
+(`kubernetes/infra/openbao-unseal.sops.yaml`, verified against the live Secret on 2026-12-19), then the
+owner's tier-0 escrow bundle, which also holds the breakglass token (`docs/runbooks/openbao-recovery.md`,
+"Restoring OpenBao without its Secrets in Velero"). Backups taken before the label were left untouched and
+age out under their TTLs. The last one holding the Secrets is the last weekly before the labeller's first
+run: the weekly of 2026-12-13, expiring 2027-01-12, if that run came before the weekly of 2026-12-20 03:00Z,
+and otherwise that weekly, expiring 2027-01-19. The pull request that added this records which, from the
+first backup after its merge. The nightly sync removes each Drive copy after Velero's garbage collection.
