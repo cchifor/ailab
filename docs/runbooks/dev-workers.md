@@ -859,7 +859,7 @@ The private `pr_reviewer_coord_repo` stays outside org automation. Every entry i
 `pr_reviewer_reserved_repos` must also appear in `pr_reviewer_repos`. Both staged and
 packaged require paths for `gitea_pat`, `webhook_secret` and `router_key`. Before stopping
 legacy, packaged mode checks that each source is a nonempty regular file. Systemd reads
-the files on service start. Restart after rotation.
+the files on service start.
 
 **Cold boot with OpenBao.** The files under `/run/reviewer-secrets/` disappear
 on reboot. The agent starts before it finishes rendering them. In staged and
@@ -873,6 +873,26 @@ Check `journalctl -b -u openbao-agent -u reviewer-secrets-ready`, fix the render
 and repeat the metadata checks above. Only in packaged mode, with reviewbot
 stopped and disabled, run `sudo systemctl start reviewer.service` and check its
 status and loopback listener.
+
+**Rotate credentials on an active packaged host.** Systemd copies the PAT,
+webhook secret and router key into the service's private credential directory
+at startup. A running reviewer keeps the old copies after OpenBao replaces
+the source files. A normal unchanged converge can also leave it running.
+Restart manually once per rotation. The three files render independently, so a
+restart after each write could interrupt a review and load a mix of old and
+new values.
+
+1. Schedule a quiet window, pause deliveries and drain in-flight reviews.
+   Coordinate the webhook secret change with the sender. Keep the old PAT and
+   router key valid until the replacement works where overlap is possible.
+2. Update the host's KV document, wait for the changed files to be replaced
+   and check their timestamps and metadata as above. Never print their contents.
+3. On that host run `sudo systemctl try-restart reviewer.service`, then
+   `systemctl is-active reviewer.service`. This leaves a stopped service stopped.
+   In packaged mode require an active service and a listener on `127.0.0.1:8478`.
+   Confirm signed delivery and a successful review before revoking superseded
+   credentials and resuming normal traffic. In legacy or staged mode leave the
+   packaged unit stopped. Its next start will load the current files.
 
 **Webhook prerequisite for packaged mode**
 
