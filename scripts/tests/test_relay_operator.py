@@ -72,6 +72,21 @@ class CallCleanup(unittest.TestCase):
         self.assertNotIn("SENTINEL_PW", " ".join(run.call_args.args[0]))  # the password is never in argv
         self.assertEqual(run.call_args.kwargs["input"], b"SENTINEL_PW_do_not_leak\n")
 
+    def test_call_forwards_op_arguments_verbatim(self):
+        # revoke-agent-key's name has spaces and parentheses: argv goes to docker as a list, never through a shell
+        mock.patch.object(ro, "grant").start()
+        mock.patch.object(ro, "counts", return_value="1 memberships, 0 sessions").start()
+        done = subprocess.CompletedProcess([], 0, stdout=b"{}", stderr=b"")
+        run = mock.patch.object(ro.subprocess, "run", return_value=done).start()
+        op = ["revoke-agent-key", "75ebca20-0000-4000-8000-000000000003", "--expect-name", "a b (c) 'q'",
+              "--expect-host", "97669703f7cd", "--allow-recently-used"]
+        with mock.patch.object(sys, "stdout", mock.Mock(buffer=io.BytesIO())):
+            self.assertEqual(ro.call(list(op)), 0)
+        argv = run.call_args.args[0]
+        self.assertIsInstance(argv, list)
+        self.assertNotIn("shell", run.call_args.kwargs)
+        self.assertEqual(argv[-len(op) - 2:], ["--username", CREDS["username"], *op])
+
     def test_unconfirmed_revoke_is_rc3_and_failed_sso_is_rc5(self):
         self.revoke.return_value = "1 memberships, 0 sessions"
         self.assertEqual(ro.cleanup(SUBJECT, UID, 0), 3)
