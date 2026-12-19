@@ -1093,7 +1093,9 @@ account with **no Relay membership at rest**:
    explicit User-Agent (Cloudflare refuses Python's default). The session cookie stays in memory;
    `/api/auth/me` must say `relay-operator (automation)` and `admin`;
 3. ONE call from the allowlist: `me`, `list-installations`, `get-installation ID`,
-   `enrollment-token ID [--ttl S]`. There is no approve, no grant, no policy and no key reveal;
+   `enrollment-token ID [--ttl S]`, `list-agent-keys [--match TEXT]`,
+   `revoke-agent-key ID --expect-name NAME [--expect-host HOST]`. There is no approve, no grant, no
+   policy, no key creation and no key reveal;
 4. `POST /api/auth/logout` with `Origin` (without it the 403 would leave the session alive for 8 h),
    then `/api/auth/me` must answer 401;
 5. in a `finally` that already covers the grant (`member.js` can commit and still report a transport
@@ -1120,6 +1122,30 @@ python scripts/relay-operator.py call enrollment-token <installation-id> --ttl 9
 
 (On Windows, `kubectl.exe` has no `/dev/stdin`. Build the Secret JSON in memory and pipe it to
 `kubectl create -f -` instead.)
+
+**Revoking an unused agent (bus) key.** This is the console's Revoke (`DELETE /api/agent-keys/:id`,
+admin only). It closes the key's session and keeps its identity for history. Revoking removes
+authority and grants none, so it is safe for a just-in-time identity: nothing depends on this
+identity's membership afterwards. Each step is one `call`, so each gets its own grant and revoke:
+
+```bash
+# 1. Find the full id. The list never carries a token or its hash, and --match filters on id, name,
+#    principal or host.
+python scripts/relay-operator.py call list-agent-keys --match 7ccc8d7a
+# 2. Revoke the key. NAME, and HOST when given, must match the key exactly, and it must not be revoked
+#    already. Otherwise nothing is sent.
+python scripts/relay-operator.py call revoke-agent-key <key-uuid> --expect-name "<exact name>" [--expect-host <host>]
+```
+
+`revoke-agent-key` lists the keys, sends the one DELETE, and lists them again. It exits 0 only when the
+read-back shows `revoked` with a `revokedAt`, and it prints the key before and after. Relay's
+`revokedBy` is user `a2d7daaa-…` (relay-operator). Before revoking a key that was used recently, ask
+its owner whether a live session still uses it. A revoked key cannot be restored: a still-needed agent
+asks for a new key through the device grant.
+
+Do not use `relay-e2e-admin` in a validation window for this. That identity's allowlist and its close
+are scoped to the window's test installation and the agents it added, and holding the window would
+block acceptance runs.
 
 **Audit.** Keycloak records `LOGIN`, `CODE_TO_TOKEN` and errors for the account (realm events,
 90 days: `kc get events -r relay -q user=72e99c0a-fce0-42f1-8e2a-af1363b5aa4f`). Relay's logout does not

@@ -13,6 +13,14 @@ OPs (the allowlist; nothing else is reachable):
     get-installation ID                 GET  /api/infrastructure/installations/ID
     enrollment-token ID [--ttl S]       POST /api/infrastructure/installations/ID/enrollment-token
                                         (new operationId each time; ONLY the raw token goes to stdout)
+    list-agent-keys [--match TEXT]      GET  /api/agent-keys, each key reduced to KEY_FIELDS (the list
+                                        never carries a token or its hash); --match keeps keys whose id,
+                                        name, principal or host contains TEXT
+    revoke-agent-key ID --expect-name NAME [--expect-host HOST]
+                                        GET /api/agent-keys: the key must exist, carry exactly NAME (and
+                                        HOST) and not be revoked yet; then DELETE /api/agent-keys/ID (the
+                                        console's Revoke: it closes the key's session, the identity stays
+                                        for history); then GET again: done only when it reads `revoked`
 
 Flow: Relay /api/auth/oidc -> Keycloak login form (#kc-form-login) -> Relay /api/auth/callback ->
 relay_session (memory only) -> /api/auth/me must say role admin -> the OP -> POST /api/auth/logout
@@ -40,6 +48,10 @@ ISSUER = "https://id.chifor.me/realms/relay"
 EXPECTED_NAME = "relay-operator (automation)"
 REDACT = {"enrollmentToken", "token", "recoveryGeneration"}
 UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$")
+# What list-agent-keys and revoke-agent-key print of a key (server/agent-keys/console.ts keyView). The view has
+# no secret; the projection keeps the output to what picking and checking a key needs.
+KEY_FIELDS = ("id", "name", "prefix", "source", "state", "principalName", "role", "reportedHost",
+              "reportedHarness", "createdAt", "activatedAt", "lastUsedAt", "expiresAt", "revokedAt", "revokedBy")
 
 
 class Fail(Exception):
@@ -167,6 +179,49 @@ def redact(o):
     return o
 
 
+def key_view(k) -> dict:
+    return {f: k.get(f) for f in KEY_FIELDS} if isinstance(k, dict) else {}
+
+
+def list_keys(c: Client) -> list[dict]:
+    st, out = c.api("GET", "/api/agent-keys")
+    keys = out.get("keys") if isinstance(out, dict) else None
+    if st != 200 or not isinstance(keys, list):
+        raise Fail(f"GET /api/agent-keys: HTTP {st}")
+    return [key_view(k) for k in keys if isinstance(k, dict)]
+
+
+def key_matches(k: dict, text: str) -> bool:
+    t = text.lower()
+    return any(t in str(k.get(f) or "").lower() for f in ("id", "name", "principalName", "reportedHost"))
+
+
+def revoke_refusal(key: dict | None, name: str, host: str | None) -> str | None:
+    """Why revoke-agent-key must not send the DELETE, or None. The name (and host) guard a mistyped ID."""
+    if key is None:
+        return "no agent key has this ID"
+    if key.get("name") != name:
+        return f"the key's name is {key.get('name')!r}, not {name!r}"
+    if host is not None and key.get("reportedHost") != host:
+        return f"the key's reported host is {key.get('reportedHost')!r}, not {host!r}"
+    if key.get("state") == "revoked" or key.get("revokedAt"):
+        return "the key is already revoked"
+    return None
+
+
+def revoke_key(c: Client, key_id: str, name: str, host: str | None) -> dict:
+    before = next((k for k in list_keys(c) if k.get("id") == key_id), None)
+    why = revoke_refusal(before, name, host)
+    if why:
+        raise Fail(f"revoke-agent-key: refused, nothing sent: {why}")
+    st, out = c.api("DELETE", f"/api/agent-keys/{key_id}")
+    if st != 200 or not isinstance(out, dict) or out.get("keyId") != key_id:
+        raise Fail(f"DELETE /api/agent-keys/{key_id}: HTTP {st}: {redact(out)!r:.200}")
+    after = next((k for k in list_keys(c) if k.get("id") == key_id), None)
+    done = bool(after) and after.get("state") == "revoked" and bool(after.get("revokedAt"))
+    return {"status": st, "revoked": done, "result": redact(out), "before": before, "after": after}
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--relay", default="https://relay.chifor.me")
@@ -176,11 +231,16 @@ def main() -> int:
     sub.add_parser("list-installations")
     g = sub.add_parser("get-installation"); g.add_argument("id")
     t = sub.add_parser("enrollment-token"); t.add_argument("id"); t.add_argument("--ttl", type=int, default=900)
+    lk = sub.add_parser("list-agent-keys"); lk.add_argument("--match")
+    rk = sub.add_parser("revoke-agent-key"); rk.add_argument("id")
+    rk.add_argument("--expect-name", required=True); rk.add_argument("--expect-host")
     a = p.parse_args()
     if getattr(a, "id", None) is not None and not UUID_RE.match(a.id):
         p.error("ID must be a lowercase UUID")
     if a.op == "enrollment-token" and not 60 <= a.ttl <= 3600:
         p.error("--ttl must be 60..3600")
+    if a.op == "revoke-agent-key" and not a.expect_name.strip():
+        p.error("--expect-name must not be empty")
     password = sys.stdin.readline().rstrip("\r\n")
     if not password:
         p.error("password expected on stdin")
@@ -202,6 +262,14 @@ def main() -> int:
                 raise Fail(f"enrollment-token: HTTP {st}, no fresh token (a retry must use a NEW operationId)")
             sys.stdout.write(tok)
             sys.stdout.flush()
+        elif a.op == "list-agent-keys":
+            keys = [k for k in list_keys(c) if not a.match or key_matches(k, a.match)]
+            print(json.dumps({"status": 200, "count": len(keys), "keys": keys}, indent=1))
+        elif a.op == "revoke-agent-key":
+            out = revoke_key(c, a.id, a.expect_name, a.expect_host)
+            print(json.dumps(out, indent=1))
+            if not out["revoked"]:
+                raise Fail("revoke-agent-key: the DELETE answered 200 but the read-back does not show it revoked")
         else:
             path = {"me": "/api/auth/me", "list-installations": "/api/infrastructure/installations",
                     "get-installation": f"/api/infrastructure/installations/{getattr(a, 'id', '')}"}[a.op]

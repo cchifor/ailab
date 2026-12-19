@@ -13,7 +13,8 @@
     python scripts/relay-operator.py status               # membership/session counts, Keycloak user state
 
 `call` OPs are relay-admin-call.py's allowlist (me, list-installations, get-installation ID,
-enrollment-token ID [--ttl S]); its stdout passes through unchanged (enrollment-token: the raw token
+enrollment-token ID [--ttl S], list-agent-keys [--match TEXT], revoke-agent-key ID --expect-name NAME
+[--expect-host HOST]); its stdout passes through unchanged (enrollment-token: the raw token
 only, for piping straight into a Secret). The identity holds Relay admin ONLY between the grant and
 the revoke of one `call`; the revoke runs in a finally block and is read back. It must never approve
 grants, creation policies or delegations: Relay re-checks the approver's CURRENT admin membership at
