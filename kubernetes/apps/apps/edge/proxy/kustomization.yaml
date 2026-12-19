@@ -23,3 +23,16 @@ configMapGenerator:
       - site-specpulse-ai.caddy
       - cert-reloader.sh
       - cert-probe.sh
+
+# Temporary forward recovery for the hosted maintenance exercise. Remove this
+# patch only in the same commit that clears the keys in maintenance.yaml.
+patches:
+  - target:
+      version: v1
+      kind: ConfigMap
+      name: edge-maintenance
+      namespace: edge
+    patch: |-
+      - op: add
+        path: /data
+        value: {}
