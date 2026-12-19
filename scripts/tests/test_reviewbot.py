@@ -5872,11 +5872,19 @@ class ReviewerModeTest(unittest.TestCase):
         for mode in ("legacy", "off", "staged", "packaged"):
             self.values.update(pr_reviewer_mode=mode)
             self.assertEqual(mode in ("staged", "packaged"), self.matches(self.interval["when"]))
-        for value in (None, True, "60", 60.0, 29, 30, 60, 3600, 3601):
+        for value in (None, True, "60", 60.0, 29, 30, 60, 300, 301, 3600):
             with self.subTest(value=value):
                 self.values["pr_reviewer_packaged_reconcile_s"] = value
-                valid = type(value) is int and value in (30, 60, 3600)
+                valid = type(value) is int and value in (30, 60, 300)
                 self.assertEqual(valid, self.matches(self.interval["ansible.builtin.assert"]["that"]))
+
+    def test_longest_reconciliation_interval_stays_under_the_discovery_alert(self):
+        # The engine jitters each cycle by x0.8-1.2; allow two minutes of scan time on top.
+        bound, = [int(m.group(1)) for c in self.interval["ansible.builtin.assert"]["that"]
+                  for m in [re.search(r"pr_reviewer_packaged_reconcile_s <= (\d+)", str(c))] if m]
+        rules = (ROOT / "kubernetes/apps/infrastructure/monitoring/reviewer-rules.yaml").read_text()
+        threshold = int(re.search(r"reviewer_discovery_age_seconds\{[^}]*\}\) > (\d+)", rules).group(1))
+        self.assertLessEqual(bound * 1.2 + 120, threshold)
 
     def test_seat_shape_and_reservations(self):
         gate = self.seat

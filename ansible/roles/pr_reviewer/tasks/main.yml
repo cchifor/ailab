@@ -103,8 +103,9 @@
         that:
           - pr_reviewer_packaged_reconcile_s is integer
           - pr_reviewer_packaged_reconcile_s >= 30
-          - pr_reviewer_packaged_reconcile_s <= 3600
-        fail_msg: Set pr_reviewer_packaged_reconcile_s to an integer from 30 to 3600 seconds.
+          # ReviewerDiscoveryStale fires above 600 s: the longest jittered cycle (x1.2) plus scan time must stay under it.
+          - pr_reviewer_packaged_reconcile_s <= 300
+        fail_msg: Set pr_reviewer_packaged_reconcile_s to an integer from 30 to 300 seconds.
       when: pr_reviewer_mode in ['staged', 'packaged']
 
     - name: Require one router seat and reviewed reservations
