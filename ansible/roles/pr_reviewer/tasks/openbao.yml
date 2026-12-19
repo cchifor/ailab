@@ -9,7 +9,7 @@
 #
 # Deliberately smaller than dev_worker's plumbing: no `cred` (nothing else to read — the reviewer
 # AppRole policy is this one document and nothing more), no sink readers, one template. Opt-in via
-# pr_reviewer_enable_openbao; only meaningful on the codex persona, and main.yml gates on both.
+# pr_reviewer_enable_openbao; only meaningful on the codex persona, and legacy.yml gates on both.
 # Cluster side: the reviewer-N AppRole + policy (devworker-provision-job.yaml) and the secret-id
 # mint (docs/runbooks/openbao-dev-workers.md (e)) — the pair lands in reviewbot.sops.yaml as
 # reviewbot_openbao_credentials.<inventory_hostname>.{role_id,secret_id}.
@@ -23,7 +23,7 @@
 
 # The agent creates a missing destination directory itself — as root — and codex needs to write
 # its own sessions/config next to auth.json, so the directory has to exist user-owned first.
-# main.yml already creates it 0700 for the codex persona; repeated here so a `-t openbao` run does
+# legacy.yml already creates it 0700 for the codex persona; repeated here so a `-t openbao` run does
 # not depend on a task its tag excludes.
 - name: Ensure the isolated codex user's ~/.codex exists
   ansible.builtin.file:

@@ -4913,8 +4913,8 @@ def _ladder_module(tmp, **overrides):
     return load(tmp, **cfg)
 
 
-def reviewer_config(host):
-    """Render the shipped config with role defaults, reviewer group vars and host overrides."""
+def reviewer_vars(host):
+    """Load role defaults, reviewer group vars and host overrides."""
     import jinja2
 
     ansible = ROOT / "ansible"
@@ -4924,16 +4924,441 @@ def reviewer_config(host):
                  ansible / "host_vars" / f"{host}.yml"):
         values.update(AllowlistDefaultsTest._strict_yaml(path.read_text(encoding="utf-8")))
     env = jinja2.Environment(undefined=jinja2.StrictUndefined)
-    env.filters["to_json"] = json.dumps
     # Ansible expands the nested key path before the seat list reaches to_json.
     for seat in values["pr_reviewer_llm_seats"]:
         seat["key_file"] = env.from_string(seat["key_file"]).render(values)
+    return values
+
+
+def reviewer_config(host):
+    import jinja2
+
+    values = reviewer_vars(host)
+    role = ROOT / "ansible/roles/pr_reviewer"
+    env = jinja2.Environment(undefined=jinja2.StrictUndefined)
+    env.filters["to_json"] = json.dumps
     template = env.from_string((role / "templates/config.json.j2").read_text(encoding="utf-8"))
     rendered = template.render(values)
     # This helper expands only the seat key path; any other templated value would reach the config as
     # literal Jinja, so fail loudly instead of testing an unrendered value.
     assert "{{" not in rendered and "{%" not in rendered, "reviewer_config left a template expression unrendered"
     return json.loads(rendered)
+
+
+class ReviewerModeTest(unittest.TestCase):
+    """Render the checked-in gates and templates with the same inventory as reviewer_config."""
+
+    role = ROOT / "ansible/roles/pr_reviewer"
+
+    def setUp(self):
+        import jinja2
+
+        self.env = jinja2.Environment(undefined=jinja2.StrictUndefined, trim_blocks=True)
+        self.env.filters.update(to_json=json.dumps, bool=bool, extract=lambda key, mapping: mapping[key],
+                                difference=lambda a, b: list(set(a) - set(b)))
+        self.env.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
+        self.main = self.tasks("tasks/main.yml")
+        self.block = self.main[0]["block"]
+        self.activation = self.main[-1]
+        (self.mode, self.fleet, self.rollback, self.mixed, self.pins, self.seat, self.ingress) = [
+            t for t in self.block if "ansible.builtin.assert" in t]
+        self.values = dict(reviewer_vars("reviewer-1"), **self.main[0]["vars"],
+                           ansible_check_mode=False, groups={}, hostvars={}, ansible_play_batch=[],
+                           inventory_hostname="a", ansible_managed="managed",
+                           pr_reviewer_legacy_pat="present", pr_reviewer_legacy_webhook_secret="present")
+
+    def tasks(self, path):
+        return AllowlistDefaultsTest._strict_yaml((self.role / path).read_text(encoding="utf-8"))
+
+    def render(self, text):
+        return self.env.from_string(text).render(self.values)
+
+    def matches(self, conditions):
+        if isinstance(conditions, str):
+            conditions = [conditions]
+        return all(self.env.compile_expression(c, undefined_to_none=False)(self.values) for c in conditions)
+
+    def actions(self, tasks):
+        # Keep the import's when, just as Ansible does. Include all notified handlers
+        # as if everything changed, so a restart can't sneak past a gated start.
+        for task in tasks:
+            if "block" in task:
+                if self.matches(task.get("when", [])):
+                    yield from self.actions(task["block"])
+            elif "ansible.builtin.import_tasks" in task:
+                if self.matches(task.get("when", [])):
+                    yield from self.actions(self.tasks("tasks/" + task["ansible.builtin.import_tasks"]))
+            elif "ansible.builtin.template" in task:
+                if not task.get("check_mode") and self.matches(task.get("when", [])):
+                    yield task["ansible.builtin.template"]["src"]
+            else:
+                unit = task.get("ansible.builtin.systemd_service", task.get("ansible.builtin.systemd", {}))
+                if unit.get("name") == "openbao-agent.service" or ("state" not in unit and "enabled" not in unit):
+                    continue
+                for item in self.values["pr_reviewer_units"]["results"] if "loop" in task else [None]:
+                    self.values["item"] = item
+                    if self.matches(task.get("when", [])):
+                        yield (self.render(unit["name"]), unit.get("enabled"), self.render(unit["state"]))
+
+    def test_only_the_selected_service_can_start_or_restart(self):
+        self.assertEqual("legacy", self.values["pr_reviewer_mode"])
+        old, new = "reviewbot.service", "reviewer.service"
+        old_files = ["config.json.j2", "reviewbot.service.j2"]
+        new_files = ["config.toml.j2", "reviewer.service.j2"]
+        legacy = old_files + [(old, True, "started"), (old, None, "restarted")]
+        units = [{"item": name, "status": {"LoadState": "loaded"}} for name in (old, new)]
+        self.values.update(pr_reviewer_units={"results": units}, pr_reviewer_pending={"stat": {"exists": True}})
+        stop_old, stop_new = (old, False, "stopped"), (new, False, "stopped")
+        tasks = self.main + self.tasks("handlers/main.yml")
+        units[1]["status"]["LoadState"] = "not-found"
+        self.assertEqual(legacy, list(self.actions(tasks)))
+        with mock.patch.dict(self.values, pr_reviewer_legacy_pat=""):
+            self.assertNotIn((old, True, "started"), list(self.actions(self.main)))
+        self.values["pr_reviewer_mode"] = "staged"
+        self.assertEqual(new_files + [stop_new] + legacy, list(self.actions(tasks)))
+        units[1]["status"]["LoadState"] = "loaded"
+        for mode, expected in {
+            "legacy": [stop_new] + legacy,
+            "staged": new_files + [stop_new] + legacy,
+            "off": [stop_old, stop_new],
+            "packaged": new_files + [stop_old, (new, True, "restarted")],
+        }.items():
+            with self.subTest(mode=mode):
+                self.values["pr_reviewer_mode"] = mode
+                self.assertEqual(expected, list(self.actions(tasks)))
+        self.values.update(pr_reviewer_mode="packaged", pr_reviewer_pending={"stat": {"exists": False}})
+        self.assertEqual((new, True, "started"), list(self.actions(tasks))[-1])
+
+    def test_refuse_unknown_modes_missing_pins_mixed_units_and_failed_stop(self):
+        mode = self.mode["ansible.builtin.assert"]["that"]
+        pins = self.pins["ansible.builtin.assert"]["that"]
+        mixed = self.mixed["ansible.builtin.assert"]["that"]
+        self.assertTrue(self.matches(mode))
+        self.values["pr_reviewer_mode"] = "typo"
+        self.assertFalse(self.matches(mode))
+        pin_gate = self.pins["when"]
+        for selection in ("legacy", "off"):
+            self.values["pr_reviewer_mode"] = selection
+            self.assertFalse(self.matches(pin_gate))
+        for selection in ("staged", "packaged"):
+            self.values["pr_reviewer_mode"] = selection
+            self.assertTrue(self.matches(pin_gate))
+            self.assertFalse(self.matches(pins))
+        self.values.update(pr_reviewer_wheel_url="https://example.org/reviewer-1.0-py3-none-any.whl",
+                           pr_reviewer_wheel_sha256="a" * 64)
+        self.assertTrue(self.matches(pins))
+        self.values["pr_reviewer_wheel_sha256"] = "bad"
+        self.assertFalse(self.matches(pins))
+        self.values.update(groups={"reviewers": ["a", "b"]}, ansible_play_batch=["a", "b"],
+                           hostvars={"a": {"pr_reviewer_mode": "packaged"}, "b": {}})
+        self.assertFalse(self.matches(mode))
+        self.values["hostvars"]["b"]["pr_reviewer_mode"] = "packaged"
+        self.assertTrue(self.matches(mode))
+        enabled = {"LoadState": "loaded", "UnitFileState": "enabled", "ActiveState": "inactive"}
+        peer = dict(enabled)
+        self.values["pr_reviewer_units"] = {"results": [{"status": enabled}, {"status": peer}]}
+        self.assertFalse(self.matches(mixed))
+        peer["UnitFileState"] = "disabled"
+        self.assertTrue(self.matches(mixed))
+        self.values["pr_reviewer_stopped"] = {"status": peer}
+        self.assertFalse(self.matches(self.block[-1]["failed_when"]))
+        peer["ActiveState"] = "active"
+        self.assertTrue(self.matches(self.block[-1]["failed_when"]))
+
+    def passes_switch_checks(self):
+        for task in (self.fleet, self.rollback, self.mixed):
+            if not self.matches(task.get("when", [])):
+                continue
+            for name, expr in task.get("vars", {}).items():
+                self.values[name] = self.env.compile_expression(expr.strip()[2:-2])(self.values)
+            if not self.matches(task["ansible.builtin.assert"]["that"]):
+                return False
+        return True
+
+    def test_fleet_requires_exact_inventory_and_both_hosts_in_batch(self):
+        hosts = ["reviewer-1", "reviewer-2"]
+        self.assertEqual(hosts, self.values["pr_reviewer_expected_hosts"])
+        self.values.update(inventory_hostname=hosts[0], ansible_play_batch=hosts,
+                           pr_reviewer_units={"results": []})
+        for mode in ("off", "packaged"):
+            self.values.update(pr_reviewer_mode=mode)
+            for group in (None, [], hosts[:1], hosts + ["extra"], ["reviewer-1", "other"]):
+                with self.subTest(mode=mode, group=group):
+                    self.values.update(groups={} if group is None else {"reviewers": group})
+                    self.assertFalse(self.passes_switch_checks())
+            self.values.update(groups={"reviewers": hosts[::-1]})
+            self.assertTrue(self.passes_switch_checks())
+            with mock.patch.dict(self.values, ansible_play_batch=hosts[:1]):
+                self.assertFalse(self.passes_switch_checks())
+
+    def test_partial_batch_after_staging_and_dev_worker_opt_in(self):
+        mode = self.mode["ansible.builtin.assert"]["that"]
+        inactive = dict(LoadState="loaded", UnitFileState="disabled", ActiveState="inactive")
+        legacy = dict(inactive, UnitFileState="enabled", ActiveState="active")
+        self.values.update(groups={"reviewers": ["a", "b"]}, ansible_play_batch=["a"],
+                           hostvars={"a": {}, "b": {}},
+                           pr_reviewer_units={"results": [{"item": "reviewbot.service", "status": legacy},
+                                                          {"item": "reviewer.service", "status": inactive}]})
+        for selection in ("legacy", "staged", "off", "packaged"):
+            for host in self.values["hostvars"].values():
+                host["pr_reviewer_mode"] = selection
+            self.values.update(pr_reviewer_mode=selection)
+            self.assertTrue(self.matches(mode))
+            fleet = selection in ("off", "packaged")
+            self.assertEqual(fleet, self.render(self.main[0]["any_errors_fatal"]) == "True")
+            self.assertEqual(not fleet, self.passes_switch_checks())
+        self.values.update(inventory_hostname="worker", ansible_play_batch=["worker"], pr_reviewer_mode="legacy")
+        self.assertTrue(self.matches(mode) and self.passes_switch_checks())
+
+    def test_leaving_packaged_requires_off_even_without_limit(self):
+        hosts = ["reviewer-1", "reviewer-2"]
+        stopped = dict(LoadState="loaded", UnitFileState="disabled", ActiveState="inactive")
+        status = dict(stopped)
+        self.values.update(inventory_hostname=hosts[0], groups={"reviewers": hosts},
+                           pr_reviewer_units={"results": [{"item": "reviewbot.service", "status": stopped},
+                                                          {"item": "reviewer.service", "status": status}]})
+        self.assertTrue(self.rollback["any_errors_fatal"])
+        for enabled, active in (("enabled", "inactive"), ("disabled", "active"), ("enabled-runtime", "failed")):
+            status.update(UnitFileState=enabled, ActiveState=active)
+            for batch in (hosts[:1], hosts):
+                self.values.update(ansible_play_batch=batch)
+                for mode in ("legacy", "staged", "off"):
+                    with self.subTest(batch=batch, mode=mode, enabled=enabled, active=active):
+                        self.values.update(pr_reviewer_mode=mode)
+                        self.assertEqual(mode == "off" and batch == hosts, self.passes_switch_checks())
+        status.update(stopped)
+        for mode in ("legacy", "staged"):
+            self.values.update(pr_reviewer_mode=mode)
+            self.assertTrue(self.passes_switch_checks())
+
+    def test_rollback_from_failed_packaged_unit_requires_disablement(self):
+        failed = dict(LoadState="loaded", ActiveState="failed", UnitFileState="enabled")
+        units = [{"item": "reviewbot.service", "status": dict(failed, ActiveState="inactive", UnitFileState="disabled")},
+                 {"item": "reviewer.service", "status": failed}]
+        self.values.update(pr_reviewer_units={"results": units}, pr_reviewer_stopped={"status": failed},
+                           pr_reviewer_mode="off")
+        verify = self.block[-1]["failed_when"]
+        self.assertTrue(self.matches(verify))
+        self.assertIn(("reviewer.service", False, "stopped"), list(self.actions(self.main)))
+        failed["UnitFileState"] = "disabled"
+        self.assertFalse(self.matches(verify))
+        self.values.update(pr_reviewer_mode="legacy")
+        self.assertTrue(self.passes_switch_checks())
+        self.assertEqual([("reviewer.service", False, "stopped"), ("reviewbot.service", True, "started")],
+                         [a for a in self.actions(self.main) if isinstance(a, tuple)])
+
+    def test_seat_shape_and_reservations(self):
+        gate = self.seat
+        self.assertFalse(self.matches(gate["when"]))
+        seat, = self.values["pr_reviewer_llm_seats"]
+        for mode in ("staged", "packaged"):
+            self.values.update(pr_reviewer_mode=mode)
+            self.assertTrue(self.matches(gate["when"]))
+            conditions = gate["ansible.builtin.assert"]["that"]
+            self.assertTrue(self.matches(conditions))
+            for invalid in ([], [seat, seat], [{}], [dict(seat, route="")], [dict(seat, router_url=None)],
+                            [dict(seat, models={})], [dict(seat, models=["x"])]):
+                with mock.patch.dict(self.values, pr_reviewer_llm_seats=invalid):
+                    self.assertFalse(self.matches(conditions))
+            with mock.patch.dict(self.values, pr_reviewer_reserved_repos=["chifor/forge"]):
+                self.assertFalse(self.matches(conditions))
+
+    def test_packaged_requires_ingress_and_exact_active_hook_before_stop(self):
+        gate = self.ingress
+        self.assertFalse(self.matches(gate["when"]))
+        self.values.update(pr_reviewer_mode="packaged", pr_reviewer_assert_hook_config=False)
+        self.assertTrue(self.matches(gate["when"]))
+        ready = gate["ansible.builtin.assert"]["that"]
+        url = "https://reviewer.example.org/webhook/gitea"
+        self.assertFalse(self.matches(ready))
+        self.values.update(pr_reviewer_packaged_webhook_url=url)
+        self.assertFalse(self.matches(ready))
+        self.values.update(pr_reviewer_packaged_ingress_ready=True)
+        self.assertTrue(self.matches(ready))
+        check, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "hooks.yml"]
+        self.assertTrue(self.matches(check["when"]))
+        self.assertLess(self.block.index(check), self.block.index(self.block[-2]))
+        read, readable, subscribed = self.tasks("tasks/hooks.yml")
+        self.values[read["register"]] = {"status": 403}
+        self.assertTrue(self.matches(readable["when"]))
+        self.assertFalse(self.matches(readable["ansible.builtin.assert"]["that"]))
+        hook = dict(config={"url": url}, active=True, events=self.values["pr_reviewer_required_hook_events"])
+        for entry in (hook, dict(hook, active=False), dict(hook, events=["push"]), dict(hook, config={"url": url+"2"})):
+            self.values[read["register"]] = {"status": 200, "json": [entry]}
+            self.assertTrue(self.matches(subscribed["when"]))
+            for name, expr in subscribed["vars"].items():
+                self.values[name] = self.env.compile_expression(expr.strip()[2:-2])(self.values)
+            self.assertEqual(entry == hook, self.matches(subscribed["ansible.builtin.assert"]["that"]))
+
+    def test_packaged_credentials_must_be_complete_nonempty_regular_files_before_stop(self):
+        prepare, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
+        stop, = [t for t in self.block if t.get("ansible.builtin.systemd_service", {}).get("state") == "stopped"]
+        self.assertLess(self.block.index(prepare), self.block.index(stop))
+        names, check = self.tasks("tasks/packaged.yml")[:2]
+        required = {"gitea_pat", "webhook_secret", "router_key"}
+        files = {key: "/run/test/" + key for key in required}
+        self.values.update(pr_reviewer_mode="packaged", pr_reviewer_credential_files=files)
+        self.assertTrue(self.matches(prepare["when"]) and self.matches(check["when"]))
+        gate = names["ansible.builtin.assert"]["that"]
+        self.assertTrue(self.matches(gate))
+        self.assertEqual(required, set(self.env.compile_expression(check["loop"][2:-2])(self.values)))
+        unit = (self.role / "templates/reviewer.service.j2").read_text(encoding="utf-8")
+        for key in required:
+            with self.subTest(key=key):
+                self.values["item"] = key
+                self.assertEqual(files[key], self.render(check["ansible.builtin.stat"]["path"]))
+                self.assertIn(f"LoadCredential={key}:{files[key]}\n", self.render(unit))
+                partial = {k: v for k, v in files.items() if k != key}
+                with mock.patch.dict(self.values, pr_reviewer_credential_files=partial):
+                    self.assertFalse(self.matches(gate))
+        for stat in (dict(exists=False), dict(isreg=False, size=4096), dict(isreg=True, size=0)):
+            self.values[check["register"]] = {"stat": stat}
+            self.assertTrue(self.matches(check["failed_when"]))
+        self.values[check["register"]] = {"stat": dict(isreg=True, size=1)}
+        self.assertFalse(self.matches(check["failed_when"]))
+        self.values.update(pr_reviewer_mode="staged")
+        self.assertFalse(self.matches(check["when"]))
+
+    def test_wheel_only_upgrade_validates_unchanged_toml_with_new_python(self):
+        prepare, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
+        package = self.tasks("tasks/packaged.yml")
+        validate, = [t for t in package if "-I" in t.get("ansible.builtin.command", {}).get("argv", [])]
+        self.assertFalse(validate["changed_when"])
+        template = (self.role / "templates/config.toml.j2").read_text(encoding="utf-8")
+        original = self.render(template)
+        for mode, digest in (("staged", "a" * 64), ("packaged", "b" * 64)):
+            self.values.update(pr_reviewer_mode=mode, pr_reviewer_wheel_sha256=digest)
+            with mock.patch.dict(self.values, pr_reviewer_venv=self.render(self.values["pr_reviewer_venv"])):
+                self.assertEqual(original, self.render(template))
+                self.assertTrue(self.matches(prepare["when"]) and self.matches(validate.get("when", [])))
+                argv = [self.render(arg) for arg in validate["ansible.builtin.command"]["argv"]]
+                self.assertEqual(f"/opt/reviewer/{digest}/bin/python", argv[0])
+                self.assertIn("from reviewer.config import load", argv[-2])
+                self.assertEqual("/etc/reviewer/config.toml", argv[-1])
+
+    def test_interruption_after_preparation_restarts_once_on_retry(self):
+        package = self.tasks("tasks/packaged.yml")
+        preview, = [t for t in package if t.get("check_mode")]
+        marker, = [t for t in package if "ansible.builtin.copy" in t]
+        pending, = [t for t in package if t.get("register") == "pr_reviewer_pending"]
+        start, *_, clear = self.activation["block"]
+        path = marker["ansible.builtin.copy"]["dest"]
+        self.assertEqual(path, pending["ansible.builtin.stat"]["path"])
+        self.assertEqual(path, clear["ansible.builtin.file"]["path"])
+        self.assertEqual("absent", clear["ansible.builtin.file"]["state"])
+        writes = [t for t in package if "ansible.builtin.template" in t and t != preview]
+        self.assertEqual({t["ansible.builtin.template"]["dest"] for t in writes},
+                         {item["dest"] for item in preview["loop"]})
+        self.assertLess(package.index(marker), package.index(writes[0]))
+        self.values.update(pr_reviewer_mode="packaged", pr_reviewer_binary={"stat": {"exists": True}})
+        # Abort after the templates landed, before activation. Only the marker survives.
+        self.values[preview["register"]] = {"changed": True}
+        exists = self.matches(marker["when"])
+        self.assertTrue(exists)
+        self.values[preview["register"]] = {"changed": False}
+        self.assertFalse(self.matches(marker["when"]))
+        for expected in ("restarted", "started"):
+            self.values[pending["register"]] = {"stat": {"exists": exists}}
+            self.assertTrue(self.matches(pending["when"]) and self.matches(self.activation["when"]))
+            self.assertEqual(expected, self.render(start["ansible.builtin.systemd_service"]["state"]))
+            if self.matches(clear["when"]):
+                exists = False
+
+    def test_crash_on_start_fails_fleet_before_clearing_pending_restart(self):
+        self.values.update(pr_reviewer_mode="packaged", pr_reviewer_pending={"stat": {"exists": True}})
+        self.assertTrue(self.activation["any_errors_fatal"])
+        self.assertTrue(self.matches(self.activation["when"]))
+        start, listen, settle, verify, clear = self.activation["block"]
+        self.assertEqual("restarted", self.render(start["ansible.builtin.systemd_service"]["state"]))
+        probe = listen["ansible.builtin.wait_for"]
+        self.assertEqual(("127.0.0.1", 8478), (probe["host"], probe["port"]))
+        self.assertTrue(0 < probe["timeout"] <= 60)
+        self.assertTrue(0 < settle["ansible.builtin.wait_for"]["timeout"] < 10)
+        self.assertEqual("reviewer.service", verify["ansible.builtin.systemd_service"]["name"])
+        # Type=simple can return success, bind briefly, then enter auto-restart.
+        for state in ("failed", "activating", "inactive", "active"):
+            self.values[verify["register"]] = {"status": {"ActiveState": state}}
+            self.assertEqual(state != "active", self.matches(verify["failed_when"]))
+        retry, abort = self.activation["rescue"]
+        self.assertEqual(clear["ansible.builtin.file"]["path"], retry["ansible.builtin.copy"]["dest"])
+        self.assertIn("ansible.builtin.fail", abort)
+        self.values.update(ansible_check_mode=True)
+        self.assertFalse(self.matches(self.activation["when"]))
+
+    def test_openbao_tag_loads_approle_and_renders_the_imported_agent(self):
+        host = "reviewer-2"
+        self.values.update(reviewer_vars(host), inventory_hostname=host, pr_reviewer_enable_openbao=True,
+                           pr_reviewer_llm_sudo_user="codexrun", playbook_dir="/controller")
+        secrets, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "secrets.yml"]
+        self.assertTrue(self.matches(secrets["when"]))
+        stat, load = self.tasks("tasks/secrets.yml")
+        for task in (stat, load):
+            self.assertIn("openbao", task["tags"])
+        self.values[stat["register"]] = {"stat": {"exists": True}}
+        self.assertTrue(self.matches(load["when"]))
+        self.assertEqual(self.render(stat["ansible.builtin.stat"]["path"]),
+                         self.render(load["community.sops.load_vars"]["file"]))
+        self.values["reviewbot_openbao_credentials"] = {host: dict(role_id="role", secret_id="dummy")}
+        self.assertTrue(self.matches(self.main[1]["when"]))
+        imported, = [t for t in self.tasks("tasks/legacy.yml") if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
+        self.assertTrue(self.matches(imported["when"]))
+        self.assertIn("openbao", imported["tags"])
+        agent, _, template, *_ = self.tasks("tasks/openbao.yml")
+        self.assertEqual("openbao_agent", agent["ansible.builtin.import_role"]["name"])
+        self.assertEqual("role", self.render(agent["vars"]["openbao_agent_role_id"]))
+        self.assertEqual("dummy", self.render(agent["vars"]["openbao_agent_secret_id"]))
+        self.values.update(self.tasks("../openbao_agent/defaults/main.yml"))
+        source = self.role / "templates" / template["ansible.builtin.template"]["src"]
+        self.assertIn('destination = "/home/codexrun/.codex/auth.json"', self.render(source.read_text(encoding="utf-8")))
+
+    def test_estate_templates_on_both_hosts(self):
+        import tomllib
+
+        def template(name):
+            return self.render((self.role / "templates" / (name + ".j2")).read_text(encoding="utf-8"))
+
+        for host in ("reviewer-1", "reviewer-2"):
+            old = reviewer_config(host)
+            self.values.update(reviewer_vars(host), inventory_hostname=host, ansible_managed="managed",
+                               pr_reviewer_wheel_sha256="a" * 64)
+            self.assertEqual("legacy", self.values["pr_reviewer_mode"])
+            self.values["pr_reviewer_venv"] = self.render(self.values["pr_reviewer_venv"])
+            files = self.values["pr_reviewer_credential_files"]
+            files["router_key"] = self.render(files["router_key"])
+            for mode in ("legacy", "staged", "packaged"):
+                self.values["pr_reviewer_mode"] = mode
+                if mode in ("legacy", "staged"):
+                    self.assertEqual(old, json.loads(template("config.json")))
+                    self.assertIn("ExecStart=/usr/bin/python3 /usr/local/lib/reviewbot/reviewbot.py "
+                                  "/etc/reviewbot/config.json", template("reviewbot.service"))
+                if mode == "legacy":
+                    continue
+                cfg = tomllib.loads(template("config.toml"))
+                self.assertEqual(["gitea:" + r for r in AllowlistDefaultsTest.EXPECTED], cfg["repos"])
+                self.assertEqual((host, old["persona"]), (cfg["instance"]["name"], cfg["instance"]["kind"]))
+                forge, = cfg["forges"]
+                self.assertEqual(["cchifor/forge"], forge["reserved_repos"])
+                self.assertEqual(["reviewer-"], forge["reserved_login_prefixes"])
+                self.assertEqual(["claude", "codex"], forge["required_merge_personas"])
+                self.assertEqual("chifor/reviewer-coord", forge["coord_repo"])
+                self.assertEqual({"claude": {"login": "reviewer-claude", "user_id": 47},
+                                  "codex": {"login": "reviewer-codex", "user_id": 48}}, forge["bots"])
+                seat, = cfg["seats"]
+                router, = old["llm_seats"]
+                self.assertEqual(("router", router["route"], old["llm_models"], router["models"]),
+                                 (seat["type"], seat["route"], seat["models"], seat["routes"]))
+                self.assertEqual(router.get("max_tokens"), seat.get("max_tokens"))
+                for key in ("llm_timeout_s", "max_raw_bytes", "max_diff_bytes", "exclude_globs", "doc_globs"):
+                    self.assertEqual(old[key], cfg["review"][key])
+                self.assertEqual({"listen": "127.0.0.1", "port": 8478}, cfg["api"])
+                unit = template("reviewer.service")
+                self.assertIn("ExecStart=/opt/reviewer/" + "a" * 64 + "/bin/reviewer serve --workers 1", unit)
+                self.assertIn("Conflicts=reviewbot.service", unit)
+                for target, source in ((forge["token_file"], old["pat_file"]),
+                                       (forge["webhook_secret_file"], old["webhook_secret_file"]),
+                                       (seat["key_file"], router["key_file"])):
+                    self.assertTrue(target.startswith("/run/credentials/reviewer.service/"))
+                    self.assertIn(f"LoadCredential={pathlib.Path(target).name}:{source}", unit)
 
 
 class ReviewerRoutingTest(unittest.TestCase):

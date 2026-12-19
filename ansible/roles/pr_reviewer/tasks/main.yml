@@ -1,399 +1,195 @@
-# reviewbot — receiver + worker + reconciler in one systemd service. Secrets come from
-# ansible/secrets/reviewbot.sops.yaml (dedicated .sops.yaml rule — the generic
-# ansible/secrets rule encrypts only github_app_private_key, a recorded trap). STRICTLY
-# per-persona — every reviewer identity has its own Gitea bot user, own PAT, and own
-# webhook secret, so revocation/rotation and attribution stay independent:
-#   reviewbot_<persona>_pat: <gitea PAT for reviewer-<persona>, scope write:repository>
-#   reviewbot_<persona>_webhook_secret: <hex — HMAC for THAT persona's org webhook>
-#   reviewbot_<persona>_router_key: <llm-router API key for THAT persona's router seat (optional)>
-# The whole role skips gracefully while that file is absent.
-- name: Check for the reviewbot secrets file (control node)
-  ansible.builtin.stat:
-    path: "{{ playbook_dir }}/secrets/reviewbot.sops.yaml"
-  delegate_to: localhost
-  become: false
-  run_once: true
-  register: reviewbot_secrets_stat
-  tags: [openbao] # the tag-limited credential rollout (-t openbao) needs the AppRole pair from this file
-
-- name: Load reviewbot secrets (SOPS)
-  community.sops.load_vars:
-    file: "{{ playbook_dir }}/secrets/reviewbot.sops.yaml"
-  delegate_to: localhost
-  become: false
-  run_once: true
-  when: reviewbot_secrets_stat.stat.exists
-  tags: [openbao]
-
-- name: Resolve this persona's secrets
-  ansible.builtin.set_fact:
-    _reviewbot_pat: "{{ lookup('vars', 'reviewbot_' ~ pr_reviewer_persona ~ '_pat', default='') }}"
-    _reviewbot_webhook_secret: "{{ lookup('vars', 'reviewbot_' ~ pr_reviewer_persona ~ '_webhook_secret', default='') }}"
-    _reviewbot_router_key: "{{ lookup('vars', 'reviewbot_' ~ pr_reviewer_persona ~ '_router_key', default='') }}"
-  no_log: true
-
-- name: Reviewbot directories
-  ansible.builtin.file:
-    path: "{{ item.path }}"
-    state: directory
-    owner: "{{ item.owner }}"
-    group: "{{ item.owner }}"
-    mode: "{{ item.mode }}"
-  loop:
-    - { path: /etc/reviewbot, owner: "{{ pr_reviewer_user }}", mode: "0750" }
-    - { path: /usr/local/lib/reviewbot, owner: root, mode: "0755" }
-    - { path: /var/lib/reviewbot, owner: "{{ pr_reviewer_user }}", mode: "0750" }
-  # `seats` too: the seat helpers below are installed under that tag, and on a fresh or rebuilt
-  # host a `-t seats` staging run would otherwise copy into a directory nothing had created
-  # (codex review of PR 1). Directories are inert, so the tag costs the staging run nothing.
-  tags: [seats]
-
-# The packaged node-exporter textfile dir is root-owned; the service (runs as the agent
-# user) writes its heartbeat metrics there atomically. Group-writable via the agent group.
-- name: Make the textfile collector dir writable for the reviewbot user
-  ansible.builtin.file:
-    path: "{{ pr_reviewer_textfile | dirname }}"
-    state: directory
-    owner: root
-    group: "{{ pr_reviewer_user }}"
-    mode: "0775"
-
-# ONE LOOP PER CONCERN, over pr_reviewer_seats_effective, so a single-seat host and a three-seat
-# one run the same tasks. With pr_reviewer_llm_seats empty that list holds exactly the legacy seat
-# and every task below renders what it always did.
-- name: Create the isolated LLM run user for each seat
-  ansible.builtin.user:
-    name: "{{ item.sudo_user }}"
-    system: true
-    shell: /usr/sbin/nologin
-    create_home: true
-    home: "{{ item.home | default('/home/' + item.sudo_user, true) }}"
-  loop: "{{ pr_reviewer_seats_effective }}"
-  loop_control:
-    label: "{{ item.name }} ({{ item.sudo_user }})"
-  when: item.sudo_user | length > 0
-
-# LLM auth for the isolated user (e.g. /home/codexrun/.codex/auth.json) is seeded
-# MANUALLY, like the agent user's — see the runbook. The MODEL pin in that user's
-# config.toml is managed here as a top-level key, section-aware (ini_file with no
-# `section` edits only the region before the first `[table]`, so the `[projects.*]`
-# tables codex appends and any `[profiles.*]` are never touched) so no host carries
-# a stale pin; reviewbot still passes `-m` explicitly on every exec, so this is
-# consistency, not the authority.
-  tags: [seats]
-
-- name: Ensure each seat's ~/.codex exists
-  ansible.builtin.file:
-    path: "{{ item.home | default('/home/' + item.sudo_user, true) }}/.codex"
-    state: directory
-    owner: "{{ item.sudo_user }}"
-    group: "{{ item.sudo_user }}"
-    mode: "0700" # holds the seeded auth.json — non-traversable, like the dev_worker one
-  loop: "{{ pr_reviewer_seats_effective }}"
-  loop_control:
-    label: "{{ item.name }}"
-  when:
-    - pr_reviewer_llm_kind == "codex"
-    - item.sudo_user | length > 0
-  tags: [seats]
-
-# The claude twin (plans/2026-09-18-claude-seat-rotation-plan.md). Holds the hand-seeded
-# oauth-token AND the CLI's own sessions/projects writes, so it is the seat user's and 0700.
-# The token itself is seeded by hand from OpenBao (runbook § Seats on reviewer-1), never here.
-- name: Ensure each seat's ~/.claude exists
-  ansible.builtin.file:
-    path: "{{ item.home | default('/home/' + item.sudo_user, true) }}/.claude"
-    state: directory
-    owner: "{{ item.sudo_user }}"
-    group: "{{ item.sudo_user }}"
-    mode: "0700"
-  loop: "{{ pr_reviewer_seats_effective }}"
-  loop_control:
-    label: "{{ item.name }}"
-  when:
-    - pr_reviewer_llm_kind == "claude"
-    - item.sudo_user | length > 0
-  tags: [seats]
-
-- name: Pin the codex model in each seat's config (top-level key, table-aware)
-  community.general.ini_file:
-    path: "{{ item.home | default('/home/' + item.sudo_user, true) }}/.codex/config.toml"
-    option: model
-    value: '"{{ pr_reviewer_llm_model }}"'
-    no_extra_spaces: false
-    create: true
-    owner: "{{ item.sudo_user }}"
-    group: "{{ item.sudo_user }}"
-    mode: "0600"
-  loop: "{{ pr_reviewer_seats_effective }}"
-  loop_control:
-    label: "{{ item.name }}"
-  when:
-    - pr_reviewer_llm_kind == "codex"
-    - item.sudo_user | length > 0
-    - pr_reviewer_llm_model | length > 0
-
-# ONE file with a runas LIST rather than one file per seat: sudoers accepts `(a,b,c)` directly,
-# and a single validated file cannot half-apply the way a set of files can. Seat order is
-# preserved so the rendered line is stable and a re-converge stays idempotent.
-  tags: [seats]
-
-- name: Allow the service user to run the LLM as any seat's user
-  ansible.builtin.copy:
-    content: "{{ pr_reviewer_user }} ALL=({{ pr_reviewer_seats_effective | map(attribute='sudo_user') | select('string') | select() | join(',') }}) NOPASSWD: ALL\n"
-    dest: /etc/sudoers.d/reviewbot-llm
-    mode: "0440"
-    validate: visudo -cf %s
-  when: pr_reviewer_seats_effective | map(attribute='sudo_user') | select() | list | length > 0
-
-# A host that runs no seat as another user (router seats only, since 2026-10-26) keeps no grant:
-# the file would otherwise outlive the seats it named, and reviewbot.service only gets
-# NoNewPrivileges once nothing needs sudo (templates/reviewbot.service.j2).
-- name: Remove the seat sudoers grant once no seat needs one
-  ansible.builtin.file:
-    path: /etc/sudoers.d/reviewbot-llm
-    state: absent
-  when: pr_reviewer_seats_effective | map(attribute='sudo_user') | select() | list | length == 0
-  tags: [seats]
-
-# RETIRED SEAT USERS (2026-10-26: both personas review through llm-router only). Removed with
-# their homes, which hold nothing but that seat's own login - never a copy anything else reads.
-# A user that still holds a live login is refused - served or staged here, or a projection seat the
-# dsh_codex_publisher role owns on the same host (codexrun4, the LiteLLM chatgpt/ login since
-# 2026-10-26) - so a list that drifted (a copy-paste during a rollback) cannot delete it: only a new
-# device-auth ceremony would bring it back (reviewer-claude on #1429).
-- name: Refuse to retire a seat user that still holds a live login
-  ansible.builtin.assert:
-    that:
-      - pr_reviewer_retired_seat_users | intersect(pr_reviewer_seat_users_protected) | length == 0
-    fail_msg: >-
-      pr_reviewer_retired_seat_users names {{ pr_reviewer_retired_seat_users | intersect(pr_reviewer_seat_users_protected) }},
-      still provisioned as a served or staged seat or owned by dsh_codex_publisher
+---
+# Off and packaged are fleet transitions. Legacy and staging can converge
+# independently, including when a peer is unreachable during unit inspection.
+- name: Select a single publisher
+  any_errors_fatal: "{{ pr_reviewer_mode in ['off', 'packaged'] }}"
   vars:
-    pr_reviewer_seat_users_protected: >-
-      {{ (pr_reviewer_seats_effective + pr_reviewer_llm_seats_staged) | map(attribute='sudo_user') | select() | list
-         + ((dsh_codex_publisher | default({})).projections | default([]) | selectattr('seat_user', 'defined')
-            | map(attribute='seat_user') | list) }}
-  tags: [seats]
+    # Keep these independent of inventory membership and credential path overrides.
+    pr_reviewer_expected_hosts: [reviewer-1, reviewer-2]
+    pr_reviewer_required_credentials: [gitea_pat, webhook_secret, router_key]
+    pr_reviewer_stop_units:
+      legacy: [reviewer.service]
+      staged: [reviewer.service]
+      "off": [reviewbot.service, reviewer.service]
+      packaged: [reviewbot.service]
+  block:
+    - name: Require a known, consistent reviewer mode
+      ansible.builtin.assert:
+        that:
+          - pr_reviewer_mode in ['legacy', 'staged', 'off', 'packaged']
+          - >-
+            inventory_hostname not in groups.get('reviewers', []) or
+            groups.get('reviewers', []) | map('extract', hostvars)
+            | map(attribute='pr_reviewer_mode', default='legacy')
+            | reject('equalto', pr_reviewer_mode) | list | length == 0
+        fail_msg: Choose the same reviewer mode on both hosts (legacy, staged, "off" or packaged).
+      tags: [seats, openbao]
 
-- name: Remove retired seat users and their homes
-  ansible.builtin.user:
-    name: "{{ item }}"
-    state: absent
-    remove: true
-  loop: "{{ pr_reviewer_retired_seat_users }}"
-  tags: [seats]
+    # Check for rollback before per-host staging prerequisites can drop a
+    # packaged host from the batch and leave its peer free to start reviewbot.
+    # No state or enablement request. systemd_service returns systemctl show
+    # properties even on a fresh VM where LoadState is not-found.
+    - name: Inspect both reviewer units
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        daemon_reload: false
+      loop: [reviewbot.service, reviewer.service]
+      register: pr_reviewer_units
 
-# The shared codex login, rendered by the bao agent (tasks/openbao.yml). Sits AFTER the isolated
-# user + its ~/.codex exist and BEFORE reviewbot starts, so the first review after a rollout runs
-# on the rendered token. import_tasks so the `when` here gates every task inside, tag `openbao` so
-# the credential plumbing can be rolled on its own (ansible-playbook reviewers.yml -t openbao).
-# STILL SINGLE-SEAT, deliberately. pr_reviewer_enable_openbao is false on every host and the bao
-# agent is NOT running on reviewer-2 (verified 2026-09-16 — the runbook's claim that this renders
-# the codex login is wrong today), so there is nothing live to generalise against and no way to
-# test per-seat rendering. Seat credentials are hand-seeded exactly as the single one is. Per-seat
-# projection needs a reviewer-N-seat AppRole and a secret-id per seat in reviewbot.sops.yaml; that
-# is real work and it is NOT pretended to here.
-  tags: [seats]
+    - name: Require the expected reviewer fleet in inventory and in this batch
+      ansible.builtin.assert:
+        that:
+          - groups.get('reviewers', []) | sort == pr_reviewer_expected_hosts | sort
+          - pr_reviewer_expected_hosts | difference(ansible_play_batch) | length == 0
+          - inventory_hostname in pr_reviewer_expected_hosts
+        fail_msg: Check the reviewers group and converge reviewer-1 and reviewer-2 together.
+      when: pr_reviewer_mode in ['off', 'packaged']
 
-- name: OpenBao-rendered codex login (bao agent — ADR 0020; single-seat only)
-  ansible.builtin.import_tasks: openbao.yml
-  when:
-    - pr_reviewer_enable_openbao | bool
-    - pr_reviewer_llm_kind == "codex"
-    - pr_reviewer_llm_sudo_user | length > 0
-  tags: [openbao]
+    # A refusal on one host must also prevent the peer from starting reviewbot.
+    - name: Require off before returning from packaged to legacy or staged
+      any_errors_fatal: true
+      vars:
+        pr_reviewer_packaged_status: >-
+          {{ (pr_reviewer_units.results | selectattr('item', 'equalto', 'reviewer.service') | first).status }}
+      ansible.builtin.assert:
+        that:
+          - pr_reviewer_packaged_status.UnitFileState | default('') is not match('^enabled')
+          - pr_reviewer_packaged_status.ActiveState in ['inactive', 'failed']
+        fail_msg: Drain both reviewers and converge "off" on the full fleet before restoring reviewbot.
+      when: pr_reviewer_mode in ['legacy', 'staged']
 
-- name: Install reviewed bot and default-off complete snapshot helpers
-  ansible.builtin.copy:
-    src: "{{ item }}"
-    dest: "/usr/local/lib/reviewbot/{{ item }}"
-    owner: root
-    group: root
-    mode: "0755"
-  loop: [reviewbot.py, review_chunks.py, review_chunk_adapter.py]
-  notify: Restart reviewbot
+    - name: Refuse mixed publishers
+      ansible.builtin.assert:
+        that:
+          - >-
+            pr_reviewer_units.results | map(attribute='status.UnitFileState', default='')
+            | select('match', '^enabled') | list | length < 2
+          - pr_reviewer_units.results | selectattr('status.ActiveState', 'equalto', 'active') | list | length < 2
+        fail_msg: Check both reviewer units and converge the reviewer hosts together.
 
-# The claude seat helpers: the entry point that lifts a seat's token into the CLI's
-# environment, and the identity/usage probe reviewbot runs AS each seat. Tagged `seats` as
-# well as the role's `reviewbot` so a `-t seats` staging run leaves them in place BEFORE the
-# restart that first uses them - the same ordering the seat users and sudoers need. No restart
-# notify: reviewbot spawns both per invocation, so a new copy is live on the next job.
-# Installed on every host, both personas' files: harmless where the other persona runs, and
-# one fewer conditional to get wrong. reviewbot picks the probe by llm_kind.
-- name: Install the seat helpers
-  ansible.builtin.copy:
-    src: "{{ item }}"
-    dest: "/usr/local/lib/reviewbot/{{ item }}"
-    owner: root
-    group: root
-    mode: "0755"
-  loop: [claude-seat.sh, claude-usage.py, codex-usage.py]
-  tags: [seats]
+    - name: Require a pinned reviewer wheel before changing either service
+      ansible.builtin.assert:
+        that:
+          - pr_reviewer_wheel_url is match('^https://[a-zA-Z0-9.:-]+/(?:[a-zA-Z0-9_+.%~-]+/)*reviewer-[a-zA-Z0-9_.+-]+[.]whl$')
+          - pr_reviewer_wheel_sha256 is match('^[a-f0-9]{64}$')
+        fail_msg: Set pr_reviewer_wheel_url and pr_reviewer_wheel_sha256 to the reviewed release.
+      when: pr_reviewer_mode in ['staged', 'packaged']
 
-- name: Render reviewbot config
-  ansible.builtin.template:
-    src: config.json.j2
-    dest: /etc/reviewbot/config.json
-    owner: "{{ pr_reviewer_user }}"
-    group: "{{ pr_reviewer_user }}"
-    mode: "0640"
-  notify: Restart reviewbot
+    - name: Require one router seat and reviewed reservations
+      ansible.builtin.assert:
+        that:
+          - pr_reviewer_llm_seats is sequence and pr_reviewer_llm_seats is not mapping
+          - pr_reviewer_llm_seats | length == 1
+          - pr_reviewer_llm_seats[0] is mapping
+          - pr_reviewer_llm_seats[0].router_url is string and pr_reviewer_llm_seats[0].router_url | trim | length > 0
+          - pr_reviewer_llm_seats[0].route is string and pr_reviewer_llm_seats[0].route | trim | length > 0
+          - pr_reviewer_llm_seats[0].models is mapping and pr_reviewer_llm_seats[0].models | length > 0
+          - pr_reviewer_reserved_repos | difference(pr_reviewer_repos) | length == 0
+        fail_msg: >-
+          Configure exactly one pr_reviewer_llm_seats entry with router_url, route and a nonempty models map.
+          Every pr_reviewer_reserved_repos entry must appear in pr_reviewer_repos.
+      when: pr_reviewer_mode in ['staged', 'packaged']
 
-- name: Install the bot PAT
-  ansible.builtin.copy:
-    content: "{{ _reviewbot_pat }}\n"
-    dest: /etc/reviewbot/pat
-    owner: "{{ pr_reviewer_user }}"
-    group: "{{ pr_reviewer_user }}"
-    mode: "0600"
-  no_log: true
-  when: _reviewbot_pat | length > 0
-  notify: Restart reviewbot
+    - name: Require a proven webhook path to the packaged loopback listener
+      ansible.builtin.assert:
+        that:
+          - pr_reviewer_packaged_ingress_ready | bool
+          - pr_reviewer_packaged_webhook_url is match('^https://[a-zA-Z0-9.:-]+/webhook/gitea$')
+        fail_msg: >-
+          Prove the TLS proxy to 127.0.0.1:8478 on each host, then set pr_reviewer_packaged_ingress_ready
+          and the per-host pr_reviewer_packaged_webhook_url (https://<host>/webhook/gitea).
+      when: pr_reviewer_mode == 'packaged'
 
-- name: Install the webhook secret
-  ansible.builtin.copy:
-    content: "{{ _reviewbot_webhook_secret }}\n"
-    dest: /etc/reviewbot/webhook-secret
-    owner: "{{ pr_reviewer_user }}"
-    group: "{{ pr_reviewer_user }}"
-    mode: "0600"
-  no_log: true
-  when: _reviewbot_webhook_secret | length > 0
-  notify: Restart reviewbot
+    - name: Load controller secrets for legacy, OpenBao and the org hook checks
+      ansible.builtin.import_tasks: secrets.yml
+      when: pr_reviewer_mode != 'off'
 
-# The router seat's API key (a seat with `router_url`, see reviewbot.py § router seats). Read
-# per call by the service user, never handed to a model, so no restart: a rotated key is live
-# on the next review. Minted through the router's approval flow (<router>/agent/skill.md) and
-# escrowed here; runbook dev-workers.md § "Router seats".
-- name: Install the router key
-  ansible.builtin.copy:
-    content: "{{ _reviewbot_router_key }}\n"
-    dest: "{{ pr_reviewer_router_key_file }}"
-    owner: "{{ pr_reviewer_user }}"
-    group: "{{ pr_reviewer_user }}"
-    mode: "0600"
-  no_log: true
-  when: _reviewbot_router_key | length > 0
+    - name: Verify packaged org webhook before changing either service
+      ansible.builtin.import_tasks: hooks.yml
+      when:
+        - pr_reviewer_mode == 'packaged'
+        - not ansible_check_mode
 
-# ufw default-denies inbound on the workers (dev_worker firewall.yml); the Gitea webhook
-# delivery is LAN-sourced (cluster egress masquerades to node IPs), same as the agentforge
-# receiver rule.
-- name: Allow LAN inbound on the reviewbot webhook port
-  community.general.ufw:
-    rule: allow
-    from_ip: "{{ pr_reviewer_allow_cidr }}"
-    to_port: "{{ pr_reviewer_port }}"
-    proto: tcp
-    comment: reviewbot webhook receiver from LAN
+    - name: Prepare the packaged reviewer without starting it
+      ansible.builtin.import_tasks: packaged.yml
+      when: pr_reviewer_mode in ['staged', 'packaged']
 
-- name: Install the reviewbot unit
-  ansible.builtin.template:
-    src: reviewbot.service.j2
-    dest: /etc/systemd/system/reviewbot.service
-    mode: "0644"
-  notify: Restart reviewbot
+    - name: Stop and disable every unselected publisher
+      ansible.builtin.systemd_service:
+        name: "{{ item.item }}"
+        state: stopped
+        enabled: false
+        daemon_reload: true
+      loop: "{{ pr_reviewer_units.results }}"
+      loop_control:
+        label: "{{ item.item }}"
+      when:
+        - not ansible_check_mode
+        - item.item in pr_reviewer_stop_units[pr_reviewer_mode]
+        - pr_reviewer_mode == 'staged' or item.status.LoadState != 'not-found'
 
-# Skipped in check mode like the herdr unit: systemd state on a never-written unit file
-# breaks a fresh-host --check preview.
-- name: Enable + start reviewbot
-  ansible.builtin.systemd:
-    name: reviewbot.service
-    enabled: true
-    state: started
-    daemon_reload: true
+    - name: Verify unselected publishers cannot run now or at boot
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        daemon_reload: false
+      register: pr_reviewer_stopped
+      failed_when: >-
+        pr_reviewer_stopped.status.ActiveState not in ['inactive', 'failed'] or
+        (pr_reviewer_stopped.status.LoadState != 'not-found' and
+         pr_reviewer_stopped.status.UnitFileState != 'disabled')
+      loop: "{{ pr_reviewer_stop_units[pr_reviewer_mode] }}"
+      when: not ansible_check_mode
+
+- name: Manage reviewbot and verify its org hooks only while it owns reviews
+  ansible.builtin.import_tasks: legacy.yml
+  when: pr_reviewer_mode in ['legacy', 'staged']
+
+- name: Activate and verify the packaged reviewer on both hosts
+  any_errors_fatal: true
   when:
     - not ansible_check_mode
-    - _reviewbot_pat | length > 0
-    - _reviewbot_webhook_secret | length > 0
+    - pr_reviewer_mode == 'packaged'
+  block:
+    - name: Enable and start the packaged reviewer
+      ansible.builtin.systemd_service:
+        name: reviewer.service
+        enabled: true
+        state: >-
+          {{ 'restarted' if pr_reviewer_pending.stat.exists else 'started' }}
+        daemon_reload: true
 
-# ---------------------------------------------------------------------------------------------
-# ASSERT the org webhook actually subscribes to pull-request events.
-#
-# WHY THIS EXISTS. On 2026-09-08 both org hooks (38 -> reviewer-1, 39 -> reviewer-2) were found
-# subscribed to `push` ONLY, while reviewbot.py's EVENTS set is
-# {pull_request, pull_request_sync, pull_request_label, pull_request_review_request} and its
-# handler requires a `pull_request` key that a push payload never carries. Result: ZERO webhook
-# deliveries in 7 days. Reviews still happened — the 5-minute reconcile poll masked it entirely —
-# so every PR silently waited up to 5 minutes, and nothing anywhere said why.
-#
-# The hooks were created by hand and were codified NOWHERE: this role installs the webhook SECRET
-# and opens the firewall port, but nothing asserted the hook's events, which is exactly how it
-# drifted unnoticed. This task closes that gap.
-#
-# DETECTION, not enforcement, and deliberately so: creating or editing an org hook needs
-# `write:organization`, which the reviewer PATs do not carry (they are scoped to
-# write:repository). Minting a privileged org-admin token and parking it on two VMs to fix a
-# one-line config is a worse trade than failing loudly. The remediation is in the message.
-#
-# READING the hooks needs `read:organization` plus org-owner rights, which the reviewer PATs
-# ALSO do not carry -- measured 2026-09-09: this endpoint returns 403
-# `required=[read:organization]`. So the read below is EXPECTED to fail here today.
-#
-# That is exactly why the assertion must not be gated on the read succeeding. It was, and the
-# result was a check that could never once run while reading as coverage -- the same silent
-# blind spot the check exists to prevent, one level up. `failed_when: false` makes MISSING and
-# UNREADABLE indistinguishable, so the two conditions are asserted SEPARATELY below.
-- name: Read the Gitea org webhooks
-  ansible.builtin.uri:
-    url: "{{ pr_reviewer_gitea_url }}/api/v1/orgs/{{ pr_reviewer_org }}/hooks"
-    method: GET
-    headers:
-      Authorization: "token {{ pr_reviewer_hook_check_token }}"
-      # Default python/curl UAs get a Cloudflare 403 (code 1010) on this forge.
-      User-Agent: "git/2.47.0"
-    status_code: [200]
-  register: _reviewbot_org_hooks
-  changed_when: false
-  failed_when: false
-  when:
-    - _reviewbot_pat | length > 0
-    - not ansible_check_mode
+    - name: Wait for the packaged reviewer listener
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 8478
+        timeout: 30
 
-- name: Assert the org-webhook check could actually run
-  ansible.builtin.assert:
-    that:
-      - _reviewbot_org_hooks.status | default(0) == 200
-    fail_msg: >-
-      Could not READ the Gitea org webhooks (HTTP {{ _reviewbot_org_hooks.status | default('no response') }}),
-      so this host's webhook delivery is UNVERIFIED -- not verified-good. Reviews would still
-      appear to work via the 5-minute reconcile poll while push-time delivery is dead, which is
-      the 7-day outage this whole check exists to catch.
-      GET /api/v1/orgs/{{ pr_reviewer_org }}/hooks needs `read:organization` AND org-owner rights;
-      the reviewer PATs are scoped write:issue,write:repository. Supply an owner credential in
-      `pr_reviewer_hook_check_token`, or set `pr_reviewer_assert_hook_config: false` to accept the
-      blind spot deliberately and on the record.
-    success_msg: "org webhooks are readable, config assertion below is meaningful"
-  when:
-    - pr_reviewer_assert_hook_config | bool
-    - _reviewbot_pat | length > 0
-    - not ansible_check_mode
+    - name: Allow early startup failures to surface
+      ansible.builtin.wait_for:
+        timeout: 3
 
-- name: Assert this persona's webhook subscribes to pull-request events
-  vars:
-    _my_hook: >-
-      {{ (_reviewbot_org_hooks.json | default([]))
-         | selectattr('config.url', 'search', ansible_default_ipv4.address ~ ':' ~ pr_reviewer_port)
-         | list | first | default({}) }}
-    _missing: "{{ pr_reviewer_required_hook_events | difference(_my_hook.events | default([])) }}"
-  ansible.builtin.assert:
-    that:
-      - _my_hook | length > 0
-      - _missing | length == 0
-      - _my_hook.active | default(false)
-    fail_msg: >-
-      The Gitea org webhook for {{ ansible_default_ipv4.address }}:{{ pr_reviewer_port }} is wrong.
-      events={{ _my_hook.events | default('<no hook found>') }},
-      missing={{ _missing }}, active={{ _my_hook.active | default('n/a') }}.
-      Reviews will still happen via the 5-minute reconcile poll, so this fails SILENTLY in
-      production — that is why it is asserted here. Fix with an org-admin credential:
-      PATCH {{ pr_reviewer_gitea_url }}/api/v1/orgs/{{ pr_reviewer_org }}/hooks/<id>
-      with {"active": true, "events": {{ pr_reviewer_required_hook_events | to_json }}}
-    success_msg: "org webhook subscribes to pull-request events"
-  when:
-    - pr_reviewer_assert_hook_config | bool
-    - _reviewbot_pat | length > 0
-    - not ansible_check_mode
-    # Safe to gate on now: an unreadable API is caught by the assertion above rather than
-    # skipping this one in silence. This gate only suppresses a cascade, never the finding.
-    - _reviewbot_org_hooks.status | default(0) == 200
+    - name: Verify the packaged reviewer is still active
+      ansible.builtin.systemd_service:
+        name: reviewer.service
+        daemon_reload: false
+      register: pr_reviewer_started
+      failed_when: pr_reviewer_started.status.ActiveState != 'active'
+
+    - name: Clear the pending restart only after successful activation
+      ansible.builtin.file:
+        path: /etc/reviewer/restart-pending
+        state: absent
+      when: pr_reviewer_pending.stat.exists
+  rescue:
+    # An unchanged converge can also discover a broken service with no marker.
+    - name: Require a restart on the next packaged converge
+      ansible.builtin.copy:
+        content: "pending\n"
+        dest: /etc/reviewer/restart-pending
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Abort the cutover if either reviewer failed activation
+      ansible.builtin.fail:
+        msg: Check reviewer.service and its loopback listener on both hosts before retrying.

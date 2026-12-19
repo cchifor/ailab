@@ -1,0 +1,29 @@
+# {{ ansible_managed }}
+[Unit]
+Description=reviewer (stateless PR reviewer instance)
+Documentation=https://git.chifor.me/cchifor/reviewer
+After=network-online.target reviewbot.service
+Wants=network-online.target
+Conflicts=reviewbot.service
+
+[Service]
+Type=simple
+User=reviewer
+Group=reviewer
+Environment=REVIEWER_CONFIG=/etc/reviewer/config.toml
+{% for name in pr_reviewer_required_credentials %}
+LoadCredential={{ name }}:{{ pr_reviewer_credential_files[name] }}
+{% endfor %}
+ExecStart={{ pr_reviewer_venv }}/bin/reviewer serve --workers 1
+KillSignal=SIGTERM
+TimeoutStopSec=120
+Restart=on-failure
+RestartSec=10
+StateDirectory=reviewer
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/var/lib/reviewer
+PrivateTmp=true
+
+[Install]
+WantedBy=multi-user.target

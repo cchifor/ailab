@@ -3,7 +3,9 @@
     name: reviewbot.service
     state: restarted
     daemon_reload: true
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - pr_reviewer_mode in ['legacy', 'staged']
 
 # ---- openbao-agent (the shared codex login, tasks/openbao.yml) -------------------------------------
 # Uniquely NAMED (dev-workers.yml applies this role next to dev_worker, and a shared name would
@@ -23,5 +25,7 @@
   ansible.builtin.systemd:
     name: openbao-agent.service
     state: restarted
-  when: not ansible_check_mode
+  when:
+    - not ansible_check_mode
+    - pr_reviewer_mode in ['legacy', 'staged']
   listen: "openbao-agent: config changed"

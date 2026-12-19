@@ -1,0 +1,288 @@
+---
+- name: Resolve this persona's secrets
+  ansible.builtin.set_fact:
+    pr_reviewer_legacy_pat: "{{ lookup('vars', 'reviewbot_' ~ pr_reviewer_persona ~ '_pat', default='') }}"
+    pr_reviewer_legacy_webhook_secret: "{{ lookup('vars', 'reviewbot_' ~ pr_reviewer_persona ~ '_webhook_secret', default='') }}"
+    pr_reviewer_legacy_router_key: "{{ lookup('vars', 'reviewbot_' ~ pr_reviewer_persona ~ '_router_key', default='') }}"
+  no_log: true
+
+- name: Reviewbot directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: "{{ item.owner }}"
+    group: "{{ item.owner }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /etc/reviewbot, owner: "{{ pr_reviewer_user }}", mode: "0750" }
+    - { path: /usr/local/lib/reviewbot, owner: root, mode: "0755" }
+    - { path: /var/lib/reviewbot, owner: "{{ pr_reviewer_user }}", mode: "0750" }
+  # `seats` too: the seat helpers below are installed under that tag, and on a fresh or rebuilt
+  # host a `-t seats` staging run would otherwise copy into a directory nothing had created
+  # (codex review of PR 1). Directories are inert, so the tag costs the staging run nothing.
+  tags: [seats]
+
+# The packaged node-exporter textfile dir is root-owned; the service (runs as the agent
+# user) writes its heartbeat metrics there atomically. Group-writable via the agent group.
+- name: Make the textfile collector dir writable for the reviewbot user
+  ansible.builtin.file:
+    path: "{{ pr_reviewer_textfile | dirname }}"
+    state: directory
+    owner: root
+    group: "{{ pr_reviewer_user }}"
+    mode: "0775"
+
+# ONE LOOP PER CONCERN, over pr_reviewer_seats_effective, so a single-seat host and a three-seat
+# one run the same tasks. With pr_reviewer_llm_seats empty that list holds exactly the legacy seat
+# and every task below renders what it always did.
+- name: Create the isolated LLM run user for each seat
+  ansible.builtin.user:
+    name: "{{ item.sudo_user }}"
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: true
+    home: "{{ item.home | default('/home/' + item.sudo_user, true) }}"
+  loop: "{{ pr_reviewer_seats_effective }}"
+  loop_control:
+    label: "{{ item.name }} ({{ item.sudo_user }})"
+  when: item.sudo_user | length > 0
+
+# LLM auth for the isolated user (e.g. /home/codexrun/.codex/auth.json) is seeded
+# MANUALLY, like the agent user's — see the runbook. The MODEL pin in that user's
+# config.toml is managed here as a top-level key, section-aware (ini_file with no
+# `section` edits only the region before the first `[table]`, so the `[projects.*]`
+# tables codex appends and any `[profiles.*]` are never touched) so no host carries
+# a stale pin; reviewbot still passes `-m` explicitly on every exec, so this is
+# consistency, not the authority.
+  tags: [seats]
+
+- name: Ensure each seat's ~/.codex exists
+  ansible.builtin.file:
+    path: "{{ item.home | default('/home/' + item.sudo_user, true) }}/.codex"
+    state: directory
+    owner: "{{ item.sudo_user }}"
+    group: "{{ item.sudo_user }}"
+    mode: "0700" # holds the seeded auth.json — non-traversable, like the dev_worker one
+  loop: "{{ pr_reviewer_seats_effective }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when:
+    - pr_reviewer_llm_kind == "codex"
+    - item.sudo_user | length > 0
+  tags: [seats]
+
+# The claude twin (plans/2026-09-18-claude-seat-rotation-plan.md). Holds the hand-seeded
+# oauth-token AND the CLI's own sessions/projects writes, so it is the seat user's and 0700.
+# The token itself is seeded by hand from OpenBao (runbook § Seats on reviewer-1), never here.
+- name: Ensure each seat's ~/.claude exists
+  ansible.builtin.file:
+    path: "{{ item.home | default('/home/' + item.sudo_user, true) }}/.claude"
+    state: directory
+    owner: "{{ item.sudo_user }}"
+    group: "{{ item.sudo_user }}"
+    mode: "0700"
+  loop: "{{ pr_reviewer_seats_effective }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when:
+    - pr_reviewer_llm_kind == "claude"
+    - item.sudo_user | length > 0
+  tags: [seats]
+
+- name: Pin the codex model in each seat's config (top-level key, table-aware)
+  community.general.ini_file:
+    path: "{{ item.home | default('/home/' + item.sudo_user, true) }}/.codex/config.toml"
+    option: model
+    value: '"{{ pr_reviewer_llm_model }}"'
+    no_extra_spaces: false
+    create: true
+    owner: "{{ item.sudo_user }}"
+    group: "{{ item.sudo_user }}"
+    mode: "0600"
+  loop: "{{ pr_reviewer_seats_effective }}"
+  loop_control:
+    label: "{{ item.name }}"
+  when:
+    - pr_reviewer_llm_kind == "codex"
+    - item.sudo_user | length > 0
+    - pr_reviewer_llm_model | length > 0
+
+# ONE file with a runas LIST rather than one file per seat: sudoers accepts `(a,b,c)` directly,
+# and a single validated file cannot half-apply the way a set of files can. Seat order is
+# preserved so the rendered line is stable and a re-converge stays idempotent.
+  tags: [seats]
+
+- name: Allow the service user to run the LLM as any seat's user
+  ansible.builtin.copy:
+    content: "{{ pr_reviewer_user }} ALL=({{ pr_reviewer_seats_effective |
+      map(attribute='sudo_user') | select('string') | select() | join(',') }}) NOPASSWD: ALL\n"
+    dest: /etc/sudoers.d/reviewbot-llm
+    mode: "0440"
+    validate: visudo -cf %s
+  when: pr_reviewer_seats_effective | map(attribute='sudo_user') | select() | list | length > 0
+
+# A host that runs no seat as another user (router seats only, since 2026-10-26) keeps no grant:
+# the file would otherwise outlive the seats it named, and reviewbot.service only gets
+# NoNewPrivileges once nothing needs sudo (templates/reviewbot.service.j2).
+- name: Remove the seat sudoers grant once no seat needs one
+  ansible.builtin.file:
+    path: /etc/sudoers.d/reviewbot-llm
+    state: absent
+  when: pr_reviewer_seats_effective | map(attribute='sudo_user') | select() | list | length == 0
+  tags: [seats]
+
+# RETIRED SEAT USERS (2026-10-26: both personas review through llm-router only). Removed with
+# their homes, which hold nothing but that seat's own login - never a copy anything else reads.
+# A user that still holds a live login is refused - served or staged here, or a projection seat the
+# dsh_codex_publisher role owns on the same host (codexrun4, the LiteLLM chatgpt/ login since
+# 2026-10-26) - so a list that drifted (a copy-paste during a rollback) cannot delete it: only a new
+# device-auth ceremony would bring it back (reviewer-claude on #1429).
+- name: Refuse to retire a seat user that still holds a live login
+  ansible.builtin.assert:
+    that:
+      - pr_reviewer_retired_seat_users | intersect(pr_reviewer_seat_users_protected) | length == 0
+    fail_msg: >-
+      pr_reviewer_retired_seat_users names {{ pr_reviewer_retired_seat_users | intersect(pr_reviewer_seat_users_protected) }},
+      still provisioned as a served or staged seat or owned by dsh_codex_publisher
+  vars:
+    pr_reviewer_seat_users_protected: >-
+      {{ (pr_reviewer_seats_effective + pr_reviewer_llm_seats_staged) | map(attribute='sudo_user') | select() | list
+         + ((dsh_codex_publisher | default({})).projections | default([]) | selectattr('seat_user', 'defined')
+            | map(attribute='seat_user') | list) }}
+  tags: [seats]
+
+- name: Remove retired seat users and their homes
+  ansible.builtin.user:
+    name: "{{ item }}"
+    state: absent
+    remove: true
+  loop: "{{ pr_reviewer_retired_seat_users }}"
+  tags: [seats]
+
+# The shared codex login, rendered by the bao agent (tasks/openbao.yml). Sits AFTER the isolated
+# user + its ~/.codex exist and BEFORE reviewbot starts, so the first review after a rollout runs
+# on the rendered token. import_tasks so the `when` here gates every task inside, tag `openbao` so
+# the credential plumbing can be rolled on its own (ansible-playbook reviewers.yml -t openbao).
+# STILL SINGLE-SEAT, deliberately. pr_reviewer_enable_openbao is false on every host and the bao
+# agent is NOT running on reviewer-2 (verified 2026-09-16 — the runbook's claim that this renders
+# the codex login is wrong today), so there is nothing live to generalise against and no way to
+# test per-seat rendering. Seat credentials are hand-seeded exactly as the single one is. Per-seat
+# projection needs a reviewer-N-seat AppRole and a secret-id per seat in reviewbot.sops.yaml; that
+# is real work and it is NOT pretended to here.
+
+- name: OpenBao-rendered codex login (bao agent — ADR 0020; single-seat only)
+  ansible.builtin.import_tasks: openbao.yml
+  when:
+    - pr_reviewer_enable_openbao | bool
+    - pr_reviewer_llm_kind == "codex"
+    - pr_reviewer_llm_sudo_user | length > 0
+  tags: [openbao]
+
+- name: Install reviewed bot and default-off complete snapshot helpers
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/usr/local/lib/reviewbot/{{ item }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop: [reviewbot.py, review_chunks.py, review_chunk_adapter.py]
+  notify: Restart reviewbot
+
+# The claude seat helpers: the entry point that lifts a seat's token into the CLI's
+# environment, and the identity/usage probe reviewbot runs AS each seat. Tagged `seats` as
+# well as the role's `reviewbot` so a `-t seats` staging run leaves them in place BEFORE the
+# restart that first uses them - the same ordering the seat users and sudoers need. No restart
+# notify: reviewbot spawns both per invocation, so a new copy is live on the next job.
+# Installed on every host, both personas' files: harmless where the other persona runs, and
+# one fewer conditional to get wrong. reviewbot picks the probe by llm_kind.
+- name: Install the seat helpers
+  ansible.builtin.copy:
+    src: "{{ item }}"
+    dest: "/usr/local/lib/reviewbot/{{ item }}"
+    owner: root
+    group: root
+    mode: "0755"
+  loop: [claude-seat.sh, claude-usage.py, codex-usage.py]
+  tags: [seats]
+
+- name: Render reviewbot config
+  ansible.builtin.template:
+    src: config.json.j2
+    dest: /etc/reviewbot/config.json
+    owner: "{{ pr_reviewer_user }}"
+    group: "{{ pr_reviewer_user }}"
+    mode: "0640"
+  notify: Restart reviewbot
+
+- name: Install the bot PAT
+  ansible.builtin.copy:
+    content: "{{ pr_reviewer_legacy_pat }}\n"
+    dest: /etc/reviewbot/pat
+    owner: "{{ pr_reviewer_user }}"
+    group: "{{ pr_reviewer_user }}"
+    mode: "0600"
+  no_log: true
+  when: pr_reviewer_legacy_pat | length > 0
+  notify: Restart reviewbot
+
+- name: Install the webhook secret
+  ansible.builtin.copy:
+    content: "{{ pr_reviewer_legacy_webhook_secret }}\n"
+    dest: /etc/reviewbot/webhook-secret
+    owner: "{{ pr_reviewer_user }}"
+    group: "{{ pr_reviewer_user }}"
+    mode: "0600"
+  no_log: true
+  when: pr_reviewer_legacy_webhook_secret | length > 0
+  notify: Restart reviewbot
+
+# The router seat's API key (a seat with `router_url`, see reviewbot.py § router seats). Read
+# per call by the service user, never handed to a model, so no restart: a rotated key is live
+# on the next review. Minted through the router's approval flow (<router>/agent/skill.md) and
+# escrowed here; runbook dev-workers.md § "Router seats".
+- name: Install the router key
+  ansible.builtin.copy:
+    content: "{{ pr_reviewer_legacy_router_key }}\n"
+    dest: "{{ pr_reviewer_router_key_file }}"
+    owner: "{{ pr_reviewer_user }}"
+    group: "{{ pr_reviewer_user }}"
+    mode: "0600"
+  no_log: true
+  when: pr_reviewer_legacy_router_key | length > 0
+
+# ufw default-denies inbound on the workers (dev_worker firewall.yml); the Gitea webhook
+# delivery is LAN-sourced (cluster egress masquerades to node IPs), same as the agentforge
+# receiver rule.
+- name: Allow LAN inbound on the reviewbot webhook port
+  community.general.ufw:
+    rule: allow
+    from_ip: "{{ pr_reviewer_allow_cidr }}"
+    to_port: "{{ pr_reviewer_port }}"
+    proto: tcp
+    comment: reviewbot webhook receiver from LAN
+
+- name: Install the reviewbot unit
+  ansible.builtin.template:
+    src: reviewbot.service.j2
+    dest: /etc/systemd/system/reviewbot.service
+    mode: "0644"
+  notify: Restart reviewbot
+
+# Skipped in check mode like the herdr unit: systemd state on a never-written unit file
+# breaks a fresh-host --check preview.
+- name: Enable + start reviewbot
+  ansible.builtin.systemd:
+    name: reviewbot.service
+    enabled: true
+    state: started
+    daemon_reload: true
+  when:
+    - not ansible_check_mode
+    - pr_reviewer_legacy_pat | length > 0
+    - pr_reviewer_legacy_webhook_secret | length > 0
+
+- name: Verify the legacy org webhook
+  ansible.builtin.import_tasks: hooks.yml
+  when:
+    - pr_reviewer_legacy_pat | length > 0
+    - not ansible_check_mode
