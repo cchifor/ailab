@@ -774,9 +774,11 @@ Use the same `pr_reviewer_mode` on both hosts. Quote `"off"` in YAML.
 `group_vars/reviewers.yml` pins the private v0.2.0 wheel and SHA-256 for both hosts.
 The host checks its local wheel first. If the file is missing or fails SHA-256
 verification, a host-local helper reads the packaged bot PAT and downloads over
-HTTPS. The PAT stays on the reviewer. The release endpoint must serve the wheel
-directly. A redirect or checksum mismatch fails the play and leaves any previous
-wheel untouched. Reviewbot keeps its SOPS files under `/etc/reviewbot` throughout
+HTTPS. The PAT stays on the reviewer. git.chifor.me serves the release download
+directly (checked 2026-12-19). The helper also follows one redirect, but only to
+`https://git.chifor.me/attachments/<uuid>`, where stock Gitea keeps release files,
+and sends the token there only. Any other redirect, a second redirect, or a
+checksum mismatch fails the play and leaves any previous wheel untouched. Reviewbot keeps its SOPS files under `/etc/reviewbot` throughout
 staging. Leave the hooks alone.
 
 1. **Apply the operator IaC first.** Populate OpenBao KV v2

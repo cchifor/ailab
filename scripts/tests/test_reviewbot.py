@@ -5313,7 +5313,7 @@ class ReviewerModeTest(unittest.TestCase):
             self.values[fetch["register"]] = dict(rc=0, stdout=json.dumps(dict(changed=changed)))
             self.assertEqual(changed, self.matches(fetch["changed_when"]))
 
-    def test_host_download_verifies_before_replace_and_never_follows_redirects(self):
+    def test_host_download_verifies_before_replace_and_follows_only_one_attachment_hop(self):
         spec = importlib.util.spec_from_file_location("fetch_wheel", self.role / "files/fetch-wheel.py")
         helper = importlib.util.module_from_spec(spec)
         spec.loader.exec_module(helper)
@@ -5363,6 +5363,50 @@ class ReviewerModeTest(unittest.TestCase):
                     self.assertEqual(payload, dest.read_bytes())
                     self.assertEqual(0o644, dest.stat().st_mode & 0o777)
                     chown.assert_called_once_with(mock.ANY, 0, 0)
+
+            # Exactly one redirect, and only to this Gitea's own attachment store, is followed with the
+            # header re-sent; every other hop fails closed before a second request leaves the host.
+            attachment = "https://git.chifor.me/attachments/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+
+            def answer(status, body=b"", location=None):
+                response = io.BytesIO(body)
+                response.status = response.code = status
+                response.headers = {"Location": location} if location else {}
+                return response
+
+            for location in (attachment, attachment.replace("https://git.chifor.me", "")):
+                dest.write_bytes(b"old")
+                send.reset_mock()
+                send.side_effect = [answer(302, location=location), answer(200, payload)]
+                self.assertEqual({"changed": True}, run(0))
+                self.assertEqual(payload, dest.read_bytes())
+                first, second = (call.args[0] for call in send.call_args_list)
+                self.assertEqual((url, attachment), (first.full_url, second.full_url))
+                for request in (first, second):
+                    self.assertEqual("token " + token, request.unredirected_hdrs["Authorization"])
+                    self.assertNotIn("Authorization", request.headers)
+            for location, calls, error in (
+                    (attachment.replace("https:", "http:"), 1, "outside"),
+                    ("https://evil.invalid/attachments/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", 1, "outside"),
+                    ("https://git.chifor.me/cchifor/reviewer/archive/x.whl", 1, "outside"),
+                    (attachment + "?" + token, 1, "outside"),
+                    (None, 1, "outside")):
+                dest.write_bytes(b"old")
+                send.reset_mock()
+                send.side_effect = [answer(302, location=location)]
+                result = run(1)
+                self.assertIn(error, result["error"])
+                self.assertEqual(calls, send.call_count)
+                self.assertEqual(b"old", dest.read_bytes())
+            dest.write_bytes(b"old")
+            send.reset_mock()
+            send.side_effect = [answer(302, location=attachment), answer(302, location=attachment)]
+            self.assertIn("more than once", run(1)["error"])
+            self.assertEqual(2, send.call_count)
+            self.assertEqual(b"old", dest.read_bytes())
+            send.side_effect = None
+            dest.write_bytes(payload)
+
             pat.unlink()
             send.reset_mock()
             self.assertEqual({"changed": False}, run(0))
