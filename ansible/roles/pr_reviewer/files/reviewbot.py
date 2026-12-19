@@ -2877,28 +2877,35 @@ def open_pulls(repo):
 
 
 REVIEW_PAGES_MAX = 200
-_review_page_size = None
-_review_size_lock = threading.Lock()
 
 
 class ReviewPaginationError(ValueError):
     """The review history could not be verified as complete."""
 
 
+class TransientReviewError(ReviewPaginationError):
+    """Retry on the next sweep without reporting a persistent merge hold."""
+
+
+def _review_read_error(message, error):
+    # HTTPError is an OSError too. A refused request (e.g. 403) needs attention.
+    if isinstance(error, urllib.error.HTTPError):
+        transient = 500 <= error.code < 600
+    else:
+        transient = isinstance(error, (OSError, http.client.HTTPException))
+    return TransientReviewError(message) if transient else ReviewPaginationError(message)
+
+
 def review_page_size():
-    # The worker and reconciler share one Gitea instance. Cache only a successful read.
-    global _review_page_size
-    with _review_size_lock:
-        if _review_page_size is None:
-            try:
-                settings = api("/settings/api")
-            except (OSError, http.client.HTTPException, ValueError) as e:
-                raise ReviewPaginationError(f"cannot read Gitea API settings: {e}") from e
-            cap = settings.get("max_response_items") if isinstance(settings, dict) else None
-            if type(cap) is not int or cap <= 0:
-                raise ReviewPaginationError("invalid Gitea max_response_items")
-            _review_page_size = min(50, cap)
-        return _review_page_size
+    # A cap from a previous traversal can overstate raw offsets after a server change.
+    try:
+        settings = api("/settings/api")
+    except (OSError, http.client.HTTPException, ValueError) as e:
+        raise _review_read_error(f"cannot read Gitea API settings: {e}", e) from e
+    cap = settings.get("max_response_items") if isinstance(settings, dict) else None
+    if type(cap) is not int or cap <= 0:
+        raise ReviewPaginationError("invalid Gitea max_response_items")
+    return min(50, cap)
 
 
 def iter_reviews(repo, pr, *, max_pages=None):
@@ -2914,7 +2921,7 @@ def iter_reviews(repo, pr, *, max_pages=None):
             batch, headers = api(f"/repos/{repo}/pulls/{pr}/reviews?limit=50&page={page}",
                                  with_headers=True)
         except (OSError, http.client.HTTPException, ValueError) as e:
-            raise ReviewPaginationError(f"{where} failed: {e}") from e
+            raise _review_read_error(f"{where} failed: {e}", e) from e
         if not isinstance(batch, list):
             raise ReviewPaginationError(f"{where} is not a list (got {type(batch).__name__})")
         # HTTPMessage.get() alone would silently accept the first of conflicting totals.
@@ -2924,15 +2931,15 @@ def iter_reviews(repo, pr, *, max_pages=None):
             raise ReviewPaginationError(f"{where} has missing or invalid X-Total-Count")
         page_total = int(count)
         if total is not None and page_total != total:
-            raise ReviewPaginationError(f"{where} X-Total-Count changed from {total} to {page_total}")
+            raise TransientReviewError(f"{where} X-Total-Count changed from {total} to {page_total}")
         total = page_total
-        # Gitea pages raw rows before hiding private drafts. Even an entirely empty
-        # visible page cannot certify completion while raw rows remain.
+        # Gitea hides private drafts after paging. A fully hidden page still
+        # consumes its raw slots and can have a visible successor.
         offset = (page - 1) * size
         if not batch:
-            if offset < total:
-                raise ReviewPaginationError(f"{where} empty at raw offset {offset} of {total}")
-            return
+            if offset + size >= total:
+                return
+            continue
         if len(batch) > size or offset + len(batch) > total:
             raise ReviewPaginationError(
                 f"{where} has {len(batch)} rows at raw offset {offset} of {total} (size {size})")
@@ -3414,7 +3421,7 @@ def maybe_merge(repo, pr):
     satisfied when required - and "no-review"
     for the same hold when every persona short of clean simply has no review at this head
     yet (a parked seat holds every PR this way at once). Returns "review history" when
-    incomplete history prevents a decision. The reconciler counts all three in the
+    persistent pagination errors prevent a decision. The reconciler counts all three in the
     merge_blocked gauges. Only "verdicts" feeds the dependency gauge.
     Every other outcome returns None."""
     if not CFG.get("automerge") or posting_disabled():
@@ -3514,6 +3521,8 @@ def maybe_merge(repo, pr):
                 log(f"merge {repo}#{pr} blocked: {e.code} {msg}")
                 return
         log(f"MERGED {repo}#{pr} @ {head[:9]} (all personas clean + CI green)")
+    except TransientReviewError as e:
+        log(f"merge check {repo}#{pr} failed: {e}")
     except ReviewPaginationError as e:
         log(f"merge {repo}#{pr} held: review history: {e}")
         return "review history"

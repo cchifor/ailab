@@ -19,6 +19,7 @@ import copy
 import importlib
 import importlib.util
 import hashlib
+import http.client
 import io
 import json
 import os
@@ -2264,21 +2265,24 @@ class ReviewPaginationTest(unittest.TestCase):
         self.addCleanup(tmp.cleanup)
         self.m = load(tmp.name)
 
-    def test_api_reads_headers_and_caches_the_effective_limit_across_prs(self):
+    def test_api_reads_headers_and_fetches_the_limit_once_per_traversal(self):
         def response(data, total=None):
             r = io.BytesIO(json.dumps(data).encode())
             r.headers = {} if total is None else {"X-Total-Count": str(total)}
             return r
 
         pages = [response({"max_response_items": 100}), response([{"id": 1}], 51),
-                 response([{"id": 51}], 51), response([], 51), response([], 0)]
+                 response([{"id": 51}], 51), response([], 51),
+                 response({"max_response_items": 2}), response([], 0)]
         with mock.patch.object(self.m.urllib.request, "urlopen", side_effect=pages) as get:
             self.assertEqual([1, 51], [r["id"] for r in self.m.iter_reviews("o/r", 7)])
             self.assertEqual([], list(self.m.iter_reviews("o/r", 8)))
-        self.assertEqual(["/api/v1/settings/api"] + [
-            f"/api/v1/repos/o/r/pulls/{pr}/reviews?limit=50&page={page}"
-            for pr, page in [(7, 1), (7, 2), (7, 3), (8, 1)]],
-            [call.args[0].selector for call in get.call_args_list])
+        self.assertEqual([
+            "/api/v1/settings/api",
+            *[f"/api/v1/repos/o/r/pulls/7/reviews?limit=50&page={page}" for page in (1, 2, 3)],
+            "/api/v1/settings/api",
+            "/api/v1/repos/o/r/pulls/8/reviews?limit=50&page=1",
+        ], [call.args[0].selector for call in get.call_args_list])
 
     def test_settings_failure_holds_and_can_recover(self):
         for settings in (urllib.error.URLError("offline"), {}, None,
@@ -2401,7 +2405,8 @@ class OpenPullPaginationTest(unittest.TestCase):
     def test_over_budget_marker_lookup_holds_only_that_pr_and_flags_the_sweep(self):
         self.m.REVIEW_PAGES_MAX = 1
         pages = [[_pr(1), _pr(2)], [], {"max_response_items": 50},
-                 ([{"id": 1}], {"X-Total-Count": "1"}), ([], {"X-Total-Count": "0"})]
+                 ([{"id": 1}], {"X-Total-Count": "1"}),
+                 {"max_response_items": 50}, ([], {"X-Total-Count": "0"})]
         with mock.patch.object(self.m, "api", side_effect=pages), \
                 mock.patch.object(self.m, "maybe_merge") as merge, \
                 mock.patch.object(self.m, "enqueue") as enqueue, \
@@ -3073,6 +3078,34 @@ class MergeBlockedVisibilityTest(unittest.TestCase):
         self.assertEqual("1", meta["merge_blocked_prs"])
         self.assertGreater(float(meta["merge_blocked_seconds"]), 7000)
         self.assertEqual("0", meta["merge_blocked_dependency_seconds"])
+
+    def test_transient_verdict_read_fails_without_feeding_blocked_gauges(self):
+        m = load(self.tmp.name, automerge=True, merge_authors=["renovate-bot"],
+                 dependency_authors=["renovate-bot"], merge_personas=["test"])
+        normal_api = self._pr_api(m, {"test": "clean"})
+
+        # The marker is found on page 1. Only the merge check reads page 2.
+        def api(path, *args, **kwargs):
+            if "/reviews?" in path and path.endswith("page=2"):
+                if isinstance(result, Exception):
+                    raise result
+                return result
+            return normal_api(path, *args, **kwargs)
+
+        for result in (OSError("offline"), http.client.HTTPException("truncated"),
+                       urllib.error.HTTPError("u", 502, "bad gateway", {}, None),
+                       ([], {"X-Total-Count": "2"})):
+            with self.subTest(result=result), mock.patch.object(m, "api", side_effect=api) as calls, \
+                    mock.patch.object(m, "open_pulls", return_value=[_pr(7, self.head, "renovate-bot")]), \
+                    mock.patch.object(m, "log") as log, mock.patch("time.sleep", side_effect=_StopLoop):
+                with self.assertRaises(_StopLoop):
+                    m.reconciler()
+                self.assertIn("merge check o/r#7 failed: review listing page 2", log.call_args.args[0])
+                self.assertFalse(any("POST" in call.args for call in calls.call_args_list))
+                meta = _meta(m)
+                self.assertEqual("0", meta["merge_blocked_prs"])
+                self.assertEqual("0", meta["merge_blocked_seconds"])
+                self.assertEqual("0", meta["merge_blocked_dependency_seconds"])
 
     def test_a_held_pr_names_the_persona_that_is_short(self):
         m = load(self.tmp.name, automerge=True, merge_authors=["renovate-bot"],
@@ -5541,17 +5574,24 @@ class OwnerApprovalMergeTest(unittest.TestCase):
         self._held_for_owner()
         self.assertEqual([1, 2, 3], self.pages_read)
 
-    def test_all_hidden_page_before_owner_objection_cannot_authorize_merge(self):
+    def test_lowered_cap_reads_through_hidden_page_to_owner_objection(self):
+        # Warm the same process at 50. Reusing that cap would make page 2 look terminal.
+        self.assertEqual(self.reviews, list(self.m.iter_reviews("o/r", 7)))
+        self.pages_read.clear()
         self.page_size = 2
         self.m.CFG["merge_personas"] = ["test"]
         self.reviews = [self.reviews[0], self._approval(id=2),
                         {"id": 3, "state": "PENDING"}, {"id": 4, "state": "PENDING"},
                         self._approval(id=5, state="REQUEST_CHANGES")]
-        with mock.patch.object(self.m, "log") as log:
-            self.assertEqual("review history", self.m.maybe_merge("o/r", 7))
-        self.assertEqual([1, 2], self.pages_read)
-        self.assertIn("page 2 empty at raw offset 2 of 5", log.call_args.args[0])
-        self.assertEqual([], self.posts)
+        self._held_for_owner()
+        self.assertEqual([1, 2, 3, 4], self.pages_read)
+
+    def test_trailing_draft_completes_history_on_second_page(self):
+        self.reviews.append(self._approval())
+        self.reviews.extend({"id": i, "state": "COMMENT"} for i in range(4, 51))
+        self.reviews.append({"id": 51, "state": "PENDING"})
+        self._merged()
+        self.assertEqual([1, 2] * 2, self.pages_read)
 
     def test_owner_approval_after_49_visible_reviews_merges(self):
         self._hidden_draft_on_first_page("REQUEST_CHANGES", "APPROVED")
@@ -5584,6 +5624,25 @@ class OwnerApprovalMergeTest(unittest.TestCase):
                 self.assertEqual([], self.posts)
                 self.assertEqual([1, 2], self.pages_read)
                 self.assertIn("review listing exceeds 2 pages", log.call_args.args[0])
+
+    def test_settings_outage_cannot_reuse_a_previous_cap(self):
+        self.assertEqual(50, self.m.review_page_size())
+        with mock.patch.object(self.m, "api", side_effect=[
+                self.pr, {"state": "success"}, OSError("offline")]) as api, \
+                mock.patch.object(self.m, "log") as log:
+            self.assertIsNone(self.m.maybe_merge("o/r", 7))
+        self.assertEqual(mock.call("/settings/api"), api.call_args)
+        log.assert_called_once_with("merge check o/r#7 failed: cannot read Gitea API settings: offline")
+
+    def test_invalid_settings_or_inconsistent_page_bounds_hold_the_merge(self):
+        self.pr["labels"] = []
+        first = (self.reviews, {"X-Total-Count": "2"})
+        denied = urllib.error.HTTPError("u", 403, "forbidden", {}, None)
+        for responses in ([{}], [denied], [{"max_response_items": 2}, (self.reviews, {})],
+                          [{"max_response_items": 2}, first, ([{"id": 3}], {"X-Total-Count": "2"})]):
+            with self.subTest(responses=responses), mock.patch.object(
+                    self.m, "api", side_effect=[self.pr, {"state": "success"}, *responses]):
+                self.assertEqual("review history", self.m.maybe_merge("o/r", 7))
 
     def test_malformed_page_cannot_complete_a_clean_history(self):
         self.pr["labels"] = []
@@ -6222,7 +6281,7 @@ class OwnerApprovalCarryOverTest(unittest.TestCase):
         head = self.publish(self.merge("main"))
         error = urllib.error.HTTPError("u", 502, "bad gateway", {}, None)
         self.assertEqual([], self._merge_gate(head, [self._owner(self.approved)], api_error=error))
-        self.assertTrue(any("review history: review listing page 1 failed: HTTP Error 502" in line
+        self.assertTrue(any("merge check o/r#7 failed: review listing page 1 failed: HTTP Error 502" in line
                             for line in self.logs))
 
     def test_maybe_merge_holds_without_a_base_ref(self):
@@ -7497,9 +7556,9 @@ class ChunkAdapterContractTest(unittest.TestCase):
         # chunk_call constructs the production SimpleNamespace from the imported module's
         # globals. These calls therefore check the actual adapter attribute contract.
         history.append({"id": 1, "state": "PENDING"})
-        with self.assertRaises(bot.ReviewPaginationError):
+        self.assertFalse(bot.chunk_call("merge_guard", "o/r", 1, head))
+        with mock.patch.object(bot, "REVIEW_PAGES_MAX", 0), self.assertRaises(bot.ReviewPaginationError):
             bot.chunk_call("merge_guard", "o/r", 1, head)
-        history.clear()
         self.assertIsNone(bot.existing_marker("o/r", 1, head))
         self.assertEqual({}, bot.persona_verdicts("o/r", 1, head))
         binding = chunk_adapter.binding(bot.SimpleNamespace(**bot.__dict__), "o/r", 1, data)
@@ -7517,7 +7576,7 @@ class ChunkAdapterContractTest(unittest.TestCase):
                 "merge_base": plan["merge_base"], "raw_sha256": plan["raw_sha256"],
                 "persona": "claude", "stage": "ready"}
         token = base64.urlsafe_b64encode(chunk_adapter.chunks.canonical(peer)).decode().rstrip("=")
-        history.append({"id": 2, "body": "<!-- review-bot:chunks:v1 " + token + " -->",
+        history.append({"id": len(history) + 1, "body": "<!-- review-bot:chunks:v1 " + token + " -->",
                         "commit_id": head, "user": {"login": "reviewer-claude"},
                         "state": "COMMENT"})
         with mock.patch.object(chunk_adapter, "load_plan", return_value=plan):
@@ -7608,6 +7667,13 @@ class CarryCleanVerdictTest(unittest.TestCase):
         return {"id": rid, "body": "x\n\n" + f"<!-- review-bot:v1 persona={login[9:]} head={head} "
                 f"verdict={verdict} -->", "user": {"login": login}, "state": "COMMENT",
                 "commit_id": head}
+
+    def test_lone_private_draft_allows_review_and_post(self):
+        self.reviews.append({"id": 1, "state": "PENDING"})
+        row = self._run(self.A, CARRY_DIFF)
+        self.assertEqual(("done", "clean"), (row["state"], row["verdict"]))
+        self.assertEqual(1, len(self.llm_calls))
+        self.assertEqual(1, len(self.posts))
 
     def test_incomplete_worker_reads_retry_then_quarantine_without_posting(self):
         self._load(carry_clean_verdicts=False, max_attempts=2)
