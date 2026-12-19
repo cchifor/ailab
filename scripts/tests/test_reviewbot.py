@@ -4917,7 +4917,7 @@ def _ladder_module(tmp, **overrides):
 
 # The checked-in rollout state of both reviewer hosts (group_vars/reviewers.yml, host_vars).
 # Change this pin in the same commit as the cutover inventory.
-CHECKED_IN_MODE = "staged"
+CHECKED_IN_MODE = "packaged"
 # Both hosts render packaged credentials from OpenBao (reviewer-1 verified first on 2026-12-19, then reviewer-2).
 CHECKED_IN_OPENBAO = {"reviewer-1": True, "reviewer-2": True}
 
