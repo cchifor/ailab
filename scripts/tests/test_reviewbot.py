@@ -5033,6 +5033,16 @@ class ReviewerModeTest(unittest.TestCase):
         self.assertIn("wheel=" + os.path.basename(values["pr_reviewer_wheel_url"]), runbook)
         self.assertIn("schtasks.exe /Change /TN ailab-fleet-converge /DISABLE", runbook)
         self.assertIn("schtasks.exe /Change /TN ailab-fleet-converge /ENABLE", runbook)
+        # The seeded path must be exactly the destination the role hands to the helper, or the pre-seed is
+        # silently missed and both hosts fail closed on their first converge.
+        self.assertIn("dest=/opt/reviewer/$sha/$wheel", runbook)
+        self.assertIn("echo '$sha  /opt/reviewer/$sha/$wheel' | sha256sum -c -", runbook)
+        for host in ("reviewer-1", "reviewer-2"):
+            self.values.update(reviewer_vars(host), inventory_hostname=host)
+            self.values["pr_reviewer_venv"] = self.render(self.values["pr_reviewer_venv"])
+            dest = self.render(fetch["ansible.builtin.command"]["argv"][-1])
+            self.assertEqual("/opt/reviewer/{}/{}".format(values["pr_reviewer_wheel_sha256"],
+                                                          os.path.basename(values["pr_reviewer_wheel_url"])), dest)
 
         # Behaviour, not just the task condition: a verified cached wheel completes unchanged without the
         # PAT file existing and without any network request; a cold cache without a PAT names the pre-seed.

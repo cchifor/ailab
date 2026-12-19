@@ -841,14 +841,21 @@ ansible "$host" -b -m shell -a "echo '$sha  /opt/reviewer/$sha/$wheel' | sha256s
 `group_vars/reviewers.yml` sets `pr_reviewer_mode: staged` for both hosts (the role requires the
 same mode on both, so this cannot be flipped per host). **Suspend the scheduled converge first**,
 so the operator, not the 06:35 workstation-time run (04:35Z in winter), stages each host after its
-idle check:
+idle check. `ailab-fleet-converge` converges the WHOLE fleet (dev-workers and reviewers), so the
+suspension pauses scheduled convergence everywhere: keep it short and bounded.
 
 1. Pre-seed and verify both hosts as above.
-2. On the workstation: `schtasks.exe /Change /TN ailab-fleet-converge /DISABLE`, then confirm
+2. Make sure no scheduled run is in flight: `wsl.exe -e bash -lc "flock -n ~/.ailab-converge/.lock true"`
+   must succeed (the daily script holds that lock while it runs; if it is busy, wait for it), and the tail
+   of `~/.ailab-converge/converge.log` must show the last run finished.
+3. On the workstation: `schtasks.exe /Change /TN ailab-fleet-converge /DISABLE`, then confirm
    `schtasks.exe /Query /TN ailab-fleet-converge /V /FO LIST` shows `Status: Disabled`.
-3. Merge the change. Stage reviewer-1, verify it, then reviewer-2 (below).
-4. Re-enable: `schtasks.exe /Change /TN ailab-fleet-converge /ENABLE`. If either host failed,
-   revert the mode change to `legacy` (and converge) before re-enabling.
+4. Merge the change. Stage reviewer-1, verify it, then reviewer-2 (below).
+5. Re-enable **before the next scheduled window** (06:35 workstation time), whatever the outcome:
+   `schtasks.exe /Change /TN ailab-fleet-converge /ENABLE`, and confirm `Status: Ready`. If either
+   host failed, revert the mode change to `legacy` (and converge) first; if the revert cannot land
+   in time, re-enable anyway: the scheduled run then fails closed on a cold host and still converges
+   every other host.
 
 Once the change is merged, the `-e pr_reviewer_mode=staged` override below is redundant but
 harmless.
