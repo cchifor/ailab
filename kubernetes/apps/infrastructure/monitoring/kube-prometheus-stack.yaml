@@ -155,10 +155,10 @@ spec:
               matchers: ['severity = "warning"', 'alertname =~ "ProxmoxNvmeMediaErrors|ProxmoxNvmeSmartMetricsStale|BackupOffsiteSyncStale|VeleroWeeklyBackupStale|CNPGBackupFailing|RelayBackupScheduleStale"']
               repeat_interval: 4h
             # Credentials used or held outside their path (the owner's to judge): Gitea standing and
-            # unexpected tokens, a retired OpenBao token back, the fleet-write client minted, a retired API
-            # key or the test bypass seen at the Strive edge.
+            # unexpected tokens, a retired OpenBao token back, OpenBao root material headed for a backup,
+            # the fleet-write client minted, a retired API key or the test bypass seen at the Strive edge.
             - receiver: ntfy
-              matchers: ['severity = "warning"', 'alertname =~ "GiteaOrgAccountHasTokens|GiteaOwnerOAuthGrant|GiteaOwnerTokenStanding|GiteaWorkerBotUnexpectedToken|GiteaWorkerBotOutsideSlotList|OpenBaoRetiredProvisionerTokenPresent|GatekeeperFleetApplyTokenMinted|GatekeeperApiKeyUsed|StriveTestBypassFromEdge"']
+              matchers: ['severity = "warning"', 'alertname =~ "GiteaOrgAccountHasTokens|GiteaOwnerOAuthGrant|GiteaOwnerTokenStanding|GiteaWorkerBotUnexpectedToken|GiteaWorkerBotOutsideSlotList|OpenBaoRetiredProvisionerTokenPresent|OpenBaoSecretNotExcludedFromBackup|GatekeeperFleetApplyTokenMinted|GatekeeperApiKeyUsed|StriveTestBypassFromEdge"']
               repeat_interval: 4h
             # Blind spots: the input of a critical alert has disappeared, so that alert cannot fire; and the
             # ntfy.sh budget guard, the one thing that says the phone is about to stop hearing anything.
@@ -465,6 +465,11 @@ spec:
       # Flux custom-resource-state → gotk_resource_info{customresource_kind, name, exported_namespace,
       # ready, suspended, revision}. Powers the "Kubernetes — Releases & Workloads" dashboard Row 1.
       # Default collectors stay ON (the k8s dashboard uses kube_pod_*/container_*/kube_namespace_*).
+      # The one Secret label exported: OpenBaoSecretNotExcludedFromBackup (openbao-backup-exclusion-rules.yaml)
+      # reads it as kube_secret_labels{label_velero_io_exclude_from_backup}. Without this entry the alert
+      # fires for every present OpenBao root-material Secret, so losing it is loud.
+      metricLabelsAllowlist:
+        - secrets=[velero.io/exclude-from-backup]
       rbac:
         extraRules:
           - apiGroups: ["kustomize.toolkit.fluxcd.io"]

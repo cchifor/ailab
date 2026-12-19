@@ -164,7 +164,8 @@ k8s-auth proof).
   lost PV). It fails loudly rather than minting a NEW vault that orphans every stored secret.
 - Losing `openbao-keys` after init means an unrecoverable seal unless the key comes back: restore it from the
   escrow copy `kubernetes/infra/openbao-unseal.sops.yaml` (ceremony step 6), or restore the vault PV from a
-  backup together with its matching key. There is no re-key path (OpenBao 2.5.5 answers 405 to `operator rekey`, as
+  backup together with its matching key (Velero holds the PV, never the key: "Restoring OpenBao without its
+  Secrets in Velero" below). There is no re-key path (OpenBao 2.5.5 answers 405 to `operator rekey`, as
   it does to `generate-root`; see "When to use" at the top); otherwise it is the wipe ceremony below.
 - The unseal key and the root token (before its revocation) live only in the `openbao` namespace. The
   unsealer reads the unseal key only.
@@ -176,12 +177,85 @@ k8s-auth proof).
   That protects a bare etcd snapshot. It does not protect a control-plane disk or machine-config read (the
   secretbox key is in the machine config, the Terraform state and the SOPS recovery bundle), and it does not
   protect API-level backups (next item).
-- **Open, decision pending (raised with the owner 2026-12-04):** Velero's daily and weekly schedules include
-  the `openbao` namespace, so `openbao-keys` (cluster id and unseal key) is in the same off-site backup as the
-  vault's storage. Anyone with that backup can unseal the copy, so this is not an accepted state. Candidate fix
-  for the owner to accept or reject: keep `openbao-keys` out of those schedules (a label
-  `velero.io/exclude-from-backup=true` on that Secret, or an `excludedResources`/label-selector rule in the
-  schedules) and rely on the SOPS escrow copy `kubernetes/infra/openbao-unseal.sops.yaml` for recovery.
+- **Decided (owner, 2026-12-19): the unseal key and the privileged tokens are not in Velero.** Velero's daily
+  and weekly schedules include the `openbao` namespace, and their resource tarballs are not Kopia-encrypted,
+  so a copy of `openbao-keys` next to the vault's storage would let anyone with the bucket (or its Drive
+  copy) unseal it. Five Secrets carry `velero.io/exclude-from-backup=true`, which Velero honours on each
+  item's own labels: `openbao-keys`, `openbao-breakglass-token`, `openbao-operator-provisioner-token`,
+  `openbao-bootstrap-token` and `openbao-boot` (the last two exist only during a first bootstrap). Their
+  writers are the retired AgentForge image's code or a hand ceremony, so the label comes from the
+  `openbao-backup-exclusion` CronJob (`backup-exclusion.yaml`, every 5 minutes, `patch` on those five names
+  only), and `OpenBaoSecretNotExcludedFromBackup` pages when one of them stays unlabelled for 20 minutes
+  (ADR 0010). Recovery uses the escrows instead: next section.
+
+## Restoring OpenBao without its Secrets in Velero
+
+A Velero restore of the `openbao` namespace brings back the vault's storage (PVC `data-openbao-0`), the
+`openbao-state` ConfigMap and every other object, but none of the five labelled Secrets above. (An etcd
+restore, `talosctl bootstrap --recover-from` in ADR 0010's DR order, is different: etcd still holds them.)
+
+**While `openbao-keys` is missing** (AgentForge `provisioner/bootstrap.py`, the code the pinned image runs):
+- `openbao-unsealer` waits. Every 15 seconds it logs `openbao-unseal: pass failed: keys Secret missing;
+  cannot unseal`, without crashing or restarting, and it unseals on its first pass after the Secret exists.
+- `openbao-init` is the danger. On the restored, initialised vault it fails (`vault initialized but keys
+  Secret MISSING; cannot unseal (disaster)`). On an EMPTY data volume, because it ran before the restore, it
+  initialises a NEW vault and writes a new `openbao-keys`, which orphans the restored data. With the
+  escrowed `openbao-keys` in place first, it refuses instead (`stale keys Secret over an uninitialized
+  vault`), and once the volume is back it checks the vault's `cluster_id` against the key's.
+- The breakglass-auth Jobs fail until `openbao-breakglass-token` exists (`optional: false`), and
+  `openbao-provision` needs `openbao-operator-provisioner-token`, its reconcile identity.
+
+**The order:**
+1. Keep Flux from running the Jobs: `flux suspend kustomization openbao -n flux-system --context admin@ai`.
+   On a cluster rebuilt from nothing, do it before Flux first applies `openbao`.
+2. Recreate `openbao-keys`, labelled, before the restore, from the first source that works. Never print it:
+   pipe it, as below.
+   - **a. The SOPS escrow** `kubernetes/infra/openbao-unseal.sops.yaml` (ceremony step 6 keeps it current;
+     the owner is not needed):
+     ```sh
+     export SOPS_AGE_KEY_FILE="$(cd "$(git rev-parse --git-common-dir)/.." && pwd -P)/kubernetes/infra/_out/age.agekey"
+     sops -d kubernetes/infra/openbao-unseal.sops.yaml \
+       | kubectl --context admin@ai label --local -f - velero.io/exclude-from-backup=true -o yaml \
+       | kubectl --context admin@ai create -f -
+     ```
+     To check, while the vault is still up, that it holds the live key (prints only MATCH or MISMATCH):
+     ```sh
+     live() { kubectl --context admin@ai -n openbao get secret openbao-keys -o jsonpath="{.data.$1}" | base64 -d | tr -d '\n' | sha256sum; }
+     esc()  { sops -d --extract "[\"stringData\"][\"$1\"]" kubernetes/infra/openbao-unseal.sops.yaml | tr -d '\n' | sha256sum; }
+     for f in unseal_key cluster_id; do [ "$(live $f)" = "$(esc $f)" ] && echo "$f MATCH" || echo "$f MISMATCH"; done
+     ```
+   - **b. The owner's escrow**, when the workstation and its age key are lost too. **The owner must be
+     present**: only they hold its passphrase. In Google Drive, My Drive/ailab-escrow: read
+     `RECOVERY-README.txt`, decrypt the tier-0 bundle with the owner's passphrase, and recreate
+     `openbao-keys` from `cluster/secrets.json` as the README describes, with the label. The bundle also
+     holds `openbao-breakglass-token`; the SOPS escrow does not.
+3. Recreate `openbao-breakglass-token` (data key `root_token`) the same way, from (b). Without (b) there is
+   no copy: the vault still unseals and serves, but the breakglass-auth Jobs stay red and step 5 waits for
+   the owner.
+4. Restore the namespace from Velero. The unsealer unseals within 15 seconds; `bao status` in `openbao-0`
+   shows `Sealed false`. If `openbao-init` reports a `cluster_id mismatch`, the key belongs to another
+   vault: stop, delete nothing, and find the matching key.
+5. Re-mint `openbao-operator-provisioner-token` with the breakglass token, before any provisioning Job
+   runs. These are the parameters `openbao-provision` uses on its root path (`bootstrap.py`: an orphan,
+   renewable token with the default TTL, policy `agentforge-operator-provisioner`, data key `token`):
+   ```sh
+   kubectl --context admin@ai -n openbao get secret openbao-breakglass-token -o jsonpath='{.data.root_token}' | base64 -d |
+     MSYS_NO_PATHCONV=1 kubectl --context admin@ai -n openbao exec -i openbao-0 -c openbao -- sh -c '
+       read -r T; export BAO_TOKEN="$T" BAO_ADDR=https://127.0.0.1:8200 BAO_SKIP_VERIFY=true
+       bao token create -orphan -renewable=true -policy=agentforge-operator-provisioner -field=token' |
+     python3 -c 'import json,sys; print(json.dumps({"apiVersion": "v1", "kind": "Secret",
+       "metadata": {"name": "openbao-operator-provisioner-token", "namespace": "openbao",
+                    "labels": {"velero.io/exclude-from-backup": "true"}},
+       "stringData": {"token": sys.stdin.read().strip()}}))' |
+     kubectl --context admin@ai create -f -
+   ```
+   The old token is still valid in the restored storage until its TTL ends. Once the new one works
+   (ceremony step 7's `bao token lookup`), revoke the old one by accessor with the breakglass token.
+6. `flux resume kustomization openbao -n flux-system --context admin@ai`. A Job the restore recreated that
+   failed for want of a Secret: delete it and reconcile `openbao`, so Flux recreates it (as in ceremony step
+   4). Then verify as in "The bootstrap Jobs" above (`just openbao-status`), and that all five Secrets that
+   exist are labelled:
+   `kubectl --context admin@ai -n openbao get secrets -L velero.io/exclude-from-backup`.
 
 ## Raft snapshot (before ANY server upgrade or risky change)
 

@@ -1,0 +1,228 @@
+# Keeps OpenBao's unseal key and privileged tokens out of Velero (ADR 0010, "OpenBao's root material").
+#
+# Velero's daily and weekly schedules include the `openbao` namespace, and their resource tarballs are not
+# Kopia-encrypted: without this, anyone with access to the backup bucket (or its Drive copy) could unseal a
+# copy of the vault and act as root. Velero v1.18 skips an item that carries velero.io/exclude-from-backup=true
+# on its OWN labels, so every Secret below must carry that label itself. Recovery relies on the off-cluster
+# escrows instead: the SOPS copy of `openbao-keys` in kubernetes/infra/openbao-unseal.sops.yaml, then the
+# owner's tier-0 bundle (docs/runbooks/openbao-recovery.md, "Restoring OpenBao without its Secrets in Velero").
+#
+# Why a CronJob and not an admission policy or the writer: `openbao-keys`, `openbao-boot` and
+# `openbao-bootstrap-token` are written by `agentforge openbao-init` (unseal-job.yaml), code of the retired
+# AgentForge image; `openbao-breakglass-token` was minted by hand. A Kyverno mutate policy would label new
+# writes only: the Secrets that already exist would stay unlabelled until their next write, and on a rebuild
+# the `openbao` and `platform-kyverno` Flux Kustomizations both wait only on `infrastructure`, so openbao-init
+# can write the Secrets before any Kyverno policy exists.
+# This CronJob covers both cases. It runs every 5 minutes; the residual is a Secret written in the 5 minutes
+# before a backup (02:00 daily, 03:00 Sunday weekly), which only a first bootstrap does.
+#
+# The names: `openbao-keys` (unseal key + cluster_id), `openbao-breakglass-token` (a never-expiring root
+# token, key root_token), `openbao-bootstrap-token` (the initial root token, deleted by openbao-provision once
+# it is revoked), `openbao-boot` (the transient Secret holding BOTH the unseal key and the root token for the
+# instant between `operator init` and their split) and `openbao-operator-provisioner-token` (the durable
+# operator reconcile token openbao-provision mints; its policy writes the operator roles' policies and seeds).
+# An absent Secret is fine; a present one must end up labelled, or the run fails.
+#
+# Authority: `patch` on those five Secret names (resourceNames), nothing else: no get, list, create or delete,
+# no OpenBao token. Each run sends one label-only JSON merge patch per name and asks for the answer as
+# PartialObjectMetadata, so the response carries metadata, not the Secret's data. It never prints a response
+# body. Egress is default-deny with an allow-list of DNS and the kube-apiserver (CiliumNetworkPolicy below).
+# OpenBaoSecretNotExcludedFromBackup (monitoring/openbao-backup-exclusion-rules.yaml) turns red if a present
+# Secret stays unlabelled for 20 minutes, whatever the reason.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openbao-backup-exclusion
+  namespace: openbao
+  labels: { app.kubernetes.io/name: openbao-backup-exclusion, app.kubernetes.io/component: backup-exclusion }
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: openbao-backup-exclusion
+  namespace: openbao
+  labels: { app.kubernetes.io/name: openbao-backup-exclusion }
+rules:
+  - apiGroups: [""]
+    resources: ["secrets"]
+    resourceNames: ["openbao-keys", "openbao-breakglass-token", "openbao-bootstrap-token", "openbao-boot", "openbao-operator-provisioner-token"]
+    verbs: ["patch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: openbao-backup-exclusion
+  namespace: openbao
+  labels: { app.kubernetes.io/name: openbao-backup-exclusion }
+roleRef: { apiGroup: rbac.authorization.k8s.io, kind: Role, name: openbao-backup-exclusion }
+subjects:
+  - { kind: ServiceAccount, name: openbao-backup-exclusion, namespace: openbao }
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-backup-exclusion-script
+  namespace: openbao
+  labels: { app.kubernetes.io/name: openbao-backup-exclusion }
+data:
+  label.py: |
+    """Label openbao's root-material Secrets velero.io/exclude-from-backup=true. Stdlib only.
+
+    Never prints a response body. Exit 0 when every present Secret carries the label (an absent one is
+    fine), 1 otherwise. KUBE_API and SA_DIR exist for the unit test; the CronJob sets neither.
+    """
+    import json, os, ssl, sys, urllib.error, urllib.request
+
+    SA = os.environ.get("SA_DIR", "/var/run/secrets/kubernetes.io/serviceaccount")
+    API = os.environ.get("KUBE_API", "https://kubernetes.default.svc").rstrip("/")
+    NS = "openbao"
+    NAMES = ("openbao-keys", "openbao-breakglass-token", "openbao-bootstrap-token", "openbao-boot",
+             "openbao-operator-provisioner-token")
+    KEY, VALUE = "velero.io/exclude-from-backup", "true"
+    BODY = json.dumps({"metadata": {"labels": {KEY: VALUE}}}).encode()
+    # Metadata only in the answer: the patch never needs the Secret's data, so it does not ask for it.
+    ACCEPT = "application/json;as=PartialObjectMetadata;g=meta.k8s.io;v=v1"
+
+
+    def patch(name, ctx, token):
+        req = urllib.request.Request(
+            f"{API}/api/v1/namespaces/{NS}/secrets/{name}", method="PATCH", data=BODY,
+            headers={"Authorization": "Bearer " + token, "Accept": ACCEPT,
+                     "Content-Type": "application/merge-patch+json"})
+        try:
+            with urllib.request.urlopen(req, context=ctx, timeout=15) as r:
+                return r.status, r.read()
+        except urllib.error.HTTPError as e:
+            return e.code, b""
+        except (urllib.error.URLError, OSError) as e:
+            return None, type(e).__name__.encode()
+
+
+    def label_of(raw):
+        """The label's value from a metadata-only answer; None if the answer is anything else."""
+        try:
+            doc = json.loads(raw)
+        except ValueError:
+            return None
+        if not isinstance(doc, dict) or doc.get("kind") != "PartialObjectMetadata":
+            return None  # e.g. a full Secret: refuse to read it, and fail
+        return ((doc.get("metadata") or {}).get("labels") or {}).get(KEY)
+
+
+    def main():
+        ctx = ssl.create_default_context(cafile=f"{SA}/ca.crt") if API.startswith("https://") else None
+        with open(f"{SA}/token") as f:
+            token = f.read().strip()
+        failed = 0
+        for name in NAMES:
+            code, raw = patch(name, ctx, token)
+            if code == 404:
+                print(f"{name}: absent")
+            elif code == 200 and label_of(raw) == VALUE:
+                print(f"{name}: labelled {KEY}={VALUE}")
+            elif code == 200:
+                print(f"FAIL: {name}: the answer does not show {KEY}={VALUE}")
+                failed += 1
+            elif code is None:
+                print(f"FAIL: {name}: the kube-apiserver is unreachable ({raw.decode()})")
+                failed += 1
+            else:
+                print(f"FAIL: {name}: the patch answered HTTP {code}")
+                failed += 1
+        return 1 if failed else 0
+
+
+    if __name__ == "__main__":
+        sys.exit(main())
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openbao-backup-exclusion
+  namespace: openbao
+  labels: { app.kubernetes.io/name: openbao-backup-exclusion, app.kubernetes.io/component: backup-exclusion }
+spec:
+  schedule: "*/5 * * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 240
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 180
+      ttlSecondsAfterFinished: 3600
+      template:
+        metadata:
+          labels: { app.kubernetes.io/name: openbao-backup-exclusion }
+        spec:
+          restartPolicy: Never
+          enableServiceLinks: false
+          serviceAccountName: openbao-backup-exclusion
+          # true: it patches five named Secrets through the kube-apiserver with its own SA token.
+          automountServiceAccountToken: true
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65532
+            runAsGroup: 65532
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: label
+              image: mirror.gcr.io/library/python:3.15-slim@sha256:614f36057c9e5cc2d5e0f537d9e6986170e27bc010d05aefe969ab3e11da9f5f # digest-pinned, the revoker's image
+              command: ["python3", "-u", "/scripts/label.py"]
+              volumeMounts:
+                - { name: script, mountPath: /scripts, readOnly: true }
+              resources:
+                requests: { cpu: 10m, memory: 32Mi }
+                limits: { cpu: 200m, memory: 128Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+                readOnlyRootFilesystem: true
+                seccompProfile: { type: RuntimeDefault }
+          volumes:
+            - name: script
+              configMap:
+                name: openbao-backup-exclusion-script
+                defaultMode: 0555
+---
+# Default-deny egress: selecting the endpoint for egress puts it into egress default-deny, so this allow-list is
+# its COMPLETE reach. (1) DNS, (2) the kube-apiserver (the patches). No OpenBao, no world, no other namespace.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: openbao-backup-exclusion
+  namespace: openbao
+  labels: { app.kubernetes.io/name: openbao-backup-exclusion }
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: openbao-backup-exclusion
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - { port: "53", protocol: UDP }
+            - { port: "53", protocol: TCP }
+          rules:
+            dns:
+              - matchPattern: "*"
+    # kube-apiserver: its Cilium identity is composite (host/remote-node + kube-apiserver), so it must NOT be
+    # shadowed by a host/remote-node egressDeny (the openbao-unsealer lesson); only the CIDR deny is kept below.
+    - toEntities:
+        - kube-apiserver
+      toPorts:
+        - ports:
+            - { port: "6443", protocol: TCP }
+  egressDeny:
+    - toEntities:
+        - world
+    - toCIDR:
+        - 169.254.169.254/32
+        - 169.254.0.0/16
+        - ::/0

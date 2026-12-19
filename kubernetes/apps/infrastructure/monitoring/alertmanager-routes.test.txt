@@ -42,6 +42,7 @@ ntfy      alertname=GiteaOwnerTokenStanding severity=warning namespace=monitorin
 ntfy      alertname=GiteaWorkerBotUnexpectedToken severity=warning namespace=monitoring
 ntfy      alertname=GiteaWorkerBotOutsideSlotList severity=warning namespace=monitoring
 ntfy      alertname=OpenBaoRetiredProvisionerTokenPresent severity=warning namespace=monitoring
+ntfy      alertname=OpenBaoSecretNotExcludedFromBackup severity=warning namespace=openbao
 ntfy      alertname=GatekeeperFleetApplyTokenMinted severity=warning namespace=strive
 ntfy      alertname=GatekeeperApiKeyUsed severity=warning namespace=strive
 ntfy      alertname=StriveTestBypassFromEdge severity=warning namespace=strive
