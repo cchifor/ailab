@@ -1158,10 +1158,12 @@ Keep credentials out of evidence, shell history, process arguments and logs.
 6. Archive the checkpointed database **and deployed files** for each host in
    workstation escrow. Include the `/usr/local/lib/reviewbot` tree,
    `/etc/reviewbot` with its config and freeze flags, and under `/etc/systemd/system` the
-   `reviewbot.service` unit, its drop-ins, `reviewbot.timer`, `reviewbot-*.timer`
-   and their drop-ins. The helper lists only these paths, including nested and
-   hidden override files. It excludes the separate credentials. Investigate
-   missing required files, symlinks or special files before proceeding.
+   `reviewbot.service` unit and its drop-ins. Include every local timer and
+   drop-in from the saved `timers` list, including differently named units
+   targeting `reviewbot.service`. The helper includes orphaned reviewbot
+   drop-ins and nested or hidden override files. It excludes the separate
+   credentials. Investigate missing required files, symlinks or special files
+   before proceeding.
 
    From the staged ailab checkout root on the workstation, set `ESCROW` to the
    absolute private escrow directory for this window. Set `host` to reviewer-1
@@ -1179,7 +1181,9 @@ Keep credentials out of evidence, shell history, process arguments and logs.
    d=${ESCROW:?}/${host:?}/checkpoint
    mkdir -m 700 "$d"
    helper=$PWD/ansible/roles/pr_reviewer/files/legacy-manifest.py
-   ssh "${target:?}" 'cd / && sudo -n python3 -I -' < "$helper" > "$d/manifest.json"
+   timers=$(python3 -c 'import json, shlex, sys
+   print(shlex.quote(json.dumps(sys.stdin.read().splitlines())))' < "$d/../timers")
+   ssh "${target:?}" "cd / && sudo -n python3 -I - --timers $timers" < "$helper" > "$d/manifest.json"
    python3 -c 'import json, os, sys
    for path in json.load(sys.stdin):
        sys.stdout.buffer.write(os.fsencode(path) + b"\0")' < "$d/manifest.json" |
@@ -1335,8 +1339,9 @@ Converge both with `ansible-playbook reviewers.yml -t reviewbot`. On the first
 pass the role recomputes each manifest on its host. A missing peer, incomplete
 deployment, nonempty WAL or journal, or either mismatched digest blocks deletion.
 After both hosts pass, the role writes a root-only progress marker on each
-before closing the port or deleting files. It writes the receipt before
-deleting state, then clears the progress marker.
+before closing the port or deleting files. It removes the verified local
+timers and drop-ins and checks that all manifest paths are gone after reload.
+It writes the receipt before deleting state, then clears the progress marker.
 After both succeed, have the org owner delete the two verified legacy hooks
 and confirm the packaged hooks remain active. The hook check is read-only.
 
@@ -1362,14 +1367,19 @@ values for repeat converges. Verify `/var/lib/reviewbot-removing.sha256` is gone
    set `db_sha` and `manifest_sha` to the verified digests for each target.
 
    ```bash
-   ssh "${target:?}" "cd / && sudo -n /usr/bin/python3 -I - --check ${db_sha:?} ${manifest_sha:?}" \
+   set -euo pipefail
+   timers=$(ssh "${target:?}" 'sudo -n bash -s' < ansible/roles/pr_reviewer/files/legacy-timers.sh |
+     python3 -c 'import json, shlex, sys
+   print(shlex.quote(json.dumps(sys.stdin.read().splitlines())))')
+   ssh "$target" "cd / && sudo -n /usr/bin/python3 -I - --timers $timers --check ${db_sha:?} ${manifest_sha:?}" \
      < ansible/roles/pr_reviewer/files/legacy-manifest.py |
      python3 -c 'import json, sys; print(json.load(sys.stdin)["status"])'
    ```
 
    An untouched host must report `verified`. With progress, require
    `resuming` or `absent`. The helper checks the saved manifest against escrow
-   and accepts only deletions. Any new entry or change to a surviving entry
+   and accepts only deletions. It also checks saved timer names when removal
+   has already hidden a timer from systemd. Any new or changed entry
    blocks the retry. A receipt requires `absent`. If `/var/lib/reviewbot` still
    exists, **even with a receipt**, verify
    `sudo sha256sum /var/lib/reviewbot/state.sqlite` against escrow and require

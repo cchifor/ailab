@@ -5227,8 +5227,8 @@ class ReviewerModeTest(unittest.TestCase):
         self.values.update(pr_reviewer_mode="packaged", pr_reviewer_pending={"stat": {"exists": False}})
         self.assertEqual((new, True, "started"), list(self.actions(tasks))[-1])
 
-    def test_legacy_timers_stopped_before_services_even_without_removal(self):
-        discover, stop, verify = self.tasks("tasks/stop-legacy-timers.yml")
+    def discover_legacy_timers(self):
+        discover, _, _ = self.tasks("tasks/stop-legacy-timers.yml")
         command = discover["ansible.builtin.command"]
         self.assertIn("/files/legacy-timers.sh", command["stdin"])
         script = (self.role / "files/legacy-timers.sh").read_text()
@@ -5248,7 +5248,11 @@ class ReviewerModeTest(unittest.TestCase):
         """
         result = _SUBPROCESS_RUN_AT_IMPORT(command["argv"], input=stub + script, text=True,
                                            capture_output=True, timeout=5, check=True)
-        timers = result.stdout.splitlines()
+        return result.stdout.splitlines()
+
+    def test_legacy_timers_stopped_before_services_even_without_removal(self):
+        discover, stop, verify = self.tasks("tasks/stop-legacy-timers.yml")
+        timers = self.discover_legacy_timers()
         self.assertEqual(["other.timer", "reviewbot-retry.timer", "reviewbot.timer"], timers)
         self.assertEqual("{{ pr_reviewer_legacy_timers.stdout_lines }}", stop["loop"])
         self.assertEqual(stop["loop"], verify["loop"])
@@ -5406,7 +5410,7 @@ class ReviewerModeTest(unittest.TestCase):
             root = pathlib.Path(tmp)
 
             def run(*args, ok=True):
-                argv = command["argv"][:3] + list(args)
+                argv = command["argv"][:3] + (list(args) or ["--timers=[]"])
                 result = _SUBPROCESS_RUN_AT_IMPORT(argv, input=source, cwd=root, capture_output=True, timeout=10)
                 self.assertEqual(ok, result.returncode == 0, result.stderr)
                 self.assertNotIn(b"Traceback", result.stderr)
@@ -5543,17 +5547,24 @@ class ReviewerModeTest(unittest.TestCase):
         # Ansible gate. Apply file mutations only to an in-memory deployment.
         tasks = self.tasks("tasks/remove-legacy.yml")
         check, = [t for t in tasks if "ansible.builtin.assert" in t]
-        command, = [t["ansible.builtin.command"] for t in tasks if "ansible.builtin.command" in t]
+        command, verify = [t["ansible.builtin.command"] for t in tasks if "ansible.builtin.command" in t]
+        self.assertEqual(command, verify)
         source = (self.role / "files/legacy-manifest.py").read_bytes()
         hosts = self.values["pr_reviewer_expected_hosts"]
         db = "/var/lib/reviewbot/state.sqlite"
         units = "/etc/systemd/system/"
-        extras = [units + name for name in ("reviewbot.timer", "reviewbot-retry.timer", "reviewbot.service.d")]
-        initial = dict.fromkeys([db, units + "reviewbot.service", *extras[:2], extras[2] + "/override.conf",
+        timers = self.discover_legacy_timers()
+        other = units + "other.timer"
+        unrelated = {units + "unrelated.timer": b"[Timer]\nUnit=other.service\n"}
+        initial = dict.fromkeys([db, units + "reviewbot.service", units + "reviewbot.timer",
+                                 units + "reviewbot-retry.timer", units + "reviewbot.service.d/override.conf",
                                  "/etc/reviewbot/config.json", "/etc/reviewbot/router-key", "/etc/sudoers.d/reviewbot-llm",
                                  self.values["pr_reviewer_textfile"], "/usr/local/lib/reviewbot/reviewbot.py",
                                  "/usr/local/lib/reviewbot/review_chunks.py", "/usr/local/lib/reviewbot/review_chunk_adapter.py"],
                                 b"fixture")
+        initial.update(unrelated)
+        initial[other] = b"[Timer]\nUnit=reviewbot.service\n"
+        initial[other + ".d/retry.conf"] = b"[Timer]\nOnBootSec=10m\n"
 
         def manifest(files, *, escrow=False, mode=None):
             with tempfile.TemporaryDirectory() as tmp:
@@ -5565,17 +5576,26 @@ class ReviewerModeTest(unittest.TestCase):
                     dest.write_bytes(data)
                 if mode is not None:
                     (root / "etc/reviewbot/config.json").chmod(mode)
-                argv = command["argv"][:3] if escrow else [self.render(arg) for arg in command["argv"]]
+                if escrow:
+                    argv = command["argv"][:3] + ["--timers", json.dumps(timers)]
+                else:
+                    argv = [self.render(arg) for arg in command["argv"]]
                 return _SUBPROCESS_RUN_AT_IMPORT(argv, input=source, cwd=root, capture_output=True,
                                                  timeout=10, check=True).stdout
 
         archive = hashlib.sha256(initial[db]).hexdigest()
         original = manifest(initial, escrow=True)
+        entries = json.loads(original)
+        for path in (other, other + ".d/retry.conf"):
+            self.assertEqual(hashlib.sha256(initial[path]).hexdigest(), entries[path.lstrip("/")]["sha256"])
+        self.assertNotIn("etc/systemd/system/unrelated.timer", entries)
         digest = hashlib.sha256(original).hexdigest()
         self.values.update(groups={"reviewers": hosts}, ansible_play_batch=hosts,
                            pr_reviewer_legacy_archive_sha256=archive, pr_reviewer_legacy_manifest_sha256=digest)
 
         def converge(files):
+            # A new play can no longer discover other.timer once its file is gone.
+            self.values["pr_reviewer_legacy_timers"] = {"stdout_lines": [t for t in timers if units + t in files]}
             for task in tasks:
                 if "ansible.builtin.stat" in task and "loop" not in task:
                     path = task["ansible.builtin.stat"]["path"]
@@ -5590,7 +5610,11 @@ class ReviewerModeTest(unittest.TestCase):
             for task in tasks[tasks.index(check) + 1:]:
                 if "ansible.builtin.systemd_service" in task or not self.matches(task.get("when", [])):
                     continue
-                if "ansible.builtin.copy" in task:
+                if "ansible.builtin.command" in task:
+                    self.values[task["register"]] = {"stdout": manifest(files), "rc": 0}
+                    self.assertFalse(self.matches(task["failed_when"]))
+                    yield "verified absent"
+                elif "ansible.builtin.copy" in task:
                     marker = task["ansible.builtin.copy"]
                     files[marker["dest"]] = self.render(marker["content"]).encode()
                     yield marker["dest"]
@@ -5599,7 +5623,7 @@ class ReviewerModeTest(unittest.TestCase):
                 else:
                     loop = task.get("loop", [None])
                     if isinstance(loop, str):
-                        loop = [{"path": p} for p in extras if any(f == p or f.startswith(p + "/") for f in files)]
+                        loop = self.env.compile_expression(loop[2:-2])(self.values)
                     for item in loop:
                         self.values["item"] = self.render(item) if isinstance(item, str) else item
                         path = self.render(task["ansible.builtin.file"]["path"])
@@ -5609,8 +5633,14 @@ class ReviewerModeTest(unittest.TestCase):
                         yield path
 
         files = initial.copy()
+        steps = []
         for step in converge(files):
+            steps.append(step)
             with self.subTest(interrupted_after=step), mock.patch.dict(self.values):
+                if step == other:
+                    self.assertIn(other + ".d/retry.conf", files)
+                    with self.assertRaises(subprocess.CalledProcessError):
+                        list(converge({**files, other + ".d/retry.conf": b"modified"}))
                 if step == units + "reviewbot.service":
                     progress = "/var/lib/reviewbot-removing.sha256"
                     self.assertEqual(f"{archive}:{digest}\n".encode() + original.rstrip(), files[progress])
@@ -5625,7 +5655,10 @@ class ReviewerModeTest(unittest.TestCase):
                         manifest(files, mode=0o700)
                 resumed = files.copy()
                 list(converge(resumed))
-                self.assertEqual({"/var/lib/reviewbot-removed.sha256": f"{archive}:{digest}".encode()}, resumed)
+                self.assertEqual({**unrelated, "/var/lib/reviewbot-removed.sha256": f"{archive}:{digest}".encode()}, resumed)
+        self.assertLess(steps.index(other), steps.index(other + ".d"))
+        self.assertLess(steps.index(other + ".d"), steps.index("verified absent"))
+        self.assertLess(steps.index("verified absent"), steps.index("/var/lib/reviewbot-removed.sha256"))
 
     def test_removal_only_touches_legacy_after_activation(self):
         retire = self.main[-1]
@@ -5642,16 +5675,15 @@ class ReviewerModeTest(unittest.TestCase):
         check, = [i for i, t in enumerate(tasks) if "ansible.builtin.assert" in t]
         self.assertFalse(any("ansible.builtin.file" in t or "community.general.ufw" in t
                              for t in tasks[:check]))
-        find, service = tasks[:2]
-        self.assertEqual("/etc/systemd/system", find["ansible.builtin.find"]["paths"])
-        self.assertIn("reviewbot.timer", find["ansible.builtin.find"]["patterns"])
-        self.assertIn("reviewbot.timer.d", find["ansible.builtin.find"]["patterns"])
-        self.assertIn("reviewbot.service.d", find["ansible.builtin.find"]["patterns"])
+        service = tasks[0]
         self.assertEqual("reviewbot.service", service["ansible.builtin.systemd_service"]["name"])
         for state in ("inactive", "active"):
             self.values[service["register"]] = {"status": {"ActiveState": state}}
             self.assertEqual(state == "active", self.matches(service["failed_when"]))
-        progress, firewall, files, overrides, reload, receipt, state, clear = tasks[check + 1:]
+        progress, firewall, files, overrides, reload, verify, receipt, state, clear = tasks[check + 1:]
+        for status in ("absent", "resuming", "verified"):
+            self.values[verify["register"]] = {"rc": 0, "stdout": json.dumps({"status": status})}
+            self.assertEqual(status != "absent", self.matches(verify["failed_when"]))
         legacy = self.tasks("tasks/legacy.yml")
         rule, = [t["community.general.ufw"] for t in legacy if "community.general.ufw" in t]
         rule.pop("comment")
@@ -5663,8 +5695,8 @@ class ReviewerModeTest(unittest.TestCase):
         self.assertEqual(markers, legacy[0]["loop"])
         self.assertEqual({"path": "{{ item }}", "state": "absent"}, legacy[0]["ansible.builtin.file"])
         self.assertEqual({"path": markers[0], "state": "absent"}, clear["ansible.builtin.file"])
-        self.assertEqual("{{ pr_reviewer_legacy_units.files }}", overrides["loop"])
-        self.assertEqual({"path": "{{ item.path }}", "state": "absent"}, overrides["ansible.builtin.file"])
+        self.assertEqual("{{ (pr_reviewer_legacy_manifest.stdout | from_json).units }}", overrides["loop"])
+        self.assertEqual({"path": "{{ item }}", "state": "absent"}, overrides["ansible.builtin.file"])
         self.assertEqual({"path": "{{ item }}", "state": "absent"}, files["ansible.builtin.file"])
         self.values.update(pr_reviewer_router_key_file="/custom/legacy-key", pr_reviewer_textfile="/custom/bot.prom")
         self.assertCountEqual(["/etc/systemd/system/reviewbot.service", "/usr/local/lib/reviewbot",

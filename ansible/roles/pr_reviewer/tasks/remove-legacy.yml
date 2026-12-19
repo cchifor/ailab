@@ -1,19 +1,6 @@
 ---
 # The normal stop and activation checks have already run in lockstep. Do not
 # retire either host if its peer dropped out, or if a timer restarted reviewbot.
-- name: Find local reviewbot timers and unit overrides
-  ansible.builtin.find:
-    paths: /etc/systemd/system
-    file_type: any
-    patterns:
-      - reviewbot.timer
-      - reviewbot-*.timer
-      - reviewbot.timer.d
-      - reviewbot-*.timer.d
-      - reviewbot.service.d
-  register: pr_reviewer_legacy_units
-  failed_when: pr_reviewer_legacy_units.skipped_paths | length > 0
-
 - name: Confirm reviewbot is still stopped
   ansible.builtin.systemd_service:
     name: reviewbot.service
@@ -55,7 +42,7 @@
   register: pr_reviewer_legacy_receipt
 
 - name: Verify the full deployment or every survivor against the pinned file manifest
-  ansible.builtin.command:
+  ansible.builtin.command: &verify_legacy_files
     argv:
       - /usr/bin/python3
       - -I
@@ -63,6 +50,7 @@
       - --check
       - "{{ pr_reviewer_legacy_archive_sha256 }}"
       - "{{ pr_reviewer_legacy_manifest_sha256 }}"
+      - "--timers={{ pr_reviewer_legacy_timers.stdout_lines | to_json }}"
     chdir: /
     stdin: "{{ lookup('ansible.builtin.file', role_path ~ '/files/legacy-manifest.py') }}"
   register: pr_reviewer_legacy_manifest
@@ -137,9 +125,9 @@
 
 - name: Remove local legacy timers and drop-ins
   ansible.builtin.file:
-    path: "{{ item.path }}"
+    path: "{{ item }}"
     state: absent
-  loop: "{{ pr_reviewer_legacy_units.files }}"
+  loop: "{{ (pr_reviewer_legacy_manifest.stdout | from_json).units }}"
   register: pr_reviewer_legacy_overrides_removed
 
 - name: Reload systemd after legacy unit removal
@@ -148,6 +136,14 @@
   when: >-
     pr_reviewer_legacy_dir.stat.exists or pr_reviewer_legacy_files_removed.changed
     or pr_reviewer_legacy_overrides_removed.changed
+
+- name: Verify the deployment including every local timer and drop-in is gone
+  ansible.builtin.command: *verify_legacy_files
+  register: pr_reviewer_legacy_remaining
+  changed_when: false
+  failed_when: >-
+    pr_reviewer_legacy_remaining.rc != 0 or
+    (pr_reviewer_legacy_remaining.stdout | from_json).status != 'absent'
 
 # Write the receipt first so a crash after state deletion is recoverable.
 - name: Record both verified archive digests for subsequent converges
