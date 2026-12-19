@@ -29,6 +29,20 @@
     label: "{{ item.item }}"
   when: pr_reviewer_mode == 'packaged'
 
+- name: Require API token digests before activation
+  ansible.builtin.assert:
+    that:
+      - pr_reviewer_api_tokens is sequence
+      - pr_reviewer_api_tokens | map(attribute='name') | unique | list | length == pr_reviewer_api_tokens | length
+      - pr_reviewer_api_tokens | selectattr('role', 'equalto', 'read') | list | length >= 1
+      - pr_reviewer_api_tokens | selectattr('role', 'equalto', 'admin') | list | length >= 1
+      - pr_reviewer_api_tokens | rejectattr('role', 'in', ['read', 'admin']) | list | length == 0
+      - pr_reviewer_api_tokens | map(attribute='sha256') | map('lower') | select('match', '^[0-9a-f]{64}$') | list | length == pr_reviewer_api_tokens | length
+    fail_msg: >-
+      Packaged activation needs pr_reviewer_api_tokens: at least one read and one admin entry, unique names,
+      each sha256 a 64-hex digest from `reviewer token new` (never the token itself).
+  when: pr_reviewer_mode == 'packaged'
+
 - name: Install packaged reviewer prerequisites
   ansible.builtin.apt:
     name: [git, python3-venv]

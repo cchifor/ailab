@@ -5474,6 +5474,42 @@ class ReviewerModeTest(unittest.TestCase):
             send.side_effect = ValueError(token)
             self.assertIn("failed", run(1)["error"])
 
+    def test_api_token_digests_render_and_gate_activation(self):
+        import tomllib
+        template = (self.role / "templates/config.toml.j2").read_text(encoding="utf-8")
+        package = self.tasks("tasks/packaged.yml")
+        gate, = [t for t in package if t.get("name") == "Require API token digests before activation"]
+        read = dict(name="ops-read", role="read", sha256="A" * 64)
+        admin = dict(name="ops-admin", role="admin", sha256="b" * 64)
+        for host in ("reviewer-1", "reviewer-2"):
+            self.values.update(reviewer_vars(host), inventory_hostname=host, ansible_managed="managed")
+            self.values["pr_reviewer_venv"] = self.render(self.values["pr_reviewer_venv"])
+            self.assertEqual([], self.values["pr_reviewer_api_tokens"])
+            empty = self.render(template)
+            self.assertNotIn("api.tokens", empty)
+            self.assertEqual([], tomllib.loads(empty)["api"].get("tokens", []))
+            self.values["pr_reviewer_api_tokens"] = [read, admin]
+            rendered = tomllib.loads(self.render(template))["api"]
+            self.assertEqual([dict(name="ops-read", role="read", sha256="a" * 64),
+                              dict(name="ops-admin", role="admin", sha256="b" * 64)], rendered["tokens"])
+            self.assertEqual(("127.0.0.1", 8478), (rendered["listen"], rendered["port"]))
+            # Only packaged activation requires them; staged and legacy never evaluate the gate.
+            for mode in ("legacy", "staged", "off"):
+                self.values["pr_reviewer_mode"] = mode
+                self.assertFalse(self.matches(gate["when"]))
+            self.values["pr_reviewer_mode"] = "packaged"
+            self.assertTrue(self.matches(gate["when"]))
+            that = gate["ansible.builtin.assert"]["that"]
+            for tokens, ok in (([read, admin], True), ([], False), ([read], False), ([admin], False),
+                               ([read, admin, dict(read)], False),
+                               ([read, dict(admin, role="owner")], False),
+                               ([read, dict(admin, sha256="c" * 63)], False),
+                               ([read, dict(admin, sha256="plain-token-value")], False)):
+                with self.subTest(host=host, tokens=[t["name"] + ":" + t["role"] for t in tokens]):
+                    self.values["pr_reviewer_api_tokens"] = tokens
+                    self.assertEqual(ok, self.matches(that))
+            self.values["pr_reviewer_api_tokens"] = []
+
     def test_wheel_only_upgrade_validates_unchanged_toml_with_new_python(self):
         prepare, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
         package = self.tasks("tasks/packaged.yml")

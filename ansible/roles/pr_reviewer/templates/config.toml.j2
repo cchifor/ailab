@@ -58,3 +58,10 @@ signature = ""
 [api]
 listen = "127.0.0.1"
 port = 8478
+{% for token in pr_reviewer_api_tokens %}
+
+[[api.tokens]]
+name = {{ token.name | to_json }}
+role = {{ token.role | to_json }}
+sha256 = {{ token.sha256 | lower | to_json }}
+{% endfor %}
