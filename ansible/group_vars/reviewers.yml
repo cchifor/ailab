@@ -1,3 +1,9 @@
+# Both hosts STAGED (installed, disabled, stopped); reviewbot stays the only publisher. Merge only
+# after the wheel cache is pre-seeded and verified on BOTH hosts and the scheduled converge is
+# suspended (runbook: "Pre-seed the wheel cache"): until the packaged PAT exists in OpenBao, a cold
+# cache cannot be filled and the converge fails closed; the operator, not the timer, stages each host.
+pr_reviewer_mode: staged
+
 # One reviewed release for both personas. Only staged and packaged consume it.
 pr_reviewer_wheel_url: https://git.chifor.me/cchifor/reviewer/releases/download/v0.2.0/reviewer-0.2.0-py3-none-any.whl
 pr_reviewer_wheel_sha256: b99164a7c294deffa59c7a622692ba1a32b31c4ff0decd6df3f9b266384074ee
