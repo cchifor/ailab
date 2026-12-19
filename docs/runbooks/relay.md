@@ -1094,8 +1094,9 @@ account with **no Relay membership at rest**:
    `/api/auth/me` must say `relay-operator (automation)` and `admin`;
 3. ONE call from the allowlist: `me`, `list-installations`, `get-installation ID`,
    `enrollment-token ID [--ttl S]`, `list-agent-keys [--match TEXT]`,
-   `revoke-agent-key ID --expect-name NAME [--expect-host HOST]`. There is no approve, no grant, no
-   policy, no key creation and no key reveal;
+   `revoke-agent-key ID --expect-name NAME [--expect-host HOST]`, `get-holder-observation CONNECTOR`,
+   `retire-holder-observation …`, `revoke-launch-profile …`, `revoke-router-binding …` (see below). There is
+   no approve, no grant, no policy, no key creation and no key reveal;
 4. `POST /api/auth/logout` with `Origin` (without it the 403 would leave the session alive for 8 h),
    then `/api/auth/me` must answer 401;
 5. in a `finally` that already covers the grant (`member.js` can commit and still report a transport
@@ -1150,6 +1151,40 @@ through the device grant.
 Do not use `relay-e2e-admin` in a validation window for this. That identity's allowlist and its close
 are scoped to the window's test installation and the agents it added, and holding the window would
 block acceptance runs.
+
+**Retiring a parked holder, and its canary credentials.** These OPs serve the retirement of
+dev-worker-1's canary holder (owner decision 2026-12-19). The full procedure lives with the operator.
+Retiring the observation needs Relay v0.25.5 or later.
+
+- **`get-holder-observation CONNECTOR`** prints `{status, body: {observation}}`. The hub always sends
+  the `observation` key; a reply without it fails instead of reading as "absent".
+- **`retire-holder-observation CONNECTOR --holder ID --journal ID|null --observed-at TEXT --reason TEXT
+  --operation-id ID`**
+  - If an observation is present and differs from the holder, journal or exact microsecond `observedAt`
+    text that `get-holder-observation` printed, it refuses and sends nothing.
+  - Otherwise it sends the retire. The hub re-checks every guard under its locks and writes the
+    `holder.observation.retired` audit receipt.
+  - It exits 0 only when the reply carries `observation: null` with this `operationId` AND a read-back
+    finds no observation.
+  - **Mint the operation id once and reuse it on any retry.** After a lost response the hub replays the
+    committed receipt (`replayed: true`). The same id with another payload is refused.
+- **`revoke-launch-profile ID REVISION --expect-name NAME`** requires that revision to exist, carry
+  the name and be enabled. It then revokes it (`enabled=false`; pending launches withdrawn) and reads it
+  back.
+- **`revoke-router-binding ID --expect-name NAME --expect-route ROUTE --expect-revision N [--expect-host
+  ID] [--operation-id ID]`**
+  - It requires the binding's routes to be exactly `[ROUTE]`, plus the name, revision and host, and the
+    binding not already revoking.
+  - It then sends the revoke and reads back `revocation_pending` or `revoked` with `enabled=false`.
+  - The Router-side cleanup settles later. The procedure checks every credential of the binding until
+    it is acknowledged with no cleanup pending.
+
+Every one of these prints the state before, the reply and the read-back. A missing or null field in
+the hub's data refuses before sending (fail closed). A 4xx is a definite refusal: re-read, and mint a NEW
+operation id if the payload must change. No reply, a 5xx or a failed read-back means the outcome is
+unknown: rerun the retire with the SAME id, or rerun a revoke with `--verify-only`, which sends nothing
+and exits 0 only when the read shows it revoked. A revoke cannot be undone: a new binding or profile
+revision needs fresh owner approval.
 
 **Audit.** Keycloak records `LOGIN`, `CODE_TO_TOKEN` and errors for the account (realm events,
 90 days: `kc get events -r relay -q user=72e99c0a-fce0-42f1-8e2a-af1363b5aa4f`). Relay's logout does not
