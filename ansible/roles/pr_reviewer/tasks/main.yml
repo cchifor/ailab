@@ -17,6 +17,7 @@
       ansible.builtin.assert:
         that:
           - pr_reviewer_mode in ['legacy', 'staged', 'off', 'packaged']
+          - pr_reviewer_packaged_intake in ['webhook', 'poll']
           - pr_reviewer_legacy_removed is boolean
           - not pr_reviewer_legacy_removed or pr_reviewer_mode in ['off', 'packaged']
           - >-
@@ -31,6 +32,7 @@
             | reject('equalto', pr_reviewer_mode) | list | length == 0
         fail_msg: >-
           Choose the same mode and pr_reviewer_legacy_removed boolean on both hosts.
+          Set pr_reviewer_packaged_intake to webhook or poll.
           Only packaged performs removal. Clear the switch before selecting legacy or staged.
       tags: [seats, openbao]
 
@@ -121,7 +123,9 @@
         fail_msg: >-
           Prove the TLS proxy to 127.0.0.1:8478 on each host, then set pr_reviewer_packaged_ingress_ready
           and the per-host pr_reviewer_packaged_webhook_url (https://<host>/webhook/gitea).
-      when: pr_reviewer_mode == 'packaged'
+      when:
+        - pr_reviewer_mode == 'packaged'
+        - pr_reviewer_packaged_intake == 'webhook'
 
     - name: Load controller secrets for legacy, OpenBao and the org hook checks
       ansible.builtin.import_tasks: secrets.yml
@@ -131,6 +135,7 @@
       ansible.builtin.import_tasks: hooks.yml
       when:
         - pr_reviewer_mode == 'packaged'
+        - pr_reviewer_packaged_intake == 'webhook'
         - not ansible_check_mode
 
     # Bootstrap while legacy still owns reviews. On later converges /run must be

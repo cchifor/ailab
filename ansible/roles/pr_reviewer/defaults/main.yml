@@ -27,6 +27,9 @@ pr_reviewer_api_tokens: []
 pr_reviewer_coord_repo: chifor/reviewer-coord
 # Staging protects the legacy Forge lane. Clear this list for the full packaged cutover.
 pr_reviewer_reserved_repos: [cchifor/forge]
+# Gitea discovery runs in both modes. Only webhook intake needs ingress and an org hook.
+pr_reviewer_packaged_intake: webhook
+pr_reviewer_packaged_reconcile_s: 60
 # Set per host only after proving the TLS proxy forwards Gitea to 127.0.0.1:8478.
 pr_reviewer_packaged_ingress_ready: false
 pr_reviewer_packaged_webhook_url: ""

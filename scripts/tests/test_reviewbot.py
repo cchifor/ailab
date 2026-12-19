@@ -5764,10 +5764,30 @@ class ReviewerModeTest(unittest.TestCase):
             with mock.patch.dict(self.values, pr_reviewer_reserved_repos=["chifor/forge"]):
                 self.assertFalse(self.matches(conditions))
 
+    def test_poll_skips_only_packaged_ingress_and_hook_lookup(self):
+        defaults = self.tasks("defaults/main.yml")
+        self.assertEqual("webhook", defaults["pr_reviewer_packaged_intake"])
+        gate = self.mode["ansible.builtin.assert"]["that"]
+        packaged, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "hooks.yml"]
+        legacy, = [t for t in self.tasks("tasks/legacy.yml") if t.get("ansible.builtin.import_tasks") == "hooks.yml"]
+        for intake in ("poll", "webhook", "typo", "", False, None):
+            self.values.update(pr_reviewer_mode="packaged", pr_reviewer_packaged_intake=intake)
+            self.assertEqual(intake in ("webhook", "poll"), self.matches(gate))
+        for mode in ("legacy", "staged", "off", "packaged"):
+            for intake in ("webhook", "poll"):
+                with self.subTest(mode=mode, intake=intake):
+                    self.values.update(pr_reviewer_mode=mode, pr_reviewer_packaged_intake=intake)
+                    checked = mode == "packaged" and intake == "webhook"
+                    self.assertEqual(checked, self.matches(self.ingress["when"]))
+                    self.assertEqual(checked, self.matches(packaged["when"]))
+                    self.assertEqual(mode in ("legacy", "staged"),
+                                     self.matches(self.main[1]["when"]) and self.matches(legacy["when"]))
+
     def test_packaged_requires_ingress_and_exact_active_hook_before_stop(self):
         gate = self.ingress
         self.assertFalse(self.matches(gate["when"]))
-        self.values.update(pr_reviewer_mode="packaged", pr_reviewer_assert_hook_config=False)
+        self.values.update(pr_reviewer_mode="packaged", pr_reviewer_packaged_intake="webhook",
+                           pr_reviewer_assert_hook_config=False)
         self.assertTrue(self.matches(gate["when"]))
         ready = gate["ansible.builtin.assert"]["that"]
         url = "https://reviewer.example.org/webhook/gitea"
@@ -6394,6 +6414,11 @@ class ReviewerModeTest(unittest.TestCase):
                 self.assertEqual(["cchifor/forge"], self.values["pr_reviewer_chunk_review_repos"])
                 self.values["pr_reviewer_reserved_repos"] = [] if mode == "packaged" else ["cchifor/forge"]
                 cfg = tomllib.loads(template("config.toml"))
+                self.assertEqual(300, old["reconcile_s"])
+                self.assertEqual(60, cfg["instance"]["reconcile_s"])
+                with mock.patch.dict(self.values, pr_reviewer_packaged_reconcile_s=120):
+                    self.assertEqual(120, tomllib.loads(template("config.toml"))["instance"]["reconcile_s"])
+                    self.assertEqual(old, json.loads(template("config.json")))
                 with mock.patch.dict(self.values, pr_reviewer_chunk_review_repos=[]):
                     self.assertEqual(cfg, tomllib.loads(template("config.toml")))
                 self.assertEqual(["gitea:" + r for r in AllowlistDefaultsTest.EXPECTED], cfg["repos"])
