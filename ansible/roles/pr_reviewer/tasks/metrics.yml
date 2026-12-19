@@ -1,0 +1,86 @@
+---
+- name: Export packaged metrics to the reviewer node collector
+  when: pr_reviewer_mode == 'packaged'
+  block:
+    - name: Create a group solely for writing reviewer metrics
+      ansible.builtin.group:
+        name: reviewer-textfile
+        system: true
+
+    # legacy.yml restores the legacy writer group when reviewbot owns reviews.
+    - name: Allow the packaged exporter to replace its textfile
+      ansible.builtin.file:
+        path: /var/lib/prometheus/node-exporter
+        state: directory
+        owner: root
+        group: reviewer-textfile
+        mode: "0775"
+
+    - name: Install the loopback metrics exporter
+      ansible.builtin.copy:
+        src: reviewer-metrics.py
+        dest: /opt/reviewer/reviewer-metrics.py
+        owner: root
+        group: root
+        mode: "0644"
+
+    - name: Install the reviewer metrics service and timer
+      ansible.builtin.template:
+        src: "{{ item }}.j2"
+        dest: "/etc/systemd/system/{{ item }}"
+        owner: root
+        group: root
+        mode: "0644"
+      loop: [reviewer-metrics.service, reviewer-metrics.timer]
+      register: pr_reviewer_metrics_units
+
+    - name: Enable the reviewer metrics timer
+      ansible.builtin.systemd_service:
+        name: reviewer-metrics.timer
+        daemon_reload: true
+        enabled: true
+        state: "{{ 'restarted' if pr_reviewer_metrics_units.changed else 'started' }}"
+
+    # Absent series deliberately do not alert. Require a successful first scrape.
+    - name: Verify the reviewer can publish metrics now
+      ansible.builtin.systemd_service:
+        name: reviewer-metrics.service
+        state: started
+      changed_when: false
+
+- name: Retire packaged metrics outside packaged mode
+  when: pr_reviewer_mode != 'packaged'
+  block:
+    - name: Inspect the metrics timer and service even after interrupted removal
+      ansible.builtin.command: systemctl show --property=LoadState --value {{ item }}
+      changed_when: false
+      failed_when: >-
+        pr_reviewer_metrics_status.stdout == '' or
+        (pr_reviewer_metrics_status.rc != 0 and
+         not (pr_reviewer_metrics_status.rc == 4 and pr_reviewer_metrics_status.stdout == 'not-found'))
+      loop: [reviewer-metrics.timer, reviewer-metrics.service]
+      register: pr_reviewer_metrics_status
+
+    - name: Disable the timer then stop any export before deleting the textfile
+      ansible.builtin.systemd_service:
+        name: "{{ item.item }}"
+        state: stopped
+        enabled: "{{ false if item.item == 'reviewer-metrics.timer' else omit }}"
+      loop: "{{ pr_reviewer_metrics_status.results }}"
+      when: item.stdout != 'not-found'
+
+    - name: Remove the packaged metrics units, helper and textfile
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - /etc/systemd/system/reviewer-metrics.timer
+        - /etc/systemd/system/reviewer-metrics.service
+        - /opt/reviewer/reviewer-metrics.py
+        - /var/lib/prometheus/node-exporter/reviewer.prom
+      register: pr_reviewer_metrics_removed
+
+    - name: Reload systemd after removing packaged metrics
+      ansible.builtin.systemd_service:
+        daemon_reload: true
+      when: pr_reviewer_metrics_removed.changed

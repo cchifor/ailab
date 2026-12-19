@@ -17,6 +17,7 @@ resources:
   - dev-workers-node.yaml # host node_exporter on the 6 dev-worker VMs (scrape target)
   - reviewers-node.yaml # host node_exporter + reviewbot_* textfile metrics on the 2 reviewer VMs
   - reviewbot-rules.yaml # reviewer VM + reviewbot service alerts (the 2026-09-04 silent-failure gap)
+  - reviewer-rules.yaml # packaged reviewer discovery and loopback exporter
   - llm-router-rules.yaml # LLM router: failure ratio per route, subscription limits, scrape target (the 2026-10-14 silent-overload gap)
   - edge-proxy-rules.yaml # edge proxy (ADR 0040): readiness, scrape, 5xx per host, certificate reload and expiry
   - hubble-metrics-servicemonitor.yaml # Cilium agents' Hubble drop metric (the chart renders the Service, not this: no CRDs at Cilium bootstrap)

@@ -4971,7 +4971,7 @@ class ReviewerModeTest(unittest.TestCase):
         self.block = self.main[0]["block"]
         self.activation = self.main[2]
         self.env.filters["hash"] = lambda value, name: hashlib.new(name, value.encode()).hexdigest()
-        (self.mode, self.fleet, self.rollback, self.mixed, self.pins, self.seat, self.ingress) = [
+        (self.mode, self.fleet, self.rollback, self.mixed, self.pins, self.interval, self.seat, self.ingress) = [
             t for t in self.block if "ansible.builtin.assert" in t]
         self.values = dict(reviewer_vars("reviewer-1"), **self.main[0]["vars"],
                            ansible_check_mode=False, groups={}, hostvars={}, ansible_play_batch=[],
@@ -4980,7 +4980,9 @@ class ReviewerModeTest(unittest.TestCase):
 
         # Exercise transitions from staging independently of the current rollout step.
         self.values.update(pr_reviewer_mode="staged", pr_reviewer_legacy_removed=False,
-                           pr_reviewer_legacy_timers={"stdout_lines": []})
+                           pr_reviewer_legacy_timers={"stdout_lines": []},
+                           pr_reviewer_metrics_units={"changed": False},
+                           pr_reviewer_metrics_status={"results": []})
         self.resolve_codex_login()
 
     def resolve_codex_login(self):
@@ -5010,7 +5012,9 @@ class ReviewerModeTest(unittest.TestCase):
                     yield from self.actions(self.tasks("tasks/" + task["ansible.builtin.import_tasks"]))
             elif "ansible.builtin.template" in task:
                 if not task.get("check_mode") and self.matches(task.get("when", [])):
-                    yield task["ansible.builtin.template"]["src"]
+                    for item in task.get("loop", [None]):
+                        self.values["item"] = item
+                        yield self.render(task["ansible.builtin.template"]["src"])
             else:
                 unit = task.get("ansible.builtin.systemd_service", task.get("ansible.builtin.systemd", {}))
                 if unit.get("name") == "openbao-agent.service" or ("state" not in unit and "enabled" not in unit):
@@ -5197,6 +5201,8 @@ class ReviewerModeTest(unittest.TestCase):
         old, new = "reviewbot.service", "reviewer.service"
         old_files = ["config.json.j2", "reviewbot.service.j2"]
         new_files = ["config.toml.j2", "reviewer.service.j2"]
+        metrics = ["reviewer-metrics.service.j2", "reviewer-metrics.timer.j2",
+                   ("reviewer-metrics.timer", True, "started"), ("reviewer-metrics.service", None, "started")]
         legacy = old_files + [(old, True, "started"), (old, None, "restarted")]
         units = [{"item": name, "status": {"LoadState": "loaded"}} for name in (old, new)]
         self.values.update(pr_reviewer_units={"results": units}, pr_reviewer_pending={"stat": {"exists": True}})
@@ -5220,14 +5226,130 @@ class ReviewerModeTest(unittest.TestCase):
                 "legacy": [stop_new] + legacy,
                 "staged": new_files + [stop_new] + legacy,
                 "off": [stop_old, stop_new],
-                "packaged": new_files + [stop_old, (new, True, "restarted")],
+                "packaged": new_files + [stop_old, (new, True, "restarted")] + metrics,
             }.items():
                 with self.subTest(mode=mode, openbao=flag):
                     self.values.update(pr_reviewer_mode=mode, pr_reviewer_packaged_secrets_from_openbao=flag)
                     self.assertEqual(expected, services(self.actions(tasks)))
         self.values["pr_reviewer_packaged_secrets_from_openbao"] = False
         self.values.update(pr_reviewer_mode="packaged", pr_reviewer_pending={"stat": {"exists": False}})
-        self.assertEqual((new, True, "started"), list(self.actions(tasks))[-1])
+        self.assertEqual([(new, True, "started")] + metrics, list(self.actions(tasks))[-5:])
+
+    def test_reviewbot_tag_selects_metrics_install_and_cleanup(self):
+        metrics, = [task for task in self.main if task.get("ansible.builtin.import_tasks") == "metrics.yml"]
+        self.assertIn("reviewbot", metrics["tags"])
+        self.assertTrue(self.matches(metrics["when"]))
+        install, cleanup = self.tasks("tasks/metrics.yml")
+        for mode in ("legacy", "staged", "off", "packaged"):
+            self.values.update(pr_reviewer_mode=mode)
+            self.assertEqual(mode == "packaged", self.matches(install["when"]))
+            self.assertEqual(mode != "packaged", self.matches(cleanup["when"]))
+
+    def test_metrics_exporter_isolated_from_reviewer(self):
+        install, _ = self.tasks("tasks/metrics.yml")
+        group, directory = install["block"][:2]
+        self.assertEqual("reviewer-textfile", group["ansible.builtin.group"]["name"])
+        self.assertEqual(dict(path="/var/lib/prometheus/node-exporter", state="directory", owner="root",
+                              group="reviewer-textfile", mode="0775"), directory["ansible.builtin.file"])
+        play, = self.tasks("../../reviewers.yml")
+        collector, = [r for r in play["roles"] if r["role"] == "node_exporter"]
+        self.assertNotIn("node_exporter_textfile_dir_group", collector["vars"])
+        service = self.render((self.role / "templates/reviewer-metrics.service.j2").read_text())
+        self.assertNotIn("SupplementaryGroups=" + self.values["pr_reviewer_user"], service)
+        for line in ("DynamicUser=yes", "SupplementaryGroups=reviewer-textfile", "ProtectSystem=strict",
+                     "ReadWritePaths=/var/lib/prometheus/node-exporter", "IPAddressDeny=any",
+                     "IPAddressAllow=127.0.0.1",
+                     "InaccessiblePaths=/etc/reviewer /var/lib/reviewer -/run/reviewer-secrets -/run/credentials"):
+            self.assertIn(line, service.splitlines())
+
+    def test_metrics_timer_and_cleanup_on_rollback(self):
+        install, cleanup = self.tasks("tasks/metrics.yml")
+        timer, service = "reviewer-metrics.timer", "reviewer-metrics.service"
+        def unit(name):
+            return self.render((self.role / "templates" / (name + ".j2")).read_text())
+
+        self.assertIn("OnUnitActiveSec=60s", unit(timer))
+        self.assertIn("WantedBy=timers.target", unit(timer))
+        self.assertIn("ExecStart=/usr/bin/python3 -I /opt/reviewer/reviewer-metrics.py", unit(service))
+        self.assertNotIn("LoadCredential", unit(service))
+        inspect, stop, remove, reload = cleanup["block"]
+        self.assertEqual([timer, service], inspect["loop"])
+        self.assertIn("systemctl show", inspect["ansible.builtin.command"])
+        self.assertFalse(inspect["changed_when"])
+        for rc, stdout, failed in [(0, "loaded", False), (0, "not-found", False), (4, "not-found", False),
+                                   (1, "", True), (0, "", True), (4, "loaded", True)]:
+            self.values[inspect["register"]] = dict(rc=rc, stdout=stdout)
+            self.assertEqual(failed, self.matches(inspect["failed_when"]))
+        self.assertEqual("absent", remove["ansible.builtin.file"]["state"])
+        self.assertCountEqual(["/etc/systemd/system/" + timer, "/etc/systemd/system/" + service,
+                               "/opt/reviewer/reviewer-metrics.py", "/var/lib/prometheus/node-exporter/reviewer.prom"],
+                              remove["loop"])
+        self.assertTrue(reload["ansible.builtin.systemd_service"]["daemon_reload"])
+        self.values.update(item={"item": timer})
+        self.assertEqual("False", self.render(stop["ansible.builtin.systemd_service"]["enabled"]))
+        for present in ([], [timer], [service], [timer, service]):
+            self.values[inspect["register"]] = {"results": [
+                {"item": name, "stdout": "loaded" if name in present else "not-found"} for name in inspect["loop"]]}
+            self.assertEqual([(name, "stopped") for name in present],
+                             [(name, state) for name, _, state in self.actions([cleanup])])
+
+    def test_metrics_exposition_values_and_unlabelled_samples(self):
+        exporter = _load_probe(self.role / "files/reviewer-metrics.py", "reviewer_metrics")
+        with mock.patch.object(http.client, "HTTPConnection") as connect:
+            response = connect.return_value.getresponse.return_value
+            response.status = 200
+            for value in ("NaN", "+Inf", "-Inf", "1.25E+03", "-4E-2", "0"):
+                with self.subTest(value=value):
+                    body = ('reviewer_up 1\n'
+                            f'reviewer_discovery_age_seconds{{repo="o/r", forge="gitea"}} {value}\n'
+                            f'reviewer_queue_size {value}\n'
+                            f'reviewer_latency_bucket{{le="+Inf",}} {value}\n')
+                    response.read.return_value = body.encode()
+                    self.assertTrue(exporter.scrape(["o/r"]).startswith(body))
+
+    def test_metrics_export_replaces_only_on_complete_loopback_scrape(self):
+        exporter = _load_probe(self.role / "files/reviewer-metrics.py", "reviewer_metrics")
+        repos = ["o/r", "o/second"]
+        labels = 'kind="claude",instance="reviewer-1"'
+        partial = ('# HELP reviewer_up Process responding to this scrape.\n# TYPE reviewer_up gauge\n'
+                   f'reviewer_up{{{labels}}} 1\n'
+                   f'reviewer_discovery_age_seconds{{{labels},forge="gitea",repo="o/r"}} 42.0\n')
+        metrics = partial + f'reviewer_discovery_age_seconds{{{labels},forge="gitea",repo="o/second"}} 7\n'
+        with tempfile.TemporaryDirectory() as d, mock.patch.object(http.client, "HTTPConnection") as connect:
+            path = pathlib.Path(d) / "reviewer.prom"
+            conn = connect.return_value
+            response = conn.getresponse.return_value
+            response.status = 200
+            response.read.return_value = (metrics + "# TYPE other gauge\nother 1\n").encode()
+            with mock.patch.object(exporter.time, "time", return_value=1234):
+                exporter.export(path, repos)
+            connect.assert_called_once_with("127.0.0.1", 8478, timeout=10)
+            conn.request.assert_called_once_with("GET", "/metrics")
+            expected = metrics + ("# HELP reviewer_export_timestamp_seconds Unix time of the last successful reviewer export.\n"
+                                  "# TYPE reviewer_export_timestamp_seconds gauge\nreviewer_export_timestamp_seconds 1234\n")
+            self.assertEqual(expected, path.read_text())
+            self.assertEqual(0o644, path.stat().st_mode & 0o777)
+            inode = path.stat().st_ino
+            for status, body in [(503, metrics), (200, ""), (200, metrics[:-1]), (200, metrics.splitlines()[2] + "\n"),
+                                 (200, partial), (200, metrics.replace("o/second", "o/unexpected")),
+                                 (200, metrics.replace("o/second", "o/r")),
+                                 (200, metrics.replace('repo="o/r"', 'repo="o/r",repo="o/r"')),
+                                 (200, metrics.replace('repo="o/r"', 'other_repo="o/r"')),
+                                 (200, metrics.replace('forge="gitea"', 'forge="other"')),
+                                 (200, metrics.replace('kind="claude"', 'kind=claude')),
+                                 (200, metrics.replace("42.0", "bad")), (200, metrics + "reviewer_broken 0 1\n")]:
+                response.status, response.read.return_value = status, body.encode()
+                with self.assertRaises((RuntimeError, ValueError)):
+                    exporter.export(path, repos)
+                self.assertEqual(inode, path.stat().st_ino)
+                self.assertEqual(expected, path.read_text())
+            response.read.return_value = metrics.encode()
+            with mock.patch.object(os, "replace", side_effect=OSError), self.assertRaises(OSError):
+                exporter.export(path, repos)
+            self.assertEqual([path], list(path.parent.iterdir()))
+            self.assertEqual(expected, path.read_text())
+            exporter.export(path, repos)
+            self.assertNotEqual(inode, path.stat().st_ino)
 
     def discover_legacy_timers(self):
         discover, _, _ = self.tasks("tasks/stop-legacy-timers.yml")
@@ -5271,6 +5393,8 @@ class ReviewerModeTest(unittest.TestCase):
             expected = [(timer, False, "stopped") for timer in timers] + [("reviewbot.service", False, "stopped")]
             if mode == "packaged":
                 expected.append(("reviewer.service", True, "started"))
+                expected.extend([("reviewer-metrics.timer", True, "started"),
+                                 ("reviewer-metrics.service", None, "started")])
             self.assertEqual(expected, [a for a in self.actions(self.main) if isinstance(a, tuple)
                                         and a[0] != "reviewer-secrets-ready.service"])
 
@@ -5744,6 +5868,24 @@ class ReviewerModeTest(unittest.TestCase):
         self.assertEqual([("reviewer.service", False, "stopped"), ("reviewbot.service", True, "started")],
                          [a for a in self.actions(self.main) if isinstance(a, tuple)])
 
+    def test_packaged_reconciliation_interval(self):
+        for mode in ("legacy", "off", "staged", "packaged"):
+            self.values.update(pr_reviewer_mode=mode)
+            self.assertEqual(mode in ("staged", "packaged"), self.matches(self.interval["when"]))
+        for value in (None, True, "60", 60.0, 29, 30, 60, 300, 301, 3600):
+            with self.subTest(value=value):
+                self.values["pr_reviewer_packaged_reconcile_s"] = value
+                valid = type(value) is int and value in (30, 60, 300)
+                self.assertEqual(valid, self.matches(self.interval["ansible.builtin.assert"]["that"]))
+
+    def test_longest_reconciliation_interval_stays_under_the_discovery_alert(self):
+        # The engine jitters each cycle by x0.8-1.2; allow two minutes of scan time on top.
+        bound, = [int(m.group(1)) for c in self.interval["ansible.builtin.assert"]["that"]
+                  for m in [re.search(r"pr_reviewer_packaged_reconcile_s <= (\d+)", str(c))] if m]
+        rules = (ROOT / "kubernetes/apps/infrastructure/monitoring/reviewer-rules.yaml").read_text()
+        threshold = int(re.search(r"reviewer_discovery_age_seconds\{[^}]*\}\) > (\d+)", rules).group(1))
+        self.assertLessEqual(bound * 1.2 + 120, threshold)
+
     def test_seat_shape_and_reservations(self):
         gate = self.seat
         self.values["pr_reviewer_mode"] = "legacy"
@@ -5764,10 +5906,30 @@ class ReviewerModeTest(unittest.TestCase):
             with mock.patch.dict(self.values, pr_reviewer_reserved_repos=["chifor/forge"]):
                 self.assertFalse(self.matches(conditions))
 
+    def test_poll_skips_only_packaged_ingress_and_hook_lookup(self):
+        defaults = self.tasks("defaults/main.yml")
+        self.assertEqual("webhook", defaults["pr_reviewer_packaged_intake"])
+        gate = self.mode["ansible.builtin.assert"]["that"]
+        packaged, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "hooks.yml"]
+        legacy, = [t for t in self.tasks("tasks/legacy.yml") if t.get("ansible.builtin.import_tasks") == "hooks.yml"]
+        for intake in ("poll", "webhook", "typo", "", False, None):
+            self.values.update(pr_reviewer_mode="packaged", pr_reviewer_packaged_intake=intake)
+            self.assertEqual(intake in ("webhook", "poll"), self.matches(gate))
+        for mode in ("legacy", "staged", "off", "packaged"):
+            for intake in ("webhook", "poll"):
+                with self.subTest(mode=mode, intake=intake):
+                    self.values.update(pr_reviewer_mode=mode, pr_reviewer_packaged_intake=intake)
+                    checked = mode == "packaged" and intake == "webhook"
+                    self.assertEqual(checked, self.matches(self.ingress["when"]))
+                    self.assertEqual(checked, self.matches(packaged["when"]))
+                    self.assertEqual(mode in ("legacy", "staged"),
+                                     self.matches(self.main[1]["when"]) and self.matches(legacy["when"]))
+
     def test_packaged_requires_ingress_and_exact_active_hook_before_stop(self):
         gate = self.ingress
         self.assertFalse(self.matches(gate["when"]))
-        self.values.update(pr_reviewer_mode="packaged", pr_reviewer_assert_hook_config=False)
+        self.values.update(pr_reviewer_mode="packaged", pr_reviewer_packaged_intake="webhook",
+                           pr_reviewer_assert_hook_config=False)
         self.assertTrue(self.matches(gate["when"]))
         ready = gate["ansible.builtin.assert"]["that"]
         url = "https://reviewer.example.org/webhook/gitea"
@@ -6394,9 +6556,17 @@ class ReviewerModeTest(unittest.TestCase):
                 self.assertEqual(["cchifor/forge"], self.values["pr_reviewer_chunk_review_repos"])
                 self.values["pr_reviewer_reserved_repos"] = [] if mode == "packaged" else ["cchifor/forge"]
                 cfg = tomllib.loads(template("config.toml"))
+                self.assertEqual(300, old["reconcile_s"])
+                self.assertEqual(60, cfg["instance"]["reconcile_s"])
+                with mock.patch.dict(self.values, pr_reviewer_packaged_reconcile_s=120):
+                    self.assertEqual(120, tomllib.loads(template("config.toml"))["instance"]["reconcile_s"])
+                    self.assertEqual(old, json.loads(template("config.json")))
                 with mock.patch.dict(self.values, pr_reviewer_chunk_review_repos=[]):
                     self.assertEqual(cfg, tomllib.loads(template("config.toml")))
                 self.assertEqual(["gitea:" + r for r in AllowlistDefaultsTest.EXPECTED], cfg["repos"])
+                command, = [line for line in template("reviewer-metrics.service").splitlines()
+                            if line.startswith("ExecStart=")]
+                self.assertEqual(cfg["repos"], ["gitea:" + r for r in shlex.split(command)[3:]])
                 self.assertEqual((host, old["persona"]), (cfg["instance"]["name"], cfg["instance"]["kind"]))
                 forge, = cfg["forges"]
                 self.assertEqual([] if mode == "packaged" else ["cchifor/forge"], forge["reserved_repos"])
@@ -6412,7 +6582,7 @@ class ReviewerModeTest(unittest.TestCase):
                 self.assertEqual(router.get("max_tokens"), seat.get("max_tokens"))
                 for key in ("llm_timeout_s", "max_raw_bytes", "max_diff_bytes", "exclude_globs", "doc_globs"):
                     self.assertEqual(old[key], cfg["review"][key])
-                api = {"listen": "127.0.0.1", "port": 8478}
+                api = {"listen": "127.0.0.1", "port": 8478, "metrics_public": True}
                 if mode == "packaged" and self.values["pr_reviewer_api_tokens"]:
                     api["tokens"] = [dict(name=t["name"], role=t["role"], sha256=t["sha256"].lower())
                                      for t in self.values["pr_reviewer_api_tokens"]]

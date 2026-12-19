@@ -1,0 +1,94 @@
+rule_files:
+  - reviewer-rules.yaml
+
+evaluation_interval: 1m
+tests:
+  - name: one stale repo among healthy repos alerts once per host after ten minutes
+    interval: 1m
+    input_series:
+      - series: 'reviewer_discovery_age_seconds{job="reviewer-node",instance="a:9100",exported_instance="reviewer-1",kind="claude",forge="gitea",repo="o/slow"}'
+        values: "601x12"
+      - series: 'reviewer_discovery_age_seconds{job="reviewer-node",instance="a:9100",exported_instance="reviewer-1",kind="claude",forge="gitea",repo="o/fast"}'
+        values: "30x12"
+      - series: 'reviewer_discovery_age_seconds{job="reviewer-node",instance="b:9100",exported_instance="reviewer-2",kind="codex",forge="gitea",repo="o/slow"}'
+        values: "600x12"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: ReviewerDiscoveryStale
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: ReviewerDiscoveryStale
+        exp_alerts:
+          - exp_labels: { instance: "a:9100", severity: warning }
+            exp_annotations:
+              summary: "Reviewer discovery is stale on a:9100"
+              description: >-
+                At least one repository has gone over 600s without a successful listing for 10m.
+                Check reviewer_discovery_age_seconds by repo, discovery errors and Gitea throttling.
+
+  - name: frozen file with last up value still one versus healthy minute exports
+    interval: 1m
+    input_series:
+      - series: 'reviewer_export_timestamp_seconds{job="reviewer-node",instance="a:9100"}'
+        values: "0x20"
+      - series: 'reviewer_export_timestamp_seconds{job="reviewer-node",instance="b:9100"}'
+        values: "0+60x20"
+      - series: 'reviewer_up{job="reviewer-node",instance="a:9100",kind="claude"}'
+        values: "1x20"
+    alert_rule_test:
+      - eval_time: 15m
+        alertname: ReviewerExporterStale
+        exp_alerts: []
+      - eval_time: 16m
+        alertname: ReviewerExporterStale
+        exp_alerts:
+          - exp_labels: { instance: "a:9100", job: reviewer-node, severity: warning }
+            exp_annotations:
+              summary: "Reviewer metrics are stale on a:9100"
+              description: >-
+                The last successful export has been over 300s old for 10m.
+                Check reviewer-metrics.timer, reviewer-metrics.service and reviewer.service on loopback.
+      - eval_time: 16m
+        alertname: ReviewerServiceDown
+        exp_alerts: []
+
+  - name: explicit down signal on a packaged node overrides a cached up sample
+    interval: 1m
+    input_series:
+      - series: 'reviewer_export_timestamp_seconds{job="reviewer-node",instance="a:9100"}'
+        values: "0x10"
+      - series: 'reviewer_up{job="reviewer-node",instance="a:9100",kind="claude"}'
+        values: "1x10"
+      - series: 'node_systemd_unit_state{job="reviewer-node",instance="a:9100",name="reviewer.service",state="active"}'
+        values: "0x10"
+      - series: 'reviewer_export_timestamp_seconds{job="reviewer-node",instance="b:9100"}'
+        values: "0+60x10"
+      - series: 'reviewer_up{job="reviewer-node",instance="b:9100",kind="codex"}'
+        values: "0x10"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: ReviewerServiceDown
+        exp_alerts: []
+      - eval_time: 5m
+        alertname: ReviewerServiceDown
+        exp_alerts:
+          - exp_labels: { instance: "a:9100", severity: critical }
+            exp_annotations:
+              summary: "Packaged reviewer is down on a:9100"
+              description: "Check reviewer.service and its journal before restarting the reviewer."
+          - exp_labels: { instance: "b:9100", severity: critical }
+            exp_annotations:
+              summary: "Packaged reviewer is down on b:9100"
+              description: "Check reviewer.service and its journal before restarting the reviewer."
+
+  - name: legacy or staged host with inactive packaged service and no packaged textfile
+    interval: 1m
+    input_series:
+      - series: 'reviewbot_heartbeat_timestamp_seconds{job="reviewer-node",instance="a:9100"}'
+        values: "0+60x30"
+      - series: 'node_systemd_unit_state{job="reviewer-node",instance="a:9100",name="reviewer.service",state="active"}'
+        values: "0x30"
+    alert_rule_test:
+      - { eval_time: 30m, alertname: ReviewerDiscoveryStale, exp_alerts: [] }
+      - { eval_time: 30m, alertname: ReviewerExporterStale, exp_alerts: [] }
+      - { eval_time: 30m, alertname: ReviewerServiceDown, exp_alerts: [] }

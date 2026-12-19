@@ -815,7 +815,7 @@ ansible "$host" -b -m shell -a '
   done'
 ```
 
-**Packaged API tokens (before activation).** The packaged API (status, metrics, pause) accepts
+**Packaged API tokens (before activation).** The packaged API (status, pause) requires
 bearer tokens whose SHA-256 digests are listed in `/etc/reviewer/config.toml`. Generate one read and
 one admin token **on the operator workstation** with the same release, for example in a throwaway
 venv: `python3 -m venv /tmp/rv && /tmp/rv/bin/pip install --no-deps <the v0.3.0 wheel> &&
@@ -948,23 +948,39 @@ Restart manually once per rotation. The three files render independently, so a
 restart after each write could interrupt a review and load a mix of old and
 new values.
 
-1. Schedule a quiet window, pause deliveries and drain in-flight reviews.
-   Coordinate the webhook secret change with the sender. Keep the old PAT and
+1. Schedule a quiet window, pause the reviewer and drain in-flight reviews.
+   For webhook intake, coordinate the secret change with the sender. Keep the old PAT and
    router key valid until the replacement works where overlap is possible.
 2. Update the host's KV document, wait for the changed files to be replaced
    and check their timestamps and metadata as above. Never print their contents.
 3. On that host run `sudo systemctl try-restart reviewer.service`, then
    `systemctl is-active reviewer.service`. This leaves a stopped service stopped.
    In packaged mode require an active service and a listener on `127.0.0.1:8478`.
-   Confirm signed delivery and a successful review before revoking superseded
-   credentials and resuming normal traffic. In legacy or staged mode leave the
+   Resume and confirm discovery, signed delivery if enabled and a successful review
+   before revoking superseded credentials. In legacy or staged mode leave the
    packaged unit stopped. Its next start will load the current files.
 
-**Webhook prerequisite for packaged mode**
+**Packaged intake**
+
+Set `pr_reviewer_packaged_intake: poll` for both hosts in the cutover inventory.
+Polling needs no ingress or org hook lookup. Keep all three OpenBao credentials,
+including the webhook secret. Set `pr_reviewer_packaged_reconcile_s` to an integer
+from 30 to 300 seconds (the longest cycle, jittered to 360 s, plus scan time stays under
+the 600 s `ReviewerDiscoveryStale` threshold). At the default of 60, allow roughly 48–72 seconds plus
+scan time for pickup of new PRs and heads. The delay starts after each sweep
+and the loop checks every five seconds. Watch scan duration and Gitea 403/429
+responses. Legacy and staged reviewbot retain their five-minute interval and
+hook checks.
+
+**Webhook prerequisites** apply whenever you select the default
+`pr_reviewer_packaged_intake: webhook`, including a later switch from polling.
+Prepare a signed org hook per host and set `pr_reviewer_hook_check_token` from
+an org-owner read credential on the controller.
 
 The role leaves `pr_reviewer_packaged_ingress_ready` false and provisions no proxy.
 First configure a TLS proxy on each host that forwards Gitea's `POST /webhook/gitea`
-to `127.0.0.1:8478` with the body and signature intact. Restrict access to Gitea,
+to `127.0.0.1:8478` with the body and signature intact. Forward only that route.
+Keep the API and token-free `/metrics` on loopback. Restrict access to Gitea,
 verify the path, and set each host's `pr_reviewer_packaged_webhook_url` to its exact
 `https://<host>/webhook/gitea` URL. Set the readiness flag true only after verification.
 Before stopping reviewbot the controller checks the org for an active hook at that
@@ -1038,11 +1054,11 @@ Keep credentials out of evidence, shell history, process arguments and logs.
   kinds, all author, guard and owner-path rules, the reserved login prefix
   `reviewer-` and the epoch. Read back the same root policy as owner and both
   bots. Validate on both 0.3.0 installations and record commit, digest and epoch.
-- Use the **webhook prerequisite** above. Record both old hook IDs and URLs from
-  Gitea, prepare two separate inactive signed packaged hooks, prove TLS and set
-  readiness and exact URLs per host. The package can poll, but this role requires
-  active hooks. A polling-only decision needs a reviewed role change before the
-  window. Check authenticated metrics, logs, alerts and the recovery console.
+- Confirm polling in the window inventory. Have the org owner verify and record
+  legacy hooks 38 and 39 and their respective 8477 URLs in Gitea. Leave them
+  active until both bots stop. If using webhooks instead, meet the webhook
+  prerequisite above and keep the new hooks inactive until activation.
+  Check node_exporter, logs, alert rules and the recovery console.
 - Prepare the owner-reviewed inventory changes and confirm how the owner can
   land them under branch protection while publishers are stopped. Keep the
   scheduler suspended through validation or completed rollback, even if the
@@ -1054,8 +1070,7 @@ Keep credentials out of evidence, shell history, process arguments and logs.
    then verify the WSL lock is free and the current run is finished. Serialize
    manual converges. Freeze pushes, retargets, labels, approvals, merges, automated
    authors and coordination writes across all repos except controlled window actions.
-   Have the org owner disable both 8477 hooks, verify all four hooks inactive and
-   drain pending deliveries. Record open PRs and full heads and bases as both bots.
+   Drain pending deliveries. Record open PRs and full heads and bases as both bots.
 
    **Before stopping either legacy service**, prepare the rollback revision.
    In the clean staged ailab checkout on the workstation, set `ESCROW` to the
@@ -1121,7 +1136,9 @@ Keep credentials out of evidence, shell history, process arguments and logs.
    Require every timer inactive and disabled. Recheck the drain, then from
    `ansible/` run `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off`
    in one batch. Verify both units disabled and inactive with PID 0 on each host,
-   ports 8477 and 8478 quiet and no restart timers. Keep **all** publishers stopped
+   ports 8477 and 8478 quiet and no restart timers. **After both bots stop**,
+   have the org owner deactivate legacy org hooks 38 and 39 and verify both
+   inactive with no pending deliveries. Keep **all** publishers stopped
    through both exports. Both off and packaged repeat the timer stop and
    disablement before stopping reviewbot, even when removal is deferred.
    A legacy restart can turn posting into queued and lose
@@ -1249,14 +1266,17 @@ Use the release's `docs/operations.md` export and recovery rules.
 
 #### Activate, validate and enable merges
 
-1. Have the org owner activate just the two packaged hooks and verify their
-   URLs and four events. Immediately before merging the cutover inventory PR,
-   read `REINSTALL_SHA` from escrow and compare it with the change record.
+1. For polling, leave the legacy hooks inactive and create no new hooks.
+   For webhook intake only, have the org owner activate the two packaged
+   hooks and verify their URLs and four events. Immediately before merging
+   the cutover inventory PR, read `REINSTALL_SHA` from escrow and compare it
+   with the change record.
    Run `git fetch origin main` in ailab and require
    `test "$(git rev-parse origin/main)" = "${REINSTALL_SHA:?}"`.
-   Merge the inventory with
-   `pr_reviewer_mode: packaged`, `pr_reviewer_reserved_repos: []` and
-   `pr_reviewer_legacy_removed: false` for both. Set `CHECKED_IN_MODE` in
+   Merge the inventory with `pr_reviewer_mode: packaged`,
+   `pr_reviewer_reserved_repos: []` and `pr_reviewer_legacy_removed: false`
+   for both hosts. For the polling window include
+   `pr_reviewer_packaged_intake: poll`. Set `CHECKED_IN_MODE` in
    `scripts/tests/test_reviewbot.py` to `"packaged"` in the same inventory
    commit. Leave the legacy chunk list
    intact for rollback. Fetch main again, check out the reviewed merge commit
@@ -1266,8 +1286,8 @@ Use the release's `docs/operations.md` export and recovery rules.
    From the reviewed revision in `ansible/` run
    `ansible-playbook reviewers.yml -t reviewbot` without limits or serial batches.
    Require two successful recaps, legacy stopped and disabled, packaged enabled
-   and active. Check signed delivery and actual discovery. HTTP 202 alone does
-   not prove admission.
+   and active. In webhook mode also verify signed delivery. HTTP 202 alone
+   does not prove admission.
 2. On each host check health and authenticated status over loopback. Supply
    the read and admin tokens separately on stdin from the operator's secure
    store, one call at a time, with tracing off. The shell function takes one
@@ -1295,7 +1315,30 @@ Use the release's `docs/operations.md` export and recovery rules.
    current epoch and policy, recent successful discovery for each repo, healthy
    seats, no fences, held rights or unanswered calls. Verify anonymous status
    and read-token administration are denied. Pause stops new claims and merge
-   attempts. Let in-flight calls finish. Check authenticated metrics and alerts.
+   attempts. Let in-flight calls finish.
+
+   Verify `reviewer-metrics.timer` is active on both hosts. Every 60 seconds
+   it fetches `http://127.0.0.1:8478/metrics` without a token and atomically
+   replaces `/var/lib/prometheus/node-exporter/reviewer.prom`. Check Prometheus
+   for two hosts and eleven repo series per host. Require every
+   `reviewer_discovery_last_success_timestamp_seconds` to be positive and
+   advancing. Until the first successful listing, discovery age measures process age.
+
+   ```promql
+   count by (instance) (reviewer_discovery_age_seconds{job="reviewer-node"})
+   min by (instance) (reviewer_discovery_last_success_timestamp_seconds{job="reviewer-node"})
+   max by (instance) (reviewer_discovery_age_seconds{job="reviewer-node"})
+   time() - reviewer_export_timestamp_seconds{job="reviewer-node"}
+   ```
+
+   Confirm the `packaged-reviewer` rules are loaded and quiet.
+   `ReviewerDiscoveryStale` watches the oldest listing per host (>600s for
+   10m, ten nominal sweeps). `ReviewerExporterStale` watches the last export
+   (>300s for 10m, five missed ticks). A failed fetch leaves the previous
+   timestamp and `reviewer_up=1` in place. Check both the timer and service
+   journals. `ReviewerServiceDown` needs an explicit down signal, such as an
+   inactive unit from the optional systemd collector. Missing packaged series
+   are silent by design, so verify the counts and freshness before proceeding.
 3. Open three controlled fresh PRs labelled `no-automerge`. Use a small ordinary
    PR, a **large PR in an ordinary repository** exercising default multipart
    mode and a **large `cchifor/forge` PR** exercising strict raw-diff mode.
@@ -1304,8 +1347,9 @@ Use the release's `docs/operations.md` export and recovery rules.
    strict coverage against the raw Forge diff. Require real model work by
    **each kind on every PR**, exactly one submitted final review per kind on
    each head and no merge. Check authenticated markers, full heads and bases.
-   Confirm no duplicate calls or posts on redelivery and subsequent successful
-   sweeps. Investigate any extra verdict, wrong mode or missing part.
+   Confirm no duplicate calls or posts on subsequent successful sweeps or
+   webhook redelivery if enabled. Investigate any extra verdict, wrong mode
+   or missing part.
 4. **Audit every open PR again before enabling merges.** Re-read both bot histories,
    original and current base, head, complete diff including both rename sides,
    author grants, labels, guarded paths, current clean pair, independent current
@@ -1347,8 +1391,12 @@ After both hosts pass, the role writes a root-only progress marker on each
 before closing the port or deleting files. It removes the verified local
 timers and drop-ins and checks that all manifest paths are gone after reload.
 It writes the receipt before deleting state, then clears the progress marker.
-After both succeed, have the org owner delete the two verified legacy hooks
-and confirm the packaged hooks remain active. The hook check is read-only.
+After both succeed, have the org owner delete the two verified legacy hooks.
+Only for webhook intake, confirm the packaged hooks remain active. The role's
+hook check is read-only. The removal change must also retire the legacy
+`reviewbot_*` alerts and fixtures in `reviewbot-rules.yaml` and its matching test,
+preserving VM and log shipping coverage. Until removal the stopped legacy
+heartbeat can alert on its old textfile.
 
 Verify no reviewbot unit, timers, drop-ins, 8477 rule or listener, legacy code,
 `/etc/reviewbot` credentials or `/var/lib/reviewbot` remain. Keep the root-only
@@ -1407,11 +1455,12 @@ confirm Ready and check the next run's revision and recaps.
 #### Rollback before removal or reinstall afterwards
 
 Freeze again, keep scheduled convergence suspended, have the owner set
-`automerge=false`, disable packaged delivery and pause both instances. Drain
+`automerge=false`, disable packaged hooks if used and pause both instances. Drain
 calls and inspect actual reviews and merges. If control is lost, stop both
 immediately and treat interrupted sends as uncertain.
 Run `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off` on
 the whole fleet and verify both services stopped and disabled everywhere.
+Verify the metrics timer, its service and `reviewer.prom` are gone on both hosts.
 This emergency stop works even with `pr_reviewer_legacy_removed: true`.
 It skips removal and needs no escrow digests. Clear the switch on both
 hosts before selecting legacy or staged.

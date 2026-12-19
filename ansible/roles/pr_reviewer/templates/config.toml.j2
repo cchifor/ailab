@@ -10,7 +10,7 @@ repos = [
 kind = {{ pr_reviewer_persona | to_json }}
 name = {{ inventory_hostname | to_json }}
 state_dir = "/var/lib/reviewer"
-reconcile_s = {{ pr_reviewer_reconcile_s }}
+reconcile_s = {{ pr_reviewer_packaged_reconcile_s }}
 
 [[forges]]
 name = "gitea"
@@ -58,6 +58,7 @@ signature = ""
 [api]
 listen = "127.0.0.1"
 port = 8478
+metrics_public = true
 {% if pr_reviewer_mode == 'packaged' %}
 {% for token in pr_reviewer_api_tokens %}
 

@@ -48,7 +48,7 @@
     fail_msg: >-
       Could not READ the Gitea org webhooks (HTTP {{ pr_reviewer_org_hooks.status | default('no response') }}),
       so this host's webhook delivery is UNVERIFIED -- not verified-good. Reviews would still
-      appear to work via the 5-minute reconcile poll while push-time delivery is dead, which is
+      appear to work via the reconcile poll while push-time delivery is dead, which is
       the 7-day outage this whole check exists to catch.
       GET /api/v1/orgs/{{ pr_reviewer_org }}/hooks needs `read:organization` AND org-owner rights;
       the reviewer PATs are scoped write:issue,write:repository. Supply an owner credential in
@@ -77,7 +77,7 @@
       The Gitea org webhook for {{ _target }} is wrong.
       events={{ _my_hook.events | default('<no hook found>') }},
       missing={{ _missing }}, active={{ _my_hook.active | default('n/a') }}.
-      Reviews will still happen via the 5-minute reconcile poll, so this fails SILENTLY in
+      Reviews will still happen via the reconcile poll, so this fails SILENTLY in
       production — that is why it is asserted here. Fix with an org-admin credential:
       PATCH {{ pr_reviewer_gitea_url }}/api/v1/orgs/{{ pr_reviewer_org }}/hooks/<id>
       with {"active": true, "events": {{ pr_reviewer_required_hook_events | to_json }}}

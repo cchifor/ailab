@@ -1,0 +1,11 @@
+# {{ ansible_managed }}
+[Unit]
+Description=Collect packaged reviewer metrics every minute
+
+[Timer]
+OnActiveSec=60s
+OnUnitActiveSec=60s
+AccuracySec=1s
+
+[Install]
+WantedBy=timers.target
