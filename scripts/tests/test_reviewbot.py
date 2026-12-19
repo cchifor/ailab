@@ -5485,6 +5485,60 @@ class ReviewerModeTest(unittest.TestCase):
             send.side_effect = ValueError(token)
             self.assertIn("failed", run(1)["error"])
 
+    def test_api_token_digests_render_only_when_packaged_and_gate_their_shape(self):
+        import tomllib
+        template = (self.role / "templates/config.toml.j2").read_text(encoding="utf-8")
+        package = self.tasks("tasks/packaged.yml")
+        shape, = [t for t in package if t.get("name") == "Check the shape of the API token digests"]
+        need, = [t for t in package if t.get("name") == "Require read and admin API token digests before activation"]
+        read = dict(name="ops-read", role="read", sha256="A" * 64)
+        admin = dict(name="ops-admin", role="admin", sha256="b" * 64)
+        for host in ("reviewer-1", "reviewer-2"):
+            self.values.update(reviewer_vars(host), inventory_hostname=host, ansible_managed="managed")
+            self.values["pr_reviewer_venv"] = self.render(self.values["pr_reviewer_venv"])
+            self.assertEqual([], self.values["pr_reviewer_api_tokens"])
+            self.assertFalse(self.matches(shape["when"]), "an empty list is never shape-checked")
+            # Rendered only in packaged mode; staged keeps its config byte-identical even with a populated list.
+            self.values["pr_reviewer_mode"] = "staged"
+            empty = self.render(template)
+            self.values["pr_reviewer_api_tokens"] = [read, admin]
+            self.assertEqual(empty, self.render(template))
+            self.assertNotIn("api.tokens", empty)
+            self.assertTrue(self.matches(shape["when"]), "a populated list is checked from staged on")
+            self.values["pr_reviewer_mode"] = "packaged"
+            rendered = tomllib.loads(self.render(template))["api"]
+            self.assertEqual([dict(name="ops-read", role="read", sha256="a" * 64),
+                              dict(name="ops-admin", role="admin", sha256="b" * 64)], rendered["tokens"])
+            self.assertEqual(("127.0.0.1", 8478), (rendered["listen"], rendered["port"]))
+            for mode in ("legacy", "staged", "off"):
+                self.values["pr_reviewer_mode"] = mode
+                self.assertFalse(self.matches(need["when"]))
+            self.values["pr_reviewer_mode"] = "packaged"
+            self.assertTrue(self.matches(need["when"]))
+            for tokens, ok in (
+                    ([read, admin], True),
+                    ([read, admin, dict(read)], False),                                    # duplicate name
+                    ([read, dict(admin, sha256="a" * 64)], False),                         # same digest, two roles
+                    ([read, dict(admin, sha256="A" * 64)], False),                         # same digest, mixed case
+                    ([read, dict(admin, sha256="b" * 64 + "\n")], False),                 # trailing newline
+                    ([read, dict(admin, sha256=" " + "b" * 63)], False),                   # whitespace
+                    ([read, dict(admin, sha256="c" * 63)], False),                         # short
+                    ([read, dict(admin, sha256="plain-token-value")], False),              # plaintext
+                    ([read, dict(admin, role="owner")], False),                            # unknown role
+                    ([read, {"name": "ops-admin", "role": "admin"}], False),               # missing digest
+                    ([read, dict(admin, name="")], False),                                 # empty name
+                    ([read, "ops-admin"], False)):                                         # not a mapping
+                with self.subTest(host=host, case=len(tokens), ok=ok):
+                    self.values["pr_reviewer_api_tokens"] = tokens
+                    self.assertEqual(ok, self.matches(shape["ansible.builtin.assert"]["that"]))
+            for value in ("not-a-list", {"name": "x"}):
+                self.values["pr_reviewer_api_tokens"] = value
+                self.assertFalse(self.matches(shape["ansible.builtin.assert"]["that"]))
+            for tokens, ok in (([read, admin], True), ([read], False), ([admin], False)):
+                self.values["pr_reviewer_api_tokens"] = tokens
+                self.assertEqual(ok, self.matches(need["ansible.builtin.assert"]["that"]))
+            self.values["pr_reviewer_api_tokens"] = []
+
     def test_wheel_only_upgrade_validates_unchanged_toml_with_new_python(self):
         prepare, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
         package = self.tasks("tasks/packaged.yml")
