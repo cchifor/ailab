@@ -5121,18 +5121,21 @@ class ReviewerModeTest(unittest.TestCase):
         check = script.split("if systemctl is-active")[0]
         self.assertIn("codex-auth.ctmpl", check)
         with tempfile.TemporaryDirectory() as tmp:
-            hcl = pathlib.Path(tmp) / "agent.hcl"
-            local = check.replace("/etc/openbao-agent/agent.hcl", str(hcl))
+            hcl = os.path.join(tmp, "agent.hcl")
+            local = check.replace("/etc/openbao-agent/agent.hcl", hcl)
 
-            def run():
-                return subprocess.run(["bash", "-c", local], capture_output=True, text=True, timeout=30)
+            def run(fixture):
+                # The fixture is written by the same shell, in a clean environment.
+                setup = "" if fixture is None else f"printf '%s\\n' {shlex.quote(fixture)} > {shlex.quote(hcl)}\n"
+                # The real subprocess.run: many tests here replace it process-wide without restoring it.
+                return _SUBPROCESS_RUN_AT_IMPORT(["/bin/bash", "-c", setup + local], capture_output=True, text=True,
+                                                 timeout=30, env={"PATH": "/usr/bin:/bin", "LC_ALL": "C"})
 
-            self.assertEqual(0, run().returncode, "no agent config yet: the check passes")
-            hcl.write_text('template {\n  source = "/etc/openbao-agent/reviewer-gitea_pat.ctmpl"\n}\n')
-            self.assertEqual(0, run().returncode, "a packaged-only agent config passes")
-            hcl.write_text('template {\n  source = "/etc/openbao-agent/codex-auth.ctmpl"\n}\n')
-            refused = run()
-            self.assertEqual(1, refused.returncode)
+            self.assertEqual(0, run(None).returncode, "no agent config yet: the check passes")
+            packaged = 'template { source = "/etc/openbao-agent/reviewer-gitea_pat.ctmpl" }'
+            self.assertEqual(0, run(packaged).returncode, "a packaged-only agent config passes")
+            refused = run('template { source = "/etc/openbao-agent/codex-auth.ctmpl" }')
+            self.assertEqual(1, refused.returncode, f"check={local!r} err={refused.stderr!r}")
             self.assertIn("Codex login missing from inventory", refused.stderr)
 
     def test_every_openbao_host_has_its_policy_grant_and_bootstrap_pair(self):
