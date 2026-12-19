@@ -1,5 +1,14 @@
 # Complete bounded PR reviews
 
+**Legacy only.** The [full reviewer cutover](dev-workers.md#full-reviewer-cutover)
+retires this chunk lane on both hosts, including Forge. Packaged reviewer 0.3.0
+enables large PRs for all repos via `multipart_default: true` in coordination
+`policy.json`. Only Forge uses strict raw-diff mode via
+`multipart_strict_repos: ["cchifor/forge"]`. Both hosts must run 0.3.0
+before writing either key because older readers reject them. Keep these
+instructions for legacy operations and reinstall. Never use legacy chunk
+receipts or ready comments as packaged approvals.
+
 The ordinary reviewer reads one PR diff and refuses excessive input. The optional
 complete-snapshot lane handles one large PR without opening a PR for each file group,
 increasing the model input limit or treating incomplete review as approval. It is

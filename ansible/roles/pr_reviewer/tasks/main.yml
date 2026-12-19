@@ -17,22 +17,32 @@
       ansible.builtin.assert:
         that:
           - pr_reviewer_mode in ['legacy', 'staged', 'off', 'packaged']
+          - pr_reviewer_legacy_removed is boolean
+          - not pr_reviewer_legacy_removed or pr_reviewer_mode in ['off', 'packaged']
+          - >-
+            inventory_hostname not in groups.get('reviewers', []) or
+            groups['reviewers'] | map('extract', hostvars)
+            | map(attribute='pr_reviewer_legacy_removed', default=false)
+            | reject('sameas', pr_reviewer_legacy_removed) | list | length == 0
           - >-
             inventory_hostname not in groups.get('reviewers', []) or
             groups.get('reviewers', []) | map('extract', hostvars)
             | map(attribute='pr_reviewer_mode', default='legacy')
             | reject('equalto', pr_reviewer_mode) | list | length == 0
-        fail_msg: Choose the same reviewer mode on both hosts (legacy, staged, "off" or packaged).
+        fail_msg: >-
+          Choose the same mode and pr_reviewer_legacy_removed boolean on both hosts.
+          Only packaged performs removal. Clear the switch before selecting legacy or staged.
       tags: [seats, openbao]
 
     # Check for rollback before per-host staging prerequisites can drop a
     # packaged host from the batch and leave its peer free to start reviewbot.
+    # Reload before inspection after a possible interruption during unit removal.
     # No state or enablement request. systemd_service returns systemctl show
     # properties even on a fresh VM where LoadState is not-found.
     - name: Inspect both reviewer units
       ansible.builtin.systemd_service:
         name: "{{ item }}"
-        daemon_reload: false
+        daemon_reload: "{{ not ansible_check_mode and pr_reviewer_mode in ['off', 'packaged'] and item == 'reviewbot.service' }}"
       loop: [reviewbot.service, reviewer.service]
       register: pr_reviewer_units
 
@@ -42,7 +52,17 @@
           - groups.get('reviewers', []) | sort == pr_reviewer_expected_hosts | sort
           - pr_reviewer_expected_hosts | difference(ansible_play_batch) | length == 0
           - inventory_hostname in pr_reviewer_expected_hosts
-        fail_msg: Check the reviewers group and converge reviewer-1 and reviewer-2 together.
+          - >-
+            pr_reviewer_mode == 'off' or not pr_reviewer_legacy_removed or
+            (pr_reviewer_legacy_archive_sha256 is string and pr_reviewer_legacy_archive_sha256 | length == 64
+             and pr_reviewer_legacy_archive_sha256 is match('^[a-f0-9]{64}$'))
+          - >-
+            pr_reviewer_mode == 'off' or not pr_reviewer_legacy_removed or
+            (pr_reviewer_legacy_manifest_sha256 is string and pr_reviewer_legacy_manifest_sha256 | length == 64
+             and pr_reviewer_legacy_manifest_sha256 is match('^[a-f0-9]{64}$'))
+        fail_msg: >-
+          Converge reviewer-1 and reviewer-2 together. Removal also requires each host's
+          pr_reviewer_legacy_archive_sha256 and pr_reviewer_legacy_manifest_sha256 from workstation escrow.
       when: pr_reviewer_mode in ['off', 'packaged']
 
     # A refusal on one host must also prevent the peer from starting reviewbot.
@@ -86,9 +106,11 @@
           - pr_reviewer_llm_seats[0].route is string and pr_reviewer_llm_seats[0].route | trim | length > 0
           - pr_reviewer_llm_seats[0].models is mapping and pr_reviewer_llm_seats[0].models | length > 0
           - pr_reviewer_reserved_repos | difference(pr_reviewer_repos) | length == 0
+          - pr_reviewer_mode != 'packaged' or pr_reviewer_reserved_repos == []
         fail_msg: >-
           Configure exactly one pr_reviewer_llm_seats entry with router_url, route and a nonempty models map.
           Every pr_reviewer_reserved_repos entry must appear in pr_reviewer_repos.
+          Set pr_reviewer_reserved_repos to [] for packaged mode so every repo has a publisher.
       when: pr_reviewer_mode in ['staged', 'packaged']
 
     - name: Require a proven webhook path to the packaged loopback listener
@@ -123,6 +145,12 @@
     - name: Prepare the packaged reviewer without starting it
       ansible.builtin.import_tasks: packaged.yml
       when: pr_reviewer_mode in ['staged', 'packaged']
+
+    - name: Prevent timer activation of the legacy publisher
+      ansible.builtin.import_tasks: stop-legacy-timers.yml
+      when:
+        - not ansible_check_mode
+        - pr_reviewer_mode in ['off', 'packaged']
 
     - name: Stop and disable every unselected publisher
       ansible.builtin.systemd_service:
@@ -203,3 +231,14 @@
     - name: Abort the cutover if either reviewer failed activation
       ansible.builtin.fail:
         msg: Check reviewer.service and its loopback listener on both hosts before retrying.
+
+# Outside activation's rescue. A rejected archive must never request a packaged restart.
+- name: Retire reviewbot after both packaged instances passed activation
+  any_errors_fatal: true
+  when:
+    - not ansible_check_mode
+    - pr_reviewer_mode == 'packaged'
+    - pr_reviewer_legacy_removed
+  block:
+    - name: Check both archives before deleting any legacy files
+      ansible.builtin.import_tasks: remove-legacy.yml

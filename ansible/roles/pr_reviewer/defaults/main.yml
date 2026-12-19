@@ -6,6 +6,12 @@ pr_reviewer_enabled: false
 
 # Quote "off" in inventory (YAML also accepts it as boolean false).
 pr_reviewer_mode: legacy
+# Both hosts opt in together, after validation. Each host supplies its own
+# digests from workstation escrow: checkpointed state.sqlite (including WAL
+# commits) and the manifest of deployed code, config and systemd files.
+pr_reviewer_legacy_removed: false
+pr_reviewer_legacy_archive_sha256: ""
+pr_reviewer_legacy_manifest_sha256: ""
 # group_vars/reviewers.yml pins the release. Each digest gets its own root-owned venv.
 pr_reviewer_wheel_url: ""
 pr_reviewer_wheel_sha256: ""
@@ -19,7 +25,7 @@ pr_reviewer_venv: "/opt/reviewer/{{ pr_reviewer_wheel_sha256 }}"
 pr_reviewer_api_tokens: []
 # The private coordination repo belongs to the owner, outside org hooks and automation.
 pr_reviewer_coord_repo: chifor/reviewer-coord
-# Reserved repos belong to the reviewed org. Forge still needs its legacy chunk protocol.
+# Staging protects the legacy Forge lane. Clear this list for the full packaged cutover.
 pr_reviewer_reserved_repos: [cchifor/forge]
 # Set per host only after proving the TLS proxy forwards Gitea to 127.0.0.1:8478.
 pr_reviewer_packaged_ingress_ready: false
@@ -251,6 +257,7 @@ pr_reviewer_max_diff_bytes: 400000
 # Intake bound, checked before any parsing. platform#1084 arrived at 3.4 MB (a PDF corpus);
 # there is no reason to partition a payload that large to discover it is unreviewable.
 pr_reviewer_max_raw_bytes: 10485760
+# Legacy only. Packaged multipart review is controlled by multipart_default and multipart_strict_repos in policy.json.
 # Complete bounded snapshots are a separate, DEFAULT-OFF lane. Never add a repo
 # here merely to silence a size refusal. Both hosts must run the reviewed code and
 # matching public model profiles; their authenticated same-snapshot ready reviews
