@@ -53,8 +53,3 @@ dsh_codex_publisher:
   retired:
     - kv_path: dsh/credentials
       prefix: DSH_CODEX
-
-# Packaged-reviewer credentials (gitea_pat, webhook_secret, router_key) come from OpenBao
-# af/data/reviewers/reviewer-2 via this host's bao agent (AppRole reviewer-2; policy and 720h token cap in
-# devworker-provision-job.yaml; bootstrap pair in reviewbot.sops.yaml). Legacy keeps its SOPS files.
-pr_reviewer_packaged_secrets_from_openbao: true

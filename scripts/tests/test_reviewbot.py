@@ -4916,7 +4916,8 @@ def _ladder_module(tmp, **overrides):
 
 # The checked-in rollout state of both reviewer hosts (group_vars/reviewers.yml, host_vars).
 CHECKED_IN_MODE = "staged"
-CHECKED_IN_OPENBAO = True
+# One host at a time: reviewer-1 renders from OpenBao first; reviewer-2 follows once reviewer-1 is verified.
+CHECKED_IN_OPENBAO = {"reviewer-1": True, "reviewer-2": False}
 
 
 def reviewer_vars(host):
@@ -5020,7 +5021,7 @@ class ReviewerModeTest(unittest.TestCase):
         for host in ("reviewer-1", "reviewer-2"):
             values = reviewer_vars(host)
             self.assertEqual(CHECKED_IN_MODE, values["pr_reviewer_mode"])
-            self.assertIs(CHECKED_IN_OPENBAO, values["pr_reviewer_packaged_secrets_from_openbao"])
+            self.assertIs(CHECKED_IN_OPENBAO[host], values["pr_reviewer_packaged_secrets_from_openbao"])
             self.assertEqual("b99164a7c294deffa59c7a622692ba1a32b31c4ff0decd6df3f9b266384074ee",
                              values["pr_reviewer_wheel_sha256"])
             self.values.update(values, inventory_hostname=host)
@@ -5084,15 +5085,23 @@ class ReviewerModeTest(unittest.TestCase):
         self.values["pr_reviewer_mode"] = "staged"
         self.assertEqual(new_files + [stop_new] + legacy, list(self.actions(tasks)))
         units[1]["status"]["LoadState"] = "loaded"
-        for mode, expected in {
-            "legacy": [stop_new] + legacy,
-            "staged": new_files + [stop_new] + legacy,
-            "off": [stop_old, stop_new],
-            "packaged": new_files + [stop_old, (new, True, "restarted")],
-        }.items():
-            with self.subTest(mode=mode):
-                self.values["pr_reviewer_mode"] = mode
-                self.assertEqual(expected, list(self.actions(tasks)))
+        def services(actions):
+            # The render's own agent config and readiness unit are allowed; nothing else may differ.
+            return [a for a in actions
+                    if not (isinstance(a, str) and ("openbao" in a or "reviewer-secrets-ready" in a))
+                    and not (isinstance(a, tuple) and a[0] == "reviewer-secrets-ready.service")]
+
+        for flag in (False, True):
+            for mode, expected in {
+                "legacy": [stop_new] + legacy,
+                "staged": new_files + [stop_new] + legacy,
+                "off": [stop_old, stop_new],
+                "packaged": new_files + [stop_old, (new, True, "restarted")],
+            }.items():
+                with self.subTest(mode=mode, openbao=flag):
+                    self.values.update(pr_reviewer_mode=mode, pr_reviewer_packaged_secrets_from_openbao=flag)
+                    self.assertEqual(expected, services(self.actions(tasks)))
+        self.values["pr_reviewer_packaged_secrets_from_openbao"] = False
         self.values.update(pr_reviewer_mode="packaged", pr_reviewer_pending={"stat": {"exists": False}})
         self.assertEqual((new, True, "started"), list(self.actions(tasks))[-1])
 
@@ -5734,18 +5743,18 @@ class ReviewerModeTest(unittest.TestCase):
             self.values.update(reviewer_vars(host), inventory_hostname=host)
             self.resolve_codex_login()
             self.assertEqual(CHECKED_IN_MODE, self.values["pr_reviewer_mode"])
-            self.assertIs(CHECKED_IN_OPENBAO, self.values["pr_reviewer_packaged_secrets_from_openbao"])
-            # Checked in: staged with the render on, so the agent, guard and preflight run and prepare
-            # the packaged install; the Codex-only legacy render and activation stay off.
-            for task in (agent, guard, preflight, prepare):
-                self.assertTrue(self.matches(task["when"]), task["name"])
-            for task in (legacy, self.activation):
-                self.assertFalse(self.matches(task["when"]), task["name"])
-            # The opt-in itself: with the flag off nothing OpenBao runs.
-            self.values["pr_reviewer_packaged_secrets_from_openbao"] = False
-            for task in (agent, legacy, guard, preflight, self.activation):
-                self.assertFalse(self.matches(task["when"]), task["name"])
-            self.assertTrue(self.matches(prepare["when"]), "staged prepares the packaged install")
+            self.assertIs(CHECKED_IN_OPENBAO[host], self.values["pr_reviewer_packaged_secrets_from_openbao"])
+            for flag in (True, False):
+                with self.subTest(host=host, openbao=flag):
+                    self.values.update(pr_reviewer_mode=CHECKED_IN_MODE, pr_reviewer_packaged_secrets_from_openbao=flag)
+                    # Staged: the render's agent, guard and preflight run only with the flag; the packaged
+                    # install is prepared either way; the Codex-only legacy render and activation stay off.
+                    for task in (agent, guard, preflight):
+                        self.assertEqual(flag, self.matches(task["when"]), task["name"])
+                    self.assertTrue(self.matches(prepare["when"]), "staged prepares the packaged install")
+                    for task in (legacy, self.activation):
+                        self.assertFalse(self.matches(task["when"]), task["name"])
+            self.values.update(pr_reviewer_mode=CHECKED_IN_MODE, pr_reviewer_packaged_secrets_from_openbao=False)
             self.values["pr_reviewer_mode"] = "legacy"
             for task in (agent, legacy, prepare, guard, preflight, self.activation):
                 self.assertFalse(self.matches(task["when"]), task["name"])
