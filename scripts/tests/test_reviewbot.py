@@ -5535,9 +5535,10 @@ class ReviewerModeTest(unittest.TestCase):
         self.assertEqual("{{ pr_reviewer_legacy_units.files }}", overrides["loop"])
         self.assertEqual({"path": "{{ item.path }}", "state": "absent"}, overrides["ansible.builtin.file"])
         self.assertEqual({"path": "{{ item }}", "state": "absent"}, files["ansible.builtin.file"])
+        self.values.update(pr_reviewer_router_key_file="/custom/legacy-key", pr_reviewer_textfile="/custom/bot.prom")
         self.assertCountEqual(["/etc/systemd/system/reviewbot.service", "/usr/local/lib/reviewbot",
-                               "/etc/reviewbot", "/etc/sudoers.d/reviewbot-llm", self.values["pr_reviewer_textfile"]],
-                              files["loop"])
+                               "/etc/reviewbot", "/etc/sudoers.d/reviewbot-llm", "/custom/legacy-key", "/custom/bot.prom"],
+                              [self.render(path) for path in files["loop"]])
         self.assertEqual({"daemon_reload": True}, reload["ansible.builtin.systemd_service"])
         self.assertEqual({"path": "/var/lib/reviewbot", "state": "absent"}, state["ansible.builtin.file"])
 

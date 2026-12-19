@@ -98,9 +98,10 @@
   loop:
     - /etc/systemd/system/reviewbot.service
     - /usr/local/lib/reviewbot
+    - "{{ pr_reviewer_router_key_file }}"
     - /etc/reviewbot
     - /etc/sudoers.d/reviewbot-llm
-    - /var/lib/prometheus/node-exporter/reviewbot.prom
+    - "{{ pr_reviewer_textfile }}"
   register: pr_reviewer_legacy_files_removed
 
 - name: Reload systemd after legacy unit removal
