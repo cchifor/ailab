@@ -15,4 +15,4 @@ ReadWritePaths=/var/lib/prometheus/node-exporter
 RestrictAddressFamilies=AF_INET
 IPAddressDeny=any
 IPAddressAllow=127.0.0.1
-ExecStart=/usr/bin/python3 -I /opt/reviewer/reviewer-metrics.py
+ExecStart=/usr/bin/python3 -I /opt/reviewer/reviewer-metrics.py {{ pr_reviewer_repos | map('to_json') | join(' ') }}

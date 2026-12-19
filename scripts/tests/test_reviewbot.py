@@ -5293,12 +5293,28 @@ class ReviewerModeTest(unittest.TestCase):
             self.assertEqual([(name, "stopped") for name in present],
                              [(name, state) for name, _, state in self.actions([cleanup])])
 
+    def test_metrics_exposition_values_and_unlabelled_samples(self):
+        exporter = _load_probe(self.role / "files/reviewer-metrics.py", "reviewer_metrics")
+        with mock.patch.object(http.client, "HTTPConnection") as connect:
+            response = connect.return_value.getresponse.return_value
+            response.status = 200
+            for value in ("NaN", "+Inf", "-Inf", "1.25E+03", "-4E-2", "0"):
+                with self.subTest(value=value):
+                    body = ('reviewer_up 1\n'
+                            f'reviewer_discovery_age_seconds{{repo="o/r", forge="gitea"}} {value}\n'
+                            f'reviewer_queue_size {value}\n'
+                            f'reviewer_latency_bucket{{le="+Inf",}} {value}\n')
+                    response.read.return_value = body.encode()
+                    self.assertTrue(exporter.scrape(["o/r"]).startswith(body))
+
     def test_metrics_export_replaces_only_on_complete_loopback_scrape(self):
         exporter = _load_probe(self.role / "files/reviewer-metrics.py", "reviewer_metrics")
+        repos = ["o/r", "o/second"]
         labels = 'kind="claude",instance="reviewer-1"'
-        metrics = ('# HELP reviewer_up Process responding to this scrape.\n# TYPE reviewer_up gauge\n'
+        partial = ('# HELP reviewer_up Process responding to this scrape.\n# TYPE reviewer_up gauge\n'
                    f'reviewer_up{{{labels}}} 1\n'
                    f'reviewer_discovery_age_seconds{{{labels},forge="gitea",repo="o/r"}} 42.0\n')
+        metrics = partial + f'reviewer_discovery_age_seconds{{{labels},forge="gitea",repo="o/second"}} 7\n'
         with tempfile.TemporaryDirectory() as d, mock.patch.object(http.client, "HTTPConnection") as connect:
             path = pathlib.Path(d) / "reviewer.prom"
             conn = connect.return_value
@@ -5306,7 +5322,7 @@ class ReviewerModeTest(unittest.TestCase):
             response.status = 200
             response.read.return_value = (metrics + "# TYPE other gauge\nother 1\n").encode()
             with mock.patch.object(exporter.time, "time", return_value=1234):
-                exporter.export(path)
+                exporter.export(path, repos)
             connect.assert_called_once_with("127.0.0.1", 8478, timeout=10)
             conn.request.assert_called_once_with("GET", "/metrics")
             expected = metrics + ("# HELP reviewer_export_timestamp_seconds Unix time of the last successful reviewer export.\n"
@@ -5315,18 +5331,24 @@ class ReviewerModeTest(unittest.TestCase):
             self.assertEqual(0o644, path.stat().st_mode & 0o777)
             inode = path.stat().st_ino
             for status, body in [(503, metrics), (200, ""), (200, metrics[:-1]), (200, metrics.splitlines()[2] + "\n"),
+                                 (200, partial), (200, metrics.replace("o/second", "o/unexpected")),
+                                 (200, metrics.replace("o/second", "o/r")),
+                                 (200, metrics.replace('repo="o/r"', 'repo="o/r",repo="o/r"')),
+                                 (200, metrics.replace('repo="o/r"', 'other_repo="o/r"')),
+                                 (200, metrics.replace('forge="gitea"', 'forge="other"')),
+                                 (200, metrics.replace('kind="claude"', 'kind=claude')),
                                  (200, metrics.replace("42.0", "bad")), (200, metrics + "reviewer_broken 0 1\n")]:
                 response.status, response.read.return_value = status, body.encode()
                 with self.assertRaises((RuntimeError, ValueError)):
-                    exporter.export(path)
+                    exporter.export(path, repos)
                 self.assertEqual(inode, path.stat().st_ino)
                 self.assertEqual(expected, path.read_text())
             response.read.return_value = metrics.encode()
             with mock.patch.object(os, "replace", side_effect=OSError), self.assertRaises(OSError):
-                exporter.export(path)
+                exporter.export(path, repos)
             self.assertEqual([path], list(path.parent.iterdir()))
             self.assertEqual(expected, path.read_text())
-            exporter.export(path)
+            exporter.export(path, repos)
             self.assertNotEqual(inode, path.stat().st_ino)
 
     def discover_legacy_timers(self):
@@ -6524,6 +6546,9 @@ class ReviewerModeTest(unittest.TestCase):
                 with mock.patch.dict(self.values, pr_reviewer_chunk_review_repos=[]):
                     self.assertEqual(cfg, tomllib.loads(template("config.toml")))
                 self.assertEqual(["gitea:" + r for r in AllowlistDefaultsTest.EXPECTED], cfg["repos"])
+                command, = [line for line in template("reviewer-metrics.service").splitlines()
+                            if line.startswith("ExecStart=")]
+                self.assertEqual(cfg["repos"], ["gitea:" + r for r in shlex.split(command)[3:]])
                 self.assertEqual((host, old["persona"]), (cfg["instance"]["name"], cfg["instance"]["kind"]))
                 forge, = cfg["forges"]
                 self.assertEqual([] if mode == "packaged" else ["cchifor/forge"], forge["reserved_repos"])
