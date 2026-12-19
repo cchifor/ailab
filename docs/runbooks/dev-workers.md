@@ -1051,6 +1051,25 @@ Keep credentials out of evidence, shell history, process arguments and logs.
    authors and coordination writes across all repos except controlled window actions.
    Have the org owner disable both 8477 hooks, verify all four hooks inactive and
    drain pending deliveries. Record open PRs and full heads and bases as both bots.
+
+   **Before stopping either legacy service**, prepare the rollback revision.
+   In the clean staged ailab checkout on the workstation, set `ESCROW` to the
+   absolute private directory for this window. Run once under the merge freeze.
+
+   ```bash
+   set -euo pipefail
+   git fetch origin main
+   REINSTALL_SHA=$(git rev-parse --verify 'origin/main^{commit}')
+   test "$(git rev-parse HEAD)" = "$REINSTALL_SHA"
+   test -z "$(git status --porcelain)"
+   git grep -x 'pr_reviewer_mode: staged' "$REINSTALL_SHA" -- ansible/group_vars/reviewers.yml
+   (set -C; printf '%s\n' "$REINSTALL_SHA" > "${ESCROW:?}/REINSTALL_SHA")
+   ```
+
+   Record the full SHA independently in the change record. Verify it against
+   both successful staging recaps and the deployed role, legacy files and
+   inventory on both hosts. Confirm the commit is available for offline checkout.
+   Abort before shutdown on any discrepancy. Keep this revision fixed.
 2. With the freeze in force, let queued work, retries and Forge parts settle on
    **both** hosts. Account for quarantines. Use the read-only jobs check above and
    inspect both journals for reviews, approval upgrades and merge requests. Record
@@ -1188,14 +1207,17 @@ Use the release's `docs/operations.md` export and recovery rules.
 
 1. Have the org owner activate just the two packaged hooks and verify their
    URLs and four events. Immediately before merging the cutover inventory PR,
-   run `git fetch origin main` and `git rev-parse origin/main` in ailab. Record
-   the full SHA as `REINSTALL_SHA` in the change record and workstation escrow.
-   It must be the last main commit before that PR. Verify it contains the
-   staged inventory and role that deployed the archived files. Merge the inventory with
+   read `REINSTALL_SHA` from escrow and compare it with the change record.
+   Run `git fetch origin main` in ailab and require
+   `test "$(git rev-parse origin/main)" = "${REINSTALL_SHA:?}"`.
+   Merge the inventory with
    `pr_reviewer_mode: packaged`, `pr_reviewer_reserved_repos: []` and
    `pr_reviewer_legacy_removed: false` for both. Leave the legacy chunk list
-   intact for rollback. Confirm the merge's first parent equals `REINSTALL_SHA`
-   before converging. From the reviewed revision in `ansible/` run
+   intact for rollback. Fetch main again, check out the reviewed merge commit
+   and require `test "$(git rev-parse HEAD^1)" = "${REINSTALL_SHA:?}"`.
+   If main moved before merge or the first parent differs, abort activation,
+   keep both hosts stopped and reconcile with the owner. Never repin in place.
+   From the reviewed revision in `ansible/` run
    `ansible-playbook reviewers.yml -t reviewbot` without limits or serial batches.
    Require two successful recaps, legacy stopped and disabled, packaged enabled
    and active. Check signed delivery and actual discovery. HTTP 202 alone does
