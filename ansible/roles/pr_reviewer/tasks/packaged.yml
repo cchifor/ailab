@@ -6,17 +6,27 @@
       - pr_reviewer_required_credentials | difference(pr_reviewer_credential_files | list) | length == 0
     fail_msg: Supply gitea_pat, webhook_secret and router_key in pr_reviewer_credential_files.
 
-- name: Require nonempty regular credential files before switching
+- name: Inspect the credentials needed at activation
   ansible.builtin.stat:
     path: "{{ pr_reviewer_credential_files[item] }}"
     get_checksum: false
     get_mime: false
     get_attributes: false
   loop: "{{ pr_reviewer_required_credentials }}"
-  register: pr_reviewer_credential
-  failed_when: >-
-    not (pr_reviewer_credential.stat.isreg | default(false)) or
-    pr_reviewer_credential.stat.size == 0
+  register: pr_reviewer_credentials
+  when: pr_reviewer_mode == 'packaged'
+
+- name: Require nonempty regular credential files before installation
+  ansible.builtin.assert:
+    that:
+      - item.stat.isreg | default(false)
+      - item.stat.size > 0
+    fail_msg: >-
+      Missing, empty or non-regular {{ pr_reviewer_credential_files[item.item] }} on {{ inventory_hostname }}.
+      Verify the OpenBao render before staging or activating reviewer.
+  loop: "{{ pr_reviewer_credentials.results }}"
+  loop_control:
+    label: "{{ item.item }}"
   when: pr_reviewer_mode == 'packaged'
 
 - name: Install packaged reviewer prerequisites
@@ -50,14 +60,27 @@
     - { path: /opt/reviewer, group: root, mode: "0755" }
     - { path: "{{ pr_reviewer_venv }}", group: root, mode: "0755" }
 
-- name: Fetch and verify the release wheel
-  ansible.builtin.get_url:
-    url: "{{ pr_reviewer_wheel_url }}"
-    checksum: "sha256:{{ pr_reviewer_wheel_sha256 }}"
-    dest: "{{ pr_reviewer_venv }}/{{ pr_reviewer_wheel_url | basename }}"
+- name: Install the host-local wheel downloader
+  ansible.builtin.copy:
+    src: fetch-wheel.py
+    dest: /opt/reviewer/fetch-wheel.py
     owner: root
     group: root
     mode: "0644"
+  when: not ansible_check_mode
+
+- name: Fetch and verify the release wheel
+  ansible.builtin.command:
+    argv:
+      - /usr/bin/python3
+      - -I
+      - /opt/reviewer/fetch-wheel.py
+      - "{{ pr_reviewer_credential_files.gitea_pat }}"
+      - "{{ pr_reviewer_wheel_url }}"
+      - "{{ pr_reviewer_wheel_sha256 }}"
+      - "{{ pr_reviewer_venv }}/{{ pr_reviewer_wheel_url | basename }}"
+  register: pr_reviewer_download
+  changed_when: pr_reviewer_download.rc == 0 and (pr_reviewer_download.stdout | from_json).changed
   when: not ansible_check_mode
 
 - name: Create a venv for this release
@@ -81,6 +104,8 @@
   loop:
     - { src: config.toml.j2, dest: /etc/reviewer/config.toml, mode: "0640" }
     - { src: reviewer.service.j2, dest: /etc/systemd/system/reviewer.service, mode: "0644" }
+    - { src: reviewer-secrets-ready.service.j2, dest: /etc/systemd/system/reviewer-secrets-ready.service, mode: "0644" }
+  when: item.src != 'reviewer-secrets-ready.service.j2' or pr_reviewer_packaged_secrets_from_openbao | bool
   register: pr_reviewer_preview
 
 - name: Persist the pending restart before installing changes
@@ -122,6 +147,17 @@
       - /etc/reviewer/config.toml
   changed_when: false
   when: not ansible_check_mode
+
+# LoadCredential runs before ExecStartPre. Wait in a separate dependency
+# that runs on each start and has no independent boot enablement.
+- name: Install the reviewer credential readiness unit
+  ansible.builtin.template:
+    src: reviewer-secrets-ready.service.j2
+    dest: /etc/systemd/system/reviewer-secrets-ready.service
+    owner: root
+    group: root
+    mode: "0644"
+  when: pr_reviewer_packaged_secrets_from_openbao | bool
 
 - name: Install the packaged reviewer unit
   ansible.builtin.template:

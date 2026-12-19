@@ -1,6 +1,10 @@
 // Managed by ansible (role: pr_reviewer). bao agent: AppRole auto-auth -> PERIODIC token (no
 // max-TTL cliff — see dev_worker's agent.hcl for the 2026-08-25 lesson), a sink for the agent's
+{% if pr_reviewer_packaged_secrets_from_openbao | bool %}
+// own renewal, and per-host reviewer credentials.
+{% else %}
 // own renewal, and ONE template: the shared codex login for the isolated LLM user.
+{% endif %}
 vault {
   address = "{{ openbao_agent_addr }}"
   ca_cert = "/usr/local/share/ca-certificates/ailab-root-ca.crt"
@@ -15,7 +19,11 @@ auto_auth {
       remove_secret_id_file_after_reading = false
     }
   }
+{% if pr_reviewer_packaged_secrets_from_openbao | bool %}
+  // Root verifies KV access with this sink before updating the running agent.
+{% else %}
   // Nobody reads this sink on a reviewer (no `cred` here); the agent needs a sink to run at all.
+{% endif %}
   sink "file" {
     config = {
       path = "/run/openbao-agent/token"
@@ -30,6 +38,7 @@ template_config {
   exit_on_retry_failure = true
 }
 
+{% if pr_reviewer_render_codex_login | bool %}
 // The shared codex login — ACCESS-TOKEN-ONLY (codex-auth.ctmpl reads the refresh-token-free
 // projection, so this host can never rotate the estate's one login). Rendered by root, handed to
 // the LLM user.
@@ -40,3 +49,20 @@ template {
   command     = "chown {{ pr_reviewer_llm_sudo_user }}:{{ pr_reviewer_llm_sudo_user }} /home/{{ pr_reviewer_llm_sudo_user }}/.codex/auth.json"
   error_on_missing_key = true
 }
+{% endif %}
+{% if pr_reviewer_packaged_secrets_from_openbao | bool %}
+// The root agent replaces each file atomically. Recreate the parent on
+// boot (/run is tmpfs) and never retain the previous value on rotation.
+{% for field in pr_reviewer_required_credentials %}
+template {
+  contents = <<EOH
+{{ '{{' }} with secret "af/data/reviewers/{{ inventory_hostname }}" }}{{ '{{' }} .Data.data.{{ field }} }}{{ '{{' }} end -}}
+EOH
+  destination          = "{{ pr_reviewer_credential_files[field] }}"
+  create_dest_dirs     = true
+  perms                = "0600"
+  backup               = false
+  error_on_missing_key = true
+}
+{% endfor %}
+{% endif %}

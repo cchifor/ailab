@@ -6,7 +6,7 @@ pr_reviewer_enabled: false
 
 # Quote "off" in inventory (YAML also accepts it as boolean false).
 pr_reviewer_mode: legacy
-# No release pinned yet. A new digest gets a separate root-owned venv even on a rebuild.
+# group_vars/reviewers.yml pins the release. Each digest gets its own root-owned venv.
 pr_reviewer_wheel_url: ""
 pr_reviewer_wheel_sha256: ""
 pr_reviewer_venv: "/opt/reviewer/{{ pr_reviewer_wheel_sha256 }}"
@@ -20,13 +20,13 @@ pr_reviewer_packaged_webhook_url: ""
 pr_reviewer_bots:
   claude: { login: reviewer-claude, user_id: 47 }
   codex: { login: reviewer-codex, user_id: 48 }
-# File sources only. systemd projects these into the service's private credentials directory.
-# TODO: provision af/data/reviewers/<inventory_hostname> and switch to the externally
-# rendered /run/reviewer-secrets/{gitea_pat,webhook_secret,router_key} before cutover.
+# Enable per host only after its AppRole can read af/data/reviewers/<inventory_hostname>.
+pr_reviewer_packaged_secrets_from_openbao: false
+# Packaged only. systemd projects these into the service's private credentials directory.
 pr_reviewer_credential_files:
-  gitea_pat: /etc/reviewbot/pat
-  webhook_secret: /etc/reviewbot/webhook-secret
-  router_key: "{{ pr_reviewer_router_key_file }}"
+  gitea_pat: /run/reviewer-secrets/gitea_pat
+  webhook_secret: /run/reviewer-secrets/webhook_secret
+  router_key: /run/reviewer-secrets/router_key
 
 pr_reviewer_persona: claude
 pr_reviewer_user: c4
@@ -515,3 +515,7 @@ pr_reviewer_hook_check_token: "{{ lookup('vars', 'reviewbot_hookcheck_pat', defa
 # reviewer-N AppRole (devworker-provision-job.yaml) and its minted secret-id in reviewbot.sops.yaml
 # under reviewbot_openbao_credentials.<inventory_hostname>.{role_id,secret_id}.
 pr_reviewer_enable_openbao: false
+# The existing single-seat login and the packaged credentials can share one agent.
+pr_reviewer_render_codex_login: >-
+  {{ pr_reviewer_enable_openbao | bool and pr_reviewer_llm_kind == 'codex'
+     and pr_reviewer_llm_sudo_user | length > 0 }}

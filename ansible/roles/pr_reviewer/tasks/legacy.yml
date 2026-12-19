@@ -157,25 +157,22 @@
     state: absent
     remove: true
   loop: "{{ pr_reviewer_retired_seat_users }}"
+  # The combined render may still own a login outside the router seat list.
+  when: >-
+    not (pr_reviewer_packaged_secrets_from_openbao | bool and
+         pr_reviewer_render_codex_login | bool and item == pr_reviewer_llm_sudo_user)
   tags: [seats]
 
-# The shared codex login, rendered by the bao agent (tasks/openbao.yml). Sits AFTER the isolated
-# user + its ~/.codex exist and BEFORE reviewbot starts, so the first review after a rollout runs
-# on the rendered token. import_tasks so the `when` here gates every task inside, tag `openbao` so
-# the credential plumbing can be rolled on its own (ansible-playbook reviewers.yml -t openbao).
-# STILL SINGLE-SEAT, deliberately. pr_reviewer_enable_openbao is false on every host and the bao
-# agent is NOT running on reviewer-2 (verified 2026-09-16 — the runbook's claim that this renders
-# the codex login is wrong today), so there is nothing live to generalise against and no way to
-# test per-seat rendering. Seat credentials are hand-seeded exactly as the single one is. Per-seat
-# projection needs a reviewer-N-seat AppRole and a secret-id per seat in reviewbot.sops.yaml; that
-# is real work and it is NOT pretended to here.
-
-- name: OpenBao-rendered codex login (bao agent — ADR 0020; single-seat only)
+# Keep the original Codex-only rollout after seat creation. When packaged
+# credentials are enabled, main.yml already configured both renders together.
+# STILL SINGLE-SEAT: pr_reviewer_enable_openbao is false on every host and no bao agent runs on
+# reviewer-2 (verified 2026-09-16); seat credentials there are hand-seeded. Per-seat projection
+# would need a reviewer-N-seat AppRole and a secret-id per seat in reviewbot.sops.yaml.
+- name: Render the single-seat codex login with OpenBao
   ansible.builtin.import_tasks: openbao.yml
   when:
-    - pr_reviewer_enable_openbao | bool
-    - pr_reviewer_llm_kind == "codex"
-    - pr_reviewer_llm_sudo_user | length > 0
+    - not pr_reviewer_packaged_secrets_from_openbao | bool
+    - pr_reviewer_render_codex_login | bool
   tags: [openbao]
 
 - name: Install reviewed bot and default-off complete snapshot helpers

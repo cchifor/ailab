@@ -25,6 +25,7 @@ import json
 import os
 import pathlib
 import re
+import shlex
 import shutil
 import sqlite3
 import subprocess
@@ -4954,7 +4955,8 @@ class ReviewerModeTest(unittest.TestCase):
         import jinja2
 
         self.env = jinja2.Environment(undefined=jinja2.StrictUndefined, trim_blocks=True)
-        self.env.filters.update(to_json=json.dumps, bool=bool, extract=lambda key, mapping: mapping[key],
+        self.env.filters.update(quote=shlex.quote, basename=os.path.basename, from_json=json.loads,
+                                to_json=json.dumps, bool=bool, extract=lambda key, mapping: mapping[key],
                                 difference=lambda a, b: list(set(a) - set(b)))
         self.env.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
         self.main = self.tasks("tasks/main.yml")
@@ -4966,6 +4968,12 @@ class ReviewerModeTest(unittest.TestCase):
                            ansible_check_mode=False, groups={}, hostvars={}, ansible_play_batch=[],
                            inventory_hostname="a", ansible_managed="managed",
                            pr_reviewer_legacy_pat="present", pr_reviewer_legacy_webhook_secret="present")
+
+        self.resolve_codex_login()
+
+    def resolve_codex_login(self):
+        expr = self.values["pr_reviewer_render_codex_login"]
+        self.values["pr_reviewer_render_codex_login"] = self.env.compile_expression(expr[2:-2])(self.values)
 
     def tasks(self, path):
         return AllowlistDefaultsTest._strict_yaml((self.role / path).read_text(encoding="utf-8"))
@@ -5043,12 +5051,12 @@ class ReviewerModeTest(unittest.TestCase):
         for selection in ("staged", "packaged"):
             self.values["pr_reviewer_mode"] = selection
             self.assertTrue(self.matches(pin_gate))
-            self.assertFalse(self.matches(pins))
-        self.values.update(pr_reviewer_wheel_url="https://example.org/reviewer-1.0-py3-none-any.whl",
-                           pr_reviewer_wheel_sha256="a" * 64)
-        self.assertTrue(self.matches(pins))
-        self.values["pr_reviewer_wheel_sha256"] = "bad"
-        self.assertFalse(self.matches(pins))
+            self.assertTrue(self.matches(pins))
+            for bad in (dict(pr_reviewer_wheel_url=""), dict(pr_reviewer_wheel_sha256=""),
+                        dict(pr_reviewer_wheel_sha256="bad"),
+                        dict(pr_reviewer_wheel_url="https://example.org/reviewer-1.0-py3-none-any.whl")):
+                with mock.patch.dict(self.values, bad):
+                    self.assertFalse(self.matches(pins))
         self.values.update(groups={"reviewers": ["a", "b"]}, ansible_play_batch=["a", "b"],
                            hostvars={"a": {"pr_reviewer_mode": "packaged"}, "b": {}})
         self.assertFalse(self.matches(mode))
@@ -5194,7 +5202,7 @@ class ReviewerModeTest(unittest.TestCase):
         prepare, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
         stop, = [t for t in self.block if t.get("ansible.builtin.systemd_service", {}).get("state") == "stopped"]
         self.assertLess(self.block.index(prepare), self.block.index(stop))
-        names, check = self.tasks("tasks/packaged.yml")[:2]
+        names, check, require = self.tasks("tasks/packaged.yml")[:3]
         required = {"gitea_pat", "webhook_secret", "router_key"}
         files = {key: "/run/test/" + key for key in required}
         self.values.update(pr_reviewer_mode="packaged", pr_reviewer_credential_files=files)
@@ -5211,18 +5219,207 @@ class ReviewerModeTest(unittest.TestCase):
                 partial = {k: v for k, v in files.items() if k != key}
                 with mock.patch.dict(self.values, pr_reviewer_credential_files=partial):
                     self.assertFalse(self.matches(gate))
+        self.assertFalse(check["ansible.builtin.stat"]["get_checksum"])
+        self.assertEqual("{{ pr_reviewer_credentials.results }}", require["loop"])
+        gate = require["ansible.builtin.assert"]
+        self.values["item"] = dict(item="gitea_pat", stat=dict(isreg=True, size=1))
+        self.assertTrue(self.matches(gate["that"]))
+        self.assertIn(files["gitea_pat"], self.render(gate["fail_msg"]))
         for stat in (dict(exists=False), dict(isreg=False, size=4096), dict(isreg=True, size=0)):
-            self.values[check["register"]] = {"stat": stat}
-            self.assertTrue(self.matches(check["failed_when"]))
-        self.values[check["register"]] = {"stat": dict(isreg=True, size=1)}
-        self.assertFalse(self.matches(check["failed_when"]))
-        self.values.update(pr_reviewer_mode="staged")
-        self.assertFalse(self.matches(check["when"]))
+            self.values["item"]["stat"] = stat
+            self.assertFalse(self.matches(gate["that"]))
+        for task in (check, require):
+            with mock.patch.dict(self.values, ansible_check_mode=True):
+                self.assertTrue(self.matches(task["when"]))
+            with mock.patch.dict(self.values, pr_reviewer_mode="staged"):
+                self.assertFalse(self.matches(task["when"]))
+
+    def test_openbao_readiness_precedes_loadcredential_only_when_enabled(self):
+        unit = "reviewer-secrets-ready.service"
+        prepare, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
+        package = self.tasks("tasks/packaged.yml")
+        install, = [t for t in package if t.get("ansible.builtin.template", {}).get("src") == unit + ".j2"]
+        preview, = [t for t in package if t.get("check_mode")]
+        self.values["item"], = [item for item in preview["loop"] if item["src"] == unit + ".j2"]
+        service = (self.role / "templates/reviewer.service.j2").read_text(encoding="utf-8")
+        for enabled in (False, True):
+            self.values.update(pr_reviewer_packaged_secrets_from_openbao=enabled)
+            rendered = self.render(service)
+            self.assertIn("Restart=on-failure", rendered)
+            self.assertEqual(enabled, "Requires=" + unit in rendered)
+            self.assertEqual(enabled, "After=openbao-agent.service " + unit in rendered)
+            for mode in ("legacy", "staged", "off", "packaged"):
+                self.values.update(pr_reviewer_mode=mode)
+                for task in (preview, install):
+                    self.assertEqual(enabled and mode in ("staged", "packaged"),
+                                     self.matches(prepare["when"]) and self.matches(task["when"]))
+
+    def test_readiness_waits_for_the_whole_set_of_nonempty_regular_files(self):
+        source = (self.role / "templates/reviewer-secrets-ready.service.j2").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            fields = self.values["pr_reviewer_required_credentials"]
+            files = {field: str(pathlib.Path(tmp) / field) for field in fields}
+            self.values.update(pr_reviewer_credential_files=files)
+            unit = self.render(source)
+            for line in ("Type=oneshot", "TimeoutStartSec=120", "After=openbao-agent.service",
+                         "Wants=openbao-agent.service"):
+                self.assertIn(line, unit.splitlines())
+            self.assertNotIn("RemainAfterExit=yes", unit)
+            # Replace the first sleep with a distinct exit to observe a pending wait.
+            command = unit.split("ExecStart=:", 1)[1].replace("\\\n", " ").replace("sleep 1", "exit 99")
+            argv = shlex.split(command)
+
+            def check(status):
+                self.assertEqual(status, _SUBPROCESS_RUN_AT_IMPORT(argv, timeout=3).returncode)
+
+            for path in files.values():
+                pathlib.Path(path).write_text("fixture")
+            check(0)
+            for field in fields:
+                path = pathlib.Path(files[field])
+                path.unlink()
+                check(99)
+                path.touch()
+                check(99)
+                path.unlink()
+                path.symlink_to(next(p for k, p in files.items() if k != field))
+                check(99)
+                path.unlink()
+                path.write_text("fixture")
+                check(0)
+
+    def test_wheel_task_passes_only_paths_and_release_pins(self):
+        package = self.tasks("tasks/packaged.yml")
+        self.assertNotRegex(json.dumps(package), r"slurp|get_url|lookup\s*\(|b64decode|Authorization|environment")
+        install, = [t for t in package if t.get("ansible.builtin.copy", {}).get("src") == "fetch-wheel.py"]
+        fetch, = [t for t in package if t.get("register") == "pr_reviewer_download"]
+        self.assertLess(package.index(install), package.index(fetch))
+        for task in (install, fetch):
+            self.assertNotIn("delegate_to", task)
+            self.assertTrue(self.matches(task["when"]))
+            with mock.patch.dict(self.values, ansible_check_mode=True):
+                self.assertFalse(self.matches(task["when"]))
+        for host in ("reviewer-1", "reviewer-2"):
+            self.values.update(reviewer_vars(host))
+            self.values["pr_reviewer_venv"] = self.render(self.values["pr_reviewer_venv"])
+            self.values["pr_reviewer_credential_files"]["gitea_pat"] = "/run/test/pat"
+            name = "reviewer-0.2.0-py3-none-any.whl"
+            url = "https://git.chifor.me/cchifor/reviewer/releases/download/v0.2.0/" + name
+            digest = "b99164a7c294deffa59c7a622692ba1a32b31c4ff0decd6df3f9b266384074ee"
+            argv = [self.render(a) for a in fetch["ansible.builtin.command"]["argv"]]
+            self.assertEqual(["/usr/bin/python3", "-I", install["ansible.builtin.copy"]["dest"],
+                              "/run/test/pat", url, digest, f"/opt/reviewer/{digest}/{name}"], argv)
+        for changed in (True, False):
+            self.values[fetch["register"]] = dict(rc=0, stdout=json.dumps(dict(changed=changed)))
+            self.assertEqual(changed, self.matches(fetch["changed_when"]))
+
+    def test_host_download_verifies_before_replace_and_follows_only_one_attachment_hop(self):
+        spec = importlib.util.spec_from_file_location("fetch_wheel", self.role / "files/fetch-wheel.py")
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        url = self.values["pr_reviewer_wheel_url"]
+        payload = b"wheel fixture"
+        token = "fixture-only"
+        with tempfile.TemporaryDirectory() as tmp, mock.patch("os.chown") as chown, \
+                mock.patch("urllib.request.HTTPSHandler.https_open") as send:
+            pat = pathlib.Path(tmp) / "pat"
+            dest = pathlib.Path(tmp) / "reviewer.whl"
+            dest.write_bytes(b"old")
+            args = [str(pat), url, hashlib.sha256(payload).hexdigest(), str(dest)]
+
+            def run(expected_rc):
+                with mock.patch("sys.stdout", io.StringIO()) as out, mock.patch("sys.stderr", io.StringIO()) as err:
+                    self.assertEqual(expected_rc, helper.main(args))
+                self.assertEqual("", err.getvalue())
+                self.assertNotIn(token, out.getvalue())
+                return json.loads(out.getvalue())
+
+            self.assertIn("gitea_pat", run(1)["error"])
+            pat.write_text(token + "\n")
+            args[1] = url.replace("https:", "http:")
+            self.assertIn("HTTPS", run(1)["error"])
+            send.assert_not_called()
+            args[1] = url
+            for status, body, error in ((302, payload, "redirect"), (307, payload, "redirect"),
+                                        (403, b"", "403"), (200, b"login", "SHA-256"), (200, payload, None)):
+                response = io.BytesIO(body)
+                response.status = response.code = status
+                response.headers = {"Location": "https://other.invalid/" + token}
+                send.reset_mock()
+                send.return_value = response
+                result = run(int(bool(error)))
+                send.assert_called_once()
+                request, = send.call_args.args
+                self.assertEqual(url, request.full_url)
+                self.assertEqual("token " + token, request.unredirected_hdrs["Authorization"])
+                self.assertNotIn("Authorization", request.headers)
+                self.assertFalse(request.get_header("User-agent").startswith("Python-urllib"))
+                self.assertEqual({pat, dest}, set(dest.parent.iterdir()))
+                if error:
+                    self.assertIn(error, result["error"])
+                    self.assertEqual(b"old", dest.read_bytes())
+                else:
+                    self.assertEqual({"changed": True}, result)
+                    self.assertEqual(payload, dest.read_bytes())
+                    self.assertEqual(0o644, dest.stat().st_mode & 0o777)
+                    chown.assert_called_once_with(mock.ANY, 0, 0)
+
+            # Exactly one redirect, and only to this Gitea's own attachment store, is followed with the
+            # header re-sent; every other hop fails closed before a second request leaves the host.
+            attachment = "https://git.chifor.me/attachments/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d"
+
+            def answer(status, body=b"", location=None):
+                response = io.BytesIO(body)
+                response.status = response.code = status
+                response.headers = {"Location": location} if location else {}
+                return response
+
+            for location in (attachment, attachment.replace("https://git.chifor.me", "")):
+                dest.write_bytes(b"old")
+                send.reset_mock()
+                send.side_effect = [answer(302, location=location), answer(200, payload)]
+                self.assertEqual({"changed": True}, run(0))
+                self.assertEqual(payload, dest.read_bytes())
+                first, second = (call.args[0] for call in send.call_args_list)
+                self.assertEqual((url, attachment), (first.full_url, second.full_url))
+                for request in (first, second):
+                    self.assertEqual("token " + token, request.unredirected_hdrs["Authorization"])
+                    self.assertNotIn("Authorization", request.headers)
+            for location, calls, error in (
+                    (attachment.replace("https:", "http:"), 1, "outside"),
+                    ("https://evil.invalid/attachments/0a1b2c3d-4e5f-4a6b-8c7d-9e0f1a2b3c4d", 1, "outside"),
+                    ("https://git.chifor.me/cchifor/reviewer/archive/x.whl", 1, "outside"),
+                    (attachment + "?" + token, 1, "outside"),
+                    (None, 1, "outside")):
+                dest.write_bytes(b"old")
+                send.reset_mock()
+                send.side_effect = [answer(302, location=location)]
+                result = run(1)
+                self.assertIn(error, result["error"])
+                self.assertEqual(calls, send.call_count)
+                self.assertEqual(b"old", dest.read_bytes())
+            dest.write_bytes(b"old")
+            send.reset_mock()
+            send.side_effect = [answer(302, location=attachment), answer(302, location=attachment)]
+            self.assertIn("more than once", run(1)["error"])
+            self.assertEqual(2, send.call_count)
+            self.assertEqual(b"old", dest.read_bytes())
+            send.side_effect = None
+            dest.write_bytes(payload)
+
+            pat.unlink()
+            send.reset_mock()
+            self.assertEqual({"changed": False}, run(0))
+            send.assert_not_called()
+            dest.unlink()
+            pat.write_text(token)
+            send.side_effect = ValueError(token)
+            self.assertIn("failed", run(1)["error"])
 
     def test_wheel_only_upgrade_validates_unchanged_toml_with_new_python(self):
         prepare, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
         package = self.tasks("tasks/packaged.yml")
-        validate, = [t for t in package if "-I" in t.get("ansible.builtin.command", {}).get("argv", [])]
+        validate, = [t for t in package if "-c" in t.get("ansible.builtin.command", {}).get("argv", [])]
         self.assertFalse(validate["changed_when"])
         template = (self.role / "templates/config.toml.j2").read_text(encoding="utf-8")
         original = self.render(template)
@@ -5239,7 +5436,7 @@ class ReviewerModeTest(unittest.TestCase):
     def test_interruption_after_preparation_restarts_once_on_retry(self):
         package = self.tasks("tasks/packaged.yml")
         preview, = [t for t in package if t.get("check_mode")]
-        marker, = [t for t in package if "ansible.builtin.copy" in t]
+        marker, = [t for t in package if "content" in t.get("ansible.builtin.copy", {})]
         pending, = [t for t in package if t.get("register") == "pr_reviewer_pending"]
         start, *_, clear = self.activation["block"]
         path = marker["ansible.builtin.copy"]["dest"]
@@ -5289,6 +5486,7 @@ class ReviewerModeTest(unittest.TestCase):
         host = "reviewer-2"
         self.values.update(reviewer_vars(host), inventory_hostname=host, pr_reviewer_enable_openbao=True,
                            pr_reviewer_llm_sudo_user="codexrun", playbook_dir="/controller")
+        self.resolve_codex_login()
         secrets, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "secrets.yml"]
         self.assertTrue(self.matches(secrets["when"]))
         stat, load = self.tasks("tasks/secrets.yml")
@@ -5303,13 +5501,208 @@ class ReviewerModeTest(unittest.TestCase):
         imported, = [t for t in self.tasks("tasks/legacy.yml") if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
         self.assertTrue(self.matches(imported["when"]))
         self.assertIn("openbao", imported["tags"])
-        agent, _, template, *_ = self.tasks("tasks/openbao.yml")
+        guard, preflight, agent, account, directory, template, *_ = self.tasks("tasks/openbao.yml")
+        self.assertFalse(self.matches(guard["when"]))
+        self.assertFalse(self.matches(account["when"]))
+        self.assertFalse(self.matches(preflight["when"]))
+        self.assertTrue(self.matches(directory["when"]))
         self.assertEqual("openbao_agent", agent["ansible.builtin.import_role"]["name"])
         self.assertEqual("role", self.render(agent["vars"]["openbao_agent_role_id"]))
         self.assertEqual("dummy", self.render(agent["vars"]["openbao_agent_secret_id"]))
         self.values.update(self.tasks("../openbao_agent/defaults/main.yml"))
         source = self.role / "templates" / template["ansible.builtin.template"]["src"]
-        self.assertIn('destination = "/home/codexrun/.codex/auth.json"', self.render(source.read_text(encoding="utf-8")))
+        hcl = self.render(source.read_text(encoding="utf-8"))
+        self.assertIn('destination = "/home/codexrun/.codex/auth.json"', hcl)
+        self.assertNotIn("af/data/reviewers/", hcl)
+        self.assertNotIn("/run/reviewer-secrets/", hcl)
+        self.assertEqual("OpenBao agent (reviewer codex credential)",
+                         self.render(agent["vars"]["openbao_agent_unit_description"]))
+        self.values["pr_reviewer_packaged_secrets_from_openbao"] = True
+        self.assertFalse(self.matches(imported["when"]))
+        combined = self.render(source.read_text(encoding="utf-8"))
+        self.assertIn('destination = "/home/codexrun/.codex/auth.json"', combined)
+        self.assertEqual(4, combined.count("template {"))
+        self.assertNotIn("codex-auth.ctmpl", self.render(preflight["ansible.builtin.shell"]))
+
+    def test_first_combined_render_creates_and_keeps_login_owner(self):
+        host = "reviewer-2"
+        self.values.update(self.tasks("../openbao_agent/defaults/main.yml"))
+        self.values.update(reviewer_vars(host), inventory_hostname=host, pr_reviewer_enable_openbao=True,
+                           pr_reviewer_packaged_secrets_from_openbao=True, pr_reviewer_llm_sudo_user="codexrun")
+        self.resolve_codex_login()
+        early, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
+        legacy = self.tasks("tasks/legacy.yml")
+        later, = [t for t in legacy if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
+        retire, = [t for t in legacy if t.get("ansible.builtin.user", {}).get("remove")]
+        self.assertIn("openbao", early["tags"])
+        for mode in ("legacy", "staged", "packaged"):
+            self.values.update(pr_reviewer_mode=mode)
+            self.assertTrue(self.matches(early["when"]))
+            self.assertFalse(self.matches(later["when"]))
+            users, directories, configs = set(), set(), []
+            for task in self.tasks("tasks/openbao.yml"):
+                if not self.matches(task.get("when", [])):
+                    continue
+                if "ansible.builtin.user" in task:
+                    user = task["ansible.builtin.user"]
+                    self.assertTrue(user["create_home"])
+                    self.assertEqual("/home/codexrun", self.render(user["home"]))
+                    users.add(self.render(user["name"]))
+                if "ansible.builtin.file" in task:
+                    directory = task["ansible.builtin.file"]
+                    self.assertIn(self.render(directory["owner"]), users)
+                    directories.add(self.render(directory["path"]))
+                if "ansible.builtin.template" in task:
+                    self.assertIn("/home/codexrun/.codex", directories)
+                    path = self.role / "templates" / task["ansible.builtin.template"]["src"]
+                    configs.append(self.render(path.read_text(encoding="utf-8")))
+            config, = configs
+            self.assertEqual(4, config.count("template {"))
+            self.assertIn("/home/codexrun/.codex/auth.json", config)
+            for path in self.values["pr_reviewer_credential_files"].values():
+                self.assertIn(path, config)
+            if self.matches(self.main[1]["when"]):
+                for item in self.values["pr_reviewer_retired_seat_users"]:
+                    self.values.update(item=item)
+                    if self.matches(retire.get("when", [])):
+                        users.discard(item)
+                self.assertIn("codexrun", users)
+
+    def test_packaged_approle_required_even_with_only_openbao_tag(self):
+        imports = {t["ansible.builtin.import_tasks"]: t for t in self.block if "ansible.builtin.import_tasks" in t}
+        secrets, agent = imports["secrets.yml"], imports["openbao.yml"]
+        self.assertLess(self.block.index(secrets), self.block.index(agent))
+        stat, load = self.tasks("tasks/secrets.yml")
+        guard, _, bootstrap, *_ = self.tasks("tasks/openbao.yml")
+        self.assertIn("ansible.builtin.import_role", bootstrap)
+        for task in (stat, load, agent):
+            self.assertIn("openbao", task["tags"])
+        host = "reviewer-2"
+        self.values.update(inventory_hostname=host, pr_reviewer_packaged_secrets_from_openbao=True)
+        self.values[stat["register"]] = {"stat": {"exists": True}}
+        for mode in ("legacy", "staged", "packaged"):
+            self.values["pr_reviewer_mode"] = mode
+            for task in (secrets, stat, load, agent, guard):
+                self.assertTrue(self.matches(task.get("when", [])), task["name"])
+        valid = dict(role_id="role", secret_id="dummy")
+        gate = guard["ansible.builtin.assert"]["that"]
+        self.assertFalse(self.matches(gate))
+        self.values["reviewbot_openbao_credentials"] = {"reviewer-1": valid}
+        self.assertFalse(self.matches(gate))
+        for field in valid:
+            for bad in (None, "", "  ", 42):
+                self.values["reviewbot_openbao_credentials"][host] = dict(valid, **{field: bad})
+                self.assertFalse(self.matches(gate))
+            self.values["reviewbot_openbao_credentials"][host].pop(field)
+            self.assertFalse(self.matches(gate))
+        self.values["reviewbot_openbao_credentials"][host] = valid
+        self.assertTrue(self.matches(gate))
+
+    def test_openbao_diagnostics_identify_failures_without_values(self):
+        tasks = self.tasks("tasks/openbao.yml")
+        preflight = tasks[1]
+        health = tasks[-1]["block"][0]
+        self.assertNotIn("no_log", health)
+        self.values.update(pr_reviewer_packaged_secrets_from_openbao=True)
+        fields = self.values["pr_reviewer_required_credentials"]
+        with tempfile.TemporaryDirectory() as tmp:
+            root = pathlib.Path(tmp)
+            config = root / "agent.hcl"
+            sink = root / "token"
+            bao = root / "bao"
+            bao.write_text('#!/bin/sh\necho "$BAO_TOKEN" >&2\ncat response\nexit "$STATUS"\n')
+            bao.chmod(0o700)
+            config.write_text("codex-auth.ctmpl")
+            sink.write_text("test-sink")
+            values = dict.fromkeys(fields, "test-credential")
+
+            def run(task, message=None, status=0):
+                script = self.render(task["ansible.builtin.shell"])
+                script = script.replace("/etc/openbao-agent/agent.hcl", str(config))
+                script = script.replace("/run/openbao-agent/token", str(sink))
+                script = script.replace("/usr/local/bin/bao", str(bao)).replace("/run/reviewer-secrets", tmp)
+                script = script.replace("sleep 20", "true")
+                stub = ('systemctl() { case "$*" in *is-active*) echo active;; '
+                        '*Timestamp*) echo now;; *) echo 0;; esac; }\n')
+                result = _SUBPROCESS_RUN_AT_IMPORT(["bash", "-c", stub + script], cwd=tmp,
+                                                   env=dict(PATH="/usr/bin:/bin", STATUS=str(status)),
+                                                   text=True, capture_output=True)
+                self.assertNotRegex(result.stdout + result.stderr, "test-sink|test-credential|Traceback")
+                if message:
+                    self.assertNotEqual(0, result.returncode)
+                    self.assertIn(message, result.stderr)
+                else:
+                    self.assertEqual(0, result.returncode, result.stderr)
+
+            run(preflight, "Codex login")
+            config.write_text("fixture")
+            (root / "response").write_text(json.dumps({"data": {"data": values}}))
+            run(preflight)
+            run(preflight, "read failed for af/data/reviewers/a", status=1)
+            for field in fields:
+                (root / "response").write_text(json.dumps({"data": {"data": dict(values, **{field: " "})}}))
+                run(preflight, "field " + field)
+            (root / "response").write_text("test-credential")
+            run(preflight, "Invalid KV v2")
+            sink.write_text("")
+            run(preflight, "Empty " + str(sink))
+            run(health, "gitea_pat missing")
+            (root / "gitea_pat").touch()
+            run(health, "gitea_pat empty")
+            (root / "gitea_pat").write_text("test-credential")
+            (root / "gitea_pat").chmod(0o644)
+            run(health, "gitea_pat requires mode 0600")
+
+    def test_packaged_openbao_is_opt_in_on_both_hosts_and_precedes_download(self):
+        agent, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
+        legacy, = [t for t in self.tasks("tasks/legacy.yml") if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
+        prepare, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
+        self.assertIn("openbao", agent["tags"])
+        self.assertLess(self.block.index(agent), self.block.index(prepare))
+        tasks = self.tasks("tasks/openbao.yml")
+        guard, preflight, bootstrap, account, directory, config, backup = tasks[:7]
+        self.assertEqual("openbao_agent", bootstrap["ansible.builtin.import_role"]["name"])
+        self.assertNotIn("no_log", preflight)
+        self.assertEqual("openbao-agent.hcl.j2", config["ansible.builtin.template"]["src"])
+        check, discard = tasks[-1]["block"]
+        restart = self.tasks("handlers/main.yml")[-1]
+        source = (self.role / "templates/openbao-agent.hcl.j2").read_text(encoding="utf-8")
+        self.values.update(self.tasks("../openbao_agent/defaults/main.yml"))
+        for host in ("reviewer-1", "reviewer-2"):
+            self.values.update(reviewer_vars(host), inventory_hostname=host)
+            self.resolve_codex_login()
+            self.assertEqual("legacy", self.values["pr_reviewer_mode"])
+            self.assertIs(False, self.values["pr_reviewer_packaged_secrets_from_openbao"])
+            for task in (agent, legacy, prepare, guard, preflight, self.activation):
+                self.assertFalse(self.matches(task["when"]), task["name"])
+            self.assertNotIn("af/data/reviewers/", self.render(source))
+            self.values["pr_reviewer_packaged_secrets_from_openbao"] = True
+            for mode in ("legacy", "staged", "packaged", "off"):
+                self.values["pr_reviewer_mode"] = mode
+                self.assertEqual(mode != "off", self.matches(agent["when"]))
+                self.assertEqual(mode != "off", self.matches(restart["when"]))
+            self.values["pr_reviewer_mode"] = "legacy"
+            for task in (legacy, account, directory, backup, discard):
+                self.assertFalse(self.matches(task["when"]), task["name"])
+            self.assertTrue(self.matches(preflight["when"]))
+            probe = self.render(preflight["ansible.builtin.shell"])
+            self.assertIn("af/data/reviewers/" + host, probe)
+            self.assertIn("codex-auth.ctmpl", probe)
+            health = self.render(check["ansible.builtin.shell"])
+            self.assertNotIn(".codex/", health)
+            self.assertIn("600 root", health)
+            hcl = self.render(source)
+            self.assertNotIn("codex-auth.ctmpl", hcl)
+            templates = hcl.split("template {")[1:]
+            self.assertEqual(3, len(templates))
+            for field in ("gitea_pat", "webhook_secret", "router_key"):
+                dest = "/run/reviewer-secrets/" + field
+                self.assertIn(dest, health)
+                stanza, = [t for t in templates if f'"{dest}"' in t]
+                self.assertIn(f'with secret "af/data/reviewers/{host}"', stanza)
+                self.assertIn("{{ .Data.data." + field + " }}", stanza)
+                for key, value in (("perms", '"0600"'), ("backup", "false"), ("error_on_missing_key", "true")):
+                    self.assertRegex(stanza, rf"{key}\s*= {value}")
 
     def test_estate_templates_on_both_hosts(self):
         import tomllib
@@ -5324,7 +5717,10 @@ class ReviewerModeTest(unittest.TestCase):
             self.assertEqual("legacy", self.values["pr_reviewer_mode"])
             self.values["pr_reviewer_venv"] = self.render(self.values["pr_reviewer_venv"])
             files = self.values["pr_reviewer_credential_files"]
-            files["router_key"] = self.render(files["router_key"])
+            self.assertEqual({key: "/run/reviewer-secrets/" + key
+                              for key in ("gitea_pat", "webhook_secret", "router_key")}, files)
+            self.assertEqual(("/etc/reviewbot/pat", "/etc/reviewbot/webhook-secret", "/etc/reviewbot/router-key"),
+                             (old["pat_file"], old["webhook_secret_file"], old["llm_seats"][0]["key_file"]))
             for mode in ("legacy", "staged", "packaged"):
                 self.values["pr_reviewer_mode"] = mode
                 if mode in ("legacy", "staged"):
@@ -5354,11 +5750,11 @@ class ReviewerModeTest(unittest.TestCase):
                 unit = template("reviewer.service")
                 self.assertIn("ExecStart=/opt/reviewer/" + "a" * 64 + "/bin/reviewer serve --workers 1", unit)
                 self.assertIn("Conflicts=reviewbot.service", unit)
-                for target, source in ((forge["token_file"], old["pat_file"]),
-                                       (forge["webhook_secret_file"], old["webhook_secret_file"]),
-                                       (seat["key_file"], router["key_file"])):
-                    self.assertTrue(target.startswith("/run/credentials/reviewer.service/"))
-                    self.assertIn(f"LoadCredential={pathlib.Path(target).name}:{source}", unit)
+                for name, target in (("gitea_pat", forge["token_file"]),
+                                     ("webhook_secret", forge["webhook_secret_file"]),
+                                     ("router_key", seat["key_file"])):
+                    self.assertEqual("/run/credentials/reviewer.service/" + name, target)
+                    self.assertIn(f"LoadCredential={name}:{files[name]}", unit)
 
 
 class ReviewerRoutingTest(unittest.TestCase):

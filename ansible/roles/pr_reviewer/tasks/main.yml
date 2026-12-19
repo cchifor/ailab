@@ -70,7 +70,8 @@
     - name: Require a pinned reviewer wheel before changing either service
       ansible.builtin.assert:
         that:
-          - pr_reviewer_wheel_url is match('^https://[a-zA-Z0-9.:-]+/(?:[a-zA-Z0-9_+.%~-]+/)*reviewer-[a-zA-Z0-9_.+-]+[.]whl$')
+          # Only send the bot PAT to the private reviewer release endpoint.
+          - pr_reviewer_wheel_url is match('^https://git[.]chifor[.]me/cchifor/reviewer/releases/download/[a-zA-Z0-9_.+-]+/reviewer-[a-zA-Z0-9_.+-]+[.]whl$')
           - pr_reviewer_wheel_sha256 is match('^[a-f0-9]{64}$')
         fail_msg: Set pr_reviewer_wheel_url and pr_reviewer_wheel_sha256 to the reviewed release.
       when: pr_reviewer_mode in ['staged', 'packaged']
@@ -109,6 +110,15 @@
       when:
         - pr_reviewer_mode == 'packaged'
         - not ansible_check_mode
+
+    # Bootstrap while legacy still owns reviews. On later converges /run must be
+    # populated before the wheel fetch, even if reviewbot is no longer installed.
+    - name: Render packaged credentials with the host's OpenBao agent
+      ansible.builtin.import_tasks: openbao.yml
+      when:
+        - pr_reviewer_mode != 'off'
+        - pr_reviewer_packaged_secrets_from_openbao | bool
+      tags: [openbao]
 
     - name: Prepare the packaged reviewer without starting it
       ansible.builtin.import_tasks: packaged.yml
