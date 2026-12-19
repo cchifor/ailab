@@ -11,8 +11,8 @@ Type=simple
 User=reviewer
 Group=reviewer
 Environment=REVIEWER_CONFIG=/etc/reviewer/config.toml
-{% for name, path in pr_reviewer_credential_files.items() %}
-LoadCredential={{ name }}:{{ path }}
+{% for name in pr_reviewer_required_credentials %}
+LoadCredential={{ name }}:{{ pr_reviewer_credential_files[name] }}
 {% endfor %}
 ExecStart={{ pr_reviewer_venv }}/bin/reviewer serve --workers 1
 KillSignal=SIGTERM

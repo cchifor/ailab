@@ -4812,6 +4812,9 @@ class ReviewerModeTest(unittest.TestCase):
         self.env.tests["match"] = lambda value, pattern: re.match(pattern, value) is not None
         self.main = self.tasks("tasks/main.yml")
         self.block = self.main[0]["block"]
+        self.activation = self.main[-1]
+        (self.mode, self.fleet, self.rollback, self.mixed, self.pins, self.seat, self.ingress) = [
+            t for t in self.block if "ansible.builtin.assert" in t]
         self.values = dict(reviewer_vars("reviewer-1"), **self.main[0]["vars"],
                            ansible_check_mode=False, groups={}, hostvars={}, ansible_play_batch=[],
                            inventory_hostname="a", ansible_managed="managed",
@@ -4833,7 +4836,8 @@ class ReviewerModeTest(unittest.TestCase):
         # as if everything changed, so a restart can't sneak past a gated start.
         for task in tasks:
             if "block" in task:
-                yield from self.actions(task["block"])
+                if self.matches(task.get("when", [])):
+                    yield from self.actions(task["block"])
             elif "ansible.builtin.import_tasks" in task:
                 if self.matches(task.get("when", [])):
                     yield from self.actions(self.tasks("tasks/" + task["ansible.builtin.import_tasks"]))
@@ -4879,11 +4883,13 @@ class ReviewerModeTest(unittest.TestCase):
         self.assertEqual((new, True, "started"), list(self.actions(tasks))[-1])
 
     def test_refuse_unknown_modes_missing_pins_mixed_units_and_failed_stop(self):
-        mode, pins, _, _, mixed = self.gates()
+        mode = self.mode["ansible.builtin.assert"]["that"]
+        pins = self.pins["ansible.builtin.assert"]["that"]
+        mixed = self.mixed["ansible.builtin.assert"]["that"]
         self.assertTrue(self.matches(mode))
         self.values["pr_reviewer_mode"] = "typo"
         self.assertFalse(self.matches(mode))
-        pin_gate = self.block[1]["when"]
+        pin_gate = self.pins["when"]
         for selection in ("legacy", "off"):
             self.values["pr_reviewer_mode"] = selection
             self.assertFalse(self.matches(pin_gate))
@@ -4912,16 +4918,40 @@ class ReviewerModeTest(unittest.TestCase):
         peer["ActiveState"] = "active"
         self.assertTrue(self.matches(self.block[-1]["failed_when"]))
 
-    def gates(self):
-        return [t["ansible.builtin.assert"]["that"] for t in self.block if "ansible.builtin.assert" in t]
+    def passes_switch_checks(self):
+        for task in (self.fleet, self.rollback, self.mixed):
+            if not self.matches(task.get("when", [])):
+                continue
+            for name, expr in task.get("vars", {}).items():
+                self.values[name] = self.env.compile_expression(expr.strip()[2:-2])(self.values)
+            if not self.matches(task["ansible.builtin.assert"]["that"]):
+                return False
+        return True
+
+    def test_fleet_requires_exact_inventory_and_both_hosts_in_batch(self):
+        hosts = ["reviewer-1", "reviewer-2"]
+        self.assertEqual(hosts, self.values["pr_reviewer_expected_hosts"])
+        self.values.update(inventory_hostname=hosts[0], ansible_play_batch=hosts,
+                           pr_reviewer_units={"results": []})
+        for mode in ("off", "packaged"):
+            self.values.update(pr_reviewer_mode=mode)
+            for group in (None, [], hosts[:1], hosts + ["extra"], ["reviewer-1", "other"]):
+                with self.subTest(mode=mode, group=group):
+                    self.values.update(groups={} if group is None else {"reviewers": group})
+                    self.assertFalse(self.passes_switch_checks())
+            self.values.update(groups={"reviewers": hosts[::-1]})
+            self.assertTrue(self.passes_switch_checks())
+            with mock.patch.dict(self.values, ansible_play_batch=hosts[:1]):
+                self.assertFalse(self.passes_switch_checks())
 
     def test_partial_batch_after_staging_and_dev_worker_opt_in(self):
-        mode, *_, mixed = self.gates()
+        mode = self.mode["ansible.builtin.assert"]["that"]
         inactive = dict(LoadState="loaded", UnitFileState="disabled", ActiveState="inactive")
         legacy = dict(inactive, UnitFileState="enabled", ActiveState="active")
         self.values.update(groups={"reviewers": ["a", "b"]}, ansible_play_batch=["a"],
                            hostvars={"a": {}, "b": {}},
-                           pr_reviewer_units={"results": [{"status": legacy}, {"status": inactive}]})
+                           pr_reviewer_units={"results": [{"item": "reviewbot.service", "status": legacy},
+                                                          {"item": "reviewer.service", "status": inactive}]})
         for selection in ("legacy", "staged", "off", "packaged"):
             for host in self.values["hostvars"].values():
                 host["pr_reviewer_mode"] = selection
@@ -4929,9 +4959,30 @@ class ReviewerModeTest(unittest.TestCase):
             self.assertTrue(self.matches(mode))
             fleet = selection in ("off", "packaged")
             self.assertEqual(fleet, self.render(self.main[0]["any_errors_fatal"]) == "True")
-            self.assertEqual(not fleet, self.matches(mixed))
+            self.assertEqual(not fleet, self.passes_switch_checks())
         self.values.update(inventory_hostname="worker", ansible_play_batch=["worker"], pr_reviewer_mode="legacy")
-        self.assertTrue(self.matches(mode + mixed))
+        self.assertTrue(self.matches(mode) and self.passes_switch_checks())
+
+    def test_leaving_packaged_requires_off_even_without_limit(self):
+        hosts = ["reviewer-1", "reviewer-2"]
+        stopped = dict(LoadState="loaded", UnitFileState="disabled", ActiveState="inactive")
+        status = dict(stopped)
+        self.values.update(inventory_hostname=hosts[0], groups={"reviewers": hosts},
+                           pr_reviewer_units={"results": [{"item": "reviewbot.service", "status": stopped},
+                                                          {"item": "reviewer.service", "status": status}]})
+        self.assertTrue(self.rollback["any_errors_fatal"])
+        for enabled, active in (("enabled", "inactive"), ("disabled", "active"), ("enabled-runtime", "failed")):
+            status.update(UnitFileState=enabled, ActiveState=active)
+            for batch in (hosts[:1], hosts):
+                self.values.update(ansible_play_batch=batch)
+                for mode in ("legacy", "staged", "off"):
+                    with self.subTest(batch=batch, mode=mode, enabled=enabled, active=active):
+                        self.values.update(pr_reviewer_mode=mode)
+                        self.assertEqual(mode == "off" and batch == hosts, self.passes_switch_checks())
+        status.update(stopped)
+        for mode in ("legacy", "staged"):
+            self.values.update(pr_reviewer_mode=mode)
+            self.assertTrue(self.passes_switch_checks())
 
     def test_rollback_from_failed_packaged_unit_requires_disablement(self):
         failed = dict(LoadState="loaded", ActiveState="failed", UnitFileState="enabled")
@@ -4945,11 +4996,12 @@ class ReviewerModeTest(unittest.TestCase):
         failed["UnitFileState"] = "disabled"
         self.assertFalse(self.matches(verify))
         self.values.update(pr_reviewer_mode="legacy")
+        self.assertTrue(self.passes_switch_checks())
         self.assertEqual([("reviewer.service", False, "stopped"), ("reviewbot.service", True, "started")],
                          [a for a in self.actions(self.main) if isinstance(a, tuple)])
 
     def test_seat_shape_and_reservations(self):
-        gate = self.block[2]
+        gate = self.seat
         self.assertFalse(self.matches(gate["when"]))
         seat, = self.values["pr_reviewer_llm_seats"]
         for mode in ("staged", "packaged"):
@@ -4965,7 +5017,7 @@ class ReviewerModeTest(unittest.TestCase):
                 self.assertFalse(self.matches(conditions))
 
     def test_packaged_requires_ingress_and_exact_active_hook_before_stop(self):
-        gate = self.block[3]
+        gate = self.ingress
         self.assertFalse(self.matches(gate["when"]))
         self.values.update(pr_reviewer_mode="packaged", pr_reviewer_assert_hook_config=False)
         self.assertTrue(self.matches(gate["when"]))
@@ -4991,6 +5043,35 @@ class ReviewerModeTest(unittest.TestCase):
                 self.values[name] = self.env.compile_expression(expr.strip()[2:-2])(self.values)
             self.assertEqual(entry == hook, self.matches(subscribed["ansible.builtin.assert"]["that"]))
 
+    def test_packaged_credentials_must_be_complete_nonempty_regular_files_before_stop(self):
+        prepare, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
+        stop, = [t for t in self.block if t.get("ansible.builtin.systemd_service", {}).get("state") == "stopped"]
+        self.assertLess(self.block.index(prepare), self.block.index(stop))
+        names, check = self.tasks("tasks/packaged.yml")[:2]
+        required = {"gitea_pat", "webhook_secret", "router_key"}
+        files = {key: "/run/test/" + key for key in required}
+        self.values.update(pr_reviewer_mode="packaged", pr_reviewer_credential_files=files)
+        self.assertTrue(self.matches(prepare["when"]) and self.matches(check["when"]))
+        gate = names["ansible.builtin.assert"]["that"]
+        self.assertTrue(self.matches(gate))
+        self.assertEqual(required, set(self.env.compile_expression(check["loop"][2:-2])(self.values)))
+        unit = (self.role / "templates/reviewer.service.j2").read_text(encoding="utf-8")
+        for key in required:
+            with self.subTest(key=key):
+                self.values["item"] = key
+                self.assertEqual(files[key], self.render(check["ansible.builtin.stat"]["path"]))
+                self.assertIn(f"LoadCredential={key}:{files[key]}\n", self.render(unit))
+                partial = {k: v for k, v in files.items() if k != key}
+                with mock.patch.dict(self.values, pr_reviewer_credential_files=partial):
+                    self.assertFalse(self.matches(gate))
+        for stat in (dict(exists=False), dict(isreg=False, size=4096), dict(isreg=True, size=0)):
+            self.values[check["register"]] = {"stat": stat}
+            self.assertTrue(self.matches(check["failed_when"]))
+        self.values[check["register"]] = {"stat": dict(isreg=True, size=1)}
+        self.assertFalse(self.matches(check["failed_when"]))
+        self.values.update(pr_reviewer_mode="staged")
+        self.assertFalse(self.matches(check["when"]))
+
     def test_wheel_only_upgrade_validates_unchanged_toml_with_new_python(self):
         prepare, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
         package = self.tasks("tasks/packaged.yml")
@@ -5013,7 +5094,7 @@ class ReviewerModeTest(unittest.TestCase):
         preview, = [t for t in package if t.get("check_mode")]
         marker, = [t for t in package if "ansible.builtin.copy" in t]
         pending, = [t for t in package if t.get("register") == "pr_reviewer_pending"]
-        start, clear = self.main[-2:]
+        start, *_, clear = self.activation["block"]
         path = marker["ansible.builtin.copy"]["dest"]
         self.assertEqual(path, pending["ansible.builtin.stat"]["path"])
         self.assertEqual(path, clear["ansible.builtin.file"]["path"])
@@ -5031,10 +5112,31 @@ class ReviewerModeTest(unittest.TestCase):
         self.assertFalse(self.matches(marker["when"]))
         for expected in ("restarted", "started"):
             self.values[pending["register"]] = {"stat": {"exists": exists}}
-            self.assertTrue(self.matches(pending["when"]) and self.matches(start["when"]))
+            self.assertTrue(self.matches(pending["when"]) and self.matches(self.activation["when"]))
             self.assertEqual(expected, self.render(start["ansible.builtin.systemd_service"]["state"]))
             if self.matches(clear["when"]):
                 exists = False
+
+    def test_crash_on_start_fails_fleet_before_clearing_pending_restart(self):
+        self.values.update(pr_reviewer_mode="packaged", pr_reviewer_pending={"stat": {"exists": True}})
+        self.assertTrue(self.activation["any_errors_fatal"])
+        self.assertTrue(self.matches(self.activation["when"]))
+        start, listen, settle, verify, clear = self.activation["block"]
+        self.assertEqual("restarted", self.render(start["ansible.builtin.systemd_service"]["state"]))
+        probe = listen["ansible.builtin.wait_for"]
+        self.assertEqual(("127.0.0.1", 8478), (probe["host"], probe["port"]))
+        self.assertTrue(0 < probe["timeout"] <= 60)
+        self.assertTrue(0 < settle["ansible.builtin.wait_for"]["timeout"] < 10)
+        self.assertEqual("reviewer.service", verify["ansible.builtin.systemd_service"]["name"])
+        # Type=simple can return success, bind briefly, then enter auto-restart.
+        for state in ("failed", "activating", "inactive", "active"):
+            self.values[verify["register"]] = {"status": {"ActiveState": state}}
+            self.assertEqual(state != "active", self.matches(verify["failed_when"]))
+        retry, abort = self.activation["rescue"]
+        self.assertEqual(clear["ansible.builtin.file"]["path"], retry["ansible.builtin.copy"]["dest"])
+        self.assertIn("ansible.builtin.fail", abort)
+        self.values.update(ansible_check_mode=True)
+        self.assertFalse(self.matches(self.activation["when"]))
 
     def test_openbao_tag_loads_approle_and_renders_the_imported_agent(self):
         host = "reviewer-2"

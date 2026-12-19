@@ -787,10 +787,17 @@ seat with `router_url`, `route` and a nonempty `models` map. Never start a secon
 as a test. The next scheduled run uses the settings on main. Keep persistent pins and
 mode together in the owner-reviewed `group_vars/reviewers.yml`.
 
-Legacy and staged can converge one host at a time. Both `off` and `packaged` require
-every reviewer in the same batch. After an interrupted upgrade, rerun the play with
-the intended settings. Leave `/etc/reviewer/restart-pending` in place. It persists
-through staging and clears when systemd successfully activates the packaged service.
+Legacy and staged can converge one host at a time while the packaged unit is stopped
+and disabled or absent. For `off` and `packaged`, the inventory group `reviewers` must
+match `pr_reviewer_expected_hosts` exactly. Run both reviewer-1 and reviewer-2 in the
+same batch without `--limit`. Check that both hosts appear in the recap.
+
+After starting or restarting each packaged unit, the role waits up to 30 seconds for
+TCP connections to `127.0.0.1:8478`, waits another three seconds and checks that systemd
+still reports `active`. Both hosts must pass before the role clears
+`/etc/reviewer/restart-pending`. On failure, legacy stays stopped. Check
+`journalctl -u reviewer.service` on both hosts, fix the cause and rerun the play with
+the intended settings. Leave the marker in place through staging, failures and retries.
 
 **Keep production on legacy or staged.** Packaged mode reserves `cchifor/forge` and stops
 its legacy worker. It cannot provide Forge chunk reviews. Before a separate owner-approved
@@ -798,8 +805,10 @@ handoff, provision the per-host OpenBao files in place of the reviewbot paths in
 `pr_reviewer_credential_files`, verify both identities and the v2 policy on
 `chifor/reviewer-coord` main (owner `chifor`, automerge off), and reconcile outstanding work.
 The private `pr_reviewer_coord_repo` stays outside org automation. Every entry in
-`pr_reviewer_reserved_repos` must also appear in `pr_reviewer_repos`. Systemd reads the
-credential files on service start. Restart after rotation.
+`pr_reviewer_reserved_repos` must also appear in `pr_reviewer_repos`. Both staged and
+packaged require paths for `gitea_pat`, `webhook_secret` and `router_key`. Before stopping
+legacy, packaged mode checks that each source is a nonempty regular file. Systemd reads
+the files on service start. Restart after rotation.
 
 **Webhook prerequisite for packaged mode**
 
@@ -814,8 +823,14 @@ apply. Verify signed delivery after activation.
 
 **Roll back staging** with `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=legacy`
 and repeat the status check. Restore legacy in the scheduled inventory too. Installed files
-stay in place. If packaged ever ran, suspend scheduled convergence, freeze hooks, drain
-both hosts and converge `off` first. A disabled unit in `failed` state counts as stopped.
+stay in place.
+
+**Roll back packaged** through `off` first. If either targeted packaged unit is enabled
+or running, the role refuses both `legacy` and `staged`, even in a full batch. Suspend
+scheduled convergence, freeze hooks, drain both hosts and run
+`ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off`. Confirm both
+services are stopped and disabled on both hosts before restoring the legacy inventory
+and running the legacy command above. A disabled unit in `failed` state counts as stopped.
 If both units are enabled the role refuses the mixed state. Stop and disable both
 manually after draining. Reconcile pending publications and merge results with the
 legacy queues before restoring legacy service and hooks.

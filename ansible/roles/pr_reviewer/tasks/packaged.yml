@@ -1,9 +1,22 @@
 ---
-- name: Check packaged reviewer credential sources before switching
-  ansible.builtin.command:
-    argv: [test, -s, "{{ item }}"]
-  loop: "{{ pr_reviewer_credential_files.values() | list }}"
-  changed_when: false
+- name: Require a credential path for every file referenced by the packaged configuration
+  ansible.builtin.assert:
+    that:
+      - pr_reviewer_credential_files is mapping
+      - pr_reviewer_required_credentials | difference(pr_reviewer_credential_files | list) | length == 0
+    fail_msg: Supply gitea_pat, webhook_secret and router_key in pr_reviewer_credential_files.
+
+- name: Require nonempty regular credential files before switching
+  ansible.builtin.stat:
+    path: "{{ pr_reviewer_credential_files[item] }}"
+    get_checksum: false
+    get_mime: false
+    get_attributes: false
+  loop: "{{ pr_reviewer_required_credentials }}"
+  register: pr_reviewer_credential
+  failed_when: >-
+    not (pr_reviewer_credential.stat.isreg | default(false)) or
+    pr_reviewer_credential.stat.size == 0
   when: pr_reviewer_mode == 'packaged'
 
 - name: Install packaged reviewer prerequisites

@@ -4,6 +4,9 @@
 - name: Select a single publisher
   any_errors_fatal: "{{ pr_reviewer_mode in ['off', 'packaged'] }}"
   vars:
+    # Keep these independent of inventory membership and credential path overrides.
+    pr_reviewer_expected_hosts: [reviewer-1, reviewer-2]
+    pr_reviewer_required_credentials: [gitea_pat, webhook_secret, router_key]
     pr_reviewer_stop_units:
       legacy: [reviewer.service]
       staged: [reviewer.service]
@@ -21,6 +24,48 @@
             | reject('equalto', pr_reviewer_mode) | list | length == 0
         fail_msg: Choose the same reviewer mode on both hosts (legacy, staged, "off" or packaged).
       tags: [seats, openbao]
+
+    # Check for rollback before per-host staging prerequisites can drop a
+    # packaged host from the batch and leave its peer free to start reviewbot.
+    # No state or enablement request. systemd_service returns systemctl show
+    # properties even on a fresh VM where LoadState is not-found.
+    - name: Inspect both reviewer units
+      ansible.builtin.systemd_service:
+        name: "{{ item }}"
+        daemon_reload: false
+      loop: [reviewbot.service, reviewer.service]
+      register: pr_reviewer_units
+
+    - name: Require the expected reviewer fleet in inventory and in this batch
+      ansible.builtin.assert:
+        that:
+          - groups.get('reviewers', []) | sort == pr_reviewer_expected_hosts | sort
+          - pr_reviewer_expected_hosts | difference(ansible_play_batch) | length == 0
+          - inventory_hostname in pr_reviewer_expected_hosts
+        fail_msg: Check the reviewers group and converge reviewer-1 and reviewer-2 together.
+      when: pr_reviewer_mode in ['off', 'packaged']
+
+    # A refusal on one host must also prevent the peer from starting reviewbot.
+    - name: Require off before returning from packaged to legacy or staged
+      any_errors_fatal: true
+      vars:
+        pr_reviewer_packaged_status: >-
+          {{ (pr_reviewer_units.results | selectattr('item', 'equalto', 'reviewer.service') | first).status }}
+      ansible.builtin.assert:
+        that:
+          - pr_reviewer_packaged_status.UnitFileState | default('') is not match('^enabled')
+          - pr_reviewer_packaged_status.ActiveState in ['inactive', 'failed']
+        fail_msg: Drain both reviewers and converge "off" on the full fleet before restoring reviewbot.
+      when: pr_reviewer_mode in ['legacy', 'staged']
+
+    - name: Refuse mixed publishers
+      ansible.builtin.assert:
+        that:
+          - >-
+            pr_reviewer_units.results | map(attribute='status.UnitFileState', default='')
+            | select('match', '^enabled') | list | length < 2
+          - pr_reviewer_units.results | selectattr('status.ActiveState', 'equalto', 'active') | list | length < 2
+        fail_msg: Check both reviewer units and converge the reviewer hosts together.
 
     - name: Require a pinned reviewer wheel before changing either service
       ansible.builtin.assert:
@@ -54,27 +99,6 @@
           Prove the TLS proxy to 127.0.0.1:8478 on each host, then set pr_reviewer_packaged_ingress_ready
           and the per-host pr_reviewer_packaged_webhook_url (https://<host>/webhook/gitea).
       when: pr_reviewer_mode == 'packaged'
-
-    # No state or enablement request. systemd_service returns systemctl show
-    # properties even on a fresh VM where LoadState is not-found.
-    - name: Inspect both reviewer units
-      ansible.builtin.systemd_service:
-        name: "{{ item }}"
-        daemon_reload: false
-      loop: [reviewbot.service, reviewer.service]
-      register: pr_reviewer_units
-
-    - name: Refuse mixed publishers and partial switches
-      ansible.builtin.assert:
-        that:
-          - >-
-            pr_reviewer_units.results | map(attribute='status.UnitFileState', default='')
-            | select('match', '^enabled') | list | length < 2
-          - pr_reviewer_units.results | selectattr('status.ActiveState', 'equalto', 'active') | list | length < 2
-          - >-
-            pr_reviewer_mode not in ['off', 'packaged']
-            or groups.get('reviewers', []) | difference(ansible_play_batch) | length == 0
-        fail_msg: Check both reviewer units and converge the reviewer hosts together.
 
     - name: Load controller secrets for legacy, OpenBao and the org hook checks
       ansible.builtin.import_tasks: secrets.yml
@@ -120,22 +144,52 @@
   ansible.builtin.import_tasks: legacy.yml
   when: pr_reviewer_mode in ['legacy', 'staged']
 
-- name: Enable and start the packaged reviewer
-  ansible.builtin.systemd_service:
-    name: reviewer.service
-    enabled: true
-    state: >-
-      {{ 'restarted' if pr_reviewer_pending.stat.exists else 'started' }}
-    daemon_reload: true
+- name: Activate and verify the packaged reviewer on both hosts
+  any_errors_fatal: true
   when:
     - not ansible_check_mode
     - pr_reviewer_mode == 'packaged'
+  block:
+    - name: Enable and start the packaged reviewer
+      ansible.builtin.systemd_service:
+        name: reviewer.service
+        enabled: true
+        state: >-
+          {{ 'restarted' if pr_reviewer_pending.stat.exists else 'started' }}
+        daemon_reload: true
 
-- name: Clear the pending restart only after successful activation
-  ansible.builtin.file:
-    path: /etc/reviewer/restart-pending
-    state: absent
-  when:
-    - not ansible_check_mode
-    - pr_reviewer_mode == 'packaged'
-    - pr_reviewer_pending.stat.exists
+    - name: Wait for the packaged reviewer listener
+      ansible.builtin.wait_for:
+        host: 127.0.0.1
+        port: 8478
+        timeout: 30
+
+    - name: Allow early startup failures to surface
+      ansible.builtin.wait_for:
+        timeout: 3
+
+    - name: Verify the packaged reviewer is still active
+      ansible.builtin.systemd_service:
+        name: reviewer.service
+        daemon_reload: false
+      register: pr_reviewer_started
+      failed_when: pr_reviewer_started.status.ActiveState != 'active'
+
+    - name: Clear the pending restart only after successful activation
+      ansible.builtin.file:
+        path: /etc/reviewer/restart-pending
+        state: absent
+      when: pr_reviewer_pending.stat.exists
+  rescue:
+    # An unchanged converge can also discover a broken service with no marker.
+    - name: Require a restart on the next packaged converge
+      ansible.builtin.copy:
+        content: "pending\n"
+        dest: /etc/reviewer/restart-pending
+        owner: root
+        group: root
+        mode: "0600"
+
+    - name: Abort the cutover if either reviewer failed activation
+      ansible.builtin.fail:
+        msg: Check reviewer.service and its loopback listener on both hosts before retrying.
