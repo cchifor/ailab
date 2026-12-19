@@ -219,3 +219,17 @@ collector. The hub now exports 126 samples including all histogram buckets, with
 a tested ceiling of 160 under the 200-sample limit. A successful application
 database/artifact restore metric excludes independent budget ledger and candidate
 journal recovery; each needs separate operator recovery evidence.
+
+## A durable session whose final capture is unconfirmed
+
+`RelayDurableSessionFinalUnconfirmed` fires while `relay_control_cluster_sessions_final_unconfirmed` is above
+zero: a durable session's final suspend capture could not be confirmed. By the owner's decision (relay #987), such
+a session is still deleted when its grace period ends. The hub records one Activity event,
+`cluster.session.final-unconfirmed`, with the session, its deletion time and a reason (`cutoff_passed`,
+`lease_lost`, `no_cutoff` or `marked_earlier`). `relay_control_cluster_sessions_final_unconfirmed_next_delete_seconds`
+is the time to the earliest deletion, and 0 when none is pending or it is overdue. Read it together with the count.
+
+Before the deletion time, inspect or export any retained checkpoints the session's owner needs. The alert is the
+signal the owner asked for, not a fault: nothing needs repairing, and it clears when the session is deleted or
+recovered. Both metrics need Relay v0.25.5 or later. The schema alert counts them, so this rule set must not be
+applied before v0.25.5 is rolled.
