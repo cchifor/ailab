@@ -539,6 +539,25 @@ under `reviewbot_openbao_credentials.<hostname>.{role_id,secret_id}`; then set
 > rm -f "$MINT/reviewbot.plain.yaml"
 > git diff -- ansible/secrets/reviewbot.sops.yaml     # ONLY ENC[...] lines may appear
 > ```
+>
+> A fresh encrypt draws a new data key, so EVERY leaf's ciphertext changes and a reviewer cannot tell
+> from the diff that the existing values survived. Compare the decrypted values of main's copy and
+> the new file key by key (names only, nothing is written to disk) and paste the result into the PR
+> DESCRIPTION (the review bots read the description, not later comments).
+> Every existing key must read `MATCH`, and only the new block may read `ADDED`:
+>
+> ```bash
+> python3 - <<'EOF'
+> import subprocess, yaml
+> dec = lambda b: yaml.safe_load(subprocess.run(["sops", "decrypt", "--input-type", "yaml", "--output-type", "yaml",
+>                                                "/dev/stdin"], input=b, check=True, capture_output=True).stdout)
+> old = dec(subprocess.run(["git", "show", "gitea/main:ansible/secrets/reviewbot.sops.yaml"],  # your forge remote
+>                          check=True, capture_output=True).stdout)
+> new = dec(open("ansible/secrets/reviewbot.sops.yaml", "rb").read())
+> for k in sorted(set(old) | set(new)):
+>     print(k, "ADDED" if k not in old else "REMOVED" if k not in new else "MATCH" if old[k] == new[k] else "CHANGED")
+> EOF
+> ```
 
 ```bash
 for n in 1 2 3 4 5 6; do
