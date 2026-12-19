@@ -26,7 +26,8 @@ RECOVER (any machine with the age tool v1.1 or newer, https://age-encryption.org
 WHAT THE BUNDLE HOLDS
   - files/kubernetes/infra/_out/age.agekey: the SOPS age key. It decrypts every *.sops.yaml in the ailab repo
     (GitHub mirror github.com/cchifor/ailab), including the Talos secrets bundle and the OpenBao estate seeds.
-  - kubeconfig, talosconfig, the OpenTofu state and tfvars of every local module, .env, the workstation SSH key.
+  - talosconfig (regenerate the admin kubeconfig with `talosctl kubeconfig`), the live talos-backup age key (it decrypts
+    the etcd snapshots), the OpenTofu state and tfvars of every local module, .env, the workstation SSH key.
   - cluster/secrets.json: the OpenBao unseal key and root token, and the Velero repository password (plain text).
   - cluster/openbao-raft-<time>.snap: an OpenBao raft snapshot (restore: docs/runbooks/openbao-recovery.md).
 

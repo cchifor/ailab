@@ -2,14 +2,16 @@
 import gzip, hashlib, io, json, sys, tarfile, zlib
 
 # Members every tier-0 bundle MUST hold: the live tofu modules' state and tfvars, the keys, and the cluster Secrets.
+# The admin@ai kubeconfig is deliberately NOT a member (ADR 0021 s5: reproducible with `talosctl kubeconfig` from the
+# escrowed talosconfig, so a standing copy adds no recoverability). mk-bundle.py skips it; see EXCLUDE.
 # A missing or empty one fails both the build and the verification. kubernetes/infra/reviewers is not listed: the
 # reviewer VMs are out of band (CLAUDE.md inventory) and that module has no live state in the main checkout.
 _MODULES = ("kubernetes/infra", "kubernetes/infra/agent-nodes", "kubernetes/infra/cloudflare",
             "kubernetes/infra/dev-workers", "kubernetes/infra/registry-lxc", "kubernetes/infra/runners", "tofu")
 REQUIRED = [
     "files/kubernetes/infra/_out/age.agekey",
-    "files/kubernetes/infra/_out/kubeconfig",
     "files/kubernetes/infra/_out/talosconfig",
+    "files/kubernetes/infra/_out/talos-backup-age.key",  # tier C: decrypts the etcd snapshots (ADR 0021 s5)
     *(f"files/{m}/terraform.tfstate" for m in _MODULES),
     *(f"files/{m}/terraform.tfvars" for m in _MODULES),
     "files/kubernetes/infra/agent-nodes/relay-workers.auto.tfvars",
@@ -23,6 +25,8 @@ SECRETS = {
     "openbao/openbao-breakglass-token": ("root_token",),
     "velero/velero-repo-credentials": ("repository-password",),
 }
+# _out files never bundled, by exact name.
+EXCLUDE = {"kubeconfig"}
 SNAP_MEMBERS = {"meta.json", "state.bin", "SHA256SUMS", "SHA256SUMS.sealed"}
 SNAP_SUMMED = {"meta.json", "state.bin"}
 

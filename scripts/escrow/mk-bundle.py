@@ -11,7 +11,7 @@ import hashlib, io, json, os, subprocess, sys, tarfile, time
 sys.path.insert(0, "/tools")
 import pyrage  # noqa: E402
 from pyrage import x25519  # noqa: E402
-from escrow_common import REQUIRED, SECRETS, check_snapshot, check_secrets_json, fail  # noqa: E402
+from escrow_common import EXCLUDE, REQUIRED, SECRETS, check_snapshot, check_secrets_json, fail  # noqa: E402
 
 os.umask(0o077)
 TS = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
@@ -48,7 +48,7 @@ SKIP = (".exe", ".tfplan", ".snap", ".dump", ".log", ".csv", ".plan.txt", ".appl
 SKIP_PREFIX = ("qnap-", "protection-", "platform-main-protection-", "kubelet-patch", "bringup-runner", "env-pool-retired")
 for n in sorted(os.listdir(outd)):
     p = f"{outd}/{n}"
-    if (os.path.isfile(p) and not n.endswith(SKIP) and not n.startswith(SKIP_PREFIX) and ".tfstate." not in n
+    if (os.path.isfile(p) and n not in EXCLUDE and not n.endswith(SKIP) and not n.startswith(SKIP_PREFIX) and ".tfstate." not in n
             and os.path.getsize(p) < 1_000_000):
         add(f"files/kubernetes/infra/_out/{n}", p)
 for base in (f"{R}/kubernetes/infra", f"{R}/tofu"):

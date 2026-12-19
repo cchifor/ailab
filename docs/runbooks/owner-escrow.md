@@ -32,7 +32,9 @@ token is scoped to DNS and Access.
 | `selftest.py` | `escrow` | dummy | Every tool above with dummy data and kubectl/rclone stubs (`test/`), including refusals, tampering, partial reads and an interrupted move |
 
 `mk-bundle.py` builds the bundle in memory and never writes plaintext to disk. It holds:
-- `_out/` small files: the SOPS age key, kubeconfig, talosconfig and the other keys there.
+- `_out/` small files: the SOPS age key, talosconfig, the live talos-backup age key (tier C, ADR 0021 §5) and the other
+  keys there. NOT the admin@ai kubeconfig: ADR 0021 §5 keeps no standing copy of it, because `talosctl kubeconfig`
+  regenerates it from the escrowed talosconfig.
 - Every `terraform.tfstate` and non-example `*.tfvars` under `kubernetes/infra/` and `tofu/`, and `.env` if present.
 - The workstation SSH key pair and `known_hosts`.
 - `cluster/secrets.json`: Secrets `openbao/openbao-keys`, `openbao/openbao-breakglass-token` and

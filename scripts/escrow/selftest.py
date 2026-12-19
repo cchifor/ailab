@@ -151,6 +151,7 @@ with tempfile.TemporaryDirectory() as tmp:
             p = f"{ssh}/{n[len('files/ssh/'):]}" if n.startswith("files/ssh/") else f"{src}/{n[len('files/'):]}"
             os.makedirs(os.path.dirname(p), exist_ok=True)
             open(p, "wb").write(os.urandom(48))
+    open(f"{src}/kubernetes/infra/_out/kubeconfig", "wb").write(os.urandom(48))  # must never be bundled
     wrapper(f"{fbin}/kubectl", "/tools/test/fake-kubectl.py")
     wrapper(f"{fbin}/rclone", "/tools/test/fake-rclone.py")
     ENV.update(ESCROW_SRC=src, ESCROW_SSH=ssh, ESCROW_KUBECTL=f"{fbin}/kubectl", KUBECONFIG="/dev/null",
@@ -178,6 +179,9 @@ with tempfile.TemporaryDirectory() as tmp:
     if bundles():
         rc, o = py("verify-bundle.py", GOOD + "\n", bundles()[0])
         case("verify-bundle OK on mk-bundle's output", rc == 0 and "verify-bundle: OK" in o, o)
+        names = open(f"{out}/{bundles()[0][:-len('.tar.age')]}.names.txt").read()
+        case("mk-bundle leaves the admin kubeconfig out (ADR 0021 s5)", "_out/kubeconfig" not in names)
+        case("mk-bundle includes the live talos-backup key", "_out/talos-backup-age.key" in names)
 
     # --- upload.sh against the kubectl + rclone stubs
     for n in ("a.age", "b.age", "c.age"):
