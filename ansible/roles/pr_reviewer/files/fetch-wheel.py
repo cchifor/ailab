@@ -52,7 +52,8 @@ def fetch(pat_file, url, expected, dest):
         return False
 
     if pat_file.is_symlink() or not pat_file.is_file():
-        raise FetchError("Missing or non-regular gitea_pat. Verify the OpenBao render.")
+        raise FetchError("No verified cached wheel and no regular gitea_pat. Pre-seed the wheel cache "
+                         "(runbook: Pre-seed the wheel cache) or verify the OpenBao render.")
     token = pat_file.read_text(encoding="ascii").strip()
     if not token or not token.isprintable():
         raise FetchError("Empty or invalid gitea_pat. Verify the OpenBao render.")

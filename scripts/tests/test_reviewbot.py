@@ -5026,7 +5026,33 @@ class ReviewerModeTest(unittest.TestCase):
             # Staged checks no credential file up front; only a cache miss makes the helper read the PAT.
             self.assertFalse(self.matches(stat["when"]))
             self.assertTrue(self.matches(fetch["when"]))
-        self.assertIn("Pre-seed the wheel cache", (ROOT / "docs/runbooks/dev-workers.md").read_text(encoding="utf-8"))
+        runbook = (ROOT / "docs/runbooks/dev-workers.md").read_text(encoding="utf-8")
+        self.assertIn("Pre-seed the wheel cache", runbook)
+        # The pre-seed recipe must track the pin, or a version bump seeds the wrong cache directory.
+        self.assertIn("sha=" + values["pr_reviewer_wheel_sha256"], runbook)
+        self.assertIn("wheel=" + os.path.basename(values["pr_reviewer_wheel_url"]), runbook)
+        self.assertIn("schtasks.exe /Change /TN ailab-fleet-converge /DISABLE", runbook)
+        self.assertIn("schtasks.exe /Change /TN ailab-fleet-converge /ENABLE", runbook)
+
+        # Behaviour, not just the task condition: a verified cached wheel completes unchanged without the
+        # PAT file existing and without any network request; a cold cache without a PAT names the pre-seed.
+        spec = importlib.util.spec_from_file_location("fetch_wheel", self.role / "files/fetch-wheel.py")
+        helper = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(helper)
+        payload = b"pre-seeded wheel"
+        with tempfile.TemporaryDirectory() as tmp, \
+                mock.patch("urllib.request.HTTPSHandler.https_open", side_effect=AssertionError("network")):
+            cache = pathlib.Path(tmp) / os.path.basename(values["pr_reviewer_wheel_url"])
+            cache.write_bytes(payload)
+            args = [str(pathlib.Path(tmp) / "absent-pat"), values["pr_reviewer_wheel_url"],
+                    hashlib.sha256(payload).hexdigest(), str(cache)]
+            with mock.patch("sys.stdout", io.StringIO()) as out:
+                self.assertEqual(0, helper.main(args))
+            self.assertEqual({"changed": False}, json.loads(out.getvalue()))
+            cache.unlink()
+            with mock.patch("sys.stdout", io.StringIO()) as out:
+                self.assertEqual(1, helper.main(args))
+            self.assertIn("Pre-seed the wheel cache", json.loads(out.getvalue())["error"])
 
     def test_only_the_selected_service_can_start_or_restart(self):
         self.assertEqual(CHECKED_IN_MODE, self.values["pr_reviewer_mode"])

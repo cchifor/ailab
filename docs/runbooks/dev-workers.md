@@ -820,24 +820,38 @@ secret when the pinned wheel is already in place: the host helper checks the cac
 returns unchanged on a verified hit and never opens the PAT. Staged mode also checks no
 credential file, and `/etc/reviewer/config.toml` validation reads none. This lets a host be
 staged before the OpenBao IaC (steps 1-3) exists. The helper re-verifies the SHA-256 on every
-converge, so a damaged copy fails closed instead of installing.
+converge, so a damaged copy fails closed instead of installing. Re-seed after a host rebuild or
+anything that clears `/opt/reviewer`, until the packaged PAT is rendered: a host with neither a
+verified cache nor the PAT fails its converge with a message pointing here (reviewbot keeps
+running, but that host's later tasks wait for the fix).
 
 ```bash
 sha=b99164a7c294deffa59c7a622692ba1a32b31c4ff0decd6df3f9b266384074ee
 wheel=reviewer-0.2.0-py3-none-any.whl
-host=reviewer-1  # repeat with reviewer-2; the file must already match $sha locally
+echo "$sha  $wheel" | sha256sum -c -          # the local copy; stop on FAILED
+host=reviewer-1  # repeat with reviewer-2
 # The wheel and the helper need Python >= 3.11 (requires-python, hashlib.file_digest).
 ansible "$host" -m command -a "/usr/bin/python3 -c 'import sys; print(sys.version); sys.exit(sys.version_info < (3, 11))'"
 ansible "$host" -b -m file -a "path=/opt/reviewer state=directory owner=root group=root mode=0755"
 ansible "$host" -b -m file -a "path=/opt/reviewer/$sha state=directory owner=root group=root mode=0755"
 ansible "$host" -b -m copy -a "src=$wheel dest=/opt/reviewer/$sha/$wheel owner=root group=root mode=0644 checksum=$(sha1sum "$wheel" | cut -d' ' -f1)"
-ansible "$host" -b -m command -a "sha256sum /opt/reviewer/$sha/$wheel"   # must print $sha
+ansible "$host" -b -m shell -a "echo '$sha  /opt/reviewer/$sha/$wheel' | sha256sum -c -"   # fails on mismatch
 ```
 
-`group_vars/reviewers.yml` sets `pr_reviewer_mode: staged` for both hosts. Merge that change
-only after both caches pass the check above; otherwise the next scheduled converge reaches a
-host with neither a cache nor a PAT and fails. Once the change is merged, the `-e
-pr_reviewer_mode=staged` override below is redundant but harmless.
+`group_vars/reviewers.yml` sets `pr_reviewer_mode: staged` for both hosts (the role requires the
+same mode on both, so this cannot be flipped per host). **Suspend the scheduled converge first**,
+so the operator, not the 06:35 workstation-time run (04:35Z in winter), stages each host after its
+idle check:
+
+1. Pre-seed and verify both hosts as above.
+2. On the workstation: `schtasks.exe /Change /TN ailab-fleet-converge /DISABLE`, then confirm
+   `schtasks.exe /Query /TN ailab-fleet-converge /V /FO LIST` shows `Status: Disabled`.
+3. Merge the change. Stage reviewer-1, verify it, then reviewer-2 (below).
+4. Re-enable: `schtasks.exe /Change /TN ailab-fleet-converge /ENABLE`. If either host failed,
+   revert the mode change to `legacy` (and converge) before re-enabling.
+
+Once the change is merged, the `-e pr_reviewer_mode=staged` override below is redundant but
+harmless.
 
 **Stage one idle host at a time** after both pass. Use the same mode override for
 the whole inventory and limit execution to one host. Check the live queue immediately
