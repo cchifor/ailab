@@ -67,6 +67,8 @@ ntfy-low  alertname=LlmRouterAccountFailing severity=warning namespace=llm-route
 ntfy-low  alertname=CIRunnerDiskPressureSustained severity=warning namespace=monitoring
 ntfy-low  alertname=DevWorkerDiskLow severity=warning namespace=monitoring
 ntfy-low  alertname=ReviewbotMergeBlocked severity=warning namespace=monitoring
+# MCP params-consent: warning only, never the phone
+ntfy-low  alertname=McpParamsConsentVisibilityUnconfirmed severity=warning namespace=strive-ailab
 ntfy-low  alertname=SomethingWithoutSeverity
 
 # Dropped: info, and the inhibition-only alerts.
