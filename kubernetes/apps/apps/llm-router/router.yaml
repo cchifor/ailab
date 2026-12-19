@@ -189,9 +189,13 @@ spec:
             - name: ROUTER_PORT
               value: "8787"
             # 32 MiB since 2026-12-19, by owner decision after Codex threads with ~40 full-resolution screenshots hit the
-            # 16 MiB cap (413s on 12-19; issue #114). Memory is bounded by the BUDGET below, not by this cap: the router
-            # reserves body bytes from it before reading, and one principal may hold at most budget x 0.9 / 2 = 57.6 MiB, so a
-            # larger cap means fewer large bodies in flight, not more memory. Keep BUDGET at 128 unless the pod limit rises.
+            # 16 MiB cap (413s on 12-19; issue #114). The BUDGET below bounds bodies in flight, not this cap: the router
+            # reserves DECLARED bytes from it before reading (large pool budget x 0.9 = 115.2 MiB, one principal at most half:
+            # 57.6 MiB), so at 32 MiB three full-size bodies fit at once and one per key (a second gets 429, Retry-After 5).
+            # Parsing and re-serializing cost more than the declared bytes: about 0.8 GiB extra RSS at a saturated 128 MiB
+            # budget (synthetic, Node 26, 2026-12-19), the same at a 16 or 32 MiB cap. That term is NOT in the sizing below
+            # (2936 MiB); together about 3.7 GiB of 4352Mi (~86%, above the 0.7 target) only if every worst case coincides.
+            # Do not raise BUDGET without raising the limit; measure concurrent production RSS before relying on more.
             # The ChatGPT upstream's own body limit is still unmeasured (#114 Phase 0): above it, callers get the upstream's
             # error instead of ours.
             - name: ROUTER_CODEX_NATIVE_MAX_BODY_MIB
