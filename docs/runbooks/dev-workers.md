@@ -964,11 +964,12 @@ new values.
 
 Set `pr_reviewer_packaged_intake: poll` for both hosts in the cutover inventory.
 Polling needs no ingress or org hook lookup. Keep all three OpenBao credentials,
-including the webhook secret. Gitea uses `pr_reviewer_packaged_reconcile_s`
-(default 60). Allow roughly 48–72 seconds plus scan time for pickup of new PRs
-and heads. The delay starts after each sweep and the loop checks every five
-seconds. Watch scan duration and Gitea 403/429 responses. Legacy and staged
-reviewbot retain their five-minute interval and hook checks.
+including the webhook secret. Set `pr_reviewer_packaged_reconcile_s` to an integer
+from 30 to 3600 seconds. At the default of 60, allow roughly 48–72 seconds plus
+scan time for pickup of new PRs and heads. The delay starts after each sweep
+and the loop checks every five seconds. Watch scan duration and Gitea 403/429
+responses. Legacy and staged reviewbot retain their five-minute interval and
+hook checks.
 
 **Webhook prerequisites** apply whenever you select the default
 `pr_reviewer_packaged_intake: webhook`, including a later switch from polling.

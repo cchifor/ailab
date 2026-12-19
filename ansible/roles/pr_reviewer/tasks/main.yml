@@ -98,6 +98,15 @@
         fail_msg: Set pr_reviewer_wheel_url and pr_reviewer_wheel_sha256 to the reviewed release.
       when: pr_reviewer_mode in ['staged', 'packaged']
 
+    - name: Validate the packaged reconciliation interval
+      ansible.builtin.assert:
+        that:
+          - pr_reviewer_packaged_reconcile_s is integer
+          - pr_reviewer_packaged_reconcile_s >= 30
+          - pr_reviewer_packaged_reconcile_s <= 3600
+        fail_msg: Set pr_reviewer_packaged_reconcile_s to an integer from 30 to 3600 seconds.
+      when: pr_reviewer_mode in ['staged', 'packaged']
+
     - name: Require one router seat and reviewed reservations
       ansible.builtin.assert:
         that:

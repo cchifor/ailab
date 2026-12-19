@@ -4971,7 +4971,7 @@ class ReviewerModeTest(unittest.TestCase):
         self.block = self.main[0]["block"]
         self.activation = self.main[2]
         self.env.filters["hash"] = lambda value, name: hashlib.new(name, value.encode()).hexdigest()
-        (self.mode, self.fleet, self.rollback, self.mixed, self.pins, self.seat, self.ingress) = [
+        (self.mode, self.fleet, self.rollback, self.mixed, self.pins, self.interval, self.seat, self.ingress) = [
             t for t in self.block if "ansible.builtin.assert" in t]
         self.values = dict(reviewer_vars("reviewer-1"), **self.main[0]["vars"],
                            ansible_check_mode=False, groups={}, hostvars={}, ansible_play_batch=[],
@@ -5867,6 +5867,16 @@ class ReviewerModeTest(unittest.TestCase):
         self.assertTrue(self.passes_switch_checks())
         self.assertEqual([("reviewer.service", False, "stopped"), ("reviewbot.service", True, "started")],
                          [a for a in self.actions(self.main) if isinstance(a, tuple)])
+
+    def test_packaged_reconciliation_interval(self):
+        for mode in ("legacy", "off", "staged", "packaged"):
+            self.values.update(pr_reviewer_mode=mode)
+            self.assertEqual(mode in ("staged", "packaged"), self.matches(self.interval["when"]))
+        for value in (None, True, "60", 60.0, 29, 30, 60, 3600, 3601):
+            with self.subTest(value=value):
+                self.values["pr_reviewer_packaged_reconcile_s"] = value
+                valid = type(value) is int and value in (30, 60, 3600)
+                self.assertEqual(valid, self.matches(self.interval["ansible.builtin.assert"]["that"]))
 
     def test_seat_shape_and_reservations(self):
         gate = self.seat
