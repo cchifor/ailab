@@ -194,7 +194,7 @@ k8s-auth proof).
 ## Restoring OpenBao without its Secrets in Velero
 
 A Velero restore of the `openbao` namespace brings back the vault's storage (PVC `data-openbao-0`), the
-`openbao-state` ConfigMap and every other object, but none of the five labelled Secrets above. (An etcd
+`openbao-state` ConfigMap and every other object it includes, but none of the five labelled Secrets above. (An etcd
 restore, `talosctl bootstrap --recover-from` in ADR 0010's DR order, is different: etcd still holds them.)
 
 **While `openbao-keys` is missing** (AgentForge `provisioner/bootstrap.py`, the code the pinned image runs):
@@ -245,9 +245,26 @@ restore, `talosctl bootstrap --recover-from` in ADR 0010's DR order, is differen
 3. Recreate `openbao-breakglass-token` (data key `root_token`) the same way, from (b). Without (b) there is
    no copy: the vault still unseals and serves, but the breakglass-auth Jobs stay red and step 5 waits for
    the owner.
-4. Restore the namespace from Velero. The unsealer unseals within 15 seconds; `bao status` in `openbao-0`
-   shows `Sealed false`. If `openbao-init` reports a `cluster_id mismatch`, the key belongs to another
-   vault: stop, delete nothing, and find the matching key.
+4. Restore the namespace from Velero, **without its Jobs and CronJobs**. Velero would otherwise recreate them
+   whatever Flux's suspension, and they would run before step 5. Flux recreates them in step 6. Pick the
+   backup with `kubectl --context admin@ai -n velero get backups.velero.io`, then:
+   ```sh
+   kubectl --context admin@ai create -f - <<'EOF'
+   apiVersion: velero.io/v1
+   kind: Restore
+   metadata:
+     name: openbao-restore-YYYYMMDDHHMM
+     namespace: velero
+   spec:
+     backupName: <the backup>
+     includedNamespaces: [openbao]
+     excludedResources: [jobs.batch, cronjobs.batch]
+   EOF
+   kubectl --context admin@ai -n velero get restores.velero.io openbao-restore-YYYYMMDDHHMM -o jsonpath='{.status.phase}'
+   ```
+   Wait for `Completed` (and the volume's `DataDownload`). The restored `openbao-unsealer` unseals within 15
+   seconds; `bao status` in `openbao-0` shows `Sealed false`. If the unsealer logs `unseal did not clear
+   sealed (wrong key?)`, the key belongs to another vault: stop, delete nothing, and find the matching key.
 5. Re-mint `openbao-operator-provisioner-token` with the breakglass token, before any provisioning Job
    runs. These are the parameters `openbao-provision` uses on its root path (`bootstrap.py`: an orphan,
    renewable token with the default TTL, policy `agentforge-operator-provisioner`, data key `token`):
@@ -267,10 +284,11 @@ restore, `talosctl bootstrap --recover-from` in ADR 0010's DR order, is differen
    A failed mint creates nothing, and the command exits non-zero. The old token is still valid in the
    restored storage until its TTL ends; so is a token minted by an attempt whose last step failed. Once the
    new one works (ceremony step 7's `bao token lookup`), revoke those by accessor with the breakglass token.
-6. `flux resume kustomization openbao -n flux-system --context admin@ai`. A Job the restore recreated that
-   failed for want of a Secret: delete it and reconcile `openbao`, so Flux recreates it (as in ceremony step
-   4). Then verify as in "The bootstrap Jobs" above (`just openbao-status`), and that all five Secrets that
-   exist are labelled:
+6. `flux resume kustomization openbao -n flux-system --context admin@ai`. Flux recreates the Jobs and
+   CronJobs the restore left out. `openbao-init` finds the vault unsealed and checks its `cluster_id` against
+   the key's; a `cluster_id mismatch` means the key belongs to another vault (stop, delete nothing). Then
+   verify as in "The bootstrap Jobs" above (`just openbao-status`), and that all five Secrets that exist are
+   labelled:
    `kubectl --context admin@ai -n openbao get secrets -L velero.io/exclude-from-backup`.
 
 ## Raft snapshot (before ANY server upgrade or risky change)
