@@ -817,10 +817,12 @@ ansible "$host" -b -m shell -a '
 
 **Packaged API tokens (before activation).** The packaged API (status, metrics, pause) accepts
 bearer tokens whose SHA-256 digests are listed in `/etc/reviewer/config.toml`. Generate one read and
-one admin token with the installed wheel, for example
-`/opt/reviewer/<sha256>/bin/reviewer token new --role admin` (it prints the token once and its
-digest). Keep each token in OpenBao next to the operator's other credentials, never in git or on the
-host, and put only the digests in `group_vars/reviewers.yml`:
+one admin token **on the operator workstation** with the same release, for example in a throwaway
+venv: `python3 -m venv /tmp/rv && /tmp/rv/bin/pip install --no-deps <the v0.2.0 wheel> &&
+/tmp/rv/bin/reviewer token new --role admin` (it prints the token once and its digest). Never run it
+through `ansible -m shell`, whose output and logs would capture the token. Keep each token in OpenBao
+next to the operator's other credentials, never in git or on the host, and put only the digests in
+`group_vars/reviewers.yml`:
 
 ```yaml
 pr_reviewer_api_tokens:
@@ -828,8 +830,10 @@ pr_reviewer_api_tokens:
   - {name: ops-admin, role: admin, sha256: "<64 hex>"}
 ```
 
-Packaged activation refuses to start without at least one read and one admin digest. Staged and
-legacy ignore the list, and an empty list leaves the rendered config byte-identical.
+The entries are rendered only in packaged mode, and packaged activation refuses to start without at
+least one read and one admin digest. From staged on, a non-empty list is shape-checked (roles, unique
+names, unique 64-hex digests with no whitespace), so a pasted token fails the play instead of reaching
+a host.
 
 **Pre-seed the wheel cache (cache warm, no credential).** Staging needs no packaged
 secret when the pinned wheel is already in place: the host helper checks the cache first,

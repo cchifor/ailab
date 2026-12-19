@@ -29,18 +29,35 @@
     label: "{{ item.item }}"
   when: pr_reviewer_mode == 'packaged'
 
-- name: Require API token digests before activation
+# Shape-check a non-empty list as soon as it is set (staged too), so a pasted plaintext token or a
+# malformed entry is refused before it can reach a host; config.toml renders the entries only in
+# packaged mode. Conditions run in order and stop at the first false one, structure first.
+- name: Check the shape of the API token digests
   ansible.builtin.assert:
     that:
       - pr_reviewer_api_tokens is sequence
+      - pr_reviewer_api_tokens is not string
+      - pr_reviewer_api_tokens is not mapping
+      - pr_reviewer_api_tokens | select('mapping') | list | length == pr_reviewer_api_tokens | length
+      - pr_reviewer_api_tokens | selectattr('name', 'defined') | selectattr('role', 'defined') | selectattr('sha256', 'defined') | list | length == pr_reviewer_api_tokens | length
+      - pr_reviewer_api_tokens | map(attribute='name') | select('string') | reject('equalto', '') | list | length == pr_reviewer_api_tokens | length
+      - pr_reviewer_api_tokens | map(attribute='sha256') | select('string') | list | length == pr_reviewer_api_tokens | length
+      - pr_reviewer_api_tokens | rejectattr('role', 'in', ['read', 'admin']) | list | length == 0
       - pr_reviewer_api_tokens | map(attribute='name') | unique | list | length == pr_reviewer_api_tokens | length
+      - pr_reviewer_api_tokens | map(attribute='sha256') | map('length') | reject('equalto', 64) | list | length == 0
+      - pr_reviewer_api_tokens | map(attribute='sha256') | map('lower') | select('match', '^[0-9a-f]{64}$') | list | length == pr_reviewer_api_tokens | length
+      - pr_reviewer_api_tokens | map(attribute='sha256') | map('lower') | unique | list | length == pr_reviewer_api_tokens | length
+    fail_msg: >-
+      pr_reviewer_api_tokens must be a list of {name, role: read|admin, sha256} with unique names and
+      unique 64-hex digests from `reviewer token new` (never the token itself, no whitespace).
+  when: pr_reviewer_api_tokens | length > 0
+
+- name: Require read and admin API token digests before activation
+  ansible.builtin.assert:
+    that:
       - pr_reviewer_api_tokens | selectattr('role', 'equalto', 'read') | list | length >= 1
       - pr_reviewer_api_tokens | selectattr('role', 'equalto', 'admin') | list | length >= 1
-      - pr_reviewer_api_tokens | rejectattr('role', 'in', ['read', 'admin']) | list | length == 0
-      - pr_reviewer_api_tokens | map(attribute='sha256') | map('lower') | select('match', '^[0-9a-f]{64}$') | list | length == pr_reviewer_api_tokens | length
-    fail_msg: >-
-      Packaged activation needs pr_reviewer_api_tokens: at least one read and one admin entry, unique names,
-      each sha256 a 64-hex digest from `reviewer token new` (never the token itself).
+    fail_msg: Packaged activation needs at least one read and one admin entry in pr_reviewer_api_tokens.
   when: pr_reviewer_mode == 'packaged'
 
 - name: Install packaged reviewer prerequisites
