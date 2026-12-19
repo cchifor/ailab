@@ -55,9 +55,13 @@
             not pr_reviewer_legacy_removed or
             (pr_reviewer_legacy_archive_sha256 is string and pr_reviewer_legacy_archive_sha256 | length == 64
              and pr_reviewer_legacy_archive_sha256 is match('^[a-f0-9]{64}$'))
+          - >-
+            not pr_reviewer_legacy_removed or
+            (pr_reviewer_legacy_manifest_sha256 is string and pr_reviewer_legacy_manifest_sha256 | length == 64
+             and pr_reviewer_legacy_manifest_sha256 is match('^[a-f0-9]{64}$'))
         fail_msg: >-
           Converge reviewer-1 and reviewer-2 together. Removal also requires each host's
-          pr_reviewer_legacy_archive_sha256 from its verified off-host archive.
+          pr_reviewer_legacy_archive_sha256 and pr_reviewer_legacy_manifest_sha256 from workstation escrow.
       when: pr_reviewer_mode in ['off', 'packaged']
 
     # A refusal on one host must also prevent the peer from starting reviewbot.
