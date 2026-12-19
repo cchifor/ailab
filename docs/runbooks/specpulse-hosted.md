@@ -1683,23 +1683,29 @@ through 09:22:47, then 200s at 09:23:17 and 09:23:47.
 
 ### Hosted login release, 2026-12-19 (UTC)
 
-- App #2514 (`fe7984d9`) deployed SpecPulse #148 (`76908a29`, publish run 198725)
-  to the hosted service. The standalone release and install Job stayed unchanged.
-  At 17:20 the online backup in `/data/.pre-roll-20261219-cfe62ea9` passed integrity
-  and migration checks for the one workspace. The token ledger count and generated
-  total matched the source. The schema stayed at `0028_model_accounts`.
+- Publish run 198725 built image digest `sha256:cfe62ea9…` from SpecPulse commit
+  `76908a29` (#148). The image revision label matched that commit. Hosted release
+  #2514 (`fe7984d9`) changed the app pin. Its diff left the standalone Kustomization
+  and the `install-r1` Job manifest unchanged.
+- At 17:20 the SQLite online copy in `/data/.pre-roll-20261219-cfe62ea9` passed
+  integrity and migration checks for the one workspace. The token ledger count and
+  generated total matched the source. The schema stayed at `0028_model_accounts`.
+  This copy supports workspace rollback on the live volume only. This roll neither
+  created nor verified an off-volume phase 2.5 backup set.
 - Both maintenance markers were absent on all three proxies before and after the roll.
   During Recreate, paired public `/login` requests via Cloudflare first returned 503 at
   18:19:12. All 16 HTML responses matched the unavailable page and all 16 JSON
   responses matched the busy response. The page CSP, no-store and 60-second retry
   hint survived. Only HTML had the 60-second refresh. Both requests returned 200
   with the new login at 18:19:53.
-- Flux applied `fe7984d9`. The prepare, web and provision containers ran image
-  `cfe62ea9`. The pod reached 2/2 Ready with zero restarts. On the LAN and public
+- Flux applied `fe7984d9`. The prepare, web and provision image IDs matched the
+  published digest. The pod reached 2/2 Ready with zero restarts. On the LAN and public
   routes, anonymous home redirected to login, identity discovery returned the expected
-  issuer, and login, signup and both versioned assets passed. A public browser check
-  observed one 204 from the sign-in POST and reached Google without another SpecPulse
-  document. The check stopped before account authentication.
+  issuer, and login, signup and both versioned assets passed. In a public browser
+  check, `POST /auth/start` returned 204. The page script then navigated to
+  `GET /auth/go`, which redirected the browser to the identity provider. The browser
+  reached Google without another SpecPulse document. The check stopped before
+  account authentication.
 
 ## Offline backup and restore drill (phase 2.5)
 
