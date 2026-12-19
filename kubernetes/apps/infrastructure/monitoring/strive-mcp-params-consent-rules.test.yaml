@@ -105,3 +105,69 @@ tests:
               summary: Airlock did not confirm requester-only parameter consent
               description: MCP pod strive-ailab/mcp-0 reported an unconfirmed params-consent visibility. Disable MCP_PARAMS_FULL_MAP_CONSENT and investigate params_consent_visibility_unconfirmed. See docs/runbooks/platform-release-rollback.md.
               runbook_url: https://git.chifor.me/cchifor/platform/src/branch/main/docs/runbooks/platform-release-rollback.md
+
+  - interval: 1m
+    name: scrape health - a target that is up stays silent
+    input_series:
+      - series: 'up{job="mcp",namespace="strive-ailab",pod="mcp-0"}'
+        values: "1x40"
+    alert_rule_test:
+      - eval_time: 30m
+        alertname: McpParamsConsentScrapeMissing
+        exp_alerts: []
+
+  - interval: 1m
+    name: scrape health - up at 0 for longer than 15m fires at warning
+    input_series:
+      - series: 'up{job="mcp",namespace="strive-ailab",pod="mcp-0"}'
+        values: "1x5 0x40"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: McpParamsConsentScrapeMissing
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: McpParamsConsentScrapeMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: mcp
+              namespace: strive-ailab
+              pod: mcp-0
+            exp_annotations:
+              summary: The Strive MCP metrics are not being scraped (strive-ailab, job mcp)
+              description: There is no `up` series for job mcp in namespace strive-ailab, or an MCP target reports 0, and it has been so for 15m. While it fires, McpParamsConsentVisibilityUnconfirmed is blind. Check the platform's MCP ServiceMonitor and the Prometheus targets page. See docs/runbooks/platform-release-rollback.md.
+              runbook_url: https://git.chifor.me/cchifor/platform/src/branch/main/docs/runbooks/platform-release-rollback.md
+
+  - interval: 1m
+    name: scrape health - an absent series fires at warning
+    input_series:
+      - series: 'up{job="other",namespace="strive-ailab",pod="x-0"}'
+        values: "1x40"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: McpParamsConsentScrapeMissing
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: McpParamsConsentScrapeMissing
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              job: mcp
+              namespace: strive-ailab
+            exp_annotations:
+              summary: The Strive MCP metrics are not being scraped (strive-ailab, job mcp)
+              description: There is no `up` series for job mcp in namespace strive-ailab, or an MCP target reports 0, and it has been so for 15m. While it fires, McpParamsConsentVisibilityUnconfirmed is blind. Check the platform's MCP ServiceMonitor and the Prometheus targets page. See docs/runbooks/platform-release-rollback.md.
+              runbook_url: https://git.chifor.me/cchifor/platform/src/branch/main/docs/runbooks/platform-release-rollback.md
+
+  - interval: 1m
+    name: scrape health - a blip shorter than 15m stays silent
+    input_series:
+      - series: 'up{job="mcp",namespace="strive-ailab",pod="mcp-0"}'
+        values: "1x5 0x8 1x30"
+    alert_rule_test:
+      - eval_time: 12m
+        alertname: McpParamsConsentScrapeMissing
+        exp_alerts: []
+      - eval_time: 30m
+        alertname: McpParamsConsentScrapeMissing
+        exp_alerts: []
