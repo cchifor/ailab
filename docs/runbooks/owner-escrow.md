@@ -25,7 +25,7 @@ token is scoped to DNS and Access.
 | Tool | Service | Passphrase | Does |
 |---|---|---|---|
 | `mk-escrow.py create\|verify` | `escrow` (no network) | yes | Makes or checks the identity. `create` refuses to overwrite |
-| `try-pass.py` | `escrow` | yes | MATCH or NO MATCH against the identity; FAILED for a damaged identity file |
+| `try-pass.py` | `escrow` | yes | MATCH or NO MATCH against the identity, after checking it against `identity.sha256`; FAILED for a damaged or different identity file |
 | `mk-bundle.py` | `escrow-k` (checkout, SSH key, cluster) | **no** | Builds the bundle, encrypted to the public recipient. Refuses unless `ESCROW_DIR/escrow-recipient.txt` equals the reviewed `scripts/escrow/recipient.txt` (`ESCROW_REKEY=1` during a re-key only) |
 | `verify-bundle.py <bundle>` | `escrow` | yes | Unlocks the identity, decrypts in memory, checks everything |
 | `upload.sh localsums\|sums\|put\|move` | `escrow-up` (encrypted outputs + kubeconfig only) | no | Drive, through a throwaway rclone pod; sha256 read-back. `sums` is all-or-nothing, `put` never overwrites, `move` is resumable; nothing deletes |
@@ -79,9 +79,12 @@ new SSH key. Building needs no passphrase; verifying does.
 
 ```powershell
 docker compose run --rm -T escrow-k python -I /tools/mk-bundle.py                  # prints the bundle name
-<clipboard> | docker compose run --rm -T escrow python -I /tools/verify-bundle.py tier0-<UTC>.tar.age
-docker compose run --rm -T escrow-up sh /tools/upload.sh put gdrive:ailab-escrow tier0-<UTC>.tar.age tier0-<UTC>.names.txt
+<clipboard> | docker compose run --rm -T escrow python -I /tools/verify-bundle.py tier0-<UTC>.tar.age &&
+  docker compose run --rm -T escrow-up sh /tools/upload.sh put gdrive:ailab-escrow tier0-<UTC>.tar.age tier0-<UTC>.names.txt
 ```
+
+Keep the `&&`: PowerShell runs the next line even when a native command fails, so two separate lines would publish a
+bundle that `verify-bundle.py` rejected.
 
 The top folder holds only verified bundles, and its newest one is current. If the owner is not available to verify,
 stage the bundle in `gdrive:ailab-escrow/unverified` instead (`put gdrive:ailab-escrow/unverified ...`; it is encrypted
@@ -89,8 +92,9 @@ to the same recipient, so it is still useful). Promote it after `verify-bundle.p
 LOCAL files that passed, so `move` refuses a Drive copy that differs from what was verified:
 
 ```powershell
-docker compose run --rm -T escrow-up sh /tools/upload.sh localsums tier0-<UTC>.tar.age tier0-<UTC>.names.txt > $env:ESCROW_DIR/promote-<UTC>.sha256
-docker compose run --rm -T escrow-up sh /tools/upload.sh move gdrive:ailab-escrow/unverified gdrive:ailab-escrow promote-<UTC>.sha256
+<clipboard> | docker compose run --rm -T escrow python -I /tools/verify-bundle.py tier0-<UTC>.tar.age &&
+  docker compose run --rm -T escrow-up sh /tools/upload.sh localsums tier0-<UTC>.tar.age tier0-<UTC>.names.txt > $env:ESCROW_DIR/promote-<UTC>.sha256 &&
+  docker compose run --rm -T escrow-up sh /tools/upload.sh move gdrive:ailab-escrow/unverified gdrive:ailab-escrow promote-<UTC>.sha256
 ```
 
 ### How `move` works
@@ -141,7 +145,9 @@ building a new escrow, not recovering the old one. The new set is staged and ver
    If a move is interrupted, run the same command again. Until step 7 finishes, the set may be split between folders;
    recovery then follows the README's rule (try each identity; a bundle opens only with its own).
 8. Run `verify-bundle.py` once more on the local set, then confirm the top folder with `upload.sh sums`.
-9. Update `scripts/escrow/recipient.txt` in a PR. Until it merges, every `mk-bundle.py` run needs `ESCROW_REKEY=1`.
+9. Update `scripts/escrow/recipient.txt` and `scripts/escrow/identity.sha256` (the new identity's digest) in one PR.
+   Until it merges, every `mk-bundle.py` run needs `ESCROW_REKEY=1`, and `try-pass.py` FAILS on the new identity
+   unless run with `ESCROW_REPO_IDENTITY_SHA256=` empty (its NO MATCH is then UNCONFIRMED).
 10. Delete the superseded folders only after the owner has test-opened the new escrow, and with the owner's OK.
 
 History:

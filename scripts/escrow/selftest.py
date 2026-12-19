@@ -97,17 +97,41 @@ with tempfile.TemporaryDirectory() as tmp:
     case("verify OK with the right passphrase", rc == 0)
     rc, _ = py("mk-escrow.py", GOOD + "x\n", "verify")
     case("verify FAILS with a wrong passphrase", rc != 0)
+    ident = open(f"{out}/escrow-identity.age", "rb").read()
+    rec = f"{tmp}/identity.sha256"
+    open(rec, "w").write(hashlib.sha256(ident).hexdigest() + "  escrow-identity.age\n")
+    ENV["ESCROW_REPO_IDENTITY_SHA256"] = rec
     rc, o = py("try-pass.py", GOOD + "\n")
     case("try-pass MATCH", rc == 0 and o.startswith("MATCH"), o)
-    rc, _ = py("try-pass.py", "nope\n")
-    case("try-pass NO MATCH", rc == 1)
+    rc, o = py("try-pass.py", "nope\n")
+    case("try-pass NO MATCH (digest confirmed)", rc == 1 and o.strip() == "NO MATCH", o)
+    rc, o = py("try-pass.py", "nope\n", ESCROW_REPO_IDENTITY_SHA256="")
+    case("try-pass NO MATCH is UNCONFIRMED without a recorded digest", rc == 1 and "UNCONFIRMED" in o, o)
+    rc, o = py("try-pass.py", "nope\n", ESCROW_REPO_IDENTITY_SHA256=f"{tmp}/missing.sha256")
+    case("try-pass FAILS when the recorded digest cannot be read", rc != 0 and "FAILED" in o, o)
     rc, o = py("try-pass.py", GOOD + " \n")
     case("try-pass refuses what verify would refuse (trailing space)", rc != 0 and "REFUSED" in o)
-    dmg = f"{tmp}/damaged"
-    os.makedirs(dmg)
-    open(f"{dmg}/escrow-identity.age", "wb").write(open(f"{out}/escrow-identity.age", "rb").read()[30:])
-    rc, o = py("try-pass.py", GOOD + "\n", ESCROW_OUT=dmg)
-    case("try-pass reports a damaged identity as FAILED, not NO MATCH", rc != 0 and "FAILED" in o and "NO MATCH" not in o, o)
+
+    def damaged(name, data, pw, **extra):
+        d = f"{tmp}/{name}"
+        os.makedirs(d)
+        open(f"{d}/escrow-identity.age", "wb").write(data)
+        return py("try-pass.py", pw + "\n", ESCROW_OUT=d, **extra)
+
+    rc, o = damaged("dmg-head", ident[30:], GOOD)
+    case("try-pass: an identity cut at the START is FAILED", rc != 0 and "FAILED" in o and "NO MATCH" not in o, o)
+    rc, o = damaged("dmg-end", ident[:-5], GOOD)
+    case("try-pass: an identity cut at the END is FAILED, not NO MATCH", rc != 0 and "FAILED" in o and "NO MATCH" not in o, o)
+    rc, o = damaged("dmg-end-nodigest", ident[:-5], GOOD, ESCROW_REPO_IDENTITY_SHA256="")
+    case("try-pass: end cut, right passphrase, no digest: still FAILED (payload error)", rc != 0 and "FAILED" in o, o)
+    flip = bytearray(ident)
+    at = ident.index(b"\n", ident.index(b"-> scrypt ")) + 3  # a middle character of the wrapped file key's base64 line
+    flip[at] = ord("B") if flip[at] == ord("A") else ord("A")  # still valid base64, so only the key unwrap can fail
+    rc, o = damaged("dmg-keyline", bytes(flip), GOOD)
+    case("try-pass: a damaged key line is caught by the digest (FAILED)", rc != 0 and "FAILED" in o and "NO MATCH" not in o, o)
+    rc, o = damaged("dmg-keyline-nodigest", bytes(flip), GOOD, ESCROW_REPO_IDENTITY_SHA256="")
+    case("try-pass: a damaged key line without a digest says UNCONFIRMED, never a plain NO MATCH", rc == 1 and "UNCONFIRMED" in o, o)
+    del ENV["ESCROW_REPO_IDENTITY_SHA256"]
     recip = open(f"{out}/escrow-recipient.txt").read().strip()
 
     # --- verify-bundle on synthetic bundles
