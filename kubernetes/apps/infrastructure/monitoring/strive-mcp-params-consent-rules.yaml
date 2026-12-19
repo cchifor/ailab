@@ -1,0 +1,39 @@
+# Strive MCP params-consent: Airlock could not confirm that a requester-only parameter consent was
+# visible only to the requester. Same rule as the platform repository's
+# deploy/observability/mcp-params-consent-rule.yaml, which ailab does not apply; this file is the copy
+# Prometheus reads.
+#
+# SILENT UNTIL THE SERIES EXISTS: mcp_params_consent_visibility_unconfirmed_total is scraped once the
+# platform's MCP ServiceMonitor ships (a separate platform PR). Until then the series is absent and an
+# expression over an absent series never fires.
+#
+# A BRAND-NEW COUNTER SERIES LOSES ITS FIRST EVENT: the counter is created on the first unconfirmed
+# visibility, at value 1 with no earlier sample, and increase() cannot see a rise from nothing (see
+# strive-edge-rules.yaml). The first event a pod ever reports is therefore invisible; the second and
+# later ones fire. Accepted: this is an incident signal. A counter reset on a pod restart is handled by
+# increase() and does not fire.
+#
+# SEVERITY warning, and it does NOT page: the alert name is not in any of the named-warning routes of
+# the Alertmanager config (kube-prometheus-stack.yaml), so it lands on ntfy-low. The case is pinned in
+# alertmanager-routes.test.txt. Fixtures in strive-mcp-params-consent-rules.test.yaml (NOT a resource -
+# promtool only, via scripts/rules-lint.sh).
+apiVersion: monitoring.coreos.com/v1
+kind: PrometheusRule
+metadata:
+  name: strive-mcp-params-consent
+  namespace: monitoring
+  labels:
+    release: kube-prometheus-stack
+spec:
+  groups:
+    - name: strive.mcp-params-consent
+      interval: 30s
+      rules:
+        - alert: McpParamsConsentVisibilityUnconfirmed
+          expr: sum(increase(mcp_params_consent_visibility_unconfirmed_total[5m])) > 0
+          labels:
+            severity: warning
+          annotations:
+            summary: Airlock did not confirm requester-only parameter consent
+            description: Disable MCP_PARAMS_FULL_MAP_CONSENT and investigate params_consent_visibility_unconfirmed. See docs/runbooks/platform-release-rollback.md.
+            runbook_url: https://git.chifor.me/cchifor/platform/src/branch/main/docs/runbooks/platform-release-rollback.md

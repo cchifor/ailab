@@ -1,0 +1,82 @@
+# `promtool test rules` fixtures for strive-mcp-params-consent-rules.yaml. Run by scripts/rules-lint.sh
+# on every PR, after `promtool check rules`.
+#
+# Asserted: silent on a counter that stays at 0, fires (warning) on an increase, silent on a counter
+# reset, and silent when the series first appears above 0 (increase() cannot see a rise from nothing,
+# so that first event is invisible by design; the next increase fires).
+rule_files:
+  - strive-mcp-params-consent-rules.yaml
+
+evaluation_interval: 30s
+
+tests:
+  - interval: 1m
+    name: a counter that stays at 0 does not fire
+    input_series:
+      - series: 'mcp_params_consent_visibility_unconfirmed_total{pod="airlock-0"}'
+        values: "0x20"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: McpParamsConsentVisibilityUnconfirmed
+        exp_alerts: []
+
+  - interval: 1m
+    name: an increase fires at warning, and resolves once the window has passed
+    input_series:
+      - series: 'mcp_params_consent_visibility_unconfirmed_total{pod="airlock-0"}'
+        values: "0x5 1 1x20"
+    alert_rule_test:
+      - eval_time: 4m
+        alertname: McpParamsConsentVisibilityUnconfirmed
+        exp_alerts: []
+      - eval_time: 7m
+        alertname: McpParamsConsentVisibilityUnconfirmed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: Airlock did not confirm requester-only parameter consent
+              description: Disable MCP_PARAMS_FULL_MAP_CONSENT and investigate params_consent_visibility_unconfirmed. See docs/runbooks/platform-release-rollback.md.
+              runbook_url: https://git.chifor.me/cchifor/platform/src/branch/main/docs/runbooks/platform-release-rollback.md
+      - eval_time: 15m
+        alertname: McpParamsConsentVisibilityUnconfirmed
+        exp_alerts: []
+
+  - interval: 1m
+    name: a counter reset (pod restart) does not fire
+    input_series:
+      - series: 'mcp_params_consent_visibility_unconfirmed_total{pod="airlock-0"}'
+        values: "4x5 0x15"
+    alert_rule_test:
+      - eval_time: 6m
+        alertname: McpParamsConsentVisibilityUnconfirmed
+        exp_alerts: []
+      - eval_time: 12m
+        alertname: McpParamsConsentVisibilityUnconfirmed
+        exp_alerts: []
+
+  - interval: 1m
+    name: a series first appearing above 0 does not fire (increase() cannot see a rise from nothing)
+    input_series:
+      - series: 'mcp_params_consent_visibility_unconfirmed_total{pod="airlock-0"}'
+        values: "_x5 3x15"
+    alert_rule_test:
+      - eval_time: 8m
+        alertname: McpParamsConsentVisibilityUnconfirmed
+        exp_alerts: []
+
+  - interval: 1m
+    name: a series first appearing above 0 fires on its next increase
+    input_series:
+      - series: 'mcp_params_consent_visibility_unconfirmed_total{pod="airlock-0"}'
+        values: "_x5 3x2 4x15"
+    alert_rule_test:
+      - eval_time: 9m
+        alertname: McpParamsConsentVisibilityUnconfirmed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: Airlock did not confirm requester-only parameter consent
+              description: Disable MCP_PARAMS_FULL_MAP_CONSENT and investigate params_consent_visibility_unconfirmed. See docs/runbooks/platform-release-rollback.md.
+              runbook_url: https://git.chifor.me/cchifor/platform/src/branch/main/docs/runbooks/platform-release-rollback.md
