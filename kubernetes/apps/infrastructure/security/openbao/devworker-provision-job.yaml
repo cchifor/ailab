@@ -110,12 +110,18 @@ data:
     done
 
     # The two reviewer VMs (inventory/hosts.yml, group reviewers; ansible/reviewers.yml). Same
-    # AppRole shape as a dev worker, but the policy is the codex projection read and NOTHING else: a
-    # reviewer has no `cred`, no per-host subtree, and must not see the rest of the dev-workers KV
-    # (gitea PAT, hypervisor key). The mint ceremony is the same one — docs/runbooks/openbao-dev-workers.md (e).
+    # AppRole shape as a dev worker, but the policy is the codex projection read plus the host's OWN
+    # packaged-reviewer document and NOTHING else: a reviewer has no `cred`, and must not see the rest
+    # of the dev-workers KV (gitea PAT, hypervisor key) or the other reviewer's document.
+    # af/reviewers/<host> holds gitea_pat, webhook_secret and router_key for the packaged reviewer
+    # (roles/pr_reviewer, pr_reviewer_packaged_secrets_from_openbao); the operator writes it, this
+    # Job never seeds it. Exactly the path the role's preflight and agent template read
+    # (`bao read af/data/reviewers/<host>`), so no metadata or list grant.
+    # The mint ceremony is the same one — docs/runbooks/openbao-dev-workers.md (e).
     for host in reviewer-1 reviewer-2; do
       bao policy write "$host" - <<EOF
     ${CODEX_AUTH_GRANT}
+    path "af/data/reviewers/${host}" { capabilities = ["read"] }
     EOF
       bao write "auth/approle/role/${host}" \
         token_policies="${host}" \
