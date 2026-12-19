@@ -508,6 +508,40 @@ class ReviewRound1(unittest.TestCase):
         rc, _, err = run_main(base + ["--verify-only"], FakeRouter())   # still live: verify fails
         self.assertEqual(rc, 2)
 
+    def test_incomplete_credential_inventory_is_never_empty(self):
+        for mode in ("missing", "null"):
+            f = FakeRouter(state="revoked", enabled=False)
+            orig = f.api
+
+            def api(method, path, payload=None, orig=orig, mode=mode):
+                st, out = orig(method, path, payload)
+                if method == "GET" and isinstance(out, dict):
+                    out = dict(out)
+                    if mode == "missing":
+                        out.pop("credentials")
+                    else:
+                        out["credentials"] = None
+                return st, out
+            f.api = api
+            with self.assertRaises(rac.Fail):          # verify-only cannot report credentials: [] on a broken reply
+                rac.revoke_binding(f, BINDING, "dw1 canary codex", "canary-pi-codex", 3, CONN, OP, verify_only=True)
+        # After a sent revoke, a broken read-back inventory is a read-back failure (state unknown), not success.
+        f = FakeRouter()
+        orig = f.api
+        posted = []
+
+        def api2(method, path, payload=None):
+            st, out = orig(method, path, payload)
+            if method == "POST":
+                posted.append(1)
+            if method == "GET" and posted and isinstance(out, dict):
+                out = {k: v for k, v in out.items() if k != "credentials"}
+            return st, out
+        f.api = api2
+        out = rac.revoke_binding(f, BINDING, "dw1 canary codex", "canary-pi-codex", 3, CONN, OP)
+        self.assertIsNone(out["accepted"])
+        self.assertIn("readBackError", out)
+
     def test_main_profile_exit_codes(self):
         base = ["revoke-launch-profile", PROFILE, "2", "--expect-name", "canary-pi-codex"]
         self.assertEqual(run_main(base, FakeProfiles())[0], 0)

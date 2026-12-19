@@ -402,10 +402,13 @@ BINDING_REVOKING = ("revocation_pending", "revoked")
 
 def router_inventory(c: Client, bid: str) -> tuple[dict | None, list[dict]]:
     st, out = c.api("GET", "/api/router-credentials")
-    if st != 200 or not isinstance(out, dict) or not isinstance(out.get("bindings"), list):
-        raise Fail(f"GET /api/router-credentials: HTTP {st}")
+    # Both lists must be present: a missing or null credential inventory is an incomplete reply, never "no
+    # credentials" (the procedure relies on this list to verify the Router-side cleanup).
+    if (st != 200 or not isinstance(out, dict) or not isinstance(out.get("bindings"), list)
+            or not isinstance(out.get("credentials"), list)):
+        raise Fail(f"GET /api/router-credentials: HTTP {st}, or bindings/credentials missing")
     b = next((x for x in out["bindings"] if isinstance(x, dict) and x.get("id") == bid), None)
-    creds = [{f: x.get(f) for f in CREDENTIAL_FIELDS} for x in out.get("credentials") or []
+    creds = [{f: x.get(f) for f in CREDENTIAL_FIELDS} for x in out["credentials"]
              if isinstance(x, dict) and x.get("binding_id") == bid]
     return ({f: b.get(f) for f in BINDING_FIELDS} if b else None), creds
 
