@@ -188,9 +188,14 @@ spec:
               value: "0.0.0.0" # default is 127.0.0.1; containers must be reachable
             - name: ROUTER_PORT
               value: "8787"
-            # Phase 1 keeps the 16 MiB cap. Raise it only after the bounded upstream and memory measurements from issue #114.
+            # 32 MiB since 2026-12-19, by owner decision after Codex threads with ~40 full-resolution screenshots hit the
+            # 16 MiB cap (413s on 12-19; issue #114). Memory is bounded by the BUDGET below, not by this cap: the router
+            # reserves body bytes from it before reading, and one principal may hold at most budget x 0.9 / 2 = 57.6 MiB, so a
+            # larger cap means fewer large bodies in flight, not more memory. Keep BUDGET at 128 unless the pod limit rises.
+            # The ChatGPT upstream's own body limit is still unmeasured (#114 Phase 0): above it, callers get the upstream's
+            # error instead of ours.
             - name: ROUTER_CODEX_NATIVE_MAX_BODY_MIB
-              value: "16"
+              value: "32"
             - name: ROUTER_CODEX_NATIVE_BODY_BUDGET_MIB
               value: "128"
             - name: ROUTER_CODEX_NATIVE_BODY_READ_SECONDS
