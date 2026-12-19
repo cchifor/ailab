@@ -1537,9 +1537,8 @@ process cannot decrypt the token fails that run only.
 
 ## Maintenance scale-down (how Flux is kept from undoing it)
 
-Use the normal release gates except for the restoration rule below. Flux reconciles manual
-scale changes. An approved window uses the following sequence. Routine image updates
-leave the markers off.
+Use reviewed Git commits throughout. Flux reconciles manual scale changes. An approved window
+uses the following sequence. Routine image updates leave the markers off.
 
 1. In `kubernetes/apps/apps/edge/proxy/maintenance.yaml` change only `data`. Use
    `{specpulse-ai: ""}` for an app-only stop or `{specpulse-ai: "", specpulse-ai-auth: ""}`
@@ -1567,21 +1566,6 @@ write. Admin VLAN peers (including other devices) and the two hosts' allowed clu
 continue to the normal sign-in and backend routes. If the backend is down they see the scheduled
 page too. The tunnel has no bypass. The Gatus login check pages after five minutes, including
 during planned windows. Expect that page and check for recovery.
-
-### Restoration PR for a hosted data refresh
-
-The owner approved a standing exception on 2026-12-19 (SpecPulse #145, decision 5).
-Keep `no-automerge` on restoration PR B. Only the operator can use the existing owner
-merge procedure used for #2468 without waiting for CI and reviews.
-
-- Compare both pinned diffs with `git diff <base> <head>`. A may change only
-  `Deployment/specpulse-hosted` in `kubernetes/apps/specpulse-hosted/app/deployment.yaml`,
-  setting `spec.replicas` from 1 to 0. B must change only that value back to 1.
-- Verify that `install` and `helper-down` succeeded and the helper pod is gone.
-  Record these checks and both diffs with the window. Recheck the exact head at merge.
-  Stop if a check fails, the diff changes or the procedure is unavailable.
-- After B, run `wait-up` and `postcheck`. The usual CI and review gates still apply
-  to A, both marker changes, any other diff and every other release.
 
 ### Check the marker in both directions
 
@@ -1672,7 +1656,9 @@ heads. We compared all 15 proxy resources on the final base `3eec647c`. Enabling
 changed only the two marker keys. Both merge orders restored the exact baseline.
 The recovery override in #2492 was temporary. Cleanup removed the source keys, the
 override and its test assertions together with no change in rendered resources.
-Never revert #2492 on its own.
+Keep the recovered state. Reverting the cleanup would restore both source keys behind
+the override. Removing that override alone would activate both public switches. Use
+a forward change that keeps the source keys empty.
 
 | Observation | Enable #2491 (`9845cb13`) | Disable #2492 (`4fde1ec2`) |
 | --- | --- | --- |
