@@ -246,5 +246,203 @@ class RevokeExit(unittest.TestCase):
         self.assertIn("does NOT show the key revoked", err)
 
 
+CONN = "b3b1be1a-275c-4a2e-b515-428b39c43171"
+HOLDER = "bbb151f1-a615-4e42-a8ef-215134a72dc5"
+JOURNAL = "bbe0a6fb-25ea-44f8-8c21-5cba89f07aeb"
+OBS_AT = "2026-11-27T10:43:19.123456Z"
+OP = "6f1d0c2e-0000-4000-8000-00000000000a"
+
+
+class FakeHolderHub:
+    """GET/POST the v0.25.5 holder-observation routes. The retire commits unless told otherwise; `replay` makes the
+    row already gone and the POST answer replayed:true, as after a lost response."""
+
+    def __init__(self, obs=True, retire_status=200, commits=True, drop_key=False, raises=False, read_back_fails=False):
+        self.obs = {"holderId": HOLDER, "journalId": JOURNAL, "observedAt": OBS_AT, "admissionPaused": True,
+                    "stale": True} if obs else None
+        self.retire_status, self.commits, self.drop_key = retire_status, commits, drop_key
+        self.raises, self.read_back_fails, self.calls = raises, read_back_fails, []
+
+    def api(self, method, path, payload=None):
+        self.calls.append((method, path))
+        base = f"/api/connectors/{CONN}/holder-observation"
+        if method == "GET" and path == base:
+            if self.read_back_fails and any(m == "POST" for m, _ in self.calls):
+                return 502, None
+            return 200, ({} if self.drop_key else {"observation": self.obs})
+        if method == "POST" and path == base + "/retire":
+            replayed = self.obs is None
+            if self.commits:
+                self.obs = None
+            if self.raises:
+                raise TimeoutError("timed out")
+            if self.retire_status != 200:
+                return self.retire_status, {"code": "holder_observation_mismatch", "current": self.obs}
+            return 200, {"retired": {"holderId": HOLDER}, "observation": None, "operationId": payload["operationId"],
+                         "replayed": replayed}
+        raise AssertionError(f"unexpected call {method} {path}")
+
+
+class HolderObservation(unittest.TestCase):
+    def retire(self, hub, **kw):
+        args = dict(holder=HOLDER, journal=JOURNAL, observed_at=OBS_AT, reason="operator session", op_id=OP)
+        args.update(kw)
+        return rac.retire_observation(hub, CONN, **args)
+
+    def test_get_requires_the_observation_key(self):
+        self.assertEqual(rac.get_observation(FakeHolderHub(), CONN)["holderId"], HOLDER)
+        self.assertIsNone(rac.get_observation(FakeHolderHub(obs=False), CONN))
+        with self.assertRaises(rac.Fail):
+            rac.get_observation(FakeHolderHub(drop_key=True), CONN)  # a missing key is not "absent"
+
+    def test_mismatch_sends_nothing(self):
+        for kw in ({"holder": "91e44418-a839-400a-a034-7172cf727f8e"}, {"journal": None},
+                   {"observed_at": "2026-11-27T10:43:19.123457Z"}):  # one microsecond off
+            hub = FakeHolderHub()
+            with self.assertRaises(rac.Fail):
+                self.retire(hub, **kw)
+            self.assertEqual(hub.calls, [("GET", f"/api/connectors/{CONN}/holder-observation")])
+
+    def test_success_needs_the_reply_and_the_read_back(self):
+        hub = FakeHolderHub()
+        out = self.retire(hub)
+        self.assertIs(out["retired"], True)
+        self.assertEqual([m for m, _ in hub.calls], ["GET", "POST", "GET"])
+        self.assertEqual((out["status"], out["body"]["operationId"], out["body"]["replayed"]), (200, OP, False))
+        self.assertIsNone(out["after"])
+
+    def test_retry_after_a_lost_response_replays(self):
+        hub = FakeHolderHub(obs=False)  # the first attempt committed; its answer was lost
+        out = self.retire(hub)
+        self.assertEqual([m for m, _ in hub.calls], ["GET", "POST", "GET"])  # sent although absent: the hub decides
+        self.assertIs(out["body"]["replayed"], True)
+        self.assertIs(out["retired"], True)
+
+    def test_refusal_or_ambiguity_is_never_success(self):
+        out = self.retire(FakeHolderHub(retire_status=409, commits=False))
+        self.assertIs(out["retired"], False)
+        self.assertIsNotNone(out["after"])
+        out = self.retire(FakeHolderHub(raises=True))           # committed, answer lost
+        self.assertIsNone(out["status"])
+        self.assertIs(out["retired"], False)                    # reply not seen: rerun with the same id
+        out = self.retire(FakeHolderHub(read_back_fails=True))
+        self.assertIsNone(out["retired"])
+        self.assertIn("readBackError", out)
+
+    def test_main_exit_codes_and_retry_hint(self):
+        base = ["relay-admin-call.py", "--username", "u@x", "retire-holder-observation", CONN, "--holder", HOLDER,
+                "--journal", JOURNAL, "--observed-at", OBS_AT, "--reason", "operator session", "--operation-id", OP]
+        for hub, rc in ((FakeHolderHub(), 0), (FakeHolderHub(raises=True), 2)):
+            out, err = io.StringIO(), io.StringIO()
+            with mock.patch.object(sys, "argv", base), mock.patch.object(sys, "stdin", io.StringIO("pw\n")), \
+                    mock.patch.object(sys, "stdout", out), mock.patch.object(sys, "stderr", err), \
+                    mock.patch.object(rac, "Client", return_value=hub), mock.patch.object(rac, "login"), \
+                    mock.patch.object(rac, "logout", return_value=("ok", True)):
+                self.assertEqual(rac.main(), rc)
+            if rc:
+                self.assertIn("SAME --operation-id", err.getvalue())
+
+    def test_arguments(self):
+        def code(*extra):
+            argv = ["relay-admin-call.py", "--username", "u@x", "retire-holder-observation", CONN, "--holder", HOLDER,
+                    "--journal", JOURNAL, "--reason", "r", "--operation-id", OP, *extra]
+            with mock.patch.object(sys, "argv", argv), mock.patch.object(sys, "stderr", io.StringIO()), \
+                    mock.patch.object(rac, "login", side_effect=AssertionError("must not reach login")):
+                with self.assertRaises(SystemExit) as cm:
+                    rac.main()
+            return cm.exception.code
+        self.assertEqual(code("--observed-at", "2026-11-27T10:43:19Z"), 2)          # JS-truncated form refused
+        self.assertEqual(code("--observed-at", "2026-11-27 10:43:19.123456+00"), 2)
+
+
+PROFILE = "fdb56ca5-908b-40ee-94b3-aac735dd8622"
+
+
+class FakeProfiles:
+    def __init__(self, enabled=True, sticks=True):
+        self.rows = [{"id": PROFILE, "revision": 2, "connector_id": CONN, "name": "canary-pi-codex", "enabled": enabled,
+                      "created_at": "2026-11-20T00:00:00Z", "definition": {"big": "x"}},
+                     {"id": PROFILE, "revision": 1, "connector_id": CONN, "name": "canary-pi-codex", "enabled": False}]
+        self.sticks, self.calls = sticks, []
+
+    def api(self, method, path, payload=None):
+        self.calls.append((method, path))
+        if method == "GET" and path == "/api/agent-profiles":
+            return 200, [dict(r) for r in self.rows]
+        if method == "POST" and path == f"/api/agent-profiles/{PROFILE}/revisions/2/revoke":
+            assert payload == {}
+            if self.sticks:
+                self.rows[0]["enabled"] = False
+            return 200, {"ok": True}
+        raise AssertionError(f"unexpected call {method} {path}")
+
+
+class LaunchProfiles(unittest.TestCase):
+    def test_revoke_checks_name_and_state_then_reads_back(self):
+        f = FakeProfiles()
+        out = rac.revoke_profile(f, PROFILE, 2, "canary-pi-codex")
+        self.assertIs(out["revoked"], True)
+        self.assertNotIn("definition", out["before"])           # the projection drops the profile body
+        self.assertEqual([m for m, _ in f.calls], ["GET", "POST", "GET"])
+
+    def test_refusals_send_nothing(self):
+        for args, f in (((PROFILE, 2, "other"), FakeProfiles()), ((PROFILE, 3, "canary-pi-codex"), FakeProfiles()),
+                        ((PROFILE, 2, "canary-pi-codex"), FakeProfiles(enabled=False))):
+            with self.assertRaises(rac.Fail):
+                rac.revoke_profile(f, *args)
+            self.assertEqual(f.calls, [("GET", "/api/agent-profiles")])
+
+    def test_read_back_decides(self):
+        self.assertIs(rac.revoke_profile(FakeProfiles(sticks=False), PROFILE, 2, "canary-pi-codex")["revoked"], False)
+
+
+BINDING = "a0f57684-0000-4000-8000-000000000001"
+
+
+class FakeRouter:
+    def __init__(self, **over):
+        self.b = {"id": BINDING, "name": "dw1 canary codex", "host_id": CONN, "grant_spec": {"routes": ["canary-pi-codex"]},
+                  "enabled": True, "revision": 3, "generation": 1, "state": "ready", "connection_id": "x",
+                  "execution_identity": "c4"}
+        self.b.update(over)
+        self.calls = []
+
+    def api(self, method, path, payload=None):
+        self.calls.append((method, path, payload))
+        if method == "GET" and path == "/api/router-credentials":
+            cred = {"id": "c1", "binding_id": BINDING, "generation": 1, "state": "active", "revoke_requested": False,
+                    "remote_acknowledged": False, "cleanup_pending": False, "router_key_id": "key_abc"}
+            return 200, {"bindings": [dict(self.b)], "credentials": [cred], "consumers": []}
+        if method == "POST" and path == f"/api/router-credentials/{BINDING}/revoke":
+            self.b.update(state="revocation_pending", enabled=False)
+            return 202, {"bindingId": BINDING}
+        raise AssertionError(f"unexpected call {method} {path}")
+
+
+class RouterBindings(unittest.TestCase):
+    def revoke(self, f, **kw):
+        a = dict(name="dw1 canary codex", route="canary-pi-codex", revision=3, host=CONN, op_id=OP)
+        a.update(kw)
+        return rac.revoke_binding(f, BINDING, **a)
+
+    def test_revoke_sends_revision_and_operation_then_reads_back(self):
+        f = FakeRouter()
+        out = self.revoke(f)
+        self.assertIs(out["accepted"], True)
+        self.assertEqual(f.calls[1][2], {"operationId": OP, "revision": 3})
+        self.assertEqual(out["after"]["state"], "revocation_pending")
+        self.assertNotIn("router_key_id", out["credentials"][0])
+
+    def test_refusals_send_nothing(self):
+        cases = [({}, {"name": "other"}), ({"grant_spec": {"routes": ["canary-pi-codex", "default"]}}, {}),
+                 ({}, {"route": "canary-pi-qwen"}), ({}, {"revision": 2}), ({}, {"host": PROFILE}),
+                 ({"state": "revocation_pending"}, {}), ({"enabled": False}, {})]
+        for over, kw in cases:
+            f = FakeRouter(**over)
+            with self.assertRaises(rac.Fail):
+                self.revoke(f, **kw)
+            self.assertEqual([c[0] for c in f.calls], ["GET"], (over, kw))
+
+
 if __name__ == "__main__":
     unittest.main()

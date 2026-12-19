@@ -23,6 +23,25 @@ OPs (the allowlist; nothing else is reachable):
                                         (the console's Revoke: it closes the key's session, the identity
                                         stays for history); then GET again, whatever the DELETE answered:
                                         done only when the read-back says `revoked`
+    get-holder-observation CONNECTOR    GET /api/connectors/CONNECTOR/holder-observation (Relay >= v0.25.5); the
+                                        reply must carry the `observation` key (null or the row)
+    retire-holder-observation CONNECTOR --holder ID --journal ID|null --observed-at TEXT --reason TEXT
+                                        --operation-id ID
+                                        refuses, sending nothing, when an observation is present and differs from
+                                        holder/journal/observedAt; else POST .../holder-observation/retire with
+                                        the given operationId (mint it ONCE and reuse it on a retry: the hub
+                                        replays a committed retire), then GET again: done only when the reply
+                                        has `observation: null` with this operationId AND the read-back is null
+    revoke-launch-profile ID REVISION --expect-name NAME
+                                        GET /api/agent-profiles: that revision must exist, carry NAME and be
+                                        enabled; POST .../revisions/REVISION/revoke {}; done when it reads disabled
+    revoke-router-binding ID --expect-name NAME --expect-route ROUTE --expect-revision N [--expect-host ID]
+                                        [--operation-id ID]
+                                        GET /api/router-credentials: the binding must carry NAME, routes exactly
+                                        [ROUTE], revision N (and host), and not be revoking already; POST
+                                        .../revoke {operationId, revision}; done when it reads revocation_pending
+                                        or revoked and disabled. The Router-side cleanup settles later: check its
+                                        credentials until acknowledged with no cleanup pending
 
 Flow: Relay /api/auth/oidc -> Keycloak login form (#kc-form-login) -> Relay /api/auth/callback ->
 relay_session (memory only) -> /api/auth/me must say role admin -> the OP -> POST /api/auth/logout
@@ -57,6 +76,7 @@ UUID_RE = re.compile(r"^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]
 KEY_FIELDS = ("id", "name", "prefix", "source", "state", "principalName", "role", "reportedHost",
               "reportedHarness", "createdAt", "activatedAt", "lastUsedAt", "expiresAt", "revokedAt", "revokedBy")
 RECENT_USE_S = 24 * 3600  # revoke-agent-key refuses a key used more recently unless --allow-recently-used
+OBSERVED_AT_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{6}Z$")  # the hub's exact microsecond text
 
 
 class Fail(Exception):
@@ -262,6 +282,141 @@ def revoke_key(c: Client, key_id: str, name: str, host: str | None, allow_recent
     return report
 
 
+def _call(c: Client, method: str, path: str, payload: dict | None = None) -> dict:
+    """One mutating call whose outcome a read-back decides: never raises, records a transport error instead."""
+    try:
+        st, out = c.api(method, path, payload)
+        return {"status": st, "body": redact(out)}
+    except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the change may have committed
+        return {"status": None, "error": f"{type(e).__name__}: {e}"[:200]}
+
+
+def _read_back(fn):
+    """(value, None) or (None, error text): a read-back failure is reported, never raised, once something was sent."""
+    try:
+        return fn(), None
+    except Exception as e:  # noqa: BLE001
+        return None, f"{type(e).__name__}: {e}"[:200]
+
+
+# ---- holder observation (Relay v0.25.5: server/agent-sessions/holder-observation.ts) ----
+def get_observation(c: Client, connector: str):
+    """The connector's holder observation, or None. The hub always sends the `observation` key; a reply without it
+    is refused rather than read as "absent"."""
+    st, out = c.api("GET", f"/api/connectors/{connector}/holder-observation")
+    if st != 200 or not isinstance(out, dict) or "observation" not in out:
+        raise Fail(f"GET holder-observation: HTTP {st}, or the reply has no 'observation' key")
+    return out["observation"]
+
+
+HOLDER_KEYS = ("holderId", "journalId", "observedAt")
+
+
+def retire_observation(c: Client, connector: str, holder: str, journal: str | None, observed_at: str, reason: str,
+                       op_id: str) -> dict:
+    """Refuses before sending (Fail) when an observation is present and differs. With none present it still sends:
+    only the hub can tell a replay of this operationId (200, replayed) from an absent row (404). Once sent, the
+    report's `retired` is decided by the reply AND a read-back; it never raises after sending."""
+    before = get_observation(c, connector)
+    want = dict(zip(HOLDER_KEYS, (holder, journal, observed_at)))
+    if before is not None:
+        diff = {k: before.get(k) for k in HOLDER_KEYS if before.get(k) != want[k]}
+        if diff:
+            raise Fail(f"retire-holder-observation: refused, nothing sent: the current observation differs: {json.dumps(diff)}")
+    r = _call(c, "POST", f"/api/connectors/{connector}/holder-observation/retire",
+              {"operationId": op_id, **want, "reason": reason})
+    after, err = _read_back(lambda: get_observation(c, connector))
+    body = r.get("body")
+    ok_reply = (r.get("status") == 200 and isinstance(body, dict) and "observation" in body
+                and body["observation"] is None and body.get("operationId") == op_id)
+    report = {**r, "operationId": op_id, "before": before, "after": after,
+              "retired": None if err else (ok_reply and after is None)}
+    if err:
+        report["readBackError"] = err
+    return report
+
+
+# ---- launch profiles (server/agent-sessions/profiles.ts) ----
+PROFILE_FIELDS = ("id", "revision", "connector_id", "name", "enabled", "created_at")
+
+
+def list_profiles(c: Client) -> list[dict]:
+    st, out = c.api("GET", "/api/agent-profiles")
+    if st != 200 or not isinstance(out, list):
+        raise Fail(f"GET /api/agent-profiles: HTTP {st}")
+    return [{f: p.get(f) for f in PROFILE_FIELDS} for p in out if isinstance(p, dict)]
+
+
+def revoke_profile(c: Client, pid: str, rev: int, name: str) -> dict:
+    find = lambda: next((p for p in list_profiles(c) if p["id"] == pid and p["revision"] == rev), None)  # noqa: E731
+    before = find()
+    if before is None:
+        raise Fail("revoke-launch-profile: refused, nothing sent: no such profile revision")
+    if before["name"] != name:
+        raise Fail(f"revoke-launch-profile: refused, nothing sent: the name is {before['name']!r}, not {name!r}")
+    if before["enabled"] is not True:
+        raise Fail("revoke-launch-profile: refused, nothing sent: that revision is already disabled")
+    r = _call(c, "POST", f"/api/agent-profiles/{pid}/revisions/{rev}/revoke", {})
+    after, err = _read_back(find)
+    report = {**r, "before": before, "after": after,
+              "revoked": None if err else (bool(after) and after.get("enabled") is False)}
+    if err:
+        report["readBackError"] = err
+    return report
+
+
+# ---- Router credential bindings (server/router-credentials) ----
+BINDING_FIELDS = ("id", "name", "host_id", "grant_spec", "enabled", "revision", "generation", "state", "updated_at")
+CREDENTIAL_FIELDS = ("id", "binding_id", "generation", "state", "revoke_requested", "remote_acknowledged",
+                     "cleanup_pending", "failure_code", "updated_at")
+
+
+def router_inventory(c: Client, bid: str) -> tuple[dict | None, list[dict]]:
+    st, out = c.api("GET", "/api/router-credentials")
+    if st != 200 or not isinstance(out, dict) or not isinstance(out.get("bindings"), list):
+        raise Fail(f"GET /api/router-credentials: HTTP {st}")
+    b = next((x for x in out["bindings"] if isinstance(x, dict) and x.get("id") == bid), None)
+    creds = [{f: x.get(f) for f in CREDENTIAL_FIELDS} for x in out.get("credentials") or []
+             if isinstance(x, dict) and x.get("binding_id") == bid]
+    return ({f: b.get(f) for f in BINDING_FIELDS} if b else None), creds
+
+
+def binding_refusal(b: dict | None, name: str, route: str, revision: int, host: str | None) -> str | None:
+    if b is None:
+        return "no such binding"
+    if b.get("name") != name:
+        return f"the name is {b.get('name')!r}, not {name!r}"
+    routes = (b.get("grant_spec") or {}).get("routes") if isinstance(b.get("grant_spec"), dict) else None
+    if routes != [route]:
+        return f"the binding's routes are {routes!r}, not exactly [{route!r}]"
+    if b.get("revision") != revision:
+        return f"the revision is {b.get('revision')!r}, not {revision}"
+    if host is not None and b.get("host_id") != host:
+        return f"the host is {b.get('host_id')!r}, not {host!r}"
+    if b.get("state") in ("revocation_pending", "revoked") or b.get("enabled") is False:
+        return f"the binding is already {b.get('state')!r} (enabled={b.get('enabled')!r})"
+    return None
+
+
+def revoke_binding(c: Client, bid: str, name: str, route: str, revision: int, host: str | None, op_id: str) -> dict:
+    before, before_creds = router_inventory(c, bid)
+    why = binding_refusal(before, name, route, revision, host)
+    if why:
+        raise Fail(f"revoke-router-binding: refused, nothing sent: {why}")
+    r = _call(c, "POST", f"/api/router-credentials/{bid}/revoke", {"operationId": op_id, "revision": revision})
+    inv, err = _read_back(lambda: router_inventory(c, bid))
+    after, creds = inv if inv else (None, [])
+    report = {**r, "operationId": op_id, "before": before, "credentialsBefore": before_creds, "after": after,
+              "credentials": creds,
+              # Accepted = the hub took the revocation: the Router-side cleanup settles later (check it, as the
+              # procedure's gate does, until every credential is acknowledged with no cleanup pending).
+              "accepted": None if err else (bool(after) and after.get("state") in ("revocation_pending", "revoked")
+                                            and after.get("enabled") is False)}
+    if err:
+        report["readBackError"] = err
+    return report
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--relay", default="https://relay.chifor.me")
@@ -275,9 +430,35 @@ def main() -> int:
     rk = sub.add_parser("revoke-agent-key"); rk.add_argument("id")
     rk.add_argument("--expect-name", required=True); rk.add_argument("--expect-host")
     rk.add_argument("--allow-recently-used", action="store_true")
+    gh = sub.add_parser("get-holder-observation"); gh.add_argument("id")
+    rh = sub.add_parser("retire-holder-observation"); rh.add_argument("id")
+    rh.add_argument("--holder", required=True); rh.add_argument("--journal", required=True)
+    rh.add_argument("--observed-at", required=True); rh.add_argument("--reason", required=True)
+    rh.add_argument("--operation-id", required=True)
+    rp = sub.add_parser("revoke-launch-profile"); rp.add_argument("id"); rp.add_argument("revision", type=int)
+    rp.add_argument("--expect-name", required=True)
+    rb = sub.add_parser("revoke-router-binding"); rb.add_argument("id")
+    rb.add_argument("--expect-name", required=True); rb.add_argument("--expect-route", required=True)
+    rb.add_argument("--expect-revision", type=int, required=True); rb.add_argument("--expect-host")
+    rb.add_argument("--operation-id")
     a = p.parse_args()
     if getattr(a, "id", None) is not None and not UUID_RE.match(a.id):
         p.error("ID must be a lowercase UUID")
+    for opt in ("holder", "operation_id", "expect_host"):
+        v = getattr(a, opt, None)
+        if v is not None and a.op != "revoke-agent-key" and not UUID_RE.match(v):
+            p.error(f"--{opt.replace('_', '-')} must be a lowercase UUID")
+    if a.op == "retire-holder-observation":
+        if a.journal != "null" and not UUID_RE.match(a.journal):
+            p.error("--journal must be a lowercase UUID, or null")
+        if not OBSERVED_AT_RE.match(a.observed_at):
+            p.error("--observed-at must be the exact text get-holder-observation printed (YYYY-MM-DDTHH:MM:SS.ffffffZ)")
+        if not 1 <= len(a.reason.strip()) <= 200:
+            p.error("--reason must be 1..200 characters")
+    if a.op == "revoke-launch-profile" and (a.revision < 1 or not a.expect_name.strip()):
+        p.error("REVISION must be positive and --expect-name non-empty")
+    if a.op == "revoke-router-binding" and (a.expect_revision < 1 or not a.expect_name.strip() or not a.expect_route.strip()):
+        p.error("--expect-revision must be positive; --expect-name and --expect-route non-empty")
     if a.op == "enrollment-token" and not 60 <= a.ttl <= 3600:
         p.error("--ttl must be 60..3600")
     if a.op == "revoke-agent-key" and not a.expect_name.strip():
@@ -317,6 +498,30 @@ def main() -> int:
             if not out["revoked"]:
                 raise Fail(f"revoke-agent-key: the DELETE was sent ({sent}) and the read-back does NOT show the key "
                            "revoked")
+        elif a.op == "get-holder-observation":
+            print(json.dumps({"status": 200, "body": {"observation": get_observation(c, a.id)}}, indent=1))
+        elif a.op == "retire-holder-observation":
+            out = retire_observation(c, a.id, a.holder, None if a.journal == "null" else a.journal, a.observed_at,
+                                     a.reason, a.operation_id)
+            print(json.dumps(out, indent=1))
+            if out["retired"] is not True:
+                raise Fail("retire-holder-observation: NOT confirmed (HTTP {}, read-back {}). Rerun with the SAME "
+                           "--operation-id: the hub replays a committed retire".format(
+                               out.get("status") or out.get("error"),
+                               "failed" if out["retired"] is None else ("absent" if out["after"] is None else "present")))
+        elif a.op == "revoke-launch-profile":
+            out = revoke_profile(c, a.id, a.revision, a.expect_name)
+            print(json.dumps(out, indent=1))
+            if out["revoked"] is not True:
+                raise Fail("revoke-launch-profile: the revoke was sent ({}) but the read-back does not show it "
+                           "disabled".format(out.get("status") or out.get("error")))
+        elif a.op == "revoke-router-binding":
+            out = revoke_binding(c, a.id, a.expect_name, a.expect_route, a.expect_revision, a.expect_host,
+                                 a.operation_id or str(uuid.uuid4()))
+            print(json.dumps(out, indent=1))
+            if out["accepted"] is not True:
+                raise Fail("revoke-router-binding: the revoke was sent ({}) but the read-back does not show it "
+                           "revoking; check with the same --operation-id".format(out.get("status") or out.get("error")))
         else:
             path = {"me": "/api/auth/me", "list-installations": "/api/infrastructure/installations",
                     "get-installation": f"/api/infrastructure/installations/{getattr(a, 'id', '')}"}[a.op]
