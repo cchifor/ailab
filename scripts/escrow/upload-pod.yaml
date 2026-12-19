@@ -1,0 +1,41 @@
+# Throwaway rclone pod for upload.sh. POD_NAME is replaced per run, so concurrent runs never share a pod.
+apiVersion: v1
+kind: Pod
+metadata:
+  name: POD_NAME
+  namespace: backup-offsite
+  labels: { app.kubernetes.io/name: escrow-upload }
+spec:
+  restartPolicy: Never
+  activeDeadlineSeconds: 1800
+  securityContext:
+    runAsNonRoot: true
+    runAsUser: 1000
+    fsGroup: 1000
+    seccompProfile: { type: RuntimeDefault }
+  containers:
+    - name: rclone
+      image: rclone/rclone:1.76.1@sha256:62dae32d3bf7a5d665b6bdb184ae8a154f94a4ef3481de0172d9f25768166134
+      command: ["sleep", "1500"]
+      env:
+        - { name: HOME, value: /tmp }
+      volumeMounts:
+        - { name: config, mountPath: /config, readOnly: true }
+        - { name: versitygw-ca, mountPath: /etc/ssl/versitygw, readOnly: true }
+        - { name: scratch, mountPath: /tmp }
+      securityContext:
+        allowPrivilegeEscalation: false
+        capabilities: { drop: ["ALL"] }
+      resources:
+        requests: { cpu: 50m, memory: 64Mi }
+        limits: { memory: 256Mi }
+  volumes:
+    - name: config
+      secret:
+        secretName: rclone-offsite-config
+        items: [{ key: rclone.conf, path: rclone.conf }]
+    - name: versitygw-ca
+      configMap:
+        name: versitygw-ca
+    - name: scratch          # holds the writable copy of rclone.conf (it carries the Drive token): RAM, never disk
+      emptyDir: { medium: Memory, sizeLimit: 16Mi }
