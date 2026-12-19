@@ -759,6 +759,46 @@ the session scratchpad clone — hand the tfstate to the main checkout and verif
 > `ssh c4@192.168.0.24 md5sum /usr/local/lib/reviewbot/reviewbot.py` against
 > `md5sum ansible/roles/pr_reviewer/files/reviewbot.py` on main.
 
+### Stage the packaged reviewer or roll back
+
+Use the same `pr_reviewer_mode` on both hosts. Quote `"off"` in YAML.
+
+| Mode | `reviewbot.service` | `reviewer.service` |
+|---|---|---|
+| `legacy` (default) | Current service and hooks | Stopped and disabled if installed |
+| `staged` | Current service and hooks | Installed, stopped and disabled |
+| `off` | Stopped and disabled | Stopped and disabled |
+| `packaged` | Stopped and disabled | Enabled and running on 127.0.0.1 port 8478 |
+
+**Stage** after owner review of a release. From `ansible/` on the normal SOPS controller,
+set `WHEEL_URL` to the reviewed HTTPS wheel URL and `SHA256` to its lowercase digest. Run
+both hosts together, outside the daily converge window.
+
+```bash
+ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=staged \
+  -e "pr_reviewer_wheel_url=$WHEEL_URL" -e "pr_reviewer_wheel_sha256=$SHA256"
+ansible reviewers -b -m command -a 'systemctl show -p Id,UnitFileState,ActiveState reviewbot.service reviewer.service'
+```
+
+Check both recaps and confirm only reviewbot is enabled and active. The role validates
+`/etc/reviewer/config.toml` with the wheel in `/opt/reviewer/<sha256>`. Never start a second
+publisher as a test. The next scheduled run uses the settings on main. Keep persistent
+pins and mode together in the owner-reviewed `group_vars/reviewers.yml`.
+
+**Keep production on legacy or staged.** Packaged mode reserves `cchifor/forge` and stops
+its legacy worker. It cannot provide Forge chunk reviews. Before a separate owner-approved
+handoff, provision the per-host OpenBao files in place of the reviewbot paths in
+`pr_reviewer_credential_files`, verify both identities and the v2 policy on
+`chifor/reviewer-coord` main (owner `chifor`, automerge off), and reconcile outstanding work.
+Systemd reads the credential files on service start. Restart after rotation.
+
+**Roll back staging** with `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=legacy`
+and repeat the status check. Restore legacy in the scheduled inventory too. Installed files
+stay in place. If packaged ever ran, suspend scheduled convergence, freeze hooks, drain
+both hosts and converge `off` first. If both units are enabled the role refuses the mixed
+state. Stop and disable both manually after draining. Reconcile pending publications and
+merge results with the legacy queues before restoring legacy service and hooks.
+
 ### Seats: the codex persona holds several subscriptions
 
 > **RETIRED 2026-10-26: both personas review through llm-router only** (§ "Router seats" below).

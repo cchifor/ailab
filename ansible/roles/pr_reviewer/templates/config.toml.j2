@@ -1,0 +1,60 @@
+# {{ ansible_managed }}
+# Forge stays on its chunk protocol. Ownership and merge grants live in policy.json.
+repos = [
+{% for repo in pr_reviewer_repos %}
+  {{ ('gitea:' ~ repo) | to_json }},
+{% endfor %}
+]
+
+[instance]
+kind = {{ pr_reviewer_persona | to_json }}
+name = {{ inventory_hostname | to_json }}
+state_dir = "/var/lib/reviewer"
+reconcile_s = {{ pr_reviewer_reconcile_s }}
+
+[[forges]]
+name = "gitea"
+type = "gitea"
+url = {{ pr_reviewer_gitea_url | to_json }}
+username = {{ pr_reviewer_bots[pr_reviewer_persona].login | to_json }}
+token_file = "/run/credentials/reviewer.service/gitea_pat"
+webhook_secret_file = "/run/credentials/reviewer.service/webhook_secret"
+coord_repo = {{ (pr_reviewer_coord_owner ~ '/reviewer-coord') | to_json }}
+coord_ref = "main"
+reserved_repos = ["cchifor/forge"]
+reserved_login_prefixes = ["reviewer-"]
+required_merge_personas = {{ pr_reviewer_merge_personas | to_json }}
+{% for kind, bot in pr_reviewer_bots.items() %}
+bots.{{ kind }} = { login = {{ bot.login | to_json }}, user_id = {{ bot.user_id }} }
+{% endfor %}
+
+{% set seat = pr_reviewer_llm_seats[0] %}
+[[seats]]
+name = "router"
+type = "router"
+url = {{ seat.router_url | to_json }}
+key_file = "/run/credentials/reviewer.service/router_key"
+route = {{ seat.route | to_json }}
+models = {{ pr_reviewer_llm_models | to_json }}
+{% for tier, model in seat.models.items() %}
+routes.{{ tier }} = {{ model | to_json }}
+{% endfor %}
+{% for tier, cap in (seat.max_tokens | default({})).items() %}
+max_tokens.{{ tier }} = {{ cap }}
+{% endfor %}
+
+[review]
+llm_timeout_s = {{ pr_reviewer_llm_timeout_s }}
+max_diff_bytes = {{ pr_reviewer_max_diff_bytes }}
+max_raw_bytes = {{ pr_reviewer_max_raw_bytes }}
+max_comments = {{ pr_reviewer_max_comments }}
+exclude_globs = {{ pr_reviewer_exclude_globs | to_json }}
+doc_globs = {{ pr_reviewer_doc_globs | to_json }}
+exclude_gitattributes = false
+base_branches = []
+approve = true
+signature = ""
+
+[api]
+listen = "127.0.0.1"
+port = 8478

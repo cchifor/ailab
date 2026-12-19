@@ -1,0 +1,82 @@
+---
+- name: Check packaged reviewer credential sources before switching
+  ansible.builtin.command:
+    argv: [test, -s, "{{ item }}"]
+  loop: "{{ pr_reviewer_credential_files.values() | list }}"
+  changed_when: false
+  when: pr_reviewer_mode == 'packaged'
+
+- name: Install packaged reviewer prerequisites
+  ansible.builtin.apt:
+    name: [git, python3-venv]
+    state: present
+
+- name: Create the reviewer service group
+  ansible.builtin.group:
+    name: reviewer
+    system: true
+
+- name: Create the reviewer service account
+  ansible.builtin.user:
+    name: reviewer
+    group: reviewer
+    system: true
+    shell: /usr/sbin/nologin
+    home: /var/lib/reviewer
+    create_home: false
+
+- name: Create root-owned reviewer directories
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: "{{ item.group }}"
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: /etc/reviewer, group: reviewer, mode: "0750" }
+    - { path: /opt/reviewer, group: root, mode: "0755" }
+    - { path: "{{ pr_reviewer_venv }}", group: root, mode: "0755" }
+
+- name: Fetch and verify the release wheel
+  ansible.builtin.get_url:
+    url: "{{ pr_reviewer_wheel_url }}"
+    checksum: "sha256:{{ pr_reviewer_wheel_sha256 }}"
+    dest: "{{ pr_reviewer_venv }}/{{ pr_reviewer_wheel_url | basename }}"
+    owner: root
+    group: root
+    mode: "0644"
+  when: not ansible_check_mode
+
+- name: Create a venv for this release
+  ansible.builtin.command:
+    cmd: "/usr/bin/python3 -m venv {{ pr_reviewer_venv }}"
+    creates: "{{ pr_reviewer_venv }}/bin/pip"
+
+- name: Install only the verified wheel
+  ansible.builtin.command:
+    cmd: >-
+      {{ pr_reviewer_venv }}/bin/python -m pip install --no-index --no-deps
+      {{ pr_reviewer_venv }}/{{ pr_reviewer_wheel_url | basename }}
+    creates: "{{ pr_reviewer_venv }}/bin/reviewer"
+  register: pr_reviewer_install
+
+- name: Validate and install reviewer configuration
+  ansible.builtin.template:
+    src: config.toml.j2
+    dest: /etc/reviewer/config.toml
+    owner: root
+    group: reviewer
+    mode: "0640"
+    validate: >-
+      {{ pr_reviewer_venv }}/bin/python -I -c
+      'import sys; from reviewer.config import load; load(sys.argv[1])' %s
+  register: pr_reviewer_config
+
+- name: Install the packaged reviewer unit
+  ansible.builtin.template:
+    src: reviewer.service.j2
+    dest: /etc/systemd/system/reviewer.service
+    owner: root
+    group: root
+    mode: "0644"
+  register: pr_reviewer_unit
