@@ -1,8 +1,11 @@
 ---
-- name: Invalidate any previous archive receipt before reinstalling reviewbot
+- name: Invalidate previous removal records before reinstalling reviewbot
   ansible.builtin.file:
-    path: /var/lib/reviewbot-removed.sha256
+    path: "{{ item }}"
     state: absent
+  loop:
+    - /var/lib/reviewbot-removing.sha256
+    - /var/lib/reviewbot-removed.sha256
 
 - name: Resolve this persona's secrets
   ansible.builtin.set_fact:

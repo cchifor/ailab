@@ -42,6 +42,12 @@
     pr_reviewer_legacy_sidecar.stat.exists and
     (not pr_reviewer_legacy_sidecar.stat.isreg or pr_reviewer_legacy_sidecar.stat.size != 0)
 
+- name: Look for an interrupted removal
+  ansible.builtin.stat:
+    path: /var/lib/reviewbot-removing.sha256
+    checksum_algorithm: sha256
+  register: pr_reviewer_legacy_progress
+
 - name: Look for a previous removal receipt
   ansible.builtin.stat:
     path: /var/lib/reviewbot-removed.sha256
@@ -60,21 +66,44 @@
   ansible.builtin.assert:
     that:
       - groups['reviewers'] | difference(ansible_play_batch) | length == 0
+      # Neither marker exempts a surviving state directory from DB verification.
       - >-
-        (pr_reviewer_legacy_dir.stat.isdir | default(false) and
+        not pr_reviewer_legacy_dir.stat.exists or
+        (pr_reviewer_legacy_dir.stat.isdir and
          pr_reviewer_legacy_db.stat.isreg | default(false) and
          pr_reviewer_legacy_db.stat.size > 0 and
-         pr_reviewer_legacy_db.stat.checksum == pr_reviewer_legacy_archive_sha256 and
-         pr_reviewer_legacy_manifest.stdout == pr_reviewer_legacy_manifest_sha256)
-        or
-        (not pr_reviewer_legacy_dir.stat.exists and
-         pr_reviewer_legacy_manifest.stdout == 'absent' and
-         pr_reviewer_legacy_receipt.stat.isreg | default(false) and
-         pr_reviewer_legacy_receipt.stat.checksum ==
+         pr_reviewer_legacy_db.stat.checksum == pr_reviewer_legacy_archive_sha256)
+      - >-
+        not pr_reviewer_legacy_progress.stat.exists or
+        (pr_reviewer_legacy_progress.stat.isreg and pr_reviewer_legacy_progress.stat.uid == 0 and
+         pr_reviewer_legacy_progress.stat.mode == '0600' and
+         pr_reviewer_legacy_progress.stat.checksum ==
          (pr_reviewer_legacy_archive_sha256 ~ ':' ~ pr_reviewer_legacy_manifest_sha256) | hash('sha256'))
+      - >-
+        not pr_reviewer_legacy_receipt.stat.exists or
+        (pr_reviewer_legacy_receipt.stat.isreg and pr_reviewer_legacy_receipt.stat.uid == 0 and
+         pr_reviewer_legacy_receipt.stat.mode == '0600' and
+         pr_reviewer_legacy_receipt.stat.checksum ==
+         (pr_reviewer_legacy_archive_sha256 ~ ':' ~ pr_reviewer_legacy_manifest_sha256) | hash('sha256')
+         and pr_reviewer_legacy_manifest.stdout == 'absent')
+      - >-
+        pr_reviewer_legacy_receipt.stat.exists or
+        (pr_reviewer_legacy_dir.stat.exists and
+         (pr_reviewer_legacy_manifest.stdout == pr_reviewer_legacy_manifest_sha256 or
+          (pr_reviewer_legacy_progress.stat.exists and
+           pr_reviewer_legacy_manifest.stdout in ['partial', 'absent'])))
     fail_msg: >-
-      Keep both hosts frozen. Compare the database and deployed files with workstation escrow.
-      Only a fully removed deployment with a matching receipt can skip these checks.
+      Keep both hosts frozen. Compare the database, deployed files and removal
+      records with workstation escrow before retrying the full fleet.
+
+- name: Bind removal in progress to both verified digests before any deletion
+  ansible.builtin.copy:
+    content: "{{ pr_reviewer_legacy_archive_sha256 }}:{{ pr_reviewer_legacy_manifest_sha256 }}"
+    dest: /var/lib/reviewbot-removing.sha256
+    owner: root
+    group: root
+    mode: "0600"
+  when: pr_reviewer_legacy_dir.stat.exists
 
 - name: Close the legacy webhook port
   community.general.ufw:
@@ -84,13 +113,8 @@
     to_port: "{{ pr_reviewer_port }}"
     proto: tcp
 
-- name: Remove local legacy timers and drop-ins
-  ansible.builtin.file:
-    path: "{{ item.path }}"
-    state: absent
-  loop: "{{ pr_reviewer_legacy_units.files }}"
-  register: pr_reviewer_legacy_overrides_removed
-
+# Remove required files before optional overrides. Every interrupted prefix
+# then yields the original manifest, "partial" or "absent", never a new digest.
 - name: Remove the legacy service, helpers, credentials and stale metrics
   ansible.builtin.file:
     path: "{{ item }}"
@@ -104,6 +128,13 @@
     - "{{ pr_reviewer_textfile }}"
   register: pr_reviewer_legacy_files_removed
 
+- name: Remove local legacy timers and drop-ins
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: absent
+  loop: "{{ pr_reviewer_legacy_units.files }}"
+  register: pr_reviewer_legacy_overrides_removed
+
 - name: Reload systemd after legacy unit removal
   ansible.builtin.systemd_service:
     daemon_reload: true
@@ -111,8 +142,7 @@
     pr_reviewer_legacy_dir.stat.exists or pr_reviewer_legacy_files_removed.changed
     or pr_reviewer_legacy_overrides_removed.changed
 
-# A partial removal requires reconciliation. Never use a receipt to bypass
-# verification of remaining files or state.
+# Write the receipt first so a crash after state deletion is recoverable.
 - name: Record both verified archive digests for subsequent converges
   ansible.builtin.copy:
     content: "{{ pr_reviewer_legacy_archive_sha256 }}:{{ pr_reviewer_legacy_manifest_sha256 }}"
@@ -127,3 +157,8 @@
     path: /var/lib/reviewbot
     state: absent
   when: pr_reviewer_legacy_dir.stat.exists
+
+- name: Clear the progress marker after state removal
+  ansible.builtin.file:
+    path: /var/lib/reviewbot-removing.sha256
+    state: absent

@@ -1330,17 +1330,52 @@ archives against the change record. In a separate reviewed inventory PR set
 - `pr_reviewer_legacy_manifest_sha256` is the SHA-256 of that host's verified
   `manifest.json`.
 
-Converge both with `ansible-playbook reviewers.yml -t reviewbot`. The role
-recomputes each manifest on its host. A missing peer, incomplete deployment,
-nonempty WAL or journal, or either mismatched digest blocks deletion. Investigate
-against escrow. Never substitute a fresh local digest to clear a failure.
+Converge both with `ansible-playbook reviewers.yml -t reviewbot`. On the first
+pass the role recomputes each manifest on its host. A missing peer, incomplete
+deployment, nonempty WAL or journal, or either mismatched digest blocks deletion.
+After both hosts pass, the role writes a root-only progress marker on each
+before closing the port or deleting files. It writes the receipt before
+deleting state, then clears the progress marker.
 After both succeed, have the org owner delete the two verified legacy hooks
 and confirm the packaged hooks remain active. The hook check is read-only.
 
 Verify no reviewbot unit, timers, drop-ins, 8477 rule or listener, legacy code,
 `/etc/reviewbot` credentials or `/var/lib/reviewbot` remain. Keep the root-only
 `/var/lib/reviewbot-removed.sha256` receipt binding both digests and the inventory
-values for repeat converges. Partial removal requires reconciliation and reinstall.
+values for repeat converges. Verify `/var/lib/reviewbot-removing.sha256` is gone.
+
+**Resume an interrupted removal**
+
+1. Keep the freeze and scheduler suspension in effect. Confirm both packaged
+   instances are healthy and both legacy services and all legacy timers remain
+   stopped and disabled or absent. Keep legacy hooks inactive. Recheck both
+   workstation archives with `sha256sum -c SHA256SUMS` in each checkpoint
+   directory and compare both hashes to the independent record and inventory.
+2. On each host inspect `/var/lib/reviewbot-removing.sha256` (progress) and
+   `/var/lib/reviewbot-removed.sha256` (receipt) with `sudo stat` and `sudo cat`
+   where present. Each must be a root-owned regular file with mode 0600
+   containing exactly `<database SHA-256>:<manifest SHA-256>` with no newline.
+   From the same reviewed checkout root, repeat for each SSH target.
+
+   ```bash
+   ssh "${target:?}" 'cd / && sudo -n /usr/bin/python3 -I - --digest' \
+     < ansible/roles/pr_reviewer/files/legacy-manifest.py
+   ```
+
+   An untouched host needs the original manifest digest. A matching progress
+   marker also permits `partial` or `absent` after the required files start
+   disappearing. A receipt requires `absent`. If `/var/lib/reviewbot` still
+   exists, **even with a receipt**, verify
+   `sudo sha256sum /var/lib/reviewbot/state.sqlite` against escrow and require
+   absent or empty WAL and journal. Missing state requires a matching receipt.
+3. If all checks pass, from `ansible/` rerun
+   `ansible-playbook reviewers.yml -t reviewbot` on both hosts at the same
+   removal revision with unchanged inventory. Require two successful recaps
+   and repeat the removal and hook checks above. On any discrepancy, including
+   a partial tree without a marker or a missing DB inside a surviving directory,
+   hold the freeze and reconcile against escrow with the owner. Never fabricate
+   markers or substitute fresh local digests. For rollback use the reinstall
+   procedure below.
 
 **Close the window whether removal ran or was deferred.** Recheck packaged
 reviews, both OpenBao agents, hooks, alerts and reviewer-2's publisher.
