@@ -4915,7 +4915,6 @@ def _ladder_module(tmp, **overrides):
 
 
 # The checked-in rollout state of both reviewer hosts (group_vars/reviewers.yml, host_vars).
-CHECKED_IN_MODE = "staged"
 # Both hosts render packaged credentials from OpenBao (reviewer-1 verified first on 2026-12-19, then reviewer-2).
 CHECKED_IN_OPENBAO = {"reviewer-1": True, "reviewer-2": True}
 
@@ -4976,6 +4975,8 @@ class ReviewerModeTest(unittest.TestCase):
                            inventory_hostname="a", ansible_managed="managed",
                            pr_reviewer_legacy_pat="present", pr_reviewer_legacy_webhook_secret="present")
 
+        # Exercise transitions from staging independently of the current rollout step.
+        self.values.update(pr_reviewer_mode="staged", pr_reviewer_legacy_removed=False)
         self.resolve_codex_login()
 
     def resolve_codex_login(self):
@@ -5015,17 +5016,38 @@ class ReviewerModeTest(unittest.TestCase):
                     if self.matches(task.get("when", [])):
                         yield (self.render(unit["name"]), unit.get("enabled"), self.render(unit["state"]))
 
-    def test_checked_in_hosts_are_staged_on_the_pinned_wheel(self):
+    def test_checked_in_hosts_require_valid_api_digests_at_cutover(self):
+        hosts = self.values["pr_reviewer_expected_hosts"]
+        inventory = {h: reviewer_vars(h) for h in hosts}
+        package = self.tasks("tasks/packaged.yml")
+        checks = [t for t in package if "pr_reviewer_api_tokens" in str(t.get("ansible.builtin.assert", {}))]
+        self.assertEqual(2, len(checks))
+        self.values.update(groups={"reviewers": hosts}, ansible_play_batch=hosts, hostvars=inventory)
+        for host, values in inventory.items():
+            self.values.update(values, inventory_hostname=host)
+            mode = self.values["pr_reviewer_mode"]
+            self.assertIn(mode, ("legacy", "staged", "packaged"))
+            self.assertTrue(self.matches(self.mode["ansible.builtin.assert"]["that"]))
+            self.assertEqual([] if mode == "packaged" else ["cchifor/forge"],
+                             self.values["pr_reviewer_reserved_repos"])
+            if self.matches(self.fleet["when"]):
+                self.assertTrue(self.matches(self.fleet["ansible.builtin.assert"]["that"]))
+            if mode in ("staged", "packaged"):
+                for check in checks:
+                    if self.matches(check["when"]):
+                        self.assertTrue(self.matches(check["ansible.builtin.assert"]["that"]),
+                                        f"{host}: {check['name']}")
+
+    def test_staging_on_the_pinned_wheel(self):
         package = self.tasks("tasks/packaged.yml")
         stat, = [t for t in package if t.get("register") == "pr_reviewer_credentials"]
         fetch, = [t for t in package if t.get("register") == "pr_reviewer_download"]
         for host in ("reviewer-1", "reviewer-2"):
             values = reviewer_vars(host)
-            self.assertEqual(CHECKED_IN_MODE, values["pr_reviewer_mode"])
             self.assertIs(CHECKED_IN_OPENBAO[host], values["pr_reviewer_packaged_secrets_from_openbao"])
             self.assertEqual("b99164a7c294deffa59c7a622692ba1a32b31c4ff0decd6df3f9b266384074ee",
                              values["pr_reviewer_wheel_sha256"])
-            self.values.update(values, inventory_hostname=host)
+            self.values.update(values, inventory_hostname=host, pr_reviewer_mode="staged")
             # Staged checks no credential file up front; only a cache miss makes the helper read the PAT.
             self.assertFalse(self.matches(stat["when"]))
             self.assertTrue(self.matches(fetch["when"]))
@@ -5163,7 +5185,6 @@ class ReviewerModeTest(unittest.TestCase):
                     self.assertTrue(value.startswith("ENC[AES256_GCM,"), "the bootstrap pair must stay encrypted")
 
     def test_only_the_selected_service_can_start_or_restart(self):
-        self.assertEqual(CHECKED_IN_MODE, self.values["pr_reviewer_mode"])
         # Service selection only: the OpenBao render (and its agent restart) is covered elsewhere.
         self.values.update(pr_reviewer_mode="legacy", pr_reviewer_packaged_secrets_from_openbao=False)
         old, new = "reviewbot.service", "reviewer.service"
@@ -5286,8 +5307,9 @@ class ReviewerModeTest(unittest.TestCase):
         gate = self.mode["ansible.builtin.assert"]["that"]
         fleet = self.fleet["ansible.builtin.assert"]["that"]
         hosts = self.values["pr_reviewer_expected_hosts"]
-        self.assertIs(False, self.values["pr_reviewer_legacy_removed"])
-        self.assertEqual("", self.values["pr_reviewer_legacy_archive_sha256"])
+        defaults = self.tasks("defaults/main.yml")
+        self.assertIs(False, defaults["pr_reviewer_legacy_removed"])
+        self.assertEqual("", defaults["pr_reviewer_legacy_archive_sha256"])
         self.values.update(inventory_hostname=hosts[0], ansible_play_batch=hosts, groups={"reviewers": hosts},
                            hostvars={h: {} for h in hosts}, pr_reviewer_legacy_removed=True)
         for mode in ("legacy", "staged", "off", "packaged"):
@@ -5718,6 +5740,7 @@ class ReviewerModeTest(unittest.TestCase):
         for host in ("reviewer-1", "reviewer-2"):
             self.values.update(reviewer_vars(host), inventory_hostname=host, ansible_managed="managed")
             self.values["pr_reviewer_venv"] = self.render(self.values["pr_reviewer_venv"])
+            self.values["pr_reviewer_api_tokens"] = self.tasks("defaults/main.yml")["pr_reviewer_api_tokens"]
             self.assertEqual([], self.values["pr_reviewer_api_tokens"])
             self.assertFalse(self.matches(shape["when"]), "an empty list is never shape-checked")
             # Rendered only in packaged mode; staged keeps its config byte-identical even with a populated list.
@@ -5767,9 +5790,10 @@ class ReviewerModeTest(unittest.TestCase):
         validate, = [t for t in package if "-c" in t.get("ansible.builtin.command", {}).get("argv", [])]
         self.assertFalse(validate["changed_when"])
         template = (self.role / "templates/config.toml.j2").read_text(encoding="utf-8")
-        original = self.render(template)
         for mode, digest in (("staged", "a" * 64), ("packaged", "b" * 64)):
-            self.values.update(pr_reviewer_mode=mode, pr_reviewer_wheel_sha256=digest)
+            self.values.update(pr_reviewer_mode=mode)
+            original = self.render(template)
+            self.values.update(pr_reviewer_wheel_sha256=digest)
             with mock.patch.dict(self.values, pr_reviewer_venv=self.render(self.values["pr_reviewer_venv"])):
                 self.assertEqual(original, self.render(template))
                 self.assertTrue(self.matches(prepare["when"]) and self.matches(validate.get("when", [])))
@@ -5831,7 +5855,7 @@ class ReviewerModeTest(unittest.TestCase):
         host = "reviewer-2"
         # The Codex-only legacy render, so the packaged-credentials render is off in this scenario.
         self.values.update(reviewer_vars(host), inventory_hostname=host, pr_reviewer_enable_openbao=True,
-                           pr_reviewer_llm_sudo_user="codexrun", playbook_dir="/controller",
+                           pr_reviewer_mode="staged", pr_reviewer_llm_sudo_user="codexrun", playbook_dir="/controller",
                            pr_reviewer_packaged_secrets_from_openbao=False)
         self.resolve_codex_login()
         secrets, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "secrets.yml"]
@@ -6018,11 +6042,10 @@ class ReviewerModeTest(unittest.TestCase):
         for host in ("reviewer-1", "reviewer-2"):
             self.values.update(reviewer_vars(host), inventory_hostname=host)
             self.resolve_codex_login()
-            self.assertEqual(CHECKED_IN_MODE, self.values["pr_reviewer_mode"])
             self.assertIs(CHECKED_IN_OPENBAO[host], self.values["pr_reviewer_packaged_secrets_from_openbao"])
             for flag in (True, False):
                 with self.subTest(host=host, openbao=flag):
-                    self.values.update(pr_reviewer_mode=CHECKED_IN_MODE, pr_reviewer_packaged_secrets_from_openbao=flag)
+                    self.values.update(pr_reviewer_mode="staged", pr_reviewer_packaged_secrets_from_openbao=flag)
                     # Staged: the render's agent, guard and preflight run only with the flag; the packaged
                     # install is prepared either way; the Codex-only legacy render and activation stay off.
                     for task in (agent, guard, preflight):
@@ -6030,7 +6053,7 @@ class ReviewerModeTest(unittest.TestCase):
                     self.assertTrue(self.matches(prepare["when"]), "staged prepares the packaged install")
                     for task in (legacy, self.activation):
                         self.assertFalse(self.matches(task["when"]), task["name"])
-            self.values.update(pr_reviewer_mode=CHECKED_IN_MODE, pr_reviewer_packaged_secrets_from_openbao=False)
+            self.values.update(pr_reviewer_packaged_secrets_from_openbao=False)
             self.values["pr_reviewer_mode"] = "legacy"
             for task in (agent, legacy, prepare, guard, preflight, self.activation):
                 self.assertFalse(self.matches(task["when"]), task["name"])
@@ -6073,7 +6096,6 @@ class ReviewerModeTest(unittest.TestCase):
             old = reviewer_config(host)
             self.values.update(reviewer_vars(host), inventory_hostname=host, ansible_managed="managed",
                                pr_reviewer_wheel_sha256="a" * 64)
-            self.assertEqual(CHECKED_IN_MODE, self.values["pr_reviewer_mode"])
             self.values["pr_reviewer_venv"] = self.render(self.values["pr_reviewer_venv"])
             files = self.values["pr_reviewer_credential_files"]
             self.assertEqual({key: "/run/reviewer-secrets/" + key
@@ -6110,7 +6132,11 @@ class ReviewerModeTest(unittest.TestCase):
                 self.assertEqual(router.get("max_tokens"), seat.get("max_tokens"))
                 for key in ("llm_timeout_s", "max_raw_bytes", "max_diff_bytes", "exclude_globs", "doc_globs"):
                     self.assertEqual(old[key], cfg["review"][key])
-                self.assertEqual({"listen": "127.0.0.1", "port": 8478}, cfg["api"])
+                api = {"listen": "127.0.0.1", "port": 8478}
+                if mode == "packaged" and self.values["pr_reviewer_api_tokens"]:
+                    api["tokens"] = [dict(name=t["name"], role=t["role"], sha256=t["sha256"].lower())
+                                     for t in self.values["pr_reviewer_api_tokens"]]
+                self.assertEqual(api, cfg["api"])
                 unit = template("reviewer.service")
                 self.assertIn("ExecStart=/opt/reviewer/" + "a" * 64 + "/bin/reviewer serve --workers 1", unit)
                 self.assertIn("Conflicts=reviewbot.service", unit)
