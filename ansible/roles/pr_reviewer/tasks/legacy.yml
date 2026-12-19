@@ -161,6 +161,9 @@
 
 # Keep the original Codex-only rollout after seat creation. When packaged
 # credentials are enabled, main.yml already configured both renders together.
+# STILL SINGLE-SEAT: pr_reviewer_enable_openbao is false on every host and no bao agent runs on
+# reviewer-2 (verified 2026-09-16); seat credentials there are hand-seeded. Per-seat projection
+# would need a reviewer-N-seat AppRole and a secret-id per seat in reviewbot.sops.yaml.
 - name: Render the single-seat codex login with OpenBao
   ansible.builtin.import_tasks: openbao.yml
   when:
