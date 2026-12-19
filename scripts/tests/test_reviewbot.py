@@ -5403,8 +5403,9 @@ class ReviewerModeTest(unittest.TestCase):
         imported, = [t for t in self.tasks("tasks/legacy.yml") if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
         self.assertTrue(self.matches(imported["when"]))
         self.assertIn("openbao", imported["tags"])
-        guard, preflight, agent, directory, template, *_ = self.tasks("tasks/openbao.yml")
+        guard, preflight, agent, account, directory, template, *_ = self.tasks("tasks/openbao.yml")
         self.assertFalse(self.matches(guard["when"]))
+        self.assertFalse(self.matches(account["when"]))
         self.assertFalse(self.matches(preflight["when"]))
         self.assertTrue(self.matches(directory["when"]))
         self.assertEqual("openbao_agent", agent["ansible.builtin.import_role"]["name"])
@@ -5424,6 +5425,50 @@ class ReviewerModeTest(unittest.TestCase):
         self.assertIn('destination = "/home/codexrun/.codex/auth.json"', combined)
         self.assertEqual(4, combined.count("template {"))
         self.assertNotIn("codex-auth.ctmpl", self.render(preflight["ansible.builtin.shell"]))
+
+    def test_first_combined_render_creates_and_keeps_login_owner(self):
+        host = "reviewer-2"
+        self.values.update(self.tasks("../openbao_agent/defaults/main.yml"))
+        self.values.update(reviewer_vars(host), inventory_hostname=host, pr_reviewer_enable_openbao=True,
+                           pr_reviewer_packaged_secrets_from_openbao=True, pr_reviewer_llm_sudo_user="codexrun")
+        self.resolve_codex_login()
+        early, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
+        legacy = self.tasks("tasks/legacy.yml")
+        later, = [t for t in legacy if t.get("ansible.builtin.import_tasks") == "openbao.yml"]
+        retire, = [t for t in legacy if t.get("ansible.builtin.user", {}).get("remove")]
+        self.assertIn("openbao", early["tags"])
+        for mode in ("legacy", "staged", "packaged"):
+            self.values.update(pr_reviewer_mode=mode)
+            self.assertTrue(self.matches(early["when"]))
+            self.assertFalse(self.matches(later["when"]))
+            users, directories, configs = set(), set(), []
+            for task in self.tasks("tasks/openbao.yml"):
+                if not self.matches(task.get("when", [])):
+                    continue
+                if "ansible.builtin.user" in task:
+                    user = task["ansible.builtin.user"]
+                    self.assertTrue(user["create_home"])
+                    self.assertEqual("/home/codexrun", self.render(user["home"]))
+                    users.add(self.render(user["name"]))
+                if "ansible.builtin.file" in task:
+                    directory = task["ansible.builtin.file"]
+                    self.assertIn(self.render(directory["owner"]), users)
+                    directories.add(self.render(directory["path"]))
+                if "ansible.builtin.template" in task:
+                    self.assertIn("/home/codexrun/.codex", directories)
+                    path = self.role / "templates" / task["ansible.builtin.template"]["src"]
+                    configs.append(self.render(path.read_text(encoding="utf-8")))
+            config, = configs
+            self.assertEqual(4, config.count("template {"))
+            self.assertIn("/home/codexrun/.codex/auth.json", config)
+            for path in self.values["pr_reviewer_credential_files"].values():
+                self.assertIn(path, config)
+            if self.matches(self.main[1]["when"]):
+                for item in self.values["pr_reviewer_retired_seat_users"]:
+                    self.values.update(item=item)
+                    if self.matches(retire.get("when", [])):
+                        users.discard(item)
+                self.assertIn("codexrun", users)
 
     def test_packaged_approle_required_even_with_only_openbao_tag(self):
         imports = {t["ansible.builtin.import_tasks"]: t for t in self.block if "ansible.builtin.import_tasks" in t}
@@ -5462,7 +5507,7 @@ class ReviewerModeTest(unittest.TestCase):
         self.assertIn("openbao", agent["tags"])
         self.assertLess(self.block.index(agent), self.block.index(prepare))
         tasks = self.tasks("tasks/openbao.yml")
-        guard, preflight, bootstrap, directory, config, backup = tasks[:6]
+        guard, preflight, bootstrap, account, directory, config, backup = tasks[:7]
         self.assertEqual("openbao_agent", bootstrap["ansible.builtin.import_role"]["name"])
         self.assertTrue(preflight["no_log"])
         self.assertEqual("openbao-agent.hcl.j2", config["ansible.builtin.template"]["src"])
@@ -5484,7 +5529,7 @@ class ReviewerModeTest(unittest.TestCase):
                 self.assertEqual(mode != "off", self.matches(agent["when"]))
                 self.assertEqual(mode != "off", self.matches(restart["when"]))
             self.values["pr_reviewer_mode"] = "legacy"
-            for task in (legacy, directory, backup, discard):
+            for task in (legacy, account, directory, backup, discard):
                 self.assertFalse(self.matches(task["when"]), task["name"])
             self.assertTrue(self.matches(preflight["when"]))
             probe = self.render(preflight["ansible.builtin.shell"])

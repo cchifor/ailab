@@ -67,10 +67,22 @@
       {{ 'OpenBao agent (reviewer credentials)' if pr_reviewer_packaged_secrets_from_openbao | bool
          else 'OpenBao agent (reviewer codex credential)' }}
 
+# The combined import precedes legacy.yml, which is skipped altogether in
+# packaged mode and under -t openbao. Router seats need no sudo user, so the
+# single-seat login owner may also be absent from pr_reviewer_seats_effective.
+- name: Create the isolated Codex account before the combined render
+  ansible.builtin.user:
+    name: "{{ pr_reviewer_llm_sudo_user }}"
+    system: true
+    shell: /usr/sbin/nologin
+    create_home: true
+    home: "/home/{{ pr_reviewer_llm_sudo_user }}"
+  when:
+    - pr_reviewer_packaged_secrets_from_openbao | bool
+    - pr_reviewer_render_codex_login | bool
+
 # The agent creates a missing destination directory itself — as root — and codex needs to write
 # its own sessions/config next to auth.json, so the directory has to exist user-owned first.
-# legacy.yml already creates it 0700 for the codex persona; repeated here so a `-t openbao` run does
-# not depend on a task its tag excludes.
 - name: Ensure the isolated codex user's ~/.codex exists
   ansible.builtin.file:
     path: "/home/{{ pr_reviewer_llm_sudo_user }}/.codex"

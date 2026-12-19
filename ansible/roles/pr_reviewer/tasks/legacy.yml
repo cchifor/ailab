@@ -157,6 +157,10 @@
     state: absent
     remove: true
   loop: "{{ pr_reviewer_retired_seat_users }}"
+  # The combined render may still own a login outside the router seat list.
+  when: >-
+    not (pr_reviewer_packaged_secrets_from_openbao | bool and
+         pr_reviewer_render_codex_login | bool and item == pr_reviewer_llm_sudo_user)
   tags: [seats]
 
 # Keep the original Codex-only rollout after seat creation. When packaged
