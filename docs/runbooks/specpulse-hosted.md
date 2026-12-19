@@ -1537,8 +1537,9 @@ process cannot decrypt the token fails that run only.
 
 ## Maintenance scale-down (how Flux is kept from undoing it)
 
-Use reviewed Git commits throughout. Flux reconciles manual scale changes. An approved window
-uses the following sequence. Routine image updates leave the markers off.
+Use the normal release gates except for the restoration rule below. Flux reconciles manual
+scale changes. An approved window uses the following sequence. Routine image updates
+leave the markers off.
 
 1. In `kubernetes/apps/apps/edge/proxy/maintenance.yaml` change only `data`. Use
    `{specpulse-ai: ""}` for an app-only stop or `{specpulse-ai: "", specpulse-ai-auth: ""}`
@@ -1566,6 +1567,21 @@ write. Admin VLAN peers (including other devices) and the two hosts' allowed clu
 continue to the normal sign-in and backend routes. If the backend is down they see the scheduled
 page too. The tunnel has no bypass. The Gatus login check pages after five minutes, including
 during planned windows. Expect that page and check for recovery.
+
+### Restoration PR for a hosted data refresh
+
+The owner approved a standing exception on 2026-12-19 (SpecPulse #145, decision 5).
+Keep `no-automerge` on restoration PR B. Only the operator can use the existing owner
+merge procedure used for #2468 without waiting for CI and reviews.
+
+- Compare both pinned diffs with `git diff <base> <head>`. A may change only
+  `Deployment/specpulse-hosted` in `kubernetes/apps/specpulse-hosted/app/deployment.yaml`,
+  setting `spec.replicas` from 1 to 0. B must change only that value back to 1.
+- Verify that `install` and `helper-down` succeeded and the helper pod is gone.
+  Record these checks and both diffs with the window. Recheck the exact head at merge.
+  Stop if a check fails, the diff changes or the procedure is unavailable.
+- After B, run `wait-up` and `postcheck`. The usual CI and review gates still apply
+  to A, both marker changes, any other diff and every other release.
 
 ### Check the marker in both directions
 
@@ -1647,6 +1663,37 @@ owner. Never stop the service just to test it.
 - Standalone login returned the same HTML and JSON 503s from 19:03:00 to 19:07:01 during
   startup backup and integrity checks. All 150 pairs matched. Both returned 200 at 19:07:03.
   Chromium, Firefox and WebKit rendered the styled fallback at 360 pixels with one request.
+
+### Scheduled page exercise, 2026-12-19 (UTC)
+
+With owner approval and operator GO after notice to all four workers, both upstream
+services stayed up. The two independent PRs had passed all checks at their reviewed
+heads. We compared all 15 proxy resources on the final base `3eec647c`. Enabling
+changed only the two marker keys. Both merge orders restored the exact baseline.
+The recovery override in #2492 was temporary. Cleanup removed the source keys, the
+override and its test assertions together with no change in rendered resources.
+Never revert #2492 on its own.
+
+| Observation | Enable #2491 (`9845cb13`) | Disable #2492 (`4fde1ec2`) |
+| --- | --- | --- |
+| Merged | 09:20:08 | 09:21:48 |
+| Flux Ready at revision and live ConfigMap verified | 09:20:37 | 09:22:17 |
+| Both keys verified on proxy ending j4w8b | 09:21:46 | 09:23:08 |
+| Both keys verified on proxy ending lfxsw | 09:21:21 | 09:22:26 |
+| Both keys verified on proxy ending mzrwn | 09:20:46 | 09:23:01 |
+
+The times are observations rounded down to seconds. Public responses varied while
+projections caught up. Check **every** proxy before relying on a switch. Once all
+three mounts were enabled, Cloudflare returned the exact scheduled HTML and JSON
+503 bodies on both hosts, with the expected CSP, no-store and 60-second retry hint.
+Only the app HTML refreshed. Recovery proceeded through GitOps.
+
+At 09:23:09 a second check with fresh public DNS confirmed uncached login and discovery
+200s and the expected issuer. The bare authorization URL again returned its normal 400.
+All mounts and the live ConfigMap were clear. The admin paths and private login stayed
+healthy. The LAN smoke passed before and after the exercise. All three proxy pods kept
+their identities with zero restarts. Gatus recorded five consecutive 503s from 09:20:47
+through 09:22:47, then 200s at 09:23:17 and 09:23:47.
 
 ## Offline backup and restore drill (phase 2.5)
 
