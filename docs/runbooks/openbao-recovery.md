@@ -266,8 +266,15 @@ restore, `talosctl bootstrap --recover-from` in ADR 0010's DR order, is differen
    seconds; `bao status` in `openbao-0` shows `Sealed false`. If the unsealer logs `unseal did not clear
    sealed (wrong key?)`, the key belongs to another vault: stop, delete nothing, and find the matching key.
 5. Re-mint `openbao-operator-provisioner-token` with the breakglass token, before any provisioning Job
-   runs. These are the parameters `openbao-provision` uses on its root path (`bootstrap.py`: an orphan,
-   renewable token with the default TTL, policy `agentforge-operator-provisioner`, data key `token`):
+   runs. **First check whether the restore brought it back.** A backup taken before the exclusion (the
+   scheduled ones until their TTLs end, ADR 0010) still holds all five Secrets. Velero does not overwrite the
+   ones steps 2 and 3 created (it skips existing objects), but it restores this one. If
+   `kubectl --context admin@ai -n openbao get secret openbao-operator-provisioner-token` finds it, check it
+   still works (ceremony step 7's `bao token lookup` with it), label it
+   (`kubectl --context admin@ai -n openbao label secret openbao-operator-provisioner-token velero.io/exclude-from-backup=true`)
+   and skip the mint. Only if it is absent, or no longer works (delete it first), mint a new one. These are
+   the parameters `openbao-provision` uses on its root path (`bootstrap.py`: an orphan, renewable token with
+   the default TTL, policy `agentforge-operator-provisioner`, data key `token`):
    ```sh
    ( set -o pipefail
    kubectl --context admin@ai -n openbao get secret openbao-breakglass-token -o jsonpath='{.data.root_token}' | base64 -d |
