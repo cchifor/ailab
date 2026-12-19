@@ -3,7 +3,7 @@
 # neither mounted. Build: `docker build -t sp-backup-tools:local scripts/specpulse_backup`.
 FROM registry.k8s.io/kubectl@sha256:ffa73f706fa1bd37dee6b5300670334b0275a8754ac263f7623b1ff51e219c21 AS kubectl
 
-FROM mirror.gcr.io/library/python:3.14-slim@sha256:03d49e06b761277805c529646a538515c22d7b1e2240fc62b704b0e027a2ae2e
+FROM mirror.gcr.io/library/python:3.14-slim@sha256:f3d1b3b11fed1a3d1fc88077167677b3114ae18b002b46649edb6ea67b7a756f
 RUN apt-get update \
  && apt-get install -y --no-install-recommends age tar postgresql-client \
  && rm -rf /var/lib/apt/lists/* \
