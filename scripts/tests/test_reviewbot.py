@@ -5318,7 +5318,15 @@ class ReviewerModeTest(unittest.TestCase):
             self.values.update(pr_reviewer_mode=mode)
             for peer in self.values["hostvars"].values():
                 peer.update(pr_reviewer_mode=mode, pr_reviewer_legacy_removed=True)
-            self.assertEqual(mode == "packaged", self.matches(gate))
+            self.assertEqual(mode in ("off", "packaged"), self.matches(gate))
+            if mode == "off":
+                self.assertTrue(self.matches(fleet), "emergency stop needs no escrow digests")
+                self.assertFalse(self.matches(self.main[-1]["when"]))
+                self.values["pr_reviewer_units"] = {"results": [
+                    {"item": name, "status": {"LoadState": "loaded"}}
+                    for name in ("reviewbot.service", "reviewer.service")]}
+                self.assertEqual([("reviewbot.service", False, "stopped"), ("reviewer.service", False, "stopped")],
+                                 list(self.actions(self.main)))
             with mock.patch.dict(self.values, pr_reviewer_legacy_removed=False):
                 self.assertFalse(self.matches(gate))
         peer = self.values["hostvars"][hosts[1]]

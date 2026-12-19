@@ -18,7 +18,7 @@
         that:
           - pr_reviewer_mode in ['legacy', 'staged', 'off', 'packaged']
           - pr_reviewer_legacy_removed is boolean
-          - not pr_reviewer_legacy_removed or pr_reviewer_mode == 'packaged'
+          - not pr_reviewer_legacy_removed or pr_reviewer_mode in ['off', 'packaged']
           - >-
             inventory_hostname not in groups.get('reviewers', []) or
             groups['reviewers'] | map('extract', hostvars)
@@ -31,7 +31,7 @@
             | reject('equalto', pr_reviewer_mode) | list | length == 0
         fail_msg: >-
           Choose the same mode and pr_reviewer_legacy_removed boolean on both hosts.
-          Only packaged permits removal. Turn removal off before rollback or reinstall.
+          Only packaged performs removal. Clear the switch before selecting legacy or staged.
       tags: [seats, openbao]
 
     # Check for rollback before per-host staging prerequisites can drop a
@@ -52,11 +52,11 @@
           - pr_reviewer_expected_hosts | difference(ansible_play_batch) | length == 0
           - inventory_hostname in pr_reviewer_expected_hosts
           - >-
-            not pr_reviewer_legacy_removed or
+            pr_reviewer_mode == 'off' or not pr_reviewer_legacy_removed or
             (pr_reviewer_legacy_archive_sha256 is string and pr_reviewer_legacy_archive_sha256 | length == 64
              and pr_reviewer_legacy_archive_sha256 is match('^[a-f0-9]{64}$'))
           - >-
-            not pr_reviewer_legacy_removed or
+            pr_reviewer_mode == 'off' or not pr_reviewer_legacy_removed or
             (pr_reviewer_legacy_manifest_sha256 is string and pr_reviewer_legacy_manifest_sha256 | length == 64
              and pr_reviewer_legacy_manifest_sha256 is match('^[a-f0-9]{64}$'))
         fail_msg: >-

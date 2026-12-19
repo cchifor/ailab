@@ -1317,10 +1317,12 @@ confirm Ready and check the next run's revision and recaps.
 Freeze again, keep scheduled convergence suspended, have the owner set
 `automerge=false`, disable packaged delivery and pause both instances. Drain
 calls and inspect actual reviews and merges. If control is lost, stop both
-immediately and treat interrupted sends as uncertain. Turn
-`pr_reviewer_legacy_removed` **off on both** before selecting any other mode.
+immediately and treat interrupted sends as uncertain.
 Run `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off` on
 the whole fleet and verify both services stopped and disabled everywhere.
+This emergency stop works even with `pr_reviewer_legacy_removed: true`.
+It skips removal and needs no escrow digests. Clear the switch on both
+hosts before selecting legacy or staged.
 If the role detects both units enabled, stop and disable both manually after
 draining, then repeat the play. Preserve tags and journals. Reconcile all changed heads,
 rights, pending drafts, possibly sent reviews, merge results and both queues
