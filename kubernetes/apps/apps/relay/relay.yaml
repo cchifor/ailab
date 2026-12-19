@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.25.4-release-197178
-        chifor.me/source-commit: b32c630dc4937a821e5594516268f34a4ce97653
+        chifor.me/release: relay-0.25.5-release-198662
+        chifor.me/source-commit: 7f8050b15b9aea633d2b0a25c2bbdc9727b0afca
         backup.velero.io/backup-volumes: data,dumps,archive-backup
     spec:
       automountServiceAccountToken: false
@@ -134,6 +134,16 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
+      # Rollback from v0.25.5: a HUB-ONLY revert. Revert the three CP image pins, both hub annotations
+      #   (chifor.me/release, chifor.me/source-commit) and the observer hub.receipts entry together to v0.25.4,
+      #   sha256:497d9e743360480fecd303b18b4cdbeed0c18415a7e1f9e300a7874e444544bb (run 197178; ailab #2480/ecf7d818). Never revert an image alone.
+      # Same schema 123, same release file and signed worker images; no restore. Durable starts stays ON.
+      # The session-release-floor init admits v0.25.4: it is schema 123, not below the installed schema.
+      # Keep the release floor. Settle pending final uploads, seals and transitions before changing the hub.
+      # A rolled-back hub lacks the holder retire action and #988's unconfirmed-final Activity/log/metrics signal.
+      # Before merge, the pin PR must record a fresh matched schema-123 database/archive set and its
+      # independently verified retention location and expiry. The older backup below is historical only.
+      # The older v0.25.4 rollback below applies only when going further back.
       # Rollback from v0.25.4: prefer a forward fix. Let pending final uploads, seals and session transitions settle
       # first, and never revert an image alone. The schema is the same (1..123), so revert this whole pin to
       # v0.25.3 WITHOUT a restore: release file, signed images and observer config from ailab #2451
@@ -583,15 +593,18 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.25.4, source b32c630dc4937a821e5594516268f34a4ce97653.
-      # release v0.25.4 / run 197178; schema 1..123 unchanged (no migration; PostgreSQL >=14).
-      # Fix #983 via #984: renewals pin the bootstrap absolute and cap expiry at the session ceiling.
-      # Full signed release: durable Pi sessions and Linux self-service connect with a code.
+      # Relay v0.25.5, source 7f8050b15b9aea633d2b0a25c2bbdc9727b0afca.
+      # release v0.25.5 / run 198662; HUB ONLY; schema 1..123 unchanged (no migration; PostgreSQL >=14).
+      # #987 records the failed-suspend deletion decision; #990/#988 adds Activity, warn log and two metrics.
+      # #989 adds audited holder observation GET and the retire approval card/action; #993 review fixes.
+      # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
+      # worker images remain v0.25.4's (run 197178); nothing to sign or accept in part 1.
+      # Rebuilt v0.25.5 worker images are unused and unsigned.
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
-      # Durable starts stays ON, unchanged by this pin; preserve the activation and standing-guard block below.
+      # Durable starts remains ON; retain the exact activation block and release-floor wiring.
       # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
-      # Release file and signed worker images: v0.25.4. Existing environments stay frozen until revised.
-      # Pair/revise only after post-roll verification; meet the minimum and pre-pull proxy changes.
+      # Existing environments retain their frozen releases. Pair/revise only after post-roll verification;
+      # meet the minimum and pre-pull proxy changes.
       # The two init containers below (session-release-floor, then migrate) need no cluster release;
       # the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
@@ -599,7 +612,7 @@ spec:
       # The control plane is not signed.
       # Init 1, session-release-floor: refuses an image below the installed schema (below 122 once >= 118), so no
       # image-only rollback. Init 2, migrate: the pinned image's migrations and bootstrap, gated on the backup marker.
-      - image: registry.chifor.me/relay/control-plane@sha256:497d9e743360480fecd303b18b4cdbeed0c18415a7e1f9e300a7874e444544bb
+      - image: registry.chifor.me/relay/control-plane@sha256:6f32e40cc2fcf2770537c58cd6fe8cf32af8f7268d404f1d44e850009af0b591
         workingDir: /app
         envFrom:
         - secretRef:
@@ -643,7 +656,7 @@ spec:
           limits:
             cpu: '1'
             memory: 512Mi
-      - image: registry.chifor.me/relay/control-plane@sha256:497d9e743360480fecd303b18b4cdbeed0c18415a7e1f9e300a7874e444544bb
+      - image: registry.chifor.me/relay/control-plane@sha256:6f32e40cc2fcf2770537c58cd6fe8cf32af8f7268d404f1d44e850009af0b591
         workingDir: /app
         envFrom:
         - secretRef:
@@ -695,20 +708,23 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.25.4, source b32c630dc4937a821e5594516268f34a4ce97653.
-      # release v0.25.4 / run 197178; schema 1..123 unchanged (no migration; PostgreSQL >=14).
-      # Fix #983 via #984: renewals pin the bootstrap absolute and cap expiry at the session ceiling.
-      # Full signed release: durable Pi sessions and Linux self-service connect with a code.
+      # Relay v0.25.5, source 7f8050b15b9aea633d2b0a25c2bbdc9727b0afca.
+      # release v0.25.5 / run 198662; HUB ONLY; schema 1..123 unchanged (no migration; PostgreSQL >=14).
+      # #987 records the failed-suspend deletion decision; #990/#988 adds Activity, warn log and two metrics.
+      # #989 adds audited holder observation GET and the retire approval card/action; #993 review fixes.
+      # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
+      # worker images remain v0.25.4's (run 197178); nothing to sign or accept in part 1.
+      # Rebuilt v0.25.5 worker images are unused and unsigned.
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
-      # Durable starts stays ON, unchanged by this pin; preserve the activation and standing-guard block below.
+      # Durable starts remains ON; retain the exact activation block and release-floor wiring.
       # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
-      # Release file and signed worker images: v0.25.4. Existing environments stay frozen until revised.
-      # Pair/revise only after post-roll verification; meet the minimum and pre-pull proxy changes.
+      # Existing environments retain their frozen releases. Pair/revise only after post-roll verification;
+      # meet the minimum and pre-pull proxy changes.
       # Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
       # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-18 22:41Z at v0.25.4 (relay #985#issuecomment-187979); all four independently verified with the active key (cosign v2.6.5); Acceptance part 1 PASS on worker-runtime-pi sha256:2706a2d40132, runsc on relay-worker-1, run 197178, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 2e983861bfe5af60308391f3187cc5ca6ad243eda4c6b2cfcb0592bf8e5eeca1 (operator, 2026-12-18 22:41Z, receipt relay #985 comment 187979);
       # The control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:497d9e743360480fecd303b18b4cdbeed0c18415a7e1f9e300a7874e444544bb
+      - image: registry.chifor.me/relay/control-plane@sha256:6f32e40cc2fcf2770537c58cd6fe8cf32af8f7268d404f1d44e850009af0b591
         workingDir: /app
         envFrom:
         - secretRef:
