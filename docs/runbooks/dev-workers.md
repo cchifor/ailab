@@ -1079,7 +1079,8 @@ Keep credentials out of evidence, shell history, process arguments and logs.
    head if the package cannot recognize them.
 5. On each host preserve the stopped `/var/lib/reviewbot/state.sqlite`, its
    `-wal`, `-shm` and journal if present, plus redacted journals, **off-host**
-   in protected, separate directories labelled by host and kind. Verify file hashes
+   in the protected workstation escrow area. Create separate directories for
+   each host under the window directory and record its kind. Verify file hashes
    on the destination. SQLite does not identify its bot. Then checkpoint the stopped
    source as the legacy service user on **each** host, keeping the original archive.
 
@@ -1097,12 +1098,48 @@ Keep credentials out of evidence, shell history, process arguments and logs.
    sha256sum /var/lib/reviewbot/state.sqlite
    ```
 
-   Stop on error. Require absent or empty WAL and rollback journal. Copy the
-   checkpointed file byte for byte off-host too. Verify integrity on a disposable
-   restored copy, compare row counts and record **each host's SHA-256 from the
-   verified checkpointed archive**. A logical SQLite backup may have a different
-   digest. Keep the source unchanged. The role verifies bytes. The operator verifies
-   off-host custody.
+   Stop on error. Require absent or empty WAL and rollback journal. The checkpoint
+   folds committed WAL bytes into the database. Keep the source unchanged. A
+   logical SQLite backup may have a different digest.
+
+6. Archive the checkpointed database **and deployed files** for each host in
+   workstation escrow. Include `/usr/local/lib/reviewbot/{reviewbot.py,review_chunks.py,review_chunk_adapter.py}`,
+   `/etc/reviewbot/config.json`, and under `/etc/systemd/system` the
+   `reviewbot.service` unit, its drop-ins, `reviewbot.timer`, `reviewbot-*.timer`
+   and their drop-ins. The helper lists only these paths, including nested and
+   hidden override files. It excludes the separate credentials. Investigate
+   missing required files, symlinks or special files before proceeding.
+
+   From the staged ailab checkout root on the workstation, set `ESCROW` to the
+   absolute private escrow directory for this window. Set `host` to reviewer-1
+   then reviewer-2 and `target` to its verified `c4` SSH destination. Use Python 3.11+
+   and GNU tar. Repeat in a fresh directory per host. The manifest is canonical
+   JSON with relative paths, file SHA-256 values and null for directories.
+   Verify it from the extracted archive before recording the two digests.
+
+   ```bash
+   set -euo pipefail
+   umask 077
+   d=${ESCROW:?}/${host:?}/checkpoint
+   mkdir -m 700 "$d"
+   helper=$PWD/ansible/roles/pr_reviewer/files/legacy-manifest.py
+   ssh "${target:?}" 'cd / && sudo -n python3 -I -' < "$helper" > "$d/manifest.json"
+   python3 -c 'import json, os, sys
+   for path in json.load(sys.stdin):
+       sys.stdout.buffer.write(os.fsencode(path) + b"\0")' < "$d/manifest.json" |
+     ssh "$target" 'sudo -n tar -C / -cf - --no-recursion --null -T -' > "$d/files.tar"
+   mkdir "$d/verified"
+   tar -C "$d/verified" -xf "$d/files.tar"
+   (cd "$d/verified" && python3 -I "$helper") | cmp - "$d/manifest.json"
+   ssh "$target" 'sudo -n cat /var/lib/reviewbot/state.sqlite' > "$d/state.sqlite"
+   (cd "$d" && sha256sum state.sqlite manifest.json > SHA256SUMS && sha256sum -c SHA256SUMS)
+   ```
+
+   Compare the destination DB digest to the host checkpoint above. Check integrity,
+   foreign keys and row counts on a disposable restore. Record both hashes from
+   each verified `SHA256SUMS` independently in the change record. Protect the
+   escrow copies against modification. The operator verifies off-host custody.
+   The role verifies the deployed bytes before removal.
 
 #### Export coordination while stopped
 
@@ -1150,10 +1187,15 @@ Use the release's `docs/operations.md` export and recovery rules.
 #### Activate, validate and enable merges
 
 1. Have the org owner activate just the two packaged hooks and verify their
-   URLs and four events. Merge the completed window inventory with
+   URLs and four events. Immediately before merging the cutover inventory PR,
+   run `git fetch origin main` and `git rev-parse origin/main` in ailab. Record
+   the full SHA as `REINSTALL_SHA` in the change record and workstation escrow.
+   It must be the last main commit before that PR. Verify it contains the
+   staged inventory and role that deployed the archived files. Merge the inventory with
    `pr_reviewer_mode: packaged`, `pr_reviewer_reserved_repos: []` and
    `pr_reviewer_legacy_removed: false` for both. Leave the legacy chunk list
-   intact for rollback. From the reviewed revision in `ansible/` run
+   intact for rollback. Confirm the merge's first parent equals `REINSTALL_SHA`
+   before converging. From the reviewed revision in `ansible/` run
    `ansible-playbook reviewers.yml -t reviewbot` without limits or serial batches.
    Require two successful recaps, legacy stopped and disabled, packaged enabled
    and active. Check signed delivery and actual discovery. HTTP 202 alone does
@@ -1211,27 +1253,42 @@ Use the release's `docs/operations.md` export and recovery rules.
    open after a successful sweep, and no unexpected merge. On any failure restore
    false immediately and follow rollback below.
 
-#### Remove legacy immediately after validation
+#### Optional removal as a separate step after validation
 
-Keep the scheduler suspended. Have the org owner delete the two verified
-legacy hooks and confirm the packaged hooks remain active. The controller's
-hook credential is read-only. Packaged mode skips legacy hook assertions and
-checks the packaged hooks on every converge.
+**Leave `pr_reviewer_legacy_removed: false` through activation and validation.**
+Removal is never automatic. After the audit, first merge and held control pass,
+obtain a separate owner decision. If deferring, leave both legacy units and
+timers stopped and disabled, old hooks inactive and escrow intact. Complete the
+scheduler checks below. For later removal suspend convergence again, freeze
+changes, recheck validation and confirm the escrow and reinstall revision.
 
-Set `pr_reviewer_legacy_removed: true` in reviewed group vars and set
-`pr_reviewer_legacy_archive_sha256` in **each host's** vars to its own recorded
-checkpointed archive digest. Converge both with `ansible-playbook reviewers.yml -t reviewbot`.
-A missing or mismatched digest, nonempty WAL or journal, or missing peer stops
-deletion. Investigate any mismatch against the off-host evidence. Never substitute
-a fresh local digest to clear a failure.
+For explicit removal, keep the scheduler suspended. Re-verify both workstation
+archives against the change record. In a separate reviewed inventory PR set
+`pr_reviewer_legacy_removed: true` for the group and supply both lowercase
+64-hex values in **each host's own** `host_vars/reviewer-N.yml`.
+
+- `pr_reviewer_legacy_archive_sha256` is the SHA-256 of that host's checkpointed
+  `state.sqlite`, including committed WAL data.
+- `pr_reviewer_legacy_manifest_sha256` is the SHA-256 of that host's verified
+  `manifest.json`.
+
+Converge both with `ansible-playbook reviewers.yml -t reviewbot`. The role
+recomputes each manifest on its host. A missing peer, incomplete deployment,
+nonempty WAL or journal, or either mismatched digest blocks deletion. Investigate
+against escrow. Never substitute a fresh local digest to clear a failure.
+After both succeed, have the org owner delete the two verified legacy hooks
+and confirm the packaged hooks remain active. The hook check is read-only.
 
 Verify no reviewbot unit, timers, drop-ins, 8477 rule or listener, legacy code,
 `/etc/reviewbot` credentials or `/var/lib/reviewbot` remain. Keep the root-only
-`/var/lib/reviewbot-removed.sha256` receipt and the inventory digests for repeat
-converges. Recheck packaged reviews, both OpenBao agents, hooks, alerts and
-reviewer-2's publisher. Verify a repeat converge and that main matches the
-validated inventory. Release the freeze, re-enable `ailab-fleet-converge` with
-the command above, confirm Ready and check the next run's revision and recaps.
+`/var/lib/reviewbot-removed.sha256` receipt binding both digests and the inventory
+values for repeat converges. Partial removal requires reconciliation and reinstall.
+
+**Close the window whether removal ran or was deferred.** Recheck packaged
+reviews, both OpenBao agents, hooks, alerts and reviewer-2's publisher.
+Verify a repeat converge and that main matches the validated inventory.
+Release the freeze, re-enable `ailab-fleet-converge` with the command above,
+confirm Ready and check the next run's revision and recaps.
 
 #### Rollback before removal or reinstall afterwards
 
@@ -1249,23 +1306,59 @@ against authenticated evidence. Legacy cannot see packaged rights. Keep both
 stopped until every possible send is accounted for. Escalate any bad merge
 to the owner.
 
-- **Before removal**, retain the frozen local state and flags. Restore the
-  reviewed legacy configuration, Forge reservation, chunk profiles and both
-  legacy hooks under the freeze.
-- **After removal or partial removal**, reinstall. Restore each missing database
-  from that host's verified checkpointed archive, retaining newer evidence.
-  Verify integrity, ownership and permissions. Recreate both flags before startup
-  and provision valid legacy SOPS inputs, router grants and signed 8477 hooks.
-  Preserve the packaged credentials and agent. The role reinstalls the legacy
-  service, code, config, credentials and firewall rule.
+**Before removal**, retain the frozen state and both flags. **After removal
+or partial removal, rollback requires reinstalling.** Use exactly the recorded
+ailab `REINSTALL_SHA` (the last main commit before the cutover inventory PR)
+for the role and inventory, plus each host's own checkpointed DB from
+workstation escrow. The role at that revision installs the Python files and
+renders the unit and config. Preserve the packaged agent and credentials.
+Verify the legacy SOPS inputs at that revision are still valid, router grants
+work and the owner has restored both active signed 8477 hooks under the freeze.
 
-In both cases set `pr_reviewer_mode: legacy` and `pr_reviewer_automerge: false`
-on both in reviewed inventory. Converge both with
-`ansible-playbook reviewers.yml -t reviewbot`. Verify only legacy is active,
-check startup recovery and queues, then clear the window's flags together.
-Verify signed delivery, successful sweeps, Forge handling and no duplicate
-reviews before the owner restores legacy merges. Resume scheduled convergence
-only with the verified rollback inventory on main.
+For each missing DB, use the same workstation `ESCROW`, `host` and `target`
+mapping as at archive time. Check both hashes against the independent change
+record, verify the extracted files again and inspect a disposable DB restore.
+Preserve any surviving state or sidecars separately for reconciliation. Never
+overwrite a live or newer DB. With a clean destination and both services off,
+restore as the inventory's legacy service user `c4`.
+
+```bash
+set -euo pipefail
+d=${ESCROW:?}/${host:?}/checkpoint
+(cd "$d" && sha256sum -c SHA256SUMS)
+ssh "${target:?}" 'sudo -n install -d -o c4 -g c4 -m 0750 /var/lib/reviewbot &&
+  cd /var/lib/reviewbot && entries=$(ls -A) && test -z "$entries" &&
+  sudo -n install -o c4 -g c4 -m 0600 /dev/stdin state.sqlite' < "$d/state.sqlite"
+ssh "$target" 'sudo -n sha256sum /var/lib/reviewbot/state.sqlite'
+```
+
+Compare the restored hash with the recorded DB digest. Do not replay the
+pre-checkpoint WAL. Review any local drop-ins and timers from `files.tar`
+separately. Restore needed overrides from escrow before starting, keeping
+timers disabled. The role does not create local overrides.
+
+For both rollback paths, use a clean ailab checkout on the workstation and
+the full SHA from the change record. Recreate both flags **before** the role
+starts either legacy unit. The pinned inventory restores the Forge reservation
+and chunk profiles. Pass actual booleans in extra vars.
+
+```bash
+set -euo pipefail
+git switch --detach "${REINSTALL_SHA:?}"
+test "$(git rev-parse HEAD)" = "$REINSTALL_SHA"
+cd ansible
+ansible reviewers -b -m file -a 'path=/etc/reviewbot state=directory owner=c4 group=c4 mode=0750'
+ansible reviewers -b -m command -a 'touch /etc/reviewbot/inhibit /etc/reviewbot/posting-disabled'
+ansible-playbook reviewers.yml -t reviewbot \
+  -e '{"pr_reviewer_mode":"legacy","pr_reviewer_legacy_removed":false,"pr_reviewer_automerge":false}'
+```
+
+Verify both recaps, legacy code, config, unit, firewall, flags, ownership and
+startup recovery. Confirm only legacy is active and inspect both queues.
+Persist the same legacy settings and disabled merges in reviewed main inventory.
+Clear only the window's flags together. Verify signed delivery, successful sweeps,
+Forge handling and no duplicate reviews before the owner restores legacy merges.
+Resume scheduled convergence only with the verified rollback inventory on main.
 
 ### Seats: the codex persona holds several subscriptions
 
