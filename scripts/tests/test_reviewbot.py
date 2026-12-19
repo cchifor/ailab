@@ -5234,6 +5234,60 @@ class ReviewerModeTest(unittest.TestCase):
             with mock.patch.dict(self.values, pr_reviewer_mode="staged"):
                 self.assertFalse(self.matches(task["when"]))
 
+    def test_openbao_readiness_precedes_loadcredential_only_when_enabled(self):
+        unit = "reviewer-secrets-ready.service"
+        prepare, = [t for t in self.block if t.get("ansible.builtin.import_tasks") == "packaged.yml"]
+        package = self.tasks("tasks/packaged.yml")
+        install, = [t for t in package if t.get("ansible.builtin.template", {}).get("src") == unit + ".j2"]
+        preview, = [t for t in package if t.get("check_mode")]
+        self.values["item"], = [item for item in preview["loop"] if item["src"] == unit + ".j2"]
+        service = (self.role / "templates/reviewer.service.j2").read_text(encoding="utf-8")
+        for enabled in (False, True):
+            self.values.update(pr_reviewer_packaged_secrets_from_openbao=enabled)
+            rendered = self.render(service)
+            self.assertIn("Restart=on-failure", rendered)
+            self.assertEqual(enabled, "Requires=" + unit in rendered)
+            self.assertEqual(enabled, "After=openbao-agent.service " + unit in rendered)
+            for mode in ("legacy", "staged", "off", "packaged"):
+                self.values.update(pr_reviewer_mode=mode)
+                for task in (preview, install):
+                    self.assertEqual(enabled and mode in ("staged", "packaged"),
+                                     self.matches(prepare["when"]) and self.matches(task["when"]))
+
+    def test_readiness_waits_for_the_whole_set_of_nonempty_regular_files(self):
+        source = (self.role / "templates/reviewer-secrets-ready.service.j2").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as tmp:
+            fields = self.values["pr_reviewer_required_credentials"]
+            files = {field: str(pathlib.Path(tmp) / field) for field in fields}
+            self.values.update(pr_reviewer_credential_files=files)
+            unit = self.render(source)
+            for line in ("Type=oneshot", "TimeoutStartSec=120", "After=openbao-agent.service",
+                         "Wants=openbao-agent.service"):
+                self.assertIn(line, unit.splitlines())
+            self.assertNotIn("RemainAfterExit=yes", unit)
+            # Replace the first sleep with a distinct exit to observe a pending wait.
+            command = unit.split("ExecStart=:", 1)[1].replace("\\\n", " ").replace("sleep 1", "exit 99")
+            argv = shlex.split(command)
+
+            def check(status):
+                self.assertEqual(status, _SUBPROCESS_RUN_AT_IMPORT(argv, timeout=3).returncode)
+
+            for path in files.values():
+                pathlib.Path(path).write_text("fixture")
+            check(0)
+            for field in fields:
+                path = pathlib.Path(files[field])
+                path.unlink()
+                check(99)
+                path.touch()
+                check(99)
+                path.unlink()
+                path.symlink_to(next(p for k, p in files.items() if k != field))
+                check(99)
+                path.unlink()
+                path.write_text("fixture")
+                check(0)
+
     def test_wheel_task_passes_only_paths_and_release_pins(self):
         package = self.tasks("tasks/packaged.yml")
         self.assertNotRegex(json.dumps(package), r"slurp|get_url|lookup\s*\(|b64decode|Authorization|environment")

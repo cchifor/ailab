@@ -861,6 +861,19 @@ packaged require paths for `gitea_pat`, `webhook_secret` and `router_key`. Befor
 legacy, packaged mode checks that each source is a nonempty regular file. Systemd reads
 the files on service start. Restart after rotation.
 
+**Cold boot with OpenBao.** The files under `/run/reviewer-secrets/` disappear
+on reboot. The agent starts before it finishes rendering them. In staged and
+packaged modes with the flag enabled, the role installs a oneshot dependency
+called `reviewer-secrets-ready.service`. Each start of `reviewer.service` waits
+up to 120 seconds for all three files to be regular, nonempty and free of
+symlinks before systemd copies them with `LoadCredential`. Staging leaves both
+units idle. If the wait times out, the dependency blocks startup. The reviewer's
+`Restart=on-failure` covers process failures and cannot retry a failed dependency.
+Check `journalctl -b -u openbao-agent -u reviewer-secrets-ready`, fix the render
+and repeat the metadata checks above. Only in packaged mode, with reviewbot
+stopped and disabled, run `sudo systemctl start reviewer.service` and check its
+status and loopback listener.
+
 **Webhook prerequisite for packaged mode**
 
 The role leaves `pr_reviewer_packaged_ingress_ready` false and provisions no proxy.

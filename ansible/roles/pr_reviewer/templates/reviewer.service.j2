@@ -4,6 +4,10 @@ Description=reviewer (stateless PR reviewer instance)
 Documentation=https://git.chifor.me/cchifor/reviewer
 After=network-online.target reviewbot.service
 Wants=network-online.target
+{% if pr_reviewer_packaged_secrets_from_openbao | bool %}
+Requires=reviewer-secrets-ready.service
+After=openbao-agent.service reviewer-secrets-ready.service
+{% endif %}
 Conflicts=reviewbot.service
 
 [Service]

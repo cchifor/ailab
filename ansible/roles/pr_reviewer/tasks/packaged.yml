@@ -104,6 +104,8 @@
   loop:
     - { src: config.toml.j2, dest: /etc/reviewer/config.toml, mode: "0640" }
     - { src: reviewer.service.j2, dest: /etc/systemd/system/reviewer.service, mode: "0644" }
+    - { src: reviewer-secrets-ready.service.j2, dest: /etc/systemd/system/reviewer-secrets-ready.service, mode: "0644" }
+  when: item.src != 'reviewer-secrets-ready.service.j2' or pr_reviewer_packaged_secrets_from_openbao | bool
   register: pr_reviewer_preview
 
 - name: Persist the pending restart before installing changes
@@ -145,6 +147,17 @@
       - /etc/reviewer/config.toml
   changed_when: false
   when: not ansible_check_mode
+
+# LoadCredential runs before ExecStartPre. Wait in a separate dependency
+# that runs on each start and has no independent boot enablement.
+- name: Install the reviewer credential readiness unit
+  ansible.builtin.template:
+    src: reviewer-secrets-ready.service.j2
+    dest: /etc/systemd/system/reviewer-secrets-ready.service
+    owner: root
+    group: root
+    mode: "0644"
+  when: pr_reviewer_packaged_secrets_from_openbao | bool
 
 - name: Install the packaged reviewer unit
   ansible.builtin.template:
