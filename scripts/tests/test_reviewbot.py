@@ -5327,6 +5327,9 @@ class ReviewerModeTest(unittest.TestCase):
             self.values.update(pr_reviewer_mode=mode)
             self.assertTrue(self.matches(gate["when"]))
             conditions = gate["ansible.builtin.assert"]["that"]
+            with mock.patch.dict(self.values, pr_reviewer_reserved_repos=["cchifor/forge"]):
+                self.assertEqual(mode == "staged", self.matches(conditions))
+            self.values["pr_reviewer_reserved_repos"] = []
             self.assertTrue(self.matches(conditions))
             for invalid in ([], [seat, seat], [{}], [dict(seat, route="")], [dict(seat, router_url=None)],
                             [dict(seat, models={})], [dict(seat, models=["x"])]):
@@ -5961,11 +5964,16 @@ class ReviewerModeTest(unittest.TestCase):
                                   "/etc/reviewbot/config.json", template("reviewbot.service"))
                 if mode == "legacy":
                     continue
+                # The cutover changes reservations only. Keep the legacy opt-in for rollback.
+                self.assertEqual(["cchifor/forge"], self.values["pr_reviewer_chunk_review_repos"])
+                self.values["pr_reviewer_reserved_repos"] = [] if mode == "packaged" else ["cchifor/forge"]
                 cfg = tomllib.loads(template("config.toml"))
+                with mock.patch.dict(self.values, pr_reviewer_chunk_review_repos=[]):
+                    self.assertEqual(cfg, tomllib.loads(template("config.toml")))
                 self.assertEqual(["gitea:" + r for r in AllowlistDefaultsTest.EXPECTED], cfg["repos"])
                 self.assertEqual((host, old["persona"]), (cfg["instance"]["name"], cfg["instance"]["kind"]))
                 forge, = cfg["forges"]
-                self.assertEqual(["cchifor/forge"], forge["reserved_repos"])
+                self.assertEqual([] if mode == "packaged" else ["cchifor/forge"], forge["reserved_repos"])
                 self.assertEqual(["reviewer-"], forge["reserved_login_prefixes"])
                 self.assertEqual(["claude", "codex"], forge["required_merge_personas"])
                 self.assertEqual("chifor/reviewer-coord", forge["coord_repo"])

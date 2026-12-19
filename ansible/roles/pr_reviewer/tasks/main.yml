@@ -86,9 +86,11 @@
           - pr_reviewer_llm_seats[0].route is string and pr_reviewer_llm_seats[0].route | trim | length > 0
           - pr_reviewer_llm_seats[0].models is mapping and pr_reviewer_llm_seats[0].models | length > 0
           - pr_reviewer_reserved_repos | difference(pr_reviewer_repos) | length == 0
+          - pr_reviewer_mode != 'packaged' or pr_reviewer_reserved_repos == []
         fail_msg: >-
           Configure exactly one pr_reviewer_llm_seats entry with router_url, route and a nonempty models map.
           Every pr_reviewer_reserved_repos entry must appear in pr_reviewer_repos.
+          Set pr_reviewer_reserved_repos to [] for packaged mode so every repo has a publisher.
       when: pr_reviewer_mode in ['staged', 'packaged']
 
     - name: Require a proven webhook path to the packaged loopback listener
