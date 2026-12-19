@@ -2,6 +2,7 @@
 allowlist and argument validation. The live flow is exercised by `relay-operator.py call me`."""
 import importlib.util
 import io
+import json
 import pathlib
 import sys
 import unittest
@@ -417,6 +418,121 @@ class FakeRouter:
             self.b.update(state="revocation_pending", enabled=False)
             return 202, {"bindingId": BINDING}
         raise AssertionError(f"unexpected call {method} {path}")
+
+
+class FakeRouterKnobs(FakeRouter):
+    """FakeRouter whose revoke may not stick, may raise after committing, or whose read-back may fail."""
+
+    def __init__(self, sticks=True, raises=False, read_back_fails=False, **over):
+        super().__init__(**over)
+        self.sticks, self.raises, self.read_back_fails = sticks, raises, read_back_fails
+
+    def api(self, method, path, payload=None):
+        if method == "GET" and self.read_back_fails and any(c[0] == "POST" for c in self.calls):
+            self.calls.append((method, path, payload))
+            return 502, None
+        if method == "POST" and not self.sticks:
+            self.calls.append((method, path, payload))
+            return 409, {"code": "stale_revision"}
+        out = super().api(method, path, payload)
+        if method == "POST" and self.raises:
+            raise TimeoutError("timed out")
+        return out
+
+
+def run_main(argv, client):
+    out, err = io.StringIO(), io.StringIO()
+    with mock.patch.object(sys, "argv", ["relay-admin-call.py", "--username", "u@x", *argv]), \
+            mock.patch.object(sys, "stdin", io.StringIO("pw\n")), mock.patch.object(sys, "stdout", out), \
+            mock.patch.object(sys, "stderr", err), mock.patch.object(rac, "Client", return_value=client), \
+            mock.patch.object(rac, "login"), mock.patch.object(rac, "logout", return_value=("ok", True)):
+        rc = rac.main()
+    return rc, out.getvalue(), err.getvalue()
+
+
+class ReviewRound1(unittest.TestCase):
+    def test_observation_missing_a_key_fails_closed(self):
+        hub = FakeHolderHub()
+        del hub.obs["journalId"]                     # incomplete row: never read as journalId null
+        with self.assertRaises(rac.Fail):
+            rac.retire_observation(hub, CONN, HOLDER, None, OBS_AT, "r", OP)
+        self.assertEqual([m for m, _ in hub.calls], ["GET"])
+
+    def test_observation_is_projected(self):
+        hub = FakeHolderHub()
+        hub.obs["futureSecret"] = "x"
+        self.assertNotIn("futureSecret", rac.get_observation(hub, CONN))
+
+    def test_binding_missing_or_null_fields_fail_closed(self):
+        for over in ({"enabled": None}, {"state": None}, {"state": "mystery"}, {"grant_spec": None}):
+            f = FakeRouter(**over)
+            with self.assertRaises(rac.Fail):
+                rac.revoke_binding(f, BINDING, "dw1 canary codex", "canary-pi-codex", 3, CONN, OP)
+            self.assertEqual([c[0] for c in f.calls], ["GET"], over)
+        for over in ({"enabled": None}, {"state": None}):
+            f = FakeRouter(**over)
+            del f.b["enabled" if "enabled" in over else "state"]   # absent, not just null
+            with self.assertRaises(rac.Fail):
+                rac.revoke_binding(f, BINDING, "dw1 canary codex", "canary-pi-codex", 3, CONN, OP)
+
+    def test_binding_read_back_decides(self):
+        base = dict(name="dw1 canary codex", route="canary-pi-codex", revision=3, host=CONN, op_id=OP)
+        self.assertIs(rac.revoke_binding(FakeRouterKnobs(sticks=False), BINDING, **base)["accepted"], False)
+        out = rac.revoke_binding(FakeRouterKnobs(raises=True), BINDING, **base)
+        self.assertIsNone(out["status"])
+        self.assertIs(out["accepted"], True)         # committed despite the lost answer: the read-back decides
+        out = rac.revoke_binding(FakeRouterKnobs(read_back_fails=True), BINDING, **base)
+        self.assertIsNone(out["accepted"])
+
+    def test_verify_only_sends_nothing(self):
+        f = FakeRouter(state="revocation_pending", enabled=False)
+        out = rac.revoke_binding(f, BINDING, "dw1 canary codex", "canary-pi-codex", 4, CONN, OP, verify_only=True)
+        self.assertEqual((out["sent"], out["accepted"]), (False, True))
+        self.assertEqual([c[0] for c in f.calls], ["GET"])
+        p = FakeProfiles(enabled=False)
+        out = rac.revoke_profile(p, PROFILE, 2, "canary-pi-codex", verify_only=True)
+        self.assertEqual((out["sent"], out["revoked"]), (False, True))
+        self.assertEqual([m for m, _ in p.calls], ["GET"])
+
+    def test_main_binding_without_operation_id_and_exit_codes(self):
+        base = ["revoke-router-binding", BINDING, "--expect-name", "dw1 canary codex", "--expect-route",
+                "canary-pi-codex", "--expect-revision", "3"]
+        rc, out, _ = run_main(base, FakeRouter())                      # no --operation-id: one is minted
+        self.assertEqual(rc, 0)
+        self.assertTrue(rac.UUID_RE.match(json.loads(out)["operationId"]))
+        rc, _, err = run_main(base, FakeRouterKnobs(read_back_fails=True))
+        self.assertEqual(rc, 2)
+        self.assertIn("--verify-only", err)
+        rc, _, _ = run_main(base + ["--verify-only"], FakeRouter(state="revoked", enabled=False))
+        self.assertEqual(rc, 0)
+        rc, _, err = run_main(base + ["--verify-only"], FakeRouter())   # still live: verify fails
+        self.assertEqual(rc, 2)
+
+    def test_main_profile_exit_codes(self):
+        base = ["revoke-launch-profile", PROFILE, "2", "--expect-name", "canary-pi-codex"]
+        self.assertEqual(run_main(base, FakeProfiles())[0], 0)
+        self.assertEqual(run_main(base, FakeProfiles(sticks=False))[0], 2)
+        self.assertEqual(run_main(base + ["--verify-only"], FakeProfiles(enabled=False))[0], 0)
+
+    def test_retire_messages_split_refused_and_ambiguous(self):
+        base = ["retire-holder-observation", CONN, "--holder", HOLDER, "--journal", JOURNAL, "--observed-at", OBS_AT,
+                "--reason", "  operator session  ", "--operation-id", OP]
+        rc, _, err = run_main(base, FakeHolderHub(retire_status=409, commits=False))
+        self.assertEqual(rc, 2)
+        self.assertIn("REFUSED", err)
+        self.assertIn("NEW", err)
+        rc, _, err = run_main(base, FakeHolderHub(raises=True))
+        self.assertEqual(rc, 2)
+        self.assertIn("SAME --operation-id", err)
+
+    def test_reason_is_stripped_before_sending(self):
+        hub = FakeHolderHub()
+        sent = []
+        orig = hub.api
+        hub.api = lambda m, p, payload=None: (sent.append(payload), orig(m, p, payload))[1]
+        run_main(["retire-holder-observation", CONN, "--holder", HOLDER, "--journal", JOURNAL, "--observed-at", OBS_AT,
+                  "--reason", "  operator session  ", "--operation-id", OP], hub)
+        self.assertEqual([p["reason"] for p in sent if p], ["operator session"])
 
 
 class RouterBindings(unittest.TestCase):

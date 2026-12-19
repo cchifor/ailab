@@ -1179,8 +1179,12 @@ Retiring the observation needs Relay v0.25.5 or later.
   - The Router-side cleanup settles later. The procedure checks every credential of the binding until
     it is acknowledged with no cleanup pending.
 
-Every one of these prints the state before, the reply and the read-back. A revoke cannot be undone: a
-new binding or profile revision needs fresh owner approval.
+Every one of these prints the state before, the reply and the read-back. A missing or null field in
+the hub's data refuses before sending (fail closed). A 4xx is a definite refusal: re-read, and mint a NEW
+operation id if the payload must change. No reply, a 5xx or a failed read-back means the outcome is
+unknown: rerun the retire with the SAME id, or rerun a revoke with `--verify-only`, which sends nothing
+and exits 0 only when the read shows it revoked. A revoke cannot be undone: a new binding or profile
+revision needs fresh owner approval.
 
 **Audit.** Keycloak records `LOGIN`, `CODE_TO_TOKEN` and errors for the account (realm events,
 90 days: `kc get events -r relay -q user=72e99c0a-fce0-42f1-8e2a-af1363b5aa4f`). Relay's logout does not
