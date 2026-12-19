@@ -458,3 +458,14 @@ patches:
       - op: replace
         path: /spec/template/metadata/annotations/checksum~1seats
         value: "075bd7db527050a26d748715ef4c5041a30220725cd96ced60b26466379273ee"
+  # The Velero pre-backup hook's timeout. The chart renders 120s, which no longer covers the checked copy. On
+  # 2026-12-19 the 2.5 GB database copied in 12 s (02:05:36 -> 02:05:48Z), but `PRAGMA integrity_check` of the copy ran
+  # until 02:09:52Z, about 4.3 minutes in all. Velero gave up at 02:07:36Z ("timed out after 2m0s"), so velero-daily
+  # ended PartiallyFailed and VeleroBackupStale fired (the hook's on-error: Continue still counts as an error). 600s is
+  # about twice the observed time. The check scales with the database size, so revisit at roughly 5 GB. This changes a
+  # pod-template annotation, so applying it restarts the pod (Recreate).
+  - target: { kind: Deployment, name: specpulse }
+    patch: |
+      - op: replace
+        path: /spec/template/metadata/annotations/pre.hook.backup.velero.io~1timeout
+        value: "600s"
