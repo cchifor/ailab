@@ -1648,6 +1648,39 @@ owner. Never stop the service just to test it.
   startup backup and integrity checks. All 150 pairs matched. Both returned 200 at 19:07:03.
   Chromium, Firefox and WebKit rendered the styled fallback at 360 pixels with one request.
 
+### Scheduled page exercise, 2026-12-19 (UTC)
+
+With owner approval and operator GO after notice to all four workers, both upstream
+services stayed up. The two independent PRs had passed all checks at their reviewed
+heads. We compared all 15 proxy resources on the final base `3eec647c`. Enabling
+changed only the two marker keys. Both merge orders restored the exact baseline.
+The recovery override in #2492 was temporary. Cleanup removed the source keys, the
+override and its test assertions together with no change in rendered resources.
+Keep the recovered state. Reverting the cleanup would restore both source keys behind
+the override. Removing that override alone would activate both public switches. Use
+a forward change that keeps the source keys empty.
+
+| Observation | Enable #2491 (`9845cb13`) | Disable #2492 (`4fde1ec2`) |
+| --- | --- | --- |
+| Merged | 09:20:08 | 09:21:48 |
+| Flux Ready at revision and live ConfigMap verified | 09:20:37 | 09:22:17 |
+| Both keys verified on proxy ending j4w8b | 09:21:46 | 09:23:08 |
+| Both keys verified on proxy ending lfxsw | 09:21:21 | 09:22:26 |
+| Both keys verified on proxy ending mzrwn | 09:20:46 | 09:23:01 |
+
+The times are observations rounded down to seconds. Public responses varied while
+projections caught up. Check **every** proxy before relying on a switch. Once all
+three mounts were enabled, Cloudflare returned the exact scheduled HTML and JSON
+503 bodies on both hosts, with the expected CSP, no-store and 60-second retry hint.
+Only the app HTML refreshed. Recovery proceeded through GitOps.
+
+At 09:23:09 a second check with fresh public DNS confirmed uncached login and discovery
+200s and the expected issuer. The bare authorization URL again returned its normal 400.
+All mounts and the live ConfigMap were clear. The admin paths and private login stayed
+healthy. The LAN smoke passed before and after the exercise. All three proxy pods kept
+their identities with zero restarts. Gatus recorded five consecutive 503s from 09:20:47
+through 09:22:47, then 200s at 09:23:17 and 09:23:47.
+
 ## Offline backup and restore drill (phase 2.5)
 
 Design and reasons: `plans/2026-12-14-specpulse-hosted-phase25-backup-plan.md`. A backup is ONE matched set: the
