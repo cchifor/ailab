@@ -1,0 +1,24 @@
+---
+- name: Discover installed and loaded legacy timers
+  ansible.builtin.command:
+    argv: [/bin/bash, -s]
+    stdin: "{{ lookup('ansible.builtin.file', role_path ~ '/files/legacy-timers.sh') }}"
+  register: pr_reviewer_legacy_timers
+  changed_when: false
+
+- name: Stop and disable legacy timers before stopping reviewbot
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    state: stopped
+    enabled: false
+  loop: "{{ pr_reviewer_legacy_timers.stdout_lines }}"
+
+- name: Verify legacy timers cannot restart reviewbot
+  ansible.builtin.systemd_service:
+    name: "{{ item }}"
+    daemon_reload: false
+  loop: "{{ pr_reviewer_legacy_timers.stdout_lines }}"
+  register: pr_reviewer_timer
+  failed_when: >-
+    pr_reviewer_timer.status.ActiveState not in ['inactive', 'failed'] or
+    pr_reviewer_timer.status.UnitFileState not in ['disabled', 'masked']

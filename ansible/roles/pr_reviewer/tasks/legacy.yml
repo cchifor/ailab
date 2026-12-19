@@ -1,4 +1,12 @@
 ---
+- name: Invalidate previous removal records before reinstalling reviewbot
+  ansible.builtin.file:
+    path: "{{ item }}"
+    state: absent
+  loop:
+    - /var/lib/reviewbot-removing.sha256
+    - /var/lib/reviewbot-removed.sha256
+
 - name: Resolve this persona's secrets
   ansible.builtin.set_fact:
     pr_reviewer_legacy_pat: "{{ lookup('vars', 'reviewbot_' ~ pr_reviewer_persona ~ '_pat', default='') }}"

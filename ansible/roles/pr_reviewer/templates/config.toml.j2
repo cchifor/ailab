@@ -1,5 +1,5 @@
 # {{ ansible_managed }}
-# Forge stays on its chunk protocol. Ownership and merge grants live in policy.json.
+# Merge grants and multipart review live in policy.json. Legacy chunk settings never apply here.
 repos = [
 {% for repo in pr_reviewer_repos %}
   {{ ('gitea:' ~ repo) | to_json }},
