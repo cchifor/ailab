@@ -75,7 +75,10 @@ OPs (the allowlist; nothing else is reachable):
                                         has stoppedWhenRemoved), nothing unsettled, the worker removed or without a
                                         live environment; or a host outside Relay environments with no agents the
                                         decision names (externalHosts). The host and its agents must be unchanged
-                                        between the first read and the last. Every other guard is unchanged
+                                        between the first read and the last. Every other guard is unchanged.
+                                        A decision with anyActivity (the owner's remove-all order) skips the
+                                        7-day rule and this evidence; dev-workers, pins, offline host and agents,
+                                        dependencies, re-read and diff still apply
 
 Flow: Relay /api/auth/oidc -> Keycloak login form (#kc-form-login) -> Relay /api/auth/callback ->
 relay_session (memory only) -> /api/auth/me must say role admin -> the OP -> POST /api/auth/logout
@@ -533,6 +536,13 @@ OWNER_DECISIONS = {
         # stopped (provider stopped or absent) counts as ended too; its retained storage is left alone
         "stoppedWhenRemoved": True,
     },
+    # The owner's order, 2026-12-20 about 15:23Z: "remove everything excepting the dev workers". `anyActivity`
+    # drops the 7-day rule and the ended-environment evidence: the dev-worker protection, the pins, the offline
+    # host and agents, the dependency checks, the re-read and the other-hosts diff remain.
+    "2026-12-20-owner-remove-all-but-dev-workers": {
+        "text": "the owner, 2026-12-20 about 15:23Z: remove every Fleet host except the four dev-workers",
+        "anyActivity": True,
+    },
 }
 # Never deleted by this tool, whatever the decision (the operator's protect list, 2026-12-20): the dev-worker
 # connectors are live estate; dev-worker-1's is also the canary holder's host.
@@ -716,6 +726,8 @@ def host_refusal(h: dict | None, agents: list[dict], name: str, revision: int, l
                   f"{HOST_IDLE_S // 86400} days")
         if decision is None:
             return recent
+        if OWNER_DECISIONS.get(decision, {}).get("anyActivity") is True:
+            return None  # the owner's order covers any activity; online and agents were refused above
         # Under an owner decision a recent host may go only when it can never reconnect (credentials revoked,
         # access blocked). A Relay environment's host then needs its own environment ended (ended_refusal, read
         # from the hub); a host outside Relay environments has no worker to read, so the decision must name it, and
@@ -740,10 +752,11 @@ def _env_ok(e) -> bool:
 
 
 def env_ended(e: dict, stopped_ok: bool = False) -> bool:
-    """An environment that is gone: destroyed, or failed with its provider absent (Relay's own reading of an ended
-    create, service.ts). A stopped one is not, whatever the provider reports (its workspace may be retained),
+    """An environment that is gone: destroyed or failed, with its provider absent (a provider still reported running
+    or stopped contradicts it; failed+absent is Relay's own reading of an ended create, service.ts). A stopped one is
+    not, whatever the provider reports (its workspace may be retained),
     unless `stopped_ok`: a decision's stoppedWhenRemoved, for a removed worker, with the provider stopped or absent."""
-    return (e["state"] == "destroyed" or (e["state"] == "failed" and e["providerState"] == "absent")
+    return ((e["state"] in ("destroyed", "failed") and e["providerState"] == "absent")
             or (stopped_ok and e["state"] == "stopped" and e["providerState"] in ("stopped", "absent")))
 
 
@@ -892,7 +905,8 @@ def delete_host(c: Client, hid: str, name: str, revision: int, last_seen: str | 
         raise Fail("delete-host: refused, nothing sent: the deletion would end: " + "; ".join(deps))
     latest, _ = latest_activity(first_raw, first_mine)
     recent = t0 - latest < HOST_IDLE_S  # the same instant host_refusal judged: one classification
-    if recent and first_raw["lifecycle_owner"] == "relay-environment":  # host_refusal passed it under a decision
+    any_activity = OWNER_DECISIONS.get(decision, {}).get("anyActivity") is True
+    if recent and not any_activity and first_raw["lifecycle_owner"] == "relay-environment":
         why = ended_refusal(c, first_raw, first_mine, decision)
         if why:
             raise Fail(f"delete-host: refused, nothing sent: a recent host not provably ended: {why}")
@@ -901,7 +915,7 @@ def delete_host(c: Client, hid: str, name: str, revision: int, last_seen: str | 
     if target_print(raw, agents) != target_print(first_raw, first_agents):  # the evidence above is for this host
         raise Fail("delete-host: refused, nothing sent: the host or its agents changed during the checks; look "
                    "before retrying")
-    if t1 - latest < HOST_IDLE_S and not recent:  # the clock moved back across the cutoff: the worker went unread
+    if t1 - latest < HOST_IDLE_S and not recent and not any_activity:  # the clock moved back: the worker went unread
         raise Fail("delete-host: refused, nothing sent: the host became recent during the checks (clock change?)")
     others = {h["id"] for h in hosts} - {hid}
     if others != first - {hid}:

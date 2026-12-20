@@ -258,8 +258,10 @@ class _SafeStream:
         return getattr(self.inner, name)
 
 
-def call(op_args: list[str], sink=None) -> int:
-    """One allowlisted call. Its stdout goes to `sink` (a binary stream) when given, else to stdout."""
+def call(op_args: list[str], sink=None, pending=None) -> int:
+    """One allowlisted call. Its stdout goes to `sink` (a binary stream) when given, else to stdout. `pending` (a
+    batch's held-signal check) is asked once this call's own handlers are in place: a signal held before that
+    point stops the call before the Lease, the grant or the admin call (rc 130)."""
     ros, o = ops()
     holder = "call-" + secrets.token_hex(6)
     container = "relay-admin-" + holder
@@ -278,6 +280,9 @@ def call(op_args: list[str], sink=None) -> int:
     sys.stdout, sys.stderr = _SafeStream(sys.stdout), _SafeStream(sys.stderr)
     rc = 1
     try:
+        if pending is not None and pending():  # from here on a signal reaches on_signal, so nothing slips between
+            print("relay-operator: interrupted before the call started; nothing granted or sent", file=sys.stderr)
+            return 130
         try:  # the same fenced Lease as `session`: a call never overlaps a run, and the reaper waits for it
             ros.lease_acquire(o, holder, time.time() + CALL_LEASE_S)
         except (ros.LeaseLost, SystemExit) as e:
@@ -451,6 +456,9 @@ def batch_delete_hosts(list_path: str, sha256: str, out_path: str) -> int:
 def _batch(decision: str | None, items: list[dict], out_path: str, held: dict) -> int:
     with open(out_path, "x", encoding="utf-8") as out:  # never appends to, or overwrites, an earlier record
         for n, it in enumerate(items, 1):
+            if held["signals"]:  # a signal held since the last record: no further item starts
+                print(f"relay-operator: batch STOPPED before {n}/{len(items)}: interrupted", file=sys.stderr)
+                return 130
             args = ["delete-host", it["id"], "--expect-name", it["name"], "--expect-revision", str(it["revision"]),
                     "--expect-last-seen", "null" if it["lastSeen"] is None else it["lastSeen"]]
             if decision is not None:
@@ -459,7 +467,7 @@ def _batch(decision: str | None, items: list[dict], out_path: str, held: dict) -
             buf = io.BytesIO()
             failure = None
             try:
-                rc = call(args, sink=buf)
+                rc = call(args, sink=buf, pending=lambda: held["signals"] > 0)
             except BaseException as e:  # noqa: BLE001 - recorded below, then the batch stops
                 rc, failure = None, e
             try:

@@ -1229,6 +1229,11 @@ dev-worker one). A host with activity in the last 7 days may then go only when t
 - for a host outside Relay environments, which has no worker to read: the decision names it by id and exact
   name (`externalHosts`), and no agent record remains on it.
 
+A decision with `anyActivity` (`2026-12-20-owner-remove-all-but-dev-workers`, the owner's order of about
+15:23Z: "remove everything excepting the dev workers") drops the 7-day rule and the ended-environment evidence
+altogether: the dev-worker protection, the pins, the offline host and agents, the access state, the
+dependency checks, the re-read and the other-hosts diff remain.
+
 The worker view is read after the dependency lists, and the host and its agents (every host field the guards
 use, the whole metadata, each agent's id, status, worker and update time) must be identical in the first and
 the last read, so the evidence is about the host that is deleted. Whether the host is recent is judged once,

@@ -1046,11 +1046,13 @@ class OwnerDecision(unittest.TestCase):
             self.assertIn("revoked and blocked", self.refused(self.ended(host=over)))
 
     def test_the_environment_must_be_destroyed_or_its_provider_absent(self):
-        for env in (env_view(state="failed", provider="absent"), env_view(state="destroyed", provider="running")):
+        for env in (env_view(state="failed", provider="absent"), env_view(state="destroyed", provider="absent")):
             self.assertIs(self.delete(self.ended(workers=worker_view(envs=[env])))["deleted"], True)
         # a stop that succeeded leaves the environment stopped and its storage retained: Relay's cluster view
         # calls that worker `deleted`, this check does not accept it
-        for env in (env_view(state="stopped", provider=None), env_view(state="stopped", provider="running"),
+        for env in (env_view(state="destroyed", provider="running"), env_view(state="destroyed", provider="stopped"),
+                    env_view(state="destroyed", provider=None), env_view(state="failed", provider="running"),
+                    env_view(state="stopped", provider=None), env_view(state="stopped", provider="running"),
                     env_view(state="failed", provider="stopped"), env_view(state="destroying", provider="absent"),
                     env_view(state="ready", provider="running")):
             self.assertIn("neither destroyed nor failed", self.refused(self.ended(workers=worker_view(envs=[env]))))
@@ -1233,6 +1235,34 @@ class OwnerDecision(unittest.TestCase):
                                 agents=[agent()])
         self.assertIn("changed during the checks", self.refused(f, last_seen=SEEN_LONG_AGO))
         self.assertFalse(any("/api/workers/" in p for p in f.gets()))
+
+    def test_the_owner_order_removes_any_host_but_the_dev_workers(self):
+        every = "2026-12-20-owner-remove-all-but-dev-workers"
+        stopped = worker_view(removed=None, phase="stopped", envs=[env_view(state="stopped", provider="stopped")])
+        # recent, its worker live and its environment stopped: no worker read, it goes
+        f = self.ended(workers=stopped)
+        self.assertIs(self.delete(f, decision=every)["deleted"], True)
+        self.assertFalse(any("/api/workers/" in p for p in f.gets()))
+        self.refused(self.ended(workers=stopped))  # the fleet-cleanup decision still refuses it
+        # recent, outside Relay environments, not named, not revoked: it goes
+        h = host(name="laptop", access_state="approved", revoked=False, last_seen=RECENT_SEEN)
+        self.assertIs(self.delete(FakeFleet(hosts=[h], agents=[agent(updated_at=RECENT_SEEN)]), name="laptop",
+                                  decision=every)["deleted"], True)
+        # the guards that remain
+        for hid, label in rac.DEV_WORKER_HOSTS.items():
+            dw = host(id=hid, name=label, last_seen=RECENT_SEEN)
+            self.assertIn("protected", self.refused(FakeFleet(hosts=[dw], agents=[]), hid=hid, name=label,
+                                                    decision=every))
+        self.assertIn("offline", self.refused(FakeFleet(hosts=[dict(h, online=True)], agents=[]), name="laptop",
+                                              decision=every))
+        busy = FakeFleet(hosts=[h], agents=[agent(updated_at=RECENT_SEEN, status="idle")])
+        self.assertIn("not offline", self.refused(busy, name="laptop", decision=every))
+        for kw in ({"revision": 5}, {"last_seen": "2026-12-17T07:58:01.000Z"}, {"name": "other"}):
+            self.refused(FakeFleet(hosts=[h], agents=[]), **{"name": "laptop", "decision": every, **kw})
+        pending = dict(h, access_state="pending")
+        self.refused(FakeFleet(hosts=[pending], agents=[]), name="laptop", decision=every)
+        self.refused(FakeFleet(hosts=[h], agents=[], sessions=[{"id": "s", "connector_id": HOST, "state": "open"}]),
+                     name="laptop", decision=every)
 
     def test_main_accepts_the_decision_flag(self):
         base = ["delete-host", HOST, "--expect-name", f"Worker {WORKER}", "--expect-revision", "4",
