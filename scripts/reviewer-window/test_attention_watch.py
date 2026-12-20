@@ -1,4 +1,5 @@
 import io
+import json
 import os
 import sys
 import tempfile
@@ -43,6 +44,32 @@ class AttentionTest(unittest.TestCase):
         self.assertEqual(self.cli("--init"), 2)
         self.api.assert_not_called()
         self.assertEqual(self.cli("--once"), 0)
+
+    def test_status_030_records_only_the_errored_candidate(self):
+        self.assertEqual(self.cli("--init"), 0)
+        fixture = Path(__file__).with_name("fixtures") / "status-0.3.0.json"
+        status = json.loads(fixture.read_text())
+        self.data[status["instance"]]["candidates"] = status["candidates"]
+        self.assertEqual(self.cli("--once"), 1)
+        output = self.output.getvalue()
+        self.assertIn("unaccounted 1 poll OK", output)
+        self.assertIn("cchifor/ailab#44", output)
+        self.assertIn("#39 missing reviews page", output)
+
+    def test_state_filters_before_detail_and_invalid_error_details_are_unknown(self):
+        self.assertEqual(self.cli("--init"), 0)
+        self.data["reviewer-1"]["candidates"] = [
+            dict(repo="cchifor/ailab", number=1, state="new"),
+            dict(repo="cchifor/ailab", number=2, state="done", detail="missing reviews page"),
+            dict(repo="cchifor/ailab", number=3, state="queued", detail=None),
+            dict(repo="cchifor/ailab", number=4, state="error", detail=["missing reviews page"]),
+            dict(repo="cchifor/ailab", number=5, state="forge-error", detail=None),
+        ]
+        self.assertEqual(self.cli("--once"), 1)
+        output = self.output.getvalue()
+        self.assertIn("unaccounted 2 poll OK", output)
+        self.assertEqual(output.count('"reason": "unknown detail"'), 2)
+        self.assertNotIn("missing reviews page", output)
 
     def test_persistent_until_recovered_and_accounted(self):
         self.assertEqual(self.cli("--init"), 0)

@@ -19,12 +19,15 @@ CREATE TABLE incidents (
 
 
 def record(db, host, candidate):
-    state, detail = candidate["state"], candidate["detail"]
-    if not isinstance(detail, str) or not isinstance(state, str):
+    state = candidate["state"]
+    if not isinstance(state, str):
         raise ValueError("invalid candidate")
-    missing = "missing reviews page" in detail.lower()
-    if not missing and state not in ("error", "forge-error", "ambiguous", "exhausted", "fenced"):
+    if state not in ("error", "forge-error", "ambiguous", "exhausted", "fenced"):
         return None
+    detail = candidate.get("detail")
+    if not isinstance(detail, str):
+        detail = "unknown detail"
+    missing = "missing reviews page" in detail.lower()
     pr = f"{candidate['repo']}#{candidate['number']}"
     reason = "#39 missing reviews page" if missing else detail
     fields = (host, pr, candidate.get("head") or "", state, reason)
