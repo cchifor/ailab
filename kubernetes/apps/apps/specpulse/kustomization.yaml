@@ -290,6 +290,12 @@ images:
   # Current deployment and rollback
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
   # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
+  # Iteration Quality scores (#152), unchanged schema 0030. The native worker refreshes
+  # retained observations under the configured iteration calendar, with no new analysis.
+  # Rollback to #151 by restoring the pin below after the lease and queues are clear.
+  # The previous worker refreshes native results under its own profile on restart.
+  # sha256:13f6453ee76ff305f5f901a774c9e713e799e43e2e314818edb520c5d0d15d21 (main 2e0126f1, publish run 199575)
+  #
   # Repository measurements (#151) and scheduled verification (#150). Schema 0030
   # adds Quality jobs, cached facts, results and views. The backup init runs before migration.
   # Prefer a forward fix. To roll back, wait for an idle lease and empty queues, then
@@ -398,7 +404,7 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:13f6453ee76ff305f5f901a774c9e713e799e43e2e314818edb520c5d0d15d21 # publish run 199575, main 2e0126f1198bf39d27d2fb2a1a8859860f20817c, #151, schema 0030
+    digest: sha256:73d75774467338a0a1e449920c89e87cf4e31fc6aab3b4d0580adf4657a74075 # publish run 199860, main d779d66b24fe7691ad99238a6659af4040ff4c45, #152, schema 0030
 patches:
   # Enable all built-in Vue pages with SPECPULSE_UI=all on the application container and keep its memory override.
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
