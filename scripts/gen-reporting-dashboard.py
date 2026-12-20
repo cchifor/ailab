@@ -365,15 +365,22 @@ def reviewer_status(kind):
     """0 OK, 1 STALLED, 2 PARKED, -1 DOWN for one kind, every absence decided (never a grey "No data").
 
     DOWN: no live endpoint or its export is over 5 min old - the textfile outlives the process, so freshness is
-    the liveness signal, as ReviewerExporterStale reads it. PARKED: the kind's router seat is parked.
-    STALLED: a head has waited over an hour for review (the old ReviewbotStalled shape: the process alive and
-    nothing moving), or the worst repository's open-PR list is over 10 min old (ReviewerDiscoveryStale)."""
+    the liveness signal, as ReviewerExporterStale reads it. STALLED: a head has waited over an hour for review
+    (the old ReviewbotStalled shape: the process alive and nothing moving), or the worst repository's open-PR
+    list is over 10 min old (ReviewerDiscoveryStale). PARKED: the kind's router seat is parked; it explains, so
+    it masks, only the waiting head - a stale PR list is a forge fault and still reads STALLED.
+    A live reviewer that exports no seat series reads not parked; the 0.3.0 exporter emits every configured
+    seat from the start, and a reviewer with no usable seat also raises ReviewerAllSeatsParked."""
     K = _kind(kind)
     live = 'max(' + fresh(f'reviewer_up{{{K}}} == 1') + ')'
-    stalled = (f'clamp_max(((max(reviewer_oldest_pending_age_seconds{{{K}}}) > bool 3600) or vector(0))'
-               f' + ((max(reviewer_discovery_age_seconds{{{K}}}) > bool 600) or vector(0)), 1)')
-    parked = '(max(' + fresh(f'reviewer_seat_parked{{{K},seat="router"}}') + ') or vector(0))'
-    return f'{live} * 0 + {stalled} * (1 - {parked}) + 2 * {parked} or on() vector(-1)'
+    # Fresh-only like everything else: a frozen leftover instance of this kind must not stall a live one.
+    oldest = 'max(' + fresh(f'reviewer_oldest_pending_age_seconds{{{K}}}') + ')'
+    discovery = 'max(' + fresh(f'reviewer_discovery_age_seconds{{{K}}}') + ')'
+    waiting = f'(({oldest} > bool 3600) or vector(0))'
+    listing = f'(({discovery} > bool 600) or vector(0))'
+    parked = '((max(' + fresh(f'reviewer_seat_parked{{{K},seat="router"}}') + ') > bool 0) or vector(0))'
+    return (f'{live} * 0 + clamp_max({waiting} * (1 - {parked}) + {listing}, 1)'
+            f' + 2 * {parked} * (1 - {listing}) or on() vector(-1)')
 
 
 def gauge(agg, metric):
@@ -812,7 +819,7 @@ panels += [
     # each model returned: review.answered lines in the journal, which carry the model.
     loki_ts("Model Replies per Model (5 min)", 12, 148, 12, 7,
             'sum by (model) (count_over_time({job="host-journal", unit="reviewer.service"} |= "review.answered" '
-            '| regexp "model=(?P<model>[^ ]+)" [5m]))',
+            '| regexp "model=(?P<model>[A-Za-z0-9._-]+)" | model != "" [5m]))',
             "{{model}}",
             description="Interim, until the reviewer exports per-model busy time: replies each model returned in "
                         "the last 5 min (review.answered in the reviewer.service journal; a multipart review "

@@ -389,6 +389,7 @@ class ReviewerRow(unittest.TestCase):
         self.assertEqual((p["type"], p["datasource"]["type"]), ("timeseries", "loki"))
         e = p["targets"][0]["expr"]
         self.assertIn('|= "review.answered"', e)
+        self.assertIn('| model != ""', e)   # an unattributed line must not draw a blank-named series
         self.assertIn("sum by (model) (count_over_time(", e)
         self.assertEqual(p["targets"][0]["legendFormat"], "{{model}}")
 
@@ -408,6 +409,13 @@ class ReviewerRow(unittest.TestCase):
             with self.subTest(target["legendFormat"]):
                 self.assertIn("time() - reviewer_export_timestamp_seconds", target["expr"])
                 self.assertIn('reviewer_seat_parked{job="reviewer-node",kind="' + target["legendFormat"], target["expr"])
+                # every per-kind read is fresh-only, not just the liveness term
+                k = target["legendFormat"]
+                for selector in (f'reviewer_oldest_pending_age_seconds{{job="reviewer-node",kind="{k}"}}',
+                                 f'reviewer_discovery_age_seconds{{job="reviewer-node",kind="{k}"}}',
+                                 f'reviewer_seat_parked{{job="reviewer-node",kind="{k}",seat="router"}}'):
+                    self.assertIn(f"({selector} and on (instance) (time() - reviewer_export_timestamp_seconds",
+                                  target["expr"])
                 self.assertTrue(target["expr"].endswith("or on() vector(-1)"))
 
     def test_estate_health_no_data_stays_orange(self):
