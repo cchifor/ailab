@@ -1150,34 +1150,68 @@ with nothing sent. Ask its owner whether a live session still uses it, then pass
 through the device grant.
 
 **Deleting an obsolete Fleet host.** This is Fleet's Delete host (`DELETE /api/connectors/:id` with the
-host's `revision`, admin only, `host.delete`). Its agent records go with it, its connector credentials are
-revoked and its installation is tombstoned, so it cannot reconnect. Its machine, tmux sessions and storage
-are not touched, and Activity history is kept. It cannot be undone: a machine that is still needed connects
-again as a new host and needs a new approval. Like a key revoke it removes authority and grants none, so
-nothing depends on this identity's membership afterwards.
+host's `revision`, admin only, `host.delete`, `deleteHost` in Relay's `server/host-decisions.ts`). In one
+transaction it deletes the host's agent records, their leases and saved-layout entries, interrupts the
+host's sessions, revokes its connector credentials (Router credential bindings included), deletes the row
+and tombstones the installation, so it cannot reconnect. Its machine, tmux sessions and storage are not
+touched, and Activity history is kept. It cannot be undone: a machine that is still needed connects again
+as a new host and needs a new approval. Like a key revoke it removes authority and grants none, so nothing
+depends on this identity's membership afterwards.
+
+**Establish obsolescence first; the tool cannot.** Delete a host only when it is clearly orphaned or
+superseded: its machine, VM, container or cluster agent no longer exists (for a Relay environment's host:
+its worker is removed and its environment destroyed), or it is a stale duplicate of a newer live host.
+Record that evidence and have the removal list reviewed (Codex) before the first deletion. The tool's
+guards are a backstop that refuses anything live or recent; they do not prove a host is obsolete.
 
 ```bash
-# 1. Pick the host. The list carries the hub's host fields, a few metadata fields (version, scope, worker and
-#    environment ids) and each agent's id, name and status. --match filters on id, name, worker or environment.
+# 1. Read the host. The list carries the hub's host fields (id, name, access_state, online, lifecycle_owner,
+#    revision, created_at, last_seen, requested_at, decided_at, ...), a few scalar metadata fields (version,
+#    platform, scope, provider, installationId, environmentId, workerId) and each agent's id, name, status,
+#    worker_name and updated_at. --match keeps hosts whose id, name, environment name, metadata workerId or
+#    environmentId, or an agent's worker_name contains TEXT.
 python scripts/relay-operator.py call list-hosts --match relay-stopwatch
-# 2. Delete it. Nothing is sent unless every guard passes.
-python scripts/relay-operator.py call delete-host <host-uuid> --expect-name "<exact name>"
+# 2. Delete it, pinned to what you reviewed: the exact name, revision and last_seen (null for a host that was
+#    never seen). Nothing is sent unless every guard passes.
+python scripts/relay-operator.py call delete-host <host-uuid> --expect-name "<exact name>" \
+  --expect-revision <N> --expect-last-seen <last_seen as printed, or null>
 ```
 
-`delete-host` refuses, sending nothing, when the host:
+`delete-host` reads the hosts and agents first. A malformed row in either list (not an object, no unique
+lowercase UUID id, an agent without a UUID `connector_id` or a text `status`) refuses everything. It then
+refuses, sending nothing, when the host:
 
-- is a dev-worker connector or belongs to one of the owner's researcher agents (the pinned
-  `PROTECTED_HOSTS` and `PROTECTED_WORKERS` in `scripts/relay-admin-call.py`);
-- does not carry exactly NAME;
-- is not reported offline by the hub, or any agent on it is not `offline`;
+- is pinned in `PROTECTED_HOSTS` (the four dev-worker connectors, dev-worker-1's being also the canary
+  holder's host, and the hosts of the owner's researcher agents), names a `PROTECTED_WORKERS` worker in
+  `metadata.workerId` (compared in lower case), or has an agent whose `worker_name` starts with
+  `researcher`;
+- has no `metadata`, a `metadata.workerId` that is not a UUID, a `lifecycle_owner` other than `external`
+  or `relay-environment`, or is a Relay environment's host without a `metadata.workerId`;
+- does not carry exactly the reviewed name, revision and `last_seen` (a missing `last_seen` field refuses;
+  `null` matches only `--expect-last-seen null`);
+- is not reported `online: false` by the hub, or any agent on it is not `offline`;
 - is a live `pending` request (only `approved`, `blocked` or `expired` hosts are deleted);
-- was seen in the last 7 days (`last_seen`), or, never seen, was created in the last 7 days. There is no
-  override flag. An unreadable or missing timestamp refuses too.
+- shows activity in the last 7 days: its `last_seen` (or, never seen, `created_at`), a `requested_at` or
+  `decided_at`, or any agent's `updated_at`. Each must be ISO 8601 text with a zone, or the tool refuses.
+  There is no override flag;
+- is named by a launch profile revision (any), a Router credential binding not yet `revoked`, a holder
+  session not `closed`, or a holder observation (`/api/agent-profiles`, `/api/router-credentials`,
+  `/api/agent-sessions`, `/api/connectors/:id/holder-observation`). An unreadable list, or a full page of
+  holder sessions (100), refuses too.
 
 It then sends the one DELETE and lists the hosts again. Exit 0 means the host is gone and every other host
 id is still listed. A read-back that also shows other hosts added or missing exits 2 even though the host is
-gone: stop and look before the next deletion. If the read-back fails, the state is UNKNOWN; check it with
-`list-hosts --match ID`, because a second `delete-host` refuses a host that is gone.
+gone: stop and look before the next deletion. If the read-back fails or is malformed, the state is UNKNOWN;
+check it with `list-hosts --match ID`, because a second `delete-host` refuses a host that is gone. The
+DELETE's answer is printed reduced to `ok`, `error`, `code`, `message` and `statusCode`.
+
+**A remaining race.** Relay has no conditional delete: it pins the revision, but a heartbeat updates
+`last_seen` without changing the revision. The tool reads the hosts and agents again after the dependency
+checks and runs every row guard once more right before the DELETE, so a host that called in meanwhile is
+refused. A host that reconnects in the moment between that last read and the DELETE would still be deleted.
+The guards confine this to a host that has not called in for 7 days and whose `last_seen` is still the
+reviewed value at that read. A blocked or revoked host cannot reconnect at all, so the race only concerns an
+`approved` host; for one, confirm that its machine is gone.
 
 Do not use `relay-e2e-admin` in a validation window for this. That identity's allowlist and its close
 are scoped to the window's test installation and the agents it added, and holding the window would

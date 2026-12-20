@@ -598,15 +598,28 @@ HOST = "97df5f09-0000-4000-8000-000000000001"
 HOST_NAME = "relay-stopwatch-1"
 OTHER_HOST = "a1b2c3d4-0000-4000-8000-000000000002"
 SEEN_LONG_AGO = "2026-12-08T12:12:00.000Z"  # 11 days before NOW
+RECENT = "2026-12-15T08:46:40.000Z"  # 4 days before NOW
+WORKER = "598bfb76-0000-4000-8000-000000000005"
+GUARD_GETS = ["/api/connectors", "/api/agents", "/api/agent-profiles", "/api/router-credentials",
+              "/api/agent-sessions?limit=100", f"/api/connectors/{HOST}/holder-observation",
+              "/api/connectors", "/api/agents"]
 
 
 def host(**over):
     h = {"id": HOST, "name": HOST_NAME, "access_state": "approved", "revoked": False, "online": False,
          "lifecycle_owner": "external", "environment_name": None, "environment_slot": None, "revision": 4,
          "created_at": "2026-12-08T10:46:00.000Z", "last_seen": SEEN_LONG_AGO, "requested_at": None,
-         "decided_at": None, "authority_expires_at": None, "token_hash": "HASH-VALUE",
+         "decided_at": "2026-12-08T11:00:00.000Z", "authority_expires_at": None, "token_hash": "HASH-VALUE",
          "metadata": {"version": "0.18.6", "platform": "linux/x86_64", "account": "relayuser",
                       "tmuxServers": {"": {"serverPid": 1}}}}
+    h.update(over)
+    return h
+
+
+def env_host(**over):
+    h = host(name=f"Worker {WORKER}", access_state="blocked", revoked=True, lifecycle_owner="relay-environment",
+             environment_name="ailab-k8s-4", decided_at=None,
+             metadata={"scope": "worker-environment", "provider": "kubernetes", "workerId": WORKER})
     h.update(over)
     return h
 
@@ -620,26 +633,36 @@ def agent(**over):
 
 
 class FakeFleet:
-    """GET /api/connectors and /api/agents answer from lists; DELETE /api/connectors/ID removes the host (and its
-    agents) when `commits`. `added`/`drop_other` change the other hosts in the read-back."""
+    """The hub routes delete-host reads, from lists; DELETE /api/connectors/ID removes the host (and its agents) when
+    `commits`. `added`/`drop_other` change the other hosts in the read-back."""
 
-    def __init__(self, hosts=None, agents=None, delete_status=200, commits=None, raises=False, read_back_fails=False,
+    def __init__(self, hosts=None, agents=None, profiles=(), bindings=(), sessions=(), observation=None,
+                 delete_status=200, delete_body=None, commits=None, raises=False, read_back=None,
                  added=False, drop_other=False):
         self.hosts = [host(), host(id=OTHER_HOST, name="dev-worker-9", online=True)] if hosts is None else hosts
         self.agents = [agent()] if agents is None else agents
-        self.delete_status, self.raises, self.read_back_fails = delete_status, raises, read_back_fails
+        self.profiles, self.bindings, self.sessions = list(profiles), list(bindings), list(sessions)
+        self.observation, self.delete_status, self.delete_body = observation, delete_status, delete_body
         self.commits = (delete_status == 200) if commits is None else commits
-        self.added, self.drop_other, self.calls = added, drop_other, []
+        self.raises, self.read_back, self.added, self.drop_other, self.calls = raises, read_back, added, drop_other, []
 
     def api(self, method, path, payload=None):
         self.calls.append((method, path, payload))
         sent = any(m == "DELETE" for m, _, _ in self.calls)
         if method == "GET" and path == "/api/connectors":
-            if self.read_back_fails and sent:
-                return 502, None
-            return 200, [dict(h) for h in self.hosts]
+            if sent and self.read_back is not None:
+                return self.read_back
+            return 200, [dict(h) if isinstance(h, dict) else h for h in self.hosts]
         if method == "GET" and path == "/api/agents":
-            return 200, [dict(a) for a in self.agents]
+            return 200, [dict(a) if isinstance(a, dict) else a for a in self.agents]
+        if method == "GET" and path == "/api/agent-profiles":
+            return 200, self.profiles
+        if method == "GET" and path == "/api/router-credentials":
+            return 200, {"bindings": self.bindings, "credentials": []}
+        if method == "GET" and path == "/api/agent-sessions?limit=100":
+            return 200, self.sessions
+        if method == "GET" and path.endswith("/holder-observation"):
+            return 200, {"observation": self.observation}
         if method == "DELETE" and path.startswith("/api/connectors/"):
             hid = path.rsplit("/", 1)[1]
             if self.commits:
@@ -651,79 +674,157 @@ class FakeFleet:
                 self.hosts = [h for h in self.hosts if h["id"] != OTHER_HOST]
             if self.raises:
                 raise TimeoutError("timed out")
-            return self.delete_status, {"ok": True} if self.delete_status == 200 else {"error": "x"}
+            body = self.delete_body if self.delete_body is not None else (
+                {"ok": True} if self.delete_status == 200 else {"error": "x"})
+            return self.delete_status, body
         raise AssertionError(f"unexpected call {method} {path}")
 
+    def gets(self):
+        return [p for m, p, _ in self.calls if m == "GET"]
 
-HOST_SEQ = [("GET", "/api/connectors"), ("GET", "/api/agents"), ("DELETE", f"/api/connectors/{HOST}"),
-            ("GET", "/api/connectors")]
+    def deleted(self):
+        return [p for m, p, _ in self.calls if m == "DELETE"]
 
 
 class Hosts(unittest.TestCase):
-    def delete(self, f, name=HOST_NAME, hid=HOST):
-        return rac.delete_host(f, hid, name, now=NOW)
+    def delete(self, f, name=HOST_NAME, hid=HOST, revision=4, last_seen=SEEN_LONG_AGO, now=NOW):
+        return rac.delete_host(f, hid, name, revision, last_seen, now=now)
 
-    def test_view_carries_no_token_hash_or_agent_text(self):
-        v = rac.host_view(host(), [agent(), agent(id="x", connector_id=OTHER_HOST)])
+    def refused(self, f, **kw):
+        with self.assertRaises(rac.Fail) as cm:
+            self.delete(f, **kw)
+        self.assertEqual(f.deleted(), [], kw)
+        return str(cm.exception)
+
+    def test_view_carries_no_token_hash_agent_text_or_nested_metadata(self):
+        v = rac.host_view(host(metadata={"version": {"nested": "SECRET-NESTED"}, "account": "relayuser"}),
+                          [agent(), agent(id="x", connector_id=OTHER_HOST)])
         flat = json.dumps(v)
-        for s in ("HASH-VALUE", "SECRET-TASK-TEXT", "relayuser", "tmuxServers"):
+        for s in ("HASH-VALUE", "SECRET-TASK-TEXT", "relayuser", "tmuxServers", "SECRET-NESTED"):
             self.assertNotIn(s, flat)
+        self.assertEqual(v["meta"]["version"], "<non-scalar>")
         self.assertEqual(set(v), set(rac.HOST_FIELDS) | {"meta", "agents"})
         self.assertEqual([a["id"] for a in v["agents"]], [agent()["id"]])  # only this host's agents
 
     def test_match(self):
-        v = rac.host_view(host(metadata={"workerId": "598bfb76-0000"}, environment_name="ailab-k8s-4"), [])
-        for t in ("97df5f09", "STOPWATCH", "598bfb76", "k8s-4"):
+        v = rac.host_view(env_host(), [agent(worker_name="pw-web-s01")])
+        for t in ("97df5f09", "WORKER 598", WORKER[:8], "k8s-4", "pw-web"):
             self.assertTrue(rac.host_matches(v, t), t)
-        self.assertFalse(rac.host_matches(v, "0.18.6"))
+        self.assertFalse(rac.host_matches(v, "kubernetes"))
 
-    def test_delete_sends_one_delete_with_revision_and_decides_by_read_back(self):
+    def test_delete_checks_everything_then_sends_one_pinned_delete(self):
         f = FakeFleet()
         out = self.delete(f)
-        self.assertEqual([c[:2] for c in f.calls], HOST_SEQ)
-        self.assertEqual(f.calls[2][2], {"revision": 4})
+        self.assertEqual(f.gets(), GUARD_GETS + ["/api/connectors"])
+        self.assertEqual(f.calls[8][:3], ("DELETE", f"/api/connectors/{HOST}", {"revision": 4}))
         self.assertIs(out["deleted"], True)
         self.assertIs(out["otherHostsUnchanged"], True)
         self.assertEqual(out["otherHosts"], {"before": 1, "after": 1, "missing": [], "added": []})
-        self.assertEqual(out["before"]["agents"][0]["status"], "offline")
+        self.assertEqual(out["body"], {"ok": True})
 
-    def test_refusals_send_nothing(self):
-        recent = "2026-12-15T08:46:40.000Z"  # 4 days before NOW
+    def test_row_refusals_send_nothing(self):
         cases = [
             ({"hosts": []}, {}),
             ({}, {"name": "relay-stopwatch-2"}),
+            ({}, {"revision": 5}),
+            ({}, {"last_seen": "2026-12-08T12:12:01.000Z"}),
             ({"hosts": [host(online=True)]}, {}),
             ({"hosts": [host(online=None)]}, {}),
             ({"hosts": [{k: v for k, v in host().items() if k != "online"}]}, {}),
+            ({"hosts": [{k: v for k, v in host().items() if k != "last_seen"}]}, {"last_seen": None}),
             ({"hosts": [host(access_state="pending")]}, {}),
-            ({"hosts": [host(last_seen=recent)]}, {}),
-            ({"hosts": [host(last_seen=None, created_at=recent)]}, {}),
-            ({"hosts": [host(last_seen=None, created_at=None)]}, {}),
-            ({"hosts": [host(last_seen="yesterday")]}, {}),
-            ({"hosts": [host(revision=None)]}, {}),
-            ({"hosts": [host(revision=True)]}, {}),
+            ({"hosts": [host(revision=True)]}, {"revision": 1}),
+            ({"hosts": [host(lifecycle_owner=None)]}, {}),
+            ({"hosts": [host(metadata=None)]}, {}),
+            ({"hosts": [host(metadata={"workerId": "not-a-uuid"})]}, {}),
+            ({"hosts": [env_host(metadata={"scope": "worker-environment"})]}, {"name": f"Worker {WORKER}"}),
             ({"agents": [agent(status="idle")]}, {}),
-            ({"hosts": [host(id="47405392-9848-4bb8-bc4d-974a589fd2d9", name="dev-worker-3")]},
-             {"name": "dev-worker-3", "hid": "47405392-9848-4bb8-bc4d-974a589fd2d9"}),
-            ({"hosts": [host(metadata={"workerId": "1ffacbef-de47-4d6c-a429-abd83281bd8f"})]}, {}),
+            ({"agents": [agent(worker_name="researcher-5")]}, {}),
         ]
         for over, kw in cases:
-            f = FakeFleet(**over)
-            with self.assertRaises(rac.Fail, msg=(over, kw)):
-                self.delete(f, **kw)
-            self.assertEqual([c[0] for c in f.calls], ["GET", "GET"], (over, kw))
+            self.refused(FakeFleet(**over), **kw)
 
-    def test_never_seen_old_host_and_blocked_host_are_deletable(self):
-        for h in (host(last_seen=None, created_at="2026-12-01T00:00:00.000Z"),
-                  host(access_state="blocked", revoked=True), host(access_state="expired")):
-            self.assertIs(self.delete(FakeFleet(hosts=[h], agents=[]))["deleted"], True)
+    def test_every_protected_id_is_refused_whatever_else_matches(self):
+        for hid, label in rac.PROTECTED_HOSTS.items():
+            f = FakeFleet(hosts=[host(id=hid, name=label)], agents=[])
+            self.assertIn("protected", self.refused(f, hid=hid, name=label))
+        for wid in rac.PROTECTED_WORKERS:
+            for form in (wid, wid.upper()):
+                f = FakeFleet(hosts=[env_host(metadata={"workerId": form})], agents=[])
+                self.assertIn("protected agent", self.refused(f, name=f"Worker {WORKER}"))
 
-    def test_refused_delete_reads_back_still_listed(self):
-        f = FakeFleet(delete_status=409)
-        out = self.delete(f)
-        self.assertEqual([c[:2] for c in f.calls], HOST_SEQ)
-        self.assertIs(out["deleted"], False)
-        self.assertEqual(out["status"], 409)
+    def test_activity_window(self):
+        exact = rac.iso_epoch(SEEN_LONG_AGO) + rac.HOST_IDLE_S
+        f = lambda **o: FakeFleet(hosts=[host(**o)], agents=[])  # noqa: E731
+        self.assertIs(self.delete(f(), now=exact)["deleted"], True)  # exactly 7 days: allowed
+        self.refused(f(), now=exact - 0.001)
+        self.refused(f(requested_at=RECENT))  # a reopened request
+        self.refused(f(decided_at=RECENT))
+        self.refused(FakeFleet(hosts=[host()], agents=[agent(updated_at=RECENT)]))
+        self.refused(f(last_seen=None, created_at=RECENT), last_seen=None)
+        self.refused(f(last_seen=None, created_at=None), last_seen=None)
+        self.refused(f(decided_at="yesterday"))
+        self.refused(FakeFleet(hosts=[host()], agents=[agent(updated_at=None)]))
+        for odd in (1797670000, 1797670000000, "2026-12-08T12:12:00", "NaN", float("inf")):  # numbers, naive text
+            self.refused(f(last_seen=odd), last_seen=odd)
+
+    def test_malformed_inventories_refuse_everything(self):
+        for hosts in ([host(), None], [host(), host()], [host(id=HOST.upper())], [host(id=None)], [host(id=[1])]):
+            self.refused(FakeFleet(hosts=hosts))
+        for agents in ([agent(), None], [agent(connector_id=None)], [agent(connector_id=HOST.upper())],
+                       [agent(status=None)], [agent(id="x")]):
+            self.refused(FakeFleet(agents=agents))
+
+    def test_dependencies_refuse(self):
+        cases = [
+            {"profiles": [{"id": "p", "revision": 1, "connector_id": HOST, "name": "canary", "enabled": False}]},
+            {"bindings": [{"id": "b", "host_id": HOST, "state": "failed", "enabled": True}]},
+            {"bindings": [{"id": "b", "host_id": HOST}]},  # a binding without a state is not revoked
+            {"bindings": [None]},
+            {"sessions": [{"id": "s", "connector_id": HOST, "state": "open"}]},
+            {"sessions": [None]},
+            {"observation": {"holderId": "h", "journalId": None, "observedAt": "2026-12-01T00:00:00.000000Z"}},
+        ]
+        for over in cases:
+            self.refused(FakeFleet(**over))
+        ok = FakeFleet(bindings=[{"id": "b", "host_id": HOST, "state": "revoked"},
+                                 {"id": "c", "host_id": OTHER_HOST, "state": "ready"}],
+                       sessions=[{"id": "s", "connector_id": HOST, "state": "closed"}],
+                       profiles=[{"id": "p", "revision": 1, "connector_id": OTHER_HOST, "name": "x", "enabled": True}])
+        self.assertIs(self.delete(ok)["deleted"], True)
+        full = FakeFleet(sessions=[{"id": str(i), "connector_id": OTHER_HOST, "state": "closed"} for i in range(100)])
+        self.assertIn("full page", self.refused(full))
+
+    def test_a_heartbeat_during_the_dependency_checks_refuses(self):
+        f = FakeFleet()
+        orig = f.api
+
+        def api(method, path, payload=None):
+            if path.endswith("/holder-observation"):  # the last dependency read: the host calls in meanwhile
+                f.hosts[0]["last_seen"] = "2026-12-19T08:46:00.000Z"
+            return orig(method, path, payload)
+        f.api = api
+        self.assertIn("changed since", self.refused(f))
+
+    def test_never_seen_old_host_and_blocked_env_host_are_deletable(self):
+        old = host(last_seen=None, created_at="2026-12-01T00:00:00.000Z", decided_at=None)
+        self.assertIs(self.delete(FakeFleet(hosts=[old], agents=[]), last_seen=None)["deleted"], True)
+        self.assertIs(self.delete(FakeFleet(hosts=[env_host()], agents=[agent(worker_name="pw-web-s01")]),
+                                  name=f"Worker {WORKER}")["deleted"], True)
+        self.assertIs(self.delete(FakeFleet(hosts=[host(access_state="expired")], agents=[]))["deleted"], True)
+
+    def test_refused_or_uncommitted_delete_reads_back_still_listed(self):
+        for f in (FakeFleet(delete_status=409), FakeFleet(delete_status=200, commits=False)):
+            out = self.delete(f)
+            self.assertEqual(len(f.deleted()), 1)
+            self.assertIs(out["deleted"], False)
+
+    def test_delete_body_is_projected(self):
+        out = self.delete(FakeFleet(delete_status=500, commits=True,
+                                    delete_body={"error": "boom", "token": "SECRET-TOKEN", "detail": {"x": 1}}))
+        self.assertEqual(out["body"], {"error": "boom"})
+        out = self.delete(FakeFleet(delete_body=["SECRET-LIST"]))
+        self.assertEqual(out["body"], "list")
 
     def test_transport_error_after_sending_still_reads_back(self):
         out = self.delete(FakeFleet(raises=True))
@@ -731,10 +832,11 @@ class Hosts(unittest.TestCase):
         self.assertIn("TimeoutError", out["error"])
         self.assertIs(out["deleted"], True)
 
-    def test_failed_read_back_is_unknown(self):
-        out = self.delete(FakeFleet(read_back_fails=True))
-        self.assertIsNone(out["deleted"])
-        self.assertIn("readBackError", out)
+    def test_failed_or_malformed_read_back_is_unknown(self):
+        for rb in ((502, None), (200, [None]), (200, [{"id": [1]}]), (200, {"not": "a list"})):
+            out = self.delete(FakeFleet(read_back=rb))
+            self.assertIsNone(out["deleted"], rb)
+            self.assertIn("readBackError", out)
 
     def test_other_hosts_changing_is_reported(self):
         out = self.delete(FakeFleet(added=True))
@@ -744,34 +846,45 @@ class Hosts(unittest.TestCase):
         out = self.delete(FakeFleet(drop_other=True))
         self.assertEqual(out["otherHosts"]["missing"], [OTHER_HOST])
 
-    def test_main_exit_codes(self):
-        base = ["delete-host", HOST, "--expect-name", HOST_NAME]
+    def test_main_exit_codes_and_no_secrets_on_any_stream(self):
+        base = ["delete-host", HOST, "--expect-name", HOST_NAME, "--expect-revision", "4",
+                "--expect-last-seen", SEEN_LONG_AGO]
         with mock.patch.object(rac.time, "time", return_value=NOW):
-            self.assertEqual(run_main(base, FakeFleet())[0], 0)
-            rc, out, err = run_main(base, FakeFleet(delete_status=409))
-            self.assertEqual(rc, 2)
-            self.assertIn("still lists the host", err)
-            rc, out, err = run_main(base, FakeFleet(read_back_fails=True))
-            self.assertEqual(rc, 2)
-            self.assertIn("state UNKNOWN", err)
-            self.assertIn('"before"', out)
+            rc, out, err = run_main(base, FakeFleet(delete_body={"ok": True, "token": "SECRET-TOKEN"}))
+            self.assertEqual(rc, 0)
+            for s in ("SECRET-TOKEN", "HASH-VALUE", "SECRET-TASK-TEXT"):
+                self.assertNotIn(s, out + err)
+            rc, _, err = run_main(base, FakeFleet(delete_status=409))
+            self.assertEqual((rc, "still lists the host" in err), (2, True))
+            rc, out, err = run_main(base, FakeFleet(read_back=(502, None)))
+            self.assertEqual((rc, "state UNKNOWN" in err, '"before"' in out), (2, True, True))
             rc, _, err = run_main(base, FakeFleet(added=True))
-            self.assertEqual(rc, 2)
-            self.assertIn("other hosts changed", err)
-            rc, out, err = run_main(base, FakeFleet(hosts=[host(online=True)]))
-            self.assertEqual(rc, 2)
-            self.assertIn("refused, nothing sent", err)
+            self.assertEqual((rc, "other hosts changed" in err), (2, True))
+            f = FakeFleet(hosts=[host(online=True)])
+            rc, _, err = run_main(base, f)
+            self.assertEqual((rc, "refused, nothing sent" in err, f.deleted()), (2, True, []))
+            never = FakeFleet(hosts=[host(last_seen=None, created_at="2026-12-01T00:00:00.000Z", decided_at=None)],
+                              agents=[])
+            self.assertEqual(run_main(base[:-1] + ["null"], never)[0], 0)
         rc, out, _ = run_main(["list-hosts", "--match", "stopwatch"], FakeFleet())
         self.assertEqual(rc, 0)
         listed = json.loads(out)
         self.assertEqual((listed["count"], listed["hosts"][0]["id"]), (1, HOST))
-        self.assertNotIn("HASH-VALUE", out)
+        for s in ("HASH-VALUE", "SECRET-TASK-TEXT", "relayuser"):
+            self.assertNotIn(s, out)
 
     def test_arguments(self):
-        a = Arguments()
-        self.assertEqual(a.run_main("--username", "u@x", "delete-host", HOST)[0], 2)  # --expect-name required
-        self.assertEqual(a.run_main("--username", "u@x", "delete-host", "97df5f09", "--expect-name", "x")[0], 2)
-        self.assertEqual(a.run_main("--username", "u@x", "delete-host", HOST, "--expect-name", " ")[0], 2)
+        a, ok = Arguments(), ["--expect-revision", "4", "--expect-last-seen", SEEN_LONG_AGO]
+        for argv in (["delete-host", HOST, *ok],  # --expect-name required
+                     ["delete-host", "97df5f09", "--expect-name", "x", *ok],
+                     ["delete-host", HOST, "--expect-name", " ", *ok],
+                     ["delete-host", HOST, "--expect-name", "x", "--expect-last-seen", SEEN_LONG_AGO],
+                     ["delete-host", HOST, "--expect-name", "x", "--expect-revision", "0",
+                      "--expect-last-seen", SEEN_LONG_AGO],
+                     ["delete-host", HOST, "--expect-name", "x", "--expect-revision", "4",
+                      "--expect-last-seen", "yesterday"],
+                     ["delete-host", HOST, "--expect-name", "x", "--expect-revision", "4"]):
+            self.assertEqual(a.run_main("--username", "u@x", *argv)[0], 2, argv)
 
 
 if __name__ == "__main__":
