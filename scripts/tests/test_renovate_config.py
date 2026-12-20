@@ -3,9 +3,11 @@
 Each of these failed silently before: Renovate logs a lookup failure or drops a rule without failing
 its run, and renovate-config-validator accepts every one of them.
 """
+import fnmatch
 import json
 import pathlib
 import re
+import subprocess
 import unittest
 
 REPO = pathlib.Path(__file__).resolve().parents[2]
@@ -134,6 +136,46 @@ class RepoConfigTest(unittest.TestCase):
                 self.assertRegex(tag, pattern, '%s pins %s outside the hold' % (name, tag))
         self.assertIsNone(pattern.search('1.110.3'), 'the hold must exclude the unaudited 1.110 line')
         self.assertIsNone(pattern.search('v1.110.3'), 'the hold must exclude the unaudited 1.110 line')
+
+
+class ProxmoxProviderGroupTest(unittest.TestCase):
+    def test_proxmox_provider_moves_as_one_reviewed_group(self):
+        # The 0.127 bump split across two PRs a day apart (75dc361d, then #2525) while versions.tf requires one
+        # shared pin; every module now moves in one PR that only a human merges (Renovate automerge off, and the
+        # no-automerge label, which is what holds a PR at the reviewers' merge engine).
+        config = json.loads((REPO / 'renovate.json').read_text(encoding='utf-8'), object_pairs_hook=reject_duplicate_keys)
+        rules = config['packageRules']
+        mine = [i for i, r in enumerate(rules) if 'bpg/proxmox' in r.get('matchPackageNames', [])]
+        self.assertEqual(len(mine), 1)
+        rule = rules[mine[0]]
+        self.assertEqual(rule['matchPackageNames'], ['bpg/proxmox'])
+        self.assertEqual(rule['matchManagers'], ['terraform'])
+        self.assertTrue(rule['groupName'])
+        self.assertIs(rule['automerge'], False)
+        self.assertIn('no-automerge', rule['addLabels'])
+        self.assertNotIn('allowedVersions', rule)
+        self.assertNotIn('matchFileNames', rule, 'the group must cover every module, not a path subset')
+        # Renovate applies packageRules in order and later matches win: only the Relay campaign freeze may follow,
+        # and it is scoped to Relay paths (pinned by test_campaign_freeze_holds_relay_paths), so nothing can undo
+        # the hold or the group for these modules.
+        self.assertEqual(mine[0], len(rules) - 2, 'the proxmox group must be the last rule before the freeze')
+        self.assertEqual(set(rules[-1]), {'description', 'matchFileNames', 'enabled'})
+
+        # Every tracked module declaring the provider, in any .tf file (OpenTofu reads required_providers from all).
+        tracked = subprocess.run(['git', '-C', str(REPO), 'ls-files', '*.tf'], capture_output=True, text=True,
+                                 check=True).stdout.split()
+        modules = sorted({str(pathlib.PurePosixPath(f).parent) for f in tracked
+                          if re.search(r'source\s*=\s*"bpg/proxmox"', (REPO / f).read_text(encoding='utf-8'))})
+        self.assertEqual(modules, ['kubernetes/infra', 'kubernetes/infra/agent-nodes', 'kubernetes/infra/dev-workers',
+                                   'kubernetes/infra/registry-lxc', 'kubernetes/infra/reviewers',
+                                   'kubernetes/infra/runners', 'tofu'])
+        # No ignorePaths glob may hide a module's files from Renovate (matched like Renovate's minimatch globs).
+        for module in modules:
+            for name in ('versions.tf', '.terraform.lock.hcl'):
+                path = pathlib.PurePosixPath(module, name)
+                for pattern in config.get('ignorePaths', []):
+                    hit = path.full_match(pattern) if hasattr(path, 'full_match') else fnmatch.fnmatch(str(path), pattern)
+                    self.assertFalse(hit, '%s hides %s' % (pattern, path))
 
 
 class AnsibleRequirementsTest(unittest.TestCase):
