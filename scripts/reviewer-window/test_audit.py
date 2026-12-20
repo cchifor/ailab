@@ -28,7 +28,8 @@ class AuditTest(unittest.TestCase):
         self.files = [dict(filename="new")]
         self.hidden = 0
         self.ci = "success"
-        self.statuses = []
+        # Real Gitea reports zero statuses as `pending`, so a green head always has a context.
+        self.statuses = [dict(context="CI / verify (pull_request)", status="success")]
         self.get = patch.object(audit, "get", self.fake)
         self.get.start()
         self.addCleanup(self.get.stop)
@@ -41,8 +42,8 @@ class AuditTest(unittest.TestCase):
             rows = [PR] if "ailab" in path else []
         elif path.endswith("/status"):
             start = (q["page"] - 1) * q["limit"]
-            return dict(state=self.ci, statuses=self.statuses[start:start + q["limit"]],
-                        total_count=len(self.statuses)), {}
+            page = self.statuses[start:start + q["limit"]]
+            return dict(state=self.ci, statuses=page, total_count=len(page)), {"x-total-count": str(len(self.statuses))}
         elif path.endswith("/files"):
             rows = self.files
         else:
@@ -95,25 +96,75 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(audit.compare([old], [self.row()])["changed"], {"cchifor/ailab#9": ["ci_by_context"]})
 
     def test_incomplete_or_inconsistent_status_refused(self):
-        first = dict(state="success", statuses=[dict(context=c, status="success") for c in ("a", "b")],
-                     total_count=3)
-        last = dict(first, statuses=[dict(context="c", status="success")])
-        for bad in [dict(first, statuses=[]), dict(first, statuses=first["statuses"][:1]),
-                    dict(last, total_count=4), dict(last, state="pending"), dict(last, total_count=None),
-                    dict(last, statuses=[dict(context="c")])]:
-            with self.subTest(bad=bad), patch.object(audit, "get", side_effect=[(first, {}), (bad, {})]), \
+        # Gitea's real shape: page-local total_count and state, the real total in x-total-count.
+        first = dict(state="success", statuses=[dict(context=c, status="success") for c in ("a", "b")], total_count=2)
+        last = dict(state="success", statuses=[dict(context="c", status="success")], total_count=1)
+        good = {"x-total-count": "3"}
+        for bad, headers in [(dict(last, statuses=[], total_count=0), good),  # a missing third context
+                             (dict(last, total_count=2), good),               # page count does not match its rows
+                             (last, {"x-total-count": "4"}),                  # total changed between pages
+                             (last, {}),                                      # total missing
+                             (dict(last, statuses=[dict(context="c")]), good),
+                             (dict(last, statuses=[dict(context="a", status="success")]), good)]:  # duplicate
+            with self.subTest(bad=bad, headers=headers), \
+                    patch.object(audit, "get", side_effect=[(first, good), (bad, headers)]), \
                     self.assertRaises(ValueError):
                 audit.combined_status("/status", 2)
-        with patch.object(audit, "get", return_value=(first, {"x-total-count": "4"})), self.assertRaises(ValueError):
+        with patch.object(audit, "get", return_value=(first, {})), self.assertRaises(ValueError):
             audit.combined_status("/status", 2)
 
-    def test_full_page_with_page_local_count_cannot_hide_more_contexts(self):
+    def test_real_gitea_pages_compute_the_aggregate_from_every_context(self):
+        # As on git.chifor.me: 89 contexts as 50 + 39; each page reports its own count and state.
+        names = [f"ctx{i:02d}" for i in range(89)]
+        pages = [dict(state="success", total_count=50, statuses=[dict(context=n, status="success") for n in names[:50]]),
+                 dict(state="pending", total_count=39,
+                      statuses=[dict(context=n, status="pending" if n == "ctx88" else "success") for n in names[50:]])]
+        with patch.object(audit, "get", side_effect=[(page, {"x-total-count": "89"}) for page in pages]):
+            state, contexts = audit.combined_status("/status", 50)
+        self.assertEqual((state, len(contexts), contexts["ctx88"]), ("pending", 89, "pending"))
+
+    def test_reads_past_a_full_first_page(self):
         self.statuses = [dict(context=c, status="success") for c in ("a", "b")]
         self.assertEqual(self.row()["ci_contexts"], 2)
         first = dict(state="success", statuses=self.statuses, total_count=2)
         extra = dict(state="success", statuses=[dict(context="c", status="success")], total_count=1)
-        with patch.object(audit, "get", side_effect=[(first, {}), (extra, {})]), self.assertRaises(ValueError):
-            audit.combined_status("/status", 2)
+        with patch.object(audit, "get", side_effect=[(first, {"x-total-count": "3"}), (extra, {"x-total-count": "3"})]):
+            state, contexts = audit.combined_status("/status", 2)
+        self.assertEqual((state, sorted(contexts)), ("success", ["a", "b", "c"]))
+
+    def test_aggregate_mirrors_the_engine_not_a_local_order(self):
+        # reviewer 0.3.0 forge/ci.py combined_status(gitea=True): skipped counts as success,
+        # warning is a failure, and every page's own state joins the row states.
+        def agg(page_state, *rows):
+            body = dict(state=page_state, total_count=len(rows),
+                        statuses=[dict(context=f"c{i}", status=s) for i, s in enumerate(rows)])
+            with patch.object(audit, "get", return_value=(body, {"x-total-count": str(len(rows))})):
+                return audit.combined_status("/status", 50)[0]
+        for page_state, rows, expected in [
+                ("success", ("success", "skipped"), "success"),   # a skipped job does not block
+                ("success", ("skipped", "skipped"), "success"),
+                ("warning", ("success", "warning"), "failure"),   # warning blocks the engine
+                ("pending", ("pending", "warning"), "failure"),
+                ("error", ("error", "success"), "failure"),
+                ("pending", ("success", "pending"), "pending"),
+                ("failure", ("success", "success"), "failure"),   # contradictory page state lowers
+                (None, ("success", "success"), "pending"),        # a missing page state never passes
+                ("bogus", ("success",), "pending")]:
+            with self.subTest(page_state=page_state, rows=rows):
+                self.assertEqual(agg(page_state, *rows), expected)
+
+    def test_zero_contexts_and_malformed_headers(self):
+        empty = dict(state="pending", statuses=None, total_count=0)
+        with patch.object(audit, "get", return_value=(empty, {"x-total-count": "0"})):
+            self.assertEqual(audit.combined_status("/status", 50), ("pending", {}))
+        for body, headers in [(dict(empty, state="success"), {"x-total-count": "0"}),  # Gitea reports pending
+                              (dict(empty, state=None), {"x-total-count": "0"}),
+                              (empty, {"x-total-count": "zero"}),                       # non-numeric header
+                              (dict(state="success", total_count=1, statuses=[dict(context="a", status="done")]),
+                               {"x-total-count": "1"})]:                                # unknown row state
+            with self.subTest(body=body, headers=headers), \
+                    patch.object(audit, "get", return_value=(body, headers)), self.assertRaises(ValueError):
+                audit.combined_status("/status", 50)
 
     def test_empty_raw_page_and_visible_pending(self):
         self.hidden = 2
