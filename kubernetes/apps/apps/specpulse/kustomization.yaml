@@ -293,8 +293,9 @@ images:
   # Router discovery of Claude routes (#153), unchanged schema 0030. Settings > LLM Router > Find routes now offers
   # any-model Messages routes such as pool-claude (one model per CLI alias, called with x-router-route) and alias
   # routes such as claude-sub-opus. No migration, setting, seat or manifest change.
-  # Rollback to #152 by restoring the pin below after the lease and queues are clear. An account saved on an
-  # any-model route then fails #152's route check (route_contract, park broken): choose another account first.
+  # Rollback to #152, in order: (1) make an account on another route active, because #152's route check fails an
+  # account saved on an any-model route such as pool-claude (route_contract, park broken); (2) wait until the lease
+  # and queues are clear; (3) restore the pin below.
   # sha256:73d75774467338a0a1e449920c89e87cf4e31fc6aab3b4d0580adf4657a74075 (main d779d66b, publish run 199860)
   #
   # Iteration Quality scores (#152), unchanged schema 0030. The native worker refreshes
