@@ -47,9 +47,12 @@ def main() -> int:
     if not cmd.strip():
         print("usage: qnap-ssh.py [--sudo] '<command>'", file=sys.stderr)
         return 2
-    # Substitute {{QNAP_USER}} / {{QNAP_PW}} from .env so secrets never appear on our cmdline.
-    cmd = cmd.replace("{{QNAP_USER}}", env.get("QNAP_SSH_USER", ""))
-    cmd = cmd.replace("{{QNAP_PW}}", env.get("QNAP_ADMIN_PASSWORD", ""))
+    # Substitute {{QNAP_USER}} / {{QNAP_PW}} from .env so secrets never appear on our cmdline. Shell-quoted, so a
+    # metacharacter in either value can neither break the remote command nor run anything (use them unquoted).
+    # The callers, scripts/qnap-setup.sh and scripts/qnap-archive-share.sh, both write them bare (`pw={{QNAP_PW}}`);
+    # scripts/tests/test_qnap_archive_share.py checks that a password with a space and a quote arrives as one word.
+    cmd = cmd.replace("{{QNAP_USER}}", shlex.quote(env.get("QNAP_SSH_USER", "")))
+    cmd = cmd.replace("{{QNAP_PW}}", shlex.quote(env.get("QNAP_ADMIN_PASSWORD", "")))
     import paramiko
 
     c = paramiko.SSHClient()
