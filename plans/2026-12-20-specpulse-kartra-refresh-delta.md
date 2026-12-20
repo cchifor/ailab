@@ -52,6 +52,12 @@ smoke, install, rollback, the Git scale-down and scale-up, postcheck and cleanup
   seat is the legacy `router` with its own `router-key` (fingerprint `da0632`), and `probe router: passed` at 16:40Z.
   So the revoked key is not in the workspace, and the copy brings none (the source's accounts and secrets are cleared).
   After the copy, hosted runs use the workspace's own key, as before.
+- **The standalone's fix, so far** (read at 17:13Z, audit rows without values):
+  - its model account failed `check-account` at 16:30:32Z and 16:37:05Z, and was dropped at 16:37:17Z;
+  - it now has no model account, and `github_token` is its only stored secret;
+  - no agent call since 16:00Z, and the 1,349 jobs are still `queued`. Logs for the last hour have no auth error.
+  - Each of its five rotating backups, the newest being `specpulse-20261220T162809Z.db`, still holds the account and
+    its secret. So any of them serves as `SCAN_PRIOR`: the dropped account counts as replaced.
 
 ## Order
 
