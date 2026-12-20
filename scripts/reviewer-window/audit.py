@@ -57,38 +57,56 @@ def pages(path, limit, **query):
 # Gitea's combined status is paged like a list: `total_count` and `state` describe the page
 # (an empty trailing page reports `pending`), while `x-total-count` carries the real total.
 # Checked on git.chifor.me 2026-12-20: 89 contexts as 50 + 39, total_count 50/39, header 89.
-_STATE_ORDER = ("error", "failure", "pending", "warning", "skipped", "success")
+_STATES = ("error", "failure", "pending", "warning", "skipped", "success")
+
+
+def engine_ci_state(page_states, contexts):
+    """The aggregate the merge engine computes, so the audit predicts the engine and not the forge.
+
+    Mirrors reviewer 0.3.0 `forge/ci.py` `combined_status(gitea=True)` (measured on Gitea 1.26.1):
+    every page's own `state` joins the row states; `skipped` counts as `success`; any `failure`,
+    `error` or `warning` is a failure; zero contexts must report exactly one `pending` page; and
+    otherwise only all-`success` evidence is `success`. A missing or contradictory page state can
+    therefore lower the result but never raise it to `success`.
+    """
+    states = list(page_states) + ["success" if s == "skipped" else s for s in contexts.values()]
+    if any(s in ("failure", "error", "warning") for s in states):
+        return "failure"
+    if not contexts:
+        if list(page_states) != ["pending"]:
+            raise ValueError("inconsistent empty combined status")
+        return "pending"
+    return "success" if all(s == "success" for s in states) else "pending"
 
 
 def combined_status(path, limit):
-    contexts, total, first_state = {}, None, None
+    contexts, total, page_states = {}, None, []
     for page in range(1, 2001):
         body, headers = get(path, page=page, limit=limit)
         header = headers.get("x-total-count")
         if header is None or not str(header).isdigit():
             raise ValueError(f"missing or inconsistent combined status at {path}")
         if page == 1:
-            total, first_state = int(header), body.get("state")
+            total = int(header)
         batch = body.get("statuses")
         if batch is None:
             batch = []
         if (int(header) != total or not isinstance(batch, list) or body.get("total_count") != len(batch)
                 or len(batch) != min(limit, total - len(contexts))):
             raise ValueError(f"incomplete status pagination at {path}")
+        page_states.append(body.get("state"))
         for item in batch:
             context = item.get("context")
             value = item.get("status", item.get("state"))
             if (not isinstance(context, str) or not context or context in contexts
-                    or value not in _STATE_ORDER):
+                    or value not in _STATES):
                 raise ValueError(f"invalid or duplicate CI context at {path}")
             contexts[context] = value
         if len(contexts) == total:
-            if not contexts:
-                if not isinstance(first_state, str) or not first_state:
-                    raise ValueError(f"missing or inconsistent combined status at {path}")
-                return first_state, {}
-            aggregate = next(state for state in _STATE_ORDER if state in contexts.values())
-            return aggregate, dict(sorted(contexts.items()))
+            try:
+                return engine_ci_state(page_states, contexts), dict(sorted(contexts.items()))
+            except ValueError:
+                raise ValueError(f"inconsistent empty combined status at {path}") from None
     raise ValueError(f"excessive status pagination at {path}")
 
 

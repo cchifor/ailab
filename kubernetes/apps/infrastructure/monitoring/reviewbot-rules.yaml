@@ -58,7 +58,7 @@ spec:
         - alert: ReviewbotHeartbeatStale
           expr: >-
             time() - reviewbot_heartbeat_timestamp_seconds > 300
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 5m
           labels: { severity: warning }
           annotations:
@@ -74,7 +74,7 @@ spec:
         - alert: ReviewbotWorkerStuck
           expr: >-
             reviewbot_running_job_age_seconds > 2400
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 5m
           labels: { severity: warning }
           annotations:
@@ -92,7 +92,7 @@ spec:
         - alert: ReviewbotReviewTimeouts
           expr: >-
             increase(reviewbot_llm_timeouts_total[1h]) >= 3
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 5m
           labels: { severity: warning }
           annotations:
@@ -124,7 +124,7 @@ spec:
         - alert: ReviewbotReviewFailures
           expr: >-
             increase(reviewbot_llm_failures_total[1h]) >= 3
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 10m
           labels: { severity: warning }
           annotations:
@@ -178,7 +178,7 @@ spec:
         - alert: ReviewbotQueueBacklog
           expr: >-
             reviewbot_oldest_job_age_seconds > 1800
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -197,7 +197,7 @@ spec:
         - alert: ReviewbotQuarantined
           expr: >-
             reviewbot_quarantined_recent_jobs > 0
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -219,7 +219,7 @@ spec:
             (time() - reviewbot_last_success_timestamp_seconds > 3600)
             and on (persona, instance)
             (reviewbot_queue_depth > 0)
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 30m
           labels: { severity: warning }
           annotations:
@@ -259,7 +259,7 @@ spec:
                or ((up{job="reviewer-node"} == 1)
                    unless on (job, instance) reviewbot_last_reconcile_timestamp_seconds{job="reviewer-node"})
             )
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -288,7 +288,7 @@ spec:
             and on (job, instance, persona) (
               (time() - (reviewbot_last_reconcile_timestamp_seconds{job="reviewer-node"} > 0)) <= 1800
             )
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -312,7 +312,7 @@ spec:
         - alert: ReviewbotMergeBlocked
           expr: >-
             reviewbot_merge_blocked_seconds > 86400
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 30m
           labels: { severity: warning }
           annotations:
@@ -332,7 +332,7 @@ spec:
         - alert: ReviewbotDependencyPRHeld
           expr: >-
             reviewbot_merge_blocked_dependency_seconds > 14400
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 30m
           labels: { severity: warning }
           annotations:
@@ -417,7 +417,7 @@ spec:
         - alert: ReviewbotAllSeatsExhausted
           expr: >-
             min_over_time(reviewbot_llm_seats_available[5m]) == 0
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -445,7 +445,7 @@ spec:
         - alert: ReviewbotSeatExhausted
           expr: >-
             increase(reviewbot_llm_seat_parks_total[1h]) >= 3
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 10m
           labels: { severity: warning }
           annotations:
@@ -484,7 +484,7 @@ spec:
             (increase(reviewbot_llm_seat_parks_total[24h]) > 0)
             and on (job, instance, persona, seat)
             (increase(reviewbot_llm_seat_reviews_total[24h]) == 0)
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 30m
           labels: { severity: warning }
           annotations:
@@ -502,7 +502,7 @@ spec:
         - alert: ReviewbotSeatsDegraded
           expr: >-
             reviewbot_llm_seats_distinct < reviewbot_llm_seats_total
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -518,7 +518,7 @@ spec:
         - alert: ReviewbotCredentialScanSkipped
           expr: >-
             increase(reviewbot_llm_credscan_skipped_total[1h]) > 0
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -546,7 +546,7 @@ spec:
         - alert: ReviewbotUsageProbeFailing
           expr: >-
             reviewbot_llm_usage_probe_ok == 0
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 3h
           labels: { severity: warning }
           annotations:
@@ -567,7 +567,7 @@ spec:
         - alert: ReviewbotRateLimited
           expr: >-
             increase(reviewbot_llm_rate_limited_total[1h]) >= 3
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 10m
           labels: { severity: warning }
           annotations:
@@ -587,7 +587,7 @@ spec:
         - alert: ReviewbotPrimaryModelDown
           expr: >-
             increase(reviewbot_llm_fallback_used_total[6h]) >= 10
-            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
+            unless on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 3600)
           for: 30m
           labels: { severity: warning }
           annotations:

@@ -1355,9 +1355,11 @@ when the count and aggregate stay the same. Use both authenticated histories
 to verify every head, base, label, rename, bot ID, marker, approval,
 objection, guard, grant, independent owner consent, CI context and protection
 count. The candidate screen's `approvals` block is advisory: the engine merges
-without official approvals, so compute the engine-eligible set as the PRs whose
-only remaining block is `approvals`. The screen cannot prove snapshot bindings
-or server protection. Review excluded PRs too. A positive
+without official approvals, so the engine-eligible set is every PR with **no
+block, or `approvals` as its only block**. Split that set when you agree it with
+the owner: where the branch protection sets `required_approvals` (specpulse,
+platform), an `approvals`-only PR is attempted and refused server-side, while the
+rest will merge. The screen cannot prove snapshot bindings or server protection. Review excluded PRs too. A positive
 raw `x-total-count` minus visible rows is a suspected hidden draft even if some
 pages are visible. Hold every gap or PENDING. Have the author submit or delete,
 then re-read all pages as both bots and repeat the audit until clear. Abort on
@@ -1755,9 +1757,12 @@ The owner separately authorizes lifting the freeze and resuming legacy merges.
    The helper refuses any unknown entry in `/etc/reviewbot`. On 2026-12-20 both
    hosts held two old configuration backups (`config.json.before-dsh-*` and
    `config.json.pre-carry-off-*`). Move such files, unchanged and without reading
-   them into evidence, to a root-only directory outside `/etc/reviewbot`, record the
-   move, and rerun. Never widen the allowlist to admit them: old backups can hold
-   credentials from before the split into separate files.
+   them into evidence, to a root-only directory outside `/etc/reviewbot` (directory
+   `0700`, files kept `root`-owned and at most `0600`), record the move, and rerun.
+   Never widen the allowlist to admit them: old backups can hold credentials from
+   before the split into separate files. Before the legacy removal step, confirm
+   that every credential such a backup could hold has been rotated since its date.
+   The owner decides at that step whether the files are destroyed or archived.
 
    Compare the destination DB digest to the host checkpoint above. Check integrity,
    foreign keys and row counts on a disposable restore. Record both hashes from
@@ -1952,13 +1957,19 @@ check the first packaged review by hand before any merge.
    admin): Gitea answers 405 to every bot merge of such a PR and the engine retries
    it every sweep. On 2026-12-20 the first designation, repository-template#35,
    changed `mise.toml` and was refused; a clean green control was released instead.
-   Afterwards remove exactly the labels you recorded.
+   Keep two records: the **blanket window vetoes** you add for this step, and the
+   **for-cause holds** (unresolved heads, the labelled control, owner holds).
 5. **Only the owner** changes `automerge` to true on coordination main, preserving
    the epoch and all other policy fields. Verify both readers see the new digest.
    Confirm the first merge at the audited full head, the labelled control still
    open after a successful sweep, and no unexpected merge. On any failure restore
    false immediately and follow H. Return to G for the inventory merge,
    tree comparison and unchanged two-host converge before scheduler release.
+6. **Only after step 5 has confirmed the first merge and the held control**, and
+   the owner has agreed the expected eligible set from step 4, remove the blanket
+   window vetoes, and only those: revalidate each head, remove the label, log it,
+   and re-read. Every engine-eligible PR becomes mergeable at that moment. Keep the
+   for-cause holds. If step 5 fails or rollback starts, leave every veto in place.
 
 #### Protected files and the reviewer policy
 
@@ -1982,7 +1993,11 @@ hand. For `cchifor/repository-template` (main, 2026-12-20):
 
 Read every other repository's protection as an admin and add its entries the
 same way. This is a policy write on coordination main: the owner token, a new
-canonical digest on both readers, and an unchanged epoch.
+canonical digest on both readers, and an unchanged epoch. The mirror is a copy:
+before every reviewer window, and after any change to branch protection, read
+each protection again and diff its patterns against `owner_approval_paths_by_repo`.
+Gitea may match these patterns case-insensitively while the policy matches exact
+paths, so list any case variant that exists in the tree, or keep such a PR vetoed.
 
 #### Optional removal as a separate step after validation
 

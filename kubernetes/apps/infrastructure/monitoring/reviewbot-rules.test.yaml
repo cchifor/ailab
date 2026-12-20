@@ -75,8 +75,9 @@ tests:
   # ------------------------------------------------------- packaged-mode gate
   # After the 2026-12-20 cutover the legacy service is stopped but its textfile stays on the node,
   # so every reviewbot_* rule would fire forever (HeartbeatStale, ReconcileStale). Each Reviewbot*
-  # rule is gated on the packaged exporter's series for the SAME instance: present means packaged
-  # mode, and a rollback removes it, which re-arms the legacy rules by itself.
+  # rule is gated on a FRESH packaged exporter series (< 1h old) for the SAME instance. A rollback
+  # removes that series, and a textfile left behind goes stale, so either way the legacy rules
+  # re-arm by themselves; a merely present series is not enough.
   - interval: 1m
     name: the packaged exporter silences legacy alerts on its own host only
     input_series:
@@ -111,6 +112,35 @@ tests:
       - eval_time: 40m
         alertname: ReviewbotReconcileStale
         exp_alerts: []
+
+  - interval: 1m
+    name: a stale packaged exporter no longer silences the legacy alerts
+    input_series:
+      - series: 'reviewbot_heartbeat_timestamp_seconds{persona="claude",instance="192.168.0.24:9100"}'
+        values: "0+0x80"
+      # Written once at t=0 and never again: a leftover packaged textfile after a rollback.
+      - series: 'reviewer_export_timestamp_seconds{job="reviewer-node",instance="192.168.0.24:9100"}'
+        values: "0+0x80"
+    alert_rule_test:
+      # Still under an hour old: the gate holds.
+      - eval_time: 50m
+        alertname: ReviewbotHeartbeatStale
+        exp_alerts: []
+      # Over an hour old at 60m, plus the 5m hold.
+      - eval_time: 70m
+        alertname: ReviewbotHeartbeatStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              persona: claude
+              instance: 192.168.0.24:9100
+            exp_annotations:
+              summary: "reviewbot (claude) heartbeat is stale (>5m)"
+              description: >-
+                The reviewbot metrics ticker on 192.168.0.24:9100 writes every 15s, so 300s is 20
+                missed ticks — the process is wedged or dead, not busy. This proves PROCESS liveness
+                only; a worker stuck inside a job keeps the heartbeat fresh, which is what
+                ReviewbotWorkerStuck is for. Check `systemctl status reviewbot` and the journal.
 
   # ------------------------------------------------------------ worker stuck
   # The gap ReviewbotQueueBacklog cannot see: oldest_job_age counts queued/retry only, so one
