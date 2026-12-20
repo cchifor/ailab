@@ -342,8 +342,8 @@ ROUTER_SEAT_MAP = [{"type": "value", "options": {
     "-1": {"text": "no data", "color": "red", "index": 2}}}]
 NO_REVIEWS_MAP = [{"type": "value", "options": {"-1": {"text": "no reviews", "color": "text", "index": 0}}}]
 NO_DATA_MAP = [{"type": "value", "options": {"-1": {"text": "no data", "color": "red", "index": 0}}}]
-FRESH_NOTE = ("Read only from reviewers whose metrics export is under 5 min old: a stopped one drops out "
-              "(its Status reads DOWN), and no data means none is fresh.")
+FRESH_NOTE = ("Read only from live reviewers (metrics export under 5 min old, endpoint up): a stopped one "
+              "drops out (its Status reads DOWN), and no data means none is live.")
 OK_STEPS = [{"color": "red", "value": None}, {"color": "green", "value": 1}]
 COUNT_STEPS = [{"color": "green", "value": None}, {"color": "orange", "value": 3}, {"color": "red", "value": 10}]
 ANY_RED = [{"color": "green", "value": None}, {"color": "red", "value": 1}]
@@ -359,8 +359,10 @@ def _kind(kind):
 
 
 def fresh(selector):
-    """`selector` restricted to the instances whose metrics export is under 5 min old."""
-    return f'({selector} and on (instance) (time() - reviewer_export_timestamp_seconds{{{RV}}} < 300))'
+    """`selector` restricted to LIVE instances: metrics export under 5 min old AND the endpoint up, so a
+    fresh export of a dead endpoint (reviewer_up 0) cannot keep a seat reading serving while Status is DOWN."""
+    return (f'({selector} and on (instance) (time() - reviewer_export_timestamp_seconds{{{RV}}} < 300)'
+            f' and on (instance) (reviewer_up{{{RV}}} == 1))')
 
 
 def reviewer_status(kind):
@@ -786,7 +788,7 @@ for _i, (_kind_name, _name, _models) in enumerate(REVIEWER_KINDS):
              steps=ANY_RED, mappings=ROUTER_SEAT_MAP, value_size=26,
              description="The kind's llm-router key, accounting for account and model limits; parked = the "
                          "router refused and the work waits, lossless, until the seat reopens. No data: the "
-                         "reviewer's metrics export is over 5 min old (its Status reads DOWN)."),
+                         "reviewer is not live (its Status reads DOWN)."),
         stat(f"{_name} · {_models[0].title()} Share", _x + 8, 137, 4, 4, top_model_share(_kind_name),
              unit="percentunit", mappings=NO_REVIEWS_MAP,
              description=f"Model replies in the selected range served on {_models[0]}; the rest on "
@@ -794,15 +796,20 @@ for _i, (_kind_name, _name, _models) in enumerate(REVIEWER_KINDS):
     ]
 panels += [
     stat("Reviews Posted", 0, 141, 4, 4, _rng(f'reviewer_reviews_total{{{RV},{POSTED}}}'),
-         description="Both kinds: clean, findings, partial and skipped reviews posted in the selected range."),
+         description="Both kinds: clean, findings, partial and skipped reviews posted in the selected range. A "
+                     "verdict's counter is created by its first review after a restart, so increase() can "
+                     "miss that one."),
     # Healthy is a flat 0. Colours sized for the default 6 h range, as before.
     stat("Review Failures", 4, 141, 4, 4, _rng(f'reviewer_reviews_total{{{RV},result=~"failed|timeout"}}'),
          steps=COUNT_STEPS,
          description="Failed attempts (including unanswered POSTs) and deadline timeouts, both kinds, in the "
-                     "selected range. The Reviewer Errors panel below names the PR and the reason."),
+                     "selected range. The reviewer creates these counters at 0 on start (as it does for "
+                     "rate-limited), so the first failure after a restart counts. The Reviewer Errors panel "
+                     "below names the PR and the reason."),
     stat("Rate-Limited Jobs", 8, 141, 4, 4, _rng(f'reviewer_reviews_total{{{RV},result="ratelimited"}}'),
          steps=COUNT_STEPS,
-         description="Jobs deferred for model capacity (once per job), both kinds, in the selected range."),
+         description="Jobs deferred for model capacity (once per job), both kinds, in the selected range. "
+                     "The counter starts at 0, so the first one after a restart counts."),
     stat("Merges", 12, 141, 4, 4, _rng(f'reviewer_merges_total{{{RV}}}'),
          description="PRs the reviewers merged in the selected range (one instance merges each). A counter "
                      "is created by its first merge after a restart, so increase() can miss that one."),

@@ -386,6 +386,7 @@ class ReviewerRow(unittest.TestCase):
             for target in panels[name]["targets"]:
                 with self.subTest(name):
                     self.assertIn("and on (instance) (time() - reviewer_export_timestamp_seconds", target["expr"])
+                    self.assertIn('and on (instance) (reviewer_up{job="reviewer-node"} == 1)', target["expr"])
 
     def test_status_reads_freshness_and_decides_every_absence(self):
         for name in ("Claude · Status", "Codex · Status"):
