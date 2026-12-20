@@ -181,7 +181,7 @@ class Guard:
         calls = self.journal.calls
         print(self.key, json.dumps(asdict(current)), "reviews", observed, "journal delta",
               {k: sum(getattr(c, k) for c in calls.values())
-               for k in ("input", "output", "cached_input", "cache_write", "reasoning")}, flush=True)
+               for k in ("input", "output", "cached_input", "cache_write", "cache_write_1h", "reasoning")}, flush=True)
         if phase == "stopped" and current.requests != self.previous.requests:
             raise Trip("activity between phases")
         if observed is not None:

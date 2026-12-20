@@ -24,6 +24,20 @@ class JournalTest(unittest.TestCase):
         self.read = self.enterContext(patch.object(journal, "request", return_value=([], {})))
         self.journal = journal.Journal("reviewer-1", PLAN["reviewer-1"])
 
+    def test_one_hour_cache_write_rewrite(self):
+        def sample(value):
+            return [row(usage=dict(row()["usage"], cacheWrite1hInputTokens=value))], {}
+
+        self.read.return_value = sample(3)
+        self.journal.poll()
+        self.assertEqual(self.journal.calls["probe"].cache_write_1h, 3)
+        self.read.return_value = sample(4)
+        with self.assertRaisesRegex(journal.Trip, "regression"):
+            self.journal.poll()
+        self.read.return_value = sample(6)
+        with self.assertRaisesRegex(journal.Trip, "inconsistent"):
+            self.journal.poll()
+
     def test_future_timestamps(self):
         now = 1797618210
         for changes in (dict(endedAt=(now + 3) * 1000),

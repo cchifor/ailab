@@ -50,6 +50,7 @@ class Completion:
     output: int
     cached_input: int
     cache_write: int
+    cache_write_1h: int
     reasoning: int
 
     @classmethod
@@ -57,10 +58,10 @@ class Completion:
         u = row["usage"]
         call = cls(row["accountId"], count(row["endedAt"]), count(u["inputTokens"]), count(u["outputTokens"]),
                    count(u.get("cachedInputTokens", 0)), count(u.get("cacheWriteTokens", 0)),
-                   count(u.get("reasoningTokens", 0)))
+                   count(u.get("cacheWrite1hInputTokens", 0)), count(u.get("reasoningTokens", 0)))
         if (u["confidence"] != "exact" or u.get("scope") or not call.input + call.output
                 or call.cached_input + call.cache_write > call.input or call.reasoning > call.output
-                or count(u.get("cacheWrite1hInputTokens", 0)) > call.cache_write
+                or call.cache_write_1h > call.cache_write
                 or call.ended < row["startedAt"]):
             raise Trip("STALE-COUNTER unmetered or inconsistent completion")
         return call
