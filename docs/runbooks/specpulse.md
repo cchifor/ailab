@@ -20,9 +20,25 @@ Owner decisions (2026-11-26, operator session):
 | Router key | `key_f01d078c1542`, route `claude-sub-opus` only, 90 days. It is separate from the controller's key `specpulse`. |
 | Image | `registry.chifor.me/specpulse/specpulse`, pushed by specpulse's `publish.yml` as `sha-<40 hex>` with the scoped push user `specpulse-ci` (`specpulse/**`; docs/runbooks/registry-cache.md). |
 | Edge | The `specpulse` entry in `kubernetes/edge/hostnames.yaml` (`exposure: private`, `auth: native`). The Caddy route admits the admin tier only. During Recreate or chart maintenance, admitted clients get the temporary HTML or JSON 503. The hosted maintenance switch has no effect here. |
-| Data | PVC `specpulse-data`, 25Gi, `qnap-iscsi` (RWO, Retain). It holds the database, clones and `/data/backups`. Velero file-system backup runs daily; the pod's pre-backup hook writes an app-consistent copy first. |
+| Data | PVC `specpulse-data`, 35Gi, `qnap-iscsi` (RWO, Retain). It holds the database, clones and `/data/backups`. Velero file-system backup runs daily; the pod's pre-backup hook writes an app-consistent copy first. |
 
 ## Update to a new specpulse release
+
+Before replacing the pod, check `kubectl -n specpulse get pvc specpulse-data` and
+`kubectl -n specpulse exec deploy/specpulse -c specpulse -- df -h /data`. After an expansion, wait
+for the bound capacity and filesystem to grow. Allow space for a full checked copy before pruning
+and another after rotation for rollback. When reverting an image pin, keep the 35Gi request.
+Kubernetes cannot shrink this volume.
+
+Check capacity again when the database reaches 3.75 GiB or other usage increases. At 35Gi with
+the observed overhead, roughly 30 GiB is available for the database, five retained copies and one
+copy in progress. Seven full copies of a 4.3 GiB database would exceed that estimate. Use actual
+free bytes and file sizes for the decision. Verify that the next copy fits before pruning and that
+free bytes plus any space reclaimed by that rotation exceed twice the database size for a
+subsequent rollback. Count the oldest rotating copy only when five copies are already retained.
+If either check fails, defer replacement and arrange an owner-approved capacity increase.
+Keep backup retention and any separately saved copies intact.
+
 1. specpulse merges to `main`. Run `publish.yml` (workflow_dispatch on `main`) and note the run and the commit.
 2. Resolve the digest from the registry, not from logs (accept every manifest type, so the digest is the one kubelet pulls):
    `curl -sI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' https://registry.chifor.me/v2/specpulse/specpulse/manifests/sha-<commit> | grep -i docker-content-digest`.
