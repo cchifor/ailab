@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.25.6-release-199087
-        chifor.me/source-commit: 7746c36a3fa12c77acbdccfdf6364d002f38e296
+        chifor.me/release: relay-0.26.0-release-200142
+        chifor.me/source-commit: 2b9404a3cded44844c9865c811932cf9edcea69d
         backup.velero.io/backup-volumes: data,dumps,archive-backup
     spec:
       automountServiceAccountToken: false
@@ -134,6 +134,14 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
+      # Rollback from v0.26.0: RESTORE, by the owner's decision; prefer a forward fix.
+      # Restore the matched schema-123 database AND archive set taken immediately before this roll; verify exactly 1..123.
+      # Restore loses EVERY write after the backup, including sessions and end events. Coordinate a quiet restore window.
+      # Revert the WHOLE pin to captured main: v0.25.6 CP sha256:778cb8c01ec3e2f00bc413ad76f2eaaefbe39e963e1e8337f1ed411117d3f473 (run 199087; ailab #2524),
+      # v0.25.4 release file and four signed workers (run 197178), both annotations and observer receipts together.
+      # Keep the release-floor wiring and durable-starts activation block unchanged. Candidate 123 below installed 125
+      # is refused by the floor. Never down-migrate, alter migration rows or bypass the gate. Older rollback text is historical.
+      # Pre-roll backup-set ID (schema 123): 20261220T214035Z-bf47e0ff-da23-4c31-9286-2135b1ffd561 (verification and retention: component relay-cluster-release).
       # Rollback from v0.25.6: a HUB-ONLY revert. Revert the three CP image pins, both hub annotations
       #   (chifor.me/release, chifor.me/source-commit) and the observer hub.receipts entry together to v0.25.5,
       #   sha256:6f32e40cc2fcf2770537c58cd6fe8cf32af8f7268d404f1d44e850009af0b591 (run 198662; ailab #2518/200141af). Never revert an image alone.
@@ -603,14 +611,14 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.25.6, source 7746c36a3fa12c77acbdccfdf6364d002f38e296.
-      # release v0.25.6 / run 199087; HUB ONLY; schema 1..123 unchanged (no migration; PostgreSQL >=14).
-      # #996 shares launchSessionEligible between the holder retire guard and offerLaunches.
-      # dev-worker-1's orphaned open launch no longer blocks retirement. #998: comments and tests only.
-      # Web source unchanged.
-      # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
-      # worker images remain v0.25.4's (run 197178); nothing to sign or accept in part 1.
-      # Rebuilt v0.25.6 worker images are unused and unsigned.
+      # Relay v0.26.0, source 2b9404a3cded44844c9865c811932cf9edcea69d.
+      # release v0.26.0 / run 200142; FULL signed release; schema 123 -> 125; PostgreSQL >=14.
+      # Worker end records and hourly retention; endEvents: 1 in the new worker runtime manifest.
+      # Migration 124 backfills audit history per tenant. Its brief worker_environments FK-validation lock
+      # blocks writes there; lock_timeout 10s. Roll outside a busy agent-start window.
+      # Migration 125 adds watermark columns, the unpruned index and the PWE01 insert guard.
+      # No retention env is pinned: approved default 30 days (7..36500; no disabled production setting).
+      # chifor.me/release names the hub control-plane release; release.json and all four workers are v0.26.0.
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
       # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
@@ -619,11 +627,11 @@ spec:
       # The two init containers below (session-release-floor, then migrate) need no cluster release;
       # the relay container below gets RELAY_CLUSTER_RELEASE_FILE from
       # components/relay-cluster-release (M1-prod, Pi only). Worker images (worker-runtime, infrastructure-agent,
-      # egress-proxy, worker-runtime-pi) SIGNED 2026-12-18 22:41Z at v0.25.4 (relay #985#issuecomment-187979); all four independently verified with the active key (cosign v2.6.5); Acceptance part 1 PASS on worker-runtime-pi sha256:2706a2d40132, runsc on relay-worker-1, run 197178, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 2e983861bfe5af60308391f3187cc5ca6ad243eda4c6b2cfcb0592bf8e5eeca1 (operator, 2026-12-18 22:41Z, receipt relay #985 comment 187979);
+      # egress-proxy, worker-runtime-pi) SIGNED 2026-12-20 20:34Z at v0.26.0 (relay #1000#issuecomment-191346); all four independently verified with the active key (cosign v2.6.5), not with standby: registry.chifor.me/relay/worker-runtime@sha256:26617ce7dba8112fb62909ef56b47052b6f3b3223f831edeee8ae8d240642b26, registry.chifor.me/relay/infrastructure-agent@sha256:9f181eae446139aae439e9503456bd2f79b1fe16962d46f5639533f5dcb232ba, registry.chifor.me/relay/egress-proxy@sha256:e888e0cf026d3e94e294bbe0ad99fea94a99b7bd08dba9b5631191a0dd8f1985, registry.chifor.me/relay/worker-runtime-pi@sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34; Acceptance part 1 PASS on worker-runtime-pi sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34, runsc on relay-worker-1, run 200142, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 7d666fafa299c397cd969dcd67de56978031a2fa4ee82cab085650d21a4a2d63 (operator, 2026-12-20 20:40Z, receipt relay #1000 comment 191555);
       # The control plane is not signed.
       # Init 1, session-release-floor: refuses an image below the installed schema (below 122 once >= 118), so no
       # image-only rollback. Init 2, migrate: the pinned image's migrations and bootstrap, gated on the backup marker.
-      - image: registry.chifor.me/relay/control-plane@sha256:778cb8c01ec3e2f00bc413ad76f2eaaefbe39e963e1e8337f1ed411117d3f473
+      - image: registry.chifor.me/relay/control-plane@sha256:6151551875e69a6a44efb474cbdef9fb40796c8cc9371eb26141e3595a67b06e
         workingDir: /app
         envFrom:
         - secretRef:
@@ -667,7 +675,7 @@ spec:
           limits:
             cpu: '1'
             memory: 512Mi
-      - image: registry.chifor.me/relay/control-plane@sha256:778cb8c01ec3e2f00bc413ad76f2eaaefbe39e963e1e8337f1ed411117d3f473
+      - image: registry.chifor.me/relay/control-plane@sha256:6151551875e69a6a44efb474cbdef9fb40796c8cc9371eb26141e3595a67b06e
         workingDir: /app
         envFrom:
         - secretRef:
@@ -719,14 +727,14 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.25.6, source 7746c36a3fa12c77acbdccfdf6364d002f38e296.
-      # release v0.25.6 / run 199087; HUB ONLY; schema 1..123 unchanged (no migration; PostgreSQL >=14).
-      # #996 shares launchSessionEligible between the holder retire guard and offerLaunches.
-      # dev-worker-1's orphaned open launch no longer blocks retirement. #998: comments and tests only.
-      # Web source unchanged.
-      # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
-      # worker images remain v0.25.4's (run 197178); nothing to sign or accept in part 1.
-      # Rebuilt v0.25.6 worker images are unused and unsigned.
+      # Relay v0.26.0, source 2b9404a3cded44844c9865c811932cf9edcea69d.
+      # release v0.26.0 / run 200142; FULL signed release; schema 123 -> 125; PostgreSQL >=14.
+      # Worker end records and hourly retention; endEvents: 1 in the new worker runtime manifest.
+      # Migration 124 backfills audit history per tenant. Its brief worker_environments FK-validation lock
+      # blocks writes there; lock_timeout 10s. Roll outside a busy agent-start window.
+      # Migration 125 adds watermark columns, the unpruned index and the PWE01 insert guard.
+      # No retention env is pinned: approved default 30 days (7..36500; no disabled production setting).
+      # chifor.me/release names the hub control-plane release; release.json and all four workers are v0.26.0.
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
       # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
@@ -734,9 +742,9 @@ spec:
       # meet the minimum and pre-pull proxy changes.
       # Kubernetes environments
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
-      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-18 22:41Z at v0.25.4 (relay #985#issuecomment-187979); all four independently verified with the active key (cosign v2.6.5); Acceptance part 1 PASS on worker-runtime-pi sha256:2706a2d40132, runsc on relay-worker-1, run 197178, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 2e983861bfe5af60308391f3187cc5ca6ad243eda4c6b2cfcb0592bf8e5eeca1 (operator, 2026-12-18 22:41Z, receipt relay #985 comment 187979);
+      # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-20 20:34Z at v0.26.0 (relay #1000#issuecomment-191346); all four independently verified with the active key (cosign v2.6.5), not with standby: registry.chifor.me/relay/worker-runtime@sha256:26617ce7dba8112fb62909ef56b47052b6f3b3223f831edeee8ae8d240642b26, registry.chifor.me/relay/infrastructure-agent@sha256:9f181eae446139aae439e9503456bd2f79b1fe16962d46f5639533f5dcb232ba, registry.chifor.me/relay/egress-proxy@sha256:e888e0cf026d3e94e294bbe0ad99fea94a99b7bd08dba9b5631191a0dd8f1985, registry.chifor.me/relay/worker-runtime-pi@sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34; Acceptance part 1 PASS on worker-runtime-pi sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34, runsc on relay-worker-1, run 200142, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 7d666fafa299c397cd969dcd67de56978031a2fa4ee82cab085650d21a4a2d63 (operator, 2026-12-20 20:40Z, receipt relay #1000 comment 191555);
       # The control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:778cb8c01ec3e2f00bc413ad76f2eaaefbe39e963e1e8337f1ed411117d3f473
+      - image: registry.chifor.me/relay/control-plane@sha256:6151551875e69a6a44efb474cbdef9fb40796c8cc9371eb26141e3595a67b06e
         workingDir: /app
         envFrom:
         - secretRef:

@@ -1194,6 +1194,26 @@ publish run 199860). That is the standalone's build since its roll at 16:23Z the
 - The readiness checks found the outage: `provision` had 6 restarts by 17:45:49Z, and `/login` returned 503 on the
   LAN and publicly.
 
+2026-12-20, evening (operator's go for the kartra.com refresh, which needs one image on both sides): moved from
+`73d75774` to `16e7e3c0` (specpulse `1abd7ac5`, #155, publish run 200209). That is the standalone's build since its
+roll at 20:55Z the same day (#2561). It adds three specpulse PRs: #153 (router discovery), #154 (the provision worker's
+start check) and #155 (the Quality pages).
+- No migration: the schema stays at 0030. `compose.hosted.yaml` changes only in a comment, and in
+  `src/specpulse/hosted` only `__main__.py` and `provision.py` change (both #154). So the env and the Secrets stay as
+  they are.
+- From #154 on, `provision` refuses to start unless its own token carries `create-realm` and an admin read answers 200
+  (`Denied` or `AdminApiAudienceMissing` otherwise; see "Incident 2026-12-20: provision could not start after the
+  Keycloak 26.8.3 upgrade" under "Keycloak administration"). In `__main__.py`, #154 changes one call on the worker's
+  start path, `admin.authenticate()` to `admin.authenticate(require_grant=True)`, and adds a comment. Checked before
+  the merge, at 21:38Z: `16e7e3c0`'s own `provision.py`, run in the `provision` container with its credential, passed
+  that exact call (`create-realm` true, `kc-admin-api` in the scope, `/admin/serverinfo` 200). The first start of the
+  new image is still the full test, so the roll is watched and a re-pin is ready.
+- The restore point is taken before the merge, as above: `/data/.pre-roll-20261220-16e7e3c0`, `ok` at
+  `0030_repository_quality`.
+- Going back to `73d75774` is a re-pin, because nothing `16e7e3c0` writes is new to the older build: no migration, and
+  no new table or settings field. The re-pin PR also reverts `IMAGE` in `scripts/tests/test_specpulse_hosted_phase2.py`,
+  or its CI fails. The restore point covers a data problem.
+
 ## The kartra.com workspace: analyses with the standalone's keys
 
 Enabled 2026-12-15, 14:37Z to 14:39Z (owner: "Enable analysis for kartra on specpulse.ai. Use the same keys that are

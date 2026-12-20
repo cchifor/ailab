@@ -795,9 +795,12 @@ The owner accepted OpenBao as the witness store on 2026-11-14, with conditions
 ([relay#277 comment 120994](https://git.chifor.me/cchifor/relay/issues/277#issuecomment-120994),
 decision in [comment 121330](https://git.chifor.me/cchifor/relay/issues/277#issuecomment-121330)).
 `af/relay-budget/witness` (field `witness`) is therefore a named, deliberate
-exception to "outside all backup selections". OpenBao's raft snapshots and the
-Velero copy of namespace `openbao` contain it. The ESO-rendered Secrets do not:
-they stay labelled `velero.io/exclude-from-backup=true`.
+exception to "outside all backup selections". OpenBao's raft snapshots (nightly
+since 2026-12, `security/openbao/raft-snapshot.yaml`) and the Velero copy of
+namespace `openbao` contain it. The ESO-rendered Secrets do not: they stay
+labelled `velero.io/exclude-from-backup=true`. The operator-run restore drill in
+that file reads it, never writes it, to compare its sha256 between the live
+vault and a restored throwaway copy.
 
 **Failure model.** OpenBao may roll back; ledger history must not.
 - **OpenBao rolls back alone.** The consumers get an older witness, which matches

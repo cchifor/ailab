@@ -736,6 +736,8 @@ tests:
     values: 0+0x8
   - series: relay_control_cluster_sessions_final_unconfirmed_next_delete_seconds{job="relay-control-plane",instance="relay:80"}
     values: 0+0x8
+  - series: relay_control_worker_end_events_oldest_retained_age_seconds{job="relay-control-plane",instance="relay:80"}
+    values: 0+0x8
   alert_rule_test:
   - eval_time: 6m
     alertname: RelayControlMetricSchemaIncomplete
@@ -816,6 +818,8 @@ tests:
   - series: relay_control_cluster_sessions_final_unconfirmed{job="relay-control-plane",instance="relay:80"}
     values: 0+0x8
   - series: relay_control_cluster_sessions_final_unconfirmed_next_delete_seconds{job="relay-control-plane",instance="relay:80"}
+    values: 0+0x8
+  - series: relay_control_worker_end_events_oldest_retained_age_seconds{job="relay-control-plane",instance="relay:80"}
     values: 0+0x8
   alert_rule_test:
   - eval_time: 6m
@@ -965,6 +969,8 @@ tests:
     values: 0+0x11
   - series: relay_control_cluster_sessions_final_unconfirmed_next_delete_seconds{job="relay-control-plane",instance="relay:80"}
     values: 0+0x11
+  - series: relay_control_worker_end_events_oldest_retained_age_seconds{job="relay-control-plane",instance="relay:80"}
+    values: 0+0x11
   alert_rule_test:
   - eval_time: 1m
     alertname: RelayHolderStorageObservationMissing
@@ -1048,6 +1054,8 @@ tests:
     values: 0+0x8
   - series: relay_control_cluster_sessions_final_unconfirmed_next_delete_seconds{job="relay-control-plane",instance="relay:80"}
     values: 0+0x8
+  - series: relay_control_worker_end_events_oldest_retained_age_seconds{job="relay-control-plane",instance="relay:80"}
+    values: 0+0x8
   alert_rule_test:
   - eval_time: 6m
     alertname: RelayControlMetricSchemaIncomplete
@@ -1095,6 +1103,8 @@ tests:
   - series: relay_control_cluster_sessions_final_unconfirmed{job="relay-control-plane",instance="relay:80"}
     values: 0+0x8
   - series: relay_control_cluster_sessions_final_unconfirmed_next_delete_seconds{job="relay-control-plane",instance="relay:80"}
+    values: 0+0x8
+  - series: relay_control_worker_end_events_oldest_retained_age_seconds{job="relay-control-plane",instance="relay:80"}
     values: 0+0x8
   alert_rule_test:
   - eval_time: 6m
@@ -1188,6 +1198,8 @@ tests:
     values: 0+0x8
   - series: relay_control_cluster_sessions_final_unconfirmed_next_delete_seconds{job="relay-control-plane",instance="relay:80"}
     values: 0+0x8
+  - series: relay_control_worker_end_events_oldest_retained_age_seconds{job="relay-control-plane",instance="relay:80"}
+    values: 0+0x8
   alert_rule_test:
   - eval_time: 6m
     alertname: RelayControlMetricSchemaIncomplete
@@ -1216,6 +1228,8 @@ tests:
   - series: relay_control_cluster_sessions_final_unconfirmed{job="relay-control-plane",instance="relay:80"}
     values: 0+0x8
   - series: relay_control_cluster_sessions_final_unconfirmed_next_delete_seconds{job="relay-control-plane",instance="relay:80"}
+    values: 0+0x8
+  - series: relay_control_worker_end_events_oldest_retained_age_seconds{job="relay-control-plane",instance="relay:80"}
     values: 0+0x8
   alert_rule_test:
   - eval_time: 6m
@@ -1296,6 +1310,8 @@ tests:
     values: 0+0x8
   - series: relay_control_cluster_sessions_final_unconfirmed_next_delete_seconds{job="relay-control-plane",instance="relay:80"}
     values: 0+0x8
+  - series: relay_control_worker_end_events_oldest_retained_age_seconds{job="relay-control-plane",instance="relay:80"}
+    values: 0+0x8
   alert_rule_test:
   - eval_time: 6m
     alertname: RelayControlMetricSchemaIncomplete
@@ -1358,3 +1374,58 @@ tests:
           and its deletion time; relay_control_cluster_sessions_final_unconfirmed_next_delete_seconds is the
           time to the earliest deletion (0 when overdue). Inspect or export any needed retained checkpoints
           before then.
+- name: end events within retention do not alert
+  interval: 1m
+  input_series:
+  - series: relay_control_worker_end_events_oldest_retained_age_seconds{job="relay-control-plane",instance="relay:80"}
+    values: 2595600+0x200
+  alert_rule_test:
+  - eval_time: 170m
+    alertname: RelayEndEventsRetentionLagging
+    exp_alerts: []
+- name: one hub a day past retention alerts after two hours, once across hub instances (max, not min or avg)
+  interval: 1m
+  input_series:
+  - series: relay_control_worker_end_events_oldest_retained_age_seconds{job="relay-control-plane",instance="relay-a:80"}
+    values: 2678401+60x200
+  - series: relay_control_worker_end_events_oldest_retained_age_seconds{job="relay-control-plane",instance="relay-b:80"}
+    values: 0+0x200
+  alert_rule_test:
+  - eval_time: 60m
+    alertname: RelayEndEventsRetentionLagging
+    exp_alerts: []
+  - eval_time: 130m
+    alertname: RelayEndEventsRetentionLagging
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        service: relay
+        job: relay-control-plane
+      exp_annotations:
+        summary: Relay is keeping worker end events past their retention period
+        description: The oldest retained end events are over a day past the 30-day retention period, so the
+          hourly sweep is not pruning at least one run, or is not running. Check the hub log for "end-events
+          retention" warnings (a failing run, a lock wait or a statement timeout); the sweep resumes where it
+          stopped. Nothing is lost, but the events table grows until it catches up.
+- name: end events back under the threshold clear the alert
+  interval: 1m
+  input_series:
+  - series: relay_control_worker_end_events_oldest_retained_age_seconds{job="relay-control-plane",instance="relay:80"}
+    values: 2700000+0x150 0+0x40
+  alert_rule_test:
+  - eval_time: 130m
+    alertname: RelayEndEventsRetentionLagging
+    exp_alerts:
+    - exp_labels:
+        severity: warning
+        service: relay
+        job: relay-control-plane
+      exp_annotations:
+        summary: Relay is keeping worker end events past their retention period
+        description: The oldest retained end events are over a day past the 30-day retention period, so the
+          hourly sweep is not pruning at least one run, or is not running. Check the hub log for "end-events
+          retention" warnings (a failing run, a lock wait or a statement timeout); the sweep resumes where it
+          stopped. Nothing is lost, but the events table grows until it catches up.
+  - eval_time: 170m
+    alertname: RelayEndEventsRetentionLagging
+    exp_alerts: []

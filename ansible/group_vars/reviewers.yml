@@ -2,7 +2,8 @@
 # the freeze; lands on main only at owner release (runbook "Window conditions (DECISION E)", G).
 # Until the CUT inventory is on main, main still says `staged`: the scheduled fleet converge MUST stay suspended
 # (verified on both hosts) and nothing else may apply main to the reviewer hosts, or a converge from main would
-# revert both hosts to staged mid-window. The wheel is pre-seeded and verified on both hosts (no cold-cache download).
+# revert both hosts to staged mid-window. The pinned wheel below is fetched by the host helper with the bot's PAT (both bots can read
+# cchifor/reviewer since 2026-12-20); a pre-seeded, verified copy is the fallback (runbook "Download status").
 pr_reviewer_mode: packaged
 pr_reviewer_reserved_repos: []
 # Polling intake (ailab #2516): no ingress or org hook; sweep interval = pr_reviewer_packaged_reconcile_s.
