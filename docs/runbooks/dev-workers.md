@@ -3248,9 +3248,11 @@ lowering an override or removing one, so compare with the live size (`qm config 
 Before resizing, check the host's `local-lvm` thin pool: `pvesm status`,
 and `lvs` for data%/metadata% plus the sum of the thin volumes' sizes against the pool. The grow is
 online and needs no reboot. Run `qm resize <vmid> scsi1 <N>G` on the host, or `just dev-workers-apply`
-from a machine that applies tofu. Then, in the guest, `sudo resize2fs /dev/sdb`: the ext4 sits on the
-whole disk, with no partition and so no `growpart`. Check `df -h /workspace`, `qm config <vmid>`, and a
-plan that shows no changes. dev-worker-2 went 128 → 225 GiB this way on 2026-12-20.
+from a machine that applies tofu. Then, in the guest, confirm the device first:
+`findmnt -no SOURCE,FSTYPE /workspace` must name a whole disk with ext4 (the role's
+`dev_worker_workspace_device`, `/dev/sdb`), and `lsblk <dev>` must show the new size and no partitions.
+Then `sudo resize2fs <dev>`: the ext4 sits on the whole disk, so there is no `growpart`. Check
+`df -h /workspace`, `qm config <vmid>`, and a plan that shows no changes. dev-worker-2 went 128 → 225 GiB this way on 2026-12-20.
 
 ## Daily trim (`dev_worker_fstrim`, tag `fstrim`)
 
