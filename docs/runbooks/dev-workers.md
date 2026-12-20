@@ -3246,13 +3246,18 @@ every worker without an override. Set `workspace_gb` on that worker's `dev_worke
 instead. Grow only: a plan fails if an override is below the shared size, but it does not catch
 lowering an override or removing one, so compare with the live size (`qm config <vmid>`).
 Before resizing, check the host's `local-lvm` thin pool: `pvesm status`,
-and `lvs` for data%/metadata% plus the sum of the thin volumes' sizes against the pool. The grow is
-online and needs no reboot. Run `qm resize <vmid> scsi1 <N>G` on the host, or `just dev-workers-apply`
-from a machine that applies tofu. Then, in the guest, confirm the device first:
-`findmnt -no SOURCE,FSTYPE /workspace` must name a whole disk with ext4 (the role's
-`dev_worker_workspace_device`, `/dev/sdb`), and `lsblk <dev>` must show the new size and no partitions.
-Then `sudo resize2fs <dev>`: the ext4 sits on the whole disk, so there is no `growpart`. Check
-`df -h /workspace`, `qm config <vmid>`, and a plan that shows no changes. dev-worker-2 went 128 → 225 GiB this way on 2026-12-20.
+and `lvs` for data%/metadata% plus the sum of the thin volumes' sizes against the pool.
+
+1. On the host, `qm resize <vmid> scsi1 <N>G`. This grow is online and needed no reboot. A
+   `just dev-workers-apply` of the same size change was NOT tested on a running worker, so don't
+   count on it being reboot-free; use `qm resize`, then the plan in step 3.
+2. In the guest, confirm the device first. `findmnt -no SOURCE,FSTYPE /workspace` must name a whole
+   disk with ext4: the role's `dev_worker_workspace_device`, `/dev/sdb`. `lsblk <dev>` must show the
+   new size and no partitions. Then run `sudo resize2fs <dev>`. The ext4 sits on the whole disk, so
+   there is no `growpart`.
+3. Check `df -h /workspace` and `qm config <vmid>`, and run a plan that shows no changes.
+
+dev-worker-2 went 128 → 225 GiB this way on 2026-12-20.
 
 ## Daily trim (`dev_worker_fstrim`, tag `fstrim`)
 

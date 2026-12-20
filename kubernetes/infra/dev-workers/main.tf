@@ -71,7 +71,8 @@ resource "proxmox_virtual_environment_vm" "dev_worker" {
   # whole disk, no partition) and mounts it at /workspace (and relocates docker's data-root there),
   # keeping agent/build churn off the small OS disk. bpg keys disks by `interface`, not block order,
   # so scsi0/scsi1 are stable. Size = the worker's workspace_gb override, else the uniform default.
-  # A grow is online: the disk grows in place, then `resize2fs` the mounted fs in the guest.
+  # A grow by `qm resize` was online (dev-worker-2, 2026-12-20; an apply of one is untested on a running
+  # worker): runbook dev-workers.md "Growing one worker's /workspace".
   disk {
     datastore_id = var.vm_datastore
     interface    = "scsi1"
