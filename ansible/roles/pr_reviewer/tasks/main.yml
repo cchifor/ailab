@@ -20,6 +20,9 @@
           - pr_reviewer_packaged_intake in ['webhook', 'poll']
           - pr_reviewer_legacy_removed is boolean
           - not pr_reviewer_legacy_removed or pr_reviewer_mode in ['off', 'packaged']
+          # The legacy chunk adapter passes the cap as its part size, which review_chunks.make_plan bounds at 400000;
+          # legacy and staged both run it. group_vars/reviewers.yml raises the cap for packaged only.
+          - pr_reviewer_mode in ['off', 'packaged'] or (pr_reviewer_max_diff_bytes | int) <= 400000
           - >-
             inventory_hostname not in groups.get('reviewers', []) or
             groups['reviewers'] | map('extract', hostvars)
@@ -34,6 +37,7 @@
           Choose the same mode and pr_reviewer_legacy_removed boolean on both hosts.
           Set pr_reviewer_packaged_intake to webhook or poll.
           Only packaged performs removal. Clear the switch before selecting legacy or staged.
+          Legacy and staged need pr_reviewer_max_diff_bytes at most 400000 (the legacy chunk part size).
       tags: [seats, openbao]
 
     # Check for rollback before per-host staging prerequisites can drop a

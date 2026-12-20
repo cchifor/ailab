@@ -12,14 +12,15 @@ vmid: dw3 is vmid 4204 and dw4 is vmid 4205 (`plans/2026-09-21-retire-dev-worker
 
 **The base spec is shared** — cores + ceiling + floor are module-wide scalars in
 `kubernetes/infra/dev-workers/variables.tf` (`dev_worker_cores`, `dev_worker_memory_mib`,
-`dev_worker_memory_floating_mib`); the `dev_worker_nodes` map carries identity plus two optional
-per-worker overrides: `memory_floating_mib` (12 GiB floor on dw3 and 16 GiB on dw1 — node1 mitigation; dw1's was raised by hand and codified 2026-10-09 — and 6 GiB on dw4, node2) and
-`memory_mib` (unused since dev-worker-6's retirement; it carried the 12 GiB-ceiling POC, see below).
+`dev_worker_memory_floating_mib`); the `dev_worker_nodes` map carries identity plus three optional
+per-worker overrides: `memory_floating_mib` (12 GiB floor on dw3 and 16 GiB on dw1 — node1 mitigation; dw1's was raised by hand and codified 2026-10-09 — and 8 GiB on dw2 and 6 GiB on dw4, node2),
+`memory_mib` (unused since dev-worker-6's retirement; it carried the 12 GiB-ceiling POC, see below) and
+`workspace_gb` (the `/workspace` disk: 225 GiB on dw2 since 2026-12-20, see "Growing one worker's `/workspace`").
 
 | Host | Node | vmid | IP | Sizing |
 |---|---|---|---|---|
 | dev-worker-1 | ai-node1 | 4201 | 192.168.0.8  | 8 vCPU / 16 GiB (**16** floor = ceiling, node1) / 60+128 GiB |
-| dev-worker-2 | ai-node2 | 4202 | 192.168.0.9  | 8 vCPU / 16 GiB (4–16 balloon) / 60+128 GiB |
+| dev-worker-2 | ai-node2 | 4202 | 192.168.0.9  | 8 vCPU / 16 GiB (**8**–16 balloon, node2 floor) / 60+**225** GiB |
 | dev-worker-3 | ai-node1 | 4204 | 192.168.0.10 | 8 vCPU / 16 GiB (**12**–16 balloon, node1 floor) / 60+128 GiB |
 | dev-worker-4 | ai-node2 | 4205 | 192.168.0.11 | 8 vCPU / 16 GiB (**6**–16 balloon, node2 floor) / 60+128 GiB |
 
@@ -132,7 +133,7 @@ leaves it alone, but a recreated VM comes back at the default. Reapply it after 
 # 1. tofu — create the 4 VMs (separate state from runners/Talos)
 cp kubernetes/infra/dev-workers/terraform.tfvars.example kubernetes/infra/dev-workers/terraform.tfvars
 #   fill pve_api_token + dev_worker_ssh_public_key (reuse the runners' values)
-just dev-workers-plan      # expect 1 download_file + 4 VMs (scsi0 40G import + scsi1 128G blank)
+just dev-workers-plan      # expect 1 download_file + 4 VMs (scsi0 60G import + scsi1 128G blank; dw2's 225G)
 just dev-workers-apply
 
 # 2. reach the guests (c4 is created by cloud-init on first boot)
@@ -779,7 +780,20 @@ HTTPS. The PAT stays on the reviewer. git.chifor.me serves the release download
 directly (checked 2026-12-19). The helper also follows one redirect, but only to
 `https://git.chifor.me/attachments/<uuid>`, where stock Gitea keeps release files,
 and sends the token there only. Any other redirect, a second redirect, or a
-checksum mismatch fails the play and leaves any previous wheel untouched. Reviewbot keeps its SOPS files under `/etc/reviewbot` throughout
+checksum mismatch fails the play and leaves any previous wheel untouched.
+<a id="reviewer-wheel-download-status"></a>**Download status: pre-seeding is required.** On
+2026-12-20 the 0.3.1 converge's helper got HTTP 404 for the release asset, which exists and downloads for
+an account that can read the repository; the helper sends the same token header and User-Agent as that
+working download. The most likely cause is that the reviewer bots cannot read the private
+`cchifor/reviewer`: they are in neither cchifor team, and neither has reviewed a pull request there. That
+is inferred, not confirmed: the bots could still hold a direct collaborator grant, in which case the
+cause is elsewhere, such as a missing token scope or a PAT of another identity. To confirm, with the
+packaged token on the host: `GET /api/v1/user` must name the expected bot while
+`GET /api/v1/repos/cchifor/reviewer` returns 404 (no read access). If `GET /api/v1/user` itself fails,
+or names another account, the token's scope or identity is the problem, not the repository grant. Until the owner
+grants each reviewer bot read access and a cold-cache download is verified, pre-seed the wheel on both
+hosts before every converge that changes the pin, including a rollback, and after anything that clears
+`/opt/reviewer` (recipe below). Reviewbot keeps its SOPS files under `/etc/reviewbot` throughout
 staging. Leave the hooks alone.
 
 1. **Apply the operator IaC first.** Populate OpenBao KV v2
@@ -842,7 +856,8 @@ returns unchanged on a verified hit and never opens the PAT. Staged mode also ch
 credential file, and `/etc/reviewer/config.toml` validation reads none. This lets a host be
 staged before the OpenBao IaC (steps 1-3) exists. The helper re-verifies the SHA-256 on every
 converge, so a damaged copy fails closed instead of installing. Re-seed after a host rebuild or
-anything that clears `/opt/reviewer`, until the packaged PAT is rendered: a host with neither a
+anything that clears `/opt/reviewer`. Even with the PAT rendered, a cold cache currently fails the
+converge with HTTP 404 ([download status](#reviewer-wheel-download-status)); a host with neither a
 verified cache nor the PAT fails its converge with a message pointing here (reviewbot keeps
 running, but that host's later tasks wait for the fix).
 
@@ -988,8 +1003,9 @@ Before stopping reviewbot the controller checks the org for an active hook at th
 URL with all four required pull-request events. The legacy hook opt-out does not
 apply. Verify signed delivery after activation.
 
-**Roll back staging** with `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=legacy`
-and repeat the status check. Restore legacy in the scheduled inventory too. Installed files
+**Roll back staging** with `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=legacy
+-e pr_reviewer_max_diff_bytes=400000` and repeat the status check. The cap goes back to 400000 because the
+legacy chunk adapter uses it as its part size; the role refuses legacy or staged above that. Restore legacy in the scheduled inventory too. Installed files
 stay in place. The packaged credentials can keep rendering independently.
 
 **Undo the OpenBao opt-in** only after returning to legacy. Set the flag false in
@@ -1042,8 +1058,8 @@ merge guard: veto with `no-automerge` instead.
   disabled. Do **not** add `multipart_default` or `multipart_strict_repos` to the
   coordination policy until **both** hosts report `reviewer --version` 0.3.0: 0.2.0
   rejects both keys (see "Both hosts must run reviewer 0.3.0" below).
-- Verify OpenBao renders on **both** hosts as above. Check each bot can read
-  `cchifor/reviewer` and download the private release even on a cold cache.
+- Verify OpenBao renders on **both** hosts as above. Pre-seed the wheel on both hosts (required,
+  see [download status](#reviewer-wheel-download-status)).
   Confirm the actual identities and routes (reviewer-1, claude, reviewer-claude
   47, pool-claude and reviewer-2, codex, reviewer-codex 48, pool-codex).
   Check access and branch protections for every target. Preserve reviewer-2's
@@ -1108,23 +1124,42 @@ lands only after both are drained, with the scheduler suspended from before the 
 upgrade, or its rollback, is verified.
 
 1. Pre-seed the new wheel on both hosts with the recipe above (the `sha`/`wheel` values there
-   are the 0.3.1 pin) or rely on the host helper downloading it with the packaged PAT.
+   are the 0.3.1 pin) and read it back (required, see
+   [download status](#reviewer-wheel-download-status)). Confirm the **rollback** wheel is still
+   on both hosts and verifies, so a rollback converge can install it: `sha256sum -c` against the
+   previous pin (0.3.0: `e6b44a19c743d5fec297acc2ed470b1350611c5525089eb47110839be3f50f53` for
+   `reviewer-0.3.0-py3-none-any.whl` under `/opt/reviewer/<sha256>/`), else pre-seed it too.
 2. Suspend the scheduled converge as in "Suspend the scheduled converge first" above: confirm no
    run is in flight (the `flock` check and the log tail), then disable `ailab-fleet-converge` and
    confirm `Status: Disabled`. This pauses scheduled convergence for the whole fleet: keep it short.
 3. Pause and drain both instances through the admin API (`reviewer_pause`, then `jobs` 0 and the
-   router's open calls 0), as for the CUT converge.
-4. Only now merge the pin to main, and converge both hosts in one batch from main.
-5. Verify `reviewer --version` reports 0.3.1, the unit is active, `approve = true` and the policy
-   digest unchanged on both.
-6. Resume both through the API and confirm healthy sweeps; then check the node exporter shows
-   `reviewer_model_busy_seconds_total` for every configured seat and model.
+   router's open calls 0), as for the CUT converge. **The pause covers only the drain:** it is held
+   in memory, so the restart in step 4 clears it, and from that restart both instances run the new
+   version with `approve = true` until step 5 passes or fails. Run step 5 at once after the converge.
+4. Only now merge the pin to main, and converge both hosts in one batch from main. A pin change
+   must restart the service on each host.
+5. Verify on both, immediately: `reviewer --version` reports 0.3.1 (the installed executable);
+   the unit is active **and** started after the install (`systemctl show reviewer -p
+   ActiveEnterTimestamp` later than the converge's install task, or `reviewer_uptime_seconds` below
+   the time since then), so the running process is the one installed; the 0.3.1-only
+   `reviewer_model_busy_seconds_total` exists for every configured seat and model; `approve = true`;
+   and the policy digest unchanged. 0.3.1 emits that series from startup, zero included (on
+   2026-12-20 all four models showed it 9 s after the restart): read it at once from the instance's
+   own `/metrics` on the host, or allow up to two minutes for the node exporter's 60 s textfile write
+   and the next scrape before counting its absence in Prometheus as a failure. An instance the converge did not restart still runs the old
+   version: that is a failed check, never a reason to resume it.
+6. On any failed check, pause the affected instances again through the API (`reviewer_pause`; the
+   restart cleared it) and roll back (below). Otherwise confirm healthy sweeps and that
+   `reviewer_status` reports `paused: false` on both. Every instance that passed step 5 was
+   restarted, which cleared its pause; one that reports `paused: true` was paused again by hand
+   after the restart, and only that one is resumed through the API.
 7. Re-enable `ailab-fleet-converge` and confirm `Status: Ready`, after step 6 or after a verified
    rollback, and before the next scheduled window.
 
-Rollback, with the scheduler still suspended: pause and drain both (step 3), merge the revert of the
-pin to main, converge both hosts the same way, verify `reviewer --version` 0.3.0 and the policy
-digest, resume, then step 7. 0.3.0 reads everything 0.3.1 wrote.
+Rollback, with the scheduler still suspended: pause and drain both (step 3), confirm the rollback
+wheel is pre-seeded and verifies on both (step 1), merge the revert of the pin to main, converge both
+hosts the same way, verify as in step 5 for 0.3.0 (without the 0.3.1-only series), then step 7. The
+restart clears the pause again. 0.3.0 reads everything 0.3.1 wrote.
 
 #### Window conditions (DECISION E, 2026-12-20)
 
@@ -2192,7 +2227,7 @@ cd ansible
 ansible reviewers -b -m file -a 'path=/etc/reviewbot state=directory owner=c4 group=c4 mode=0750'
 ansible reviewers -b -m command -a 'touch /etc/reviewbot/inhibit /etc/reviewbot/posting-disabled'
 ansible-playbook reviewers.yml -t reviewbot \
-  -e '{"pr_reviewer_mode":"legacy","pr_reviewer_legacy_removed":false,"pr_reviewer_automerge":false}'
+  -e '{"pr_reviewer_mode":"legacy","pr_reviewer_legacy_removed":false,"pr_reviewer_automerge":false,"pr_reviewer_max_diff_bytes":400000}'
 ```
 
 Verify both recaps, legacy code, config, unit, firewall, flags, ownership and
@@ -2771,7 +2806,9 @@ has bound its snapshot keeps the worker until it finishes. The rotation lives in
 
 ### When a PR is "skipped" (diff over the size cap)
 
-A diff over `pr_reviewer_max_diff_bytes` (400 KB) is not reviewed. Since 2026-09-06 the skip is
+A diff over `pr_reviewer_max_diff_bytes` (400 KB by default; 800 KB on the packaged reviewer hosts, set in
+`ansible/group_vars/reviewers.yml`; a return to legacy or staged sets it back to 400000 first, and the role refuses
+those modes above it) is not reviewed. Since 2026-09-06 the skip is
 VISIBLE: the persona posts a COMMENT review ("Not reviewed: the diff at <head> is N bytes, over
 this reviewer's cap...") carrying `verdict=skipped`. That marker dedupes the head like a real
 review and keeps the automerge lane shut (merging needs `verdict=clean` from every persona), so
@@ -3239,6 +3276,24 @@ If the disk is at 100%, `docker builder prune -af` is the quickest few GB to get
 again (build cache only; nothing running depends on it), then `docker volume prune -f --filter
 label=com.docker.volume.anonymous` (unreferenced anonymous volumes; check
 `docker system df` → Local Volumes RECLAIMABLE first).
+
+**Growing one worker's `/workspace`.** `dev_worker_workspace_gb` (128) is shared, so raising it grows
+every worker without an override. Set `workspace_gb` on that worker's `dev_worker_nodes` entry
+instead. Grow only: a plan fails if an override is below the shared size, but it does not catch
+lowering an override or removing one, so compare with the live size (`qm config <vmid>`).
+Before resizing, check the host's `local-lvm` thin pool: `pvesm status`,
+and `lvs` for data%/metadata% plus the sum of the thin volumes' sizes against the pool.
+
+1. On the host, `qm resize <vmid> scsi1 <N>G`. This grow is online and needed no reboot. A
+   `just dev-workers-apply` of the same size change was NOT tested on a running worker, so don't
+   count on it being reboot-free; use `qm resize`, then the plan in step 3.
+2. In the guest, confirm the device first. `findmnt -no SOURCE,FSTYPE /workspace` must name a whole
+   disk with ext4: the role's `dev_worker_workspace_device`, `/dev/sdb`. `lsblk <dev>` must show the
+   new size and no partitions. Then run `sudo resize2fs <dev>`. The ext4 sits on the whole disk, so
+   there is no `growpart`.
+3. Check `df -h /workspace` and `qm config <vmid>`, and run a plan that shows no changes.
+
+dev-worker-2 went 128 → 225 GiB this way on 2026-12-20.
 
 ## Daily trim (`dev_worker_fstrim`, tag `fstrim`)
 

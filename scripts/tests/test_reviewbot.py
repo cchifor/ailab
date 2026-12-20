@@ -2780,7 +2780,7 @@ class AllowlistDefaultsTest(unittest.TestCase):
     EXPECTED = ["cchifor/ailab", "cchifor/platform", "cchifor/dsh-team-conductor",
                 "cchifor/forge", "cchifor/relay", "cchifor/llm-router", "cchifor/dsh-acp-plus",
                 "cchifor/workbricks", "cchifor/workbricks-apps", "cchifor/specpulse",
-                "cchifor/repository-template"]
+                "cchifor/repository-template", "cchifor/home"]
 
     @staticmethod
     def _strict_yaml(text):
@@ -2866,6 +2866,17 @@ class AllowlistDefaultsTest(unittest.TestCase):
         repos = self._parse_repos(text)
         self.assertNotIn("cchifor/review-bot-fixture", repos)
         self.assertEqual(repos, self.EXPECTED)
+
+    def test_the_window_audit_covers_exactly_the_shipped_allowlist(self):
+        """scripts/reviewer-window/audit.py keeps its own REPOS list (it runs on the workstation, without the
+        role). A repository missing there drops out of the freeze ledger a reviewer window relies on, so an
+        onboarding that skips it must go red here. Read with ast: importing audit.py needs window_api."""
+        import ast
+        src = (ROOT / "scripts" / "reviewer-window" / "audit.py").read_text(encoding="utf-8")
+        found = [n.value for n in ast.parse(src).body if isinstance(n, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == "REPOS" for t in n.targets)]
+        self.assertEqual(len(found), 1, "audit.py must assign REPOS exactly once")
+        self.assertEqual(ast.literal_eval(found[0]), self.EXPECTED)
 
     def test_the_parser_catches_a_fixture_smuggled_in_past_a_comment(self):
         # The exact bypasses that made the first version of this test useless.
@@ -4983,7 +4994,8 @@ class ReviewerModeTest(unittest.TestCase):
                            pr_reviewer_legacy_pat="present", pr_reviewer_legacy_webhook_secret="present")
 
         # Exercise transitions from staging independently of the current rollout step.
-        self.values.update(pr_reviewer_mode="staged", pr_reviewer_legacy_removed=False,
+        # A return to staged or legacy sets the cap back to the legacy chunk part (group_vars/reviewers.yml).
+        self.values.update(pr_reviewer_mode="staged", pr_reviewer_legacy_removed=False, pr_reviewer_max_diff_bytes=400000,
                            pr_reviewer_legacy_timers={"stdout_lines": []},
                            pr_reviewer_metrics_units={"changed": False},
                            pr_reviewer_metrics_status={"results": []})
@@ -5898,6 +5910,32 @@ class ReviewerModeTest(unittest.TestCase):
                     self.assertEqual(type(value) is bool, self.matches(conditions))
                     if type(value) is bool:
                         self.assertIs(tomllib.loads(self.render(template))["review"]["approve"], value)
+
+    def test_legacy_and_staged_refuse_a_cap_over_the_chunk_part(self):
+        # The legacy chunk adapter passes max_diff_bytes as its part size, which review_chunks.make_plan bounds at
+        # 400000; the packaged reviewer splits at its own fixed part. The mode assert holds the rollback to that bound.
+        mode = self.mode["ansible.builtin.assert"]["that"]
+        for selection, cap, holds in (("legacy", 400000, True), ("staged", 400000, True),
+                                      ("legacy", 400001, False), ("staged", 800000, False),
+                                      ("legacy", "800000", False), ("packaged", 800000, True), ("off", 800000, True)):
+            with self.subTest(mode=selection, cap=cap):
+                self.values.update(pr_reviewer_mode=selection, pr_reviewer_max_diff_bytes=cap)
+                self.assertIs(holds, self.matches(mode))
+
+    def test_checked_in_cap_renders_as_an_integer_in_the_packaged_config(self):
+        import tomllib
+
+        template = (self.role / "templates/config.toml.j2").read_text(encoding="utf-8")
+        for host in ("reviewer-1", "reviewer-2"):
+            with self.subTest(host=host):
+                inventory = reviewer_vars(host)
+                self.assertEqual(800000, inventory["pr_reviewer_max_diff_bytes"])
+                self.values.update(pr_reviewer_mode=inventory["pr_reviewer_mode"],
+                                   pr_reviewer_max_diff_bytes=inventory["pr_reviewer_max_diff_bytes"])
+                self.assertEqual("packaged", self.values["pr_reviewer_mode"])
+                self.assertTrue(self.matches(self.mode["ansible.builtin.assert"]["that"]))
+                self.assertEqual(800000, tomllib.loads(self.render(template))["review"]["max_diff_bytes"])
+        self.assertEqual(400000, self.tasks("defaults/main.yml")["pr_reviewer_max_diff_bytes"])
 
     @unittest.skipUnless(importlib.util.find_spec("reviewer"), "put the pinned reviewer wheel on PYTHONPATH")
     def test_reviewer_loader_accepts_both_approval_settings(self):

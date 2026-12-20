@@ -1,0 +1,17 @@
+# reviewer-onboard-check: reviewer-onboard.ops for a repository whose required check is `CI / check (pull_request)`:
+# the gate job of repository template v2's template-owned `.gitea/workflows/ci.yml` (workflow `CI`, job `check`),
+# so every repository on template v2 (cchifor/home, 2026-12-20). Both reviewer identities get write, and `main` gets
+# the same bots-only rule; the body differs from reviewer-onboard-protection.json ONLY in its status context
+# (scripts/tests/test_gitea_owner_op.py holds the two bodies to that).
+#   scripts/gitea-owner-op.sh scripts/owner-ops/reviewer-onboard-check.ops --var REPO=<repository>             # dry run
+#   scripts/gitea-owner-op.sh scripts/owner-ops/reviewer-onboard-check.ops --var REPO=<repository> --execute
+# Read the repository's context first: GET /repos/cchifor/<repository>/commits/<a PR head>/status must list
+# `CI / check (pull_request)`, or nothing can merge (reviewbot also merges only on a combined status of success).
+# Run this BEFORE the allowlist entry in ansible/roles/pr_reviewer/defaults/main.yml merges: any reviewer-host
+# converge after that merge activates the entry, and a private repository is invisible to the reviewers until this
+# grants them access. That entry and a reviewer-host converge complete the admission.
+# The POST answers 403 on a repository that already has a `main` rule: read it first and edit it deliberately.
+# scopes: write:repository
+PUT /repos/cchifor/${REPO}/collaborators/reviewer-claude reviewer-onboard-collaborator.json 204
+PUT /repos/cchifor/${REPO}/collaborators/reviewer-codex reviewer-onboard-collaborator.json 204
+POST /repos/cchifor/${REPO}/branch_protections reviewer-onboard-protection-check.json 201

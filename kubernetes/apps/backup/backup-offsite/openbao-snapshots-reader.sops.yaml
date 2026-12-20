@@ -1,0 +1,33 @@
+# Read-only, bucket-scoped versitygw key for the off-site leg of the nightly OpenBao raft snapshot (operator design v2,
+# owner item 4). The bucket `openbao-snapshots` is owned by the gateway's admin account; its bucket policy grants this
+# key s3:ListBucket and s3:GetObject only: it cannot write, delete or change the policy, and ListBuckets shows it no
+# bucket. The upload-only key is Secret openbao-snapshots-uploader in ns openbao.
+apiVersion: v1
+kind: Secret
+metadata:
+    name: openbao-snapshots-reader
+    namespace: backup-offsite
+type: Opaque
+stringData:
+    access_key_id: ENC[AES256_GCM,data:rwx391PCo27BKsuMS5FJQZhgO0I=,iv:712RxHrlMipEvigD9yn2u7E96YnpQ2CESLfHT+gE8yc=,tag:nUEATqJcnO3B56nUpEmrLA==,type:str]
+    secret_access_key: ENC[AES256_GCM,data:1kRXobTwayZQbk5hthcwEyDY7JQvkmSWmPnLD2r91cu7GZo/fwj62w==,iv:/f/eA0jSiqwZsbu5pWqFnL0XliILvkhy8PsQIKWBTfU=,tag:AmXvMZd3K9FRZWB5ER8Fqg==,type:str]
+sops:
+    kms: []
+    gcp_kms: []
+    azure_kv: []
+    hc_vault: []
+    age:
+        - recipient: age1g0exjqgq9l52m8g7hqkqelc3kcam4wwlkngzjhn5wv6dzxfjdceqdyfl4t
+          enc: |
+            -----BEGIN AGE ENCRYPTED FILE-----
+            YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBUbC92TWJtdXZFd1ZpbXZC
+            ZVR5bE1XRmQzTTgrMnF5eHFkM2ZKZGt0bnd3CmZweFhtYjJ6OVFuQ3dmY2FuTk9r
+            b2J4ZlEzczh5VXg0RzdLMWppYXk1K0kKLS0tIE5uVU0ydW8yNXRRUFlPdWc5Yk1m
+            Sk9OVklDSzZvbHp4eW9XQXc1Mmp6VnMK6sU1ZxVhLpSEnV+rc6jnaA5G42TwsCq+
+            fwbv5wsyEarL6HxplLdqIdTqh0i8+aOcTQUvQIu8UQU97ryLbu0hUw==
+            -----END AGE ENCRYPTED FILE-----
+    lastmodified: "2026-12-20T19:59:33Z"
+    mac: ENC[AES256_GCM,data:txSnjs7JfPj0dCmHRu41nE7XY6sDquLHaHmzeePCyUyWe25Erd88XtOjdqfEzfxYHbCiGloL1uzoVO9cfe+Xw5Aow9C1WrSMCYBgd/ojmnxHmg25qjRwOp1eB8tWwYbcJMKBSWePt0numpsKdR2UAaw6ztKBm0r/vxZL/i42Whw=,iv:c7RG4rnyiPB3PGv49PnggCRv/a8uRmVVfIpCHNYVcnI=,tag:J6kkhFJRcCQdjbSryRVJTA==,type:str]
+    pgp: []
+    encrypted_regex: ^(data|stringData)$
+    version: 3.9.4

@@ -1,0 +1,37 @@
+# Upload-only, bucket-scoped versitygw key for the nightly OpenBao raft snapshot (ns openbao; operator design v2, owner
+# item 4). The bucket `openbao-snapshots` is owned by the gateway's admin account; its bucket policy grants this key
+# s3:PutObject and s3:AbortMultipartUpload on the bucket's objects ONLY (multipart uploads included). It cannot list,
+# read (GetObject or HeadObject), delete or change the policy, CopyObject out of this bucket is refused (no read on the
+# source), and ListBuckets shows it no bucket. It CAN replace an object whose name it knows, so each upload uses a new
+# UTC name. Clients must not check the bucket, the destination or read back (rclone copyto with --s3-no-check-bucket
+# --s3-no-head --no-check-dest). The read-only key is Secret openbao-snapshots-reader in backup-offsite. Pruning needs
+# the gateway admin key (versitygw.env on the NAS).
+apiVersion: v1
+kind: Secret
+metadata:
+    name: openbao-snapshots-uploader
+    namespace: openbao
+type: Opaque
+stringData:
+    access_key_id: ENC[AES256_GCM,data:/mde4c1O0a2Vl1CQZluFdeE3a1U=,iv:vnwxKJ9k0zD1QyZgSI4sBD5UgbEua3OBQjzemUwEpSg=,tag:iNGrdJLELqsgeNyEHHQBfQ==,type:str]
+    secret_access_key: ENC[AES256_GCM,data:+x7frpHiJ382dv5Tj3/DPBbZBaCt8VYPTZs9RX4z9JC3Ar6zv9cQpA==,iv:7tCnENS/1byElFwcCyzZB5yMRRxbLJiKJ3HwF4zG/TM=,tag:3XJHfjs+jO31CvTHkGFqog==,type:str]
+sops:
+    kms: []
+    gcp_kms: []
+    azure_kv: []
+    hc_vault: []
+    age:
+        - recipient: age1g0exjqgq9l52m8g7hqkqelc3kcam4wwlkngzjhn5wv6dzxfjdceqdyfl4t
+          enc: |
+            -----BEGIN AGE ENCRYPTED FILE-----
+            YWdlLWVuY3J5cHRpb24ub3JnL3YxCi0+IFgyNTUxOSBoSWNpUjRWcGZVODFrTVdJ
+            ZGYxd2lIVVpnZlNxOFdON0RPU2ptYWgzbDBZCjl6aEYzZUw1bCtUZDloQkVnWFhY
+            TFYwb2kvNEZhWHpjcUNpMmhZR0dWdDgKLS0tIDBBWXBYbkU5UUVXQWNXOUtqQXNv
+            TkQyRzhtczdFRGdlN3FWbk5Vam9td2sKkXCBSnhqSJoDlPD/nJVxq03MYbtbft4l
+            RIaHppT5v060cb9oF8bkeIYBb6CTwEh1Ip53zh5t0WCBKOIkHy0NyQ==
+            -----END AGE ENCRYPTED FILE-----
+    lastmodified: "2026-12-20T19:59:33Z"
+    mac: ENC[AES256_GCM,data:w/9d9+NIo4cVTFh4O1SlWnx8j3ZkWxyBzODRQL164tsh3tMUkSbVZ+1My9cacCC7YK5ctRlnAsr83/Rvx2euMokAQqsk9pv2mt1Tu1JNtBDQsk3YbRwwYXr4UKjLogt28p7dlPviKHjzMuF7gjYkcnOtNh2yi88enuC+0x5R1YI=,iv:ZhJzhCeYBIIO5o70vPSuHhaRIqUC5ro/8ad6Ko+KMpA=,tag:TSXdqTWGQOqBxg1njKJsTw==,type:str]
+    pgp: []
+    encrypted_regex: ^(data|stringData)$
+    version: 3.9.4
