@@ -1,38 +1,29 @@
 apiVersion: kustomize.config.k8s.io/v1alpha1
 kind: Component
-# Pi-only hub input, validated with Relay v0.25.4's schema and loader.
-# Fix #983 via #984: renewal absolute stays pinned; the session ceiling caps expiry.
-# Full signed release: durable Pi sessions and Linux self-service connect with a code.
-# Durable starts stays ON, unchanged by this pin; preserve the activation and standing-guard block.
+# Pi-only hub input, validated with Relay v0.26.0's schema and loader.
+# Full signed release: worker end records and hourly retention; schema 123 -> 125; PostgreSQL >=14.
+# Receipt deployment-images-200142.json; source 2b9404a3cded44844c9865c811932cf9edcea69d.
+# Receipt sha256 69ffdd66e5fd202091c3c5fd262bbc69b60b53edf3bd25b05ce0b2eb8be221fa.
+# Control-plane manifest sha256 1fa30dd8f3b0a0bb2ba8e79222d016b2b5345b93eb35df773dfecf0bdf6ead73.
+# Pi manifest sha256 ef8de832d2bbd7c738b08dae055c9553447cbdfe5c3df560a6e9bdf6d8e31692; runtime digest 35f8b9c6fe39ad84078177c65f8b7b68b2528d8c8436346cd38ddd57daf5fee2.
+# Renderer 6, instructions revision 4; minClusterTool 0.23.0 is the explicit operator choice.
+# Pi capture recovery 1, Pi version 1.1.0, maximum agent lifetime 604800 s (unchanged from v0.25.4).
+# endEvents: 1 needs the new worker images, not a higher cluster-tool minimum.
+# Existing environments stay frozen. Pair/revise after post-roll verification; pre-pull proxy changes.
+# Durable starts remains ON. Preserve the release-floor wiring and activation/standing guard.
 # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
-# Schema remains 1..123; no new migration. PostgreSQL >=14 remains required.
-# Receipt deployment-images-197178.json; source b32c630dc4937a821e5594516268f34a4ce97653.
-# Receipt sha256 45b393f62e2a326405ea334f18eed1181dba360df2abc5f5539ace5b9b6bd839.
-# Control-plane manifest sha256 96d21823f0af2bd9a8fc471f9844b6652de3a16e5995222d894c535f565cfaf9.
-# Pi manifest sha256 20f1cd23eae6ae4765c369f86392e68cfc6dca3fc2530097efe51e10fdc6f162.
-# Runtime version 0.25.4; runtime digest 9282731f9d50e79f76da02b4b9a06ff9aad1e918cfb2153e511545aa48069dda.
-# rendererVersion 6; seeded instructions revision 4, read from checkout.
-# minClusterTool 0.23.0: explicit operator choice. Hub admission enforces the minimum.
-# Pi capture recovery 1, Pi version 1.1.0, maximum agent lifetime 604800 s (unchanged from v0.25.3).
-# ClusterRelease.parse, ClusterReleaseFile.parse and fileClusterRelease.current validate this file.
-# Existing environments retain their frozen definitions; pair/revise only after post-roll verification.
-# Worker-runtime, infrastructure-agent, egress-proxy and worker-runtime-pi SIGNED 2026-12-18 22:41Z at v0.25.4 (relay #985#issuecomment-187979).
-# All four independently verified with the active key (cosign v2.6.5). Canary reuses infrastructure-agent.
-# Acceptance part 1 PASS on worker-runtime-pi sha256:2706a2d40132, runsc on relay-worker-1, run 197178, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 2e983861bfe5af60308391f3187cc5ca6ad243eda4c6b2cfcb0592bf8e5eeca1 (operator, 2026-12-18 22:41Z, receipt relay #985 comment 187979).
-# Same schema 1..123: rollback reverts images and the whole pin to v0.25.3.
-# v0.25.3 reads pinned-absolute/capped-expiry leases normally; revert the whole pin WITHOUT a restore.
-# After rollback #983 returns: no admin Suspend or Stop of a running durable session; no running-cap lowering.
-# Preserve release-floor wiring, signed images, release file and observer configuration together; never revert an
-# image alone, and let pending final uploads, seals and session transitions settle before reverting.
-# Pre-roll backup-set ID (schema 123): 20261218T224231Z-22d276e4-427a-4f5c-a7d1-24cca7c90ce7
-# Independent pre-roll retention: set verified 22:45Z (job relay-postgres-dump-manual-v0254-2242, 22:42:26-22:43:21Z exit 0, COMPLETE, 0 bad sums, 31 rows / 24 archives, 4,026,004,550 stored bytes, dump sha256 5684ca30c51b3f78d5caf718027225de785ceebe146732920d9a186bc08e83b4, SHA256SUMS set 56abb3d5c589ea1648ca9cb9b8ff59fe7447a7a73ed359857657016383290cf9 / db 7f921ca075ae7eee8853e147895804c453f73fd493ba53663fd9f295ab3fe93e, live schema 1..123 contiguous, hub on v0.25.3); on relay-archive-backup until the 2026-12-19 00:15Z nightly replaces it, then in Velero backup relay-preroll-v0254-20261218 (Completed 2026-12-18T22:44:55Z, 564/564 items, 0 errors, archive volume 4,039,825,395 bytes, dumps 174,984,462 bytes, expires 2027-01-17T22:44:23Z)
-# Rollback v0.25.3 run 195626, ailab #2451 (7a35e0574b9cd5e1da026b03c3a176d8469007e1).
-# Control plane registry.chifor.me/relay/control-plane@sha256:ba879493c9059ee41030e4b4e587a3970657c23490d51a43ce7eed45cdb61cc4.
-# Durable starts may stay ON: v0.25.3 ran with them ON. If durable sessions themselves are the problem,
-# set RELAY_DURABLE_STARTS to 0 and fix forward on v0.25.x. Never restore the pre-activation schema-123 set
-# (v0.25.2's, below) over live durable sessions; the pre-activation data-restore option does not apply.
-# Never edit migration rows, down-migrate or falsify the candidate schema.
-# Historical, post-activation (schema 123): v0.25.3 pre-roll set 20261217T204532Z-38efcb78-67a1-442d-86ad-d0353b76a294, set verified 20:46Z (job relay-postgres-dump-manual-v0253-2045, COMPLETE, 0 bad sums, 24 archives, 4,026,004,550 stored bytes, dump sha256 4bcfb010bbadd3525469d0a22f28d7993d4cc03703869cd20d70eec9b4888eff, SHA256SUMS set cdf70ec0b9dac49c2fdadefc247429ae820264d6b74daefa48204c74d19c63c8 / db d0074ec6d3932f0107473d8a53348e68fc3862825273a7f0b48c01e8e50cdd13, live schema 1..123 contiguous at 20:47:00Z); its relay-archive-backup copy was replaced by the 2026-12-18 00:15Z nightly, so it is in Velero backup relay-preroll-v0253-20261217 only (Completed 2026-12-17T20:47:49Z, 574/574 items, 0 errors, 0 warnings, archive volume 4,039,463,089 of 4,039,463,089 bytes, dumps 172,359,612 of 172,359,612 bytes, expires 2027-01-16T20:47:20Z). Taken after durable starts were activated, before the v0.25.3 roll; this pin's pre-roll set supersedes it as the rollback point. It stays listed so recovery fencing can locate it.
+# Sign worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi; canary reuses agent.
+# Fresh acceptance part 1 must use this Pi digest under runsc before merge.
+# Before merge the PR records the fresh matched schema-123 set, verification and independent retention/expiry.
+# Rollback from v0.26.0: RESTORE, by the owner's decision; prefer a forward fix.
+# Restore the matched schema-123 database AND archive set taken immediately before this roll; verify exactly 1..123.
+# Restore loses EVERY write after the backup, including sessions and end events. Coordinate a quiet restore window.
+# Revert the WHOLE pin to captured main: v0.25.6 CP sha256:778cb8c01ec3e2f00bc413ad76f2eaaefbe39e963e1e8337f1ed411117d3f473 (run 199087; ailab #2524),
+# v0.25.4 release file and four signed workers (run 197178), both annotations and observer receipts together.
+# Keep the release-floor wiring and durable-starts activation block unchanged. Candidate 123 below installed 125
+# is refused by the floor. Never down-migrate, alter migration rows or bypass the gate. Older rollback text is historical.
+# Historical, post-activation (schema 123): v0.25.4 pre-roll set 20261218T224231Z-22d276e4-427a-4f5c-a7d1-24cca7c90ce7, set verified 22:45Z (job relay-postgres-dump-manual-v0254-2242, 22:42:26-22:43:21Z exit 0, COMPLETE, 0 bad sums, 31 rows / 24 archives, 4,026,004,550 stored bytes, dump sha256 5684ca30c51b3f78d5caf718027225de785ceebe146732920d9a186bc08e83b4, SHA256SUMS set 56abb3d5c589ea1648ca9cb9b8ff59fe7447a7a73ed359857657016383290cf9 / db 7f921ca075ae7eee8853e147895804c453f73fd493ba53663fd9f295ab3fe93e, live schema 1..123 contiguous, hub on v0.25.3); on relay-archive-backup until the 2026-12-19 00:15Z nightly replaces it, then in Velero backup relay-preroll-v0254-20261218 (Completed 2026-12-18T22:44:55Z, 564/564 items, 0 errors, archive volume 4,039,825,395 bytes, dumps 174,984,462 bytes, expires 2027-01-17T22:44:23Z). Taken after durable starts were activated, before the v0.25.4 roll; this pin's pre-roll set supersedes it as the rollback point. It stays listed so recovery fencing can locate it.
+# Historical, post-activation (schema 123): v0.25.3 pre-roll set 20261217T204532Z-38efcb78-67a1-442d-86ad-d0353b76a294, set verified 20:46Z (job relay-postgres-dump-manual-v0253-2045, COMPLETE, 0 bad sums, 24 archives, 4,026,004,550 stored bytes, dump sha256 4bcfb010bbadd3525469d0a22f28d7993d4cc03703869cd20d70eec9b4888eff, SHA256SUMS set cdf70ec0b9dac49c2fdadefc247429ae820264d6b74daefa48204c74d19c63c8 / db d0074ec6d3932f0107473d8a53348e68fc3862825273a7f0b48c01e8e50cdd13, live schema 1..123 contiguous at 20:47:00Z); its relay-archive-backup copy was replaced by the 2026-12-18 00:15Z nightly, so it is in Velero backup relay-preroll-v0253-20261217 only (Completed 2026-12-17T20:47:49Z, 574/574 items, 0 errors, 0 warnings, archive volume 4,039,463,089 of 4,039,463,089 bytes, dumps 172,359,612 of 172,359,612 bytes, expires 2027-01-16T20:47:20Z). Taken after durable starts were activated, before the v0.25.3 roll; the v0.25.4 pre-roll set superseded it as the rollback point. It stays listed so recovery fencing can locate it.
 # Historical, pre-activation (schema 123): v0.25.2 pre-roll set 20261217T035812Z-50eab654-6dc1-4030-8ed7-c98f4d04202f, set verified 03:59Z (job relay-postgres-dump-manual-v0252-0358, COMPLETE, 0 bad sums, 14 archives, 2,981,655,591 stored bytes, dump sha256 a31040f2f114e7f869420509722b015dbd308e2eed5cf91da1e11d1de1372260, SHA256SUMS aac0591517b1beb313c6e02e5be6ea79daf7935af4da77767b18ec50de800d90, live schema 1..123); on relay-archive-backup until the 12-18 00:15Z nightly replaces it, then in Velero backup relay-preroll-v0252-20261217 (Completed 04:00:23Z, 560/560 items, 0 errors, archive volume 2,994,516,741 of 2,994,516,741 bytes, expires 2027-01-16T03:59:55Z); never velero-daily-20261218* Taken before durable starts were activated (ailab #2439): never restore it over live durable sessions; it stays listed only so recovery fencing can locate it.
 # Historical, the only recovery point below schema 123: v0.25.1 pre-roll set (schema 121)
 # 20261216T133254Z-0111c63d-0827-43b5-82d8-3f1393b5c35a, verified 2026-12-16 13:33Z (job
