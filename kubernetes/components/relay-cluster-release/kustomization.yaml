@@ -12,8 +12,8 @@ kind: Component
 # Existing environments stay frozen. Pair/revise after post-roll verification; pre-pull proxy changes.
 # Durable starts remains ON. Preserve the release-floor wiring and activation/standing guard.
 # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
-# Sign worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi; canary reuses agent.
-# Fresh acceptance part 1 must use this Pi digest under runsc before merge.
+# SIGNED 2026-12-20 20:34Z at v0.26.0 (relay #1000#issuecomment-191346); all four independently verified with the active key (cosign v2.6.5), not with standby: registry.chifor.me/relay/worker-runtime@sha256:26617ce7dba8112fb62909ef56b47052b6f3b3223f831edeee8ae8d240642b26, registry.chifor.me/relay/infrastructure-agent@sha256:9f181eae446139aae439e9503456bd2f79b1fe16962d46f5639533f5dcb232ba, registry.chifor.me/relay/egress-proxy@sha256:e888e0cf026d3e94e294bbe0ad99fea94a99b7bd08dba9b5631191a0dd8f1985, registry.chifor.me/relay/worker-runtime-pi@sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34
+# Acceptance part 1 PASS on worker-runtime-pi sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34, runsc on relay-worker-1, run 200142, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 7d666fafa299c397cd969dcd67de56978031a2fa4ee82cab085650d21a4a2d63 (operator, 2026-12-20 20:40Z, receipt relay #1000 comment 191555)
 # Before merge the PR records the fresh matched schema-123 set, verification and independent retention/expiry.
 # Rollback from v0.26.0: RESTORE, by the owner's decision; prefer a forward fix.
 # Restore the matched schema-123 database AND archive set taken immediately before this roll; verify exactly 1..123.
