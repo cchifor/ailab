@@ -19,10 +19,11 @@ spec = importlib.util.spec_from_file_location("clone", os.path.join(sys.argv[1],
 clone = importlib.util.module_from_spec(spec)
 spec.loader.exec_module(clone)
 
-PIN = clone.LATE_SNAPSHOT
+# The approved values, written out here independently of clone.py: a substitution there fails the first checks.
+PIN = "aded7da712aaf6872359a4274be19e9e8b1d7480143696a504669c55014bffd3"
 OTHER = "0" * 64
 REPO = "kartrainc/kartra-ai"
-FIVE = sorted(clone.LATE_KEYS)
+FIVE = sorted((REPO, i) for i in (50308544414, 50309536025, 50314726940, 50318847779, 50318849038))
 OLD = "2026-12-10T08:00:00Z"        # before WINDOW_FROM: an "old" row
 LATE_C, LATE_U = "2026-12-18T14:00:00Z", "2026-12-18T15:10:00Z"  # created and finished before 12-18 15:20Z
 IN_WINDOW = "2026-12-18T16:30:00Z"  # WINDOW_FROM..BASE_TAKEN: a hosted window write
@@ -73,20 +74,26 @@ def run(name, *, s_runs=None, h_runs=None, b_runs=None, s_cases=None, snapshot=P
     return report, bad
 
 
+# 0. clone.py pins exactly the approved table, digest and keys
+check(clone.LATE_SNAPSHOT == PIN and clone.LATE_TABLE == "ci_runs" and clone.LATE_KEYS == frozenset(FIVE),
+      "clone.py pins the approved table, digest and five keys", f"{clone.LATE_TABLE} {clone.LATE_SNAPSHOT[:12]}")
 # 1. the exact five, for the pinned snapshot: pass, and counted under their own name
 report, _ = run("the exact five, pinned snapshot", ok=True)
 check(report["ci_runs"]["old source row missing, pinned (collected later)"] == 5
       and report["ci_runs"]["old source row missing"] == 0, "the five are reported as pinned", dict(report["ci_runs"]))
 # 2. a sixth old key, a substituted key, a missing approved key, none of them: refuse
 sixth = {(REPO, 50310000001): ("completed", LATE_C, LATE_U)}
-run("a sixth old key beside the five", s_runs=BASE_RUNS | LATE | sixth | LATER, ok=False, has=("ci_runs",))
+run("a sixth old key beside the five", s_runs=BASE_RUNS | LATE | sixth | LATER, ok=False,
+    has=("not exactly the 5 pinned for this snapshot (5 pinned, 1 other)", "ci_runs: 6"))
 subst = {k: v for k, v in LATE.items() if k != FIVE[0]} | sixth
-run("one of the five substituted", s_runs=BASE_RUNS | subst | LATER, ok=False, has=("ci_runs",))
+run("one of the five substituted", s_runs=BASE_RUNS | subst | LATER, ok=False,
+    has=("(4 pinned, 1 other)", "ci_runs: 5"))
 four = {k: v for k, v in LATE.items() if k != FIVE[-1]}
-run("one of the five missing (four)", s_runs=BASE_RUNS | four | LATER, ok=False, has=("ci_runs",))
-run("none of the five, pinned snapshot", s_runs=BASE_RUNS | LATER, ok=False, has=("not exactly",))
+run("one of the five missing (four)", s_runs=BASE_RUNS | four | LATER, ok=False, has=("(4 pinned, 0 other)", "ci_runs: 4"))
+run("none of the five, pinned snapshot", s_runs=BASE_RUNS | LATER, ok=False, has=("(0 pinned, 0 other)",))
 wrong_repo = {("cchifor/other", k[1]): v for k, v in LATE.items()}
-run("the five ids under another repository", s_runs=BASE_RUNS | wrong_repo | LATER, ok=False, has=("ci_runs",))
+run("the five ids under another repository", s_runs=BASE_RUNS | wrong_repo | LATER, ok=False,
+    has=("(0 pinned, 5 other)", "ci_runs: 5"))
 # 3. another snapshot digest: the pin does not apply
 run("the exact five, another snapshot", snapshot=OTHER, ok=False, has=("ci_runs: 5",))
 run("the exact five, no snapshot", snapshot=None, ok=False, has=("ci_runs: 5",))
@@ -112,33 +119,80 @@ moved_only[(REPO, 50200000006)] = ("completed", OLD, NEW)
 run("a source-moved row beside the five", s_runs=moved_only, ok=True)
 
 
-# 7. FIRST_COUNTS: the first clone's ci_runs, pinned; B one short (or one over) refuses
-def counts_db(ci_runs):
+# 7. FIRST_COUNTS and FIRST_CI_RUN_IDS: B must hold the first clone's number of ci_runs AND exactly its ids. The real ids
+# are in the 12-18 record, not here, so the mechanism runs on synthetic ids with the fingerprint pointed at them; the
+# production values are checked against literals first.
+def counts_db(ids):
     global n
     n += 1
     c = sqlite3.connect(os.path.join(ROOT, f"f{n}.db"))
-    for t, k in (("runs", 29), ("requirements", 18198), ("ci_cases", 806797), ("ci_runs", ci_runs)):
+    for t, k in (("runs", 29), ("requirements", 18198), ("ci_cases", 806797)):
         c.execute(f"create table {t} (id integer primary key)")
         c.execute(f"with recursive s(i) as (select 1 union all select i + 1 from s where i < {k}) "
                   f"insert into {t} select i from s")
+    c.execute("create table ci_runs (repository text, ci_run_id integer, primary key (repository, ci_run_id))")
+    c.executemany("insert into ci_runs values (?, ?)", [(REPO, i) for i in ids])
     c.commit()
     return c
 
 
 check(clone.FIRST_COUNTS == {"runs": 29, "requirements": 18198, "ci_cases": 806797, "ci_runs": 1311},
       "FIRST_COUNTS pins ci_runs 1311", clone.FIRST_COUNTS)
-for k, ok in ((1311, True), (1310, False), (1312, False)):
+check(clone.FIRST_CI_RUN_IDS == "9516a097e0f94a08ce2f645480ad2073ec38b71fb8bbd64051bcc470f076c109",
+      "FIRST_CI_RUN_IDS is the 12-18 record's fingerprint", clone.FIRST_CI_RUN_IDS[:12])
+first = list(range(50000000000, 50000000000 + 1311))
+synthetic = clone.ci_run_ids_digest(counts_db(first))
+check(synthetic == clone.hashlib.sha256("\n".join(map(str, sorted(first))).encode()).hexdigest(),
+      "the fingerprint is sha256 of the sorted decimal ids, one per line", synthetic[:12])
+clone.FIRST_CI_RUN_IDS = synthetic
+swapped = first[:-1] + [50400000000]  # one id deleted and another inserted: the same count
+for name, ids, ok in (("the first clone's ids", first, True), ("one short", first[:-1], False),
+                      ("one over", first + [50400000001], False), ("one id swapped, same count", swapped, False)):
     try:
-        clone.first_counts(counts_db(k))
-        got = True
-    except clone.Refuse:
-        got = False
-    check(got == ok, f"first_counts with ci_runs {k}", "passes" if got else "refuses")
+        clone.first_counts(counts_db(ids))
+        got = "passes"
+    except clone.Refuse as e:
+        got = f"refuses: {e}"
+    check(got.startswith("passes") == ok, f"first_counts with ci_runs {name}", got[:90])
 
-# 8. the wiring: precheck and sanitize pass the verified snapshot digest
+# 8. the digest that reaches check_writes is verified first: precheck and sanitize refuse a staged copy whose bytes are
+# not `want`, before anything else runs (check_writes is never reached); with the right digest they pass that check and
+# go on (stopped at their next step, registry_members). Then the wiring: both hand that same `want` to check_writes.
+class Reached(Exception):
+    pass
+
+
+calls = []
+check_writes_src = inspect.getsource(clone.check_writes)
+clone.check_writes = lambda *a: calls.append(a)
+
+
+def next_step():
+    raise Reached
+
+
+clone.registry_members = next_step
+stage = os.path.join(ROOT, "data", ".clone-20261220T223600Z")
+os.makedirs(stage, mode=0o700)
+os.chmod(stage, 0o700)
+staged = os.path.join(stage, "staged.db")
+with open(staged, "wb") as f:
+    f.write(b"synthetic staged bytes")
+right = clone.sha256(staged)
+for f, args in (("cmd_precheck", (stage,)),
+                ("cmd_sanitize", (staged, os.path.join(stage, "sanitized.db"), os.path.join(stage, "manifest.json")))):
+    for want, expect in ((PIN, "refuse"), (right, "reached")):
+        try:
+            getattr(clone, f)(*args, want)
+            got = "returned"
+        except clone.Refuse as e:
+            got = "refuse" if "digest is not the snapshot's" in str(e) else f"refuse: {e}"
+        except Reached:
+            got = "reached"
+        check(got == expect and not calls, f"{f} with {'a wrong' if expect == 'refuse' else 'the right'} digest",
+              f"{got}; check_writes calls {len(calls)}")
 for f in ("cmd_precheck", "cmd_sanitize"):
     check("check_writes(t, c, b, want)" in inspect.getsource(getattr(clone, f)), f"{f} passes want", "source")
-check("hosted_writes(H, S, B, snapshot)" in inspect.getsource(clone.check_writes), "check_writes passes snapshot",
-      "source")
+check("hosted_writes(H, S, B, snapshot)" in check_writes_src, "check_writes passes snapshot", "source")
 print("ALL PASS" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)

@@ -64,20 +64,25 @@ BASE_TAKEN = "2026-12-18T18:59:27"
 # The previous refresh as installed (record docs/runbooks/specpulse-kartra-refresh-20261218.md): BASE must still hold
 # these counts, so nothing was added to or removed from them in the window. CLONE_FIRST_COUNTS is for the rehearsal only.
 # ci_runs (added 2026-12-20, with LATE_KEYS below): 1,311 rows, from the 12-18 refresh's runs check of the installed
-# workspace (runs-collect.py at 16:22:39Z, after postcheck had matched every count to sanitize's manifest; the
-# record's "runs check 16:22:40Z OK"). It is never taken from B.
+# workspace (runs-collect.py at 16:22:39Z; the record's "runs check 16:22:40Z OK"). Before it, postcheck had matched
+# the workspace's counts to sanitize's manifest, for every table except users and scheduler_state. The count is never
+# taken from B. A count shows cardinality only, not membership. FIRST_CI_RUN_IDS shows membership.
 FIRST_COUNTS = json.loads(os.environ["CLONE_FIRST_COUNTS"]) if os.environ.get("CLONE_ROOT") and os.environ.get(
     "CLONE_FIRST_COUNTS") else {"runs": 29, "requirements": 18198, "ci_cases": 806797, "ci_runs": 1311}
 # 2026-12-20, the refresh that copies run 32 as it is. precheck refused at 22:58:03Z on "ci_runs: old source row missing
 # 5". The five are kartrainc/kartra-ai CI runs that GitHub created on 12-18 from 13:48Z to 14:46Z, and they finished
 # before the 12-18 snapshot (15:20Z). The standalone collected them only in runs 30 to 32: in this snapshot their
-# rowids are 1508 to 1530, after the base's 1 to 1311. None of their ids is in the 12-18 runs check's record of the
-# installed workspace (1,311 rows, the largest id 50308137963). The operator's decision, about 23:05Z, after Codex and
-# Fable reviewed the refusal independently:
-# - exempt exactly these five keys, for this snapshot only;
-# - FIRST_COUNTS["ci_runs"] shows that the base still holds the first clone's ci_runs.
-# A sixth key, a substitute, one fewer, or another snapshot refuses. A row id cannot prove the order instead: ci_runs'
-# rowid is implicit, and VACUUM INTO can renumber it.
+# rowids are 1508 to 1530, after the base's 1 to 1311. The one bad reading is a deletion by the workspace between the
+# 12-18 install (16:16Z) and B (18:59Z). The 12-18 runs check's record excludes it:
+# - it lists the installed workspace's 1,311 ci_runs ids (the largest 50308137963), and none of the five is among them;
+# - first_counts requires B to hold exactly those ids (FIRST_CI_RUN_IDS, their fingerprint) and that number.
+# The operator's decision, about 23:05Z, after Codex and Fable reviewed the refusal independently: exempt exactly these
+# five keys, for this snapshot only. A sixth key, a substitute, one fewer, or another snapshot refuses. A row id cannot
+# prove the order instead: ci_runs' rowid is implicit, and VACUUM INTO can renumber it.
+# The fingerprint of those 1,311 ids: sha256 of the ids as decimal strings, sorted numerically, joined by "\n". It was
+# computed from the record (the runs check's hosted.json, 16:22:39Z; its snapshot and live outputs give the same),
+# never from B.
+FIRST_CI_RUN_IDS = "9516a097e0f94a08ce2f645480ad2073ec38b71fb8bbd64051bcc470f076c109"
 LATE_SNAPSHOT = "aded7da712aaf6872359a4274be19e9e8b1d7480143696a504669c55014bffd3"
 LATE_TABLE = "ci_runs"
 LATE_KEYS = frozenset({("kartrainc/kartra-ai", 50308544414), ("kartrainc/kartra-ai", 50309536025),
@@ -756,14 +761,17 @@ def hosted_writes(H, S, B, snapshot):
                                      (run_max,)))
                 missing = [k for k in missing if k in used]
             # LATE_KEYS: for its snapshot (the source copy's digest), exactly the pinned keys of LATE_TABLE are not
-            # counted. Any other set in that table, for that snapshot, refuses, and is also counted as usual.
+            # counted. Any other set in that table, for that snapshot, refuses, and is also counted as usual. That
+            # includes the empty set on purpose. Only precheck and sanitize call this, and once install has placed the
+            # clone, both refuse first, because the stage then holds state.json and before/.
             late = t == LATE_TABLE and snapshot == LATE_SNAPSHOT
-            if late and len(missing) == len(LATE_KEYS) and set(missing) == LATE_KEYS:
+            keys = {tuple(k) for k in missing}
+            if late and len(missing) == len(LATE_KEYS) and keys == LATE_KEYS:
                 cnt["old source row missing, pinned (collected later)"] += len(missing)
                 missing = []
             elif late:
                 bad.append(f"{t}: the old source rows missing are not exactly the {len(LATE_KEYS)} pinned for this "
-                           f"snapshot ({len(LATE_KEYS & set(missing))} pinned, {len(set(missing) - LATE_KEYS)} other)")
+                           f"snapshot ({len(LATE_KEYS & keys)} pinned, {len(keys - LATE_KEYS)} other)")
             cnt["old source row missing"] += len(missing)
         else:
             def multi(c, win=None, old=None):
@@ -839,10 +847,19 @@ def spend_writes(H, S):
 
 
 def first_counts(b):
-    """BASE still holds the previous refresh's counts as installed: nothing added or removed in the window."""
+    """BASE still holds the previous refresh's counts as installed, and exactly its ci_runs ids (FIRST_CI_RUN_IDS)."""
     got = {t: b.execute(f"select count(*) from {qi(t)}").fetchone()[0] for t in FIRST_COUNTS}
     got == FIRST_COUNTS or refuse(f"BASE counts {got} are not the first clone's {FIRST_COUNTS}")
+    # membership: B's ci_runs ids are exactly the first clone's (the rehearsal's CLONE_FIRST_COUNTS has no ci_runs)
+    "ci_runs" not in FIRST_COUNTS or ci_run_ids_digest(b) == FIRST_CI_RUN_IDS or refuse(
+        "BASE's ci_runs ids are not the first clone's (FIRST_CI_RUN_IDS)")
     return got
+
+
+def ci_run_ids_digest(c):
+    """FIRST_CI_RUN_IDS' fingerprint of a database's ci_runs ids."""
+    ids = sorted(int(r[0]) for r in c.execute("select ci_run_id from ci_runs"))
+    return hashlib.sha256("\n".join(str(i) for i in ids).encode()).hexdigest()
 
 
 def make_base(stage):

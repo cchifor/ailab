@@ -475,20 +475,30 @@ CI runs:
 - The workspace's `ci_runs` keys equal the base's (1,311).
 
 **The premise, corrected by both reviewers.** B is the hosted restore point at `BASE_TAKEN` (18:59Z), not the 15:20Z
-source snapshot. So the equal keys rule out a hosted deletion after B, but not one in 15:20Z to 18:59Z. The one bad
-reading would be that the copy brings back five rows the workspace deleted in that window.
+source snapshot. So the equal keys rule out a hosted deletion after B, but not one between the 12-18 install (16:16Z)
+and B. The one bad reading would be that the copy brings back five rows the workspace deleted in that interval.
 
 **The fix (one PR; Codex's (a) with Fable's (b)):**
 - (a) `LATE_KEYS`: the five `(repository, ci_run_id)` tuples are exempt, only in `ci_runs`, only for snapshot
   `aded7da7…`, and only when the missing set is exactly those five. A sixth key, a substitute, one fewer or another
-  digest refuses. Every hosted write, deletion and window write in `ci_runs` still refuses beside them, and so does an
-  ambiguous old row in any other table.
-- (b) `FIRST_COUNTS["ci_runs"] = 1311`, so `first_counts(B)` proves that B still holds the first clone's `ci_runs`.
+  digest refuses. Every hosted write, deletion and window write in `ci_runs` still refuses beside them. So does an
+  ambiguous old row in any other protected table: outside `HOSTED_OWNED_OK`, and outside `SOURCE_ONLY`, whose rows the
+  clone does not keep.
+- (b) `FIRST_COUNTS["ci_runs"] = 1311`, so `first_counts(B)` requires B to hold as many `ci_runs` rows as the first
+  clone did. A count proves cardinality only, not membership. So, after both review bots' findings on the PR,
+  `first_counts` also requires B's `ci_runs` ids to match `FIRST_CI_RUN_IDS`. That is the fingerprint of the 1,311
+  ids in the same record: sha256 of the decimal ids, sorted, one per line, `9516a097…`. A deletion offset by an
+  insertion now refuses too.
   - The count is from the 12-18 record, never from B: the 12-18 runs check (`runs-collect.py`, 16:22:39Z, the record's
-    "runs check 16:22:40Z OK"). It read the installed workspace after `postcheck` had matched every count to
-    sanitize's manifest.
+    "runs check 16:22:40Z OK"). It read the installed workspace after `postcheck` had matched its counts to sanitize's
+    manifest, for every table except `users` and `scheduler_state`.
   - That output, on the workstation, lists 1,311 `ci_runs` ids, the largest `50308137963`, and none of the five. The
-    snapshot of 12-18 and the live standalone had the same 1,311.
+    12-18 snapshot and the live standalone had the same 1,311. This record shows that the five were not in the first
+    clone. The fingerprint shows that B holds exactly the first clone's ids, so the workspace deleted none of them
+    before B.
+  - A read-only dry run before the merge used this PR's `clone.py` in the app's `web` container. It read the stage's
+    `staged.db` and `base.db`, with both digests verified, and the workspace. `first_counts(B)` passed, and
+    `check_writes` passed: `ci_runs: old source row missing, pinned (collected later) 5`, and nothing else refused.
 - **Rejected:** (c), deciding by row id. `ci_runs`' rowid is implicit, so `VACUUM INTO` can renumber it, and a rowid
   cannot show the order across two databases.
 - **The durable follow-up:** keep the previous installation's key manifest, its primary keys per table. A later
