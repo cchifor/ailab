@@ -328,5 +328,73 @@ class HypervisorRow(unittest.TestCase):
         self.assertEqual({p["gridPos"]["h"] for p in panels}, {8})
 
 
+REVIEWER_ROW = "PR Reviewers (packaged reviewer"
+
+
+def _row_panels(prefix):
+    """The panels under the row whose title starts with `prefix`, up to the next row."""
+    panels = DASH["panels"]
+    start = next(i for i, p in enumerate(panels) if p["type"] == "row" and p["title"].startswith(prefix))
+    out = []
+    for p in panels[start + 1:]:
+        if p["type"] == "row":
+            break
+        out.append(p)
+    return out
+
+
+class ReviewerRow(unittest.TestCase):
+    """The PR Reviewers row reads the packaged reviewer (2026-12-20 cutover), never the stopped reviewbot, whose
+    textfile stays on the nodes and kept the old panels reading "serving"."""
+
+    def test_no_panel_reads_the_stopped_reviewbot(self):
+        def walk(panels):  # a collapsed row carries its panels inside it
+            for p in panels:
+                yield p
+                yield from walk(p.get("panels", []))
+        for p in walk(DASH["panels"]):
+            for target in p.get("targets", []):
+                with self.subTest(p["title"]):
+                    self.assertNotIn("reviewbot_", target.get("expr", ""))
+                    self.assertNotIn('unit="reviewbot.service"', target.get("expr", ""))
+
+    def test_the_row_reads_the_packaged_reviewer_and_its_journal(self):
+        panels = _row_panels(REVIEWER_ROW)
+        titles = [p["title"] for p in panels]
+        for name in ("Claude · Status", "Claude · Router Seat", "Claude · Fable Share", "Codex · Status",
+                     "Codex · Router Seat", "Codex · Astra Share", "Reviews Posted", "Review Failures",
+                     "Merges", "Pending Reviews", "Coordination Issues", "Merge Holds by Reason"):
+            with self.subTest(name):
+                self.assertIn(name, titles)
+        for p in panels:
+            for target in p["targets"]:
+                with self.subTest(p["title"]):
+                    if p["type"] == "logs":
+                        self.assertTrue(target["expr"].startswith('{job="host-journal", unit="reviewer.service"}'))
+                    else:
+                        self.assertTrue("reviewer_" in target["expr"] or "dsh_codex_projection" in target["expr"])
+
+    def test_every_live_state_read_is_fresh_only(self):
+        # A stopped reviewer's textfile stays readable: a gauge read straight from it would freeze at its
+        # last value (the seat at "serving"). Range counts need no gate (increase over a frozen counter is 0).
+        live = ("Claude · Router Seat", "Codex · Router Seat", "Pending Reviews", "Oldest Pending",
+                "Running Review Age", "Discovery Age (worst repo)", "Discovery Failures", "Coordination Issues",
+                "Merge Holds by Reason", "Queue Age — oldest pending and running review",
+                "Router — seat and models, serving or parked")
+        panels = {p["title"]: p for p in _row_panels(REVIEWER_ROW)}
+        for name in live:
+            for target in panels[name]["targets"]:
+                with self.subTest(name):
+                    self.assertIn("and on (instance) (time() - reviewer_export_timestamp_seconds", target["expr"])
+                    self.assertIn('and on (instance) (reviewer_up{job="reviewer-node"} == 1)', target["expr"])
+
+    def test_status_reads_freshness_and_decides_every_absence(self):
+        for name in ("Claude · Status", "Codex · Status"):
+            e = next(p for p in DASH["panels"] if p["title"] == name)["targets"][0]["expr"]
+            with self.subTest(name):
+                self.assertIn("time() - reviewer_export_timestamp_seconds", e)
+                self.assertTrue(e.endswith("or on() vector(-1)"))
+
+
 if __name__ == "__main__":
     unittest.main()
