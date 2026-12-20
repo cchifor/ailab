@@ -772,6 +772,28 @@ fixtures `kubernetes/apps/infrastructure/monitoring/pve-storage-link-rules.test.
 `bash ansible/roles/pve_base/tests/test-storage-link-watch-converge-docker.sh`, which reproduces the signature on a
 veth pair with `tc netem`.
 
+## 14. Archive share `ailab-archive` (2026-12-20)
+
+The owner approved a dedicated NAS share for evidence archives and other write-once copies on 2026-12-20. Evidence
+does not go on `pve-nfs`, which holds the control-plane disks (§11).
+
+```bash
+bash scripts/qnap-archive-share.sh   # idempotent; SHARE / POOLID / SIZE override the defaults
+```
+
+- **What it creates.** A thin shared folder `ailab-archive` on `zpool1` (pool 1), with a 500 GiB quota, compression on
+  and dedup off. Guest access is denied.
+- **What it doesn't change.** No NFS or SMB export, no network setting, and no existing share. Nothing mounts the share.
+- **How copies arrive.** Over SSH as the ordinary `QNAP_SSH_USER`, which belongs to `administrators`, so the share's
+  default `0777` root is writable.
+- **How copies are verified.** On the NAS itself: `cd /share/ailab-archive/<dir> && sha256sum -c SHA256SUMS`. A
+  workstation-side check would read the copy through the workstation's own RAM.
+- **The restart guard.** The script records the `[nfsd]` kernel threads before and after, and exits 3 if they
+  changed. An NFS server restart stalls all three etcd members at once (§11), so check `talosctl etcd status` straight
+  away. It prints a note when it sees no threads, because the guard is blind then.
+- **Layout.** `/share/ailab-archive/evidence/<name>-<yyyymmdd>/`, one directory per evidence set, each with its own
+  `SHA256SUMS`.
+
 ## Open items this audit did NOT close
 
 | Gap | Why it is still open |
