@@ -287,8 +287,9 @@ Verdict: **APPROVE WITH FIXES**: six fixes and three notes. All were addressed i
   - The two newer backups (`…T181134Z`, `…T193404Z`) no longer hold it.
   - Five rotate, and each new backup (a roll, or the daily one at about 02:05Z) prunes the oldest. So `…T162809Z`
     survives two more backups, and the third prunes it. By then the two older ones are gone too.
-  - Without a standalone roll, that third backup is the daily one on 12-23 at about 02:05Z: the copy's `scan` must run
-    before it.
+  - ~~Without a standalone roll, that third backup is the daily one on 12-23 at about 02:05Z.~~ The standalone's
+    20:55Z roll was the first of them, so the deadline is now about 02:05Z on 12-22 (see the 21:40Z update below).
+    The copy's `scan` must run before it.
 - **The builds.** `6d07f0db` adds two specpulse PRs to `73d75774`. Neither adds a migration or a settings field.
   - #153, router discovery: `agent/router_seat.py`, `providers/`, `web/model_accounts.py`.
   - #154: at start, the hosted provision worker now requires the create-realm grant and an admin read that answers 200
@@ -298,7 +299,8 @@ Verdict: **APPROVE WITH FIXES**: six fixes and three notes. All were addressed i
 
 ### What changes
 
-1. **The hosted release to `6d07f0db`.** This is "Risks left", item 3: the release takes the standalone's newest build,
+1. **The hosted release to `6d07f0db`** (now `16e7e3c0`: see the 21:40Z update below). This is "Risks left", item 3:
+   the release takes the standalone's newest build,
    and the tooling's pin follows it.
    - `run.sh` requires both pods on `podcheck.py`'s one `WANT`: `one_pod` checks the source pod too. So with the hosted
      on `73d75774`, `check` refuses at the source.
@@ -364,7 +366,7 @@ Verdict: **APPROVE WITH FIXES**: six fixes and three notes. All were addressed i
      the gate would refuse anyway.
 4. The refresh with a new STAMP, as in Order step 6 above:
    - `snapshot` only from 03:00Z to 22:59Z;
-   - `scan` before the standalone's third new backup (12-23 about 02:05Z without a roll; see Facts);
+   - `scan` before about 02:05Z on 12-22 (see Facts and the 21:40Z update);
    - no standalone roll from `snapshot` until the copy is removed;
    - after the scale-up, the sustained readiness check again: 2/2 for 2 minutes, with no `provision` restart;
    - `runs-compare.py` with `LAST=32`, after `postcheck` and before `cleanup`.
@@ -426,3 +428,28 @@ Verdict: **APPROVE WITH FIXES**, with five fixes and one note. All were addresse
 | 4 | Safety depends on the hosted schedule staying paused; sanitize carries any cron | `target_state` refuses a non-empty carried cron (precheck, sanitize, install); `postcheck` checks it again, and checks the queue and that no other job is open |
 | 5 | Re-check that nothing has written the workspace, provisioning, and the new worker's prerequisites before the release; readiness after the scale-up | Added to the release step and to the order |
 | 6 | Note: `…T162809Z` survives two more backups, not three; forbid `SCAN_PRIOR=none`; a further re-key needs its key covered | Corrected; all three in the `SCAN_PRIOR` item |
+
+### Update 21:40Z: the standalone rolled to `16e7e3c0`; the operator's go
+
+- **The roll.** At 20:55:27Z the standalone rolled to `16e7e3c0` (ailab `4bdd0099f`; specpulse `1abd7ac5`, #155,
+  publish run 200209).
+  - #155 changes the Quality UI and `quality/iterations.py`: no migration and no hosted code. The schema stays at 0030.
+  - At 21:34:25Z, read-only with the merged `clone.py`: `gate live` QUIET with 1349 kept, and `expect live` OK (runs 1
+    to 32, the pinned queue, no other open job). The open jobs are unchanged: 1,237 + 112 `queued`, none touched
+    since 12:34:42Z.
+- **The pin and the release target** move to `16e7e3c0` (`podcheck.py`, `helper.yaml`), replacing `6d07f0db` above.
+  The hosted release goes from `73d75774` to `16e7e3c0` and carries #153, #154 and #155.
+- **The backups.** The roll's startup backup `…T210047Z` pruned `…T020955Z`. Now `…T133811Z` and `…T162809Z` hold the
+  dropped account.
+  - The next backup (the daily one at about 02:05Z on 12-21) prunes `…T133811Z`. The one after (about 02:05Z on 12-22,
+    or any roll before it) prunes `…T162809Z`.
+  - So `scan` must run before about 02:05Z on 12-22, and before any second new backup.
+- **The operator's go (21:3xZ):**
+  - pin first;
+  - read-only checks against `16e7e3c0`, including the provision worker's Keycloak access;
+  - the hosted release following its runbook, **with the pre-release restore point first**;
+  - then the copy, if at least 15 minutes of the snapshot window are left after all that, else from 03:00Z.
+  - If the standalone rolls again before the copy: stop and report. The pin check stays fail-closed.
+- **The restore point needs room.** At 30Gi it would leave `check` a margin of 0.34 GiB (Free space, above). So this
+  PR also grows `customers` from 30Gi to 40Gi, online, as #2545 did. That leaves about 10 GiB of margin.
+- **Free space on the source** after the roll: 12,806,283,264 B. `snapshot` needs 4.05 GiB.
