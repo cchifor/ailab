@@ -1259,6 +1259,12 @@ class OwnerDecision(unittest.TestCase):
         self.assertIn("not offline", self.refused(busy, name="laptop", decision=every))
         for kw in ({"revision": 5}, {"last_seen": "2026-12-17T07:58:01.000Z"}, {"name": "other"}):
             self.refused(FakeFleet(hosts=[h], agents=[]), **{"name": "laptop", "decision": every, **kw})
+        # a dev-worker under an id that is not pinned: refused by name, under every decision
+        for dec in (None, DECISION, every):
+            for f2 in (FakeFleet(hosts=[dict(h, name="dev-worker-5")], agents=[]),
+                       FakeFleet(hosts=[h], agents=[agent(updated_at=RECENT_SEEN, worker_name="dev-worker-2")])):
+                name = f2.hosts[0]["name"]
+                self.assertIn("dev-worker", self.refused(f2, name=name, decision=dec))
         pending = dict(h, access_state="pending")
         self.refused(FakeFleet(hosts=[pending], agents=[]), name="laptop", decision=every)
         self.refused(FakeFleet(hosts=[h], agents=[], sessions=[{"id": "s", "connector_id": HOST, "state": "open"}]),

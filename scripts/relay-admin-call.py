@@ -552,6 +552,8 @@ DEV_WORKER_HOSTS = {
     "47405392-9848-4bb8-bc4d-974a589fd2d9": "dev-worker-3",
     "a7366b7a-5876-4f42-a6e2-ef98672e2661": "dev-worker-4",
 }
+DEV_WORKER_NAME = re.compile(r"^dev-worker", re.IGNORECASE)  # a second, never-lifted check: a dev-worker host that
+# re-enrolled under another id still carries the name (host name, or an agent's worker_name)
 # The owner's researcher agents and their hosts: refused unless --owner-decision names a decision that covers
 # them. Pinned by host id AND by worker id, and refused by a researcher worker name too.
 RESEARCHER_HOSTS = {
@@ -684,6 +686,11 @@ def host_refusal(h: dict | None, agents: list[dict], name: str, revision: int, l
     hid = h["id"]
     if hid in DEV_WORKER_HOSTS:
         return f"the host is protected ({DEV_WORKER_HOSTS[hid]})"
+    if isinstance(h.get("name"), str) and DEV_WORKER_NAME.match(h["name"]):
+        return f"the host is named like a dev-worker ({_show(h['name'])}): protected under any id"
+    if any(isinstance(a.get("worker_name"), str) and DEV_WORKER_NAME.match(a["worker_name"])
+           for a in agents if a["connector_id"] == hid):
+        return "an agent on the host belongs to a dev-worker: protected under any id"
     if hid in RESEARCHER_HOSTS and decision is None:
         return f"the host is protected ({RESEARCHER_HOSTS[hid]}): the owner's call (--owner-decision)"
     mine = [a for a in agents if a["connector_id"] == hid]

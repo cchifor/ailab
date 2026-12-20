@@ -1188,7 +1188,8 @@ read including the read-back: not an object, no unique lowercase UUID id, a host
 sending nothing, when the host:
 
 - is one of the four dev-worker connectors (`DEV_WORKER_HOSTS`; dev-worker-1's is also the canary holder's
-  host), whatever else is passed;
+  host), or, under any id, is named `dev-worker...` or carries an agent whose `worker_name` is (`DEV_WORKER_NAME`:
+  a dev-worker that enrolled again), whatever else is passed;
 - without `--owner-decision`: is a host of the owner's researcher agents (`RESEARCHER_HOSTS`), names a
   `PROTECTED_WORKERS` worker in `metadata.workerId` (compared in lower case), or has an agent whose
   `worker_name` starts with `researcher`;
@@ -1200,7 +1201,8 @@ sending nothing, when the host:
 - is a live `pending` request (only `approved`, `blocked` or `expired` hosts are deleted);
 - shows activity in the last 7 days: its `last_seen` (or, never seen, `created_at`), a `requested_at` or
   `decided_at`, or any agent's `updated_at`. Each must be ISO 8601 text with a zone, or the tool refuses.
-  Only `--owner-decision` changes this, and only for a host that provably cannot come back (below);
+  Only `--owner-decision` changes this: `2026-12-20-fleet-cleanup` only for a host that provably cannot come
+  back, `2026-12-20-owner-remove-all-but-dev-workers` for any host (below);
 - is named by a launch profile revision (any), a Router credential binding not yet `revoked`, a Router
   credential consumer that is not `released` or `blocked` (a consumer state outside the hub's three refuses
   anywhere in the list), a holder session not `closed`, or a holder observation (`/api/agent-profiles`,
@@ -1231,8 +1233,12 @@ dev-worker one). A host with activity in the last 7 days may then go only when t
 
 A decision with `anyActivity` (`2026-12-20-owner-remove-all-but-dev-workers`, the owner's order of about
 15:23Z: "remove everything excepting the dev workers") drops the 7-day rule and the ended-environment evidence
-altogether: the dev-worker protection, the pins, the offline host and agents, the access state, the
-dependency checks, the re-read and the other-hosts diff remain.
+altogether, and the revoked-and-blocked requirement with them: an `approved`, recently seen host that is
+offline goes too. What remains: the dev-worker protection (by id and by name), the pins, the offline host and
+agents, the access-state check (`approved`, `blocked` or `expired`; a `pending` request refuses), the
+dependency checks, the re-read and the other-hosts diff. The reconnect race below then reaches recently active
+approved hosts: list only hosts whose machines are known gone, and check the batch list for any that is
+`approved`.
 
 The worker view is read after the dependency lists, and the host and its agents (every host field the guards
 use, the whole metadata, each agent's id, status, worker and update time) must be identical in the first and
@@ -1256,8 +1262,9 @@ whose `last_seen` is still the reviewed value at that read. A blocked or revoked
 all, so the race only concerns an `approved` host; for one, confirm that its machine is gone. For a recent
 Relay environment's host under an owner decision, the worker view is read before that last read, so a worker
 or environment that changed in between would go unseen; only a conditional delete on Relay's side could close
-that. The guards confine it to a host that is revoked and blocked, whose own environment had ended, and whose
-host row and agents did not change across the checks.
+that. Under `2026-12-20-fleet-cleanup` the guards confine it to a host that is revoked and blocked, whose own
+environment had ended, and whose host row and agents did not change across the checks; under `anyActivity`
+nothing confines it beyond the offline reads and the unchanged host row and agents.
 
 **Batch mode.** For a reviewed list, `batch-delete-hosts` runs one `call delete-host` per item, in order:
 
