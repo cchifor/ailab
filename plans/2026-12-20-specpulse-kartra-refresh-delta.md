@@ -453,3 +453,60 @@ Verdict: **APPROVE WITH FIXES**, with five fixes and one note. All were addresse
 - **The restore point needs room.** At 30Gi it would leave `check` a margin of 0.34 GiB (Free space, above). So this
   PR also grows `customers` from 30Gi to 40Gi, online, as #2545 did. That leaves about 10 GiB of margin.
 - **Free space on the source** after the roll: 12,806,283,264 B. `snapshot` needs 4.05 GiB.
+
+### Update 23:05Z: `precheck` refused on five `ci_runs` rows; the operator's fix
+
+**What ran.** Steps 1 to 3 of the go were done and verified by 22:35Z:
+- #2570, the pin and `customers` at 40Gi;
+- the read-only checks;
+- #2571, the release to `16e7e3c0`, with the restore point `/data/.pre-roll-20261220-16e7e3c0` taken first.
+
+The copy then ran with STAMP `20261220T223600Z`:
+- `check`;
+- `snapshot`: `aded7da7…`, run 32's state;
+- `scan`, with the prior backup `…T162809Z`;
+- `transfer`: digest equal, and the source's temporary copy removed.
+
+**The refusal.** `precheck` refused at 22:58:03Z with `ci_runs: old source row missing 5`. The five are kartrainc/kartra-ai
+CI runs:
+- GitHub created them on 12-18 from 13:48Z to 14:46Z, and they finished before the 12-18 snapshot (15:20Z).
+- In this snapshot their rowids are 1508 to 1530. The base's rows are 1 to 1311, and the 227 rows the base lacks are
+  1312 to 1538.
+- The workspace's `ci_runs` keys equal the base's (1,311).
+
+**The premise, corrected by both reviewers.** B is the hosted restore point at `BASE_TAKEN` (18:59Z), not the 15:20Z
+source snapshot. So the equal keys rule out a hosted deletion after B, but not one between the 12-18 install (16:16Z)
+and B. The one bad reading would be that the copy brings back five rows the workspace deleted in that interval.
+
+**The fix (one PR; Codex's (a) with Fable's (b)):**
+- (a) `LATE_KEYS`: the five `(repository, ci_run_id)` tuples are exempt, only in `ci_runs`, only for snapshot
+  `aded7da7…`, and only when the missing set is exactly those five. A sixth key, a substitute, one fewer or another
+  digest refuses. Every hosted write, deletion and window write in `ci_runs` still refuses beside them. So does an
+  ambiguous old row in any other protected table: outside `HOSTED_OWNED_OK`, and outside `SOURCE_ONLY`, whose rows the
+  clone does not keep.
+- (b) `FIRST_COUNTS["ci_runs"] = 1311`, so `first_counts(B)` requires B to hold as many `ci_runs` rows as the first
+  clone did. A count proves cardinality only, not membership. So, after both review bots' findings on the PR,
+  `first_counts` also requires B's `ci_runs` ids to match `FIRST_CI_RUN_IDS`. That is the fingerprint of the 1,311
+  ids in the same record: sha256 of the decimal ids, sorted, one per line, `9516a097…`. A deletion offset by an
+  insertion now refuses too.
+  - The count is from the 12-18 record, never from B: the 12-18 runs check (`runs-collect.py`, 16:22:39Z, the record's
+    "runs check 16:22:40Z OK"). It read the installed workspace after `postcheck` had matched its counts to sanitize's
+    manifest, for every table except `users` and `scheduler_state`.
+  - That output, on the workstation, lists 1,311 `ci_runs` ids, the largest `50308137963`, and none of the five. The
+    12-18 snapshot and the live standalone had the same 1,311. This record shows that the five were not in the first
+    clone. The fingerprint shows that B holds exactly the first clone's ids, so the workspace deleted none of them
+    before B.
+  - A read-only dry run before the merge used this PR's `clone.py` in the app's `web` container. It read the stage's
+    `staged.db` and `base.db`, with both digests verified, and the workspace. `first_counts(B)` passed, and
+    `check_writes` passed: `ci_runs: old source row missing, pinned (collected later) 5`, and nothing else refused.
+- **Rejected:** (c), deciding by row id. `ci_runs`' rowid is implicit, so `VACUUM INTO` can renumber it, and a rowid
+  cannot show the order across two databases.
+- **The durable follow-up:** keep the previous installation's key manifest, its primary keys per table. A later
+  refresh can then decide on earlier membership directly, without the timestamp heuristic.
+
+**Resume.**
+1. A read-only re-check that the standalone has not changed since the 22:41Z snapshot.
+2. `precheck` again with the same STAMP; the staged copy and the scan are still valid.
+3. `pre-down`; then the scale-down #2575 by owner merge; then the window steps.
+4. The scale-up, by owner merge after `helper-down`.
+5. `wait-up`, the readiness check, `postcheck`, the runs check (`LAST=32`) and `cleanup`.
