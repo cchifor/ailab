@@ -105,7 +105,8 @@ check_role af-app-router-relay-keys router-relay-keys-eso llm-router
 check_token_role
 no_documents
 [ "$(accessors)" = "$before_tokens" ] || fail "the Job minted a token"
-if bao policy list | grep -q '^relay-router-reader'; then fail "the Job wrote a retired reader policy"; fi
+policies="$(bao policy list)" || fail "cannot list policies"
+if echo "$policies" | grep -q '^relay-router-reader'; then fail "the Job wrote a retired reader policy"; fi
 echo "1: first run -> three policies, two k8s-auth roles, token role, no KV document, no token, no reader"
 
 # 2. operator-written documents survive a run untouched

@@ -492,16 +492,18 @@ profiles, receipts and native history on any failure.
 
 ## Renderer staging (operator)
 
-**The dedicated reader is retired (2026-12-20)**, with the canary holder: its policy and AppRole are removed from
-the provision Job and deleted in OpenBao, and `relay_router_credentials.dev-worker-1` is removed from SOPS
-([relay-router-workers.md](../relay-router-workers.md)). The rest of this section is the historical record.
+**The dedicated reader is being retired (2026-12-20)** with the canary holder. Done in git: its policy and AppRole
+are removed from the provision Job, and `relay_router_credentials.dev-worker-1` from SOPS. Pending, by hand: its
+SecretIDs, tokens, role and policy are destroyed, revoked and deleted in OpenBao, in the order in
+[relay-router-workers.md](../relay-router-workers.md); the holder retirement's records state the verified result.
+The rest of this section is the historical record.
 
 The dedicated reader was live: policy and AppRole `relay-router-reader-dev-worker-1` (ailab #1988, created by
 the provision Job 2026-11-24 17:23Z). Its SecretID was issued 2026-11-25 09:17:28Z inside `openbao-0` (the
 breakglass token on stdin, nothing in argv) and piped straight into `ansible/secrets/relay-router.sops.yaml`
 (`relay_router_credentials.dev-worker-1`, both leaves `ENC[`, decrypt round-trip checked). Accessor
-`2600514a-4ab8-b2d7-f3e0-c5d0eb73ae6f`, TTL 720h: it **expires 2026-12-25 09:17Z**. Issue a replacement
-before then. A reboot or auth-service restart after expiry cannot log in. Verified at issue with a token from
+`2600514a-4ab8-b2d7-f3e0-c5d0eb73ae6f`, TTL 720h: it **expires 2026-12-25 09:17Z**. Never issue a replacement:
+the reader is retired. Verified at issue with a token from
 that login, `bao token capabilities` only: `read` on its own host's escrow data; `deny` on another host,
 another tenant, metadata, list, destroy, the signer and trust documents and the escrow token role. The token
 was periodic 72h with `default` + the reader policy, and was revoked afterwards.

@@ -88,19 +88,18 @@ management identity or the legacy host-wide reader AppRole. Bootstrap access rem
 model-facing tool interface. Scope/capabilities must be checked using the resulting reader token,
 including negative reads across tenant/host, KV list/write/delete/destroy denials.
 
-**This estate's reader for dev-worker-1 is RETIRED (2026-12-20).** It served the Pi inference canary
-([relay-pi-canary-holder.md](relay-pi-canary-holder.md)), and was retired with the canary holder. It was policy and
-AppRole role `relay-router-reader-dev-worker-1`, read on
+**This estate's reader for dev-worker-1 is being retired (2026-12-20)** with the Pi inference canary holder it
+served ([relay-pi-canary-holder.md](relay-pi-canary-holder.md)). It is policy and AppRole role
+`relay-router-reader-dev-worker-1`, read on
 `af/data/relay-router/escrow/00000000-0000-4000-8000-000000000001/b3b1be1a-275c-4a2e-b515-428b39c43171/*` only, with
-a 72h periodic service token (policy plus `default`) and SecretIDs bounded to 720h. The retirement runs in this
-order (the holder retirement procedure, Phase 5 step 6): first one change removes both from
-`kubernetes/apps/infrastructure/security/openbao/relay-router-provision-job.yaml` and removes
-`relay_router_credentials.dev-worker-1` from the SOPS file, so no later Job run re-creates them. Then dev-worker-1's
-`relay-router-auth.service` is stopped and disabled, and its identity files are deleted. Last, in OpenBao, every
-SecretID of the role is destroyed, every token carrying its role name is revoked by accessor, and the role and the
-policy are deleted. The holder retirement records the result. No other reader is provisioned. A new one follows the
-same pattern: add its policy and AppRole role (`relay-router-reader-<host>`) to that Job, and the operator issues a
-SecretID after the Job has run:
+a 72h periodic service token (policy plus `default`) and SecretIDs bounded to 720h. Done in git: both are removed
+from `kubernetes/apps/infrastructure/security/openbao/relay-router-provision-job.yaml`, and
+`relay_router_credentials.dev-worker-1` from the SOPS file, so no later Job run re-creates them. Pending, by hand
+after that change is applied (the holder retirement procedure, Phase 5 step 6): stopping dev-worker-1's
+`relay-router-auth.service` and deleting its identity files, then the OpenBao deletions in the order of the Retire
+item below. The holder retirement's records state the verified result. A new reader follows the same pattern: add
+its policy and AppRole role (`relay-router-reader-<host>`) to that Job, and the operator issues a SecretID after the
+Job has run:
 
 - `role_id` from `auth/approle/role/<role>/role-id`, and the SecretID from
   `bao write -f -field=secret_id auth/approle/role/<role>/secret-id`. Both are piped
@@ -110,8 +109,12 @@ SecretID after the Job has run:
   verification token.
 - Write the SecretID's expiry (issue time + 720h) into the canary's release record, and issue a replacement
   before it. A reboot or an auth-service restart after the expiry cannot log in again.
-- Retire: revoke the reader's tokens by accessor and destroy its SecretIDs, then remove the policy and role from
-  the Job and delete both in OpenBao, in the same change. Reverting the Job alone deletes nothing.
+- Retire, in this order: (1) remove the policy and role from the Job and the pair from SOPS, merge, and confirm
+  that Flux applied the ConfigMap and that no Job pod still runs the old script; (2) stop the worker's
+  `relay-router-auth.service` and delete its identity files; (3) in OpenBao, destroy every SecretID of the role,
+  revoke every token whose `meta.role_name` is the role (by accessor), then delete the role and the policy;
+  (4) verify all three are gone. Removing them from the Job alone deletes nothing, and deleting them in OpenBao
+  first lets the next Job run re-create them.
 
 Store the resulting identity in a separate SOPS file selected by `relay_router_secrets_file`:
 

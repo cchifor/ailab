@@ -40,7 +40,7 @@ class RendererStaging(unittest.TestCase):
         self.assertEqual(doc["sops"]["encrypted_regex"], "^(relay_router_credentials|role_id|secret_id)$")
         creds = doc["relay_router_credentials"]
         self.assertIsInstance(creds, dict)
-        # dev-worker-1's reader was retired on 2026-12-20 (its AppRole and policy deleted in OpenBao).
+        # dev-worker-1's reader is retired (2026-12-20): its pair stays out of SOPS (relay-router-workers.md).
         self.assertNotIn("dev-worker-1", creds)
         # Every host present (the next per-host pair is covered without editing this test).
         for host, pair in creds.items():
