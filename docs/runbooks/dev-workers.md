@@ -1157,8 +1157,10 @@ jq '.prs[] | select(.hidden_drafts > 0 or (.pending | length) > 0)' "$freeze"
 
 Reconcile every addition, disappearance and changed field against **50 open / 3
 prospective** (repository-template #35 ready, ailab #2519 and #2520 pending CI).
-Old snapshots lack the full ledger. Use the new JSON plus both authenticated
-histories. Verify every head, base, label, rename, bot ID, marker, approval,
+Old snapshots lack the full ledger. The new JSON records each CI context and
+its state in `ci_by_context`. Compare this field between new snapshots even
+when the count and aggregate stay the same. Use both authenticated histories
+to verify every head, base, label, rename, bot ID, marker, approval,
 objection, guard, grant, independent owner consent, CI context and protection
 count. The candidate screen assumes two official approvals and cannot prove
 snapshot bindings or server protection. Review excluded PRs too. A positive

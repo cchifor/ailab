@@ -54,6 +54,41 @@ def pages(path, limit, **query):
     raise ValueError(f"excessive pagination at {path}")
 
 
+def combined_status(path, limit):
+    contexts = {}
+    for page in range(1, 2001):
+        body, headers = get(path, page=page, limit=limit)
+        count = body.get("total_count")
+        state = body.get("state")
+        if page == 1:
+            total, aggregate = count, state
+        if (type(count) is not int or count < 0 or count != total
+                or int(headers.get("x-total-count", count)) != count
+                or not isinstance(state, str) or not state or state != aggregate):
+            raise ValueError(f"missing or inconsistent combined status at {path}")
+        batch = body["statuses"]
+        if batch is None and total == 0:
+            batch = []
+        if not isinstance(batch, list) or len(batch) != min(limit, total - len(contexts)):
+            raise ValueError(f"incomplete status pagination at {path}")
+        for item in batch:
+            context = item.get("context")
+            value = item.get("status", item.get("state"))
+            if (not isinstance(context, str) or not context or context in contexts
+                    or not isinstance(value, str) or not value):
+                raise ValueError(f"invalid or duplicate CI context at {path}")
+            contexts[context] = value
+        if len(contexts) == total:
+            # A full first page can carry a page-local total_count. Without
+            # an independent total, verify there is no uncounted next page.
+            if page == 1 and total == limit and headers.get("x-total-count") is None:
+                extra, _ = get(path, page=2, limit=limit)
+                if extra["statuses"] not in (None, []) or extra.get("total_count") not in (0, total):
+                    raise ValueError(f"status count mismatch at {path}")
+            return aggregate, dict(sorted(contexts.items()))
+    raise ValueError(f"excessive status pagination at {path}")
+
+
 def review(raw):
     state = raw["state"]
     if state == "REQUEST_REVIEW" and raw.get("team") and not raw["user"]:
@@ -92,7 +127,7 @@ def ledger(repo, pr, limit, policy):
     root = f"/repos/{repo}/pulls/{number}"
     files, _ = pages(root + "/files", limit)
     paths = sorted({f[k] for f in files for k in ("filename", "previous_filename") if f.get(k)})
-    status, _ = get(f"/repos/{repo}/commits/{head}/status")
+    ci, contexts = combined_status(f"/repos/{repo}/commits/{head}/status", limit)
     raw, total = pages(root + "/reviews", limit)
     reviews = sorted(map(review, raw), key=lambda r: (r["submitted"] or "", r["id"]))
     author = pr["user"]["login"].lower()
@@ -133,10 +168,10 @@ def ledger(repo, pr, limit, policy):
               "guard": guarded and author in policy["unattended_authors"],
               "consent": (owner_paths or "owner-approval" in labels) and not consent,
               "objection": objections, "approvals": len(official) < 2, "verdicts": not clean,
-              "CI": status["state"] not in ("success", "pending")}
+              "CI": ci not in ("success", "pending")}
     return dict(repo=repo, number=number, title=pr["title"], author=author, head=head,
                 base=base, base_sha=pr["base"]["sha"], draft=pr.get("draft", False), labels=labels,
-                mergeable=pr["mergeable"], ci=status["state"], ci_contexts=len(status["statuses"] or []),
+                mergeable=pr["mergeable"], ci=ci, ci_contexts=len(contexts), ci_by_context=contexts,
                 files=len(paths), paths=paths, guarded=guarded, owner_paths=owner_paths, bots=bots,
                 updated=pr["updated_at"], reviews=reviews, raw_reviews=total, hidden_drafts=hidden,
                 pending=pending, official=official, objections=objections,
