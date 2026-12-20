@@ -23,6 +23,13 @@ Owner decisions (2026-11-26, operator session):
 | Data | PVC `specpulse-data`, 35Gi, `qnap-iscsi` (RWO, Retain). It holds the database, clones and `/data/backups`. Velero file-system backup runs daily; the pod's pre-backup hook writes an app-consistent copy first. |
 
 ## Update to a new specpulse release
+
+Before replacing the pod, check `kubectl -n specpulse get pvc specpulse-data` and
+`kubectl -n specpulse exec deploy/specpulse -c specpulse -- df -h /data`. After an expansion, wait
+for the bound capacity and filesystem to grow. Allow space for a full checked copy before pruning
+and another after rotation for rollback. When reverting an image pin, keep the 35Gi request.
+Kubernetes cannot shrink this volume.
+
 1. specpulse merges to `main`. Run `publish.yml` (workflow_dispatch on `main`) and note the run and the commit.
 2. Resolve the digest from the registry, not from logs (accept every manifest type, so the digest is the one kubelet pulls):
    `curl -sI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' https://registry.chifor.me/v2/specpulse/specpulse/manifests/sha-<commit> | grep -i docker-content-digest`.

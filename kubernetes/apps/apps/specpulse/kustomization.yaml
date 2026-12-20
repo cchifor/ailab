@@ -449,6 +449,11 @@ patches:
   # Block storage for the SQLite database: Trident iSCSI, ReadWriteOnce, Retain, honours fsGroup.
   # Size 35Gi (owner decision 2026-12-20). Leave room for another checked startup or
   # rollback backup after rotating five full copies. Keep this size when reverting an image.
+  # Before the #154 rollout the DB occupied 3.051 GiB, clones 0.601 GiB and /data/backups
+  # 16.141 GiB (14.064 GiB in five rotating copies plus 2.077 GiB in other files).
+  # With 3.649 GiB free, one startup copy fits. Rotating out the oldest 2.341 GiB
+  # leaves about 2.94 GiB free, 0.111 GiB short of a second copy for rollback.
+  # The extra 10 GiB also covers growth as all five copies reach the current DB size.
   # At the previous expansion to 25Gi (2026-12-18), the next checked backup exceeded
   # the remaining free space. Expanding before rollout preserved the existing copies.
   # The database grew to 2.08 GiB with only 1.81 GiB free. Retention worked as configured: five rotating
