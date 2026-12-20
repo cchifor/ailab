@@ -36,6 +36,7 @@ TEMPLATE = os.path.join(PRESETS, "repository-template-settings.ops")
 REVIEWER = os.path.join(PRESETS, "reviewer-onboard.ops")
 REVIEWER_CHECK = os.path.join(PRESETS, "reviewer-onboard-check.ops")
 WB_OUTDATED = os.path.join(PRESETS, "workbricks-main-allow-outdated.ops")
+RELEASE_READ = os.path.join(PRESETS, "reviewer-release-read.ops")
 # The bots-only `main` rule, as read from the live protected_branch rows of cchifor/workbricks-apps and cchifor/relay on
 # 2026-11-25 (identical but for relay's status context): reviewer-claude=47, reviewer-codex=48, chifor=3.
 REVIEWER_PROTECTION = {
@@ -439,6 +440,12 @@ class GiteaOwnerOpTest(unittest.TestCase):
             (WB_OUTDATED, [], "owner-op-workbricks-main-allow-outdated",
              ["1. PATCH /repos/cchifor/workbricks/branch_protections/main  body workbricks-main-allow-outdated.json "
               "{block_on_outdated_branch}  expect 200"]),
+            # Read on one repository, and nothing else: no --var can point it at another repository.
+            (RELEASE_READ, [], "owner-op-reviewer-release-read",
+             ["1. PUT /repos/cchifor/reviewer/collaborators/reviewer-claude  body "
+              "reviewer-release-read-collaborator.json {permission}  expect 204",
+              "2. PUT /repos/cchifor/reviewer/collaborators/reviewer-codex  body "
+              "reviewer-release-read-collaborator.json {permission}  expect 204"]),
         )
         for ops, args, name, lines in cases:
             with self.subTest(ops=os.path.basename(ops)):
@@ -458,7 +465,8 @@ class GiteaOwnerOpTest(unittest.TestCase):
                      "reviewer-onboard.ops", "reviewer-onboard-collaborator.json",
                      "reviewer-onboard-protection.json", "reviewer-onboard-check.ops",
                      "reviewer-onboard-protection-check.json", "required-contexts-home.txt",
-                     "workbricks-main-allow-outdated.ops", "workbricks-main-allow-outdated.json"):
+                     "workbricks-main-allow-outdated.ops", "workbricks-main-allow-outdated.json",
+                     "reviewer-release-read.ops", "reviewer-release-read-collaborator.json"):
             with open(os.path.join(PRESETS, name), "rb") as f:
                 self.assertNotIn(b"\r", f.read(), name)
         # ONE field: a partial PATCH keeps every other setting of the rule.
@@ -466,6 +474,8 @@ class GiteaOwnerOpTest(unittest.TestCase):
             body = json.load(f)
         self.assertEqual(list(body), ["block_on_outdated_branch"])
         self.assertIs(body["block_on_outdated_branch"], False)  # the JSON boolean, not 0
+        with open(os.path.join(PRESETS, "reviewer-release-read-collaborator.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"permission": "read"})
         with open(os.path.join(PRESETS, "repository-template-settings.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f), TEMPLATE_SETTINGS)
         with open(os.path.join(PRESETS, "renovate-onboard-collaborator.json"), encoding="utf-8") as f:
