@@ -292,6 +292,11 @@ not qualify this route. Readback: `GET /v1/routes` with the worker's key lists
 
 ### Historical Pi canary route creation (holder retired 2026-12-20)
 
+**Still live:** `canary-pi-qwen` serves the Kubernetes Pi workers. Its read-back below (access exactly
+`["local"]`, one enabled deployment on `lan-192.168.0.28-18020` / `qwen3.8-27b`, `fallbackAliases` `[]`,
+`maxAttempts` 1, and the account's access `local`) remains a requirement before every Router restart for as long as
+`local` is in the trust ceiling. The `canary-pi-codex` and `canary-pi-claude` parts are historical.
+
 The trust ceiling's `subscription` and `local` access is safe only because each canary route admits
 exactly one access kind through exactly one target ("Router trust mapping" above). Both routes are
 created through the same `GET`/`PUT /admin/v1/config` edit (the body keeps `revision`, and

@@ -4,7 +4,7 @@
 `holder.observation.retired` action; its holder and control-plane units were stopped, disabled and archived.
 Evidence: `/share/ailab-archive/evidence/dw1-holder-retire-20261219/`.
 See the [retirement record](../relay-control-monitoring.md#dev-worker-1-canary-holder-retired-2026-12-20)
-for verification placeholders and deferred cleanup. The procedures below are historical; their observer/driver
+for the verification results and deferred cleanup. The procedures below are historical; their observer/driver
 holder pins remain required by existing validators and tests and do not authorize a new canary run.
 
 **Historical continuation: automated acceptance against hub v0.14.1.**

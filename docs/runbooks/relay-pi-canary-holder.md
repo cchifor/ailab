@@ -4,7 +4,7 @@
 `holder.observation.retired`; the holder and control-plane units were stopped, disabled and archived.
 Evidence: `/share/ailab-archive/evidence/dw1-holder-retire-20261219/`.
 The [retirement record](relay-control-monitoring.md#dev-worker-1-canary-holder-retired-2026-12-20)
-tracks verification placeholders and deferred cleanup. The bootstrap instructions below are historical.
+records the verification results and deferred cleanup. The bootstrap instructions below are historical.
 
 The operator assigned connector `b3b1be1a-275c-4a2e-b515-428b39c43171`
 on `dev-worker-1` (execution user `c4`) for the inference-session canary.
