@@ -11,13 +11,17 @@
                                      # (automated phase A) also needs the preserved predecessor report
     python scripts/relay-operator.py observer-probe       # READ-ONLY phase A observer checks + latencies (no authority)
     python scripts/relay-operator.py status               # membership/session counts, Keycloak user state
+    python scripts/relay-operator.py batch-delete-hosts --list FILE --list-sha256 HEX --out NEW_FILE
+                                     # a reviewed list of delete-host items, one `call` each, stop at the first
+                                     # surprise, one JSON line per item in NEW_FILE
 
 `call` OPs are relay-admin-call.py's allowlist (me, list-installations, get-installation ID,
 enrollment-token ID [--ttl S], list-agent-keys [--match TEXT], revoke-agent-key ID --expect-name NAME
 [--expect-host HOST], get-holder-observation CONNECTOR, retire-holder-observation CONNECTOR
 --holder --journal --observed-at --reason --operation-id, revoke-launch-profile ID REVISION --expect-name,
 revoke-router-binding ID --expect-name --expect-route --expect-revision [--expect-host] [--operation-id],
-list-hosts [--match TEXT], delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null);
+list-hosts [--match TEXT], delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null
+[--owner-decision KEY]);
 its stdout passes through unchanged (enrollment-token: the raw token only, for piping straight into a
 Secret). The identity holds Relay admin ONLY between the grant and the revoke of one `call`; the revoke
 runs in a finally block and is read back. It must never approve
@@ -32,7 +36,9 @@ from __future__ import annotations
 import argparse
 import base64
 import hashlib
+import io
 import json
+import os
 import re
 import secrets
 import signal
@@ -250,7 +256,8 @@ class _SafeStream:
         return getattr(self.inner, name)
 
 
-def call(op_args: list[str]) -> int:
+def call(op_args: list[str], sink=None) -> int:
+    """One allowlisted call. Its stdout goes to `sink` (a binary stream) when given, else to stdout."""
     ros, o = ops()
     holder = "call-" + secrets.token_hex(6)
     container = "relay-admin-" + holder
@@ -295,8 +302,11 @@ def call(op_args: list[str]) -> int:
                 raise SystemExit(f"the admin call exceeded {CALL_DOCKER_TIMEOUT_S}s")
             pw = None
             sys.stderr.write(p.stderr.decode("utf-8", "replace"))
-            sys.stdout.buffer.write(p.stdout)
-            sys.stdout.flush()
+            if sink is not None:
+                sink.write(p.stdout)
+            else:
+                sys.stdout.buffer.write(p.stdout)
+                sys.stdout.flush()
             rc = p.returncode
         except BaseException as e:  # noqa: BLE001 - grant/count/docker/signal: report it; cleanup's verdict decides
             print(f"relay-operator: {type(e).__name__}: {e}", file=sys.stderr)
@@ -340,6 +350,74 @@ def call(op_args: list[str]) -> int:
     return rc
 
 
+BATCH_ITEM_KEYS = ("id", "name", "revision", "lastSeen")
+
+
+def load_batch(path: str, sha256: str) -> tuple[str | None, list[dict]]:
+    """A reviewed delete-host list: {"ownerDecision": KEY|null, "items": [{"id", "name", "revision", "lastSeen"}]},
+    pinned by its sha256 so the run is the list that was reviewed. Anything else refuses (SystemExit)."""
+    raw = Path(path).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != sha256.strip().lower():
+        raise SystemExit(f"the list's sha256 is {digest}, not the reviewed {sha256}")
+    doc = json.loads(raw.decode("utf-8"))
+    if not isinstance(doc, dict) or set(doc) != {"ownerDecision", "items"}:
+        raise SystemExit("the list must be an object with exactly ownerDecision and items")
+    decision, items = doc["ownerDecision"], doc["items"]
+    if decision is not None and not (isinstance(decision, str) and decision.strip()):
+        raise SystemExit("ownerDecision must be null or a decision key")
+    if not isinstance(items, list) or not items:
+        raise SystemExit("items must be a non-empty list")
+    seen: set[str] = set()
+    for it in items:
+        ok = (isinstance(it, dict) and set(it) == set(BATCH_ITEM_KEYS) and isinstance(it["id"], str)
+              and re.fullmatch(UUID, it["id"]) is not None and it["id"] not in seen
+              and isinstance(it["name"], str) and it["name"].strip() != ""
+              and isinstance(it["revision"], int) and not isinstance(it["revision"], bool) and it["revision"] > 0
+              and (it["lastSeen"] is None or (isinstance(it["lastSeen"], str) and it["lastSeen"] not in ("", "null"))))
+        if not ok:
+            raise SystemExit("every item needs exactly a unique lowercase UUID id, a name, a positive revision and "
+                             "lastSeen (text or null)")
+        seen.add(it["id"])
+    return decision, items
+
+
+def batch_delete_hosts(list_path: str, sha256: str, out_path: str) -> int:
+    """delete-host for each item of a reviewed list, one `call` (grant, one DELETE, read-back, revoke) per item, in
+    order. Each item's outcome is appended to OUT (a new file) and synced before the next starts. It stops at the
+    first item that is not rc 0 with deleted=true and otherHostsUnchanged=true, and returns that rc (or 2)."""
+    decision, items = load_batch(list_path, sha256)
+    with open(out_path, "x", encoding="utf-8") as out:  # never appends to, or overwrites, an earlier record
+        for n, it in enumerate(items, 1):
+            args = ["delete-host", it["id"], "--expect-name", it["name"], "--expect-revision", str(it["revision"]),
+                    "--expect-last-seen", "null" if it["lastSeen"] is None else it["lastSeen"]]
+            if decision is not None:
+                args += ["--owner-decision", decision]
+            print(f"relay-operator: batch {n}/{len(items)}: {it['id']}", file=sys.stderr)
+            buf = io.BytesIO()
+            rc = call(args, sink=buf)
+            try:
+                report = json.loads(buf.getvalue().decode("utf-8"))
+            except ValueError:
+                report = None
+            rep = report if isinstance(report, dict) else {}
+            ok = rc == 0 and rep.get("deleted") is True and rep.get("otherHostsUnchanged") is True
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            line = {"n": n, "id": it["id"], "name": it["name"], "at": stamp, "rc": rc, "ok": ok, "ownerDecision": decision,
+                    **{k: rep.get(k) for k in ("status", "body", "error", "deleted", "otherHostsUnchanged",
+                                               "otherHosts", "readBackError", "recentHost")}}
+            out.write(json.dumps(line) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+            if not ok:
+                print(f"relay-operator: batch STOPPED at {n}/{len(items)} ({it['id']}): rc {rc}, deleted "
+                      f"{rep.get('deleted')!r}, otherHostsUnchanged {rep.get('otherHostsUnchanged')!r}",
+                      file=sys.stderr)
+                return rc or 2
+    print(f"relay-operator: batch done: {len(items)} host(s) deleted", file=sys.stderr)
+    return 0
+
+
 def session(a) -> int:
     ros, o = ops()
     subprocess.run(["git", "-C", str(REPO), "fetch", "-q", "gitea", "main"], timeout=60, check=False)
@@ -373,6 +451,10 @@ def main() -> int:
     se.add_argument("--finalization-plan", help="independently retained authorized cleanup plan")
     se.add_argument("--finalization-plan-sha256", help="expected plan hash from the operator's retained ledger")
     sub.add_parser("observer-probe")
+    bd = sub.add_parser("batch-delete-hosts")
+    bd.add_argument("--list", required=True, help="the reviewed list (JSON, see load_batch)")
+    bd.add_argument("--list-sha256", required=True, help="the reviewed list's sha256")
+    bd.add_argument("--out", required=True, help="a NEW file for one JSON line per item")
     a = p.parse_args()
     if a.cmd == "provision":
         provision(a.rotate)
@@ -381,6 +463,8 @@ def main() -> int:
         return session(a)
     if a.cmd == "observer-probe":
         return observer_probe()
+    if a.cmd == "batch-delete-hosts":
+        return batch_delete_hosts(a.list, a.list_sha256, a.out)
     if a.cmd == "call":
         if not a.op:
             p.error("call needs an OP")

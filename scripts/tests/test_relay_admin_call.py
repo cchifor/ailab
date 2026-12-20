@@ -638,7 +638,8 @@ class FakeFleet:
 
     def __init__(self, hosts=None, agents=None, profiles=(), bindings=(), sessions=(), observation=None, consumers=(),
                  delete_status=200, delete_body=None, commits=None, raises=False, read_back=None,
-                 added=False, drop_other=False):
+                 added=False, drop_other=False, clusters=None):
+        self.clusters = {} if clusters is None else clusters  # installationId -> (status, body)
         self.hosts = [host(), host(id=OTHER_HOST, name="dev-worker-9", online=True)] if hosts is None else hosts
         self.agents = [agent()] if agents is None else agents
         self.profiles, self.bindings, self.sessions = list(profiles), list(bindings), list(sessions)
@@ -664,6 +665,8 @@ class FakeFleet:
             return 200, self.sessions
         if method == "GET" and path.endswith("/holder-observation"):
             return 200, {"observation": self.observation}
+        if method == "GET" and path.startswith("/api/clusters/") and path.endswith("/agents"):
+            return self.clusters.get(path.split("/")[3], (404, {"error": "not found"}))
         if method == "DELETE" and path.startswith("/api/connectors/"):
             hid = path.rsplit("/", 1)[1]
             if self.commits:
@@ -976,6 +979,146 @@ class Hosts(unittest.TestCase):
                       "--expect-last-seen", "yesterday"],
                      ["delete-host", HOST, "--expect-name", "x", "--expect-revision", "4"]):
             self.assertEqual(a.run_main("--username", "u@x", *argv)[0], 2, argv)
+
+
+DECISION = "2026-12-20-fleet-cleanup"
+INST = "cc741145-0000-4000-8000-000000000006"
+ENV = "e0e0e0e0-0000-4000-8000-000000000007"
+RECENT_SEEN = "2026-12-17T07:58:00.000Z"  # about 2 days before NOW
+
+
+def ended_host(**over):
+    """A blocked, revoked Relay environment host seen recently, of a worker whose environment is destroyed."""
+    h = env_host(last_seen=RECENT_SEEN, created_at="2026-12-17T07:55:00.000Z", requested_at=None, decided_at=None,
+                 metadata={"scope": "worker-environment", "provider": "kubernetes", "workerId": WORKER,
+                           "installationId": INST, "environmentId": ENV})
+    h.update(over)
+    return h
+
+
+def cluster(state="deleted", worker=WORKER, env=ENV, extra=()):
+    return {INST: (200, {"items": [{"workerId": worker, "name": "pw-web-s01", "state": state, "environmentId": env},
+                                   *extra]})}
+
+
+class OwnerDecision(unittest.TestCase):
+    def delete(self, f, name=f"Worker {WORKER}", last_seen=RECENT_SEEN, decision=DECISION, hid=HOST, revision=4):
+        return rac.delete_host(f, hid, name, revision, last_seen, now=NOW, decision=decision)
+
+    def refused(self, f, **kw):
+        with self.assertRaises(rac.Fail) as cm:
+            self.delete(f, **kw)
+        self.assertEqual(f.deleted(), [], kw)
+        return str(cm.exception)
+
+    def ended(self, **over):
+        return FakeFleet(hosts=[ended_host(**over.pop("host", {}))],
+                         agents=over.pop("agents", [agent(updated_at=RECENT_SEEN, worker_name="pw-web-s01")]),
+                         clusters=over.pop("clusters", cluster()), **over)
+
+    def test_a_recent_ended_host_goes_only_under_the_decision(self):
+        self.assertIn("within 7 days", self.refused(self.ended(), decision=None))
+        f = self.ended()
+        out = self.delete(f)
+        self.assertIs(out["deleted"], True)
+        self.assertIs(out["recentHost"], True)
+        self.assertEqual(out["ownerDecision"], DECISION)
+        self.assertEqual(f.gets()[:3], ["/api/agents", "/api/connectors", f"/api/clusters/{INST}/agents"])
+        self.assertEqual(f.gets()[-3:-1], ["/api/agents", "/api/connectors"])  # re-read last, then the read-back
+
+    def test_an_unknown_decision_refuses(self):
+        f = self.ended()
+        with self.assertRaises(rac.Fail):
+            rac.delete_host(f, HOST, f"Worker {WORKER}", 4, RECENT_SEEN, now=NOW, decision="something-else")
+        self.assertEqual(f.calls, [])
+
+    def test_a_recent_host_must_be_revoked_and_blocked(self):
+        for over in ({"revoked": False}, {"access_state": "approved"}, {"access_state": "expired"}):
+            self.assertIn("revoked and blocked", self.refused(self.ended(host=over)))
+
+    def test_the_worker_must_be_provably_ended(self):
+        cases = [
+            cluster(state="terminated"), cluster(state="running"), cluster(state="unknown"), cluster(state="stopping"),
+            cluster(worker="11111111-0000-4000-8000-000000000008"),  # not listed
+            cluster(env="22222222-0000-4000-8000-000000000009"),  # moved to another environment
+            cluster(env=None),
+            cluster(extra=[{"workerId": WORKER, "name": "x", "state": "deleted", "environmentId": ENV}]),  # twice
+        ]
+        for c in cases:
+            self.refused(self.ended(clusters=c))
+
+    def test_malformed_or_incomplete_cluster_lists_refuse(self):
+        bad = [(500, {}), (200, {"items": None}), (200, []), (200, {"items": [None]}),
+               (200, {"items": [{"workerId": WORKER.upper(), "state": "deleted", "environmentId": ENV}]}),
+               (200, {"items": [{"workerId": WORKER, "state": "deleted"}]}),  # environmentId missing
+               (200, {"items": [{"workerId": "x", "state": "deleted", "environmentId": None}] * 1}),
+               (200, {"items": [{"workerId": f"{i:08x}-0000-4000-8000-000000000000", "state": "deleted",
+                                 "environmentId": None} for i in range(200)]})]  # a full page without the worker
+        for reply in bad:
+            self.refused(self.ended(clusters={INST: reply}))
+        for meta in ({"workerId": WORKER, "environmentId": ENV}, {"workerId": WORKER, "installationId": INST},
+                     {"workerId": WORKER, "installationId": "x", "environmentId": ENV}):
+            self.refused(self.ended(host={"metadata": {"scope": "worker-environment", **meta}}))
+
+    def test_a_recent_external_host_needs_only_revoked_and_blocked(self):
+        h = host(name="verify-7a", access_state="blocked", revoked=True, last_seen=RECENT_SEEN,
+                 created_at="2026-12-17T07:55:00.000Z", requested_at=None, decided_at=None)
+        f = FakeFleet(hosts=[h], agents=[])
+        self.assertIs(self.delete(f, name="verify-7a")["deleted"], True)
+        self.assertFalse(any("/api/clusters/" in p for p in f.gets()))
+        self.refused(FakeFleet(hosts=[dict(h, revoked=False)], agents=[]), name="verify-7a")
+
+    def test_an_old_host_needs_no_cluster_read(self):
+        f = FakeFleet()
+        self.assertIs(self.delete(f, name=HOST_NAME, last_seen=SEEN_LONG_AGO)["deleted"], True)
+        self.assertFalse(any("/api/clusters/" in p for p in f.gets()))
+
+    def test_researchers_go_only_under_the_decision_and_dev_workers_never(self):
+        for hid, label in rac.RESEARCHER_HOSTS.items():
+            h = host(id=hid, name=label)
+            self.assertIn("owner's call", self.refused(FakeFleet(hosts=[h], agents=[]), hid=hid, name=label,
+                                                       last_seen=SEEN_LONG_AGO, decision=None))
+            out = self.delete(FakeFleet(hosts=[h], agents=[]), hid=hid, name=label, last_seen=SEEN_LONG_AGO)
+            self.assertIs(out["deleted"], True)
+        for wid in rac.PROTECTED_WORKERS:
+            f = FakeFleet(hosts=[env_host(metadata={"workerId": wid})], agents=[agent(worker_name="researcher-1")])
+            self.assertIs(self.delete(f, last_seen=SEEN_LONG_AGO)["deleted"], True)
+        for hid, label in rac.DEV_WORKER_HOSTS.items():
+            f = FakeFleet(hosts=[host(id=hid, name=label)], agents=[])
+            self.assertIn("protected", self.refused(f, hid=hid, name=label, last_seen=SEEN_LONG_AGO))
+
+    def test_every_other_guard_still_applies_under_the_decision(self):
+        cases = [
+            ({"host": {"online": True}}, {}),
+            ({"agents": [agent(updated_at=RECENT_SEEN, status="idle")]}, {}),
+            ({}, {"revision": 5}),
+            ({}, {"last_seen": "2026-12-17T07:58:01.000Z"}),
+            ({}, {"name": "Worker other"}),
+            ({"sessions": [{"id": "s", "connector_id": HOST, "state": "open"}]}, {}),
+            ({"bindings": [{"id": "b", "host_id": HOST, "state": "failed"}]}, {}),
+            ({"profiles": [{"id": "p", "revision": 1, "connector_id": HOST, "name": "x", "enabled": False}]}, {}),
+        ]
+        for over, kw in cases:
+            self.refused(self.ended(**over), **kw)
+
+    def test_activity_appearing_during_the_checks_refuses(self):
+        class Touched(FakeFleet):  # an agent update lands while the dependency lists are read
+            def api(self, method, path, payload=None):
+                if path == "/api/agent-profiles":
+                    self.agents = [agent(updated_at=RECENT_SEEN)]
+                return super().api(method, path, payload)
+        f = Touched(hosts=[host(access_state="blocked", revoked=True)], agents=[agent()])
+        self.assertIn("new activity", self.refused(f, name=HOST_NAME, last_seen=SEEN_LONG_AGO))
+        self.assertFalse(any("/api/clusters/" in p for p in f.gets()))
+
+    def test_main_accepts_the_decision_flag(self):
+        base = ["delete-host", HOST, "--expect-name", f"Worker {WORKER}", "--expect-revision", "4",
+                "--expect-last-seen", RECENT_SEEN]
+        with mock.patch.object(rac.time, "time", return_value=NOW):
+            self.assertEqual(run_main(base + ["--owner-decision", DECISION], self.ended())[0], 0)
+            rc, _, err = run_main(base, self.ended())
+            self.assertEqual((rc, "within 7 days" in err), (2, True))
+        self.assertEqual(Arguments().run_main("--username", "u@x", *base, "--owner-decision", "nope")[0], 2)
 
 
 if __name__ == "__main__":

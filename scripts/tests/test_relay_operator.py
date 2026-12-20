@@ -128,5 +128,103 @@ class AdminCallLogoutRc(unittest.TestCase):
             self.assertEqual(rac.main(), 4)
 
 
+class BatchDeleteHosts(unittest.TestCase):
+    H1 = "aaaaaaaa-0000-4000-8000-00000000000a"
+    H2 = "bbbbbbbb-0000-4000-8000-00000000000b"
+
+    def setUp(self):
+        import hashlib
+        import json
+        import tempfile
+        self.json, self.hashlib = json, hashlib
+        self.dir = pathlib.Path(tempfile.mkdtemp())
+        mock.patch.object(sys, "stderr", io.StringIO()).start()
+        self.addCleanup(mock.patch.stopall)
+
+    def write(self, doc) -> tuple[str, str]:
+        raw = (doc if isinstance(doc, str) else self.json.dumps(doc)).encode()
+        p = self.dir / f"list-{len(list(self.dir.iterdir()))}.json"
+        p.write_bytes(raw)
+        return str(p), self.hashlib.sha256(raw).hexdigest()
+
+    def items(self):
+        return [{"id": self.H1, "name": "Worker a", "revision": 3, "lastSeen": None},
+                {"id": self.H2, "name": "verify-7a", "revision": 5, "lastSeen": "2026-12-16T17:14:00.000Z"}]
+
+    def fake_call(self, outcomes):
+        seen = []
+
+        def call(args, sink=None):
+            seen.append(args)
+            rc, report = outcomes[len(seen) - 1]
+            if report is not None:
+                sink.write(self.json.dumps(report).encode())
+            return rc
+        return seen, call
+
+    def records(self, out):
+        return [self.json.loads(x) for x in pathlib.Path(out).read_text().splitlines()]
+
+    def test_each_item_is_one_call_with_its_pins_and_the_decision(self):
+        path, digest = self.write({"ownerDecision": "2026-12-20-fleet-cleanup", "items": self.items()})
+        ok = {"deleted": True, "otherHostsUnchanged": True, "status": 200, "body": {"ok": True}, "recentHost": True}
+        seen, call = self.fake_call([(0, ok), (0, ok)])
+        out = str(self.dir / "out.jsonl")
+        with mock.patch.object(ro, "call", call):
+            self.assertEqual(ro.batch_delete_hosts(path, digest, out), 0)
+        self.assertEqual(seen[0], ["delete-host", self.H1, "--expect-name", "Worker a", "--expect-revision", "3",
+                                   "--expect-last-seen", "null", "--owner-decision", "2026-12-20-fleet-cleanup"])
+        self.assertEqual(seen[1][7], "2026-12-16T17:14:00.000Z")
+        recs = self.records(out)
+        self.assertEqual([(r["n"], r["id"], r["ok"], r["deleted"]) for r in recs],
+                         [(1, self.H1, True, True), (2, self.H2, True, True)])
+
+    def test_it_stops_at_the_first_surprise(self):
+        ok = {"deleted": True, "otherHostsUnchanged": True}
+        for bad in ((2, None), (0, {"deleted": False, "otherHostsUnchanged": True}),
+                    (0, {"deleted": True, "otherHostsUnchanged": False}), (0, {"deleted": None}), (0, None),
+                    (3, {"deleted": True, "otherHostsUnchanged": True})):
+            path, digest = self.write({"ownerDecision": None, "items": self.items()})
+            seen, call = self.fake_call([bad, (0, ok)])
+            out = str(self.dir / f"out-{len(list(self.dir.iterdir()))}.jsonl")
+            with mock.patch.object(ro, "call", call):
+                self.assertNotEqual(ro.batch_delete_hosts(path, digest, out), 0, bad)
+            self.assertEqual(len(seen), 1, bad)  # the second item never ran
+            self.assertEqual([r["ok"] for r in self.records(out)], [False])
+            self.assertNotIn("--owner-decision", seen[0])
+
+    def test_the_list_must_be_the_reviewed_one_and_well_formed(self):
+        path, digest = self.write({"ownerDecision": None, "items": self.items()})
+        bad_lists = [
+            (path, "0" * 64),
+            *[self.write(d) for d in (
+                {"items": self.items()},
+                {"ownerDecision": None, "items": []},
+                {"ownerDecision": None, "items": self.items() + [self.items()[0]]},  # duplicate id
+                {"ownerDecision": None, "items": [dict(self.items()[0], id=self.H1.upper())]},
+                {"ownerDecision": None, "items": [dict(self.items()[0], revision=0)]},
+                {"ownerDecision": None, "items": [dict(self.items()[0], revision=True)]},
+                {"ownerDecision": None, "items": [dict(self.items()[0], name=" ")]},
+                {"ownerDecision": None, "items": [dict(self.items()[0], lastSeen="null")]},
+                {"ownerDecision": None, "items": [dict(self.items()[0], extra=1)]},
+                {"ownerDecision": "", "items": self.items()},
+            )],
+        ]
+        for p, d in bad_lists:
+            with mock.patch.object(ro, "call", side_effect=AssertionError("no call")):
+                with self.assertRaises(SystemExit):
+                    ro.batch_delete_hosts(p, d, str(self.dir / "never.jsonl"))
+        self.assertFalse((self.dir / "never.jsonl").exists())
+
+    def test_the_output_file_must_be_new(self):
+        path, digest = self.write({"ownerDecision": None, "items": self.items()})
+        out = self.dir / "exists.jsonl"
+        out.write_text("earlier record\n")
+        with mock.patch.object(ro, "call", side_effect=AssertionError("no call")):
+            with self.assertRaises(FileExistsError):
+                ro.batch_delete_hosts(path, digest, str(out))
+        self.assertEqual(out.read_text(), "earlier record\n")
+
+
 if __name__ == "__main__":
     unittest.main()
