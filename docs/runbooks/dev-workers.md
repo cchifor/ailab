@@ -1015,13 +1015,20 @@ both hosts in `ansible/group_vars/reviewers.yml` (the window inventory; default
 `true`). It must be a real boolean: on the command line `-e pr_reviewer_review_approve=false`
 passes the string `"false"` and the play refuses it, so use
 `-e '{"pr_reviewer_review_approve": false}'` or a vars file. Bots then post final
-reviews as `COMMENT`. Clean markers still count as verdicts, but Gitea requires two
-official approvals, so those comments alone cannot unlock a merge. Dismissing an
-approval removes its branch protection credit while preserving its marker credit.
-To lift the HOLD, set `true` and run the role on both hosts. Heads reviewed during
-the HOLD keep their clean-marker verdict and are not reviewed again, so they never
-receive an official APPROVE: push a fresh head or obtain independent approvals
-before enabling merges.
+reviews as `COMMENT`. Clean markers still count as verdicts. **The engine never
+requires an official approval:** `maybe_merge` merges on clean persona verdicts at
+the head plus `matching_finals`, which also accepts legacy small finals without a
+digest. A HOLD `COMMENT` final with a clean marker is therefore merge evidence. Only
+Gitea's branch protection can still refuse the merge: `required_approvals` differs
+per repository (specpulse and platform require approvals; repository-template
+requires none), and `protected_file_patterns` refuses every non-admin merge that
+touches a listed file (HTTP 405), whatever the approvals. Dismissing an approval
+removes its branch protection credit while preserving its marker credit. To lift
+the HOLD, set `true` and run the role on both hosts. Heads reviewed during the
+HOLD keep their clean-marker verdict and are not reviewed again, so they never
+receive an official APPROVE: where protection requires approvals, push a fresh
+head or obtain independent approvals. Never treat "no official approval" as a
+merge guard: veto with `no-automerge` instead.
 
 #### Before the window
 
@@ -1347,8 +1354,10 @@ its state in `ci_by_context`. Compare this field between new snapshots even
 when the count and aggregate stay the same. Use both authenticated histories
 to verify every head, base, label, rename, bot ID, marker, approval,
 objection, guard, grant, independent owner consent, CI context and protection
-count. The candidate screen assumes two official approvals and cannot prove
-snapshot bindings or server protection. Review excluded PRs too. A positive
+count. The candidate screen's `approvals` block is advisory: the engine merges
+without official approvals, so compute the engine-eligible set as the PRs whose
+only remaining block is `approvals`. The screen cannot prove snapshot bindings
+or server protection. Review excluded PRs too. A positive
 raw `x-total-count` minus visible rows is a suspected hidden draft even if some
 pages are visible. Hold every gap or PENDING. Have the author submit or delete,
 then re-read all pages as both bots and repeat the audit until clear. Abort on
@@ -1603,7 +1612,7 @@ The owner separately authorizes lifting the freeze and resuming legacy merges.
    REINSTALL_SHA=$(git rev-parse --verify 'origin/main^{commit}')
    test "$(git rev-parse HEAD)" = "$REINSTALL_SHA"
    test -z "$(git status --porcelain)"
-   git grep -x 'pr_reviewer_mode: staged' "$REINSTALL_SHA" -- ansible/group_vars/reviewers.yml
+   git grep -e '^pr_reviewer_mode: staged$' "$REINSTALL_SHA" -- ansible/group_vars/reviewers.yml
    (set -C; printf '%s\n' "$REINSTALL_SHA" > "${ESCROW:?}/REINSTALL_SHA")
    ```
 
@@ -1743,6 +1752,13 @@ The owner separately authorizes lifting the freeze and resuming legacy merges.
    (cd "$d" && sha256sum state.sqlite manifest.json > SHA256SUMS && sha256sum -c SHA256SUMS)
    ```
 
+   The helper refuses any unknown entry in `/etc/reviewbot`. On 2026-12-20 both
+   hosts held two old configuration backups (`config.json.before-dsh-*` and
+   `config.json.pre-carry-off-*`). Move such files, unchanged and without reading
+   them into evidence, to a root-only directory outside `/etc/reviewbot`, record the
+   move, and rerun. Never widen the allowlist to admit them: old backups can hold
+   credentials from before the split into separate files.
+
    Compare the destination DB digest to the host checkpoint above. Check integrity,
    foreign keys and row counts on a disposable restore. Record both hashes from
    each verified `SHA256SUMS` independently in the change record. Protect the
@@ -1791,6 +1807,19 @@ Use the release's `docs/operations.md` export and recovery rules.
   owner and Gitea admin proof of a serving-process restart after `pubsent` before
   forced void. A missing migrated send tag without a marker remains blocked.
   Resolve every ambiguity, outstanding right, draft and lease before startup.
+
+**Precedent, owner decision 2026-12-20 11:05Z ("Skip export, continue").** Both
+0.3.0 dry runs refused with `multiple possibly sent heads without markers` and the
+exporter has no per-PR exclusion. The only actionable rows were 10 `ambiguous POST`
+quarantines per host on six PRs closed between 09-07 and 10-09. No review by the
+same bot existed at 19 of the 20 heads; the twentieth was an orphan PENDING draft
+on a merged PR. The serving Gitea process had started after the last such POST.
+The apply was skipped, so no migrated rights exist. The decision packet, refusal
+outputs and per-head forge evidence are in that window's escrow. Skipping is an
+owner exception, not a runbook path: take it only with equivalent evidence and the
+owner's word. Standing condition: **if `cchifor/ailab#835` or `cchifor/platform#2099`
+is reopened**, reconcile its quarantined heads against the escrowed evidence and
+check the first packaged review by hand before any merge.
 
 #### Activate, validate and enable merges
 
@@ -1913,13 +1942,47 @@ Use the release's `docs/operations.md` export and recovery rules.
    merge. Hold unresolved heads with verified `no-automerge`. Include previously
    approved heads that can merge on the very next sweep. Record the expected
    eligible set with the owner. Keep one clean green labelled control held and
-   designate one eligible PR for the first merge.
+   designate one eligible PR for the first merge. Automerge is one global flag and
+   both instances sweep every repository, so put `no-automerge` on **every** open
+   PR in the eleven repositories except the designated one, drafts and ineligible
+   heads included, record each label you add, and verify by a full inventory count
+   that exactly one open PR is unlabelled. Ask for an observation window with no new
+   PRs, reopens, pushes to open PRs or label changes. **The designated PR must not
+   touch any of its branch's `protected_file_patterns`** (read the protection as an
+   admin): Gitea answers 405 to every bot merge of such a PR and the engine retries
+   it every sweep. On 2026-12-20 the first designation, repository-template#35,
+   changed `mise.toml` and was refused; a clean green control was released instead.
+   Afterwards remove exactly the labels you recorded.
 5. **Only the owner** changes `automerge` to true on coordination main, preserving
    the epoch and all other policy fields. Verify both readers see the new digest.
    Confirm the first merge at the audited full head, the labelled control still
    open after a successful sweep, and no unexpected merge. On any failure restore
    false immediately and follow H. Return to G for the inventory merge,
    tree comparison and unchanged two-host converge before scheduler release.
+
+#### Protected files and the reviewer policy
+
+Gitea's per-branch `protected_file_patterns` refuse every non-admin merge that
+touches a listed file (HTTP 405), and the reviewer policy does not know about them:
+the engine counts such a PR as eligible and retries the merge on every sweep
+(`merge_holds{reason="merge-blocked"}`). Mirror each repository's patterns into the
+policy's `owner_approval_paths_by_repo` so the engine holds it as `owner-approval`
+instead. The policy accepts exact file paths and directory prefixes ending in `/`:
+write `dir/**` as `dir/` and keep exact names. A pattern with a wildcard inside a
+name has no exact equivalent: list the matching files or keep the PR vetoed. Leave
+`owner_approvers_by_repo` unset for a repository whose holds only an admin can
+merge, so the hold never turns into a 405 loop. The owner merges those PRs by
+hand. For `cchifor/repository-template` (main, 2026-12-20):
+
+```json
+"cchifor/repository-template": [".gitea/", "scripts/guards/", "scripts/tools/",
+  "scripts/deploy/", "scripts/test.sh", ".gitleaks.toml", ".gitleaksignore",
+  ".pre-commit-config.yaml", ".gitattributes", "mise.toml"]
+```
+
+Read every other repository's protection as an admin and add its entries the
+same way. This is a policy write on coordination main: the owner token, a new
+canonical digest on both readers, and an unchanged epoch.
 
 #### Optional removal as a separate step after validation
 
