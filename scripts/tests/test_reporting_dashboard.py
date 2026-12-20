@@ -363,7 +363,7 @@ class ReviewerRow(unittest.TestCase):
         self.assertEqual([p["title"] for p in panels], [
             "Reviewers", "Reviews", "Failures", "Merges", "Queue",
             "Reviews by Result (1h) — per kind", "Merge Holds by Reason",
-            "Queue Age — oldest pending and running review", "Reviews per Model — queued and active",
+            "Queue Age — oldest pending, running review, PR list", "Reviews per Model — queued and active",
             "Reviewer Errors — reviewer journal (failures, warnings, refusals)"])
         for p in panels:
             for target in p["targets"]:
@@ -387,6 +387,8 @@ class ReviewerRow(unittest.TestCase):
     def test_reviewers_names_the_active_model_in_its_colour(self):
         # Owner, 2026-12-20: the model instead of OK - green the main one, orange the second, red none or down.
         reviewers = next(p for p in _row_panels(REVIEWER_ROW) if p["title"] == "Reviewers")
+        self.assertEqual(len(reviewers["fieldConfig"]["overrides"]), 2)      # one per kind, zip cannot truncate
+        self.assertNotIn("mappings", reviewers["fieldConfig"]["defaults"])  # nothing shared to shadow them
         for override, (main, second) in zip(reviewers["fieldConfig"]["overrides"],
                                              (("fable", "opus"), ("astra", "luna"))):
             options = next(pr["value"] for pr in override["properties"] if pr["id"] == "mappings")[0]["options"]
@@ -394,6 +396,19 @@ class ReviewerRow(unittest.TestCase):
                 self.assertEqual({v: (o["text"], o["color"]) for v, o in options.items()},
                                  {"1": (main, "green"), "2": (second, "orange"), "0": ("no model", "red"),
                                   "-1": ("down", "red")})
+
+    def test_model_order_matches_the_reviewers_configuration(self):
+        # The tile re-derives the reviewer's model choice in this order; it must be the configured order.
+        import re
+        for host, models in (("reviewer-1", ("fable", "opus")), ("reviewer-2", ("astra", "luna"))):
+            text = (ROOT / f"ansible/host_vars/{host}.yml").read_text(encoding="utf-8")
+            configured = re.search(r"^pr_reviewer_llm_models:\s*\[([^\]]*)\]", text, re.M).group(1)
+            with self.subTest(host):
+                self.assertEqual(tuple(m.strip() for m in configured.split(",")), models)
+        reviewers = next(p for p in _row_panels(REVIEWER_ROW) if p["title"] == "Reviewers")
+        texts = [[o["text"] for o in next(pr["value"] for pr in ov["properties"] if pr["id"] == "mappings")[0]
+                  ["options"].values()][:2] for ov in reviewers["fieldConfig"]["overrides"]]
+        self.assertEqual(texts, [["fable", "opus"], ["astra", "luna"]])
 
     def test_reviews_per_model_trace_queued_and_active_on_the_active_model(self):
         p = next(p for p in _row_panels(REVIEWER_ROW) if p["title"] == "Reviews per Model — queued and active")
@@ -410,7 +425,7 @@ class ReviewerRow(unittest.TestCase):
     def test_every_live_state_read_is_fresh_only(self):
         # A stopped reviewer's textfile stays readable: a gauge read straight from it would freeze at its
         # last value (the seat at "serving"). Range counts need no gate (increase over a frozen counter is 0).
-        live = ("Reviewers", "Queue", "Merge Holds by Reason", "Queue Age — oldest pending and running review",
+        live = ("Reviewers", "Queue", "Merge Holds by Reason", "Queue Age — oldest pending, running review, PR list",
                 "Reviews per Model — queued and active")
         panels = {p["title"]: p for p in _row_panels(REVIEWER_ROW)}
         for name in live:

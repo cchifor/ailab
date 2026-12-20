@@ -334,6 +334,8 @@ def qtable(title, x, y, w, h, expr, rename, exclude, overrides=None, order=None,
 # reviewer is live, instead of freezing at its last value; the Reviewers tile says DOWN. Range counts need no
 # gate: increase() over a frozen counter is 0.
 RV = 'job="reviewer-node"'
+# Each kind's models in the reviewer's own order: they must match pr_reviewer_llm_models in
+# ansible/host_vars/reviewer-1.yml (claude) and reviewer-2.yml (codex); test_reporting_dashboard pins it.
 REVIEWER_KINDS = (("claude", "Claude", ("fable", "opus")), ("codex", "Codex", ("astra", "luna")))
 # The Reviewers tile names each kind's ACTIVE MODEL (owner, 2026-12-20): green on its main model, orange on its
 # second, red when it has none (its router seat parked) or is down.
@@ -377,8 +379,9 @@ def _usable(kind, model=None):
 
 def model_code(kind, models):
     """1 the main model, 2 the second, 0 no usable model; empty when the kind is down (no live endpoint, or an
-    export over 5 min old: the textfile outlives the process). This is the reviewer's own choice: it asks the
-    first model on the seat that is not parked (0.3.0 llm/seats.py), and seat_parked is 1 when none is usable.
+    export over 5 min old: the textfile outlives the process). This re-derives the reviewer's own choice: it
+    asks the first model on the seat that is not parked (0.3.0 llm/seats.py), in REVIEWER_KINDS' order. 0 is a
+    parked seat, or both models parked while the seat still reads open (an export taken between the two).
     A live reviewer exporting no park series reads its main model; 0.3.0 emits every seat and model from the
     start, and a reviewer with no usable seat also raises ReviewerAllSeatsParked."""
     main, second = models
@@ -799,9 +802,11 @@ panels += [
                for k, _, models in REVIEWER_KINDS],
               description="The model each kind's reviews go to now (reviewer-1 is claude, reviewer-2 is codex). "
                           "Green: its main model (fable, astra). Orange: its second (opus, luna), because the main "
-                          "one is parked by a limit. Red: no model, the router seat parked (the work waits, "
-                          "lossless, until it reopens), or down: no live endpoint or a metrics export over 5 min "
-                          "old. A stall shows in Queue and Queue Age and raises ReviewerStalled."),
+                          "one is parked by a limit. Red: no model, the router seat or both models parked (the "
+                          "work waits, lossless, until one reopens), or down: no live endpoint or a metrics export "
+                          "over 5 min old. Stalls are not shown here: a waiting head shows in Queue and Queue Age "
+                          "(ReviewerStalled pages), a stale PR list as PR list age in Queue Age "
+                          "(ReviewerDiscoveryStale pages)."),
     stat("Reviews", 6, 137, 5, 4, _rng(f'reviewer_reviews_total{{{RV},{POSTED}}}'),
          description="Reviews posted in the selected range, both kinds: clean, findings, partial and skipped. A "
                      "verdict's counter is created by its first review after a restart, so increase() can miss "
@@ -828,25 +833,35 @@ panels += [
     ts("Merge Holds by Reason", 12, 141, 12, 7,
        ['max by (reason) (' + fresh(f'reviewer_merge_holds{{{RV}}}') + ') > 0'],
        "short", legends=["{{reason}}"], decimals=0),
-    ts("Queue Age — oldest pending and running review", 0, 148, 12, 7,
+    # The PR list's age is the other way a reviewer stalls: a forge-side fault with an empty queue, which the
+    # Reviewers tile does not show. ReviewerDiscoveryStale pages above 10 min.
+    ts("Queue Age — oldest pending, running review, PR list", 0, 148, 12, 7,
        ['max by (kind) (' + fresh(f'reviewer_oldest_pending_age_seconds{{{RV}}}') + ')',
-        'max by (kind) (' + fresh(f'reviewer_running_job_age_seconds{{{RV}}}') + ')'],
-       "s", legends=["{{kind}} oldest pending", "{{kind}} running"], decimals=0),
+        'max by (kind) (' + fresh(f'reviewer_running_job_age_seconds{{{RV}}}') + ')',
+        'max by (kind) (' + fresh(f'reviewer_discovery_age_seconds{{{RV}}}') + ')'],
+       "s", legends=["{{kind}} oldest pending", "{{kind}} running", "{{kind}} PR list age"], decimals=0,
+       description="How long the oldest head has waited, how long the running review has run, and the age of "
+                   "the worst repository's PR list (ReviewerDiscoveryStale pages above 10 min)."),
     # The old reviewers' queue trace, per model (owner, 2026-12-20): each kind's queued and in-progress reviews,
-    # drawn on the line of the model they go to - the kind's active model (model_code) - so a switch to the
-    # second model, or to none, shows as the line moving. Each reviewer runs one review at a time (serve
-    # --workers 1), so "active" is 0 or 1, read from running_job_age once a minute: a review shorter than the
-    # export interval can fall between two samples.
+    # drawn on the line of the kind's CURRENT model choice (model_code) - so a switch to the second model, or to
+    # none, shows as the line moving. That is routing, not execution: 0.3.0 exports no model-labelled in-flight
+    # figure, so a review already running when the choice changes moves with it (one that started on opus shows
+    # on fable once fable reopens; one running when the seat parks shows on "no model"). The per-model busy-time
+    # counter planned for reviewer 0.3.1 attributes by the executing model. Each reviewer runs one review at a
+    # time (serve --workers 1), so "active" is 0 or 1, read from running_job_age once a minute: a review shorter
+    # than the export interval can fall between two samples.
     ts("Reviews per Model — queued and active", 12, 148, 12, 7,
        [e for k, _, models in REVIEWER_KINDS for e in (
            per_model(k, models, 'sum(' + fresh(f'reviewer_pending{{{_kind(k)}}}') + ')'),
            per_model(k, models, 'max(' + fresh(f'reviewer_running_job_age_seconds{{{_kind(k)}}}') + ' > bool 0)'))],
        "short", legends=["{{kind}} · {{model}} queued", "{{kind}} · {{model}} active"] * len(REVIEWER_KINDS),
        decimals=0,
-       description="Reviews waiting (queued) and in progress (active) for each model: a kind's reviews go to its "
-                   "active model, its first unparked one (claude: fable, then opus; codex: astra, then luna), and "
-                   "to no model while its router seat is parked. Each reviewer runs one review at a time, so "
-                   "active is 0 or 1, sampled once a minute; a review shorter than that can fall between samples."),
+       description="Reviews waiting (queued) and in progress (active), drawn on each kind's CURRENT model "
+                   "choice: its first unparked model (claude: fable, then opus; codex: astra, then luna), or no "
+                   "model while its router seat is parked. This is routing, not execution: a review already "
+                   "running when the choice changes moves with it, until the reviewer exports which model each "
+                   "review runs on (planned for 0.3.1). Each reviewer runs one review at a time, so active is 0 "
+                   "or 1, sampled once a minute; a review shorter than that can fall between samples."),
     # THE REASON, not just the rate: which PR and why. Shipped by roles/journal_ship (Alloy -> loki-lan). Broad
     # on purpose: the 2026-09-06 failure text matched no term anyone would have searched for in advance.
     logs("Reviewer Errors — reviewer journal (failures, warnings, refusals)", 0, 155, 24, 9,

@@ -157,15 +157,17 @@ def estate():
     #   claude  fable at 30 m; no model at 45 m (its router seat parks 41-55 m); opus at 59 m (fable parks 57-62 m,
     #           the seat open again); down at 68 m (reviewer_up reads 0 from 65 m, its export still fresh). One
     #           review runs 58-62 m.
-    #   codex   astra at 22 m; no model at 30 m (the seat parks 25-35 m); down at 60 m: its export froze at 40 m
-    #           (the process gone, the textfile left), though reviewer_up still reads 1. 3 heads wait from 21 m.
+    #   codex   luna at 12 m (astra parks 10-14 m, one review runs 11-13 m); astra at 17 m (only luna parks,
+    #           16-19 m); astra at 22 m; no model at 30 m (the seat parks 25-35 m) and at 37 m (both models park
+    #           36-39 m while the seat reads open); down at 60 m: its export froze at 40 m (the process gone, the
+    #           textfile left), though reviewer_up still reads 1. 3 heads wait from 21 m.
     #   Queue: 3 heads wait on codex from 21 m; at 60 m only claude is live (0); at 68 m neither is (no data).
     spec = {"claude": {"up": "1x64 0x6", "discovery": "30x50 900x20", "oldest": "0x70", "queued": "0x70",
                        "parked": "0x40 1x15 0x15", "running": "0x57 90x5 0x8",
                        "models": {"fable": "0x56 1x6 0x8", "opus": "0x70"}},
             "codex": {"up": "1x70", "discovery": "30x70", "oldest": "0x20 4000x50", "queued": "0x20 3x50",
-                      "parked": "0x24 1x10 0x36", "running": "0x70",
-                      "models": {"astra": "0x70", "luna": "0x70"}}}
+                      "parked": "0x24 1x10 0x36", "running": "0x10 30x2 0x58",
+                      "models": {"astra": "0x9 1x4 0x20 1x3 0x30", "luna": "0x15 1x3 0x15 1x3 0x30"}}}
     for inst, kind, name in ((R1, "claude", "reviewer-1"), (R2, "codex", "reviewer-2")):
         L = {"job": "reviewer-node", "instance": inst, "kind": kind, "exported_instance": name}
         k = spec[kind]
@@ -233,7 +235,12 @@ def expr_tests():
          [sample({}, 0)]),
         ("reviewers: claude on opus while fable is parked", expr("Reviewers", "R0"), "59m", [sample({}, 2)]),
         ("reviewers: claude down when reviewer_up reads 0", expr("Reviewers", "R0"), "68m", [sample({}, -1)]),
+        ("reviewers: codex on luna while astra is parked", expr("Reviewers", "R1"), "12m", [sample({}, 2)]),
+        ("reviewers: codex stays on astra while only luna is parked", expr("Reviewers", "R1"), "17m",
+         [sample({}, 1)]),
         ("reviewers: codex on astra", expr("Reviewers", "R1"), "22m", [sample({}, 1)]),
+        ("reviewers: codex has no model while both models are parked and the seat reads open",
+         expr("Reviewers", "R1"), "37m", [sample({}, 0)]),
         ("reviewers: codex has no model while its seat is parked", expr("Reviewers", "R1"), "30m",
          [sample({}, 0)]),
         ("reviewers: codex down on a frozen export, though reviewer_up still reads 1", expr("Reviewers", "R1"),
@@ -244,6 +251,12 @@ def expr_tests():
         ("per model: codex's queue on no model while its seat is parked", expr("Reviews per Model", "C"), "30m",
          [sample({"kind": "codex", "model": "no model"}, 3)]),
         ("per model: no codex line while it is down", expr("Reviews per Model", "C"), "60m", []),
+        ("per model: codex's running review on luna while astra is parked", expr("Reviews per Model", "D"), "12m",
+         [sample({"kind": "codex", "model": "luna"}, 1)]),
+        ("per model: codex's empty queue on luna while astra is parked", expr("Reviews per Model", "C"), "12m",
+         [sample({"kind": "codex", "model": "luna"}, 0)]),
+        ("per model: codex's queue on no model while both models are parked", expr("Reviews per Model", "C"),
+         "37m", [sample({"kind": "codex", "model": "no model"}, 3)]),
         ("per model: claude's running review on opus while fable is parked", expr("Reviews per Model", "B"), "59m",
          [sample({"kind": "claude", "model": "opus"}, 1)]),
         ("per model: claude idle on fable, the leftover instance's queue left out", expr("Reviews per Model", "A"),
