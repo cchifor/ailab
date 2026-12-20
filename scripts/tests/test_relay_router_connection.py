@@ -286,11 +286,10 @@ class RouterTrust(unittest.TestCase):
         self.assertEqual(ceiling["namespace"], "default")
         # Selection {kind: model, model: relay-researcher-luna}, no route: the requested model IS the
         # route alias, the dedicated adapted route (relay#277 comment 121330), never the shared one.
-        # Plus the Pi inference canary's three dedicated routes (relay-pi-canary-holder.md),
-        # each granted by its own one-route binding; remove them when the canary ends.
-        self.assertEqual(ceiling["routes"], ["relay-researcher-luna", "canary-pi-codex", "canary-pi-qwen", "canary-pi-claude"])
-        # api: the researcher (the worker budget refuses subscription transports); subscription: the
-        # canary's codex-2 and claude routes; local: its LAN qwen route. Nothing else.
+        # Keep Qwen for the Kubernetes Pi worker release after retiring the holder.
+        # Codex/Claude removal requires independently verified consumer/cleanup checks.
+        self.assertEqual(ceiling["routes"], ["relay-researcher-luna", "canary-pi-qwen"])
+        # Route removal leaves access kinds unchanged; retained routes admit api/local.
         self.assertEqual(ceiling["access"], ["api", "subscription", "local"])
         self.assertEqual(ceiling["maxLifetimeSeconds"], 86400)
         # 48 = 24 agent slots x 2 keys (held + successor), with no other live keys (owner,

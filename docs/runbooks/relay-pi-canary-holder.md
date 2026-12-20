@@ -1,5 +1,11 @@
 # Relay Pi canary holder on dev-worker-1
 
+**Retired 2026-12-20.** Relay retired the dev-worker-1 holder observation with audit event
+`holder.observation.retired`; the holder and control-plane units were stopped, disabled and archived.
+Evidence: `/share/ailab-archive/evidence/dw1-holder-retire-20261219/`.
+The [retirement record](relay-control-monitoring.md#dev-worker-1-canary-holder-retired-2026-12-20)
+records the verification results and deferred cleanup. The bootstrap instructions below are historical.
+
 The operator assigned connector `b3b1be1a-275c-4a2e-b515-428b39c43171`
 on `dev-worker-1` (execution user `c4`) for the inference-session canary.
 The 2026-11-24 read-only preflight found Linux x64, Docker 29.8.0, Python

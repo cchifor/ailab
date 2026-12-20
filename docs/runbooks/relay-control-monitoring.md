@@ -131,13 +131,22 @@ EOF
 - **`read` equals `open`:** it reads but does not acknowledge. Ask it to acknowledge what it has handled.
 - Nobody can acknowledge for another agent. Unacknowledged messages stop counting when they expire, 7 days after sending.
 
-### A holder that is parked on purpose
+### dev-worker-1 canary holder: retired 2026-12-20
 
-`RelayHolderObservationMissing` counts every approved host whose last holder report is older than 30 s. It cannot tell a
-broken holder from one that was stopped on purpose. The dev-worker-1 test holder is the second kind: paused and disabled
-since 2026-11-27, no open session, last report 2026-11-27 10:43Z. The alert fires until that holder is resumed or
-retired, or until the hub stops counting parked holders, and until then it also hides a second, really broken one. So
-check who it is, not only how many:
+Relay v0.25.6 retired the observation for holder `bbb151f1-a615-4e42-a8ef-215134a72dc5`, journal
+`bbe0a6fb-25ea-44f8-8c21-5cba89f07aeb`, on connector `b3b1be1a-275c-4a2e-b515-428b39c43171`
+at **2026-12-20T15:35:41Z**. Its last observation was `2026-11-27T10:43:19.291202Z`.
+The audited action emitted `holder.observation.retired`, `events.id = 39601`, operation
+`283e9b64-5fb9-47aa-8cec-e8c121430558`. In Phase 2, `relay-holder.service` and
+`relay-holder-control-plane.service` were stopped, disabled and moved into the evidence.
+The shared tmux connector is outside the holder retirement scope.
+
+Evidence is at `/share/ailab-archive/evidence/dw1-holder-retire-20261219/` (one copy by owner decision).
+Final `SHA256SUMS` SHA256: `475e0d21b52d301acdc5293ea53259d3d28d2e405619f551413f0900aed26997`
+(the manifest lists 301 files; the NAS copy verifies 301/301 OK, `nas_ok(phase7)`). Evidence directory total
+(`du -sb` on dev-worker-1, `SHA256SUMS` included): 939,823,090 bytes.
+The former parked observation no longer masks a second broken holder. Do not treat a stale report as this
+canary's expected background alert; identify the holder with the retained query:
 
 ```bash
 kubectl --context admin@ai -n relay exec -i relay-postgres-0 -- psql -U postgres -d relay -X <<'EOF'
@@ -151,9 +160,89 @@ COMMIT;
 EOF
 ```
 
-Expected while it is parked: one row, host `dev-worker-1`, holder `bbb151f1-a615-4e42-a8ef-215134a72dc5`, paused, no open
-session. Any other row is a real fault, and so is `relay_control_holders_unreported` or
-`relay_control_holder_journal_reports_missing` above 0. Change this section when that holder is resumed or retired.
+The retired observation must not appear. Investigate every returned row, and any
+`relay_control_holders_unreported` or `relay_control_holder_journal_reports_missing` value above 0.
+
+Phase 4 follows procedure v3.3.3: the owner's **2026-12-20 ~15:25Z** directive, “Do not wait. we don't care about
+downtime,” replaced the 24 h window with 30 minutes plus the no-restart inventory; it was not silently skipped.
+Window: **2026-12-20 15:41:41Z to 16:11:41Z** (T0 written to the evidence as epoch 1797781301; T0 instant checks
+passed 15:42:01Z). Hub roll in the window: **none** (the Relay pod had run since the v0.25.6 roll at 07:37:07Z with 0
+restarts and no new ReplicaSet; Keycloak's ReplicaSet for ailab #2359 was created at 15:30:13Z, before T0).
+Gate 4: **PASS**, run 16:12:04Z to 16:12:57Z. Over [T0, T1], `max_over_time` was 0 for
+`relay_control_holder_reports_stale`, `relay_control_holders_unreported` and
+`relay_control_holder_journal_reports_missing`; `relay_control_connectors_stale` max 0 (base 0); 60 samples for each
+gauge (floor 57); `min up{relay-control-plane}` 1; no holder or connector alert fired. Database checks: no stale holder
+rows; the connector approved, not revoked, no authority; holder sessions closed; orphan launch `4a49cdab` still open;
+no launch in the range. The observation read null at T1, and on dev-worker-1 neither holder unit could load and no
+holder process ran. Evidence: `phase4/operator/` (gate, database, log, T0 and T1 files); `SHA256SUMS` after the gate
+139 lines, `70d9a0e564b7ae15e46e467807346625bab88967a899a54b67d6599711f4d8d7`, NAS 139/139 (`nas_ok(phase5)`
+16:12:57Z).
+Gate 4c (no-restart inventory, script sha256
+`84810713ede3b6b9e46dcd2216fd378d6cec777f2251ec0ea1ae8246936fcca0`, checked before the run): **PASS** at 16:12Z.
+Inventory: 55 user and 436 system unit files, 4 user and 30 system timer lines, 20 scan roots (15 absent inputs
+recorded), 568 Exec lines, 242 cron lines, 810 launch lines, 256 named paths (211 files). References to the holder:
+0 in files, 0 in named paths. The two scan errors and the two dangling-symlink entries are one path, hit once per
+scan pass: `grep` could not open `/run/systemd/generator/multi-user.target.wants/systemd-networkd.service`, a
+dangling symlink to `../systemd-networkd.service` that netplan's systemd generator writes at every boot to enable
+networkd, and the script skipped it as a dangling symlink, by design. It cannot hide a restart mechanism: the symlink has no
+content of its own, the unit it names (`systemd-networkd.service`, enabled and active from the system unit path) was
+scanned in full through `systemctl cat` with every drop-in (0 holder references), and nothing holder-related writes
+it. There were no other scan errors. Evidence: `phase4/no-restart/` (38 files).
+Operator root check of every user's installed crontab (gate 4c step 5): **PASS**. `/var/spool/cron/crontabs` is
+empty (no installed crontab for any user), 0 references and 0 errors; `/etc/crontab` and `/etc/cron.*` were in the
+scanned cron lines with no reference.
+
+Phase 5–6 dispositions, each recorded after its verification passed:
+- **Reader AppRole, policy and SOPS entry: removed, not deferred.** [ailab #2546](https://git.chifor.me/cchifor/ailab/pulls/2546)
+  merged 17:18:54Z (`eaea3fbc`) and Flux applied it by 17:20:04Z; dev-worker-1's `relay-router-auth` is disabled and its
+  role-id and secret-id are deleted. Verified absent at 17:23Z (7 AppRole roles remain).
+- **Reader tokens and SecretIDs: revoked.** SecretID accessor `2600514a` destroyed and 1 token revoked, then the role
+  and policy deleted. The old login entity `entity_f3fbf36f` (no policy, no credential) was left as found.
+- **Remnant `a8f6211c` (`canary-pi-claude`): removed.** It never had a hub row (Phase 0). Its renderer state dir,
+  units, configs and unit files were removed in Phase 5 step 5 (~16:17Z), and `bindings.json` is `[]`.
+- **Profiles and bindings: revoked** (16:14:24Z to 16:14:55Z). Profiles `1d9a7d6e` r1 and `f25c187b` r1 revoked;
+  `fdb56ca5` had no row on any connector (recorded; nothing to revoke). Bindings `a0f57684` (operation `d145e3f0`) and
+  `d2871eec` (operation `72432c99`) revoked (202). Gate 5a PASS 16:15:37Z.
+- **Data: removed** (Phase 6, 19:46:38Z to 19:46:46Z, script `p6-rm-v2.sh` sha256 `af427c8a…`, every row re-verified
+  right before removal; gate 6b PASS): the NEW state dir with its stale `control.sock`, native homes (8 files), the
+  workspaces, profile-homes and tool-bindings dirs, the rest of the OLD state dir, the config dir's used-handoffs,
+  `service.json`, `profiles.json`, idle-upgrades and restaging, the renderer state of `a0f57684` and `d2871eec`, the
+  reader auth config (`agent.hcl`), and the 26 reviewed `/opt` targets (their four parent dirs kept, empty).
+  **Deferred: `/opt/relay/router-worker/*`**, because `relay-router-auth.service` is still installed (disabled,
+  inactive) and references `router-worker/4e7e04cc`. The shared tmux connector `b3b1be1a` and `/opt/relay/connector`
+  are untouched.
+- Range check after Phase 6, [19:46:46Z, 20:46:46Z]: the three holder gauges max 0 (120 samples each),
+  `relay_control_connectors_stale` max 0 (base 0), `up` min 1, the alert never fired; no launch in the range.
+
+Canary routes: Phase 7 removed `canary-pi-codex` and `canary-pi-claude` from the Router trust mapping after the
+refreshed checks at 20:48:51Z were clear (no other host binds a canary route; all 64 Router keys that grant one are
+revoked). `canary-pi-qwen` stays, because the Kubernetes Pi worker release
+(`kubernetes/components/relay-cluster-release/release.json`) uses it. The removal is in Git; the Router applies it at
+its next deliberate restart (it loads trust at startup), and the two route entries stay in the Router catalog until
+deleted through its config API (`relay-router-connection.md`).
+
+Keep the v3.2 orphan record: launch `4a49cdab` is left `open`, with its session `45724087` closed. Retirement does
+not rewrite the launch. Relay v0.25.6's live-launch accounting fix is recorded in
+[relay #996](https://git.chifor.me/cchifor/relay/pulls/996) and
+[relay #998](https://git.chifor.me/cchifor/relay/pulls/998); the orphan is tracked in
+[relay #995](https://git.chifor.me/cchifor/relay/issues/995).
+
+Maintenance provenance is the Phase 1 archived journals at the NAS evidence path above and the
+[ailab #2041 readback](https://git.chifor.me/cchifor/ailab/pulls/2041#issuecomment-147681)
+(2026-11-27, ~10:46Z), with the
+[handoff receipt](https://git.chifor.me/cchifor/ailab/pulls/2041#issuecomment-147480):
+
+- **OLD:** original `/home/c4/.local/state/relay-holder/journal.jsonl`, journal
+  `bbe0a6fb-25ea-44f8-8c21-5cba89f07aeb`, incarnation `bbb151f1-a615-4e42-a8ef-215134a72dc5`.
+  Pause: sequence 39, `holder-admission` paused, revision 9, operation `83b9da38-120f-4256-b027-e8e4c83e7617`.
+  Seal: sequence 40, `holder-maintenance-seal` sealed, revision 10, operation and seal ID
+  `5047800f-d9fd-4db0-be86-3fee445b94d2`. Read from the Phase 1 archive `phase1/records.tar.gz`; the journal events
+  carry no timestamps, so the time is the #2041 readback's.
+- **NEW:** original `/home/c4/.local/state/relay-holder-handoff-256a052b-75a6-4701-96ad-8b12afeaa50f/journal.jsonl`,
+  journal/incarnation `91e44418-a839-400a-a034-7172cf727f8e`; pause operation
+  `9f64d2aa-292e-4ca4-a359-953802855daa`, revision 1, unsealed in the handoff readback.
+
+The workstation operation log was lost to scratchpad cleanup; it is not the source for these records.
 
 ## Rotation, rollback and evidence
 
