@@ -20,7 +20,7 @@ Owner decisions (2026-11-26, operator session):
 | Router key | `key_f01d078c1542`, route `claude-sub-opus` only, 90 days. It is separate from the controller's key `specpulse`. |
 | Image | `registry.chifor.me/specpulse/specpulse`, pushed by specpulse's `publish.yml` as `sha-<40 hex>` with the scoped push user `specpulse-ci` (`specpulse/**`; docs/runbooks/registry-cache.md). |
 | Edge | The `specpulse` entry in `kubernetes/edge/hostnames.yaml` (`exposure: private`, `auth: native`). The Caddy route admits the admin tier only. During Recreate or chart maintenance, admitted clients get the temporary HTML or JSON 503. The hosted maintenance switch has no effect here. |
-| Data | PVC `specpulse-data`, 25Gi, `qnap-iscsi` (RWO, Retain). It holds the database, clones and `/data/backups`. Velero file-system backup runs daily; the pod's pre-backup hook writes an app-consistent copy first. |
+| Data | PVC `specpulse-data`, 40Gi since 2026-12-20, `qnap-iscsi` (RWO, Retain; it grows online, never shrinks). It holds the database, clones and `/data/backups`: about six copies of the database, so size it at about 6x the database's growth. The sizing is in the PVC patch's comment in `kubernetes/apps/apps/specpulse/kustomization.yaml`. Velero file-system backup runs daily; the pod's pre-backup hook writes an app-consistent copy first. |
 
 ## Update to a new specpulse release
 1. specpulse merges to `main`. Run `publish.yml` (workflow_dispatch on `main`) and note the run and the commit.

@@ -456,7 +456,14 @@ patches:
                   requests:
                     memory: 1Gi
   # Block storage for the SQLite database: Trident iSCSI, ReadWriteOnce, Retain, honours fsGroup.
-  # Size 25Gi (owner decision 2026-12-18). The next checked backup exceeds the remaining free space.
+  # Size 40Gi since 2026-12-20 (owner's standing approval for ailab changes). The database is 3.05 GiB, with 2.94 GiB
+  # free: the next roll's backup (a full copy before pruning) no longer fits, and a failed backup leaves no pod. The
+  # volume holds about 6 copies of the database (live + five rotating) plus 2.7 GiB of other files, so each GiB the
+  # database grows costs about 6 GiB here.
+  # 40Gi gives about 16.9 GiB free. That leaves about 13 GiB once runs 31-32 (about +0.5 GiB) are in all the backups,
+  # still room for a roll's copy and the kartra.com refresh snapshot (database + 1 GiB) together, with about 2x the
+  # database to spare. 35Gi would leave about 1 GiB in that case.
+  # Before that: 25Gi (owner decision 2026-12-18), when the next checked backup exceeded the remaining free space.
   # Grow the volume before replacing the pod so the init container can finish without removing backups.
   # The database grew to 2.08 GiB with only 1.81 GiB free. Retention worked as configured: five rotating
   # copies total 8.69 GiB. Additional backup files total 0.75 GiB. Confirmed expansion on qnap-iscsi.
@@ -473,7 +480,7 @@ patches:
         value: qnap-iscsi
       - op: replace
         path: /spec/resources/requests/storage
-        value: 25Gi
+        value: 40Gi
   # The Router seat: the public origin (pods reach it over the NetworkPolicy's 443 egress; it resolves to Cloudflare
   # public addresses, outside the policy's private-range exclusions). [router] is the Messages seat on claude-sub-opus;
   # [router-chat] (specpulse ADR 0012) is the Chat Completions seat on pool-codex, PROVISIONED for the astra profile
