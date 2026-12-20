@@ -98,6 +98,15 @@
         fail_msg: Set pr_reviewer_wheel_url and pr_reviewer_wheel_sha256 to the reviewed release.
       when: pr_reviewer_mode in ['staged', 'packaged']
 
+    - name: Validate the packaged review approval setting
+      ansible.builtin.assert:
+        that:
+          - pr_reviewer_review_approve is boolean
+        fail_msg: >-
+          pr_reviewer_review_approve must be a real boolean, not a string. On the command line use
+          -e '{"pr_reviewer_review_approve": false}' (plain -e key=false passes the string "false").
+      when: pr_reviewer_mode in ['staged', 'packaged']
+
     - name: Validate the packaged reconciliation interval
       ansible.builtin.assert:
         that:

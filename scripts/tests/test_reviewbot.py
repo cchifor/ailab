@@ -4971,8 +4971,8 @@ class ReviewerModeTest(unittest.TestCase):
         self.block = self.main[0]["block"]
         self.activation = self.main[2]
         self.env.filters["hash"] = lambda value, name: hashlib.new(name, value.encode()).hexdigest()
-        (self.mode, self.fleet, self.rollback, self.mixed, self.pins, self.interval, self.seat, self.ingress) = [
-            t for t in self.block if "ansible.builtin.assert" in t]
+        (self.mode, self.fleet, self.rollback, self.mixed, self.pins, self.approve_check, self.settings, self.seat,
+         self.ingress) = [t for t in self.block if "ansible.builtin.assert" in t]
         self.values = dict(reviewer_vars("reviewer-1"), **self.main[0]["vars"],
                            ansible_check_mode=False, groups={}, hostvars={}, ansible_play_batch=[],
                            inventory_hostname="a", ansible_managed="managed",
@@ -5868,19 +5868,60 @@ class ReviewerModeTest(unittest.TestCase):
         self.assertEqual([("reviewer.service", False, "stopped"), ("reviewbot.service", True, "started")],
                          [a for a in self.actions(self.main) if isinstance(a, tuple)])
 
+    def test_packaged_review_approve(self):
+        import tomllib
+
+        template = (self.role / "templates/config.toml.j2").read_text(encoding="utf-8")
+        default = self.tasks("defaults/main.yml")["pr_reviewer_review_approve"]
+        self.assertIs(default, True)
+        conditions = self.approve_check["ansible.builtin.assert"]["that"]
+        self.assertIn('-e \'{"pr_reviewer_review_approve": false}\'', self.approve_check["ansible.builtin.assert"]["fail_msg"])
+        for mode in ("legacy", "off"):
+            self.values.update(pr_reviewer_mode=mode)
+            self.assertFalse(self.matches(self.approve_check["when"]))
+        # The headline guarantee: the default render is textually what the template hardcoded before.
+        self.values.update(pr_reviewer_mode="packaged", pr_reviewer_review_approve=default)
+        self.assertIn("\napprove = true\n", self.render(template))
+        for mode in ("staged", "packaged"):
+            self.values.update(pr_reviewer_mode=mode)
+            self.assertTrue(self.matches(self.approve_check["when"]))
+            for value in (default, False, "false", 0):
+                with self.subTest(mode=mode, value=value):
+                    self.values["pr_reviewer_review_approve"] = value
+                    self.assertEqual(type(value) is bool, self.matches(conditions))
+                    if type(value) is bool:
+                        self.assertIs(tomllib.loads(self.render(template))["review"]["approve"], value)
+
+    @unittest.skipUnless(importlib.util.find_spec("reviewer"), "put the pinned reviewer wheel on PYTHONPATH")
+    def test_reviewer_loader_accepts_both_approval_settings(self):
+        from reviewer.config import load as load_config
+
+        template = (self.role / "templates/config.toml.j2").read_text(encoding="utf-8")
+        with tempfile.TemporaryDirectory() as directory:
+            path = pathlib.Path(directory) / "config.toml"
+            for host in ("reviewer-1", "reviewer-2"):
+                for mode in ("staged", "packaged"):
+                    for approve in (True, False):
+                        with self.subTest(host=host, mode=mode, approve=approve):
+                            self.values.update(reviewer_vars(host), pr_reviewer_mode=mode,
+                                               pr_reviewer_reserved_repos=[] if mode == "packaged" else ["cchifor/forge"],
+                                               pr_reviewer_review_approve=approve)
+                            path.write_text(self.render(template), encoding="utf-8")
+                            self.assertIs(load_config(str(path)).approve, approve)
+
     def test_packaged_reconciliation_interval(self):
         for mode in ("legacy", "off", "staged", "packaged"):
             self.values.update(pr_reviewer_mode=mode)
-            self.assertEqual(mode in ("staged", "packaged"), self.matches(self.interval["when"]))
+            self.assertEqual(mode in ("staged", "packaged"), self.matches(self.settings["when"]))
         for value in (None, True, "60", 60.0, 29, 30, 60, 300, 301, 3600):
             with self.subTest(value=value):
                 self.values["pr_reviewer_packaged_reconcile_s"] = value
                 valid = type(value) is int and value in (30, 60, 300)
-                self.assertEqual(valid, self.matches(self.interval["ansible.builtin.assert"]["that"]))
+                self.assertEqual(valid, self.matches(self.settings["ansible.builtin.assert"]["that"]))
 
     def test_longest_reconciliation_interval_stays_under_the_discovery_alert(self):
         # The engine jitters each cycle by x0.8-1.2; allow two minutes of scan time on top.
-        bound, = [int(m.group(1)) for c in self.interval["ansible.builtin.assert"]["that"]
+        bound, = [int(m.group(1)) for c in self.settings["ansible.builtin.assert"]["that"]
                   for m in [re.search(r"pr_reviewer_packaged_reconcile_s <= (\d+)", str(c))] if m]
         rules = (ROOT / "kubernetes/apps/infrastructure/monitoring/reviewer-rules.yaml").read_text()
         threshold = int(re.search(r"reviewer_discovery_age_seconds\{[^}]*\}\) > (\d+)", rules).group(1))
