@@ -36,6 +36,7 @@ TEMPLATE = os.path.join(PRESETS, "repository-template-settings.ops")
 REVIEWER = os.path.join(PRESETS, "reviewer-onboard.ops")
 REVIEWER_CHECK = os.path.join(PRESETS, "reviewer-onboard-check.ops")
 WB_OUTDATED = os.path.join(PRESETS, "workbricks-main-allow-outdated.ops")
+RELEASE_READ = os.path.join(PRESETS, "reviewer-release-read.ops")
 # The bots-only `main` rule, as read from the live protected_branch rows of cchifor/workbricks-apps and cchifor/relay on
 # 2026-11-25 (identical but for relay's status context): reviewer-claude=47, reviewer-codex=48, chifor=3.
 REVIEWER_PROTECTION = {
@@ -439,13 +440,22 @@ class GiteaOwnerOpTest(unittest.TestCase):
             (WB_OUTDATED, [], "owner-op-workbricks-main-allow-outdated",
              ["1. PATCH /repos/cchifor/workbricks/branch_protections/main  body workbricks-main-allow-outdated.json "
               "{block_on_outdated_branch}  expect 200"]),
+            # Read on one repository, and nothing else: no --var can point it at another repository.
+            (RELEASE_READ, [], "owner-op-reviewer-release-read",
+             ["1. PUT /repos/cchifor/reviewer/collaborators/reviewer-claude  body "
+              "reviewer-release-read-collaborator.json {permission}  expect 204",
+              "2. PUT /repos/cchifor/reviewer/collaborators/reviewer-codex  body "
+              "reviewer-release-read-collaborator.json {permission}  expect 204"]),
         )
         for ops, args, name, lines in cases:
             with self.subTest(ops=os.path.basename(ops)):
                 r = self.run_script(ops, *args, execute=False)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn(f"{len(lines)} call(s)", r.stdout)
-                self.assertIn(f"{name}-<utc>-<random>, scopes write:repository", r.stdout)
+                # The whole scope list, not a prefix of it: an added scope must fail the test.
+                head = [l for l in r.stdout.splitlines() if f"{name}-<utc>-<random>, scopes " in l]
+                self.assertEqual(len(head), 1, r.stdout)
+                self.assertTrue(head[0].endswith(f"{name}-<utc>-<random>, scopes write:repository"), head[0])
                 plan = [m.group(1) for l in r.stdout.splitlines()
                         for m in [re.match(r"\[[^]]*\]\s+(\d+\. .*)$", l)] if m]
                 self.assertEqual(plan, lines)
@@ -458,7 +468,8 @@ class GiteaOwnerOpTest(unittest.TestCase):
                      "reviewer-onboard.ops", "reviewer-onboard-collaborator.json",
                      "reviewer-onboard-protection.json", "reviewer-onboard-check.ops",
                      "reviewer-onboard-protection-check.json", "required-contexts-home.txt",
-                     "workbricks-main-allow-outdated.ops", "workbricks-main-allow-outdated.json"):
+                     "workbricks-main-allow-outdated.ops", "workbricks-main-allow-outdated.json",
+                     "reviewer-release-read.ops", "reviewer-release-read-collaborator.json"):
             with open(os.path.join(PRESETS, name), "rb") as f:
                 self.assertNotIn(b"\r", f.read(), name)
         # ONE field: a partial PATCH keeps every other setting of the rule.
@@ -466,6 +477,8 @@ class GiteaOwnerOpTest(unittest.TestCase):
             body = json.load(f)
         self.assertEqual(list(body), ["block_on_outdated_branch"])
         self.assertIs(body["block_on_outdated_branch"], False)  # the JSON boolean, not 0
+        with open(os.path.join(PRESETS, "reviewer-release-read-collaborator.json"), encoding="utf-8") as f:
+            self.assertEqual(json.load(f), {"permission": "read"})
         with open(os.path.join(PRESETS, "repository-template-settings.json"), encoding="utf-8") as f:
             self.assertEqual(json.load(f), TEMPLATE_SETTINGS)
         with open(os.path.join(PRESETS, "renovate-onboard-collaborator.json"), encoding="utf-8") as f:
@@ -484,7 +497,7 @@ class GiteaOwnerOpTest(unittest.TestCase):
         self.assertEqual(list(check), list(REVIEWER_PROTECTION))
         self.assertEqual({k for k in check if check[k] != body[k]}, {"status_check_contexts"})
         # Both presets mint with the same scopes line and make the same calls in the same order; only the protection
-        # body's file name differs. (The dry-run assertion above would also pass a scope added after this one.)
+        # body's file name differs. (The dry-run test above also refuses an added scope.)
         def calls(path):
             with open(path, encoding="utf-8") as f:
                 return [l for l in f.read().splitlines() if l.startswith("# scopes:") or (l and not l.startswith("#"))]

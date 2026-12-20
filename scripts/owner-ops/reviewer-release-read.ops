@@ -1,0 +1,16 @@
+# reviewer-release-read: give the two review bots READ on the private cchifor/reviewer, and nothing else, so each
+# reviewer host can download its own release wheel. Approved by the owner on 2026-12-20.
+#   scripts/gitea-owner-op.sh scripts/owner-ops/reviewer-release-read.ops             # dry run
+#   scripts/gitea-owner-op.sh scripts/owner-ops/reviewer-release-read.ops --execute
+# Why: the role's "Fetch and verify the release wheel" task (ansible/roles/pr_reviewer/files/fetch-wheel.py) sends
+# each host's own packaged PAT, and neither bot could read the repository: the 0.3.1 converge on 2026-12-20 got
+# HTTP 404 for a release asset that exists (with each host's PAT, GET /user named the right bot and
+# GET /repos/cchifor/reviewer answered 404), so the wheel had to be pre-seeded. With read, a host with a cold cache
+# downloads the wheel itself; pre-seeding stays the fallback (docs/runbooks/dev-workers.md).
+# Scope: one repository, permission `read` (the body), as direct collaborators. No team membership, no write, no
+# other repository. Read does not make the bots review cchifor/reviewer: the reviewer allowlist in
+# ansible/roles/pr_reviewer/defaults/main.yml admits repositories. Collaborators need repository admin, which the
+# routine identities do not hold: an owner operation.
+# scopes: write:repository
+PUT /repos/cchifor/reviewer/collaborators/reviewer-claude reviewer-release-read-collaborator.json 204
+PUT /repos/cchifor/reviewer/collaborators/reviewer-codex reviewer-release-read-collaborator.json 204
