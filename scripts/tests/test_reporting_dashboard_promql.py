@@ -167,7 +167,8 @@ def estate():
                        "models": {"fable": "0x56 1x6 0x8", "opus": "0x70"}},
             "codex": {"up": "1x70", "discovery": "30x70", "oldest": "0x20 4000x50", "queued": "0x20 3x50",
                       "parked": "0x24 1x10 0x36", "running": "0x10 30x2 0x58",
-                      "models": {"astra": "0x9 1x4 0x20 1x3 0x30", "luna": "0x15 1x3 0x15 1x3 0x30"}}}
+                      "models": {"astra": "0x9 1x4 0x20 1x3 0x30", "luna": "0x15 1x3 0x15 1x3 0x30"},
+                      "busy": {"astra": "0+12x69", "luna": "0x70"}}}
     for inst, kind, name in ((R1, "claude", "reviewer-1"), (R2, "codex", "reviewer-2")):
         L = {"job": "reviewer-node", "instance": inst, "kind": kind, "exported_instance": name}
         k = spec[kind]
@@ -179,6 +180,9 @@ def estate():
         s.add("reviewer_running_job_age_seconds", L, k["running"])
         for model, values in k["models"].items():
             s.add("reviewer_model_parked", {**L, "seat": "router", "model": model}, values)
+        # Reviewer 0.3.1 exports busy time per model; codex runs it here, claude stays on 0.3.0 (routing fallback).
+        for model, values in k.get("busy", {}).items():
+            s.add("reviewer_model_busy_seconds_total", {**L, "seat": "router", "model": model}, values)
     # A frozen leftover claude instance (its process gone, the file left) with a stale queue and a parked seat: it
     # must not move the live claude off fable at 30 m, nor add its queue.
     R3 = "192.168.0.26:9100"
@@ -251,8 +255,11 @@ def expr_tests():
         ("per model: codex's queue on no model while its seat is parked", expr("Reviews per Model", "C"), "30m",
          [sample({"kind": "codex", "model": "no model"}, 3)]),
         ("per model: no codex line while it is down", expr("Reviews per Model", "C"), "60m", []),
-        ("per model: codex's running review on luna while astra is parked", expr("Reviews per Model", "D"), "12m",
-         [sample({"kind": "codex", "model": "luna"}, 1)]),
+        # Active is exact where 0.3.1 exports busy time: 12 busy seconds a minute on astra is 0.2 reviews in
+        # progress on average, and luna's 0 replaces the routing guess for the same line.
+        ("per model: codex's active reviews are exact busy time per model",
+         f"round({expr('Reviews per Model', 'D')}, 0.001)", "12m",
+         [sample({"kind": "codex", "model": "astra"}, 0.2), sample({"kind": "codex", "model": "luna"}, 0)]),
         ("per model: codex's empty queue on luna while astra is parked", expr("Reviews per Model", "C"), "12m",
          [sample({"kind": "codex", "model": "luna"}, 0)]),
         ("per model: codex's queue on no model while both models are parked", expr("Reviews per Model", "C"),

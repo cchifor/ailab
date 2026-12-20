@@ -418,6 +418,11 @@ class ReviewerRow(unittest.TestCase):
         for target, metric in zip(p["targets"], ["reviewer_pending", "reviewer_running_job_age_seconds"] * 2):
             with self.subTest(target["refId"]):
                 self.assertIn(metric, target["expr"])
+                if metric == "reviewer_running_job_age_seconds":
+                    # Exact busy time from reviewer 0.3.1 first; the routing figure only where it is absent.
+                    exact, _, fallback = target["expr"].partition(" or ")
+                    self.assertTrue(exact.startswith("sum by (kind, model) ((rate(reviewer_model_busy_seconds_total"))
+                    self.assertIn(metric, fallback)
                 self.assertIn('* on() group_right() ', target["expr"])
                 self.assertIn('label_replace(', target["expr"])
 
