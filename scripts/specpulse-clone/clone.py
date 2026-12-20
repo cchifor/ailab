@@ -9,6 +9,7 @@ settings row, and the operational schedule and contributor visibility. The first
 2026-12-20, the second refresh (plans/2026-12-20-specpulse-kartra-refresh-delta.md): the base is the 12-18 refresh's
 result, as the workspace's restore point from 2026-12-18 18:59Z keeps it. That file is never opened in place (it has
 an empty -wal and a -shm beside it): it is pinned by digest and byte-copied into the stage, and only the copy is opened.
+At 20:12Z the owner chose to copy run 32 as it is: its queued assessment jobs are copied queued (QUEUED_OK).
 
 One file, fed on stdin:  kubectl exec -i <pod> -- python - <command> [args...] < clone.py
 Every command fails closed (nonzero exit) and prints only counts, digests, booleans, table and route names, and exception
@@ -99,6 +100,11 @@ REQUEST_TABLES = ("run_requests", "validation_requests", "insight_requests", "te
 # Terminal job states: everything outside the app's own open set (migration 0004's jobs_active index: queued, deferred,
 # reserved, sent, received). 2026-12-18: the source has 2 'cancelled' jobs (a requirement no longer queued).
 TERMINAL_JOBS = ("done", "failed", "superseded", "cancelled", "lost")
+# 2026-12-20 20:12Z, the owner: "Copy run 32 as it is". Runs 31 and 32 left their assessment jobs queued (run 31's seat
+# was parked; run 32 had no agents stage), and the copy keeps them queued. A queued job is not in flight: only a run's
+# agents stage takes one (agent/runner.py). quiet() accepts exactly these: state 'queued', never dispatched, no attempt,
+# no reservation, counted by the run that created them. Any other count, run or open state still refuses.
+QUEUED_OK = {31: 1237, 32: 112}
 SIDECARS = ("-wal", "-shm", "-journal")
 MIN_SECRET = 12
 # smoke: every parameterless GET route must answer 200, except these (the inner app has no /login in hosted mode)
@@ -220,7 +226,12 @@ def quiet(c, *, integrity):
         k = n("select count(*) from schedule_fires where state = 'started'")
         k and p.append(f"schedule_fires started {k}")
         k = n(f"select count(*) from jobs where state not in ({','.join('?' * len(TERMINAL_JOBS))})", *TERMINAL_JOBS)
-        k and p.append(f"non-terminal jobs {k}")
+        queued = dict(c.execute(
+            "select created_run, count(*) from jobs where state = 'queued' and dispatched_run is null and attempts = 0"
+            " and reservation_tokens is null and reserved_usd is null group by created_run").fetchall())
+        if queued == QUEUED_OK:  # all of them or none: a partial match accepts nothing
+            k -= sum(QUEUED_OK.values())
+        k and p.append(f"non-terminal jobs {k} (queued as pinned, by run: {queued == QUEUED_OK})")
         k = n("select count(*) from validation_calls where settled = 0")
         k and p.append(f"unsettled validation calls {k}")
         k = n("select count(*) from agent_calls where state in ('prepared', 'sent')")
@@ -250,7 +261,8 @@ def cmd_gate(db, mode):
     if p:
         print("BUSY:", "; ".join(p))
         sys.exit(3)
-    print(f"GATE {mode} QUIET (historical lost agent calls: {lost})")
+    print(f"GATE {mode} QUIET (historical lost agent calls: {lost}; queued jobs kept as pinned: "
+          f"{sum(QUEUED_OK.values())})")
 
 
 def cmd_migcheck(db):

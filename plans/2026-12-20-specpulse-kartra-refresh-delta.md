@@ -4,6 +4,10 @@ The owner, 2026-12-20 ~16:09Z: "merge the new data from specpulse.chifor.me to s
 finish, then copy". The owner re-keys the standalone's model account, the queued work of runs 31 and 32 finishes there,
 and then the complete data is copied.
 
+> **20:12Z: superseded in part.** The owner decided "Copy run 32 as it is": no new run, and the queued jobs are copied
+> as they are. See [the addendum](#addendum-2012z-copy-run-32-as-it-is) at the end. The rest of this file still holds
+> where the addendum does not change it.
+
 This repeats the 2026-12-18 refresh (`plans/2026-12-18-specpulse-kartra-refresh-plan.md`, record
 `docs/runbooks/specpulse-kartra-refresh-20261218.md`), whose plan and tooling Codex reviewed (round 1 BLOCK, round 2
 APPROVE WITH FIXES). This file names only what differs. The step order, the locks, the stage, scan, transfer, sanitize,
@@ -233,3 +237,136 @@ Verdict: **APPROVE WITH FIXES**: six fixes and three notes. All were addressed i
 | 7 | Note: a Quality row created and deleted after the roll cannot be seen | Documented; counts read after the roll and at resume |
 | 8 | Note: the no-writer assumption | Documented; sidecars checked before and after hashing |
 | 9 | Note: require `LAST >= 32`; run the runs check before cleanup; check the helper's image independently | All three |
+
+## Addendum, 20:12Z: copy run 32 as it is
+
+### Decisions
+
+- **20:03:56Z.** The owner re-added the standalone's router account: `model_accounts` id 2, "LLM Router 2", method
+  `router`. It was selected at 20:04:18Z, and that save wrote all five `settings` rows.
+- **20:12Z.** The owner decided: "Copy run 32 as it is". There is no new run.
+  - Run 32 had no `agents` stage: 0 agent calls, and its judgement jobs are still queued.
+  - So the AI assessments on its pages are carried from run 29 (12-18). The owner accepts that.
+- **The standalone's volume.** #2554 grew it from 25Gi to 35Gi. It merged at 19:58:59Z and resized online at 20:01:25Z,
+  with no pod restart. #2556 (40Gi) was closed as superseded.
+
+### Facts (read-only, 20:13Z to 20:18Z)
+
+| | Standalone | Hosted workspace |
+|---|---|---|
+| Image | `6d07f0db` (specpulse `4eaa93a9`, #154), since 19:29:02Z (#2553) | `73d75774` (specpulse `d779d66b`, #152), since #2548 |
+| Migrations | 30, to `0030_repository_quality` | 30, to `0030_repository_quality` |
+| Runs | 32. None running, no lease, no pending request or schedule fire | 29 |
+| Open jobs | 1,349 `queued`: 1,237 created by run 31 and 112 by run 32 (details below) | none |
+| Agent calls | 17,202, the last created at 04:05:55Z | |
+| Quality | 20 `quality_jobs`, all `done` | 0 rows in all eight Quality tables |
+| Database | 3,275,644,928 B, plus a 57,712 B WAL | 2,394,718,208 B. Last written at 17:40:21Z (the roll's migrations); no WAL |
+| Free on `/data` | 13,293,441,024 B of 35Gi | 20,406,050,816 B of 30Gi |
+
+- **The queued jobs.**
+  - None has a `dispatched_run`, an attempt or a reservation.
+  - None has been updated since 12:34:42Z.
+  - Only a run's `agents` stage takes a queued job (`agent/runner.py`; `recover_in_flight` in `agent/lifecycle.py`).
+    The schedule never takes one outside a run.
+- **The standalone's schedule** is `0 4 * * 0`, with `schedule_assessments` off. So the next scheduled run is
+  12-27 04:00Z.
+- **Settings.** Salted digests of every effective field were compared at 20:17Z; no value was printed.
+  - The 20:04:18Z save changed only `judgement.seat`, compared with the 16:28Z backup.
+  - Outside `judgement`, the workspace and the standalone differ only in `operational.schedule_cron`, which is carried.
+  - Inside `judgement` (carried whole), they differ only in `refusal_fallback`.
+  - Both sides have the same 45 fields.
+  - So `settings_writes` has nothing to refuse.
+- **Source-only state, cleared by the copy as before.** The standalone now has:
+  - 2 stored secrets: `github_token`, and the new account's key `account_05320e…`. Both become scan needles.
+  - 1 model account, 1 workspace connection, and 1 seat park.
+- **`token_spend`.**
+  - 2 settled rows are bound to the dropped account (id 1), which #2547 allows.
+  - The 7 `pending` rows are from run 27 (12-17 10:07Z). The workspace holds the same 7 rows since the 12-18 copy.
+- **Backups that still hold the dropped account:** `specpulse-20261220T020955Z.db` (0029), `…T133811Z.db` (0029) and
+  `…T162809Z.db` (0030).
+  - The two newer backups (`…T181134Z`, `…T193404Z`) no longer hold it.
+  - Five rotate, and each new backup (a roll, or the daily one at about 02:05Z) prunes the oldest. So `…T162809Z` lasts
+    through three more backups.
+- **The builds.** `6d07f0db` adds two specpulse PRs to `73d75774`. Neither adds a migration or a settings field.
+  - #153, router discovery: `agent/router_seat.py`, `providers/`, `web/model_accounts.py`.
+  - #154: at start, the hosted provision worker now requires the create-realm grant and an admin read that answers 200
+    (`AdminApiAudienceMissing` otherwise). On Keycloak 26.8.2+, the installer also links `kc-admin-api` to
+    `sp-provision`. That link has been live on the hosted Keycloak since 17:55:05Z (`docs/runbooks/specpulse-hosted.md`,
+    "Incident 2026-12-20").
+
+### What changes
+
+1. **The hosted release to `6d07f0db`.** This is "Risks left", item 3: the release takes the standalone's newest build,
+   and the tooling's pin follows it.
+   - `run.sh` requires both pods on `podcheck.py`'s one `WANT`: `one_pod` checks the source pod too. So with the hosted
+     on `73d75774`, `check` refuses at the source.
+   - The release is done as in #2548: `deployment.yaml`'s three images, `test_specpulse_hosted_phase2.py`'s pins and the
+     runbook's release paragraph. The install Job is untouched.
+   - **No new restore point.** There is no migration, so a rollback is the pin's revert. The workspace has not been
+     written since 17:40:21Z, so `.pre-roll-20261220-73d75774` plus `73d75774`'s own migrations still rebuild it. A
+     fourth copy of 2.39 GB would cut `check`'s margin from 2.57 GiB to 0.34 GiB (see "Free space" below). If the
+     operator wants one anyway, `customers` grows to 40Gi first, as #2545 did.
+   - **Check after the roll**, as the runbook says:
+     - 2/2 ready for 2 minutes, with no `provision` restart (#154's start checks);
+     - migrations still 30, integrity, 29 runs, `secret-check`, the seat probe, and LAN and public `/login` 200;
+     - the Quality tables still empty, and the workspace file's last write.
+
+     If `provision` stops, specpulse.ai answers 503, as it did after the `73d75774` roll until 17:56Z: revert the pin
+     at once.
+2. **The image pin.** `podcheck.py` `WANT` and `helper.yaml` move to `6d07f0db`.
+3. **The queued jobs** (`QUEUED_OK`, in `quiet()`). The gate accepts exactly `{31: 1237, 32: 112}`: jobs that are
+   `queued`, with `dispatched_run` NULL, 0 attempts and no reservation, counted by `created_run`.
+   - It is all or nothing. One job more or fewer, another run, or any other open state still refuses, and so does
+     everything else the gate checks.
+   - The same function serves the source's live and file gates, precheck and sanitize, so all four accept the same set.
+   - The gate prints the kept count.
+   - **What it means on specpulse.ai:** the workspace gets 1,349 queued assessment jobs. Its schedule stays paused
+     (carried), so nothing takes them until someone starts a run there. That run assesses them with the workspace's own
+     seat and budget, or supersedes the ones whose inputs no longer match the run's.
+4. **`SCAN_PRIOR`** = `/data/backups/specpulse-20261220T162809Z.db`.
+   - If it has rotated away, name another of the three backups listed in Facts.
+   - If none is left, stop and report (Order, step 5, of the original plan).
+5. **`runs-compare.py`** with `LAST=32`, unchanged.
+
+### Order, from the operator's go
+
+1. This tooling PR, merged.
+2. The hosted release PR, then the checks after the roll.
+3. Read the state again before `check`:
+   - on the standalone: still 32 runs, the queued set unchanged (the gate checks it too), the free space, and
+     `…T162809Z` present;
+   - on the hosted: the Quality tables and the file's last write.
+   - **If a run has started on the standalone, tell the operator before `snapshot`.** A run changes the queued set, and
+     the gate would refuse anyway.
+4. The refresh with a new STAMP, as in Order step 6 above:
+   - `snapshot` only from 03:00Z to 22:59Z;
+   - no standalone roll from `snapshot` until the copy is removed;
+   - `runs-compare.py` with `LAST=32`, after `postcheck` and before `cleanup`.
+5. A record PR.
+
+### Free space
+
+- **Target.**
+  - `check` needs 4 x source + base + 2 GiB: 4 x 3,275,702,640 + 2,394,669,056 + 2,147,483,648 = 17,644,963,264 B
+    (16.43 GiB).
+  - That leaves a margin of 2.57 GiB against today's free space.
+  - The source does not grow while no run starts.
+- **Source.**
+  - `snapshot` needs the source + 1 GiB: 4.05 GiB, against 12.38 GiB free.
+  - A roll's backup copy at the same time would still fit, but no roll may start while the snapshot exists.
+
+### Tests
+
+- `test_quiet.py` (new) runs `quiet()` on synthetic databases. These pass:
+  - the pinned set, with terminal history;
+  - no open job at all.
+
+  These refuse:
+  - one job more or fewer, a job of run 33, run 31's share alone, or a pinned job without a run;
+  - a pinned job that was dispatched, attempted, or reserved (tokens or USD);
+  - the set beside one reserved, deferred or received job;
+  - a running run, a lease row, an agent call in flight, a held reservation, or an unfinished Quality job beside the set.
+- `test_scan.py`, `test_inflation.py` and `test_transfer.sh` pass with the new pin (python 3.12, in a container).
+- `gate live` with this `clone.py`, read-only in the standalone pod at 20:23:00Z, printed: "GATE live QUIET (historical
+  lost agent calls: 0; queued jobs kept as pinned: 1349)". `migcheck`: 30, an exact match with the image.
+- Workstation results are indications only, given its memory defect.
