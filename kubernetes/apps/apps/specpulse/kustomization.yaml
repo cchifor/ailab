@@ -291,8 +291,12 @@ images:
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
   # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
   # Hosted provision worker and Keycloak 26.8.2's kc-admin-api scope (#154), unchanged schema 0030. Hosted code
-  # only: the standalone keeps the same behaviour as #153. Rollback to #153 by restoring the pin below after the
-  # lease and queues are clear.
+  # only: the standalone keeps the same behaviour as #153.
+  # DISK, before ANY further roll (this rollback included): the backup init copies the database before it prunes,
+  # and a failed copy leaves Recreate with no pod. After this roll /data has about 3.16 GB free against a 3.28 GB
+  # database, so free space (or grow the volume) until `df -B1 /data` exceeds the size of /data/specpulse.db.
+  # Rollback to #153, in order: (1) make room as above; (2) wait until the lease and queues are clear;
+  # (3) restore the pin below.
   # sha256:e1d8c55b6d0d2bed8e7830b55add9e5c1499ca462384abb3890441fb7282dc8d (main 14e0a16d, publish run 200034)
   #
   # Router discovery of Claude routes (#153), unchanged schema 0030. Settings > LLM Router > Find routes now offers
