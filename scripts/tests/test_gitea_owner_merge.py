@@ -513,7 +513,9 @@ class GiteaOwnerMergeTest(unittest.TestCase):
     def test_shipped_context_files_are_lf_and_match_the_live_lists(self):
         d = os.path.join(REPO, "scripts", "owner-ops")
         # workbricks: GET /branches/main on 2026-11-27 (enable_status_check, one required context).
-        expected = {"platform": REQUIRED_PLATFORM, "ailab": [], "workbricks": ["CI / verify (pull_request)"]}
+        # home: the rule scripts/owner-ops/reviewer-onboard-check.ops applies (2026-12-20).
+        expected = {"platform": REQUIRED_PLATFORM, "ailab": [], "workbricks": ["CI / verify (pull_request)"],
+                    "home": ["CI / check (pull_request)"]}
         for repo, want in expected.items():
             with open(os.path.join(d, f"required-contexts-{repo}.txt"), "rb") as f:
                 raw = f.read()
@@ -930,6 +932,23 @@ class GiteaOwnerMergeTest(unittest.TestCase):
         self.assertEqual(len(self.mints()), 1, "the pin token only; no merge token")
         self.assertEqual(len(self.deletes()), 1)
         self.assertEqual(self.merge_bodies(), [])
+
+    def test_home_needs_only_its_contexts_file(self):
+        # cchifor/home (2026-12-20) needs no special handling beyond its contexts file (only platform has some: the
+        # fleet-pin hold). Green with that one context: the dry run would merge. Without it: it would wait.
+        home_rule = {"name": "main", "protected": True, "enable_status_check": True,
+                     "status_check_contexts": ["CI / check (pull_request)"]}
+        self.scenario(repo="home", branch=home_rule, statuses=[[status("CI / check (pull_request)", "success", 101)]])
+        r = self.run_script("home", "7", HEAD, execute=False)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("would merge", r.stdout)
+        self.assert_nothing_but_reads()
+        self.assertEqual(self.hold_reads(), [])
+        self.fresh()
+        self.scenario(repo="home", branch=home_rule, statuses=[[status("CI / verify (pull_request)", "success", 101)]])
+        r = self.run_script("home", "7", HEAD, execute=False)
+        self.assertEqual(r.returncode, 6, r.stdout + r.stderr)
+        self.assert_nothing_but_reads()
 
     def test_hold_is_not_read_for_other_repositories(self):
         self.scenario(repo="ailab", branch={"name": "main", "enable_status_check": False},

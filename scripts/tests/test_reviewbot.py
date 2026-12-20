@@ -2780,7 +2780,7 @@ class AllowlistDefaultsTest(unittest.TestCase):
     EXPECTED = ["cchifor/ailab", "cchifor/platform", "cchifor/dsh-team-conductor",
                 "cchifor/forge", "cchifor/relay", "cchifor/llm-router", "cchifor/dsh-acp-plus",
                 "cchifor/workbricks", "cchifor/workbricks-apps", "cchifor/specpulse",
-                "cchifor/repository-template"]
+                "cchifor/repository-template", "cchifor/home"]
 
     @staticmethod
     def _strict_yaml(text):
@@ -2866,6 +2866,17 @@ class AllowlistDefaultsTest(unittest.TestCase):
         repos = self._parse_repos(text)
         self.assertNotIn("cchifor/review-bot-fixture", repos)
         self.assertEqual(repos, self.EXPECTED)
+
+    def test_the_window_audit_covers_exactly_the_shipped_allowlist(self):
+        """scripts/reviewer-window/audit.py keeps its own REPOS list (it runs on the workstation, without the
+        role). A repository missing there drops out of the freeze ledger a reviewer window relies on, so an
+        onboarding that skips it must go red here. Read with ast: importing audit.py needs window_api."""
+        import ast
+        src = (ROOT / "scripts" / "reviewer-window" / "audit.py").read_text(encoding="utf-8")
+        found = [n.value for n in ast.parse(src).body if isinstance(n, ast.Assign)
+                 and any(isinstance(t, ast.Name) and t.id == "REPOS" for t in n.targets)]
+        self.assertEqual(len(found), 1, "audit.py must assign REPOS exactly once")
+        self.assertEqual(ast.literal_eval(found[0]), self.EXPECTED)
 
     def test_the_parser_catches_a_fixture_smuggled_in_past_a_comment(self):
         # The exact bypasses that made the first version of this test useless.
