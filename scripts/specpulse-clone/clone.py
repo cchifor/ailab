@@ -227,6 +227,12 @@ def quiet(c, *, integrity):
         k and p.append(f"agent calls in flight {k}")
         k = n("select count(*) from token_spend where state = 'held'")  # 0028: a dispatched call's reservation
         k and p.append(f"token reservations held {k}")
+        # 0029: the Quality worker's own queue (states queued, running, done, failed). A failed job with a retry time
+        # is still the worker's to run again, so only done, and failed without a retry, are terminal (codex 12-20 r1).
+        if c.execute("select 1 from sqlite_master where type = 'table' and name = 'quality_jobs'").fetchone():
+            k = n("select count(*) from quality_jobs where state in ('queued', 'running') "
+                  "or (state = 'failed' and retry_at is not null)")
+            k and p.append(f"unfinished quality jobs {k}")
         if migrations(c) != image_migrations():
             p.append("migration set differs from this image's")
         if integrity:
@@ -401,9 +407,15 @@ def logical_hits(c, needles, skip=()):
     return hits
 
 
-def cmd_scan(snapshot):
+BACKUP_RE = re.compile(re.escape(str(DATA)) + r"/backups/[A-Za-z0-9._-]+\.db")
+
+
+def cmd_scan(snapshot, *prior):
     """Source pod only: are the source's own credentials in plain text anywhere in the snapshot? The same values the
-    standalone app protects: its stored secrets, the key files, the Fernet key, the session secret and its hex."""
+    standalone app protects: its stored secrets, the key files, the Fernet key, the session secret and its hex.
+    2026-12-20 (codex r1): `prior` are the source's own earlier backups (/data/backups/*.db, finished files). Their stored
+    secrets are needles too, so a credential replaced before the snapshot (the re-keyed model account) is still searched
+    for in the history the clone keeps."""
     from specpulse.secrets import SecretStore
     real_file(snapshot)
     values, labels, short = [], {}, 0
@@ -433,8 +445,17 @@ def cmd_scan(snapshot):
     add("secret-key-env", key)
     add("session-secret", session)
     add("session-secret-hex", session.encode().hex())
-    for v in SecretStore.from_env(ro(snapshot, immutable=True)).values():
+    snap = ro(snapshot, immutable=True)
+    stored = snap.execute("select count(*) from secrets").fetchone()[0]
+    for v in SecretStore.from_env(snap).values():
         add("db-secret", v)
+    # every stored secret of the snapshot (the current account key included) became a needle, or scan refuses below
+    labels.get("db-secret", 0) == stored or short or refuse(f"{stored} stored secret(s), {labels.get('db-secret', 0)} needle(s)")
+    for p in prior:
+        BACKUP_RE.fullmatch(p) or refuse("prior: not a source backup path")
+        real_file(p)
+        for v in SecretStore.from_env(ro(p, immutable=True)).values():
+            add("prior-db-secret", v)
     for d in KEY_DIRS:
         for f in sorted(d.glob("*")) if d.is_dir() else []:
             if f.is_file() and f.suffix != ".toml":  # seats.toml is configuration (paths, names), not a credential
@@ -467,16 +488,23 @@ def registry_members():
 def base_source():
     """BASE, never opened by SQLite (2026-12-20: its -wal and -shm exist, so an immutable open would refuse and a normal
     one could write the -shm): a plain file of the app user, no rollback journal, its -wal absent or an empty plain file
-    (so the main file alone is the whole database), and its bytes the pinned ones. Returns (size, mtime_ns)."""
-    real_file(BASE)
-    os.path.lexists(str(BASE) + "-journal") and refuse("base has a rollback journal")
-    wal = str(BASE) + "-wal"
-    if os.path.lexists(wal):
-        st = os.lstat(wal)
-        (stat.S_ISREG(st.st_mode) and st.st_size == 0) or refuse("base -wal is not an empty plain file")
+    (so the main file alone is the whole database), and its bytes the pinned ones. Returns (size, mtime_ns).
+    An empty WAL holds no committed frame and the -shm holds no database page, so the main file is the database. This
+    assumes no writer: nothing opens a restore point; the sidecars are checked before and after hashing, which narrows
+    (does not close) the window for one."""
+    def sidecars():
+        real_file(BASE)
+        os.path.lexists(str(BASE) + "-journal") and refuse("base has a rollback journal")
+        wal = str(BASE) + "-wal"
+        if os.path.lexists(wal):
+            st = os.lstat(wal)
+            (stat.S_ISREG(st.st_mode) and st.st_size == 0) or refuse("base -wal is not an empty plain file")
     is_hex64(BASE_SHA256) or refuse("base digest pin")
+    sidecars()
     st = os.stat(BASE)
     sha256(BASE) == BASE_SHA256 or refuse("base bytes are not the pinned ones")
+    sidecars()
+    (os.stat(BASE).st_size, os.stat(BASE).st_mtime_ns) == (st.st_size, st.st_mtime_ns) or refuse("base changed while hashed")
     return st.st_size, st.st_mtime_ns
 
 
@@ -687,6 +715,8 @@ def settings_writes(H, S, B):
     cols = [r[1] for r in B.execute("pragma table_info(settings)")]
     b_window = {r[cols.index("class")] for r in B.execute(f"select {','.join(qi(x) for x in cols)} from settings")
                 if _window(r)}
+    # 2026-12-20: the owner's schedule pause saved all five rows inside the window, so every class is expected here
+    print("settings: base classes saved in the window (any differing non-carried field refuses):", sorted(b_window))
     bad = []
     for cls in sorted(SETTINGS_CLASSES - {"judgement"}):
         h, s, b = (dataclasses.asdict(getattr(e, cls)) for e in eff)
@@ -738,6 +768,7 @@ def make_base(stage):
     b.execute("select count(*) from users where username = ?", (founder,)).fetchone()[0] == 1 or refuse("base has no founder row")
     first_counts(b)
     old_tables = set(tables(b))
+    old_settings = table_rows(b, "settings")
     b.close()
     from specpulse import connections
     from specpulse.db import connect, migrate
@@ -750,8 +781,11 @@ def make_base(stage):
     no_sidecars(out)
     b = ro(out, immutable=True)
     added = set(tables(b)) - old_tables
+    same_settings = table_rows(b, "settings") == old_settings
     b.close()
     added == NEW_SINCE_BASE or refuse(f"migrating the base added {sorted(added)}, not NEW_SINCE_BASE")
+    # settings_writes reads the window from B's settings timestamps: the migration must leave those rows as they were
+    same_settings or refuse("migrating the base changed its settings rows")
     write_durable(stage / "base.sha256", sha256(out))
     return out
 
@@ -848,17 +882,19 @@ def source_bindings(c):
     # ledger. `account` holds the account's label (generated, e.g. "LLM Router") and `account_id` its id, which specpulse
     # never reads back (agent/tokens.py groups by label; web/model_accounts.py only avoids reusing a label). The clone
     # has no model_accounts row (SOURCE_ONLY), so the id refers to nothing. Any other state is refused (quiet() already
-    # refuses a held reservation).
-    bound = c.execute("select count(*), count(distinct account) from token_spend where account_id is not null").fetchone()
-    print(f"source token spend bound to an account: {bound[0]} settled row(s), {bound[1]} label(s), kept as history")
+    # refuses a held reservation). A label the clone keeps also makes a later account in the workspace take the next
+    # free label ("LLM Router 2"); the workspace's own ledger rows are the source's subset (spend_writes), so no hosted
+    # label is lost.
     for sql, why in (("select count(*) from run_requests where model_account is not null or account_actor is not null",
                       "run requests bound to a model account"),
-                     ("select count(*) from token_spend where account_id is not null and state != 'settled'",
+                     ("select count(*) from token_spend where account_id is not null and state is not 'settled'",
                       "unsettled token spend bound to an account"),
                      ("select count(*) from workspace_setup", "a guided setup row"),
                      ("select count(*) from api_budget where limit_cents is not null", "a monthly API limit"),
                      ("select count(*) from token_budget where ceiling is not null", "a token ceiling")):
         c.execute(sql).fetchone()[0] == 0 or refuse(f"the source has {why}")
+    bound = c.execute("select count(*), count(distinct account) from token_spend where account_id is not null").fetchone()
+    print(f"source token spend bound to an account: {bound[0]} settled row(s), {bound[1]} label(s), kept as history")
 
 
 def source_names(c):

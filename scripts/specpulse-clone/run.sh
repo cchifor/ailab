@@ -95,7 +95,10 @@ snapshot)
 scan)
   src_pod; [ -s "$R/d0" ] || die "no snapshot"
   [ "$(src digest "$SNAP")" = "$(cat "$R/d0")" ] || die "snapshot digest changed"
-  src scan "$SNAP"
+  # SCAN_PRIOR: the source's earlier backups (space-separated /data/backups/*.db) whose stored secrets are needles too:
+  # 2026-12-20, the backup from before the model account's re-key
+  # shellcheck disable=SC2086
+  src scan "$SNAP" ${SCAN_PRIOR:-}
   record scan-ok "$(cat "$R/d0")"
   echo "SCAN OK"
   ;;

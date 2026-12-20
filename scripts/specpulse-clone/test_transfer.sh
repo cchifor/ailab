@@ -9,6 +9,8 @@ D0=$(printf 'a%.0s' $(seq 64))
 # the fake pods run podcheck.py's pinned image, whatever it is
 WANT=$(sed -n 's/^WANT = "\(sha256:[0-9a-f]\{64\}\)".*/\1/p' "$SRC/podcheck.py")
 [ -n "$WANT" ] || { echo "FAIL no WANT in podcheck.py"; exit 1; }
+# the helper pod runs the same pinned image (independent of the fake, which inherits WANT)
+grep -q "image: registry.chifor.me/specpulse/specpulse@$WANT\$" "$SRC/helper.yaml" || { echo "FAIL helper.yaml image is not podcheck.py's WANT"; exit 1; }
 cat > "$W/bin/kubectl" <<EOF
 #!/usr/bin/env bash
 # fake: SCEN=ok|digest-fails|digest-bad|digest-mismatch|stream-fails, RM=ok|fails; logs to \$FAKELOG

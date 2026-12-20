@@ -11,6 +11,9 @@ live, snap, host = (json.load(open(p)) for p in sys.argv[1:4])
 LAST = int(sys.argv[4])
 FIRST_NEW = int(sys.argv[5]) if len(sys.argv) > 5 else 30
 1 <= FIRST_NEW <= LAST or sys.exit("FIRST_NEW must be within 1..LAST")
+# 2026-12-20: the standalone held 32 runs before the copy, so a smaller LAST is a typo, not a run (codex r1)
+MIN_LAST = 32
+LAST >= MIN_LAST or sys.exit(f"LAST {LAST} is below {MIN_LAST}, the standalone's run count before this refresh")
 bad = []
 RUNS = [str(i) for i in range(FIRST_NEW, LAST + 1)]
 WANT = {str(i) for i in range(1, LAST + 1)}
