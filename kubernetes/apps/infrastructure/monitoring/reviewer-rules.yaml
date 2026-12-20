@@ -80,11 +80,16 @@ spec:
         # oldest pending 1041s, at most 1 failure in any hour, no park, no fallback, no exhaustion).
         # Named Reviewer*, not Reviewbot*, so a silence on the legacy names never mutes them.
         #
-        # FRESH EXPORT GATE on every gauge rule: a stopped reviewer's textfile stays readable, and
-        # its frozen gauges (pending, ages, holds) would otherwise keep alerting forever beside
-        # ReviewerExporterStale. Counter rules need no gate: increase() over a frozen file is 0.
-        # 0.3.0 creates the reviews_total{result}, exhaustions, park, reply and fallback counters
-        # at 0 on start, so increase() sees their first event after a restart.
+        # FRESH EXPORT GATE on every rule: a stopped reviewer's textfile stays readable. Its frozen
+        # gauges (pending, ages, holds) would keep alerting forever, and its counters' last
+        # increments stay inside the rolling windows for up to 24h (an exhaustion just before a
+        # stop would hold ReviewerQuarantined for a day). A stopped reviewer is one alert,
+        # ReviewerExporterStale (or ReviewerServiceDown), not a frozen tail of others. The gate joins
+        # on instance alone because reviewer-metrics.timer writes ONE export per host (its timestamp
+        # carries no kind), and each reviewer VM runs one kind.
+        # 0.3.0 creates the reviews_total{result} and exhaustions counters at 0 on start, and emits
+        # every configured seat's park, reply and fallback counters from the start (0 until used), so
+        # increase() sees a first event and a seat that never replies still has a series.
 
         # Queued work and no published review for an hour. Uptime bounds a zero last-success.
         - alert: ReviewerStalled
@@ -118,7 +123,7 @@ spec:
               The oldest running job on {{ $labels.instance }}, publication included, is over 2400s old.
               Read the reviewer.service journal for the PR before restarting.
         - alert: ReviewerReviewFailures
-          expr: increase(reviewer_reviews_total{job="reviewer-node",result="failed"}[1h]) >= 3
+          expr: increase(reviewer_reviews_total{job="reviewer-node",result="failed"}[1h]) >= 3 and on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 300)
           for: 10m
           labels: { severity: warning }
           annotations:
@@ -127,21 +132,21 @@ spec:
               Failed attempts include unanswered POSTs. The Reviewer Errors panel names the PR and the
               reason (review.failed lines from {{ $labels.instance }}).
         - alert: ReviewerReviewTimeouts
-          expr: increase(reviewer_reviews_total{job="reviewer-node",result="timeout"}[1h]) >= 3
+          expr: increase(reviewer_reviews_total{job="reviewer-node",result="timeout"}[1h]) >= 3 and on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 300)
           for: 5m
           labels: { severity: warning }
           annotations:
             summary: "Reviewer {{ $labels.kind }} hit the review deadline 3 or more times in an hour"
             description: "Raise pr_reviewer_llm_timeout_s only if the journal shows real work, not a stall."
         - alert: ReviewerRateLimited
-          expr: increase(reviewer_reviews_total{job="reviewer-node",result="ratelimited"}[1h]) >= 3
+          expr: increase(reviewer_reviews_total{job="reviewer-node",result="ratelimited"}[1h]) >= 3 and on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 300)
           for: 10m
           labels: { severity: warning }
           annotations:
             summary: "Reviewer {{ $labels.kind }} deferred 3 or more jobs for model capacity in an hour"
             description: "Check the router pool's accounts on the llm-router dashboard."
         - alert: ReviewerQuarantined
-          expr: increase(reviewer_exhaustions_total{job="reviewer-node"}[24h]) > 0
+          expr: increase(reviewer_exhaustions_total{job="reviewer-node"}[24h]) > 0 and on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 300)
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -149,8 +154,10 @@ spec:
             description: >-
               A head ran out of attempts on {{ $labels.instance }}. Find it with the reviewer_attention
               tool; a retry needs the owner's approval per head.
+        # Continuously unusable for 15 min: compared directly, so one usable sample resets the hold
+        # (min_over_time would keep firing on a seat that parks one minute in four).
         - alert: ReviewerAllSeatsParked
-          expr: min_over_time(reviewer_seats_available{job="reviewer-node"}[5m]) == 0 and on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 300)
+          expr: reviewer_seats_available{job="reviewer-node"} == 0 and on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 300)
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -159,7 +166,7 @@ spec:
               Every seat on {{ $labels.instance }} is parked by an account or model limit; work waits,
               lossless, until reviewer_earliest_reopen_timestamp_seconds.
         - alert: ReviewerSeatExhausted
-          expr: increase(reviewer_seat_parks_total{job="reviewer-node"}[1h]) >= 3
+          expr: increase(reviewer_seat_parks_total{job="reviewer-node"}[1h]) >= 3 and on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 300)
           for: 10m
           labels: { severity: warning }
           annotations:
@@ -170,13 +177,14 @@ spec:
             (increase(reviewer_seat_parks_total{job="reviewer-node"}[24h]) > 0)
             and on (instance, kind, seat)
             (increase(reviewer_seat_reviews_total{job="reviewer-node"}[24h]) == 0)
+            and on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 300)
           for: 30m
           labels: { severity: warning }
           annotations:
             summary: "Reviewer {{ $labels.kind }} seat {{ $labels.seat }} parked and served no review in 24h"
             description: "The seat parks but never answers. Check its router key and pool."
         - alert: ReviewerPrimaryModelDown
-          expr: sum by (instance, kind) (increase(reviewer_seat_fallbacks_total{job="reviewer-node"}[6h])) >= 10
+          expr: sum by (job, instance, kind) (increase(reviewer_seat_fallbacks_total{job="reviewer-node"}[6h])) >= 10 and on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 300)
           for: 30m
           labels: { severity: warning }
           annotations:
@@ -235,15 +243,18 @@ spec:
         # Cleared CI and paths, but a verdict is missing or not clean for a day.
         - alert: ReviewerMergeHeld
           expr: |
-            max by (instance, kind) (
+            max by (job, instance, kind, reason) (
               reviewer_merge_hold_oldest_age_seconds{job="reviewer-node",reason=~"verdicts|no-review"}
             ) > 86400
             and on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 300)
           for: 30m
           labels: { severity: warning }
           annotations:
-            summary: "Reviewer {{ $labels.kind }} has held a PR on its verdicts for over 24h"
-            description: "Read the blocking review: the author fixes it, or the owner decides."
+            summary: "Reviewer {{ $labels.kind }} has held a PR for over 24h ({{ $labels.reason }})"
+            description: >-
+              verdicts: a posted review is not clean; read it, then the author fixes it or the owner
+              decides. no-review: a verdict is missing at the head; check that kind's queue and the
+              Reviewer Errors panel.
         - alert: ReviewerDependencyPRHeld
           expr: reviewer_merge_blocked_dependency_seconds{job="reviewer-node"} > 14400 and on (instance) (time() - reviewer_export_timestamp_seconds{job="reviewer-node"} < 300)
           for: 30m
