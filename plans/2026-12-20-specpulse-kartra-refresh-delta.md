@@ -73,12 +73,17 @@ smoke, install, rollback, the Git scale-down and scale-up, postcheck and cleanup
      `/data/backups/specpulse-20261220T162809Z.db`. If none is left, stop and report: the revoked key cannot be
      searched for any more.
 6. **The refresh** with a new STAMP, as on 12-18.
-   - `scan` requires `SCAN_PRIOR`, naming that backup. Only an explicit `SCAN_PRIOR=none` waives it, and run.sh records
-     the value (`scan-prior`). The scan refuses unless each named backup holds at least one stored secret that the
-     snapshot no longer holds (the replaced key). It prints that count, never the values.
-   - `snapshot` refuses from 01:00Z to 02:59Z, the standalone's daily backup window. No standalone roll may start from
-     `snapshot` until `transfer` has removed the source's temporary copy: a roll's startup backup also writes a full
-     copy to the same volume.
+   - `scan` requires `SCAN_PRIOR`, naming that backup. Only an explicit `SCAN_PRIOR=none` waives it; a blank value
+     refuses. run.sh records the value (`scan-prior`).
+   - The scan refuses unless each named backup holds a model-account key, found by its secret name, that the snapshot
+     no longer holds: changed under the same name, or gone. It prints counts, never values. If the owner fixes the seat
+     without replacing that key, the revoked key is still in the snapshot's own needles, and `SCAN_PRIOR=none` is the
+     deliberate waiver.
+   - The standalone's daily backup (about 02:05Z) writes a full copy, and the source volume has no room for it and the
+     temporary snapshot together. So `snapshot` refuses from 23:00Z to 02:59Z, and `scan` and `transfer` refuse from
+     01:00Z to 02:59Z. If the copy is still on the source at 00:45Z, `cleanup-source` removes it.
+   - No standalone roll may start between `snapshot` and the copy's removal: a roll's startup backup also writes a
+     full copy to the same volume.
    - `runs-compare.py` runs after `postcheck` and before `cleanup`, while `staged.db` still exists.
 7. **A record PR.**
 
@@ -187,7 +192,13 @@ when short.
 - The changed functions run online and read-only in `check` and `precheck`, before any downtime: a fault there is a
   refusal or an error, not a lost write.
 - The transformation itself (sanitize, install) is unchanged.
-- `test_inflation.py` and `test_transfer.sh` still pass. `runs-compare.py` passes runs 1 to 32 and fails a gap
+- `test_inflation.py` and `test_transfer.sh` still pass. `test_transfer.sh` now also covers `SCAN_PRIOR` (unset, empty
+  or blank refuses) and the backup-window guards. The new `test_scan.py` runs `cmd_scan` on synthetic databases with a
+  stub `SecretStore`:
+  - a prior backup with the replaced account key passes, and so does one whose account is gone since;
+  - a prior backup identical to the snapshot, or differing only in another secret, refuses;
+  - the old key in the snapshot's history is found only with the prior backup;
+  - a short stored secret refuses in either database. `runs-compare.py` passes runs 1 to 32 and fails a gap
   (1 to 31 and 33) and a `LAST` below 32, on synthetic files. Workstation results are indications only, given its
   memory defect.
 - The synthetic rehearsal of 12-18 lived in scratch space and is not repeated.

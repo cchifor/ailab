@@ -446,25 +446,29 @@ def cmd_scan(snapshot, *prior):
     add("session-secret", session)
     add("session-secret-hex", session.encode().hex())
     def stored_secrets(path, label):
-        """Every stored secret of one database becomes a needle (values() decrypts each row, or raises), else refuse."""
+        """Every stored secret of one database becomes a needle, else refuse: (connection, {name: value}). add() keeps
+        every accepted value (no de-duplication) and counts it under its label; a short or empty one is not counted."""
         db = ro(path, immutable=True)
-        rows = db.execute("select count(*) from secrets").fetchone()[0]
-        vals = SecretStore.from_env(db).values()
+        store = SecretStore.from_env(db)
+        vals = {n: store.get(n) for (n,) in db.execute("select name from secrets order by name")}
         before = labels.get(label, 0)
-        for v in vals:
+        for v in vals.values():
             add(label, v)
-        (len(vals) == rows and labels.get(label, 0) - before == rows) or \
-            refuse(f"{label}: {rows} stored secret(s), {labels.get(label, 0) - before} needle(s)")
-        return set(vals)
+        labels.get(label, 0) - before == len(vals) or \
+            refuse(f"{label}: {len(vals)} stored secret(s), {labels.get(label, 0) - before} needle(s)")
+        return db, vals
 
-    current = stored_secrets(snapshot, "db-secret")
+    _, current = stored_secrets(snapshot, "db-secret")
     for p in prior:
         BACKUP_RE.fullmatch(p) or refuse("prior: not a source backup path")
         real_file(p)
-        replaced = len(stored_secrets(p, "prior-db-secret") - current)
-        # a prior backup is named for a credential the snapshot no longer holds: none means the wrong backup
-        print(f"prior {os.path.basename(p)}: stored secrets no longer in the snapshot {replaced}")
-        replaced or refuse(f"prior {os.path.basename(p)} holds no credential the snapshot lacks")
+        db, old = stored_secrets(p, "prior-db-secret")
+        # the backup is named for a model account's key that the snapshot no longer holds (the re-key replaced it, or
+        # the account was removed). By the account's secret name, never by value; only counts are printed.
+        names = [n for (n,) in db.execute("select secret_name from model_accounts") if n in old]
+        replaced = [n for n in names if current.get(n) != old[n]]
+        print(f"prior {os.path.basename(p)}: model-account secrets {len(names)}, replaced since {len(replaced)}")
+        replaced or refuse(f"prior {os.path.basename(p)} holds no model-account key the snapshot lacks")
     for d in KEY_DIRS:
         for f in sorted(d.glob("*")) if d.is_dir() else []:
             if f.is_file() and f.suffix != ".toml":  # seats.toml is configuration (paths, names), not a credential

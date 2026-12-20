@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # run.sh's transfer step against a fake kubectl: every failure after staging removes the target's staged.db (or says
-# it could not), the step lock is always released, transfer-ok only on success; cleanup-target's guard.
+# it could not), the step lock is always released, transfer-ok only on success; cleanup-target's guard. 2026-12-20: scan
+# requires SCAN_PRIOR; snapshot, scan and transfer refuse in the standalone's daily backup window.
 # Run in a python:3.12 container: bash test_transfer.sh <dir of run.sh, clone.py, podcheck.py>
 set -uo pipefail
 SRC=$1
@@ -54,6 +55,14 @@ case "\${cmd[0]} \${cmd[1]:-}" in
 esac
 EOF
 chmod +x "$W/bin/kubectl"
+# fake date: the UTC hour run.sh's backup-window guards read is FAKEHOUR (default 12); anything else is the real date
+REALDATE=$(command -v date)
+cat > "$W/bin/date" <<EOF
+#!/usr/bin/env bash
+[ "\$*" = "-u +%H" ] && { echo "\${FAKEHOUR:-12}"; exit 0; }
+exec "$REALDATE" "\$@"
+EOF
+chmod +x "$W/bin/date"
 export PATH="$W/bin:$PATH"
 
 fails=0
@@ -100,17 +109,31 @@ expect "cleanup-target: nothing removed" bash -c "! grep -q '^RM' '$FAKELOG'"
 run ok ok cleanup-target 44
 expect "cleanup-target removes staged.db" rm_target
 expect "cleanup-target exit 0" test "$RC" -eq 0
-# scan needs SCAN_PRIOR (2026-12-20): unset or empty refuses before reaching a pod, and records nothing
-for v in unset empty; do
-  n=$((n + 1)); stamp=20261215T0000${n}Z; R=$W/clone/run-$stamp; mkdir -p "$R"; printf '%s' "$D0" > "$R/d0"
-  export FAKELOG=$W/log-$stamp; : > "$FAKELOG"
-  if [ $v = unset ]; then OUT=$(unset SCAN_PRIOR; SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" scan 2>&1); RC=$?
-  else OUT=$(SCAN_PRIOR="" SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" scan 2>&1); RC=$?; fi
+# scan needs SCAN_PRIOR (2026-12-20): unset, empty or blank refuses before reaching a pod, and records nothing
+fresh() { n=$((n + 1)); stamp=20261215T0000${n}Z; R=$W/clone/run-$stamp; mkdir -p "$R"; printf '%s' "$D0" > "$R/d0"
+  export FAKELOG=$W/log-$stamp; : > "$FAKELOG"; }
+for v in unset empty blank; do
+  fresh
+  case $v in
+    unset) OUT=$(unset SCAN_PRIOR; SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" scan 2>&1); RC=$? ;;
+    empty) OUT=$(SCAN_PRIOR="" SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" scan 2>&1); RC=$? ;;
+    blank) OUT=$(SCAN_PRIOR="   " SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" scan 2>&1); RC=$? ;;
+  esac
   expect "scan SCAN_PRIOR $v: refuses" test "$RC" -ne 0
   expect "scan SCAN_PRIOR $v: says why" has "set SCAN_PRIOR"
   expect "scan SCAN_PRIOR $v: no scan-ok" test ! -e "$R/scan-ok"
   expect "scan SCAN_PRIOR $v: no kubectl call" test ! -s "$FAKELOG"
   expect "scan SCAN_PRIOR $v: lock released" nolock
 done
+# the daily backup window: snapshot refuses 23:00Z-02:59Z, scan and transfer 01:00Z-02:59Z, before reaching a pod
+for case in "snapshot 23" "snapshot 02" "scan 01" "transfer 02"; do
+  set -- $case; fresh; rm -f "$R/d0"; [ "$1" = snapshot ] || printf '%s' "$D0" > "$R/d0"; [ "$1" = transfer ] && printf '%s' "$D0" > "$R/scan-ok"
+  OUT=$(FAKEHOUR=$2 SCAN_PRIOR=none SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" "$1" 2>&1); RC=$?
+  expect "$1 at ${2}Z: refuses" test "$RC" -ne 0
+  expect "$1 at ${2}Z: says why" has "daily backup"
+  expect "$1 at ${2}Z: no kubectl call" test ! -s "$FAKELOG"
+  expect "$1 at ${2}Z: lock released" nolock
+done
+expect "transfer at 02Z: no transfer-ok" no_ok
 echo; [ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAILED"
 exit "$fails"

@@ -62,6 +62,8 @@ helper_ok() {
 # clone.py on stdin: py <ns> <pod> <container> <command> [args...]
 py() { local ns=$1 pod=$2 c=$3; shift 3; "${K[@]}" -n "$ns" exec -i "$pod" -c "$c" -- python - "$@" < "$D/clone.py"; }
 src() { py $NS_S "$SP" specpulse "$@"; }
+# scan and transfer: not while the standalone's daily backup may run (~02:05Z); see snapshot
+backup_window() { case "$(date -u +%H)" in 01|02) die "01:00Z-02:59Z is the standalone's daily backup window: run cleanup-source if the copy is still there" ;; esac; }
 tgt() { py $NS_T "$TP" web "$@"; }
 hlp() { helper_ok; py $NS_T $HELPER helper "$@"; }
 
@@ -81,11 +83,13 @@ check)
   echo "CHECK OK (source $((size >> 20)) MiB with WAL)"
   ;;
 snapshot)
+  # the standalone's daily backup (~02:05Z) writes a full copy to the same volume, and the source's free space has no
+  # room for both (2026-12-20, #2547). So the temporary copy lives only between 03:00Z and 01:00Z: snapshot starts no
+  # later than 22:59Z, scan and transfer refuse from 01:00Z, and a copy still there at 00:45Z is removed with
+  # cleanup-source (plans/2026-12-20-specpulse-kartra-refresh-delta.md). A standalone roll must not start meanwhile.
+  case "$(date -u +%H)" in 23|00|01|02) die "23:00Z-02:59Z: too close to the standalone's daily backup, snapshot from 03:00Z" ;; esac
   src_pod
   [ ! -e "$R/d0" ] || die "this STAMP already has a snapshot"
-  # the standalone's daily backup (~02:05Z) writes a full copy to the same volume: no temporary snapshot overlaps it
-  # (2026-12-20, #2547). transfer removes the copy within minutes; a standalone roll must not start meanwhile.
-  case "$(date -u +%H)" in 01|02) die "01:00Z-02:59Z is the standalone's daily backup window: snapshot later" ;; esac
   src gate /data/specpulse.db live
   out=$(src snapshot /data/specpulse.db "$SNAP") || { echo "$out"; die "snapshot"; }
   echo "$out"
@@ -99,18 +103,19 @@ scan)
   # SCAN_PRIOR (required): the source's earlier backups (space-separated /data/backups/*.db) whose stored secrets are
   # needles too. 2026-12-20: the backup from before the model account's re-key, so the revoked key is searched for in
   # the history the clone keeps. Only an explicit SCAN_PRIOR=none waives it (codex and claude review, #2547).
-  [ -n "${SCAN_PRIOR:-}" ] || die "set SCAN_PRIOR to the pre-re-key backup(s), or SCAN_PRIOR=none to waive"
-  prior=$SCAN_PRIOR; [ "$prior" = none ] && prior=""
+  read -r -a prior <<< "${SCAN_PRIOR:-}"
+  if [ "${SCAN_PRIOR:-}" = none ]; then prior=()
+  else [ "${#prior[@]}" -ge 1 ] || die "set SCAN_PRIOR to the pre-re-key backup(s), or SCAN_PRIOR=none to waive"; fi
+  backup_window
   src_pod; [ -s "$R/d0" ] || die "no snapshot"
   [ "$(src digest "$SNAP")" = "$(cat "$R/d0")" ] || die "snapshot digest changed"
-  # shellcheck disable=SC2086
-  src scan "$SNAP" $prior
-  record scan-prior "$SCAN_PRIOR"
+  src scan "$SNAP" ${prior[@]+"${prior[@]}"}
+  record scan-prior "${SCAN_PRIOR}"
   record scan-ok "$(cat "$R/d0")"
   echo "SCAN OK"
   ;;
 transfer)
-  need scan-ok; src_pod; tgt_pod
+  need scan-ok; backup_window; src_pod; tgt_pod
   d0=$(cat "$R/d0")
   size=$(src size "$SNAP"); [[ "$size" =~ ^[0-9]+$ ]] || die "size"
   tgt free /data $((4 * size + (2 << 30)))
