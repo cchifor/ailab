@@ -50,6 +50,9 @@ spec:
             description: "Check reviewer.service and its journal before restarting the reviewer."
         # 0.3.0 creates each counter on its first error. A lone first sample
         # of 1 has no preceding zero for increase() to compare against.
+        # A first error after restart can go undetected if the recreated
+        # counter returns to its earlier value within 10m. During cutover,
+        # attention_watch.py covers this window by polling for incidents.
         - alert: ReviewerCandidateOrForgeError
           expr: |
             max by (instance) (
