@@ -155,6 +155,46 @@ for name, ids, ok in (("the first clone's ids", first, True), ("one short", firs
         got = f"refuses: {e}"
     check(got.startswith("passes") == ok, f"first_counts with ci_runs {name}", got[:90])
 
+
+# the fingerprint's order is numeric (shuffled, mixed-width ids), and a non-integer id refuses
+def ids_db(ids):
+    c = sqlite3.connect(":memory:")
+    c.execute("create table ci_runs (repository text, ci_run_id integer, primary key (repository, ci_run_id))")
+    c.executemany("insert into ci_runs values (?, ?)", [(REPO, i) for i in ids])
+    return c
+
+
+mixed = [50000000000, 9, 100, 2, 10]
+numeric = clone.hashlib.sha256(b"2\n9\n10\n100\n50000000000").hexdigest()
+lexical = clone.hashlib.sha256(b"10\n100\n2\n50000000000\n9").hexdigest()
+got = clone.ci_run_ids_digest(ids_db(mixed))
+check(got == numeric != lexical, "the fingerprint sorts shuffled, mixed-width ids numerically", got[:12])
+for bad_id in ("x1", None, 1.5):  # integer affinity keeps these as text, NULL and real
+    try:
+        clone.ci_run_ids_digest(ids_db([1, bad_id]))
+        got = "passes"
+    except clone.Refuse as e:
+        got = f"refuses: {e}"
+    except Exception as e:  # noqa: BLE001
+        got = f"error {type(e).__name__}"
+    check(got.startswith("refuses"), f"a ci_run_id of {bad_id!r} refuses", got)
+
+# sanitize's open_base runs first_counts on precheck's base.db too: a base without the first clone's ids refuses there
+for name, ids, ok in (("the first clone's ids", first, True), ("one id swapped", swapped, False)):
+    st = os.path.join(ROOT, "data", f".clone-20261220T00000{int(ok)}Z")
+    os.makedirs(st, mode=0o700)
+    os.chmod(st, 0o700)
+    counts_db(ids).close()
+    os.rename(os.path.join(ROOT, f"f{n}.db"), os.path.join(st, "base.db"))
+    with open(os.path.join(st, "base.sha256"), "w") as f:
+        f.write(clone.sha256(os.path.join(st, "base.db")))
+    try:
+        clone.open_base(clone.Path(st)).close()
+        got = "passes"
+    except clone.Refuse as e:
+        got = f"refuses: {e}"
+    check(got.startswith("passes") == ok, f"open_base with {name}", got[:90])
+
 # 8. the digest that reaches check_writes is verified first: precheck and sanitize refuse a staged copy whose bytes are
 # not `want`, before anything else runs (check_writes is never reached); with the right digest they pass that check and
 # go on (stopped at their next step, registry_members). Then the wiring: both hand that same `want` to check_writes.

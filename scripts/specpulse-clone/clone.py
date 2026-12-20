@@ -857,9 +857,10 @@ def first_counts(b):
 
 
 def ci_run_ids_digest(c):
-    """FIRST_CI_RUN_IDS' fingerprint of a database's ci_runs ids."""
-    ids = sorted(int(r[0]) for r in c.execute("select ci_run_id from ci_runs"))
-    return hashlib.sha256("\n".join(str(i) for i in ids).encode()).hexdigest()
+    """FIRST_CI_RUN_IDS' fingerprint of a database's ci_runs ids: sorted numerically, decimal, one per line."""
+    ids = [r[0] for r in c.execute("select ci_run_id from ci_runs")]
+    all(type(i) is int for i in ids) or refuse("ci_runs has an id that is not an integer")
+    return hashlib.sha256("\n".join(str(i) for i in sorted(ids)).encode()).hexdigest()
 
 
 def make_base(stage):
@@ -906,12 +907,15 @@ def make_base(stage):
 
 
 def open_base(stage):
-    """sanitize: precheck's migrated base copy, unchanged since (digest)."""
+    """sanitize: precheck's migrated base copy, unchanged since (digest), still holding the first clone's counts and
+    ci_runs ids (first_counts, as precheck's make_base checked before migrating it and precheck again after)."""
     out = stage / "base.db"
     real_file(out)
     no_sidecars(out)
     sha256(out) == (stage / "base.sha256").read_text().strip() or refuse("base.db is not precheck's")
-    return ro(out, immutable=True)
+    b = ro(out, immutable=True)
+    first_counts(b)
+    return b
 
 
 def print_writes(report):
