@@ -772,7 +772,7 @@ Use the same `pr_reviewer_mode` on both hosts. Quote `"off"` in YAML.
 | `packaged` | Stopped and disabled | Enabled and running on 127.0.0.1 port 8478 |
 
 **Prepare while both hosts are still in legacy mode.** The owner-reviewed
-`group_vars/reviewers.yml` pins the private v0.3.0 wheel and SHA-256 for both hosts.
+`group_vars/reviewers.yml` pins the private reviewer wheel (v0.3.1 since 2026-12-20) and SHA-256 for both hosts.
 The host checks its local wheel first. If the file is missing or fails SHA-256
 verification, a host-local helper reads the packaged bot PAT and downloads over
 HTTPS. The PAT stays on the reviewer. git.chifor.me serves the release download
@@ -847,8 +847,8 @@ verified cache nor the PAT fails its converge with a message pointing here (revi
 running, but that host's later tasks wait for the fix).
 
 ```bash
-sha=e6b44a19c743d5fec297acc2ed470b1350611c5525089eb47110839be3f50f53
-wheel=reviewer-0.3.0-py3-none-any.whl
+sha=20f83fb33ec6920bc16cb22918d576ab1e1dfa895d3a280f44b175f2e7da4867
+wheel=reviewer-0.3.1-py3-none-any.whl
 echo "$sha  $wheel" | sha256sum -c -          # the local copy; stop on FAILED
 host=reviewer-1  # repeat with reviewer-2
 # The wheel and the helper need Python >= 3.11 (requires-python, hashlib.file_digest).
@@ -1085,11 +1085,52 @@ merge guard: veto with `no-automerge` instead.
   suspended through validation or completed rollback and verified inventory
   on main, even across scheduled runs. This suspends the whole fleet.
 
+#### Upgrade to 0.3.1 (2026-12-20)
+
+[Release v0.3.1](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.1) (tag on
+`4d15523`, wheel built reproducibly, two clean builds identical) adds per-model
+`model_inflight`, `model_busy_seconds_total` and `model_calls_total` metrics (reviewer #41),
+`export-coord --skip-closed` (reviewer #42), and reads a one-page Gitea review list twice when it
+hides rows or is near the page limit (reviewer #43; fixes reviewer #39 and a pre-existing race
+that could merge over an objection). No policy, protocol or configuration change; 0.3.0 and
+0.3.1 interoperate.
+
+The window conditions below (DECISION E, A onward) governed the legacy-to-packaged cut-over and do
+not apply to this upgrade, which follows these steps. The operator scheduled it on 2026-12-20 under
+the owner's standing approval for ailab changes. Verification records:
+`/workspace/archive/llmr-tools/briefs/r031-verify-draft3-result.md` (reviewer #43, PASS-WITH-NITS at
+`54bcd17`; its small-page-size nit is closed by the merged 25-deletion bound) and
+`/workspace/archive/llmr-tools/briefs/r031-verify-export2-result.md` (reviewer #42, PASS-WITH-NITS at
+`a7cfb60`).
+
+**Merging the pin is the rollout:** the daily converge applies main to both reviewers, so the pin
+lands only after both are drained, with the scheduler suspended from before the merge until the
+upgrade, or its rollback, is verified.
+
+1. Pre-seed the new wheel on both hosts with the recipe above (the `sha`/`wheel` values there
+   are the 0.3.1 pin) or rely on the host helper downloading it with the packaged PAT.
+2. Suspend the scheduled converge as in "Suspend the scheduled converge first" above: confirm no
+   run is in flight (the `flock` check and the log tail), then disable `ailab-fleet-converge` and
+   confirm `Status: Disabled`. This pauses scheduled convergence for the whole fleet: keep it short.
+3. Pause and drain both instances through the admin API (`reviewer_pause`, then `jobs` 0 and the
+   router's open calls 0), as for the CUT converge.
+4. Only now merge the pin to main, and converge both hosts in one batch from main.
+5. Verify `reviewer --version` reports 0.3.1, the unit is active, `approve = true` and the policy
+   digest unchanged on both.
+6. Resume both through the API and confirm healthy sweeps; then check the node exporter shows
+   `reviewer_model_busy_seconds_total` for every configured seat and model.
+7. Re-enable `ailab-fleet-converge` and confirm `Status: Ready`, after step 6 or after a verified
+   rollback, and before the next scheduled window.
+
+Rollback, with the scheduler still suspended: pause and drain both (step 3), merge the revert of the
+pin to main, converge both hosts the same way, verify `reviewer --version` 0.3.0 and the policy
+digest, resume, then step 7. 0.3.0 reads everything 0.3.1 wrote.
+
 #### Window conditions (DECISION E, 2026-12-20)
 
 Use this order with the detailed procedures below. The decision record is
 `/workspace/archive/fable-reviews/real-window-gonogo-20261220-ALIGNED.md`.
-Conditional GO applies to **0.3.0 only**. Reject 0.3.1 because accepting a missing page during draft churn can hide an objection, duplicate a POST or credit a landing to the wrong publication right.
+Conditional GO applied to **0.3.0 only**. It rejected the first 0.3.1 candidate (reviewer #40), which accepted any missing page during draft churn and could hide an objection, duplicate a POST or credit a landing to the wrong publication right. The released 0.3.1 replaced that fix (reviewer #43: a one-page list is read twice; multi-page gaps still refuse); see "Upgrade to 0.3.1".
 
 **A. Obtain the owner decisions (10) and set the rollback clock (9).** Before scheduling,
 record the slot, staffed abort authority, decision deadline and owner acceptance of
