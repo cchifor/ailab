@@ -2544,14 +2544,18 @@ hand. Order of diagnosis:
    monitoring/loki-lan.yaml), and a *Reviewer Activity* panel with every posted review and merge.
    In Explore, for the packaged reviewer:
    `{job="host-journal", unit="reviewer.service"} |~ "(?i)(review[.]failed|error|warning)"`, and add
-   `|= "1074"` to follow one PR (`unit="reviewbot.service"` for the legacy service's history). Only if that is empty is `sudo journalctl -u reviewbot -n 50`
-   on the VM worth the trip. `llm deadline exceeded after <n>s` means the review needs more
-   budget than `llm_timeout_s` allows.
+   `|= "1074"` to follow one PR (`unit="reviewbot.service"` for the legacy service's history).
+   Only if that is empty is `sudo journalctl -u reviewer -n 50` on the VM worth the trip
+   (`-u reviewbot` reads only the stopped legacy service's history). A deadline miss counts as
+   `reviewer_reviews_total{result="timeout"}` (the *Review Failures* tile) and means the review
+   needs more budget than `llm_timeout_s` (`pr_reviewer_llm_timeout_s`) allows.
    - **Is the host running main?** A `codec can't decode`, or the same failure on every
      attempt, usually means the VM is behind: compare the md5 above and converge before
      debugging any further.
-2. `curl -s localhost:9100/metrics | grep reviewbot_` — `reviewbot_llm_seconds_max` and
-   `reviewbot_llm_output_tokens_max` say how long the worst real run took and why. Run length
+2. `curl -s localhost:9100/metrics | grep reviewer_` — `reviewer_running_job_age_seconds` is the
+   current run's age; the packaged reviewer exports no per-run duration, so read finished runs
+   from the journal. The `reviewbot_llm_seconds_max` / `reviewbot_llm_output_tokens_max` figures
+   on the node are the legacy service's, frozen since the 2026-12-20 cutover. Run length
    tracks REASONING, not diff size: a 2 KB diff has timed out and a 342 KB one has passed.
 3. If the deadline is genuinely too tight, raise `pr_reviewer_llm_timeout_s` in the pr_reviewer
    **role defaults**, not in host_vars — a default that is only survivable because two hosts

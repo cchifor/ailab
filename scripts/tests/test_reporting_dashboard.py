@@ -348,7 +348,11 @@ class ReviewerRow(unittest.TestCase):
     textfile stays on the nodes and kept the old panels reading "serving"."""
 
     def test_no_panel_reads_the_stopped_reviewbot(self):
-        for p in DASH["panels"]:
+        def walk(panels):  # a collapsed row carries its panels inside it
+            for p in panels:
+                yield p
+                yield from walk(p.get("panels", []))
+        for p in walk(DASH["panels"]):
             for target in p.get("targets", []):
                 with self.subTest(p["title"]):
                     self.assertNotIn("reviewbot_", target.get("expr", ""))
@@ -369,6 +373,19 @@ class ReviewerRow(unittest.TestCase):
                         self.assertTrue(target["expr"].startswith('{job="host-journal", unit="reviewer.service"}'))
                     else:
                         self.assertTrue("reviewer_" in target["expr"] or "dsh_codex_projection" in target["expr"])
+
+    def test_every_live_state_read_is_fresh_only(self):
+        # A stopped reviewer's textfile stays readable: a gauge read straight from it would freeze at its
+        # last value (the seat at "serving"). Range counts need no gate (increase over a frozen counter is 0).
+        live = ("Claude · Router Seat", "Codex · Router Seat", "Pending Reviews", "Oldest Pending",
+                "Running Review Age", "Discovery Age (worst repo)", "Discovery Failures", "Coordination Issues",
+                "Merge Holds by Reason", "Queue Age — oldest pending and running review",
+                "Router — seat and models, serving or parked")
+        panels = {p["title"]: p for p in _row_panels(REVIEWER_ROW)}
+        for name in live:
+            for target in panels[name]["targets"]:
+                with self.subTest(name):
+                    self.assertIn("and on (instance) (time() - reviewer_export_timestamp_seconds", target["expr"])
 
     def test_status_reads_freshness_and_decides_every_absence(self):
         for name in ("Claude · Status", "Codex · Status"):
