@@ -49,6 +49,7 @@ REPOS_BY_LINE = {
     (0, 23): _LINE_V017 + ("relay/worker-runtime-pi",),   # v0.18's four, same order (operator, owner's delegation, 2026-12-14)
     (0, 24): _LINE_V017 + ("relay/worker-runtime-pi",),   # v0.18's four, same order (operator, owner's delegation, 2026-12-15)
     (0, 25): _LINE_V017 + ("relay/worker-runtime-pi",),   # v0.18's four, same order (operator, owner's delegation, 2026-12-15)
+    (0, 26): _LINE_V017 + ("relay/worker-runtime-pi",),   # v0.18's four, same order (owner pre-approval of releases, 2026-12-13; v0.26 cut 2026-12-20)
 }
 # The format Relay's verifier reads (bus 2614/2619): cosign v2 defaults, spelled out so a default change cannot move it.
 FORMAT_FLAGS = ["--new-bundle-format=false", "--use-signing-config=false", "--tlog-upload=false"]
