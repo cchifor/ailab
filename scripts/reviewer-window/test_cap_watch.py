@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import sys
 import threading
 import time
@@ -124,6 +125,67 @@ class CapTest(unittest.TestCase):
                 finally:
                     release.set()
                     self.assertTrue(finished.wait(1))
+
+    def test_trickling_http_body_exceeds_budget_despite_progress(self):
+        # Exercise window_api and json.load with an unfinished HTTP response.
+        release = threading.Event()
+        chunks = []
+
+        def read():
+            while not release.wait(0.005):
+                chunks.append(b" ")
+            return b"{}"
+
+        with patch.dict(os.environ, {"REVIEWER_READ_TOKEN": "fixture"}), \
+                patch("window_api.urllib.request.build_opener") as opener:
+            opener.return_value.open.return_value.__enter__.return_value.read.side_effect = read
+            try:
+                with self.assertRaisesRegex(cap.Trip, "MONITORING GAP"):
+                    cap.bounded("key_a", 0.1, lambda: cap.request("http://127.0.0.1/status", "REVIEWER_READ_TOKEN"))
+                self.assertGreater(len(chunks), 1)
+            finally:
+                release.set()
+
+    def test_cut_hits_cumulative_allowance_after_hold(self):
+        # One call per phase, each under the limit on its own. Only the
+        # service reply count can start over.
+        def journal(url, env):
+            rows, headers = self.rows(url, env)
+            if "key_a" in url and self.clock() >= 18:
+                rows.insert(0, row(rid="cut", startedAt=1797618201001))
+            return rows, headers
+
+        def usage(key):
+            current = self.sample(key)
+            if key == "key_a" and self.clock() >= 18:
+                return replace(current, requests=3, completed=3, input=7107, output=1250, last=1797618201001)
+            return current
+
+        self.http.side_effect = journal
+        self.usage.side_effect = usage
+        self.status.side_effect = lambda h: status(int(h == "reviewer-1"))
+        def start_hold(seconds):
+            self.advance(seconds)
+            if self.clock() == 9:
+                self.calls.append("claude")
+
+        self.sleep.side_effect = start_hold
+        self.assertEqual(self.run_watch(tokens=240), 2)
+        self.assertIn("DRAINED hold.drained", self.output.getvalue())
+        self.assertIn("limit reached: requests, tokens", self.output.getvalue())
+
+    def test_open_then_complete_and_late_reply(self):
+        guard = self.guard()
+        self.advance(3)
+        self.http.side_effect = None
+        self.http.return_value = [row(status="open"), row(rid="anchor", startedAt=START.last)], {}
+        self.usage.side_effect = [replace(START, requests=2, opened=1, since=START.since + 1),
+                                  replace(END, since=START.since + 2), replace(END, since=START.since + 3)]
+        self.assertFalse(guard.poll("hold.ready"))
+        self.http.return_value = [row(), row(rid="anchor", startedAt=START.last)], {}
+        self.assertFalse(guard.poll("hold.ready"))
+        self.status.return_value = status(1)
+        self.assertFalse(guard.poll("hold.drained"))
 
     def test_interrupted_second_host_cannot_finish(self):
         def delayed(key):
