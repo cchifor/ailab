@@ -600,9 +600,9 @@ OTHER_HOST = "a1b2c3d4-0000-4000-8000-000000000002"
 SEEN_LONG_AGO = "2026-12-08T12:12:00.000Z"  # 11 days before NOW
 RECENT = "2026-12-15T08:46:40.000Z"  # 4 days before NOW
 WORKER = "598bfb76-0000-4000-8000-000000000005"
-GUARD_GETS = ["/api/connectors", "/api/agents", "/api/agent-profiles", "/api/router-credentials",
+GUARD_GETS = ["/api/agents", "/api/connectors", "/api/agent-profiles", "/api/router-credentials",
               "/api/agent-sessions?limit=100", f"/api/connectors/{HOST}/holder-observation",
-              "/api/connectors", "/api/agents"]
+              "/api/agents", "/api/connectors"]
 
 
 def host(**over):
@@ -636,12 +636,13 @@ class FakeFleet:
     """The hub routes delete-host reads, from lists; DELETE /api/connectors/ID removes the host (and its agents) when
     `commits`. `added`/`drop_other` change the other hosts in the read-back."""
 
-    def __init__(self, hosts=None, agents=None, profiles=(), bindings=(), sessions=(), observation=None,
+    def __init__(self, hosts=None, agents=None, profiles=(), bindings=(), sessions=(), observation=None, consumers=(),
                  delete_status=200, delete_body=None, commits=None, raises=False, read_back=None,
                  added=False, drop_other=False):
         self.hosts = [host(), host(id=OTHER_HOST, name="dev-worker-9", online=True)] if hosts is None else hosts
         self.agents = [agent()] if agents is None else agents
         self.profiles, self.bindings, self.sessions = list(profiles), list(bindings), list(sessions)
+        self.consumers = list(consumers)
         self.observation, self.delete_status, self.delete_body = observation, delete_status, delete_body
         self.commits = (delete_status == 200) if commits is None else commits
         self.raises, self.read_back, self.added, self.drop_other, self.calls = raises, read_back, added, drop_other, []
@@ -658,7 +659,7 @@ class FakeFleet:
         if method == "GET" and path == "/api/agent-profiles":
             return 200, self.profiles
         if method == "GET" and path == "/api/router-credentials":
-            return 200, {"bindings": self.bindings, "credentials": []}
+            return 200, {"bindings": self.bindings, "credentials": [], "consumers": self.consumers}
         if method == "GET" and path == "/api/agent-sessions?limit=100":
             return 200, self.sessions
         if method == "GET" and path.endswith("/holder-observation"):
@@ -805,6 +806,75 @@ class Hosts(unittest.TestCase):
             return orig(method, path, payload)
         f.api = api
         self.assertIn("changed since", self.refused(f))
+
+    def test_malformed_dependency_rows_refuse(self):
+        prof = {"id": "p", "revision": 1, "connector_id": OTHER_HOST, "name": "x", "enabled": True}
+        cases = [
+            {"profiles": [None]},
+            {"profiles": [{k: v for k, v in prof.items() if k != "connector_id"}]},
+            {"profiles": [dict(prof, connector_id=HOST + "\n")]},
+            {"profiles": [dict(prof, enabled=None)]},
+            {"profiles": [prof] * 200},  # a full page
+            {"bindings": [{"id": "b", "state": "ready"}]},  # host_id missing
+            {"bindings": [{"id": "b", "host_id": HOST.upper(), "state": "ready"}]},
+            {"bindings": [{"id": "b", "host_id": None, "state": "ready"}] * 500},
+            {"consumers": [{"id": "x", "state": "active"}]},
+            {"consumers": [{"id": "x", "host_id": HOST, "state": "active"}]},  # well-formed, but active here
+            {"sessions": [{"id": "s", "state": "open"}]},  # connector_id missing
+            {"sessions": [{"id": "s", "connector_id": None, "state": "open"}]},
+            {"sessions": [{"id": "s", "connector_id": HOST}]},  # state missing
+        ]
+        for over in cases:
+            self.refused(FakeFleet(**over))
+        ok = FakeFleet(bindings=[{"id": "b", "host_id": None, "state": "ready"}],
+                       consumers=[{"id": "x", "host_id": HOST, "state": "released"},
+                                  {"id": "y", "host_id": None, "state": "active"}])
+        self.assertIs(self.delete(ok)["deleted"], True)
+
+    def test_trailing_newlines_duplicates_and_missing_fields_refuse(self):
+        protected = next(iter(rac.PROTECTED_WORKERS))
+        hosts = [env_host(metadata={"workerId": protected + "\n"})]
+        self.refused(FakeFleet(hosts=hosts, agents=[]), name=f"Worker {WORKER}")
+        self.refused(FakeFleet(agents=[agent(connector_id=HOST + "\n", status="idle")]))
+        self.refused(FakeFleet(hosts=[host(id=HOST + "\n")]))
+        self.refused(FakeFleet(agents=[agent(), agent(connector_id=OTHER_HOST)]))  # the same agent id twice
+        for drop in ("worker_name", "updated_at"):
+            self.refused(FakeFleet(agents=[{k: v for k, v in agent().items() if k != drop}]))
+        self.refused(FakeFleet(agents=[agent(worker_name=["researcher-1"])]))
+        for drop in ("requested_at", "decided_at", "created_at"):
+            self.refused(FakeFleet(hosts=[{k: v for k, v in host().items() if k != drop}]))
+
+    def test_refusals_never_print_nested_values(self):
+        sentinel = {"nested": "SECRET-NESTED"}
+        for f, kw in ((FakeFleet(hosts=[host(metadata={"workerId": sentinel})]), {}),
+                      (FakeFleet(hosts=[host(name=sentinel)]), {}),
+                      (FakeFleet(hosts=[host(last_seen=sentinel)]), {}),
+                      (FakeFleet(hosts=[host(online=sentinel)]), {}),
+                      (FakeFleet(agents=[agent(status="idle", name=sentinel)]), {}),
+                      (FakeFleet(hosts=[host(decided_at=sentinel)]), {})):
+            self.assertNotIn("SECRET-NESTED", self.refused(f, **kw))
+
+    def test_timestamps_need_a_valid_zone(self):
+        for odd in ("2026-12-08T12:12:00+00:99", "2026-12-08T12:12:00+24:00", "2026-12-08T12:12:00.000Z\n",
+                    "2026-12-08T12:12:00 Z"):
+            self.assertIsNone(rac.iso_epoch(odd), odd)
+            self.refused(FakeFleet(hosts=[host(last_seen=odd)], agents=[]), last_seen=odd)
+        self.assertIsNotNone(rac.iso_epoch("2026-12-08T12:12:00.573+01:30"))
+
+    def test_another_host_changing_during_the_checks_refuses(self):
+        for change in ("drop", "add"):
+            f = FakeFleet()
+            orig = f.api
+
+            def api(method, path, payload=None, f=f, orig=orig, change=change):
+                if path.endswith("/holder-observation"):
+                    if change == "drop":
+                        f.hosts = [h for h in f.hosts if h["id"] != OTHER_HOST]
+                    else:
+                        f.hosts.append(host(id="b0b0b0b0-0000-4000-8000-000000000004", name="new", online=True))
+                return orig(method, path, payload)
+            f.api = api
+            self.assertIn("other hosts changed during the checks", self.refused(f))
 
     def test_never_seen_old_host_and_blocked_env_host_are_deletable(self):
         old = host(last_seen=None, created_at="2026-12-01T00:00:00.000Z", decided_at=None)

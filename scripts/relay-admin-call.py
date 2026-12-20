@@ -58,7 +58,9 @@ OPs (the allowlist; nothing else is reachable):
                                         reviewed NAME, revision and last_seen, be offline, approved/blocked/expired,
                                         with every agent offline and no activity (heartbeat or creation, request,
                                         decision, agent update) in 7 days; then no launch profile, unrevoked Router
-                                        binding, open holder session or holder observation may name it. Then ONE
+                                        binding, active Router consumer, open holder session or holder observation
+                                        may name it (each list validated whole); the agents and hosts are read again
+                                        and no other host may have changed meanwhile. Then ONE
                                         DELETE /api/connectors/ID {revision} (Fleet's Delete host: its agent records
                                         go, its credentials are revoked, the installation is tombstoned; Activity
                                         history stays), and GET again: done only when the host is gone AND every
@@ -498,7 +500,7 @@ HOST_IDLE_S = 7 * 24 * 3600  # delete-host refuses a host with any activity more
 DELETABLE_STATES = ("approved", "blocked", "expired")  # a live `pending` request is a decision, not a cleanup
 LIFECYCLE_OWNERS = ("external", "relay-environment")
 HOLDER_SESSION_LIMIT = 100  # GET /api/agent-sessions' maximum page; a full page cannot prove a host has none
-ISO_TS_RE = re.compile(r"^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-]\d{2}:\d{2})$")
+ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)")
 UUID_ANY_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 # Never deleted by this tool (the operator's protect list, 2026-12-20). The dev-worker connectors are live estate;
 # dev-worker-1's is also the canary holder's host. The owner's researcher agents and their hosts are the owner's
@@ -529,7 +531,7 @@ PROTECTED_WORKER_NAME = re.compile(r"^researcher", re.IGNORECASE)
 def iso_epoch(v) -> float | None:
     """A hub timestamp (ISO 8601 with a zone, as Fastify serializes a timestamptz) in epoch seconds; None for anything
     else: numbers, naive or malformed text, non-finite values."""
-    if not isinstance(v, str) or not ISO_TS_RE.match(v):
+    if not isinstance(v, str) or not ISO_TS_RE.fullmatch(v):
         return None
     try:
         t = datetime.fromisoformat(v.replace("Z", "+00:00")).timestamp()
@@ -547,28 +549,39 @@ def list_hosts_raw(c: Client) -> list[dict]:
     seen: set[str] = set()
     for h in out:
         hid = h.get("id") if isinstance(h, dict) else None
-        if not isinstance(hid, str) or not UUID_RE.match(hid) or hid in seen:
+        if not isinstance(hid, str) or not UUID_RE.fullmatch(hid) or hid in seen:
             raise Fail("GET /api/connectors: a row is not an object with a unique lowercase UUID id")
         seen.add(hid)
     return out
 
 
 def list_agents_raw(c: Client) -> list[dict]:
-    """Every row must be an object with a lowercase UUID id and connector_id and a text status: a malformed row could
-    hide a busy agent, so it refuses the whole inventory."""
+    """Every row must be an object with a unique lowercase UUID id, a UUID connector_id, a text status and the
+    worker_name (text or null) and updated_at keys: a malformed row could hide a busy or protected agent, so it
+    refuses the whole inventory."""
     st, out = c.api("GET", "/api/agents")
     if st != 200 or not isinstance(out, list):
         raise Fail(f"GET /api/agents: HTTP {st}")
+    seen: set[str] = set()
     for a in out:
-        ids_ok = isinstance(a, dict) and all(isinstance(a.get(k), str) and UUID_RE.match(a[k])
-                                             for k in ("id", "connector_id"))
-        if not ids_ok or not isinstance(a.get("status"), str):
-            raise Fail("GET /api/agents: a row lacks a lowercase UUID id/connector_id or a text status")
+        ok = (isinstance(a, dict) and all(isinstance(a.get(k), str) and UUID_RE.fullmatch(a[k])
+                                          for k in ("id", "connector_id"))
+              and isinstance(a.get("status"), str) and "updated_at" in a and "worker_name" in a
+              and (a["worker_name"] is None or isinstance(a["worker_name"], str)) and a["id"] not in seen)
+        if not ok:
+            raise Fail("GET /api/agents: a row is not an object with a unique UUID id, a UUID connector_id, a text "
+                       "status, worker_name and updated_at")
+        seen.add(a["id"])
     return out
 
 
 def _scalar(v):
     return v if v is None or isinstance(v, (str, int, float, bool)) else "<non-scalar>"
+
+
+def _show(v) -> str:
+    """An unvalidated hub value inside a refusal message: scalars only, and short."""
+    return repr(_scalar(v))[:80]
 
 
 def host_view(h: dict, agents: list[dict]) -> dict:
@@ -602,41 +615,44 @@ def host_refusal(h: dict | None, agents: list[dict], name: str, revision: int, l
     if not isinstance(meta, dict):
         return "the host's metadata is missing, so its worker cannot be established"
     worker = meta.get("workerId")
-    if worker is not None and not (isinstance(worker, str) and UUID_ANY_RE.match(worker)):
-        return f"the host's metadata.workerId {worker!r} is not a UUID"
+    if worker is not None and not (isinstance(worker, str) and UUID_ANY_RE.fullmatch(worker)):
+        return "the host's metadata.workerId is not a UUID"
     if isinstance(worker, str) and worker.lower() in PROTECTED_WORKERS:
         return f"the host belongs to a protected agent ({PROTECTED_WORKERS[worker.lower()]}): the owner's call"
     named = [a.get("worker_name") for a in mine if isinstance(a.get("worker_name"), str)]
     if any(PROTECTED_WORKER_NAME.match(n) for n in named):
-        return f"an agent on the host belongs to a researcher worker ({', '.join(named)}): the owner's call"
+        return "an agent on the host belongs to a researcher worker: the owner's call"
     if h.get("lifecycle_owner") not in LIFECYCLE_OWNERS:
-        return f"the host's lifecycle_owner is {h.get('lifecycle_owner')!r}, not one of {', '.join(LIFECYCLE_OWNERS)}"
+        return (f"the host's lifecycle_owner is {_show(h.get('lifecycle_owner'))}, not one of "
+                f"{', '.join(LIFECYCLE_OWNERS)}")
     if h["lifecycle_owner"] == "relay-environment" and worker is None:
         return "a Relay environment's host without a metadata.workerId: its worker cannot be established"
     if h.get("name") != name:
-        return f"the host's name is {h.get('name')!r}, not {name!r}"
+        return f"the host's name is {_show(h.get('name'))}, not {name!r}"
     if h.get("revision") != revision or isinstance(h.get("revision"), bool):
-        return f"the host's revision is {h.get('revision')!r}, not the reviewed {revision}"
-    if "last_seen" not in h:
-        return "the hub's row has no last_seen field"
+        return f"the host's revision is {_show(h.get('revision'))}, not the reviewed {revision}"
+    missing = [f for f in ("last_seen", "created_at", "requested_at", "decided_at") if f not in h]
+    if missing:
+        return f"the hub's row has no {', '.join(missing)} field"
     if h["last_seen"] != last_seen:
-        return f"the host's last_seen is {h['last_seen']!r}, not the reviewed {last_seen!r}: it changed since"
+        return f"the host's last_seen is {_show(h['last_seen'])}, not the reviewed {last_seen!r}: it changed since"
     if h.get("online") is not False:
-        return f"the hub does not report the host offline (online={h.get('online')!r})"
+        return f"the hub does not report the host offline (online={_show(h.get('online'))})"
     if h.get("access_state") not in DELETABLE_STATES:
-        return f"the host's access state is {h.get('access_state')!r}, not one of {', '.join(DELETABLE_STATES)}"
+        return f"the host's access state is {_show(h.get('access_state'))}, not one of {', '.join(DELETABLE_STATES)}"
     busy = [a for a in mine if a["status"] != "offline"]
     if busy:
-        return "agents on the host are not offline: " + ", ".join(f"{a.get('name')}={a['status']!r}" for a in busy)
+        return "agents on the host are not offline: " + ", ".join(f"{_show(a.get('name'))}={_show(a['status'])}"
+                                                                 for a in busy)
     # Activity: the heartbeat (or, never seen, the creation), a reopened request, a decision, and every agent update.
-    stamps = [("last_seen", h["last_seen"])] if h["last_seen"] is not None else [("created_at", h.get("created_at"))]
-    stamps += [(f, h[f]) for f in ("requested_at", "decided_at") if h.get(f) is not None]
-    stamps += [(f"agent {a.get('name')!r} updated_at", a.get("updated_at")) for a in mine]
+    stamps = [("last_seen", h["last_seen"])] if h["last_seen"] is not None else [("created_at", h["created_at"])]
+    stamps += [(f, h[f]) for f in ("requested_at", "decided_at") if h[f] is not None]
+    stamps += [(f"agent {_show(a.get('name'))} updated_at", a["updated_at"]) for a in mine]
     latest = None
     for field, value in stamps:
         at = iso_epoch(value)
         if at is None:
-            return f"cannot read the host's {field} {value!r}, so recent activity cannot be ruled out"
+            return f"cannot read the host's {field} {_show(value)}, so recent activity cannot be ruled out"
         latest = at if latest is None else max(latest, at)
     if now - latest < HOST_IDLE_S:
         return (f"the host's latest activity was {(now - latest) / 86400:.2f} days ago, within "
@@ -644,27 +660,50 @@ def host_refusal(h: dict | None, agents: list[dict], name: str, revision: int, l
     return None
 
 
+def _rows(what: str, rows, limit: int, ref: str, nullable: bool, need: type = str,
+          field: str = "state") -> list[dict]:
+    """A dependency list, validated whole: a list shorter than the route's page limit (a full page cannot prove a
+    host is absent from it), of objects whose `ref` key is present and a lowercase UUID (or null where the schema
+    allows it) and whose `field` is a `need`. Anything else raises (refuse)."""
+    if not isinstance(rows, list) or len(rows) >= limit:
+        raise Fail(f"{what}: not a list, or a full page of {limit} (the host's rows cannot all be seen)")
+    for r in rows:
+        ok = isinstance(r, dict) and ref in r and (
+            (r[ref] is None and nullable) or (isinstance(r[ref], str) and UUID_RE.fullmatch(r[ref]) is not None))
+        if not ok or not isinstance(r.get(field), need):
+            raise Fail(f"{what}: a row is not an object with a UUID {ref} and a {field}")
+    return rows
+
+
 def host_dependencies(c: Client, hid: str) -> list[str]:
     """What the deletion would end that someone approved or that may be running, read through the hub's own routes
     (the checks an owner's deletion must pass, server/host-decisions.ts requireOwnerMayDelete, plus a holder): any
-    launch profile revision, a Router credential binding not yet revoked, a holder session not closed, a holder
-    observation. An unreadable or incomplete list raises (refuse)."""
+    launch profile revision, a Router credential binding not yet revoked or an active consumer, a holder session not
+    closed, a holder observation. An unreadable, malformed or possibly incomplete list raises (refuse)."""
     found = []
-    profiles = [p for p in list_profiles(c) if p.get("connector_id") == hid]
+    st, out = c.api("GET", "/api/agent-profiles")  # SELECT * ... LIMIT 200; connector_id NOT NULL
+    if st != 200:
+        raise Fail(f"GET /api/agent-profiles: HTTP {st}")
+    profiles = [p for p in _rows("GET /api/agent-profiles", out, 200, "connector_id", False, bool, "enabled")
+                if p["connector_id"] == hid]
     if profiles:
-        found.append(f"{len(profiles)} launch profile revision(s): " +
-                     ", ".join(f"{p.get('name')} r{p.get('revision')} enabled={p.get('enabled')}" for p in profiles))
-    st, out = c.api("GET", "/api/router-credentials")
-    if st != 200 or not isinstance(out, dict) or not isinstance(out.get("bindings"), list):
-        raise Fail(f"GET /api/router-credentials: HTTP {st}, or bindings missing")
-    bound = [b for b in out["bindings"] if not isinstance(b, dict) or b.get("host_id") == hid]
-    live = [b for b in bound if not isinstance(b, dict) or b.get("state") != "revoked"]
+        found.append(f"{len(profiles)} launch profile revision(s)")
+    st, out = c.api("GET", "/api/router-credentials")  # bindings LIMIT 500, consumers LIMIT 1000; host_id nullable
+    if st != 200 or not isinstance(out, dict):
+        raise Fail(f"GET /api/router-credentials: HTTP {st}")
+    bindings = _rows("router-credentials bindings", out.get("bindings"), 500, "host_id", True)
+    consumers = _rows("router-credentials consumers", out.get("consumers"), 1000, "host_id", True)
+    live = [b for b in bindings if b["host_id"] == hid and b.get("state") != "revoked"]
     if live:
         found.append(f"{len(live)} Router credential binding(s) not revoked")
-    st, out = c.api("GET", f"/api/agent-sessions?limit={HOLDER_SESSION_LIMIT}")
-    if st != 200 or not isinstance(out, list) or len(out) >= HOLDER_SESSION_LIMIT:
-        raise Fail(f"GET /api/agent-sessions: HTTP {st}, or a full page (holder sessions cannot all be seen)")
-    held = [s for s in out if not isinstance(s, dict) or (s.get("connector_id") == hid and s.get("state") != "closed")]
+    active = [x for x in consumers if x["host_id"] == hid and x.get("state") == "active"]
+    if active:
+        found.append(f"{len(active)} active Router credential consumer(s)")
+    st, out = c.api("GET", f"/api/agent-sessions?limit={HOLDER_SESSION_LIMIT}")  # kind='holder': connector_id set
+    if st != 200:
+        raise Fail(f"GET /api/agent-sessions: HTTP {st}")
+    held = [s for s in _rows("GET /api/agent-sessions", out, HOLDER_SESSION_LIMIT, "connector_id", False)
+            if s["connector_id"] == hid and s.get("state") != "closed"]
     if held:
         found.append(f"{len(held)} holder session(s) not closed")
     if get_observation(c, hid) is not None:
@@ -678,19 +717,23 @@ def delete_host(c: Client, hid: str, name: str, revision: int, last_seen: str | 
     `deleted` is decided by a read-back only (True, False, or None when the read-back failed or was malformed). It
     never raises once the DELETE is sent."""
     def check():
-        hosts, agents = list_hosts_raw(c), list_agents_raw(c)
+        agents = list_agents_raw(c)
+        hosts = list_hosts_raw(c)  # last, so no other read separates it from the DELETE
         raw = next((h for h in hosts if h["id"] == hid), None)
         why = host_refusal(raw, agents, name, revision, last_seen, time.time() if now is None else now)
         if why:
             raise Fail(f"delete-host: refused, nothing sent: {why}")
         return hosts, agents, raw
 
-    check()
+    first = {h["id"] for h in check()[0]}
     deps = host_dependencies(c, hid)
     if deps:
         raise Fail("delete-host: refused, nothing sent: the deletion would end: " + "; ".join(deps))
     hosts, agents, raw = check()  # read again right before the DELETE: the window for a reconnect stays one read
     others = {h["id"] for h in hosts} - {hid}
+    if others != first - {hid}:
+        raise Fail("delete-host: refused, nothing sent: other hosts changed during the checks (added "
+                   f"{sorted(others - first)}, missing {sorted(first - others - {hid})}); look before retrying")
     report: dict = {"before": host_view(raw, agents)}
     try:
         st, out = c.api("DELETE", f"/api/connectors/{hid}", {"revision": revision})
@@ -738,14 +781,14 @@ def main() -> int:
     dh.add_argument("--expect-revision", type=int, required=True)
     dh.add_argument("--expect-last-seen", required=True, help="the exact last_seen list-hosts printed, or null")
     a = p.parse_args()
-    if getattr(a, "id", None) is not None and not UUID_RE.match(a.id):
+    if getattr(a, "id", None) is not None and not UUID_RE.fullmatch(a.id):
         p.error("ID must be a lowercase UUID")
     for opt in ("holder", "operation_id", "expect_host"):
         v = getattr(a, opt, None)
-        if v is not None and a.op != "revoke-agent-key" and not UUID_RE.match(v):
+        if v is not None and a.op != "revoke-agent-key" and not UUID_RE.fullmatch(v):
             p.error(f"--{opt.replace('_', '-')} must be a lowercase UUID")
     if a.op == "retire-holder-observation":
-        if a.journal != "null" and not UUID_RE.match(a.journal):
+        if a.journal != "null" and not UUID_RE.fullmatch(a.journal):
             p.error("--journal must be a lowercase UUID, or null")
         if not OBSERVED_AT_RE.match(a.observed_at):
             p.error("--observed-at must be the exact text get-holder-observation printed (YYYY-MM-DDTHH:MM:SS.ffffffZ)")

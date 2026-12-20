@@ -1096,7 +1096,8 @@ account with **no Relay membership at rest**:
    `enrollment-token ID [--ttl S]`, `list-agent-keys [--match TEXT]`,
    `revoke-agent-key ID --expect-name NAME [--expect-host HOST]`, `get-holder-observation CONNECTOR`,
    `retire-holder-observation …`, `revoke-launch-profile …`, `revoke-router-binding …`,
-   `list-hosts [--match TEXT]`, `delete-host ID --expect-name NAME` (see below). There is
+   `list-hosts [--match TEXT]`,
+   `delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null` (see below). There is
    no approve, no grant, no policy, no key creation and no key reveal;
 4. `POST /api/auth/logout` with `Origin` (without it the 403 would leave the session alive for 8 h),
    then `/api/auth/me` must answer 401;
@@ -1177,9 +1178,10 @@ python scripts/relay-operator.py call delete-host <host-uuid> --expect-name "<ex
   --expect-revision <N> --expect-last-seen <last_seen as printed, or null>
 ```
 
-`delete-host` reads the hosts and agents first. A malformed row in either list (not an object, no unique
-lowercase UUID id, an agent without a UUID `connector_id` or a text `status`) refuses everything. It then
-refuses, sending nothing, when the host:
+`delete-host` reads the agents and hosts first. A malformed row in either list refuses everything: not an
+object, no unique lowercase UUID id, a host row without its `last_seen`, `created_at`, `requested_at` or
+`decided_at` field, an agent without a UUID `connector_id`, a text `status`, or its `worker_name` (text or
+null) and `updated_at` fields. It then refuses, sending nothing, when the host:
 
 - is pinned in `PROTECTED_HOSTS` (the four dev-worker connectors, dev-worker-1's being also the canary
   holder's host, and the hosts of the owner's researcher agents), names a `PROTECTED_WORKERS` worker in
@@ -1194,10 +1196,15 @@ refuses, sending nothing, when the host:
 - shows activity in the last 7 days: its `last_seen` (or, never seen, `created_at`), a `requested_at` or
   `decided_at`, or any agent's `updated_at`. Each must be ISO 8601 text with a zone, or the tool refuses.
   There is no override flag;
-- is named by a launch profile revision (any), a Router credential binding not yet `revoked`, a holder
-  session not `closed`, or a holder observation (`/api/agent-profiles`, `/api/router-credentials`,
-  `/api/agent-sessions`, `/api/connectors/:id/holder-observation`). An unreadable list, or a full page of
-  holder sessions (100), refuses too.
+- is named by a launch profile revision (any), a Router credential binding not yet `revoked`, an `active`
+  Router credential consumer, a holder session not `closed`, or a holder observation (`/api/agent-profiles`,
+  `/api/router-credentials`, `/api/agent-sessions`, `/api/connectors/:id/holder-observation`). Each list is
+  validated whole: a malformed row (no UUID host reference where the schema requires one, no state), an
+  unreadable list, or a full page (200 profiles, 500 bindings, 1000 consumers, 100 holder sessions) refuses
+  too.
+
+The agents and hosts are then read again (hosts last) and every row guard runs once more. If any other host
+appeared or disappeared during the checks, it refuses too.
 
 It then sends the one DELETE and lists the hosts again. Exit 0 means the host is gone and every other host
 id is still listed. A read-back that also shows other hosts added or missing exits 2 even though the host is
@@ -1206,12 +1213,17 @@ check it with `list-hosts --match ID`, because a second `delete-host` refuses a 
 DELETE's answer is printed reduced to `ok`, `error`, `code`, `message` and `statusCode`.
 
 **A remaining race.** Relay has no conditional delete: it pins the revision, but a heartbeat updates
-`last_seen` without changing the revision. The tool reads the hosts and agents again after the dependency
-checks and runs every row guard once more right before the DELETE, so a host that called in meanwhile is
-refused. A host that reconnects in the moment between that last read and the DELETE would still be deleted.
-The guards confine this to a host that has not called in for 7 days and whose `last_seen` is still the
-reviewed value at that read. A blocked or revoked host cannot reconnect at all, so the race only concerns an
-`approved` host; for one, confirm that its machine is gone.
+`last_seen` without changing the revision. Because the hosts are read again right before the DELETE, a host
+that called in during the checks is refused. A host that reconnects in the moment between that last read and
+the DELETE would still be deleted. The guards confine this to a host that has not called in for 7 days and
+whose `last_seen` is still the reviewed value at that read. A blocked or revoked host cannot reconnect at
+all, so the race only concerns an `approved` host; for one, confirm that its machine is gone.
+
+**A second race: new dependencies.** Relay's admin deletion does not run the owner-path dependency checks
+(`requireOwnerMayDelete`). A launch profile, Router binding or holder session created for the host after the
+tool read that list does not change the host's revision, and the deletion would revoke or interrupt it. Run
+cleanups when nobody is provisioning, approving or launching on the hosts concerned. A host that is
+obsolete has no such activity by definition; if any appears, stop.
 
 Do not use `relay-e2e-admin` in a validation window for this. That identity's allowlist and its close
 are scoped to the window's test installation and the agents it added, and holding the window would
