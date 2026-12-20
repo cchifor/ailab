@@ -988,8 +988,9 @@ Before stopping reviewbot the controller checks the org for an active hook at th
 URL with all four required pull-request events. The legacy hook opt-out does not
 apply. Verify signed delivery after activation.
 
-**Roll back staging** with `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=legacy`
-and repeat the status check. Restore legacy in the scheduled inventory too. Installed files
+**Roll back staging** with `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=legacy
+-e pr_reviewer_max_diff_bytes=400000` and repeat the status check. The cap goes back to 400000 because the
+legacy chunk adapter uses it as its part size; the role refuses legacy or staged above that. Restore legacy in the scheduled inventory too. Installed files
 stay in place. The packaged credentials can keep rendering independently.
 
 **Undo the OpenBao opt-in** only after returning to legacy. Set the flag false in
@@ -2192,7 +2193,7 @@ cd ansible
 ansible reviewers -b -m file -a 'path=/etc/reviewbot state=directory owner=c4 group=c4 mode=0750'
 ansible reviewers -b -m command -a 'touch /etc/reviewbot/inhibit /etc/reviewbot/posting-disabled'
 ansible-playbook reviewers.yml -t reviewbot \
-  -e '{"pr_reviewer_mode":"legacy","pr_reviewer_legacy_removed":false,"pr_reviewer_automerge":false}'
+  -e '{"pr_reviewer_mode":"legacy","pr_reviewer_legacy_removed":false,"pr_reviewer_automerge":false,"pr_reviewer_max_diff_bytes":400000}'
 ```
 
 Verify both recaps, legacy code, config, unit, firewall, flags, ownership and
@@ -2772,7 +2773,8 @@ has bound its snapshot keeps the worker until it finishes. The rotation lives in
 ### When a PR is "skipped" (diff over the size cap)
 
 A diff over `pr_reviewer_max_diff_bytes` (400 KB by default; 800 KB on the packaged reviewer hosts, set in
-`ansible/group_vars/reviewers.yml`) is not reviewed. Since 2026-09-06 the skip is
+`ansible/group_vars/reviewers.yml`; a return to legacy or staged sets it back to 400000 first, and the role refuses
+those modes above it) is not reviewed. Since 2026-09-06 the skip is
 VISIBLE: the persona posts a COMMENT review ("Not reviewed: the diff at <head> is N bytes, over
 this reviewer's cap...") carrying `verdict=skipped`. That marker dedupes the head like a real
 review and keeps the automerge lane shut (merging needs `verdict=clean` from every persona), so

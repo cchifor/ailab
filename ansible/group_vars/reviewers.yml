@@ -19,9 +19,9 @@ pr_reviewer_review_approve: true
 
 # The diff cap for both packaged personas (role default 400000). Raised for cchifor/workbricks's grouped pull requests,
 # whose generated Rust bindings count in full: workbricks#641 is 437 KB. The packaged reviewer takes the cap from
-# config.toml.j2 and splits multipart reviews at its own fixed 400,000-byte part. A rollback to legacy must set this back
-# to 400000 first: the legacy chunk adapter passes the cap as its part size, which review_chunks.make_plan bounds at
-# 400000.
+# config.toml.j2 and splits multipart reviews at its own fixed 400,000-byte part. A rollback to legacy or staged sets
+# this back to 400000 (dev-workers.md has it in both rollback commands): the legacy chunk adapter passes the cap as
+# its part size, which review_chunks.make_plan bounds at 400000, and the role's mode assert refuses those modes above it.
 pr_reviewer_max_diff_bytes: 800000
 
 # One reviewed release for both personas. Only staged and packaged consume it.
