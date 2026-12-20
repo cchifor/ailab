@@ -95,11 +95,11 @@ served ([relay-pi-canary-holder.md](relay-pi-canary-holder.md)). It is policy an
 a 72h periodic service token (policy plus `default`) and SecretIDs bounded to 720h. Done in git: both are removed
 from `kubernetes/apps/infrastructure/security/openbao/relay-router-provision-job.yaml`, and
 `relay_router_credentials.dev-worker-1` from the SOPS file, so no later Job run re-creates them. Pending, by hand
-after that change is applied (the holder retirement procedure, Phase 5 step 6): stopping dev-worker-1's
-`relay-router-auth.service` and deleting its identity files, then the OpenBao deletions in the order of the Retire
-item below. The holder retirement's records state the verified result. A new reader follows the same pattern: add
-its policy and AppRole role (`relay-router-reader-<host>`) to that Job, and the operator issues a SecretID after the
-Job has run:
+after that change is applied (the holder retirement procedure, Phase 5 step 6): disabling and stopping
+dev-worker-1's `relay-router-auth.service` (`systemctl --user disable --now`) and deleting its identity files, then
+the OpenBao deletions in the order of the Retire item below. The holder retirement's records state the verified
+result. A new reader follows the same pattern: add its policy and AppRole role (`relay-router-reader-<host>`) to
+that Job, and the operator issues a SecretID after the Job has run:
 
 - `role_id` from `auth/approle/role/<role>/role-id`, and the SecretID from
   `bao write -f -field=secret_id auth/approle/role/<role>/secret-id`. Both are piped
@@ -110,8 +110,9 @@ Job has run:
 - Write the SecretID's expiry (issue time + 720h) into the canary's release record, and issue a replacement
   before it. A reboot or an auth-service restart after the expiry cannot log in again.
 - Retire, in this order: (1) remove the policy and role from the Job and the pair from SOPS, merge, and confirm
-  that Flux applied the ConfigMap and that no Job pod still runs the old script; (2) stop the worker's
-  `relay-router-auth.service` and delete its identity files; (3) in OpenBao, destroy every SecretID of the role,
+  that Flux applied the ConfigMap and that no Job pod still runs the old script; (2) disable and stop the worker's
+  `relay-router-auth.service` (`systemctl --user disable --now`, so a reboot cannot start it again), check that it
+  is inactive, and delete its identity files and token sink; (3) in OpenBao, destroy every SecretID of the role,
   revoke every token whose `meta.role_name` is the role (by accessor), then delete the role and the policy;
   (4) verify all three are gone. Removing them from the Job alone deletes nothing, and deleting them in OpenBao
   first lets the next Job run re-create them.
