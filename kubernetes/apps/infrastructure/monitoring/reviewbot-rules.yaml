@@ -56,7 +56,9 @@ spec:
         # tracked the LLM deadline exactly (measured max staleness 296s against a 300s timeout)
         # and no threshold below the deadline was possible.
         - alert: ReviewbotHeartbeatStale
-          expr: time() - reviewbot_heartbeat_timestamp_seconds > 300
+          expr: >-
+            time() - reviewbot_heartbeat_timestamp_seconds > 300
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 5m
           labels: { severity: warning }
           annotations:
@@ -70,7 +72,9 @@ spec:
         # is bounded at llm_timeout_s (900s, primary+fallback SHARING one budget), plus posting,
         # so 40 min means wedged rather than working.
         - alert: ReviewbotWorkerStuck
-          expr: reviewbot_running_job_age_seconds > 2400
+          expr: >-
+            reviewbot_running_job_age_seconds > 2400
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 5m
           labels: { severity: warning }
           annotations:
@@ -86,7 +90,9 @@ spec:
         # healthy throughout: small PRs kept succeeding, so last_success stayed fresh, the queue
         # drained between retries, and the heartbeat never went stale for more than one deadline.
         - alert: ReviewbotReviewTimeouts
-          expr: increase(reviewbot_llm_timeouts_total[1h]) >= 3
+          expr: >-
+            increase(reviewbot_llm_timeouts_total[1h]) >= 3
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 5m
           labels: { severity: warning }
           annotations:
@@ -116,7 +122,9 @@ spec:
         # healthy baseline is a flat ZERO — all 66 failures in that 48h window were this one
         # PR — so three in an hour is already abnormal, and `for: 10m` rides out a blip.
         - alert: ReviewbotReviewFailures
-          expr: increase(reviewbot_llm_failures_total[1h]) >= 3
+          expr: >-
+            increase(reviewbot_llm_failures_total[1h]) >= 3
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 10m
           labels: { severity: warning }
           annotations:
@@ -168,7 +176,9 @@ spec:
         # Note this counts queued/retry only, so a single stuck job with an empty queue reports
         # zero — that gap is covered by ReviewbotWorkerStuck, not by lowering this.
         - alert: ReviewbotQueueBacklog
-          expr: reviewbot_oldest_job_age_seconds > 1800
+          expr: >-
+            reviewbot_oldest_job_age_seconds > 1800
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -185,7 +195,9 @@ spec:
         # to be visible. Reads the 24h-windowed gauge, not the cumulative one, which never falls
         # for a PR that was closed rather than pushed to and would latch this alert on forever.
         - alert: ReviewbotQuarantined
-          expr: reviewbot_quarantined_recent_jobs > 0
+          expr: >-
+            reviewbot_quarantined_recent_jobs > 0
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -207,6 +219,7 @@ spec:
             (time() - reviewbot_last_success_timestamp_seconds > 3600)
             and on (persona, instance)
             (reviewbot_queue_depth > 0)
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 30m
           labels: { severity: warning }
           annotations:
@@ -246,6 +259,7 @@ spec:
                or ((up{job="reviewer-node"} == 1)
                    unless on (job, instance) reviewbot_last_reconcile_timestamp_seconds{job="reviewer-node"})
             )
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -274,6 +288,7 @@ spec:
             and on (job, instance, persona) (
               (time() - (reviewbot_last_reconcile_timestamp_seconds{job="reviewer-node"} > 0)) <= 1800
             )
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -295,7 +310,9 @@ spec:
         # pending CI never reaches this gauge — those are deliberate or transient states with
         # their own signals. ailab#616 (12h) and #619 (8h) are the founding incidents.
         - alert: ReviewbotMergeBlocked
-          expr: reviewbot_merge_blocked_seconds > 86400
+          expr: >-
+            reviewbot_merge_blocked_seconds > 86400
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 30m
           labels: { severity: warning }
           annotations:
@@ -313,7 +330,9 @@ spec:
         # reviewbot.py a hold that remains is meant to be real, so the usual remedy is a
         # renovate.json rule, not a merge-over.
         - alert: ReviewbotDependencyPRHeld
-          expr: reviewbot_merge_blocked_dependency_seconds > 14400
+          expr: >-
+            reviewbot_merge_blocked_dependency_seconds > 14400
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 30m
           labels: { severity: warning }
           annotations:
@@ -396,7 +415,9 @@ spec:
         # No magic constant, and it scales to a 1-seat or 3-seat host unchanged.
         # A successful rotation never reaches zero at all: one seat parks while another serves.
         - alert: ReviewbotAllSeatsExhausted
-          expr: min_over_time(reviewbot_llm_seats_available[5m]) == 0
+          expr: >-
+            min_over_time(reviewbot_llm_seats_available[5m]) == 0
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -422,7 +443,9 @@ spec:
         # whether or not the seat is parked at the moment of evaluation. >=3/h mirrors the two
         # counter rules above; one park is an ordinary rotation and must not page.
         - alert: ReviewbotSeatExhausted
-          expr: increase(reviewbot_llm_seat_parks_total[1h]) >= 3
+          expr: >-
+            increase(reviewbot_llm_seat_parks_total[1h]) >= 3
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 10m
           labels: { severity: warning }
           annotations:
@@ -461,6 +484,7 @@ spec:
             (increase(reviewbot_llm_seat_parks_total[24h]) > 0)
             and on (job, instance, persona, seat)
             (increase(reviewbot_llm_seat_reviews_total[24h]) == 0)
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 30m
           labels: { severity: warning }
           annotations:
@@ -476,7 +500,9 @@ spec:
               work. What is wrong is the CAPACITY PLAN - seats_available counts this seat, ADR
               0024 sized the estate on it, and neither is true while this fires.
         - alert: ReviewbotSeatsDegraded
-          expr: reviewbot_llm_seats_distinct < reviewbot_llm_seats_total
+          expr: >-
+            reviewbot_llm_seats_distinct < reviewbot_llm_seats_total
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -490,7 +516,9 @@ spec:
               reason is in the journal at startup: `journalctl -u reviewbot | grep "seat "`. 15m is
               startup grace; this is a provisioning fault, so it will not clear on its own.
         - alert: ReviewbotCredentialScanSkipped
-          expr: increase(reviewbot_llm_credscan_skipped_total[1h]) > 0
+          expr: >-
+            increase(reviewbot_llm_credscan_skipped_total[1h]) > 0
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -516,7 +544,9 @@ spec:
         # could not renew. The series exists only on hosts with the watchdog on, so the codex
         # host cannot fire this.
         - alert: ReviewbotUsageProbeFailing
-          expr: reviewbot_llm_usage_probe_ok == 0
+          expr: >-
+            reviewbot_llm_usage_probe_ok == 0
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 3h
           labels: { severity: warning }
           annotations:
@@ -535,7 +565,9 @@ spec:
               reviewer-1), codex with `codex login` as the seat user (runbook, Seats: the codex
               persona).
         - alert: ReviewbotRateLimited
-          expr: increase(reviewbot_llm_rate_limited_total[1h]) >= 3
+          expr: >-
+            increase(reviewbot_llm_rate_limited_total[1h]) >= 3
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 10m
           labels: { severity: warning }
           annotations:
@@ -553,7 +585,9 @@ spec:
               code — the account is too small for the review volume, and no fallback model can
               help because an account-scoped limit takes the fallback with it.
         - alert: ReviewbotPrimaryModelDown
-          expr: increase(reviewbot_llm_fallback_used_total[6h]) >= 10
+          expr: >-
+            increase(reviewbot_llm_fallback_used_total[6h]) >= 10
+            unless on (instance) reviewer_export_timestamp_seconds{job="reviewer-node"}
           for: 30m
           labels: { severity: warning }
           annotations:

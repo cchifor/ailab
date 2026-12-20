@@ -72,6 +72,46 @@ tests:
                 only; a worker stuck inside a job keeps the heartbeat fresh, which is what
                 ReviewbotWorkerStuck is for. Check `systemctl status reviewbot` and the journal.
 
+  # ------------------------------------------------------- packaged-mode gate
+  # After the 2026-12-20 cutover the legacy service is stopped but its textfile stays on the node,
+  # so every reviewbot_* rule would fire forever (HeartbeatStale, ReconcileStale). Each Reviewbot*
+  # rule is gated on the packaged exporter's series for the SAME instance: present means packaged
+  # mode, and a rollback removes it, which re-arms the legacy rules by itself.
+  - interval: 1m
+    name: the packaged exporter silences legacy alerts on its own host only
+    input_series:
+      # Both legacy heartbeats frozen: the stopped service on each host.
+      - series: 'reviewbot_heartbeat_timestamp_seconds{persona="claude",instance="192.168.0.24:9100"}'
+        values: "0+0x40"
+      - series: 'reviewbot_heartbeat_timestamp_seconds{persona="codex",instance="192.168.0.25:9100"}'
+        values: "0+0x40"
+      # Only .24 runs the packaged reviewer.
+      - series: 'reviewer_export_timestamp_seconds{job="reviewer-node",instance="192.168.0.24:9100"}'
+        values: "0+60x40"
+      - series: 'up{job="reviewer-node",instance="192.168.0.24:9100"}'
+        values: "1x40"
+      - series: 'reviewbot_last_reconcile_timestamp_seconds{job="reviewer-node",instance="192.168.0.24:9100"}'
+        values: "0+0x40"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: ReviewbotHeartbeatStale
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              persona: codex
+              instance: 192.168.0.25:9100
+            exp_annotations:
+              summary: "reviewbot (codex) heartbeat is stale (>5m)"
+              description: >-
+                The reviewbot metrics ticker on 192.168.0.25:9100 writes every 15s, so 300s is 20
+                missed ticks — the process is wedged or dead, not busy. This proves PROCESS liveness
+                only; a worker stuck inside a job keeps the heartbeat fresh, which is what
+                ReviewbotWorkerStuck is for. Check `systemctl status reviewbot` and the journal.
+      # A zero reconcile stamp on a live node would page; the packaged series silences it.
+      - eval_time: 40m
+        alertname: ReviewbotReconcileStale
+        exp_alerts: []
+
   # ------------------------------------------------------------ worker stuck
   # The gap ReviewbotQueueBacklog cannot see: oldest_job_age counts queued/retry only, so one
   # wedged job with an empty queue reports zero there.
