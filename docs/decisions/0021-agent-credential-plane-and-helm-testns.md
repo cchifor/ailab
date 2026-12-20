@@ -147,6 +147,21 @@ the previous config, removes the marker so the SOPS writer resumes, and stops th
   breakglass token and these very seeds. The general rule: *a credential that decrypts a backup of
   the boundary is classified by what the backup contains, not by what the credential is for.*
 
+**Tier 0 — the owner's escrow (defined 2026-12-20).** The one place that holds a snapshot of the vault TOGETHER
+with the key that opens it: the owner's tier-0 bundle (`docs/runbooks/owner-escrow.md`) carries a raft snapshot,
+`openbao-keys` and the breakglass token, on purpose, because a site loss must be recoverable from it alone. Three
+things bound it: it is off-site, it is owner-only, and it opens only through the owner's passphrase (the age identity
+is passphrase-wrapped). Everywhere else the two are kept apart:
+- **The nightly raft snapshots** (`security/openbao/raft-snapshot.yaml`, ADR 0010) never carry the unseal key. They
+  are sops-encrypted to the same escrow recipient, so only the passphrase opens even their barrier-encrypted bytes;
+  the snapshot role reads `sys/storage/raft/snapshot` and nothing else, and is treated as highly privileged because
+  one login exports the whole vault.
+- **The etcd snapshots** in `talos-etcd-backups` DO contain the `openbao-keys` Secret (etcd holds every Secret), and
+  the PVC of `openbao-0` is in Velero. Keeping a vault copy and its key apart there rests on two DISTINCT age
+  recipients (talos-backup's key, tier C above, and the escrow recipient) and on Velero never holding the key
+  (ADR 0010, "OpenBao's root material is not in Velero"). That separation is recorded here so that neither
+  recipient is ever reused for the other.
+
 The `admin@ai` cluster-admin kubeconfig is Tier B and is **not escrowed at all** — it is reproducible
 via `talosctl kubeconfig`, so escrowing it would add a standing copy of cluster-admin without adding
 recoverability.

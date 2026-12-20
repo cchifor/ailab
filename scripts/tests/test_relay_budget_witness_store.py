@@ -23,6 +23,7 @@ import yaml
 ROOT = Path(__file__).resolve().parents[2]
 PROVISION = ROOT / "kubernetes/apps/infrastructure/security/openbao/relay-budget-provision-job.yaml"
 CREDENTIALS = ROOT / "kubernetes/apps/relay-budget-authority/credentials"
+SNAPSHOT_DRILL = ROOT / "kubernetes/apps/infrastructure/security/openbao/raft-snapshot.yaml"
 COMPONENTS = {
     "relay": ROOT / "kubernetes/components/relay-worker-budget-client/deployment.yaml",
     "llm-router": ROOT / "kubernetes/components/llm-router-worker-budget-reader/deployment.yaml",
@@ -116,8 +117,10 @@ class NoAutomationWritesTheWitness(unittest.TestCase):
             code = "\n".join(line for line in text.splitlines() if not line.lstrip().startswith("#"))
             if "relay-budget/witness" in code:
                 mentions.add(path)
-        # The two ESO readers and the read-only policies; nothing else names the path outside comments.
-        self.assertEqual(mentions, {PROVISION, CREDENTIALS / "relay.yaml", CREDENTIALS / "llm-router.yaml"})
+        # The two ESO readers and the read-only policies; nothing else names the path outside comments, except the
+        # operator-run OpenBao restore drill, which READS it with the breakglass token only to compare its sha256
+        # between the live vault and a restored throwaway copy (the writer check above holds for it too).
+        self.assertEqual(mentions, {PROVISION, CREDENTIALS / "relay.yaml", CREDENTIALS / "llm-router.yaml", SNAPSHOT_DRILL})
 
     def test_no_push_secret_can_use_the_budget_stores(self):
         stores = {"relay-budget-store", "router-budget-store"}

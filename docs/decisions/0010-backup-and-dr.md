@@ -180,3 +180,21 @@ age out under their TTLs. The last one holding the Secrets is the last weekly be
 run: the weekly of 2026-12-13, expiring 2027-01-12, if that run came before the weekly of 2026-12-20 03:00Z,
 and otherwise that weekly, expiring 2027-01-19. The pull request that added this records which, from the
 first backup after its merge. The nightly sync removes each Drive copy after Velero's garbage collection.
+
+### OpenBao raft snapshots (2026-12-20)
+
+A wipe of the vault loses every KV document nothing re-seeds, and the transit signing keys exist nowhere but in its
+storage, so a raft snapshot is their only copy. The Velero copy of `data-openbao-0` is a crash-consistent volume, and
+since 2026-12-19 it travels without its key. CronJob `openbao-snapshot` (`security/openbao/raft-snapshot.yaml`) now
+takes an application-consistent snapshot every night at 00:30Z with a dedicated, snapshot-only k8s-auth role
+(`raft-snapshot-provision-job.yaml`: `read` on `sys/storage/raft/snapshot`, a 5-minute batch token), checks its four
+members and digests, encrypts it with sops to the owner's escrow recipient, and writes it under an immutable name to
+its own versitygw bucket `openbao-snapshots` with an upload-only key. It is not written to `talos-etcd-backups`, whose
+owner key could delete the etcd snapshots, nor to the `velero` bucket (a foreign top-level directory there broke
+backup-store validation, 2026-08-05). The 04:00Z off-site run copies the bucket to the crypt remote with
+`copy --immutable` and a read-only key. Nothing deletes a snapshot (about 1 MB a night, 0.4 GB a year): a stalled
+producer can never age out the last good one, and pruning is a manual admin-key act. `OpenBaoSnapshotStale` (26h)
+and `OpenBaoSnapshotFailed` watch it. The restore path, `restore -force` after a re-initialisation included, is
+proven between two disposable servers in the script tests and on real data by the suspended, operator-run
+`openbao-snapshot-drill` (`docs/runbooks/openbao-recovery.md`, "Raft snapshot"). Tier 0 and the key separation are
+ADR 0021 §5.

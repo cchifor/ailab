@@ -163,6 +163,12 @@
       "allowedVersions": "/^2\\.6\\./"
     },
     {
+      "description": "Never update the OpenBao image of the raft snapshot and its drill (kubernetes/apps/infrastructure/security/openbao/raft-snapshot.yaml), neither tag nor digest. It is the SERVER's own image (the openbao HelmRelease chart 0.29.4 = 2.6.2, which Renovate does not track), so the CLI that takes a snapshot and the throwaway server the drill restores into run the version that wrote the storage. The 2.6.x rule above would otherwise move it to the provision Jobs' newer CLI. Re-pin it by hand in the PR that bumps the chart; scripts/tests/test_openbao_raft_snapshot.py runs the scripts under the pinned image.",
+      "matchFileNames": ["kubernetes/apps/infrastructure/security/openbao/raft-snapshot.yaml"],
+      "matchPackageNames": ["quay.io/openbao/openbao"],
+      "enabled": false
+    },
+    {
       "description": "Never update the S2S Phase 4 probe Job's python image (kubernetes/apps/infrastructure/s2s-phase4-probe/job.yaml), neither its tag nor its digest. It is a qualification probe, digest-pinned so that its weekly TTL re-run keeps the interpreter it was validated under, and its comment says every re-pin is deliberate. Without this rule each routine python bump for the other workloads reached it: the 3.14-slim digest refresh #1176 (opened 2026-10-09, flagged by reviewer-claude, merged 2026-10-10), the 3.15 bump #1298 (2026-10-13, probe hunk reverted by hand before merge) and #1354 (2026-10-17, the probe alone: manifests CI red and both reviewers blocking). Scoped to this one file, so every other mirror.gcr.io/library/python reference keeps its normal updates. scripts/s2s/test_phase4_job.py pins this rule (test_renovate_never_repins_the_image) next to the 3.14-slim tag (test_job_shape). A re-pin is a hand edit that re-runs those tests under the new image in the same PR.",
       "matchFileNames": ["kubernetes/apps/infrastructure/s2s-phase4-probe/job.yaml"],
       "matchPackageNames": ["mirror.gcr.io/library/python"],
