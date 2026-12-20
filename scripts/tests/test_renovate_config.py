@@ -136,6 +136,33 @@ class RepoConfigTest(unittest.TestCase):
         self.assertIsNone(pattern.search('v1.110.3'), 'the hold must exclude the unaudited 1.110 line')
 
 
+class ProxmoxProviderGroupTest(unittest.TestCase):
+    def test_proxmox_provider_moves_as_one_reviewed_group(self):
+        # The 0.127 bump split across two PRs a day apart (75dc361d, then #2525) while versions.tf requires one
+        # shared pin; every module now moves in one PR that only a human merges (Renovate automerge off, and the
+        # no-automerge label, which is what holds a PR at the reviewers' merge engine).
+        config = json.loads((REPO / 'renovate.json').read_text(encoding='utf-8'), object_pairs_hook=reject_duplicate_keys)
+        rules = [r for r in config['packageRules'] if 'bpg/proxmox' in r.get('matchPackageNames', [])]
+        self.assertEqual(len(rules), 1)
+        rule = rules[0]
+        self.assertEqual(rule['matchPackageNames'], ['bpg/proxmox'])
+        self.assertEqual(rule['matchManagers'], ['terraform'])
+        self.assertTrue(rule['groupName'])
+        self.assertIs(rule['automerge'], False)
+        self.assertIn('no-automerge', rule['addLabels'])
+        self.assertNotIn('allowedVersions', rule)
+        self.assertNotIn('matchFileNames', rule, 'the group must cover every module, not a path subset')
+        modules = sorted(str(p.parent.relative_to(REPO)) for p in REPO.glob('**/versions.tf')
+                         if 'bpg/proxmox' in p.read_text(encoding='utf-8') and '.terraform' not in p.parts)
+        self.assertEqual(modules, ['kubernetes/infra', 'kubernetes/infra/agent-nodes', 'kubernetes/infra/dev-workers',
+                                   'kubernetes/infra/registry-lxc', 'kubernetes/infra/reviewers',
+                                   'kubernetes/infra/runners', 'tofu'])
+        ignored = config.get('ignorePaths', [])
+        for module in modules:
+            self.assertFalse(any(module.startswith(i.rstrip('*/')) for i in ignored if not i.startswith('kubernetes/apps')),
+                             module)
+
+
 class AnsibleRequirementsTest(unittest.TestCase):
     def test_no_trailing_comment_on_name_lines(self):
         # Renovate's ansible-galaxy manager takes the rest of the `name:` line as the collection name.
