@@ -11,11 +11,11 @@ import cap_watch as cap
 # trajectories in the 2026-12-18 route audit. Only accounting fields retained.
 KEY = "key_a"
 BEFORE = {"key": {"id": KEY}, "days": 30, "usage": {
-    "since": 1795026260000, "firstAt": 1797618138452, "requests": 1, "completed": 1,
+    "since": 1795026260000, "firstAt": 1797618138452, "requests": 1, "completed": 1, "open": 0,
     "inputTokens": 6907, "outputTokens": 1210, "usageUnknown": 0, "unattributed": 0, "unattributable": 0,
     "routes": [{"route": "pool-claude", "requests": 1, "tokens": 8117}]}}
 AFTER = {"key": {"id": KEY}, "days": 30, "usage": {
-    "since": 1795026270000, "firstAt": 1797618138452, "requests": 2, "completed": 2,
+    "since": 1795026270000, "firstAt": 1797618138452, "requests": 2, "completed": 2, "open": 0,
     "inputTokens": 53156, "outputTokens": 2433, "usageUnknown": 0, "unattributed": 0, "unattributable": 0,
     "routes": [{"route": "pool-claude", "requests": 2, "tokens": 55589}]}}
 
@@ -48,7 +48,7 @@ class CapTest(unittest.TestCase):
     def test_open_then_complete_then_published_in_status(self):
         start, end = cap.usage(KEY), cap.usage(KEY)
         guard = cap.Guard(KEY, start, 5, 50000)
-        guard.check(replace(start, requests=2, since=start.since + 1), 0)
+        guard.check(replace(start, requests=2, opened=1, since=start.since + 1), 0)
         guard.check(end, 0)
         guard.check(replace(end, since=end.since + 1), 1)
         with self.assertRaises(cap.Trip):
@@ -69,14 +69,26 @@ class CapTest(unittest.TestCase):
     def test_second_host_stale_stops_fleet(self):
         sample = cap.usage(KEY)
         steady = replace(sample, since=sample.since + 1)
-        ready = self.enterContext(patch("pathlib.Path.exists", side_effect=[False, True]))
+        ready = self.enterContext(patch("pathlib.Path.exists", side_effect=[False, False, True, False]))
         self.enterContext(patch.object(cap, "usage", side_effect=[sample, sample, steady, steady]))
         status = self.enterContext(patch.object(cap, "reviewer", side_effect=[
             {"seats": [{"name": "router", "reviews": n}]} for n in (0, 1)]))
         with patch.object(sys, "argv", ["cap", "--keys", "key_a", "key_b", "--requests", "2",
                                         "--tokens", "50000", "--ready-file", "ready"]):
             self.assertEqual(cap.main(), 2)
-        self.assertEqual(ready.call_count, 2)
+        self.assertEqual(ready.call_count, 4)
         status.assert_called_with("reviewer-2")
         self.assertIn("STALE-COUNTER key_b", self.output.getvalue())
         self.assertIn(cap.STOP, self.output.getvalue())
+
+    def test_planned_handoff_requires_both_hosts_drained(self):
+        sample = cap.usage(KEY)
+        steady = replace(sample, since=sample.since + 1)
+        for paused in [True, False]:
+            with self.subTest(paused=paused), patch("pathlib.Path.exists", side_effect=[False, False, True, True]), \
+                    patch.object(cap, "usage", side_effect=[sample, sample, steady, steady]), \
+                    patch.object(cap, "reviewer", return_value={"paused": paused, "jobs": [],
+                                                               "seats": [{"name": "router", "reviews": 0}]}):
+                with patch.object(sys, "argv", ["cap", "--keys", "key_a", "key_b", "--requests", "2",
+                                                "--tokens", "50000", "--ready-file", "ready"]):
+                    self.assertEqual(cap.main(), 0 if paused else 2)

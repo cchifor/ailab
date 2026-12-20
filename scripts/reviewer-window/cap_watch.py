@@ -28,6 +28,7 @@ class Sample:
     requests: int
     tokens: int
     completed: int
+    opened: int
     unknown: int
     first: int | None
     since: int
@@ -41,18 +42,22 @@ def usage(key):
     tokens = count(u["inputTokens"]) + count(u["outputTokens"])
     since = count(u["since"])
     first = u["firstAt"]
+    completed, opened = count(u["completed"]), count(u["open"])
     if (body["key"]["id"] != key or body["days"] != DAYS or not isinstance(routes, list)
             or sum(count(r["requests"]) for r in routes) != calls
             or sum(count(r["tokens"]) for r in routes) != tokens
-            or count(u["unattributed"]) or count(u["unattributable"])
+            or completed + opened > calls or count(u["unattributed"]) or count(u["unattributable"])
             or (calls and count(first) < since) or (not calls and first is not None)
             or abs(since + DAYS * 86400000 - time.time() * 1000) > 30000):
         raise Trip(f"STALE-COUNTER {key} incomplete, inconsistent or old usage")
-    return Sample(calls, tokens, count(u["completed"]), count(u["usageUnknown"]), first, since)
+    return Sample(calls, tokens, completed, opened, count(u["usageUnknown"]), first, since)
 
 
-def replies(host):
-    seats = reviewer(host)["seats"]
+def replies(host, finishing):
+    status = reviewer(host)
+    if finishing and (status["paused"] is not True or status["jobs"] != []):
+        raise Trip(f"{host} still active at handoff")
+    seats = status["seats"]
     if len(seats) != 1 or seats[0]["name"] != "router":
         raise Trip(f"STALE-COUNTER {host} unexpected seats")
     return count(seats[0]["reviews"])
@@ -60,6 +65,8 @@ def replies(host):
 
 class Guard:
     def __init__(self, key, initial, request_limit, token_limit):
+        if initial.opened:
+            raise Trip(f"{key} requests already in flight at baseline")
         self.key = key
         self.limits = {"requests": initial.requests + request_limit, "tokens": initial.tokens + token_limit}
         self.previous = initial
@@ -81,7 +88,8 @@ class Guard:
         # allowing one poll for a completion sampled just before status advances.
         completed = current.completed - old.completed
         new = reviews - self.reviews if reviews is not None else 0
-        if new > self.ahead + completed or (completed and current.tokens == old.tokens):
+        if (completed > current.requests - old.requests + old.opened
+                or new > self.ahead + completed or (completed and current.tokens == old.tokens)):
             raise Trip(f"STALE-COUNTER {self.key} replies without corresponding usage")
         if reviews is None:
             self.ahead += completed  # first status covers all work since startup
@@ -111,7 +119,8 @@ def selftest(key):
 
 def watch(keys, requests, tokens, ready):
     # Start with publishers stopped. Bound the operator handoff to live status.
-    if ready.exists():
+    finish = Path(str(ready) + ".finish")
+    if ready.exists() or finish.exists():
         raise Trip("stale activation file")
     guards = {host: Guard(key, usage(key), requests, tokens) for host, key in zip(HOSTS, keys)}
     deadline = time.monotonic() + 180
@@ -124,11 +133,17 @@ def watch(keys, requests, tokens, ready):
             print("Checking both reviewer status feeds", flush=True)
         if not active and time.monotonic() >= deadline:
             raise Trip("STALE-COUNTER reviewer startup timeout")
+        finishing = active and finish.exists()
         for host, guard in guards.items():
-            n = replies(host) if active else None
+            n = replies(host, finishing) if active else None
             hits = guard.check(usage(guard.key), n)
             if hits:
                 raise Trip(f"{host} {guard.key} limit reached: {', '.join(sorted(hits))}")
+            if finishing and guard.previous.opened:
+                raise Trip(f"{host} requests still open at handoff")
+        if finishing:
+            print("DRAINED both hosts, end of phase", flush=True)
+            return
 
 
 def main():
