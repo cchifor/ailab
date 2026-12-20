@@ -2091,8 +2091,10 @@ client scope.
     got Keycloak's normal 401 `invalid_client`, so httpx sends the form correctly.
 
 **Fix (live, 17:55:05Z):** master's `kc-admin-api` client scope was linked to `sp-provision` as a DEFAULT scope.
-Keycloak stores this as one `client_scope_client` row in the identity database. Keycloak and the app pod were
-restarted after it.
+- The operator session made the link as one `client_scope_client` row in the identity database. There was no
+  administrator to go through the admin API.
+- Keycloak and the app pod were then restarted, so that Keycloak's cache reads the row.
+- The operator's record has the exact command. "Fallback: the row" below writes the same row.
 
 **The durable fix** is going into SpecPulse's `install()`, in another session's change, not yet released when this
 was written.
@@ -2112,20 +2114,37 @@ K exec "$P" -c postgres -- psql -U postgres -d identity -tAc "
   WHERE r.name = 'master' AND c.client_id = 'sp-provision' AND s.name = 'kc-admin-api' AND l.default_scope"
 ```
 
-**Applying the link, and undoing it:** use the admin API, never a hand edit of the database, which bypasses Keycloak's
-caches.
+**Applying the link, and undoing it: the admin API** (preferred; it keeps Keycloak's caches right). Not yet proven live.
 - There is no administrator after install, so first run "Administrator recovery" above for `tmp-admin`.
-- Then, in the kcadm session in the pod:
+- Then, in the kcadm session in the pod. `-n` skips kcadm's GET-and-merge: this endpoint takes only PUT and DELETE.
 
   ```sh
   CID=$(/opt/keycloak/bin/kcadm.sh get clients -r master -q clientId=sp-provision --fields id --format csv --noquotes --config "$C")
   SID=$(/opt/keycloak/bin/kcadm.sh get client-scopes -r master --fields id,name --format csv --noquotes --config "$C" | awk -F, '$2=="kc-admin-api"{print $1}')
-  /opt/keycloak/bin/kcadm.sh update "clients/$CID/default-client-scopes/$SID" -r master --config "$C"    # link
+  /opt/keycloak/bin/kcadm.sh update "clients/$CID/default-client-scopes/$SID" -r master -n --config "$C"    # link
   # undo: /opt/keycloak/bin/kcadm.sh delete "clients/$CID/default-client-scopes/$SID" -r master --config "$C"
   ```
 
 - Then run the check above (it must print 1), and restart the app pod.
 - Delete `tmp-admin` afterwards, as the recovery says.
+
+**Fallback: the row** (the state the live fix produced). Use it when the admin path is not available, as at 17:55Z.
+1. On the CNPG primary:
+
+   ```sh
+   K exec "$P" -c postgres -- psql -U postgres -d identity -v ON_ERROR_STOP=1 -tAc "
+     INSERT INTO client_scope_client (client_id, scope_id, default_scope)
+     SELECT c.id, s.id, true FROM client c JOIN realm r ON r.id = c.realm_id
+     JOIN client_scope s ON s.realm_id = r.id
+     WHERE r.name = 'master' AND c.client_id = 'sp-provision' AND s.name = 'kc-admin-api'"
+   ```
+
+2. It must report `INSERT 0 1`. A primary-key error means the link already exists.
+3. Restart Keycloak (`K rollout restart deploy/identity`, wait Ready), so its cache reads the row.
+4. Run the check above: it must print 1.
+5. Restart the app pod.
+
+To undo it, `DELETE` the same row, then restart Keycloak and the app the same way.
 
 **Restoring the identity database:** a dump taken before 2026-12-20 17:55:05Z does not hold the link.
 - A dump from before the 15:29Z upgrade does not even hold the `kc-admin-api` scope: Keycloak 26.8.x creates it when
