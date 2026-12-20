@@ -5,11 +5,12 @@ import os
 import sqlite3
 import time
 from contextlib import closing
+from pathlib import Path
 
 from window_api import HOSTS, reviewer
 
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS incidents (
+CREATE TABLE incidents (
     id INTEGER PRIMARY KEY, host TEXT, pr TEXT, head TEXT, state TEXT, reason TEXT,
     first_seen TEXT DEFAULT CURRENT_TIMESTAMP, last_seen TEXT DEFAULT CURRENT_TIMESTAMP,
     accounted TEXT, note TEXT
@@ -77,21 +78,34 @@ def poll(db, account=None, note=None):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("ledger")
+    parser.add_argument("ledger", type=Path)
+    parser.add_argument("--init", action="store_true", help="create a new ledger and exit without polling")
     parser.add_argument("--once", action="store_true")
     parser.add_argument("--account", type=int, metavar="ID", help="after confirmed recovery, implies --once")
     parser.add_argument("--note", help="resolution and evidence reference")
     args = parser.parse_args()
     if (args.account is None) != (args.note is None):
         parser.error("--account and --note go together")
+    if args.init and (args.once or args.account is not None):
+        parser.error("--init cannot be combined with polling or accounting")
     os.umask(0o077)
-    with closing(sqlite3.connect(args.ledger)) as db:
-        db.execute(SCHEMA)
-        while True:
-            result = poll(db, args.account, args.note)
-            if args.once or args.account is not None or result == 2:
-                return result
-            time.sleep(5)
+    try:
+        if args.init:
+            args.ledger.touch(exist_ok=False)
+        uri = args.ledger.absolute().as_uri() + "?mode=rw"
+        with closing(sqlite3.connect(uri, uri=True)) as db:
+            if args.init:
+                db.execute(SCHEMA)
+                return 0
+            db.execute("SELECT id FROM incidents WHERE accounted IS NULL LIMIT 0")
+            while True:
+                result = poll(db, args.account, args.note)
+                if args.once or args.account is not None or result == 2:
+                    return result
+                time.sleep(5)
+    except (OSError, sqlite3.Error) as exc:
+        print("REFUSED ledger", args.ledger, exc, flush=True)
+        return 2
 
 
 if __name__ == "__main__":

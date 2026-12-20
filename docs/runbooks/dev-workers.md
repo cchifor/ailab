@@ -1184,7 +1184,17 @@ Escrow both outputs and the review decision. **Abort before either apply** on
 any mismatch, unproven skip or blocked right. Only after both pass, apply and
 verify as below. Keep publishers stopped until all rights reconcile.
 
-**E. Start HOLD and verify policy (1, 3, 4, 7).** Arm the following watcher
+**E. Start HOLD and verify policy (1, 3, 4, 7).** Before HOLD only, initialize
+the incident ledger once for the entire window.
+
+```bash
+python3 "$W/attention_watch.py" "$ESCROW/attention.sqlite" --init
+```
+
+Initialization refuses an existing file. Reuse this ledger for restarts, CUT
+and release checks. If it goes missing, abort and recover the original ledger.
+
+Arm the following watcher
 immediately before the two-host converge in “Activate, validate and enable
 merges” step 1. Set `PHASE=hold` and positive owner-approved remaining allowances
 `REQUESTS` and `TOKENS` per key. Use both read and router credentials for the
