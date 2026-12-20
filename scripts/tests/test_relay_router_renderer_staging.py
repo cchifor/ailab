@@ -39,24 +39,36 @@ class RendererStaging(unittest.TestCase):
         self.assertIn("sops", doc)
         self.assertEqual(doc["sops"]["encrypted_regex"], "^(relay_router_credentials|role_id|secret_id)$")
         creds = doc["relay_router_credentials"]
-        self.assertIn("dev-worker-1", creds)
+        self.assertIsInstance(creds, dict)
+        # dev-worker-1's reader is retired (2026-12-20): its pair stays out of SOPS (relay-router-workers.md).
+        self.assertNotIn("dev-worker-1", creds)
         # Every host present (the next per-host pair is covered without editing this test).
         for host, pair in creds.items():
             self.assertEqual(set(pair), {"role_id", "secret_id"}, host)
             for key, value in pair.items():
                 self.assertTrue(str(value).startswith("ENC["), "%s.%s is not encrypted" % (host, key))
 
-    def test_inputs_stage_without_starting_and_match_the_reader_and_bindings(self):
+    def test_inputs_stage_without_starting_match_the_bindings_and_the_reader_is_retired(self):
         d = json.loads(INPUTS.read_text(encoding="utf-8"))
         self.assertIs(d["relay_router_enabled"], True)
         self.assertIs(d["relay_router_manage_services"], False, "staging must not start the renderer services")
         host_vars = yaml.safe_load((ROOT / "ansible/host_vars/dev-worker-1.yml").read_text(encoding="utf-8"))
         self.assertEqual(d["relay_router_host_id"], host_vars["relay_connector_host_id"])
         self.assertEqual((d["relay_router_bao_mount"], d["relay_router_bao_prefix"]), ("af", "relay-router/escrow"))
-        # The reader policy the provision Job owns is exactly this tenant/host subtree, read only (whitespace-tolerant).
+        # The reader policy the provision Job owned for this tenant/host subtree was retired on 2026-12-20: the
+        # Job no longer grants it, so these inputs can no longer stage a working renderer.
         job = (ROOT / "kubernetes/apps/infrastructure/security/openbao/relay-router-provision-job.yaml").read_text(encoding="utf-8")
         path = "af/data/relay-router/escrow/%s/%s/*" % (d["relay_router_tenant_id"], d["relay_router_host_id"])
-        self.assertRegex(job, r'path\s*"%s"\s*\{\s*capabilities\s*=\s*\[\s*"read"\s*\]\s*\}' % re.escape(path))
+        self.assertNotIn(path, job)
+        # So the inputs must fail closed: nothing applies the playbook by itself, and with no pair in SOPS the role's
+        # validation (imported before any change to the worker) refuses the empty AppRole credentials.
+        validate = (ROOT / "ansible/roles/relay_router_renderer/tasks/validate.yml").read_text(encoding="utf-8")
+        for guard in ("relay_router_role_id | length > 0", "relay_router_secret_id | length > 0"):
+            self.assertIn(guard, validate)
+        configure = (ROOT / "ansible/roles/relay_router_renderer/tasks/configure.yml").read_text(encoding="utf-8")
+        self.assertRegex(configure, r"\A---\n- name: [^\n]*\n  ansible\.builtin\.import_tasks: validate\.yml\n")
+        for playbook in ("site.yml", "dev-workers.yml"):
+            self.assertNotIn("relay-router-workers", (ROOT / "ansible" / playbook).read_text(encoding="utf-8"))
         bindings = json.loads((INPUTS.parent / "renderer-bindings.json").read_text(encoding="utf-8"))["relay_router_bindings"]
         for b in bindings:
             self.assertEqual((b["tenantId"], b["hostId"], b["executionIdentity"]),
