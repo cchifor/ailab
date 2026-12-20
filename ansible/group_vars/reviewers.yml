@@ -1,4 +1,4 @@
-# Reviewer cutover HOLD inventory (owner order 2026-12-20). Deployed from this exact reviewed commit during
+# Reviewer cutover CUT inventory (owner order 2026-12-20). Deployed from this exact reviewed commit during
 # the freeze; lands on main only at owner release (runbook "Window conditions (DECISION E)", G).
 # Until the CUT inventory is on main, main still says `staged`: the scheduled fleet converge MUST stay suspended
 # (verified on both hosts) and nothing else may apply main to the reviewer hosts, or a converge from main would
@@ -14,8 +14,8 @@ pr_reviewer_api_tokens:
   - { name: ops-admin, role: admin, sha256: "5c3ca9c6e68c7f5774d3be8b32d47b8398650a0587938eda6fb7ef0824257705" }
 # Removal requires a separate decision after validation and both escrow digests per host.
 pr_reviewer_legacy_removed: false
-# HOLD: first activation posts COMMENT finals, no official approvals (#2526; runbook "Window conditions", A).
-pr_reviewer_review_approve: false
+# CUT: official approvals on (after HOLD validated; runbook "Window conditions", F).
+pr_reviewer_review_approve: true
 
 # One reviewed release for both personas. Only staged and packaged consume it.
 pr_reviewer_wheel_url: https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.0/reviewer-0.3.0-py3-none-any.whl

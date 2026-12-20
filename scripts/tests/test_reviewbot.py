@@ -4918,8 +4918,8 @@ def _ladder_module(tmp, **overrides):
 # The checked-in rollout state of both reviewer hosts (group_vars/reviewers.yml, host_vars).
 # Change this pin in the same commit as the cutover inventory.
 CHECKED_IN_MODE = "packaged"
-# The settings that define the deployed cutover inventory. HOLD: approvals off; CUT flips this pin deliberately.
-CHECKED_IN_APPROVE = False
+# The settings that define the deployed cutover inventory. CUT: approvals on (HOLD pinned False).
+CHECKED_IN_APPROVE = True
 CHECKED_IN_INTAKE = "poll"
 CHECKED_IN_LEGACY_REMOVED = False
 # Both hosts render packaged credentials from OpenBao (reviewer-1 verified first on 2026-12-19, then reviewer-2).
