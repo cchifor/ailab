@@ -1,6 +1,13 @@
 # Exact dev-worker-1 Pi canary inputs
 
-**Current continuation: automated acceptance against hub v0.14.1.**
+**Retired 2026-12-20.** The dev-worker-1 holder observation was retired by Relay's audited
+`holder.observation.retired` action; its holder and control-plane units were stopped, disabled and archived.
+Evidence: `/share/ailab-archive/evidence/dw1-holder-retire-20261219/`.
+See the [retirement record](../relay-control-monitoring.md#dev-worker-1-canary-holder-retired-2026-12-20)
+for verification placeholders and deferred cleanup. The procedures below are historical; their observer/driver
+holder pins remain required by existing validators and tests and do not authorize a new canary run.
+
+**Historical continuation: automated acceptance against hub v0.14.1.**
 Use the [automation integration contract](AUTOMATED-PHASE-A.md). The bounded
 same-session operator integration and actual saved-run recovery must be ready
 before execution; the library alone supplies neither. No manual owner clicks,
@@ -337,11 +344,17 @@ user `c4`/UID 1000. Tenant `00000000-0000-4000-8000-000000000001`, router connec
 `babbf5ca-38ab-42b2-b7c7-f7d50a7d99e8`, workspace communication channel
 `b4f9f5f7-840f-4e62-b6cd-e16c9d46dff1` were verified through read-only discovery.
 
-| Profile | Protocol | Dedicated route | Fixed target |
-| --- | --- | --- | --- |
-| pi-canary-codex | openai-responses | canary-pi-codex | codex / gpt-6-astra |
-| pi-canary-qwen | openai-chat | canary-pi-qwen | lan-192.168.0.28-18020 / qwen3.8-27b |
-| pi-canary-claude | anthropic-messages | canary-pi-claude | claude / sonnet |
+After the separately verified removal of the Codex and Claude grants from Relay's Router trust mapping,
+`canary-pi-qwen` remains because the Kubernetes worker release uses it. Historical mappings for the retired
+holder's three profiles remain in [binding-requests.json](binding-requests.json) and
+[launch-definitions.json](launch-definitions.json).
+
+| Retained route | Current repository consumer |
+| --- | --- |
+| canary-pi-qwen | `kubernetes/components/relay-cluster-release/release.json` (Kubernetes Pi workers) |
+
+Removing the Codex and Claude entries from the Router's route catalog remains a separate operator action,
+after the narrowed trust is loaded and verified; it is not performed by this manifest change.
 
 [Operator handoff 1945](https://git.chifor.me/cchifor/ailab/pulls/2016#issuecomment-143858)
 records the owner's approval to move the Codex target from

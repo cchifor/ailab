@@ -112,7 +112,17 @@ public keys:
 - issuer `relay.chifor.me`; key `relay-admin-2026-11` with roles `[admin]`, key
   `relay-reconciler-2026-11` with roles `[reconciler]`;
 - tenant `00000000-0000-4000-8000-000000000001`, Router namespace `default` (every live route and key);
-- `routes: ["relay-researcher-luna", "canary-pi-codex", "canary-pi-qwen", "canary-pi-claude"]`, `access: ["api", "subscription", "local"]`, `maxLifetimeSeconds: 86400`, `maxKeys: 48`. The three `canary-pi-*` routes use one one-route binding each ([relay-pi-canary-holder.md](relay-pi-canary-holder.md)). The Router serves a target only when the account's access is in both the key's and the route's access (llm-router `usableTarget`), and each of the four routes has one access kind and one deployment. Ending the canary is ordered, because the Router reads trust once at startup and narrowing it under live keys strands them: (1) drain canary launches and revoke all issued canary bindings in Relay; (2) wait until each credential reports `revoked` with cleanup done; (3) revert the trust change and apply it with a deliberate Router restart; (4) delete the three routes through the Router config API. Ending the canary does NOT revert `maxKeys`: it stays 48, because the Kubernetes agent slots depend on it;
+- `routes: ["relay-researcher-luna", "canary-pi-qwen"]`, `access: ["api", "subscription", "local"]`,
+  `maxLifetimeSeconds: 86400`, `maxKeys: 48`. The retired dev-worker-1 holder's `canary-pi-codex` and
+  `canary-pi-claude` grants were removed on 2026-12-20 (holder retirement Phase 7), after the refreshed Phase 0
+  query 6 (0 rows), the Router-key check (all 64 keys granting a canary route revoked) and a repository consumer
+  search showed no remaining use, and binding revocation and credential cleanup were verified. `canary-pi-qwen` stays because
+  `kubernetes/components/relay-cluster-release/release.json` uses it for Kubernetes Pi workers. Each retained
+  route has one access kind and one deployment; the account's access must be in both the key's and the route's
+  access. The Router loads trust at startup: verify the narrowed trust using the rollout steps below before
+  deleting the unused Codex and Claude routes through the Router config API. This Git change does not delete
+  route-catalog entries. All access, lifetime, budget and key-count ceilings stay unchanged; Kubernetes agent
+  slots still depend on `maxKeys: 48`;
 - `workerBudgets: {maxTokens: 8 × (I + 8192), maxAuthoritySeconds: 120, maxRequests: 8}` (comment
   120818 D), set to `maxTokens: 7441536`: I = 922,000, the gpt-6-luna input bound the owner accepted
   (comment 122095), so 8 × (922,000 + 8,192). It is per allocation; the Router schema allows up to
@@ -280,7 +290,7 @@ not qualify this route. Readback: `GET /v1/routes` with the worker's key lists
 `relay-researcher-luna` with `available: true`, `capabilities.tools: true`,
 `adaptedResponses: {protocol: "codex-responses"}` and targets `[{provider: openai, model: gpt-6-luna}]`.
 
-### The Pi canary's two routes (stop until both read back exactly)
+### Historical Pi canary route creation (holder retired 2026-12-20)
 
 The trust ceiling's `subscription` and `local` access is safe only because each canary route admits
 exactly one access kind through exactly one target ("Router trust mapping" above). Both routes are
@@ -311,7 +321,7 @@ not restart the Router with the widened trust, and do not create a binding.
 Before applying the Claude addition below, also require the `claude` account's
 access to be `subscription` and `canary-pi-claude.access` to equal `["subscription"]`.
 
-### Claude canary addition (cold acceptance required)
+### Historical Claude canary addition (holder retired 2026-12-20)
 
 The final canary route uses the existing `claude` subscription account and `sonnet`,
 with its own one-route binding from [the exact inputs](inference-canary-v0113/README.md).
