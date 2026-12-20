@@ -41,11 +41,12 @@ can still be held with `no-automerge`.
 - **CI:** one workflow, the template-owned `.gitea/workflows/ci.yml`: workflow `CI`, job `check`.
   - It reports `CI / check (pull_request)` on pull-request heads and `CI / check (push)` on `main`.
   - It never reports `CI / verify (pull_request)`.
-  - The heads of #8 and #9, and `main` at `3218735`, were green.
+  - The heads of #8 and #9, and `main` at `3218735`, were green at 19:05Z.
 - **Pull requests:**
   - `workstation-bot` opened #1 to #9.
-  - `chifor` merged #1 to #7 by hand, from 17:17Z to 18:31Z.
-  - #8 and #9 target `main`, are not drafts, and had no labels and no reviews.
+  - #1 to #7 were merged by hand, from 17:17Z to 18:31Z.
+  - #8 and #9 targeted `main`, were not drafts, and had no labels and no reviews.
+  - By 19:45Z #8 was merged (19:30Z) and #9 was closed unmerged. No pull request was open.
 
 ## Activation
 
@@ -99,12 +100,13 @@ owner-only paths say.
   this change. It has no fixed length. The planned converge is the operator's reviewer 0.3.1 window (ailab#2551).
 - Meanwhile only the owner can merge there, with the admin override (a force merge). Otherwise the pull requests wait
   for the reviewers.
-- The reviewers pick up every open pull request on their first sweep after the converge, #8 and #9 included.
+- The reviewers pick up every open pull request on their first sweep after the converge, including any opened before
+  it.
 - The bots merge an eligible pull request once every policy and protection check passes: an allowed author, no
   `no-automerge`, both personas clean at the head, `CI / check (pull_request)` green, the switch on, and the branch
   up to date with `main`.
-- #8 and #9 were deliberately left unlabelled at onboarding (operator instruction: the onboarding does not act on
-  them). To hold one for a deliberate release, add `no-automerge` before the converge.
+- The onboarding labels no pull request on home (operator instruction: it does not act on home's pull requests). To
+  hold one for a deliberate release, add `no-automerge` before the converge.
 
 ## Verify the first review
 
@@ -112,14 +114,15 @@ After the converge, on both hosts:
 - **Discovery.** `reviewer_discovery_last_success_timestamp_seconds{job="reviewer-node",repo="cchifor/home"}` is
   positive and advancing. `reviewer_discovery_age_seconds` exists before the first successful listing, so it proves
   nothing alone. `count by (instance) (reviewer_discovery_age_seconds{job="reviewer-node"})` is twelve for each host.
-- **Reviews.** Each persona posts one final review at the current head of each open pull request. Its author is
+- **Reviews.** If no pull request is open at the converge, the first review comes with the next one opened. Each
+  persona posts one final review at the current head of each open pull request. Its author is
   `reviewer-claude` (47) or `reviewer-codex` (48). Its last `<!-- review-bot:v1 persona=... head=<full sha> ... -->`
   marker names that head. The persona is the kind (`claude`, `codex`) or its neutral id (`r-` and 8 hex characters),
   as `scripts/reviewer-window/audit.py` accepts.
 - **Merges.** A clean verdict is `APPROVED`, and the two count toward the two required approvals. An eligible pull
   request (above) ends in a merge by `reviewer-claude` or `reviewer-codex`.
-- **Outdated branches.** The rule blocks outdated branches, so merging #8 or #9 makes the other one outdated. Its
-  author updates the branch, and both personas review the new head.
+- **Outdated branches.** The rule blocks outdated branches, so merging one open pull request makes the others
+  outdated. Their author updates each branch, and both personas review the new head.
 
 ## Notes
 
