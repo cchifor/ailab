@@ -4917,7 +4917,11 @@ def _ladder_module(tmp, **overrides):
 
 # The checked-in rollout state of both reviewer hosts (group_vars/reviewers.yml, host_vars).
 # Change this pin in the same commit as the cutover inventory.
-CHECKED_IN_MODE = "staged"
+CHECKED_IN_MODE = "packaged"
+# The settings that define the deployed cutover inventory. CUT: approvals on (HOLD pinned False).
+CHECKED_IN_APPROVE = True
+CHECKED_IN_INTAKE = "poll"
+CHECKED_IN_LEGACY_REMOVED = False
 # Both hosts render packaged credentials from OpenBao (reviewer-1 verified first on 2026-12-19, then reviewer-2).
 CHECKED_IN_OPENBAO = {"reviewer-1": True, "reviewer-2": True}
 
@@ -5036,6 +5040,9 @@ class ReviewerModeTest(unittest.TestCase):
             self.values.update(values, inventory_hostname=host)
             mode = self.values["pr_reviewer_mode"]
             self.assertEqual(CHECKED_IN_MODE, mode, host)
+            self.assertIs(CHECKED_IN_APPROVE, self.values["pr_reviewer_review_approve"], host)
+            self.assertEqual(CHECKED_IN_INTAKE, self.values["pr_reviewer_packaged_intake"], host)
+            self.assertIs(CHECKED_IN_LEGACY_REMOVED, self.values["pr_reviewer_legacy_removed"], host)
             self.assertTrue(self.matches(self.mode["ansible.builtin.assert"]["that"]))
             self.assertEqual([] if mode == "packaged" else ["cchifor/forge"],
                              self.values["pr_reviewer_reserved_repos"])

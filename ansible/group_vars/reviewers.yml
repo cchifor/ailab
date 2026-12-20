@@ -1,14 +1,27 @@
-# Both hosts STAGED (installed, disabled, stopped); reviewbot stays the only publisher. Merge only
-# after the wheel cache is pre-seeded and verified on BOTH hosts and the scheduled converge is
-# suspended (runbook: "Pre-seed the wheel cache"): until the packaged PAT exists in OpenBao, a cold
-# cache cannot be filled and the converge fails closed; the operator, not the timer, stages each host.
-pr_reviewer_mode: staged
+# Reviewer cutover CUT inventory (owner order 2026-12-20). Deployed from this exact reviewed commit during
+# the freeze; lands on main only at owner release (runbook "Window conditions (DECISION E)", G).
+# Until the CUT inventory is on main, main still says `staged`: the scheduled fleet converge MUST stay suspended
+# (verified on both hosts) and nothing else may apply main to the reviewer hosts, or a converge from main would
+# revert both hosts to staged mid-window. The wheel is pre-seeded and verified on both hosts (no cold-cache download).
+pr_reviewer_mode: packaged
+pr_reviewer_reserved_repos: []
+# Polling intake (ailab #2516): no ingress or org hook; sweep interval = pr_reviewer_packaged_reconcile_s.
+pr_reviewer_packaged_intake: poll
+# SHA-256 digests only. Tokens are `reviewer token new` output ("rvw_" + secrets.token_urlsafe(32), 32 random bytes),
+# minted by the operator with the 0.3.0 wheel; the bearers live in OpenBao af/reviewers/ops-api (admin policy only).
+pr_reviewer_api_tokens:
+  - { name: ops-read, role: read, sha256: "a3732f8ad4f249c5eb541e78fdad5ad410461e65085ca647ec2e9903ca56a546" }
+  - { name: ops-admin, role: admin, sha256: "5c3ca9c6e68c7f5774d3be8b32d47b8398650a0587938eda6fb7ef0824257705" }
+# Removal requires a separate decision after validation and both escrow digests per host.
+pr_reviewer_legacy_removed: false
+# CUT: official approvals on (after HOLD validated; runbook "Window conditions", F).
+pr_reviewer_review_approve: true
 
 # One reviewed release for both personas. Only staged and packaged consume it.
 pr_reviewer_wheel_url: https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.0/reviewer-0.3.0-py3-none-any.whl
 pr_reviewer_wheel_sha256: e6b44a19c743d5fec297acc2ed470b1350611c5525089eb47110839be3f50f53
 
-# Shared Forge bounded-review settings. Converge both hosts together after owner review.
+# Legacy rollback only. Packaged Forge multipart review is set in policy.json.
 pr_reviewer_chunk_review_repos:
   - cchifor/forge
 # policy() hashes both profiles as well as this epoch. A profile edit already invalidates
