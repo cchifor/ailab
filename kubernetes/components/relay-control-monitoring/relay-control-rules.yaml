@@ -140,8 +140,8 @@ spec:
           is not restore verification; the archive restore drill remains required.
     - alert: RelayControlMetricSchemaIncomplete
       expr: up{job="relay-control-plane"} == 1 unless on(job, instance) (count by(job, instance) (count by(__name__,
-        job, instance) ({__name__=~"relay_control_(holder_reports_stale|holders_unreported|holder_journal_reports_missing|control_commands_unknown|permission_decisions_unknown|question_answers_unknown|router_credentials_unknown|router_installations_unknown|router_revocations_pending|router_escrow_cleanup_pending|holder_filesystem_reports_missing|holder_filesystems_near_capacity|holder_native_home_reports_missing|holder_native_home_reports_incomplete|cluster_sessions_final_unconfirmed|cluster_sessions_final_unconfirmed_next_delete_seconds)",job="relay-control-plane"}))
-        == 16)
+        job, instance) ({__name__=~"relay_control_(holder_reports_stale|holders_unreported|holder_journal_reports_missing|control_commands_unknown|permission_decisions_unknown|question_answers_unknown|router_credentials_unknown|router_installations_unknown|router_revocations_pending|router_escrow_cleanup_pending|holder_filesystem_reports_missing|holder_filesystems_near_capacity|holder_native_home_reports_missing|holder_native_home_reports_incomplete|cluster_sessions_final_unconfirmed|cluster_sessions_final_unconfirmed_next_delete_seconds|worker_end_events_oldest_retained_age_seconds)",job="relay-control-plane"}))
+        == 17)
       for: 5m
       labels:
         severity: warning
@@ -204,3 +204,19 @@ spec:
           and its deletion time; relay_control_cluster_sessions_final_unconfirmed_next_delete_seconds is the
           time to the earliest deletion (0 when overdue). Inspect or export any needed retained checkpoints
           before then.
+    # Relay keeps a worker run's end events for RELAY_END_EVENTS_RETENTION_DAYS (default 30; the ailab pin does
+    # not set it) after the run ends, and an hourly sweep prunes older ones. The gauge is the age past end time of
+    # the oldest run that still holds end events, so a working sweep keeps it under 30 days plus about an hour.
+    # The threshold is 31 days; raise it with the retention period if the pin ever sets one.
+    - alert: RelayEndEventsRetentionLagging
+      expr: max by(job) (relay_control_worker_end_events_oldest_retained_age_seconds{job="relay-control-plane"}) > 31 * 86400
+      for: 2h
+      labels:
+        severity: warning
+        service: relay
+      annotations:
+        summary: Relay is keeping worker end events past their retention period
+        description: The oldest retained end events are over a day past the 30-day retention period, so the
+          hourly sweep is not pruning. Check the hub log for "end-events retention" warnings (a failing run,
+          a lock wait or a statement timeout); the sweep resumes where it stopped. Nothing is lost, but the
+          events table grows until it catches up.

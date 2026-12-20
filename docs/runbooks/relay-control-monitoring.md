@@ -233,3 +233,26 @@ Before the deletion time, inspect or export any retained checkpoints the session
 signal the owner asked for, not a fault: nothing needs repairing, and it clears when the session is deleted or
 recovered. Both metrics need Relay v0.25.5 or later. The schema alert counts them, so this rule set must not be
 applied before v0.25.5 is rolled.
+
+## Worker end events kept past their retention period
+
+Relay keeps each worker run's end events (the shutdown reports shown on the console's end record) for
+`RELAY_END_EVENTS_RETENTION_DAYS` after the run ends. The default is 30 days, the minimum 7, and there is no
+"disabled" setting; the ailab pin does not set it. An hourly sweep in the hub prunes older runs' events and keeps
+a payload-free summary (received count, sequence ranges, whether a final report arrived), so the console shows
+"Events pruned after N days" instead of "never received".
+
+`relay_control_worker_end_events_oldest_retained_age_seconds` is the age past end time of the oldest run that still
+holds end events (0 when none). With a working sweep it stays under 30 days plus about an hour.
+`RelayEndEventsRetentionLagging` fires when it has been over 31 days for two hours: the sweep is not pruning.
+
+1. Read the hub log for `end-events retention` warnings. Each names the tenant and, for a single failing run, the
+   run; it never logs payloads. A run that fails is skipped and the sweep moves on, so a single bad run does not
+   stall the rest.
+2. A lock wait or statement timeout means a run is busy with a late delivery or the database is slow; the sweep
+   resumes where it stopped on its next hourly pass.
+3. Nothing is lost while it lags; the events table only grows. If the warnings persist, raise it as a Relay fault
+   with the log lines.
+
+If the pin ever sets a retention period, raise the alert's 31-day threshold with it. The metric needs Relay v0.26.0
+or later, and the schema alert counts it, so this rule set must not be applied before v0.26.0 is rolled.
