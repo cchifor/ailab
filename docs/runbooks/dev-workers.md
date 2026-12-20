@@ -812,10 +812,11 @@ the packaged token on the host: `GET /api/v1/user` must name the expected bot an
 ```bash
 # The cold-cache check, from ansible/: the role's own helper with the packaged PAT, as root, into an
 # empty temp directory that is removed afterwards. It prints {"changed": true} and the SHA-256, never the PAT.
+# The task fails (non-zero rc) if the download or the helper's SHA-256 check fails.
 url=$(sed -n 's/^pr_reviewer_wheel_url: //p' group_vars/reviewers.yml)
 sha=$(sed -n 's/^pr_reviewer_wheel_sha256: //p' group_vars/reviewers.yml)
 host=reviewer-1  # repeat with reviewer-2
-ansible "$host" -b -m shell -a "d=\$(mktemp -d) && /usr/bin/python3 -I /opt/reviewer/fetch-wheel.py /run/reviewer-secrets/gitea_pat $url $sha \$d/w.whl && sha256sum \$d/w.whl; rm -rf \$d"
+ansible "$host" -b -m shell -a "d=\$(mktemp -d) || exit 1; /usr/bin/python3 -I /opt/reviewer/fetch-wheel.py /run/reviewer-secrets/gitea_pat $url $sha \$d/w.whl && sha256sum \$d/w.whl; rc=\$?; rm -rf \$d; exit \$rc"
 ```
 
 Reviewbot keeps its SOPS files under `/etc/reviewbot` throughout staging. Leave the hooks alone.
