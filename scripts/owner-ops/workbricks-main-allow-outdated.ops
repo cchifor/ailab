@@ -1,0 +1,16 @@
+# workbricks-main-allow-outdated: let a pull request into cchifor/workbricks `main` merge while its branch is behind
+# `main` (Gitea `block_on_outdated_branch` true -> false). Owner decision 2026-12-20 (~19:45Z), requested by
+# dev-worker-2. Until then every PR behind `main` had to merge `main` in (a new head) before the bots could merge it.
+#   scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-main-allow-outdated.ops             # dry run
+#   scripts/gitea-owner-op.sh scripts/owner-ops/workbricks-main-allow-outdated.ops --execute
+# The PATCH body names ONE field: Gitea's EditBranchProtection applies only the fields present, so every other setting
+# of the rule is EXPECTED to stay (push off for everyone, two approvals by the two reviewers, the merge whitelist, the
+# required context `CI / verify (pull_request)`, stale approvals dismissed); the read-back below confirms it. The rest
+# of the rule is recorded in docs/runbooks/workbricks-reviewer-onboarding.md. The inverse is the same call with
+# {"block_on_outdated_branch": true}; it restores this one field only, not any other drift.
+# Read the full rule (read-only) from the Gitea database, before and after, rather than through the API (its
+# branch_protections read needs repository admin): on the infra-pg primary, database gitea (owner-credentials.md),
+#   select row_to_json(p) from protected_branch p where repo_id = (select r.id from repository r join "user" u
+#     on u.id = r.owner_id where u.lower_name = 'cchifor' and r.lower_name = 'workbricks');
+# scopes: write:repository
+PATCH /repos/cchifor/workbricks/branch_protections/main workbricks-main-allow-outdated.json 200
