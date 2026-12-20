@@ -290,6 +290,15 @@ images:
   # Current deployment and rollback
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
   # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
+  # Hosted provision worker and Keycloak 26.8.2's kc-admin-api scope (#154), unchanged schema 0030. Hosted code
+  # only: the standalone keeps the same behaviour as #153.
+  # DISK, before ANY further roll (this rollback included): the backup init copies the database before it prunes,
+  # and a failed copy leaves Recreate with no pod. After this roll /data has about 3.16 GB free against a 3.28 GB
+  # database, so free space (or grow the volume) until `df -B1 /data` exceeds the size of /data/specpulse.db.
+  # Rollback to #153, in order: (1) make room as above; (2) wait until the lease and queues are clear;
+  # (3) restore the pin below.
+  # sha256:e1d8c55b6d0d2bed8e7830b55add9e5c1499ca462384abb3890441fb7282dc8d (main 14e0a16d, publish run 200034)
+  #
   # Router discovery of Claude routes (#153), unchanged schema 0030. Settings > LLM Router > Find routes now offers
   # any-model Messages routes such as pool-claude (one model per CLI alias, called with x-router-route) and alias
   # routes such as claude-sub-opus. No migration, setting, seat or manifest change.
@@ -412,7 +421,7 @@ images:
   # sha256:5e62bab8ec8e104bac03d0f153132082719aa435c8288a83ac418181571162fa. Never run that image on schema 0022.
   - name: REGISTRY_PLACEHOLDER/specpulse/specpulse
     newName: registry.chifor.me/specpulse/specpulse
-    digest: sha256:e1d8c55b6d0d2bed8e7830b55add9e5c1499ca462384abb3890441fb7282dc8d # publish run 200034, main 14e0a16d62695e0b65cb33517930bb69faafa6e2, #153, schema 0030
+    digest: sha256:6d07f0db96587a8481fed1717eddafdac7a73d49f2aa7066ad889ca7b123a778 # publish run 200149, main 4eaa93a99b57f343c3bf8655eb9c878cc7a5c120, #154, schema 0030
 patches:
   # Enable all built-in Vue pages with SPECPULSE_UI=all on the application container and keep its memory override.
   # Memory for analysis runs (permanent since 2026-11-29). A run executes in the SAME container as the server (an exec'd
