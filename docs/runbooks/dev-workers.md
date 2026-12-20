@@ -1112,21 +1112,33 @@ One procedure for every release. The table gives each version's wheel and what t
 | [0.3.1](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.1) | 2026-12-20 | `20f83fb33ec6920bc16cb22918d576ab1e1dfa895d3a280f44b175f2e7da4867` | per-model `model_inflight`, `model_busy_seconds_total`, `model_calls_total` (reviewer #41); `export-coord --skip-closed` (#42); one-page Gitea review lists read twice when hiding rows or near the limit (#43, fixes #39) | `reviewer_model_busy_seconds_total` for every configured seat and model (new in 0.3.1, emitted from startup) |
 | [0.3.2](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.2) | 2026-12-21 | `65e4bfe8cfcf2608e6fe4105bf65b3be2a831020b04758351ac8efe511cff38b` | multi-page Gitea review lists read backwards so the merge guard cannot miss an objection; a review list without `X-Total-Count` refuses (reviewer #44); refusal cleanup recovers on fresh evidence and parks on throttles, one unreadable PR no longer blocks other rights (#37) | none beyond the common checks: the running-version proof is the unit's start time |
 
-Every wheel is built reproducibly from its tag (two clean builds identical; the served asset hashes
-the same). No release in the table changes policy, protocol or configuration, and each interoperates
-with the one before. The window conditions below (DECISION E, A onward) governed the
+From 0.3.1 on, every wheel is built reproducibly from its tag (two clean builds identical; the served
+asset hashes the same), and no release changes policy, protocol or configuration, so each one
+interoperates with the row above it. These statements do not cover 0.3.0, which introduced the
+multipart policy keys (ADR 0020) through the cut-over; a future release that changes policy or a state
+format gets its own procedure here. The window conditions below (DECISION E, A onward) governed the
 legacy-to-packaged cut-over, not these upgrades; the operator schedules each one under the owner's
-standing approval for ailab changes. Verification records:
-`/workspace/archive/llmr-tools/briefs/r031-verify-draft3-result.md` and
-`r031-verify-export2-result.md` (0.3.1), `r032-verify-pages-result.md` and
-`r032-verify-refusal-result.md` (0.3.2), each PASS-WITH-NITS with every nit addressed.
+standing approval for ailab changes.
+
+Verification records, each tied to the code it passed at (all commits are ancestors of the release tag):
+- 0.3.1 (tag on `4d15523`): `/workspace/archive/llmr-tools/briefs/r031-verify-draft3-result.md`
+  (reviewer #43, PASS-WITH-NITS at `54bcd17`; its small-page-size nit closed by the merged 25-deletion
+  bound) and `/workspace/archive/llmr-tools/briefs/r031-verify-export2-result.md` (reviewer #42,
+  PASS-WITH-NITS at `a7cfb60`).
+- 0.3.2 (tag on `7a9cff1`): `/workspace/archive/llmr-tools/briefs/r032-verify-pages-result.md`
+  (reviewer #44, PASS-WITH-NITS at `5d0e12b`; its two nits closed in `e64e2da`, a test variant with Link
+  headers and two guards the verifier showed unreachable removed) and
+  `/workspace/archive/llmr-tools/briefs/r032-verify-refusal-result.md` (reviewer #37, PASS-WITH-NITS at
+  `b8854f4`; its nits closed in `40dc609`, a test error shape and ADR 0003's status line).
 
 **Merging the pin is the rollout:** the daily converge applies main to both reviewers, so the pin
 lands only after both are drained, with the scheduler suspended from before the merge until the
 upgrade, or its rollback, is verified.
 
-1. Pre-seed the new wheel on both hosts with the recipe above (the `sha`/`wheel` values there are
-   the current pin) and read it back (required, see
+1. Pre-seed the new wheel on both hosts with the recipe above, taking `sha` and `wheel` from the NEW
+   release's row in the table (or the pin PR's branch), not from main: this step runs before the pin
+   merges, so main's recipe still names the current version. Confirm the SHA-256 equals the
+   `pr_reviewer_wheel_sha256` the pin PR sets, and read the wheel back (pre-seeding is required, see
    [download status](#reviewer-wheel-download-status)). Confirm the **rollback** wheel (the table's
    previous row) is still on both hosts under `/opt/reviewer/<sha256>/` and verifies with
    `sha256sum -c`, so a rollback converge can install it; else pre-seed it too. The role never
@@ -1160,7 +1172,8 @@ upgrade, or its rollback, is verified.
 Rollback, with the scheduler still suspended: pause and drain both (step 3), confirm the rollback
 wheel is pre-seeded and verifies on both (step 1), merge the revert of the pin to main, converge both
 hosts the same way, verify as in step 5 for the previous version (with that row's check), then step
-7. The restart clears the pause again. Each release reads everything its successor in the table wrote.
+7. The restart clears the pause again. From 0.3.1 on, each release reads everything the next one
+wrote (no state-format change).
 
 #### Window conditions (DECISION E, 2026-12-20)
 
