@@ -1,5 +1,7 @@
 import io
 import sys
+import threading
+import time
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
@@ -60,6 +62,41 @@ class CapTest(unittest.TestCase):
         self.assertIn("MONITORING GAP key_b", self.output.getvalue())
         self.assertIn(cap.STOP, self.output.getvalue())
         self.assertNotIn("DRAINED", self.output.getvalue())
+
+    def test_blocked_request_trips_while_still_blocked(self):
+        sample = cap.usage(KEY)
+        for blocked in ("status", "usage"):
+            started, release, finished = threading.Event(), threading.Event(), threading.Event()
+
+            def stall(*args):
+                started.set()
+                release.wait(timeout=2)
+                finished.set()
+                raise TimeoutError()
+
+            self.output.seek(0)
+            self.output.truncate()
+            self.clock.return_value = 0
+            with self.subTest(blocked=blocked), patch.object(cap, "MAX_GAP_SECONDS", 1), \
+                    patch.object(cap, "POLL_SECONDS", 0.9), \
+                    patch("pathlib.Path.exists", side_effect=[False, False, True, False]), \
+                    patch.object(cap, "reviewer", side_effect=stall if blocked == "status" else None,
+                                 return_value={"seats": [{"name": "router", "reviews": 0}]}), \
+                    patch.object(cap, "usage", side_effect=lambda key: stall() if self.clock() else sample), \
+                    patch.object(sys, "argv", ["cap", "--keys", KEY, "key_b", "--requests", "2",
+                                               "--tokens", "50000", "--ready-file", "ready"]):
+                try:
+                    start = time.monotonic()
+                    self.assertEqual(cap.main(), 2)
+                    # The mocked sleep leaves 0.1s, not a fresh 1s per request.
+                    self.assertLess(time.monotonic() - start, 0.75)
+                    self.assertTrue(started.is_set())
+                    self.assertFalse(finished.is_set())
+                    self.assertIn("MONITORING GAP key_a", self.output.getvalue())
+                    self.assertIn(cap.STOP, self.output.getvalue())
+                finally:
+                    release.set()
+                    self.assertTrue(finished.wait(timeout=1))
 
     def test_regular_samples_refresh_each_keys_deadline(self):
         sample = cap.usage(KEY)

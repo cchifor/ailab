@@ -1,7 +1,9 @@
 """Attended stop rules for the two reviewer keys. Never executes the stop."""
 import argparse
 import json
+import queue
 import re
+import threading
 import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
@@ -73,6 +75,32 @@ def replies(host, finishing):
     return count(seats[0]["reviews"])
 
 
+def bounded_sample(key, deadline, host=None, finishing=False):
+    # Status and usage share the remaining time. A trickling response can
+    # keep a socket alive indefinitely, so never wait for the worker on exit.
+    result = queue.Queue()
+
+    def read():
+        try:
+            reviews = replies(host, finishing) if host else None
+            result.put((usage(key), reviews))
+        except Exception as exc:
+            result.put(exc)
+
+    if clock() >= deadline:
+        raise Trip(f"MONITORING GAP {key}")
+    threading.Thread(target=read, daemon=True).start()
+    try:
+        sample = result.get(timeout=max(0, deadline - clock()))
+    except queue.Empty:
+        raise Trip(f"MONITORING GAP {key}") from None
+    if clock() > deadline:
+        raise Trip(f"MONITORING GAP {key}")
+    if isinstance(sample, Exception):
+        raise sample
+    return sample
+
+
 class Guard:
     def __init__(self, key, initial, request_limit, token_limit):
         if initial.opened:
@@ -91,6 +119,11 @@ class Guard:
         if not 0 <= elapsed <= MAX_GAP_SECONDS:
             raise Trip(f"MONITORING GAP {self.key} {elapsed:.2f}s since last sample")
         return now
+
+    def poll(self, host=None, finishing=False):
+        self.check_gap()
+        deadline = self.last_sample + MAX_GAP_SECONDS
+        return self.check(*bounded_sample(self.key, deadline, host, finishing))
 
     def check(self, current, reviews):
         sampled = self.check_gap()
@@ -121,14 +154,14 @@ class Guard:
 
 
 def selftest(key):
-    guard = Guard(key, usage(key), 1, 1)
+    initial, _ = bounded_sample(key, clock() + MAX_GAP_SECONDS)
+    guard = Guard(key, initial, 1, 1)
     print("Generate one metered request on", key, flush=True)
     deadline = clock() + STARTUP_SECONDS
     proven = set()
     while clock() < deadline:
         time.sleep(POLL_SECONDS)
-        guard.check_gap()
-        hits = guard.check(usage(key), 0)
+        hits = guard.poll()
         if clock() >= deadline:
             break
         for field in sorted(hits - proven):
@@ -145,7 +178,11 @@ def watch(keys, requests, tokens, ready):
     finish = Path(str(ready) + ".finish")
     if ready.exists() or finish.exists():
         raise Trip("stale activation file")
-    guards = {host: Guard(key, usage(key), requests, tokens) for host, key in zip(HOSTS, keys)}
+    guards = {}
+    baseline_deadline = clock() + MAX_GAP_SECONDS
+    for host, key in zip(HOSTS, keys):
+        initial, _ = bounded_sample(key, baseline_deadline)
+        guards[host] = Guard(key, initial, requests, tokens)
     deadline = clock() + STARTUP_SECONDS
     print(f"ARMED router limits, waiting up to {STARTUP_SECONDS}s for activation file", flush=True)
     active = False
@@ -160,9 +197,7 @@ def watch(keys, requests, tokens, ready):
                 print("Checking both reviewer status feeds", flush=True)
         finishing = active and finish.exists()
         for host, guard in guards.items():
-            guard.check_gap()
-            n = replies(host, finishing) if active else None
-            hits = guard.check(usage(guard.key), n)
+            hits = guard.poll(host if active else None, finishing)
             if hits:
                 raise Trip(f"{host} {guard.key} limit reached: {', '.join(sorted(hits))}")
             if finishing and guard.previous.opened:
