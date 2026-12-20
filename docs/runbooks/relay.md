@@ -1095,7 +1095,8 @@ account with **no Relay membership at rest**:
 3. ONE call from the allowlist: `me`, `list-installations`, `get-installation ID`,
    `enrollment-token ID [--ttl S]`, `list-agent-keys [--match TEXT]`,
    `revoke-agent-key ID --expect-name NAME [--expect-host HOST]`, `get-holder-observation CONNECTOR`,
-   `retire-holder-observation …`, `revoke-launch-profile …`, `revoke-router-binding …` (see below). There is
+   `retire-holder-observation …`, `revoke-launch-profile …`, `revoke-router-binding …`,
+   `list-hosts [--match TEXT]`, `delete-host ID --expect-name NAME` (see below). There is
    no approve, no grant, no policy, no key creation and no key reveal;
 4. `POST /api/auth/logout` with `Origin` (without it the 403 would leave the session alive for 8 h),
    then `/api/auth/me` must answer 401;
@@ -1147,6 +1148,36 @@ Relay's `revokedBy` is user `a2d7daaa-…` (relay-operator). A key used in the l
 with nothing sent. Ask its owner whether a live session still uses it, then pass
 `--allow-recently-used`. A revoked key cannot be restored: a still-needed agent asks for a new key
 through the device grant.
+
+**Deleting an obsolete Fleet host.** This is Fleet's Delete host (`DELETE /api/connectors/:id` with the
+host's `revision`, admin only, `host.delete`). Its agent records go with it, its connector credentials are
+revoked and its installation is tombstoned, so it cannot reconnect. Its machine, tmux sessions and storage
+are not touched, and Activity history is kept. It cannot be undone: a machine that is still needed connects
+again as a new host and needs a new approval. Like a key revoke it removes authority and grants none, so
+nothing depends on this identity's membership afterwards.
+
+```bash
+# 1. Pick the host. The list carries the hub's host fields, a few metadata fields (version, scope, worker and
+#    environment ids) and each agent's id, name and status. --match filters on id, name, worker or environment.
+python scripts/relay-operator.py call list-hosts --match relay-stopwatch
+# 2. Delete it. Nothing is sent unless every guard passes.
+python scripts/relay-operator.py call delete-host <host-uuid> --expect-name "<exact name>"
+```
+
+`delete-host` refuses, sending nothing, when the host:
+
+- is a dev-worker connector or belongs to one of the owner's researcher agents (the pinned
+  `PROTECTED_HOSTS` and `PROTECTED_WORKERS` in `scripts/relay-admin-call.py`);
+- does not carry exactly NAME;
+- is not reported offline by the hub, or any agent on it is not `offline`;
+- is a live `pending` request (only `approved`, `blocked` or `expired` hosts are deleted);
+- was seen in the last 7 days (`last_seen`), or, never seen, was created in the last 7 days. There is no
+  override flag. An unreadable or missing timestamp refuses too.
+
+It then sends the one DELETE and lists the hosts again. Exit 0 means the host is gone and every other host
+id is still listed. A read-back that also shows other hosts added or missing exits 2 even though the host is
+gone: stop and look before the next deletion. If the read-back fails, the state is UNKNOWN; check it with
+`list-hosts --match ID`, because a second `delete-host` refuses a host that is gone.
 
 Do not use `relay-e2e-admin` in a validation window for this. That identity's allowlist and its close
 are scoped to the window's test installation and the agents it added, and holding the window would

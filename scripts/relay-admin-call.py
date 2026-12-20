@@ -47,6 +47,16 @@ OPs (the allowlist; nothing else is reachable):
                                         it disabled (profile) or revoking and disabled (binding): the way to
                                         confirm a revoke whose outcome was unknown. A 4xx from the hub is a
                                         definite refusal; no reply, a 5xx or a failed read-back is "unknown"
+    list-hosts [--match TEXT]           GET /api/connectors + GET /api/agents: each Fleet host reduced to HOST_FIELDS
+                                        (plus a few metadata fields and its agents' id, name and status); --match
+                                        keeps hosts whose id, name, worker or environment contains TEXT
+    delete-host ID --expect-name NAME   GET both lists: the host must exist, carry exactly NAME, not be protected
+                                        (PROTECTED_HOSTS, PROTECTED_WORKERS), be offline, approved/blocked/expired,
+                                        idle for 7 days (last_seen, or created_at if never seen), and every agent on
+                                        it offline; then ONE DELETE /api/connectors/ID {revision} (Fleet's Delete
+                                        host: its agent records go, its credentials are revoked, the installation is
+                                        tombstoned; Activity history stays); then GET again: done only when the host
+                                        is gone AND every other host id is still listed. It cannot be undone
 
 Flow: Relay /api/auth/oidc -> Keycloak login form (#kc-form-login) -> Relay /api/auth/callback ->
 relay_session (memory only) -> /api/auth/me must say role admin -> the OP -> POST /api/auth/logout
@@ -469,6 +479,114 @@ def revoke_binding(c: Client, bid: str, name: str, route: str, revision: int, ho
     return report
 
 
+# ---- Fleet hosts (server/access.ts: GET /api/connectors; DELETE /api/connectors/:id -> host.delete in
+# server/actions/hosts.ts -> deleteHost in server/host-decisions.ts) ----
+HOST_FIELDS = ("id", "name", "access_state", "revoked", "online", "lifecycle_owner", "environment_name",
+               "environment_slot", "revision", "created_at", "last_seen", "requested_at", "decided_at",
+               "authority_expires_at")
+HOST_META_FIELDS = ("version", "platform", "scope", "provider", "installationId", "environmentId", "workerId")
+AGENT_FIELDS = ("id", "name", "display_name", "status", "runtime", "worker_name", "updated_at")
+HOST_IDLE_S = 7 * 24 * 3600  # delete-host refuses a host seen (or, never seen, created) more recently. No override.
+DELETABLE_STATES = ("approved", "blocked", "expired")  # a live `pending` request is a decision, not a cleanup
+# Never deleted by this tool (the operator's protect list, 2026-12-20). The dev-worker connectors are live estate;
+# dev-worker-1's is also the canary holder's host. The researcher agents' hosts are the owner's call.
+PROTECTED_HOSTS = {
+    "b3b1be1a-275c-4a2e-b515-428b39c43171": "dev-worker-1 (and the canary holder's host)",
+    "14123362-bf10-4193-b38a-23bfb8d7ba27": "dev-worker-2",
+    "47405392-9848-4bb8-bc4d-974a589fd2d9": "dev-worker-3",
+    "a7366b7a-5876-4f42-a6e2-ef98672e2661": "dev-worker-4",
+}
+PROTECTED_WORKERS = {  # a Relay environment host's metadata.workerId: the owner's researcher agents
+    "1ffacbef-de47-4d6c-a429-abd83281bd8f": "researcher-1",
+    "10efb497-95bc-48ee-905c-5e3fb9ac125b": "researcher-2",
+    "9a6f4877-6e04-488d-b496-419faadefc98": "researcher-3",
+    "99f9bef6-ecd2-492b-879c-aa541d111b1a": "researcher-4",
+    "b75d48d6-0581-4cb3-8110-015b68023dcf": "researcher-agent1",
+    "f13b268f-2c35-421d-914f-7fbbefe3e533": "researcher-new-1",
+}
+
+
+def list_hosts_raw(c: Client) -> list[dict]:
+    st, out = c.api("GET", "/api/connectors")
+    if st != 200 or not isinstance(out, list):
+        raise Fail(f"GET /api/connectors: HTTP {st}")
+    return [h for h in out if isinstance(h, dict)]
+
+
+def list_agents_raw(c: Client) -> list[dict]:
+    st, out = c.api("GET", "/api/agents")
+    if st != 200 or not isinstance(out, list):
+        raise Fail(f"GET /api/agents: HTTP {st}")
+    return [a for a in out if isinstance(a, dict)]
+
+
+def host_view(h: dict, agents: list[dict]) -> dict:
+    """What list-hosts and delete-host print of a host: no token hash (the hub never sends one) and only a few
+    metadata fields; its agents reduced to AGENT_FIELDS."""
+    meta = h.get("metadata") if isinstance(h.get("metadata"), dict) else {}
+    return {**{f: h.get(f) for f in HOST_FIELDS}, "meta": {f: meta.get(f) for f in HOST_META_FIELDS},
+            "agents": [{f: a.get(f) for f in AGENT_FIELDS} for a in agents if a.get("connector_id") == h.get("id")]}
+
+
+def host_matches(v: dict, text: str) -> bool:
+    t = text.lower()
+    return any(t in str(x or "").lower() for x in (v.get("id"), v.get("name"), v.get("environment_name"),
+                                                   v["meta"].get("workerId")))
+
+
+def host_refusal(v: dict | None, name: str, now: float) -> str | None:
+    """Why delete-host must not send the DELETE, or None. Any missing or unreadable field refuses (fail closed)."""
+    if v is None:
+        return "no host has this ID"
+    if v.get("id") in PROTECTED_HOSTS:
+        return f"the host is protected ({PROTECTED_HOSTS[v['id']]})"
+    worker = v["meta"].get("workerId")
+    if worker in PROTECTED_WORKERS:
+        return f"the host belongs to a protected agent ({PROTECTED_WORKERS[worker]}): the owner's call"
+    if v.get("name") != name:
+        return f"the host's name is {v.get('name')!r}, not {name!r}"
+    if v.get("online") is not False:
+        return f"the hub does not report the host offline (online={v.get('online')!r})"
+    if v.get("access_state") not in DELETABLE_STATES:
+        return f"the host's access state is {v.get('access_state')!r}, not one of {', '.join(DELETABLE_STATES)}"
+    if not isinstance(v.get("revision"), int) or isinstance(v.get("revision"), bool) or v["revision"] < 1:
+        return f"the host's revision {v.get('revision')!r} is not a positive integer"
+    field = "last_seen" if v.get("last_seen") is not None else "created_at"
+    at = epoch_s(v.get(field))
+    if at is None:
+        return f"cannot read the host's {field} {v.get(field)!r}, so recent activity cannot be ruled out"
+    if now - at < HOST_IDLE_S:
+        return (f"the host's {field} is {v.get(field)} ({(now - at) / 86400:.1f} days ago), within "
+                f"{HOST_IDLE_S // 86400} days")
+    busy = [a for a in v["agents"] if a.get("status") != "offline"]
+    if busy:
+        return "agents on the host are not offline: " + ", ".join(f"{a.get('name')}={a.get('status')!r}" for a in busy)
+    return None
+
+
+def delete_host(c: Client, hid: str, name: str, now: float | None = None) -> dict:
+    """Refuses before sending (Fail), or sends ONE DELETE and returns a report whose `deleted` is decided by a
+    read-back only (True, False, or None when the read-back failed). It never raises once the DELETE is sent."""
+    hosts, agents = list_hosts_raw(c), list_agents_raw(c)
+    raw = next((h for h in hosts if h.get("id") == hid), None)
+    before = host_view(raw, agents) if raw is not None else None
+    why = host_refusal(before, name, time.time() if now is None else now)
+    if why:
+        raise Fail(f"delete-host: refused, nothing sent: {why}")
+    others = {h.get("id") for h in hosts} - {hid}
+    report: dict = {"before": before, **_call(c, "DELETE", f"/api/connectors/{hid}", {"revision": before["revision"]})}
+    after, err = _read_back(lambda: list_hosts_raw(c))
+    if err:
+        report.update(deleted=None, readBackError=err)
+        return report
+    ids = {h.get("id") for h in after}
+    report["deleted"] = hid not in ids
+    report["otherHosts"] = {"before": len(others), "after": len(ids - {hid}),
+                            "missing": sorted(others - ids), "added": sorted(ids - others - {hid})}
+    report["otherHostsUnchanged"] = not report["otherHosts"]["missing"] and not report["otherHosts"]["added"]
+    return report
+
+
 def main() -> int:
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("--relay", default="https://relay.chifor.me")
@@ -493,6 +611,8 @@ def main() -> int:
     rb.add_argument("--expect-name", required=True); rb.add_argument("--expect-route", required=True)
     rb.add_argument("--expect-revision", type=int, required=True); rb.add_argument("--expect-host")
     rb.add_argument("--operation-id"); rb.add_argument("--verify-only", action="store_true")
+    lh = sub.add_parser("list-hosts"); lh.add_argument("--match")
+    dh = sub.add_parser("delete-host"); dh.add_argument("id"); dh.add_argument("--expect-name", required=True)
     a = p.parse_args()
     if getattr(a, "id", None) is not None and not UUID_RE.match(a.id):
         p.error("ID must be a lowercase UUID")
@@ -514,7 +634,7 @@ def main() -> int:
         p.error("--expect-revision must be positive; --expect-name and --expect-route non-empty")
     if a.op == "enrollment-token" and not 60 <= a.ttl <= 3600:
         p.error("--ttl must be 60..3600")
-    if a.op == "revoke-agent-key" and not a.expect_name.strip():
+    if a.op in ("revoke-agent-key", "delete-host") and not a.expect_name.strip():
         p.error("--expect-name must not be empty")
     password = sys.stdin.readline().rstrip("\r\n")
     if not password:
@@ -551,6 +671,23 @@ def main() -> int:
             if not out["revoked"]:
                 raise Fail(f"revoke-agent-key: the DELETE was sent ({sent}) and the read-back does NOT show the key "
                            "revoked")
+        elif a.op == "list-hosts":
+            agents = list_agents_raw(c)
+            views = (host_view(h, agents) for h in list_hosts_raw(c))
+            hosts = [v for v in views if not a.match or host_matches(v, a.match)]
+            print(json.dumps({"status": 200, "count": len(hosts), "hosts": hosts}, indent=1))
+        elif a.op == "delete-host":
+            out = delete_host(c, a.id, a.expect_name)
+            print(json.dumps(out, indent=1))  # before, the DELETE's answer and the read-back, whatever happened
+            sent = out.get("status") or out.get("error")
+            if out["deleted"] is None:
+                raise Fail(f"delete-host: the DELETE was sent ({sent}) but the read-back failed: state UNKNOWN. Check "
+                           f"with list-hosts --match {a.id} (a second delete-host refuses a host that is gone)")
+            if not out["deleted"]:
+                raise Fail(f"delete-host: the DELETE was sent ({sent}) and the read-back still lists the host")
+            if not out["otherHostsUnchanged"]:
+                raise Fail("delete-host: the host is gone, but other hosts changed meanwhile: "
+                           f"{json.dumps(out['otherHosts'])}. Stop and look before the next deletion")
         elif a.op == "get-holder-observation":
             print(json.dumps({"status": 200, "body": {"observation": get_observation(c, a.id)}}, indent=1))
         elif a.op == "retire-holder-observation":
