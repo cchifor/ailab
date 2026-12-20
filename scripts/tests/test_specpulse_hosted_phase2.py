@@ -416,7 +416,7 @@ class Phase2(unittest.TestCase):
         self.assertEqual(pods["app"]["securityContext"]["fsGroupChangePolicy"], "OnRootMismatch")
 
     def test_storage_and_service(self):
-        for name, size in (("control", "1Gi"), ("customers", "20Gi")):
+        for name, size in (("control", "1Gi"), ("customers", "30Gi")):
             pvc = self.find("PersistentVolumeClaim", name)
             self.assertEqual(pvc["metadata"]["annotations"][base.PRUNE], "disabled")
             self.assertEqual(pvc["spec"]["storageClassName"], "qnap-iscsi")
