@@ -63,8 +63,26 @@ WINDOW_FROM = "2026-12-18T15:20:00"
 BASE_TAKEN = "2026-12-18T18:59:27"
 # The previous refresh as installed (record docs/runbooks/specpulse-kartra-refresh-20261218.md): BASE must still hold
 # these counts, so nothing was added to or removed from them in the window. CLONE_FIRST_COUNTS is for the rehearsal only.
+# ci_runs (added 2026-12-20, with LATE_KEYS below): 1,311 rows, from the 12-18 refresh's runs check of the installed
+# workspace (runs-collect.py at 16:22:39Z, after postcheck had matched every count to sanitize's manifest; the
+# record's "runs check 16:22:40Z OK"). It is never taken from B.
 FIRST_COUNTS = json.loads(os.environ["CLONE_FIRST_COUNTS"]) if os.environ.get("CLONE_ROOT") and os.environ.get(
-    "CLONE_FIRST_COUNTS") else {"runs": 29, "requirements": 18198, "ci_cases": 806797}
+    "CLONE_FIRST_COUNTS") else {"runs": 29, "requirements": 18198, "ci_cases": 806797, "ci_runs": 1311}
+# 2026-12-20, the refresh that copies run 32 as it is. precheck refused at 22:58:03Z on "ci_runs: old source row missing
+# 5". The five are kartrainc/kartra-ai CI runs that GitHub created on 12-18 from 13:48Z to 14:46Z, and they finished
+# before the 12-18 snapshot (15:20Z). The standalone collected them only in runs 30 to 32: in this snapshot their
+# rowids are 1508 to 1530, after the base's 1 to 1311. None of their ids is in the 12-18 runs check's record of the
+# installed workspace (1,311 rows, the largest id 50308137963). The operator's decision, about 23:05Z, after Codex and
+# Fable reviewed the refusal independently:
+# - exempt exactly these five keys, for this snapshot only;
+# - FIRST_COUNTS["ci_runs"] shows that the base still holds the first clone's ci_runs.
+# A sixth key, a substitute, one fewer, or another snapshot refuses. A row id cannot prove the order instead: ci_runs'
+# rowid is implicit, and VACUUM INTO can renumber it.
+LATE_SNAPSHOT = "aded7da712aaf6872359a4274be19e9e8b1d7480143696a504669c55014bffd3"
+LATE_TABLE = "ci_runs"
+LATE_KEYS = frozenset({("kartrainc/kartra-ai", 50308544414), ("kartrainc/kartra-ai", 50309536025),
+                       ("kartrainc/kartra-ai", 50314726940), ("kartrainc/kartra-ai", 50318847779),
+                       ("kartrainc/kartra-ai", 50318849038)})
 # Tables this image's migrations add to BASE's schema (0029 and 0030: Quality). The workspace never had them before its
 # roll to this image, so it cannot have deleted a source row there: "old source row missing" does not count in them.
 # make_base refuses unless migrating the base copy adds exactly these tables.
@@ -679,7 +697,7 @@ def _digest(values):
     return hashlib.sha256(repr(tuple(values)).encode()).digest()[:16]
 
 
-def hosted_writes(H, S, B):
+def hosted_writes(H, S, B, snapshot):
     """Read-only three-way check over ONE schema: the workspace now (H), the source copy (S), the workspace before its own
     writes (B, migrated to this schema). A keyed row of H is unchanged by the refresh if it equals the source's; the
     source's to replace if it equals B's (the hosted has not written it since B); otherwise the hosted's own write. A row
@@ -737,6 +755,15 @@ def hosted_writes(H, S, B):
                 used = set(S.execute(f"select distinct {','.join(qi(x) for x in kc)} from {qi(ref)} where run_id <= ?",
                                      (run_max,)))
                 missing = [k for k in missing if k in used]
+            # LATE_KEYS: for its snapshot (the source copy's digest), exactly the pinned keys of LATE_TABLE are not
+            # counted. Any other set in that table, for that snapshot, refuses, and is also counted as usual.
+            late = t == LATE_TABLE and snapshot == LATE_SNAPSHOT
+            if late and len(missing) == len(LATE_KEYS) and set(missing) == LATE_KEYS:
+                cnt["old source row missing, pinned (collected later)"] += len(missing)
+                missing = []
+            elif late:
+                bad.append(f"{t}: the old source rows missing are not exactly the {len(LATE_KEYS)} pinned for this "
+                           f"snapshot ({len(LATE_KEYS & set(missing))} pinned, {len(set(missing) - LATE_KEYS)} other)")
             cnt["old source row missing"] += len(missing)
         else:
             def multi(c, win=None, old=None):
@@ -812,7 +839,7 @@ def spend_writes(H, S):
 
 
 def first_counts(b):
-    """BASE still holds the first clone's counts (record of 2026-12-14): nothing added or removed in the window."""
+    """BASE still holds the previous refresh's counts as installed: nothing added or removed in the window."""
     got = {t: b.execute(f"select count(*) from {qi(t)}").fetchone()[0] for t in FIRST_COUNTS}
     got == FIRST_COUNTS or refuse(f"BASE counts {got} are not the first clone's {FIRST_COUNTS}")
     return got
@@ -879,11 +906,11 @@ def print_writes(report):
     print(f"  elsewhere: rows the source changed since {moved}, dropped by the source {dropped}")
 
 
-def check_writes(H, S, B):
+def check_writes(H, S, B, snapshot):
     """hosted_writes, settings_writes and spend_writes against the migrated base B; refuses on any hosted write the
-    refresh would drop. Returns the report."""
+    refresh would drop. `snapshot`: the source copy's verified digest (LATE_KEYS). Returns the report."""
     schema(B) == schema(H) or refuse("the migrated base's schema is not the workspace's")
-    report, bad = hosted_writes(H, S, B)
+    report, bad = hosted_writes(H, S, B, snapshot)
     print_writes(report)
     bad += [f"settings field {f}" for f in settings_writes(H, S, B)]
     bad += spend_writes(H, S)
@@ -935,7 +962,7 @@ def cmd_precheck(stage, want):
     t.execute("begin")
     try:
         print("hosted writes (three-way, against the migrated BASE):")
-        check_writes(t, c, b)
+        check_writes(t, c, b, want)
     finally:
         t.execute("commit")
         t.close()
@@ -1031,7 +1058,7 @@ def cmd_sanitize(staged, sanitized, manifest, want):
     # offline, on the checkpointed workspace: no hosted write may have appeared outside HOSTED_OWNED_OK since precheck
     print("hosted writes (three-way, against the migrated BASE), offline:")
     t, b = ro(WS / "app.db", immutable=True), open_base(stage)
-    check_writes(t, c, b)
+    check_writes(t, c, b, want)
     t.close()
     b.close()
     c.close()
