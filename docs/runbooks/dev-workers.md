@@ -1704,26 +1704,44 @@ Use the release's `docs/operations.md` export and recovery rules.
    hooks and verify their URLs and four events. Keep the merge freeze intact.
    With scheduled convergence suspended, deploy only the owner-approved
    immutable inventory revisions locally. Read `REINSTALL_SHA` from escrow,
-   compare with the change record and set `HOLD_SHA` and `CUT_SHA` to the
-   reviewed commits. For the first activation run the following from the root.
+   compare it with the change record and set `HOLD_SHA` and `CUT_SHA` to the
+   full current PR head SHAs. Independently copy `LEDGER_HOLD_SHA` and
+   `LEDGER_CUT_SHA` from the step A ledger entries for the PR heads both bots
+   approved. Require an exact match for each head before entering HOLD.
+   From the repository root, check that HOLD changes exactly the two files
+   listed below, then inspect the full diff.
 
    ```bash
+   set -euo pipefail
    git fetch origin main
    test "$(git rev-parse origin/main)" = "${REINSTALL_SHA:?}"
-   test "$(git rev-parse "${HOLD_SHA:?}^1")" = "$REINSTALL_SHA"
+   test "${HOLD_SHA:?}" = "${LEDGER_HOLD_SHA:?}"
+   test "${CUT_SHA:?}" = "${LEDGER_CUT_SHA:?}"
+   test "$(git rev-parse "${HOLD_SHA}^1")" = "$REINSTALL_SHA"
    test -z "$(git status --porcelain)"
-   git switch --detach "$HOLD_SHA"
-   git diff "$REINSTALL_SHA" HEAD -- ansible/group_vars/reviewers.yml scripts/tests/test_reviewbot.py
+   hold_paths=$(git diff --name-only "$REINSTALL_SHA" "$HOLD_SHA")
+   test "$hold_paths" = "$(printf '%s\n' ansible/group_vars/reviewers.yml scripts/tests/test_reviewbot.py)"
+   git diff "$REINSTALL_SHA" "$HOLD_SHA"
    ```
 
    Require `pr_reviewer_mode: packaged`, `pr_reviewer_reserved_repos: []`,
    `pr_reviewer_legacy_removed: false`, `pr_reviewer_review_approve: false`
    and `pr_reviewer_packaged_intake: poll` for both hosts. Set `CHECKED_IN_MODE`
    in `scripts/tests/test_reviewbot.py` to `"packaged"` in the same inventory
-   commit. Leave the legacy chunk list intact. For CUT only after F authorizes
-   the transition, repeat the clean tree and unchanged main checks, require
-   `test "$(git rev-parse "${CUT_SHA:?}^1")" = "$HOLD_SHA"` and verify
-   `git diff "$HOLD_SHA" "$CUT_SHA"` changes only the approval switch to true.
+   commit. Leave the legacy chunk list intact. After verifying the diff,
+   run `git switch --detach "$HOLD_SHA"`.
+
+   For CUT only after F authorizes the transition, repeat the clean tree and
+   unchanged main checks. Recheck the PR heads against the step A ledger
+   and verify the full CUT diff changes only the approval switch to true.
+
+   ```bash
+   test "${HOLD_SHA:?}" = "${LEDGER_HOLD_SHA:?}"
+   test "${CUT_SHA:?}" = "${LEDGER_CUT_SHA:?}"
+   test "$(git rev-parse "${CUT_SHA}^1")" = "$HOLD_SHA"
+   git diff "$HOLD_SHA" "$CUT_SHA"
+   ```
+
    Run `git switch --detach "$CUT_SHA"`. Abort on any discrepancy. Never repin in place.
    From the reviewed revision in `ansible/` run
    `ansible-playbook reviewers.yml -t reviewbot` without limits or serial batches.
