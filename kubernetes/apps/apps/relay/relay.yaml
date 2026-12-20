@@ -141,7 +141,7 @@ spec:
       # v0.25.4 release file and four signed workers (run 197178), both annotations and observer receipts together.
       # Keep the release-floor wiring and durable-starts activation block unchanged. Candidate 123 below installed 125
       # is refused by the floor. Never down-migrate, alter migration rows or bypass the gate. Older rollback text is historical.
-      # Before merge the PR must name a fresh matched schema-123 backup and independent retention/expiry.
+      # Pre-roll backup-set ID (schema 123): 20261220T214035Z-bf47e0ff-da23-4c31-9286-2135b1ffd561 (verification and retention: component relay-cluster-release).
       # Rollback from v0.25.6: a HUB-ONLY revert. Revert the three CP image pins, both hub annotations
       #   (chifor.me/release, chifor.me/source-commit) and the observer hub.receipts entry together to v0.25.5,
       #   sha256:6f32e40cc2fcf2770537c58cd6fe8cf32af8f7268d404f1d44e850009af0b591 (run 198662; ailab #2518/200141af). Never revert an image alone.
