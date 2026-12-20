@@ -214,11 +214,11 @@ def watch(bindings, keys, requests, tokens, end, directory=None, proof_file=None
     deadline = start + MAX_GAP_SECONDS
     guards = {h: bounded(b["key"], deadline, lambda: Guard(h, b, requests, tokens, end, testing))
               for h, b in bindings.items()}
-    last = start
     phase = "proof" if testing else "legacy"
     index, startup = 0, None
     print("ARMED key caps", phase, flush=True)
     print("HEARTBEAT keys", time.time(), phase, flush=True)
+    last = clock()
     while True:
         time.sleep(POLL_SECONDS)
         deadline = last + MAX_GAP_SECONDS

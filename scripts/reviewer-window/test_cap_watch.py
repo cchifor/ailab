@@ -59,6 +59,15 @@ class CapTest(unittest.TestCase):
     def guard(self, requests=5, tokens=50000):
         return cap.Guard("reviewer-1", PLAN["reviewer-1"], requests, tokens, NOW + 3600, False)
 
+    def test_slow_baseline_does_not_spend_first_poll_budget(self):
+        def slow_baseline(key):
+            if key == "key_b" and not self.clock():
+                self.advance(7)
+            return self.sample(key)
+
+        self.usage.side_effect = slow_baseline
+        self.assertEqual(self.run_watch(), 0, self.output.getvalue())
+
     def test_completion_between_journal_and_usage(self):
         guard = self.guard()
         self.advance(3)
