@@ -69,11 +69,16 @@ smoke, install, rollback, the Git scale-down and scale-up, postcheck and cleanup
    - the job states per run for runs 31 and later, because `failed`, `cancelled` and `lost` also satisfy the gate;
    - the workspace's Quality table counts and its file's last write, against the post-roll reading;
    - the standalone's free space.
+   - Also: the standalone's newest backup from before the re-key still exists (backups rotate), for example
+     `/data/backups/specpulse-20261220T162809Z.db`. If none is left, stop and report: the revoked key cannot be
+     searched for any more.
 6. **The refresh** with a new STAMP, as on 12-18.
-   - `scan` runs with `SCAN_PRIOR` naming the standalone's newest backup from before the re-key, for example
-     `/data/backups/specpulse-20261220T162809Z.db`.
-   - No standalone roll may start from `snapshot` until `transfer` has removed the source's temporary copy. A roll's
-     startup backup writes a full copy to the same volume.
+   - `scan` requires `SCAN_PRIOR`, naming that backup. Only an explicit `SCAN_PRIOR=none` waives it, and run.sh records
+     the value (`scan-prior`). The scan refuses unless each named backup holds at least one stored secret that the
+     snapshot no longer holds (the replaced key). It prints that count, never the values.
+   - `snapshot` refuses from 01:00Z to 02:59Z, the standalone's daily backup window. No standalone roll may start from
+     `snapshot` until `transfer` has removed the source's temporary copy: a roll's startup backup also writes a full
+     copy to the same volume.
    - `runs-compare.py` runs after `postcheck` and before `cleanup`, while `staged.db` still exists.
 7. **A record PR.**
 
@@ -131,6 +136,9 @@ smoke, install, rollback, the Git scale-down and scale-up, postcheck and cleanup
      nothing.
    - Now only rows whose state is not `settled` are refused (`IS NOT`, so a NULL refuses too). The count of settled rows
      and labels is printed after the checks. Run requests bound to an account are still refused.
+   - `token_spend.account_id` is a plain `INTEGER` with no foreign key (0028, at `d779d66b`; the table's only foreign
+     key is `call_id`). So clearing `model_accounts` neither fails nor cascades, and `foreign_key_check` does not flag
+     the kept ids.
    - Labels: the workspace's own ledger rows must be a subset of the source's (`spend_writes`), so no hosted label is
      lost. A later account in the workspace skips a label the kept ledger already uses ("LLM Router 2"); that is
      cosmetic.
@@ -142,9 +150,10 @@ smoke, install, rollback, the Git scale-down and scale-up, postcheck and cleanup
 7. **The Quality queue in the gate** (codex r1). `quiet()` also refuses unfinished `quality_jobs`: `queued`, `running`,
    or `failed` with fewer than 3 attempts, which is what the worker's claim takes (`quality/jobs.py` `PENDING`).
 8. **The scan.**
-   - Each of the snapshot's stored secrets must become a needle, the re-keyed account's included.
+   - Each stored secret of the snapshot and of each named backup must become a needle, the re-keyed account's
+     included. This is counted per database, so a short value elsewhere cannot hide a missing one.
    - `scan` takes the source's earlier backups (`/data/backups/*.db`, opened immutable) as extra needle sources, so the
-     revoked key is still searched for in the history the clone keeps.
+     revoked key is still searched for in the history the clone keeps. `SCAN_PRIOR` is required (Order, step 6).
    - The values stay in the source pod, as before.
 
 ## Carried, and what it means this time

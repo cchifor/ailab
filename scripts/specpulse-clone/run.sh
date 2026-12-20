@@ -83,6 +83,9 @@ check)
 snapshot)
   src_pod
   [ ! -e "$R/d0" ] || die "this STAMP already has a snapshot"
+  # the standalone's daily backup (~02:05Z) writes a full copy to the same volume: no temporary snapshot overlaps it
+  # (2026-12-20, #2547). transfer removes the copy within minutes; a standalone roll must not start meanwhile.
+  case "$(date -u +%H)" in 01|02) die "01:00Z-02:59Z is the standalone's daily backup window: snapshot later" ;; esac
   src gate /data/specpulse.db live
   out=$(src snapshot /data/specpulse.db "$SNAP") || { echo "$out"; die "snapshot"; }
   echo "$out"
@@ -93,12 +96,16 @@ snapshot)
   echo "SNAPSHOT OK $d0"
   ;;
 scan)
+  # SCAN_PRIOR (required): the source's earlier backups (space-separated /data/backups/*.db) whose stored secrets are
+  # needles too. 2026-12-20: the backup from before the model account's re-key, so the revoked key is searched for in
+  # the history the clone keeps. Only an explicit SCAN_PRIOR=none waives it (codex and claude review, #2547).
+  [ -n "${SCAN_PRIOR:-}" ] || die "set SCAN_PRIOR to the pre-re-key backup(s), or SCAN_PRIOR=none to waive"
+  prior=$SCAN_PRIOR; [ "$prior" = none ] && prior=""
   src_pod; [ -s "$R/d0" ] || die "no snapshot"
   [ "$(src digest "$SNAP")" = "$(cat "$R/d0")" ] || die "snapshot digest changed"
-  # SCAN_PRIOR: the source's earlier backups (space-separated /data/backups/*.db) whose stored secrets are needles too:
-  # 2026-12-20, the backup from before the model account's re-key
   # shellcheck disable=SC2086
-  src scan "$SNAP" ${SCAN_PRIOR:-}
+  src scan "$SNAP" $prior
+  record scan-prior "$SCAN_PRIOR"
   record scan-ok "$(cat "$R/d0")"
   echo "SCAN OK"
   ;;

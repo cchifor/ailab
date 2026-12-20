@@ -445,17 +445,26 @@ def cmd_scan(snapshot, *prior):
     add("secret-key-env", key)
     add("session-secret", session)
     add("session-secret-hex", session.encode().hex())
-    snap = ro(snapshot, immutable=True)
-    stored = snap.execute("select count(*) from secrets").fetchone()[0]
-    for v in SecretStore.from_env(snap).values():
-        add("db-secret", v)
-    # every stored secret of the snapshot (the current account key included) became a needle, or scan refuses below
-    labels.get("db-secret", 0) == stored or short or refuse(f"{stored} stored secret(s), {labels.get('db-secret', 0)} needle(s)")
+    def stored_secrets(path, label):
+        """Every stored secret of one database becomes a needle (values() decrypts each row, or raises), else refuse."""
+        db = ro(path, immutable=True)
+        rows = db.execute("select count(*) from secrets").fetchone()[0]
+        vals = SecretStore.from_env(db).values()
+        before = labels.get(label, 0)
+        for v in vals:
+            add(label, v)
+        (len(vals) == rows and labels.get(label, 0) - before == rows) or \
+            refuse(f"{label}: {rows} stored secret(s), {labels.get(label, 0) - before} needle(s)")
+        return set(vals)
+
+    current = stored_secrets(snapshot, "db-secret")
     for p in prior:
         BACKUP_RE.fullmatch(p) or refuse("prior: not a source backup path")
         real_file(p)
-        for v in SecretStore.from_env(ro(p, immutable=True)).values():
-            add("prior-db-secret", v)
+        replaced = len(stored_secrets(p, "prior-db-secret") - current)
+        # a prior backup is named for a credential the snapshot no longer holds: none means the wrong backup
+        print(f"prior {os.path.basename(p)}: stored secrets no longer in the snapshot {replaced}")
+        replaced or refuse(f"prior {os.path.basename(p)} holds no credential the snapshot lacks")
     for d in KEY_DIRS:
         for f in sorted(d.glob("*")) if d.is_dir() else []:
             if f.is_file() and f.suffix != ".toml":  # seats.toml is configuration (paths, names), not a credential
@@ -893,7 +902,8 @@ def source_bindings(c):
                      ("select count(*) from api_budget where limit_cents is not null", "a monthly API limit"),
                      ("select count(*) from token_budget where ceiling is not null", "a token ceiling")):
         c.execute(sql).fetchone()[0] == 0 or refuse(f"the source has {why}")
-    bound = c.execute("select count(*), count(distinct account) from token_spend where account_id is not null").fetchone()
+    bound = c.execute("select count(*), count(distinct account) from token_spend "
+                      "where account_id is not null and state = 'settled'").fetchone()
     print(f"source token spend bound to an account: {bound[0]} settled row(s), {bound[1]} label(s), kept as history")
 
 

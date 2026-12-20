@@ -100,5 +100,17 @@ expect "cleanup-target: nothing removed" bash -c "! grep -q '^RM' '$FAKELOG'"
 run ok ok cleanup-target 44
 expect "cleanup-target removes staged.db" rm_target
 expect "cleanup-target exit 0" test "$RC" -eq 0
+# scan needs SCAN_PRIOR (2026-12-20): unset or empty refuses before reaching a pod, and records nothing
+for v in unset empty; do
+  n=$((n + 1)); stamp=20261215T0000${n}Z; R=$W/clone/run-$stamp; mkdir -p "$R"; printf '%s' "$D0" > "$R/d0"
+  export FAKELOG=$W/log-$stamp; : > "$FAKELOG"
+  if [ $v = unset ]; then OUT=$(unset SCAN_PRIOR; SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" scan 2>&1); RC=$?
+  else OUT=$(SCAN_PRIOR="" SCEN=ok RM=ok STAMP=$stamp bash "$W/clone/run.sh" scan 2>&1); RC=$?; fi
+  expect "scan SCAN_PRIOR $v: refuses" test "$RC" -ne 0
+  expect "scan SCAN_PRIOR $v: says why" has "set SCAN_PRIOR"
+  expect "scan SCAN_PRIOR $v: no scan-ok" test ! -e "$R/scan-ok"
+  expect "scan SCAN_PRIOR $v: no kubectl call" test ! -s "$FAKELOG"
+  expect "scan SCAN_PRIOR $v: lock released" nolock
+done
 echo; [ "$fails" = 0 ] && echo "ALL PASS" || echo "$fails FAILED"
 exit "$fails"
