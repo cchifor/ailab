@@ -30,6 +30,15 @@ for the bound capacity and filesystem to grow. Allow space for a full checked co
 and another after rotation for rollback. When reverting an image pin, keep the 35Gi request.
 Kubernetes cannot shrink this volume.
 
+Check capacity again when the database reaches 3.75 GiB or other usage increases. At 35Gi with
+the observed overhead, roughly 30 GiB is available for the database, five retained copies and one
+copy in progress. Seven full copies of a 4.3 GiB database would exceed that estimate. Use actual
+free bytes and file sizes for the decision. Verify that the next copy fits before pruning and that
+free bytes plus any space reclaimed by that rotation exceed twice the database size for a
+subsequent rollback. Count the oldest rotating copy only when five copies are already retained.
+If either check fails, defer replacement and arrange an owner-approved capacity increase.
+Keep backup retention and any separately saved copies intact.
+
 1. specpulse merges to `main`. Run `publish.yml` (workflow_dispatch on `main`) and note the run and the commit.
 2. Resolve the digest from the registry, not from logs (accept every manifest type, so the digest is the one kubelet pulls):
    `curl -sI -H 'Accept: application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.v2+json' https://registry.chifor.me/v2/specpulse/specpulse/manifests/sha-<commit> | grep -i docker-content-digest`.

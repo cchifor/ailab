@@ -453,7 +453,9 @@ patches:
   # 16.141 GiB (14.064 GiB in five rotating copies plus 2.077 GiB in other files).
   # With 3.649 GiB free, one startup copy fits. Rotating out the oldest 2.341 GiB
   # leaves about 2.94 GiB free, 0.111 GiB short of a second copy for rollback.
-  # The extra 10 GiB also covers growth as all five copies reach the current DB size.
+  # At 35Gi, allow roughly 30 GiB for seven DB-sized files after filesystem overhead,
+  # clones and other files. At about 4.3 GiB per DB even that space runs out. Recheck
+  # at 3.75 GiB or earlier if other usage grows (docs/runbooks/specpulse.md).
   # At the previous expansion to 25Gi (2026-12-18), the next checked backup exceeded
   # the remaining free space. Expanding before rollout preserved the existing copies.
   # The database grew to 2.08 GiB with only 1.81 GiB free. Retention worked as configured: five rotating
