@@ -1,0 +1,82 @@
+import io
+import sys
+import unittest
+from contextlib import redirect_stdout
+from dataclasses import replace
+from unittest.mock import patch
+
+import cap_watch as cap
+
+# Usage responses reconstructed from two consecutive, completed pool-claude
+# trajectories in the 2026-12-18 route audit. Only accounting fields retained.
+KEY = "key_a"
+BEFORE = {"key": {"id": KEY}, "days": 30, "usage": {
+    "since": 1795026260000, "firstAt": 1797618138452, "requests": 1, "completed": 1,
+    "inputTokens": 6907, "outputTokens": 1210, "usageUnknown": 0, "unattributed": 0, "unattributable": 0,
+    "routes": [{"route": "pool-claude", "requests": 1, "tokens": 8117}]}}
+AFTER = {"key": {"id": KEY}, "days": 30, "usage": {
+    "since": 1795026270000, "firstAt": 1797618138452, "requests": 2, "completed": 2,
+    "inputTokens": 53156, "outputTokens": 2433, "usageUnknown": 0, "unattributed": 0, "unattributable": 0,
+    "routes": [{"route": "pool-claude", "requests": 2, "tokens": 55589}]}}
+
+
+class CapTest(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch.object(cap.time, "time", return_value=1797618270))
+        self.enterContext(patch.object(cap.time, "sleep"))
+        self.output = self.enterContext(redirect_stdout(io.StringIO()))
+        self.http = self.enterContext(patch.object(cap, "request", side_effect=[(BEFORE, {}), (AFTER, {})]))
+
+    def test_selftest_both_live_paths(self):
+        with patch.object(sys, "argv", ["cap", "--selftest-live", KEY]):
+            self.assertEqual(cap.main(), 0)
+        self.assertIn("SELFTEST TRIP key_a requests", self.output.getvalue())
+        self.assertIn("SELFTEST TRIP key_a tokens", self.output.getvalue())
+
+    def test_independent_caps_and_exact_limits(self):
+        start, end = cap.usage(KEY), cap.usage(KEY)
+        self.assertEqual(cap.Guard(KEY, start, 1, 50000).check(end, 1), {"requests"})
+        self.assertEqual(cap.Guard(KEY, start, 2, 47472).check(end, 1), {"tokens"})
+
+    def test_stale_review_and_rolling_window(self):
+        start, end = cap.usage(KEY), cap.usage(KEY)
+        for sample in [replace(start, since=end.since), replace(end, first=end.first + 1),
+                       replace(end, tokens=start.tokens), replace(end, unknown=1), start]:
+            with self.subTest(sample=sample), self.assertRaisesRegex(cap.Trip, "STALE-COUNTER"):
+                cap.Guard(KEY, start, 5, 50000).check(sample, 1)
+
+    def test_open_then_complete_then_published_in_status(self):
+        start, end = cap.usage(KEY), cap.usage(KEY)
+        guard = cap.Guard(KEY, start, 5, 50000)
+        guard.check(replace(start, requests=2, since=start.since + 1), 0)
+        guard.check(end, 0)
+        guard.check(replace(end, since=end.since + 1), 1)
+        with self.assertRaises(cap.Trip):
+            guard.check(replace(end, since=end.since + 2), 2)
+
+    def test_missing_nested_routes_and_unreadable_report_stop(self):
+        usage = BEFORE["usage"].copy()
+        bad = dict(BEFORE, usage=usage, routes=usage.pop("routes"))
+        self.http.side_effect = [(bad, {}), TimeoutError("private")]
+        for _ in range(2):
+            with patch.object(sys, "argv", ["cap", "--selftest-live", KEY]):
+                self.assertEqual(cap.main(), 2)
+        text = self.output.getvalue()
+        self.assertEqual(text.count(cap.STOP), 2)
+        self.assertEqual(text.count("STALE-COUNTER"), 2)
+        self.assertNotIn("private", text)
+
+    def test_second_host_stale_stops_fleet(self):
+        sample = cap.usage(KEY)
+        steady = replace(sample, since=sample.since + 1)
+        ready = self.enterContext(patch("pathlib.Path.exists", side_effect=[False, True]))
+        self.enterContext(patch.object(cap, "usage", side_effect=[sample, sample, steady, steady]))
+        status = self.enterContext(patch.object(cap, "reviewer", side_effect=[
+            {"seats": [{"name": "router", "reviews": n}]} for n in (0, 1)]))
+        with patch.object(sys, "argv", ["cap", "--keys", "key_a", "key_b", "--requests", "2",
+                                        "--tokens", "50000", "--ready-file", "ready"]):
+            self.assertEqual(cap.main(), 2)
+        self.assertEqual(ready.call_count, 2)
+        status.assert_called_with("reviewer-2")
+        self.assertIn("STALE-COUNTER key_b", self.output.getvalue())
+        self.assertIn(cap.STOP, self.output.getvalue())

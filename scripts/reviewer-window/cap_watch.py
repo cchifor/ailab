@@ -1,0 +1,162 @@
+"""Attended stop rules for the two reviewer keys. Never executes the stop."""
+import argparse
+import json
+import re
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+from window_api import HOSTS, request, reviewer
+
+STOP = "(cd ansible && ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off)"
+ROUTER = "http://127.0.0.1:8787/admin/v1/keys"
+DAYS = 30
+
+
+class Trip(Exception):
+    pass
+
+
+def count(value):
+    if type(value) is not int or value < 0:
+        raise Trip("STALE-COUNTER invalid count")
+    return value
+
+
+@dataclass(frozen=True)
+class Sample:
+    requests: int
+    tokens: int
+    completed: int
+    unknown: int
+    first: int | None
+    since: int
+
+
+def usage(key):
+    body, _ = request(f"{ROUTER}/{key}/usage?days={DAYS}", "ROUTER_ADMIN_TOKEN")
+    u = body["usage"]
+    routes = u["routes"]
+    calls = count(u["requests"])
+    tokens = count(u["inputTokens"]) + count(u["outputTokens"])
+    since = count(u["since"])
+    first = u["firstAt"]
+    if (body["key"]["id"] != key or body["days"] != DAYS or not isinstance(routes, list)
+            or sum(count(r["requests"]) for r in routes) != calls
+            or sum(count(r["tokens"]) for r in routes) != tokens
+            or count(u["unattributed"]) or count(u["unattributable"])
+            or (calls and count(first) < since) or (not calls and first is not None)
+            or abs(since + DAYS * 86400000 - time.time() * 1000) > 30000):
+        raise Trip(f"STALE-COUNTER {key} incomplete, inconsistent or old usage")
+    return Sample(calls, tokens, count(u["completed"]), count(u["usageUnknown"]), first, since)
+
+
+def replies(host):
+    seats = reviewer(host)["seats"]
+    if len(seats) != 1 or seats[0]["name"] != "router":
+        raise Trip(f"STALE-COUNTER {host} unexpected seats")
+    return count(seats[0]["reviews"])
+
+
+class Guard:
+    def __init__(self, key, initial, request_limit, token_limit):
+        self.key = key
+        self.limits = {"requests": initial.requests + request_limit, "tokens": initial.tokens + token_limit}
+        self.previous = initial
+        self.reviews = 0
+        self.ahead = 0
+        print(key, "baseline", json.dumps(asdict(initial)), "trip at", self.limits, flush=True)
+
+    def check(self, current, reviews):
+        old = self.previous
+        print(self.key, json.dumps(asdict(current)), "reviews", reviews, flush=True)
+        # Usage is rolling. Losing the oldest request can mask new work even
+        # when both totals grew. An aged-out baseline invalidates the run.
+        if (current.since <= old.since or (old.first is not None and current.first != old.first)
+                or current.requests < old.requests or current.tokens < old.tokens
+                or current.completed < old.completed or current.unknown != old.unknown
+                or (reviews is not None and reviews < self.reviews)):
+            raise Trip(f"STALE-COUNTER {self.key} reset, expiry or missing token accounting")
+        # A request opens before the model replies. Compare completions,
+        # allowing one poll for a completion sampled just before status advances.
+        completed = current.completed - old.completed
+        new = reviews - self.reviews if reviews is not None else 0
+        if new > self.ahead + completed or (completed and current.tokens == old.tokens):
+            raise Trip(f"STALE-COUNTER {self.key} replies without corresponding usage")
+        if reviews is None:
+            self.ahead += completed  # first status covers all work since startup
+        else:
+            self.ahead = max(0, completed - max(0, new - self.ahead))
+            self.reviews = reviews
+        self.previous = current
+        return {field for field, threshold in self.limits.items() if getattr(current, field) >= threshold}
+
+
+def selftest(key):
+    guard = Guard(key, usage(key), 1, 1)
+    print("Generate one metered request on", key, flush=True)
+    deadline = time.monotonic() + 180
+    proven = set()
+    while time.monotonic() < deadline:
+        time.sleep(3)
+        hits = guard.check(usage(key), 0)
+        for field in sorted(hits - proven):
+            print("SELFTEST TRIP", key, field, STOP, flush=True)
+        proven.update(hits)
+        if proven == {"requests", "tokens"}:
+            print("PASS both live caps", key, flush=True)
+            return
+    raise Trip(f"STALE-COUNTER {key} live proofs incomplete")
+
+
+def watch(keys, requests, tokens, ready):
+    # Start with publishers stopped. Bound the operator handoff to live status.
+    if ready.exists():
+        raise Trip("stale activation file")
+    guards = {host: Guard(key, usage(key), requests, tokens) for host, key in zip(HOSTS, keys)}
+    deadline = time.monotonic() + 180
+    print("ARMED router limits, waiting up to 180s for activation file", flush=True)
+    active = False
+    while True:
+        time.sleep(3)
+        if not active and ready.exists():
+            active = True
+            print("Checking both reviewer status feeds", flush=True)
+        if not active and time.monotonic() >= deadline:
+            raise Trip("STALE-COUNTER reviewer startup timeout")
+        for host, guard in guards.items():
+            n = replies(host) if active else None
+            hits = guard.check(usage(guard.key), n)
+            if hits:
+                raise Trip(f"{host} {guard.key} limit reached: {', '.join(sorted(hits))}")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    mode = parser.add_mutually_exclusive_group(required=True)
+    mode.add_argument("--selftest-live", metavar="KEY")
+    mode.add_argument("--keys", nargs=2, metavar=("REVIEWER_1_KEY", "REVIEWER_2_KEY"))
+    parser.add_argument("--requests", type=int, help="additional requests per key")
+    parser.add_argument("--tokens", type=int, help="additional input plus output tokens per key")
+    parser.add_argument("--ready-file", type=Path, help="touch once both fresh services are up")
+    args = parser.parse_args()
+    keys = args.keys or [args.selftest_live]
+    if len(set(keys)) != len(keys) or not all(re.fullmatch(r"key_[a-zA-Z0-9_-]+", k) for k in keys):
+        parser.error("supply distinct router key IDs")
+    if args.keys and (not args.ready_file or (args.requests or 0) <= 0 or (args.tokens or 0) <= 0):
+        parser.error("--keys requires --ready-file and positive --requests and --tokens")
+    try:
+        if args.keys:
+            watch(keys, args.requests, args.tokens, args.ready_file)
+        else:
+            selftest(args.selftest_live)
+    except (Exception, KeyboardInterrupt) as exc:
+        # Never echo HTTP response bodies or credentials in exception text.
+        reason = str(exc) if isinstance(exc, Trip) else f"STALE-COUNTER unreadable ({type(exc).__name__})"
+        print(f"TRIP {reason}\nSTOP BOTH HOSTS NOW\n{STOP}", flush=True)
+        return 2
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
