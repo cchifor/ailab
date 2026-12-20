@@ -11,13 +11,17 @@
                                      # (automated phase A) also needs the preserved predecessor report
     python scripts/relay-operator.py observer-probe       # READ-ONLY phase A observer checks + latencies (no authority)
     python scripts/relay-operator.py status               # membership/session counts, Keycloak user state
+    python scripts/relay-operator.py batch-delete-hosts --list FILE --list-sha256 HEX --out NEW_FILE
+                                     # a reviewed list of delete-host items, one `call` each, stop at the first
+                                     # surprise, one JSON line per item in NEW_FILE
 
 `call` OPs are relay-admin-call.py's allowlist (me, list-installations, get-installation ID,
 enrollment-token ID [--ttl S], list-agent-keys [--match TEXT], revoke-agent-key ID --expect-name NAME
 [--expect-host HOST], get-holder-observation CONNECTOR, retire-holder-observation CONNECTOR
 --holder --journal --observed-at --reason --operation-id, revoke-launch-profile ID REVISION --expect-name,
 revoke-router-binding ID --expect-name --expect-route --expect-revision [--expect-host] [--operation-id],
-list-hosts [--match TEXT], delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null);
+list-hosts [--match TEXT], delete-host ID --expect-name NAME --expect-revision N --expect-last-seen TEXT|null
+[--owner-decision KEY]);
 its stdout passes through unchanged (enrollment-token: the raw token only, for piping straight into a
 Secret). The identity holds Relay admin ONLY between the grant and the revoke of one `call`; the revoke
 runs in a finally block and is read back. It must never approve
@@ -31,8 +35,12 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ast
+from datetime import datetime
 import hashlib
+import io
 import json
+import os
 import re
 import secrets
 import signal
@@ -250,7 +258,11 @@ class _SafeStream:
         return getattr(self.inner, name)
 
 
-def call(op_args: list[str]) -> int:
+def call(op_args: list[str], sink=None, pending=None, on_deferred=None) -> int:
+    """One allowlisted call. Its stdout goes to `sink` (a binary stream) when given, else to stdout. `pending` (a
+    batch's held-signal check) is asked once this call's own handlers are in place: a signal held before that
+    point stops the call before the Lease, the grant or the admin call (rc 130). A signal deferred during the
+    cleanup does not change the call's rc (the work finished); `on_deferred(n)` tells a batch, which then stops."""
     ros, o = ops()
     holder = "call-" + secrets.token_hex(6)
     container = "relay-admin-" + holder
@@ -269,6 +281,9 @@ def call(op_args: list[str]) -> int:
     sys.stdout, sys.stderr = _SafeStream(sys.stdout), _SafeStream(sys.stderr)
     rc = 1
     try:
+        if pending is not None and pending():  # from here on a signal reaches on_signal, so nothing slips between
+            print("relay-operator: interrupted before the call started; nothing granted or sent", file=sys.stderr)
+            return 130
         try:  # the same fenced Lease as `session`: a call never overlaps a run, and the reaper waits for it
             ros.lease_acquire(o, holder, time.time() + CALL_LEASE_S)
         except (ros.LeaseLost, SystemExit) as e:
@@ -295,8 +310,11 @@ def call(op_args: list[str]) -> int:
                 raise SystemExit(f"the admin call exceeded {CALL_DOCKER_TIMEOUT_S}s")
             pw = None
             sys.stderr.write(p.stderr.decode("utf-8", "replace"))
-            sys.stdout.buffer.write(p.stdout)
-            sys.stdout.flush()
+            if sink is not None:
+                sink.write(p.stdout)
+            else:
+                sys.stdout.buffer.write(p.stdout)
+                sys.stdout.flush()
             rc = p.returncode
         except BaseException as e:  # noqa: BLE001 - grant/count/docker/signal: report it; cleanup's verdict decides
             print(f"relay-operator: {type(e).__name__}: {e}", file=sys.stderr)
@@ -326,18 +344,170 @@ def call(op_args: list[str]) -> int:
                     rc = rc if rc == 3 else 7
             # 3. the Lease
             try:
-                ros.lease_release(o, holder)
+                if ros.lease_release(o, holder) is not True:
+                    print("relay-operator: Lease release NOT confirmed (not ours any more); it expires on its own",
+                          file=sys.stderr)
+                    rc = rc or 7
             except BaseException as e:  # noqa: BLE001 - the Lease expires on its own; report it
                 print(f"relay-operator: Lease release failed ({type(e).__name__}); it expires on its own",
                       file=sys.stderr)
                 rc = rc or 7
-            if state["deferred"]:
-                print(f"relay-operator: {state['deferred']} signal(s) deferred until cleanup finished", file=sys.stderr)
     finally:
         for s, h in prev.items():
             signal.signal(s, h)
         sys.stdout, sys.stderr = saved_streams
+        # read after both handlers are back: a signal deferred at any point of the cleanup or the restore reaches the
+        # batch (a later one goes to the restored handler), so it does not go on
+        if state["deferred"]:
+            print(f"relay-operator: {state['deferred']} signal(s) deferred until cleanup finished", file=sys.stderr)
+            if on_deferred is not None:
+                on_deferred(state["deferred"])
     return rc
+
+
+BATCH_ITEM_KEYS = ("id", "name", "revision", "lastSeen")
+# relay-admin-call.py ISO_TS_RE: an ISO 8601 time with a zone, as the hub prints last_seen
+ISO_TS = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)"
+
+
+def owner_decisions() -> set[str]:
+    """OWNER_DECISIONS' keys, read from relay-admin-call.py's source without importing it (it runs in the
+    container): a batch with an unknown decision refuses before any grant."""
+    tree = ast.parse((Path(__file__).resolve().parent / "relay-admin-call.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "OWNER_DECISIONS"
+                                                for t in node.targets):
+            return set(ast.literal_eval(node.value))
+    raise SystemExit("relay-admin-call.py defines no OWNER_DECISIONS")
+
+
+def _iso_ok(v) -> bool:
+    """relay-admin-call.py iso_epoch's rule: the syntax, and a real calendar date and time."""
+    if not isinstance(v, str) or re.fullmatch(ISO_TS, v) is None:
+        return False
+    try:
+        datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+def _pins_match(before, pinned: dict) -> bool:
+    """Every pin present in the report's `before`, of the same type and value (a missing last_seen is not null)."""
+    return isinstance(before, dict) and all(k in before and type(before[k]) is type(v) and before[k] == v
+                                            for k, v in pinned.items())
+
+
+def _unique_keys(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise SystemExit("the list repeats a key in an object")
+    return dict(pairs)
+
+
+def load_batch(path: str, sha256: str) -> tuple[str | None, list[dict]]:
+    """A reviewed delete-host list: {"ownerDecision": KEY|null, "items": [{"id", "name", "revision", "lastSeen"}]},
+    pinned by its sha256 so the run is the list that was reviewed. Anything else refuses (SystemExit)."""
+    raw = Path(path).read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    if digest != sha256.strip().lower():
+        raise SystemExit(f"the list's sha256 is {digest}, not the reviewed {sha256}")
+    doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
+    if not isinstance(doc, dict) or set(doc) != {"ownerDecision", "items"}:
+        raise SystemExit("the list must be an object with exactly ownerDecision and items")
+    decision, items = doc["ownerDecision"], doc["items"]
+    if decision is not None and not (isinstance(decision, str) and decision in owner_decisions()):
+        raise SystemExit("ownerDecision must be null or an OWNER_DECISIONS key of relay-admin-call.py")
+    if not isinstance(items, list) or not items:
+        raise SystemExit("items must be a non-empty list")
+    seen: set[str] = set()
+    for it in items:
+        ok = (isinstance(it, dict) and set(it) == set(BATCH_ITEM_KEYS) and isinstance(it["id"], str)
+              and re.fullmatch(UUID, it["id"]) is not None and it["id"] not in seen
+              and isinstance(it["name"], str) and it["name"].strip() != ""
+              and isinstance(it["revision"], int) and not isinstance(it["revision"], bool) and it["revision"] > 0
+              and (it["lastSeen"] is None or _iso_ok(it["lastSeen"])))
+        if not ok:
+            raise SystemExit("every item needs exactly a unique lowercase UUID id, a name, a positive revision and "
+                             "lastSeen (an ISO 8601 time with a zone, or null)")
+        seen.add(it["id"])
+    return decision, items
+
+
+def batch_delete_hosts(list_path: str, sha256: str, out_path: str) -> int:
+    """delete-host for each item of a reviewed list, one `call` (grant, one DELETE, read-back, revoke) per item, in
+    order. Each item's outcome is appended to OUT (a new file) and synced before the next starts. It stops at the
+    first item without the one expected answer (see `ok` below), returning its rc (or 2), and at a signal: 130.
+    Outside a call (which handles its own) a signal is held until the current record is synced."""
+    decision, items = load_batch(list_path, sha256)
+    held = {"signals": 0}
+
+    def on_signal(*_):
+        held["signals"] += 1
+
+    prev = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+    for s in prev:
+        signal.signal(s, on_signal)
+    try:
+        return _batch(decision, items, out_path, held)
+    finally:
+        for s, h in prev.items():
+            signal.signal(s, h)
+
+
+def _batch(decision: str | None, items: list[dict], out_path: str, held: dict) -> int:
+    with open(out_path, "x", encoding="utf-8") as out:  # never appends to, or overwrites, an earlier record
+        for n, it in enumerate(items, 1):
+            if held["signals"]:  # a signal held since the last record: no further item starts
+                print(f"relay-operator: batch STOPPED before {n}/{len(items)}: interrupted", file=sys.stderr)
+                return 130
+            args = ["delete-host", it["id"], "--expect-name", it["name"], "--expect-revision", str(it["revision"]),
+                    "--expect-last-seen", "null" if it["lastSeen"] is None else it["lastSeen"]]
+            if decision is not None:
+                args += ["--owner-decision", decision]
+            print(f"relay-operator: batch {n}/{len(items)}: {it['id']}", file=sys.stderr)
+            buf = io.BytesIO()
+            failure = None
+            try:
+                rc = call(args, sink=buf, pending=lambda: held["signals"] > 0,
+                          on_deferred=lambda k: held.update(signals=held["signals"] + k))
+            except BaseException as e:  # noqa: BLE001 - recorded below, then the batch stops
+                rc, failure = None, e
+            try:
+                report = json.loads(buf.getvalue().decode("utf-8"))
+            except ValueError:
+                report = None
+            rep = report if isinstance(report, dict) else {}
+            before = rep.get("before") if isinstance(rep.get("before"), dict) else {}
+            pinned = {"id": it["id"], "name": it["name"], "revision": it["revision"], "last_seen": it["lastSeen"]}
+            # Go on only after the one expected answer: the reviewed host, a 200 {"ok": true} DELETE, and a read-back
+            # with the host gone and every other host still listed. Anything else is a surprise.
+            body = rep.get("body")
+            ok = (failure is None and rc == 0 and _pins_match(rep.get("before"), pinned) and rep.get("status") == 200
+                  and rep.get("deleteOk") is True and isinstance(body, dict) and body.get("ok") is True
+                  and "error" not in rep and "readBackError" not in rep
+                  and rep.get("deleted") is True and rep.get("otherHostsUnchanged") is True)
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+            line = {"n": n, "id": it["id"], "name": it["name"], "at": stamp, "rc": rc, "ok": ok,
+                    "ownerDecision": decision, "before": {k: before.get(k) for k in pinned},
+                    "exception": None if failure is None else type(failure).__name__, "deleteOk": rep.get("deleteOk"),
+                    **{k: rep.get(k) for k in ("status", "body", "error", "deleted", "otherHostsUnchanged",
+                                               "otherHosts", "readBackError", "recentHost")}}
+            out.write(json.dumps(line) + "\n")
+            out.flush()
+            os.fsync(out.fileno())
+            if not ok:
+                print(f"relay-operator: batch STOPPED at {n}/{len(items)} ({it['id']}): rc {rc}, deleted "
+                      f"{rep.get('deleted')!r}, otherHostsUnchanged {rep.get('otherHostsUnchanged')!r}",
+                      file=sys.stderr)
+                if isinstance(failure, (KeyboardInterrupt, _Interrupted)) or held["signals"]:
+                    return 130
+                return rc or 2
+            if held["signals"]:
+                print(f"relay-operator: batch STOPPED after {n}/{len(items)}: interrupted", file=sys.stderr)
+                return 130
+    print(f"relay-operator: batch done: {len(items)} host(s) deleted", file=sys.stderr)
+    return 0
 
 
 def session(a) -> int:
@@ -373,6 +543,10 @@ def main() -> int:
     se.add_argument("--finalization-plan", help="independently retained authorized cleanup plan")
     se.add_argument("--finalization-plan-sha256", help="expected plan hash from the operator's retained ledger")
     sub.add_parser("observer-probe")
+    bd = sub.add_parser("batch-delete-hosts")
+    bd.add_argument("--list", required=True, help="the reviewed list (JSON, see load_batch)")
+    bd.add_argument("--list-sha256", required=True, help="the reviewed list's sha256")
+    bd.add_argument("--out", required=True, help="a NEW file for one JSON line per item")
     a = p.parse_args()
     if a.cmd == "provision":
         provision(a.rotate)
@@ -381,6 +555,8 @@ def main() -> int:
         return session(a)
     if a.cmd == "observer-probe":
         return observer_probe()
+    if a.cmd == "batch-delete-hosts":
+        return batch_delete_hosts(a.list, a.list_sha256, a.out)
     if a.cmd == "call":
         if not a.op:
             p.error("call needs an OP")

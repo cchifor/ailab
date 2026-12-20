@@ -638,7 +638,8 @@ class FakeFleet:
 
     def __init__(self, hosts=None, agents=None, profiles=(), bindings=(), sessions=(), observation=None, consumers=(),
                  delete_status=200, delete_body=None, commits=None, raises=False, read_back=None,
-                 added=False, drop_other=False):
+                 added=False, drop_other=False, workers=None):
+        self.workers = {} if workers is None else workers  # workerId -> (status, body)
         self.hosts = [host(), host(id=OTHER_HOST, name="dev-worker-9", online=True)] if hosts is None else hosts
         self.agents = [agent()] if agents is None else agents
         self.profiles, self.bindings, self.sessions = list(profiles), list(bindings), list(sessions)
@@ -664,6 +665,8 @@ class FakeFleet:
             return 200, self.sessions
         if method == "GET" and path.endswith("/holder-observation"):
             return 200, {"observation": self.observation}
+        if method == "GET" and path.startswith("/api/workers/"):
+            return self.workers.get(path.split("/")[3], (404, {"error": "not found"}))
         if method == "DELETE" and path.startswith("/api/connectors/"):
             hid = path.rsplit("/", 1)[1]
             if self.commits:
@@ -977,6 +980,304 @@ class Hosts(unittest.TestCase):
                      ["delete-host", HOST, "--expect-name", "x", "--expect-revision", "4"]):
             self.assertEqual(a.run_main("--username", "u@x", *argv)[0], 2, argv)
 
+
+DECISION = "2026-12-20-fleet-cleanup"
+INST = "cc741145-0000-4000-8000-000000000006"
+ENV = "e0e0e0e0-0000-4000-8000-000000000007"
+RECENT_SEEN = "2026-12-17T07:58:00.000Z"  # about 2 days before NOW
+VERIFY = "d4a7cb23-7ba3-4ccf-ae7a-dac2ef0da0b9"  # the external host the decision names
+
+
+def ended_host(**over):
+    """A blocked, revoked Relay environment host seen recently, of a worker whose environment is destroyed."""
+    h = env_host(last_seen=RECENT_SEEN, created_at="2026-12-17T07:55:00.000Z", requested_at=None, decided_at=None,
+                 metadata={"scope": "worker-environment", "provider": "kubernetes", "workerId": WORKER,
+                           "installationId": INST, "environmentId": ENV})
+    h.update(over)
+    return h
+
+
+def env_view(env=ENV, state="destroyed", provider="absent", unsettled=0, current=True):
+    return {"id": env, "sequence": 1, "current": current, "state": state, "providerState": provider,
+            "unsettledOperations": unsettled}
+
+
+def worker_view(removed=1797000000000, phase="removed", envs=None, **over):
+    v = {"id": WORKER, "name": "pw-web-s01", "installationId": INST, "revision": 3, "phase": phase,
+         "removedAt": removed, "environments": [env_view()] if envs is None else envs}
+    v.update(over)
+    return {WORKER: (200, v)}
+
+
+class OwnerDecision(unittest.TestCase):
+    def delete(self, f, name=f"Worker {WORKER}", last_seen=RECENT_SEEN, decision=DECISION, hid=HOST, revision=4):
+        return rac.delete_host(f, hid, name, revision, last_seen, now=NOW, decision=decision)
+
+    def refused(self, f, **kw):
+        with self.assertRaises(rac.Fail) as cm:
+            self.delete(f, **kw)
+        self.assertEqual(f.deleted(), [], kw)
+        return str(cm.exception)
+
+    def ended(self, cls=FakeFleet, **over):
+        return cls(hosts=[ended_host(**over.pop("host", {}))],
+                   agents=over.pop("agents", [agent(updated_at=RECENT_SEEN, worker_name="pw-web-s01")]),
+                   workers=over.pop("workers", worker_view()), **over)
+
+    def test_a_recent_ended_host_goes_only_under_the_decision(self):
+        self.assertIn("within 7 days", self.refused(self.ended(), decision=None))
+        f = self.ended()
+        out = self.delete(f)
+        self.assertIs(out["deleted"], True)
+        self.assertIs(out["recentHost"], True)
+        self.assertEqual(out["ownerDecision"], DECISION)
+        gets = f.gets()
+        self.assertEqual(gets[:2], ["/api/agents", "/api/connectors"])
+        self.assertEqual(gets[-4:], [f"/api/workers/{WORKER}", "/api/agents", "/api/connectors", "/api/connectors"])
+
+    def test_an_unknown_decision_refuses(self):
+        f = self.ended()
+        with self.assertRaises(rac.Fail):
+            rac.delete_host(f, HOST, f"Worker {WORKER}", 4, RECENT_SEEN, now=NOW, decision="something-else")
+        self.assertEqual(f.calls, [])
+
+    def test_a_recent_host_must_be_revoked_and_blocked(self):
+        for over in ({"revoked": False}, {"access_state": "approved"}, {"access_state": "expired"}):
+            self.assertIn("revoked and blocked", self.refused(self.ended(host=over)))
+
+    def test_the_environment_must_be_destroyed_or_its_provider_absent(self):
+        for env in (env_view(state="failed", provider="absent"), env_view(state="destroyed", provider="absent")):
+            self.assertIs(self.delete(self.ended(workers=worker_view(envs=[env])))["deleted"], True)
+        # a stop that succeeded leaves the environment stopped and its storage retained: Relay's cluster view
+        # calls that worker `deleted`, this check does not accept it
+        for env in (env_view(state="destroyed", provider="running"), env_view(state="destroyed", provider="stopped"),
+                    env_view(state="destroyed", provider=None), env_view(state="failed", provider="running"),
+                    env_view(state="stopped", provider=None), env_view(state="stopped", provider="running"),
+                    env_view(state="failed", provider="stopped"), env_view(state="destroying", provider="absent"),
+                    env_view(state="ready", provider="running")):
+            self.assertIn("neither destroyed nor failed", self.refused(self.ended(workers=worker_view(envs=[env]))))
+
+    def test_a_stopped_environment_counts_only_for_a_removed_worker_under_the_exception(self):
+        for provider in ("stopped", "absent"):
+            stopped = env_view(state="stopped", provider=provider)
+            self.assertIs(self.delete(self.ended(workers=worker_view(envs=[stopped])))["deleted"], True)
+            # a worker that is not removed: its stopped current environment contradicts no-environment
+            self.refused(self.ended(workers=worker_view(removed=None, phase="no-environment", envs=[stopped])))
+            not_current = dict(stopped, current=False)
+            self.assertIn("neither destroyed", self.refused(self.ended(
+                workers=worker_view(removed=None, phase="no-environment", envs=[not_current]))))
+            # a decision without the exception
+            plain = {k: v for k, v in rac.OWNER_DECISIONS[DECISION].items() if k != "stoppedWhenRemoved"}
+            with mock.patch.dict(rac.OWNER_DECISIONS, {DECISION: plain}):
+                self.assertIn("neither destroyed", self.refused(self.ended(workers=worker_view(envs=[stopped]))))
+        self.assertIn("unsettled", self.refused(self.ended(workers=worker_view(envs=[env_view(unsettled=1)]))))
+
+    def test_the_worker_must_be_removed_or_without_a_live_environment(self):
+        self.assertIs(self.delete(self.ended(workers=worker_view(removed=None, phase="no-environment")))["deleted"],
+                      True)  # a researcher: the worker stays, its environment is destroyed
+        for phase in ("running", "stopped", "unknown", "cleanup-pending", "pending"):
+            self.assertIn("not removed", self.refused(self.ended(workers=worker_view(removed=None, phase=phase))))
+
+    def test_the_host_environment_must_be_listed_once(self):
+        other = env_view(env="22222222-0000-4000-8000-000000000009", current=False)
+        for envs in ([], [other], [env_view(), env_view(current=False)]):
+            self.assertIn("listed", self.refused(self.ended(workers=worker_view(envs=envs))))
+        self.assertIs(self.delete(self.ended(workers=worker_view(envs=[other, env_view()])))["deleted"], True)
+        self.refused(self.ended(workers=worker_view(envs=[dict(other, current=True), env_view()])))  # two current
+
+    def test_a_contradictory_worker_view_refuses(self):
+        running = env_view(env="33333333-0000-4000-8000-00000000000c", state="ready", provider="running")
+        # not removed, phase no-environment, yet a current environment that runs
+        self.refused(self.ended(workers=worker_view(removed=None, phase="no-environment",
+                                                    envs=[env_view(current=False), running])))
+        self.assertIs(self.delete(self.ended(workers=worker_view(removed=None, phase="no-environment",
+                                                                 envs=[env_view(current=False)])))["deleted"], True)
+        for phase in ("running", "no-environment", "stopped"):  # removed, yet not in a removed phase
+            self.refused(self.ended(workers=worker_view(phase=phase)))
+        for phase in rac.REMOVED_PHASES:
+            self.assertIs(self.delete(self.ended(workers=worker_view(phase=phase)))["deleted"], True)
+        for removed in (0, -1, 1.5, float("inf"), float("nan"), 2 ** 53, True, "1797000000000"):
+            self.refused(self.ended(workers=worker_view(removed=removed, phase="running")))
+            self.refused(self.ended(workers=worker_view(removed=removed)))
+
+    def test_one_classification_decides_whether_the_worker_is_read(self):
+        # the clock jumps back across the cutoff between the reads: the worker was not read, so refuse
+        old = {"last_seen": SEEN_LONG_AGO, "created_at": "2026-01-01T00:00:00.000Z"}
+        f = self.ended(host=old, agents=[agent()], workers=worker_view(envs=[env_view(state="stopped",
+                                                                                      provider="stopped")]))
+        clock = [NOW, rac.iso_epoch(SEEN_LONG_AGO) + 86400]  # the second read sees the host one day old
+        with mock.patch.object(rac.time, "time", side_effect=lambda: clock.pop(0) if len(clock) > 1 else clock[0]), \
+                self.assertRaises(rac.Fail) as cm:
+            rac.delete_host(f, HOST, f"Worker {WORKER}", 4, SEEN_LONG_AGO, decision=DECISION)
+        self.assertIn("became recent", str(cm.exception))
+        self.assertEqual(f.deleted(), [])
+
+    def test_the_delete_verdict_reads_the_whole_answer(self):
+        for body, want in (({"ok": True}, True), ({"ok": 1}, False), ({"ok": True, "deleted": False}, False),
+                           ({}, False), ([], False)):
+            out = self.delete(self.ended(delete_body=body))
+            self.assertIs(out["deleteOk"], want, body)
+        self.assertIs(self.delete(self.ended(delete_status=500, commits=False))["deleteOk"], False)
+        self.assertIs(self.delete(self.ended(raises=True))["deleteOk"], False)
+
+    def test_an_agent_of_another_worker_refuses(self):
+        f = self.ended(agents=[agent(updated_at=RECENT_SEEN, worker_name="pw-web-s02")])
+        self.assertIn("another worker", self.refused(f))
+        self.assertIs(self.delete(self.ended(agents=[agent(updated_at=RECENT_SEEN, worker_name=None)]))["deleted"],
+                      True)
+
+    def test_a_malformed_or_foreign_worker_view_refuses(self):
+        good = worker_view()[WORKER][1]
+        bad = [(404, {"error": "x"}), (500, good), (200, None), (200, []),
+               (200, dict(good, id="11111111-0000-4000-8000-000000000008")), (200, dict(good, id=WORKER.upper())),
+               (200, dict(good, installationId="11111111-0000-4000-8000-000000000008")),
+               (200, dict(good, name=None)), (200, dict(good, phase=None)), (200, dict(good, removedAt=True)),
+               (200, dict(good, removedAt="2026-12-17")), (200, {k: v for k, v in good.items() if k != "removedAt"}),
+               (200, dict(good, environments=None)), (200, dict(good, environments=[None])),
+               (200, dict(good, environments=[dict(env_view(), unsettledOperations=False)])),
+               (200, dict(good, environments=[dict(env_view(), unsettledOperations=-1)])),
+               (200, dict(good, environments=[{k: v for k, v in env_view().items() if k != "providerState"}])),
+               (200, dict(good, environments=[dict(env_view(), id=ENV.upper())])),
+               (200, dict(good, environments=[dict(env_view(), state=None)]))]
+        for reply in bad:
+            self.refused(self.ended(workers={WORKER: reply}))
+        for meta in ({"workerId": WORKER, "environmentId": ENV}, {"workerId": WORKER, "installationId": INST},
+                     {"workerId": WORKER, "installationId": "x", "environmentId": ENV}):
+            self.refused(self.ended(host={"metadata": {"scope": "worker-environment", **meta}}))
+
+    def test_a_recent_external_host_must_be_named_by_the_decision_and_empty(self):
+        h = host(id=VERIFY, name="verify-7a-20261216", access_state="blocked", revoked=True, last_seen=RECENT_SEEN,
+                 created_at="2026-12-17T07:55:00.000Z", requested_at=None, decided_at=None)
+        kw = {"hid": VERIFY, "name": "verify-7a-20261216"}
+        f = FakeFleet(hosts=[h], agents=[])
+        self.assertIs(self.delete(f, **kw)["deleted"], True)
+        self.assertFalse(any("/api/workers/" in p for p in f.gets()))
+        self.assertIn("revoked and blocked", self.refused(FakeFleet(hosts=[dict(h, revoked=False)], agents=[]), **kw))
+        self.assertIn("does not name", self.refused(FakeFleet(hosts=[dict(h, id=HOST)], agents=[]), hid=HOST,
+                                                    name="verify-7a-20261216"))
+        self.assertIn("does not name", self.refused(FakeFleet(hosts=[dict(h, name="verify-7b")], agents=[]),
+                                                    hid=VERIFY, name="verify-7b"))
+        with_agent = FakeFleet(hosts=[h], agents=[agent(connector_id=VERIFY, updated_at=RECENT_SEEN)])
+        self.assertIn("agent records remain", self.refused(with_agent, **kw))
+
+    def test_an_old_host_needs_no_worker_read(self):
+        f = FakeFleet()
+        self.assertIs(self.delete(f, name=HOST_NAME, last_seen=SEEN_LONG_AGO)["deleted"], True)
+        self.assertFalse(any("/api/workers/" in p for p in f.gets()))
+
+    def test_researchers_go_only_under_the_decision_and_dev_workers_never(self):
+        for hid, label in rac.RESEARCHER_HOSTS.items():
+            h = host(id=hid, name=label)
+            self.assertIn("owner's call", self.refused(FakeFleet(hosts=[h], agents=[]), hid=hid, name=label,
+                                                       last_seen=SEEN_LONG_AGO, decision=None))
+            out = self.delete(FakeFleet(hosts=[h], agents=[]), hid=hid, name=label, last_seen=SEEN_LONG_AGO)
+            self.assertIs(out["deleted"], True)
+        for wid in rac.PROTECTED_WORKERS:
+            f = FakeFleet(hosts=[env_host(metadata={"workerId": wid})], agents=[agent(worker_name="researcher-1")])
+            self.assertIs(self.delete(f, last_seen=SEEN_LONG_AGO)["deleted"], True)
+        for hid, label in rac.DEV_WORKER_HOSTS.items():
+            f = FakeFleet(hosts=[host(id=hid, name=label)], agents=[])
+            self.assertIn("protected", self.refused(f, hid=hid, name=label, last_seen=SEEN_LONG_AGO))
+
+    def test_every_other_guard_still_applies_under_the_decision(self):
+        cases = [
+            ({"host": {"online": True}}, {}),
+            ({"agents": [agent(updated_at=RECENT_SEEN, status="idle")]}, {}),
+            ({}, {"revision": 5}),
+            ({}, {"last_seen": "2026-12-17T07:58:01.000Z"}),
+            ({}, {"name": "Worker other"}),
+            ({"sessions": [{"id": "s", "connector_id": HOST, "state": "open"}]}, {}),
+            ({"bindings": [{"id": "b", "host_id": HOST, "state": "failed"}]}, {}),
+            ({"profiles": [{"id": "p", "revision": 1, "connector_id": HOST, "name": "x", "enabled": False}]}, {}),
+        ]
+        for over, kw in cases:
+            self.refused(self.ended(**over), **kw)
+
+    def changed_during(self, at_path, change, **over):
+        """A fleet whose state changes when `at_path` is first read (after the first host and agent reads)."""
+        class Changing(FakeFleet):
+            fired = False
+
+            def api(self, method, path, payload=None):
+                if path == at_path and not self.fired:
+                    self.fired = True
+                    change(self)
+                return super().api(method, path, payload)
+        return self.ended(cls=Changing, **over)
+
+    def test_a_change_to_the_host_or_its_agents_during_the_checks_refuses(self):
+        def touch(f):
+            f.agents = [agent(updated_at="2026-12-18T00:00:00.000Z", worker_name="pw-web-s01")]
+
+        def add(f):
+            f.agents = f.agents + [agent(id="a9a9a9a9-0000-4000-8000-000000000010", updated_at=RECENT_SEEN)]
+
+        def rewire(f):  # the host now names a running worker
+            running = "b9b9b9b9-0000-4000-8000-000000000011"
+            f.hosts = [ended_host(metadata=dict(f.hosts[0]["metadata"], workerId=running))]
+
+        def external(f):
+            f.hosts = [dict(f.hosts[0], lifecycle_owner="external")]
+
+        for path in ("/api/agent-profiles", f"/api/workers/{WORKER}"):
+            for change in (touch, add, rewire, external):
+                f = self.changed_during(path, change)
+                why = self.refused(f)
+                # turned external, the final read's row guard already refuses it (the decision does not name it)
+                want = "does not name" if change is external else "changed during the checks"
+                self.assertIn(want, why, (path, change.__name__))
+
+    def test_an_old_host_turning_recent_during_the_checks_refuses(self):
+        def touch(f):
+            f.agents = [agent(updated_at=RECENT_SEEN)]
+        f = self.changed_during("/api/agent-profiles", touch, host={"last_seen": SEEN_LONG_AGO,
+                                                                     "created_at": "2026-01-01T00:00:00.000Z"},
+                                agents=[agent()])
+        self.assertIn("changed during the checks", self.refused(f, last_seen=SEEN_LONG_AGO))
+        self.assertFalse(any("/api/workers/" in p for p in f.gets()))
+
+    def test_the_owner_order_removes_any_host_but_the_dev_workers(self):
+        every = "2026-12-20-owner-remove-all-but-dev-workers"
+        stopped = worker_view(removed=None, phase="stopped", envs=[env_view(state="stopped", provider="stopped")])
+        # recent, its worker live and its environment stopped: no worker read, it goes
+        f = self.ended(workers=stopped)
+        self.assertIs(self.delete(f, decision=every)["deleted"], True)
+        self.assertFalse(any("/api/workers/" in p for p in f.gets()))
+        self.refused(self.ended(workers=stopped))  # the fleet-cleanup decision still refuses it
+        # recent, outside Relay environments, not named, not revoked: it goes
+        h = host(name="laptop", access_state="approved", revoked=False, last_seen=RECENT_SEEN)
+        self.assertIs(self.delete(FakeFleet(hosts=[h], agents=[agent(updated_at=RECENT_SEEN)]), name="laptop",
+                                  decision=every)["deleted"], True)
+        # the guards that remain
+        for hid, label in rac.DEV_WORKER_HOSTS.items():
+            dw = host(id=hid, name=label, last_seen=RECENT_SEEN)
+            self.assertIn("protected", self.refused(FakeFleet(hosts=[dw], agents=[]), hid=hid, name=label,
+                                                    decision=every))
+        self.assertIn("offline", self.refused(FakeFleet(hosts=[dict(h, online=True)], agents=[]), name="laptop",
+                                              decision=every))
+        busy = FakeFleet(hosts=[h], agents=[agent(updated_at=RECENT_SEEN, status="idle")])
+        self.assertIn("not offline", self.refused(busy, name="laptop", decision=every))
+        for kw in ({"revision": 5}, {"last_seen": "2026-12-17T07:58:01.000Z"}, {"name": "other"}):
+            self.refused(FakeFleet(hosts=[h], agents=[]), **{"name": "laptop", "decision": every, **kw})
+        # a dev-worker under an id that is not pinned: refused by name, under every decision
+        for dec in (None, DECISION, every):
+            for f2 in (FakeFleet(hosts=[dict(h, name="dev-worker-5")], agents=[]),
+                       FakeFleet(hosts=[h], agents=[agent(updated_at=RECENT_SEEN, worker_name="dev-worker-2")])):
+                name = f2.hosts[0]["name"]
+                self.assertIn("dev-worker", self.refused(f2, name=name, decision=dec))
+        pending = dict(h, access_state="pending")
+        self.refused(FakeFleet(hosts=[pending], agents=[]), name="laptop", decision=every)
+        self.refused(FakeFleet(hosts=[h], agents=[], sessions=[{"id": "s", "connector_id": HOST, "state": "open"}]),
+                     name="laptop", decision=every)
+
+    def test_main_accepts_the_decision_flag(self):
+        base = ["delete-host", HOST, "--expect-name", f"Worker {WORKER}", "--expect-revision", "4",
+                "--expect-last-seen", RECENT_SEEN]
+        with mock.patch.object(rac.time, "time", return_value=NOW):
+            self.assertEqual(run_main(base + ["--owner-decision", DECISION], self.ended())[0], 0)
+            rc, _, err = run_main(base, self.ended())
+            self.assertEqual((rc, "within 7 days" in err), (2, True))
+        self.assertEqual(Arguments().run_main("--username", "u@x", *base, "--owner-decision", "nope")[0], 2)
 
 if __name__ == "__main__":
     unittest.main()

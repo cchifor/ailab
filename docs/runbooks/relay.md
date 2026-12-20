@@ -1161,9 +1161,11 @@ depends on this identity's membership afterwards.
 
 **Establish obsolescence first; the tool cannot.** Delete a host only when it is clearly orphaned or
 superseded: its machine, VM, container or cluster agent no longer exists (for a Relay environment's host:
-its worker is removed and its environment destroyed), or it is a stale duplicate of a newer live host.
+its environment is destroyed, or failed with its provider absent, and its worker is removed or has no live
+environment), or it is a stale duplicate of a newer live host.
 Record that evidence and have the removal list reviewed (Codex) before the first deletion. The tool's
-guards are a backstop that refuses anything live or recent; they do not prove a host is obsolete.
+guards are a backstop that refuses anything live, and anything recent unless an owner decision covers it
+(below); they do not prove a host is obsolete.
 
 ```bash
 # 1. Read the host. The list carries the hub's host fields (id, name, access_state, online, lifecycle_owner,
@@ -1185,10 +1187,12 @@ read including the read-back: not an object, no unique lowercase UUID id, a host
 `connector_id`, a text `status`, or its `worker_name` (text or null) and `updated_at` fields. It then refuses,
 sending nothing, when the host:
 
-- is pinned in `PROTECTED_HOSTS` (the four dev-worker connectors, dev-worker-1's being also the canary
-  holder's host, and the hosts of the owner's researcher agents), names a `PROTECTED_WORKERS` worker in
-  `metadata.workerId` (compared in lower case), or has an agent whose `worker_name` starts with
-  `researcher`;
+- is one of the four dev-worker connectors (`DEV_WORKER_HOSTS`; dev-worker-1's is also the canary holder's
+  host), or, under any id, is named `dev-worker...` or carries an agent whose `worker_name` is (`DEV_WORKER_NAME`:
+  a dev-worker that enrolled again), whatever else is passed;
+- without `--owner-decision`: is a host of the owner's researcher agents (`RESEARCHER_HOSTS`), names a
+  `PROTECTED_WORKERS` worker in `metadata.workerId` (compared in lower case), or has an agent whose
+  `worker_name` starts with `researcher`;
 - has no `metadata`, a `metadata.workerId` that is not a UUID, a `lifecycle_owner` other than `external`
   or `relay-environment`, or is a Relay environment's host without a `metadata.workerId`;
 - does not carry exactly the reviewed name, revision and `last_seen` (a missing `last_seen` field refuses;
@@ -1197,7 +1201,8 @@ sending nothing, when the host:
 - is a live `pending` request (only `approved`, `blocked` or `expired` hosts are deleted);
 - shows activity in the last 7 days: its `last_seen` (or, never seen, `created_at`), a `requested_at` or
   `decided_at`, or any agent's `updated_at`. Each must be ISO 8601 text with a zone, or the tool refuses.
-  There is no override flag;
+  Only `--owner-decision` changes this: `2026-12-20-fleet-cleanup` only for a host that provably cannot come
+  back, `2026-12-20-owner-remove-all-but-dev-workers` for any host (below);
 - is named by a launch profile revision (any), a Router credential binding not yet `revoked`, a Router
   credential consumer that is not `released` or `blocked` (a consumer state outside the hub's three refuses
   anywhere in the list), a holder session not `closed`, or a holder observation (`/api/agent-profiles`,
@@ -1206,6 +1211,40 @@ sending nothing, when the host:
   unreadable list, or a full page (200 profiles, 500 bindings, 1000 consumers, 100 holder sessions) refuses
   too.
 
+**`--owner-decision KEY`.** `KEY` must be an entry of `OWNER_DECISIONS` in `relay-admin-call.py` (today
+`2026-12-20-fleet-cleanup`: the owner's decision that the researcher agents and every blocked, offline host
+of an ended worker are obsolete, verify-7a-20261216 included). It lifts the researcher refusal (never the
+dev-worker one). A host with activity in the last 7 days may then go only when the hub reports it
+`revoked: true` and `access_state: blocked` (it cannot reconnect), offline with every agent `offline`, and:
+
+- for a Relay environment's host: `GET /api/workers/<metadata.workerId>` (Relay's worker view, removed
+  workers included) is that worker in that installation; the worker is removed (`removedAt` a positive
+  millisecond time, phase `removed`, `removed-retained` or `cleanup-pending`), or not removed with no live
+  environment (phase `no-environment` and its current environment, if any, ended: a researcher whose
+  environment was destroyed); the host's own `metadata.environmentId` is listed once under it, `destroyed`
+  or `failed` with its provider `absent`, with no operation unsettled on it; and no agent on the host names
+  another worker. A stopped environment (a stop that succeeded, its storage retained) is refused whatever its
+  provider reports, although Relay's cluster view calls such a worker `deleted`, unless the decision carries
+  `stoppedWhenRemoved` (2026-12-20-fleet-cleanup does: the operator's exception of 15:20Z) and the worker is
+  removed: then `stopped` with its provider `stopped` or `absent` counts as ended. The host deletion leaves
+  that storage alone; list it as a follow-up. A malformed, contradictory or foreign worker view refuses;
+- for a host outside Relay environments, which has no worker to read: the decision names it by id and exact
+  name (`externalHosts`), and no agent record remains on it.
+
+A decision with `anyActivity` (`2026-12-20-owner-remove-all-but-dev-workers`, the owner's order of about
+15:23Z: "remove everything excepting the dev workers") drops the 7-day rule and the ended-environment evidence
+altogether, and the revoked-and-blocked requirement with them: an `approved`, recently seen host that is
+offline goes too. What remains: the dev-worker protection (by id and by name), the pins, the offline host and
+agents, the access-state check (`approved`, `blocked` or `expired`; a `pending` request refuses), the
+dependency checks, the re-read and the other-hosts diff. The reconnect race below then reaches recently active
+approved hosts: list only hosts whose machines are known gone, and check the batch list for any that is
+`approved`.
+
+The worker view is read after the dependency lists, and the host and its agents (every host field the guards
+use, the whole metadata, each agent's id, status, worker and update time) must be identical in the first and
+the last read, so the evidence is about the host that is deleted. Whether the host is recent is judged once,
+at the first read; a host that turns recent by the last read (a clock change) refuses. Every other guard is
+unchanged.
 The agents and hosts are then read again (hosts last) and every row guard runs once more. If any other host
 appeared or disappeared during the checks, it refuses too.
 
@@ -1220,8 +1259,34 @@ DELETE's answer is printed reduced to `ok`, `error`, `code`, `message` and `stat
 that called in during the checks is refused. A host that reconnects in the moment between that last read and
 the DELETE would still be deleted. The guards confine this to a host that has not called in for 7 days and
 whose `last_seen` is still the reviewed value at that read. A blocked or revoked host cannot reconnect at
-all, so the race only concerns an `approved` host; for one, confirm that its machine is gone.
+all, so the race only concerns an `approved` host; for one, confirm that its machine is gone. For a recent
+Relay environment's host under an owner decision, the worker view is read before that last read, so a worker
+or environment that changed in between would go unseen; only a conditional delete on Relay's side could close
+that. Under `2026-12-20-fleet-cleanup` the guards confine it to a host that is revoked and blocked, whose own
+environment had ended, and whose host row and agents did not change across the checks; under `anyActivity`
+nothing confines it beyond the offline reads and the unchanged host row and agents.
 
+**Batch mode.** For a reviewed list, `batch-delete-hosts` runs one `call delete-host` per item, in order:
+
+```bash
+# LIST: {"ownerDecision": "2026-12-20-fleet-cleanup" | null,
+#        "items": [{"id": "<uuid>", "name": "<exact>", "revision": N, "lastSeen": "<as printed>" | null}, ...]}
+python scripts/relay-operator.py batch-delete-hosts --list LIST --list-sha256 <sha256 of LIST as reviewed> \
+  --out <a NEW file>
+```
+
+The list must hash to the reviewed sha256 and be exactly that shape (unique lowercase UUID ids, text names,
+positive revisions), or nothing runs. Each item is its own operator call (grant, the guarded delete-host,
+read-back, revoke and logout), and its outcome is appended to `--out` (which must not exist yet) as one JSON
+line and synced before the next item starts. The batch goes on only after the one expected answer: exit 0;
+the report's `before` carries the listed id, name, revision and last_seen (each present, of the same type);
+the DELETE answered 200 with exactly `{"ok": true}` (`deleteOk`, judged on the whole answer); and the
+read-back shows the host gone and the other hosts' ids unchanged within that call. Anything else (a refusal,
+an error or timeout, an unknown read-back, an unconfirmed Lease release, an interrupt, even one deferred while
+a call cleaned up) ends the run there. A call that raises is recorded too. Outside a call, a signal is held
+until the current record is synced, then the batch stops (exit 130). The list is checked whole first (sha256,
+shape, repeated keys, a known decision, real calendar times). Run `relay-operator.py status` (0 memberships,
+0 sessions) afterwards.
 **A second race: new dependencies.** Relay's admin deletion does not run the owner-path dependency checks
 (`requireOwnerMayDelete`). A launch profile, Router binding or holder session created for the host after the
 tool read that list does not change the host's revision, and the deletion would revoke or interrupt it. Run
