@@ -496,7 +496,11 @@ profiles, receipts and native history on any failure.
 are removed from the provision Job, and `relay_router_credentials.dev-worker-1` from SOPS. Pending, by hand: its
 SecretIDs, tokens, role and policy are destroyed, revoked and deleted in OpenBao, in the order in
 [relay-router-workers.md](../relay-router-workers.md); the holder retirement's records state the verified result.
-The rest of this section is the historical record.
+Never apply the renderer inputs in this directory again (`renderer-inputs.json`, `renderer-bindings.json`,
+`renderer-activate-codex-qwen.json`): their bindings are revoked and no reader stands behind them. Nothing applies
+them by itself: `relay-router-workers.yml` runs only by hand, and no inventory enables the role. A manual run fails
+closed, because the role's validation refuses an empty AppRole pair before it changes the worker. Retiring the files
+themselves is left to the holder retirement's records. The rest of this section is the historical record.
 
 The dedicated reader was live: policy and AppRole `relay-router-reader-dev-worker-1` (ailab #1988, created by
 the provision Job 2026-11-24 17:23Z). Its SecretID was issued 2026-11-25 09:17:28Z inside `openbao-0` (the

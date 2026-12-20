@@ -60,6 +60,15 @@ class RendererStaging(unittest.TestCase):
         job = (ROOT / "kubernetes/apps/infrastructure/security/openbao/relay-router-provision-job.yaml").read_text(encoding="utf-8")
         path = "af/data/relay-router/escrow/%s/%s/*" % (d["relay_router_tenant_id"], d["relay_router_host_id"])
         self.assertNotIn(path, job)
+        # So the inputs must fail closed: nothing applies the playbook by itself, and with no pair in SOPS the role's
+        # validation (imported before any change to the worker) refuses the empty AppRole credentials.
+        validate = (ROOT / "ansible/roles/relay_router_renderer/tasks/validate.yml").read_text(encoding="utf-8")
+        for guard in ("relay_router_role_id | length > 0", "relay_router_secret_id | length > 0"):
+            self.assertIn(guard, validate)
+        configure = (ROOT / "ansible/roles/relay_router_renderer/tasks/configure.yml").read_text(encoding="utf-8")
+        self.assertRegex(configure, r"\A---\n- name: [^\n]*\n  ansible\.builtin\.import_tasks: validate\.yml\n")
+        for playbook in ("site.yml", "dev-workers.yml"):
+            self.assertNotIn("relay-router-workers", (ROOT / "ansible" / playbook).read_text(encoding="utf-8"))
         bindings = json.loads((INPUTS.parent / "renderer-bindings.json").read_text(encoding="utf-8"))["relay_router_bindings"]
         for b in bindings:
             self.assertEqual((b["tenantId"], b["hostId"], b["executionIdentity"]),

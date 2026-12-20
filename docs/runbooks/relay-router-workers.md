@@ -98,8 +98,11 @@ from `kubernetes/apps/infrastructure/security/openbao/relay-router-provision-job
 after that change is applied (the holder retirement procedure, Phase 5 step 6): disabling and stopping
 dev-worker-1's `relay-router-auth.service` (`systemctl --user disable --now`) and deleting its identity files, then
 the OpenBao deletions in the order of the Retire item below. The holder retirement's records state the verified
-result. A new reader follows the same pattern: add its policy and AppRole role (`relay-router-reader-<host>`) to
-that Job, and the operator issues a SecretID after the Job has run:
+result. A new reader starts from #1988 (commits 32095bba7 and cfd71f8b3), not from the Job as it is now: restore the
+approle-mount precondition (present and of type approle, checked before any write), the reader's drift guard, policy
+write and read-back, and the AppRole section, with that PR's unit and real-bao tests. Replace
+`test_retired_dev_worker_1_reader_is_not_provisioned` (it forbids any reader or AppRole in the Job) in the same
+change. The operator issues a SecretID after the Job has run:
 
 - `role_id` from `auth/approle/role/<role>/role-id`, and the SecretID from
   `bao write -f -field=secret_id auth/approle/role/<role>/secret-id`. Both are piped
