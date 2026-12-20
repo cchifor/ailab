@@ -114,19 +114,20 @@ done
 # the share's setting, or the [global] one it inherits when the share sets neither the key nor its synonym. The
 # share passes if its effective `invalid users` lists guest as a whole entry (how QNAP writes guest=deny), or if
 # neither `guest ok`/`public` nor `guest only`/`only guest` is effectively true. Anything else fails closed.
-section_of() { awk -v s="[$1]" '{l=$0; sub(/^[ \t]+/,"",l); sub(/[ \t\r]+$/,"",l)} index(l,"[")==1{on=(l==s); next} on' /etc/config/smb.conf 2>/dev/null; }
+# Section names compare case-insensitively, as Samba does ([Global] is [global]).
+section_of() { awk -v s="[$1]" '{l=$0; sub(/^[ \t]+/,"",l); sub(/[ \t\r]+$/,"",l)} index(l,"[")==1{on=(tolower(l)==tolower(s)); next} on' /etc/config/smb.conf 2>/dev/null; }
 # key=value per line, lower case, comments (# or ;) and the blanks around `=` and at the ends removed.
 norm() { printf '%s\n' "$1" | tr 'A-Z' 'a-z' | sed -e 's/[#;].*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/[[:space:]]*=[[:space:]]*/=/'; }
 section=$(section_of "@SHARE@")
 [ -n "$section" ] || { echo "FAIL: no readable [@SHARE@] section in /etc/config/smb.conf, so the guest policy is unknown"; exit 9; }
 kv=$(norm "$section"); gkv=$(norm "$(section_of global)")
-val() { printf '%s\n' "$1" | awk -F= -v k="$2" '$1==k{v=$2; s=1} END{if(s) print v}'; }   # the last setting wins
-eff() {  # eff KEY [SYNONYM]: the share's value of KEY (or its synonym), else the [global] one; prints where it came from
+# eff KEY [SYNONYM]: one ordered scan per section, so the LAST assignment of the key or its synonym wins, as in
+# Samba; the share's section first, then [global]. Prints the value and where it came from, e.g. `yes (share public)`.
+eff() {
   for src in share global; do
     if [ $src = share ]; then t=$kv; else t=$gkv; fi
-    for k in "$@"; do
-      if printf '%s\n' "$t" | grep -q "^$k="; then echo "$(val "$t" "$k") ($src $k)"; return; fi
-    done
+    r=$(printf '%s\n' "$t" | awk -F= -v a="$1" -v b="${2:-$1}" -v src=$src '$1==a||$1==b{v=$2; key=$1; s=1} END{if(s) print v" ("src" "key")"}')
+    [ -z "$r" ] || { echo "$r"; return; }
   done
 }
 truthy() { case "${1%% *}" in yes|true|on|1) return 0;; *) return 1;; esac; }

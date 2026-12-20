@@ -254,6 +254,17 @@ class QnapArchiveShareTest(unittest.TestCase):
                 self.smb('path = /x\n', global_)
                 self.assertExit(9, 'guests get in')
 
+    def test_the_last_assignment_of_a_synonym_pair_wins(self):
+        self.smb('guest ok = no\npublic = yes\n')
+        self.assertExit(9, 'guests get in')
+        self.setUp()
+        self.smb('public = yes\nguest ok = no\n')
+        self.assertExit(0, 'no effective grant')
+
+    def test_section_names_match_case_insensitively(self):
+        (self.root / 'etc' / 'config' / 'smb.conf').write_text('[Global]\nguest ok = yes\n\n[AILAB-ARCHIVE]\npath = /x\n')
+        self.assertExit(9, 'guests get in')
+
     def test_explicit_deny_or_no_grant_passes(self):
         for section, global_, said in (
                 ('public = yes\ninvalid users = "admin", "guest"\n', '', 'denied'),
