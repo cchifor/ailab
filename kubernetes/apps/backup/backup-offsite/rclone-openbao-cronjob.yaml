@@ -10,18 +10,21 @@
 #
 # EACH RUN (01:00Z, half an hour after the uploader):
 #   1. lists the bucket into a file (a failed listing fails the run; no pipe hides rclone's status);
-#   2. selects the complete pairs (openbao-<UTC>-<hex>.snap.sops plus its .sha256) not yet both at
-#      gdrive-crypt:openbao-snapshots;
+#   2. selects the complete pairs (openbao-<UTC>-<hex>.snap.sops plus its .sha256) that have no `.verified` marker
+#      at gdrive-crypt:openbao-snapshots yet;
 #   3. downloads each one's ciphertext and sidecar into the memory volume;
 #   4. checks the ciphertext's sha256 against the sidecar's line, BEFORE any Drive write; a mismatch is never copied;
 #   5. copies exactly those verified local files, the ciphertext first (copy --immutable: nothing off-site is ever
 #      replaced);
-#   6. checks the copies with `rclone cryptcheck --one-way`, restricted to that pair.
+#   6. checks the copies with `rclone cryptcheck --one-way`, restricted to that pair, and only then writes the pair's
+#      `<ciphertext>.verified` marker off-site. A pair counts as done ONLY by that marker, never by its names being
+#      there: a copy whose check failed is checked again by the retry and by every later run until it passes.
 # It FAILS when: no complete pair is newer than 24h (at 01:00Z: tonight's is missing); the newest ciphertext still has
-# no sidecar after the 30-minute grace period; a digest mismatches; a listing, download, copy or check fails. Older
-# orphans (a ciphertext without a sidecar past the grace period, or a sidecar without a ciphertext) and objects with
-# a foreign name are counted and logged, never copied, and do not fail it: only the gateway admin key can delete
-# them. Nothing here deletes, at either end.
+# no sidecar after the 30-minute grace period; a pair from the last 24h mismatches its sidecar; a listing, download,
+# copy or check fails. What only the gateway admin key could remove is counted and logged, never copied, and does
+# not fail it, or it would stay red until an admin acts: older orphans (a ciphertext without a sidecar past the grace
+# period, a sidecar without a ciphertext), older mismatched pairs, foreign names, and names stamped more than an hour
+# in the future (they must not stand in for tonight's pair). Nothing here deletes, at either end.
 # OpenBaoSnapshotVerifyFailed (the last run failed) and OpenBaoSnapshotUnverified (no success in 26h, or never) watch
 # it (backup-rules.yaml). Since the run fails without tonight's verified pair, its last success is the verified stamp.
 # scripts/tests/test_openbao_raft_snapshot.py runs this script against local stand-ins and a real crypt remote
@@ -95,6 +98,7 @@ spec:
                   stamp() { printf '%s\n' "$1" | cut -c9-24; }                     # openbao-<THIS>-<hex>.snap.sops
                   NEWER="$(ts $((NOW - MAX_AGE)))"
                   GRACED="$(ts $((NOW - GRACE)))"
+                  LATEST="$(ts $((NOW + 3600)))" # an hour of clock skew; a later stamp is not a real snapshot
                   RE='^openbao-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}[.]snap[.]sops'
                   rc=0
                   echo "=== verify $SRC -> $DST (now $(ts "$NOW")) ==="
@@ -107,9 +111,15 @@ spec:
                   # 2. Complete pairs; a ciphertext without its sidecar is in progress (inside the grace period), a failure
                   #    (the newest, past it) or an orphan (an older one). Names are validated above, so word splitting is safe.
                   : > /tmp/pairs.list
-                  orphans=0
-                  newest="$(tail -n 1 /tmp/cipher.list)"
+                  : > /tmp/cipher.ok
+                  orphans=0; future=0; oldbad=0
                   for c in $(cat /tmp/cipher.list); do
+                    if before "$LATEST" "$(stamp "$c")"; then future=$((future + 1)); echo "future: $c (stamped after $LATEST; ignored, never copied)"
+                    else printf '%s\n' "$c" >> /tmp/cipher.ok
+                    fi
+                  done
+                  newest="$(tail -n 1 /tmp/cipher.ok)"
+                  for c in $(cat /tmp/cipher.ok); do
                     if grep -qxF "$c.sha256" /tmp/sidecar.list; then printf '%s\n' "$c" >> /tmp/pairs.list
                     elif ! before "$(stamp "$c")" "$GRACED"; then echo "in progress: $c (no sidecar yet, inside the ${GRACE}s grace period)"
                     elif [ "$c" = "$newest" ]; then echo "FAIL the newest snapshot $c has no sidecar after ${GRACE}s"; rc=1
@@ -123,7 +133,8 @@ spec:
                   if [ -z "$last" ] || before "$(stamp "$last")" "$NEWER"; then
                     echo "FAIL no complete snapshot newer than $NEWER: tonight's is missing (newest: ${last:-none})"; rc=1
                   fi
-                  # Already off-site = both files at the destination. A missing destination directory (exit 3) is a first run.
+                  # Done = the pair's .verified marker is at the destination (written only after its cryptcheck passed). A
+                  # missing destination directory (exit 3) is a first run.
                   pre=0
                   rclone lsf "$DST" --files-only -R --format p > /tmp/dst.raw || pre=$?
                   if [ "$pre" -eq 3 ]; then : > /tmp/dst.raw; elif [ "$pre" -ne 0 ]; then echo "FATAL: cannot list $DST"; exit 1; fi
@@ -131,7 +142,7 @@ spec:
                   FLAGS="--immutable --transfers 2 --checkers 4 --tpslimit 4 --drive-stop-on-upload-limit --drive-use-trash=false --retries 3 --low-level-retries 10 --stats-one-line -v"
                   new=0; ok=0
                   for c in $(cat /tmp/pairs.list); do
-                    if grep -qxF "$c" /tmp/dst.list && grep -qxF "$c.sha256" /tmp/dst.list; then continue; fi
+                    if grep -qxF "$c.verified" /tmp/dst.list; then continue; fi
                     new=$((new + 1))
                     rm -rf "$V"; mkdir "$V"
                     # 3. Download the pair.
@@ -145,20 +156,29 @@ spec:
                       END { if (!bad && NR == 2) print d }' "$V/$c.sha256")"
                     got="$(sha256sum "$V/$c" | cut -d' ' -f1)"
                     if [ -z "$want" ] || [ "$got" != "$want" ]; then
-                      echo "MISMATCH $c: the ciphertext's sha256 is not its sidecar's; nothing copied"; rc=1; continue
+                      if before "$(stamp "$c")" "$NEWER"; then
+                        oldbad=$((oldbad + 1)); echo "MISMATCH $c (older than $NEWER: logged, not failed; left in place: only the admin key deletes)"
+                      else
+                        echo "MISMATCH $c: the ciphertext's sha256 is not its sidecar's; nothing copied"; rc=1
+                      fi
+                      continue
                     fi
-                    # 5. Exactly the verified local files, the ciphertext first, never replacing anything off-site.
+                    # 5. Exactly the verified local files, the ciphertext first, never replacing anything off-site (a file
+                    #    already there from an earlier attempt is left as it is, and checked below).
                     # shellcheck disable=SC2086
                     rclone copyto "$V/$c" "$DST/$c" $FLAGS && rclone copyto "$V/$c.sha256" "$DST/$c.sha256" $FLAGS ||
                       { echo "FAIL copy $c"; rc=1; continue; }
-                    # 6. The copies, through the crypt layer, against the verified local bytes.
+                    # 6. The copies, through the crypt layer, against the verified local bytes; then, and only then, the marker.
                     printf '%s\n%s\n' "$c" "$c.sha256" > /tmp/pair.lst
                     rclone cryptcheck "$V" "$DST" --one-way --files-from /tmp/pair.lst || { echo "FAIL cryptcheck $c"; rc=1; continue; }
+                    printf 'verified %s: ciphertext sha256 %s, cryptcheck OK\n' "$(ts "$NOW")" "$got" > "$V/$c.verified"
+                    # shellcheck disable=SC2086
+                    rclone copyto "$V/$c.verified" "$DST/$c.verified" $FLAGS || { echo "FAIL marker $c"; rc=1; continue; }
                     ok=$((ok + 1))
                     echo "verified and copied: $c (ciphertext sha256 $got)"
                   done
                   rm -rf "$V"
-                  echo "=== $new new, $ok verified and copied; orphans $orphans (left in place: only the admin key deletes); foreign $foreign ==="
+                  echo "=== $new new, $ok verified and copied; orphans $orphans (left in place: only the admin key deletes); foreign $foreign; future $future; older mismatches $oldbad ==="
                   if [ "$rc" -eq 0 ]; then echo "RESULT: OK"; else echo "RESULT: FAIL"; fi
                   exit "$rc"
               env:

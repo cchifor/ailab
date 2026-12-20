@@ -346,18 +346,25 @@ token; `raft-snapshot-provision-job.yaml`), checks the tar (exactly `meta.json`,
 **The uploader cannot read.** Its key (Secret `openbao-snapshots-uploader`) may PutObject and AbortMultipartUpload
 only: no List, GET or HEAD. So it makes two PUTs (`rclone copyto --s3-no-check-bucket --s3-no-head --no-check-dest`),
 succeeds when both return 2xx, logs both local digests, and never checks the destination or reads anything back. It
-sets no tags (a PUT with tagging is refused). The key CAN replace an object whose name it knows: overwrites succeed
-and the bucket has no object lock (checked live, 2026-12-20), so the unique name (the UTC second plus 8 random hex) is
-the only guard.
+sets no tags (a PUT with tagging is refused). Both PUTs carry Content-MD5 and `If-None-Match: *`, and versitygw
+enforces both (the operator's probes, 2026-12-20): bytes changed on the way get **400 BadDigest** and nothing is
+stored; a name that already exists (a replay, a collision) gets **412 PreconditionFailed** and the first body stays.
+Either fails the Job, so `OpenBaoSnapshotFailed` fires. The names are unique as well (the UTC second plus 8 random
+hex). The bucket has no versioning (versitygw answers 501) and no object lock; object lock would need a new bucket
+and is a possible later hardening, not something this relies on.
 
 **Verification happens off-site, at 01:00Z.** CronJob `rclone-openbao` (`backup-offsite/rclone-openbao-cronjob.yaml`)
 holds the read-only key (Secret `openbao-snapshots-reader`: ListBucket and GetObject). It lists the bucket, downloads
 every complete pair not yet at `gdrive-crypt:openbao-snapshots`, checks the ciphertext's sha256 against the sidecar
 BEFORE any Drive write (a mismatch is never copied), copies exactly the verified files (`copyto --immutable`, the
-ciphertext first) and checks them with `rclone cryptcheck --one-way`. It fails when no complete pair is newer than
-24h (at 01:00Z: tonight's is missing), when the newest ciphertext still has no sidecar 30 minutes after its stamp,
-on any mismatch, and on any failed listing, copy or check. Older orphans (a ciphertext without a sidecar, a sidecar
-without a ciphertext) and foreign names are counted in its log and left alone: only the admin key deletes.
+ciphertext first), checks them with `rclone cryptcheck --one-way`, and only then writes `<ciphertext>.verified` next
+to them. A pair counts as off-site by that marker alone, so a copy whose check failed is checked again by the Job's
+retry and by every later run until it passes. It fails when no complete pair is newer than 24h (at 01:00Z: tonight's
+is missing), when the newest ciphertext still has no sidecar 30 minutes after its stamp, when a pair from the last
+24h mismatches, and on any failed listing, copy or check. What only the admin key could remove is counted in its log
+and left alone, so it cannot keep the verifier red: older orphans (a ciphertext without a sidecar, a sidecar without
+a ciphertext), older mismatches, foreign names, and names stamped more than an hour ahead (they never stand in for
+tonight's pair).
 **Nothing deletes a snapshot, and they are not pruned yet.** Neither key can delete, and the verifier never deletes
 off-site. At about 1 MB a night (0.4 GB a year) no pruning is scheduled. If it is ever wanted, it is an operator act
 with the gateway admin key (`versitygw.env` on the NAS): delete whole pairs (ciphertext and sidecar) older than the
@@ -368,13 +375,16 @@ unseal key (ADR 0021 §5, tier 0).
 | Alert | Fires when | Look at |
 |---|---|---|
 | `OpenBaoSnapshotStale` | the uploader has not succeeded in 26h, or never | `kubectl -n openbao get cronjob,jobs -l app.kubernetes.io/name=openbao-snapshot` |
-| `OpenBaoSnapshotFailed` | an uploader run failed after its last success | the failed Job's containers, in order: snapshot, encrypt, upload |
-| `OpenBaoSnapshotVerifyFailed` | at once, when a verifier run failed after its last success | the `rclone-openbao` Job's log: it names the object and the step |
+| `OpenBaoSnapshotFailed` | an uploader run failed after its last success, or before its first | the failed Job's containers, in order: snapshot, encrypt, upload |
+| `OpenBaoSnapshotVerifyFailed` | at once, when a verifier run failed after its last success, or before its first | the `rclone-openbao` Job's log: it names the object and the step |
 | `OpenBaoSnapshotUnverified` | the verifier has not succeeded in 26h, or never | the verifier's Jobs, then `OpenBaoSnapshotStale` |
 
 A `MISMATCH` line in the verifier's log means the bucket holds a ciphertext that is not the one its sidecar
 describes. That pair is not copied and stays in the bucket: compare the digests in the uploader's log of that night
-with the sidecar, and take a new snapshot by hand (below) rather than trusting the pair.
+with the sidecar, and take a new snapshot by hand (below) rather than trusting the pair. It fails the verifier for
+24h after its stamp, then is only logged. A `FAIL cryptcheck` that repeats night after night is a damaged Drive copy:
+remove that ciphertext and sidecar from `gdrive-crypt:openbao-snapshots` with the `rclone-offsite-config` remote (the
+bucket copy is intact and verified), and the next run copies and checks the pair again.
 
 A run by hand, e.g. right after a risky write, then its verification. Name each with digits only, so the Failed
 alerts read them:
@@ -412,8 +422,8 @@ barrier key protects it): it stays in the workstation's gitignored `_out/`, apar
 
 1. **The file.** A hand-taken `.snap` from `_out/` is ready. A nightly needs the owner: fetch
    `openbao-<UTC>-<hex>.snap.sops` and its `.sha256` (versitygw `openbao-snapshots` with the read-only key, or
-   `gdrive-crypt:openbao-snapshots` through the `rclone-offsite-config` remote; the verifier checked every pair it
-   copied there), check the ciphertext line with `sha256sum -c --ignore-missing`, then,
+   `gdrive-crypt:openbao-snapshots` through the `rclone-offsite-config` remote, where a `.verified` file marks each
+   pair the verifier checked), check the ciphertext line with `sha256sum -c --ignore-missing`, then,
    with the owner present (only they hold the passphrase; `docs/runbooks/owner-escrow.md`), on a memory-backed
    directory:
    ```sh

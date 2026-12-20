@@ -189,23 +189,26 @@ since 2026-12-19 it travels without its key. CronJob `openbao-snapshot` (`securi
 takes an application-consistent snapshot every night at 00:30Z with a dedicated, snapshot-only k8s-auth role
 (`raft-snapshot-provision-job.yaml`: `read` on `sys/storage/raft/snapshot`, a 5-minute batch token), checks its four
 members and digests, encrypts it with sops to the owner's escrow recipient, and writes it to its own versitygw bucket
-`openbao-snapshots` under a unique name (the UTC second plus random hex; unique, not enforced). It is not written to
+`openbao-snapshots` under a unique name (the UTC second plus random hex). It is not written to
 `talos-etcd-backups`, whose owner key could delete the etcd snapshots, nor to the `velero` bucket (a foreign top-level
 directory there broke backup-store validation, 2026-08-05).
 
 Its key is write-only (PutObject and AbortMultipartUpload; no List, GET or HEAD), so a leaked uploader key can add
 objects but neither read a snapshot nor see what exists, and the uploader cannot read back what it wrote: it makes
-two PUTs, the ciphertext and then its sha256 sidecar, and succeeds on their 2xx. Verification is therefore a separate
+two PUTs, the ciphertext and then its sha256 sidecar, and succeeds on their 2xx. Each PUT carries Content-MD5 and
+`If-None-Match: *`, which versitygw enforces, so a 2xx means intact bytes under a name that did not exist: changed
+bytes get 400 BadDigest, a replay or a collision 412, and either fails the Job. Verification is therefore a separate
 job with the read-only key: CronJob `rclone-openbao` (ns `backup-offsite`, 01:00Z) downloads each new pair, checks
 the ciphertext against the sidecar before any Drive write, copies exactly the verified files to the crypt remote
-with `copy --immutable`, cryptchecks them, and fails without tonight's verified pair. It is not a leg of the 04:00Z
+with `copy --immutable`, cryptchecks them, marks the pair `.verified` only after that check, and fails without
+tonight's verified pair. What only the admin key could remove (old orphans and mismatches, foreign or future names)
+is logged, not failed on, so it cannot keep the verifier red. It is not a leg of the 04:00Z
 `rclone-offsite` run, whose 22h deadline and 48h staleness bound are too slow for a nightly restore point. Nothing
 deletes a snapshot (about 1 MB a night, 0.4 GB a year): a stalled producer can never age out the last good one, and
 pruning is a manual admin-key act. `OpenBaoSnapshotStale` (26h) and `OpenBaoSnapshotFailed` watch the uploader,
 `OpenBaoSnapshotVerifyFailed` (immediate) and `OpenBaoSnapshotUnverified` (26h) the verifier. The bucket has no
-object lock and an overwrite succeeds, so the unique name is the only guard against replacing a snapshot; whether
-versitygw honours a conditional PUT (`If-None-Match: *`) is being probed. Snapshots are not pruned yet (the runbook
-says how, with the admin key). The restore path, `restore -force` after a re-initialisation included, is
+versioning (versitygw answers 501) and no object lock; object lock needs a new bucket and is a possible later
+hardening. Snapshots are not pruned yet (the runbook says how, with the admin key). The restore path, `restore -force` after a re-initialisation included, is
 proven between two disposable servers in the script tests and on real data by the suspended, operator-run
 `openbao-snapshot-drill` (`docs/runbooks/openbao-recovery.md`, "Raft snapshot"). Tier 0 and the key separation are
 ADR 0021 §5.

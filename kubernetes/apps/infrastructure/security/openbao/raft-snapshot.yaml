@@ -16,10 +16,13 @@
 #   3. upload (rclone): two PUTs into bucket `openbao-snapshots` on versitygw, the ciphertext first and the sidecar last
 #      (the completion marker), and logs both local digests. The key (Secret `openbao-snapshots-uploader`) may
 #      PutObject and AbortMultipartUpload only: it cannot list, GET or HEAD, so the uploader never checks the
-#      destination or reads anything back, and its success is the two PUTs' 2xx. No tags (a tagged PUT is refused).
-#      It CAN replace an object whose name it knows (overwrites succeed; the bucket has no object lock), so the
-#      unique name (the UTC second plus random hex) is the only guard. Nothing deletes a snapshot anywhere: about
-#      1 MB a night, not pruned yet (docs/runbooks/openbao-recovery.md says how, with the gateway admin key).
+#      destination or reads anything back. No tags (a tagged PUT is refused). Both PUTs carry Content-MD5 and
+#      `If-None-Match: *`, which versitygw enforces: bytes changed on the way get 400 BadDigest and are not stored,
+#      and a name that exists (a replay or a collision) gets 412 PreconditionFailed and keeps the first body; either
+#      fails the Job. So its success, the two PUTs' 2xx, means intact bytes under a new name. The names are unique
+#      too (the UTC second plus random hex). The bucket has no versioning (501) and no object lock. Nothing deletes a
+#      snapshot anywhere: about 1 MB a night, not pruned yet (docs/runbooks/openbao-recovery.md says how, with the
+#      gateway admin key).
 # VERIFICATION happens off-site, with the read-only key: CronJob `rclone-openbao` (backup-offsite/rclone-openbao-cronjob.yaml,
 # 01:00Z) lists the bucket, downloads each pair not yet at gdrive-crypt:openbao-snapshots, checks the ciphertext
 # against its sidecar BEFORE any Drive write, copies exactly the verified files (copy --immutable) and cryptchecks
@@ -73,6 +76,30 @@ data:
       rm -rf "$cs_d" "$cs_d.members"
       echo "snapshot verified: 4 members, SHA256SUMS OK, $(wc -c < "$cs_f") bytes"
     }
+    # transit_fp <`bao read -format=json transit/keys/<k>` output> <version>: prints the sha256 of that version's
+    # public_key line, read inside THAT version's object only (it stops at the object's closing brace), and returns 1
+    # when the object or its public key is missing: never the digest of nothing or of another version's key. A
+    # symmetric key has no public key: it prints `symmetric-<type>` (the drill compares it beside the latest version).
+    # An unknown type returns 1.
+    transit_fp() {
+      tf_t="$(sed -n 's/^    "type": "\([^"]*\)",\{0,1\}$/\1/p' "$1")"
+      case "$tf_t" in
+        aes128-gcm96|aes256-gcm96|chacha20-poly1305|xchacha20-poly1305|hmac) echo "symmetric-$tf_t"; return 0 ;;
+        ecdsa-p256|ecdsa-p384|ecdsa-p521|ed25519|rsa-2048|rsa-3072|rsa-4096) ;;
+        *) return 1 ;;
+      esac
+      awk -v v="\"$2\": {" '
+        !inb && index($0, v) { inb = 1 }
+        inb {
+          d += gsub(/[{]/, "{") - gsub(/[}]/, "}")
+          if ($0 ~ /^ *"public_key": "[^"]+",?$/) { pk = $0; n++ }
+          if (d <= 0) exit
+        }
+        END { if (n == 1) print pk }' "$1" > "$1.pk"
+      [ -s "$1.pk" ] || { rm -f "$1.pk"; return 1; }
+      sha256sum < "$1.pk" | cut -d' ' -f1
+      rm -f "$1.pk"
+    }
   snapshot.sh: |
     #!/bin/sh
     # Container 1 of 3 (the openbao image). Never prints the JWT or the OpenBao token.
@@ -110,8 +137,8 @@ data:
       *) echo "FAIL bad stamp"; exit 1 ;;
     esac
     [ -s "$PLAIN" ] || { echo "FAIL no snapshot to encrypt"; exit 1; }
-    # The UTC second plus 8 random hex: unique, but not enforced by the store (the uploader key can replace an object
-    # whose name it knows and cannot check whether one exists), so no two runs may ever share a name.
+    # The UTC second plus 8 random hex, so no two runs ever ask for the same name. The uploader cannot check whether
+    # a name exists; its `If-None-Match: *` PUT (upload.sh) makes the store refuse one that does, with 412.
     RND="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
     case "$RND" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) echo "FAIL no random suffix"; exit 1 ;; esac
     ID="$STAMP-$RND"
@@ -136,7 +163,7 @@ data:
     # Container 3 of 3 (rclone). Two PUTs and nothing else. The key (Secret openbao-snapshots-uploader) may PutObject
     # and AbortMultipartUpload only: it cannot list, GET or HEAD, so nothing here checks the bucket, the destination or
     # reads anything back (--s3-no-check-bucket --s3-no-head --no-check-dest; no --immutable, which HEADs). The Job's
-    # success is the two PUTs' 2xx. The off-site verifier (backup-offsite/rclone-openbao-cronjob.yaml, 01:00Z, the
+    # success is the two PUTs' 2xx, which the store gives only to intact bytes under a new name. The off-site verifier (backup-offsite/rclone-openbao-cronjob.yaml, 01:00Z, the
     # read-only key) downloads each new pair and checks the ciphertext against this sidecar before anything leaves.
     set -eu
     umask 077
@@ -153,10 +180,13 @@ data:
     want="$(awk -v n="$NAME" '$2 == n {print $1}' "$W/$NAME.sha256")"
     [ "$(sha256sum "$W/$NAME" | cut -d' ' -f1)" = "$want" ] || { echo "FAIL the ciphertext does not match its digest"; exit 1; }
     # The ciphertext first; its .sha256 last, as the completion marker: a sidecar in the bucket means both PUTs
-    # returned 2xx. copyto, one file per call (a directory copy fails under this key), and no tags. The name is
-    # unique (encrypt.sh) and that is the only guard: overwrites succeed and the bucket has no object lock.
-    rclone copyto "$W/$NAME" "$DEST/$NAME" --s3-no-check-bucket --s3-no-head --no-check-dest
-    rclone copyto "$W/$NAME.sha256" "$DEST/$NAME.sha256" --s3-no-check-bucket --s3-no-head --no-check-dest
+    # returned 2xx. copyto, one file per call (a directory copy fails under this key), and no tags (a tagged PUT is
+    # refused). Each PUT carries Content-MD5 (rclone's own on a single-part upload: these files are far under its
+    # 200 MiB cutoff, the volume holds 64 MiB) and `If-None-Match: *`. versitygw enforces both (the operator's
+    # probes, 2026-12-20): a wrong digest is 400 BadDigest and stores nothing; a name that exists is 412
+    # PreconditionFailed and keeps the first body. Either fails this Job (set -e), so OpenBaoSnapshotFailed fires.
+    rclone copyto "$W/$NAME" "$DEST/$NAME" --s3-no-check-bucket --s3-no-head --no-check-dest --header-upload "If-None-Match: *"
+    rclone copyto "$W/$NAME.sha256" "$DEST/$NAME.sha256" --s3-no-check-bucket --s3-no-head --no-check-dest --header-upload "If-None-Match: *"
     echo "uploaded $NAME ($(wc -c < "$W/$NAME" | tr -d ' ') bytes, plaintext sha256 $plain, ciphertext sha256 $want) and $NAME.sha256; not read back (the key cannot read): rclone-openbao verifies it at 01:00Z"
     rm -f "$W/$NAME" "$W/$NAME.sha256"
   drill.sh: |
@@ -207,7 +237,8 @@ data:
       rm -f "$3.json" "$3.err"
     }
     # inventory <live|copy> <out prefix>: cluster_id, every af/ path with its current version, every transit key with
-    # its latest version and the sha256 of that version's public key, and the sha256 of the Relay witness.
+    # its latest version and the sha256 of that version's public key (transit_fp, check.sh; a symmetric key: its
+    # type), and the sha256 of the Relay witness.
     inventory() {
       run=$1; o=$2
       "$run" status -format=json > "$o.status" || { echo "FAIL $run: status (sealed or unreachable)"; return 1; }
@@ -235,8 +266,7 @@ data:
         "$run" read -format=json "transit/keys/$k" > "$o.key" 2>/dev/null || { echo "FAIL $run: transit read"; return 1; }
         lv="$(sed -n 's/^ *"latest_version": \([0-9][0-9]*\).*/\1/p' "$o.key")"
         [ -n "$lv" ] || { echo "FAIL $run: transit key without a latest version"; return 1; }
-        fp="$(awk -v v="\"$lv\": {" 'index($0, v) { inb = 1 } inb && /"public_key"/ { print; exit }' "$o.key" |
-          sha256sum | cut -d' ' -f1)"
+        fp="$(transit_fp "$o.key" "$lv")" || { echo "FAIL $run: transit key without a readable latest public key"; return 1; }
         printf '%s\t%s\t%s\n' "$k" "$lv" "$fp" >> "$o.raw"
       done < "$o.keys"
       LC_ALL=C sort "$o.raw" > "$o.transit"

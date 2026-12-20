@@ -314,11 +314,12 @@ tests:
             exp_annotations:
               summary: "The latest OpenBao raft snapshot run failed"
               description: >-
-                An openbao-snapshot Job failed after the CronJob's last success, so last night's restore point
+                An openbao-snapshot Job failed after the CronJob's last success (or before its first), so last night's restore point
                 does not exist (older snapshots are untouched: nothing deletes them). Read the failed Job's
                 containers in order: snapshot, encrypt, upload. A login failure is the openbao-snapshot role or
                 ServiceAccount (raft-snapshot-provision-job.yaml); an upload failure with VersitygwProbeFailed
-                also firing is the object store. Re-run with
+                also firing is the object store; 400 BadDigest means the bytes changed on the way (nothing was
+                stored) and 412 PreconditionFailed that the name already existed (nothing was replaced). Re-run with
                 `kubectl -n openbao create job --from=cronjob/openbao-snapshot openbao-snapshot-$(date -u +%s)`.
 
   # Recovery: the failed Job is still retained, and a later run (here a manual one) succeeded.
@@ -468,7 +469,7 @@ tests:
             exp_annotations:
               summary: "The OpenBao snapshot verifier failed"
               description: >-
-                An rclone-openbao Job (backup-offsite, 01:00Z) failed after its last success: tonight's snapshot is
+                An rclone-openbao Job (backup-offsite, 01:00Z) failed after its last success (or before its first): tonight's snapshot is
                 missing, its sidecar never arrived, a ciphertext did not match its sidecar's sha256 (MISMATCH: that
                 pair was not copied), or a listing, copy or cryptcheck against Drive failed. Read the Job's log; it
                 names the object and the step. A MISMATCH or a missing sidecar is the uploader's night: check the
@@ -514,3 +515,53 @@ tests:
       - eval_time: 20m
         alertname: OpenBaoSnapshotVerifyFailed
         exp_alerts: []
+
+  # A Job that fails before its CronJob ever succeeded: no last-success series, so the comparison falls back to 0
+  # (`or vector(0)`) and still pages at once, instead of waiting 30 minutes for the absent() arm of Stale/Unverified.
+  - interval: 1m
+    name: a first openbao-snapshot run that fails pages although there was never a success
+    input_series:
+      - series: 'kube_job_status_start_time{namespace="openbao", job_name="openbao-snapshot-29420190"}'
+        values: "2000+0x30"
+      - series: 'kube_job_failed{namespace="openbao", job_name="openbao-snapshot-29420190", condition="true"}'
+        values: "1+0x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: OpenBaoSnapshotFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "The latest OpenBao raft snapshot run failed"
+              description: >-
+                An openbao-snapshot Job failed after the CronJob's last success (or before its first), so last night's restore point
+                does not exist (older snapshots are untouched: nothing deletes them). Read the failed Job's
+                containers in order: snapshot, encrypt, upload. A login failure is the openbao-snapshot role or
+                ServiceAccount (raft-snapshot-provision-job.yaml); an upload failure with VersitygwProbeFailed
+                also firing is the object store; 400 BadDigest means the bytes changed on the way (nothing was
+                stored) and 412 PreconditionFailed that the name already existed (nothing was replaced). Re-run with
+                `kubectl -n openbao create job --from=cronjob/openbao-snapshot openbao-snapshot-$(date -u +%s)`.
+
+  - interval: 1m
+    name: a first rclone-openbao run that fails pages at once although there was never a success
+    input_series:
+      - series: 'kube_job_status_start_time{namespace="backup-offsite", job_name="rclone-openbao-29420220"}'
+        values: "2000+0x30"
+      - series: 'kube_job_failed{namespace="backup-offsite", job_name="rclone-openbao-29420220", condition="true"}'
+        values: "1+0x30"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: OpenBaoSnapshotVerifyFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "The OpenBao snapshot verifier failed"
+              description: >-
+                An rclone-openbao Job (backup-offsite, 01:00Z) failed after its last success (or before its first): tonight's snapshot is
+                missing, its sidecar never arrived, a ciphertext did not match its sidecar's sha256 (MISMATCH: that
+                pair was not copied), or a listing, copy or cryptcheck against Drive failed. Read the Job's log; it
+                names the object and the step. A MISMATCH or a missing sidecar is the uploader's night: check the
+                openbao-snapshot Job of the same date. Re-run with
+                `kubectl -n backup-offsite create job --from=cronjob/rclone-openbao rclone-openbao-$(date -u +%s)`.
+                See docs/runbooks/openbao-recovery.md "Raft snapshot".

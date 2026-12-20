@@ -15,7 +15,9 @@ image pins, against disposable OpenBao 2.6.2 servers holding synthetic data only
   * check.sh accepts a real snapshot and refuses an extra member, a bad digest and an empty SHA256SUMS;
   * encrypt.sh encrypts to exactly the given recipient (decrypts with that identity only, back to the same bytes and
     the recorded digest), names each run uniquely and removes the plaintext even when it fails; upload.sh makes two
-    PUTs and nothing else (a stand-in for the write-only key refuses any other call), the ciphertext first;
+    PUTs and nothing else, the ciphertext first, against a local endpoint that answers the write-only key as
+    versitygw does (PUT only; Content-MD5 enforced; If-None-Match: * on an existing name is 412), and a bad digest or
+    a replayed name fails it and replaces nothing;
   * the verifier (rclone-openbao), against local stand-in remotes and a real rclone crypt remote: it copies a verified
     pair once, refuses a digest mismatch before anything reaches the destination, fails without tonight's pair, on a
     sidecar missing past the grace period, on a failed listing, copy or cryptcheck, and only logs older orphans;
@@ -24,8 +26,10 @@ image pins, against disposable OpenBao 2.6.2 servers holding synthetic data only
     a cluster_id that is not the live vault's, it prints MISMATCH and exits 1; no key, token, value or path name
     reaches its output.
 """
+import base64
 import gzip
 import hashlib
+import http.server
 import io
 import json
 import os
@@ -35,8 +39,10 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import threading
 import time
 import unittest
+import urllib.parse
 import uuid
 
 import yaml
@@ -214,8 +220,13 @@ class Manifests(unittest.TestCase):
             for flag in ("--s3-no-check-bucket", "--s3-no-head", "--no-check-dest"):
                 self.assertIn(flag, c)
             self.assertNotIn("--immutable", c)
-            for banned in ("--metadata", " -M", "--header", "tagging"):  # a PUT with tagging is refused
-                self.assertNotIn(banned, c)
+            # If-None-Match: * on both (a replay or collision gets 412); Content-MD5 is rclone's own on a single-part
+            # upload, so nothing may turn it off; no other header, metadata or tag (a tagged PUT is refused)
+            self.assertIn('--header-upload "If-None-Match: *"', c)
+            rest = c.replace('--header-upload "If-None-Match: *"', "")
+            for banned in ("--header", "--metadata", " -M", "tagging", "--s3-disable-checksum", "--s3-upload-cutoff",
+                           "--s3-chunk-size"):
+                self.assertNotIn(banned, rest)
         self.assertTrue(calls[0].startswith('rclone copyto "$W/$NAME" '), "the ciphertext first, its sidecar last")
 
     def test_the_nightly_offsite_job_has_no_openbao_leg(self):
@@ -259,9 +270,12 @@ class Manifests(unittest.TestCase):
         copy = s.index('rclone copyto "$V/$c" "$DST/$c" $FLAGS')
         sidecar = s.index('rclone copyto "$V/$c.sha256" "$DST/$c.sha256" $FLAGS')
         check = s.index('rclone cryptcheck "$V" "$DST" --one-way --files-from')
+        marker = s.index('rclone copyto "$V/$c.verified" "$DST/$c.verified" $FLAGS')
         self.assertLess(digest, copy)
         self.assertLess(copy, sidecar)
         self.assertLess(sidecar, check)
+        self.assertLess(check, marker)
+        self.assertIn('grep -qxF "$c.verified" /tmp/dst.list', s)  # done = the marker, never the names alone
         self.assertIn('FLAGS="--immutable ', s)
         for ln in s.splitlines():
             if "rclone " in ln and not ln.strip().startswith("#"):
@@ -279,6 +293,8 @@ class Manifests(unittest.TestCase):
         self.assertIn('job_name=~"openbao-snapshot-[0-9]+"', rules["OpenBaoSnapshotFailed"]["expr"])
         self.assertIn('job_name=~"rclone-openbao-[0-9]+"', rules["OpenBaoSnapshotVerifyFailed"]["expr"])
         self.assertEqual(rules["OpenBaoSnapshotVerifyFailed"].get("for", "0m"), "0m")  # immediate
+        for name in ("OpenBaoSnapshotFailed", "OpenBaoSnapshotVerifyFailed"):
+            self.assertIn(") or vector(0))", rules[name]["expr"])  # a run that fails before any success still pages
 
     def test_renovate_holds_the_server_image(self):
         rules = json.loads((ROOT / "renovate.json").read_text())["packageRules"]
@@ -297,7 +313,6 @@ class Manifests(unittest.TestCase):
 
 # ---------------------------------------------------------------------------------------------------- runtime
 SOPS_IMAGE = containers(pod(NIGHTLY))["encrypt"]["image"]
-RCLONE_IMAGE = containers(pod(NIGHTLY))["upload"]["image"]
 HARDENED = ["--read-only", "--cap-drop", "ALL", "--security-opt", "no-new-privileges"]
 _B32 = "qpzry9x8gf2tvdw0s3jn54khce6mua7l"
 
@@ -350,6 +365,74 @@ def docker(*args, check=True, timeout=300, input=None):
     if check and r.returncode != 0:
         raise AssertionError(f"docker {' '.join(args[:3])}... exit {r.returncode}: {r.stdout}{r.stderr}")
     return r
+
+
+class EnforcingS3:
+    """A local S3 endpoint that answers the uploader key as versitygw does (the operator's live checks and probes,
+    2026-12-20): a PUT of an object is the only call allowed (a GET, HEAD, listing, delete, bucket call or tagged PUT
+    is 403); Content-MD5 is enforced (a wrong one is 400 BadDigest and stores nothing); `If-None-Match: *` on an
+    existing name is 412 PreconditionFailed and keeps the first body. It also REQUIRES both headers on every PUT, so
+    a client that stops sending either fails here. `corrupt` makes every digest check fail, as bytes changed on the
+    way would. Plain HTTP on 127.0.0.1; every request is recorded."""
+
+    def __init__(self):
+        self.objects, self.requests, self.corrupt = {}, [], False
+        outer = self
+
+        class Handler(http.server.BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def log_message(self, *args):
+                pass
+
+            def reply(self, code, err=None, etag=None):
+                body = (f'<?xml version="1.0" encoding="UTF-8"?><Error><Code>{err}</Code><Message>{err}</Message>'
+                        f'</Error>').encode() if err else b""
+                self.send_response(code)
+                if etag:
+                    self.send_header("ETag", f'"{etag}"')
+                if body:
+                    self.send_header("Content-Type", "application/xml")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def body(self):
+                n = int(self.headers.get("Content-Length") or 0)
+                return self.rfile.read(n) if n else b""
+
+            def deny(self):
+                self.body()
+                outer.requests.append((self.command, self.path, {k.lower(): v for k, v in self.headers.items()}))
+                self.reply(403, "AccessDenied")
+
+            do_GET = do_HEAD = do_DELETE = do_POST = deny
+
+            def do_PUT(self):
+                data = self.body()
+                h = {k.lower(): v for k, v in self.headers.items()}
+                outer.requests.append(("PUT", self.path, h))
+                url = urllib.parse.urlsplit(self.path)
+                bucket, _, key = url.path.lstrip("/").partition("/")
+                if not key or url.query not in ("", "x-id=PutObject") or "x-amz-tagging" in h:
+                    return self.reply(403, "AccessDenied")
+                md5 = hashlib.md5(data + (b"!" if outer.corrupt else b""))
+                if h.get("content-md5") != base64.b64encode(md5.digest()).decode():
+                    return self.reply(400, "BadDigest")
+                if h.get("if-none-match") != "*":
+                    return self.reply(400, "StandInRequiresIfNoneMatch")
+                if url.path in outer.objects:
+                    return self.reply(412, "PreconditionFailed")
+                outer.objects[url.path] = data
+                self.reply(200, etag=md5.hexdigest())
+
+        self.server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self.port = self.server.server_address[1]
+        threading.Thread(target=self.server.serve_forever, daemon=True).start()
+
+    def stop(self):
+        self.server.shutdown()
+        self.server.server_close()
 
 
 class Vault:
@@ -546,37 +629,60 @@ class Runtime(unittest.TestCase):
             self.assertEqual(r.returncode, 1, label)
             self.assertIn(reason, r.stdout, label)
 
+    def transit_fp(self, key_json, version):
+        w = self.workdir()
+        (w / "k.json").write_text(key_json)
+        return docker("run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}", *HARDENED,
+                      "-v", f"{w}:/work", "-v", f"{self.scripts}:/scripts:ro", "--entrypoint", "/bin/sh", SERVER_IMAGE,
+                      "-c", f'. /scripts/check.sh; transit_fp /work/k.json {version}', check=False)
+
+    def test_transit_fingerprint_is_the_latest_versions_own_public_key(self):
+        # the drill compares these; a fingerprint of nothing, or of another version's key, must never be produced
+        js = self.live.bao("read", "-format=json", "transit/keys/sign-a").stdout  # ecdsa-p256, rotated: versions 1, 2
+        lines = js.splitlines()
+        pk = [ln for ln in lines if '"public_key": "' in ln]
+        self.assertEqual(len(pk), 2)
+        for version, line in ((2, pk[1]), (1, pk[0])):
+            r = self.transit_fp(js, version)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            self.assertEqual(r.stdout.strip(), hashlib.sha256((line + "\n").encode()).hexdigest(), version)
+        without = "\n".join(ln for ln in lines if ln != pk[1]) + "\n"  # version 2 lost its public key
+        for label, doc_, version in (("no public key in the latest version", without, 2),
+                                     ("the latest version is not there", js, 3)):
+            r = self.transit_fp(doc_, version)
+            self.assertNotEqual(r.returncode, 0, label + ": " + r.stdout)
+            self.assertEqual(r.stdout.strip(), "", label)
+        # a symmetric key has no public key: its type stands in, and the latest version is compared beside it
+        if "transit-fp/" not in self.live.bao("secrets", "list").stdout:
+            self.live.bao("secrets", "enable", "-path=transit-fp", "transit")
+        self.live.bao("write", "-f", "transit-fp/keys/sym", "type=aes256-gcm96")
+        r = self.transit_fp(self.live.bao("read", "-format=json", "transit-fp/keys/sym").stdout, 1)
+        self.assertEqual((r.returncode, r.stdout.strip()), (0, "symmetric-aes256-gcm96"), r.stderr)
+        r = self.transit_fp(js.replace('"type": "ecdsa-p256"', '"type": "something-new"'), 2)
+        self.assertNotEqual(r.returncode, 0, "an unknown key type fails closed")
+
     # ------------------------------------------------------------------ encrypt.sh + upload.sh
     def encrypt(self, w, recipient):
         return run_script("none", containers(pod(NIGHTLY))["encrypt"], "encrypt.sh", w,
                           [(str(self.scripts), "/scripts")], [f"RECIPIENT={recipient}"])
 
-    # A stand-in for the write-only key: it logs every call and refuses anything but a copyto from the volume to the
-    # bucket with the key's three flags, so a List, a Get, a Head (--immutable) or a read-back fails the upload as
-    # the real key's 403 would. `fail` names a call (ciphertext | sidecar) that it fails as a refused PUT.
-    WRITE_ONLY = (
-        '#!/bin/sh\n'
-        'echo "$*" >> /log/calls\n'
-        'case "$1|$2|$3" in "copyto|/work/"*"|/dest/openbao-snapshots/"*) ;; *) echo "REFUSED: $1 $2 $3"; exit 1 ;; esac\n'
-        'for f in --s3-no-check-bucket --s3-no-head --no-check-dest; do\n'
-        '  case " $* " in *" $f "*) ;; *) echo "REFUSED: $f missing"; exit 1 ;; esac\n'
-        'done\n'
-        'case " $* " in *" --immutable "*) echo "REFUSED: --immutable HEADs the destination"; exit 1 ;; esac\n'
-        'case " $* " in *" --metadata"*|*" -M "*|*" --header"*|*agging*) echo "REFUSED: no metadata or tags"; exit 1 ;; esac\n'
-        'case "${FAIL:-}|$2" in ciphertext\\|*.sops|sidecar\\|*.sha256) echo "PUT refused"; exit 1 ;; esac\n'
-        'exec /usr/local/bin/rclone "$@"\n')
+    def upload(self, w, store):
+        """upload.sh under the manifest's own env and remote (obs:openbao-snapshots), pointed at `store`."""
+        return run_script("host", containers(pod(NIGHTLY))["upload"], "upload.sh", w, [(str(self.scripts), "/scripts")],
+                          [f"RCLONE_CONFIG_OBS_ENDPOINT=http://127.0.0.1:{store.port}", "RCLONE_CA_CERT=",
+                           "RCLONE_CONFIG_OBS_ACCESS_KEY_ID=stand-in", "RCLONE_CONFIG_OBS_SECRET_ACCESS_KEY=stand-in"])
 
-    def upload(self, w, dest, fail=""):
-        fake, log = self.workdir(), self.workdir()
-        (fake / "rclone").write_text(self.WRITE_ONLY)
-        (fake / "rclone").chmod(0o755)
-        r = run_script("none", containers(pod(NIGHTLY))["upload"], "upload.sh", w,
-                       [(str(self.scripts), "/scripts"), (str(fake), "/fake")],
-                       ["DEST=/dest/openbao-snapshots", "RCLONE_CA_CERT=", f"FAIL={fail}",
-                        "PATH=/fake:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"],
-                       rw_mounts=[(str(dest), "/dest"), (str(log), "/log")])
-        calls = (log / "calls").read_text().splitlines() if (log / "calls").exists() else []
-        return r, calls
+    def store(self):
+        st = EnforcingS3()
+        self.addCleanup(st.stop)
+        return st
+
+    def encrypted(self, stamp="20261220T003002Z"):
+        w = self.workdir()
+        (w / "openbao.snap").write_bytes(self.snapshot_bytes())
+        (w / "stamp").write_text(stamp + "\n")
+        self.assertEqual(self.encrypt(w, age_keypair()[1]).returncode, 0)
+        return w, (w / "name").read_text().strip()
 
     def decrypt(self, w, name, identity):
         idf = w / "id.txt"
@@ -614,24 +720,27 @@ class Runtime(unittest.TestCase):
         self.assertEqual(ok.stdout, plain)
         self.assertNotEqual(self.decrypt(w, name, other_identity).returncode, 0, "another identity must not decrypt")
 
-        dest = self.workdir()
+        st = self.store()
         cipher = (w / name).read_bytes()
         sha = (w / f"{name}.sha256").read_bytes()
-        r, calls = self.upload(w, dest)
+        r = self.upload(w, st)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        # two PUTs, the ciphertext first, and nothing else: no listing, no HEAD, no read-back
-        self.assertEqual([c.split()[:3] for c in calls],
-                         [["copyto", f"/work/{name}", f"/dest/openbao-snapshots/{name}"],
-                          ["copyto", f"/work/{name}.sha256", f"/dest/openbao-snapshots/{name}.sha256"]])
-        self.assertEqual((dest / "openbao-snapshots" / name).read_bytes(), cipher)
-        self.assertEqual((dest / "openbao-snapshots" / f"{name}.sha256").read_bytes(), sha)
-        # the log carries both local digests (the operator's comparison point) and says the store is not read
+        # two PUTs, the ciphertext first, each with its Content-MD5 and If-None-Match: *, and nothing else: no
+        # bucket check, no HEAD, no listing, no read-back, no tags
+        self.assertEqual([(m, urllib.parse.urlsplit(p).path) for m, p, _ in st.requests],
+                         [("PUT", f"/openbao-snapshots/{name}"), ("PUT", f"/openbao-snapshots/{name}.sha256")])
+        for (_, _, h), body in zip(st.requests, (cipher, sha)):
+            self.assertEqual(h["content-md5"], base64.b64encode(hashlib.md5(body).digest()).decode())
+            self.assertEqual(h["if-none-match"], "*")
+            self.assertNotIn("x-amz-tagging", h)
+        self.assertEqual(st.objects, {f"/openbao-snapshots/{name}": cipher, f"/openbao-snapshots/{name}.sha256": sha})
+        # the log carries both local digests (the operator's comparison point)
         self.assertIn(f"uploaded {name} ({len(cipher)} bytes, plaintext sha256 {sums[name[:-5]]}, "
                       f"ciphertext sha256 {sums[name]}) and {name}.sha256", r.stdout)
         self.assertEqual(sorted(p.name for p in w.iterdir()), ["name", "stamp"], "the volume is emptied after upload")
 
     def test_each_run_gets_its_own_name(self):
-        # the key can replace an object whose name it knows, so a name is never reused, even within one second
+        # two runs never ask for the same name, even within one second (If-None-Match would refuse the second: 412)
         names = []
         for _ in range(2):
             w = self.workdir()
@@ -662,18 +771,33 @@ class Runtime(unittest.TestCase):
         self.assertIn("FAIL the envelope's recipients are not exactly the pinned one", r.stdout)
         self.assertEqual(sorted(p.name for p in w.iterdir()), ["stamp"], "neither the plaintext nor the envelope stays")
 
-    def test_a_refused_ciphertext_put_publishes_no_sidecar(self):
-        # the sidecar is the completion marker: a ciphertext PUT that fails leaves none, and the Job fails
-        w = self.workdir()
-        (w / "openbao.snap").write_bytes(self.snapshot_bytes())
-        (w / "stamp").write_text("20261220T003002Z\n")
-        self.assertEqual(self.encrypt(w, age_keypair()[1]).returncode, 0)
-        dest = self.workdir()
-        r, calls = self.upload(w, dest, fail="ciphertext")
+    def test_a_bad_digest_fails_the_job_and_publishes_no_sidecar(self):
+        # bytes changed on the way: the store refuses the ciphertext with 400 BadDigest and keeps nothing; the Job
+        # fails (OpenBaoSnapshotFailed) and the sidecar, the completion marker, is never sent
+        w, name = self.encrypted()
+        st = self.store()
+        st.corrupt = True
+        r = self.upload(w, st)
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn("PUT refused", r.stdout)  # refused as a PUT, not for a missing flag
-        self.assertEqual(len(calls), 1, calls)
-        self.assertFalse(list(dest.rglob("*.sha256")), "the marker must not be published")
+        self.assertIn("BadDigest", r.stdout + r.stderr)
+        self.assertEqual(st.objects, {})
+        self.assertEqual({urllib.parse.urlsplit(p).path for _, p, _ in st.requests}, {f"/openbao-snapshots/{name}"})
+
+    def test_a_replayed_name_gets_412_and_replaces_nothing(self):
+        # a replay or a name collision: If-None-Match: * makes the store keep the first body, and the Job fails
+        w, name = self.encrypted()
+        st = self.store()
+        first = (w / name).read_bytes()
+        self.assertEqual(self.upload(w, st).returncode, 0)
+        sidecar = st.objects[f"/openbao-snapshots/{name}.sha256"]
+        # other bytes under the same name, with a sidecar that matches them, so upload.sh's own check passes
+        other = b'{"other": "ciphertext"}\n'
+        (w / name).write_bytes(other)
+        (w / f"{name}.sha256").write_text(f"{'0' * 64}  {name[:-5]}\n{hashlib.sha256(other).hexdigest()}  {name}\n")
+        r = self.upload(w, st)
+        self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("PreconditionFailed", r.stdout + r.stderr)
+        self.assertEqual(st.objects, {f"/openbao-snapshots/{name}": first, f"/openbao-snapshots/{name}.sha256": sidecar})
 
     def test_upload_refuses_while_the_plaintext_is_present(self):
         w = self.workdir()
@@ -682,10 +806,11 @@ class Runtime(unittest.TestCase):
         (w / name).write_text("{}")
         (w / f"{name}.sha256").write_text("x")
         (w / "openbao.snap").write_bytes(b"x")
-        r, calls = self.upload(w, self.workdir())
+        st = self.store()
+        r = self.upload(w, st)
         self.assertEqual(r.returncode, 1)
         self.assertIn("FAIL the plaintext snapshot is still in the volume", r.stdout)
-        self.assertEqual(calls, [])
+        self.assertEqual(st.requests, [])
 
     # ------------------------------------------------------------------ drill.sh: the restore -force proof
     def drill(self, unseal_key=None, cluster_id=None, token=None):
@@ -823,12 +948,13 @@ class OffsiteVerifier(unittest.TestCase):
         new = self.put(src, 10 * 60)
         r, calls = self.verify(src, dst, fake=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertEqual(self.offsite(dst), sorted([old, f"{old}.sha256", new, f"{new}.sha256"]))
+        self.assertEqual(self.offsite(dst), sorted([old, f"{old}.sha256", f"{old}.verified",
+                                                    new, f"{new}.sha256", f"{new}.verified"]))
         self.assertNotIn(new, "".join(p.name for p in dst.rglob("*")), "the destination holds only crypt names")
-        # per pair: download both, then (after the local digest check) the ciphertext, the sidecar, the cryptcheck
-        verbs = [(c.split()[0], c.split()[1].split("/")[-1].split(":")[0], c.split()[2]) for c in calls]
-        self.assertEqual([v[0] for v in verbs], ["lsf", "lsf"] + ["copyto"] * 4 + ["cryptcheck"]
-                         + ["copyto"] * 4 + ["cryptcheck"])
+        # per pair: download both, then (after the local digest check) the ciphertext, the sidecar, the cryptcheck,
+        # and the marker last
+        self.assertEqual([c.split()[0] for c in calls], ["lsf", "lsf"] + (["copyto"] * 4 + ["cryptcheck", "copyto"]) * 2)
+        self.assertEqual(calls[7].split()[1:3], [f"/tmp/verify/{old}.verified", f"tcrypt:openbao-snapshots/{old}.verified"])
         self.assertEqual(calls[2].split()[1:3], [f"/src/openbao-snapshots/{old}", f"/tmp/verify/{old}"])
         self.assertEqual(calls[4].split()[1:3], [f"/tmp/verify/{old}", f"tcrypt:openbao-snapshots/{old}"])
         self.assertIn("--immutable", calls[4].split())
@@ -842,20 +968,33 @@ class OffsiteVerifier(unittest.TestCase):
     def test_a_digest_mismatch_fails_before_anything_reaches_the_destination(self):
         src, dst = self.bucket(), self.box()
         good = self.put(src, 10 * 60)
-        bad = self.put(src, 86400 + 600, corrupt=True)
+        bad = self.put(src, 2 * 3600, corrupt=True)
         r, calls = self.verify(src, dst, fake=True)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn(f"MISMATCH {bad}", r.stdout)
-        self.assertEqual(self.offsite(dst), [good, f"{good}.sha256"])  # the good pair still goes
+        self.assertIn(f"MISMATCH {bad}: the ciphertext's sha256 is not its sidecar's; nothing copied", r.stdout)
+        self.assertEqual(self.offsite(dst), [good, f"{good}.sha256", f"{good}.verified"])  # the good pair still goes
         self.assertFalse([c for c in calls if f"tcrypt:openbao-snapshots/{bad}" in c], calls)
+
+    def test_an_older_mismatch_is_logged_but_does_not_keep_the_verifier_red(self):
+        # only the admin key could delete it: failing on it every night would hide every later good night
+        src, dst = self.bucket(), self.box()
+        bad = self.put(src, 2 * 86400, corrupt=True)
+        good = self.put(src, 10 * 60)
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"MISMATCH {bad} (older than", r.stdout)
+        self.assertIn("older mismatches 1", r.stdout)
+        self.assertEqual(self.offsite(dst), [good, f"{good}.sha256", f"{good}.verified"])
 
     def test_no_pair_from_tonight_fails(self):
         src, dst = self.bucket(), self.box()
         last = self.put(src, 86400 + 600)  # yesterday's 00:30Z: tonight's never came
+        ahead = self.put(src, -2 * 86400)  # a complete pair stamped in the future must not stand in for it
         r, _ = self.verify(src, dst)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("FAIL no complete snapshot newer than", r.stdout)
-        self.assertEqual(self.offsite(dst), [last, f"{last}.sha256"])  # what there is still goes off-site
+        self.assertIn(f"future: {ahead}", r.stdout)
+        self.assertEqual(self.offsite(dst), [last, f"{last}.sha256", f"{last}.verified"])  # what there is still goes
         r, _ = self.verify(self.bucket(), self.box())
         self.assertEqual(r.returncode, 1, "an empty bucket: " + r.stdout + r.stderr)
 
@@ -873,7 +1012,7 @@ class OffsiteVerifier(unittest.TestCase):
         r, _ = self.verify(src, dst)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"in progress: {busy}", r.stdout)
-        self.assertEqual(self.offsite(dst), [done, f"{done}.sha256"])
+        self.assertEqual(self.offsite(dst), [done, f"{done}.sha256", f"{done}.verified"])
 
     def test_older_orphans_and_foreign_objects_are_counted_not_copied_and_do_not_fail(self):
         src, dst = self.bucket(), self.box()
@@ -886,7 +1025,7 @@ class OffsiteVerifier(unittest.TestCase):
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("orphans 2 (left in place: only the admin key deletes)", r.stdout)
         self.assertIn("foreign 1", r.stdout)
-        self.assertEqual(self.offsite(dst), [good, f"{good}.sha256"])
+        self.assertEqual(self.offsite(dst), [good, f"{good}.sha256", f"{good}.verified"])
         self.assertNotIn(orphan, r.stdout.replace(f"orphan: {orphan}", ""))
 
     def test_a_failed_listing_copy_or_check_fails_the_run(self):
@@ -898,9 +1037,20 @@ class OffsiteVerifier(unittest.TestCase):
         r, _ = self.verify(src, self.box(), dst_ro=True)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("FAIL copy", r.stdout)
-        r, _ = self.verify(src, self.box(), env=["FAIL=cryptcheck"], fake=True)
-        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
-        self.assertIn("FAIL cryptcheck", r.stdout)
+    def test_a_failed_cryptcheck_is_checked_again_until_it_passes(self):
+        # both copies land, then the check fails: the pair has no marker, so the Job's retry and every later run check
+        # it again (and fail) instead of skipping it by its names; once a check passes the marker lands
+        src, dst = self.bucket(), self.box()
+        name = self.put(src, 10 * 60)
+        for attempt in (1, 2):
+            r, calls = self.verify(src, dst, env=["FAIL=cryptcheck"], fake=True)
+            self.assertEqual(r.returncode, 1, f"attempt {attempt}: {r.stdout}{r.stderr}")
+            self.assertIn(f"FAIL cryptcheck {name}", r.stdout)
+            self.assertIn("cryptcheck", [c.split()[0] for c in calls])
+            self.assertEqual(self.offsite(dst), [name, f"{name}.sha256"], "no marker without a passed check")
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.offsite(dst), [name, f"{name}.sha256", f"{name}.verified"])
 
 if __name__ == "__main__":
     unittest.main()
