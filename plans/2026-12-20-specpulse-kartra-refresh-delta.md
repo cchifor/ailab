@@ -383,7 +383,8 @@ Verdict: **APPROVE WITH FIXES**: six fixes and three notes. All were addressed i
 
 ### Tests
 
-- `test_quiet.py` (new) runs `quiet()`, `cmd_gate` and `cmd_expect` on synthetic databases: 36 cases.
+- `test_quiet.py` (new) runs `quiet()`, `cmd_gate`, `cmd_expect`, `require_queue`, `require_paused` and `target_state`
+  on synthetic databases: 53 cases.
   - **`quiet()` passes** the pinned set with terminal history (kept 1349), and no open job at all (kept 0).
   - **`quiet()` refuses:**
     - one job more or fewer, the same total split 1238/111, a job of run 33, run 31's share alone, or a pinned job
@@ -394,11 +395,22 @@ Verdict: **APPROVE WITH FIXES**: six fixes and three notes. All were addressed i
       validation call, an agent call in flight, a held reservation, or an unfinished Quality job.
   - **The gate's message** gives the accepted count (1349, or 0), and the gate refuses a partial queue.
   - **`expect` passes** runs 1 to 32 with the pinned queue (live and file).
-  - **`expect` refuses** runs 1 to 33, runs 1 to 31, 32 runs with a gap, a drained queue, and a queue one job short.
+  - **`expect` refuses:**
+    - runs 1 to 33, runs 1 to 31, or 32 runs with a gap;
+    - a drained queue, or a queue one job short;
+    - the queue beside an attempted queued, reserved or NULL-state job.
+
+    Its refusal gives the counts by run, the open count and the runs.
+  - **`require_queue`** is `expect`'s queue check, which `postcheck` runs in its own read transaction. It refuses a job
+    short, an extra open job, and a run that took one.
+  - **`require_paused`** passes only `''`. It refuses `'0 4 * * 0'`, `None` and `' '`.
+  - **`target_state`**, on a minimal offline workspace, passes with `''` and refuses `'0 4 * * 0'`.
+  - The calls are wired: `target_state` calls `require_paused`, `cmd_postcheck` calls both checks, and `cmd_expect`
+    calls `require_queue`.
 - `test_scan.py`, `test_inflation.py` and `test_transfer.sh` pass with the new pin (python 3.12, in a container).
-- Read-only in the standalone pod at 20:32:44Z, with this `clone.py`:
+- Read-only in the standalone pod at 20:38:14Z, with this `clone.py`:
   - `gate live` printed "GATE live QUIET (historical lost agent calls: 0; queued jobs kept as pinned: 1349)";
-  - `expect live` printed "EXPECT live OK: runs 1 to 32, the pinned queue (1349 jobs)";
+  - `expect live` printed "EXPECT live OK: runs 1 to 32, the pinned queue (1349 jobs), no other open job";
   - `migcheck`: 30, an exact match with the image.
 - Workstation results are indications only, given its memory defect.
 

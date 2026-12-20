@@ -277,19 +277,36 @@ def cmd_gate(db, mode):
     print(f"GATE {mode} QUIET (historical lost agent calls: {lost}; queued jobs kept as pinned: {p.kept})")
 
 
+def require_queue(c):
+    """In the caller's read transaction: the open jobs are exactly the pinned queue (QUEUED_OK), no more, no fewer.
+    The refusal gives the counts and the runs, so "a run started" reads differently from "the copy differs"."""
+    got = dict(c.execute(QUEUED_SQL).fetchall())
+    open_jobs = c.execute(OPEN_JOBS_SQL).fetchone()[0]
+    if got != QUEUED_OK or open_jobs != sum(QUEUED_OK.values()):
+        runs, last = c.execute("select count(*), max(id) from runs").fetchone()
+        refuse(f"the open jobs are not exactly the pinned queue: eligible queued by run "
+               f"{sorted(got.items(), key=str)}, open {open_jobs}, runs {runs} (the last {last})")
+
+
+def require_paused(cron):
+    """The carried schedule must be paused: exactly the empty cron, as the owner's 12-18 pause saved it."""
+    cron == "" or refuse("the workspace's schedule is not paused (empty cron): the copied queue would wait for an "
+                         "unattended run")
+
+
 def cmd_expect(db, mode):
-    """Run 32's state, as the owner chose (20:12Z): runs 1 to RUN_LAST exactly, and the whole pinned queue. mode live:
-    the source in place; mode file: a finished copy (immutable). One read transaction."""
+    """Run 32's state, as the owner chose (20:12Z): runs 1 to RUN_LAST exactly, and the whole pinned queue with no other
+    open job. mode live: the source in place; mode file: a finished copy (immutable). One read transaction."""
     c = ro(db, immutable=(mode == "file"))
     c.execute("begin")
     try:
         ids = [r[0] for r in c.execute("select id from runs order by id")]
         ids == list(range(1, RUN_LAST + 1)) or refuse(f"runs are not exactly 1 to {RUN_LAST}: {len(ids)}, the last "
                                                       f"{ids[-1] if ids else None}")
-        dict(c.execute(QUEUED_SQL).fetchall()) == QUEUED_OK or refuse("the queued jobs are not exactly the pinned set")
+        require_queue(c)
     finally:
         c.execute("commit")
-    print(f"EXPECT {mode} OK: runs 1 to {RUN_LAST}, the pinned queue ({sum(QUEUED_OK.values())} jobs)")
+    print(f"EXPECT {mode} OK: runs 1 to {RUN_LAST}, the pinned queue ({sum(QUEUED_OK.values())} jobs), no other open job")
 
 
 def cmd_migcheck(db):
@@ -629,8 +646,7 @@ def target_state(ready, founder, live=False):
     all(f in op for f in OPERATIONAL_CARRY) or refuse("workspace operational fields")
     carry["operational"] = {f: op[f] for f in OPERATIONAL_CARRY}
     # 2026-12-20: the copied queue (QUEUED_OK) waits for a run someone starts, so the carried schedule must be paused
-    op["schedule_cron"] == "" or refuse("the workspace's schedule is not paused (empty cron): the copied queue would wait "
-                                        "for an unattended run")
+    require_paused(op["schedule_cron"])
     out = cols, rows, hashlib.sha256(repr(rows).encode()).hexdigest(), (g[0] if g else 0), \
         t.execute("pragma page_size").fetchone()[0], schema(t), carry
     t.execute("commit")
@@ -1336,15 +1352,14 @@ def cmd_postcheck(stage, started):
     diff and refuse(f"counts differ {diff}")
     got["users"] >= m["users"] or refuse("users lost")
     (got["run_lease"], got["seat_parks"]) == (0, 0) or refuse("lease/parks")
-    # 2026-12-20: the copied queue arrived as pinned, nothing has taken it, and no other job is open
-    dict(c.execute(QUEUED_SQL).fetchall()) == QUEUED_OK or refuse("the installed queue is not the pinned set")
-    c.execute(OPEN_JOBS_SQL).fetchone()[0] == sum(QUEUED_OK.values()) or refuse("open jobs beside the pinned queue")
+    # 2026-12-20: the copied queue arrived as pinned, nothing has taken it, and no other job is open (this transaction)
+    require_queue(c)
     sorted(r[0] for r in c.execute("select name from secrets")) == m["secrets"] or refuse("secrets are not the carried ones")
     ready, founder = registry_members()
     r = c.execute("select role from users where username = ?", (founder,)).fetchone()
     (r is not None and r[0] == "admin") or refuse("founder row")
     cron = m["operational"]["schedule_cron"]
-    cron == "" or refuse("the carried schedule is not paused")
+    require_paused(cron)
     st = c.execute("select cron, since from scheduler_state where id = 1").fetchone()
     (st is not None and st[0] == cron) or refuse("scheduler has not recorded the carried schedule")
     datetime.fromisoformat(st[1]) >= datetime.fromisoformat(started.replace("Z", "+00:00")) or refuse("scheduler state older than this pod")

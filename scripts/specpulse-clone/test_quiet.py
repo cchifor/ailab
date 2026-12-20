@@ -3,7 +3,9 @@
 whole pinned queue. Run in a python:3.12 container: python -I test_quiet.py <dir of clone.py>."""
 import contextlib
 import importlib.util
+import inspect
 import io
+import json
 import os
 import sqlite3
 import sys
@@ -92,18 +94,19 @@ cases = [  # (name, jobs, passes, kept)
 for name, jobs, ok, kept in cases:
     p = clone.quiet(clone.ro(db(jobs)), integrity=True)
     check((not p) == ok and p.kept == kept, name, f"{list(p) or 'quiet'} kept {p.kept}")
-# the other open states still refuse beside the pinned set
-for name, extra in (("a running run", "update runs set status = 'running' where id = 32;"),
-                    ("a lease row", "insert into run_lease values (1);"),
-                    ("a pending run request", "insert into run_requests values ('pending');"),
-                    ("a started schedule fire", "insert into schedule_fires values ('started');"),
-                    ("an unsettled validation call", "insert into validation_calls values (0);"),
-                    ("an agent call in flight", "insert into agent_calls values ('sent', null);"),
-                    ("a held token reservation", "insert into token_spend values ('held');")):
-    p = clone.quiet(clone.ro(db(pinned(), extra=extra)), integrity=False)
-    check(bool(p), name + " beside the pinned set", list(p))
-p = clone.quiet(clone.ro(db(pinned(), quality=[("queued", 0)])), integrity=False)
-check(bool(p), "an unfinished Quality job beside the pinned set", list(p))
+# the other open states still refuse beside the pinned set: exactly one problem, the expected one, the set accepted
+for name, extra, quality, word in (
+        ("a running run", "update runs set status = 'running' where id = 32;", (), "running runs"),
+        ("a lease row", "insert into run_lease values (1);", (), "lease rows"),
+        ("a pending run request", "insert into run_requests values ('pending');", (), "run_requests"),
+        ("a started schedule fire", "insert into schedule_fires values ('started');", (), "schedule_fires"),
+        ("an unsettled validation call", "insert into validation_calls values (0);", (), "unsettled validation calls"),
+        ("an agent call in flight", "insert into agent_calls values ('sent', null);", (), "agent calls in flight"),
+        ("a held token reservation", "insert into token_spend values ('held');", (), "token reservations"),
+        ("an unfinished Quality job", None, [("queued", 0)], "unfinished quality jobs")):
+    p = clone.quiet(clone.ro(db(pinned(), quality=quality, extra=extra)), integrity=False)
+    check(len(p) == 1 and p[0].startswith(word) and p.kept == KEPT, name + " beside the pinned set",
+          f"{list(p)} kept {p.kept}")
 
 
 def run(fn, *args):
@@ -133,7 +136,12 @@ for name, path, ok in (("runs 1-32 and the pinned queue", db(pinned() + done), T
                        ("runs 1-33, queue intact", db(pinned(), runs=33), False),
                        ("runs 1-31", db(pinned(), runs=31), False),
                        ("runs 1-32, the queue drained", db(done), False),
-                       ("runs 1-32, one job short", db(pinned()[1:]), False)):
+                       ("runs 1-32, one job short", db(pinned()[1:]), False),
+                       ("runs 1-32, the queue plus an attempted queued job",
+                        db(pinned() + [("queued", 32, None, 1, None, None)]), False),
+                       ("runs 1-32, the queue plus a reserved job", db(pinned() + [("reserved", 32, 32, 1, 1, 0.1)]), False),
+                       ("runs 1-32, the queue plus a NULL-state job", db(pinned() + [(None, 32, None, 0, None, None)]),
+                        False)):
     mode = "file" if "(file)" in name else "live"
     code, out = run(clone.cmd_expect, path, mode)
     check((code == 0) == ok, "expect: " + name, out)
@@ -144,5 +152,67 @@ c.commit()
 c.close()
 code, out = run(clone.cmd_expect, os.path.join(ROOT, f"q{n}.db"), "live")
 check(code == 2, "expect: 32 runs with a gap (7 missing, 33 present)", out)
+# the refusal names the counts and the runs (a run on the site reads differently from a wrong copy)
+code, out = run(clone.cmd_expect, db(pinned()[1:]), "live")
+check(code == 2 and "[(31, 1236), (32, 112)]" in out and "open 1348" in out and "runs 32" in out,
+      "expect: the refusal gives the counts", out)
+
+# require_queue, as postcheck runs it inside its own read transaction
+for name, jobs, runs, ok in (("the pinned queue", pinned() + done, 32, True),
+                             ("one job short", pinned()[1:], 32, False),
+                             ("an extra open job", pinned() + [("deferred", 32, 32, 1, None, None)], 32, False),
+                             ("a run started on the site and took one", pinned()[1:] + [("sent", 31, 33, 1, 1, 0.1)], 33,
+                              False)):
+    c = clone.ro(db(jobs, runs=runs))
+    c.execute("begin")
+    code, out = run(clone.require_queue, c)
+    c.execute("commit")
+    check((code == 0) == ok, "require_queue: " + name, out or "ok")
+
+# require_paused: only the exact empty cron passes
+for cron, ok in (("", True), ("0 4 * * 0", False), (None, False), (" ", False)):
+    code, out = run(clone.require_paused, cron)
+    check((code == 0) == ok, f"require_paused({cron!r})", out or "ok")
+
+# target_state on a minimal offline workspace: a paused schedule passes, the weekly one refuses
+WSD = os.path.join(ROOT, "data", "workspaces", clone.REALM)
+
+
+def workspace(cron):
+    os.makedirs(WSD, exist_ok=True)
+    p = os.path.join(WSD, "app.db")
+    os.path.exists(p) and os.remove(p)
+    c = sqlite3.connect(p)
+    c.executescript("""
+        create table schema_migrations (name text);
+        create table workspace_setup (id integer); create table workspace_connections (id integer);
+        create table model_accounts (id integer); create table pending_route_removals (id integer);
+        create table api_budget (limit_cents integer); create table token_budget (ceiling integer);
+        create table users (id integer primary key, username text, password_hash blob, role text);
+        create table secret_generation (id integer primary key, n integer);
+        create table secrets (name text primary key); create table model_plugins (name text primary key);
+        create table page_access (page text primary key, level text);
+        create table settings (class text primary key, json text, updated_at text);
+    """)
+    c.executemany("insert into schema_migrations values (?)", [(m,) for m in MIGS])
+    c.execute("insert into users (username, password_hash, role) values ('oidc-founder', x'', 'admin')")
+    c.execute("insert into secret_generation values (1, 3)")
+    c.execute("insert into settings values ('judgement', '{}', 'now')")
+    c.execute("insert into settings values ('operational', ?, 'now')",
+              (json.dumps({"schedule_cron": cron, "contributors_visibility": "all"}),))
+    c.commit()
+    c.close()
+
+
+for cron, ok in (("", True), ("0 4 * * 0", False)):
+    workspace(cron)
+    code, out = run(clone.target_state, {"oidc-founder"}, "oidc-founder")
+    check((code == 0) == ok and (ok or "not paused" in out), f"target_state with cron {cron!r}", out or "ok")
+
+# the wiring: precheck, sanitize and install reach require_paused through target_state; postcheck calls both checks
+src = {f: inspect.getsource(getattr(clone, f)) for f in ("target_state", "cmd_postcheck", "cmd_expect")}
+for f, calls in (("target_state", ("require_paused(",)), ("cmd_postcheck", ("require_queue(c)", "require_paused(cron)")),
+                 ("cmd_expect", ("require_queue(c)",))):
+    check(all(x in src[f] for x in calls), f"{f} calls {', '.join(calls)}", "source")
 print("ALL PASS" if not fails else f"{fails} FAILED")
 sys.exit(1 if fails else 0)
