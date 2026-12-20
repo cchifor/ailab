@@ -452,7 +452,10 @@ class GiteaOwnerOpTest(unittest.TestCase):
                 r = self.run_script(ops, *args, execute=False)
                 self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
                 self.assertIn(f"{len(lines)} call(s)", r.stdout)
-                self.assertIn(f"{name}-<utc>-<random>, scopes write:repository", r.stdout)
+                # The whole scope list, not a prefix of it: an added scope must fail the test.
+                head = [l for l in r.stdout.splitlines() if f"{name}-<utc>-<random>, scopes " in l]
+                self.assertEqual(len(head), 1, r.stdout)
+                self.assertTrue(head[0].endswith(f"{name}-<utc>-<random>, scopes write:repository"), head[0])
                 plan = [m.group(1) for l in r.stdout.splitlines()
                         for m in [re.match(r"\[[^]]*\]\s+(\d+\. .*)$", l)] if m]
                 self.assertEqual(plan, lines)
