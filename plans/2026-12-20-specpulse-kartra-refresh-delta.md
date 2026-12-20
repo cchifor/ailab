@@ -198,9 +198,10 @@ when short.
   - a prior backup with the replaced account key passes, and so does one whose account is gone since;
   - a prior backup identical to the snapshot, or differing only in another secret, refuses;
   - the old key in the snapshot's history is found only with the prior backup;
-  - a short stored secret refuses in either database. `runs-compare.py` passes runs 1 to 32 and fails a gap
-  (1 to 31 and 33) and a `LAST` below 32, on synthetic files. Workstation results are indications only, given its
-  memory defect.
+  - a short stored secret refuses in either database.
+- `runs-compare.py` passes runs 1 to 32 and fails a gap (1 to 31 and 33), a `LAST` below 32, and a `LAST` above the
+  run count, on synthetic files.
+- Workstation results are indications only, given its memory defect.
 - The synthetic rehearsal of 12-18 lived in scratch space and is not repeated.
 
 ## Risks left
