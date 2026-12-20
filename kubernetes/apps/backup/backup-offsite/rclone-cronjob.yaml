@@ -3,9 +3,6 @@
 # (01:00) have finished, so it never mirrors a half-written/half-pruned repo. Drive is the best-effort
 # DR tail, NOT a restore-critical path (see ADR 0010). The talos secrets bundle is NOT synced here — it
 # already lives off-site SOPS-encrypted in git (kubernetes/infra/talos-secrets-bundle.sops.yaml).
-# A third leg COPIES the nightly OpenBao raft snapshots (bucket openbao-snapshots, security/openbao/raft-snapshot.yaml):
-# `rclone copy --immutable`, never sync, so nothing is ever deleted or replaced at either end, with its own read-only,
-# bucket-scoped key (Secret openbao-snapshots-reader), never the garage remotes' keys.
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -94,27 +91,6 @@ spec:
                     fi
                     rclone sync "$src" "$dst" $FLAGS
                   }
-                  # The OpenBao snapshots: COPY, never sync (a snapshot is never deleted, here or at the source), and
-                  # --immutable (an object already off-site is never replaced). First, because it is small and the velero
-                  # leg can run for hours. The source key is read from the mounted Secret FILES into this one command's
-                  # environment, never into the config file on disk. An absent Secret fails this leg only (the volume is
-                  # optional), and the run's exit status, so BackupOffsiteSyncStale reports it.
-                  openbao_leg() {
-                    echo "=== copy obsrc:openbao-snapshots -> gdrive-crypt:openbao-snapshots (immutable, no deletes) ==="
-                    k=/etc/openbao-snapshots-reader
-                    [ -s "$k/access_key_id" ] && [ -s "$k/secret_access_key" ] || { echo "FATAL: Secret openbao-snapshots-reader is not mounted"; return 1; }
-                    # TLS to versitygw verifies against the combined bundle exported above (system CAs + the versitygw CA), as
-                    # for the other legs. Not `--ca-cert <versitygw ca.pem>`: that REPLACES the pool and breaks Google Drive.
-                    [ -s "${RCLONE_CA_CERT:-}" ] || { echo "FATAL: no CA bundle in RCLONE_CA_CERT"; return 1; }
-                    RCLONE_CONFIG_OBSRC_TYPE=s3 RCLONE_CONFIG_OBSRC_PROVIDER=Other RCLONE_CONFIG_OBSRC_REGION=us-east-1 \
-                    RCLONE_CONFIG_OBSRC_ENDPOINT=https://192.168.1.225:7070 RCLONE_CONFIG_OBSRC_FORCE_PATH_STYLE=true \
-                    RCLONE_CONFIG_OBSRC_ACCESS_KEY_ID="$(cat "$k/access_key_id")" \
-                    RCLONE_CONFIG_OBSRC_SECRET_ACCESS_KEY="$(cat "$k/secret_access_key")" \
-                      rclone copy obsrc:openbao-snapshots gdrive-crypt:openbao-snapshots --immutable --fast-list \
-                        --transfers 2 --checkers 4 --tpslimit 4 --drive-stop-on-upload-limit --drive-use-trash=false \
-                        --retries 3 --low-level-retries 10 --stats-one-line -v
-                  }
-                  openbao_leg || RC=1
                   # Floors are roughly 10% of each bucket's steady-state size: low enough that ordinary
                   # shrinkage never trips them, high enough that an empty or unreachable source always does.
                   sync_leg garage-velero:velero gdrive-crypt:velero 5000000000 || RC=1
@@ -128,7 +104,6 @@ spec:
               volumeMounts:
                 - { name: config, mountPath: /config, readOnly: true }
                 - { name: versitygw-ca, mountPath: /etc/ssl/versitygw, readOnly: true }
-                - { name: openbao-snapshots-reader, mountPath: /etc/openbao-snapshots-reader, readOnly: true }
                 - { name: cache, mountPath: /tmp }
               securityContext:
                 allowPrivilegeEscalation: false
@@ -144,10 +119,5 @@ spec:
             - name: versitygw-ca
               configMap:
                 name: versitygw-ca
-            - name: openbao-snapshots-reader # bucket-scoped, read-only key (List + Get on openbao-snapshots), as FILES
-              secret:
-                secretName: openbao-snapshots-reader
-                optional: true # absent: the openbao leg fails, the other two still run
-                items: [{ key: access_key_id, path: access_key_id }, { key: secret_access_key, path: secret_access_key }]
             - name: cache
               emptyDir: {}

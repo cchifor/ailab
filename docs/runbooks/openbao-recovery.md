@@ -338,24 +338,54 @@ CronJob `openbao-snapshot` (`security/openbao/raft-snapshot.yaml`, ADR 0010 "Ope
 00:30Z. It logs in as k8s-auth role `openbao-snapshot` (`read` on `sys/storage/raft/snapshot` only, a 5-minute batch
 token; `raft-snapshot-provision-job.yaml`), checks the tar (exactly `meta.json`, `state.bin`, `SHA256SUMS`,
 `SHA256SUMS.sealed`; the sums verify), encrypts it with sops to the owner's escrow recipient
-(`scripts/escrow/recipient.txt`), and uploads two objects to bucket `openbao-snapshots` on versitygw with an
-upload-only key (Secret `openbao-snapshots-uploader`):
-- `openbao-<UTC>.snap.sops`: a sops JSON envelope (`--input-type binary`) whose one recipient is the escrow's;
-- `openbao-<UTC>.snap.sops.sha256`: the plaintext's and the ciphertext's sha256, in `sha256sum -c` form, uploaded
-  last (no `.sha256`, no complete snapshot).
+(`scripts/escrow/recipient.txt`), and uploads two objects to bucket `openbao-snapshots` on versitygw:
+- `openbao-<UTC>-<hex>.snap.sops`: a sops JSON envelope (`--input-type binary`) whose one recipient is the escrow's;
+- `openbao-<UTC>-<hex>.snap.sops.sha256`: the sidecar, the plaintext's and the ciphertext's sha256 in `sha256sum -c`
+  form, uploaded last (no sidecar, no complete snapshot).
 
-It never replaces an object and reads the ciphertext back. The 04:00Z `rclone-offsite` run copies the bucket to
-`gdrive-crypt:openbao-snapshots` (`copy --immutable`, read-only key `openbao-snapshots-reader`). **Nothing deletes a
-snapshot**, at either end: about 1 MB a night. Pruning, if ever, is a manual act with the gateway admin key.
-`OpenBaoSnapshotStale` (no success in 26h, or never) and `OpenBaoSnapshotFailed` (a run failed after the last
-success) watch it. The nightly snapshots never carry the unseal key (ADR 0021 §5, tier 0).
+**The uploader cannot read.** Its key (Secret `openbao-snapshots-uploader`) may PutObject and AbortMultipartUpload
+only: no List, GET or HEAD. So it makes two PUTs (`rclone copyto --s3-no-check-bucket --s3-no-head --no-check-dest`),
+succeeds when both return 2xx, logs both local digests, and never checks the destination or reads anything back. It
+sets no tags (a PUT with tagging is refused). The key CAN replace an object whose name it knows: overwrites succeed
+and the bucket has no object lock (checked live, 2026-12-20), so the unique name (the UTC second plus 8 random hex) is
+the only guard.
 
-A run by hand, e.g. right after a risky write. Name it with digits only, so `OpenBaoSnapshotFailed` reads it:
+**Verification happens off-site, at 01:00Z.** CronJob `rclone-openbao` (`backup-offsite/rclone-openbao-cronjob.yaml`)
+holds the read-only key (Secret `openbao-snapshots-reader`: ListBucket and GetObject). It lists the bucket, downloads
+every complete pair not yet at `gdrive-crypt:openbao-snapshots`, checks the ciphertext's sha256 against the sidecar
+BEFORE any Drive write (a mismatch is never copied), copies exactly the verified files (`copyto --immutable`, the
+ciphertext first) and checks them with `rclone cryptcheck --one-way`. It fails when no complete pair is newer than
+24h (at 01:00Z: tonight's is missing), when the newest ciphertext still has no sidecar 30 minutes after its stamp,
+on any mismatch, and on any failed listing, copy or check. Older orphans (a ciphertext without a sidecar, a sidecar
+without a ciphertext) and foreign names are counted in its log and left alone: only the admin key deletes.
+**Nothing deletes a snapshot, and they are not pruned yet.** Neither key can delete, and the verifier never deletes
+off-site. At about 1 MB a night (0.4 GB a year) no pruning is scheduled. If it is ever wanted, it is an operator act
+with the gateway admin key (`versitygw.env` on the NAS): delete whole pairs (ciphertext and sidecar) older than the
+chosen retention, never the newest verified pair, then the same pairs from `gdrive-crypt:openbao-snapshots` through
+the `rclone-offsite-config` remote, and record the retention in ADR 0010. The nightly snapshots never carry the
+unseal key (ADR 0021 §5, tier 0).
+
+| Alert | Fires when | Look at |
+|---|---|---|
+| `OpenBaoSnapshotStale` | the uploader has not succeeded in 26h, or never | `kubectl -n openbao get cronjob,jobs -l app.kubernetes.io/name=openbao-snapshot` |
+| `OpenBaoSnapshotFailed` | an uploader run failed after its last success | the failed Job's containers, in order: snapshot, encrypt, upload |
+| `OpenBaoSnapshotVerifyFailed` | at once, when a verifier run failed after its last success | the `rclone-openbao` Job's log: it names the object and the step |
+| `OpenBaoSnapshotUnverified` | the verifier has not succeeded in 26h, or never | the verifier's Jobs, then `OpenBaoSnapshotStale` |
+
+A `MISMATCH` line in the verifier's log means the bucket holds a ciphertext that is not the one its sidecar
+describes. That pair is not copied and stays in the bucket: compare the digests in the uploader's log of that night
+with the sidecar, and take a new snapshot by hand (below) rather than trusting the pair.
+
+A run by hand, e.g. right after a risky write, then its verification. Name each with digits only, so the Failed
+alerts read them:
 ```sh
 kubectl --context admin@ai -n openbao create job --from=cronjob/openbao-snapshot "openbao-snapshot-$(date -u +%s)"
 kubectl --context admin@ai -n openbao logs "job/openbao-snapshot-<that number>" --all-containers --prefix
+kubectl --context admin@ai -n backup-offsite create job --from=cronjob/rclone-openbao "rclone-openbao-$(date -u +%s)"
+kubectl --context admin@ai -n backup-offsite logs -f "job/rclone-openbao-<that number>"   # ends with RESULT: OK
 ```
-The log names the object and both digests; it never holds a token or a key.
+The uploader's log names the object and both digests; neither log holds a token or a key. After the merge that adds
+them, run both once, in this order, so the `absent()` arms of the Stale and Unverified alerts clear.
 
 ### By hand, before ANY server upgrade or risky change
 
@@ -381,15 +411,16 @@ barrier key protects it): it stays in the workstation's gitignored `_out/`, apar
 ### Restore
 
 1. **The file.** A hand-taken `.snap` from `_out/` is ready. A nightly needs the owner: fetch
-   `openbao-<UTC>.snap.sops` and its `.sha256` (versitygw `openbao-snapshots`, or `gdrive-crypt:openbao-snapshots`
-   through the `rclone-offsite-config` remote), check the ciphertext line with `sha256sum -c --ignore-missing`, then,
+   `openbao-<UTC>-<hex>.snap.sops` and its `.sha256` (versitygw `openbao-snapshots` with the read-only key, or
+   `gdrive-crypt:openbao-snapshots` through the `rclone-offsite-config` remote; the verifier checked every pair it
+   copied there), check the ciphertext line with `sha256sum -c --ignore-missing`, then,
    with the owner present (only they hold the passphrase; `docs/runbooks/owner-escrow.md`), on a memory-backed
    directory:
    ```sh
    age -d -o "$T/escrow-identity.txt" escrow-identity.age          # the owner types the passphrase
    SOPS_AGE_KEY_FILE="$T/escrow-identity.txt" sops -d --input-type json --output-type binary \
-     openbao-<UTC>.snap.sops > openbao-<UTC>.snap
-   sha256sum -c --ignore-missing openbao-<UTC>.snap.sops.sha256    # now the plaintext line too
+     openbao-<UTC>-<hex>.snap.sops > openbao-<UTC>-<hex>.snap
+   sha256sum -c --ignore-missing openbao-<UTC>-<hex>.snap.sops.sha256    # now the plaintext line too
    rm -f "$T/escrow-identity.txt"
    ```
 2. **Same seal** (the vault was not re-initialised): `bao operator raft snapshot restore <file>` from inside

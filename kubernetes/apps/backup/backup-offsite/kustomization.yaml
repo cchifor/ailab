@@ -7,3 +7,5 @@ resources:
   - rclone-cronjob.yaml # nightly encrypted sync of the versitygw buckets -> Google Drive
   - rclone-specpulse-cronjob.yaml # UNSCHEDULED, separately started leg for the hosted SpecPulse backup sets (phase 2.5)
   - specpulse-backups-reader.sops.yaml # SOPS: that leg's read-only, bucket-scoped versitygw key (specpulse-backups)
+  - rclone-openbao-cronjob.yaml # 01:00Z: verifies each new OpenBao raft snapshot against its sidecar, then copies it to gdrive-crypt (never deletes)
+  - openbao-snapshots-reader.sops.yaml # SOPS: that job's read-only, bucket-scoped versitygw key (openbao-snapshots: ListBucket + GetObject)

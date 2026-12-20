@@ -11,15 +11,20 @@
 #      SHA256SUMS.sealed, and SHA256SUMS lists and verifies meta.json and state.bin.
 #   2. encrypt (sops): encrypts it to the owner's escrow recipient (inlined below; the script test holds it equal to
 #      scripts/escrow/recipient.txt), checks the envelope names that recipient and no other key, writes
-#      openbao-<UTC>.snap.sops and openbao-<UTC>.snap.sops.sha256 (the plaintext's and the ciphertext's digests),
+#      openbao-<UTC>-<8 random hex>.snap.sops and its .sha256 sidecar (the plaintext's and the ciphertext's digests),
 #      and removes the plaintext whatever happens.
-#   3. upload (rclone): puts both into bucket `openbao-snapshots` on versitygw with an upload-only key (Secret
-#      `openbao-snapshots-uploader`: List, Get, Put and multipart; no delete, no other bucket), never replacing an
-#      object (--immutable; every name carries its own UTC second), reads the ciphertext back and compares its
-#      sha256, and only then publishes the .sha256, the completion marker. Nothing deletes a snapshot anywhere: about 1 MB a night. Pruning is a manual admin-key act, if ever.
-# The 04:00 rclone-offsite CronJob copies the bucket to gdrive-crypt:openbao-snapshots (copy --immutable, a read-only
-# key), so the off-site copy is encrypted twice. OpenBaoSnapshotStale and OpenBaoSnapshotFailed (backup-rules.yaml)
-# watch the CronJob.
+#   3. upload (rclone): two PUTs into bucket `openbao-snapshots` on versitygw, the ciphertext first and the sidecar last
+#      (the completion marker), and logs both local digests. The key (Secret `openbao-snapshots-uploader`) may
+#      PutObject and AbortMultipartUpload only: it cannot list, GET or HEAD, so the uploader never checks the
+#      destination or reads anything back, and its success is the two PUTs' 2xx. No tags (a tagged PUT is refused).
+#      It CAN replace an object whose name it knows (overwrites succeed; the bucket has no object lock), so the
+#      unique name (the UTC second plus random hex) is the only guard. Nothing deletes a snapshot anywhere: about
+#      1 MB a night, not pruned yet (docs/runbooks/openbao-recovery.md says how, with the gateway admin key).
+# VERIFICATION happens off-site, with the read-only key: CronJob `rclone-openbao` (backup-offsite/rclone-openbao-cronjob.yaml,
+# 01:00Z) lists the bucket, downloads each pair not yet at gdrive-crypt:openbao-snapshots, checks the ciphertext
+# against its sidecar BEFORE any Drive write, copies exactly the verified files (copy --immutable) and cryptchecks
+# them. It fails without tonight's pair. OpenBaoSnapshotStale and OpenBaoSnapshotFailed (backup-rules.yaml) watch this
+# CronJob; OpenBaoSnapshotVerifyFailed and OpenBaoSnapshotUnverified watch the verifier.
 #
 # WHAT A SNAPSHOT IS. The whole vault: every secret, every transit key, the token store. It is barrier-encrypted, so
 # it opens only with the unseal key, which this CronJob never holds; and the sops layer means only the owner's escrow
@@ -43,37 +48,6 @@ metadata:
 # container only. That token carries the kube-apiserver's default audience, as every other k8s-auth login here does
 # (the roles keep audience ""), and the egress policy below does not reach the kube-apiserver.
 automountServiceAccountToken: false
----
-apiVersion: v1
-kind: ConfigMap
-metadata:
-  name: openbao-snapshot-versitygw-ca
-  namespace: openbao
-  labels: { app.kubernetes.io/name: openbao-snapshot }
-# The versitygw self-signed CA, a copy of talos-backup/versitygw-ca.yaml (public; the script test holds them equal).
-data:
-  ca.pem: |
-    -----BEGIN CERTIFICATE-----
-    MIIDaTCCAlGgAwIBAgIUVCqcUFmgGptKud6WYD47kYOmT2AwDQYJKoZIhvcNAQEL
-    BQAwFTETMBEGA1UEAxMKYWktc3RvcmFnZTAeFw0yNjA2MTgxMjQ5NTFaFw0zNjA2
-    MTUxMjQ5NTFaMBUxEzARBgNVBAMTCmFpLXN0b3JhZ2UwggEiMA0GCSqGSIb3DQEB
-    AQUAA4IBDwAwggEKAoIBAQCrNCbA6oqMLC6vcla3ZIjWXGNHV7Fe+1YeErFLXubF
-    9Imt0aSRiaZHnUfVyTn6qx+o7ZJgN1b3Bzptj+xBFhcN4zn20uVdA3S1daXrrFYr
-    Q9Iw1q2sqBEN6zYoN3lgtJeasRYalnJxPkuJ60JZ40cZwU3FR6bVIRQ95PM3IP2c
-    WfWCj7cfkIyMCf37B3BrqiMBOEHMvf8isw4vcvS5owfvb/Z8w3WCeSMh6z+JO9an
-    9g9z5Zgxs1Crsg9AYhGvBaeVRzeHgcWlvyK+MBloTggfA7TMgu9AkfqGq2XT+rBj
-    HQGxx9tbeVwSClGdIgTOH2ofzRLtgt6HAhv7I468IkznAgMBAAGjgbAwga0wHQYD
-    VR0OBBYEFBZe9l2BM3L7NLHnVmu00Qkvv5TAMFAGA1UdIwRJMEeAFBZe9l2BM3L7
-    NLHnVmu00Qkvv5TAoRmkFzAVMRMwEQYDVQQDEwphaS1zdG9yYWdlghRUKpxQWaAa
-    m0q53pZgPjuRg6ZPYDAMBgNVHRMEBTADAQH/MCwGA1UdEQQlMCOHBMCoAeGCCmFp
-    LXN0b3JhZ2WCCWxvY2FsaG9zdIcEfwAAATANBgkqhkiG9w0BAQsFAAOCAQEAmL/D
-    CBBf1tBNAlGJqn6eAXAc+GBxdC7GKF6mxlkVwXi7374ZT56JVgin3Blgl5yadj5A
-    JCa4WE+FYXIcYafVcP8rLPF5Y4gOp5vMujYO1/mDzOsjmZP46UAWkjfYIv2GDkme
-    484Ih3onkBX9/KWOzbg8VvdaxJjQyi1OeK1FGKnHNzhH6EUtf8BYcQfQV/CUBwMt
-    BmytWzEyFgxln6Do+mXNwNuwrDMzS0q+/9sU/Qyfcv4OK/LJzfrlcHO1sfUkvZV9
-    rz7M5pte2Y2Tfv0XeCvYmpXQryKcSHlI1tnc5yIxoCFoIc+UIA/qnhDFGWn0P3TT
-    aOKMVl8rYzXUlQrgWw==
-    -----END CERTIFICATE-----
 ---
 apiVersion: v1
 kind: ConfigMap
@@ -136,7 +110,12 @@ data:
       *) echo "FAIL bad stamp"; exit 1 ;;
     esac
     [ -s "$PLAIN" ] || { echo "FAIL no snapshot to encrypt"; exit 1; }
-    NAME="openbao-$STAMP.snap.sops"
+    # The UTC second plus 8 random hex: unique, but not enforced by the store (the uploader key can replace an object
+    # whose name it knows and cannot check whether one exists), so no two runs may ever share a name.
+    RND="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+    case "$RND" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) echo "FAIL no random suffix"; exit 1 ;; esac
+    ID="$STAMP-$RND"
+    NAME="openbao-$ID.snap.sops"
     # From inside the empty volume, so no .sops.yaml creation rule can apply: the recipient is --age's alone.
     cd "$W"
     sops encrypt --age "$R" --input-type binary --output-type json --output "$W/$NAME" "$PLAIN" ||
@@ -148,36 +127,38 @@ data:
     [ "$(grep -c '"enc": *"' "$W/$NAME")" = 1 ] || { rm -f "$W/$NAME"; echo "FAIL the envelope carries another key"; exit 1; }
     p="$(sha256sum "$PLAIN" | cut -d' ' -f1)"
     c="$(sha256sum "$W/$NAME" | cut -d' ' -f1)"
-    printf '%s  %s\n%s  %s\n' "$p" "openbao-$STAMP.snap" "$c" "$NAME" > "$W/$NAME.sha256"
+    printf '%s  %s\n%s  %s\n' "$p" "openbao-$ID.snap" "$c" "$NAME" > "$W/$NAME.sha256"
     rm -f "$PLAIN"
     printf '%s\n' "$NAME" > "$W/name"
     echo "encrypted to $R: $NAME (plaintext sha256 $p, ciphertext sha256 $c); plaintext removed"
   upload.sh: |
     #!/bin/sh
-    # Container 3 of 3 (rclone). Upload, never replace, read back.
+    # Container 3 of 3 (rclone). Two PUTs and nothing else. The key (Secret openbao-snapshots-uploader) may PutObject
+    # and AbortMultipartUpload only: it cannot list, GET or HEAD, so nothing here checks the bucket, the destination or
+    # reads anything back (--s3-no-check-bucket --s3-no-head --no-check-dest; no --immutable, which HEADs). The Job's
+    # success is the two PUTs' 2xx. The off-site verifier (backup-offsite/rclone-openbao-cronjob.yaml, 01:00Z, the
+    # read-only key) downloads each new pair and checks the ciphertext against this sidecar before anything leaves.
     set -eu
     umask 077
     W="${WORK:-/work}"
     DEST="${DEST:-obs:openbao-snapshots}"
     NAME="$(cat "$W/name")"
     case "$NAME" in
-      openbao-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z.snap.sops) ;;
+      openbao-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].snap.sops) ;;
       *) echo "FAIL bad name"; exit 1 ;;
     esac
     [ ! -e "$W/openbao.snap" ] || { echo "FAIL the plaintext snapshot is still in the volume"; exit 1; }
     [ -s "$W/$NAME" ] && [ -s "$W/$NAME.sha256" ] || { echo "FAIL nothing to upload"; exit 1; }
+    plain="$(awk -v n="${NAME%.sops}" '$2 == n {print $1}' "$W/$NAME.sha256")"
     want="$(awk -v n="$NAME" '$2 == n {print $1}' "$W/$NAME.sha256")"
     [ "$(sha256sum "$W/$NAME" | cut -d' ' -f1)" = "$want" ] || { echo "FAIL the ciphertext does not match its digest"; exit 1; }
-    # The ciphertext first; its .sha256 is the completion marker, published only after the store has served the
-    # ciphertext back with the right digest. A .sha256 in the bucket therefore means its snapshot is whole.
-    rclone copyto "$W/$NAME" "$DEST/$NAME" --immutable
-    rclone copyto "$DEST/$NAME" "$W/readback"
-    [ "$(sha256sum "$W/readback" | cut -d' ' -f1)" = "$want" ] || { echo "FAIL read-back digest differs"; exit 1; }
-    rclone copyto "$W/$NAME.sha256" "$DEST/$NAME.sha256" --immutable
-    rclone copyto "$DEST/$NAME.sha256" "$W/readback.sha256"
-    cmp -s "$W/readback.sha256" "$W/$NAME.sha256" || { echo "FAIL read-back .sha256 differs"; exit 1; }
-    echo "uploaded and read back: $NAME ($(wc -c < "$W/readback") bytes, sha256 $want) and $NAME.sha256"
-    rm -f "$W/readback" "$W/readback.sha256" "$W/$NAME" "$W/$NAME.sha256"
+    # The ciphertext first; its .sha256 last, as the completion marker: a sidecar in the bucket means both PUTs
+    # returned 2xx. copyto, one file per call (a directory copy fails under this key), and no tags. The name is
+    # unique (encrypt.sh) and that is the only guard: overwrites succeed and the bucket has no object lock.
+    rclone copyto "$W/$NAME" "$DEST/$NAME" --s3-no-check-bucket --s3-no-head --no-check-dest
+    rclone copyto "$W/$NAME.sha256" "$DEST/$NAME.sha256" --s3-no-check-bucket --s3-no-head --no-check-dest
+    echo "uploaded $NAME ($(wc -c < "$W/$NAME" | tr -d ' ') bytes, plaintext sha256 $plain, ciphertext sha256 $want) and $NAME.sha256; not read back (the key cannot read): rclone-openbao verifies it at 01:00Z"
+    rm -f "$W/$NAME" "$W/$NAME.sha256"
   drill.sh: |
     #!/bin/sh
     # The manual real-data drill. ROOT-EQUIVALENT (see the file header). Prints only MATCH or MISMATCH and counts:
@@ -360,7 +341,7 @@ metadata:
   namespace: openbao
   labels: { app.kubernetes.io/name: openbao-snapshot, app.kubernetes.io/component: backup }
 spec:
-  # 00:30Z: before talos-backup (01:00), Velero (02:00/03:00) and the 04:00 off-site copy, which picks it up.
+  # 00:30Z: before the verifier (rclone-openbao, 01:00Z), talos-backup (01:00) and Velero (02:00/03:00).
   schedule: "30 0 * * *"
   timeZone: Etc/UTC
   concurrencyPolicy: Forbid
@@ -473,7 +454,7 @@ spec:
                   - { key: ca.crt, path: ca.crt }
             - name: versitygw-ca
               configMap:
-                name: openbao-snapshot-versitygw-ca
+                name: versitygw-ca # versitygw-ca.yaml, this namespace's copy
             - name: sa-token
               projected:
                 sources:

@@ -185,8 +185,11 @@ spec:
               and is unaffected.
         # ── OpenBao raft snapshot (security/openbao/raft-snapshot.yaml, 00:30Z daily) ──────────────────────
         # The transit keys and every operator-owned KV document come back after a wipe ONLY from a raft snapshot
-        # (docs/runbooks/openbao-recovery.md). The pair is shaped like the versitygw probe's below: Stale is the
-        # backstop for "no success", including "never" and "not running at all"; Failed names a failed run early.
+        # (docs/runbooks/openbao-recovery.md). Two jobs, two pairs, each shaped like the versitygw probe's below:
+        # Stale/Unverified are the backstop for "no success", including "never" and "not running at all"; Failed/
+        # VerifyFailed name a failed run early. The uploader's key is write-only, so its success means "both PUTs
+        # returned 2xx"; the snapshot is VERIFIED only by rclone-openbao (backup-offsite, 01:00Z, the read-only key),
+        # which fails without tonight's pair, so its last success is the last verified night.
         # 26h = the daily cadence plus 2h of overrun: it fires after the FIRST missed night, because nothing
         # else notices one, and a snapshot is a restore point that cannot be produced after the fact.
         - alert: OpenBaoSnapshotStale
@@ -229,6 +232,44 @@ spec:
               ServiceAccount (raft-snapshot-provision-job.yaml); an upload failure with VersitygwProbeFailed
               also firing is the object store. Re-run with
               `kubectl -n openbao create job --from=cronjob/openbao-snapshot openbao-snapshot-$(date -u +%s)`.
+        - alert: OpenBaoSnapshotVerifyFailed
+          # Immediate: a failed Job is final, and this one means a snapshot did not verify or did not reach Drive.
+          # The comparison and kube_job_failed{condition="true"} are OpenBaoSnapshotFailed's, for the same reasons
+          # (backoffLimit: 1; it clears itself on the next success while the failed Job stays for triage).
+          expr: |
+            max(
+              kube_job_status_start_time{namespace="backup-offsite", job_name=~"rclone-openbao-[0-9]+"}
+              and on (namespace, job_name)
+              (kube_job_failed{namespace="backup-offsite", job_name=~"rclone-openbao-[0-9]+", condition="true"} > 0)
+            )
+            >
+            max(kube_cronjob_status_last_successful_time{namespace="backup-offsite", cronjob="rclone-openbao"})
+          for: 0m
+          labels: { severity: warning }
+          annotations:
+            summary: "The OpenBao snapshot verifier failed"
+            description: >-
+              An rclone-openbao Job (backup-offsite, 01:00Z) failed after its last success: tonight's snapshot is
+              missing, its sidecar never arrived, a ciphertext did not match its sidecar's sha256 (MISMATCH: that
+              pair was not copied), or a listing, copy or cryptcheck against Drive failed. Read the Job's log; it
+              names the object and the step. A MISMATCH or a missing sidecar is the uploader's night: check the
+              openbao-snapshot Job of the same date. Re-run with
+              `kubectl -n backup-offsite create job --from=cronjob/rclone-openbao rclone-openbao-$(date -u +%s)`.
+              See docs/runbooks/openbao-recovery.md "Raft snapshot".
+        - alert: OpenBaoSnapshotUnverified
+          expr: |
+            (time() - kube_cronjob_status_last_successful_time{namespace="backup-offsite", cronjob="rclone-openbao"}) > 93600
+            or absent(kube_cronjob_status_last_successful_time{namespace="backup-offsite", cronjob="rclone-openbao"})
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "No verified OpenBao raft snapshot in >26h"
+            description: >-
+              The rclone-openbao verifier (backup-offsite, 01:00Z) has not succeeded for over 26 hours, or never
+              has. It fails without tonight's verified pair, so no snapshot has been checked against its sidecar or
+              copied to Drive since. Check `kubectl -n backup-offsite get cronjob,jobs -l
+              app.kubernetes.io/name=rclone-openbao` and the latest Job's log, and OpenBaoSnapshotStale for the
+              uploader. See docs/runbooks/openbao-recovery.md "Raft snapshot".
         # ── versitygw round-trip probe (W4) ────────────────────────────────────────────────────────
         # These two alerts exist because on 2026-09-08 versitygw was unusable for ~4.5h and NOTHING
         # said so. The first alert of the whole incident was GiteaForgeDown, 1.5h in — a downstream

@@ -378,3 +378,139 @@ tests:
       - eval_time: 10m
         alertname: OpenBaoSnapshotFailed
         exp_alerts: []
+
+  # ------------------------------------------------- the OpenBao snapshot verifier (rclone-openbao, 01:00Z)
+  # healthy, absent, stale, failed, recovered, and a retried first attempt.
+  - interval: 1m
+    name: a recent rclone-openbao success keeps both verifier alerts silent
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="backup-offsite", cronjob="rclone-openbao"}'
+        values: "600+0x60"
+    alert_rule_test:
+      - eval_time: 45m
+        alertname: OpenBaoSnapshotUnverified
+        exp_alerts: []
+      - eval_time: 45m
+        alertname: OpenBaoSnapshotVerifyFailed
+        exp_alerts: []
+
+  # The verifier never succeeded (the first night after the merge, or it was renamed): absent() reports it.
+  - interval: 1m
+    name: a verifier that has never succeeded is reported unverified after 30 minutes
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="openbao", cronjob="openbao-snapshot"}'
+        values: "0+0x60"
+    alert_rule_test:
+      - eval_time: 29m
+        alertname: OpenBaoSnapshotUnverified
+        exp_alerts: []
+      - eval_time: 31m
+        alertname: OpenBaoSnapshotUnverified
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: backup-offsite
+              cronjob: rclone-openbao
+            exp_annotations:
+              summary: "No verified OpenBao raft snapshot in >26h"
+              description: >-
+                The rclone-openbao verifier (backup-offsite, 01:00Z) has not succeeded for over 26 hours, or never
+                has. It fails without tonight's verified pair, so no snapshot has been checked against its sidecar or
+                copied to Drive since. Check `kubectl -n backup-offsite get cronjob,jobs -l
+                app.kubernetes.io/name=rclone-openbao` and the latest Job's log, and OpenBaoSnapshotStale for the
+                uploader. See docs/runbooks/openbao-recovery.md "Raft snapshot".
+
+  # The last verified night at t=0: 25h is a normal age; at 27h one night went unverified.
+  - interval: 10m
+    name: one unverified night makes the snapshot unverified
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="backup-offsite", cronjob="rclone-openbao"}'
+        values: "0+0x200"
+    alert_rule_test:
+      - eval_time: 25h
+        alertname: OpenBaoSnapshotUnverified
+        exp_alerts: []
+      - eval_time: 27h
+        alertname: OpenBaoSnapshotUnverified
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+              namespace: backup-offsite
+              cronjob: rclone-openbao
+            exp_annotations:
+              summary: "No verified OpenBao raft snapshot in >26h"
+              description: >-
+                The rclone-openbao verifier (backup-offsite, 01:00Z) has not succeeded for over 26 hours, or never
+                has. It fails without tonight's verified pair, so no snapshot has been checked against its sidecar or
+                copied to Drive since. Check `kubectl -n backup-offsite get cronjob,jobs -l
+                app.kubernetes.io/name=rclone-openbao` and the latest Job's log, and OpenBaoSnapshotStale for the
+                uploader. See docs/runbooks/openbao-recovery.md "Raft snapshot".
+
+  # Immediate: the first evaluation after the failed Job appears pages.
+  - interval: 1m
+    name: a failed verifier run newer than its last success pages at once
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="backup-offsite", cronjob="rclone-openbao"}'
+        values: "1000+0x30"
+      - series: 'kube_job_status_start_time{namespace="backup-offsite", job_name="rclone-openbao-29420220"}'
+        values: "2000+0x30"
+      - series: 'kube_job_failed{namespace="backup-offsite", job_name="rclone-openbao-29420220", condition="true"}'
+        values: "_x2 1+0x28"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: OpenBaoSnapshotVerifyFailed
+        exp_alerts: []
+      - eval_time: 2m
+        alertname: OpenBaoSnapshotVerifyFailed
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: "The OpenBao snapshot verifier failed"
+              description: >-
+                An rclone-openbao Job (backup-offsite, 01:00Z) failed after its last success: tonight's snapshot is
+                missing, its sidecar never arrived, a ciphertext did not match its sidecar's sha256 (MISMATCH: that
+                pair was not copied), or a listing, copy or cryptcheck against Drive failed. Read the Job's log; it
+                names the object and the step. A MISMATCH or a missing sidecar is the uploader's night: check the
+                openbao-snapshot Job of the same date. Re-run with
+                `kubectl -n backup-offsite create job --from=cronjob/rclone-openbao rclone-openbao-$(date -u +%s)`.
+                See docs/runbooks/openbao-recovery.md "Raft snapshot".
+
+  # Recovery: a later (manual) run succeeded while the failed Job is still retained.
+  - interval: 1m
+    name: a later rclone-openbao success clears the verifier failure while the failed Job is retained
+    input_series:
+      - series: 'kube_job_status_start_time{namespace="backup-offsite", job_name="rclone-openbao-29420220"}'
+        values: "2000+0x30"
+      - series: 'kube_job_failed{namespace="backup-offsite", job_name="rclone-openbao-29420220", condition="true"}'
+        values: "1+0x30"
+      - series: 'kube_job_status_start_time{namespace="backup-offsite", job_name="rclone-openbao-1797800000"}'
+        values: "3000+0x30"
+      - series: 'kube_job_failed{namespace="backup-offsite", job_name="rclone-openbao-1797800000", condition="true"}'
+        values: "0+0x30"
+      - series: 'kube_cronjob_status_last_successful_time{namespace="backup-offsite", cronjob="rclone-openbao"}'
+        values: "3100+0x30"
+    alert_rule_test:
+      - eval_time: 10m
+        alertname: OpenBaoSnapshotVerifyFailed
+        exp_alerts: []
+      - eval_time: 10m
+        alertname: OpenBaoSnapshotUnverified
+        exp_alerts: []
+
+  # backoffLimit: 1. A first attempt that failed and is being retried is not a failed Job.
+  - interval: 1m
+    name: a failed first verifier attempt that is still being retried does not page
+    input_series:
+      - series: 'kube_cronjob_status_last_successful_time{namespace="backup-offsite", cronjob="rclone-openbao"}'
+        values: "1000+0x30"
+      - series: 'kube_job_status_start_time{namespace="backup-offsite", job_name="rclone-openbao-29420220"}'
+        values: "2000+0x30"
+      - series: 'kube_job_status_failed{namespace="backup-offsite", job_name="rclone-openbao-29420220"}'
+        values: "1+0x30"
+      - series: 'kube_job_failed{namespace="backup-offsite", job_name="rclone-openbao-29420220", condition="true"}'
+        values: "0+0x30"
+    alert_rule_test:
+      - eval_time: 20m
+        alertname: OpenBaoSnapshotVerifyFailed
+        exp_alerts: []

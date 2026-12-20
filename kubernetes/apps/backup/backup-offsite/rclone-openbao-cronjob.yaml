@@ -1,0 +1,191 @@
+# The VERIFIER and off-site copy of the nightly OpenBao raft snapshots (security/openbao/raft-snapshot.yaml, ADR 0010
+# "OpenBao raft snapshots"; docs/runbooks/openbao-recovery.md "Raft snapshot").
+#
+# WHY HERE. The uploader (CronJob openbao-snapshot, ns openbao, 00:30Z) holds a write-only key: it may PutObject and
+# AbortMultipartUpload on bucket `openbao-snapshots` and nothing else, so it cannot read back what it wrote. This job
+# holds the bucket's read-only key (Secret openbao-snapshots-reader: ListBucket and GetObject) and is the one place a
+# snapshot is checked. It is its own CronJob, not a leg of the 04:00 rclone-offsite run: that run's 22h deadline and
+# 48h staleness bound are too slow for a nightly restore point, and its failure would hide behind
+# BackupOffsiteSyncStale.
+#
+# EACH RUN (01:00Z, half an hour after the uploader):
+#   1. lists the bucket into a file (a failed listing fails the run; no pipe hides rclone's status);
+#   2. selects the complete pairs (openbao-<UTC>-<hex>.snap.sops plus its .sha256) not yet both at
+#      gdrive-crypt:openbao-snapshots;
+#   3. downloads each one's ciphertext and sidecar into the memory volume;
+#   4. checks the ciphertext's sha256 against the sidecar's line, BEFORE any Drive write; a mismatch is never copied;
+#   5. copies exactly those verified local files, the ciphertext first (copy --immutable: nothing off-site is ever
+#      replaced);
+#   6. checks the copies with `rclone cryptcheck --one-way`, restricted to that pair.
+# It FAILS when: no complete pair is newer than 24h (at 01:00Z: tonight's is missing); the newest ciphertext still has
+# no sidecar after the 30-minute grace period; a digest mismatches; a listing, download, copy or check fails. Older
+# orphans (a ciphertext without a sidecar past the grace period, or a sidecar without a ciphertext) and objects with
+# a foreign name are counted and logged, never copied, and do not fail it: only the gateway admin key can delete
+# them. Nothing here deletes, at either end.
+# OpenBaoSnapshotVerifyFailed (the last run failed) and OpenBaoSnapshotUnverified (no success in 26h, or never) watch
+# it (backup-rules.yaml). Since the run fails without tonight's verified pair, its last success is the verified stamp.
+# scripts/tests/test_openbao_raft_snapshot.py runs this script against local stand-ins and a real crypt remote
+# (OB_SRC, OB_DST and OB_NOW override the source, the destination and the clock).
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: rclone-openbao
+  namespace: backup-offsite
+  labels: { app.kubernetes.io/name: rclone-openbao, app.kubernetes.io/component: backup }
+spec:
+  schedule: "0 1 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 900 # a night's pair is about 1 MB; a backlog of a few nights still fits
+      # No ttlSecondsAfterFinished: a failed Job must outlive the alert that reads it (the VersitygwProbeFailed
+      # lesson, backup-rules.yaml); the history limits above bound how many stay.
+      template:
+        metadata:
+          labels: { app.kubernetes.io/name: rclone-openbao, app.kubernetes.io/component: backup }
+        spec:
+          restartPolicy: Never
+          enableServiceLinks: false
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 1000
+            runAsGroup: 1000
+            fsGroup: 1000
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: rclone
+              image: rclone/rclone:1.76.1
+              command: ["/bin/sh", "-c"]
+              args:
+                - |
+                  set -eu
+                  umask 077
+                  SRC="${OB_SRC:-obsrc:openbao-snapshots}"
+                  DST="${OB_DST:-gdrive-crypt:openbao-snapshots}"
+                  NOW="${OB_NOW:-$(date -u +%s)}"
+                  MAX_AGE="${OB_MAX_AGE:-86400}" # the newest complete pair is at most a day old: at 01:00Z, tonight's
+                  GRACE="${OB_GRACE:-1800}"      # how long a ciphertext may wait for its sidecar (an upload takes minutes)
+                  V=/tmp/verify
+                  if [ -f /config/rclone.conf ]; then cp /config/rclone.conf /tmp/rclone.conf; else : > /tmp/rclone.conf; fi
+                  # The source key comes from the mounted Secret FILES (never environment variables), into the memory-backed config.
+                  if [ -f /etc/openbao-snapshots-reader/access_key_id ]; then
+                    {
+                      printf '\n[obsrc]\ntype = s3\nprovider = Other\nregion = us-east-1\nforce_path_style = true\n'
+                      printf 'endpoint = https://192.168.1.225:7070\n' # versitygw on the QNAP; TLS verified below
+                      printf 'access_key_id = %s\n' "$(cat /etc/openbao-snapshots-reader/access_key_id)"
+                      printf 'secret_access_key = %s\n' "$(cat /etc/openbao-snapshots-reader/secret_access_key)"
+                    } >> /tmp/rclone.conf
+                  fi
+                  export RCLONE_CONFIG=/tmp/rclone.conf
+                  # One bundle of the system CAs (Google Drive) and the versitygw CA, as the other legs: a CA-file flag would REPLACE
+                  # the pool and break Drive. Without the versitygw CA the source listing fails, so this cannot pass silently.
+                  SYS=/etc/ssl/certs/ca-certificates.crt
+                  if [ -f /etc/ssl/versitygw/ca.pem ]; then
+                    if [ -f "$SYS" ]; then cat "$SYS" /etc/ssl/versitygw/ca.pem > /tmp/ca-bundle.pem; else cp /etc/ssl/versitygw/ca.pem /tmp/ca-bundle.pem; fi
+                    export RCLONE_CA_CERT=/tmp/ca-bundle.pem
+                  fi
+                  ts() { date -u -d "@$1" +%Y%m%dT%H%M%SZ; }
+                  before() { awk -v a="$1" -v b="$2" 'BEGIN { exit !(a < b) }'; } # stamps compare as strings
+                  stamp() { printf '%s\n' "$1" | cut -c9-24; }                     # openbao-<THIS>-<hex>.snap.sops
+                  NEWER="$(ts $((NOW - MAX_AGE)))"
+                  GRACED="$(ts $((NOW - GRACE)))"
+                  RE='^openbao-[0-9]{8}T[0-9]{6}Z-[0-9a-f]{8}[.]snap[.]sops'
+                  rc=0
+                  echo "=== verify $SRC -> $DST (now $(ts "$NOW")) ==="
+                  # 1. The listing, to a file, its status checked on its own. Only exact names are ever eligible.
+                  rclone lsf "$SRC" --files-only -R --format p > /tmp/src.raw || { echo "FATAL: cannot list $SRC"; exit 1; }
+                  LC_ALL=C sort /tmp/src.raw > /tmp/src.list
+                  grep -E "$RE\$" /tmp/src.list > /tmp/cipher.list || [ "$?" -eq 1 ]
+                  grep -E "$RE[.]sha256\$" /tmp/src.list > /tmp/sidecar.list || [ "$?" -eq 1 ]
+                  foreign="$(grep -cvE "$RE([.]sha256)?\$" /tmp/src.list)" || [ "$?" -eq 1 ]
+                  # 2. Complete pairs; a ciphertext without its sidecar is in progress (inside the grace period), a failure
+                  #    (the newest, past it) or an orphan (an older one). Names are validated above, so word splitting is safe.
+                  : > /tmp/pairs.list
+                  orphans=0
+                  newest="$(tail -n 1 /tmp/cipher.list)"
+                  for c in $(cat /tmp/cipher.list); do
+                    if grep -qxF "$c.sha256" /tmp/sidecar.list; then printf '%s\n' "$c" >> /tmp/pairs.list
+                    elif ! before "$(stamp "$c")" "$GRACED"; then echo "in progress: $c (no sidecar yet, inside the ${GRACE}s grace period)"
+                    elif [ "$c" = "$newest" ]; then echo "FAIL the newest snapshot $c has no sidecar after ${GRACE}s"; rc=1
+                    else orphans=$((orphans + 1)); echo "orphan: $c (no sidecar)"
+                    fi
+                  done
+                  for s in $(cat /tmp/sidecar.list); do
+                    grep -qxF "${s%.sha256}" /tmp/cipher.list || { orphans=$((orphans + 1)); echo "orphan: $s (no ciphertext)"; }
+                  done
+                  last="$(tail -n 1 /tmp/pairs.list)"
+                  if [ -z "$last" ] || before "$(stamp "$last")" "$NEWER"; then
+                    echo "FAIL no complete snapshot newer than $NEWER: tonight's is missing (newest: ${last:-none})"; rc=1
+                  fi
+                  # Already off-site = both files at the destination. A missing destination directory (exit 3) is a first run.
+                  pre=0
+                  rclone lsf "$DST" --files-only -R --format p > /tmp/dst.raw || pre=$?
+                  if [ "$pre" -eq 3 ]; then : > /tmp/dst.raw; elif [ "$pre" -ne 0 ]; then echo "FATAL: cannot list $DST"; exit 1; fi
+                  LC_ALL=C sort /tmp/dst.raw > /tmp/dst.list
+                  FLAGS="--immutable --transfers 2 --checkers 4 --tpslimit 4 --drive-stop-on-upload-limit --drive-use-trash=false --retries 3 --low-level-retries 10 --stats-one-line -v"
+                  new=0; ok=0
+                  for c in $(cat /tmp/pairs.list); do
+                    if grep -qxF "$c" /tmp/dst.list && grep -qxF "$c.sha256" /tmp/dst.list; then continue; fi
+                    new=$((new + 1))
+                    rm -rf "$V"; mkdir "$V"
+                    # 3. Download the pair.
+                    rclone copyto "$SRC/$c" "$V/$c" && rclone copyto "$SRC/$c.sha256" "$V/$c.sha256" ||
+                      { echo "FAIL download $c"; rc=1; continue; }
+                    # 4. The sidecar is exactly two `<sha256>  <name>` lines (the plaintext, then this ciphertext), and the
+                    #    downloaded ciphertext has the second digest. Checked here, before any Drive write.
+                    want="$(awk -v p="${c%.sops}" -v n="$c" '
+                      { if (length($1) != 64 || $1 ~ /[^0-9a-f]/ || NF != 2) bad = 1 }
+                      NR == 1 && $2 != p { bad = 1 } NR == 2 && $2 != n { bad = 1 } NR == 2 { d = $1 }
+                      END { if (!bad && NR == 2) print d }' "$V/$c.sha256")"
+                    got="$(sha256sum "$V/$c" | cut -d' ' -f1)"
+                    if [ -z "$want" ] || [ "$got" != "$want" ]; then
+                      echo "MISMATCH $c: the ciphertext's sha256 is not its sidecar's; nothing copied"; rc=1; continue
+                    fi
+                    # 5. Exactly the verified local files, the ciphertext first, never replacing anything off-site.
+                    # shellcheck disable=SC2086
+                    rclone copyto "$V/$c" "$DST/$c" $FLAGS && rclone copyto "$V/$c.sha256" "$DST/$c.sha256" $FLAGS ||
+                      { echo "FAIL copy $c"; rc=1; continue; }
+                    # 6. The copies, through the crypt layer, against the verified local bytes.
+                    printf '%s\n%s\n' "$c" "$c.sha256" > /tmp/pair.lst
+                    rclone cryptcheck "$V" "$DST" --one-way --files-from /tmp/pair.lst || { echo "FAIL cryptcheck $c"; rc=1; continue; }
+                    ok=$((ok + 1))
+                    echo "verified and copied: $c (ciphertext sha256 $got)"
+                  done
+                  rm -rf "$V"
+                  echo "=== $new new, $ok verified and copied; orphans $orphans (left in place: only the admin key deletes); foreign $foreign ==="
+                  if [ "$rc" -eq 0 ]; then echo "RESULT: OK"; else echo "RESULT: FAIL"; fi
+                  exit "$rc"
+              env:
+                - { name: HOME, value: /tmp }
+              volumeMounts:
+                - { name: config, mountPath: /config, readOnly: true }
+                - { name: reader, mountPath: /etc/openbao-snapshots-reader, readOnly: true }
+                - { name: versitygw-ca, mountPath: /etc/ssl/versitygw, readOnly: true }
+                - { name: cache, mountPath: /tmp }
+              securityContext:
+                allowPrivilegeEscalation: false
+                readOnlyRootFilesystem: true
+                capabilities: { drop: ["ALL"] }
+              resources:
+                requests: { cpu: 50m, memory: 128Mi }
+                limits: { memory: 512Mi }
+          volumes:
+            - name: config # gdrive and gdrive-crypt, the other legs' remotes
+              secret:
+                secretName: rclone-offsite-config
+                items: [{ key: rclone.conf, path: rclone.conf }]
+            - name: reader # bucket-scoped, read-only key (ListBucket + GetObject on openbao-snapshots), as FILES
+              secret:
+                secretName: openbao-snapshots-reader
+                items: [{ key: access_key_id, path: access_key_id }, { key: secret_access_key, path: secret_access_key }]
+            - name: versitygw-ca
+              configMap:
+                name: versitygw-ca
+            - name: cache # memory-backed: the config copy, the CA bundle, the lists and the pair never reach node storage
+              emptyDir: { medium: Memory, sizeLimit: 64Mi }
