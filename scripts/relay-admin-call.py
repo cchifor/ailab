@@ -527,7 +527,8 @@ HOST_META_FIELDS = ("version", "platform", "scope", "provider", "installationId"
 AGENT_FIELDS = ("id", "name", "display_name", "status", "runtime", "worker_name", "updated_at")
 DELETE_BODY_FIELDS = ("ok", "error", "code", "message", "statusCode")  # all a host DELETE answers prints
 HOST_IDLE_S = 7 * 24 * 3600  # delete-host refuses a host with any activity more recent than this, unless an owner
-# decision covers it AND it provably cannot come back (host_refusal, ended_refusal)
+# decision covers it: one with anyActivity for any offline host, otherwise only a host that provably cannot come
+# back (host_refusal, ended_refusal)
 DELETABLE_STATES = ("approved", "blocked", "expired")  # a live `pending` request is a decision, not a cleanup
 LIFECYCLE_OWNERS = ("external", "relay-environment")
 HOLDER_SESSION_LIMIT = 100  # GET /api/agent-sessions' maximum page; a full page cannot prove a host has none
@@ -540,7 +541,8 @@ ENDED_PHASE = "no-environment"  # a worker that is not removed has no live envir
 REMOVED_PHASES = ("removed", "removed-retained", "cleanup-pending")  # service.ts phase of a removed worker
 MAX_SAFE_MS = 2 ** 53 - 1
 # Owner decisions delete-host --owner-decision accepts. Each lifts the researcher refusal below and allows a host
-# active within HOST_IDLE_S that provably cannot come back (host_refusal, ended_refusal). Never the dev-workers.
+# active within HOST_IDLE_S: with anyActivity any offline host, otherwise only one that provably cannot come back
+# (host_refusal, ended_refusal). Never the dev-workers.
 # `externalHosts` names, by id and exact name, the hosts outside Relay environments a decision covers while recent:
 # such a host has no worker whose end could be read, so only the decision itself can cover it.
 OWNER_DECISIONS = {
@@ -1178,7 +1180,9 @@ def main() -> int:
     dh.add_argument("--expect-revision", type=int, required=True)
     dh.add_argument("--expect-last-seen", required=True, help="the exact last_seen list-hosts printed, or null")
     dh.add_argument("--owner-decision", choices=sorted(OWNER_DECISIONS),
-                    help="an owner decision that lifts the researcher refusal and the 7-day rule for ended hosts")
+                    help="an owner decision that lifts the researcher refusal and the 7-day rule: for ended hosts "
+                         "(2026-12-20-fleet-cleanup), or for ANY offline host, approved and recently seen "
+                         "included (2026-12-20-owner-remove-all-but-dev-workers)")
     ra = sub.add_parser("remove-cluster-agent"); ra.add_argument("id")
     ra.add_argument("--expect-name", required=True); ra.add_argument("--installation", required=True)
     ra.add_argument("--owner-decision", required=True, choices=sorted(REMOVE_DECISIONS),

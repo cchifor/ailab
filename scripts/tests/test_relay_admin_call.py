@@ -710,6 +710,12 @@ class Hosts(unittest.TestCase):
         self.assertEqual(set(v), set(rac.HOST_FIELDS) | {"meta", "agents"})
         self.assertEqual([a["id"] for a in v["agents"]], [agent()["id"]])  # only this host's agents
 
+    def test_view_carries_what_a_batch_record_keeps_of_the_host(self):
+        # relay-operator batch-delete-hosts records before.access_state/revoked/online from this view.
+        v = rac.host_view(host(), [])
+        for k in ("access_state", "revoked", "online"):
+            self.assertIn(k, v)
+
     def test_match(self):
         v = rac.host_view(env_host(), [agent(worker_name="pw-web-s01")])
         for t in ("97df5f09", "WORKER 598", WORKER[:8], "k8s-4", "pw-web"):

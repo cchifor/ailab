@@ -158,7 +158,7 @@ class BatchDeleteHosts(unittest.TestCase):
     @staticmethod
     def ok(item, **over):
         r = {"before": {"id": item["id"], "name": item["name"], "revision": item["revision"],
-                        "last_seen": item["lastSeen"], "online": False},
+                        "last_seen": item["lastSeen"], "online": False, "access_state": "blocked", "revoked": True},
              "status": 200, "body": {"ok": True}, "deleteOk": True, "deleted": True, "otherHostsUnchanged": True,
              "otherHosts": {"before": 1, "after": 1, "missing": [], "added": []}, "recentHost": True}
         r.update(over)
@@ -191,6 +191,8 @@ class BatchDeleteHosts(unittest.TestCase):
         recs = self.records(out)
         self.assertEqual([(r["n"], r["id"], r["ok"], r["deleted"], r["before"]["id"]) for r in recs],
                          [(1, self.H1, True, True, self.H1), (2, self.H2, True, True, self.H2)])
+        self.assertEqual({k: recs[0]["before"][k] for k in ("access_state", "revoked", "online")},
+                         {"access_state": "blocked", "revoked": True, "online": False})
 
     def test_it_stops_at_the_first_surprise(self):
         its = self.items()
