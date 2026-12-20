@@ -828,8 +828,29 @@ class Hosts(unittest.TestCase):
             self.refused(FakeFleet(**over))
         ok = FakeFleet(bindings=[{"id": "b", "host_id": None, "state": "ready"}],
                        consumers=[{"id": "x", "host_id": HOST, "state": "released"},
+                                  {"id": "z", "host_id": HOST, "state": "blocked"},
                                   {"id": "y", "host_id": None, "state": "active"}])
         self.assertIs(self.delete(ok)["deleted"], True)
+
+    def test_unknown_consumer_states_refuse(self):
+        for consumers in ([{"id": "x", "host_id": HOST, "state": ""}],
+                          [{"id": "x", "host_id": HOST, "state": "draining"}],
+                          [{"id": "x", "host_id": OTHER_HOST, "state": "draining"}],  # any row: the list is unreadable
+                          [{"id": "x", "host_id": None, "state": "ACTIVE"}]):
+            self.refused(FakeFleet(consumers=consumers))
+
+    def test_every_host_row_is_validated_on_every_read(self):
+        bare = {"id": OTHER_HOST}  # an unrelated host without the hub's shape
+        self.refused(FakeFleet(hosts=[host(), bare]))
+        for over in ({"name": None}, {"access_state": None}, {"revision": "4"}, {"online": "false"},
+                     {"created_at": None}, {"last_seen": 5}):
+            self.refused(FakeFleet(hosts=[host(), host(**{"id": OTHER_HOST, "name": "x", **over})]))
+        for drop in ("lifecycle_owner", "metadata", "requested_at"):
+            other = {k: v for k, v in host(id=OTHER_HOST, name="x").items() if k != drop}
+            self.refused(FakeFleet(hosts=[host(), other]))
+        out = self.delete(FakeFleet(read_back=(200, [bare])))
+        self.assertIsNone(out["deleted"])
+        self.assertIn("readBackError", out)
 
     def test_trailing_newlines_duplicates_and_missing_fields_refuse(self):
         protected = next(iter(rac.PROTECTED_WORKERS))

@@ -500,6 +500,9 @@ HOST_IDLE_S = 7 * 24 * 3600  # delete-host refuses a host with any activity more
 DELETABLE_STATES = ("approved", "blocked", "expired")  # a live `pending` request is a decision, not a cleanup
 LIFECYCLE_OWNERS = ("external", "relay-environment")
 HOLDER_SESSION_LIMIT = 100  # GET /api/agent-sessions' maximum page; a full page cannot prove a host has none
+HOST_ROW_KEYS = ("last_seen", "requested_at", "decided_at", "lifecycle_owner", "metadata")  # present, may be null
+CONSUMER_STATES = ("active", "released", "blocked")  # migrations/017_router_consumers.sql; anything else refuses
+CONSUMER_DONE = ("released", "blocked")  # a consumer naming the host in any other state refuses
 ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)")
 UUID_ANY_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 # Never deleted by this tool (the operator's protect list, 2026-12-20). The dev-worker connectors are live estate;
@@ -540,18 +543,30 @@ def iso_epoch(v) -> float | None:
     return t if math.isfinite(t) else None
 
 
+def _host_row_ok(h) -> bool:
+    """The shape server/access.ts sends for every host (hostColumns plus lifecycle_owner and online)."""
+    return (isinstance(h, dict) and isinstance(h.get("id"), str) and UUID_RE.fullmatch(h["id"]) is not None
+            and isinstance(h.get("name"), str) and isinstance(h.get("access_state"), str)
+            and isinstance(h.get("revision"), int) and not isinstance(h.get("revision"), bool)
+            and isinstance(h.get("online"), bool) and isinstance(h.get("created_at"), str)
+            and all(k in h for k in HOST_ROW_KEYS)
+            and all(h[k] is None or isinstance(h[k], str) for k in ("last_seen", "requested_at", "decided_at")))
+
+
 def list_hosts_raw(c: Client) -> list[dict]:
-    """Every row must be an object with a unique lowercase UUID id (the hub's Postgres form): an inventory that is
-    incomplete or ambiguous is refused, never filtered."""
+    """Every row must have the hub's host shape (_host_row_ok) and a unique lowercase UUID id (the hub's Postgres
+    form), on every read, the read-back included: an inventory that is incomplete or ambiguous is refused, never
+    filtered."""
     st, out = c.api("GET", "/api/connectors")
     if st != 200 or not isinstance(out, list):
         raise Fail(f"GET /api/connectors: HTTP {st}")
     seen: set[str] = set()
     for h in out:
-        hid = h.get("id") if isinstance(h, dict) else None
-        if not isinstance(hid, str) or not UUID_RE.fullmatch(hid) or hid in seen:
-            raise Fail("GET /api/connectors: a row is not an object with a unique lowercase UUID id")
-        seen.add(hid)
+        if not _host_row_ok(h) or h["id"] in seen:
+            raise Fail("GET /api/connectors: a row lacks the hub's host shape (a unique UUID id, name, "
+                       "access_state, revision, online, created_at, last_seen, requested_at, decided_at, "
+                       "lifecycle_owner, metadata)")
+        seen.add(h["id"])
     return out
 
 
@@ -629,11 +644,8 @@ def host_refusal(h: dict | None, agents: list[dict], name: str, revision: int, l
         return "a Relay environment's host without a metadata.workerId: its worker cannot be established"
     if h.get("name") != name:
         return f"the host's name is {_show(h.get('name'))}, not {name!r}"
-    if h.get("revision") != revision or isinstance(h.get("revision"), bool):
+    if h["revision"] != revision:
         return f"the host's revision is {_show(h.get('revision'))}, not the reviewed {revision}"
-    missing = [f for f in ("last_seen", "created_at", "requested_at", "decided_at") if f not in h]
-    if missing:
-        return f"the hub's row has no {', '.join(missing)} field"
     if h["last_seen"] != last_seen:
         return f"the host's last_seen is {_show(h['last_seen'])}, not the reviewed {last_seen!r}: it changed since"
     if h.get("online") is not False:
@@ -696,7 +708,9 @@ def host_dependencies(c: Client, hid: str) -> list[str]:
     live = [b for b in bindings if b["host_id"] == hid and b.get("state") != "revoked"]
     if live:
         found.append(f"{len(live)} Router credential binding(s) not revoked")
-    active = [x for x in consumers if x["host_id"] == hid and x.get("state") == "active"]
+    if any(x["state"] not in CONSUMER_STATES for x in consumers):
+        raise Fail("router-credentials consumers: a state is not one of " + ", ".join(CONSUMER_STATES))
+    active = [x for x in consumers if x["host_id"] == hid and x["state"] not in CONSUMER_DONE]
     if active:
         found.append(f"{len(active)} active Router credential consumer(s)")
     st, out = c.api("GET", f"/api/agent-sessions?limit={HOLDER_SESSION_LIMIT}")  # kind='holder': connector_id set

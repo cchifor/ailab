@@ -1178,10 +1178,12 @@ python scripts/relay-operator.py call delete-host <host-uuid> --expect-name "<ex
   --expect-revision <N> --expect-last-seen <last_seen as printed, or null>
 ```
 
-`delete-host` reads the agents and hosts first. A malformed row in either list refuses everything: not an
-object, no unique lowercase UUID id, a host row without its `last_seen`, `created_at`, `requested_at` or
-`decided_at` field, an agent without a UUID `connector_id`, a text `status`, or its `worker_name` (text or
-null) and `updated_at` fields. It then refuses, sending nothing, when the host:
+`delete-host` reads the agents and hosts first. A malformed row in either list refuses everything, on every
+read including the read-back: not an object, no unique lowercase UUID id, a host row without the hub's shape
+(text `name`, `access_state` and `created_at`, integer `revision`, boolean `online`, the `last_seen`,
+`requested_at`, `decided_at`, `lifecycle_owner` and `metadata` fields), an agent without a UUID
+`connector_id`, a text `status`, or its `worker_name` (text or null) and `updated_at` fields. It then refuses,
+sending nothing, when the host:
 
 - is pinned in `PROTECTED_HOSTS` (the four dev-worker connectors, dev-worker-1's being also the canary
   holder's host, and the hosts of the owner's researcher agents), names a `PROTECTED_WORKERS` worker in
@@ -1196,8 +1198,9 @@ null) and `updated_at` fields. It then refuses, sending nothing, when the host:
 - shows activity in the last 7 days: its `last_seen` (or, never seen, `created_at`), a `requested_at` or
   `decided_at`, or any agent's `updated_at`. Each must be ISO 8601 text with a zone, or the tool refuses.
   There is no override flag;
-- is named by a launch profile revision (any), a Router credential binding not yet `revoked`, an `active`
-  Router credential consumer, a holder session not `closed`, or a holder observation (`/api/agent-profiles`,
+- is named by a launch profile revision (any), a Router credential binding not yet `revoked`, a Router
+  credential consumer that is not `released` or `blocked` (a consumer state outside the hub's three refuses
+  anywhere in the list), a holder session not `closed`, or a holder observation (`/api/agent-profiles`,
   `/api/router-credentials`, `/api/agent-sessions`, `/api/connectors/:id/holder-observation`). Each list is
   validated whole: a malformed row (no UUID host reference where the schema requires one, no state), an
   unreadable list, or a full page (200 profiles, 500 bindings, 1000 consumers, 100 holder sessions) refuses
