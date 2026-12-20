@@ -81,6 +81,29 @@ class PromCapTest(unittest.TestCase):
         with patch.object(sys, "argv", ["cap_watch_prom", "--plan", "plan", *args]):
             return cap.main()
 
+    def test_later_call_cannot_explain_earlier_scrape(self):
+        self.responses(BEFORE, self.isolated())
+        guard = cap.Guard(dict.fromkeys(cap.FIELDS, 1000), PLAN)
+        self.advance(10)
+        self.journal.side_effect = lambda url, env: (
+            [row("claude" if "key_a" in url else "codex", endedAt=1797618232001)], {})
+        with self.assertRaisesRegex(cap.Trip, "disagree"):
+            guard.check()
+
+    def test_scrape_edge_and_pending_newer_journal(self):
+        for offset in (-2000, 2000, 2001):
+            with self.subTest(offset=offset):
+                self.clock.return_value = 0
+                self.now.return_value = 1797618227
+                self.journal.side_effect = self.rows
+                self.responses(BEFORE, self.idle_scrape(1797618230))
+                guard = cap.Guard(LIMITS, PLAN)
+                self.advance(10)
+                self.journal.side_effect = lambda url, env: (
+                    [row("claude" if "key_a" in url else "codex", endedAt=1797618230000 + offset)], {})
+                self.assertFalse(guard.check())
+                self.assertFalse(guard.settled)
+
     def test_unsettled_deadline_stops_heartbeats(self):
         # Healthy, advancing scrapes. A journal entry remains open indefinitely.
         self.journal.side_effect = lambda url, env: (

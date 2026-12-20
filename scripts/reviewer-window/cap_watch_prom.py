@@ -170,9 +170,13 @@ def reconcile(journals, stamp, detail, testing):
     # edge must already be present. Never use foreign volume as proof.
     due, possible = Counter(), Counter()
     monitored = set()
+    pending = False
     for journal in journals.values():
         monitored.update(journal.binding["accounts"])
         for c in journal.calls.values():
+            if c.ended / 1000 > stamp + SKEW:
+                pending = True
+                continue
             expected = {(c.account, journal.binding["route"]): 1, (c.account, "attempts"): 1,
                         (c.account, "input"): c.input, (c.account, "output"): c.output,
                         (c.account, "cached_input"): c.cached_input, (c.account, "reasoning"): c.reasoning}
@@ -182,7 +186,7 @@ def reconcile(journals, stamp, detail, testing):
     observed = Counter({k: n for k, n in detail.items() if testing or k[0] in monitored or k[1] in ROUTES})
     if not due <= observed <= possible:
         raise Trip("scrape and journal disagree")
-    return due == observed == possible and not any(j.open for j in journals.values())
+    return not pending and due == observed == possible and not any(j.open for j in journals.values())
 
 
 def paused():
