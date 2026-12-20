@@ -773,7 +773,7 @@ Use the same `pr_reviewer_mode` on both hosts. Quote `"off"` in YAML.
 | `packaged` | Stopped and disabled | Enabled and running on 127.0.0.1 port 8478 |
 
 **Prepare while both hosts are still in legacy mode.** The owner-reviewed
-`group_vars/reviewers.yml` pins the private reviewer wheel (v0.3.1 since 2026-12-20) and SHA-256 for both hosts.
+`group_vars/reviewers.yml` pins the private reviewer wheel (v0.3.2 since 2026-12-21) and SHA-256 for both hosts.
 The host checks its local wheel first. If the file is missing or fails SHA-256
 verification, a host-local helper reads the packaged bot PAT and downloads over
 HTTPS. The PAT stays on the reviewer. git.chifor.me serves the release download
@@ -862,8 +862,8 @@ verified cache nor the PAT fails its converge with a message pointing here (revi
 running, but that host's later tasks wait for the fix).
 
 ```bash
-sha=20f83fb33ec6920bc16cb22918d576ab1e1dfa895d3a280f44b175f2e7da4867
-wheel=reviewer-0.3.1-py3-none-any.whl
+sha=65e4bfe8cfcf2608e6fe4105bf65b3be2a831020b04758351ac8efe511cff38b
+wheel=reviewer-0.3.2-py3-none-any.whl
 echo "$sha  $wheel" | sha256sum -c -          # the local copy; stop on FAILED
 host=reviewer-1  # repeat with reviewer-2
 # The wheel and the helper need Python >= 3.11 (requires-python, hashlib.file_digest).
@@ -1101,34 +1101,36 @@ merge guard: veto with `no-automerge` instead.
   suspended through validation or completed rollback and verified inventory
   on main, even across scheduled runs. This suspends the whole fleet.
 
-#### Upgrade to 0.3.1 (2026-12-20)
+#### Upgrading the packaged reviewer
 
-[Release v0.3.1](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.1) (tag on
-`4d15523`, wheel built reproducibly, two clean builds identical) adds per-model
-`model_inflight`, `model_busy_seconds_total` and `model_calls_total` metrics (reviewer #41),
-`export-coord --skip-closed` (reviewer #42), and reads a one-page Gitea review list twice when it
-hides rows or is near the page limit (reviewer #43; fixes reviewer #39 and a pre-existing race
-that could merge over an objection). No policy, protocol or configuration change; 0.3.0 and
-0.3.1 interoperate.
+One procedure for every release. The table gives each version's wheel and what to verify; the
+**rollback** target is the row above.
 
-The window conditions below (DECISION E, A onward) governed the legacy-to-packaged cut-over and do
-not apply to this upgrade, which follows these steps. The operator scheduled it on 2026-12-20 under
-the owner's standing approval for ailab changes. Verification records:
-`/workspace/archive/llmr-tools/briefs/r031-verify-draft3-result.md` (reviewer #43, PASS-WITH-NITS at
-`54bcd17`; its small-page-size nit is closed by the merged 25-deletion bound) and
-`/workspace/archive/llmr-tools/briefs/r031-verify-export2-result.md` (reviewer #42, PASS-WITH-NITS at
-`a7cfb60`).
+| Version | Pinned | Wheel SHA-256 | Changes | Version-specific check |
+| --- | --- | --- | --- | --- |
+| 0.3.0 | 2026-12-19 (live at the 2026-12-20 CUT) | `e6b44a19c743d5fec297acc2ed470b1350611c5525089eb47110839be3f50f53` | multipart review (ADR 0020) | — |
+| [0.3.1](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.1) | 2026-12-20 | `20f83fb33ec6920bc16cb22918d576ab1e1dfa895d3a280f44b175f2e7da4867` | per-model `model_inflight`, `model_busy_seconds_total`, `model_calls_total` (reviewer #41); `export-coord --skip-closed` (#42); one-page Gitea review lists read twice when hiding rows or near the limit (#43, fixes #39) | `reviewer_model_busy_seconds_total` for every configured seat and model (new in 0.3.1, emitted from startup) |
+| [0.3.2](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.2) | 2026-12-21 | `65e4bfe8cfcf2608e6fe4105bf65b3be2a831020b04758351ac8efe511cff38b` | multi-page Gitea review lists read backwards so the merge guard cannot miss an objection; a review list without `X-Total-Count` refuses (reviewer #44); refusal cleanup recovers on fresh evidence and parks on throttles, one unreadable PR no longer blocks other rights (#37) | none beyond the common checks: the running-version proof is the unit's start time |
+
+Every wheel is built reproducibly from its tag (two clean builds identical; the served asset hashes
+the same). No release in the table changes policy, protocol or configuration, and each interoperates
+with the one before. The window conditions below (DECISION E, A onward) governed the
+legacy-to-packaged cut-over, not these upgrades; the operator schedules each one under the owner's
+standing approval for ailab changes. Verification records:
+`/workspace/archive/llmr-tools/briefs/r031-verify-draft3-result.md` and
+`r031-verify-export2-result.md` (0.3.1), `r032-verify-pages-result.md` and
+`r032-verify-refusal-result.md` (0.3.2), each PASS-WITH-NITS with every nit addressed.
 
 **Merging the pin is the rollout:** the daily converge applies main to both reviewers, so the pin
 lands only after both are drained, with the scheduler suspended from before the merge until the
 upgrade, or its rollback, is verified.
 
-1. Pre-seed the new wheel on both hosts with the recipe above (the `sha`/`wheel` values there
-   are the 0.3.1 pin) and read it back (required, see
-   [download status](#reviewer-wheel-download-status)). Confirm the **rollback** wheel is still
-   on both hosts and verifies, so a rollback converge can install it: `sha256sum -c` against the
-   previous pin (0.3.0: `e6b44a19c743d5fec297acc2ed470b1350611c5525089eb47110839be3f50f53` for
-   `reviewer-0.3.0-py3-none-any.whl` under `/opt/reviewer/<sha256>/`), else pre-seed it too.
+1. Pre-seed the new wheel on both hosts with the recipe above (the `sha`/`wheel` values there are
+   the current pin) and read it back (required, see
+   [download status](#reviewer-wheel-download-status)). Confirm the **rollback** wheel (the table's
+   previous row) is still on both hosts under `/opt/reviewer/<sha256>/` and verifies with
+   `sha256sum -c`, so a rollback converge can install it; else pre-seed it too. The role never
+   prunes old wheel directories.
 2. Suspend the scheduled converge as in "Suspend the scheduled converge first" above: confirm no
    run is in flight (the `flock` check and the log tail), then disable `ailab-fleet-converge` and
    confirm `Status: Disabled`. This pauses scheduled convergence for the whole fleet: keep it short.
@@ -1138,16 +1140,15 @@ upgrade, or its rollback, is verified.
    version with `approve = true` until step 5 passes or fails. Run step 5 at once after the converge.
 4. Only now merge the pin to main, and converge both hosts in one batch from main. A pin change
    must restart the service on each host.
-5. Verify on both, immediately: `reviewer --version` reports 0.3.1 (the installed executable);
-   the unit is active **and** started after the install (`systemctl show reviewer -p
+5. Verify on both, immediately: `reviewer --version` reports the new version (the installed
+   executable); the unit is active **and** started after the install (`systemctl show reviewer -p
    ActiveEnterTimestamp` later than the converge's install task, or `reviewer_uptime_seconds` below
-   the time since then), so the running process is the one installed; the 0.3.1-only
-   `reviewer_model_busy_seconds_total` exists for every configured seat and model; `approve = true`;
-   and the policy digest unchanged. 0.3.1 emits that series from startup, zero included (on
-   2026-12-20 all four models showed it 9 s after the restart): read it at once from the instance's
-   own `/metrics` on the host, or allow up to two minutes for the node exporter's 60 s textfile write
-   and the next scrape before counting its absence in Prometheus as a failure. An instance the converge did not restart still runs the old
-   version: that is a failed check, never a reason to resume it.
+   the time since then), so the running process is the one installed; the table's
+   version-specific check; `approve = true`; and the policy digest unchanged. A metric check reads
+   the instance's own `/metrics` on the host at once, or allows up to two minutes for the node
+   exporter's 60 s textfile write and the next scrape before counting an absence in Prometheus as
+   a failure (0.3.1's series showed 9 s after its restart). An instance the converge did not
+   restart still runs the old version: that is a failed check, never a reason to resume it.
 6. On any failed check, pause the affected instances again through the API (`reviewer_pause`; the
    restart cleared it) and roll back (below). Otherwise confirm healthy sweeps and that
    `reviewer_status` reports `paused: false` on both. Every instance that passed step 5 was
@@ -1158,14 +1159,14 @@ upgrade, or its rollback, is verified.
 
 Rollback, with the scheduler still suspended: pause and drain both (step 3), confirm the rollback
 wheel is pre-seeded and verifies on both (step 1), merge the revert of the pin to main, converge both
-hosts the same way, verify as in step 5 for 0.3.0 (without the 0.3.1-only series), then step 7. The
-restart clears the pause again. 0.3.0 reads everything 0.3.1 wrote.
+hosts the same way, verify as in step 5 for the previous version (with that row's check), then step
+7. The restart clears the pause again. Each release reads everything its successor in the table wrote.
 
 #### Window conditions (DECISION E, 2026-12-20)
 
 Use this order with the detailed procedures below. The decision record is
 `/workspace/archive/fable-reviews/real-window-gonogo-20261220-ALIGNED.md`.
-Conditional GO applied to **0.3.0 only**. It rejected the first 0.3.1 candidate (reviewer #40), which accepted any missing page during draft churn and could hide an objection, duplicate a POST or credit a landing to the wrong publication right. The released 0.3.1 replaced that fix (reviewer #43: a one-page list is read twice; multi-page gaps still refuse); see "Upgrade to 0.3.1".
+Conditional GO applied to **0.3.0 only**. It rejected the first 0.3.1 candidate (reviewer #40), which accepted any missing page during draft churn and could hide an objection, duplicate a POST or credit a landing to the wrong publication right. The released 0.3.1 replaced that fix (reviewer #43: a one-page list is read twice; multi-page gaps still refuse); see "Upgrading the packaged reviewer".
 
 **A. Obtain the owner decisions (10) and set the rollback clock (9).** Before scheduling,
 record the slot, staffed abort authority, decision deadline and owner acceptance of
