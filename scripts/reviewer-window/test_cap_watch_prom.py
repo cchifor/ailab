@@ -2,7 +2,7 @@ import io
 import json
 import sys
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -55,6 +55,7 @@ class PromCapTest(unittest.TestCase):
         self.now = self.enterContext(patch.object(cap.time, "time", return_value=1797618227))
         self.sleep = self.enterContext(patch.object(cap.time, "sleep", side_effect=self.advance))
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
+        self.enterContext(redirect_stderr(io.StringIO()))
         self.http = self.enterContext(patch.object(cap.http.client, "HTTPConnection"))
         self.connection = self.http.return_value
         self.enterContext(patch.object(cap, "plan", return_value=PLAN))
@@ -80,6 +81,14 @@ class PromCapTest(unittest.TestCase):
     def run_watch(self, *args):
         with patch.object(sys, "argv", ["cap_watch_prom", "--plan", "plan", *args]):
             return cap.main()
+
+    def test_dead_tee_rings_on_stderr(self):
+        self.connection.getresponse.side_effect = TimeoutError()
+        with patch("sys.stdout") as out, patch("sys.stderr", new=io.StringIO()) as err:
+            out.write.side_effect = BrokenPipeError()
+            self.assertEqual(self.run_watch("--selftest-live", "ids"), 2)
+            self.assertIn("\aTRIP", err.getvalue())
+            self.assertIn(cap.STOP, err.getvalue())
 
     def test_later_call_cannot_explain_earlier_scrape(self):
         self.responses(BEFORE, self.isolated())

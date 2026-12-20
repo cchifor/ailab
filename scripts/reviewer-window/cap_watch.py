@@ -9,6 +9,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from cap_alarm import trip
 from cap_controls import MARKERS, advance, markers
 from cap_journal import Journal, PROVIDERS, Trip, count, plan, proof
 from window_api import request, reviewer
@@ -272,8 +273,7 @@ def main():
             watch(bindings, args.keys, args.requests, args.tokens, args.window_end, args.controls)
     except (Exception, KeyboardInterrupt) as exc:
         reason = str(exc) if isinstance(exc, Trip) else f"STALE-COUNTER unreadable ({type(exc).__name__})"
-        print(f"\aTRIP {reason}\nSTOP BOTH HOSTS NOW\n{STOP}", flush=True)
-        return 2
+        return trip(f"{reason}\nSTOP BOTH HOSTS NOW\n{STOP}")
     return 0
 
 

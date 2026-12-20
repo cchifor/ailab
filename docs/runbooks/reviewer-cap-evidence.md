@@ -245,7 +245,12 @@ the lab. Prepare these commands on each stop console.
    TRIP and exit 2 on each run. Separately suspend a watcher machine,
    block tee, close its terminal, send HUP and kill the process. Require
    the **other machine's** audible alarm by deadline even with no exit
-   line. Record the signal or timeout when no process exit code exists.
+   line. Break the tee pipe on each watcher and verify the terminal
+   still rings and prints TRIP and the stop command on stderr with
+   watcher exit 2. Kill each backup deadman, stall its ACK stream and
+   suspend the backup machine in separate runs. Require the opposite
+   machine's supervisor to ring within the original 11/14 s deadline.
+   Record the signal or timeout when no process exit code exists.
 4. **Stop for real on each simulated trip.** Each primary, backup and
    alternate must personally execute the guarded off play. Reset between
    drills. Trip while legacy is publishing, verify both reviewbot units

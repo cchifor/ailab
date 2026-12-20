@@ -1117,7 +1117,8 @@ the DELETE procedure, its limits and open-call containment.
 Assign named primary and alternate operators in the ledger. Use **separate
 machines** for the key watcher, Prometheus watcher and backup stop console,
 each with independent power, access and working forwards as needed. Staff
-the backup continuously. It monitors both heartbeat streams. The credential
+the backup continuously. It monitors both heartbeat streams. Each watcher
+machine supervises the backup deadman for the other watcher. The credential
 holder works in parallel with the host stop. Require an independent recovery
 console and a clean pinned stop checkout. Test audible bells on every console.
 Disallow sleep. Loss of a console, alarm, operator or link is a trip.
@@ -1227,15 +1228,26 @@ python3 "$W/cap_watch_prom.py" --plan "$PLAN" --attempts "$PROM_ATTEMPTS" --toke
 
 On the independent backup console follow each **new** log over a separate
 read-only SSH connection (verified simple absolute paths, one terminal
-each). Keep alarm output directly on the audible terminal.
+each). Keep stderr directly on an audible terminal on every machine.
+Never pipe stderr through tee. Each deadman acknowledges only validated
+beats and an ordered final handoff.
 
 ```bash
-ssh -n "$KEY_MACHINE" "tail -n 0 -F -- '$KEY_LOG'" | python3 "$W/cap_deadman.py" keys
-ssh -n "$PROM_MACHINE" "tail -n 0 -F -- '$PROM_LOG'" | python3 "$W/cap_deadman.py" prom
+# Backup machine
+ssh -n "$KEY_MACHINE" "tail -n 0 -F -- '$KEY_LOG'" | python3 "$W/cap_deadman.py" keys | tee "$ESCROW/keys.ack"
+ssh -n "$PROM_MACHINE" "tail -n 0 -F -- '$PROM_LOG'" | python3 "$W/cap_deadman.py" prom | tee "$ESCROW/prom.ack"
+# Prometheus machine, separate terminal. KEY_ACK is the absolute backup path to keys.ack.
+ssh -n "$BACKUP_MACHINE" "tail -n 0 -F -- '$KEY_ACK'" | python3 "$W/cap_deadman.py" keys --supervise
+# Key machine, separate terminal. PROM_ACK is the absolute backup path to prom.ack.
+ssh -n "$BACKUP_MACHINE" "tail -n 0 -F -- '$PROM_ACK'" | python3 "$W/cap_deadman.py" prom --supervise
 ```
 
-Require both ARMED, fresh heartbeats on both consoles and the backup,
-and recorded baselines and limits before entering the freeze. The key
+Start the supervisors during legacy monitoring. They check the original
+timestamps and phase sequence in the backup ACKs. No second timeout is
+added. Require both ARMED, fresh heartbeats on both consoles and the
+backup, both VERIFIED streams, and recorded baselines and limits before
+entering the freeze. Keep both supervisors staffed through their FINAL
+bells. Any missing ACK, deadman or supervisor is a trip. The key
 poll sleeps 3 s. `window_api.py` has a 10 s socket timeout and the watcher's
 daemon worker enforces a tighter 9 s total deadline across status, journal
 and usage, including trickling responses. Prometheus sleeps 5 s with
@@ -1460,8 +1472,9 @@ file presence and order only. Wait for both `finish.authorized` heartbeats.
 On the key machine `touch "$ESCROW/controls/finish"`. Require final DRAINED
 and exit 0, then on the Prometheus machine `touch "$ESCROW/controls/finish"`.
 Require both status checks paused with empty jobs, FINAL on fresh
-post-drain router and restart scrapes and exit 0. Verify both alarm
-consoles received the final markers and rang their FINAL bells. Record final deltas and reconcile
+post-drain router and restart scrapes and exit 0. Verify both backup
+deadmen and both supervisors rang their FINAL bells and exited 0.
+Record final deltas and reconcile
 spend before resuming. Keep the attention poller running.
 
 **Abort checklist (8).** Throughout A–G, stop on any one of these triggers.

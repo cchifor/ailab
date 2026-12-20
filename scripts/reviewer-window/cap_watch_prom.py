@@ -11,6 +11,7 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import urlencode
 
+from cap_alarm import trip
 from cap_controls import MARKERS, advance, markers
 from cap_journal import Journal, PROVIDERS, SKEW, Trip, plan, proof
 from window_api import reviewer
@@ -328,8 +329,7 @@ def main():
             watch(limits, args.finish_file, bindings)
     except (Exception, KeyboardInterrupt) as exc:
         reason = str(exc) if isinstance(exc, Trip) else f"unreadable ({type(exc).__name__})"
-        print(f"\aTRIP Prometheus {reason}\nSTOP BOTH HOSTS NOW\n{STOP}", flush=True)
-        return 2
+        return trip(f"Prometheus {reason}\nSTOP BOTH HOSTS NOW\n{STOP}")
     return 0
 
 

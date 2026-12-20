@@ -5,7 +5,7 @@ import sys
 import threading
 import time
 import unittest
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from dataclasses import replace
 from pathlib import Path
 from unittest.mock import Mock, patch
@@ -29,6 +29,7 @@ class CapTest(unittest.TestCase):
         self.clock = self.enterContext(patch.object(cap, "clock", return_value=0))
         self.sleep = self.enterContext(patch.object(cap.time, "sleep", side_effect=self.advance))
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
+        self.enterContext(redirect_stderr(io.StringIO()))
         self.http = self.enterContext(patch("cap_journal.request"))
         self.http.side_effect = self.rows
         self.calls = []
@@ -58,6 +59,13 @@ class CapTest(unittest.TestCase):
 
     def guard(self, requests=5, tokens=50000):
         return cap.Guard("reviewer-1", PLAN["reviewer-1"], requests, tokens, NOW + 3600, False)
+
+    def test_dead_tee_rings_on_stderr(self):
+        with patch("sys.stdout", new=Mock()) as out, patch("sys.stderr", new=io.StringIO()) as err:
+            out.write.side_effect = BrokenPipeError()
+            self.assertEqual(self.run_watch(), 2)
+            self.assertIn("\aTRIP", err.getvalue())
+            self.assertIn(cap.STOP, err.getvalue())
 
     def test_slow_baseline_does_not_spend_first_poll_budget(self):
         def slow_baseline(key):
