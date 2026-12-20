@@ -138,11 +138,12 @@ pr_reviewer_repos:
   # Record: docs/runbooks/repository-template-reviewer-onboarding.md.
   - cchifor/repository-template
   # Home (owner request, 2026-12-20: "add https://git.chifor.me/cchifor/home repository to reviewer's list so
-  # they can review it"): the smart-home repository, on repository template v2.1.0. Same two-persona review and
-  # reviewer merges as cchifor/repository-template, and the bots-only main rule cchifor/specpulse got at its
-  # onboarding, applied by scripts/owner-ops/reviewer-onboard-check.ops before this entry merges: its template-owned
-  # CI reports `CI / check (pull_request)`, not `verify`. Its PRs come from workstation-bot, already a merge author.
-  # Record: docs/runbooks/home-reviewer-onboarding.md.
+  # they can review it"): the smart-home repository, on repository template v2.1.0. The request covers review. The
+  # rest are choices made at onboarding (operator, mirroring the latest onboardings, under the owner's standing
+  # approval of ailab changes): reviewer merges as for cchifor/repository-template, and the bots-only main rule
+  # cchifor/specpulse got at its onboarding, applied by scripts/owner-ops/reviewer-onboard-check.ops before this
+  # entry merges (its template-owned CI reports `CI / check (pull_request)`, not `verify`). Its PRs come from
+  # workstation-bot, already a merge author. Record: docs/runbooks/home-reviewer-onboarding.md.
   - cchifor/home
 # PRs authored by the reviewer identities are never reviewed (no bot->bot trigger loops).
 pr_reviewer_ignore_authors:

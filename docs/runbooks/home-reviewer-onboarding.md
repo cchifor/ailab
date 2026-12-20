@@ -14,6 +14,10 @@ switch, its merge authors and its owner-only paths. On 2026-12-20 the switch was
 
 ## Choices
 
+The owner's request covers review. The choices below were made at onboarding by the operator, who directed this
+onboarding to mirror the latest one. They fall under the owner's standing approval of ailab changes. Any pull request
+can still be held with `no-automerge`.
+
 - **Review and bot merge**, as for `cchifor/repository-template` (2026-12-13), the latest onboarding.
 - **The bots-only `main` rule** that `cchifor/specpulse` got at its onboarding (2026-11-25), the rule of
   `cchifor/workbricks-apps`. Home's `main` was unprotected, so any writer could merge a pull request nobody reviewed.
@@ -90,10 +94,17 @@ owner-only paths say.
    - Each host now discovers twelve repositories. The full-cutover section of `dev-workers.md` counts eleven: that
      was the set on 2026-12-19.
 
-**Between steps 1 and 4** the open pull requests need two reviewer approvals that cannot exist yet. Only the owner
-can merge then, with the admin override (a force merge). The reviewers pick up #8 and #9 on their first sweep after
-the converge. If both are clean, CI is green and the switch is on, the bots merge them: neither carries
-`no-automerge`.
+**Between steps 1 and 4** home's pull requests need two reviewer approvals that cannot exist yet.
+- That window runs from the owner operation to the first converge of both reviewer hosts from a `main` that holds
+  this change. It has no fixed length. The planned converge is the operator's reviewer 0.3.1 window (ailab#2551).
+- Meanwhile only the owner can merge there, with the admin override (a force merge). Otherwise the pull requests wait
+  for the reviewers.
+- The reviewers pick up every open pull request on their first sweep after the converge, #8 and #9 included.
+- The bots merge an eligible pull request once every policy and protection check passes: an allowed author, no
+  `no-automerge`, both personas clean at the head, `CI / check (pull_request)` green, the switch on, and the branch
+  up to date with `main`.
+- #8 and #9 were deliberately left unlabelled at onboarding (operator instruction: the onboarding does not act on
+  them). To hold one for a deliberate release, add `no-automerge` before the converge.
 
 ## Verify the first review
 
@@ -105,9 +116,8 @@ After the converge, on both hosts:
   `reviewer-claude` (47) or `reviewer-codex` (48). Its last `<!-- review-bot:v1 persona=... head=<full sha> ... -->`
   marker names that head. The persona is the kind (`claude`, `codex`) or its neutral id (`r-` and 8 hex characters),
   as `scripts/reviewer-window/audit.py` accepts.
-- **Merges.** A clean verdict is `APPROVED`, and the two count toward the two required approvals. A clean pair at the
-  head, with `CI / check (pull_request)` green and the switch on, ends in a merge by `reviewer-claude` or
-  `reviewer-codex`.
+- **Merges.** A clean verdict is `APPROVED`, and the two count toward the two required approvals. An eligible pull
+  request (above) ends in a merge by `reviewer-claude` or `reviewer-codex`.
 - **Outdated branches.** The rule blocks outdated branches, so merging #8 or #9 makes the other one outdated. Its
   author updates the branch, and both personas review the new head.
 
@@ -122,9 +132,21 @@ After the converge, on both hosts:
 ## Rollback
 
 In this order:
-1. remove the allowlist entry through review;
-2. converge both hosts;
-3. only then remove the protection and the reviewers' access.
+1. **Remove the allowlist entry through review.** In the same change:
+   - remove `cchifor/home` from `pr_reviewer_repos`;
+   - remove it from `REPOS` in `scripts/reviewer-window/audit.py`;
+   - remove it from `AllowlistDefaultsTest.EXPECTED` in `scripts/tests/test_reviewbot.py`;
+   - set the repository count in `scripts/reviewer-window/test_audit.py` back to eleven;
+   - then run the validation below.
+2. **Converge both hosts.**
+3. **Only then remove the protection and the reviewers' access.** This is an owner operation, through
+   `scripts/gitea-owner-op.sh` with a one-off ops file (`# scopes: write:repository`), never a hand-minted token:
+
+   ```text
+   DELETE /repos/cchifor/home/branch_protections/main - 204
+   DELETE /repos/cchifor/home/collaborators/reviewer-claude - 204
+   DELETE /repos/cchifor/home/collaborators/reviewer-codex - 204
+   ```
 
 Posted reviews stay.
 

@@ -478,10 +478,12 @@ class GiteaOwnerOpTest(unittest.TestCase):
         def calls(path):
             with open(path, encoding="utf-8") as f:
                 return [l for l in f.read().splitlines() if l.startswith("# scopes:") or (l and not l.startswith("#"))]
-        ops = calls(REVIEWER)
+        ops, ops_check = calls(REVIEWER), calls(REVIEWER_CHECK)
         self.assertEqual(ops[0], "# scopes: write:repository")
-        self.assertEqual(calls(REVIEWER_CHECK), [l.replace("reviewer-onboard-protection.json",
-                                                           "reviewer-onboard-protection-check.json") for l in ops])
+        self.assertEqual(ops_check[:-1], ops[:-1])
+        self.assertEqual(ops[-1], "POST /repos/cchifor/${REPO}/branch_protections reviewer-onboard-protection.json 201")
+        self.assertEqual(ops_check[-1],
+                         "POST /repos/cchifor/${REPO}/branch_protections reviewer-onboard-protection-check.json 201")
         # gitea-owner-merge.sh's gate for cchifor/home requires exactly the context the rule requires.
         with open(os.path.join(PRESETS, "required-contexts-home.txt"), encoding="utf-8") as f:
             contexts = [l for l in f.read().splitlines() if l.strip() and not l.lstrip().startswith("#")]
