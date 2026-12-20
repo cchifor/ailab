@@ -190,6 +190,57 @@ def reconcile(journals, stamp, detail, testing):
     return not pending and due == observed == possible and not any(j.open for j in journals.values())
 
 
+def legacy(host):
+    # Independent SSH forwards to node_exporter. Legacy writes the textfile every 15s.
+    port = {"reviewer-1": 19100, "reviewer-2": 29100}[host]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", "/metrics")
+        response = conn.getresponse()
+        if response.status != 200:
+            raise Trip("legacy metrics unavailable")
+        body = response.read().decode()
+    finally:
+        conn.close()
+    persona = PROVIDERS[host]
+    heartbeat, = re.findall(r'^reviewbot_heartbeat_timestamp_seconds\{persona="' + persona
+                            + r'"\} ([0-9.e+]+)$', body, re.M)
+    reviews, = re.findall(r'^reviewbot_llm_seat_reviews_total\{persona="' + persona
+                          + r'",seat="r"\} ([0-9]+)$', body, re.M)
+    if not -2 <= time.time() - float(heartbeat) <= 25:
+        raise Trip("stale legacy metrics")
+    return int(reviews)
+
+
+class LegacyDrain:
+    """Check legacy replies against their own journal without a per-key allowance."""
+
+    def __init__(self, host, binding):
+        self.host = host
+        self.journal = Journal(host, dict(binding, key=binding["legacy_key"]))
+        self.base = self.previous = legacy(host)
+        self.drained = False
+
+    def poll(self, draining):
+        if self.drained:
+            self.journal.poll()
+            if self.journal.open or len(self.journal.calls) != self.previous - self.base:
+                raise Trip(f"{self.host} legacy activity after drain")
+            return
+        observed = legacy(self.host)
+        self.journal.poll()
+        calls = self.journal.calls
+        served = observed - self.base
+        # The textfile can trail a completion by its publication delay plus one poll.
+        due = sum(c.ended <= (time.time() - 25 - MAX_GAP) * 1000 for c in calls.values())
+        print(self.host, "legacy reviews", observed, "delta", served, "completed", len(calls), flush=True)
+        if (observed < self.previous or not due <= served <= len(calls)
+                or (draining and (served != len(calls) or self.journal.open))):
+            raise Trip(f"STALE-COUNTER {self.host} legacy replies or drain disagree with journal")
+        self.previous = observed
+        self.drained = draining
+
+
 def paused():
     for host in PROVIDERS:
         status = reviewer(host)
@@ -203,22 +254,31 @@ class Guard:
         self.testing = testing
         self.accounts = {a: PROVIDERS[h] for h, row in bindings.items() for a in row["accounts"]}
         self.last = clock()
-        self.journals = bounded(self.last + MAX_GAP, lambda: {h: Journal(h, b) for h, b in bindings.items()})
+
+        def baseline():
+            packaged = {h: Journal(h, b) for h, b in bindings.items()}
+            drains = {} if testing else {h: LegacyDrain(h, b) for h, b in bindings.items()}
+            return packaged, drains
+
+        self.packaged, self.drains = bounded(self.last + MAX_GAP, baseline)
+        self.journals = self.packaged | {f"legacy-{h}": d.journal for h, d in self.drains.items()}
         self.stamp, self.previous, self.process, self.restart_stamp = self.sample()
         self.baseline = self.previous
         self.reconcile_by = None
         self.advanced = self.last
         print("baseline", self.stamp, self.process, deltas(self.baseline, {})[0], "delta limits", limits, flush=True)
 
-    def sample(self, omit_tokens=False, finishing=False):
+    def sample(self, omit_tokens=False, finishing=False, draining_legacy=False):
         def read():
             selector = '{job="llm-router",__name__=~"up|llm_router_(attempts|tokens|requests)_total"'
             if omit_tokens:
                 selector += ',__name__!="llm_router_tokens_total"'
             (instance, pod, stamp), current = parse(query(selector + '}'), self.accounts)
             process, restart_stamp = generation(pod)
-            for journal in self.journals.values():
+            for journal in self.packaged.values():
                 journal.poll()
+            for drain in self.drains.values():
+                drain.poll(draining_legacy)
             if finishing:
                 paused()
                 if any(j.open for j in self.journals.values()):
@@ -230,8 +290,8 @@ class Guard:
         self.last = started
         return result
 
-    def check(self, finishing=False):
-        stamp, current, process, restart_stamp = self.sample(finishing=finishing)
+    def check(self, finishing=False, draining_legacy=False):
+        stamp, current, process, restart_stamp = self.sample(finishing=finishing, draining_legacy=draining_legacy)
         if process != self.process or restart_stamp < self.restart_stamp:
             raise Trip("router restart or stale generation")
         if self.previous.keys() - current.keys():
@@ -300,7 +360,7 @@ def watch(limits, finish, bindings):
         phase = MARKERS[index - 1] if index else "legacy"
         if ending is None and phase == "finish":
             ending = time.time()
-        hits = guard.check(finishing=ending is not None)
+        hits = guard.check(finishing=ending is not None, draining_legacy=phase == "legacy.drained")
         if hits:
             raise Trip("limit reached: " + ", ".join(sorted(hits)))
         print("HEARTBEAT prom", time.time(), phase, flush=True)

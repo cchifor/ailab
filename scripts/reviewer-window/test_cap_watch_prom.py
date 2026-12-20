@@ -6,7 +6,7 @@ from contextlib import redirect_stderr, redirect_stdout
 from copy import deepcopy
 from pathlib import Path
 from tempfile import TemporaryDirectory
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 
 import cap_watch_prom as cap
@@ -59,12 +59,15 @@ class PromCapTest(unittest.TestCase):
         self.http = self.enterContext(patch.object(cap.http.client, "HTTPConnection"))
         self.connection = self.http.return_value
         self.enterContext(patch.object(cap, "plan", return_value=PLAN))
+        self.legacy = self.enterContext(patch.object(cap, "legacy", return_value=0))
         self.journal = self.enterContext(patch("cap_journal.request", side_effect=self.rows))
         self.status = self.enterContext(patch.object(cap, "reviewer", return_value={"paused": True, "jobs": []}))
 
-    def rows(self, url, env):
+    def rows(self, url, env, **changes):
+        if "key_old" in url:
+            return [], {}
         provider = "claude" if "key_a" in url else "codex"
-        return ([row(provider, provider)] if self.clock() else []), {}
+        return ([row(provider, provider, **changes)] if self.clock() else []), {}
 
     def advance(self, seconds):
         self.clock.return_value += seconds
@@ -82,6 +85,44 @@ class PromCapTest(unittest.TestCase):
         with patch.object(sys, "argv", ["cap_watch_prom", "--plan", "plan", *args]):
             return cap.main()
 
+    def legacy_rows(self, url, env):
+        if not self.clock() or "key_old" not in url:
+            return [], {}
+        key, provider = ("key_old_a", "claude") if "key_old_a" in url else ("key_old_b", "codex")
+        return [row(provider, "old-" + provider, principalId="key:" + key)], {}
+
+    def test_legacy_and_packaged_share_one_route_allowance(self):
+        after_cut = self.isolated()
+        for series in after_cut["data"]["result"]:
+            first, last = series["values"]
+            last[:] = [1797618235, str(2 * int(last[1]) - int(first[1]))]
+        self.responses(BEFORE, self.isolated(), after_cut)
+        self.journal.side_effect = self.legacy_rows
+        guard = cap.Guard(dict(LIMITS, requests=4), PLAN)
+        self.advance(5)
+        self.legacy.return_value = 1
+        self.assertFalse(guard.check(draining_legacy=True))
+        self.assertTrue(guard.settled)
+        self.assertEqual(guard.delta["requests"], 2)
+        self.legacy.side_effect = AssertionError("no textfile after stop")
+        self.journal.side_effect = lambda url, env: (
+            self.legacy_rows(url, env) if "key_old" in url else self.rows(url, env))
+        self.advance(5)
+        self.assertEqual(guard.check(), {"requests"})
+        self.assertEqual(guard.delta, {"requests": 4, "attempts": 4, "tokens": 520})
+
+    def test_legacy_missing_reply_and_post_drain_activity_trip(self):
+        for drained in [False, True]:
+            with self.subTest(drained=drained):
+                self.clock.return_value = 0
+                self.responses(BEFORE, BEFORE, self.isolated())
+                self.journal.side_effect = self.legacy_rows
+                guard = cap.Guard(LIMITS, PLAN)
+                self.assertFalse(guard.check(draining_legacy=drained))
+                self.advance(5)
+                with self.assertRaisesRegex(cap.Trip, "after drain" if drained else "legacy replies"):
+                    guard.check(draining_legacy=True)
+
     def test_dead_tee_rings_on_stderr(self):
         self.connection.getresponse.side_effect = TimeoutError()
         with patch("sys.stdout") as out, patch("sys.stderr", new=io.StringIO()) as err:
@@ -94,8 +135,7 @@ class PromCapTest(unittest.TestCase):
         self.responses(BEFORE, self.isolated())
         guard = cap.Guard(dict.fromkeys(cap.FIELDS, 1000), PLAN)
         self.advance(10)
-        self.journal.side_effect = lambda url, env: (
-            [row("claude" if "key_a" in url else "codex", endedAt=1797618232001)], {})
+        self.journal.side_effect = lambda *args: self.rows(*args, endedAt=1797618232001)
         with self.assertRaisesRegex(cap.Trip, "disagree"):
             guard.check()
 
@@ -108,8 +148,7 @@ class PromCapTest(unittest.TestCase):
                 self.responses(BEFORE, self.idle_scrape(1797618230))
                 guard = cap.Guard(LIMITS, PLAN)
                 self.advance(10)
-                self.journal.side_effect = lambda url, env: (
-                    [row("claude" if "key_a" in url else "codex", endedAt=1797618230000 + offset)], {})
+                self.journal.side_effect = lambda *args: self.rows(*args, endedAt=1797618230000 + offset)
                 self.assertFalse(guard.check())
                 self.assertFalse(guard.settled)
 
@@ -371,6 +410,20 @@ class PromCapTest(unittest.TestCase):
         self.assertEqual(self.run_watch("--selftest-live", "ids"), 2)
         self.assertIn(cap.STOP, self.output.getvalue())
         self.assertNotIn("private", self.output.getvalue())
+
+
+class LegacyTest(unittest.TestCase):
+    def test_legacy_forward(self):
+        response = Mock(status=200)
+        response.read.return_value = (b'reviewbot_heartbeat_timestamp_seconds{persona="claude"} 1797618210\n'
+                                      b'reviewbot_llm_seat_reviews_total{persona="claude",seat="r"} 12\n')
+        with patch.object(cap.time, "time", return_value=1797618211) as now, \
+                patch.object(cap.http.client, "HTTPConnection") as conn:
+            conn.return_value.getresponse.return_value = response
+            self.assertEqual(cap.legacy("reviewer-1"), 12)
+            now.return_value += 26
+            with self.assertRaises(cap.Trip):
+                cap.legacy("reviewer-1")
 
 
 if __name__ == "__main__":

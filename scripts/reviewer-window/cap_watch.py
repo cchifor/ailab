@@ -1,9 +1,7 @@
-"""Attended freeze-wide stop rules for the two reviewer keys. Never executes the stop."""
+"""Attended freeze-wide stop rules for the two packaged reviewer keys. Never executes the stop."""
 import argparse
-import http.client
 import json
 import queue
-import re
 import threading
 import time
 from dataclasses import asdict, dataclass
@@ -69,28 +67,6 @@ def usage(key):
                   count(u["journalSince"]))
 
 
-def legacy(host):
-    # Independent SSH forwards to node_exporter. Legacy writes the textfile every 15s.
-    port = {"reviewer-1": 19100, "reviewer-2": 29100}[host]
-    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
-    try:
-        conn.request("GET", "/metrics")
-        response = conn.getresponse()
-        if response.status != 200:
-            raise Trip("legacy metrics unavailable")
-        body = response.read().decode()
-    finally:
-        conn.close()
-    persona = PROVIDERS[host]
-    heartbeat, = re.findall(r'^reviewbot_heartbeat_timestamp_seconds\{persona="' + persona
-                            + r'"\} ([0-9.e+]+)$', body, re.M)
-    reviews, = re.findall(r'^reviewbot_llm_seat_reviews_total\{persona="' + persona
-                          + r'",seat="r"\} ([0-9]+)$', body, re.M)
-    if not -2 <= time.time() - float(heartbeat) <= 25:
-        raise Trip("stale legacy metrics")
-    return int(reviews)
-
-
 def replies(host, finishing):
     status = reviewer(host)
     if finishing and (status["paused"] is not True or status["jobs"] != []):
@@ -127,7 +103,7 @@ def bounded(key, deadline, read):
 
 
 class Guard:
-    def __init__(self, host, binding, requests, tokens, testing):
+    def __init__(self, host, binding, requests, tokens):
         self.host = host
         self.key = binding["key"]
         self.journal = Journal(host, binding)
@@ -138,7 +114,7 @@ class Guard:
         self.baseline_ms = self.initial.since + USAGE_MS
         self.check_coverage(self.initial)
         self.limits = {"requests": self.initial.requests + requests, "tokens": self.initial.tokens + tokens}
-        self.base_reviews = self.reviews = 0 if testing else legacy(host)
+        self.reviews = 0
         self.base_calls = 0
         print(host, self.key, "baseline", self.baseline_ms, asdict(self.initial), "trip at", self.limits, flush=True)
 
@@ -166,11 +142,9 @@ class Guard:
                 and current.output - base.output == sum(c.output for c in calls.values()))
 
     def poll(self, phase):
-        draining = phase in ("legacy.drained", "hold.drained", "finish")
+        draining = phase in ("hold.drained", "finish")
         observed = None
-        if phase in ("legacy", "legacy.drained"):
-            observed = legacy(self.host)
-        elif phase in ("hold.ready", "hold.drained", "cut.ready", "finish.authorized", "finish"):
+        if phase in ("hold.ready", "hold.drained", "cut.ready", "finish.authorized", "finish"):
             observed = replies(self.host, draining)
         self.journal.poll()
         current = self.read_usage(self.previous)
@@ -186,22 +160,19 @@ class Guard:
         print(self.key, json.dumps(asdict(current)), "reviews", observed, "journal delta",
               {k: sum(getattr(c, k) for c in calls.values())
                for k in ("input", "output", "cached_input", "cache_write", "cache_write_1h", "reasoning")}, flush=True)
-        if phase == "stopped" and current.requests != self.previous.requests:
-            raise Trip("activity between phases")
+        if phase in ("legacy", "legacy.drained", "stopped") and current.requests != self.previous.requests:
+            raise Trip(f"unexpected packaged activity on {self.key} during {phase}")
         if observed is not None:
-            # Status was read first. A completion can lead its reply by one
-            # poll (legacy has the additional textfile publication delay).
-            served = observed - self.base_reviews
+            # Status was read first. A completion can lead its reply by one poll.
             delta = len(calls) - self.base_calls
-            lag = 25 if phase == "legacy" else 0
-            due = sum(c.ended <= (time.time() - lag - MAX_GAP_SECONDS) * 1000 for c in calls.values())
-            if (observed < self.reviews or served > delta or served < due - self.base_calls
-                    or (draining and (served != delta or current.opened))):
+            due = sum(c.ended <= (time.time() - MAX_GAP_SECONDS) * 1000 for c in calls.values())
+            if (observed < self.reviews or observed > delta or observed < due - self.base_calls
+                    or (draining and (observed != delta or current.opened))):
                 raise Trip(f"STALE-COUNTER {self.key} replies or drain disagree with usage")
             self.reviews = observed
         if draining:
             self.base_calls = len(calls)
-            self.base_reviews = self.reviews = 0
+            self.reviews = 0
         self.previous = current
         return {field for field, threshold in self.limits.items() if getattr(current, field) >= threshold}
 
@@ -216,7 +187,7 @@ def watch(bindings, keys, requests, tokens, end, directory=None, proof_file=None
         raise Trip("window already expired")
     start = clock()
     deadline = start + MAX_GAP_SECONDS
-    guards = {h: bounded(b["key"], deadline, lambda: Guard(h, b, requests, tokens, testing))
+    guards = {h: bounded(b["key"], deadline, lambda: Guard(h, b, requests, tokens))
               for h, b in bindings.items()}
     phase = "proof" if testing else "legacy"
     index, startup = 0, None

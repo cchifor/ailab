@@ -4,8 +4,8 @@ from unittest.mock import Mock, patch
 
 import cap_journal as journal
 
-PLAN = {"reviewer-1": {"key": "key_a", "route": "pool-claude", "accounts": ["claude"]},
-        "reviewer-2": {"key": "key_b", "route": "pool-codex", "accounts": ["codex-2"]}}
+PLAN = {"reviewer-1": {"key": "key_a", "legacy_key": "key_old_a", "route": "pool-claude", "accounts": ["claude"]},
+        "reviewer-2": {"key": "key_b", "legacy_key": "key_old_b", "route": "pool-codex", "accounts": ["codex-2"]}}
 
 
 def row(provider="claude", rid="probe", **changes):
@@ -64,6 +64,20 @@ class JournalTest(unittest.TestCase):
             journal.plan(path)
         for override in [{"route": "pool-codex"}, {"key": "key_b"}, {"accounts": []}, {"accounts": ["codex-2"]}]:
             path.read_text.return_value = json.dumps({**PLAN, "reviewer-1": PLAN["reviewer-1"] | override})
+            with self.assertRaises(journal.Trip):
+                journal.plan(path)
+
+    def test_window_keys_cannot_be_swapped_or_reused(self):
+        path = Mock()
+        bindings = {h: dict(PLAN[h], key=key, legacy_key=old)
+                    for h, (key, old) in journal.WINDOW_KEYS.items()}
+        path.read_text.return_value = json.dumps(bindings)
+        self.assertEqual(journal.plan(path), bindings)
+        first = bindings["reviewer-1"]
+        for key, old in [(first["legacy_key"], first["key"]), (first["key"], first["key"]),
+                         (first["key"], "key_old_b")]:
+            path.read_text.return_value = json.dumps({
+                **bindings, "reviewer-1": dict(first, key=key, legacy_key=old)})
             with self.assertRaises(journal.Trip):
                 journal.plan(path)
 

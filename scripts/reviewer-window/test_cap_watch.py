@@ -35,7 +35,6 @@ class CapTest(unittest.TestCase):
         self.http.side_effect = self.rows
         self.calls = []
         self.usage = self.enterContext(patch.object(cap, "usage", side_effect=self.sample))
-        self.legacy = self.enterContext(patch.object(cap, "legacy", return_value=0))
         self.status = self.enterContext(patch.object(cap, "reviewer", return_value=status()))
         self.enterContext(patch.object(cap, "plan", return_value=PLAN))
         self.markers = self.enterContext(patch.object(cap, "markers", side_effect=range(len(cap.MARKERS) + 1)))
@@ -59,7 +58,7 @@ class CapTest(unittest.TestCase):
             return cap.main()
 
     def guard(self, requests=5, tokens=50000):
-        return cap.Guard("reviewer-1", PLAN["reviewer-1"], requests, tokens, False)
+        return cap.Guard("reviewer-1", PLAN["reviewer-1"], requests, tokens)
 
     def test_dead_tee_rings_on_stderr(self):
         with patch("sys.stdout", new=Mock()) as out, patch("sys.stderr", new=io.StringIO()) as err:
@@ -298,14 +297,16 @@ class CapTest(unittest.TestCase):
             with self.subTest(sample=sample), self.assertRaisesRegex(cap.Trip, "STALE-COUNTER"):
                 guard.poll("legacy")
 
-    def test_normal_watch_low_limit_in_legacy(self):
+    def test_packaged_traffic_during_legacy_trips_even_below_limits(self):
         def complete(seconds):
             self.advance(seconds)
             self.calls.append("claude")
         self.sleep.side_effect = complete
         self.markers.side_effect = [0, 0]
-        self.assertEqual(self.run_watch(tokens=120), 2)
-        self.assertIn("limit reached: tokens", self.output.getvalue())
+        self.assertEqual(self.run_watch(), 2)
+        self.assertIn("unexpected packaged activity", self.output.getvalue())
+        self.assertTrue(all(call.args[0] in KEYS for call in self.usage.call_args_list))
+        self.assertTrue(all("key_old" not in call.args[0] for call in self.http.call_args_list))
 
     def test_selftest_matches_ids_on_both_hosts(self):
         def complete(seconds):
@@ -349,22 +350,11 @@ class ContractTest(unittest.TestCase):
                  "usageUnknown": 0, "unattributed": 0, "unattributable": 0, "routes": []}
         body = {"days": 30, "key": {"id": KEYS[0]}, "usage": usage}
         with patch.object(cap.time, "time", return_value=NOW), patch.object(cap, "request", return_value=(body, {})), \
-                patch("cap_journal.request", return_value=([], {})):
-            guard = cap.Guard("reviewer-1", PLAN["reviewer-1"], 1, 1, True)
+                patch("cap_journal.request", return_value=([], {})), redirect_stdout(io.StringIO()):
+            guard = cap.Guard("reviewer-1", PLAN["reviewer-1"], 1, 1)
             usage["since"] += 3000
             self.assertFalse(guard.poll("proof"))
             for invalid in [None, True, -1, "0"]:
                 usage["journalSince"] = invalid
                 with self.subTest(invalid=invalid), self.assertRaises(cap.Trip):
                     cap.usage(KEYS[0])
-
-    def test_legacy_forward(self):
-        response = Mock(status=200)
-        response.read.return_value = (b'reviewbot_heartbeat_timestamp_seconds{persona="claude"} 1797618210\n'
-                                      b'reviewbot_llm_seat_reviews_total{persona="claude",seat="r"} 12\n')
-        with patch.object(cap.time, "time", return_value=NOW) as now, patch.object(cap.http.client, "HTTPConnection") as conn:
-            conn.return_value.getresponse.return_value = response
-            self.assertEqual(cap.legacy("reviewer-1"), 12)
-            now.return_value += 26
-            with self.assertRaises(cap.Trip):
-                cap.legacy("reviewer-1")

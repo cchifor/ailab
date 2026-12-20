@@ -8,6 +8,9 @@ from urllib.parse import urlencode
 from window_api import HOSTS, request
 
 PROVIDERS = {"reviewer-1": "claude", "reviewer-2": "codex"}
+# (packaged, legacy) in the signed window plan. Lab pairs are disposable.
+WINDOW_KEYS = {"reviewer-1": ("key_c19cc30b15eb", "key_f856495c9b0c"),
+               "reviewer-2": ("key_aaf98a32f70f", "key_4fdbe2b833fe")}
 URL = "http://127.0.0.1:8787/admin/v1/trajectories"
 LIMIT = 500
 SKEW = 2
@@ -28,17 +31,23 @@ def plan(path):
     if HOSTS != {"reviewer-1": 18478, "reviewer-2": 28478} or set(bindings) != set(PROVIDERS):
         raise Trip("wrong reviewer hosts")
     seen = set()
+    pairs = {}
     for host, provider in PROVIDERS.items():
         row = bindings[host]
         accounts = row["accounts"]
-        if (row["route"] != f"pool-{provider}" or not re.fullmatch(r"key_[a-zA-Z0-9_-]+", row["key"])
+        pairs[host] = row["key"], row["legacy_key"]
+        if (row["route"] != f"pool-{provider}"
+                or not all(re.fullmatch(r"key_[a-zA-Z0-9_-]+", key) for key in pairs[host])
                 or not isinstance(accounts, list) or not accounts
                 or not all(isinstance(a, str) and a for a in accounts)
                 or len(set(accounts)) != len(accounts) or seen.intersection(accounts)):
             raise Trip(f"wrong binding for {host}")
         seen.update(accounts)
-    if len({row["key"] for row in bindings.values()}) != 2:
+    keys = {key for pair in pairs.values() for key in pair}
+    if len(keys) != 4:
         raise Trip("duplicate reviewer key")
+    if any(key in keys for pair in WINDOW_KEYS.values() for key in pair) and pairs != WINDOW_KEYS:
+        raise Trip("wrong packaged or legacy window key")
     return bindings
 
 
