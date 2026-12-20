@@ -1131,6 +1131,9 @@ Only these intentional trips before freeze are expected. Check a disconnected
 forward produces STALE-COUNTER and exit 2, then restore and repeat the positive
 proof. A missing field, unmetered completion, rolling expiry, stale sample,
 reviewer replies without advancing accounting or lost watcher blocks the window.
+The cap watcher sleeps 3 seconds between polls. More than 9 seconds between
+successful samples on either key trips **MONITORING GAP**, including time
+spent suspended or waiting on a stalled poll.
 The watcher prints the fleet stop command. The operator executes it for
 any real trip. Never restart a failed watcher to reset the allowance.
 
@@ -1205,8 +1208,9 @@ python3 "$W/cap_watch.py" --keys "$K1" "$K2" --requests "$REQUESTS" --tokens "$T
   --ready-file "$ESCROW/$PHASE.ready" | tee "$ESCROW/$PHASE.caps.log"
 ```
 
-In another terminal, **as soon as both fresh services respond** (within 180s),
-check both tunnel identities, then run
+In another terminal, **as soon as both fresh services respond**, check both
+tunnel identities, then run the following commands. The watcher must observe
+the ready file before the 180-second deadline or it trips.
 
 ```bash
 touch "$ESCROW/$PHASE.ready"

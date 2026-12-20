@@ -11,10 +11,20 @@ from window_api import HOSTS, request, reviewer
 STOP = "(cd ansible && ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off)"
 ROUTER = "http://127.0.0.1:8787/admin/v1/keys"
 DAYS = 30
+POLL_SECONDS = 3
+MAX_GAP_SECONDS = 3 * POLL_SECONDS
+STARTUP_SECONDS = 180
 
 
 class Trip(Exception):
     pass
+
+
+def clock():
+    # Linux CLOCK_MONOTONIC excludes time spent suspended.
+    if hasattr(time, "CLOCK_BOOTTIME"):
+        return time.clock_gettime(time.CLOCK_BOOTTIME)
+    return time.time()
 
 
 def count(value):
@@ -70,11 +80,20 @@ class Guard:
         self.key = key
         self.limits = {"requests": initial.requests + request_limit, "tokens": initial.tokens + token_limit}
         self.previous = initial
+        self.last_sample = clock()
         self.reviews = 0
         self.ahead = 0
         print(key, "baseline", json.dumps(asdict(initial)), "trip at", self.limits, flush=True)
 
+    def check_gap(self):
+        now = clock()
+        elapsed = now - self.last_sample
+        if not 0 <= elapsed <= MAX_GAP_SECONDS:
+            raise Trip(f"MONITORING GAP {self.key} {elapsed:.2f}s since last sample")
+        return now
+
     def check(self, current, reviews):
+        sampled = self.check_gap()
         old = self.previous
         print(self.key, json.dumps(asdict(current)), "reviews", reviews, flush=True)
         # Usage is rolling. Losing the oldest request can mask new work even
@@ -97,17 +116,21 @@ class Guard:
             self.ahead = max(0, completed - max(0, new - self.ahead))
             self.reviews = reviews
         self.previous = current
+        self.last_sample = sampled
         return {field for field, threshold in self.limits.items() if getattr(current, field) >= threshold}
 
 
 def selftest(key):
     guard = Guard(key, usage(key), 1, 1)
     print("Generate one metered request on", key, flush=True)
-    deadline = time.monotonic() + 180
+    deadline = clock() + STARTUP_SECONDS
     proven = set()
-    while time.monotonic() < deadline:
-        time.sleep(3)
+    while clock() < deadline:
+        time.sleep(POLL_SECONDS)
+        guard.check_gap()
         hits = guard.check(usage(key), 0)
+        if clock() >= deadline:
+            break
         for field in sorted(hits - proven):
             print("SELFTEST TRIP", key, field, STOP, flush=True)
         proven.update(hits)
@@ -123,18 +146,21 @@ def watch(keys, requests, tokens, ready):
     if ready.exists() or finish.exists():
         raise Trip("stale activation file")
     guards = {host: Guard(key, usage(key), requests, tokens) for host, key in zip(HOSTS, keys)}
-    deadline = time.monotonic() + 180
-    print("ARMED router limits, waiting up to 180s for activation file", flush=True)
+    deadline = clock() + STARTUP_SECONDS
+    print(f"ARMED router limits, waiting up to {STARTUP_SECONDS}s for activation file", flush=True)
     active = False
     while True:
-        time.sleep(3)
-        if not active and ready.exists():
-            active = True
-            print("Checking both reviewer status feeds", flush=True)
-        if not active and time.monotonic() >= deadline:
-            raise Trip("STALE-COUNTER reviewer startup timeout")
+        time.sleep(POLL_SECONDS)
+        if not active:
+            seen = ready.exists()
+            if clock() >= deadline:
+                raise Trip("STALE-COUNTER reviewer startup timeout")
+            if seen:
+                active = True
+                print("Checking both reviewer status feeds", flush=True)
         finishing = active and finish.exists()
         for host, guard in guards.items():
+            guard.check_gap()
             n = replies(host, finishing) if active else None
             hits = guard.check(usage(guard.key), n)
             if hits:

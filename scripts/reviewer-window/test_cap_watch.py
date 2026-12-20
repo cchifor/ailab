@@ -3,6 +3,7 @@ import sys
 import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
+from pathlib import Path
 from unittest.mock import patch
 
 import cap_watch as cap
@@ -23,9 +24,52 @@ AFTER = {"key": {"id": KEY}, "days": 30, "usage": {
 class CapTest(unittest.TestCase):
     def setUp(self):
         self.enterContext(patch.object(cap.time, "time", return_value=1797618270))
-        self.enterContext(patch.object(cap.time, "sleep"))
+        self.clock = self.enterContext(patch.object(cap, "clock", return_value=0))
+        self.sleep = self.enterContext(patch.object(cap.time, "sleep", side_effect=self.advance))
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
         self.http = self.enterContext(patch.object(cap, "request", side_effect=[(BEFORE, {}), (AFTER, {})]))
+
+    def advance(self, seconds):
+        self.clock.return_value += seconds
+
+    def test_late_ready_file_cannot_activate(self):
+        sample = cap.usage(KEY)
+        self.sleep.side_effect = lambda _: self.advance(181)
+        with patch("pathlib.Path.exists", side_effect=[False, False, True]), \
+                patch.object(cap, "usage", return_value=sample), patch.object(cap, "reviewer") as status, \
+                self.assertRaisesRegex(cap.Trip, "startup timeout"):
+            cap.watch([KEY, "key_b"], 2, 50000, Path("ready"))
+        status.assert_not_called()
+
+    def test_interrupted_poll_trips_before_handoff(self):
+        sample = cap.usage(KEY)
+        steady = replace(sample, since=sample.since + 1)
+
+        def delayed_usage(key):
+            if not self.clock():
+                return sample
+            if key == "key_b":
+                self.advance(cap.MAX_GAP_SECONDS)
+            return steady
+
+        with patch("pathlib.Path.exists", side_effect=[False, False, True, True]), \
+                patch.object(cap, "usage", side_effect=delayed_usage), patch.object(cap, "replies", return_value=0), \
+                patch.object(sys, "argv", ["cap", "--keys", KEY, "key_b", "--requests", "2",
+                                           "--tokens", "50000", "--ready-file", "ready"]):
+            self.assertEqual(cap.main(), 2)
+        self.assertIn("MONITORING GAP key_b", self.output.getvalue())
+        self.assertIn(cap.STOP, self.output.getvalue())
+        self.assertNotIn("DRAINED", self.output.getvalue())
+
+    def test_regular_samples_refresh_each_keys_deadline(self):
+        sample = cap.usage(KEY)
+        guard = cap.Guard(KEY, sample, 2, 50000)
+        for i in range(1, 6):
+            self.advance(cap.POLL_SECONDS)
+            self.assertFalse(guard.check(replace(sample, since=sample.since + i), 0))
+        self.advance(cap.MAX_GAP_SECONDS + 1)
+        with self.assertRaisesRegex(cap.Trip, "MONITORING GAP key_a"):
+            guard.check(replace(sample, since=sample.since + 6), 0)
 
     def test_selftest_both_live_paths(self):
         with patch.object(sys, "argv", ["cap", "--selftest-live", KEY]):
