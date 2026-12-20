@@ -1,5 +1,6 @@
-"""Attended stop rules for the two reviewer keys. Never executes the stop."""
+"""Attended freeze-wide stop rules for the two reviewer keys. Never executes the stop."""
 import argparse
+import http.client
 import json
 import queue
 import re
@@ -8,42 +9,42 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from window_api import HOSTS, request, reviewer
+from cap_journal import Journal, PROVIDERS, Trip, count, plan, proof
+from window_api import request, reviewer
 
-STOP = "(cd ansible && ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off)"
+STOP = "(cd ansible && ansible-playbook -i ../inventory/hosts.yml reviewers.yml -t reviewbot -e pr_reviewer_mode=off)"
 ROUTER = "http://127.0.0.1:8787/admin/v1/keys"
 DAYS = 30
 POLL_SECONDS = 3
 MAX_GAP_SECONDS = 3 * POLL_SECONDS
 STARTUP_SECONDS = 180
-
-
-class Trip(Exception):
-    pass
+MARGIN = 300
+# Markers accumulate in a fresh directory. Only status feeds ever change.
+MARKERS = ("legacy.drained", "hold.start", "hold.ready", "hold.drained", "cut.start", "cut.ready", "finish")
 
 
 def clock():
-    # Linux CLOCK_MONOTONIC excludes time spent suspended.
     if hasattr(time, "CLOCK_BOOTTIME"):
         return time.clock_gettime(time.CLOCK_BOOTTIME)
     return time.time()
 
 
-def count(value):
-    if type(value) is not int or value < 0:
-        raise Trip("STALE-COUNTER invalid count")
-    return value
-
-
 @dataclass(frozen=True)
 class Sample:
     requests: int
-    tokens: int
+    input: int
+    output: int
     completed: int
     opened: int
     unknown: int
     first: int | None
+    last: int | None
     since: int
+
+    @property
+    def tokens(self):
+        # The router already includes cache reads/writes and reasoning.
+        return self.input + self.output
 
 
 def usage(key):
@@ -51,18 +52,41 @@ def usage(key):
     u = body["usage"]
     routes = u["routes"]
     calls = count(u["requests"])
-    tokens = count(u["inputTokens"]) + count(u["outputTokens"])
+    inp, out = count(u["inputTokens"]), count(u["outputTokens"])
     since = count(u["since"])
-    first = u["firstAt"]
+    first, last = u["firstAt"], u["lastAt"]
     completed, opened = count(u["completed"]), count(u["open"])
     if (body["key"]["id"] != key or body["days"] != DAYS or not isinstance(routes, list)
             or sum(count(r["requests"]) for r in routes) != calls
-            or sum(count(r["tokens"]) for r in routes) != tokens
+            or sum(count(r["tokens"]) for r in routes) != inp + out
             or completed + opened > calls or count(u["unattributed"]) or count(u["unattributable"])
-            or (calls and count(first) < since) or (not calls and first is not None)
+            or (calls and not since <= count(first) <= count(last) <= since + DAYS * 86400000)
+            or (not calls and (first is not None or last is not None))
             or abs(since + DAYS * 86400000 - time.time() * 1000) > 30000):
         raise Trip(f"STALE-COUNTER {key} incomplete, inconsistent or old usage")
-    return Sample(calls, tokens, completed, opened, count(u["usageUnknown"]), first, since)
+    return Sample(calls, inp, out, completed, opened, count(u["usageUnknown"]), first, last, since)
+
+
+def legacy(host):
+    # Independent SSH forwards to node_exporter. Legacy writes the textfile every 15s.
+    port = {"reviewer-1": 19100, "reviewer-2": 29100}[host]
+    conn = http.client.HTTPConnection("127.0.0.1", port, timeout=5)
+    try:
+        conn.request("GET", "/metrics")
+        response = conn.getresponse()
+        if response.status != 200:
+            raise Trip("legacy metrics unavailable")
+        body = response.read().decode()
+    finally:
+        conn.close()
+    persona = PROVIDERS[host]
+    heartbeat, = re.findall(r'^reviewbot_heartbeat_timestamp_seconds\{persona="' + persona
+                            + r'"\} ([0-9.e+]+)$', body, re.M)
+    reviews, = re.findall(r'^reviewbot_llm_seat_reviews_total\{persona="' + persona
+                          + r'",seat="r"\} ([0-9]+)$', body, re.M)
+    if not -2 <= time.time() - float(heartbeat) <= 25:
+        raise Trip("stale legacy metrics")
+    return int(reviews)
 
 
 def replies(host, finishing):
@@ -75,21 +99,20 @@ def replies(host, finishing):
     return count(seats[0]["reviews"])
 
 
-def bounded_sample(key, deadline, host=None, finishing=False):
-    # Status and usage share the remaining time. A trickling response can
-    # keep a socket alive indefinitely, so never wait for the worker on exit.
+def bounded(key, deadline, read):
+    # Never join a worker stuck on a trickling response. All reads and both
+    # hosts share the remaining deadline, including at the first baseline.
     result = queue.Queue()
 
-    def read():
+    def worker():
         try:
-            reviews = replies(host, finishing) if host else None
-            result.put((usage(key), reviews))
+            result.put(read())
         except Exception as exc:
             result.put(exc)
 
     if clock() >= deadline:
         raise Trip(f"MONITORING GAP {key}")
-    threading.Thread(target=read, daemon=True).start()
+    threading.Thread(target=worker, daemon=True).start()
     try:
         sample = result.get(timeout=max(0, deadline - clock()))
     except queue.Empty:
@@ -102,134 +125,150 @@ def bounded_sample(key, deadline, host=None, finishing=False):
 
 
 class Guard:
-    def __init__(self, key, initial, request_limit, token_limit):
-        if initial.opened:
-            raise Trip(f"{key} requests already in flight at baseline")
-        self.key = key
-        self.limits = {"requests": initial.requests + request_limit, "tokens": initial.tokens + token_limit}
-        self.previous = initial
-        self.last_sample = clock()
-        self.reviews = 0
-        self.ahead = 0
-        print(key, "baseline", json.dumps(asdict(initial)), "trip at", self.limits, flush=True)
+    def __init__(self, host, binding, requests, tokens, end, testing):
+        self.host = host
+        self.key = binding["key"]
+        self.journal = Journal(host, binding)
+        self.initial = self.previous = usage(self.key)
+        if self.initial.opened or (self.initial.requests and self.journal.start != self.initial.last):
+            raise Trip(f"{self.key} busy or mismatched journal baseline")
+        self.end = end
+        self.expiry(self.initial)
+        self.limits = {"requests": self.initial.requests + requests, "tokens": self.initial.tokens + tokens}
+        self.base_reviews = self.reviews = 0 if testing else legacy(host)
+        self.base_calls = 0
+        print(host, self.key, "baseline", asdict(self.initial), "trip at", self.limits, flush=True)
 
-    def check_gap(self):
-        now = clock()
-        elapsed = now - self.last_sample
-        if not 0 <= elapsed <= MAX_GAP_SECONDS:
-            raise Trip(f"MONITORING GAP {self.key} {elapsed:.2f}s since last sample")
-        return now
+    def expiry(self, sample):
+        if sample.first is not None and sample.first + DAYS * 86400000 <= (self.end + MARGIN) * 1000:
+            raise Trip(f"{self.key} rolling expiry before window end plus margin")
 
-    def poll(self, host=None, finishing=False):
-        self.check_gap()
-        deadline = self.last_sample + MAX_GAP_SECONDS
-        return self.check(*bounded_sample(self.key, deadline, host, finishing))
-
-    def check(self, current, reviews):
-        sampled = self.check_gap()
-        old = self.previous
-        print(self.key, json.dumps(asdict(current)), "reviews", reviews, flush=True)
-        # Usage is rolling. Losing the oldest request can mask new work even
-        # when both totals grew. An aged-out baseline invalidates the run.
+    def poll(self, phase):
+        draining = phase in ("legacy.drained", "hold.drained", "finish")
+        observed = None
+        if phase in ("legacy", "legacy.drained"):
+            observed = legacy(self.host)
+        elif phase in ("hold.ready", "hold.drained", "cut.ready", "finish"):
+            observed = replies(self.host, draining)
+        self.journal.poll()
+        current = usage(self.key)
+        self.expiry(current)
+        old, base = self.previous, self.initial
+        calls = self.journal.calls
+        inp = sum(c.input for c in calls.values())
+        out = sum(c.output for c in calls.values())
+        print(self.key, json.dumps(asdict(current)), "reviews", observed, "journal delta",
+              {k: sum(getattr(c, k) for c in calls.values())
+               for k in ("input", "output", "cached_input", "cache_write", "reasoning")}, flush=True)
         if (current.since <= old.since or (old.first is not None and current.first != old.first)
-                or current.requests < old.requests or current.tokens < old.tokens
+                or current.requests < old.requests or current.input < old.input or current.output < old.output
                 or current.completed < old.completed or current.unknown != old.unknown
-                or (reviews is not None and reviews < self.reviews)):
-            raise Trip(f"STALE-COUNTER {self.key} reset, expiry or missing token accounting")
-        # A request opens before the model replies. Compare completions,
-        # allowing one poll for a completion sampled just before status advances.
-        completed = current.completed - old.completed
-        new = reviews - self.reviews if reviews is not None else 0
-        if (completed > current.requests - old.requests + old.opened
-                or new > self.ahead + completed or (completed and current.tokens == old.tokens)):
-            raise Trip(f"STALE-COUNTER {self.key} replies without corresponding usage")
-        if reviews is None:
-            self.ahead += completed  # first status covers all work since startup
-        else:
-            self.ahead = max(0, completed - max(0, new - self.ahead))
-            self.reviews = reviews
+                or current.requests - base.requests != len(calls) + len(self.journal.open)
+                or current.opened != len(self.journal.open) or current.completed - base.completed != len(calls)
+                or current.input - base.input != inp or current.output - base.output != out):
+            raise Trip(f"STALE-COUNTER {self.key} reset, expiry or journal mismatch")
+        if phase == "stopped" and current.requests != old.requests:
+            raise Trip("activity between phases")
+        if observed is not None:
+            # Status was read first. A completion can lead its reply by one
+            # poll (legacy has the additional textfile publication delay).
+            served = observed - self.base_reviews
+            delta = len(calls) - self.base_calls
+            lag = 25 if phase == "legacy" else 0
+            due = sum(c.ended <= (time.time() - lag - MAX_GAP_SECONDS) * 1000 for c in calls.values())
+            if (observed < self.reviews or served > delta or served < due - self.base_calls
+                    or (draining and (served != delta or current.opened))):
+                raise Trip(f"STALE-COUNTER {self.key} replies or drain disagree with usage")
+            self.reviews = observed
+        if draining:
+            self.base_calls = len(calls)
+            self.base_reviews = self.reviews = 0
         self.previous = current
-        self.last_sample = sampled
         return {field for field, threshold in self.limits.items() if getattr(current, field) >= threshold}
 
 
-def selftest(key):
-    initial, _ = bounded_sample(key, clock() + MAX_GAP_SECONDS)
-    guard = Guard(key, initial, 1, 1)
-    print("Generate one metered request on", key, flush=True)
-    deadline = clock() + STARTUP_SECONDS
-    proven = set()
-    while clock() < deadline:
-        time.sleep(POLL_SECONDS)
-        hits = guard.poll()
-        if clock() >= deadline:
-            break
-        for field in sorted(hits - proven):
-            print("SELFTEST TRIP", key, field, STOP, flush=True)
-        proven.update(hits)
-        if proven == {"requests", "tokens"}:
-            print("PASS both live caps", key, flush=True)
-            return
-    raise Trip(f"STALE-COUNTER {key} live proofs incomplete")
+def markers(directory):
+    if not directory.is_dir():
+        raise Trip("missing control directory")
+    present = tuple(name for name in MARKERS if (directory / name).exists())
+    if present != MARKERS[:len(present)]:
+        raise Trip("out of order activation files")
+    return len(present)
 
 
-def watch(keys, requests, tokens, ready):
-    # Start with publishers stopped. Bound the operator handoff to live status.
-    finish = Path(str(ready) + ".finish")
-    if ready.exists() or finish.exists():
-        raise Trip("stale activation file")
-    guards = {}
-    baseline_deadline = clock() + MAX_GAP_SECONDS
-    for host, key in zip(HOSTS, keys):
-        initial, _ = bounded_sample(key, baseline_deadline)
-        guards[host] = Guard(key, initial, requests, tokens)
-    deadline = clock() + STARTUP_SECONDS
-    print(f"ARMED router limits, waiting up to {STARTUP_SECONDS}s for activation file", flush=True)
-    active = False
+def watch(bindings, keys, requests, tokens, end, directory=None, proof_file=None):
+    if keys != [bindings[h]["key"] for h in PROVIDERS]:
+        raise Trip("wrong reviewer host/key binding")
+    testing = proof_file is not None
+    if (proof_file.exists() if testing else markers(directory)):
+        raise Trip("stale activation or proof files")
+    if time.time() >= end:
+        raise Trip("window already expired")
+    start = clock()
+    deadline = start + MAX_GAP_SECONDS
+    guards = {h: bounded(b["key"], deadline, lambda: Guard(h, b, requests, tokens, end, testing))
+              for h, b in bindings.items()}
+    last = start
+    phase = "proof" if testing else "legacy"
+    index, startup = 0, None
+    print("ARMED key caps", phase, flush=True)
+    print("HEARTBEAT keys", time.time(), flush=True)
     while True:
         time.sleep(POLL_SECONDS)
-        if not active:
-            seen = ready.exists()
-            if clock() >= deadline:
-                raise Trip("STALE-COUNTER reviewer startup timeout")
-            if seen:
-                active = True
-                print("Checking both reviewer status feeds", flush=True)
-        finishing = active and finish.exists()
-        for host, guard in guards.items():
-            hits = guard.poll(host if active else None, finishing)
-            if hits:
-                raise Trip(f"{host} {guard.key} limit reached: {', '.join(sorted(hits))}")
-            if finishing and guard.previous.opened:
-                raise Trip(f"{host} requests still open at handoff")
-        if finishing:
-            print("DRAINED both hosts, end of phase", flush=True)
+        deadline = last + MAX_GAP_SECONDS
+        last = clock()
+        if not testing:
+            new = markers(directory)
+            if new not in (index, index + 1):
+                raise Trip("missing or skipped activation")
+            if startup is not None and clock() >= startup:
+                raise Trip("reviewer startup timeout")
+            if new != index:
+                index, phase = new, MARKERS[new - 1]
+                startup = clock() + STARTUP_SECONDS if phase.endswith(".start") else None
+        for guard in guards.values():
+            hits = bounded(guard.key, deadline, lambda: guard.poll(phase))
+            if hits and not testing:
+                raise Trip(f"{guard.host} {guard.key} limit reached: {', '.join(sorted(hits))}")
+            if testing:
+                for field in sorted(hits):
+                    print("SELFTEST TRIP", guard.key, field, STOP, flush=True)
+        if clock() > deadline or time.time() >= end or (testing and clock() - start >= STARTUP_SECONDS):
+            raise Trip("MONITORING GAP or window expired")
+        print("HEARTBEAT keys", time.time(), phase, flush=True)
+        if testing and proof({h: g.journal for h, g in guards.items()}, proof_file):
+            print("PASS both live caps on each key", flush=True)
+            return
+        if phase in ("legacy.drained", "hold.drained"):
+            print("DRAINED", phase, "caps still armed", flush=True)
+            phase = "stopped"
+        if phase == "finish":
+            print("DRAINED both hosts, end of window", flush=True)
             return
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", type=Path, required=True)
+    parser.add_argument("--keys", nargs=2, required=True, metavar=("REVIEWER_1_KEY", "REVIEWER_2_KEY"))
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--selftest-live", metavar="KEY")
-    mode.add_argument("--keys", nargs=2, metavar=("REVIEWER_1_KEY", "REVIEWER_2_KEY"))
-    parser.add_argument("--requests", type=int, help="additional requests per key")
-    parser.add_argument("--tokens", type=int, help="additional input plus output tokens per key")
-    parser.add_argument("--ready-file", type=Path, help="touch once both fresh services are up")
+    mode.add_argument("--selftest-live", type=Path, metavar="PROBE_IDS")
+    mode.add_argument("--controls", type=Path)
+    parser.add_argument("--window-end", type=int, help="UTC Unix seconds, including rollback")
+    parser.add_argument("--requests", type=int)
+    parser.add_argument("--tokens", type=int)
     args = parser.parse_args()
-    keys = args.keys or [args.selftest_live]
-    if len(set(keys)) != len(keys) or not all(re.fullmatch(r"key_[a-zA-Z0-9_-]+", k) for k in keys):
-        parser.error("supply distinct router key IDs")
-    if args.keys and (not args.ready_file or (args.requests or 0) <= 0 or (args.tokens or 0) <= 0):
-        parser.error("--keys requires --ready-file and positive --requests and --tokens")
+    if args.controls and not all(v and v > 0 for v in (args.requests, args.tokens, args.window_end)):
+        parser.error("set positive --requests, --tokens and --window-end")
     try:
-        if args.keys:
-            watch(keys, args.requests, args.tokens, args.ready_file)
+        bindings = plan(args.plan)
+        if args.selftest_live:
+            watch(bindings, args.keys, 1, 1, time.time() + STARTUP_SECONDS, proof_file=args.selftest_live)
         else:
-            selftest(args.selftest_live)
+            watch(bindings, args.keys, args.requests, args.tokens, args.window_end, args.controls)
     except (Exception, KeyboardInterrupt) as exc:
-        # Never echo HTTP response bodies or credentials in exception text.
         reason = str(exc) if isinstance(exc, Trip) else f"STALE-COUNTER unreadable ({type(exc).__name__})"
-        print(f"TRIP {reason}\nSTOP BOTH HOSTS NOW\n{STOP}", flush=True)
+        print(f"\aTRIP {reason}\nSTOP BOTH HOSTS NOW\n{STOP}", flush=True)
         return 2
     return 0
 

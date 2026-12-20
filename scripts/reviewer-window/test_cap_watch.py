@@ -1,4 +1,5 @@
 import io
+import json
 import sys
 import threading
 import time
@@ -6,170 +7,208 @@ import unittest
 from contextlib import redirect_stdout
 from dataclasses import replace
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import cap_watch as cap
+from test_cap_journal import PLAN, row
 
-# Usage responses reconstructed from two consecutive, completed pool-claude
-# trajectories in the 2026-12-18 route audit. Only accounting fields retained.
-KEY = "key_a"
-BEFORE = {"key": {"id": KEY}, "days": 30, "usage": {
-    "since": 1795026260000, "firstAt": 1797618138452, "requests": 1, "completed": 1, "open": 0,
-    "inputTokens": 6907, "outputTokens": 1210, "usageUnknown": 0, "unattributed": 0, "unattributable": 0,
-    "routes": [{"route": "pool-claude", "requests": 1, "tokens": 8117}]}}
-AFTER = {"key": {"id": KEY}, "days": 30, "usage": {
-    "since": 1795026270000, "firstAt": 1797618138452, "requests": 2, "completed": 2, "open": 0,
-    "inputTokens": 53156, "outputTokens": 2433, "usageUnknown": 0, "unattributed": 0, "unattributable": 0,
-    "routes": [{"route": "pool-claude", "requests": 2, "tokens": 55589}]}}
+KEYS = ["key_a", "key_b"]
+NOW = 1797618211
+START = cap.Sample(1, 6907, 1210, 1, 0, 0, 1797618138452, 1797618138452, (NOW - 30 * 86400) * 1000)
+END = replace(START, requests=2, input=7007, output=1230, completed=2, last=1797618201000, since=START.since + 1)
+
+
+def status(n=0, paused=True):
+    return {"paused": paused, "jobs": [], "seats": [{"name": "router", "reviews": n}]}
 
 
 class CapTest(unittest.TestCase):
     def setUp(self):
-        self.enterContext(patch.object(cap.time, "time", return_value=1797618270))
+        self.now = self.enterContext(patch.object(cap.time, "time", return_value=NOW))
         self.clock = self.enterContext(patch.object(cap, "clock", return_value=0))
         self.sleep = self.enterContext(patch.object(cap.time, "sleep", side_effect=self.advance))
         self.output = self.enterContext(redirect_stdout(io.StringIO()))
-        self.http = self.enterContext(patch.object(cap, "request", side_effect=[(BEFORE, {}), (AFTER, {})]))
+        self.http = self.enterContext(patch("cap_journal.request"))
+        self.http.side_effect = self.rows
+        self.calls = []
+        self.usage = self.enterContext(patch.object(cap, "usage", side_effect=self.sample))
+        self.legacy = self.enterContext(patch.object(cap, "legacy", return_value=0))
+        self.status = self.enterContext(patch.object(cap, "reviewer", return_value=status()))
+        self.enterContext(patch.object(cap, "plan", return_value=PLAN))
+        self.markers = self.enterContext(patch.object(cap, "markers", side_effect=range(8)))
 
     def advance(self, seconds):
         self.clock.return_value += seconds
 
-    def test_late_ready_file_cannot_activate(self):
-        sample = cap.usage(KEY)
-        self.sleep.side_effect = lambda _: self.advance(181)
-        with patch("pathlib.Path.exists", side_effect=[False, False, True]), \
-                patch.object(cap, "usage", return_value=sample), patch.object(cap, "reviewer") as status, \
-                self.assertRaisesRegex(cap.Trip, "startup timeout"):
-            cap.watch([KEY, "key_b"], 2, 50000, Path("ready"))
-        status.assert_not_called()
+    def rows(self, url, env):
+        name = "claude" if "key_a" in url else "codex"
+        return ([row(name, name)] if name in self.calls else []) + [
+            row(name, "anchor", startedAt=START.last)], {}
 
-    def test_interrupted_poll_trips_before_handoff(self):
-        sample = cap.usage(KEY)
-        steady = replace(sample, since=sample.since + 1)
+    def sample(self, key):
+        current = END if ("claude" if key == "key_a" else "codex") in self.calls else START
+        return replace(current, since=START.since + int(self.clock() * 1000))
 
-        def delayed_usage(key):
-            if not self.clock():
-                return sample
-            if key == "key_b":
-                self.advance(cap.MAX_GAP_SECONDS)
-            return steady
+    def run_watch(self, keys=KEYS, tokens=50000):
+        with patch.object(sys, "argv", ["cap", "--plan", "plan", "--keys", *keys, "--requests", "2",
+                                        "--tokens", str(tokens), "--controls", "state",
+                                        "--window-end", str(NOW + 3600)]):
+            return cap.main()
 
-        with patch("pathlib.Path.exists", side_effect=[False, False, True, True]), \
-                patch.object(cap, "usage", side_effect=delayed_usage), patch.object(cap, "replies", return_value=0), \
-                patch.object(sys, "argv", ["cap", "--keys", KEY, "key_b", "--requests", "2",
-                                           "--tokens", "50000", "--ready-file", "ready"]):
-            self.assertEqual(cap.main(), 2)
-        self.assertIn("MONITORING GAP key_b", self.output.getvalue())
-        self.assertIn(cap.STOP, self.output.getvalue())
-        self.assertNotIn("DRAINED", self.output.getvalue())
+    def guard(self, requests=5, tokens=50000):
+        return cap.Guard("reviewer-1", PLAN["reviewer-1"], requests, tokens, NOW + 3600, False)
 
-    def test_blocked_request_trips_while_still_blocked(self):
-        sample = cap.usage(KEY)
-        for blocked in ("status", "usage"):
-            started, release, finished = threading.Event(), threading.Event(), threading.Event()
+    def test_watch_all_phases_one_baseline_and_final_status(self):
+        self.assertEqual(self.run_watch(), 0)
+        self.assertEqual(self.output.getvalue().count("baseline"), 2)
+        self.assertEqual(self.output.getvalue().count("HEARTBEAT"), 8)
+        self.assertEqual(self.status.call_count, 8)
+        self.status.assert_called_with("reviewer-2")
 
-            def stall(*args):
+    def test_unpaused_handoff_and_missing_second_host_meter(self):
+        self.status.side_effect = [status(), status(1)]
+        self.assertEqual(self.run_watch(), 2)
+        self.assertIn("STALE-COUNTER key_b", self.output.getvalue())
+        self.status.side_effect = None
+        self.status.return_value = status(paused=False)
+        self.markers.side_effect = range(8)
+        self.assertEqual(self.run_watch(), 2)
+        self.assertIn("still active", self.output.getvalue())
+
+    def test_wrong_binding_and_expiry(self):
+        self.assertEqual(self.run_watch(KEYS[::-1]), 2)
+        self.usage.assert_not_called()
+        first = (NOW + 3600 + cap.MARGIN - 30 * 86400) * 1000
+        self.usage.side_effect = None
+        self.usage.return_value = replace(START, first=first)
+        self.assertEqual(self.run_watch(), 2)
+        self.assertIn("rolling expiry", self.output.getvalue())
+
+    def test_late_ready_and_skipped_or_removed_marker(self):
+        self.markers.side_effect = [0, 1, 2, 3]
+        self.sleep.side_effect = lambda _: self.advance(181 if self.clock() >= 6 else 3)
+        self.assertEqual(self.run_watch(), 2)
+        self.assertIn("startup timeout", self.output.getvalue())
+        self.status.assert_not_called()
+        for sequence in ([0, 2], [0, 1, 0]):
+            self.sleep.side_effect = self.advance
+            self.markers.side_effect = sequence
+            self.assertEqual(self.run_watch(), 2)
+        self.assertEqual(self.output.getvalue().count("skipped"), 2)
+
+    def test_blocked_and_trickling_reads_have_one_deadline(self):
+        for blocked in ("status", "usage", "journal"):
+            release, started, finished = threading.Event(), threading.Event(), threading.Event()
+
+            def trickle(*args):
                 started.set()
-                release.wait(timeout=2)
+                while not release.wait(0.01):
+                    if blocked == "status":
+                        release.wait(1)
                 finished.set()
-                raise TimeoutError()
 
-            self.output.seek(0)
-            self.output.truncate()
-            self.clock.return_value = 0
             with self.subTest(blocked=blocked), patch.object(cap, "MAX_GAP_SECONDS", 1), \
-                    patch.object(cap, "POLL_SECONDS", 0.9), \
-                    patch("pathlib.Path.exists", side_effect=[False, False, True, False]), \
-                    patch.object(cap, "reviewer", side_effect=stall if blocked == "status" else None,
-                                 return_value={"seats": [{"name": "router", "reviews": 0}]}), \
-                    patch.object(cap, "usage", side_effect=lambda key: stall() if self.clock() else sample), \
-                    patch.object(sys, "argv", ["cap", "--keys", KEY, "key_b", "--requests", "2",
-                                               "--tokens", "50000", "--ready-file", "ready"]):
+                    patch.object(cap, "POLL_SECONDS", 0.9):
+                self.clock.return_value = 0
+                self.markers.side_effect = range(8)
+                self.status.side_effect = trickle if blocked == "status" else None
+                self.usage.side_effect = lambda k: trickle() if blocked == "usage" and self.clock() else self.sample(k)
+                self.http.side_effect = lambda *a: trickle() if blocked == "journal" and self.clock() else self.rows(*a)
                 try:
                     start = time.monotonic()
-                    self.assertEqual(cap.main(), 2)
-                    # The mocked sleep leaves 0.1s, not a fresh 1s per request.
+                    self.assertEqual(self.run_watch(), 2)
                     self.assertLess(time.monotonic() - start, 0.75)
                     self.assertTrue(started.is_set())
                     self.assertFalse(finished.is_set())
-                    self.assertIn("MONITORING GAP key_a", self.output.getvalue())
-                    self.assertIn(cap.STOP, self.output.getvalue())
+                    self.assertIn("MONITORING GAP", self.output.getvalue())
                 finally:
                     release.set()
-                    self.assertTrue(finished.wait(timeout=1))
+                    self.assertTrue(finished.wait(1))
 
-    def test_regular_samples_refresh_each_keys_deadline(self):
-        sample = cap.usage(KEY)
-        guard = cap.Guard(KEY, sample, 2, 50000)
-        for i in range(1, 6):
-            self.advance(cap.POLL_SECONDS)
-            self.assertFalse(guard.check(replace(sample, since=sample.since + i), 0))
-        self.advance(cap.MAX_GAP_SECONDS + 1)
-        with self.assertRaisesRegex(cap.Trip, "MONITORING GAP key_a"):
-            guard.check(replace(sample, since=sample.since + 6), 0)
-
-    def test_selftest_both_live_paths(self):
-        with patch.object(sys, "argv", ["cap", "--selftest-live", KEY]):
-            self.assertEqual(cap.main(), 0)
-        self.assertIn("SELFTEST TRIP key_a requests", self.output.getvalue())
-        self.assertIn("SELFTEST TRIP key_a tokens", self.output.getvalue())
+    def test_interrupted_second_host_cannot_finish(self):
+        def delayed(key):
+            if key == "key_b" and self.clock() > 19:
+                self.advance(cap.MAX_GAP_SECONDS)
+            return self.sample(key)
+        self.usage.side_effect = delayed
+        self.assertEqual(self.run_watch(), 2)
+        self.assertIn("MONITORING GAP key_b", self.output.getvalue())
+        self.assertNotIn("end of window", self.output.getvalue())
 
     def test_independent_caps_and_exact_limits(self):
-        start, end = cap.usage(KEY), cap.usage(KEY)
-        self.assertEqual(cap.Guard(KEY, start, 1, 50000).check(end, 1), {"requests"})
-        self.assertEqual(cap.Guard(KEY, start, 2, 47472).check(end, 1), {"tokens"})
+        for requests, tokens, expected in [(1, 121, "requests"), (2, 120, "tokens")]:
+            self.calls.clear()
+            guard = self.guard(requests, tokens)
+            self.calls.append("claude")
+            self.advance(3)
+            self.assertEqual(guard.poll("hold.ready"), {expected})
+            self.status.return_value = status(1)
+            self.advance(3)
+            guard.poll("hold.drained")
+            self.status.return_value = status()
 
-    def test_stale_review_and_rolling_window(self):
-        start, end = cap.usage(KEY), cap.usage(KEY)
-        for sample in [replace(start, since=end.since), replace(end, first=end.first + 1),
-                       replace(end, tokens=start.tokens), replace(end, unknown=1), start]:
+    def test_frozen_totals_masked_component_expiry_and_unknown(self):
+        for sample in [replace(START, since=END.since), replace(END, first=END.first + 1),
+                       replace(END, input=START.input - 1, output=START.output + 121),
+                       replace(END, unknown=1), START]:
+            self.calls.clear()
+            self.usage.side_effect = [START, sample]
+            guard = self.guard()
+            self.calls.append("claude")
             with self.subTest(sample=sample), self.assertRaisesRegex(cap.Trip, "STALE-COUNTER"):
-                cap.Guard(KEY, start, 5, 50000).check(sample, 1)
+                guard.poll("legacy")
 
-    def test_open_then_complete_then_published_in_status(self):
-        start, end = cap.usage(KEY), cap.usage(KEY)
-        guard = cap.Guard(KEY, start, 5, 50000)
-        guard.check(replace(start, requests=2, opened=1, since=start.since + 1), 0)
-        guard.check(end, 0)
-        guard.check(replace(end, since=end.since + 1), 1)
-        with self.assertRaises(cap.Trip):
-            guard.check(replace(end, since=end.since + 2), 2)
+    def test_normal_watch_low_limit_in_legacy(self):
+        def complete(seconds):
+            self.advance(seconds)
+            self.calls.append("claude")
+        self.sleep.side_effect = complete
+        self.markers.side_effect = [0, 0]
+        self.assertEqual(self.run_watch(tokens=120), 2)
+        self.assertIn("limit reached: tokens", self.output.getvalue())
 
-    def test_missing_nested_routes_and_unreadable_report_stop(self):
-        usage = BEFORE["usage"].copy()
-        bad = dict(BEFORE, usage=usage, routes=usage.pop("routes"))
-        self.http.side_effect = [(bad, {}), TimeoutError("private")]
-        for _ in range(2):
-            with patch.object(sys, "argv", ["cap", "--selftest-live", KEY]):
-                self.assertEqual(cap.main(), 2)
-        text = self.output.getvalue()
-        self.assertEqual(text.count(cap.STOP), 2)
-        self.assertEqual(text.count("STALE-COUNTER"), 2)
-        self.assertNotIn("private", text)
+    def test_selftest_matches_ids_on_both_hosts(self):
+        def complete(seconds):
+            self.advance(seconds)
+            self.calls.extend(["claude", "codex"])
+        self.sleep.side_effect = complete
+        with patch.object(Path, "exists", side_effect=[False, True]), \
+                patch.object(Path, "read_text", return_value=json.dumps({"claude": "claude", "codex-2": "codex"})), \
+                patch.object(sys, "argv", ["cap", "--keys", *KEYS, "--plan", "plan", "--selftest-live", "ids"]):
+            self.assertEqual(cap.main(), 0)
+        self.assertEqual(self.output.getvalue().count("SELFTEST TRIP"), 4)
 
-    def test_second_host_stale_stops_fleet(self):
-        sample = cap.usage(KEY)
-        steady = replace(sample, since=sample.since + 1)
-        ready = self.enterContext(patch("pathlib.Path.exists", side_effect=[False, False, True, False]))
-        self.enterContext(patch.object(cap, "usage", side_effect=[sample, sample, steady, steady]))
-        status = self.enterContext(patch.object(cap, "reviewer", side_effect=[
-            {"seats": [{"name": "router", "reviews": n}]} for n in (0, 1)]))
-        with patch.object(sys, "argv", ["cap", "--keys", "key_a", "key_b", "--requests", "2",
-                                        "--tokens", "50000", "--ready-file", "ready"]):
-            self.assertEqual(cap.main(), 2)
-        self.assertEqual(ready.call_count, 4)
-        status.assert_called_with("reviewer-2")
-        self.assertIn("STALE-COUNTER key_b", self.output.getvalue())
+    def test_http_failure_trips_without_private_text(self):
+        self.usage.side_effect = TimeoutError("private")
+        self.assertEqual(self.run_watch(), 2)
         self.assertIn(cap.STOP, self.output.getvalue())
+        self.assertNotIn("private", self.output.getvalue())
 
-    def test_planned_handoff_requires_both_hosts_drained(self):
-        sample = cap.usage(KEY)
-        steady = replace(sample, since=sample.since + 1)
-        for paused in [True, False]:
-            with self.subTest(paused=paused), patch("pathlib.Path.exists", side_effect=[False, False, True, True]), \
-                    patch.object(cap, "usage", side_effect=[sample, sample, steady, steady]), \
-                    patch.object(cap, "reviewer", return_value={"paused": paused, "jobs": [],
-                                                               "seats": [{"name": "router", "reviews": 0}]}):
-                with patch.object(sys, "argv", ["cap", "--keys", "key_a", "key_b", "--requests", "2",
-                                                "--tokens", "50000", "--ready-file", "ready"]):
-                    self.assertEqual(cap.main(), 0 if paused else 2)
+
+class ContractTest(unittest.TestCase):
+    def test_usage_contract(self):
+        usage = {"since": START.since, "firstAt": START.first, "lastAt": START.last, "requests": 1,
+                 "completed": 1, "open": 0, "inputTokens": 6907, "outputTokens": 1210, "usageUnknown": 0,
+                 "unattributed": 0, "unattributable": 0, "routes": [{"requests": 1, "tokens": 8117}]}
+        body = {"days": 30, "key": {"id": KEYS[0]}, "usage": usage}
+        with patch.object(cap.time, "time", return_value=NOW), patch.object(cap, "request") as http:
+            http.return_value = body, {}
+            self.assertEqual(cap.usage(KEYS[0]), START)
+            self.assertTrue(http.call_args.args[0].endswith("usage?days=30"))
+            body["days"] = 1
+            with self.assertRaises(cap.Trip):
+                cap.usage(KEYS[0])
+            del usage["routes"]
+            with self.assertRaises(KeyError):
+                cap.usage(KEYS[0])
+
+    def test_legacy_forward(self):
+        response = Mock(status=200)
+        response.read.return_value = (b'reviewbot_heartbeat_timestamp_seconds{persona="claude"} 1797618210\n'
+                                      b'reviewbot_llm_seat_reviews_total{persona="claude",seat="r"} 12\n')
+        with patch.object(cap.time, "time", return_value=NOW) as now, patch.object(cap.http.client, "HTTPConnection") as conn:
+            conn.return_value.getresponse.return_value = response
+            self.assertEqual(cap.legacy("reviewer-1"), 12)
+            now.return_value += 26
+            with self.assertRaises(cap.Trip):
+                cap.legacy("reviewer-1")

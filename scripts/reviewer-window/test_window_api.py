@@ -18,6 +18,7 @@ class HttpTest(unittest.TestCase):
         req = self.opener.open.call_args.args[0]
         self.assertEqual(req.full_url, "https://git.chifor.me/api/v1/repos/cchifor/ailab/pulls?state=open")
         self.assertEqual(req.get_method(), "GET")
+        self.assertEqual(self.opener.open.call_args.kwargs["timeout"], 10)
         self.assertIn("dev-worker-3", req.get_header("User-agent"))
         self.assertTrue(req.get_header("Authorization").startswith("token "))
         self.assertIsNone(window_api.NoRedirect().redirect_request())
