@@ -1138,8 +1138,11 @@ upgrade, or its rollback, is verified.
    the unit is active **and** started after the install (`systemctl show reviewer -p
    ActiveEnterTimestamp` later than the converge's install task, or `reviewer_uptime_seconds` below
    the time since then), so the running process is the one installed; the 0.3.1-only
-   `reviewer_model_busy_seconds_total` appears on that host's node exporter; `approve = true`; and
-   the policy digest unchanged. An instance the converge did not restart still runs the old
+   `reviewer_model_busy_seconds_total` exists for every configured seat and model; `approve = true`;
+   and the policy digest unchanged. 0.3.1 emits that series from startup, zero included (on
+   2026-12-20 all four models showed it 9 s after the restart): read it at once from the instance's
+   own `/metrics` on the host, or allow up to two minutes for the node exporter's 60 s textfile write
+   and the next scrape before counting its absence in Prometheus as a failure. An instance the converge did not restart still runs the old
    version: that is a failed check, never a reason to resume it.
 6. On any failed check, pause the affected instances again through the API (`reviewer_pause`; the
    restart cleared it) and roll back (below). Otherwise confirm healthy sweeps and that
