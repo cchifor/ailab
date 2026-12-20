@@ -2771,7 +2771,8 @@ has bound its snapshot keeps the worker until it finishes. The rotation lives in
 
 ### When a PR is "skipped" (diff over the size cap)
 
-A diff over `pr_reviewer_max_diff_bytes` (400 KB) is not reviewed. Since 2026-09-06 the skip is
+A diff over `pr_reviewer_max_diff_bytes` (400 KB by default; 800 KB on the packaged reviewer hosts, set in
+`ansible/group_vars/reviewers.yml`) is not reviewed. Since 2026-09-06 the skip is
 VISIBLE: the persona posts a COMMENT review ("Not reviewed: the diff at <head> is N bytes, over
 this reviewer's cap...") carrying `verdict=skipped`. That marker dedupes the head like a real
 review and keeps the automerge lane shut (merging needs `verdict=clean` from every persona), so

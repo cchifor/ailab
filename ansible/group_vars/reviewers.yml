@@ -17,6 +17,13 @@ pr_reviewer_legacy_removed: false
 # CUT: official approvals on (after HOLD validated; runbook "Window conditions", F).
 pr_reviewer_review_approve: true
 
+# The diff cap for both packaged personas (role default 400000). Raised for cchifor/workbricks's grouped pull requests,
+# whose generated Rust bindings count in full: workbricks#641 is 437 KB. The packaged reviewer takes the cap from
+# config.toml.j2 and splits multipart reviews at its own fixed 400,000-byte part. A rollback to legacy must set this back
+# to 400000 first: the legacy chunk adapter passes the cap as its part size, which review_chunks.make_plan bounds at
+# 400000.
+pr_reviewer_max_diff_bytes: 800000
+
 # One reviewed release for both personas. Only staged and packaged consume it.
 pr_reviewer_wheel_url: https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.1/reviewer-0.3.1-py3-none-any.whl
 pr_reviewer_wheel_sha256: 20f83fb33ec6920bc16cb22918d576ab1e1dfa895d3a280f44b175f2e7da4867
