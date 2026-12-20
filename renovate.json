@@ -169,6 +169,13 @@
       "enabled": false
     },
     {
+      "description": "pi-web's live browser suite (scripts/browser/pi-web/): @playwright/test in package.json launches the browser builds of its own version, and the Dockerfile's mcr.microsoft.com/playwright image is what ships them, so the npm package and the image tag move in ONE PR. minimumGroupSize 2 keeps Renovate from opening that PR with only one of the two, since the npm release and the image can become visible in different runs. scripts/tests/test_pi_web_playwright_versions.py fails CI when the two differ, whoever made the change. Scoped to that directory, so other @playwright/test users keep their own updates. Must stay BEFORE the campaign freeze rule, which test_campaign_freeze_holds_relay_paths requires to be last.",
+      "matchFileNames": ["scripts/browser/pi-web/**"],
+      "matchPackageNames": ["mcr.microsoft.com/playwright", "@playwright/test"],
+      "groupName": "pi-web playwright (image and npm package)",
+      "minimumGroupSize": 2
+    },
+    {
       "description": "Relay qualification campaign freeze (campaign runbook section 1; ailab #1753): no updates on the Relay, Router, journal, ledger and researcher paths from R1 until the canary. Revert when the canary is done. Pinned by scripts/tests/test_renovate_config.py (test_campaign_freeze_holds_relay_paths).",
       "matchFileNames": [
         "kubernetes/apps/apps/relay/**",
