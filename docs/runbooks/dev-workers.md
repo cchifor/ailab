@@ -12,14 +12,15 @@ vmid: dw3 is vmid 4204 and dw4 is vmid 4205 (`plans/2026-09-21-retire-dev-worker
 
 **The base spec is shared** — cores + ceiling + floor are module-wide scalars in
 `kubernetes/infra/dev-workers/variables.tf` (`dev_worker_cores`, `dev_worker_memory_mib`,
-`dev_worker_memory_floating_mib`); the `dev_worker_nodes` map carries identity plus two optional
-per-worker overrides: `memory_floating_mib` (12 GiB floor on dw3 and 16 GiB on dw1 — node1 mitigation; dw1's was raised by hand and codified 2026-10-09 — and 6 GiB on dw4, node2) and
-`memory_mib` (unused since dev-worker-6's retirement; it carried the 12 GiB-ceiling POC, see below).
+`dev_worker_memory_floating_mib`); the `dev_worker_nodes` map carries identity plus three optional
+per-worker overrides: `memory_floating_mib` (12 GiB floor on dw3 and 16 GiB on dw1 — node1 mitigation; dw1's was raised by hand and codified 2026-10-09 — and 8 GiB on dw2 and 6 GiB on dw4, node2),
+`memory_mib` (unused since dev-worker-6's retirement; it carried the 12 GiB-ceiling POC, see below) and
+`workspace_gb` (the `/workspace` disk: 225 GiB on dw2 since 2026-12-20, see "Growing one worker's `/workspace`").
 
 | Host | Node | vmid | IP | Sizing |
 |---|---|---|---|---|
 | dev-worker-1 | ai-node1 | 4201 | 192.168.0.8  | 8 vCPU / 16 GiB (**16** floor = ceiling, node1) / 60+128 GiB |
-| dev-worker-2 | ai-node2 | 4202 | 192.168.0.9  | 8 vCPU / 16 GiB (4–16 balloon) / 60+128 GiB |
+| dev-worker-2 | ai-node2 | 4202 | 192.168.0.9  | 8 vCPU / 16 GiB (**8**–16 balloon, node2 floor) / 60+**225** GiB |
 | dev-worker-3 | ai-node1 | 4204 | 192.168.0.10 | 8 vCPU / 16 GiB (**12**–16 balloon, node1 floor) / 60+128 GiB |
 | dev-worker-4 | ai-node2 | 4205 | 192.168.0.11 | 8 vCPU / 16 GiB (**6**–16 balloon, node2 floor) / 60+128 GiB |
 
@@ -132,7 +133,7 @@ leaves it alone, but a recreated VM comes back at the default. Reapply it after 
 # 1. tofu — create the 4 VMs (separate state from runners/Talos)
 cp kubernetes/infra/dev-workers/terraform.tfvars.example kubernetes/infra/dev-workers/terraform.tfvars
 #   fill pve_api_token + dev_worker_ssh_public_key (reuse the runners' values)
-just dev-workers-plan      # expect 1 download_file + 4 VMs (scsi0 40G import + scsi1 128G blank)
+just dev-workers-plan      # expect 1 download_file + 4 VMs (scsi0 60G import + scsi1 128G blank; dw2's 225G)
 just dev-workers-apply
 
 # 2. reach the guests (c4 is created by cloud-init on first boot)
@@ -3272,6 +3273,24 @@ If the disk is at 100%, `docker builder prune -af` is the quickest few GB to get
 again (build cache only; nothing running depends on it), then `docker volume prune -f --filter
 label=com.docker.volume.anonymous` (unreferenced anonymous volumes; check
 `docker system df` → Local Volumes RECLAIMABLE first).
+
+**Growing one worker's `/workspace`.** `dev_worker_workspace_gb` (128) is shared, so raising it grows
+every worker without an override. Set `workspace_gb` on that worker's `dev_worker_nodes` entry
+instead. Grow only: a plan fails if an override is below the shared size, but it does not catch
+lowering an override or removing one, so compare with the live size (`qm config <vmid>`).
+Before resizing, check the host's `local-lvm` thin pool: `pvesm status`,
+and `lvs` for data%/metadata% plus the sum of the thin volumes' sizes against the pool.
+
+1. On the host, `qm resize <vmid> scsi1 <N>G`. This grow is online and needed no reboot. A
+   `just dev-workers-apply` of the same size change was NOT tested on a running worker, so don't
+   count on it being reboot-free; use `qm resize`, then the plan in step 3.
+2. In the guest, confirm the device first. `findmnt -no SOURCE,FSTYPE /workspace` must name a whole
+   disk with ext4: the role's `dev_worker_workspace_device`, `/dev/sdb`. `lsblk <dev>` must show the
+   new size and no partitions. Then run `sudo resize2fs <dev>`. The ext4 sits on the whole disk, so
+   there is no `growpart`.
+3. Check `df -h /workspace` and `qm config <vmid>`, and run a plan that shows no changes.
+
+dev-worker-2 went 128 → 225 GiB this way on 2026-12-20.
 
 ## Daily trim (`dev_worker_fstrim`, tag `fstrim`)
 

@@ -67,13 +67,16 @@ resource "proxmox_virtual_environment_vm" "dev_worker" {
     discard      = "on"
   }
 
-  # Data disk (scsi1): blank raw volume (no import_from). The dev_worker role partitions, mkfs's,
-  # and mounts it at /workspace (and relocates docker's data-root there), keeping agent/build churn
-  # off the small OS disk. bpg keys disks by `interface`, not block order, so scsi0/scsi1 are stable.
+  # Data disk (scsi1): blank raw volume (no import_from). The dev_worker role mkfs's it (ext4 on the
+  # whole disk, no partition) and mounts it at /workspace (and relocates docker's data-root there),
+  # keeping agent/build churn off the small OS disk. bpg keys disks by `interface`, not block order,
+  # so scsi0/scsi1 are stable. Size = the worker's workspace_gb override, else the uniform default.
+  # A grow by `qm resize` was online (dev-worker-2, 2026-12-20; an apply of one is untested on a running
+  # worker): runbook dev-workers.md "Growing one worker's /workspace".
   disk {
     datastore_id = var.vm_datastore
     interface    = "scsi1"
-    size         = var.dev_worker_workspace_gb
+    size         = coalesce(each.value.workspace_gb, var.dev_worker_workspace_gb)
     iothread     = true
     discard      = "on"
   }
@@ -117,6 +120,13 @@ resource "proxmox_virtual_environment_vm" "dev_worker" {
     precondition {
       condition     = coalesce(each.value.memory_floating_mib, var.dev_worker_memory_floating_mib) <= coalesce(each.value.memory_mib, var.dev_worker_memory_mib)
       error_message = "dev_worker_nodes[\"${each.key}\"]: effective balloon floor exceeds the effective memory ceiling."
+    }
+    # A workspace_gb override only grows one worker: below the uniform size it is a typo or a shrink,
+    # and PVE cannot shrink a disk. Fail at plan, naming the worker. This checks the shared minimum
+    # only: lowering or removing an override that is above it passes here, so compare with the live size.
+    precondition {
+      condition     = coalesce(each.value.workspace_gb, var.dev_worker_workspace_gb) >= var.dev_worker_workspace_gb
+      error_message = "dev_worker_nodes[\"${each.key}\"].workspace_gb is below dev_worker_workspace_gb: an override may only grow one worker's /workspace disk."
     }
   }
 }
