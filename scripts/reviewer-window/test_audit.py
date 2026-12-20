@@ -67,7 +67,7 @@ class AuditTest(unittest.TestCase):
             with patch.object(sys, "argv", ["audit", tmp, "--policy", str(out / "policy"), "--diff", str(out / "old")]):
                 audit.main()
             data = json.loads(next(out.glob("*.json")).read_text())
-            self.assertEqual(len(data["repos"]), 11)
+            self.assertEqual(len(data["repos"]), 12)
             self.assertEqual(data["first_sweep"]["pending_ci"], ["cchifor/ailab#9"])
             self.assertEqual(data["diff"]["previous_sweep"]["ready"], ["cchifor/ailab#9"])
             self.assertEqual(data["diff"]["gone"], ["cchifor/ailab#10"])

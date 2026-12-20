@@ -513,7 +513,9 @@ class GiteaOwnerMergeTest(unittest.TestCase):
     def test_shipped_context_files_are_lf_and_match_the_live_lists(self):
         d = os.path.join(REPO, "scripts", "owner-ops")
         # workbricks: GET /branches/main on 2026-11-27 (enable_status_check, one required context).
-        expected = {"platform": REQUIRED_PLATFORM, "ailab": [], "workbricks": ["CI / verify (pull_request)"]}
+        # home: the rule scripts/owner-ops/reviewer-onboard-check.ops applies (2026-12-20).
+        expected = {"platform": REQUIRED_PLATFORM, "ailab": [], "workbricks": ["CI / verify (pull_request)"],
+                    "home": ["CI / check (pull_request)"]}
         for repo, want in expected.items():
             with open(os.path.join(d, f"required-contexts-{repo}.txt"), "rb") as f:
                 raw = f.read()

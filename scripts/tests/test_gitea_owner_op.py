@@ -34,6 +34,7 @@ PRESETS = os.path.join(REPO, "scripts", "owner-ops")
 RENOVATE = os.path.join(PRESETS, "renovate-onboard.ops")
 TEMPLATE = os.path.join(PRESETS, "repository-template-settings.ops")
 REVIEWER = os.path.join(PRESETS, "reviewer-onboard.ops")
+REVIEWER_CHECK = os.path.join(PRESETS, "reviewer-onboard-check.ops")
 # The bots-only `main` rule, as read from the live protected_branch rows of cchifor/workbricks-apps and cchifor/relay on
 # 2026-11-25 (identical but for relay's status context): reviewer-claude=47, reviewer-codex=48, chifor=3.
 REVIEWER_PROTECTION = {
@@ -55,6 +56,9 @@ REVIEWER_PROTECTION = {
     "require_signed_commits": False,
     "block_admin_merge_override": False,
 }
+# The same rule for a repository on repository template v2, whose template-owned CI reports `CI / check
+# (pull_request)` (cchifor/home, 2026-12-20). Only the status context differs.
+REVIEWER_PROTECTION_CHECK = dict(REVIEWER_PROTECTION, status_check_contexts=["CI / check (pull_request)"])
 BASH = shutil.which("bash")
 ORIGIN = "https://git.chifor.me/api/v1"
 TOKEN_NAME_TAIL = r"-\d{14}-[0-9a-f]{8}"
@@ -424,6 +428,13 @@ class GiteaOwnerOpTest(unittest.TestCase):
               "{permission}  expect 204",
               "3. POST /repos/cchifor/specpulse/branch_protections  body reviewer-onboard-protection.json {"
               + ", ".join(REVIEWER_PROTECTION) + "}  expect 201"]),
+            (REVIEWER_CHECK, ["--var", "REPO=home"], "owner-op-reviewer-onboard-check-home",
+             ["1. PUT /repos/cchifor/home/collaborators/reviewer-claude  body reviewer-onboard-collaborator.json "
+              "{permission}  expect 204",
+              "2. PUT /repos/cchifor/home/collaborators/reviewer-codex  body reviewer-onboard-collaborator.json "
+              "{permission}  expect 204",
+              "3. POST /repos/cchifor/home/branch_protections  body reviewer-onboard-protection-check.json {"
+              + ", ".join(REVIEWER_PROTECTION_CHECK) + "}  expect 201"]),
         )
         for ops, args, name, lines in cases:
             with self.subTest(ops=os.path.basename(ops)):
@@ -441,7 +452,8 @@ class GiteaOwnerOpTest(unittest.TestCase):
         for name in ("renovate-onboard.ops", "renovate-onboard-collaborator.json",
                      "repository-template-settings.ops", "repository-template-settings.json",
                      "reviewer-onboard.ops", "reviewer-onboard-collaborator.json",
-                     "reviewer-onboard-protection.json"):
+                     "reviewer-onboard-protection.json", "reviewer-onboard-check.ops",
+                     "reviewer-onboard-protection-check.json", "required-contexts-home.txt"):
             with open(os.path.join(PRESETS, name), "rb") as f:
                 self.assertNotIn(b"\r", f.read(), name)
         with open(os.path.join(PRESETS, "repository-template-settings.json"), encoding="utf-8") as f:
@@ -455,6 +467,23 @@ class GiteaOwnerOpTest(unittest.TestCase):
             body = json.load(f)
         self.assertEqual(body, REVIEWER_PROTECTION)
         self.assertEqual(list(body), list(REVIEWER_PROTECTION))
+        # The template-v2 variant: the same rule, the same key order, only the status context differs.
+        with open(os.path.join(PRESETS, "reviewer-onboard-protection-check.json"), encoding="utf-8") as f:
+            check = json.load(f)
+        self.assertEqual(check, REVIEWER_PROTECTION_CHECK)
+        self.assertEqual(list(check), list(REVIEWER_PROTECTION))
+        self.assertEqual({k for k in check if check[k] != body[k]}, {"status_check_contexts"})
+        # Both presets make the same calls in the same order; only the protection body's file name differs.
+        with open(REVIEWER, encoding="utf-8") as f:
+            ops = [l for l in f.read().splitlines() if l and not l.startswith("#")]
+        with open(REVIEWER_CHECK, encoding="utf-8") as f:
+            ops_check = [l for l in f.read().splitlines() if l and not l.startswith("#")]
+        self.assertEqual(ops_check, [l.replace("reviewer-onboard-protection.json",
+                                               "reviewer-onboard-protection-check.json") for l in ops])
+        # gitea-owner-merge.sh's gate for cchifor/home requires exactly the context the rule requires.
+        with open(os.path.join(PRESETS, "required-contexts-home.txt"), encoding="utf-8") as f:
+            contexts = [l for l in f.read().splitlines() if l.strip() and not l.lstrip().startswith("#")]
+        self.assertEqual(contexts, check["status_check_contexts"])
         with open(TEMPLATE, encoding="utf-8") as f:
             self.assertIn(".gitea/branch-protection.json", f.read(), "point at where the protection is recorded")
 

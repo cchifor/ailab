@@ -14,7 +14,7 @@ from window_api import request
 API = "https://git.chifor.me/api/v1"
 REPOS = ["cchifor/ailab", "cchifor/platform", "cchifor/dsh-team-conductor", "cchifor/forge", "cchifor/relay",
          "cchifor/llm-router", "cchifor/dsh-acp-plus", "cchifor/workbricks", "cchifor/workbricks-apps",
-         "cchifor/specpulse", "cchifor/repository-template"]
+         "cchifor/specpulse", "cchifor/repository-template", "cchifor/home"]
 BOTS = {"reviewer-claude": 47, "reviewer-codex": 48}
 MARKER = re.compile(r"<!-- review-bot:v1 persona=(\S+) head=([0-9a-f]{40})(?: verdict=(\S+))? -->")
 COVERAGE = re.compile(r"<!-- review-bot:v1\.cov persona=(\S+) head=([0-9a-f]{40}) base=(\S+) "
