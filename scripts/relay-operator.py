@@ -403,7 +403,8 @@ def batch_delete_hosts(list_path: str, sha256: str, out_path: str) -> int:
             rep = report if isinstance(report, dict) else {}
             ok = rc == 0 and rep.get("deleted") is True and rep.get("otherHostsUnchanged") is True
             stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
-            line = {"n": n, "id": it["id"], "name": it["name"], "at": stamp, "rc": rc, "ok": ok, "ownerDecision": decision,
+            line = {"n": n, "id": it["id"], "name": it["name"], "at": stamp, "rc": rc, "ok": ok,
+                    "ownerDecision": decision,
                     **{k: rep.get(k) for k in ("status", "body", "error", "deleted", "otherHostsUnchanged",
                                                "otherHosts", "readBackError", "recentHost")}}
             out.write(json.dumps(line) + "\n")
