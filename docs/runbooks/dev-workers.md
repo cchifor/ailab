@@ -1102,152 +1102,152 @@ empty reservations, `pr_reviewer_legacy_removed: false` and policy merges off.
 Keep legacy installed and recoverable. Preserve the staged pin for rollback.
 HOLD comments still give durable marker credit and existing approvals may suffice.
 
-**B. Prove both spending caps before freezing (3).** The [router runbook](llm-router.md#restore-shared-api-key-usage-cards-2026-11-06)
-documents usage and removal of the spending panel. The [worker budget rollout](llm-router-worker-budgets-rollout.md)
-describes separately bound Relay workers. No router-side spending cap is documented
-for these ordinary reviewer keys. Verify current key IDs, mappings, expiry, grants,
-metered routes and spare capacity with the operator. Staff two independent
-consoles continuously. Enter both operators' names and alternates in the
-change ledger. Assign the **key operator** the router usage API and reviewer
-status and the **Prometheus operator** the separate scrape watcher and forward.
-Use separate processes and terminals. Both paths depend on router accounting.
-A journal stall or omitted usage could fool both even with fresh scrapes.
-Reconcile against probes, reviewer jobs, replies and trajectories. Record
-the owner's assessment of shared failures. If coverage or independence is
-unproven, postpone or obtain an explicit revision of the gate before proceeding.
+**B. Prove both spending caps before freezing (3).** **Blocked** pending
+[the exposure ledger, shared-failure decision and window-day drills](reviewer-cap-evidence.md).
+The [router key API](llm-router.md#restore-shared-api-key-usage-cards-2026-11-06)
+and [Relay worker budgets](llm-router-worker-budgets-rollout.md) provide
+no enforced spending limit for these ordinary keys. Require that **both
+reviewers + owner explicitly accept the router common mode (condition revision)**.
+Subscription balances are incomplete and refreshed opportunistically.
+A provider-side reconciliation cannot be established. Obtain the owner's
+separate **advance authorization for parallel key revocation** and a
+named credential holder and alternate. Follow the evidence guide for
+the DELETE procedure, its limits and open-call containment.
 
-Have the operator send a dev-worker notice requesting a quiet `pool-claude`
-from all four dev-worker keys for the window. `pool-codex` is shared with
-specpulse-app (`key_f01d078c1542`, scheduled **04:00Z**). Record overlap and
-prefer a quiet slot. Prometheus has no per-key label. The second watcher sums
-`llm_router_requests_total{route=~"pool-codex|pool-claude"}` across statuses.
-`llm_router_attempts_total` includes retries and failures, and
-`llm_router_tokens_total` groups tokens by `account`, `provider` and `kind`.
-These last two lack route attribution, so count them router-wide across all
-accounts. Other traffic can force an **early stop**. Never subtract it.
+Assign named primary and alternate operators in the ledger. Use **separate
+machines** for the key watcher, Prometheus watcher and backup stop console,
+each with independent power, access and working forwards as needed. Staff
+the backup continuously. It monitors both heartbeat streams. The credential
+holder works in parallel with the host stop. Require an independent recovery
+console and a clean pinned stop checkout. Test audible bells on every console.
+Disallow sleep. Loss of a console, alarm, operator or link is a trip.
 
-Measure and ledger quiet and probe deltas over several 30-second scrapes,
-including background load, retries and token volume. Set positive owner-approved
-limits from those measurements and the budget. Record per-key requests and
-input-plus-output tokens as one cap family, and separate whole-window
-`PROM_ATTEMPTS`, `PROM_TOKENS` and `PROM_REQUESTS` deltas as the other.
-Reserve headroom for scrape and polling delays, in-flight work, the timed
-stop below and rollback. If the measured load leaves insufficient margin,
-do not start.
-
-Run commands from the workstation checkout root unless indicated. Use Bash,
-Python 3.11+, `set -euo pipefail`, `set +x`, `umask 077` and a private absolute
-`ESCROW`. Use the operator's secure launcher to inject only the necessary
-environment variables per process. Use `ROUTER_ADMIN_TOKEN` for the router,
-`REVIEWER_READ_TOKEN` for the operator-only `ops-read` bearer from OpenBao
-`af/reviewers/ops-api` (verify the inventory digest), and `GITEA_TOKEN` for
-read-only access to all eleven targets. Keep each forward in its own terminal.
-Verify SSH destinations and loopback bindings.
-
-```bash
-kubectl --context admin@ai -n llm-router port-forward deploy/llm-router 8787:8787
-kubectl --context admin@ai -n monitoring port-forward svc/kube-prometheus-stack-prometheus 9090:9090
-ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18478:127.0.0.1:8478 "$REVIEWER_1"
-ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:28478:127.0.0.1:8478 "$REVIEWER_2"
-```
+Run from the checkout root in Bash with Python 3.11+, `set -euo pipefail`,
+`set +x`, `umask 077` and an absolute private `ESCROW` per machine.
+Use the protected launcher to inject `ROUTER_ADMIN_TOKEN` for journal
+reads on both machines and key usage on the first, `REVIEWER_READ_TOKEN`
+for both status feeds (OpenBao `af/reviewers/ops-api` ops-read, verify
+digest) and `GITEA_TOKEN` only for the eleven-target audit. Keep each
+forward in a separate terminal. Verify SSH destinations and loopback
+bindings. These are **production** endpoints. Use only the isolated
+equivalents during lab proofs.
 
 ```bash
 W=scripts/reviewer-window
 K1=key_f856495c9b0c
 K2=key_4fdbe2b833fe
-for key in "$K1" "$K2"; do
-  python3 "$W/cap_watch.py" --selftest-live "$key" | tee "$ESCROW/proof-$key.log"
-done
+PLAN="$ESCROW/plan.json"
+# Both watcher machines
+kubectl --context admin@ai -n llm-router port-forward deploy/llm-router 8787:8787
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18478:127.0.0.1:8478 "$REVIEWER_1"
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:28478:127.0.0.1:8478 "$REVIEWER_2"
+# Key machine only, for the legacy node_exporter textfiles
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:19100:127.0.0.1:9100 "$REVIEWER_1"
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:29100:127.0.0.1:9100 "$REVIEWER_2"
+# Prometheus machine only
+kubectl --context admin@ai -n monitoring port-forward svc/kube-prometheus-stack-prometheus 9090:9090
 ```
 
-After each baseline, have the operator send one authorized metered probe using
-that key, with unrelated traffic quiet. Match the request and its usage in the
-router journal. Require **both** SELFTEST TRIP lines (current + 1 request and
-current + 1 token), the stop command and PASS on each key within 180 seconds.
-Check a disconnected forward produces STALE-COUNTER and exit 2, then restore
-and repeat the positive
-proof. A missing field, unmetered completion, rolling expiry, stale sample,
-reviewer replies without advancing accounting or lost watcher blocks the window.
-The cap watcher sleeps 3 seconds between polls. More than 9 seconds between
-successful samples on either key trips **MONITORING GAP**, including time
-spent suspended or waiting on a stalled poll. Keep its reviewer reply-count
-cross-check as additional protection alongside the two router caps.
+Build and sign the same plan on both machines. Replace the illustrative
+account lists with **every eligible account** from the verified route
+configuration including fallback. Compare both host and key IDs with
+inventory, protected provisioning records, actual host traffic, router
+grants, expiry and journal. Verify both reviewers retain the same keys
+through legacy, HOLD and CUT. Reject drift, swapped bindings, other
+consumers of either key or unverified production mappings.
 
-On the Prometheus console run the separate live proof.
+```json
+{
+  "reviewer-1": {"key":"key_f856495c9b0c","route":"pool-claude","accounts":["claude","claude-2"]},
+  "reviewer-2": {"key":"key_4fdbe2b833fe","route":"pool-codex","accounts":["codex","codex-2"]}
+}
+```
+
+Follow the [evidence guide](reviewer-cap-evidence.md) in full. Record
+owner-approved positive cumulative REQUESTS and TOKENS per key and
+PROM_ATTEMPTS, PROM_TOKENS and PROM_REQUESTS across the freeze, WINDOW_END
+and rollback reserve. Verify the 30-day usage and retention checks,
+both independent money and quota bounds, quiet interval, coverage and
+clock alignment. Run the live proofs, normal-mode low limits, loss,
+mid-play, legacy, parallel kill and console drills **only in the isolated
+lab rebuilt on window day**. Require completed evidence before authorization.
+
+**Production stop card.** On each stop machine check the pin, inventory
+digest, resolved hosts, SSH identity and read-only privilege escalation.
+Run the first command before arming and require exactly reviewer-1 and
+reviewer-2. Keep the second ready for an actual stop.
 
 ```bash
-python3 "$W/cap_watch_prom.py" --selftest-live | tee "$ESCROW/proof-prom.log"
+(cd ansible && ansible-playbook -i ../inventory/hosts.yml reviewers.yml -t reviewbot -e pr_reviewer_mode=off --list-hosts)
+(cd ansible && ansible-playbook -i ../inventory/hosts.yml reviewers.yml -t reviewbot -e pr_reviewer_mode=off)
 ```
 
-After its baseline send a fresh authorized metered probe on **each** reviewer
-route. Match both probes in the journal and the printed deltas. Within 180 s
-require SELFTEST TRIP for all three thresholds (+1 each, both routes advancing)
-and a second SELFTEST TRIP for missing tokens. The latter deliberately excludes
-the token family in a live PromQL query. Require a healthy full query afterwards,
-PASS and exit 0. Escrow all proofs. Only the deliberate pre-freeze test faults
-and trips are expected.
-
-The watcher polls every 5 s. Require one healthy `up{job="llm-router"}` target,
-both routes and attempt and token series for both providers. It compares raw
-sample timestamps with the scrape timestamp, allowing repeats between scrapes
-for at most 45 s of sample age. A missing, stale, invalid or decreasing series,
-failed query or gap over 12 s between successful queries trips the stop. New
-series count from zero. Never restart a failed watcher to reset an allowance.
-
-**Rehearse enforcement before the freeze.** Printing a command leaves both
-publishers running. In the isolated two-host 5a rehearsal, each watching
-operator and alternate must personally execute the following fleet stop
-once from a simulated trip, credentials at hand. Verify the isolated inventory
-and both targets first. Reset to running services between drills. No dry runs.
-
-```bash
-(cd ansible && ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off)
-```
-
-For drills and **any real trip**, execute the command within **10 seconds**
-of the trip and verify both hosts stopped within **60 seconds** of the trip.
-Check both recaps, both publisher units inactive and disabled or absent,
-timers stopped and ports 8477/8478 quiet. Record operator, targets, UTC trip,
-launch and verified-stop times, elapsed seconds and evidence in the ledger.
-Verify each operator's production access and privilege escalation read-only
-before freezing. Block the window on missed timing, unavailable credentials
-or unverified containment. Keep a clean pinned stop checkout ready throughout.
-
-| Phase | Primary stop holder | Backup |
+| Phase | Primary stop holder | Independent backup |
 |---|---|---|
-| A–B preparation and drills | Key operator | Prometheus operator |
-| C–D freeze, drain and export | Prometheus operator | Key operator |
-| E–F HOLD and CUT while publishing | Key operator | Prometheus operator |
-| F stopped transition between phases | Prometheus operator | Key operator |
-| G release through final drain | Key operator | Prometheus operator |
-| H containment and legacy recovery | Prometheus operator | Key operator |
+| A–B preparation and drills | Key operator | Backup stop operator |
+| C–D freeze, drain and export | Prometheus operator | Backup stop operator |
+| E–F HOLD and CUT publishing | Key operator | Backup stop operator |
+| F stopped transition | Prometheus operator | Backup stop operator |
+| G release through final drain | Key operator | Backup stop operator |
+| H containment and recovery | Prometheus operator | Backup stop operator |
 
-Record each acknowledged handoff before the outgoing holder stands down.
-Either operator acts immediately on a trip or watcher loss without awaiting
-approval. Announce execution to avoid competing plays. The backup takes over
-if launch is unconfirmed within 5 s. On failure or missed deadline escalate
-immediately to the abort authority, stop both directly via the recovery
-console and follow H. Maintain the freeze until containment is verified.
+Acknowledge every handoff before standing down. Either watcher operator
+acts immediately on TRIP or monitoring loss. Announce launch. The backup
+takes over after **5 s** without confirmation. Launch within **10 s**
+and verify containment within **60 s**, measured from the trip or missed
+heartbeat deadline. In parallel revoke both keys under the recorded
+authorization. If blocked by a play or lock, escalate and invoke the
+drilled console path immediately. Check both recaps, publishers and
+timers stopped and disabled or absent, PID 0, ports 8477/8478 quiet,
+no pending restart and open calls accounted for. Maintain the freeze
+and follow H on any failure.
 
-**C. Freeze, audit and drain (2, 4, 5).** Enforce an independent Gitea merge
-freeze across **all eleven** targets, including manual, admin, queued and bot
-merges. Record enforcement and check the merge log throughout. Keep changes
-frozen except the specified controls, cleanup and vetoes. Begin “Freeze, drain
-and archive” step 1. Verify and record scheduled convergence suspended for
-**both** reviewer-1 and reviewer-2, the fleet lock free and no run in flight.
-Exclude every other path that could apply main to either host. Recheck before
-each play. Keep suspension across scheduled runs until G or H permits release.
-Leave both inventory PRs unmerged. At freeze entry, before draining, the
-Prometheus operator starts one continuous watch with a fresh finish path.
+**C. Freeze, audit and drain (2, 4, 5).** Arm **before freeze entry**.
+Arrange an idle starting instant on both keys with zero in flight, settled
+legacy textfiles and two unchanged scrapes. Legacy can still serve queued
+work after arming. From separate watcher machines start both commands
+with fresh paths. Never restart or rebaseline. On the key machine create
+the empty controls directory once.
 
 ```bash
-python3 "$W/cap_watch_prom.py" --attempts "$PROM_ATTEMPTS" --tokens "$PROM_TOKENS" \
+mkdir -m 700 "$ESCROW/controls"
+python3 "$W/cap_watch.py" --plan "$PLAN" --keys "$K1" "$K2" \
+  --requests "$REQUESTS" --tokens "$TOKENS" --window-end "$WINDOW_END" \
+  --controls "$ESCROW/controls" | tee "$ESCROW/keys.log"
+# Prometheus machine
+python3 "$W/cap_watch_prom.py" --plan "$PLAN" --attempts "$PROM_ATTEMPTS" --tokens "$PROM_TOKENS" \
   --requests "$PROM_REQUESTS" --finish-file "$ESCROW/prom.finish" | tee "$ESCROW/prom.log"
 ```
 
-Require ARMED and record the freeze baseline, timestamp and limits. Keep
-this process running through export, HOLD, the stopped transition, CUT and
-release without resetting the baseline. Complete steps 1–3, capturing the
+On the independent backup console follow each **new** log over a separate
+read-only SSH connection (verified simple absolute paths, one terminal
+each). Keep alarm output directly on the audible terminal.
+
+```bash
+ssh -n "$KEY_MACHINE" "tail -n 0 -F -- '$KEY_LOG'" | python3 "$W/cap_deadman.py" keys
+ssh -n "$PROM_MACHINE" "tail -n 0 -F -- '$PROM_LOG'" | python3 "$W/cap_deadman.py" prom
+```
+
+Require both ARMED, fresh heartbeats on both consoles and the backup,
+and recorded baselines and limits before entering the freeze. The key
+poll sleeps 3 s. `window_api.py` has a 10 s socket timeout and the watcher's
+daemon worker enforces a tighter 9 s total deadline across status, journal
+and usage, including trickling responses. Prometheus sleeps 5 s with
+12 s total and 45 s maximum scrape age. Treat silence by 11 s (keys)
+or 14 s (Prometheus), stale beats, blocked tee, HUP, suspend, unexpected
+exit or alarm loss exactly like TRIP. Both allowances stay cumulative
+through C–G. Controls only change the status checks. Never remove a marker
+or advance twice without the corresponding heartbeat or DRAINED.
+
+Enforce an independent Gitea merge freeze across **all eleven** targets,
+including manual, admin, queued and bot merges. Record enforcement and check
+the merge log throughout. Keep changes frozen except the specified controls,
+cleanup and vetoes. Begin “Freeze, drain and archive” step 1. Verify and
+record scheduled convergence suspended for **both** reviewer-1 and reviewer-2,
+the fleet lock free and no run in flight. Exclude every other path that could
+apply main to either host. Recheck before each play. Keep suspension across
+scheduled runs until G or H permits release. Leave both inventory PRs
+unmerged. Complete steps 1–3, capturing the
 following snapshot during step 1. Use the
 owner-verified v2 `policy.json` from coordination main in escrow. In a separate
 private output directory per pass, run
@@ -1307,22 +1307,22 @@ Initialization refuses an existing file. Reuse this ledger for restarts, CUT
 and release checks. If it goes missing, abort and recover the original ledger.
 
 Recheck A against the ledger, including the already approved CUT head.
-Arm the following watcher immediately before the two-host converge in “Activate, validate and enable
-merges” step 1. Set `PHASE=hold` and positive owner-approved remaining allowances
-`REQUESTS` and `TOKENS` per key. Use both read and router credentials for the
-key watcher. Require both watchers ARMED and healthy before starting either publisher.
+Leave both caps running. Set `PHASE=hold` for first activation. On the
+key machine immediately before the two-host converge in “Activate, validate
+and enable merges” step 1, signal startup. Require the corresponding
+`.start` heartbeat before starting either publisher.
 
 ```bash
-python3 "$W/cap_watch.py" --keys "$K1" "$K2" --requests "$REQUESTS" --tokens "$TOKENS" \
-  --ready-file "$ESCROW/$PHASE.ready" | tee "$ESCROW/$PHASE.caps.log"
+touch "$ESCROW/controls/$PHASE.start"
 ```
 
-In another terminal, **as soon as both fresh services respond**, check both
-tunnel identities, then run the following commands. The watcher must observe
-the ready file before the 180-second deadline or it trips.
+As soon as both fresh services respond, verify both tunnel identities
+and signal readiness on the same machine. The watcher must see ready
+within 180 s of start. Only the seat reply count restarts from zero.
+All metered calls since the previous drain must reconcile.
 
 ```bash
-touch "$ESCROW/$PHASE.ready"
+touch "$ESCROW/controls/$PHASE.ready"
 python3 "$W/attention_watch.py" "$ESCROW/attention.sqlite" | tee "$ESCROW/$PHASE.attention.log"
 ```
 
@@ -1392,15 +1392,15 @@ Exit 1 means outstanding rows, 2 means refusal or failed polling. Require
 before release. Keep monitoring and repeating the draft audit after cutover.
 
 Only after HOLD validation, with merges still frozen, pause both, drain all
-jobs and router calls, then run `touch "$ESCROW/$PHASE.ready.finish"`.
-Require DRAINED and exit 0 from the key watcher. Keep Prometheus armed.
+jobs and router calls, then run `touch "$ESCROW/controls/hold.drained"`.
+Require DRAINED hold.drained, then stopped heartbeats. Keep both caps armed.
 Preserve final counters, reconcile sends and close the attention poller
 after a clean poll. Stop both
 packaged services with the fleet off play below and verify containment.
 Record a separate owner CUT decision and reverify the pre-HOLD approvals,
 unchanged heads, green CI and scheduler suspension. Repeat E with the
 separately reviewed CUT revision, `PHASE=cut`,
-remaining budgets after HOLD spend and `pr_reviewer_review_approve: true`.
+the original cumulative allowances and `pr_reviewer_review_approve: true`.
 Verify rendered true and policy false. Repeat F on **fresh controlled heads**,
 requiring official approvals for clean eligible finals and comments for findings.
 HOLD comments are never upgraded by this switch. Recheck all earlier IDs.
@@ -1446,10 +1446,13 @@ both inventory PRs labelled. Perform the following in order.
    when it next runs.
 
 Keep both caps running through these checks. At owner-authorized handoff to
-normal operations verify both still paused and drained. Finish the CUT key
-watcher as in F, then `touch "$ESCROW/prom.finish"`. Require FINAL on a
-new post-drain scrape and exit 0. Record final deltas and reconcile spend
-before resuming. Keep the attention poller running.
+normal operations verify both still paused and drained. On the key
+machine `touch "$ESCROW/controls/finish"`. Require final DRAINED and
+exit 0, then on the Prometheus machine `touch "$ESCROW/prom.finish"`.
+Require both status checks paused with empty jobs, FINAL on fresh
+post-drain router and restart scrapes and exit 0. Verify both alarm
+consoles received the final markers. Record final deltas and reconcile
+spend before resuming. Keep the attention poller running.
 
 **Abort checklist (8).** Throughout A–G, stop on any one of these triggers.
 
@@ -1472,8 +1475,11 @@ freeze and scheduler suspension, stop progression and notify the abort
 authority. Leave the inventory PRs **unmerged** and restore legacy from
 `REINSTALL_SHA`. If inventory already landed in G, contain as an incident
 and require an owner-reviewed revert on main before handoff. For an emergency run
-`(cd ansible && ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off)`
-immediately under B's timed stop rule. Verify both publishers and timers stopped.
+`(cd ansible && ansible-playbook -i ../inventory/hosts.yml reviewers.yml -t reviewbot -e pr_reviewer_mode=off)`
+immediately under B's timed stop rule, including the authorized parallel
+key kill. Verify both publishers and timers stopped. Treat revoked keys
+as unusable. Require owner-controlled replacement, provisioning checks
+and separately approved recovery monitoring before any replay.
 Preserve both logs and all spend since freeze. Before replay, reconcile any
 lost coverage and require owner-approved remaining rollback capacity and
 working monitoring. Never clear a trip by rebaselining. Follow “Rollback before
@@ -1566,8 +1572,13 @@ The owner separately authorizes lifting the freeze and resuming legacy merges.
    done < "${ESCROW:?}/${host:?}/timers"
    ```
 
-   Require every timer inactive and disabled. Recheck the drain, then from
-   `ansible/` run `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off`
+   Require every timer inactive and disabled. In C wait for a fresh legacy
+   metrics publication on each host after drain, with every reply reconciled.
+   On the key machine `touch "$ESCROW/controls/legacy.drained"`. Require
+   DRAINED legacy.drained, then stopped heartbeats. From here through D
+   and between HOLD and CUT, any new request before the next start marker
+   trips. Both cumulative caps stay armed. Recheck the drain, then from
+   `ansible/` run `ansible-playbook -i ../inventory/hosts.yml reviewers.yml -t reviewbot -e pr_reviewer_mode=off`
    in one batch. Verify both units disabled and inactive with PID 0 on each host,
    ports 8477 and 8478 quiet and no restart timers. **After both bots stop**,
    have the org owner deactivate legacy org hooks 38 and 39 and verify both
@@ -1920,7 +1931,7 @@ Freeze again, keep scheduled convergence suspended, have the owner set
 `automerge=false`, disable packaged hooks if used and pause both instances. Drain
 calls and inspect actual reviews and merges. If control is lost, stop both
 immediately and treat interrupted sends as uncertain.
-Run `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off` on
+Run `ansible-playbook -i ../inventory/hosts.yml reviewers.yml -t reviewbot -e pr_reviewer_mode=off` on
 the whole fleet and verify both services stopped and disabled everywhere.
 Verify the metrics timer, its service and `reviewer.prom` are gone on both hosts.
 This emergency stop works even with `pr_reviewer_legacy_removed: true`.
