@@ -497,7 +497,7 @@ class GiteaOwnerOpTest(unittest.TestCase):
         self.assertEqual(list(check), list(REVIEWER_PROTECTION))
         self.assertEqual({k for k in check if check[k] != body[k]}, {"status_check_contexts"})
         # Both presets mint with the same scopes line and make the same calls in the same order; only the protection
-        # body's file name differs. (The dry-run assertion above would also pass a scope added after this one.)
+        # body's file name differs. (The dry-run test above also refuses an added scope.)
         def calls(path):
             with open(path, encoding="utf-8") as f:
                 return [l for l in f.read().splitlines() if l.startswith("# scopes:") or (l and not l.startswith("#"))]
