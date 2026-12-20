@@ -1167,6 +1167,19 @@ standalone's build since its 0028 upgrade that day.
   `76773348` needs the workspace restored from it, plus reconciling any usage recorded since (0028's note in specpulse
   `docs/hosted.md`).
 
+2026-12-20 (owner: "merge the new data from specpulse.chifor.me to specpulse.ai"; the data needs the same schema on both
+sides): moved from `cfe62ea9` (specpulse `76908a29`, #148, the hosted login) to `73d75774` (specpulse `d779d66b`, #152,
+publish run 199860). That is the standalone's build since its roll at 16:23Z the same day (#2541), and it contains
+`76908a29`.
+- Migrations 0029 and 0030 run on each workspace's next open. Both are additive: the Quality tables and two views.
+  0029 also inserts `page_access ('quality', 'off')`, so the Quality page stays off until a workspace admin turns it on.
+- `src/specpulse/hosted` and `compose.hosted.yaml` are unchanged between the two builds, so the env and the Secrets
+  stay as they are.
+- From #150 on, a scheduled occurrence verifies evidence without model calls by default. The kartra.com workspace's
+  schedule is off (paused 2026-12-18), so nothing changes for it.
+- The restore point is taken before the merge, as above: `/data/.pre-roll-20261220-73d75774`, ending at
+  `0028_model_accounts`. Going back to `cfe62ea9` needs the workspace restored from it.
+
 ## The kartra.com workspace: analyses with the standalone's keys
 
 Enabled 2026-12-15, 14:37Z to 14:39Z (owner: "Enable analysis for kartra on specpulse.ai. Use the same keys that are
