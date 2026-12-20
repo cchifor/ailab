@@ -256,3 +256,6 @@ holds end events (0 when none). With a working sweep it stays under 30 days plus
 
 If the pin ever sets a retention period, raise the alert's 31-day threshold with it. The metric needs Relay v0.26.0
 or later, and the schema alert counts it, so this rule set must not be applied before v0.26.0 is rolled.
+Before applying it, also check the gauge is under 31 days: an older backlog would fire the alert two hours later
+and keep it up until the sweep drains it. On ailab it read 0 at 2026-12-20 22:34Z, after the v0.26.0 roll (end
+events exist only for runs that end on v0.26.0 or later), so there was no backlog.
