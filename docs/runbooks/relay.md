@@ -1222,8 +1222,10 @@ dev-worker one). A host with activity in the last 7 days may then go only when t
   environment was destroyed); the host's own `metadata.environmentId` is listed once under it, `destroyed`
   or `failed` with its provider `absent`, with no operation unsettled on it; and no agent on the host names
   another worker. A stopped environment (a stop that succeeded, its storage retained) is refused whatever its
-  provider reports, although Relay's cluster view calls such a worker `deleted`. A malformed, contradictory or
-  foreign worker view refuses;
+  provider reports, although Relay's cluster view calls such a worker `deleted`, unless the decision carries
+  `stoppedWhenRemoved` (2026-12-20-fleet-cleanup does: the operator's exception of 15:20Z) and the worker is
+  removed: then `stopped` with its provider `stopped` or `absent` counts as ended. The host deletion leaves
+  that storage alone; list it as a follow-up. A malformed, contradictory or foreign worker view refuses;
 - for a host outside Relay environments, which has no worker to read: the decision names it by id and exact
   name (`externalHosts`), and no agent record remains on it.
 

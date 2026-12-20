@@ -1050,10 +1050,24 @@ class OwnerDecision(unittest.TestCase):
             self.assertIs(self.delete(self.ended(workers=worker_view(envs=[env])))["deleted"], True)
         # a stop that succeeded leaves the environment stopped and its storage retained: Relay's cluster view
         # calls that worker `deleted`, this check does not accept it
-        for env in (env_view(state="stopped", provider="stopped"), env_view(state="stopped", provider=None),
-                    env_view(state="stopped", provider="absent"), env_view(state="failed", provider="stopped"),
-                    env_view(state="destroying", provider="absent"), env_view(state="ready", provider="running")):
+        for env in (env_view(state="stopped", provider=None), env_view(state="stopped", provider="running"),
+                    env_view(state="failed", provider="stopped"), env_view(state="destroying", provider="absent"),
+                    env_view(state="ready", provider="running")):
             self.assertIn("neither destroyed nor failed", self.refused(self.ended(workers=worker_view(envs=[env]))))
+
+    def test_a_stopped_environment_counts_only_for_a_removed_worker_under_the_exception(self):
+        for provider in ("stopped", "absent"):
+            stopped = env_view(state="stopped", provider=provider)
+            self.assertIs(self.delete(self.ended(workers=worker_view(envs=[stopped])))["deleted"], True)
+            # a worker that is not removed: its stopped current environment contradicts no-environment
+            self.refused(self.ended(workers=worker_view(removed=None, phase="no-environment", envs=[stopped])))
+            not_current = dict(stopped, current=False)
+            self.assertIn("neither destroyed", self.refused(self.ended(
+                workers=worker_view(removed=None, phase="no-environment", envs=[not_current]))))
+            # a decision without the exception
+            plain = {k: v for k, v in rac.OWNER_DECISIONS[DECISION].items() if k != "stoppedWhenRemoved"}
+            with mock.patch.dict(rac.OWNER_DECISIONS, {DECISION: plain}):
+                self.assertIn("neither destroyed", self.refused(self.ended(workers=worker_view(envs=[stopped]))))
         self.assertIn("unsettled", self.refused(self.ended(workers=worker_view(envs=[env_view(unsettled=1)]))))
 
     def test_the_worker_must_be_removed_or_without_a_live_environment(self):

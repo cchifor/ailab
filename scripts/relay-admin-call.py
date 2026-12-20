@@ -71,7 +71,8 @@ OPs (the allowlist; nothing else is reachable):
                                         DEV_WORKER_HOSTS) and lets a host active within 7 days go only when it is
                                         revoked AND blocked and either a Relay environment's host whose own
                                         environment GET /api/workers/:workerId shows destroyed (or failed with
-                                        its provider absent), nothing unsettled, the worker removed or without a
+                                        its provider absent; or stopped, for a removed worker, when the decision
+                                        has stoppedWhenRemoved), nothing unsettled, the worker removed or without a
                                         live environment; or a host outside Relay environments with no agents the
                                         decision names (externalHosts). The host and its agents must be unchanged
                                         between the first read and the last. Every other guard is unchanged
@@ -528,6 +529,9 @@ OWNER_DECISIONS = {
         "text": "the owner, 2026-12-20 about 14:45Z: the researcher agents and every blocked, offline host of an "
                 "ended worker in Fleet are obsolete, verify-7a-20261216 included",
         "externalHosts": {"d4a7cb23-7ba3-4ccf-ae7a-dac2ef0da0b9": "verify-7a-20261216"},
+        # the operator's exception for this decision, 2026-12-20 15:20Z: a REMOVED worker's environment that is
+        # stopped (provider stopped or absent) counts as ended too; its retained storage is left alone
+        "stoppedWhenRemoved": True,
     },
 }
 # Never deleted by this tool, whatever the decision (the operator's protect list, 2026-12-20): the dev-worker
@@ -735,22 +739,25 @@ def _env_ok(e) -> bool:
             and e["unsettledOperations"] >= 0)
 
 
-def env_ended(e: dict) -> bool:
+def env_ended(e: dict, stopped_ok: bool = False) -> bool:
     """An environment that is gone: destroyed, or failed with its provider absent (Relay's own reading of an ended
-    create, service.ts). A stopped one is not, whatever the provider reports: its workspace may be retained."""
-    return e["state"] == "destroyed" or (e["state"] == "failed" and e["providerState"] == "absent")
+    create, service.ts). A stopped one is not, whatever the provider reports (its workspace may be retained),
+    unless `stopped_ok`: a decision's stoppedWhenRemoved, for a removed worker, with the provider stopped or absent."""
+    return (e["state"] == "destroyed" or (e["state"] == "failed" and e["providerState"] == "absent")
+            or (stopped_ok and e["state"] == "stopped" and e["providerState"] in ("stopped", "absent")))
 
 
 def _ms_ok(v) -> bool:  # Relay's UnixMillis: a positive safe integer
     return isinstance(v, int) and not isinstance(v, bool) and 0 < v <= MAX_SAFE_MS
 
 
-def ended_refusal(c: Client, h: dict, mine: list[dict]) -> str | None:
+def ended_refusal(c: Client, h: dict, mine: list[dict], decision: str | None = None) -> str | None:
     """For a recent Relay environment host under an owner decision: why its own environment is not provably ended,
     or None. Read live from GET /api/workers/:workerId (Relay's worker view; removed workers included). The worker
     must be removed (removedAt set, phase removed, removed-retained or cleanup-pending), or not removed with no live
     environment (phase no-environment, and its current environment, if any, ended); the host's own environment must
-    be listed once under it, ended (env_ended), with no operation unsettled on it. Every agent on a host belongs to
+    be listed once under it, ended (env_ended; stopped counts for a removed worker when the decision says
+    stoppedWhenRemoved), with no operation unsettled on it. Every agent on a host belongs to
     it through the host's one enrollment, so the host's worker is every agent's worker; an agent whose worker_name
     names another worker refuses. A malformed, contradictory or foreign worker view raises (Fail)."""
     meta = h["metadata"]
@@ -785,9 +792,11 @@ def ended_refusal(c: Client, h: dict, mine: list[dict]) -> str | None:
     e = own[0]
     if e["unsettledOperations"]:
         return f"{e['unsettledOperations']} operation(s) are unsettled on the host's environment"
-    if not env_ended(e):
+    stopped_ok = removed is not None and OWNER_DECISIONS.get(decision, {}).get("stoppedWhenRemoved") is True
+    if not env_ended(e, stopped_ok):
         return (f"the host's environment is {_show(e['state'])} with provider {_show(e['providerState'])}: neither "
-                "destroyed nor failed with its provider absent")
+                "destroyed nor failed with its provider absent"
+                + ("" if removed is None else ", nor stopped under a decision that allows it"))
     return None
 
 TARGET_HOST_FIELDS = ("id", "name", "access_state", "revoked", "online", "lifecycle_owner", "revision", "created_at",
@@ -884,7 +893,7 @@ def delete_host(c: Client, hid: str, name: str, revision: int, last_seen: str | 
     latest, _ = latest_activity(first_raw, first_mine)
     recent = t0 - latest < HOST_IDLE_S  # the same instant host_refusal judged: one classification
     if recent and first_raw["lifecycle_owner"] == "relay-environment":  # host_refusal passed it under a decision
-        why = ended_refusal(c, first_raw, first_mine)
+        why = ended_refusal(c, first_raw, first_mine, decision)
         if why:
             raise Fail(f"delete-host: refused, nothing sent: a recent host not provably ended: {why}")
     t1 = at()
