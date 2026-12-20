@@ -802,9 +802,10 @@ bash scripts/qnap-archive-share.sh   # idempotent; SHARE (ailab-* only), SIZE, S
   - `zfs get -p` reads back `refquota`, `quota`, `compression` and `dedup`. One of the two quotas must equal `SIZE`,
     and the other must be unlimited (`0`, `none` or `-`) or no smaller. Compression must not be `off`, and dedup
     must be `off`;
-  - the share's `[<name>]` section in `/etc/config/smb.conf` must exist and refuse guests. Either `invalid users`
-    lists `guest` as a whole entry, or none of `guest ok`, `guest only`, `only guest` or `public` is set to a true
-    value (`yes`, `true`, `on` or `1`);
+  - the share's `[<name>]` section in `/etc/config/smb.conf` must exist and refuse guests. The check reads the
+    effective value of each setting: the share's own, or the `[global]` one it inherits when it sets neither the key
+    nor its synonym. Either `invalid users` lists `guest` as a whole entry, or neither `guest ok`/`public` nor
+    `guest only`/`only guest` is true (`yes`, `true`, `on` or `1`);
   - a `mktemp` write probe succeeds.
 
   A property that differs or can't be read exits 9. Creation must exit 0, print `ok`, and print no `not ok`, `fail`

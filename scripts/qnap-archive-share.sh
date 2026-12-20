@@ -110,21 +110,34 @@ done
 [ "$matched" = 1 ] || { echo "FAIL: neither refquota nor quota is @SIZE@ bytes"; exit 9; }
 [ "$compression" != off ] || { echo "FAIL: compression is off"; exit 9; }
 [ "$dedup" = off ] || { echo "FAIL: dedup is $dedup, not off"; exit 9; }
-# Guest policy: the share's own section in QNAP's Samba config. It must exist, and either deny the guest account
-# explicitly (`invalid users` lists guest as a whole entry, which is how QNAP writes guest=deny) or grant guests
-# nothing (no `guest ok`, `guest only`, `only guest` or `public` set to a true value).
-section=$(awk -v s="[@SHARE@]" '{l=$0; sub(/^[ \t]+/,"",l); sub(/[ \t\r]+$/,"",l)} index(l,"[")==1{on=(l==s); next} on' /etc/config/smb.conf 2>/dev/null)
-[ -n "$section" ] || { echo "FAIL: no readable [@SHARE@] section in /etc/config/smb.conf, so the guest policy is unknown"; exit 9; }
+# Guest policy, from QNAP's Samba config: the share's own section must exist, and the EFFECTIVE values count, i.e.
+# the share's setting, or the [global] one it inherits when the share sets neither the key nor its synonym. The
+# share passes if its effective `invalid users` lists guest as a whole entry (how QNAP writes guest=deny), or if
+# neither `guest ok`/`public` nor `guest only`/`only guest` is effectively true. Anything else fails closed.
+section_of() { awk -v s="[$1]" '{l=$0; sub(/^[ \t]+/,"",l); sub(/[ \t\r]+$/,"",l)} index(l,"[")==1{on=(l==s); next} on' /etc/config/smb.conf 2>/dev/null; }
 # key=value per line, lower case, comments (# or ;) and the blanks around `=` and at the ends removed.
-kv=$(printf '%s\n' "$section" | tr 'A-Z' 'a-z' | sed -e 's/[#;].*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/[[:space:]]*=[[:space:]]*/=/')
-denied=$(printf '%s\n' "$kv" | awk -F= '$1=="invalid users"{n=split($2,t,/[ ,]+/); for(i=1;i<=n;i++){gsub(/"/,"",t[i]); if(t[i]=="guest") print "yes"}}')
-granted=$(printf '%s\n' "$kv" | awk -F= '($1=="guest ok"||$1=="guest only"||$1=="only guest"||$1=="public") && ($2=="yes"||$2=="true"||$2=="on"||$2=="1"){print $1"="$2}')
+norm() { printf '%s\n' "$1" | tr 'A-Z' 'a-z' | sed -e 's/[#;].*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/[[:space:]]*=[[:space:]]*/=/'; }
+section=$(section_of "@SHARE@")
+[ -n "$section" ] || { echo "FAIL: no readable [@SHARE@] section in /etc/config/smb.conf, so the guest policy is unknown"; exit 9; }
+kv=$(norm "$section"); gkv=$(norm "$(section_of global)")
+val() { printf '%s\n' "$1" | awk -F= -v k="$2" '$1==k{v=$2; s=1} END{if(s) print v}'; }   # the last setting wins
+eff() {  # eff KEY [SYNONYM]: the share's value of KEY (or its synonym), else the [global] one; prints where it came from
+  for src in share global; do
+    if [ $src = share ]; then t=$kv; else t=$gkv; fi
+    for k in "$@"; do
+      if printf '%s\n' "$t" | grep -q "^$k="; then echo "$(val "$t" "$k") ($src $k)"; return; fi
+    done
+  done
+}
+truthy() { case "${1%% *}" in yes|true|on|1) return 0;; *) return 1;; esac; }
+invalid=$(eff "invalid users"); gok=$(eff "guest ok" public); gonly=$(eff "guest only" "only guest")
+denied=$(printf '%s\n' "${invalid% (*}" | awk '{n=split($0,t,/[ ,]+/); for(i=1;i<=n;i++){gsub(/"/,"",t[i]); if(t[i]=="guest") print "yes"}}')
 if [ -n "$denied" ]; then
-  echo "guest: denied (invalid users lists guest)"
-elif [ -n "$granted" ]; then
-  echo "FAIL: the [@SHARE@] SMB section grants guest access: $(echo $granted)"; exit 9
+  echo "guest: denied: invalid users = $invalid"
+elif truthy "$gok" || truthy "$gonly"; then
+  echo "FAIL: guests get in: guest ok=${gok:-unset}, guest only=${gonly:-unset}"; exit 9
 else
-  echo "guest: no grant in the [@SHARE@] SMB section"
+  echo "guest: no effective grant (guest ok=${gok:-unset}, guest only=${gonly:-unset})"
 fi
 probe=$(mktemp "$real/.write-probe.XXXXXX") && rm -f -- "$probe" && echo "write probe as $(id -un): OK" || { echo "FAIL: write probe"; exit 8; }
 EOF

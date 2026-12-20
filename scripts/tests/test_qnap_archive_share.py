@@ -235,8 +235,9 @@ class QnapArchiveShareTest(unittest.TestCase):
         self.assertExit(9, 'zfs get on', MOCK_ZFS_FAIL='1')
 
     # guest policy
-    def smb(self, section):
-        (self.root / 'etc' / 'config' / 'smb.conf').write_text('[ailab-archive]\n' + section + '[Public]\nguest ok = yes\n')
+    def smb(self, section, global_=''):
+        (self.root / 'etc' / 'config' / 'smb.conf').write_text(
+            '[global]\nworkgroup = X\n' + global_ + '\n[ailab-archive]\ncomment = c\n' + section + '[Public]\nguest ok = yes\n')
 
     def test_guest_grants_exit_9(self):
         for line in ('guest ok = Yes', 'guest ok = on', 'only guest = yes', 'guest only = true  ; a comment',
@@ -244,14 +245,24 @@ class QnapArchiveShareTest(unittest.TestCase):
             with self.subTest(line=line):
                 self.setUp()
                 self.smb(line + '\n')
-                self.assertExit(9, 'grants guest access')
+                self.assertExit(9, 'guests get in')
+
+    def test_a_global_grant_the_share_inherits_exits_9(self):
+        for global_ in ('guest ok = yes\n', 'public = yes\n', 'only guest = on\n'):
+            with self.subTest(global_=global_):
+                self.setUp()
+                self.smb('path = /x\n', global_)
+                self.assertExit(9, 'guests get in')
 
     def test_explicit_deny_or_no_grant_passes(self):
-        for section, said in (('public = yes\ninvalid users = "admin", "guest"\n', 'denied'),
-                              ('public = no\nwrite list = "@administrators"\n', 'no grant')):
-            with self.subTest(section=section):
+        for section, global_, said in (
+                ('public = yes\ninvalid users = "admin", "guest"\n', '', 'denied'),
+                ('public = no\nwrite list = "@administrators"\n', '', 'no effective grant'),
+                ('guest ok = no\n', 'public = yes\n', 'no effective grant'),  # the share's own setting overrides
+                ('public = yes\n', 'invalid users = guest\n', 'denied')):  # an inherited deny counts too
+            with self.subTest(section=section, global_=global_):
                 self.setUp()
-                self.smb(section)
+                self.smb(section, global_)
                 self.assertExit(0, said)
 
     def test_missing_section_or_file_exits_9(self):
