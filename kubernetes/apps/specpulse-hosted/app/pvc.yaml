@@ -30,8 +30,10 @@ spec:
   storageClassName: qnap-iscsi
   resources:
     requests:
-      # /data: one workspace directory per customer; web only. 30Gi (was 20Gi) since 2026-12-20, for the kartra.com
-      # refresh from the standalone. Its staged, work, sanitized and smoke copies of a 3.1 GiB source, plus the
-      # migrated base, need 16.4 GiB free, and 20Gi had 11.8 GiB. qnap-iscsi has allowVolumeExpansion, and it grows
-      # online (specpulse-data and Gitea grew live). A PVC never shrinks: never lower this value.
-      storage: 30Gi
+      # /data: one workspace directory per customer; web only. 40Gi since the evening of 2026-12-20 (30Gi from 17:05Z,
+      # 20Gi before), for the kartra.com refresh from the standalone. Its staged, work, sanitized and smoke copies of a
+      # 3.05 GiB source, plus the migrated base, need 16.43 GiB free. At 30Gi there were 19.0 GiB, and the release's
+      # pre-roll restore point (2.23 GiB) would have left a margin of 0.34 GiB; 40Gi leaves about 10 GiB.
+      # qnap-iscsi has allowVolumeExpansion, and it grows online (this claim at 17:05Z, specpulse-data at 20:01Z).
+      # A PVC never shrinks: never lower this value.
+      storage: 40Gi
