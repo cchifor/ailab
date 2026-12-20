@@ -456,17 +456,23 @@ patches:
                   requests:
                     memory: 1Gi
   # Block storage for the SQLite database: Trident iSCSI, ReadWriteOnce, Retain, honours fsGroup.
-  # Size 40Gi since 2026-12-20 (owner's standing approval for ailab changes). The database is 3.05 GiB, with 2.94 GiB
-  # free: the next roll's backup (a full copy before pruning) no longer fits, and a failed backup leaves no pod. The
-  # volume holds about 6 copies of the database (live + five rotating) plus 2.7 GiB of other files, so each GiB the
-  # database grows costs about 6 GiB here.
-  # 40Gi gives about 16.9 GiB free. That leaves about 13 GiB once runs 31-32 (about +0.5 GiB) are in all the backups,
-  # still room for a roll's copy and the kartra.com refresh snapshot (database + 1 GiB) together, with about 2x the
-  # database to spare. 35Gi would leave about 1 GiB in that case.
+  # Size 40Gi (2026-12-20; the owner's standing approval for all ailab changes, task from the operator session, 19:43Z).
+  # - On 2026-12-20 at 19:42Z the database was 3.05 GiB, with 2.94 GiB free. The next roll's backup (a full copy
+  #   written before pruning) no longer fit, and a failed backup leaves no pod.
+  # - Steady state is about six copies of the database (live + five rotating backups) plus 2.7 GiB of other files: the
+  #   2.08 GiB pre-model-accounts-0027 copy (only the owner may delete it) and 0.6 GiB of clones. So each GiB the
+  #   database grows costs about 6 GiB here.
+  # - A roll briefly holds a seventh copy. The kartra.com refresh snapshot needs the database's size + 1 GiB.
+  # - All figures after a resize are after ext4 overhead and its reserved blocks (about 2% + 4.4% of the volume).
+  #   - 40Gi: about 17 GiB free right after the resize.
+  #   - After runs 31-32 (about +0.5 GiB) are in all six copies: about 14 GiB free.
+  #   - After a roll's copy (about 3.55 GiB) and the snapshot (about 4.55 GiB) at the same time: about 6 GiB, or
+  #     1.7x the database.
+  #   - 35Gi on the same basis: about 12, 9 and 1 GiB.
+  # Grow the volume before replacing the pod, so the init container can finish without removing backups.
   # Before that: 25Gi (owner decision 2026-12-18), when the next checked backup exceeded the remaining free space.
-  # Grow the volume before replacing the pod so the init container can finish without removing backups.
-  # The database grew to 2.08 GiB with only 1.81 GiB free. Retention worked as configured: five rotating
-  # copies total 8.69 GiB. Additional backup files total 0.75 GiB. Confirmed expansion on qnap-iscsi.
+  # Then the database was 2.08 GiB, with only 1.81 GiB free. Retention worked as configured: five rotating
+  # copies totalled 8.69 GiB, and other backup files 0.75 GiB. Expansion on qnap-iscsi was confirmed then.
   # Previously increased to 15Gi on 2026-12-09 after the initial 5Gi filled. The DB was ~570 MiB with
   # five rotating copies (~500 MB each) plus two hand-made 2026-12-01 pre-rebuild copies. The startup backup writes a
   # full new copy BEFORE pruning, so the volume needs room for DB + KEEP copies + one more. At 5Gi that failed closed
