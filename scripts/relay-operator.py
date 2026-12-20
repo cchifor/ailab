@@ -258,10 +258,11 @@ class _SafeStream:
         return getattr(self.inner, name)
 
 
-def call(op_args: list[str], sink=None, pending=None) -> int:
+def call(op_args: list[str], sink=None, pending=None, on_deferred=None) -> int:
     """One allowlisted call. Its stdout goes to `sink` (a binary stream) when given, else to stdout. `pending` (a
     batch's held-signal check) is asked once this call's own handlers are in place: a signal held before that
-    point stops the call before the Lease, the grant or the admin call (rc 130)."""
+    point stops the call before the Lease, the grant or the admin call (rc 130). A signal deferred during the
+    cleanup does not change the call's rc (the work finished); `on_deferred(n)` tells a batch, which then stops."""
     ros, o = ops()
     holder = "call-" + secrets.token_hex(6)
     container = "relay-admin-" + holder
@@ -355,11 +356,12 @@ def call(op_args: list[str], sink=None, pending=None) -> int:
         for s, h in prev.items():
             signal.signal(s, h)
         sys.stdout, sys.stderr = saved_streams
-        # read after both handlers are back: a signal deferred at any point of the cleanup or the restore still ends
-        # the run (a later one raises KeyboardInterrupt here, through the restored handler); a batch must not go on
+        # read after both handlers are back: a signal deferred at any point of the cleanup or the restore reaches the
+        # batch (a later one goes to the restored handler), so it does not go on
         if state["deferred"]:
             print(f"relay-operator: {state['deferred']} signal(s) deferred until cleanup finished", file=sys.stderr)
-            rc = rc or 130
+            if on_deferred is not None:
+                on_deferred(state["deferred"])
     return rc
 
 
@@ -467,7 +469,8 @@ def _batch(decision: str | None, items: list[dict], out_path: str, held: dict) -
             buf = io.BytesIO()
             failure = None
             try:
-                rc = call(args, sink=buf, pending=lambda: held["signals"] > 0)
+                rc = call(args, sink=buf, pending=lambda: held["signals"] > 0,
+                          on_deferred=lambda k: held.update(signals=held["signals"] + k))
             except BaseException as e:  # noqa: BLE001 - recorded below, then the batch stops
                 rc, failure = None, e
             try:

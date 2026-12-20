@@ -167,7 +167,7 @@ class BatchDeleteHosts(unittest.TestCase):
     def fake_call(self, outcomes):
         seen = []
 
-        def call(args, sink=None, pending=None):
+        def call(args, sink=None, pending=None, on_deferred=None):
             seen.append(args)
             rc, report = outcomes[len(seen) - 1]
             if report is not None:
@@ -311,7 +311,7 @@ class BatchDeleteHosts(unittest.TestCase):
             out = self.out()
             seen = []
 
-            def call(args, sink=None, pending=None, e=exc):
+            def call(args, sink=None, pending=None, on_deferred=None, e=exc):
                 seen.append(args)
                 raise e
             with mock.patch.object(ro, "call", call):
@@ -327,7 +327,7 @@ class BatchDeleteHosts(unittest.TestCase):
         out = self.out()
         seen = []
 
-        def call(args, sink=None, pending=None):
+        def call(args, sink=None, pending=None, on_deferred=None):
             seen.append(args)
             sink.write(self.json.dumps(self.ok(its[len(seen) - 1])).encode())
             signal.getsignal(signal.SIGINT)(signal.SIGINT, None)  # the batch's handler: held, not raised
@@ -407,7 +407,8 @@ class BatchThroughCall(unittest.TestCase):
             self.assertEqual(self.batch(), 130)
         self.assertEqual(self.docker.call_count, 1)
         rec = [self.json.loads(x) for x in (self.dir / "out.jsonl").read_text().splitlines()]
-        self.assertEqual([(r["rc"], r["deleted"]) for r in rec], [(130, True)])  # the call's rc, not the batch's
+        # the call finished (rc 0, recorded as done); the deferred signal stops the batch after its record
+        self.assertEqual([(r["ok"], r["rc"], r["deleted"]) for r in rec], [(True, 0, True)])
 
     def test_a_signal_while_the_next_item_is_prepared_starts_no_further_call(self):
         import signal
