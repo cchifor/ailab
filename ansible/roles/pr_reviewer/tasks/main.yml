@@ -98,17 +98,23 @@
         fail_msg: Set pr_reviewer_wheel_url and pr_reviewer_wheel_sha256 to the reviewed release.
       when: pr_reviewer_mode in ['staged', 'packaged']
 
-    - name: Validate the packaged reconciliation interval and review approval setting
+    - name: Validate the packaged review approval setting
       ansible.builtin.assert:
         that:
           - pr_reviewer_review_approve is boolean
+        fail_msg: >-
+          pr_reviewer_review_approve must be a real boolean, not a string. On the command line use
+          -e '{"pr_reviewer_review_approve": false}' (plain -e key=false passes the string "false").
+      when: pr_reviewer_mode in ['staged', 'packaged']
+
+    - name: Validate the packaged reconciliation interval
+      ansible.builtin.assert:
+        that:
           - pr_reviewer_packaged_reconcile_s is integer
           - pr_reviewer_packaged_reconcile_s >= 30
           # ReviewerDiscoveryStale fires above 600 s: the longest jittered cycle (x1.2) plus scan time must stay under it.
           - pr_reviewer_packaged_reconcile_s <= 300
-        fail_msg: >-
-          Set pr_reviewer_review_approve to a boolean and pr_reviewer_packaged_reconcile_s
-          to an integer from 30 to 300 seconds.
+        fail_msg: Set pr_reviewer_packaged_reconcile_s to an integer from 30 to 300 seconds.
       when: pr_reviewer_mode in ['staged', 'packaged']
 
     - name: Require one router seat and reviewed reservations
