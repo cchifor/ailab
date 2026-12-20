@@ -41,8 +41,8 @@ class AuditTest(unittest.TestCase):
             rows = [PR] if "ailab" in path else []
         elif path.endswith("/status"):
             start = (q["page"] - 1) * q["limit"]
-            return dict(state=self.ci, statuses=self.statuses[start:start + q["limit"]],
-                        total_count=len(self.statuses)), {}
+            page = self.statuses[start:start + q["limit"]]
+            return dict(state=self.ci, statuses=page, total_count=len(page)), {"x-total-count": str(len(self.statuses))}
         elif path.endswith("/files"):
             rows = self.files
         else:
@@ -95,25 +95,42 @@ class AuditTest(unittest.TestCase):
         self.assertEqual(audit.compare([old], [self.row()])["changed"], {"cchifor/ailab#9": ["ci_by_context"]})
 
     def test_incomplete_or_inconsistent_status_refused(self):
-        first = dict(state="success", statuses=[dict(context=c, status="success") for c in ("a", "b")],
-                     total_count=3)
-        last = dict(first, statuses=[dict(context="c", status="success")])
-        for bad in [dict(first, statuses=[]), dict(first, statuses=first["statuses"][:1]),
-                    dict(last, total_count=4), dict(last, state="pending"), dict(last, total_count=None),
-                    dict(last, statuses=[dict(context="c")])]:
-            with self.subTest(bad=bad), patch.object(audit, "get", side_effect=[(first, {}), (bad, {})]), \
+        # Gitea's real shape: page-local total_count and state, the real total in x-total-count.
+        first = dict(state="success", statuses=[dict(context=c, status="success") for c in ("a", "b")], total_count=2)
+        last = dict(state="success", statuses=[dict(context="c", status="success")], total_count=1)
+        good = {"x-total-count": "3"}
+        for bad, headers in [(dict(last, statuses=[], total_count=0), good),  # a missing third context
+                             (dict(last, total_count=2), good),               # page count does not match its rows
+                             (last, {"x-total-count": "4"}),                  # total changed between pages
+                             (last, {}),                                      # total missing
+                             (dict(last, statuses=[dict(context="c")]), good),
+                             (dict(last, statuses=[dict(context="a", status="success")]), good)]:  # duplicate
+            with self.subTest(bad=bad, headers=headers), \
+                    patch.object(audit, "get", side_effect=[(first, good), (bad, headers)]), \
                     self.assertRaises(ValueError):
                 audit.combined_status("/status", 2)
-        with patch.object(audit, "get", return_value=(first, {"x-total-count": "4"})), self.assertRaises(ValueError):
+        with patch.object(audit, "get", return_value=(first, {})), self.assertRaises(ValueError):
             audit.combined_status("/status", 2)
+
+    def test_real_gitea_pages_compute_the_aggregate_from_every_context(self):
+        # As on git.chifor.me: 89 contexts as 50 + 39; each page reports its own count and state.
+        names = [f"ctx{i:02d}" for i in range(89)]
+        pages = [dict(state="success", total_count=50, statuses=[dict(context=n, status="success") for n in names[:50]]),
+                 dict(state="success", total_count=39,
+                      statuses=[dict(context=n, status="pending" if n == "ctx88" else "success") for n in names[50:]])]
+        with patch.object(audit, "get", side_effect=[(page, {"x-total-count": "89"}) for page in pages]):
+            state, contexts = audit.combined_status("/status", 50)
+        self.assertEqual((state, len(contexts), contexts["ctx88"]), ("pending", 89, "pending"))
 
     def test_full_page_with_page_local_count_cannot_hide_more_contexts(self):
         self.statuses = [dict(context=c, status="success") for c in ("a", "b")]
         self.assertEqual(self.row()["ci_contexts"], 2)
         first = dict(state="success", statuses=self.statuses, total_count=2)
         extra = dict(state="success", statuses=[dict(context="c", status="success")], total_count=1)
-        with patch.object(audit, "get", side_effect=[(first, {}), (extra, {})]), self.assertRaises(ValueError):
-            audit.combined_status("/status", 2)
+        state, contexts = None, None
+        with patch.object(audit, "get", side_effect=[(first, {"x-total-count": "3"}), (extra, {"x-total-count": "3"})]):
+            state, contexts = audit.combined_status("/status", 2)
+        self.assertEqual((state, sorted(contexts)), ("success", ["a", "b", "c"]))
 
     def test_empty_raw_page_and_visible_pending(self):
         self.hidden = 2
