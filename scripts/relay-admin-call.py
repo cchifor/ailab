@@ -69,9 +69,12 @@ OPs (the allowlist; nothing else is reachable):
                                         KEY is an OWNER_DECISIONS entry. It lifts the researcher refusal
                                         (RESEARCHER_HOSTS, PROTECTED_WORKERS, researcher worker names; never
                                         DEV_WORKER_HOSTS) and lets a host active within 7 days go only when it is
-                                        revoked AND blocked and, for a Relay environment's host, its worker reads
-                                        `deleted` for the host's own environment in GET
-                                        /api/clusters/:installationId/agents. Every other guard is unchanged
+                                        revoked AND blocked and either a Relay environment's host whose own
+                                        environment GET /api/workers/:workerId shows destroyed or with its
+                                        provider absent, nothing unsettled, the worker removed or without a live
+                                        environment; or a host outside Relay environments with no agents that the
+                                        decision names (externalHosts). The host and its agents must be unchanged
+                                        between the first read and the last. Every other guard is unchanged
 
 Flow: Relay /api/auth/oidc -> Keycloak login form (#kc-form-login) -> Relay /api/auth/callback ->
 relay_session (memory only) -> /api/auth/me must say role admin -> the OP -> POST /api/auth/logout
@@ -503,7 +506,8 @@ HOST_FIELDS = ("id", "name", "access_state", "revoked", "online", "lifecycle_own
 HOST_META_FIELDS = ("version", "platform", "scope", "provider", "installationId", "environmentId", "workerId")
 AGENT_FIELDS = ("id", "name", "display_name", "status", "runtime", "worker_name", "updated_at")
 DELETE_BODY_FIELDS = ("ok", "error", "code", "message", "statusCode")  # all a host DELETE answers prints
-HOST_IDLE_S = 7 * 24 * 3600  # delete-host refuses a host with any activity more recent than this. No override.
+HOST_IDLE_S = 7 * 24 * 3600  # delete-host refuses a host with any activity more recent than this, unless an owner
+# decision covers it AND it provably cannot come back (host_refusal, ended_refusal)
 DELETABLE_STATES = ("approved", "blocked", "expired")  # a live `pending` request is a decision, not a cleanup
 LIFECYCLE_OWNERS = ("external", "relay-environment")
 HOLDER_SESSION_LIMIT = 100  # GET /api/agent-sessions' maximum page; a full page cannot prove a host has none
@@ -512,13 +516,17 @@ CONSUMER_STATES = ("active", "released", "blocked")  # migrations/017_router_con
 CONSUMER_DONE = ("released", "blocked")  # a consumer naming the host in any other state refuses
 ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)")
 UUID_ANY_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
-CLUSTER_AGENT_LIMIT = 200  # GET /api/clusters/:installationId/agents' page (lifecycle.ts agentRows LIMIT 200)
-ENDED_WORKER_STATE = "deleted"  # lifecycle.ts agentState: its environment destroyed, or its stop/destroy succeeded
+ENDED_PHASE = "no-environment"  # a worker that is not removed has no live environment (service.ts phase)
 # Owner decisions delete-host --owner-decision accepts. Each lifts the researcher refusal below and allows a host
-# active within HOST_IDLE_S that is provably ended (recent_host_refusal, ended_refusal). Never the dev-workers.
+# active within HOST_IDLE_S that provably cannot come back (host_refusal, ended_refusal). Never the dev-workers.
+# `externalHosts` names, by id and exact name, the hosts outside Relay environments a decision covers while recent:
+# such a host has no worker whose end could be read, so only the decision itself can cover it.
 OWNER_DECISIONS = {
-    "2026-12-20-fleet-cleanup": "the owner, 2026-12-20 about 14:45Z: the researcher agents and every blocked, "
-                                "offline host of an ended worker in Fleet are obsolete",
+    "2026-12-20-fleet-cleanup": {
+        "text": "the owner, 2026-12-20 about 14:45Z: the researcher agents and every blocked, offline host of an "
+                "ended worker in Fleet are obsolete, verify-7a-20261216 included",
+        "externalHosts": {"d4a7cb23-7ba3-4ccf-ae7a-dac2ef0da0b9": "verify-7a-20261216"},
+    },
 }
 # Never deleted by this tool, whatever the decision (the operator's protect list, 2026-12-20): the dev-worker
 # connectors are live estate; dev-worker-1's is also the canary holder's host.
@@ -703,48 +711,77 @@ def host_refusal(h: dict | None, agents: list[dict], name: str, revision: int, l
         if decision is None:
             return recent
         # Under an owner decision a recent host may go only when it can never reconnect (credentials revoked,
-        # access blocked); its worker is then checked from the hub (ended_refusal).
+        # access blocked). A Relay environment's host then needs its own environment ended (ended_refusal, read
+        # from the hub); a host outside Relay environments has no worker to read, so the decision must name it, and
+        # it must carry no agent records.
         if h.get("revoked") is not True or h.get("access_state") != "blocked":
             return recent + ", and it is not both revoked and blocked"
+        if h["lifecycle_owner"] == "external":
+            named = OWNER_DECISIONS.get(decision, {}).get("externalHosts", {})
+            if named.get(hid) != h["name"]:
+                return recent + ", and the owner decision does not name this host outside Relay environments"
+            if mine:
+                return recent + ", and agent records remain on this host outside Relay environments"
     return None
 
 
-def ended_refusal(c: Client, h: dict) -> str | None:
-    """For a recent host under an owner decision: why its worker is not provably ended, or None. A Relay
-    environment's host needs its worker, read live from GET /api/clusters/:installationId/agents (removed workers
-    included), in state `deleted` for the host's own environment. A host outside Relay environments has no worker;
-    revoked and blocked (host_refusal) is then the whole evidence. A malformed or possibly incomplete list raises."""
-    if h["lifecycle_owner"] != "relay-environment":
-        return None
+def _env_ok(e) -> bool:
+    return (isinstance(e, dict) and isinstance(e.get("id"), str) and UUID_RE.fullmatch(e["id"]) is not None
+            and isinstance(e.get("state"), str) and "providerState" in e
+            and (e["providerState"] is None or isinstance(e["providerState"], str))
+            and isinstance(e.get("unsettledOperations"), int) and not isinstance(e["unsettledOperations"], bool)
+            and e["unsettledOperations"] >= 0)
+
+
+def ended_refusal(c: Client, h: dict, mine: list[dict]) -> str | None:
+    """For a recent Relay environment host under an owner decision: why its own environment is not provably ended,
+    or None. Read live from GET /api/workers/:workerId (Relay's worker view; removed workers included): the worker
+    must be removed, or have no live environment (phase no-environment), and the host's own environment must be
+    listed once under it, destroyed or with its provider absent, with no operation unsettled on it. Every agent on a
+    host belongs to it through the host's one enrollment, so the host's worker is every agent's worker; an agent
+    whose worker_name names another worker refuses. A malformed or foreign worker view raises (Fail)."""
     meta = h["metadata"]
     ids = {k: meta.get(k) for k in ("installationId", "workerId", "environmentId")}
     if not all(isinstance(v, str) and UUID_ANY_RE.fullmatch(v) for v in ids.values()):
         return "the host's metadata lacks a UUID installationId, workerId or environmentId"
     inst, worker, env = (ids[k].lower() for k in ("installationId", "workerId", "environmentId"))
-    st, out = c.api("GET", f"/api/clusters/{inst}/agents")
-    items = out.get("items") if isinstance(out, dict) else None
-    if st != 200 or not isinstance(items, list):
-        raise Fail(f"GET /api/clusters/{inst}/agents: HTTP {st}, or no items list")
-    for i in items:
-        ok = (isinstance(i, dict) and isinstance(i.get("workerId"), str) and UUID_RE.fullmatch(i["workerId"])
-              and isinstance(i.get("state"), str) and "environmentId" in i
-              and (i["environmentId"] is None or (isinstance(i["environmentId"], str)
-                                                  and UUID_RE.fullmatch(i["environmentId"]))))
-        if not ok:
-            raise Fail(f"GET /api/clusters/{inst}/agents: an item lacks a UUID workerId, a state or environmentId")
-    match = [i for i in items if i["workerId"] == worker]
-    if not match:
-        if len(items) >= CLUSTER_AGENT_LIMIT:
-            raise Fail(f"GET /api/clusters/{inst}/agents: a full page of {CLUSTER_AGENT_LIMIT} without the worker")
-        return "the host's worker is not in its cluster's agent list"
-    if len(match) > 1:
-        return "the host's worker appears more than once in its cluster's agent list"
-    if match[0]["state"] != ENDED_WORKER_STATE:
-        return f"the host's worker is {_show(match[0]['state'])}, not {ENDED_WORKER_STATE}"
-    if match[0]["environmentId"] != env:
-        return "the host's worker has moved to another environment, so the host's own cannot be shown ended"
+    st, w = c.api("GET", f"/api/workers/{worker}")
+    envs = w.get("environments") if isinstance(w, dict) else None
+    removed = w.get("removedAt") if isinstance(w, dict) else None
+    ok = (st == 200 and isinstance(w, dict) and w.get("id") == worker and w.get("installationId") == inst
+          and isinstance(w.get("name"), str) and isinstance(w.get("phase"), str) and "removedAt" in w
+          and (removed is None or (isinstance(removed, (int, float)) and not isinstance(removed, bool)))
+          and isinstance(envs, list) and all(_env_ok(e) for e in envs))
+    if not ok:
+        raise Fail(f"GET /api/workers/{worker}: HTTP {st}, or not the host's worker's view (id, installationId, "
+                   "name, phase, removedAt, environments with id, state, providerState, unsettledOperations)")
+    if any(isinstance(a.get("worker_name"), str) and a["worker_name"] != w["name"] for a in mine):
+        return "an agent on the host names another worker than the host's"
+    if removed is None and w["phase"] != ENDED_PHASE:
+        return f"the host's worker is not removed and its phase is {_show(w['phase'])}, not {ENDED_PHASE}"
+    own = [e for e in envs if e["id"] == env]
+    if len(own) != 1:
+        return f"the host's environment is listed {len(own)} times under its worker, not once"
+    e = own[0]
+    if e["unsettledOperations"]:
+        return f"{e['unsettledOperations']} operation(s) are unsettled on the host's environment"
+    if e["state"] != "destroyed" and e["providerState"] != "absent":
+        return (f"the host's environment is {_show(e['state'])} with provider {_show(e['providerState'])}: neither "
+                "destroyed nor absent")
     return None
 
+
+TARGET_HOST_FIELDS = ("id", "name", "access_state", "revoked", "online", "lifecycle_owner", "revision", "created_at",
+                      "last_seen", "requested_at", "decided_at", "metadata")
+TARGET_AGENT_FIELDS = ("id", "name", "status", "worker_name", "updated_at")
+
+
+def target_print(h: dict, agents: list[dict]) -> str:
+    """What must not change about the target between the first read and the last: its host fields (metadata whole)
+    and its agents' identity, status, worker and update time."""
+    mine = sorted((a for a in agents if a["connector_id"] == h["id"]), key=lambda a: a["id"])
+    return json.dumps({"host": {k: h.get(k) for k in TARGET_HOST_FIELDS},
+                       "agents": [{k: a.get(k) for k in TARGET_AGENT_FIELDS} for a in mine]}, sort_keys=True)
 
 def _rows(what: str, rows, limit: int, ref: str, nullable: bool, need: type = str,
           field: str = "state") -> list[dict]:
@@ -820,19 +857,20 @@ def delete_host(c: Client, hid: str, name: str, revision: int, last_seen: str | 
 
     first_hosts, first_agents, first_raw = check()
     first = {h["id"] for h in first_hosts}
-    latest, _ = latest_activity(first_raw, [a for a in first_agents if a["connector_id"] == hid])
-    recent = at() - latest < HOST_IDLE_S
-    if recent:  # host_refusal let it through only under a decision, revoked and blocked
-        why = ended_refusal(c, first_raw)
-        if why:
-            raise Fail(f"delete-host: refused, nothing sent: a recent host whose worker is not provably ended: {why}")
+    first_mine = [a for a in first_agents if a["connector_id"] == hid]
     deps = host_dependencies(c, hid)
     if deps:
         raise Fail("delete-host: refused, nothing sent: the deletion would end: " + "; ".join(deps))
+    latest, _ = latest_activity(first_raw, first_mine)
+    recent = at() - latest < HOST_IDLE_S
+    if recent and first_raw["lifecycle_owner"] == "relay-environment":  # host_refusal passed it under a decision
+        why = ended_refusal(c, first_raw, first_mine)
+        if why:
+            raise Fail(f"delete-host: refused, nothing sent: a recent host not provably ended: {why}")
     hosts, agents, raw = check()  # read again right before the DELETE: the window for a reconnect stays one read
-    latest, _ = latest_activity(raw, [a for a in agents if a["connector_id"] == hid])
-    if not recent and at() - latest < HOST_IDLE_S:  # activity appeared during the checks: the worker went unread
-        raise Fail("delete-host: refused, nothing sent: the host showed new activity during the checks")
+    if target_print(raw, agents) != target_print(first_raw, first_agents):  # the evidence above is for this host
+        raise Fail("delete-host: refused, nothing sent: the host or its agents changed during the checks; look "
+                   "before retrying")
     others = {h["id"] for h in hosts} - {hid}
     if others != first - {hid}:
         raise Fail("delete-host: refused, nothing sent: other hosts changed during the checks (added "

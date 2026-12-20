@@ -131,6 +131,7 @@ class AdminCallLogoutRc(unittest.TestCase):
 class BatchDeleteHosts(unittest.TestCase):
     H1 = "aaaaaaaa-0000-4000-8000-00000000000a"
     H2 = "bbbbbbbb-0000-4000-8000-00000000000b"
+    DECISION = "2026-12-20-fleet-cleanup"
 
     def setUp(self):
         import hashlib
@@ -147,9 +148,21 @@ class BatchDeleteHosts(unittest.TestCase):
         p.write_bytes(raw)
         return str(p), self.hashlib.sha256(raw).hexdigest()
 
+    def out(self) -> str:
+        return str(self.dir / f"out-{len(list(self.dir.iterdir()))}.jsonl")
+
     def items(self):
         return [{"id": self.H1, "name": "Worker a", "revision": 3, "lastSeen": None},
                 {"id": self.H2, "name": "verify-7a", "revision": 5, "lastSeen": "2026-12-16T17:14:00.000Z"}]
+
+    @staticmethod
+    def ok(item, **over):
+        r = {"before": {"id": item["id"], "name": item["name"], "revision": item["revision"],
+                        "last_seen": item["lastSeen"], "online": False},
+             "status": 200, "body": {"ok": True}, "deleted": True, "otherHostsUnchanged": True,
+             "otherHosts": {"before": 1, "after": 1, "missing": [], "added": []}, "recentHost": True}
+        r.update(over)
+        return r
 
     def fake_call(self, outcomes):
         seen = []
@@ -158,7 +171,7 @@ class BatchDeleteHosts(unittest.TestCase):
             seen.append(args)
             rc, report = outcomes[len(seen) - 1]
             if report is not None:
-                sink.write(self.json.dumps(report).encode())
+                sink.write(report if isinstance(report, bytes) else self.json.dumps(report).encode())
             return rc
         return seen, call
 
@@ -166,55 +179,78 @@ class BatchDeleteHosts(unittest.TestCase):
         return [self.json.loads(x) for x in pathlib.Path(out).read_text().splitlines()]
 
     def test_each_item_is_one_call_with_its_pins_and_the_decision(self):
-        path, digest = self.write({"ownerDecision": "2026-12-20-fleet-cleanup", "items": self.items()})
-        ok = {"deleted": True, "otherHostsUnchanged": True, "status": 200, "body": {"ok": True}, "recentHost": True}
-        seen, call = self.fake_call([(0, ok), (0, ok)])
-        out = str(self.dir / "out.jsonl")
+        its = self.items()
+        path, digest = self.write({"ownerDecision": self.DECISION, "items": its})
+        seen, call = self.fake_call([(0, self.ok(its[0])), (0, self.ok(its[1]))])
+        out = self.out()
         with mock.patch.object(ro, "call", call):
             self.assertEqual(ro.batch_delete_hosts(path, digest, out), 0)
         self.assertEqual(seen[0], ["delete-host", self.H1, "--expect-name", "Worker a", "--expect-revision", "3",
-                                   "--expect-last-seen", "null", "--owner-decision", "2026-12-20-fleet-cleanup"])
+                                   "--expect-last-seen", "null", "--owner-decision", self.DECISION])
         self.assertEqual(seen[1][7], "2026-12-16T17:14:00.000Z")
         recs = self.records(out)
-        self.assertEqual([(r["n"], r["id"], r["ok"], r["deleted"]) for r in recs],
-                         [(1, self.H1, True, True), (2, self.H2, True, True)])
+        self.assertEqual([(r["n"], r["id"], r["ok"], r["deleted"], r["before"]["id"]) for r in recs],
+                         [(1, self.H1, True, True, self.H1), (2, self.H2, True, True, self.H2)])
 
     def test_it_stops_at_the_first_surprise(self):
-        ok = {"deleted": True, "otherHostsUnchanged": True}
-        for bad in ((2, None), (0, {"deleted": False, "otherHostsUnchanged": True}),
-                    (0, {"deleted": True, "otherHostsUnchanged": False}), (0, {"deleted": None}), (0, None),
-                    (3, {"deleted": True, "otherHostsUnchanged": True})):
-            path, digest = self.write({"ownerDecision": None, "items": self.items()})
-            seen, call = self.fake_call([bad, (0, ok)])
-            out = str(self.dir / f"out-{len(list(self.dir.iterdir()))}.jsonl")
+        its = self.items()
+        first = its[0]
+        surprises = [
+            (2, None), (0, None), (0, b"not json"), (0, b"[]"), (3, self.ok(first)),
+            (0, self.ok(first, deleted=False)), (0, self.ok(first, deleted=None)),
+            (0, self.ok(first, otherHostsUnchanged=False)), (0, self.ok(first, readBackError="x")),
+            (0, self.ok(first, status=409)), (0, self.ok(first, status=None, error="TimeoutError")),
+            (0, self.ok(first, status=500)), (0, self.ok(first, body={"ok": False})), (0, self.ok(first, body="dict")),
+            (0, self.ok(first, before={"id": self.H2, "name": "Worker a", "revision": 3, "last_seen": None})),
+            (0, self.ok(first, before={"id": self.H1, "name": "Worker a", "revision": 4, "last_seen": None})),
+            (0, self.ok(first, before={"id": self.H1, "name": "Worker a", "revision": 3, "last_seen": "x"})),
+            (0, self.ok(first, before=None)),
+        ]
+        for bad in surprises:
+            path, digest = self.write({"ownerDecision": None, "items": its})
+            seen, call = self.fake_call([bad, (0, self.ok(its[1]))])
+            out = self.out()
             with mock.patch.object(ro, "call", call):
                 self.assertNotEqual(ro.batch_delete_hosts(path, digest, out), 0, bad)
             self.assertEqual(len(seen), 1, bad)  # the second item never ran
-            self.assertEqual([r["ok"] for r in self.records(out)], [False])
+            self.assertEqual([r["ok"] for r in self.records(out)], [False], bad)
             self.assertNotIn("--owner-decision", seen[0])
 
     def test_the_list_must_be_the_reviewed_one_and_well_formed(self):
-        path, digest = self.write({"ownerDecision": None, "items": self.items()})
+        its = self.items()
+        path, digest = self.write({"ownerDecision": None, "items": its})
+        one = dict(its[0])
         bad_lists = [
             (path, "0" * 64),
             *[self.write(d) for d in (
-                {"items": self.items()},
+                {"items": its},
                 {"ownerDecision": None, "items": []},
-                {"ownerDecision": None, "items": self.items() + [self.items()[0]]},  # duplicate id
-                {"ownerDecision": None, "items": [dict(self.items()[0], id=self.H1.upper())]},
-                {"ownerDecision": None, "items": [dict(self.items()[0], revision=0)]},
-                {"ownerDecision": None, "items": [dict(self.items()[0], revision=True)]},
-                {"ownerDecision": None, "items": [dict(self.items()[0], name=" ")]},
-                {"ownerDecision": None, "items": [dict(self.items()[0], lastSeen="null")]},
-                {"ownerDecision": None, "items": [dict(self.items()[0], extra=1)]},
-                {"ownerDecision": "", "items": self.items()},
+                {"ownerDecision": None, "items": its + [its[0]]},  # duplicate id
+                {"ownerDecision": None, "items": [dict(one, id=self.H1.upper())]},
+                {"ownerDecision": None, "items": [dict(one, revision=0)]},
+                {"ownerDecision": None, "items": [dict(one, revision=True)]},
+                {"ownerDecision": None, "items": [dict(one, name=" ")]},
+                {"ownerDecision": None, "items": [dict(one, lastSeen="null")]},
+                {"ownerDecision": None, "items": [its[0], dict(its[1], lastSeen="2026-12-16 17:14")]},
+                {"ownerDecision": None, "items": [dict(one, lastSeen="2026-12-16T17:14:00.000Z\n")]},
+                {"ownerDecision": None, "items": [dict(one, extra=1)]},
+                {"ownerDecision": "", "items": its},
+                {"ownerDecision": "2026-12-21-something-else", "items": its},
             )],
+            # a repeated key: json would silently keep the last ownerDecision
+            self.write('{"ownerDecision": null, "items": %s, "ownerDecision": "%s"}' % (self.json.dumps(its),
+                                                                                         self.DECISION)),
+            self.write('{"ownerDecision": null, "items": [{"id": "%s", "id": "%s", "name": "x", "revision": 1, '
+                       '"lastSeen": null}]}' % (self.H1, self.H2)),
         ]
         for p, d in bad_lists:
             with mock.patch.object(ro, "call", side_effect=AssertionError("no call")):
                 with self.assertRaises(SystemExit):
                     ro.batch_delete_hosts(p, d, str(self.dir / "never.jsonl"))
         self.assertFalse((self.dir / "never.jsonl").exists())
+
+    def test_the_decision_allowlist_is_relay_admin_calls(self):
+        self.assertIn(self.DECISION, ro.owner_decisions())
 
     def test_the_output_file_must_be_new(self):
         path, digest = self.write({"ownerDecision": None, "items": self.items()})
@@ -225,6 +261,72 @@ class BatchDeleteHosts(unittest.TestCase):
                 ro.batch_delete_hosts(path, digest, str(out))
         self.assertEqual(out.read_text(), "earlier record\n")
 
+    def test_a_record_that_cannot_be_synced_stops_the_batch(self):
+        its = self.items()
+        path, digest = self.write({"ownerDecision": None, "items": its})
+        seen, call = self.fake_call([(0, self.ok(its[0])), (0, self.ok(its[1]))])
+        with mock.patch.object(ro, "call", call), mock.patch.object(ro.os, "fsync", side_effect=OSError("disk")):
+            with self.assertRaises(OSError):
+                ro.batch_delete_hosts(path, digest, self.out())
+        self.assertEqual(len(seen), 1)
+
+
+class BatchThroughCall(unittest.TestCase):
+    """The batch through the real `call` (grant, container, cleanup, Lease), with docker, kubectl and the Lease
+    faked: each item's cleanup runs, and an interrupt or an unconfirmed Lease release ends the batch."""
+    H1, H2 = BatchDeleteHosts.H1, BatchDeleteHosts.H2
+
+    def setUp(self):
+        import hashlib
+        import json
+        import tempfile
+        self.json = json
+        self.revoke = mock.patch.object(ro, "revoke", return_value=ro.REVOKED).start()
+        mock.patch.object(ro, "end_sso").start()
+        mock.patch.object(ro, "creds", return_value=dict(CREDS)).start()
+        mock.patch.object(ro, "grant").start()
+        mock.patch.object(ro, "counts", return_value="1 memberships, 0 sessions").start()
+        mock.patch.object(sys, "stderr", io.StringIO()).start()
+        ros = ro._session_module()
+        mock.patch.object(ros, "lease_acquire", return_value=None).start()
+        mock.patch.object(ros, "lease_secure", return_value=True).start()
+        self.release = mock.patch.object(ros, "lease_release", return_value=True).start()
+        mock.patch.object(ro, "run", return_value=b"").start()
+        self.addCleanup(mock.patch.stopall)
+        self.dir = pathlib.Path(tempfile.mkdtemp())
+        self.its = [{"id": self.H1, "name": "Worker a", "revision": 3, "lastSeen": None},
+                    {"id": self.H2, "name": "verify-7a", "revision": 5, "lastSeen": "2026-12-16T17:14:00.000Z"}]
+        raw = json.dumps({"ownerDecision": None, "items": self.its}).encode()
+        (self.dir / "list.json").write_bytes(raw)
+        self.digest = hashlib.sha256(raw).hexdigest()
+        reports = [BatchDeleteHosts.ok(it) for it in self.its]
+        self.docker = mock.patch.object(ro.subprocess, "run", side_effect=[
+            subprocess.CompletedProcess([], 0, stdout=json.dumps(r).encode(), stderr=b"") for r in reports]).start()
+
+    def batch(self):
+        return ro.batch_delete_hosts(str(self.dir / "list.json"), self.digest, str(self.dir / "out.jsonl"))
+
+    def test_every_item_is_a_full_call_with_its_own_cleanup(self):
+        self.assertEqual(self.batch(), 0)
+        self.assertEqual(self.docker.call_count, 2)
+        self.assertEqual(self.revoke.call_count, 4)  # the orphan clear and the cleanup's revoke, per item
+        self.assertEqual(self.release.call_count, 2)
+        self.assertNotIsInstance(sys.stdout, ro._SafeStream)  # the streams are restored after each call
+
+    def test_an_interrupt_during_cleanup_ends_the_batch(self):
+        import signal
+
+        def interrupted(*_):
+            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)  # deferred: cleanup is running
+            return True
+        self.release.side_effect = interrupted
+        self.assertEqual(self.batch(), 130)
+        self.assertEqual(self.docker.call_count, 1)
+
+    def test_an_unconfirmed_lease_release_ends_the_batch(self):
+        self.release.return_value = False
+        self.assertEqual(self.batch(), 7)
+        self.assertEqual(self.docker.call_count, 1)
 
 if __name__ == "__main__":
     unittest.main()

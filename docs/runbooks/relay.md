@@ -1163,7 +1163,8 @@ depends on this identity's membership afterwards.
 superseded: its machine, VM, container or cluster agent no longer exists (for a Relay environment's host:
 its worker is removed and its environment destroyed), or it is a stale duplicate of a newer live host.
 Record that evidence and have the removal list reviewed (Codex) before the first deletion. The tool's
-guards are a backstop that refuses anything live or recent; they do not prove a host is obsolete.
+guards are a backstop that refuses anything live, and anything recent unless an owner decision covers it
+(below); they do not prove a host is obsolete.
 
 ```bash
 # 1. Read the host. The list carries the hub's host fields (id, name, access_state, online, lifecycle_owner,
@@ -1209,17 +1210,23 @@ sending nothing, when the host:
 
 **`--owner-decision KEY`.** `KEY` must be an entry of `OWNER_DECISIONS` in `relay-admin-call.py` (today
 `2026-12-20-fleet-cleanup`: the owner's decision that the researcher agents and every blocked, offline host
-of an ended worker are obsolete). It lifts the researcher refusal (never the dev-worker one), and lets a host
-with activity in the last 7 days go only when all of these hold: the hub reports it `revoked: true` and
-`access_state: blocked` (so it cannot reconnect), it is offline with every agent `offline`, and, for a Relay
-environment's host, its worker is listed in `GET /api/clusters/<metadata.installationId>/agents` (removed
-workers included) exactly once, in state `deleted` (Relay's `agentState`: its environment destroyed, or its
-stop or destroy succeeded) and for the host's own `metadata.environmentId`. A worker that is `terminated`,
-`stopping`, `running` or `unknown`, missing, listed twice or moved to another environment refuses, and so
-does a malformed list or a full page of 200 without the worker. A host outside Relay environments has no
-worker to read; revoked and blocked is then the evidence, so have the list review confirm why it is
-obsolete. Every other guard is unchanged.
+of an ended worker are obsolete, verify-7a-20261216 included). It lifts the researcher refusal (never the
+dev-worker one). A host with activity in the last 7 days may then go only when the hub reports it
+`revoked: true` and `access_state: blocked` (it cannot reconnect), offline with every agent `offline`, and:
 
+- for a Relay environment's host: `GET /api/workers/<metadata.workerId>` (Relay's worker view, removed
+  workers included) is that worker in that installation; the worker is removed, or has no live environment
+  (`phase: no-environment`, a researcher whose environment was destroyed); the host's own
+  `metadata.environmentId` is listed once under it, `destroyed` or with its provider `absent`, with no
+  operation unsettled on it; and no agent on the host names another worker. A stopped environment (a stop
+  that succeeded, its storage retained) is refused, although Relay's cluster view calls such a worker
+  `deleted`. A malformed or foreign worker view refuses;
+- for a host outside Relay environments, which has no worker to read: the decision names it by id and exact
+  name (`externalHosts`), and no agent record remains on it.
+
+The worker view is read after the dependency lists, and the host and its agents (every host field the guards
+use, the whole metadata, each agent's id, status, worker and update time) must be identical in the first and
+the last read, so the evidence is about the host that is deleted. Every other guard is unchanged.
 The agents and hosts are then read again (hosts last) and every row guard runs once more. If any other host
 appeared or disappeared during the checks, it refuses too.
 
@@ -1234,7 +1241,11 @@ DELETE's answer is printed reduced to `ok`, `error`, `code`, `message` and `stat
 that called in during the checks is refused. A host that reconnects in the moment between that last read and
 the DELETE would still be deleted. The guards confine this to a host that has not called in for 7 days and
 whose `last_seen` is still the reviewed value at that read. A blocked or revoked host cannot reconnect at
-all, so the race only concerns an `approved` host; for one, confirm that its machine is gone.
+all, so the race only concerns an `approved` host; for one, confirm that its machine is gone. Under an owner
+decision the worker view is read before that last read, so a worker or environment that changed in between
+would go unseen; only a conditional delete on Relay's side could close that. The guards confine it to a host
+that is revoked and blocked, whose environment was destroyed or its provider absent, and whose host row and
+agents did not change across the checks.
 
 **Batch mode.** For a reviewed list, `batch-delete-hosts` runs one `call delete-host` per item, in order:
 
@@ -1248,9 +1259,12 @@ python scripts/relay-operator.py batch-delete-hosts --list LIST --list-sha256 <s
 The list must hash to the reviewed sha256 and be exactly that shape (unique lowercase UUID ids, text names,
 positive revisions), or nothing runs. Each item is its own operator call (grant, the guarded delete-host,
 read-back, revoke and logout), and its outcome is appended to `--out` (which must not exist yet) as one JSON
-line and synced before the next item starts. The batch stops at the first item that does not exit 0 with
-`deleted: true` and `otherHostsUnchanged: true`, so a refusal, an unknown read-back or any other host
-changing ends the run there. Run `relay-operator.py status` (0 memberships, 0 sessions) afterwards.
+line and synced before the next item starts. The batch goes on only after the one expected answer: exit 0,
+the report's `before` is the listed host with the listed name, revision and last_seen, the DELETE answered
+200 `{"ok": true}`, and the read-back shows the host gone and the other hosts' ids unchanged within that
+call. Anything else (a refusal, an error or timeout, an unknown read-back, an unconfirmed Lease release, an
+interrupt, even one deferred while a call cleaned up) ends the run there. Run `relay-operator.py status`
+(0 memberships, 0 sessions) afterwards.
 
 **A second race: new dependencies.** Relay's admin deletion does not run the owner-path dependency checks
 (`requireOwnerMayDelete`). A launch profile, Router binding or holder session created for the host after the

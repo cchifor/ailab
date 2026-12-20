@@ -35,6 +35,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ast
 import hashlib
 import io
 import json
@@ -336,13 +337,17 @@ def call(op_args: list[str], sink=None) -> int:
                     rc = rc if rc == 3 else 7
             # 3. the Lease
             try:
-                ros.lease_release(o, holder)
+                if ros.lease_release(o, holder) is not True:
+                    print("relay-operator: Lease release NOT confirmed (not ours any more); it expires on its own",
+                          file=sys.stderr)
+                    rc = rc or 7
             except BaseException as e:  # noqa: BLE001 - the Lease expires on its own; report it
                 print(f"relay-operator: Lease release failed ({type(e).__name__}); it expires on its own",
                       file=sys.stderr)
                 rc = rc or 7
-            if state["deferred"]:
+            if state["deferred"]:  # an interrupt during the cleanup still ends the run: a batch must not go on
                 print(f"relay-operator: {state['deferred']} signal(s) deferred until cleanup finished", file=sys.stderr)
+                rc = rc or 130
     finally:
         for s, h in prev.items():
             signal.signal(s, h)
@@ -351,6 +356,26 @@ def call(op_args: list[str], sink=None) -> int:
 
 
 BATCH_ITEM_KEYS = ("id", "name", "revision", "lastSeen")
+# relay-admin-call.py ISO_TS_RE: an ISO 8601 time with a zone, as the hub prints last_seen
+ISO_TS = r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)"
+
+
+def owner_decisions() -> set[str]:
+    """OWNER_DECISIONS' keys, read from relay-admin-call.py's source without importing it (it runs in the
+    container): a batch with an unknown decision refuses before any grant."""
+    tree = ast.parse((Path(__file__).resolve().parent / "relay-admin-call.py").read_text(encoding="utf-8"))
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(isinstance(t, ast.Name) and t.id == "OWNER_DECISIONS"
+                                                for t in node.targets):
+            return set(ast.literal_eval(node.value))
+    raise SystemExit("relay-admin-call.py defines no OWNER_DECISIONS")
+
+
+def _unique_keys(pairs):
+    keys = [k for k, _ in pairs]
+    if len(keys) != len(set(keys)):
+        raise SystemExit("the list repeats a key in an object")
+    return dict(pairs)
 
 
 def load_batch(path: str, sha256: str) -> tuple[str | None, list[dict]]:
@@ -360,12 +385,12 @@ def load_batch(path: str, sha256: str) -> tuple[str | None, list[dict]]:
     digest = hashlib.sha256(raw).hexdigest()
     if digest != sha256.strip().lower():
         raise SystemExit(f"the list's sha256 is {digest}, not the reviewed {sha256}")
-    doc = json.loads(raw.decode("utf-8"))
+    doc = json.loads(raw.decode("utf-8"), object_pairs_hook=_unique_keys)
     if not isinstance(doc, dict) or set(doc) != {"ownerDecision", "items"}:
         raise SystemExit("the list must be an object with exactly ownerDecision and items")
     decision, items = doc["ownerDecision"], doc["items"]
-    if decision is not None and not (isinstance(decision, str) and decision.strip()):
-        raise SystemExit("ownerDecision must be null or a decision key")
+    if decision is not None and not (isinstance(decision, str) and decision in owner_decisions()):
+        raise SystemExit("ownerDecision must be null or an OWNER_DECISIONS key of relay-admin-call.py")
     if not isinstance(items, list) or not items:
         raise SystemExit("items must be a non-empty list")
     seen: set[str] = set()
@@ -374,10 +399,11 @@ def load_batch(path: str, sha256: str) -> tuple[str | None, list[dict]]:
               and re.fullmatch(UUID, it["id"]) is not None and it["id"] not in seen
               and isinstance(it["name"], str) and it["name"].strip() != ""
               and isinstance(it["revision"], int) and not isinstance(it["revision"], bool) and it["revision"] > 0
-              and (it["lastSeen"] is None or (isinstance(it["lastSeen"], str) and it["lastSeen"] not in ("", "null"))))
+              and (it["lastSeen"] is None or (isinstance(it["lastSeen"], str)
+                                              and re.fullmatch(ISO_TS, it["lastSeen"]) is not None)))
         if not ok:
             raise SystemExit("every item needs exactly a unique lowercase UUID id, a name, a positive revision and "
-                             "lastSeen (text or null)")
+                             "lastSeen (an ISO 8601 time with a zone, or null)")
         seen.add(it["id"])
     return decision, items
 
@@ -401,10 +427,16 @@ def batch_delete_hosts(list_path: str, sha256: str, out_path: str) -> int:
             except ValueError:
                 report = None
             rep = report if isinstance(report, dict) else {}
-            ok = rc == 0 and rep.get("deleted") is True and rep.get("otherHostsUnchanged") is True
+            before = rep.get("before") if isinstance(rep.get("before"), dict) else {}
+            pinned = {"id": it["id"], "name": it["name"], "revision": it["revision"], "last_seen": it["lastSeen"]}
+            # Go on only after the one expected answer: the reviewed host, a 200 {"ok": true} DELETE, and a read-back
+            # with the host gone and every other host still listed. Anything else is a surprise.
+            ok = (rc == 0 and {k: before.get(k) for k in pinned} == pinned and rep.get("status") == 200
+                  and rep.get("body") == {"ok": True} and "error" not in rep and "readBackError" not in rep
+                  and rep.get("deleted") is True and rep.get("otherHostsUnchanged") is True)
             stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             line = {"n": n, "id": it["id"], "name": it["name"], "at": stamp, "rc": rc, "ok": ok,
-                    "ownerDecision": decision,
+                    "ownerDecision": decision, "before": {k: before.get(k) for k in pinned},
                     **{k: rep.get(k) for k in ("status", "body", "error", "deleted", "otherHostsUnchanged",
                                                "otherHosts", "readBackError", "recentHost")}}
             out.write(json.dumps(line) + "\n")
