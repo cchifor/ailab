@@ -14,24 +14,31 @@ the Node process pinned by `kubernetes/apps/apps/llm-router/router.yaml`.
   `usage.ts:33–40`). The SQLite query sums serving usage by request start,
   including open requests in the request count. Either numeric total can
   suppress `usageUnknown` (`packages/adapters/sqlite/sqlite-worker.mjs:747–776`).
-  Preflight both IDs at `GET /admin/v1/keys/:id/usage?days=30`. Check days,
-  since, coverage, retention and zero open. Require
+  **Key-age preflight (item 5).** Check both IDs today and again before
+  arming at `GET /admin/v1/keys/:id/usage?days=30`. Record UTC, days,
+  since, firstAt, coverage, retention and zero open. Continuous use for
+  more than 30 days prevents arming. Postpone on failed or missing proof.
+  Require
   `firstAt + 2592000000 > (WINDOW_END + 300) * 1000` in ms for every
   nonempty key, including its first new request. No expiry, pruning,
   rollover or reset during the window. Set WINDOW_END in UTC epoch seconds
   through rollback. The watcher enforces this margin and trips at expiry.
 * Both processes independently fetch the metadata list with
   `GET /admin/v1/trajectories?principal=key%3A<ID>&limit=500`
-  (`packages/plugins/trajectory-recorder/index.ts:112–126`). Keep fewer than
-  500 new rows per key and the last pre-window row. Losing the anchor,
+  (`packages/plugins/trajectory-recorder/index.ts:112–126`). The journal
+  is a **hard dependency of both caps**. Its 500-row page must retain the
+  last pre-window row and every new request. Require **1 ≤ REQUESTS < 500
+  per key** across the whole freeze. Count requests including all parts
+  and client retries, regardless of the number of reviews. Losing the anchor,
   duplicate or rewritten rows, an incomplete record, wrong principal,
   route, provider or account, a retry, failure, missing or inexact usage,
   or **any single zero-total completion** ends the run. This deliberately
   includes upstream errors and a zero hidden beside a good completion.
-  A genuine open request can wait for its own metered completion. Compare
-  new opens and completions, input and output exactly against cumulative
-  key deltas. Even a race between reads can stop the run. Never excuse a
-  mismatch or restart either allowance.
+  Reject startedAt or endedAt more than 2 s ahead of observation.
+  Compare new opens and completions, input and output exactly against
+  cumulative key deltas. On a mismatch repeat journal, usage, journal
+  once within the same 9 s deadline. Persistent disagreement trips.
+  Never restart either allowance.
 * Input already includes cached reads and writes. Output includes reported
   reasoning (`packages/contracts/index.ts:473–481`,
   `packages/modules/balance/price.ts:44–50`). Retain each detail per ID.
@@ -40,11 +47,13 @@ the Node process pinned by `kubernetes/apps/apps/llm-router/router.yaml`.
   on completed attempts (`packages/plugins/metrics/index.ts:123–136,179–211`).
   Prometheus counts every kind toward the ceiling, conservatively counting
   subsets twice. Reconcile raw kinds individually. Cache writes have no
-  separate exported series. Check them in the journal and within input,
-  never invent a write series. A fresh scrape must cover every completion
-  ending before its timestamp minus 2 s. Allow only journaled volume at the
-  scrape edge. Require exact agreement at proof and final drain. Prove
-  clock differences below 2 s throughout.
+  separate exported series. Reconcile one-hour writes per ID within total
+  writes and total writes within input. A fresh scrape must cover every
+  completion ending before its timestamp minus 2 s. Only completions
+  within ±2 s of the scrape may be ambiguous. Later calls remain pending.
+  Prometheus trips after 45 s continuously unsettled, including open calls,
+  even with advancing scrapes. Require exact agreement at proof and final
+  drain. Prove clock differences below 2 s throughout.
 * The Prometheus cap uses the two routes across statuses and keys, and
   router-wide attempts and tokens. Never deduct background traffic. Other
   accounts can trip it early. Require exclusive reviewer use of serving
@@ -224,19 +233,42 @@ the lab. Prepare these commands on each stop console.
 2. **Normal mode.** Execute C–G with fresh controls, a full legacy
    reply/drain, both 0.3.0 status feeds, HOLD, stopped interval, CUT and
    final handoff. Confirm one baseline per source, cumulative counts and
-   exit 0. Include an actual multipart job and bind each seat increment
-   to the right key. Repeat with reversed key arguments, swapped tunnels,
-   stale or out-of-order files, a missing ready marker and premature finish
-   on each console. Require exit 2. In separate normal-mode runs set
+   exit 0 with one call per counted review. Bind each seat increment to
+   the right key. Repeat with reversed key arguments, swapped tunnels,
+   stale or out-of-order files, a missing ready marker, premature finish
+   during paused idle HOLD and finish after CUT without the owner's
+   authorization marker. Require exit 2 on the affected console and an
+   audible alarm. In separate normal-mode runs set
    **one** of REQUESTS, TOKENS, PROM_REQUESTS, PROM_ATTEMPTS or PROM_TOKENS
    to 1, keep the others high, and generate the crossing call. Exercise
    both hosts. Also set a threshold reached only by adding HOLD and CUT.
    Require the correct TRIP, bell, command and exit 2. In Bash save
    `rc=("${PIPESTATUS[@]}")` immediately after each expected failure pipeline
    with errexit temporarily off. Require watcher 2 and tee 0.
+
+   **E. Strictness.** In separate lab runs force a router retry even if
+   it ultimately succeeds, an upstream failure and a real multipart job
+   making several calls for one counted review. Each must abort the window
+   with TRIP, bell and exit 2. Both caps reject retries and failures.
+   Source 1 rejects excess completions when replies fall due or at drain.
+   For legacy, HOLD and CUT record per host and job the request IDs, attempt
+   outcomes, calls and seat review increments. Measure the calls-to-reviews
+   ratio for clean and multipart jobs, including part and integration calls.
+   Record zero-review failures separately. Require the owner's signed
+   acceptance of the measurements and all three aborts before authorization.
+
+   **F. Journal dependency.** Disconnect the journal with both other
+   counters healthy. Separately replay a full page that loses the anchor
+   and a 500-row page after an empty baseline. Prove both watchers trip
+   and exit 2 in each case on each key. Use lab fixtures for the boundary,
+   keeping real REQUESTS below 500. Record the signed per-key limits,
+   retained anchor and page counts. Missing proof blocks authorization.
 3. **Faults.** Replay valid payloads through a lab fault proxy. Freeze
    key totals while advancing since, then freeze exporter values with
    fresh timestamps, in each case with a new metered journaled reply.
+   Inject future start and end times, a one-hour cache rewrite with
+   unchanged totals and a scrape counting a clearly later completion.
+   Keep an open call unsettled for 45 s and verify heartbeats cease.
    Regress one kind while growing another, hide a single zero among two
    completions, drop one account/kind, change firstAt, age a scrape and
    disconnect each forward. Restart the lab router and regrow counters
@@ -304,7 +336,9 @@ blocks the freeze. Use this ledger format.
 run / UTC / lab build and inventory hashes / resolved targets / config revision / binaries
 operator / alternate / machines and clock offsets / phase / fault / controller and lock state
 host / key ID / route / account / provider / model / probe ID / outcome / attempts
-key before→after and since, firstAt / component deltas including cache writes / replies and opens
+key-age preflight UTC / key before→after and since, firstAt / cache writes including 1h / replies and opens
+E job, calls, counted reviews, ratio / retry, failure and multipart trips / owner acceptance UTC
+F per-key REQUESTS / journal anchor and page counts / both outage and truncation trips
 scrape timestamps / pod UID and restarts / route, account, kind deltas / journal match
 signed limits / B, Q, U evidence / both exposure calculations / plan windows and resets
 baseline, marker and heartbeat times / expected and actual output / watcher and tee rc or signal

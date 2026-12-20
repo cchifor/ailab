@@ -1167,11 +1167,25 @@ consumers of either key or unverified production mappings.
 Follow the [evidence guide](reviewer-cap-evidence.md) in full. Record
 owner-approved positive cumulative REQUESTS and TOKENS per key and
 PROM_ATTEMPTS, PROM_TOKENS and PROM_REQUESTS across the freeze, WINDOW_END
-and rollback reserve. Verify the 30-day usage and retention checks,
-both independent money and quota bounds, quiet interval, coverage and
-clock alignment. Run the live proofs, normal-mode low limits, loss,
+and rollback reserve. Run the item-5 key-age preflight today and again
+before arming. For both IDs record the 30-day usage and retention checks
+and require `firstAt + 2592000000 > (WINDOW_END + 300) * 1000` for nonempty
+keys. Continuous use beyond 30 days blocks arming. Verify both exposure
+bounds, quiet interval, coverage and clock alignment. Run the live proofs, normal-mode low limits, loss,
 mid-play, legacy, parallel kill and console drills **only in the isolated
 lab rebuilt on window day**. Require completed evidence before authorization.
+
+Require both additional proofs in the isolated lab and attach the results
+to the ledger. Missing evidence blocks the freeze.
+
+* **E.** A router retry, an upstream failure and multiple multipart calls
+  per counted review must each abort in separate runs. Measure the
+  calls-to-reviews ratio per host, phase and job. Require the owner's
+  signed acceptance of the ratios and this strict abort behavior.
+* **F.** The journal is a hard dependency of both caps. Its 500-row page
+  requires **1 ≤ REQUESTS < 500 per key** for the freeze. Prove both
+  watchers trip on journal loss, anchor eviction and a full page after
+  an empty baseline with other counters healthy.
 
 **Production stop card.** On each stop machine check the pin, inventory
 digest, resolved hosts, SSH identity and read-only privilege escalation.
@@ -1251,7 +1265,8 @@ bells. Any missing ACK, deadman or supervisor is a trip. The key
 poll sleeps 3 s. `window_api.py` has a 10 s socket timeout and the watcher's
 daemon worker enforces a tighter 9 s total deadline across status, journal
 and usage, including trickling responses. Prometheus sleeps 5 s with
-12 s total and 45 s maximum scrape age. Treat silence by 11 s (keys)
+12 s total and 45 s maximum scrape age. A continuous 45 s without
+reconciliation, including open calls, trips Prometheus. Treat silence by 11 s (keys)
 or 14 s (Prometheus), stale beats, blocked tee, HUP, suspend, unexpected
 exit or alarm loss exactly like TRIP. Both allowances stay cumulative
 through C–G. Controls only change the status checks. Never remove a marker
@@ -1474,8 +1489,7 @@ and exit 0, then on the Prometheus machine `touch "$ESCROW/controls/finish"`.
 Require both status checks paused with empty jobs, FINAL on fresh
 post-drain router and restart scrapes and exit 0. Verify both backup
 deadmen and both supervisors rang their FINAL bells and exited 0.
-Record final deltas and reconcile
-spend before resuming. Keep the attention poller running.
+Record final deltas and reconcile spend before resuming. Keep the attention poller running.
 
 **Abort checklist (8).** Throughout A–G, stop on any one of these triggers.
 
