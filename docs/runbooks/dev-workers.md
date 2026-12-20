@@ -1206,17 +1206,23 @@ and follow H on any failure.
 Arrange an idle starting instant on both keys with zero in flight, settled
 legacy textfiles and two unchanged scrapes. Legacy can still serve queued
 work after arming. From separate watcher machines start both commands
-with fresh paths. Never restart or rebaseline. On the key machine create
-the empty controls directory once.
+with fresh paths. Never restart or rebaseline. On **each** watcher machine
+create fresh controls and have the owner mount a separate, initially empty
+handoff directory read-only at `controls/owner`. Verify the watcher operators
+cannot write there. Bind it to this window and its signed plan. Reject
+stale evidence or loss of the mount. Each operator records the same ordered
+markers locally. Wait for **both** phase heartbeats before advancing.
 
 ```bash
-mkdir -m 700 "$ESCROW/controls"
+# On each, before mounting the owner's handoff directory
+mkdir -m 700 "$ESCROW/controls" "$ESCROW/controls/owner"
+# Key machine, after mount verification
 python3 "$W/cap_watch.py" --plan "$PLAN" --keys "$K1" "$K2" \
   --requests "$REQUESTS" --tokens "$TOKENS" --window-end "$WINDOW_END" \
   --controls "$ESCROW/controls" | tee "$ESCROW/keys.log"
 # Prometheus machine
 python3 "$W/cap_watch_prom.py" --plan "$PLAN" --attempts "$PROM_ATTEMPTS" --tokens "$PROM_TOKENS" \
-  --requests "$PROM_REQUESTS" --finish-file "$ESCROW/prom.finish" | tee "$ESCROW/prom.log"
+  --requests "$PROM_REQUESTS" --finish-file "$ESCROW/controls/finish" | tee "$ESCROW/prom.log"
 ```
 
 On the independent backup console follow each **new** log over a separate
@@ -1307,8 +1313,8 @@ Initialization refuses an existing file. Reuse this ledger for restarts, CUT
 and release checks. If it goes missing, abort and recover the original ledger.
 
 Recheck A against the ledger, including the already approved CUT head.
-Leave both caps running. Set `PHASE=hold` for first activation. On the
-key machine immediately before the two-host converge in “Activate, validate
+Leave both caps running. Set `PHASE=hold` for first activation. On both
+watcher machines immediately before the two-host converge in “Activate, validate
 and enable merges” step 1, signal startup. Require the corresponding
 `.start` heartbeat before starting either publisher.
 
@@ -1317,7 +1323,7 @@ touch "$ESCROW/controls/$PHASE.start"
 ```
 
 As soon as both fresh services respond, verify both tunnel identities
-and signal readiness on the same machine. The watcher must see ready
+and signal readiness on both machines. The key watcher must see ready
 within 180 s of start. Only the seat reply count restarts from zero.
 All metered calls since the previous drain must reconcile.
 
@@ -1392,7 +1398,7 @@ Exit 1 means outstanding rows, 2 means refusal or failed polling. Require
 before release. Keep monitoring and repeating the draft audit after cutover.
 
 Only after HOLD validation, with merges still frozen, pause both, drain all
-jobs and router calls, then run `touch "$ESCROW/controls/hold.drained"`.
+jobs and router calls, then on both run `touch "$ESCROW/controls/hold.drained"`.
 Require DRAINED hold.drained, then stopped heartbeats. Keep both caps armed.
 Preserve final counters, reconcile sends and close the attention poller
 after a clean poll. Stop both
@@ -1446,12 +1452,16 @@ both inventory PRs labelled. Perform the following in order.
    when it next runs.
 
 Keep both caps running through these checks. At owner-authorized handoff to
-normal operations verify both still paused and drained. On the key
-machine `touch "$ESCROW/controls/finish"`. Require final DRAINED and
-exit 0, then on the Prometheus machine `touch "$ESCROW/prom.finish"`.
+normal operations verify both still paused and drained and both streams
+show `cut.ready`. The owner independently publishes the signed final CUT
+decision as `controls/owner/finish.authorized` on both mounts. Operators
+verify the signature, window and plan against the ledger. The scripts check
+file presence and order only. Wait for both `finish.authorized` heartbeats.
+On the key machine `touch "$ESCROW/controls/finish"`. Require final DRAINED
+and exit 0, then on the Prometheus machine `touch "$ESCROW/controls/finish"`.
 Require both status checks paused with empty jobs, FINAL on fresh
 post-drain router and restart scrapes and exit 0. Verify both alarm
-consoles received the final markers. Record final deltas and reconcile
+consoles received the final markers and rang their FINAL bells. Record final deltas and reconcile
 spend before resuming. Keep the attention poller running.
 
 **Abort checklist (8).** Throughout A–G, stop on any one of these triggers.
@@ -1574,7 +1584,7 @@ The owner separately authorizes lifting the freeze and resuming legacy merges.
 
    Require every timer inactive and disabled. In C wait for a fresh legacy
    metrics publication on each host after drain, with every reply reconciled.
-   On the key machine `touch "$ESCROW/controls/legacy.drained"`. Require
+   On both machines `touch "$ESCROW/controls/legacy.drained"`. Require
    DRAINED legacy.drained, then stopped heartbeats. From here through D
    and between HOLD and CUT, any new request before the next start marker
    trips. Both cumulative caps stay armed. Recheck the drain, then from

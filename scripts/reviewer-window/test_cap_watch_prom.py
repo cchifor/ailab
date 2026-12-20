@@ -5,6 +5,7 @@ import unittest
 from contextlib import redirect_stdout
 from copy import deepcopy
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from unittest.mock import patch
 from urllib.parse import parse_qs, urlsplit
 
@@ -241,25 +242,77 @@ class PromCapTest(unittest.TestCase):
             with self.assertRaisesRegex(cap.Trip, "missing"):
                 cap.parse(without(BEFORE, **labels)["data"]["result"], ACCOUNTS)
 
+    def test_premature_finish_while_paused_and_idle(self):
+        # HOLD is drained, but there is no CUT or owner handoff.
+        with TemporaryDirectory(dir=".") as name:
+            controls = Path(name)
+            finish = controls / "finish"
+            steps = iter(["legacy.drained", "hold.start", "hold.ready", "hold.drained", "finish", None])
+
+            def advance(seconds):
+                self.advance(seconds)
+                marker = next(steps)
+                if marker:
+                    (controls / marker).touch()
+
+            self.sleep.side_effect = advance
+            self.journal.side_effect = None
+            self.journal.return_value = [], {}
+            self.responses(*[self.idle_scrape(1797618227 + i * 5) for i in range(7)])
+            with self.assertRaisesRegex(cap.Trip, "out of order"):
+                cap.watch(LIMITS, finish, PLAN)
+            self.assertNotIn("FINAL", self.output.getvalue())
+
+    def idle_scrape(self, stamp):
+        body = deepcopy(BEFORE)
+        for series in body["data"]["result"]:
+            series["values"][-1][0] = stamp
+        return body
+
+    def test_cut_ready_alone_cannot_authorize_finish(self):
+        with TemporaryDirectory(dir=".") as name:
+            controls = Path(name)
+            for phase in cap.MARKERS[:6]:
+                (controls / phase).touch()
+            (controls / "finish").touch()
+            with self.assertRaisesRegex(cap.Trip, "out of order"):
+                cap.markers(controls)
+            with self.assertRaisesRegex(cap.Trip, "skipped"):
+                cap.advance(6, 8)
+
+    def ordered_finish(self, limit):
+        # The last two reads straddle the post-drain scrape.
+        self.clock.return_value = 0
+        self.now.return_value = 1797618186
+        self.responses(*[self.idle_scrape(min(1797618200, 1797618186 + i * 5)) for i in range(9)], AFTER)
+        self.journal.side_effect = lambda *args: self.rows(*args) if self.clock() >= 25 else ([], {})
+        with TemporaryDirectory(dir=".") as name:
+            controls = Path(name)
+            (controls / "owner").mkdir()
+            steps = iter([*cap.MARKERS, None])
+
+            def advance(seconds):
+                self.advance(seconds)
+                marker = next(steps)
+                if marker == "finish.authorized":
+                    (controls / "owner" / marker).touch()
+                elif marker:
+                    (controls / marker).touch()
+
+            self.sleep.side_effect = advance
+            return self.run_watch("--finish-file", str(controls / "finish"), "--attempts", str(limit),
+                                  "--tokens", "600", "--requests", "3")
+
     def test_finish_requires_paused_and_empty_jobs(self):
         for state in ({"paused": False, "jobs": []}, {"paused": True, "jobs": ["busy"]}):
-            self.clock.return_value = 0
-            self.now.return_value = 1797618227
-            self.responses(BEFORE, AFTER)
             self.status.return_value = state
-            with patch.object(Path, "exists", side_effect=[False, True]):
-                self.assertEqual(self.run_watch("--finish-file", "done", "--attempts", "7",
-                                                "--tokens", "600", "--requests", "3"), 2)
+            self.assertEqual(self.ordered_finish(7), 2)
         self.assertEqual(self.output.getvalue().count("still active"), 2)
 
     def test_watch_waits_for_post_drain_scrape_and_checks_limits_first(self):
         for limit in [6, 7]:
-            self.clock.return_value = 0
-            self.now.return_value = 1797618221
-            self.responses(BEFORE, BEFORE, AFTER)
-            with self.subTest(limit=limit), patch.object(Path, "exists", side_effect=[False, True]):
-                self.assertEqual(self.run_watch("--finish-file", "done", "--attempts", str(limit),
-                                                "--tokens", "600", "--requests", "3"), 2 if limit == 6 else 0)
+            with self.subTest(limit=limit):
+                self.assertEqual(self.ordered_finish(limit), 2 if limit == 6 else 0)
         self.assertEqual(self.output.getvalue().count("FINAL"), 1)
         self.assertIn("limit reached: attempts", self.output.getvalue())
         self.assertIn(cap.STOP, self.output.getvalue())

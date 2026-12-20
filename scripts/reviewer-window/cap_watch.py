@@ -9,6 +9,7 @@ import time
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
+from cap_controls import MARKERS, advance, markers
 from cap_journal import Journal, PROVIDERS, Trip, count, plan, proof
 from window_api import request, reviewer
 
@@ -19,8 +20,6 @@ POLL_SECONDS = 3
 MAX_GAP_SECONDS = 3 * POLL_SECONDS
 STARTUP_SECONDS = 180
 MARGIN = 300
-# Markers accumulate in a fresh directory. Only status feeds ever change.
-MARKERS = ("legacy.drained", "hold.start", "hold.ready", "hold.drained", "cut.start", "cut.ready", "finish")
 
 
 def clock():
@@ -148,7 +147,7 @@ class Guard:
         observed = None
         if phase in ("legacy", "legacy.drained"):
             observed = legacy(self.host)
-        elif phase in ("hold.ready", "hold.drained", "cut.ready", "finish"):
+        elif phase in ("hold.ready", "hold.drained", "cut.ready", "finish.authorized", "finish"):
             observed = replies(self.host, draining)
         self.journal.poll()
         current = usage(self.key)
@@ -187,15 +186,6 @@ class Guard:
         return {field for field, threshold in self.limits.items() if getattr(current, field) >= threshold}
 
 
-def markers(directory):
-    if not directory.is_dir():
-        raise Trip("missing control directory")
-    present = tuple(name for name in MARKERS if (directory / name).exists())
-    if present != MARKERS[:len(present)]:
-        raise Trip("out of order activation files")
-    return len(present)
-
-
 def watch(bindings, keys, requests, tokens, end, directory=None, proof_file=None):
     if keys != [bindings[h]["key"] for h in PROVIDERS]:
         raise Trip("wrong reviewer host/key binding")
@@ -212,15 +202,13 @@ def watch(bindings, keys, requests, tokens, end, directory=None, proof_file=None
     phase = "proof" if testing else "legacy"
     index, startup = 0, None
     print("ARMED key caps", phase, flush=True)
-    print("HEARTBEAT keys", time.time(), flush=True)
+    print("HEARTBEAT keys", time.time(), phase, flush=True)
     while True:
         time.sleep(POLL_SECONDS)
         deadline = last + MAX_GAP_SECONDS
         last = clock()
         if not testing:
-            new = markers(directory)
-            if new not in (index, index + 1):
-                raise Trip("missing or skipped activation")
+            new = advance(index, markers(directory))
             if startup is not None and clock() >= startup:
                 raise Trip("reviewer startup timeout")
             if new != index:

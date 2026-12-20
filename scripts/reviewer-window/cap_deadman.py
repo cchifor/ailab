@@ -6,6 +6,8 @@ import select
 import sys
 import time
 
+from cap_controls import MARKERS, advance
+
 # Two seconds beyond each watcher's deadline for clock skew and transport.
 LIMITS = {"keys": 11, "prom": 14}
 FINAL = {"keys": "DRAINED both hosts, end of window", "prom": "FINAL post-drain scrape"}
@@ -13,6 +15,7 @@ FINAL = {"keys": "DRAINED both hosts, end of window", "prom": "FINAL post-drain 
 
 def monitor(source):
     limit = LIMITS[source]
+    index = 0
     last = 0
     deadline = time.time() + limit
     pending = b""
@@ -30,11 +33,18 @@ def monitor(source):
             text = line.decode().lstrip("\a")
             if text.startswith("TRIP"):
                 raise RuntimeError
-            if last and text == FINAL[source]:
-                print(source, "final marker received, verify handoff and exit status", flush=True)
+            if text == FINAL[source]:
+                if index != len(MARKERS):
+                    raise ValueError
+                print("\aFINAL", source, "verify handoff and exit status", file=sys.stderr, flush=True)
                 return
             if text.startswith("HEARTBEAT"):
-                _, name, stamp, *_ = text.split()
+                _, name, stamp, phase = text.split()
+                if phase == "stopped":
+                    if not index or MARKERS[index - 1] not in ("legacy.drained", "hold.drained"):
+                        raise ValueError
+                else:
+                    index = advance(index, 0 if phase == "legacy" else MARKERS.index(phase) + 1)
                 at = float(stamp)
                 if (name != source or not math.isfinite(at) or at <= last
                         or not -2 <= time.time() - at < limit):

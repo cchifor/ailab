@@ -11,6 +11,7 @@ from collections import Counter
 from pathlib import Path
 from urllib.parse import urlencode
 
+from cap_controls import MARKERS, advance, markers
 from cap_journal import Journal, PROVIDERS, Trip, plan, proof
 from window_api import reviewer
 
@@ -274,20 +275,23 @@ def selftest(bindings, ids):
 
 
 def watch(limits, finish, bindings):
-    if finish.exists():
-        raise Trip("stale finish file")
+    index = markers(finish.parent, finish)
+    if index:
+        raise Trip("stale activation files")
     guard = Guard(limits, bindings)
     print("ARMED Prometheus", flush=True)
-    print("HEARTBEAT prom", time.time(), flush=True)
+    print("HEARTBEAT prom", time.time(), "legacy", flush=True)
     ending = None
     while True:
         time.sleep(POLL)
-        if ending is None and finish.exists():
+        index = advance(index, markers(finish.parent, finish))
+        phase = MARKERS[index - 1] if index else "legacy"
+        if ending is None and phase == "finish":
             ending = time.time()
         hits = guard.check(finishing=ending is not None)
         if hits:
             raise Trip("limit reached: " + ", ".join(sorted(hits)))
-        print("HEARTBEAT prom", time.time(), flush=True)
+        print("HEARTBEAT prom", time.time(), phase, flush=True)
         if ending is not None and min(guard.stamp, guard.restart_stamp) > ending + SKEW and guard.settled:
             print("FINAL post-drain scrape", flush=True)
             return
@@ -298,7 +302,7 @@ def main():
     parser.add_argument("--plan", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
     mode.add_argument("--selftest-live", type=Path, metavar="PROBE_IDS")
-    mode.add_argument("--finish-file", type=Path, help="touch after final drain")
+    mode.add_argument("--finish-file", type=Path, help="final marker in the ordered controls directory")
     for field in FIELDS:
         parser.add_argument("--" + field, type=int, help="positive freeze-wide delta")
     args = parser.parse_args()

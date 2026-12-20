@@ -36,7 +36,7 @@ class CapTest(unittest.TestCase):
         self.legacy = self.enterContext(patch.object(cap, "legacy", return_value=0))
         self.status = self.enterContext(patch.object(cap, "reviewer", return_value=status()))
         self.enterContext(patch.object(cap, "plan", return_value=PLAN))
-        self.markers = self.enterContext(patch.object(cap, "markers", side_effect=range(8)))
+        self.markers = self.enterContext(patch.object(cap, "markers", side_effect=range(len(cap.MARKERS) + 1)))
 
     def advance(self, seconds):
         self.clock.return_value += seconds
@@ -62,8 +62,8 @@ class CapTest(unittest.TestCase):
     def test_watch_all_phases_one_baseline_and_final_status(self):
         self.assertEqual(self.run_watch(), 0)
         self.assertEqual(self.output.getvalue().count("baseline"), 2)
-        self.assertEqual(self.output.getvalue().count("HEARTBEAT"), 8)
-        self.assertEqual(self.status.call_count, 8)
+        self.assertEqual(self.output.getvalue().count("HEARTBEAT"), 9)
+        self.assertEqual(self.status.call_count, 10)
         self.status.assert_called_with("reviewer-2")
 
     def test_unpaused_handoff_and_missing_second_host_meter(self):
@@ -72,7 +72,7 @@ class CapTest(unittest.TestCase):
         self.assertIn("STALE-COUNTER key_b", self.output.getvalue())
         self.status.side_effect = None
         self.status.return_value = status(paused=False)
-        self.markers.side_effect = range(8)
+        self.markers.side_effect = range(len(cap.MARKERS) + 1)
         self.assertEqual(self.run_watch(), 2)
         self.assertIn("still active", self.output.getvalue())
 
@@ -111,7 +111,7 @@ class CapTest(unittest.TestCase):
             with self.subTest(blocked=blocked), patch.object(cap, "MAX_GAP_SECONDS", 1), \
                     patch.object(cap, "POLL_SECONDS", 0.9):
                 self.clock.return_value = 0
-                self.markers.side_effect = range(8)
+                self.markers.side_effect = range(len(cap.MARKERS) + 1)
                 self.status.side_effect = trickle if blocked == "status" else None
                 self.usage.side_effect = lambda k: trickle() if blocked == "usage" and self.clock() else self.sample(k)
                 self.http.side_effect = lambda *a: trickle() if blocked == "journal" and self.clock() else self.rows(*a)
