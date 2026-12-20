@@ -363,7 +363,7 @@ class ReviewerRow(unittest.TestCase):
         self.assertEqual([p["title"] for p in panels], [
             "Reviewers", "Reviews", "Failures", "Merges", "Queue",
             "Reviews by Result (1h) — per kind", "Merge Holds by Reason",
-            "Queue Age — oldest pending and running review", "Model Replies per Model (5 min)",
+            "Queue Age — oldest pending, running review, PR list", "Reviews per Model — queued and active",
             "Reviewer Errors — reviewer journal (failures, warnings, refusals)"])
         for p in panels:
             for target in p["targets"]:
@@ -384,19 +384,49 @@ class ReviewerRow(unittest.TestCase):
         reviewers = next(p for p in panels if p["title"] == "Reviewers")
         self.assertEqual([t["legendFormat"] for t in reviewers["targets"]], ["claude", "codex"])
 
-    def test_model_replies_count_review_answered_per_model_from_loki(self):
-        p = next(p for p in _row_panels(REVIEWER_ROW) if p["title"] == "Model Replies per Model (5 min)")
-        self.assertEqual((p["type"], p["datasource"]["type"]), ("timeseries", "loki"))
-        e = p["targets"][0]["expr"]
-        self.assertIn('|= "review.answered"', e)
-        self.assertIn('| model != ""', e)   # an unattributed line must not draw a blank-named series
-        self.assertIn("sum by (model) (count_over_time(", e)
-        self.assertEqual(p["targets"][0]["legendFormat"], "{{model}}")
+    def test_reviewers_names_the_active_model_in_its_colour(self):
+        # Owner, 2026-12-20: the model instead of OK - green the main one, orange the second, red none or down.
+        reviewers = next(p for p in _row_panels(REVIEWER_ROW) if p["title"] == "Reviewers")
+        self.assertEqual(len(reviewers["fieldConfig"]["overrides"]), 2)      # one per kind, zip cannot truncate
+        self.assertNotIn("mappings", reviewers["fieldConfig"]["defaults"])  # nothing shared to shadow them
+        for override, (main, second) in zip(reviewers["fieldConfig"]["overrides"],
+                                             (("fable", "opus"), ("astra", "luna"))):
+            options = next(pr["value"] for pr in override["properties"] if pr["id"] == "mappings")[0]["options"]
+            with self.subTest(main):
+                self.assertEqual({v: (o["text"], o["color"]) for v, o in options.items()},
+                                 {"1": (main, "green"), "2": (second, "orange"), "0": ("no model", "red"),
+                                  "-1": ("down", "red")})
+
+    def test_model_order_matches_the_reviewers_configuration(self):
+        # The tile re-derives the reviewer's model choice in this order; it must be the configured order.
+        import re
+        for host, models in (("reviewer-1", ("fable", "opus")), ("reviewer-2", ("astra", "luna"))):
+            text = (ROOT / f"ansible/host_vars/{host}.yml").read_text(encoding="utf-8")
+            configured = re.search(r"^pr_reviewer_llm_models:\s*\[([^\]]*)\]", text, re.M).group(1)
+            with self.subTest(host):
+                self.assertEqual(tuple(m.strip() for m in configured.split(",")), models)
+        reviewers = next(p for p in _row_panels(REVIEWER_ROW) if p["title"] == "Reviewers")
+        texts = [[o["text"] for o in next(pr["value"] for pr in ov["properties"] if pr["id"] == "mappings")[0]
+                  ["options"].values()][:2] for ov in reviewers["fieldConfig"]["overrides"]]
+        self.assertEqual(texts, [["fable", "opus"], ["astra", "luna"]])
+
+    def test_reviews_per_model_trace_queued_and_active_on_the_active_model(self):
+        p = next(p for p in _row_panels(REVIEWER_ROW) if p["title"] == "Reviews per Model — queued and active")
+        self.assertEqual(p["type"], "timeseries")
+        self.assertEqual([t["legendFormat"] for t in p["targets"]],
+                         ["{{kind}} · {{model}} queued", "{{kind}} · {{model}} active"] * 2)
+        for target, metric in zip(p["targets"], ["reviewer_pending", "reviewer_running_job_age_seconds"] * 2):
+            with self.subTest(target["refId"]):
+                self.assertIn(metric, target["expr"])
+                self.assertIn('* on() group_right() ', target["expr"])
+                self.assertIn('label_replace(', target["expr"])
+
 
     def test_every_live_state_read_is_fresh_only(self):
         # A stopped reviewer's textfile stays readable: a gauge read straight from it would freeze at its
         # last value (the seat at "serving"). Range counts need no gate (increase over a frozen counter is 0).
-        live = ("Reviewers", "Queue", "Merge Holds by Reason", "Queue Age — oldest pending and running review")
+        live = ("Reviewers", "Queue", "Merge Holds by Reason", "Queue Age — oldest pending, running review, PR list",
+                "Reviews per Model — queued and active")
         panels = {p["title"]: p for p in _row_panels(REVIEWER_ROW)}
         for name in live:
             for target in panels[name]["targets"]:
@@ -411,9 +441,11 @@ class ReviewerRow(unittest.TestCase):
                 self.assertIn('reviewer_seat_parked{job="reviewer-node",kind="' + target["legendFormat"], target["expr"])
                 # every per-kind read is fresh-only, not just the liveness term
                 k = target["legendFormat"]
-                for selector in (f'reviewer_oldest_pending_age_seconds{{job="reviewer-node",kind="{k}"}}',
-                                 f'reviewer_discovery_age_seconds{{job="reviewer-node",kind="{k}"}}',
-                                 f'reviewer_seat_parked{{job="reviewer-node",kind="{k}",seat="router"}}'):
+                models = {"claude": ("fable", "opus"), "codex": ("astra", "luna")}[k]
+                for selector in (f'reviewer_up{{job="reviewer-node",kind="{k}"}} == 1',
+                                 f'reviewer_seat_parked{{job="reviewer-node",kind="{k}",seat="router"}}',
+                                 *(f'reviewer_model_parked{{job="reviewer-node",kind="{k}",seat="router",model="{m}"}}'
+                                   for m in models)):
                     self.assertIn(f"({selector} and on (instance) (time() - reviewer_export_timestamp_seconds",
                                   target["expr"])
                 self.assertTrue(target["expr"].endswith("or on() vector(-1)"))
