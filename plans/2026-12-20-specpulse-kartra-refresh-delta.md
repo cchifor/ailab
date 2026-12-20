@@ -140,7 +140,7 @@ smoke, install, rollback, the Git scale-down and scale-up, postcheck and cleanup
    at least 32, the standalone's count before this refresh. The runs printed in detail are `FIRST_NEW` (default 30) to
    `LAST`.
 7. **The Quality queue in the gate** (codex r1). `quiet()` also refuses unfinished `quality_jobs`: `queued`, `running`,
-   or `failed` with a `retry_at`.
+   or `failed` with fewer than 3 attempts, which is what the worker's claim takes (`quality/jobs.py` `PENDING`).
 8. **The scan.**
    - Each of the snapshot's stored secrets must become a needle, the re-keyed account's included.
    - `scan` takes the source's earlier backups (`/data/backups/*.db`, opened immutable) as extra needle sources, so the

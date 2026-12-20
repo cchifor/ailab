@@ -227,11 +227,11 @@ def quiet(c, *, integrity):
         k and p.append(f"agent calls in flight {k}")
         k = n("select count(*) from token_spend where state = 'held'")  # 0028: a dispatched call's reservation
         k and p.append(f"token reservations held {k}")
-        # 0029: the Quality worker's own queue (states queued, running, done, failed). A failed job with a retry time
-        # is still the worker's to run again, so only done, and failed without a retry, are terminal (codex 12-20 r1).
+        # 0029: the Quality worker's own queue. Its claim (quality/jobs.py PENDING at d779d66b) takes running, queued,
+        # and failed with fewer than 3 attempts, so only those are unfinished (codex 12-20 r1).
         if c.execute("select 1 from sqlite_master where type = 'table' and name = 'quality_jobs'").fetchone():
             k = n("select count(*) from quality_jobs where state in ('queued', 'running') "
-                  "or (state = 'failed' and retry_at is not null)")
+                  "or (state = 'failed' and attempts < 3)")
             k and p.append(f"unfinished quality jobs {k}")
         if migrations(c) != image_migrations():
             p.append("migration set differs from this image's")
