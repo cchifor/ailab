@@ -473,13 +473,15 @@ class GiteaOwnerOpTest(unittest.TestCase):
         self.assertEqual(check, REVIEWER_PROTECTION_CHECK)
         self.assertEqual(list(check), list(REVIEWER_PROTECTION))
         self.assertEqual({k for k in check if check[k] != body[k]}, {"status_check_contexts"})
-        # Both presets make the same calls in the same order; only the protection body's file name differs.
-        with open(REVIEWER, encoding="utf-8") as f:
-            ops = [l for l in f.read().splitlines() if l and not l.startswith("#")]
-        with open(REVIEWER_CHECK, encoding="utf-8") as f:
-            ops_check = [l for l in f.read().splitlines() if l and not l.startswith("#")]
-        self.assertEqual(ops_check, [l.replace("reviewer-onboard-protection.json",
-                                               "reviewer-onboard-protection-check.json") for l in ops])
+        # Both presets mint with the same scopes line and make the same calls in the same order; only the protection
+        # body's file name differs. (The dry-run assertion above would also pass a scope added after this one.)
+        def calls(path):
+            with open(path, encoding="utf-8") as f:
+                return [l for l in f.read().splitlines() if l.startswith("# scopes:") or (l and not l.startswith("#"))]
+        ops = calls(REVIEWER)
+        self.assertEqual(ops[0], "# scopes: write:repository")
+        self.assertEqual(calls(REVIEWER_CHECK), [l.replace("reviewer-onboard-protection.json",
+                                                           "reviewer-onboard-protection-check.json") for l in ops])
         # gitea-owner-merge.sh's gate for cchifor/home requires exactly the context the rule requires.
         with open(os.path.join(PRESETS, "required-contexts-home.txt"), encoding="utf-8") as f:
             contexts = [l for l in f.read().splitlines() if l.strip() and not l.lstrip().startswith("#")]

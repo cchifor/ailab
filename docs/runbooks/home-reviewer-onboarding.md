@@ -8,38 +8,49 @@ gets the same loop as the other admitted repositories:
 - the author is allowed;
 - `no-automerge` holds a pull request.
 
-Merges also need the coordination policy's global `automerge` switch to be on.
+The packaged reviewers take the merge rules from the coordination policy, not from the role: its global `automerge`
+switch, its merge authors and its owner-only paths. On 2026-12-20 the switch was on: `reviewer-claude` merged
+`workstation-bot`'s specpulse#155 at 19:15Z, and `reviewer-codex` merged its ailab#2550 at 18:34Z.
 
 ## Choices
 
 - **Review and bot merge**, as for `cchifor/repository-template` (2026-12-13), the latest onboarding.
-- **The bots-only `main` rule** of `cchifor/specpulse` and `cchifor/workbricks-apps`: `main` was unprotected, so any
-  writer could merge a pull request nobody reviewed. `cchifor/repository-template` kept its own rule only because
-  Gitea's template generation copies a template's rule into every generated repository. `cchifor/home` is not a
+- **The bots-only `main` rule** that `cchifor/specpulse` got at its onboarding (2026-11-25), the rule of
+  `cchifor/workbricks-apps`. Home's `main` was unprotected, so any writer could merge a pull request nobody reviewed.
+  `cchifor/repository-template` kept its own rule for a template-only reason: Gitea's template generation, with
+  protected branches selected, copies a template's rule into every generated repository. `cchifor/home` is not a
   template (`template=false`).
-- **No coordination-policy change.** The rule sets no `protected_file_patterns`, so nothing needs mirroring into
-  `owner_approval_paths_by_repo`. Its pull requests come from `workstation-bot`, already a global merge author.
-  There is no new persona, author exception or merge-gate exception.
+- **No coordination-policy change.** The policy has no repository allowlist, only per-repository additions. The rule
+  sets no `protected_file_patterns`, so nothing needs mirroring into `owner_approval_paths_by_repo`. Home's pull
+  requests come from `workstation-bot`, a merge author that the bots already merge (above). There is no new persona,
+  author exception or merge-gate exception.
 
 ## State before (2026-12-20, read as `workstation-bot` at about 19:05Z)
 
-- **Repository:** private, created 2026-12-20 at 14:32Z, `template=false`, default branch `main`, Actions enabled.
-  It is on repository template v2.1.0 through Copier (`.copier-answers.yml`, `_commit: v2.1.0`; home#2). Merge
-  commits, squash, rebase and fast-forward are allowed, and the default style is merge. The reviewers' normal merge
-  commits therefore work.
+- **Repository:**
+  - private, created 2026-12-20 at 14:32Z, `template=false`;
+  - default branch `main`, Actions enabled;
+  - on repository template v2.1.0 through Copier (`.copier-answers.yml`, `_commit: v2.1.0`; home#2);
+  - merge commits, squash, rebase and fast-forward allowed; default style merge, so the reviewers' merge commits work.
 - **Protection and access:** `main` was unprotected (`protected=false`, `user_can_merge=true` for
-  `workstation-bot`). No collaborators, labels or topics.
-- **CI:** one workflow, the template-owned `.gitea/workflows/ci.yml`: workflow `CI`, job `check`. It reports
-  `CI / check (pull_request)` on pull-request heads and `CI / check (push)` on `main`. Both open pull requests' heads
-  and `main` (`3218735`) were green.
-- **Pull requests:** `workstation-bot` opened #1 to #9. `chifor` merged #1 to #7 by hand, from 17:17Z to 18:30Z.
-  #8 and #9 were open, with no labels and no reviews.
+  `workstation-bot`). There were no collaborators, labels or topics.
+- **CI:** one workflow, the template-owned `.gitea/workflows/ci.yml`: workflow `CI`, job `check`.
+  - It reports `CI / check (pull_request)` on pull-request heads and `CI / check (push)` on `main`.
+  - It never reports `CI / verify (pull_request)`.
+  - The heads of #8 and #9, and `main` at `3218735`, were green.
+- **Pull requests:**
+  - `workstation-bot` opened #1 to #9.
+  - `chifor` merged #1 to #7 by hand, from 17:17Z to 18:31Z.
+  - #8 and #9 target `main`, are not drafts, and had no labels and no reviews.
 
 ## Activation
 
 **Access and protection come before the allowlist entry merges**, as for `cchifor/specpulse`. The entry takes effect
 on ANY reviewer-host converge after this change merges, not only the one in step 4. The repository is private, so if
 the entry is live before the reviewers have access, both personas poll a repository they cannot see.
+
+This change carries `no-automerge` from its creation, so the bots cannot merge it before step 1, whatever the policy's
+owner-only paths say.
 
 1. **Access and protection**, before this change merges. An owner operation from the workstation, from a checkout of
    this change's reviewed head:
@@ -49,18 +60,29 @@ the entry is live before the reviewers have access, both personas poll a reposit
    scripts/gitea-owner-op.sh scripts/owner-ops/reviewer-onboard-check.ops --var REPO=home --execute
    ```
 
-   - `reviewer-onboard.ops` does not fit. Its rule requires `CI / verify (pull_request)`, which this repository
-     never reports, so nothing could merge. `reviewer-onboard-check.ops` makes the same three calls with the same
-     rule, and requires `CI / check (pull_request)`.
-   - Read the rule back with `GET /repos/cchifor/home/branches/main`, as `workstation-bot`. Expect
-     `protected=true`, `required_approvals=2`, `status_check_contexts=["CI / check (pull_request)"]`,
+   - `reviewer-onboard.ops` does not fit. Its rule requires `CI / verify (pull_request)`, so nothing could merge.
+     `reviewer-onboard-check.ops` makes the same three calls with the same rule, and requires
+     `CI / check (pull_request)`.
+   - The collaborators come first: Gitea silently drops a whitelisted user without write access.
+   - Read the rule back with `GET /repos/cchifor/home/branches/main`, as `workstation-bot`. Expect `protected=true`,
+     `enable_status_check=true`, `status_check_contexts=["CI / check (pull_request)"]`, `required_approvals=2`,
      `user_can_push=false` and `user_can_merge=false`.
+   - Read the `protected_branch` row as an admin (read-only, on the infra-pg primary). Compare it field for field
+     with `cchifor/workbricks-apps`'s. Only `id`, `repo_id`, the timestamps and `status_check_contexts` may differ.
+     Both whitelists must hold `reviewer-claude` (47) and `reviewer-codex` (48), and the merge whitelist also
+     `chifor` (3).
    - Read the access back with `GET /repos/cchifor/home/collaborators`: `reviewer-claude` and `reviewer-codex`, with
      write, and no one else.
 2. **The `no-automerge` label**, as `workstation-bot` (write is enough): `POST /repos/cchifor/home/labels` with
    `cchifor/repository-template`'s name, colour and description. Without it nothing can hold a pull request.
-3. **The allowlist entry** (this change). It changes `ansible/roles/pr_reviewer/`, an owner-only path, so it merges
-   through `scripts/gitea-owner-merge.sh ailab <PR> <full sha>`, run from a checkout of current `gitea/main`.
+3. **The allowlist entry** (this change). The owner merges it, from a checkout of current `gitea/main`:
+
+   ```bash
+   scripts/gitea-owner-merge.sh ailab <PR> <full head sha>             # dry run
+   scripts/gitea-owner-merge.sh ailab <PR> <full head sha> --execute
+   ```
+
+   Then check that the PR is merged, and that the converge in step 4 runs from a `gitea/main` that holds the merge.
 4. **A converge of both reviewer hosts**, from `ansible/`, through the container controller:
    `ansible-playbook reviewers.yml -t reviewbot`, both hosts in one batch, without `--limit`.
    - Afterwards, confirm on both hosts that the rendered configuration lists the repository, by its presence only:
@@ -69,26 +91,31 @@ the entry is live before the reviewers have access, both personas poll a reposit
      was the set on 2026-12-19.
 
 **Between steps 1 and 4** the open pull requests need two reviewer approvals that cannot exist yet. Only the owner
-can merge then, with the admin override (the web UI's force merge). The reviewers pick up #8 and #9 on their first
-sweep after the converge.
+can merge then, with the admin override (a force merge). The reviewers pick up #8 and #9 on their first sweep after
+the converge. If both are clean, CI is green and the switch is on, the bots merge them: neither carries
+`no-automerge`.
 
 ## Verify the first review
 
 After the converge, on both hosts:
-- `reviewer_discovery_age_seconds{job="reviewer-node",repo="cchifor/home"}` exists, and stays under the 600 s
-  threshold of `ReviewerDiscoveryStale`. `count by (instance)` of that metric is twelve on each host.
-- Each persona posts one final review at the current head of each open pull request, carrying its marker
-  `<!-- review-bot:v1 persona=<claude|codex> head=<full sha> verdict=... -->`.
-- A clean verdict is `APPROVED`, and both count toward the two required approvals. With `automerge` on, a clean pair
-  at the head with `CI / check (pull_request)` green ends in a merge by `reviewer-claude` or `reviewer-codex`.
-- Merging one pull request makes the other one outdated, because the rule blocks outdated branches. Its author
-  updates the branch, and both personas review the new head.
+- **Discovery.** `reviewer_discovery_last_success_timestamp_seconds{job="reviewer-node",repo="cchifor/home"}` is
+  positive and advancing. `reviewer_discovery_age_seconds` exists before the first successful listing, so it proves
+  nothing alone. `count by (instance) (reviewer_discovery_age_seconds{job="reviewer-node"})` is twelve for each host.
+- **Reviews.** Each persona posts one final review at the current head of each open pull request. Its author is
+  `reviewer-claude` (47) or `reviewer-codex` (48). Its last `<!-- review-bot:v1 persona=... head=<full sha> ... -->`
+  marker names that head. The persona is the kind (`claude`, `codex`) or its neutral id (`r-` and 8 hex characters),
+  as `scripts/reviewer-window/audit.py` accepts.
+- **Merges.** A clean verdict is `APPROVED`, and the two count toward the two required approvals. A clean pair at the
+  head, with `CI / check (pull_request)` green and the switch on, ends in a merge by `reviewer-claude` or
+  `reviewer-codex`.
+- **Outdated branches.** The rule blocks outdated branches, so merging #8 or #9 makes the other one outdated. Its
+  author updates the branch, and both personas review the new head.
 
 ## Notes
 
-- A pull request whose author is not a merge author (`pr_reviewer_merge_authors`) is reviewed but never merged by
-  the bots.
-- A stacked pull request is merged into its base branch, not `main`. Hold the children with `no-automerge`.
+- The bots review a pull request whose author is not a merge author, but never merge it.
+- A stacked pull request is merged into its base branch, not `main`, and the rule protects only `main`. Hold the
+  children with `no-automerge`.
 - `scripts/owner-ops/required-contexts-home.txt` lists `CI / check (pull_request)` for
   `scripts/gitea-owner-merge.sh home ...`, which the owner uses for a pull request the bots hold.
 
@@ -104,4 +131,5 @@ Posted reviews stay.
 Validation:
 - `python3 -m unittest discover -s scripts/tests -p test_reviewbot.py`
 - `python3 -m unittest discover -s scripts/tests -p test_gitea_owner_op.py`
+- `python3 -m unittest discover -s scripts/tests -p test_gitea_owner_merge.py`
 - `cd scripts/reviewer-window && python3 -m unittest test_audit`
