@@ -70,9 +70,9 @@ OPs (the allowlist; nothing else is reachable):
                                         (RESEARCHER_HOSTS, PROTECTED_WORKERS, researcher worker names; never
                                         DEV_WORKER_HOSTS) and lets a host active within 7 days go only when it is
                                         revoked AND blocked and either a Relay environment's host whose own
-                                        environment GET /api/workers/:workerId shows destroyed or with its
-                                        provider absent, nothing unsettled, the worker removed or without a live
-                                        environment; or a host outside Relay environments with no agents that the
+                                        environment GET /api/workers/:workerId shows destroyed (or failed with
+                                        its provider absent), nothing unsettled, the worker removed or without a
+                                        live environment; or a host outside Relay environments with no agents the
                                         decision names (externalHosts). The host and its agents must be unchanged
                                         between the first read and the last. Every other guard is unchanged
 
@@ -517,6 +517,8 @@ CONSUMER_DONE = ("released", "blocked")  # a consumer naming the host in any oth
 ISO_TS_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,6})?(Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)")
 UUID_ANY_RE = re.compile(r"^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$")
 ENDED_PHASE = "no-environment"  # a worker that is not removed has no live environment (service.ts phase)
+REMOVED_PHASES = ("removed", "removed-retained", "cleanup-pending")  # service.ts phase of a removed worker
+MAX_SAFE_MS = 2 ** 53 - 1
 # Owner decisions delete-host --owner-decision accepts. Each lifts the researcher refusal below and allows a host
 # active within HOST_IDLE_S that provably cannot come back (host_refusal, ended_refusal). Never the dev-workers.
 # `externalHosts` names, by id and exact name, the hosts outside Relay environments a decision covers while recent:
@@ -727,19 +729,30 @@ def host_refusal(h: dict | None, agents: list[dict], name: str, revision: int, l
 
 def _env_ok(e) -> bool:
     return (isinstance(e, dict) and isinstance(e.get("id"), str) and UUID_RE.fullmatch(e["id"]) is not None
-            and isinstance(e.get("state"), str) and "providerState" in e
+            and isinstance(e.get("state"), str) and isinstance(e.get("current"), bool) and "providerState" in e
             and (e["providerState"] is None or isinstance(e["providerState"], str))
             and isinstance(e.get("unsettledOperations"), int) and not isinstance(e["unsettledOperations"], bool)
             and e["unsettledOperations"] >= 0)
 
 
+def env_ended(e: dict) -> bool:
+    """An environment that is gone: destroyed, or failed with its provider absent (Relay's own reading of an ended
+    create, service.ts). A stopped one is not, whatever the provider reports: its workspace may be retained."""
+    return e["state"] == "destroyed" or (e["state"] == "failed" and e["providerState"] == "absent")
+
+
+def _ms_ok(v) -> bool:  # Relay's UnixMillis: a positive safe integer
+    return isinstance(v, int) and not isinstance(v, bool) and 0 < v <= MAX_SAFE_MS
+
+
 def ended_refusal(c: Client, h: dict, mine: list[dict]) -> str | None:
     """For a recent Relay environment host under an owner decision: why its own environment is not provably ended,
-    or None. Read live from GET /api/workers/:workerId (Relay's worker view; removed workers included): the worker
-    must be removed, or have no live environment (phase no-environment), and the host's own environment must be
-    listed once under it, destroyed or with its provider absent, with no operation unsettled on it. Every agent on a
-    host belongs to it through the host's one enrollment, so the host's worker is every agent's worker; an agent
-    whose worker_name names another worker refuses. A malformed or foreign worker view raises (Fail)."""
+    or None. Read live from GET /api/workers/:workerId (Relay's worker view; removed workers included). The worker
+    must be removed (removedAt set, phase removed, removed-retained or cleanup-pending), or not removed with no live
+    environment (phase no-environment, and its current environment, if any, ended); the host's own environment must
+    be listed once under it, ended (env_ended), with no operation unsettled on it. Every agent on a host belongs to
+    it through the host's one enrollment, so the host's worker is every agent's worker; an agent whose worker_name
+    names another worker refuses. A malformed, contradictory or foreign worker view raises (Fail)."""
     meta = h["metadata"]
     ids = {k: meta.get(k) for k in ("installationId", "workerId", "environmentId")}
     if not all(isinstance(v, str) and UUID_ANY_RE.fullmatch(v) for v in ids.values()):
@@ -750,26 +763,32 @@ def ended_refusal(c: Client, h: dict, mine: list[dict]) -> str | None:
     removed = w.get("removedAt") if isinstance(w, dict) else None
     ok = (st == 200 and isinstance(w, dict) and w.get("id") == worker and w.get("installationId") == inst
           and isinstance(w.get("name"), str) and isinstance(w.get("phase"), str) and "removedAt" in w
-          and (removed is None or (isinstance(removed, (int, float)) and not isinstance(removed, bool)))
-          and isinstance(envs, list) and all(_env_ok(e) for e in envs))
+          and (removed is None or _ms_ok(removed)) and isinstance(envs, list) and all(_env_ok(e) for e in envs)
+          and sum(e["current"] for e in envs) <= 1)
     if not ok:
         raise Fail(f"GET /api/workers/{worker}: HTTP {st}, or not the host's worker's view (id, installationId, "
-                   "name, phase, removedAt, environments with id, state, providerState, unsettledOperations)")
+                   "name, phase, removedAt, environments with id, current, state, providerState, "
+                   "unsettledOperations)")
     if any(isinstance(a.get("worker_name"), str) and a["worker_name"] != w["name"] for a in mine):
         return "an agent on the host names another worker than the host's"
-    if removed is None and w["phase"] != ENDED_PHASE:
-        return f"the host's worker is not removed and its phase is {_show(w['phase'])}, not {ENDED_PHASE}"
+    if removed is not None and w["phase"] not in REMOVED_PHASES:
+        raise Fail(f"GET /api/workers/{worker}: removed, yet in phase {_show(w['phase'])}: contradictory")
+    if removed is None:
+        if w["phase"] != ENDED_PHASE:
+            return f"the host's worker is not removed and its phase is {_show(w['phase'])}, not {ENDED_PHASE}"
+        if not all(env_ended(e) for e in envs if e["current"]):
+            raise Fail(f"GET /api/workers/{worker}: phase {ENDED_PHASE}, yet its current environment is not "
+                       "ended: contradictory")
     own = [e for e in envs if e["id"] == env]
     if len(own) != 1:
         return f"the host's environment is listed {len(own)} times under its worker, not once"
     e = own[0]
     if e["unsettledOperations"]:
         return f"{e['unsettledOperations']} operation(s) are unsettled on the host's environment"
-    if e["state"] != "destroyed" and e["providerState"] != "absent":
+    if not env_ended(e):
         return (f"the host's environment is {_show(e['state'])} with provider {_show(e['providerState'])}: neither "
-                "destroyed nor absent")
+                "destroyed nor failed with its provider absent")
     return None
-
 
 TARGET_HOST_FIELDS = ("id", "name", "access_state", "revoked", "online", "lifecycle_owner", "revision", "created_at",
                       "last_seen", "requested_at", "decided_at", "metadata")
@@ -846,31 +865,35 @@ def delete_host(c: Client, hid: str, name: str, revision: int, last_seen: str | 
         raise Fail("delete-host: refused, nothing sent: unknown owner decision")
     at = (lambda: time.time()) if now is None else (lambda: now)
 
-    def check():
+    def check(when: float):
         agents = list_agents_raw(c)
         hosts = list_hosts_raw(c)  # last, so no other read separates it from the DELETE
         raw = next((h for h in hosts if h["id"] == hid), None)
-        why = host_refusal(raw, agents, name, revision, last_seen, at(), decision)
+        why = host_refusal(raw, agents, name, revision, last_seen, when, decision)
         if why:
             raise Fail(f"delete-host: refused, nothing sent: {why}")
         return hosts, agents, raw
 
-    first_hosts, first_agents, first_raw = check()
+    t0 = at()
+    first_hosts, first_agents, first_raw = check(t0)
     first = {h["id"] for h in first_hosts}
     first_mine = [a for a in first_agents if a["connector_id"] == hid]
     deps = host_dependencies(c, hid)
     if deps:
         raise Fail("delete-host: refused, nothing sent: the deletion would end: " + "; ".join(deps))
     latest, _ = latest_activity(first_raw, first_mine)
-    recent = at() - latest < HOST_IDLE_S
+    recent = t0 - latest < HOST_IDLE_S  # the same instant host_refusal judged: one classification
     if recent and first_raw["lifecycle_owner"] == "relay-environment":  # host_refusal passed it under a decision
         why = ended_refusal(c, first_raw, first_mine)
         if why:
             raise Fail(f"delete-host: refused, nothing sent: a recent host not provably ended: {why}")
-    hosts, agents, raw = check()  # read again right before the DELETE: the window for a reconnect stays one read
+    t1 = at()
+    hosts, agents, raw = check(t1)  # read again right before the DELETE: the window for a reconnect stays one read
     if target_print(raw, agents) != target_print(first_raw, first_agents):  # the evidence above is for this host
         raise Fail("delete-host: refused, nothing sent: the host or its agents changed during the checks; look "
                    "before retrying")
+    if t1 - latest < HOST_IDLE_S and not recent:  # the clock moved back across the cutoff: the worker went unread
+        raise Fail("delete-host: refused, nothing sent: the host became recent during the checks (clock change?)")
     others = {h["id"] for h in hosts} - {hid}
     if others != first - {hid}:
         raise Fail("delete-host: refused, nothing sent: other hosts changed during the checks (added "
@@ -880,8 +903,10 @@ def delete_host(c: Client, hid: str, name: str, revision: int, last_seen: str | 
         st, out = c.api("DELETE", f"/api/connectors/{hid}", {"revision": revision})
         report.update(status=st, body={k: _scalar(out[k]) for k in DELETE_BODY_FIELDS if k in out}
                       if isinstance(out, dict) else type(out).__name__)
+        # deleteHost answers exactly {ok: true} (host-decisions.ts); judged on the whole answer, before the reduction
+        report["deleteOk"] = st == 200 and isinstance(out, dict) and set(out) == {"ok"} and out["ok"] is True
     except Exception as e:  # noqa: BLE001 - a timeout or reset after sending: the DELETE may have committed
-        report.update(status=None, error=f"{type(e).__name__}: {e}"[:200])
+        report.update(status=None, deleteOk=False, error=f"{type(e).__name__}: {e}"[:200])
     ids, err = _read_back(lambda: {h["id"] for h in list_hosts_raw(c)})
     if err:
         report.update(deleted=None, readBackError=err)

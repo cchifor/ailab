@@ -36,6 +36,7 @@ from __future__ import annotations
 import argparse
 import base64
 import ast
+from datetime import datetime
 import hashlib
 import io
 import json
@@ -345,13 +346,15 @@ def call(op_args: list[str], sink=None) -> int:
                 print(f"relay-operator: Lease release failed ({type(e).__name__}); it expires on its own",
                       file=sys.stderr)
                 rc = rc or 7
-            if state["deferred"]:  # an interrupt during the cleanup still ends the run: a batch must not go on
-                print(f"relay-operator: {state['deferred']} signal(s) deferred until cleanup finished", file=sys.stderr)
-                rc = rc or 130
     finally:
         for s, h in prev.items():
             signal.signal(s, h)
         sys.stdout, sys.stderr = saved_streams
+        # read after both handlers are back: a signal deferred at any point of the cleanup or the restore still ends
+        # the run (a later one raises KeyboardInterrupt here, through the restored handler); a batch must not go on
+        if state["deferred"]:
+            print(f"relay-operator: {state['deferred']} signal(s) deferred until cleanup finished", file=sys.stderr)
+            rc = rc or 130
     return rc
 
 
@@ -369,6 +372,23 @@ def owner_decisions() -> set[str]:
                                                 for t in node.targets):
             return set(ast.literal_eval(node.value))
     raise SystemExit("relay-admin-call.py defines no OWNER_DECISIONS")
+
+
+def _iso_ok(v) -> bool:
+    """relay-admin-call.py iso_epoch's rule: the syntax, and a real calendar date and time."""
+    if not isinstance(v, str) or re.fullmatch(ISO_TS, v) is None:
+        return False
+    try:
+        datetime.fromisoformat(v.replace("Z", "+00:00"))
+    except ValueError:
+        return False
+    return True
+
+
+def _pins_match(before, pinned: dict) -> bool:
+    """Every pin present in the report's `before`, of the same type and value (a missing last_seen is not null)."""
+    return isinstance(before, dict) and all(k in before and type(before[k]) is type(v) and before[k] == v
+                                            for k, v in pinned.items())
 
 
 def _unique_keys(pairs):
@@ -399,8 +419,7 @@ def load_batch(path: str, sha256: str) -> tuple[str | None, list[dict]]:
               and re.fullmatch(UUID, it["id"]) is not None and it["id"] not in seen
               and isinstance(it["name"], str) and it["name"].strip() != ""
               and isinstance(it["revision"], int) and not isinstance(it["revision"], bool) and it["revision"] > 0
-              and (it["lastSeen"] is None or (isinstance(it["lastSeen"], str)
-                                              and re.fullmatch(ISO_TS, it["lastSeen"]) is not None)))
+              and (it["lastSeen"] is None or _iso_ok(it["lastSeen"])))
         if not ok:
             raise SystemExit("every item needs exactly a unique lowercase UUID id, a name, a positive revision and "
                              "lastSeen (an ISO 8601 time with a zone, or null)")
@@ -411,8 +430,25 @@ def load_batch(path: str, sha256: str) -> tuple[str | None, list[dict]]:
 def batch_delete_hosts(list_path: str, sha256: str, out_path: str) -> int:
     """delete-host for each item of a reviewed list, one `call` (grant, one DELETE, read-back, revoke) per item, in
     order. Each item's outcome is appended to OUT (a new file) and synced before the next starts. It stops at the
-    first item that is not rc 0 with deleted=true and otherHostsUnchanged=true, and returns that rc (or 2)."""
+    first item without the one expected answer (see `ok` below), returning its rc (or 2), and at a signal: 130.
+    Outside a call (which handles its own) a signal is held until the current record is synced."""
     decision, items = load_batch(list_path, sha256)
+    held = {"signals": 0}
+
+    def on_signal(*_):
+        held["signals"] += 1
+
+    prev = {s: signal.getsignal(s) for s in (signal.SIGTERM, signal.SIGINT)}
+    for s in prev:
+        signal.signal(s, on_signal)
+    try:
+        return _batch(decision, items, out_path, held)
+    finally:
+        for s, h in prev.items():
+            signal.signal(s, h)
+
+
+def _batch(decision: str | None, items: list[dict], out_path: str, held: dict) -> int:
     with open(out_path, "x", encoding="utf-8") as out:  # never appends to, or overwrites, an earlier record
         for n, it in enumerate(items, 1):
             args = ["delete-host", it["id"], "--expect-name", it["name"], "--expect-revision", str(it["revision"]),
@@ -421,7 +457,11 @@ def batch_delete_hosts(list_path: str, sha256: str, out_path: str) -> int:
                 args += ["--owner-decision", decision]
             print(f"relay-operator: batch {n}/{len(items)}: {it['id']}", file=sys.stderr)
             buf = io.BytesIO()
-            rc = call(args, sink=buf)
+            failure = None
+            try:
+                rc = call(args, sink=buf)
+            except BaseException as e:  # noqa: BLE001 - recorded below, then the batch stops
+                rc, failure = None, e
             try:
                 report = json.loads(buf.getvalue().decode("utf-8"))
             except ValueError:
@@ -431,12 +471,15 @@ def batch_delete_hosts(list_path: str, sha256: str, out_path: str) -> int:
             pinned = {"id": it["id"], "name": it["name"], "revision": it["revision"], "last_seen": it["lastSeen"]}
             # Go on only after the one expected answer: the reviewed host, a 200 {"ok": true} DELETE, and a read-back
             # with the host gone and every other host still listed. Anything else is a surprise.
-            ok = (rc == 0 and {k: before.get(k) for k in pinned} == pinned and rep.get("status") == 200
-                  and rep.get("body") == {"ok": True} and "error" not in rep and "readBackError" not in rep
+            body = rep.get("body")
+            ok = (failure is None and rc == 0 and _pins_match(rep.get("before"), pinned) and rep.get("status") == 200
+                  and rep.get("deleteOk") is True and isinstance(body, dict) and body.get("ok") is True
+                  and "error" not in rep and "readBackError" not in rep
                   and rep.get("deleted") is True and rep.get("otherHostsUnchanged") is True)
             stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
             line = {"n": n, "id": it["id"], "name": it["name"], "at": stamp, "rc": rc, "ok": ok,
                     "ownerDecision": decision, "before": {k: before.get(k) for k in pinned},
+                    "exception": None if failure is None else type(failure).__name__, "deleteOk": rep.get("deleteOk"),
                     **{k: rep.get(k) for k in ("status", "body", "error", "deleted", "otherHostsUnchanged",
                                                "otherHosts", "readBackError", "recentHost")}}
             out.write(json.dumps(line) + "\n")
@@ -446,7 +489,12 @@ def batch_delete_hosts(list_path: str, sha256: str, out_path: str) -> int:
                 print(f"relay-operator: batch STOPPED at {n}/{len(items)} ({it['id']}): rc {rc}, deleted "
                       f"{rep.get('deleted')!r}, otherHostsUnchanged {rep.get('otherHostsUnchanged')!r}",
                       file=sys.stderr)
+                if isinstance(failure, (KeyboardInterrupt, _Interrupted)) or held["signals"]:
+                    return 130
                 return rc or 2
+            if held["signals"]:
+                print(f"relay-operator: batch STOPPED after {n}/{len(items)}: interrupted", file=sys.stderr)
+                return 130
     print(f"relay-operator: batch done: {len(items)} host(s) deleted", file=sys.stderr)
     return 0
 

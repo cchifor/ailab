@@ -159,7 +159,7 @@ class BatchDeleteHosts(unittest.TestCase):
     def ok(item, **over):
         r = {"before": {"id": item["id"], "name": item["name"], "revision": item["revision"],
                         "last_seen": item["lastSeen"], "online": False},
-             "status": 200, "body": {"ok": True}, "deleted": True, "otherHostsUnchanged": True,
+             "status": 200, "body": {"ok": True}, "deleteOk": True, "deleted": True, "otherHostsUnchanged": True,
              "otherHosts": {"before": 1, "after": 1, "missing": [], "added": []}, "recentHost": True}
         r.update(over)
         return r
@@ -205,6 +205,10 @@ class BatchDeleteHosts(unittest.TestCase):
             (0, self.ok(first, before={"id": self.H1, "name": "Worker a", "revision": 4, "last_seen": None})),
             (0, self.ok(first, before={"id": self.H1, "name": "Worker a", "revision": 3, "last_seen": "x"})),
             (0, self.ok(first, before=None)),
+            (0, self.ok(first, body={"ok": 1})), (0, self.ok(first, deleteOk=False)), (0, self.ok(first, deleteOk=1)),
+            (0, {k: v for k, v in self.ok(first).items() if k != "deleteOk"}),
+            (0, self.ok(first, before={"id": self.H1, "name": "Worker a", "revision": 3})),  # last_seen missing
+            (0, self.ok(first, before={"id": self.H1, "name": "Worker a", "revision": 3.0, "last_seen": None})),
         ]
         for bad in surprises:
             path, digest = self.write({"ownerDecision": None, "items": its})
@@ -233,6 +237,8 @@ class BatchDeleteHosts(unittest.TestCase):
                 {"ownerDecision": None, "items": [dict(one, lastSeen="null")]},
                 {"ownerDecision": None, "items": [its[0], dict(its[1], lastSeen="2026-12-16 17:14")]},
                 {"ownerDecision": None, "items": [dict(one, lastSeen="2026-12-16T17:14:00.000Z\n")]},
+                {"ownerDecision": None, "items": [its[0], dict(its[1], lastSeen="2026-02-29T00:00:00Z")]},
+                {"ownerDecision": None, "items": [its[0], dict(its[1], lastSeen="2026-12-20T25:00:00Z")]},
                 {"ownerDecision": None, "items": [dict(one, extra=1)]},
                 {"ownerDecision": "", "items": its},
                 {"ownerDecision": "2026-12-21-something-else", "items": its},
@@ -261,14 +267,76 @@ class BatchDeleteHosts(unittest.TestCase):
                 ro.batch_delete_hosts(path, digest, str(out))
         self.assertEqual(out.read_text(), "earlier record\n")
 
-    def test_a_record_that_cannot_be_synced_stops_the_batch(self):
+    def test_a_record_that_cannot_be_written_or_synced_stops_the_batch(self):
+        real_open = open
+
+        class Failing:
+            def __init__(self, f, what):
+                self.f, self.what = f, what
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *exc):
+                self.f.close()
+
+            def write(self, data):
+                if self.what == "write":
+                    raise OSError("write")
+                return self.f.write(data)
+
+            def flush(self):
+                if self.what == "flush":
+                    raise OSError("flush")
+                return self.f.flush()
+
+            def fileno(self):
+                return self.f.fileno()
+
+        its = self.items()
+        for what in ("write", "flush", "fsync"):
+            path, digest = self.write({"ownerDecision": None, "items": its})
+            seen, call = self.fake_call([(0, self.ok(its[0])), (0, self.ok(its[1]))])
+            opener = (lambda p, *a, w=what, **k: Failing(real_open(p, *a, **k), w))
+            with mock.patch.object(ro, "call", call), mock.patch("builtins.open", opener), \
+                    mock.patch.object(ro.os, "fsync", side_effect=OSError("disk") if what == "fsync" else None):
+                with self.assertRaises(OSError):
+                    ro.batch_delete_hosts(path, digest, self.out())
+            self.assertEqual(len(seen), 1, what)
+
+    def test_a_call_that_raises_is_recorded_and_stops_the_batch(self):
+        its = self.items()
+        for exc, want in ((RuntimeError("lease json"), 2), (KeyboardInterrupt(), 130), (ro._Interrupted(), 130)):
+            path, digest = self.write({"ownerDecision": None, "items": its})
+            out = self.out()
+            seen = []
+
+            def call(args, sink=None, e=exc):
+                seen.append(args)
+                raise e
+            with mock.patch.object(ro, "call", call):
+                self.assertEqual(ro.batch_delete_hosts(path, digest, out), want)
+            self.assertEqual(len(seen), 1)
+            rec = self.records(out)
+            self.assertEqual([(r["ok"], r["rc"], r["exception"]) for r in rec], [(False, None, type(exc).__name__)])
+
+    def test_a_signal_between_calls_stops_after_the_record(self):
+        import signal
         its = self.items()
         path, digest = self.write({"ownerDecision": None, "items": its})
-        seen, call = self.fake_call([(0, self.ok(its[0])), (0, self.ok(its[1]))])
-        with mock.patch.object(ro, "call", call), mock.patch.object(ro.os, "fsync", side_effect=OSError("disk")):
-            with self.assertRaises(OSError):
-                ro.batch_delete_hosts(path, digest, self.out())
+        out = self.out()
+        seen = []
+
+        def call(args, sink=None):
+            seen.append(args)
+            sink.write(self.json.dumps(self.ok(its[len(seen) - 1])).encode())
+            signal.getsignal(signal.SIGINT)(signal.SIGINT, None)  # the batch's handler: held, not raised
+            return 0
+        with mock.patch.object(ro, "call", call):
+            self.assertEqual(ro.batch_delete_hosts(path, digest, out), 130)
         self.assertEqual(len(seen), 1)
+        self.assertEqual([r["ok"] for r in self.records(out)], [True])  # the item went, and is recorded
+        self.assertIs(signal.getsignal(signal.SIGINT), signal.default_int_handler)
 
 
 class BatchThroughCall(unittest.TestCase):
@@ -322,6 +390,24 @@ class BatchThroughCall(unittest.TestCase):
         self.release.side_effect = interrupted
         self.assertEqual(self.batch(), 130)
         self.assertEqual(self.docker.call_count, 1)
+
+    def test_an_interrupt_while_the_handlers_are_restored_ends_the_batch(self):
+        import signal
+        real = signal.signal
+        calls = []
+
+        def spy(sig, handler):
+            calls.append(handler)
+            # the batch installs its two handlers (1, 2), the first call its own (3, 4), then restores SIGTERM (5)
+            # and SIGINT (6): the SIGINT arrives during 5, while the call's handler still defers it
+            if len(calls) == 5:
+                calls[3](signal.SIGINT, None)
+            return real(sig, handler)
+        with mock.patch.object(ro.signal, "signal", side_effect=spy):
+            self.assertEqual(self.batch(), 130)
+        self.assertEqual(self.docker.call_count, 1)
+        rec = [self.json.loads(x) for x in (self.dir / "out.jsonl").read_text().splitlines()]
+        self.assertEqual([(r["rc"], r["deleted"]) for r in rec], [(130, True)])  # the call's rc, not the batch's
 
     def test_an_unconfirmed_lease_release_ends_the_batch(self):
         self.release.return_value = False

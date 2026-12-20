@@ -997,8 +997,8 @@ def ended_host(**over):
     return h
 
 
-def env_view(env=ENV, state="destroyed", provider="absent", unsettled=0):
-    return {"id": env, "sequence": 1, "current": True, "state": state, "providerState": provider,
+def env_view(env=ENV, state="destroyed", provider="absent", unsettled=0, current=True):
+    return {"id": env, "sequence": 1, "current": current, "state": state, "providerState": provider,
             "unsettledOperations": unsettled}
 
 
@@ -1051,8 +1051,9 @@ class OwnerDecision(unittest.TestCase):
         # a stop that succeeded leaves the environment stopped and its storage retained: Relay's cluster view
         # calls that worker `deleted`, this check does not accept it
         for env in (env_view(state="stopped", provider="stopped"), env_view(state="stopped", provider=None),
-                    env_view(state="destroying", provider="running"), env_view(state="ready", provider="running")):
-            self.assertIn("neither destroyed nor absent", self.refused(self.ended(workers=worker_view(envs=[env]))))
+                    env_view(state="stopped", provider="absent"), env_view(state="failed", provider="stopped"),
+                    env_view(state="destroying", provider="absent"), env_view(state="ready", provider="running")):
+            self.assertIn("neither destroyed nor failed", self.refused(self.ended(workers=worker_view(envs=[env]))))
         self.assertIn("unsettled", self.refused(self.ended(workers=worker_view(envs=[env_view(unsettled=1)]))))
 
     def test_the_worker_must_be_removed_or_without_a_live_environment(self):
@@ -1062,10 +1063,46 @@ class OwnerDecision(unittest.TestCase):
             self.assertIn("not removed", self.refused(self.ended(workers=worker_view(removed=None, phase=phase))))
 
     def test_the_host_environment_must_be_listed_once(self):
-        other = env_view(env="22222222-0000-4000-8000-000000000009")
-        for envs in ([], [other], [env_view(), env_view()]):
+        other = env_view(env="22222222-0000-4000-8000-000000000009", current=False)
+        for envs in ([], [other], [env_view(), env_view(current=False)]):
             self.assertIn("listed", self.refused(self.ended(workers=worker_view(envs=envs))))
         self.assertIs(self.delete(self.ended(workers=worker_view(envs=[other, env_view()])))["deleted"], True)
+        self.refused(self.ended(workers=worker_view(envs=[dict(other, current=True), env_view()])))  # two current
+
+    def test_a_contradictory_worker_view_refuses(self):
+        running = env_view(env="33333333-0000-4000-8000-00000000000c", state="ready", provider="running")
+        # not removed, phase no-environment, yet a current environment that runs
+        self.refused(self.ended(workers=worker_view(removed=None, phase="no-environment",
+                                                    envs=[env_view(current=False), running])))
+        self.assertIs(self.delete(self.ended(workers=worker_view(removed=None, phase="no-environment",
+                                                                 envs=[env_view(current=False)])))["deleted"], True)
+        for phase in ("running", "no-environment", "stopped"):  # removed, yet not in a removed phase
+            self.refused(self.ended(workers=worker_view(phase=phase)))
+        for phase in rac.REMOVED_PHASES:
+            self.assertIs(self.delete(self.ended(workers=worker_view(phase=phase)))["deleted"], True)
+        for removed in (0, -1, 1.5, float("inf"), float("nan"), 2 ** 53, True, "1797000000000"):
+            self.refused(self.ended(workers=worker_view(removed=removed, phase="running")))
+            self.refused(self.ended(workers=worker_view(removed=removed)))
+
+    def test_one_classification_decides_whether_the_worker_is_read(self):
+        # the clock jumps back across the cutoff between the reads: the worker was not read, so refuse
+        old = {"last_seen": SEEN_LONG_AGO, "created_at": "2026-01-01T00:00:00.000Z"}
+        f = self.ended(host=old, agents=[agent()], workers=worker_view(envs=[env_view(state="stopped",
+                                                                                      provider="stopped")]))
+        clock = [NOW, rac.iso_epoch(SEEN_LONG_AGO) + 86400]  # the second read sees the host one day old
+        with mock.patch.object(rac.time, "time", side_effect=lambda: clock.pop(0) if len(clock) > 1 else clock[0]), \
+                self.assertRaises(rac.Fail) as cm:
+            rac.delete_host(f, HOST, f"Worker {WORKER}", 4, SEEN_LONG_AGO, decision=DECISION)
+        self.assertIn("became recent", str(cm.exception))
+        self.assertEqual(f.deleted(), [])
+
+    def test_the_delete_verdict_reads_the_whole_answer(self):
+        for body, want in (({"ok": True}, True), ({"ok": 1}, False), ({"ok": True, "deleted": False}, False),
+                           ({}, False), ([], False)):
+            out = self.delete(self.ended(delete_body=body))
+            self.assertIs(out["deleteOk"], want, body)
+        self.assertIs(self.delete(self.ended(delete_status=500, commits=False))["deleteOk"], False)
+        self.assertIs(self.delete(self.ended(raises=True))["deleteOk"], False)
 
     def test_an_agent_of_another_worker_refuses(self):
         f = self.ended(agents=[agent(updated_at=RECENT_SEEN, worker_name="pw-web-s02")])
