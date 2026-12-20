@@ -418,8 +418,19 @@ class ReviewerRow(unittest.TestCase):
         for target, metric in zip(p["targets"], ["reviewer_pending", "reviewer_running_job_age_seconds"] * 2):
             with self.subTest(target["refId"]):
                 self.assertIn(metric, target["expr"])
+                if metric == "reviewer_running_job_age_seconds":
+                    # Busy time from reviewer 0.3.1 first; the routing figure only from instances without it,
+                    # gated per instance before aggregation, and the active averages keep two decimals.
+                    measured, _, fallback = target["expr"].partition(" or ")
+                    self.assertTrue(measured.startswith("sum by (kind, model) ((rate(reviewer_model_busy_seconds_total"))
+                    self.assertIn(metric, fallback)
+                    self.assertIn(") unless on (instance) reviewer_model_busy_seconds_total{", fallback)
+                    override, = [o for o in p["fieldConfig"]["overrides"]
+                                 if o["matcher"] == {"id": "byFrameRefID", "options": target["refId"]}]
+                    self.assertEqual([{"id": "decimals", "value": 2}], override["properties"])
                 self.assertIn('* on() group_right() ', target["expr"])
                 self.assertIn('label_replace(', target["expr"])
+        self.assertEqual(0, p["fieldConfig"]["defaults"]["decimals"])
 
 
     def test_every_live_state_read_is_fresh_only(self):

@@ -158,7 +158,8 @@ def estate():
     #           the seat open again); down at 68 m (reviewer_up reads 0 from 65 m, its export still fresh). One
     #           review runs 58-62 m.
     #   codex   luna at 12 m (astra parks 10-14 m, one review runs 11-13 m); astra at 17 m (only luna parks,
-    #           16-19 m); astra at 22 m; no model at 30 m (the seat parks 25-35 m) and at 37 m (both models park
+    #           16-19 m); astra at 22 m; no model at 30 m (the seat parks 25-35 m; a review runs 29-32 m) and at
+    #           37 m (both models park
     #           36-39 m while the seat reads open); down at 60 m: its export froze at 40 m (the process gone, the
     #           textfile left), though reviewer_up still reads 1. 3 heads wait from 21 m.
     #   Queue: 3 heads wait on codex from 21 m; at 60 m only claude is live (0); at 68 m neither is (no data).
@@ -166,8 +167,9 @@ def estate():
                        "parked": "0x40 1x15 0x15", "running": "0x57 90x5 0x8",
                        "models": {"fable": "0x56 1x6 0x8", "opus": "0x70"}},
             "codex": {"up": "1x70", "discovery": "30x70", "oldest": "0x20 4000x50", "queued": "0x20 3x50",
-                      "parked": "0x24 1x10 0x36", "running": "0x10 30x2 0x58",
-                      "models": {"astra": "0x9 1x4 0x20 1x3 0x30", "luna": "0x15 1x3 0x15 1x3 0x30"}}}
+                      "parked": "0x24 1x10 0x36", "running": "0x10 30x2 0x14 60x3 0x38",
+                      "models": {"astra": "0x9 1x4 0x20 1x3 0x30", "luna": "0x15 1x3 0x15 1x3 0x30"},
+                      "busy": {"astra": "0+12x69", "luna": "0x70"}}}
     for inst, kind, name in ((R1, "claude", "reviewer-1"), (R2, "codex", "reviewer-2")):
         L = {"job": "reviewer-node", "instance": inst, "kind": kind, "exported_instance": name}
         k = spec[kind]
@@ -179,6 +181,9 @@ def estate():
         s.add("reviewer_running_job_age_seconds", L, k["running"])
         for model, values in k["models"].items():
             s.add("reviewer_model_parked", {**L, "seat": "router", "model": model}, values)
+        # Reviewer 0.3.1 exports busy time per model; codex runs it here, claude stays on 0.3.0 (routing fallback).
+        for model, values in k.get("busy", {}).items():
+            s.add("reviewer_model_busy_seconds_total", {**L, "seat": "router", "model": model}, values)
     # A frozen leftover claude instance (its process gone, the file left) with a stale queue and a parked seat: it
     # must not move the live claude off fable at 30 m, nor add its queue.
     R3 = "192.168.0.26:9100"
@@ -251,8 +256,16 @@ def expr_tests():
         ("per model: codex's queue on no model while its seat is parked", expr("Reviews per Model", "C"), "30m",
          [sample({"kind": "codex", "model": "no model"}, 3)]),
         ("per model: no codex line while it is down", expr("Reviews per Model", "C"), "60m", []),
-        ("per model: codex's running review on luna while astra is parked", expr("Reviews per Model", "D"), "12m",
-         [sample({"kind": "codex", "model": "luna"}, 1)]),
+        # Active is measured where 0.3.1 exports busy time: 12 busy seconds a minute on astra is 0.2 reviews in
+        # progress on average, and luna's 0 replaces the routing guess for the same line.
+        ("per model: codex's active reviews are busy time per model",
+         f"round({expr('Reviews per Model', 'D')}, 0.001)", "12m",
+         [sample({"kind": "codex", "model": "astra"}, 0.2), sample({"kind": "codex", "model": "luna"}, 0)]),
+        # A review running while the seat is parked: the routing figure would put it on "no model", a label set
+        # with no busy-time twin, so only the per-instance gate keeps it from being counted twice.
+        ("per model: no routing line beside busy time while the seat is parked and a review runs",
+         f"round({expr('Reviews per Model', 'D')}, 0.001)", "30m",
+         [sample({"kind": "codex", "model": "astra"}, 0.2), sample({"kind": "codex", "model": "luna"}, 0)]),
         ("per model: codex's empty queue on luna while astra is parked", expr("Reviews per Model", "C"), "12m",
          [sample({"kind": "codex", "model": "luna"}, 0)]),
         ("per model: codex's queue on no model while both models are parked", expr("Reviews per Model", "C"),

@@ -419,6 +419,19 @@ def gauge(agg, metric):
     return f'{agg}(' + fresh(f'{metric}{{{RV}}}') + ') or on() vector(-1)'
 
 
+def active_per_model(kind, models):
+    """Reviews in progress per model for one kind. Measured where reviewer 0.3.1 exports busy time; the routing
+    figure only from instances that export none. The gate is per instance and BEFORE aggregation: an `or` on
+    {kind, model} alone would let the routing series through wherever its label set has no busy-time twin
+    ("no model" while the seat is parked), counting a running review twice. 0.3.1 emits the counter for every
+    configured model from startup, so its presence is a version test; rate() needs two samples, so a freshly
+    started 0.3.1 instance shows no active line for one export rather than the routing guess."""
+    busy = f'reviewer_model_busy_seconds_total{{{_kind(kind)},seat="router"}}'
+    measured = 'sum by (kind, model) (' + fresh(f'rate({busy}[5m])') + ')'
+    running = (f'({fresh(f"reviewer_running_job_age_seconds{{{_kind(kind)}}}")} unless on (instance) {busy})')
+    return f'{measured} or {per_model(kind, models, f"max({running} > bool 0)")}'
+
+
 # group_left(name) join so per-instance panels show the friendly guest name instead of qemu/4001
 def gl(expr):
     return f'{expr} * on(id) group_left(name) pve_guest_info{{{GUEST}}}'
@@ -842,26 +855,31 @@ panels += [
        "s", legends=["{{kind}} oldest pending", "{{kind}} running", "{{kind}} PR list age"], decimals=0,
        description="How long the oldest head has waited, how long the running review has run, and the age of "
                    "the worst repository's PR list (ReviewerDiscoveryStale pages above 10 min)."),
-    # The old reviewers' queue trace, per model (owner, 2026-12-20): each kind's queued and in-progress reviews,
-    # drawn on the line of the kind's CURRENT model choice (model_code) - so a switch to the second model, or to
-    # none, shows as the line moving. That is routing, not execution: 0.3.0 exports no model-labelled in-flight
-    # figure, so a review already running when the choice changes moves with it (one that started on opus shows
-    # on fable once fable reopens; one running when the seat parks shows on "no model"). The per-model busy-time
-    # counter planned for reviewer 0.3.1 attributes by the executing model. Each reviewer runs one review at a
-    # time (serve --workers 1), so "active" is 0 or 1, read from running_job_age once a minute: a review shorter
-    # than the export interval can fall between two samples.
+    # The old reviewers' queue trace, per model (owner, 2026-12-20). ACTIVE is measured from reviewer 0.3.1: the
+    # rate of model_busy_seconds_total, the busy time of each model's calls including calls still running, is the
+    # average number of reviews in progress on that model over five minutes, attributed to the model that served
+    # each call. The attribution is exact; the average is a Prometheus rate over 60 s samples, so an estimate
+    # (a short call near a window edge can be under- or over-counted), and a restart resets the counter, which
+    # rate() treats as a reset. Instances before 0.3.1 fall back to the kind's running review drawn on its
+    # CURRENT model choice (model_code): routing, not execution (active_per_model). QUEUED has no per-model
+    # figure in the reviewer: a kind's waiting heads go to its current model choice, so they are drawn on that
+    # line, or on "no model" while the router seat is parked. Queued counts show whole numbers, the active
+    # averages two decimals.
     ts("Reviews per Model — queued and active", 12, 148, 12, 7,
        [e for k, _, models in REVIEWER_KINDS for e in (
            per_model(k, models, 'sum(' + fresh(f'reviewer_pending{{{_kind(k)}}}') + ')'),
-           per_model(k, models, 'max(' + fresh(f'reviewer_running_job_age_seconds{{{_kind(k)}}}') + ' > bool 0)'))],
+           active_per_model(k, models))],
        "short", legends=["{{kind}} · {{model}} queued", "{{kind}} · {{model}} active"] * len(REVIEWER_KINDS),
        decimals=0,
-       description="Reviews waiting (queued) and in progress (active), drawn on each kind's CURRENT model "
-                   "choice: its first unparked model (claude: fable, then opus; codex: astra, then luna), or no "
-                   "model while its router seat is parked. This is routing, not execution: a review already "
-                   "running when the choice changes moves with it, until the reviewer exports which model each "
-                   "review runs on (planned for 0.3.1). Each reviewer runs one review at a time, so active is 0 "
-                   "or 1, sampled once a minute; a review shorter than that can fall between samples."),
+       overrides=[{"matcher": {"id": "byFrameRefID", "options": chr(66 + 2 * i)},
+                   "properties": [{"id": "decimals", "value": 2}]} for i in range(len(REVIEWER_KINDS))],
+       description="Reviews waiting (queued) and in progress (active) per model. Active is the average number "
+                   "of reviews in progress on each model over the last 5 minutes, measured from reviewer "
+                   "0.3.1's busy time of the model that served each call (a Prometheus rate over one-minute "
+                   "samples, so an estimate; it starts one export after a restart). Before 0.3.1 it is the "
+                   "kind's running review on its current model choice, sampled once a minute. Queued is each "
+                   "kind's waiting heads on the model they go to: its first unparked model (claude: fable, then "
+                   "opus; codex: astra, then luna), or no model while its router seat is parked."),
     # THE REASON, not just the rate: which PR and why. Shipped by roles/journal_ship (Alloy -> loki-lan). Broad
     # on purpose: the 2026-09-06 failure text matched no term anyone would have searched for in advance.
     logs("Reviewer Errors — reviewer journal (failures, warnings, refusals)", 0, 155, 24, 9,
