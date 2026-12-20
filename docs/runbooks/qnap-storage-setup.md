@@ -778,7 +778,7 @@ The owner approved a dedicated NAS share for evidence archives and other write-o
 does not go on `pve-nfs`, which holds the control-plane disks (§11).
 
 ```bash
-bash scripts/qnap-archive-share.sh   # idempotent; SHARE (ailab-* only) and SIZE override the defaults; the pool is fixed
+bash scripts/qnap-archive-share.sh   # idempotent; SHARE (ailab-* only), SIZE, SETTLE, WAIT override; the pool is fixed
 ```
 
 - **What it creates.** A thin shared folder `ailab-archive` on `zpool1` (pool 1), with a 500 GiB quota, compression on
@@ -796,21 +796,29 @@ bash scripts/qnap-archive-share.sh   # idempotent; SHARE (ailab-* only) and SIZE
   failed ones included, and exit 3 wins over any other code when either comparison saw a change. An NFS server
   restart stalls all three etcd members at once (§11). On exit 3, check etcd straight away with
   `kubernetes/infra/_out/talosctl-1142.exe … etcd status`. The guard is evidence after the fact, not prevention.
-- **Verification (after creating, and on every rerun).** A rerun creates nothing. Both paths check the same things:
-  - `/share/<name>` is the QNAP share symlink into a `zpool1/zfs*` dataset;
+- **Verification (after creating, and on every rerun).** A rerun creates nothing: any `/share/<name>` entry, a dangling
+  symlink included, sends the script to verification, never to `qcli_sharedfolder`. Both paths check the same things:
+  - `/share/<name>` is the QNAP share symlink, it resolves, and it points into a `zpool1/zfs*` dataset;
   - `zfs get -p` reads back `refquota`, `quota`, `compression` and `dedup`. One of the two quotas must equal `SIZE`,
-    compression must not be `off`, and dedup must be `off`;
-  - the share's `[<name>]` section in `/etc/config/smb.conf` must exist and refuse guests: either `invalid users` lists
-    `guest`, or nothing sets `guest ok`, `guest only` or `public` to yes;
+    and the other must be unlimited (`0`, `none` or `-`) or no smaller. Compression must not be `off`, and dedup
+    must be `off`;
+  - the share's `[<name>]` section in `/etc/config/smb.conf` must exist and refuse guests. Either `invalid users`
+    lists `guest` as a whole entry, or none of `guest ok`, `guest only`, `only guest` or `public` is set to a true
+    value (`yes`, `true`, `on` or `1`);
   - a `mktemp` write probe succeeds.
 
-  A property that differs or can't be read exits 9. Creation must both exit 0 and report ` ok`, or the script exits 7.
-  The other codes are listed in the script's header. The property and guest checks were written after the 09:23Z run
-  and haven't run on the NAS yet, so the first rerun is their first live test. The script accepts only `ailab-*`
-  names, so it can never touch `pve-nfs` or another share.
+  A property that differs or can't be read exits 9. Creation must exit 0, print `ok`, and print no `not ok`, `fail`
+  or `error`, and the share must appear within `WAIT` (60 s). Otherwise the script exits 7. The other codes are listed
+  in the script's header, and `qnap-ssh.py` returns them unchanged. `scripts/tests/test_qnap_archive_share.py` runs the
+  script through the real `qnap-ssh.py` against a fake NAS, case by case. The property and guest checks were written
+  after the 09:23Z run and haven't run on the NAS yet, so the first rerun is their first live test. Record the share's
+  `[ailab-archive]` section from `smb.conf` here then, so the guest rule is checked against what QNAP really writes.
+  The script accepts only `ailab-*` names, so it can never touch `pve-nfs` or another share.
 - **Exposure.** QNAP publishes the folder as an SMB share by itself. `guest=deny` blocks guests only; members of
   `administrators` can still reach it. The `0777` root is writable by them, so the share is not write-once by
-  itself. Each evidence set's own `SHA256SUMS` is what proves a copy unchanged.
+  itself. An evidence set's `SHA256SUMS` shows that its files still match that manifest. It does not show that the
+  manifest itself is unchanged, because the manifest sits on the same writable share. Record each manifest's own
+  SHA-256 somewhere the share's writers cannot reach, such as the PR, handoff or report that names the set.
 - **Layout.** `/share/ailab-archive/evidence/<name>-<yyyymmdd>/`, one directory per evidence set, each with its own
   `SHA256SUMS`.
 

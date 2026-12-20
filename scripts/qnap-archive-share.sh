@@ -11,15 +11,18 @@
 # so the operator checks etcd at once.
 #
 # Both paths (created now, or already there) end in the same verification: the share symlink, the ZFS dataset on
-# zpool1, its quota, compression and dedup read back with `zfs get` and compared with the request, the share's SMB
-# section refusing guests, and a write probe.
+# zpool1, its quotas, compression and dedup read back with `zfs get` and compared with the request, the share's SMB
+# section refusing guests, and a write probe. A /share/<name> entry of any kind, a dangling symlink included, means
+# "already there": the script never provisions over it.
 #
-# Exit codes: 0 ok; 2 bad input; 3 nfsd threads changed (check etcd now; wins over every other code); 4 wrong location;
-# 5 no nfsd baseline (nothing done); 6 qcli login failed; 7 creation failed; 8 write probe failed; 9 a property or the
-# guest policy differs from the request, or could not be read.
+# Exit codes (the remote script's, which scripts/qnap-ssh.py returns as its own): 0 ok; 2 bad input; 3 nfsd threads
+# changed (check etcd now; wins over every other code); 4 wrong location; 5 no nfsd baseline (nothing done); 6 qcli
+# login failed; 7 creation failed or the share never appeared; 8 write probe failed; 9 a property or the guest policy
+# differs from the request, or could not be read. Any other code is the SSH hop's own failure.
 #
 # Writes to the share go over SSH as the ordinary QNAP_SSH_USER (a member of `administrators`, so the share's
-# default 0777 root is writable); nothing mounts it.
+# default 0777 root is writable); nothing mounts it. scripts/tests/test_qnap_archive_share.py runs this script through
+# the real qnap-ssh.py against a fake NAS.
 #
 # Prereqs: .env filled (QNAP_SSH_USER / QNAP_ADMIN_PASSWORD), as for scripts/qnap-setup.sh.
 set -euo pipefail
@@ -28,18 +31,20 @@ cd "$(dirname "$0")/.."
 SHARE="${SHARE:-ailab-archive}"
 SIZE="${SIZE:-536870912000}"   # 500 GiB thin quota
 SETTLE="${SETTLE:-30}"         # seconds to keep watching nfsd after a creation attempt
+WAIT="${WAIT:-60}"             # seconds to wait for /share/<name> to appear after a successful creation
 # Pool 1 (zpool1) only, not an override: the verification below checks for a zpool1 dataset, and the poolID-to-zpool
 # naming of other pools has never been checked on this NAS.
 [ "${POOLID:-1}" = 1 ] || { echo "POOLID is fixed at 1 (zpool1); there is no override" >&2; exit 2; }
 POOLID=1
 # Only ailab-* names: the script can never be pointed at pve-nfs, Public, Container, homes or any other share.
-[[ "$SHARE" =~ ^ailab-[a-z0-9-]{1,40}$ ]] || { echo "refusing share name '$SHARE' (must match ^ailab-[a-z0-9-]+\$)" >&2; exit 2; }
-[[ "$SIZE" =~ ^[1-9][0-9]*$ ]] || { echo "SIZE must be a positive integer (bytes)" >&2; exit 2; }
-[[ "$SETTLE" =~ ^[0-9]+$ ]] || { echo "SETTLE must be a non-negative integer" >&2; exit 2; }
+[[ "$SHARE" =~ ^ailab-[a-z0-9-]{1,40}$ ]] || { echo "refusing share name '$SHARE' (must match ^ailab-[a-z0-9-]{1,40}\$)" >&2; exit 2; }
+[[ "$SIZE" =~ ^[1-9][0-9]{0,17}$ ]] || { echo "SIZE must be a positive integer (bytes)" >&2; exit 2; }
+[[ "$SETTLE" =~ ^[0-9]{1,4}$ ]] || { echo "SETTLE must be a non-negative integer (seconds)" >&2; exit 2; }
+[[ "$WAIT" =~ ^[0-9]{1,4}$ ]] || { echo "WAIT must be a non-negative integer (seconds)" >&2; exit 2; }
 
-# The remote script is literal (single-quoted heredoc); only @SHARE@, @POOLID@, @SIZE@ and @SETTLE@ are substituted
-# (all validated above), and {{QNAP_USER}}/{{QNAP_PW}} are filled in, shell-quoted, by qnap-ssh.py from .env.
-# POSIX sh only: `set -u` without -e, so every command whose failure matters checks its own status.
+# The remote script is literal (single-quoted heredoc); only @SHARE@, @POOLID@, @SIZE@, @SETTLE@ and @WAIT@ are
+# substituted (all validated above), and {{QNAP_USER}}/{{QNAP_PW}} are filled in, shell-quoted, by qnap-ssh.py from
+# .env. POSIX sh only: `set -u` without -e, so every command whose failure matters checks its own status.
 remote=$(cat <<'EOF'
 set -u
 nfsd() { ps 2>/dev/null | awk '$NF=="[nfsd]"{print $1}' | sort -n | tr '\n' ' '; }
@@ -61,21 +66,25 @@ guard() {  # every exit path. Once creation was attempted, the settled compariso
   exit $rc
 }
 trap guard EXIT
-if [ -e /share/@SHARE@ ]; then
+if [ -e /share/@SHARE@ ] || [ -L /share/@SHARE@ ]; then
   echo "share @SHARE@ exists: verifying, not creating"
 else
   qcli -l user={{QNAP_USER}} pw={{QNAP_PW}} saveauthsid=yes >/dev/null 2>&1 || { echo "FAIL: qcli login"; exit 6; }
   echo "== creating shared folder @SHARE@ (pool @POOLID@, thin, compress, no dedup, quota @SIZE@ bytes) =="
   attempted=1
-  out=$(qcli_sharedfolder -s sharename=@SHARE@ poolID=@POOLID@ comment=ailab-archive guest=deny compress=1 dedup=0 type=1 size=@SIZE@ 2>&1)
+  out=$(qcli_sharedfolder -s sharename=@SHARE@ poolID=@POOLID@ comment=@SHARE@ guest=deny compress=1 dedup=0 type=1 size=@SIZE@ 2>&1)
   qrc=$?
   compare "right after qcli_sharedfolder"
   printf '%s\n' "$out" | head -5
   [ "$qrc" -eq 0 ] || { echo "FAIL: qcli_sharedfolder exited $qrc"; exit 7; }
-  printf '%s\n' "$out" | grep -qi ' ok' || { echo "FAIL: qcli_sharedfolder exited 0 but did not report success"; exit 7; }
-  i=0; while [ ! -e /share/@SHARE@ ] && [ $i -lt 20 ]; do sleep 3; i=$((i+1)); done
+  # Success needs the word `ok` and no failure word anywhere in the output (`not ok` and `okay` do not count).
+  printf '%s\n' "$out" | grep -qiw ok || { echo "FAIL: qcli_sharedfolder exited 0 but did not report ok"; exit 7; }
+  if printf '%s\n' "$out" | grep -qiE 'not ok|fail|error'; then echo "FAIL: qcli_sharedfolder output reports a failure"; exit 7; fi
+  i=0; while [ ! -e /share/@SHARE@ ] && [ $i -lt @WAIT@ ]; do sleep 1; i=$((i+1)); done
+  [ -e /share/@SHARE@ ] || { echo "FAIL: qcli_sharedfolder reported ok, but /share/@SHARE@ did not appear within @WAIT@ s"; exit 7; }
 fi
 [ -L /share/@SHARE@ ] || { echo "FAIL: /share/@SHARE@ is not the QNAP share symlink"; exit 4; }
+[ -e /share/@SHARE@ ] || { echo "FAIL: /share/@SHARE@ is a dangling symlink (dataset unavailable?)"; exit 4; }
 real=$(readlink -f /share/@SHARE@) || { echo "FAIL: cannot resolve /share/@SHARE@"; exit 4; }
 case "$real" in /share/ZFS*_DATA/@SHARE@) ;; *) echo "FAIL: /share/@SHARE@ resolves to $real, not a ZFS share folder"; exit 4;; esac
 ds=$(df -P "$real" | awk 'NR==2{print $1}')
@@ -87,24 +96,39 @@ prop() { printf '%s\n' "$props" | awk -v k="$1" '$1==k{print $2}'; }
 refquota=$(prop refquota); quota=$(prop quota); compression=$(prop compression); dedup=$(prop dedup)
 echo "$ds: refquota=$refquota quota=$quota compression=$compression dedup=$dedup"
 [ -n "$refquota" ] && [ -n "$quota" ] && [ -n "$compression" ] && [ -n "$dedup" ] || { echo "FAIL: zfs get did not return all four properties"; exit 9; }
-[ "$refquota" = "@SIZE@" ] || [ "$quota" = "@SIZE@" ] || { echo "FAIL: neither refquota nor quota is @SIZE@ bytes"; exit 9; }
+# Quotas: one of the two must be exactly SIZE, and the other either unlimited (0, none or -) or no smaller than SIZE,
+# so no second quota caps the share below what was asked for.
+matched=0
+for q in "$refquota" "$quota"; do
+  case "$q" in
+    0|none|-) ;;
+    *[!0-9]*) echo "FAIL: unreadable quota value '$q'"; exit 9;;
+    *) [ "$q" -ge "@SIZE@" ] || { echo "FAIL: a quota of $q bytes caps the share below @SIZE@"; exit 9; }
+       [ "$q" -eq "@SIZE@" ] && matched=1;;
+  esac
+done
+[ "$matched" = 1 ] || { echo "FAIL: neither refquota nor quota is @SIZE@ bytes"; exit 9; }
 [ "$compression" != off ] || { echo "FAIL: compression is off"; exit 9; }
 [ "$dedup" = off ] || { echo "FAIL: dedup is $dedup, not off"; exit 9; }
 # Guest policy: the share's own section in QNAP's Samba config. It must exist, and either deny the guest account
-# explicitly (`invalid users` lists guest, which is how QNAP writes guest=deny) or grant guests nothing
-# (no `guest ok`, `guest only` or `public` set to yes).
+# explicitly (`invalid users` lists guest as a whole entry, which is how QNAP writes guest=deny) or grant guests
+# nothing (no `guest ok`, `guest only`, `only guest` or `public` set to a true value).
 section=$(awk -v s="[@SHARE@]" '{l=$0; sub(/^[ \t]+/,"",l); sub(/[ \t\r]+$/,"",l)} index(l,"[")==1{on=(l==s); next} on' /etc/config/smb.conf 2>/dev/null)
 [ -n "$section" ] || { echo "FAIL: no readable [@SHARE@] section in /etc/config/smb.conf, so the guest policy is unknown"; exit 9; }
-lc=$(printf '%s\n' "$section" | tr 'A-Z' 'a-z' | sed 's/[[:space:]]*=[[:space:]]*/=/')
-if printf '%s\n' "$lc" | grep -q '^[[:space:]]*invalid users=.*guest'; then
+# key=value per line, lower case, comments (# or ;) and the blanks around `=` and at the ends removed.
+kv=$(printf '%s\n' "$section" | tr 'A-Z' 'a-z' | sed -e 's/[#;].*$//' -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/[[:space:]]*=[[:space:]]*/=/')
+denied=$(printf '%s\n' "$kv" | awk -F= '$1=="invalid users"{n=split($2,t,/[ ,]+/); for(i=1;i<=n;i++){gsub(/"/,"",t[i]); if(t[i]=="guest") print "yes"}}')
+granted=$(printf '%s\n' "$kv" | awk -F= '($1=="guest ok"||$1=="guest only"||$1=="only guest"||$1=="public") && ($2=="yes"||$2=="true"||$2=="on"||$2=="1"){print $1"="$2}')
+if [ -n "$denied" ]; then
   echo "guest: denied (invalid users lists guest)"
-elif printf '%s\n' "$lc" | grep -Eq '^[[:space:]]*(guest ok|guest only|public)=(yes|true|1)'; then
-  echo "FAIL: the [@SHARE@] SMB section grants guest access:"; printf '%s\n' "$lc" | grep -E 'guest|public'; exit 9
+elif [ -n "$granted" ]; then
+  echo "FAIL: the [@SHARE@] SMB section grants guest access: $(echo $granted)"; exit 9
 else
   echo "guest: no grant in the [@SHARE@] SMB section"
 fi
 probe=$(mktemp "$real/.write-probe.XXXXXX") && rm -f -- "$probe" && echo "write probe as $(id -un): OK" || { echo "FAIL: write probe"; exit 8; }
 EOF
 )
-remote=${remote//@SHARE@/$SHARE}; remote=${remote//@POOLID@/$POOLID}; remote=${remote//@SIZE@/$SIZE}; remote=${remote//@SETTLE@/$SETTLE}
+remote=${remote//@SHARE@/$SHARE}; remote=${remote//@POOLID@/$POOLID}; remote=${remote//@SIZE@/$SIZE}
+remote=${remote//@SETTLE@/$SETTLE}; remote=${remote//@WAIT@/$WAIT}
 printf '%s\n' "$remote" | python scripts/qnap-ssh.py
