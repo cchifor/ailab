@@ -52,7 +52,7 @@ exclude_globs = {{ pr_reviewer_exclude_globs | to_json }}
 doc_globs = {{ pr_reviewer_doc_globs | to_json }}
 exclude_gitattributes = false
 base_branches = []
-approve = true
+approve = {{ "true" if pr_reviewer_review_approve | bool else "false" }}
 signature = ""
 
 [api]

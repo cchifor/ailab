@@ -30,6 +30,8 @@ pr_reviewer_reserved_repos: [cchifor/forge]
 # Gitea discovery runs in both modes. Only webhook intake needs ingress and an org hook.
 pr_reviewer_packaged_intake: webhook
 pr_reviewer_packaged_reconcile_s: 60
+# Set false for a first-activation HOLD (see the 5a rehearsal's OWNER-RECORD.md).
+pr_reviewer_review_approve: true
 # Set per host only after proving the TLS proxy forwards Gitea to 127.0.0.1:8478.
 pr_reviewer_packaged_ingress_ready: false
 pr_reviewer_packaged_webhook_url: ""
