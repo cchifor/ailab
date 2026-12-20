@@ -720,7 +720,8 @@ contend with feature work. Since 2026-10-26 both reviewers authenticate to llm-r
 their own keys (see "Router seats" below). The remaining Codex login on reviewer-2 belongs
 to the LiteLLM publisher. Org webhooks 38/39 point at
 .24/.25:8477; scrape via monitoring/reviewers-node.yaml (job=reviewer-node); the AI Lab Fleet
-dashboard "PR Reviewers" row reads the reviewbot_* textfile metrics. Tofu state: applied from
+dashboard "PR Reviewers" row reads the packaged reviewer's reviewer_* textfile metrics (since the
+2026-12-20 cutover; the stale reviewbot_* file is no longer read). Tofu state: applied from
 the session scratchpad clone — hand the tfstate to the main checkout and verify a no-op plan
 (same handover as env-pool; see backend.tf).
 
@@ -2540,9 +2541,10 @@ hand. Order of diagnosis:
 
 1. **Grafana first, SSH second.** The "PR Reviewers" row on the AI Lab Fleet dashboard has a
    *Reviewer Errors* panel reading both hosts' journals out of Loki (roles/journal_ship ->
-   monitoring/loki-lan.yaml). In Explore:
-   `{job="host-journal", unit="reviewbot.service"} |~ "(?i)(failed|error|skipped)"`, and add
-   `|= "1074"` to follow one PR. Only if that is empty is `sudo journalctl -u reviewbot -n 50`
+   monitoring/loki-lan.yaml), and a *Reviewer Activity* panel with every posted review and merge.
+   In Explore, for the packaged reviewer:
+   `{job="host-journal", unit="reviewer.service"} |~ "(?i)(review[.]failed|error|warning)"`, and add
+   `|= "1074"` to follow one PR (`unit="reviewbot.service"` for the legacy service's history). Only if that is empty is `sudo journalctl -u reviewbot -n 50`
    on the VM worth the trip. `llm deadline exceeded after <n>s` means the review needs more
    budget than `llm_timeout_s` allows.
    - **Is the host running main?** A `codec can't decode`, or the same failure on every

@@ -243,26 +243,6 @@ def bargauge(title, x, y, w, h, expr, unit="percent", legend="{{id}}", maxv=100,
     }
 
 
-def stat_name(title, x, y, w, h, expr, legend, value_size=None):
-    """A stat that shows a LABEL rather than a number - for info metrics whose value is always
-    1 (reviewbot_llm_seat_info, reviewbot_llm_active_model_info). textMode "name" renders the
-    legendFormat, so the panel reads e.g. the account email or the model alias. value_size
-    pins the font: auto-sizing fills the panel and wraps a long email on a narrow window."""
-    options = {"reduceOptions": {"calcs": ["lastNotNull"], "fields": "", "values": False},
-               "colorMode": "none", "graphMode": "none", "textMode": "name", "justifyMode": "auto"}
-    if value_size:
-        options["text"] = {"valueSize": value_size}
-    return {
-        "id": _nid(), "type": "stat", "title": title, "datasource": _ds(),
-        "gridPos": {"x": x, "y": y, "w": w, "h": h},
-        "fieldConfig": {"defaults": {"thresholds": {"mode": "absolute",
-                                                    "steps": [{"color": "blue", "value": None}]}},
-                        "overrides": []},
-        "options": options,
-        "targets": [{"refId": "A", "datasource": _ds(), "expr": expr, "legendFormat": legend, "instant": True}],
-    }
-
-
 def state_timeline(title, x, y, w, h, exprs, legends, mappings, show_value="auto"):
     """One discrete-state series per row over time; `mappings` names and colours the states
     (value mappings decide the colour, so the thresholds below never apply)."""
@@ -336,119 +316,68 @@ def qtable(title, x, y, w, h, expr, rename, exclude, overrides=None, order=None,
 
 
 # ── routing, one block for both personas (router-only since 2026-10-26) ───────────────────
-# Both reviewers review through ONE seat each, `r`, an API key on llm-router (ailab #1421 and
-# the router-only seat PRs): reviewer-1 asks the smart pool `pool-claude` for fable, then opus
-# (never sonnet); reviewer-2 asks `codex-reviewer` -> `pool-codex` for gpt-6-astra. The router
-# owns the accounts, so the per-subscription-seat blocks this row carried until then (account
-# email, usage windows, login expiry, best tier per account, seats usable) described logins
-# reviewbot no longer has - they were dead weight, and with seats a-c logged out for 10+ days
-# they had become a wall of red that hid the one stall that mattered (2026-10-26 03:55-07:37Z:
-# heartbeat green, queue 2, no review). Account usage lives on the router's own dashboard.
-SERVING_MAP = [{"type": "value", "options": {
+# The two review bots are the packaged reviewer since the 2026-12-20 cutover (cchifor/reviewer 0.3.0; role
+# pr_reviewer, mode packaged): reviewer-1 is kind `claude` on the router smart pool pool-claude (fable, then
+# opus), reviewer-2 is kind `codex` on pool-codex (astra, then luna). Each reviews through ONE seat, `router`,
+# its llm-router key; the router owns the accounts. Source: the reviewer_* series reviewer-metrics.timer copies
+# from the loopback API into the node_exporter textfile (job reviewer-node, label `kind`), and the
+# reviewer.service journal. The legacy reviewbot_* textfile stays on the nodes after the stop and keeps
+# reading "serving" - a stale file - so no panel reads reviewbot_* any more; its alerts are gated off where
+# the packaged exporter runs (reviewbot-rules.yaml).
+RV = 'job="reviewer-node"'
+REVIEWER_KINDS = (("claude", "Claude", ("fable", "opus")), ("codex", "Codex", ("astra", "luna")))
+REVIEWER_STATUS_MAP = [{"type": "value", "options": {
     "0": {"text": "OK", "color": "green", "index": 0},
     "1": {"text": "STALLED", "color": "red", "index": 1},
     "-1": {"text": "DOWN", "color": "red", "index": 2}}}]
 ROUTER_SEAT_MAP = [{"type": "value", "options": {
     "0": {"text": "serving", "color": "green", "index": 0},
     "1": {"text": "parked", "color": "red", "index": 1}}}]
+NO_REVIEWS_MAP = [{"type": "value", "options": {"-1": {"text": "no reviews", "color": "text", "index": 0}}}]
+NO_DATA_MAP = [{"type": "value", "options": {"-1": {"text": "no data", "color": "red", "index": 0}}}]
 OK_STEPS = [{"color": "red", "value": None}, {"color": "green", "value": 1}]
+COUNT_STEPS = [{"color": "green", "value": None}, {"color": "orange", "value": 3}, {"color": "red", "value": 10}]
+ANY_RED = [{"color": "green", "value": None}, {"color": "red", "value": 1}]
+POSTED = 'result=~"clean|findings|partial|skipped"'
 
 
 def _rng(metric):
     return f'round(sum(increase({metric}[$__range]))) or vector(0)'
 
 
-def router_block(y):
-    """Both personas' routing in 14 units from y: is each persona SERVING (not just alive), on
-    which model, through a router seat that is serving or parked; then the range's outcomes."""
-    out = []
-    for i, (persona, name) in enumerate((("claude", "Claude"), ("codex", "Codex"))):
-        P, x = f'persona="{persona}"', 12 * i
-        out += [
-            # STALLED = queued work and no successful review for an hour - ReviewbotStalled's
-            # condition. The heartbeat alone stays green through exactly that (2026-10-26).
-            # Every absence is decided (reviewer-claude on #1430): last_success exists only once
-            # a job has ever succeeded (read from the jobs DB, never reset to 0 on restart), so
-            # queued work with NO success yet is STALLED too; no queue series at all is the
-            # exporter gone -> DOWN (-1), never a grey "No data".
-            stat(f"{name} · Serving", x, y, 4, 4,
-                 f'((max(reviewbot_queue_depth{{{P}}}) > bool 0) * '
-                 f'((time() - max(reviewbot_last_success_timestamp_seconds{{{P}}}) > bool 3600) '
-                 f'or on() vector(1))) or on() vector(-1)',
-                 steps=[{"color": "green", "value": None}, {"color": "red", "value": 1}],
-                 mappings=SERVING_MAP, value_size=26,
-                 description="STALLED: queued work and no successful review for over an hour "
-                             "(ReviewbotStalled pages after 30 min more). DOWN: no metrics."),
-            stat_name(f"{name} · Active Model", x + 4, y, 4, 4,
-                      f'reviewbot_llm_active_model_info{{{P}}}', "{{model}}", value_size=26),
-            # An absent seat series reads parked: wrong on the safe side, and visible.
-            stat(f"{name} · Router Seat", x + 8, y, 4, 4,
-                 f'max(reviewbot_llm_seat_parked{{{P},seat="r"}}) or on() vector(1)',
-                 steps=[{"color": "green", "value": None}, {"color": "red", "value": 1}],
-                 mappings=ROUTER_SEAT_MAP, value_size=26,
-                 description="Seat r is the persona's llm-router key; parked = the router refused "
-                             "(429) and the queue waits, lossless, until Retry-After."),
-        ]
-    # Numerator and denominator over the SAME population, every seat: llm_fallback_used_total
-    # carries no seat label, so filtering only the reviews to seat="r" would skew any range
-    # that reaches back before the router-only switch (reviewer-claude on #1430).
-    claude_rev = 'sum(increase(reviewbot_llm_seat_reviews_total{persona="claude"}[$__range]))'
-    out += [
-        # Reviews served on the top tier (fable) in the range; the rest ran on opus. -1 = no
-        # claude review in the range (a 0/0 would render NaN).
-        stat("Claude · Fable Share", 0, y + 4, 4, 4,
-             f'clamp_min(1 - (sum(increase(reviewbot_llm_fallback_used_total{{persona="claude"}}[$__range])) '
-             f'or vector(0)) / ({claude_rev} > 0), 0) or on() vector(-1)',
-             unit="percentunit", mappings=[{"type": "value", "options": {
-                 "-1": {"text": "no reviews", "color": "text", "index": 0}}}],
-             description="Share of claude reviews in the range served on fable; the rest on opus "
-                         "(never sonnet)."),
-        # COUNTS over the picker's range, like Review Failures / Deadline Timeouts above (the
-        # row's convention since 2026-10-10), so the colours are sized for the default 6 h and
-        # read hotter on a longer range - said in each description (reviewer-claude on #1430).
-        stat("Router Refusals (429)", 4, y + 4, 4, 4,
-             _rng("reviewbot_llm_rate_limited_total"),
-             steps=[{"color": "green", "value": None}, {"color": "orange", "value": 3},
-                    {"color": "red", "value": 10}],
-             description="Both personas, in the selected range. Colours sized for the default "
-                         "6 h range."),
-        stat("Backend Busy", 8, y + 4, 4, 4,
-             _rng("reviewbot_llm_upstream_busy_total"),
-             steps=[{"color": "green", "value": None}, {"color": "orange", "value": 10},
-                    {"color": "red", "value": 50}],
-             description="Upstream overloads the router reported (no attempt consumed), both "
-                         "personas, in the selected range. Colours sized for the default 6 h range."),
-        stat("Merge-Blocked PRs", 12, y + 4, 4, 4,
-             'max(reviewbot_merge_blocked_prs) or vector(0)',
-             steps=[{"color": "green", "value": None}, {"color": "orange", "value": 1}],
-             description="PRs both personas cleared that the merge gate still holds."),
-        # The one seat credential left on the reviewers: reviewer-2's seat d login, projected
-        # into af/litellm/chatgpt for LiteLLM's chatgpt/ provider by dsh-codex-publisher.
-        stat("LiteLLM Codex Token", 16, y + 4, 4, 4,
-             'min(dsh_codex_projection_ok{document="litellm/chatgpt"}) or vector(0)',
-             steps=OK_STEPS, value_size=26,
-             mappings=[{"type": "value", "options": {"1": {"text": "OK", "index": 0},
-                                                     "0": {"text": "FAILING", "index": 1}}}],
-             description="dsh-codex-publisher's projection of reviewer-2 seat d into "
-                         "af/litellm/chatgpt."),
-        stat("LiteLLM Token Expires", 20, y + 4, 4, 4,
-             'max(dsh_codex_projection_token_expires_at_seconds{document="litellm/chatgpt"}) * 1000',
-             unit="dateTimeFromNow", value_size=22,
-             description="The projected access token's expiry. It renews only AFTER it expires "
-                         "(codex-cli); CodexProjectionStale fires 10 min past it without renewal."),
-        state_timeline("Router seat r — serving or parked, per persona", 0, y + 8, 12, 6,
-                       [f'max(reviewbot_llm_seat_parked{{persona="{p}",seat="r"}})'
-                        for p in ("claude", "codex")],
-                       ["claude", "codex"], ROUTER_SEAT_MAP),
-        ts("Router outcomes (1h) — reviews, below top tier, refused, backend busy", 12, y + 8, 12, 6,
-           ['sum by (persona) (increase(reviewbot_llm_seat_reviews_total{seat="r"}[1h]))',
-            'sum by (persona) (increase(reviewbot_llm_fallback_used_total[1h]))',
-            'sum by (persona) (increase(reviewbot_llm_rate_limited_total[1h]))',
-            'sum by (persona) (increase(reviewbot_llm_upstream_busy_total[1h]))'],
-           "short", legends=["{{persona}} reviews", "{{persona}} below top tier",
-                             "{{persona}} refused (429)", "{{persona}} backend busy"], decimals=0),
-    ]
-    return out
+def _kind(kind):
+    return f'{RV},kind="{kind}"'
+
+
+def reviewer_status(kind):
+    """0 OK, 1 STALLED, -1 DOWN for one kind, every absence decided (never a grey "No data").
+
+    DOWN: no live endpoint (`reviewer_up` is 1 on any live one) or its export is over 5 min old - the textfile
+    outlives the process, so freshness is the liveness signal, as ReviewerExporterStale reads it. STALLED: a
+    head has waited over an hour for review (the old ReviewbotStalled shape: the process alive and nothing
+    moving), or the worst repository's open-PR list is over 10 min old (ReviewerDiscoveryStale)."""
+    K = _kind(kind)
+    live = (f'max((reviewer_up{{{K}}} == 1) and on (instance) '
+            f'(time() - reviewer_export_timestamp_seconds{{{RV}}} < 300))')
+    return (f'clamp_max({live} * 0'
+            f' + ((max(reviewer_oldest_pending_age_seconds{{{K}}}) > bool 3600) or vector(0))'
+            f' + ((max(reviewer_discovery_age_seconds{{{K}}}) > bool 600) or vector(0)), 1)'
+            f' or on() vector(-1)')
+
+
+def top_model_share(kind):
+    """Replies in the range served on the seat's first model; seat_fallbacks_total is the subset served
+    below it. -1 = no reply in the range (a 0/0 would render NaN)."""
+    K = f'{_kind(kind)},seat="router"'
+    replies = f'sum(increase(reviewer_seat_reviews_total{{{K}}}[$__range]))'
+    return (f'clamp_min(1 - (sum(increase(reviewer_seat_fallbacks_total{{{K}}}[$__range])) or vector(0)) '
+            f'/ ({replies} > 0), 0) or on() vector(-1)')
+
+
+def coordination_issues():
+    return (f'(sum(reviewer_unresolved_rights{{{RV}}}) or vector(0))'
+            f' + (sum(reviewer_orphan_pending_prs{{{RV}}}) or vector(0))'
+            f' + (sum(reviewer_fenced{{{RV}}}) or vector(0))')
 
 
 # group_left(name) join so per-instance panels show the friendly guest name instead of qemu/4001
@@ -814,132 +743,111 @@ panels += [
 ]
 
 # ───────────────────────── PR Reviewers ─────────────────────────
-# The automatic LLM review bots (ansible/roles/pr_reviewer; plan: agentforge
-# plans/2026-09-02-ai-pr-review-plan.md). Source: reviewbot_* textfile metrics through the
-# workers' node_exporter — heartbeat AGE is the liveness signal (a dead daemon leaves a
-# stale file that queue-depth panels would happily keep showing).
-#
-# ERRORS ARE A FIRST-CLASS ROW HERE, because this dashboard could not show the 2026-09-06
-# incident at all: platform#1074 (a 4.0 MB diff carrying a non-UTF-8 byte) failed on EVERY
-# attempt on BOTH personas for 22 hours — 66 failures — and the only visible trace was a
-# sawtooth on "Queue Depth / Oldest Age", which is the RETRY BACKOFF of the failing job and
-# reads like mild queueing rather than a hard stop. reviewbot_llm_failures_total was already
-# being exported and was plotted nowhere.
-#
-# Two panel-level traps this row is written to avoid:
-#   * The "Quarantined" stat used reviewbot_quarantined_jobs, the CUMULATIVE gauge, which
-#     never falls — after any single quarantine it is permanently red and therefore ignored.
-#     It is read as increase() over the selected range now (below).
-#   * Counters must be shown as increase() over a window, not as raw totals: a monotonic
-#     total climbs forever and its slope is invisible at a glance.
-# THE WINDOW IS THE TIME PICKER'S (2026-10-10): the counts and maxima read $__range, so they
-# answer for the range on screen; they were fixed at 1 h / 24 h / the daemon's lifetime and showed
-# the same figure on every range. round(): increase() extrapolates (1.0003 failures).
-def gauge_rises(metric):
-    """How much a count-GAUGE rose in the range: the sum of its positive 1 m steps. Falls are
-    ignored instead of read as counter resets, which is what increase() would do."""
-    return f'sum(sum_over_time(clamp_min({metric} - {metric} offset 1m, 0)[$__range:1m]))'
-
-
-panels.append(row("PR Reviewers (automatic LLM review bots — reviewbot; counts are over the selected range)", 136))
+# The packaged reviewer (see REVIEWER_KINDS above). The lessons the reviewbot row was built on still hold:
+#   * ERRORS ARE FIRST-CLASS (2026-09-06: one PR failed every attempt for 22 h and the only trace was a queue
+#     sawtooth), so failures and timeouts have their own tile and the journal its own panel.
+#   * Liveness is FRESHNESS, not presence: a stopped process leaves its textfile behind (the reviewbot file
+#     still reads "serving" today). The Status tiles read the export age.
+#   * Counters are increase() over the time picker's range ($__range), round()ed: increase() extrapolates.
+#   * STALLED beats a green heartbeat (2026-10-26: heartbeat green, queue 2, no review for 4 h).
+panels.append(row("PR Reviewers (packaged reviewer: claude on pool-claude, codex on pool-codex; "
+                  "counts are over the selected range)", 136))
+for _i, (_kind_name, _name, _models) in enumerate(REVIEWER_KINDS):
+    _x = 12 * _i
+    panels += [
+        stat(f"{_name} · Status", _x, 137, 4, 4, reviewer_status(_kind_name),
+             steps=[{"color": "red", "value": None}, {"color": "green", "value": 0}, {"color": "red", "value": 1}],
+             mappings=REVIEWER_STATUS_MAP, value_size=26,
+             description="DOWN: no live reviewer endpoint, or its metrics export is over 5 min old. STALLED: a "
+                         "head has waited over an hour for review, or the worst repository's PR list is over "
+                         "10 min old. reviewer-1 is claude, reviewer-2 is codex."),
+        # An absent seat series reads parked: wrong on the safe side, and visible.
+        stat(f"{_name} · Router Seat", _x + 4, 137, 4, 4,
+             f'max(reviewer_seat_parked{{{_kind(_kind_name)},seat="router"}}) or on() vector(1)',
+             steps=ANY_RED, mappings=ROUTER_SEAT_MAP, value_size=26,
+             description="The kind's llm-router key, accounting for account and model limits; parked = the "
+                         "router refused and the work waits, lossless, until the seat reopens."),
+        stat(f"{_name} · {_models[0].title()} Share", _x + 8, 137, 4, 4, top_model_share(_kind_name),
+             unit="percentunit", mappings=NO_REVIEWS_MAP,
+             description=f"Model replies in the selected range served on {_models[0]}; the rest on "
+                         f"{_models[1]}."),
+    ]
 panels += [
-    stat("Claude Bot Heartbeat Age", 0, 137, 4, 4,
-         'time() - reviewbot_heartbeat_timestamp_seconds{persona="claude"}',
-         unit="s", steps=[{"color": "green", "value": None}, {"color": "orange", "value": 120},
-                          {"color": "red", "value": 900}]),
-    stat("Codex Bot Heartbeat Age", 4, 137, 4, 4,
-         'time() - reviewbot_heartbeat_timestamp_seconds{persona="codex"}',
-         unit="s", steps=[{"color": "green", "value": None}, {"color": "orange", "value": 120},
-                          {"color": "red", "value": 900}]),
-    stat("Queue Depth (all personas)", 8, 137, 4, 4, 'sum(reviewbot_queue_depth) or vector(0)',
-         steps=[{"color": "green", "value": None}, {"color": "orange", "value": 3},
-                {"color": "red", "value": 10}]),
-    stat("Oldest Queued Job", 12, 137, 4, 4,
-         'max(reviewbot_oldest_job_age_seconds) or vector(0)', unit="s",
-         steps=[{"color": "green", "value": None}, {"color": "orange", "value": 1800},
-                {"color": "red", "value": 7200}]),
-    # Orange at 3 is ReviewbotReviewFailures / ReviewbotReviewTimeouts' count (theirs is per
-    # hour, this is per range). Healthy is a flat 0: every one of the 66 failures in the 48h
-    # around 2026-09-06 was the same broken PR.
-    stat("Review Failures", 16, 137, 4, 4,
-         'round(sum(increase(reviewbot_llm_failures_total[$__range]))) or vector(0)',
-         steps=[{"color": "green", "value": None}, {"color": "orange", "value": 3},
-                {"color": "red", "value": 10}], description="In the selected time range."),
-    stat("Deadline Timeouts", 20, 137, 4, 4,
-         'round(sum(increase(reviewbot_llm_timeouts_total[$__range]))) or vector(0)',
-         steps=[{"color": "green", "value": None}, {"color": "orange", "value": 3},
-                {"color": "red", "value": 10}], description="In the selected time range."),
-    # The cumulative gauge's RISES in the range, NOT its value — see the header. Not increase():
-    # the gauge can fall (a quarantined job requeued: once in 30 days), and increase() reads a
-    # fall as a counter reset and adds the gauge's whole value - a false red 9 for one requeue
-    # (reviewer-claude on #1211). The daemon's own 24 h twin, reviewbot_quarantined_recent_jobs,
-    # is a fixed window and stays in the Errors panel below.
-    stat("Quarantined", 0, 141, 4, 4, f'{gauge_rises("reviewbot_quarantined_jobs")} or vector(0)',
-         steps=[{"color": "green", "value": None}, {"color": "red", "value": 1}],
-         description="In the selected time range."),
-    # A job held this long is wedged, not working: one attempt is capped at llm_timeout_s
-    # (900s claude / 600s codex) including the fallback. Matches ReviewbotWorkerStuck.
-    stat("Running Job Age", 4, 141, 4, 4,
-         'max(reviewbot_running_job_age_seconds) or vector(0)', unit="s",
-         steps=[{"color": "green", "value": None}, {"color": "orange", "value": 900},
-                {"color": "red", "value": 2400}]),
-    # The evidence that decides whether llm_timeout_s is still right. SPLIT PER PERSONA
-    # because the deadlines differ (claude 900s, codex 600s): a single max() across both,
-    # thresholded on claude's budget, renders a codex run one second from ITS deadline as
-    # green — blind for the tighter persona, which is the one that would break first.
-    # Orange at two thirds of each persona's own budget. The longest IN THE RANGE: the max of
-    # the per-review `_last` gauge over it (reviewbot_llm_seconds_max is the daemon's lifetime
-    # max). The gauge holds a review's figure until the next one lands, so a quiet range still
-    # shows the last review before it.
-    stat("Longest Review — claude", 8, 141, 4, 4,
-         'max(max_over_time(reviewbot_llm_seconds_last{persona="claude"}[$__range])) or vector(0)', unit="s",
-         steps=[{"color": "green", "value": None}, {"color": "orange", "value": 600},
-                {"color": "red", "value": 900}]),
-    stat("Longest Review — codex", 12, 141, 4, 4,
-         'max(max_over_time(reviewbot_llm_seconds_last{persona="codex"}[$__range])) or vector(0)', unit="s",
-         steps=[{"color": "green", "value": None}, {"color": "orange", "value": 400},
-                {"color": "red", "value": 600}]),
-    stat("Peak Output Tokens", 16, 141, 4, 4,
-         'max(max_over_time(reviewbot_llm_output_tokens_last[$__range])) or vector(0)'),
-    # The range's rises, not the cumulative total: the total only ever climbs and says nothing
-    # about now. A COUNT of done jobs, not a counter - a migration can move done jobs out
-    # (reviewbot.py's size-cap requeue) - so gauge_rises, as for Quarantined. The "Reviews
-    # Completed over Time" panel below carries the running figure.
-    stat("Reviews Done", 20, 141, 4, 4, f'{gauge_rises("reviewbot_jobs_done")} or vector(0)',
-         description="In the selected time range."),
-    # THE ERROR PANEL. Failures and timeouts are separate series because they mean different
-    # things and have different remedies: a timeout says the deadline is too tight for the
-    # work, a failure says the review could not be produced at all (unparseable output, an
-    # undecodable diff, a Gitea write that did not land).
-    ts("Errors — Review Failures / Deadline Timeouts (1h)", 0, 145, 12, 7,
-       ['increase(reviewbot_llm_failures_total[1h])',
-        'increase(reviewbot_llm_timeouts_total[1h])',
-        'reviewbot_quarantined_recent_jobs'],
-       "short", legends=["{{persona}} failures", "{{persona}} timeouts",
-                         "{{persona}} quarantined 24h"], decimals=0),
-    # Duration against the deadline it must fit inside. The gap between last and max is what
-    # says whether the budget has headroom or is being grazed.
-    ts("Review Duration vs Deadline", 12, 145, 12, 7,
-       ['reviewbot_llm_seconds_last', 'reviewbot_llm_seconds_max'],
-       "s", legends=["{{persona}} last", "{{persona}} max"], decimals=0),
-    ts("Reviews Completed over Time", 0, 152, 12, 7,
-       ['reviewbot_jobs_done'], "short", legends=["{{persona}}"], decimals=0),
-    # The sawtooth here is retry backoff, not queueing: a job in 'retry' counts toward both
-    # series until its next_at expires, so a permanently failing PR draws a rising ramp that
-    # resets on every attempt. Read it together with the Errors panel above.
-    ts("Queue Depth / Oldest Age", 12, 152, 12, 7,
-       ['reviewbot_queue_depth', 'reviewbot_oldest_job_age_seconds'],
-       "short", legends=["{{persona}} depth", "{{persona}} oldest s"]),
-    # ── routing: router seat r per persona, the tier served, the range's outcomes ────────
-    *router_block(159),
-    # THE REASON, not just the rate. Everything above is numeric and can only say THAT a review
-    # failed; this says which PR and why. Shipped by roles/journal_ship (Alloy -> loki-lan).
-    # The filter is deliberately broad — `failed`, `error`, `skipped` — because the 2026-09-06
-    # failure text ("'utf-8' codec can't decode byte 0xf6") matched no term anyone would have
-    # thought to search for in advance.
-    logs("Reviewer Errors — reviewbot journal (failures, errors, skips)", 0, 173, 24, 9,
-         '{job="host-journal", unit="reviewbot.service"} '
-         '|~ "(?i)(failed|error|quarantin|skipped|exhausted)"'),
+    stat("Reviews Posted", 0, 141, 4, 4, _rng(f'reviewer_reviews_total{{{RV},{POSTED}}}'),
+         description="Both kinds: clean, findings, partial and skipped reviews posted in the selected range."),
+    # Healthy is a flat 0. Colours sized for the default 6 h range, as before.
+    stat("Review Failures", 4, 141, 4, 4, _rng(f'reviewer_reviews_total{{{RV},result=~"failed|timeout"}}'),
+         steps=COUNT_STEPS,
+         description="Failed attempts (including unanswered POSTs) and deadline timeouts, both kinds, in the "
+                     "selected range. The Reviewer Errors panel below names the PR and the reason."),
+    stat("Rate-Limited Jobs", 8, 141, 4, 4, _rng(f'reviewer_reviews_total{{{RV},result="ratelimited"}}'),
+         steps=COUNT_STEPS,
+         description="Jobs deferred for model capacity (once per job), both kinds, in the selected range."),
+    stat("Merges", 12, 141, 4, 4, _rng(f'reviewer_merges_total{{{RV}}}'),
+         description="PRs the reviewers merged in the selected range (one instance merges each). A counter "
+                     "is created by its first merge after a restart, so increase() can miss that one."),
+    stat("Pending Reviews", 16, 141, 4, 4, f'sum(reviewer_pending{{{RV}}}) or vector(0)',
+         steps=[{"color": "green", "value": None}, {"color": "orange", "value": 5}, {"color": "red", "value": 15}],
+         description="Heads queued for review or automatic retry, summed over both kinds (each kind reviews "
+                     "every head)."),
+    stat("Oldest Pending", 20, 141, 4, 4, f'max(reviewer_oldest_pending_age_seconds{{{RV}}}) or vector(0)',
+         unit="s", steps=[{"color": "green", "value": None}, {"color": "orange", "value": 1800},
+                          {"color": "red", "value": 3600}]),
+    stat("Running Review Age", 0, 145, 4, 4, f'max(reviewer_running_job_age_seconds{{{RV}}}) or vector(0)',
+         unit="s", steps=[{"color": "green", "value": None}, {"color": "orange", "value": 1800},
+                          {"color": "red", "value": 3600}],
+         description="The oldest running job, publication included. A multipart review of a large PR can "
+                     "legitimately run for tens of minutes."),
+    stat("Discovery Age (worst repo)", 4, 145, 4, 4,
+         f'max(reviewer_discovery_age_seconds{{{RV}}}) or on() vector(-1)', unit="s",
+         steps=[{"color": "green", "value": None}, {"color": "orange", "value": 300},
+                {"color": "red", "value": 600}], mappings=NO_DATA_MAP,
+         description="Time since the last successful open-PR list, worst repository of either kind. "
+                     "ReviewerDiscoveryStale fires above 10 min."),
+    stat("Discovery Failures", 8, 145, 4, 4, f'sum(reviewer_discovery_failed{{{RV}}}) or vector(0)',
+         steps=ANY_RED, description="Repositories whose last open-PR list failed, both kinds."),
+    stat("Coordination Issues", 12, 145, 4, 4, coordination_issues(), steps=ANY_RED,
+         description="Held publication rights, PRs with an orphan bot PENDING review, and fenced instances "
+                     "(unreadable policy or epoch change). Zero when healthy; the reviewer_coord_state tool "
+                     "names the PR."),
+    # The one seat credential left on the reviewers: reviewer-2's seat d login, projected into af/litellm/chatgpt
+    # for LiteLLM's chatgpt/ provider by dsh-codex-publisher. A separate service from the reviewer: it stays.
+    stat("LiteLLM Codex Token", 16, 145, 4, 4,
+         'min(dsh_codex_projection_ok{document="litellm/chatgpt"}) or vector(0)',
+         steps=OK_STEPS, value_size=26,
+         mappings=[{"type": "value", "options": {"1": {"text": "OK", "index": 0},
+                                                 "0": {"text": "FAILING", "index": 1}}}],
+         description="dsh-codex-publisher's projection of reviewer-2 seat d into af/litellm/chatgpt."),
+    stat("LiteLLM Token Expires", 20, 145, 4, 4,
+         'max(dsh_codex_projection_token_expires_at_seconds{document="litellm/chatgpt"}) * 1000',
+         unit="dateTimeFromNow", value_size=22,
+         description="The projected access token's expiry. It renews only AFTER it expires (codex-cli); "
+                     "CodexProjectionStale fires 10 min past it without renewal."),
+    # `> 0` keeps the eight-results-by-two-kinds legend to what happened.
+    ts("Reviews by Result (1h) — per kind", 0, 149, 12, 7,
+       [f'sum by (kind, result) (increase(reviewer_reviews_total{{{RV}}}[1h])) > 0'],
+       "short", legends=["{{kind}} {{result}}"], decimals=0),
+    # Both kinds hold the same PRs for the same reasons, so the max per reason, not the sum.
+    ts("Merge Holds by Reason", 12, 149, 12, 7,
+       [f'max by (reason) (reviewer_merge_holds{{{RV}}}) > 0'],
+       "short", legends=["{{reason}}"], decimals=0),
+    ts("Queue Age — oldest pending and running review", 0, 156, 12, 7,
+       [f'max by (kind) (reviewer_oldest_pending_age_seconds{{{RV}}})',
+        f'max by (kind) (reviewer_running_job_age_seconds{{{RV}}})'],
+       "s", legends=["{{kind}} oldest pending", "{{kind}} running"], decimals=0),
+    state_timeline("Router — seat and models, serving or parked", 12, 156, 12, 7,
+                   [e for k, _, models in REVIEWER_KINDS for e in
+                    [f'max(reviewer_seat_parked{{{_kind(k)},seat="router"}})'] +
+                    [f'max(reviewer_model_parked{{{_kind(k)},seat="router",model="{m}"}})' for m in models]],
+                   [lg for k, _, models in REVIEWER_KINDS for lg in [f"{k} seat"] + [f"{k} · {m}" for m in models]],
+                   ROUTER_SEAT_MAP),
+    # THE REASON, not just the rate: which PR and why. Shipped by roles/journal_ship (Alloy -> loki-lan). Broad
+    # on purpose: the 2026-09-06 failure text matched no term anyone would have searched for in advance.
+    logs("Reviewer Errors — reviewer journal (failures, warnings, refusals)", 0, 163, 24, 9,
+         '{job="host-journal", unit="reviewer.service"} '
+         '|~ "(?i)(review[.]failed|error|warning|critical|refus|exhaust|fenced|traceback)"'),
+    logs("Reviewer Activity — reviews posted and merges", 0, 172, 24, 9,
+         '{job="host-journal", unit="reviewer.service"} |~ "review[.]posted|merge[.]done|merge[.]unreviewed_base"'),
 ]
 
 # ───────────────────────── Estate Health (prepended) ─────────────────────────

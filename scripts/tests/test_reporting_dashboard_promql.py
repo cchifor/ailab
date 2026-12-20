@@ -48,6 +48,7 @@ DASH = json.loads(json.loads((ROOT / "kubernetes/apps/infrastructure/monitoring/
 
 GiB = 1073741824
 H1, H2, H3 = "192.168.0.2:9100", "192.168.0.3:9100", "192.168.0.4:9100"
+R1, R2 = "192.168.0.24:9100", "192.168.0.25:9100"   # reviewer-1 (claude), reviewer-2 (codex)
 MiB = 1048576
 ALL = "(ai-node1|ai-node2|ai-node3)"    # what Grafana puts for the hidden $host variable's All
 # Each host's pool used % and size; ai-node3's pool is one GiB bigger, so the capacity line must be the max.
@@ -150,6 +151,24 @@ def estate():
     flux("broken", ready="False", suspended="false")
     flux("parked-stale-false", ready="False", suspended="true")
     flux("parked-no-condition", suspended="true")
+
+    # The packaged reviewer (PR Reviewers row): reviewer-1 is claude, reviewer-2 is codex.
+    for inst, kind, name in ((R1, "claude", "reviewer-1"), (R2, "codex", "reviewer-2")):
+        L = {"job": "reviewer-node", "instance": inst, "kind": kind, "exported_instance": name}
+        s.add("reviewer_up", L, "1x70")
+        s.add("reviewer_discovery_age_seconds", {**L, "forge": "gitea", "repo": "cchifor/ailab"}, "30x70")
+        s.add("reviewer_unresolved_rights", {**L, "forge": "gitea"}, "0x70")
+        s.add("reviewer_fenced", {**L, "forge": "gitea"}, "0x70")
+        s.add("reviewer_orphan_pending_prs", {**L, "forge": "gitea"}, "1x70" if kind == "codex" else "0x70")
+        # claude: a head waits from 41 m on and is over an hour old by 60 m -> STALLED then, OK before.
+        s.add("reviewer_oldest_pending_age_seconds", L, "0x40 4000x29" if kind == "claude" else "0x70")
+        # claude: 4 router replies a minute, 1 of them below fable; codex: no reply at all.
+        seat = {**L, "seat": "router"}
+        s.add("reviewer_seat_reviews_total", seat, "0+4x69" if kind == "claude" else "5x70")
+        s.add("reviewer_seat_fallbacks_total", seat, "0+1x69" if kind == "claude" else "0x70")
+    # claude's export ticks with the clock; codex's froze at t=0: the process gone, its textfile left -> DOWN.
+    s.add("reviewer_export_timestamp_seconds", {"job": "reviewer-node", "instance": R1}, "0+60x69")
+    s.add("reviewer_export_timestamp_seconds", {"job": "reviewer-node", "instance": R2}, "0x70")
     return s.items
 
 
@@ -187,6 +206,18 @@ def expr_tests():
         # with a Ready condition. The really failed one keeps the tile below its total.
         ("flux tile: a suspended object is not failed", expr("Workloads", "R0"), "60m", [sample({"of": "4"}, 3)]),
         ("flux tile total", expr("Workloads", "T0"), "60m", [sample({}, 4)]),
+        # Reviewer status: 0 OK, 1 STALLED, -1 DOWN.
+        ("reviewer status: claude OK while nothing waits", expr("Claude · Status"), "30m", [sample({}, 0)]),
+        ("reviewer status: claude STALLED once a head waits over an hour", expr("Claude · Status"), "60m",
+         [sample({}, 1)]),
+        ("reviewer status: codex DOWN on a frozen export, though reviewer_up still reads 1", expr("Codex · Status"),
+         "60m", [sample({}, -1)]),
+        ("top-model share: 1 fallback in 4 replies",
+         f"round({expr('Claude · Fable Share').replace('$__range', '1h')}, 0.001)", "60m", [sample({}, 0.75)]),
+        ("top-model share: no replies reads -1, not NaN", expr("Codex · Astra Share").replace("$__range", "1h"),
+         "60m", [sample({}, -1)]),
+        ("coordination issues: rights + orphan PENDING + fenced", expr("Coordination Issues"), "60m",
+         [sample({}, 1)]),
     ]
 
 
