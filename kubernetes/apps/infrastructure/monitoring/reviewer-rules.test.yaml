@@ -92,3 +92,43 @@ tests:
       - { eval_time: 30m, alertname: ReviewerDiscoveryStale, exp_alerts: [] }
       - { eval_time: 30m, alertname: ReviewerExporterStale, exp_alerts: [] }
       - { eval_time: 30m, alertname: ReviewerServiceDown, exp_alerts: [] }
+      - { eval_time: 30m, alertname: ReviewerCandidateOrForgeError, exp_alerts: [] }
+
+  - name: first sparse error, quiet counters, increases on both hosts and disappearance
+    interval: 1m
+    input_series:
+      - series: 'reviewer_candidate_errors_total{job="reviewer-node",instance="a:9100",kind="claude"}'
+        values: "_ 1x10 2 stale"
+      - series: 'reviewer_forge_errors_total{job="reviewer-node",instance="b:9100",op="claim"}'
+        values: "0x11 1 stale"
+      - series: 'reviewer_forge_errors_total{job="reviewer-node",instance="b:9100",op="list"}'
+        values: "0x11 2 stale"
+      - series: 'reviewer_candidate_errors_total{job="other",instance="c:9100"}'
+        values: "0+1x15"
+    alert_rule_test:
+      - eval_time: 1m
+        alertname: ReviewerCandidateOrForgeError
+        exp_alerts:
+          - exp_labels: { instance: "a:9100", severity: warning }
+            exp_annotations:
+              summary: "Packaged reviewer errors on a:9100"
+              description: >-
+                Find affected PRs with scripts/reviewer-window/attention_watch.py
+                (reviewer_attention and status API). Check for #39 missing reviews page.
+      - { eval_time: 11m, alertname: ReviewerCandidateOrForgeError, exp_alerts: [] }
+      - eval_time: 12m
+        alertname: ReviewerCandidateOrForgeError
+        exp_alerts:
+          - exp_labels: { instance: "a:9100", severity: warning }
+            exp_annotations:
+              summary: "Packaged reviewer errors on a:9100"
+              description: >-
+                Find affected PRs with scripts/reviewer-window/attention_watch.py
+                (reviewer_attention and status API). Check for #39 missing reviews page.
+          - exp_labels: { instance: "b:9100", severity: warning }
+            exp_annotations:
+              summary: "Packaged reviewer errors on b:9100"
+              description: >-
+                Find affected PRs with scripts/reviewer-window/attention_watch.py
+                (reviewer_attention and status API). Check for #39 missing reviews page.
+      - { eval_time: 13m, alertname: ReviewerCandidateOrForgeError, exp_alerts: [] }

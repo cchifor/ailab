@@ -48,3 +48,23 @@ spec:
           annotations:
             summary: "Packaged reviewer is down on {{ $labels.instance }}"
             description: "Check reviewer.service and its journal before restarting the reviewer."
+        # 0.3.0 creates each counter on its first error. A lone first sample
+        # of 1 has no preceding zero for increase() to compare against.
+        - alert: ReviewerCandidateOrForgeError
+          expr: |
+            max by (instance) (
+              (increase(reviewer_candidate_errors_total{job="reviewer-node"}[10m]) > 0
+                and reviewer_candidate_errors_total{job="reviewer-node"})
+              or (increase(reviewer_forge_errors_total{job="reviewer-node"}[10m]) > 0
+                and reviewer_forge_errors_total{job="reviewer-node"})
+              or (reviewer_candidate_errors_total{job="reviewer-node"} > 0
+                unless reviewer_candidate_errors_total{job="reviewer-node"} offset 10m)
+              or (reviewer_forge_errors_total{job="reviewer-node"} > 0
+                unless reviewer_forge_errors_total{job="reviewer-node"} offset 10m)
+            )
+          labels: { severity: warning }
+          annotations:
+            summary: "Packaged reviewer errors on {{ $labels.instance }}"
+            description: >-
+              Find affected PRs with scripts/reviewer-window/attention_watch.py
+              (reviewer_attention and status API). Check for #39 missing reviews page.
