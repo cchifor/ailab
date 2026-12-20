@@ -285,8 +285,10 @@ Verdict: **APPROVE WITH FIXES**: six fixes and three notes. All were addressed i
 - **Backups that still hold the dropped account:** `specpulse-20261220T020955Z.db` (0029), `…T133811Z.db` (0029) and
   `…T162809Z.db` (0030).
   - The two newer backups (`…T181134Z`, `…T193404Z`) no longer hold it.
-  - Five rotate, and each new backup (a roll, or the daily one at about 02:05Z) prunes the oldest. So `…T162809Z` lasts
-    through three more backups.
+  - Five rotate, and each new backup (a roll, or the daily one at about 02:05Z) prunes the oldest. So `…T162809Z`
+    survives two more backups, and the third prunes it. By then the two older ones are gone too.
+  - Without a standalone roll, that third backup is the daily one on 12-23 at about 02:05Z: the copy's `scan` must run
+    before it.
 - **The builds.** `6d07f0db` adds two specpulse PRs to `73d75774`. Neither adds a migration or a settings field.
   - #153, router discovery: `agent/router_seat.py`, `providers/`, `web/model_accounts.py`.
   - #154: at start, the hosted provision worker now requires the create-realm grant and an admin read that answers 200
@@ -306,6 +308,16 @@ Verdict: **APPROVE WITH FIXES**: six fixes and three notes. All were addressed i
      written since 17:40:21Z, so `.pre-roll-20261220-73d75774` plus `73d75774`'s own migrations still rebuild it. A
      fourth copy of 2.39 GB would cut `check`'s margin from 2.57 GiB to 0.34 GiB (see "Free space" below). If the
      operator wants one anyway, `customers` grows to 40Gi first, as #2545 did.
+   - **Before the pin PR** (codex 20:26Z), read again:
+     - the workspace file's last write is still 17:40:21Z, with no `-wal`;
+     - no member is mid-provisioning (`run.sh`'s `pending` check);
+     - **the new worker's start checks.** In the running `provision` container, the worker's own client takes a fresh
+       token. It must carry the create-realm role and the `kc-admin-api` scope, and one admin read with it must answer
+       200. Only booleans and the status are printed.
+
+     If the file was written, take a restore point after all, with `customers` grown first. If the worker's checks
+     would fail, stop: the release would take specpulse.ai down. Reverting the image cannot repair a missing Keycloak
+     scope. It only brings back `73d75774`'s worker, whose own start passes today.
    - **Check after the roll**, as the runbook says:
      - 2/2 ready for 2 minutes, with no `provision` restart (#154's start checks);
      - migrations still 30, integrity, 29 runs, `secret-check`, the seat probe, and LAN and public `/login` 200;
@@ -316,17 +328,29 @@ Verdict: **APPROVE WITH FIXES**: six fixes and three notes. All were addressed i
 2. **The image pin.** `podcheck.py` `WANT` and `helper.yaml` move to `6d07f0db`.
 3. **The queued jobs** (`QUEUED_OK`, in `quiet()`). The gate accepts exactly `{31: 1237, 32: 112}`: jobs that are
    `queued`, with `dispatched_run` NULL, 0 attempts and no reservation, counted by `created_run`.
-   - It is all or nothing. One job more or fewer, another run, or any other open state still refuses, and so does
-     everything else the gate checks.
+   - It is all or nothing. One job more or fewer, the same total split differently, another run, or any other open
+     state still refuses, and so does everything else the gate checks. A job with a NULL state counts as open.
    - The same function serves the source's live and file gates, precheck and sanitize, so all four accept the same set.
-   - The gate prints the kept count.
-   - **What it means on specpulse.ai:** the workspace gets 1,349 queued assessment jobs. Its schedule stays paused
-     (carried), so nothing takes them until someone starts a run there. That run assesses them with the workspace's own
-     seat and budget, or supersedes the ones whose inputs no longer match the run's.
-4. **`SCAN_PRIOR`** = `/data/backups/specpulse-20261220T162809Z.db`.
+   - The gate prints the count it accepted in its own read transaction: 1349, or 0 when no job is open.
+4. **Run 32's state, exactly** (`expect`, codex 20:26Z). `quiet()` alone would also pass a later run that left the queue
+   intact or drained it.
+   - `expect` requires run ids exactly 1 to `RUN_LAST` (32), and the whole pinned queue.
+   - `check` runs it on the live source. `snapshot` runs it on the snapshot, after the file gate. If it refuses there,
+     run `cleanup-source` and report.
+   - `postcheck` requires the same queue in the installed workspace, and no other open job.
+5. **The workspace's schedule stays paused.** `target_state` (precheck, sanitize and install) refuses unless the carried
+   `schedule_cron` is empty. It is `''` today, as the owner paused it on 12-18. `postcheck` checks the carried value
+   again, and the scheduler state it recorded after the start.
+   - **What it means on specpulse.ai:** the workspace gets 1,349 queued assessment jobs, and nothing takes them until
+     someone starts a run there. That run assesses them with the workspace's own seat and budget, or supersedes the
+     ones whose inputs no longer match the run's.
+6. **`SCAN_PRIOR`** = `/data/backups/specpulse-20261220T162809Z.db`.
    - If it has rotated away, name another of the three backups listed in Facts.
    - If none is left, stop and report (Order, step 5, of the original plan).
-5. **`runs-compare.py`** with `LAST=32`, unchanged.
+   - `SCAN_PRIOR=none` is not allowed for this refresh.
+   - If the owner changes the standalone's account again before `snapshot`, the key it replaces must be covered too:
+     name a backup that holds it, and reassess before going on.
+7. **`runs-compare.py`** with `LAST=32`, unchanged.
 
 ### Order, from the operator's go
 
@@ -340,7 +364,9 @@ Verdict: **APPROVE WITH FIXES**: six fixes and three notes. All were addressed i
      the gate would refuse anyway.
 4. The refresh with a new STAMP, as in Order step 6 above:
    - `snapshot` only from 03:00Z to 22:59Z;
+   - `scan` before the standalone's third new backup (12-23 about 02:05Z without a roll; see Facts);
    - no standalone roll from `snapshot` until the copy is removed;
+   - after the scale-up, the sustained readiness check again: 2/2 for 2 minutes, with no `provision` restart;
    - `runs-compare.py` with `LAST=32`, after `postcheck` and before `cleanup`.
 5. A record PR.
 
@@ -357,16 +383,34 @@ Verdict: **APPROVE WITH FIXES**: six fixes and three notes. All were addressed i
 
 ### Tests
 
-- `test_quiet.py` (new) runs `quiet()` on synthetic databases. These pass:
-  - the pinned set, with terminal history;
-  - no open job at all.
-
-  These refuse:
-  - one job more or fewer, a job of run 33, run 31's share alone, or a pinned job without a run;
-  - a pinned job that was dispatched, attempted, or reserved (tokens or USD);
-  - the set beside one reserved, deferred or received job;
-  - a running run, a lease row, an agent call in flight, a held reservation, or an unfinished Quality job beside the set.
+- `test_quiet.py` (new) runs `quiet()`, `cmd_gate` and `cmd_expect` on synthetic databases: 36 cases.
+  - **`quiet()` passes** the pinned set with terminal history (kept 1349), and no open job at all (kept 0).
+  - **`quiet()` refuses:**
+    - one job more or fewer, the same total split 1238/111, a job of run 33, run 31's share alone, or a pinned job
+      without a run;
+    - a pinned job that was dispatched, attempted, or reserved (tokens or USD);
+    - the set beside one attempted queued, reserved, sent, deferred, received or NULL-state job;
+    - the set beside a running run, a lease row, a pending run request, a started schedule fire, an unsettled
+      validation call, an agent call in flight, a held reservation, or an unfinished Quality job.
+  - **The gate's message** gives the accepted count (1349, or 0), and the gate refuses a partial queue.
+  - **`expect` passes** runs 1 to 32 with the pinned queue (live and file).
+  - **`expect` refuses** runs 1 to 33, runs 1 to 31, 32 runs with a gap, a drained queue, and a queue one job short.
 - `test_scan.py`, `test_inflation.py` and `test_transfer.sh` pass with the new pin (python 3.12, in a container).
-- `gate live` with this `clone.py`, read-only in the standalone pod at 20:23:00Z, printed: "GATE live QUIET (historical
-  lost agent calls: 0; queued jobs kept as pinned: 1349)". `migcheck`: 30, an exact match with the image.
+- Read-only in the standalone pod at 20:32:44Z, with this `clone.py`:
+  - `gate live` printed "GATE live QUIET (historical lost agent calls: 0; queued jobs kept as pinned: 1349)";
+  - `expect live` printed "EXPECT live OK: runs 1 to 32, the pinned queue (1349 jobs)";
+  - `migcheck`: 30, an exact match with the image.
 - Workstation results are indications only, given its memory defect.
+
+### Codex (one round, 20:23Z to 20:26Z, `gpt-6.3-astra`, read-only)
+
+Verdict: **APPROVE WITH FIXES**, with five fixes and one note. All were addressed in this PR:
+
+| # | Finding | Resolution |
+|---|---|---|
+| 1 | The gate printed the pin's count even when it accepted none | `quiet()` returns the count it accepted, from its own transaction; tested with 1349 and with 0 |
+| 2 | A later run 33 that left the queue intact, or drained it, would pass `quiet()` | `expect`: runs exactly 1 to 32 and the whole pinned queue, in `check` and on the snapshot; `postcheck` checks the installed queue |
+| 3 | `NOT IN` skips a NULL state | `state IS NULL OR …`; tests for NULL, `sent`, an extra attempted queued job, and a different split |
+| 4 | Safety depends on the hosted schedule staying paused; sanitize carries any cron | `target_state` refuses a non-empty carried cron (precheck, sanitize, install); `postcheck` checks it again, and checks the queue and that no other job is open |
+| 5 | Re-check that nothing has written the workspace, provisioning, and the new worker's prerequisites before the release; readiness after the scale-up | Added to the release step and to the order |
+| 6 | Note: `…T162809Z` survives two more backups, not three; forbid `SCAN_PRIOR=none`; a further re-key needs its key covered | Corrected; all three in the `SCAN_PRIOR` item |

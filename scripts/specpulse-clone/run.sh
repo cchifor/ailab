@@ -78,6 +78,7 @@ check)
   bsize=$(tgt size "$BASE_DB"); [[ "$bsize" =~ ^[0-9]+$ ]] || die "base size"
   tgt free /data $((4 * size + bsize + (2 << 30)))  # staged + work + sanitized + smoke copy + precheck's migrated base
   src gate /data/specpulse.db live
+  src expect /data/specpulse.db live  # 2026-12-20: run 32's state (runs 1-32, the pinned queue; clone.py RUN_LAST)
   tgt pending
   tgt base
   echo "CHECK OK (source $((size >> 20)) MiB with WAL)"
@@ -95,6 +96,7 @@ snapshot)
   echo "$out"
   d0=$(sed -n 's/^digest //p' <<< "$out"); hex64 "$d0" "snapshot digest"
   src gate "$SNAP" file
+  src expect "$SNAP" file || die "the snapshot is not run 32's state: cleanup-source, then report"
   [ "$(src digest "$SNAP")" = "$d0" ] || die "snapshot digest changed"
   record d0 "$d0"
   echo "SNAPSHOT OK $d0"

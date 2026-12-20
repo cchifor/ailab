@@ -105,6 +105,14 @@ TERMINAL_JOBS = ("done", "failed", "superseded", "cancelled", "lost")
 # agents stage takes one (agent/runner.py). quiet() accepts exactly these: state 'queued', never dispatched, no attempt,
 # no reservation, counted by the run that created them. Any other count, run or open state still refuses.
 QUEUED_OK = {31: 1237, 32: 112}
+# The copy is run 32's state: `expect` requires runs 1 to RUN_LAST exactly and the whole pinned queue, on the live source
+# (check) and on the snapshot (snapshot), and postcheck requires that queue in the installed workspace. quiet() alone
+# would also pass a later run that left the queue intact or drained it (codex 2026-12-20 20:26Z). The workspace's
+# schedule must stay paused (empty cron), so nothing takes the queue until someone starts a run there.
+RUN_LAST = 32
+QUEUED_SQL = ("select created_run, count(*) from jobs where state = 'queued' and dispatched_run is null and attempts = 0"
+              " and reservation_tokens is null and reserved_usd is null group by created_run")
+OPEN_JOBS_SQL = f"select count(*) from jobs where state is null or state not in ({','.join(repr(s) for s in TERMINAL_JOBS)})"
 SIDECARS = ("-wal", "-shm", "-journal")
 MIN_SECRET = 12
 # smoke: every parameterless GET route must answer 200, except these (the inner app has no /login in hosted mode)
@@ -208,11 +216,17 @@ def counts(c):
     return {t: c.execute(f"select count(*) from {qi(t)}").fetchone()[0] for t in tables(c)}
 
 
+class Problems(list):
+    """quiet()'s problems. `kept`: the queued jobs it accepted as pinned (QUEUED_OK), read in the same transaction."""
+    kept = 0
+
+
 def quiet(c, *, integrity):
-    """Inside ONE read transaction: nothing running, leased, pending, started, in flight or unsettled. Returns problems."""
+    """Inside ONE read transaction: nothing running, leased, pending, started, in flight or unsettled, except the pinned
+    queued jobs (QUEUED_OK, all or none). Returns the problems (a Problems list)."""
     c.execute("begin")
     try:
-        p = []
+        p = Problems()
 
         def n(sql, *args):
             return c.execute(sql, args).fetchone()[0]
@@ -225,12 +239,11 @@ def quiet(c, *, integrity):
             k and p.append(f"{t} pending/started {k}")
         k = n("select count(*) from schedule_fires where state = 'started'")
         k and p.append(f"schedule_fires started {k}")
-        k = n(f"select count(*) from jobs where state not in ({','.join('?' * len(TERMINAL_JOBS))})", *TERMINAL_JOBS)
-        queued = dict(c.execute(
-            "select created_run, count(*) from jobs where state = 'queued' and dispatched_run is null and attempts = 0"
-            " and reservation_tokens is null and reserved_usd is null group by created_run").fetchall())
+        k = n(OPEN_JOBS_SQL)  # a NULL state counts as open (codex 20:26Z)
+        queued = dict(c.execute(QUEUED_SQL).fetchall())
         if queued == QUEUED_OK:  # all of them or none: a partial match accepts nothing
-            k -= sum(QUEUED_OK.values())
+            p.kept = sum(QUEUED_OK.values())
+            k -= p.kept
         k and p.append(f"non-terminal jobs {k} (queued as pinned, by run: {queued == QUEUED_OK})")
         k = n("select count(*) from validation_calls where settled = 0")
         k and p.append(f"unsettled validation calls {k}")
@@ -261,8 +274,22 @@ def cmd_gate(db, mode):
     if p:
         print("BUSY:", "; ".join(p))
         sys.exit(3)
-    print(f"GATE {mode} QUIET (historical lost agent calls: {lost}; queued jobs kept as pinned: "
-          f"{sum(QUEUED_OK.values())})")
+    print(f"GATE {mode} QUIET (historical lost agent calls: {lost}; queued jobs kept as pinned: {p.kept})")
+
+
+def cmd_expect(db, mode):
+    """Run 32's state, as the owner chose (20:12Z): runs 1 to RUN_LAST exactly, and the whole pinned queue. mode live:
+    the source in place; mode file: a finished copy (immutable). One read transaction."""
+    c = ro(db, immutable=(mode == "file"))
+    c.execute("begin")
+    try:
+        ids = [r[0] for r in c.execute("select id from runs order by id")]
+        ids == list(range(1, RUN_LAST + 1)) or refuse(f"runs are not exactly 1 to {RUN_LAST}: {len(ids)}, the last "
+                                                      f"{ids[-1] if ids else None}")
+        dict(c.execute(QUEUED_SQL).fetchall()) == QUEUED_OK or refuse("the queued jobs are not exactly the pinned set")
+    finally:
+        c.execute("commit")
+    print(f"EXPECT {mode} OK: runs 1 to {RUN_LAST}, the pinned queue ({sum(QUEUED_OK.values())} jobs)")
 
 
 def cmd_migcheck(db):
@@ -601,6 +628,9 @@ def target_state(ready, founder, live=False):
     op = json.loads(op[0][0])
     all(f in op for f in OPERATIONAL_CARRY) or refuse("workspace operational fields")
     carry["operational"] = {f: op[f] for f in OPERATIONAL_CARRY}
+    # 2026-12-20: the copied queue (QUEUED_OK) waits for a run someone starts, so the carried schedule must be paused
+    op["schedule_cron"] == "" or refuse("the workspace's schedule is not paused (empty cron): the copied queue would wait "
+                                        "for an unattended run")
     out = cols, rows, hashlib.sha256(repr(rows).encode()).hexdigest(), (g[0] if g else 0), \
         t.execute("pragma page_size").fetchone()[0], schema(t), carry
     t.execute("commit")
@@ -1306,11 +1336,15 @@ def cmd_postcheck(stage, started):
     diff and refuse(f"counts differ {diff}")
     got["users"] >= m["users"] or refuse("users lost")
     (got["run_lease"], got["seat_parks"]) == (0, 0) or refuse("lease/parks")
+    # 2026-12-20: the copied queue arrived as pinned, nothing has taken it, and no other job is open
+    dict(c.execute(QUEUED_SQL).fetchall()) == QUEUED_OK or refuse("the installed queue is not the pinned set")
+    c.execute(OPEN_JOBS_SQL).fetchone()[0] == sum(QUEUED_OK.values()) or refuse("open jobs beside the pinned queue")
     sorted(r[0] for r in c.execute("select name from secrets")) == m["secrets"] or refuse("secrets are not the carried ones")
     ready, founder = registry_members()
     r = c.execute("select role from users where username = ?", (founder,)).fetchone()
     (r is not None and r[0] == "admin") or refuse("founder row")
     cron = m["operational"]["schedule_cron"]
+    cron == "" or refuse("the carried schedule is not paused")
     st = c.execute("select cron, since from scheduler_state where id = 1").fetchone()
     (st is not None and st[0] == cron) or refuse("scheduler has not recorded the carried schedule")
     datetime.fromisoformat(st[1]) >= datetime.fromisoformat(started.replace("Z", "+00:00")) or refuse("scheduler state older than this pod")
@@ -1348,7 +1382,7 @@ def cmd_cleanup(stage):
     print("CLEANUP OK: kept before/, manifest.json, state.json")
 
 
-COMMANDS = {"gate": cmd_gate, "migcheck": cmd_migcheck, "snapshot": cmd_snapshot, "digest": cmd_digest, "free": cmd_free,
+COMMANDS = {"gate": cmd_gate, "expect": cmd_expect, "migcheck": cmd_migcheck, "snapshot": cmd_snapshot, "digest": cmd_digest, "free": cmd_free,
             "size": cmd_size, "scan": cmd_scan, "pending": cmd_pending, "base": cmd_base, "precheck": cmd_precheck,
             "sanitize": cmd_sanitize, "smoke": cmd_smoke, "install": cmd_install, "rollback": cmd_rollback,
             "status": cmd_status, "postcheck": cmd_postcheck, "rm": cmd_rm, "cleanup": cmd_cleanup}
