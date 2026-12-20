@@ -143,7 +143,8 @@ The shared tmux connector is outside the holder retirement scope.
 
 Evidence is at `/share/ailab-archive/evidence/dw1-holder-retire-20261219/` (one copy by owner decision).
 Final `SHA256SUMS` SHA256: `475e0d21b52d301acdc5293ea53259d3d28d2e405619f551413f0900aed26997`
-(301 lines, 939,823,090 bytes; the NAS copy verifies 301/301 OK, `nas_ok(phase7)`).
+(the manifest lists 301 files; the NAS copy verifies 301/301 OK, `nas_ok(phase7)`). Evidence directory total
+(`du -sb` on dev-worker-1, `SHA256SUMS` included): 939,823,090 bytes.
 The former parked observation no longer masks a second broken holder. Do not treat a stale report as this
 canary's expected background alert; identify the holder with the retained query:
 
@@ -180,8 +181,13 @@ Gate 4c (no-restart inventory, script sha256
 `84810713ede3b6b9e46dcd2216fd378d6cec777f2251ec0ea1ae8246936fcca0`, checked before the run): **PASS** at 16:12Z.
 Inventory: 55 user and 436 system unit files, 4 user and 30 system timer lines, 20 scan roots (15 absent inputs
 recorded), 568 Exec lines, 242 cron lines, 810 launch lines, 256 named paths (211 files). References to the holder:
-0 in files, 0 in named paths. Two scan errors and two dangling symlinks were recorded (dangling symlinks are skipped
-by design). Evidence: `phase4/no-restart/` (38 files).
+0 in files, 0 in named paths. The two scan errors and the two dangling-symlink entries are one path, hit once per
+scan pass: `grep` could not open `/run/systemd/generator/multi-user.target.wants/systemd-networkd.service`, a
+dangling symlink to `../systemd-networkd.service` that netplan's systemd generator writes at every boot to enable
+networkd, and the script skipped it as a dangling symlink, by design. It cannot hide a restart mechanism: the symlink has no
+content of its own, the unit it names (`systemd-networkd.service`, enabled and active from the system unit path) was
+scanned in full through `systemctl cat` with every drop-in (0 holder references), and nothing holder-related writes
+it. There were no other scan errors. Evidence: `phase4/no-restart/` (38 files).
 Operator root check of every user's installed crontab (gate 4c step 5): **PASS**. `/var/spool/cron/crontabs` is
 empty (no installed crontab for any user), 0 references and 0 errors; `/etc/crontab` and `/etc/cron.*` were in the
 scanned cron lines with no reference.
