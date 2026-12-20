@@ -779,7 +779,20 @@ HTTPS. The PAT stays on the reviewer. git.chifor.me serves the release download
 directly (checked 2026-12-19). The helper also follows one redirect, but only to
 `https://git.chifor.me/attachments/<uuid>`, where stock Gitea keeps release files,
 and sends the token there only. Any other redirect, a second redirect, or a
-checksum mismatch fails the play and leaves any previous wheel untouched. Reviewbot keeps its SOPS files under `/etc/reviewbot` throughout
+checksum mismatch fails the play and leaves any previous wheel untouched.
+<a id="reviewer-wheel-download-status"></a>**Download status: pre-seeding is required.** On
+2026-12-20 the 0.3.1 converge's helper got HTTP 404 for the release asset, which exists and downloads for
+an account that can read the repository; the helper sends the same token header and User-Agent as that
+working download. The most likely cause is that the reviewer bots cannot read the private
+`cchifor/reviewer`: they are in neither cchifor team, and neither has reviewed a pull request there. That
+is inferred, not confirmed: the bots could still hold a direct collaborator grant, in which case the
+cause is elsewhere, such as a missing token scope or a PAT of another identity. To confirm, with the
+packaged token on the host: `GET /api/v1/user` must name the expected bot while
+`GET /api/v1/repos/cchifor/reviewer` returns 404 (no read access). If `GET /api/v1/user` itself fails,
+or names another account, the token's scope or identity is the problem, not the repository grant. Until the owner
+grants each reviewer bot read access and a cold-cache download is verified, pre-seed the wheel on both
+hosts before every converge that changes the pin, including a rollback, and after anything that clears
+`/opt/reviewer` (recipe below). Reviewbot keeps its SOPS files under `/etc/reviewbot` throughout
 staging. Leave the hooks alone.
 
 1. **Apply the operator IaC first.** Populate OpenBao KV v2
@@ -842,7 +855,8 @@ returns unchanged on a verified hit and never opens the PAT. Staged mode also ch
 credential file, and `/etc/reviewer/config.toml` validation reads none. This lets a host be
 staged before the OpenBao IaC (steps 1-3) exists. The helper re-verifies the SHA-256 on every
 converge, so a damaged copy fails closed instead of installing. Re-seed after a host rebuild or
-anything that clears `/opt/reviewer`, until the packaged PAT is rendered: a host with neither a
+anything that clears `/opt/reviewer`. Even with the PAT rendered, a cold cache currently fails the
+converge with HTTP 404 ([download status](#reviewer-wheel-download-status)); a host with neither a
 verified cache nor the PAT fails its converge with a message pointing here (reviewbot keeps
 running, but that host's later tasks wait for the fix).
 
@@ -1042,8 +1056,8 @@ merge guard: veto with `no-automerge` instead.
   disabled. Do **not** add `multipart_default` or `multipart_strict_repos` to the
   coordination policy until **both** hosts report `reviewer --version` 0.3.0: 0.2.0
   rejects both keys (see "Both hosts must run reviewer 0.3.0" below).
-- Verify OpenBao renders on **both** hosts as above. Check each bot can read
-  `cchifor/reviewer` and download the private release even on a cold cache.
+- Verify OpenBao renders on **both** hosts as above. Pre-seed the wheel on both hosts (required,
+  see [download status](#reviewer-wheel-download-status)).
   Confirm the actual identities and routes (reviewer-1, claude, reviewer-claude
   47, pool-claude and reviewer-2, codex, reviewer-codex 48, pool-codex).
   Check access and branch protections for every target. Preserve reviewer-2's
@@ -1108,23 +1122,42 @@ lands only after both are drained, with the scheduler suspended from before the 
 upgrade, or its rollback, is verified.
 
 1. Pre-seed the new wheel on both hosts with the recipe above (the `sha`/`wheel` values there
-   are the 0.3.1 pin) or rely on the host helper downloading it with the packaged PAT.
+   are the 0.3.1 pin) and read it back (required, see
+   [download status](#reviewer-wheel-download-status)). Confirm the **rollback** wheel is still
+   on both hosts and verifies, so a rollback converge can install it: `sha256sum -c` against the
+   previous pin (0.3.0: `e6b44a19c743d5fec297acc2ed470b1350611c5525089eb47110839be3f50f53` for
+   `reviewer-0.3.0-py3-none-any.whl` under `/opt/reviewer/<sha256>/`), else pre-seed it too.
 2. Suspend the scheduled converge as in "Suspend the scheduled converge first" above: confirm no
    run is in flight (the `flock` check and the log tail), then disable `ailab-fleet-converge` and
    confirm `Status: Disabled`. This pauses scheduled convergence for the whole fleet: keep it short.
 3. Pause and drain both instances through the admin API (`reviewer_pause`, then `jobs` 0 and the
-   router's open calls 0), as for the CUT converge.
-4. Only now merge the pin to main, and converge both hosts in one batch from main.
-5. Verify `reviewer --version` reports 0.3.1, the unit is active, `approve = true` and the policy
-   digest unchanged on both.
-6. Resume both through the API and confirm healthy sweeps; then check the node exporter shows
-   `reviewer_model_busy_seconds_total` for every configured seat and model.
+   router's open calls 0), as for the CUT converge. **The pause covers only the drain:** it is held
+   in memory, so the restart in step 4 clears it, and from that restart both instances run the new
+   version with `approve = true` until step 5 passes or fails. Run step 5 at once after the converge.
+4. Only now merge the pin to main, and converge both hosts in one batch from main. A pin change
+   must restart the service on each host.
+5. Verify on both, immediately: `reviewer --version` reports 0.3.1 (the installed executable);
+   the unit is active **and** started after the install (`systemctl show reviewer -p
+   ActiveEnterTimestamp` later than the converge's install task, or `reviewer_uptime_seconds` below
+   the time since then), so the running process is the one installed; the 0.3.1-only
+   `reviewer_model_busy_seconds_total` exists for every configured seat and model; `approve = true`;
+   and the policy digest unchanged. 0.3.1 emits that series from startup, zero included (on
+   2026-12-20 all four models showed it 9 s after the restart): read it at once from the instance's
+   own `/metrics` on the host, or allow up to two minutes for the node exporter's 60 s textfile write
+   and the next scrape before counting its absence in Prometheus as a failure. An instance the converge did not restart still runs the old
+   version: that is a failed check, never a reason to resume it.
+6. On any failed check, pause the affected instances again through the API (`reviewer_pause`; the
+   restart cleared it) and roll back (below). Otherwise confirm healthy sweeps and that
+   `reviewer_status` reports `paused: false` on both. Every instance that passed step 5 was
+   restarted, which cleared its pause; one that reports `paused: true` was paused again by hand
+   after the restart, and only that one is resumed through the API.
 7. Re-enable `ailab-fleet-converge` and confirm `Status: Ready`, after step 6 or after a verified
    rollback, and before the next scheduled window.
 
-Rollback, with the scheduler still suspended: pause and drain both (step 3), merge the revert of the
-pin to main, converge both hosts the same way, verify `reviewer --version` 0.3.0 and the policy
-digest, resume, then step 7. 0.3.0 reads everything 0.3.1 wrote.
+Rollback, with the scheduler still suspended: pause and drain both (step 3), confirm the rollback
+wheel is pre-seeded and verifies on both (step 1), merge the revert of the pin to main, converge both
+hosts the same way, verify as in step 5 for 0.3.0 (without the 0.3.1-only series), then step 7. The
+restart clears the pause again. 0.3.0 reads everything 0.3.1 wrote.
 
 #### Window conditions (DECISION E, 2026-12-20)
 
