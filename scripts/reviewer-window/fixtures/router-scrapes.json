@@ -1,0 +1,29 @@
+[
+  {"status": "success", "data": {"resultType": "matrix", "result": [
+    {"metric": {"__name__": "llm_router_attempts_total", "account": "claude", "instance": "192.0.2.1:9464", "job": "llm-router", "outcome": "complete", "provider": "claude"}, "values": [[1797618200, "10"]]},
+    {"metric": {"__name__": "llm_router_attempts_total", "account": "codex", "instance": "192.0.2.1:9464", "job": "llm-router", "outcome": "complete", "provider": "codex"}, "values": [[1797618200, "20"]]},
+    {"metric": {"__name__": "llm_router_attempts_total", "account": "codex-2", "instance": "192.0.2.1:9464", "job": "llm-router", "outcome": "complete", "provider": "codex"}, "values": [[1797618200, "15"]]},
+    {"metric": {"__name__": "llm_router_requests_total", "account": "claude", "instance": "192.0.2.1:9464", "job": "llm-router", "provider": "claude", "route": "pool-claude", "status": "complete"}, "values": [[1797618200, "10"]]},
+    {"metric": {"__name__": "llm_router_requests_total", "account": "codex", "instance": "192.0.2.1:9464", "job": "llm-router", "provider": "codex", "route": "dw-1", "status": "complete"}, "values": [[1797618200, "20"]]},
+    {"metric": {"__name__": "llm_router_requests_total", "account": "codex-2", "instance": "192.0.2.1:9464", "job": "llm-router", "provider": "codex", "route": "pool-codex", "status": "complete"}, "values": [[1797618200, "15"]]},
+    {"metric": {"__name__": "llm_router_tokens_total", "account": "claude", "instance": "192.0.2.1:9464", "job": "llm-router", "kind": "input", "provider": "claude"}, "values": [[1797618200, "800"]]},
+    {"metric": {"__name__": "llm_router_tokens_total", "account": "claude", "instance": "192.0.2.1:9464", "job": "llm-router", "kind": "output", "provider": "claude"}, "values": [[1797618200, "100"]]},
+    {"metric": {"__name__": "llm_router_tokens_total", "account": "codex", "instance": "192.0.2.1:9464", "job": "llm-router", "kind": "input", "provider": "codex"}, "values": [[1797618200, "2000"]]},
+    {"metric": {"__name__": "llm_router_tokens_total", "account": "codex-2", "instance": "192.0.2.1:9464", "job": "llm-router", "kind": "input", "provider": "codex"}, "values": [[1797618200, "1500"]]},
+    {"metric": {"__name__": "up", "instance": "192.0.2.1:9464", "job": "llm-router"}, "values": [[1797618200, "1"]]}
+  ]}},
+  {"status": "success", "data": {"resultType": "matrix", "result": [
+    {"metric": {"__name__": "llm_router_attempts_total", "account": "claude", "instance": "192.0.2.1:9464", "job": "llm-router", "outcome": "complete", "provider": "claude"}, "values": [[1797618200, "10"], [1797618230, "11"]]},
+    {"metric": {"__name__": "llm_router_attempts_total", "account": "claude-2", "code": "upstream", "instance": "192.0.2.1:9464", "job": "llm-router", "outcome": "failed", "provider": "claude"}, "values": [[1797618230, "1"]]},
+    {"metric": {"__name__": "llm_router_attempts_total", "account": "codex", "instance": "192.0.2.1:9464", "job": "llm-router", "outcome": "complete", "provider": "codex"}, "values": [[1797618200, "20"], [1797618230, "23"]]},
+    {"metric": {"__name__": "llm_router_attempts_total", "account": "codex-2", "instance": "192.0.2.1:9464", "job": "llm-router", "outcome": "complete", "provider": "codex"}, "values": [[1797618200, "15"], [1797618230, "16"]]},
+    {"metric": {"__name__": "llm_router_requests_total", "account": "claude", "instance": "192.0.2.1:9464", "job": "llm-router", "provider": "claude", "route": "pool-claude", "status": "complete"}, "values": [[1797618200, "10"], [1797618230, "11"]]},
+    {"metric": {"__name__": "llm_router_requests_total", "account": "codex", "instance": "192.0.2.1:9464", "job": "llm-router", "provider": "codex", "route": "dw-1", "status": "complete"}, "values": [[1797618200, "20"], [1797618230, "23"]]},
+    {"metric": {"__name__": "llm_router_requests_total", "account": "codex-2", "instance": "192.0.2.1:9464", "job": "llm-router", "provider": "codex", "route": "pool-codex", "status": "complete"}, "values": [[1797618200, "15"], [1797618230, "16"]]},
+    {"metric": {"__name__": "llm_router_tokens_total", "account": "claude", "instance": "192.0.2.1:9464", "job": "llm-router", "kind": "input", "provider": "claude"}, "values": [[1797618200, "800"], [1797618230, "900"]]},
+    {"metric": {"__name__": "llm_router_tokens_total", "account": "claude", "instance": "192.0.2.1:9464", "job": "llm-router", "kind": "output", "provider": "claude"}, "values": [[1797618200, "100"], [1797618230, "120"]]},
+    {"metric": {"__name__": "llm_router_tokens_total", "account": "codex", "instance": "192.0.2.1:9464", "job": "llm-router", "kind": "input", "provider": "codex"}, "values": [[1797618200, "2000"], [1797618230, "2300"]]},
+    {"metric": {"__name__": "llm_router_tokens_total", "account": "codex-2", "instance": "192.0.2.1:9464", "job": "llm-router", "kind": "input", "provider": "codex"}, "values": [[1797618200, "1500"], [1797618230, "1600"]]},
+    {"metric": {"__name__": "up", "instance": "192.0.2.1:9464", "job": "llm-router"}, "values": [[1797618200, "1"], [1797618230, "1"]]}
+  ]}}
+]

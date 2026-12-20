@@ -871,11 +871,11 @@ suspension pauses scheduled convergence everywhere: keep it short and bounded.
 3. On the workstation: `schtasks.exe /Change /TN ailab-fleet-converge /DISABLE`, then confirm
    `schtasks.exe /Query /TN ailab-fleet-converge /V /FO LIST` shows `Status: Disabled`.
 4. Merge the change. Stage reviewer-1, verify it, then reviewer-2 (below).
-5. Re-enable **before the next scheduled window** (06:35 workstation time), whatever the outcome:
+5. For initial staging only, re-enable **before the next scheduled window** (06:35 workstation time), whatever the outcome:
    `schtasks.exe /Change /TN ailab-fleet-converge /ENABLE`, and confirm `Status: Ready`. If either
    host failed, revert the mode change to `legacy` (and converge) first; if the revert cannot land
    in time, re-enable anyway: the scheduled run then fails closed on a cold host and still converges
-   every other host.
+   every other host. During the full cutover, only G or H below may resume the scheduler.
 
 Once the change is merged, the `-e pr_reviewer_mode=staged` override below is redundant but
 harmless.
@@ -1072,10 +1072,518 @@ before enabling merges.
   active until both bots stop. If using webhooks instead, meet the webhook
   prerequisite above and keep the new hooks inactive until activation.
   Check node_exporter, logs, alert rules and the recovery console.
-- Prepare the owner-reviewed inventory changes and confirm how the owner can
-  land them under branch protection while publishers are stopped. Keep the
-  scheduler suspended through validation or completed rollback, even if the
-  window crosses the next scheduled run. This suspends the whole fleet.
+- Prepare the owner-reviewed inventory revisions and confirm how the owner can
+  land them under branch protection after the freeze. Keep the scheduler
+  suspended through validation or completed rollback and verified inventory
+  on main, even across scheduled runs. This suspends the whole fleet.
+
+#### Window conditions (DECISION E, 2026-12-20)
+
+Use this order with the detailed procedures below. The decision record is
+`/workspace/archive/fable-reviews/real-window-gonogo-20261220-ALIGNED.md`.
+Conditional GO applies to **0.3.0 only**. Reject 0.3.1 because accepting a missing page during draft churn can hide an objection, duplicate a POST or credit a landing to the wrong publication right.
+
+**A. Obtain the owner decisions (10) and set the rollback clock (9).** Before scheduling,
+record the slot, staffed abort authority, decision deadline and owner acceptance of
+[reviewer #39](https://git.chifor.me/cchifor/reviewer/issues/39), durable verdicts
+and Forge replay. Reserve **≥45 minutes** inside the freeze for reversal and audit.
+The 7m21s in `/workspace/archive/reviewer-5a-evidence-20261219/OWNER-RECORD.md`
+covered 15 lab PRs and one 103s Forge replay. Increase the reserve for exposed
+heads, dismissals, Forge parts/integration, capacity, faults and owner review.
+Record end UTC minus reserve as the latest abort time. Recalculate before each
+step and as exposure grows. Abort at the earlier of that time and the owner's
+deadline without a signed release. Keep containment in force if recovery runs long.
+
+**Credential preflight.** Legacy Claude key `key_f856495c9b0c` expires at
+**2027-01-05T07:48:18Z**. Verify that the entire window, including any
+rollback to legacy, will finish before then. Otherwise the owner must
+renew the credential first and recheck the plan before scheduling.
+
+[ailab #2526](https://git.chifor.me/cchifor/ailab/pulls/2526) merged at
+`3b2ec59b`. Verify it is included in staged main. Pin that main for rollback.
+Prepare two separately reviewed PR heads against main, HOLD on the pin and
+CUT including HOLD plus the approval switch. Keep both under verified
+`no-automerge`. Record both PRs, full head SHAs, green CI contexts and both
+bots' official APPROVED reviews at **each exact SHA** in the change ledger
+before use. Recheck all of these before each deployment and before landing.
+Any head movement invalidates the record.
+
+**Obtain both CUT approvals before entering HOLD.** HOLD turns official
+approvals off. Missing either approval means the window does not start.
+Alternative approval path and owner authorization **UNSET — BLOCKED**.
+Advance review of CUT grants no permission to deploy it before F.
+
+**First activation is HOLD** with the YAML boolean
+`pr_reviewer_review_approve: false` on both
+hosts (1). The switch defaults to true. Require poll intake, all eleven repos,
+empty reservations, `pr_reviewer_legacy_removed: false` and policy merges off.
+Keep legacy installed and recoverable. Preserve the staged pin for rollback.
+HOLD comments still give durable marker credit and existing approvals may suffice.
+
+**B. Prove both spending caps before freezing (3).** **Blocked** pending
+[the exposure ledger, shared-failure decision and window-day drills](reviewer-cap-evidence.md).
+The [router key API](llm-router.md#restore-shared-api-key-usage-cards-2026-11-06)
+and [Relay worker budgets](llm-router-worker-budgets-rollout.md) provide
+no enforced spending limit for these ordinary keys. Require that **both
+reviewers + owner explicitly accept the router common mode (condition revision)**.
+Subscription balances are incomplete and refreshed opportunistically.
+Use the evidence guide's signed revision. Both caps depend on the journal.
+Source 1 checks packaged replies only while ready or draining. Source 2
+checks legacy replies through drain. Neither has independent observations
+during packaged startup or stopped intervals. On the day, prove subscription-only
+isolation at the provider with no paid fallback, payable credits or overage.
+Require owner approval for **up to 100 points of every reachable plan bucket**
+per cycle even for entirely unobserved work. Neither cap limits quota
+points. Record `llm_router_account_limit_used_percent` per serving account
+at baseline, each phase and the end as an advisory tripwire.
+
+**C–D single-cap interval (round 1, item 10).** Source 2
+(`cap_watch_prom.py`, route-level Prometheus) is the only spending cap on
+the legacy drain. Keep the legacy stop and drain checks in force. Source 1
+(`cap_watch.py`) arms only the two packaged keys before freeze entry and
+keeps one cumulative request and token allowance per key through E–G,
+including HOLD, CUT and handoff. Neither legacy key is armed in Source 1.
+The operator must ask Codex and Fable in the narrow fix-check whether they
+approve this single-cap interval. Record **both reviewers' written approvals
+before the window**. A missing approval blocks freeze entry.
+
+Obtain the owner's separate **advance authorization for parallel key
+revocation** and a named credential holder and alternate. DELETE is
+irreversible. Reissue is an owner credential action. PATCH cannot disable
+a key because empty routes are rejected. No disable path exists today.
+Follow the evidence guide for revocation and open-call containment.
+
+Assign named primary and alternate operators in the ledger. Use **separate
+machines** for the key watcher, Prometheus watcher and backup stop console,
+each with independent power, access and working forwards as needed. Staff
+the backup continuously. It monitors both heartbeat streams. Each watcher
+machine supervises the backup deadman for the other watcher. The credential
+holder works in parallel with the host stop. Require an independent recovery
+console and a clean pinned stop checkout. Test audible bells on every console.
+Disallow sleep. Loss of a console, alarm, operator or link is a trip.
+
+Run from the checkout root in Bash with Python 3.11+, `set -euo pipefail`,
+`set +x`, `umask 077` and an absolute private `ESCROW` per machine.
+Use the protected launcher to inject `ROUTER_ADMIN_TOKEN` for journal
+reads on both machines and key usage on the first, `REVIEWER_READ_TOKEN`
+for both status feeds (OpenBao `af/reviewers/ops-api` ops-read, verify
+digest) and `GITEA_TOKEN` only for the eleven-target audit. Keep each
+forward in a separate terminal. Verify SSH destinations and loopback
+bindings. These are **production** endpoints. Use only the isolated
+equivalents during lab proofs.
+
+```bash
+W=scripts/reviewer-window
+K1=key_c19cc30b15eb
+K2=key_aaf98a32f70f
+PLAN="$ESCROW/plan.json"
+# Both watcher machines
+kubectl --context admin@ai -n llm-router port-forward deploy/llm-router 8787:8787
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18478:127.0.0.1:8478 "$REVIEWER_1"
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:28478:127.0.0.1:8478 "$REVIEWER_2"
+# Prometheus machine only, for the legacy node_exporter textfiles
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:19100:127.0.0.1:9100 "$REVIEWER_1"
+ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:29100:127.0.0.1:9100 "$REVIEWER_2"
+# Prometheus machine only
+kubectl --context admin@ai -n monitoring port-forward svc/kube-prometheus-stack-prometheus 9090:9090
+```
+
+Build and sign the same plan on both machines. Replace the illustrative
+account lists with **every eligible account** from the verified route
+configuration including fallback. Compare the host and key IDs with
+inventory, protected provisioning records, actual host traffic, router
+grants, expiry and journal. Verify `key` is the packaged ID for HOLD and
+CUT. Source 2 also reads the `legacy_key` journal to reconcile the drain
+against the same route. Reject drift, swapped bindings, other consumers
+of any key or unverified production mappings.
+
+```json
+{
+  "reviewer-1": {"key":"key_c19cc30b15eb","legacy_key":"key_f856495c9b0c","route":"pool-claude","accounts":["claude","claude-2"]},
+  "reviewer-2": {"key":"key_aaf98a32f70f","legacy_key":"key_4fdbe2b833fe","route":"pool-codex","accounts":["codex","codex-2"]}
+}
+```
+
+Follow the [evidence guide](reviewer-cap-evidence.md) in full. Record
+owner-approved positive cumulative REQUESTS and TOKENS per packaged key and
+PROM_ATTEMPTS, PROM_TOKENS and PROM_REQUESTS across the freeze, WINDOW_END
+and rollback reserve. Run the item-5 journal preflight today and again
+before arming. For K1 and K2 record the 30-day usage and require
+`journalSince <= baseline_ms` at arming and on every read. Fix each
+baseline at the router's initial `since + 2592000000` in milliseconds.
+Refuse to arm or TRIP on missing coverage or pruning past that instant.
+A zero-request key can have null `firstAt` and `lastAt`. Verify both exposure
+bounds, quiet interval, coverage and clock alignment. Run the live proofs,
+normal-mode low limits, loss, mid-play, legacy, parallel kill and console
+drills **only in the isolated
+lab rebuilt on window day**. Require completed evidence before authorization.
+
+Require both additional proofs in the isolated lab and attach the results
+to the ledger. Missing evidence blocks the freeze.
+
+* **E.** A router retry, an upstream failure and multiple multipart calls
+  per counted review must each abort in separate runs. Measure the
+  calls-to-reviews ratio per host, phase and job. Require the owner's
+  signed acceptance of the ratios and this strict abort behavior.
+* **F.** The journal is a hard dependency of both caps. Its 500-row page
+  requires **1 ≤ REQUESTS < 500 per packaged key** for the freeze. Keep
+  each legacy drain below 500 calls too. Prove both watchers trip on
+  packaged journal loss, anchor eviction and a full page after an empty
+  baseline with other counters healthy. Repeat for Source 2's legacy journals.
+
+**Production stop card.** On each stop machine check the pin, inventory
+digest, resolved hosts, SSH identity and read-only privilege escalation.
+Run the first command before arming and require exactly reviewer-1 and
+reviewer-2. Keep the second ready for an actual stop.
+
+```bash
+(cd ansible && ansible-playbook -i ../inventory/hosts.yml reviewers.yml -t reviewbot -e pr_reviewer_mode=off --list-hosts)
+(cd ansible && ansible-playbook -i ../inventory/hosts.yml reviewers.yml -t reviewbot -e pr_reviewer_mode=off)
+```
+
+| Phase | Primary stop holder | Independent backup |
+|---|---|---|
+| A–B preparation and drills | Key operator | Backup stop operator |
+| C–D freeze, drain and export | Prometheus operator | Backup stop operator |
+| E–F HOLD and CUT publishing | Key operator | Backup stop operator |
+| F stopped transition | Prometheus operator | Backup stop operator |
+| G release through final drain | Key operator | Backup stop operator |
+| H containment and recovery | Prometheus operator | Backup stop operator |
+
+Acknowledge every handoff before standing down. Either watcher operator
+acts immediately on TRIP or monitoring loss. Announce launch. The backup
+takes over after **5 s** without confirmation. Launch within **10 s**
+and verify containment within **60 s**, measured from the trip or missed
+heartbeat deadline. In parallel revoke the affected pair of keys under
+the recorded phase-specific authorization. If blocked by a play or lock,
+escalate and invoke the drilled console path immediately. Check both recaps, publishers and
+timers stopped and disabled or absent, PID 0, ports 8477/8478 quiet,
+no pending restart and open calls accounted for. Maintain the freeze
+and follow H on any failure.
+
+**C. Freeze, audit and drain (2, 4, 5).** Arm **before freeze entry**.
+Arrange an idle starting instant on all four keys with zero in flight, settled
+legacy textfiles and two unchanged scrapes. Legacy can still serve queued
+work after arming. From separate watcher machines start both commands
+with fresh paths. Never restart or rebaseline. On **each** watcher machine
+create fresh controls and have the owner mount a separate, initially empty
+handoff directory read-only at `controls/owner`. Verify the watcher operators
+cannot write there. Bind it to this window and its signed plan. Reject
+stale evidence or loss of the mount. Each operator records the same ordered
+markers locally. Wait for **both** phase heartbeats before advancing.
+
+```bash
+# On each, before mounting the owner's handoff directory
+mkdir -m 700 "$ESCROW/controls" "$ESCROW/controls/owner"
+# Key machine, after mount verification
+python3 "$W/cap_watch.py" --plan "$PLAN" --keys "$K1" "$K2" \
+  --requests "$REQUESTS" --tokens "$TOKENS" --window-end "$WINDOW_END" \
+  --controls "$ESCROW/controls" | tee "$ESCROW/keys.log"
+# Prometheus machine
+python3 "$W/cap_watch_prom.py" --plan "$PLAN" --attempts "$PROM_ATTEMPTS" --tokens "$PROM_TOKENS" \
+  --requests "$PROM_REQUESTS" --finish-file "$ESCROW/controls/finish" | tee "$ESCROW/prom.log"
+```
+
+On the independent backup console follow each **new** log over a separate
+read-only SSH connection (verified simple absolute paths, one terminal
+each). Keep stderr directly on an audible terminal on every machine.
+Never pipe stderr through tee. Each deadman acknowledges only validated
+beats and an ordered final handoff.
+
+```bash
+# Backup machine
+ssh -n "$KEY_MACHINE" "tail -n 0 -F -- '$KEY_LOG'" | python3 "$W/cap_deadman.py" keys | tee "$ESCROW/keys.ack"
+ssh -n "$PROM_MACHINE" "tail -n 0 -F -- '$PROM_LOG'" | python3 "$W/cap_deadman.py" prom | tee "$ESCROW/prom.ack"
+# Prometheus machine, separate terminal. KEY_ACK is the absolute backup path to keys.ack.
+ssh -n "$BACKUP_MACHINE" "tail -n 0 -F -- '$KEY_ACK'" | python3 "$W/cap_deadman.py" keys --supervise
+# Key machine, separate terminal. PROM_ACK is the absolute backup path to prom.ack.
+ssh -n "$BACKUP_MACHINE" "tail -n 0 -F -- '$PROM_ACK'" | python3 "$W/cap_deadman.py" prom --supervise
+```
+
+Start the supervisors during legacy monitoring. They check the original
+timestamps and phase sequence in the backup ACKs. No second timeout is
+added. Require both ARMED, fresh heartbeats on both consoles and the
+backup, both VERIFIED streams, and recorded baselines and limits before
+entering the freeze. Keep both supervisors staffed through their FINAL
+bells. Any missing ACK, deadman or supervisor is a trip. The key
+poll sleeps 3 s. `window_api.py` has a 10 s socket timeout and the watcher's
+daemon worker enforces a tighter 9 s total deadline across status, journal
+and usage, including trickling responses. Prometheus sleeps 5 s with
+12 s total and 45 s maximum scrape age. A continuous 45 s without
+reconciliation, including open calls, trips Prometheus. Treat silence by 11 s (keys)
+or 14 s (Prometheus), stale beats, blocked tee, HUP, suspend, unexpected
+exit or alarm loss exactly like TRIP. The packaged key and route allowances
+stay cumulative through C–G. Only the route allowance covers legacy traffic.
+Never remove a marker or advance twice without the corresponding heartbeat
+or DRAINED.
+
+Enforce an independent Gitea merge freeze across **all eleven** targets,
+including manual, admin, queued and bot merges. Record enforcement and check
+the merge log throughout. Keep changes frozen except the specified controls,
+cleanup and vetoes. Begin “Freeze, drain and archive” step 1. Verify and
+record scheduled convergence suspended for **both** reviewer-1 and reviewer-2,
+the fleet lock free and no run in flight. Exclude every other path that could
+apply main to either host. Recheck before each play. Keep suspension across
+scheduled runs until G or H permits release. Leave both inventory PRs
+unmerged. Complete steps 1–3, capturing the
+following snapshot during step 1. Use the
+owner-verified v2 `policy.json` from coordination main in escrow. In a separate
+private output directory per pass, run
+
+```bash
+baseline=/workspace/archive/reviewer-cutover-audit-20261219/audit-20261219T200856Z.json
+window_audit() {
+  python3 "$W/audit.py" "$ESCROW/$1" --policy "$ESCROW/policy.json" --diff "$2"
+}
+freeze=$(window_audit freeze "$baseline")
+jq '{first_sweep,diff}' "$freeze"
+jq '.prs[] | select(.hidden_drafts > 0 or (.pending | length) > 0)' "$freeze"
+```
+
+Reconcile every addition, disappearance and changed field against **50 open / 3
+prospective** (repository-template #35 ready, ailab #2519 and #2520 pending CI).
+Old snapshots lack the full ledger. The new JSON records each CI context and
+its state in `ci_by_context`. Compare this field between new snapshots even
+when the count and aggregate stay the same. Use both authenticated histories
+to verify every head, base, label, rename, bot ID, marker, approval,
+objection, guard, grant, independent owner consent, CI context and protection
+count. The candidate screen assumes two official approvals and cannot prove
+snapshot bindings or server protection. Review excluded PRs too. A positive
+raw `x-total-count` minus visible rows is a suspected hidden draft even if some
+pages are visible. Hold every gap or PENDING. Have the author submit or delete,
+then re-read all pages as both bots and repeat the audit until clear. Abort on
+unexplained changes, incomplete data or unresolved drafts.
+
+Require **zero in-flight legacy calls** on each host before archiving. Cross-check
+jobs, journals, pending deliveries, both legacy key usage views (`.usage.open == 0`)
+and stopped services. Complete steps 4–6 including off-host verification and
+restore checks. Run `pre=$(window_audit pre "$freeze")` with writers stopped.
+Reconcile all changes and preserve this pre-activation ledger and its checksums.
+
+**D. Review the stopped export diff (5).** Follow “Export coordination while
+stopped” only through dry run on both hosts. Independently write the expected
+per-kind plans from the ledger, journals, DB and refs. On each host with the
+same verified copy and CLI function, run
+
+```bash
+reviewer_cli export-coord gitea --db "$DB" > "$D/plan"
+diff -u "$D/expected" "$D/plan"
+```
+
+Escrow both outputs and the review decision. **Abort before either apply** on
+any mismatch, unproven skip or blocked right. Only after both pass, apply and
+verify as below. Keep publishers stopped until all rights reconcile.
+
+**E. Start HOLD and verify policy (1, 3, 4, 7).** Before HOLD only, initialize
+the incident ledger once for the entire window.
+
+```bash
+python3 "$W/attention_watch.py" "$ESCROW/attention.sqlite" --init
+```
+
+Initialization refuses an existing file. Reuse this ledger for restarts, CUT
+and release checks. If it goes missing, abort and recover the original ledger.
+
+Recheck A against the ledger, including the already approved CUT head.
+Leave both caps running. Set `PHASE=hold` for first activation. On both
+watcher machines immediately before the two-host converge in “Activate, validate
+and enable merges” step 1, signal startup. Require the corresponding
+`.start` heartbeat before starting either publisher.
+
+```bash
+touch "$ESCROW/controls/$PHASE.start"
+```
+
+As soon as both fresh services respond, verify both tunnel identities
+and signal readiness on both machines. The key watcher must see ready
+within 180 s of start. Only the seat reply count restarts from zero.
+All metered calls since the previous drain must reconcile.
+
+```bash
+touch "$ESCROW/controls/$PHASE.ready"
+python3 "$W/attention_watch.py" "$ESCROW/attention.sqlite" | tee "$ESCROW/$PHASE.attention.log"
+```
+
+Require both status feeds checked, both seat counts reconciled from zero and
+continuous healthy polls. During startup the router caps already apply. Run
+step 2 below. For HOLD verify rendered `approve = false` on both with
+`(cd ansible && ansible reviewers -b -m command -a 'grep -Fx "approve = false" /etc/reviewer/config.toml')`.
+For CUT substitute `approve = true`.
+
+**After every HOLD, CUT and release converge**, require both hosts' canonical
+policy digests to equal the expected digest rendered from the exact deployed
+commit. Record the SHA and all three hashes. Bind both inputs in the ledger.
+
+- From a clean checkout of that inventory SHA independently render
+  `config.toml.j2` for each host with its own Ansible inventory and role
+  defaults. Compare each full render with that host's installed TOML after
+  parsing with Python `tomllib` and hashing sorted compact JSON. Check the
+  phase's `review.approve` boolean explicitly. Host names and seats differ.
+- Merge policy lives in the separate coordination repository. Pin the owner
+  commit selected by the reviewed configuration and extract its root
+  `policy.json` into escrow independently of both hosts. Verify the configured
+  coordination main still points there. For G pin the authorized enable commit
+  and require true in the filter below. As root on **each** host use the
+  pinned CLI with its own rendered config and running systemd credential paths.
+
+```bash
+set -euo pipefail
+/opt/reviewer/"${SHA:?}"/bin/reviewer policy gitea -c /etc/reviewer/config.toml |
+  jq -ecS 'select(.v == 2 and .automerge == false and .multipart_default == true
+                   and .multipart_strict_repos == ["cchifor/forge"])' | sha256sum
+# Workstation
+jq -cS . "$ESCROW/policy.json" | sha256sum
+```
+
+Require matching epoch, exact digest, **merges OFF through F** and successful fresh
+discovery on both hosts. A missing result or mismatch is an immediate abort.
+
+**F. Prove five controls, delivery and CUT (1, 4, 6, 11).** Run the three
+labelled controls in step 3 below. Add two distinct fresh controls.
+
+- For #39 pause both instances, open a labelled PR with only a third party's
+  private pending review, confirm the audit gap, then resume. Require a skip
+  with zero sends on that head, a persistent named #39 alert and verified
+  delivery of `ReviewerCandidateOrForgeError` to the on-call receiver. Record
+  receipt and resolution times. The aggregate warning has no PR labels.
+  The watcher reads `POST /api/v1/tools/reviewer_attention` with `{}` and
+  `GET /api/v1/status` because 0.3.0 omits `forge-error` from attention.
+  No Loki ruler is available. Have the author remove the draft, confirm the
+  gap closes, then require successful re-polling and the normal final pair.
+- Keep a separate clean, mergeable, green PR under `no-automerge`. Secure two
+  independent official approvals if needed. Prove it otherwise qualifies, and
+  verify the veto holds through the first enabled sweep.
+
+For **each** head compare actual coverage to an independent Git plan, including
+both rename sides, ordered parts and integration input on multipart work.
+Compare the concatenated strict payload with the raw Forge patch using
+`cmp "$RAW" "$REASSEMBLED"` and record both byte counts and hashes. Verify
+one final **per kind per head** with correct coverage/base/commit and HOLD
+comments, then two successful unchanged polls with no extra sends or model calls.
+Reconcile both histories, coordination and router usage. Any deviation aborts.
+
+For every incident check the journal, histories and successful recovery. Record
+the evidence per ID, retaining the same SQLite file across runs. Use
+`python3 "$W/attention_watch.py" "$ESCROW/attention.sqlite" --account "$ID" --note "$EVIDENCE"`.
+Exit 1 means outstanding rows, 2 means refusal or failed polling. Require
+`python3 "$W/attention_watch.py" "$ESCROW/attention.sqlite" --once` to exit 0
+before release. Keep monitoring and repeating the draft audit after cutover.
+
+Only after HOLD validation, with merges still frozen, pause both, drain all
+jobs and router calls, then on both run `touch "$ESCROW/controls/hold.drained"`.
+Require DRAINED hold.drained, then stopped heartbeats. Keep both caps armed.
+Preserve final counters, reconcile sends and close the attention poller
+after a clean poll. Stop both
+packaged services with the fleet off play below and verify containment.
+Record a separate owner CUT decision and reverify the pre-HOLD approvals,
+unchanged heads, green CI and scheduler suspension. Repeat E with the
+separately reviewed CUT revision, `PHASE=cut`,
+the original cumulative allowances and `pr_reviewer_review_approve: true`.
+Verify rendered true and policy false. Repeat F on **fresh controlled heads**,
+requiring official approvals for clean eligible finals and comments for findings.
+HOLD comments are never upgraded by this switch. Recheck all earlier IDs.
+
+**G. Release gates (4, 5, 10, 11).** Run `post=$(window_audit post "$pre")`,
+repeat the pending/gap query and reconcile every skip, changed head, final,
+approval, objection and possible send. Require healthy watchers, proven alert
+delivery and actual spend recorded per key (probes, requests, failures, retries,
+tokens, available costs and remaining budget) before owner sign-off. Cross-check
+router usage and trajectories. Unknown spend blocks release. Repeat step 4
+below immediately before enabling merges. The owner must explicitly accept
+or veto **each** prospective merge, including pending CI. Verify vetoes on all
+except one designated ready head outside ailab. Keep the green control and
+both inventory PRs labelled. Perform the following in order.
+
+1. **No inventory merge until the owner actually enables automerge** in
+   step 5. Record the enable commit and verify both readers see true. Release
+   only the designated head, observe one full sweep on both hosts and repeat
+   the audit. Keep ailab main pinned through this check.
+2. With owner release, pause and drain both reviewers. Recheck A and branch
+   protection. Release only the CUT veto and have the owner merge the
+   reviewed CUT PR at its recorded head. It includes HOLD. Close the HOLD PR
+   unmerged. Keep other writers excluded and the scheduler disabled.
+3. Verify the resulting **main tree** equals the deployed CUT tree. From
+   that clean main revision run a controlled converge on **both** hosts.
+
+   ```bash
+   git fetch origin main
+   RELEASE_SHA=$(git rev-parse --verify 'origin/main^{commit}')
+   deployed_tree=$(git rev-parse --verify "${CUT_SHA:?}^{tree}")
+   test "$(git rev-parse --verify "${RELEASE_SHA}^{tree}")" = "$deployed_tree"
+   test -z "$(git status --porcelain)"
+   git switch --detach "$RELEASE_SHA"
+   (cd ansible && ansible-playbook reviewers.yml -t reviewbot)
+   ```
+
+4. Require two successful recaps with **changed=0** on each. Any change,
+   failure, main movement or mismatch halts handoff. Keep convergence
+   suspended, contain and escalate to the owner. Repeat E's digest checks
+   with the enabled policy and confirm both remain paused. Fetch again and
+   verify main is still `RELEASE_SHA`. Only then re-enable
+   `ailab-fleet-converge` and confirm Ready. Check the revision and recaps
+   when it next runs.
+
+Keep both caps running through these checks. At owner-authorized handoff to
+normal operations verify both still paused and drained and both streams
+show `cut.ready`. The owner independently publishes the signed final CUT
+decision as `controls/owner/finish.authorized` on both mounts. Operators
+verify the signature, window and plan against the ledger. The scripts check
+file presence and order only. Wait for both `finish.authorized` heartbeats.
+On the key machine `touch "$ESCROW/controls/finish"`. Require final DRAINED
+and exit 0, then on the Prometheus machine `touch "$ESCROW/controls/finish"`.
+Require both status checks paused with empty jobs, FINAL on fresh
+post-drain router and restart scrapes and exit 0. Verify both backup
+deadmen and both supervisors rang their FINAL bells and exited 0.
+Record final deltas and reconcile spend before resuming. Keep the attention poller running.
+
+**Abort checklist (8).** Throughout A–G, stop on any one of these triggers.
+
+- [ ] any merge before the owner enables automerge;
+- [ ] a duplicate or unaccounted send;
+- [ ] either cap trips, either watcher is lost or stop coverage lapses;
+- [ ] an export mismatch or a blocked state that doesn't recover;
+- [ ] a policy digest mismatch;
+- [ ] a control off by one final;
+- [ ] strict Forge dropping bytes;
+- [ ] secret exposure;
+- [ ] failed archive verification;
+- [ ] overlapping writers;
+- [ ] unexpected approvals;
+- [ ] lost accounting;
+- [ ] insufficient recovery time.
+
+**H. Reverse inside the freeze (9).** On abort maintain or reinstate the merge
+freeze and scheduler suspension, stop progression and notify the abort
+authority. Leave the inventory PRs **unmerged** and restore legacy from
+`REINSTALL_SHA`. If inventory already landed in G, contain as an incident
+and require an owner-reviewed revert on main before handoff. For an emergency run
+`(cd ansible && ansible-playbook -i ../inventory/hosts.yml reviewers.yml -t reviewbot -e pr_reviewer_mode=off)`
+immediately under B's timed stop rule, including the authorized parallel
+key kill. Verify both publishers and timers stopped. Treat revoked keys
+as unusable. Require owner-controlled replacement, provisioning checks
+and separately approved recovery monitoring before any replay.
+Preserve both logs and all spend since freeze. Before replay, reconcile any
+lost coverage and require owner-approved remaining rollback capacity and
+working monitoring. Never clear a trip by rebaselining. Follow “Rollback before
+removal or reinstall afterwards” below, preserving evidence and restoring
+legacy frozen with merges disabled. Account for all sends and authorized
+dismissals. **Before clearing either legacy flag**, apply and verify
+`no-automerge` on every packaged-exposed head or record explicit owner
+acceptance per full head. Include moved or closed PRs in the disposition.
+Markers survive dismissal and legacy credits them. A veto does not prevent
+review work. Reserve capacity and spend for Forge repeats. Run
+`restored=$(window_audit restored "$pre")` and reconcile against the exposure
+ledger before unfreezing legacy review. Still inside the merge freeze, audit
+again with `window_audit replay "$restored"` after two successful legacy sweeps.
+Recheck drafts, both queues and histories, approvals, objections, vetoes,
+expected Forge replay only, zero merges and actual cost. No release on a gap.
+Keep scheduled convergence disabled until main's rendered state equals the
+restored legacy state on **both** hosts. Compare the effective role, units,
+config and merge settings from clean main without overrides against both
+hosts. A staged pin or temporary rollback overrides alone do not prove this.
+Land a separate reviewed legacy correction if needed, verify the match and
+record evidence before enabling the scheduler and checking Ready.
+The owner separately authorizes lifting the freeze and resuming legacy merges.
 
 #### Freeze, drain and archive
 
@@ -1146,8 +1654,15 @@ before enabling merges.
    done < "${ESCROW:?}/${host:?}/timers"
    ```
 
-   Require every timer inactive and disabled. Recheck the drain, then from
-   `ansible/` run `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off`
+   Require every timer inactive and disabled. In C wait for a fresh legacy
+   metrics publication on each host after drain, with every reply reconciled
+   to its legacy journal on the Prometheus machine. On both machines
+   `touch "$ESCROW/controls/legacy.drained"`. Require the Prometheus
+   `legacy.drained` heartbeat and the key watcher's DRAINED legacy.drained
+   followed by stopped heartbeats. From here through D
+   and between HOLD and CUT, any new request before the next start marker
+   trips. Both cumulative caps stay armed. Recheck the drain, then from
+   `ansible/` run `ansible-playbook -i ../inventory/hosts.yml reviewers.yml -t reviewbot -e pr_reviewer_mode=off`
    in one batch. Verify both units disabled and inactive with PID 0 on each host,
    ports 8477 and 8478 quiet and no restart timers. **After both bots stop**,
    have the org owner deactivate legacy org hooks 38 and 39 and verify both
@@ -1281,21 +1796,48 @@ Use the release's `docs/operations.md` export and recovery rules.
 
 1. For polling, leave the legacy hooks inactive and create no new hooks.
    For webhook intake only, have the org owner activate the two packaged
-   hooks and verify their URLs and four events. Immediately before merging
-   the cutover inventory PR, read `REINSTALL_SHA` from escrow and compare it
-   with the change record.
-   Run `git fetch origin main` in ailab and require
-   `test "$(git rev-parse origin/main)" = "${REINSTALL_SHA:?}"`.
-   Merge the inventory with `pr_reviewer_mode: packaged`,
-   `pr_reviewer_reserved_repos: []` and `pr_reviewer_legacy_removed: false`
-   for both hosts. For the polling window include
-   `pr_reviewer_packaged_intake: poll`. Set `CHECKED_IN_MODE` in
-   `scripts/tests/test_reviewbot.py` to `"packaged"` in the same inventory
-   commit. Leave the legacy chunk list
-   intact for rollback. Fetch main again, check out the reviewed merge commit
-   and require `test "$(git rev-parse HEAD^1)" = "${REINSTALL_SHA:?}"`.
-   If main moved before merge or the first parent differs, abort activation,
-   keep both hosts stopped and reconcile with the owner. Never repin in place.
+   hooks and verify their URLs and four events. Keep the merge freeze intact.
+   With scheduled convergence suspended, deploy only the owner-approved
+   immutable inventory revisions locally. Read `REINSTALL_SHA` from escrow,
+   compare it with the change record and set `HOLD_SHA` and `CUT_SHA` to the
+   full current PR head SHAs. Independently copy `LEDGER_HOLD_SHA` and
+   `LEDGER_CUT_SHA` from the step A ledger entries for the PR heads both bots
+   approved. Require an exact match for each head before entering HOLD.
+   From the repository root, check that HOLD changes exactly the two files
+   listed below, then inspect the full diff.
+
+   ```bash
+   set -euo pipefail
+   git fetch origin main
+   test "$(git rev-parse origin/main)" = "${REINSTALL_SHA:?}"
+   test "${HOLD_SHA:?}" = "${LEDGER_HOLD_SHA:?}"
+   test "${CUT_SHA:?}" = "${LEDGER_CUT_SHA:?}"
+   test "$(git rev-parse "${HOLD_SHA}^1")" = "$REINSTALL_SHA"
+   test -z "$(git status --porcelain)"
+   hold_paths=$(git diff --name-only "$REINSTALL_SHA" "$HOLD_SHA")
+   test "$hold_paths" = "$(printf '%s\n' ansible/group_vars/reviewers.yml scripts/tests/test_reviewbot.py)"
+   git diff "$REINSTALL_SHA" "$HOLD_SHA"
+   ```
+
+   Require `pr_reviewer_mode: packaged`, `pr_reviewer_reserved_repos: []`,
+   `pr_reviewer_legacy_removed: false`, `pr_reviewer_review_approve: false`
+   and `pr_reviewer_packaged_intake: poll` for both hosts. Set `CHECKED_IN_MODE`
+   in `scripts/tests/test_reviewbot.py` to `"packaged"` in the same inventory
+   commit. Leave the legacy chunk list intact. After verifying the diff,
+   run `git switch --detach "$HOLD_SHA"`.
+
+   For CUT only after F authorizes the transition, repeat the clean tree and
+   unchanged main checks. Recheck the PR heads against the step A ledger
+   and verify the full CUT diff changes only the approval switch to true.
+
+   ```bash
+   test "${HOLD_SHA:?}" = "${LEDGER_HOLD_SHA:?}"
+   test "${CUT_SHA:?}" = "${LEDGER_CUT_SHA:?}"
+   test "$(git rev-parse "${CUT_SHA}^1")" = "$HOLD_SHA"
+   git diff "$HOLD_SHA" "$CUT_SHA"
+   ```
+
+   Run `git switch --detach "$CUT_SHA"`. Abort on any discrepancy. Never repin in place.
    From the reviewed revision in `ansible/` run
    `ansible-playbook reviewers.yml -t reviewbot` without limits or serial batches.
    Require two successful recaps, legacy stopped and disabled, packaged enabled
@@ -1376,7 +1918,8 @@ Use the release's `docs/operations.md` export and recovery rules.
    the epoch and all other policy fields. Verify both readers see the new digest.
    Confirm the first merge at the audited full head, the labelled control still
    open after a successful sweep, and no unexpected merge. On any failure restore
-   false immediately and follow rollback below.
+   false immediately and follow H. Return to G for the inventory merge,
+   tree comparison and unchanged two-host converge before scheduler release.
 
 #### Optional removal as a separate step after validation
 
@@ -1384,7 +1927,7 @@ Use the release's `docs/operations.md` export and recovery rules.
 Removal is never automatic. After the audit, first merge and held control pass,
 obtain a separate owner decision. If deferring, leave both legacy units and
 timers stopped and disabled, old hooks inactive and escrow intact. Complete the
-scheduler checks below. For later removal suspend convergence again, freeze
+scheduler checks in G. For later removal suspend convergence again, freeze
 changes, recheck validation and confirm the escrow and reinstall revision.
 
 For explicit removal, keep the scheduler suspended. Re-verify both workstation
@@ -1459,7 +2002,8 @@ values for repeat converges. Verify `/var/lib/reviewbot-removing.sha256` is gone
    markers or substitute fresh local digests. For rollback use the reinstall
    procedure below.
 
-**Close the window whether removal ran or was deferred.** Recheck packaged
+**Close the separate removal window.** If deferred, use G for handoff.
+After removal recheck packaged
 reviews, both OpenBao agents, hooks, alerts and reviewer-2's publisher.
 Verify a repeat converge and that main matches the validated inventory.
 Release the freeze, re-enable `ailab-fleet-converge` with the command above,
@@ -1471,7 +2015,7 @@ Freeze again, keep scheduled convergence suspended, have the owner set
 `automerge=false`, disable packaged hooks if used and pause both instances. Drain
 calls and inspect actual reviews and merges. If control is lost, stop both
 immediately and treat interrupted sends as uncertain.
-Run `ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off` on
+Run `ansible-playbook -i ../inventory/hosts.yml reviewers.yml -t reviewbot -e pr_reviewer_mode=off` on
 the whole fleet and verify both services stopped and disabled everywhere.
 Verify the metrics timer, its service and `reviewer.prom` are gone on both hosts.
 This emergency stop works even with `pr_reviewer_legacy_removed: true`.
@@ -1533,13 +2077,15 @@ ansible-playbook reviewers.yml -t reviewbot \
 
 Verify both recaps, legacy code, config, unit, firewall, flags, ownership and
 startup recovery. Confirm only legacy is active and inspect both queues.
-Persist the same legacy settings and disabled merges in reviewed main inventory.
+Prepare the same legacy settings and disabled merges for reviewed main inventory.
+Complete step H's per-head veto or owner acceptance and frozen audit first.
 Only after reconciliation, restore each host's timer enablement from its
 `timers.before` record. Enable only previously enabled units and start only
 previously active timers. Check for catch-up runs and verify both states.
 Clear only the window's flags together. Verify signed delivery, successful sweeps,
 Forge handling and no duplicate reviews before the owner restores legacy merges.
-Resume scheduled convergence only with the verified rollback inventory on main.
+Follow H for the main-to-legacy comparison and scheduler release. Keep any
+unmerged cutover inventory out of main.
 
 ### Seats: the codex persona holds several subscriptions
 

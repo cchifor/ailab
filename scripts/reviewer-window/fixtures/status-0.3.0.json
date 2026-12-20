@@ -1,0 +1,28 @@
+{
+  "instance": "reviewer-1",
+  "paused": false,
+  "jobs": [],
+  "seats": [{"name": "router", "reviews": 1}],
+  "candidates": [
+    {
+      "repo": "cchifor/ailab", "number": 41,
+      "head": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+      "state": "new", "detail": ""
+    },
+    {
+      "repo": "cchifor/ailab", "number": 42,
+      "head": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+      "state": "done", "detail": ""
+    },
+    {
+      "repo": "cchifor/ailab", "number": 43,
+      "head": "cccccccccccccccccccccccccccccccccccccccc",
+      "state": "queued", "detail": ""
+    },
+    {
+      "repo": "cchifor/ailab", "number": 44,
+      "head": "dddddddddddddddddddddddddddddddddddddddd",
+      "state": "forge-error", "detail": "missing reviews page"
+    }
+  ]
+}
