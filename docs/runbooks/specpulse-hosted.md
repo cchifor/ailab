@@ -1111,6 +1111,10 @@ The hosted app and the standalone specpulse.chifor.me (`docs/runbooks/specpulse.
   workspace restored from before the roll.
 - **Check after the roll:** 2/2 Ready, 0 restarts, `/login` 200 from the LAN, and each workspace's `schema_migrations`
   ends at the build's last migration after its next open.
+  - Since 2026-12-20, the pod must STAY 2/2 Ready for at least 2 minutes, with `provision`'s restart count still 0.
+    `provision` has no probe: it is Ready as soon as it starts, and a startup failure shows only as a restart seconds
+    later ("Incident 2026-12-20").
+  - The in-pod data checks on `web` cannot see that failure.
 
 2026-12-14: moved from `1a3ff73e` (specpulse `00da414`, migrations to 0020) to `d1c8efb8` (`365ede0`, to 0022). That is
 the standalone's build, so its data can be cloned into the kartra.com workspace without a schema change.
@@ -1179,6 +1183,16 @@ publish run 199860). That is the standalone's build since its roll at 16:23Z the
   schedule is off (paused 2026-12-18), so nothing changes for it.
 - The restore point is taken before the merge, as above: `/data/.pre-roll-20261220-73d75774`, ending at
   `0028_model_accounts`. Going back to `cfe62ea9` needs the workspace restored from it.
+- The roll was the app's first start since the Keycloak 26.8.3 upgrade that afternoon. `provision` could not start,
+  and the site returned 503 from 17:39:44Z to 17:56Z. The image was not the cause. See "Incident 2026-12-20" under
+  "Keycloak administration".
+- The in-pod data checks on `web` at 17:45Z passed, during the outage, so they cannot see it:
+  - the workspace on 0030 (both migrations applied at 17:40:21Z), integrity ok;
+  - 29 runs, with the Quality tables empty and `page_access` `quality` off;
+  - `github_token` readable;
+  - `probe router: passed`.
+- The readiness checks found the outage: `provision` had 6 restarts by 17:45:49Z, and `/login` returned 503 on the
+  LAN and publicly.
 
 ## The kartra.com workspace: analyses with the standalone's keys
 
@@ -1892,10 +1906,18 @@ right cluster.
    SQLite checks (integrity, foreign keys, counts, the registry's expected workspaces, ticket invalidation: every pending
    sign-in and install ticket is dead after a restore) and the PostgreSQL counts and required Keycloak facts (including the
    enabled `google` broker with the `google` provider), as the application role. Gate: all PASS.
+   - Since 2026-12-20 this step also records one more fact: whether master's `kc-admin-api` client scope is a default
+     scope of `sp-provision`. Check it by hand with the query in "Incident 2026-12-20" under "Keycloak administration";
+     the drill's tooling does not check it yet.
+   - A dump taken before 2026-12-20 17:55:05Z gives 0. That is expected, and it does not fail this gate: step 9
+     applies the link, once Keycloak runs on the restored database.
 8. Matched configuration. The three SOPS Secrets at the manifest's commits and blobs must be what the cluster holds
    (`sops decrypt` both and compare the fields, never printing them). If Git has moved on, restore the recorded versions by
    a reviewed commit first; none is regenerated.
-9. Resume in order, by commit: Keycloak (wait Ready), then the app (2/2 Ready). Gate: the `app-health` verdict and the
+9. Resume in order, by commit: Keycloak (wait Ready), then the app (2/2 Ready). If step 7 found the `kc-admin-api`
+   link missing, apply it between the two: Keycloak must be Ready first, then the link, then the check must return 1.
+   The procedure is in "Incident 2026-12-20" under "Keycloak administration". Without the link, the app's `provision`
+   crash-loops and the site returns 503. Gate: the `app-health` verdict and the
    post-resume checks of "Maintenance scale-down". Only then re-open ingress.
 
 **Acceptance for a backup run (each stage leaves one non-sensitive evidence line, keyed by stamp and manifest digest):**
@@ -2035,6 +2057,109 @@ one is replaced.
 4. Use `tmp-admin` with kcadm in the pod (above), and only there: there is no console. When the task is done, delete it
    (`delete users/<id> -r master` from the same session, as itself, last). The next task runs this recovery again.
    An account that stays around is the one thing the boundary above does not cover. Not yet proven live.
+
+### Incident 2026-12-20: provision could not start after the Keycloak 26.8.3 upgrade (17:39Z to 17:56Z)
+
+**What users saw:** specpulse.ai returned 503 on every page, on the LAN and publicly, from 17:39:44Z to 17:56Z.
+
+**Timeline (UTC):**
+- 15:29: Keycloak moved to 26.8.3 (#2359, Renovate). The `identity` pod restarted at 15:30:07.
+  - The app pod did not restart. Its `provision` process had run since 2026-12-19 and did not have to start again.
+  - The registry (`/control/identity.db`), read at about 18:00Z, shows no sign-up affected while the fault was latent. All
+    11 members are `ready`, none waits for a retry, and no customer or ticket row is dated after 15:25Z.
+  - Loki has no lines from that pod at all, so it is not evidence either way: the hosted web logs nothing by design.
+- 17:39:44: the image release (#2548, `cfe62ea9` to `73d75774`; see "Updating the image") stopped the old pod. The
+  new pod started at 17:40:14.
+  - The new pod's `web` passed every post-roll data check.
+  - Its `provision` exited 1 at every start: `Hosted service unavailable HTTPStatusError`, 7 times by 17:45:49.
+    Then came `CrashLoopBackOff`.
+  - A pod is Ready only when both containers are, so the Service had no endpoint and the edge returned 503.
+- 17:55:05: the fix below. Both pods were then restarted.
+- 17:56: the pod was 2/2 Ready with no `provision` restart. `/` redirected to `/login`, which returned 200. Keycloak's
+  discovery document returned 200.
+
+**Cause:** Keycloak 26.8.2 and later check the audience on the admin REST API. A token must carry the `kc-admin-api`
+client scope.
+- The upgrade added that scope only to master's `admin-cli` and `security-admin-console`.
+- So master's `sp-provision` still got a token (200 from `/realms/master/protocol/openid-connect/token`). Every
+  `/admin/realms` call made with that token then returned 401.
+- `provision` authenticates and configures the broker before its retry loop starts. So the 401 came at startup and
+  ended the process, instead of the loop deferring it.
+- Two checks ruled out the image (it changed with the release):
+  - `src/specpulse/hosted` is identical in both builds;
+  - from the new image (httpx 0.29.0), a token request in `provision`'s own form, for a client that does not exist,
+    got Keycloak's normal 401 `invalid_client`, so httpx sends the form correctly.
+
+**Fix (live, 17:55:05Z):** master's `kc-admin-api` client scope was linked to `sp-provision` as a DEFAULT scope.
+- The operator session made the link as one `client_scope_client` row in the identity database. There was no
+  administrator to go through the admin API.
+- Keycloak and the app pod were then restarted, so that Keycloak's cache reads the row.
+- The operator's record has the exact command. "Fallback: the row" below writes the same row.
+
+**The durable fix** is going into SpecPulse's `install()`, in another session's change, not yet released when this
+was written.
+- `install()` runs once, against an empty database. A restored dump already holds `sp-provision`, so the restore step
+  below stays necessary unless that release also repairs an existing client.
+- Retire the step only when the release notes say the release repairs an existing client.
+
+**The check.** It is read-only, on the CNPG primary over its local socket, like the pre-retirement check. It must
+print 1. It printed 1 live at 18:02Z:
+
+```sh
+P=$(K get cluster sp-identity-pg -o jsonpath='{.status.currentPrimary}')
+K exec "$P" -c postgres -- psql -U postgres -d identity -tAc "
+  SELECT count(*) FROM client_scope_client l
+  JOIN client c ON c.id = l.client_id JOIN client_scope s ON s.id = l.scope_id
+  JOIN realm r ON r.id = c.realm_id AND r.id = s.realm_id
+  WHERE r.name = 'master' AND c.client_id = 'sp-provision' AND s.name = 'kc-admin-api' AND l.default_scope"
+```
+
+**Applying the link, and undoing it: the admin API** (preferred; it keeps Keycloak's caches right). Not yet proven live.
+- There is no administrator after install, so first run "Administrator recovery" above for `tmp-admin`.
+- Then, in the kcadm session in the pod. `-n` skips kcadm's GET-and-merge: this endpoint takes only PUT and DELETE.
+
+  ```sh
+  CID=$(/opt/keycloak/bin/kcadm.sh get clients -r master -q clientId=sp-provision --fields id --format csv --noquotes --config "$C")
+  SID=$(/opt/keycloak/bin/kcadm.sh get client-scopes -r master --fields id,name --format csv --noquotes --config "$C" | awk -F, '$2=="kc-admin-api"{print $1}')
+  /opt/keycloak/bin/kcadm.sh update "clients/$CID/default-client-scopes/$SID" -r master -n --config "$C"    # link
+  # undo: /opt/keycloak/bin/kcadm.sh delete "clients/$CID/default-client-scopes/$SID" -r master --config "$C"
+  ```
+
+- Then run the check above (it must print 1), and restart the app pod.
+- Delete `tmp-admin` afterwards, as the recovery says.
+
+**Fallback: the row** (the state the live fix produced). Use it when the admin path is not available, as at 17:55Z.
+1. On the CNPG primary:
+
+   ```sh
+   K exec "$P" -c postgres -- psql -U postgres -d identity -v ON_ERROR_STOP=1 -tAc "
+     INSERT INTO client_scope_client (client_id, scope_id, default_scope)
+     SELECT c.id, s.id, true FROM client c JOIN realm r ON r.id = c.realm_id
+     JOIN client_scope s ON s.realm_id = r.id
+     WHERE r.name = 'master' AND c.client_id = 'sp-provision' AND s.name = 'kc-admin-api'"
+   ```
+
+2. It must report `INSERT 0 1`. A primary-key error means the link already exists.
+3. Restart Keycloak (`K rollout restart deploy/identity`, wait Ready), so its cache reads the row.
+4. Run the check above: it must print 1.
+5. Restart the app pod.
+
+To undo it, `DELETE` the same row, then restart Keycloak and the app the same way.
+
+**Restoring the identity database:** a dump taken before 2026-12-20 17:55:05Z does not hold the link.
+- A dump from before the 15:29Z upgrade does not even hold the `kc-admin-api` scope: Keycloak 26.8.x creates it when
+  it first starts on that database and migrates it.
+- So the order is: Keycloak Ready on the restored database, then the link, then the check prints 1, then the app.
+- Skipping the link makes `provision` crash-loop and the site return 503, exactly as above.
+- Phase 2.5 steps 7 and 9 say where this fits. The check is manual until the drill's tooling checks it too.
+
+**Lessons:**
+- A Keycloak upgrade is not verified until `provision` has started against it. Restart the app pod after every
+  Keycloak image change, in the same window. Then check that the pod STAYS 2/2 Ready for at least 2 minutes, with
+  `provision`'s restart count unchanged: with no probe, `provision` is Ready as soon as it starts, and it fails seconds
+  later. A long-running `provision` hides a startup failure until the next unrelated roll.
+- `provision` has no probe, but a crash still takes the whole pod out of the Service. A Keycloak-side fault becomes a
+  site outage at the app's next start.
 
 ## Monitoring: stalled provisioning
 
