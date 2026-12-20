@@ -785,9 +785,11 @@ checksum mismatch fails the play and leaves any previous wheel untouched.
 an account that can read the repository; the helper sends the same token header and User-Agent as that
 working download. The most likely cause is that the reviewer bots cannot read the private
 `cchifor/reviewer`: they are in neither cchifor team, and neither has reviewed a pull request there. That
-is inferred, not confirmed: a direct collaborator grant, a missing token scope or a PAT of another
-identity would also explain it. To confirm, with the packaged token on the host, `GET /api/v1/user`
-must name the expected bot while `GET /api/v1/repos/cchifor/reviewer` returns 404. Until the owner
+is inferred, not confirmed: the bots could still hold a direct collaborator grant, in which case the
+cause is elsewhere, such as a missing token scope or a PAT of another identity. To confirm, with the
+packaged token on the host: `GET /api/v1/user` must name the expected bot while
+`GET /api/v1/repos/cchifor/reviewer` returns 404 (no read access). If `GET /api/v1/user` itself fails,
+or names another account, the token's scope or identity is the problem, not the repository grant. Until the owner
 grants each reviewer bot read access and a cold-cache download is verified, pre-seed the wheel on both
 hosts before every converge that changes the pin, including a rollback, and after anything that clears
 `/opt/reviewer` (recipe below). Reviewbot keeps its SOPS files under `/etc/reviewbot` throughout
@@ -1146,8 +1148,9 @@ upgrade, or its rollback, is verified.
    version: that is a failed check, never a reason to resume it.
 6. On any failed check, pause the affected instances again through the API (`reviewer_pause`; the
    restart cleared it) and roll back (below). Otherwise confirm healthy sweeps and that
-   `reviewer_status` reports `paused: false` on both; resume through the API only an instance that
-   passed step 5 and still reports `paused: true`.
+   `reviewer_status` reports `paused: false` on both. Every instance that passed step 5 was
+   restarted, which cleared its pause; one that reports `paused: true` was paused again by hand
+   after the restart, and only that one is resumed through the API.
 7. Re-enable `ailab-fleet-converge` and confirm `Status: Ready`, after step 6 or after a verified
    rollback, and before the next scheduled window.
 
