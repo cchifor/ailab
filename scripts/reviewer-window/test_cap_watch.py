@@ -59,6 +59,49 @@ class CapTest(unittest.TestCase):
     def guard(self, requests=5, tokens=50000):
         return cap.Guard("reviewer-1", PLAN["reviewer-1"], requests, tokens, NOW + 3600, False)
 
+    def test_completion_between_journal_and_usage(self):
+        guard = self.guard()
+        self.advance(3)
+        sequence = []
+
+        def journal(*args):
+            sequence.append("journal")
+            return self.rows(*args)
+
+        def usage(key):
+            sequence.append("usage")
+            if not self.calls:
+                self.calls.append("claude")
+            return self.sample(key)
+
+        self.http.side_effect = journal
+        self.usage.side_effect = usage
+        self.assertFalse(guard.poll("hold.ready"))
+        self.assertEqual(sequence, ["journal", "usage", "journal", "usage", "journal"])
+        self.assertEqual(guard.previous.completed, END.completed)
+
+    def test_persistent_mismatch_and_retry_deadline(self):
+        for slow, reason in [(False, "journal mismatch"), (True, "MONITORING GAP")]:
+            with self.subTest(slow=slow):
+                self.calls.clear()
+                self.clock.return_value = 0
+                self.usage.side_effect = self.sample
+                guard = self.guard()
+                self.advance(3)
+                self.calls.append("claude")
+                reads = []
+
+                def frozen(key):
+                    if slow and reads:
+                        self.advance(7)
+                    reads.append(key)
+                    return replace(START, since=END.since)
+
+                self.usage.side_effect = frozen
+                with self.assertRaisesRegex(cap.Trip, reason):
+                    cap.bounded(guard.key, cap.MAX_GAP_SECONDS, lambda: guard.poll("legacy"))
+                self.assertEqual(len(reads), 2)
+
     def test_watch_all_phases_one_baseline_and_final_status(self):
         self.assertEqual(self.run_watch(), 0)
         self.assertEqual(self.output.getvalue().count("baseline"), 2)
@@ -214,7 +257,7 @@ class CapTest(unittest.TestCase):
                        replace(END, input=START.input - 1, output=START.output + 121),
                        replace(END, unknown=1), START]:
             self.calls.clear()
-            self.usage.side_effect = [START, sample]
+            self.usage.side_effect = [START, sample, sample]
             guard = self.guard()
             self.calls.append("claude")
             with self.subTest(sample=sample), self.assertRaisesRegex(cap.Trip, "STALE-COUNTER"):

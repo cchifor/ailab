@@ -142,6 +142,25 @@ class Guard:
         if sample.first is not None and sample.first + DAYS * 86400000 <= (self.end + MARGIN) * 1000:
             raise Trip(f"{self.key} rolling expiry before window end plus margin")
 
+    def read_usage(self, old):
+        current = usage(self.key)
+        self.expiry(current)
+        # Re-reads can share a millisecond, but must advance from the last poll.
+        if (current.since <= self.previous.since or current.since < old.since
+                or (old.first is not None and current.first != old.first)
+                or current.requests < old.requests or current.input < old.input or current.output < old.output
+                or current.completed < old.completed or current.unknown != old.unknown):
+            raise Trip(f"STALE-COUNTER {self.key} reset or expiry")
+        return current
+
+    def matches(self, current):
+        calls = self.journal.calls
+        base = self.initial
+        return (current.requests - base.requests == len(calls) + len(self.journal.open)
+                and current.opened == len(self.journal.open) and current.completed - base.completed == len(calls)
+                and current.input - base.input == sum(c.input for c in calls.values())
+                and current.output - base.output == sum(c.output for c in calls.values()))
+
     def poll(self, phase):
         draining = phase in ("legacy.drained", "hold.drained", "finish")
         observed = None
@@ -150,23 +169,20 @@ class Guard:
         elif phase in ("hold.ready", "hold.drained", "cut.ready", "finish.authorized", "finish"):
             observed = replies(self.host, draining)
         self.journal.poll()
-        current = usage(self.key)
-        self.expiry(current)
-        old, base = self.previous, self.initial
+        current = self.read_usage(self.previous)
+        if not self.matches(current):
+            # A request may have opened or completed between the two reads.
+            # Bracket one retry inside the same bounded poll for both hosts.
+            self.journal.poll()
+            current = self.read_usage(current)
+            self.journal.poll()
+            if not self.matches(current):
+                raise Trip(f"STALE-COUNTER {self.key} journal mismatch")
         calls = self.journal.calls
-        inp = sum(c.input for c in calls.values())
-        out = sum(c.output for c in calls.values())
         print(self.key, json.dumps(asdict(current)), "reviews", observed, "journal delta",
               {k: sum(getattr(c, k) for c in calls.values())
                for k in ("input", "output", "cached_input", "cache_write", "reasoning")}, flush=True)
-        if (current.since <= old.since or (old.first is not None and current.first != old.first)
-                or current.requests < old.requests or current.input < old.input or current.output < old.output
-                or current.completed < old.completed or current.unknown != old.unknown
-                or current.requests - base.requests != len(calls) + len(self.journal.open)
-                or current.opened != len(self.journal.open) or current.completed - base.completed != len(calls)
-                or current.input - base.input != inp or current.output - base.output != out):
-            raise Trip(f"STALE-COUNTER {self.key} reset, expiry or journal mismatch")
-        if phase == "stopped" and current.requests != old.requests:
+        if phase == "stopped" and current.requests != self.previous.requests:
             raise Trip("activity between phases")
         if observed is not None:
             # Status was read first. A completion can lead its reply by one
