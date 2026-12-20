@@ -15,7 +15,8 @@ from test_cap_journal import PLAN, row
 
 KEYS = ["key_a", "key_b"]
 NOW = 1797618211
-START = cap.Sample(1, 6907, 1210, 1, 0, 0, 1797618138452, 1797618138452, (NOW - 30 * 86400) * 1000)
+START = cap.Sample(1, 6907, 1210, 1, 0, 0, 1797618138452, 1797618138452, NOW * 1000 - cap.USAGE_MS,
+                   1797618000000)
 END = replace(START, requests=2, input=7007, output=1230, completed=2, last=1797618201000, since=START.since + 1)
 
 
@@ -58,7 +59,7 @@ class CapTest(unittest.TestCase):
             return cap.main()
 
     def guard(self, requests=5, tokens=50000):
-        return cap.Guard("reviewer-1", PLAN["reviewer-1"], requests, tokens, NOW + 3600, False)
+        return cap.Guard("reviewer-1", PLAN["reviewer-1"], requests, tokens, False)
 
     def test_dead_tee_rings_on_stderr(self):
         with patch("sys.stdout", new=Mock()) as out, patch("sys.stderr", new=io.StringIO()) as err:
@@ -136,14 +137,31 @@ class CapTest(unittest.TestCase):
         self.assertEqual(self.run_watch(), 2)
         self.assertIn("still active", self.output.getvalue())
 
-    def test_wrong_binding_and_expiry(self):
+    def test_wrong_binding(self):
         self.assertEqual(self.run_watch(KEYS[::-1]), 2)
         self.usage.assert_not_called()
-        first = (NOW + 3600 + cap.MARGIN - 30 * 86400) * 1000
+
+    def test_journal_after_baseline_refuses_to_arm(self):
         self.usage.side_effect = None
-        self.usage.return_value = replace(START, first=first)
+        self.usage.return_value = replace(START, journal_since=NOW * 1000 + 1)
         self.assertEqual(self.run_watch(), 2)
-        self.assertIn("rolling expiry", self.output.getvalue())
+        self.assertIn("journalSince past baseline", self.output.getvalue())
+        self.assertNotIn("ARMED", self.output.getvalue())
+
+    def test_journal_advances_past_original_baseline_with_flat_totals(self):
+        guard = self.guard()
+        self.usage.side_effect = [
+            replace(START, since=START.since + 3000, journal_since=NOW * 1000),
+            replace(START, since=START.since + 6000, journal_since=NOW * 1000 + 1),
+        ]
+        self.assertFalse(guard.poll("legacy"))
+        with self.assertRaisesRegex(cap.Trip, "journalSince past baseline"):
+            guard.poll("legacy")
+
+    def test_old_first_request_does_not_prevent_arming(self):
+        self.usage.side_effect = None
+        self.usage.return_value = replace(START, first=START.since + 1)
+        self.guard()
 
     def test_late_ready_and_skipped_or_removed_marker(self):
         self.markers.side_effect = [0, 1, 2, 3]
@@ -309,7 +327,8 @@ class CapTest(unittest.TestCase):
 
 class ContractTest(unittest.TestCase):
     def test_usage_contract(self):
-        usage = {"since": START.since, "firstAt": START.first, "lastAt": START.last, "requests": 1,
+        usage = {"since": START.since, "journalSince": START.journal_since,
+                 "firstAt": START.first, "lastAt": START.last, "requests": 1,
                  "completed": 1, "open": 0, "inputTokens": 6907, "outputTokens": 1210, "usageUnknown": 0,
                  "unattributed": 0, "unattributable": 0, "routes": [{"requests": 1, "tokens": 8117}]}
         body = {"days": 30, "key": {"id": KEYS[0]}, "usage": usage}
@@ -323,6 +342,21 @@ class ContractTest(unittest.TestCase):
             del usage["routes"]
             with self.assertRaises(KeyError):
                 cap.usage(KEYS[0])
+
+    def test_zero_request_key_with_null_first_at_arms_and_polls(self):
+        usage = {"since": START.since, "journalSince": NOW * 1000, "firstAt": None, "lastAt": None,
+                 "requests": 0, "completed": 0, "open": 0, "inputTokens": 0, "outputTokens": 0,
+                 "usageUnknown": 0, "unattributed": 0, "unattributable": 0, "routes": []}
+        body = {"days": 30, "key": {"id": KEYS[0]}, "usage": usage}
+        with patch.object(cap.time, "time", return_value=NOW), patch.object(cap, "request", return_value=(body, {})), \
+                patch("cap_journal.request", return_value=([], {})):
+            guard = cap.Guard("reviewer-1", PLAN["reviewer-1"], 1, 1, True)
+            usage["since"] += 3000
+            self.assertFalse(guard.poll("proof"))
+            for invalid in [None, True, -1, "0"]:
+                usage["journalSince"] = invalid
+                with self.subTest(invalid=invalid), self.assertRaises(cap.Trip):
+                    cap.usage(KEYS[0])
 
     def test_legacy_forward(self):
         response = Mock(status=200)

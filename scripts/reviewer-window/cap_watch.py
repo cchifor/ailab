@@ -20,7 +20,7 @@ DAYS = 30
 POLL_SECONDS = 3
 MAX_GAP_SECONDS = 3 * POLL_SECONDS
 STARTUP_SECONDS = 180
-MARGIN = 300
+USAGE_MS = DAYS * 86400000
 
 
 def clock():
@@ -40,6 +40,7 @@ class Sample:
     first: int | None
     last: int | None
     since: int
+    journal_since: int
 
     @property
     def tokens(self):
@@ -60,11 +61,12 @@ def usage(key):
             or sum(count(r["requests"]) for r in routes) != calls
             or sum(count(r["tokens"]) for r in routes) != inp + out
             or completed + opened > calls or count(u["unattributed"]) or count(u["unattributable"])
-            or (calls and not since <= count(first) <= count(last) <= since + DAYS * 86400000)
+            or (calls and not since <= count(first) <= count(last) <= since + USAGE_MS)
             or (not calls and (first is not None or last is not None))
-            or abs(since + DAYS * 86400000 - time.time() * 1000) > 30000):
+            or abs(since + USAGE_MS - time.time() * 1000) > 30000):
         raise Trip(f"STALE-COUNTER {key} incomplete, inconsistent or old usage")
-    return Sample(calls, inp, out, completed, opened, count(u["usageUnknown"]), first, last, since)
+    return Sample(calls, inp, out, completed, opened, count(u["usageUnknown"]), first, last, since,
+                  count(u["journalSince"]))
 
 
 def legacy(host):
@@ -125,27 +127,28 @@ def bounded(key, deadline, read):
 
 
 class Guard:
-    def __init__(self, host, binding, requests, tokens, end, testing):
+    def __init__(self, host, binding, requests, tokens, testing):
         self.host = host
         self.key = binding["key"]
         self.journal = Journal(host, binding)
         self.initial = self.previous = usage(self.key)
         if self.initial.opened or (self.initial.requests and self.journal.start != self.initial.last):
             raise Trip(f"{self.key} busy or mismatched journal baseline")
-        self.end = end
-        self.expiry(self.initial)
+        # Use the router's fixed baseline instant, not the advancing query start.
+        self.baseline_ms = self.initial.since + USAGE_MS
+        self.check_coverage(self.initial)
         self.limits = {"requests": self.initial.requests + requests, "tokens": self.initial.tokens + tokens}
         self.base_reviews = self.reviews = 0 if testing else legacy(host)
         self.base_calls = 0
-        print(host, self.key, "baseline", asdict(self.initial), "trip at", self.limits, flush=True)
+        print(host, self.key, "baseline", self.baseline_ms, asdict(self.initial), "trip at", self.limits, flush=True)
 
-    def expiry(self, sample):
-        if sample.first is not None and sample.first + DAYS * 86400000 <= (self.end + MARGIN) * 1000:
-            raise Trip(f"{self.key} rolling expiry before window end plus margin")
+    def check_coverage(self, sample):
+        if sample.journal_since > self.baseline_ms:
+            raise Trip(f"STALE-COUNTER {self.key} journalSince past baseline")
 
     def read_usage(self, old):
         current = usage(self.key)
-        self.expiry(current)
+        self.check_coverage(current)
         # Re-reads can share a millisecond, but must advance from the last poll.
         if (current.since <= self.previous.since or current.since < old.since
                 or (old.first is not None and current.first != old.first)
@@ -213,7 +216,7 @@ def watch(bindings, keys, requests, tokens, end, directory=None, proof_file=None
         raise Trip("window already expired")
     start = clock()
     deadline = start + MAX_GAP_SECONDS
-    guards = {h: bounded(b["key"], deadline, lambda: Guard(h, b, requests, tokens, end, testing))
+    guards = {h: bounded(b["key"], deadline, lambda: Guard(h, b, requests, tokens, testing))
               for h, b in bindings.items()}
     phase = "proof" if testing else "legacy"
     index, startup = 0, None
