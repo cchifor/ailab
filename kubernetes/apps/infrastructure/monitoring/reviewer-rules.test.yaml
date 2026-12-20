@@ -132,3 +132,482 @@ tests:
                 Find affected PRs with scripts/reviewer-window/attention_watch.py
                 (reviewer_attention and status API). Check for #39 missing reviews page.
       - { eval_time: 13m, alertname: ReviewerCandidateOrForgeError, exp_alerts: [] }
+
+  # ── generated: packaged equivalents of the gated legacy coverage (2026-12-20) ──
+  - name: 'stalled: queued work, an hour without a publication, process up over an hour; not when idle or frozen'
+    interval: 1m
+    input_series:
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="a:9100"}
+      values: 0+60x100
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="b:9100"}
+      values: 0+60x100
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="c:9100"}
+      values: '0x100'
+    - series: reviewer_last_success_timestamp_seconds{job="reviewer-node",instance="a:9100",kind="claude"}
+      values: 60x100
+    - series: reviewer_last_success_timestamp_seconds{job="reviewer-node",instance="b:9100",kind="codex"}
+      values: 60x100
+    - series: reviewer_last_success_timestamp_seconds{job="reviewer-node",instance="c:9100",kind="claude"}
+      values: 60x100
+    - series: reviewer_uptime_seconds{job="reviewer-node",instance="a:9100",kind="claude"}
+      values: 0+60x100
+    - series: reviewer_uptime_seconds{job="reviewer-node",instance="b:9100",kind="codex"}
+      values: 0+60x100
+    - series: reviewer_uptime_seconds{job="reviewer-node",instance="c:9100",kind="claude"}
+      values: 0+60x100
+    - series: reviewer_pending{job="reviewer-node",instance="a:9100",kind="claude"}
+      values: 1x100
+    - series: reviewer_pending{job="reviewer-node",instance="b:9100",kind="codex"}
+      values: '0x100'
+    - series: reviewer_pending{job="reviewer-node",instance="c:9100",kind="claude"}
+      values: 1x100
+    alert_rule_test:
+    - eval_time: 80m
+      alertname: ReviewerStalled
+      exp_alerts: []
+    - eval_time: 95m
+      alertname: ReviewerStalled
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: a:9100
+          kind: claude
+          severity: warning
+        exp_annotations:
+          summary: Reviewer claude has queued work and no published review for over an hour
+          description: reviewer_pending > 0 and the last confirmed publication is over 3600s old on a:9100. Check the Reviewer
+            Errors panel and the reviewer.service journal.
+  - name: 'queue backlog: a head waiting over 30 min for 15 min; a frozen file does not count'
+    interval: 1m
+    input_series:
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="a:9100"}
+      values: 0+60x60
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="b:9100"}
+      values: 0+60x60
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="c:9100"}
+      values: '0x60'
+    - series: reviewer_oldest_pending_age_seconds{job="reviewer-node",instance="a:9100",kind="claude"}
+      values: 0+60x60
+    - series: reviewer_oldest_pending_age_seconds{job="reviewer-node",instance="b:9100",kind="codex"}
+      values: '0x60'
+    - series: reviewer_oldest_pending_age_seconds{job="reviewer-node",instance="c:9100",kind="claude"}
+      values: 5000x60
+    alert_rule_test:
+    - eval_time: 40m
+      alertname: ReviewerQueueBacklog
+      exp_alerts: []
+    - eval_time: 50m
+      alertname: ReviewerQueueBacklog
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: a:9100
+          kind: claude
+          severity: warning
+        exp_annotations:
+          summary: Reviewer claude has a head waiting over 30 min for review
+          description: The oldest queued head on a:9100 has waited over 1800s for 15m.
+  - name: 'job stuck: a job running over 40 min; not an idle or frozen one'
+    interval: 1m
+    input_series:
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="a:9100"}
+      values: 0+60x60
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="b:9100"}
+      values: 0+60x60
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="c:9100"}
+      values: '0x60'
+    - series: reviewer_running_job_age_seconds{job="reviewer-node",instance="a:9100",kind="claude"}
+      values: 0+60x60
+    - series: reviewer_running_job_age_seconds{job="reviewer-node",instance="b:9100",kind="codex"}
+      values: '0x60'
+    - series: reviewer_running_job_age_seconds{job="reviewer-node",instance="c:9100",kind="claude"}
+      values: 9000x60
+    alert_rule_test:
+    - eval_time: 44m
+      alertname: ReviewerJobStuck
+      exp_alerts: []
+    - eval_time: 50m
+      alertname: ReviewerJobStuck
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: a:9100
+          kind: claude
+          severity: warning
+        exp_annotations:
+          summary: Reviewer claude has a job running for over 40 min
+          description: The oldest running job on a:9100, publication included, is over 2400s old. Read the reviewer.service
+            journal for the PR before restarting.
+  - name: 'failures, timeouts and rate limits: three in an hour alert, one does not'
+    interval: 1m
+    input_series:
+    - series: reviewer_reviews_total{job="reviewer-node",instance="a:9100",kind="claude",result="failed"}
+      values: 0x10 1x5 2x5 3x40
+    - series: reviewer_reviews_total{job="reviewer-node",instance="b:9100",kind="codex",result="failed"}
+      values: 0x10 1x50
+    - series: reviewer_reviews_total{job="reviewer-node",instance="a:9100",kind="claude",result="timeout"}
+      values: 0x10 1x5 2x5 3x40
+    - series: reviewer_reviews_total{job="reviewer-node",instance="b:9100",kind="codex",result="timeout"}
+      values: 0x10 1x50
+    - series: reviewer_reviews_total{job="reviewer-node",instance="a:9100",kind="claude",result="ratelimited"}
+      values: 0x10 1x5 2x5 3x40
+    - series: reviewer_reviews_total{job="reviewer-node",instance="b:9100",kind="codex",result="ratelimited"}
+      values: 0x10 1x50
+    alert_rule_test:
+    - eval_time: 40m
+      alertname: ReviewerReviewFailures
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: a:9100
+          kind: claude
+          result: failed
+          severity: warning
+        exp_annotations:
+          summary: Reviewer claude failed 3 or more reviews in an hour
+          description: Failed attempts include unanswered POSTs. The Reviewer Errors panel names the PR and the reason (review.failed
+            lines from a:9100).
+    - eval_time: 40m
+      alertname: ReviewerReviewTimeouts
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: a:9100
+          kind: claude
+          result: timeout
+          severity: warning
+        exp_annotations:
+          summary: Reviewer claude hit the review deadline 3 or more times in an hour
+          description: Raise pr_reviewer_llm_timeout_s only if the journal shows real work, not a stall.
+    - eval_time: 40m
+      alertname: ReviewerRateLimited
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: a:9100
+          kind: claude
+          result: ratelimited
+          severity: warning
+        exp_annotations:
+          summary: Reviewer claude deferred 3 or more jobs for model capacity in an hour
+          description: Check the router pool's accounts on the llm-router dashboard.
+  - name: 'quarantined: any exhaustion in 24h'
+    interval: 1m
+    input_series:
+    - series: reviewer_exhaustions_total{job="reviewer-node",instance="a:9100",kind="claude"}
+      values: 0x10 1x30
+    - series: reviewer_exhaustions_total{job="reviewer-node",instance="b:9100",kind="codex"}
+      values: '0x40'
+    alert_rule_test:
+    - eval_time: 20m
+      alertname: ReviewerQuarantined
+      exp_alerts: []
+    - eval_time: 30m
+      alertname: ReviewerQuarantined
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: a:9100
+          kind: claude
+          severity: warning
+        exp_annotations:
+          summary: Reviewer claude exhausted its attempts on a head in the last 24h
+          description: A head ran out of attempts on a:9100. Find it with the reviewer_attention tool; a retry needs the owner's
+            approval per head.
+  - name: all seats parked for 15 min; a frozen file reading 0 does not count
+    interval: 1m
+    input_series:
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="a:9100"}
+      values: 0+60x45
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="b:9100"}
+      values: 0+60x45
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="c:9100"}
+      values: '0x45'
+    - series: reviewer_seats_available{job="reviewer-node",instance="a:9100",kind="claude"}
+      values: 1x5 0x40
+    - series: reviewer_seats_available{job="reviewer-node",instance="b:9100",kind="codex"}
+      values: 1x45
+    - series: reviewer_seats_available{job="reviewer-node",instance="c:9100",kind="claude"}
+      values: '0x45'
+    alert_rule_test:
+    - eval_time: 20m
+      alertname: ReviewerAllSeatsParked
+      exp_alerts: []
+    - eval_time: 30m
+      alertname: ReviewerAllSeatsParked
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: a:9100
+          kind: claude
+          severity: warning
+        exp_annotations:
+          summary: Reviewer claude has no usable router seat
+          description: Every seat on a:9100 is parked by an account or model limit; work waits, lossless, until reviewer_earliest_reopen_timestamp_seconds.
+  - name: 'seat exhausted: three parks in an hour; seat never serves: parks and no reply in 24h'
+    interval: 1m
+    input_series:
+    - series: reviewer_seat_parks_total{job="reviewer-node",instance="a:9100",kind="claude",seat="router"}
+      values: 0x5 1x5 2x5 3x50
+    - series: reviewer_seat_parks_total{job="reviewer-node",instance="b:9100",kind="codex",seat="router"}
+      values: 0x5 1x60
+    - series: reviewer_seat_reviews_total{job="reviewer-node",instance="a:9100",kind="claude",seat="router"}
+      values: 0+1x65
+    - series: reviewer_seat_reviews_total{job="reviewer-node",instance="b:9100",kind="codex",seat="router"}
+      values: '0x65'
+    alert_rule_test:
+    - eval_time: 30m
+      alertname: ReviewerSeatExhausted
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: a:9100
+          kind: claude
+          seat: router
+          severity: warning
+        exp_annotations:
+          summary: Reviewer claude seat router parked 3 or more times in an hour
+          description: The router keeps refusing this kind's key. Check the pool on the llm-router dashboard.
+    - eval_time: 30m
+      alertname: ReviewerSeatNeverServes
+      exp_alerts: []
+    - eval_time: 40m
+      alertname: ReviewerSeatNeverServes
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: b:9100
+          kind: codex
+          seat: router
+          severity: warning
+        exp_annotations:
+          summary: Reviewer codex seat router parked and served no review in 24h
+          description: The seat parks but never answers. Check its router key and pool.
+  - name: 'primary model down: ten replies below the first model in 6h'
+    interval: 1m
+    input_series:
+    - series: reviewer_seat_fallbacks_total{job="reviewer-node",instance="a:9100",kind="claude",seat="router"}
+      values: 0+1x60
+    - series: reviewer_seat_fallbacks_total{job="reviewer-node",instance="b:9100",kind="codex",seat="router"}
+      values: 0+0.1x60
+    alert_rule_test:
+    - eval_time: 30m
+      alertname: ReviewerPrimaryModelDown
+      exp_alerts: []
+    - eval_time: 45m
+      alertname: ReviewerPrimaryModelDown
+      exp_alerts:
+      - exp_labels:
+          instance: a:9100
+          kind: claude
+          severity: warning
+        exp_annotations:
+          summary: Reviewer claude served 10 or more replies below its first model in 6h
+          description: The pool's top model (fable for claude, astra for codex) is refusing or parked.
+  - name: 'coordination: unresolved right, orphan PENDING, fence; a frozen file does not count'
+    interval: 1m
+    input_series:
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="a:9100"}
+      values: 0+60x35
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="b:9100"}
+      values: 0+60x35
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="c:9100"}
+      values: '0x35'
+    - series: reviewer_unresolved_rights{job="reviewer-node",instance="a:9100",kind="claude",forge="gitea"}
+      values: 0x5 1x30
+    - series: reviewer_unresolved_rights{job="reviewer-node",instance="b:9100",kind="codex",forge="gitea"}
+      values: '0x35'
+    - series: reviewer_unresolved_rights{job="reviewer-node",instance="c:9100",kind="claude",forge="gitea"}
+      values: 1x35
+    - series: reviewer_orphan_pending_prs{job="reviewer-node",instance="a:9100",kind="claude",forge="gitea"}
+      values: 0x5 1x30
+    - series: reviewer_orphan_pending_prs{job="reviewer-node",instance="b:9100",kind="codex",forge="gitea"}
+      values: '0x35'
+    - series: reviewer_orphan_pending_prs{job="reviewer-node",instance="c:9100",kind="claude",forge="gitea"}
+      values: 1x35
+    - series: reviewer_fenced{job="reviewer-node",instance="a:9100",kind="claude",forge="gitea"}
+      values: 0x5 1x30
+    - series: reviewer_fenced{job="reviewer-node",instance="b:9100",kind="codex",forge="gitea"}
+      values: '0x35'
+    - series: reviewer_fenced{job="reviewer-node",instance="c:9100",kind="claude",forge="gitea"}
+      values: 1x35
+    alert_rule_test:
+    - eval_time: 12m
+      alertname: ReviewerPublicationUnresolved
+      exp_alerts: []
+    - eval_time: 20m
+      alertname: ReviewerPublicationUnresolved
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: a:9100
+          kind: claude
+          forge: gitea
+          severity: warning
+        exp_annotations:
+          summary: Reviewer claude holds an unresolved publication right
+          description: Run pr_coord_state for the PR; never delete coordination tags by hand.
+    - eval_time: 20m
+      alertname: ReviewerAmbiguousPR
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: a:9100
+          kind: claude
+          forge: gitea
+          severity: warning
+        exp_annotations:
+          summary: Reviewer claude sees a bot PENDING review with no right
+          description: An orphan PENDING review blocks that PR. Resolve it with pr_coord_state evidence.
+    - eval_time: 8m
+      alertname: ReviewerFenced
+      exp_alerts: []
+    - eval_time: 12m
+      alertname: ReviewerFenced
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: a:9100
+          kind: claude
+          forge: gitea
+          severity: critical
+        exp_annotations:
+          summary: Reviewer claude is fenced (policy unreadable or epoch changed)
+          description: It publishes and merges nothing until the policy reads again; an epoch fence lasts until restart.
+  - name: 'merge holds: forge refusals, failing checks and evidence holds alert; ordinary reasons do not'
+    interval: 1m
+    input_series:
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="a:9100"}
+      values: 0+60x35
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="b:9100"}
+      values: 0+60x35
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="c:9100"}
+      values: '0x35'
+    - series: reviewer_merge_holds{job="reviewer-node",instance="a:9100",kind="claude",reason="merge-blocked"}
+      values: 0x5 1x30
+    - series: reviewer_merge_holds{job="reviewer-node",instance="b:9100",kind="codex",reason="merge-retry"}
+      values: 1x35
+    - series: reviewer_merge_holds{job="reviewer-node",instance="c:9100",kind="claude",reason="merge-blocked"}
+      values: 1x35
+    - series: reviewer_merge_holds{job="reviewer-node",instance="a:9100",kind="claude",reason="unreadable-diff"}
+      values: 1x35
+    - series: reviewer_merge_holds{job="reviewer-node",instance="b:9100",kind="codex",reason="verdict-conflict"}
+      values: 1x35
+    - series: reviewer_merge_holds{job="reviewer-node",instance="a:9100",kind="claude",reason="ci"}
+      values: 30x35
+    - series: reviewer_merge_holds{job="reviewer-node",instance="b:9100",kind="codex",reason="no-automerge"}
+      values: 14x35
+    - series: reviewer_merge_holds{job="reviewer-node",instance="a:9100",kind="claude",reason="verdicts"}
+      values: 3x35
+    alert_rule_test:
+    - eval_time: 15m
+      alertname: ReviewerMergeBlocked
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: b:9100
+          kind: codex
+          reason: merge-retry
+          severity: warning
+        exp_annotations:
+          summary: The forge refuses a merge both reviewers cleared (merge-retry, codex)
+          description: 'Gitea keeps refusing the merge: usually a protected file (protected_file_patterns, an owner merge) or
+            a stale branch. merge.* lines in the reviewer.service journal name the PR.'
+    - eval_time: 25m
+      alertname: ReviewerMergeBlocked
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: a:9100
+          kind: claude
+          reason: merge-blocked
+          severity: warning
+        exp_annotations:
+          summary: The forge refuses a merge both reviewers cleared (merge-blocked, claude)
+          description: 'Gitea keeps refusing the merge: usually a protected file (protected_file_patterns, an owner merge) or
+            a stale branch. merge.* lines in the reviewer.service journal name the PR.'
+      - exp_labels:
+          job: reviewer-node
+          instance: b:9100
+          kind: codex
+          reason: merge-retry
+          severity: warning
+        exp_annotations:
+          summary: The forge refuses a merge both reviewers cleared (merge-retry, codex)
+          description: 'Gitea keeps refusing the merge: usually a protected file (protected_file_patterns, an owner merge) or
+            a stale branch. merge.* lines in the reviewer.service journal name the PR.'
+    - eval_time: 20m
+      alertname: ReviewerMergeCheckFailing
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: a:9100
+          kind: claude
+          reason: unreadable-diff
+          severity: warning
+        exp_annotations:
+          summary: Reviewer claude cannot evaluate a merge (unreadable-diff)
+          description: The merge check itself fails, not the review. Check the reviewer.service journal.
+    - eval_time: 20m
+      alertname: ReviewerMergeEvidenceHeld
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: b:9100
+          kind: codex
+          reason: verdict-conflict
+          severity: warning
+        exp_annotations:
+          summary: Reviewer codex holds a merge on review evidence (verdict-conflict)
+          description: A failed or inconsistent review read, or conflicting verdicts on one head.
+  - name: merge held a day on verdicts; dependency PR held 4h; ci holds and frozen files do not count
+    interval: 1m
+    input_series:
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="a:9100"}
+      values: 0+60x60
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="b:9100"}
+      values: 0+60x60
+    - series: reviewer_export_timestamp_seconds{job="reviewer-node",instance="c:9100"}
+      values: '0x60'
+    - series: reviewer_merge_hold_oldest_age_seconds{job="reviewer-node",instance="a:9100",kind="claude",reason="verdicts"}
+      values: 86000+60x60
+    - series: reviewer_merge_hold_oldest_age_seconds{job="reviewer-node",instance="b:9100",kind="codex",reason="ci"}
+      values: 999999x60
+    - series: reviewer_merge_hold_oldest_age_seconds{job="reviewer-node",instance="c:9100",kind="claude",reason="no-review"}
+      values: 999999x60
+    - series: reviewer_merge_blocked_dependency_seconds{job="reviewer-node",instance="a:9100",kind="claude"}
+      values: 14000+60x60
+    - series: reviewer_merge_blocked_dependency_seconds{job="reviewer-node",instance="b:9100",kind="codex"}
+      values: '0x60'
+    - series: reviewer_merge_blocked_dependency_seconds{job="reviewer-node",instance="c:9100",kind="claude"}
+      values: 99999x60
+    alert_rule_test:
+    - eval_time: 30m
+      alertname: ReviewerMergeHeld
+      exp_alerts: []
+    - eval_time: 40m
+      alertname: ReviewerMergeHeld
+      exp_alerts:
+      - exp_labels:
+          instance: a:9100
+          kind: claude
+          severity: warning
+        exp_annotations:
+          summary: Reviewer claude has held a PR on its verdicts for over 24h
+          description: 'Read the blocking review: the author fixes it, or the owner decides.'
+    - eval_time: 30m
+      alertname: ReviewerDependencyPRHeld
+      exp_alerts: []
+    - eval_time: 40m
+      alertname: ReviewerDependencyPRHeld
+      exp_alerts:
+      - exp_labels:
+          job: reviewer-node
+          instance: a:9100
+          kind: claude
+          severity: warning
+        exp_annotations:
+          summary: A dependency PR has been held by review for over 4 hours (claude)
+          description: merge.dependency_held lines in the reviewer.service journal name the PR and head. Read the blocking review;
+            if the bump breaks a repository constraint, encode it in renovate.json, and apply no-automerge while a human owns
+            the decision.
