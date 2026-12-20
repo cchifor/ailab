@@ -788,25 +788,44 @@ expected bot (`reviewer-claude` 47 on reviewer-1, `reviewer-codex` 48 on reviewe
 `GET /api/v1/repos/cchifor/reviewer` answered 404: neither bot could read the private repository, and it
 had no collaborators. Since 2026-12-20 (owner-approved) both bots are `read` collaborators of
 `cchifor/reviewer` and nothing more (`scripts/owner-ops/reviewer-release-read.ops`, ailab #2564). The same
-GET now answers 200 with `pull` only, and a cold-cache download through the role's own helper
-(`/opt/reviewer/fetch-wheel.py`, into an empty temp directory) was verified on both hosts the same day:
-HTTP 200, 151,620 bytes, SHA-256 equal to the 0.3.1 pin. A converge with a cold cache now downloads the
-wheel itself. Keep pre-seeding (recipe below) as the fallback: when the forge is unreachable or a
-download fails, and to stage a host before its packaged PAT exists. That last case is staged mode only:
-packaged mode requires all three credential files before it reaches the download, so a pre-seeded wheel
-does not replace a missing PAT there. If a download answers HTTP 404 again, check with the packaged token
-on the host: `GET /api/v1/user` must name the expected bot and `GET /api/v1/repos/cchifor/reviewer` must
-answer 200. If `GET /api/v1/user` fails, rule out a forge outage first; if it names another account, the
-token's identity is the problem, not the repository grant. If it names the right bot and only the
-repository GET answers 404, read `GET /api/v1/repos/cchifor/reviewer/collaborators` (the workstation's
-`gitea-api.sh` can) and re-run the preset only if a bot is missing from it. Reviewbot keeps its SOPS
-files under `/etc/reviewbot` throughout staging. Leave the hooks alone.
+GET now answers 200 with `pull` only. The same day the cold-cache check below (the role's own helper and
+the packaged token file, as root, into an empty temp directory) downloaded the 0.3.1 wheel on both hosts
+(HTTP 200, 151,620 bytes, SHA-256 equal to the pin), and the rollback wheel too (0.3.0, 147,607 bytes,
+SHA-256 `e6b44a19…`, the previous pin). A converge with a cold cache should therefore download the wheel
+itself; no converge has done so yet. Keep pre-seeding (recipe below) as the fallback: when the forge is
+unreachable or a download fails, and to stage a host before its packaged PAT exists. That last case is
+staged mode only: packaged mode requires all three credential files before it reaches the download, so a
+pre-seeded wheel does not replace a missing PAT there. If a download answers HTTP 404 again, check with
+the packaged token on the host: `GET /api/v1/user` must name the expected bot and
+`GET /api/v1/repos/cchifor/reviewer` must answer 200.
+
+- `GET /api/v1/user` fails: rule out a forge outage first. A 401 or 403 with the forge up means the PAT
+  is revoked, expired or lacks its read scope: rotate it in OpenBao (step 1); the grant is not the problem.
+- It names another account: the token's identity is the problem, not the repository grant.
+- It names the right bot and only the repository GET answers 404: read
+  `GET /api/v1/repos/cchifor/reviewer/collaborators` (the workstation's `gitea-api.sh` can) and re-run
+  the preset only if a bot is missing from it.
+- Both answer 200 and the download still answers 404: the grant is fine. Check that the pinned version's
+  release is published (a draft is visible only with write access) and carries the asset under the
+  pinned file name.
+
+```bash
+# The cold-cache check, from ansible/: the role's own helper with the packaged PAT, as root, into an
+# empty temp directory that is removed afterwards. It prints {"changed": true} and the SHA-256, never the PAT.
+url=$(sed -n 's/^pr_reviewer_wheel_url: //p' group_vars/reviewers.yml)
+sha=$(sed -n 's/^pr_reviewer_wheel_sha256: //p' group_vars/reviewers.yml)
+host=reviewer-1  # repeat with reviewer-2
+ansible "$host" -b -m shell -a "d=\$(mktemp -d) && /usr/bin/python3 -I /opt/reviewer/fetch-wheel.py /run/reviewer-secrets/gitea_pat $url $sha \$d/w.whl && sha256sum \$d/w.whl; rm -rf \$d"
+```
+
+Reviewbot keeps its SOPS files under `/etc/reviewbot` throughout staging. Leave the hooks alone.
 
 1. **Apply the operator IaC first.** Populate OpenBao KV v2
    `af/data/reviewers/<inventory_hostname>` with nonempty `gitea_pat`, `webhook_secret`
    and `router_key` for that persona. Grant each host's AppRole read access to its
-   own document only within this subtree. Give the bot read access to the private release
-   (`scripts/owner-ops/reviewer-release-read.ops`; both bots hold it since 2026-12-20).
+   own document only within this subtree. Give the bot read access to the private release: an
+   owner operation, `scripts/owner-ops/reviewer-release-read.ops`, which names `reviewer-claude` and
+   `reviewer-codex` only (extend it for another persona); both hold it since 2026-12-20.
    Bootstrap reviewer-1 and reuse any existing reviewer-2 AppRole. Store each pair
    under `reviewbot_openbao_credentials.<inventory_hostname>.{role_id,secret_id}`
    in `ansible/secrets/reviewbot.sops.yaml` using SOPS. Preserve any existing
@@ -1066,9 +1085,9 @@ merge guard: veto with `no-automerge` instead.
   disabled. Do **not** add `multipart_default` or `multipart_strict_repos` to the
   coordination policy until **both** hosts report `reviewer --version` 0.3.0: 0.2.0
   rejects both keys (see "Both hosts must run reviewer 0.3.0" below).
-- Verify OpenBao renders on **both** hosts as above. Check each bot can read `cchifor/reviewer` and
-  download the private release on a cold cache (granted and verified 2026-12-20, see
-  [download status](#reviewer-wheel-download-status)); where it cannot, pre-seed the wheel.
+- Verify OpenBao renders on **both** hosts as above. Run the cold-cache check under
+  [download status](#reviewer-wheel-download-status) on both (the grant it needs is in place since
+  2026-12-20); where it fails, pre-seed the wheel.
   Confirm the actual identities and routes (reviewer-1, claude, reviewer-claude
   47, pool-claude and reviewer-2, codex, reviewer-codex 48, pool-codex).
   Check access and branch protections for every target. Preserve reviewer-2's
@@ -1136,8 +1155,9 @@ upgrade, or its rollback, is verified.
    are the 0.3.1 pin) and read it back, or let the converge download it with the packaged PAT
    (possible since 2026-12-20, see [download status](#reviewer-wheel-download-status)); a
    pre-seeded wheel keeps the forge out of the window. Confirm the **rollback** wheel is still
-   on both hosts and verifies, so a rollback converge can install it without depending on the
-   forge (a precaution; the helper could also download it): `sha256sum -c` against the
+   on both hosts and verifies, so a rollback converge does not depend on the forge (the helper
+   downloaded 0.3.0 on a cold cache on both hosts on 2026-12-20 too, but a rollback is when the
+   forge must not be a dependency): `sha256sum -c` against the
    previous pin (0.3.0: `e6b44a19c743d5fec297acc2ed470b1350611c5525089eb47110839be3f50f53` for
    `reviewer-0.3.0-py3-none-any.whl` under `/opt/reviewer/<sha256>/`), else pre-seed it too.
 2. Suspend the scheduled converge as in "Suspend the scheduled converge first" above: confirm no
