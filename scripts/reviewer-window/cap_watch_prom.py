@@ -7,22 +7,25 @@ import queue
 import re
 import threading
 import time
+from collections import Counter
 from pathlib import Path
 from urllib.parse import urlencode
 
-STOP = "(cd ansible && ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off)"
+from cap_journal import Journal, PROVIDERS, Trip, plan, proof
+from window_api import reviewer
+
+STOP = "(cd ansible && ansible-playbook -i ../inventory/hosts.yml reviewers.yml -t reviewbot -e pr_reviewer_mode=off)"
 ROUTES = {"pool-codex", "pool-claude"}
-PROVIDERS = {"codex", "claude"}
+KINDS = {"claude": {"input", "output", "cached_input"},
+         "codex": {"input", "output", "cached_input", "reasoning"}}
 FIELDS = ("attempts", "tokens", "requests")
 METRICS = {f"llm_router_{field}_total": field for field in FIELDS}
 POLL = 5
 MAX_GAP = 12
 MAX_AGE = 45  # PodMonitor interval is 30s.
+SKEW = 2
 PROOF_SECONDS = 180
-
-
-class Trip(Exception):
-    pass
+RESTARTS = "kube_pod_container_status_restarts_total"
 
 
 def clock():
@@ -31,128 +34,200 @@ def clock():
     return time.time()
 
 
-def query(omit_tokens=False):
+def query(selector):
     # A range selector in an instant query returns the original scrape timestamps.
-    # Include up in the same response to catch a series stuck on a prior scrape.
-    selector = '{job="llm-router",__name__=~"up|llm_router_(attempts|tokens|requests)_total"'
-    if omit_tokens:
-        selector += ',__name__!="llm_router_tokens_total"'
-    params = urlencode({"query": selector + f"}}[{MAX_AGE}s]", "timeout": "4s"})
+    params = urlencode({"query": selector + f"[{MAX_AGE}s]", "timeout": "4s"})
     conn = http.client.HTTPConnection("127.0.0.1", 9090, timeout=5)
     try:
         conn.request("GET", "/api/v1/query?" + params, headers={"User-Agent": "reviewer-prom/1.0 (dev-worker-3)"})
         response = conn.getresponse()
         if response.status != 200:
             raise Trip("Prometheus HTTP error")
-        return json.load(response)
+        body = json.load(response)
     finally:
         conn.close()
+    if (body.get("status") != "success" or body.get("warnings")
+            or body["data"]["resultType"] != "matrix"):
+        raise Trip("incomplete Prometheus response")
+    return body["data"]["result"]
 
 
-def bounded_query(deadline, omit_tokens=False):
+def bounded(deadline, read):
     # A socket timeout alone allows a response trickling in forever.
     result = queue.Queue()
 
-    def read():
+    def worker():
         try:
-            result.put(query(omit_tokens))
+            result.put(read())
         except Exception as exc:
             result.put(exc)
 
     if clock() >= deadline:
         raise Trip("MONITORING GAP")
-    threading.Thread(target=read, daemon=True).start()
+    threading.Thread(target=worker, daemon=True).start()
     try:
         body = result.get(timeout=max(0, deadline - clock()))
     except queue.Empty:
         raise Trip("MONITORING GAP") from None
+    if clock() > deadline:
+        raise Trip("MONITORING GAP")
     if isinstance(body, Exception):
         raise body
     return body
 
 
-def parse(body):
-    if (body.get("status") != "success" or body.get("warnings")
-            or body["data"]["resultType"] != "matrix"):
-        raise Trip("incomplete Prometheus response")
+def latest(series):
+    stamp, raw = series["values"][-1]
+    if (type(stamp) not in (int, float) or not math.isfinite(stamp)
+            or not 0 <= time.time() - stamp <= MAX_AGE):
+        raise Trip("stale or invalid scrape timestamp")
+    if not isinstance(raw, str) or not re.fullmatch(r"[0-9]+", raw) or int(raw) >= 2**53:
+        raise Trip("invalid counter")
+    return stamp, int(raw)
+
+
+def parse(series_list, accounts):
     counters = {}
     seen = {field: set() for field in FIELDS}
     scrape = None
-    now = time.time()
-    for series in body["data"]["result"]:
+    for series in series_list:
         labels = series["metric"]
         name = labels["__name__"]
-        if (labels["job"] != "llm-router" or not labels["instance"]
-                or not all(isinstance(v, str) for v in labels.values())):
+        if (labels["job"] != "llm-router" or not labels["instance"] or not labels["pod"]
+                or labels["namespace"] != "llm-router" or not all(isinstance(v, str) for v in labels.values())):
             raise Trip("invalid target")
-        stamp, raw = series["values"][-1]
-        if (type(stamp) not in (int, float) or not math.isfinite(stamp)
-                or not 0 <= now - stamp <= MAX_AGE):
-            raise Trip("stale or invalid scrape timestamp")
-        if not isinstance(raw, str) or not re.fullmatch(r"[0-9]+", raw) or int(raw) >= 2**53:
-            raise Trip("invalid counter")
-        value = int(raw)
+        stamp, value = latest(series)
+        source = (labels["instance"], labels["pod"], stamp)
         if name == "up":
             if scrape is not None or value != 1:
                 raise Trip("ambiguous or failed router scrape")
-            scrape = (labels["instance"], stamp)
+            scrape = source
             continue
         field = METRICS.get(name)
         if not field:
             raise Trip("invalid series")
+        if field == "requests" and labels["route"] not in ROUTES:
+            continue
+        account, provider = labels.get("account"), labels.get("provider")
+        if account in accounts and accounts[account] != provider:
+            raise Trip("wrong provider")
         if field == "requests":
-            if labels["route"] not in ROUTES:
-                continue
-            seen[field].add(labels["route"])
-        else:
-            # No route label here. Count all accounts, including failures and retries.
-            if not labels["provider"] or not labels["account"] or (field == "tokens" and not labels["kind"]):
-                raise Trip("invalid accounting labels")
-            seen[field].add(labels["provider"])
+            if account in accounts and labels["route"] == "pool-" + provider and labels["status"] == "complete":
+                seen[field].add(account)
+        elif not account or not provider:
+            raise Trip("invalid accounting labels")
+        elif field == "tokens":
+            kind = labels["kind"]
+            if kind not in KINDS["codex"]:
+                raise Trip("invalid token kind")
+            seen[field].add((account, kind))
+        elif labels["outcome"] == "complete":
+            seen[field].add(account)
         key = (field, tuple(sorted(labels.items())))
         if key in counters:
             raise Trip("duplicate series")
-        counters[key] = (labels["instance"], stamp, value)
+        counters[key] = (source, value)
 
     if scrape is None:
         raise Trip("missing router scrape")
-    if any((instance, ts) != scrape for instance, ts, _ in counters.values()):
+    if any(source != scrape for source, _ in counters.values()):
         raise Trip("stale series or wrong target")
     for field in FIELDS:
-        if not (ROUTES if field == "requests" else PROVIDERS) <= seen[field]:
+        expected = ({(a, k) for a, p in accounts.items() for k in KINDS[p]} if field == "tokens" else set(accounts))
+        if expected - seen[field]:
             raise Trip(f"missing {field} series")
-    return scrape[1], {key: value for key, (_, _, value) in counters.items()}
+    return scrape, {key: value for key, (_, value) in counters.items()}
 
 
-def totals(counters):
-    result = dict.fromkeys((*FIELDS, *sorted(ROUTES)), 0)
-    for (field, labels), value in counters.items():
-        result[field] += value
-        if field == "requests":
-            result[dict(labels)["route"]] += value
-    return result
+def generation(pod):
+    # The router container executes node directly. No process_start_time
+    # series is exposed by this exporter. Pin the kube-state-metrics UID too.
+    rows = query(RESTARTS + '{namespace="llm-router",container="router"}')
+    if len(rows) != 1:
+        raise Trip("missing or ambiguous router generation")
+    labels = rows[0]["metric"]
+    if (labels["__name__"] != RESTARTS or labels["namespace"] != "llm-router" or labels["container"] != "router"
+            or labels["pod"] != pod or not labels["uid"]):
+        raise Trip("wrong router generation")
+    stamp, restarts = latest(rows[0])
+    return (pod, labels["uid"], restarts), stamp
+
+
+def deltas(current, baseline):
+    totals = dict.fromkeys(FIELDS, 0)
+    detail = Counter()
+    for (field, labels), value in current.items():
+        delta = value - baseline.get((field, labels), 0)
+        totals[field] += delta
+        tags = dict(labels)
+        component = tags["route"] if field == "requests" else tags["kind"] if field == "tokens" else "attempts"
+        detail[tags.get("account"), component] += delta
+    return totals, detail
+
+
+def reconcile(journals, stamp, detail, testing):
+    # Only the scrape edge may be ambiguous. A call ending before that
+    # edge must already be present. Never use foreign volume as proof.
+    due, possible = Counter(), Counter()
+    monitored = set()
+    for journal in journals.values():
+        monitored.update(journal.binding["accounts"])
+        for c in journal.calls.values():
+            expected = {(c.account, journal.binding["route"]): 1, (c.account, "attempts"): 1,
+                        (c.account, "input"): c.input, (c.account, "output"): c.output,
+                        (c.account, "cached_input"): c.cached_input, (c.account, "reasoning"): c.reasoning}
+            if c.ended / 1000 < stamp - SKEW:
+                due.update(expected)
+            possible.update(expected)
+    observed = Counter({k: n for k, n in detail.items() if testing or k[0] in monitored or k[1] in ROUTES})
+    if not due <= observed <= possible:
+        raise Trip("scrape and journal disagree")
+    return due == observed == possible and not any(j.open for j in journals.values())
+
+
+def paused():
+    for host in PROVIDERS:
+        status = reviewer(host)
+        if status["paused"] is not True or status["jobs"] != []:
+            raise Trip(f"{host} still active at handoff")
 
 
 class Guard:
-    def __init__(self, limits):
+    def __init__(self, limits, bindings, testing=False):
         self.limits = limits
+        self.testing = testing
+        self.accounts = {a: PROVIDERS[h] for h, row in bindings.items() for a in row["accounts"]}
         self.last = clock()
-        self.stamp, self.previous = self.sample()
-        self.baseline = totals(self.previous)
+        self.journals = bounded(self.last + MAX_GAP, lambda: {h: Journal(h, b) for h, b in bindings.items()})
+        self.stamp, self.previous, self.process, self.restart_stamp = self.sample()
+        self.baseline = self.previous
         self.advanced = self.last
-        print("baseline", self.stamp, self.baseline, "delta limits", limits, flush=True)
+        print("baseline", self.stamp, self.process, deltas(self.baseline, {})[0], "delta limits", limits, flush=True)
 
-    def sample(self, omit_tokens=False):
-        body = bounded_query(self.last + MAX_GAP, omit_tokens)
-        sample = parse(body)
-        now = clock()
-        if not 0 <= now - self.last <= MAX_GAP:
-            raise Trip("MONITORING GAP")
-        self.last = now
-        return sample
+    def sample(self, omit_tokens=False, finishing=False):
+        def read():
+            selector = '{job="llm-router",__name__=~"up|llm_router_(attempts|tokens|requests)_total"'
+            if omit_tokens:
+                selector += ',__name__!="llm_router_tokens_total"'
+            (instance, pod, stamp), current = parse(query(selector + '}'), self.accounts)
+            process, restart_stamp = generation(pod)
+            for journal in self.journals.values():
+                journal.poll()
+            if finishing:
+                paused()
+                if any(j.open for j in self.journals.values()):
+                    raise Trip("requests open at handoff")
+            return stamp, current, (instance, process), restart_stamp
 
-    def check(self):
-        stamp, current = self.sample()
+        started = clock()
+        result = bounded(self.last + MAX_GAP, read)
+        self.last = started
+        return result
+
+    def check(self, finishing=False):
+        stamp, current, process, restart_stamp = self.sample(finishing=finishing)
+        if process != self.process or restart_stamp < self.restart_stamp:
+            raise Trip("router restart or stale generation")
         if self.previous.keys() - current.keys():
             raise Trip("missing series")
         if any(current[k] < v for k, v in self.previous.items()):
@@ -163,25 +238,27 @@ class Guard:
             raise Trip("changed data at same timestamp")
         if stamp > self.stamp:
             self.advanced = self.last
-        self.stamp, self.previous = stamp, current
+        self.stamp, self.previous, self.restart_stamp = stamp, current, restart_stamp
         # A new label combination contributes its entire value, starting from zero.
-        self.delta = {k: v - self.baseline[k] for k, v in totals(current).items()}
-        print("scrape", stamp, "delta", self.delta, flush=True)
-        return {k for k in FIELDS if self.delta[k] >= self.limits[k]}
+        self.delta, detail = deltas(current, self.baseline)
+        print("scrape", stamp, "delta", self.delta, "components", dict(+detail), flush=True)
+        hits = {k for k in FIELDS if self.delta[k] >= self.limits[k]}
+        if self.testing or not hits:
+            self.settled = reconcile(self.journals, stamp, detail, self.testing)
+        return hits
 
 
-def selftest():
-    guard = Guard(dict.fromkeys(FIELDS, 1))
-    print("Send authorized metered probes on the reviewer routes", flush=True)
+def selftest(bindings, ids):
+    if ids.exists():
+        raise Trip("stale probe file")
+    guard = Guard(dict.fromkeys(FIELDS, 1), bindings, testing=True)
+    print("Send isolated authorized probes on each serving account", flush=True)
     deadline = clock() + PROOF_SECONDS
     while clock() < deadline:
         time.sleep(POLL)
         hits = guard.check()
-        if clock() >= deadline:
-            break
-        if hits == set(FIELDS) and all(guard.delta[r] for r in ROUTES):
+        if hits == set(FIELDS) and guard.settled and proof(guard.journals, ids):
             print("SELFTEST TRIP", *sorted(hits), STOP, flush=True)
-            # Withhold one metric at the server. Only this specific failure is proof.
             try:
                 guard.sample(omit_tokens=True)
             except Trip as exc:
@@ -189,35 +266,38 @@ def selftest():
                     raise
                 print("SELFTEST TRIP", exc, STOP, flush=True)
                 guard.check()
-                if clock() < deadline:
+                if clock() < deadline and guard.settled and proof(guard.journals, ids):
                     print("PASS live thresholds and counter failure", flush=True)
                     return
             break
     raise Trip("live proofs incomplete")
 
 
-def watch(limits, finish):
+def watch(limits, finish, bindings):
     if finish.exists():
         raise Trip("stale finish file")
-    guard = Guard(limits)
+    guard = Guard(limits, bindings)
     print("ARMED Prometheus", flush=True)
+    print("HEARTBEAT prom", time.time(), flush=True)
     ending = None
     while True:
         time.sleep(POLL)
         if ending is None and finish.exists():
             ending = time.time()
-        hits = guard.check()
+        hits = guard.check(finishing=ending is not None)
         if hits:
             raise Trip("limit reached: " + ", ".join(sorted(hits)))
-        if ending is not None and guard.stamp > ending:
+        print("HEARTBEAT prom", time.time(), flush=True)
+        if ending is not None and min(guard.stamp, guard.restart_stamp) > ending + SKEW and guard.settled:
             print("FINAL post-drain scrape", flush=True)
             return
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--plan", type=Path, required=True)
     mode = parser.add_mutually_exclusive_group(required=True)
-    mode.add_argument("--selftest-live", action="store_true")
+    mode.add_argument("--selftest-live", type=Path, metavar="PROBE_IDS")
     mode.add_argument("--finish-file", type=Path, help="touch after final drain")
     for field in FIELDS:
         parser.add_argument("--" + field, type=int, help="positive freeze-wide delta")
@@ -226,13 +306,14 @@ def main():
     if args.finish_file and not all(v and v > 0 for v in limits.values()):
         parser.error("set positive --attempts, --tokens and --requests")
     try:
+        bindings = plan(args.plan)
         if args.selftest_live:
-            selftest()
+            selftest(bindings, args.selftest_live)
         else:
-            watch(limits, args.finish_file)
+            watch(limits, args.finish_file, bindings)
     except (Exception, KeyboardInterrupt) as exc:
         reason = str(exc) if isinstance(exc, Trip) else f"unreadable ({type(exc).__name__})"
-        print(f"TRIP Prometheus {reason}\nSTOP BOTH HOSTS NOW\n{STOP}", flush=True)
+        print(f"\aTRIP Prometheus {reason}\nSTOP BOTH HOSTS NOW\n{STOP}", flush=True)
         return 2
     return 0
 
