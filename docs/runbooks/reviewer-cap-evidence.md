@@ -9,34 +9,48 @@ the Node process pinned by `kubernetes/apps/apps/llm-router/router.yaml`.
 
 ## What the two caps see
 
+Source 1 arms the packaged pair from freeze entry through G. K1 is
+`key_c19cc30b15eb` on reviewer-1 (`pool-claude`) and K2 is
+`key_aaf98a32f70f` on reviewer-2 (`pool-codex`). Keep one cumulative
+allowance per key through HOLD, CUT and handoff. **C–D is a single-cap
+interval for legacy.** Only Source 2 covers spending on the legacy routes,
+alongside the legacy stop and drain checks. The operator must obtain
+written approval of this interval from both Codex and Fable in the narrow
+fix-check before the window (round 1, item 10). Postpone without both.
+
 * The key API accepts integer days 1–30. It uses exactly now minus that many
   days, with daily buckets at 30 (`packages/plugins/api-keys/index.ts:117–125`,
   `usage.ts:33–40`). The SQLite query sums serving usage by request start,
   including open requests in the request count. Either numeric total can
   suppress `usageUnknown` (`packages/adapters/sqlite/sqlite-worker.mjs:747–776`).
-  **Key-age preflight (item 5).** Check both IDs today and again before
+  **Journal preflight (item 5).** Check K1 and K2 today and again before
   arming at `GET /admin/v1/keys/:id/usage?days=30`. Record UTC, days,
-  since, firstAt, coverage, retention and zero open. Continuous use for
-  more than 30 days prevents arming. Postpone on failed or missing proof.
-  Require
-  `firstAt + 2592000000 > (WINDOW_END + 300) * 1000` in ms for every
-  nonempty key, including its first new request. No expiry, pruning,
-  rollover or reset during the window. Set WINDOW_END in UTC epoch seconds
-  through rollback. The watcher enforces this margin and trips at expiry.
+  since, journalSince, coverage, retention and zero open. Fix each key's
+  baseline time at the initial `since + 2592000000` in router milliseconds.
+  Require `journalSince <= baseline_ms` to arm. TRIP on any later read,
+  including a retry, that loses coverage or advances past that fixed time.
+  Pruning can drop totals even as new calls arrive. An unused key may have
+  null firstAt and lastAt. Keep checking for resets and changes to an
+  established firstAt. Set WINDOW_END in UTC epoch seconds through rollback.
+  The window and any rollback to legacy must finish before legacy Claude
+  key `key_f856495c9b0c` expires at **2027-01-05T07:48:18Z**. Otherwise
+  require renewal by the owner first.
 * Both processes independently fetch the metadata list with
   `GET /admin/v1/trajectories?principal=key%3A<ID>&limit=500`
   (`packages/plugins/trajectory-recorder/index.ts:112–126`). The journal
   is a **hard dependency of both caps**. Its 500-row page must retain the
-  last pre-window row and every new request. Require **1 ≤ REQUESTS < 500
-  per key** across the whole freeze. Count requests including all parts
+  last pre-window row, if present, and every new request. Require
+  **1 ≤ REQUESTS < 500 per packaged key** across the whole freeze.
+  Source 2 also reads both legacy journals for cumulative reconciliation.
+  Keep each legacy drain below 500 calls. Count requests including all parts
   and client retries, regardless of the number of reviews. Losing the anchor,
   duplicate or rewritten rows, an incomplete record, wrong principal,
   route, provider or account, a retry, failure, missing or inexact usage,
   or **any single zero-total completion** ends the run. This deliberately
   includes upstream errors and a zero hidden beside a good completion.
   Reject startedAt or endedAt more than 2 s ahead of observation.
-  Compare new opens and completions, input and output exactly against
-  cumulative key deltas. On a mismatch repeat journal, usage, journal
+  Source 1 compares new opens and completions, input and output exactly
+  against cumulative packaged key deltas. On a mismatch repeat journal, usage, journal
   once within the same 9 s deadline. Persistent disagreement trips.
   Never restart either allowance.
 * Input already includes cached reads and writes. Output includes reported
@@ -55,8 +69,12 @@ the Node process pinned by `kubernetes/apps/apps/llm-router/router.yaml`.
   even with advancing scrapes. Require exact agreement at proof and final
   drain. Prove clock differences below 2 s throughout.
 * The Prometheus cap uses the two routes across statuses and keys, and
-  router-wide attempts and tokens. Never deduct background traffic. Other
-  accounts can trip it early. Require exclusive reviewer use of serving
+  router-wide attempts and tokens. During legacy drain it also checks
+  each node_exporter reply delta against the corresponding legacy journal.
+  Require exact replies and no opens at `legacy.drained`. Any subsequent
+  legacy activity trips. Keep those calls in the route totals through G.
+  Never deduct background traffic. Other accounts can trip it early.
+  Require exclusive reviewer use of serving
   accounts and routes for exact reconciliation. Arrange quiet across all
   consumers, including dev workers, route pointers and specpulse-app
   (`key_f01d078c1542`, 04:00Z). A quiet notice alone proves nothing.
@@ -91,9 +109,10 @@ authorization.
 
 > We accept the shared router accounting risk for this window. Both caps
 > depend on the same journal and its 500-row page (F). Source 1 checks
-> legacy and packaged reply counts, but has no independent observation
-> during `*.start` (up to 180 s each) or `stopped` intervals. Source 2
-> has no independent observation at all. Both caps can miss omitted or
+> packaged reply counts while ready or draining. Source 2 checks legacy
+> replies through drain and is the sole spending cap on legacy in C–D.
+> Neither has independent observation during `*.start` (up to 180 s each)
+> or `stopped` intervals. Both caps can miss omitted or
 > indefinitely incomplete work, including calls that never yield a reply.
 > Neither cap bounds quota points. We accept exposure of **up to 100 points of every reachable plan bucket**
 > per cycle, including completely unobserved work, on verified subscription-only
@@ -122,8 +141,10 @@ lists. The gauges cannot reconcile both caps, even on a quiet router.
 
 ## Bound each allowance before authorizing it
 
-Record **two independent worst cases** for the whole window including C–D,
-the stopped interval and handoff. Include proofs, prewarming and rollback in
+Record **two independent worst cases** for packaged traffic, including
+the stopped interval and handoff. Only the Prometheus bound covers C–D
+legacy traffic. Reserve that drain separately when evaluating the
+packaged key bound. Include proofs, prewarming and rollback in
 the overall budget separately. Approve only if **each** calculation fits on
 its own. No limits, rates or paid entitlements are approved by this document.
 
@@ -161,18 +182,19 @@ its own. No limits, rates or paid entitlements are approved by this document.
    inventory of all allowed calls. Do not infer U from the optional
    Fable 40k output setting. Reserve any out-of-band probes separately.
 4. Use these conservative exposure intervals. Key reads run every 3 s
-   with a 9 s hard budget, legacy textfile age up to 25 s, new service
-   activation up to 180 s. Reserve **210 s detection + 60 s containment**
+   with a 9 s hard budget. New service activation takes up to 180 s.
+   Reserve **210 s detection + 60 s containment**
    for Source 1. Prometheus polls every 5 s with a 12 s deadline, scrape
-   age up to 45 s and 2 s clock tolerance. Reserve **70 + 60 s** for
-   Source 2. These cover the remote alarms (11/14 s), one crossing poll,
+   age up to 45 s, legacy textfile age up to 25 s and 2 s clock tolerance.
+   Reserve **70 + 60 s** for Source 2. These cover the remote alarms
+   (11/14 s), one crossing poll,
    and launch inside the first 10 s of containment. Verify the bounds in
    rehearsal. Unrecorded work has no such detection guarantee and needs
    the shared-failure decision above.
 
 | Independently evaluated cap | Already counted request bound N | Reported token bound T | Additional requests D |
 |---|---:|---:|---:|
-| Per key, summed across both | `2 × (REQUESTS − 1)` | `2 × (TOKENS − 1)` | `I + B(270)` |
+| Packaged keys, summed across both | `2 × (REQUESTS − 1)` | `2 × (TOKENS − 1)` | `I + B(270)` |
 | Prometheus | `min(PROM_REQUESTS − 1, PROM_ATTEMPTS − 1)` | `PROM_TOKENS − 1` | `I + B(130)` |
 
 For each row, before the crossing burst the monitored successful requests
@@ -215,7 +237,7 @@ the lab. Prepare these commands on each stop console.
    two unchanged scrapes. Start both commands below, one per machine,
    with fresh absent ID files. Wait for both baselines. Send exactly one
    authorized, small metered request per account using the corresponding
-   host's key and real route. Use controlled lab placement and verify
+   host's packaged lab key and real route. Use controlled lab placement and verify
    the actual target. Exercise cache reads and writes and Codex reasoning.
    Capture `x-trajectory-id` at the client. Independently match principal,
    ID, route, model, provider, serving account, single completed attempt,
@@ -241,7 +263,11 @@ the lab. Prepare these commands on each stop console.
    reply/drain, both 0.3.0 status feeds, HOLD, stopped interval, CUT and
    final handoff. Confirm one baseline per source, cumulative counts and
    exit 0 with one call per counted review. Bind each seat increment to
-   the right key. Repeat with reversed key arguments, swapped tunnels,
+   the right key. Use separate disposable legacy and packaged pairs.
+   Prove legacy calls count toward the route cap while packaged deltas
+   stay zero, then cross a route limit by adding packaged calls to the
+   legacy drain. Verify a missing legacy reply and a call after legacy
+   drain each trip Source 2. Repeat with reversed key arguments, swapped tunnels,
    stale or out-of-order files, a missing ready marker, premature finish
    during paused idle HOLD and finish after CUT without the owner's
    authorization marker. Require exit 2 on the affected console and an
@@ -256,8 +282,9 @@ the lab. Prepare these commands on each stop console.
    **E. Strictness.** In separate lab runs force a router retry even if
    it ultimately succeeds, an upstream failure and a real multipart job
    making several calls for one counted review. Each must abort the window
-   with TRIP, bell and exit 2. Both caps reject retries and failures.
-   Source 1 rejects excess completions when replies fall due or at drain.
+   with TRIP, bell and exit 2. Both caps reject packaged retries and failures.
+   Source 2 rejects legacy retries and failures. Require excess completions
+   to trip when replies fall due or at drain on the respective watcher.
    For legacy, HOLD and CUT record per host and job the request IDs, attempt
    outcomes, calls and seat review increments. Measure the calls-to-reviews
    ratio for clean and multipart jobs, including part and integration calls.
@@ -267,11 +294,15 @@ the lab. Prepare these commands on each stop console.
    **F. Journal dependency.** Disconnect the journal with both other
    counters healthy. Separately replay a full page that loses the anchor
    and a 500-row page after an empty baseline. Prove both watchers trip
-   and exit 2 in each case on each key. Use lab fixtures for the boundary,
+   and exit 2 in each case on each packaged key. Repeat for the legacy
+   journals on Source 2. Use lab fixtures for the boundary,
    keeping real REQUESTS below 500. Record the signed per-key limits,
    retained anchor and page counts. Missing proof blocks authorization.
-3. **Faults.** Replay valid payloads through a lab fault proxy. Freeze
-   key totals while advancing since, then freeze exporter values with
+3. **Faults.** Replay valid payloads through a lab fault proxy. Verify
+   zero requests with null firstAt and lastAt arm successfully. Set
+   journalSince one millisecond past baseline before arming and separately
+   during polling with unchanged counts. Require refusal and TRIP respectively.
+   Freeze key totals while advancing since, then freeze exporter values with
    fresh timestamps, in each case with a new metered journaled reply.
    Inject future start and end times, a one-hour cache rewrite with
    unchanged totals and a scrape counting a clearly later completion.
@@ -315,7 +346,7 @@ the lab. Prepare these commands on each stop console.
    8477/8478 and no new sends. Record lost in-flight work for H. Drill
    this path from alarm through verification within 60 s.
 6. **Parallel key kill — owner-gated.** Require the owner's written
-   pre-authorization for this window, both exact IDs, designated credential
+   pre-authorization for this window, exact ID pairs by phase, designated credential
    holder and alternate, revocation, recovery and replacement plan.
    Exercise only disposable lab keys in rehearsal. On trip the authorized
    holder independently issues authenticated `DELETE /admin/v1/keys/:id`
@@ -346,7 +377,8 @@ blocks the freeze. Use this ledger format.
 run / UTC / lab build and inventory hashes / resolved targets / config revision / binaries
 operator / alternate / machines and clock offsets / phase / fault / controller and lock state
 host / key ID / route / account / provider / model / probe ID / outcome / attempts
-key-age preflight UTC / key before→after and since, firstAt / cache writes including 1h / replies and opens
+journal preflight UTC / packaged key before→after, since, baseline_ms, journalSince / cache writes including 1h / replies and opens
+legacy expiry and rollback deadline / C–D single-cap approval by Codex and Fable in writing, UTC
 E job, calls, counted reviews, ratio / retry, failure and multipart trips / owner acceptance UTC
 F per-key REQUESTS / journal anchor and page counts / both outage and truncation trips
 scrape timestamps / pod UID and restarts / route, account, kind deltas / journal match

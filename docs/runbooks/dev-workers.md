@@ -1081,6 +1081,11 @@ Record end UTC minus reserve as the latest abort time. Recalculate before each
 step and as exposure grows. Abort at the earlier of that time and the owner's
 deadline without a signed release. Keep containment in force if recovery runs long.
 
+**Credential preflight.** Legacy Claude key `key_f856495c9b0c` expires at
+**2027-01-05T07:48:18Z**. Verify that the entire window, including any
+rollback to legacy, will finish before then. Otherwise the owner must
+renew the credential first and recheck the plan before scheduling.
+
 [ailab #2526](https://git.chifor.me/cchifor/ailab/pulls/2526) merged at
 `3b2ec59b`. Verify it is included in staged main. Pin that main for rollback.
 Prepare two separately reviewed PR heads against main, HOLD on the pin and
@@ -1110,13 +1115,24 @@ no enforced spending limit for these ordinary keys. Require that **both
 reviewers + owner explicitly accept the router common mode (condition revision)**.
 Subscription balances are incomplete and refreshed opportunistically.
 Use the evidence guide's signed revision. Both caps depend on the journal.
-Source 1 has no independent observation during `*.start` and `stopped`
-intervals. Source 2 has none at all. On the day, prove subscription-only
+Source 1 checks packaged replies only while ready or draining. Source 2
+checks legacy replies through drain. Neither has independent observations
+during packaged startup or stopped intervals. On the day, prove subscription-only
 isolation at the provider with no paid fallback, payable credits or overage.
 Require owner approval for **up to 100 points of every reachable plan bucket**
 per cycle even for entirely unobserved work. Neither cap limits quota
 points. Record `llm_router_account_limit_used_percent` per serving account
 at baseline, each phase and the end as an advisory tripwire.
+
+**C–D single-cap interval (round 1, item 10).** Source 2
+(`cap_watch_prom.py`, route-level Prometheus) is the only spending cap on
+the legacy drain. Keep the legacy stop and drain checks in force. Source 1
+(`cap_watch.py`) arms only the two packaged keys before freeze entry and
+keeps one cumulative request and token allowance per key through E–G,
+including HOLD, CUT and handoff. Neither legacy key is armed in Source 1.
+The operator must ask Codex and Fable in the narrow fix-check whether they
+approve this single-cap interval. Record **both reviewers' written approvals
+before the window**. A missing approval blocks freeze entry.
 
 Obtain the owner's separate **advance authorization for parallel key
 revocation** and a named credential holder and alternate. DELETE is
@@ -1145,14 +1161,14 @@ equivalents during lab proofs.
 
 ```bash
 W=scripts/reviewer-window
-K1=key_f856495c9b0c
-K2=key_4fdbe2b833fe
+K1=key_c19cc30b15eb
+K2=key_aaf98a32f70f
 PLAN="$ESCROW/plan.json"
 # Both watcher machines
 kubectl --context admin@ai -n llm-router port-forward deploy/llm-router 8787:8787
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:18478:127.0.0.1:8478 "$REVIEWER_1"
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:28478:127.0.0.1:8478 "$REVIEWER_2"
-# Key machine only, for the legacy node_exporter textfiles
+# Prometheus machine only, for the legacy node_exporter textfiles
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:19100:127.0.0.1:9100 "$REVIEWER_1"
 ssh -N -o ExitOnForwardFailure=yes -L 127.0.0.1:29100:127.0.0.1:9100 "$REVIEWER_2"
 # Prometheus machine only
@@ -1161,29 +1177,32 @@ kubectl --context admin@ai -n monitoring port-forward svc/kube-prometheus-stack-
 
 Build and sign the same plan on both machines. Replace the illustrative
 account lists with **every eligible account** from the verified route
-configuration including fallback. Compare both host and key IDs with
+configuration including fallback. Compare the host and key IDs with
 inventory, protected provisioning records, actual host traffic, router
-grants, expiry and journal. Verify both reviewers retain the same keys
-through legacy, HOLD and CUT. Reject drift, swapped bindings, other
-consumers of either key or unverified production mappings.
+grants, expiry and journal. Verify `key` is the packaged ID for HOLD and
+CUT. Source 2 also reads the `legacy_key` journal to reconcile the drain
+against the same route. Reject drift, swapped bindings, other consumers
+of any key or unverified production mappings.
 
 ```json
 {
-  "reviewer-1": {"key":"key_f856495c9b0c","route":"pool-claude","accounts":["claude","claude-2"]},
-  "reviewer-2": {"key":"key_4fdbe2b833fe","route":"pool-codex","accounts":["codex","codex-2"]}
+  "reviewer-1": {"key":"key_c19cc30b15eb","legacy_key":"key_f856495c9b0c","route":"pool-claude","accounts":["claude","claude-2"]},
+  "reviewer-2": {"key":"key_aaf98a32f70f","legacy_key":"key_4fdbe2b833fe","route":"pool-codex","accounts":["codex","codex-2"]}
 }
 ```
 
 Follow the [evidence guide](reviewer-cap-evidence.md) in full. Record
-owner-approved positive cumulative REQUESTS and TOKENS per key and
+owner-approved positive cumulative REQUESTS and TOKENS per packaged key and
 PROM_ATTEMPTS, PROM_TOKENS and PROM_REQUESTS across the freeze, WINDOW_END
-and rollback reserve. Run the item-5 key-age preflight today and again
-before arming. For both IDs record the 30-day usage and retention checks
-and require `firstAt + 2592000000 > (WINDOW_END + 300) * 1000` for nonempty
-keys. Continuous use beyond 30 days blocks arming. Verify both exposure
+and rollback reserve. Run the item-5 journal preflight today and again
+before arming. For K1 and K2 record the 30-day usage and require
+`journalSince <= baseline_ms` at arming and on every read. Fix each
+baseline at the router's initial `since + 2592000000` in milliseconds.
+Refuse to arm or TRIP on missing coverage or pruning past that instant.
+A zero-request key can have null `firstAt` and `lastAt`. Verify both exposure
 bounds, quiet interval, coverage and clock alignment. Run the live proofs,
-normal-mode low limits, loss,
-mid-play, legacy, parallel kill and console drills **only in the isolated
+normal-mode low limits, loss, mid-play, legacy, parallel kill and console
+drills **only in the isolated
 lab rebuilt on window day**. Require completed evidence before authorization.
 
 Require both additional proofs in the isolated lab and attach the results
@@ -1194,9 +1213,10 @@ to the ledger. Missing evidence blocks the freeze.
   calls-to-reviews ratio per host, phase and job. Require the owner's
   signed acceptance of the ratios and this strict abort behavior.
 * **F.** The journal is a hard dependency of both caps. Its 500-row page
-  requires **1 ≤ REQUESTS < 500 per key** for the freeze. Prove both
-  watchers trip on journal loss, anchor eviction and a full page after
-  an empty baseline with other counters healthy.
+  requires **1 ≤ REQUESTS < 500 per packaged key** for the freeze. Keep
+  each legacy drain below 500 calls too. Prove both watchers trip on
+  packaged journal loss, anchor eviction and a full page after an empty
+  baseline with other counters healthy. Repeat for Source 2's legacy journals.
 
 **Production stop card.** On each stop machine check the pin, inventory
 digest, resolved hosts, SSH identity and read-only privilege escalation.
@@ -1221,15 +1241,15 @@ Acknowledge every handoff before standing down. Either watcher operator
 acts immediately on TRIP or monitoring loss. Announce launch. The backup
 takes over after **5 s** without confirmation. Launch within **10 s**
 and verify containment within **60 s**, measured from the trip or missed
-heartbeat deadline. In parallel revoke both keys under the recorded
-authorization. If blocked by a play or lock, escalate and invoke the
-drilled console path immediately. Check both recaps, publishers and
+heartbeat deadline. In parallel revoke the affected pair of keys under
+the recorded phase-specific authorization. If blocked by a play or lock,
+escalate and invoke the drilled console path immediately. Check both recaps, publishers and
 timers stopped and disabled or absent, PID 0, ports 8477/8478 quiet,
 no pending restart and open calls accounted for. Maintain the freeze
 and follow H on any failure.
 
 **C. Freeze, audit and drain (2, 4, 5).** Arm **before freeze entry**.
-Arrange an idle starting instant on both keys with zero in flight, settled
+Arrange an idle starting instant on all four keys with zero in flight, settled
 legacy textfiles and two unchanged scrapes. Legacy can still serve queued
 work after arming. From separate watcher machines start both commands
 with fresh paths. Never restart or rebaseline. On **each** watcher machine
@@ -1279,9 +1299,10 @@ and usage, including trickling responses. Prometheus sleeps 5 s with
 12 s total and 45 s maximum scrape age. A continuous 45 s without
 reconciliation, including open calls, trips Prometheus. Treat silence by 11 s (keys)
 or 14 s (Prometheus), stale beats, blocked tee, HUP, suspend, unexpected
-exit or alarm loss exactly like TRIP. Both allowances stay cumulative
-through C–G. Controls only change the status checks. Never remove a marker
-or advance twice without the corresponding heartbeat or DRAINED.
+exit or alarm loss exactly like TRIP. The packaged key and route allowances
+stay cumulative through C–G. Only the route allowance covers legacy traffic.
+Never remove a marker or advance twice without the corresponding heartbeat
+or DRAINED.
 
 Enforce an independent Gitea merge freeze across **all eleven** targets,
 including manual, admin, queued and bot merges. Record enforcement and check
@@ -1321,7 +1342,7 @@ then re-read all pages as both bots and repeat the audit until clear. Abort on
 unexplained changes, incomplete data or unresolved drafts.
 
 Require **zero in-flight legacy calls** on each host before archiving. Cross-check
-jobs, journals, pending deliveries, both key usage views (`.usage.open == 0`)
+jobs, journals, pending deliveries, both legacy key usage views (`.usage.open == 0`)
 and stopped services. Complete steps 4–6 including off-host verification and
 restore checks. Run `pre=$(window_audit pre "$freeze")` with writers stopped.
 Reconcile all changes and preserve this pre-activation ledger and its checksums.
@@ -1621,9 +1642,11 @@ The owner separately authorizes lifting the freeze and resuming legacy merges.
    ```
 
    Require every timer inactive and disabled. In C wait for a fresh legacy
-   metrics publication on each host after drain, with every reply reconciled.
-   On both machines `touch "$ESCROW/controls/legacy.drained"`. Require
-   DRAINED legacy.drained, then stopped heartbeats. From here through D
+   metrics publication on each host after drain, with every reply reconciled
+   to its legacy journal on the Prometheus machine. On both machines
+   `touch "$ESCROW/controls/legacy.drained"`. Require the Prometheus
+   `legacy.drained` heartbeat and the key watcher's DRAINED legacy.drained
+   followed by stopped heartbeats. From here through D
    and between HOLD and CUT, any new request before the next start marker
    trips. Both cumulative caps stay armed. Recheck the drain, then from
    `ansible/` run `ansible-playbook -i ../inventory/hosts.yml reviewers.yml -t reviewbot -e pr_reviewer_mode=off`
