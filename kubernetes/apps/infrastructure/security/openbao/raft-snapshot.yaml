@@ -1,0 +1,676 @@
+# The nightly OpenBao raft snapshot, and the operator's manual restore drill (ADR 0010 "OpenBao raft snapshots";
+# docs/runbooks/openbao-recovery.md "Raft snapshot").
+#
+# WHY. A wipe loses every KV document nothing re-seeds, and the transit keys are recoverable ONLY from a raft snapshot
+# (openbao-recovery.md, the TRANSIT and OPERATOR-OWNED rows). Until now a snapshot was taken by hand before an upgrade.
+#
+# THE NIGHTLY, CronJob `openbao-snapshot`, 00:30Z. Three containers share one memory volume:
+#   1. snapshot (the openbao image, the SERVER's digest): logs in with a projected ServiceAccount token (role
+#      openbao-snapshot, raft-snapshot-provision-job.yaml: `read` on sys/storage/raft/snapshot only, a 5-minute
+#      batch token), saves the snapshot and checks it: exactly meta.json, state.bin, SHA256SUMS and
+#      SHA256SUMS.sealed, and SHA256SUMS lists and verifies meta.json and state.bin.
+#   2. encrypt (sops): encrypts it to the owner's escrow recipient (inlined below; the script test holds it equal to
+#      scripts/escrow/recipient.txt), checks the envelope names that recipient and no other key, writes
+#      openbao-<UTC>-<8 random hex>.snap.sops and its .sha256 sidecar (the plaintext's and the ciphertext's digests),
+#      and removes the plaintext whatever happens.
+#   3. upload (rclone): two PUTs into bucket `openbao-snapshots` on versitygw, the ciphertext first and the sidecar last
+#      (the completion marker), and logs both local digests. The key (Secret `openbao-snapshots-uploader`) may
+#      PutObject and AbortMultipartUpload only: it cannot list, GET or HEAD, so the uploader never checks the
+#      destination or reads anything back. No tags (a tagged PUT is refused). Both PUTs carry Content-MD5 and
+#      `If-None-Match: *`, which versitygw enforces: bytes changed on the way get 400 BadDigest and are not stored,
+#      and a name that exists (a replay or a collision) gets 412 PreconditionFailed and keeps the first body; either
+#      fails the Job. So its success, the two PUTs' 2xx, means intact bytes under a new name. The names are unique
+#      too (the UTC second plus random hex). The bucket has no versioning (501) and no object lock. Nothing deletes a
+#      snapshot anywhere: about 1 MB a night, not pruned yet (docs/runbooks/openbao-recovery.md says how, with the
+#      gateway admin key).
+# VERIFICATION happens off-site, with the read-only key: CronJob `rclone-openbao` (backup-offsite/rclone-openbao-cronjob.yaml,
+# 01:00Z) lists the bucket, downloads each pair not yet at gdrive-crypt:openbao-snapshots, checks the ciphertext
+# against its sidecar BEFORE any Drive write, copies exactly the verified files (copy --immutable) and cryptchecks
+# them. It fails without tonight's pair. OpenBaoSnapshotStale and OpenBaoSnapshotFailed (backup-rules.yaml) watch this
+# CronJob; OpenBaoSnapshotVerifyFailed and OpenBaoSnapshotUnverified watch the verifier.
+#
+# WHAT A SNAPSHOT IS. The whole vault: every secret, every transit key, the token store. It is barrier-encrypted, so
+# it opens only with the unseal key, which this CronJob never holds; and the sops layer means only the owner's escrow
+# identity (passphrase-protected, docs/runbooks/owner-escrow.md) can even reach the barrier-encrypted bytes. The
+# nightly snapshots never carry the unseal key (ADR 0021 §5, tier 0).
+#
+# THE DRILL, CronJob `openbao-snapshot-drill`: SUSPENDED, with an impossible schedule; only the operator starts it
+# (`kubectl create job --from=cronjob/openbao-snapshot-drill`). Its pod is ROOT-EQUIVALENT, said plainly: it holds a
+# full snapshot, the unseal key and the breakglass token, which is the material openbao-0 and the unsealer already
+# hold in this namespace. It inventories the live vault read-only, snapshots it, restores the snapshot with -force into
+# a throwaway server bound to 127.0.0.1 inside the pod (raft on a memory volume, no service registration), unseals it
+# with the live key, inventories it again with the snapshot-era breakglass token, and prints only MATCH or MISMATCH and
+# counts. The same script runs in scripts/tests/test_openbao_raft_snapshot.py against two disposable OpenBao servers.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openbao-snapshot
+  namespace: openbao
+  labels: { app.kubernetes.io/name: openbao-snapshot, app.kubernetes.io/component: backup }
+# No Kubernetes RBAC at all. Its only use is the OpenBao login: the projected token below, mounted into the snapshot
+# container only. That token carries the kube-apiserver's default audience, as every other k8s-auth login here does
+# (the roles keep audience ""), and the egress policy below does not reach the kube-apiserver.
+automountServiceAccountToken: false
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: openbao-snapshot-script
+  namespace: openbao
+  labels: { app.kubernetes.io/name: openbao-snapshot }
+data:
+  check.sh: |
+    # Sourced by snapshot.sh and drill.sh. check_snapshot <file> <scratch dir that does not exist yet>: the file is
+    # a gzip tar of EXACTLY meta.json, state.bin, SHA256SUMS and SHA256SUMS.sealed, and SHA256SUMS lists exactly
+    # meta.json and state.bin and verifies (an empty SHA256SUMS would verify nothing, so its names are checked first).
+    # Prints one line; returns 1 on any failure.
+    check_snapshot() {
+      cs_f=$1; cs_d=$2
+      tar tzf "$cs_f" > "$cs_d.members" || { echo "FAIL snapshot-not-a-gzip-tar"; return 1; }
+      [ "$(LC_ALL=C sort "$cs_d.members" | tr '\n' ' ')" = "SHA256SUMS SHA256SUMS.sealed meta.json state.bin " ] ||
+        { echo "FAIL snapshot-members"; return 1; }
+      mkdir "$cs_d" && tar xzf "$cs_f" -C "$cs_d" || { echo "FAIL snapshot-extract"; return 1; }
+      [ "$(awk '{print $2}' "$cs_d/SHA256SUMS" | LC_ALL=C sort | tr '\n' ' ')" = "meta.json state.bin " ] ||
+        { echo "FAIL snapshot-sums-names"; return 1; }
+      (cd "$cs_d" && sha256sum -c SHA256SUMS >/dev/null 2>&1) || { echo "FAIL snapshot-sums-verify"; return 1; }
+      rm -rf "$cs_d" "$cs_d.members"
+      echo "snapshot verified: 4 members, SHA256SUMS OK, $(wc -c < "$cs_f") bytes"
+    }
+    # transit_fp <`bao read -format=json transit/keys/<k>` output> <version>: prints the sha256 of that version's
+    # public_key line, read inside THAT version's object only (it stops at the object's closing brace), and returns 1
+    # when the object or its public key is missing: never the digest of nothing or of another version's key. A
+    # symmetric key has no public key: it prints `symmetric-<type>` (the drill compares it beside the latest version).
+    # An unknown type returns 1.
+    transit_fp() {
+      tf_t="$(sed -n 's/^    "type": "\([^"]*\)",\{0,1\}$/\1/p' "$1")"
+      case "$tf_t" in
+        aes128-gcm96|aes256-gcm96|chacha20-poly1305|xchacha20-poly1305|hmac) echo "symmetric-$tf_t"; return 0 ;;
+        ecdsa-p256|ecdsa-p384|ecdsa-p521|ed25519|rsa-2048|rsa-3072|rsa-4096) ;;
+        *) return 1 ;;
+      esac
+      awk -v v="\"$2\": {" '
+        !inb && index($0, v) { inb = 1 }
+        inb {
+          d += gsub(/[{]/, "{") - gsub(/[}]/, "}")
+          if ($0 ~ /^ *"public_key": "[^"]+",?$/) { pk = $0; n++ }
+          if (d <= 0) exit
+        }
+        END { if (n == 1) print pk }' "$1" > "$1.pk"
+      [ -s "$1.pk" ] || { rm -f "$1.pk"; return 1; }
+      sha256sum < "$1.pk" | cut -d' ' -f1
+      rm -f "$1.pk"
+    }
+  snapshot.sh: |
+    #!/bin/sh
+    # Container 1 of 3 (the openbao image). Never prints the JWT or the OpenBao token.
+    set -eu
+    umask 077
+    W="${WORK:-/work}"
+    JWT="${JWT_FILE:-/var/run/secrets/openbao-snapshot/token}"
+    . "${SCRIPTS:-/scripts}/check.sh"
+    trap 'rm -rf "$W/check" "$W/check.members"' EXIT
+    [ -s "$JWT" ] || { echo "FAIL no projected ServiceAccount token at $JWT"; exit 1; }
+    # The JWT travels in the request body (jwt=@file), never on a command line; the answer is captured, not printed.
+    BAO_TOKEN="$(bao write -field=token auth/kubernetes/login role=openbao-snapshot jwt=@"$JWT")" ||
+      { echo "FAIL login as role openbao-snapshot"; exit 1; }
+    [ -n "$BAO_TOKEN" ] || { echo "FAIL login returned no token"; exit 1; }
+    export BAO_TOKEN
+    STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
+    bao operator raft snapshot save "$W/openbao.snap" || { rm -f "$W/openbao.snap"; echo "FAIL snapshot save"; exit 1; }
+    unset BAO_TOKEN
+    check_snapshot "$W/openbao.snap" "$W/check" || { rm -f "$W/openbao.snap"; exit 1; }
+    printf '%s\n' "$STAMP" > "$W/stamp"
+    echo "snapshot $STAMP taken"
+  encrypt.sh: |
+    #!/bin/sh
+    # Container 2 of 3 (sops). The plaintext snapshot leaves the volume on EVERY exit, success or not.
+    set -eu
+    umask 077
+    W="${WORK:-/work}"
+    PLAIN="$W/openbao.snap"
+    trap 'rm -f "$PLAIN"' EXIT
+    R="${RECIPIENT:?RECIPIENT is required}"
+    case "$R" in age1*) ;; *) echo "FAIL the recipient is not an age public key"; exit 1 ;; esac
+    STAMP="$(cat "$W/stamp")"
+    case "$STAMP" in
+      [0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z) ;;
+      *) echo "FAIL bad stamp"; exit 1 ;;
+    esac
+    [ -s "$PLAIN" ] || { echo "FAIL no snapshot to encrypt"; exit 1; }
+    # The UTC second plus 8 random hex, so no two runs ever ask for the same name. The uploader cannot check whether
+    # a name exists; its `If-None-Match: *` PUT (upload.sh) makes the store refuse one that does, with 412.
+    RND="$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+    case "$RND" in [0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) echo "FAIL no random suffix"; exit 1 ;; esac
+    ID="$STAMP-$RND"
+    NAME="openbao-$ID.snap.sops"
+    # From inside the empty volume, so no .sops.yaml creation rule can apply: the recipient is --age's alone.
+    cd "$W"
+    sops encrypt --age "$R" --input-type binary --output-type json --output "$W/$NAME" "$PLAIN" ||
+      { rm -f "$W/$NAME"; echo "FAIL sops encrypt"; exit 1; }
+    # The envelope names exactly one recipient, the pinned one, and no other key source.
+    got="$(grep -o '"recipient": *"[^"]*"' "$W/$NAME" | sed 's/.*"\([^"]*\)"$/\1/')"
+    [ "$got" = "$R" ] || { rm -f "$W/$NAME"; echo "FAIL the envelope's recipients are not exactly the pinned one"; exit 1; }
+    # Every key entry of every kind (age, pgp, kms, gcp_kms, azure_kv, hc_vault) carries an "enc" field: one in all.
+    [ "$(grep -c '"enc": *"' "$W/$NAME")" = 1 ] || { rm -f "$W/$NAME"; echo "FAIL the envelope carries another key"; exit 1; }
+    p="$(sha256sum "$PLAIN" | cut -d' ' -f1)"
+    c="$(sha256sum "$W/$NAME" | cut -d' ' -f1)"
+    printf '%s  %s\n%s  %s\n' "$p" "openbao-$ID.snap" "$c" "$NAME" > "$W/$NAME.sha256"
+    rm -f "$PLAIN"
+    printf '%s\n' "$NAME" > "$W/name"
+    echo "encrypted to $R: $NAME (plaintext sha256 $p, ciphertext sha256 $c); plaintext removed"
+  upload.sh: |
+    #!/bin/sh
+    # Container 3 of 3 (rclone). Two PUTs and nothing else. The key (Secret openbao-snapshots-uploader) may PutObject
+    # and AbortMultipartUpload only: it cannot list, GET or HEAD, so nothing here checks the bucket, the destination or
+    # reads anything back (--s3-no-check-bucket --s3-no-head --no-check-dest; no --immutable, which HEADs). The Job's
+    # success is the two PUTs' 2xx, which the store gives only to intact bytes under a new name. The off-site verifier (backup-offsite/rclone-openbao-cronjob.yaml, 01:00Z, the
+    # read-only key) downloads each new pair and checks the ciphertext against this sidecar before anything leaves.
+    set -eu
+    umask 077
+    W="${WORK:-/work}"
+    DEST="${DEST:-obs:openbao-snapshots}"
+    NAME="$(cat "$W/name")"
+    case "$NAME" in
+      openbao-[0-9][0-9][0-9][0-9][0-9][0-9][0-9][0-9]T[0-9][0-9][0-9][0-9][0-9][0-9]Z-[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f].snap.sops) ;;
+      *) echo "FAIL bad name"; exit 1 ;;
+    esac
+    [ ! -e "$W/openbao.snap" ] || { echo "FAIL the plaintext snapshot is still in the volume"; exit 1; }
+    [ -s "$W/$NAME" ] && [ -s "$W/$NAME.sha256" ] || { echo "FAIL nothing to upload"; exit 1; }
+    plain="$(awk -v n="${NAME%.sops}" '$2 == n {print $1}' "$W/$NAME.sha256")"
+    want="$(awk -v n="$NAME" '$2 == n {print $1}' "$W/$NAME.sha256")"
+    [ "$(sha256sum "$W/$NAME" | cut -d' ' -f1)" = "$want" ] || { echo "FAIL the ciphertext does not match its digest"; exit 1; }
+    # The ciphertext first; its .sha256 last, as the completion marker: a sidecar in the bucket means both PUTs
+    # returned 2xx. copyto, one file per call (a directory copy fails under this key), and no tags (a tagged PUT is
+    # refused). Each PUT carries Content-MD5 (rclone's own on a single-part upload: these files are far under its
+    # 200 MiB cutoff, the volume holds 64 MiB) and `If-None-Match: *`. versitygw enforces both (the operator's
+    # probes, 2026-12-20): a wrong digest is 400 BadDigest and stores nothing; a name that exists is 412
+    # PreconditionFailed and keeps the first body. Either fails this Job (set -e), so OpenBaoSnapshotFailed fires.
+    rclone copyto "$W/$NAME" "$DEST/$NAME" --s3-no-check-bucket --s3-no-head --no-check-dest --header-upload "If-None-Match: *"
+    rclone copyto "$W/$NAME.sha256" "$DEST/$NAME.sha256" --s3-no-check-bucket --s3-no-head --no-check-dest --header-upload "If-None-Match: *"
+    echo "uploaded $NAME ($(wc -c < "$W/$NAME" | tr -d ' ') bytes, plaintext sha256 $plain, ciphertext sha256 $want) and $NAME.sha256; not read back (the key cannot read): rclone-openbao verifies it at 01:00Z"
+    rm -f "$W/$NAME" "$W/$NAME.sha256"
+  drill.sh: |
+    #!/bin/sh
+    # The manual real-data drill. ROOT-EQUIVALENT (see the file header). Prints only MATCH or MISMATCH and counts:
+    # never a key, a token, a value or a path name. Exit 0 only when every check matches.
+    set -eu
+    umask 077
+    W="${WORK:-/work}"
+    LIVE_ADDR="${LIVE_ADDR:-https://openbao-0.openbao-internal.openbao.svc.cluster.local:8200}"
+    LIVE_CACERT="${LIVE_CACERT-/tls/ca.crt}"
+    KEYS="${KEYS_DIR:-/keys}"
+    BGFILE="${BREAKGLASS_FILE:-/breakglass/root_token}"
+    PORT="${DRILL_PORT:-18200}"
+    LOCAL="http://127.0.0.1:$PORT"
+    . "${SCRIPTS:-/scripts}/check.sh"
+    SPID=""
+    cleanup() {
+      [ -z "$SPID" ] || kill "$SPID" 2>/dev/null || true
+      [ -z "$SPID" ] || wait "$SPID" 2>/dev/null || true
+      rm -rf "${W:?}/raft" "$W/inv" "$W/live.snap" "$W/throwaway" "$W/drill.hcl" "$W/server.log"
+    }
+    trap cleanup EXIT
+    for f in "$KEYS/unseal_key" "$KEYS/cluster_id" "$BGFILE"; do
+      [ -s "$f" ] || { echo "FAIL missing key material: $f"; exit 1; }
+    done
+    BG="$(cat "$BGFILE")"
+    # The two vaults are addressed ONLY through these: the live one with the breakglass token, the throwaway one at
+    # 127.0.0.1 with whatever token the step holds. The restore below goes to the throwaway with ITS root token, which
+    # the live vault would refuse even if it were mis-addressed.
+    live() { BAO_ADDR="$LIVE_ADDR" BAO_CACERT="$LIVE_CACERT" BAO_TOKEN="$BG" bao "$@"; }
+    copy() { BAO_ADDR="$LOCAL" BAO_CACERT="" BAO_TOKEN="${CT:-}" bao "$@"; }
+    mkdir -p "$W/inv" "$W/raft" "$W/throwaway"
+
+    keys_of() { sed -n 's/^ *"\(.*\)",\{0,1\}$/\1/p' "$1"; }
+    # list_keys <live|copy> <path> <out>: the keys under <path>, one per line. `bao list` exits 2 for an empty
+    # listing AND for a refusal (a 403, a missing mount's error): only exit 2 with nothing on stderr and exactly `{}`
+    # on stdout is an empty folder. Anything else fails the drill, so a subtree is never silently left out.
+    list_keys() {
+      lrc=0; "$1" list -format=json "$2" > "$3.json" 2> "$3.err" || lrc=$?
+      if [ "$lrc" -eq 0 ]; then
+        keys_of "$3.json" > "$3"
+      elif [ "$lrc" -eq 2 ] && [ ! -s "$3.err" ] && [ "$(tr -d '[:space:]' < "$3.json")" = "{}" ]; then
+        : > "$3"
+      else
+        rm -f "$3.json" "$3.err"; return 1
+      fi
+      rm -f "$3.json" "$3.err"
+    }
+    # inventory <live|copy> <out prefix>: cluster_id, every af/ path with its current version, every transit key with
+    # its latest version and the sha256 of that version's public key (transit_fp, check.sh; a symmetric key: its
+    # type), and the sha256 of the Relay witness.
+    inventory() {
+      run=$1; o=$2
+      "$run" status -format=json > "$o.status" || { echo "FAIL $run: status (sealed or unreachable)"; return 1; }
+      sed -n 's/^ *"cluster_id": "\([^"]*\)".*/\1/p' "$o.status" > "$o.cluster"
+      [ -s "$o.cluster" ] || { echo "FAIL $run: no cluster_id"; return 1; }
+      printf '%s\n' "" > "$o.queue"; : > "$o.raw"; n=1
+      while [ "$n" -le "$(wc -l < "$o.queue")" ]; do
+        dir="$(sed -n "${n}p" "$o.queue")"; n=$((n + 1))
+        list_keys "$run" "af/metadata/$dir" "$o.keys" || { echo "FAIL $run: kv list"; return 1; }
+        while IFS= read -r k; do
+          case "$k" in
+            */) printf '%s\n' "$dir$k" >> "$o.queue" ;;
+            *)
+              "$run" read -format=json "af/metadata/$dir$k" > "$o.meta" 2>/dev/null || { echo "FAIL $run: kv metadata"; return 1; }
+              v="$(sed -n 's/^ *"current_version": \([0-9][0-9]*\).*/\1/p' "$o.meta")"
+              [ -n "$v" ] || { echo "FAIL $run: kv metadata without a version"; return 1; }
+              printf '%s\t%s\n' "$dir$k" "$v" >> "$o.raw" ;;
+          esac
+        done < "$o.keys"
+      done
+      LC_ALL=C sort "$o.raw" > "$o.paths"
+      : > "$o.raw"
+      list_keys "$run" transit/keys "$o.keys" || { echo "FAIL $run: transit list"; return 1; }
+      while IFS= read -r k; do
+        "$run" read -format=json "transit/keys/$k" > "$o.key" 2>/dev/null || { echo "FAIL $run: transit read"; return 1; }
+        lv="$(sed -n 's/^ *"latest_version": \([0-9][0-9]*\).*/\1/p' "$o.key")"
+        [ -n "$lv" ] || { echo "FAIL $run: transit key without a latest version"; return 1; }
+        fp="$(transit_fp "$o.key" "$lv")" || { echo "FAIL $run: transit key without a readable latest public key"; return 1; }
+        printf '%s\t%s\t%s\n' "$k" "$lv" "$fp" >> "$o.raw"
+      done < "$o.keys"
+      LC_ALL=C sort "$o.raw" > "$o.transit"
+      if grep -q "^relay-budget/witness	" "$o.paths"; then
+        "$run" kv get -mount=af -field=witness relay-budget/witness > "$o.w" 2>/dev/null || { echo "FAIL $run: witness read"; return 1; }
+        sha256sum < "$o.w" | cut -d' ' -f1 > "$o.witness"
+      else
+        echo absent > "$o.witness"
+      fi
+      rm -f "$o.status" "$o.queue" "$o.raw" "$o.list" "$o.keys" "$o.meta" "$o.key" "$o.w"
+    }
+    # wait_for <0 = unsealed | 2 = sealed> <seconds>: the throwaway's `bao status` exit code.
+    wait_for() {
+      i=0
+      while [ "$i" -lt "$2" ]; do
+        rc=0; copy status >/dev/null 2>&1 || rc=$?
+        [ "$rc" -eq "$1" ] && return 0
+        i=$((i + 1)); sleep 1
+      done
+      return 1
+    }
+    wait_active() {
+      i=0
+      while [ "$i" -lt "$1" ]; do
+        copy read -format=json sys/leader 2>/dev/null | grep -q '"is_self": true' && return 0
+        i=$((i + 1)); sleep 1
+      done
+      return 1
+    }
+
+    # 1. The live inventory FIRST, read-only, and the live vault is the one openbao-keys belongs to.
+    inventory live "$W/inv/live"
+    [ "$(cat "$W/inv/live.cluster")" = "$(cat "$KEYS/cluster_id")" ] ||
+      { echo "cluster_id (live vault vs openbao-keys): MISMATCH"; echo "RESULT: MISMATCH"; exit 1; }
+    # 2. The snapshot, checked as the nightly checks it.
+    live operator raft snapshot save "$W/live.snap" || { echo "FAIL snapshot save"; exit 1; }
+    check_snapshot "$W/live.snap" "$W/check"
+    # 3. A throwaway server: loopback only, no service registration, raft on the memory volume.
+    cat > "$W/drill.hcl" <<EOF
+    storage "raft" {
+      path    = "$W/raft"
+      node_id = "snapshot-drill"
+    }
+    listener "tcp" {
+      address         = "127.0.0.1:$PORT"
+      cluster_address = "127.0.0.1:$((PORT + 1))"
+      tls_disable     = true
+    }
+    api_addr      = "http://127.0.0.1:$PORT"
+    cluster_addr  = "http://127.0.0.1:$((PORT + 1))"
+    disable_mlock = true
+    EOF
+    bao server -config="$W/drill.hcl" > "$W/server.log" 2>&1 &
+    SPID=$!
+    wait_for 2 60 || { echo "FAIL the throwaway server did not start"; exit 1; }
+    copy operator init -key-shares=1 -key-threshold=1 -format=json > "$W/throwaway/init.json"
+    awk '/"unseal_keys_b64"/ { getline; gsub(/[ ",]/, ""); print; exit }' "$W/throwaway/init.json" > "$W/throwaway/key"
+    sed -n 's/^ *"root_token": "\([^"]*\)".*/\1/p' "$W/throwaway/init.json" > "$W/throwaway/token"
+    rm -f "$W/throwaway/init.json"
+    [ -s "$W/throwaway/key" ] && [ -s "$W/throwaway/token" ] || { echo "FAIL throwaway init"; exit 1; }
+    tr -d '\n' < "$W/throwaway/key" | copy write sys/unseal key=- >/dev/null
+    wait_for 0 60 && wait_active 60 || { echo "FAIL the throwaway server did not come up"; exit 1; }
+    # The interlock: the server about to be overwritten is the throwaway, not the live vault.
+    copy status -format=json | sed -n 's/^ *"cluster_id": "\([^"]*\)".*/\1/p' > "$W/throwaway/cluster"
+    [ -s "$W/throwaway/cluster" ] && ! cmp -s "$W/throwaway/cluster" "$W/inv/live.cluster" ||
+      { echo "FAIL the throwaway server is not distinct from the live vault"; exit 1; }
+    # -force: the throwaway's seal is not the snapshot's, which is exactly the post-wipe case. OpenBao seals itself
+    # once the foreign keyring is in place; then only the snapshot-era (live) unseal key opens it.
+    CT="$(cat "$W/throwaway/token")" copy operator raft snapshot restore -force "$W/live.snap" ||
+      { echo "FAIL restore -force"; exit 1; }
+    rm -rf "$W/throwaway" "$W/live.snap"
+    wait_for 2 120 || { echo "FAIL the restored server did not seal"; exit 1; }
+    tr -d '\n' < "$KEYS/unseal_key" | copy write sys/unseal key=- >/dev/null 2>&1 ||
+      { echo "unseal with the live key: MISMATCH"; echo "RESULT: MISMATCH"; exit 1; }
+    wait_for 0 60 && wait_active 120 || { echo "FAIL the restored server did not come up"; exit 1; }
+    # 4. The same inventory on the restored copy, with the snapshot-era breakglass token (it is in the restored
+    #    token store).
+    CT="$BG" inventory copy "$W/inv/copy"
+
+    # The checks. Paths: every live path is in the copy at a version >= live (the snapshot came AFTER the live
+    # inventory, so a write in between only raises a version). Transit and the witness: equal.
+    ok=0
+    if cmp -s "$W/inv/live.cluster" "$W/inv/copy.cluster"; then echo "cluster_id: MATCH"; else echo "cluster_id: MISMATCH"; ok=1; fi
+    set -- $(awk -F'\t' 'NR == FNR { r[$1] = $2; next }
+      { n++; if (!($1 in r)) miss++; else if (r[$1] + 0 < $2 + 0) old++ }
+      END { printf "%d %d %d\n", n, miss + 0, old + 0 }' "$W/inv/copy.paths" "$W/inv/live.paths")
+    restored_n="$(wc -l < "$W/inv/copy.paths" | tr -d ' ')"
+    if [ "$1" -gt 0 ] && [ "$2" -eq 0 ] && [ "$3" -eq 0 ]; then r=MATCH; else r=MISMATCH; ok=1; fi
+    echo "af paths: $r (live $1, restored $restored_n, missing $2, older $3)"
+    tn="$(wc -l < "$W/inv/live.transit" | tr -d ' ')"
+    if cmp -s "$W/inv/live.transit" "$W/inv/copy.transit"; then r=MATCH; else r=MISMATCH; ok=1; fi
+    echo "transit keys: $r (live $tn, restored $(wc -l < "$W/inv/copy.transit" | tr -d ' '))"
+    if cmp -s "$W/inv/live.witness" "$W/inv/copy.witness"; then r=MATCH; else r=MISMATCH; ok=1; fi
+    echo "relay witness: $r ($(cat "$W/inv/live.witness" | sed 's/^[0-9a-f]\{64\}$/present/'))"
+    if [ "$ok" -eq 0 ]; then echo "RESULT: MATCH"; else echo "RESULT: MISMATCH"; fi
+    exit "$ok"
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openbao-snapshot
+  namespace: openbao
+  labels: { app.kubernetes.io/name: openbao-snapshot, app.kubernetes.io/component: backup }
+spec:
+  # 00:30Z: before the verifier (rclone-openbao, 01:00Z), talos-backup (01:00) and Velero (02:00/03:00).
+  schedule: "30 0 * * *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 3600
+  successfulJobsHistoryLimit: 3
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 1
+      activeDeadlineSeconds: 600
+      # No ttlSecondsAfterFinished: a failed Job must outlive the alert that reads it (the VersitygwProbeFailed
+      # lesson, backup-rules.yaml); the history limits above bound how many stay.
+      template:
+        metadata:
+          labels: { app.kubernetes.io/name: openbao-snapshot, app.kubernetes.io/component: backup }
+        spec:
+          restartPolicy: Never
+          enableServiceLinks: false
+          serviceAccountName: openbao-snapshot
+          automountServiceAccountToken: false # the one token it needs is projected below, into one container
+          securityContext:
+            # uid 100 / gid 1000 is the openbao image's `openbao` user; all three containers run as it, so each can
+            # read what the previous one wrote (umask 077) and the projected token is readable by it.
+            runAsNonRoot: true
+            runAsUser: 100
+            runAsGroup: 1000
+            seccompProfile: { type: RuntimeDefault }
+          initContainers:
+            - name: snapshot
+              # The SERVER's image and digest (helmrelease.yaml: chart 0.29.4 = OpenBao 2.6.2), not the provision
+              # Jobs' 2.6.x CLI pin: the CLI that takes the snapshot is the version that wrote the storage.
+              # renovate.json keeps it from moving on its own; bump it with the chart.
+              image: quay.io/openbao/openbao:2.6.2@sha256:11fd73a2102cda9c55d5d881a8c3210303146a7ec1e8ac76f526e175c6d24641
+              command: ["/bin/sh", "/scripts/snapshot.sh"]
+              env:
+                - { name: BAO_ADDR, value: "https://openbao-0.openbao-internal.openbao.svc.cluster.local:8200" }
+                - { name: BAO_CACERT, value: "/tls/ca.crt" }
+                # Every container: the root filesystem is read-only, /work (memory) is the one writable path.
+                - { name: TMPDIR, value: /work }
+                - { name: HOME, value: /work }
+              volumeMounts:
+                - { name: work, mountPath: /work }
+                - { name: script, mountPath: /scripts, readOnly: true }
+                - { name: tls, mountPath: /tls, readOnly: true }
+                - { name: sa-token, mountPath: /var/run/secrets/openbao-snapshot, readOnly: true }
+              resources:
+                requests: { cpu: 10m, memory: 32Mi }
+                limits: { cpu: 500m, memory: 128Mi }
+              securityContext: &hardened
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+                readOnlyRootFilesystem: true
+                seccompProfile: { type: RuntimeDefault }
+            - name: encrypt
+              # The repo's existing sops pin (scripts/specpulse-backup.sh): sops 3.10.2, upstream, by digest.
+              image: ghcr.io/getsops/sops@sha256:c004663671f8443f08bcff4ee2f292468c7ce0faff3098aa3955028cc0d66672
+              command: ["/bin/sh", "/scripts/encrypt.sh"]
+              env:
+                - { name: TMPDIR, value: /work }
+                - { name: HOME, value: /work }
+                # The owner's escrow recipient (docs/runbooks/owner-escrow.md). A re-key changes it here too: the
+                # script test fails while this differs from scripts/escrow/recipient.txt.
+                - { name: RECIPIENT, value: age1mmjk3f06njenmc0cthvn5ulv8ck845lhrurl2cxmdjvfvfpraess6e2g8q }
+              volumeMounts:
+                - { name: work, mountPath: /work }
+                - { name: script, mountPath: /scripts, readOnly: true }
+              resources:
+                requests: { cpu: 10m, memory: 32Mi }
+                limits: { cpu: 500m, memory: 128Mi }
+              securityContext: *hardened
+          containers:
+            - name: upload
+              image: rclone/rclone:1.76.1 # the versitygw probe's pin
+              command: ["/bin/sh", "/scripts/upload.sh"]
+              env:
+                - { name: TMPDIR, value: /work }
+                - { name: HOME, value: /work }
+                # The probe's settings (talos-backup/versitygw-probe.yaml): no CreateBucket pre-flight (the key
+                # cannot create buckets), the versitygw CA, path-style addressing.
+                - { name: RCLONE_S3_NO_CHECK_BUCKET, value: "true" }
+                - { name: RCLONE_CA_CERT, value: /etc/ssl/versitygw/ca.pem }
+                - { name: RCLONE_CONFIG_OBS_TYPE, value: s3 }
+                - { name: RCLONE_CONFIG_OBS_PROVIDER, value: Other }
+                - { name: RCLONE_CONFIG_OBS_ENDPOINT, value: "https://192.168.1.225:7070" }
+                - { name: RCLONE_CONFIG_OBS_REGION, value: us-east-1 }
+                - { name: RCLONE_CONFIG_OBS_FORCE_PATH_STYLE, value: "true" }
+                - name: RCLONE_CONFIG_OBS_ACCESS_KEY_ID
+                  valueFrom: { secretKeyRef: { name: openbao-snapshots-uploader, key: access_key_id } }
+                - name: RCLONE_CONFIG_OBS_SECRET_ACCESS_KEY
+                  valueFrom: { secretKeyRef: { name: openbao-snapshots-uploader, key: secret_access_key } }
+              volumeMounts:
+                - { name: work, mountPath: /work }
+                - { name: script, mountPath: /scripts, readOnly: true }
+                - { name: versitygw-ca, mountPath: /etc/ssl/versitygw, readOnly: true }
+              resources:
+                requests: { cpu: 10m, memory: 32Mi }
+                limits: { cpu: 500m, memory: 128Mi }
+              securityContext: *hardened
+          volumes:
+            - name: work # memory-backed: the plaintext snapshot never reaches node storage
+              emptyDir: { medium: Memory, sizeLimit: 64Mi }
+            - name: script
+              configMap:
+                name: openbao-snapshot-script
+                defaultMode: 0555
+            - name: tls
+              secret:
+                secretName: openbao-tls
+                items:
+                  - { key: ca.crt, path: ca.crt }
+            - name: versitygw-ca
+              configMap:
+                name: versitygw-ca # versitygw-ca.yaml, this namespace's copy
+            - name: sa-token
+              projected:
+                sources:
+                  - serviceAccountToken:
+                      path: token
+                      expirationSeconds: 600
+---
+# Default-deny both ways. Egress is the COMPLETE list: (1) DNS, (2) the OpenBao server pods on 8200, (3) versitygw at
+# 192.168.1.225:7070. No `world` egressDeny as the siblings carry: versitygw IS world to Cilium, and a deny overrides
+# an allow. The allow-list alone already denies everything else.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: openbao-snapshot
+  namespace: openbao
+  labels: { app.kubernetes.io/name: openbao-snapshot }
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: openbao-snapshot
+  ingressDeny:
+    - fromEntities:
+        - all
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - { port: "53", protocol: UDP }
+            - { port: "53", protocol: TCP }
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: openbao
+            app.kubernetes.io/name: openbao
+            component: server
+      toPorts:
+        - ports:
+            - { port: "8200", protocol: TCP }
+    - toCIDRSet:
+        - cidr: 192.168.1.225/32
+      toPorts:
+        - ports:
+            - { port: "7070", protocol: TCP }
+  egressDeny:
+    - toCIDR:
+        - 169.254.0.0/16
+        - ::/0
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: openbao-snapshot-drill
+  namespace: openbao
+  labels: { app.kubernetes.io/name: openbao-snapshot-drill, app.kubernetes.io/component: backup }
+automountServiceAccountToken: false # no Kubernetes identity at all: the drill talks to OpenBao only
+---
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: openbao-snapshot-drill
+  namespace: openbao
+  labels: { app.kubernetes.io/name: openbao-snapshot-drill, app.kubernetes.io/component: backup }
+spec:
+  # NEVER scheduled: suspended, and 31 February does not exist. The operator starts it (openbao-recovery.md).
+  suspend: true
+  schedule: "0 0 31 2 *"
+  timeZone: Etc/UTC
+  concurrencyPolicy: Forbid
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 1
+  jobTemplate:
+    spec:
+      backoffLimit: 0
+      activeDeadlineSeconds: 900
+      ttlSecondsAfterFinished: 86400
+      template:
+        metadata:
+          labels: { app.kubernetes.io/name: openbao-snapshot-drill, app.kubernetes.io/component: backup }
+        spec:
+          restartPolicy: Never
+          enableServiceLinks: false
+          serviceAccountName: openbao-snapshot-drill
+          automountServiceAccountToken: false
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 100
+            runAsGroup: 1000
+            seccompProfile: { type: RuntimeDefault }
+          containers:
+            - name: drill
+              # The server's own image and digest, as the nightly's snapshot container: the throwaway server restores
+              # onto the version that wrote the storage.
+              image: quay.io/openbao/openbao:2.6.2@sha256:11fd73a2102cda9c55d5d881a8c3210303146a7ec1e8ac76f526e175c6d24641
+              command: ["/bin/sh", "/scripts/drill.sh"]
+              env:
+                - { name: LIVE_ADDR, value: "https://openbao-0.openbao-internal.openbao.svc.cluster.local:8200" }
+                - { name: LIVE_CACERT, value: "/tls/ca.crt" }
+                # The root filesystem is read-only and /work is the only writable path: the throwaway server stages
+                # an uploaded snapshot in os.TempDir() ("failed to create temp snapshot file: open /tmp/...: read-only
+                # file system" without this). The script test runs the drill with exactly this layout.
+                - { name: TMPDIR, value: /work }
+                - { name: HOME, value: /work }
+              volumeMounts:
+                - { name: work, mountPath: /work }
+                - { name: script, mountPath: /scripts, readOnly: true }
+                - { name: tls, mountPath: /tls, readOnly: true }
+                - { name: keys, mountPath: /keys, readOnly: true }
+                - { name: breakglass, mountPath: /breakglass, readOnly: true }
+              resources:
+                requests: { cpu: 50m, memory: 128Mi }
+                limits: { cpu: "1", memory: 768Mi }
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities: { drop: ["ALL"] }
+                readOnlyRootFilesystem: true
+                seccompProfile: { type: RuntimeDefault }
+          volumes:
+            - name: work # memory-backed: the snapshot and the restored raft store never reach node storage
+              emptyDir: { medium: Memory, sizeLimit: 512Mi }
+            - name: script
+              configMap:
+                name: openbao-snapshot-script
+                defaultMode: 0555
+            - name: tls
+              secret:
+                secretName: openbao-tls
+                items:
+                  - { key: ca.crt, path: ca.crt }
+            - name: keys
+              secret:
+                secretName: openbao-keys
+                optional: false
+                items:
+                  - { key: unseal_key, path: unseal_key }
+                  - { key: cluster_id, path: cluster_id }
+            - name: breakglass
+              secret:
+                secretName: openbao-breakglass-token
+                optional: false
+                items:
+                  - { key: root_token, path: root_token }
+---
+# Applied with the CronJob, so it exists before the operator's first run. Ingress: none. Egress: DNS and openbao-0's
+# API only. The throwaway server listens on 127.0.0.1 inside the pod, which no policy sees or needs.
+apiVersion: cilium.io/v2
+kind: CiliumNetworkPolicy
+metadata:
+  name: openbao-snapshot-drill
+  namespace: openbao
+  labels: { app.kubernetes.io/name: openbao-snapshot-drill }
+spec:
+  endpointSelector:
+    matchLabels:
+      app.kubernetes.io/name: openbao-snapshot-drill
+  ingressDeny:
+    - fromEntities:
+        - all
+  egress:
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: kube-system
+            k8s-app: kube-dns
+      toPorts:
+        - ports:
+            - { port: "53", protocol: UDP }
+            - { port: "53", protocol: TCP }
+          rules:
+            dns:
+              - matchPattern: "*"
+    - toEndpoints:
+        - matchLabels:
+            k8s:io.kubernetes.pod.namespace: openbao
+            app.kubernetes.io/name: openbao
+            component: server
+            statefulset.kubernetes.io/pod-name: openbao-0
+      toPorts:
+        - ports:
+            - { port: "8200", protocol: TCP }
+  egressDeny:
+    - toEntities:
+        - world
+    - toCIDR:
+        - 169.254.0.0/16
+        - ::/0

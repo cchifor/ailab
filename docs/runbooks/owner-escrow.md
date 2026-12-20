@@ -145,7 +145,9 @@ building a new escrow, not recovering the old one. The new set is staged and ver
    If a move is interrupted, run the same command again. Until step 7 finishes, the set may be split between folders;
    recovery then follows the README's rule (try each identity; a bundle opens only with its own).
 8. Run `verify-bundle.py` once more on the local set, then confirm the top folder with `upload.sh sums`.
-9. Update `scripts/escrow/recipient.txt` and `scripts/escrow/identity.sha256` (the new identity's digest) in one PR.
+9. Update `scripts/escrow/recipient.txt` and `scripts/escrow/identity.sha256` (the new identity's digest) in one PR,
+   with the `RECIPIENT` of the nightly OpenBao snapshot (`security/openbao/raft-snapshot.yaml`; the script test
+   fails while the two differ). Snapshots taken before the merge stay encrypted to the old identity: keep it.
    Until it merges, every `mk-bundle.py` run needs `ESCROW_REKEY=1`, and `try-pass.py` FAILS on the new identity
    unless run with `ESCROW_REPO_IDENTITY_SHA256=` empty (its NO MATCH is then UNCONFIRMED).
 10. Delete the superseded folders only after the owner has test-opened the new escrow, and with the owner's OK.

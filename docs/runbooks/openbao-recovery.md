@@ -102,7 +102,7 @@ seed the answer is always "the live value wins over the seed".
 | **RELAY ROUTER CONNECTION** — operator-owned documents, an app-written escrow and an ESO-minted token; none seeded | `relay-router/relay/{admin-signer,reconciler-signer}.private_key`, `relay-router/router/trust.{admin,reconciler}_public_key`, and Relay's escrow `relay-router/escrow/<tenant>/<host-or-assistant>/<credential-id>` (`docs/runbooks/relay-router-connection.md`) | **LOST, and nothing re-creates them.** The daily `openbao-relay-router-provision` Job (`relay-router-provision-job.yaml`) recreates the three policies, the two k8s-auth roles and the token role `relay-router-escrow` only. A wipe also invalidates every escrow token minted from that role, so Relay's escrow, delivery and cleanup fail closed until ESO mints a new one: once the Job has re-created the role and the policy, force a sync of `relay/relay-router-files` (that runbook, "Escrow token"). Before that, rewrite the signer and trust documents from the operator's evidence or, if the private keys are gone, generate new key pairs with NEW kids and roll out both the Router trust and Relay together. Lost escrow documents make Relay schedule revocation of their credentials (Relay credential-operations.md); never re-create an escrow document by hand. ESO keeps the last rendered Secrets (Retain) and running consumers keep their mounted files until restarted, except the escrow token, which is a directory mount and follows the Secret. |
 | **RELAY CONTROL METRICS COLLECTOR** — an operator-owned escrow; not seeded, not generated, never written or read by a Job or ESO | `relay-control/collector.token`: the raw bearer token of Relay's control-metrics collector (owner decision 2026-11-17; `docs/runbooks/relay-researcher-remaining-live-steps.md` step 3) | **LOST, and nothing re-creates it.** Its consumers are two plain Kubernetes Secrets created from pipes, which a wipe does not touch: `monitoring/relay-control-collector` (`token`, read by the ServiceMonitor) and `relay/relay-control-metrics` (`tenant-id`, `token-sha256`, `expires-at`, read by Relay's `metrics-files` init container at start). Re-escrow from the collector Secret by pipe, with the same newline normalization step 3 uses when hashing: first check that `kubectl -n monitoring get secret relay-control-collector -o jsonpath='{.data.token}' \| base64 -d \| tr -d '\n' \| sha256sum` equals `token-sha256` in `relay/relay-control-metrics`, then `kubectl -n monitoring get secret relay-control-collector -o jsonpath='{.data.token}' \| base64 -d \| tr -d '\n' \| bao kv put -mount=af relay-control/collector token=-`. If both are gone, rotate: a new token into the escrow and both Secrets, then roll Relay. The token expires at the `expires-at` key of `relay/relay-control-metrics` (first set to `2027-02-15T00:00:00Z`); rotate before then, the same way. |
 | **RELAY INFRASTRUCTURE INSTALLATION KEY** — operator-owned escrow, not seeded, not generated, never written by a Job (from `docs/runbooks/relay-researcher-installation.md` step I3) | `relay-infrastructure/installation-key.installation_pem`, the PKCS#8 Ed25519 private key of the first Relay researcher installation | **LOST, and nothing re-creates it; restore it only from a raft snapshot.** The running agent does not read OpenBao: its Secret `relay-infra-control/relay-infrastructure-agent-key` was created from this document by hand (no ESO) and keeps working. A NEW key is a new installation identity: it needs a fresh approval in Relay and the reconciliation path of that runbook ("Rollback and retirement"), never a silent replacement under the old installation. |
-| **RELAY CANDIDATE CAMPAIGN KEYS** — operator-owned ceremony keys; not seeded, not generated, never written or read by a Job or ESO (ailab #1753 comment 134379; the R0 key ceremony) | `relay-candidate/{issuer,journal-reply,holder}.private_key` (the campaign's candidate-run issuer, journal reply and holder journal keys, PKCS#8 Ed25519) and `relay-candidate/runs/<run-id>/permit.private_key` (one run's session-permit key) | **LOST, and nothing re-creates them; restore them only from a raft snapshot.** They are written once, create-only (`bao kv put -cas=0`), by the operator's ceremony; no seeder may ever cover `relay-candidate/*`. The issuer has no runtime Secret fallback, and until the journal and holder Secrets exist (the journal ceremony; R1's guards) neither do the reply and holder keys, so the ceremony takes a raft snapshot before the first run is signed and records its id on #1753. After any restore, recompute each public key (raw 32 bytes, unpadded base64url, 43 characters) and compare it with the values recorded on #1753: `bao kv get -mount=af -field=private_key relay-candidate/issuer \| openssl pkey -pubout -outform DER \| tail -c 32 \| basenc --base64url \| tr -d '=\n'` (likewise for `journal-reply`, `holder` and `runs/<run-id>/permit`). A missing or different issuer, reply or holder key means the campaign identity is lost: the signed runs stay valid as evidence, but the campaign cannot continue under them; a new campaign needs new keys, a new R0 and the owner's review. Never regenerate under the old paths. A run's permit key reaches the composer (stdin) and that run's hub Secret `relay/relay-worker-candidate-key-<d16>` only by the operator's pipe, never through ESO, so a wipe re-renders nothing. The ceremony snapshot holds R0's permit only. Snapshots are taken by hand (§ Raft snapshot), so a later run's permit is in none unless the operator takes one after writing it (`WHY=relay-candidate-<run-id>`); without that, a wipe loses it. A wipe does not touch that run's hub Secret (a plain Kubernetes Secret, unaffected by Pod restarts), so the run keeps working; re-escrow the permit from it, as the collector row does: pipe the Secret's `session-key.pem` into `bao kv put -cas=0 -mount=af relay-candidate/runs/<run-id>/permit private_key=-` and check that its public key equals the run's `sessionPermitPublicKey` on #1753. Only when both the OpenBao copy and the Secret are gone is the permit lost: the run is then ended (gate withdrawn) or re-permitted under a fresh key and a fresh signed run. A run's permit key is deleted (`bao kv metadata delete`) once its hub Secret is no longer mounted; metadata deletion does not erase it from older snapshots. |
+| **RELAY CANDIDATE CAMPAIGN KEYS** — operator-owned ceremony keys; not seeded, not generated, never written or read by a Job or ESO (ailab #1753 comment 134379; the R0 key ceremony) | `relay-candidate/{issuer,journal-reply,holder}.private_key` (the campaign's candidate-run issuer, journal reply and holder journal keys, PKCS#8 Ed25519) and `relay-candidate/runs/<run-id>/permit.private_key` (one run's session-permit key) | **LOST, and nothing re-creates them; restore them only from a raft snapshot.** They are written once, create-only (`bao kv put -cas=0`), by the operator's ceremony; no seeder may ever cover `relay-candidate/*`. The issuer has no runtime Secret fallback, and until the journal and holder Secrets exist (the journal ceremony; R1's guards) neither do the reply and holder keys, so the ceremony takes a raft snapshot before the first run is signed and records its id on #1753. After any restore, recompute each public key (raw 32 bytes, unpadded base64url, 43 characters) and compare it with the values recorded on #1753: `bao kv get -mount=af -field=private_key relay-candidate/issuer \| openssl pkey -pubout -outform DER \| tail -c 32 \| basenc --base64url \| tr -d '=\n'` (likewise for `journal-reply`, `holder` and `runs/<run-id>/permit`). A missing or different issuer, reply or holder key means the campaign identity is lost: the signed runs stay valid as evidence, but the campaign cannot continue under them; a new campaign needs new keys, a new R0 and the owner's review. Never regenerate under the old paths. A run's permit key reaches the composer (stdin) and that run's hub Secret `relay/relay-worker-candidate-key-<d16>` only by the operator's pipe, never through ESO, so a wipe re-renders nothing. The ceremony snapshot holds R0's permit only. The nightly snapshot (§ Raft snapshot, 00:30Z) holds a later run's permit from the next night on; until then it is in none unless the operator takes one by hand after writing it (`WHY=relay-candidate-<run-id>`), and a wipe in between loses it. A wipe does not touch that run's hub Secret (a plain Kubernetes Secret, unaffected by Pod restarts), so the run keeps working; re-escrow the permit from it, as the collector row does: pipe the Secret's `session-key.pem` into `bao kv put -cas=0 -mount=af relay-candidate/runs/<run-id>/permit private_key=-` and check that its public key equals the run's `sessionPermitPublicKey` on #1753. Only when both the OpenBao copy and the Secret are gone is the permit lost: the run is then ended (gate withdrawn) or re-permitted under a fresh key and a fresh signed run. A run's permit key is deleted (`bao kv metadata delete`) once its hub Secret is no longer mounted; metadata deletion does not erase it from older snapshots. |
 | **TRANSIT** — key material, not KV; recoverable ONLY from a raft snapshot | `transit/keys/workbricks-c1-{jwks-root,release,audit}` (ecdsa-p256, `exportable=false`, `allow_plaintext_backup=false`) — the Workbricks cell c1's signing keys (`workbricks-c1-provision-job.yaml`); `transit/keys/relay-image-signing{,-standby}` (same settings) — the Relay release image signing keys (`relay-image-signing-provision-job.yaml`, `docs/runbooks/relay-image-signing.md`) | **A wipe without a snapshot restore replaces the keys, and that is not silent damage you can ignore.** The daily `openbao-workbricks-c1-provision` Job re-enables `transit/` and creates the three keys, the four policies and the four k8s-auth roles, so the cell can sign again at once, but with NEW keys: every key attestation, release manifest and audit checkpoint signed before is unverifiable against the new public keys. The keys are non-exportable by design, so the ONLY way to keep them is the raft snapshot (§ Raft snapshot): restore it before the Job runs. If the keys were lost anyway, tell the Workbricks operators (their `operator-requests.md`) before the cell next publishes, so they re-anchor the JWKS root and re-sign the release records. **The Relay image signing keys** are recreated by the daily `openbao-relay-image-signing-provision` Job (it needs the `transit/` mount above, so it succeeds on a retry after the Workbricks Job), and the new keys verify NOTHING: Relay pins both old public keys in its source, so images signed before keep verifying, but the operator cannot sign a new release until Relay ships a release that pins the new pair through its protected path (both keys were lost, so the standby cannot bridge it). Until then do not sign; tell the console owner and send the two new PEMs (`relay-image-signing.md`, Keys). |
 | **SYNC-OWNED** — a FOURTH precedence: not seeded, and not restored by any seeder | `dev-workers/<hostname>.helmtest_kubeconfig` (ADR 0021; `tep_kubeconfig` was one until ADR 0037), `dev-workers/<hostname>.platform_kubeconfig` (ADR 0028, same CronJob) and `dev-workers/<hostname>.platform_pg_{user,password,valid_until}` (ADR 0028, a SECOND CronJob: `openbao-platform-pg-sync` in ns `strive-ailab`, which needs the k8s-auth role `platform-pg-sync` from the same daily provision Job and re-creates the Postgres roles itself — so it self-heals from a wipe with no operator action, and a worker missing those fields simply renders no platform credentials) | **LOST until a successful sync, and the order matters.** These are cluster-derived (TokenRequest against the `helmtest-dw<N>` / `platform-dw<N>` ServiceAccounts) and deliberately absent from `devworker-seeds.sops.yaml` — a seeded copy would be re-applied daily by the seed-wins loop and revert every worker to a stale bearer token. Sequence: **(1)** vault + `af` mount + **both** k8s-auth roles and the policy they share — `k8stoken-sync` and `platform-pg-sync`, all three created by the daily `openbao-devworker-provision` Job; **(2)** run **both** syncs and confirm each one's own success line — `openbao-k8stoken-sync` prints `validated N/N fields` (2 fields x live slots, 8/8 for the current four) and `openbao-platform-pg-sync` prints `published N/N slots`; **(3)** re-mint every AppRole secret-id (the row above); **(4)** ONLY THEN restart the workers' agents. Restarting before (2) is not merely early — `error_on_missing_key` + `exit_on_retry_failure` make a missing field exit the agent, so it sits in a restart loop with `~/.git-credentials` unmaintained. **And note what a wipe does NOT change: the agent config on disk.** A worker that had platform access keeps its `platform` stanzas in `/etc/openbao-agent/agent.hcl` across the wipe — the ansible gate only decides what a *future* run writes — so the pg-sync is not optional cleanup here; until it has published, that worker's agent exits on the missing field and takes `~/.git-credentials` with it. If both syncs cannot be restored promptly, stop the agent or remove those stanzas rather than leaving it to restart-loop. |
 
@@ -298,12 +298,110 @@ restore, `talosctl bootstrap --recover-from` in ADR 0010's DR order, is differen
    labelled:
    `kubectl --context admin@ai -n openbao get secrets -L velero.io/exclude-from-backup`.
 
-## Raft snapshot (before ANY server upgrade or risky change)
+### Checking what a Velero backup holds
 
-A wipe loses KV (above); a raft snapshot does not. Take one before a chart/image bump rolls
-`openbao-0` (the StatefulSet is `RollingUpdate` since 2026-09-27, so MERGING the bump is the
-roll), and before anything else that touches `/openbao/data`. First taken 2026-09-27 on 2.5.5
-before the 2.6.2 roll; it is ~0.7 MB.
+To prove that a backup does (or does not) hold the five Secrets, read its resource list. Four traps, each seen on
+2026-12-20:
+- **Pick the Velero SERVER pod by name.** `kubectl exec deploy/velero` can land on a `node-agent` pod: the
+  Deployment's selector also matches the DaemonSet's pods.
+- **`velero backup describe --details` needs `--cacert <BSL CA>` or `--insecure-skip-tls-verify`.** Without either it
+  cannot download the resource list from versitygw (a self-signed CA), and still exits 0, printing no list: an
+  absent Secret and an unread list look the same. The BSL itself skips verification (`insecureSkipTLSVerify`), so the
+  server pod has no CA file; from the workstation's own velero CLI, use `--cacert` with the `ca.pem` of
+  `kubernetes/apps/backup/talos-backup/versitygw-ca.yaml`.
+- **Strip presigned URLs before anything is logged or pasted.** The error text carries a presigned versitygw URL
+  whose query holds the access key id.
+- **Always keep a positive control**: a resource the backup must hold (`openbao/openbao-tls`). If the control is not
+  listed, the check proved nothing.
+```sh
+B=<backup name>   # kubectl --context admin@ai -n velero get backups.velero.io --sort-by=.status.startTimestamp
+P=$(kubectl --context admin@ai -n velero get pods -o name | grep '^pod/velero-')
+[ "$(printf '%s\n' "$P" | grep -c .)" -eq 1 ] || echo "STOP: not exactly one Velero server pod: $P"
+kubectl --context admin@ai -n velero exec "$P" -c velero -- /velero backup describe "$B" --details \
+    --insecure-skip-tls-verify 2>&1 | grep -v -E 'X-Amz-|://[^ ]*[?]' > "$T/describe.txt"
+grep -q -- '- openbao/openbao-tls$' "$T/describe.txt" && echo "control: PRESENT" || echo "control: ABSENT (check proves nothing)"
+grep -E -- '- openbao/openbao-(keys|breakglass-token|operator-provisioner-token|bootstrap-token|boot)$' "$T/describe.txt" \
+  && echo "HELD: root material in this backup" || echo "none of the five"
+```
+(`$T` is a private scratch directory.) A backup taken before the labeller (ADR 0010) shows the Secrets; one taken
+after shows the control and none of the five, as `velero-daily-20261220020047` did.
+
+## Raft snapshot
+
+A wipe loses KV (above); a raft snapshot does not, and it is the ONLY copy of the transit keys and of every
+operator-owned document. A snapshot is the whole vault, encrypted with the barrier key: it opens only together with
+the unseal key of the vault that took it. Keep the two apart, and never commit either.
+
+### Nightly (automatic, since 2026-12)
+
+CronJob `openbao-snapshot` (`security/openbao/raft-snapshot.yaml`, ADR 0010 "OpenBao raft snapshots") runs at
+00:30Z. It logs in as k8s-auth role `openbao-snapshot` (`read` on `sys/storage/raft/snapshot` only, a 5-minute batch
+token; `raft-snapshot-provision-job.yaml`), checks the tar (exactly `meta.json`, `state.bin`, `SHA256SUMS`,
+`SHA256SUMS.sealed`; the sums verify), encrypts it with sops to the owner's escrow recipient
+(`scripts/escrow/recipient.txt`), and uploads two objects to bucket `openbao-snapshots` on versitygw:
+- `openbao-<UTC>-<hex>.snap.sops`: a sops JSON envelope (`--input-type binary`) whose one recipient is the escrow's;
+- `openbao-<UTC>-<hex>.snap.sops.sha256`: the sidecar, the plaintext's and the ciphertext's sha256 in `sha256sum -c`
+  form, uploaded last (no sidecar, no complete snapshot).
+
+**The uploader cannot read.** Its key (Secret `openbao-snapshots-uploader`) may PutObject and AbortMultipartUpload
+only: no List, GET or HEAD. So it makes two PUTs (`rclone copyto --s3-no-check-bucket --s3-no-head --no-check-dest`),
+succeeds when both return 2xx, logs both local digests, and never checks the destination or reads anything back. It
+sets no tags (a PUT with tagging is refused). Both PUTs carry Content-MD5 and `If-None-Match: *`, and versitygw
+enforces both (the operator's probes, 2026-12-20): bytes changed on the way get **400 BadDigest** and nothing is
+stored; a name that already exists (a replay, a collision) gets **412 PreconditionFailed** and the first body stays.
+Either fails the Job, so `OpenBaoSnapshotFailed` fires. The names are unique as well (the UTC second plus 8 random
+hex). The bucket has no versioning (versitygw answers 501) and no object lock; object lock would need a new bucket
+and is a possible later hardening, not something this relies on.
+
+**Verification happens off-site, at 01:00Z.** CronJob `rclone-openbao` (`backup-offsite/rclone-openbao-cronjob.yaml`)
+holds the read-only key (Secret `openbao-snapshots-reader`: ListBucket and GetObject). It lists the bucket, downloads
+every complete pair not yet at `gdrive-crypt:openbao-snapshots`, checks the ciphertext's sha256 against the sidecar
+BEFORE any Drive write (a mismatch is never copied), copies exactly the verified files (`copyto --immutable`, the
+ciphertext first), checks them with `rclone cryptcheck --one-way`, and only then writes `<ciphertext>.verified` next
+to them. A pair counts as off-site by that marker alone, so a copy whose check failed is checked again by the Job's
+retry and by every later run until it passes. It fails when no complete pair is newer than 24h (at 01:00Z: tonight's
+is missing), when the newest ciphertext still has no sidecar 30 minutes after its stamp, when a pair from the last
+24h mismatches, and on any failed listing, copy or check. What only the admin key could remove is counted in its log
+and left alone, so it cannot keep the verifier red: older orphans (a ciphertext without a sidecar, a sidecar without
+a ciphertext), older mismatches, foreign names, and names stamped more than an hour ahead (they never stand in for
+tonight's pair).
+**Nothing deletes a snapshot, and they are not pruned yet.** Neither key can delete, and the verifier never deletes
+off-site. At about 1 MB a night (0.4 GB a year) no pruning is scheduled. If it is ever wanted, it is an operator act
+with the gateway admin key (`versitygw.env` on the NAS): delete whole pairs (ciphertext and sidecar) older than the
+chosen retention, never the newest verified pair, then the same pairs from `gdrive-crypt:openbao-snapshots` through
+the `rclone-offsite-config` remote, and record the retention in ADR 0010. The nightly snapshots never carry the
+unseal key (ADR 0021 §5, tier 0).
+
+| Alert | Fires when | Look at |
+|---|---|---|
+| `OpenBaoSnapshotStale` | the uploader has not succeeded in 26h, or never | `kubectl -n openbao get cronjob,jobs -l app.kubernetes.io/name=openbao-snapshot` |
+| `OpenBaoSnapshotFailed` | an uploader run failed after its last success, or before its first | the failed Job's containers, in order: snapshot, encrypt, upload |
+| `OpenBaoSnapshotVerifyFailed` | at once, when a verifier run failed after its last success, or before its first | the `rclone-openbao` Job's log: it names the object and the step |
+| `OpenBaoSnapshotUnverified` | the verifier has not succeeded in 26h, or never | the verifier's Jobs, then `OpenBaoSnapshotStale` |
+
+A `MISMATCH` line in the verifier's log means the bucket holds a ciphertext that is not the one its sidecar
+describes. That pair is not copied and stays in the bucket: compare the digests in the uploader's log of that night
+with the sidecar, and take a new snapshot by hand (below) rather than trusting the pair. It fails the verifier for
+24h after its stamp, then is only logged. A `FAIL cryptcheck` that repeats night after night is a damaged Drive copy:
+remove that ciphertext and sidecar from `gdrive-crypt:openbao-snapshots` with the `rclone-offsite-config` remote (the
+bucket copy is intact and verified), and the next run copies and checks the pair again.
+
+A run by hand, e.g. right after a risky write, then its verification. Name each with digits only, so the Failed
+alerts read them:
+```sh
+kubectl --context admin@ai -n openbao create job --from=cronjob/openbao-snapshot "openbao-snapshot-$(date -u +%s)"
+kubectl --context admin@ai -n openbao logs "job/openbao-snapshot-<that number>" --all-containers --prefix
+kubectl --context admin@ai -n backup-offsite create job --from=cronjob/rclone-openbao "rclone-openbao-$(date -u +%s)"
+kubectl --context admin@ai -n backup-offsite logs -f "job/rclone-openbao-<that number>"   # ends with RESULT: OK
+```
+The uploader's log names the object and both digests; neither log holds a token or a key. After the merge that adds
+them, run both once, in this order, so the `absent()` arms of the Stale and Unverified alerts clear.
+
+### By hand, before ANY server upgrade or risky change
+
+Take one before a chart/image bump rolls `openbao-0` (the StatefulSet is `RollingUpdate` since 2026-09-27, so
+MERGING the bump is the roll), and before anything else that touches `/openbao/data`. First taken 2026-09-27 on 2.5.5
+before the 2.6.2 roll; it is ~0.7 MB. A nightly is up to a day old; this one is the state you are about to change.
 
 ```sh
 WHY=pre-upgrade   # a word saying why this snapshot exists
@@ -317,17 +415,54 @@ kubectl --context admin@ai -n openbao get secret openbao-breakglass-token     -o
 tar tzf "$OUT"   # expect meta.json, state.bin, SHA256SUMS, SHA256SUMS.sealed
 ```
 
-The token goes pod-ward on stdin, never on a command line or stdout. The snapshot is encrypted
-with the barrier key, so it is only restorable together with `openbao-keys` (the unseal share) —
-keep the two apart, and never commit either.
+The token goes pod-ward on stdin, never on a command line or stdout. This copy is NOT sops-encrypted (only the
+barrier key protects it): it stays in the workstation's gitignored `_out/`, apart from `openbao-keys`.
 
-**Restore** (same seal): `bao operator raft snapshot restore <file>` from inside `openbao-0` with
-the break-glass token (copy the file in with `kubectl cp` first). Add `-force` only when the
-running vault's seal no longer matches the snapshot's (i.e. after a wipe re-initialised it) —
-it bypasses exactly that consistency check, so the unseal key from the snapshot's era is then
-what unseals the restored data. Untested here as of 2026-09-27; prove it on a throwaway before
-relying on it. Rolling the IMAGE back after a newer server has written storage is not a proven
-rollback — restore the snapshot onto the version that took it instead.
+### Restore
+
+1. **The file.** A hand-taken `.snap` from `_out/` is ready. A nightly needs the owner: fetch
+   `openbao-<UTC>-<hex>.snap.sops` and its `.sha256` (versitygw `openbao-snapshots` with the read-only key, or
+   `gdrive-crypt:openbao-snapshots` through the `rclone-offsite-config` remote, where a `.verified` file marks each
+   pair the verifier checked), check the ciphertext line with `sha256sum -c --ignore-missing`, then,
+   with the owner present (only they hold the passphrase; `docs/runbooks/owner-escrow.md`), on a memory-backed
+   directory:
+   ```sh
+   age -d -o "$T/escrow-identity.txt" escrow-identity.age          # the owner types the passphrase
+   SOPS_AGE_KEY_FILE="$T/escrow-identity.txt" sops -d --input-type json --output-type binary \
+     openbao-<UTC>-<hex>.snap.sops > openbao-<UTC>-<hex>.snap
+   sha256sum -c --ignore-missing openbao-<UTC>-<hex>.snap.sops.sha256    # now the plaintext line too
+   rm -f "$T/escrow-identity.txt"
+   ```
+2. **Same seal** (the vault was not re-initialised): `bao operator raft snapshot restore <file>` from inside
+   `openbao-0` with the breakglass token (copy the file in with `kubectl cp` first).
+3. **After a wipe re-initialised it**: `restore -force`. It bypasses exactly the seal consistency check. OpenBao
+   then seals itself, and only the unseal key of the vault that TOOK the snapshot opens it (a later one is refused):
+   the SOPS escrow `kubernetes/infra/openbao-unseal.sops.yaml` as of the snapshot (git history keeps older ones), or
+   the tier-0 bundle. Put that key into `openbao-keys` (the unsealer reads it; "Restoring OpenBao without its Secrets
+   in Velero", step 2), and use the snapshot-era breakglass token afterwards: the restored token store has it.
+   Proven: `scripts/tests/test_openbao_raft_snapshot.py` does exactly this between two disposable 2.6.2 servers with
+   different seals, and the drill below does it with the real data.
+4. Rolling the IMAGE back after a newer server has written storage is not a proven rollback: restore the snapshot
+   onto the version that took it instead.
+
+### The drill (operator only)
+
+CronJob `openbao-snapshot-drill` is suspended and never scheduled. Its pod is **root-equivalent**: it holds a full
+snapshot, the unseal key and the breakglass token, the material `openbao-0` and the unsealer already hold in this
+namespace. It has no Kubernetes identity, egress to DNS and `openbao-0:8200` only, and no ingress. It inventories the
+live vault read-only (cluster_id; every `af/` path with its current version; every transit key's latest public key;
+the Relay witness's sha256), snapshots it, restores it with `-force` into a throwaway server on 127.0.0.1 inside the
+pod (raft on a memory volume), unseals that with the live key and inventories it again with the snapshot-era
+breakglass token. It prints only MATCH or MISMATCH and counts: every live path at a version at least the live one,
+the same transit keys and witness, the same cluster_id. Run it after a server upgrade, and at least once a quarter:
+```sh
+kubectl --context admin@ai -n openbao create job --from=cronjob/openbao-snapshot-drill "openbao-snapshot-drill-$(date -u +%Y%m%d%H%M)"
+kubectl --context admin@ai -n openbao logs -f "job/openbao-snapshot-drill-<stamp>"   # ends with RESULT: MATCH
+```
+`RESULT: MISMATCH` with `unseal with the live key: MISMATCH` means `openbao-keys` does not open the vault's own
+snapshot: stop and check the escrows before anything else. The ENCRYPTED leg is proven once by the owner, with the
+escrow test-open (`owner-escrow.md`): decrypt one `.snap.sops` as in Restore step 1 and check that the plaintext's
+sha256 equals the one the Job logged.
 
 ### After any restore: the Relay budget witness
 
