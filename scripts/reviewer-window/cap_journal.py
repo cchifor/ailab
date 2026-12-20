@@ -1,6 +1,7 @@
 """Supplement both independent limits with per-request evidence from the router journal."""
 import json
 import re
+import time
 from dataclasses import dataclass
 from urllib.parse import urlencode
 
@@ -9,6 +10,7 @@ from window_api import HOSTS, request
 PROVIDERS = {"reviewer-1": "claude", "reviewer-2": "codex"}
 URL = "http://127.0.0.1:8787/admin/v1/trajectories"
 LIMIT = 500
+SKEW = 2
 
 
 class Trip(Exception):
@@ -85,6 +87,13 @@ class Journal:
                 or any(r["principalId"] != self.principal or not r["id"] for r in rows)
                 or any(count(a["startedAt"]) < count(b["startedAt"]) for a, b in zip(rows, rows[1:]))):
             raise Trip("invalid journal page")
+        # Check even the anchor and open calls. A future completion could
+        # otherwise evade both the reply and exporter due counts.
+        latest = (time.time() + SKEW) * 1000
+        for row in rows:
+            if (count(row["startedAt"]) > latest
+                    or (row.get("endedAt") is not None and count(row["endedAt"]) > latest)):
+                raise Trip("STALE-COUNTER future journal timestamp")
         return rows
 
     def poll(self):

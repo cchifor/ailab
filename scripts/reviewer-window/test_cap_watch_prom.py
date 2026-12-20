@@ -81,6 +81,23 @@ class PromCapTest(unittest.TestCase):
         with patch.object(sys, "argv", ["cap_watch_prom", "--plan", "plan", *args]):
             return cap.main()
 
+    def test_unsettled_deadline_stops_heartbeats(self):
+        # Healthy, advancing scrapes. A journal entry remains open indefinitely.
+        self.journal.side_effect = lambda url, env: (
+            [row(status="open", endedAt=None)] if self.clock() and "key_a" in url else [], {})
+
+        def tick(seconds):
+            self.advance(seconds)
+            self.assertLessEqual(self.clock(), cap.POLL + cap.MAX_AGE, "continued past deadline")
+
+        self.sleep.side_effect = tick
+        self.responses(*[self.idle_scrape(1797618227 + i * 5) for i in range(11)])
+        with TemporaryDirectory(dir=".") as name, self.assertRaisesRegex(cap.Trip, "reconciliation deadline"):
+            cap.watch(LIMITS, Path(name) / "finish", PLAN)
+        beats = [float(line.split()[2]) for line in self.output.getvalue().splitlines()
+                 if line.startswith("HEARTBEAT prom")]
+        self.assertLess(beats[-1] - beats[0], cap.POLL + cap.MAX_AGE)
+
     def test_exact_thresholds_include_retry_and_new_series_exclude_other_route_requests(self):
         for field in cap.FIELDS:
             with self.subTest(field=field):

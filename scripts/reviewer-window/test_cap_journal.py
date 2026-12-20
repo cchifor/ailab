@@ -20,8 +20,27 @@ def row(provider="claude", rid="probe", **changes):
 
 class JournalTest(unittest.TestCase):
     def setUp(self):
+        self.enterContext(patch("time.time", return_value=1797618210))
         self.read = self.enterContext(patch.object(journal, "request", return_value=([], {})))
         self.journal = journal.Journal("reviewer-1", PLAN["reviewer-1"])
+
+    def test_future_timestamps(self):
+        now = 1797618210
+        for changes in (dict(endedAt=(now + 3) * 1000),
+                        dict(startedAt=(now + 3) * 1000, status="open", endedAt=None)):
+            self.read.return_value = [], {}
+            ledger = journal.Journal("reviewer-1", PLAN["reviewer-1"])
+            self.read.return_value = [row(**changes)], {}
+            with self.subTest(changes=changes), \
+                    self.assertRaisesRegex(journal.Trip, "future"):
+                ledger.poll()
+
+    def test_future_anchor_and_tolerance_boundary(self):
+        self.read.return_value = [row(endedAt=1797618212001)], {}
+        with self.assertRaisesRegex(journal.Trip, "future"):
+            journal.Journal("reviewer-1", PLAN["reviewer-1"])
+        self.read.return_value = [row(endedAt=1797618212000)], {}
+        self.journal.poll()
 
     def test_bindings(self):
         path = Mock()

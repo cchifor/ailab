@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import urlencode
 
 from cap_controls import MARKERS, advance, markers
-from cap_journal import Journal, PROVIDERS, Trip, plan, proof
+from cap_journal import Journal, PROVIDERS, SKEW, Trip, plan, proof
 from window_api import reviewer
 
 STOP = "(cd ansible && ansible-playbook -i ../inventory/hosts.yml reviewers.yml -t reviewbot -e pr_reviewer_mode=off)"
@@ -24,7 +24,6 @@ METRICS = {f"llm_router_{field}_total": field for field in FIELDS}
 POLL = 5
 MAX_GAP = 12
 MAX_AGE = 45  # PodMonitor interval is 30s.
-SKEW = 2
 PROOF_SECONDS = 180
 RESTARTS = "kube_pod_container_status_restarts_total"
 
@@ -202,6 +201,7 @@ class Guard:
         self.journals = bounded(self.last + MAX_GAP, lambda: {h: Journal(h, b) for h, b in bindings.items()})
         self.stamp, self.previous, self.process, self.restart_stamp = self.sample()
         self.baseline = self.previous
+        self.reconcile_by = None
         self.advanced = self.last
         print("baseline", self.stamp, self.process, deltas(self.baseline, {})[0], "delta limits", limits, flush=True)
 
@@ -246,6 +246,13 @@ class Guard:
         hits = {k for k in FIELDS if self.delta[k] >= self.limits[k]}
         if self.testing or not hits:
             self.settled = reconcile(self.journals, stamp, detail, self.testing)
+            # New calls and fresh scrapes must not extend an unsettled run.
+            if self.settled:
+                self.reconcile_by = None
+            elif self.reconcile_by is None:
+                self.reconcile_by = self.last + MAX_AGE
+            if self.reconcile_by is not None and clock() >= self.reconcile_by:
+                raise Trip("reconciliation deadline exceeded")
         return hits
 
 
