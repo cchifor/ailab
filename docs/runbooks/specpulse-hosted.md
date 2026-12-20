@@ -1202,11 +1202,17 @@ start check) and #155 (the Quality pages).
   `src/specpulse/hosted` only `__main__.py` and `provision.py` change (both #154). So the env and the Secrets stay as
   they are.
 - From #154 on, `provision` refuses to start unless its own token carries `create-realm` and an admin read answers 200
-  (`Denied` or `AdminApiAudienceMissing` otherwise; see "Incident 2026-12-20"). Checked before the merge, at 21:38Z:
-  `16e7e3c0`'s own `Admin.authenticate(require_grant=True)`, run in the `provision` container with its credential,
-  passed (`create-realm` true, `kc-admin-api` in the scope, `/admin/serverinfo` 200).
+  (`Denied` or `AdminApiAudienceMissing` otherwise; see "Incident 2026-12-20: provision could not start after the
+  Keycloak 26.8.3 upgrade" under "Keycloak administration"). In `__main__.py`, #154 changes one call on the worker's
+  start path, `admin.authenticate()` to `admin.authenticate(require_grant=True)`, and adds a comment. Checked before
+  the merge, at 21:38Z: `16e7e3c0`'s own `provision.py`, run in the `provision` container with its credential, passed
+  that exact call (`create-realm` true, `kc-admin-api` in the scope, `/admin/serverinfo` 200). The first start of the
+  new image is still the full test, so the roll is watched and a re-pin is ready.
 - The restore point is taken before the merge, as above: `/data/.pre-roll-20261220-16e7e3c0`, `ok` at
-  `0030_repository_quality`. Going back to `73d75774` is a re-pin; the restore point covers a data problem.
+  `0030_repository_quality`.
+- Going back to `73d75774` is a re-pin, because nothing `16e7e3c0` writes is new to the older build: no migration, and
+  no new table or settings field. The re-pin PR also reverts `IMAGE` in `scripts/tests/test_specpulse_hosted_phase2.py`,
+  or its CI fails. The restore point covers a data problem.
 
 ## The kartra.com workspace: analyses with the standalone's keys
 

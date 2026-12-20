@@ -20,7 +20,7 @@ ROOT = base.REPO / "kubernetes/apps/specpulse-hosted"
 LAYERS = ("identity", "install", "app")
 # The standalone's build since 2026-12-20 20:55Z: SpecPulse main 1abd7ac5 (cchifor/specpulse#155, publish run 200209,
 # migrations to 0030). It contains the hosted login (#148, 76908a29) and the provision worker's start check (#154).
-# The install Job keeps its original digest (00da414).
+# The install Job keeps its original digest, 1a3ff73e (the build of specpulse commit 00da414).
 # It is force-replaced on any template edit, so a new digest would re-run the
 # one-time installer. A re-run is a new Job name (docs/runbooks/specpulse-hosted.md, "Updating the image").
 IMAGE = ("registry.chifor.me/specpulse/specpulse@sha256:"
