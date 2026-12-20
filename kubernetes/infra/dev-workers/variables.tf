@@ -130,8 +130,8 @@ variable "dev_worker_rootfs_gb" {
 variable "dev_worker_workspace_gb" {
   description = "Default blank data disk (scsi1) size in GiB, unless a worker sets workspace_gb in dev_worker_nodes; Ansible mkfs's (ext4 on the whole disk, no partition) and mounts it at /workspace."
   type        = number
-  # Shared by every worker: raising it grows all four. Grow ONE worker with its workspace_gb override.
-  # Grow only: PVE cannot shrink a disk.
+  # Shared: raising it grows every worker without a workspace_gb override. Grow ONE worker with its
+  # workspace_gb override instead. Grow only: PVE cannot shrink a disk.
   default = 128
 }
 
@@ -214,7 +214,9 @@ variable "dev_worker_nodes" {
     # per-worker override for the fleet-wide reduction discussed on dev_worker_memory_mib above.
     memory_mib = optional(number)
     # null => use the uniform dev_worker_workspace_gb. The /workspace data disk (scsi1) size in GiB
-    # for ONE worker. Grow only (PVE cannot shrink a disk), so it may not be below the uniform size.
+    # for ONE worker. Grow only (PVE cannot shrink a disk). A precondition in main.tf refuses a value
+    # below the uniform size; lowering or removing an existing override is NOT caught there, so check
+    # the live size (`qm config <vmid>`) before editing one.
     workspace_gb = optional(number)
   }))
   default = {
@@ -229,7 +231,8 @@ variable "dev_worker_nodes" {
     # below. Its working set is ~2.3 GiB used + ~1.6 GiB cache, plus build/test spikes. Hand-applied
     # `qm set 4202 --balloon 8192` + monitor-inflate during the recovery; codified so every apply keeps it.
     # dev-worker-2's /workspace 128 -> 225 GiB on 2026-12-20 (owner-approved dw2 sprint): a Rust lane's warm
-    # target dir is ~15 GB, and 125 GB with 64 GB free fit only three lanes. Hand-applied online, since the
+    # target dir is ~15 GB, and at 125 GB with 64 GB free dw2 had room for only three lanes with headroom
+    # for the rest of its /workspace (worktrees, docker data-root). Hand-applied online, since the
     # workstation does not apply tofu: `qm resize 4202 scsi1 225G` on ai-node2, then `resize2fs /dev/sdb` in
     # the guest (mounted, no reboot). ai-node2's local-lvm thin pool was 62.7% data / 2.4% metadata, 1396 GiB
     # provisioned of 1755 GiB before (1493 after). Codified so the plan stays clean.

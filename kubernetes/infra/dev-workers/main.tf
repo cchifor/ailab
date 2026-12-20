@@ -121,7 +121,8 @@ resource "proxmox_virtual_environment_vm" "dev_worker" {
       error_message = "dev_worker_nodes[\"${each.key}\"]: effective balloon floor exceeds the effective memory ceiling."
     }
     # A workspace_gb override only grows one worker: below the uniform size it is a typo or a shrink,
-    # and PVE cannot shrink a disk. Fail at plan, naming the worker.
+    # and PVE cannot shrink a disk. Fail at plan, naming the worker. This checks the shared minimum
+    # only: lowering or removing an override that is above it passes here, so compare with the live size.
     precondition {
       condition     = coalesce(each.value.workspace_gb, var.dev_worker_workspace_gb) >= var.dev_worker_workspace_gb
       error_message = "dev_worker_nodes[\"${each.key}\"].workspace_gb is below dev_worker_workspace_gb: an override may only grow one worker's /workspace disk."
