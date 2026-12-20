@@ -1010,6 +1010,13 @@ full transfer and rollback in isolation using 5a with the new release. Keep a
 change record with UTC timestamps, revisions, host names, checksums and outcomes.
 Keep credentials out of evidence, shell history, process arguments and logs.
 
+For a **HOLD** on first activation, set `pr_reviewer_review_approve: false` on
+both hosts (default `true`). Bots post final reviews as `COMMENT`. Clean markers
+still count as verdicts, but Gitea requires two official approvals, so those
+comments alone cannot unlock a merge. Dismissing an approval removes its branch
+protection credit while preserving its marker credit. Before enabling merges,
+plan for fresh PR heads after restoring `true` or obtain independent approvals.
+
 #### Before the window
 
 - The **0.3.0** wheel and SHA-256 are pinned above (release
