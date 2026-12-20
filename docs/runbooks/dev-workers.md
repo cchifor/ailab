@@ -1089,20 +1089,42 @@ merge guard: veto with `no-automerge` instead.
 
 [Release v0.3.1](https://git.chifor.me/cchifor/reviewer/releases/tag/v0.3.1) (tag on
 `4d15523`, wheel built reproducibly, two clean builds identical) adds per-model
-`model_inflight`, `model_busy_seconds_total` and `model_calls_total` metrics (#41),
-`export-coord --skip-closed` (#42), and reads a one-page Gitea review list twice when it hides
-rows or is near the page limit (#43; fixes #39 and a pre-existing race that could merge over
-an objection). No policy, protocol or configuration change; 0.3.0 and 0.3.1 interoperate.
+`model_inflight`, `model_busy_seconds_total` and `model_calls_total` metrics (reviewer #41),
+`export-coord --skip-closed` (reviewer #42), and reads a one-page Gitea review list twice when it
+hides rows or is near the page limit (reviewer #43; fixes reviewer #39 and a pre-existing race
+that could merge over an objection). No policy, protocol or configuration change; 0.3.0 and
+0.3.1 interoperate.
+
+The window conditions below (DECISION E, A onward) governed the legacy-to-packaged cut-over and do
+not apply to this upgrade, which follows these steps. The operator scheduled it on 2026-12-20 under
+the owner's standing approval for ailab changes. Verification records:
+`/workspace/archive/llmr-tools/briefs/r031-verify-draft3-result.md` (reviewer #43, PASS-WITH-NITS at
+`54bcd17`; its small-page-size nit is closed by the merged 25-deletion bound) and
+`/workspace/archive/llmr-tools/briefs/r031-verify-export2-result.md` (reviewer #42, PASS-WITH-NITS at
+`a7cfb60`).
+
+**Merging the pin is the rollout:** the daily converge applies main to both reviewers, so the pin
+lands only after both are drained, with the scheduler suspended from before the merge until the
+upgrade, or its rollback, is verified.
 
 1. Pre-seed the new wheel on both hosts with the recipe above (the `sha`/`wheel` values there
-   are the 0.3.1 pin) or let the host helper download it with the packaged PAT.
-2. Pause and drain both instances through the admin API (`reviewer_pause`, then `jobs` 0 and the
+   are the 0.3.1 pin) or rely on the host helper downloading it with the packaged PAT.
+2. Suspend the scheduled converge as in "Suspend the scheduled converge first" above: confirm no
+   run is in flight (the `flock` check and the log tail), then disable `ailab-fleet-converge` and
+   confirm `Status: Disabled`. This pauses scheduled convergence for the whole fleet: keep it short.
+3. Pause and drain both instances through the admin API (`reviewer_pause`, then `jobs` 0 and the
    router's open calls 0), as for the CUT converge.
-3. Converge both hosts in one batch from main. Verify `reviewer --version` reports 0.3.1, the
-   unit is active, `approve = true` and the policy digest unchanged on both.
-4. Resume both through the API and confirm healthy sweeps; then check the node exporter shows
+4. Only now merge the pin to main, and converge both hosts in one batch from main.
+5. Verify `reviewer --version` reports 0.3.1, the unit is active, `approve = true` and the policy
+   digest unchanged on both.
+6. Resume both through the API and confirm healthy sweeps; then check the node exporter shows
    `reviewer_model_busy_seconds_total` for every configured seat and model.
-5. Rollback: revert this pin and converge the same way; 0.3.0 reads everything 0.3.1 wrote.
+7. Re-enable `ailab-fleet-converge` and confirm `Status: Ready`, after step 6 or after a verified
+   rollback, and before the next scheduled window.
+
+Rollback, with the scheduler still suspended: pause and drain both (step 3), merge the revert of the
+pin to main, converge both hosts the same way, verify `reviewer --version` 0.3.0 and the policy
+digest, resume, then step 7. 0.3.0 reads everything 0.3.1 wrote.
 
 #### Window conditions (DECISION E, 2026-12-20)
 
