@@ -871,11 +871,11 @@ suspension pauses scheduled convergence everywhere: keep it short and bounded.
 3. On the workstation: `schtasks.exe /Change /TN ailab-fleet-converge /DISABLE`, then confirm
    `schtasks.exe /Query /TN ailab-fleet-converge /V /FO LIST` shows `Status: Disabled`.
 4. Merge the change. Stage reviewer-1, verify it, then reviewer-2 (below).
-5. Re-enable **before the next scheduled window** (06:35 workstation time), whatever the outcome:
+5. For initial staging only, re-enable **before the next scheduled window** (06:35 workstation time), whatever the outcome:
    `schtasks.exe /Change /TN ailab-fleet-converge /ENABLE`, and confirm `Status: Ready`. If either
    host failed, revert the mode change to `legacy` (and converge) first; if the revert cannot land
    in time, re-enable anyway: the scheduled run then fails closed on a cold host and still converges
-   every other host.
+   every other host. During the full cutover, only G or H below may resume the scheduler.
 
 Once the change is merged, the `-e pr_reviewer_mode=staged` override below is redundant but
 harmless.
@@ -1081,10 +1081,22 @@ Record end UTC minus reserve as the latest abort time. Recalculate before each
 step and as exposure grows. Abort at the earlier of that time and the owner's
 deadline without a signed release. Keep containment in force if recovery runs long.
 
-Require [ailab #2526](https://git.chifor.me/cchifor/ailab/pulls/2526)
-(`feat/pr-reviewer-approve-switch`) on staged main first. Prepare two separately
-reviewed, tested revisions on that pin, HOLD followed by CUT. **First activation
-is HOLD** with the real YAML boolean `pr_reviewer_review_approve: false` on both
+[ailab #2526](https://git.chifor.me/cchifor/ailab/pulls/2526) merged at
+`3b2ec59b`. Verify it is included in staged main. Pin that main for rollback.
+Prepare two separately reviewed PR heads against main, HOLD on the pin and
+CUT including HOLD plus the approval switch. Keep both under verified
+`no-automerge`. Record both PRs, full head SHAs, green CI contexts and both
+bots' official APPROVED reviews at **each exact SHA** in the change ledger
+before use. Recheck all of these before each deployment and before landing.
+Any head movement invalidates the record.
+
+**Obtain both CUT approvals before entering HOLD.** HOLD turns official
+approvals off. Missing either approval means the window does not start.
+Alternative approval path and owner authorization **UNSET — BLOCKED**.
+Advance review of CUT grants no permission to deploy it before F.
+
+**First activation is HOLD** with the YAML boolean
+`pr_reviewer_review_approve: false` on both
 hosts (1). The switch defaults to true. Require poll intake, all eleven repos,
 empty reservations, `pr_reviewer_legacy_removed: false` and policy merges off.
 Keep legacy installed and recoverable. Preserve the staged pin for rollback.
@@ -1141,7 +1153,11 @@ any real trip. Never restart a failed watcher to reset the allowance.
 freeze across **all eleven** targets, including manual, admin, queued and bot
 merges. Record enforcement and check the merge log throughout. Keep changes
 frozen except the specified controls, cleanup and vetoes. Follow “Freeze, drain
-and archive” steps 1–3. During step 1 capture the following snapshot. Use the
+and archive” steps 1–3. Verify and record scheduled convergence suspended for
+**both** reviewer-1 and reviewer-2, the fleet lock free and no run in flight.
+Exclude every other path that could apply main to either host. Recheck before
+each play. Keep suspension across scheduled runs until G or H permits release.
+Leave both inventory PRs unmerged. During step 1 capture the following snapshot. Use the
 owner-verified v2 `policy.json` from coordination main in escrow. In a separate
 private output directory per pass, run
 
@@ -1199,6 +1215,7 @@ python3 "$W/attention_watch.py" "$ESCROW/attention.sqlite" --init
 Initialization refuses an existing file. Reuse this ledger for restarts, CUT
 and release checks. If it goes missing, abort and recover the original ledger.
 
+Recheck A against the ledger, including the already approved CUT head.
 Arm the following watcher
 immediately before the two-host converge in “Activate, validate and enable
 merges” step 1. Set `PHASE=hold` and positive owner-approved remaining allowances
@@ -1221,11 +1238,25 @@ python3 "$W/attention_watch.py" "$ESCROW/attention.sqlite" | tee "$ESCROW/$PHASE
 
 Require both status feeds checked, both seat counts reconciled from zero and
 continuous healthy polls. During startup the router caps already apply. Run
-step 2 below. Verify rendered `approve = false` on both with
+step 2 below. For HOLD verify rendered `approve = false` on both with
 `(cd ansible && ansible reviewers -b -m command -a 'grep -Fx "approve = false" /etc/reviewer/config.toml')`.
-As root on **each** host use the pinned CLI with its own rendered config and
-the systemd credential paths while running. Compare canonical digests with
-each other and the approved owner copy after each converge.
+For CUT substitute `approve = true`.
+
+**After every HOLD, CUT and release converge**, require both hosts' canonical
+policy digests to equal the expected digest rendered from the exact deployed
+commit. Record the SHA and all three hashes. Bind both inputs in the ledger.
+
+- From a clean checkout of that inventory SHA independently render
+  `config.toml.j2` for each host with its own Ansible inventory and role
+  defaults. Compare each full render with that host's installed TOML after
+  parsing with Python `tomllib` and hashing sorted compact JSON. Check the
+  phase's `review.approve` boolean explicitly. Host names and seats differ.
+- Merge policy lives in the separate coordination repository. Pin the owner
+  commit selected by the reviewed configuration and extract its root
+  `policy.json` into escrow independently of both hosts. Verify the configured
+  coordination main still points there. For G pin the authorized enable commit
+  and require true in the filter below. As root on **each** host use the
+  pinned CLI with its own rendered config and running systemd credential paths.
 
 ```bash
 set -euo pipefail
@@ -1236,7 +1267,7 @@ set -euo pipefail
 jq -cS . "$ESCROW/policy.json" | sha256sum
 ```
 
-Require matching epoch, exact digest, **merges OFF** and successful fresh
+Require matching epoch, exact digest, **merges OFF through F** and successful fresh
 discovery on both hosts. A missing result or mismatch is an immediate abort.
 
 **F. Prove five controls, delivery and CUT (1, 4, 6, 11).** Run the three
@@ -1275,7 +1306,9 @@ jobs and router calls, then run `touch "$ESCROW/$PHASE.ready.finish"`.
 Require DRAINED and exit 0 from the cap watcher. Preserve final counters,
 reconcile sends and close the attention poller after a clean poll. Stop both
 packaged services with the fleet off play below and verify containment.
-Repeat E with the separately reviewed CUT revision, `PHASE=cut`,
+Record a separate owner CUT decision and reverify the pre-HOLD approvals,
+unchanged heads, green CI and scheduler suspension. Repeat E with the
+separately reviewed CUT revision, `PHASE=cut`,
 remaining budgets after HOLD spend and `pr_reviewer_review_approve: true`.
 Verify rendered true and policy false. Repeat F on **fresh controlled heads**,
 requiring official approvals for clean eligible finals and comments for findings.
@@ -1289,11 +1322,38 @@ tokens, available costs and remaining budget) before owner sign-off. Cross-check
 router usage and trajectories. Unknown spend blocks release. Repeat step 4
 below immediately before enabling merges. The owner must explicitly accept
 or veto **each** prospective merge, including pending CI. Verify vetoes on all
-except one designated ready head and keep the green control labelled.
-Only the owner may enable automerge in step 5. Release only that head, observe
-one full sweep on both hosts and repeat the audit before expanding. Record the
-decision, delivery and final spend. This is the point of no cheap return.
-Keep caps running through the observed sweep. At owner-authorized handoff to
+except one designated ready head outside ailab. Keep the green control and
+both inventory PRs labelled. Perform the following in order.
+
+1. **No inventory merge until the owner actually enables automerge** in
+   step 5. Record the enable commit and verify both readers see true. Release
+   only the designated head, observe one full sweep on both hosts and repeat
+   the audit. Keep ailab main pinned through this check.
+2. With owner release, pause and drain both reviewers. Recheck A and branch
+   protection. Allow only the reviewed CUT inventory PR to land under
+   protection at its recorded head. It includes HOLD. Close the HOLD PR
+   unmerged. Keep other writers excluded and the scheduler disabled.
+3. Verify the resulting **main tree** equals the deployed CUT tree. From
+   that clean main revision run a controlled converge on **both** hosts.
+
+   ```bash
+   git fetch origin main
+   RELEASE_SHA=$(git rev-parse --verify 'origin/main^{commit}')
+   deployed_tree=$(git rev-parse --verify "${CUT_SHA:?}^{tree}")
+   test "$(git rev-parse --verify "${RELEASE_SHA}^{tree}")" = "$deployed_tree"
+   test -z "$(git status --porcelain)"
+   git switch --detach "$RELEASE_SHA"
+   (cd ansible && ansible-playbook reviewers.yml -t reviewbot)
+   ```
+
+4. Require two successful recaps with **changed=0** on each. Any change,
+   failure, main movement or mismatch halts handoff. Keep convergence
+   suspended, contain and escalate to the owner. Repeat E's digest checks
+   with the enabled policy and confirm both remain paused. Fetch again and
+   verify main is still `RELEASE_SHA`. Only then re-enable `ailab-fleet-converge`, confirm
+   Ready and check the next run's revision and recaps.
+
+Keep caps running through these checks. At owner-authorized handoff to
 normal operations, pause and drain, finish the CUT cap watcher as in F and
 verify the final accounting before resuming. Keep the attention poller running.
 
@@ -1313,8 +1373,11 @@ verify the final accounting before resuming. Keep the attention poller running.
 - [ ] lost accounting;
 - [ ] insufficient recovery time.
 
-**H. Reverse inside the freeze (9).** On abort maintain the merge freeze,
-stop progression and notify the abort authority. For an emergency run
+**H. Reverse inside the freeze (9).** On abort maintain or reinstate the merge
+freeze and scheduler suspension, stop progression and notify the abort
+authority. Leave the inventory PRs **unmerged** and restore legacy from
+`REINSTALL_SHA`. If inventory already landed in G, contain as an incident
+and require an owner-reviewed revert on main before handoff. For an emergency run
 `(cd ansible && ansible-playbook reviewers.yml -t reviewbot -e pr_reviewer_mode=off)`
 immediately. Verify both publishers and timers stopped. Follow “Rollback before
 removal or reinstall afterwards” below, preserving evidence and restoring
@@ -1329,6 +1392,12 @@ ledger before unfreezing legacy review. Still inside the merge freeze, audit
 again with `window_audit replay "$restored"` after two successful legacy sweeps.
 Recheck drafts, both queues and histories, approvals, objections, vetoes,
 expected Forge replay only, zero merges and actual cost. No release on a gap.
+Keep scheduled convergence disabled until main's rendered state equals the
+restored legacy state on **both** hosts. Compare the effective role, units,
+config and merge settings from clean main without overrides against both
+hosts. A staged pin or temporary rollback overrides alone do not prove this.
+Land a separate reviewed legacy correction if needed, verify the match and
+record evidence before enabling the scheduler and checking Ready.
 The owner separately authorizes lifting the freeze and resuming legacy merges.
 
 #### Freeze, drain and archive
@@ -1639,9 +1708,8 @@ Use the release's `docs/operations.md` export and recovery rules.
    the epoch and all other policy fields. Verify both readers see the new digest.
    Confirm the first merge at the audited full head, the labelled control still
    open after a successful sweep, and no unexpected merge. On any failure restore
-   false immediately and follow rollback below. Only after owner release
-   land the reviewed inventory under protection, verify deployed settings
-   against main and resume scheduled convergence.
+   false immediately and follow H. Return to G for the inventory merge,
+   tree comparison and unchanged two-host converge before scheduler release.
 
 #### Optional removal as a separate step after validation
 
@@ -1649,7 +1717,7 @@ Use the release's `docs/operations.md` export and recovery rules.
 Removal is never automatic. After the audit, first merge and held control pass,
 obtain a separate owner decision. If deferring, leave both legacy units and
 timers stopped and disabled, old hooks inactive and escrow intact. Complete the
-scheduler checks below. For later removal suspend convergence again, freeze
+scheduler checks in G. For later removal suspend convergence again, freeze
 changes, recheck validation and confirm the escrow and reinstall revision.
 
 For explicit removal, keep the scheduler suspended. Re-verify both workstation
@@ -1724,7 +1792,8 @@ values for repeat converges. Verify `/var/lib/reviewbot-removing.sha256` is gone
    markers or substitute fresh local digests. For rollback use the reinstall
    procedure below.
 
-**Close the window whether removal ran or was deferred.** Recheck packaged
+**Close the separate removal window.** If deferred, use G for handoff.
+After removal recheck packaged
 reviews, both OpenBao agents, hooks, alerts and reviewer-2's publisher.
 Verify a repeat converge and that main matches the validated inventory.
 Release the freeze, re-enable `ailab-fleet-converge` with the command above,
@@ -1805,8 +1874,8 @@ Only after reconciliation, restore each host's timer enablement from its
 previously active timers. Check for catch-up runs and verify both states.
 Clear only the window's flags together. Verify signed delivery, successful sweeps,
 Forge handling and no duplicate reviews before the owner restores legacy merges.
-After owner release, land and verify the rollback inventory on main before
-resuming scheduled convergence.
+Follow H for the main-to-legacy comparison and scheduler release. Keep any
+unmerged cutover inventory out of main.
 
 ### Seats: the codex persona holds several subscriptions
 
