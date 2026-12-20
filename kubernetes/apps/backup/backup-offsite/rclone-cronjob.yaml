@@ -103,6 +103,9 @@ spec:
                     echo "=== copy obsrc:openbao-snapshots -> gdrive-crypt:openbao-snapshots (immutable, no deletes) ==="
                     k=/etc/openbao-snapshots-reader
                     [ -s "$k/access_key_id" ] && [ -s "$k/secret_access_key" ] || { echo "FATAL: Secret openbao-snapshots-reader is not mounted"; return 1; }
+                    # TLS to versitygw verifies against the combined bundle exported above (system CAs + the versitygw CA), as
+                    # for the other legs. Not `--ca-cert <versitygw ca.pem>`: that REPLACES the pool and breaks Google Drive.
+                    [ -s "${RCLONE_CA_CERT:-}" ] || { echo "FATAL: no CA bundle in RCLONE_CA_CERT"; return 1; }
                     RCLONE_CONFIG_OBSRC_TYPE=s3 RCLONE_CONFIG_OBSRC_PROVIDER=Other RCLONE_CONFIG_OBSRC_REGION=us-east-1 \
                     RCLONE_CONFIG_OBSRC_ENDPOINT=https://192.168.1.225:7070 RCLONE_CONFIG_OBSRC_FORCE_PATH_STYLE=true \
                     RCLONE_CONFIG_OBSRC_ACCESS_KEY_ID="$(cat "$k/access_key_id")" \

@@ -100,6 +100,15 @@ class Manifests(unittest.TestCase):
         work = next(v for v in p["volumes"] if v["name"] == "work")
         self.assertEqual(work["emptyDir"]["medium"], "Memory")
 
+    def test_every_container_writes_only_to_its_memory_volume(self):
+        # read-only root filesystems: temp files and HOME go to /work (the drill's restore stages its upload in
+        # os.TempDir()); the runtime tests run each script with exactly these env values and no /tmp
+        for cj in (NIGHTLY, DRILL):
+            for c in containers(pod(cj)).values():
+                env = {e["name"]: e.get("value") for e in c["env"]}
+                self.assertEqual((env.get("TMPDIR"), env.get("HOME")), ("/work", "/work"), c["name"])
+                self.assertIn({"name": "work", "mountPath": "/work"}, c["volumeMounts"], c["name"])
+
     def test_the_projected_token_reaches_the_snapshot_container_only(self):
         p = pod(NIGHTLY)
         (vol,) = [v for v in p["volumes"] if "projected" in v]
@@ -181,6 +190,29 @@ class Manifests(unittest.TestCase):
         (vol,) = [v for v in pod(cj)["volumes"] if v["name"] == "openbao-snapshots-reader"]
         self.assertEqual(vol["secret"]["secretName"], "openbao-snapshots-reader")
         self.assertIs(vol["secret"]["optional"], True)
+
+    def test_offsite_leg_fails_closed_without_its_key_or_its_ca(self):
+        if not shutil.which("docker"):
+            raise AssertionError("docker is required")
+        script = pod(doc(OFFSITE, "CronJob"))["containers"][0]["args"][0]
+        fn = re.search(r"(openbao_leg\(\) \{.*?\n\s*\}\n)", script, re.S).group(1)
+        with tempfile.TemporaryDirectory() as d:
+            k = Path(d) / "k"
+            k.mkdir()
+            (k / "access_key_id").write_text("id")
+            (k / "secret_access_key").write_text("secret")
+
+            def leg(mount, env):
+                return docker("run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}", *HARDENED,
+                              *(["-v", f"{k}:/etc/openbao-snapshots-reader:ro"] if mount else []),
+                              *[x for e in env for x in ("-e", e)], "--entrypoint", "/bin/sh", RCLONE_IMAGE, "-c",
+                              fn + "openbao_leg", check=False, timeout=120)
+            r = leg(False, ["RCLONE_CA_CERT=/etc/ssl/certs/ca-certificates.crt"])
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("FATAL: Secret openbao-snapshots-reader is not mounted", r.stdout)
+            r = leg(True, [])
+            self.assertEqual(r.returncode, 1)
+            self.assertIn("FATAL: no CA bundle", r.stdout)
 
     def test_alerts_watch_the_nightly_and_not_the_drill(self):
         rules = {r["alert"]: r for g in doc(RULES, "PrometheusRule")["spec"]["groups"] for r in g["rules"] if "alert" in r}
@@ -298,14 +330,23 @@ class Vault:
         docker("rm", "-fv", self.name, check=False)
 
 
-def run_script(net, image, script, work, extra_mounts=(), env=(), timeout=300):
+def run_script(net, container, script, work, extra_mounts=(), env=(), rw_mounts=(), timeout=300):
+    """Run a script as the manifest's `container` runs it: its image, its plain env values (`env` overrides them),
+    a read-only root filesystem and /work as the ONLY writable path, like the pod's memory volume. No /tmp."""
     args = ["run", "--rm", "--network", net, "--user", f"{os.getuid()}:{os.getgid()}", *HARDENED,
-            "--tmpfs", "/tmp", "-v", f"{work}:/work", "-e", "HOME=/work"]
+            "-v", f"{work}:/work"]
     for host, ctr in extra_mounts:
         args += ["-v", f"{host}:{ctr}:ro"]
-    for e in env:
-        args += ["-e", e]
-    return docker(*args, "--entrypoint", "/bin/sh", image, f"/scripts/{script}", check=False, timeout=timeout)
+    for host, ctr in rw_mounts:
+        args += ["-v", f"{host}:{ctr}"]
+    over = dict(e.split("=", 1) for e in env)
+    for e in container.get("env", []):
+        if "value" in e and e["name"] not in over:
+            args += ["-e", f"{e['name']}={e['value']}"]
+    for k, v in over.items():
+        args += ["-e", f"{k}={v}"]
+    return docker(*args, "--entrypoint", "/bin/sh", container["image"], f"/scripts/{script}", check=False,
+                  timeout=timeout)
 
 
 class Runtime(unittest.TestCase):
@@ -371,9 +412,10 @@ class Runtime(unittest.TestCase):
         v.bao("secrets", "enable", "-path=af", "kv-v2")
         v.bao("kv", "put", "-mount=af", "secret", "v=x")
         mounts = [(str(self.scripts), "/scripts")]
-        env = ["BAO_ADDR=http://%s:8200" % v.name, f"BAO_TOKEN={v.token}"]
+        env = ["BAO_ADDR=http://%s:8200" % v.name, "BAO_CACERT=", f"BAO_TOKEN={v.token}"]
+        job = doc(PROV, "Job")["spec"]["template"]["spec"]["containers"][0]
         for attempt in (1, 2):  # idempotent
-            r = run_script(self.net, SERVER_IMAGE, "provision.sh", self.workdir(), mounts, env)
+            r = run_script(self.net, job, "provision.sh", self.workdir(), mounts, env)
             self.assertEqual(r.returncode, 0, f"run {attempt}: {r.stdout}{r.stderr}")
             self.assertIn("raft-snapshot provisioning complete", r.stdout)
         role = json.loads(v.bao("read", "-format=json", "auth/kubernetes/role/openbao-snapshot").stdout)["data"]
@@ -395,7 +437,7 @@ class Runtime(unittest.TestCase):
         # a policy changed by hand is refused, before any write
         v.bao("policy", "write", "openbao-snapshot", "-",
               input='path "sys/storage/raft/snapshot" { capabilities = ["read", "update"] }\n')
-        r = run_script(self.net, SERVER_IMAGE, "provision.sh", self.workdir(), mounts, env)
+        r = run_script(self.net, job, "provision.sh", self.workdir(), mounts, env)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("REFUSING: policy openbao-snapshot", r.stderr)
         self.assertIn('"update"', v.bao("policy", "read", "openbao-snapshot").stdout)
@@ -444,8 +486,13 @@ class Runtime(unittest.TestCase):
 
     # ------------------------------------------------------------------ encrypt.sh + upload.sh
     def encrypt(self, w, recipient):
-        return run_script("none", SOPS_IMAGE, "encrypt.sh", w, [(str(self.scripts), "/scripts")],
-                          [f"RECIPIENT={recipient}"])
+        return run_script("none", containers(pod(NIGHTLY))["encrypt"], "encrypt.sh", w,
+                          [(str(self.scripts), "/scripts")], [f"RECIPIENT={recipient}"])
+
+    def upload(self, w, dest, extra_mounts=(), env=()):
+        return run_script("none", containers(pod(NIGHTLY))["upload"], "upload.sh", w,
+                          [(str(self.scripts), "/scripts"), *extra_mounts],
+                          ["DEST=/dest/openbao-snapshots", "RCLONE_CA_CERT=", *env], rw_mounts=[(str(dest), "/dest")])
 
     def decrypt(self, w, name, identity):
         idf = w / "id.txt"
@@ -483,13 +530,9 @@ class Runtime(unittest.TestCase):
         self.assertNotEqual(self.decrypt(w, name, other_identity).returncode, 0, "another identity must not decrypt")
 
         dest = self.workdir()
-        up = ["run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}", *HARDENED, "--tmpfs",
-              "/tmp", "-v", f"{w}:/work", "-v", f"{dest}:/dest", "-v", f"{self.scripts}:/scripts:ro", "-e",
-              "HOME=/work", "-e", "DEST=/dest/openbao-snapshots", "--entrypoint", "/bin/sh", RCLONE_IMAGE,
-              "/scripts/upload.sh"]
         cipher = (w / name).read_bytes()
         sha = (w / f"{name}.sha256").read_bytes()
-        r = docker(*up, check=False)
+        r = self.upload(w, dest)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn(f"uploaded and read back: {name}", r.stdout)
         self.assertEqual((dest / "openbao-snapshots" / name).read_bytes(), cipher)
@@ -498,7 +541,7 @@ class Runtime(unittest.TestCase):
         # the same name with other bytes is never written over
         (w / name).write_bytes(cipher[:-2] + b"}\n")
         (w / f"{name}.sha256").write_text(f"{'0' * 64}  x\n{hashlib.sha256((w / name).read_bytes()).hexdigest()}  {name}\n")
-        r = docker(*up, check=False)
+        r = self.upload(w, dest)
         self.assertNotEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual((dest / "openbao-snapshots" / name).read_bytes(), cipher)
 
@@ -522,6 +565,26 @@ class Runtime(unittest.TestCase):
         self.assertIn("FAIL the envelope's recipients are not exactly the pinned one", r.stdout)
         self.assertEqual(sorted(p.name for p in w.iterdir()), ["stamp"], "neither the plaintext nor the envelope stays")
 
+    def test_a_failed_read_back_publishes_no_completion_marker(self):
+        # the store answers with other bytes than it was given: the Job fails, and no .sha256 says "complete"
+        identity, recipient = age_keypair()
+        w = self.workdir()
+        (w / "openbao.snap").write_bytes(self.snapshot_bytes())
+        (w / "stamp").write_text("20261220T003002Z\n")
+        self.assertEqual(self.encrypt(w, recipient).returncode, 0)
+        fake = self.workdir()
+        (fake / "rclone").write_text('#!/bin/sh\n/usr/local/bin/rclone "$@" || exit $?\n'
+                                     '[ "$3" != /work/readback ] || printf x >> /work/readback\n')
+        (fake / "rclone").chmod(0o755)
+        dest = self.workdir()
+        r = self.upload(w, dest, [(str(fake), "/fake")],
+                        ["PATH=/fake:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"])
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAIL read-back digest differs", r.stdout)
+        name = "openbao-20261220T003002Z.snap.sops"
+        self.assertTrue((dest / "openbao-snapshots" / name).exists())
+        self.assertFalse((dest / "openbao-snapshots" / f"{name}.sha256").exists(), "the marker must not be published")
+
     def test_upload_refuses_while_the_plaintext_is_present(self):
         w = self.workdir()
         name = "openbao-20261220T003001Z.snap.sops"
@@ -529,19 +592,19 @@ class Runtime(unittest.TestCase):
         (w / name).write_text("{}")
         (w / f"{name}.sha256").write_text("x")
         (w / "openbao.snap").write_bytes(b"x")
-        r = run_script("none", RCLONE_IMAGE, "upload.sh", w, [(str(self.scripts), "/scripts")], ["DEST=/work/d"])
+        r = self.upload(w, self.workdir())
         self.assertEqual(r.returncode, 1)
         self.assertIn("FAIL the plaintext snapshot is still in the volume", r.stdout)
 
     # ------------------------------------------------------------------ drill.sh: the restore -force proof
-    def drill(self, unseal_key=None, cluster_id=None):
+    def drill(self, unseal_key=None, cluster_id=None, token=None):
         keys = self.workdir()
         (keys / "unseal_key").write_text(unseal_key or self.live.unseal_key)
         (keys / "cluster_id").write_text(cluster_id or self.live.cluster_id)
-        (keys / "root_token").write_text(self.live.token)
+        (keys / "root_token").write_text(token or self.live.token)
         for f in keys.iterdir():
             f.chmod(0o600)
-        r = run_script(self.net, SERVER_IMAGE, "drill.sh", self.workdir(),
+        r = run_script(self.net, pod(DRILL)["containers"][0], "drill.sh", self.workdir(),
                        [(str(self.scripts), "/scripts"), (str(keys), "/keys")],
                        [f"LIVE_ADDR=http://{self.live.name}:8200", "LIVE_CACERT=",
                         "BREAKGLASS_FILE=/keys/root_token"], timeout=600)
@@ -565,6 +628,24 @@ class Runtime(unittest.TestCase):
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn("unseal with the live key: MISMATCH", r.stdout)
         self.assertIn("RESULT: MISMATCH", r.stdout)
+
+    def test_drill_fails_when_a_listing_is_refused_instead_of_skipping_it(self):
+        # A token that may read everything the drill needs but may not list one subtree: the listing answers 403,
+        # which `bao list` reports with the same exit code as an empty folder. Skipping it would compare two
+        # inventories that both lack the subtree and print MATCH.
+        self.live.bao("policy", "write", "drill-partial", "-", input=(
+            'path "af/metadata/*" { capabilities = ["list", "read"] }\n'
+            'path "af/metadata/deep/*" { capabilities = ["deny"] }\n'
+            'path "af/data/*" { capabilities = ["read"] }\n'
+            'path "transit/keys" { capabilities = ["list"] }\n'
+            'path "transit/keys/*" { capabilities = ["read"] }\n'
+            'path "sys/storage/raft/snapshot" { capabilities = ["read"] }\n'))
+        tok = self.live.bao("token", "create", "-policy=drill-partial", "-no-default-policy", "-ttl=1h",
+                            "-field=token").stdout.strip()
+        r = self.drill(token=tok)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("FAIL live: kv list", r.stdout)
+        self.assertNotIn("RESULT: MATCH", r.stdout)
 
     def test_drill_refuses_a_key_file_of_another_vault(self):
         r = self.drill(cluster_id="00000000-0000-0000-0000-000000000000")

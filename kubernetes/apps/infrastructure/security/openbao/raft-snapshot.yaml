@@ -15,8 +15,8 @@
 #      and removes the plaintext whatever happens.
 #   3. upload (rclone): puts both into bucket `openbao-snapshots` on versitygw with an upload-only key (Secret
 #      `openbao-snapshots-uploader`: List, Get, Put and multipart; no delete, no other bucket), never replacing an
-#      object (--immutable; every name carries its own UTC second), then reads the ciphertext back and compares its
-#      sha256. Nothing deletes a snapshot anywhere: about 1 MB a night. Pruning is a manual admin-key act, if ever.
+#      object (--immutable; every name carries its own UTC second), reads the ciphertext back and compares its
+#      sha256, and only then publishes the .sha256, the completion marker. Nothing deletes a snapshot anywhere: about 1 MB a night. Pruning is a manual admin-key act, if ever.
 # The 04:00 rclone-offsite CronJob copies the bucket to gdrive-crypt:openbao-snapshots (copy --immutable, a read-only
 # key), so the off-site copy is encrypted twice. OpenBaoSnapshotStale and OpenBaoSnapshotFailed (backup-rules.yaml)
 # watch the CronJob.
@@ -168,12 +168,12 @@ data:
     [ -s "$W/$NAME" ] && [ -s "$W/$NAME.sha256" ] || { echo "FAIL nothing to upload"; exit 1; }
     want="$(awk -v n="$NAME" '$2 == n {print $1}' "$W/$NAME.sha256")"
     [ "$(sha256sum "$W/$NAME" | cut -d' ' -f1)" = "$want" ] || { echo "FAIL the ciphertext does not match its digest"; exit 1; }
-    # The ciphertext first, its .sha256 last: a .sha256 in the bucket means its snapshot landed whole.
+    # The ciphertext first; its .sha256 is the completion marker, published only after the store has served the
+    # ciphertext back with the right digest. A .sha256 in the bucket therefore means its snapshot is whole.
     rclone copyto "$W/$NAME" "$DEST/$NAME" --immutable
-    rclone copyto "$W/$NAME.sha256" "$DEST/$NAME.sha256" --immutable
-    # Read back what the store now serves, each file to its own path, its status checked on its own.
     rclone copyto "$DEST/$NAME" "$W/readback"
     [ "$(sha256sum "$W/readback" | cut -d' ' -f1)" = "$want" ] || { echo "FAIL read-back digest differs"; exit 1; }
+    rclone copyto "$W/$NAME.sha256" "$DEST/$NAME.sha256" --immutable
     rclone copyto "$DEST/$NAME.sha256" "$W/readback.sha256"
     cmp -s "$W/readback.sha256" "$W/$NAME.sha256" || { echo "FAIL read-back .sha256 differs"; exit 1; }
     echo "uploaded and read back: $NAME ($(wc -c < "$W/readback") bytes, sha256 $want) and $NAME.sha256"
@@ -211,6 +211,20 @@ data:
     mkdir -p "$W/inv" "$W/raft" "$W/throwaway"
 
     keys_of() { sed -n 's/^ *"\(.*\)",\{0,1\}$/\1/p' "$1"; }
+    # list_keys <live|copy> <path> <out>: the keys under <path>, one per line. `bao list` exits 2 for an empty
+    # listing AND for a refusal (a 403, a missing mount's error): only exit 2 with nothing on stderr and exactly `{}`
+    # on stdout is an empty folder. Anything else fails the drill, so a subtree is never silently left out.
+    list_keys() {
+      lrc=0; "$1" list -format=json "$2" > "$3.json" 2> "$3.err" || lrc=$?
+      if [ "$lrc" -eq 0 ]; then
+        keys_of "$3.json" > "$3"
+      elif [ "$lrc" -eq 2 ] && [ ! -s "$3.err" ] && [ "$(tr -d '[:space:]' < "$3.json")" = "{}" ]; then
+        : > "$3"
+      else
+        rm -f "$3.json" "$3.err"; return 1
+      fi
+      rm -f "$3.json" "$3.err"
+    }
     # inventory <live|copy> <out prefix>: cluster_id, every af/ path with its current version, every transit key with
     # its latest version and the sha256 of that version's public key, and the sha256 of the Relay witness.
     inventory() {
@@ -221,10 +235,7 @@ data:
       printf '%s\n' "" > "$o.queue"; : > "$o.raw"; n=1
       while [ "$n" -le "$(wc -l < "$o.queue")" ]; do
         dir="$(sed -n "${n}p" "$o.queue")"; n=$((n + 1))
-        rc=0; "$run" list -format=json "af/metadata/$dir" > "$o.list" 2>/dev/null || rc=$?
-        [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || { echo "FAIL $run: kv list"; return 1; }
-        [ "$rc" -eq 0 ] || continue
-        keys_of "$o.list" > "$o.keys"
+        list_keys "$run" "af/metadata/$dir" "$o.keys" || { echo "FAIL $run: kv list"; return 1; }
         while IFS= read -r k; do
           case "$k" in
             */) printf '%s\n' "$dir$k" >> "$o.queue" ;;
@@ -238,10 +249,7 @@ data:
       done
       LC_ALL=C sort "$o.raw" > "$o.paths"
       : > "$o.raw"
-      rc=0; "$run" list -format=json transit/keys > "$o.list" 2>/dev/null || rc=$?
-      [ "$rc" -eq 0 ] || [ "$rc" -eq 2 ] || { echo "FAIL $run: transit list"; return 1; }
-      [ "$rc" -ne 0 ] || keys_of "$o.list" > "$o.keys"
-      [ "$rc" -eq 0 ] || : > "$o.keys"
+      list_keys "$run" transit/keys "$o.keys" || { echo "FAIL $run: transit list"; return 1; }
       while IFS= read -r k; do
         "$run" read -format=json "transit/keys/$k" > "$o.key" 2>/dev/null || { echo "FAIL $run: transit read"; return 1; }
         lv="$(sed -n 's/^ *"latest_version": \([0-9][0-9]*\).*/\1/p' "$o.key")"
@@ -390,6 +398,9 @@ spec:
               env:
                 - { name: BAO_ADDR, value: "https://openbao-0.openbao-internal.openbao.svc.cluster.local:8200" }
                 - { name: BAO_CACERT, value: "/tls/ca.crt" }
+                # Every container: the root filesystem is read-only, /work (memory) is the one writable path.
+                - { name: TMPDIR, value: /work }
+                - { name: HOME, value: /work }
               volumeMounts:
                 - { name: work, mountPath: /work }
                 - { name: script, mountPath: /scripts, readOnly: true }
@@ -408,6 +419,7 @@ spec:
               image: ghcr.io/getsops/sops@sha256:c004663671f8443f08bcff4ee2f292468c7ce0faff3098aa3955028cc0d66672
               command: ["/bin/sh", "/scripts/encrypt.sh"]
               env:
+                - { name: TMPDIR, value: /work }
                 - { name: HOME, value: /work }
                 # The owner's escrow recipient (docs/runbooks/owner-escrow.md). A re-key changes it here too: the
                 # script test fails while this differs from scripts/escrow/recipient.txt.
@@ -424,6 +436,7 @@ spec:
               image: rclone/rclone:1.76.1 # the versitygw probe's pin
               command: ["/bin/sh", "/scripts/upload.sh"]
               env:
+                - { name: TMPDIR, value: /work }
                 - { name: HOME, value: /work }
                 # The probe's settings (talos-backup/versitygw-probe.yaml): no CreateBucket pre-flight (the key
                 # cannot create buckets), the versitygw CA, path-style addressing.
@@ -563,6 +576,11 @@ spec:
               env:
                 - { name: LIVE_ADDR, value: "https://openbao-0.openbao-internal.openbao.svc.cluster.local:8200" }
                 - { name: LIVE_CACERT, value: "/tls/ca.crt" }
+                # The root filesystem is read-only and /work is the only writable path: the throwaway server stages
+                # an uploaded snapshot in os.TempDir() ("failed to create temp snapshot file: open /tmp/...: read-only
+                # file system" without this). The script test runs the drill with exactly this layout.
+                - { name: TMPDIR, value: /work }
+                - { name: HOME, value: /work }
               volumeMounts:
                 - { name: work, mountPath: /work }
                 - { name: script, mountPath: /scripts, readOnly: true }
