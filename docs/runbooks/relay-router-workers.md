@@ -88,16 +88,22 @@ management identity or the legacy host-wide reader AppRole. Bootstrap access rem
 model-facing tool interface. Scope/capabilities must be checked using the resulting reader token,
 including negative reads across tenant/host, KV list/write/delete/destroy denials.
 
-**This estate's reader for dev-worker-1** (the Pi inference canary, [relay-pi-canary-holder.md](relay-pi-canary-holder.md))
-is owned by `kubernetes/apps/infrastructure/security/openbao/relay-router-provision-job.yaml`: policy and AppRole
-role `relay-router-reader-dev-worker-1`, read on
-`af/data/relay-router/escrow/00000000-0000-4000-8000-000000000001/b3b1be1a-275c-4a2e-b515-428b39c43171/*` only,
-a 72h periodic service token (policy plus `default`), SecretIDs bounded to 720h. The Job refuses to run without the
-`approle` mount (devworker-provision-job.yaml owns it) and issues no SecretID. The operator issues one after the
-Job has run:
+**This estate's reader for dev-worker-1 is RETIRED (2026-12-20).** It served the Pi inference canary
+([relay-pi-canary-holder.md](relay-pi-canary-holder.md)), and was retired with the canary holder. It was policy and
+AppRole role `relay-router-reader-dev-worker-1`, read on
+`af/data/relay-router/escrow/00000000-0000-4000-8000-000000000001/b3b1be1a-275c-4a2e-b515-428b39c43171/*` only, with
+a 72h periodic service token (policy plus `default`) and SecretIDs bounded to 720h. The retirement runs in this
+order (the holder retirement procedure, Phase 5 step 6): first one change removes both from
+`kubernetes/apps/infrastructure/security/openbao/relay-router-provision-job.yaml` and removes
+`relay_router_credentials.dev-worker-1` from the SOPS file, so no later Job run re-creates them. Then dev-worker-1's
+`relay-router-auth.service` is stopped and disabled, and its identity files are deleted. Last, in OpenBao, every
+SecretID of the role is destroyed, every token carrying its role name is revoked by accessor, and the role and the
+policy are deleted. The holder retirement records the result. No other reader is provisioned. A new one follows the
+same pattern: add its policy and AppRole role (`relay-router-reader-<host>`) to that Job, and the operator issues a
+SecretID after the Job has run:
 
-- `role_id` from `auth/approle/role/relay-router-reader-dev-worker-1/role-id`, and the SecretID from
-  `bao write -f -field=secret_id auth/approle/role/relay-router-reader-dev-worker-1/secret-id`. Both are piped
+- `role_id` from `auth/approle/role/<role>/role-id`, and the SecretID from
+  `bao write -f -field=secret_id auth/approle/role/<role>/secret-id`. Both are piped
   straight into the SOPS file below, never into argv, a log or the transcript.
 - Verify with a token from that login, using `bao token capabilities`, never by reading a value: its own host
   path is `read`; another host, another tenant, metadata, list and destroy are `deny`. Then revoke that

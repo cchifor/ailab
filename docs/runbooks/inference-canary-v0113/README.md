@@ -492,7 +492,11 @@ profiles, receipts and native history on any failure.
 
 ## Renderer staging (operator)
 
-The dedicated reader is live: policy and AppRole `relay-router-reader-dev-worker-1` (ailab #1988, created by
+**The dedicated reader is retired (2026-12-20)**, with the canary holder: its policy and AppRole are removed from
+the provision Job and deleted in OpenBao, and `relay_router_credentials.dev-worker-1` is removed from SOPS
+([relay-router-workers.md](../relay-router-workers.md)). The rest of this section is the historical record.
+
+The dedicated reader was live: policy and AppRole `relay-router-reader-dev-worker-1` (ailab #1988, created by
 the provision Job 2026-11-24 17:23Z). Its SecretID was issued 2026-11-25 09:17:28Z inside `openbao-0` (the
 breakglass token on stdin, nothing in argv) and piped straight into `ansible/secrets/relay-router.sops.yaml`
 (`relay_router_credentials.dev-worker-1`, both leaves `ENC[`, decrypt round-trip checked). Accessor
