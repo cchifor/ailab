@@ -788,9 +788,17 @@ bash scripts/qnap-archive-share.sh   # idempotent; SHARE / POOLID / SIZE overrid
   default `0777` root is writable.
 - **How copies are verified.** On the NAS itself: `cd /share/ailab-archive/<dir> && sha256sum -c SHA256SUMS`. A
   workstation-side check would read the copy through the workstation's own RAM.
-- **The restart guard.** The script records the `[nfsd]` kernel threads before and after, and exits 3 if they
-  changed. An NFS server restart stalls all three etcd members at once (§11), so check `talosctl etcd status` straight
-  away. It prints a note when it sees no threads, because the guard is blind then.
+- **The restart guard.** The script requires a non-empty baseline of `[nfsd]` kernel threads, and refuses to do
+  anything without one. It compares again after creation and after a settling interval (`SETTLE`, 30 s), on every
+  exit path, and exits 3 on any change. An NFS server restart stalls all three etcd members at once (§11). On exit 3,
+  check etcd straight away with `kubernetes/infra/_out/talosctl-1142.exe … etcd status`. The guard is evidence after
+  the fact, not prevention.
+- **Reruns.** A rerun creates nothing. It verifies that `/share/<name>` is the QNAP share symlink into a
+  `zpool1/zfs*` dataset, prints its quota and compression, and runs a `mktemp` write probe. The script accepts only
+  `ailab-*` names, so it can never touch `pve-nfs` or another share.
+- **Exposure.** QNAP also publishes the folder as an SMB share. `guest=deny` blocks guests only; members of
+  `administrators` can still reach it. The `0777` root is writable by them, so the share is not write-once by
+  itself. Each evidence set's own `SHA256SUMS` is what proves a copy unchanged.
 - **Layout.** `/share/ailab-archive/evidence/<name>-<yyyymmdd>/`, one directory per evidence set, each with its own
   `SHA256SUMS`.
 
