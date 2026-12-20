@@ -128,9 +128,11 @@ variable "dev_worker_rootfs_gb" {
   default = 60
 }
 variable "dev_worker_workspace_gb" {
-  description = "Blank data disk (scsi1) size in GiB; Ansible partitions/mkfs/mounts it at /workspace."
+  description = "Default blank data disk (scsi1) size in GiB, unless a worker sets workspace_gb in dev_worker_nodes; Ansible mkfs's (ext4 on the whole disk, no partition) and mounts it at /workspace."
   type        = number
-  default     = 128
+  # Shared by every worker: raising it grows all four. Grow ONE worker with its workspace_gb override.
+  # Grow only: PVE cannot shrink a disk.
+  default = 128
 }
 
 # ---- SSH public key seeded into the cloud-init `c4` user, so Ansible can reach the guest ----
@@ -143,8 +145,8 @@ variable "dev_worker_ssh_public_key" {
 
 # ---- TWO dev-worker VMs per physical host (was one) ----
 # The base spec is shared: cores + dev_worker_memory_mib (ceiling) + dev_worker_memory_floating_mib
-# (floor) are module-wide scalars; this map carries identity (node/vmid/ip/hostname) plus two
-# OPTIONAL per-worker sizing overrides (memory_floating_mib and memory_mib, both documented below).
+# (floor) are module-wide scalars; this map carries identity (node/vmid/ip/hostname) plus three
+# OPTIONAL per-worker sizing overrides (memory_floating_mib, memory_mib and workspace_gb, documented below).
 # Placement (fault isolation): dw1/3 -> node1, dw2/4 -> node2, NO dev-worker on node3 since PR-C2
 # (2026-09-23): dev-worker-6 was retired 2026-09-21 and slot 3's original VM (4203) on 2026-09-23,
 # to fund a second testpool env node on node3 that was never built (the pool was retired, ADR 0037;
@@ -211,6 +213,9 @@ variable "dev_worker_nodes" {
     # 12 GiB downsize POC, 2026-09-01 — 2026-09-21); unused since its retirement, kept as the
     # per-worker override for the fleet-wide reduction discussed on dev_worker_memory_mib above.
     memory_mib = optional(number)
+    # null => use the uniform dev_worker_workspace_gb. The /workspace data disk (scsi1) size in GiB
+    # for ONE worker. Grow only (PVE cannot shrink a disk), so it may not be below the uniform size.
+    workspace_gb = optional(number)
   }))
   default = {
     # dev-worker-1's floor was raised to 16 GiB by hand outside tofu and codified on 2026-10-09 (operator
@@ -223,7 +228,12 @@ variable "dev_worker_nodes" {
     # the banner exchange, node_exporter went down. Same signature as dev-worker-4's 2026-09-01 death
     # below. Its working set is ~2.3 GiB used + ~1.6 GiB cache, plus build/test spikes. Hand-applied
     # `qm set 4202 --balloon 8192` + monitor-inflate during the recovery; codified so every apply keeps it.
-    "dev-worker-2" = { node_name = "ai-node2", vm_id = 4202, ip = "192.168.0.9", hostname = "dev-worker-2", memory_floating_mib = 8192 }
+    # dev-worker-2's /workspace 128 -> 225 GiB on 2026-12-20 (owner-approved dw2 sprint): a Rust lane's warm
+    # target dir is ~15 GB, and 125 GB with 64 GB free fit only three lanes. Hand-applied online, since the
+    # workstation does not apply tofu: `qm resize 4202 scsi1 225G` on ai-node2, then `resize2fs /dev/sdb` in
+    # the guest (mounted, no reboot). ai-node2's local-lvm thin pool was 62.7% data / 2.4% metadata, 1396 GiB
+    # provisioned of 1755 GiB before (1493 after). Codified so the plan stays clean.
+    "dev-worker-2" = { node_name = "ai-node2", vm_id = 4202, ip = "192.168.0.9", hostname = "dev-worker-2", memory_floating_mib = 8192, workspace_gb = 225 }
     # Slot 3 = the VM that was dev-worker-4 until 2026-09-23 (vmid 4204, ai-node1), re-slotted by
     # `tofu state mv` (PR-C2, gate G3a-2) with its node1 12 GiB floor; its IP moved .11 -> .10 and its
     # hostname to dev-worker-3 IN-GUEST plus `qm set 4204 --ipconfig0` (initialization is

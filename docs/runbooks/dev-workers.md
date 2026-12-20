@@ -3240,6 +3240,15 @@ again (build cache only; nothing running depends on it), then `docker volume pru
 label=com.docker.volume.anonymous` (unreferenced anonymous volumes; check
 `docker system df` → Local Volumes RECLAIMABLE first).
 
+**Growing one worker's `/workspace`.** `dev_worker_workspace_gb` (128) is shared, so raising it grows
+all four. Set `workspace_gb` on that worker's `dev_worker_nodes` entry instead (grow only; a plan
+fails if it is below the shared size). First check the host's `local-lvm` thin pool: `pvesm status`,
+and `lvs` for data%/metadata% plus the sum of the thin volumes' sizes against the pool. The grow is
+online and needs no reboot. Run `qm resize <vmid> scsi1 <N>G` on the host, or `just dev-workers-apply`
+from a machine that applies tofu. Then, in the guest, `sudo resize2fs /dev/sdb`: the ext4 sits on the
+whole disk, with no partition and so no `growpart`. Check `df -h /workspace`, `qm config <vmid>`, and a
+plan that shows no changes. dev-worker-2 went 128 → 225 GiB this way on 2026-12-20.
+
 ## Daily trim (`dev_worker_fstrim`, tag `fstrim`)
 
 Both disks of a worker (`/` and `/workspace`) are thin LVs on its host's `local-lvm`, `discard=on`, on the
