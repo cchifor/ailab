@@ -360,27 +360,42 @@ class ReviewerRow(unittest.TestCase):
 
     def test_the_row_reads_the_packaged_reviewer_and_its_journal(self):
         panels = _row_panels(REVIEWER_ROW)
-        titles = [p["title"] for p in panels]
-        for name in ("Claude · Status", "Claude · Router Seat", "Claude · Fable Share", "Codex · Status",
-                     "Codex · Router Seat", "Codex · Astra Share", "Reviews Posted", "Review Failures",
-                     "Merges", "Pending Reviews", "Coordination Issues", "Merge Holds by Reason"):
-            with self.subTest(name):
-                self.assertIn(name, titles)
+        self.assertEqual([p["title"] for p in panels], [
+            "Reviewers", "Reviews", "Failures", "Merges", "Queue",
+            "Reviews by Result (1h) — per kind", "Merge Holds by Reason",
+            "Queue Age — oldest pending and running review", "Model Replies per Model (5 min)",
+            "Reviewer Errors — reviewer journal (failures, warnings, refusals)"])
         for p in panels:
             for target in p["targets"]:
                 with self.subTest(p["title"]):
-                    if p["type"] == "logs":
-                        self.assertTrue(target["expr"].startswith('{job="host-journal", unit="reviewer.service"}'))
+                    if p["datasource"]["type"] == "loki":
+                        self.assertIn('{job="host-journal", unit="reviewer.service"}', target["expr"])
                     else:
-                        self.assertTrue("reviewer_" in target["expr"] or "dsh_codex_projection" in target["expr"])
+                        self.assertIn("reviewer_", target["expr"])
+
+    def test_five_summary_tiles_at_most_and_no_activity_or_seat_timeline(self):
+        # Owner, 2026-12-20: at most five summary tiles; the activity log and the seat/model timeline go.
+        panels = _row_panels(REVIEWER_ROW)
+        tiles = [p for p in panels if p["type"] == "stat"]
+        self.assertLessEqual(len(tiles), 5)
+        self.assertEqual(sum(p["gridPos"]["w"] for p in tiles), 24)    # one full-width line, no truncating
+        self.assertFalse([p for p in panels if p["type"] == "state-timeline"])
+        self.assertFalse([p for p in panels if "Activity" in p["title"]])
+        reviewers = next(p for p in panels if p["title"] == "Reviewers")
+        self.assertEqual([t["legendFormat"] for t in reviewers["targets"]], ["claude", "codex"])
+
+    def test_model_replies_count_review_answered_per_model_from_loki(self):
+        p = next(p for p in _row_panels(REVIEWER_ROW) if p["title"] == "Model Replies per Model (5 min)")
+        self.assertEqual((p["type"], p["datasource"]["type"]), ("timeseries", "loki"))
+        e = p["targets"][0]["expr"]
+        self.assertIn('|= "review.answered"', e)
+        self.assertIn("sum by (model) (count_over_time(", e)
+        self.assertEqual(p["targets"][0]["legendFormat"], "{{model}}")
 
     def test_every_live_state_read_is_fresh_only(self):
         # A stopped reviewer's textfile stays readable: a gauge read straight from it would freeze at its
         # last value (the seat at "serving"). Range counts need no gate (increase over a frozen counter is 0).
-        live = ("Claude · Router Seat", "Codex · Router Seat", "Pending Reviews", "Oldest Pending",
-                "Running Review Age", "Discovery Age (worst repo)", "Discovery Failures", "Coordination Issues",
-                "Merge Holds by Reason", "Queue Age — oldest pending and running review",
-                "Router — seat and models, serving or parked")
+        live = ("Reviewers", "Queue", "Merge Holds by Reason", "Queue Age — oldest pending and running review")
         panels = {p["title"]: p for p in _row_panels(REVIEWER_ROW)}
         for name in live:
             for target in panels[name]["targets"]:
@@ -389,11 +404,20 @@ class ReviewerRow(unittest.TestCase):
                     self.assertIn('and on (instance) (reviewer_up{job="reviewer-node"} == 1)', target["expr"])
 
     def test_status_reads_freshness_and_decides_every_absence(self):
-        for name in ("Claude · Status", "Codex · Status"):
-            e = next(p for p in DASH["panels"] if p["title"] == name)["targets"][0]["expr"]
+        for target in next(p for p in DASH["panels"] if p["title"] == "Reviewers")["targets"]:
+            with self.subTest(target["legendFormat"]):
+                self.assertIn("time() - reviewer_export_timestamp_seconds", target["expr"])
+                self.assertIn('reviewer_seat_parked{job="reviewer-node",kind="' + target["legendFormat"], target["expr"])
+                self.assertTrue(target["expr"].endswith("or on() vector(-1)"))
+
+    def test_estate_health_no_data_stays_orange(self):
+        # The reviewer helpers once redefined NO_DATA_MAP in red and silently recoloured these (ailab#2534).
+        for name in ("Nodes Ready", "Workloads"):
+            p = next(p for p in DASH["panels"] if p["title"] == name)
+            colours = [m["options"]["-1"]["color"] for m in p["fieldConfig"]["defaults"]["mappings"]
+                       if "-1" in m.get("options", {})]
             with self.subTest(name):
-                self.assertIn("time() - reviewer_export_timestamp_seconds", e)
-                self.assertTrue(e.endswith("or on() vector(-1)"))
+                self.assertEqual(colours, ["orange"])
 
 
 if __name__ == "__main__":

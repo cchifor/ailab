@@ -153,29 +153,25 @@ def estate():
     flux("parked-no-condition", suspended="true")
 
     # The packaged reviewer (PR Reviewers row): reviewer-1 is claude, reviewer-2 is codex. Every branch of the
-    # Status tile, by time:
-    #   claude  OK at 30 m; STALLED at 60 m (the worst repo's PR list is 900 s old from 51 m); DOWN at 68 m
-    #           (reviewer_up reads 0 from 65 m, its export still fresh).
-    #   codex   STALLED at 30 m (a head waits 4000 s from 21 m); DOWN at 60 m: its export froze at 40 m (the
-    #           process gone, the textfile left), though reviewer_up still reads 1 and the seat 0 (serving).
-    spec = {"claude": {"up": "1x64 0x6", "discovery": "30x50 900x20", "pending": "0x70", "orphan": "0x70",
-                       "replies": "0+4x69", "fallbacks": "0+1x69"},
-            "codex": {"up": "1x70", "discovery": "30x70", "pending": "0x20 4000x50", "orphan": "1x70",
-                      "replies": "5x70", "fallbacks": "0x70"}}
+    # Reviewers tile (0 OK, 1 STALLED, 2 PARKED, -1 DOWN), by time:
+    #   claude  OK at 30 m; PARKED at 45 m (its router seat parks 41-50 m); STALLED at 60 m (the worst repo's PR
+    #           list is 900 s old from 51 m); DOWN at 68 m (reviewer_up reads 0 from 65 m, its export still fresh).
+    #   codex   STALLED at 22 m (a head waits 4000 s from 21 m); PARKED at 30 m, the seat parked 25-35 m while
+    #           that head still waits (PARKED explains the stall, so it wins); DOWN at 60 m: its export froze at
+    #           40 m (the process gone, the textfile left), though reviewer_up still reads 1.
+    #   Queue: 3 heads wait on codex from 21 m; at 60 m only claude is live (0); at 68 m neither is (no data).
+    spec = {"claude": {"up": "1x64 0x6", "discovery": "30x50 900x20", "oldest": "0x70", "queued": "0x70",
+                       "parked": "0x40 1x10 0x20"},
+            "codex": {"up": "1x70", "discovery": "30x70", "oldest": "0x20 4000x50", "queued": "0x20 3x50",
+                      "parked": "0x24 1x10 0x36"}}
     for inst, kind, name in ((R1, "claude", "reviewer-1"), (R2, "codex", "reviewer-2")):
         L = {"job": "reviewer-node", "instance": inst, "kind": kind, "exported_instance": name}
         k = spec[kind]
         s.add("reviewer_up", L, k["up"])
         s.add("reviewer_discovery_age_seconds", {**L, "forge": "gitea", "repo": "cchifor/ailab"}, k["discovery"])
-        s.add("reviewer_unresolved_rights", {**L, "forge": "gitea"}, "0x70")
-        s.add("reviewer_fenced", {**L, "forge": "gitea"}, "0x70")
-        s.add("reviewer_orphan_pending_prs", {**L, "forge": "gitea"}, k["orphan"])
-        s.add("reviewer_oldest_pending_age_seconds", L, k["pending"])
-        # claude: 4 router replies a minute, 1 of them below fable; codex: no reply at all.
-        seat = {**L, "seat": "router"}
-        s.add("reviewer_seat_parked", seat, "0x70")
-        s.add("reviewer_seat_reviews_total", seat, k["replies"])
-        s.add("reviewer_seat_fallbacks_total", seat, k["fallbacks"])
+        s.add("reviewer_oldest_pending_age_seconds", L, k["oldest"])
+        s.add("reviewer_pending", L, k["queued"])
+        s.add("reviewer_seat_parked", {**L, "seat": "router"}, k["parked"])
     s.add("reviewer_export_timestamp_seconds", {"job": "reviewer-node", "instance": R1}, "0+60x69")
     s.add("reviewer_export_timestamp_seconds", {"job": "reviewer-node", "instance": R2}, "0+60x40 2400x29")
     return s.items
@@ -215,28 +211,19 @@ def expr_tests():
         # with a Ready condition. The really failed one keeps the tile below its total.
         ("flux tile: a suspended object is not failed", expr("Workloads", "R0"), "60m", [sample({"of": "4"}, 3)]),
         ("flux tile total", expr("Workloads", "T0"), "60m", [sample({}, 4)]),
-        # Reviewer status: 0 OK, 1 STALLED, -1 DOWN - every branch.
-        ("reviewer status: claude OK", expr("Claude · Status"), "30m", [sample({}, 0)]),
-        ("reviewer status: claude STALLED on a stale PR list", expr("Claude · Status"), "60m", [sample({}, 1)]),
-        ("reviewer status: claude DOWN when reviewer_up reads 0", expr("Claude · Status"), "68m", [sample({}, -1)]),
-        ("reviewer status: codex STALLED on a head waiting over an hour", expr("Codex · Status"), "30m",
-         [sample({}, 1)]),
-        ("reviewer status: codex DOWN on a frozen export, though reviewer_up still reads 1", expr("Codex · Status"),
+        # Reviewers tile, R0 claude and R1 codex: 0 OK, 1 STALLED, 2 PARKED, -1 DOWN - every branch.
+        ("reviewers: claude OK", expr("Reviewers", "R0"), "30m", [sample({}, 0)]),
+        ("reviewers: claude PARKED while its seat is parked", expr("Reviewers", "R0"), "45m", [sample({}, 2)]),
+        ("reviewers: claude STALLED on a stale PR list", expr("Reviewers", "R0"), "60m", [sample({}, 1)]),
+        ("reviewers: claude DOWN when reviewer_up reads 0", expr("Reviewers", "R0"), "68m", [sample({}, -1)]),
+        ("reviewers: codex STALLED on a head waiting over an hour", expr("Reviewers", "R1"), "22m", [sample({}, 1)]),
+        ("reviewers: codex PARKED wins over the stall it explains", expr("Reviewers", "R1"), "30m", [sample({}, 2)]),
+        ("reviewers: codex DOWN on a frozen export, though reviewer_up still reads 1", expr("Reviewers", "R1"),
          "60m", [sample({}, -1)]),
-        # The seat tile reads only a fresh export: a frozen "serving" (0) must not survive the process.
-        ("router seat: serving while the export is fresh", expr("Codex · Router Seat"), "30m", [sample({}, 0)]),
-        ("router seat: no data, not serving, on a frozen export", expr("Codex · Router Seat"), "60m",
-         [sample({}, -1)]),
-        ("router seat: no data, not serving, when a fresh export says reviewer_up 0", expr("Claude · Router Seat"),
-         "68m", [sample({}, -1)]),
-        ("router seat: serving while live", expr("Claude · Router Seat"), "60m", [sample({}, 0)]),
-        ("top-model share: 1 fallback in 4 replies",
-         f"round({expr('Claude · Fable Share').replace('$__range', '1h')}, 0.001)", "60m", [sample({}, 0.75)]),
-        ("top-model share: no replies reads -1, not NaN", expr("Codex · Astra Share").replace("$__range", "1h"),
-         "60m", [sample({}, -1)]),
-        ("coordination issues: rights + orphan PENDING + fenced", expr("Coordination Issues"), "30m",
-         [sample({}, 1)]),
-        ("coordination issues: a frozen reviewer drops out", expr("Coordination Issues"), "60m", [sample({}, 0)]),
+        # Queue: live reviewers only; no data, not a frozen count, when none is live.
+        ("queue: heads waiting on live reviewers", expr("Queue"), "30m", [sample({}, 3)]),
+        ("queue: a frozen reviewer's queue drops out", expr("Queue"), "60m", [sample({}, 0)]),
+        ("queue: no data when no reviewer is live", expr("Queue"), "68m", [sample({}, -1)]),
     ]
 
 
