@@ -1,0 +1,144 @@
+# 2026-12-20: refresh the kartra.com workspace from the standalone again (runs 30 and later): the delta
+
+The owner, 2026-12-20 ~16:09Z: "merge the new data from specpulse.chifor.me to specpulse.ai". At 16:25Z: "Fix key,
+finish, then copy". The owner re-keys the standalone's model account, the queued work of runs 31 and 32 finishes there,
+and then the complete data is copied.
+
+This repeats the 2026-12-18 refresh (`plans/2026-12-18-specpulse-kartra-refresh-plan.md`, record
+`docs/runbooks/specpulse-kartra-refresh-20261218.md`), whose plan and tooling Codex reviewed (round 1 BLOCK, round 2
+APPROVE WITH FIXES). This file names only what differs. The step order, the locks, the stage, scan, transfer, sanitize,
+smoke, install, rollback, the Git scale-down and scale-up, postcheck and cleanup are unchanged.
+
+## Facts (read-only, 16:12Z to 16:40Z)
+
+| | Standalone | Hosted workspace |
+|---|---|---|
+| Image | `73d75774` (specpulse `d779d66b`, #152), rolled 16:23:49Z by ailab #2541 (`1fb3574a`) | `cfe62ea9` (specpulse `76908a29`, #148) |
+| Migrations | 30, to `0030_repository_quality` | 28, to `0028_model_accounts` |
+| Runs | 32 (30 manual 12-19, 31 scheduled 12-20 04:00Z, 32 manual 12:34Z) | 29 |
+| Jobs / agent calls | 15,034 / 17,202; 1,349 `queued` (runs 31, 32) | 13,573 / 17,200; none open |
+| Database | 3,272 MB + WAL | 2,394,669,056 B |
+| Free on `/data` | 4,460 MiB of 25Gi (six rotating backups hold 16 GB) | 12,096 MiB of 20Gi |
+
+- **Why jobs are queued.** Run 31's seat `router-api` failed authentication at 04:05:55Z and was parked. Its account
+  secret held a key that was revoked on 12-18. Run 32 dispatched nothing. From #150 on, a scheduled occurrence also
+  leaves assessment jobs queued on purpose. The gate (`quiet`) refuses any non-terminal job, and it stays that way: the
+  copy starts only when the gate passes.
+- **No hosted writes since the last refresh**, apart from the owner's schedule pause:
+  - The workspace file was last written at 12-18 17:16:10Z (the pause), and its WAL is empty.
+  - The two restore points (12-18 18:59Z and 12-19 17:18Z) are byte-identical (`e0f7e739…`).
+  - Compared page by page with the live file, they differ only in page 1, at the header counters (bytes 24 to 27,
+    40 to 43 and 92 to 95) that the backup API rewrites.
+  - The only rows dated after the 12-18 snapshot are in workspace-owned tables (`settings`, `scheduler_state` and the
+    two budget rows' period end). There are also 71 `requirement_holds` rows whose `until` lies in the future. They
+    are byte-identical in the standalone's own 12-19 backup, so they are source rows.
+- **Settings.** Salted digests of every effective field were compared, values never printed. Against the 12-18
+  snapshot's state (the standalone's 12-19 05:58Z backup: same high-water marks, settings saved 14:37:54Z):
+  - the workspace differs only in `operational.schedule_cron`, which is carried;
+  - the standalone has not changed since;
+  - between the workspace and the standalone, only `schedule_cron` and the judgement fields `refusal_fallback` and
+    `seat` differ, and all three are carried.
+- **The key.** The workspace has no model account and no connection. Its only stored secret is `github_token`. Its
+  seat is the legacy `router` with its own `router-key` (fingerprint `da0632`), and `probe router: passed` at 16:40Z.
+  So the revoked key is not in the workspace, and the copy brings none (the source's accounts and secrets are cleared).
+  After the copy, hosted runs use the workspace's own key, as before.
+
+## Order
+
+1. **Grow `customers` 20Gi to 30Gi** (#2545). Then check the PVC capacity and `df` inside `web`.
+2. **The release** to `73d75774`, as #2465 did:
+   - first, the restore point `/data/.pre-roll-20261220-73d75774`, ending at `0028_model_accounts`;
+   - then the pin PR (`deployment.yaml`'s three images; the install Job is untouched);
+   - after the roll: migrations to 0030, integrity, 29 runs, `secret-check` (`github_token 310274 readable`), the seat
+     probe, LAN and public `/login` 200, no failure lines;
+   - then the workspace's Quality tables are read. The new build's worker may write them, and precheck would refuse
+     a hosted write there.
+3. **Tooling** (this PR).
+4. **Wait** for the owner's re-key and the runs, until the source gate is QUIET.
+5. **The refresh** with a new STAMP, as on 12-18.
+6. **A record PR.**
+
+## What changes in the tooling
+
+1. **The base** is the workspace's restore point `/data/.pre-roll-20261218-ca70b60e/<realm>.db`:
+   - taken 18:59:26Z on 12-18, before #2475's roll;
+   - schema 0028, so the release's migrations reach it;
+   - it is the 12-18 refresh's result plus the hosted's writes from 16:18Z to then.
+
+   An empty `-wal` and a `-shm` lie beside it, left by the roll's own integrity check. An immutable open refuses them
+   (`no_sidecars`), and a normal open could write the `-shm`, so the file is never opened by SQLite:
+   - `base_source()` requires a plain file of the app user, no `-journal`, and a `-wal` that is absent or an empty
+     plain file (so the main file alone is the whole database). Its bytes must match the pin
+     `BASE_SHA256 = e0f7e739…`.
+   - `check` (`cmd_base`) runs only `base_source()`.
+   - `make_base` (precheck):
+     1. byte-copies it into `stage/base.db`;
+     2. requires the original unchanged (size, mtime, digest) and the copy's digest equal to the pin;
+     3. opens only the copy, for `quick_check`, the founder row and the counts;
+     4. then migrates the copy as before.
+
+   The original and its sidecars are never written.
+2. **The window and the counts.**
+   - `WINDOW_FROM = 2026-12-18T15:20:00` (that refresh's STAMP).
+   - `BASE_TAKEN = 2026-12-18T18:59:27`.
+   - `FIRST_COUNTS` = 29 runs, 18,198 requirements, 806,797 CI cases (the 12-18 install).
+   - The known writes in the window: the owner's pause at 17:16:09Z, which saved all five `settings` rows (only
+     `schedule_cron` changed), and `scheduler_state`. Both tables are workspace-owned.
+   - Because all five settings rows were saved inside the window, `settings_writes` refuses ANY non-carried field
+     that differs from the source's. Today none does. If the owner changes such a source setting before the copy,
+     precheck refuses: that is the intended stop.
+3. **The Quality tables** (0029, 0030): `quality_config`, `quality_runs`, `quality_sets`, `quality_jobs`,
+   `quality_collections`, `quality_results`, `quality_line_facts` and `quality_file_facts` (`NEW_SINCE_BASE`).
+   - The workspace never had them before the release, so it cannot have deleted a source row there.
+   - `hosted_writes` does not count "old source row missing" in them. Without this exclusion, `quality_runs` rows for
+     runs 1 to 29 (carrying old `effective_at` times) would count as hosted deletions.
+   - `make_base` refuses unless migrating the base copy adds exactly these tables.
+   - Hosted writes and deletions there still count, and they refuse (the tables are not workspace-owned).
+4. **Token spend bound to an account.**
+   - `source_bindings` refused any `token_spend` row with an `account_id`. The standalone dispatches through its guided
+     account (`router-api`) since 12-18: 2 settled rows now (run 31), and the finishing runs will add more.
+   - Those rows are the source's spend history, kept like the rest of the ledger. `account` holds the account's
+     generated label and `account_id` its id. Specpulse never reads the id back: `agent/tokens.py` groups by label,
+     and `web/model_accounts.py` only avoids reusing a label. The clone has no `model_accounts` row, so the id refers to
+     nothing.
+   - Now only rows in any state other than `settled` are refused. The count of settled rows and labels is printed.
+     Run requests bound to an account are still refused.
+5. **The image:** `podcheck.py` `WANT` and `helper.yaml` move to `73d75774`.
+6. **`runs-compare.py`** takes the last run id (`LAST`): each side must hold exactly runs 1 to `LAST`. The runs
+   printed in detail are `FIRST_NEW` (default 30) to `LAST`.
+
+## Carried, and what it means this time
+
+- `page_access` is the workspace's. Migration 0029 inserts `('quality', 'off')`, so Quality stays off on specpulse.ai
+  after the refresh (the standalone has `viewers`). Turning it on is the owner's setting, in the workspace.
+- `model_plugins`, the judgement row, `secrets` (`github_token`), `users` (11) and the two operational fields are carried
+  as before. The schedule stays paused.
+
+## Free space
+
+- **Target.** After 30Gi, about 22.1 GiB is free, and about 19.8 GiB after the release's restore point.
+  - `check` needs 4 x source + base + 2 GiB: 16.4 GiB at today's 3.13 GiB source. At an estimated 3.4 GiB after the
+    runs, that is 17.7 GiB.
+  - So the margin is about 2 GiB. No restore point is deleted.
+- **Source.** `snapshot` needs the source's size + 1 GiB free on the standalone's volume: 4,150 MiB today, against 4,460
+  MiB free.
+  - The finishing runs grow the database. Each run since 12-18 added 230 to 270 MB.
+  - The standalone's backups rotate on the same volume: its next startup or daily backup writes a full copy before it
+    prunes.
+  - So `snapshot` may refuse. The standalone's volume is outside this procedure (only read). Growing it, or pruning one
+    of its backups, is the owner's decision.
+
+## Tests
+
+- The changed functions run online and read-only in `check` and `precheck`, before any downtime: a fault there is a
+  refusal or an error, not a lost write.
+- The transformation itself (sanitize, install) is unchanged.
+- `test_inflation.py` and `test_transfer.sh` still pass. Workstation results are indications only, given its memory
+  defect.
+- The synthetic rehearsal of 12-18 lived in scratch space and is not repeated.
+
+## Risks left
+
+- If the standalone rolls to a new schema before the copy, `migcheck` refuses, and another hosted release comes first.
+- If the hosted build's Quality worker writes the workspace's Quality tables after the release, precheck refuses as a
+  hosted write. That is read after the roll (Order, step 2) and decided then.

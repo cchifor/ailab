@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Clone specpulse.chifor.me's database into the hosted kartra.com workspace. Plan:
 # plans/2026-12-14-specpulse-standalone-clone-plan.md; record: docs/runbooks/specpulse-standalone-clone-20261214.md.
+# Refreshes: plans/2026-12-18-specpulse-kartra-refresh-plan.md, then plans/2026-12-20-specpulse-kartra-refresh-delta.md.
 # Usage (a tools container with kubectl + python3, bash): STAMP=<YYYYmmddTHHMMSSZ> bash <dir>/run.sh <step>
 #   CLONE_DIR defaults to this script's own directory, which must be writable: step records go to $CLONE_DIR/run-$STAMP.
 #   On 2026-12-14 it ran from a scratch copy mounted at /s/sp3/clone.
@@ -16,7 +17,7 @@ D=${CLONE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 R=$D/run-$STAMP
 REALM=sp-1c3d4381c297bf3674e8a2b798ff3e5c
 WS=/data/workspaces/$REALM
-BASE_DB=/data/.pre-roll-20261215-8f9983e2/$REALM.db  # clone.py BASE (the refresh's three-way base)
+BASE_DB=/data/.pre-roll-20261218-ca70b60e/$REALM.db  # clone.py BASE (the refresh's three-way base)
 SNAP=/data/.clone-$STAMP.db
 STAGE=/data/.clone-$STAMP
 NS_S=specpulse NS_T=specpulse-hosted

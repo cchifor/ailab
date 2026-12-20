@@ -6,7 +6,9 @@ set -uo pipefail
 SRC=$1
 W=$(mktemp -d); mkdir -p "$W/bin" "$W/clone"; cp "$SRC"/run.sh "$SRC"/clone.py "$SRC"/podcheck.py "$W/clone/"
 D0=$(printf 'a%.0s' $(seq 64))
-WANT=sha256:85cf3cb1a242b33c0e2b083b8d0c1e2eb572149c173f6b85c78c2a76b094a73d
+# the fake pods run podcheck.py's pinned image, whatever it is
+WANT=$(sed -n 's/^WANT = "\(sha256:[0-9a-f]\{64\}\)".*/\1/p' "$SRC/podcheck.py")
+[ -n "$WANT" ] || { echo "FAIL no WANT in podcheck.py"; exit 1; }
 cat > "$W/bin/kubectl" <<EOF
 #!/usr/bin/env bash
 # fake: SCEN=ok|digest-fails|digest-bad|digest-mismatch|stream-fails, RM=ok|fails; logs to \$FAKELOG

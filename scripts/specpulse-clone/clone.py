@@ -6,6 +6,10 @@ clone and its own hosted state. The clone replaces the data again; the hosted st
 three-way comparison with BASE) and carried: the users, the stored secrets, the plugin and page settings, the judgement
 settings row, and the operational schedule and contributor visibility. The first run's executed copy is commit 476d64a1.
 
+2026-12-20, the second refresh (plans/2026-12-20-specpulse-kartra-refresh-delta.md): the base is the 12-18 refresh's
+result, as the workspace's restore point from 2026-12-18 18:59Z keeps it. That file is never opened in place (it has
+an empty -wal and a -shm beside it): it is pinned by digest and byte-copied into the stage, and only the copy is opened.
+
 One file, fed on stdin:  kubectl exec -i <pod> -- python - <command> [args...] < clone.py
 Every command fails closed (nonzero exit) and prints only counts, digests, booleans, table and route names, and exception
 TYPES. Never row contents, repository names, settings values or secret values.
@@ -44,17 +48,27 @@ KEY_DIRS = (ROOT / "run/specpulse/keys", ROOT / "mnt/github-token")
 STAMP = r"20\d{6}T\d{6}Z"
 SNAP_RE = re.compile(re.escape(str(DATA)) + rf"/\.clone-{STAMP}\.db")
 STAGE_RE = re.compile(re.escape(str(DATA)) + rf"/\.clone-{STAMP}")
-# The refresh's three-way base: the workspace's restore point from before its 2026-12-15 roll (07:28Z, schema 0022). The
-# first clone's app came up at 00:56Z, so B holds the hosted's writes of 00:56-07:28Z: a row there that carries a
-# timestamp after the first clone's snapshot (STAMP 20261214T215130Z) is counted as the hosted's (WINDOW_FROM..BASE_TAKEN).
-# precheck migrates a COPY of BASE to this image's schema (stage/base.db) so all three compare over the same columns.
-BASE = DATA / ".pre-roll-20261215-8f9983e2" / f"{REALM}.db"
-WINDOW_FROM = "2026-12-14T21:51:30"
-BASE_TAKEN = "2026-12-15T07:29:00"
-# The first clone as installed (record docs/runbooks/specpulse-standalone-clone-20261214.md): BASE must still hold these
-# counts, so nothing was added to or removed from them in the window. CLONE_FIRST_COUNTS is for the rehearsal only.
+# The refresh's three-way base. 2026-12-20: the workspace's restore point from before its 2026-12-18 ca70b60e roll
+# (taken 18:59:26Z, schema 0028; #2475). The 12-18 refresh's clone came up at 16:18Z, so B holds the hosted's writes of
+# 16:18-18:59Z: a row there that carries a timestamp after that refresh's snapshot (STAMP 20261218T152000Z) is counted
+# as the hosted's (WINDOW_FROM..BASE_TAKEN). The file has an empty -wal and a -shm beside it (the roll's own integrity
+# check opened it), so it is never opened here: BASE_SHA256 pins its bytes, and make_base byte-copies it into the stage
+# (stage/base.db) and migrates the COPY to this image's schema, so all three compare over the same columns.
+# (2026-12-18: the base was .pre-roll-20261215-8f9983e2, window 2026-12-14T21:51:30..2026-12-15T07:29:00.)
+BASE = DATA / ".pre-roll-20261218-ca70b60e" / f"{REALM}.db"
+BASE_SHA256 = os.environ.get("CLONE_BASE_SHA256") if os.environ.get("CLONE_ROOT") else \
+    "e0f7e739d2d66437ab923aa11b5720e1084da8535f14168681298ecb9b89f50c"
+WINDOW_FROM = "2026-12-18T15:20:00"
+BASE_TAKEN = "2026-12-18T18:59:27"
+# The previous refresh as installed (record docs/runbooks/specpulse-kartra-refresh-20261218.md): BASE must still hold
+# these counts, so nothing was added to or removed from them in the window. CLONE_FIRST_COUNTS is for the rehearsal only.
 FIRST_COUNTS = json.loads(os.environ["CLONE_FIRST_COUNTS"]) if os.environ.get("CLONE_ROOT") and os.environ.get(
-    "CLONE_FIRST_COUNTS") else {"runs": 23, "requirements": 11453, "ci_cases": 313580}
+    "CLONE_FIRST_COUNTS") else {"runs": 29, "requirements": 18198, "ci_cases": 806797}
+# Tables this image's migrations add to BASE's schema (0029 and 0030: Quality). The workspace never had them before its
+# roll to this image, so it cannot have deleted a source row there: "old source row missing" does not count in them.
+# make_base refuses unless migrating the base copy adds exactly these tables.
+NEW_SINCE_BASE = {"quality_config", "quality_runs", "quality_sets", "quality_jobs", "quality_collections",
+                  "quality_results", "quality_line_facts", "quality_file_facts"}
 # Files a workspace directory may hold. seats.toml and router-key are the hosted analyses' seat (runbook "The kartra.com
 # workspace: analyses with the standalone's keys"); the refresh replaces app.db only. No api-key.
 WS_FILES = {"app.db", "app.db-wal", "app.db-shm", "seats.toml", "router-key"}
@@ -450,16 +464,27 @@ def registry_members():
     return ready, founder
 
 
-def cmd_base():
-    """Target, read-only: the three-way base exists as a plain file, opens immutable, is intact and holds this realm's
-    workspace (the founder row)."""
+def base_source():
+    """BASE, never opened by SQLite (2026-12-20: its -wal and -shm exist, so an immutable open would refuse and a normal
+    one could write the -shm): a plain file of the app user, no rollback journal, its -wal absent or an empty plain file
+    (so the main file alone is the whole database), and its bytes the pinned ones. Returns (size, mtime_ns)."""
     real_file(BASE)
-    b = ro(BASE, immutable=True)
-    b.execute("pragma quick_check").fetchone()[0] == "ok" or refuse("base quick_check")
-    ready, founder = registry_members()
-    b.execute("select count(*) from users where username = ?", (founder,)).fetchone()[0] == 1 or refuse("base has no founder row")
-    print("base ok |", Path(BASE).stat().st_size >> 20, "MiB | last migration", migrations(b)[-1], "| first-clone counts",
-          first_counts(b))
+    os.path.lexists(str(BASE) + "-journal") and refuse("base has a rollback journal")
+    wal = str(BASE) + "-wal"
+    if os.path.lexists(wal):
+        st = os.lstat(wal)
+        (stat.S_ISREG(st.st_mode) and st.st_size == 0) or refuse("base -wal is not an empty plain file")
+    is_hex64(BASE_SHA256) or refuse("base digest pin")
+    st = os.stat(BASE)
+    sha256(BASE) == BASE_SHA256 or refuse("base bytes are not the pinned ones")
+    return st.st_size, st.st_mtime_ns
+
+
+def cmd_base():
+    """Target, read-only: the three-way base is the pinned file, and its main file is the whole database. Its contents
+    (integrity, the founder row, the previous refresh's counts) are checked on precheck's copy (make_base)."""
+    size, _ = base_source()
+    print("base ok |", size >> 20, "MiB | bytes as pinned", BASE_SHA256[:12], "| no journal, -wal absent or empty")
 
 
 def cmd_pending():
@@ -604,7 +629,8 @@ def hosted_writes(H, S, B):
             cnt["hosted deletion"] += sum(1 for k in bk if k not in seen and k in sk)
             # a source row that neither the workspace nor B has, though all its timestamps predate the first clone's
             # snapshot: it was in the first clone unless the source wrote it later with old timestamps. Ambiguous.
-            missing = [k for k in s_old if k not in seen and k not in bk]
+            # a table new since BASE's schema: the workspace never had it, so it cannot have deleted a source row there
+            missing = [] if t in NEW_SINCE_BASE else [k for k in s_old if k not in seen and k not in bk]
             if missing and t in USED_BY_RUN:  # no run column: in the first clone only if one of its runs used the row
                 ref, kc = USED_BY_RUN[t]
                 # the filter matches primary-key tuples against kc tuples: any other key shape would empty it silently
@@ -626,7 +652,8 @@ def hosted_writes(H, S, B):
                 return m
             win, s_old = set(), set()
             hm, sm, bm = multi(H, win), multi(S, old=s_old), multi(B)
-            cnt["old source row missing"] += sum(sm[d] for d in s_old if d not in hm and d not in bm)
+            if t not in NEW_SINCE_BASE:  # as in the keyed branch
+                cnt["old source row missing"] += sum(sm[d] for d in s_old if d not in hm and d not in bm)
             for d in set(hm) | set(bm):
                 h, s, b = hm[d], sm[d], bm[d]
                 if h == s:
@@ -691,17 +718,27 @@ def first_counts(b):
 
 
 def make_base(stage):
-    """Target, read-only on BASE: a copy in the stage, migrated to this image's schema with the app's own migrate (and
-    the hosted's post-migration initialize, as the runtime does). Its digest goes to stage/base.sha256 for sanitize."""
-    real_file(BASE)
-    first_counts(ro(BASE, immutable=True))
+    """Target, read-only on BASE (never opened): a byte copy in the stage, checked against the pinned digest, then
+    opened (the copy has no sidecars) for integrity, the founder row and the previous refresh's counts, and migrated to
+    this image's schema with the app's own migrate (and the hosted's post-migration initialize, as the runtime does).
+    The migration must add exactly NEW_SINCE_BASE. Its digest goes to stage/base.sha256 for sanitize."""
     out = stage / "base.db"
     for s in ("",) + SIDECARS:
         Path(str(out) + s).unlink(missing_ok=True)
     (stage / "base.sha256").unlink(missing_ok=True)
     free_bytes(DATA) >= 2 * Path(BASE).stat().st_size + (1 << 30) or refuse("free space for the base copy")
+    src = base_source()
     shutil.copyfile(BASE, out)
     os.chmod(out, 0o600)
+    base_source() == src or refuse("base changed during the copy")
+    sha256(out) == BASE_SHA256 or refuse("base copy differs from the pinned bytes")
+    b = ro(out, immutable=True)
+    b.execute("pragma quick_check").fetchone()[0] == "ok" or refuse("base quick_check")
+    _ready, founder = registry_members()
+    b.execute("select count(*) from users where username = ?", (founder,)).fetchone()[0] == 1 or refuse("base has no founder row")
+    first_counts(b)
+    old_tables = set(tables(b))
+    b.close()
     from specpulse import connections
     from specpulse.db import connect, migrate
     db = connect(out)
@@ -711,6 +748,10 @@ def make_base(stage):
     db.execute("pragma journal_mode = delete")
     db.close()
     no_sidecars(out)
+    b = ro(out, immutable=True)
+    added = set(tables(b)) - old_tables
+    b.close()
+    added == NEW_SINCE_BASE or refuse(f"migrating the base added {sorted(added)}, not NEW_SINCE_BASE")
     write_durable(stage / "base.sha256", sha256(out))
     return out
 
@@ -802,9 +843,18 @@ def cmd_precheck(stage, want):
 def source_bindings(c):
     """The source's account references that the refresh does not carry must be unused by the data that it does; no
     guided setup and no spending limit of its own (they would arrive in the workspace as they are)."""
+    # 2026-12-20: settled token_spend rows bound to the source's account are allowed. The standalone dispatches through its
+    # guided account (seat router-api) since 12-18, and those rows are its spend history, kept like the rest of the
+    # ledger. `account` holds the account's label (generated, e.g. "LLM Router") and `account_id` its id, which specpulse
+    # never reads back (agent/tokens.py groups by label; web/model_accounts.py only avoids reusing a label). The clone
+    # has no model_accounts row (SOURCE_ONLY), so the id refers to nothing. Any other state is refused (quiet() already
+    # refuses a held reservation).
+    bound = c.execute("select count(*), count(distinct account) from token_spend where account_id is not null").fetchone()
+    print(f"source token spend bound to an account: {bound[0]} settled row(s), {bound[1]} label(s), kept as history")
     for sql, why in (("select count(*) from run_requests where model_account is not null or account_actor is not null",
                       "run requests bound to a model account"),
-                     ("select count(*) from token_spend where account_id is not null", "token spend bound to an account"),
+                     ("select count(*) from token_spend where account_id is not null and state != 'settled'",
+                      "unsettled token spend bound to an account"),
                      ("select count(*) from workspace_setup", "a guided setup row"),
                      ("select count(*) from api_budget where limit_cents is not null", "a monthly API limit"),
                      ("select count(*) from token_budget where ceiling is not null", "a token ceiling")):
