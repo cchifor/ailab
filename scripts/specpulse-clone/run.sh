@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Clone specpulse.chifor.me's database into the hosted kartra.com workspace. Plan:
 # plans/2026-12-14-specpulse-standalone-clone-plan.md; record: docs/runbooks/specpulse-standalone-clone-20261214.md.
+# Refreshes: plans/2026-12-18-specpulse-kartra-refresh-plan.md, then plans/2026-12-20-specpulse-kartra-refresh-delta.md.
 # Usage (a tools container with kubectl + python3, bash): STAMP=<YYYYmmddTHHMMSSZ> bash <dir>/run.sh <step>
 #   CLONE_DIR defaults to this script's own directory, which must be writable: step records go to $CLONE_DIR/run-$STAMP.
 #   On 2026-12-14 it ran from a scratch copy mounted at /s/sp3/clone.
@@ -16,7 +17,7 @@ D=${CLONE_DIR:-$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)}
 R=$D/run-$STAMP
 REALM=sp-1c3d4381c297bf3674e8a2b798ff3e5c
 WS=/data/workspaces/$REALM
-BASE_DB=/data/.pre-roll-20261215-8f9983e2/$REALM.db  # clone.py BASE (the refresh's three-way base)
+BASE_DB=/data/.pre-roll-20261218-ca70b60e/$REALM.db  # clone.py BASE (the refresh's three-way base)
 SNAP=/data/.clone-$STAMP.db
 STAGE=/data/.clone-$STAMP
 NS_S=specpulse NS_T=specpulse-hosted
@@ -61,6 +62,8 @@ helper_ok() {
 # clone.py on stdin: py <ns> <pod> <container> <command> [args...]
 py() { local ns=$1 pod=$2 c=$3; shift 3; "${K[@]}" -n "$ns" exec -i "$pod" -c "$c" -- python - "$@" < "$D/clone.py"; }
 src() { py $NS_S "$SP" specpulse "$@"; }
+# scan and transfer: not while the standalone's daily backup may run (~02:05Z); see snapshot
+backup_window() { case "$(date -u +%H)" in 01|02) die "01:00Z-02:59Z is the standalone's daily backup window: run cleanup-source if the copy is still there" ;; esac; }
 tgt() { py $NS_T "$TP" web "$@"; }
 hlp() { helper_ok; py $NS_T $HELPER helper "$@"; }
 
@@ -80,6 +83,11 @@ check)
   echo "CHECK OK (source $((size >> 20)) MiB with WAL)"
   ;;
 snapshot)
+  # the standalone's daily backup (~02:05Z) writes a full copy to the same volume, and the source's free space has no
+  # room for both (2026-12-20, #2547). So the temporary copy lives only between 03:00Z and 01:00Z: snapshot starts no
+  # later than 22:59Z, scan and transfer refuse from 01:00Z, and a copy still there at 00:45Z is removed with
+  # cleanup-source (plans/2026-12-20-specpulse-kartra-refresh-delta.md). A standalone roll must not start meanwhile.
+  case "$(date -u +%H)" in 23|00|01|02) die "23:00Z-02:59Z: too close to the standalone's daily backup, snapshot from 03:00Z" ;; esac
   src_pod
   [ ! -e "$R/d0" ] || die "this STAMP already has a snapshot"
   src gate /data/specpulse.db live
@@ -92,14 +100,22 @@ snapshot)
   echo "SNAPSHOT OK $d0"
   ;;
 scan)
+  # SCAN_PRIOR (required): the source's earlier backups (space-separated /data/backups/*.db) whose stored secrets are
+  # needles too. 2026-12-20: the backup from before the model account's re-key, so the revoked key is searched for in
+  # the history the clone keeps. Only an explicit SCAN_PRIOR=none waives it (codex and claude review, #2547).
+  read -r -a prior <<< "${SCAN_PRIOR:-}"
+  if [ "${SCAN_PRIOR:-}" = none ]; then prior=()
+  else [ "${#prior[@]}" -ge 1 ] || die "set SCAN_PRIOR to the pre-re-key backup(s), or SCAN_PRIOR=none to waive"; fi
+  backup_window
   src_pod; [ -s "$R/d0" ] || die "no snapshot"
   [ "$(src digest "$SNAP")" = "$(cat "$R/d0")" ] || die "snapshot digest changed"
-  src scan "$SNAP"
+  src scan "$SNAP" ${prior[@]+"${prior[@]}"}
+  record scan-prior "${SCAN_PRIOR}"
   record scan-ok "$(cat "$R/d0")"
   echo "SCAN OK"
   ;;
 transfer)
-  need scan-ok; src_pod; tgt_pod
+  need scan-ok; backup_window; src_pod; tgt_pod
   d0=$(cat "$R/d0")
   size=$(src size "$SNAP"); [[ "$size" =~ ^[0-9]+$ ]] || die "size"
   tgt free /data $((4 * size + (2 << 30)))

@@ -9,7 +9,7 @@
 import json
 import sys
 
-WANT = "sha256:85cf3cb1a242b33c0e2b083b8d0c1e2eb572149c173f6b85c78c2a76b094a73d"  # 2026-12-18 refresh (2026-12-14: d1c8efb8)
+WANT = "sha256:73d75774467338a0a1e449920c89e87cf4e31fc6aab3b4d0580adf4657a74075"  # 2026-12-20 refresh (12-18: 85cf3cb1; 12-14: d1c8efb8)
 CLAIMS = {"control", "customers"}
 
 
