@@ -1109,10 +1109,20 @@ and [Relay worker budgets](llm-router-worker-budgets-rollout.md) provide
 no enforced spending limit for these ordinary keys. Require that **both
 reviewers + owner explicitly accept the router common mode (condition revision)**.
 Subscription balances are incomplete and refreshed opportunistically.
-A provider-side reconciliation cannot be established. Obtain the owner's
-separate **advance authorization for parallel key revocation** and a
-named credential holder and alternate. Follow the evidence guide for
-the DELETE procedure, its limits and open-call containment.
+Use the evidence guide's signed revision. Both caps depend on the journal.
+Source 1 has no independent observation during `*.start` and `stopped`
+intervals. Source 2 has none at all. On the day, prove subscription-only
+isolation at the provider with no paid fallback, payable credits or overage.
+Require owner approval for **up to 100 points of every reachable plan bucket**
+per cycle even for entirely unobserved work. Neither cap limits quota
+points. Record `llm_router_account_limit_used_percent` per serving account
+at baseline, each phase and the end as an advisory tripwire.
+
+Obtain the owner's separate **advance authorization for parallel key
+revocation** and a named credential holder and alternate. DELETE is
+irreversible. Reissue is an owner credential action. PATCH cannot disable
+a key because empty routes are rejected. No disable path exists today.
+Follow the evidence guide for revocation and open-call containment.
 
 Assign named primary and alternate operators in the ledger. Use **separate
 machines** for the key watcher, Prometheus watcher and backup stop console,
@@ -1171,7 +1181,8 @@ and rollback reserve. Run the item-5 key-age preflight today and again
 before arming. For both IDs record the 30-day usage and retention checks
 and require `firstAt + 2592000000 > (WINDOW_END + 300) * 1000` for nonempty
 keys. Continuous use beyond 30 days blocks arming. Verify both exposure
-bounds, quiet interval, coverage and clock alignment. Run the live proofs, normal-mode low limits, loss,
+bounds, quiet interval, coverage and clock alignment. Run the live proofs,
+normal-mode low limits, loss,
 mid-play, legacy, parallel kill and console drills **only in the isolated
 lab rebuilt on window day**. Require completed evidence before authorization.
 

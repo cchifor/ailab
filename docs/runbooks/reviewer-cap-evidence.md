@@ -84,6 +84,26 @@ Both use the journal for reconciliation. The two independent threshold
 computations survive different failures of the API and exporter, but the
 journal and gauges cannot prove independent provider billing.
 
+Include the following text in the signed revision. Attach day-of proof
+of provider-enforced financial isolation and the owner's explicit approval
+of the full quota allowance. Missing evidence or a missing signature blocks
+authorization.
+
+> We accept the shared router accounting risk for this window. Both caps
+> depend on the same journal and its 500-row page (F). Source 1 checks
+> legacy and packaged reply counts, but has no independent observation
+> during `*.start` (up to 180 s each) or `stopped` intervals. Source 2
+> has no independent observation at all. Both caps can miss omitted or
+> indefinitely incomplete work, including calls that never yield a reply.
+> Neither cap bounds quota points. We accept exposure of **up to 100 points of every reachable plan bucket**
+> per cycle, including completely unobserved work, on verified subscription-only
+> accounts with paid fallback, payable credits and overage blocked.
+
+Record `llm_router_account_limit_used_percent` per serving account and
+window at baseline, at each phase and at the end. Use it as an advisory
+tripwire and investigate unexpected movement before proceeding. Preserve
+the readings and any coverage gaps in the ledger.
+
 The two gauges carry real provider observations with partial coverage.
 
 | Source under `packages/` | What reaches Prometheus |
@@ -115,13 +135,11 @@ its own. No limits, rates or paid entitlements are approved by this document.
    `credits=last` can still spend credits. Verify effective exclusion.
    `packages/plugins/smart-pools/pools.ts:20–40` allows API access too.
    A router API key is not proof of API billing.
-2. On confirmed flat seats **each cap exposes USD 0 incremental spend**.
-   The scarce unit is percentage points of each provider's plan window.
-   Reserve up to **100 percentage points per distinct reachable plan
-   bucket per cycle for either cap**, including model-specific windows.
-   With a verified remaining amount use at most that remainder plus 100
-   points per possible reset through the last outstanding call. Deduplicate
-   shared buckets, never average across plans. Without a provider rate
+2. Express exposure for **each** cap in percentage points of plan quota.
+   Reserve **up to 100 points of every reachable plan bucket** per cycle,
+   including model-specific windows. Include another 100 points for each
+   possible reset through the last outstanding call. Deduplicate shared
+   buckets and never average across plans. Without a provider rate
    guarantee even one attempt could exhaust the remainder. If that loss is
    unacceptable, require a provider-enforced tighter limit or postpone.
 3. For the token and attempt envelope use `m = 5` router attempts per
@@ -164,19 +182,8 @@ per prior request, bound tokens by
 `min(T, N × U) + (4 × N + 5 × D) × U`. This reserves four potentially
 unreported retries per prior request and full cost for all in-flight and
 later attempts. For missing serving usage charge `5 × (N + D) × U` and
-budget any omitted requests separately. No finite token or dollar claim
-from a guessed B, Q or U. Missing bounds block authorization.
-
-For comparison only, `packages/modules/balance/price.ts:18–52` returns
-no price for subscriptions. Exact supported standard API usage can have
-`price.usdNanos` and `usdPerMillion` on the attempt. The 2026-12-14 table
-in `prices.json:6–7,24–35` peaks at **USD 75 per million output tokens**
-(Anthropic Opus 4/4.1), above cache writes (up to 30), reads, input and
-OpenAI long-context GPT-5.5 output (45). Fable 5.2 output is 40.
-For *each* row the worst listed standard API equivalent in USD is
-`0.000075 × bounded tokens`. This is not a quote for Astra or Luna, which
-are absent, or for nonstandard usage. An API fallback, unknown tariff,
-payable credits or an unverified plan blocks this subscription-only window.
+budget any omitted requests separately. Missing bounds, guessed values
+for B, Q or U, unverified plans or any possible paid path block authorization.
 
 ## Window-day proofs and enforcement drills
 
@@ -316,9 +323,12 @@ the lab. Prepare these commands on each stop console.
    with the host stop within 10 s. Verify the namespace and ID against the
    sealed plan, both success statuses, `revokedAt`, inactive keys, denied
    subsequent admissions and no further attempts. Never log bearers or
-   bodies. Empty routes are rejected (`packages/plugins/api-keys/keys.ts:56–60`).
-   DELETE denies new uses and removes placements (`index.ts:126`,
-   `keys.ts:322–339`). It promises no cancellation of accepted work.
+   bodies. **DELETE is irreversible.** Reissue requires a new key and
+   is an owner credential action. There is no disable path today.
+   PATCH cannot disable a key because empty routes are rejected
+   (`packages/plugins/api-keys/keys.ts:56–60`). DELETE denies new uses
+   and removes placements (`index.ts:126`, `keys.ts:322–339`). It promises
+   no cancellation of accepted work.
    Drill with open calls, confirm their terminal state and cost, and
    escalate unresolved calls to the owner for authorized upstream
    containment. Never assume host shutdown or revocation ended billing.
@@ -340,7 +350,7 @@ key-age preflight UTC / key before→after and since, firstAt / cache writes inc
 E job, calls, counted reviews, ratio / retry, failure and multipart trips / owner acceptance UTC
 F per-key REQUESTS / journal anchor and page counts / both outage and truncation trips
 scrape timestamps / pod UID and restarts / route, account, kind deltas / journal match
-signed limits / B, Q, U evidence / both exposure calculations / plan windows and resets
+provider isolation / account utilization by phase / signed limits / B, Q, U evidence / both exposure calculations / plan windows and resets
 baseline, marker and heartbeat times / expected and actual output / watcher and tee rc or signal
 UTC fault, last beat, alarm due, audible alarm, primary ack, backup takeover, launch, verified stop
 elapsed seconds / recaps / service, timer, PID, port and console evidence / no later restart
