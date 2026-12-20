@@ -119,9 +119,11 @@ public keys:
   search showed no remaining use, and binding revocation and credential cleanup were verified. `canary-pi-qwen` stays because
   `kubernetes/components/relay-cluster-release/release.json` uses it for Kubernetes Pi workers. Each retained
   route has one access kind and one deployment; the account's access must be in both the key's and the route's
-  access. The Router loads trust at startup: verify the narrowed trust using the rollout steps below before
-  deleting the unused Codex and Claude routes through the Router config API. This Git change does not delete
-  route-catalog entries. All access, lifetime, budget and key-count ceilings stay unchanged; Kubernetes agent
+  access. The narrowed trust is live: the Router restarted in place on 2026-12-20 (SIGTERM 23:46:59Z, Ready 23:47:25Z;
+  mounted trust sha256 `92e921b3…` before, `11cf7873…` after). Its configuration (revision 3008) held neither
+  `canary-pi-codex` nor `canary-pi-claude`, so no route-catalog entry remained to delete. `relay-researcher-luna`
+  has no Router policy either (the researcher pool is gone), so a key granted it reaches nothing; dropping it from
+  the ceiling is tracked with `subscription` in ailab #2572. All access, lifetime, budget and key-count ceilings stay unchanged; Kubernetes agent
   slots still depend on `maxKeys: 48`;
 - `workerBudgets: {maxTokens: 8 × (I + 8192), maxAuthoritySeconds: 120, maxRequests: 8}` (comment
   120818 D), set to `maxTokens: 7441536`: I = 922,000, the gpt-6-luna input bound the owner accepted
