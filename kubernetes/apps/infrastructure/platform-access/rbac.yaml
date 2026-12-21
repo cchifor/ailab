@@ -249,3 +249,40 @@ roleRef:
   kind: Role
   name: relay-r0-observer-dw4
   apiGroup: rbac.authorization.k8s.io
+---
+# Temporary read for dev-worker-1's Assistant live-evidence preflight (cchifor/platform
+# assistant-live-evidence plan decision 8): the preflight reads each Ready pod's imageID, Gatekeeper's
+# included, before every live dispatch, and the platform observer does not cover strive-gatekeeper.
+# Remove both this Role and its binding by 2027-01-04 (RBAC has no native TTL; ailab #2595).
+# Pods and their controllers only: no Secrets, logs, exec, port-forward or write verb.
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: assistant-preflight-gatekeeper-dw1
+  namespace: strive-gatekeeper
+  annotations:
+    platform-access.chifor.me/remove-by: "2027-01-04"
+    platform-access.chifor.me/removal-issue: "https://git.chifor.me/cchifor/ailab/issues/2595"
+    platform-access.chifor.me/purpose: "Assistant live-evidence preflight: Gatekeeper pod readiness and image IDs"
+rules:
+  - apiGroups: [""]
+    resources: ["pods"]
+    verbs: ["get", "list", "watch"]
+  - apiGroups: ["apps"]
+    resources: ["deployments", "replicasets"]
+    verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: assistant-preflight-gatekeeper-dw1
+  namespace: strive-gatekeeper
+  annotations:
+    platform-access.chifor.me/remove-by: "2027-01-04"
+    platform-access.chifor.me/removal-issue: "https://git.chifor.me/cchifor/ailab/issues/2595"
+subjects:
+  - { kind: ServiceAccount, name: platform-dw1, namespace: platform-access }
+roleRef:
+  kind: Role
+  name: assistant-preflight-gatekeeper-dw1
+  apiGroup: rbac.authorization.k8s.io
