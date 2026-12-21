@@ -725,6 +725,8 @@ class Runtime(unittest.TestCase):
         sha = (w / f"{name}.sha256").read_bytes()
         r = self.upload(w, st)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # its remote is in the environment: rclone keeps its config in memory and prints no missing-file notice
+        self.assertNotIn("Config file", r.stdout + r.stderr)
         # two PUTs, the ciphertext first, each with its Content-MD5 and If-None-Match: *, and nothing else: no
         # bucket check, no HEAD, no listing, no read-back, no tags
         self.assertEqual([(m, urllib.parse.urlsplit(p).path) for m, p, _ in st.requests],
@@ -942,6 +944,12 @@ class OffsiteVerifier(unittest.TestCase):
                    "lsf", "-R", "--files-only", "tcrypt:openbao-snapshots", check=False)
         return sorted(r.stdout.split()) if r.returncode == 0 else []
 
+    def drop(self, dst, name):
+        """Deletes one file of the destination through the crypt remote, as a lost or removed Drive file."""
+        docker("run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}", *HARDENED,
+               "-v", f"{dst}:/dst", "--tmpfs", "/tmp", *self.env(), "--entrypoint", "rclone", RCLONE_PIN,
+               "deletefile", f"tcrypt:openbao-snapshots/{name}")
+
     def test_tonights_pair_is_verified_copied_and_checked_once(self):
         src, dst = self.bucket(), self.box()
         old = self.put(src, 2 * 86400)
@@ -1051,6 +1059,24 @@ class OffsiteVerifier(unittest.TestCase):
         r, _ = self.verify(src, dst)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.offsite(dst), [name, f"{name}.sha256", f"{name}.verified"])
+
+    def test_a_verified_pair_missing_a_file_offsite_is_copied_and_checked_again(self):
+        # a pair is done only while its ciphertext, its sidecar AND its marker are all off-site: one of the files gone
+        # after a verified run is copied again and cryptchecked; the marker already there is kept, never rewritten
+        src, dst = self.bucket(), self.box()
+        name = self.put(src, 10 * 60)
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        for gone in (f"{name}.sha256", name):
+            self.drop(dst, gone)
+            self.assertNotIn(gone, self.offsite(dst))
+            r, calls = self.verify(src, dst, fake=True)
+            self.assertEqual(r.returncode, 0, f"{gone}: {r.stdout}{r.stderr}")
+            self.assertEqual(self.offsite(dst), [name, f"{name}.sha256", f"{name}.verified"], gone)
+            self.assertIn("cryptcheck", [c.split()[0] for c in calls], gone)
+            self.assertFalse([c for c in calls if c.split()[0] == "copyto" and c.split()[2].endswith(".verified")],
+                             f"{gone}: the marker is not rewritten: {calls}")
+            self.assertIn(f"copied again and checked: {name} (its marker kept)", r.stdout)
 
 if __name__ == "__main__":
     unittest.main()
