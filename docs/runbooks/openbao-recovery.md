@@ -412,8 +412,8 @@ Only the admin key could undo any of these, so a loss signals ONCE, never nightl
 
 A lost pair is a lost restore point, not a lost vault, while newer verified pairs exist; if it was the newest, take a
 snapshot by hand (below). To bring it back, put the pair's original bytes into the bucket with the admin key. The next
-run checks them against the loss's recorded hash (when the `.verified` is gone too, it then writes a new `.verified`
-first), repairs the pair, writes `<ciphertext>.restored-<Job name>` before closing any repair, and the loss is closed,
+run checks them against the hash its losses recorded (when the `.verified` is gone too: every loss of the pair, closed
+ones included, binds it; it then writes a new `.verified` first), repairs the pair, closing its open repairs too, writes `<ciphertext>.restored-<Job name>` before closing any repair, and the loss is closed,
 so a later loss of the same pair signals again. Other bytes under its name stay lost, and fail every run while the
 pair is less than 24h old. Nothing deletes a marker.
 

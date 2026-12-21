@@ -34,8 +34,8 @@
 #      the downward API) writes one; another run fails and writes nothing. The marker is off-site because the reader
 #      key cannot write the bucket. The passed check of the pair against the bucket closes it
 #      (`<ciphertext>.restored-<same>`) after the .verified it rests on and before any repair, so a later loss is new
-#      and signals again. With its .verified gone too, an open loss still counts the pair and holds the hash its bucket
-#      bytes must match (other bytes: LOST, or FAIL within 24h). A pair with a duplicated name off-site (Drive allows
+#      and signals again. With its .verified gone too, an open loss still counts the pair, and every loss of it, closed
+#      too, holds the hash its bucket bytes must match (other bytes: LOST, or FAIL within 24h). A pair with a duplicated name off-site (Drive allows
 #      it) fails and is never trusted or closed, in the bucket or not.
 # It FAILS when: no complete pair is newer than 24h (at 01:00Z: tonight's is missing); the newest ciphertext still has
 # no sidecar after the 30-minute grace period; a pair from the last 24h mismatches its sidecar; a pair is newly LOST;
@@ -172,6 +172,9 @@ spec:
                   pending() { open_m "$1" repair repaired "$RID"; }
                   losses() { open_m "$1" lost restored "$LID"; }
                   whole() { grep -qxF "$1" /tmp/dst.list && grep -qxF "$1.sha256" /tmp/dst.list; }
+                  # Every loss marker of a pair, open or closed: each records the verified bytes' hash, so a pair that has one
+                  # was verified, and its bytes are bound to that hash even after its .verified is gone.
+                  everlost() { grep -xE "$(esc "$1")[.]lost-$LID" /tmp/dst.list || true; }
                   FLAGS="--immutable --transfers 2 --checkers 4 --tpslimit 4 --drive-stop-on-upload-limit --drive-use-trash=false --retries 3 --low-level-retries 10 --stats-one-line -v"
                   # LOST: a verified pair that the bucket cannot repair. ONE signal per loss, never a nightly failure and never
                   # silently absorbed: the first Job that finds it writes <ciphertext>.lost-<its Job> off-site (what it found,
@@ -233,7 +236,7 @@ spec:
                       END { if (!bad && NR == 2) print d }' "$V/$c.sha256")"
                     got="$(sha256sum "$V/$c" | cut -d' ' -f1)"
                     if [ -z "$want" ] || [ "$got" != "$want" ]; then
-                      if before "$(stamp "$c")" "$NEWER" && { grep -qxF "$c.verified" /tmp/dst.list || [ -n "$(losses "$c")" ]; }; then
+                      if before "$(stamp "$c")" "$NEWER" && { grep -qxF "$c.verified" /tmp/dst.list || [ -n "$(everlost "$c")" ]; }; then
                         lostpair "$c" "its bucket pair mismatches its sidecar: ciphertext sha256 $got, sidecar ${want:-unreadable}"
                       elif before "$(stamp "$c")" "$NEWER"; then
                         oldbad=$((oldbad + 1)); echo "MISMATCH $c (older than $NEWER: logged, not failed; left in place: only the admin key deletes)"
@@ -262,9 +265,9 @@ spec:
                         # shellcheck disable=SC2086
                         rclone copyto "$V/repair" "$DST/$R" $FLAGS || { echo "FAIL repair marker $c"; rc=1; continue; }
                       fi
-                    elif [ -n "$(losses "$c")" ]; then # lost with its .verified: each open loss must attest these very bytes
+                    elif [ -n "$(everlost "$c")" ]; then # lost with its .verified: each loss, closed too, must attest these bytes
                       bad=""
-                      for l in $(losses "$c"); do
+                      for l in $(everlost "$c"); do
                         rclone cat "$DST/$l" > /tmp/lost.old || { echo "FAIL lost marker read $c"; rc=1; continue 2; }
                         grep -q "^kept marker: .*ciphertext sha256 $got," /tmp/lost.old || bad=1
                       done
@@ -293,23 +296,27 @@ spec:
                       rclone copyto "$V/restored" "$DST/$c.restored-${l#"$c".lost-}" $FLAGS || { echo "FAIL loss close $c"; return 1; }
                       closed=1
                     done; }
-                    if grep -qxF "$c.verified" /tmp/dst.list; then # a repair: close each open one of the pair, this run's too
-                      closeloss || { rc=1; continue; }
-                      for r in $(pending "$c") $R; do
-                        printf 'repaired %s: cryptcheck OK\n' "$(ts "$NOW")" > "$V/repaired"
-                        # shellcheck disable=SC2086
-                        rclone copyto "$V/repaired" "$DST/$c.repaired-${r#"$c".repair-}" $FLAGS || { echo "FAIL repair close $c"; rc=1; continue 2; }
-                      done
-                      ok=$((ok + 1)); repaired=$((repaired + 1)) # counted when closed here, not when the repair was found
-                      echo "copied again and checked: $c (its marker kept), ciphertext sha256 $got"; continue
+                    fresh=""
+                    if ! grep -qxF "$c.verified" /tmp/dst.list; then # verified now: what closes below rests on this .verified
+                      printf 'verified %s: ciphertext sha256 %s, cryptcheck OK\n' "$(ts "$NOW")" "$got" > "$V/$c.verified"
+                      # shellcheck disable=SC2086
+                      rclone copyto "$V/$c.verified" "$DST/$c.verified" $FLAGS || { echo "FAIL marker $c"; rc=1; continue; }
+                      fresh=1
                     fi
-                    printf 'verified %s: ciphertext sha256 %s, cryptcheck OK\n' "$(ts "$NOW")" "$got" > "$V/$c.verified"
-                    # shellcheck disable=SC2086
-                    rclone copyto "$V/$c.verified" "$DST/$c.verified" $FLAGS || { echo "FAIL marker $c"; rc=1; continue; }
                     closeloss || { rc=1; continue; }
+                    fixed=""
+                    for r in $(pending "$c") $R; do # then each open repair of the pair, this run's too
+                      printf 'repaired %s: cryptcheck OK\n' "$(ts "$NOW")" > "$V/repaired"
+                      # shellcheck disable=SC2086
+                      rclone copyto "$V/repaired" "$DST/$c.repaired-${r#"$c".repair-}" $FLAGS || { echo "FAIL repair close $c"; rc=1; continue 2; }
+                      fixed=1
+                    done
                     ok=$((ok + 1))
-                    if [ -n "$closed" ]; then repaired=$((repaired + 1)); fi # a lost pair verified again
-                    echo "verified and copied: $c (ciphertext sha256 $got)${closed:+, its loss closed}"
+                    if [ -z "$fresh" ]; then # a repair under the kept .verified: counted when closed here, not when found
+                      repaired=$((repaired + 1)); echo "copied again and checked: $c (its marker kept), ciphertext sha256 $got"; continue
+                    fi
+                    if [ -n "$closed$fixed" ]; then repaired=$((repaired + 1)); fi # a lost pair verified again
+                    echo "verified and copied: $c (ciphertext sha256 $got)${closed:+, its loss closed}${fixed:+, its repair closed}"
                   done
                   rm -rf "$V"
                   # A Job that signalled a loss fails, every attempt, whatever its retry repaired since: one failed Job each.

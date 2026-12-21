@@ -1334,6 +1334,50 @@ class OffsiteVerifier(unittest.TestCase):
         body = self.lost_once(src, dst, name, "gone from the bucket")
         self.assertIn(f"ciphertext sha256 {sha}, cryptcheck OK", body)
 
+    def test_a_closed_loss_still_holds_the_hash_when_the_verified_marker_is_gone(self):
+        # restored once, then its .verified and both files are lost off-site while the bucket holds other, consistent
+        # bytes under its name: the closed loss's recorded hash still rules, so they are a new loss, never verified afresh
+        src, dst = self.bucket(), self.box()
+        name, saved = self.gone(src, dst)
+        self.lost_once(src, dst, name, "gone from the bucket")
+        for n, b in saved.items():
+            (src / n).write_bytes(b)
+        self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+        for n in (name, f"{name}.sha256", f"{name}.verified"):
+            self.drop(dst, n)
+        data = os.urandom(4096)
+        (src / name).write_bytes(data)
+        (src / f"{name}.sha256").write_text(f"{'0' * 64}  {name[:-5]}\n{hashlib.sha256(data).hexdigest()}  {name}\n")
+        body = self.lost_once(src, dst, name, f"its loss attests other bytes: the bucket's ciphertext sha256 "
+                                              f"{hashlib.sha256(data).hexdigest()}")
+        self.assertIn(f"ciphertext sha256 {hashlib.sha256(saved[name]).hexdigest()}, cryptcheck OK", body)
+        self.assertNotIn(f"{name}.verified", self.offsite(dst))
+
+    def test_verifying_a_lost_pair_again_closes_its_open_repair_too(self):
+        # a repair whose check failed, then the pair left the bucket (LOST, open repair) and its .verified was lost too;
+        # the original bytes come back: the new verification closes the loss AND the repair, counted once
+        src, dst = self.bucket(), self.box()
+        name = self.put(src, 2 * 86400)
+        self.put(src, 10 * 60)
+        self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+        saved = {n: (src / n).read_bytes() for n in (name, f"{name}.sha256")}
+        self.drop(dst, f"{name}.sha256")
+        self.assertEqual(self.verify(src, dst, env=["FAIL=cryptcheck"], fake=True)[0].returncode, 1)
+        for n in saved:
+            (src / n).unlink()
+        self.lost_once(src, dst, name, "gone from the bucket")
+        self.drop(dst, f"{name}.verified")
+        for n, b in saved.items():
+            (src / n).write_bytes(b)
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("; repaired 1;", r.stdout)
+        names = self.offsite(dst)
+        self.assertEqual(self.ids(names, name, "repaired"), self.ids(names, name, "repair"), "the repair is closed")
+        self.assertEqual(self.ids(names, name, "restored"), self.ids(names, name, "lost"))
+        r, calls = self.verify(src, dst, fake=True)
+        self.assertEqual((r.returncode, [c.split()[0] for c in calls]), (0, ["lsf", "lsf"]), r.stdout)
+
     def test_the_loss_closes_before_the_repair_so_a_failed_close_leaves_an_open_repair(self):
         src, dst = self.bucket(), self.box()
         name, saved = self.gone(src, dst)
