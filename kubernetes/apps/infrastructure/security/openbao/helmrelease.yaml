@@ -68,7 +68,8 @@ spec:
       # Pod-template annotation: BUMP IT whenever server.ha.raft.config changes. The container copies the
       # config to /tmp/storageconfig.hcl at start, so a changed ConfigMap never reaches a running server
       # (SIGHUP rereads /tmp, not the ConfigMap) and the chart adds no config checksum. A new value rolls
-      # openbao-0 (RollingUpdate above); openbao-unsealer re-unseals it.
+      # openbao-0 (RollingUpdate above); openbao-unsealer re-unseals it. Value = <date>-<slug>; a second
+      # change on the same day appends -2, -3.
       annotations:
         ailab.io/config-rev: "2026-12-21-audit-stdout"
       # PIN the server SA name so the auth-delegator ClusterRoleBinding (provision-job.yaml) targets a
@@ -138,6 +139,11 @@ spec:
             # response is logged as JSON to the container's stdout, with secret values HMAC'd (never in
             # clear); Alloy ships pod logs to Loki: {namespace="openbao", container="openbao"}. A device
             # that cannot write blocks requests, which is why it is stdout and not a file on the PVC.
+            # The trail is best-effort: stdout -> kubelet log rotation -> Alloy -> Loki can drop lines in a
+            # burst, a rotation or an Alloy outage, and it lasts only as long as Loki's retention. Audit
+            # entries are the JSON lines with a "type" of "request" or "response"; server logs are not JSON.
+            # Tested on quay.io/openbao/openbao:2.6.2 (raft, Shamir 1-of-1 init + unseal, 2026-12-21): the
+            # device is enabled after unseal and secret values appear only HMAC'd.
             audit "file" "to-stdout" {
               description = "All requests and responses, HMAC'd, to stdout (Loki via Alloy)."
               options {
