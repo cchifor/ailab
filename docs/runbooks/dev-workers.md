@@ -1163,8 +1163,8 @@ Verification records, each tied to the code it passed at (all commits are ancest
   headers and two guards the verifier showed unreachable removed) and
   `/workspace/archive/llmr-tools/briefs/r032-verify-refusal-result.md` (reviewer #37, PASS-WITH-NITS at
   `b8854f4`; its nits closed in `40dc609`, a test error shape and ADR 0003's status line).
-- 0.3.3 (tag on `8c86f68`): `/workspace/archive/llmr-tools/briefs/r033-verify-result.md` (reviewer #50,
-  PASS at `7eb9862`, the merged head).
+- 0.3.3 (tag on `8c86f68`, the merge of `7eb9862` with an identical tree):
+  `/workspace/archive/llmr-tools/briefs/r033-verify-result.md` (reviewer #50, PASS at `7eb9862`).
 
 **Merging the pin is the rollout:** the daily converge applies main to both reviewers, so the pin
 lands only after both are drained, with the scheduler suspended from before the merge until the
