@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.26.1-release-201729
-        chifor.me/source-commit: 748dbc6435435cefded0ef9ccd651c5d2f3a3f60
+        chifor.me/release: relay-0.26.2-release-202377
+        chifor.me/source-commit: 116d8a94b9c41376bf075537eee5a9842cb78145
         backup.velero.io/backup-volumes: data,dumps,archive-backup
     spec:
       automountServiceAccountToken: false
@@ -134,6 +134,20 @@ spec:
           mountPath: /tmp
       # Earlier schema history: 080-088 by v0.11.1, 089 by v0.11.4, 090-091 by v0.12.0, 092 by v0.12.1.
       # See relay-researcher-hub-upgrade.md H11/H12/H15/H16 for schema-matching recovery releases.
+      # Rollback from v0.26.2: a HUB-ONLY revert. Settle pending final uploads, seals and transitions, then revert
+      #   the three CP image pins, both hub annotations (chifor.me/release, chifor.me/source-commit) and the
+      #   observer hub.receipts entry together to v0.26.1: run 201729, ailab #2588/05ea1bb0,
+      #   sha256:7fc4ceb6075437468ac988ee8855e8eaeb6d9588c29496b1fe3f740653cbe556,
+      #   source 748dbc6435435cefded0ef9ccd651c5d2f3a3f60. Never revert an image alone.
+      # Buses stays: v0.26.1 bundles the same Buses artifact digest, so the row, its switch and saved settings
+      #   carry over and no disable step is needed. Where no range was saved, the default returns to 1 hour.
+      # Same schema 125, same release file and signed worker images; no restore. Durable starts stays ON.
+      # The session-release-floor init admits v0.26.1: it is schema 125, not below the installed schema.
+      # Keep the release floor.
+      # Pre-roll backup-set ID (schema 125): 20261221T183336Z-94bc95c8-5bac-4ec6-a6c4-99f5222eb7c1; independent
+      # retention: Velero backup velero/relay-preroll-v0262-20261221 (expires 2027-01-20T18:35:54Z). Verification
+      # details are in ailab #2598; the older backups below are historical only.
+      # The older v0.26.1 rollback below applies only when going further back.
       # Rollback from v0.26.1: a HUB-ONLY revert, in this order.
       #   1. Disable the bundled Buses plugin in Settings > Plugins in each workspace and confirm it is disabled.
       #      Keep the row, its settings and files; leave any unrelated custom plugin with the id `buses` alone.
@@ -632,17 +646,18 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.26.1, source 748dbc6435435cefded0ef9ccd651c5d2f3a3f60.
-      # release v0.26.1 / run 201729; HUB ONLY; schema 1..125 unchanged (no migration; PostgreSQL >=14).
-      # Bundled Buses plugin (#1001, #1002, #1006, #1007, #1008): bus directory, live timeline, message inspector,
-      # lanes and whole-history search. RELAY_AGENT_COMMUNICATION/RELAY_AGENT_CONTROL_PLANE are 1, so startup adds an
-      # enabled `buses` row to plugin_states in each tenant (data, not schema); a restart never toggles it.
+      # Relay v0.26.2, source 116d8a94b9c41376bf075537eee5a9842cb78145.
+      # release v0.26.2 / run 202377; HUB ONLY; schema 1..125 unchanged (no migration; PostgreSQL >=14).
+      # Buses (relay #1009, on v0.26.1's bundled plugin): clearer delivery routes, threads open from the timeline,
+      # and a 12-hour default Timeline range (was 1 hour) where a workspace saved none. The bundled `buses` row and
+      # its artifact digest are unchanged; RELAY_AGENT_COMMUNICATION/RELAY_AGENT_CONTROL_PLANE stay 1, so startup
+      # still adds an enabled `buses` row where a tenant has none (data, not schema); a restart never toggles it.
       # Opening a Timeline requests an audited per-visit text grant for operators and administrators by default
       # (Settings > Plugins > Buses > Show message text on open); viewers stay metadata-only. Fleet unchanged.
       # End-event retention unchanged: no retention env is pinned, approved default 30 days.
       # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
-      # Rebuilt v0.26.1 worker images are unused and unsigned.
+      # Rebuilt v0.26.2 worker images were signed after publication but are not pinned; v0.26.0's stay.
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
       # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
@@ -655,7 +670,7 @@ spec:
       # The control plane is not signed.
       # Init 1, session-release-floor: refuses an image below the installed schema (below 122 once >= 118), so no
       # image-only rollback. Init 2, migrate: the pinned image's migrations and bootstrap, gated on the backup marker.
-      - image: registry.chifor.me/relay/control-plane@sha256:7fc4ceb6075437468ac988ee8855e8eaeb6d9588c29496b1fe3f740653cbe556
+      - image: registry.chifor.me/relay/control-plane@sha256:c56670619cb20c2ac4dbbe7a2d8d17b741b44a69e841c7bd7ccac60ec4761f2e
         workingDir: /app
         envFrom:
         - secretRef:
@@ -699,7 +714,7 @@ spec:
           limits:
             cpu: '1'
             memory: 512Mi
-      - image: registry.chifor.me/relay/control-plane@sha256:7fc4ceb6075437468ac988ee8855e8eaeb6d9588c29496b1fe3f740653cbe556
+      - image: registry.chifor.me/relay/control-plane@sha256:c56670619cb20c2ac4dbbe7a2d8d17b741b44a69e841c7bd7ccac60ec4761f2e
         workingDir: /app
         envFrom:
         - secretRef:
@@ -751,17 +766,18 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.26.1, source 748dbc6435435cefded0ef9ccd651c5d2f3a3f60.
-      # release v0.26.1 / run 201729; HUB ONLY; schema 1..125 unchanged (no migration; PostgreSQL >=14).
-      # Bundled Buses plugin (#1001, #1002, #1006, #1007, #1008): bus directory, live timeline, message inspector,
-      # lanes and whole-history search. RELAY_AGENT_COMMUNICATION/RELAY_AGENT_CONTROL_PLANE are 1, so startup adds an
-      # enabled `buses` row to plugin_states in each tenant (data, not schema); a restart never toggles it.
+      # Relay v0.26.2, source 116d8a94b9c41376bf075537eee5a9842cb78145.
+      # release v0.26.2 / run 202377; HUB ONLY; schema 1..125 unchanged (no migration; PostgreSQL >=14).
+      # Buses (relay #1009, on v0.26.1's bundled plugin): clearer delivery routes, threads open from the timeline,
+      # and a 12-hour default Timeline range (was 1 hour) where a workspace saved none. The bundled `buses` row and
+      # its artifact digest are unchanged; RELAY_AGENT_COMMUNICATION/RELAY_AGENT_CONTROL_PLANE stay 1, so startup
+      # still adds an enabled `buses` row where a tenant has none (data, not schema); a restart never toggles it.
       # Opening a Timeline requests an audited per-visit text grant for operators and administrators by default
       # (Settings > Plugins > Buses > Show message text on open); viewers stay metadata-only. Fleet unchanged.
       # End-event retention unchanged: no retention env is pinned, approved default 30 days.
       # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
-      # Rebuilt v0.26.1 worker images are unused and unsigned.
+      # Rebuilt v0.26.2 worker images were signed after publication but are not pinned; v0.26.0's stay.
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
       # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
@@ -771,7 +787,7 @@ spec:
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
       # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-20 20:34Z at v0.26.0 (relay #1000#issuecomment-191346); all four independently verified with the active key (cosign v2.6.5), not with standby: registry.chifor.me/relay/worker-runtime@sha256:26617ce7dba8112fb62909ef56b47052b6f3b3223f831edeee8ae8d240642b26, registry.chifor.me/relay/infrastructure-agent@sha256:9f181eae446139aae439e9503456bd2f79b1fe16962d46f5639533f5dcb232ba, registry.chifor.me/relay/egress-proxy@sha256:e888e0cf026d3e94e294bbe0ad99fea94a99b7bd08dba9b5631191a0dd8f1985, registry.chifor.me/relay/worker-runtime-pi@sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34; Acceptance part 1 PASS on worker-runtime-pi sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34, runsc on relay-worker-1, run 200142, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 7d666fafa299c397cd969dcd67de56978031a2fa4ee82cab085650d21a4a2d63 (operator, 2026-12-20 20:40Z, receipt relay #1000 comment 191555);
       # The control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:7fc4ceb6075437468ac988ee8855e8eaeb6d9588c29496b1fe3f740653cbe556
+      - image: registry.chifor.me/relay/control-plane@sha256:c56670619cb20c2ac4dbbe7a2d8d17b741b44a69e841c7bd7ccac60ec4761f2e
         workingDir: /app
         envFrom:
         - secretRef:
