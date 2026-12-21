@@ -916,10 +916,19 @@ stop/start for each.
     3. It starts the runner and clears the drain once it sees the runner active. It does not release the
        runner when:
        - the disk is still at or over 92% after the sweep;
-       - the disk cannot be read;
-       - the co-located runner's job made it skip the full prunes.
+       - the disk cannot be read, before or after the sweep;
+       - the co-located runner's job made it skip the full prunes;
+       - the sweep skipped the full prunes because the disk was under 80%, but it is at or over 80% again
+         by the end.
 
-       In each of these cases, the next tick sweeps again.
+       In each of these cases, the next tick sweeps again. A failed start is retried by later ticks, each
+       of which reads the disk first. At 92% or more, or with an unreadable disk, the runner is swept
+       held again instead of started.
+    - Until the unit reads `inactive` or `failed`, a tick prunes nothing, even when the job detector
+      reads idle or a gap appears.
+    - A heal or target sweep whose own stop catches a job (the unit is still `deactivating` when the
+      stop returns) hands that wait to the drain. `runner_held` goes back to 0, no start is queued
+      behind the stop, and the drain sweeps and starts the runner once the job ends.
 
     At most one drain runs per `gitea_runner_cleanup_hold_cooldown_sec` (1 h).
   - **Its state.** Read `drain_pending=`, `drain_since=`, `drain_restart=` (the runner was released and its

@@ -599,6 +599,18 @@ heal_start_runner() {
   systemctl start --no-block "$SERVICE" >/dev/null 2>&1 || log "heal: FAILED to queue a start of $SERVICE (runner_held stays set; the next tick retries)"
 }
 
+# A heal's or target sweep's stop that returns with the unit still deactivating caught a job that slipped
+# in after the idle read, and act_runner now drains it for up to the job timeout. That wait IS a drain, so
+# it is handed to the drain: no runner_held (whose alert pages at 30 min) for a runner that is only
+# finishing a job, no start queued behind the stop, and the held sweep and release follow the job's end
+# (CIRunnerDrainStuck if it never ends). Not while the drain is disabled (HOLD_PCT=0): the old release.
+hand_stop_to_drain() { # <who>
+  is_num "$HOLD_PCT" && [ "$HOLD_PCT" -gt 0 ] || return 1
+  state_set drain_pending 1 drain_since "$(date +%s)" drain_restart 0 runner_held 0 || return 1
+  heal_owned=0; trap - EXIT TERM INT
+  log "$1: $SERVICE is still finishing a job after the stop -> handed to the drain (swept and started when it ends)"
+}
+
 # Every non-trap exit of a heal: queue the start, give it a bounded chance to be seen, and release
 # runner_held as soon as it is (recover_runner). Whatever is still pending, the next tick covers.
 heal_release_runner() {
@@ -665,6 +677,7 @@ heal_dangling_record() {
         # The cooldown is KEPT here: a runner that does not stop would otherwise be drained (taken out
         # of the pool for up to the job timeout) on every tick.
         log "heal: $SERVICE is '${st:-unreadable}' after the stop -> NOT touching docker"
+        if [ "$st" = deactivating ] && hand_stop_to_drain heal; then return 1; fi
         heal_release_runner
         return 1 ;;
     esac
@@ -793,7 +806,12 @@ release_drain() { # <disk% after the held sweep> <points freed> <held prunes ran
     return 0
   fi
   # A disk already under HOLD_PCT when the runner stopped got no unwindowed prune ($3 = 0): released, not
-  # counted as a held sweep, but the cooldown still applies (the runner was out of the pool).
+  # counted as a held sweep, but the cooldown still applies (the runner was out of the pool). Only if it
+  # is still under HOLD_PCT now: the peer may have written meanwhile, and the next tick then forces them.
+  if [ "$3" != 1 ] && is_num "$HOLD_PCT" && [ "$1" -ge "$HOLD_PCT" ]; then
+    log "drain: disk ${1}% >= ${HOLD_PCT}% but the held prunes did not run -> $SERVICE stays stopped; the next tick sweeps it held"
+    return 0
+  fi
   if [ "$3" = 1 ]; then
     state_set drain_restart 1 drain_last "$(date +%s)" held_sweeps_total "$(( hs + 1 ))" held_sweep_freed "$2" \
       || log "drain: cannot persist the release to $HEAL_STATE"
@@ -991,7 +1009,15 @@ if [ "$(state_get drain_pending)" = 1 ]; then
     # Swept and released already: only the start is outstanding.
     case "$drain_st" in
       active) state_set drain_pending 0 drain_restart 0 || true ;;
-      inactive | failed) log "drain: $SERVICE is $drain_st after its release -> starting it again"; drain_start_runner ;;
+      inactive | failed)
+        # The disk may have refilled since the sweep (the co-located runner): read it before every retry.
+        pct_r="$(disk_pct)"
+        if is_num "$pct_r" && [ "$pct_r" -lt "$CRITICAL_PCT" ]; then
+          log "drain: $SERVICE is $drain_st after its release, disk ${pct_r}% -> starting it again"; drain_start_runner
+        else
+          log "drain: $SERVICE is $drain_st after its release, disk '${pct_r}' -> not started; swept held again"
+          state_set drain_restart 0 || true; held_sweep=1
+        fi ;;
       *) : ;;
     esac
   else
@@ -1002,12 +1028,18 @@ if [ "$(state_get drain_pending)" = 1 ]; then
         # keeps starting would be stopped again on every busy tick.
         log "drain: $SERVICE is $drain_st again (started by someone else) -> drain dropped"
         state_set drain_pending 0 drain_last "$(date +%s)" || true ;;
-      *) log "drain: $SERVICE is '${drain_st:-unreadable}' -> still draining its job" ;;
+      *)
+        # Only a confirmed stop allows a prune during a drain: a false idle read, or a gap seen while the
+        # unit still drains its job, must not prune beside that job.
+        log "drain: $SERVICE is '${drain_st:-unreadable}' -> still draining its job; nothing is pruned beside it"
+        write_beacon "busy_skip 1" "pressure_defer 0" "midjob_prune 0" "last_run_seconds $(date +%s)" \
+          "disk_used_percent $(disk_pct)"
+        exit 0 ;;
     esac
   fi
 fi
 
-before="$(disk_pct)"; is_num "$before" || before=0
+before="$(disk_pct)"; before_ok=1; is_num "$before" || { before=0; before_ok=0; }
 busy=0; any_job_running && busy=1 || true # `|| true`: keep the compound exit 0 (robust if `set -e` is ever added)
 
 # ---- busy gate: two failure modes to avoid AT ONCE --------------------------------------------
@@ -1055,13 +1087,7 @@ if [ "$busy" -eq 1 ]; then
   gap_t0=$(date +%s)
   if wait_for_gap; then busy=0; fi
   waited=$(( $(date +%s) - gap_t0 ))
-  # A draining runner's job ended during the wait: that gap is the stopped runner, so sweep it held.
-  if [ "$busy" -eq 0 ] && [ "$held_sweep" -eq 0 ] && [ "$(state_get drain_pending)" = 1 ] \
-     && [ "$(state_get drain_restart)" != 1 ]; then
-    case "$(systemctl is-active "$SERVICE" 2>/dev/null)" in
-      inactive | failed) held_sweep=1; log "drain: $SERVICE stopped during the gap wait -> held sweep, then release" ;;
-    esac
-  fi
+
   if [ "$busy" -eq 0 ]; then
     log "pressure sweep waited ${waited}s for the job gap -> sweeping race-free (disk ${before}%)"
   else
@@ -1522,7 +1548,9 @@ if [ "$midjob" -eq 0 ] && is_num "$TARGET_KEEP_H" && [ "$TARGET_KEEP_H" -gt 0 ] 
             st="$(systemctl is-active "$SERVICE" 2>/dev/null)"
             case "$st" in
               inactive | failed) : ;;
-              *) log "target sweep: $SERVICE is '${st:-unreadable}' after the stop -> nothing deleted"; held=0 ;;
+              *)
+                log "target sweep: $SERVICE is '${st:-unreadable}' after the stop -> nothing deleted"; held=0
+                [ "$st" = deactivating ] && hand_stop_to_drain "target sweep" || true ;;
             esac
           fi
           if [ "$held" -eq 1 ]; then
@@ -1544,8 +1572,9 @@ fi
 after="$(disk_pct)"; after_ok=1; is_num "$after" || { after=0; after_ok=0; }
 freed=$(( before - after )); [ "$freed" -lt 0 ] && freed=0
 if [ "$held_sweep" -eq 1 ]; then
-  if [ "$after_ok" -eq 0 ]; then
-    log "drain: the disk cannot be read after the held sweep -> $SERVICE stays stopped; the next tick reads it again"
+  if [ "$after_ok" -eq 0 ] || [ "$before_ok" -eq 0 ]; then
+    # Unreadable before the sweep, held_force could not be decided (it read 0): never released unswept.
+    log "drain: the disk could not be read around the held sweep -> $SERVICE stays stopped; the next tick reads it again"
   elif [ "$held_force" -eq 1 ] && [ "$destructive_skipped_busy" -eq 1 ]; then
     log "drain: the held sweep's unwindowed prunes were skipped (the co-located runner is busy) -> $SERVICE stays stopped; the next tick retries"
   else

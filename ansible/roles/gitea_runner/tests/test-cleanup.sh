@@ -1670,6 +1670,42 @@ check "W21: the held prunes were skipped (the peer started a job) -> not release
 dangle; MOCK_JOURNAL="$JRNL" MOCK_DU="$DU" MOCK_STOP_LEAVES=deactivating run_beacon 0 50
 check "W22: a heal whose stop leaves the runner draining restarts no dockerd and prunes nothing" \
   'calls_line "systemctl stop gitea-act-runner.service" && ! heal_ran && ! calls_line "docker image prune -af"'
+
+# Review of ailab#2601, round 2.
+wfresh; printf 'drain_pending=1\ndrain_since=%s\ndrain_restart=1\n' "$(date +%s)" > "$WSTATE"; echo inactive > "$WORK/runner.state"
+KEEP_RUNNER_STATE=1 MOCK_CACHE=10 wrun 0 95
+check "W23: a start retry finds the disk refilled to 95% -> not started, swept held again" \
+  '! calls_line "systemctl start --no-block gitea-act-runner.service" && calls_line "docker image prune -af" && [ "$(wkey drain_pending)" = 1 ]'
+wfresh; printf 'drain_pending=1\ndrain_since=%s\ndrain_restart=1\n' "$(date +%s)" > "$WSTATE"; echo inactive > "$WORK/runner.state"
+KEEP_RUNNER_STATE=1 MOCK_CACHE=10 wrun 0 x
+check "W23: a start retry cannot read the disk -> not started, drain kept" \
+  '! calls_line "systemctl start --no-block gitea-act-runner.service" && [ "$(wkey drain_pending)" = 1 ]'
+
+wfresh; printf 'drain_pending=1\ndrain_since=%s\n' "$(date +%s)" > "$WSTATE"; echo deactivating > "$WORK/runner.state"
+KEEP_RUNNER_STATE=1 DRAINSETTLE=1 MOCK_CACHE=46 wrun 0 90
+check "W24: still deactivating after the settle wait, the detector reads idle -> nothing pruned, deferred" \
+  '! grep -q prune "$CALLS" && [ "$(beacon_field busy_skip)" = 1 ] && [ "$(beacon_field pressure_defer)" = 0 ] && [ "$(wkey drain_pending)" = 1 ]'
+
+wfresh; printf 'drain_pending=1\ndrain_since=%s\n' "$(date +%s)" > "$WSTATE"; echo inactive > "$WORK/runner.state"
+KEEP_RUNNER_STATE=1 MOCK_CACHE=10 MOCK_PCT_AFTER=82 wrun 0 x
+check "W25: the disk cannot be read at the held sweep's start -> not released unswept, not counted" \
+  '! calls_line "systemctl start --no-block gitea-act-runner.service" && [ "$(wkey drain_pending)" = 1 ] && [ -z "$(wkey held_sweeps_total)" ] && [ -z "$(wkey drain_last)" ]'
+wfresh; printf 'drain_pending=1\ndrain_since=%s\n' "$(date +%s)" > "$WSTATE"; echo inactive > "$WORK/runner.state"
+KEEP_RUNNER_STATE=1 MOCK_CACHE=10 MOCK_PCT_AFTER=88 wrun 0 70
+check "W26: under HOLD_PCT at the start but at 88% after (the peer wrote) -> not released without the full prunes" \
+  '! calls_line "systemctl start --no-block gitea-act-runner.service" && [ "$(wkey drain_pending)" = 1 ] && [ -z "$(wkey drain_last)" ]'
+
+# A heal whose stop catches a job hands the wait to the drain: no runner_held for a runner that is only
+# finishing a job (its alert pages at 30 min), no queued start, and the drain sweeps it when the job ends.
+dangle; MOCK_JOURNAL="$JRNL" MOCK_DU="$DU" MOCK_STOP_LEAVES=deactivating HOLDPCT=85 run_beacon 0 50
+check "W27: a heal's stop catches a job -> handed to the drain: runner_held=0, drain_pending=1, no start queued" \
+  '[ "$(state_val runner_held)" = 0 ] && [ "$(state_val drain_pending)" = 1 ] && is_num_t "$(state_val drain_since)" && ! calls_line "systemctl start --no-block gitea-act-runner.service" && ! heal_ran'
+KEEP_RUNNER_STATE=1 MOCK_JOURNAL="$JRNL" MOCK_DU="$DU" DRAINSETTLE=1 HOLDPCT=85 run_beacon 0 50
+check "W27: ...the next tick, still deactivating -> nothing pruned, no heal" '! grep -q prune "$CALLS" && ! heal_ran'
+echo inactive > "$WORK/runner.state"
+KEEP_RUNNER_STATE=1 MOCK_JOURNAL="$JRNL" MOCK_DU="$DU" MOCK_CACHE=10 HOLDPCT=85 run_beacon 0 50
+check "W27: ...the job ended -> released and started" \
+  'calls_line "systemctl start --no-block gitea-act-runner.service" && [ "$(state_val drain_pending)" = 0 ]'
 unset WSTATE
 
 echo
