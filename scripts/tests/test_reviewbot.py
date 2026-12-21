@@ -5073,10 +5073,10 @@ class ReviewerModeTest(unittest.TestCase):
         for host in ("reviewer-1", "reviewer-2"):
             values = reviewer_vars(host)
             self.assertIs(CHECKED_IN_OPENBAO[host], values["pr_reviewer_packaged_secrets_from_openbao"])
-            self.assertEqual("20f83fb33ec6920bc16cb22918d576ab1e1dfa895d3a280f44b175f2e7da4867",
+            self.assertEqual("65e4bfe8cfcf2608e6fe4105bf65b3be2a831020b04758351ac8efe511cff38b",
                              values["pr_reviewer_wheel_sha256"])
-            self.assertEqual("https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.1/"
-                             "reviewer-0.3.1-py3-none-any.whl", values["pr_reviewer_wheel_url"])
+            self.assertEqual("https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.2/"
+                             "reviewer-0.3.2-py3-none-any.whl", values["pr_reviewer_wheel_url"])
             self.values.update(values, inventory_hostname=host, pr_reviewer_mode="staged")
             # Staged checks no credential file up front; only a cache miss makes the helper read the PAT.
             self.assertFalse(self.matches(stat["when"]))
@@ -6144,9 +6144,9 @@ class ReviewerModeTest(unittest.TestCase):
             self.values.update(reviewer_vars(host))
             self.values["pr_reviewer_venv"] = self.render(self.values["pr_reviewer_venv"])
             self.values["pr_reviewer_credential_files"]["gitea_pat"] = "/run/test/pat"
-            name = "reviewer-0.3.1-py3-none-any.whl"
-            url = "https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.1/" + name
-            digest = "20f83fb33ec6920bc16cb22918d576ab1e1dfa895d3a280f44b175f2e7da4867"
+            name = "reviewer-0.3.2-py3-none-any.whl"
+            url = "https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.2/" + name
+            digest = "65e4bfe8cfcf2608e6fe4105bf65b3be2a831020b04758351ac8efe511cff38b"
             argv = [self.render(a) for a in fetch["ansible.builtin.command"]["argv"]]
             self.assertEqual(["/usr/bin/python3", "-I", install["ansible.builtin.copy"]["dest"],
                               "/run/test/pat", url, digest, f"/opt/reviewer/{digest}/{name}"], argv)

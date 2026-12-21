@@ -2,7 +2,8 @@
 # the freeze; lands on main only at owner release (runbook "Window conditions (DECISION E)", G).
 # Until the CUT inventory is on main, main still says `staged`: the scheduled fleet converge MUST stay suspended
 # (verified on both hosts) and nothing else may apply main to the reviewer hosts, or a converge from main would
-# revert both hosts to staged mid-window. The wheel is pre-seeded and verified on both hosts (no cold-cache download).
+# revert both hosts to staged mid-window. The pinned wheel below is fetched by the host helper with the bot's PAT (both bots can read
+# cchifor/reviewer since 2026-12-20); a pre-seeded, verified copy is the fallback (runbook "Download status").
 pr_reviewer_mode: packaged
 pr_reviewer_reserved_repos: []
 # Polling intake (ailab #2516): no ingress or org hook; sweep interval = pr_reviewer_packaged_reconcile_s.
@@ -25,8 +26,8 @@ pr_reviewer_review_approve: true
 pr_reviewer_max_diff_bytes: 800000
 
 # One reviewed release for both personas. Only staged and packaged consume it.
-pr_reviewer_wheel_url: https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.1/reviewer-0.3.1-py3-none-any.whl
-pr_reviewer_wheel_sha256: 20f83fb33ec6920bc16cb22918d576ab1e1dfa895d3a280f44b175f2e7da4867
+pr_reviewer_wheel_url: https://git.chifor.me/cchifor/reviewer/releases/download/v0.3.2/reviewer-0.3.2-py3-none-any.whl
+pr_reviewer_wheel_sha256: 65e4bfe8cfcf2608e6fe4105bf65b3be2a831020b04758351ac8efe511cff38b
 
 # Legacy rollback only. Packaged Forge multipart review is set in policy.json.
 pr_reviewer_chunk_review_repos:
