@@ -146,19 +146,45 @@ class RulesLintScriptRunsPromtoolOverEveryRulesFile(unittest.TestCase):
         self.assertIn("rules found", code)
         self.assertIn("rules across", code)
 
-    def test_ci_runs_the_script_fail_closed_on_every_push(self) -> None:
+    def test_ci_runs_the_script_fail_closed_on_pr_and_main_push(self) -> None:
         """Until manifest-lint.sh (C-P0-05) is on main the gate has its own workflow, in the idiom
-        of broker-inventory.yaml: one job, no needs/if/continue-on-error, a timeout, push+PR."""
+        of broker-inventory.yaml: one job, no needs/if/continue-on-error, a timeout, push to main + PR."""
         self.assertTrue(RULES_LINT_WORKFLOW.is_file(), f"{RULES_LINT_WORKFLOW} missing")
         text = RULES_LINT_WORKFLOW.read_text(encoding="utf-8")
         code = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
         self.assertIn("bash scripts/rules-lint.sh", code)
         self.assertIn("timeout-minutes:", code)
-        self.assertRegex(code, r"(?m)^on:\n(?:  .*\n)*  push:")
-        self.assertRegex(code, r"(?m)^  pull_request:")
+        assert_pr_and_main_push_triggers(self, code)
         self.assertEqual(len(re.findall(r"(?m)^  [A-Za-z0-9_-]+:\s*$", code.split("jobs:", 1)[1])), 1, "one job")
         for forbidden in ("needs:", "if:", "continue-on-error", "|| true", "matrix:"):
             self.assertNotIn(forbidden, code, forbidden)
+
+
+def assert_pr_and_main_push_triggers(case: unittest.TestCase, code: str) -> None:
+    """`push` is filtered to main, and `pull_request` has NO nested filter: the PR run is the only pre-merge signal
+    since 2026-12-21, so a `branches:`/`paths:` under it would silently drop the check from some PRs."""
+    case.assertRegex(code, r"(?m)^on:\n(?:  .*\n)*  push:\n    branches: \[main\]\n")
+    case.assertRegex(code, r"(?m)^  pull_request:[ \t]*\n(?! {4})", "pull_request must have no nested filter")
+
+
+class WorkflowTriggers(unittest.TestCase):
+    """The three script workflows that dropped branch pushes on 2026-12-21 keep the same trigger shape."""
+
+    def test_each_workflow_runs_on_every_pr_and_on_main_pushes(self) -> None:
+        for name in ("script-tests.yaml", "manifests.yaml", "rules-lint.yaml"):
+            with self.subTest(workflow=name):
+                path = RULES_LINT_WORKFLOW.parent / name
+                self.assertTrue(path.is_file(), f"{path} missing")
+                text = path.read_text(encoding="utf-8")
+                code = "\n".join(ln for ln in text.splitlines() if not ln.lstrip().startswith("#"))
+                assert_pr_and_main_push_triggers(self, code)
+
+    def test_the_trigger_check_rejects_a_filtered_pull_request(self) -> None:
+        bad = "on:\n  push:\n    branches: [main]\n  pull_request:\n    branches: [main]\n\njobs:\n"
+        with self.assertRaises(AssertionError):
+            assert_pr_and_main_push_triggers(self, bad)
+        good = "on:\n  push:\n    branches: [main]\n  pull_request:\n\npermissions:\n"
+        assert_pr_and_main_push_triggers(self, good)
 
 
 if __name__ == "__main__":

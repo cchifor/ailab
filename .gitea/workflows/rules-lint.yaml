@@ -22,13 +22,13 @@
 name: rules-lint
 
 on:
-  # Push on every branch as well as pull_request, for the same reason broker-inventory.yaml does:
-  # the feature-branch push is the event this forge demonstrably serves, so it gives a pre-merge
-  # signal even when the pull_request run never starts. pull_request on a self-hosted runner
+  # Push on main only, plus every pull_request (owner decision 2026-12-21; see script-tests.yaml: a
+  # feature-branch push repeated the PR run of the same commit). pull_request on a self-hosted runner
   # executes the PR head's own scripts on the runner host, acceptable here because the forge is
   # closed (registration disabled, sign-in required to view; see manifests.yaml on C-P0-05 for the
   # live verification) — every account that can open a PR is an operator-provisioned one.
   push:
+    branches: [main]
   pull_request:
 
 permissions:

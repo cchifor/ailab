@@ -16,7 +16,10 @@
 name: manifests
 
 on:
+  # Push on main only (owner decision 2026-12-21; see script-tests.yaml: a feature-branch push repeated
+  # the PR run of the same commit).
   push:
+    branches: [main]
   # pull_request on a self-hosted runner executes the PR head's own code (scripts/manifest-lint.sh,
   # `docker run` over its manifests) on the runner host. That is acceptable HERE because this forge
   # is closed: git.chifor.me runs with DISABLE_REGISTRATION=true, ENABLE_OPENID_SIGNUP=false and

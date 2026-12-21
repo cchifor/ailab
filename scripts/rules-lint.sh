@@ -34,7 +34,7 @@
 # expressions against synthetic series and asserts which alerts fire. Optional by design — a
 # rules file with no fixture is still checked, just not exercised.
 #
-# CI: .gitea/workflows/rules-lint.yaml runs this on every push and PR (one job, fail closed) until
+# CI: .gitea/workflows/rules-lint.yaml runs this on every PR and every push to main (one job, fail closed) until
 # manifest-lint.sh lands on main (C-P0-05, ailab#464); the intended hook there is one line,
 # `bash scripts/rules-lint.sh`, after its kubeconform step, at which point that workflow folds
 # into manifests.yaml.

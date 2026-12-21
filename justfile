@@ -239,7 +239,7 @@ af-verify-hashes:
 # Fail-closed `kustomize build` + `kubeconform -strict` over every Flux Kustomization path this
 # checkout can build (kubernetes/apps/clusters/ai, excluding the two Kustomizations sourced from a
 # different repo — see scripts/manifest-paths.py). Needs docker. This is what
-# .gitea/workflows/manifests.yaml runs on every push/PR.
+# .gitea/workflows/manifests.yaml runs on every PR and every push to main.
 manifest-lint:
     bash scripts/manifest-lint.sh
 
