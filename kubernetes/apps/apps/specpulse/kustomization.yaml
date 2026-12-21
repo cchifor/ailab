@@ -292,10 +292,14 @@ images:
   # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
   # Combined and strict verification (#160). Migration 0032 records the workspace
   # default in a new table. Repository v4 refreshes derived Quality results offline.
-  # Rollback after idle queues and backup space checks: restore only the #158 digest.
-  # Keep the 35Gi PVC, new table and earlier publications. The old worker recalculates
-  # v3 and supports equal weighting. Avoid history clearing until the next upgrade.
-  # sha256:de762dcc9612ca3418e18a43190a1f469d72720b7031f348780e499bce450712 (main 5c92f028, publish run 202051)
+  # Rehearsed both published digests on a synthetic workspace with equal weighting.
+  # After backup, migration and v4 refresh, #158 served health and login (200) on 0032
+  # and recalculated v3. Re-upgrade refreshed v4 and retained settings and results.
+  # For rollback check idle queues and backup space. Restore only the digest below.
+  # Keep the 35Gi PVC, new table and prior publications. On #158, history clear refuses
+  # to proceed because quality_defaults is unclassified. Use #160 for that operation.
+  # Rollback digest for #158 (main 5c92f028, publish run 202051, schema 0031)
+  # sha256:de762dcc9612ca3418e18a43190a1f469d72720b7031f348780e499bce450712
   #
   # Per-analysis Quality (#158). Migration 0031 only adds receipt and polling tables and an index.
   # Existing tables and columns are unchanged. The #155 server started on a synthetic 0031 database,
