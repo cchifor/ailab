@@ -290,9 +290,11 @@ images:
   # Current deployment and rollback
   # Recreate stops any active run. Check the run lease and queued requests before rollout.
   # The scheduler reads its schedule from the database. To switch to classic pages, remove SPECPULSE_UI below.
-  # Per-analysis Quality (#158). Migration 0031 adds receipt and polling tables.
-  # Rollback after checking free space and idle queues: restore only the #155 digest below.
-  # Keep the 35Gi PVC. The old worker refreshes the previous profile and ignores the new tables.
+  # Per-analysis Quality (#158). Migration 0031 only adds receipt and polling tables and an index.
+  # Existing tables and columns are unchanged. The #155 server started on a synthetic 0031 database,
+  # passed health and login checks and refreshed the old Quality profile in the rollback rehearsal.
+  # Before rollback verify space for the startup backup and wait for the run lease and queues to clear.
+  # Restore only the #155 digest below. Keep the 35Gi PVC and the extra tables.
   # Avoid history clearing on the older image. Preserve snapshots for re-upgrade.
   # sha256:16e7e3c084fd3a9c42321992655a01599fd9b3a7a2c197763afb119c91abfcd7 (main 1abd7ac5, publish run 200209)
   #
