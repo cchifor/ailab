@@ -19,8 +19,12 @@
 #   6. checks the copies with `rclone cryptcheck --one-way`, restricted to that pair, and only then writes the pair's
 #      `<ciphertext>.verified` marker off-site. A pair counts as done ONLY while that marker AND both of its files are
 #      there, never by its names alone: a copy whose check failed is checked again by the retry and by every later run
-#      until it passes, and a file lost off-site after its pair was verified is copied and checked again (the marker
-#      already there is kept: --immutable never rewrites it).
+#      until it passes. A file lost off-site after its pair was verified is a REPAIR: the kept marker must attest the
+#      bucket's verified bytes (else FAIL, nothing copied); a `<ciphertext>.repair-<UTC>-<hex>` marker is written
+#      before the copy and closed by `<ciphertext>.repaired-<same>` only after the cryptcheck passes, and an open one
+#      keeps the pair from being skipped, so a failed repair is checked again by every run. The kept `.verified` is
+#      never rewritten (--immutable). A repair logs `WARN lost off-site after verification` and is counted; a marker
+#      whose files are gone off-site and whose pair left the bucket is logged LOST and counted (nothing can repair it).
 # It FAILS when: no complete pair is newer than 24h (at 01:00Z: tonight's is missing); the newest ciphertext still has
 # no sidecar after the 30-minute grace period; a pair from the last 24h mismatches its sidecar; a listing, download,
 # copy or check fails. What only the gateway admin key could remove is counted and logged, never copied, and does
@@ -141,12 +145,21 @@ spec:
                   rclone lsf "$DST" --files-only -R --format p > /tmp/dst.raw || pre=$?
                   if [ "$pre" -eq 3 ]; then : > /tmp/dst.raw; elif [ "$pre" -ne 0 ]; then echo "FATAL: cannot list $DST"; exit 1; fi
                   LC_ALL=C sort /tmp/dst.raw > /tmp/dst.list
+                  # A pair's repairs not yet closed by a passed check (its .repair-<id> without its .repaired-<id>).
+                  pending() { for r in $(grep -F "$1.repair-" /tmp/dst.list || true); do
+                    grep -qxF "$1.repaired-${r#"$1".repair-}" /tmp/dst.list || printf '%s\n' "$r"; done; }
+                  whole() { grep -qxF "$1" /tmp/dst.list && grep -qxF "$1.sha256" /tmp/dst.list; }
+                  # A marker whose files are gone off-site and whose pair is no longer in the bucket: nothing can repair it.
+                  lost=0
+                  for m in $(grep -E "$RE[.]verified\$" /tmp/dst.list || true); do
+                    c="${m%.verified}"
+                    whole "$c" || grep -qxF "$c" /tmp/pairs.list || { lost=$((lost + 1)); echo "LOST off-site after verification, gone from the bucket: $c"; }
+                  done
                   FLAGS="--immutable --transfers 2 --checkers 4 --tpslimit 4 --drive-stop-on-upload-limit --drive-use-trash=false --retries 3 --low-level-retries 10 --stats-one-line -v"
-                  new=0; ok=0
+                  new=0; ok=0; repaired=0
                   for c in $(cat /tmp/pairs.list); do
-                    if grep -qxF "$c" /tmp/dst.list && grep -qxF "$c.sha256" /tmp/dst.list && grep -qxF "$c.verified" /tmp/dst.list; then
-                      continue
-                    fi
+                    if whole "$c" && grep -qxF "$c.verified" /tmp/dst.list && [ -z "$(pending "$c")" ]; then continue; fi
+                    R=""
                     new=$((new + 1))
                     rm -rf "$V"; mkdir "$V"
                     # 3. Download the pair.
@@ -167,6 +180,21 @@ spec:
                       fi
                       continue
                     fi
+                    # 4b. Verified before, so a repair: the kept marker must attest these very bytes; then a repair marker, before
+                    #     any copy, which only a passed check closes.
+                    if grep -qxF "$c.verified" /tmp/dst.list; then
+                      rclone cat "$DST/$c.verified" > /tmp/marker || { echo "FAIL marker read $c"; rc=1; continue; }
+                      grep -qF "ciphertext sha256 $got," /tmp/marker ||
+                        { echo "FAIL marker hash mismatch $c: its marker attests other bytes; nothing copied"; rc=1; continue; }
+                      missing=""; for f in "$c" "$c.sha256"; do grep -qxF "$f" /tmp/dst.list || missing="$missing $f"; done
+                      if [ -n "$missing" ]; then
+                        repaired=$((repaired + 1)); echo "WARN lost off-site after verification:$missing"
+                        R="$c.repair-$(ts "$NOW")-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+                        printf 'repair %s: lost%s\n' "$(ts "$NOW")" "$missing" > "$V/repair"
+                        # shellcheck disable=SC2086
+                        rclone copyto "$V/repair" "$DST/$R" $FLAGS || { echo "FAIL repair marker $c"; rc=1; continue; }
+                      fi
+                    fi
                     # 5. Exactly the verified local files, the ciphertext first, never replacing anything off-site (a file
                     #    already there from an earlier attempt is left as it is, and checked below).
                     # shellcheck disable=SC2086
@@ -175,7 +203,12 @@ spec:
                     # 6. The copies, through the crypt layer, against the verified local bytes; then, and only then, the marker.
                     printf '%s\n%s\n' "$c" "$c.sha256" > /tmp/pair.lst
                     rclone cryptcheck "$V" "$DST" --one-way --files-from /tmp/pair.lst || { echo "FAIL cryptcheck $c"; rc=1; continue; }
-                    if grep -qxF "$c.verified" /tmp/dst.list; then # verified before, a file of it lost since: copied again
+                    if grep -qxF "$c.verified" /tmp/dst.list; then # a repair: close each open one of the pair, this run's too
+                      for r in $(pending "$c") $R; do
+                        printf 'repaired %s: cryptcheck OK\n' "$(ts "$NOW")" > "$V/repaired"
+                        # shellcheck disable=SC2086
+                        rclone copyto "$V/repaired" "$DST/$c.repaired-${r#"$c".repair-}" $FLAGS || { echo "FAIL repair close $c"; rc=1; continue 2; }
+                      done
                       ok=$((ok + 1)); echo "copied again and checked: $c (its marker kept), ciphertext sha256 $got"; continue
                     fi
                     printf 'verified %s: ciphertext sha256 %s, cryptcheck OK\n' "$(ts "$NOW")" "$got" > "$V/$c.verified"
@@ -185,7 +218,7 @@ spec:
                     echo "verified and copied: $c (ciphertext sha256 $got)"
                   done
                   rm -rf "$V"
-                  echo "=== $new new, $ok verified and copied; orphans $orphans (left in place: only the admin key deletes); foreign $foreign; future $future; older mismatches $oldbad ==="
+                  echo "=== $new new, $ok verified and copied; repaired $repaired; lost $lost; orphans $orphans (left in place: only the admin key deletes); foreign $foreign; future $future; older mismatches $oldbad ==="
                   if [ "$rc" -eq 0 ]; then echo "RESULT: OK"; else echo "RESULT: FAIL"; fi
                   exit "$rc"
               env:
