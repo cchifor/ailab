@@ -386,6 +386,23 @@ with the sidecar, and take a new snapshot by hand (below) rather than trusting t
 remove that ciphertext and sidecar from `gdrive-crypt:openbao-snapshots` with the `rclone-offsite-config` remote (the
 bucket copy is intact and verified), and the next run copies and checks the pair again.
 
+**A pair lost off-site after its verification.** While its pair is still in the bucket, a file missing off-site is a
+repair: the log says `WARN lost off-site after verification`, and the run copies only what is missing under a
+`<ciphertext>.repair-<id>` marker, cryptchecks the pair and closes the marker with `.repaired-<id>`. The summary
+counts it as `repaired` only then; a repair whose check failed is checked again by every run. A verified pair the
+bucket cannot repair is `LOST`: its files are gone off-site (or its repair is still open) and its pair left the
+bucket, or, older than 24h, its bucket pair no longer matches its sidecar or its kept `.verified` attests other bytes.
+Only the admin key could undo any of these, so a loss signals ONCE, never nightly and never silently: the first Job
+that finds it writes `<ciphertext>.lost-<id>` next to the pair in `gdrive-crypt:openbao-snapshots` and fails, its
+retry too, so `OpenBaoSnapshotVerifyFailed` fires. The marker is off-site because the reader key cannot write the
+bucket. Read it (`rclone cat` through the `rclone-offsite-config` remote): what was found, with the bucket's, the
+sidecar's and the kept marker's hashes, and the Job that signalled it. Every later Job logs `LOST (acknowledged)`,
+counts it in the summary (`lost N (acknowledged M)`) and passes, so a non-zero count stays visible in every log. A
+lost pair is a lost restore point, not a lost vault, while newer verified pairs exist; if it was the newest, take a
+snapshot by hand (below). To bring it back, put the pair's original bytes into the bucket with the admin key: the
+next run repairs it, writes `<ciphertext>.restored-<id>`, and the loss is closed, so a later loss of the same pair
+signals again. Nothing deletes a marker.
+
 A run by hand, e.g. right after a risky write, then its verification. Name each with digits only, so the Failed
 alerts read them:
 ```sh

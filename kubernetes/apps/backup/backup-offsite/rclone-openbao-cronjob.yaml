@@ -23,16 +23,22 @@
 #      bucket's verified bytes (else nothing is copied, and a pair of the last 24h FAILs); a `<ciphertext>.repair-<UTC>-<hex>` marker is written
 #      before the copy and closed by `<ciphertext>.repaired-<same>` only after the cryptcheck passes, and an open one
 #      keeps the pair from being skipped, so a failed repair is checked again by every run. The kept `.verified` is
-#      never rewritten (--immutable). A repair logs `WARN lost off-site after verification` and is counted; a marker
-#      whose files are gone off-site (or whose repair is still open) and whose pair left the bucket is logged LOST and
-#      counted, as is a verified pair older than 24h whose repair the bucket cannot back (a pair mismatching its
-#      sidecar, or a kept marker attesting other bytes): only the admin key could undo either, so neither fails the run.
+#      never rewritten (--immutable). A repair logs `WARN lost off-site after verification` when it is found, and is
+#      counted as `repaired` only when its check passes and closes it.
+#   7. LOST: a verified pair the bucket cannot repair: its files are gone off-site (or its repair is still open) and its
+#      pair left the bucket, or, older than 24h, its bucket pair mismatches its sidecar or its kept marker attests other
+#      bytes. Only the admin key could undo it. It signals ONCE: the first Job to find it writes `<ciphertext>.lost-<id>`
+#      off-site (what it found, the hashes, the Job's name) and fails, retry included, so OpenBaoSnapshotVerifyFailed
+#      fires; every later Job logs `LOST (acknowledged)`, counts it and passes. The marker is off-site because the
+#      reader key cannot write the bucket. A repair that closes the pair closes it too (`<ciphertext>.restored-<same>`),
+#      so a later loss of the same pair is new and signals again.
 # It FAILS when: no complete pair is newer than 24h (at 01:00Z: tonight's is missing); the newest ciphertext still has
-# no sidecar after the 30-minute grace period; a pair from the last 24h mismatches its sidecar; a listing, download,
-# copy or check fails. What only the gateway admin key could remove is counted and logged, never copied, and does
-# not fail it, or it would stay red until an admin acts: older orphans (a ciphertext without a sidecar past the grace
-# period, a sidecar without a ciphertext), older mismatched pairs, foreign names, and names stamped more than an hour
-# in the future (they must not stand in for tonight's pair). Nothing here deletes, at either end.
+# no sidecar after the 30-minute grace period; a pair from the last 24h mismatches its sidecar; a pair is newly LOST;
+# a listing, download, copy or check fails. What only the gateway admin key could remove is counted and logged, never
+# copied, and does not fail it, or it would stay red until an admin acts: older orphans (a ciphertext without a
+# sidecar past the grace period, a sidecar without a ciphertext), older mismatched pairs never verified, acknowledged
+# losses, foreign names, and names stamped more than an hour in the future (they must not stand in for tonight's
+# pair). Nothing here deletes, at either end.
 # OpenBaoSnapshotVerifyFailed (the last run failed) and OpenBaoSnapshotUnverified (no success in 26h, or never) watch
 # it (backup-rules.yaml). Since the run fails without tonight's verified pair, its last success is the verified stamp.
 # scripts/tests/test_openbao_raft_snapshot.py runs this script against local stand-ins and a real crypt remote
@@ -82,6 +88,7 @@ spec:
                   NOW="${OB_NOW:-$(date -u +%s)}"
                   MAX_AGE="${OB_MAX_AGE:-86400}" # the newest complete pair is at most a day old: at 01:00Z, tonight's
                   GRACE="${OB_GRACE:-1800}"      # how long a ciphertext may wait for its sidecar (an upload takes minutes)
+                  JOB="${OB_JOB:-}"              # this Job's name (both attempts share it): a LOST pair signals once per Job
                   V=/tmp/verify
                   if [ -f /config/rclone.conf ]; then cp /config/rclone.conf /tmp/rclone.conf; else : > /tmp/rclone.conf; fi
                   # The source key comes from the mounted Secret FILES (never environment variables), into the memory-backed config.
@@ -147,21 +154,52 @@ spec:
                   rclone lsf "$DST" --files-only -R --format p > /tmp/dst.raw || pre=$?
                   if [ "$pre" -eq 3 ]; then : > /tmp/dst.raw; elif [ "$pre" -ne 0 ]; then echo "FATAL: cannot list $DST"; exit 1; fi
                   LC_ALL=C sort /tmp/dst.raw > /tmp/dst.list
-                  # A pair's repairs not yet closed by a passed check (its .repair-<id> without its .repaired-<id>).
-                  pending() { for r in $(grep -F "$1.repair-" /tmp/dst.list || true); do
-                    grep -qxF "$1.repaired-${r#"$1".repair-}" /tmp/dst.list || printf '%s\n' "$r"; done; }
+                  # A pair's markers still open: <kind>-<id> without its <closer>-<id>. A repair is closed by a passed check
+                  # (.repair-/.repaired-), a loss by the repair that closes the pair again (.lost-/.restored-).
+                  open_m() { for r in $(grep -F "$1.$2-" /tmp/dst.list || true); do
+                    grep -qxF "$1.$3-${r#"$1.$2-"}" /tmp/dst.list || printf '%s\n' "$r"; done; }
+                  pending() { open_m "$1" repair repaired; }
+                  losses() { open_m "$1" lost restored; }
                   whole() { grep -qxF "$1" /tmp/dst.list && grep -qxF "$1.sha256" /tmp/dst.list; }
-                  # A marker whose files are gone off-site and whose pair is no longer in the bucket: nothing can repair it.
-                  lost=0
+                  FLAGS="--immutable --transfers 2 --checkers 4 --tpslimit 4 --drive-stop-on-upload-limit --drive-use-trash=false --retries 3 --low-level-retries 10 --stats-one-line -v"
+                  # LOST: a verified pair that the bucket cannot repair. ONE signal per loss, never a nightly failure and never
+                  # silently absorbed: the first Job that finds it writes <ciphertext>.lost-<id> off-site (what it found, the
+                  # hashes, its Job) and fails, its retry too, so OpenBaoSnapshotVerifyFailed fires once; a later Job finds that
+                  # marker open, logs LOST (acknowledged), counts it and passes. Off-site, because the reader key cannot write
+                  # the bucket. Only the repair that closes the pair again closes it (.restored-<id>), so a later loss signals.
+                  lost=0; acked=0
+                  lostpair() { # $1 the pair, $2 what was found
+                    lost=$((lost + 1))
+                    for l in $(losses "$1"); do
+                      rclone cat "$DST/$l" > /tmp/lost.old || { echo "FAIL lost marker read $1"; rc=1; return 0; }
+                      by="$(sed -n 's/^job //p' /tmp/lost.old)"
+                      if [ -n "$JOB" ] && [ -n "$by" ] && [ "$by" != "$JOB" ]; then
+                        acked=$((acked + 1)); echo "LOST (acknowledged): $1: $2 (signalled by $by in $l)"; return 0
+                      fi
+                    done
+                    if [ -n "$(losses "$1")" ]; then # signalled by this Job's first attempt, or this run cannot tell
+                      echo "FAIL LOST off-site after verification: $1: $2 (signalled in $l by ${by:-an unnamed Job}; this run is ${JOB:-unnamed}: not acknowledged)"; rc=1; return 0
+                    fi
+                    rclone cat "$DST/$1.verified" > /tmp/kept || { echo "FAIL marker read $1"; rc=1; return 0; }
+                    L="$1.lost-$(ts "$NOW")-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
+                    { printf 'lost %s: %s\n' "$(ts "$NOW")" "$2"; printf 'job %s\n' "${JOB:-unknown}"; printf 'kept marker: '; head -n 1 /tmp/kept; } > /tmp/lost.new
+                    # shellcheck disable=SC2086
+                    rclone copyto /tmp/lost.new "$DST/$L" $FLAGS || { echo "FAIL lost marker $1"; rc=1; return 0; }
+                    echo "FAIL LOST off-site after verification: $1: $2 (signalled once: $L; later Jobs count it as acknowledged)"; rc=1
+                  }
+                  # A marker whose files are gone off-site (or whose repair or loss is still open) and whose pair is no longer
+                  # in the bucket: nothing can repair it.
                   for m in $(grep -E "$RE[.]verified\$" /tmp/dst.list || true); do
                     c="${m%.verified}"
-                    if whole "$c" && [ -z "$(pending "$c")" ]; then continue; fi # an open repair is not verified either
-                    grep -qxF "$c" /tmp/pairs.list || { lost=$((lost + 1)); echo "LOST off-site after verification, gone from the bucket: $c"; }
+                    if whole "$c" && [ -z "$(pending "$c")" ] && [ -z "$(losses "$c")" ]; then continue; fi
+                    grep -qxF "$c" /tmp/pairs.list && continue # in the bucket: the repair below
+                    miss=""; for f in "$c" "$c.sha256"; do grep -qxF "$f" /tmp/dst.list || miss="$miss $f"; done
+                    open=""; for r in $(pending "$c"); do open="$open $r"; done
+                    lostpair "$c" "gone from the bucket; off-site it lacks${miss:- nothing}${open:+; open repair$open}"
                   done
-                  FLAGS="--immutable --transfers 2 --checkers 4 --tpslimit 4 --drive-stop-on-upload-limit --drive-use-trash=false --retries 3 --low-level-retries 10 --stats-one-line -v"
                   new=0; ok=0; repaired=0
                   for c in $(cat /tmp/pairs.list); do
-                    if whole "$c" && grep -qxF "$c.verified" /tmp/dst.list && [ -z "$(pending "$c")" ]; then continue; fi
+                    if whole "$c" && grep -qxF "$c.verified" /tmp/dst.list && [ -z "$(pending "$c")" ] && [ -z "$(losses "$c")" ]; then continue; fi
                     R=""
                     new=$((new + 1))
                     rm -rf "$V"; mkdir "$V"
@@ -177,7 +215,7 @@ spec:
                     got="$(sha256sum "$V/$c" | cut -d' ' -f1)"
                     if [ -z "$want" ] || [ "$got" != "$want" ]; then
                       if before "$(stamp "$c")" "$NEWER" && grep -qxF "$c.verified" /tmp/dst.list; then
-                        lost=$((lost + 1)); echo "LOST off-site after verification, its bucket pair mismatches its sidecar: $c (older than $NEWER: logged, not failed)"
+                        lostpair "$c" "its bucket pair mismatches its sidecar: ciphertext sha256 $got, sidecar ${want:-unreadable}"
                       elif before "$(stamp "$c")" "$NEWER"; then
                         oldbad=$((oldbad + 1)); echo "MISMATCH $c (older than $NEWER: logged, not failed; left in place: only the admin key deletes)"
                       else
@@ -190,8 +228,8 @@ spec:
                     if grep -qxF "$c.verified" /tmp/dst.list; then
                       rclone cat "$DST/$c.verified" > /tmp/marker || { echo "FAIL marker read $c"; rc=1; continue; }
                       if ! grep -qF "ciphertext sha256 $got," /tmp/marker; then
-                        if before "$(stamp "$c")" "$NEWER"; then # only the admin key could undo it: logged, not failed nightly
-                          lost=$((lost + 1)); echo "LOST off-site after verification, its marker attests other bytes: $c (older than $NEWER: logged, not failed; nothing copied)"
+                        if before "$(stamp "$c")" "$NEWER"; then # only the admin key could undo it: one signal, not a nightly failure
+                          lostpair "$c" "its kept marker attests other bytes: the bucket's ciphertext sha256 $got"
                         else
                           echo "FAIL marker hash mismatch $c: its marker attests other bytes; nothing copied"; rc=1
                         fi
@@ -199,28 +237,36 @@ spec:
                       fi
                       missing=""; for f in "$c" "$c.sha256"; do grep -qxF "$f" /tmp/dst.list || missing="$missing $f"; done
                       if [ -n "$missing" ]; then
-                        repaired=$((repaired + 1)); echo "WARN lost off-site after verification:$missing"
+                        echo "WARN lost off-site after verification:$missing"
                         R="$c.repair-$(ts "$NOW")-$(od -An -N4 -tx1 /dev/urandom | tr -d ' \n')"
                         printf 'repair %s: lost%s\n' "$(ts "$NOW")" "$missing" > "$V/repair"
                         # shellcheck disable=SC2086
                         rclone copyto "$V/repair" "$DST/$R" $FLAGS || { echo "FAIL repair marker $c"; rc=1; continue; }
                       fi
                     fi
-                    # 5. Exactly the verified local files, the ciphertext first, never replacing anything off-site (a file
-                    #    already there from an earlier attempt is left as it is, and checked below).
+                    # 5. Exactly the verified local files missing off-site, the ciphertext first, never replacing anything (a
+                    #    file already there, an earlier attempt's or the half a repair kept, is left as it is and checked
+                    #    below: crypt has no hash, so --immutable would refuse a pair re-uploaded with a new modtime).
                     # shellcheck disable=SC2086
-                    rclone copyto "$V/$c" "$DST/$c" $FLAGS && rclone copyto "$V/$c.sha256" "$DST/$c.sha256" $FLAGS ||
+                    { grep -qxF "$c" /tmp/dst.list || rclone copyto "$V/$c" "$DST/$c" $FLAGS; } &&
+                      { grep -qxF "$c.sha256" /tmp/dst.list || rclone copyto "$V/$c.sha256" "$DST/$c.sha256" $FLAGS; } ||
                       { echo "FAIL copy $c"; rc=1; continue; }
                     # 6. The copies, through the crypt layer, against the verified local bytes; then, and only then, the marker.
                     printf '%s\n%s\n' "$c" "$c.sha256" > /tmp/pair.lst
                     rclone cryptcheck "$V" "$DST" --one-way --files-from /tmp/pair.lst || { echo "FAIL cryptcheck $c"; rc=1; continue; }
-                    if grep -qxF "$c.verified" /tmp/dst.list; then # a repair: close each open one of the pair, this run's too
-                      for r in $(pending "$c") $R; do
+                    if grep -qxF "$c.verified" /tmp/dst.list; then # a repair: close each open one of the pair, this run's too,
+                      for r in $(pending "$c") $R; do                # then its open loss, so a later loss signals again
                         printf 'repaired %s: cryptcheck OK\n' "$(ts "$NOW")" > "$V/repaired"
                         # shellcheck disable=SC2086
                         rclone copyto "$V/repaired" "$DST/$c.repaired-${r#"$c".repair-}" $FLAGS || { echo "FAIL repair close $c"; rc=1; continue 2; }
                       done
-                      ok=$((ok + 1)); echo "copied again and checked: $c (its marker kept), ciphertext sha256 $got"; continue
+                      for l in $(losses "$c"); do
+                        printf 'restored %s: cryptcheck OK, ciphertext sha256 %s\n' "$(ts "$NOW")" "$got" > "$V/restored"
+                        # shellcheck disable=SC2086
+                        rclone copyto "$V/restored" "$DST/$c.restored-${l#"$c".lost-}" $FLAGS || { echo "FAIL loss close $c"; rc=1; continue 2; }
+                      done
+                      ok=$((ok + 1)); repaired=$((repaired + 1)) # counted when closed here, not when the repair was found
+                      echo "copied again and checked: $c (its marker kept), ciphertext sha256 $got"; continue
                     fi
                     printf 'verified %s: ciphertext sha256 %s, cryptcheck OK\n' "$(ts "$NOW")" "$got" > "$V/$c.verified"
                     # shellcheck disable=SC2086
@@ -229,11 +275,15 @@ spec:
                     echo "verified and copied: $c (ciphertext sha256 $got)"
                   done
                   rm -rf "$V"
-                  echo "=== $new new, $ok verified and copied; repaired $repaired; lost $lost; orphans $orphans (left in place: only the admin key deletes); foreign $foreign; future $future; older mismatches $oldbad ==="
+                  echo "=== $new new, $ok verified and copied; repaired $repaired; lost $lost (acknowledged $acked); orphans $orphans (left in place: only the admin key deletes); foreign $foreign; future $future; older mismatches $oldbad ==="
                   if [ "$rc" -eq 0 ]; then echo "RESULT: OK"; else echo "RESULT: FAIL"; fi
                   exit "$rc"
               env:
                 - { name: HOME, value: /tmp }
+                # The Job, not the Pod: the retry of the Job that signalled a loss fails too, so the alert (which reads Jobs)
+                # fires; the next Job counts the loss as acknowledged. Not a credential.
+                - name: OB_JOB
+                  valueFrom: { fieldRef: { fieldPath: "metadata.labels['batch.kubernetes.io/job-name']" } }
               volumeMounts:
                 - { name: config, mountPath: /config, readOnly: true }
                 - { name: reader, mountPath: /etc/openbao-snapshots-reader, readOnly: true }

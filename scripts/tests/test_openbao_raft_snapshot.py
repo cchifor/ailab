@@ -20,7 +20,9 @@ image pins, against disposable OpenBao 2.6.2 servers holding synthetic data only
     a replayed name fails it and replaces nothing;
   * the verifier (rclone-openbao), against local stand-in remotes and a real rclone crypt remote: it copies a verified
     pair once, refuses a digest mismatch before anything reaches the destination, fails without tonight's pair, on a
-    sidecar missing past the grace period, on a failed listing, copy or cryptcheck, and only logs older orphans;
+    sidecar missing past the grace period, on a failed listing, copy or cryptcheck, and only logs older orphans; it
+    repairs a verified pair missing a file off-site, counted when the repair closes, and signals a verified pair it
+    cannot repair (LOST) once: a `.lost-<id>` marker and one failed Job, then acknowledged until a repair closes it;
   * drill.sh, the `restore -force` proof: it inventories a "live" vault, snapshots it, restores it into a throwaway
     server with different keys, unseals that with the live key and prints MATCH; with another vault's unseal key, or
     a cluster_id that is not the live vault's, it prints MISMATCH and exits 1; no key, token, value or path name
@@ -953,6 +955,14 @@ class OffsiteVerifier(unittest.TestCase):
                       "-v", f"{dst}:/dst:ro", "--tmpfs", "/tmp", *self.env(), "--entrypoint", "rclone", RCLONE_PIN,
                       "cat", f"tcrypt:openbao-snapshots/{name}").stdout
 
+    def restore(self, dst, name, data):
+        """Writes one file back to the destination through the crypt remote, as a file restored from Drive's trash."""
+        box = self.box()
+        (box / name).write_bytes(data)
+        docker("run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}", *HARDENED,
+               "-v", f"{dst}:/dst", "-v", f"{box}:/in:ro", "--tmpfs", "/tmp", *self.env(), "--entrypoint", "rclone",
+               RCLONE_PIN, "copyto", f"/in/{name}", f"tcrypt:openbao-snapshots/{name}")
+
     def drop(self, dst, name):
         """Deletes one file of the destination through the crypt remote, as a lost or removed Drive file."""
         docker("run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}", *HARDENED,
@@ -1224,9 +1234,11 @@ class OffsiteVerifier(unittest.TestCase):
         self.lost_once(src, dst, name, "gone from the bucket")
         (first,) = self.ids(self.offsite(dst), name, "lost")
         for n, b in saved.items():
-            (src / n).write_bytes(b)
-        r, _ = self.verify(src, dst)
+            (src / n).write_bytes(b)  # the same bytes under a new modtime, as a re-upload leaves them
+        r, calls = self.verify(src, dst, fake=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse([c for c in calls if c.split()[0] == "copyto" and c.split()[2] == f"tcrypt:openbao-snapshots/{name}"],
+                         f"the ciphertext still off-site is checked, never copied over: {calls}")
         self.assertIn(f"copied again and checked: {name}", r.stdout)
         self.assertIn("; repaired 1; lost 0 (acknowledged 0);", r.stdout)
         names = self.offsite(dst)
@@ -1241,6 +1253,32 @@ class OffsiteVerifier(unittest.TestCase):
         names = self.offsite(dst)
         lids = self.ids(names, name, "lost")
         self.assertEqual((len(lids), self.ids(names, name, "restored")), (2, [first]), "a second marker, open")
+
+    def test_a_pair_whole_again_offsite_stays_lost_until_a_repair_closes_it(self):
+        # the lost file comes back off-site (Drive's trash) while the bucket pair is still gone: its names alone do not
+        # close the loss, which stays counted; only the repair that checks the pair against the bucket again closes it
+        src, dst = self.bucket(), self.box()
+        name = self.put(src, 2 * 86400)
+        self.put(src, 10 * 60)
+        self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+        saved = {n: (src / n).read_bytes() for n in (name, f"{name}.sha256")}
+        self.drop(dst, f"{name}.sha256")
+        for n in saved:
+            (src / n).unlink()
+        self.lost_once(src, dst, name, "gone from the bucket")
+        (lid,) = self.ids(self.offsite(dst), name, "lost")
+        self.restore(dst, f"{name}.sha256", saved[f"{name}.sha256"])
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"LOST (acknowledged): {name}: gone from the bucket; off-site it lacks nothing", r.stdout)
+        self.assertIn("; lost 1 (acknowledged 1);", r.stdout)
+        for n, b in saved.items():
+            (src / n).write_bytes(b)
+        r, calls = self.verify(src, dst, fake=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("cryptcheck", [c.split()[0] for c in calls], "whole by its names, yet checked while its loss is open")
+        self.assertIn("; repaired 1; lost 0 (acknowledged 0);", r.stdout)
+        self.assertEqual(self.ids(self.offsite(dst), name, "restored"), [lid])
 
     def split(self, dst, name):
         """(the pair's files and verified marker, its repair markers' ids, the ids of those closed) off-site."""

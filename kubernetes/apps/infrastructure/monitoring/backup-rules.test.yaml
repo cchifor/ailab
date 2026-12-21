@@ -471,7 +471,8 @@ tests:
               description: >-
                 An rclone-openbao Job (backup-offsite, 01:00Z) failed after its last success (or before its first): tonight's snapshot is
                 missing, its sidecar never arrived, a ciphertext did not match its sidecar's sha256 (MISMATCH: that
-                pair was not copied), or a listing, copy or cryptcheck against Drive failed. Read the Job's log; it
+                pair was not copied), a verified pair was newly LOST off-site (signalled once: later runs count it as
+                acknowledged), or a listing, copy or cryptcheck against Drive failed. Read the Job's log; it
                 names the object and the step. A MISMATCH or a missing sidecar is the uploader's night: check the
                 openbao-snapshot Job of the same date. Re-run with
                 `kubectl -n backup-offsite create job --from=cronjob/rclone-openbao rclone-openbao-$(date -u +%s)`.
@@ -560,7 +561,8 @@ tests:
               description: >-
                 An rclone-openbao Job (backup-offsite, 01:00Z) failed after its last success (or before its first): tonight's snapshot is
                 missing, its sidecar never arrived, a ciphertext did not match its sidecar's sha256 (MISMATCH: that
-                pair was not copied), or a listing, copy or cryptcheck against Drive failed. Read the Job's log; it
+                pair was not copied), a verified pair was newly LOST off-site (signalled once: later runs count it as
+                acknowledged), or a listing, copy or cryptcheck against Drive failed. Read the Job's log; it
                 names the object and the step. A MISMATCH or a missing sidecar is the uploader's night: check the
                 openbao-snapshot Job of the same date. Re-run with
                 `kubectl -n backup-offsite create job --from=cronjob/rclone-openbao rclone-openbao-$(date -u +%s)`.
