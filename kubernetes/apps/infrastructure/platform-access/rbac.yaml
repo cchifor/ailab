@@ -254,7 +254,10 @@ roleRef:
 # assistant-live-evidence plan decision 8): the preflight reads each Ready pod's imageID, Gatekeeper's
 # included, before every live dispatch, and the platform observer does not cover strive-gatekeeper.
 # Remove both this Role and its binding by 2027-01-04 (RBAC has no native TTL; ailab #2595).
-# Pods and their controllers only: no Secrets, logs, exec, port-forward or write verb.
+# `list` on pods only: the preflight takes one labelled pod list (Ready condition and
+# status.containerStatuses[].imageID). No get, watch, controller, Secret, log, exec,
+# port-forward or write access. Every sensitive Gatekeeper env value is a secretKeyRef
+# (ailab provider values), so a pod list shows Secret names, never values.
 apiVersion: rbac.authorization.k8s.io/v1
 kind: Role
 metadata:
@@ -267,10 +270,7 @@ metadata:
 rules:
   - apiGroups: [""]
     resources: ["pods"]
-    verbs: ["get", "list", "watch"]
-  - apiGroups: ["apps"]
-    resources: ["deployments", "replicasets"]
-    verbs: ["get", "list", "watch"]
+    verbs: ["list"]
 ---
 apiVersion: rbac.authorization.k8s.io/v1
 kind: RoleBinding
