@@ -14,6 +14,8 @@ on:
   # for a pull_request run that never started. In the week to 2026-12-21 those branch-push runs
   # repeated the PR run of the same commit and took 13% of all runner time, while 1,406 ailab PR jobs
   # were served normally. The pull_request run is the pre-merge signal; the push run checks main.
+  # main has no required status context, so a PR whose script-tests, manifests or rules-lint run never
+  # started shows no check at all: re-trigger it (close and reopen, or push) before merging.
   push:
     branches: [main]
   pull_request:
