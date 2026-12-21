@@ -110,9 +110,10 @@ when the router key had been revoked.
 
 The operator accepted it as by design (line numbers are `scripts/specpulse-clone/clone.py` at `36a8d2bf`):
 - `seat_parks` is in `SOURCE_ONLY` (line 109), part of `CLEARED` (line 120).
-- `cmd_sanitize` empties the `SOURCE_ONLY` tables (lines 1103 to 1104) and refuses a change outside `CLEARED` (line
-  1126).
-- `invariants` requires them empty (line 1300), and `cmd_postcheck` refuses a seat park or run lease (line 1402).
+- `cmd_sanitize` empties the `SOURCE_ONLY` tables (lines 1103 to 1104); of them, it refills only `secrets`, from the
+  workspace. It refuses a row-count change in any table outside `CLEARED` (line 1126).
+- `invariants` requires every `SOURCE_ONLY` table but `secrets` to be empty (line 1300). `cmd_postcheck` refuses a
+  seat park or run lease (line 1402).
 
 On 12-18, `seat_parks` was empty on all three sides, so `runs-compare.py` had never met a cleared table with rows.
 
@@ -150,9 +151,10 @@ What `cleanup` does (`cmd_cleanup`):
 - It keeps `before/`, `manifest.json`, `state.json` and `smoke-ok`, as on 12-18.
 - Deleting `before/` was a separate owner decision on 12-18.
 
-The tool's `rollback` restores `before/app.db` only while the workspace is still exactly the installed clone. The
-workspace has been written since: the scheduler recorded its state at 01:00:10Z. So a rollback now would refuse as
-"changed after install", and restoring would be the owner's decision.
+The tool's `rollback` restores `before/app.db` only while the workspace is still exactly the installed clone. It runs
+with the app at 0, and it first refuses if SQLite sidecar files are present. The workspace has been written since:
+the scheduler recorded its state at 01:00:10Z. So, past those checks, a rollback now would refuse as "changed after
+install", and restoring would be the owner's decision.
 
 `/data` also holds four restore points of 2.39 GB each, kept from the releases:
 - `.pre-roll-20261218-ca70b60e/`, this refresh's B;
@@ -162,12 +164,18 @@ workspace has been written since: the scheduler recorded its state at 01:00:10Z.
 
 ## Changed after the run (not executed)
 
-- `runs-compare.py` lists the hosted side's relations through `clone.py`'s `CLEARED` tables, and does not compare
-  them. It reads the set from the `clone.py` beside it, not from a copy, and fails if that file is missing. The
-  standalone's relations are all compared, as before.
-  - New `test_runs_compare.py`, 15 cases on synthetic files.
+- `runs-compare.py`, for the hosted side's relations through `clone.py`'s `CLEARED` tables:
+  - The per-run counts are not compared with the snapshot's.
+  - Through a table that sanitize empties and does not refill (`SOURCE_ONLY` minus `CARRIED`, as `invariants` has
+    it), the hosted total must be 0. So a seat park or run lease in the clone still fails.
+  - Through a carried table, the relation is listed only.
+  - A relation missing on any side still fails.
+  - The standalone's relations are all compared, as before.
+  - It reads the sets from the `clone.py` beside it, not from a copy. It stops with a message if that file is missing
+    or its `CLEARED` is empty, and it writes no bytecode there.
+  - New `test_runs_compare.py`: 24 cases on synthetic files, and a check of the real `clone.py`'s sets.
   - On this run's collected files, the new version passes: 93 of 95 relations compared for the hosted side, and
-    `run_lease` (0 and 0) and `seat_parks` (0 and 1) listed.
+    `run_lease` (0 and 0) and `seat_parks` (0 and 1) at 0 on the hosted side.
 
 ## State left, and what is the owner's
 

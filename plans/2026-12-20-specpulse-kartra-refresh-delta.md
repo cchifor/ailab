@@ -516,6 +516,6 @@ and B. The one bad reading would be that the copy brings back five rows the work
 The resume order above ran from 00:01Z. Run 32 is installed, and the app was back at 01:00:08Z. The record is
 `docs/runbooks/specpulse-kartra-refresh-20261220.md`.
 - The runs check differed only on `seat_parks`: the source's run-31 park, which the clone does not keep (`CLEARED`).
-  The operator accepted it as by design. `runs-compare.py` now lists the hosted relations through `CLEARED` instead
-  of comparing them.
+  The operator accepted it as by design. `runs-compare.py` no longer compares the hosted per-run counts through
+  `CLEARED` tables. Through the emptied ones, the hosted total must be 0.
 - `cleanup` is deferred until the owner's signed-in check of specpulse.ai.
