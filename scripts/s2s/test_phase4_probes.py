@@ -637,7 +637,14 @@ class InProcess(unittest.TestCase):
             self.assertIn("PASS " + check, text)
         self.assertIn("OWNTOKEN fp=", text)
         if HAVE_YAML:
-            self.assertIn("PASS d3-policy", text)
+            # The PASS detail names what was checked: both client_credentials audiences, and the
+            # TMS grant's bounds (ADR-034's 2026-12-21 amendment), not the pre-amendment "svc-mcp only".
+            self.assertIn(
+                "PASS d3-policy (client_credentials only for svc-mcp and svc-tms"
+                " (svc-tms: exactly tms:live-run-eligibility:read, never delegated);"
+                " subject system:serviceaccount:strive-ailab:harness)",
+                text,
+            )
         self.assertTrue(text.rstrip().endswith("RESULT pass"))
 
     def test_each_fault_fails(self):

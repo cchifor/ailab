@@ -778,7 +778,12 @@ def run_probe(args, tokens, report, http):
 
     if doc is not None:
         policy = harness_policy(doc)
-        report.check("d3-policy", policy["problems"], "client_credentials only for svc-mcp; subject " + HARNESS_SUBJECT)
+        report.check(
+            "d3-policy",
+            policy["problems"],
+            "client_credentials only for %s (%s: exactly %s, never delegated); subject %s"
+            % (" and ".join(D3_CC_AUDIENCES), TMS_AUDIENCE, ", ".join(TMS_ELIGIBILITY_SCOPES), HARNESS_SUBJECT),
+        )
         tx_only, scopes, others = policy["tx_only"], policy["scopes"], policy["others"]
     else:
         if file_sha is not None:
