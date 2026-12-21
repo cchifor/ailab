@@ -1,0 +1,357 @@
+services:
+- audiences:
+    svc-airlock:
+      grant_types:
+      - token_exchange
+      scopes:
+      - airlock:read
+      - airlock:write
+    svc-digest:
+      grant_types:
+      - token_exchange
+      scopes:
+      - digest:read
+    svc-integration:
+      grant_types:
+      - token_exchange
+      scopes:
+      - integration:read
+      - integration:write
+    svc-knowledge:
+      grant_types:
+      - token_exchange
+      scopes:
+      - knowledge:read
+      - knowledge:write
+    svc-mcp:
+      grant_types:
+      - client_credentials
+      - token_exchange
+      scopes:
+      - mcp:read
+      - mcp:write
+      - mcp:capabilities:write
+    svc-notification:
+      grant_types:
+      - token_exchange
+      scopes:
+      - notification:read
+      - notification:write
+    svc-profile:
+      grant_types:
+      - token_exchange
+      scopes:
+      - profile:read
+      - profile:write
+    svc-tms:
+      grant_types:
+      - client_credentials
+      scopes:
+      - tms:live-run-eligibility:read
+    svc-workflow:
+      grant_types:
+      - token_exchange
+      scopes:
+      - workflow:read
+      - workflow:write
+  auth_method: k8s
+  client_id: svc-harness
+  k8s_subject: system:serviceaccount:strive-ailab:harness
+  may_act_for_audiences:
+  - svc-mcp
+  - svc-integration
+  - svc-airlock
+  - svc-workflow
+  - svc-knowledge
+  - svc-profile
+  - svc-notification
+  - svc-digest
+- audiences:
+    svc-tms:
+      grant_types:
+      - client_credentials
+      scopes: []
+  auth_method: k8s
+  client_id: svc-knowledge
+  k8s_subject: system:serviceaccount:strive-ailab:knowledge
+  may_act_for_audiences: []
+- audiences:
+    svc-tms:
+      grant_types:
+      - client_credentials
+      scopes: []
+  auth_method: k8s
+  client_id: svc-notification
+  k8s_subject: system:serviceaccount:strive-ailab:notification
+  may_act_for_audiences: []
+- audiences:
+    svc-tms:
+      grant_types:
+      - client_credentials
+      scopes: []
+  auth_method: k8s
+  client_id: svc-profile
+  k8s_subject: system:serviceaccount:strive-ailab:profile
+  may_act_for_audiences: []
+- audiences:
+    svc-digest:
+      grant_types:
+      - client_credentials
+      scopes:
+      - digest:render
+      - digest:extract
+    svc-integration:
+      grant_types:
+      - client_credentials
+      scopes:
+      - integration:read
+      - integration:write
+      - connection_sync:execute
+    svc-knowledge:
+      grant_types:
+      - client_credentials
+      scopes:
+      - knowledge:read
+      - knowledge:write
+    svc-mcp:
+      grant_types:
+      - client_credentials
+      scopes:
+      - mcp:system-providers:write
+    svc-profile:
+      grant_types:
+      - client_credentials
+      scopes:
+      - profile:read
+    svc-tms:
+      grant_types:
+      - client_credentials
+      scopes: []
+    svc-workflow:
+      grant_types:
+      - client_credentials
+      scopes:
+      - workflow:read
+  auth_method: k8s
+  client_id: svc-airlock
+  k8s_subject: system:serviceaccount:strive-ailab:airlock
+  may_act_for_audiences: []
+  tenants: '*'
+- audiences:
+    svc-airlock:
+      grant_types:
+      - client_credentials
+      scopes:
+      - airlock:read
+      - airlock:write:tables
+      - airlock:write:workload
+    svc-digest:
+      grant_types:
+      - client_credentials
+      scopes:
+      - digest:extract
+    svc-integration:
+      grant_types:
+      - client_credentials
+      scopes:
+      - integration:read
+      - connection_sync:execute
+    svc-knowledge:
+      grant_types:
+      - client_credentials
+      scopes:
+      - knowledge:read
+      - knowledge:write
+    svc-mcp:
+      grant_types:
+      - client_credentials
+      scopes:
+      - mcp:read
+      - mcp:write
+      - mcp:capabilities:write
+    svc-tms:
+      grant_types:
+      - client_credentials
+      scopes: []
+  auth_method: k8s
+  client_id: svc-workflow
+  k8s_subject: system:serviceaccount:strive-ailab:workflow
+  may_act_for_audiences: []
+  tenants: '*'
+- audiences:
+    svc-airlock:
+      grant_types:
+      - client_credentials
+      scopes:
+      - airlock:write:mcp-sandbox
+      - airlock:write:storage-import
+    svc-knowledge:
+      grant_types:
+      - client_credentials
+      scopes:
+      - knowledge:read
+      - knowledge:write
+    svc-mcp:
+      grant_types:
+      - client_credentials
+      scopes:
+      - mcp:read
+      - mcp:write
+    svc-tms:
+      grant_types:
+      - client_credentials
+      scopes: []
+    svc-workflow:
+      grant_types:
+      - client_credentials
+      scopes:
+      - workflow:read
+  auth_method: k8s
+  client_id: svc-integration
+  k8s_subject: system:serviceaccount:strive-ailab:integration
+  may_act_for_audiences: []
+  tenants: '*'
+- audiences:
+    svc-airlock:
+      chain_from:
+      - svc-harness
+      chain_scopes:
+      - airlock:write:apps
+      - airlock:write:templates
+      grant_types:
+      - client_credentials
+      - token_exchange
+      scopes:
+      - airlock:write:apps
+      - airlock:write:tables
+      - airlock:write:sharing
+      - airlock:approvals
+      - airlock:write:templates
+    svc-digest:
+      grant_types:
+      - client_credentials
+      scopes:
+      - digest:read
+    svc-integration:
+      grant_types:
+      - client_credentials
+      - token_exchange
+      scopes:
+      - integration:read
+    svc-knowledge:
+      grant_types:
+      - client_credentials
+      scopes:
+      - knowledge:read
+    svc-mcp:
+      grant_types:
+      - client_credentials
+      scopes: []
+    svc-tms:
+      grant_types:
+      - client_credentials
+      scopes: []
+    svc-workflow:
+      grant_types:
+      - client_credentials
+      - token_exchange
+      scopes:
+      - workflow:read
+      - workflow:write
+  auth_method: k8s
+  client_id: svc-mcp
+  k8s_subject: system:serviceaccount:strive-ailab:mcp
+  may_act_for_audiences:
+  - svc-integration
+  - svc-airlock
+  - svc-workflow
+  tenants: '*'
+- audiences:
+    svc-airlock:
+      grant_types:
+      - client_credentials
+      scopes:
+      - airlock:read
+    svc-tms:
+      grant_types:
+      - client_credentials
+      scopes: []
+    validation-browser:
+      grant_types:
+      - token_exchange
+      scopes:
+      - airlock:read
+  auth_method: k8s
+  client_id: svc-sentinel
+  k8s_subject: system:serviceaccount:strive-ailab:sentinel
+  may_act_for_audiences:
+  - validation-browser
+- audiences:
+    svc-airlock:
+      grant_types:
+      - client_credentials
+      - token_exchange
+      scopes:
+      - airlock:read
+      - airlock:write
+    svc-integration:
+      grant_types:
+      - client_credentials
+      - token_exchange
+      scopes:
+      - integration:read
+      - integration:write
+    svc-knowledge:
+      grant_types:
+      - client_credentials
+      - token_exchange
+      scopes:
+      - knowledge:read
+      - knowledge:write
+    svc-mcp:
+      grant_types:
+      - client_credentials
+      - token_exchange
+      scopes:
+      - mcp:read
+      - mcp:write
+      - mcp:capabilities:write
+    svc-profile:
+      grant_types:
+      - client_credentials
+      - token_exchange
+      scopes:
+      - profile:read
+      - profile:write
+    svc-workflow:
+      grant_types:
+      - client_credentials
+      - token_exchange
+      scopes:
+      - workflow:read
+      - workflow:write
+  auth_method: k8s
+  client_id: svc-deepagent
+  k8s_subject: system:serviceaccount:strive-ailab:deepagent
+  may_act_for_audiences:
+  - svc-mcp
+  - svc-integration
+  - svc-airlock
+  - svc-workflow
+  - svc-knowledge
+  - svc-profile
+- audiences:
+    svc-integration:
+      grant_types:
+      - client_credentials
+      scopes:
+      - integration:read
+    svc-tms:
+      grant_types:
+      - client_credentials
+      scopes: []
+  auth_method: k8s
+  client_id: svc-digest
+  k8s_subject: system:serviceaccount:strive-ailab:digest
+  may_act_for_audiences: []
+  tenants: '*'

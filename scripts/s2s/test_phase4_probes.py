@@ -81,7 +81,11 @@ HARNESS_AUDIENCES = {
     "svc-profile": {"scopes": ["profile:read", "profile:write"], "grant_types": ["token_exchange"]},
     "svc-notification": {"scopes": ["notification:read", "notification:write"], "grant_types": ["token_exchange"]},
     "svc-digest": {"scopes": ["digest:read"], "grant_types": ["token_exchange"]},
+    # ADR-034's 2026-12-21 amendment: the TMS live-run eligibility read, client_credentials only.
+    "svc-tms": {"scopes": ["tms:live-run-eligibility:read"], "grant_types": ["client_credentials"]},
 }
+# Live: svc-tms is never a delegated audience (platform check-gatekeeper-s2s-chart-contract.sh).
+HARNESS_MAY_ACT = sorted(a for a in HARNESS_AUDIENCES if a != "svc-tms")
 
 
 def harness_entry(**overrides):
@@ -90,7 +94,7 @@ def harness_entry(**overrides):
         "auth_method": "k8s",
         "k8s_subject": "system:serviceaccount:strive-ailab:harness",
         "audiences": json.loads(json.dumps(HARNESS_AUDIENCES)),
-        "may_act_for_audiences": sorted(HARNESS_AUDIENCES),
+        "may_act_for_audiences": list(HARNESS_MAY_ACT),
     }
     entry.update(overrides)
     return entry
@@ -391,6 +395,36 @@ class Policy(unittest.TestCase):
         self.assertTrue(probe.harness_policy({"services": []})["problems"])
         self.assertTrue(probe.harness_policy({"nope": 1})["problems"])
 
+    def test_the_tms_eligibility_read_is_the_one_other_client_credentials_audience(self):
+        policy = probe.harness_policy({"services": [harness_entry()]})
+        self.assertEqual(policy["problems"], [])
+        self.assertNotIn("svc-tms", policy["tx_only"])
+
+    def test_the_tms_grant_must_be_exactly_the_eligibility_read(self):
+        def tms(**cfg):
+            entry = harness_entry()
+            entry["audiences"]["svc-tms"].update(cfg)
+            return entry
+
+        delegated = harness_entry(may_act_for_audiences=HARNESS_MAY_ACT + ["svc-tms"])
+        no_tms = harness_entry()
+        del no_tms["audiences"]["svc-tms"]
+        for entry, needle in (
+            (tms(scopes=["tms:live-run-eligibility:read", "tms:read"]), "svc-tms scopes"),
+            (tms(scopes=[]), "svc-tms scopes"),
+            (tms(grant_types=["client_credentials", "token_exchange"]), "svc-tms grant_types"),
+            (delegated, "svc-tms in may_act_for_audiences"),
+            (no_tms, "client_credentials is open for svc-mcp, expected only svc-mcp, svc-tms"),
+        ):
+            problems = probe.harness_policy({"services": [entry]})["problems"]
+            self.assertTrue(any(needle in p for p in problems), (needle, problems))
+
+    def test_a_tms_grant_with_no_grant_types_is_both_grants_open(self):
+        entry = harness_entry()
+        del entry["audiences"]["svc-tms"]["grant_types"]
+        problems = probe.harness_policy({"services": [entry]})["problems"]
+        self.assertTrue(any("svc-tms grant_types" in p for p in problems), problems)
+
     def test_a_second_k8s_entry_is_found(self):
         other = {"client_id": "svc-x", "auth_method": "k8s", "k8s_subject": "system:serviceaccount:strive-ailab:x"}
         policy = probe.harness_policy({"services": [harness_entry(), other]})
@@ -603,7 +637,14 @@ class InProcess(unittest.TestCase):
             self.assertIn("PASS " + check, text)
         self.assertIn("OWNTOKEN fp=", text)
         if HAVE_YAML:
-            self.assertIn("PASS d3-policy", text)
+            # The PASS detail names what was checked: both client_credentials audiences, and the
+            # TMS grant's bounds (ADR-034's 2026-12-21 amendment), not the pre-amendment "svc-mcp only".
+            self.assertIn(
+                "PASS d3-policy (client_credentials only for svc-mcp and svc-tms"
+                " (svc-tms: exactly tms:live-run-eligibility:read, never delegated);"
+                " subject system:serviceaccount:strive-ailab:harness)",
+                text,
+            )
         self.assertTrue(text.rstrip().endswith("RESULT pass"))
 
     def test_each_fault_fails(self):

@@ -667,6 +667,10 @@ ADR records them; see "How to record" below). The decisions:
   replay window on the harness-to-gatekeeper hop remains a follow-up.
   **Identity boundary:** any pod in `strive-ailab` that runs as ServiceAccount `harness` with a
   projected token for audience `strive-gatekeeper` holds the svc-harness identity.
+  **Amended 2026-12-21** (platform ADR-034's amendment, the owner's decision of 2026-12-14):
+  `svc-harness` also gets `svc-tms: [client_credentials]` with exactly
+  `tms:live-run-eligibility:read`, never as a delegated audience, live since 2026-12-16. The
+  probe's `d3-policy` check expects both client-credentials audiences.
 
 **D2/D3 acceptance must be recorded BEFORE Phase 3.** Done 2026-10-06: both were decided directly by the owner (D2 accepted; D3 restrict pre-flip) and are recorded in platform `docs/decisions/ADR-034-s2s-projected-token-identities.md` (owner-protected).
 
@@ -740,7 +744,7 @@ platform `ac123f047` line by line. Every request has the harness's own `client_c
 | Check | Request | Expected |
 |---|---|---|
 | `registry` | `GET /metrics` | The loaded `extras_sha` equals the mounted file; `extras_rejected` is 0; every `extras_refused_total` is 0. |
-| `d3-policy` | the mounted extras | `client_credentials` is open for `svc-mcp` only; `k8s_subject` is `system:serviceaccount:strive-ailab:harness`. |
+| `d3-policy` | the mounted extras | `client_credentials` is open for `svc-mcp` and `svc-tms` only; `svc-tms` carries exactly `tms:live-run-eligibility:read`, grant types `[client_credentials]`, and is not in `may_act_for_audiences`; `k8s_subject` is `system:serviceaccount:strive-ailab:harness`. |
 | `k8s-mint[svc-mcp]` | harness token as `svc-harness`, audience `svc-mcp`, the operator tenant `00000000-…-0001` | 200, with: `sub` = `azp` = `svc-harness`; `platform_target_service` = `svc-mcp`; the tenant claim; no `act`; `exp - iat` ≤ 300; the scopes the registry grants. The replica must also count a positive-cache miss and an `authenticated` TokenReview, which proves a fresh review on THAT replica. |
 | `d3-refused[<aud>]` | the same request, for each token_exchange-only audience | 403 `unauthorized_client`, `client 'svc-harness' not allowed grant 'client_credentials' for audience '<aud>'`. |
 | `refuse-preshared[svc-deepagent]` | harness Bearer, no secret | 401 (no fallback). |
