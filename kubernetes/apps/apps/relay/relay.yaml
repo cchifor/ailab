@@ -32,8 +32,8 @@ spec:
       labels:
         app: relay
       annotations:
-        chifor.me/release: relay-0.26.1-release-PENDING_RUN
-        chifor.me/source-commit: PENDING_SOURCE
+        chifor.me/release: relay-0.26.1-release-201729
+        chifor.me/source-commit: 748dbc6435435cefded0ef9ccd651c5d2f3a3f60
         backup.velero.io/backup-volumes: data,dumps,archive-backup
     spec:
       automountServiceAccountToken: false
@@ -625,8 +625,8 @@ spec:
       # (H16 to v0.12.0, H15 to v0.11.6, H12 to v0.11.3, H11 to v0.10.25); below v0.10.2 restore the v0.10.2 rollout's
       # pre-migration generation 20261115T162747Z-119fcc01-b84d-4be5-a80c-ac5196caaf73 (else H1's), fence,
       # then a reviewed PR re-pins v0.9.1 (runbook "Rollback", the H2 mechanics).
-      # Relay v0.26.1, source PENDING_SOURCE.
-      # release v0.26.1 / run PENDING_RUN; HUB ONLY; schema 1..125 unchanged (no migration; PostgreSQL >=14).
+      # Relay v0.26.1, source 748dbc6435435cefded0ef9ccd651c5d2f3a3f60.
+      # release v0.26.1 / run 201729; HUB ONLY; schema 1..125 unchanged (no migration; PostgreSQL >=14).
       # Bundled Buses plugin (#1001, #1002, #1006, #1007, #1008): bus directory, live timeline, message inspector,
       # lanes and whole-history search. RELAY_AGENT_COMMUNICATION/RELAY_AGENT_CONTROL_PLANE are 1, so startup adds an
       # enabled `buses` row to plugin_states in each tenant (data, not schema); a restart never toggles it.
@@ -648,7 +648,7 @@ spec:
       # The control plane is not signed.
       # Init 1, session-release-floor: refuses an image below the installed schema (below 122 once >= 118), so no
       # image-only rollback. Init 2, migrate: the pinned image's migrations and bootstrap, gated on the backup marker.
-      - image: registry.chifor.me/relay/control-plane@sha256:PENDING_CP
+      - image: registry.chifor.me/relay/control-plane@sha256:7fc4ceb6075437468ac988ee8855e8eaeb6d9588c29496b1fe3f740653cbe556
         workingDir: /app
         envFrom:
         - secretRef:
@@ -692,7 +692,7 @@ spec:
           limits:
             cpu: '1'
             memory: 512Mi
-      - image: registry.chifor.me/relay/control-plane@sha256:PENDING_CP
+      - image: registry.chifor.me/relay/control-plane@sha256:7fc4ceb6075437468ac988ee8855e8eaeb6d9588c29496b1fe3f740653cbe556
         workingDir: /app
         envFrom:
         - secretRef:
@@ -744,8 +744,8 @@ spec:
             cpu: '1'
             memory: 512Mi
       containers:
-      # Relay v0.26.1, source PENDING_SOURCE.
-      # release v0.26.1 / run PENDING_RUN; HUB ONLY; schema 1..125 unchanged (no migration; PostgreSQL >=14).
+      # Relay v0.26.1, source 748dbc6435435cefded0ef9ccd651c5d2f3a3f60.
+      # release v0.26.1 / run 201729; HUB ONLY; schema 1..125 unchanged (no migration; PostgreSQL >=14).
       # Bundled Buses plugin (#1001, #1002, #1006, #1007, #1008): bus directory, live timeline, message inspector,
       # lanes and whole-history search. RELAY_AGENT_COMMUNICATION/RELAY_AGENT_CONTROL_PLANE are 1, so startup adds an
       # enabled `buses` row to plugin_states in each tenant (data, not schema); a restart never toggles it.
@@ -764,7 +764,7 @@ spec:
       # on, Pi only: RELAY_CLUSTER_RELEASE_FILE from components/relay-cluster-release (M1-prod). Worker images
       # (worker-runtime, infrastructure-agent, egress-proxy, worker-runtime-pi) SIGNED 2026-12-20 20:34Z at v0.26.0 (relay #1000#issuecomment-191346); all four independently verified with the active key (cosign v2.6.5), not with standby: registry.chifor.me/relay/worker-runtime@sha256:26617ce7dba8112fb62909ef56b47052b6f3b3223f831edeee8ae8d240642b26, registry.chifor.me/relay/infrastructure-agent@sha256:9f181eae446139aae439e9503456bd2f79b1fe16962d46f5639533f5dcb232ba, registry.chifor.me/relay/egress-proxy@sha256:e888e0cf026d3e94e294bbe0ad99fea94a99b7bd08dba9b5631191a0dd8f1985, registry.chifor.me/relay/worker-runtime-pi@sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34; Acceptance part 1 PASS on worker-runtime-pi sha256:91dfea4f0b721e0a6c1f9ac59a9d3f3492e78281993459726a844037aeca7e34, runsc on relay-worker-1, run 200142, 10 checks true and protected_identity observational under runsc, report.jsonl sha256 7d666fafa299c397cd969dcd67de56978031a2fa4ee82cab085650d21a4a2d63 (operator, 2026-12-20 20:40Z, receipt relay #1000 comment 191555);
       # The control plane is not signed.
-      - image: registry.chifor.me/relay/control-plane@sha256:PENDING_CP
+      - image: registry.chifor.me/relay/control-plane@sha256:7fc4ceb6075437468ac988ee8855e8eaeb6d9588c29496b1fe3f740653cbe556
         workingDir: /app
         envFrom:
         - secretRef:
