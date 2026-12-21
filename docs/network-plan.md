@@ -88,8 +88,8 @@ lease cloud-ci-11's static `.50`; the edge work moved it to `.52` and took `.51`
 | `.50` | 🔒 **cloudlab** CI runner VM `cloud-ci-11` (cloud2, third; 2026-10-04, disk on `local-nvme`) | 6111 | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` |
 | `.51` | **Edge ingress VIP** — reserved 2026-10-27 for MetalLB pool `edge`, the `edge-proxy` front door for `*.chifor.me` (ADR 0040; deployed in its P2, and the gateway's WAN 443 forward points here from P3) | — | `kubernetes/apps/infrastructure/metallb-config/`, `kubernetes/edge/hostnames.yaml` |
 | `.52` | Talos relay-worker node `relay-worker-1` (ai-node3; the dedicated Relay worker pool, #1676). Provisioned 2026-11-08 after the DHCP pool start moved to `.53`. Its pod and VM egress is SNATed to this address, so it is in `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` like every Talos node | 4304 | `kubernetes/infra/agent-nodes/relay-workers.tf` (opt-in, gitignored `relay-workers.tfvars`) |
-| `.53` | **free once the mxchip lease renews.** It left the DHCP pool on 2026-12-21, but a home device (`mxchip`) holds a lease on it until that lease renews. Before allocating it, check that no client holds it: the controller's client list, or `gateway.py plan --only dhcp`, which names a holder. | — | — |
-| `.54 / .55 / .56` | **reserved 2026-12-21** for three more 🔒 **cloudlab** CI runner VMs on cloud2 (`cloud-ci-16/17/18` in the CI capacity report, `/workspace/archive/ci-runner-capacity-2026-12-21/report.md` on dev-worker-2). Not provisioned yet. Use them only for those runners, and move each to its VM's row when it is created. | — | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` (when provisioned) |
+| `.53` | **held: NOT free until verified.** It left the DHCP pool on 2026-12-21, but a home device (`mxchip`) still held a lease on it then. It frees when that client renews into the pool. Before anyone allocates it, check the UniFi controller's client list for `.53` and run an ARP/ping sweep. Do NOT use `gateway.py plan --only dhcp`: it checks leases only when it shrinks the pool, so with the pool already at `.57` it reports `no changes` and names no holder. Re-check on or after 2026-12-22; once it is clear, change this row to `free` in its own change. | — | — |
+| `.54 / .55 / .56` | **reserved 2026-12-21** for three more 🔒 **cloudlab** CI runner VMs on cloud2 (`cloud-ci-16/17/18` in the CI capacity report, `/workspace/archive/ci-runner-capacity-2026-12-21/report.md` on dev-worker-2). Not provisioned yet. Use them only for those runners, and move each to its VM's row when it is created. **CI runners run PR code, so each address must go into `kubernetes/edge/hostnames.yaml` `admin_sources.exclude` (today it covers only `.0`–`.51`) in the same change that creates the VM, or earlier.** Otherwise the edge treats the runner as an admin source. | — | `../cloudlab/kubernetes/infra/ci-runners/variables.tf` (when provisioned) |
 | `.57`–`.1.254` | router DHCP pool (see the warning above: it also holds unreserved non-lab devices) | — | UniFi controller (`kubernetes/edge/gateway.yaml` from P3) |
 
 **Free static space: NONE** since 2026-10-12 (`.45`/`.46` were released 2026-12-08 but stay reserved until 2027-01-07, ADR 0044), when `.37`/`.39` went to the cloud1 CI runners
@@ -98,11 +98,13 @@ that there was none since 2026-10-04, when the last five — `.7`, `.12`, `.13`,
 cloudlab CI runner VMs `cloud-ci-9..13`; `.29`, `.30` and `.32`–`.35` went to cloud runners on
 2026-09-23, `.5`/`.6` on 2026-09-30, and `.38` to the cloudlab Windows VM `constantin-win-01` on
 2026-09-30. `.52` came from a pool shrink on 2026-11-08 (`relay-worker-1`), and `.53`–`.56` from another on
-2026-12-21 (`.54`–`.56` reserved for cloud2 CI runners, `.53` free once the mxchip lease renews). The next static address
+2026-12-21 (`.54`–`.56` reserved for cloud2 CI runners, `.53` held until verified free). The next static address
 needs either a release (a retired guest's row going back to free) or another deliberate shrink of the
 router's DHCP pool — never an address from `.57`+ while the router can still lease it. A Kubernetes
 node's address also goes into `kubernetes/edge/hostnames.yaml` `trusted_sources.exclude` in the same
-change: above `.51` the edge would otherwise treat its pods as an admin source.
+change: above `.51` the edge would otherwise treat its pods as an admin source. Any other static above `.51`
+that is not a person's device (a CI runner, a dev-worker, any guest that runs agent- or PR-written code) goes
+into `admin_sources.exclude` in the same change, for the same reason.
 
 > **Keep all lab static IPs inside `.2`–`.56`.** The DHCP pool starts at `.57` (applied 2026-12-21), so anything `.57`+
 > can be leased to a random client — exactly the collision that pushed the AI LXCs off `.51`–`.53`

@@ -553,7 +553,7 @@ class Forward(Base):
 
 
 class Dhcp(Base):
-    def test_relay_reservation_moves_only_the_dhcp_start(self):
+    def test_pool_start_change_moves_only_the_dhcp_start(self):
         self.g = gateway.load_gateway()
         self.g["port_forward"]["enabled"] = False
         plan = self.plan(adopt=["Home"])
@@ -563,8 +563,10 @@ class Dhcp(Base):
         gateway.BACKUPS = pathlib.Path(self.tmp.name) / "backups"
         self.apply(plan)
         after = self.api.inv["networkconf"][0]
-        # .53 from 2026-11-08 (relay-worker-1 on .52); .57 from 2026-12-21 (.54-.56 for cloud2 CI runners)
-        self.assertEqual(after, {**before, "dhcpd_start": "192.168.0.57"})
+        # The committed desired start (.53 from 2026-11-08, .57 from 2026-12-21), read from the loaded file, so a
+        # later pool move needs no test edit. The point: only dhcpd_start changes.
+        self.assertEqual(after, {**before, "dhcpd_start": self.g["lan"]["dhcp_start"]})
+        self.assertNotEqual(before["dhcpd_start"], self.g["lan"]["dhcp_start"])
 
     def test_drift_is_corrected_preserving_every_other_field(self):
         home = self.api.inv["networkconf"][0]
