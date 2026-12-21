@@ -1132,6 +1132,42 @@ class OffsiteVerifier(unittest.TestCase):
         self.assertIn("lost 1", r.stdout)
         self.assertNotIn(f"LOST off-site after verification, gone from the bucket: {new}", r.stdout)
 
+    def test_an_open_repair_whose_pair_left_the_bucket_is_reported_lost(self):
+        # a re-copied file whose check failed stays unverified: once its pair has left the bucket nothing can check it,
+        # and all three names off-site must not pass for a verified pair
+        src, dst = self.bucket(), self.box()
+        name = self.put(src, 2 * 86400)
+        self.put(src, 10 * 60)
+        self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+        self.drop(dst, f"{name}.sha256")
+        self.assertEqual(self.verify(src, dst, env=["FAIL=cryptcheck"], fake=True)[0].returncode, 1)
+        (src / name).unlink()
+        (src / f"{name}.sha256").unlink()
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"LOST off-site after verification, gone from the bucket: {name}", r.stdout)
+        self.assertIn("lost 1", r.stdout)
+
+    def test_an_older_verified_pair_that_cannot_be_repaired_is_counted_lost_not_failed(self):
+        # older than 24h, what only the admin key could undo is logged and counted, never a failure every night: a kept
+        # marker attesting other bytes, or a bucket pair that no longer matches its own sidecar
+        for rewrite in (True, False):
+            src, dst = self.bucket(), self.box()
+            name = self.put(src, 2 * 86400)
+            self.put(src, 10 * 60)
+            self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+            self.drop(dst, name)
+            data = os.urandom(4096)
+            (src / name).write_bytes(data)
+            if rewrite:
+                (src / f"{name}.sha256").write_text(
+                    f"{'0' * 64}  {name[:-5]}\n{hashlib.sha256(data).hexdigest()}  {name}\n")
+            r, _ = self.verify(src, dst)
+            self.assertEqual(r.returncode, 0, f"rewrite={rewrite}: {r.stdout}{r.stderr}")
+            self.assertIn(f"LOST off-site after verification", r.stdout)
+            self.assertIn("lost 1", r.stdout, f"rewrite={rewrite}")
+            self.assertNotIn(name, self.offsite(dst), "nothing copied under the kept marker")
+
     def split(self, dst, name):
         """(the pair's files and verified marker, its repair markers' ids, the ids of those closed) off-site."""
         names = self.offsite(dst)
