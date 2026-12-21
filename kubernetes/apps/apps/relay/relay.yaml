@@ -655,7 +655,7 @@ spec:
       # End-event retention unchanged: no retention env is pinned, approved default 30 days.
       # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
-      # Rebuilt v0.26.2 worker images are unused and unsigned.
+      # Rebuilt v0.26.2 worker images were signed after publication but are not pinned; v0.26.0's stay.
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
       # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
@@ -774,7 +774,7 @@ spec:
       # End-event retention unchanged: no retention env is pinned, approved default 30 days.
       # chifor.me/release names this hub (control-plane) release only. The release file and all four signed
       # worker images remain v0.26.0's (run 200142); nothing to sign or accept in part 1.
-      # Rebuilt v0.26.2 worker images are unused and unsigned.
+      # Rebuilt v0.26.2 worker images were signed after publication but are not pinned; v0.26.0's stay.
       # Renderer 6 and instructions revision 4 stay; minClusterTool 0.23.0 is the operator's choice.
       # Durable starts remains ON; retain the exact activation block and release-floor wiring.
       # Capture recovery only on ailab-k8s-4 until GRACE, CAP and FULL pass (operator-approved revisions only).
