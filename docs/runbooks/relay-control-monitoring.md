@@ -217,9 +217,12 @@ Phase 5–6 dispositions, each recorded after its verification passed:
 Canary routes: Phase 7 removed `canary-pi-codex` and `canary-pi-claude` from the Router trust mapping after the
 refreshed checks at 20:48:51Z were clear (no other host binds a canary route; all 64 Router keys that grant one are
 revoked). `canary-pi-qwen` stays, because the Kubernetes Pi worker release
-(`kubernetes/components/relay-cluster-release/release.json`) uses it. The removal is in Git; the Router applies it at
-its next deliberate restart (it loads trust at startup), and the two route entries stay in the Router catalog until
-deleted through its config API (`relay-router-connection.md`).
+(`kubernetes/components/relay-cluster-release/release.json`) uses it.
+The narrowed trust is live: ailab #2568 merged on 2026-12-20 at 23:45:22Z, and the Router restarted in place (SIGTERM
+23:46:59Z, Ready 23:47:25Z; mounted trust sha256 `92e921b3…` before, `11cf7873…` after, equal to the Secret). The
+Router configuration read at 23:36Z, before the merge, was revision 3008 and held neither `canary-pi-codex` nor
+`canary-pi-claude`; the read after the restart showed the same revision 3008 (16 policies), so no route-catalog entry
+remained to delete.
 
 Keep the v3.2 orphan record: launch `4a49cdab` is left `open`, with its session `45724087` closed. Retirement does
 not rewrite the launch. Relay v0.25.6's live-launch accounting fix is recorded in

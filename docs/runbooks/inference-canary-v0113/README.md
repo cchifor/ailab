@@ -353,8 +353,9 @@ holder's three profiles remain in [binding-requests.json](binding-requests.json)
 | --- | --- |
 | canary-pi-qwen | `kubernetes/components/relay-cluster-release/release.json` (Kubernetes Pi workers) |
 
-Removing the Codex and Claude entries from the Router's route catalog remains a separate operator action,
-after the narrowed trust is loaded and verified; it is not performed by this manifest change.
+The Router's route catalog held no Codex or Claude entry: its configuration was revision 3008 when read at 23:36Z on
+2026-12-20, before the narrowed trust was applied, and unchanged after the restart (23:47:25Z), so nothing remained
+to remove.
 
 [Operator handoff 1945](https://git.chifor.me/cchifor/ailab/pulls/2016#issuecomment-143858)
 records the owner's approval to move the Codex target from
