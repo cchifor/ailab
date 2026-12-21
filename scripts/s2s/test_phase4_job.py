@@ -16,6 +16,7 @@ stdlib reader the Job uses, so this runs on the CI runner as it is.
 """
 
 import importlib.util
+import hashlib
 import io
 import json
 import os
@@ -64,68 +65,11 @@ LIVE_ENDPOINTS = {
 POD_A, IP_A = "gatekeeper-65b8f6946d-v6f6v", "10.244.0.29"
 POD_B, IP_B = "gatekeeper-65b8f6946d-8ttzl", "10.244.1.73"
 
-# The live gatekeeper-registry-extras data.registry.yaml (2026-10-06), as Helm's toYaml renders it.
-LIVE_EXTRAS = """services:
-- audiences:
-    svc-airlock:
-      grant_types:
-      - token_exchange
-      scopes:
-      - airlock:read
-      - airlock:write
-    svc-digest:
-      grant_types:
-      - token_exchange
-      scopes:
-      - digest:read
-    svc-integration:
-      grant_types:
-      - token_exchange
-      scopes:
-      - integration:read
-      - integration:write
-    svc-knowledge:
-      grant_types:
-      - token_exchange
-      scopes:
-      - knowledge:read
-      - knowledge:write
-    svc-mcp:
-      grant_types:
-      - client_credentials
-      - token_exchange
-      scopes:
-      - mcp:read
-      - mcp:write
-    svc-notification:
-      grant_types:
-      - token_exchange
-      scopes:
-      - notification:read
-      - notification:write
-    svc-profile:
-      grant_types:
-      - token_exchange
-      scopes:
-      - profile:read
-      - profile:write
-    svc-workflow:
-      grant_types:
-      - token_exchange
-      scopes:
-      - workflow:read
-      - workflow:write
-  auth_method: k8s
-  client_id: svc-harness
-  k8s_subject: system:serviceaccount:strive-ailab:harness
-  may_act_for_audiences:
-  - svc-mcp
-  - svc-integration
-  - svc-airlock
-  - svc-workflow
-  - svc-knowledge
-  - svc-profile
-"""
+# The live gatekeeper-registry-extras data.registry.yaml, as Helm's toYaml renders it: rendered from
+# platform main's deploy/helm/values/providers/ailab-s2s-registry.yaml (2026-12-21). Its sha256 is
+# LIVE_EXTRAS_SHA256, the extras_sha the in-cluster probe printed for the mounted file on 2026-12-20.
+LIVE_EXTRAS = (HERE / "fixtures" / "gatekeeper-registry-extras.yaml").read_text(encoding="utf-8")
+LIVE_EXTRAS_SHA256 = "af5ada98593d383608619c6d89a3e4c34c1883d66712a6f789f0b326c0bffefc"
 
 
 class FakeKube(object):
@@ -609,12 +553,20 @@ class YamlSubset(unittest.TestCase):
         entry = doc["services"][0]
         self.assertEqual(entry["client_id"], "svc-harness")
         self.assertEqual(entry["k8s_subject"], "system:serviceaccount:strive-ailab:harness")
-        self.assertEqual(entry["audiences"]["svc-mcp"], {"grant_types": ["client_credentials", "token_exchange"], "scopes": ["mcp:read", "mcp:write"]})
-        self.assertEqual(entry["may_act_for_audiences"], ["svc-mcp", "svc-integration", "svc-airlock", "svc-workflow", "svc-knowledge", "svc-profile"])
+        self.assertEqual(
+            entry["audiences"]["svc-mcp"],
+            {"grant_types": ["client_credentials", "token_exchange"], "scopes": ["mcp:read", "mcp:write", "mcp:capabilities:write"]},
+        )
+        # ADR-034's 2026-12-21 amendment: the one other client_credentials audience, never delegated.
+        self.assertEqual(entry["audiences"]["svc-tms"], {"grant_types": ["client_credentials"], "scopes": ["tms:live-run-eligibility:read"]})
+        self.assertEqual(entry["may_act_for_audiences"], ["svc-mcp", "svc-integration", "svc-airlock", "svc-workflow", "svc-knowledge", "svc-profile", "svc-notification", "svc-digest"])
         policy = probe.harness_policy(doc)
         self.assertEqual(policy["problems"], [])
-        self.assertEqual(policy["scopes"], ["mcp:read", "mcp:write"])
+        self.assertEqual(policy["scopes"], ["mcp:read", "mcp:write", "mcp:capabilities:write"])
         self.assertEqual(sorted(policy["tx_only"]), sorted(probe.D3_TX_ONLY_AUDIENCES))
+
+    def test_the_live_extras_are_the_bytes_the_probe_hashed(self):
+        self.assertEqual(hashlib.sha256(LIVE_EXTRAS.encode("utf-8")).hexdigest(), LIVE_EXTRAS_SHA256)
 
     def test_same_as_pyyaml_when_present(self):
         try:

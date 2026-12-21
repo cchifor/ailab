@@ -361,7 +361,8 @@ EOF
       cat <<EOF
 per replica (kubectl exec -i <pod> -c $GK_CONTAINER -- python -c <bootstrap> --mode probe):
   registry             $( ((REGISTRY_CHECK)) && echo "loaded extras_sha = mounted file = sha256(ConfigMap $EXTRAS_CM data), extras_rejected 0, every extras_refused_total 0, base_sha equal on every replica" || echo "skipped (--no-registry-check)")
-  d3-policy            the mounted extras open client_credentials for svc-mcp only; subject system:serviceaccount:$NS:$HARNESS_SA
+  d3-policy            the mounted extras open client_credentials for svc-mcp and svc-tms only (svc-tms: exactly
+                       tms:live-run-eligibility:read, never delegated); subject system:serviceaccount:$NS:$HARNESS_SA
   k8s-mint[svc-mcp]    the harness's exact client_credentials request with the harness Bearer -> 200,
                        sub = azp = svc-harness, target svc-mcp, tenant, no act, ttl <= 300 s, scopes =
                        the registry grant; a fresh TokenReview counted on that replica
