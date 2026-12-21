@@ -212,6 +212,11 @@
     "release": "v0.26.0",
     "imageDigest": "sha256:6151551875e69a6a44efb474cbdef9fb40796c8cc9371eb26141e3595a67b06e",
     "source": "2b9404a3cded44844c9865c811932cf9edcea69d"
+   },
+   {
+    "release": "v0.26.1",
+    "imageDigest": "sha256:PENDING_CP",
+    "source": "PENDING_SOURCE"
    }
   ]
  },
