@@ -358,8 +358,8 @@ holds the read-only key (Secret `openbao-snapshots-reader`: ListBucket and GetOb
 every complete pair not yet at `gdrive-crypt:openbao-snapshots`, checks the ciphertext's sha256 against the sidecar
 BEFORE any Drive write (a mismatch is never copied), copies exactly the verified files (`copyto --immutable`, the
 ciphertext first), checks them with `rclone cryptcheck --one-way`, and only then writes `<ciphertext>.verified` next
-to them. A pair counts as off-site by that marker alone, so a copy whose check failed is checked again by the Job's
-retry and by every later run until it passes. It fails when no complete pair is newer than 24h (at 01:00Z: tonight's
+to them. A pair counts as off-site only while that marker and both its files are there with no repair or loss still
+open (below), so a copy whose check failed is checked again by the Job's retry and by every later run until it passes. It fails when no complete pair is newer than 24h (at 01:00Z: tonight's
 is missing), when the newest ciphertext still has no sidecar 30 minutes after its stamp, when a pair from the last
 24h mismatches, and on any failed listing, copy or check. What only the admin key could remove is counted in its log
 and left alone, so it cannot keep the verifier red: older orphans (a ciphertext without a sidecar, a sidecar without
@@ -392,16 +392,29 @@ repair: the log says `WARN lost off-site after verification`, and the run copies
 counts it as `repaired` only then; a repair whose check failed is checked again by every run. A verified pair the
 bucket cannot repair is `LOST`: its files are gone off-site (or its repair is still open) and its pair left the
 bucket, or, older than 24h, its bucket pair no longer matches its sidecar or its kept `.verified` attests other bytes.
-Only the admin key could undo any of these, so a loss signals ONCE, never nightly and never silently: the first Job
-that finds it writes `<ciphertext>.lost-<id>` next to the pair in `gdrive-crypt:openbao-snapshots` and fails, its
-retry too, so `OpenBaoSnapshotVerifyFailed` fires. The marker is off-site because the reader key cannot write the
-bucket. Read it (`rclone cat` through the `rclone-offsite-config` remote): what was found, with the bucket's, the
-sidecar's and the kept marker's hashes, and the Job that signalled it. Every later Job logs `LOST (acknowledged)`,
-counts it in the summary (`lost N (acknowledged M)`) and passes, so a non-zero count stays visible in every log. A
-lost pair is a lost restore point, not a lost vault, while newer verified pairs exist; if it was the newest, take a
-snapshot by hand (below). To bring it back, put the pair's original bytes into the bucket with the admin key: the
-next run repairs it, writes `<ciphertext>.restored-<id>`, and the loss is closed, so a later loss of the same pair
-signals again. Nothing deletes a marker.
+Only the admin key could undo any of these, so a loss signals ONCE, never nightly and never silently:
+
+- The first Job that finds it writes `<ciphertext>.lost-<Job name>` next to the pair in `gdrive-crypt:openbao-snapshots`
+  and fails; its retry finds that name and fails too, even if it repaired the pair meanwhile, so the Job fails and
+  `OpenBaoSnapshotVerifyFailed` fires. The marker is off-site because the reader key cannot write the bucket. Read it
+  (`rclone cat` through the `rclone-offsite-config` remote): what was found and the hashes there were (the kept
+  marker's line always; for a mismatch, the bucket's ciphertext digest and the sidecar's; a pair gone from the bucket
+  has only the kept one).
+- Every later Job logs `LOST (acknowledged)`, counts it in the summary (`lost N (acknowledged M)`) and passes, so a
+  non-zero count stays visible in every log, even after the `.verified` is gone too.
+- Only a Job the alert watches (`rclone-openbao-<digits>`, as the schedule and the commands below name them) writes a
+  marker. A run under another name, or none, fails and writes nothing, so its unwatched failure cannot use up the
+  signal. A marker that cannot be written leaves nothing, and the next Job signals again; a duplicated name off-site
+  (Drive allows two files under one name) fails every run for that pair until `rclone dedupe` resolves it.
+- The failed Job also leaves `OpenBaoSnapshotUnverified` to fire at 26h, about two hours later, although tonight's pair
+  was verified (its log says so). After reading the marker, re-run the Job by hand (below): it counts the loss as
+  acknowledged, succeeds and clears both alerts.
+
+A lost pair is a lost restore point, not a lost vault, while newer verified pairs exist; if it was the newest, take a
+snapshot by hand (below). To bring it back, put the pair's original bytes into the bucket with the admin key. The next
+run checks them against the loss's recorded hash (when the `.verified` is gone too), repairs the pair, writes
+`<ciphertext>.restored-<Job name>` before closing any repair, and the loss is closed, so a later loss of the same pair
+signals again. Other bytes under its name stay lost. Nothing deletes a marker.
 
 A run by hand, e.g. right after a risky write, then its verification. Name each with digits only, so the Failed
 alerts read them:
