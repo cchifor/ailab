@@ -94,6 +94,10 @@ def problems(v, cleanup_src, reaper_src):
     above("gitea_runner_tmp_age", seconds(v["gitea_runner_tmp_age"]))
     for entry in v["gitea_runner_tmp_subdir_ages"]:
         above(f"gitea_runner_tmp_subdir_ages[{entry['path']}]", seconds(entry["age"]))
+    # The drain budget (config.yaml shutdown_timeout; the unit's TimeoutStopSec is one minute more): a runner
+    # asked to stop lets its in-flight job FINISH only if this is above the job timeout. The cleanup's drain
+    # under disk pressure (gitea-runner-cleanup.sh, drain_pending) stops the runner while a job runs.
+    above("gitea_runner_shutdown_timeout_min", int(v["gitea_runner_shutdown_timeout_min"]) * 60)
     ws = int(v["gitea_runner_cleanup_ws_prune_age_h"])
     if ws:
         above("gitea_runner_cleanup_ws_prune_age_h", ws * 3600)
@@ -183,6 +187,15 @@ class JobTimeout(unittest.TestCase):
         self.assertGreaterEqual(seconds(endless), longest, "ENDLESS_TASK_TIMEOUT vs gitea_runner_job_timeout")
 
 
+    def test_a_restart_does_not_block_the_converge_on_a_drain(self):
+        # A restart now drains the running job for up to the job timeout; a blocking handler would hold the
+        # whole play for hours on a busy runner.
+        handlers = load(ROLE / "handlers/main.yml")
+        restart = [h for h in handlers if h.get("name") == "Restart gitea-act-runner"]
+        self.assertEqual(len(restart), 1)
+        self.assertIs(restart[0]["ansible.builtin.systemd"].get("no_block"), True)
+
+
 class Fixtures(unittest.TestCase):
     """The checks fail when they should: each mutation moves one coupled value to or below the timeout."""
 
@@ -210,7 +223,7 @@ class Fixtures(unittest.TestCase):
         for over in ({"gitea_runner_cleanup_min_until_sec": t}, {"gitea_runner_cleanup_reap_age_sec": t},
                      {"gitea_runner_tmp_age": "4h"}, {"gitea_runner_cleanup_ws_prune_age_h": 4},
                      {"gitea_runner_tmp_subdir_ages": [{"path": "/tmp/x", "age": "4h"}]},
-                     {"gitea_runner_cleanup_critical_until": "4h"}):
+                     {"gitea_runner_cleanup_critical_until": "4h"}, {"gitea_runner_shutdown_timeout_min": 10}):
             with self.subTest(over=over):
                 self.assertNotEqual(self.check(over), [])
 

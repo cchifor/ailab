@@ -120,6 +120,12 @@ case "\$*" in
   *is-active*gitea-act-runner*)
     st="\$(cat "$WORK/runner.state" 2>/dev/null)"; st="\${st:-active}"
     [ "\$st" = unreadable ] && exit 3
+    # MOCK_DEACT_READS=<n>: a draining unit finishes its stop after n reads (the drain settle wait, [W]).
+    if [ "\$st" = deactivating ] && [ -n "\${MOCK_DEACT_READS:-}" ]; then
+      n=0; [ -f "$WORK/deact.count" ] && n="\$(cat "$WORK/deact.count")"
+      n=\$((n+1)); echo "\$n" > "$WORK/deact.count"
+      [ "\$n" -ge "\$MOCK_DEACT_READS" ] && { echo inactive > "$WORK/runner.state"; st=inactive; }
+    fi
     echo "\$st"; [ "\$st" = active ] && exit 0 || exit 3 ;;
   *is-active*)
     st="\${MOCK_PEER_STATE:-active}"
@@ -129,9 +135,16 @@ case "\$*" in
     [ "\${MOCK_SYSTEMCTL_FAIL:-0}" = 1 ] && exit 1
     # A stopped unit has MainPID 0, as the real one does — the heal re-reads idle with it stopped.
     st="\$(cat "$WORK/runner.state" 2>/dev/null)"; st="\${st:-active}"
-    if [ "\$st" = active ]; then echo "\${MOCK_MAINPID:-4242}"; else echo 0; fi ;;
+    # A DEACTIVATING unit still has its MainPID: act_runner is draining its job ([W]).
+    case "\$st" in active | deactivating) echo "\${MOCK_MAINPID:-4242}" ;; *) echo 0 ;; esac ;;
   *"restart docker.service"*)
     echo "systemctl \$*" >> "$CALLS"; : > "$WORK/phase.dockerrestart"; exit "\${MOCK_DOCKER_RESTART_RC:-0}" ;;
+  *"stop --no-block"*gitea-act-runner*)
+    # The drain request ([W]): queued, not waited for. MOCK_STOP_DRAINS=1 = a job is running, so the unit
+    # stays deactivating while act_runner drains it; otherwise it stops at once.
+    echo "systemctl \$*" >> "$CALLS"
+    [ "\${MOCK_STOP_FAIL:-0}" = 1 ] && exit 1
+    if [ "\${MOCK_STOP_DRAINS:-0}" = 1 ]; then echo deactivating > "$WORK/runner.state"; else echo inactive > "$WORK/runner.state"; fi ;;
   *stop*gitea-act-runner*)
     echo "systemctl \$*" >> "$CALLS"; : > "$WORK/phase.runnerstop"
     [ "\${MOCK_STOP_FAIL:-0}" = 1 ] && exit 1
@@ -252,7 +265,7 @@ run_case() { # <busy> <pct>  (optional globals: WSP, WSAGE, MOCK_CACHE, MOCK_BUS
   # IDLE_WAIT_SEC is forced tiny here: the real default is 600s, because under pressure the busy gate
   # WAITS for the between-jobs gap instead of pruning through a live job. Left at its default, every
   # busy+pressure case below would stall this suite for 10 minutes.
-  : > "$CALLS"; : > "$WORK/logger.log"; rm -f "$WORK/pgrep.count" "$WORK/df.count" "$WORK"/phase.*
+  : > "$CALLS"; : > "$WORK/logger.log"; rm -f "$WORK/pgrep.count" "$WORK/df.count" "$WORK/deact.count" "$WORK"/phase.*
   # KEEP_RUNNER_STATE=1 carries the runner's state over from the previous run (multi-tick cases).
   [ "${KEEP_RUNNER_STATE:-0}" = 1 ] || echo "${MOCK_RUNNER_STATE:-active}" > "$WORK/runner.state"
   MOCK_BUSY="$1" MOCK_PCT="$2" MOCK_PCT_AFTER="${MOCK_PCT_AFTER:-}" PATH="$BIN:$PATH" \
@@ -280,6 +293,9 @@ run_case() { # <busy> <pct>  (optional globals: WSP, WSAGE, MOCK_CACHE, MOCK_BUS
     MOCK_PEER_BUSY_FROM="${MOCK_PEER_BUSY_FROM:-}" MOCK_MV_FAIL="${MOCK_MV_FAIL:-0}" \
     MOCK_SORT_FAIL="${MOCK_SORT_FAIL:-0}" MOCK_CACHE_AFTER="${MOCK_CACHE_AFTER:-}" \
     GITEA_CLEANUP_HEAL_STUCK_TICKS="${STUCKTICKS:-3}" \
+    GITEA_CLEANUP_HOLD_PCT="${HOLDPCT:-0}" GITEA_CLEANUP_HOLD_COOLDOWN_SEC="${HOLDCOOL:-3600}" \
+    GITEA_CLEANUP_DRAIN_SETTLE_SEC="${DRAINSETTLE:-1}" MOCK_STOP_DRAINS="${MOCK_STOP_DRAINS:-0}" \
+    MOCK_DEACT_READS="${MOCK_DEACT_READS:-}" \
     GITEA_CLEANUP_TARGET_ROOTS="${TROOTS-/nonexistent/targets}" GITEA_CLEANUP_TARGET_MAXDEPTH="${TDEPTH:-4}" \
     GITEA_CLEANUP_TARGET_KEEP_H="${TKEEP:-72}" GITEA_CLEANUP_TARGET_KEEP_CRITICAL_H="${TKEEPCRIT:-24}" \
     GITEA_CLEANUP_TARGET_MIN_FREE_MB="${TMINFREE:-1024}" GITEA_CLEANUP_BUILDKIT_DB="${BKDB:-/nonexistent/cache.db}" \
@@ -649,6 +665,7 @@ in_order() { # <label> <call>... : every call present, each strictly after the o
   ok "$label"
 }
 check() { if eval "$2"; then ok "$1"; else bad "$1"; fi; }
+is_num_t() { case "${1:-}" in '' | *[!0-9]*) return 1 ;; *) return 0 ;; esac; }
 MOCK_JOURNAL="$JRNL"; MOCK_DU="$DU"
 
 dangle; MOCK_DU_CLEARS=1 run_beacon 0 50
@@ -1521,6 +1538,97 @@ bx_reset; bx_volume "$ORPHV" 4 3600; run_beacon 0 50
 rm -rf "$BX/volumes/$ORPHV" "$BX/data/$ORPHV"; run_beacon 0 50
 check "V7: a volume gone since the last tick drops out of the cache" '[ ! -s "$SIZEC" ] && [ "$(leak builders)" = 0 ]'
 unset MOCK_BX
+
+echo "[W] drain under pressure: a saturated queue never leaves a gap, so the runner is DRAINED, swept held, released"
+# 2026-12-21, ci-runner-3/6/9: with capacity 1, act_runner 0.6.1 fetches the next task the moment its slot
+# frees (fetch_interval only spaces EMPTY fetches), so the 3-read gap never confirmed: pressure_defer for
+# ~2.2h of 6h on .16, mid-job prunes on .16/.19, and "gap" sweeps that freed 0 points because 3b/3c then
+# read busy. The drain asks act_runner to stop taking jobs (stop --no-block; KillMode=mixed + a
+# shutdown_timeout above the job timeout let the running job FINISH), and the next tick sweeps the
+# stopped runner with both unwindowed prunes, then starts it.
+WSTATE="$WORK/drain.state"
+wkey() { sed -n "s/^$1=\([a-z0-9]*\)$/\1/p" "$WSTATE" 2>/dev/null | tail -1; }
+calls_line() { grep -qxF "$1" "$CALLS"; }
+wrun() { HEALSTATE="$WSTATE" HOLDPCT="${HOLDPCT-85}" run_beacon "$@"; }
+wfresh() { rm -f "$WSTATE"; }
+
+wfresh; MOCK_STOP_DRAINS=1 IDLEWAIT=2 wrun 1 86
+check "W1: busy at 86% with no gap -> drain requested without blocking" 'calls_line "systemctl stop --no-block gitea-act-runner.service"'
+check "W1: ...and no docker prune runs through the job" '! grep -q prune "$CALLS"'
+check "W1: drain_pending persisted, with its start time" '[ "$(wkey drain_pending)" = 1 ] && is_num_t "$(wkey drain_since)"'
+check "W1: beacon drain_pending=1" '[ "$(beacon_field drain_pending)" = 1 ]'
+check "W1: the runner is draining, not killed" '[ "$(cat "$WORK/runner.state")" = deactivating ]'
+
+KEEP_RUNNER_STATE=1 MOCK_STOP_DRAINS=1 IDLEWAIT=2 wrun 1 86
+check "W2: still draining -> no prune, no start, no second stop" \
+  '! grep -q prune "$CALLS" && ! grep -q "start" "$CALLS" && ! grep -q "stop" "$CALLS"'
+check "W2: drain stays pending, beacon shows its age" '[ "$(wkey drain_pending)" = 1 ] && is_num_t "$(beacon_field drain_age_seconds)"'
+
+echo inactive > "$WORK/runner.state"
+KEEP_RUNNER_STATE=1 MOCK_CACHE=10 MOCK_PCT_AFTER=60 wrun 0 86
+check "W3: stopped -> unwindowed builder prune although the cache is under its cap" 'calls_line "docker builder prune -af"'
+check "W3: ...and the full image prune although 86% < FULL_PRUNE_PCT" 'calls_line "docker image prune -af"'
+check "W3: the runner is started again" 'calls_line "systemctl start --no-block gitea-act-runner.service"'
+check "W3: drain released, counted, freed points recorded" \
+  '[ "$(wkey drain_pending)" = 0 ] && [ "$(beacon_field held_sweeps_total)" = 1 ] && [ "$(beacon_field held_sweep_freed_percent)" = 26 ] && [ "$(beacon_field drain_pending)" = 0 ]'
+
+wfresh; printf 'drain_pending=1\ndrain_since=%s\n' "$(date +%s)" > "$WSTATE"; echo inactive > "$WORK/runner.state"
+KEEP_RUNNER_STATE=1 wrun 0 95
+check "W4: still at/over CRITICAL after the held sweep -> stays held (no start), drain kept" \
+  '! calls_line "systemctl start --no-block gitea-act-runner.service" && [ "$(wkey drain_pending)" = 1 ] && [ "$(beacon_field drain_pending)" = 1 ]'
+
+wfresh; printf 'drain_pending=1\ndrain_since=%s\n' "$(date +%s)" > "$WSTATE"
+MOCK_RUNNER_STATE=active wrun 0 50
+check "W5: someone started the runner during a drain -> the drain is dropped, nothing stopped" \
+  '[ "$(wkey drain_pending)" = 0 ] && ! grep -q stop "$CALLS"'
+
+wfresh; MOCK_STOP_DRAINS=1 IDLEWAIT=2 wrun 1 84
+check "W6: below HOLD_PCT -> defers exactly as before, no drain" '! grep -q stop "$CALLS" && [ "$(beacon_field pressure_defer)" = 1 ]'
+
+wfresh; printf 'drain_last=%s\n' "$(( $(date +%s) - 100 ))" > "$WSTATE"
+MOCK_STOP_DRAINS=1 IDLEWAIT=2 wrun 1 86
+check "W7: within the cooldown of the last drain -> no new drain" '! grep -q stop "$CALLS"'
+
+wfresh; HOLDPCT=0 MOCK_STOP_DRAINS=1 IDLEWAIT=2 wrun 1 86
+check "W8: HOLD_PCT=0 disables the drain" '! grep -q stop "$CALLS"'
+
+# A heal held the runner and it is still stopped: recover_runner starts it at the top of this tick, but
+# runner_held stays 1 until a later read sees it active. A drain now would be undone at the next tick
+# (recover_runner starts any held runner it finds stopped), so none is requested until that clears.
+wfresh; printf 'runner_held=1\n' > "$WSTATE"
+MOCK_RUNNER_STATE=inactive MOCK_STOP_DRAINS=1 IDLEWAIT=2 wrun 1 86
+check "W9: a heal's runner recovery pending -> restarted, and no drain on top of it" \
+  'calls_line "systemctl start --no-block gitea-act-runner.service" && ! calls_line "systemctl stop --no-block gitea-act-runner.service" && [ "$(wkey drain_pending)" != 1 ]'
+
+: > "$WORK/afile"; MOCK_STOP_DRAINS=1 IDLEWAIT=2 HOLDPCT=85 HEALSTATE="$WORK/afile/drain.state" run_beacon 1 86
+check "W10: drain state not persistable -> the runner is not stopped" '! grep -q stop "$CALLS"'
+
+wfresh; MOCK_STOP_FAIL=1 MOCK_STOP_DRAINS=1 IDLEWAIT=2 wrun 1 86
+check "W11: the stop could not be queued -> drain_pending cleared again" '[ "$(wkey drain_pending)" = 0 ]'
+
+wfresh; MOCK_CACHE=46 MOCK_BUSY_FROM=container MOCK_STOP_DRAINS=1 wrun 0 88
+check "W12: a gap sweep that skipped 3b/3c as busy and ends at/over HOLD_PCT -> drain requested" \
+  'calls_line "systemctl stop --no-block gitea-act-runner.service" && [ "$(wkey drain_pending)" = 1 ] && [ "$(beacon_field destructive_skipped_busy)" = 1 ]'
+
+wfresh; MOCK_CACHE=46 MOCK_STOP_DRAINS=1 wrun 0 88
+check "W12b: the same sweep, not interrupted -> no drain, destructive_skipped_busy=0" \
+  '! grep -q "stop --no-block" "$CALLS" && [ "$(beacon_field destructive_skipped_busy)" = 0 ]'
+
+wfresh; printf 'drain_pending=1\ndrain_since=%s\n' "$(date +%s)" > "$WSTATE"
+HEALSTATE="$WSTATE" SCRIPT_ARGS=--drain-done run_case 0 50
+check "W13: --drain-done with a drain pending queues the cleanup at once" 'calls_line "systemctl start --no-block gitea-runner-cleanup.service"'
+wfresh; HEALSTATE="$WSTATE" SCRIPT_ARGS=--drain-done run_case 0 50
+check "W13: --drain-done with no drain pending does nothing" '[ ! -s "$CALLS" ]'
+
+wfresh; printf 'drain_pending=1\ndrain_since=%s\n' "$(date +%s)" > "$WSTATE"
+MOCK_RUNNER_STATE=inactive HEALSTATE="$WSTATE" SCRIPT_ARGS=--recover-runner run_case 0 50
+check "W14: --recover-runner leaves a drained runner stopped" '! grep -q start "$CALLS"'
+
+wfresh; printf 'drain_pending=1\ndrain_since=%s\n' "$(date +%s)" > "$WSTATE"; echo deactivating > "$WORK/runner.state"
+KEEP_RUNNER_STATE=1 MOCK_DEACT_READS=2 DRAINSETTLE=5 MOCK_CACHE=10 MOCK_PCT_AFTER=60 wrun 0 86
+check "W15: a stop that completes within the settle wait is swept held in the same tick" \
+  'calls_line "docker image prune -af" && calls_line "systemctl start --no-block gitea-act-runner.service" && [ "$(wkey drain_pending)" = 0 ]'
+unset WSTATE
 
 echo
 if [ "$fails" -eq 0 ]; then echo "ALL PASS"; exit 0; else echo "$fails CHECK(S) FAILED"; exit 1; fi

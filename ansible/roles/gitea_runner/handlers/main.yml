@@ -1,9 +1,13 @@
 ---
+# no_block: the restart drains the in-flight job for up to gitea_runner_shutdown_timeout_min (275), so a
+# blocking restart would hold the whole play for hours on a busy runner. The new process starts once the
+# job has finished.
 - name: Restart gitea-act-runner
   ansible.builtin.systemd:
     name: "{{ gitea_runner_service }}"
     state: restarted
     daemon_reload: true
+    no_block: true
 
 # Reclaim unit-file changes reload systemd but MUST NOT restart the daemon (that would interrupt an
 # in-flight job). The timer restart also picks up a changed .timer; the changed .service is read on the

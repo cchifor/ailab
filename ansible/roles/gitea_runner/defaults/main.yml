@@ -95,11 +95,14 @@ gitea_runner_fetch_interval: 2s
 # EVERY `systemctl stop`, VM reboot, node maintenance or `just gitea-runners` run silently killed
 # whatever job was in flight.
 #
-# 10 is chosen against measured job duration on this fleet (median 14s, p90 31s, max 127s): it covers
-# the whole observed distribution with ~5x margin on the worst case while still bounding a shutdown.
-# REVISIT IT when that stops being true — if p90 job duration ever approaches ~half this budget, raise
-# this number rather than discovering the ceiling during an incident. Nothing alerts on that today;
-# the measurement is `journalctl -u gitea-act-runner | grep 'task .* repo'` timings on a runner.
+# 275 = the job timeout (gitea_runner_job_timeout, 4h30m) + 5 min, so a stop lets ANY in-flight job
+# finish (2026-12-21). It was 10, sized for jobs of median 14s / max 127s; the pools now run jobs of up
+# to 250 min (relay's cluster-e2e-lifecycle), and the cleanup's DRAIN under disk pressure
+# (gitea-runner-cleanup.sh, drain_pending) stops the runner while a job runs, so a budget below the job
+# timeout would cancel exactly the long jobs. scripts/tests/test_gitea_runner_job_timeout.py holds it
+# above the timeout.
+# COST: every stop now waits for the running job — a restart, a converge (the handler is no_block, so
+# the play does not wait) and a VM shutdown alike. `systemctl kill gitea-act-runner` is the override.
 #
 # WHY +1min IS ENOUGH BUFFER, since it looks thin next to a 10-minute drain: the job's log/artifact
 # upload back to Gitea happens INSIDE this budget, not after it — act_runner reports task state as
@@ -115,7 +118,7 @@ gitea_runner_fetch_interval: 2s
 # now derive from this one number — TimeoutStopSec renders as (n + 1)min — so the invariant holds by
 # construction and cannot be overridden apart. tasks/main.yml asserts the type, because a stray "10m"
 # here would render `shutdown_timeout: 10mm` and `TimeoutStopSec=10mmin`.
-gitea_runner_shutdown_timeout_min: 10
+gitea_runner_shutdown_timeout_min: 275
 
 # ---- built-in Actions cache server (actions/cache + setup-* caches) ----
 # In HOST mode the job runs on the same host as the daemon, so the cache server on localhost is
@@ -360,6 +363,18 @@ gitea_runner_cleanup_cache_max_bytes: 40000000000
 # re-pulls the whole image set far more often than necessary. It must also stay BELOW critical_pct
 # (92) — above it, the idle-only full prune would be shadowed by the mid-job path it exists to avoid.
 gitea_runner_cleanup_full_prune_pct: 88
+# DRAIN UNDER PRESSURE (2026-12-21). With capacity 1 and a saturated queue act_runner fetches the next
+# task the moment its slot frees (fetch_interval spaces only EMPTY fetches), so the gap the sweep waits
+# for never comes: ci-runner-3/6/9 deferred for hours and their "gap" sweeps freed 0 points. At or over
+# this disk% with no gap, the cleanup asks act_runner to stop taking jobs (stop --no-block: the running
+# job finishes within gitea_runner_shutdown_timeout_min), and the next tick sweeps the STOPPED runner
+# with both unwindowed prunes, then starts it. 80, not higher: while a runner drains, the next cleanup
+# tick queues behind the stop (systemd orders a stop before a start of a unit After= it), so the job in
+# flight must fit in what is left — ci-runner-6 wrote 35.7 GiB in 15 minutes. 0 disables the drain.
+gitea_runner_cleanup_hold_pct: 80
+# At most one drain per runner per this many seconds, so a disk the held sweep cannot bring down (bytes
+# outside docker) does not take the runner out of the pool every tick; CIRunnerHeldSweepNoProgress pages.
+gitea_runner_cleanup_hold_cooldown_sec: 3600
 gitea_runner_cleanup_actcache_max_mb: 1536 # trim the act_runner actions cache above this (critical only)
 # Prune work/<repo-hash> workspaces whose ENTIRE tree is untouched for this many hours (0 disables).
 # act_runner never deletes them and agentforge's ephemeral per-repo CI mints new ones continuously —

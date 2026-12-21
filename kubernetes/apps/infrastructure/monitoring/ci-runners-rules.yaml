@@ -345,6 +345,39 @@ spec:
               like healthy. The runner is carrying a gitea-runner-cleanup.sh older than the alert rules.
               Fix by deploying the role (`just gitea-runners`) and confirming
               `gitea_runner_cleanup_pressure_defer` then has one series per runner.
+        # 5. The DRAIN under pressure (gitea-runner-cleanup.sh, 2026-12-21). On a saturated queue the busy
+        # gate never sees a gap, so at/over gitea_runner_cleanup_hold_pct the cleanup stops the runner taking
+        # jobs, lets its running job finish, sweeps the stopped runner with both unwindowed prunes and starts
+        # it again. Two ways that can go wrong, each its own signal. drain_age_seconds is 0 unless a drain is
+        # pending; 17100s is the 4h30m job timeout + 15 min, past which the drain is no longer a job running
+        # out its time. (Both series are absent until the role is deployed, like pressure_defer was.)
+        - alert: CIRunnerDrainStuck
+          expr: gitea_runner_cleanup_drain_age_seconds{job="ci-runner-node"} > 17100
+          for: 15m
+          labels: { severity: warning }
+          annotations:
+            summary: "CI runner {{ $labels.instance }} drained for disk 4h45m ago and still out of the pool"
+            description: >-
+              The cleanup stopped {{ $labels.instance }} taking jobs to sweep its disk and has not released
+              it. Either act_runner never finished stopping, or every held sweep leaves the disk at or above
+              the critical threshold, so it stays stopped. `journalctl -t gitea-runner-cleanup | grep drain:`
+              says which; docs/runbooks/ci-runners.md, "Drain under pressure".
+        # A held sweep empties the image store and the build cache. When it frees under 5 points the bytes
+        # are somewhere docker cannot reach (BuildKit's cache.db, Cargo targets, the runner's home), and the
+        # runner would be drained again after every cooldown for nothing.
+        - alert: CIRunnerHeldSweepNoProgress
+          expr: >-
+            (gitea_runner_cleanup_held_sweep_freed_percent{job="ci-runner-node"} < 5)
+            and on (instance)
+            (changes(gitea_runner_cleanup_held_sweeps_total{job="ci-runner-node"}[6h]) > 0)
+          for: 5m
+          labels: { severity: warning }
+          annotations:
+            summary: "CI runner {{ $labels.instance }} held sweep freed under 5 points of disk"
+            description: >-
+              The cleanup drained {{ $labels.instance }} and swept it stopped, and the sweep freed under 5
+              points: what fills the disk is outside the image store and the build cache. Find it with
+              `du -xh -d2 / | sort -h | tail`; docs/runbooks/ci-runners.md, "Drain under pressure".
         # ── Target-identity guard ──────────────────────────────────────────────────────────────
         # 2026-09-07: this job had been scraping 192.168.0.20/.21/.22 as "ci-runner-7/8/9" since
         # 2026-08-25. Those addresses belong to the cloudlab GPU hosts cloud1/cloud2/cloud3 — the

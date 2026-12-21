@@ -46,6 +46,13 @@ KillSignal=SIGTERM
 # holds for any override. A hardcoded literal here silently broke that invariant the moment anyone
 # raised the drain budget (ailab#745 review).
 TimeoutStopSec={{ gitea_runner_shutdown_timeout_min + 1 }}min
+{% if gitea_runner_cleanup_enabled | bool %}
+# A runner the cleanup DRAINED under disk pressure (gitea-runner-cleanup.sh, drain_pending) is swept the
+# moment its last job ends instead of at the next tick: --drain-done only queues the cleanup unit, and
+# only while a drain is pending (a no-op on every other stop). `+` = as root (the state is root's); `-` =
+# a failure here never fails the stop.
+ExecStopPost=+-{{ gitea_runner_cleanup_bin }} --drain-done
+{% endif %}
 
 # Resource caps bound the daemon AND its host-mode job children (they run in this unit's cgroup).
 # During co-location the GitHub runner is capped at 10G; keep the SUM under the VM's 24 GiB. See the

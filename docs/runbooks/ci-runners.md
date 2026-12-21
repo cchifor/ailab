@@ -895,6 +895,38 @@ stop/start for each.
   GitHub UI.
 
 ## Troubleshooting
+- **Drain under pressure** (`CIRunnerDrainStuck`, `CIRunnerHeldSweepNoProgress`; 2026-12-21).
+  - **Why it exists.** With capacity 1 and a saturated queue, act_runner fetches the next task the moment
+    its slot frees: `fetch_interval` spaces only empty fetches. So the cleanup's wait for a gap between
+    jobs never succeeds. On 2026-12-21, ci-runner-3, -6 and -9 sat between 75% and 92% for hours with no
+    unwindowed prune. Their "gap" sweeps freed 0 points because a new job had started before 3b and 3c ran.
+  - **What it does.** At or over `gitea_runner_cleanup_hold_pct` (80%) with no gap, after a gap sweep that
+    skipped its unwindowed prunes as busy, the cleanup does three things:
+    1. It persists `drain_pending` and runs `systemctl stop --no-block gitea-act-runner`. act_runner takes
+       no new job and lets the running one finish. `KillMode=mixed`, and `shutdown_timeout` is 275 min,
+       above the 4h30m job timeout.
+    2. When the unit is stopped, the cleanup sweeps it held: a full builder prune and a full image prune,
+       whatever the cap and `full_prune_pct` say. The runner unit's `ExecStopPost` (`--drain-done`) starts
+       this sweep as soon as the last job ends.
+    3. It starts the runner. At or over 92% after the sweep, the runner stays stopped instead, and every
+       tick sweeps again.
+
+    At most one drain runs per `gitea_runner_cleanup_hold_cooldown_sec` (1 h).
+  - **Its state.** Read `drain_pending=`, `drain_since=`, `drain_last=` and `held_sweeps_total=` in
+    `/var/lib/gitea-runner-cleanup/buildkit-heal.state`. The beacon fields are
+    `gitea_runner_cleanup_drain_pending`, `drain_age_seconds`, `held_sweeps_total`,
+    `held_sweep_freed_percent` and `destructive_skipped_busy`. To see why it drained or held:
+    `journalctl -t gitea-runner-cleanup | grep drain:`.
+  - **`CIRunnerDrainStuck`.** If `systemctl is-active gitea-act-runner` says `deactivating`, a job is still
+    draining: let it finish, or `sudo systemctl kill gitea-act-runner` to give up on it. If it says
+    `inactive`, the held sweeps cannot get the disk under 92%: find what fills it
+    (`sudo du -xh -d2 / | sort -h | tail`), free it, and the next tick starts the runner. Starting the
+    runner by hand also ends the drain: the next tick sees it active and drops `drain_pending`.
+  - **`CIRunnerHeldSweepNoProgress`.** The bytes are outside docker's image store and build cache. Check
+    the BuildKit `cache.db` (below), Cargo target directories under `/home/runner/.cache`, and leaked
+    buildx volumes.
+  - **Cost.** Every stop now waits for the running job: a restart, a converge, and a VM shutdown alike.
+    The converge's restart handler is `no_block`, so the play does not wait.
 - **BuildKit cache.db** (`CIRunnerBuildkitDbLarge`, or a disk the image prunes cannot move).
   - **What it is.** `/var/lib/docker/buildkit/cache.db` is BuildKit's solver cache-key index, a bbolt file
     with four buckets: `_links`, `_backlinks`, `_result` and `_byresult`.
