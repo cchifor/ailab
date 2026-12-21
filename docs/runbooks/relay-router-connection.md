@@ -117,14 +117,16 @@ public keys:
   `canary-pi-claude` grants were removed on 2026-12-20 (holder retirement Phase 7), after the refreshed Phase 0
   query 6 (0 rows), the Router-key check (all 64 keys granting a canary route revoked) and a repository consumer
   search showed no remaining use, and binding revocation and credential cleanup were verified. `canary-pi-qwen` stays because
-  `kubernetes/components/relay-cluster-release/release.json` uses it for Kubernetes Pi workers. Each retained
-  route has one access kind and one deployment; the account's access must be in both the key's and the route's
-  access. The narrowed trust is live: the Router restarted in place on 2026-12-20 (SIGTERM 23:46:59Z, Ready 23:47:25Z;
-  mounted trust sha256 `92e921b3…` before, `11cf7873…` after). Its configuration (revision 3008) held neither
-  `canary-pi-codex` nor `canary-pi-claude`, so no route-catalog entry remained to delete. `relay-researcher-luna`
-  has no Router policy either (the researcher pool is gone), so a key granted it reaches nothing; dropping it from
-  the ceiling is tracked with `subscription` in ailab #2572. All access, lifetime, budget and key-count ceilings stay unchanged; Kubernetes agent
-  slots still depend on `maxKeys: 48`;
+  `kubernetes/components/relay-cluster-release/release.json` uses it for Kubernetes Pi workers; it has one access
+  kind and one deployment, and the account's access must be in both the key's and the route's access. The Router
+  loads trust at startup: after any trust change, verify it with the rollout steps below. This narrowing was applied
+  on 2026-12-20: the Router restarted in place (SIGTERM 23:46:59Z, Ready 23:47:25Z; mounted trust sha256
+  `92e921b3…` before, `11cf7873…` after). Its configuration was revision 3008 both before (read 23:36Z) and after the
+  restart, with neither `canary-pi-codex` nor `canary-pi-claude`, so no route-catalog entry remained to delete.
+  `relay-researcher-luna` has no Router policy either (the researcher pool is gone), so a key granted it reaches
+  nothing today; but while its name stays in this ceiling, re-creating a policy of that name would make it reachable
+  at once by any key granted it. Dropping it, with `subscription`, is tracked in ailab #2572. All access, lifetime,
+  budget and key-count ceilings stay unchanged; Kubernetes agent slots still depend on `maxKeys: 48`;
 - `workerBudgets: {maxTokens: 8 × (I + 8192), maxAuthoritySeconds: 120, maxRequests: 8}` (comment
   120818 D), set to `maxTokens: 7441536`: I = 922,000, the gpt-6-luna input bound the owner accepted
   (comment 122095), so 8 × (922,000 + 8,192). It is per allocation; the Router schema allows up to
