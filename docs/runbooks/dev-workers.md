@@ -791,8 +791,9 @@ had no collaborators. Since 2026-12-20 (owner-approved) both bots are `read` col
 GET now answers 200 with `pull` only. The same day the cold-cache check below (the role's own helper and
 the packaged token file, as root, into an empty temp directory) downloaded the 0.3.1 wheel on both hosts
 (HTTP 200, 151,620 bytes, SHA-256 equal to the pin), and the rollback wheel too (0.3.0, 147,607 bytes,
-SHA-256 `e6b44a19…`, the previous pin). A converge with a cold cache should therefore download the wheel
-itself; no converge has done so yet. Keep pre-seeding (recipe below) as the fallback: when the forge is
+SHA-256 `e6b44a19…`, the previous pin). A converge with a cold cache downloads the wheel itself: the 0.3.2
+converge did so on both hosts on 2026-12-21 at 00:28:47Z with each host's packaged token and no
+pre-seed (SHA-256 `65e4bfe8…`, equal to the pin; ailab #2573). Keep pre-seeding (recipe below) as the fallback: when the forge is
 unreachable or a download fails, and to stage a host before its packaged PAT exists. That last case is
 staged mode only: packaged mode requires all three credential files before it reaches the download, so a
 pre-seeded wheel does not replace a missing PAT there. If a download answers HTTP 404 again, check with
