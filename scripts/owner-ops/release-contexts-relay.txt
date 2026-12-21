@@ -1,0 +1,6 @@
+# Status contexts a cchifor/relay release PR (prepare/vX.Y.Z -> release/vX.Y) must have PASSED at its head, one glob
+# per line; `#` starts a comment. Read by scripts/gitea-owner-merge.sh for a release-line --base only, in addition to
+# required-contexts-relay.txt. Each pattern must match a context that is PRESENT with status success: missing or
+# pending waits, and skipped, failed or errored refuses. Branch protection does not require it, so this file does.
+# The release workflow's dry run on the release PR (workflow "Publish Relay release", job "release").
+Publish Relay release / release (pull_request)

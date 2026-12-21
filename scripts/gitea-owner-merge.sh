@@ -26,6 +26,10 @@
 #    - the live protection of BRANCH (GET /branches/BRANCH, readable without admin; read once, before the first
 #      gate pass) requires nothing the file lacks; relay's file covers main and its release lines alike. A release
 #      line must also read `protected: true`, as the image signer requires (scripts/relay-image-sign.py).
+#    - into a release line only: the PR is a release PR for it, its head ref prepare/vX.Y.<patch> with the line's
+#      own X.Y. Every pattern in scripts/owner-ops/release-contexts-REPO.txt (relay: the release workflow's dry run)
+#      must be PRESENT at the head with status success: missing or pending waits, skipped or failed refuses.
+#      Release PRs normally merge through the review bots; this script is the fallback when they have not.
 #    While contexts are pending or missing it waits, still without a credential, re-running the whole gate
 #    on every poll (OWNER_MERGE_MAX_POLLS x OWNER_MERGE_POLL_SECONDS, default 120 x 30 s).
 #    - platform only, in every mode: the W8 fleet-pin hold (scripts/fleet_pin_hold.py, ailab#2191), read from
@@ -45,16 +49,22 @@
 #    - THE BASE IS NOT ATOMIC. Gitea's merge API has no expected-base condition (head_commit_id pins only the
 #      head), so a PR retargeted at the wrong moment could be merged into another branch. The script narrows that
 #      window to one read and one POST: right before EACH merge POST (the force_merge retry included) it reads the
-#      PR again and requires the expected base and FULL_HEAD_SHA, and after the merge it reads the PR back and
-#      stops with exit 7 if the merge landed elsewhere. The same residual window has always existed on main.
+#      PR again and requires the expected base, FULL_HEAD_SHA and (into a release line) a release PR, and after the
+#      merge it reads the PR back and stops with exit 7 if the merge landed elsewhere. The same residual window
+#      has always existed on main.
+#    - Every read after the mint (those re-reads and the read-back) has a deadline, OWNER_MERGE_HELD_READ_SECONDS
+#      (default 60 s, timeout(1)), so a stalled forge cannot hold back the revocation. A re-read with no answer
+#      refuses the POST (exit 4); a read-back with no answer leaves the merge unverified (exit 8).
 #    - --approve-pin (platform's owner-ack gate): when CI / owner-ack failed and nothing else did, token 1
 #      posts `approve-pin FULL_HEAD_SHA`, re-runs the failed jobs of the owner-ack run and is deleted; the
 #      script waits WITHOUT a token until every context passes, then token 2 merges. If owner-ack is already
 #      green, no pin is posted. A token is never held across a wait.
 # Exit: 0 merged (dry run: the gate passes now); 2 bad input (or no contexts file for REPO); 3 refused by the
-# gate, nothing more minted; 4 the owner operation failed (its token deleted); 5 a deletion was NOT confirmed:
-# delete that token now; 6 dry run only: checks are still pending or missing (an --execute run would wait);
-# 7 MERGED, but the PR reads back with another base (or head) than expected: inspect that merge now (token deleted).
+# gate, nothing more minted; 4 the owner operation failed (its token deleted); 5 a deletion was NOT
+# confirmed: delete that token now (after an HTTP 200 merge it also says the merge SUCCEEDED, destination
+# UNVERIFIED); 6 dry run only: checks are still pending or missing (an --execute run would wait); 7 MERGED, but the
+# PR reads back with another base (or head) than expected: inspect that merge now (token deleted); 8 MERGED (HTTP
+# 200), destination UNVERIFIED: the read-back failed or did not read as merged (token deleted): read the PR now.
 #   scripts/gitea-owner-merge.sh platform 2138 8f9c07439418a66197025f5685a51b948ef191af             # dry run
 #   scripts/gitea-owner-merge.sh platform 2138 8f9c07439418a66197025f5685a51b948ef191af --execute
 #   scripts/gitea-owner-merge.sh platform 2149 8a8daed88aa05197de65bfd2d97af00aa740f250 --approve-pin --execute
@@ -71,6 +81,7 @@ REGISTRY="https://registry.chifor.me" # read anonymously, by the fleet-pin hold 
 OCI_ACCEPT="application/vnd.oci.image.index.v1+json, application/vnd.oci.image.manifest.v1+json, application/vnd.docker.distribution.manifest.list.v2+json, application/vnd.docker.distribution.manifest.v2+json"
 POLL_SECONDS=${OWNER_MERGE_POLL_SECONDS:-30}
 MAX_POLLS=${OWNER_MERGE_MAX_POLLS:-120}
+HELD_READ_SECONDS=${OWNER_MERGE_HELD_READ_SECONDS:-60} # deadline of each read made after the mint (get_held)
 
 ts() { date -u +%H:%M:%SZ; }
 log() { echo "[$(ts)] $*"; }
@@ -102,10 +113,19 @@ REPO=${POS[0]}; PR=${POS[1]}; HEAD_SHA=${POS[2]}
 [ -n "$BASE_SET" ] || BASE=main
 { [ "$BASE" = main ] || { [ "$REPO" = relay ] && [[ "$BASE" =~ ^release/v[0-9]+\.[0-9]+$ ]]; }; } \
   || stop 2 "--base must be main, or for relay a release line release/v<major>.<minor>"
-{ [[ "$POLL_SECONDS" =~ ^[0-9]+$ ]] && [[ "$MAX_POLLS" =~ ^[1-9][0-9]*$ ]]; } \
-  || stop 2 "OWNER_MERGE_POLL_SECONDS and OWNER_MERGE_MAX_POLLS must be whole numbers"
+{ [[ "$POLL_SECONDS" =~ ^[0-9]+$ ]] && [[ "$MAX_POLLS" =~ ^[1-9][0-9]*$ ]] && [[ "$HELD_READ_SECONDS" =~ ^[1-9][0-9]*$ ]]; } \
+  || stop 2 "OWNER_MERGE_POLL_SECONDS, OWNER_MERGE_MAX_POLLS and OWNER_MERGE_HELD_READ_SECONDS must be whole numbers"
 CONTEXTS="$HERE/owner-ops/required-contexts-$REPO.txt"
 [ -f "$CONTEXTS" ] || stop 2 "no $CONTEXTS: record $ORG/$REPO's required contexts first (none is still a file)"
+# A release line also needs the contexts in release-contexts-REPO.txt, each PRESENT at the head with status success
+# (relay: the release workflow's dry run). It is a separate name so no repository's contexts file can be mistaken for it.
+RELEASE_CONTEXTS=""
+if [ "$BASE" != main ]; then
+  RELEASE_CONTEXTS="$HERE/owner-ops/release-contexts-$REPO.txt"
+  [ -f "$RELEASE_CONTEXTS" ] || stop 2 "no $RELEASE_CONTEXTS: record what a $ORG/$REPO release must have passed first"
+fi
+# The reads made after the mint run under timeout(1), so the script refuses to start an --execute run without it.
+[ -z "$EXECUTE" ] || timeout -k 1 5 true >/dev/null 2>&1 || stop 2 "--execute needs a working timeout(1) (GNU coreutils)"
 
 PY=""
 for c in python3 python; do
@@ -139,6 +159,23 @@ get() {
   local r
   if ! r=$(bash "$HERE/gitea-api.sh" GET "$1" 2>&1); then
     READ_ERR=$(printf '%s\n' "$r" | head -1)
+    log "read failed: GET $1: $READ_ERR"
+    return 1
+  fi
+  printf '%s\n' "$r" | sed 1d > "$2"
+}
+
+# get_held PATH OUT: `get` under an overall deadline (OWNER_MERGE_HELD_READ_SECONDS, default 60 s; TERM, then KILL
+# 5 s later, to the read's whole process group), for the reads made after a mint: the re-reads before a merge POST
+# and the read-back. A stalled forge must not hold back the token's revocation. No answer in time is a failed read.
+get_held() {
+  local r rc=0
+  r=$(timeout -k 5 "$HELD_READ_SECONDS" bash "$HERE/gitea-api.sh" GET "$1" 2>&1) || rc=$?
+  if [ "$rc" -ne 0 ]; then
+    case $rc in
+      124|137) READ_ERR="no answer within ${HELD_READ_SECONDS}s" ;;
+      *) READ_ERR=$(printf '%s\n' "$r" | head -1) ;;
+    esac
     log "read failed: GET $1: $READ_ERR"
     return 1
   fi
@@ -220,8 +257,10 @@ BOTS = ("reviewer-claude", "reviewer-codex")
 ACK = "CI / owner-ack*"
 PIN_TOLERATED = (ACK, "CI / ci-gate*")
 # Relay cuts a release as a PR from prepare/vX.Y.Z into its protected release line (relay-release-protection.ops);
-# the image signer signs only a tag on such a PR's merge commit. Every other PR, in every repo, targets main.
-RELEASE_LINE = re.compile(r"release/v[0-9]+\.[0-9]+")
+# the image signer signs only a tag on such a PR's merge commit. Every other PR, in every repo, targets main. A
+# release PR comes from the line's own prepare branch (the same X.Y).
+RELEASE_LINE = re.compile(r"release/v([0-9]+)\.([0-9]+)")
+PREPARE = re.compile(r"prepare/v([0-9]+)\.([0-9]+)\.([0-9]+)")
 RELEASE_REPOS = ("relay",)
 
 
@@ -250,6 +289,19 @@ def base_mismatch(repo, base, expected):
         return why
     if base != expected:
         return f"the PR targets {base}, not the expected base {expected} (give --base {base} if that is the target)"
+    return None
+
+
+def release_ineligible(pr, expected):
+    """For a release line EXPECTED, why PR is not a release PR for it, or None (always None for main)."""
+    line = RELEASE_LINE.fullmatch(expected)
+    if not line:
+        return None
+    ref = (pr.get("head") or {}).get("ref")
+    prep = PREPARE.fullmatch(ref) if isinstance(ref, str) else None
+    if not prep or prep.group(1, 2) != line.group(1, 2):
+        return (f"a release PR into {expected} comes from prepare/v{line.group(1)}.{line.group(2)}.<patch>, "
+                f"not from {ref}")
     return None
 
 
@@ -295,7 +347,7 @@ repo, expected, head, pr = sys.argv[3], sys.argv[4], sys.argv[5], load(sys.argv[
 if mode == "fresh":
     if pr.get("merged") or pr.get("state") != "open":
         verdict("REFUSE", "the PR is " + ("already merged" if pr.get("merged") else str(pr.get("state"))))
-    why = base_mismatch(repo, (pr.get("base") or {}).get("ref"), expected)
+    why = base_mismatch(repo, (pr.get("base") or {}).get("ref"), expected) or release_ineligible(pr, expected)
     if why:
         verdict("REFUSE", why)
     if (pr.get("head") or {}).get("sha") != head:
@@ -311,6 +363,8 @@ if mode == "readback":
     verdict("OK", sha)
 
 reviews, statuses = docs(sys.argv[7]), docs(sys.argv[8])
+# a release line's own contexts (release-contexts-REPO.txt): each must be PRESENT and SUCCEED; skipped is not enough
+strict = required(sys.argv[9]) if len(sys.argv) > 9 and sys.argv[9] else []
 
 if pr.get("merged"):
     verdict("REFUSE", "the PR is already merged")
@@ -319,7 +373,7 @@ if pr.get("state") != "open":
 # Gitea sets draft for its own prefixes (WIP:, [WIP]); any title starting with the word WIP is refused too.
 if pr.get("draft") or re.match(r"\s*[\[(]?\s*WIP\b", pr.get("title") or "", re.I):
     verdict("REFUSE", "the PR is a draft or WIP")
-why = base_mismatch(repo, (pr.get("base") or {}).get("ref"), expected)
+why = base_mismatch(repo, (pr.get("base") or {}).get("ref"), expected) or release_ineligible(pr, expected)
 if why:
     verdict("REFUSE", why)
 cur = (pr.get("head") or {}).get("sha")
@@ -356,12 +410,21 @@ def worst(ctxs):
 
 failed = sorted(c for c, k in klass.items() if k == "failed")
 pending = sorted(c for c, k in klass.items() if k == "pending")
-missing = [p for p in req if not any(fnmatch.fnmatchcase(c, p) for c in latest)]
+missing = [p for p in req + strict if not any(fnmatch.fnmatchcase(c, p) for c in latest)]
 acks = sorted(c for c in latest if fnmatch.fnmatchcase(c, ACK))
 ack = worst(acks) if acks else "absent"
 summary = (f"{rv}; required: " + (", ".join(f"{p}={worst([c for c in latest if fnmatch.fnmatchcase(c, p)])}"
                                              for p in req) or "none")
+           + "".join(f"; release: {p}=" + (",".join(sorted({latest[c].get('status') or '?' for c in latest
+                                                              if fnmatch.fnmatchcase(c, p)})) or "missing")
+                     for p in strict)
            + f"; owner-ack={ack}; {len(latest)} contexts")
+# a release context that reported anything but success or pending (skipped included) refuses outright
+not_passed = sorted(c for p in strict for c in latest
+                    if fnmatch.fnmatchcase(c, p) and latest[c].get("status") not in ("success", "pending"))
+if not_passed:
+    verdict("REFUSE", "a release needs its release context(s) to have succeeded at the head: "
+            + ", ".join(f"{c}={latest[c].get('status')}" for c in not_passed) + " | " + summary)
 
 if mode == "pin" and ack in ("failed", "pending"):
     other = [c for c in failed if not matches(c, PIN_TOLERATED)]
@@ -392,7 +455,7 @@ gate() {
     && get_pages "/repos/$ORG/$REPO/pulls/$PR/reviews" "$WORK/reviews.jsonl" \
     && get_pages "/repos/$ORG/$REPO/commits/$HEAD_SHA/status" "$WORK/status.jsonl"; then
     VERDICT=$(py "$WORK/gate.py" "$1" "$CONTEXTS" "$REPO" "$BASE" "$HEAD_SHA" "$WORK/pr.json" \
-      "$WORK/reviews.jsonl" "$WORK/status.jsonl") || VERDICT="REFUSE the gate evaluation failed"
+      "$WORK/reviews.jsonl" "$WORK/status.jsonl" "$RELEASE_CONTEXTS") || VERDICT="REFUSE the gate evaluation failed"
   else
     VERDICT="READFAIL a gate read failed"
   fi
@@ -551,11 +614,14 @@ log "gate passed: ${VERDICT#OK }"
 hold_or_stop " (again, before the merge)"
 
 # fresh_read WHAT: read the PR again right before a merge POST, since Gitea's merge API takes no expected base. FRESH is
-# its live base. Anything but an open PR at FULL_HEAD_SHA with the expected base stops (exit 4) before the POST; the
-# trap deletes the token. Nothing was merged at that point: the plain merge has not been sent, or answered 405.
+# its live base. Anything but an open PR at FULL_HEAD_SHA with the expected base (and, into a release line, still an
+# eligible release PR) stops (exit 4) before the POST; the trap deletes the token. A read with no answer within
+# OWNER_MERGE_HELD_READ_SECONDS fails the same way. Nothing was merged at that point: the plain merge has not been
+# sent, or answered 405.
 FRESH=""
 fresh_read() {
-  get "/repos/$ORG/$REPO/pulls/$PR" "$WORK/fresh.json" || stop 4 "cannot re-read the PR before the $1; nothing merged"
+  get_held "/repos/$ORG/$REPO/pulls/$PR" "$WORK/fresh.json" \
+    || stop 4 "cannot re-read the PR before the $1 ($READ_ERR); nothing merged"
   VERDICT=$(py "$WORK/gate.py" fresh "$CONTEXTS" "$REPO" "$BASE" "$HEAD_SHA" "$WORK/fresh.json") \
     || VERDICT="REFUSE the pre-merge check failed"
   case $VERDICT in
@@ -580,11 +646,22 @@ if [ "$code" = 405 ] && grep -q 'Changed protected files' "$WORK/resp"; then
     log "no force_merge into $FRESH: a release line takes a plain merge only; the protected-files change stops here"
   fi
 fi
-revoke || exit 5
+# unverified WHY: the merge answered 200, but where it landed is not known. Said plainly, whatever the exit code.
+unverified() {
+  echo "[$(ts)] WARNING: the merge of $ORG/$REPO#$PR SUCCEEDED (HTTP 200), but its destination is UNVERIFIED: $1." \
+    "Read the PR now and check that it merged $HEAD_SHA into $BASE." >&2
+}
+if ! revoke; then
+  [ "$code" = 200 ] && unverified "the read-back was skipped, because the token's deletion was not confirmed"
+  exit 5
+fi
 [ "$code" = 200 ] || stop 4 "the merge was refused: HTTP $code"
 
-# The merge POST cannot be bound to the base, so read back where it landed.
-get "/repos/$ORG/$REPO/pulls/$PR" "$WORK/pr.json" || stop 4 "merged, but the PR could not be read back"
+# The merge POST cannot be bound to the base, so read back where it landed (bounded like the reads before it).
+if ! get_held "/repos/$ORG/$REPO/pulls/$PR" "$WORK/pr.json"; then
+  unverified "the read-back failed ($READ_ERR)"
+  exit 8
+fi
 VERDICT=$(py "$WORK/gate.py" readback "$CONTEXTS" "$REPO" "$BASE" "$HEAD_SHA" "$WORK/pr.json") \
   || VERDICT="REFUSE the read-back check failed"
 case $VERDICT in
@@ -593,5 +670,7 @@ case $VERDICT in
     echo "[$(ts)] MISMATCH: $ORG/$REPO#$PR ${VERDICT#MISMATCH }. The PR changed between the last read and the" \
       "merge POST: inspect that merge now and revert it if it is wrong." >&2
     exit 7 ;;
-  *) stop 4 "${VERDICT#REFUSE }" ;;
+  *)
+    unverified "${VERDICT#REFUSE }"
+    exit 8 ;;
 esac
