@@ -725,6 +725,8 @@ class Runtime(unittest.TestCase):
         sha = (w / f"{name}.sha256").read_bytes()
         r = self.upload(w, st)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        # its remote is in the environment: rclone keeps its config in memory and prints no missing-file notice
+        self.assertNotIn("Config file", r.stdout + r.stderr)
         # two PUTs, the ciphertext first, each with its Content-MD5 and If-None-Match: *, and nothing else: no
         # bucket check, no HEAD, no listing, no read-back, no tags
         self.assertEqual([(m, urllib.parse.urlsplit(p).path) for m, p, _ in st.requests],
@@ -942,6 +944,12 @@ class OffsiteVerifier(unittest.TestCase):
                    "lsf", "-R", "--files-only", "tcrypt:openbao-snapshots", check=False)
         return sorted(r.stdout.split()) if r.returncode == 0 else []
 
+    def drop(self, dst, name):
+        """Deletes one file of the destination through the crypt remote, as a lost or removed Drive file."""
+        docker("run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}", *HARDENED,
+               "-v", f"{dst}:/dst", "--tmpfs", "/tmp", *self.env(), "--entrypoint", "rclone", RCLONE_PIN,
+               "deletefile", f"tcrypt:openbao-snapshots/{name}")
+
     def test_tonights_pair_is_verified_copied_and_checked_once(self):
         src, dst = self.bucket(), self.box()
         old = self.put(src, 2 * 86400)
@@ -1051,6 +1059,120 @@ class OffsiteVerifier(unittest.TestCase):
         r, _ = self.verify(src, dst)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertEqual(self.offsite(dst), [name, f"{name}.sha256", f"{name}.verified"])
+
+    def test_a_verified_pair_missing_a_file_offsite_is_copied_and_checked_again(self):
+        # a pair is done only while its ciphertext, its sidecar AND its marker are all off-site: what is gone after a
+        # verified run is copied again and cryptchecked under a repair marker, closed only by that check; the verified
+        # marker is kept, never rewritten, and the run says, apart from routine progress, what was lost
+        for gone in ([".sha256"], [""], ["", ".sha256"]):
+            src, dst = self.bucket(), self.box()
+            name = self.put(src, 10 * 60)
+            r, _ = self.verify(src, dst)
+            self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+            for suffix in gone:
+                self.drop(dst, name + suffix)
+            r, calls = self.verify(src, dst, fake=True)
+            self.assertEqual(r.returncode, 0, f"{gone}: {r.stdout}{r.stderr}")
+            core, repairs, repaired = self.split(dst, name)
+            self.assertEqual(core, [name, f"{name}.sha256", f"{name}.verified"], gone)
+            self.assertEqual((len(repairs), repaired), (1, repairs), f"{gone}: one repair, closed")
+            self.assertIn("cryptcheck", [c.split()[0] for c in calls], gone)
+            self.assertFalse([c for c in calls if c.split()[0] == "copyto" and c.split()[2].endswith(".verified")],
+                             f"{gone}: the marker is not rewritten: {calls}")
+            self.assertIn(f"WARN lost off-site after verification: {' '.join(name + s for s in gone)}", r.stdout)
+            self.assertIn(f"copied again and checked: {name} (its marker kept)", r.stdout)
+            self.assertIn("repaired 1", r.stdout)
+            r, calls = self.verify(src, dst, fake=True)
+            self.assertEqual([c.split()[0] for c in calls], ["lsf", "lsf"], f"{gone}: whole again, skipped")
+
+    def test_a_repair_whose_cryptcheck_fails_is_checked_again_until_it_passes(self):
+        # the repair marker, written before the copy, keeps the pair from being skipped by its names until a check
+        # passes: a failed check of a re-copied file is never covered by the old marker
+        src, dst = self.bucket(), self.box()
+        name = self.put(src, 10 * 60)
+        self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+        self.drop(dst, f"{name}.sha256")
+        r, _ = self.verify(src, dst, env=["FAIL=cryptcheck"], fake=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"FAIL cryptcheck {name}", r.stdout)
+        core, repairs, repaired = self.split(dst, name)
+        self.assertEqual((core, len(repairs), repaired), ([name, f"{name}.sha256", f"{name}.verified"], 1, []))
+        r, calls = self.verify(src, dst, fake=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("cryptcheck", [c.split()[0] for c in calls], "all three names are there, yet it is checked")
+        self.assertEqual(self.split(dst, name)[1:], (repairs, repairs), "the pending repair is closed")
+
+    def test_a_kept_marker_attesting_other_bytes_fails_and_copies_nothing(self):
+        # both files gone off-site, and the bucket's pair rewritten (only the admin key could): the kept marker attests
+        # other bytes, so nothing is copied under it
+        src, dst = self.bucket(), self.box()
+        name = self.put(src, 10 * 60)
+        self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+        self.drop(dst, name)
+        self.drop(dst, f"{name}.sha256")
+        data = os.urandom(4096)
+        (src / name).write_bytes(data)
+        (src / f"{name}.sha256").write_text(f"{'0' * 64}  {name[:-5]}\n{hashlib.sha256(data).hexdigest()}  {name}\n")
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"FAIL marker hash mismatch {name}", r.stdout)
+        self.assertEqual(self.offsite(dst), [f"{name}.verified"])
+
+    def test_a_lost_file_whose_pair_left_the_bucket_is_reported(self):
+        src, dst = self.bucket(), self.box()
+        old = self.put(src, 2 * 86400)
+        new = self.put(src, 10 * 60)
+        self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+        self.drop(dst, f"{old}.sha256")
+        (src / old).unlink()
+        (src / f"{old}.sha256").unlink()
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"LOST off-site after verification, gone from the bucket: {old}", r.stdout)
+        self.assertIn("lost 1", r.stdout)
+        self.assertNotIn(f"LOST off-site after verification, gone from the bucket: {new}", r.stdout)
+
+    def test_an_open_repair_whose_pair_left_the_bucket_is_reported_lost(self):
+        # a re-copied file whose check failed stays unverified: once its pair has left the bucket nothing can check it,
+        # and all three names off-site must not pass for a verified pair
+        src, dst = self.bucket(), self.box()
+        name = self.put(src, 2 * 86400)
+        self.put(src, 10 * 60)
+        self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+        self.drop(dst, f"{name}.sha256")
+        self.assertEqual(self.verify(src, dst, env=["FAIL=cryptcheck"], fake=True)[0].returncode, 1)
+        (src / name).unlink()
+        (src / f"{name}.sha256").unlink()
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"LOST off-site after verification, gone from the bucket: {name}", r.stdout)
+        self.assertIn("lost 1", r.stdout)
+
+    def test_an_older_verified_pair_that_cannot_be_repaired_is_counted_lost_not_failed(self):
+        # older than 24h, what only the admin key could undo is logged and counted, never a failure every night: a kept
+        # marker attesting other bytes, or a bucket pair that no longer matches its own sidecar
+        for rewrite in (True, False):
+            src, dst = self.bucket(), self.box()
+            name = self.put(src, 2 * 86400)
+            self.put(src, 10 * 60)
+            self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+            self.drop(dst, name)
+            data = os.urandom(4096)
+            (src / name).write_bytes(data)
+            if rewrite:
+                (src / f"{name}.sha256").write_text(
+                    f"{'0' * 64}  {name[:-5]}\n{hashlib.sha256(data).hexdigest()}  {name}\n")
+            r, _ = self.verify(src, dst)
+            self.assertEqual(r.returncode, 0, f"rewrite={rewrite}: {r.stdout}{r.stderr}")
+            self.assertIn(f"LOST off-site after verification", r.stdout)
+            self.assertIn("lost 1", r.stdout, f"rewrite={rewrite}")
+            self.assertNotIn(name, self.offsite(dst), "nothing copied under the kept marker")
+
+    def split(self, dst, name):
+        """(the pair's files and verified marker, its repair markers' ids, the ids of those closed) off-site."""
+        names = self.offsite(dst)
+        ids = lambda kind: sorted(n[len(f"{name}.{kind}-"):] for n in names if n.startswith(f"{name}.{kind}-"))
+        return [n for n in names if n in (name, f"{name}.sha256", f"{name}.verified")], ids("repair"), ids("repaired")
 
 if __name__ == "__main__":
     unittest.main()
