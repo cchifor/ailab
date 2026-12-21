@@ -398,8 +398,8 @@ Only the admin key could undo any of these, so a loss signals ONCE, never nightl
   and fails; its retry finds that name and fails too, even if it repaired the pair meanwhile, so the Job fails and
   `OpenBaoSnapshotVerifyFailed` fires. The marker is off-site because the reader key cannot write the bucket. Read it
   (`rclone cat` through the `rclone-offsite-config` remote): what was found and the hashes there were (the kept
-  marker's line always; for a mismatch, the bucket's ciphertext digest and the sidecar's; a pair gone from the bucket
-  has only the kept one).
+  marker's line always, or, with the `.verified` gone too, the one the pair's last closed loss recorded; for a
+  mismatch, the bucket's ciphertext digest and the sidecar's; a pair gone from the bucket has only the kept one).
 - Every later Job logs `LOST (acknowledged)`, counts it in the summary (`lost N (acknowledged M)`) and passes, so a
   non-zero count stays visible in every log, even after the `.verified` is gone too.
 - Only a Job the alert watches (`rclone-openbao-<digits>`, as the schedule and the commands below name them) writes a
@@ -412,9 +412,10 @@ Only the admin key could undo any of these, so a loss signals ONCE, never nightl
 
 A lost pair is a lost restore point, not a lost vault, while newer verified pairs exist; if it was the newest, take a
 snapshot by hand (below). To bring it back, put the pair's original bytes into the bucket with the admin key. The next
-run checks them against the loss's recorded hash (when the `.verified` is gone too), repairs the pair, writes
-`<ciphertext>.restored-<Job name>` before closing any repair, and the loss is closed, so a later loss of the same pair
-signals again. Other bytes under its name stay lost. Nothing deletes a marker.
+run checks them against the loss's recorded hash (when the `.verified` is gone too, it then writes a new `.verified`
+first), repairs the pair, writes `<ciphertext>.restored-<Job name>` before closing any repair, and the loss is closed,
+so a later loss of the same pair signals again. Other bytes under its name stay lost, and fail every run while the
+pair is less than 24h old. Nothing deletes a marker.
 
 A run by hand, e.g. right after a risky write, then its verification. Name each with digits only, so the Failed
 alerts read them:
