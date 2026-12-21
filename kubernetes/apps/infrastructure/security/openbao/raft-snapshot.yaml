@@ -25,7 +25,7 @@
 #      gateway admin key).
 # VERIFICATION happens off-site, with the read-only key: CronJob `rclone-openbao` (backup-offsite/rclone-openbao-cronjob.yaml,
 # 01:00Z) lists the bucket, downloads each pair not yet at gdrive-crypt:openbao-snapshots, checks the ciphertext
-# against its sidecar BEFORE any Drive write, copies exactly the verified files (copy --immutable) and cryptchecks
+# against its sidecar BEFORE any Drive write, copies exactly the verified files (copyto --immutable) and cryptchecks
 # them. It fails without tonight's pair. OpenBaoSnapshotStale and OpenBaoSnapshotFailed (backup-rules.yaml) watch this
 # CronJob; OpenBaoSnapshotVerifyFailed and OpenBaoSnapshotUnverified watch the verifier.
 #
@@ -449,6 +449,9 @@ spec:
               env:
                 - { name: TMPDIR, value: /work }
                 - { name: HOME, value: /work }
+                # The remote is all in the environment (RCLONE_CONFIG_OBS_*): no config file, kept in memory, so rclone
+                # prints no "Config file not found" notice for each PUT.
+                - { name: RCLONE_CONFIG, value: /dev/null }
                 # The probe's settings (talos-backup/versitygw-probe.yaml): no CreateBucket pre-flight (the key
                 # cannot create buckets), the versitygw CA, path-style addressing.
                 - { name: RCLONE_S3_NO_CHECK_BUCKET, value: "true" }

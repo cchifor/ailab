@@ -200,7 +200,7 @@ two PUTs, the ciphertext and then its sha256 sidecar, and succeeds on their 2xx.
 bytes get 400 BadDigest, a replay or a collision 412, and either fails the Job. Verification is therefore a separate
 job with the read-only key: CronJob `rclone-openbao` (ns `backup-offsite`, 01:00Z) downloads each new pair, checks
 the ciphertext against the sidecar before any Drive write, copies exactly the verified files to the crypt remote
-with `copy --immutable`, cryptchecks them, marks the pair `.verified` only after that check, and fails without
+with `copyto --immutable`, cryptchecks them, marks the pair `.verified` only after that check, and fails without
 tonight's verified pair. What only the admin key could remove (old orphans and mismatches, foreign or future names)
 is logged, not failed on, so it cannot keep the verifier red. It is not a leg of the 04:00Z
 `rclone-offsite` run, whose 22h deadline and 48h staleness bound are too slow for a nightly restore point. Nothing
