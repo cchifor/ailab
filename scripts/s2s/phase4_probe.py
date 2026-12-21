@@ -63,10 +63,16 @@ OWN_TOKEN_FILE = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 HARNESS_CLIENT = "svc-harness"
 HARNESS_SUBJECT = "system:serviceaccount:strive-ailab:harness"
 CC_AUDIENCE = "svc-mcp"
-# D3 (ADR-034, restrict pre-flip): svc-harness may use client_credentials for svc-mcp only; every
-# other audience is token_exchange only. The fallback list is used only when the mounted extras
-# document cannot be read (no PyYAML); normally the audiences come from that document.
-D3_CC_AUDIENCES = (CC_AUDIENCE,)
+# ADR-034's 2026-12-21 amendment to decision 5 (the owner's decision of 2026-12-14): svc-harness
+# also uses client_credentials for svc-tms, with exactly the live-run eligibility read, never as a
+# delegated audience (platform check-gatekeeper-s2s-chart-contract.sh pins the same grant).
+TMS_AUDIENCE = "svc-tms"
+TMS_ELIGIBILITY_SCOPES = ["tms:live-run-eligibility:read"]
+# D3 (ADR-034 decision 5, restrict pre-flip, and its amendment): svc-harness may use
+# client_credentials for svc-mcp and svc-tms only, in sorted order; every other audience is
+# token_exchange only. The fallback list is used only when the mounted extras document cannot be
+# read (no PyYAML); normally the audiences come from that document.
+D3_CC_AUDIENCES = (CC_AUDIENCE, TMS_AUDIENCE)
 D3_TX_ONLY_AUDIENCES = (
     "svc-integration",
     "svc-airlock",
@@ -646,12 +652,30 @@ def harness_policy(doc):
             policy["tx_only"].append(audience)
     if open_cc != list(D3_CC_AUDIENCES):
         policy["problems"].append(
-            "D3: client_credentials is open for %s, expected only %s" % (", ".join(open_cc) or "none", CC_AUDIENCE)
+            "D3: client_credentials is open for %s, expected only %s"
+            % (", ".join(open_cc) or "none", ", ".join(D3_CC_AUDIENCES))
         )
+    policy["problems"].extend(_tms_grant_problems(entry, audiences))
     cc_cfg = audiences.get(CC_AUDIENCE)
     if isinstance(cc_cfg, dict) and isinstance(cc_cfg.get("scopes"), list):
         policy["scopes"] = [str(s) for s in cc_cfg["scopes"]]
     return policy
+
+
+def _tms_grant_problems(entry, audiences):
+    """The amendment's bounds on svc-tms: the one scope, client_credentials only, never delegated."""
+    cfg = audiences.get(TMS_AUDIENCE)
+    if not isinstance(cfg, dict):
+        return []  # an absent svc-tms is already the D3 audience mismatch above
+    problems = []
+    if cfg.get("scopes") != TMS_ELIGIBILITY_SCOPES:
+        problems.append("D3: svc-tms scopes %r != %r" % (cfg.get("scopes"), TMS_ELIGIBILITY_SCOPES))
+    if cfg.get("grant_types") != [GRANT_CLIENT_CREDENTIALS]:
+        problems.append("D3: svc-tms grant_types %r != %r" % (cfg.get("grant_types"), [GRANT_CLIENT_CREDENTIALS]))
+    may_act = entry.get("may_act_for_audiences")
+    if isinstance(may_act, list) and TMS_AUDIENCE in may_act:
+        problems.append("D3: svc-tms in may_act_for_audiences")
+    return problems
 
 
 # ── Report and modes ────────────────────────────────────────────────────────
