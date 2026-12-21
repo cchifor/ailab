@@ -254,7 +254,8 @@ spec:
             description: >-
               An rclone-openbao Job (backup-offsite, 01:00Z) failed after its last success (or before its first): tonight's snapshot is
               missing, its sidecar never arrived, a ciphertext did not match its sidecar's sha256 (MISMATCH: that
-              pair was not copied), or a listing, copy or cryptcheck against Drive failed. Read the Job's log; it
+              pair was not copied), a verified pair was newly LOST off-site (signalled once: later runs, a re-run by hand
+              included, count it as acknowledged), or a listing, copy or cryptcheck against Drive failed. Read the Job's log; it
               names the object and the step. A MISMATCH or a missing sidecar is the uploader's night: check the
               openbao-snapshot Job of the same date. Re-run with
               `kubectl -n backup-offsite create job --from=cronjob/rclone-openbao rclone-openbao-$(date -u +%s)`.
@@ -269,8 +270,10 @@ spec:
             summary: "No verified OpenBao raft snapshot in >26h"
             description: >-
               The rclone-openbao verifier (backup-offsite, 01:00Z) has not succeeded for over 26 hours, or never
-              has. It fails without tonight's verified pair, so no snapshot has been checked against its sidecar or
-              copied to Drive since. Check `kubectl -n backup-offsite get cronjob,jobs -l
+              has. It fails without tonight's verified pair, so usually no snapshot has been checked against its
+              sidecar or copied to Drive since; a run that failed only on a newly LOST pair (FAIL LOST in
+              its log) verified tonight's: re-run it once by hand, which counts the loss as acknowledged
+              and clears this alert and OpenBaoSnapshotVerifyFailed. Check `kubectl -n backup-offsite get cronjob,jobs -l
               app.kubernetes.io/name=rclone-openbao` and the latest Job's log, and OpenBaoSnapshotStale for the
               uploader. See docs/runbooks/openbao-recovery.md "Raft snapshot".
         # ── versitygw round-trip probe (W4) ────────────────────────────────────────────────────────

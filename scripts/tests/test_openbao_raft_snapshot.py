@@ -20,7 +20,9 @@ image pins, against disposable OpenBao 2.6.2 servers holding synthetic data only
     a replayed name fails it and replaces nothing;
   * the verifier (rclone-openbao), against local stand-in remotes and a real rclone crypt remote: it copies a verified
     pair once, refuses a digest mismatch before anything reaches the destination, fails without tonight's pair, on a
-    sidecar missing past the grace period, on a failed listing, copy or cryptcheck, and only logs older orphans;
+    sidecar missing past the grace period, on a failed listing, copy or cryptcheck, and only logs older orphans; it
+    repairs a verified pair missing a file off-site, counted when the repair closes, and signals a verified pair it
+    cannot repair (LOST) once: a `.lost-<id>` marker and one failed Job, then acknowledged until a repair closes it;
   * drill.sh, the `restore -force` proof: it inventories a "live" vault, snapshots it, restores it into a throwaway
     server with different keys, unseals that with the live key and prints MATCH; with another vault's unseal key, or
     a cluster_id that is not the live vault's, it prints MISMATCH and exits 1; no key, token, value or path name
@@ -250,7 +252,9 @@ class Manifests(unittest.TestCase):
         (c,) = p["containers"]
         self.assertEqual(c["image"], RCLONE_PIN)
         self.assertEqual(c["command"], ["/bin/sh", "-c"])
-        self.assertFalse([e for e in c.get("env", []) if "valueFrom" in e])  # no key in the environment
+        # no key in the environment: the one value from the API is the Job's name (a lost pair signals once per Job)
+        self.assertEqual([(e["name"], e["valueFrom"]) for e in c.get("env", []) if "valueFrom" in e],
+                         [("OB_JOB", {"fieldRef": {"fieldPath": "metadata.labels['batch.kubernetes.io/job-name']"}})])
         self.assertIs(c["securityContext"]["readOnlyRootFilesystem"], True)
         vols = {v["name"]: v for v in p["volumes"]}
         (reader,) = [v for v in vols.values() if v.get("secret", {}).get("secretName") == "openbao-snapshots-reader"]
@@ -277,6 +281,12 @@ class Manifests(unittest.TestCase):
         self.assertLess(check, marker)
         self.assertIn('grep -qxF "$c.verified" /tmp/dst.list', s)  # done = the marker, never the names alone
         self.assertIn('FLAGS="--immutable ', s)
+        writes = re.findall(r'rclone copyto (\S+) "\$DST/(\S+)"([^;|}]*)', s)
+        self.assertEqual(sorted(d for _, d, _ in writes),  # ciphertext, sidecar, .verified, repair, repaired, lost, restored
+                         sorted(['$c', '$c.sha256', '$c.verified', '$R', '$c.repaired-${r#"$c".repair-}', '$1.lost-$JOB',
+                                 '$c.restored-${l#"$c".lost-}']))
+        for src, dst, rest in writes:
+            self.assertIn("$FLAGS", rest, f"every write off-site is --immutable: {dst}")
         for ln in s.splitlines():
             if "rclone " in ln and not ln.strip().startswith("#"):
                 self.assertNotIn("|", ln.replace("||", ""), ln)  # a pipe would hide rclone's exit status
@@ -877,9 +887,13 @@ class OffsiteVerifier(unittest.TestCase):
     destination a real rclone crypt remote over a directory (gdrive-crypt is one over Drive). OB_NOW pins the clock
     to 2026-12-22T00:40:00Z, ten minutes after the 00:30Z run."""
     NOW = 1797900000
-    # logs every call, then runs the real rclone; FAIL=cryptcheck makes that one call fail
+    # logs every call, then runs the real rclone; FAIL=cryptcheck makes that one call fail, FAILON=<text> every call
+    # naming it; DUP=<name> lists that destination name twice, as Drive can hold two files under one name
     LOGGING = ('#!/bin/sh\necho "$*" >> /tmp/calls\n'
                '[ "${FAIL:-}" != "$1" ] || { echo "stand-in: $1 failed"; exit 1; }\n'
+               'case "$*" in *"${FAILON:-//none//}"*) echo "stand-in: ${FAILON} failed"; exit 1;; esac\n'
+               'if [ -n "${DUP:-}" ] && [ "$1" = lsf ] && [ "$2" = tcrypt:openbao-snapshots ]; then\n'
+               '  /usr/local/bin/rclone "$@" || exit $?; echo "$DUP"; exit 0; fi\n'
                'exec /usr/local/bin/rclone "$@"\n')
 
     @classmethod
@@ -926,10 +940,11 @@ class OffsiteVerifier(unittest.TestCase):
                 "-e", "RCLONE_CONFIG_TCRYPT_REMOTE=/dst", "-e", f"RCLONE_CONFIG_TCRYPT_PASSWORD={self.password}"]
 
     def verify(self, src, dst, dst_ro=False, env=(), fake=False):
+        """One run; each call is its own Job unless env names one (OB_JOB=<the same name> is that Job's retry)."""
         tmp = self.box()
         args = ["run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}", *HARDENED,
                 "-v", f"{tmp}:/tmp", "-v", f"{src.parent}:/src:ro", "-v", f"{dst}:/dst" + (":ro" if dst_ro else ""),
-                *self.env(), *[x for e in env for x in ("-e", e)]]
+                *self.env(), "-e", f"OB_JOB={self.job()}", *[x for e in env for x in ("-e", e)]]
         if fake:
             args += ["-v", f"{self.fake}:/fake:ro",
                      "-e", "PATH=/fake:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"]
@@ -943,6 +958,25 @@ class OffsiteVerifier(unittest.TestCase):
                    "-v", f"{dst}:/dst:ro", "--tmpfs", "/tmp", *self.env(), "--entrypoint", "rclone", RCLONE_PIN,
                    "lsf", "-R", "--files-only", "tcrypt:openbao-snapshots", check=False)
         return sorted(r.stdout.split()) if r.returncode == 0 else []
+
+    @staticmethod
+    def job():
+        """A Job name as the CronJob controller or the runbook's `create job` gives it, the ones the alert watches."""
+        return f"rclone-openbao-{uuid.uuid4().int % 10**10}"
+
+    def cat(self, dst, name):
+        """One destination file's content, decrypted through the crypt remote."""
+        return docker("run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}", *HARDENED,
+                      "-v", f"{dst}:/dst:ro", "--tmpfs", "/tmp", *self.env(), "--entrypoint", "rclone", RCLONE_PIN,
+                      "cat", f"tcrypt:openbao-snapshots/{name}").stdout
+
+    def restore(self, dst, name, data):
+        """Writes one file back to the destination through the crypt remote, as a file restored from Drive's trash."""
+        box = self.box()
+        (box / name).write_bytes(data)
+        docker("run", "--rm", "--network", "none", "--user", f"{os.getuid()}:{os.getgid()}", *HARDENED,
+               "-v", f"{dst}:/dst", "-v", f"{box}:/in:ro", "--tmpfs", "/tmp", *self.env(), "--entrypoint", "rclone",
+               RCLONE_PIN, "copyto", f"/in/{name}", f"tcrypt:openbao-snapshots/{name}")
 
     def drop(self, dst, name):
         """Deletes one file of the destination through the crypt remote, as a lost or removed Drive file."""
@@ -1095,12 +1129,16 @@ class OffsiteVerifier(unittest.TestCase):
         r, _ = self.verify(src, dst, env=["FAIL=cryptcheck"], fake=True)
         self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
         self.assertIn(f"FAIL cryptcheck {name}", r.stdout)
+        self.assertIn(f"WARN lost off-site after verification: {name}.sha256", r.stdout)
+        self.assertIn("; repaired 0;", r.stdout, "a repair is counted when it closes, not when it is found")
         core, repairs, repaired = self.split(dst, name)
         self.assertEqual((core, len(repairs), repaired), ([name, f"{name}.sha256", f"{name}.verified"], 1, []))
         r, calls = self.verify(src, dst, fake=True)
         self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
         self.assertIn("cryptcheck", [c.split()[0] for c in calls], "all three names are there, yet it is checked")
         self.assertEqual(self.split(dst, name)[1:], (repairs, repairs), "the pending repair is closed")
+        self.assertIn(f"copied again and checked: {name}", r.stdout)
+        self.assertIn("; repaired 1;", r.stdout, "the closing run counts it")
 
     def test_a_kept_marker_attesting_other_bytes_fails_and_copies_nothing(self):
         # both files gone off-site, and the bucket's pair rewritten (only the admin key could): the kept marker attests
@@ -1118,21 +1156,277 @@ class OffsiteVerifier(unittest.TestCase):
         self.assertIn(f"FAIL marker hash mismatch {name}", r.stdout)
         self.assertEqual(self.offsite(dst), [f"{name}.verified"])
 
-    def test_a_lost_file_whose_pair_left_the_bucket_is_reported(self):
+    def lost_once(self, src, dst, name, found):
+        """A new loss: this Job fails, writes ONE <name>.lost-<id> attesting `found`, and so does its retry (the same
+        Job: the alert reads the Job, which fails only when both attempts do); the next Job logs it as acknowledged,
+        counts it and passes. Returns the lost marker's content."""
+        job = self.job()
+        before = self.ids(self.offsite(dst), name, "lost")
+        for attempt in (1, 2):
+            r, _ = self.verify(src, dst, env=[f"OB_JOB={job}"])
+            self.assertEqual(r.returncode, 1, f"attempt {attempt}: {r.stdout}{r.stderr}")
+            self.assertIn(f"FAIL LOST off-site after verification: {name}", r.stdout)
+            self.assertIn("; lost 1 (acknowledged 0);", r.stdout)
+            self.assertEqual([i for i in self.ids(self.offsite(dst), name, "lost") if i not in before], [job])
+        lid = job
+        body = self.cat(dst, f"{name}.lost-{lid}")
+        self.assertIn(found, body)
+        self.assertIn(f"job {job}\n", body)
+        for night in (1, 2):
+            r, calls = self.verify(src, dst, fake=True)
+            self.assertEqual(r.returncode, 0, f"night {night}: {r.stdout}{r.stderr}")
+            self.assertIn(f"LOST (acknowledged): {name}", r.stdout)
+            self.assertIn("; lost 1 (acknowledged 1);", r.stdout, "never silently absorbed: counted every night")
+            self.assertEqual(self.ids(self.offsite(dst), name, "lost"), sorted(before + [lid]), "one signal, one marker")
+            self.assertFalse([c for c in calls if c.split()[0] == "copyto" and f"tcrypt:openbao-snapshots/{name}" in c],
+                             f"nothing written for an acknowledged loss: {calls}")
+        return body
+
+    def gone(self, src, dst, ago=2 * 86400):
+        """A verified pair whose sidecar is lost off-site and whose pair left the bucket: (its name, its bucket bytes)."""
+        name = self.put(src, ago)
+        self.put(src, 10 * 60)
+        self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+        saved = {n: (src / n).read_bytes() for n in (name, f"{name}.sha256")}
+        self.drop(dst, f"{name}.sha256")
+        for n in saved:
+            (src / n).unlink()
+        return name, saved
+
+    def test_a_retry_that_repairs_the_pair_still_fails_the_job_that_signalled(self):
+        # the pair comes back between the two attempts: the retry repairs it and closes the loss, but its Job signalled
+        # the loss, so it fails too: a Job that succeeds on retry would never reach the alert
+        src, dst = self.bucket(), self.box()
+        name, saved = self.gone(src, dst)
+        job = self.job()
+        self.assertEqual(self.verify(src, dst, env=[f"OB_JOB={job}"])[0].returncode, 1)
+        for n, b in saved.items():
+            (src / n).write_bytes(b)
+        r, _ = self.verify(src, dst, env=[f"OB_JOB={job}"])
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"copied again and checked: {name}", r.stdout)
+        self.assertIn(f"FAIL this Job ({job}) signalled a loss in an earlier attempt: {name}.lost-{job}", r.stdout)
+        self.assertEqual(self.ids(self.offsite(dst), name, "restored"), [job])
+        r, calls = self.verify(src, dst, fake=True)
+        self.assertEqual((r.returncode, [c.split()[0] for c in calls]), (0, ["lsf", "lsf"]), r.stdout)
+
+    def test_overlapping_jobs_that_both_signal_both_fail(self):
+        # a manual Job overlapping the scheduled one: both list before either writes, both write; neither retry may
+        # acknowledge the other's marker into a success, so both Jobs fail (two signals, never none)
+        src, dst = self.bucket(), self.box()
+        name, _ = self.gone(src, dst)
+        a, b = self.job(), self.job()
+        self.assertEqual(self.verify(src, dst, env=[f"OB_JOB={a}"])[0].returncode, 1)
+        self.restore(dst, f"{name}.lost-{b}", self.cat(dst, f"{name}.lost-{a}").replace(a, b).encode())
+        for job in (a, b):
+            r, _ = self.verify(src, dst, env=[f"OB_JOB={job}"])
+            self.assertEqual(r.returncode, 1, f"{job}: {r.stdout}{r.stderr}")
+            self.assertIn(f"FAIL this Job ({job}) signalled", r.stdout)
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("; lost 1 (acknowledged 1);", r.stdout)
+
+    def test_a_run_the_alert_does_not_watch_signals_nothing_for_a_watched_job(self):
+        # a run without a Job name, or one whose name the alert does not match, fails on a new loss and writes no
+        # marker: its failure pages nobody, so it must not use up the signal; a hand-made marker with another id counts
+        # for nothing either; the next watched Job signals
+        src, dst = self.bucket(), self.box()
+        name, _ = self.gone(src, dst)
+        self.restore(dst, f"{name}.lost-manual", b"lost by hand\njob manual\n")
+        for job in ("", "rclone-openbao-manual"):
+            r, _ = self.verify(src, dst, env=[f"OB_JOB={job}"])
+            self.assertEqual(r.returncode, 1, f"{job!r}: {r.stdout}{r.stderr}")
+            self.assertIn("is not a watched Job: no marker", r.stdout)
+            self.assertEqual(self.ids(self.offsite(dst), name, "lost"), ["manual"])
+        self.lost_once(src, dst, name, "gone from the bucket")
+
+    def test_a_marker_that_cannot_be_written_signals_again_next_night(self):
+        src, dst = self.bucket(), self.box()
+        name, _ = self.gone(src, dst)
+        r, _ = self.verify(src, dst, env=["FAILON=.lost-"], fake=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"FAIL lost marker {name}", r.stdout)
+        self.assertEqual(self.ids(self.offsite(dst), name, "lost"), [])
+        self.lost_once(src, dst, name, "gone from the bucket")
+
+    def test_a_lost_pair_whose_verified_marker_is_gone_too_stays_lost_until_verified_again(self):
+        # its .verified lost off-site as well: the open loss still counts it, and holds the hash the bucket's bytes must
+        # match; other bytes under its name stay lost, the verified ones are verified again and close the loss
+        src, dst = self.bucket(), self.box()
+        name, saved = self.gone(src, dst)
+        self.lost_once(src, dst, name, "gone from the bucket")
+        self.drop(dst, f"{name}.verified")
+        self.drop(dst, name)  # nothing left off-site for a cryptcheck to catch other bytes with: only the loss's hash
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"LOST (acknowledged): {name}: gone from the bucket; off-site it lacks {name} {name}.sha256 "
+                      f"{name}.verified", r.stdout)
+        data = os.urandom(4096)
+        (src / name).write_bytes(data)
+        (src / f"{name}.sha256").write_text(f"{'0' * 64}  {name[:-5]}\n{hashlib.sha256(data).hexdigest()}  {name}\n")
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"LOST (acknowledged): {name}: its loss attests other bytes", r.stdout)
+        self.assertNotIn(f"{name}.verified", self.offsite(dst))
+        (src / f"{name}.sha256").write_bytes(saved[f"{name}.sha256"])  # other bytes under the original sidecar
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"LOST (acknowledged): {name}: its bucket pair mismatches its sidecar", r.stdout)
+        self.assertIn("; lost 1 (acknowledged 1);", r.stdout, "the open loss stays counted, not an older mismatch")
+        for n, b in saved.items():
+            (src / n).write_bytes(b)
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"verified and copied: {name} (ciphertext sha256 {hashlib.sha256(saved[name]).hexdigest()}), its loss closed",
+                      r.stdout)
+        self.assertIn("; repaired 1; lost 0 (acknowledged 0);", r.stdout)
+        names = self.offsite(dst)
+        self.assertIn(f"{name}.verified", names)
+        self.assertEqual(self.ids(names, name, "restored"), self.ids(names, name, "lost"))
+
+    def test_a_recent_lost_pair_with_other_bytes_fails_every_run_within_24h(self):
+        # within 24h a pair whose bucket bytes are not the verified ones fails nightly, as a kept marker's mismatch does:
+        # an acknowledged loss must not let a recent pair pass unverified
+        src, dst = self.bucket(), self.box()
+        name, _ = self.gone(src, dst, ago=2 * 3600)
+        self.lost_once(src, dst, name, "gone from the bucket")
+        self.drop(dst, f"{name}.verified")
+        data = os.urandom(4096)
+        (src / name).write_bytes(data)
+        (src / f"{name}.sha256").write_text(f"{'0' * 64}  {name[:-5]}\n{hashlib.sha256(data).hexdigest()}  {name}\n")
+        for night in (1, 2):
+            r, _ = self.verify(src, dst)
+            self.assertEqual(r.returncode, 1, f"night {night}: {r.stdout}{r.stderr}")
+            self.assertIn(f"FAIL loss hash mismatch {name}", r.stdout)
+            self.assertNotIn(f"{name}.verified", self.offsite(dst))
+
+    def test_a_failed_verified_write_keeps_the_loss_open(self):
+        # a lost pair whose .verified is gone too is verified again: its new .verified lands before the loss closes, so
+        # a failed write leaves the loss open (and its hash in force) for the next run, never an untracked pair
+        src, dst = self.bucket(), self.box()
+        name, saved = self.gone(src, dst)
+        self.lost_once(src, dst, name, "gone from the bucket")
+        (lid,) = self.ids(self.offsite(dst), name, "lost")
+        self.drop(dst, f"{name}.verified")
+        for n, b in saved.items():
+            (src / n).write_bytes(b)
+        r, _ = self.verify(src, dst, env=[f"FAILON={name}.verified"], fake=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertEqual(self.ids(self.offsite(dst), name, "restored"), [], "the loss stays open")
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertEqual(self.ids(self.offsite(dst), name, "restored"), [lid])
+
+    def test_a_restored_pair_that_is_lost_again_without_its_verified_signals_with_the_recorded_hash(self):
+        # a loss closed once, then the .verified and a file are lost off-site and the pair leaves the bucket: the new
+        # loss is signalled once (not a nightly marker-read failure), carrying the hash the closed loss recorded
+        src, dst = self.bucket(), self.box()
+        name, saved = self.gone(src, dst)
+        sha = hashlib.sha256(saved[name]).hexdigest()
+        self.lost_once(src, dst, name, "gone from the bucket")
+        for n, b in saved.items():
+            (src / n).write_bytes(b)
+        self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+        self.drop(dst, f"{name}.verified")
+        self.drop(dst, f"{name}.sha256")
+        for n in saved:
+            (src / n).unlink()
+        body = self.lost_once(src, dst, name, "gone from the bucket")
+        self.assertIn(f"ciphertext sha256 {sha}, cryptcheck OK", body)
+
+    def test_a_closed_loss_still_holds_the_hash_when_the_verified_marker_is_gone(self):
+        # restored once, then its .verified and both files are lost off-site while the bucket holds other, consistent
+        # bytes under its name: the closed loss's recorded hash still rules, so they are a new loss, never verified afresh
+        src, dst = self.bucket(), self.box()
+        name, saved = self.gone(src, dst)
+        self.lost_once(src, dst, name, "gone from the bucket")
+        for n, b in saved.items():
+            (src / n).write_bytes(b)
+        self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+        for n in (name, f"{name}.sha256", f"{name}.verified"):
+            self.drop(dst, n)
+        data = os.urandom(4096)
+        (src / name).write_bytes(data)
+        (src / f"{name}.sha256").write_text(f"{'0' * 64}  {name[:-5]}\n{hashlib.sha256(data).hexdigest()}  {name}\n")
+        body = self.lost_once(src, dst, name, f"its loss attests other bytes: the bucket's ciphertext sha256 "
+                                              f"{hashlib.sha256(data).hexdigest()}")
+        self.assertIn(f"ciphertext sha256 {hashlib.sha256(saved[name]).hexdigest()}, cryptcheck OK", body)
+        self.assertNotIn(f"{name}.verified", self.offsite(dst))
+
+    def test_verifying_a_lost_pair_again_closes_its_open_repair_too(self):
+        # a repair whose check failed, then the pair left the bucket (LOST, open repair) and its .verified was lost too;
+        # the original bytes come back: the new verification closes the loss AND the repair, counted once
+        src, dst = self.bucket(), self.box()
+        name = self.put(src, 2 * 86400)
+        self.put(src, 10 * 60)
+        self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+        saved = {n: (src / n).read_bytes() for n in (name, f"{name}.sha256")}
+        self.drop(dst, f"{name}.sha256")
+        self.assertEqual(self.verify(src, dst, env=["FAIL=cryptcheck"], fake=True)[0].returncode, 1)
+        for n in saved:
+            (src / n).unlink()
+        self.lost_once(src, dst, name, "gone from the bucket")
+        self.drop(dst, f"{name}.verified")
+        for n, b in saved.items():
+            (src / n).write_bytes(b)
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("; repaired 1;", r.stdout)
+        names = self.offsite(dst)
+        self.assertEqual(self.ids(names, name, "repaired"), self.ids(names, name, "repair"), "the repair is closed")
+        self.assertEqual(self.ids(names, name, "restored"), self.ids(names, name, "lost"))
+        r, calls = self.verify(src, dst, fake=True)
+        self.assertEqual((r.returncode, [c.split()[0] for c in calls]), (0, ["lsf", "lsf"]), r.stdout)
+
+    def test_the_loss_closes_before_the_repair_so_a_failed_close_leaves_an_open_repair(self):
+        src, dst = self.bucket(), self.box()
+        name, saved = self.gone(src, dst)
+        self.lost_once(src, dst, name, "gone from the bucket")
+        for n, b in saved.items():
+            (src / n).write_bytes(b)
+        r, _ = self.verify(src, dst, env=["FAILON=.repaired-"], fake=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn("; repaired 0;", r.stdout)
+        names = self.offsite(dst)
+        self.assertEqual(self.ids(names, name, "restored"), self.ids(names, name, "lost"))
+        self.assertEqual((len(self.ids(names, name, "repair")), self.ids(names, name, "repaired")), (1, []))
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("; repaired 1;", r.stdout)
+
+    def test_a_duplicated_name_offsite_fails_and_nothing_is_trusted_or_closed(self):
+        # Drive can hold two files under one name; a check would pass against one of them while the other stays
+        src, dst = self.bucket(), self.box()
+        name = self.put(src, 10 * 60)
+        self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+        r, calls = self.verify(src, dst, env=[f"DUP={name}"], fake=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"FAIL duplicate names off-site for {name}", r.stdout)
+        self.assertEqual([c.split()[0] for c in calls], ["lsf", "lsf"])
+        # most of all once the pair has left the bucket, where nothing can check it again
+        self.put(src, 5 * 60)
+        (src / name).unlink()
+        (src / f"{name}.sha256").unlink()
+        r, _ = self.verify(src, dst, env=[f"DUP={name}.sha256"], fake=True)
+        self.assertEqual(r.returncode, 1, r.stdout + r.stderr)
+        self.assertIn(f"FAIL duplicate names off-site for {name}", r.stdout)
+        r, _ = self.verify(src, dst, env=[f"DUP=sub/{name}\nsub/{name}"], fake=True)  # listed twice, in a subdirectory
+        self.assertEqual(r.returncode, 0, f"a name elsewhere is not this pair's: {r.stdout}{r.stderr}")
+
+    def test_a_lost_file_whose_pair_left_the_bucket_signals_once(self):
         src, dst = self.bucket(), self.box()
         old = self.put(src, 2 * 86400)
         new = self.put(src, 10 * 60)
+        sha = hashlib.sha256((src / old).read_bytes()).hexdigest()
         self.assertEqual(self.verify(src, dst)[0].returncode, 0)
         self.drop(dst, f"{old}.sha256")
         (src / old).unlink()
         (src / f"{old}.sha256").unlink()
-        r, _ = self.verify(src, dst)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"LOST off-site after verification, gone from the bucket: {old}", r.stdout)
-        self.assertIn("lost 1", r.stdout)
-        self.assertNotIn(f"LOST off-site after verification, gone from the bucket: {new}", r.stdout)
+        body = self.lost_once(src, dst, old, f"gone from the bucket; off-site it lacks {old}.sha256")
+        self.assertIn(f"ciphertext sha256 {sha}, cryptcheck OK", body, "the kept marker's hash is attested")
+        self.assertNotIn(new, self.verify(src, dst)[0].stdout)
 
-    def test_an_open_repair_whose_pair_left_the_bucket_is_reported_lost(self):
+    def test_an_open_repair_whose_pair_left_the_bucket_signals_once(self):
         # a re-copied file whose check failed stays unverified: once its pair has left the bucket nothing can check it,
         # and all three names off-site must not pass for a verified pair
         src, dst = self.bucket(), self.box()
@@ -1141,38 +1435,103 @@ class OffsiteVerifier(unittest.TestCase):
         self.assertEqual(self.verify(src, dst)[0].returncode, 0)
         self.drop(dst, f"{name}.sha256")
         self.assertEqual(self.verify(src, dst, env=["FAIL=cryptcheck"], fake=True)[0].returncode, 1)
+        (rid,) = self.split(dst, name)[1]
         (src / name).unlink()
         (src / f"{name}.sha256").unlink()
-        r, _ = self.verify(src, dst)
-        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
-        self.assertIn(f"LOST off-site after verification, gone from the bucket: {name}", r.stdout)
-        self.assertIn("lost 1", r.stdout)
+        self.lost_once(src, dst, name, f"gone from the bucket; off-site it lacks nothing; open repair {name}.repair-{rid}")
 
-    def test_an_older_verified_pair_that_cannot_be_repaired_is_counted_lost_not_failed(self):
-        # older than 24h, what only the admin key could undo is logged and counted, never a failure every night: a kept
-        # marker attesting other bytes, or a bucket pair that no longer matches its own sidecar
+    def test_an_older_verified_pair_that_cannot_be_repaired_signals_once(self):
+        # older than 24h, what only the admin key could undo fails ONE Job, never every night: a kept marker attesting
+        # other bytes, or a bucket pair that no longer matches its own sidecar; the lost marker names both hashes
         for rewrite in (True, False):
             src, dst = self.bucket(), self.box()
             name = self.put(src, 2 * 86400)
             self.put(src, 10 * 60)
+            kept = hashlib.sha256((src / name).read_bytes()).hexdigest()
             self.assertEqual(self.verify(src, dst)[0].returncode, 0)
             self.drop(dst, name)
             data = os.urandom(4096)
             (src / name).write_bytes(data)
+            got = hashlib.sha256(data).hexdigest()
             if rewrite:
-                (src / f"{name}.sha256").write_text(
-                    f"{'0' * 64}  {name[:-5]}\n{hashlib.sha256(data).hexdigest()}  {name}\n")
-            r, _ = self.verify(src, dst)
-            self.assertEqual(r.returncode, 0, f"rewrite={rewrite}: {r.stdout}{r.stderr}")
-            self.assertIn(f"LOST off-site after verification", r.stdout)
-            self.assertIn("lost 1", r.stdout, f"rewrite={rewrite}")
+                (src / f"{name}.sha256").write_text(f"{'0' * 64}  {name[:-5]}\n{got}  {name}\n")
+                found = f"its kept marker attests other bytes: the bucket's ciphertext sha256 {got}"
+            else:
+                found = f"its bucket pair mismatches its sidecar: ciphertext sha256 {got}, sidecar {kept}"
+            body = self.lost_once(src, dst, name, found)
+            self.assertIn(f"ciphertext sha256 {kept}, cryptcheck OK", body, f"rewrite={rewrite}")
             self.assertNotIn(name, self.offsite(dst), "nothing copied under the kept marker")
+
+    def test_a_repair_closes_the_loss_and_a_new_loss_signals_again(self):
+        # the pair comes back to the bucket (the admin key restored it): the repair that closes the pair closes the loss
+        # too, so a later loss of the same pair is a new loss with its own signal, never covered by the first
+        src, dst = self.bucket(), self.box()
+        name = self.put(src, 2 * 86400)
+        self.put(src, 10 * 60)
+        self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+        saved = {n: (src / n).read_bytes() for n in (name, f"{name}.sha256")}
+        self.drop(dst, f"{name}.sha256")
+        for n in saved:
+            (src / n).unlink()
+        self.lost_once(src, dst, name, "gone from the bucket")
+        (first,) = self.ids(self.offsite(dst), name, "lost")
+        for n, b in saved.items():
+            (src / n).write_bytes(b)  # the same bytes under a new modtime, as a re-upload leaves them
+        r, calls = self.verify(src, dst, fake=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertFalse([c for c in calls if c.split()[0] == "copyto" and c.split()[2] == f"tcrypt:openbao-snapshots/{name}"],
+                         f"the ciphertext still off-site is checked, never copied over: {calls}")
+        self.assertIn(f"copied again and checked: {name}", r.stdout)
+        self.assertIn("; repaired 1; lost 0 (acknowledged 0);", r.stdout)
+        names = self.offsite(dst)
+        self.assertEqual((self.ids(names, name, "lost"), self.ids(names, name, "restored")), ([first], [first]))
+        self.assertIn(f"{name}.sha256", names)
+        r, calls = self.verify(src, dst, fake=True)
+        self.assertEqual([c.split()[0] for c in calls], ["lsf", "lsf"], "whole, verified, nothing open: skipped")
+        self.drop(dst, f"{name}.sha256")
+        for n in saved:
+            (src / n).unlink()
+        self.lost_once(src, dst, name, "gone from the bucket")
+        names = self.offsite(dst)
+        lids = self.ids(names, name, "lost")
+        self.assertEqual((len(lids), self.ids(names, name, "restored")), (2, [first]), "a second marker, open")
+
+    def test_a_pair_whole_again_offsite_stays_lost_until_a_repair_closes_it(self):
+        # the lost file comes back off-site (Drive's trash) while the bucket pair is still gone: its names alone do not
+        # close the loss, which stays counted; only the repair that checks the pair against the bucket again closes it
+        src, dst = self.bucket(), self.box()
+        name = self.put(src, 2 * 86400)
+        self.put(src, 10 * 60)
+        self.assertEqual(self.verify(src, dst)[0].returncode, 0)
+        saved = {n: (src / n).read_bytes() for n in (name, f"{name}.sha256")}
+        self.drop(dst, f"{name}.sha256")
+        for n in saved:
+            (src / n).unlink()
+        self.lost_once(src, dst, name, "gone from the bucket")
+        (lid,) = self.ids(self.offsite(dst), name, "lost")
+        self.restore(dst, f"{name}.sha256", saved[f"{name}.sha256"])
+        r, _ = self.verify(src, dst)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn(f"LOST (acknowledged): {name}: gone from the bucket; off-site it lacks nothing", r.stdout)
+        self.assertIn("; lost 1 (acknowledged 1);", r.stdout)
+        for n, b in saved.items():
+            (src / n).write_bytes(b)
+        r, calls = self.verify(src, dst, fake=True)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("cryptcheck", [c.split()[0] for c in calls], "whole by its names, yet checked while its loss is open")
+        self.assertIn("; repaired 1; lost 0 (acknowledged 0);", r.stdout)
+        self.assertEqual(self.ids(self.offsite(dst), name, "restored"), [lid])
 
     def split(self, dst, name):
         """(the pair's files and verified marker, its repair markers' ids, the ids of those closed) off-site."""
         names = self.offsite(dst)
-        ids = lambda kind: sorted(n[len(f"{name}.{kind}-"):] for n in names if n.startswith(f"{name}.{kind}-"))
-        return [n for n in names if n in (name, f"{name}.sha256", f"{name}.verified")], ids("repair"), ids("repaired")
+        return ([n for n in names if n in (name, f"{name}.sha256", f"{name}.verified")],
+                self.ids(names, name, "repair"), self.ids(names, name, "repaired"))
+
+    @staticmethod
+    def ids(names, name, kind):
+        """The ids of the pair's <kind>-<id> markers among the destination's names."""
+        return sorted(n[len(f"{name}.{kind}-"):] for n in names if n.startswith(f"{name}.{kind}-"))
 
 if __name__ == "__main__":
     unittest.main()
