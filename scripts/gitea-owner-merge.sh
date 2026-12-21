@@ -11,13 +11,17 @@
 # one operation and deletes it from the database at once.
 #
 # 1. THE GATE runs with NO owner credential (routine reads as workstation-bot through scripts/gitea-api.sh):
-#    - the PR is open, not merged, not a draft or WIP, targets main, and its head is still FULL_HEAD_SHA;
+#    - the PR is open, not merged, not a draft or WIP, and its head is still FULL_HEAD_SHA;
+#    - its base is main, or, for relay ONLY, a release line `release/v<major>.<minor>` (a Relay release-preparation
+#      PR, prepare/vX.Y.Z -> release/vX.Y; docs/runbooks/relay-image-signing.md). Any other base is refused, and
+#      so is a base that changed after its protection was read;
 #    - reviewer-claude's and reviewer-codex's latest non-dismissed review AT that head is APPROVED;
 #    - every pattern in scripts/owner-ops/required-contexts-REPO.txt matches a context that passed (success or
 #      skipped) in the COMBINED status, read page by page until an empty page (the raw /statuses list pages
 #      unreliably past 250 entries), and NO context at the head failed or is pending: force_merge bypasses
 #      every branch-protection check, so this gate is the only one left;
-#    - the live protection (GET /branches/main, readable without admin) requires nothing the file lacks.
+#    - the live protection of the PR's base (GET /branches/<base>, readable without admin; read once, before the
+#      first gate pass) requires nothing the file lacks. relay's file covers main and its release lines alike.
 #    While contexts are pending or missing it waits, still without a credential, re-running the whole gate
 #    on every poll (OWNER_MERGE_MAX_POLLS x OWNER_MERGE_POLL_SECONDS, default 120 x 30 s).
 #    - platform only, in every mode: the W8 fleet-pin hold (scripts/fleet_pin_hold.py, ailab#2191), read from
@@ -31,7 +35,8 @@
 #    origin only on curl's STDIN (`-q ... -H @-`), never in an argument, never printed. A trap on
 #    EXIT/INT/TERM/HUP deletes it by name; the script then proves it dead (gone from the database, and its next
 #    use answers 401) and lists the owner's remaining tokens by name.
-#    - plain merge first; force_merge ONLY after Gitea's "Changed protected files" refusal;
+#    - plain merge first; force_merge ONLY after Gitea's "Changed protected files" refusal, and NEVER into a
+#      release line: there that refusal stops the run (exit 4), a change to Relay's protected signing files;
 #    - --approve-pin (platform's owner-ack gate): when CI / owner-ack failed and nothing else did, token 1
 #      posts `approve-pin FULL_HEAD_SHA`, re-runs the failed jobs of the owner-ack run and is deleted; the
 #      script waits WITHOUT a token until every context passes, then token 2 merges. If owner-ack is already
@@ -42,6 +47,7 @@
 #   scripts/gitea-owner-merge.sh platform 2138 8f9c07439418a66197025f5685a51b948ef191af             # dry run
 #   scripts/gitea-owner-merge.sh platform 2138 8f9c07439418a66197025f5685a51b948ef191af --execute
 #   scripts/gitea-owner-merge.sh platform 2149 8a8daed88aa05197de65bfd2d97af00aa740f250 --approve-pin --execute
+#   scripts/gitea-owner-merge.sh relay 1010 d1a64467eff599aa8db41d291d5c2e7be2e96b41   # release PR into release/v0.26
 set -uo pipefail
 set +x # never trace: a traced assignment would print the token
 
@@ -92,6 +98,7 @@ WORK=$(mktemp -d) || stop 2 "mktemp failed"
 NAME=""   # the live owner token's name, set BEFORE the mint so the trap can always delete it
 TOKEN=""  # its value: never printed, never an argument
 DB_POD=""
+BASE=""   # the PR's base branch whose protection was checked (main, or a relay release line)
 on_exit() {
   local rc=$?
   # A second INT/TERM/HUP must not abort the revocation (its kubectl children inherit the ignore).
@@ -192,11 +199,28 @@ import fnmatch, json, re, sys
 BOTS = ("reviewer-claude", "reviewer-codex")
 ACK = "CI / owner-ack*"
 PIN_TOLERATED = (ACK, "CI / ci-gate*")
+# Relay cuts a release as a PR from prepare/vX.Y.Z into its protected release line (relay-release-protection.ops);
+# the image signer signs only a tag on such a PR's merge commit. Every other PR, in every repo, targets main.
+RELEASE_LINE = re.compile(r"release/v[0-9]+\.[0-9]+")
+RELEASE_REPOS = ("relay",)
 
 
 def verdict(word, text):
     print(f"{word} {text}")
     sys.exit(0)
+
+
+def base_refusal(repo, base):
+    """Why REPO's PR may not target BASE, or None: main for every repo, release/v<major>.<minor> for relay only."""
+    if base == "main":
+        return None
+    line = isinstance(base, str) and RELEASE_LINE.fullmatch(base) is not None
+    if line and repo in RELEASE_REPOS:
+        return None
+    if line:
+        return (f"the PR targets {base}, not main: a release/v<major>.<minor> base is allowed for "
+                f"{', '.join(RELEASE_REPOS)} only, not {repo}")
+    return f"the PR targets {base}, not " + ("main or release/v<major>.<minor>" if repo in RELEASE_REPOS else "main")
 
 
 def load(path):
@@ -221,16 +245,25 @@ def matches(ctx, patterns):
 
 mode = sys.argv[1]
 req = required(sys.argv[2])
+if mode == "base":
+    base = ((load(sys.argv[4]).get("base") or {}).get("ref"))
+    why = base_refusal(sys.argv[3], base)
+    if why:
+        verdict("REFUSE", why)
+    verdict("OK", base)
 if mode == "drift":
-    b = load(sys.argv[3])
+    branch, b = sys.argv[3], load(sys.argv[4])
+    if b.get("name") != branch:
+        verdict("REFUSE", f"the protection read for {branch} answered for {b.get('name')}")
     live = (b.get("status_check_contexts") or []) if b.get("enable_status_check") else []
     lacking = [c for c in live if c not in req]
     if lacking:
-        verdict("REFUSE", "the live protection of main requires context(s) the contexts file lacks: "
+        verdict("REFUSE", f"the live protection of {branch} requires context(s) the contexts file lacks: "
                 + ", ".join(lacking) + " (update scripts/owner-ops/ first)")
-    verdict("OK", f"main requires {len(live)} context(s), all in the contexts file")
+    verdict("OK", f"{branch} requires {len(live)} context(s), all in the contexts file")
 
-head, pr, reviews, statuses = sys.argv[3], load(sys.argv[4]), docs(sys.argv[5]), docs(sys.argv[6])
+repo, checked, head = sys.argv[3], sys.argv[4], sys.argv[5]
+pr, reviews, statuses = load(sys.argv[6]), docs(sys.argv[7]), docs(sys.argv[8])
 
 if pr.get("merged"):
     verdict("REFUSE", "the PR is already merged")
@@ -239,8 +272,12 @@ if pr.get("state") != "open":
 # Gitea sets draft for its own prefixes (WIP:, [WIP]); any title starting with the word WIP is refused too.
 if pr.get("draft") or re.match(r"\s*[\[(]?\s*WIP\b", pr.get("title") or "", re.I):
     verdict("REFUSE", "the PR is a draft or WIP")
-if (pr.get("base") or {}).get("ref") != "main":
-    verdict("REFUSE", f"the PR targets {(pr.get('base') or {}).get('ref')}, not main")
+base = (pr.get("base") or {}).get("ref")
+why = base_refusal(repo, base)
+if why:
+    verdict("REFUSE", why)
+if base != checked:
+    verdict("REFUSE", f"the PR's base is now {base}, not {checked}, whose protection was checked")
 cur = (pr.get("head") or {}).get("sha")
 if cur != head:
     verdict("REFUSE", f"head moved: {cur} != {head}")
@@ -310,8 +347,8 @@ gate() {
   if get "/repos/$ORG/$REPO/pulls/$PR" "$WORK/pr.json" \
     && get_pages "/repos/$ORG/$REPO/pulls/$PR/reviews" "$WORK/reviews.jsonl" \
     && get_pages "/repos/$ORG/$REPO/commits/$HEAD_SHA/status" "$WORK/status.jsonl"; then
-    VERDICT=$(py "$WORK/gate.py" "$1" "$CONTEXTS" "$HEAD_SHA" "$WORK/pr.json" "$WORK/reviews.jsonl" \
-      "$WORK/status.jsonl") || VERDICT="REFUSE the gate evaluation failed"
+    VERDICT=$(py "$WORK/gate.py" "$1" "$CONTEXTS" "$REPO" "$BASE" "$HEAD_SHA" "$WORK/pr.json" \
+      "$WORK/reviews.jsonl" "$WORK/status.jsonl") || VERDICT="REFUSE the gate evaluation failed"
   else
     VERDICT="READFAIL a gate read failed"
   fi
@@ -409,15 +446,24 @@ revoke() {
 MODE=strict; [ -n "$PIN" ] && MODE=pin
 if [ -n "$EXECUTE" ]; then RUNKIND="EXECUTE"; else RUNKIND="DRY RUN"; fi
 log "$RUNKIND: gate for $ORG/$REPO#$PR at $HEAD_SHA${PIN:+ (--approve-pin)}, with no owner credential"
-get "/repos/$ORG/$REPO/branches/main" "$WORK/branch.json" || stop 3 "cannot read the live protection of main"
-VERDICT=$(py "$WORK/gate.py" drift "$CONTEXTS" "$WORK/branch.json") || VERDICT="REFUSE the drift check failed"
+# The PR's base decides whose protection is checked: main, or (relay only) a release line. Every gate pass refuses
+# a base that differs from this one. Gitea's /branches/ route takes the name with its slash as is.
+get "/repos/$ORG/$REPO/pulls/$PR" "$WORK/pr.json" || stop 3 "cannot read the PR"
+VERDICT=$(py "$WORK/gate.py" base "$CONTEXTS" "$REPO" "$WORK/pr.json") || VERDICT="REFUSE the base check failed"
+case $VERDICT in OK\ *) BASE=${VERDICT#OK } ;; *) stop 3 "${VERDICT#REFUSE }" ;; esac
+get "/repos/$ORG/$REPO/branches/$BASE" "$WORK/branch.json" || stop 3 "cannot read the live protection of $BASE"
+VERDICT=$(py "$WORK/gate.py" drift "$CONTEXTS" "$BASE" "$WORK/branch.json") || VERDICT="REFUSE the drift check failed"
 case $VERDICT in OK\ *) log "protection: ${VERDICT#OK }" ;; *) stop 3 "${VERDICT#REFUSE }" ;; esac
 hold_or_stop
 
 # The dry run: one gate pass and the plan. Nothing below this block runs without --execute.
 if [ -z "$EXECUTE" ]; then
   gate "$MODE"
-  merge_plan="mint an owner token, merge $HEAD_SHA (plain merge; force_merge only after Gitea's \"Changed protected files\" refusal), delete the token and prove it answers 401"
+  if [ "$BASE" = main ]; then
+    merge_plan="mint an owner token, merge $HEAD_SHA (plain merge; force_merge only after Gitea's \"Changed protected files\" refusal), delete the token and prove it answers 401"
+  else
+    merge_plan="mint an owner token, merge $HEAD_SHA into $BASE (plain merge only; never force_merge into a release line: a \"Changed protected files\" refusal stops), delete the token and prove it answers 401"
+  fi
   case $VERDICT in
     OK\ *)
       log "DRY RUN: the gate passes: ${VERDICT#OK }"
@@ -468,9 +514,14 @@ printf '{"Do":"merge","head_commit_id":"%s"}' "$HEAD_SHA" > "$WORK/merge.json"
 code=$(owner_call POST "/repos/$ORG/$REPO/pulls/$PR/merge" "$WORK/merge.json")
 log "plain merge -> HTTP $code $(head -c 200 "$WORK/resp")"
 if [ "$code" = 405 ] && grep -q 'Changed protected files' "$WORK/resp"; then
-  printf '{"Do":"merge","head_commit_id":"%s","force_merge":true}' "$HEAD_SHA" > "$WORK/force.json"
-  code=$(owner_call POST "/repos/$ORG/$REPO/pulls/$PR/merge" "$WORK/force.json")
-  log "force_merge after Gitea's protected-files refusal -> HTTP $code $(head -c 200 "$WORK/resp")"
+  if [ "$BASE" = main ]; then
+    printf '{"Do":"merge","head_commit_id":"%s","force_merge":true}' "$HEAD_SHA" > "$WORK/force.json"
+    code=$(owner_call POST "/repos/$ORG/$REPO/pulls/$PR/merge" "$WORK/force.json")
+    log "force_merge after Gitea's protected-files refusal -> HTTP $code $(head -c 200 "$WORK/resp")"
+  else
+    # A release line's protected files are Relay's signing-key list and cosign verifier: no automated bypass.
+    log "no force_merge into $BASE: a release line takes a plain merge only; the protected-files change stops here"
+  fi
 fi
 revoke || exit 5
 [ "$code" = 200 ] || stop 4 "the merge was refused: HTTP $code"

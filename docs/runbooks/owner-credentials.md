@@ -127,14 +127,18 @@ kubectl call, no token, no comment, no re-run, no merge, no waiting. Always run 
 when platform `owner-ack.md` requires one.
 
 1. **Gate, with no owner credential** (routine reads as `workstation-bot` through `scripts/gitea-api.sh`):
-   - the PR is open, not merged, not a draft or `WIP`, targets `main`, and its head is still the given sha;
+   - the PR is open, not merged, not a draft or `WIP`, and its head is still the given sha;
+   - its base is `main`, or, for `relay` only, a release line `release/v<major>.<minor>` (a Relay
+     release-preparation PR, `prepare/vX.Y.Z` into `release/vX.Y`; see "Relay release PRs" below). Any other base
+     is refused, and so is a base that changed after its protection was read;
    - `reviewer-claude`'s and `reviewer-codex`'s latest non-dismissed review at that head is `APPROVED`;
    - every pattern in `scripts/owner-ops/required-contexts-<repo>.txt` matches a context that passed (success or
      skipped) in the **combined** status (`/commits/<sha>/status`, read page by page; the raw `/statuses` list
      pages unreliably past 250 entries), and no context at the head failed or is pending. `force_merge`
      bypasses every branch-protection check, so this gate is the only check left;
-   - the live protection of `main` (`GET /repos/cchifor/<repo>/branches/main`, readable without admin)
-     requires no context the file lacks. A repo without a contexts file is refused;
+   - the live protection of the PR's base (`GET /repos/cchifor/<repo>/branches/<base>`, readable without
+     admin; the slash in `release/v0.26` goes as is) requires no context the file lacks. It is read once, before
+     the first gate pass. A repo without a contexts file is refused;
    - for `platform` only, the W8 fleet-pin hold (§ "The W8 fleet-pin hold" below).
 
    While contexts are pending or missing, it waits (default 120 polls of 30 s) and re-runs the whole gate on
@@ -146,7 +150,7 @@ when platform `owner-ack.md` requires one.
    `write:issue,write:repository`). It lives in a shell variable and reaches curl only on stdin
    (`curl -q --proto =https --max-redirs 0 -H @-`), so it is never in a process argument or the output.
    - Merge: a plain merge first; `force_merge` only after Gitea's "Changed protected files" refusal. Any other
-     refusal stops (exit 4).
+     refusal stops (exit 4). Into a release line, never `force_merge`: that refusal stops too (exit 4).
    - `--approve-pin`: if `CI / owner-ack` failed and nothing else did (`CI / ci-gate` aggregates it), token 1
      posts `approve-pin <head>`, re-runs the failed jobs of the owner-ack run, and is deleted. The script then
      waits with no token until every context passes; token 2 does the merge. If owner-ack fails again after
@@ -194,7 +198,27 @@ Rules:
   merge). One gatekeeper-rolling change per day.
 - A contexts file lists the required status contexts of `main`, one glob per line (`#` comments). Update it in
   an ailab PR when the protection changes; the drift check refuses until you do. `ailab` requires none today
-  (`enable_status_check=false`), so its file holds only comments.
+  (`enable_status_check=false`), so its file holds only comments. `relay`'s file also covers its release lines
+  (the `release/*` rule, `scripts/owner-ops/relay-release-protection.json`): on 2026-12-21 `main` and
+  `release/v0.26` both required only `Verify / verify (pull_request)`.
+
+### Relay release PRs
+
+Relay cuts a release as a PR from `prepare/vX.Y.Z` into the protected `release/vX.Y`. The image signer
+(`docs/runbooks/relay-image-signing.md`) signs only a tag on the merge commit of such a PR: merged by a review bot
+or the owner, both bots approving its final head, the head as the merge's second parent, and a real merge commit
+(no squash or rebase). A release PR labelled `no-automerge` is not merged by the bots, so the operator merges it
+with this script, which allows a `release/v<major>.<minor>` base for `relay` only:
+
+```bash
+scripts/gitea-owner-merge.sh relay 1010 d1a64467eff599aa8db41d291d5c2e7be2e96b41             # dry run
+scripts/gitea-owner-merge.sh relay 1010 d1a64467eff599aa8db41d291d5c2e7be2e96b41 --execute
+```
+
+The gate is the same as for `main`: both bots at the exact head, no context at the head failed or pending (the
+release dry-run included), and the base's own protection checked against the contexts file. The merge is the
+same plain `Do: merge` merge commit. It never uses `force_merge` here: a release that changes the rule's
+protected files (Relay's signing-key list and cosign verifier) stops with exit 4 and goes to the owner.
 
 ### The W8 fleet-pin hold (ailab#2191)
 
