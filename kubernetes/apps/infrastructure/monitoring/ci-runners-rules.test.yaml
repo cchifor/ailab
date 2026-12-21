@@ -432,12 +432,22 @@ tests:
               summary: "ai-node NVMe on 192.168.0.2:9100 has used 95% of its rated endurance"
               description: "The shared NVMe on 192.168.0.2:9100 (etcd, CI runners, dev workers) has passed 95% of its rated write endurance. Informational: per ADR 0042 (amended 2026-11-28) the drives run to failure, so wear alone needs no action. Act on ProxmoxNvmeCriticalWarning, ProxmoxNvmeMediaErrors or ProxmoxNvmeSmartMetricsStale."
   - interval: 1m
-    name: a drain pending past 4h45m fires; a drain that is still a job running out its time does not
+    name: a drain whose start is 4h45m old fires even with a frozen beacon; a recent or finished one does not
+    # promtool's clock starts at 0, so a drain_since of -16800 is a drain that began 4h40m before the test.
+    # The values never change: a beacon that stops being written mid-drain must still page.
     input_series:
-      - series: gitea_runner_cleanup_drain_age_seconds{job="ci-runner-node", instance="192.168.0.16:9100"}
-        values: 17000+60x40
-      - series: gitea_runner_cleanup_drain_age_seconds{job="ci-runner-node", instance="192.168.0.19:9100"}
-        values: 9000+60x40
+      - series: gitea_runner_cleanup_drain_since_seconds{job="ci-runner-node", instance="192.168.0.16:9100"}
+        values: -16800+0x40
+      - series: gitea_runner_cleanup_drain_pending{job="ci-runner-node", instance="192.168.0.16:9100"}
+        values: 1+0x40
+      - series: gitea_runner_cleanup_drain_since_seconds{job="ci-runner-node", instance="192.168.0.19:9100"}
+        values: -9000+0x40
+      - series: gitea_runner_cleanup_drain_pending{job="ci-runner-node", instance="192.168.0.19:9100"}
+        values: 1+0x40
+      - series: gitea_runner_cleanup_drain_since_seconds{job="ci-runner-node", instance="192.168.0.31:9100"}
+        values: -20000+0x40
+      - series: gitea_runner_cleanup_drain_pending{job="ci-runner-node", instance="192.168.0.31:9100"}
+        values: 0+0x40
     alert_rule_test:
       - eval_time: 10m
         alertname: CIRunnerDrainStuck
@@ -447,6 +457,7 @@ tests:
         exp_alerts:
           - exp_labels:
               instance: 192.168.0.16:9100
+              job: ci-runner-node
               severity: warning
             exp_annotations:
               summary: CI runner 192.168.0.16:9100 drained for disk 4h45m ago and still out of the pool
@@ -472,7 +483,29 @@ tests:
         exp_alerts:
           - exp_labels:
               instance: 192.168.0.16:9100
+              job: ci-runner-node
               severity: warning
             exp_annotations:
               summary: CI runner 192.168.0.16:9100 held sweep freed under 5 points of disk
               description: 'The cleanup drained 192.168.0.16:9100 and swept it stopped, and the sweep freed under 5 points: what fills the disk is outside the image store and the build cache. Find it with `du -xh -d2 / | sort -h | tail`; docs/runbooks/ci-runners.md, "Drain under pressure".'
+  - interval: 1m
+    name: half the pool draining for 30m fires; one runner of three does not
+    input_series:
+      - series: gitea_runner_cleanup_drain_pending{job="ci-runner-node", instance="192.168.0.16:9100"}
+        values: 1+0x60
+      - series: gitea_runner_cleanup_drain_pending{job="ci-runner-node", instance="192.168.0.19:9100"}
+        values: 0+0x10 1+0x50
+      - series: gitea_runner_cleanup_drain_pending{job="ci-runner-node", instance="192.168.0.31:9100"}
+        values: 0+0x60
+    alert_rule_test:
+      - eval_time: 35m
+        alertname: CIRunnerPoolDraining
+        exp_alerts: []
+      - eval_time: 50m
+        alertname: CIRunnerPoolDraining
+        exp_alerts:
+          - exp_labels:
+              severity: warning
+            exp_annotations:
+              summary: Half or more of the CI runner pool is drained for disk
+              description: 'The cleanup has taken half or more of the ci-runner-node pool out to sweep their disks, so the queue is served by the rest. Each drained runner returns after its held sweep unless its disk stays at or above the critical threshold: `journalctl -t gitea-runner-cleanup | grep drain:` on each; docs/runbooks/ci-runners.md, "Drain under pressure".'

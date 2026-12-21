@@ -101,10 +101,11 @@ gitea_runner_fetch_interval: 2s
 # (gitea-runner-cleanup.sh, drain_pending) stops the runner while a job runs, so a budget below the job
 # timeout would cancel exactly the long jobs. scripts/tests/test_gitea_runner_job_timeout.py holds it
 # above the timeout.
-# COST: every stop now waits for the running job — a restart, a converge (the handler is no_block, so
-# the play does not wait) and a VM shutdown alike. `systemctl kill gitea-act-runner` is the override.
+# COST: every stop now waits for the running job — a restart and a converge (the handler is no_block, so
+# the play does not wait). A VM shutdown waits too, but only until the hypervisor's own shutdown timeout,
+# which then kills the job as before. `systemctl kill gitea-act-runner` is the override.
 #
-# WHY +1min IS ENOUGH BUFFER, since it looks thin next to a 10-minute drain: the job's log/artifact
+# WHY +1min IS ENOUGH BUFFER, however long the drain: the job's log/artifact
 # upload back to Gitea happens INSIDE this budget, not after it — act_runner reports task state as
 # part of running the job, and the whole thing is bounded by the one `poller.Shutdown(ctx)` deadline.
 # So if a job plus its upload cannot finish within n minutes, act_runner cancels it at n (that is what
@@ -368,9 +369,9 @@ gitea_runner_cleanup_full_prune_pct: 88
 # for never comes: ci-runner-3/6/9 deferred for hours and their "gap" sweeps freed 0 points. At or over
 # this disk% with no gap, the cleanup asks act_runner to stop taking jobs (stop --no-block: the running
 # job finishes within gitea_runner_shutdown_timeout_min), and the next tick sweeps the STOPPED runner
-# with both unwindowed prunes, then starts it. 80, not higher: while a runner drains, the next cleanup
-# tick queues behind the stop (systemd orders a stop before a start of a unit After= it), so the job in
-# flight must fit in what is left — ci-runner-6 wrote 35.7 GiB in 15 minutes. 0 disables the drain.
+# with both unwindowed prunes, then starts it. 80, not higher: while a drain is pending nothing is pruned
+# beside the draining job, not even at the critical threshold (a prune's containerd GC can kill it), so
+# the job in flight must fit in what is left — ci-runner-6 wrote 35.7 GiB in 15 minutes. 0 disables it.
 gitea_runner_cleanup_hold_pct: 80
 # At most one drain per runner per this many seconds, so a disk the held sweep cannot bring down (bytes
 # outside docker) does not take the runner out of the pool every tick; CIRunnerHeldSweepNoProgress pages.

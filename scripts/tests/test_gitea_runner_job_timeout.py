@@ -196,6 +196,14 @@ class JobTimeout(unittest.TestCase):
         self.assertIs(restart[0]["ansible.builtin.systemd"].get("no_block"), True)
 
 
+    def test_the_cleanup_keeps_ticking_while_the_runner_drains(self):
+        # systemd orders a unit's stop before the start of any unit ordered After= it, so with that ordering every
+        # cleanup tick would wait out a drain of up to the job timeout: a frozen beacon (CIRunnerCleanupStale), no
+        # drain-age signal and no critical backstop for a stop the cleanup did not ask for.
+        unit = (ROLE / "templates/gitea-runner-cleanup.service.j2").read_text(encoding="utf-8")
+        self.assertNotRegex(unit, r"(?m)^(After|Before|Requires|BindsTo)=.*gitea_runner_service")
+
+
 class Fixtures(unittest.TestCase):
     """The checks fail when they should: each mutation moves one coupled value to or below the timeout."""
 

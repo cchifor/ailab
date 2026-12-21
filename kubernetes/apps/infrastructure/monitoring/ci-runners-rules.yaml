@@ -348,11 +348,16 @@ spec:
         # 5. The DRAIN under pressure (gitea-runner-cleanup.sh, 2026-12-21). On a saturated queue the busy
         # gate never sees a gap, so at/over gitea_runner_cleanup_hold_pct the cleanup stops the runner taking
         # jobs, lets its running job finish, sweeps the stopped runner with both unwindowed prunes and starts
-        # it again. Two ways that can go wrong, each its own signal. drain_age_seconds is 0 unless a drain is
-        # pending; 17100s is the 4h30m job timeout + 15 min, past which the drain is no longer a job running
-        # out its time. (Both series are absent until the role is deployed, like pressure_defer was.)
+        # it again. Three ways that can go wrong, each its own signal. drain_since_seconds is the drain's start
+        # as a Unix timestamp (0 unless one is pending), so the age comes from time(): a beacon that stops being
+        # written mid-drain still ages. 17100s is the 4h30m job timeout + 15 min, past which the drain is no
+        # longer a job running out its time. (The series are absent until the role is deployed, like
+        # pressure_defer was.)
         - alert: CIRunnerDrainStuck
-          expr: gitea_runner_cleanup_drain_age_seconds{job="ci-runner-node"} > 17100
+          expr: >-
+            (time() - gitea_runner_cleanup_drain_since_seconds{job="ci-runner-node"} > 17100)
+            and on (instance)
+            (gitea_runner_cleanup_drain_pending{job="ci-runner-node"} == 1)
           for: 15m
           labels: { severity: warning }
           annotations:
@@ -378,6 +383,22 @@ spec:
               The cleanup drained {{ $labels.instance }} and swept it stopped, and the sweep freed under 5
               points: what fills the disk is outside the image store and the build cache. Find it with
               `du -xh -d2 / | sort -h | tail`; docs/runbooks/ci-runners.md, "Drain under pressure".
+        # Drains are per runner and uncoordinated: a saturated queue pushes every runner over the threshold
+        # under the same load (three alerted together on 2026-12-21). Each finishes its job first, so the pool
+        # only shrinks, but half of it draining at once is a capacity incident worth a page.
+        - alert: CIRunnerPoolDraining
+          expr: >-
+            count(gitea_runner_cleanup_drain_pending{job="ci-runner-node"} == 1)
+            * 2 >= count(gitea_runner_cleanup_drain_pending{job="ci-runner-node"})
+          for: 30m
+          labels: { severity: warning }
+          annotations:
+            summary: "Half or more of the CI runner pool is drained for disk"
+            description: >-
+              The cleanup has taken half or more of the ci-runner-node pool out to sweep their disks, so the
+              queue is served by the rest. Each drained runner returns after its held sweep unless its disk
+              stays at or above the critical threshold: `journalctl -t gitea-runner-cleanup | grep drain:` on
+              each; docs/runbooks/ci-runners.md, "Drain under pressure".
         # ── Target-identity guard ──────────────────────────────────────────────────────────────
         # 2026-09-07: this job had been scraping 192.168.0.20/.21/.22 as "ci-runner-7/8/9" since
         # 2026-08-25. Those addresses belong to the cloudlab GPU hosts cloud1/cloud2/cloud3 — the
