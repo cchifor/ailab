@@ -563,7 +563,8 @@ class Dhcp(Base):
         gateway.BACKUPS = pathlib.Path(self.tmp.name) / "backups"
         self.apply(plan)
         after = self.api.inv["networkconf"][0]
-        self.assertEqual(after, {**before, "dhcpd_start": "192.168.0.53"})
+        # .53 from 2026-11-08 (relay-worker-1 on .52); .57 from 2026-12-21 (.54-.56 for cloud2 CI runners)
+        self.assertEqual(after, {**before, "dhcpd_start": "192.168.0.57"})
 
     def test_drift_is_corrected_preserving_every_other_field(self):
         home = self.api.inv["networkconf"][0]
